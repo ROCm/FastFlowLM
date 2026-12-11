@@ -30,6 +30,7 @@
 
 #include "npu_utils/npu_utils.hpp"
 #include "qwen4_moe_decode.hpp"
+#include "qwen4_moe_pool.hpp"
 
 namespace q4m {
 namespace {
@@ -89,9 +90,11 @@ float silu(float v) { return v / (1.0f + std::exp(-std::clamp(v, -80.0f, 80.0f))
 /// \brief a decode round (npu_decode::units) as the verify runs it
 struct round_t {
     int U = 0, S = 1, nc = 0, nb = 0, G = 0, xu = 0;
+    int Gs = 0;   // a channel's groups in the weights and the rows (0: G; more: the device runs the first G of them)
     size_t base = 0, w_ch = 0;
     bool pk = true;
 
+    int gs() const { return Gs ? Gs : G; }
     int rows() const { return 16 * U; }
     int K() const { return S * nc * 256; }
     int cps() const { return CH / S; }
@@ -124,8 +127,8 @@ void put_x8(u8* dst, const float* x, int T, size_t ld, int col0, int ncols) {
         }
 }
 
-enum prof_cat { P_HC, P_IN, P_OUT, P_SH, P_EXP, P_N };
-const char* const PROF_NAME[P_N] = {"hc", "in_proj", "out_proj", "shared", "experts"};
+enum prof_cat { P_HC, P_HCU, P_IN, P_OUT, P_SH, P_EXP, P_LM, P_N };
+const char* const PROF_NAME[P_N] = {"hc", "hc_up", "in_proj", "out_proj", "shared", "experts", "lm_head"};
 
 }  // namespace
 
@@ -142,9 +145,16 @@ struct npu_verify8::Impl {
     }
 
     round_t hcd_a, hcu_a, hcd_f, hcu_f, shgu, shd, out, in_g, in_a;
-    // io: proj headers (S xu units) at H_P, the experts' header at H_E, y at YD (channel c at c YCH units), then the
-    // command block, the sink's header and y, the capture's header
-    size_t H_P = 0, H_E = 0, YD = 0, P_CMD = 0, P_SINK_HDR = 0, P_SINK_Y = 0, C_HDR = 0;
+    // Q4M_HCD_SPLIT=S (> 2, default 8; 0: off): the mHC down weights once more, in S column splits (a channel's x 8 tokens x 8192 / S
+    // instead of / 2), mixer m (2 il + ffn; the head's 2 NL) at d_hcs + m hcs_bytes
+    round_t hcs;
+    bool hc_split = false;
+    std::unique_ptr<buffer<u8>> hcbuf;
+    uint64_t d_hcs = 0;
+    size_t hcs_bytes = 0;
+    // io: proj headers (S xu units) at H_P, the experts' header at H_E, y at YD (channel c at c YCH units), the routed
+    // waves' two y areas at YE, then the command block, the sink's header and y, the capture's header
+    size_t H_P = 0, H_E = 0, YD = 0, YE = 0, P_CMD = 0, P_SINK_HDR = 0, P_SINK_Y = 0, C_HDR = 0;
     int YCH = 0;
 
     struct pentry { uint32_t ctl, words; uint64_t addr; };
@@ -154,12 +164,39 @@ struct npu_verify8::Impl {
     npu_app *a_cap = nullptr, *a_pst = nullptr;
     run_t pst_run;
     bool pst_on = false;
+    // moe_begin(): the shared expert's gate | up phase in flight, of layer sh_il
+    int sh_il = -1;
+    pphase sh_p;
+    clk::time_point sh_t0;
+    clk::time_point hc_t0;   // hc_begin()
+    // Q4M_VLM_G=g (default 56 of the decode's 162; 0: off): lm_head's first g groups of every channel on the device (lm,
+    // its header's G = g; lm_G: the decode's, the channels' row stride), the rest on the host meanwhile
+    round_t lm;
+    int lm_G = 0;
+    uint64_t d_lm = 0;
+    pphase lm_p;
+    clk::time_point lm_t0;
+    // Q4M_VIN_PCT=p (default 60; 0 or 100: off): in_proj's first p% of every channel's groups on the device (in_gs,
+    // in_as), the rest on the host meanwhile; Q4M_VOUT_PCT (default 50) out_proj's (out_s)
+    round_t in_gs, in_as, out_s;
+    bool in_split = false, out_split = false;
+    pphase pj_p;
+    clk::time_point pj_t0;
+    const round_t& proj_round(bool o, int il) const { return o ? out_s : is_attn(il) ? in_as : in_gs; }
     uint32_t pst_seq = 0;
     uint16_t pst_pk[8] = {};
     static constexpr uint16_t PST_PK = 1u << 1 | 1u << 3;
     long pst_runs = 0, pst_restarts = 0, phases = 0;
 
-    struct prof { long calls = 0; double run_ms = 0, total_ms = 0, bytes = 0; } pf[P_N];
+    // run: issue to the y's sentinels (the host's headers and issue included); iss / rd: the host's issue and y read
+    struct prof { long calls = 0; double run_ms = 0, total_ms = 0, bytes = 0, iss_ms = 0, rd_ms = 0; } pf[P_N];
+    double wave_ms[9] = {};   // the routed waves' issue to y by experts in the wave
+    long wave_cnt[9] = {};
+    // finish(): the first and the last y sentinel's arrival after the phase's t0
+    double arr_first[P_N] = {}, arr_last[P_N] = {};
+    clk::time_point w_t0;
+    int w_cat = -1;
+    static double ms_since(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
 
     ert_cmd_state wait_run(run_t& run) {
         ert_cmd_state st = ERT_CMD_STATE_TIMEOUT;
@@ -184,6 +221,12 @@ struct npu_verify8::Impl {
         throw npu_error(std::string("qwen4_moe verify: ") + what + " did not complete");
     }
 
+    /// \brief hub args[10]: the hub's fast control sends (Q4M_HUB_FAST=0: the slow ones; older xclbins ignore it)
+    static uint32_t hub_fast() {
+        static const bool on = !std::getenv("Q4M_HUB_FAST") || std::atoi(std::getenv("Q4M_HUB_FAST")) != 0;
+        return on ? 1u : 0u;
+    }
+
     /// \brief the capture: column 0's BDs 12-15 on run arguments 0-3; the OP_TOPK of [1] 1 carries their address words
     npu_app* cap_app() {
         npu_app* a = new_app();
@@ -194,6 +237,7 @@ struct npu_verify8::Impl {
                                    normal_cache, 15, false);
         seq->npu_maskwrite(HUB, 0x32038, 1, 1);
         seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 10, hub_fast());
         seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 3);
         seq->rtp_write(HUB, HUB_START_LOCK, 1);
         seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[0], npu_bd_id(P_TOPK_BD), it_channel_1, {0, 0, 0, (uint32_t)(P_SINK_Y / 4)}, {1, 1, 1, (uint32_t)Y_UNIT},
@@ -231,6 +275,7 @@ struct npu_verify8::Impl {
         seq->npu_maskwrite(HUB, 0x32038, 1, 1);
         seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
         seq->rtp_write(HUB, HUB_ARGS + 4 * 6, (uint32_t)idle);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 10, hub_fast());
         seq->rtp_write(HUB, HUB_ARGS + 4 * 15, 4);
         seq->rtp_write(HUB, HUB_START_LOCK, 1);
         seq->npu_dma_wait(IT[0], S2MM, it_channel_0);
@@ -250,6 +295,8 @@ struct npu_verify8::Impl {
 
     // ---- phases
     size_t ych(int c) const { return YD + (size_t)c * YCH * Y_BYTES; }
+    /// \brief channel c's y of a routed wave into area a (0, 1: a wave's y is read while the next one runs)
+    size_t yex(int a, int c) const { return YE + ((size_t)a * CH + c) * E_YU * Y_BYTES; }
 
     /// \brief a dense round on the weights at device address wa (its headers at H_P)
     pphase proj_phase(const round_t& r, uint64_t wa) const {
@@ -265,8 +312,8 @@ struct npu_verify8::Impl {
         return p;
     }
 
-    /// \brief experts ids[0 .. n) of layer il on columns 0 .. n - 1 (header at H_E)
-    pphase expert_phase(int il, const int* ids, int n) const {
+    /// \brief experts ids[0 .. n) of layer il on columns 0 .. n - 1 (header at H_E), y into area a
+    pphase expert_phase(int il, const int* ids, int n, int a) const {
         pphase p;
         for (int j = 0; j < n; j++)
             for (int r = 0; r < 2; r++) {
@@ -274,10 +321,10 @@ struct npu_verify8::Impl {
                 p.e.push_back({pctl(j, r, 2 * r), (uint32_t)(X_UNITS_D * UNIT / 4), d_io + H_E});
                 p.e.push_back({pctl(j, r, 12 + r), (uint32_t)(GU_HALF / 4), d_gu[il] + (size_t)ids[j] * 2 * GU_HALF + r * GU_HALF});
                 p.e.push_back({pctl(j, r, 14 + r), (uint32_t)(DN_HALF / 4), d_dn[il] + (size_t)ids[j] * 2 * DN_HALF + r * DN_HALF});
-                p.sent.push_back(ych(c) + (size_t)(E_YU - 1) * Y_BYTES + 95 * 4);
+                p.sent.push_back(yex(a, c) + (size_t)(E_YU - 1) * Y_BYTES + 95 * 4);
             }
         for (int j = 0; j < n; j++)
-            for (int r = 0; r < 2; r++) p.e.push_back({pctl(j, r, 8 + r, E_S2MM), (uint32_t)(E_YU * Y_UNIT), d_io + ych(j + 8 * r)});
+            for (int r = 0; r < 2; r++) p.e.push_back({pctl(j, r, 8 + r, E_S2MM), (uint32_t)(E_YU * Y_UNIT), d_io + yex(a, j + 8 * r)});
         return p;
     }
 
@@ -340,12 +387,20 @@ struct npu_verify8::Impl {
         const auto end = clk::now() + std::chrono::milliseconds(ms);
         const size_t ns = p.sent.size();
         uint64_t pend = ns >= 64 ? ~0ull : (1ull << ns) - 1;
+        const int wc = w_cat;
+        w_cat = -1;
         for (int n = 0; pend; n++) {
             for (uint64_t m = pend; m; m &= m - 1) _mm_clflush(b + p.sent[std::countr_zero(m)]);
             _mm_mfence();
+            const uint64_t was = pend;
             for (uint64_t m = pend; m; m &= m - 1) {
                 const int i = std::countr_zero(m);
                 if (*(volatile uint32_t*)(b + p.sent[i]) != SENT) pend &= ~(1ull << i);
+            }
+            if (wc >= 0 && pend != was) {
+                const double t = ms_since(w_t0);
+                if (was == (ns >= 64 ? ~0ull : (1ull << ns) - 1)) arr_first[wc] += t;
+                if (!pend) arr_last[wc] += t;
             }
             if (pend && (n & 63) == 63) {
                 if (sink_in()) return 1;
@@ -370,18 +425,25 @@ struct npu_verify8::Impl {
         pst_reap();
     }
 
-    /// \brief run a phase on the resident run (started on demand; once more on a run the watchdog ended)
-    void exec(const pphase& p, prof_cat cat, double bytes) {
+    /// \brief start a phase on the resident run (started on demand); the previous phase must have ended
+    void issue(const pphase& p) {
         if (p.e.size() > (size_t)MAX_E) throw std::runtime_error("qwen4_moe verify: a phase of too many entries");
-        const auto t0 = clk::now();
+        if (!pst_on) pst_start();
+        pst_issue(p);
+    }
+
+    /// \brief wait for the phase issue() started (once more on a run the watchdog ended); t0: its issue
+    void finish(const pphase& p, prof_cat cat, double bytes, clk::time_point t0) {
         for (int attempt = 0;; attempt++) {
-            if (!pst_on) pst_start();
-            pst_issue(p);
+            w_t0 = t0;
+            w_cat = attempt == 0 ? (int)cat : -1;
             const int r = pst_wait(p, 2000);
             if (r == 0) break;
             if (r == 1 && attempt == 0) {
                 pst_reap();
                 pst_restarts++;
+                pst_start();
+                pst_issue(p);
                 continue;
             }
             std::fprintf(stderr, "qwen4_moe verify: a %s phase did not end (%d)\n", PROF_NAME[cat], r);
@@ -397,33 +459,75 @@ struct npu_verify8::Impl {
 
     /// \brief y[T][ldy] (rows 0 .. min(rows, ldy)) = the round's product of x[T][ldx] on the weights at device address wa
     void dense(const round_t& r, uint64_t wa, prof_cat cat, const float* x, size_t ldx, int T, float* y, size_t ldy) {
+        const auto t0 = clk::now();
+        const pphase p = dense_issue(r, wa, x, ldx, T);
+        pf[cat].iss_ms += ms_since(t0);
+        finish(p, cat, (double)CH * r.w_ch, t0);
+        const auto t2 = clk::now();
+        dense_read(r, T, y, ldy);
+        pf[cat].rd_ms += ms_since(t2);
+    }
+
+    /// \brief dense(): the headers and the phase's start
+    pphase dense_issue(const round_t& r, uint64_t wa, const float* x, size_t ldx, int T) {
         u8* b = io->data();
-        for (int s = 0; s < r.S; s++) {
+        auto split = [&](int s) {
             u8* h = b + H_P + (size_t)s * r.xu * UNIT;
             const int hv[4] = {OP_PROJ8 | (r.pk ? PACKED : 0), r.G, r.nc, r.nb};
             std::memcpy(h, hv, sizeof(hv));
             put_x8(h + X_OFF, x, T, ldx, s * r.nc * 256, r.nc * 256);
-        }
-        flush_lines(b + H_P, (size_t)r.S * r.xu * UNIT);
-        exec(proj_phase(r, wa), cat, (double)CH * r.w_ch);
-        for (int c = 0; c < CH; c++) flush_lines(b + ych(c), (size_t)r.yu() * Y_BYTES);
+            flush_lines(h, (size_t)r.xu * UNIT);
+        };
+        if (const int nt = rd_threads(); nt > 1 && r.S > 1) {
+            #pragma omp parallel for schedule(static) num_threads(std::min(nt, r.S))
+            for (int s = 0; s < r.S; s++) split(s);
+        } else
+            for (int s = 0; s < r.S; s++) split(s);
+        pphase p = proj_phase(r, wa);
+        issue(p);
+        return p;
+    }
+
+    /// \brief dense(): y from the ended phase's y units
+    void dense_read(const round_t& r, int T, float* y, size_t ldy) {
+        u8* b = io->data();
         const int n = std::min<int>(r.rows(), (int)ldy);
-        if (r.S > 1)
-            for (int t = 0; t < T; t++) std::fill_n(y + (size_t)t * ldy, n, 0.0f);
-        for (int c = 0; c < CH; c++) {
-            const float* Y = reinterpret_cast<const float*>(b + ych(c));
-            for (int g = 0; g < r.G; g++)
-                for (int bb = 0; bb < r.nb; bb++) {
-                    const int u = ((c % r.cps()) * r.G + g) * r.nb + bb;
-                    if (16 * u >= n) continue;
-                    for (int t = 0; t < T; t++) {
+        // token t's rows from every channel, the channels in order (the splits' sum in the same order on any thread)
+        auto tok = [&](int t) {
+            float* yt = y + (size_t)t * ldy;
+            if (r.S > 1) std::fill_n(yt, n, 0.0f);
+            for (int c = 0; c < CH; c++) {
+                const float* Y = reinterpret_cast<const float*>(b + ych(c));
+                for (int g = 0; g < r.G; g++)
+                    for (int bb = 0; bb < r.nb; bb++) {
+                        const int u = ((c % r.cps()) * r.gs() + g) * r.nb + bb;
+                        if (16 * u >= n) continue;
                         const float* src = Y + (size_t)(TOK * g + t) * Y_UNIT + 16 * bb;
-                        float* dst = y + (size_t)t * ldy + 16 * u;
+                        float* dst = yt + 16 * u;
                         if (r.S > 1) for (int i = 0; i < 16; i++) dst[i] += src[i];
                         else std::memcpy(dst, src, 16 * sizeof(float));
                     }
-                }
+            }
+        };
+        const int nt = rd_threads();
+        if (nt > 1 && T > 1) {
+            #pragma omp parallel num_threads(nt)
+            {
+                #pragma omp for schedule(static)
+                for (int c = 0; c < CH; c++) flush_lines(b + ych(c), (size_t)r.yu() * Y_BYTES);
+                #pragma omp for schedule(static)
+                for (int t = 0; t < T; t++) tok(t);
+            }
+            return;
         }
+        for (int c = 0; c < CH; c++) flush_lines(b + ych(c), (size_t)r.yu() * Y_BYTES);
+        for (int t = 0; t < T; t++) tok(t);
+    }
+
+    /// \brief Q4M_RD_THREADS (default 4; 1: the caller alone): threads of the dense phases' y reads and x headers
+    static int rd_threads() {
+        static const int n = std::getenv("Q4M_RD_THREADS") ? std::atoi(std::getenv("Q4M_RD_THREADS")) : 4;
+        return n;
     }
 };
 
@@ -446,9 +550,58 @@ npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     if (P.hcd_a.K() != HCD || P.hcu_a.K() != HC_RANK || P.shgu.K() != D || P.shd.K() != SFF || P.out.K() != std::max(GVD, QD) || P.in_g.K() != D
         || P.in_a.K() != D || P.in_g.rows() < IN_GDN || P.in_a.rows() < IN_ATTN)
         throw std::runtime_error("qwen4_moe verify: the decode's rounds have other shapes");
+    {
+        const char* e = std::getenv("Q4M_HCD_SPLIT");
+        const int S = e ? std::atoi(e) : 8;
+        if (S > P.hcd_a.S) {
+            const npu_decode::dense_units u = dec.hc_down_split(S);
+            round_t& r = P.hcs;
+            r.U = u.U; r.S = u.S; r.nc = u.nc; r.nb = u.nb; r.G = u.G;
+            r.base = 0; r.w_ch = u.w_ch; r.pk = false;
+            r.xu = (X_OFF + r.nc * 256 * 2 * TOK + UNIT - 1) / UNIT;
+            if (r.K() != HCD || r.rows() != HC_RANK || CH % r.S) throw std::runtime_error("qwen4_moe verify: the split mHC down round");
+            P.hcs_bytes = (size_t)CH * r.w_ch;
+            P.hcbuf = P.bo((2 * NL + 1) * P.hcs_bytes);
+            #pragma omp parallel for schedule(dynamic)
+            for (int m = 0; m < 2 * NL + 1; m++) dec.pack_hc_down(S, m / 2, m % 2, P.hcbuf->data() + m * P.hcs_bytes);
+            P.hcbuf->sync_to_device();
+            P.hc_split = true;
+        }
+    }
+
+    {
+        const char* e = std::getenv("Q4M_VLM_G");
+        const round_t r = round_of(dec, npu_decode::LM, true);
+        const int g = std::min(e ? std::atoi(e) : 56, r.G);
+        if (g > 0 && r.S == 1 && r.K() == D && (16 * r.nb) % QROWS == 0 && r.rows() >= VOCAB) {
+            P.lm = r;
+            P.lm.G = g;
+            P.lm_G = r.G;
+        }
+    }
+    {
+        auto pct = [](const char* k, int d) {
+            const char* e = std::getenv(k);
+            return e ? std::atoi(e) : d;
+        };
+        // the first p% of r's groups (at least one), or r itself when r does not split
+        auto part = [&](const round_t& r, int p) {
+            round_t s = r;
+            if (p <= 0 || p >= 100 || r.S != 1 || (16 * r.nb) % QROWS) return s;
+            s.G = std::max(1, (r.G * p + 50) / 100);
+            s.Gs = r.G;
+            return s;
+        };
+        const int pi = pct("Q4M_VIN_PCT", 60);
+        P.in_gs = part(P.in_g, pi);
+        P.in_as = part(P.in_a, pi);
+        P.in_split = P.in_gs.G < P.in_g.G && P.in_as.G < P.in_a.G;
+        P.out_s = part(P.out, pct("Q4M_VOUT_PCT", 50));
+        P.out_split = P.out_s.G < P.out.G;
+    }
 
     int xu = X_UNITS_D, yu = E_YU;
-    for (const round_t* r : {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a}) {
+    for (const round_t* r : {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a, &P.hcs, &P.lm}) {
         xu = std::max(xu, r->S * r->xu);
         yu = std::max(yu, r->yu());
     }
@@ -456,7 +609,8 @@ npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     P.H_E = (size_t)xu * UNIT;
     P.YD = P.H_E + (size_t)X_UNITS_D * UNIT;
     P.YCH = yu;
-    P.P_CMD = (P.YD + (size_t)CH * yu * Y_BYTES + 4095) & ~(size_t)4095;
+    P.YE = P.YD + (size_t)CH * yu * Y_BYTES;
+    P.P_CMD = (P.YE + (size_t)2 * CH * E_YU * Y_BYTES + 4095) & ~(size_t)4095;
     P.P_SINK_HDR = P.P_CMD + UNIT;
     P.P_SINK_Y = P.P_SINK_HDR + UNIT;
     P.C_HDR = P.P_SINK_Y + 4096;
@@ -487,6 +641,16 @@ npu_verify8::npu_verify8(npu_xclbin_manager& mgr, const std::string& xclbin, npu
         P.d_gu.push_back(a[2]);
         P.d_dn.push_back(a[3]);
     }
+    if (P.hc_split) {
+        P.capture(*P.hcbuf, *P.dummy, *P.dummy, a);
+        if (a[0] != P.d_io) throw std::runtime_error("qwen4_moe verify: the io buffer's captured address differs");
+        P.d_hcs = a[1];
+    }
+    if (P.lm_G) {
+        P.capture(dec.dense_buffer(NL + 1), *P.dummy, *P.dummy, a);
+        if (a[0] != P.d_io) throw std::runtime_error("qwen4_moe verify: the io buffer's captured address differs");
+        P.d_lm = a[1];
+    }
     P.pst_run = P.a_pst->create_run(*P.io, *P.dummy);
     std::fprintf(stderr, "qwen4_moe verify: io %llx, %d header units, y %d units per channel, setup %.1f s\n", (unsigned long long)P.d_io, xu, yu,
                  std::chrono::duration<double>(clk::now() - t0).count());
@@ -508,10 +672,114 @@ void npu_verify8::hc(int il, int mixer, const float* xn, int T, float* gate) {
     const round_t &down = f ? P.hcd_f : P.hcd_a, &up = f ? P.hcu_f : P.hcu_a;
     const uint64_t wa = mixer == 2 ? P.d_head : P.d_lbo[il];
     float lo[TOK * HC_RANK];
-    P.dense(down, wa, P_HC, xn, HCD, T, lo, HC_RANK);
+    if (P.hc_split) P.dense(P.hcs, P.d_hcs + (size_t)(mixer == 2 ? 2 * NL : 2 * il + f) * P.hcs_bytes, P_HC, xn, HCD, T, lo, HC_RANK);
+    else P.dense(down, wa, P_HC, xn, HCD, T, lo, HC_RANK);
     for (int i = 0; i < T * HC_RANK; i++) lo[i] = silu(lo[i]);
-    P.dense(up, wa, P_HC, lo, HC_RANK, T, gate, HCD);
+    P.dense(up, wa, P_HCU, lo, HC_RANK, T, gate, HCD);
     P.pf[P_HC].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+// Q4M_VHC_FUSE=0: off (hc() with the fp32 copies). On: the caller writes the split down product's x headers itself, the
+// down product's y goes to the up product's header (summed, silu, bf16) per token, and the caller reads the gate from the
+// up product's y units; the same roundings and sums in the same order as hc()
+bool npu_verify8::hc_begin(int il, int mixer, int T, hc_xmap& xm) {
+    (void)il; (void)mixer;
+    static const bool on = !std::getenv("Q4M_VHC_FUSE") || std::atoi(std::getenv("Q4M_VHC_FUSE")) != 0;
+    Impl& P = *p_;
+    if (!on || !P.hc_split || T > MAX_T || P.hcu_a.S != 1 || P.hcu_f.S != 1) return false;
+    P.hc_t0 = clk::now();
+    const round_t& r = P.hcs;
+    u8* b = P.io->data();
+    const int hv[4] = {OP_PROJ8, r.G, r.nc, r.nb};
+    for (int s = 0; s < r.S; s++) {
+        u8* h = b + P.H_P + (size_t)s * r.xu * UNIT;
+        std::memcpy(h, hv, sizeof(hv));
+        _mm_clflush(h);
+        for (int ch = 0; ch < r.nc * 4; ch++)
+            for (int m = T; m < TOK; m++) {
+                u8* d = h + X_OFF + ((size_t)ch * TOK + m) * 64 * sizeof(u16);
+                std::memset(d, 0, 64 * sizeof(u16));
+                _mm_clflush(d);
+                _mm_clflush(d + 64);
+            }
+    }
+    _mm_mfence();
+    xm.base = b + P.H_P;
+    xm.split_bytes = (size_t)r.xu * UNIT;
+    xm.split_cols = r.nc * 256;
+    xm.x_off = X_OFF;
+    xm.tok = TOK;
+    return true;
+}
+
+void npu_verify8::hc_run(int il, int mixer, int T, hc_ymap& ym) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const bool f = mixer == 1;
+    const round_t &down = P.hcs, &up = f ? P.hcu_f : P.hcu_a;
+    const uint64_t wa = mixer == 2 ? P.d_head : P.d_lbo[il];
+    u8* b = P.io->data();
+    const Impl::pphase pd = P.proj_phase(down, P.d_hcs + (size_t)(mixer == 2 ? 2 * NL : 2 * il + f) * P.hcs_bytes);
+    P.issue(pd);
+    P.pf[P_HC].iss_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    P.finish(pd, P_HC, (double)CH * down.w_ch, t0);
+    // token t's down rows (dense_read's sum), silu, as the up product's x (put_x8's)
+    const auto t1 = clk::now();
+    u8* h = b + P.H_P;
+    const int n = std::min(down.rows(), HC_RANK);
+    par_for(T, [&](int t) {
+        for (int c = 0; c < CH; c++)
+            for (int g = 0; g < down.G; g++) flush_lines(b + P.ych(c) + (size_t)(TOK * g + t) * Y_BYTES, Y_BYTES);
+        float lo[HC_RANK];
+        std::fill_n(lo, n, 0.0f);
+        for (int c = 0; c < CH; c++) {
+            const float* Y = reinterpret_cast<const float*>(b + P.ych(c));
+            for (int g = 0; g < down.G; g++)
+                for (int bb = 0; bb < down.nb; bb++) {
+                    const int u = ((c % down.cps()) * down.G + g) * down.nb + bb;
+                    if (16 * u >= n) continue;
+                    const float* src = Y + (size_t)(TOK * g + t) * Y_UNIT + 16 * bb;
+                    float* dst = lo + 16 * u;
+                    for (int i = 0; i < 16; i++) dst[i] += src[i];
+                }
+        }
+        for (int i = 0; i < HC_RANK; i++) lo[i] = silu(lo[i]);
+        for (int ch = 0; ch < HC_RANK / 64; ch++) {
+            u16* d = reinterpret_cast<u16*>(h + X_OFF) + ((size_t)ch * TOK + t) * 64;
+            f2bf_n(lo + 64 * ch, d, 64);
+            _mm_clflush(d);
+            _mm_clflush(reinterpret_cast<u8*>(d) + 64);
+        }
+        _mm_mfence();
+    }, T > 1);
+    {
+        const int hv[4] = {OP_PROJ8 | (up.pk ? PACKED : 0), up.G, up.nc, up.nb};
+        std::memcpy(h, hv, sizeof(hv));
+        _mm_clflush(h);
+        for (int ch = 0; ch < HC_RANK / 64; ch++)
+            for (int m = T; m < TOK; m++) {
+                u8* d = h + X_OFF + ((size_t)ch * TOK + m) * 64 * sizeof(u16);
+                std::memset(d, 0, 64 * sizeof(u16));
+                _mm_clflush(d);
+                _mm_clflush(d + 64);
+            }
+        _mm_mfence();
+    }
+    P.pf[P_HC].rd_ms += std::chrono::duration<double, std::milli>(clk::now() - t1).count();
+    const auto t2 = clk::now();
+    const Impl::pphase pu = P.proj_phase(up, wa);
+    P.issue(pu);
+    P.pf[P_HCU].iss_ms += std::chrono::duration<double, std::milli>(clk::now() - t2).count();
+    P.finish(pu, P_HCU, (double)CH * up.w_ch, t2);
+    ym.base = b + P.ych(0);
+    ym.ch_bytes = (size_t)P.YCH * Y_BYTES;
+    ym.ch = CH;
+    ym.G = up.G;
+    ym.nb = up.nb;
+    ym.tok = TOK;
+    ym.y_unit = Y_UNIT;
+    // the caller's gate read is in the next product's or the caller's time: hc()'s total from hc_begin() to here
+    P.pf[P_HC].total_ms += std::chrono::duration<double, std::milli>(clk::now() - P.hc_t0).count();
 }
 
 void npu_verify8::in_proj(int il, const float* x, int T, float* y) {
@@ -531,42 +799,134 @@ void npu_verify8::out_proj(int il, const float* o, int T, float* out) {
     P.pf[P_OUT].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
 }
 
+bool npu_verify8::proj_begin(bool out, int il, const float* x, int T, std::vector<std::pair<int, int>>& host_rows) {
+    Impl& P = *p_;
+    if (!(out ? P.out_split : P.in_split) || T > MAX_T) return false;
+    const round_t& r = P.proj_round(out, il);
+    P.pj_t0 = clk::now();
+    P.pj_p = P.dense_issue(r, P.d_lbo[il], x, r.K(), T);
+    P.pf[out ? P_OUT : P_IN].iss_ms += Impl::ms_since(P.pj_t0);
+    // channel c's rows from 16 nb (c Gs + G) on
+    const int span = 16 * r.nb, n = out ? D : is_attn(il) ? IN_ATTN : IN_GDN;
+    host_rows.clear();
+    for (int c = 0; c < CH; c++) {
+        const int r0 = span * (c * r.Gs + r.G), r1 = std::min(span * (c + 1) * r.Gs, n);
+        if (r0 < r1) host_rows.emplace_back(r0, r1);
+    }
+    return true;
+}
+
+void npu_verify8::proj_end(bool out, int il, int T, float* y) {
+    Impl& P = *p_;
+    const round_t& r = P.proj_round(out, il);
+    const prof_cat cat = out ? P_OUT : P_IN;
+    P.finish(P.pj_p, cat, (double)CH * r.G * r.nc * r.nb * UNIT, P.pj_t0);
+    const auto t2 = clk::now();
+    P.dense_read(r, T, y, out ? D : is_attn(il) ? IN_ATTN : IN_GDN);
+    P.pf[cat].rd_ms += Impl::ms_since(t2);
+    P.pf[cat].total_ms += Impl::ms_since(P.pj_t0);
+}
+
 void npu_verify8::moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) {
     Impl& P = *p_;
     if (T > MAX_T) throw std::runtime_error("qwen4_moe verify: a pass of more than 8 tokens");
     const auto t0 = clk::now();
-    // the shared expert: gate | up, h = silu(gate) up, down; out = sgate down
+    // Q4M_VPIPE=0: each phase waits for the host's work on the one before; else the next wave runs while the host reads one
+    static const bool pipe = !std::getenv("Q4M_VPIPE") || std::atoi(std::getenv("Q4M_VPIPE")) != 0;
+    u8* b = P.io->data();
+    std::vector<int> ids;
+    for (int i = 0; i < T * TOPK; i++)
+        if (std::find(ids.begin(), ids.end(), top[i]) == ids.end()) ids.push_back(top[i]);
+    const int ne = (int)ids.size(), nw = (ne + 7) / 8;
+    // Q4M_WAVE_BAL=0: waves of 8 and the rest; else nw waves of near-equal size (a wave's time is convex in its experts:
+    // 8 298 us, 7 268, 6 246, 1 209), and the routed sum keeps the order of the waves of 8 (rows gathered, summed at the end)
+    static const bool bal = !std::getenv("Q4M_WAVE_BAL") || std::atoi(std::getenv("Q4M_WAVE_BAL")) != 0;
+    int wb[MAX_T * TOPK / 8 + 2];
+    for (int w = 0; w <= nw; w++) wb[w] = bal ? ne * w / nw : std::min(ne, 8 * w);
+    auto wave_n = [&](int w) { return wb[w + 1] - wb[w]; };
+    auto wave_issue = [&](int w, Impl::pphase& p, clk::time_point& tw) {
+        tw = clk::now();
+        p = P.expert_phase(il, ids.data() + wb[w], wave_n(w), pipe ? w & 1 : 0);
+        P.issue(p);
+        P.pf[P_EXP].iss_ms += Impl::ms_since(tw);
+    };
+    auto put_xe = [&] {
+        put_x8(b + P.H_E + X_OFF, x, T, D, 0, D);
+        flush_lines(b + P.H_E, (size_t)X_UNITS_D * UNIT);
+    };
+    Impl::pphase pw;
+    clk::time_point tw;
+    // the shared expert: gate | up, h = silu(gate) up, down; out = sgate down (the first wave starts before out is read)
     {
         std::vector<float> gu((size_t)T * 2 * SFF), h((size_t)T * SFF);
-        P.dense(P.shgu, P.d_lbo[il], P_SH, x, D, T, gu.data(), 2 * SFF);
+        if (P.sh_il == il) {
+            P.sh_il = -1;
+            P.finish(P.sh_p, P_SH, (double)CH * P.shgu.w_ch, P.sh_t0);
+            P.dense_read(P.shgu, T, gu.data(), 2 * SFF);
+        } else P.dense(P.shgu, P.d_lbo[il], P_SH, x, D, T, gu.data(), 2 * SFF);
         for (int t = 0; t < T; t++)
             for (int i = 0; i < SFF; i++) h[(size_t)t * SFF + i] = silu(gu[(size_t)t * 2 * SFF + i]) * gu[(size_t)t * 2 * SFF + SFF + i];
-        P.dense(P.shd, P.d_lbo[il], P_SH, h.data(), SFF, T, out, D);
+        const auto ts = clk::now();
+        const Impl::pphase pd = P.dense_issue(P.shd, P.d_lbo[il], h.data(), SFF, T);
+        P.pf[P_SH].iss_ms += Impl::ms_since(ts);
+        if (pipe) put_xe();
+        P.finish(pd, P_SH, (double)CH * P.shd.w_ch, ts);
+        if (pipe && nw) wave_issue(0, pw, tw);
+        P.dense_read(P.shd, T, out, D);
         for (int t = 0; t < T; t++)
             for (int d = 0; d < D; d++) out[(size_t)t * D + d] *= sgate[t];
     }
     // the routed experts: the distinct ones in waves of 8, one per column
-    u8* b = P.io->data();
-    put_x8(b + P.H_E + X_OFF, x, T, D, 0, D);
-    flush_lines(b + P.H_E, (size_t)X_UNITS_D * UNIT);
-    std::vector<int> ids;
-    for (int i = 0; i < T * TOPK; i++)
-        if (std::find(ids.begin(), ids.end(), top[i]) == ids.end()) ids.push_back(top[i]);
-    for (size_t w0 = 0; w0 < ids.size(); w0 += 8) {
-        const int n = (int)std::min<size_t>(8, ids.size() - w0);
-        P.exec(P.expert_phase(il, ids.data() + w0, n), P_EXP, (double)n * 2 * (GU_HALF + DN_HALF));
+    if (!pipe) put_xe();
+    std::vector<float> rows(bal ? (size_t)T * TOPK * D : 0);
+    // bal: the routed sum of the waves of 8 ow in [a, b) (in order, by the expert's first place in ids / 8, then k)
+    int pos[MAX_T * TOPK], summed = 0;
+    if (bal)
+        for (int i = 0; i < T * TOPK; i++) pos[i] = (int)(std::find(ids.begin(), ids.end(), top[i]) - ids.begin()) / 8;
+    auto sum_tok = [&](int t, int a, int b) {
+        float* o = out + (size_t)t * D;
+        for (int ow = a; ow < b; ow++)
+            for (int k = 0; k < TOPK; k++) {
+                if (pos[t * TOPK + k] != ow) continue;
+                const float wk = topw[t * TOPK + k];
+                const float* row = rows.data() + (size_t)(t * TOPK + k) * D;
+                for (int d = 0; d < D; d++) o[d] += wk * row[d];
+            }
+    };
+    for (int w = 0; w < nw; w++) {
+        const size_t w0 = wb[w];
+        const int n = wave_n(w), ya = pipe ? w & 1 : 0;
+        if (!pipe) wave_issue(w, pw, tw);
+        P.finish(pw, P_EXP, (double)n * 2 * (GU_HALF + DN_HALF), tw);
+        P.wave_ms[n] += Impl::ms_since(tw);
+        P.wave_cnt[n]++;
+        if (pipe && w + 1 < nw) wave_issue(w + 1, pw, tw);
         for (int j = 0; j < n; j++)
-            for (int r = 0; r < 2; r++) flush_lines(b + P.ych(j + 8 * r), (size_t)E_YU * Y_BYTES);
-        for (int t = 0; t < T; t++)
+            for (int r = 0; r < 2; r++) flush_lines(b + P.yex(ya, j + 8 * r), (size_t)E_YU * Y_BYTES);
+        // the waves of 8 whose experts have all landed (bal; waves are contiguous in ids)
+        int done = summed;
+        if (bal)
+            while (done < nw && std::min(8 * (done + 1), ne) <= wb[w + 1]) done++;
+        // token t's rows of the wave (each token's own out and rows: any thread)
+        par_for(T, [&](int t) {
             for (int k = 0; k < TOPK; k++) {
                 const int e = top[t * TOPK + k];
                 const int j = (int)(std::find(ids.begin() + w0, ids.begin() + w0 + n, e) - (ids.begin() + w0));
                 if (j >= n) continue;
                 const float wk = topw[t * TOPK + k];
                 for (int r = 0; r < 2; r++) {
-                    const float* y = reinterpret_cast<const float*>(b + P.ych(j + 8 * r));
-                    float* o = out + (size_t)t * D + 1024 * r;
+                    const float* y = reinterpret_cast<const float*>(b + P.yex(ya, j + 8 * r));
                     // row 64 g + i of the half: y[g 6 96 + 64 s + 8 ((i >> 1) & 7) + t], s = 4 (i >> 5) + 2 ((i >> 4) & 1) + (i & 1)
+                    if (bal) {
+                        float* o = rows.data() + (size_t)(t * TOPK + k) * D + 1024 * r;
+                        for (int g = 0; g < 16; g++)
+                            for (int i = 0; i < 64; i++) {
+                                const int s = 4 * (i >> 5) + 2 * ((i >> 4) & 1) + (i & 1);
+                                o[64 * g + i] = y[g * 6 * Y_UNIT + 64 * s + 8 * ((i >> 1) & 7) + t];
+                            }
+                        continue;
+                    }
+                    float* o = out + (size_t)t * D + 1024 * r;
                     for (int g = 0; g < 16; g++)
                         for (int i = 0; i < 64; i++) {
                             const int s = 4 * (i >> 5) + 2 * ((i >> 4) & 1) + (i & 1);
@@ -574,8 +934,71 @@ void npu_verify8::moe(int il, const float* x, int T, const int* top, const float
                         }
                 }
             }
+            if (bal) sum_tok(t, summed, done);
+        }, T > 1);
+        summed = done;
     }
     P.pf[P_EXP].total_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+void npu_verify8::moe_begin(int il, const float* x, int T) {
+    Impl& P = *p_;
+    if (T > MAX_T) throw std::runtime_error("qwen4_moe verify: a pass of more than 8 tokens");
+    // Q4M_MOE_BEGIN=0: the shared expert starts in moe(), after the routing
+    static const bool on = !std::getenv("Q4M_MOE_BEGIN") || std::atoi(std::getenv("Q4M_MOE_BEGIN")) != 0;
+    if (!on) return;
+    P.sh_t0 = clk::now();
+    P.sh_p = P.dense_issue(P.shgu, P.d_lbo[il], x, D, T);
+    P.pf[P_SH].iss_ms += Impl::ms_since(P.sh_t0);
+    P.sh_il = il;
+}
+
+bool npu_verify8::lm_begin(const float* head, int T, std::vector<std::pair<int, int>>& host_rows) {
+    Impl& P = *p_;
+    if (!P.lm_G || T > MAX_T) return false;
+    P.lm_t0 = clk::now();
+    P.lm_p = P.dense_issue(P.lm, P.d_lm, head, D, T);
+    P.pf[P_LM].iss_ms += Impl::ms_since(P.lm_t0);
+    // channel c's rows from 16 nb (c lm_G + G) on
+    const int span = 16 * P.lm.nb;
+    host_rows.clear();
+    for (int c = 0; c < CH; c++) {
+        const int r0 = span * (c * P.lm_G + P.lm.G), r1 = std::min(span * (c + 1) * P.lm_G, VOCAB);
+        if (r0 < r1) host_rows.emplace_back(r0, r1);
+    }
+    return true;
+}
+
+void npu_verify8::lm_end(int T, float* logits) {
+    Impl& P = *p_;
+    const round_t& r = P.lm;
+    P.finish(P.lm_p, P_LM, (double)CH * r.G * r.nc * r.nb * UNIT, P.lm_t0);
+    const auto t2 = clk::now();
+    u8* b = P.io->data();
+    // y unit 8 g + t of channel c: token t's rows 16 ((c lm_G + g) nb + bb) + i
+    auto tok = [&](int t) {
+        for (int c = 0; c < CH; c++) {
+            const float* Y = reinterpret_cast<const float*>(b + P.ych(c));
+            for (int g = 0; g < r.G; g++)
+                for (int bb = 0; bb < r.nb; bb++) {
+                    const int u = (c * P.lm_G + g) * r.nb + bb;
+                    if (16 * u >= VOCAB) continue;
+                    std::memcpy(logits + (size_t)t * VOCAB + 16 * u, Y + (size_t)(TOK * g + t) * Y_UNIT + 16 * bb, 16 * sizeof(float));
+                }
+        }
+    };
+    const int nt = std::max(1, Impl::rd_threads());
+    #pragma omp parallel num_threads(nt)
+    {
+        #pragma omp for schedule(static)
+        for (int c = 0; c < CH; c++) flush_lines(b + P.ych(c), (size_t)r.yu() * Y_BYTES);
+        #pragma omp for schedule(static)
+        for (int t = 0; t < T; t++) tok(t);
+    }
+    P.pf[P_LM].rd_ms += Impl::ms_since(t2);
+    // a cycle's last device product either way (the verify's, then the draft's): no resident run left polling
+    P.pst_end();
+    P.pf[P_LM].total_ms += Impl::ms_since(P.lm_t0);
 }
 
 void npu_verify8::print_profile(int passes) {
@@ -583,17 +1006,26 @@ void npu_verify8::print_profile(int passes) {
     if (passes <= 0) return;
     double run = 0, total = 0;
     for (const auto& p : P.pf) { run += p.run_ms; total += p.total_ms; }
-    std::fprintf(stderr, "npu verify profile, per pass (%d passes; experts' total includes the shared):\n  %-9s %7s %9s %9s %8s\n", passes, "product",
-                 "phases", "run ms", "total ms", "GB/s");
+    std::fprintf(stderr, "npu verify profile, per pass (%d passes; experts' total includes the shared):\n  %-9s %7s %9s %9s %8s %8s %8s\n", passes,
+                 "product", "phases", "run ms", "total ms", "GB/s", "issue", "read");
     for (int c = 0; c < P_N; c++) {
         const auto& p = P.pf[c];
         if (!p.calls) continue;
-        std::fprintf(stderr, "  %-9s %7.1f %9.2f %9.2f %8.1f\n", PROF_NAME[c], (double)p.calls / passes, p.run_ms / passes, p.total_ms / passes,
-                     p.run_ms > 0 ? p.bytes / p.run_ms / 1e6 : 0.0);
+        std::fprintf(stderr, "  %-9s %7.1f %9.2f %9.2f %8.1f %8.2f %8.2f  y in first %.0f last %.0f us\n", PROF_NAME[c], (double)p.calls / passes,
+                     p.run_ms / passes, p.total_ms / passes, p.run_ms > 0 ? p.bytes / p.run_ms / 1e6 : 0.0, p.iss_ms / passes, p.rd_ms / passes,
+                     1e3 * P.arr_first[c] / p.calls, 1e3 * P.arr_last[c] / p.calls);
     }
+    std::fill_n(P.arr_first, P_N, 0.0);
+    std::fill_n(P.arr_last, P_N, 0.0);
     std::fprintf(stderr, "  %-9s %7.1f %9.2f %9.2f; %.2f resident runs per pass, %ld after the watchdog\n", "sum", (double)P.phases / passes, run / passes,
                  total / passes, (double)P.pst_runs / passes, P.pst_restarts);
+    std::fprintf(stderr, "  routed wave us by experts:");
+    for (int n = 1; n <= 8; n++)
+        if (P.wave_cnt[n]) std::fprintf(stderr, " %d:%.0f(%ld)", n, 1e3 * P.wave_ms[n] / P.wave_cnt[n], P.wave_cnt[n]);
+    std::fprintf(stderr, "\n");
     for (auto& p : P.pf) p = Impl::prof{};
+    std::fill_n(P.wave_ms, 9, 0.0);
+    std::fill_n(P.wave_cnt, 9, 0L);
     P.phases = P.pst_runs = P.pst_restarts = 0;
 }
 

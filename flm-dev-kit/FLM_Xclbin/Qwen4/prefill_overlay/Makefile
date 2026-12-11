@@ -82,9 +82,9 @@ build/%/txn.mlir: build/mlir/%.mlir ${KERNEL_OBJS}
 	cp ${KERNEL_OBJS} ${@D}
 	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-txn --txn-name=txn.mlir ../mlir/$*.mlir > aiecc.log 2>&1
 
-${REGS}: tools/extract_txn2.py tools/check_memtile_bds.py build/dq/txn.mlir build/base/base.mlir.prj/input_with_addresses.mlir
+${REGS}: tools/extract_txn2.py tools/check_memtile_bds.py build/dq/txn.mlir build/dqx/txn.mlir build/base/base.mlir.prj/input_with_addresses.mlir
 	python3 tools/extract_txn2.py --base build/base/base.mlir.prj/input_with_addresses.mlir \
-		--op dq=build/dq/txn.mlir -o $@.tmp
+		--op dq=build/dq/txn.mlir --op dqx=build/dqx/txn.mlir -o $@.tmp
 	python3 tools/check_memtile_bds.py $@.tmp
 	mv $@.tmp $@
 
