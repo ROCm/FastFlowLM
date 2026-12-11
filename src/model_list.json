@@ -2977,10 +2977,10 @@
         "qwen3.8-oga-hipep": {
             "27b": {
                 "tools": true,
-                "name": "Qwen3.8-27B_gpuep_1.0_gpu_128",
-                "url": "https://huggingface.co/amd/Qwen3.8-27B_gpuep_1.0_gpu_128/resolve/e133613183b5774ce91108a7954ec5f222388a9a",
-                "file_url": "https://huggingface.co/api/models/amd/Qwen3.8-27B_gpuep_1.0_gpu_128/tree/e133613183b5774ce91108a7954ec5f222388a9a",
-                "size": 16874950402,
+                "name": "Qwen3.8-27B_gpuep_1.0_gpu_128-fd3ab873",
+                "url": "https://huggingface.co/amd/Qwen3.8-27B_gpuep_1.0_gpu_128/resolve/fd3ab873c78ee314ccdecbe14b3f260dde18f8f4",
+                "file_url": "https://huggingface.co/api/models/amd/Qwen3.8-27B_gpuep_1.0_gpu_128/tree/fd3ab873c78ee314ccdecbe14b3f260dde18f8f4",
+                "size": 16883868483,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {

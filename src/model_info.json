@@ -4839,15 +4839,9 @@
         },
         {
             "type": "file",
-            "oid": "4c0f3cce8540e83fd5f2f4250e033801d970d298",
-            "size": 3520,
+            "oid": "3590cd6cebbef22a0afb34bdc023431243630aa0",
+            "size": 3521,
             "path": "genai_config.json"
-        },
-        {
-            "type": "file",
-            "oid": "4c0f3cce8540e83fd5f2f4250e033801d970d298",
-            "size": 3520,
-            "path": "genai_config_AMDGPU.json"
         },
         {
             "type": "file",
@@ -4887,14 +4881,14 @@
         },
         {
             "type": "file",
-            "oid": "711cf69902abd2d03ab2f07aba0a23c417efe6e1",
-            "size": 11071263,
+            "oid": "67741b04f23bfdb46501f748ce27865ec82eccfb",
+            "size": 19989343,
             "lfs": {
-                "oid": "6f57b7081304082fec953d5087f68107c261685f3d73f816233acffb088f8268",
-                "size": 11071263,
+                "oid": "87a7830d63fcf43bf241c3c5242e96e62dd3fdc29224ca26fed8ea333db72de4",
+                "size": 19989343,
                 "pointerSize": 133
             },
-            "xetHash": "4deacc0fb9e2faddf6f5309fead9791d5d87ffca69e9568fad47ab88c905f46f",
+            "xetHash": "458bcbf483ed805b4297af928f717e64bd00c633a07be5fae5717cacbd48e2ef",
             "path": "tokenizer.json"
         },
         {
