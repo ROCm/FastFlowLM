@@ -348,6 +348,31 @@ struct qwen3_5vl_linear_block_prefill_context{
             && desc->linear_num_v_heads % 8 == 0;
 #endif
     }
+    // ab_fast: alpha and beta of RB rows in one pass, four outputs at a time (each x and weight load used RB / 4 times);
+    // the same per-lane products and sums as _cpu_mm, so bit-identical. QWEN35_NO_AB_FAST=1: _cpu_mm.
+    bool ab_fast = std::getenv("QWEN35_NO_AB_FAST") == nullptr;
+    /// rows [row, row + RB) of alpha (ap) and beta (bp), H outputs each, from x (row i0 at x + i0 * D)
+    template <int RB>
+    void ab_mm(float* ap, float* bp, const bf16* wa, const bf16* wb, const bf16* x, int row, int i0, int H) const {
+        const int K = desc->D;
+        for (int o = 0; o < 2 * H; o += 4) {
+            const bf16* w = (o < H ? wa + (size_t)o * K : wb + (size_t)(o - H) * K);
+            float* y = (o < H ? ap + o : bp + (o - H));
+            __m512 acc[RB][4];
+            for (int r = 0; r < RB; r++)
+                for (int j = 0; j < 4; j++) acc[r][j] = _mm512_setzero_ps();
+            for (int k = 0; k < K; k += 16) {
+                __m512 wv[4];
+                for (int j = 0; j < 4; j++) wv[j] = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(w + (size_t)j * K + k)));
+                for (int r = 0; r < RB; r++) {
+                    const __m512 xv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(x + (size_t)(i0 + r) * K + k)));
+                    for (int j = 0; j < 4; j++) acc[r][j] = _mm512_fmadd_ps(xv, wv[j], acc[r][j]);
+                }
+            }
+            for (int r = 0; r < RB; r++)
+                for (int j = 0; j < 4; j++) y[(size_t)(row + r) * H + j] = _mm512_reduce_add_ps(acc[r][j]);
+        }
+    }
     /// alpha / beta of rows [r0, r1) of the normed x (xn) into alpha_beta; last: r1 = L, the padding rows the delta net
     /// reads too (raw 0, activated) and the sync. False (nothing done) when alpha_beta is not sized for L yet.
     bool ab_rows(const bf16* xn, int r0, int r1, int L, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu,
@@ -367,7 +392,12 @@ struct qwen3_5vl_linear_block_prefill_context{
         for (int t = 0; t < T; t++) {
             const int a = r0 + t * per, b = std::min(r2, a + per), m = std::min(b, r1) - a;
             if (a >= b) continue;
-            if (m > 0) {
+            if (m > 0 && ab_fast && desc->D % 16 == 0 && H % 4 == 0) {
+                const bf16* x = xn + (size_t)a * desc->D;
+                int i = 0;
+                for (; i + 4 <= m; i += 4) ab_mm<4>(ap, bp, alpha_proj_cpu.data(), beta_proj_cpu.data(), x, a + i, i, H);
+                for (; i < m; i++) ab_mm<1>(ap, bp, alpha_proj_cpu.data(), beta_proj_cpu.data(), x, a + i, i, H);
+            } else if (m > 0) {
                 cpu_func::_cpu_mm<bf16>(ap + (size_t)a * H, alpha_proj_cpu.data(), (bf16*)xn + (size_t)a * desc->D, m, desc->D, H);
                 cpu_func::_cpu_mm<bf16>(bp + (size_t)a * H, beta_proj_cpu.data(), (bf16*)xn + (size_t)a * desc->D, m, desc->D, H);
             }
