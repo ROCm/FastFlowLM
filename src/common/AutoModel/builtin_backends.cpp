@@ -85,6 +85,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_npu>(registry, "qwen3");
     RegisterFlm<qwen3_npu>(registry, "qwen3-it");
     RegisterFlm<qwen3_npu>(registry, "qwen3-tk");
+    RegisterFlm<qwen3_npu>(registry, "qwen3-reranker");
     RegisterFlm<qwen3vl_npu>(registry, "qwen3vl");
     RegisterFlm<qwen3vl_flash>(registry, "qwen3vl-flash");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5");
