@@ -251,6 +251,20 @@ void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int
     const int k = (int)(std::find(qwen35_spec::TAP_LAYER, qwen35_spec::TAP_LAYER + qwen35_spec::NTAP, layer_idx) - qwen35_spec::TAP_LAYER);
     if (k == qwen35_spec::NTAP) return;
     const int from = std::max(0, L_in - qwen35_spec::TAP_WINDOW);
+#if !defined(FLM_USE_HRX)
+    // the prime's rows [pos0 + from, pos0 + L_in) (spec_prime's lo / hi): the tap packed into the prime's x while the
+    // array runs the next layers, instead of all taps after the last one; QWEN35_NO_PRIME_PACK_AHEAD=1 off
+    static const bool no_pack_ahead = std::getenv("QWEN35_NO_PRIME_PACK_AHEAD") != nullptr;
+    if (s.prime && !s.df_broken && !no_pack_ahead && L_in - from >= s.prime_min_rows) {
+        try {
+            s.prime->pack_tap(k, hs + (size_t)from * qwen35_spec::D, pos0 + from, pos0 + L_in, [&s](int pos) { return s.tap_row(pos); });
+        } catch (const std::exception& ex) {
+            header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime failed, 8-row runs from now on (") + ex.what() + ")");
+            s.prime.reset();
+        }
+    }
+    if (!s.prime || s.df_broken || no_pack_ahead || L_in - from < s.prime_min_rows)
+#endif
     for (int l = from; l < L_in; l++)
         std::memcpy(s.tap_row(pos0 + l) + (size_t)k * qwen35_spec::D, hs + (size_t)l * qwen35_spec::D, qwen35_spec::D * sizeof(bf16));
     if (k == qwen35_spec::NTAP - 1) {
