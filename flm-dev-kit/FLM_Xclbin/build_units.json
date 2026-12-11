@@ -261,6 +261,24 @@
         "xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B"
       ]
     },
+    "Gemma4/mtp_assistant": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_mtp_assistant"
+      ]
+    },
+    "Gemma4/mtp_assistant_attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_mtp_assistant_attention"
+      ]
+    },
+    "Gemma4/mtp_assistant_ops": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_mtp_assistant_ops"
+      ]
+    },
     "Gemma4/verify_decoding": {
       "model_types": [
         "GEMMA4_E4B"

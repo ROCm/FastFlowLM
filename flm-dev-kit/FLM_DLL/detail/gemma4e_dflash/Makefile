@@ -43,6 +43,7 @@ CXX_FLAGS += $(FLM_MARCH) -ffast-math
 CXX_FLAGS += -fmax-errors=1
 CXX_FLAGS += -I../../include
 CXX_FLAGS += -I../q4nx
+CXX_FLAGS += -I../../../aie2p-launchlib/launchlib/include
 ifeq ($(FLM_USE_HRX),1)
 include ../../hrx.mk
 CXX_FLAGS += $(HRX_INC)
@@ -120,6 +121,10 @@ directories:
 	mkdir -p $(FINAL_LIB_DIR)
 	mkdir -p $(BIN_DIR)
 	mkdir -p $(LIB_DIR)
+
+# Ordered FP32 accumulation and RNE BF16 rounding in host MTP layers require -fno-fast-math.
+$(LIB_DIR)/mtp_draft.o: mtp_draft.cpp | directories
+	$(CXX) $(CXX_FLAGS) -fno-fast-math -c -o $@ $<
 
 $(LIB_DIR)/%.o: %.cpp | directories
 	$(CXX) $(CXX_FLAGS) -c -o $@ $<

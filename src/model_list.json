@@ -620,6 +620,81 @@
                 "footprint": 8.7
             }
         },
+        "gemma4-mtp": {
+            "e4b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Gemma4-E4B-MTP-NPU2",
+                "base_model": "gemma4-it:e4b",
+                "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-MTP-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-MTP-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-MTP-NPU2",
+                "size": 159140750,
+                "flm_min_version": "1.0.16",
+                "files": [
+                    "config.json",
+                    "mtp_weight.q4nx"
+                ],
+                "vlm": true,
+                "asr": true,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "gemma4e-dflash",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "8B+0.08B",
+                    "quantization_level": "Q4_1"
+                },
+                "label": [
+                    "audio",
+                    "vision",
+                    "reasoning",
+                    "tool-calling",
+                    "chat-transcription",
+                    "speculative"
+                ],
+                "footprint": 8.9
+            }
+        },
+        "gemma4e-mtp-flash": {
+            "e4b": {
+                "supported_platforms": ["aie2p"],
+                "name": "Gemma4-E4B-MTP-NPU2",
+                "base_model": "gemma4-it:e4b",
+                "url": "https://huggingface.co/FastFlowLM/Gemma4-E4B-MTP-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E4B-MTP-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Gemma4-E4B-MTP-NPU2",
+                "size": 159140750,
+                "flm_min_version": "1.0.16",
+                "files": [
+                    "config.json",
+                    "mtp_weight.q4nx"
+                ],
+                "vlm": true,
+                "asr": true,
+                "default_context_length": 1024,
+                "max_prefill_len": 1024,
+                "details": {
+                    "format": "NPU2",
+                    "family": "gemma4e-dflash-flash",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "8B+0.08B",
+                    "quantization_level": "Q4_1"
+                },
+                "label": [
+                    "audio",
+                    "vision",
+                    "reasoning",
+                    "chat-transcription",
+                    "single-turn",
+                    "speculative"
+                ],
+                "footprint": 8.9
+            }
+        },
         "gemma4e-flash": {
             "e2b": {
                 "supported_platforms": ["aie2p"],
