@@ -4,6 +4,8 @@
 #ifndef __GDN_CHUNKED_H__
 #define __GDN_CHUNKED_H__
 
+#include <bit>
+
 // Chunked GateDeltaNet prefill: one CT block of C = 16 tokens at a time instead
 // of one token at a time. Same unit as the per-token kernel (one v-head, one
 // 32-wide V slice), same buffers, locks and DMA; only the core function differs.
@@ -48,6 +50,21 @@
 #ifndef GDN_TRI_V2
 #define GDN_TRI_V2 1
 #endif
+// Timing experiments only (wrong output): 1 skips the block math, 2 also the state conversions and the S copy-out.
+#ifndef GDN_SKIP_MATH
+#define GDN_SKIP_MATH 0
+#endif
+// 1 = the products over DK or over the block (K K^T, Q K^T, K H, Q H and the state update) on the bfp16 matrix unit,
+// operands as hi + lo bfp16 pairs; the state is then kept as fp32 H^T 8 x 8 tiles inside a head. 0 = the 32-lane MACs.
+#ifndef GDN_MMUL
+#define GDN_MMUL 0
+#endif
+// GDN_MMUL: 1 = the Q tiles of Q H as hi + lo bfp16 (bf16-exact), 0 = hi only (the bfp16 block exponent costs the
+// smaller elements of each 8-group their low bits; out relL2 2.5e-3 -> 2.9e-3 on the unit test). K H always takes K's
+// hi part only: it reaches the output through the state update, where the difference does not show (S relL2 same).
+#ifndef GDN_XLO
+#define GDN_XLO 1
+#endif
 
 namespace gdn_chunk {
 
@@ -69,15 +86,24 @@ alignas(64) float gdn_p[C * C];
 // Per-token fp32 scalars, one 16-lane row each.
 alignas(64) float gdn_sc[5 * C];
 // Their bf16 limbs, one 16-lane row each.
-alignas(64) bfloat16 gdn_lb[13 * C];
-
 constexpr int SC_ALPHA = 0, SC_BETA = 16, SC_E = 32, SC_BE = 48, SC_DC = 64;
 // limb rows of gdn_lb
 constexpr int LB_BETA = 0;   // 3 limbs
 constexpr int LB_BE   = 3;   // 3 limbs
+#if GDN_MMUL
+// no E limbs: the MMUL pass 3 has no decay term (the data memory is full, these 96 bytes hold the scale s)
+#ifdef GDN_DECAY_VENDOR
+#error "GDN_MMUL needs the default decay section"
+#endif
+constexpr int LB_DC   = 6;   // 2 limbs
+constexpr int LB_ES   = 8;   // 2 limbs, E / sqrt(DK)
+alignas(64) bfloat16 gdn_lb[10 * C];
+#else
 constexpr int LB_E    = 6;   // 3 limbs (the 3rd only for eC)
 constexpr int LB_DC   = 9;   // 2 limbs
 constexpr int LB_ES   = 11;  // 2 limbs, E / sqrt(DK)
+alignas(64) bfloat16 gdn_lb[13 * C];
+#endif
 
 using acc32 = aie::accum<accfloat, 32>;
 using vbf   = aie::vector<bfloat16, 32>;
@@ -134,6 +160,166 @@ inline void state_from_hilo(float* S)
     }
 }
 
+#if GDN_MMUL
+// mac_8x8_8x8T: C[m][n] += sum_k A[m][k] B[n][k], A and B 8 x 8 row-major tiles in bfp16 (one exponent per row of 8
+// k values, int8 mantissas). An fp32 tile x enters as hi = bfp16(x) and lo = bfp16(x - hi), x - hi formed exactly as
+// x minus hi times the identity; a product is lo*hi + hi*lo + hi*hi (~2^-14 of the largest element of each row).
+using v64b  = aie::vector<bfloat16, 64>;
+using v64f  = aie::vector<float, 64>;
+using acc64 = aie::accum<accfloat, 64>;
+struct bfp2 {
+    v64bfp16ebs8 h, l;
+};
+
+alignas(64) bfloat16 gdn_eye[64] = {
+    1, 0, 0, 0, 0, 0, 0, 0,  0, 1, 0, 0, 0, 0, 0, 0,  0, 0, 1, 0, 0, 0, 0, 0,  0, 0, 0, 1, 0, 0, 0, 0,
+    0, 0, 0, 0, 1, 0, 0, 0,  0, 0, 0, 0, 0, 1, 0, 0,  0, 0, 0, 0, 0, 0, 1, 0,  0, 0, 0, 0, 0, 0, 0, 1};
+
+// The state is kept scaled, H = s * Hs: a block multiplies s by its decay eC (the products with H take s as a factor
+// of their per-token scalars, the update adds Vn'^T K / s), so H itself is never multiplied by eC. Once s falls below
+// 2^-90, its power of two moves into Hs (pass 3 first subtracts it from the exponents) and s keeps the mantissa.
+float gdn_s = 1.0f;     // s
+int gdn_rd = 0;         // that power of two as an exponent-field difference, (-log2) << 23
+bool gdn_renorm = false;
+
+inline __attribute__((always_inline)) v64bfp16ebs8 eye_bfp() { return ::to_v64bfp16ebs8(acc64(aie::load_v<64>(gdn_eye))); }
+
+inline __attribute__((always_inline)) bfp2 split64(acc64 x, v64bfp16ebs8 eye)
+{
+    bfp2 r;
+    r.h = ::to_v64bfp16ebs8(x);
+    acc64 d = ::msc_8x8_8x8T(r.h, eye, x);
+    r.l = ::to_v64bfp16ebs8(d);
+    return r;
+}
+
+inline __attribute__((always_inline)) acc64 mac3(const bfp2& a, const bfp2& b, acc64 c)
+{
+    c = ::mac_8x8_8x8T(a.l, b.h, c);
+    c = ::mac_8x8_8x8T(a.h, b.l, c);
+    return ::mac_8x8_8x8T(a.h, b.h, c);
+}
+
+// 8 x 8 tile at p, rows `stride` elements apart
+template <typename T>
+inline __attribute__((always_inline)) aie::vector<T, 64> ld_tile(const T* p, int stride)
+{
+    aie::vector<T, 64> t;
+    AIE_LOOP_UNROLL_FULL
+    for (int r = 0; r < 8; r++) t.insert(r, aie::load_v<8>(p + r * stride));
+    return t;
+}
+
+template <typename T>
+inline __attribute__((always_inline)) void st_tile(T* p, int stride, aie::vector<T, 64> t)
+{
+    AIE_LOOP_UNROLL_FULL
+    for (int r = 0; r < 8; r++) aie::store_v(p + r * stride, t.template extract<8>(r));
+}
+
+// Exact 8 x 8 fp32 transpose: the low and the high 16 bits of each element transposed as two 16-bit planes.
+inline __attribute__((always_inline)) v64f tr8f(v64f x)
+{
+    aie::vector<uint16, 128> u = x.template cast_to<uint16>();
+    auto [lo, hi] = aie::interleave_unzip(u.template extract<64>(0), u.template extract<64>(1), 1);
+    auto [a, b] = aie::interleave_zip(aie::transpose(lo, 8, 8), aie::transpose(hi, 8, 8), 1);
+    return aie::concat(a, b).template cast_to<float>();
+}
+
+// a0, a1 = X H for the token block at xt and the V blocks vb0, vb0 + 1 (H^T tiles), over the DK column blocks. Two
+// accumulators leave three of the five 64-lane registers for the splits, so the iterations overlap.
+template <bool XLO>
+inline __attribute__((always_inline)) void xh_pair(const bfloat16* xt, int row, const float* S, int vb0, v64bfp16ebs8 eye,
+                                                   acc64& a0, acc64& a1)
+{
+    a0 = aie::zeros<accfloat, 64>();
+    a1 = aie::zeros<accfloat, 64>();
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(DK / 8, DK / 8)
+    for (int cb = 0; cb < DK / 8; cb++) {
+        const float* h = S + 256 * cb + 64 * vb0;
+        if constexpr (XLO) {
+            const bfp2 x = split64(acc64(ld_tile(xt + 8 * cb, row)), eye);
+            a0 = mac3(x, split64(acc64(aie::load_v<64>(h)), eye), a0);
+            a1 = mac3(x, split64(acc64(aie::load_v<64>(h + 64)), eye), a1);
+        } else {
+            const v64bfp16ebs8 x = ::to_v64bfp16ebs8(acc64(ld_tile(xt + 8 * cb, row)));
+            const bfp2 h0 = split64(acc64(aie::load_v<64>(h)), eye), h1 = split64(acc64(aie::load_v<64>(h + 64)), eye);
+            a0 = ::mac_8x8_8x8T(x, h0.h, ::mac_8x8_8x8T(x, h0.l, a0));
+            a1 = ::mac_8x8_8x8T(x, h1.h, ::mac_8x8_8x8T(x, h1.l, a1));
+        }
+    }
+}
+
+// out (8 rows, VS apart) = X H for the token block at xt. Not inlined: inside block() the register allocation of the
+// loop depends on the surrounding code (it spilled operands once the decay section changed).
+template <bool XLO>
+__attribute__((noinline)) void xh_tb(const bfloat16* xt, int row, const float* S, float* out)
+{
+    const v64bfp16ebs8 eye = eye_bfp();
+    for (int vp = 0; vp < 2; vp++) {
+        acc64 a0, a1;
+        xh_pair<XLO>(xt, row, S, 2 * vp, eye, a0, a1);
+        st_tile(out + 16 * vp, VS, a0.template to_vector<float>());
+        st_tile(out + 16 * vp + 8, VS, a1.template to_vector<float>());
+    }
+}
+
+// S <- 2^-k S element-wise, rd = k << 23 > 0, by the exponent field; an element that would go subnormal becomes 0
+__attribute__((noinline)) void scale_state_pow2(float* S, int rd)
+{
+    using vi = aie::vector<int32, 32>;
+    const vi d = aie::broadcast<int32, 32>(rd), em = aie::broadcast<int32, 32>(0x7F800000);
+    int32* p = reinterpret_cast<int32*>(S);
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(VS * DK / 32, VS * DK / 32)
+    for (int i = 0; i < VS * DK / 32; i++) {
+        const vi h = aie::load_v<32>(p + 32 * i);
+        aie::store_v(p + 32 * i, aie::select(aie::zeros<int32, 32>(), aie::sub(h, d), aie::gt(aie::bit_and(h, em), d)));
+    }
+}
+
+// S <- f S element-wise, fp32 x fp32 as limb products
+__attribute__((noinline)) void scale_state(float* S, float f)
+{
+    const bf16_limb::limbs3<32> fl = bf16_limb::split_f32_3(aie::broadcast<float, 32>(f));
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(VS * DK / 32, VS * DK / 32)
+    for (int i = 0; i < VS * DK / 32; i++) {
+        const vf h = aie::load_v<32>(S + 32 * i);
+        aie::store_v(S + 32 * i, bf16_limb::mac_limbs3_tri(aie::zeros<accfloat, 32>(), bf16_limb::split_f32_3(h), fl)
+                                     .template to_vector<float>());
+    }
+}
+
+// S rows (H, c-major, 32 floats each) <-> H^T tiles, in place: tile (vb, cb) = (H[8 cb .. +7][8 vb .. +7])^T at
+// 256 cb + 64 vb, the same 1 KB as the 8 rows it comes from.
+inline void state_to_tiles(float* S)
+{
+    for (int cb = 0; cb < DK / 8; cb++) {
+        float* p = S + 256 * cb;
+        v64f t0 = ld_tile(p, VS), t1 = ld_tile(p + 8, VS), t2 = ld_tile(p + 16, VS), t3 = ld_tile(p + 24, VS);
+        aie::store_v(p, tr8f(t0));
+        aie::store_v(p + 64, tr8f(t1));
+        aie::store_v(p + 128, tr8f(t2));
+        aie::store_v(p + 192, tr8f(t3));
+    }
+}
+
+inline void state_from_tiles(float* S)
+{
+    for (int cb = 0; cb < DK / 8; cb++) {
+        float* p = S + 256 * cb;
+        v64f t0 = tr8f(aie::load_v<64>(p)), t1 = tr8f(aie::load_v<64>(p + 64));
+        v64f t2 = tr8f(aie::load_v<64>(p + 128)), t3 = tr8f(aie::load_v<64>(p + 192));
+        st_tile(p, VS, t0);
+        st_tile(p + 8, VS, t1);
+        st_tile(p + 16, VS, t2);
+        st_tile(p + 24, VS, t3);
+    }
+}
+#endif
+
 // Rows n..C-1 of a partial block become no-op tokens: q = k = v = 0, alpha = 1,
 // beta = 0. They then add nothing to O or H, and the decay products stop at n-1.
 inline void pad_tail(bfloat16* Q, bfloat16* K, bfloat16* V, int row, int n)
@@ -173,7 +359,32 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
     // Row i: the 16 dot products (32-lane partial sums each) are folded into one
     // 16-lane vector by a shuffle-add tree instead of 16 separate reductions.
     // Entries j > i come out 0 or are masked by the decay rows below.
-#if GDN_GRAM_V2
+#if GDN_MMUL
+    // 8 x 8 tiles (token block i, token block j) over the 16 column blocks of DK; the tile above the diagonal is 0.
+    {
+        const v64bfp16ebs8 eye = eye_bfp();
+        for (int m = 0; m < 2; m++) {
+            const bfloat16* X = m ? Q : K;
+            acc64 g00 = aie::zeros<accfloat, 64>(), g10 = aie::zeros<accfloat, 64>(), g11 = aie::zeros<accfloat, 64>();
+            AIE_PREPARE_FOR_PIPELINING
+            AIE_LOOP_RANGE(DK / 8, DK / 8)
+            for (int cb = 0; cb < DK / 8; cb++) {
+                const bfp2 k0 = split64(acc64(ld_tile(K + 8 * cb, row)), eye);
+                const bfp2 k1 = split64(acc64(ld_tile(K + 8 * row + 8 * cb, row)), eye);
+                const bfp2 x0 = m ? split64(acc64(ld_tile(X + 8 * cb, row)), eye) : k0;
+                const bfp2 x1 = m ? split64(acc64(ld_tile(X + 8 * row + 8 * cb, row)), eye) : k1;
+                g00 = mac3(x0, k0, g00);
+                g10 = mac3(x1, k0, g10);
+                g11 = mac3(x1, k1, g11);
+            }
+            float* G = m ? gdn_p : gdn_a;
+            st_tile(G, C, g00.template to_vector<float>());
+            st_tile(G + 8, C, aie::zeros<float, 64>());
+            st_tile(G + 8 * C, C, g10.template to_vector<float>());
+            st_tile(G + 8 * C + 8, C, g11.template to_vector<float>());
+        }
+    }
+#elif GDN_GRAM_V2
     // K K^T and Q K^T in two separate sweeps, each column group's partial fold parked in gdn_y (free until the decay
     // rows): with both matrices and all four groups live at once the row spilled most of its registers.
     for (int m = 0; m < 2; m++) {
@@ -302,6 +513,32 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
         const bf16_limb::limbs3<16> a0{bc16(gdn_lb[LB_DC * C]), bc16(gdn_lb[(LB_DC + 1) * C]), bc16(gdn_lb[(LB_DC + 2) * C])};
         v16 e = bf16_limb::mac_limbs3_tri(aie::zeros<accfloat, 16>(), el, a0).template to_vector<float>();
         aie::store_v(gdn_sc + SC_E, e);
+#if GDN_MMUL
+        // H = s Hs: the products with H take E s (beta E s, E s / sqrt(DK)), the update dC / s_new, s_new = s eC
+        // All in vector registers: scalar float math would link the soft-float routines (~2 KB of program memory).
+        {
+            auto mulf = [](v16 a, v16 b) {
+                return bf16_limb::mac_limbs3_tri(aie::zeros<accfloat, 16>(), bf16_limb::split_f32_3(a), bf16_limb::split_f32_3(b))
+                    .template to_vector<float>();
+            };
+            const v16 s = aie::broadcast<float, 16>(gdn_s);
+            v16 sn = mulf(s, aie::broadcast<float, 16>(e[C - 1]));
+            // s >= 0: on the bits, below 2^-90 (exponent field 37) s keeps its mantissa, its power of two goes to Hs
+            const int sb = std::bit_cast<int>(float(sn[0]));
+            gdn_renorm = sb < (37 << 23);
+            if (gdn_renorm) {
+                gdn_rd = (127 << 23) - (sb & 0x7F800000);
+                sn = aie::broadcast<float, 16>(std::bit_cast<float>((sb & 0x007FFFFF) | (127 << 23)));
+            }
+            gdn_s = sn[0];
+            // 1 / s_new: Newton y <- y (2 - s y) from the exponent-reflected seed (within 12%), 3 steps to ~1e-7
+            v16 inv = aie::sub(aie::broadcast<int32, 16>(0x7EF311C3), sn.template cast_to<int32>()).template cast_to<float>();
+            const v16 two = aie::broadcast<float, 16>(2.0f);
+            for (int it = 0; it < 3; it++) inv = mulf(inv, aie::sub(two, mulf(sn, inv)));
+            e = mulf(e, s);
+            aie::store_v(gdn_sc + SC_DC, mulf(aie::load_v<16>(gdn_sc + SC_DC), inv));
+        }
+#endif
         const bf16_limb::limbs3<16> el2 = bf16_limb::split_f32_3(e);
         const bf16_limb::limbs3<16> bt{aie::load_v<16>(gdn_lb + LB_BETA * C), aie::load_v<16>(gdn_lb + (LB_BETA + 1) * C),
                                        aie::load_v<16>(gdn_lb + (LB_BETA + 2) * C)};
@@ -310,7 +547,9 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
         v16 es = bf16_limb::mac_limbs3_tri(aie::zeros<accfloat, 16>(), el2, sl16).template to_vector<float>();
 
         l3(SC_BE, LB_BE, 3);
+#if !GDN_MMUL
         l3(SC_E, LB_E, 3);
+#endif
         l3(SC_DC, LB_DC, 2);
         bf16_limb::limbs3<C> esl = bf16_limb::split_f32_3(es);
         aie::store_v(gdn_lb + LB_ES * C, esl.l0);
@@ -366,6 +605,22 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
 #endif
 
     // ---- pass 1: K H, Y = beta V - (beta E) K H ----
+#if GDN_MMUL
+    // K H tiles (token block, V block) into gdn_y rows, then Y in place.
+    {
+        for (int tb = 0; tb < 2; tb++) xh_tb<false>(K + 8 * tb * row, row, S, gdn_y + 8 * tb * VS);
+        for (int t = 0; t < C; t++) {
+            vf kh = aie::load_v<32>(gdn_y + t * VS);
+            vbf v = aie::load_v<32>(V + t * row + v_off);
+            bf16_limb::limbs3<32> b{limb(LB_BETA, t), limb(LB_BETA + 1, t), limb(LB_BETA + 2, t)};
+            bf16_limb::limbs3<32> be{limb(LB_BE, t), limb(LB_BE + 1, t), limb(LB_BE + 2, t)};
+            acc32 y = aie::zeros<accfloat, 32>();
+            y = bf16_limb::mac_limbs_bf16(y, b, v);
+            y = bf16_limb::msc_limbs3_f32_tri(y, be, kh);
+            aie::store_v(gdn_y + t * VS, y.template to_vector<float>());
+        }
+    }
+#else
     // One accumulator per token (hi and lo products summed in it): 4 live
     // accumulators fit the register file, 8 spill.
     for (int tg = 0; tg < C; tg += 4) {
@@ -405,6 +660,7 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
             aie::store_v(gdn_y + t * VS, y.template to_vector<float>());
         }
     }
+#endif
 
     // ---- Vn = (I + A)^-1 Y, row by row, in place as [hi | lo] ----
 #if GDN_TRI_V2
@@ -474,6 +730,41 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
 #endif
 
     // ---- pass 2: O = E (Q H) + P Vn ----
+#if GDN_MMUL
+    // Q H tiles of one token block into gdn_a rows (A is no longer needed), then P Vn as in the 32-lane form.
+    {
+        for (int tb = 0; tb < 2; tb++) {
+            xh_tb<GDN_XLO>(Q + 8 * tb * row, row, S, gdn_a);
+            for (int tg = 8 * tb; tg < 8 * tb + 8; tg += 4) {
+                acc32 o[4];
+                AIE_LOOP_UNROLL_FULL
+                for (int u = 0; u < 4; u++) {
+                    const int t = tg + u;
+                    auto q = bf16_limb::split_f32(aie::load_v<32>(gdn_a + (t - 8 * tb) * VS));
+                    o[u] = aie::mul(limb(LB_ES + 1, t), q.first);
+                    o[u] = aie::mac(o[u], limb(LB_ES, t), q.second);
+                    o[u] = aie::mac(o[u], limb(LB_ES, t), q.first);
+                }
+                AIE_PREPARE_FOR_PIPELINING
+                AIE_LOOP_RANGE(4, C)
+                for (int j = 0; j < tg + 4; j++) {
+                    vbf vh = aie::load_v<32>(yb + j * 64);
+                    vbf vl = aie::load_v<32>(yb + j * 64 + 32);
+                    AIE_LOOP_UNROLL_FULL
+                    for (int u = 0; u < 4; u++) {
+                        const int f = mat_hi(tg + u, j);
+                        vbf ph = bc(Pb[f]);
+                        o[u] = aie::mac(o[u], bc(Pb[f + 32]), vh);
+                        o[u] = aie::mac(o[u], ph, vl);
+                        o[u] = aie::mac(o[u], ph, vh);
+                    }
+                }
+                AIE_LOOP_UNROLL_FULL
+                for (int u = 0; u < 4; u++) aie::store_v(out + (tg + u) * VS, o[u].template to_vector<bfloat16>());
+            }
+        }
+    }
+#else
     for (int tg = 0; tg < C; tg += 4) {
         acc32 ah[4];
         AIE_LOOP_UNROLL_FULL
@@ -561,7 +852,59 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
         }
 #endif
     }
+#endif
 
+#if GDN_MMUL
+    // ---- Vn' = dC * Vn as fp32 rows, 0..7 in gdn_a and 8..15 in gdn_p (both free now) ----
+    for (int t = 0; t < C; t++) {
+        vbf vh = aie::load_v<32>(yb + t * 64);
+        vbf vl = aie::load_v<32>(yb + t * 64 + 32);
+        acc32 acc = aie::mul(limb(LB_DC + 1, t), vh);
+        acc = aie::mac(acc, limb(LB_DC, t), vl);
+        acc = aie::mac(acc, limb(LB_DC, t), vh);
+        aie::store_v((t < 8 ? gdn_a : gdn_p) + (t & 7) * VS, acc.template to_vector<float>());
+    }
+
+    // ---- pass 3: Hs^T <- Hs^T + Vn'^T K, tile by tile (the decay lives in s, Vn' carries dC / s_new) ----
+    {
+        const v64bfp16ebs8 eye = eye_bfp();
+        // Vn'^T tiles (V block, token block) as hi, lo bfp16 into gdn_y (Vn is no longer needed)
+        {
+            aie::block_vector_output_buffer_stream<bfp16ebs8, 64> wo(reinterpret_cast<bfp16ebs8*>(gdn_y));
+            for (int vb = 0; vb < VS / 8; vb++) {
+                AIE_LOOP_UNROLL_FULL
+                for (int tb = 0; tb < 2; tb++) {
+                    const bfp2 s = split64(acc64(tr8f(ld_tile((tb ? gdn_p : gdn_a) + 8 * vb, VS))), eye);
+                    wo << s.h;
+                    wo << s.l;
+                }
+            }
+        }
+        if (gdn_renorm) scale_state_pow2(S, gdn_rd);
+        AIE_LOOP_RANGE(DK / 8, DK / 8)
+        for (int cb = 0; cb < DK / 8; cb++) {
+            const bfp2 k0 = split64(acc64(aie::transpose(ld_tile(K + 8 * cb, row), 8, 8)), eye);
+            const bfp2 k1 = split64(acc64(aie::transpose(ld_tile(K + 8 * row + 8 * cb, row), 8, 8)), eye);
+            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> vs(reinterpret_cast<const bfp16ebs8*>(gdn_y));
+            // all loads, then the MACs, then the stores: a store ahead of a pop would order the pops after it
+            float* hp = S + 256 * cb;
+            acc64 a[VS / 8];
+            AIE_LOOP_UNROLL_FULL
+            for (int vb = 0; vb < VS / 8; vb++) a[vb] = acc64(aie::load_v<64>(hp + 64 * vb));
+            AIE_LOOP_UNROLL_FULL
+            for (int vb = 0; vb < VS / 8; vb++) {
+                bfp2 v0, v1;
+                v0.h = vs.pop();
+                v0.l = vs.pop();
+                v1.h = vs.pop();
+                v1.l = vs.pop();
+                a[vb] = mac3(v1, k1, mac3(v0, k0, a[vb]));
+            }
+            AIE_LOOP_UNROLL_FULL
+            for (int vb = 0; vb < VS / 8; vb++) aie::store_v(hp + 64 * vb, a[vb].template to_vector<float>());
+        }
+    }
+#else
     // ---- Vn' = dC * Vn, in place ----
     for (int t = 0; t < C; t++) {
         vbf vh = aie::load_v<32>(yb + t * 64);
@@ -615,6 +958,7 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
             for (int r = 0; r < 4; r++) store_hilo(Sb + (c + r) * 64, a[r].template to_vector<float>());
         }
     }
+#endif
 }
 
 // Same as determine_ping_pong_buffer in the kernel .cc.
@@ -647,7 +991,13 @@ inline __attribute__((always_inline)) void run(float* S_in_chunk,
 
     for (int head_idx = 0; head_idx < rtp_buffer[0]; head_idx++) {
         acquire_greater_equal(S_IN_con, 1);
-        state_to_hilo(S_in_chunk);
+#if GDN_MMUL
+        if (GDN_SKIP_MATH < 2) state_to_tiles(S_in_chunk);
+        gdn_s = 1.0f;
+        gdn_renorm = false;
+#else
+        if (GDN_SKIP_MATH < 2) state_to_hilo(S_in_chunk);
+#endif
 
         for (int MT_L_idx = 0; MT_L_idx < rtp_buffer[1]; MT_L_idx += MT_L_size) {
             for (int ct = 0; ct < MT_L_size; ct += CT_L_size) {
@@ -662,7 +1012,7 @@ inline __attribute__((always_inline)) void run(float* S_in_chunk,
                 acquire_greater_equal(K_con, 1);
                 acquire_greater_equal(V_con, 1);
                 acquire_greater_equal(O_prod, 1);
-                if (n > 0) {
+                if (GDN_SKIP_MATH == 0 && n > 0) {
                     // ROW, not row: a constant stride turns the strided scalar loads into fixed offsets
                     if (n < C) pad_tail(q, k, v, ROW, n);
                     block<FAST>(q, k, v, ROW, chunk_idx * VS, S_in_chunk, o, inv_sqrt_DH);
@@ -674,11 +1024,19 @@ inline __attribute__((always_inline)) void run(float* S_in_chunk,
             }
         }
 
-        state_from_hilo(S_in_chunk);
+#if GDN_MMUL
+        if (GDN_SKIP_MATH < 2) {
+            scale_state(S_in_chunk, gdn_s);
+            state_from_tiles(S_in_chunk);
+        }
+#else
+        if (GDN_SKIP_MATH < 2) state_from_hilo(S_in_chunk);
+#endif
         for (int i = 0; i < iter_for_send_S; i++) {
             bfloat16* o = pick(out_ping, out_pong, &ping_pong_flag[4]);
             acquire_greater_equal(O_prod, 1);
-            copy_float_to_float<S_elements_per_iteration, 32>((float*)o, S_in_chunk + i * S_elements_per_iteration);
+            if (GDN_SKIP_MATH < 2)
+                copy_float_to_float<S_elements_per_iteration, 32>((float*)o, S_in_chunk + i * S_elements_per_iteration);
             release(O_con, 1);
         }
         release(S_IN_prod, 1);
