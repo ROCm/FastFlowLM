@@ -988,7 +988,8 @@ struct qwen3_5vl_attn_block_prefill_context{
         auto sigmoid_g = [&]() {
             const int n = L * (int)desc->DQ;
             const int chunk = 16 * 4096;
-            #pragma omp parallel for num_threads(host_threads) schedule(static)
+            const int nt = host_threads;  // a local: MSVC's OpenMP cannot name a member inside a lambda
+            #pragma omp parallel for num_threads(nt) schedule(static)
             for (int c = out_from * (int)desc->DQ; c < n; c += chunk)
                 cpu_func::_sigmoid(g_sigmoid.data() + c, g.data() + c, std::min(chunk, n - c));
         };
