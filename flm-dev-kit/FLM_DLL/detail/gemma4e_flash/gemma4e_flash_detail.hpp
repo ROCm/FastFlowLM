@@ -123,10 +123,11 @@ struct gemma4e_flash::Impl{
 
     int checkpoint_context_length;
 
-    // Gemma4-E4B LoRA / resident multi-LoRA state (lazily initialized on first adapter load)
+    // Gemma4-E4B LoRA / resident multi-LoRA state (lazily initialized on first adapter load).
+    // Keep lora_layers_run declared after lora_layer_apps and resident_lora_slots so runs are
+    // destroyed before the kernels and device BOs they reference.
     npu_app_manager* lora_layer_app_manager = nullptr;
     npu_app lora_layer_pre_load;
-    flm_rt::runlist lora_layers_run;
     std::unordered_map<uint64_t, npu_app> lora_layer_apps;
 
     struct resident_lora_slot {
@@ -134,6 +135,7 @@ struct gemma4e_flash::Impl{
         std::unique_ptr<gemma4e_lora_adapter> adapter;
     };
     std::vector<resident_lora_slot> resident_lora_slots;
+    flm_rt::runlist lora_layers_run;
     std::string active_lora_id;
     gemma4e_lora_adapter* active_lora = nullptr;
 

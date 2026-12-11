@@ -7,6 +7,8 @@
 #include "weight_desc.hpp"
 #include "gemma4e_npu_def.hpp"
 
+struct gemma4e_lora_phase_layout;
+
 #define MIN_BF16_PAD 32 // minimum padding in number of bf16 elements to avoid NPU OOM when processing long sequences, which is determined empirically
 
 #define LAYER_SPECIFIC_DIM(type) \
@@ -110,12 +112,18 @@ struct gemma4e_npu_sequence{
                                                CT07, CT17, CT27, CT37
                                             };
     static constexpr npu_tiles pli_tile = CT05;
+    static constexpr npu_tiles lora_a_lo_tile = CT24;
+    static constexpr npu_tiles lora_a_hi_tile = CT34;
+    static constexpr uint32_t lora_a_lo_cfg_address = 49664;
+    static constexpr uint32_t lora_a_hi_cfg_address = 33280;
+    static constexpr int lora_a_pkt_id = 3;
 
     static constexpr int x_arg_id = 0;
     static constexpr int proj_arg_id = 1;
     static constexpr int rms_arg_id = 2;
     static constexpr int rope_rms_arg_id = 3;
     static constexpr int kv_cache_arg_id = 4;
+    static constexpr int lora_arg_id = 5;
 
     static constexpr int L_CHUNK = 16;
 
@@ -204,10 +212,16 @@ struct gemma4e_npu_sequence{
     void _receive_kv_cache(npu_sequence* seq, const int L, gemma4e_layer_type_t layer_type);
     void _move_kv_cache(npu_sequence* seq, const size_t L, gemma4e_layer_type_t layer_type);
     void _move_weights(npu_sequence* seq, weight_desc_t& weight);
+    void _move_weights_with_lora(npu_sequence* seq, weight_desc_t& weight,
+                                 int phase_id, gemma4e_layer_type_t layer_type,
+                                 int rank_blocks, uint32_t enable_mask,
+                                 const gemma4e_lora_phase_layout& layout);
     void _gen_pli_path_seq(npu_sequence* seq_ptr, gemma4e_layer_type_t layer_type);
     void gen_lm_head_seq(npu_sequence* seq, float final_scale);
 
     void gen_layer_seq(npu_sequence* seq, const uint32_t L, gemma4e_layer_type_t layer_type);
+    void gen_layer_seq_lora(npu_sequence* seq, const uint32_t L, gemma4e_layer_type_t layer_type,
+                            int rank_blocks, uint32_t enable_mask);
     void gen_mha_engine_seq(npu_sequence* seq, const uint32_t L_begin, const uint32_t L_end);
     void gen_swa_engine_seq(npu_sequence* seq, const uint32_t L_begin, const uint32_t L_end);
     void generate_dequant_seq(npu_sequence* seq_ptr, weight_desc_t& weight, dequant_output_mode_t output_mode);

@@ -377,7 +377,6 @@ void gemma4e_flash_sequence::gen_layer_seq_lora(
     uint32_t enable_mask
 ) {
     constexpr size_t CT_lock_address_base = 0x000001F000;
-    LAYER_SPECIFIC_DIM(layer_type)
     const int proj_rtp_lock_id = 6;
     const int rms_rtp_lock_id = 6;
     const int glu_rtp_lock_id = 6;

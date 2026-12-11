@@ -30,6 +30,9 @@ bool is_w_ping = false;
 bool is_x_ping = false;
 
 #ifdef ENABLE_LORA
+#ifdef DOUBLE_WIDE_MLP
+#error "ENABLE_LORA in proj_main.cc does not support DOUBLE_WIDE_MLP"
+#endif
 namespace {
 constexpr int kLoraBitQ = 0;
 constexpr int kLoraBitK = 1;

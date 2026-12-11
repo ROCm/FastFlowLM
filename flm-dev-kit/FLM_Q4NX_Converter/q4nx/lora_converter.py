@@ -180,7 +180,7 @@ class Gemma4ELoraSpec(LoraModelSpec):
             raise ValueError(f"Unsupported adapter tensor: {key}")
         if not torch.isfinite(tensor).all().item():
             raise ValueError(f"Non-finite values in {key}")
-        if mm.group(1) == "B" and tensor.abs().max().item() > 0.0:
+        if mm.group(1) == "B" and tensor.numel() > 0 and tensor.abs().max().item() > 0.0:
             raise ValueError(
                 f"Adapter contains non-zero vision/audio LoRA weights ({key}); "
                 f"only {self.profile} language-tower LoRA is supported"

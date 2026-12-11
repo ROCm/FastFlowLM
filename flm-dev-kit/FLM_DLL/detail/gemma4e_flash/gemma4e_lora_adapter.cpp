@@ -190,7 +190,8 @@ void gemma4e_lora_adapter::load(
         throw std::invalid_argument("LoRA adapter base_model mismatch: expected 'gemma4-e4b', got '" +
                                     manifest.value("base_model", "") + "'");
     }
-    if (manifest.value("num_layers", 0) != desc.num_hidden_layers) {
+    const int num_layers = static_cast<int>(desc.num_hidden_layers);
+    if (manifest.value("num_layers", 0) != num_layers) {
         throw std::invalid_argument("LoRA adapter num_layers mismatch");
     }
 
@@ -239,7 +240,7 @@ void gemma4e_lora_adapter::load(
         if (!t.value("active", true)) continue;
         const int layer = t.at("layer").get<int>();
         const int proj = proj_name_to_id(t.at("projection").get<std::string>());
-        if (layer < 0 || layer >= desc.num_hidden_layers || proj < 0) {
+        if (layer < 0 || layer >= num_layers || proj < 0) {
             throw std::invalid_argument("Invalid layer/projection entry in adapter.json");
         }
         const gemma4e_layer_type_t ltype = desc.layer_types[layer];
@@ -258,8 +259,8 @@ void gemma4e_lora_adapter::load(
         const size_t b_bytes = t.at("b_bytes").get<size_t>();
         if (a_bytes != (size_t)rank * exp_in * sizeof(bf16) ||
             b_bytes != (size_t)exp_out * rank * sizeof(bf16) ||
-            a_off + a_bytes > actual_bytes ||
-            b_off + b_bytes > actual_bytes) {
+            a_off > actual_bytes || a_bytes > actual_bytes - a_off ||
+            b_off > actual_bytes || b_bytes > actual_bytes - b_off) {
             throw std::invalid_argument("LoRA tensor byte range invalid at layer " + std::to_string(layer));
         }
         refs[layer][proj] = {true, a_off, a_bytes, b_off, b_bytes};
@@ -273,7 +274,7 @@ void gemma4e_lora_adapter::load(
     std::vector<gemma4e_lora_layer> next_layers(desc.num_hidden_layers);
     size_t total_device_bytes = 0;
 
-    for (int l = 0; l < desc.num_hidden_layers; ++l) {
+    for (int l = 0; l < num_layers; ++l) {
         gemma4e_lora_layer& dst_layer = next_layers[l];
         const gemma4e_layer_type_t ltype = desc.layer_types[l];
         uint32_t mask = 0;
