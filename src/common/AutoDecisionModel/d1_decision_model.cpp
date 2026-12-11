@@ -18,6 +18,7 @@
 #include "AutoDecisionModel/decision_audio.hpp"
 #include "AutoDecisionModel/decision_image.hpp"
 #include "audio/audio_decoder.hpp"
+#include "build_features.hpp"
 #include "decision/d3_contract.hpp"                    // smart_resize, data URLs, base64
 #include "models/d1/flm/aie2p/d1_npu.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
@@ -333,6 +334,10 @@ std::vector<float> D1DecisionModel::clip(const d1::Media& m) {
             if (dynamic_cast<const d1::RequestError*>(&e)) throw;
             throw d1::RequestError("cannot open the audio clip " + text);
         }
+#ifdef FLM_NO_AUDIO
+        // a text-only build has no audio decoders; waveforms still work
+        throw d1::RequestError(std::string(flm::kNoAudioMessage) + "; send the clip as a waveform");
+#else
         audio::DecodedAudio decoded;
         std::string error;
         if (!audio::decode_audio_file(reinterpret_cast<const uint8_t*>(file.data()), file.size(), decoded, error) ||
@@ -341,6 +346,7 @@ std::vector<float> D1DecisionModel::clip(const d1::Media& m) {
         }
         rate = decoded.sample_rate;
         wave = da::to_mono(decoded.samples, decoded.channels);
+#endif
     } else {
         throw d1::RequestError("an audio clip is a file path, base64 data (a data: URL) or a waveform, not " +
                                (m.value.is_object() ? std::string("a dict") : d1::py_repr(m.value)));
