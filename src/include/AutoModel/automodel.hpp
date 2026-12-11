@@ -364,6 +364,7 @@ protected:
 	int prefix_cache_mb_arg_ = -1;   // --prefix-cache-mb, -1 = default
 	int prefix_slots_arg_ = -1;      // --prefix-slots, -1 = default, 0 = off
 	int prefix_min_gain_arg_ = -1;   // --prefix-min-gain, -1 = default (128), 0 = no minimum
+	bool seeded_request_ = false;    // set by set_seed(), cleared by restore_request_settings()
 
 	/// \brief hand the loaded engine and the state table its library exports to the cache (call at the end of load_model)
 	/// \param api the library's `<engine>_state_api(engine)`, nullptr if the engine cannot save its context
@@ -624,7 +625,12 @@ public:
 
 	/// \brief Restart sampling from a seed, with an empty penalty window
 	/// \param seed the seed
+	/// \note Marks the request as seeded (see seeded_request()) until the next restore_request_settings().
 	void set_seed(uint64_t seed);
+
+	/// \brief Whether the current request set a seed
+	/// \note Speculative engines then decide when to speculate from the tokens alone, so the same seed gives the same text.
+	bool seeded_request() const { return this->seeded_request_; }
 
 	/// \brief Start the ttft timer
 	/// \return the ttft timer

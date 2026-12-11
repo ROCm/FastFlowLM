@@ -81,6 +81,7 @@ struct gemma4e_dflash_flash::Impl::Spec {
 
     // adaptive guard (see draft_ready): speculation is only worth it while  AL * t_plain(ctx) > margin * t_cycle(ctx)
     bool guard_off = false;
+    bool guard_deterministic = false;   // seeded request: the guard uses the fitted costs, never the measured times
     double ema_al = 2.6;                // running mean of tokens per cycle, optimistic at the start of every request
     int plain_since = 0;                // plain steps since the last speculative cycle (probe trigger)
     // measured costs (ms, running means; 0 = not measured yet: the fitted model of draft_ready is used instead)

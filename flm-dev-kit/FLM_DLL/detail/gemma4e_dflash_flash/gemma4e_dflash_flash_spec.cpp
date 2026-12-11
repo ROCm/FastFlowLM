@@ -258,14 +258,21 @@ bool gemma4e_dflash_flash::Impl::draft_ready() const {
     // Costs: measured running means of this session when available (cycle = draft start .. commit end, plain = one forward()), the
     // fitted model otherwise. Measuring keeps the guard right when the verify gets faster (or slower) than the fit.
     const double ctx = this->current_context_length;
-    const double t_plain = S.ema_t_plain > 0 ? S.ema_t_plain : 75.0 + 0.0022 * ctx;
-    const double t_cycle = S.ema_t_cycle > 0 ? S.ema_t_cycle : 114.0 + 0.0024 * ctx;
+    // A seeded request uses the fitted costs only. The measured times carry over from earlier requests and vary from run to run,
+    // so they would change which steps speculate. A verify row and a plain step round differently, so a near-tie could then
+    // sample a different token, and the same seed would not give the same text. ema_al and plain_since are reset per request
+    // (spec_cold) and depend only on the tokens.
+    const bool measured = !S.guard_deterministic;
+    const double t_plain = measured && S.ema_t_plain > 0 ? S.ema_t_plain : 75.0 + 0.0022 * ctx;
+    const double t_cycle = measured && S.ema_t_cycle > 0 ? S.ema_t_cycle : 114.0 + 0.0024 * ctx;
     return S.ema_al * t_plain >= 0.95 * t_cycle || S.plain_since >= 48;     // 5% below break-even tolerated: n_keep per cycle is very noisy (1..8)
 }
 
 bool gemma4e_dflash_flash::Impl::supports_speculation() const { return this->spec->draft_loaded && !this->spec->env_off; }
 
 void gemma4e_dflash_flash::Impl::set_stop_tokens(const std::vector<int>& ids) { this->spec->stop_ids = ids; }
+
+void gemma4e_dflash_flash::Impl::set_deterministic_guard(bool on) { this->spec->guard_deterministic = on; }
 
 int gemma4e_dflash_flash::Impl::spec_vocab_size() const { return this->vocab_size; }
 

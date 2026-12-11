@@ -177,6 +177,9 @@ public:
     bool draft_ready() const;
     /// \brief token ids that end a generation (a verify batch is cut one past the first one inside the accepted prefix)
     void set_stop_tokens(const std::vector<int>& ids);
+    /// \brief true for a seeded request: the adaptive guard then decides from the fitted cycle and step costs only, not from the
+    ///        measured times, so the same request speculates at the same steps and the same seed gives the same text
+    void set_deterministic_guard(bool on);
 
     /// \brief draft up to 7 tokens after `last_token` (the sampled token that has no KV row yet, at position = current context length)
     /// \param drafts out: capacity >= 7
