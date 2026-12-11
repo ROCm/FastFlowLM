@@ -69,6 +69,9 @@
 #define PREFILL_PROF_ACC_PRINT(name, var) do {} while (0)
 #endif
 
+/// a started run of an npu_app (the chunk pipelines keep them until their rows are needed)
+using qwen3_5vl_run = decltype(std::declval<npu_app&>().create_run(std::declval<buffer<bf16>&>(), std::declval<buffer<u8>&>(), std::declval<buffer<u8>&>()));
+
 struct qwen3_5vl_common_buffers{
     buffer<bf16> x;
     buffer<bf16> gate;
@@ -103,15 +106,19 @@ struct qwen3_5vl_common_buffers{
     /// add: residual += add first, row by row in the same pass (the block's output); keep_xh = false: xh is
     /// scratch (only xq is read afterwards, as by the MLP)
     void norm_pack(bf16* residual, const bf16* w, int L, uint32_t D, const bf16* add = nullptr, bool keep_xh = true) {
-        const int groups = (L + 7) / 8;
-        if (keep_xh) memset(xh.data() + (size_t)L * D, 0, (size_t)(8 * groups - L) * D * sizeof(bf16));
+        if (keep_xh) memset(xh.data() + (size_t)L * D, 0, (size_t)(8 * ((L + 7) / 8) - L) * D * sizeof(bf16));
+        norm_pack_rows(residual, w, 0, L, D, add, keep_xh, true);
+    }
+    /// rows [r0, r1) only (r0 a multiple of 8); last: r1 = L, the stale rows past it are cleared too
+    void norm_pack_rows(bf16* residual, const bf16* w, int r0, int r1, uint32_t D, const bf16* add, bool keep_xh, bool last) {
+        const int g0 = r0 / 8, g1 = (r1 + 7) / 8;
         #pragma omp parallel num_threads(qwen3_5vl_acc16::PACK_THREADS)
         {
             std::vector<bf16> tmp(keep_xh ? 0 : (size_t)8 * D);
             #pragma omp for schedule(static)
-            for (int g = 0; g < groups; g++) {
+            for (int g = g0; g < g1; g++) {
                 bf16* h = keep_xh ? xh.data() + (size_t)8 * g * D : tmp.data();
-                const int n = std::min(L - 8 * g, 8);
+                const int n = std::min(r1 - 8 * g, 8);
                 for (int r = 0; r < n; r++) {
                     bf16* x = residual + (size_t)(8 * g + r) * D;
                     if (add) cpu_func::_add_row(x, add + (size_t)(8 * g + r) * D, D);
@@ -121,23 +128,23 @@ struct qwen3_5vl_common_buffers{
                 qwen3_5vl_acc16::pack_group(xq.data() + g * qwen3_5vl_acc16::x_bytes(8, D), h, D);
             }
         }
-        const size_t used = qwen3_5vl_acc16::x_bytes((size_t)groups * 8, D);
-        xq.sync_range_to_device_exact(0, used);
-        clear_tail(xq, used, &xq_used);
+        flush_pack_rows(xq, r0, r1, D, last);
     }
     /// acc16: rows [0, L) of f(row, out) -> mixq, f writing row's D values to out (the padding rows are zero), flushed
     template <typename F> void make_pack(buffer<u8>& dst, int L, uint32_t D, F&& f) {
         fill_pack(dst, L, D, f);
         flush_pack(dst, L, D);
     }
-    template <typename F> void fill_pack(buffer<u8>& dst, int L, uint32_t D, F&& f) {
-        const int groups = (L + 7) / 8;
+    template <typename F> void fill_pack(buffer<u8>& dst, int L, uint32_t D, F&& f) { fill_pack_rows(dst, 0, L, D, f); }
+    /// rows [r0, r1) only (r0 a multiple of 8)
+    template <typename F> void fill_pack_rows(buffer<u8>& dst, int r0, int r1, uint32_t D, F&& f) {
+        const int g0 = r0 / 8, g1 = (r1 + 7) / 8;
         #pragma omp parallel num_threads(qwen3_5vl_acc16::PACK_THREADS)
         {
             std::vector<bf16> rows((size_t)8 * D);
             #pragma omp for schedule(static)
-            for (int g = 0; g < groups; g++) {
-                const int n = std::min(L - 8 * g, 8);
+            for (int g = g0; g < g1; g++) {
+                const int n = std::min(r1 - 8 * g, 8);
                 for (int r = 0; r < n; r++) f(8 * g + r, rows.data() + (size_t)r * D);
                 if (n < 8) memset(rows.data() + (size_t)n * D, 0, (size_t)(8 - n) * D * sizeof(bf16));
                 qwen3_5vl_acc16::pack_group(dst.data() + g * qwen3_5vl_acc16::x_bytes(8, D), rows.data(), D);
@@ -148,6 +155,12 @@ struct qwen3_5vl_common_buffers{
         const size_t used = qwen3_5vl_acc16::x_bytes((size_t)(L + 7) / 8 * 8, D);
         dst.sync_range_to_device_exact(0, used);
         clear_tail(dst, used, &dst == &xq ? &xq_used : &mixq_used);
+    }
+    /// rows [r0, r1) of a pack filled by fill_pack_rows; last: r1 = L, the stale rows past it are cleared too
+    void flush_pack_rows(buffer<u8>& dst, int r0, int r1, uint32_t D, bool last) {
+        const size_t b0 = qwen3_5vl_acc16::x_bytes((size_t)r0, D), b1 = qwen3_5vl_acc16::x_bytes((size_t)(r1 + 7) / 8 * 8, D);
+        dst.sync_range_to_device_exact(b0, b1 - b0);
+        if (last) clear_tail(dst, b1, &dst == &xq ? &xq_used : &mixq_used);
     }
 };
 
@@ -184,6 +197,14 @@ struct qwen3_5vl_linear_block_prefill_context{
     bool overlap = std::getenv("QWEN35_NO_OVERLAP") == nullptr;
     // only the conv state rows of the cache cross in the overlapped path; QWEN35_NO_GEMM_FUSE=1 syncs all of it
     bool ranged_state = std::getenv("QWEN35_NO_GEMM_FUSE") == nullptr;
+    // acc16: the o projection as one run per 512 rows, each started once the gated norm has packed its rows, so the
+    // host norms the next rows while the array projects; QWEN35_NO_PIPE=1 keeps one run after the whole norm
+    bool pipe = std::getenv("QWEN35_NO_PIPE") == nullptr;
+    std::vector<npu_app> o_chunk;
+    npu_app_manager* o_mgr;
+    // defer_o: the chunk runs are left started in o_pending, x unsynced (the caller waits them chunk by chunk)
+    bool defer_o = false;
+    std::vector<qwen3_5vl_run> o_pending;
 
     qwen3_5vl_linear_block_prefill_context(
         qwen3_5vl_desc* desc,
@@ -193,7 +214,7 @@ struct qwen3_5vl_linear_block_prefill_context{
         npu_app_manager* conv1d_app_manager,
         npu_app_manager* gate_delta_net_manager,
         qwen3_5vl_launch* ll = nullptr
-    ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs), ll(ll), gemm_mgr(gemm_app_manager)
+    ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs), ll(ll), gemm_mgr(gemm_app_manager), o_mgr(gemm_app_manager)
     {
         this->linear_qkv_proj = gemm_app_manager->create_app();
         this->linear_g_proj = gemm_app_manager->create_app();
@@ -210,6 +231,13 @@ struct qwen3_5vl_linear_block_prefill_context{
             seq_gen->gen_dequant_mm_512(this->linear_qkv_proj.seq(), L_padded, desc->D, (desc->Linear_DQKV), desc->get_linear_qkv_offset(), (size_t)(desc->conv_kernel_size - 1) * (desc->Linear_DQKV), 0);
             seq_gen->gen_dequant_mm_512(this->linear_g_proj.seq(), L_padded, desc->D, desc->Linear_DV, desc->get_linear_g_offset(), 0, 1);
             seq_gen->gen_dequant_mm_512(this->linear_o_proj.seq(), L_padded, desc->Linear_DV, desc->D, desc->get_linear_o_offset(), 0, 0);
+            if (common_bufs->acc16 && pipe) {
+                const uint32_t R = qwen3_5vl_acc16::ROUND_M;
+                while ((int)o_chunk.size() < L_padded / (int)R) o_chunk.push_back(o_mgr->create_app());
+                for (int c = 0; c < L_padded / (int)R; c++)
+                    qwen3_5vl_acc16::gen_mm(o_chunk[c].seq(), R, desc->Linear_DV, {{desc->D, (size_t)c * R * desc->D}},
+                                            desc->get_linear_o_offset(), 0, qwen3_5vl_acc16::x_bytes((size_t)c * R, desc->Linear_DV));
+            }
             seq_gen->gen_seq_conv1d(
                 this->conv1d.seq(),
                 L_padded + (desc->conv_kernel_size - 1),  desc->Linear_DQKV , L_padded, 0, conv_block
@@ -382,12 +410,33 @@ struct qwen3_5vl_linear_block_prefill_context{
                 PREFILL_PROF_TICK("linear:touch");
             }
 #endif
-            common_bufs->fill_pack(common_bufs->mixq, L, DV, [&](int ll, bf16* out) {
+            auto gated_row = [&](int ll, bf16* out) {
                 memcpy(out, common_bufs->after_mix.data() + (size_t)ll * DV, DV * sizeof(bf16));
                 for (uint32_t head_idx = 0; head_idx < desc->linear_num_v_heads; head_idx++)
                     cpu_func::_gated_norm(out + head_idx * hd, common_bufs->gate.data() + (size_t)ll * DV + head_idx * hd,
                                           gate_rms_norm_weight_ptr, desc->linear_v_head_dim, 1);
-            });
+            };
+            if (pipe && !o_chunk.empty()) {
+                const int R = (int)qwen3_5vl_acc16::ROUND_M, chunks = (L + R - 1) / R;
+                std::vector<qwen3_5vl_run> runs;
+                for (int c = 0; c < chunks; c++) {
+                    const int r0 = c * R, r1 = std::min(L, r0 + R);
+                    common_bufs->fill_pack_rows(common_bufs->mixq, r0, r1, DV, gated_row);
+                    common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DV, c == chunks - 1);
+                    runs.push_back(o_chunk[c].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                    runs.back().start();
+                }
+                PREFILL_PROF_TICK("linear:gated_norm_fill");
+                if (defer_o) {
+                    o_pending = std::move(runs);
+                    return buffer<bf16>(common_bufs->x.data(), (size_t)L * desc->D);
+                }
+                for (auto& r : runs) flm::npu::wait_for_completion(r, "linear_o_proj");
+                common_bufs->x.sync_from_device();
+                PREFILL_PROF_TICK("linear:o_proj");
+                return buffer<bf16>(common_bufs->x.data(), (size_t)L * desc->D);
+            }
+            common_bufs->fill_pack(common_bufs->mixq, L, DV, gated_row);
             PREFILL_PROF_TICK("linear:gated_norm_fill");
             common_bufs->flush_pack(common_bufs->mixq, L, DV);
         } else {
@@ -665,17 +714,32 @@ struct qwen3_5vl_mlp_prefill_context{
     buffer<bf16> hid;
     buffer<u8> hidq;
 
+    // acc16: up/gate and down as one run each per 512 rows (up_chunk / down_chunk), started per chunk by the
+    // layer once the post-attention norm has packed its rows; QWEN35_NO_PIPE=1 keeps one run each
+    bool pipe = std::getenv("QWEN35_NO_PIPE") == nullptr;
+    std::vector<npu_app> up_chunk, down_chunk;
+    std::vector<qwen3_5vl_run> up_runs, down_runs;
+    npu_app_manager* mgr;
+
     qwen3_5vl_mlp_prefill_context(
         qwen3_5vl_desc* desc,
         qwen3_5vl_npu_sequence* seq_gen,
         qwen3_5vl_common_buffers* common_bufs,
         npu_app_manager* gemm_app_manager
-    ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs){
+    ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs), mgr(gemm_app_manager){
         upgate_proj = gemm_app_manager->create_app();
         down_proj = gemm_app_manager->create_app();
     }
 
-    buffer<bf16> forward(int L, buffer<u8>& proj_weights, buffer<bf16>& rms_weights) {
+    /// start up/gate and down of rows [512 c, 512 (c + 1)); the runs wait in up_runs[c] / down_runs[c]
+    void start_chunk(int c, buffer<u8>& proj_weights) {
+        up_runs.push_back(up_chunk[c].create_run(hidq, common_bufs->xq, proj_weights));
+        up_runs.back().start();
+        down_runs.push_back(down_chunk[c].create_run(common_bufs->x, hidq, proj_weights));
+        down_runs.back().start();
+    }
+
+    buffer<bf16> forward(int L, buffer<u8>& proj_weights, buffer<bf16>& rms_weights, bool prepare_only = false) {
         PREFILL_PROF_INIT();
         int L_padded = (L + 511) / 512 * 512;
         if (L_old != L_padded && common_bufs->acc16) {
@@ -683,6 +747,18 @@ struct qwen3_5vl_mlp_prefill_context{
             const uint32_t inter = desc->intermediate_size;
             qwen3_5vl_acc16::gen_mm(this->upgate_proj.seq(), L_padded, desc->D, {{2 * inter, 0}}, desc->get_upgate_offset(), 5);
             qwen3_5vl_acc16::gen_mm(this->down_proj.seq(), L_padded, inter, {{desc->D, 0}}, desc->get_down_offset(), 0, 0, true);
+            if (pipe) {
+                // chunk c: the x / y rows 512 c .., the hidden regions 4 c (inter / 256) ..
+                const uint32_t R = qwen3_5vl_acc16::ROUND_M;
+                while ((int)up_chunk.size() < L_padded / (int)R) { up_chunk.push_back(mgr->create_app()); down_chunk.push_back(mgr->create_app()); }
+                for (int c = 0; c < L_padded / (int)R; c++) {
+                    const size_t hid_off = (size_t)c * 4 * (inter / qwen3_5vl_acc16::K_SLICE) * qwen3_5vl_acc16::HID_REGION_BYTES;
+                    qwen3_5vl_acc16::gen_mm(up_chunk[c].seq(), R, desc->D, {{2 * inter, hid_off / 2}}, desc->get_upgate_offset(), 5,
+                                            qwen3_5vl_acc16::x_bytes((size_t)c * R, desc->D));
+                    qwen3_5vl_acc16::gen_mm(down_chunk[c].seq(), R, inter, {{desc->D, (size_t)c * R * desc->D}}, desc->get_down_offset(), 0,
+                                            hid_off, true);
+                }
+            }
             L_old = L_padded;
             const size_t n = qwen3_5vl_acc16::hid_bytes(L_padded, inter);
             hidq = this->upgate_proj.create_bo_buffer<u8>(n);
@@ -705,6 +781,7 @@ struct qwen3_5vl_mlp_prefill_context{
             hid.sync_to_device();
         }
         PREFILL_PROF_TICK("mlp:seq_gen+alloc");
+        if (prepare_only) return buffer<bf16>();
 
         if (common_bufs->acc16) {
             this->upgate_proj(hidq, common_bufs->xq, proj_weights);
@@ -911,8 +988,44 @@ struct qwen3_5vl_prefill_context{
             PREFILL_PROF_TICK("layer:attn_block_total");
         }
         else {
+            linear_block->defer_o = common_bufs.acc16 && fuse_norm && mlp->pipe;
             block_output = this->linear_block->forward(L, all_proj_weights, rope_weights, kv_cache, alpha_proj_cpu, beta_proj_cpu);
             PREFILL_PROF_TICK("layer:linear_block_total");
+        }
+
+        if (common_bufs.acc16 && fuse_norm && mlp->pipe) {
+            // per 512 rows: (the o projection's rows done) residual add + post-attention norm, then up/gate and down
+            // of those rows start while the host norms the next; the MLP residual per chunk as its down completes
+            mlp->forward(L, all_proj_weights, rms_weights, true);
+            const int R = (int)qwen3_5vl_acc16::ROUND_M, chunks = (L + R - 1) / R;
+            const size_t row_bytes = (size_t)desc->D * sizeof(bf16);
+            auto& pend = linear_block->o_pending;   // empty: the block synced x whole
+            for (int c = 0; c < chunks; c++) {
+                const int r0 = c * R, r1 = std::min(L, r0 + R);
+                if (!pend.empty()) {
+                    flm::npu::wait_for_completion(pend[c], "linear_o_proj");
+                    common_bufs.x.sync_range_from_device_exact(r0 * row_bytes, (r1 - r0) * row_bytes);
+                }
+                common_bufs.norm_pack_rows(residual.data(), rms_weights.data() + desc->D, r0, r1, desc->D,
+                                           block_output.data(), false, c == chunks - 1);
+                mlp->start_chunk(c, all_proj_weights);
+            }
+            pend.clear();
+            PREFILL_PROF_TICK("layer:post_attn_rms_norm");
+            for (int c = 0; c < chunks; c++) {
+                const int r0 = c * R, r1 = std::min(L, r0 + R);
+                flm::npu::wait_for_completion(mlp->down_runs[c], "mlp_down_proj");
+                common_bufs.x.sync_range_from_device_exact(r0 * row_bytes, (r1 - r0) * row_bytes);
+                #pragma omp parallel for num_threads(qwen3_5vl_acc16::PACK_THREADS) schedule(static)
+                for (int g = r0 / 8; g < (r1 + 7) / 8; g++)
+                    for (int l = 8 * g; l < std::min(r1, 8 * g + 8); l++)
+                        cpu_func::_add_row(residual.data() + (size_t)l * desc->D, common_bufs.x.data() + (size_t)l * desc->D, desc->D);
+            }
+            for (auto& r : mlp->up_runs) flm::npu::wait_for_completion(r, "mlp_upgate");
+            mlp->up_runs.clear();
+            mlp->down_runs.clear();
+            PREFILL_PROF_TICK("layer:mlp_residual");
+            return residual;
         }
 
         if (common_bufs.acc16 && fuse_norm) {
