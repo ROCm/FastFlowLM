@@ -118,9 +118,9 @@ struct attn_tiles {
         for (auto& l : layers) l.valid = std::min(l.valid, from_row);
     }
 
-    /// q rows [0, L) (rotated, row stride DQ) -> tiles [head][L_padded / 16]
+    /// q rows [row0, L) (rotated, row stride DQ; row0 a multiple of 16) -> tiles [head][L_padded / 16]
     template <typename App>
-    void convert_q(App& app, const bf16* q, int L, int L_padded, int threads) {
+    void convert_q(App& app, const bf16* q, int L, int L_padded, int threads, int row0 = 0) {
         const size_t rb = row_bytes();
         if (qb_rows != L_padded) {
             qb = app.template create_bo_buffer<u8>((size_t)L_padded * heads * rb);
@@ -128,11 +128,11 @@ struct attn_tiles {
             qb.sync_to_device();
             qb_rows = L_padded;
         }
-        const int real_groups = (L + 15) / 16;
+        const int real_groups = (L + 15) / 16, g0 = row0 / 16, groups = real_groups - g0;
         #pragma omp parallel for num_threads(threads) schedule(static)
-        for (int i = 0; i < heads * real_groups; i++) {
-            const int h = i / real_groups;
-            const int group = i % real_groups;
+        for (int i = 0; i < heads * groups; i++) {
+            const int h = i / groups;
+            const int group = g0 + i % groups;
             uint8_t* out = qb.data() + ((size_t)h * L_padded + group * 16) * rb;
             if (group * 16 + 16 <= L) {
                 tile_group(out, q + (size_t)group * 16 * DQ + h * DH, DH, DQ);
@@ -146,7 +146,7 @@ struct attn_tiles {
             }
         }
         for (int h = 0; h < heads; h++)
-            qb.sync_range_to_device_exact((size_t)h * L_padded * rb, (size_t)real_groups * 16 * rb);
+            qb.sync_range_to_device_exact(((size_t)h * L_padded + g0 * 16) * rb, (size_t)groups * 16 * rb);
     }
 
     /// bring layer li's copy up to date with its bf16 cache (K rows [row][DK] at 0, V at the middle) up to the last

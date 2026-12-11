@@ -488,7 +488,8 @@ void qwen3_5vl_npu_sequence::gen_mha_engine_seq_bfp16(
     npu_sequence* seq,
     const uint32_t L_begin,
     const uint32_t L_wanted,
-    const uint32_t kv_bfp16_rows
+    const uint32_t kv_bfp16_rows,
+    const uint32_t q_row0
 ){
     npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
 
@@ -501,26 +502,29 @@ void qwen3_5vl_npu_sequence::gen_mha_engine_seq_bfp16(
     assert((L_wanted) % data_per_round == 0);
     const int using_window_size = MAX_L;
     const int Q_chunks = L_wanted / data_per_round;
+    assert(q_row0 % data_per_round == 0 && q_row0 < L_wanted);
+    // the kernel runs l_end rounds from query position l_begin
+    const int r0 = q_row0 / data_per_round;
     seq->clear_cmds();
 
     for (int row = 2; row < 6; row++){
         for (int col = 0; col < 8; col++){
             npu_tiles tile = get_tile(row, col);
-            seq->rtp_write(tile, mha_bfp16_l_begin, L_begin);
-            seq->rtp_write(tile, mha_bfp16_l_end, Q_chunks);
+            seq->rtp_write(tile, mha_bfp16_l_begin, L_begin + q_row0);
+            seq->rtp_write(tile, mha_bfp16_l_end, Q_chunks - r0);
             seq->rtp_write(tile, mha_bfp16_window_size, using_window_size);
         }
     }
     // each CU has 8 CTs and works on 1 head; the 4 heads of a round share one kv head
     const int num_cu = 4;
     for (int head = 0; head < Heads / num_cu; head++){
-        for (int round = 0; round < Q_chunks; round++){
+        for (int round = r0; round < Q_chunks; round++){
             const int Lq_current = L_begin + round * data_per_round;
             const int kv_begin = ((Lq_current - using_window_size) > 0) ? (Lq_current - using_window_size) : 0;
             const int kv_end = (Lq_current + data_per_round + 128 - 1) / 128 * 128;
             const int kv_length = kv_end - kv_begin;
 
-            const int bd_offset = (round % 2) * 8;
+            const int bd_offset = ((round - r0) % 2) * 8;
             for (int cu = 0; cu < num_cu; cu++){
                 const int head_offset = head * num_cu + cu;
                 for (int col = 0; col < 2; col++){
@@ -565,7 +569,7 @@ void qwen3_5vl_npu_sequence::gen_mha_engine_seq_bfp16(
                     -1, 0, false
                 );
             }
-            if (round > 0){
+            if (round > r0){
                 for (int cu = 0; cu < num_cu; cu++){
                     for (int col = 0; col < 2; col++){
                         seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);

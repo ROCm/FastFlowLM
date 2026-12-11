@@ -125,8 +125,10 @@ struct qwen3_5vl_npu_sequence{
     void gen_layer_seq(npu_sequence* seq, const uint32_t L, bool is_attn_layer, bool is_first = true);
     void gen_mha_engine_seq(npu_sequence* seq, const uint32_t L_begin, const uint32_t L_wanted);
     /// the bfp16 attention (attnc): q as bfp16 tiles [head][L_wanted / 16], the K and chunk-major V^T tiles of
-    /// qwen3_5vl_attn_bfp16 in one buffer of kv_bfp16_rows rows per kv head; L_wanted % 256 == 0
-    void gen_mha_engine_seq_bfp16(npu_sequence* seq, const uint32_t L_begin, const uint32_t L_wanted, const uint32_t kv_bfp16_rows);
+    /// qwen3_5vl_attn_bfp16 in one buffer of kv_bfp16_rows rows per kv head; L_wanted % 256 == 0. q_row0 (a multiple
+    /// of 256): only the query rows [q_row0, L_wanted) run (their outputs written, the rows before left as they were)
+    void gen_mha_engine_seq_bfp16(npu_sequence* seq, const uint32_t L_begin, const uint32_t L_wanted, const uint32_t kv_bfp16_rows,
+                                  const uint32_t q_row0 = 0);
     void gen_seq_conv1d(
         npu_sequence* seq,
         const uint32_t L_PADDED, // assume padded
