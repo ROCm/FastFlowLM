@@ -24,6 +24,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "lm_config.hpp"
@@ -228,6 +229,11 @@ int main(int argc, char** argv) {
             ls = e.prefill(ids);
             pre_ms = 1e3 * since(t);
             pre_ms_sum += pre_ms;
+        }
+        if (const char* ck = std::getenv("E2E_CKPT")) {
+            // as flm does after every prompt; E2E_CKPT=sleep: the same pause without it (a timing probe)
+            if (!std::strcmp(ck, "sleep")) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            else e.checkpoint();
         }
         tok = 0;
         for (int c = 1; c < V; c++) if (float(ls[c]) > float(ls[tok])) tok = c;

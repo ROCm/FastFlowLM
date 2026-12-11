@@ -534,7 +534,8 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         run_window(rl, "layers");
         }
         t3 = clk::now();
-        s.xbo.sync_range_from_device_exact((size_t)S1 * LD * sizeof(bf16), (size_t)R * D * sizeof(bf16));   // the last layer's rows
+        // the last layer's rows (S1) and the taps (T3, T0 .. T4: the commit copies them), slots S1 .. SLOTS - 1
+        s.xbo.sync_range_from_device_exact((size_t)S1 * LD * sizeof(bf16), (size_t)(SLOTS - S1) * LD * sizeof(bf16));
         s.lm->pack(s.xbo.data() + (size_t)S1 * LD, R, D, this->x.data() + D);
         tq = clk::now();
         {
