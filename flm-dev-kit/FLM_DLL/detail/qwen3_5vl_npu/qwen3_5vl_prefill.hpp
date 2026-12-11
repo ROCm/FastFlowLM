@@ -260,6 +260,56 @@ struct qwen3_5vl_linear_block_prefill_context{
     // defer_o: the chunk runs are left started in o_pending, x unsynced (the caller waits them chunk by chunk)
     bool defer_o = false;
     std::vector<qwen3_5vl_run> o_pending;
+    // alpha / beta of the layer keyed ab_for (its ssm_weights) for ab_L rows, made by the previous layer's MLP residual
+    // pass (ab_rows); the conv mm path then runs the projections and the delta net as one window
+    const void* ab_for = nullptr;
+    int ab_L = -1;
+
+    /// the conv mm path with the head group overlap (forward's gm) for L, where alpha / beta ahead pay off
+    bool merge_ok(int L) const {
+#if defined(FLM_USE_HRX)
+        return false;
+#else
+        const uint32_t hd_v = desc->Linear_DV / desc->linear_num_v_heads;
+        const uint32_t l2_rounds = (desc->Linear_DQ + desc->Linear_DK) / qwen3_5vl_acc16::ROUND_N;
+        return conv_mm && ll && common_bufs->acc16 && qwen3_5vl_acc16::supports_conv(L, desc->D, desc->Linear_DQKV, l2_rounds)
+            && gn_overlap && pipe && gn_fuse && !o_chunk.empty() && hd_v % 16 == 0 && hd_v <= 256
+            && desc->linear_num_v_heads % 8 == 0;
+#endif
+    }
+    /// alpha / beta of rows [r0, r1) of the normed x (xn) into alpha_beta; last: r1 = L, the padding rows the delta net
+    /// reads too (raw 0, activated) and the sync. False (nothing done) when alpha_beta is not sized for L yet.
+    bool ab_rows(const bf16* xn, int r0, int r1, int L, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu,
+                 buffer<bf16>& ssm_weights, bool last) {
+        const int H = desc->linear_num_v_heads, L_padded = (L + 511) / 512 * 512;
+        if (L_padded_old != L_padded || alpha_beta.size() != (size_t)L_padded * H * 2 || !merge_ok(L)) return false;
+        float* ap = alpha_beta.data();
+        float* bp = ap + alpha_beta.size() / 2;
+        float* A = (float*)(ssm_weights.data() + desc->get_linear_A_offset() / sizeof(bf16));
+        float* dt = (float*)(ssm_weights.data() + desc->get_linear_dt_offset() / sizeof(bf16));
+        const int r2 = last ? (L + 127) / 128 * 128 : r1;
+        if (last) memset(ap + (size_t)L * H, 0, (size_t)(r2 - L) * H * sizeof(float));
+        if (last) memset(bp + (size_t)L * H, 0, (size_t)(r2 - L) * H * sizeof(float));
+        const int T = qwen3_5vl_acc16::PACK_THREADS, n = r2 - r0, per = (n + T - 1) / T;
+        // one block of rows per thread; cpu_func's own parallel regions are nested, so serial
+        #pragma omp parallel for num_threads(T) schedule(static)
+        for (int t = 0; t < T; t++) {
+            const int a = r0 + t * per, b = std::min(r2, a + per), m = std::min(b, r1) - a;
+            if (a >= b) continue;
+            if (m > 0) {
+                cpu_func::_cpu_mm<bf16>(ap + (size_t)a * H, alpha_proj_cpu.data(), (bf16*)xn + (size_t)a * desc->D, m, desc->D, H);
+                cpu_func::_cpu_mm<bf16>(bp + (size_t)a * H, beta_proj_cpu.data(), (bf16*)xn + (size_t)a * desc->D, m, desc->D, H);
+            }
+            cpu_func::_activate_a(ap + (size_t)a * H, A, dt, b - a, H);
+            cpu_func::_activate_b(bp + (size_t)a * H, b - a, H);
+        }
+        if (last) {
+            alpha_beta.sync_to_device();
+            ab_for = ssm_weights.data();
+            ab_L = L;
+        }
+        return true;
+    }
 
     qwen3_5vl_linear_block_prefill_context(
         qwen3_5vl_desc* desc,
@@ -384,8 +434,23 @@ struct qwen3_5vl_linear_block_prefill_context{
             dn_L = L;
             dn_gm = gm;
         }
+        // alpha / beta made ahead (ab_rows): the projections, the switch and the delta net as one window (merged)
+        const bool ab_ahead = ab_for == ssm_weights.data() && ab_L == L;
+        const bool merged = ab_ahead && gm;
+        ab_for = nullptr;
+        std::vector<qwen3_5vl_launch::hop> hops_ab;
 
-        if (use_conv_mm) {
+        if (merged) {
+            common_bufs->repeat_tail_rows(L, desc->conv_kernel_size - 1, desc->D);
+            cache.sync_range_from_device_exact(0, conv_state_bytes);
+            qwen3_5vl_acc16::conv_fill(taps->data(), nullptr, cache.data(), desc->Linear_DQKV);
+            taps->sync_to_device();
+            PREFILL_PROF_TICK("linear:conv_hist");
+            hops_ab.resize(1);
+            hops_ab[0].to = nullptr;
+            hops_ab[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_g_proj.create_run(common_bufs->gate, xb, proj_weights); }));
+            hops_ab[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_conv_mm.create_run(conv_qkv, xb, proj_weights, *taps); }));
+        } else if (use_conv_mm) {
             // x rows L .. L + 2 repeat the last 3, so the conv mm's raw output rows there are the next conv state; the
             // previous chunk's conv state goes into the taps, then the z projection and the conv mm run as one
             // submission (no switch) while the host computes alpha / beta
@@ -399,7 +464,7 @@ struct qwen3_5vl_linear_block_prefill_context{
             hops[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_g_proj.create_run(common_bufs->gate, xb, proj_weights); }));
             hops[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_conv_mm.create_run(conv_qkv, xb, proj_weights, *taps); }));
             xrt::runlist rl = ll->submit(gemm_mgr, hops, nullptr);
-            host_alpha_beta();
+            if (!ab_ahead) host_alpha_beta();
             PREFILL_PROF_TICK("linear:alpha_beta(overlapped)");
             rl.wait();
             // gm: the gate is first read by the gated norm, so it is synced under the delta net instead
@@ -497,8 +562,14 @@ struct qwen3_5vl_linear_block_prefill_context{
                     for (uint32_t c = 0; c < 8; c++) memcpy(am + t * gsz + c * hd_v, &S, sizeof(S));
                     common_bufs->after_mix.sync_range_to_device_exact(t * gsz * sizeof(bf16), gw * sizeof(bf16));
                 }
+                if (merged) {
+                    hops_ab.push_back(std::move(hops[0]));
+                    hops = std::move(hops_ab);
+                }
                 xrt::runlist rl = ll->submit(gemm_mgr, hops, sw_from_gdn.c_str(), cold);
-                common_bufs->gate.sync_range_from_device_exact(0, (size_t)L * DV * sizeof(bf16));
+                // merged: the z projection is done once the first group is
+                const size_t gate_bytes = (size_t)L * DV * sizeof(bf16);
+                if (!merged) common_bufs->gate.sync_range_from_device_exact(0, gate_bytes);
                 const bf16* w = ssm_weights.data() + desc->get_linear_ssm_norm_offset() / sizeof(bf16);
                 bf16* gate_rows = common_bufs->gate.data();
                 bool done = false;
@@ -515,12 +586,17 @@ struct qwen3_5vl_linear_block_prefill_context{
                         if (spin % 16 == 15 && rl.poll()) done = true;
                         else _mm_pause();
                     }
+                    if (merged && t == 0) {
+                        common_bufs->gate.sync_range_from_device_exact(0, gate_bytes);
+                        PREFILL_PROF_TICK("linear:mm+group0");
+                    }
                     common_bufs->after_mix.sync_range_from_device_exact(t * gsz * sizeof(bf16), (size_t)L * gw * sizeof(bf16));
                     common_bufs->fill_pack_gated_rows(common_bufs->mixq, 0, L, DV, am + t * gsz, gate_rows, w, hd_v,
                                                       t * gw, (t + 1) * gw, gw);
                 }
                 PREFILL_PROF_TICK("linear:gn_overlap(groups)");
                 rl.wait();
+                if (merged && G == 1) common_bufs->gate.sync_range_from_device_exact(0, gate_bytes);
                 PREFILL_PROF_TICK("linear:conv_mm+deltanet");
                 const uint32_t t = G - 1;
                 common_bufs->after_mix.sync_range_from_device_exact(t * gsz * sizeof(bf16), (size_t)L * gw * sizeof(bf16));
@@ -1251,8 +1327,16 @@ struct qwen3_5vl_prefill_context{
         );
     }
 
-    buffer<bf16> forward(int layer_idx, buffer<bf16>& residual, int L, buffer<u8>& all_proj_weights, buffer<bf16>& rms_weights, buffer<bf16>& rope_weights, buffer<bf16>& kv_cache, std::vector<int>& input_idx, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu, int L_begin = 0, const bf16* next_in_norm = nullptr, int out_from = 0){
+    buffer<bf16> forward(int layer_idx, buffer<bf16>& residual, int L, buffer<u8>& all_proj_weights, buffer<bf16>& rms_weights, buffer<bf16>& rope_weights, buffer<bf16>& kv_cache, std::vector<int>& input_idx, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu, int L_begin = 0, const bf16* next_in_norm = nullptr, int out_from = 0,
+                         buffer<bf16>* next_alpha = nullptr, buffer<bf16>* next_beta = nullptr, buffer<bf16>* next_ssm = nullptr){
         PREFILL_PROF_INIT();
+        // a linear next layer: its alpha / beta in the MLP residual pass too (linear block ab_rows); QWEN35_NO_AB_AHEAD=1
+        // leaves them to its block
+        static const bool no_ab_ahead = std::getenv("QWEN35_NO_AB_AHEAD") != nullptr;
+        if (no_ab_ahead || !next_alpha || !next_beta || !linear_block->conv_mm || !linear_block->ll) next_ssm = nullptr;
+#if defined(FLM_USE_HRX)
+        next_ssm = nullptr;   // no conv mm path (linear block)
+#endif
         int L_padded = (L + 511) / 512 * 512;
         size_t x_size = (size_t)L_padded * desc->D;
 
@@ -1344,6 +1428,8 @@ struct qwen3_5vl_prefill_context{
                 common_bufs.x.sync_range_from_device_exact(r0 * row_bytes, (r1 - r0) * row_bytes);
                 if (next_in_norm) {
                     common_bufs.norm_pack_rows(residual.data(), next_in_norm, r0, r1, desc->D, common_bufs.x.data(), true, c == chunks - 1);
+                    if (next_ssm && c0 == 0)
+                        linear_block->ab_rows(common_bufs.xh.data(), r0, r1, L, *next_alpha, *next_beta, *next_ssm, c == chunks - 1);
                     continue;
                 }
                 #pragma omp parallel for num_threads(qwen3_5vl_acc16::PACK_THREADS) schedule(static)
