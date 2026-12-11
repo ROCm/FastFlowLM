@@ -373,6 +373,13 @@
       ],
       "uses": []
     },
+    "qwen3_rerank_npu": {
+      "families": [
+        "qwen3-reranker"
+      ],
+      "models": [],
+      "uses": []
+    },
     "qwen3vl_flash": {
       "families": [
         "qwen3vl-flash"
