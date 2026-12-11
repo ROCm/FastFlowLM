@@ -69,6 +69,13 @@ def kind_from(vbnv: str = "", cpu: str = "") -> str:
     return "unknown"
 
 
+def canonical_kind(kind: str) -> str:
+    """A kind as kind_from names it today: an older driver's generation name
+    (ryzenai-npu4) or a SKU-numbered one (krackan-1) becomes the product
+    kind, so baselines written before the mapping compare as one machine."""
+    return GENERATION_KINDS.get(kind) or re.sub(r"-\d+$", "", kind)
+
+
 def valid_kind(kind) -> bool:
     return isinstance(kind, str) and bool(KIND.match(kind)) and kind != "unknown"
 

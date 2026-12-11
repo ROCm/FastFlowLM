@@ -160,6 +160,10 @@ class Machine(unittest.TestCase):
         self.assertEqual(machine.kind_from("RyzenAI-npu5"), "strix-halo")
         self.assertEqual(machine.kind_from("RyzenAI-npu6"), "krackan")
         self.assertEqual(machine.kind_from("RyzenAI-npu1"), "ryzenai-npu1")
+        # A kind stored under an older name reads as today's.
+        for old, new in (("ryzenai-npu4", "strix"), ("ryzenai-npu5", "strix-halo"), ("ryzenai-npu6", "krackan"),
+                         ("krackan-1", "krackan"), ("strix", "strix"), ("ryzenai-npu1", "ryzenai-npu1")):
+            self.assertEqual(machine.canonical_kind(old), new)
         self.assertEqual(machine.kind_from("", "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S"), "strix-halo")
         self.assertEqual(machine.kind_from("", "AMD Ryzen AI 9 HX 370 w/ Radeon 890M"), "strix")
         self.assertEqual(machine.kind_from("", "AMD Ryzen AI 7 350 w/ Radeon 860M"), "krackan")
@@ -280,12 +284,12 @@ class Report(unittest.TestCase):
             "bogus": {}, }})
         matrix = [{"key": "lin-xrt", "model": "qwen3:0.6b"}, {"key": "lin-hrx", "model": "qwen3:0.6b"},
                   {"key": "lin-hrx", "model": "gemma3:1b"}]
-        # A dispatch is the one comparison left (a pull request's compares
-        # nothing for now: test_pr_reports_numbers_only).
+        # A dispatch: A/B and the baseline (a pull request's has no A/B:
+        # test_pr_compares_with_the_baseline).
         text = report.render(results, old, matrix, mode="dispatch", head_sha=SHA_B, build_run_id=12,
                              baseline_run_id=7)
         self.assertIn("## Dev-kit bench (dispatch) on `bbbbbbbbbb`", text)
-        self.assertIn("nightly baseline: run 7 on `aaaaaaaaaa` (2026-11-19)", text)
+        self.assertIn("baseline: run 7 on `aaaaaaaaaa` (2026-11-19)", text)
         self.assertIn("Linux XRT qwen3:0.6b: decode at 1k is -10.0%", text)
         self.assertIn("gsm8k: -15.0 points", text)
         self.assertIn("Linux HRX qwen3:0.6b gsm8k: failed the bench gate", text)
@@ -315,20 +319,83 @@ class Report(unittest.TestCase):
         self.assertNotIn("no nightly baseline yet", text)
         self.assertIn("No hard-gate failure and no soft-gate warning", text)
 
-    def test_pr_reports_numbers_only(self):
-        # A pull request benches its staged packages alone: no base package
-        # (no base.csv) and no nightly baseline; its own numbers, no warning.
+    def test_pr_without_a_baseline_reports_numbers_only(self):
+        # A pull request benches its staged packages alone (no base.csv);
+        # with no baseline yet, its own numbers and no warning.
         write_result(self.root, "lin-xrt", "qwen3:0.6b", devkit=CSV.format(p1=900, d1=18, p2=800, d2=17),
                      gsm8k=self.gsm(40.0))
         results = report.load_results(self.root)
         text = report.render(results, report.parse_baseline(None), [{"key": "lin-xrt", "model": "qwen3:0.6b"}],
                              mode="pr", head_sha=SHA_B, build_run_id=12, baseline_run_id=None)
         self.assertIn("## Dev-kit bench (pr)", text)
-        self.assertIn("this run's numbers only, no comparison (to be designed later)", text)
-        self.assertNotIn("no nightly baseline yet", text)
-        self.assertIn("| qwen3:0.6b | strix | 1k | — → 18.0 | — |", text)
+        self.assertIn("the pull request's staged packages: no baseline yet, this run's numbers only", text)
+        self.assertIn("| qwen3:0.6b | strix | 1k | 18.0 | — | 900.0 | — | no baseline |", text)
         self.assertIn("| qwen3:0.6b | — | 40.0 | — |", text)
         self.assertIn("No hard-gate failure and no soft-gate warning", text)
+
+    def test_pr_compares_with_the_baseline(self):
+        write_result(self.root, "lin-xrt", "qwen3:0.6b", devkit=CSV.format(p1=900, d1=18, p2=800, d2=17),
+                     gsm8k=self.gsm(40.0))
+        # Benched on a krackan, which the baseline has no numbers of for this model.
+        write_result(self.root, "lin-hrx", "qwen3:0.6b", devkit=CSV.format(p1=900, d1=18, p2=800, d2=17),
+                     gsm8k=self.gsm(20.0, total=30, config={"n": 50, "asked": 30}), kind="krackan")
+        results = report.load_results(self.root)
+        baseline = report.parse_baseline({"schema": 1, "sha": SHA_A, "run_id": 7, "updated": "2026-12-05",
+                                          "entries": {
+            "lin-xrt": {"qwen3:0.6b": {"gsm8k": {"score": 55.0, "total": 50, "n": 50},
+                                       "perf": {"strix": {"rows": [{"context_length_k": 1,
+                                                                    "decoding_avg_toks_per_s": 20,
+                                                                    "prefill_avg_toks_per_s": 1000}]}}}},
+            "lin-hrx": {"qwen3:0.6b": {"gsm8k": {"score": 50.0, "total": 50, "n": 50},
+                                       "perf": {"ryzenai-npu4": {"rows": [{"context_length_k": 1,
+                                                                           "decoding_avg_toks_per_s": 24,
+                                                                           "prefill_avg_toks_per_s": 1200}]}}}}}})
+        matrix = [{"key": "lin-xrt", "model": "qwen3:0.6b"}, {"key": "lin-hrx", "model": "qwen3:0.6b"}]
+        text = report.render(results, baseline, matrix, mode="pr", head_sha=SHA_B, build_run_id=12,
+                             baseline_run_id=None)
+        self.assertIn("the pull request's staged packages, compared with the baseline: run 7 on `aaaaaaaaaa` "
+                      "(2026-12-05)", text)
+        # Same kind: decode and prefill against it.
+        self.assertIn("| qwen3:0.6b | strix | 1k | 18.0 | -10.0% | 900.0 | -10.0% | strix |", text)
+        # No krackan numbers: the other machine's (an old name, read as strix), marked.
+        self.assertIn("| qwen3:0.6b | krackan | 1k | 18.0 | -25.0% | 900.0 | -25.0% | strix (other machine) |",
+                      text)
+        # Accuracy: the soft gate warns for a full run, not for one its budget cut short.
+        self.assertIn("Linux XRT qwen3:0.6b gsm8k: -15.0 points vs the baseline (over 10)", text)
+        self.assertNotIn("Linux HRX qwen3:0.6b gsm8k", text.split("### Linux XRT")[0])
+        self.assertIn("time budget spent: 30 of 50 questions asked", text)
+        # Perf against the baseline never warns, and the hard gate is the bench gate's alone.
+        self.assertNotIn("vs the base package", text)
+        self.assertEqual(report.hard_gate_failures(results), [])
+
+    def test_pr_hard_gate_ignores_the_baseline(self):
+        write_result(self.root, "lin-xrt", "qwen3:0.6b", gsm8k=self.gsm(20.0))
+        base = self.root / "baseline"
+        base.mkdir()
+        (base / "baseline.json").write_text(json.dumps({"schema": 1, "sha": SHA_A, "entries": {
+            "lin-xrt": {"qwen3:0.6b": {"gsm8k": {"score": 80.0, "total": 50, "n": 50}}}}}))
+        out = self.root / "out.txt"
+        summary = self.root / "s" / "summary.md"
+        args = ["--results", str(self.root), "--mode", "pr", "--head-sha", SHA_B, "--summary", str(summary),
+                "--outputs", str(out), "--baseline", str(base)]
+        self.assertEqual(quiet(report.main, args), 0)
+        self.assertEqual(out.read_text(encoding="utf-8"), "hard-gate=pass\n")
+        self.assertIn("-60.0 points vs the baseline", summary.read_text(encoding="utf-8"))
+
+    def test_old_kind_names_read_as_todays(self):
+        rows = [{"context_length_k": 1, "decoding_avg_toks_per_s": 10}]
+        new_rows = [{"context_length_k": 1, "decoding_avg_toks_per_s": 12}]
+        b = report.parse_baseline({"schema": 1, "entries": {"lin-xrt": {"qwen3:0.6b": {"perf": {
+            "ryzenai-npu4": {"rows": rows}, "strix": {"rows": new_rows},
+            "ryzenai-npu6": {"rows": rows}, "krackan-1": {"rows": rows}}}}}})
+        perf = b["entries"]["lin-xrt"]["qwen3:0.6b"]["perf"]
+        self.assertEqual(sorted(perf), ["krackan", "strix"])
+        # Today's name wins over the old one for the same machine.
+        self.assertEqual(perf["strix"]["rows"][0]["decoding_avg_toks_per_s"], 12)
+        # And the pull request whose merge brought a number in is kept.
+        b = report.parse_baseline({"schema": 1, "entries": {"lin-xrt": {"qwen3:0.6b": {"perf": {
+            "strix": {"rows": rows, "sha": SHA_A, "run_id": 5, "pr": 1259}}}}}})
+        self.assertEqual(b["entries"]["lin-xrt"]["qwen3:0.6b"]["perf"]["strix"]["pr"], 1259)
 
     def test_hard_gate_output(self):
         # Only an accuracy run failing acc_common's gate is a hard-gate failure:
@@ -736,6 +803,10 @@ class Resolve(unittest.TestCase):
                 plan = resolve.parse_plan(plan)
                 self.assertEqual(plan["head_sha"], SHA_B)
                 self.assertEqual(plan["builds"]["win-xrt"]["package"], f"fastflowlm-windows-{SHA_B}")
+        # The nightly's run of main builds every package: a baseline dispatch benches it.
+        rc, out, plan = self.find_build(run_obj={**main_run, "event": "schedule"}, artifacts=arts, jobs=built,
+                                        ref="refs/heads/main")
+        self.assertEqual((out["ok"], out["head-sha"]), ("true", SHA_B))
         # Its own commit's push run on main is fine too.
         rc, out, plan = self.find_build(run_obj={**main_run, "head_sha": SHA_A}, artifacts=arts, jobs=built,
                                         ref="refs/heads/main")
@@ -745,7 +816,7 @@ class Resolve(unittest.TestCase):
             "another branch": dict(run_obj=main_run, ref="refs/heads/feature"),
             # Not an ancestor of the dispatched commit (a later or unrelated one).
             "not an ancestor": dict(run_obj=main_run, ref="refs/heads/main", ancestors=()),
-            # Not a push run on main: a pull request's, a branch's push, a dispatch's.
+            # Not a push or nightly run of main: a pull request's, a branch's push, a dispatch's.
             "pull request": dict(run_obj={**main_run, "event": "pull_request"}, ref="refs/heads/main"),
             "branch push": dict(run_obj={**main_run, "head_branch": "feature"}, ref="refs/heads/main"),
             "dispatch": dict(run_obj={**main_run, "event": "workflow_dispatch"}, ref="refs/heads/main"),
@@ -811,6 +882,100 @@ class Resolve(unittest.TestCase):
         values["calls"] = calls
         return values
 
+    def test_source_changed_sees_what_main_ships(self):
+        """The nightly's gate: dev-kit source, or the dev-kit binaries and HRX
+        runtime main ships (a swap commit's), changed between two commits."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+
+            def git(*a):
+                return subprocess.run(["git", "-C", d, *a], check=True, capture_output=True,
+                                      text=True).stdout.strip()
+
+            def commit(path, text):
+                p = root / path
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text)
+                git("add", "-A")
+                git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", path)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            base = commit("README.md", "x")
+            docs = commit("docs/a.md", "x")
+            self.assertEqual(resolve.source_changed(root, base, docs)[0], False)
+            prev = docs
+            for path in ("src/lib/xrt/qwen3_npu.dll", "src/xclbins/Qwen3-0.6B-NPU2/attn.xclbin",
+                         "hrx-integration/hrx-release.env", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/model.cpp"):
+                with self.subTest(path=path):
+                    head = commit(path, "y")
+                    self.assertEqual(resolve.source_changed(root, prev, head), (True, f"{path} changed"))
+                    prev = head
+            # A commit git does not have: bench rather than skip.
+            self.assertTrue(resolve.source_changed(root, "c" * 40, base)[0])
+
+    def baseline_api(self, *, branch=True, artifact_runs=()):
+        """api_get stubbed: the ci-baselines branch (when branch) holding a
+        baseline, and baseline artifacts of the given scheduled runs."""
+        body = json.dumps({"schema": 1, "sha": SHA_B, "run_id": 41, "entries": {}}).encode()
+
+        def api(path, params=None):
+            if path.endswith(f"/branches/{resolve.BASELINE_BRANCH}"):
+                if not branch:
+                    raise resolve.urllib.error.HTTPError(path, 404, "no", None, None)
+                return {"commit": {"sha": SHA_A}}
+            if path.endswith(f"/contents/{resolve.BASELINE_PATH}"):
+                self.assertEqual(params, {"ref": SHA_A})
+                return {"sha": "f" * 40}
+            if path.endswith("/git/blobs/" + "f" * 40):
+                return {"content": __import__("base64").b64encode(body).decode()}
+            if path.endswith("/actions/artifacts"):
+                return {"artifacts": [{"id": 9, "name": resolve.BASELINE_ARTIFACT, "expired": False,
+                                       "created_at": "2026-12-01", "workflow_run": {"id": r}}
+                                      for r in artifact_runs]}
+            if "/actions/runs/" in path:
+                return run(id=int(path.rsplit("/", 1)[1]), event="schedule", head_branch="main", head_sha=SHA_B)
+            raise AssertionError(path)
+        return api, body
+
+    def resolve_cli(self, *args):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "out")
+            os.environ["GITHUB_OUTPUT"] = out
+            try:
+                rc = quiet(resolve.main, [a.replace("{d}", d) for a in args])
+            finally:
+                del os.environ["GITHUB_OUTPUT"]
+            values = (dict(line.split("=", 1) for line in Path(out).read_text(encoding="utf-8").splitlines())
+                      if Path(out).exists() else {})
+            written = Path(d, "b.json").read_bytes() if Path(d, "b.json").exists() else None
+        return rc, values, written
+
+    def test_find_baseline_reads_the_branch_then_the_artifact(self):
+        saved = resolve.api_get
+        try:
+            resolve.api_get, body = self.baseline_api()
+            rc, out, written = self.resolve_cli("find-baseline", "--repo", self.REPO, "--out", "{d}/b.json")
+            self.assertEqual((rc, out["baseline-source"], out["baseline-ref"], out["baseline-sha"],
+                              out["baseline-run-id"]), (0, "branch", SHA_A, SHA_B, "41"))
+            self.assertEqual(written, body)
+            # The report job reads the same commit.
+            rc, out, written = self.resolve_cli("fetch-baseline", "--repo", self.REPO, "--ref", SHA_A,
+                                                "--out", "{d}/b.json")
+            self.assertEqual((rc, written), (0, body))
+            self.assertEqual(self.resolve_cli("fetch-baseline", "--repo", self.REPO, "--ref", "main",
+                                              "--out", "{d}/b.json")[0], 2)
+            # No branch: the nightly's artifact, as before.
+            resolve.api_get, _ = self.baseline_api(branch=False, artifact_runs=(77,))
+            rc, out, written = self.resolve_cli("find-baseline", "--repo", self.REPO, "--out", "{d}/b.json")
+            self.assertEqual((out["baseline-source"], out["baseline-run-id"], written), ("artifact", "77", None))
+            # Neither: compared with nothing.
+            resolve.api_get, _ = self.baseline_api(branch=False)
+            rc, out, written = self.resolve_cli("find-baseline", "--repo", self.REPO)
+            self.assertEqual((out["baseline-source"], out["baseline-run-id"]), ("", ""))
+        finally:
+            resolve.api_get = saved
+
     def test_plan_baseline_gate(self):
         # A dispatch reads the benched commit's maps; SHA_A's are this checkout's here.
         real = resolve.load_maps
@@ -841,6 +1006,12 @@ class Resolve(unittest.TestCase):
         # Force off and no models: the nightly rule.
         v = self.plan_cli(plan, "--mode", "dispatch", "--no-force")
         self.assertEqual((v["bench"], v["calls"]), ("false", [(SHA_B, SHA_A)]))
+        # "assigned": every assigned model, as the full refresh selects, never the baseline rule.
+        v = self.plan_cli(plan, "--mode", "dispatch", "--no-force", "--models", "assigned")
+        refresh = self.plan_cli(nightly, "--mode", "refresh")
+        self.assertEqual((v["bench"], v["calls"]), ("true", []))
+        self.assertEqual({e["model"] for e in json.loads(v["matrix"])},
+                         {e["model"] for e in json.loads(refresh["matrix"])})
         # Called for a pull request: never the baseline rule.
         v = self.plan_cli(nightly, "--mode", "pr")
         self.assertEqual(v["calls"], [])

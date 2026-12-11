@@ -12,17 +12,21 @@ baseline.
 <results> holds one directory per bench job (artifact
 devkit-bench-result-<key>-<model>), each with meta.json, machine.json,
 perf/{status.json,devkit.csv,base.csv}, gsm8k/summary.json and
-docvqa/summary.json as the job got to them. <baseline> holds the previous
-nightly's baseline.json.
+docvqa/summary.json as the job got to them. <baseline> holds the baseline.json
+resolve.py found (the ci-baselines branch's, or a nightly's artifact).
 
 The summary (at most MAX_BYTES, cut with a note beyond that) has, per
 runtime: perf A/B (dev-kit against the base package on the same runner)
-with the change against the nightly baseline for the same machine kind,
-GSM8K and DocVQA against the nightly baseline, the soft-gate warnings and
-the jobs that failed or produced nothing. A pull request (--mode pr) and
-the dev-kit full refresh (--mode refresh) are given no baseline and run no
-A/B: their summary is the run's numbers, compared with nothing (a
-comparison is to be designed later). It holds only numbers, validated
+with the change against the baseline, GSM8K and DocVQA against the
+baseline, the soft-gate warnings and the jobs that failed or produced
+nothing. A pull request (--mode pr) runs no A/B (its packages hold its
+staged dev-kit files): its perf is compared with the baseline's, decode and
+prefill, informational only, and its accuracy with the baseline's (the
+soft gate, which a run its time budget cut short does not trigger). The
+baseline's numbers are those of the result's machine kind, else another
+kind's, marked. The dev-kit full refresh (--mode refresh) compares nothing.
+Old kind names in a baseline (ryzenai-npu4) are read as today's (strix).
+It holds only numbers, validated
 model ids and machine kinds, and fixed wording: no model output, log or
 other free text from an artifact. Per-question reports stay in the result
 artifacts.
@@ -34,6 +38,8 @@ baseline.json (schema 1):
        "gsm8k":  {score, total, unanswered, ..., server, sha, run_id},
        "docvqa": {...},
        "perf":   {<machine kind>: {"rows": [...], "sha", "run_id"}}}}}}
+Each result also records "pr" when a merged pull request's bench brought it
+in (devkit-bench-baseline.yml).
 --new-baseline writes the previous one updated with this run: each model's
 usable accuracy results and successful perf runs replace its old ones; a
 model whose bench failed keeps its old numbers; others are kept as they
@@ -98,7 +104,8 @@ def load_result(d: Path) -> Optional[dict]:
     info = read_json(d / "machine.json")
     kind = info.get("kind") if isinstance(info, dict) else None
     out = {"key": meta["key"], "model": meta["model"], "vlm": meta.get("vlm") is True,
-           "kind": kind if machine.valid_kind(kind) else "unknown", "perf": None, "acc": {}}
+           "kind": machine.canonical_kind(kind) if machine.valid_kind(kind) else "unknown",
+           "perf": None, "acc": {}}
     status = read_json(d / "perf" / "status.json")
     if isinstance(status, dict) and isinstance(status.get("variants"), dict):
         variants = {}
@@ -161,11 +168,15 @@ def parse_baseline(data) -> dict:
                         clean[bench] = s
             perf = entry.get("perf") if isinstance(entry.get("perf"), dict) else {}
             kinds = {}
-            for kind, p in perf.items():
+            # Older baselines hold a machine under its driver's generation
+            # name (ryzenai-npu4) beside today's (strix): one kind, today's
+            # name winning, so the next baseline is written clean.
+            for kind, p in sorted(perf.items(), key=lambda kp: machine.canonical_kind(kp[0]) == kp[0]):
                 if machine.valid_kind(kind) and isinstance(p, dict):
                     rows = compare.perf_rows_from_json(p.get("rows"))
                     if rows:
-                        kinds[kind] = {"rows": compare.perf_rows_to_json(rows), **_provenance(p)}
+                        kinds[machine.canonical_kind(kind)] = {"rows": compare.perf_rows_to_json(rows),
+                                                               **_provenance(p)}
             if kinds:
                 clean["perf"] = kinds
             if clean:
@@ -174,8 +185,14 @@ def parse_baseline(data) -> dict:
 
 
 def _provenance(d: dict) -> dict:
+    """Where a number came from: the commit and run that benched it, and the
+    pull request whose merge brought it in (devkit-bench-baseline.yml), if any."""
     sha = d.get("sha") if isinstance(d.get("sha"), str) and SHA.match(d.get("sha") or "") else ""
-    return {"sha": sha, "run_id": compare.count(d.get("run_id"))}
+    out = {"sha": sha, "run_id": compare.count(d.get("run_id"))}
+    pr = compare.count(d.get("pr"))
+    if pr:
+        out["pr"] = pr
+    return out
 
 
 # ── Baseline ─────────────────────────────────────────────────────────────────
@@ -208,10 +225,58 @@ def fmt_delta(d: Optional[float], unit: str = "%") -> str:
     return "—" if d is None else f"{d:+.1f}{unit}"
 
 
+def baseline_perf(baseline: dict, key: str, model: str, kind: str) -> tuple[Optional[str], dict]:
+    """(machine kind, perf rows) of the baseline to compare a result with:
+    its own kind's when the baseline has one, else another kind's (the one
+    with the most contexts, then by name), so a run on a machine the
+    baseline has not seen is still compared; (None, {}) without one."""
+    perf = baseline["entries"].get(key, {}).get(model, {}).get("perf", {})
+    if not perf:
+        return None, {}
+    if machine.valid_kind(kind) and kind in perf:
+        pick = kind
+    else:
+        pick = sorted(perf, key=lambda k: (-len(perf[k].get("rows") or []), k))[0]
+    return pick, compare.perf_rows_from_json(perf[pick]["rows"])
+
+
+def baseline_kind_label(result_kind: str, base_kind: Optional[str]) -> str:
+    if base_kind is None:
+        return "no baseline"
+    return base_kind if base_kind == result_kind else f"{base_kind} (other machine)"
+
+
+def perf_section_pr(results: list[dict], baseline: dict, key: str) -> list[str]:
+    """A pull request's perf (its staged packages, no base package) against
+    the baseline: informational, never a warning."""
+    lines = ["", "#### Perf (tok/s) against the baseline", "",
+             "| Model | Machine | Context | Decode | Δ vs baseline | Prefill | Δ vs baseline | Baseline machine |",
+             "|---|---|---|---|---|---|---|---|"]
+    any_row = False
+    for r in results:
+        perf = r["perf"]
+        if not perf:
+            continue
+        if perf["status"].get("devkit") != "ok":
+            lines.append(f"| {r['model']} | {r['kind']} | — | run: {perf['status'].get('devkit', 'no result')} "
+                         f"| | | | |")
+            any_row = True
+            continue
+        base_kind, base_rows = baseline_perf(baseline, key, r["model"], r["kind"])
+        label = baseline_kind_label(r["kind"], base_kind)
+        for row in compare.compare_perf(perf["devkit"], base_rows, warn=False)["rows"]:
+            _, dn, dd = row["decode"]
+            _, pn, pd = row["prefill"]
+            lines.append(f"| {r['model']} | {r['kind']} | {row['context_length_k']:g}k | {fmt(dn)} "
+                         f"| {fmt_delta(dd)} | {fmt(pn)} | {fmt_delta(pd)} | {label} |")
+            any_row = True
+    return lines if any_row else []
+
+
 def perf_section(results: list[dict], baseline: dict, key: str, warnings: list) -> list[str]:
     lines = ["", "#### Perf (tok/s; dev-kit against the base package on the same runner)", "",
              "| Model | Machine | Context | Decode base → dev-kit | Δ | Prefill base → dev-kit | Δ "
-             "| Decode Δ vs nightly (same kind) |",
+             "| Decode Δ vs baseline |",
              "|---|---|---|---|---|---|---|---|"]
     any_row = False
     for r in results:
@@ -226,14 +291,14 @@ def perf_section(results: list[dict], baseline: dict, key: str, warnings: list) 
             continue
         ab = compare.compare_perf(perf["devkit"], perf["base"], warn=True)
         warnings += [f"{KEY_NAMES[key]} {r['model']}: {w}" for w in ab["warnings"]]
-        base_kind = (baseline["entries"].get(key, {}).get(r["model"], {}).get("perf", {}).get(r["kind"])
-                     if machine.valid_kind(r["kind"]) else None)
-        nightly = compare.compare_perf(perf["devkit"], compare.perf_rows_from_json(base_kind["rows"])
-                                       if base_kind else {}, warn=False)
+        base_kind, base_rows = baseline_perf(baseline, key, r["model"], r["kind"])
+        nightly = compare.compare_perf(perf["devkit"], base_rows, warn=False)
         for row, nrow in zip(ab["rows"], nightly["rows"]):
             do, dn, dd = row["decode"]
             po, pn, pd = row["prefill"]
-            vs = fmt_delta(nrow["decode"][2]) if base_kind else "no baseline for this kind"
+            vs = "no baseline" if base_kind is None else fmt_delta(nrow["decode"][2])
+            if base_kind is not None and base_kind != r["kind"]:
+                vs += f" ({base_kind})"
             lines.append(f"| {r['model']} | {r['kind']} | {row['context_length_k']:g}k | {fmt(do)} → {fmt(dn)} "
                          f"| {fmt_delta(dd)} | {fmt(po)} → {fmt(pn)} | {fmt_delta(pd)} | {vs} |")
             any_row = True
@@ -246,7 +311,7 @@ def perf_section(results: list[dict], baseline: dict, key: str, warnings: list) 
 def acc_section(results: list[dict], baseline: dict, key: str, bench: str, warnings: list,
                 problems: list) -> list[str]:
     title = {"gsm8k": "GSM8K accuracy (%)", "docvqa": "DocVQA ANLS"}[bench]
-    lines = ["", f"#### {title}", "", "| Model | Nightly baseline | This run | Δ (points) | Notes |",
+    lines = ["", f"#### {title}", "", "| Model | Baseline | This run | Δ (points) | Notes |",
              "|---|---|---|---|---|"]
     any_row = False
     for r in results:
@@ -255,7 +320,10 @@ def acc_section(results: list[dict], baseline: dict, key: str, bench: str, warni
             continue
         base = baseline["entries"].get(key, {}).get(r["model"], {}).get(bench)
         c = compare.compare_acc(s, base)
-        warnings += [f"{KEY_NAMES[key]} {r['model']} {bench}: {w}" for w in c["warnings"]]
+        # A run its time budget cut short (a pull request's is shorter than
+        # the nightly's) scores fewer questions: shown, never a warning.
+        if not s["partial"]:
+            warnings += [f"{KEY_NAMES[key]} {r['model']} {bench}: {w}" for w in c["warnings"]]
         if not s["usable"]:
             problems.append(f"{KEY_NAMES[key]} {r['model']} {bench}: failed the bench gate")
         lines.append(f"| {r['model']} | {fmt(c['baseline'])} | {fmt(c['score'])} | {fmt_delta(c['delta'], '')} "
@@ -282,7 +350,8 @@ def render(results: list[dict], baseline: dict, matrix: list[dict], *, mode: str
         if not mine and not expected:
             continue
         body += ["", f"### {KEY_NAMES[key]}"]
-        body += perf_section(mine, baseline, key, warnings)
+        body += (perf_section_pr(mine, baseline, key) if mode == "pr"
+                 else perf_section(mine, baseline, key, warnings))
         for bench in compare.ACC_KEYS:
             body += acc_section(mine, baseline, key, bench, warnings, problems)
         missing = [m for m in expected if (key, m) not in got]
@@ -292,16 +361,19 @@ def render(results: list[dict], baseline: dict, matrix: list[dict], *, mode: str
     where = []
     if build_run_id:
         where.append(f"Build and Test run {build_run_id}")
+    run = baseline_run_id or baseline.get("run_id")
+    described = (f"baseline{f': run {run}' if run else ''} on `{baseline['sha'][:10]}`"
+                 + (f" ({baseline['updated']})" if baseline.get("updated") else "")) if baseline.get("sha") else ""
     if mode == "refresh":
         where.append("dev-kit full refresh: this run's numbers only, no comparison")
     elif mode == "pr":
-        where.append("the pull request's staged packages: this run's numbers only, no comparison "
-                     "(to be designed later)")
-    elif baseline_run_id and baseline.get("sha"):
-        where.append(f"nightly baseline: run {baseline_run_id} on `{baseline['sha'][:10]}`"
-                     + (f" ({baseline['updated']})" if baseline.get("updated") else ""))
+        where.append("the pull request's staged packages, compared with the " + described
+                     if baseline["entries"] and described else
+                     "the pull request's staged packages: no baseline yet, this run's numbers only")
+    elif described:
+        where.append(described)
     else:
-        where.append("no nightly baseline yet")
+        where.append("no baseline yet")
     head.append(" · ".join(where))
     if problems:
         head += ["", "**❌ Failed** (hard gate: no predictions or too many unanswered, or no results):", ""]
@@ -309,15 +381,16 @@ def render(results: list[dict], baseline: dict, matrix: list[dict], *, mode: str
     if warnings:
         head += ["", f"**⚠️ Warnings** (soft gates: perf more than {compare.PERF_WARN_PCT:g}% slower than the "
                      f"base package on the same runner, accuracy more than {compare.ACC_WARN_POINTS:g} points "
-                     f"below the nightly baseline):", ""]
+                     f"below the baseline in a run that asked every question):", ""]
         head += [f"- {w}" for w in warnings]
     if not problems and not warnings:
         head += ["", "✅ No hard-gate failure and no soft-gate warning."]
-    tail = ["", "_Perf: flm bench, decode and prefill average tok/s per context. A/B is the one perf signal "
-            "that judges a change; the runners differ by machine kind, so the nightly comparison is "
-            "informational and only made for the same kind. Accuracy: GSM8K (first 50 questions) and "
-            "DocVQA (when enabled), greedy; unanswered questions count as wrong. Per-question reports, "
-            "server logs and CSVs: the devkit-bench-result-* artifacts._"]
+    tail = ["", "_Perf: flm bench, decode and prefill average tok/s per context. A/B (dispatch, nightly) is "
+            "the one perf signal that judges a change. The comparison with the baseline is informational: "
+            "the runners differ by machine kind, and where the baseline has none of this run's kind it is "
+            "another kind's, marked. Accuracy: GSM8K (first 50 questions) and DocVQA (when enabled), "
+            "greedy; unanswered questions count as wrong. Per-question reports, server logs and CSVs: "
+            "the devkit-bench-result-* artifacts._"]
     return cap("\n".join(head + body + tail) + "\n")
 
 
