@@ -77,6 +77,9 @@ name: Dev-kit Bench
 # own bench results), after a nightly that benched, and after a dispatch on
 # main with write-baseline. Without the branch, the newest
 # devkit-bench-baseline artifact of a scheduled Build and Test run on main.
+# A branch the API cannot read (not a missing one) fails a nightly and a
+# dispatch, so the gate and the next baseline never use an older or an
+# empty one; a pull request is then compared with nothing.
 #
 # Trust: the bench scripts run from the pull request's base commit, so its
 # edits to them do not judge it, under clean_run.py (no token reaches flm),
@@ -291,9 +294,18 @@ jobs:
           && steps.mode.outputs.mode != 'refresh'
         env:
           GH_TOKEN: ${{ github.token }}
+          MODE: ${{ steps.mode.outputs.mode }}
+        # A base from before the branch (pull request: the base's script)
+        # knows no --out: it finds the artifact, and the pull request is
+        # compared with nothing. A branch that cannot be read fails the
+        # nightly and a dispatch, never a pull request.
         run: |
-          python3 .github/script/devkit-bench/resolve.py find-baseline --repo "${GITHUB_REPOSITORY}" \
-            --out "${RUNNER_TEMP}/baseline/baseline.json"
+          args=()
+          if grep -q -- 'fetch-baseline' .github/script/devkit-bench/resolve.py; then
+            args=(--out "${RUNNER_TEMP}/baseline/baseline.json")
+            if [ "${MODE}" != pr ]; then args+=(--required); fi
+          fi
+          python3 .github/script/devkit-bench/resolve.py find-baseline --repo "${GITHUB_REPOSITORY}" "${args[@]}"
 
       # The artifact fallback: whether the source changed since its commit
       # (nightly, and a dispatch with force off and no models).
@@ -451,10 +463,10 @@ jobs:
     runs-on: [self-hosted, "${{ matrix.os }}", x64, npu, sweep]
     # A model's perf A/B, pull and GSM8K; the acc benches stop asking at
     # their time budget, so results are uploaded before this.
-    timeout-minutes: ${{ (inputs.mode == 'nightly' || inputs.write-baseline) && 240 || 150 }}
+    timeout-minutes: ${{ (inputs.mode == 'nightly' || (inputs.write-baseline && github.ref == 'refs/heads/main')) && 240 || 150 }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ (inputs.mode == 'nightly' || inputs.mode == 'refresh' || inputs.write-baseline) && 4 || 3 }}
+      max-parallel: ${{ (inputs.mode == 'nightly' || inputs.mode == 'refresh' || (inputs.write-baseline && github.ref == 'refs/heads/main')) && 4 || 3 }}
       matrix:
         include: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     steps:
@@ -557,7 +569,7 @@ jobs:
           scripts-dir: ${{ github.workspace }}/bench-scripts
           # Pull requests stop at 8k (1k-8k), the nightly (and a baseline
           # dispatch) runs to the model's maximum (32k at most).
-          ctx-len: ${{ (inputs.mode == 'nightly' || inputs.write-baseline) && '0' || '8192' }}
+          ctx-len: ${{ (inputs.mode == 'nightly' || (inputs.write-baseline && github.ref == 'refs/heads/main')) && '0' || '8192' }}
 
       - name: GSM8K
         id: gsm8k
@@ -568,7 +580,7 @@ jobs:
           model: ${{ matrix.model }}
           out-dir: ${{ runner.temp }}/bench-out
           scripts-dir: ${{ github.workspace }}/bench-scripts
-          time-budget-seconds: ${{ (inputs.mode == 'nightly' || inputs.write-baseline) && '7200' || '3000' }}
+          time-budget-seconds: ${{ (inputs.mode == 'nightly' || (inputs.write-baseline && github.ref == 'refs/heads/main')) && '7200' || '3000' }}
 
       - name: DocVQA
         id: docvqa
@@ -590,7 +602,9 @@ jobs:
           name: devkit-bench-result-${{ matrix.key }}-${{ matrix.safe }}
           path: ${{ runner.temp }}/bench-out
           if-no-files-found: warn
-          retention-days: 14
+          # devkit-bench-baseline.yml publishes a pull request's results
+          # when it merges, which may be weeks after its run.
+          retention-days: 30
           # "Re-run failed jobs" replaces a failed attempt's upload.
           overwrite: true
 
@@ -665,14 +679,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ needs.resolve.outputs.baseline-ref }}
+          WRITE_BASELINE: ${{ needs.resolve.outputs.mode == 'nightly' || (needs.resolve.outputs.mode == 'dispatch' && inputs.write-baseline && github.ref == 'refs/heads/main') }}
+        # A run that writes the next baseline fails without this one, so
+        # the next is never built on nothing; others compare with nothing.
         run: |
           if grep -q -- 'fetch-baseline' .github/script/devkit-bench/resolve.py; then
+            required=()
+            if [ "${WRITE_BASELINE}" = true ]; then required=(--required); fi
             python3 .github/script/devkit-bench/resolve.py fetch-baseline --repo "${GITHUB_REPOSITORY}" \
-              --ref "${REF}" --out "${RUNNER_TEMP}/baseline/baseline.json"
+              --ref "${REF}" --out "${RUNNER_TEMP}/baseline/baseline.json" "${required[@]}"
           fi
 
+      # Expired or deleted since resolve: a pull request is then compared
+      # with nothing; a run writing the next baseline fails.
       - name: Download the nightly baseline
         if: needs.resolve.outputs.baseline-source == 'artifact'
+        continue-on-error: ${{ needs.resolve.outputs.mode == 'pr' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: devkit-bench-baseline

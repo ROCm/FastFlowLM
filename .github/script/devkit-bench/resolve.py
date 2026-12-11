@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
@@ -557,15 +558,39 @@ def cmd_find_build(args) -> int:
     return 0
 
 
+class BaselineUnreadable(Exception):
+    """The ci-baselines branch could not be read (not: it is not there)."""
+
+
+def _baseline_get(path: str, params: Optional[dict] = None):
+    """api_get for the baseline: None on a 404, retried on any other
+    failure (5xx, a rate limit, a dropped connection), then
+    BaselineUnreadable: only a missing branch or file means no baseline."""
+    for attempt in range(3):
+        try:
+            return api_get(path, params)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            err = exc
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            err = exc
+        time.sleep(5 * (attempt + 1))
+    raise BaselineUnreadable(f"{path}: {err}")
+
+
 def fetch_branch_baseline(repo: str, ref: str) -> Optional[bytes]:
     """BASELINE_PATH at ref (a commit of BASELINE_BRANCH) through the
-    contents and blobs API; None when it is not there."""
-    try:
-        meta = api_get(f"repos/{repo}/contents/{BASELINE_PATH}", {"ref": ref})
-        blob = api_get(f"repos/{repo}/git/blobs/{meta['sha']}")
-        return base64.b64decode(blob["content"])
-    except (urllib.error.URLError, KeyError, TypeError, ValueError):
+    contents and blobs API; None when it is not there, BaselineUnreadable
+    when it cannot be read."""
+    meta = _baseline_get(f"repos/{repo}/contents/{BASELINE_PATH}", {"ref": ref})
+    if not isinstance(meta, dict) or not isinstance(meta.get("sha"), str):
         return None
+    blob = _baseline_get(f"repos/{repo}/git/blobs/{meta['sha']}")
+    try:
+        return base64.b64decode(blob["content"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BaselineUnreadable(f"{BASELINE_PATH} at {ref[:10]}: {exc}") from exc
 
 
 def write_baseline_file(data: bytes, out: str) -> None:
@@ -574,13 +599,23 @@ def write_baseline_file(data: bytes, out: str) -> None:
 
 
 def cmd_fetch_baseline(args) -> int:
-    """The baseline at --ref (a commit find-baseline named), for the report job."""
+    """The baseline at --ref (a commit find-baseline named), for the report
+    job. --required (a run that writes the next baseline): a baseline that
+    cannot be read fails, so the next is never built on nothing."""
     if not SHA.match(args.ref):
         print("::error::--ref must be a full commit id")
         return 2
-    data = fetch_branch_baseline(args.repo, args.ref)
+    try:
+        data = fetch_branch_baseline(args.repo, args.ref)
+    except BaselineUnreadable as exc:
+        data, why = None, f"cannot read {BASELINE_PATH} at {args.ref[:10]} ({exc})"
+    else:
+        why = f"no {BASELINE_PATH} at {args.ref[:10]}"
     if data is None:
-        print(f"::warning::no {BASELINE_PATH} at {args.ref[:10]}: compared with nothing")
+        if args.required:
+            print(f"::error::{why}: the next baseline is not built on nothing")
+            return 1
+        print(f"::warning::{why}: compared with nothing")
         return 0
     write_baseline_file(data, args.out)
     return 0
@@ -590,12 +625,21 @@ def cmd_find_baseline(args) -> int:
     """The baseline: BASELINE_BRANCH's (source branch, ref its commit), else
     the newest baseline artifact of a scheduled run on main (source artifact,
     run-id its run), else none. With --out, the branch's file is written
-    there (the artifact's is downloaded by the workflow)."""
+    there (the artifact's is downloaded by the workflow). Only a missing
+    branch falls back to the artifact: a branch that cannot be read fails
+    with --required (the nightly gate and a baseline run need the branch's),
+    else gives no baseline (a pull request is then compared with nothing)."""
     try:
-        ref = api_get(f"repos/{args.repo}/branches/{BASELINE_BRANCH}")["commit"]["sha"]
-    except (urllib.error.URLError, KeyError, TypeError, ValueError):
-        ref = ""
-    data = fetch_branch_baseline(args.repo, ref) if SHA.match(ref or "") else None
+        branch = _baseline_get(f"repos/{args.repo}/branches/{BASELINE_BRANCH}")
+        ref = ((branch or {}).get("commit") or {}).get("sha") if isinstance(branch, dict) else ""
+        data = fetch_branch_baseline(args.repo, ref) if SHA.match(ref or "") else None
+    except BaselineUnreadable as exc:
+        if args.required:
+            print(f"::error::cannot read the {BASELINE_BRANCH} branch: {exc}")
+            return 1
+        print(f"::warning::cannot read the {BASELINE_BRANCH} branch ({exc}): compared with nothing")
+        write_outputs({"baseline-source": "", "baseline-ref": "", "baseline-sha": "", "baseline-run-id": ""})
+        return 0
     if data is not None:
         try:
             parsed = json.loads(data.decode("utf-8"))
@@ -768,10 +812,12 @@ def main(argv=None) -> int:
     p = sub.add_parser("find-baseline")
     p.add_argument("--repo", required=True)
     p.add_argument("--out", default="", help="write the branch's baseline.json here")
+    p.add_argument("--required", action="store_true", help="fail when the branch cannot be read")
     p = sub.add_parser("fetch-baseline")
     p.add_argument("--repo", required=True)
     p.add_argument("--ref", required=True, help="the commit of the baseline branch find-baseline named")
     p.add_argument("--out", required=True)
+    p.add_argument("--required", action="store_true", help="fail without the baseline (a run writing the next)")
     p = sub.add_parser("plan")
     p.add_argument("--plan", required=True)
     p.add_argument("--artifacts", default="", help="another run's artifact list (dispatch)")

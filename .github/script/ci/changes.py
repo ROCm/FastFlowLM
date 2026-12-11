@@ -323,7 +323,8 @@ DEVKIT_CI = re.compile(
     r"^\.github/(workflows/(build-and-test|devkit-(?!bench)[^/]+)\.yml$"
     r"|actions/(detect-changes|devkit(?!-bench)[^/]*)/|script/ci/)")
 
-# The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml, their
+# The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml,
+# devkit-bench-baseline.yml, their
 # actions, scripts and the scripts' tests). Build and Test calls
 # devkit-bench.yml only for engine or kernel source, so a
 # change to the bench CI alone selects nothing there: no product suite, no
@@ -332,7 +333,7 @@ DEVKIT_CI = re.compile(
 # against a Build and Test run. build-and-test.yml itself, which calls it,
 # is DEVKIT_CI.
 BENCH_CI = re.compile(
-    r"^\.github/(workflows/devkit-bench(-comment)?\.yml$|actions/devkit-bench[^/]*/"
+    r"^\.github/(workflows/devkit-bench(-comment|-baseline)?\.yml$|actions/devkit-bench[^/]*/"
     r"|script/devkit-bench/|script/ci/test_devkit_bench[^/]*\.py$)")
 
 

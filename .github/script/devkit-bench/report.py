@@ -192,6 +192,11 @@ def _provenance(d: dict) -> dict:
     pr = compare.count(d.get("pr"))
     if pr:
         out["pr"] = pr
+    # publish_baseline.py's ordering key for a merged pull request's number
+    # (the publishing run's id), when it is not run_id.
+    order = compare.count(d.get("order"))
+    if order:
+        out["order"] = order
     return out
 
 
