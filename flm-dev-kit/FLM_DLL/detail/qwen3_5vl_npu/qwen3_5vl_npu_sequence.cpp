@@ -34,7 +34,8 @@ void qwen3_5vl_npu_sequence::gen_seq_conv1d(
     const uint32_t L_PADDED, // assume padded, L_OUT + (window_size-1)
     const uint32_t D,
     const uint32_t L_OUT,
-    const uint32_t weight_offset
+    const uint32_t weight_offset,
+    const bool conv_block
 ){
 
     auto round_up_to_multiple = [](int x, int multiple) -> int {
@@ -49,8 +50,10 @@ void qwen3_5vl_npu_sequence::gen_seq_conv1d(
     seq->clear_cmds();
 
     // Note: this is bind to be specific per xclbin
+    // Block design: the 3 conv state rows (the first 3 of the input) follow the 4 weight rows on the weight channel,
+    // so the x stream carries the L_OUT rows after them; L sits at the start of bank 3.
 
-    const int l_address = 49664;
+    const int l_address = conv_block ? 49152 : 49664;
     uint32_t window_size = 4;
     const uint32_t d_per_column = 1024;
 
@@ -67,12 +70,14 @@ void qwen3_5vl_npu_sequence::gen_seq_conv1d(
     uint32_t X_transaction_block_size = 256;
     uint32_t Y_transaction_block_size = 1024;
 
-    uint32_t L_DIV_PADD_REQUIREMENT = L_PADDED;
+    const uint32_t x_skip_rows = conv_block ? window_size - 1 : 0;
+    uint32_t L_DIV_PADD_REQUIREMENT = L_PADDED - x_skip_rows;
     int num_input_L_blocks = L_DIV_PADD_REQUIREMENT / X_transaction_block_size;
     int input_L_remainder  = L_DIV_PADD_REQUIREMENT % X_transaction_block_size;
 
     uint32_t w_bd_id = 2;
     uint32_t x_input_bd_id = 3;
+    uint32_t w_state_bd_id = 4;
 
     std::vector<int> y_output_ping_pong(8, 0);
     std::vector<int> y_ping_pong_flag(8, 0);
@@ -104,15 +109,36 @@ void qwen3_5vl_npu_sequence::gen_seq_conv1d(
                 {0, 0, D, 1},
                 -1, 0, false
             );
+            if (conv_block) {
+                seq->npu_dma_memcpy_nd(
+                    sizeof(bf16), conv1d_in_out_arg_idx,
+                    MM2S, IT[col_idx],
+                    (npu_bd_id)(w_state_bd_id), it_channel_1,
+                    {0,0,0, (uint32_t)((whole_array_round * num_compute_col + col_idx) * d_per_column)},
+                    {1, 1, x_skip_rows, (uint32_t)d_per_column},
+                    {0, 0, D, 1},
+                    -1, 0, false
+                );
+            }
         }
 
         // Something special, we do a single transaction
         // now, send x and receive the output
         for(int col_idx = 0; col_idx < num_valid_col_this_round; col_idx++){
 
-            uint32_t x_offset = (whole_array_round * num_compute_col + col_idx) * d_per_column;
+            uint32_t x_offset = (whole_array_round * num_compute_col + col_idx) * d_per_column + x_skip_rows * D;
             // NOTE: the logic will be more complexed if num_input_L_blocks ends up overflow, which probably not possible with small models
-            if (num_input_L_blocks > 0) {
+            if (num_input_L_blocks > 0 && input_L_remainder == 0) {
+                seq->npu_dma_memcpy_nd(
+                    sizeof(bf16), conv1d_in_out_arg_idx,
+                    MM2S, IT[col_idx],
+                    (npu_bd_id)(x_input_bd_id), it_channel_0,
+                    {0,0,0, x_offset},
+                    {1, (uint32_t)num_input_L_blocks, (uint32_t)X_transaction_block_size, (uint32_t)d_per_column},
+                    {0, (uint32_t)(X_transaction_block_size * D), (uint32_t)D, 1},
+                    -1, 0, false
+                );
+            } else if (num_input_L_blocks > 0) {
                 seq->npu_dma_memcpy_nd(
                     sizeof(bf16), conv1d_in_out_arg_idx,
                     MM2S, IT[col_idx],

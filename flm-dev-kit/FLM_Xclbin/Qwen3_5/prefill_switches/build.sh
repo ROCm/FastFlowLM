@@ -55,6 +55,18 @@ build_one mm   $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" "$MM
 # the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
 if [ "$VARIANT" = acc16 ]; then python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"; fi
 build_one conv Qwen3_5/conv1d_prefill conv_aie.py "" ""
+# convb: conv1d with CONV_T tokens per DMA block (the engine takes it when the switches have it, gen_seq_conv1d's
+# conv_block); PREFILL_CONV_T=1 leaves it out
+CONV_T=${PREFILL_CONV_T:-16}
+APPS=mm,conv,gdn,gdn0,attn
+PKG_APPS=()
+PAIRS=mm:conv,conv:gdn,gdn:mm,mm:attn,attn:mm,conv:gdn0,gdn0:mm
+if [ "$CONV_T" -gt 1 ]; then
+    (export CONV_T; build_one convb Qwen3_5/conv1d_prefill conv_aie.py "" "CONV_T=$CONV_T")
+    APPS=$APPS,convb
+    PKG_APPS=(convb="$WORK/convb")
+    PAIRS=$PAIRS,mm:convb,convb:gdn,convb:gdn0
+fi
 # The delta net twice: gdn with the chunked core (GDN_CHUNK_MODE=1, kernel/gdn_chunked.h), gdn0 with the per-token
 # recurrence (the standalone GateDeltaNet_prefill.xclbin's), for QWEN35_GDN_RECURRENT=1. Same buffers and DMA.
 # IRON_ARGS of hostDeltaNetPrefill/Makefile: DEVICE TRACE_SIZE L DQ DK DV rows columns MT_L CT_L heads QK_group layout
@@ -64,12 +76,13 @@ build_one gdn0 Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill GateDeltaNet_p
 build_one attn Qwen3_5/gated_attention_prefill attn_aie.py "" ""
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" conv="$WORK/conv" gdn="$WORK/gdn" gdn0="$WORK/gdn0" \
-    attn="$WORK/attn"
+    attn="$WORK/attn" ${PKG_APPS[@]+"${PKG_APPS[@]}"}
 
 # The switch generator needs no NPU and no XRT. Only the switches the engine takes (qwen3_5vl_launch.hpp names).
 ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$HERE/switch_files.cpp" -o "$WORK/switch_files"
-"$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps mm,conv,gdn,gdn0,attn \
-    --pairs mm:conv,conv:gdn,gdn:mm,mm:attn,attn:mm,conv:gdn0,gdn0:mm --file "$NAME.switches"
+"$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps $APPS \
+    --pairs $PAIRS${PREFILL_SW_EXTRA_PAIRS:+,$PREFILL_SW_EXTRA_PAIRS} \
+    --file "$NAME.switches"
 
 # The base xclbin the switches were built against (the engine's mm context is this unit's xclbin).
 cp "$WORK/mm/mm.xclbin" "$OUT/${NAME}_switches_base.xclbin"

@@ -56,8 +56,9 @@
 #endif
 // 1 = the products over DK or over the block (K K^T, Q K^T, K H, Q H and the state update) on the bfp16 matrix unit,
 // operands as hi + lo bfp16 pairs; the state is then kept as fp32 H^T 8 x 8 tiles inside a head. 0 = the 32-lane MACs.
+// Qwen3.5-4B prefill at 1k: conv1d + delta net 6.50 -> 4.62 ms per layer, top-100 KLD mean 0.00174 -> 0.00147.
 #ifndef GDN_MMUL
-#define GDN_MMUL 0
+#define GDN_MMUL 1
 #endif
 // GDN_MMUL: 1 = the Q tiles of Q H as hi + lo bfp16 (bf16-exact), 0 = hi only (the bfp16 block exponent costs the
 // smaller elements of each 8-group their low bits; out relL2 2.5e-3 -> 2.9e-3 on the unit test). K H always takes K's

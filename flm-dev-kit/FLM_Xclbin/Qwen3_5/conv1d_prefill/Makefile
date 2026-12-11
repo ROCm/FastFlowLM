@@ -9,7 +9,10 @@
 include makefiles/common.mk
 HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
-KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE}
+# CONV_T > 1: tokens per DMA block (kernel/conv.cc; iron/conv_aie.py reads it from the environment); 1 = one token
+CONV_T ?= 1
+export CONV_T
+KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} -DCONV_T=${CONV_T}
 IRON_ARGS := ${MODEL_TYPE}
 
 ITERATION ?= 1

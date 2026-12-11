@@ -12,6 +12,7 @@ from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemT
 from aie.dialects import memref
 from typing import Dict, Any, List, Optional
 from aie.extras import types as T
+from aie.ir import IntegerAttr, IntegerType
 
 @dataclass
 class tile_with_location:
@@ -42,8 +43,10 @@ class mlir_context:
             raise ValueError(f"Data type {name} already exists")
         return d_ty
 
-    def buffer(self, name: str, tile: tile_with_location, dtype: Any, use_write_rtp: bool = False):
+    def buffer(self, name: str, tile: tile_with_location, dtype: Any, use_write_rtp: bool = False, mem_bank: Optional[int] = None):
         new_buffer = aie.buffer(tile.tile, dtype, name = name, use_write_rtp = use_write_rtp)
+        if mem_bank is not None:
+            new_buffer.operation.attributes["mem_bank"] = IntegerAttr.get(IntegerType.get_signless(32), mem_bank)
         self.buffers[name] = new_buffer
         if not hasattr(self, name):
             setattr(self, name, new_buffer)

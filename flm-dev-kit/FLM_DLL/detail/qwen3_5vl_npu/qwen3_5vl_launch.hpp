@@ -110,6 +110,8 @@ struct qwen3_5vl_launch {
     /// @brief the switches to load: the cold one (mm's own state), and to and from each guest
     std::vector<std::string> names = {"cold_mm", "mm_then_conv", "conv_then_gdn", "gdn_then_mm",
                                       "mm_then_attn", "attn_then_mm"};
+    /// @brief switches loaded when the file has them (see has()), not required
+    std::vector<std::string> optional;
     /// @brief prefix of the instance's environment switches: <env>_NO_SWITCH, <env>_SWITCH_DIR
     std::string env = "QWEN35";
 
@@ -141,7 +143,8 @@ struct qwen3_5vl_launch {
     /// @brief one switch: aiebu ELF of the instruction stream, an ext kernel in the mm context, the packet BO
     void _add(const std::string& name, int arg, const char* txn, size_t txn_size, const char* pkt, size_t pkt_size,
               xrt::device* dev, xrt::hw_context* ctx, const std::string& kernel_name) {
-        if (std::find(names.begin(), names.end(), name) == names.end()) return;
+        if (std::find(names.begin(), names.end(), name) == names.end()
+            && std::find(optional.begin(), optional.end(), name) == optional.end()) return;
         void* elf_buf = nullptr;
         const int elf_size = aiebu_assembler_get_elf(aiebu_assembler_buffer_type_blob_instr_transaction, txn, txn_size,
                                                      nullptr, 0, &elf_buf, nullptr, 0, "", "", nullptr, 0);
@@ -255,6 +258,16 @@ struct qwen3_5vl_launch {
         return rl;
     }
 #endif
+
+    /// @brief whether a switch (one of names or optional) is loaded
+    bool has(const std::string& name) const {
+#if !defined(FLM_USE_HRX)
+        return ready && sw.count(name) > 0;
+#else
+        (void)name;
+        return false;
+#endif
+    }
 
     /// @brief load the switches for the mm app manager's context: <env>_SWITCH_DIR (a directory, rig), else
     ///        `file`, unless <env>_NO_SWITCH=1. A failure is logged and leaves every kernel in its own context.

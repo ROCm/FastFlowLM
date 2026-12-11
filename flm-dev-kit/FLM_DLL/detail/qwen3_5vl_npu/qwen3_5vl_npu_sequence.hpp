@@ -123,7 +123,9 @@ struct qwen3_5vl_npu_sequence{
         const uint32_t L_PADDED, // assume padded
         const uint32_t D,
         const uint32_t L_OUT,
-        const uint32_t weight_offset
+        const uint32_t weight_offset,
+        // the block conv1d design (Qwen3_5/conv1d_prefill with CONV_T > 1); L_OUT a multiple of its block
+        const bool conv_block = false
     );
     void gen_seq_conv1d_small(
         npu_sequence* seq,

@@ -1,6 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 import numpy as np
+import os
 import sys
 
 from ml_dtypes import bfloat16
@@ -16,7 +17,13 @@ from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
 from utils import dma_port, connect_port
-from conv_tile import conv_cu, conv_memtile
+from conv_tile import conv_cu, conv_memtile, conv_cu_blk, conv_memtile_blk
+
+# tokens per DMA block (see kernel/conv.cc); the Makefile exports it
+CONV_T = int(os.environ.get("CONV_T", "1"))
+# Block design: L is the first buffer of bank 3, so the allocator puts it at the bank's start, 49152 (the host's
+# l_address for conv_block in gen_seq_conv1d). A pinned address is not used: this toolchain shifts it by its own size.
+L_MEM_BANK = 3
 
 
 def round_up(x, multiple):
@@ -40,17 +47,22 @@ def flow_arch():
             IT, MT, CT = generate_tile_map(total_rows + 2, total_cols)
 
             mctx = mlir_context()
-            x_in_ty = mctx.data_ty('x_in_ty', (d, ), x_dtype)
+            # CONV_T > 1 (kernel/conv.cc): CONV_T tokens per x / o block, w carries the 3 conv state rows after the taps
+            t = CONV_T
+            w_rows = 7 if t > 1 else 4
+            x_in_ty = mctx.data_ty('x_in_ty', (t * d, ), x_dtype)
             x_ty = mctx.data_ty('x_ty', (4, d), x_dtype)
-            x_mem_ty = mctx.data_ty('x_mem_ty', (1, d * 4), x_dtype)
-            w_ty = mctx.data_ty('w_ty', (4, d * 4), w_dtype) 
-            w_mem_ty = mctx.data_ty('w_mem_ty', (4, d * 4), w_dtype)
+            x_mem_ty = mctx.data_ty('x_mem_ty', (t, d * 4), x_dtype)
+            w_ty = mctx.data_ty('w_ty', (w_rows, d * 4), w_dtype)
+            w_mem_ty = mctx.data_ty('w_mem_ty', (w_rows, d * 4), w_dtype)
 
-            o_ty = mctx.data_ty('o_ty', (d, ), o_dtype)
-            o_mem_ty = mctx.data_ty('o_mem_ty', (1, d * 4), o_dtype)
-            L_ty = mctx.data_ty('L_ty', (8,), np.dtype[np.int32])
+            o_ty = mctx.data_ty('o_ty', (t * d, ), o_dtype)
+            o_mem_ty = mctx.data_ty('o_mem_ty', (t, d * 4), o_dtype)
+            # block design: 64 bytes, so the buffers placed after L in bank 3 keep the 512-bit vector load alignment
+            L_ty = mctx.data_ty('L_ty', (16 if t > 1 else 8,), np.dtype[np.int32])
 
             mctx.parameter('d', d)
+            mctx.parameter('t', t)
             mctx.func("conv", [o_ty, o_ty, x_in_ty, x_in_ty, x_ty, w_ty, L_ty, T.i32(), T.i32()])
 
             for j in range(total_cols):
@@ -63,12 +75,13 @@ def flow_arch():
             L_buffers = []
             for i in range(total_rows):
                 for j in range(total_cols):
-                    L_buffers.append(mctx.buffer(f"L_buffer_{conv_core[i][j].row}_{conv_core[i][j].col}", conv_core[i][j], L_ty, use_write_rtp = True))
+                    L_buffers.append(mctx.buffer(f"L_buffer_{conv_core[i][j].row}_{conv_core[i][j].col}", conv_core[i][j], L_ty, use_write_rtp = True,
+                                                 mem_bank = L_MEM_BANK if t > 1 else None))
 
             for j in range(total_cols):
                 for i in range(total_rows):
-                    conv_cu(CT[i][j], mctx)
-                conv_memtile(MT[j], mctx)
+                    (conv_cu_blk if t > 1 else conv_cu)(CT[i][j], mctx)
+                (conv_memtile_blk if t > 1 else conv_memtile)(MT[j], mctx)
         
             # x_in
             for j in range(total_cols):

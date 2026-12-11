@@ -170,6 +170,9 @@ struct qwen3_5vl_linear_block_prefill_context{
     // the switches into and out of the delta net's app (gdn or gdn0, see qwen3_5vl_prefill_context)
     std::string sw_to_gdn = "conv_then_gdn";
     std::string sw_from_gdn = "gdn_then_mm";
+    // the block conv1d app (convb): its switches and gen_seq_conv1d's conv_block
+    bool conv_block = false;
+    std::string sw_to_conv = "mm_then_conv";
 
     // host stages overlapped with the projections, ranged qkv syncs; QWEN35_NO_OVERLAP=1 keeps the serial path
     bool overlap = std::getenv("QWEN35_NO_OVERLAP") == nullptr;
@@ -203,7 +206,7 @@ struct qwen3_5vl_linear_block_prefill_context{
             seq_gen->gen_dequant_mm_512(this->linear_o_proj.seq(), L_padded, desc->Linear_DV, desc->D, desc->get_linear_o_offset(), 0, 0);
             seq_gen->gen_seq_conv1d(
                 this->conv1d.seq(),
-                L_padded + (desc->conv_kernel_size - 1),  desc->Linear_DQKV , L_padded, 0
+                L_padded + (desc->conv_kernel_size - 1),  desc->Linear_DQKV , L_padded, 0, conv_block
             );
             qkv  = this->linear_qkv_proj.create_bo_buffer<bf16>((size_t)(L_padded + 3) * (desc->Linear_DQ + desc->Linear_DK + desc->Linear_DV));
             conv_qkv  = this->linear_qkv_proj.create_bo_buffer<bf16>((size_t)L_padded * (desc->Linear_DQ + desc->Linear_DK + desc->Linear_DV));
@@ -301,10 +304,35 @@ struct qwen3_5vl_linear_block_prefill_context{
         }
 
 #if !defined(FLM_USE_HRX)
+#ifdef QWEN3_5VL_PREFILL_PROFILE
+        // QWEN35_PROF_SPLIT=1 (profiling builds, switches built with PREFILL_SW_EXTRA_PAIRS=conv:mm,mm:gdn): conv1d and
+        // the delta net as two windows, plus one empty window (switches only)
+        static const bool prof_split = [] { const char* e = std::getenv("QWEN35_PROF_SPLIT"); return e && e[0] == '1'; }();
+        if (ll && prof_split) {
+            const char* conv_back = conv_block ? "convb_then_mm" : "conv_then_mm";
+            std::vector<qwen3_5vl_launch::hop> h0(1);
+            h0[0].to = sw_to_conv.c_str();
+            ll->window(gemm_mgr, h0, conv_back);
+            PREFILL_PROF_TICK("linear:switches_only");
+            std::vector<qwen3_5vl_launch::hop> h1(1);
+            h1[0].to = sw_to_conv.c_str();
+            h1[0].runs.push_back(conv1d.create_run(conv_qkv, qkv, ssm_weights));
+            ll->window(gemm_mgr, h1, conv_back);
+            PREFILL_PROF_TICK("linear:conv1d");
+            std::vector<qwen3_5vl_launch::hop> h2(1);
+            const std::string to_gdn = "mm_then_" + sw_from_gdn.substr(0, sw_from_gdn.find("_then_"));
+            h2[0].to = to_gdn.c_str();
+            h2[0].runs.push_back(deltanet.create_run(cache, conv_qkv, alpha_beta, common_bufs->after_mix));
+            ll->window(gemm_mgr, h2, sw_from_gdn.c_str());
+            PREFILL_PROF_TICK("linear:deltanet");
+            common_bufs->after_mix.sync_from_device();
+            PREFILL_PROF_TICK("linear:after_mix_sync");
+        } else
+#endif
         if (ll) {
             // one submission: mm -> conv1d -> delta net -> mm
             std::vector<qwen3_5vl_launch::hop> hops(2);
-            hops[0].to = "mm_then_conv";
+            hops[0].to = sw_to_conv.c_str();
             hops[0].runs.push_back(conv1d.create_run(conv_qkv, qkv, ssm_weights));
             hops[1].to = sw_to_gdn.c_str();
             hops[1].runs.push_back(deltanet.create_run(cache, conv_qkv, alpha_beta, common_bufs->after_mix));
@@ -751,6 +779,17 @@ struct qwen3_5vl_prefill_context{
         const char* gdn_rec = std::getenv("QWEN35_GDN_RECURRENT");
         const std::string gdn_app = gdn_rec && gdn_rec[0] == '1' ? "gdn0" : "gdn";
         ll.names = {"cold_mm", "mm_then_conv", "conv_then_" + gdn_app, gdn_app + "_then_mm", "mm_then_attn", "attn_then_mm"};
+        // the block conv1d app convb (CONV_T tokens per DMA block, FLM_Xclbin/Qwen3_5/conv1d_prefill) when the switches
+        // have it; QWEN35_NO_CONV_BLOCK=1 keeps conv
+        const char* no_conv_block = std::getenv("QWEN35_NO_CONV_BLOCK");
+        if (!(no_conv_block && no_conv_block[0] == '1')) ll.optional = {"mm_then_convb", "convb_then_" + gdn_app};
+#ifdef QWEN3_5VL_PREFILL_PROFILE
+        if (const char* e = std::getenv("QWEN35_PROF_SPLIT"); e && e[0] == '1') {
+            ll.names.push_back("conv_then_mm");
+            ll.names.push_back("mm_then_" + gdn_app);
+            ll.optional.push_back("convb_then_mm");
+        }
+#endif
         // with mm_acc16 the pairs come from qwen3_5_acc16.switches (FLM_Xclbin/Qwen3_5/prefill_switches_acc16)
         const std::string sw_file = utils::path_join(xdir, use_acc16 ? "qwen3_5_acc16.switches" : "qwen3_5.switches");
         if ((use_bfp || use_acc16) && !npu->is_preemption_enabled() && ll.ensure(gemm_app_manager, sw_file)) {
@@ -780,6 +819,12 @@ struct qwen3_5vl_prefill_context{
         );
         this->linear_block->sw_to_gdn = ll.names[2];
         this->linear_block->sw_from_gdn = ll.names[3];
+        if (ll.has("mm_then_convb") && ll.has("convb_then_" + gdn_app)) {
+            header_print("qwen3.5", "prefill conv1d: block app (convb)");
+            this->linear_block->conv_block = true;
+            this->linear_block->sw_to_conv = "mm_then_convb";
+            this->linear_block->sw_to_gdn = "convb_then_" + gdn_app;
+        }
 
         this->attn_block = std::make_unique<qwen3_5vl_attn_block_prefill_context>(
             desc,
