@@ -49,7 +49,9 @@ void gemma4e_dflash_flash::Impl::spec_destroy() {
 // hooks called from the plain engine paths
 // ---------------------------------------------------------------------------------------------------------------------
 
-bool gemma4e_dflash_flash::Impl::spec_tap_mode() const { return this->spec != nullptr && this->spec->draft_loaded; }
+bool gemma4e_dflash_flash::Impl::spec_tap_mode() const {
+    return this->spec != nullptr && this->spec->draft_loaded && !this->spec->mtp;
+}
 
 int gemma4e_dflash_flash::Impl::spec_tap_segment(int layer) const {
     int s = 0;
@@ -89,6 +91,11 @@ void gemma4e_dflash_flash::Impl::spec_forward_end() {
         const double ms = us_since(S.fwd_t0) / 1000.0;
         S.ema_t_plain = S.ema_t_plain > 0 ? 0.8 * S.ema_t_plain + 0.2 * ms : ms;
     }
+    if (S.mtp) {
+        this->x.sync_from_device();
+        S.mtp_hidden.assign(this->x.data(), this->x.data() + D);
+        return;
+    }
     if (!S.draft_loaded) return;
     const long long p = S.fwd_pos;
     if (S.tap_hi != p) { S.tap_lo = S.tap_hi = p; }          // gap: the ring restarts here
@@ -110,7 +117,7 @@ void gemma4e_dflash_flash::Impl::spec_prefill_begin(const std::vector<int>& ids,
 
 void gemma4e_dflash_flash::Impl::spec_prefill_tap(int layer, int L) {
     Spec& S = *this->spec;
-    if (!S.draft_loaded) return;
+    if (!S.draft_loaded || S.mtp) return;
     const int t = this->spec_tap_index(layer);
     if (t < 0) return;
     const long long pos0 = this->current_context_length;
@@ -124,6 +131,11 @@ void gemma4e_dflash_flash::Impl::spec_prefill_tap(int layer, int L) {
 
 void gemma4e_dflash_flash::Impl::spec_prefill_end(int L) {
     Spec& S = *this->spec;
+    if (S.mtp) {
+        this->x.sync_from_device();
+        S.mtp_hidden.assign(this->x.data(), this->x.data() + D);
+        return;
+    }
     if (!S.draft_loaded) return;
     const long long pos0 = this->current_context_length;      // not advanced yet
     const long long first = pos0 + L - std::min(L, kRing);
@@ -142,13 +154,22 @@ void gemma4e_dflash_flash::Impl::spec_cold(int length) {
     S.tap_lo = S.tap_hi = std::max(length, 0);
     S.rows_valid = 0;
     S.prime_pending = true;
-    if (S.draft_loaded) S.draft.reset();
+    S.mtp_hidden.clear();
+    S.mtp_verify_hidden.clear();
+    if (S.draft_loaded && !S.mtp) S.draft.reset();
 }
 
 // the checkpoint is a pinned system prefix: keep what the draft needs to see it again after restore()
 void gemma4e_dflash_flash::Impl::spec_checkpoint() {
     Spec& S = *this->spec;
     const long long len = this->current_context_length;
+    if (S.mtp) {
+        S.ckpt_taps_ok = S.draft_loaded && len <= kRing && S.mtp_hidden.size() == (size_t)D && (long long)S.ids.size() == len;
+        S.ckpt_len = (int)len;
+        S.ckpt_ids = S.ckpt_taps_ok ? S.ids : std::vector<int>{};
+        S.ckpt_mtp_hidden = S.ckpt_taps_ok ? S.mtp_hidden : std::vector<bf16>{};
+        return;
+    }
     S.ckpt_taps_ok = S.draft_loaded && len <= kRing && S.tap_lo == 0 && S.tap_hi == len && (long long)S.ids.size() == len;
     S.ckpt_len = (int)len;
     if (S.ckpt_taps_ok) S.ckpt_ids = S.ids; else S.ckpt_ids.clear();
@@ -159,6 +180,10 @@ void gemma4e_dflash_flash::Impl::spec_restore_warm(int length) {
     static const bool warm_off = [] { const char* v = std::getenv("FLM_DFLASH_WARM"); return v != nullptr && v[0] == '0' && v[1] == '\0'; }();
     if (warm_off || !S.ckpt_taps_ok || length != S.ckpt_len) return;       // FLM_DFLASH_WARM=0 (A/B) or anything else stays cold
     S.ids = S.ckpt_ids;
+    if (S.mtp) {
+        S.mtp_hidden = S.ckpt_mtp_hidden;
+        return;
+    }
     S.tap_lo = 0;
     S.tap_hi = length;
 }
@@ -167,9 +192,18 @@ void gemma4e_dflash_flash::Impl::spec_restore_warm(int length) {
 // loading
 // ---------------------------------------------------------------------------------------------------------------------
 
+bool gemma4e_dflash_flash::Impl::load_mtp_assistant(const std::string& assistant_dir) {
+    if (this->spec->env_off) {
+        header_print("FLM", "gemma4e_dflash_flash: FLM_DFLASH=0, speculation disabled");
+        return false;
+    }
+    return flm_mtp::load_mtp_assistant(*this, assistant_dir);
+}
+
 bool gemma4e_dflash_flash::Impl::load_draft(const std::string& draft_dir) {
     this->spec_join_inject();
     Spec& S = *this->spec;
+    if (S.mtp) return false;
     if (S.env_off) {
         header_print("FLM", "gemma4e_dflash_flash: FLM_DFLASH=0, speculation disabled");
         return false;
@@ -212,6 +246,7 @@ bool gemma4e_dflash_flash::Impl::load_draft(const std::string& draft_dir) {
 
 bool gemma4e_dflash_flash::Impl::draft_ready() const {
     const Spec& S = *this->spec;
+    if (S.mtp && !flm_mtp::can_draft_mtp(*this)) return false;
     if (!(S.draft_loaded && !S.env_off && this->current_context_length > 0 &&
           (int)S.ids.size() == this->current_context_length &&
           this->current_context_length + kBlock <= this->MAX_L)) return false;
@@ -280,6 +315,19 @@ int gemma4e_dflash_flash::Impl::dflash_draft(int last_token, int* drafts) {
 
     auto t0 = clk::now();
     S.cycle_t0 = t0; S.in_cycle = true;
+    if (S.mtp) {
+        const auto prefix = flm_mtp::capture_mtp_prefix(*this);
+        if (this->verify_fused_ready()) this->verify_prepare_async(ctx);
+        const auto candidates = S.mtp->draft(prefix, last_token, S.mtp_k, [this](int token) {
+            auto emb = this->embedding->forward(token);
+            return std::vector<bf16>(emb.data(), emb.data() + D);
+        });
+        std::copy(candidates.begin(), candidates.end(), drafts);
+        S.prime_pending = false;
+        S.prime_us = 0;
+        S.t_draft += us_since(t0);
+        return (int)candidates.size();
+    }
     this->spec_sync_draft_ctx(ctx);
     if (S.prime_pending) {
         S.prime_us = (uint64_t)us_since(t0);
@@ -368,7 +416,7 @@ const bf16* gemma4e_dflash_flash::Impl::dflash_verify(int last_token, const int*
 // at ctx0 (a cold draft is rebuilt by spec_sync_draft_ctx instead).
 void gemma4e_dflash_flash::Impl::spec_async_inject(int ctx0, int rows) {
     Spec& S = *this->spec;
-    if (!S.inj_async || S.inj_thread.joinable()) return;
+    if (S.mtp || !S.inj_async || S.inj_thread.joinable()) return;
     if (!(S.draft.ctx_end() == ctx0 && S.tap_hi >= (long long)ctx0 + rows && ctx0 >= S.tap_lo)) return;
     S.inj_thread = std::thread([this, ctx0, rows] {
         Spec& T = *this->spec;
@@ -386,6 +434,7 @@ const bf16* gemma4e_dflash_flash::Impl::dflash_verify_impl(int last_token, const
     Spec& S = *this->spec;
     const int ctx0 = this->current_context_length;
     if (!S.draft_loaded || n_drafts < 0 || n_drafts > kBlock - 1 || ctx0 + n_drafts + 1 > this->MAX_L) return nullptr;
+    if (S.mtp && !this->verify_fused_ready()) return nullptr;
     if (!this->verify_fused_ready()) { S.verify_rows = n_drafts + 1; return this->verify_seq_impl(last_token, drafts, n_drafts); }
     S.verify_ctx0 = ctx0;
     S.verify_n = n_drafts;
@@ -515,7 +564,13 @@ void gemma4e_dflash_flash::Impl::dflash_commit(int n_keep) {
     this->swa_check_zero("commit", new_ctx);
     S.ids.resize((size_t)new_ctx);
     S.tap_hi = std::min<long long>(S.tap_hi, new_ctx);
-    S.draft.truncate(new_ctx);           // rows injected ahead for rejected drafts
+    if (S.mtp) {
+        S.mtp_hidden.assign(S.mtp_verify_hidden.begin() + (size_t)(n_keep - 1) * D,
+                            S.mtp_verify_hidden.begin() + (size_t)n_keep * D);
+        S.mtp_verify_hidden.clear();
+    } else {
+        S.draft.truncate(new_ctx);           // rows injected ahead for rejected drafts
+    }
     S.rows_valid = 0;
     // slow average while speculating (n_keep varies 1..8 from cycle to cycle), a heavy weight for the single cycle of a probe
     const double alpha = S.plain_since >= 48 ? 0.3 : 0.1;
@@ -549,9 +604,10 @@ std::vector<int> gemma4e_dflash_flash::Impl::speculate(int last_token, int max_d
     Spec& S = *this->spec;
     if (!this->supports_speculation() || max_draft <= 0) return {};
     if (!this->draft_ready()) return {};
-    const int k = std::min(max_draft, kBlock - 1);
     int d[kBlock];
-    if (this->dflash_draft(last_token, d) != kBlock - 1) return {};
+    const int proposed = this->dflash_draft(last_token, d);
+    if (proposed < 1) return {};
+    const int k = std::min(max_draft, proposed);
     const int V = this->vocab_size;
     const bf16* rows = this->dflash_verify(last_token, d, k);
     if (rows == nullptr) return {};
@@ -585,7 +641,7 @@ int gemma4e_dflash_flash::Impl::speculation_cycles() const { return (int)spec->c
 
 std::string gemma4e_dflash_flash::Impl::speculation_stats() const {
     std::ostringstream o;
-    o << std::fixed << std::setprecision(2) << "dflash: " << spec->cycles << " cycles, " << spec->tokens << " tokens, AL "
+    o << std::fixed << std::setprecision(2) << (spec->mtp ? "mtp: " : "dflash: ") << spec->cycles << " cycles, " << spec->tokens << " tokens, AL "
       << mean_accepted_length() << ", draft hit " << std::setprecision(1) << draft_hit_rate() * 100.0 << "%";
     return o.str();
 }
@@ -594,7 +650,7 @@ std::string gemma4e_dflash_flash::Impl::speculation_timing() const {
     const Spec& S = *spec;
     const double c = S.cycles ? (double)S.cycles : 1.0;
     std::ostringstream o;
-    o << std::fixed << std::setprecision(2) << "dflash per cycle (ms): draft " << S.t_draft / c / 1000.0
+    o << std::fixed << std::setprecision(2) << (S.mtp ? "mtp per cycle (ms): draft " : "dflash per cycle (ms): draft ") << S.t_draft / c / 1000.0
       << ", draft lm_head " << S.t_draft_head / c / 1000.0 << ", verify " << S.t_verify / c / 1000.0 << ", accept "
       << S.t_accept / c / 1000.0 << ", commit " << S.t_commit / c / 1000.0 << " (inject wait " << S.t_inj_wait / c / 1000.0 << ")"
       << "; prime total " << S.t_prime / 1000.0 << " ms";
