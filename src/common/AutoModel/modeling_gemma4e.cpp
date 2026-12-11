@@ -37,62 +37,92 @@ gemma4e_engine_config_t Gemma4e_Flash::engine_config() const {
     return read_gemma4e_engine_config<gemma4e_flash>(this->lm_engine);
 }
 
-bool Gemma4e_Flash::supports_lora() const {
-    return this->lm_config != nullptr &&
+bool Gemma4e::supports_lora() const {
+    return this->accepts_lora &&
+           this->lm_config != nullptr &&
            this->lm_config->get<int>("hidden_size", 0) == 2560 &&
            this->lm_config->get<int>("num_hidden_layers", 0) == 42 &&
-           dynamic_cast<const gemma4e_flash*>(this->lm_engine) != nullptr;
+           (dynamic_cast<const gemma4e_npu*>(this->lm_engine) != nullptr ||
+            dynamic_cast<const gemma4e_flash*>(this->lm_engine) != nullptr);
 }
 
-bool Gemma4e_Flash::supports_resident_lora() const {
+bool Gemma4e::supports_resident_lora() const {
     return this->supports_lora();
 }
 
-static gemma4e_flash* require_flash_lora(const Gemma4e_Flash& self, causal_lm* engine, const char* msg) {
+template <typename Fn>
+static decltype(auto) dispatch_gemma4e_lora(const Gemma4e& self, causal_lm* engine, const char* msg, Fn&& fn) {
     if (!self.supports_lora()) {
         throw std::invalid_argument(msg);
     }
-    return static_cast<gemma4e_flash*>(engine);
+    if (auto* flash = dynamic_cast<gemma4e_flash*>(engine)) {
+        return fn(*flash);
+    }
+    return fn(*static_cast<gemma4e_npu*>(engine));
 }
 
-void Gemma4e_Flash::load_lora_adapter(const std::string& path) {
-    require_flash_lora(*this, this->lm_engine, "This model does not support LoRA adapters")->load_lora_adapter(path);
-    this->_forget_pin();
+void Gemma4e::_reset_lora_context() {
+    // Engine already cleared KV cache and rebuilt runlists; drop saved prefix
+    // snapshots (which belong to the previous adapter's weights) and reset wrapper state.
+    this->prefix_cache_.forget_all();
     this->token_history.clear();
     this->checkpoint_his.clear();
+    this->continued_prompt_.rendered.clear();
+    this->continued_prompt_.ran.clear();
     this->_forget_history_media();
     this->total_tokens = 0;
     this->last_token = -1;
+    if (this->sampler) this->sampler->reset_penalties();
 }
 
-void Gemma4e_Flash::register_lora_adapter(const std::string& id, const std::string& path) {
-    require_flash_lora(*this, this->lm_engine, "This model does not support resident LoRA adapters")
-        ->register_lora_adapter(id, path);
+void Gemma4e::load_lora_adapter(const std::string& path) {
+    dispatch_gemma4e_lora(*this, this->lm_engine, "This model does not support LoRA adapters",
+                          [&](auto& e) { e.load_lora_adapter(path); });
+    this->_reset_lora_context();
 }
 
-bool Gemma4e_Flash::select_lora_adapter(const std::string& id) {
-    auto* flash = require_flash_lora(*this, this->lm_engine, "This model does not support per-request LoRA selection");
-    const bool changed = flash->select_lora_adapter(id);
+void Gemma4e::register_lora_adapter(const std::string& id, const std::string& path) {
+    const bool replacing_active = (!id.empty() && id == this->active_lora_adapter());
+    dispatch_gemma4e_lora(*this, this->lm_engine, "This model does not support resident LoRA adapters",
+                          [&](auto& e) { e.register_lora_adapter(id, path); });
+    if (replacing_active) {
+        this->_reset_lora_context();
+    }
+}
+
+bool Gemma4e::select_lora_adapter(const std::string& id) {
+    const bool changed = dispatch_gemma4e_lora(
+        *this, this->lm_engine, "This model does not support per-request LoRA selection",
+        [&](auto& e) { return e.select_lora_adapter(id); });
     if (changed) {
-        // Engine already cleared KV cache and rebuilt runlists; reset wrapper state only.
-        this->_forget_pin();
-        this->token_history.clear();
-        this->checkpoint_his.clear();
-        this->_forget_history_media();
-        this->total_tokens = 0;
-        this->last_token = -1;
+        this->_reset_lora_context();
     }
     return changed;
 }
 
-std::string Gemma4e_Flash::active_lora_adapter() const {
-    const auto* flash = dynamic_cast<const gemma4e_flash*>(this->lm_engine);
-    return flash ? flash->active_lora_adapter() : std::string{};
+std::string Gemma4e::active_lora_adapter() const {
+    if (const auto* flash = dynamic_cast<const gemma4e_flash*>(this->lm_engine)) {
+        return flash->active_lora_adapter();
+    }
+    if (const auto* npu = dynamic_cast<const gemma4e_npu*>(this->lm_engine)) {
+        return npu->active_lora_adapter();
+    }
+    return {};
 }
 
-std::vector<resident_lora_info> Gemma4e_Flash::resident_lora_adapters() const {
-    const auto* flash = dynamic_cast<const gemma4e_flash*>(this->lm_engine);
-    return flash ? flash->resident_lora_adapters() : std::vector<resident_lora_info>{};
+std::vector<resident_lora_info> Gemma4e::resident_lora_adapters() const {
+    if (const auto* flash = dynamic_cast<const gemma4e_flash*>(this->lm_engine)) {
+        return flash->resident_lora_adapters();
+    }
+    if (const auto* npu = dynamic_cast<const gemma4e_npu*>(this->lm_engine)) {
+        return npu->resident_lora_adapters();
+    }
+    return {};
+}
+
+void Gemma4e_Flash::_reset_lora_context() {
+    Gemma4e::_reset_lora_context();
+    this->_forget_pin();
 }
 
 const flm_state_api* Gemma4e::engine_state_api() const {
@@ -337,6 +367,7 @@ void Gemma4e::load_model(std::string model_path, json model_info, int default_co
     this->enable_tool = (model_info["size"] > 800000000)? true : false;
     this->accepts_images = model_info.value("vlm", false);
     this->accepts_audio = model_info.value("asr", false);
+    this->accepts_lora = model_info.value("lora", false);
 
     sampler_config config;
     config.top_k = 64;

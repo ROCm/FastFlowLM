@@ -453,6 +453,10 @@ void Runner::cmd_load(std::vector<std::string>& input_list) {
 
     if (model_name != this->tag) {
         this->tag = model_name;
+        if (!this->lora_adapter_path.empty()) {
+            header_print("FLM", "Switching model; clearing startup LoRA adapter.");
+            this->lora_adapter_path.clear();
+        }
 
         auto_chat_engine.reset();
         if(model_name=="gpt-oss:20b")

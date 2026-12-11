@@ -1,5 +1,6 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
+#include <filesystem>
 #include <omp.h>
 #include "gemma4e_flash_detail.hpp"
 #include "metrices.hpp"
@@ -263,15 +264,20 @@ void gemma4e_flash::Impl::_ensure_lora_xclbin(){
     if (this->lora_layer_app_manager != nullptr) {
         return;
     }
-    this->lora_layer_app_manager = npu->register_xclbin(
-        utils::path_join(config.exec_path, "xclbins", config.model_name, "layer_lora.xclbin"));
-    this->lora_layer_pre_load = this->lora_layer_app_manager->create_app();
-    npu_sequence* preload_seq = this->lora_layer_pre_load.seq();
+    const std::string lora_xclbin = utils::path_join(config.exec_path, "xclbins", config.model_name, "layer_lora.xclbin");
+    if (!std::filesystem::is_regular_file(lora_xclbin)) {
+        throw std::invalid_argument("LoRA decode xclbin not found for model '" + config.model_name + "': " + lora_xclbin);
+    }
+    npu_app_manager* mgr = npu->register_xclbin(lora_xclbin);
+    npu_app preload = mgr->create_app();
+    npu_sequence* preload_seq = preload.seq();
     preload_seq->clear_cmds();
     preload_seq->cmds2seq();
     if (!this->npu->is_preemption_enabled()) {
-        this->lora_layers_run = this->lora_layer_app_manager->create_runlist();
+        this->lora_layers_run = mgr->create_runlist();
     }
+    this->lora_layer_pre_load = std::move(preload);
+    this->lora_layer_app_manager = mgr;
 }
 
 npu_app& gemma4e_flash::Impl::_get_lora_app(gemma4e_layer_type_t type, int rank_blocks, uint32_t enable_mask){
@@ -300,6 +306,9 @@ void gemma4e_flash::Impl::register_lora_adapter(const std::string& id, const std
     for (auto& slot : this->resident_lora_slots) {
         if (slot.id == id) {
             const bool was_active = (this->active_lora == slot.adapter.get());
+            if (!this->npu->is_preemption_enabled()) {
+                this->lora_layers_run.reset();
+            }
             slot.adapter = std::move(adapter);
             if (was_active) {
                 this->active_lora = slot.adapter.get();
@@ -316,27 +325,30 @@ bool gemma4e_flash::Impl::select_lora_adapter(const std::string& id){
     if (id == this->active_lora_id) {
         return false;
     }
+    gemma4e_lora_adapter* target = nullptr;
+    if (!id.empty()) {
+        for (auto& slot : this->resident_lora_slots) {
+            if (slot.id == id) {
+                target = slot.adapter.get();
+                break;
+            }
+        }
+        if (target == nullptr) {
+            throw std::invalid_argument("Unknown resident LoRA adapter: '" + id + "'");
+        }
+    }
     if (is_preload_launched) {
         is_preload_launched = false;
         flm::npu::wait_for_completion(this->pre_load_run, "pre_load_run");
     }
-    if (id.empty()) {
-        this->active_lora_id.clear();
-        this->active_lora = nullptr;
-        this->is_checkpoint_valid = false;
-        this->clear_context();
-        return true;
+    if (target == nullptr && this->lora_layer_app_manager != nullptr && !this->npu->is_preemption_enabled()) {
+        this->lora_layers_run.reset();
     }
-    for (auto& slot : this->resident_lora_slots) {
-        if (slot.id == id) {
-            this->active_lora_id = slot.id;
-            this->active_lora = slot.adapter.get();
-            this->is_checkpoint_valid = false;
-            this->clear_context();
-            return true;
-        }
-    }
-    throw std::invalid_argument("Unknown resident LoRA adapter: '" + id + "'");
+    this->active_lora_id = id;
+    this->active_lora = target;
+    this->is_checkpoint_valid = false;
+    this->clear_context();
+    return true;
 }
 
 void gemma4e_flash::Impl::load_lora_adapter(const std::string& path){
@@ -366,7 +378,7 @@ void gemma4e_flash::Impl::set_context_length(int L){
         const int rb = this->active_lora->rank_blocks();
         uint64_t updated_keys[64];
         size_t updated_count = 0;
-        for (uint32_t i = 0; i < num_hidden_layers; i++) {
+        for (int i = 0; i < num_hidden_layers; i++) {
             const gemma4e_layer_type_t ltype = layer_types[i];
             const uint32_t mask = this->active_lora->layer(i).enable_mask;
             const uint64_t key = _lora_app_key(ltype, rb, mask);
@@ -375,6 +387,7 @@ void gemma4e_flash::Impl::set_context_length(int L){
                 if (updated_keys[k] == key) { already = true; break; }
             }
             if (!already) {
+                assert(updated_count < std::size(updated_keys));
                 npu_app& app = _get_lora_app(ltype, rb, mask);
                 this->sequence->gen_layer_seq_lora(app.seq(), L + 1, ltype, rb, mask);
                 updated_keys[updated_count++] = key;
@@ -382,13 +395,13 @@ void gemma4e_flash::Impl::set_context_length(int L){
         }
         if (!this->npu->is_preemption_enabled()) {
             this->lora_layers_run.reset();
-            for (uint32_t i = 0; i < num_hidden_layers; i++) {
+            for (int i = 0; i < num_hidden_layers; i++) {
                 const gemma4e_layer_type_t ltype = layer_types[i];
                 const uint32_t mask = this->active_lora->layer(i).enable_mask;
                 npu_app& app = _get_lora_app(ltype, rb, mask);
                 buffer<bf16>& kv = this->kv_caches[is_skip_layer(ltype)
                     ? (is_swa_layer(ltype) ? last_swa_kv_cache_layer_idx : last_global_kv_cache_layer_idx)
-                    : (int)i];
+                    : i];
                 this->lora_layers_run.add(app.create_run(
                     this->x, this->proj_weights[i], this->rms_weights[i],
                     this->rope_rms_weights[i], kv, this->active_lora->layer_bo(i)));
@@ -447,13 +460,13 @@ buffer<bf16> gemma4e_flash::Impl::forward(int ids){
             flm::npu::wait_for_completion(this->lora_layers_run, "lora_layers_run");
         } else {
             const int rb = this->active_lora->rank_blocks();
-            for (uint32_t i = 0; i < num_hidden_layers; i++) {
+            for (int i = 0; i < num_hidden_layers; i++) {
                 const gemma4e_layer_type_t ltype = layer_types[i];
                 const uint32_t mask = this->active_lora->layer(i).enable_mask;
                 npu_app& app = _get_lora_app(ltype, rb, mask);
                 buffer<bf16>& kv = this->kv_caches[is_skip_layer(ltype)
                     ? (is_swa_layer(ltype) ? last_swa_kv_cache_layer_idx : last_global_kv_cache_layer_idx)
-                    : (int)i];
+                    : i];
                 app(this->x, this->proj_weights[i], this->rms_weights[i],
                     this->rope_rms_weights[i], kv, this->active_lora->layer_bo(i));
             }
@@ -546,8 +559,16 @@ buffer<bf16> gemma4e_flash::Impl::_prefill_with_mv(std::vector<int>& ids, void* 
             DEBUG_BLOCK(2,
             header_print_r("info", "Running layer " + std::to_string(l) + " of type " + std::to_string(layer_types[l]) + " for token " + std::to_string(ids[i]));
             )
-            // int test_layer = 15;
-            switch(layer_types[l]){
+            if (this->active_lora != nullptr) {
+                const gemma4e_layer_type_t ltype = layer_types[l];
+                const uint32_t mask = this->active_lora->layer(l).enable_mask;
+                npu_app& app = _get_lora_app(ltype, this->active_lora->rank_blocks(), mask);
+                buffer<bf16>& kv = this->kv_caches[is_skip_layer(ltype)
+                    ? (is_swa_layer(ltype) ? last_swa_kv_cache_layer_idx : last_global_kv_cache_layer_idx)
+                    : (int)l];
+                app(this->x, this->proj_weights[l], this->rms_weights[l],
+                    this->rope_rms_weights[l], kv, this->active_lora->layer_bo(l));
+            } else switch(layer_types[l]){
                 case e_gemma4e_global_layer:
                     this->global_layer(this->x, this->proj_weights[l], this->rms_weights[l], this->rope_rms_weights[l], this->kv_caches[l]);
                     break;
@@ -941,6 +962,10 @@ gemma4e_flash::Impl::~Impl(){
             header_print("FLM", std::string("Failed to wait for the pending preload run: ") + e.what());
         }
         is_preload_launched = false;
+    }
+    this->pre_load_run = {};
+    if (this->lora_layer_app_manager != nullptr && !this->npu->is_preemption_enabled()) {
+        this->lora_layers_run.reset();
     }
 }
 /*

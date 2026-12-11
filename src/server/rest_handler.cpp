@@ -854,6 +854,10 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             evict_chat(peer);
         });
         record->engine->save_request_settings();
+        if (record->engine->supports_resident_lora()) {
+            record->active_lora = record->engine->active_lora_adapter();
+            record->resident_lora = record->engine->resident_lora_adapters();
+        }
         const auto id = record->engine->backend_id();
         record->calibrated = peak && id == plan.selection.backend;
         record->positional_tool_results = record->positional_tool_results && id == flm::backend::kOgaHipepBackendId;
@@ -1240,13 +1244,9 @@ void RestHandler::handle_show(const json& request,
     }
 }
 
-///@brief Handle the generate request
-///@param request the request
-///@param send_response the send response
-///@param send_streaming_response the send streaming response
 std::optional<std::string> RestHandler::select_request_lora(ChatModel& chat, const json& request) {
     const bool explicit_field = request.contains("lora_adapter");
-    if (!resident_lora_cfg && !explicit_field) {
+    if (!resident_lora_cfg && lora_adapter_path.empty() && !explicit_field) {
         return std::nullopt;
     }
     std::string id = default_lora_id;
@@ -1262,6 +1262,10 @@ std::optional<std::string> RestHandler::select_request_lora(ChatModel& chat, con
     }
     try {
         if (chat.engine->select_lora_adapter(id)) {
+            {
+                std::lock_guard lock(model_info_mutex);
+                chat.active_lora = id;
+            }
             chat.prompt_cache.reset();
             generate_context_id = 0;
             chat_context_id = 0;
@@ -1273,6 +1277,10 @@ std::optional<std::string> RestHandler::select_request_lora(ChatModel& chat, con
     return std::nullopt;
 }
 
+///@brief Handle the generate request
+///@param request the request
+///@param send_response the send response
+///@param send_streaming_response the send streaming response
 void RestHandler::handle_generate(const json& request,
                                  std::function<void(const json&)> send_response,
                                  StreamResponseCallback send_streaming_response,
@@ -1766,11 +1774,10 @@ json RestHandler::model_inventory(std::string_view target) {
             std::lock_guard lock(model_info_mutex);
             for (const auto& slot : chat_models) {
                 if (!slot || slot->tag != tag || !slot->engine || !slot->engine->supports_resident_lora()) continue;
-                const std::string active = slot->engine->active_lora_adapter();
-                lora_meta["active_adapter"] = active.empty() ? json(nullptr) : json(active);
+                lora_meta["active_adapter"] = slot->active_lora.empty() ? json(nullptr) : json(slot->active_lora);
                 lora_meta["default_adapter"] = default_lora_id.empty() ? json(nullptr) : json(default_lora_id);
                 json resident = json::array();
-                for (const auto& item : slot->engine->resident_lora_adapters()) {
+                for (const auto& item : slot->resident_lora) {
                     resident.push_back({
                         {"id", item.id},
                         {"rank", item.adapter.rank},

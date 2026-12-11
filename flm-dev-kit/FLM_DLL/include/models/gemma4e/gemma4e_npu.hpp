@@ -7,6 +7,9 @@
 /// \version 0.9.28
 /// \note This is a header file for the qwen3vl_npu class
 #pragma once
+#include <string>
+#include <vector>
+#include "lora/lora_types.hpp"
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
@@ -138,6 +141,15 @@ public:
     int get_current_context_length() override;
     int checkpoint() override;
     int restore() override;
+
+    // Gemma4-E4B LoRA / resident multi-LoRA controls
+    void load_lora_adapter(const std::string& path);
+    void register_lora_adapter(const std::string& id, const std::string& path);
+    /// \brief Select a resident adapter by ID; empty ID selects Base.
+    /// \return true when the active selection changed.
+    bool select_lora_adapter(const std::string& id);
+    std::string active_lora_adapter() const;
+    std::vector<resident_lora_info> resident_lora_adapters() const;
 
     // ---- saved states (see flm_state_api.h) --------------------------------
     // A state holds the sliding-window ring of every sliding layer (valid at exactly the length it was read at: a

@@ -234,19 +234,20 @@ Both flags are serve-only, and `--auto-models` requires `--auto-model`. See [Aut
 
 ### 🧩 LoRA Adapters
 
-Run Hugging Face PEFT language-tower LoRA adapters (ranks `8`, `16`, `32`, or `64`) converted into the `fastflowlm_lora` v1 package format with `flm-dev-kit/FLM_Q4NX_Converter/convert_lora.py` (see `flm-dev-kit/FLM_Q4NX_Converter/LORA.md`). Currently supported on `gemma4e-flash:e4b`; unsupported models exit up front before opening the NPU.
+Run Hugging Face PEFT language-tower LoRA adapters (ranks `8`, `16`, `32`, or `64`) converted into the `fastflowlm_lora` v1 package format with `flm-dev-kit/FLM_Q4NX_Converter/convert_lora.py` (see `flm-dev-kit/FLM_Q4NX_Converter/LORA.md`). Currently supported on `gemma4-it:e4b` and `gemma4e-flash:e4b`; unsupported models exit up front before opening the NPU.
 
 **Single adapter (`run` or `serve`):**
 
 ```shell
-flm run   gemma4e-flash:e4b --lora-adapter /path/to/converted_adapter
+flm run   gemma4-it:e4b     --lora-adapter /path/to/converted_adapter
+flm serve gemma4-it:e4b     --lora-adapter /path/to/converted_adapter
 flm serve gemma4e-flash:e4b --lora-adapter /path/to/converted_adapter
 ```
 
 **Resident multi-LoRA pool (`serve` only):**
 
 ```shell
-flm serve gemma4e-flash:e4b --lora-adapters /path/to/adapters.json
+flm serve gemma4-it:e4b --lora-adapters /path/to/adapters.json
 ```
 
 `adapters.json` lists 1–16 resident adapters (`id`, `path`), an optional `default` adapter ID (`null` selects the Base model by default; omitting `default` selects the first entry), and an optional `max_resident_mb` device-memory budget (default `2048`):

@@ -448,6 +448,8 @@
                 ],
                 "vlm": true,
                 "asr": true,
+                "lora": true,
+                "resident_lora": true,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {

@@ -4,6 +4,10 @@
 #include "aie_kernel_utils.h"
 #include "aie_array_layout.h"
 
+#ifdef DOUBLE_WIDE_MLP
+#error "lora_a_tile.cc does not support DOUBLE_WIDE_MLP"
+#endif
+
 namespace {
 
 constexpr int x_prod_lock = 0;
@@ -95,7 +99,11 @@ static inline void run_phase(
                 is_out_ping = !is_out_ping;
                 bf16* out_using = is_out_ping ? x_out_0 : x_out_1;
                 _lock_acquire(out_prod_lock);
+#if defined(__chess__)
+                memcpy(out_using, x_using, kXSlice * sizeof(bf16));
+#else
                 copy_vectorized<bf16, kXSlice>(out_using, x_using);
+#endif
                 _lock_release(out_cons_lock);
             }
 

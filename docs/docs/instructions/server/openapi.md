@@ -604,7 +604,7 @@ For the full per-model details, see the [`gemma4e-flash:e2b`](https://fastflowlm
 
 ## 🧩 Example: Multi-LoRA Per-Request Adapter Selection
 
-When `gemma4e-flash:e4b` is started with `--lora-adapters adapters.json` (see [LoRA Adapters](https://fastflowlm.com/docs/instructions/cli/#-lora-adapters)), multiple converted adapters stay resident in NPU memory simultaneously and can be selected per request via the top-level `lora_adapter` field (`extra_body` in the OpenAI Python SDK):
+When `gemma4-it:e4b` or `gemma4e-flash:e4b` is started with `--lora-adapters adapters.json` (see [LoRA Adapters](https://fastflowlm.com/docs/instructions/cli/#-lora-adapters)), multiple converted adapters stay resident in NPU memory simultaneously and can be selected per request via the top-level `lora_adapter` field (`extra_body` in the OpenAI Python SDK):
 
 ```python
 from openai import OpenAI
@@ -614,7 +614,7 @@ client = OpenAI(base_url="http://127.0.0.1:52625/v1", api_key="flm")
 def ask(adapter):
     extra = {} if adapter == "DEFAULT" else {"lora_adapter": adapter}
     resp = client.chat.completions.create(
-        model="gemma4e-flash:e4b",
+        model="gemma4-it:e4b",
         messages=[{"role": "user", "content": "What should I pack for a 2-day mountain hike?"}],
         temperature=0.0,
         max_tokens=64,
@@ -628,6 +628,6 @@ print("Reasoning LoRA: ", ask("reasoning")) # lora_adapter: "<id>" -> hot-switch
 ```
 
 - `lora_adapter` is accepted on `/v1/chat/completions`, `/v1/completions`, `/api/chat`, and `/api/generate` (both streamed and non-streamed).
-- Switching adapters clears KV cache and invalidates the pinned system prefix so adapters do not share state across requests.
+- Switching adapters clears KV cache and invalidates saved prefix-cache snapshots (`gemma4-it:e4b`) and pinned system prefixes (`gemma4e-flash:e4b`) so adapters never share state across requests. Multi-turn KV cache reuse remains active across turns that stay on the same adapter.
 - Passing an unknown adapter ID, an empty string, a non-string value, or `lora_adapter` on a model without LoRA support returns HTTP 400 (`invalid_request_error`, `param: "lora_adapter"`).
-- Inspect supported and resident adapters (ID, rank, alpha, `use_rslora`, `device_mb`, `active_adapter`, `default_adapter`) via `GET /v1/models` or `GET /v1/models/gemma4e-flash:e4b` under `flm_lora`.
+- Inspect supported and resident adapters (ID, rank, alpha, `use_rslora`, `device_mb`, `active_adapter`, `default_adapter`) via `GET /v1/models` or `GET /v1/models/gemma4-it:e4b` (or `gemma4e-flash:e4b`) under `flm_lora`.

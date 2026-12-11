@@ -1274,17 +1274,21 @@ void test_shipped_catalog_is_well_formed() {
 
 void test_lora_catalog_capabilities() {
     auto aie2p = open_stock();
+    TEST_REQUIRE(aie2p.supports_lora("gemma4-it:e4b"));
+    TEST_REQUIRE(aie2p.supports_resident_lora("gemma4-it:e4b"));
     TEST_REQUIRE(aie2p.supports_lora("gemma4e-flash:e4b"));
     TEST_REQUIRE(aie2p.supports_resident_lora("gemma4e-flash:e4b"));
+    TEST_REQUIRE(!aie2p.supports_lora("gemma4-it:e2b"));
     TEST_REQUIRE(!aie2p.supports_lora("gemma4e-flash:e2b"));
-    TEST_REQUIRE(!aie2p.supports_lora("gemma4-it:e4b"));
+    TEST_REQUIRE(!aie2p.supports_lora("nemotron3.5-bolt:e4b"));
     TEST_REQUIRE(!aie2p.supports_lora("llama3.2:1b"));
     TEST_REQUIRE(!aie2p.supports_resident_lora("llama3.2:1b"));
-    TEST_REQUIRE(aie2p.lora_supported_models() == std::vector<std::string>{"gemma4e-flash:e4b"});
-    TEST_REQUIRE(aie2p.lora_supported_models(/*resident_only=*/true) ==
-                 std::vector<std::string>{"gemma4e-flash:e4b"});
+    const std::vector<std::string> expected{"gemma4-it:e4b", "gemma4e-flash:e4b"};
+    TEST_REQUIRE(aie2p.lora_supported_models() == expected);
+    TEST_REQUIRE(aie2p.lora_supported_models(/*resident_only=*/true) == expected);
 
     auto dev04 = open_catalog("dev04", {"flm", "core"});
+    TEST_REQUIRE(!dev04.supports_lora("gemma4-it:e4b"));
     TEST_REQUIRE(!dev04.supports_lora("gemma4e-flash:e4b"));
     TEST_REQUIRE(dev04.lora_supported_models().empty());
 }

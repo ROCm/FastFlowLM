@@ -385,6 +385,7 @@ use. `—` means CI has no build target for that kernel yet; FastFlowLM ships a 
 | `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
 | `dequant_mm_bfp.xclbin` | `xclbins-dequant_mm_Q4_1_bfp16_GEMMA4_E4B` | Peano |
 | `layer.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B` | Peano |
+| `layer_lora.xclbin` | `xclbins-Gemma4_decoding_GEMMA4_E4B_LORA` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `swa.xclbin` | `xclbins-Gemma4_attention_DH_256_prefill` | Peano |
