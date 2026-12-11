@@ -12,6 +12,7 @@
 #include "qwen3_5vl_launch.hpp"
 #include "qwen3_5vl_acc16.hpp"
 #include "qwen3_5vl_attn_bfp16.hpp"
+#include <functional>
 
 // ---------------------------------------------------------------------------
 // Prefill profiling.
@@ -1497,17 +1498,38 @@ struct qwen3_5vl_prefill_context{
         );
     }
 
-    buffer<bf16> forward(int layer_idx, buffer<bf16>& residual, int L, buffer<u8>& all_proj_weights, buffer<bf16>& rms_weights, buffer<bf16>& rope_weights, buffer<bf16>& kv_cache, std::vector<int>& input_idx, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu, int L_begin = 0, const bf16* next_in_norm = nullptr, int out_from = 0,
-                         buffer<bf16>* next_alpha = nullptr, buffer<bf16>* next_beta = nullptr, buffer<bf16>* next_ssm = nullptr,
-                         buffer<u8>* next_proj = nullptr){
-        PREFILL_PROF_INIT();
-        // a linear next layer: its alpha / beta in the MLP residual pass too (linear block ab_rows); QWEN35_NO_AB_AHEAD=1
-        // leaves them to its block
-        static const bool no_ab_ahead = std::getenv("QWEN35_NO_AB_AHEAD") != nullptr;
-        if (no_ab_ahead || !next_alpha || !next_beta || !linear_block->conv_mm || !linear_block->ll) next_ssm = nullptr;
+    /// layer 0 a linear layer on the pipelined acc16 path: per 512-row chunk, embed(r0, r1) writes rows [r0, r1) of
+    /// residual, then the chunk is normed and packed and its z projection / alpha / beta started (as the MLP residual
+    /// pass does for the next layer), so the array works while the host embeds the next chunk. False (nothing done)
+    /// where that path does not apply. QWEN35_NO_EMBED_PIPE=1: never.
+    bool embed_layer0(buffer<bf16>& residual, int L, const std::function<void(int, int)>& embed, buffer<bf16>& rms_weights,
+                      buffer<u8>& proj, buffer<bf16>& alpha, buffer<bf16>& beta, buffer<bf16>& ssm) {
+        static const bool no_embed_pipe = std::getenv("QWEN35_NO_EMBED_PIPE") != nullptr;
+        if (no_embed_pipe || !(common_bufs.acc16 && fuse_norm && mlp->pipe) || no_xlayer || desc->is_attn_layer(0)) return false;
+        ensure_bufs(L);
+        bool next_ssm = linear_block->conv_mm && linear_block->ll && !std::getenv("QWEN35_NO_AB_AHEAD");
 #if defined(FLM_USE_HRX)
-        next_ssm = nullptr;   // no conv mm path (linear block)
+        next_ssm = false;
 #endif
+        const int R = (int)qwen3_5vl_acc16::ROUND_M, chunks = (L + R - 1) / R;
+        memset(common_bufs.xh.data() + (size_t)L * desc->D, 0, (size_t)(8 * ((L + 7) / 8) - L) * desc->D * sizeof(bf16));
+        for (int c = 0; c < chunks; c++) {
+            const int r0 = c * R, r1 = std::min(L, r0 + R);
+            embed(r0, r1);
+            common_bufs.norm_pack_rows(residual.data(), rms_weights.data(), r0, r1, desc->D, nullptr, true, c == chunks - 1);
+            if (next_ssm) {
+                linear_block->z_start(c, L, proj, ssm);
+                linear_block->ab_rows(common_bufs.xh.data(), r0, r1, L, alpha, beta, ssm, c == chunks - 1);
+            }
+        }
+        L_old_norm = L;
+        in_norm_ready = layer0_ready = true;
+        return true;
+    }
+    bool layer0_ready = false;
+
+    /// the activation buffers for L rows (made when the padded size changes)
+    void ensure_bufs(int L) {
         int L_padded = (L + 511) / 512 * 512;
         size_t x_size = (size_t)L_padded * desc->D;
 
@@ -1533,17 +1555,33 @@ struct qwen3_5vl_prefill_context{
                 common_bufs.xh.assign(x_size, bf16(0.0f));
             }
         }
+    }
+
+    buffer<bf16> forward(int layer_idx, buffer<bf16>& residual, int L, buffer<u8>& all_proj_weights, buffer<bf16>& rms_weights, buffer<bf16>& rope_weights, buffer<bf16>& kv_cache, std::vector<int>& input_idx, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu, int L_begin = 0, const bf16* next_in_norm = nullptr, int out_from = 0,
+                         buffer<bf16>* next_alpha = nullptr, buffer<bf16>* next_beta = nullptr, buffer<bf16>* next_ssm = nullptr,
+                         buffer<u8>* next_proj = nullptr){
+        PREFILL_PROF_INIT();
+        // a linear next layer: its alpha / beta in the MLP residual pass too (linear block ab_rows); QWEN35_NO_AB_AHEAD=1
+        // leaves them to its block
+        static const bool no_ab_ahead = std::getenv("QWEN35_NO_AB_AHEAD") != nullptr;
+        if (no_ab_ahead || !next_alpha || !next_beta || !linear_block->conv_mm || !linear_block->ll) next_ssm = nullptr;
+#if defined(FLM_USE_HRX)
+        next_ssm = nullptr;   // no conv mm path (linear block)
+#endif
+        ensure_bufs(L);
         buffer<bf16> block_output;
         // next_in_norm (the next layer's input norm weights) only where the pipelined MLP can take it
         if (!(common_bufs.acc16 && fuse_norm && mlp->pipe) || no_xlayer) next_in_norm = nullptr;
-        if (layer_idx == 0 || L != L_old_norm) in_norm_ready = false;
+        if ((layer_idx == 0 && !layer0_ready) || L != L_old_norm) in_norm_ready = false;
+        layer0_ready = false;
         L_old_norm = L;
         if (in_norm_ready) {
-            // the previous layer's MLP residual pass left this layer's normed rows in xh / xq
+            // the previous layer's MLP residual pass (layer 0: embed_layer0) left this layer's normed rows in xh / xq
             in_norm_ready = false;
         } else if (common_bufs.acc16) {
             common_bufs.norm_pack(residual.data(), rms_weights.data(), L, desc->D);
         } else {
+            const size_t x_size = (size_t)((L + 511) / 512 * 512) * desc->D;
             // the input norm writes rows [0, L) whole, so only the padding rows need clearing (QWEN35_NO_GEMM_FUSE=1: all)
             if (pad_only_clear) memset(common_bufs.x.data() + (size_t)L * desc->D, 0, (x_size - (size_t)L * desc->D) * sizeof(bf16));
             else memset(common_bufs.x.data(), 0, common_bufs.x.size() * sizeof(bf16));

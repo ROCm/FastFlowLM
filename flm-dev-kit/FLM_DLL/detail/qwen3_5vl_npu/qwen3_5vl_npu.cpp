@@ -449,7 +449,13 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     static const bool embed_serial = std::getenv("QWEN35_EMBED_SERIAL") != nullptr;
     const bool text_only = payload == nullptr || std::none_of(vision_mask.begin(), vision_mask.end(), [](bool v) { return v; });
     if (!this->embedding && this->embedding_q8 && text_only && !embed_serial) {
-        this->embedding_q8->forward_rows(ids.data(), L_in, hidden_states.data(), 8);
+        // per 512 rows, layer 0's input norm and z projection started as each chunk is embedded (embed_layer0)
+        auto embed = [&](int r0, int r1) {
+            this->embedding_q8->forward_rows(ids.data() + r0, r1 - r0, hidden_states.data() + (size_t)r0 * desc.D, 8);
+        };
+        if (!pctx->embed_layer0(hidden_states, L_in, embed, rms_weights[0], proj_weights[0], alpha_proj_cpu[0],
+                                beta_proj_cpu[0], rope_rms_weights[0]))
+            embed(0, L_in);
     } else
     for (int l = 0; l < L_in; l++) {
         if (vision_mask[l] && ((payload != nullptr))){
