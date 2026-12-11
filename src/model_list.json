@@ -2517,7 +2517,6 @@
                 "model_kind": "rerank",
                 "supported_platforms": ["aie2p"],
                 "name": "Qwen3-Reranker-8B-NPU2",
-                "xclbin_folder": "Qwen3-8B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/Qwen3-Reranker-8B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-Reranker-8B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-Reranker-8B-NPU2",

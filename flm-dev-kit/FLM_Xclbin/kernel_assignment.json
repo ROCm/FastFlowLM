@@ -121,6 +121,16 @@
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
       }
     },
+    "qwen3-reranker:8b": {
+      "folder": "Qwen3-Reranker-8B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4",
+        "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
+        "dequant_mm_bfp.xclbin": "xclbins-Qwen3_Reranker_dequant_mm_bfp_QWEN3_8B",
+        "layer.xclbin": "xclbins-generic_decoding_layer_QWEN3_8B",
+        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
+      }
+    },
     "qwen3vl-it:4b": {
       "folder": "Qwen3-VL-4B-Instruct-NPU2",
       "kernels": {

@@ -15,7 +15,7 @@
 #include "utils/vm_args.hpp"
 #include "AutoModel/modeling_qwen3_reranker.hpp"
 #include "AutoModel/flm_backend.hpp"
-#include "models/qwen3/flm/aie2p/qwen3_npu.hpp"
+#include "models/qwen3_rerank/flm/aie2p/qwen3_rerank_npu.hpp"
 #include "model_list.hpp"
 
 flm_rt::device npu_device_global;
@@ -24,7 +24,7 @@ flm_rt::device npu_device_global;
 ///       library; this harness registers just the one it drives.
 namespace flm::backend {
 void register_builtin_backends(BackendRegistry& registry) {
-    registry.register_backend("qwen3-reranker", kFlmBackendId, flm_factory<qwen3_npu>());
+    registry.register_backend("qwen3-reranker", kFlmBackendId, flm_factory<qwen3_rerank_npu>());
 }
 }  // namespace flm::backend
 

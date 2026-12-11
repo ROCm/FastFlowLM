@@ -358,8 +358,7 @@
         "qwen3",
         "qwen3-it",
         "qwen3-tk",
-        "deepseek-r1-0528",
-        "qwen3-reranker"
+        "deepseek-r1-0528"
       ],
       "models": [
         "qwen3:0.6b",
@@ -368,8 +367,7 @@
         "qwen3:8b",
         "qwen3-it:4b",
         "qwen3-tk:4b",
-        "deepseek-r1-0528:8b",
-        "qwen3-reranker:8b"
+        "deepseek-r1-0528:8b"
       ],
       "uses": []
     },
@@ -377,7 +375,9 @@
       "families": [
         "qwen3-reranker"
       ],
-      "models": [],
+      "models": [
+        "qwen3-reranker:8b"
+      ],
       "uses": []
     },
     "qwen3vl_flash": {

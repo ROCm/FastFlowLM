@@ -331,7 +331,7 @@ class Cli(unittest.TestCase):
 
     def test_engine_library_maps_to_every_family_it_serves(self):
         out = cli("--files", "src/lib/hrx/libqwen3_npu.so")
-        self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528", "qwen3-reranker"})
+        self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
         self.assertEqual(families(cli("--files", "src/lib/xrt/llama_npu.dll")), {"llama3", "deepseek-r1"})
 
     def test_engine_paths(self):
@@ -801,7 +801,7 @@ class DevKit(unittest.TestCase):
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", "src/lib/xrt/libqwen3_npu.so")
         self.assertEqual((out["run_tests"], out["suites"], out["devkit"], out["devkit_areas"]),
                          ("true", "chat,prefix_cache", "true", "dll"))
-        self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528", "qwen3-reranker"})
+        self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
         out = cli("--files", "flm-dev-kit/FLM_Xclbin/MM/Makefile", "src/server/server.cpp")
         self.assertEqual((out["run_tests"], out["suites"], out["devkit_areas"]), ("true", "all", "xclbin"))
         # Product documentation beside dev-kit code still builds no product.
@@ -829,7 +829,7 @@ class DevKit(unittest.TestCase):
                 self.assertEqual((out["run_tests"], out["devkit"], out["devkit_areas"], out["devkit_stage"]),
                                  ("true", "false", "", "false"))
         out = cli("--files", "src/lib/xrt/libqwen3_npu.so")
-        self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528", "qwen3-reranker"})
+        self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
 
     def test_push_after_a_swap_selects_only_the_changed_engine(self):
         # A later push diffs base...head with the swapped libraries in it:
@@ -1140,8 +1140,11 @@ class DevKitFamilies(unittest.TestCase):
 
     def test_engine_dir_maps_to_its_families(self):
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp")
-        self.assertEqual(devkit_families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528", "qwen3-reranker"})
+        self.assertEqual(devkit_families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
         self.assertEqual((out["run_tests"], out["families"]), ("false", ""))
+        # The reranker's copy of the qwen3 engine serves only the reranker.
+        out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_rerank_npu/qwen3_rerank_prefill.hpp")
+        self.assertEqual(devkit_families(out), {"qwen3-reranker"})
         # r2t2's engine (#1068): ASR only, through either spelling of its dirs.
         for path in ("flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu/qwen3_asr_npu.cpp",
                      "flm-dev-kit/FLM_DLL/include/models/qwen3_asr/qwen3_asr_npu.hpp"):
@@ -1384,7 +1387,7 @@ class StageSelection(unittest.TestCase):
         self.assertEqual((out["run_tests"], out["suites"], out["devkit_stage"], out["devkit_bench"]),
                          ("false", "none", "true", "true"))
         self.assertEqual(set(out["devkit_families"].split(",")), {"qwen3", "qwen3-it", "qwen3-tk",
-                                                                   "deepseek-r1-0528", "qwen3-reranker"})
+                                                                   "deepseek-r1-0528"})
 
     def test_mixed(self):
         # Product suites and staged files: one test job per runtime runs the

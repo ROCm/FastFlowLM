@@ -602,7 +602,7 @@ def devkit_extra_areas(path: str) -> set:
 ENGINES = {
     # names                                  families
     ("llama", "llama3"):                     ("llama3", "deepseek-r1"),
-    ("qwen3",):                              ("qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528", "qwen3-reranker"),
+    ("qwen3",):                              ("qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"),
     # A copy of the qwen3 engine with the K1 prefill (Q4_1 block-float gemm).
     ("qwen3_rerank",):                       ("qwen3-reranker",),
     ("qwen2",):                              ("qwen2",),

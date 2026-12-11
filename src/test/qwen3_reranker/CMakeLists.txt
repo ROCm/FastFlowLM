@@ -16,7 +16,7 @@ add_npu_test(
 )
 
 target_link_libraries(test_qwen3_reranker PUBLIC
-    qwen3_npu
+    qwen3_rerank_npu
     xrt_coreutil
 )
 

@@ -20,13 +20,13 @@ SOURCES += ../../common/prefix_slot_cache.cpp
 SOURCES += ../../common/tokenizer/tokenizer.cpp
 SOURCES += ../../common/modules/sampler.cpp
 
-HEADERS += ../../include/models/qwen3/flm/aie2p/qwen3_npu.hpp
+HEADERS += ../../include/models/qwen3_rerank/flm/aie2p/qwen3_rerank_npu.hpp
 HEADERS += ../../include/AutoModel/modeling_qwen3_reranker.hpp
 
 
 ifeq ($(WSL), 0)
 
-LDFLAGS += -lqwen3_npu
+LDFLAGS += -lqwen3_rerank_npu
 LDFLAGS += -lwebp
 
 CPP_SOURCES := $(filter %.cpp,$(SOURCES))
