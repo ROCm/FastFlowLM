@@ -12,6 +12,7 @@
 #include "weight_desc.hpp"
 
 #include <cassert>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -296,19 +297,26 @@ void _move_weights(npu_sequence* seq, size_t Dout, size_t Din, size_t w_words) {
     }
 }
 
-/// One token's a/b weight set, bias block first every time (no prologue BD,
-/// so the ping/pong parity never drifts across dispatches).
-void _move_alpha_beta_weights(npu_sequence* seq, const gdn_layout& t) {
+/// `reps` tokens' a/b weight sets, bias block first every time (no prologue BD,
+/// so the ping/pong parity never drifts across dispatches). reps > 1 repeats
+/// the one BD (the iteration dim); the caller waits for it.
+void _move_alpha_beta_weights(npu_sequence* seq, const gdn_layout& t, uint32_t reps) {
     const uint32_t total_blocks = 1 + (uint32_t)(((size_t)t.ab_out / 32) *
                                                  ((size_t)t.D / 256));
     seq->npu_dma_memcpy_nd(
         sizeof(bf16), aux_arg_id, MM2S, conv_tile, npu_bd_id(bd_13), it_channel_0,
         {0, 0, 0, (uint32_t)t.ab_bias_offset},
-        {1, 1, 1, (uint32_t)t.ab_block_words * total_blocks},
+        {reps, 1, 1, (uint32_t)t.ab_block_words * total_blocks},
         {0, 0, 0, 1},
         -1, 0, true, aggressive_cache
     );
-    seq->npu_dma_wait(conv_tile, MM2S, it_channel_0);
+}
+
+/// QWEN35_VERIFY_AB_V1=1: the previous form, one a/b send and wait per token
+/// ahead of the qkv rounds.
+bool ab_v1() {
+    static const bool v = [] { const char* e = std::getenv("QWEN35_VERIFY_AB_V1"); return e && e[0] == '1'; }();
+    return v;
 }
 
 } // namespace
@@ -329,10 +337,18 @@ void gen_gdn_seq(npu_sequence* seq, const gdn_layout& t, size_t x_in, size_t x_o
     _move_s(seq, t);
     _send_conv_weights(seq, t);
     _move_conv_cache(seq, t);
-    for (int tok = 0; tok < t.L; tok++)
-        _move_alpha_beta_weights(seq, t);
+    if (ab_v1()) {
+        for (int tok = 0; tok < t.L; tok++) {
+            _move_alpha_beta_weights(seq, t, 1);
+            seq->npu_dma_wait(conv_tile, MM2S, it_channel_0);
+        }
+    } else {
+        // all L sets as one repeated BD, streaming beside the qkv and z rounds
+        _move_alpha_beta_weights(seq, t, (uint32_t)t.L);
+    }
     _move_weights(seq, t.qkv_out, t.D, t.w_qkv);
     _move_weights(seq, t.z_out,   t.D, t.w_z);
+    if (!ab_v1()) seq->npu_dma_wait(conv_tile, MM2S, it_channel_0);
     // the arena is complete once the triplets and the a/b scatter drain
     seq->npu_dma_wait(arena_in_tile, S2MM, it_channel_0);
     seq->npu_dma_wait(conv_tile,     S2MM, it_channel_1);
