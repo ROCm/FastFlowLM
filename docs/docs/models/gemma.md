@@ -251,4 +251,5 @@ flm run gemma4e-flash:e4b
 - **Tool calling is not supported.** Any tools passed with the request are dropped.
 - The visual token budget defaults to **70**.
 - Audio is truncated to the **first 30 seconds** of the clip so it fits the short context.
+- **LoRA adapters:** Supports converted Hugging Face PEFT language-tower LoRA adapters (ranks 8, 16, 32, and 64) via `--lora-adapter` or resident multi-LoRA via `--lora-adapters`. See [LoRA Adapters](https://fastflowlm.com/docs/instructions/cli/#-lora-adapters) and [Multi-LoRA in server mode](https://fastflowlm.com/docs/instructions/server/openapi/#-example-multi-lora-per-request-adapter-selection).
 - **Example usage:** [Flash models in server mode](https://fastflowlm.com/docs/instructions/server/openapi/#-example-flash-models-single-turn-pinned-system-prompt)

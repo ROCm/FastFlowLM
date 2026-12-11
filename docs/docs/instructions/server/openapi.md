@@ -22,6 +22,7 @@ parent: Local Server (Server Mode)
   - [Example: Multi-Image Input](#-example-multi-image-input)   
   - [Example: Multi-Modal Input](#️-example-multi-modal-input)   
   - [Example: Flash Models (Single-Turn, Pinned System Prompt)](#-example-flash-models-single-turn-pinned-system-prompt)   
+  - [Example: Multi-LoRA Per-Request Adapter Selection](#-example-multi-lora-per-request-adapter-selection)   
 
 > 📘 **Related pages:** [Tool Calling](https://fastflowlm.com/docs/instructions/server/tool_calling/) · [Reasoning, Tool Calls & Streaming](https://fastflowlm.com/docs/instructions/server/reasoning_and_tools/) (`reasoning_content`, streamed tool call deltas, the `think` switch) · [Structured Output & tool_choice](https://fastflowlm.com/docs/instructions/server/structured_output/) (`tool_choice`, `parallel_tool_calls`, `response_format` JSON / JSON schema) · [Request Parameters & Long Prompts](https://fastflowlm.com/docs/instructions/server/request_parameters/) (sampling fields, `seed`, unknown fields, prefill chunking)
 
@@ -598,3 +599,35 @@ gc.collect()
 > 🖼️ `gemma4e-flash` and `nemotron3.5-bolt-dflash-flash` default to the smallest visual token budget (70) and keeps only the **first 30 seconds** of an audio clip. `qwen3vl-flash` always downscales images to a **256 px longer side**.  
 
 For the full per-model details, see the [`gemma4e-flash:e2b`](https://fastflowlm.com/docs/models/gemma/#-model-card-gemma-4-e2b-it--flash), [`gemma4e-flash:e4b`](https://fastflowlm.com/docs/models/gemma/#-model-card-gemma-4-e4b-it--flash), [`nemotron3.5-bolt-dflash-flash:e4b`](https://fastflowlm.com/docs/models/nemotron3.5-bolt-dflash/#-model-card-nvidia-nemotron-35-bolt-e4b--dflash-flash), [`qwen3vl-flash:4b`](https://fastflowlm.com/docs/models/qwen/#-model-card-qwen3-vl-4b-instruct--flash), and [`hy-mt2-flash:1.8b`](https://fastflowlm.com/docs/models/hy-mt2/) model cards. Performance numbers are on the [Flash benchmarks](https://fastflowlm.com/docs/benchmarks/flash_results/) page.
+
+---
+
+## 🧩 Example: Multi-LoRA Per-Request Adapter Selection
+
+When `gemma4e-flash:e4b` is started with `--lora-adapters adapters.json` (see [LoRA Adapters](https://fastflowlm.com/docs/instructions/cli/#-lora-adapters)), multiple converted adapters stay resident in NPU memory simultaneously and can be selected per request via the top-level `lora_adapter` field (`extra_body` in the OpenAI Python SDK):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:52625/v1", api_key="flm")
+
+def ask(adapter):
+    extra = {} if adapter == "DEFAULT" else {"lora_adapter": adapter}
+    resp = client.chat.completions.create(
+        model="gemma4e-flash:e4b",
+        messages=[{"role": "user", "content": "What should I pack for a 2-day mountain hike?"}],
+        temperature=0.0,
+        max_tokens=64,
+        extra_body=extra,
+    )
+    return resp.choices[0].message.content
+
+print("Default adapter:", ask("DEFAULT"))   # omits lora_adapter -> uses config default
+print("Base model:     ", ask(None))        # lora_adapter: null -> switches to Base
+print("Reasoning LoRA: ", ask("reasoning")) # lora_adapter: "<id>" -> hot-switches resident adapter
+```
+
+- `lora_adapter` is accepted on `/v1/chat/completions`, `/v1/completions`, `/api/chat`, and `/api/generate` (both streamed and non-streamed).
+- Switching adapters clears KV cache and invalidates the pinned system prefix so adapters do not share state across requests.
+- Passing an unknown adapter ID, an empty string, a non-string value, or `lora_adapter` on a model without LoRA support returns HTTP 400 (`invalid_request_error`, `param: "lora_adapter"`).
+- Inspect supported and resident adapters (ID, rank, alpha, `use_rslora`, `device_mb`, `active_adapter`, `default_adapter`) via `GET /v1/models` or `GET /v1/models/gemma4e-flash:e4b` under `flm_lora`.

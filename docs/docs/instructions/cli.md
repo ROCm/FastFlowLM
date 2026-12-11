@@ -232,6 +232,40 @@ Both flags are serve-only, and `--auto-models` requires `--auto-model`. See [Aut
 
 ---
 
+### 🧩 LoRA Adapters
+
+Run Hugging Face PEFT language-tower LoRA adapters (ranks `8`, `16`, `32`, or `64`) converted into the `fastflowlm_lora` v1 package format with `flm-dev-kit/FLM_Q4NX_Converter/convert_lora.py` (see `flm-dev-kit/FLM_Q4NX_Converter/LORA.md`). Currently supported on `gemma4e-flash:e4b`; unsupported models exit up front before opening the NPU.
+
+**Single adapter (`run` or `serve`):**
+
+```shell
+flm run   gemma4e-flash:e4b --lora-adapter /path/to/converted_adapter
+flm serve gemma4e-flash:e4b --lora-adapter /path/to/converted_adapter
+```
+
+**Resident multi-LoRA pool (`serve` only):**
+
+```shell
+flm serve gemma4e-flash:e4b --lora-adapters /path/to/adapters.json
+```
+
+`adapters.json` lists 1–16 resident adapters (`id`, `path`), an optional `default` adapter ID (`null` selects the Base model by default; omitting `default` selects the first entry), and an optional `max_resident_mb` device-memory budget (default `2048`):
+
+```json
+{
+  "default": "eduedge",
+  "max_resident_mb": 1024,
+  "adapters": [
+    { "id": "eduedge", "path": "./eduedge_r8" },
+    { "id": "reasoning", "path": "./reasoning_r16" }
+  ]
+}
+```
+
+`--lora-adapter` and `--lora-adapters` are mutually exclusive. See [Multi-LoRA Per-Request Adapter Selection](https://fastflowlm.com/docs/instructions/server/openapi/#-example-multi-lora-per-request-adapter-selection) for selecting adapters per request and inspecting loaded adapters via `GET /v1/models`.
+
+---
+
 ### 🔌 Show Server Port 
 
 Show current FLM port (default) in PowerShell:  
