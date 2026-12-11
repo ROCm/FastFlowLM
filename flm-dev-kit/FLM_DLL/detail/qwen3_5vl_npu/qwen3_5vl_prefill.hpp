@@ -837,6 +837,12 @@ struct qwen3_5vl_attn_block_prefill_context{
     // before it are left stale. The caller sets out_from per call
     std::vector<npu_app> o_chunk;
     int out_from = 0;
+    // ovl (acc16 with the switches): sigmoid(g) while the attention window runs, then the gated pack per 512 rows,
+    // each chunk's o projection started as its rows flush; defer_o: those runs are left started in o_pending, x
+    // unsynced (the caller waits them chunk by chunk). QWEN35_NO_ATTN_OVL=1 packs all rows, then one o projection
+    bool ovl = std::getenv("QWEN35_NO_ATTN_OVL") == nullptr;
+    bool defer_o = false;
+    std::vector<qwen3_5vl_run> o_pending;
     // the host steps between the attention's array runs (rope, KV copy, bfp16 tiles, sigmoid) are short bursts with
     // the array waiting on them: the pack thread count, not max_prefill_thread
     const int host_threads = qwen3_5vl_acc16::PACK_THREADS;
@@ -939,6 +945,19 @@ struct qwen3_5vl_attn_block_prefill_context{
 
         bf16* q_norm_weight = rope_rms_weights.data() + desc->RoPE_DIM;
         bf16* k_norm_weight = rope_rms_weights.data() + desc->RoPE_DIM + desc->DH;
+#if !defined(FLM_USE_HRX)
+        const bool ov = ovl && ll && common_bufs->acc16 && fuse;
+#else
+        const bool ov = false;
+#endif
+        // 16-aligned chunks give the same values as one call
+        auto sigmoid_g = [&]() {
+            const int n = L * (int)desc->DQ;
+            const int chunk = 16 * 4096;
+            #pragma omp parallel for num_threads(host_threads) schedule(static)
+            for (int c = out_from * (int)desc->DQ; c < n; c += chunk)
+                cpu_func::_sigmoid(g_sigmoid.data() + c, g.data() + c, std::min(chunk, n - c));
+        };
 
         if (fuse) {
             const size_t rows = (size_t)L_padded;
@@ -958,12 +977,8 @@ struct qwen3_5vl_attn_block_prefill_context{
             if (attnc) prepare_attnc(layer_idx, q_rows.data(), cache, L_begin, L, L_padded);
             flm::npu::wait_for_completion(g_run, "g_run");
             g.sync_from_device();
-            // the host only reads g here, so no flush; 16-aligned chunks give the same values as one call
-            const int n = L * (int)desc->DQ;
-            const int chunk = 16 * 4096;
-            #pragma omp parallel for num_threads(host_threads) schedule(static)
-            for (int c = out_from * (int)desc->DQ; c < n; c += chunk)
-                cpu_func::_sigmoid(g_sigmoid.data() + c, g.data() + c, std::min(chunk, n - c));
+            // the host only reads g here, so no flush (ov: under the attention window)
+            if (!ov) sigmoid_g();
             PREFILL_PROF_TICK("attn:qkvg_proj");
             PREFILL_PROF_TICK("attn:fill_kv_cache");
         } else {
@@ -1006,12 +1021,13 @@ struct qwen3_5vl_attn_block_prefill_context{
             if (attnc) {
                 hops[0].to = "mm_then_attnc";
                 hops[0].runs.push_back(mha_c.create_run(common_bufs->after_mix, at.qb, at.layers[layer_idx].tiles));
-                ll->window(gemm_mgr, hops, "attnc_then_mm");
             } else {
                 hops[0].to = "mm_then_attn";
                 hops[0].runs.push_back(mha.create_run(common_bufs->after_mix, q_bo, cache));
-                ll->window(gemm_mgr, hops, "attn_then_mm");
             }
+            xrt::runlist rl = ll->submit(gemm_mgr, hops, attnc ? "attnc_then_mm" : "attn_then_mm");
+            if (ov) sigmoid_g();
+            rl.wait();
         } else
 #endif
         mha(common_bufs->after_mix, q_bo, cache);
@@ -1034,6 +1050,29 @@ struct qwen3_5vl_attn_block_prefill_context{
             for (auto& r : runs) flm::npu::wait_for_completion(r, "attn_o_proj");
             const size_t row_bytes = (size_t)desc->D * sizeof(bf16);
             common_bufs->x.sync_range_from_device_exact(out_from * row_bytes, (L - out_from) * row_bytes);
+            PREFILL_PROF_TICK("attn:o_proj");
+            return buffer<bf16>(common_bufs->x.data(), (size_t)L * desc->D);
+        }
+        if (ov) {
+            const uint32_t DQ = desc->DQ;
+            const int R = (int)qwen3_5vl_acc16::ROUND_M, chunks = (L + R - 1) / R;
+            std::vector<qwen3_5vl_run> runs;
+            for (int c = 0; c < chunks; c++) {
+                const int r0 = c * R, r1 = std::min(L, r0 + R);
+                common_bufs->fill_pack_rows(common_bufs->mixq, r0, r1, DQ, [&](int ll, bf16* out) {
+                    cpu_func::_elementwise_mul(out, g_sigmoid.data() + (size_t)ll * DQ, common_bufs->after_mix.data() + (size_t)ll * DQ, DQ);
+                });
+                common_bufs->flush_pack_rows(common_bufs->mixq, r0, r1, DQ, c == chunks - 1);
+                runs.push_back(o_chunk[c].create_run(common_bufs->x, common_bufs->mixq, proj_weights));
+                runs.back().start();
+            }
+            PREFILL_PROF_TICK("attn:o_pack");
+            if (defer_o) {
+                o_pending = std::move(runs);
+                return buffer<bf16>(common_bufs->x.data(), (size_t)L * desc->D);
+            }
+            for (auto& r : runs) flm::npu::wait_for_completion(r, "attn_o_proj");
+            common_bufs->x.sync_from_device();
             PREFILL_PROF_TICK("attn:o_proj");
             return buffer<bf16>(common_bufs->x.data(), (size_t)L * desc->D);
         }
@@ -1437,6 +1476,7 @@ struct qwen3_5vl_prefill_context{
             || out_from >= L) out_from = 0;
         if (desc->is_attn_layer(layer_idx)) {
             attn_block->out_from = out_from;
+            attn_block->defer_o = common_bufs.acc16 && fuse_norm && mlp->pipe;
             block_output = this->attn_block->forward(layer_idx, L, all_proj_weights, rope_weights, kv_cache, input_idx, L_begin);
             attn_block->out_from = 0;
             PREFILL_PROF_TICK("layer:attn_block_total");
@@ -1453,7 +1493,8 @@ struct qwen3_5vl_prefill_context{
             mlp->forward(L, all_proj_weights, rms_weights, true);
             const int chunks = (L + R - 1) / R, c0 = out_from / R;
             const size_t row_bytes = (size_t)desc->D * sizeof(bf16);
-            auto& pend = linear_block->o_pending;   // empty: the block synced x whole
+            // empty: the block synced x whole
+            auto& pend = desc->is_attn_layer(layer_idx) ? attn_block->o_pending : linear_block->o_pending;
             for (int c = c0; c < chunks; c++) {
                 const int r0 = c * R, r1 = std::min(L, r0 + R);
                 if (!pend.empty()) {
