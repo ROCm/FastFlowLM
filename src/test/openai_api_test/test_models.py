@@ -6,7 +6,7 @@ tools, takes images and thinks, and how long its context is. Each entry keeps th
 (`id`, `object`, `created`, `owned_by`) and adds:
 
 * ``capabilities``: Ollama's words, ``completion`` first (``tools``, ``vision``, ``audio``,
-  ``thinking``, ``embedding``);
+  ``thinking``, ``embedding``), and ``rerank`` for a reranking model;
 * ``context_length``: the context the server will use, `--ctx-len` when it was started with it
   (a single-turn model keeps its own);
 * ``architecture.input_modalities`` / ``output_modalities`` and ``supported_parameters``
@@ -65,7 +65,7 @@ def single_turn_models() -> dict[str, int]:
             for family, sizes in catalog["models"].items()
             for size, entry in sizes.items()
             if "single-turn" in entry.get("label", [])}
-WORDS = {"completion", "tools", "vision", "audio", "thinking", "embedding"}
+WORDS = {"completion", "tools", "vision", "audio", "thinking", "embedding", "rerank"}
 PARAMETERS = {"tools", "tool_choice", "reasoning"}
 # a 1x1 PNG
 PIXEL = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGA"
