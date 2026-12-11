@@ -197,6 +197,46 @@ extern "C" {
 #endif
         // 2. One read of S0 for S0 k_t and S0 q_t, S0 split into 2 bf16 limbs
         //    (~17 bits, as the step-by-step S@K used).
+#if !defined(DELTA_S0_SPLIT_PER_PASS)
+        // The limbs are the same for every token group, so S0 is split once, in
+        // place (column c's 32 floats become l0[32] | l1[32] in the same 128
+        // bytes; the slot is this core's until it is released below). The
+        // passes then only load, broadcast and MAC: two tokens' k and q per pass
+        // keep the four accumulators in registers. Same MACs in the same order
+        // per accumulator as the split-per-pass form, so bit-identical.
+        bfloat16* S0l = (bfloat16*)S0;
+        AIE_PREPARE_FOR_PIPELINING
+        AIE_LOOP_RANGE(dK, dK)
+        for (int c = 0; c < dK; c++) {
+            auto [l0, l1] = bf16_limb::split_f32(aie::load_v<VL>(S0 + c * V_chunk));
+            aie::store_v(S0l + c * 2 * VL, l0);
+            aie::store_v(S0l + c * 2 * VL + VL, l1);
+        }
+        for (int g = 0; g < L; g += 2) {
+            aie::accum<accfloat, VL> ak0 = aie::zeros<accfloat, VL>(), aq0 = aie::zeros<accfloat, VL>();
+            aie::accum<accfloat, VL> ak1 = aie::zeros<accfloat, VL>(), aq1 = aie::zeros<accfloat, VL>();
+            const bfloat16* k0 = Kall + g * dK;
+            const bfloat16* k1 = k0 + dK;
+            const bfloat16* q0 = Qall + g * dK;
+            const bfloat16* q1 = q0 + dK;
+            const bfloat16* s = S0l;
+            AIE_PREPARE_FOR_PIPELINING
+            AIE_LOOP_RANGE(dK, dK)
+            for (int c = 0; c < dK; c++) {
+                aie::vector<bfloat16, VL> l0 = aie::load_v<VL>(s);
+                aie::vector<bfloat16, VL> l1 = aie::load_v<VL>(s + VL);
+                s += 2 * VL;
+                ak0 = bf16_limb::mac_limbs_bf16(ak0, l0, l1, aie::broadcast<bfloat16, VL>(*k0++));
+                aq0 = bf16_limb::mac_limbs_bf16(aq0, l0, l1, aie::broadcast<bfloat16, VL>(*q0++));
+                ak1 = bf16_limb::mac_limbs_bf16(ak1, l0, l1, aie::broadcast<bfloat16, VL>(*k1++));
+                aq1 = bf16_limb::mac_limbs_bf16(aq1, l0, l1, aie::broadcast<bfloat16, VL>(*q1++));
+            }
+            aie::store_v(SK + g * VL, ak0.template to_vector<float>());
+            aie::store_v(SQ + g * VL, aq0.template to_vector<float>());
+            aie::store_v(SK + (g + 1) * VL, ak1.template to_vector<float>());
+            aie::store_v(SQ + (g + 1) * VL, aq1.template to_vector<float>());
+        }
+#else
         for (int g = 0; g < L; g += DELTA_TG) {
             aie::accum<accfloat, VL> ak[DELTA_TG], aq[DELTA_TG];
             AIE_LOOP_UNROLL_FULL
@@ -222,6 +262,7 @@ extern "C" {
                 aie::store_v(SQ + (g + j) * VL, aq[j].template to_vector<float>());
             }
         }
+#endif
         // S0 is done with: hand the slot back for the next head now.
         _lock_release(CT_S_IN_prod_lock, 1);
 
