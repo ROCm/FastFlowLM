@@ -358,7 +358,8 @@
         "qwen3",
         "qwen3-it",
         "qwen3-tk",
-        "deepseek-r1-0528"
+        "deepseek-r1-0528",
+        "qwen3-reranker"
       ],
       "models": [
         "qwen3:0.6b",
@@ -367,7 +368,8 @@
         "qwen3:8b",
         "qwen3-it:4b",
         "qwen3-tk:4b",
-        "deepseek-r1-0528:8b"
+        "deepseek-r1-0528:8b",
+        "qwen3-reranker:8b"
       ],
       "uses": []
     },

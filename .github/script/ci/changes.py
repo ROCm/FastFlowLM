@@ -602,7 +602,7 @@ def devkit_extra_areas(path: str) -> set:
 ENGINES = {
     # names                                  families
     ("llama", "llama3"):                     ("llama3", "deepseek-r1"),
-    ("qwen3",):                              ("qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"),
+    ("qwen3",):                              ("qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528", "qwen3-reranker"),
     ("qwen2",):                              ("qwen2",),
     ("qwen2vl",):                            ("qwen2vl",),
     # Qwen3VL_Flash derives from Qwen3VL and its engine includes qwen3vl_npu.
@@ -669,6 +669,7 @@ CORE_FAMILIES = {
 # run its _speculative_loop.
 FRONTEND_FAMILIES = {
     "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
+    "qwen3_reranker": ("qwen3-reranker",),
 }
 
 # Subsystems outside the per-engine layout, each serving one family.
