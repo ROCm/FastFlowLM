@@ -237,7 +237,8 @@ struct qwen3_5vl_linear_block_prefill_context{
                 while ((int)o_chunk.size() < L_padded / (int)R) o_chunk.push_back(o_mgr->create_app());
                 for (int c = 0; c < L_padded / (int)R; c++)
                     qwen3_5vl_acc16::gen_mm(o_chunk[c].seq(), R, desc->Linear_DV, {{desc->D, (size_t)c * R * desc->D}},
-                                            desc->get_linear_o_offset(), 0, qwen3_5vl_acc16::x_bytes((size_t)c * R, desc->Linear_DV));
+                                            desc->get_linear_o_offset(), 0, qwen3_5vl_acc16::x_bytes((size_t)c * R, desc->Linear_DV),
+                                            false, seq_gen->mm_share);
             }
             seq_gen->gen_seq_conv1d(
                 this->conv1d.seq(),
@@ -796,8 +797,10 @@ struct qwen3_5vl_mlp_prefill_context{
         if (L_old != L_padded && common_bufs->acc16) {
             // up/gate leaves silu(gate) * up as down's bfp16 x operand (act 5, hid_bytes layout) in hidq
             const uint32_t inter = desc->intermediate_size;
-            qwen3_5vl_acc16::gen_mm(this->upgate_proj.seq(), L_padded, desc->D, {{2 * inter, 0}}, desc->get_upgate_offset(), 5);
-            qwen3_5vl_acc16::gen_mm(this->down_proj.seq(), L_padded, inter, {{desc->D, 0}}, desc->get_down_offset(), 0, 0, true);
+            // (the share layout fills the same bytes: per 512 rows 2 regions of HID_REGION_BYTES_S per channel slice)
+            const bool sh = seq_gen->mm_share;
+            qwen3_5vl_acc16::gen_mm(this->upgate_proj.seq(), L_padded, desc->D, {{2 * inter, 0}}, desc->get_upgate_offset(), 5, 0, false, sh);
+            qwen3_5vl_acc16::gen_mm(this->down_proj.seq(), L_padded, inter, {{desc->D, 0}}, desc->get_down_offset(), 0, 0, true, sh);
             if (pipe) {
                 // chunk c: the x / y rows 512 c .., the hidden regions 4 c (inter / 256) ..
                 const uint32_t R = qwen3_5vl_acc16::ROUND_M;
@@ -805,9 +808,9 @@ struct qwen3_5vl_mlp_prefill_context{
                 for (int c = 0; c < L_padded / (int)R; c++) {
                     const size_t hid_off = (size_t)c * 4 * (inter / qwen3_5vl_acc16::K_SLICE) * qwen3_5vl_acc16::HID_REGION_BYTES;
                     qwen3_5vl_acc16::gen_mm(up_chunk[c].seq(), R, desc->D, {{2 * inter, hid_off / 2}}, desc->get_upgate_offset(), 5,
-                                            qwen3_5vl_acc16::x_bytes((size_t)c * R, desc->D));
+                                            qwen3_5vl_acc16::x_bytes((size_t)c * R, desc->D), false, sh);
                     qwen3_5vl_acc16::gen_mm(down_chunk[c].seq(), R, inter, {{desc->D, (size_t)c * R * desc->D}}, desc->get_down_offset(), 0,
-                                            hid_off, true);
+                                            hid_off, true, sh);
                 }
             }
             L_old = L_padded;
@@ -921,9 +924,16 @@ struct qwen3_5vl_prefill_context{
             && inter % qwen3_5vl_acc16::K_SLICE == 0 && inter / qwen3_5vl_acc16::K_SLICE <= 64
             && qwen3_5vl_acc16::supports(512, inter, desc->D, 0);
         const bool use_bfp = !use_acc16 && std::filesystem::exists(bfp_mm) && !(no_bfp && no_bfp[0] == '1');
-        this->gemm_app_manager = npu->register_xclbin(use_acc16 ? acc16_mm : use_bfp ? bfp_mm : utils::path_join(xdir, "mm.xclbin"));
+        // its SHARE build mm_acc16s.xclbin (the 4 cores of a column share their dequantized blocks, ~4% faster) with
+        // qwen3_5_acc16s.switches, when the folder has both; QWEN35_NO_MM_SHARE=1 keeps mm_acc16.xclbin
+        const std::string share_mm = utils::path_join(xdir, "mm_acc16s.xclbin");
+        const char* no_share = std::getenv("QWEN35_NO_MM_SHARE");
+        const bool use_share = use_acc16 && std::filesystem::exists(share_mm)
+            && std::filesystem::exists(utils::path_join(xdir, "qwen3_5_acc16s.switches")) && !(no_share && no_share[0] == '1');
+        this->gemm_app_manager = npu->register_xclbin(use_share ? share_mm : use_acc16 ? acc16_mm : use_bfp ? bfp_mm : utils::path_join(xdir, "mm.xclbin"));
         seq_gen->mm_acc16 = common_bufs.acc16 = use_acc16;
-        if (use_acc16) header_print("qwen3.5", "prefill mm: bfp16 operands, bf16 partial sums (mm_acc16.xclbin)");
+        seq_gen->mm_share = use_share;
+        if (use_acc16) header_print("qwen3.5", std::string("prefill mm: bfp16 operands, bf16 partial sums (") + (use_share ? "mm_acc16s" : "mm_acc16") + ".xclbin)");
         // its fused GLU epilogue (rtp_act 3) computes silu(gate) * up in the array; QWEN35_NO_GLU=1 keeps the host GLU
         const char* no_glu = std::getenv("QWEN35_NO_GLU");
         seq_gen->mm_glu = use_bfp && desc->intermediate_size % 512 == 0 && !(no_glu && no_glu[0] == '1');
@@ -953,7 +963,8 @@ struct qwen3_5vl_prefill_context{
         }
 #endif
         // with mm_acc16 the pairs come from qwen3_5_acc16.switches (FLM_Xclbin/Qwen3_5/prefill_switches_acc16)
-        const std::string sw_file = utils::path_join(xdir, use_acc16 ? "qwen3_5_acc16.switches" : "qwen3_5.switches");
+        // (mm_acc16s: qwen3_5_acc16s.switches)
+        const std::string sw_file = utils::path_join(xdir, use_share ? "qwen3_5_acc16s.switches" : use_acc16 ? "qwen3_5_acc16.switches" : "qwen3_5.switches");
         if ((use_bfp || use_acc16) && !npu->is_preemption_enabled() && ll.ensure(gemm_app_manager, sw_file)) {
             header_print("qwen3.5", "prefill conv1d, delta net and attention share the mm hardware context (control-packet switches)");
             this->conv1d_app_manager = this->gate_delta_net_manager = this->mha_app_manager = gemm_app_manager;

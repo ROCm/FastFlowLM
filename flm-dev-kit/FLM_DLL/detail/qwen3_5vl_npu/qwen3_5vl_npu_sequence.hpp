@@ -105,6 +105,8 @@ struct qwen3_5vl_npu_sequence{
     /// the mm hw_context runs mm_acc16.xclbin (qwen3_5vl_acc16.hpp): gen_dequant_mm_512 makes its sequences (rtp_act 0
     /// and 1), x is the bfp16 operand (qwen3_5vl_acc16::pack_x), the MLP calls qwen3_5vl_acc16::gen_mm itself (act 5)
     bool mm_acc16 = false;
+    /// ... and it is mm_acc16s.xclbin, the SHARE build (qwen3_5vl_acc16::gen_mm's share)
+    bool mm_share = false;
     /// y descriptor set of the mm_rtm2_glu memtiles: the fused GLU one (rtp_act 3), or the design's again after one
     enum mm_y_mode : uint32_t { MM_Y_GLU = 1, MM_Y_RESTORE = 2 };
     static void mm_rearm_y(npu_sequence* seq, const uint32_t ymode);

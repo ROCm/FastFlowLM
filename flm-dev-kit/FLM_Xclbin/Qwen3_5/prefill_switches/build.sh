@@ -13,6 +13,8 @@
 #   build.sh <out dir> acc16  the same with the matmul of dequant_mm_bfp16_acc16_512x1024 (MODEL_TYPE TEXT), for the
 #                             engine's mm_acc16.xclbin: qwen3_5_acc16.switches, qwen3_5_acc16_switches_base.xclbin
 #                             (unit ../prefill_switches_acc16)
+#   build.sh <out dir> share  the same with its MODEL_TYPE SHARE build, for mm_acc16s.xclbin: qwen3_5_acc16s.switches,
+#                             qwen3_5_acc16s_switches_base.xclbin (unit ../prefill_switches_acc16s)
 #
 # Each app is built from a copy of its unit (the unit's `make kernel`, its iron/ design with the unit's IRON_ARGS,
 # aiecc with the unit's bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees are left alone; the
@@ -30,7 +32,8 @@ FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
 case "$VARIANT" in
     "")    MM_UNIT=dequant_mm_bfp16_rtm2_glu_512x512x512; MM_VARS=""; MM_ARGS=(); NAME=qwen3_5 ;;
     acc16) MM_UNIT=dequant_mm_bfp16_acc16_512x1024; MM_VARS=MODEL_TYPE=TEXT; MM_ARGS=(TEXT); NAME=qwen3_5_acc16 ;;
-    *)     echo "unknown variant $VARIANT" >&2; exit 1 ;;
+    share) MM_UNIT=dequant_mm_bfp16_acc16_512x1024; MM_VARS=MODEL_TYPE=SHARE; MM_ARGS=(SHARE); NAME=qwen3_5_acc16s ;;
+    *)    echo "unknown variant $VARIANT" >&2; exit 1 ;;
 esac
 
 # build_one APP UNIT IRON_SCRIPT EXTRA_AIECC_FLAGS MAKE_VARS [IRON_ARGS...]
@@ -54,7 +57,7 @@ build_one() {
 rm -rf "$WORK" && mkdir -p "$WORK"
 build_one mm   $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" "$MM_VARS" ${MM_ARGS[@]+"${MM_ARGS[@]}"}
 # the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
-if [ "$VARIANT" = acc16 ]; then python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"; fi
+if [ "$VARIANT" = acc16 ] || [ "$VARIANT" = share ]; then python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"; fi
 build_one conv Qwen3_5/conv1d_prefill conv_aie.py "" ""
 # convb: conv1d with CONV_T tokens per DMA block (the engine takes it when the switches have it, gen_seq_conv1d's
 # conv_block); PREFILL_CONV_T=1 leaves it out

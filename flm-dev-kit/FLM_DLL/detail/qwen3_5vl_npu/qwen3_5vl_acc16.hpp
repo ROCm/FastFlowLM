@@ -94,6 +94,12 @@ inline void pack_x(uint8_t* dst, const bf16* x, uint32_t rows, uint32_t Din, int
 static constexpr uint32_t HID_REGION_BYTES = 128 * 1024;
 inline size_t hid_bytes(size_t rows, uint32_t channels) { return rows / 128 * (channels / K_SLICE) * HID_REGION_BYTES; }
 
+// mm_acc16s.xclbin (the unit's MODEL_TYPE SHARE build): the 4 cores of a column split the n of its 128 (256 m x 64 n
+// each) and share their dequantized blocks; memtile c returns rows 256 (c % 2) .. of the round x the 256 columns of
+// core columns 2 (c / 2) .. Its act 5 output fills the same hid_bytes in regions of 256 KB, one per 256 rows and 256
+// channel k slice: [channel block 8 (32 each)][m8 group 32][1 KB], the group's 4 tiles at the start of its 1 KB.
+static constexpr uint32_t HID_REGION_BYTES_S = 256 * 1024;
+
 /// one output segment: `cols` output columns (a multiple of 1024) written at element `base` of y with row pitch
 /// `pitch` (0: cols)
 struct seg { uint32_t cols; size_t base; uint32_t pitch = 0; };
@@ -118,8 +124,10 @@ inline bool supports(uint32_t rows, uint32_t Din, uint32_t Dout, int act) {
 ///   Dout % 1024 == 512: per 512 rows a first round computes columns 0-511 (core columns 0-3, memtiles 0-3);
 ///   core columns 4-7 repeat that work and memtiles 4-7 write it to columns 1024-1535, which the same shim
 ///   channel overwrites in the next round. The full rounds then cover columns 512 ..
+/// share: for mm_acc16s.xclbin (same weights and rounds; x, y and act 5 / x_hid patterns of HID_REGION_BYTES_S)
 inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, std::vector<seg> segs,
-                   const size_t w_offset, const int act, const size_t x_offset = 0, const bool x_hid = false) {
+                   const size_t w_offset, const int act, const size_t x_offset = 0, const bool x_hid = false,
+                   const bool share = false) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     uint32_t Dout = 0;
     for (auto& s : segs) { if (s.pitch == 0) s.pitch = s.cols; Dout += s.cols; }
@@ -160,7 +168,25 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
             seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[c], w_bd, it_channel_1,
                 {0, 0, 0, w_word}, {slices, 2, 4, pair_words / 4}, {pair_words, pair_step * pair_all_k, pair_words / 4, 1},
                 -1, 0, false, aggressive_cache);
-            if (act == 5) {
+            if (share) {
+                // memtile c: rows 256 (c % 2) .., the columns of core columns 2 a, 2 a + 1 (a = c / 2)
+                const uint32_t a = c / 2, ycol = col(2 * a) + 256 * (a % 2);
+                if (act == 5) {
+                    // region of rows 256 (2 rm + c % 2) .., channel slice ycol / 512, half a % 2: per row the 4
+                    // cores' 128 B to their 32 KB channel blocks
+                    const uint32_t region = (2 * rm + c % 2) * (Dout / 512) + ycol / 512;
+                    const uint32_t y_word = (uint32_t)(segs[0].base / 2) + region * (HID_REGION_BYTES_S / 4) + (a % 2) * (HID_REGION_BYTES_S / 8);
+                    seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y_bd, it_channel_0,
+                        {0, 0, 0, y_word}, {1, 256, 4, 32}, {0, 32, 8192, 1}, -1, 0, true);
+                } else {
+                    const uint32_t row = ROUND_M * rm + 256 * (c % 2);
+                    uint32_t c0;
+                    const seg& s = seg_of(ycol, c0);
+                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], y_bd, it_channel_0,
+                        {0, 0, 0, (uint32_t)(s.base + (size_t)row * s.pitch + (ycol - c0))}, {1, 1, 256, 256}, {0, 0, s.pitch, 1},
+                        -1, 0, true);
+                }
+            } else if (act == 5) {
                 // the region of rows 128 (4 rm + c % 4) .., channel slice col(c) / 512: per row the 4 cores'
                 // 256 B to their 32 KB quarters
                 const uint32_t region = (4 * rm + c % 4) * (Dout / 512) + col(c) / 512;
@@ -178,7 +204,16 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, s
         }
         for (uint32_t i = 0; i < 4; i++) {
             // core row i: 16 row groups of 8 x [k slice][group][32 tiles]
-            if (x_hid) {
+            // (share: the groups 2 j + i % 2 of the row pair i / 2's 32)
+            if (share && x_hid) {
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (2 * rm + i / 2) * slices * (HID_REGION_BYTES_S / 4) + (i % 2) * 256;
+                seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
+                    {0, 0, 0, x_word}, {slices, 16, 8, 4 * TILE_BYTES / 4}, {HID_REGION_BYTES_S / 4, 512, 8192, 1});
+            } else if (share) {
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 32 * (i / 2) + i % 2) * x_row8_words;
+                seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
+                    {0, 0, 0, x_word}, {1, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, 2 * x_row8_words, 1});
+            } else if (x_hid) {
                 // per k slice the region of the core row's 128 rows: per group the 4 quarters' 8 tiles
                 const uint32_t x_word = (uint32_t)(x_offset / 4) + (4 * rm + i) * slices * (HID_REGION_BYTES / 4);
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,

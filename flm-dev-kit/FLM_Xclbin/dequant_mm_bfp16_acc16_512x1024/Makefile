@@ -15,6 +15,10 @@ IRON_ARGS := ${MODEL_TYPE}
 ifeq ($(MODEL_TYPE),VISION)
 KERNEL_ARGS += -DACC16_WBFP=1
 endif
+# SHARE: the text build with each Q4_K block dequantised once per column (cores split n)
+ifeq ($(MODEL_TYPE),SHARE)
+KERNEL_ARGS += -DACC16_SHARE=1
+endif
 
 ITERATION ?= 1
 

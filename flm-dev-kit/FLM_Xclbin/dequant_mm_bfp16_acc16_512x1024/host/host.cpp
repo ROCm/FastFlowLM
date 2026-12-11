@@ -6,6 +6,7 @@
 // w16 1: the VISION build (bf16 weights + bias, act 0 / 2 / 4)
 // act 0 none, 1 silu, 2 gelu, 3 GLU (Dout weight rows in slabs [up 512 | gate 512] -> Dout / 2 channels)
 // act 5: chain_test, a GLU mm into bfp16 hid and a down mm to [Dn=2560] (argument 8) reading it
+// An xclbin path containing "SHARE" selects the SHARE build's sequences (gen_dequant_mm_acc16 share).
 // The reference multiplies the bfp16-rounded x (exactly what the cores see) by the dequantised weights in fp32,
 // so the reported error is the kernel's own: bfp16 weights and the bf16 partial sums between 256 k slices.
 #include <bits/stdc++.h>
@@ -17,6 +18,7 @@
 #include "cpu_q4_k.hpp"
 
 using clk = std::chrono::steady_clock;
+static bool g_share = false;
 
 // row-block-major Q4_K chunks -> the device layout (pairs of row blocks interleaved along the column blocks)
 static void device_layout(uint8_t* dst, const uint8_t* src, uint32_t Dout, uint32_t Din) {
@@ -85,8 +87,8 @@ static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint3
     npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
     npu_app_manager* mm = mgr.register_xclbin(xclbin);
     npu_app up = mm->create_app(), down = mm->create_app();
-    acc16::gen_dequant_mm_acc16(up.seq(), L, Din, Dout, 0, 0, 5);
-    acc16::gen_dequant_mm_acc16(down.seq(), L, H, Dn, 0, 0, 0, 0, 0, true);
+    acc16::gen_dequant_mm_acc16(up.seq(), L, Din, Dout, 0, 0, 5, 0, 0, false, g_share);
+    acc16::gen_dequant_mm_acc16(down.seq(), L, H, Dn, 0, 0, 0, 0, 0, true, g_share);
     buffer<uint8_t> hb = up.create_bo_buffer<uint8_t>(acc16::hid_bytes(L, H));
     buffer<uint8_t> xb = up.create_bo_buffer<uint8_t>(acc16::x_bytes(L, Din));
     buffer<uint8_t> wb = up.create_bo_buffer<uint8_t>(wq.size());
@@ -119,7 +121,8 @@ static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint3
             const uint32_t upr = 1024 * (n / 512) + n % 512;
             const float u = dot(&xf[(size_t)l * Din], &wd[(size_t)upr * Din], Din), g = dot(&xf[(size_t)l * Din], &wd[(size_t)(upr + 512) * Din], Din);
             hr[(size_t)l * H + n] = act_ref(g, 1) * u;
-            hn[(size_t)l * H + n] = acc16::unpack_value(hb.data() + acc16::hid_tile_offset(l / 8, n / 8, H) + (l % 8) * 9, n % 8);
+            const size_t off = g_share ? acc16::hid_tile_offset_share(l / 8, n / 8, H) : acc16::hid_tile_offset(l / 8, n / 8, H);
+            hn[(size_t)l * H + n] = acc16::unpack_value(hb.data() + off + (l % 8) * 9, n % 8);
         }
     for (size_t i = 0; i < hn.size(); i++) eh.add(hn[i], hr[i]);
     std::vector<float> yr((size_t)L * Dn), ye((size_t)L * Dn);
@@ -152,6 +155,39 @@ static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint3
         printf("GLU  min %.1f us -> %.2f TOPS\n", tu, 2.0 * L * Din * Dout / tu / 1e6);
         printf("down min %.1f us -> %.2f TOPS\n", td, 2.0 * L * H * Dn / td / 1e6);
     }
+    if (iters > 0 && getenv("CHAIN_PIPE") && L % acc16::ROUND_M == 0 && L > acc16::ROUND_M) {
+        // the engine's MLP: per 512 rows an up and a down run, all queued at once; output must equal the whole runs'
+        const uint32_t R = acc16::ROUND_M, C = L / R;
+        std::vector<npu_app> ups, downs;
+        for (uint32_t c = 0; c < C; c++) { ups.push_back(mm->create_app()); downs.push_back(mm->create_app()); }
+        for (uint32_t c = 0; c < C; c++) {
+            const size_t hoff = (size_t)c * acc16::hid_bytes(R, H);
+            acc16::gen_dequant_mm_acc16(ups[c].seq(), R, Din, Dout, 0, hoff / 2, 5, (size_t)c * acc16::x_bytes(R, Din), 0, false, g_share);
+            acc16::gen_dequant_mm_acc16(downs[c].seq(), R, H, Dn, 0, (size_t)c * R * Dn, 0, hoff, 0, true, g_share);
+        }
+        std::vector<bf16> ywhole(yb.data(), yb.data() + yb.size());
+        yb.memset(bf16(-777.f)); yb.sync_to_device();
+        std::vector<xrt::run> runs;
+        for (uint32_t c = 0; c < C; c++) { runs.push_back(ups[c].create_run(hb, xb, wb)); runs.push_back(downs[c].create_run(yb, hb, w2b)); }
+        std::vector<double> tp, tw;
+        for (int i = 0; i < iters; i++) {
+            auto a = clk::now();
+            for (auto& r : runs) r.start();
+            for (auto& r : runs) r.wait();
+            auto b = clk::now();
+            up(hb, xb, wb); down(yb, hb, w2b);
+            auto d = clk::now();
+            tp.push_back(std::chrono::duration<double, std::micro>(b - a).count());
+            tw.push_back(std::chrono::duration<double, std::micro>(d - b).count());
+        }
+        for (auto& r : runs) r.start();
+        for (auto& r : runs) r.wait();
+        yb.sync_from_device();
+        const bool same = memcmp(ywhole.data(), yb.data(), ywhole.size() * sizeof(bf16)) == 0;
+        std::sort(tp.begin(), tp.end()); std::sort(tw.begin(), tw.end());
+        printf("pipe %u x 512: med %.1f min %.1f us   whole up+down: med %.1f min %.1f us   y %s\n", C,
+               tp[tp.size() / 2], tp.front(), tw[tw.size() / 2], tw.front(), same ? "identical" : "DIFFERS");
+    }
     printf("%s\n", pass ? "PASSED" : "FAILED");
     return pass ? 0 : 1;
 }
@@ -164,6 +200,8 @@ int main(int argc, char** argv) {
     const int act = argc > 5 ? atoi(argv[5]) : 0;
     const int iters = argc > 6 ? atoi(argv[6]) : 10;
     const bool w16 = argc > 7 && atoi(argv[7]) != 0;
+    g_share = xclbin.find("SHARE") != std::string::npos;
+    if (g_share) printf("SHARE build\n");
     if (act == 5) return chain_test(xclbin, L, Din, Dout, argc > 8 ? atoi(argv[8]) : 2560, iters);
     printf("dequant_mm acc16%s: L %u Din %u Dout %u act %d\n", w16 ? " w16" : "", L, Din, Dout, act);
 
@@ -190,7 +228,7 @@ int main(int argc, char** argv) {
     npu_app_manager* mm = mgr.register_xclbin(xclbin);
     npu_app app = mm->create_app();
     if (w16) acc16::gen_mm_acc16_w16(app.seq(), L, Din, Dout, 0, 0, act);
-    else acc16::gen_dequant_mm_acc16(app.seq(), L, Din, Dout, 0, 0, act);
+    else acc16::gen_dequant_mm_acc16(app.seq(), L, Din, Dout, 0, 0, act, 0, 0, false, g_share);
     buffer<bf16> yb = app.create_bo_buffer<bf16>((size_t)L * Dout);
     buffer<uint8_t> xb = app.create_bo_buffer<uint8_t>(w16 ? (size_t)L * Din * 2 : acc16::x_bytes(L, Din));
     buffer<uint8_t> wb = app.create_bo_buffer<uint8_t>(wq.size());
@@ -207,6 +245,10 @@ int main(int argc, char** argv) {
     ert_cmd_state st = app(yb, xb, wb);
     if (st != ERT_CMD_STATE_COMPLETED) { printf("run state %d: FAILED\n", (int)st); suspect("acc16 run.exe did not complete"); return 1; }
     yb.sync_from_device();
+    if (const char* f = getenv("ACC16_DUMP")) {
+        FILE* fp = fopen(f, "wb");
+        if (fp) { fwrite(yb.data(), 2, (size_t)L * Dout, fp); fclose(fp); }
+    }
 
     // reference on the decoded bfp16 x
     std::vector<float> xf((size_t)L * Din), wf((size_t)Dout * Din);
@@ -225,7 +267,7 @@ int main(int argc, char** argv) {
     // act 3: Dout / 2 hidden channels, channel n of slab s = up row 1024 s + n % 512, gate row + 512, in column
     // glu_col(n)
     const uint32_t Nc = act == 3 ? Dout / 2 : Dout;
-    auto col = [&](uint32_t n) { return act == 3 ? acc16::glu_col(n) : n; };
+    auto col = [&](uint32_t n) { return act == 3 ? (g_share ? acc16::glu_col_share(n) : acc16::glu_col(n)) : n; };
     auto dotw = [&](size_t l, size_t row) {
         const float* a = &xf[l * Din];
         const float* b = &wf[row * Din];
@@ -258,6 +300,49 @@ int main(int argc, char** argv) {
         printf("  y[%zu][%zu] npu %.4f ref %.4f\n", l, n, (float)yb[l * Dout + col(n)], ref(l, n));
     }
     const bool pass = bad == 0 && first_bad == SIZE_MAX && rel < 0.03;
+
+    // ACC16_DIAG (act 0 / 1 / 2): map of the 8 x 8 output tiles, '.' right, 'u' unwritten, 'r' / 'c' equal to the
+    // reference tile of another row / column group (first examples printed), 'x' neither
+    if (getenv("ACC16_DIAG") && act != 3 && !w16) {
+        const uint32_t G = L / 8, T = Dout / 8;
+        std::vector<float> R((size_t)L * Dout);
+#pragma omp parallel for
+        for (uint32_t l = 0; l < L; l++) for (uint32_t n = 0; n < Dout; n++) R[(size_t)l * Dout + n] = ref(l, n);
+        auto tile_err = [&](uint32_t g, uint32_t t, uint32_t rg, uint32_t rt) {
+            double e = 0, s = 0;
+            for (int i = 0; i < 8; i++) for (int j = 0; j < 8; j++) {
+                const float y = (float)yb[(size_t)(8 * g + i) * Dout + 8 * t + j], r = R[(size_t)(8 * rg + i) * Dout + 8 * rt + j];
+                e += (y - r) * (y - r); s += r * r;
+            }
+            return std::sqrt(e / s);
+        };
+        std::vector<char> map((size_t)G * T);
+        std::vector<std::string> notes((size_t)G * T);
+#pragma omp parallel for
+        for (uint32_t g = 0; g < G; g++)
+            for (uint32_t t = 0; t < T; t++) {
+                char c = 'x';
+                if ((float)yb[(size_t)(8 * g) * Dout + 8 * t] == -777.f) c = 'u';
+                else if (tile_err(g, t, g, t) < 0.05) c = '.';
+                else {
+                    for (uint32_t rg = 0; rg < G && c == 'x'; rg++)
+                        if (rg != g && tile_err(g, t, rg, t) < 0.05) { c = 'r'; notes[(size_t)g * T + t] = "g" + std::to_string(rg); }
+                    for (uint32_t rt = 0; rt < T && c == 'x'; rt++)
+                        if (rt != t && tile_err(g, t, g, rt) < 0.05) { c = 'c'; notes[(size_t)g * T + t] = "t" + std::to_string(rt); }
+                }
+                map[(size_t)g * T + t] = c;
+            }
+        printf("tile map: rows = m8 groups 0..%u, columns = n8 tiles 0..%u\n", G - 1, T - 1);
+        for (uint32_t g = 0; g < G; g++) {
+            printf("%3u ", g);
+            for (uint32_t t = 0; t < T; t++) putchar(map[(size_t)g * T + t]);
+            putchar('\n');
+        }
+        int shown = 0;
+        for (size_t i = 0; i < map.size() && shown < 40; i++)
+            if (map[i] == 'r' || map[i] == 'c') { printf("  (g%zu,t%zu)=%s", i / T, i % T, notes[i].c_str()); if (++shown % 8 == 0) putchar('\n'); }
+        putchar('\n');
+    }
 
     std::vector<double> t;
     for (int i = 0; i < iters; i++) {

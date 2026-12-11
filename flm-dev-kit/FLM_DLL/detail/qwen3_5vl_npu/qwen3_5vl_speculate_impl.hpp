@@ -224,6 +224,7 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
     if (this->pctx && this->pctx->common_bufs.acc16 && !(p8 && p8[0] == '1')) {
         try {
             auto pr = std::make_unique<qwen3_5vl_prime>();
+            pr->share = this->pctx->seq_gen->mm_share;
             if (pr->init(this->pctx->gemm_app_manager, *s.df)) s.prime = std::move(pr);
         } catch (const std::exception& ex) {
             header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime stays on 8-row runs (") + ex.what() + ")");

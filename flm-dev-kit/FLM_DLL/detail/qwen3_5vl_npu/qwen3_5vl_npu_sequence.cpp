@@ -639,7 +639,7 @@ void qwen3_5vl_npu_sequence::gen_dequant_mm_512(npu_sequence* seq, const uint32_
         assert(rtp_act == 0 || rtp_act == 1);
         std::vector<qwen3_5vl_acc16::seg> s;
         for (const auto& g : segs) s.push_back({g.cols, g.base});
-        qwen3_5vl_acc16::gen_mm(seq, L, Din, s, weight_offset, rtp_act);
+        qwen3_5vl_acc16::gen_mm(seq, L, Din, s, weight_offset, rtp_act, 0, false, mm_share);
         return;
     }
     uint32_t Dout = 0;

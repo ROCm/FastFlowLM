@@ -343,7 +343,9 @@ mm_acc16_w16(bf16 *y_acc, uint8 *x_ping, uint8 *x_pong, bf16 *btab, uint8 *w_e, 
             uint8 *xc = is_x_ping ? x_ping : x_pong;
             x_to_bfp16(xc);
             pair_barrier<EVEN>();
+#if SHARE_NOMAC != 1
             mac14u(y_acc + g * Y_ROW_GROUP, xc + x_first, xc + x_second, wh);
+#endif
             _lock_release(x_prod_lock, 1);
         }
         // Barrier B: neither core reads the w regions any more
@@ -386,18 +388,26 @@ dequant_mm_acc16(bf16 *y_acc, uint8 *x_ping, uint8 *x_pong, uint8 *qw_e, uint8 *
     do {
         qw_acquire<EVEN, 0>();
         if (k == 0) k_slices = ((volatile int *)K_div_k)[0];
+#if SHARE_NODQ != 1
         dq_half2(w_mine + 0 * HALF_REGION, qw_e, kh, tab_a, tab_b);
+#endif
         qw_release<EVEN, 0>();
         qw_acquire<EVEN, 1>();
+#if SHARE_NODQ != 1
         dq_half2(w_mine + 1 * HALF_REGION, qw_o, kh, tab_a, tab_b);
+#endif
         qw_release<EVEN, 1>();
         // both cores hold their credit of blocks 0 / 1 before either takes one of blocks 2 / 3 (same buffers)
         pair_barrier<EVEN>();
         qw_acquire<EVEN, 0>();
+#if SHARE_NODQ != 1
         dq_half2(w_mine + 2 * HALF_REGION, qw_e, kh, tab_a, tab_b);
+#endif
         qw_release<EVEN, 0>();
         qw_acquire<EVEN, 1>();
+#if SHARE_NODQ != 1
         dq_half2(w_mine + 3 * HALF_REGION, qw_o, kh, tab_a, tab_b);
+#endif
         qw_release<EVEN, 1>();
         // Barrier A: both k halves of all 4 blocks are written
         pair_barrier<EVEN>();
@@ -412,7 +422,9 @@ dequant_mm_acc16(bf16 *y_acc, uint8 *x_ping, uint8 *x_pong, uint8 *qw_e, uint8 *
             is_x_ping = !is_x_ping;
             const uint8 *xc = is_x_ping ? x_ping : x_pong;
             pair_barrier<EVEN>();
+#if SHARE_NOMAC != 1
             mac14u(y_acc + g * Y_ROW_GROUP, xc + x_first, xc + x_second, wh);
+#endif
             _lock_release(x_prod_lock, 1);
         }
         // Barrier B: neither core reads the w half regions any more

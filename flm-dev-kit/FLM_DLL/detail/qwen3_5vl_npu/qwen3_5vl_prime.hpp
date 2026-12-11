@@ -34,6 +34,7 @@ struct qwen3_5vl_prime {
     size_t fc_bytes = 0;
     uint32_t rows = 0;       // the padded rows the sequences and buffers are for
     int lo = 0, hi = 0;      // positions whose k / v rows ykv holds, row pos - lo
+    bool share = false;      // the context runs mm_acc16s.xclbin (gen_mm's share)
 
     /// the drafter's fc / k / v blocks into the acc16 weight layout; false: not Q4_K, or a shape the unit lacks
     bool init(npu_app_manager* m, const qwen35_dflash2::drafter& df) {
@@ -70,8 +71,8 @@ struct qwen3_5vl_prime {
         const int n = p1 - p0, groups = (n + 7) / 8;
         const uint32_t R = (uint32_t)(n + a::ROUND_M - 1) / a::ROUND_M * a::ROUND_M;
         if (R != rows) {
-            a::gen_mm(fc_app.seq(), R, KIN, {{(uint32_t)D, 0}}, 0, 0);
-            a::gen_mm(kv_app.seq(), R, D, {{(uint32_t)KVN, 0}}, fc_bytes, 0);
+            a::gen_mm(fc_app.seq(), R, KIN, {{(uint32_t)D, 0}}, 0, 0, 0, false, share);
+            a::gen_mm(kv_app.seq(), R, D, {{(uint32_t)KVN, 0}}, fc_bytes, 0, 0, false, share);
             xq = fc_app.create_bo_buffer<u8>(a::x_bytes(R, KIN));
             hq = fc_app.create_bo_buffer<u8>(a::x_bytes(R, D));
             yfc = fc_app.create_bo_buffer<bf16>((size_t)R * D);
