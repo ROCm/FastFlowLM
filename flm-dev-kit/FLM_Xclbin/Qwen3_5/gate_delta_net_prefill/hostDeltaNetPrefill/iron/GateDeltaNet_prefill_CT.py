@@ -51,8 +51,9 @@ def setup_CT(
     ping_pong_rtp_len:int,  
     CT_L_size:int,
     actual_valid_qkv_data_size_per_L:int,
-    padded_qkv_data_size_per_L:int
-    
+    padded_qkv_data_size_per_L:int,
+    qk_tiles:int=0
+
 ):
     
     
@@ -148,8 +149,19 @@ def setup_CT(
     MT_to_CT_QKV_reorder = [
         (CT_L_size,padded_qkv_data_size_per_L ),
         (actual_valid_qkv_data_size_per_L, 1)
-        
+
     ]
+    qkv_in_len = CT_L_size*actual_valid_qkv_data_size_per_L
+    MT_to_CT_QK = MT_to_CT_V = MT_to_CT_QKV_reorder
+    if qk_tiles:
+        # the memtile sends each token as a whole number of 8-element groups (the last one: alpha or beta + padding);
+        # Q and K land as 8 x 8 tiles (group g of token t at 8 * (CT_L_size * g + t), see GDN_QK_TILES in
+        # kernel/gdn_chunked.h), V in rows as before
+        in_row = (actual_valid_qkv_data_size_per_L + 7) // 8 * 8
+        assert CT_L_size == 16 and in_row <= padded_qkv_data_size_per_L
+        qkv_in_len = CT_L_size*in_row
+        MT_to_CT_QK = [(CT_L_size, 8), (in_row//8, CT_L_size*8), (8, 1)]
+        MT_to_CT_V = [(CT_L_size, padded_qkv_data_size_per_L), (in_row, 1)]
     @mem(CT_core)
     def CT_0_2_dma_body(block):
         # receive data_block buffer
@@ -164,32 +176,32 @@ def setup_CT(
             s1 = dma_start(DMAChannelDir.S2MM, 1, dest=block[4], chain=block[10])
         with block[4]:
             use_lock(CT_K_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_K_buffer[0], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_K_buffer[0], offset=0, len=qkv_in_len,dimensions=MT_to_CT_QK)
             use_lock(CT_K_con_lock, LockAction.Release, value=1)
             next_bd(block[5])
         with block[5]:
             use_lock(CT_V_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_V_buffer[0], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_V_buffer[0], offset=0, len=qkv_in_len,dimensions=MT_to_CT_V)
             use_lock(CT_V_con_lock, LockAction.Release, value=1)
             next_bd(block[6])
         with block[6]:
             use_lock(CT_Q_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_Q_buffer[0], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_Q_buffer[0], offset=0, len=qkv_in_len,dimensions=MT_to_CT_QK)
             use_lock(CT_Q_con_lock, LockAction.Release, value=1)
             next_bd(block[7])
         with block[7]:
             use_lock(CT_K_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_K_buffer[1], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_K_buffer[1], offset=0, len=qkv_in_len,dimensions=MT_to_CT_QK)
             use_lock(CT_K_con_lock, LockAction.Release, value=1)
             next_bd(block[8])
         with block[8]:
             use_lock(CT_V_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_V_buffer[1], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_V_buffer[1], offset=0, len=qkv_in_len,dimensions=MT_to_CT_V)
             use_lock(CT_V_con_lock, LockAction.Release, value=1)
             next_bd(block[9])
         with block[9]:
             use_lock(CT_Q_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_Q_buffer[1], offset=0, len=CT_L_size*actual_valid_qkv_data_size_per_L,dimensions=MT_to_CT_QKV_reorder)
+            dma_bd(CT_Q_buffer[1], offset=0, len=qkv_in_len,dimensions=MT_to_CT_QK)
             use_lock(CT_Q_con_lock, LockAction.Release, value=1)
             next_bd(block[4])
         with block[10]:

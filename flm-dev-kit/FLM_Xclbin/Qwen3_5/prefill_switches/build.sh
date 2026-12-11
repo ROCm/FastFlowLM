@@ -71,7 +71,10 @@ fi
 # recurrence (the standalone GateDeltaNet_prefill.xclbin's), for QWEN35_GDN_RECURRENT=1. Same buffers and DMA.
 # IRON_ARGS of hostDeltaNetPrefill/Makefile: DEVICE TRACE_SIZE L DQ DK DV rows columns MT_L CT_L heads QK_group layout
 GDN_ARGS="npu2 0 2048 128 128 128 4 8 128 16 32 2 1"
-build_one gdn  Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill GateDeltaNet_prefill_aie.py "" GDN_CHUNK_MODE=${PREFILL_GDN_MODE:-1} $GDN_ARGS
+# gdn takes Q and K as 8 x 8 tiles (GDN_QK_TILES, kernel/gdn_chunked.h); PREFILL_GDN_QK_TILES=0 keeps rows
+GDN_QKT=${PREFILL_GDN_QK_TILES:-1}
+build_one gdn  Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill GateDeltaNet_prefill_aie.py "" \
+    "GDN_CHUNK_MODE=${PREFILL_GDN_MODE:-1} GDN_QK_TILES=$GDN_QKT" $GDN_ARGS --qk-tiles $GDN_QKT
 build_one gdn0 Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill GateDeltaNet_prefill_aie.py "" GDN_CHUNK_MODE=0 $GDN_ARGS
 build_one attn Qwen3_5/gated_attention_prefill attn_aie.py "" ""
 

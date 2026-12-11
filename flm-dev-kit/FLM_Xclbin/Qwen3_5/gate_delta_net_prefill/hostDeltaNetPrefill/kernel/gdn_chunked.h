@@ -66,6 +66,15 @@
 #ifndef GDN_XLO
 #define GDN_XLO 1
 #endif
+// 1 = the CT DMA writes Q and K as 8 x 8 tiles (iron --qk-tiles 1, the same value on both sides): per block, column
+// group cb (8 elements of DK, the 17th holds alpha) at 128 cb, token t at 8 t inside it, so tile (token block tb,
+// cb) is the 64 elements at 128 cb + 64 tb. One 64-lane load per tile instead of 8 strided ones. V stays in rows.
+#ifndef GDN_QK_TILES
+#define GDN_QK_TILES 0
+#endif
+#if GDN_QK_TILES && !GDN_MMUL
+#error "GDN_QK_TILES needs GDN_MMUL"
+#endif
 
 namespace gdn_chunk {
 
@@ -227,11 +236,21 @@ inline __attribute__((always_inline)) v64f tr8f(v64f x)
     return aie::concat(a, b).template cast_to<float>();
 }
 
-// a0, a1 = X H for the token block at xt and the V blocks vb0, vb0 + 1 (H^T tiles), over the DK column blocks. Two
-// accumulators leave three of the five 64-lane registers for the splits, so the iterations overlap.
+// Q or K tile (token block tb, column block cb) of the block at X
+inline __attribute__((always_inline)) aie::vector<bfloat16, 64> qk_tile(const bfloat16* X, int row, int tb, int cb)
+{
+#if GDN_QK_TILES
+    return aie::load_v<64>(X + 128 * cb + 64 * tb);
+#else
+    return ld_tile(X + 8 * tb * row + 8 * cb, row);
+#endif
+}
+
+// a0, a1 = X H for token block tb of the block at X and the V blocks vb0, vb0 + 1 (H^T tiles), over the DK column
+// blocks. Two accumulators leave three of the five 64-lane registers for the splits, so the iterations overlap.
 template <bool XLO>
-inline __attribute__((always_inline)) void xh_pair(const bfloat16* xt, int row, const float* S, int vb0, v64bfp16ebs8 eye,
-                                                   acc64& a0, acc64& a1)
+inline __attribute__((always_inline)) void xh_pair(const bfloat16* X, int tb, int row, const float* S, int vb0,
+                                                   v64bfp16ebs8 eye, acc64& a0, acc64& a1)
 {
     a0 = aie::zeros<accfloat, 64>();
     a1 = aie::zeros<accfloat, 64>();
@@ -240,11 +259,11 @@ inline __attribute__((always_inline)) void xh_pair(const bfloat16* xt, int row, 
     for (int cb = 0; cb < DK / 8; cb++) {
         const float* h = S + 256 * cb + 64 * vb0;
         if constexpr (XLO) {
-            const bfp2 x = split64(acc64(ld_tile(xt + 8 * cb, row)), eye);
+            const bfp2 x = split64(acc64(qk_tile(X, row, tb, cb)), eye);
             a0 = mac3(x, split64(acc64(aie::load_v<64>(h)), eye), a0);
             a1 = mac3(x, split64(acc64(aie::load_v<64>(h + 64)), eye), a1);
         } else {
-            const v64bfp16ebs8 x = ::to_v64bfp16ebs8(acc64(ld_tile(xt + 8 * cb, row)));
+            const v64bfp16ebs8 x = ::to_v64bfp16ebs8(acc64(qk_tile(X, row, tb, cb)));
             const bfp2 h0 = split64(acc64(aie::load_v<64>(h)), eye), h1 = split64(acc64(aie::load_v<64>(h + 64)), eye);
             a0 = ::mac_8x8_8x8T(x, h0.h, ::mac_8x8_8x8T(x, h0.l, a0));
             a1 = ::mac_8x8_8x8T(x, h1.h, ::mac_8x8_8x8T(x, h1.l, a1));
@@ -252,15 +271,15 @@ inline __attribute__((always_inline)) void xh_pair(const bfloat16* xt, int row, 
     }
 }
 
-// out (8 rows, VS apart) = X H for the token block at xt. Not inlined: inside block() the register allocation of the
-// loop depends on the surrounding code (it spilled operands once the decay section changed).
+// out (8 rows, VS apart) = X H for token block tb of the block at X. Not inlined: inside block() the register
+// allocation of the loop depends on the surrounding code (it spilled operands once the decay section changed).
 template <bool XLO>
-__attribute__((noinline)) void xh_tb(const bfloat16* xt, int row, const float* S, float* out)
+__attribute__((noinline)) void xh_tb(const bfloat16* X, int tb, int row, const float* S, float* out)
 {
     const v64bfp16ebs8 eye = eye_bfp();
     for (int vp = 0; vp < 2; vp++) {
         acc64 a0, a1;
-        xh_pair<XLO>(xt, row, S, 2 * vp, eye, a0, a1);
+        xh_pair<XLO>(X, tb, row, S, 2 * vp, eye, a0, a1);
         st_tile(out + 16 * vp, VS, a0.template to_vector<float>());
         st_tile(out + 16 * vp + 8, VS, a1.template to_vector<float>());
     }
@@ -321,6 +340,16 @@ inline void state_from_tiles(float* S)
 }
 #endif
 
+// alpha of token t (the float after the DK elements of K)
+inline float qk_alpha(const bfloat16* K, int row, int t)
+{
+#if GDN_QK_TILES
+    return *reinterpret_cast<const float*>(K + DK * C + 8 * t);
+#else
+    return *reinterpret_cast<const float*>(K + t * row + DK);
+#endif
+}
+
 // Rows n..C-1 of a partial block become no-op tokens: q = k = v = 0, alpha = 1,
 // beta = 0. They then add nothing to O or H, and the decay products stop at n-1.
 inline void pad_tail(bfloat16* Q, bfloat16* K, bfloat16* V, int row, int n)
@@ -328,11 +357,21 @@ inline void pad_tail(bfloat16* Q, bfloat16* K, bfloat16* V, int row, int n)
     const vbf z = aie::zeros<bfloat16, 32>();
     for (int t = n; t < C; t++) {
         for (int k = 0; k < DK / 32; k++) {
+#if !GDN_QK_TILES
             aie::store_v(Q + t * row + 32 * k, z);
             aie::store_v(K + t * row + 32 * k, z);
+#endif
             aie::store_v(V + t * row + 32 * k, z);
         }
+#if GDN_QK_TILES
+        for (int cb = 0; cb < DK / 8; cb++) {
+            aie::store_v(Q + 128 * cb + 8 * t, z.extract<8>(0));
+            aie::store_v(K + 128 * cb + 8 * t, z.extract<8>(0));
+        }
+        *reinterpret_cast<float*>(K + DK * C + 8 * t) = 1.0f;
+#else
         *reinterpret_cast<float*>(K + t * row + DK) = 1.0f;
+#endif
         *reinterpret_cast<float*>(V + t * row + DV) = 0.0f;
     }
 }
@@ -352,7 +391,7 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
 
     // ---- alpha, beta ----
     for (int t = 0; t < C; t++) {
-        gdn_sc[SC_ALPHA + t] = *reinterpret_cast<const float*>(K + t * row + DK);
+        gdn_sc[SC_ALPHA + t] = qk_alpha(K, row, t);
         gdn_sc[SC_BETA + t]  = *reinterpret_cast<const float*>(V + t * row + DV);
     }
 
@@ -370,10 +409,10 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
             AIE_PREPARE_FOR_PIPELINING
             AIE_LOOP_RANGE(DK / 8, DK / 8)
             for (int cb = 0; cb < DK / 8; cb++) {
-                const bfp2 k0 = split64(acc64(ld_tile(K + 8 * cb, row)), eye);
-                const bfp2 k1 = split64(acc64(ld_tile(K + 8 * row + 8 * cb, row)), eye);
-                const bfp2 x0 = m ? split64(acc64(ld_tile(X + 8 * cb, row)), eye) : k0;
-                const bfp2 x1 = m ? split64(acc64(ld_tile(X + 8 * row + 8 * cb, row)), eye) : k1;
+                const bfp2 k0 = split64(acc64(qk_tile(K, row, 0, cb)), eye);
+                const bfp2 k1 = split64(acc64(qk_tile(K, row, 1, cb)), eye);
+                const bfp2 x0 = m ? split64(acc64(qk_tile(X, row, 0, cb)), eye) : k0;
+                const bfp2 x1 = m ? split64(acc64(qk_tile(X, row, 1, cb)), eye) : k1;
                 g00 = mac3(x0, k0, g00);
                 g10 = mac3(x1, k0, g10);
                 g11 = mac3(x1, k1, g11);
@@ -609,7 +648,7 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
 #if GDN_MMUL
     // K H tiles (token block, V block) into gdn_y rows, then Y in place.
     {
-        for (int tb = 0; tb < 2; tb++) xh_tb<false>(K + 8 * tb * row, row, S, gdn_y + 8 * tb * VS);
+        for (int tb = 0; tb < 2; tb++) xh_tb<false>(K, tb, row, S, gdn_y + 8 * tb * VS);
         for (int t = 0; t < C; t++) {
             vf kh = aie::load_v<32>(gdn_y + t * VS);
             vbf v = aie::load_v<32>(V + t * row + v_off);
@@ -735,7 +774,7 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
     // Q H tiles of one token block into gdn_a rows (A is no longer needed), then P Vn as in the 32-lane form.
     {
         for (int tb = 0; tb < 2; tb++) {
-            xh_tb<GDN_XLO>(Q + 8 * tb * row, row, S, gdn_a);
+            xh_tb<GDN_XLO>(Q, tb, row, S, gdn_a);
             for (int tg = 8 * tb; tg < 8 * tb + 8; tg += 4) {
                 acc32 o[4];
                 AIE_LOOP_UNROLL_FULL
@@ -884,8 +923,8 @@ inline __attribute__((always_inline)) void block(const bfloat16* __restrict Q, c
         if (gdn_renorm) scale_state_pow2(S, gdn_rd);
         AIE_LOOP_RANGE(DK / 8, DK / 8)
         for (int cb = 0; cb < DK / 8; cb++) {
-            const bfp2 k0 = split64(acc64(aie::transpose(ld_tile(K + 8 * cb, row), 8, 8)), eye);
-            const bfp2 k1 = split64(acc64(aie::transpose(ld_tile(K + 8 * row + 8 * cb, row), 8, 8)), eye);
+            const bfp2 k0 = split64(acc64(aie::transpose(qk_tile(K, row, 0, cb), 8, 8)), eye);
+            const bfp2 k1 = split64(acc64(aie::transpose(qk_tile(K, row, 1, cb), 8, 8)), eye);
             aie::block_vector_input_buffer_stream<bfp16ebs8, 64> vs(reinterpret_cast<const bfp16ebs8*>(gdn_y));
             // all loads, then the MACs, then the stores: a store ahead of a pop would order the pops after it
             float* hp = S + 256 * cb;
