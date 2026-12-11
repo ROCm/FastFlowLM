@@ -127,6 +127,10 @@ struct qwen3_5vl_common_buffers{
     }
     /// acc16: rows [0, L) of f(row, out) -> mixq, f writing row's D values to out (the padding rows are zero), flushed
     template <typename F> void make_pack(buffer<u8>& dst, int L, uint32_t D, F&& f) {
+        fill_pack(dst, L, D, f);
+        flush_pack(dst, L, D);
+    }
+    template <typename F> void fill_pack(buffer<u8>& dst, int L, uint32_t D, F&& f) {
         const int groups = (L + 7) / 8;
         #pragma omp parallel num_threads(qwen3_5vl_acc16::PACK_THREADS)
         {
@@ -139,7 +143,9 @@ struct qwen3_5vl_common_buffers{
                 qwen3_5vl_acc16::pack_group(dst.data() + g * qwen3_5vl_acc16::x_bytes(8, D), rows.data(), D);
             }
         }
-        const size_t used = qwen3_5vl_acc16::x_bytes((size_t)groups * 8, D);
+    }
+    void flush_pack(buffer<u8>& dst, int L, uint32_t D) {
+        const size_t used = qwen3_5vl_acc16::x_bytes((size_t)(L + 7) / 8 * 8, D);
         dst.sync_range_to_device_exact(0, used);
         clear_tail(dst, used, &dst == &xq ? &xq_used : &mixq_used);
     }
@@ -362,12 +368,28 @@ struct qwen3_5vl_linear_block_prefill_context{
         if (common_bufs->acc16) {
             // the gated norm of each row into the pack's rows, so after_mix stays as the delta net wrote it
             const uint32_t DV = desc->Linear_DV, hd = desc->Linear_DV / desc->linear_num_v_heads;
-            common_bufs->make_pack(common_bufs->mixq, L, DV, [&](int ll, bf16* out) {
+#ifdef QWEN3_5VL_PREFILL_PROFILE
+            // QWEN35_PROF_TOUCH=1: read after_mix and gate once first (t = threads), to split read cost from compute
+            static const int touch = [] { const char* e = std::getenv("QWEN35_PROF_TOUCH"); return e ? atoi(e) : 0; }();
+            if (touch > 0) {
+                const uint64_t* a = (const uint64_t*)common_bufs->after_mix.data();
+                const uint64_t* b = (const uint64_t*)common_bufs->gate.data();
+                const int64_t n = (int64_t)L * DV / 4;
+                uint64_t s = 0;
+                #pragma omp parallel for num_threads(touch) reduction(^ : s) schedule(static)
+                for (int64_t i = 0; i < n; i += 8) s ^= a[i] ^ b[i];
+                if (s == 0x5a5a5a5a5a5a5a5aull) printf(" ");
+                PREFILL_PROF_TICK("linear:touch");
+            }
+#endif
+            common_bufs->fill_pack(common_bufs->mixq, L, DV, [&](int ll, bf16* out) {
                 memcpy(out, common_bufs->after_mix.data() + (size_t)ll * DV, DV * sizeof(bf16));
                 for (uint32_t head_idx = 0; head_idx < desc->linear_num_v_heads; head_idx++)
                     cpu_func::_gated_norm(out + head_idx * hd, common_bufs->gate.data() + (size_t)ll * DV + head_idx * hd,
                                           gate_rms_norm_weight_ptr, desc->linear_v_head_dim, 1);
             });
+            PREFILL_PROF_TICK("linear:gated_norm_fill");
+            common_bufs->flush_pack(common_bufs->mixq, L, DV);
         } else {
             #pragma omp parallel for num_threads(max_prefill_thread) schedule(static)
             for(int ll = 0; ll< L; ll++){
@@ -918,6 +940,7 @@ struct qwen3_5vl_prefill_context{
         } else {
             cpu_func::_residual_add(residual, mlp_out, residual, residual.size());
         }
+        PREFILL_PROF_TICK("layer:mlp_residual");
 
         return residual;
     }

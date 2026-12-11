@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <immintrin.h>
@@ -35,8 +36,14 @@ static constexpr uint32_t QW_BLOCK_WORDS = 4736 / 4;
 
 inline size_t x_bytes(size_t rows, uint32_t Din) { return rows * Din / 8 * 9; }
 
-// pack_x is compute bound: 2048 x 2560 takes 0.44 ms on 4 threads, 0.23 ms on 8 and 0.29 ms on 12 (HX 370)
-static constexpr int PACK_THREADS = 8;
+// pack_x is compute bound: 2048 x 2560 takes 0.44 ms on 4 threads, 0.23 ms on 8 and 0.29 ms on 12 (HX 370, 24
+// logical CPUs). With 32 logical CPUs (16 cores) 16 threads are faster: the packs and norms run in short bursts
+// between array runs, from cold caches and idle cores (the gated norm's pack at 1k: 0.41 ms on 8, 0.25 ms on 16).
+// QWEN35_PACK_THREADS=n overrides.
+inline const int PACK_THREADS = [] {
+    if (const char* e = std::getenv("QWEN35_PACK_THREADS"); e && atoi(e) > 0) return atoi(e);
+    return omp_get_num_procs() >= 32 ? 16 : 8;
+}();
 
 /// 16 consecutive bf16 values -> two bfp16 blocks (9 B each) at d0 and d1. Per 8 values the largest biased exponent
 /// e, mantissas round(v x 2^(133 - e)) saturated to int8 (round to nearest even); a block with e < 6 is zero.

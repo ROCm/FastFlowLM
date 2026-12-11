@@ -442,6 +442,13 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     std::vector<int> input_idx = this->get_input_idx(vision_mask, ids, (qwen3_5vl_image_payload_t*)payload);
 
     this->embed_prefetch(ids);
+    // a text prompt on the q8 table: its rows dequantized in parallel (each row as embed_forward does it);
+    // QWEN35_EMBED_SERIAL=1 keeps the per-token loop
+    static const bool embed_serial = std::getenv("QWEN35_EMBED_SERIAL") != nullptr;
+    const bool text_only = payload == nullptr || std::none_of(vision_mask.begin(), vision_mask.end(), [](bool v) { return v; });
+    if (!this->embedding && this->embedding_q8 && text_only && !embed_serial) {
+        this->embedding_q8->forward_rows(ids.data(), L_in, hidden_states.data(), 8);
+    } else
     for (int l = 0; l < L_in; l++) {
         if (vision_mask[l] && ((payload != nullptr))){
             memcpy(hidden_states_2d[l].data(), vision_token_ptr, desc.D * sizeof(bf16));
@@ -486,7 +493,10 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
     spec_prime(L_in, this->current_context_length);
 
     buffer<bf16> predict = hidden_states_2d[L_in - 1];
-    this->lm_head_weights.sync_to_device();
+    // the lm_head weights are written and flushed once in load_weights: flushing them again (~350 MB of cache lines)
+    // cost ~2 ms per 1k prefill. QWEN35_LMHEAD_RESYNC=1 keeps the old flush.
+    static const bool lm_resync = std::getenv("QWEN35_LMHEAD_RESYNC") != nullptr;
+    if (lm_resync) this->lm_head_weights.sync_to_device();
 #ifdef QWEN35_DECODE_PROF
     auto vp3 = DP_NOW();
 #endif

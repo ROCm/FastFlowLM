@@ -107,6 +107,12 @@ private:
         }
     }
 
+    /// \brief rows ids[0, n) into y (n x dim, row major), on `threads` threads
+    void forward_rows(const int* ids, int n, bf16* y, int threads){
+        #pragma omp parallel for num_threads(threads) schedule(static)
+        for (int i = 0; i < n; i++) this->dequant_row((size_t)ids[i], y + (size_t)i * this->dim);
+    }
+
     /// \brief Forward pass
     /// \param x the input tensor
     /// \return the output tensor
