@@ -24,8 +24,11 @@ name: Dev-kit bench baseline
 # the ci-baselines ruleset lets the App alone use). publish runs main's
 # script on artifacts it only parses. Publishes are not cancelled: each
 # merges into the branch under the blob sha lock, so none is lost.
-
-on:
+#
+# zizmor's dangerous-triggers flags every workflow_run; check accepts only
+# this repository's runs on main (a scheduled Build and Test or a Dev-kit
+# Bench dispatch), and publish runs main's script, parsing artifacts as numbers.
+on:  # zizmor: ignore[dangerous-triggers] runs main's code only on main's runs; artifacts parsed as data
   push:
     branches: [main]
   workflow_run:
