@@ -191,7 +191,10 @@ struct loop_ctrl {
     const float* gain = nullptr;     // [D][RANK]
 };
 
+struct majorana1_store;
+
 struct layer_weights {
+    const majorana1_store* m1 = nullptr;
     qmat q, k, v, o, gate, rel;      // [QD|KVD|KVD|D|QD|NH*NREL] x D (o: D x QD)
     const u16* sink_proj = nullptr;  // bf16 [NH][D]
     const u16* k_conv_proj = nullptr;  // bf16 [NKV*NCONV][D], global layers
@@ -217,6 +220,7 @@ struct layer_weights {
 };
 
 struct weights {
+    const majorana1_store* m1 = nullptr;
     const u16* embed = nullptr;        // bf16 [VOCAB_PAD][D]
     const float* embed_norm = nullptr;
     const float* final_query = nullptr;
@@ -347,7 +351,6 @@ void lm_head(const weights& w, const float* x, float* logits);
 
 /// \brief raw (no softcap) lm_head logits of T final-normed rows x[T][D]: logits[T][VOCAB]
 void lm_head_raw(const weights& w, const float* x, int T, float* logits);
-
 /// \brief decode one row of lm_head[id][D] to float32 (used by DFlash2 pruned vocab head)
 void decode_lm_head_row(const weights& w, int id, float* dst);
 
@@ -401,6 +404,8 @@ public:
 
     /// \brief map model.q4nx and locate every tensor; throws on a missing or misshapen one
     void load(const std::string& q4nx_path);
+    /// \brief map a Majorana-1 (inkling_packed_v1) directory on the fly (~5.6 GB packed weights)
+    void load_majorana1(const std::string& dir_path);
     /// \brief allocate the caches for up to max_len tokens (global KV grows linearly with it); keeps the
     ///        sequence when it still fits
     void set_max_length(int max_len);
@@ -455,8 +460,9 @@ public:
     /// \param image_rows bf16 [image_count][D]: the rows that stand in for the tokens equal to image_id, in order, as
     ///        they are (no RMSNorm); null: those tokens are embedded like any other. Throws if the counts differ.
     void run(const int* ids, int n, float* logits, const u16* image_rows = nullptr, int image_count = 0, int image_id = -1);
-    /// \brief batched host speculative verification: runs T tokens in one pass, writes softcapped
-    ///        logits[T][VOCAB] and per-token conv snapshots conv_snaps[T + 1][conv_floats()]
+    /// \brief batched speculative verification of T tokens (1 <= T <= 8): computes softcapped logits[T][VOCAB] for
+    ///        every token in one batched pass AND records conv state snapshots [(T + 1) * conv_floats()] so caller
+    ///        can roll back to any accepted prefix k via load_conv(conv_snaps + (k + 1) * conv_floats()).
     void run_verify(const int* ids, int T, float* logits_all, float* conv_snaps);
     /// \brief the most tokens run() hands one step: CHUNK, or INKLING2_CHUNK
     static int chunk();
@@ -473,6 +479,7 @@ private:
     void step(const int* ids, int T, float* logits, const u16* image_rows = nullptr, int image_id = -1,
               float* logits_all = nullptr, float* conv_snaps = nullptr);
     std::unique_ptr<q4nx_file> file_;
+    std::unique_ptr<majorana1_store> m1_;
     std::unique_ptr<weights> w_;
     std::unique_ptr<state> s_;
 };

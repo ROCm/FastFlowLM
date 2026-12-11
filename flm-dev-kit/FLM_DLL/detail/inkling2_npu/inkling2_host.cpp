@@ -34,10 +34,33 @@
 
 #include "inkling2_pool.hpp"
 #include "inkling2_q4nx_file.hpp"
+#include "majorana1_packed.hpp"
 #include "nlohmann/json.hpp"
 #include "tensor_utils/mapped_file.hpp"
 
 namespace inkling2_host {
+
+struct majorana1_store {
+    majorana1::codebooks cb;
+    majorana1::packed_expert_layer experts[NL];
+    majorana1::st_file attn_file;
+    majorana1::st_file spine_file;
+    majorana1::st_file extras_file;
+    majorana1::packed_matrix attn_q[NL], attn_k[NL], attn_v[NL], attn_o[NL], attn_gate[NL], attn_rel[NL];
+    majorana1::packed_embed embed;
+    majorana1::packed_unembed unembed;
+    std::deque<std::vector<float>> f32_bufs;
+    std::deque<std::vector<u16>> bf16_bufs;
+
+    float* alloc_f32(size_t n) {
+        f32_bufs.emplace_back(n, 0.0f);
+        return f32_bufs.back().data();
+    }
+    u16* alloc_bf16(size_t n) {
+        bf16_bufs.emplace_back(n, 0);
+        return bf16_bufs.back().data();
+    }
+};
 
 std::function<void(int, const char*, const float*, int)> decode_trace;
 
@@ -598,12 +621,12 @@ void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
 struct model::state {
     int max_len = 0;
     int pos = 0;
-    kv_fmt kv_format = kv_fmt::bf16;
-    bool paged_global = false;
-    // K and V per slot, bf16 [rows][KVD]: SWA slots a ring of SWA_RING; global slots when !paged_global
+    // K and V per slot, bf16 [rows][KVD]: global slots max_len rows (unless paged_global), SWA slots a ring of SWA_RING
     std::vector<std::vector<u16>> k, v;
-    // Lazy paged head-major global KV slots (8 slots), used when paged_global == true
-    paged_global_slot gkv[model::NGLOBAL];
+    // Compact paged head-major KV cache for the 8 global slots (grows lazily in 4096-token pages)
+    bool paged_global = false;
+    kv_fmt kv_format = kv_fmt::bf16;
+    paged_global_slot gkv[NGLOBAL];
     // the last NCONV - 1 convolution inputs per slot, [NSLOT][NCONV - 1][CONV_CH], oldest first
     std::vector<float> conv;
 
@@ -613,7 +636,8 @@ struct model::state {
             if (is_global(slot_layer(s))) idx++;
         return idx;
     }
-    int rows(int slot) const { return is_global(slot_layer(slot)) ? (paged_global ? 0 : max_len) : SWA_RING; }
+
+    int rows(int slot) const { return is_global(slot_layer(slot)) ? max_len : SWA_RING; }
     size_t row(int slot, int p) const { return (size_t)(is_global(slot_layer(slot)) ? p : p % SWA_RING) * KVD; }
     float* conv_state(int slot) { return conv.data() + (size_t)slot * (NCONV - 1) * CONV_CH; }
     mm_offload* offload = nullptr;   // the prompt matmuls elsewhere (not owned)
@@ -793,7 +817,6 @@ act control(const float* cur, const float* msg, const loop_ctrl& c, int T) {
     return out;
 }
 
-// Optional per-token conv snapshot recorder for batched host speculative verification
 thread_local float* tl_conv_snap_base = nullptr;
 thread_local size_t tl_conv_snap_stride = 0;
 thread_local const float* tl_conv_origin = nullptr;
@@ -1043,6 +1066,158 @@ void moe(float* out, const float* x, int T, const layer_weights& L, int il, mm_o
         prof_lap(tp, P_EXPERT);
         return;
     }
+    if (L.m1) {
+        const auto& expL = L.m1->experts[il];
+        auto mat_cost_key = [](const majorana1::packed_matrix& pm) -> int {
+            // Descending cost (LPT): v4 high-tbits first, then low-tbits, then v1
+            return (pm.kind == majorana1::mat_kind::trellis_v4 ? 100 : 0) + pm.tbits;
+        };
+        if (T == 1) {
+            // Balanced single-region execution with LPT ordering (slowest matrices first) + dynamic(1)
+            // eliminates 8-expert -> 6-core wave imbalance and minimizes tail wait.
+            // gate/up: 16 matrices x 3 chunks (24 row-blocks each) = 48 dynamic tasks
+            // down:     8 matrices x 4 chunks (36 row-blocks each) = 32 dynamic tasks
+            alignas(64) float xg_rot[TOPK][D];
+            alignas(64) float xu_rot[TOPK][D];
+            alignas(64) float xd_rot[TOPK][FF];
+            alignas(64) float g_out[TOPK][FF];
+            alignas(64) float u_out[TOPK][FF];
+            alignas(64) float d_out[TOPK][D];
+            constexpr int GU_CHUNKS = 3;   // 72 / 3 = 24 row-blocks per chunk
+            constexpr int GU_STEP = (FF / 16) / GU_CHUNKS;
+            constexpr int DN_CHUNKS = 4;   // 144 / 4 = 36 row-blocks per chunk
+            constexpr int DN_STEP = (D / 16) / DN_CHUNKS;
+
+            std::array<int, TOPK * 2> gu_ord;
+            for (int i = 0; i < TOPK * 2; i++) gu_ord[i] = i;
+            std::sort(gu_ord.begin(), gu_ord.end(), [&](int a, int b) {
+                const auto& ma = (a & 1) ? expL.up[sel[a >> 1]] : expL.gate[sel[a >> 1]];
+                const auto& mb = (b & 1) ? expL.up[sel[b >> 1]] : expL.gate[sel[b >> 1]];
+                return mat_cost_key(ma) > mat_cost_key(mb);
+            });
+            std::array<int, TOPK> dn_ord;
+            for (int i = 0; i < TOPK; i++) dn_ord[i] = i;
+            std::sort(dn_ord.begin(), dn_ord.end(), [&](int a, int b) {
+                return mat_cost_key(expL.down[sel[a]]) > mat_cost_key(expL.down[sel[b]]);
+            });
+
+            #pragma omp parallel
+            {
+                // Phase 1: prepare x_rot for all 16 gate/up matrices
+                #pragma omp for schedule(static)
+                for (int t = 0; t < TOPK * 2; t++) {
+                    const int k = t >> 1;
+                    const int e = sel[k];
+                    if ((t & 1) == 0) majorana1::matvec_prepare_x(expL.gate[e], x, xg_rot[k]);
+                    else majorana1::matvec_prepare_x(expL.up[e], x, xu_rot[k]);
+                }
+
+                // Phase 2: 48 balanced gate/up row-block chunks (LPT ordered)
+                #pragma omp for schedule(dynamic, 1)
+                for (int task = 0; task < TOPK * 2 * GU_CHUNKS; task++) {
+                    const int mat = gu_ord[task / GU_CHUNKS];
+                    const int ch = task % GU_CHUNKS;
+                    const int k = mat >> 1;
+                    const int e = sel[k];
+                    const int rb0 = ch * GU_STEP;
+                    const int rb1 = rb0 + GU_STEP;
+                    if ((mat & 1) == 0) majorana1::matvec_rows_range(expL.gate[e], rb0, rb1, xg_rot[k], g_out[k]);
+                    else majorana1::matvec_rows_range(expL.up[e], rb0, rb1, xu_rot[k], u_out[k]);
+                }
+
+                // Phase 3: finish gate/up rot_out, compute situ16, prepare down x_rot
+                #pragma omp for schedule(static)
+                for (int k = 0; k < TOPK; k++) {
+                    const int e = sel[k];
+                    majorana1::matvec_finish_y(expL.gate[e], g_out[k]);
+                    majorana1::matvec_finish_y(expL.up[e], u_out[k]);
+                    for (int i = 0; i < FF; i += 16) {
+                        _mm512_store_ps(g_out[k] + i, situ16(_mm512_load_ps(g_out[k] + i), _mm512_load_ps(u_out[k] + i)));
+                    }
+                    majorana1::matvec_prepare_x(expL.down[e], g_out[k], xd_rot[k]);
+                }
+
+                // Phase 4: 32 balanced down row-block chunks (LPT ordered)
+                #pragma omp for schedule(dynamic, 1)
+                for (int task = 0; task < TOPK * DN_CHUNKS; task++) {
+                    const int k = dn_ord[task / DN_CHUNKS];
+                    const int ch = task % DN_CHUNKS;
+                    const int e = sel[k];
+                    const int rb0 = ch * DN_STEP;
+                    const int rb1 = rb0 + DN_STEP;
+                    majorana1::matvec_rows_range(expL.down[e], rb0, rb1, xd_rot[k], d_out[k]);
+                }
+
+                // Phase 5: finish down rot_out
+                #pragma omp for schedule(static)
+                for (int k = 0; k < TOPK; k++) {
+                    majorana1::matvec_finish_y(expL.down[sel[k]], d_out[k]);
+                }
+
+                // Phase 6: weighted reduction into out[D]
+                #pragma omp for schedule(static)
+                for (int c = 0; c < D; c += 16) {
+                    __m512 acc = _mm512_mul_ps(_mm512_set1_ps(wsel[0]), _mm512_load_ps(d_out[0] + c));
+                    for (int k = 1; k < TOPK; k++) {
+                        acc = _mm512_fmadd_ps(_mm512_set1_ps(wsel[k]), _mm512_load_ps(d_out[k] + c), acc);
+                    }
+                    _mm512_storeu_ps(out + c, acc);
+                }
+            }
+        } else {
+            const int M = T * TOPK;
+            static thread_local std::vector<float> Z_buf;
+            if (Z_buf.size() < (size_t)M * D) Z_buf.resize((size_t)M * D);
+            float* Z = Z_buf.data();
+
+            // Collect active experts sorted by descending token count (LPT scheduling),
+            // breaking ties by codebook cost for better cache locality, in ONE barrier-free OMP loop.
+            std::vector<int> active;
+            active.reserve(NE);
+            for (int e = 0; e < NE; e++)
+                if (count[e]) active.push_back(e);
+            std::sort(active.begin(), active.end(), [&](int a, int b) {
+                if (count[a] != count[b]) return count[a] > count[b];
+                return mat_cost_key(expL.down[a]) > mat_cost_key(expL.down[b]);
+            });
+
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (int ai = 0; ai < (int)active.size(); ai++) {
+                const int e = active[ai];
+                const int cnt = count[e];
+                const int s0 = start[e];
+                thread_local std::vector<float> xe, ge, ue;
+                if (xe.size() < (size_t)cnt * D) xe.resize((size_t)cnt * D);
+                if (ge.size() < (size_t)cnt * FF) ge.resize((size_t)cnt * FF);
+                if (ue.size() < (size_t)cnt * FF) ue.resize((size_t)cnt * FF);
+                for (int r = 0; r < cnt; r++) {
+                    std::memcpy(xe.data() + (size_t)r * D, x + (size_t)token_of[s0 + r] * D, D * sizeof(float));
+                }
+                majorana1::matvec_batch(expL.gate[e], xe.data(), cnt, ge.data(), false);
+                majorana1::matvec_batch(expL.up[e], xe.data(), cnt, ue.data(), false);
+                for (int r = 0; r < cnt; r++) {
+                    float* gp = ge.data() + (size_t)r * FF;
+                    const float* up = ue.data() + (size_t)r * FF;
+                    for (int i = 0; i < FF; i += 16) {
+                        _mm512_storeu_ps(gp + i, situ16(_mm512_loadu_ps(gp + i), _mm512_loadu_ps(up + i)));
+                    }
+                }
+                majorana1::matvec_batch(expL.down[e], ge.data(), cnt, Z + (size_t)s0 * D, false);
+            }
+            #pragma omp parallel for schedule(static) if (T >= 4)
+            for (int t = 0; t < T; t++) {
+                float* o = out + (size_t)t * D;
+                std::fill(o, o + D, 0.0f);
+                for (int k = 0; k < TOPK; k++) {
+                    const float wk = wsel[(size_t)t * TOPK + k];
+                    const float* z = Z + (size_t)slot_of[(size_t)t * TOPK + k] * D;
+                    for (int c = 0; c < D; c++) o[c] += wk * z[c];
+                }
+            }
+        }
+        prof_lap(tp, P_EXPERT);
+        return;
+    }
     {
         const int M = T * TOPK;
         // reused across calls: a fresh 75 MB vector page-faults on every layer (A's pad columns stay 0)
@@ -1269,12 +1444,21 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
             signal(O_IN);
             npu_in = s.offload && s.offload->attn_in(il, xq, xk, xv, n, Q.data(), K.data(), V.data(), R.data(), Gt.data(), pv);
         }
-        if (!npu_in)
-            qmm({{L.q, xq, D, n, Q.data(), QD},
-                 {L.k, xk, D, n, K.data(), KVD},
-                 {L.v, xv, D, n, V.data(), KVD},
-                 {L.rel, xq, D, n, R.data(), NH * NREL},
-                 {L.gate, xq, D, n, Gt.data(), QD}});
+        if (!npu_in) {
+            if (L.m1) {
+                majorana1::matvec_batch(L.m1->attn_q[il], xq, n, Q.data(), true);
+                majorana1::matvec_batch(L.m1->attn_k[il], xk, n, K.data(), true);
+                majorana1::matvec_batch(L.m1->attn_v[il], xv, n, V.data(), true);
+                majorana1::matvec_batch(L.m1->attn_rel[il], xq, n, R.data(), true);
+                majorana1::matvec_batch(L.m1->attn_gate[il], xq, n, Gt.data(), true);
+            } else {
+                qmm({{L.q, xq, D, n, Q.data(), QD},
+                     {L.k, xk, D, n, K.data(), KVD},
+                     {L.v, xv, D, n, V.data(), KVD},
+                     {L.rel, xq, D, n, R.data(), NH * NREL},
+                     {L.gate, xq, D, n, Gt.data(), QD}});
+            }
+        }
         lap(P_PROJ);
         dense_mm(sinks.data(), L.sink_proj, NH, D, xq, n);
         std::vector<float> dk, dv;
@@ -1389,7 +1573,10 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
         {
             npu_out = s.offload && s.offload->attn_out(il, O.data(), n, yr, &yv);
         }
-        if (!npu_out) qmm({{L.o, O.data(), QD, n, yr, D}});
+        if (!npu_out) {
+            if (L.m1) majorana1::matvec_batch(L.m1->attn_o[il], O.data(), n, yr, true);
+            else qmm({{L.o, O.data(), QD, n, yr, D}});
+        }
         lap(P_OPROJ);
         if (tr && !npu_out) decode_trace(slot, "y", yr, D);
         wait(O_ACONV);
@@ -1613,6 +1800,12 @@ void expert_rows(const layer_weights& L, int n, const int* expert, const int* co
 }
 
 void lm_head(const weights& w, const float* x, float* logits) {
+    if (w.m1) {
+        w.m1->unembed.matvec_raw(x, logits);
+        #pragma omp parallel for schedule(static)
+        for (int i = 0; i < VOCAB; i++) logits[i] = SOFTCAP * std::tanh(logits[i] / SOFTCAP);
+        return;
+    }
     std::vector<float> full(VOCAB_PAD);
     qmm({{w.lm_head, x, D, 1, full.data(), VOCAB_PAD}});
     #pragma omp parallel for schedule(static)
@@ -1620,12 +1813,20 @@ void lm_head(const weights& w, const float* x, float* logits) {
 }
 
 void lm_head_raw(const weights& w, const float* x, int T, float* logits) {
+    if (w.m1) {
+        w.m1->unembed.matvec_raw_batch(x, T, logits);
+        return;
+    }
     std::vector<float> full((size_t)T * VOCAB_PAD);
     qmm({{w.lm_head, x, D, T, full.data(), VOCAB_PAD}});
     for (int t = 0; t < T; t++) std::memcpy(logits + (size_t)t * VOCAB, full.data() + (size_t)t * VOCAB_PAD, VOCAB * sizeof(float));
 }
 
 void decode_lm_head_row(const weights& w, int id, float* dst) {
+    if (w.m1) {
+        w.m1->unembed.decode_row(id, dst);
+        return;
+    }
     const auto& q = w.lm_head;
     const int r = id % 32;
     for (int cb = 0; cb < q.col_blocks(); cb++) {
@@ -1640,7 +1841,11 @@ void decode_lm_head_row(const weights& w, int id, float* dst) {
 
 void embed_token(const weights& w, int id, float* out) {
     float e[D];
-    bf16_to_f32(e, w.embed + (size_t)id * D, D);
+    if (w.m1) {
+        w.m1->embed.decode_row(id, e);
+    } else {
+        bf16_to_f32(e, w.embed + (size_t)id * D, D);
+    }
     rms_norm(out, e, w.embed_norm, D);
 }
 
@@ -1714,6 +1919,201 @@ void model::load(const std::string& path) {
     }
 }
 
+void model::load_majorana1(const std::string& dir) {
+    s_->paged_global = true;
+    if (const char* e = std::getenv("INKLING2_KV_FMT")) {
+        if (!std::strcmp(e, "int8")) s_->kv_format = kv_fmt::int8;
+        else if (!std::strcmp(e, "q84") || !std::strcmp(e, "q8k_q4v")) s_->kv_format = kv_fmt::q8k_q4v;
+        else s_->kv_format = kv_fmt::bf16;
+    } else {
+        s_->kv_format = kv_fmt::int8;  // default compact VNNI INT8 for Majorana-1
+    }
+    for (int j = 0; j < NGLOBAL; j++) s_->gkv[j].reset(s_->kv_format);
+
+    m1_ = std::make_unique<majorana1_store>();
+    majorana1_store& m1 = *m1_;
+    weights& w = *w_;
+    w = weights{};
+    w.m1 = &m1;
+
+    m1.cb.load(dir + "/packed/experts/codebook.safetensors");
+    for (int L = 0; L < NL; L++) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "/packed/experts/L%02d.safetensors", L);
+        m1.experts[L].load(dir + buf, m1.cb);
+    }
+    m1.attn_file.open(dir + "/packed/ne/attn.safetensors");
+    m1.spine_file.open(dir + "/packed/ne/spine.safetensors");
+    m1.extras_file.open(dir + "/extras.safetensors");
+    m1.embed.load(dir + "/packed/ne/embed.safetensors", m1.cb);
+    m1.unembed.load(dir + "/packed/head/unembed.safetensors", m1.cb);
+
+    // Map attention packed matrices by HF key
+    std::map<std::string, majorana1::packed_matrix> attn_map;
+    for (const auto& sp : nlohmann::json::parse(m1.attn_file.meta("entries"))) {
+        attn_map[sp["key"].get<std::string>()] = majorana1::make_ne_trellis_matrix(m1.attn_file, sp, m1.cb, true);
+    }
+    std::map<std::string, majorana1::packed_matrix> spine_tr_map;
+    for (const auto& sp : nlohmann::json::parse(m1.spine_file.meta("trellis"))) {
+        spine_tr_map[sp["key"].get<std::string>()] = majorana1::make_ne_trellis_matrix(m1.spine_file, sp, m1.cb, false);
+    }
+    std::map<std::string, majorana1::packed_matrix> spine_mx_map;
+    for (const auto& sp : nlohmann::json::parse(m1.spine_file.meta("mxfp8"))) {
+        spine_mx_map[sp["key"].get<std::string>()] = majorana1::make_mxfp8_matrix(m1.spine_file, sp["pfx"].get<std::string>());
+    }
+
+    auto ex_f32 = [&](const std::string& key) -> const float* {
+        const auto& t = m1.extras_file.find(key);
+        if (t.dtype == "F32") return reinterpret_cast<const float*>(t.data);
+        if (t.dtype == "BF16") {
+            const size_t n = t.bytes / 2;
+            float* dst = m1.alloc_f32(n);
+            const u16* src = reinterpret_cast<const u16*>(t.data);
+            for (size_t i = 0; i < n; i++) dst[i] = bf2f(src[i]);
+            return dst;
+        }
+        throw std::runtime_error("majorana1: unsupported dtype " + t.dtype + " for " + key);
+    };
+    auto ex_bf16 = [&](const std::string& key) -> const u16* {
+        const auto& t = m1.extras_file.find(key);
+        if (t.dtype != "BF16") throw std::runtime_error("majorana1: expected BF16 for " + key);
+        return reinterpret_cast<const u16*>(t.data);
+    };
+    auto decode_spine_bf16 = [&](const std::string& key) -> const u16* {
+        const auto& M = spine_tr_map.at(key);
+        std::vector<float> tmp((size_t)M.m * M.n);
+        majorana1::decode_full_f32(M, tmp.data());
+        u16* dst = m1.alloc_bf16(tmp.size());
+        for (size_t i = 0; i < tmp.size(); i++) dst[i] = f2bf(tmp[i]);
+        return dst;
+    };
+    auto decode_spine_f32 = [&](const std::string& key) -> const float* {
+        const auto& M = spine_mx_map.at(key);
+        float* dst = m1.alloc_f32((size_t)M.m * M.n);
+        majorana1::decode_full_f32(M, dst);
+        return dst;
+    };
+
+    w.embed_norm = ex_f32("model.llm.embed_norm.weight");
+    w.final_query = ex_f32("model.llm.attn_res.output_query");
+    w.norm = ex_f32("model.llm.norm.weight");
+
+    const float* cp_q = ex_f32("model.llm.middle_cycle_cross_pass_queries");
+    const float* cp_kv = ex_f32("model.llm.middle_cycle_cross_pass_kv_queries");
+
+    for (int il = 0; il < NL; il++) {
+        layer_weights& L = w.layer[il];
+        L.m1 = &m1;
+        const std::string p = "model.llm.layers." + std::to_string(il) + ".";
+        const std::string a = p + "attn.";
+
+        m1.attn_q[il] = attn_map.at(a + "wq_du.weight");
+        m1.attn_k[il] = attn_map.at(a + "wk_dv.weight");
+        m1.attn_v[il] = attn_map.at(a + "wv_dv.weight");
+        m1.attn_o[il] = attn_map.at(a + "wo_ud.weight");
+        m1.attn_gate[il] = attn_map.at(a + "gate_attn.weight");
+        m1.attn_rel[il] = attn_map.at(a + "wr_du.weight");
+
+        L.sink_proj = ex_bf16(a + "attn_sink_proj.weight");
+        L.q_clip = ex_f32(a + "q_l2_clip.scale");
+        L.rel_clip = ex_f32(a + "rel_l2_clip.scale");
+
+        // rel_logits_proj.proj is BF16 [NREL=16, REL_EXT=1024] -> transpose to F32 [REL_EXT, NREL]
+        {
+            const u16* src = ex_bf16(a + "rel_logits_proj.proj");
+            float* dst = m1.alloc_f32((size_t)REL_EXT * NREL);
+            for (int d = 0; d < REL_EXT; d++)
+                for (int k = 0; k < NREL; k++)
+                    dst[d * NREL + k] = bf2f(src[k * REL_EXT + d]);
+            L.rel_bias = dst;
+        }
+
+        L.attn_conv = ex_f32(p + "attn_sconv.weight");
+        L.ffn_conv = ex_f32(p + "mlp_sconv.weight");
+
+        if (is_global(il)) {
+            // static_w is BF16 [4, KVD] in lag order 0..3 -> flip(0).T to F32 [KVD, 4] (tap 3 = lag 0)
+            auto load_static_conv = [&](const std::string& key) -> const float* {
+                const u16* src = ex_bf16(key);
+                float* dst = m1.alloc_f32((size_t)KVD * NCONV);
+                for (int c = 0; c < KVD; c++)
+                    for (int k = 0; k < NCONV; k++)
+                        dst[c * NCONV + k] = bf2f(src[(NCONV - 1 - k) * KVD + c]);
+                return dst;
+            };
+            L.k_conv = load_static_conv(a + "k_sconv.static_w");
+            L.v_conv = load_static_conv(a + "v_sconv.static_w");
+            L.k_conv_proj = decode_spine_bf16(a + "k_sconv.weight_proj");
+            L.v_conv_proj = decode_spine_bf16(a + "v_sconv.weight_proj");
+            L.qkv_norm[0] = ex_f32(p + "q_input_norm.weight");
+            L.qkv_norm[1] = ex_f32(p + "k_input_norm.weight");
+            L.qkv_norm[2] = ex_f32(p + "v_input_norm.weight");
+            if (il > 0) L.attn_query = ex_f32("model.llm.attn_res.attn_queries." + std::to_string(il - 1));
+        } else {
+            L.k_conv = ex_f32(a + "k_sconv.weight");
+            L.v_conv = ex_f32(a + "v_sconv.weight");
+            L.attn_norm = ex_f32(p + "attn_norm.weight");
+            if (il > 0) L.attn_query = ex_f32("model.llm.attn_res.attn_queries." + std::to_string(il - 1));
+        }
+
+        L.ffn_query = ex_f32("model.llm.attn_res.mlp_queries." + std::to_string(il));
+        L.ffn_norm = ex_f32(p + "mlp_norm.weight");
+        L.router = ex_f32(p + "mlp.gate.weight");
+        L.expert_bias = ex_f32(p + "mlp.gate.bias");
+
+        if (il >= CORE0 && il < CORE1) {
+            const int i = il - CORE0;
+            float* mq = m1.alloc_f32((size_t)4 * D);
+            std::memcpy(mq + 0 * D, cp_q + (size_t)(2 * i) * D, D * sizeof(float));
+            std::memcpy(mq + 1 * D, cp_kv + (size_t)(2 * i) * D, D * sizeof(float));
+            std::memcpy(mq + 2 * D, cp_kv + (size_t)(2 * i + 1) * D, D * sizeof(float));
+            std::memcpy(mq + 3 * D, cp_q + (size_t)(2 * i + 1) * D, D * sizeof(float));
+            L.msg_query = mq;
+
+            const char* cnames[4] = {"attn", "k", "v", "mlp"};
+            for (int c = 0; c < 4; c++) {
+                const std::string g = p + "controllers." + cnames[c] + ".";
+                L.ctrl[c].down = decode_spine_f32(g + "down_weight");
+                L.ctrl[c].forget = decode_spine_f32(g + "forget_weight");
+                L.ctrl[c].gain = decode_spine_f32(g + "gain_weight");
+                ctrl_weights(L.ctrl[c]);
+            }
+        }
+    }
+}
+
+void model::set_max_length(int max_len) {
+    state& s = *s_;
+    const bool keep = !s.k.empty() && s.pos <= max_len;
+    s.max_len = max_len;
+    if (s.k.empty()) {
+        s.k.assign(NSLOT, {});
+        s.v.assign(NSLOT, {});
+        s.conv.assign((size_t)NSLOT * (NCONV - 1) * CONV_CH, 0.0f);
+    }
+    // SWA rings keep their size; global slots either grow lazily in pages (paged_global) or resize flat bf16
+    for (int slot = 0; slot < NSLOT; slot++) {
+        if (s.paged_global && is_global(slot_layer(slot))) {
+            s.k[slot].clear();
+            s.k[slot].shrink_to_fit();
+            s.v[slot].clear();
+            s.v[slot].shrink_to_fit();
+            continue;
+        }
+        s.k[slot].resize((size_t)s.rows(slot) * KVD, 0);
+        s.v[slot].resize((size_t)s.rows(slot) * KVD, 0);
+        s.k[slot].shrink_to_fit();
+        s.v[slot].shrink_to_fit();
+    }
+    if (s.paged_global) {
+        for (int j = 0; j < NGLOBAL; j++) {
+            if (keep) s.gkv[j].shrink_to(max_len);
+            else s.gkv[j].reset(s.kv_format);
+        }
+    }
+    if (!keep) reset();
+}
+
 void model::set_kv_fmt(kv_fmt fmt, bool paged) {
     state& s = *s_;
     s.kv_format = fmt;
@@ -1737,30 +2137,6 @@ size_t model::global_kv_bytes() const {
         }
     }
     return tot;
-}
-
-void model::set_max_length(int max_len) {
-    state& s = *s_;
-    const bool keep = !s.k.empty() && s.pos <= max_len;
-    s.max_len = max_len;
-    if (s.k.empty()) {
-        s.k.assign(NSLOT, {});
-        s.v.assign(NSLOT, {});
-        s.conv.assign((size_t)NSLOT * (NCONV - 1) * CONV_CH, 0.0f);
-    }
-    // SWA rings keep their size; global slots grow/shrink (or stay lazy-paged when paged_global == true)
-    for (int slot = 0; slot < NSLOT; slot++) {
-        s.k[slot].resize((size_t)s.rows(slot) * KVD, 0);
-        s.v[slot].resize((size_t)s.rows(slot) * KVD, 0);
-        s.k[slot].shrink_to_fit();
-        s.v[slot].shrink_to_fit();
-    }
-    if (s.paged_global) {
-        for (int j = 0; j < NGLOBAL; j++) {
-            if (!keep || s.gkv[j].fmt != s.kv_format) s.gkv[j].reset(s.kv_format);
-        }
-    }
-    if (!keep) reset();
 }
 
 void model::reset() {
@@ -1955,8 +2331,12 @@ void model::step(const int* ids, int T, float* logits, const u16* image_rows, in
     #pragma omp parallel for schedule(static)
     for (int t = 0; t < T; t++) {
         float e[D];
-        const u16* row = w.embed + (size_t)ids[t] * D;
-        for (int c = 0; c < D; c++) e[c] = bf2f(row[c]);
+        if (w.m1) {
+            w.m1->embed.decode_row(ids[t], e);
+        } else {
+            const u16* row = w.embed + (size_t)ids[t] * D;
+            for (int c = 0; c < D; c++) e[c] = bf2f(row[c]);
+        }
         rms_norm(cur->data() + (size_t)t * D, e, w.embed_norm, D);
     }
     for (size_t k = 0; k < image_at.size(); k++) {
