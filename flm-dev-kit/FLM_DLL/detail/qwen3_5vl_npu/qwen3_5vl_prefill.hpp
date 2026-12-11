@@ -264,6 +264,39 @@ struct qwen3_5vl_linear_block_prefill_context{
     // pass (ab_rows); the conv mm path then runs the projections and the delta net as one window
     const void* ab_for = nullptr;
     int ab_L = -1;
+    // z_ahead: the z projection of 512-row chunks before the last started from the same pass as their rows are normed
+    // (z_start), so the array has work queued while the host norms the last chunk; the window projects the rest.
+    // QWEN35_NO_Z_AHEAD=1 projects all rows in the window.
+    bool z_ahead = std::getenv("QWEN35_NO_Z_AHEAD") == nullptr;
+    std::vector<npu_app> z_chunk;
+    std::vector<qwen3_5vl_run> z_pending;
+    const void* z_for = nullptr;
+    int z_L = -1;
+
+    /// start the z projection of 512-row chunk c of the layer keyed ssm_weights (rows normed in xq); chunks in order
+    /// from 0, never the last. False (nothing started) where the window path will not take it.
+    bool z_start(int c, int L, buffer<u8>& proj_weights, buffer<bf16>& ssm_weights) {
+        const int R = (int)qwen3_5vl_acc16::ROUND_M, L_padded = (L + R - 1) / R * R;
+        if (!z_ahead || L_padded_old != L_padded || (c + 1) * R >= L || !merge_ok(L)) return false;
+        if (c == 0) { z_pending.clear(); z_for = ssm_weights.data(); z_L = L; }
+        if (z_for != ssm_weights.data() || z_L != L || (int)z_pending.size() != c) return false;
+        z_chunk_app(c);
+        z_pending.push_back(z_chunk[c].create_run(common_bufs->gate, common_bufs->xq, proj_weights));
+        z_pending.back().start();
+        return true;
+    }
+    /// the app projecting z of 512-row chunk c (made on first use; independent of L)
+    npu_app& z_chunk_app(int c) {
+        const uint32_t R = qwen3_5vl_acc16::ROUND_M;
+        while ((int)z_chunk.size() <= c) {
+            const size_t k = z_chunk.size();
+            z_chunk.push_back(gemm_mgr->create_app());
+            qwen3_5vl_acc16::gen_mm(z_chunk[k].seq(), R, desc->D, {{desc->Linear_DV, k * R * desc->Linear_DV}},
+                                    desc->get_linear_g_offset(), 1, qwen3_5vl_acc16::x_bytes(k * R, desc->D), false,
+                                    seq_gen->mm_share);
+        }
+        return z_chunk[c];
+    }
 
     /// the conv mm path with the head group overlap (forward's gm) for L, where alpha / beta ahead pay off
     bool merge_ok(int L) const {
@@ -439,6 +472,13 @@ struct qwen3_5vl_linear_block_prefill_context{
         const bool merged = ab_ahead && gm;
         ab_for = nullptr;
         std::vector<qwen3_5vl_launch::hop> hops_ab;
+        // z chunks [0, z_n) started ahead (z_start; queued before this layer's window)
+        const int z_n = merged && z_for == ssm_weights.data() && z_L == L ? (int)z_pending.size() : 0;
+        z_for = nullptr;
+        if (!z_n) {
+            for (auto& r : z_pending) flm::npu::wait_for_completion(r, "linear_z_chunk");
+            z_pending.clear();
+        }
 
         if (merged) {
             common_bufs->repeat_tail_rows(L, desc->conv_kernel_size - 1, desc->D);
@@ -448,7 +488,12 @@ struct qwen3_5vl_linear_block_prefill_context{
             PREFILL_PROF_TICK("linear:conv_hist");
             hops_ab.resize(1);
             hops_ab[0].to = nullptr;
-            hops_ab[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_g_proj.create_run(common_bufs->gate, xb, proj_weights); }));
+            if (z_n) {
+                const int R = (int)qwen3_5vl_acc16::ROUND_M;
+                for (int c = z_n; c < (L + R - 1) / R; c++)
+                    hops_ab[0].runs.push_back(z_chunk_app(c).create_run(common_bufs->gate, common_bufs->xq, proj_weights));
+            } else
+                hops_ab[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_g_proj.create_run(common_bufs->gate, xb, proj_weights); }));
             hops_ab[0].runs.push_back(common_bufs->mm_x([&](auto& xb) { return linear_conv_mm.create_run(conv_qkv, xb, proj_weights, *taps); }));
         } else if (use_conv_mm) {
             // x rows L .. L + 2 repeat the last 3, so the conv mm's raw output rows there are the next conv state; the
@@ -596,6 +641,7 @@ struct qwen3_5vl_linear_block_prefill_context{
                 }
                 PREFILL_PROF_TICK("linear:gn_overlap(groups)");
                 rl.wait();
+                z_pending.clear();
                 if (merged && G == 1) common_bufs->gate.sync_range_from_device_exact(0, gate_bytes);
                 PREFILL_PROF_TICK("linear:conv_mm+deltanet");
                 const uint32_t t = G - 1;
@@ -1328,7 +1374,8 @@ struct qwen3_5vl_prefill_context{
     }
 
     buffer<bf16> forward(int layer_idx, buffer<bf16>& residual, int L, buffer<u8>& all_proj_weights, buffer<bf16>& rms_weights, buffer<bf16>& rope_weights, buffer<bf16>& kv_cache, std::vector<int>& input_idx, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu, int L_begin = 0, const bf16* next_in_norm = nullptr, int out_from = 0,
-                         buffer<bf16>* next_alpha = nullptr, buffer<bf16>* next_beta = nullptr, buffer<bf16>* next_ssm = nullptr){
+                         buffer<bf16>* next_alpha = nullptr, buffer<bf16>* next_beta = nullptr, buffer<bf16>* next_ssm = nullptr,
+                         buffer<u8>* next_proj = nullptr){
         PREFILL_PROF_INIT();
         // a linear next layer: its alpha / beta in the MLP residual pass too (linear block ab_rows); QWEN35_NO_AB_AHEAD=1
         // leaves them to its block
@@ -1425,11 +1472,16 @@ struct qwen3_5vl_prefill_context{
             for (int c = c0; c < chunks; c++) {
                 const int r0 = c * R, r1 = std::min(L, r0 + R);
                 flm::npu::wait_for_completion(mlp->down_runs[c - c0], "mlp_down_proj");
+                if (c == chunks - 1) PREFILL_PROF_TICK("layer:mlp_residual");
                 common_bufs.x.sync_range_from_device_exact(r0 * row_bytes, (r1 - r0) * row_bytes);
                 if (next_in_norm) {
                     common_bufs.norm_pack_rows(residual.data(), next_in_norm, r0, r1, desc->D, common_bufs.x.data(), true, c == chunks - 1);
-                    if (next_ssm && c0 == 0)
+                    if (c == chunks - 1) PREFILL_PROF_TICK("layer:last_norm_idle");
+                    if (next_ssm && c0 == 0) {
+                        if (next_proj) linear_block->z_start(c, L, *next_proj, *next_ssm);
                         linear_block->ab_rows(common_bufs.xh.data(), r0, r1, L, *next_alpha, *next_beta, *next_ssm, c == chunks - 1);
+                    }
+                    if (c == chunks - 1) PREFILL_PROF_TICK("layer:last_ab_idle");
                     continue;
                 }
                 #pragma omp parallel for num_threads(qwen3_5vl_acc16::PACK_THREADS) schedule(static)

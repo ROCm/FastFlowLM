@@ -487,7 +487,8 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
                                  layer_idx == last_layer ? last_from : 0,
                                  layer_idx + 1 < desc.num_hidden_layers && !desc.is_attn_layer(layer_idx + 1) ? &alpha_proj_cpu[layer_idx + 1] : nullptr,
                                  layer_idx + 1 < desc.num_hidden_layers && !desc.is_attn_layer(layer_idx + 1) ? &beta_proj_cpu[layer_idx + 1] : nullptr,
-                                 layer_idx + 1 < desc.num_hidden_layers && !desc.is_attn_layer(layer_idx + 1) ? &rope_rms_weights[layer_idx + 1] : nullptr);
+                                 layer_idx + 1 < desc.num_hidden_layers && !desc.is_attn_layer(layer_idx + 1) ? &rope_rms_weights[layer_idx + 1] : nullptr,
+                                 layer_idx + 1 < desc.num_hidden_layers && !desc.is_attn_layer(layer_idx + 1) ? &proj_weights[layer_idx + 1] : nullptr);
         // the drafter's taps: hidden_states holds this layer's output
         spec_taps(layer_idx, hidden_states.data(), L_in, this->current_context_length);
 
