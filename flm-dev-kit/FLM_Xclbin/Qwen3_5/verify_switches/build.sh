@@ -56,7 +56,7 @@ rm -rf "$WORK" && mkdir -p "$WORK"
 KX="${VERIFY_GDN_KX:--DDELTA_CHUNKED -DQ4K_V2 -DQ4K_XT}" \
 build_one gdn   Qwen3_8/gate_delta_net_verify  deltanet_layer_aie.py "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 FLM_Q4K_XT=1"
 KX="${VERIFY_ATTN_KX:--DQ4K_V2 -DQ4K_XT}" \
-build_one attn  Qwen3_8/gated_attention_verify layer_aie.py          "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 ATTN_G=2 FLM_Q4K_XT=1"
+build_one attn  Qwen3_8/gated_attention_verify layer_aie.py          "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 ATTN_G=${VERIFY_ATTN_G:-2} ATTN_PACK=${VERIFY_ATTN_PACK:-1} FLM_Q4K_XT=1"
 build_one lm8   Qwen3_5/lm_head8               lm_head_aie.py        "MODEL_TYPE=QWEN3_5_4B_Q4K"
 build_one draft Qwen3_5/dflash2_layer          verify_aie.py         "" "--alloc-scheme=basic-sequential"
 

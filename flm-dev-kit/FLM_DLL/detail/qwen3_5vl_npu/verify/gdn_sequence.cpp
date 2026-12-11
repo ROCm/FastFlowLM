@@ -319,6 +319,14 @@ bool ab_v1() {
     return v;
 }
 
+/// QWEN35_VERIFY_GDN_ZLATE=1: the z rounds after the arena send. Issuing a
+/// weight round blocks once the channel queue is full, so z ahead of the arena
+/// wait holds the delta step until z is nearly streamed.
+bool z_late() {
+    static const bool v = [] { const char* e = std::getenv("QWEN35_VERIFY_GDN_ZLATE"); return e && e[0] == '1'; }();
+    return v;
+}
+
 } // namespace
 
 // ==========================================================================
@@ -347,12 +355,13 @@ void gen_gdn_seq(npu_sequence* seq, const gdn_layout& t, size_t x_in, size_t x_o
         _move_alpha_beta_weights(seq, t, (uint32_t)t.L);
     }
     _move_weights(seq, t.qkv_out, t.D, t.w_qkv);
-    _move_weights(seq, t.z_out,   t.D, t.w_z);
+    if (!z_late()) _move_weights(seq, t.z_out, t.D, t.w_z);
     if (!ab_v1()) seq->npu_dma_wait(conv_tile, MM2S, it_channel_0);
     // the arena is complete once the triplets and the a/b scatter drain
     seq->npu_dma_wait(arena_in_tile, S2MM, it_channel_0);
     seq->npu_dma_wait(conv_tile,     S2MM, it_channel_1);
     _send_arena_to_delta(seq, t);
+    if (z_late()) _move_weights(seq, t.z_out, t.D, t.w_z);
     _move_weights(seq, t.D, t.z_out, t.w_o);
     // the conv window: released only after all L windows were taken
     seq->npu_dma_wait(conv_tile, S2MM, it_channel_0);

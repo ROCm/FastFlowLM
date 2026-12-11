@@ -182,6 +182,8 @@ struct qwen35_spec {
         uint64_t prep_us = 0, pack_us = 0, lm_read_us = 0, c_read_us = 0, c_replay_us = 0, c_write_us = 0;
         uint64_t c_wait_us = 0;             ///< the verify waiting for the previous commit job
         uint64_t c_attn_us = 0, attn_misses = 0;   ///< the job making the next cycle's attention runs; cycles that made them inline
+        uint64_t lp_gdn_us = 0, lp_attn_us = 0, lp_sw_us = 0;   ///< QWEN35_VERIFY_LAYER_PROF=1 (DIAG): per kind, one runlist per run
+        double d_dyn = 0, d_attn = 0, d_mm = 0, d_elem = 0, d_lm = 0, d_sel = 0;   ///< draft phases, seconds (drafter::phases)
     } sc;
 
     qwen35_commit_worker cw;                ///< last member: it ends, finishing its job, before the rest

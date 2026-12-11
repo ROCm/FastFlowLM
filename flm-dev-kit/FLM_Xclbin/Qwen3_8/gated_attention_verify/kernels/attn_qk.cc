@@ -7,7 +7,7 @@
 
 inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& out, aie::mask<16>& mask, bool& is_first);
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
-void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bf16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first);
+void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pQb, bf16 *__restrict pK, bf16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, aie::mask<16>& mask_b, bool& is_first);
 
 
 
@@ -29,6 +29,14 @@ constexpr int l_cons_lock = 7;
 #define ATTN_G 1
 #endif
 static_assert(L_TOKENS % ATTN_G == 0, "ATTN_G must divide L_TOKENS");
+// Tokens per 8-row score mmul (iron/constants.py). 2: rows 0-3 are token a's
+// four real q heads, rows 4-7 token b's -- the padding rows do work instead.
+#ifndef ATTN_PACK
+#define ATTN_PACK 1
+#endif
+#define ATTN_NY (ATTN_G / ATTN_PACK)
+static_assert(ATTN_PACK == 1 || (ATTN_PACK == 2 && Q_HEADS_PER_CU == 4 && ATTN_G % 2 == 0),
+              "ATTN_PACK = 2 needs 4 q heads per kv head");
 #if ATTN_G == 1
 constexpr int S_TOKEN_STRIDE = Q_HEADS_PADDED_PER_CU * 16 + 16;
 #else
@@ -66,8 +74,8 @@ void attn_qk(
 
     // Peano's CDO loader does not zero .bss; keep ping/pong selectors in .data.
     AIE_PERSIST_ZERO static bool is_ksc_ping = false;
-    alignas(aie::vector_decl_align) static  bf16 m[16 * ATTN_G] = {};
-    alignas(aie::vector_decl_align) static float c_local[8 * ATTN_G] = {};
+    alignas(aie::vector_decl_align) static  bf16 m[16 * ATTN_NY] = {};
+    alignas(aie::vector_decl_align) static float c_local[8 * ATTN_NY] = {};
 #if defined(__chess__)
     static const aie::vector<bf16, 16> neg_inf = aie::broadcast<bf16, 16>(-0x1.FEp127f);
     static const aie::vector<int, 16> idx = aie::vector<int, 16>(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
@@ -92,8 +100,9 @@ void attn_qk(
     for (int g = 0; g < ATTN_G; g++) {
         _lock_acquire(q_cons_lock);
         qg[g] = q_bufs[token + g];
-        aie::store_v(m + 16 * g, neg_inf);
     }
+    for (int g = 0; g < ATTN_NY; g++)
+        aie::store_v(m + 16 * g, neg_inf);
     // **Every token of a pass gets the same number of chunks, so every token
     // has to consume the same number.** The host streams the context as one BD
     // whose iteration dimension carries the token repeat, so the arriving count
@@ -123,7 +132,7 @@ void attn_qk(
         bf16 *k = is_ksc_ping ? k_ping : k_pong;
         bf16 *s_base = is_ksc_ping ? s_ping : s_pong;
         bool is_first = (j == 0);
-        for (int g = 0; g < ATTN_G; g++) {
+        for (int g = 0; g < ATTN_NY; g++) {
             bf16 *s = s_base + g * S_TOKEN_STRIDE;
             float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
             // 0 for a chunk entirely past this token's keys: aie::le against idx
@@ -132,13 +141,24 @@ void attn_qk(
             // the same mask, and correct = *m - vmax = 0 rescales y by exp(0) = 1.
             // Chunk 0 is never fully masked; keys >= 1 always. Row g of the
             // group has one key more than row g - 1.
-            const int ig = i + g;
+            const int ig = i + g * ATTN_PACK;
             const int valid = (ig > 16) ? 16 : ((ig > 0) ? ig : 0);
             aie::mask<16> mask = aie::le(idx, valid);
-#if !defined(SKIP_ATTN)  // timing experiment: locks only
-            _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(qg[g], k, s, m + 16 * g, c_local + 8 * g, mask, is_first);
+#if ATTN_PACK == 2
+            // the packed second token has one key more
+            const int valid_b = (ig + 1 > 16) ? 16 : ((ig + 1 > 0) ? ig + 1 : 0);
+            aie::mask<16> mask_b = aie::le(idx, valid_b);
+            bf16 *q_b = qg[2 * g + 1];
+            bf16 *q_a = qg[2 * g];
 #else
-            (void)mask; (void)is_first;
+            aie::mask<16> mask_b = mask;
+            bf16 *q_b = qg[g];
+            bf16 *q_a = qg[g];
+#endif
+#if !defined(SKIP_ATTN)  // timing experiment: locks only
+            _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q_a, q_b, k, s, m + 16 * g, c_local + 8 * g, mask, mask_b, is_first);
+#else
+            (void)mask; (void)mask_b; (void)is_first; (void)q_a; (void)q_b;
 #endif
             aie::vector<float, 8> c_vec = aie::load_v<8>(c_local + 8 * g);
             aie::store_v(c, c_vec);
@@ -182,7 +202,7 @@ inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& ou
 }
 
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
-void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first) {
+void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pQb, bf16 *__restrict pK, bfloat16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, aie::mask<16>& mask_b, bool& is_first) {
 
     using MMUL = aie::mmul<r, s, t, bf16, bf16, accfloat>;
 
@@ -192,8 +212,18 @@ void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY,
     bf16 *__restrict pK2 = pK + 1 * MMUL::size_B;
     {
         bf16 *__restrict pQ1 = pQ;
+#if ATTN_PACK == 2
+        // q buffers are [dim block][4 real heads][8 dims] (attn.py holds only
+        // the real heads): the A tile is token a's 4 heads over token b's
+        bf16 *__restrict pQ2 = pQb;
+        aie::vector<bf16, MMUL::size_A> A0 = aie::concat(aie::load_v<MMUL::size_A / 2>(pQ1),
+                                                         aie::load_v<MMUL::size_A / 2>(pQ2));
+        pQ2 += MMUL::size_A / ATTN_PACK;
+#else
+        (void)pQb;
         aie::vector<bf16, MMUL::size_A> A0 = aie::load_v<MMUL::size_A>(pQ1);
-        pQ1 += MMUL::size_A;
+#endif
+        pQ1 += MMUL::size_A / ATTN_PACK;
         aie::vector<bf16, MMUL::size_B> B00 = aie::load_v<MMUL::size_B>(pK1);
         aie::vector<bf16, MMUL::size_B> B0 = aie::transpose(B00, 8, 8);
         pK1 += MMUL::size_B * 2;
@@ -212,8 +242,13 @@ void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY,
 
         for (unsigned i = 1; i < colQ; ++i)
         chess_prepare_for_pipelining chess_loop_range(7, ) {
+#if ATTN_PACK == 2
+            A0 = aie::concat(aie::load_v<MMUL::size_A / 2>(pQ1), aie::load_v<MMUL::size_A / 2>(pQ2));
+            pQ2 += MMUL::size_A / ATTN_PACK;
+#else
             A0 = aie::load_v<MMUL::size_A>(pQ1);
-            pQ1 += MMUL::size_A;
+#endif
+            pQ1 += MMUL::size_A / ATTN_PACK;
 
             B00 = aie::load_v<MMUL::size_B>(pK1);
             B0 = aie::transpose(B00, 8, 8);
@@ -241,12 +276,21 @@ void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY,
         out[6] = mout3.extract<16>(2);
         out[7] = mout3.extract<16>(3);
 
+#if ATTN_PACK == 2
+        for (int h = 0; h < 8; h++) {
+            aie::vector<bf16, 16> vec = update(m + h, c + h, out[h], h < 4 ? mask : mask_b, is_first);
+            aie::store_v(pY1, vec);
+            pY1 += 16;
+        }
+#else
+        (void)mask_b;
         for (int h = 0; h < Q_HEADS_PER_CU; h++) {
             aie::vector<bf16, 16> vec = update(m + h, c + h, out[h], mask, is_first);
             aie::store_v(pY1, vec);
             pY1 += 16;
         }
         pY1 += ATTN_GROUPS_PADDING * 16;
+#endif
     }
     
 }

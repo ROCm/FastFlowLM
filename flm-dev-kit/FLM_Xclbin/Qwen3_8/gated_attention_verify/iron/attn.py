@@ -19,7 +19,7 @@ from aie.dialects import memref
 from utils import connect_port, mlir_context, tile_with_location, lock_acquire, lock_release
 from utils import AIE_CT_IP, AIE_MT_IP, comment_print, ShimTile
 
-from constants import L_TOKENS, ATTN_G
+from constants import L_TOKENS, ATTN_G, ATTN_PACK, ATTN_NY
 
 # The context is streamed to the CUs in chunks of this many keys, and both
 # attention kernels count their inner loop down by it. It is not a free
@@ -71,7 +71,10 @@ class qk_tile(AIE_CT_IP):
         self.DH = model_config.DH
         self.lc = L_CHUNK
 
-        self.attn_q_ty = np.ndarray[(self.Q_HEADS_PER_CU_PADDED * self.DH,), self.dtype]
+        # ATTN_PACK = 2 packs two tokens' real heads into the 8 rows, so only the
+        # real heads are sent (RoPE.py) and held: q is [dim block][4][8 dims].
+        self.Q_HEADS_HELD = model_config.q_heads_per_group if ATTN_PACK == 2 else self.Q_HEADS_PER_CU_PADDED
+        self.attn_q_ty = np.ndarray[(self.Q_HEADS_HELD * self.DH,), self.dtype]
         self.attn_k_ty = np.ndarray[(self.lc, self.KV_HEADS_PER_CU * self.DH), self.dtype]
         comment_print(f"\tattn_q_ty shape: ({self.Q_HEADS_PER_CU_PADDED * self.DH},), attn_k_ty shape: ({self.lc}, {self.KV_HEADS_PER_CU * self.DH})")
         self.attn_s_ty = s_ty
@@ -86,13 +89,26 @@ class qk_tile(AIE_CT_IP):
         self.k_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_0_{self.ct_row}_{self.ct_col}")
         self.k_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_1_{self.ct_row}_{self.ct_col}")
 
-        q_bytes = self.Q_HEADS_PER_CU_PADDED * self.DH * 2
+        q_bytes = self.Q_HEADS_HELD * self.DH * 2
         assert q_bytes <= 16 * 1024, f"a q buffer is {q_bytes} B, past one 16 KiB bank"
         self.q_buffers = [
             ctx.buffer(tile = self.located_tile, dtype = self.attn_q_ty,
                        name = f"q_{t}_{self.ct_row}_{self.ct_col}")
             for t in range(L_TOKENS)
         ]
+        # RTP_L must stay at 57344, 8 KiB into bank 3. With 2 KiB q's the
+        # allocator would move it, so bank 3 starts with 8 KiB declared ahead of
+        # it: the kv core's spilled y (kv_tile, ATTN_NY = 4) or q_4..q_7.
+        if ATTN_PACK == 2 and ATTN_NY < 4:
+            assert q_bytes * (L_TOKENS - 4) == 8192
+            for t in range(4, L_TOKENS):
+                self.q_buffers[t].operation.attributes["mem_bank"] = aie.IntegerAttr.get(aie.IntegerType.get_signless(32), 3)
+        # With ATTN_NY = 4, bank 3 holds the spilled y and RTP_L; anything after
+        # RTP_L takes the room the core's .data/.bss need at the top, so every q
+        # is pinned below it: two after each k (banks 0, 1), four in bank 2.
+        if ATTN_PACK == 2 and ATTN_NY == 4:
+            for t in range(L_TOKENS):
+                self.q_buffers[t].operation.attributes["mem_bank"] = aie.IntegerAttr.get(aie.IntegerType.get_signless(32), min(t % 4, 2))
         comment_print(f"\tq buffered {L_TOKENS} deep ({q_bytes} B each, "
                       f"{L_TOKENS * q_bytes // 1024} KiB) so the RoPE tile can drain "
                       f"before the KV replay starts")
@@ -105,9 +121,9 @@ class qk_tile(AIE_CT_IP):
         # noise rather than a permutation.
         #
         #   buffer[j * 64 + i * 8 + k] = q[head i][dim j * 8 + k]
-        self.q_heads_len = self.Q_HEADS_PER_CU_PADDED * self.DH
-        self.q_in_order = [(self.Q_HEADS_PER_CU_PADDED, 8),
-                           (self.DH // 8, self.Q_HEADS_PER_CU_PADDED * 8),
+        self.q_heads_len = self.Q_HEADS_HELD * self.DH
+        self.q_in_order = [(self.Q_HEADS_HELD, 8),
+                           (self.DH // 8, self.Q_HEADS_HELD * 8),
                            (8, 1)]
         comment_print(f"\tq_in_order: {self.q_in_order}, len {self.q_heads_len}")
 
@@ -125,6 +141,8 @@ class qk_tile(AIE_CT_IP):
         # The pass's largest key count, one int. Written by the host before the
         # run; see decoding_layer::_write_attn_L.
         self.L_buffer = ctx.buffer(f"RTP_L_attn_qk_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True)
+        if ATTN_PACK == 2:
+            self.L_buffer.operation.attributes["mem_bank"] = aie.IntegerAttr.get(aie.IntegerType.get_signless(32), 3)
 
         self.__call__()
 
@@ -193,7 +211,7 @@ class kv_tile(AIE_CT_IP):
     """
     dtype = np.dtype[bfloat16]
 
-    def __init__(self, tile: tile_with_location, ctx: mlir_context, s_ty: Any, model_config: ModelConfig, stack_size: int = 1024, link_with: str = "attn_kv.o"):
+    def __init__(self, tile: tile_with_location, ctx: mlir_context, s_ty: Any, model_config: ModelConfig, stack_size: int = 1024, link_with: str = "attn_kv.o", qk_tile_loc: Any = None):
         super().__init__(tile, stack_size = stack_size, link_with = link_with)
         comment_print(f"Initializing attn_kv_tile at ({self.ct_row}, {self.ct_col})")
         self.NQ_PER_CU = model_config.q_heads_per_group          # 6, what is real
@@ -205,6 +223,11 @@ class kv_tile(AIE_CT_IP):
         self.attn_v_ty = np.ndarray[(self.lc, self.KV_HEADS_PER_CU * self.DH), self.dtype]
         # Padded: attn_kv.cc stores Q_HEADS_PER_GROUP_PADDED * DH into this.
         self.attn_o_ty = np.ndarray[(self.DH * self.NQ_PER_CU_PADDED, ), self.dtype]
+        # ATTN_PACK = 2: an o is one token's real heads only (scale_div_aie emits
+        # NQ_PER_CU blocks), 2 KiB each; the 4 KiB this frees is what lets
+        # ATTN_G / ATTN_PACK = 4 leave the core its data region.
+        if ATTN_PACK == 2:
+            self.attn_o_ty = np.ndarray[(self.DH * self.NQ_PER_CU, ), self.dtype]
         comment_print(f"\tattn_v_ty shape: ({self.lc}, {self.KV_HEADS_PER_CU * self.DH}), attn_o_ty shape: {(self.DH * self.NQ_PER_CU_PADDED, )} (padded; {self.NQ_PER_CU} heads leave)")
         self.attn_s_ty = s_ty
         self.L_ty = ctx.data_tys["L_ty"]
@@ -216,11 +239,12 @@ class kv_tile(AIE_CT_IP):
         if ATTN_G > 1:
             self.L_ty = np.ndarray[(16, ), np.dtype[np.int32]]
         self.s_ty = s_ty
-        # ATTN_G > 1: one fp32 y accumulator per token of the group, as tile
-        # buffers rather than kernel statics so the allocator places them by
-        # bank (a static 8 KiB y is already all the core's data region holds).
+        # ATTN_G > 1: one fp32 y accumulator per 8 score rows of the group (a
+        # token, or ATTN_PACK tokens), as tile buffers rather than kernel
+        # statics so the allocator places them by bank (a static 8 KiB y is
+        # already all the core's data region holds).
         self.attn_y_ty = np.ndarray[(self.NQ_PER_CU_PADDED * self.DH, ), np.dtype[np.float32]]
-        self.n_y = ATTN_G if ATTN_G > 1 else 0
+        self.n_y = ATTN_NY if ATTN_G > 1 else 0
         self.attn_kv = ctx.func("attn_kv", [self.attn_s_ty, self.attn_s_ty, self.attn_v_ty, self.attn_v_ty, self.attn_o_ty, self.attn_o_ty, self.L_ty]
                                 + [self.attn_y_ty] * self.n_y)
 
@@ -236,22 +260,38 @@ class kv_tile(AIE_CT_IP):
                 buf.operation.attributes["mem_bank"] = aie.IntegerAttr.get(aie.IntegerType.get_signless(32), b)
             return buf
 
-        if ATTN_G > 1:
+        if ATTN_PACK == 2:
+            # two 2 KiB o's make the 4 KiB ahead of RTP_L
+            assert self.DH * self.NQ_PER_CU * 2 == 2048, "RTP_L at 36864 needs 4 KiB of o ahead of it"
+            self.o_buffer_0 = bank(ctx.buffer(tile = self.located_tile, dtype = self.attn_o_ty, name = f"o_0_{self.ct_row}_{self.ct_col}"), 2)
+            self.o_buffer_1 = bank(ctx.buffer(tile = self.located_tile, dtype = self.attn_o_ty, name = f"o_1_{self.ct_row}_{self.ct_col}"), 2)
+        elif ATTN_G > 1:
             assert self.DH * self.NQ_PER_CU_PADDED * 2 == 4096, "RTP_L at 36864 needs a 4 KiB o0 ahead of it"
             self.o_buffer_0 = bank(ctx.buffer(tile = self.located_tile, dtype = self.attn_o_ty, name = f"o_0_{self.ct_row}_{self.ct_col}"), 2)
         self.L_buffer = bank(ctx.buffer(f"RTP_L_attn_kv_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True), 2)
         # Declared here, consumed by the qk tile to the north. The name carries
         # that tile's coordinates so the two agree on which buffer is which.
-        self.s_buffer_0 = ctx.buffer(f"s_shared_buffer_0_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
-        self.s_buffer_1 = ctx.buffer(f"s_shared_buffer_1_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
-        self.v_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_0_{self.ct_row}_{self.ct_col}")
-        self.v_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_1_{self.ct_row}_{self.ct_col}")
+        # ATTN_NY = 4: every buffer pinned, so bank 3 keeps its top free for the
+        # core's data (the linker places it past the highest buffer):
+        #   0: v_0 s_0 | 1: v_1 y_0 | 2: o_0 o_1 RTP_L y_1 | 3: y_2 s_1
+        def bank4(buf, b):
+            return bank(buf, b) if ATTN_NY == 4 else buf
+        self.s_buffer_0 = bank4(ctx.buffer(f"s_shared_buffer_0_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty), 0)
+        self.s_buffer_1 = bank4(ctx.buffer(f"s_shared_buffer_1_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty), 3)
+        self.v_buffer_0 = bank4(ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_0_{self.ct_row}_{self.ct_col}"), 0)
+        self.v_buffer_1 = bank4(ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_1_{self.ct_row}_{self.ct_col}"), 1)
 
         if ATTN_G == 1:
             self.o_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_o_ty, name = f"o_0_{self.ct_row}_{self.ct_col}")
-        self.o_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_o_ty, name = f"o_1_{self.ct_row}_{self.ct_col}")
+        if ATTN_PACK == 1:
+            self.o_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_o_ty, name = f"o_1_{self.ct_row}_{self.ct_col}")
+        # ATTN_NY = 4: six 8 KiB buffers (v x2, y x4) fill bank 3 to the top,
+        # where the linker puts the core's data, so y_3 lives in the qk
+        # neighbour's memory, first in its bank 3 (ahead of its RTP_L).
         self.y_buffers = [
-            ctx.buffer(tile = self.located_tile, dtype = self.attn_y_ty, name = f"y_{g}_{self.ct_row}_{self.ct_col}")
+            bank4(ctx.buffer(tile = self.located_tile, dtype = self.attn_y_ty, name = f"y_{g}_{self.ct_row}_{self.ct_col}"), g + 1)
+            if not (ATTN_NY == 4 and g == 3) else
+            bank(ctx.buffer(tile = qk_tile_loc, dtype = self.attn_y_ty, name = f"y_{g}_{self.ct_row}_{self.ct_col}"), 3)
             for g in range(self.n_y)
         ]
 
@@ -376,10 +416,14 @@ class attn_cu:
         # With ATTN_G > 1 the buffer holds the group's tokens back to back at a
         # 192-element (384 B) stride, which keeps every 64-wide load aligned;
         # S_TOKEN_STRIDE in the kernels.
-        s_len = self.NQ_PER_CU * 16 + 16 if ATTN_G == 1 else ATTN_G * 192
+        # ATTN_PACK tokens share one 192 row (8 heads of scores + correction).
+        s_len = self.NQ_PER_CU * 16 + 16 if ATTN_G == 1 else ATTN_NY * 192
         self.s_ty = np.ndarray[(s_len, 1), np.dtype[bfloat16]]
-        comment_print(f"\tattn_s_ty shape: {(s_len, 1)}, ATTN_G {ATTN_G}")
-        self.kv_core = kv_tile(attn_kv_tile, ctx, self.s_ty, model_config, stack_size = kv_stack_size, link_with = kv_link_with)
+        comment_print(f"\tattn_s_ty shape: {(s_len, 1)}, ATTN_G {ATTN_G}, ATTN_PACK {ATTN_PACK}")
+        if ATTN_PACK > 1:
+            assert model_config.q_heads_per_group * ATTN_PACK == 8, \
+                "ATTN_PACK tokens' real q heads must fill the 8 mmul rows exactly"
+        self.kv_core = kv_tile(attn_kv_tile, ctx, self.s_ty, model_config, stack_size = kv_stack_size, link_with = kv_link_with, qk_tile_loc = attn_qk_tile)
         self.qk_core = qk_tile(attn_qk_tile, ctx, self.kv_core.get_s_buffers, self.s_ty, model_config, stack_size = qk_stack_size, link_with = qk_link_with)
 
     @property

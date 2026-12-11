@@ -15,7 +15,7 @@ from aie.helpers.dialects.ext.scf import _for as range_
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
 from utils import AIE_CT_IP
-from constants import L_TOKENS
+from constants import L_TOKENS, ATTN_PACK
 
 class RoPE(AIE_CT_IP):
     """q/k RMSNorm and partial rotary, L_TOKENS tokens per invocation.
@@ -114,6 +114,8 @@ class RoPE(AIE_CT_IP):
         # sits inside the group.
         self.num_attn_cus_total = model_config.num_kv_heads // model_config.kv_heads_per_cu
         self.q_slice = model_config.q_heads_per_group_padded * model_config.DH
+        # ATTN_PACK = 2: only the real heads (first in each group) leave
+        self.q_sent = (model_config.q_heads_per_group if ATTN_PACK == 2 else model_config.q_heads_per_group_padded) * model_config.DH
         assert self.q_slice * self.num_attn_cus_total == self.DQ_PADDED, \
             f"q slices {self.q_slice} x {self.num_attn_cus_total} do not cover DQ_PADDED {self.DQ_PADDED}"
         comment_print(f"\tq split: {self.num_attn_cus_total} CUs x {self.q_slice} = {self.DQ_PADDED}")
@@ -201,7 +203,7 @@ class RoPE(AIE_CT_IP):
                 with block[20 + cu]:
                     lock_acquire(self.q_cons_lock if first else self.q_pass_lock, 1)
                     aie.dma_bd_packet(0, cu)
-                    aie.dma_bd(self.q_buffer, offset = cu * self.q_slice, len = self.q_slice)
+                    aie.dma_bd(self.q_buffer, offset = cu * self.q_slice, len = self.q_sent)
                     lock_release(self.q_prod_lock if last else self.q_pass_lock, 1)
                     aie.next_bd(block[20 + (cu + 1) % self.num_attn_cus_total])
 

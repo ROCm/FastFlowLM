@@ -39,10 +39,19 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 struct qwen3_5vl_desc;
 
 namespace q35v {
+
+/// The verify xclbin's ATTN_G (verify_switches/build.sh VERIFY_ATTN_G); the
+/// host must be told when the xclbin is built with another (QWEN35_VERIFY_ATTN_G).
+inline int verify_attn_g() {
+    const char* e = std::getenv("QWEN35_VERIFY_ATTN_G");
+    int g = e ? std::atoi(e) : 0;
+    return (g == 1 || g == 2 || g == 4 || g == 8) ? g : 2;
+}
 
 /// The attention verify design's floorplan (decoding_layer.hpp). Not the
 /// delta-net design's: this xyr_tile is IT2.

@@ -86,7 +86,7 @@ bool qwen3_5vl_npu::Impl::spec_make_verify() {
         throw std::runtime_error("no control-packet switches for verify.xclbin");
 
     s.gl = q35v::gdn_layout::build(desc, qwen35_spec::R);
-    s.al = q35v::attn_layout::build(desc, qwen35_spec::R, (int)this->MAX_L, 2);
+    s.al = q35v::attn_layout::build(desc, qwen35_spec::R, (int)this->MAX_L, q35v::verify_attn_g());
     if (s.al.rope_dim != (int)desc.RoPE_DIM) throw std::runtime_error("rope dims disagree");
     s.xbo = s.vmgr->create_app().create_bo_buffer<bf16>(SLOTS * LD);
     std::memset(s.xbo.data(), 0, s.xbo.size() * sizeof(bf16));
@@ -329,7 +329,7 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     const int pos = this->current_context_length, gidx = this->general_token_idx;
     if (s.al.MAX_L != (int)this->MAX_L) {
         // update_max_length settled the commit job, then gave the attention layers new caches
-        s.al = q35v::attn_layout::build(desc, R, (int)this->MAX_L, 2);
+        s.al = q35v::attn_layout::build(desc, R, (int)this->MAX_L, q35v::verify_attn_g());
         s.attn_pos = s.attn_gidx = -1;
     }
     // the attention layers' sequence, runs and rope rows for position p (gidx gx): a new instruction stream
@@ -478,6 +478,28 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
             prep_attn(pos, gidx);
             s.sc.attn_misses++;
         }
+        static const bool layer_prof = [] { const char* e = std::getenv("QWEN35_VERIFY_LAYER_PROF"); return e && e[0] == '1'; }();
+        if (layer_prof) {
+            // DIAG: every run in a runlist of its own, timed by kind (each pays one submission)
+            auto one = [&s](xrt::run r, uint64_t& acc) {
+                const auto a = clk::now();
+                xrt::runlist l = s.vmgr->create_runlist();
+                l.add(std::move(r));
+                run_window(l, "layer prof");
+                acc += us(a, clk::now());
+            };
+            tl = clk::now();
+            one(s.vll.make_run("draft_then_gdn"), s.sc.lp_sw_us);
+            bool attn = false;
+            for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
+                const bool a = is_attn_layer(i);
+                if (a != attn) one(s.vll.make_run(a ? "gdn_then_attn" : "attn_then_gdn"), s.sc.lp_sw_us);
+                attn = a;
+                if (a) one(s.attn_runs[i], s.sc.lp_attn_us);
+                else one(s.gdn_runs[i], s.sc.lp_gdn_us);
+            }
+            one(s.vll.make_run(attn ? "attn_then_lm8" : "gdn_then_attn"), s.sc.lp_sw_us);
+        } else {
         xrt::runlist rl = s.vmgr->create_runlist();
         rl.add(s.vll.make_run("draft_then_gdn"));
         bool attn = false;
@@ -490,6 +512,7 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         rl.add(s.vll.make_run(attn ? "attn_then_lm8" : "gdn_then_attn"));
         tl = clk::now();
         run_window(rl, "layers");
+        }
         t3 = clk::now();
         s.xbo.sync_range_from_device_exact((size_t)S1 * LD * sizeof(bf16), (size_t)R * D * sizeof(bf16));   // the last layer's rows
         s.lm->pack(s.xbo.data() + (size_t)S1 * LD, R, D, this->x.data() + D);
@@ -613,6 +636,11 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     s.sc.tokens += commit;
     s.sc.hist[std::min(acc_stat, R - 1)]++;
     s.sc.draft_us += us(t1, t2);
+    {
+        const auto& ph = s.df->last_phases();
+        s.sc.d_dyn += ph.dyn; s.sc.d_attn += ph.attn; s.sc.d_mm += ph.mm;
+        s.sc.d_elem += ph.elem; s.sc.d_lm += ph.lm; s.sc.d_sel += ph.sel;
+    }
     s.sc.verify_us += us(t2, t4);
     s.sc.layers_us += us(t2, t3);
     s.sc.lm_us += us(t3, t4);
@@ -675,11 +703,17 @@ std::string qwen3_5vl_npu::Impl::spec_timing_block() const {
                        (unsigned long long)c.extend_rows, c.extend_us / 1e3, pct(c.extend_us), c.extend_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n, "      Draft   (%llu block passes, 5 layers): %9.1f ms  %5.1f%%  %8.2f ms/pass\n",
                        (unsigned long long)c.cycles, c.draft_us / 1e3, pct(c.draft_us), c.draft_us / 1e3 / c.cycles);
-    n += std::snprintf(buf + n, sizeof buf - n, "      Verify  (%llu x %d rows):             %9.1f ms  %5.1f%%  %8.2f ms/verify (layers %.2f, lm_head %.2f)\n",
+    n += std::snprintf(buf + n, sizeof buf - n, "        draft phases: dyn %.2f, attn %.2f, mm %.2f, elem %.2f, lm %.2f, sel %.2f (ms/pass)\n",
+                       c.d_dyn * 1e3 / c.cycles, c.d_attn * 1e3 / c.cycles, c.d_mm * 1e3 / c.cycles, c.d_elem * 1e3 / c.cycles,
+                       c.d_lm * 1e3 / c.cycles, c.d_sel * 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Verify (%llu x %d rows):             %9.1f ms  %5.1f%%  %8.2f ms/verify (layers %.2f, lm_head %.2f)\n",
                        (unsigned long long)c.cycles, qwen35_spec::R, c.verify_us / 1e3, pct(c.verify_us), c.verify_us / 1e3 / c.cycles,
                        c.layers_us / 1e3 / c.cycles, c.lm_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n, "        host: %.2f before the layers window, %.2f read x + pack, %.2f read y + argmax (ms/cycle)\n",
                        c.prep_us / 1e3 / c.cycles, c.pack_us / 1e3 / c.cycles, c.lm_read_us / 1e3 / c.cycles);
+    if (c.lp_gdn_us)
+        n += std::snprintf(buf + n, sizeof buf - n, "        layer prof: 24 gdn %.2f, 8 attn %.2f, switches %.2f (ms/cycle, one runlist per run)\n",
+                           c.lp_gdn_us / 1e3 / c.cycles, c.lp_attn_us / 1e3 / c.cycles, c.lp_sw_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n, "      Commit  (accept + rollback):        %9.1f ms  %5.1f%%  %8.2f ms/cycle\n", c.commit_us / 1e3,
                        pct(c.commit_us), c.commit_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n,
