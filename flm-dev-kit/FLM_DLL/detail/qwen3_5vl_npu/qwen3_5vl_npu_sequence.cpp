@@ -484,6 +484,104 @@ void qwen3_5vl_npu_sequence::gen_mha_engine_seq(
     seq->cmds2seq();
 }
 
+void qwen3_5vl_npu_sequence::gen_mha_engine_seq_bfp16(
+    npu_sequence* seq,
+    const uint32_t L_begin,
+    const uint32_t L_wanted,
+    const uint32_t kv_bfp16_rows
+){
+    npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
+
+    const int Heads = desc->num_heads;
+    const int Num_of_d_in_KV_cache = desc->num_kv_heads;
+    // a round: 8 cores per q head x 32 query rows each
+    const int data_per_round = 32 * 8;
+    const int rows_per_memtile = data_per_round / 2;
+    const uint32_t row_bytes = desc->DH * 9 / 8;
+    assert((L_wanted) % data_per_round == 0);
+    const int using_window_size = MAX_L;
+    const int Q_chunks = L_wanted / data_per_round;
+    seq->clear_cmds();
+
+    for (int row = 2; row < 6; row++){
+        for (int col = 0; col < 8; col++){
+            npu_tiles tile = get_tile(row, col);
+            seq->rtp_write(tile, mha_bfp16_l_begin, L_begin);
+            seq->rtp_write(tile, mha_bfp16_l_end, Q_chunks);
+            seq->rtp_write(tile, mha_bfp16_window_size, using_window_size);
+        }
+    }
+    // each CU has 8 CTs and works on 1 head; the 4 heads of a round share one kv head
+    const int num_cu = 4;
+    for (int head = 0; head < Heads / num_cu; head++){
+        for (int round = 0; round < Q_chunks; round++){
+            const int Lq_current = L_begin + round * data_per_round;
+            const int kv_begin = ((Lq_current - using_window_size) > 0) ? (Lq_current - using_window_size) : 0;
+            const int kv_end = (Lq_current + data_per_round + 128 - 1) / 128 * 128;
+            const int kv_length = kv_end - kv_begin;
+
+            const int bd_offset = (round % 2) * 8;
+            for (int cu = 0; cu < num_cu; cu++){
+                const int head_offset = head * num_cu + cu;
+                for (int col = 0; col < 2; col++){
+                    // receive y
+                    size_t y_offset = head_offset * desc->DH + (round * data_per_round + col * rows_per_memtile) * desc->DH * Heads;
+                    seq->npu_dma_memcpy_nd(
+                        2, 0,
+                        S2MM, IT[cu][col],
+                        (npu_bd_id)(bd_offset + 0), it_channel_0,
+                        {0, 0, 0, (uint32_t)y_offset},
+                        {1, 1, (uint32_t)rows_per_memtile, (uint32_t)(desc->DH)},
+                        {0, 0, (uint32_t)desc->DH * Heads, 1},
+                        -1, 0, true
+                    );
+                }
+                // send q: tiles [head][L_wanted / 16][DH / 8][2][72 B], the two halves of a round
+                const uint32_t q_bytes = (head_offset * L_wanted + round * data_per_round) * row_bytes;
+                for (int half = 0; half < 2; half++) {
+                    seq->npu_dma_memcpy_nd(
+                        1, 1,
+                        MM2S, IT[cu][0],
+                        (npu_bd_id)(bd_offset + 1 + half), half == 0 ? it_channel_0 : it_channel_1,
+                        {0, 0, 0, q_bytes + half * (uint32_t)rows_per_memtile * row_bytes},
+                        {1, 1, (uint32_t)rows_per_memtile * row_bytes / 512, 512},
+                        {0, 0, 512, 1},
+                        -1, 0, false
+                    );
+                }
+            } // cu
+
+            // K tiles [kv head][kv_bfp16_rows / 16][DH / 8][2][72 B], then the V^T tiles of the kv heads
+            const int kv_head_offset_in_chunk = head % Num_of_d_in_KV_cache;
+            for (int part = 0; part < 2; part++) {
+                const uint32_t kv_bytes = ((part * Num_of_d_in_KV_cache + kv_head_offset_in_chunk) * kv_bfp16_rows + kv_begin) * row_bytes;
+                seq->npu_dma_memcpy_nd(
+                    1, 2,
+                    MM2S, IT[1][1],
+                    (npu_bd_id)(bd_offset + 3 + part), part == 0 ? it_channel_0 : it_channel_1,
+                    {0, 0, 0, kv_bytes},
+                    {1, (uint32_t)kv_length / 128, 128 * row_bytes / 512, 512},
+                    {0, 128 * row_bytes, 512, 1},
+                    -1, 0, false
+                );
+            }
+            if (round > 0){
+                for (int cu = 0; cu < num_cu; cu++){
+                    for (int col = 0; col < 2; col++){
+                        seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
+                    }
+                }
+            }
+        } // round
+        for (int cu = 0; cu < num_cu; cu++){
+            for (int col = 0; col < 2; col++){
+                seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
+            }
+        }
+    } // head
+    seq->cmds2seq();
+}
+
 namespace {
     // mm_rtm2_glu.xclbin memtile registers (FLM_Xclbin/dequant_mm_bfp16_rtm2_glu_512x512x512/check_memtile_bds.py checks them in the CDO)
     constexpr uint32_t MT_BD_BASE = 0xA0000, MT_BD_STRIDE = 0x20, MT_LOCK_BASE = 0xC0000, MT_LOCK_STRIDE = 0x10;

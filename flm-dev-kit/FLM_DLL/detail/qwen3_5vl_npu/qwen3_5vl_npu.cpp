@@ -225,6 +225,8 @@ void qwen3_5vl_npu::Impl::_set_rope_rms_weights(int idx){
 void qwen3_5vl_npu::Impl::set_context_length(int L, int new_general_token_idx){
     this->current_context_length = L;
     this->general_token_idx = new_general_token_idx;
+    // decode writes the attention rows from here on: the prefill's bfp16 K / V^T copies of them go stale
+    if (pctx && pctx->attn_block) pctx->attn_block->kv_cache_changed(L);
 
     this->sequence->gen_set_context(this->set_layer_rtp.seq(), L + 1);
     this->sequence->gen_layer_seq(this->layer.seq(), L + 1, true);
@@ -475,7 +477,8 @@ buffer<bf16> qwen3_5vl_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* 
 #endif
     time_utils::time_point start = time_utils::now();
     for (int layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++) {
-        auto ret = pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length);
+        auto ret = pctx->forward(layer_idx, hidden_states, L_in, proj_weights[layer_idx], rms_weights[layer_idx], rope_rms_weights[layer_idx], kv_caches[layer_idx], input_idx, alpha_proj_cpu[layer_idx], beta_proj_cpu[layer_idx], this->current_context_length,
+                                 layer_idx + 1 < desc.num_hidden_layers ? rms_weights[layer_idx + 1].data() : nullptr);
         // the drafter's taps: hidden_states holds this layer's output
         spec_taps(layer_idx, hidden_states.data(), L_in, this->current_context_length);
 
@@ -681,6 +684,7 @@ int qwen3_5vl_npu::Impl::write_state_kv(const hybrid_engine_state& base) {
     if (rows == 0) {
         return st->context_length;
     }
+    if (pctx && pctx->attn_block) pctx->attn_block->kv_cache_changed(st->kv_from);
     for (int i = 0; i < desc.num_hidden_layers; i++) {
         if (is_attn_layer(i)) {
             this->kv_caches[i].sync_from_device();
@@ -701,6 +705,7 @@ int qwen3_5vl_npu::Impl::write_state(const hybrid_engine_state& base) {
     }
     header_print_r("FLM", "Writing state at context length " + std::to_string(st->context_length));
     const size_t rows = static_cast<size_t>(st->context_length - st->kv_from);
+    if (pctx && pctx->attn_block) pctx->attn_block->kv_cache_changed(st->kv_from);
     for (int i = 0; i < desc.num_hidden_layers; i++) {
         this->kv_caches[i].sync_from_device();
         if (!is_attn_layer(i)) {
@@ -737,7 +742,7 @@ void qwen3_5vl_npu::Impl::clear_context(){
     // next request still resumes from the snapshots saved before. The caller must only
     // restore a slot that keeps rows from position 0 (kv_from 0), or put the rows before its
     // kv_from back first (restore_slot_kv of the slot that holds them).
-    this->set_context_length(0, 0);
+    this->set_context_length(0, 0);   // also drops the prefill's bfp16 K / V^T copies
     for (int i = 0; i < desc.num_hidden_layers; i++){
         this->kv_caches[i].sync_from_device();
         memset(this->kv_caches[i].data(), 0, this->kv_caches[i].size() * sizeof(bf16));

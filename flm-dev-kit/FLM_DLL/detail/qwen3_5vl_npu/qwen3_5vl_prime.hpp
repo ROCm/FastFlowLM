@@ -10,7 +10,9 @@
 ///        The host does the hidden norm between the two; the k / v rows wait in ykv for the first cycle's
 ///        drafter::extend_kv. QWEN35_PRIME_8ROW=1 keeps the 8-row prime.
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <vector>
@@ -54,6 +56,16 @@ struct qwen3_5vl_prime {
     /// k / v rows of positions [p0, p1) from their taps (tap(pos): bf16 [NTAP][D]); the array must hold the mm overlay
     void run(const qwen35_dflash2::drafter& df, const std::function<const uint16_t*(int pos)>& tap, int p0, int p1) {
         namespace a = qwen3_5vl_acc16;
+#ifdef QWEN3_5VL_PREFILL_PROFILE
+        auto t0 = std::chrono::steady_clock::now();
+        auto tick = [&t0](const char* s) {
+            auto t = std::chrono::steady_clock::now();
+            fprintf(stderr, "[prime-prof] %s %.3f ms\n", s, std::chrono::duration<double, std::milli>(t - t0).count());
+            t0 = t;
+        };
+#else
+        auto tick = [](const char*) {};
+#endif
         lo = hi = 0;
         const int n = p1 - p0, groups = (n + 7) / 8;
         const uint32_t R = (uint32_t)(n + a::ROUND_M - 1) / a::ROUND_M * a::ROUND_M;
@@ -70,6 +82,7 @@ struct qwen3_5vl_prime {
             xq.sync_to_device(); hq.sync_to_device(); yfc.sync_to_device(); ykv.sync_to_device();
             rows = R;
         }
+        tick("setup");
         // the taps' 8-row groups packed while in cache (the rows past n stay as the last run left them: a padding
         // row's output is never read)
         #pragma omp parallel num_threads(a::PACK_THREADS)
@@ -84,8 +97,10 @@ struct qwen3_5vl_prime {
             }
         }
         xq.sync_range_to_device_exact(0, a::x_bytes((size_t)groups * 8, KIN));
+        tick("tap pack");
         fc_app(yfc, xq, w);
         yfc.sync_range_from_device_exact(0, (size_t)n * D * sizeof(bf16));
+        tick("fc");
         #pragma omp parallel num_threads(a::PACK_THREADS)
         {
             std::vector<float> f((size_t)8 * D);
@@ -101,8 +116,10 @@ struct qwen3_5vl_prime {
             }
         }
         hq.sync_range_to_device_exact(0, a::x_bytes((size_t)groups * 8, D));
+        tick("norm pack");
         kv_app(ykv, hq, w);
         ykv.sync_range_from_device_exact(0, (size_t)n * KVN * sizeof(bf16));
+        tick("kv");
         lo = p0;
         hi = p1;
     }

@@ -11,6 +11,7 @@
 #include "cpu_functions.hpp"
 #include "qwen3_5vl_launch.hpp"
 #include "qwen3_5vl_acc16.hpp"
+#include "qwen3_5vl_attn_bfp16.hpp"
 
 // ---------------------------------------------------------------------------
 // Prefill profiling.
@@ -410,10 +411,11 @@ struct qwen3_5vl_linear_block_prefill_context{
                 PREFILL_PROF_TICK("linear:touch");
             }
 #endif
+            bf16* gate_rows = common_bufs->gate.data();
             auto gated_row = [&](int ll, bf16* out) {
                 memcpy(out, common_bufs->after_mix.data() + (size_t)ll * DV, DV * sizeof(bf16));
                 for (uint32_t head_idx = 0; head_idx < desc->linear_num_v_heads; head_idx++)
-                    cpu_func::_gated_norm(out + head_idx * hd, common_bufs->gate.data() + (size_t)ll * DV + head_idx * hd,
+                    cpu_func::_gated_norm(out + head_idx * hd, gate_rows + (size_t)ll * DV + head_idx * hd,
                                           gate_rms_norm_weight_ptr, desc->linear_v_head_dim, 1);
             };
             if (pipe && !o_chunk.empty()) {
@@ -507,6 +509,16 @@ struct qwen3_5vl_attn_block_prefill_context{
     qwen3_5vl_launch* ll;
     npu_app_manager* gemm_mgr;
 
+    // the bfp16 attention (app attnc of the switches, qwen3_5vl_attn_bfp16.hpp) when the switches have it: q and the
+    // per-layer K / V^T copies go as bfp16 tiles. QWEN35_NO_ATTN_BFP16=1 keeps the bf16 kernel
+    bool attnc = false;
+    npu_app mha_c;
+    qwen3_5vl_bfp16::attn_tiles at;
+    int mha_c_L_begin = -1, mha_c_L_padded = -1, mha_c_kv_rows = -1;
+    // the host steps between the attention's array runs (rope, KV copy, bfp16 tiles, sigmoid) are short bursts with
+    // the array waiting on them: the pack thread count, not max_prefill_thread
+    const int host_threads = qwen3_5vl_acc16::PACK_THREADS;
+
     qwen3_5vl_attn_block_prefill_context(
         qwen3_5vl_desc* desc,
         qwen3_5vl_npu_sequence* seq_gen,
@@ -523,6 +535,36 @@ struct qwen3_5vl_attn_block_prefill_context{
         this->qkv_proj = gemm_app_manager->create_app();
 
         this->mha = mha_app_manager->create_app();
+        const char* no_c = std::getenv("QWEN35_NO_ATTN_BFP16");
+#if !defined(FLM_USE_HRX)
+        if (ll && ll->has("mm_then_attnc") && ll->has("attnc_then_mm") && !(no_c && no_c[0] == '1')
+            && desc->DH <= 256 && desc->DH % 32 == 0 && desc->DK == desc->DV && desc->num_heads % 4 == 0
+            && desc->num_heads / 4 == desc->num_kv_heads) {
+            attnc = true;
+            this->mha_c = mha_app_manager->create_app();
+            at.DH = desc->DH; at.DQ = desc->DQ; at.DK = desc->DK;
+            at.heads = desc->num_heads; at.kv_heads = desc->num_kv_heads;
+            header_print("qwen3.5", "prefill attention: bfp16 q / K / V^T (attnc)");
+        }
+#else
+        (void)no_c;
+#endif
+    }
+
+    /// the host changed the bf16 KV caches from row from_row on: the bfp16 copies convert those rows again
+    void kv_cache_changed(int from_row) { at.cache_changed(from_row); }
+
+    /// q / K / V^T tiles of layer li for this chunk and the attnc sequence; the host has the chunk's K and V rows
+    /// in the cache (fill_kv_cache)
+    void prepare_attnc(int li, const bf16* q_rows, buffer<bf16>& cache, int L_begin, int L, int L_padded) {
+        at.convert_q(mha_c, q_rows, L, L_padded, host_threads);
+        at.update_kv(mha_c, li, cache, L_begin, L, L_padded, host_threads);
+        if (mha_c_L_begin != L_begin || mha_c_L_padded != L_padded || mha_c_kv_rows != at.kv_rows) {
+            seq_gen->gen_mha_engine_seq_bfp16(mha_c.seq(), L_begin, L_padded, at.kv_rows);
+            mha_c_L_begin = L_begin;
+            mha_c_L_padded = L_padded;
+            mha_c_kv_rows = at.kv_rows;
+        }
     }
 
     // the fused dispatch reads q, k and v as one weight block
@@ -532,7 +574,7 @@ struct qwen3_5vl_attn_block_prefill_context{
             && w->attn_v.offset == w->attn_k.offset + w->attn_k.get_size();
     }
 
-    buffer<bf16> forward(int L, buffer<u8>& proj_weights, buffer<bf16>& rope_rms_weights, buffer<bf16>& cache, std::vector<int>& input_idx, int L_begin) {
+    buffer<bf16> forward(int layer_idx, int L, buffer<u8>& proj_weights, buffer<bf16>& rope_rms_weights, buffer<bf16>& cache, std::vector<int>& input_idx, int L_begin) {
         PREFILL_PROF_INIT();
         int L_padded = (L + 511) / 512 * 512;
         if (L_padded_old != L_padded){
@@ -559,7 +601,7 @@ struct qwen3_5vl_attn_block_prefill_context{
             g.sync_to_device();   // no dirty zero-fill lines over the NPU's output (see the linear layer)
             g_sigmoid  = buffer<bf16>((size_t)L_padded * desc->DQ);
         }
-        if ((L_begin_old != L_begin) || (L_padded_old != L_padded)) {
+        if (!attnc && ((L_begin_old != L_begin) || (L_padded_old != L_padded))) {
             seq_gen->gen_mha_engine_seq(mha.seq(), L_begin, L_padded);
         }
         L_padded_old = L_padded;
@@ -578,17 +620,18 @@ struct qwen3_5vl_attn_block_prefill_context{
 
             auto g_run = common_bufs->mm_x([&](auto& xb) { return g_proj.create_run(g, xb, proj_weights); });
             g_run.start();
-            cpu_func::_rope_rms_batch(q_rows, desc->DQ, input_idx, L, desc->num_heads, q_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq);
-            cpu_func::_rope_rms_batch(k_rows, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq);
+            cpu_func::_rope_rms_batch(q_rows, desc->DQ, input_idx, L, desc->num_heads, q_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
+            cpu_func::_rope_rms_batch(k_rows, desc->DK, input_idx, L, desc->num_kv_heads, k_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
             // q for attention; k was written on the host too, flushed before the array writes this bo again
             qkv.sync_to_device();
             fill_kv_cache(k_rows, v_rows, cache, L_begin, L, true);
+            if (attnc) prepare_attnc(layer_idx, q_rows.data(), cache, L_begin, L, L_padded);
             flm::npu::wait_for_completion(g_run, "g_run");
             g.sync_from_device();
             // the host only reads g here, so no flush; 16-aligned chunks give the same values as one call
             const int n = L * (int)desc->DQ;
             const int chunk = 16 * 4096;
-            #pragma omp parallel for num_threads(max_prefill_thread) schedule(static)
+            #pragma omp parallel for num_threads(host_threads) schedule(static)
             for (int c = 0; c < n; c += chunk)
                 cpu_func::_sigmoid(g_sigmoid.data() + c, g.data() + c, std::min(chunk, n - c));
             PREFILL_PROF_TICK("attn:qkvg_proj");
@@ -621,6 +664,7 @@ struct qwen3_5vl_attn_block_prefill_context{
         PREFILL_PROF_TICK("attn:qkvg_proj");
 
         fill_kv_cache(k, v, cache, L_begin, L);
+        if (attnc) prepare_attnc(layer_idx, q.data(), cache, L_begin, L, L_padded);
         PREFILL_PROF_TICK("attn:fill_kv_cache");
         }
 
@@ -629,9 +673,15 @@ struct qwen3_5vl_attn_block_prefill_context{
         if (ll) {
             // one submission: mm -> attention -> mm
             std::vector<qwen3_5vl_launch::hop> hops(1);
-            hops[0].to = "mm_then_attn";
-            hops[0].runs.push_back(mha.create_run(common_bufs->after_mix, q_bo, cache));
-            ll->window(gemm_mgr, hops, "attn_then_mm");
+            if (attnc) {
+                hops[0].to = "mm_then_attnc";
+                hops[0].runs.push_back(mha_c.create_run(common_bufs->after_mix, at.qb, at.layers[layer_idx].tiles));
+                ll->window(gemm_mgr, hops, "attnc_then_mm");
+            } else {
+                hops[0].to = "mm_then_attn";
+                hops[0].runs.push_back(mha.create_run(common_bufs->after_mix, q_bo, cache));
+                ll->window(gemm_mgr, hops, "attn_then_mm");
+            }
         } else
 #endif
         mha(common_bufs->after_mix, q_bo, cache);
@@ -670,6 +720,7 @@ struct qwen3_5vl_attn_block_prefill_context{
         if (ranged) {
             bf16* k_ptr = cache.data() + (size_t)L_begin * desc->DK;
             bf16* v_ptr = cache.data() + (size_t)L_begin * desc->DV + cache.size() / 2;
+            #pragma omp parallel for num_threads(host_threads) schedule(static)
             for (int l = 0; l < L; l++){
                 memcpy(k_ptr + (size_t)l * desc->DK, k_cache[l].data(), desc->DK * sizeof(bf16));
                 memcpy(v_ptr + (size_t)l * desc->DV, v_cache[l].data(), desc->DV * sizeof(bf16));
@@ -826,6 +877,11 @@ struct qwen3_5vl_prefill_context{
     bool pad_only_clear = std::getenv("QWEN35_NO_GEMM_FUSE") == nullptr;
     // acc16: the post-attention residual add inside the norm's pack pass; QWEN35_NO_NORM_FUSE=1 keeps them apart
     bool fuse_norm = std::getenv("QWEN35_NO_NORM_FUSE") == nullptr;
+    // the next layer's input norm in the MLP residual pass (forward's next_in_norm); QWEN35_NO_XLAYER=1 keeps it
+    // at the start of each layer
+    bool no_xlayer = std::getenv("QWEN35_NO_XLAYER") != nullptr;
+    bool in_norm_ready = false;
+    int L_old_norm = -1;
     std::unique_ptr<qwen3_5vl_linear_block_prefill_context> linear_block;
     std::unique_ptr<qwen3_5vl_mlp_prefill_context> mlp;
 
@@ -882,6 +938,13 @@ struct qwen3_5vl_prefill_context{
         // have it; QWEN35_NO_CONV_BLOCK=1 keeps conv
         const char* no_conv_block = std::getenv("QWEN35_NO_CONV_BLOCK");
         if (!(no_conv_block && no_conv_block[0] == '1')) ll.optional = {"mm_then_convb", "convb_then_" + gdn_app};
+        // the bfp16 attention app attnc when the switches have it (qwen3_5vl_attn_bfp16.hpp); QWEN35_NO_ATTN_BFP16=1
+        // keeps attn
+        const char* no_attnc = std::getenv("QWEN35_NO_ATTN_BFP16");
+        if (!(no_attnc && no_attnc[0] == '1')) {
+            ll.optional.push_back("mm_then_attnc");
+            ll.optional.push_back("attnc_then_mm");
+        }
 #ifdef QWEN3_5VL_PREFILL_PROFILE
         if (const char* e = std::getenv("QWEN35_PROF_SPLIT"); e && e[0] == '1') {
             ll.names.push_back("conv_then_mm");
@@ -942,7 +1005,7 @@ struct qwen3_5vl_prefill_context{
         );
     }
 
-    buffer<bf16> forward(int layer_idx, buffer<bf16>& residual, int L, buffer<u8>& all_proj_weights, buffer<bf16>& rms_weights, buffer<bf16>& rope_weights, buffer<bf16>& kv_cache, std::vector<int>& input_idx, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu, int L_begin = 0){
+    buffer<bf16> forward(int layer_idx, buffer<bf16>& residual, int L, buffer<u8>& all_proj_weights, buffer<bf16>& rms_weights, buffer<bf16>& rope_weights, buffer<bf16>& kv_cache, std::vector<int>& input_idx, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu, int L_begin = 0, const bf16* next_in_norm = nullptr){
         PREFILL_PROF_INIT();
         int L_padded = (L + 511) / 512 * 512;
         size_t x_size = (size_t)L_padded * desc->D;
@@ -970,7 +1033,14 @@ struct qwen3_5vl_prefill_context{
             }
         }
         buffer<bf16> block_output;
-        if (common_bufs.acc16) {
+        // next_in_norm (the next layer's input norm weights) only where the pipelined MLP can take it
+        if (!(common_bufs.acc16 && fuse_norm && mlp->pipe) || no_xlayer) next_in_norm = nullptr;
+        if (layer_idx == 0 || L != L_old_norm) in_norm_ready = false;
+        L_old_norm = L;
+        if (in_norm_ready) {
+            // the previous layer's MLP residual pass left this layer's normed rows in xh / xq
+            in_norm_ready = false;
+        } else if (common_bufs.acc16) {
             common_bufs.norm_pack(residual.data(), rms_weights.data(), L, desc->D);
         } else {
             // the input norm writes rows [0, L) whole, so only the padding rows need clearing (QWEN35_NO_GEMM_FUSE=1: all)
@@ -984,7 +1054,7 @@ struct qwen3_5vl_prefill_context{
         }
         PREFILL_PROF_TICK("layer:input_rms_norm");
         if (desc->is_attn_layer(layer_idx)) {
-            block_output = this->attn_block->forward(L, all_proj_weights, rope_weights, kv_cache, input_idx, L_begin);
+            block_output = this->attn_block->forward(layer_idx, L, all_proj_weights, rope_weights, kv_cache, input_idx, L_begin);
             PREFILL_PROF_TICK("layer:attn_block_total");
         }
         else {
@@ -1012,10 +1082,17 @@ struct qwen3_5vl_prefill_context{
             }
             pend.clear();
             PREFILL_PROF_TICK("layer:post_attn_rms_norm");
+            // the next layer's input norm in the residual add's pass, per chunk as its down lands (up/gate of chunk
+            // c read only xq's rows of chunk c, done before its down)
+            if (next_in_norm) memset(common_bufs.xh.data() + (size_t)L * desc->D, 0, (size_t)(8 * ((L + 7) / 8) - L) * desc->D * sizeof(bf16));
             for (int c = 0; c < chunks; c++) {
                 const int r0 = c * R, r1 = std::min(L, r0 + R);
                 flm::npu::wait_for_completion(mlp->down_runs[c], "mlp_down_proj");
                 common_bufs.x.sync_range_from_device_exact(r0 * row_bytes, (r1 - r0) * row_bytes);
+                if (next_in_norm) {
+                    common_bufs.norm_pack_rows(residual.data(), next_in_norm, r0, r1, desc->D, common_bufs.x.data(), true, c == chunks - 1);
+                    continue;
+                }
                 #pragma omp parallel for num_threads(qwen3_5vl_acc16::PACK_THREADS) schedule(static)
                 for (int g = r0 / 8; g < (r1 + 7) / 8; g++)
                     for (int l = 8 * g; l < std::min(r1, 8 * g + 8); l++)
@@ -1024,6 +1101,7 @@ struct qwen3_5vl_prefill_context{
             for (auto& r : mlp->up_runs) flm::npu::wait_for_completion(r, "mlp_upgate");
             mlp->up_runs.clear();
             mlp->down_runs.clear();
+            in_norm_ready = next_in_norm != nullptr;
             PREFILL_PROF_TICK("layer:mlp_residual");
             return residual;
         }

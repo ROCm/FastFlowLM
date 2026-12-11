@@ -69,6 +69,10 @@ struct qwen3_5vl_npu_sequence{
     static constexpr uint32_t l_begin_mha_address = 61568;
     static constexpr uint32_t l_end_mha_address = 11904;
     static constexpr uint32_t window_size_address = 61600;
+    // the bfp16 attention of FLM_Xclbin/Qwen3_5/gated_attention_prefill_chunked (app attnc of the prefill switches)
+    static constexpr uint32_t mha_bfp16_l_begin = 64256;
+    static constexpr uint32_t mha_bfp16_l_end = 64288;
+    static constexpr uint32_t mha_bfp16_window_size = 64320;
 
     void _gen_sequence(npu_sequence* seq, int L);
     void _send_hidden_states(npu_sequence* seq);
@@ -118,6 +122,9 @@ struct qwen3_5vl_npu_sequence{
     }
     void gen_layer_seq(npu_sequence* seq, const uint32_t L, bool is_attn_layer, bool is_first = true);
     void gen_mha_engine_seq(npu_sequence* seq, const uint32_t L_begin, const uint32_t L_wanted);
+    /// the bfp16 attention (attnc): q as bfp16 tiles [head][L_wanted / 16], the K and chunk-major V^T tiles of
+    /// qwen3_5vl_attn_bfp16 in one buffer of kv_bfp16_rows rows per kv head; L_wanted % 256 == 0
+    void gen_mha_engine_seq_bfp16(npu_sequence* seq, const uint32_t L_begin, const uint32_t L_wanted, const uint32_t kv_bfp16_rows);
     void gen_seq_conv1d(
         npu_sequence* seq,
         const uint32_t L_PADDED, // assume padded

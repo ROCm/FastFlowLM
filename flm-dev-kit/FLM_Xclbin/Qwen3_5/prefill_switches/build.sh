@@ -4,7 +4,8 @@
 #
 # The control-packet switches of the Qwen3.5 prefill (see ../../../FLM_DLL/detail/qwen3_5vl_npu/qwen3_5vl_launch.hpp):
 # the prompt matmul (dequant_mm_bfp16_rtm2_glu_512x512x512), conv1d (Qwen3_5/conv1d_prefill), gated delta net
-# (Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill) and gated attention (Qwen3_5/gated_attention_prefill) kernels
+# (Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill) and gated attention (Qwen3_5/gated_attention_prefill, and the
+# bfp16 Qwen3_5/gated_attention_prefill_chunked) kernels
 # built as aie2p-launchlib packages, and from them one warm switch per ordered pair (instruction stream + control
 # packets), packed into one file, qwen3_5.switches.
 #
@@ -77,6 +78,14 @@ build_one gdn  Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill GateDeltaNet_p
     "GDN_CHUNK_MODE=${PREFILL_GDN_MODE:-1} GDN_QK_TILES=$GDN_QKT" $GDN_ARGS --qk-tiles $GDN_QKT
 build_one gdn0 Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill GateDeltaNet_prefill_aie.py "" GDN_CHUNK_MODE=0 $GDN_ARGS
 build_one attn Qwen3_5/gated_attention_prefill attn_aie.py "" ""
+# attnc: the bfp16 attention of Qwen3_5/gated_attention_prefill_chunked (q / K / V^T as bfp16 tiles made by the
+# engine, which takes it when the switches have it); PREFILL_ATTN_C=0 leaves it out
+if [ "${PREFILL_ATTN_C:-1}" = 1 ]; then
+    build_one attnc Qwen3_5/gated_attention_prefill_chunked attn_aie.py "" ""
+    APPS=$APPS,attnc
+    PKG_APPS+=(attnc="$WORK/attnc")
+    PAIRS=$PAIRS,mm:attnc,attnc:mm
+fi
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" conv="$WORK/conv" gdn="$WORK/gdn" gdn0="$WORK/gdn0" \
     attn="$WORK/attn" ${PKG_APPS[@]+"${PKG_APPS[@]}"}

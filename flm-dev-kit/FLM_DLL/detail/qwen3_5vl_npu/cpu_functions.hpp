@@ -603,11 +603,11 @@ namespace cpu_func {
             y[i] = 1.0f / (1.0f + expf(-x[i]));
     }
 
-    void _rope_rms_batch(buffer<bf16>& tensor, int D, std::vector<int>& input_idx, int L_effective, int num_heads, bf16* rms_weights, int RoPE_DIM, int DH, const f32* inv_freq){
+    void _rope_rms_batch(buffer<bf16>& tensor, int D, std::vector<int>& input_idx, int L_effective, int num_heads, bf16* rms_weights, int RoPE_DIM, int DH, const f32* inv_freq, int threads = max_prefill_thread){
         const int heads = num_heads;
         const int half_rope = RoPE_DIM / 2;
 
-        #pragma omp parallel for num_threads(max_prefill_thread) schedule(static)
+        #pragma omp parallel for num_threads(threads) schedule(static)
         for (int ll = 0; ll < L_effective; ll++){
             // Compute thread-local sin/cos values
             std::vector<float> local_cos(RoPE_DIM / 2);
