@@ -32,7 +32,9 @@ qwen3_rerank_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance,
     }
     this->lm_head = layer_app_manager->create_app();
 
-    this->pctx = std::make_unique<qwen3_rerank_prefill_context>(npu, &this->desc, this->config, this->MAX_L);
+    const bool use_k1 = qwen3_rerank_use_k1();
+    header_print("FLM", std::string("qwen3_rerank_npu prefill: ") + (use_k1 ? "K1 (Q4_1 block-float gemm)" : "dequant + bf16 gemm (FLM_RERANK_NO_K1=1)"));
+    this->pctx = std::make_unique<qwen3_rerank_prefill_context>(npu, &this->desc, this->config, this->MAX_L, use_k1);
 
     // allocate all buffers
     rms_weights.resize(desc.num_hidden_layers);

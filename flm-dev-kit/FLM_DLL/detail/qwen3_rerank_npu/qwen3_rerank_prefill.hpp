@@ -8,6 +8,7 @@
 #include "tensor_2d.hpp"
 #include "qwen3_rerank_model_def.hpp"
 #include "qwen3_rerank_cpu_functions.hpp"
+#include "qwen3_rerank_k1.hpp"
 
 // ---------------------------------------------------------------------------
 // Prefill profiling.
@@ -205,10 +206,13 @@ struct qwen3_rerank_attn_block_prefill_context {
         npu_app_manager* mha_app_manager
     ) : desc(desc), gemm_seq_gen(gemm_seq_gen), mha_seq_gen(mha_seq_gen), common_bufs(common_bufs)
     {
-        this->q_proj = gemm_app_manager->create_app();
-        this->k_proj = gemm_app_manager->create_app();
-        this->v_proj = gemm_app_manager->create_app();
-        this->o_proj = gemm_app_manager->create_app();
+        // with K1 (gemm_app_manager == nullptr) the projections run elsewhere: only the mha app and the buffers are used
+        if (gemm_app_manager) {
+            this->q_proj = gemm_app_manager->create_app();
+            this->k_proj = gemm_app_manager->create_app();
+            this->v_proj = gemm_app_manager->create_app();
+            this->o_proj = gemm_app_manager->create_app();
+        }
         this->mha_engine = mha_app_manager->create_app();
     }
 
@@ -235,7 +239,13 @@ struct qwen3_rerank_attn_block_prefill_context {
         const bool has_bias = false;
         const uint32_t bias_offset = 0;
 
-        if (L_padded_old != s.L_padded) {
+        if (L_padded_old != s.L_padded && !gemm_seq_gen) {
+            this->q = this->mha_engine.create_bo_buffer<bf16>((size_t)s.L_padded * DQ);
+            this->k = this->mha_engine.create_bo_buffer<bf16>((size_t)s.L_padded * DK);
+            this->v = this->mha_engine.create_bo_buffer<bf16>((size_t)s.L_padded * DV);
+            this->attn_out = this->mha_engine.create_bo_buffer<bf16>((size_t)s.L_padded * DQ);
+        }
+        else if (L_padded_old != s.L_padded) {
             // element offsets into the dequantized band; o has its own buffer.
             // The band is laid out K | V | Q (see qwen3_rerank_desc::build).
             gemm_seq_gen->generate_seq(this->k_proj.seq(), s.L_padded, D, DK, 0,
@@ -310,6 +320,27 @@ struct qwen3_rerank_attn_block_prefill_context {
         PREFILL_PROF_TICK("attn:o_proj");
 
         return common_bufs->o;
+    }
+
+    /// @brief K1: copies the new rows of the fused [rows, K | V | Q] projection into k, v and q, and norms and rotates q and k.
+    void split_qkv(const qwen3_rerank_prefill_shape& s, buffer<bf16>& y_qkv, tensor_2d<bf16>& rope_rms_w) {
+        const uint32_t DK = desc->DK;
+        const uint32_t DV = desc->DV;
+        const uint32_t DQ = desc->DQ;
+        const size_t width = (size_t)DK + DV + DQ;
+        #pragma omp parallel for schedule(static) num_threads(qwen3_rerank_bfp::PACK_THREADS)
+        for (int ll = 0; ll < s.L_in; ll++) {
+            const size_t row = (size_t)s.L_offset + ll;
+            const bf16* src = y_qkv.data() + row * width;
+            memcpy(this->k.data() + row * DK, src, DK * sizeof(bf16));
+            memcpy(this->v.data() + row * DV, src + DK, DV * sizeof(bf16));
+            memcpy(this->q.data() + row * DQ, src + DK + DV, DQ * sizeof(bf16));
+            qwen3_rerank_cpu_func::_rope_rms(this->q_2d[ll], ll + s.L_begin, rope_rms_w[1],
+                desc->DH, desc->inv_freq, desc->rms_eps);
+            qwen3_rerank_cpu_func::_rope_rms(this->k_2d[ll], ll + s.L_begin, rope_rms_w[2],
+                desc->DH, desc->inv_freq, desc->rms_eps);
+        }
+        this->q.sync_to_device();
     }
 
     /// @brief Scatters the freshly projected k/v rows into the layer's kv cache.
@@ -431,6 +462,8 @@ struct qwen3_rerank_prefill_context {
     std::unique_ptr<qwen3_rerank_dequant_prefill_context> dequant_block;
     std::unique_ptr<qwen3_rerank_attn_block_prefill_context> attn_block;
     std::unique_ptr<qwen3_rerank_mlp_prefill_context> mlp;
+    /// @brief K1: the projections on the Q4_1 block-float kernel; null on the old path (FLM_RERANK_NO_K1=1)
+    std::unique_ptr<qwen3_rerank_k1_block> k1;
 
     // for xclbins
     npu_app_manager* gemm_app_manager;
@@ -447,8 +480,22 @@ struct qwen3_rerank_prefill_context {
         npu_xclbin_manager* npu,
         qwen3_rerank_desc* model_desc,
         LM_Config& config,
-        uint32_t MAX_L
+        uint32_t MAX_L,
+        bool use_k1
     ) : desc(model_desc) {
+        if (use_k1) {
+            // no dequant and no bf16 gemm: K1 reads the packed weights, the mha kernel stays
+            this->gemm_app_manager = nullptr;
+            this->dequant_app_manager = nullptr;
+            this->mha_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "attn.xclbin"));
+            npu_app_manager* k1_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant_mm_bfp.xclbin"));
+            this->mha_seq_gen = std::make_unique<MHA>(desc->mha_type, qwen3_rerank_desc::mha_kv_heads);
+            this->k1 = std::make_unique<qwen3_rerank_k1_block>(desc, k1_app_manager);
+            this->attn_block = std::make_unique<qwen3_rerank_attn_block_prefill_context>(
+                desc, nullptr, mha_seq_gen.get(), &common_bufs, nullptr, mha_app_manager);
+            this->attn_block->set_max_length(MAX_L);
+            return;
+        }
         this->gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm.xclbin"));
         this->dequant_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant.xclbin"));
         this->mha_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "attn.xclbin"));
@@ -506,8 +553,9 @@ struct qwen3_rerank_prefill_context {
         s.L_padded = s.L_end_chunked - s.L_begin_chunked;
 
         if (L_padded_old != s.L_padded) {
-            common_bufs.x = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
-            common_bufs.o = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
+            npu_app_manager* bo_manager = this->gemm_app_manager ? this->gemm_app_manager : this->mha_app_manager;
+            common_bufs.x = bo_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
+            common_bufs.o = bo_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
             common_bufs.residual = buffer<bf16>((size_t)s.L_padded * desc->D);
             L_padded_old = s.L_padded;
         }
@@ -519,7 +567,12 @@ struct qwen3_rerank_prefill_context {
         common_bufs.residual_2d.assign(common_bufs.residual, desc->D, s.L_offset);
 
         this->attn_block->setup(s);
-        this->mlp->setup(s);
+        if (this->k1) {
+            this->k1->setup(qwen3_rerank_k1_block::rows_for(s.L_padded));
+        }
+        else {
+            this->mlp->setup(s);
+        }
 
         return s;
     }
@@ -536,6 +589,9 @@ struct qwen3_rerank_prefill_context {
         buffer<bf16>& rope_rms_weights,
         buffer<bf16>& kv_cache
     ) {
+        if (this->k1) {
+            return this->forward_k1(s, proj_weights, rms_weights, rope_rms_weights, kv_cache);
+        }
         PREFILL_PROF_INIT();
         tensor_2d<bf16> rms_w(rms_weights, desc->D);
         tensor_2d<bf16> rope_rms_w(rope_rms_weights, desc->DH);
@@ -575,6 +631,74 @@ struct qwen3_rerank_prefill_context {
         );
         qwen3_rerank_cpu_func::_residual_add(common_bufs.residual, mlp_out, common_bufs.residual);
         PREFILL_PROF_TICK("layer:mlp_block_total");
+
+        return common_bufs.residual;
+    }
+
+    /// @brief rms norm of the new rows of the residual into x (rows are independent, so threads do not change the result)
+    void norm_rows_k1(const qwen3_rerank_prefill_shape& s, buffer<bf16>& weight) {
+        #pragma omp parallel for schedule(static) num_threads(qwen3_rerank_bfp::PACK_THREADS)
+        for (int i = 0; i < s.L_in; i++) {
+            qwen3_rerank_cpu_func::_rms_norm(common_bufs.x_2d[i], common_bufs.residual_2d[i], weight, desc->rms_eps);
+        }
+    }
+
+    /// @brief residual += the new rows of a K1 output [rows, D]
+    void residual_add_k1(const qwen3_rerank_prefill_shape& s, buffer<bf16>& y) {
+        const size_t D = desc->D;
+        #pragma omp parallel for schedule(static) num_threads(qwen3_rerank_bfp::PACK_THREADS)
+        for (int i = 0; i < s.L_in; i++) {
+            buffer<bf16> y_row(y.data() + ((size_t)s.L_offset + i) * D, D);
+            qwen3_rerank_cpu_func::_residual_add(common_bufs.residual_2d[i], y_row, common_bufs.residual_2d[i]);
+        }
+    }
+
+    /// @brief One decoder layer with K1 projections: the same steps as forward(), on the packed weights.
+    buffer<bf16> forward_k1(
+        const qwen3_rerank_prefill_shape& s,
+        buffer<u8>& proj_weights,
+        buffer<bf16>& rms_weights,
+        buffer<bf16>& rope_rms_weights,
+        buffer<bf16>& kv_cache
+    ) {
+        PREFILL_PROF_INIT();
+        using kind = qwen3_rerank_k1_block;
+        tensor_2d<bf16> rms_w(rms_weights, desc->D);
+        tensor_2d<bf16> rope_rms_w(rope_rms_weights, desc->DH);
+        const int row_begin = s.L_offset;
+        const int row_end = s.L_offset + s.L_in;
+
+        // attention
+        this->norm_rows_k1(s, rms_w[0]);
+        this->k1->pack(this->k1->x_hidden, common_bufs.x, row_begin, row_end, desc->D);
+        PREFILL_PROF_TICK("k1:input_norm+pack");
+        this->k1->run(kind::QKV, this->k1->y_qkv, this->k1->x_hidden, proj_weights);
+        PREFILL_PROF_TICK("k1:qkv_gemm");
+        this->attn_block->split_qkv(s, this->k1->y_qkv, rope_rms_w);
+        PREFILL_PROF_TICK("k1:qkv_split+norm+rope");
+        this->attn_block->fill_kv_cache(kv_cache, s);
+        kv_cache.sync_to_device();
+        PREFILL_PROF_TICK("attn:fill_kv_cache");
+        this->attn_block->mha_engine(this->attn_block->attn_out, this->attn_block->q, kv_cache);
+        this->attn_block->attn_out.sync_from_device();
+        PREFILL_PROF_TICK("attn:mha");
+        this->k1->pack(this->k1->x_attn, this->attn_block->attn_out, row_begin, row_end, desc->DQ);
+        this->k1->run(kind::O, this->k1->y_out, this->k1->x_attn, proj_weights);
+        this->residual_add_k1(s, this->k1->y_out);
+        PREFILL_PROF_TICK("k1:o_pack+gemm+residual");
+
+        // mlp
+        this->norm_rows_k1(s, rms_w[1]);
+        this->k1->pack(this->k1->x_hidden, common_bufs.x, row_begin, row_end, desc->D);
+        PREFILL_PROF_TICK("k1:post_attn_norm+pack");
+        this->k1->run(kind::GATE, this->k1->y_gate, this->k1->x_hidden, proj_weights);
+        this->k1->run(kind::UP, this->k1->y_up, this->k1->x_hidden, proj_weights);
+        PREFILL_PROF_TICK("k1:gate+up_gemm");
+        this->k1->pack_glu(row_begin, row_end);
+        PREFILL_PROF_TICK("k1:glu_pack");
+        this->k1->run(kind::DOWN, this->k1->y_out, this->k1->x_mlp, proj_weights);
+        this->residual_add_k1(s, this->k1->y_out);
+        PREFILL_PROF_TICK("k1:down_gemm+residual");
 
         return common_bufs.residual;
     }
