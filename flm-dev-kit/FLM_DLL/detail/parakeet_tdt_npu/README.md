@@ -1,0 +1,131 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+  Portions of this file consist of AI-generated content.
+-->
+
+# Parakeet-TDT engine (`parakeet_tdt_npu`)
+
+[nvidia/parakeet-tdt-0.6b-v2](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2): about 618M parameters, CC-BY-4.0,
+English speech to text with punctuation, capitals and word times. A FastConformer encoder (dw_striding subsampling by 8,
+24 blocks, d = 1024, 8 heads x 128, FFN 4096, conv kernel 9 with BatchNorm, relative-position attention) and a TDT decoder
+(a 2-layer LSTM predictor of 640, a joint network whose head gives 1024 tokens + blank and 5 durations).
+
+The package (catalog tag `parakeet-tdt-v2:0.6b`) holds transformers' `ParakeetForTDT` checkpoint converted from the
+official `.nemo`, with every matrix in bf16 and every vector in fp32 (`tools/make_package.py`): `model.safetensors`,
+`config.json`, `processor_config.json`, `tokenizer.json`, `tokenizer_config.json`, `generation_config.json`.
+
+## Where it runs
+
+Everything runs on the host for now (AVX-512, OpenMP): this is the reference path that the NPU stages replace one by
+one, and the fallback when they cannot run. Each stage is its own function, so an NPU version can take its place:
+
+| stage | function |
+|---|---|
+| features | `parakeet_tdt_mel::features` |
+| chunking | `parakeet_tdt_mel::chunks` |
+| subsampling | `parakeet_tdt_encoder::subsample` |
+| relative positions | `parakeet_tdt_encoder::positions` |
+| Conformer block k | `parakeet_tdt_encoder::block` |
+| joint encoder projection | `parakeet_tdt_encoder::project` |
+| predictor step (one token) | `parakeet_tdt_decoder::predict` |
+| joint step (one frame, one state) | `parakeet_tdt_decoder::joint` |
+| greedy TDT loop | `parakeet_tdt_decoder::greedy` |
+| detokenizer, word times | `parakeet_tdt_tokenizer::decode`, `words` |
+
+| variable | values | |
+|---|---|---|
+| `PARAKEET_MAX_CHUNK_S` | seconds (30), at least 10 | longest chunk; longer audio is cut at the quietest 0.1 s of each chunk's last 5 s |
+| `PARAKEET_THREADS` | 1 .. (half the logical CPUs) | threads of the host kernels |
+
+## Config fields used
+
+| file | field | use |
+|---|---|---|
+| `config.json` | `encoder_config.hidden_size`, `num_attention_heads`, `intermediate_size`, `num_hidden_layers` | block shapes |
+| | `encoder_config.num_mel_bins`, `subsampling_conv_channels`, `conv_kernel_size` | subsampling and conv module |
+| | `encoder_config.subsampling_factor` (8), `subsampling_conv_kernel_size` (3), `subsampling_conv_stride` (2) | checked: other values are refused |
+| | `encoder_config.scale_input` (false), `attention_bias` / `convolution_bias` (false), `hidden_act` (silu) | checked |
+| | `decoder_hidden_size`, `num_decoder_layers`, `vocab_size`, `blank_token_id`, `durations`, `max_symbols_per_step` | decoder and greedy loop |
+| | `hidden_act` (relu) | the joint's activation, checked |
+| `processor_config.json` | `feature_extractor.sampling_rate`, `n_fft`, `hop_length`, `win_length`, `feature_size`, `preemphasis` | features |
+| `tokenizer.json` | `model.vocab`, `added_tokens` | detokenizer |
+
+## Stages and numerics
+
+The reference is transformers 5.17 `ParakeetForTDT` in fp32 on the CPU. The host path computes in fp32 on the bf16
+weights widened exactly; products sum in fp32. Every output element is summed by one thread in a fixed order, so the
+results are the same for any thread count. Built without `-ffast-math`.
+
+* **Features** (`audio/parakeet_tdt_mel`): preemphasis 0.97, centred STFT (n_fft 512, hop 160, symmetric Hann(400) in the
+  middle of 512, zero padding), power spectrum, 128 slaney mel filters, `log(x + 2^-24)`, per-bin mean and unbiased std
+  over the valid frames (`samples / 160`), `(x - mean) / (std + 1e-5)`. No dither (the reference has none).
+* **Subsampling**: Conv2d 1 -> 256 (3x3, stride 2) + ReLU, then twice depthwise 3x3 stride 2 + pointwise 1x1 + ReLU, then
+  the 256 x 16 values of a frame in channel-major order through Linear 4096 -> 1024. One encoder frame per 80 ms. Only the
+  valid feature frames go in (zero padding in the convolutions is what the reference's masking gives).
+* **Block**: `x += 0.5 FFN1(LN(x))`; `x += Attn(LN(x))`; `x += Conv(LN(x))`; `x += 0.5 FFN2(LN(x))`; `x = LN_out(x)`.
+  FFN = Linear 1024 -> 4096, SiLU, Linear 4096 -> 1024, no biases. LayerNorms with bias, eps 1e-5.
+* **rel_pos attention**: positions p = n-1 .. -(n-1), `pe[p, 2i] = sin(p w_i)`, `pe[p, 2i+1] = cos(p w_i)`,
+  `w_i = 10000^(-2i/1024)`; `R = pe Wpos^T` (`relative_k_proj`, no bias). Per head,
+  `score(i, j) = (q_i + u) . k_j / sqrt(128) + (q_i + v) . R[n-1-i+j] / sqrt(128)` (u, v = `bias_u`, `bias_v`; the second
+  term is the reference's `rel_shift`), softmax over j, times V, then `o_proj`. Only the T + 31 position columns a block of
+  32 queries reads are computed.
+* **Conv module**: pointwise 1024 -> 2048, GLU, depthwise kernel 9 'same', BatchNorm (running statistics folded into a
+  per-channel scale and shift at load), SiLU, pointwise 1024 -> 1024, no biases.
+* **Joint encoder projection**: `encoder_projector`, 1024 -> 640, once per frame.
+* **Predictor**: embedding (the blank's row is zero), 2 LSTM layers (gates i, f, g, o; `[W_ih | W_hh]` as one product,
+  `b_ih + b_hh` added once), `decoder_projector` 640 -> 640. Runs once on the blank at the start, then once per emitted
+  token.
+* **Joint step**: `head(relu(enc_t + dec))` -> 1025 token logits and 5 duration logits.
+* **Greedy loop** (as transformers): token and duration are separate argmaxes (first index on ties); a blank with
+  duration 0 advances 1 frame; a token with duration 0 stays on its frame (no per-frame symbol limit); only tokens advance
+  the predictor; stop when the frame reaches the end, or after `max_symbols_per_step x frames - 1` steps.
+* **Text**: the emitted tokens' pieces joined, "▁" as a space except in the first piece, special ids dropped, trimmed;
+  repeated ids are not merged (`ParakeetProcessor.decode` for TDT). Chunks join with a space.
+* **Word times**: a word starts at a piece with "▁". A token spans frames `[t, t + duration)`; a punctuation piece
+  (`? ' ¡ ¿ - : , % / . !`) takes the end of the token before it as its start and end (the processor's TDT rule). A word
+  starts at its first token's start and ends at its last token's end, times 80 ms, plus the chunk's start.
+
+## Host constants and the kernels that will take them
+
+| host constant / function | value | kernel (IRON object, kernel source) |
+|---|---|---|
+| `parakeet_tdt_encoder::subsample` | conv 1->256 3x3/2, 2 x (dw 3x3/2 + pw 256), Linear 4096->1024 | |
+| FFN products (`ff*_1`, `ff*_2`) | 1024 -> 4096 -> 1024 per block | |
+| `qkv` product | 1024 -> 3 x 1024 | |
+| `pos` product (`relative_k_proj`) | (2n - 1) x 1024 -> 1024 | |
+| `rel_attention` | 8 heads x 128, scale 1/sqrt(128), bias_u / bias_v | |
+| `o` product | 1024 -> 1024 | |
+| conv module (`pw1`, GLU, depthwise 9, BatchNorm, SiLU, `pw2`) | 1024 -> 2048 -> 1024 | |
+| LayerNorm | 1024, eps 1e-5, 5 per block | |
+| `project` (`encoder_projector`) | 1024 -> 640 | |
+| `predict` (LSTM 2 x 640 + projector) | [W_ih \| W_hh] 2560 x 1280 per layer | |
+| `joint` (`joint.head`) | 640 -> 1030 | |
+| greedy loop | blank 1024, durations {0..4}, cap 10 x frames - 1 | |
+
+## Layout
+
+| | |
+|---|---|
+| `parakeet_tdt_npu.cpp`, `../../include/models/parakeet_tdt/parakeet_tdt_npu.hpp` | the library's class: samples -> chunks of text and word times |
+| `audio/` | features and chunking, the encoder, the host products (`parakeet_tdt_gemm`), helpers and the safetensors reader |
+| `decoder/` | the TDT decoder and the detokenizer |
+| `test/` | standalone harness (own Makefile): traces in the scorer's layout (free and teacher-forced), the library's `transcribe()`, stage-by-stage comparison with goldens |
+| `tools/` | `make_package.py`: the transformers checkpoint -> the package |
+
+## Tests
+
+```bash
+cd test
+make run_manifest
+# stage by stage against goldens made with transformers (index.jsonl + fp32/<chunk>.npz: features, subsampling, block0 /
+# block11 / block23, joint_enc, the decoder trace with lstm_out and dec_out)
+./run_manifest <package> --goldens <goldens dir> --audio_dir <16 kHz wav dir>
+# a manifest (jsonl: id, set, path) -> traces: teacher-forced on a reference run, plus the free run's text
+./run_manifest <package> --manifest <manifest> --out <forced run> --forced <reference run> --free_out <free run>
+# the library's transcribe(): text and word times
+./run_manifest <package> --manifest <manifest> --out <run> --api
+```
+
+A run folder has `<chunk id>.npz` (`t`, `prev_token`, `token`, `duration`, `token_logits`, `duration_logits`, `n_frames`,
+`step_cap_hit`, `span`), `transcripts.jsonl`, `meta.json` and `timing.jsonl`. The manifest's audio is read as 16 kHz WAV;
+for other formats the harness reads `<audio dir>/<id>.wav`.
