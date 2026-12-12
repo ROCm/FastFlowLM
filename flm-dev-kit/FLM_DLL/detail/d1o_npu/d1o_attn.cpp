@@ -19,8 +19,8 @@ constexpr int ARG_O = 0, ARG_Q = 1, ARG_K = 2, ARG_V = 3;
 constexpr size_t MAX_APPS = 256;   // call layouts kept (one per request shape)
 }  // namespace
 
-d1o_attn::d1o_attn(npu_app_manager* mgr, std::mutex* npu_lock)
-    : mgr_(mgr), io_app_(mgr->create_app()), mu_(npu_lock ? *npu_lock : own_mu_) {}
+d1o_attn::d1o_attn(npu_app_manager* mgr, std::mutex* npu_lock, d1o_launch* ll)
+    : mgr_(mgr), ll_(ll && ll->ready ? ll : nullptr), io_app_(mgr->create_app()), mu_(npu_lock ? *npu_lock : own_mu_) {}
 
 void d1o_attn::reserve(int q_rows, int kv_rows) {
     if (q_.size() < (size_t)q_rows * D) {
@@ -69,7 +69,17 @@ void d1o_attn::run(const std::vector<seq_t>& seqs) {
     q_.sync_to_device((size_t)q_end * D);
     k_.sync_to_device((size_t)kv_end * D);
     v_.sync_to_device((size_t)kv_end * D);
-    app_for(seqs)(o_, q_, k_, v_);
+    npu_app& app = app_for(seqs);
+#if !defined(FLM_USE_HRX)
+    if (ll_) {
+        // window() waits, so no app of the window can be evicted from apps_ while it runs
+        std::vector<d1o_launch::hop> hops(1);
+        hops[0].to = "mm_then_attn";
+        hops[0].runs.push_back(app.create_run(o_, q_, k_, v_));
+        ll_->window(mgr_, hops, "attn_then_mm");
+    } else
+#endif
+        app(o_, q_, k_, v_);
     o_on_host_ = false;
     o_.sync_from_device((size_t)q_end * D);
 }

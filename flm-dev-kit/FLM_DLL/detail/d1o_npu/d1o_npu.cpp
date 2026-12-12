@@ -157,6 +157,7 @@ struct d1o_npu::Impl {
     float sc_b2 = 0;
 
     std::mutex npu_lock;
+    d1o_launch ll{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "D1O"};   // before attn, which points to it
     std::unique_ptr<d1o_gemm> gemm;
     std::unique_ptr<d1o_attn> attn;
     bool prof = false;
@@ -176,13 +177,23 @@ struct d1o_npu::Impl {
     std::string dump_dir;   // D1O_DUMP=<dir>: write the text rows after each stage as raw float32 (numerics bisection)
     std::set<std::string> host_attn;   // D1O_HOST_ATTN=trunk,head,headlast: those attention calls on the host (experiment)
 
+    /// D1O_DUMP_ONLY=<name>,<name>...: only those dumps (the others take time that can hide a race)
+    static bool dump_wanted(const std::string& name) {
+        static const std::set<std::string> only = [] {
+            std::set<std::string> s;
+            std::stringstream ss(std::getenv("D1O_DUMP_ONLY") ? std::getenv("D1O_DUMP_ONLY") : "");
+            for (std::string t; std::getline(ss, t, ',');) s.insert(t);
+            return s;
+        }();
+        return only.empty() || only.count(name);
+    }
     void dump(const std::string& name, const float* p, size_t n) const {
-        if (dump_dir.empty()) return;
+        if (dump_dir.empty() || !dump_wanted(name)) return;
         std::ofstream f(dump_dir + "/" + name + ".f32", std::ios::binary);
         f.write((const char*)p, (std::streamsize)(n * sizeof(float)));
     }
     void dump16(const std::string& name, const uint16_t* p, size_t n) const {
-        if (dump_dir.empty()) return;
+        if (dump_dir.empty() || !dump_wanted(name)) return;
         std::ofstream f(dump_dir + "/" + name + ".bf16", std::ios::binary);
         f.write((const char*)p, (std::streamsize)(n * sizeof(uint16_t)));
     }
@@ -236,8 +247,16 @@ d1o_npu::Impl::Impl(const std::string& model_dir, const std::string& xclbin_dir,
         for (std::string t; std::getline(ss, t, ',');) host_attn.insert(t);
     }
 
-    gemm = std::make_unique<d1o_gemm>(mgr->register_xclbin((fs::path(xclbin_dir) / "gemm.xclbin").string()), &npu_lock);
-    attn = std::make_unique<d1o_attn>(mgr->register_xclbin((fs::path(xclbin_dir) / "attn.xclbin").string()), &npu_lock);
+    npu_app_manager* gemm_mgr = mgr->register_xclbin((fs::path(xclbin_dir) / "gemm.xclbin").string());
+    gemm = std::make_unique<d1o_gemm>(gemm_mgr, &npu_lock);
+    // d1o.switches (FLM_Xclbin/LiquidAI/d1o_switches, built with this gemm.xclbin and attn.xclbin): the attention runs
+    // in the GEMM's context; runlists need preemption off
+    if (!mgr->is_preemption_enabled() && ll.ensure(gemm_mgr, (fs::path(xclbin_dir) / "d1o.switches").string())) {
+        header_print("d1o", "attention shares the GEMM hardware context (control-packet switches)");
+        attn = std::make_unique<d1o_attn>(gemm_mgr, &npu_lock, &ll);
+    } else {
+        attn = std::make_unique<d1o_attn>(mgr->register_xclbin((fs::path(xclbin_dir) / "attn.xclbin").string()), &npu_lock);
+    }
     head.resize(cfg.value("head_layers", 2));
     st_file st(dir / "model.safetensors");
     load(st, tc);
@@ -713,6 +732,8 @@ std::vector<std::vector<float>> d1o_npu::Impl::score(const float* prefix, int P,
     }
     const int T = t0.back();
 
+    // warm switches need the array to themselves from the first layer to the last (d1o_launch.hpp)
+    d1o_array_lock array(ll.ready);
     auto t_start = clk::now();
     media_t m;
     if (P > 0) trunk_media(prefix, P, m);

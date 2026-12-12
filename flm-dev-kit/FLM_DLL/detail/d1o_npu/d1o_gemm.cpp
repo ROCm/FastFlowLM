@@ -157,6 +157,16 @@ void pack_w(uint8_t* dst, const col_fn& col, const std::vector<int32_t>& perm, i
     }
 }
 
+/// Before every product into y: y's first page out of the host cache. Without it the NPU's write of the first line of y is
+/// sometimes lost: after the product (and its from-device sync, and another one 1 ms later) the host still reads the
+/// previous product's values there. Seen on the unfused FFN path in about 1 product of 100 (K 1024, N 1024 ones), each time
+/// a different layer, so the scores changed run to run. Flushing that line before the product fixes it; flushing x,
+/// a delay or a later re-sync do not. (d1o_attn keeps its output off offset 0 for the same reason: Q_ROW0.)
+template <class B>
+void flush_head(B& y) {
+    y.sync_range_to_device_exact(0, 4096);
+}
+
 }  // namespace
 
 d1o_gemm::d1o_gemm(npu_app_manager* mgr, std::mutex* npu_lock)
@@ -295,6 +305,7 @@ void d1o_gemm::run(const rows_fn& A, int M, std::initializer_list<out_t> outs) {
         for (const out_t& o : outs) {
             weight_t& w = *weights_[o.weight];
             const auto t2 = clk::now();
+            flush_head(y_);
             app_for((uint32_t)R, KC, (uint32_t)(w.n_pad / 1024))(y_, x_, w.w);
             const auto t3 = clk::now();
             const size_t ye = (size_t)rows16 * w.n_pad;
@@ -366,6 +377,7 @@ void d1o_gemm::run_ffn(const rows_fn& A, int M, int ffn0, int ffn1, int w2, floa
         int kc0 = 0;
         for (weight_t* w : g) {   // gate+up -> SwiGLU -> w2's A, hidden chunks [kc0, kc0 + N / 128)
             const auto t1 = clk::now();
+            flush_head(y_);
             app_for((uint32_t)R1, KC1, (uint32_t)(w->n_pad / 1024))(y_, x_, w->w);
             const auto t2 = clk::now();
             const size_t ye = (size_t)rows16 * w->n_pad;
@@ -381,6 +393,7 @@ void d1o_gemm::run_ffn(const rows_fn& A, int M, int ffn0, int ffn1, int w2, floa
         std::memset(x2_.data() + xb2, 0, xr2 - xb2);
         x2_.sync_to_device_bytes(xr2);
         const auto t4 = clk::now();
+        flush_head(y_);
         app_for((uint32_t)R2, KC2, (uint32_t)(d.n_pad / 1024))(y_, x2_, d.w);
         const auto t5 = clk::now();
         y_.sync_from_device_bytes((size_t)rows16 * d.n_pad * sizeof(u16));

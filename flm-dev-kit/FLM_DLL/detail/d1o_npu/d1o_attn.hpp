@@ -11,6 +11,9 @@
 /// ceil(S / 512) * 512 rows of K / V from its start (the caller lays sequences out that way); the keys past S are
 /// masked, and the caller zeroes them (a NaN there would still reach the output through P V). The trunk's 8 K/V heads
 /// are written twice by the caller (GQA). One sequence per call layout is generated once and cached.
+///
+/// With control-packet switches (d1o_launch.hpp) the manager is the GEMM's: each call is one window (cold_mm, the switch
+/// to the attention, the attention, the switch back), so the array stays the GEMM's between calls.
 #pragma once
 #include <map>
 #include <memory>
@@ -20,6 +23,7 @@
 
 #include "typedef.hpp"
 #include "npu_utils/npu_utils.hpp"
+#include "d1o_launch.hpp"
 
 class d1o_attn {
 public:
@@ -34,8 +38,9 @@ public:
     };
     static int pad(int n) { return (n + PAD - 1) / PAD * PAD; }
 
-    /// \param mgr the app manager of attn.xclbin; \param npu_lock as in d1o_gemm
-    explicit d1o_attn(npu_app_manager* mgr, std::mutex* npu_lock = nullptr);
+    /// \param mgr the app manager of attn.xclbin, or of gemm.xclbin with \p ll; \param npu_lock as in d1o_gemm
+    /// \param ll loaded switches (ready) for mgr's context: every call runs as a window; nullptr: attn.xclbin's own context
+    explicit d1o_attn(npu_app_manager* mgr, std::mutex* npu_lock = nullptr, d1o_launch* ll = nullptr);
     /// grows the buffers to q_rows (Q, O) and kv_rows (K, V) rows; their contents are then undefined
     void reserve(int q_rows, int kv_rows);
     uint16_t* q() { return (uint16_t*)q_.data(); }
@@ -52,6 +57,7 @@ private:
     npu_app& app_for(const std::vector<seq_t>& seqs);
 
     npu_app_manager* mgr_;
+    d1o_launch* ll_;
     npu_app io_app_;   // owns no sequence: creates the buffers
     std::map<std::vector<seq_t>, std::unique_ptr<npu_app>> apps_;
     buffer<bf16> q_, k_, v_, o_;
