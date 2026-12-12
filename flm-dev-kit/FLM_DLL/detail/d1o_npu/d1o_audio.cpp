@@ -28,9 +28,14 @@ constexpr int CH = 256, D = 512, HEADS = 8, HD = 64, FF = 2048, KER = 9, OUT = 1
 constexpr int F1 = 64, F2 = 32, F3 = 16;   // the mel's 128 bins after each stride-2 convolution
 constexpr float EPS = 1e-5f;               // LayerNorm and BatchNorm
 // relative positions: a clip has at most MAX_T rows, so i - j lies in [-(MAX_T - 1), MAX_T - 1]; position row R holds
-// i - j = MAX_T - 1 - R. POS_PITCH leaves room past the last row for the 16-wide loads of a row's last chunk.
-constexpr int MAX_T = 375, NPOS = 2 * MAX_T - 1, POS_PITCH = 768;
-static_assert(MAX_T - 1 + (MAX_T + 15) / 16 * 16 <= POS_PITCH, "row 0's last chunk of positions");
+// i - j = MAX_T - 1 - R. POS_PITCH leaves room past the last row for the 16-wide loads of a block's window (attention()):
+// from R = MAX_T - nr (a block of nr rows from row 0), rounded-up Tp + nr - 1 wide.
+constexpr int MAX_T = 375, NPOS = 2 * MAX_T - 1, POS_PITCH = 784;
+static_assert(MAX_T + (MAX_T + 15) / 16 * 16 + 14 <= POS_PITCH, "row 0's block window of positions");
+constexpr int ATT_RB = 4;   // attention query rows per block
+// row pitches of a block's scores (>= Tp) and position window (>= Tp + ATT_RB - 1 rounded up): multiples of 16 floats,
+// so every row stays 64-byte aligned for the aligned stores
+constexpr int S_LD = (MAX_T + 15) / 16 * 16, W_LD = (S_LD + ATT_RB - 1 + 15) / 16 * 16;
 constexpr double PI = 3.14159265358979323846;
 
 /// rows after a stride-2, pad-1, size-3 convolution (upstream's length update)
@@ -387,66 +392,103 @@ int d1o_audio::subsample(const float* mel, int L0) {
     return L3;
 }
 
+namespace {
+
+/// out[r][m] = sum over d of a[r][d] B[d * ldb + m] for the ATT_RB rows of a and m < n (n a multiple of 16), each sum
+/// in d order. The rows share every load of B (64 columns in 16 accumulators): one load per 4 FMAs, not one per FMA.
+void rows_times(const float (*a)[HD], const float* B, int ldb, int n, float* out, int ldo) {
+    int m = 0;
+    for (; m + 64 <= n; m += 64) {
+        __m512 acc[ATT_RB][4];
+        for (int r = 0; r < ATT_RB; ++r)
+            for (int c = 0; c < 4; ++c) acc[r][c] = _mm512_setzero_ps();
+        for (int d = 0; d < HD; ++d) {
+            __m512 b[4];
+            for (int c = 0; c < 4; ++c) b[c] = _mm512_loadu_ps(B + (size_t)d * ldb + m + 16 * c);
+            for (int r = 0; r < ATT_RB; ++r) {
+                const __m512 x = _mm512_set1_ps(a[r][d]);
+                for (int c = 0; c < 4; ++c) acc[r][c] = _mm512_fmadd_ps(x, b[c], acc[r][c]);
+            }
+        }
+        for (int r = 0; r < ATT_RB; ++r)
+            for (int c = 0; c < 4; ++c) _mm512_store_ps(out + (size_t)r * ldo + m + 16 * c, acc[r][c]);
+    }
+    for (; m < n; m += 16) {
+        __m512 acc[ATT_RB];
+        for (int r = 0; r < ATT_RB; ++r) acc[r] = _mm512_setzero_ps();
+        for (int d = 0; d < HD; ++d) {
+            const __m512 b = _mm512_loadu_ps(B + (size_t)d * ldb + m);
+            for (int r = 0; r < ATT_RB; ++r) acc[r] = _mm512_fmadd_ps(_mm512_set1_ps(a[r][d]), b, acc[r]);
+        }
+        for (int r = 0; r < ATT_RB; ++r) _mm512_store_ps(out + (size_t)r * ldo + m, acc[r]);
+    }
+}
+
+}  // namespace
+
 /// Transformer-XL attention of one layer: score(i, j) = ((q_i + u) k_j + (q_i + v) p_(i - j)) / 8 per head, softmax over
 /// j, times V. p of relative position i - j is row R = MAX_T - 1 - i + j of pos_t, so a row's position terms are one
-/// contiguous run of R: the same 16-wide loads as its keys (K is transposed to [h][d][j] for that).
+/// contiguous run of R (K is transposed to [h][d][j] to match). Query rows go in blocks of ATT_RB that share every key,
+/// position and value load; row i + 1's run of R starts one before row i's, so the block computes one window from its
+/// last row's start and each row reads it at its own offset.
 void d1o_audio::attention(const layer_t& L, const float* qkv, int T, float* o) const {
-    const int Tp = (T + 15) / 16 * 16;
+    const int Tp = (T + 15) / 16 * 16, blocks = (T + ATT_RB - 1) / ATT_RB;
     std::vector<float> kt((size_t)HEADS * HD * Tp, 0.f);
 #pragma omp parallel for num_threads(simd::threads())
     for (int hd = 0; hd < HEADS * HD; ++hd)
         for (int j = 0; j < T; ++j) kt[(size_t)hd * Tp + j] = qkv[(size_t)j * 3 * D + D + hd];
-#pragma omp parallel for collapse(2) num_threads(simd::threads()) schedule(static)
+    // dynamic: the cores differ in speed (and other work may share them); 8 heads x ~94 blocks are plenty of items
+#pragma omp parallel for collapse(2) num_threads(simd::threads()) schedule(dynamic, 2)
     for (int h = 0; h < HEADS; ++h)
-        for (int i = 0; i < T; ++i) {
-            alignas(64) float s[MAX_T + 16];
-            float qu[HD], qv[HD];
-            for (int d = 0; d < HD; ++d) {
-                const float q = qkv[(size_t)i * 3 * D + h * HD + d];
-                qu[d] = q + L.u[h * HD + d];
-                qv[d] = q + L.v[h * HD + d];
-            }
-            const float* K = &kt[(size_t)h * HD * Tp];
-            const float* P = &L.pos_t[(size_t)h * HD * POS_PITCH + (MAX_T - 1 - i)];
-            int j = 0;
-            for (; j + 64 <= Tp; j += 64) {   // 4 chunks of 16, key and position terms apart: 8 independent sums
-                __m512 ak[4], ap[4];
-                for (int c = 0; c < 4; ++c) ak[c] = ap[c] = _mm512_setzero_ps();
-                for (int d = 0; d < HD; ++d) {
-                    const __m512 bu = _mm512_set1_ps(qu[d]), bv = _mm512_set1_ps(qv[d]);
-                    for (int c = 0; c < 4; ++c) {
-                        ak[c] = _mm512_fmadd_ps(bu, _mm512_loadu_ps(K + (size_t)d * Tp + j + 16 * c), ak[c]);
-                        ap[c] = _mm512_fmadd_ps(bv, _mm512_loadu_ps(P + (size_t)d * POS_PITCH + j + 16 * c), ap[c]);
-                    }
+        for (int b = 0; b < blocks; ++b) {
+            const int i0 = b * ATT_RB, nr = std::min(ATT_RB, T - i0);
+            alignas(64) float s[ATT_RB][S_LD];   // scores, then probabilities
+            alignas(64) float w[ATT_RB][W_LD];   // the block's window of position terms
+            float qu[ATT_RB][HD], qv[ATT_RB][HD];
+            for (int r = 0; r < ATT_RB; ++r)
+                for (int d = 0; d < HD; ++d) {   // rows past the clip repeat its last row (computed, never stored)
+                    const float q = qkv[(size_t)(i0 + std::min(r, nr - 1)) * 3 * D + h * HD + d];
+                    qu[r][d] = q + L.u[h * HD + d];
+                    qv[r][d] = q + L.v[h * HD + d];
                 }
-                for (int c = 0; c < 4; ++c) _mm512_store_ps(s + j + 16 * c, _mm512_mul_ps(_mm512_add_ps(ak[c], ap[c]), _mm512_set1_ps(0.125f)));
-            }
-            for (; j < Tp; j += 16) {
-                __m512 ak = _mm512_setzero_ps(), ap = _mm512_setzero_ps();
-                for (int d = 0; d < HD; ++d) {
-                    ak = _mm512_fmadd_ps(_mm512_set1_ps(qu[d]), _mm512_loadu_ps(K + (size_t)d * Tp + j), ak);
-                    ap = _mm512_fmadd_ps(_mm512_set1_ps(qv[d]), _mm512_loadu_ps(P + (size_t)d * POS_PITCH + j), ap);
+            rows_times(qu, &kt[(size_t)h * HD * Tp], Tp, Tp, &s[0][0], S_LD);
+            // row r's R run starts at MAX_T - 1 - (i0 + r): (nr - 1 - r) past the window's start, the last row's
+            const int wn = (Tp + nr - 1 + 15) / 16 * 16;
+            rows_times(qv, &L.pos_t[(size_t)h * HD * POS_PITCH + (MAX_T - 1 - (i0 + nr - 1))], POS_PITCH, wn, &w[0][0], W_LD);
+            float inv[ATT_RB] = {};
+            for (int r = 0; r < ATT_RB; ++r) {
+                if (r >= nr) {
+                    std::memset(s[r], 0, sizeof(s[r]));
+                    continue;
                 }
-                _mm512_store_ps(s + j, _mm512_mul_ps(_mm512_add_ps(ak, ap), _mm512_set1_ps(0.125f)));
+                for (int j = 0; j < Tp; j += 16)
+                    _mm512_store_ps(s[r] + j, _mm512_mul_ps(_mm512_add_ps(_mm512_load_ps(s[r] + j), _mm512_loadu_ps(w[r] + j + nr - 1 - r)),
+                                                            _mm512_set1_ps(0.125f)));
+                float mx = s[r][0];   // (no -inf seed: built with -ffast-math)
+                for (int jj = 1; jj < T; ++jj) mx = std::max(mx, s[r][jj]);
+                __m512 sum = _mm512_setzero_ps();
+                for (int jj = 0; jj < Tp; jj += 16) {
+                    __m512 e = simd::exp(_mm512_sub_ps(_mm512_load_ps(s[r] + jj), _mm512_set1_ps(mx)));
+                    if (jj + 16 > T) e = _mm512_maskz_mov_ps((__mmask16)((1u << (T - jj)) - 1), e);   // the padding columns
+                    _mm512_store_ps(s[r] + jj, e);
+                    sum = _mm512_add_ps(sum, e);
+                }
+                inv[r] = 1.f / simd::hsum(sum);
             }
-            float mx = s[0];   // (no -inf seed: built with -ffast-math)
-            for (int jj = 1; jj < T; ++jj) mx = std::max(mx, s[jj]);
-            __m512 sum = _mm512_setzero_ps();
-            for (int jj = 0; jj < Tp; jj += 16) {
-                __m512 e = simd::exp(_mm512_sub_ps(_mm512_load_ps(s + jj), _mm512_set1_ps(mx)));
-                if (jj + 16 > T) e = _mm512_maskz_mov_ps((__mmask16)((1u << (T - jj)) - 1), e);   // the padding columns
-                _mm512_store_ps(s + jj, e);
-                sum = _mm512_add_ps(sum, e);
-            }
-            const __m512 inv = _mm512_set1_ps(1.f / simd::hsum(sum));
-            __m512 acc[HD / 16];
-            for (int c = 0; c < HD / 16; ++c) acc[c] = _mm512_setzero_ps();
+            __m512 acc[ATT_RB][HD / 16];
+            for (int r = 0; r < ATT_RB; ++r)
+                for (int c = 0; c < HD / 16; ++c) acc[r][c] = _mm512_setzero_ps();
             for (int jj = 0; jj < T; ++jj) {
-                const __m512 a = _mm512_set1_ps(s[jj]);
                 const float* v = qkv + (size_t)jj * 3 * D + 2 * D + h * HD;
-                for (int c = 0; c < HD / 16; ++c) acc[c] = _mm512_fmadd_ps(a, _mm512_loadu_ps(v + 16 * c), acc[c]);
+                __m512 vv[HD / 16];
+                for (int c = 0; c < HD / 16; ++c) vv[c] = _mm512_loadu_ps(v + 16 * c);
+                for (int r = 0; r < ATT_RB; ++r) {
+                    const __m512 a = _mm512_set1_ps(s[r][jj]);
+                    for (int c = 0; c < HD / 16; ++c) acc[r][c] = _mm512_fmadd_ps(a, vv[c], acc[r][c]);
+                }
             }
-            for (int c = 0; c < HD / 16; ++c) _mm512_storeu_ps(o + (size_t)i * D + h * HD + 16 * c, _mm512_mul_ps(acc[c], inv));
+            for (int r = 0; r < nr; ++r)
+                for (int c = 0; c < HD / 16; ++c) _mm512_storeu_ps(o + (size_t)(i0 + r) * D + h * HD + 16 * c, _mm512_mul_ps(acc[r][c], _mm512_set1_ps(inv[r])));
         }
 }
 
