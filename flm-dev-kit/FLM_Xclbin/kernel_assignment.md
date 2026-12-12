@@ -1006,8 +1006,8 @@ package's RTP addresses built in (the lock's `xclbins-cohere_asr_encoder_switche
 
 On Linux with XRT the encoder's 24 Conformer blocks run on `block_fused.xclbin` (two array runs per block, the rel_pos
 attention core on the host between them); the features, the subsampling and the joint projection stay on the host. The
-greedy TDT loop runs on the host by default; with `PARAKEET_DECODER=npu` it runs on the array in its own hardware
-context, on `dec_loop.xclbin` (paths (a) and (b)) or `dec_loop_e.xclbin` (path E'). On HRX and Windows the encoder runs
+greedy TDT loop runs on the array by default on Linux XRT, in its own hardware context, on `dec_loop_e.xclbin` (path
+E', the default) or `dec_loop.xclbin` (paths (a) and (b)); `PARAKEET_DECODER=host` keeps it on the host. On HRX and Windows the encoder runs
 on the host unless `PARAKEET_ENCODER=npu`, and the NPU decoder uses path (b) on HRX. See
 `FLM_DLL/detail/parakeet_tdt_npu/README.md`. The weights are the bf16 safetensors checkpoint, packed to bfp16 at load.
 

@@ -51,14 +51,20 @@ bool env_on(const char* name) {
     return v && *v && std::strcmp(v, "0") != 0;
 }
 
-/// PARAKEET_DECODER: host (default) or npu; inside npu, PARAKEET_NPU_EPRIME=1 -> E', else PARAKEET_NPU_CTRL=1 -> (a),
-/// else (b)
+/// PARAKEET_DECODER: npu (default on Linux XRT) or host (default elsewhere); inside npu, E' unless
+/// PARAKEET_NPU_EPRIME=0, then PARAKEET_NPU_CTRL=1 -> (a), else (b)
 std::string decoder_mode() {
     const char* e = std::getenv("PARAKEET_DECODER");
-    return e && *e ? e : "host";
+    if (e && *e) return e;
+#if defined(__linux__) && !defined(FLM_USE_HRX)
+    return "npu";
+#else
+    return "host";
+#endif
 }
 parakeet_tdt_dec_npu::path decoder_path() {
-    if (env_on("PARAKEET_NPU_EPRIME")) return parakeet_tdt_dec_npu::path::e;
+    const char* e = std::getenv("PARAKEET_NPU_EPRIME");
+    if (!(e && *e) || env_on("PARAKEET_NPU_EPRIME")) return parakeet_tdt_dec_npu::path::e;
     if (env_on("PARAKEET_NPU_CTRL")) return parakeet_tdt_dec_npu::path::a;
     return parakeet_tdt_dec_npu::path::b;
 }
@@ -130,7 +136,7 @@ parakeet_tdt_npu::parakeet_tdt_npu(npu_xclbin_manager* npu, const std::string& m
             dp = parakeet_tdt_dec_npu::path::b;
         }
 #endif
-        if (dmode == "host") I->why_not_npu_decoder = "PARAKEET_DECODER=host (the default)";
+        if (dmode == "host") I->why_not_npu_decoder = "PARAKEET_DECODER=host";
         else if (!npu) I->why_not_npu_decoder = "no NPU";
         else {
             try {

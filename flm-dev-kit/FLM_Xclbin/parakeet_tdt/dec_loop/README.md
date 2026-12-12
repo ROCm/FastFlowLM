@@ -8,13 +8,13 @@
 The Parakeet-TDT greedy decoder loop on the array: one launch runs many decoder steps (the 2-layer LSTM predictor,
 the projector, the joint head, the token and duration argmax, the frame skip) and returns only tokens and durations.
 The engine (`FLM_DLL/detail/parakeet_tdt_npu/npu/parakeet_tdt_dec_npu`) packs the weights, writes the launch
-sequences and runs it with `PARAKEET_DECODER=npu`. It uses all 32 cores and all 8 memtiles, so it runs in its own
+sequences and runs it (the default on Linux XRT; `PARAKEET_DECODER=host` keeps the loop on the host). It uses all 32 cores and all 8 memtiles, so it runs in its own
 hardware context next to the encoder's (`block_fused`).
 
 | xclbin | paths | |
 |---|---|---|
-| `dec_loop.xclbin` | (b) default, (a) `PARAKEET_NPU_CTRL=1` | (b): the host gives K weight laps per launch; (a): the hub starts each lap with control packets |
-| `dec_loop_e.xclbin` | E' `PARAKEET_NPU_EPRIME=1` | as (a), and W_ih0 . emb[token] comes per token from a table in DDR (no embedding table in L2) |
+| `dec_loop.xclbin` | with `PARAKEET_NPU_EPRIME=0`: (b), or (a) with `PARAKEET_NPU_CTRL=1` | (b): the host gives K weight laps per launch; (a): the hub starts each lap with control packets |
+| `dec_loop_e.xclbin` | E' (default) | as (a), and W_ih0 . emb[token] comes per token from a table in DDR (no embedding table in L2) |
 
 | file | |
 |---|---|
@@ -60,4 +60,4 @@ Peano only:
     ./run.exe --model <package> --xclbin_dir build/g1/xclbins --enc <dir of npz with joint_enc> [--path b|a|e] [--reps 3]
 
 The npz files come from the engine harness (`test/run_manifest ... PARAKEET_DUMP_ENC=<dir>`). The engine's harness
-runs the full gates (`PARAKEET_DECODER=npu`, teacher-forced and free traces).
+runs the full gates (NPU decoder, teacher-forced and free traces).

@@ -21,8 +21,8 @@ NPU (`npu/`, kernel `FLM_Xclbin/parakeet_tdt/block_fused`, `block_fused.xclbin` 
 to 384 frames (30 s). Per block, two array runs (run A: ff1, LN, qkv; run B: o, conv module, ff2, the LNs and
 residuals) with the rel_pos attention core between them on the host in fp32. The weights are packed to bfp16 once at
 load; the block input and output stay in an NPU buffer between blocks. Features, subsampling and the joint projection
-stay on the host. The decoder runs on the host by default; with `PARAKEET_DECODER=npu` the greedy TDT loop runs on the
-array (`npu/parakeet_tdt_dec_npu`, kernel `FLM_Xclbin/parakeet_tdt/dec_loop`): one launch runs many steps (LSTM,
+stay on the host. On Linux (XRT) the greedy TDT loop runs on the array by default (`PARAKEET_DECODER=host` keeps it on
+the host; HRX and Windows use the host by default) (`npu/parakeet_tdt_dec_npu`, kernel `FLM_Xclbin/parakeet_tdt/dec_loop`): one launch runs many steps (LSTM,
 projector, joint, argmax, frame skip) and returns only tokens and durations. It uses the whole array, so it has its own
 hardware context next to the encoder's (each chunk switches twice). Each stage is its own function:
 
@@ -45,9 +45,9 @@ hardware context next to the encoder's (each chunk switches twice). Each stage i
 | `PARAKEET_THREADS` | 1 .. (half the logical CPUs) | threads of the host kernels |
 | `PARAKEET_ENCODER` | `npu` (default on Linux when `block_fused.xclbin` loads), `host` | where the 24 blocks run; the engine logs one line when it falls back to the host |
 | `PARAKEET_FEATURES` | `fast` (default), `exact` | front end: `audio/parakeet_tdt_fe_fast.hpp` (batched FFT, AVX-512) or the plain reference code |
-| `PARAKEET_DECODER` | `host` (default), `npu` | where the greedy TDT loop runs; the engine logs one line when it falls back to the host |
-| `PARAKEET_NPU_EPRIME` | `0` (default), `1` | NPU decoder path E' (`dec_loop_e.xclbin`): W_ih0 . emb[token] from a table built at load, fetched per token by a hub-written shim BD |
-| `PARAKEET_NPU_CTRL` | `0` (default), `1` | NPU decoder path (a) (`dec_loop.xclbin`): the hub starts each weight lap with control packets; without E' or (a), path (b): the host gives K laps per launch (no control packets; the only path on HRX) |
+| `PARAKEET_DECODER` | `npu` (default on Linux XRT), `host` (default elsewhere) | where the greedy TDT loop runs; the engine logs one line when it falls back to the host |
+| `PARAKEET_NPU_EPRIME` | `1` (default), `0` | NPU decoder path E' (`dec_loop_e.xclbin`): W_ih0 . emb[token] from a table built at load, fetched per token by a hub-written shim BD |
+| `PARAKEET_NPU_CTRL` | `0` (default), `1` | with `PARAKEET_NPU_EPRIME=0`: NPU decoder path (a) (`dec_loop.xclbin`): the hub starts each weight lap with control packets; without E' or (a), path (b): the host gives K laps per launch (no control packets; the only path on HRX) |
 | `PARAKEET_PIPELINE` | `0` (default), `1` | with the host decoder: decode chunk i on a second thread while chunk i + 1 is encoded (no buffers shared; same text) |
 | `PARAKEET_NPU_TIMEOUT_MS` | ms (5000) | an array run or decoder launch that takes longer is aborted (an aborted run counts as failed even if it completes); the chunk runs once more, then the host takes over for the rest of the engine's life |
 
@@ -154,7 +154,7 @@ make run_manifest
 ./run_manifest <package> --manifest <manifest> --xclbin_dir <dir> --bench <id> [--bench_seconds 30] [--iters 10]
 # whole transcribe() of one file (wall, features, encoder, decoder):
 ./run_manifest <package> --manifest <manifest> --xclbin_dir <dir> --bench <id> --api [--bench_seconds 30] [--iters 10]
-# NPU decoder: PARAKEET_DECODER=npu (+ PARAKEET_NPU_EPRIME=1 or PARAKEET_NPU_CTRL=1) with --xclbin_dir <dir with
+# NPU decoder (default with --xclbin_dir; E', or PARAKEET_NPU_EPRIME=0 [+ PARAKEET_NPU_CTRL=1]); <dir with
 # block_fused.xclbin, dec_loop.xclbin, dec_loop_e.xclbin>; forced traces then come from the array as well
 # soak options: --abort_every N --abort_us U (abort an array run of every N-th chunk), --gap_every N --gap_s S (idle),
 # --dec_abort_every N --dec_abort_us U (abort the decoder launch of every N-th chunk), --dec_reps N (warm repeats)

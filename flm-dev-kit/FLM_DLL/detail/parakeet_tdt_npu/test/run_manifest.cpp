@@ -3,7 +3,7 @@
 
 /// \file run_manifest.cpp
 /// \brief Standalone harness of the Parakeet-TDT engine: features, encoder (on the host, or its blocks on the NPU with
-///        --xclbin_dir), TDT decoder on the host (or on the NPU with PARAKEET_DECODER=npu and --xclbin_dir).
+///        --xclbin_dir), TDT decoder on the NPU with --xclbin_dir (PARAKEET_DECODER=host: on the host).
 ///
 ///   run_manifest MODEL_DIR --manifest M.jsonl --out RUN [--audio_dir D] [--forced REF_RUN [--free_out RUN2]] [--no_logits]
 ///                [--only id,id] [--limit N]
@@ -14,8 +14,8 @@
 ///       goes to --free_out (text and path, no logits).
 ///   run_manifest MODEL_DIR --manifest M.jsonl --out RUN --api [...]
 ///       The library's own transcribe() (chunks, text, word times): transcripts.jsonl and words.jsonl.
-///   [--xclbin_dir X]: the encoder's blocks on the NPU (X/block_fused.xclbin; PARAKEET_ENCODER=host keeps the host); with
-///       PARAKEET_DECODER=npu also the decoder loop (X/dec_loop.xclbin or X/dec_loop_e.xclbin, PARAKEET_NPU_EPRIME /
+///   [--xclbin_dir X]: the encoder's blocks on the NPU (X/block_fused.xclbin; PARAKEET_ENCODER=host keeps the host),
+///       and the decoder loop unless PARAKEET_DECODER=host (X/dec_loop_e.xclbin E' by default; PARAKEET_NPU_EPRIME=0 +
 ///       PARAKEET_NPU_CTRL pick the path); forced traces then come from the array too
 ///   [--dec_abort_every N --dec_abort_us U]: soak test, abort the decoder launch of every N-th chunk U us after its start
 ///   [--dec_reps N]: decode every chunk N more times on the NPU (warm launches; the minimum goes to timing.jsonl)
@@ -128,7 +128,7 @@ struct engine {
             enc_npu = std::make_unique<parakeet_tdt_enc_npu>(npu.get(), xclbin_dir + "/block_fused.xclbin", f, *enc);
         }
         const char* d = std::getenv("PARAKEET_DECODER");
-        if (!xclbin_dir.empty() && d && std::string(d) == "npu") {
+        if (!xclbin_dir.empty() && !(d && *d && std::string(d) == "host")) {
             if (!device) {
                 device = std::make_unique<xrt::device>(0);
                 npu = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, device.get(), false);
@@ -137,7 +137,8 @@ struct engine {
                 const char* v = std::getenv(n);
                 return v && *v && std::string(v) != "0";
             };
-            const auto p = on("PARAKEET_NPU_EPRIME") ? parakeet_tdt_dec_npu::path::e
+            const char* ep = std::getenv("PARAKEET_NPU_EPRIME");
+            const auto p = !(ep && *ep) || on("PARAKEET_NPU_EPRIME") ? parakeet_tdt_dec_npu::path::e
                            : on("PARAKEET_NPU_CTRL") ? parakeet_tdt_dec_npu::path::a
                                                      : parakeet_tdt_dec_npu::path::b;
             dec_npu = std::make_unique<parakeet_tdt_dec_npu>(npu.get(), xclbin_dir, f, dec->config(), p);
