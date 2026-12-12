@@ -20,6 +20,7 @@ Browse detailed NPU benchmark results for each major model family supported by F
 - [Qwen4](qwen4_results/) (FLM v1.0.15 or later; `qwen4-lowmem:35b-a3b` and `qwen4-dflash2:35b-a3b` v1.0.16 or later)
 - [gpt-oss](gpt-oss_results/)
 - [Decision 3.0 (d3)](d3_results/)
+- [Decision d1 (d1-omni)](d1_results/) (FLM v1.0.16 or later)
 - [LiquidAI/LFM2](lfm2_results/)
 - [LiquidAI/LFM3](lfm3_results/) (`lfm3-dspark:1.7b` FLM v1.0.16 or later)
 - [Microsoft/Phi4](phi4_results/)

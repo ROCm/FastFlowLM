@@ -222,12 +222,12 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
                     lock_release(x_cons_lock, 1)
                 return f
 
-            # vision: a buffer holds 16 m8 groups x [r 8][k 256] bf16 (128 words a row); each chunk goes out as
-            # [kt 32][r 8][k 8]
+            # VISION (x in bf16): a buffer holds 16 m8 groups x [r 8][k 256] bf16 (128 words a row); each chunk
+            # goes out as [kt 32][r 8][k 8]
             def x_out(b):
                 def f():
                     lock_acquire(x_cons_lock, 1)
-                    if mctx.vision:
+                    if mctx.x_bf16:
                         dma_bd_compat(x_buffers[b], offset = 0, len = mctx.x_slice_words,
                                       dimensions = [(m_core // 8, 8 * 128), (32, 4), (8, 128), (4, 1)])
                     else:

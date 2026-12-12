@@ -635,7 +635,9 @@ ENGINES = {
     ("inkling2",):                           ("inkling-2", "inkling-2-dflash2"),
     ("gpt_oss",):                            ("gpt-oss",),
     ("lfm2",):                               ("lfm2", "lfm2.5-tk"),
-    ("lfm3",):                               ("lfm3", "lfm3-dspark"),
+    # d1 (LiquidAI d1-Omni) runs its one-pass decision backbone on the lfm3 engine.
+    ("lfm3",):                               ("lfm3", "lfm3-dspark", "d1"),
+    ("d1",):                                 ("d1",),
     ("nanbeige",):                           ("nanbeige",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
@@ -677,8 +679,12 @@ SUBSYSTEMS = (
     ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
      ("embed-gemma",)),
+    # d1's own contract and model (first match wins: before the shared decision code)
+    ("d1 decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/d1_"
+     r"|src/include/models/d1/|src/test/d1_contract/", ("d1",)),
     ("decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/"
-     r"|src/include/decision_model\.hpp$|src/test/d3_video/fixtures/", ("d3",)),
+     r"|src/include/decision_model\.hpp$", ("d3", "d1")),
+    ("d3 video fixtures", r"src/test/d3_video/fixtures/", ("d3",)),
     # src/detail builds the gemma4e engine from source; gemma4e_flash
     # includes it.
     ("gemma4e engine source", r"src/detail/", ("gemma4e", "gemma4e-flash")),
@@ -767,7 +773,8 @@ def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
     """The suites that exercise models of these families."""
     out = set()
     for fam in families:
-        if fam == "d3":
+        if fam in ("d3", "d1"):
+            # decision models answer System One requests only, never chat
             out.add("decision")
         elif fam == "embed-gemma":
             out.add("embedding")

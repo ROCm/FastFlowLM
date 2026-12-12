@@ -144,6 +144,7 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
     known_non_chat = [
         ("d3:mini", "/v1/systemone"),
         ("d3", "/v1/systemone"),
+        ("d1-omni:2b", "/v1/systemone"),
         ("whisper-v3:turbo", "/v1/audio/transcriptions"),
         ("whisper-v3", "/v1/audio/transcriptions"),
         ("whisper:medium", "/v1/audio/transcriptions"),

@@ -919,6 +919,24 @@ and the target's eight-row path uses `verify.xclbin` and `lm_head_8.xclbin`.
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `verify.xclbin` | `xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B` | Peano |
 
+#### `d1-omni:2b` → `D1-Omni-2B-NPU2`
+
+LiquidAI d1-Omni-2B is a one-pass decision model on the `lfm3:1.7b` backbone (13 conv, 6 full-attention and 5
+sliding-window attention layers), served by the `lfm3_npu` engine. Its full-attention layers use a set mask (a state
+row sees every token; a question row sees the state and its own question, not the other questions), so attention is
+its own kernel, and its matmuls are the acc16 build with bfp16 weights and bfp16 activations (`TEXT_W16`).
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-LiquidAI_d1_set_attention` | Peano |
+| `d1.switches` | `xclbins-LiquidAI_d1_switches` | Peano |
+| `mm.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16` | Peano |
+
+`d1.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let attention run in the
+hardware context of `mm.xclbin` (about 0.1 ms per switch instead of ~2.7 ms for a second context); see
+`LiquidAI/d1_switches/README.md`. The engine uses it when it is in the folder and preemption is off; `D1_NO_SWITCH=1`
+turns it off.
+
 #### `phi4-mini-it:4b` → `Phi4-mini-Instruct-NPU2`
 
 | Kernels | Artifacts | Compiler |

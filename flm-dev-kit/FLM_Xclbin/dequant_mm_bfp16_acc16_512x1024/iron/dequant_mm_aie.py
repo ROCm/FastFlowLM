@@ -5,6 +5,8 @@
 # 256 k slices. x comes from DDR already in bfp16 tiles ([M/8][K/8][72 B]), weights in the device Q4_K layout.
 # VISION (argument): bf16 weights pre-packed by the host into the cores' bfp16 half regions, plus a bias; x in bf16
 # (row major [M][K]), converted to bfp16 on the cores.
+# TEXT_W16 (argument): the VISION weights with the TEXT x (bfp16 tiles, act 5 / x_hid chains), for models whose
+# sensitive layers need more than 4-bit weights.
 
 import sys
 import numpy as np
@@ -17,7 +19,9 @@ from utils import connect_dma, generate_tile_map, mlir_context
 from dequant_mm_tile import dequant_mm_memtile, dequant_mm_tile
 
 
-def flow_arch(vision):
+def flow_arch(model_type):
+    vision = model_type in ("VISION", "TEXT_W16")   # pre-packed bfp16 weights + bias
+    x_bf16 = model_type == "VISION"                 # x in bf16, converted on the cores
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
@@ -28,7 +32,7 @@ def flow_arch(vision):
 
     tile_bytes = 72                                       # one bfp16 8x8 tile
     x_chunk_bytes = (k_slice // 8) * tile_bytes           # one m8 row group x 256 k = 2304 B
-    if vision:
+    if x_bf16:
         x_chunk_bytes = 8 * k_slice * 2                   # in bf16: 4096 B
     qw_block_bytes = 4736                                 # one Q4_K block: 32 rows x 256 k
     w_bytes = 4 * 16 * 4 * tile_bytes                     # 4 half regions [kt 16][n8 4] = 18432 B
@@ -61,6 +65,7 @@ def flow_arch(vision):
             mctx.parameter('x_slice_words', (m_core // 8) * x_chunk_bytes // 4)
             mctx.parameter('qw_slice_words', qw_slice_words)
             mctx.parameter('vision', vision)
+            mctx.parameter('x_bf16', x_bf16)
             mctx.parameter('w_bytes', w_bytes)
 
             # dequant scale / min tables of one group (ping-pong pair), [8][64] bf16
@@ -114,4 +119,4 @@ def flow_arch(vision):
 
 
 if __name__ == "__main__":
-    flow_arch(len(sys.argv) > 1 and sys.argv[1] == "VISION")
+    flow_arch(sys.argv[1] if len(sys.argv) > 1 else "TEXT")

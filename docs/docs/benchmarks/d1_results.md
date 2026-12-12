@@ -1,0 +1,77 @@
+---
+layout: docs
+title: Decision d1 (d1-omni)
+parent: Benchmarks
+nav_order: 20
+---
+
+## ⚡ d1-omni:2b on the NPU
+
+Accuracy and latency of `d1-omni:2b` (LiquidAI/d1-Omni-2B revision `a0b7ef8e`, package D1-Omni-2B-NPU2) served by
+FastFlowLM 1.0.16.
+
+> **Note:**
+> - AMD Ryzen AI MAX+ PRO 395 (Strix Halo, XDNA 2 NPU), 128 GB, Ubuntu 24.04, XRT, FLM's default NPU power mode (Performance).
+> - Latency is per request over HTTP on an otherwise idle machine, median of 7 (1-question rows: median of 5; 32,768 tokens: 3).
+
+### Accuracy against the upstream BF16 model
+
+Same top answer as the upstream BF16 model run with its own code, on 165 requests covering every question type, with
+and without media:
+
+| Requests | Answers | Same answer | Ties excluded |
+|---|---:|---:|---:|
+| Text only (111 requests) | 264 | 98.5% | 99.6% |
+| With pictures, audio clips or spoken questions (54 requests) | 199 | 96.5% | 96.9% |
+| of which audio clips and spoken questions (27 requests) | 84 | 100% | 100% |
+
+An estimate (`number` with `range`) counts as the same answer within 5% of the reference interval's width, a box at an
+overlap (IoU) of 0.9 or more. All yes / no, choice and score answers with pictures or audio agree (one choice is a near
+tie); the misses with pictures are one count estimate, one single box of 21 and four box lists of 12. The answer
+probabilities differ from the reference by about 0.01 on average.
+
+The answers do not depend on what else the server does: every request repeated 10 times (up to 32,768 tokens, with
+pictures and audio), in any order after other requests, during a 20-minute run of 8 clients that hang up at random, and
+next to two chat models in the same server gives bit-identical answers. The XRT and HRX builds give bit-identical
+answers.
+
+### Latency
+
+Text:
+
+| Request | Input tokens | Median latency |
+|---|---:|---:|
+| 1 question | 59 | 80 ms |
+| 1 question | 121 | 81 ms |
+| 1 question | 1,027 | 211 ms |
+| 5 questions | 1,199 | 225 ms |
+| 1 question | 2,137 | 351 ms |
+| 5 questions | 2,107 | 373 ms |
+| 16 questions | 2,692 | 458 ms |
+| 1 question | 4,234 | 673 ms |
+| 5 questions | 5,844 | 0.99 s |
+| 1 question | 8,431 | 1.41 s |
+| 5 questions | 11,315 | 2.19 s |
+| 1 question | 16,820 | 3.41 s |
+| 1 question | 32,768 | 8.99 s |
+
+Pictures and audio:
+
+| Request | Input tokens | Median latency |
+|---|---:|---:|
+| a 639 × 480 picture, 3 questions (choice, estimate, box) | 462 | 177 ms |
+| an 800 × 600 picture, 5 questions | 884 | 310 ms |
+| a 640 × 480 picture, 20 questions | 1,625 | 419 ms |
+| a 4 s clip as a waveform, 2 questions | 113 | 123 ms |
+| a 4 s clip, 3 questions | 152 | 110 ms |
+| a speech recording (WAV file), 3 questions | 220 | 122 ms |
+| 1 spoken question | 63 | 115 ms |
+| a 640 × 480 picture and a spoken order, 6 questions | 644 | 276 ms |
+
+No tokens are generated, so a request's time follows its input tokens rather than the number of questions: 16
+questions in 2,692 tokens take 458 ms, 1 question in 2,137 tokens 351 ms. On top of its tokens, a 639 × 480 picture costs about 90 ms (decoding and the vision tower: 177 ms against 90 ms for text of the same
+462 tokens) and a 4 s clip sent as a waveform about 55 ms (reading its 64,000 numbers, resampling and the audio
+encoder). The first request after `flm serve` is ready takes 233 ms (steady state 83 ms).
+
+Resident memory of the server: 3.2 GB after loading, about 4.2 GB in use and up to 4.9 GB with 32,768-token requests in
+the mix; 1,500 requests each of text, pictures, audio and hung-up connections add nothing.

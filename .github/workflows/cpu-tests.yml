@@ -68,6 +68,21 @@ jobs:
           cmake --build build-d3-contract -j"$(nproc)"
           ctest --test-dir build-d3-contract --output-on-failure
 
+  # d1 System One contract (src/common/decision/d1_*): Python str/re and parsing.py semantics, and
+  # the package's prompts, sequences, slots, refusals and answers. CPU only, no NPU.
+  d1-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the d1 contract tests
+        run: |
+          cmake -S src/test/d1_contract -B build-d1-contract -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-d1-contract -j"$(nproc)"
+          ctest --test-dir build-d1-contract --output-on-failure
+
   # continue_final_message (src/common/chat): where the prompt is cut on the template shapes the
   # models ship, and how the output parser reads the continued text. CPU only, no NPU.
   chat-continue:

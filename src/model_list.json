@@ -1963,6 +1963,41 @@
                 "footprint": 15.4
             }
         },
+        "d1-omni": {
+            "2b": {
+                "supported_platforms": ["aie2p"],
+                "name": "D1-Omni-2B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/D1-Omni-2B-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/D1-Omni-2B-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/D1-Omni-2B-NPU2",
+                "size": 4084926669,
+                "flm_min_version": "1.0.16",
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "vision_weight.q4nx",
+                    "audio_weight.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja",
+                    "calibration.json",
+                    "processor_config.json"
+                ],
+                "default_context_length": 32768,
+                "max_prefill_len": 32768,
+                "details": {
+                    "format": "NPU2",
+                    "family": "d1",
+                    "think": false,
+                    "parameter_size": "2B",
+                    "quantization_level": "BFP16"
+                },
+                "label":[
+                    "decision"
+                ],
+                "footprint": 4.2
+            }
+        },
         "whisper-v3": {
             "turbo": {
                 "supported_platforms": ["aie2p"],

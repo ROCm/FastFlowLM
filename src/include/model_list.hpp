@@ -254,7 +254,7 @@ class model_list {
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
                 if (flm::is_whisper_family(model_type)) continue;
                 else if (model_type == "embed-gemma") continue;
-                else if (model_type == "d3") continue;   // decision models answer /v1/systemone only
+                else if (model_type == "d3" || model_type == "d1-omni") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, model_info] : model_subset.items()) {
                     nlohmann::json model_entry = {
                         {"name", model_type + ":" + size},
@@ -332,7 +332,7 @@ class model_list {
                 record.audio = true;
                 return record;
             }
-            if (family == "d3") return record;   // decision models answer /v1/systemone only
+            if (family == "d3" || family == "d1") return record;   // decision models answer /v1/systemone only
 
             record.completion = true;
             record.tools = flag(model_info, "tools");
@@ -386,7 +386,7 @@ class model_list {
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
                 if (flm::is_whisper_family(model_type)) continue;
                 else if (model_type == "embed-gemma") continue;
-                else if (model_type == "d3") continue;   // decision models answer /v1/systemone only
+                else if (model_type == "d3" || model_type == "d1-omni") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, catalog_entry] : model_subset.items()) {
                     // the entry as get_model_info resolves it, so the listing
                     // describes the source the loader will use

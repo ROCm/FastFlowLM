@@ -44,6 +44,7 @@ class ModelArch(IntEnum):
     MINICPM_V_1B_Q80 = auto()
     QWEN4_A3B = auto()
     LFM3_DSPARK = auto()
+    D1_OMNI = auto()
     GEMMA4_MTP = auto()
 
 
@@ -101,6 +102,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.INKLING2_DFLASH2: [],
     # Read from the HF safetensors by convert_lfm3_dspark.py.
     ModelArch.LFM3_DSPARK: [],
+    # Read from the HF safetensors by convert_d1_omni.py.
+    ModelArch.D1_OMNI: [],
     # MiniCPM5-15B-A2.5B reports general.architecture = "minicpm5_moe".
     ModelArch.MINICPM5_MOE: ["minicpm5_moe", "minicpm5"],
     # Qwen4-35B-A3B reports general.architecture = "qwen4exp"; its mmproj ("clip", no basename) is
@@ -145,6 +148,7 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.INKLING2_LOOP: "inkling2_loop.json",
     ModelArch.INKLING2_DFLASH2: "inkling2_dflash2.json",
     ModelArch.LFM3_DSPARK: "lfm3_dspark.json",
+    ModelArch.D1_OMNI: "d1_omni.json",
     ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
     ModelArch.QWEN4_A3B: "qwen4_a3b.json",
     ModelArch.GEMMA4_MTP: "gemma4_mtp.json",

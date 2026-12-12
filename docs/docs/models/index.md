@@ -29,6 +29,7 @@ has_children: true
 - [Whisper](whisper/) (`whisper:medium` FLM v1.0.16 or later)
 - [EmbeddingGemma](embeddinggemma/)
 - [Decision 3.0 (d3)](d3/)
+- [Decision d1 (d1-omni)](d1/) (FLM v1.0.16 or later)
 - [SmolVLA](smolvla/)
 - [Hy-MT2](hy-mt2/)
 - [Hy-MT3](hy-mt3/) (FLM v1.0.14 or later)
