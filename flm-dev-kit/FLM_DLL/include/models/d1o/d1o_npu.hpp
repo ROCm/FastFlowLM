@@ -10,7 +10,8 @@
 /// kept and every question's text reads them. The decision head (2 transformer layers and a scoring MLP) reads the
 /// text positions of each question.
 ///
-/// Images become the prefix through a SigLIP2 NaFlex tower and a pixel-unshuffle projector (encode_crops).
+/// Images become the prefix through a SigLIP2 NaFlex tower and a pixel-unshuffle projector (encode_crops); audio through
+/// a log-mel front end, a FastConformer, an adapter and a residual correction (encode_audio).
 ///
 /// Matrix products and attention run on the NPU; norms, the short convolution, RoPE and the scoring MLP run on the host.
 #pragma once
@@ -60,6 +61,14 @@ public:
     /// \brief the media prefix of image crops (each image's tiles, then its thumbnail; images in order): (ph / 2) x (pw / 2)
     ///        rows of hidden_size() per crop. The vision weights load on the first call.
     std::vector<float> encode_crops(const std::vector<d1o_crop>& crops);
+
+    /// whether the package holds the audio encoder
+    bool has_audio() const;
+    /// the prefix rows of a clip of n samples (one per 80 ms, of at most 30 s, at least 0.5 s)
+    static int audio_rows(size_t n);
+    /// \brief the media prefix of an audio clip: audio_rows(n) rows of hidden_size(). The audio weights load on the first call.
+    /// \param pcm 16 kHz mono samples in [-1, 1] (16-bit PCM / 32768); past 30 s ignored, under 0.5 s zero-padded
+    std::vector<float> encode_audio(const float* pcm, size_t n);
 
     struct Impl;
 

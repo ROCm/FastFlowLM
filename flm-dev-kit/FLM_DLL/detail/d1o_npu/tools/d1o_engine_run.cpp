@@ -9,8 +9,10 @@
 // "questions": [{"ids", "markers", "qtype"}]}, and for images optionally
 //   "crops": {"pixels": raw float32 file of every crop's patches (768 each), "shapes": [[ph, pw], ...]},
 //   "images": [{"rgb": raw 8-bit RGB file, "w", "h"}, ...].
-// With "crops" (or "images" and --from-rgb: the crops made here) the prefix is the engine's vision tower output.
-// OUT.jsonl: {"id", "logits": [[score per marker] per question], "ms", "vision_ms"} (the fastest of the iterations).
+// With "crops" (or "images" and --from-rgb: the crops made here) the prefix is the engine's vision tower output; with
+//   "audio": {"pcm": raw float32 file of 16 kHz samples}
+// the audio encoder's.
+// OUT.jsonl: {"id", "logits": [[score per marker] per question], "ms", "media_ms"} (the fastest of the iterations).
 // --single scores one question per call instead of the whole request. --check-crops (no NPU): compares the crops made
 // here from "images" with "crops" and prints the differences.
 #include <algorithm>
@@ -127,7 +129,15 @@ int main(int argc, char** argv) {
         std::vector<d1o_crop> crops;
         if (from_rgb && r.contains("images")) crops = crops_of_images(r["images"]);
         else if (r.contains("crops")) crops = crops_of_file(r["crops"]);
-        if (!crops.empty()) {
+        std::vector<float> pcm;
+        if (r.contains("audio")) {
+            const std::string path = r["audio"]["pcm"].get<std::string>();
+            std::ifstream f(path, std::ios::binary | std::ios::ate);
+            if (!f) throw std::runtime_error("cannot read " + path);
+            pcm = read_file<float>(path, (size_t)f.tellg() / sizeof(float));
+            P = d1o_npu::audio_rows(pcm.size());
+            if (P != r.value("P", P)) std::fprintf(stderr, "%s: the clip gives %d prefix rows, the reference %d\n", r["id"].get<std::string>().c_str(), P, r.value("P", 0));
+        } else if (!crops.empty()) {
             P = 0;
             for (const auto& k : crops) P += k.ph * k.pw / 4;
             if (P != r.value("P", P)) std::fprintf(stderr, "%s: the crops give %d prefix rows, the reference %d\n", r["id"].get<std::string>().c_str(), P, r.value("P", 0));
@@ -141,13 +151,13 @@ int main(int argc, char** argv) {
         std::vector<d1o_question> qs;
         for (const auto& q : r["questions"]) qs.push_back({q["ids"].get<std::vector<int>>(), q["markers"].get<std::vector<int>>(), q["qtype"].get<int>()});
         std::vector<std::vector<float>> logits;
-        double best = 1e30, best_vision = 0;
+        double best = 1e30, best_media = 0;
         for (int it = 0; it < iters; ++it) {
             const auto t0 = std::chrono::steady_clock::now();
-            double vision_ms = 0;
-            if (!crops.empty()) {
-                prefix = engine.encode_crops(crops);
-                vision_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            double media_ms = 0;
+            if (!pcm.empty() || !crops.empty()) {
+                prefix = !pcm.empty() ? engine.encode_audio(pcm.data(), pcm.size()) : engine.encode_crops(crops);
+                media_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             }
             if (single) {
                 logits.clear();
@@ -158,17 +168,17 @@ int main(int argc, char** argv) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             if (ms < best) {
                 best = ms;
-                best_vision = vision_ms;
+                best_media = media_ms;
             }
             if (std::getenv("D1O_RIG_ALL"))   // every iteration's first scores (a repeatability check)
                 std::fprintf(stderr, "[rig] %s it %d: %.7f %.7f\n", r["id"].get<std::string>().c_str(), it, logits[0][0],
                              logits[0].size() > 1 ? logits[0][1] : 0.f);
         }
-        out << nlohmann::json{{"id", r["id"]}, {"logits", logits}, {"ms", best}, {"vision_ms", best_vision}}.dump() << "\n";
+        out << nlohmann::json{{"id", r["id"]}, {"logits", logits}, {"ms", best}, {"media_ms", best_media}}.dump() << "\n";
         out.flush();
         size_t tokens = 0;
         for (const auto& q : qs) tokens += q.ids.size();
-        std::fprintf(stderr, "%s: P %d, %zu questions, %zu tokens, %.2f ms (vision %.2f)\n", r["id"].get<std::string>().c_str(), P, qs.size(), tokens, best, best_vision);
+        std::fprintf(stderr, "%s: P %d, %zu questions, %zu tokens, %.2f ms (media %.2f)\n", r["id"].get<std::string>().c_str(), P, qs.size(), tokens, best, best_media);
         ++n;
     }
     return 0;

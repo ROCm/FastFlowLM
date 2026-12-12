@@ -16,6 +16,9 @@
 ///    same, but each block of 8 then holds channels of similar size, so few of them lose bits to a large neighbour.
 ///  - exact_a: the rest of A (bf16(A) - its bfp16 value, scaled up) is packed as more rows of the same call and the host
 ///    adds the two results, so A keeps its bf16 precision for twice the rows.
+/// The weights lose bits the same way (a small weight next to a large one of its block of 8). add_exact_weight keeps them:
+/// the weight's rest (W - its bfp16 value) is a second bfp16 weight along K, and A is packed twice along K (the second copy
+/// a byte copy of the first), so the cores sum both products in fp32 for twice the K.
 /// Calls are serialized on the NPU lock.
 #pragma once
 #include <immintrin.h>
@@ -41,6 +44,7 @@ public:
         relu,     ///< C = max(y, 0)
         gelu_tanh,   ///< C = GELU(y), the tanh form
         gelu_erf,    ///< C = GELU(y), the exact (erf) form
+        silu,        ///< C = y sigmoid(y)
         swiglu,   ///< C = silu(gate) * up, N / 2 columns (an add_swiglu weight)
         raw,      ///< no C: each row's N bf16 values go to out_t::raw as they are (a weight without exact_a)
     };
@@ -61,6 +65,8 @@ public:
     /// \param W bf16 [N][K]; \param bias N floats (nullptr: none); \param perm K channel indices (nullptr: in order)
     /// \return the weight's id
     int add_weight(const uint16_t* W, int N, int K, const float* bias = nullptr, const int32_t* perm = nullptr, bool exact_a = false);
+    /// a weight kept to about 16 bits: W fp32 [N][K], K a multiple of 128; no perm. Twice the NPU work and memory of add_weight.
+    int add_exact_weight(const float* W, int N, int K, const float* bias = nullptr, bool exact_a = false);
     /// the hidden columns [n0, n1) of a SwiGLU FFN: W1 (gate) and W3 (up), each bf16 [hidden][K]. Each 1024-column block
     /// holds 512 gate columns then the same 512 up columns, so an output block unpacks to 512 hidden values.
     int add_swiglu(const uint16_t* W1, const uint16_t* W3, int n0, int n1, int K, const int32_t* perm = nullptr, bool exact_a = false);
@@ -76,7 +82,7 @@ public:
     /// unpacked straight into w2's packed A, so the hidden activations never go through fp32 memory.
     void run_ffn(const rows_fn& A, int M, int ffn0, int ffn1, int w2, float* C, int ldc);
     /// C [M][ldc] += w2(act(w1 A)): the MLP in one go, as run_ffn. w1 an add_weight of N a multiple of 128, w2 one of K
-    /// w1's N (no perm, no exact_a); act one of relu, gelu_tanh, gelu_erf, store (none).
+    /// w1's N (no perm, no exact_a); act one of relu, gelu_tanh, gelu_erf, silu, store (none).
     void run_mlp(const rows_fn& A, int M, int w1, epi act, int w2, float* C, int ldc);
     void run_mlp(const float* A, int lda, int M, int w1, epi act, int w2, float* C, int ldc) {
         run_mlp([A, lda](int r, float*) { return A + (size_t)r * lda; }, M, w1, act, w2, C, ldc);
@@ -87,6 +93,7 @@ private:
         buffer<u8> w;
         int N = 0, K = 0, n_pad = 0, k_pad = 0;
         bool exact_a = false, swiglu = false;
+        int dup = 0;   // add_exact_weight: chunks [dup, 2 dup) of A repeat chunks [0, dup) (dup = K / 128)
         std::vector<int32_t> perm;   // empty: in order
         std::vector<float> bias;     // bf16 values, what the cores add (the rest of A gets it too)
     };

@@ -82,8 +82,9 @@ int pad_k(int K) {
 /// rows [r0, r0 + rows) of A -> x: block (row / 16, kc), then [16 k tiles][2 row halves][8 rows][9 B]; the last block's rows past
 /// rows and the k past K are 0. lo (optional): the same for the rest of A, scaled by LO_SCALE. perm: A's channel order (empty: as
 /// is). tmp: 32 K floats per thread. A task packs a 16-row block: its bytes are written by one thread, a whole kc at a time.
+/// dup (an exact weight's): chunk kc < dup is also written at kc + dup.
 void pack_x(uint8_t* hi, uint8_t* lo, const d1o_gemm::rows_fn& A, int K, const std::vector<int32_t>& perm, int r0, int rows, int KC,
-            float* tmp) {
+            float* tmp, int dup) {
     constexpr size_t BLOCK = seqg::X_BLOCK_WORDS * 4;
 #pragma omp parallel for num_threads(simd::threads()) schedule(dynamic)
     for (int rb = 0; rb < (rows + 15) / 16; rb++) {
@@ -105,6 +106,7 @@ void pack_x(uint8_t* hi, uint8_t* lo, const d1o_gemm::rows_fn& A, int K, const s
         }
         alignas(64) uint8_t bh[BLOCK], bl[BLOCK];
         for (int kc = 0; kc < KC; kc++) {
+            if (dup && kc >= dup && kc < 2 * dup) continue;   // the copy of chunk kc - dup, written with it
             if (!full || 128 * kc + 128 > K) {   // a zero block is all zero bytes
                 std::memset(bh, 0, BLOCK);
                 std::memset(bl, 0, BLOCK);
@@ -116,13 +118,17 @@ void pack_x(uint8_t* hi, uint8_t* lo, const d1o_gemm::rows_fn& A, int K, const s
                 for (int kt = 0; kt < 16; kt += 2) {
                     const int k = 128 * kc + 8 * kt;
                     if (k + 16 > K) break;   // K is a multiple of 16 (add_weight): the rest is padding
-                    float rest[16];
+                    float rest[16] = {};   // (read only when lo; zeroed for -Wmaybe-uninitialized)
                     encode2(h + kt * 144, h + (kt + 1) * 144, a[i] + k, lo ? rest : nullptr);
                     if (lo) encode2(l + kt * 144, l + (kt + 1) * 144, rest, nullptr);
                 }
             }
             std::memcpy(hi + ((size_t)rb * KC + kc) * BLOCK, bh, BLOCK);
             if (lo) std::memcpy(lo + ((size_t)rb * KC + kc) * BLOCK, bl, BLOCK);
+            if (dup && kc < dup) {
+                std::memcpy(hi + ((size_t)rb * KC + kc + dup) * BLOCK, bh, BLOCK);
+                if (lo) std::memcpy(lo + ((size_t)rb * KC + kc + dup) * BLOCK, bl, BLOCK);
+            }
         }
     }
 }
@@ -194,6 +200,26 @@ int d1o_gemm::add_weight(const uint16_t* W, int N, int K, const float* bias, con
     w->w.sync_to_device();
     weights_.push_back(std::move(w));
     return (int)weights_.size() - 1;
+}
+
+int d1o_gemm::add_exact_weight(const float* W, int N, int K, const float* bias, bool exact_a) {
+    if (K % 128) throw std::runtime_error("d1o_gemm: an exact weight's K must be a multiple of 128");
+    // each row as 2K bf16: bf16(W), whose blocks of 8 pack_w encodes as here, then bf16(W - that encoded value)
+    std::vector<uint16_t> W2((size_t)N * 2 * K);
+#pragma omp parallel for num_threads(simd::threads())
+    for (int n = 0; n < N; n++)
+        for (int k0 = 0; k0 < K; k0 += 8) {
+            const float* w = W + (size_t)n * K + k0;
+            uint16_t* hi = W2.data() + (size_t)n * 2 * K + k0;
+            uint8_t blk[9];
+            for (int i = 0; i < 8; i++) hi[i] = f32_to_bf16(w[i]);
+            seqg::encode_block(blk, hi);
+            for (int i = 0; i < 8; i++) hi[K + i] = f32_to_bf16(w[i] - std::ldexp((float)(int8_t)blk[1 + i], (int)blk[0] - 133));
+        }
+    const int id = add_weight(W2.data(), N, 2 * K, bias, nullptr, exact_a);
+    weights_[id]->K = K;
+    weights_[id]->dup = K / 128;
+    return id;
 }
 
 int d1o_gemm::add_swiglu(const uint16_t* W1, const uint16_t* W3, int n0, int n1, int K, const int32_t* perm, bool exact_a) {
@@ -271,6 +297,7 @@ void d1o_gemm::unpack(const weight_t& w, const out_t& o, int m0, int rows, size_
             if (o.e == epi::relu) v = _mm512_max_ps(v, zero);
             if (o.e == epi::gelu_tanh) v = simd::gelu_tanh(v);
             if (o.e == epi::gelu_erf) v = simd::gelu_erf(v);
+            if (o.e == epi::silu) v = simd::silu(v);
             _mm512_storeu_ps(out + n, v);
         }
     }
@@ -282,7 +309,8 @@ void d1o_gemm::run(const rows_fn& A, int M, std::initializer_list<out_t> outs) {
     const weight_t& w0 = *weights_.at(outs.begin()->weight);
     for (const out_t& o : outs) {
         const weight_t& w = *weights_.at(o.weight);
-        if (w.K != w0.K || w.perm != w0.perm || w.exact_a != w0.exact_a) throw std::runtime_error("d1o_gemm: outputs differ in K, perm or exact_a");
+        if (w.K != w0.K || w.perm != w0.perm || w.exact_a != w0.exact_a || w.dup != w0.dup)
+            throw std::runtime_error("d1o_gemm: outputs differ in K, perm, exact_a or exactness");
         if (w.swiglu != (o.e == epi::swiglu)) throw std::runtime_error("d1o_gemm: epi::swiglu goes with add_swiglu weights only");
         if (o.e == epi::raw && (w.exact_a || !o.raw)) throw std::runtime_error("d1o_gemm: epi::raw takes a sink and a weight without exact_a");
     }
@@ -304,7 +332,7 @@ void d1o_gemm::run(const rows_fn& A, int M, std::initializer_list<out_t> outs) {
         for (const out_t& o : outs) n_max = std::max<size_t>(n_max, weights_[o.weight]->n_pad);
         grow(xr, (size_t)R * 256 * n_max, w0.K);
         const auto t0 = clk::now();
-        pack_x(x_.data(), w0.exact_a ? x_.data() + xb : nullptr, A, w0.K, w0.perm, m0, rows, KC, tmp_.data());
+        pack_x(x_.data(), w0.exact_a ? x_.data() + xb : nullptr, A, w0.K, w0.perm, m0, rows, KC, tmp_.data(), w0.dup);
         std::memset(x_.data() + parts * xb, 0, xr - parts * xb);
         const auto t0s = clk::now();
         x_.sync_to_device_bytes(xr);
@@ -348,6 +376,7 @@ void d1o_gemm::pack_hidden(uint8_t* x, const weight_t& w, epi act, int rows, siz
                         if (act == epi::relu) v = _mm512_max_ps(v, zero);
                         if (act == epi::gelu_tanh) v = simd::gelu_tanh(v);
                         if (act == epi::gelu_erf) v = simd::gelu_erf(v);
+                        if (act == epi::silu) v = simd::silu(v);
                     }
                     alignas(64) float a[16];
                     _mm512_store_ps(a, v);
@@ -376,7 +405,7 @@ void d1o_gemm::run_mlp(const rows_fn& A, int M, int w1, epi act, int w2, float* 
     std::lock_guard<std::mutex> lock(mu_);
     const std::vector<weight_t*> g = {weights_.at(w1).get()};
     weight_t& d = *weights_.at(w2);
-    if (g[0]->swiglu || (act != epi::relu && act != epi::gelu_tanh && act != epi::gelu_erf && act != epi::store))
+    if (g[0]->swiglu || (act != epi::relu && act != epi::gelu_tanh && act != epi::gelu_erf && act != epi::silu && act != epi::store))
         throw std::runtime_error("d1o_gemm: run_mlp takes an add_weight and an elementwise activation");
     if (d.swiglu || d.exact_a || !d.perm.empty() || d.K != g[0]->N || g[0]->N % 128)
         throw std::runtime_error("d1o_gemm: run_mlp's w2 reads the hidden columns in order, 128 at a time, without exact_a");
@@ -406,7 +435,7 @@ void d1o_gemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& 
         grow(xr, (size_t)std::max(R1, R2) * 256 * n_max, g[0]->K);
         if (x2_.size() < xr2) x2_ = io_app_.create_bo_buffer<u8>(xr2);
         const auto t0 = clk::now();
-        pack_x(x_.data(), g[0]->exact_a ? x_.data() + xb : nullptr, A, g[0]->K, g[0]->perm, m0, rows, KC1, tmp_.data());
+        pack_x(x_.data(), g[0]->exact_a ? x_.data() + xb : nullptr, A, g[0]->K, g[0]->perm, m0, rows, KC1, tmp_.data(), g[0]->dup);
         std::memset(x_.data() + parts * xb, 0, xr - parts * xb);
         x_.sync_to_device_bytes(xr);
         double npu = 0, host = ms(clk::now() - t0);
@@ -424,8 +453,14 @@ void d1o_gemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& 
             host += ms(clk::now() - t2);
         }
         const auto t3 = clk::now();
-        if (kc0 < (int)KC2)   // w2's K padding (none at the d1o sizes)
-            for (int rb = 0; rb < rows16 / 16; rb++) std::memset(x2_.data() + ((size_t)rb * KC2 + kc0) * BLOCK, 0, (KC2 - kc0) * BLOCK);
+        if (d.dup)   // an exact w2: the hidden chunks again, right after them
+            for (int rb = 0; rb < rows16 / 16; rb++) {
+                uint8_t* x = x2_.data() + (size_t)rb * KC2 * BLOCK;
+                std::memcpy(x + (size_t)kc0 * BLOCK, x, (size_t)kc0 * BLOCK);
+            }
+        const int filled = d.dup ? 2 * kc0 : kc0;
+        if (filled < (int)KC2)   // w2's K padding (none at the d1o sizes)
+            for (int rb = 0; rb < rows16 / 16; rb++) std::memset(x2_.data() + ((size_t)rb * KC2 + filled) * BLOCK, 0, (KC2 - filled) * BLOCK);
         std::memset(x2_.data() + xb2, 0, xr2 - xb2);
         x2_.sync_to_device_bytes(xr2);
         const auto t4 = clk::now();

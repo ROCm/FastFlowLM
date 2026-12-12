@@ -32,6 +32,7 @@
 
 #include "nlohmann/json.hpp"
 #include "d1o_attn.hpp"
+#include "d1o_audio.hpp"
 #include "d1o_gemm.hpp"
 #include "d1o_simd.hpp"
 #include "d1o_util.hpp"
@@ -131,6 +132,10 @@ struct d1o_npu::Impl {
     std::mutex vision_mu;
     std::unique_ptr<d1o_vision> vision;    // loaded on the first image
     std::vector<float> encode_crops(const std::vector<d1o_crop>& crops);
+    int audio_layers = 0;                  // 0: no audio encoder in the package
+    std::mutex audio_mu;
+    std::unique_ptr<d1o_audio> audio;      // loaded on the first clip
+    std::vector<float> encode_audio(const float* pcm, size_t n);
 
     Impl(const std::string& model_dir, const std::string& xclbin_dir, npu_xclbin_manager* mgr);
     void load(st_file& st, const nlohmann::json& tc);
@@ -198,6 +203,13 @@ d1o_npu::Impl::Impl(const std::string& model_dir, const std::string& xclbin_dir,
             vc.at("patch_size") != 16 || vc.at("num_patches") != 256 || vc.at("hidden_act") != "gelu_pytorch_tanh")
             throw std::runtime_error("d1o: vision_config is not d1-omni-600M's");
         vision_layers = vc.at("num_hidden_layers").get<int>();
+    }
+    if (cfg.contains("audio_config") && st.has("audio.residual.up.weight")) {
+        const auto& ac = cfg["audio_config"];
+        if (ac.at("feat_in") != 128 || ac.at("d_model") != 512 || ac.at("subsampling_conv_channels") != 256 ||
+            ac.at("ff_expansion_factor") != 4 || ac.at("n_heads") != 8 || ac.at("conv_kernel_size") != 9 || ac.at("residual_width") != 512)
+            throw std::runtime_error("d1o: audio_config is not d1-omni-600M's");
+        audio_layers = ac.at("n_layers").get<int>();
     }
 }
 
@@ -704,6 +716,19 @@ std::vector<float> d1o_npu::Impl::encode_crops(const std::vector<d1o_crop>& crop
     return vision->encode(crops);
 }
 
+std::vector<float> d1o_npu::Impl::encode_audio(const float* pcm, size_t n) {
+    if (!audio_layers) throw std::runtime_error("d1o: the package has no audio encoder");
+    {
+        std::lock_guard<std::mutex> g(audio_mu);
+        if (!audio) {
+            st_file st(weights_path);
+            audio = std::make_unique<d1o_audio>(st, audio_layers, *gemm, dump_dir, prof);
+        }
+    }
+    d1o_array_lock array(ll.ready);
+    return audio->encode(pcm, n);
+}
+
 d1o_npu::d1o_npu(const std::string& model_dir, const std::string& xclbin_dir, npu_xclbin_manager* mgr)
     : impl_(std::make_unique<Impl>(model_dir, xclbin_dir, mgr)) {}
 d1o_npu::~d1o_npu() = default;
@@ -713,3 +738,6 @@ std::vector<std::vector<float>> d1o_npu::score(const float* prefix, int P, const
 }
 bool d1o_npu::has_vision() const { return impl_->vision_layers > 0; }
 std::vector<float> d1o_npu::encode_crops(const std::vector<d1o_crop>& crops) { return impl_->encode_crops(crops); }
+bool d1o_npu::has_audio() const { return impl_->audio_layers > 0; }
+int d1o_npu::audio_rows(size_t n) { return d1o_audio::rows(n); }
+std::vector<float> d1o_npu::encode_audio(const float* pcm, size_t n) { return impl_->encode_audio(pcm, n); }

@@ -5,8 +5,9 @@
 
     model.safetensors      every matmul weight (2-D Linear weights, the head's in_proj_weight, the audio 1x1
                            pointwise convs) and the token embedding as bf16 (round to nearest even of the FP32
-                           value); every other tensor (norms, biases, depthwise / subsampling convs, position tables,
-                           type_emb, BatchNorm statistics) kept FP32. All under their HF names, shapes unchanged.
+                           value), except the audio encoder's (audio.encoder.*), which stay FP32; every other tensor
+                           (norms, biases, depthwise / subsampling convs, position tables, type_emb, BatchNorm
+                           statistics) kept FP32. All under their HF names, shapes unchanged.
     config.json            the HF config.json, plus "flm_version" when --flm-version is given
     tokenizer.json         copied from the HF folder
     tokenizer_config.json  copied from the HF folder
@@ -20,6 +21,10 @@
 Why bf16 and not q4nx: the model was trained in FP32 and its decisions sit close to 0.5 more often than an LLM's
 next token; Q4 weights flip ~15 % of the answers and Q8_0 more than bf16 does, so the engine packs these bf16
 weights to bfp16 once at load and multiplies with fp32 accumulation.
+
+Why the audio encoder keeps FP32: bfp16 rounding of its weights moves a few rows of a long clip a lot, so the engine
+multiplies with W plus its bfp16 rounding rest (two bfp16 terms, ~15 significant bits). That only helps if W itself
+has more than bf16's 8 bits; from bf16 weights those rows still miss (+218 MB for the package).
 """
 import argparse
 import json
@@ -97,7 +102,7 @@ def channel_perms(hf_dir: str) -> dict:
 
 
 def is_matmul_weight(name: str, shape) -> bool:
-    """True for the tensors the NPU multiplies with (stored bf16)."""
+    """True for the tensors the NPU multiplies with (stored bf16 outside the audio encoder)."""
     if name == "encoder.embed_tokens.weight":
         return True
     if "position_embedding" in name or "type_emb" in name:
@@ -125,7 +130,7 @@ def main():
             t = f.get_tensor(name)
             if t.dtype == torch.int64:       # BatchNorm num_batches_tracked: unused at inference
                 continue
-            if is_matmul_weight(name, tuple(t.shape)):
+            if is_matmul_weight(name, tuple(t.shape)) and not name.startswith("audio.encoder."):
                 tensors[name] = t.to(torch.bfloat16).contiguous()
                 n16 += t.numel()
             else:
