@@ -25,7 +25,7 @@ XCLBIN_DIR ?=
 
 SRC  := run_manifest.cpp ../parakeet_tdt_npu.cpp ../audio/parakeet_tdt_encoder.cpp ../audio/parakeet_tdt_gemm.cpp \
         ../audio/parakeet_tdt_mel.cpp ../decoder/parakeet_tdt_decoder.cpp ../decoder/parakeet_tdt_tokenizer.cpp \
-        ../npu/parakeet_tdt_enc_npu.cpp
+        ../npu/parakeet_tdt_enc_npu.cpp ../npu/parakeet_tdt_dec_npu.cpp
 HDRS := npz.hpp wav.hpp $(wildcard ../audio/*.hpp ../decoder/*.hpp ../npu/*.hpp) ../../../include/models/parakeet_tdt/parakeet_tdt_npu.hpp
 
 run_manifest: $(SRC) $(HDRS)

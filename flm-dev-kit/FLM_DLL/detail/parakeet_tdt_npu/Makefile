@@ -80,7 +80,7 @@ OBJ_DIR := $(BUILD_DIR)/obj
 SOURCES := parakeet_tdt_npu.cpp \
 	audio/parakeet_tdt_encoder.cpp audio/parakeet_tdt_gemm.cpp audio/parakeet_tdt_mel.cpp \
 	decoder/parakeet_tdt_decoder.cpp decoder/parakeet_tdt_tokenizer.cpp \
-	npu/parakeet_tdt_enc_npu.cpp
+	npu/parakeet_tdt_enc_npu.cpp npu/parakeet_tdt_dec_npu.cpp
 OBJECTS := $(SOURCES:%.cpp=$(OBJ_DIR)/%.o)
 DEPS := $(OBJECTS:.o=.d)
 

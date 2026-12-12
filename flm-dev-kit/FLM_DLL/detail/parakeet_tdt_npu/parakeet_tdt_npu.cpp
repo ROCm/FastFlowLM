@@ -9,7 +9,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -19,6 +21,7 @@
 #include "audio/parakeet_tdt_mel.hpp"
 #include "decoder/parakeet_tdt_decoder.hpp"
 #include "decoder/parakeet_tdt_tokenizer.hpp"
+#include "npu/parakeet_tdt_dec_npu.hpp"
 #include "npu/parakeet_tdt_enc_npu.hpp"
 
 namespace {
@@ -42,6 +45,28 @@ std::string encoder_mode() {
     return "host";
 #endif
 }
+
+bool env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+
+/// PARAKEET_DECODER: host (default) or npu; inside npu, PARAKEET_NPU_EPRIME=1 -> E', else PARAKEET_NPU_CTRL=1 -> (a),
+/// else (b)
+std::string decoder_mode() {
+    const char* e = std::getenv("PARAKEET_DECODER");
+    return e && *e ? e : "host";
+}
+parakeet_tdt_dec_npu::path decoder_path() {
+    if (env_on("PARAKEET_NPU_EPRIME")) return parakeet_tdt_dec_npu::path::e;
+    if (env_on("PARAKEET_NPU_CTRL")) return parakeet_tdt_dec_npu::path::a;
+    return parakeet_tdt_dec_npu::path::b;
+}
+
+struct decoded {
+    std::vector<parakeet_tdt_decoder::step> steps;
+    double secs = 0;
+};
 }  // namespace
 
 struct parakeet_tdt_npu::Impl {
@@ -52,6 +77,10 @@ struct parakeet_tdt_npu::Impl {
     std::string why_not_npu_encoder;
     bool told_long = false;
     std::unique_ptr<parakeet_tdt_decoder> dec;
+    std::unique_ptr<parakeet_tdt_dec_npu> dec_npu;   // the greedy loop on the array; null: host decoder
+    std::string why_not_npu_decoder;
+    bool told_long_dec = false;
+    bool pipeline = false;   // host decoder of chunk i on a second thread while chunk i + 1 is encoded
     std::unique_ptr<parakeet_tdt_tokenizer> tok;
     double frame_s = 0.08;   // seconds per encoder frame
     timing t;
@@ -92,6 +121,27 @@ parakeet_tdt_npu::parakeet_tdt_npu(npu_xclbin_manager* npu, const std::string& m
         }
         if (!I->enc_npu && mode == "npu")
             std::fprintf(stderr, "parakeet_tdt: encoder on the host (%s)\n", I->why_not_npu_encoder.c_str());
+        const std::string dmode = decoder_mode();
+        if (dmode != "npu" && dmode != "host") throw std::runtime_error("parakeet_tdt_npu: PARAKEET_DECODER is npu or host");
+        parakeet_tdt_dec_npu::path dp = decoder_path();
+#if defined(FLM_USE_HRX)
+        if (dmode == "npu" && dp != parakeet_tdt_dec_npu::path::b) {
+            std::fprintf(stderr, "parakeet_tdt: HRX has no control packets; the NPU decoder uses path (b)\n");
+            dp = parakeet_tdt_dec_npu::path::b;
+        }
+#endif
+        if (dmode == "host") I->why_not_npu_decoder = "PARAKEET_DECODER=host (the default)";
+        else if (!npu) I->why_not_npu_decoder = "no NPU";
+        else {
+            try {
+                I->dec_npu = std::make_unique<parakeet_tdt_dec_npu>(npu, xclbin_dir, f, I->dec->config(), dp);
+            } catch (const std::exception& ex) {
+                I->dec_npu.reset();
+                I->why_not_npu_decoder = ex.what();
+                std::fprintf(stderr, "parakeet_tdt: decoder on the host (%s)\n", ex.what());
+            }
+        }
+        I->pipeline = !I->dec_npu && env_on("PARAKEET_PIPELINE");
     }
     if (I->enc->config().joint_dim != I->dec->config().hidden) throw std::runtime_error("parakeet_tdt_npu: joint sizes differ");
     I->tok = std::make_unique<parakeet_tdt_tokenizer>(tokenizer.string());
@@ -107,8 +157,8 @@ std::string parakeet_tdt_npu::encoder(std::string* why_not_npu) const {
 }
 
 std::string parakeet_tdt_npu::decoder(std::string* why_not_npu) const {
-    if (why_not_npu) *why_not_npu = "the NPU decoder is not built yet";
-    return "host";
+    if (why_not_npu) *why_not_npu = impl_->why_not_npu_decoder;
+    return impl_->dec_npu ? std::string("npu (") + parakeet_tdt_dec_npu::name(impl_->dec_npu->which()) + ")" : "host";
 }
 
 parakeet_tdt_npu::timing parakeet_tdt_npu::last_timing() const { return impl_->t; }
@@ -122,6 +172,53 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
     std::vector<chunk> out;
     if (n == 0) return out;
     const int blank = I.dec->config().blank;
+    auto host_decode = [&I, &cancelled](const std::vector<float>& joint_enc, int frames) {
+        decoded d;
+        const auto t0 = clk::now();
+        d.steps = I.dec->greedy(joint_enc.data(), frames, cancelled);
+        d.secs = since(t0);
+        return d;
+    };
+    auto decode = [&](const std::vector<float>& joint_enc, int frames) {
+        if (I.dec_npu && frames > parakeet_tdt_dec_npu::max_frames) {
+            if (!I.told_long_dec)
+                std::fprintf(stderr, "parakeet_tdt: chunks over %d encoder frames are decoded on the host\n", parakeet_tdt_dec_npu::max_frames);
+            I.told_long_dec = true;
+        } else if (I.dec_npu) {
+            try {
+                decoded d;
+                const auto t0 = clk::now();
+                d.steps = I.dec_npu->greedy(joint_enc.data(), frames);
+                d.secs = since(t0);
+                return d;
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "parakeet_tdt: %s; the decoder runs on the host from now on\n", ex.what());
+                I.why_not_npu_decoder = ex.what();
+                I.dec_npu.reset();
+            }
+        }
+        return host_decode(joint_enc, frames);
+    };
+    auto finish = [&](chunk& c, const decoded& d) {
+        I.t.decoder += d.secs;
+        I.t.steps += (int)d.steps.size();
+        std::vector<int> ids, ts, ds;
+        for (const auto& s : d.steps)
+            if (s.token != blank) {
+                ids.push_back(s.token);
+                ts.push_back(s.t);
+                ds.push_back(s.duration);
+            }
+        I.t.tokens += (int)ids.size();
+        c.text = strip(I.tok->decode(ids));
+        if (opt.timestamps)
+            for (const auto& w : I.tok->words(ids, ts, ds))
+                c.words.push_back(word{w.text, c.start + w.start * I.frame_s, c.start + w.end * I.frame_s});
+        out.push_back(std::move(c));
+        if (on_chunk) on_chunk(out.back());
+    };
+    std::future<decoded> pending;
+    chunk pending_c;
     for (const auto& [b, e] : I.mel->chunks(samples, n)) {
         if (cancelled && cancelled()) break;
         chunk c;
@@ -152,25 +249,26 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
         if (!done) I.enc->encode(f.data(), frames, o);
         I.t.encoder += since(t0);
         I.t.frames += o.frames;
-        t0 = clk::now();
-        const auto steps = I.dec->greedy(o.joint_enc.data(), o.frames, cancelled);
-        I.t.decoder += since(t0);
-        if (cancelled && cancelled()) break;
-        I.t.steps += (int)steps.size();
-        std::vector<int> ids, ts, ds;
-        for (const auto& s : steps)
-            if (s.token != blank) {
-                ids.push_back(s.token);
-                ts.push_back(s.t);
-                ds.push_back(s.duration);
+        if (I.pipeline) {
+            // the previous chunk's host decoding ran while this chunk was encoded; this chunk's runs during the next encode
+            decoded prev;
+            const bool had = pending.valid();
+            if (had) prev = pending.get();
+            pending = std::async(std::launch::async, host_decode, std::move(o.joint_enc), o.frames);
+            if (had) {
+                if (cancelled && cancelled()) break;
+                finish(pending_c, prev);
             }
-        I.t.tokens += (int)ids.size();
-        c.text = strip(I.tok->decode(ids));
-        if (opt.timestamps)
-            for (const auto& w : I.tok->words(ids, ts, ds))
-                c.words.push_back(word{w.text, c.start + w.start * I.frame_s, c.start + w.end * I.frame_s});
-        out.push_back(std::move(c));
-        if (on_chunk) on_chunk(out.back());
+            pending_c = std::move(c);
+            continue;
+        }
+        const decoded d = decode(o.joint_enc, o.frames);
+        if (cancelled && cancelled()) break;
+        finish(c, d);
+    }
+    if (pending.valid()) {
+        const decoded d = pending.get();
+        if (!(cancelled && cancelled())) finish(pending_c, d);
     }
     return out;
 }

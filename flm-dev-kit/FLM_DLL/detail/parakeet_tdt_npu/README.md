@@ -20,8 +20,11 @@ The host path (AVX-512, OpenMP) is the reference and the fallback. On Linux (XRT
 NPU (`npu/`, kernel `FLM_Xclbin/parakeet_tdt/block_fused`, `block_fused.xclbin` in the xclbin folder) for chunks of up
 to 384 frames (30 s). Per block, two array runs (run A: ff1, LN, qkv; run B: o, conv module, ff2, the LNs and
 residuals) with the rel_pos attention core between them on the host in fp32. The weights are packed to bfp16 once at
-load; the block input and output stay in an NPU buffer between blocks. Features, subsampling, the joint projection
-and the decoder stay on the host. Each stage is its own function:
+load; the block input and output stay in an NPU buffer between blocks. Features, subsampling and the joint projection
+stay on the host. The decoder runs on the host by default; with `PARAKEET_DECODER=npu` the greedy TDT loop runs on the
+array (`npu/parakeet_tdt_dec_npu`, kernel `FLM_Xclbin/parakeet_tdt/dec_loop`): one launch runs many steps (LSTM,
+projector, joint, argmax, frame skip) and returns only tokens and durations. It uses the whole array, so it has its own
+hardware context next to the encoder's (each chunk switches twice). Each stage is its own function:
 
 | stage | function |
 |---|---|
@@ -42,7 +45,11 @@ and the decoder stay on the host. Each stage is its own function:
 | `PARAKEET_THREADS` | 1 .. (half the logical CPUs) | threads of the host kernels |
 | `PARAKEET_ENCODER` | `npu` (default on Linux when `block_fused.xclbin` loads), `host` | where the 24 blocks run; the engine logs one line when it falls back to the host |
 | `PARAKEET_FEATURES` | `fast` (default), `exact` | front end: `audio/parakeet_tdt_fe_fast.hpp` (batched FFT, AVX-512) or the plain reference code |
-| `PARAKEET_NPU_TIMEOUT_MS` | ms (5000) | an array run that takes longer is aborted; the chunk runs once more, then the host takes over |
+| `PARAKEET_DECODER` | `host` (default), `npu` | where the greedy TDT loop runs; the engine logs one line when it falls back to the host |
+| `PARAKEET_NPU_EPRIME` | `0` (default), `1` | NPU decoder path E' (`dec_loop_e.xclbin`): W_ih0 . emb[token] from a table built at load, fetched per token by a hub-written shim BD |
+| `PARAKEET_NPU_CTRL` | `0` (default), `1` | NPU decoder path (a) (`dec_loop.xclbin`): the hub starts each weight lap with control packets; without E' or (a), path (b): the host gives K laps per launch (no control packets; the only path on HRX) |
+| `PARAKEET_PIPELINE` | `0` (default), `1` | with the host decoder: decode chunk i on a second thread while chunk i + 1 is encoded (no buffers shared; same text) |
+| `PARAKEET_NPU_TIMEOUT_MS` | ms (5000) | an array run or decoder launch that takes longer is aborted (an aborted run counts as failed even if it completes); the chunk runs once more, then the host takes over for the rest of the engine's life |
 
 ## Config fields used
 
@@ -83,6 +90,13 @@ results are the same for any thread count. Built without `-ffast-math`.
 * **Conv module**: pointwise 1024 -> 2048, GLU, depthwise kernel 9 'same', BatchNorm (running statistics folded into a
   per-channel scale and shift at load), SiLU, pointwise 1024 -> 1024, no biases.
 * **Joint encoder projection**: `encoder_projector`, 1024 -> 640, once per frame.
+* **NPU decoder** (`npu/parakeet_tdt_dec_npu`): the LSTM, projector and joint head weights are bfp16 (converted at
+  load; the E' table is summed in float64 from the same bfp16 values and stored in fp32); the h / z activations go
+  into the products as bfp16; the LSTM cell state, gates and the joint's decoder half stay fp32; argmax by integer
+  compare on the float bits (first index on ties). joint_enc goes in as bf16. The array runs the host decoder's greedy
+  rules (start on blank, separate argmaxes, blank + duration 0 -> 1, cap `10 x frames - 1`). Every launch's output is
+  checked (step numbers, frames, previous tokens, the end block); a bad or failed launch runs the chunk once more,
+  then the host decoder takes over. Chunks over 512 frames use the host decoder.
 * **Predictor**: embedding (the blank's row is zero), 2 LSTM layers (gates i, f, g, o; `[W_ih | W_hh]` as one product,
   `b_ih + b_hh` added once), `decoder_projector` 640 -> 640. Runs once on the blank at the start, then once per emitted
   token.
@@ -120,7 +134,7 @@ results are the same for any thread count. Built without `-ffast-math`.
 | `parakeet_tdt_npu.cpp`, `../../include/models/parakeet_tdt/parakeet_tdt_npu.hpp` | the library's class: samples -> chunks of text and word times |
 | `audio/` | features and chunking, the encoder, the host products (`parakeet_tdt_gemm`), helpers and the safetensors reader |
 | `decoder/` | the TDT decoder and the detokenizer |
-| `npu/` | the NPU encoder: weight packing, run sequences (`parakeet_tdt_npu_seq.hpp`, from `FLM_Xclbin/parakeet_tdt/block_fused/host`), the per-block flow |
+| `npu/` | the NPU encoder: weight packing, run sequences (`parakeet_tdt_npu_seq.hpp`, from `FLM_Xclbin/parakeet_tdt/block_fused/host`), the per-block flow; the NPU decoder loop (`parakeet_tdt_dec_npu`: weight image, launch sequences, free and teacher-forced modes) |
 | `test/` | standalone harness (own Makefile): traces in the scorer's layout (free and teacher-forced), the library's `transcribe()`, stage-by-stage comparison with goldens |
 | `tools/` | `make_package.py`: the transformers checkpoint -> the package |
 
@@ -138,7 +152,12 @@ make run_manifest
 ./run_manifest <package> --manifest <manifest> --out <run> --api
 # add --xclbin_dir <dir of block_fused.xclbin> to any of these for the NPU encoder; encoder timing of one file:
 ./run_manifest <package> --manifest <manifest> --xclbin_dir <dir> --bench <id> [--bench_seconds 30] [--iters 10]
-# soak options: --abort_every N --abort_us U (abort an array run of every N-th chunk), --gap_every N --gap_s S (idle)
+# whole transcribe() of one file (wall, features, encoder, decoder):
+./run_manifest <package> --manifest <manifest> --xclbin_dir <dir> --bench <id> --api [--bench_seconds 30] [--iters 10]
+# NPU decoder: PARAKEET_DECODER=npu (+ PARAKEET_NPU_EPRIME=1 or PARAKEET_NPU_CTRL=1) with --xclbin_dir <dir with
+# block_fused.xclbin, dec_loop.xclbin, dec_loop_e.xclbin>; forced traces then come from the array as well
+# soak options: --abort_every N --abort_us U (abort an array run of every N-th chunk), --gap_every N --gap_s S (idle),
+# --dec_abort_every N --dec_abort_us U (abort the decoder launch of every N-th chunk), --dec_reps N (warm repeats)
 ```
 
 A run folder has `<chunk id>.npz` (`t`, `prev_token`, `token`, `duration`, `token_logits`, `duration_logits`, `n_frames`,
