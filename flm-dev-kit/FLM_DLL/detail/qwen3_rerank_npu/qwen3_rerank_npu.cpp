@@ -256,6 +256,7 @@ std::vector<std::vector<float>> qwen3_rerank_npu::Impl::prefill_batch(const std:
         return {};
     }
 
+    PREFILL_PROF_INIT();
     qwen3_rerank_k2_block &k2 = *this->pctx->k2;
     k2.begin_pass(segs);
     for (size_t i = 0; i < segs.size(); i++)
@@ -266,12 +267,14 @@ std::vector<std::vector<float>> qwen3_rerank_npu::Impl::prefill_batch(const std:
             this->embedding->forward((*tokens[i])[l], row);
         }
     }
+    PREFILL_PROF_TICK("k2:begin_pass+embedding");
     for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++)
     {
         k2.forward(this->proj_weights[layer_idx], this->rms_weights[layer_idx], this->rope_rms_weights[layer_idx],
                    this->kv_caches[layer_idx]);
     }
 
+    PREFILL_PROF_TICK("k2:all layers (total)");
     std::vector<std::vector<float>> picked;
     for (size_t i = shared.empty() ? 0 : 1; i < segs.size(); i++)
     {
@@ -290,10 +293,12 @@ std::vector<std::vector<float>> qwen3_rerank_npu::Impl::prefill_batch(const std:
         }
         picked.push_back(std::move(values));
     }
+    PREFILL_PROF_TICK("k2:lm_head (all prompts)");
 
     // rows up to L_end hold keys now: clear_context() must zero them
     this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L_end));
     this->set_context_length(L_prompts);
+    PREFILL_PROF_TICK("k2:set_context_length");
     return picked;
 }
 

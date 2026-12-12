@@ -208,8 +208,8 @@ private:
         memcpy(q_mha.data() + (size_t)s.L_offset * DQ, q.data() + (size_t)seg.row0 * DQ, (size_t)seg.len * DQ * sizeof(bf16));
         q_mha.sync_to_device(elems);
 
-        // the cache splits each row into two half-rows, one per core pair
-        kv_cache.sync_from_device();
+        // the cache splits each row into two half-rows, one per core pair; only the rows written here are flushed (the NPU never
+        // writes the cache in prefill, and every earlier host write to it was flushed when it was made)
         bf16* k_03 = kv_cache.data() + K03_offset + (size_t)seg.L_begin * DK / 2;
         bf16* k_47 = kv_cache.data() + K47_offset + (size_t)seg.L_begin * DK / 2;
         bf16* v_03 = kv_cache.data() + V03_offset + (size_t)seg.L_begin * DV / 2;
@@ -222,7 +222,12 @@ private:
             memcpy(v_03 + (size_t)l * DV / 2, v_row, DV / 2 * sizeof(bf16));
             memcpy(v_47 + (size_t)l * DV / 2, v_row + DV / 2, DV / 2 * sizeof(bf16));
         }
-        kv_cache.sync_to_device();
+        const size_t k_bytes = (size_t)seg.len * DK / 2 * sizeof(bf16);
+        const size_t v_bytes = (size_t)seg.len * DV / 2 * sizeof(bf16);
+        kv_cache.sync_range_to_device_exact((size_t)(k_03 - kv_cache.data()) * sizeof(bf16), k_bytes);
+        kv_cache.sync_range_to_device_exact((size_t)(k_47 - kv_cache.data()) * sizeof(bf16), k_bytes);
+        kv_cache.sync_range_to_device_exact((size_t)(v_03 - kv_cache.data()) * sizeof(bf16), v_bytes);
+        kv_cache.sync_range_to_device_exact((size_t)(v_47 - kv_cache.data()) * sizeof(bf16), v_bytes);
 
         // the host read attn_out after the last call: flush it before the NPU rewrites it (as forward_k1 does)
         attn_out.sync_to_device(elems);
