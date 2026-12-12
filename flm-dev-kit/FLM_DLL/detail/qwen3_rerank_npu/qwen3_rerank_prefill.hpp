@@ -50,6 +50,22 @@ struct qwen3_rerank_prefill_shape {
     int L_end_chunked = 0;    ///< chunk-aligned end fed to the mha kernel
 };
 
+/// @brief Row geometry of a prefill of `L_in` tokens after `L_begin` cached ones, for an mha kernel that works in chunks of
+///        `L_chunk` rows and refuses batches shorter than `L_min`.
+inline qwen3_rerank_prefill_shape qwen3_rerank_shape_for(int L_in, int L_begin, int L_chunk, int L_min) {
+    qwen3_rerank_prefill_shape s;
+    s.L_in = L_in;
+    s.L_begin = L_begin;
+    s.L_begin_chunked = (L_begin / L_chunk) * L_chunk;
+    s.L_offset = L_begin - s.L_begin_chunked;
+    s.L_end_chunked = s.L_begin_chunked + (L_in + s.L_offset + L_min - 1) / L_min * L_min;
+    s.L_padded = s.L_end_chunked - s.L_begin_chunked;
+    return s;
+}
+
+// K2 (several prompts in one weight pass) uses the macros and the shape above
+#include "qwen3_rerank_k2.hpp"
+
 /// @brief Buffers shared by every block of a prefill layer.
 struct qwen3_rerank_common_buffers {
     buffer<bf16> x;         ///< device: rms-normed activations, block input
@@ -465,6 +481,8 @@ struct qwen3_rerank_prefill_context {
     std::unique_ptr<qwen3_rerank_mlp_prefill_context> mlp;
     /// @brief K1: the projections on the Q4_1 block-float kernel; null on the old path (FLM_RERANK_NO_K1=1)
     std::unique_ptr<qwen3_rerank_k1_block> k1;
+    /// @brief K2: several prompts in one K1 weight pass (prefill_batch); null on the old path
+    std::unique_ptr<qwen3_rerank_k2_block> k2;
 
     // for xclbins
     npu_app_manager* gemm_app_manager;
@@ -495,6 +513,8 @@ struct qwen3_rerank_prefill_context {
             this->attn_block = std::make_unique<qwen3_rerank_attn_block_prefill_context>(
                 desc, nullptr, mha_seq_gen.get(), &common_bufs, nullptr, mha_app_manager);
             this->attn_block->set_max_length(MAX_L);
+            this->k2 = std::make_unique<qwen3_rerank_k2_block>(desc, k1.get(), mha_seq_gen.get(), mha_app_manager, L_MIN);
+            this->k2->set_max_length(MAX_L);
             return;
         }
         this->gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm.xclbin"));
@@ -534,24 +554,20 @@ struct qwen3_rerank_prefill_context {
     /// @brief chunk size the mha kernel works in; the decode path needs it too.
     uint32_t get_chunk_size() { return this->mha_seq_gen->get_chunk_size(); }
 
-    void set_max_length(uint32_t MAX_L) { this->attn_block->set_max_length(MAX_L); }
+    void set_max_length(uint32_t MAX_L) {
+        this->attn_block->set_max_length(MAX_L);
+        if (this->k2) this->k2->set_max_length(MAX_L);
+    }
     void set_kv_layout(size_t K03, size_t K47, size_t V03, size_t V47) {
         this->attn_block->set_kv_layout(K03, K47, V03, V47);
+        if (this->k2) this->k2->set_kv_layout(K03, K47, V03, V47);
     }
 
     /// @brief Computes the row geometry of a prefill call and readies every block.
     /// @param L_in     number of tokens to prefill
     /// @param L_begin  context length already in the kv cache
     qwen3_rerank_prefill_shape setup(int L_in, int L_begin) {
-        qwen3_rerank_prefill_shape s;
-        s.L_in = L_in;
-        s.L_begin = L_begin;
-
-        uint32_t L_chunk = this->mha_seq_gen->get_chunk_size();
-        s.L_begin_chunked = (L_begin / L_chunk) * L_chunk;
-        s.L_offset = L_begin - s.L_begin_chunked;
-        s.L_end_chunked = s.L_begin_chunked + (L_in + s.L_offset + L_MIN - 1) / L_MIN * L_MIN;
-        s.L_padded = s.L_end_chunked - s.L_begin_chunked;
+        qwen3_rerank_prefill_shape s = qwen3_rerank_shape_for(L_in, L_begin, this->mha_seq_gen->get_chunk_size(), L_MIN);
 
         if (L_padded_old != s.L_padded) {
             if (this->gemm_app_manager) {

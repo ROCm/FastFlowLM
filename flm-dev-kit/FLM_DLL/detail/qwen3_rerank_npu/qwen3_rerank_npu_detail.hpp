@@ -22,6 +22,9 @@ struct qwen3_rerank_npu::Impl{
     buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr);
     buffer<bf16> _prefill_with_mv(std::vector<int>& ids);
     buffer<bf16> _prefill_with_mm(std::vector<int>& ids);
+    bool batch_ready() const;
+    std::vector<std::vector<float>> prefill_batch(const std::vector<int>& shared, const std::vector<std::vector<int>>& prompts,
+                                                  const std::vector<int>& pick);
 
     void set_context_length(int L);
     void load_weights(Q4NX& q4nx);

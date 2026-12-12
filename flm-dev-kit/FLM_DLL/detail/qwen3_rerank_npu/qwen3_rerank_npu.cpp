@@ -209,6 +209,94 @@ buffer<bf16> qwen3_rerank_npu::Impl::_prefill_with_mm(std::vector<int> &ids)
     return this->logits_valid;
 }
 
+bool qwen3_rerank_npu::Impl::batch_ready() const
+{
+    return this->pctx->k2 != nullptr;
+}
+
+std::vector<std::vector<float>> qwen3_rerank_npu::Impl::prefill_batch(const std::vector<int> &shared, const std::vector<std::vector<int>> &prompts,
+                                                                      const std::vector<int> &pick)
+{
+    if (!this->batch_ready())
+    {
+        throw std::runtime_error("qwen3_rerank_npu: prefill_batch needs the K1 prefill (FLM_RERANK_NO_K1=1 is set)");
+    }
+    const int L_context = this->current_context_length;
+    const int L_prompts = L_context + (int)shared.size();
+
+    // shared first, then every prompt, back to back
+    std::vector<qwen3_rerank_k2_segment> segs;
+    std::vector<const std::vector<int> *> tokens;
+    int rows = 0;
+    int L_end = L_prompts;
+    if (!shared.empty())
+    {
+        segs.push_back({rows, (int)shared.size(), L_context});
+        tokens.push_back(&shared);
+        rows += (int)shared.size();
+    }
+    for (const std::vector<int> &prompt : prompts)
+    {
+        if (prompt.empty())
+        {
+            throw std::invalid_argument("qwen3_rerank_npu: prefill_batch got an empty prompt");
+        }
+        segs.push_back({rows, (int)prompt.size(), L_prompts});
+        tokens.push_back(&prompt);
+        rows += (int)prompt.size();
+        L_end = std::max(L_end, L_prompts + (int)prompt.size());
+    }
+    if (L_end > (int)this->MAX_L)
+    {
+        throw std::invalid_argument("qwen3_rerank_npu: prefill_batch needs " + std::to_string(L_end) + " positions, the context has " +
+                                    std::to_string(this->MAX_L));
+    }
+    if (rows == 0)
+    {
+        return {};
+    }
+
+    qwen3_rerank_k2_block &k2 = *this->pctx->k2;
+    k2.begin_pass(segs);
+    for (size_t i = 0; i < segs.size(); i++)
+    {
+        for (int l = 0; l < segs[i].len; l++)
+        {
+            buffer<bf16> row = k2.residual_row(segs[i].row0 + l);
+            this->embedding->forward((*tokens[i])[l], row);
+        }
+    }
+    for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++)
+    {
+        k2.forward(this->proj_weights[layer_idx], this->rms_weights[layer_idx], this->rope_rms_weights[layer_idx],
+                   this->kv_caches[layer_idx]);
+    }
+
+    std::vector<std::vector<float>> picked;
+    for (size_t i = shared.empty() ? 0 : 1; i < segs.size(); i++)
+    {
+        buffer<bf16> last = k2.residual_row(segs[i].row0 + segs[i].len - 1);
+        memcpy(this->x.data(), last.data(), desc.D * sizeof(bf16));
+        this->x.sync_to_device();
+        // the host read the logits of the last prompt: flush them before the NPU rewrites them
+        this->logits.sync_to_device();
+        this->lm_head_run.start();
+        flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
+        this->logits.sync_from_device();
+        std::vector<float> values;
+        for (int id : pick)
+        {
+            values.push_back(static_cast<float>(this->logits[id]));
+        }
+        picked.push_back(std::move(values));
+    }
+
+    // rows up to L_end hold keys now: clear_context() must zero them
+    this->dirty_rows = std::max(this->dirty_rows, static_cast<size_t>(L_end));
+    this->set_context_length(L_prompts);
+    return picked;
+}
+
 buffer<bf16> qwen3_rerank_npu::Impl::get_k_cache(int layer_idx, int idx)
 {
     this->kv_caches[layer_idx].sync_from_device();
@@ -427,6 +515,17 @@ buffer<bf16> qwen3_rerank_npu::get_v_cache(int layer_idx, int idx)
 int qwen3_rerank_npu::get_current_context_length()
 {
     return this->_impl->get_current_context_length();
+}
+
+bool qwen3_rerank_npu::batch_ready() const
+{
+    return this->_impl->batch_ready();
+}
+
+std::vector<std::vector<float>> qwen3_rerank_npu::prefill_batch(const std::vector<int> &shared, const std::vector<std::vector<int>> &prompts,
+                                                                const std::vector<int> &pick)
+{
+    return this->_impl->prefill_batch(shared, prompts, pick);
 }
 
 int qwen3_rerank_npu::checkpoint()

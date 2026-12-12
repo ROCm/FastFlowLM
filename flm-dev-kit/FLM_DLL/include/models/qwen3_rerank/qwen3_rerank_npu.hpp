@@ -19,6 +19,7 @@
 #include "tensor_2d.hpp"
 #include "utils/utils.hpp"
 #include "causal_lm.hpp"
+#include <vector>
 #include "utils/hybrid_state.hpp"
 #if USEAVX2
 #include <immintrin.h>  // For AVX intrinsics
@@ -71,6 +72,20 @@ public:
     int get_current_context_length() override;
     int checkpoint() override;
     int restore() override;
+
+    /// \brief true when prefill_batch() can run (the K1 prefill is on; FLM_RERANK_NO_K1=1 turns it off)
+    bool batch_ready() const;
+
+    /// \brief K2: scores several prompts in one weight pass, each as if prefilled alone right after the context
+    /// \param shared tokens appended to the context first, in the same pass (may be empty)
+    /// \param prompts the prompts; each continues the context plus `shared`, none sees another
+    /// \param pick the vocabulary ids to return
+    /// \return per prompt, the logits of `pick` at its last token
+    /// \note Each prompt gets the attention call a prefill of it alone would make, in the order given: keys of an earlier,
+    ///       longer prompt stay in the cache rows after a later prompt's end, so give the prompts shortest first.
+    ///       The context ends at its old length plus shared.size(), as restore() to a checkpoint there would leave it.
+    std::vector<std::vector<float>> prefill_batch(const std::vector<int>& shared, const std::vector<std::vector<int>>& prompts,
+                                                  const std::vector<int>& pick);
 
     // ---- saved states (see flm_state_api.h) --------------------------------
     // The engine keeps no copy of its own context: read_state() copies the live K/V rows into a caller's
