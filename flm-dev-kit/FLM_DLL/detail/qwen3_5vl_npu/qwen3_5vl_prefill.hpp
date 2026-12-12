@@ -269,16 +269,53 @@ struct qwen3_5vl_linear_block_prefill_context{
     // (z_start), so the array has work queued while the host norms the last chunk; the window projects the rest.
     // QWEN35_NO_Z_AHEAD=1 projects all rows in the window.
     bool z_ahead = std::getenv("QWEN35_NO_Z_AHEAD") == nullptr;
+    // z_last: the last chunk's too, started before its alpha / beta, so the array is not idle while the host makes
+    // them (its padding rows' z, from x rows the window's tail repeat rewrites, is never read). QWEN35_NO_Z_LAST=1:
+    // the window projects it.
+    bool z_last = std::getenv("QWEN35_NO_Z_LAST") == nullptr;
     std::vector<npu_app> z_chunk;
     std::vector<qwen3_5vl_run> z_pending;
     const void* z_for = nullptr;
     int z_L = -1;
 
+    // the padded-size state of the size used before the current one (sequences with their compiled kernels, BOs),
+    // swapped back in when that size returns: the speculative path's 4-token think preamble (512 rows) alternates with
+    // the prompt's size, and each change regenerated and reallocated all of it. QWEN35_NO_LP_PARK=1: regenerate.
+    bool lp_park = std::getenv("QWEN35_NO_LP_PARK") == nullptr;
+    struct parked {
+        int L_padded = -1, conv_mm_L = -1, dn_L = -1;
+        bool dn_gm = false;
+        npu_app qkv_proj, g_proj, o_proj, conv1d, conv_mm, deltanet;
+        buffer<bf16> qkv, conv_qkv, gate;
+        buffer<float> alpha_beta;
+    } park;
+    void swap_park() {
+        std::swap(L_padded_old, park.L_padded);
+        std::swap(conv_mm_L, park.conv_mm_L);
+        std::swap(dn_L, park.dn_L);
+        std::swap(dn_gm, park.dn_gm);
+        std::swap(linear_qkv_proj, park.qkv_proj);
+        std::swap(linear_g_proj, park.g_proj);
+        std::swap(linear_o_proj, park.o_proj);
+        std::swap(conv1d, park.conv1d);
+        std::swap(linear_conv_mm, park.conv_mm);
+        std::swap(deltanet, park.deltanet);
+        std::swap(qkv, park.qkv);
+        std::swap(conv_qkv, park.conv_qkv);
+        std::swap(gate, park.gate);
+        std::swap(alpha_beta, park.alpha_beta);
+    }
+    /// the state made for L_padded active (the parked one swapped in when it is); false when neither is
+    bool use_size(int L_padded) {
+        if (lp_park && L_padded_old != L_padded && park.L_padded == L_padded) swap_park();
+        return L_padded_old == L_padded;
+    }
+
     /// start the z projection of 512-row chunk c of the layer keyed ssm_weights (rows normed in xq); chunks in order
-    /// from 0, never the last. False (nothing started) where the window path will not take it.
+    /// from 0 (the last only with z_last). False (nothing started) where the window path will not take it.
     bool z_start(int c, int L, buffer<u8>& proj_weights, buffer<bf16>& ssm_weights) {
         const int R = (int)qwen3_5vl_acc16::ROUND_M, L_padded = (L + R - 1) / R * R;
-        if (!z_ahead || L_padded_old != L_padded || (c + 1) * R >= L || !merge_ok(L)) return false;
+        if (!z_ahead || !use_size(L_padded) || (!z_last && (c + 1) * R >= L) || !merge_ok(L)) return false;
         if (c == 0) { z_pending.clear(); z_for = ssm_weights.data(); z_L = L; }
         if (z_for != ssm_weights.data() || z_L != L || (int)z_pending.size() != c) return false;
         z_chunk_app(c);
@@ -311,12 +348,37 @@ struct qwen3_5vl_linear_block_prefill_context{
             && desc->linear_num_v_heads % 8 == 0;
 #endif
     }
+    // ab_fast: alpha and beta of RB rows in one pass, four outputs at a time (each x and weight load used RB / 4 times);
+    // the same per-lane products and sums as _cpu_mm, so bit-identical. QWEN35_NO_AB_FAST=1: _cpu_mm.
+    bool ab_fast = std::getenv("QWEN35_NO_AB_FAST") == nullptr;
+    /// rows [row, row + RB) of alpha (ap) and beta (bp), H outputs each, from x (row i0 at x + i0 * D)
+    template <int RB>
+    void ab_mm(float* ap, float* bp, const bf16* wa, const bf16* wb, const bf16* x, int row, int i0, int H) const {
+        const int K = desc->D;
+        for (int o = 0; o < 2 * H; o += 4) {
+            const bf16* w = (o < H ? wa + (size_t)o * K : wb + (size_t)(o - H) * K);
+            float* y = (o < H ? ap + o : bp + (o - H));
+            __m512 acc[RB][4];
+            for (int r = 0; r < RB; r++)
+                for (int j = 0; j < 4; j++) acc[r][j] = _mm512_setzero_ps();
+            for (int k = 0; k < K; k += 16) {
+                __m512 wv[4];
+                for (int j = 0; j < 4; j++) wv[j] = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(w + (size_t)j * K + k)));
+                for (int r = 0; r < RB; r++) {
+                    const __m512 xv = bf16o_fp32_512(_mm256_loadu_si256((const __m256i*)(x + (size_t)(i0 + r) * K + k)));
+                    for (int j = 0; j < 4; j++) acc[r][j] = _mm512_fmadd_ps(xv, wv[j], acc[r][j]);
+                }
+            }
+            for (int r = 0; r < RB; r++)
+                for (int j = 0; j < 4; j++) y[(size_t)(row + r) * H + j] = _mm512_reduce_add_ps(acc[r][j]);
+        }
+    }
     /// alpha / beta of rows [r0, r1) of the normed x (xn) into alpha_beta; last: r1 = L, the padding rows the delta net
     /// reads too (raw 0, activated) and the sync. False (nothing done) when alpha_beta is not sized for L yet.
     bool ab_rows(const bf16* xn, int r0, int r1, int L, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu,
                  buffer<bf16>& ssm_weights, bool last) {
         const int H = desc->linear_num_v_heads, L_padded = (L + 511) / 512 * 512;
-        if (L_padded_old != L_padded || alpha_beta.size() != (size_t)L_padded * H * 2 || !merge_ok(L)) return false;
+        if (!use_size(L_padded) || alpha_beta.size() != (size_t)L_padded * H * 2 || !merge_ok(L)) return false;
         float* ap = alpha_beta.data();
         float* bp = ap + alpha_beta.size() / 2;
         float* A = (float*)(ssm_weights.data() + desc->get_linear_A_offset() / sizeof(bf16));
@@ -330,7 +392,12 @@ struct qwen3_5vl_linear_block_prefill_context{
         for (int t = 0; t < T; t++) {
             const int a = r0 + t * per, b = std::min(r2, a + per), m = std::min(b, r1) - a;
             if (a >= b) continue;
-            if (m > 0) {
+            if (m > 0 && ab_fast && desc->D % 16 == 0 && H % 4 == 0) {
+                const bf16* x = xn + (size_t)a * desc->D;
+                int i = 0;
+                for (; i + 4 <= m; i += 4) ab_mm<4>(ap, bp, alpha_proj_cpu.data(), beta_proj_cpu.data(), x, a + i, i, H);
+                for (; i < m; i++) ab_mm<1>(ap, bp, alpha_proj_cpu.data(), beta_proj_cpu.data(), x, a + i, i, H);
+            } else if (m > 0) {
                 cpu_func::_cpu_mm<bf16>(ap + (size_t)a * H, alpha_proj_cpu.data(), (bf16*)xn + (size_t)a * desc->D, m, desc->D, H);
                 cpu_func::_cpu_mm<bf16>(bp + (size_t)a * H, beta_proj_cpu.data(), (bf16*)xn + (size_t)a * desc->D, m, desc->D, H);
             }
@@ -362,11 +429,21 @@ struct qwen3_5vl_linear_block_prefill_context{
 
         this->conv1d = conv1d_app_manager->create_app();
         this->deltanet = gate_delta_net_manager->create_app();
+        if (lp_park) {
+            park.qkv_proj = gemm_app_manager->create_app();
+            park.g_proj = gemm_app_manager->create_app();
+            park.o_proj = gemm_app_manager->create_app();
+            park.conv_mm = gemm_app_manager->create_app();
+            park.conv1d = conv1d_app_manager->create_app();
+            park.deltanet = gate_delta_net_manager->create_app();
+        }
     }
 
     buffer<bf16> forward(int L, buffer<u8>& proj_weights, buffer<bf16>& ssm_weights, buffer<bf16>& cache, buffer<bf16>& alpha_proj_cpu, buffer<bf16>& beta_proj_cpu) {
         PREFILL_PROF_INIT();
         int L_padded = (L + 511) / 512 * 512;
+        // park the current size's state; the parked one is ready when it is this size
+        if (lp_park && L_padded_old != L_padded && L_padded_old != -1) swap_park();
         if (L_padded_old != L_padded){
             seq_gen->gen_dequant_mm_512(this->linear_qkv_proj.seq(), L_padded, desc->D, (desc->Linear_DQKV), desc->get_linear_qkv_offset(), (size_t)(desc->conv_kernel_size - 1) * (desc->Linear_DQKV), 0);
             seq_gen->gen_dequant_mm_512(this->linear_g_proj.seq(), L_padded, desc->D, desc->Linear_DV, desc->get_linear_g_offset(), 0, 1);
@@ -826,6 +903,14 @@ struct qwen3_5vl_attn_block_prefill_context{
     // fills the cache (and its bfp16 tiles) under q, ropes and converts q under z. QWEN35_NO_KV_FIRST=1: one q / k / v run
     bool kv_first = std::getenv("QWEN35_NO_KV_FIRST") == nullptr;
     npu_app kvf_proj, qf_proj;
+    // late_flush (kv_first, attnc, switches): the host's q / k rows of qkv flushed under the attention window, which
+    // reads attnc's own copies, instead of before it. QWEN35_NO_QKV_LATE_FLUSH=1: before
+#if !defined(FLM_USE_HRX)
+    bool late_flush = std::getenv("QWEN35_NO_QKV_LATE_FLUSH") == nullptr;
+#else
+    bool late_flush = false;
+#endif
+    bool qkv_flush_late = false;
 
     // control-packet switches (qwen3_5vl_launch.hpp): attention runs as a guest in the mm context; null without them
     qwen3_5vl_launch* ll;
@@ -859,6 +944,53 @@ struct qwen3_5vl_attn_block_prefill_context{
     // the host steps between the attention's array runs (rope, KV copy, bfp16 tiles, sigmoid) are short bursts with
     // the array waiting on them: the pack thread count, not max_prefill_thread
     const int host_threads = qwen3_5vl_acc16::PACK_THREADS;
+
+    // the padded-size state of the size used before the current one, as the linear block's park;
+    // QWEN35_NO_LP_PARK=1: regenerate
+    bool lp_park = std::getenv("QWEN35_NO_LP_PARK") == nullptr;
+    struct parked {
+        int L_padded = -1, L_begin = -1;
+        int c_L_begin = -1, c_L_padded = -1, c_kv_rows = -1;
+        int ct_L_begin = -1, ct_L_padded = -1, ct_kv_rows = -1, ct_row0 = -1;
+        int tail_from = -1, tail_L_padded = -1, qb_rows = 0;
+        npu_app q_proj, k_proj, v_proj, g_proj, o_proj, qkv_proj, kvf_proj, qf_proj, qt_proj, gt_proj, mha, mha_c, mha_ct;
+        buffer<bf16> q, k, v, g, g_sigmoid, qkv;
+        buffer<u8> qb;
+    } park;
+    void swap_park() {
+        std::swap(L_padded_old, park.L_padded);
+        std::swap(L_begin_old, park.L_begin);
+        std::swap(mha_c_L_begin, park.c_L_begin);
+        std::swap(mha_c_L_padded, park.c_L_padded);
+        std::swap(mha_c_kv_rows, park.c_kv_rows);
+        std::swap(mha_ct_L_begin, park.ct_L_begin);
+        std::swap(mha_ct_L_padded, park.ct_L_padded);
+        std::swap(mha_ct_kv_rows, park.ct_kv_rows);
+        std::swap(mha_ct_row0, park.ct_row0);
+        std::swap(tail_from, park.tail_from);
+        std::swap(tail_L_padded, park.tail_L_padded);
+        std::swap(at.qb_rows, park.qb_rows);
+        std::swap(at.qb, park.qb);
+        std::swap(q_proj, park.q_proj);
+        std::swap(k_proj, park.k_proj);
+        std::swap(v_proj, park.v_proj);
+        std::swap(g_proj, park.g_proj);
+        std::swap(o_proj, park.o_proj);
+        std::swap(qkv_proj, park.qkv_proj);
+        std::swap(kvf_proj, park.kvf_proj);
+        std::swap(qf_proj, park.qf_proj);
+        std::swap(qt_proj, park.qt_proj);
+        std::swap(gt_proj, park.gt_proj);
+        std::swap(mha, park.mha);
+        std::swap(mha_c, park.mha_c);
+        std::swap(mha_ct, park.mha_ct);
+        std::swap(q, park.q);
+        std::swap(k, park.k);
+        std::swap(v, park.v);
+        std::swap(g, park.g);
+        std::swap(g_sigmoid, park.g_sigmoid);
+        std::swap(qkv, park.qkv);
+    }
 
     qwen3_5vl_attn_block_prefill_context(
         qwen3_5vl_desc* desc,
@@ -895,6 +1027,16 @@ struct qwen3_5vl_attn_block_prefill_context{
 #else
         (void)no_c;
 #endif
+        if (lp_park) {
+            for (npu_app* a : {&park.q_proj, &park.k_proj, &park.v_proj, &park.g_proj, &park.o_proj, &park.qkv_proj,
+                               &park.kvf_proj, &park.qf_proj, &park.qt_proj, &park.gt_proj})
+                *a = gemm_app_manager->create_app();
+            park.mha = mha_app_manager->create_app();
+            if (attnc) {
+                park.mha_c = mha_app_manager->create_app();
+                park.mha_ct = mha_app_manager->create_app();
+            }
+        }
     }
 
     /// the host changed the bf16 KV caches from row from_row on: the bfp16 copies convert those rows again
@@ -936,6 +1078,7 @@ struct qwen3_5vl_attn_block_prefill_context{
     buffer<bf16> forward(int layer_idx, int L, buffer<u8>& proj_weights, buffer<bf16>& rope_rms_weights, buffer<bf16>& cache, std::vector<int>& input_idx, int L_begin) {
         PREFILL_PROF_INIT();
         int L_padded = (L + 511) / 512 * 512;
+        if (lp_park && L_padded_old != L_padded && L_padded_old != -1) swap_park();
         if (L_padded_old != L_padded){
             fuse = fuse && qkv_weights_contiguous();
             if (fuse) {
@@ -1035,7 +1178,9 @@ struct qwen3_5vl_attn_block_prefill_context{
                     cpu_func::_rope_rms_batch(q_rows, desc->DQ, input_idx, L, desc->num_heads, q_norm_weight, desc->RoPE_DIM, desc->DH, desc->inv_freq, host_threads);
                 }
                 // q for attention; k was written on the host too, flushed before the array writes this bo again
-                qkv.sync_to_device();
+                // (late_flush: attnc reads its own copies, so under the attention window)
+                qkv_flush_late = late_flush && attnc && ll;
+                if (!qkv_flush_late) qkv.sync_to_device();
                 if (attnc) prepare_attnc(layer_idx, q_rows.data(), cache, L_begin, L, L_padded, false, qf);
                 PREFILL_PROF_TICK("attn:q_host");
                 flm::npu::wait_for_completion(g_run, "g_run");
@@ -1113,6 +1258,8 @@ struct qwen3_5vl_attn_block_prefill_context{
                 hops[0].runs.push_back(mha.create_run(common_bufs->after_mix, q_bo, cache));
             }
             xrt::runlist rl = ll->submit(gemm_mgr, hops, attnc ? "attnc_then_mm" : "attn_then_mm");
+            if (qkv_flush_late) qkv.sync_to_device();
+            qkv_flush_late = false;
             if (ov) sigmoid_g();
             rl.wait();
         } else
@@ -1246,6 +1393,26 @@ struct qwen3_5vl_mlp_prefill_context{
     std::vector<qwen3_5vl_run> up_runs, down_runs;
     npu_app_manager* mgr;
 
+    // the padded-size state of the size used before the current one, as the linear block's park (the chunk apps do
+    // not depend on it); QWEN35_NO_LP_PARK=1: regenerate
+    bool lp_park = std::getenv("QWEN35_NO_LP_PARK") == nullptr;
+    struct parked {
+        int L = -1;
+        bool glu_now = false;
+        npu_app upgate_proj, down_proj;
+        buffer<bf16> upgate, hid;
+        buffer<u8> hidq;
+    } park;
+    void swap_park() {
+        std::swap(L_old, park.L);
+        std::swap(glu_now, park.glu_now);
+        std::swap(upgate_proj, park.upgate_proj);
+        std::swap(down_proj, park.down_proj);
+        std::swap(upgate, park.upgate);
+        std::swap(hid, park.hid);
+        std::swap(hidq, park.hidq);
+    }
+
     qwen3_5vl_mlp_prefill_context(
         qwen3_5vl_desc* desc,
         qwen3_5vl_npu_sequence* seq_gen,
@@ -1254,6 +1421,10 @@ struct qwen3_5vl_mlp_prefill_context{
     ) : desc(desc), seq_gen(seq_gen), common_bufs(common_bufs), mgr(gemm_app_manager){
         upgate_proj = gemm_app_manager->create_app();
         down_proj = gemm_app_manager->create_app();
+        if (lp_park) {
+            park.upgate_proj = gemm_app_manager->create_app();
+            park.down_proj = gemm_app_manager->create_app();
+        }
     }
 
     /// start up/gate and down of rows [512 c, 512 (c + 1)); the runs wait in up_runs[c] / down_runs[c]
@@ -1267,6 +1438,7 @@ struct qwen3_5vl_mlp_prefill_context{
     buffer<bf16> forward(int L, buffer<u8>& proj_weights, buffer<bf16>& rms_weights, bool prepare_only = false) {
         PREFILL_PROF_INIT();
         int L_padded = (L + 511) / 512 * 512;
+        if (lp_park && L_old != L_padded && L_old != -1) swap_park();
         if (L_old != L_padded && common_bufs->acc16) {
             // up/gate leaves silu(gate) * up as down's bfp16 x operand (act 5, hid_bytes layout) in hidq
             const uint32_t inter = desc->intermediate_size;
@@ -1348,6 +1520,8 @@ struct qwen3_5vl_prefill_context{
     qwen3_5vl_desc* desc;
     qwen3_5vl_npu_sequence* seq_gen;
     qwen3_5vl_common_buffers common_bufs;
+    // ensure_bufs: the buffers of the padded size used before the current one (only its buffers are used)
+    qwen3_5vl_common_buffers parked_bufs;
 
     std::unique_ptr<qwen3_5vl_attn_block_prefill_context> attn_block;
     bool pad_only_clear = std::getenv("QWEN35_NO_GEMM_FUSE") == nullptr;
@@ -1534,6 +1708,15 @@ struct qwen3_5vl_prefill_context{
         int L_padded = (L + 511) / 512 * 512;
         size_t x_size = (size_t)L_padded * desc->D;
 
+        // the previous size's buffers parked as the blocks' state (QWEN35_NO_LP_PARK=1: made again)
+        static const bool lp_park = std::getenv("QWEN35_NO_LP_PARK") == nullptr;
+        if (lp_park && x_size != common_bufs.x.size() && common_bufs.x.size()) {
+            auto& a = common_bufs;
+            auto& b = parked_bufs;
+            std::swap(a.x, b.x); std::swap(a.gate, b.gate); std::swap(a.after_mix, b.after_mix);
+            std::swap(a.xq, b.xq); std::swap(a.mixq, b.mixq); std::swap(a.xh, b.xh);
+            std::swap(a.xq_used, b.xq_used); std::swap(a.mixq_used, b.mixq_used);
+        }
         if (x_size != common_bufs.x.size()) {
             common_bufs.x = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)L_padded * desc->D);
             common_bufs.after_mix = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)L_padded * desc->Linear_DV);
