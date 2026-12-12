@@ -47,19 +47,20 @@ public:
     uint16_t* k() { return (uint16_t*)k_.data(); }
     uint16_t* v() { return (uint16_t*)v_.data(); }
     const uint16_t* o() const { return o_on_host_ ? o_host_.data() : (const uint16_t*)o_.data(); }
-    /// syncs Q, K, V up to the last row the sequences use, runs, syncs O back
-    void run(const std::vector<seq_t>& seqs);
+    /// syncs Q, K, V up to the last row the sequences use, runs, syncs O back. heads: the first `heads` of the row's 16
+    /// (columns [0, 64 heads)); the kernel skips the rest, whose O columns are then left undefined.
+    void run(const std::vector<seq_t>& seqs, int heads = D / 64);
     /// the same attention on the host in fp32 (bf16 O), from the same Q / K / V rows. O goes to a host vector: a CPU
     /// write into the O BO leaves dirty cache lines that the next sync_from_device writes back over the NPU's output.
-    void run_host(const std::vector<seq_t>& seqs);
+    void run_host(const std::vector<seq_t>& seqs, int heads = D / 64);
 
 private:
-    npu_app& app_for(const std::vector<seq_t>& seqs);
+    npu_app& app_for(const std::vector<seq_t>& seqs, int heads);
 
     npu_app_manager* mgr_;
     d1o_launch* ll_;
     npu_app io_app_;   // owns no sequence: creates the buffers
-    std::map<std::vector<seq_t>, std::unique_ptr<npu_app>> apps_;
+    std::map<std::pair<int, std::vector<seq_t>>, std::unique_ptr<npu_app>> apps_;   // by (heads, seqs)
     buffer<bf16> q_, k_, v_, o_;
     std::vector<uint16_t> o_host_;
     bool o_on_host_ = false;

@@ -42,12 +42,16 @@ public:
         gelu_tanh,   ///< C = GELU(y), the tanh form
         gelu_erf,    ///< C = GELU(y), the exact (erf) form
         swiglu,   ///< C = silu(gate) * up, N / 2 columns (an add_swiglu weight)
+        raw,      ///< no C: each row's N bf16 values go to out_t::raw as they are (a weight without exact_a)
     };
+    /// epi::raw's sink: row r of the product, N bf16 values (called from several threads at once)
+    using raw_fn = std::function<void(int r, const uint16_t* y)>;
     struct out_t {
         int weight;
         float* C;
         int ldc;
         epi e = epi::store;
+        raw_fn raw = nullptr;
     };
 
     /// \param mgr the app manager of gemm.xclbin
@@ -71,6 +75,12 @@ public:
     /// columns (a multiple of 128 each), w2 an add_weight that reads them in order (no perm, no exact_a). SwiGLU is
     /// unpacked straight into w2's packed A, so the hidden activations never go through fp32 memory.
     void run_ffn(const rows_fn& A, int M, int ffn0, int ffn1, int w2, float* C, int ldc);
+    /// C [M][ldc] += w2(act(w1 A)): the MLP in one go, as run_ffn. w1 an add_weight of N a multiple of 128, w2 one of K
+    /// w1's N (no perm, no exact_a); act one of relu, gelu_tanh, gelu_erf, store (none).
+    void run_mlp(const rows_fn& A, int M, int w1, epi act, int w2, float* C, int ldc);
+    void run_mlp(const float* A, int lda, int M, int w1, epi act, int w2, float* C, int ldc) {
+        run_mlp([A, lda](int r, float*) { return A + (size_t)r * lda; }, M, w1, act, w2, C, ldc);
+    }
 
 private:
     struct weight_t {
@@ -85,8 +95,11 @@ private:
     void grow(size_t x_bytes, size_t y_elems, int k);
     void unpack(const weight_t& w, const out_t& o, int m0, int rows, size_t lo_elems);
     static __m512 y_at(const weight_t& w, const uint16_t* yh, const uint16_t* yl, int n);
-    /// the SwiGLU of y_ (weight w, `rows` rows) -> x (bfp16, KC chunks per 16-row block) at chunks [kc0, kc0 + w.N / 128)
-    void pack_swiglu(uint8_t* x, const weight_t& w, int rows, size_t lo_elems, int KC, int kc0);
+    /// act (SwiGLU for an add_swiglu weight) of y_ (weight w, `rows` rows) -> x (bfp16, KC chunks per 16-row block) at
+    /// chunks [kc0, kc0 + w.N / 128)
+    void pack_hidden(uint8_t* x, const weight_t& w, epi act, int rows, size_t lo_elems, int KC, int kc0);
+    /// run_ffn and run_mlp (mu_ held): hidden = act(g[i] A) for each g, consecutive, into w2's A; then C += w2 hidden
+    void run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& g, epi act, weight_t& d, float* C, int ldc);
 
     npu_app_manager* mgr_;
     std::vector<std::unique_ptr<weight_t>> weights_;   // never moved: a copied XRT buffer does not own its BO

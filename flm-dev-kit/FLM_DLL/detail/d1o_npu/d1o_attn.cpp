@@ -4,6 +4,9 @@
 #include "d1o_attn.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -33,8 +36,9 @@ void d1o_attn::reserve(int q_rows, int kv_rows) {
     }
 }
 
-npu_app& d1o_attn::app_for(const std::vector<seq_t>& seqs) {
-    auto it = apps_.find(seqs);
+npu_app& d1o_attn::app_for(const std::vector<seq_t>& seqs, int heads) {
+    if (heads < 1 || heads > (int)HEADS) throw std::runtime_error("d1o_attn: heads out of range");
+    auto it = apps_.find({heads, seqs});
     if (it != apps_.end()) return *it->second;
     if (apps_.size() >= MAX_APPS) apps_.clear();
     std::vector<int> L, S, S_pad, q_off, k_off, v_off, o_off;
@@ -47,17 +51,17 @@ npu_app& d1o_attn::app_for(const std::vector<seq_t>& seqs) {
         v_off.push_back(s.kv_row * D);
         o_off.push_back(s.q_row * D);
     }
-    AttentionConfig config = {DH, HEADS, LQ_PER_CT, LK_PER_CT, LQ_INTERNAL, LK_INTERNAL, COLUMNS, ROWS, CU_MODE, (uint32_t)seqs.size(),
+    AttentionConfig config = {DH, (uint32_t)heads, LQ_PER_CT, LK_PER_CT, LQ_INTERNAL, LK_INTERNAL, COLUMNS, ROWS, CU_MODE, (uint32_t)seqs.size(),
                               ARG_Q, ARG_K, ARG_V, ARG_O,
                               D, D, D, D,   // row pitch of Q, K, V, O
                               false, 0, 0, 0};
     BatchMetadata batches = {L, S, S_pad, q_off, k_off, v_off, o_off};
     auto app = std::make_unique<npu_app>(mgr_->create_app());
     setup_SHM_configuration<bf16, bf16>(*app->seq(), config, batches, 1.0f / std::sqrt((float)DH));
-    return *apps_.emplace(seqs, std::move(app)).first->second;
+    return *apps_.emplace(std::make_pair(heads, seqs), std::move(app)).first->second;
 }
 
-void d1o_attn::run(const std::vector<seq_t>& seqs) {
+void d1o_attn::run(const std::vector<seq_t>& seqs, int heads) {
     if (seqs.empty()) return;
     std::lock_guard<std::mutex> lock(mu_);
     int q_end = 0, kv_end = 0;
@@ -66,10 +70,13 @@ void d1o_attn::run(const std::vector<seq_t>& seqs) {
         kv_end = std::max(kv_end, s.kv_row + pad(s.S));
     }
     if ((size_t)q_end * D > q_.size() || (size_t)kv_end * D > k_.size()) throw std::runtime_error("d1o_attn: buffers too small");
+    static const bool prof = std::getenv("D1O_ATTN_PROF") != nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
     q_.sync_to_device((size_t)q_end * D);
     k_.sync_to_device((size_t)kv_end * D);
     v_.sync_to_device((size_t)kv_end * D);
-    npu_app& app = app_for(seqs);
+    const auto t1 = std::chrono::steady_clock::now();
+    npu_app& app = app_for(seqs, heads);
 #if !defined(FLM_USE_HRX)
     if (ll_) {
         // window() waits, so no app of the window can be evicted from apps_ while it runs
@@ -80,11 +87,17 @@ void d1o_attn::run(const std::vector<seq_t>& seqs) {
     } else
 #endif
         app(o_, q_, k_, v_);
+    const auto t2 = std::chrono::steady_clock::now();
     o_on_host_ = false;
     o_.sync_from_device((size_t)q_end * D);
+    if (prof) {
+        auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        std::fprintf(stderr, "[d1o_attn] %zu seqs, heads %d, q %d kv %d rows: sync in %.2f run %.2f out %.2f ms\n", seqs.size(), heads, q_end, kv_end,
+                     ms(t1 - t0), ms(t2 - t1), ms(std::chrono::steady_clock::now() - t2));
+    }
 }
 
-void d1o_attn::run_host(const std::vector<seq_t>& seqs) {
+void d1o_attn::run_host(const std::vector<seq_t>& seqs, int heads) {
     auto f32 = [](uint16_t b) {
         uint32_t u = (uint32_t)b << 16;
         float f;
@@ -102,7 +115,7 @@ void d1o_attn::run_host(const std::vector<seq_t>& seqs) {
     o_on_host_ = true;
     for (const seq_t& s : seqs) {
 #pragma omp parallel for collapse(2) schedule(dynamic)
-        for (int h = 0; h < (int)HEADS; ++h)
+        for (int h = 0; h < heads; ++h)
             for (int r = 0; r < s.L; ++r) {
                 std::vector<float> p(s.S);
                 float qv[DH], acc[DH] = {};

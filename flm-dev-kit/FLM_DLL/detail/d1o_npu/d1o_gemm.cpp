@@ -254,6 +254,10 @@ void d1o_gemm::unpack(const weight_t& w, const out_t& o, int m0, int rows, size_
         const uint16_t* yl = yh + lo_elems;
         float* out = o.C + (size_t)(m0 + r) * o.ldc;
         auto y = [&](int n) { return y_at(w, yh, yl, n); };
+        if (o.e == epi::raw) {
+            o.raw(m0 + r, yh);
+            continue;
+        }
         if (w.swiglu) {
             for (int h = 0; h < w.N; h += 16) {
                 const int n = h / 512 * 1024 + h % 512;
@@ -280,6 +284,7 @@ void d1o_gemm::run(const rows_fn& A, int M, std::initializer_list<out_t> outs) {
         const weight_t& w = *weights_.at(o.weight);
         if (w.K != w0.K || w.perm != w0.perm || w.exact_a != w0.exact_a) throw std::runtime_error("d1o_gemm: outputs differ in K, perm or exact_a");
         if (w.swiglu != (o.e == epi::swiglu)) throw std::runtime_error("d1o_gemm: epi::swiglu goes with add_swiglu weights only");
+        if (o.e == epi::raw && (w.exact_a || !o.raw)) throw std::runtime_error("d1o_gemm: epi::raw takes a sink and a weight without exact_a");
     }
     const uint32_t KC = w0.k_pad / 128;
     const bool stream = KC > seqg::KC_SINGLE;
@@ -321,8 +326,9 @@ void d1o_gemm::run(const rows_fn& A, int M, std::initializer_list<out_t> outs) {
     }
 }
 
-void d1o_gemm::pack_swiglu(uint8_t* x, const weight_t& w, int rows, size_t lo_elems, int KC, int kc0) {
+void d1o_gemm::pack_hidden(uint8_t* x, const weight_t& w, epi act, int rows, size_t lo_elems, int KC, int kc0) {
     constexpr size_t BLOCK = seqg::X_BLOCK_WORDS * 4;
+    const __m512 zero = _mm512_setzero_ps();
 #pragma omp parallel for num_threads(simd::threads()) schedule(dynamic)
     for (int rb = 0; rb < (rows + 15) / 16; rb++) {
         alignas(64) uint8_t b[BLOCK];
@@ -332,9 +338,19 @@ void d1o_gemm::pack_swiglu(uint8_t* x, const weight_t& w, int rows, size_t lo_el
                 const uint16_t* yh = y_.data() + (size_t)(rb * 16 + i) * w.n_pad;
                 uint8_t* h = b + (i / 8) * 72 + (i % 8) * 9;
                 for (int kt = 0; kt < 16; kt += 2) {   // hidden [hid, hid + 16): what unpack would store, then pack_x's encode
-                    const int hid = 128 * kc + 8 * kt, n = hid / 512 * 1024 + hid % 512;
+                    const int hid = 128 * kc + 8 * kt;
+                    __m512 v;
+                    if (w.swiglu) {
+                        const int n = hid / 512 * 1024 + hid % 512;
+                        v = _mm512_mul_ps(simd::silu(y_at(w, yh, yh + lo_elems, n)), y_at(w, yh, yh + lo_elems, n + 512));
+                    } else {
+                        v = y_at(w, yh, yh + lo_elems, hid);
+                        if (act == epi::relu) v = _mm512_max_ps(v, zero);
+                        if (act == epi::gelu_tanh) v = simd::gelu_tanh(v);
+                        if (act == epi::gelu_erf) v = simd::gelu_erf(v);
+                    }
                     alignas(64) float a[16];
-                    _mm512_store_ps(a, _mm512_mul_ps(simd::silu(y_at(w, yh, yh + lo_elems, n)), y_at(w, yh, yh + lo_elems, n + 512)));
+                    _mm512_store_ps(a, v);
                     encode2(h + kt * 144, h + (kt + 1) * 144, a, nullptr);
                 }
             }
@@ -346,12 +362,28 @@ void d1o_gemm::pack_swiglu(uint8_t* x, const weight_t& w, int rows, size_t lo_el
 void d1o_gemm::run_ffn(const rows_fn& A, int M, int ffn0, int ffn1, int w2, float* C, int ldc) {
     if (M <= 0) return;
     std::lock_guard<std::mutex> lock(mu_);
-    weight_t* g[2] = {weights_.at(ffn0).get(), weights_.at(ffn1).get()};
+    const std::vector<weight_t*> g = {weights_.at(ffn0).get(), weights_.at(ffn1).get()};
     weight_t& d = *weights_.at(w2);
     if (!g[0]->swiglu || !g[1]->swiglu || g[0]->K != g[1]->K || g[0]->perm != g[1]->perm || g[0]->exact_a != g[1]->exact_a)
         throw std::runtime_error("d1o_gemm: run_ffn takes two add_swiglu weights that share K, perm and exact_a");
     if (d.swiglu || d.exact_a || !d.perm.empty() || d.K != g[0]->N + g[1]->N || g[0]->N % 128 || g[1]->N % 128)
         throw std::runtime_error("d1o_gemm: run_ffn's w2 reads the hidden columns in order, 128 at a time, without exact_a");
+    run_fused(A, M, g, epi::swiglu, d, C, ldc);
+}
+
+void d1o_gemm::run_mlp(const rows_fn& A, int M, int w1, epi act, int w2, float* C, int ldc) {
+    if (M <= 0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    const std::vector<weight_t*> g = {weights_.at(w1).get()};
+    weight_t& d = *weights_.at(w2);
+    if (g[0]->swiglu || (act != epi::relu && act != epi::gelu_tanh && act != epi::gelu_erf && act != epi::store))
+        throw std::runtime_error("d1o_gemm: run_mlp takes an add_weight and an elementwise activation");
+    if (d.swiglu || d.exact_a || !d.perm.empty() || d.K != g[0]->N || g[0]->N % 128)
+        throw std::runtime_error("d1o_gemm: run_mlp's w2 reads the hidden columns in order, 128 at a time, without exact_a");
+    run_fused(A, M, g, act, d, C, ldc);
+}
+
+void d1o_gemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& g, epi act, weight_t& d, float* C, int ldc) {
     const uint32_t KC1 = g[0]->k_pad / 128, KC2 = d.k_pad / 128;
     const int parts = g[0]->exact_a ? 2 : 1;
     auto cap_of = [](uint32_t KC, int parts) {
@@ -369,7 +401,9 @@ void d1o_gemm::run_ffn(const rows_fn& A, int M, int ffn0, int ffn1, int w2, floa
         const int R1 = (parts * rows16 + 255) / 256, R2 = (rows16 + 255) / 256;
         const size_t xb = seqg::x_bytes(rows16, g[0]->k_pad), xr = seqg::x_bytes(R1 * 256, g[0]->k_pad);
         const size_t xb2 = seqg::x_bytes(rows16, d.k_pad), xr2 = seqg::x_bytes(R2 * 256, d.k_pad);
-        grow(xr, std::max((size_t)R1 * 256 * std::max(g[0]->n_pad, g[1]->n_pad), (size_t)R2 * 256 * d.n_pad), g[0]->K);
+        int n_max = d.n_pad;
+        for (const weight_t* w : g) n_max = std::max(n_max, w->n_pad);
+        grow(xr, (size_t)std::max(R1, R2) * 256 * n_max, g[0]->K);
         if (x2_.size() < xr2) x2_ = io_app_.create_bo_buffer<u8>(xr2);
         const auto t0 = clk::now();
         pack_x(x_.data(), g[0]->exact_a ? x_.data() + xb : nullptr, A, g[0]->K, g[0]->perm, m0, rows, KC1, tmp_.data());
@@ -377,14 +411,14 @@ void d1o_gemm::run_ffn(const rows_fn& A, int M, int ffn0, int ffn1, int w2, floa
         x_.sync_to_device_bytes(xr);
         double npu = 0, host = ms(clk::now() - t0);
         int kc0 = 0;
-        for (weight_t* w : g) {   // gate+up -> SwiGLU -> w2's A, hidden chunks [kc0, kc0 + N / 128)
+        for (weight_t* w : g) {   // act(w A) -> w2's A, hidden chunks [kc0, kc0 + N / 128)
             const auto t1 = clk::now();
             flush_head(y_);
             app_for((uint32_t)R1, KC1, (uint32_t)(w->n_pad / 1024))(y_, x_, w->w);
             const auto t2 = clk::now();
             const size_t ye = (size_t)rows16 * w->n_pad;
             y_.sync_from_device_bytes(parts * ye * sizeof(u16));
-            pack_swiglu(x2_.data(), *w, rows, ye, (int)KC2, kc0);
+            pack_hidden(x2_.data(), *w, act, rows, ye, (int)KC2, kc0);
             kc0 += w->N / 128;
             npu += ms(t2 - t1);
             host += ms(clk::now() - t2);
@@ -399,7 +433,7 @@ void d1o_gemm::run_ffn(const rows_fn& A, int M, int ffn0, int ffn1, int w2, floa
         app_for((uint32_t)R2, KC2, (uint32_t)(d.n_pad / 1024))(y_, x2_, d.w);
         const auto t5 = clk::now();
         y_.sync_from_device_bytes((size_t)rows16 * d.n_pad * sizeof(u16));
-        unpack(d, out_t{w2, C, ldc, epi::add}, m0, rows, (size_t)rows16 * d.n_pad);
+        unpack(d, out_t{-1, C, ldc, epi::add}, m0, rows, (size_t)rows16 * d.n_pad);
         npu += ms(t5 - t4);
         host += ms(t4 - t3) + ms(clk::now() - t5);
         if (prof) std::fprintf(stderr, "[d1o_gemm] ffn M %d K %d H %d R %d/%d: host %.2f npu %.2f ms\n", rows, g[0]->K, d.K, R1, R2, host, npu);

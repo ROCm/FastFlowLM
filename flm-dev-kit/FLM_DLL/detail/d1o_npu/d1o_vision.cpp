@@ -67,6 +67,9 @@ d1o_vision::d1o_vision(st_file& st, int layers, d1o_gemm& gemm, d1o_attn& attn, 
     post_b_ = st.read<float>(t + "post_layernorm.bias", "F32", {C});
     proj1_ = weight("vision.projector.linear_1", PROJ_HID, 4 * C, "proj1");
     proj2_ = weight("vision.projector.linear_2", OUT, PROJ_HID, "proj2");
+    qkv_raw_ = !is_exact("qkv");
+    mlp_fused_ = !is_exact("fc2");
+    proj_fused_ = !is_exact("proj2");
 }
 
 /// upstream's resize of the position grid (F.interpolate bilinear, align_corners=False, antialias=True, in fp32), done as
@@ -158,23 +161,27 @@ std::vector<float> d1o_vision::encode(const std::vector<d1o_crop>& crops) {
 #pragma omp parallel for num_threads(d1o_simd::threads())
         for (int r = 0; r < M; ++r) layernorm(h + (size_t)r * C, L.n1w.data(), L.n1b.data(), EPS, xs + (size_t)r * C, C);
         lap("vision host");
-        float* bs = grow(buf_, (size_t)M * 3 * C);
-        gemm_.run(xs, C, M, {{L.qkv, bs, 3 * C}});
-        lap("vision gemm");
         attn_.reserve(lay.q_rows, lay.kv_rows);
         uint16_t *q = attn_.q(), *k = attn_.k(), *v = attn_.v();
-#pragma omp parallel for num_threads(d1o_simd::threads())
-        for (int r = 0; r < M; ++r) {
-            const float* src = bs + (size_t)r * 3 * C;
+        // row r's q|k|v (3 x 768 bf16) -> columns [0, 768) of its attention rows (the kernel runs heads 0-11 only)
+        auto to_rows = [&](int r, auto value) {
             uint16_t* dst[3] = {q + (size_t)qrow[r] * d1o_attn::D, k + (size_t)kvrow[r] * d1o_attn::D, v + (size_t)kvrow[r] * d1o_attn::D};
-            for (int m = 0; m < 3; ++m) {
-                for (int i = 0; i < C; ++i) dst[m][i] = to_bf16(src[m * C + i]);
-                std::memset(dst[m] + C, 0, (d1o_attn::D - C) * sizeof(uint16_t));   // heads 12-15
-            }
+            for (int m = 0; m < 3; ++m)
+                for (int i = 0; i < C; ++i) dst[m][i] = value(m * C + i);
+        };
+        if (qkv_raw_) {   // the cores' bf16 (bias added) is the value unpack would round back to
+            gemm_.run(xs, C, M, {{L.qkv, nullptr, 0, d1o_gemm::epi::raw, [&](int r, const uint16_t* y) { to_rows(r, [y](int i) { return y[i]; }); }}});
+            lap("vision gemm");
+        } else {
+            float* bs = grow(buf_, (size_t)M * 3 * C);
+            gemm_.run(xs, C, M, {{L.qkv, bs, 3 * C}});
+            lap("vision gemm");
+#pragma omp parallel for num_threads(d1o_simd::threads())
+            for (int r = 0; r < M; ++r) to_rows(r, [src = bs + (size_t)r * 3 * C](int i) { return to_bf16(src[i]); });
         }
         zero_pads(attn_, lay);
         lap("vision host");
-        attn_.run(lay.seqs);
+        attn_.run(lay.seqs, HEADS);
         lap("vision attn");
         const uint16_t* o = attn_.o();
         gemm_.run(
@@ -188,9 +195,13 @@ std::vector<float> d1o_vision::encode(const std::vector<d1o_crop>& crops) {
 #pragma omp parallel for num_threads(d1o_simd::threads())
         for (int r = 0; r < M; ++r) layernorm(h + (size_t)r * C, L.n2w.data(), L.n2b.data(), EPS, xs + (size_t)r * C, C);
         lap("vision host");
-        float* hid = grow(hid_, (size_t)M * FF);
-        gemm_.run(xs, C, M, {{L.fc1, hid, FF, d1o_gemm::epi::gelu_tanh}});
-        gemm_.run(hid, FF, M, {{L.fc2, h, C, d1o_gemm::epi::add}});
+        if (mlp_fused_) {
+            gemm_.run_mlp(xs, C, M, L.fc1, d1o_gemm::epi::gelu_tanh, L.fc2, h, C);
+        } else {
+            float* hid = grow(hid_, (size_t)M * FF);
+            gemm_.run(xs, C, M, {{L.fc1, hid, FF, d1o_gemm::epi::gelu_tanh}});
+            gemm_.run(hid, FF, M, {{L.fc2, h, C, d1o_gemm::epi::add}});
+        }
         lap("vision gemm");
     }
 #pragma omp parallel for num_threads(d1o_simd::threads())
@@ -209,17 +220,19 @@ std::vector<float> d1o_vision::encode(const std::vector<d1o_crop>& crops) {
         }
     }
     lap("vision host");
-    float* mid = grow(hid_, (size_t)P * PROJ_HID);
-    gemm_.run(
-        [&](int p, float* tmp) {
-            for (int b = 0; b < 2; ++b)
-                for (int a = 0; a < 2; ++a)
-                    std::memcpy(tmp + (2 * b + a) * C, h + (size_t)(src0[p] + b * src_pw[p] + a) * C, C * sizeof(float));
-            return (const float*)tmp;
-        },
-        P, {{proj1_, mid, PROJ_HID, d1o_gemm::epi::gelu_erf}});
-    std::vector<float> out((size_t)P * OUT);
-    gemm_.run(mid, PROJ_HID, P, {{proj2_, out.data(), OUT}});
+    auto unshuffled = [&](int p, float* tmp) {
+        for (int b = 0; b < 2; ++b)
+            for (int a = 0; a < 2; ++a) std::memcpy(tmp + (2 * b + a) * C, h + (size_t)(src0[p] + b * src_pw[p] + a) * C, C * sizeof(float));
+        return (const float*)tmp;
+    };
+    std::vector<float> out((size_t)P * OUT, 0.f);   // run_mlp adds into it
+    if (proj_fused_) {
+        gemm_.run_mlp(unshuffled, P, proj1_, d1o_gemm::epi::gelu_erf, proj2_, out.data(), OUT);
+    } else {
+        float* mid = grow(hid_, (size_t)P * PROJ_HID);
+        gemm_.run(unshuffled, P, {{proj1_, mid, PROJ_HID, d1o_gemm::epi::gelu_erf}});
+        gemm_.run(mid, PROJ_HID, P, {{proj2_, out.data(), OUT}});
+    }
     lap("vision gemm");
     if (!dump_dir_.empty()) std::ofstream(dump_dir_ + "/vision_prefix.f32", std::ios::binary).write((const char*)out.data(), (std::streamsize)(out.size() * 4));
     if (prof_) {

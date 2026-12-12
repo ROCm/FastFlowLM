@@ -6,8 +6,8 @@
 ///        pixel unshuffle, Linear -> GELU -> Linear into the trunk's 1024).
 ///
 /// Patch embedding, q|k|v, out_proj, the MLP and the projector run on d1o_gemm; attention on d1o_attn, one sequence per
-/// crop (all crops in one call). The tower's 12 heads take columns 0-767 of the kernel's 16-head rows; heads 12-15 get
-/// zero Q, K and V, so their (unread) output is 0. LayerNorm and the position-embedding resize run on the host.
+/// crop (all crops in one call). The tower's 12 heads take columns 0-767 of the kernel's 16-head rows, and the kernel
+/// runs those 12 only. LayerNorm and the position-embedding resize run on the host.
 #pragma once
 #include <map>
 #include <string>
@@ -38,6 +38,9 @@ private:
     std::string dump_dir_;
     bool prof_;
     int patch_ = -1, proj1_ = -1, proj2_ = -1;
+    // the fused paths (all on unless D1O_VEXACT makes their bf16 hand-off inexact): q|k|v straight from the product's bf16
+    // into the attention rows; the MLP and the projector through d1o_gemm::run_mlp
+    bool qkv_raw_ = true, mlp_fused_ = true, proj_fused_ = true;
     std::vector<float> pos_;   // [16 * 16][768]
     std::vector<layer_t> layers_;
     std::vector<float> post_w_, post_b_;
