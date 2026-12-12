@@ -1402,7 +1402,6 @@ StatePositions Contract::state_positions(const PyValue& state, const ustr& prefi
 
 // ---- requests ---------------------------------------------------------------------------------------------------
 
-namespace {
 Media as_media(const PyValue& item) {
     if (!item.is_object()) {
         throw RequestError("a media item is a picture or a dict with its type, not " + type_name(item));
@@ -1432,7 +1431,6 @@ std::vector<Media> media_list(const PyValue* items) {
     if (items->is_object() || items->is_string()) throw RequestError("a media item is a picture or a dict with its type, not str");
     throw RequestError("'" + type_name(*items) + "' object is not iterable");
 }
-}  // namespace
 
 Question Contract::ask(const PyValue& q) const {
     // prompt.check_question

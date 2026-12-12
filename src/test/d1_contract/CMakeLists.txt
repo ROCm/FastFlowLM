@@ -25,8 +25,21 @@ file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_LIST_DIR}/fixtures/contract.tar.gz"
      DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/fixtures/contract.tar.gz")
 
+# The d1-omni contract (prompts, marker positions, answers) of the d1-omni-600M package:
+#   test_d1o_contract <build>/fixtures/d1o_contract.json, extracted from fixtures/d1o_contract.tar.gz
+add_executable(test_d1o_contract test_d1o_contract.cpp ${FLM_D1_TEXT_SOURCES}
+               "${FLM_SOURCE_DIR}/common/decision/py_json.cpp"
+               "${FLM_SOURCE_DIR}/common/decision/d1_contract.cpp"
+               "${FLM_SOURCE_DIR}/common/decision/d1o_contract.cpp")
+target_include_directories(test_d1o_contract PRIVATE "${FLM_SOURCE_DIR}/include")
+file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_LIST_DIR}/fixtures/d1o_contract.tar.gz"
+     DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/fixtures")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/fixtures/d1o_contract.tar.gz")
+
 enable_testing()
 add_test(NAME test_d1_text
          COMMAND test_d1_text "${CMAKE_CURRENT_LIST_DIR}/fixtures/text.jsonl")
 add_test(NAME test_d1_contract
          COMMAND test_d1_contract "${CMAKE_CURRENT_BINARY_DIR}/fixtures/contract.json")
+add_test(NAME test_d1o_contract
+         COMMAND test_d1o_contract "${CMAKE_CURRENT_BINARY_DIR}/fixtures/d1o_contract.json")
