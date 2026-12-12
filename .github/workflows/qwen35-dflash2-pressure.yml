@@ -163,13 +163,23 @@ jobs:
           python .github\script\qwen35_dflash2_pressure.py --flm-bin new\flm.exe --out pressure-out --tag speed --speed `
             --seconds 0 *>&1 | Tee-Object -FilePath pressure-out\speed.log
           if ($LASTEXITCODE -ne 0) { throw "speed pass failed ($LASTEXITCODE)" }
-          python .github\script\qwen35_dflash2_pressure.py --flm-bin new\flm.exe --out pressure-out --tag cache-off `
-            --serve-args="--prefix-slots 0" --seconds 300 --ref-out pressure-out\ref_off.json *>&1 |
-            Tee-Object -FilePath pressure-out\cache-off.log
-          if ($LASTEXITCODE -ne 0) { throw "pressure, prefix cache off, failed ($LASTEXITCODE)" }
-          python .github\script\qwen35_dflash2_pressure.py --flm-bin new\flm.exe --out pressure-out --tag cache-on `
-            --seconds 600 --ref-in pressure-out\ref_off.json *>&1 | Tee-Object -FilePath pressure-out\cache-on.log
-          if ($LASTEXITCODE -ne 0) { throw "pressure, prefix cache on, failed ($LASTEXITCODE)" }
+          # DIAG: cache-off pressure per kill-switch variant, every variant run, results summed up at the end
+          $sw = @('QWEN35_NO_LP_PARK', 'QWEN35_NO_Z_LAST', 'QWEN35_NO_AB_FAST', 'QWEN35_NO_QKV_LATE_FLUSH')
+          $variants = [ordered]@{ 'all-off' = $sw; 'default-1' = @(); 'no-late-flush' = @('QWEN35_NO_QKV_LATE_FLUSH');
+            'no-z-last' = @('QWEN35_NO_Z_LAST'); 'no-ab-fast' = @('QWEN35_NO_AB_FAST'); 'no-park' = @('QWEN35_NO_LP_PARK');
+            'default-2' = @() }
+          $summary = @()
+          foreach ($name in $variants.Keys) {
+            foreach ($v in $sw) { Remove-Item "env:$v" -ErrorAction SilentlyContinue }
+            foreach ($v in $variants[$name]) { Set-Item "env:$v" '1' }
+            Write-Host "== variant $name ($($variants[$name] -join ' '))"
+            python .github\script\qwen35_dflash2_pressure.py --flm-bin new\flm.exe --out pressure-out --tag "off-$name" `
+              --serve-args="--prefix-slots 0" --seconds 300 *>&1 | Tee-Object -FilePath "pressure-out\off-$name.log"
+            $summary += "$name rc=$LASTEXITCODE"
+          }
+          foreach ($v in $sw) { Remove-Item "env:$v" -ErrorAction SilentlyContinue }
+          Write-Host "== DIAG summary"
+          $summary | ForEach-Object { Write-Host "  $_" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
