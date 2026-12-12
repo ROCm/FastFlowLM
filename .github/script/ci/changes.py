@@ -638,6 +638,8 @@ ENGINES = {
     # d1 (LiquidAI d1-Omni) runs its one-pass decision backbone on the lfm3 engine.
     ("lfm3",):                               ("lfm3", "lfm3-dspark", "d1"),
     ("d1",):                                 ("d1",),
+    # d1o: d1-omni:600m's own engine (FLM_DLL/detail/d1o_npu).
+    ("d1o",):                                ("d1",),
     ("nanbeige",):                           ("nanbeige",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
@@ -679,8 +681,8 @@ SUBSYSTEMS = (
     ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
      ("embed-gemma",)),
-    # d1's own contract and model (first match wins: before the shared decision code)
-    ("d1 decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/d1_"
+    # d1's own contracts and models, d1o (d1-omni:600m) included (first match wins: before the shared decision code)
+    ("d1 decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/d1o?_"
      r"|src/include/models/d1/|src/test/d1_contract/", ("d1",)),
     ("decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/"
      r"|src/include/decision_model\.hpp$", ("d3", "d1")),
