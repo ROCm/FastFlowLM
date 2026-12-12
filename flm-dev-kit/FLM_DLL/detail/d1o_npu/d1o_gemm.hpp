@@ -1,0 +1,99 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file d1o_gemm.hpp
+/// \brief The d1-omni-600M matrix products on the NPU (gemm.xclbin, built from FLM_Xclbin/bfp16_gemm).
+///
+/// Weights come as bf16 ([N][K], the safetensors layout) and are packed to bfp16 once, at load, one BO each (K padded to
+/// 128, or 512 when the weights stream; N padded to 1024). A product packs A into the X BO once, then runs every weight
+/// that reads the same A (the FFN's two gate+up weights) as many calls as its rows need: a call takes at most 31 rounds
+/// of 256 rows, 256 / KC rounds when the weights stream. The cores add the bias and return bf16; the host finishes each
+/// output while unpacking it (store, add to the residual, ReLU, or SwiGLU).
+///
+/// bfp16 keeps about 7 bits of an activation (fewer for values well below the largest of their block of 8). Two ways to
+/// keep more, both chosen per weight at load:
+///  - perm: an order of the K channels (calibrated offline: by mean square) applied to both A and W. The product is the
+///    same, but each block of 8 then holds channels of similar size, so few of them lose bits to a large neighbour.
+///  - exact_a: the rest of A (bf16(A) - its bfp16 value, scaled up) is packed as more rows of the same call and the host
+///    adds the two results, so A keeps its bf16 precision for twice the rows.
+/// Calls are serialized on the NPU lock.
+#pragma once
+#include <immintrin.h>
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <tuple>
+#include <vector>
+
+#include "typedef.hpp"
+#include "npu_utils/npu_utils.hpp"
+
+class d1o_gemm {
+public:
+    /// row r of A (K floats): a pointer into the caller's data, or tmp (K floats) filled by the function
+    using rows_fn = std::function<const float*(int r, float* tmp)>;
+    enum class epi {
+        store,    ///< C = y
+        add,      ///< C += y (the residual)
+        relu,     ///< C = max(y, 0)
+        swiglu,   ///< C = silu(gate) * up, N / 2 columns (an add_swiglu weight)
+    };
+    struct out_t {
+        int weight;
+        float* C;
+        int ldc;
+        epi e = epi::store;
+    };
+
+    /// \param mgr the app manager of gemm.xclbin
+    /// \param npu_lock held during each product: the engine's lock of the NPU (nullptr: a lock of its own)
+    explicit d1o_gemm(npu_app_manager* mgr, std::mutex* npu_lock = nullptr);
+
+    /// \param W bf16 [N][K]; \param bias N floats (nullptr: none); \param perm K channel indices (nullptr: in order)
+    /// \return the weight's id
+    int add_weight(const uint16_t* W, int N, int K, const float* bias = nullptr, const int32_t* perm = nullptr, bool exact_a = false);
+    /// the hidden columns [n0, n1) of a SwiGLU FFN: W1 (gate) and W3 (up), each bf16 [hidden][K]. Each 1024-column block
+    /// holds 512 gate columns then the same 512 up columns, so an output block unpacks to 512 hidden values.
+    int add_swiglu(const uint16_t* W1, const uint16_t* W3, int n0, int n1, int K, const int32_t* perm = nullptr, bool exact_a = false);
+
+    /// C of every out = A [M][K] times its weight; the weights must share K, perm and exact_a
+    void run(const rows_fn& A, int M, std::initializer_list<out_t> outs);
+    /// A as rows of lda floats
+    void run(const float* A, int lda, int M, std::initializer_list<out_t> outs) {
+        run([A, lda](int r, float*) { return A + (size_t)r * lda; }, M, outs);
+    }
+    /// C [M][ldc] += w2(silu(gate) * up): the FFN in one go. ffn0 and ffn1 are the add_swiglu weights of consecutive hidden
+    /// columns (a multiple of 128 each), w2 an add_weight that reads them in order (no perm, no exact_a). SwiGLU is
+    /// unpacked straight into w2's packed A, so the hidden activations never go through fp32 memory.
+    void run_ffn(const rows_fn& A, int M, int ffn0, int ffn1, int w2, float* C, int ldc);
+
+private:
+    struct weight_t {
+        buffer<u8> w;
+        int N = 0, K = 0, n_pad = 0, k_pad = 0;
+        bool exact_a = false, swiglu = false;
+        std::vector<int32_t> perm;   // empty: in order
+        std::vector<float> bias;     // bf16 values, what the cores add (the rest of A gets it too)
+    };
+    using shape_t = std::tuple<uint32_t, uint32_t, uint32_t>;   // rounds, kc, nb
+    npu_app& app_for(uint32_t rounds, uint32_t kc, uint32_t nb);
+    void grow(size_t x_bytes, size_t y_elems, int k);
+    void unpack(const weight_t& w, const out_t& o, int m0, int rows, size_t lo_elems);
+    static __m512 y_at(const weight_t& w, const uint16_t* yh, const uint16_t* yl, int n);
+    /// the SwiGLU of y_ (weight w, `rows` rows) -> x (bfp16, KC chunks per 16-row block) at chunks [kc0, kc0 + w.N / 128)
+    void pack_swiglu(uint8_t* x, const weight_t& w, int rows, size_t lo_elems, int KC, int kc0);
+
+    npu_app_manager* mgr_;
+    std::vector<std::unique_ptr<weight_t>> weights_;   // never moved: a copied XRT buffer does not own its BO
+    std::map<shape_t, std::unique_ptr<npu_app>> apps_;
+    npu_app io_app_;   // owns no sequence: creates the X and Y buffers
+    buffer<u8> x_;     // A in bfp16, then its rest (exact_a)
+    buffer<u8> x2_;    // run_ffn: w2's A
+    buffer<u16> y_;
+    std::vector<float> tmp_;   // 2 x 16 rows of A per thread (the row, and the row in perm order)
+    std::mutex own_mu_;
+    std::mutex& mu_;
+};
