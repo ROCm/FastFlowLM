@@ -80,3 +80,81 @@ Prefill time-to-first-token (TTFT) for Qwen4-35B-A3B on NPU (FastFlowLM) with di
 
 
 > This test uses a short prompt: “Describe this image.” The image is sent at its original size (`-r 0`), with the prefix cache off; mean of 2 runs.
+
+---
+
+## 🖥️ Krackan Point / 24 GB RAM / Linux
+
+### **Test System:**
+
+ASUS Vivobook S 16 M5606KA — AMD Ryzen™ AI 7 350 (Krackan Point, 8 cores / 16 threads, Radeon 860M, XDNA2 `aie2p` 8-column NPU) with 24 GB LPDDR5X (~22.6 GiB usable after the iGPU carveout) and an NVMe SSD, running CachyOS Linux (kernel 7.3.8, `amdxdna` 0.10, NPU firmware 1.1.2.64, XRT 2.21.75) and FastFlowLM `main` (v1.0.16, XRT backend), on AC power with the Performance platform profile.
+
+> **Note:**
+> - `qwen4:35b-a3b` pins 22.2 GB for the NPU and does not fit in 24 GB RAM; only `qwen4-lowmem:35b-a3b` (4.0 GB pinned for the NPU, routed experts on the CPU) was measured.
+> - Measured with `flm bench qwen4-lowmem:35b-a3b -c 8192 --bench-iterations 3` (mean of 3 runs, Performance power mode), loading an 8k KV cache rather than the default 32k benchmark capacity, on an otherwise idle system.
+> - Decoding speed is ~8% below Strix Halo on v1.0.16 (13.47–14.23 vs 14.8–15.4 TPS), while prefill is ~2.4x slower (~148–160 vs ~352–373 TPS): during chunked prefill the CPU-routed experts saturate the dual-channel memory bandwidth of Krackan Point.
+
+---
+
+### 🚀 Decoding Speed (TPS, or Tokens per Second, starting @ different context lengths)
+
+| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** |
+|------------------|--------------------|--------:|--------:|--------:|--------:|
+| **Qwen4-35B-A3B-lowmem**  | XDNA2 + CPU experts | 14.23 | 14.20 | 13.96 | 13.47 |
+
+> Cold page cache (model files evicted with `POSIX_FADV_DONTNEED` before launch); per-stage standard deviation ≤ 0.34 TPS. A warm-cache rerun gave the same steady-state speed (14.05 / 14.05 / 13.68 / 13.57 TPS across iterations 2–3).
+
+---
+
+### 🚀 Prefill Speed (TPS, or Tokens per Second, with different prompt lengths)
+
+| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** |
+|------------------|--------------------|--------:|--------:|--------:|--------:|
+| **Qwen4-35B-A3B-lowmem**  | XDNA2 + CPU experts | 154 | 160 | 154 | 148 |
+
+> Corresponding mean TTFT: 6.44 s (1k), 12.21 s (2k), 25.30 s (4k), 52.62 s (8k).
+
+---
+
+### 🧠 Real Memory Usage (`-c 8192`)
+
+On Linux kernel 7.3 (`amdxdna`), NPU-pinned GEM buffers are accounted in `RssShmem`, not `VmPin`. Most of the peak RSS is clean, memory-mapped expert and n-gram table data (`RssFile`) that the OS drops on demand.
+
+| **Metric** | **Value** |
+|---|---:|
+| NPU-pinned memory (`RssShmem`) | 3.81 GiB (4.00 GB) |
+| Host anonymous memory (`RssAnon`: KV cache + runtime) | 1.11 GiB |
+| Non-reclaimable total (NPU + host) | ~5.0 GiB |
+| Peak RSS during 8k prefill (includes 11.77 GiB `RssFile`) | 16.75 GiB |
+| Steady-state RSS after prefill (4k / 2k / 1k stages) | 14.7–15.4 GiB |
+| Minimum `MemAvailable` across load + all 12 bench runs | 13.36 GiB |
+
+---
+
+### ❄️ Cold Start vs. Warm Cache (`flm serve`)
+
+256-token greedy responses (`reasoning_effort: "none"`, `temperature: 0`), measured over HTTP streaming on a fresh `flm serve qwen4-lowmem:35b-a3b -c 8192` instance. Cold start evicts all model files from the page cache before launch; NVMe bytes include one-time model loading (~2.8 s) plus the request.
+
+| **Run** | **TTFT** | **Decode (TPS)** | **NVMe read during request** |
+|---|---:|---:|---:|
+| Cold (first response after cache eviction) | 6.64 s | 12.45 | 20.65 GB |
+| Warm (repeat on the same server) | 0.56 s | 14.61 | 0.02 GB |
+| Warm (new prompt on the same server) | 0.76 s | 13.50 | 1.54 GB |
+
+> Across a full `flm bench` run, NVMe reads drop from **18.28 GB** (cold) to **7.82 GB** (warm, −57%). With 22.6 GiB of usable RAM, the 38.4 GB package never fits entirely in the page cache, so new prompts still read untouched experts from disk.
+
+---
+
+### 🐢 CPU-Load Sensitivity (Warm Decode)
+
+Same 256-token decode on an already-warm server while background CPU threads (`taskset`-pinned, ALU + 32 MB buffer loop) compete with the CPU expert kernels:
+
+| **Competing CPU load** | **Decode (TPS)** | **Change vs. idle** |
+|---|---:|---:|
+| Idle (baseline) | 14.61 | — |
+| 4 threads on 4 physical cores (`0-3`) | 7.97 | −45% |
+| 8 threads on 8 physical cores (`0-7`) | 5.94 | −59% |
+| 16 threads on 8C/16T (`0-15`) | 1.59 | −89% |
+| Idle again (after stopping load) | 14.25 | −2% |
+
+> Decoding recovers as soon as competing load stops. Avoid full-core builds or heavy CPU work while generating on 8-core Krackan Point systems.

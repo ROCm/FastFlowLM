@@ -55,3 +55,30 @@ bartowski. KL divergence of the next-token distribution against the BF16 model (
 >   fast Q4_K NPU kernels.
 > - On the NPU (bf16 compute) the logits match a CPU run of the same Q4_K weights closely: KL 0.005 to 0.020 over
 >   short chat, multi-turn, math, code, tool-call and 2.7k-token document prompts.
+
+---
+
+## 🖥️ Krackan Point / 24 GB RAM / Linux
+
+### **Test System:**
+
+ASUS Vivobook S 16 M5606KA — AMD Ryzen™ AI 7 350 (Krackan Point, 8 cores / 16 threads, Radeon 860M, XDNA2 `aie2p` 8-column NPU) with 24 GB LPDDR5X (~22.6 GiB usable after the iGPU carveout), running CachyOS Linux (kernel 7.3.8, `amdxdna` 0.10, NPU firmware 1.1.2.64, XRT 2.21.75) and FastFlowLM `main` (v1.0.16, XRT backend), on AC power with the Performance platform profile.
+
+> **Note:**
+> - Measured with `flm bench minicpm5:15b-a2.5b --bench-iterations 3` (default 32k benchmark context cap, mean of 3 runs). All layers, including the 16 routed experts, run on the NPU.
+> - On 24 GB RAM, launch with `-c 8192` or `-c 32768` instead of the default 128k context (~16 GB idle, up to ~21.5 GB with a full 128k prompt). Capping at `-c 8192` lowers peak RSS from 11.73 GiB to 10.35 GiB; a cold-cache `-c 8192` run measured 27.21 / 25.45 / 24.66 / 21.49 TPS decode and 898 / 1050 / 1102 / 970 TPS prefill at 1k / 2k / 4k / 8k (~4–5% run-to-run variance).
+> - On Linux kernel 7.3 (`amdxdna`), NPU-pinned buffers appear in `RssShmem`, not `VmPin`: 10.50 GiB `RssShmem` + 1.17 GiB `RssAnon` at 32k, with minimum `MemAvailable` of 7.45 GiB.
+
+### 🚀 Decoding Speed (TPS, or Tokens per Second, starting @ different context lengths)
+
+| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| **MiniCPM5-15B-A2.5B**  | XDNA2    | 28.88 | 27.54 | 25.68 | 22.29 | 18.34 | 12.98 |
+
+### 🚀 Prefill Speed (TPS, or Tokens per Second, with different prompt lengths)
+
+| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| **MiniCPM5-15B-A2.5B**  | XDNA2    | 935 | 1090 | 1139 | 997 | 782 | 552 |
+
+> Corresponding mean TTFT: 1.05 s (1k), 1.79 s (2k), 3.41 s (4k), 7.79 s (8k), 19.82 s (16k), 56.13 s (32k).
