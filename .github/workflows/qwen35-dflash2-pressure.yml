@@ -165,9 +165,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "speed pass failed ($LASTEXITCODE)" }
           # DIAG: cache-off pressure per kill-switch variant, every variant run, results summed up at the end
           $sw = @('QWEN35_NO_LP_PARK', 'QWEN35_NO_Z_LAST', 'QWEN35_NO_AB_FAST', 'QWEN35_NO_QKV_LATE_FLUSH')
-          $variants = [ordered]@{ 'all-off' = $sw; 'default-1' = @(); 'no-late-flush' = @('QWEN35_NO_QKV_LATE_FLUSH');
-            'no-z-last' = @('QWEN35_NO_Z_LAST'); 'no-ab-fast' = @('QWEN35_NO_AB_FAST'); 'no-park' = @('QWEN35_NO_LP_PARK');
-            'default-2' = @() }
+          $variants = [ordered]@{}
+          foreach ($i in 1..4) {
+            $variants["default-$i"] = @(); $variants["no-park-$i"] = @('QWEN35_NO_LP_PARK'); $variants["all-off-$i"] = $sw
+          }
           $summary = @()
           foreach ($name in $variants.Keys) {
             foreach ($v in $sw) { Remove-Item "env:$v" -ErrorAction SilentlyContinue }
@@ -175,7 +176,14 @@ jobs:
             Write-Host "== variant $name ($($variants[$name] -join ' '))"
             python .github\script\qwen35_dflash2_pressure.py --flm-bin new\flm.exe --out pressure-out --tag "off-$name" `
               --serve-args="--prefix-slots 0" --seconds 300 *>&1 | Tee-Object -FilePath "pressure-out\off-$name.log"
-            $summary += "$name rc=$LASTEXITCODE"
+            $rc = $LASTEXITCODE
+            $slog = "pressure-out\server-off-$name.log"
+            $to = 0; $req = 0
+            if (Test-Path $slog) {
+              $to = @(Select-String -Path $slog -SimpleMatch 'WINDOW DID NOT COMPLETE').Count
+              $req = @(Select-String -Path $slog -SimpleMatch 'Request done').Count
+            }
+            $summary += "$name rc=$rc verify_timeouts=$to requests=$req"
           }
           foreach ($v in $sw) { Remove-Item "env:$v" -ErrorAction SilentlyContinue }
           Write-Host "== DIAG summary"
