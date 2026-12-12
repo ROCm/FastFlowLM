@@ -18,6 +18,7 @@
 
 #include "nlohmann/json.hpp"
 #include "parakeet_tdt_common.hpp"
+#include "parakeet_tdt_fe_fast.hpp"
 
 namespace {
 
@@ -95,10 +96,19 @@ parakeet_tdt_mel::parakeet_tdt_mel(const parakeet_tdt_mel_config& cfg) : cfg_(cf
             filters_[(size_t)m * bins + b] = (float)((double)tri * enorm);
         }
     }
+    const char* fe = std::getenv("PARAKEET_FEATURES");
+    const bool want_fast = !fe || std::string(fe) != "exact";
+    const bool standard = nf == parakeet_tdt_fe::NF && cfg_.hop == parakeet_tdt_fe::HOP && cfg_.win == parakeet_tdt_fe::WIN &&
+                          M == parakeet_tdt_fe::MELS && cfg_.preemphasis == 0.97f;
+    if (want_fast && standard) {
+        fast_ = std::make_shared<parakeet_tdt_fe::tables>();
+        parakeet_tdt_fe::make_tables(*fast_, filters_.data());
+    }
 }
 
 std::vector<float> parakeet_tdt_mel::features(const float* x, size_t n) const {
     const int nf = cfg_.n_fft, bins = nf / 2 + 1, M = cfg_.mels, T = frames(n), hop = cfg_.hop;
+    if (fast_) return parakeet_tdt_fe::features(*fast_, x, n, parakeet_tdt_cpu::threads());
     std::vector<float> out((size_t)T * M);
     if (T == 0) return out;
     std::vector<float> y(n);

@@ -475,6 +475,16 @@ void parakeet_tdt_encoder::project(const float* x, int n, float* out) {
     gemm(x, cfg_.d_model, n, I.proj, I.proj_b.data(), out, cfg_.joint_dim);
 }
 
+void parakeet_tdt_encoder::position_projection(int layer, const float* pe, int rows, float* R) {
+    gemm(pe, cfg_.d_model, rows, impl_->blocks[layer].pos, nullptr, R, cfg_.d_model);
+}
+
+void parakeet_tdt_encoder::attention(int layer, const float* qkv, const float* R, int n, float* ctx) {
+    Impl& I = *impl_;
+    const Impl::block_w& B = I.blocks[layer];
+    rel_attention(qkv, R, n, cfg_.d_model, cfg_.heads, B.bias_u.data(), B.bias_v.data(), ctx, I.kp, I.rp, I.vp);
+}
+
 void parakeet_tdt_encoder::encode(const float* mel, int frames, output& out, const std::vector<int>& keep_blocks) {
     Impl& I = *impl_;
     I.t = {};

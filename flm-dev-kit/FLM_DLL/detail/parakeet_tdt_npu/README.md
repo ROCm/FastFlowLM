@@ -16,8 +16,12 @@ official `.nemo`, with every matrix in bf16 and every vector in fp32 (`tools/mak
 
 ## Where it runs
 
-Everything runs on the host for now (AVX-512, OpenMP): this is the reference path that the NPU stages replace one by
-one, and the fallback when they cannot run. Each stage is its own function, so an NPU version can take its place:
+The host path (AVX-512, OpenMP) is the reference and the fallback. On Linux (XRT) the 24 Conformer blocks run on the
+NPU (`npu/`, kernel `FLM_Xclbin/parakeet_tdt/block_fused`, `block_fused.xclbin` in the xclbin folder) for chunks of up
+to 384 frames (30 s). Per block, two array runs (run A: ff1, LN, qkv; run B: o, conv module, ff2, the LNs and
+residuals) with the rel_pos attention core between them on the host in fp32. The weights are packed to bfp16 once at
+load; the block input and output stay in an NPU buffer between blocks. Features, subsampling, the joint projection
+and the decoder stay on the host. Each stage is its own function:
 
 | stage | function |
 |---|---|
@@ -36,6 +40,9 @@ one, and the fallback when they cannot run. Each stage is its own function, so a
 |---|---|---|
 | `PARAKEET_MAX_CHUNK_S` | seconds (30), at least 10 | longest chunk; longer audio is cut at the quietest 0.1 s of each chunk's last 5 s |
 | `PARAKEET_THREADS` | 1 .. (half the logical CPUs) | threads of the host kernels |
+| `PARAKEET_ENCODER` | `npu` (default on Linux when `block_fused.xclbin` loads), `host` | where the 24 blocks run; the engine logs one line when it falls back to the host |
+| `PARAKEET_FEATURES` | `fast` (default), `exact` | front end: `audio/parakeet_tdt_fe_fast.hpp` (batched FFT, AVX-512) or the plain reference code |
+| `PARAKEET_NPU_TIMEOUT_MS` | ms (5000) | an array run that takes longer is aborted; the chunk runs once more, then the host takes over |
 
 ## Config fields used
 
@@ -58,7 +65,11 @@ results are the same for any thread count. Built without `-ffast-math`.
 
 * **Features** (`audio/parakeet_tdt_mel`): preemphasis 0.97, centred STFT (n_fft 512, hop 160, symmetric Hann(400) in the
   middle of 512, zero padding), power spectrum, 128 slaney mel filters, `log(x + 2^-24)`, per-bin mean and unbiased std
-  over the valid frames (`samples / 160`), `(x - mean) / (std + 1e-5)`. No dither (the reference has none).
+  over the valid frames (`samples / 160`), `(x - mean) / (std + 1e-5)`. No dither (the reference has none). The fast
+  front end computes the same with a batched radix FFT and float sums (not bit-identical; within float rounding).
+* **NPU blocks** (`npu/`): bfp16 weights and activations (8 values share an exponent), fp32 accumulation, bf16
+  read-backs; LayerNorm, GLU + depthwise conv + BatchNorm + SiLU and the residuals run on the array, the attention core
+  on the host (fp32). Results do not depend on the thread count and repeat bit for bit.
 * **Subsampling**: Conv2d 1 -> 256 (3x3, stride 2) + ReLU, then twice depthwise 3x3 stride 2 + pointwise 1x1 + ReLU, then
   the 256 x 16 values of a frame in channel-major order through Linear 4096 -> 1024. One encoder frame per 80 ms. Only the
   valid feature frames go in (zero padding in the convolutions is what the reference's masking gives).
@@ -109,6 +120,7 @@ results are the same for any thread count. Built without `-ffast-math`.
 | `parakeet_tdt_npu.cpp`, `../../include/models/parakeet_tdt/parakeet_tdt_npu.hpp` | the library's class: samples -> chunks of text and word times |
 | `audio/` | features and chunking, the encoder, the host products (`parakeet_tdt_gemm`), helpers and the safetensors reader |
 | `decoder/` | the TDT decoder and the detokenizer |
+| `npu/` | the NPU encoder: weight packing, run sequences (`parakeet_tdt_npu_seq.hpp`, from `FLM_Xclbin/parakeet_tdt/block_fused/host`), the per-block flow |
 | `test/` | standalone harness (own Makefile): traces in the scorer's layout (free and teacher-forced), the library's `transcribe()`, stage-by-stage comparison with goldens |
 | `tools/` | `make_package.py`: the transformers checkpoint -> the package |
 
@@ -124,6 +136,9 @@ make run_manifest
 ./run_manifest <package> --manifest <manifest> --out <forced run> --forced <reference run> --free_out <free run>
 # the library's transcribe(): text and word times
 ./run_manifest <package> --manifest <manifest> --out <run> --api
+# add --xclbin_dir <dir of block_fused.xclbin> to any of these for the NPU encoder; encoder timing of one file:
+./run_manifest <package> --manifest <manifest> --xclbin_dir <dir> --bench <id> [--bench_seconds 30] [--iters 10]
+# soak options: --abort_every N --abort_us U (abort an array run of every N-th chunk), --gap_every N --gap_s S (idle)
 ```
 
 A run folder has `<chunk id>.npz` (`t`, `prev_token`, `token`, `duration`, `token_logits`, `duration_logits`, `n_frames`,

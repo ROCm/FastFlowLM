@@ -64,6 +64,10 @@ public:
     void block(int layer, float* x, int n, const float* pe);
     /// joint encoder projection: x [n][d_model] -> out [n][joint_dim]
     void project(const float* x, int n, float* out);
+    /// block `layer`'s position projection (linear_pos) of `rows` rows of a position table: R [rows][d_model]
+    void position_projection(int layer, const float* pe, int rows, float* R);
+    /// block `layer`'s attention core: qkv [n][3 d_model] (q, k, v), R [2n - 1][d_model] from position_projection -> ctx [n][d_model]
+    void attention(int layer, const float* qkv, const float* R, int n, float* ctx);
 
     const parakeet_tdt_encoder_config& config() const { return cfg_; }
 

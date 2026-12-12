@@ -2,7 +2,8 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file run_manifest.cpp
-/// \brief Standalone harness of the Parakeet-TDT engine's host path (no NPU).
+/// \brief Standalone harness of the Parakeet-TDT engine: features, encoder (on the host, or its blocks on the NPU with
+///        --xclbin_dir), TDT decoder on the host.
 ///
 ///   run_manifest MODEL_DIR --manifest M.jsonl --out RUN [--audio_dir D] [--forced REF_RUN [--free_out RUN2]] [--no_logits]
 ///                [--only id,id] [--limit N]
@@ -13,6 +14,12 @@
 ///       goes to --free_out (text and path, no logits).
 ///   run_manifest MODEL_DIR --manifest M.jsonl --out RUN --api [...]
 ///       The library's own transcribe() (chunks, text, word times): transcripts.jsonl and words.jsonl.
+///   [--xclbin_dir X]: the encoder's blocks on the NPU (X/block_fused.xclbin; PARAKEET_ENCODER=host keeps the host)
+///   [--abort_every N --abort_us U]: soak test, abort one array run of every N-th chunk U us after its start (it is retried)
+///   [--gap_every N --gap_s S]: soak test, sleep S s before every N-th chunk (the NPU goes idle)
+///   run_manifest MODEL_DIR --bench ID --manifest M.jsonl [--bench_seconds S] [--iters N] [--xclbin_dir X]
+///       Times the front end and the encoder of item ID (its first S seconds when S > 0) N times after a warm-up and prints
+///       the medians of each part, one JSON line.
 ///   run_manifest MODEL_DIR --goldens GOLDEN_DIR [--audio_dir D]
 ///       Stage by stage against the goldens (GOLDEN_DIR/index.jsonl, GOLDEN_DIR/fp32/*.npz): features, subsampling,
 ///       blocks 0 / 11 / 23 (chained from the features, and from the golden input of block 0 and block 12), joint_enc,
@@ -24,6 +31,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <thread>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -35,8 +44,10 @@
 #include "../audio/parakeet_tdt_mel.hpp"
 #include "../decoder/parakeet_tdt_decoder.hpp"
 #include "../decoder/parakeet_tdt_tokenizer.hpp"
+#include "../npu/parakeet_tdt_enc_npu.hpp"
 #include "models/parakeet_tdt/parakeet_tdt_npu.hpp"
 #include "nlohmann/json.hpp"
+#include "npu_utils/npu_utils.hpp"
 #include "npz.hpp"
 #include "wav.hpp"
 
@@ -49,10 +60,11 @@ using clk = std::chrono::steady_clock;
 double since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
 
 struct args {
-    std::string model, manifest, out, audio_dir, forced, free_out, goldens;
+    std::string model, manifest, out, audio_dir, forced, free_out, goldens, xclbin_dir, bench;
     bool no_logits = false, api = false;
     std::set<std::string> only;
-    int limit = -1;
+    int limit = -1, abort_every = 0, abort_us = 300, iters = 10, gap_every = 0;
+    double bench_seconds = 0, gap_s = 0;
 };
 
 std::string strip(const std::string& s) {
@@ -89,13 +101,42 @@ struct engine {
     std::unique_ptr<parakeet_tdt_encoder> enc;
     std::unique_ptr<parakeet_tdt_decoder> dec;
     std::unique_ptr<parakeet_tdt_tokenizer> tok;
+    std::unique_ptr<xrt::device> device;
+    std::unique_ptr<npu_xclbin_manager> npu;
+    std::unique_ptr<parakeet_tdt_enc_npu> enc_npu;
+    double load_s = 0;
 
-    explicit engine(const std::string& dir)
+    explicit engine(const std::string& dir, const std::string& xclbin_dir = {})
         : mel(parakeet_tdt_mel_config::load(dir + "/processor_config.json")) {
+        const auto t0 = clk::now();
         const parakeet_tdt_cpu::safetensors_file f(dir + "/model.safetensors");
         enc = std::make_unique<parakeet_tdt_encoder>(f, parakeet_tdt_encoder_config::load(dir + "/config.json"));
         dec = std::make_unique<parakeet_tdt_decoder>(f, parakeet_tdt_decoder_config::load(dir + "/config.json"));
         tok = std::make_unique<parakeet_tdt_tokenizer>(dir + "/tokenizer.json");
+        const char* e = std::getenv("PARAKEET_ENCODER");
+        if (!xclbin_dir.empty() && !(e && std::string(e) == "host")) {
+            device = std::make_unique<xrt::device>(0);
+            npu = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, device.get(), false);
+            enc_npu = std::make_unique<parakeet_tdt_enc_npu>(npu.get(), xclbin_dir + "/block_fused.xclbin", f, *enc);
+        }
+        load_s = since(t0);
+    }
+    std::string encoder_name() const { return enc_npu ? "npu" : "host"; }
+    /// the chunk's encoder pass: the blocks on the NPU when it fits one array round; parts in seconds
+    void encode(const float* f, int mf, parakeet_tdt_encoder::output& o, json* parts = nullptr, const std::vector<int>& keep = {}) {
+        if (enc_npu && parakeet_tdt_frames(mf) <= parakeet_tdt_enc_npu::max_frames) {
+            enc_npu->encode(f, mf, o, keep);
+            const auto& t = enc_npu->last_timing();
+            if (parts)
+                *parts = json{{"where", "npu"}, {"sub", t.sub}, {"run_a", t.run_a}, {"run_b", t.run_b}, {"attn", t.attn}, {"glue", t.glue},
+                              {"proj", t.proj}, {"setup", t.setup}, {"runs", t.runs}, {"retries", t.retries}};
+            return;
+        }
+        enc->encode(f, mf, o, keep);
+        const auto& t = enc->last_timing();
+        if (parts)
+            *parts = json{{"where", "host"}, {"sub", t.sub}, {"ffn", t.ffn}, {"attn_mm", t.attn_mm}, {"attn", t.attn}, {"conv", t.conv},
+                          {"norm", t.norm}, {"proj", t.proj}};
     }
 };
 
@@ -186,12 +227,13 @@ void write_meta(const std::string& dir, const json& m) {
 }
 
 int run_traces(const args& a) {
-    engine E(a.model);
+    engine E(a.model, a.xclbin_dir);
     const auto items = read_jsonl(a.manifest);
     fs::create_directories(a.out);
     if (!a.free_out.empty()) fs::create_directories(a.free_out);
     const int vocab = E.dec->config().vocab, nd = (int)E.dec->config().durations.size();
-    json meta = {{"engine", "parakeet_tdt_npu host"}, {"mode", a.forced.empty() ? "free" : "forced"}, {"path_from", a.forced},
+    json meta = {{"engine", "parakeet_tdt_npu"}, {"encoder", E.encoder_name()}, {"features", E.mel.fast() ? "fast" : "exact"},
+                 {"mode", a.forced.empty() ? "free" : "forced"}, {"path_from", a.forced},
                  {"threads", parakeet_tdt_cpu::threads()}, {"max_chunk_s", E.mel.config().max_clip_s}, {"logits", !a.no_logits}};
     write_meta(a.out, meta);
     if (!a.free_out.empty()) {
@@ -206,6 +248,8 @@ int run_traces(const args& a) {
     int done = 0;
     double audio_s = 0, t_feat = 0, t_enc = 0, t_dec = 0;
     parakeet_tdt_encoder::timing et_sum;
+    int chunk_no = 0, retries = 0;
+    std::fprintf(stderr, "encoder %s, features %s, load %.2f s\n", E.encoder_name().c_str(), E.mel.fast() ? "fast" : "exact", E.load_s);
     const auto t_start = clk::now();
     for (const auto& item : items) {
         const std::string id = item["id"];
@@ -216,6 +260,7 @@ int run_traces(const args& a) {
         std::vector<std::string> cids, texts, texts2;
         double tf = 0, te = 0, td = 0;
         int frames_sum = 0, steps_sum = 0, tokens_sum = 0;
+        json parts_all = json::array();
         for (size_t k = 0; k < spans.size(); k++) {
             const auto [s0, s1] = spans[k];
             const std::string cid = chunk_id(id, k, spans.size());
@@ -224,13 +269,36 @@ int run_traces(const args& a) {
             const std::vector<float> f = E.mel.features(x.data() + s0, s1 - s0);
             const int mf = E.mel.frames(s1 - s0);
             tf += since(t0);
+            if (a.gap_every > 0 && chunk_no % a.gap_every == a.gap_every - 1)
+                std::this_thread::sleep_for(std::chrono::duration<double>(a.gap_s));
+            if (E.enc_npu && a.abort_every > 0 && chunk_no % a.abort_every == a.abort_every - 1)
+                E.enc_npu->test_abort((chunk_no / a.abort_every) % 48, a.abort_us);
+            chunk_no++;
             t0 = clk::now();
             parakeet_tdt_encoder::output o;
-            E.enc->encode(f.data(), mf, o);
+            json parts;
+            const char* dump = std::getenv("PARAKEET_DUMP_ENC");
+            std::vector<int> keep;
+            if (dump && std::getenv("PARAKEET_DUMP_BLOCKS"))
+                for (int l = -1; l < E.enc->config().layers; l++) keep.push_back(l);
+            E.encode(f.data(), mf, o, &parts, keep);
             te += since(t0);
-            const auto& et = E.enc->last_timing();
-            et_sum.sub += et.sub; et_sum.ffn += et.ffn; et_sum.attn_mm += et.attn_mm; et_sum.attn += et.attn;
-            et_sum.conv += et.conv; et_sum.norm += et.norm; et_sum.proj += et.proj;
+            if (dump) {
+                npz::writer w;
+                w.add<float>("joint_enc", {(int64_t)o.frames, (int64_t)E.enc->config().joint_dim}, o.joint_enc.data());
+                for (size_t q = 0; q < keep.size(); q++)
+                    w.add<float>(keep[q] < 0 ? "subsampling" : "block" + std::to_string(keep[q]), {(int64_t)o.frames, (int64_t)E.enc->config().d_model},
+                                 o.keep[q].data());
+                w.write(std::string(dump) + "/" + chunk_id(id, k, spans.size()) + ".npz");
+            }
+            if (parts["where"] == "host") {
+                const auto& et = E.enc->last_timing();
+                et_sum.sub += et.sub; et_sum.ffn += et.ffn; et_sum.attn_mm += et.attn_mm; et_sum.attn += et.attn;
+                et_sum.conv += et.conv; et_sum.norm += et.norm; et_sum.proj += et.proj;
+            } else {
+                retries += parts["retries"].get<int>();
+            }
+            parts_all.push_back(parts);
             t0 = clk::now();
             trace fr = free_trace(E, o.joint_enc, o.frames, a.forced.empty() && !a.no_logits);
             td += since(t0);
@@ -262,7 +330,7 @@ int run_traces(const args& a) {
         if (tx2.is_open()) tx2 << json{{"id", id}, {"set", item["set"]}, {"chunks", cids}, {"text", join(texts2)}}.dump() << "\n";
         const double secs = (double)x.size() / 16000.0;
         tm << json{{"id", id}, {"seconds", secs}, {"chunks", (int)spans.size()}, {"features", tf}, {"encoder", te}, {"decoder", td},
-                   {"frames", frames_sum}, {"steps", steps_sum}, {"tokens", tokens_sum}}.dump() << "\n";
+                   {"frames", frames_sum}, {"steps", steps_sum}, {"tokens", tokens_sum}, {"encoder_parts", parts_all}}.dump() << "\n";
         tx.flush();
         audio_s += secs;
         t_feat += tf;
@@ -273,16 +341,70 @@ int run_traces(const args& a) {
     }
     std::fprintf(stderr, "done: %d items, %.1f s audio, wall %.1f s; features %.1f, encoder %.1f, decoder %.1f s (%.4f / %.4f / %.4f s per audio s)\n",
                  done, audio_s, since(t_start), t_feat, t_enc, t_dec, t_feat / audio_s, t_enc / audio_s, t_dec / audio_s);
-    std::fprintf(stderr, "encoder parts: subsampling %.1f, ffn %.1f, attention products %.1f, attention core %.1f, conv %.1f, norms %.1f, projection %.1f s\n",
+    std::fprintf(stderr, "host encoder parts: subsampling %.1f, ffn %.1f, attention products %.1f, attention core %.1f, conv %.1f, norms %.1f, projection %.1f s\n",
                  et_sum.sub, et_sum.ffn, et_sum.attn_mm, et_sum.attn, et_sum.conv, et_sum.norm, et_sum.proj);
+    std::fprintf(stderr, "chunks %d, npu retries %d\n", chunk_no, retries);
+    return 0;
+}
+
+double median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[v.size() / 2];
+}
+
+/// front end + encoder of one item, iters times after a warm-up; medians per part (sums over the item's chunks)
+int run_bench(const args& a) {
+    engine E(a.model, a.xclbin_dir);
+    std::string path;
+    for (const auto& item : read_jsonl(a.manifest))
+        if (item["id"] == a.bench) path = item["path"];
+    if (path.empty()) throw std::runtime_error(a.bench + " is not in the manifest");
+    std::vector<float> x = read_audio(a.bench, path, a.audio_dir);
+    if (a.bench_seconds > 0 && x.size() > (size_t)(a.bench_seconds * 16000)) x.resize((size_t)(a.bench_seconds * 16000));
+    const auto spans = E.mel.chunks(x.data(), x.size());
+    std::map<std::string, std::vector<double>> v;
+    int frames = 0;
+    for (int it = 0; it <= a.iters; it++) {
+        std::map<std::string, double> sum;
+        const auto t_all = clk::now();
+        frames = 0;
+        for (const auto& [s0, s1] : spans) {
+            auto t0 = clk::now();
+            const std::vector<float> f = E.mel.features(x.data() + s0, s1 - s0);
+            sum["features"] += since(t0);
+            t0 = clk::now();
+            parakeet_tdt_encoder::output o;
+            json parts;
+            E.encode(f.data(), E.mel.frames(s1 - s0), o, &parts);
+            sum["encoder"] += since(t0);
+            frames += o.frames;
+            for (auto p = parts.begin(); p != parts.end(); ++p)
+                if (p.value().is_number_float()) sum[p.key()] += p.value().get<double>();
+        }
+        sum["total"] = since(t_all);
+        if (it == 0) continue;
+        for (const auto& [k, t] : sum) v[k].push_back(t);
+    }
+    json r = {{"id", a.bench}, {"seconds", (double)x.size() / 16000}, {"chunks", (int)spans.size()}, {"frames", frames}, {"iters", a.iters},
+              {"encoder_where", E.encoder_name()}, {"features_kind", E.mel.fast() ? "fast" : "exact"}, {"threads", parakeet_tdt_cpu::threads()},
+              {"load_s", E.load_s}};
+    for (const auto& [k, t] : v) r[k + "_ms"] = 1e3 * median(t);
+    std::printf("%s\n", r.dump().c_str());
     return 0;
 }
 
 int run_api(const args& a) {
-    parakeet_tdt_npu P(nullptr, a.model);
+    std::unique_ptr<xrt::device> device;
+    std::unique_ptr<npu_xclbin_manager> npu;
+    if (!a.xclbin_dir.empty()) {
+        device = std::make_unique<xrt::device>(0);
+        npu = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, device.get(), false);
+    }
+    parakeet_tdt_npu P(npu.get(), a.model, a.xclbin_dir);
+    std::fprintf(stderr, "encoder %s\n", P.encoder().c_str());
     const auto items = read_jsonl(a.manifest);
     fs::create_directories(a.out);
-    write_meta(a.out, json{{"engine", "parakeet_tdt_npu host (api)"}, {"mode", "free"}, {"threads", parakeet_tdt_cpu::threads()}});
+    write_meta(a.out, json{{"engine", "parakeet_tdt_npu (api)"}, {"encoder", P.encoder()}, {"mode", "free"}, {"threads", parakeet_tdt_cpu::threads()}});
     std::ofstream tx(a.out + "/transcripts.jsonl"), wd(a.out + "/words.jsonl");
     int done = 0;
     for (const auto& item : items) {
@@ -406,6 +528,14 @@ int main(int argc, char** argv) {
         else if (k == "--forced") a.forced = val();
         else if (k == "--free_out") a.free_out = val();
         else if (k == "--goldens") a.goldens = val();
+        else if (k == "--xclbin_dir") a.xclbin_dir = val();
+        else if (k == "--abort_every") a.abort_every = std::atoi(val().c_str());
+        else if (k == "--abort_us") a.abort_us = std::atoi(val().c_str());
+        else if (k == "--gap_every") a.gap_every = std::atoi(val().c_str());
+        else if (k == "--gap_s") a.gap_s = std::atof(val().c_str());
+        else if (k == "--bench") a.bench = val();
+        else if (k == "--bench_seconds") a.bench_seconds = std::atof(val().c_str());
+        else if (k == "--iters") a.iters = std::atoi(val().c_str());
         else if (k == "--no_logits") a.no_logits = true;
         else if (k == "--api") a.api = true;
         else if (k == "--limit") a.limit = std::atoi(val().c_str());
@@ -420,6 +550,7 @@ int main(int argc, char** argv) {
     }
     try {
         if (!a.goldens.empty()) return run_goldens(a);
+        if (!a.bench.empty()) return run_bench(a);
         if (a.manifest.empty() || a.out.empty()) throw std::runtime_error("--manifest and --out are needed");
         return a.api ? run_api(a) : run_traces(a);
     } catch (const std::exception& e) {
