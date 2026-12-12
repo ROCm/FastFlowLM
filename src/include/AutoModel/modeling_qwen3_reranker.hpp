@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 
+class qwen3_rerank_npu;
+
 class RerankCancelled : public std::runtime_error {
 public:
     RerankCancelled() : std::runtime_error("Rerank request cancelled") {}
@@ -68,13 +70,22 @@ private:
     int yes_id = -1;
     int no_id = -1;
     bool prefix_reuse = true;
+    bool batching = true;   ///< K2: the documents of a request in shared weight passes; FLM_RERANK_NO_K2=1 turns it off
     int prefill_chunk = 0;
 
     int single_token(const std::string& text);
+    static void set_score(RerankScore& entry, float yes, float no);
+    /// \brief the engine when it can batch documents (K2), else nullptr
+    qwen3_rerank_npu* batch_engine();
+    /// \brief scores the documents in `order` in as few weight passes as fit, each pass up to one prefill chunk of rows
+    void score_in_passes(const std::vector<int>& head, const std::vector<std::vector<int>>& prompts,
+                         const std::vector<size_t>& order, RerankResult& result, const std::function<bool()>& cancelled);
 
     // Every engine call of the scorer, so another engine can take their place.
     void engine_clear();
     void engine_mark();
     void engine_rewind();
     std::pair<float, float> engine_prefill(const std::vector<int>& tokens, const std::function<bool()>& cancelled);
+    std::vector<std::pair<float, float>> engine_prefill_batch(const std::vector<int>& shared,
+                                                              const std::vector<std::vector<int>>& prompts);
 };

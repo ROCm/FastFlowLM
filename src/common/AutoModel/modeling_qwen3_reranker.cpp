@@ -3,6 +3,7 @@
 /// \note Prompt and score as in the Qwen3-Reranker model card
 
 #include "AutoModel/modeling_qwen3_reranker.hpp"
+#include "models/qwen3_rerank/flm/aie2p/qwen3_rerank_npu.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -33,6 +34,12 @@ void Qwen3_Reranker::load_model(std::string model_path, json model_info, int def
     this->no_id = this->single_token("no");
     this->set_prefill_chunk_len(model_info.value("max_prefill_len", 0));
     this->prefix_reuse = !env_set("FLM_RERANK_NO_PREFIX_REUSE");
+    this->batching = !env_set("FLM_RERANK_NO_K2");
+    const bool batch_engine = this->batch_engine() != nullptr;
+    header_print("FLM", std::string("qwen3-reranker: ") +
+                            (batch_engine ? "documents batched in one weight pass (K2)"
+                                          : (this->batching ? "one document per pass (the engine cannot batch)"
+                                                            : "one document per pass (FLM_RERANK_NO_K2=1)")));
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
         this->profiler_list[i].reset();
     }
@@ -109,6 +116,10 @@ RerankResult Qwen3_Reranker::score(const std::string& instruction, const std::st
     std::stable_sort(order.begin(), order.end(),
                      [&](size_t a, size_t b) { return prompts[a].size() < prompts[b].size(); });
 
+    if (reuse && this->batch_engine() != nullptr) {
+        this->score_in_passes(head, prompts, order, result, cancelled);
+        return result;
+    }
     if (reuse) {
         this->engine_clear();
         this->engine_prefill(head, cancelled);
@@ -122,12 +133,65 @@ RerankResult Qwen3_Reranker::score(const std::string& instruction, const std::st
             this->engine_clear();
         }
         const auto [yes, no] = this->engine_prefill(prompts[i], cancelled);
-        RerankScore& entry = result.scores[i];
-        entry.logit_yes = yes;
-        entry.logit_no = no;
-        entry.relevance = 1.0f / (1.0f + std::exp(no - yes));
+        set_score(result.scores[i], yes, no);
     }
     return result;
+}
+
+void Qwen3_Reranker::set_score(RerankScore& entry, float yes, float no) {
+    entry.logit_yes = yes;
+    entry.logit_no = no;
+    entry.relevance = 1.0f / (1.0f + std::exp(no - yes));
+}
+
+void Qwen3_Reranker::score_in_passes(const std::vector<int>& head, const std::vector<std::vector<int>>& prompts,
+                                     const std::vector<size_t>& order, RerankResult& result,
+                                     const std::function<bool()>& cancelled) {
+    // A pass holds whole prompts, in the shortest-first order, up to one prefill chunk of rows; the head rides in the first.
+    const size_t budget = this->prefill_chunk > 0 ? static_cast<size_t>(this->prefill_chunk) : this->MAX_L;
+    const std::vector<int> none;
+    bool head_done = false;
+    size_t next = 0;
+    this->engine_clear();
+    while (next < order.size()) {
+        if (cancelled()) throw RerankCancelled();
+        size_t rows = head_done ? 0 : head.size();
+        size_t end = next;
+        while (end < order.size() && rows + prompts[order[end]].size() <= budget) {
+            rows += prompts[order[end]].size();
+            ++end;
+        }
+        if (end == next) break;
+        std::vector<std::vector<int>> pass;
+        for (size_t k = next; k < end; ++k) pass.push_back(prompts[order[k]]);
+        const auto logits = this->engine_prefill_batch(head_done ? none : head, pass);
+        if (!head_done) {
+            this->engine_mark();
+            head_done = true;
+        }
+        for (size_t k = next; k < end; ++k) {
+            set_score(result.scores[order[k]], logits[k - next].first, logits[k - next].second);
+        }
+        next = end;
+    }
+
+    // what is left does not fit a pass: one prompt at a time, as without K2
+    if (next < order.size() && !head_done) {
+        this->engine_prefill(head, cancelled);
+        this->engine_mark();
+    }
+    for (; next < order.size(); ++next) {
+        if (cancelled()) throw RerankCancelled();
+        this->engine_rewind();
+        const auto [yes, no] = this->engine_prefill(prompts[order[next]], cancelled);
+        set_score(result.scores[order[next]], yes, no);
+    }
+}
+
+qwen3_rerank_npu* Qwen3_Reranker::batch_engine() {
+    if (!this->batching) return nullptr;
+    auto* engine = dynamic_cast<qwen3_rerank_npu*>(this->lm_engine);
+    return engine != nullptr && engine->batch_ready() ? engine : nullptr;
 }
 
 void Qwen3_Reranker::engine_clear() {
@@ -155,6 +219,16 @@ std::pair<float, float> Qwen3_Reranker::engine_prefill(const std::vector<int>& t
         if (end == tokens.size()) {
             logits = {static_cast<float>(y[this->yes_id]), static_cast<float>(y[this->no_id])};
         }
+    }
+    return logits;
+}
+
+std::vector<std::pair<float, float>> Qwen3_Reranker::engine_prefill_batch(const std::vector<int>& shared,
+                                                                          const std::vector<std::vector<int>>& prompts) {
+    const auto picked = this->batch_engine()->prefill_batch(shared, prompts, {this->yes_id, this->no_id});
+    std::vector<std::pair<float, float>> logits;
+    for (const auto& values : picked) {
+        logits.emplace_back(values[0], values[1]);
     }
     return logits;
 }
