@@ -54,6 +54,8 @@ public:
     /// \throws std::runtime_error when the files are missing
     void load_model(const std::string& model_path, const std::string& xclbin_dir);
     bool has_language(const std::string& language) const;
+    /// the languages for an error message
+    static const char* languages() { return "ar de el en es fr it ja ko nl pl pt vi zh; none to detect it"; }
 
     /// \param audio the uploaded file's bytes
     /// \param language two-letter code, or empty: the model detects it

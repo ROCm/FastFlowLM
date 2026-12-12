@@ -254,7 +254,7 @@ static void residual(float* x, const u16* y, int T, float s) {
         for (int c = 0; c < D; c++) x[(size_t)t * D + c] = rbf(x[(size_t)t * D + c] + s * bf2f(y[(size_t)t * D + c]));
 }
 
-/// rel_pos attention as in ../block_proto (bfp16 operands, bf16 scores, fp32 softmax); R [2T-1][1024] bf16
+/// rel_pos attention, host reference (bfp16 operands, bf16 scores, fp32 softmax); R [2T-1][1024] bf16
 static void attention(const u16* qkv, const u16* Rb, const layer_t& L, int T, u16* out) {
     const int T8 = (T + 7) / 8 * 8, P = 2 * T - 1;
     const float scale = 1.f / std::sqrt((float)DH);

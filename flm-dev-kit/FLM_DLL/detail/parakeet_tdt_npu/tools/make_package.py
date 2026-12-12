@@ -51,6 +51,18 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def sort_header_metadata(path):
+    with open(path, "r+b") as f:
+        size = int.from_bytes(f.read(8), "little")
+        raw = f.read(size)
+        header = json.loads(raw, object_pairs_hook=dict)
+        header["__metadata__"] = dict(sorted(header["__metadata__"].items()))
+        text = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        assert len(text) <= size, (len(text), size)
+        f.seek(8)
+        f.write(text.ljust(size, b" "))
+
+
 def count_by_dtype(tensors):
     counts = {}
     for tensor in tensors.values():
@@ -78,6 +90,7 @@ def main():
         "source_sha256": sha256_of(src_weights),
     }
     save_file(packed, os.path.join(a.out, WEIGHTS), metadata=metadata)
+    sort_header_metadata(os.path.join(a.out, WEIGHTS))
 
     for name in COPIED_FILES:
         shutil.copyfile(os.path.join(a.src, name), os.path.join(a.out, name))

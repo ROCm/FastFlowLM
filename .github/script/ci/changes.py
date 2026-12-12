@@ -646,6 +646,8 @@ ENGINES = {
     ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2",),
     # Cohere Transcribe 2: its engine and its server frontend (src/common/cohere_asr).
     ("cohere_asr",):                         ("cohere-transcribe2",),
+    # Parakeet-TDT: its engine and its server frontend (src/common/parakeet_tdt).
+    ("parakeet_tdt",):                       ("parakeet-tdt-v2",),
     # A frontend with no engine library: its families run on oga-hipep alone.
     ("template_chat",):                      ("laguna", "nemotron-h", "step3.5"),
     # Built but registered for no catalog family.
@@ -675,6 +677,7 @@ FRONTEND_FAMILIES = {
 SUBSYSTEMS = (
     ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3", "whisper")),
     ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
+    ("parakeet_tdt frontend", r"src/(common|include)/parakeet_tdt/", ("parakeet-tdt-v2",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
      ("embed-gemma",)),
     ("decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/"
