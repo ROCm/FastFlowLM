@@ -694,6 +694,14 @@
         "mm.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16"
       }
     },
+    "d1-omni:600m": {
+      "folder": "D1-Omni-600M-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-LiquidAI_d1o_switches",
+        "d1o.switches": "xclbins-LiquidAI_d1o_switches",
+        "gemm.xclbin": "xclbins-LiquidAI_d1o_switches"
+      }
+    },
     "phi4-mini-it:4b": {
       "folder": "Phi4-mini-Instruct-NPU2",
       "kernels": {
