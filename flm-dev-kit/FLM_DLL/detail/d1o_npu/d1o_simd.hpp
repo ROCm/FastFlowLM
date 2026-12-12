@@ -2,7 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file d1o_simd.hpp
-/// \brief AVX-512 helpers of the d1-omni-600M engine, 16 lanes: bf16 rounding, exp and the exact (erf) GELU.
+/// \brief AVX-512 helpers of the d1-omni-600M engine, 16 lanes: bf16 rounding, exp and the two GELUs.
 #pragma once
 #include <immintrin.h>
 #include <omp.h>
@@ -59,6 +59,12 @@ inline __m512 gelu_erf(__m512 x) {
     return _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), x), _mm512_add_ps(_mm512_set1_ps(1.f), _mm512_div_ps(p, q)));
 }
 
+/// 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))), as x - x / (1 + e^(2z)) (e^(2z) clamped: no inf / inf)
+inline __m512 gelu_tanh(__m512 x) {
+    const __m512 z = _mm512_mul_ps(_mm512_set1_ps(0.79788456080286536f),
+                                   _mm512_fmadd_ps(_mm512_mul_ps(_mm512_set1_ps(0.044715f), x), _mm512_mul_ps(x, x), x));
+    return _mm512_sub_ps(x, _mm512_div_ps(x, _mm512_add_ps(_mm512_set1_ps(1.f), exp(_mm512_add_ps(z, z)))));
+}
 
 /// x sigmoid(x) = x / (1 + e^-x)
 inline __m512 silu(__m512 x) {

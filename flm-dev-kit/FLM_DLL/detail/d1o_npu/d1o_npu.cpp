@@ -34,6 +34,10 @@
 #include "d1o_attn.hpp"
 #include "d1o_gemm.hpp"
 #include "d1o_simd.hpp"
+#include "d1o_util.hpp"
+#include "d1o_vision.hpp"
+
+using namespace d1o;
 
 namespace {
 
@@ -43,85 +47,6 @@ constexpr int FFN_SPLIT = 2560;   // gate+up as two weights: a weight packs at m
 constexpr int HEAD_FF = 4096;     // head FFN
 constexpr int CHUNK = 1792;       // FFN rows per pass: what one streamed K=4608 call takes
 constexpr int TYPES = 3;
-
-using clk = std::chrono::steady_clock;
-double ms_since(clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); }
-
-inline float from_bf16(uint16_t b) {
-    const uint32_t u = (uint32_t)b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-inline uint16_t to_bf16(float f) {   // round to nearest even (no NaN reaches here)
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    u += 0x7fff + ((u >> 16) & 1);
-    return (uint16_t)(u >> 16);
-}
-
-/// the tensors of one .safetensors file, read on demand
-class st_file {
-public:
-    explicit st_file(const std::filesystem::path& path) : f_(path, std::ios::binary) {
-        uint64_t n = 0;
-        if (!f_.read((char*)&n, 8)) throw std::runtime_error("d1o: cannot read " + path.string());
-        std::string hdr(n, '\0');
-        f_.read(hdr.data(), (std::streamsize)n);
-        hdr_ = nlohmann::json::parse(hdr);
-        base_ = 8 + n;
-    }
-    bool has(const std::string& name) const { return hdr_.contains(name); }
-    /// the tensor's elements, checked against its dtype and shape
-    template <class T>
-    std::vector<T> read(const std::string& name, const char* dtype, std::vector<int64_t> shape) {
-        if (!has(name)) throw std::runtime_error("d1o: missing tensor " + name);
-        const auto& t = hdr_[name];
-        if (t["dtype"] != dtype || t["shape"].get<std::vector<int64_t>>() != shape)
-            throw std::runtime_error("d1o: unexpected dtype or shape of " + name);
-        const auto off = t["data_offsets"].get<std::vector<uint64_t>>();
-        std::vector<T> v((off[1] - off[0]) / sizeof(T));
-        f_.seekg((std::streamoff)(base_ + off[0]));
-        if (!f_.read((char*)v.data(), (std::streamsize)(off[1] - off[0]))) throw std::runtime_error("d1o: short read of " + name);
-        return v;
-    }
-
-private:
-    std::ifstream f_;
-    nlohmann::json hdr_;
-    uint64_t base_ = 0;
-};
-
-void rmsnorm(const float* x, const float* w, float eps, float* y, int n) {
-    float ss = 0;
-    for (int i = 0; i < n; ++i) ss += x[i] * x[i];
-    const float r = 1.0f / std::sqrt(ss / n + eps);
-    for (int i = 0; i < n; ++i) y[i] = w[i] * (x[i] * r);
-}
-
-void layernorm(const float* x, const float* w, const float* b, float eps, float* y, int n) {
-    float mean = 0;
-    for (int i = 0; i < n; ++i) mean += x[i];
-    mean /= n;
-    float var = 0;
-    for (int i = 0; i < n; ++i) var += (x[i] - mean) * (x[i] - mean);
-    const float r = 1.0f / std::sqrt(var / n + eps);
-    for (int i = 0; i < n; ++i) y[i] = (x[i] - mean) * r * w[i] + b[i];
-}
-
-/// sequences of one attention call, laid out back to back (each padded to the kernel's 512 rows)
-struct attn_layout {
-    std::vector<d1o_attn::seq_t> seqs;
-    int q_rows = d1o_attn::Q_ROW0, kv_rows = 0;
-    /// \return the sequence's first Q row and first K/V row
-    std::pair<int, int> add(int L, int S) {
-        const std::pair<int, int> at{q_rows, kv_rows};
-        if (L > 0) seqs.push_back({L, S, q_rows, kv_rows});
-        q_rows += d1o_attn::pad(L);
-        kv_rows += d1o_attn::pad(S);
-        return at;
-    }
-};
 
 }  // namespace
 
@@ -201,6 +126,12 @@ struct d1o_npu::Impl {
     // scratch, grown as needed
     std::vector<float> x, buf, bx, hid;
 
+    std::filesystem::path weights_path;   // model.safetensors
+    int vision_layers = 0;                 // 0: no vision tower in the package
+    std::mutex vision_mu;
+    std::unique_ptr<d1o_vision> vision;    // loaded on the first image
+    std::vector<float> encode_crops(const std::vector<d1o_crop>& crops);
+
     Impl(const std::string& model_dir, const std::string& xclbin_dir, npu_xclbin_manager* mgr);
     void load(st_file& st, const nlohmann::json& tc);
     std::vector<std::vector<float>> score(const float* prefix, int P, const std::vector<d1o_question>& qs);
@@ -212,7 +143,7 @@ struct d1o_npu::Impl {
     void ffn(const layer_t& L, float* h, int r0, int r1);
     void head_ffn(const head_layer_t& L, float* h, int rows);
     void qkv_row(const layer_t& L, const float* src, int pos, uint16_t* q, uint16_t* k, uint16_t* v) const;
-    void zero_pads(const attn_layout& lay);
+    void zero_pads(const attn_layout& lay) { d1o::zero_pads(*attn, lay); }
     void run_attn(const attn_layout& lay, const char* site) {
         host_attn.count(site) ? attn->run_host(lay.seqs) : attn->run(lay.seqs);
     }
@@ -258,8 +189,16 @@ d1o_npu::Impl::Impl(const std::string& model_dir, const std::string& xclbin_dir,
         attn = std::make_unique<d1o_attn>(mgr->register_xclbin((fs::path(xclbin_dir) / "attn.xclbin").string()), &npu_lock);
     }
     head.resize(cfg.value("head_layers", 2));
-    st_file st(dir / "model.safetensors");
+    weights_path = dir / "model.safetensors";
+    st_file st(weights_path);
     load(st, tc);
+    if (cfg.contains("vision_config") && st.has("vision.projector.linear_2.weight")) {
+        const auto& vc = cfg["vision_config"];
+        if (vc.at("hidden_size") != 768 || vc.at("num_attention_heads") != 12 || vc.at("intermediate_size") != 3072 ||
+            vc.at("patch_size") != 16 || vc.at("num_patches") != 256 || vc.at("hidden_act") != "gelu_pytorch_tanh")
+            throw std::runtime_error("d1o: vision_config is not d1-omni-600M's");
+        vision_layers = vc.at("num_hidden_layers").get<int>();
+    }
 }
 
 void d1o_npu::Impl::load(st_file& st, const nlohmann::json& tc) {
@@ -381,16 +320,6 @@ void d1o_npu::Impl::qkv_row(const layer_t& L, const float* src, int pos, uint16_
         norm_rope(src + D + g * HD, L.k_norm, k + 2 * g * HD, k + (2 * g + 1) * HD);
         const float* vs = src + D + KV_HEADS * HD + g * HD;
         for (int i = 0; i < HD; ++i) v[2 * g * HD + i] = v[(2 * g + 1) * HD + i] = to_bf16(vs[i]);
-    }
-}
-
-/// zeroes the padding rows of the layout's sequences: masked keys still reach the output through P V when not finite
-void d1o_npu::Impl::zero_pads(const attn_layout& lay) {
-    for (const auto& s : lay.seqs) {
-        const size_t qp = d1o_attn::pad(s.L) - s.L, kp = d1o_attn::pad(s.S) - s.S;
-        std::memset(attn->q() + (size_t)(s.q_row + s.L) * D, 0, qp * D * 2);
-        std::memset(attn->k() + (size_t)(s.kv_row + s.S) * D, 0, kp * D * 2);
-        std::memset(attn->v() + (size_t)(s.kv_row + s.S) * D, 0, kp * D * 2);
     }
 }
 
@@ -762,6 +691,19 @@ std::vector<std::vector<float>> d1o_npu::Impl::score(const float* prefix, int P,
     return out;
 }
 
+std::vector<float> d1o_npu::Impl::encode_crops(const std::vector<d1o_crop>& crops) {
+    if (!vision_layers) throw std::runtime_error("d1o: the package has no vision tower");
+    {
+        std::lock_guard<std::mutex> g(vision_mu);
+        if (!vision) {
+            st_file st(weights_path);
+            vision = std::make_unique<d1o_vision>(st, vision_layers, *gemm, *attn, dump_dir, prof);
+        }
+    }
+    d1o_array_lock array(ll.ready);   // as in score(): the switches need the array from the first product to the last
+    return vision->encode(crops);
+}
+
 d1o_npu::d1o_npu(const std::string& model_dir, const std::string& xclbin_dir, npu_xclbin_manager* mgr)
     : impl_(std::make_unique<Impl>(model_dir, xclbin_dir, mgr)) {}
 d1o_npu::~d1o_npu() = default;
@@ -769,3 +711,5 @@ int d1o_npu::hidden_size() const { return D; }
 std::vector<std::vector<float>> d1o_npu::score(const float* prefix, int P, const std::vector<d1o_question>& questions) {
     return impl_->score(prefix, P, questions);
 }
+bool d1o_npu::has_vision() const { return impl_->vision_layers > 0; }
+std::vector<float> d1o_npu::encode_crops(const std::vector<d1o_crop>& crops) { return impl_->encode_crops(crops); }

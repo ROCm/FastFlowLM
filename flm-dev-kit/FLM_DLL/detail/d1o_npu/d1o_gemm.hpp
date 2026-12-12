@@ -8,7 +8,7 @@
 /// 128, or 512 when the weights stream; N padded to 1024). A product packs A into the X BO once, then runs every weight
 /// that reads the same A (the FFN's two gate+up weights) as many calls as its rows need: a call takes at most 31 rounds
 /// of 256 rows, 256 / KC rounds when the weights stream. The cores add the bias and return bf16; the host finishes each
-/// output while unpacking it (store, add to the residual, ReLU, or SwiGLU).
+/// output while unpacking it (store, add to the residual, ReLU, GELU, or SwiGLU).
 ///
 /// bfp16 keeps about 7 bits of an activation (fewer for values well below the largest of their block of 8). Two ways to
 /// keep more, both chosen per weight at load:
@@ -39,6 +39,8 @@ public:
         store,    ///< C = y
         add,      ///< C += y (the residual)
         relu,     ///< C = max(y, 0)
+        gelu_tanh,   ///< C = GELU(y), the tanh form
+        gelu_erf,    ///< C = GELU(y), the exact (erf) form
         swiglu,   ///< C = silu(gate) * up, N / 2 columns (an add_swiglu weight)
     };
     struct out_t {

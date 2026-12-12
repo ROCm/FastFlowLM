@@ -10,8 +10,11 @@
 /// kept and every question's text reads them. The decision head (2 transformer layers and a scoring MLP) reads the
 /// text positions of each question.
 ///
+/// Images become the prefix through a SigLIP2 NaFlex tower and a pixel-unshuffle projector (encode_crops).
+///
 /// Matrix products and attention run on the NPU; norms, the short convolution, RoPE and the scoring MLP run on the host.
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -24,6 +27,18 @@ struct d1o_question {
     std::vector<int> markers;   ///< positions in ids
     int qtype = 0;              ///< 0 choice, 1 score, 2 noul (the head's type embedding)
 };
+
+/// one crop of an image (a tile or the thumbnail): ph x pw patches of 16 x 16 px, each patch's 768 values in (row,
+/// column, channel) order, RGB scaled to [-1, 1]
+struct d1o_crop {
+    int ph = 0, pw = 0;
+    std::vector<float> pixels;   ///< ph * pw * 768
+};
+
+/// \brief the crops the model reads of one image: LFM2-VL's smart resize, and for a large image up to ten 512 px tiles
+///        before the thumbnail (torchvision's 8-bit bilinear antialiased resize, bit-exact)
+/// \param rgb height rows of width * 3 bytes
+std::vector<d1o_crop> d1o_image_crops(const uint8_t* rgb, int width, int height);
 
 class d1o_npu {
 public:
@@ -39,6 +54,12 @@ public:
     /// \brief the head's raw score at each marker of each question (before the answer temperature)
     /// \param prefix P rows of hidden_size() floats: the media embeddings (nullptr when P is 0)
     std::vector<std::vector<float>> score(const float* prefix, int P, const std::vector<d1o_question>& questions);
+
+    /// whether the package holds the vision tower and projector
+    bool has_vision() const;
+    /// \brief the media prefix of image crops (each image's tiles, then its thumbnail; images in order): (ph / 2) x (pw / 2)
+    ///        rows of hidden_size() per crop. The vision weights load on the first call.
+    std::vector<float> encode_crops(const std::vector<d1o_crop>& crops);
 
     struct Impl;
 

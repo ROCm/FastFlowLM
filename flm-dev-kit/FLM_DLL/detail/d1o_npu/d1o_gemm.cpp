@@ -265,6 +265,8 @@ void d1o_gemm::unpack(const weight_t& w, const out_t& o, int m0, int rows, size_
             __m512 v = y(n);
             if (o.e == epi::add) v = _mm512_add_ps(v, _mm512_loadu_ps(out + n));
             if (o.e == epi::relu) v = _mm512_max_ps(v, zero);
+            if (o.e == epi::gelu_tanh) v = simd::gelu_tanh(v);
+            if (o.e == epi::gelu_erf) v = simd::gelu_erf(v);
             _mm512_storeu_ps(out + n, v);
         }
     }
