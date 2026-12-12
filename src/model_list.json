@@ -2023,7 +2023,7 @@
                 "label":[
                     "decision"
                 ],
-                "footprint": 1.6
+                "footprint": 3.0
             }
         },
         "whisper-v3": {
