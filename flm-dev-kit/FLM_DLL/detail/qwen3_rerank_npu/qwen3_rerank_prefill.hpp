@@ -240,9 +240,10 @@ struct qwen3_rerank_attn_block_prefill_context {
         const uint32_t bias_offset = 0;
 
         if (L_padded_old != s.L_padded && !gemm_seq_gen) {
+            // K1: k and v stay on the host (fill_kv_cache copies them), so plain memory, never a device buffer with unflushed writes
             this->q = this->mha_engine.create_bo_buffer<bf16>((size_t)s.L_padded * DQ);
-            this->k = this->mha_engine.create_bo_buffer<bf16>((size_t)s.L_padded * DK);
-            this->v = this->mha_engine.create_bo_buffer<bf16>((size_t)s.L_padded * DV);
+            this->k = buffer<bf16>((size_t)s.L_padded * DK);
+            this->v = buffer<bf16>((size_t)s.L_padded * DV);
             this->attn_out = this->mha_engine.create_bo_buffer<bf16>((size_t)s.L_padded * DQ);
         }
         else if (L_padded_old != s.L_padded) {
@@ -553,9 +554,15 @@ struct qwen3_rerank_prefill_context {
         s.L_padded = s.L_end_chunked - s.L_begin_chunked;
 
         if (L_padded_old != s.L_padded) {
-            npu_app_manager* bo_manager = this->gemm_app_manager ? this->gemm_app_manager : this->mha_app_manager;
-            common_bufs.x = bo_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
-            common_bufs.o = bo_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
+            if (this->gemm_app_manager) {
+                common_bufs.x = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
+                common_bufs.o = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
+            }
+            else {
+                // K1: x is only read by the host packer and o is unused, so plain memory (unflushed host writes to a device
+                // buffer can land on NPU output once its pages are reused)
+                common_bufs.x = buffer<bf16>((size_t)s.L_padded * desc->D);
+            }
             common_bufs.residual = buffer<bf16>((size_t)s.L_padded * desc->D);
             L_padded_old = s.L_padded;
         }
@@ -679,6 +686,9 @@ struct qwen3_rerank_prefill_context {
         this->attn_block->fill_kv_cache(kv_cache, s);
         kv_cache.sync_to_device();
         PREFILL_PROF_TICK("attn:fill_kv_cache");
+        // the host read attn_out last layer (the o pack); flush those lines before the NPU rewrites it, or the read-back can
+        // return the old first cache line
+        this->attn_block->attn_out.sync_to_device();
         this->attn_block->mha_engine(this->attn_block->attn_out, this->attn_block->q, kv_cache);
         this->attn_block->attn_out.sync_from_device();
         PREFILL_PROF_TICK("attn:mha");
