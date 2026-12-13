@@ -25,7 +25,7 @@ namespace {
 
 constexpr int MIN_SAMPLES = 8000, MAX_SAMPLES = 30 * 16000;
 constexpr int NFFT = 512, WIN = 400, HOP = 160, NMEL = 128, NBIN = NFFT / 2 + 1;
-constexpr int CH = 256, D = 512, HEADS = 8, HD = 64, FF = 2048, KER = 9, OUT = 1024, RES = 512;
+constexpr int CH = 256, D = 512, HEADS = 8, HD = 64, FF = 2048, KER = 9, OUT_DIM = 1024, RES = 512;
 constexpr int F1 = 64, F2 = 32, F3 = 16;   // the mel's 128 bins after each stride-2 convolution
 constexpr float EPS = 1e-5f;               // LayerNorm and BatchNorm
 // relative positions: a clip has at most MAX_T rows, so i - j lies in [-(MAX_T - 1), MAX_T - 1]; position row R holds
@@ -302,12 +302,12 @@ d1o_audio::d1o_audio(st_file& st, int layers, d1o_gemm& gemm, const std::string&
     }
     ad_nw_ = vec("audio.adapter.norm.weight", D);
     ad_nb_ = vec("audio.adapter.norm.bias", D);
-    ad1_ = linear("audio.adapter.linear_1", OUT, D, "ad1");
-    ad2_ = linear("audio.adapter.linear_2", OUT, OUT, "ad2");
-    res_nw_ = vec("audio.residual.ln.weight", OUT);
-    res_nb_ = vec("audio.residual.ln.bias", OUT);
-    res1_ = linear("audio.residual.down", RES, OUT, "res1");
-    res2_ = linear("audio.residual.up", OUT, RES, "res2");
+    ad1_ = linear("audio.adapter.linear_1", OUT_DIM, D, "ad1");
+    ad2_ = linear("audio.adapter.linear_2", OUT_DIM, OUT_DIM, "ad2");
+    res_nw_ = vec("audio.residual.ln.weight", OUT_DIM);
+    res_nb_ = vec("audio.residual.ln.bias", OUT_DIM);
+    res1_ = linear("audio.residual.down", RES, OUT_DIM, "res1");
+    res2_ = linear("audio.residual.up", OUT_DIM, RES, "res2");
 }
 
 /// NeMo's FilterbankFeatures (eval): preemphasis 0.97, |STFT|^2 (hann 400 in a 512-point frame, hop 160, zero-padded
@@ -613,15 +613,15 @@ std::vector<float> d1o_audio::encode(const float* pcm, size_t n_in) {
     dump("audio_enc", x, (size_t)T * D);
 
     // adapter (LN -> linear -> GELU -> linear), then the residual (x + up(GELU(down(LN x))))
-    std::vector<float> out((size_t)T * OUT, 0.f);   // mlp adds into it
+    std::vector<float> out((size_t)T * OUT_DIM, 0.f);   // mlp adds into it
     layernorm_rows(x, T, ad_nw_, ad_nb_, xs);
     lap("audio host");
-    mlp(xs, D, T, ad1_, d1o_gemm::epi::gelu_erf, ad2_, out.data(), OUT);
+    mlp(xs, D, T, ad1_, d1o_gemm::epi::gelu_erf, ad2_, out.data(), OUT_DIM);
     lap("audio gemm");
-    float* rs = grow(g_, (size_t)T * OUT);
+    float* rs = grow(g_, (size_t)T * OUT_DIM);
     layernorm_rows(out.data(), T, res_nw_, res_nb_, rs);
     lap("audio host");
-    mlp(rs, OUT, T, res1_, d1o_gemm::epi::gelu_erf, res2_, out.data(), OUT);
+    mlp(rs, OUT_DIM, T, res1_, d1o_gemm::epi::gelu_erf, res2_, out.data(), OUT_DIM);
     lap("audio gemm");
     dump("audio_prefix", out.data(), out.size());
     if (prof_) {

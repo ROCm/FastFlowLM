@@ -21,7 +21,7 @@ using namespace d1o;
 
 namespace {
 
-constexpr int C = 768, HEADS = 12, HD = 64, FF = 3072, GRID = 16, PROJ_HID = 2048, OUT = 1024;
+constexpr int C = 768, HEADS = 12, HD = 64, FF = 3072, GRID = 16, PROJ_HID = 2048, OUT_DIM = 1024;
 constexpr int PATCH_DIM = 3 * 16 * 16, MAX_PATCHES = 1024;
 constexpr float EPS = 1e-6f;
 static_assert(PATCH_DIM == C, "the patch embedding is square");
@@ -76,7 +76,7 @@ d1o_vision::d1o_vision(st_file& st, int layers, d1o_gemm& gemm, d1o_attn& attn, 
     post_w_ = st.read<float>(t + "post_layernorm.weight", "F32", {C});
     post_b_ = st.read<float>(t + "post_layernorm.bias", "F32", {C});
     proj1_ = weight("vision.projector.linear_1", PROJ_HID, 4 * C, "proj1");
-    proj2_ = weight("vision.projector.linear_2", OUT, PROJ_HID, "proj2");
+    proj2_ = weight("vision.projector.linear_2", OUT_DIM, PROJ_HID, "proj2");
     qkv_raw_ = !is_exact("qkv");
     mlp_fused_ = !is_exact("fc2");
     proj_fused_ = !is_exact("proj2");
@@ -235,13 +235,13 @@ std::vector<float> d1o_vision::encode(const std::vector<d1o_crop>& crops) {
             for (int a = 0; a < 2; ++a) std::memcpy(tmp + (2 * b + a) * C, h + (size_t)(src0[p] + b * src_pw[p] + a) * C, C * sizeof(float));
         return (const float*)tmp;
     };
-    std::vector<float> out((size_t)P * OUT, 0.f);   // run_mlp adds into it
+    std::vector<float> out((size_t)P * OUT_DIM, 0.f);   // run_mlp adds into it
     if (proj_fused_) {
-        gemm_.run_mlp(unshuffled, P, proj1_, d1o_gemm::epi::gelu_erf, proj2_, out.data(), OUT);
+        gemm_.run_mlp(unshuffled, P, proj1_, d1o_gemm::epi::gelu_erf, proj2_, out.data(), OUT_DIM);
     } else {
         float* mid = grow(hid_, (size_t)P * PROJ_HID);
         gemm_.run(unshuffled, P, {{proj1_, mid, PROJ_HID, d1o_gemm::epi::gelu_erf}});
-        gemm_.run(mid, PROJ_HID, P, {{proj2_, out.data(), OUT}});
+        gemm_.run(mid, PROJ_HID, P, {{proj2_, out.data(), OUT_DIM}});
     }
     lap("vision gemm");
     if (!dump_dir_.empty()) std::ofstream(dump_dir_ + "/vision_prefix.f32", std::ios::binary).write((const char*)out.data(), (std::streamsize)(out.size() * 4));
