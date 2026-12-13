@@ -687,6 +687,14 @@ Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<
     return package;
 }
 
+// On Windows, loaded DLLs already prevent deletion (checked by DeleteBlocker above), so the
+// process-level usage lock is a no-op here.
+HipEpUsageLock::~HipEpUsageLock() = default;
+
+void HipEpUsageLock::reset() noexcept { fd_ = -1; }
+
+HipEpUsageLock AcquireHipEpUsageLock(const std::filesystem::path&) { return {}; }
+
 bool UninstallHipEpPackage(const PackageEnvironment& environment, const HipEpInstallHooks& raw_hooks) {
     const Hooks hooks = ResolveHooks(raw_hooks);
     if (environment(kLocalAppDataVariable).empty()) {

@@ -158,13 +158,13 @@ ModuleHandle LoadFromPackage(const std::filesystem::path& file) {
 ///       model, so the library has to be loaded RTLD_GLOBAL first. A caller no longer
 ///       needs LD_PRELOAD for that. On Ubuntu the library is in libhipblaslt1.
 void LoadSystemHipBlasLt() {
-    for (const char* name : {"libhipblaslt.so.1", "libhipblaslt.so"}) {
-        if (dlopen(name, RTLD_NOW | RTLD_GLOBAL)) return;
-    }
-    const char* why = dlerror();
+    if (dlopen("libhipblaslt.so.1", RTLD_NOW | RTLD_GLOBAL)) return;
+    const char* primary_why = dlerror();
+    const std::string primary_error = primary_why ? primary_why : "unknown error";
+    if (dlopen("libhipblaslt.so", RTLD_NOW | RTLD_GLOBAL)) return;
+    (void)dlerror();
     throw std::runtime_error(
-        std::string("failed to load libhipblaslt.so.1, which hip-ep needs: ") +
-        (why ? why : "unknown error") +
+        "failed to load libhipblaslt.so.1, which hip-ep needs: " + primary_error +
         ". Install the distribution's hipBLASLt (Ubuntu: libhipblaslt1) or set LD_LIBRARY_PATH "
         "to a ROCm that has it.");
 }
@@ -190,7 +190,10 @@ std::atomic<bool> hipep_loaded{false};
 std::shared_ptr<const OgaApi> LoadHipEp(std::optional<FileVersion> model_minimum) {
     // The DLLs stay loaded, and OGA keeps the registration, until the process exits.
     static std::optional<Package> registered;
+    static HipEpUsageLock usage_lock;
     Package package = registered ? *registered : EnsureHipEpPackage(EnvironmentPath, model_minimum);
+    HipEpUsageLock pending_lock;
+    if (!usage_lock.held()) pending_lock = AcquireHipEpUsageLock(package.bin);
 #ifdef _WIN32
     if (GetEnvironmentVariableW(L"HIPDNN_EP_STRICT", nullptr, 0) == 0)
         _putenv_s("HIPDNN_EP_STRICT", "1");
@@ -213,13 +216,17 @@ std::shared_ptr<const OgaApi> LoadHipEp(std::optional<FileVersion> model_minimum
     // from the package. Load hipblaslt from the package if it carries one, otherwise the
     // system's, and load the onnxruntime the package was built against before OGA's own
     // dependency is resolved.
-    if (std::filesystem::is_regular_file(package.bin / "libhipblaslt.so"))
+    if (std::filesystem::is_regular_file(package.bin / "libhipblaslt.so")) {
         LoadFromPackage(package.bin / "libhipblaslt.so");
-    else
+        if (pending_lock.held()) usage_lock = std::move(pending_lock);
+    } else {
         LoadSystemHipBlasLt();
+    }
     LoadFromPackage(package.bin / kPackageFiles[1]);
+    if (pending_lock.held()) usage_lock = std::move(pending_lock);
 #endif
     ModuleHandle genai = LoadFromPackage(package.bin / kPackageFiles.front());
+    if (pending_lock.held()) usage_lock = std::move(pending_lock);
     OgaApi::Resolver resolver = [genai](std::string_view name) -> void* {
         const std::string terminated(name);
 #ifdef _WIN32
