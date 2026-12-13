@@ -5,6 +5,7 @@ and `_readouts`, api.py's answers) over the checkpoint's real tokenizer, with se
 
     python3.12 gen_contract_fixtures.py --checkpoint <d1-Omni-2B folder> --out fixtures/contract.tar.gz \
         [--suite <goldens suite.json>] [--random 300] [--seed 11]
+    python3.12 gen_contract_fixtures.py --checkpoint <d1-2B folder> --out fixtures/contract_d1-2b.tar.gz ...
 
 The checkpoint folder holds the package (runner.py, prompt.py, ...), config.json, tokenizer files and
 calibration.json. Each case is a request as the server takes it, and either the error the package raises or every

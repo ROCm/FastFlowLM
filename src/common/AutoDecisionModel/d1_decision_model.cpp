@@ -112,7 +112,7 @@ D1DecisionModel::D1DecisionModel(flm_rt::device* npu_device_inst, std::string mo
 
 D1DecisionModel::~D1DecisionModel() = default;
 
-void D1DecisionModel::load_model(const std::string& model_path, bool enable_preemption) {
+void D1DecisionModel::load_model(const std::string& model_path, bool enable_preemption, const std::string& xclbin_folder) {
     namespace fs = std::filesystem;
     const fs::path root(model_path);
     header_print("FLM", "Loading decision model: " << model_path);
@@ -136,6 +136,7 @@ void D1DecisionModel::load_model(const std::string& model_path, bool enable_pree
     // the engine
     config_ = std::make_unique<LM_Config>();
     config_->from_pretrained(model_path);
+    if (!xclbin_folder.empty()) config_->model_name = xclbin_folder;   // the engine looks its xclbins up under model_name
     npu_ = std::make_unique<npu_xclbin_manager>(npu_device::device_npu2, npu_device_inst_, enable_preemption);
     engine_ = std::make_unique<d1_npu>(*config_, npu_.get(), MAX_INPUT_TOKENS);
     {
@@ -156,7 +157,8 @@ void D1DecisionModel::load_model(const std::string& model_path, bool enable_pree
                           std::fabs(ip.value("rescale_factor", 0.0) - 1.0 / 255.0) < 1e-12 &&
                           ip.value("image_mean", std::vector<double>{}) == std::vector<double>{0.5, 0.5, 0.5} &&
                           ip.value("image_std", std::vector<double>{}) == std::vector<double>{0.5, 0.5, 0.5} &&
-                          pc.value("vision_markers", true) && pc.value("image_token", std::string()) == "<|image|>";
+                          // Lfm3VlProcessor takes <|image|> when the file names no image token (d1-2B's)
+                          pc.value("vision_markers", true) && pc.value("image_token", std::string("<|image|>")) == "<|image|>";
         if (!same) throw std::runtime_error("processor_config.json: an image processor this build does not run");
         min_pixels_ = ip.at("size").at("shortest_edge").get<int>();
         max_pixels_ = ip.at("size").at("longest_edge").get<int>();
@@ -509,6 +511,9 @@ DecisionReply D1DecisionModel::system_one(const std::string& raw_body) {
                 std::string text = "<|vision_start|>";
                 for (int i = 0; i < rows; i++) text += "<|audio|>";
                 return text + "<|vision_end|>";
+            }
+            if (m.type == "audio" && !audio_) {   // a package without the audio tower (d1:2b)
+                throw d1::RequestError(tag_ + " has no audio input; send text, pictures or a JSON state");
             }
             if (m.type != "image" || !vision_) {
                 throw d1::RequestError("this build of " + tag_ + " does not read " + m.type + " yet");
