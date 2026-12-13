@@ -112,6 +112,7 @@ class StreamEvidence(unittest.TestCase):
         self.assertEqual(len(bench.summarize([plain, spec])), 2)
         for key in ["rendered_id_sha256", "payload_sha256", "configuration_sha256", "status", "observed_mode"]:
             self.assertEqual(bench.summarize([plain, dict(spec, **{key: "different"})]), [])
+        self.assertEqual(bench.summarize([plain, dict(spec, memory_contamination=["host swap-out observed"])]), [])
 
 
 class Cli(unittest.TestCase):
@@ -239,6 +240,105 @@ server.serve_forever()
 '''
 
 
+def memory_reading(t=0, available=66 * bench.GIB, pages_in=0, pages_out=0, page_size=4096,
+                   psi_us=0, event=None, oom=0):
+    events = dict.fromkeys(("high", "max", "oom", "oom_kill", "oom_group_kill"), 0)
+    if event:
+        events[event] = 1
+    return {"memory_time_s": t, "available_bytes": available, "page_size_bytes": page_size,
+            "swap_in_pages": pages_in, "swap_out_pages": pages_out, "oom_kills": oom,
+            "memory_psi": {"some_total_us": psi_us, "full_total_us": psi_us}, "cgroup_memory_psi": None,
+            "pss_bytes": 0, "cgroups": [{"current_bytes": 0, "max_bytes": "max", "high_bytes": "max",
+                                         "events": events}]}
+
+
+class PressurePolicy(unittest.TestCase):
+    def guard(self, *, phase="admission", baseline=None, policy=None):
+        return bench.MemoryGuard(baseline or memory_reading(), 8 * bench.GIB, 55 * bench.GIB,
+                                 phase, policy or bench.MemoryPolicy())
+
+    def test_idle_and_recorded_isolated_swap_in_get_admitted(self):
+        for deltas in ((0, 0, 0), (22, 1, 6)):
+            with self.subTest(deltas=deltas):
+                g = self.guard()
+                pages = 0
+                for elapsed, delta in enumerate(deltas, 1):
+                    pages += delta
+                    r = memory_reading(elapsed * 14, pages_in=pages)
+                    self.assertIsNone(g.observe(r))
+                    self.assertEqual(r["memory_interval"]["swap_in_bytes"], delta * 4096)
+                    self.assertAlmostEqual(r["memory_interval"]["swap_in_bytes_per_s"], delta * 4096 / 14)
+                self.assertFalse(g.contamination)
+
+    def test_sustained_swap_in_and_swap_out_fail_but_one_window_does_not(self):
+        for field in ("pages_in", "pages_out"):
+            with self.subTest(field=field):
+                g = self.guard()
+                self.assertIsNone(g.observe(memory_reading(3, **{field: 16384})))
+                self.assertRegex(g.observe(memory_reading(6, **{field: 32768})), "sustained.*swap")
+
+    def test_declining_headroom_and_insufficient_admission(self):
+        g = self.guard()
+        self.assertIsNone(g.observe(memory_reading(3, available=65 * bench.GIB)))
+        self.assertRegex(g.observe(memory_reading(6, available=64 * bench.GIB)), "sustained.*headroom")
+        for limits in (memory_reading(0, available=62 * bench.GIB), memory_reading(0)):
+            limits["cgroups"][0]["max_bytes"] = 62 * bench.GIB
+            self.assertRegex(self.guard(baseline=limits).observe(limits), "headroom")
+
+    def test_elevated_psi_is_sustained_and_marks_contamination(self):
+        g = self.guard()
+        self.assertIsNone(g.observe(memory_reading(3, psi_us=180000)))
+        self.assertTrue(g.contamination)
+        self.assertRegex(g.observe(memory_reading(6, psi_us=360000)), "sustained.*PSI")
+
+    def test_cgroup_and_system_oom_events_fail_immediately(self):
+        for event in ("high", "max", "oom", "oom_kill", "oom_group_kill"):
+            with self.subTest(event=event):
+                self.assertRegex(self.guard(phase="runtime").observe(memory_reading(1, event=event)), "cgroup")
+        self.assertRegex(self.guard().observe(memory_reading(1, oom=1)), "system.*OOM")
+
+    def test_missing_essential_and_optional_telemetry(self):
+        for field in ("available_bytes", "swap_in_pages", "swap_out_pages", "page_size_bytes"):
+            with self.subTest(field=field):
+                self.assertRegex(self.guard().observe(dict(memory_reading(1), **{field: None})), "telemetry")
+        sample = dict(memory_reading(3), memory_psi=None, oom_kills=None)
+        self.assertIsNone(self.guard(baseline=dict(memory_reading(), memory_psi=None, oom_kills=None)).observe(sample))
+        self.assertIsNone(sample["memory_interval"]["host_full_psi_percent"])
+        missing = memory_reading(1)
+        missing["cgroups"][0]["current_bytes"] = None
+        self.assertRegex(self.guard().observe(missing), "telemetry")
+
+    def test_partial_overrides_keep_non_overridden_limits(self):
+        policy = bench.MemoryPolicy.configured({"admission": {"swap_in_bytes_per_s": 32768}})
+        self.assertEqual(policy.admission.swap_in_bytes_per_s, 32768)
+        self.assertEqual(policy.runtime, bench.MemoryPolicy().runtime)
+        for overrides in ({"window_s": 0}, {"sustained_windows": 1}, {"strict_swap": "false"},
+                          {"admission": {"full_psi_percent": 101}}, {"runtime": {"swap_out_bytes_per_s": 0}}):
+            with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                bench.MemoryPolicy.configured(overrides)
+
+    def test_actual_page_size_and_opt_in_strict_swap(self):
+        for size in (4096, 65536):
+            baseline = memory_reading(page_size=size)
+            r = memory_reading(1, pages_in=3, pages_out=2, page_size=size)
+            self.assertIsNone(self.guard(baseline=baseline).observe(r))
+            self.assertEqual(r["memory_interval"]["swap_in_bytes"], 3 * size)
+            self.assertEqual(r["memory_interval"]["swap_out_bytes_per_s"], 2 * size)
+        self.assertRegex(self.guard(policy=bench.MemoryPolicy(strict_swap=True)).observe(memory_reading(1, pages_in=1)),
+                         "strict")
+
+    def test_runtime_thresholds_and_hard_reserve_after_admission(self):
+        self.assertIsNone(self.guard().observe(memory_reading(6)))
+        runtime = self.guard(phase="runtime")
+        self.assertIsNone(runtime.observe(memory_reading(3, pages_in=1024, available=61 * bench.GIB)))
+        self.assertIsNone(runtime.observe(memory_reading(6, pages_in=2048, available=56 * bench.GIB)))
+        self.assertTrue(runtime.contamination)
+        self.assertRegex(runtime.observe(memory_reading(7, pages_in=2048, available=7 * bench.GIB)), "reserve")
+        runtime = self.guard(phase="runtime")
+        self.assertIsNone(runtime.observe(memory_reading(3, pages_in=4096)))
+        self.assertRegex(runtime.observe(memory_reading(6, pages_in=8192)), "sustained.*swap in")
+
+
 class OwnedProcess(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -246,9 +346,8 @@ class OwnedProcess(unittest.TestCase):
         self.cwd = Path(self.tmp.name)
         self.fixture = self.cwd / "server.py"
         self.fixture.write_text(FAKE_SERVER)
-        self.readings = {"available_bytes": 100, "cgroups": [], "pss_bytes": 0,
-                         "swap_in_pages": 0, "swap_out_pages": 0}
-        mock = patch.object(bench, "memory", return_value=self.readings)
+        self.readings = memory_reading(available=100)
+        mock = patch.object(bench, "memory", side_effect=lambda *a: dict(self.readings, memory_time_s=time.monotonic()))
         mock.start()
         self.addCleanup(mock.stop)
 
@@ -324,7 +423,8 @@ class OwnedProcess(unittest.TestCase):
         with self.owned() as server:
             server.ready()
             # Keep the initial baseline separate from dynamic measurements.
-            with patch.object(bench, "memory", return_value={**self.readings, "swap_out_pages": 1}):
+            with patch.object(bench, "memory", side_effect=lambda *a: dict(
+                    self.readings, memory_time_s=time.monotonic(), available_bytes=9)):
                 limit = time.monotonic() + 2
                 while server.proc.poll() is None and time.monotonic() < limit:
                     time.sleep(0.05)

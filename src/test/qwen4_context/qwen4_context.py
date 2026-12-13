@@ -25,6 +25,8 @@ import tempfile
 import threading
 import time
 
+from memory_pressure import EVENTS, GIB, MemoryGuard, MemoryPolicy, has_counters, headroom
+
 ROOT = Path(__file__).resolve().parents[3]
 BASE = "qwen4:35b-a3b"
 DRAFT = "qwen4-dflash2:35b-a3b"
@@ -276,7 +278,8 @@ def summarize(samples):
         first, second = pair
         if any(first.get(k) != second.get(k) for k in matched) or not all(first.get(k) for k in matched[-3:]):
             continue
-        if any(r["status"] != "ok" or r["requested_mode"] != r["observed_mode"] for r in pair):
+        if any(r["status"] != "ok" or r["requested_mode"] != r["observed_mode"] or
+               r.get("memory_contamination") for r in pair):
             continue
         for metric in first["timings_s"].keys() & second["timings_s"].keys():
             values = [r["timings_s"][metric] for r in pair]
@@ -288,7 +291,6 @@ def summarize(samples):
             for key, values in sorted(groups.items())]
 
 
-GIB = 1024 ** 3
 CONTEXT_BYTES_PER_TOKEN_ALLOWANCE = 28 * 1024
 WARM_CACHE_GIB = 4
 OVERLAYS = ("decode.xclbin", "prefill_overlay.xclbin", "verify.xclbin",
@@ -349,10 +351,22 @@ def group_memory(groups):
             value = read_text(path / name)
             return int(value) if value and value.isdigit() else value
 
-        rows.append({"ancestor": depth, "current_bytes": field("memory.current"),
+        events = proc_fields(path / "memory.events")
+        rows.append({"ancestor": depth, "non_root": depth < len(groups) - 1,
+                     "current_bytes": field("memory.current"),
                      "max_bytes": field("memory.max"), "high_bytes": field("memory.high"),
-                     "events": proc_fields(path / "memory.events")})
+                     "events": {key: value for key in EVENTS if (value := integer(events, key)) is not None}})
     return rows
+
+
+def memory_psi(path):
+    result = {}
+    fields = proc_fields(path)
+    for kind in ("some", "full"):
+        total = re.search(r"\btotal=(\d+)\b", fields.get(kind, ""))
+        if total:
+            result[f"{kind}_total_us"] = int(total[1])
+    return result or None
 
 
 def thermal():
@@ -370,9 +384,12 @@ def memory(groups, pid=None):
     process = proc_fields(f"/proc/{pid}/smaps_rollup") if pid else {}
     stat = read_text(f"/proc/{pid}/stat") if pid else None
     counters = stat.rsplit(") ", 1)[-1].split() if stat else []
-    return {"available_bytes": kib(mem, "MemAvailable:"), "total_bytes": kib(mem, "MemTotal:"),
+    return {"memory_time_s": time.monotonic(), "page_size_bytes": os.sysconf("SC_PAGE_SIZE"),
+            "available_bytes": kib(mem, "MemAvailable:"), "total_bytes": kib(mem, "MemTotal:"),
             "swap_free_bytes": kib(mem, "SwapFree:"), "swap_in_pages": integer(vm, "pswpin"),
             "swap_out_pages": integer(vm, "pswpout"), "major_faults": integer(vm, "pgmajfault"),
+            "oom_kills": integer(vm, "oom_kill"), "memory_psi": memory_psi("/proc/pressure/memory"),
+            "cgroup_memory_psi": memory_psi(groups[0] / "memory.pressure") if groups else None,
             "rss_bytes": kib(process, "Rss:"), "pss_bytes": kib(process, "Pss:"),
             "pss_anon_bytes": kib(process, "Pss_Anon:"), "pss_file_bytes": kib(process, "Pss_File:"),
             "process_minor_faults": int(counters[7]) if len(counters) > 9 else None,
@@ -380,29 +397,22 @@ def memory(groups, pid=None):
             "cgroups": group_memory(groups), "thermal": thermal(), "driver_bo_bytes": None}
 
 
-def headroom(row):
-    limits = [row["available_bytes"]]
-    for group in row["cgroups"]:
-        for key in ("max_bytes", "high_bytes"):
-            limit, current = group[key], group["current_bytes"]
-            if isinstance(limit, int) and isinstance(current, int):
-                limits.append(max(0, limit - current))
-    return min(limits) if None not in limits else 0
-
-
-def pressure(row, baseline, reserve, budget):
-    if headroom(row) < reserve:
-        return "available memory or cgroup headroom fell below reserve"
-    if (row["pss_bytes"] or 0) > budget or headroom(baseline) - headroom(row) > budget:
-        return "observed memory growth exceeded the working-set budget"
-    for key in ("swap_in_pages", "swap_out_pages"):
-        if row[key] is not None and baseline[key] is not None and row[key] > baseline[key]:
-            return "system swap I/O increased"
-    for now, start in zip(row["cgroups"], baseline["cgroups"]):
-        if any(int(now["events"].get(k, 0)) > int(start["events"].get(k, 0))
-               for k in ("high", "max", "oom", "oom_kill")):
-            return "cgroup hit memory pressure or an OOM event"
-    return None
+def qualify_memory(args, groups, deadline, samples):
+    baseline = memory(groups)
+    guard = MemoryGuard(baseline, args.reserve_gib * GIB, args.working_set_gib * GIB,
+                        "admission", args.memory_policy)
+    deadline = min(deadline, time.monotonic() + args.timeout_s)
+    row = baseline
+    while True:
+        samples.append(row)
+        if reason := guard.observe(row):
+            raise Problem("pressure", reason)
+        if guard.completed_windows >= args.memory_policy.sustained_windows and not guard.bad_windows:
+            return
+        if deadline - time.monotonic() <= 0.5:
+            raise Problem("pressure", "deadline expired before qualifying sampled memory headroom and pressure")
+        time.sleep(0.5)
+        row = memory(groups)
 
 
 def git(*args):
@@ -545,18 +555,22 @@ def host_manifest(out, groups):
 
 
 class OwnedServer:
-    def __init__(self, command, env, cwd, groups, reserve, working_set, timeout, run_deadline, *, log_path=None):
+    def __init__(self, command, env, cwd, groups, reserve, working_set, timeout, run_deadline, *,
+                 log_path=None, memory_policy=MemoryPolicy()):
         self.started = time.monotonic()
-        self.groups, self.reserve, self.working_set = groups, reserve, working_set
+        self.groups = groups
         self.timeout, self.run_deadline = timeout, run_deadline
         self.baseline = memory(groups)
+        if not has_counters(self.baseline):
+            raise Problem("pressure", "essential Linux memory telemetry is unavailable")
         if headroom(self.baseline) < reserve + working_set:
             raise Problem("pressure", "headroom fell below working set plus reserve before launch")
+        self.memory_guard = MemoryGuard(self.baseline, reserve, working_set, "runtime", memory_policy)
         self.window = ("load", min(self.started + timeout, run_deadline))
         self.stage_at_failure = None
         self.forced_unload = False
         self.failed = None
-        self.telemetry = []
+        self.telemetry = [dict(self.baseline, stage="before_launch", elapsed_s=0)]
         self.stop = threading.Event()
         if log_path is None:
             self.logfile = tempfile.TemporaryFile(dir=cwd)
@@ -592,7 +606,7 @@ class OwnedServer:
                 stage, deadline = self.window
                 if now >= deadline:
                     raise Problem("timeout", f"wall-clock deadline exceeded during {stage}")
-                reason = pressure(self.observe(stage), self.baseline, self.reserve, self.working_set)
+                reason = self.memory_guard.observe(self.observe(stage))
                 if reason:
                     raise Problem("pressure", reason)
                 previous = self.log_offset()
@@ -658,7 +672,10 @@ class OwnedServer:
             self.stop.set()
             self.worker.join()
             try:
-                self.observe("after_unload")
+                reason = self.memory_guard.observe(self.observe("after_unload"))
+                if reason and self.failed is None:
+                    self.stage_at_failure = "unload"
+                    self.failed = Problem("pressure", reason)
             finally:
                 self.logfile.close()
 
@@ -802,9 +819,12 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
         check_device()
         if time.monotonic() >= deadline:
             raise Problem("timeout", "total run deadline exceeded before launch")
+        row["memory_admission"] = []
+        qualify_memory(args, groups, deadline, row["memory_admission"])
+        check_device()
         log_path = args.out / f"{row['case_id']}.server.log" if args.capture_server_logs else None
         with OwnedServer(command, env, args.out, groups, args.reserve_gib * GIB, args.working_set_gib * GIB,
-                         args.timeout_s, deadline, log_path=log_path) as server:
+                         args.timeout_s, deadline, log_path=log_path, memory_policy=args.memory_policy) as server:
             if log_path is not None:
                 row["server_log"] = log_path.name
             port, tag, load, startup = server.ready()
@@ -824,6 +844,7 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
         row.update(status="runner_error", reason=type(exc).__name__, failure_phase=phase)
     if server:
         row["telemetry"] = server.telemetry
+        row["memory_contamination"] = sorted(server.memory_guard.contamination)
         row["termination"] = {"returncode": server.proc.returncode, "forced": server.forced_unload}
     return row
 
@@ -866,7 +887,7 @@ def provision(args, manifest, groups):
     if {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise Problem("blocked", "execution requires a loopback-only network namespace (Docker --network none)")
     manifest["network_policy"] = "loopback_only"
-    if not groups or manifest["host"]["memory"]["swap_out_pages"] is None:
+    if not groups or not has_counters(manifest["host"]["memory"]):
         raise Problem("blocked", "cannot observe the Linux cgroup or system memory pressure")
     reserve = args.reserve_gib * GIB
     budget = args.working_set_gib * GIB
@@ -893,10 +914,10 @@ def provision(args, manifest, groups):
     tokenizer.no_truncation()
     tokenizer.no_padding()
     manifest["offline_tokenizer_version"] = __version__
-    if headroom(memory(groups)) < budget + reserve:
-        raise Problem("blocked", "memory headroom fell below budget plus reserve during preflight")
-    check_device()
     deadline = time.monotonic() + args.run_timeout_s
+    manifest["memory_admission"] = []
+    qualify_memory(args, groups, deadline, manifest["memory_admission"])
+    check_device()
     manifest["binary"]["diagnostics"] = diagnostics(args, deadline)
     return bundle, libraries, lambda text: tokenizer.encode(text, add_special_tokens=False).ids, deadline
 
@@ -920,6 +941,8 @@ def arguments(argv):
     parser.add_argument("--warm", action="store_true", help="also repeat the same prompt after a one-token primer")
     parser.add_argument("--no-boundaries", action="store_true")
     parser.add_argument("--capture-server-logs", action="store_true", help="keep private raw server logs in --out")
+    parser.add_argument("--memory-policy", type=Path, help="JSON overrides for rate-based memory policy defaults")
+    parser.add_argument("--strict-swap", action="store_true", help="abort on any sampled system swap I/O")
     parser.add_argument("--execute", action="store_true", help="opt in to starting the verified binary")
     parser.add_argument("--authorize-idle-npu", action="store_true", help="attest permission and exclusive NPU access")
     for path in ("target-dir", "draft-dir", "assets", "artifact-lock"):
@@ -938,13 +961,17 @@ def arguments(argv):
     if args.out == ROOT or ROOT in args.out.parents:
         parser.error("--out must be outside the checkout")
     try:
+        policy = json.loads(args.memory_policy.read_text()) if args.memory_policy else {}
+        if not isinstance(policy, dict):
+            raise ValueError("memory policy must be a JSON object")
+        args.memory_policy = MemoryPolicy.configured(policy, strict_swap=args.strict_swap)
         workloads = (args.workload,) if args.workload else WORKLOADS
         cases = plan(args.contexts, args.repetitions, args.output_budget, args.warm, not args.no_boundaries,
                      workloads=workloads)
         args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
         if any(args.out.iterdir()):
             raise ValueError("--out must be empty")
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, TypeError) as exc:
         parser.error(str(exc))
     return args, cases
 
@@ -982,6 +1009,7 @@ def main(argv=None):
                 "policy": {"seed": args.seed, "prompt_generator_version": 1, "sampling": SAMPLING,
                            "model": DRAFT, "cold_prefix_slots": 0, "warm_prefix_slots": 1,
                            "capture_server_logs": args.capture_server_logs,
+                           "memory_pressure": asdict(args.memory_policy),
                            "warm_prefix_cache_gib": WARM_CACHE_GIB, "server_power_mode": "no_override_on_linux",
                            "working_set_gib": args.working_set_gib, "reserve_gib": args.reserve_gib,
                            "stage_timeout_s": args.timeout_s, "run_timeout_s": args.run_timeout_s,
@@ -1010,7 +1038,8 @@ def main(argv=None):
         writer.writerows(summarize(samples))
     if manifest["status"] == "planned":
         return 0
-    if manifest["status"] != "ready" or any(r["status"] not in {"ok", "boundary_observed"} for r in samples):
+    if manifest["status"] != "ready" or any(r["status"] not in {"ok", "boundary_observed"} or
+                                            r.get("memory_contamination") for r in samples):
         print("Baseline incomplete; see the manifest and sample statuses.", file=sys.stderr)
         return 2
     return 0

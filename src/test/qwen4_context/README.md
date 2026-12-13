@@ -102,11 +102,65 @@ keep those logs private because they can contain local paths and prompt data.
 The run budget includes binary diagnostics and the sweep, after artifact
 hashing. The stage budget bounds load, counting, prefill and decode. The harness
 binds its own server to loopback with an OS-assigned port, does not attach to
-stock services, and stops only its child. It stops the sweep on pressure, swap
-I/O, timeouts, device errors, fallback or inconsistent token counts. A missing
+stock services, and stops only its child. It stops the sweep on unsafe memory
+pressure, timeouts, device errors, fallback or inconsistent token counts. A missing
 warm cache hit or cycle proof marks that cell incomplete. No global cache
 drop, swap, driver or power-mode changes are performed by the harness. Run on a
 trusted host; loopback is not a security boundary against other local users.
+
+### Memory admission and supervision
+
+Effective headroom is the lower of host `MemAvailable` and remaining memory up
+to any finite cgroup `memory.max` or `memory.high` in the visible ancestry.
+Admission requires the full working-set budget plus reserve, including after
+artifact verification and before each cold launch. During a run the reserve is
+a hard minimum; a drop from the launch baseline exceeding the working set, or
+PSS above that budget, stops the child. New system OOM kills and cgroup
+`high`, `max`, `oom`, `oom_kill` or `oom_group_kill` events stop it immediately.
+Allocation and device errors are separate hard failures. PSS does not bound
+pinned device buffer bytes, and available memory is not a device allocation
+guarantee.
+
+Samples are taken every 0.5 s, with rates computed from monotonic elapsed
+time and Linux's actual base page size. Evaluate non-overlapping windows of
+at least 3 s, and stop on **two consecutive windows** over any limits below.
+Admission needs at least two completed windows and a final non-elevated
+window. These durations reject sustained activity rather than reacting to one
+short burst, while leaving headroom, OOM, allocation and device guards immediate.
+
+| Window signal | Pre-launch limit | Runtime limit | Rationale |
+|---|---:|---:|---|
+| Host swap-in | 1 MiB/s | 4 MiB/s | Reading old swapped pages is not evidence of fresh reclamation. These limits tolerate isolated faults without treating sustained paging as a clean benchmark. |
+| Host swap-out | 64 KiB/s | 256 KiB/s | New paging out is a stronger signal of reclamation, so its allowed rate is lower. |
+| Memory PSI `some` | 5% | 10% | Significant time with one or more tasks stalled says more about contention than swap occupancy. |
+| Memory PSI `full` | 1% | 2% | All non-idle tasks stalling is more disruptive. Use the higher observed host or benchmark-cgroup stall fraction for each PSI signal. |
+| Effective headroom decline | 256 MiB/s | 1 GiB/s | Sustained loss before launch threatens the budget. During load, growth is expected; act on trend only when it projects crossing the reserve within another window. |
+
+Thresholds are conservative benchmark operating defaults, not universal OOM
+predictors. For example, 22 swap-in pages in 14 s with 4 KiB pages is only
+6.29 KiB/s; without other pressure it is diagnostic. Swap occupancy is not
+swap traffic, and a major fault may be a file-backed weight read. The harness
+requires observable available memory, swap counters, page size and scoped
+cgroup memory limits/events. Unsupported PSI, system OOM counter and process
+statistics are recorded as unavailable, not zero.
+
+Use `--memory-policy` with a JSON object to override defaults. Fields are
+`window_s` (1–30 s), `sustained_windows` (2–5), `strict_swap`, and nested
+`admission` or `runtime` objects with `swap_in_bytes_per_s`,
+`swap_out_bytes_per_s`, `some_psi_percent`, `full_psi_percent`, and
+`headroom_drop_bytes_per_s`. Omitted fields retain defaults. For example:
+
+```json
+{"admission":{"swap_in_bytes_per_s":524288},"window_s":4}
+```
+
+Use `--strict-swap` to retain the old zero-I/O rule. The manifest records the
+effective policy. Samples retain raw page counters, interval bytes and rates,
+PSI totals and interval stall fractions, faults, cgroup events, and RSS/PSS
+where observable. A successful arm with swap-out or a window crossing the
+stricter admission limits is marked potentially contaminated: the raw result
+is retained, the pair is excluded from summary timings, and the runner
+returns incomplete for performance purposes.
 
 ## Interpret results
 
@@ -131,7 +185,7 @@ trusted host; loopback is not a security boundary against other local users.
   available for comparison without retaining generated text.
 - The manifest records configuration and preflight; sample rows record actual
   status, counts, timing, bounded-mode evidence and sampled memory. Timing is
-  in seconds, memory in bytes and swap I/O in pages. Client first visible token
+  in seconds, memory in bytes and swap I/O in pages, bytes and bytes/s. Client first visible token
   and completion are wall times; the stock server's engine phase metrics are
   separate. Null or absent measurements are unavailable. In particular, RSS
   and PSS are not device BO usage. The summary only aggregates valid matched
