@@ -1,9 +1,59 @@
 ---
 layout: docs
-title: Decision d1 (d1-omni)
+title: Decision d1
 parent: Benchmarks
 nav_order: 20
 ---
+
+## ⚡ d1:2b on the NPU
+
+Accuracy and latency of `d1:2b` (LiquidAI/d1-2B revision `8d1a2371`, package D1-2B-NPU2) served by FastFlowLM 1.0.17.
+
+> **Note:**
+> - AMD Ryzen AI MAX+ PRO 395 (Strix Halo, XDNA 2 NPU), 128 GB, Ubuntu 24.04, XRT, FLM's default NPU power mode (Performance).
+> - Latency is per request over HTTP on an otherwise idle machine, median of 7 (32,739 tokens: median of 3).
+
+### Accuracy against the upstream BF16 model
+
+Same top answer as the upstream BF16 model run with its own code, on 135 requests covering every question type, with
+and without pictures:
+
+| Requests | Answers | Same answer | Ties excluded |
+|---|---:|---:|---:|
+| Text only (111 requests) | 264 | 96.2% | 97.2% |
+| With pictures (24 requests) | 106 | 96.2% | 97.1% |
+
+Counted as for `d1-omni:2b` below. All read-outs (`text`, `number`, `date`) and single boxes agree; of the 14 misses,
+four are near-tie yes / no or choice answers, one is a score, six are estimates (44 of 50 agree) and three are box
+lists (9 of 12 agree). The estimates move by a bin or two when the weights are rounded to bfp16: the BF16 model run on
+the CPU agrees on all 50, the same model with its weights rounded to bfp16 misses 5 (4 of them the same as on the NPU). The answer probabilities
+differ from the reference by about 0.01 on average.
+
+The package stores the weights pre-packed in bfp16; loading the BF16 weights instead and packing them at load time
+gives bit-identical answers. As for `d1-omni:2b`, answers repeated 10 times (up to 22,359 tokens, with pictures), in
+any order, under 8 clients that hang up at random and next to a chat model are bit-identical, and the XRT and HRX
+builds give bit-identical answers.
+
+### Latency
+
+| Request | Input tokens | Median latency |
+|---|---:|---:|
+| 1 question | 59 | 81 ms |
+| 1 question | 121 | 82 ms |
+| 4 questions (the refund example) | 190 | 85 ms |
+| 5 questions | 1,199 | 225 ms |
+| 5 questions | 2,107 | 374 ms |
+| 16 questions | 2,692 | 457 ms |
+| 5 questions | 5,844 | 0.99 s |
+| 5 questions | 11,315 | 2.18 s |
+| 1 question | 32,739 | 8.98 s |
+| a 639 × 480 picture, 3 questions (choice, estimate, box) | 462 | 194 ms |
+| an 800 × 600 picture, 5 questions | 884 | 307 ms |
+| a 640 × 480 picture, 20 questions | 1,625 | 417 ms |
+
+The backbone and the vision tower are the same shape as `d1-omni:2b`'s and run the same NPU kernels, so latency
+matches `d1-omni:2b` at the same number of input tokens. The server is ready about 2 s after start. Resident memory:
+3.1 GB after loading, about 4.0 GB in use and up to 4.6 GB with 32,768-token requests in the mix.
 
 ## ⚡ d1-omni:2b on the NPU
 

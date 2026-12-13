@@ -6970,6 +6970,74 @@
             "path": "vision_weight.q4nx"
         }
     ],
+    "d1:2b": [
+        {
+            "type": "file",
+            "oid": "2f8209e2d018aa686b3b421db0e8e3ca2c68335e",
+            "size": 4924,
+            "path": "calibration.json"
+        },
+        {
+            "type": "file",
+            "oid": "621a9586b77a73ae2fbb0dec1f528263c14f8901",
+            "size": 12748,
+            "path": "chat_template.jinja"
+        },
+        {
+            "type": "file",
+            "oid": "a730b49f8453f595170f70eb69f0a1d0f737e59f",
+            "size": 2632,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "2b2558e2bab9ce6328516e3b3961f985672fa069",
+            "size": 2197862720,
+            "lfs": {
+                "oid": "92cb346a13f9441e77e802e0b389dba43ec29fed4b072431b082fb8536f5421b",
+                "size": 2197862720,
+                "pointerSize": 135
+            },
+            "xetHash": "a1aa774c91d55dfe736f62f869c4d6656861d703412d72eebced36ab1e03cff8",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "95b03f77cb9ad9011e33cb17bed765cb393d219c",
+            "size": 1254,
+            "path": "processor_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "2ad6ecfda312be128ac878a61f3ee84dfe1134f8",
+            "size": 17908258,
+            "lfs": {
+                "oid": "a39eed58008cbcbc09e5b629b81338a654269c64cd13348aaa6090f4db75c7e7",
+                "size": 17908258,
+                "pointerSize": 133
+            },
+            "xetHash": "0c6ae2ae860eab63090922b6595184b27e5518f7caaa263b8c10fd8c3bb367e3",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "42a71ec485fb54bdaa97a7088ed4c548029fbd5a",
+            "size": 623,
+            "path": "tokenizer_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "0ac2e8f7b2bb69a1edd3f3fbd84ad213fb81a41b",
+            "size": 216121696,
+            "lfs": {
+                "oid": "1189dfec8bbdece0c9c6c0a93d6117441bf7bbe4a8d413eddfcb39a99e9da9df",
+                "size": 216121696,
+                "pointerSize": 134
+            },
+            "xetHash": "5b61601f2aaeb291590869a803dc063bf7e6b2e443d11807b61cd4b04520ef86",
+            "path": "vision_weight.q4nx"
+        }
+    ],
     "lfm3:1.7b": [
         {
             "type": "file",

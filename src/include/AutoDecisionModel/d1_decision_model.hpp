@@ -62,8 +62,9 @@ public:
 
     /// A package directory: config.json (d1_* keys), tokenizer.json, tokenizer_config.json, calibration.json,
     /// model.q4nx and the xclbins of its folder; with vision_weight.q4nx and processor_config.json, pictures too;
-    /// with audio_weight.q4nx and processor_config.json, audio clips and spoken questions too.
-    void load_model(const std::string& model_path, bool enable_preemption);
+    /// with audio_weight.q4nx and processor_config.json, audio clips and spoken questions too. xclbin_folder: the
+    /// catalog's folder of kernels when the tag runs another package's (d1:2b runs D1-Omni-2B-NPU2's).
+    void load_model(const std::string& model_path, bool enable_preemption, const std::string& xclbin_folder = {});
     /// One `POST /v1/systemone` body -> 200 {"answers", "usage"}, or 422 {"detail": message} for what the package
     /// refuses with its own message.
     DecisionReply system_one(const std::string& raw_body);

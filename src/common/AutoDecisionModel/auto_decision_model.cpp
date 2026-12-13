@@ -22,7 +22,7 @@
 #endif
 
 std::unordered_set<std::string> decisionModelTags = {"d3:edge", "d3:lite", "d3:nano", "d3:mini", "d3:flash", "d3:turbo", "d3:ultra",
-                                                      "d1-omni:2b"};
+                                                      "d1-omni:2b", "d1:2b"};
 
 /// d1 checkpoints (D1DecisionModel): the d1 request schema, not d3's.
 static bool is_d1_tag(const std::string& tag) { return tag.rfind("d1-", 0) == 0 || tag.rfind("d1:", 0) == 0; }
@@ -83,10 +83,9 @@ std::vector<int> AutoDecisionModel::encode(const std::string& text) {
 
 void AutoDecisionModel::load_model(const std::string& model_path, const nlohmann::json& model_info,
                                    bool enable_preemption) {
-    (void)model_info;
     if (is_d1_tag(tag_)) {
         d1_ = std::make_shared<D1DecisionModel>(npu_device_inst_, tag_);
-        d1_->load_model(model_path, enable_preemption);
+        d1_->load_model(model_path, enable_preemption, model_info.value("xclbin_folder", std::string()));
         name_ = std::filesystem::path(model_path).filename().string();
         return;
     }
