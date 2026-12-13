@@ -4,7 +4,7 @@
 /// \file d1_npu.cpp
 /// \brief d1_npu: the d1 prompt pass. Rows: every sequence starts at a 256-aligned row and takes ceil256(n) rows (the attention round);
 ///        the total is padded to 512 (the matmul's round). The linears run on the NPU in chunks of at most
-///        CHUNK rows (mm.xclbin, bf16 weights packed to bfp16 tiles at load); attention runs per sequence
+///        CHUNK rows (mm.xclbin, bfp16 weight tiles: pre-packed in the package, or packed from bf16 at load); attention runs per sequence
 ///        (attn.xclbin: the set mask on full layers, the 256 window on sliding layers); the host keeps the fp32
 ///        residual and does the norms, the conv, q/k norm + RoPE, the attention gate and the bfp16 packing.
 ///        With d1.switches in the xclbin folder the attention runs in mm.xclbin's context instead, switched to and
@@ -113,6 +113,25 @@ void load_bf16(SafeTensors& st, buffer<bf16>& b, const std::string& name, size_t
     st.load_weights(b, name);
     if (b.size() != n)
         throw std::runtime_error("d1_npu: tensor " + name + " has " + std::to_string(b.size()) + " elements, expected " + std::to_string(n));
+}
+
+/// a matmul weight into a new BO of w16_bytes(Din, Dout): the package's pre-packed bfp16 tiles <key> (U8, from a
+/// converter run with --weights bfp16) as they are, else fill(dst) packs the BF16 weights here
+template <typename F>
+void load_w16(SafeTensors& st, npu_app& bo_maker, buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout,
+              const std::string& key, F&& fill) {
+    const size_t n = d1_acc16::w16_bytes(Din, Dout);
+    dst = bo_maker.create_bo_buffer<uint8_t>(n);
+    if (st.has_tensor(key)) {
+        const tensor_metadata m = st.get_tensor_metadata(key);
+        if (m.dtype != "U8" || m.byte_size != n)
+            throw std::runtime_error("d1_npu: tensor " + key + " is " + m.dtype + " of " + std::to_string(m.byte_size) +
+                                     " bytes, expected U8 of " + std::to_string(n));
+        st.load_weights(dst, key);
+    } else {
+        fill(dst);
+    }
+    dst.sync_to_device();
 }
 
 std::vector<float> to_f32(const buffer<bf16>& b) {
@@ -245,10 +264,15 @@ struct d1_npu::Impl {
             return b;
         };
         final_norm = f32("model.embedding_norm.weight", D);
-        auto pack = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, auto&& w) {
-            dst = bo_maker.create_bo_buffer<uint8_t>(d1_acc16::w16_bytes(Din, Dout));
-            d1_acc16::pack_w16(dst.data(), w, Din, Dout);
-            dst.sync_to_device();
+        // key: the pre-packed tiles; fill: packs the BF16 weights when the package has none
+        auto pack = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, const std::string& key, auto&& fill) {
+            load_w16(q4nx, bo_maker, dst, Din, Dout, key, fill);
+        };
+        auto pack_one = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, const std::string& w_name) {
+            pack(dst, Din, Dout, w_name.substr(0, w_name.size() - 6) + "w16", [&](buffer<uint8_t>& b) {
+                buffer<bf16> w = bf(w_name, (size_t)Din * Dout);
+                d1_acc16::pack_w16(b.data(), [&](uint32_t r, uint32_t k) { return u16p(w.data()) + (size_t)r * Din + k; }, Din, Dout);
+            });
         };
         for (uint32_t l = 0; l < layers.size(); l++) {
             layer& L = layers[l];
@@ -258,38 +282,38 @@ struct d1_npu::Impl {
             L.ffn_norm = f32(p + "ffn_norm.weight", D);
             L.post_ffn_norm = f32(p + "post_ffn_norm.weight", D);
             if (L.kind == lfm3_block_kind::conv) {
-                buffer<bf16> win = bf(p + "conv.in_proj.weight", (size_t)3 * D * D);
-                pack(L.w_in, D, 3 * D, [&](uint32_t r, uint32_t k) { return u16p(win.data()) + (size_t)r * D + k; });
-                buffer<bf16> wo = bf(p + "conv.out_proj.weight", (size_t)D * D);
-                pack(L.w_o, D, D, [&](uint32_t r, uint32_t k) { return u16p(wo.data()) + (size_t)r * D + k; });
+                pack_one(L.w_in, D, 3 * D, p + "conv.in_proj.weight");
+                pack_one(L.w_o, D, D, p + "conv.out_proj.weight");
                 const std::vector<float> c = f32(p + "conv.conv.weight", (size_t)D * 7);
                 L.taps.resize((size_t)7 * D);
                 for (uint32_t d = 0; d < D; d++)
                     for (int k = 0; k < 7; k++) L.taps[(size_t)k * D + d] = c[(size_t)d * 7 + k];
             } else {
                 const size_t DQ = (size_t)NH * DH, DK = (size_t)NKV * DH;
-                buffer<bf16> wq = bf(p + "self_attn.q_proj.weight", DQ * D);
-                buffer<bf16> wk = bf(p + "self_attn.k_proj.weight", DK * D);
-                buffer<bf16> wv = bf(p + "self_attn.v_proj.weight", DK * D);
-                pack(L.w_in, D, (uint32_t)(DQ + 2 * DK), [&](uint32_t r, uint32_t k) {
-                    const uint16_t* m = r < DQ ? u16p(wq.data()) : r < DQ + DK ? u16p(wk.data()) : u16p(wv.data());
-                    const size_t rr = r < DQ ? r : r < DQ + DK ? r - DQ : r - DQ - DK;
-                    return m + rr * D + k;
+                pack(L.w_in, D, (uint32_t)(DQ + 2 * DK), p + "self_attn.qkv_proj.w16", [&](buffer<uint8_t>& b) {
+                    buffer<bf16> wq = bf(p + "self_attn.q_proj.weight", DQ * D);
+                    buffer<bf16> wk = bf(p + "self_attn.k_proj.weight", DK * D);
+                    buffer<bf16> wv = bf(p + "self_attn.v_proj.weight", DK * D);
+                    d1_acc16::pack_w16(b.data(), [&](uint32_t r, uint32_t k) {
+                        const uint16_t* m = r < DQ ? u16p(wq.data()) : r < DQ + DK ? u16p(wk.data()) : u16p(wv.data());
+                        const size_t rr = r < DQ ? r : r < DQ + DK ? r - DQ : r - DQ - DK;
+                        return m + rr * D + k;
+                    }, D, (uint32_t)(DQ + 2 * DK));
                 });
-                buffer<bf16> wo = bf(p + "self_attn.o_proj.weight", (size_t)D * DQ);
-                pack(L.w_o, (uint32_t)DQ, D, [&](uint32_t r, uint32_t k) { return u16p(wo.data()) + (size_t)r * DQ + k; });
+                pack_one(L.w_o, (uint32_t)DQ, D, p + "self_attn.o_proj.weight");
                 L.q_norm = f32(p + "self_attn.q_norm.weight", DH);
                 L.k_norm = f32(p + "self_attn.k_norm.weight", DH);
                 L.gate = f32(p + "self_attn.gate_proj.weight", (size_t)NH * D);
             }
-            buffer<bf16> w1 = bf(p + "feed_forward.w1.weight", (size_t)I * D);
-            buffer<bf16> w3 = bf(p + "feed_forward.w3.weight", (size_t)I * D);
-            pack(L.w_glu, D, 2 * I, [&](uint32_t r, uint32_t k) {
-                const auto [is_gate, ch] = d1_acc16::glu_row(r);
-                return u16p(is_gate ? w1.data() : w3.data()) + (size_t)ch * D + k;
+            pack(L.w_glu, D, 2 * I, p + "feed_forward.w13.w16", [&](buffer<uint8_t>& b) {
+                buffer<bf16> w1 = bf(p + "feed_forward.w1.weight", (size_t)I * D);
+                buffer<bf16> w3 = bf(p + "feed_forward.w3.weight", (size_t)I * D);
+                d1_acc16::pack_w16(b.data(), [&](uint32_t r, uint32_t k) {
+                    const auto [is_gate, ch] = d1_acc16::glu_row(r);
+                    return u16p(is_gate ? w1.data() : w3.data()) + (size_t)ch * D + k;
+                }, D, 2 * I);
             });
-            buffer<bf16> w2 = bf(p + "feed_forward.w2.weight", (size_t)D * I);
-            pack(L.w_down, I, D, [&](uint32_t r, uint32_t k) { return u16p(w2.data()) + (size_t)r * I + k; });
+            pack_one(L.w_down, I, D, p + "feed_forward.w2.weight");
         }
     }
 
@@ -759,14 +783,14 @@ struct d1_npu::Impl {
             load_bf16(st, b, name, n);
             return b;
         };
-        auto pack = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, auto&& w) {
-            dst = bo_maker.create_bo_buffer<uint8_t>(d1_acc16::w16_bytes(Din, Dout));
-            d1_acc16::pack_w16(dst.data(), w, Din, Dout);
-            dst.sync_to_device();
+        auto pack = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, const std::string& key, auto&& fill) {
+            load_w16(st, bo_maker, dst, Din, Dout, key, fill);
         };
-        auto pack_one = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, const std::string& name) {
-            buffer<bf16> w = bf(name, (size_t)Din * Dout);
-            pack(dst, Din, Dout, [&](uint32_t r, uint32_t k) { return u16p(w.data()) + (size_t)r * Din + k; });
+        auto pack_one = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, const std::string& w_name) {
+            pack(dst, Din, Dout, w_name.substr(0, w_name.size() - 6) + "w16", [&](buffer<uint8_t>& b) {
+                buffer<bf16> w = bf(w_name, (size_t)Din * Dout);
+                d1_acc16::pack_w16(b.data(), [&](uint32_t r, uint32_t k) { return u16p(w.data()) + (size_t)r * Din + k; }, Din, Dout);
+            });
         };
         const std::string t = "model.vision_tower.";
         pack_one(vw_patch, VPATCH, VD, t + "patchifier.weight");
@@ -777,16 +801,18 @@ struct d1_npu::Impl {
             vis_layer v;
             v.op_norm = f32(p + "operator_norm.weight", VD);
             v.ffn_norm = f32(p + "ffn_norm.weight", VD);
-            v.attn = st.has_tensor(p + "self_attn.q_proj.weight");
+            v.attn = st.has_tensor(p + "self_attn.q_proj.weight") || st.has_tensor(p + "self_attn.qkv_proj.w16");
             if (v.attn) {
                 const size_t DQ = (size_t)VNH * VHD, DK = (size_t)VNKV * VHD;
-                buffer<bf16> wq = bf(p + "self_attn.q_proj.weight", DQ * VD);
-                buffer<bf16> wk = bf(p + "self_attn.k_proj.weight", DK * VD);
-                buffer<bf16> wv = bf(p + "self_attn.v_proj.weight", DK * VD);
-                pack(v.w_in, VD, (uint32_t)(DQ + 2 * DK), [&](uint32_t r, uint32_t k) {
-                    const uint16_t* m = r < DQ ? u16p(wq.data()) : r < DQ + DK ? u16p(wk.data()) : u16p(wv.data());
-                    const size_t rr = r < DQ ? r : r < DQ + DK ? r - DQ : r - DQ - DK;
-                    return m + rr * VD + k;
+                pack(v.w_in, VD, (uint32_t)(DQ + 2 * DK), p + "self_attn.qkv_proj.w16", [&](buffer<uint8_t>& b) {
+                    buffer<bf16> wq = bf(p + "self_attn.q_proj.weight", DQ * VD);
+                    buffer<bf16> wk = bf(p + "self_attn.k_proj.weight", DK * VD);
+                    buffer<bf16> wv = bf(p + "self_attn.v_proj.weight", DK * VD);
+                    d1_acc16::pack_w16(b.data(), [&](uint32_t r, uint32_t k) {
+                        const uint16_t* m = r < DQ ? u16p(wq.data()) : r < DQ + DK ? u16p(wk.data()) : u16p(wv.data());
+                        const size_t rr = r < DQ ? r : r < DQ + DK ? r - DQ : r - DQ - DK;
+                        return m + rr * VD + k;
+                    }, VD, (uint32_t)(DQ + 2 * DK));
                 });
                 pack_one(v.w_o, (uint32_t)DQ, VD, p + "self_attn.out_proj.weight");
                 v.q_norm = f32(p + "self_attn.q_layernorm.weight", VHD);
@@ -800,11 +826,13 @@ struct d1_npu::Impl {
                 for (uint32_t d = 0; d < VD; d++)
                     for (int k = 0; k < 9; k++) v.taps[(size_t)k * VD + d] = c[(size_t)d * 9 + k];
             }
-            buffer<bf16> w1 = bf(p + "feed_forward.w1.weight", (size_t)VI * VD);
-            buffer<bf16> w3 = bf(p + "feed_forward.w3.weight", (size_t)VI * VD);
-            pack(v.w_glu, VD, 2 * VI, [&](uint32_t r, uint32_t k) {
-                const auto [is_gate, ch] = d1_acc16::glu_row(r);
-                return u16p(is_gate ? w1.data() : w3.data()) + (size_t)ch * VD + k;
+            pack(v.w_glu, VD, 2 * VI, p + "feed_forward.w13.w16", [&](buffer<uint8_t>& b) {
+                buffer<bf16> w1 = bf(p + "feed_forward.w1.weight", (size_t)VI * VD);
+                buffer<bf16> w3 = bf(p + "feed_forward.w3.weight", (size_t)VI * VD);
+                d1_acc16::pack_w16(b.data(), [&](uint32_t r, uint32_t k) {
+                    const auto [is_gate, ch] = d1_acc16::glu_row(r);
+                    return u16p(is_gate ? w1.data() : w3.data()) + (size_t)ch * VD + k;
+                }, VD, 2 * VI);
             });
             pack_one(v.w_down, VI, VD, p + "feed_forward.w2.weight");
             L.push_back(std::move(v));
