@@ -197,14 +197,14 @@ d1o_npu::Impl::Impl(const std::string& model_dir, const std::string& xclbin_dir,
     weights_path = dir / "model.safetensors";
     st_file st(weights_path);
     load(st, tc);
-    if (cfg.contains("vision_config") && st.has("vision.projector.linear_2.weight")) {
+    if (cfg.contains("vision_config") && st.has("vision.projector.linear_2.bias")) {   // the bias: a --bfp16 package renames the weight
         const auto& vc = cfg["vision_config"];
         if (vc.at("hidden_size") != 768 || vc.at("num_attention_heads") != 12 || vc.at("intermediate_size") != 3072 ||
             vc.at("patch_size") != 16 || vc.at("num_patches") != 256 || vc.at("hidden_act") != "gelu_pytorch_tanh")
             throw std::runtime_error("d1o: vision_config is not d1-omni-600M's");
         vision_layers = vc.at("num_hidden_layers").get<int>();
     }
-    if (cfg.contains("audio_config") && st.has("audio.residual.up.weight")) {
+    if (cfg.contains("audio_config") && st.has("audio.residual.up.bias")) {   // (same)
         const auto& ac = cfg["audio_config"];
         if (ac.at("feat_in") != 128 || ac.at("d_model") != 512 || ac.at("subsampling_conv_channels") != 256 ||
             ac.at("ff_expansion_factor") != 4 || ac.at("n_heads") != 8 || ac.at("conv_kernel_size") != 9 || ac.at("residual_width") != 512)
@@ -240,7 +240,23 @@ void d1o_npu::Impl::load(st_file& st, const nlohmann::json& tc) {
             if (st.has(n)) perm[k] = st.read<int32_t>(n, "I32", {k == 3 ? HIDDEN : D});
         }
         auto pp = [&](int k) { return perm[k].empty() ? nullptr : perm[k].data(); };
-        if (L.attn) {
+        // package_d1_omni.py --bfp16 stores these weights encoded (<name>.bfp16), their rows already in the orders below
+        const bool enc = st.has(p + "feed_forward.w1.weight.bfp16");
+        auto bfp = [&](const std::string& name, int N, int K) { return st.read<uint8_t>(name + ".bfp16", "U8", {N, K / 8 * 9}); };
+        if (enc) {
+            if (L.attn) {
+                auto q = bfp(p + "self_attn.q_proj.weight", D, D);
+                const auto k = bfp(p + "self_attn.k_proj.weight", KV_HEADS * HD, D);
+                const auto v = bfp(p + "self_attn.v_proj.weight", KV_HEADS * HD, D);
+                q.insert(q.end(), k.begin(), k.end());
+                q.insert(q.end(), v.begin(), v.end());
+                L.op = gemm->add_weight_bfp16(q.data(), 2 * D, D, nullptr, pp(0), is_exact("op"));
+                L.out = gemm->add_weight_bfp16(bfp(p + "self_attn.out_proj.weight", D, D).data(), D, D, nullptr, pp(1), is_exact("out"));
+            } else {
+                L.op = gemm->add_weight_bfp16(bfp(p + "conv.in_proj.weight", QKV, D).data(), QKV, D, nullptr, pp(0), is_exact("op"));
+                L.out = gemm->add_weight_bfp16(bfp(p + "conv.out_proj.weight", D, D).data(), D, D, nullptr, pp(1), is_exact("out"));
+            }
+        } else if (L.attn) {
             auto q = st.read<uint16_t>(p + "self_attn.q_proj.weight", "BF16", {D, D});
             auto k = st.read<uint16_t>(p + "self_attn.k_proj.weight", "BF16", {KV_HEADS * HD, D});
             auto v = st.read<uint16_t>(p + "self_attn.v_proj.weight", "BF16", {KV_HEADS * HD, D});
@@ -249,17 +265,28 @@ void d1o_npu::Impl::load(st_file& st, const nlohmann::json& tc) {
             L.op = gemm->add_weight(q.data(), 2 * D, D, nullptr, pp(0), is_exact("op"));
             L.out = gemm->add_weight(st.read<uint16_t>(p + "self_attn.out_proj.weight", "BF16", {D, D}).data(), D, D, nullptr, pp(1),
                                      is_exact("out"));
-            L.q_norm = st.read<float>(p + "self_attn.q_layernorm.weight", "F32", {HD});
-            L.k_norm = st.read<float>(p + "self_attn.k_layernorm.weight", "F32", {HD});
         } else {
             L.op = gemm->add_weight(st.read<uint16_t>(p + "conv.in_proj.weight", "BF16", {QKV, D}).data(), QKV, D, nullptr, pp(0),
                                     is_exact("op"));
             L.out = gemm->add_weight(st.read<uint16_t>(p + "conv.out_proj.weight", "BF16", {D, D}).data(), D, D, nullptr, pp(1),
                                      is_exact("out"));
+        }
+        if (L.attn) {
+            L.q_norm = st.read<float>(p + "self_attn.q_layernorm.weight", "F32", {HD});
+            L.k_norm = st.read<float>(p + "self_attn.k_layernorm.weight", "F32", {HD});
+        } else {
             const auto w = st.read<float>(p + "conv.conv.weight", "F32", {D, 1, 3});
             L.taps.resize(3 * D);
             for (int c = 0; c < D; ++c)
                 for (int t = 0; t < 3; ++t) L.taps[t * D + c] = w[c * 3 + t];
+        }
+        L.w2_exact = is_exact("w2");
+        if (enc) {   // w1 / w3 rows and w2 columns already in the hidden order below
+            const auto w1 = bfp(p + "feed_forward.w1.weight", HIDDEN, D), w3 = bfp(p + "feed_forward.w3.weight", HIDDEN, D);
+            L.ffn[0] = gemm->add_swiglu_bfp16(w1.data(), w3.data(), 0, FFN_SPLIT, D, pp(2), is_exact("ffn"));
+            L.ffn[1] = gemm->add_swiglu_bfp16(w1.data(), w3.data(), FFN_SPLIT, HIDDEN, D, pp(2), is_exact("ffn"));
+            L.w2 = gemm->add_weight_bfp16(bfp(p + "feed_forward.w2.weight", D, HIDDEN).data(), D, HIDDEN, nullptr, nullptr, L.w2_exact);
+            continue;
         }
         auto w1 = st.read<uint16_t>(p + "feed_forward.w1.weight", "BF16", {HIDDEN, D});
         auto w3 = st.read<uint16_t>(p + "feed_forward.w3.weight", "BF16", {HIDDEN, D});
@@ -277,8 +304,7 @@ void d1o_npu::Impl::load(st_file& st, const nlohmann::json& tc) {
         }
         L.ffn[0] = gemm->add_swiglu(w1.data(), w3.data(), 0, FFN_SPLIT, D, pp(2), is_exact("ffn"));
         L.ffn[1] = gemm->add_swiglu(w1.data(), w3.data(), FFN_SPLIT, HIDDEN, D, pp(2), is_exact("ffn"));
-        L.w2 = gemm->add_weight(w2.data(), D, HIDDEN, nullptr, nullptr, is_exact("w2"));
-        L.w2_exact = is_exact("w2");
+        L.w2 = gemm->add_weight(w2.data(), D, HIDDEN, nullptr, nullptr, L.w2_exact);
     }
 
     type_emb = st.read<float>("head.type_emb.weight", "F32", {TYPES, D});
@@ -289,14 +315,16 @@ void d1o_npu::Impl::load(st_file& st, const nlohmann::json& tc) {
         H.n1b = st.read<float>(p + "norm1.bias", "F32", {D});
         H.n2w = st.read<float>(p + "norm2.weight", "F32", {D});
         H.n2b = st.read<float>(p + "norm2.bias", "F32", {D});
-        H.in = gemm->add_weight(st.read<uint16_t>(p + "self_attn.in_proj_weight", "BF16", {QKV, D}).data(), QKV, D,
-                                st.read<float>(p + "self_attn.in_proj_bias", "F32", {QKV}).data());
-        H.out = gemm->add_weight(st.read<uint16_t>(p + "self_attn.out_proj.weight", "BF16", {D, D}).data(), D, D,
-                                 st.read<float>(p + "self_attn.out_proj.bias", "F32", {D}).data());
-        H.l1 = gemm->add_weight(st.read<uint16_t>(p + "linear1.weight", "BF16", {HEAD_FF, D}).data(), HEAD_FF, D,
-                                st.read<float>(p + "linear1.bias", "F32", {HEAD_FF}).data());
-        H.l2 = gemm->add_weight(st.read<uint16_t>(p + "linear2.weight", "BF16", {D, HEAD_FF}).data(), D, HEAD_FF,
-                                st.read<float>(p + "linear2.bias", "F32", {D}).data());
+        auto weight = [&](const std::string& name, const std::string& bias, int N, int K) {   // bf16, or encoded (--bfp16)
+            const auto b = st.read<float>(p + bias, "F32", {N});
+            if (st.has(p + name + ".bfp16"))
+                return gemm->add_weight_bfp16(st.read<uint8_t>(p + name + ".bfp16", "U8", {N, K / 8 * 9}).data(), N, K, b.data());
+            return gemm->add_weight(st.read<uint16_t>(p + name, "BF16", {N, K}).data(), N, K, b.data());
+        };
+        H.in = weight("self_attn.in_proj_weight", "self_attn.in_proj_bias", QKV, D);
+        H.out = weight("self_attn.out_proj.weight", "self_attn.out_proj.bias", D, D);
+        H.l1 = weight("linear1.weight", "linear1.bias", HEAD_FF, D);
+        H.l2 = weight("linear2.weight", "linear2.bias", D, HEAD_FF);
     }
     sc_nw = st.read<float>("head.scorer.0.weight", "F32", {D});
     sc_nb = st.read<float>("head.scorer.0.bias", "F32", {D});

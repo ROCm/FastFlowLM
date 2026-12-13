@@ -4,7 +4,8 @@
 /// \file d1o_gemm.hpp
 /// \brief The d1-omni-600M matrix products on the NPU (gemm.xclbin, built from FLM_Xclbin/bfp16_gemm).
 ///
-/// Weights come as bf16 ([N][K], the safetensors layout) and are packed to bfp16 once, at load, one BO each (K padded to
+/// Weights come as bf16 ([N][K], the safetensors layout), or already encoded (the add_*_bfp16 functions), and are packed
+/// to bfp16 once, at load, one BO each (K padded to
 /// 128, or 512 when the weights stream; N padded to 1024). A product packs A into the X BO once, then runs every weight
 /// that reads the same A (the FFN's two gate+up weights) as many calls as its rows need: a call takes at most 31 rounds
 /// of 256 rows, 256 / KC rounds when the weights stream. The cores add the bias and return bf16; the host finishes each
@@ -70,6 +71,12 @@ public:
     /// the hidden columns [n0, n1) of a SwiGLU FFN: W1 (gate) and W3 (up), each bf16 [hidden][K]. Each 128-column group
     /// (one core pair's columns) holds 64 gate columns then the same 64 up columns, so the cores can apply SwiGLU.
     int add_swiglu(const uint16_t* W1, const uint16_t* W3, int n0, int n1, int K, const int32_t* perm = nullptr, bool exact_a = false);
+    /// The same three with the weights already in bfp16, as package_d1_omni.py --bfp16 stores them: uint8 rows of K / 8
+    /// blocks of 9 B (an exact weight's 2K / 8: its bfp16, then its rest's), each row already in perm order. They are
+    /// copied as they are; perm still orders A.
+    int add_weight_bfp16(const uint8_t* W, int N, int K, const float* bias = nullptr, const int32_t* perm = nullptr, bool exact_a = false);
+    int add_exact_weight_bfp16(const uint8_t* W, int N, int K, const float* bias = nullptr, bool exact_a = false);
+    int add_swiglu_bfp16(const uint8_t* W1, const uint8_t* W3, int n0, int n1, int K, const int32_t* perm = nullptr, bool exact_a = false);
 
     /// C of every out = A [M][K] times its weight; the weights must share K, perm and exact_a
     void run(const rows_fn& A, int M, std::initializer_list<out_t> outs);
@@ -98,9 +105,14 @@ private:
         std::vector<int32_t> perm;   // empty: in order
         std::vector<float> bias;     // bf16 values, what the cores add (the rest of A gets it too)
     };
-    using shape_t = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, size_t>;   // rounds, kc, nb, act, ldx, y_elems
-    /// act 2 (SwiGLU into the next product's x): ldx its 16-row block pitch in words, y_elems 2 x its first chunk's word offset
-    npu_app& app_for(uint32_t rounds, uint32_t kc, uint32_t nb, uint32_t act = 0, uint32_t ldx = 0, size_t y_elems = 0);
+    /// the add_* functions: W bf16 rows, or (encoded) bfp16 rows
+    int add(const void* W, bool encoded, int N, int K, const float* bias, const int32_t* perm, bool exact_a);
+    int add_exact(const void* W, bool encoded, int N, int K, const float* bias, bool exact_a);
+    int add_glu(const void* W1, const void* W3, bool encoded, int n0, int n1, int K, const int32_t* perm, bool exact_a);
+    using shape_t = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, size_t, size_t>;   // + ldx, y_elems, x_words
+    /// act 2 (SwiGLU into the next product's x): ldx its 16-row block pitch in words, y_elems 2 x its first chunk's word offset;
+    /// x_words: x's first 16-row block
+    npu_app& app_for(uint32_t rounds, uint32_t kc, uint32_t nb, uint32_t act = 0, uint32_t ldx = 0, size_t y_elems = 0, size_t x_words = 0);
     void grow(size_t x_bytes, size_t y_elems, int k);
     void unpack(const weight_t& w, const out_t& o, int m0, int rows, size_t lo_elems);
     static __m512 y_at(const weight_t& w, const uint16_t* yh, const uint16_t* yl, int n);

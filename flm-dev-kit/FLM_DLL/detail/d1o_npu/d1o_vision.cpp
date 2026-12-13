@@ -35,9 +35,19 @@ d1o_vision::d1o_vision(st_file& st, int layers, d1o_gemm& gemm, d1o_attn& attn, 
     std::string exact = "out";
     if (const char* e = std::getenv("D1O_VEXACT")) exact = e;
     auto is_exact = [&](const char* what) { return ("," + exact + ",").find("," + std::string(what) + ",") != std::string::npos; };
+    // the weights as bf16 [N][K], or as package_d1_omni.py --bfp16 stores them: <name>.weight.bfp16, bfp16 [N][K / 8 * 9]
+    const bool enc = st.has("vision.projector.linear_2.weight.bfp16");
+    auto rows = [&](const std::string& name, int N, int K) {   // the weight's bytes
+        if (enc) return st.read<uint8_t>(name + ".weight.bfp16", "U8", {N, K / 8 * 9});
+        const auto w = st.read<uint16_t>(name + ".weight", "BF16", {N, K});
+        return std::vector<uint8_t>((const uint8_t*)w.data(), (const uint8_t*)(w.data() + w.size()));
+    };
+    auto add = [&](const std::vector<uint8_t>& w, int N, int K, const float* b, const char* what) {
+        return enc ? gemm_.add_weight_bfp16(w.data(), N, K, b, nullptr, is_exact(what))
+                   : gemm_.add_weight((const uint16_t*)w.data(), N, K, b, nullptr, is_exact(what));
+    };
     auto weight = [&](const std::string& name, int N, int K, const char* what) {
-        return gemm_.add_weight(st.read<uint16_t>(name + ".weight", "BF16", {N, K}).data(), N, K,
-                                st.read<float>(name + ".bias", "F32", {N}).data(), nullptr, is_exact(what));
+        return add(rows(name, N, K), N, K, st.read<float>(name + ".bias", "F32", {N}).data(), what);
     };
     const std::string t = "vision.tower.vision_model.";
     patch_ = weight(t + "embeddings.patch_embedding", C, PATCH_DIM, "patch");
@@ -50,15 +60,15 @@ d1o_vision::d1o_vision(st_file& st, int layers, d1o_gemm& gemm, d1o_attn& attn, 
         L.n1b = st.read<float>(p + "layer_norm1.bias", "F32", {C});
         L.n2w = st.read<float>(p + "layer_norm2.weight", "F32", {C});
         L.n2b = st.read<float>(p + "layer_norm2.bias", "F32", {C});
-        std::vector<uint16_t> w;
+        std::vector<uint8_t> w;
         std::vector<float> b;
         for (const char* m : {"q_proj", "k_proj", "v_proj"}) {
-            const auto wm = st.read<uint16_t>(p + "self_attn." + m + ".weight", "BF16", {C, C});
+            const auto wm = rows(p + "self_attn." + m, C, C);
             const auto bm = st.read<float>(p + "self_attn." + m + ".bias", "F32", {C});
             w.insert(w.end(), wm.begin(), wm.end());
             b.insert(b.end(), bm.begin(), bm.end());
         }
-        L.qkv = gemm_.add_weight(w.data(), 3 * C, C, b.data(), nullptr, is_exact("qkv"));
+        L.qkv = add(w, 3 * C, C, b.data(), "qkv");
         L.out = weight(p + "self_attn.out_proj", C, C, "out");
         L.fc1 = weight(p + "mlp.fc1", FF, C, "fc1");
         L.fc2 = weight(p + "mlp.fc2", C, FF, "fc2");

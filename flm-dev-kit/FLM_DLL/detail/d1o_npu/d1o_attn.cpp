@@ -29,6 +29,7 @@ void d1o_attn::reserve(int q_rows, int kv_rows) {
     if (q_.size() < (size_t)q_rows * D) {
         q_ = io_app_.create_bo_buffer<bf16>((size_t)q_rows * D);
         o_ = io_app_.create_bo_buffer<bf16>((size_t)q_rows * D);
+        o_.sync_to_device();   // only the NPU writes o: no zero-fill left in the host cache to land over its output later
     }
     if (k_.size() < (size_t)kv_rows * D) {
         k_ = io_app_.create_bo_buffer<bf16>((size_t)kv_rows * D);

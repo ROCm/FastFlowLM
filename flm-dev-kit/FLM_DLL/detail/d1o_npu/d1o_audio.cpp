@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <stdexcept>
 
 #include "d1o_simd.hpp"
@@ -136,14 +137,28 @@ d1o_audio::d1o_audio(st_file& st, int layers, d1o_gemm& gemm, const std::string&
     if (const char* e = std::getenv("D1O_AEXACT")) exact = e;
     if (const char* e = std::getenv("D1O_AEXACT_W")) exact_w = e;
     auto listed = [](const std::string& list, const char* what) { return ("," + list + ",").find("," + std::string(what) + ",") != std::string::npos; };
-    auto add = [&](const std::vector<float>& W, int N, int K, const float* b, const char* what) {
-        const bool xa = listed(exact, what);
+    // names: the weight's tensors (their rows stacked); W: the weight in fp32, as the engine multiplies with it. Called only
+    // when the package has no <name>.bfp16: package_d1_omni.py --bfp16 stores the encoded rows (W's transforms done), the
+    // encoder's exact (bfp16 then rest, 2K / 8 * 9 B a row), the adapter's not.
+    auto add = [&](const std::vector<std::string>& names, int N, int K, const float* b, const char* what,
+                   const std::function<std::vector<float>()>& W) {
+        const bool xa = listed(exact, what), xw = listed(exact_w, what);
         int id;
-        if (listed(exact_w, what)) {
-            id = gemm_.add_exact_weight(W.data(), N, K, b, xa);
+        if (st.has(names[0] + ".bfp16")) {
+            if (xw != (names[0].rfind("audio.encoder.", 0) == 0))
+                throw std::runtime_error("d1o_audio: D1O_AEXACT_W does not match the pre-encoded " + names[0]);
+            std::vector<uint8_t> E;
+            for (const auto& n : names) {
+                const auto e = st.read<uint8_t>(n + ".bfp16", "U8", {N / (int)names.size(), (xw ? 2 * K : K) / 8 * 9});
+                E.insert(E.end(), e.begin(), e.end());
+            }
+            id = xw ? gemm_.add_exact_weight_bfp16(E.data(), N, K, b, xa) : gemm_.add_weight_bfp16(E.data(), N, K, b, nullptr, xa);
+        } else if (xw) {
+            id = gemm_.add_exact_weight(W().data(), N, K, b, xa);
         } else {
-            std::vector<uint16_t> Wb(W.size());
-            for (size_t i = 0; i < W.size(); ++i) Wb[i] = to_bf16(W[i]);
+            const auto Wf = W();
+            std::vector<uint16_t> Wb(Wf.size());
+            for (size_t i = 0; i < Wf.size(); ++i) Wb[i] = to_bf16(Wf[i]);
             id = gemm_.add_weight(Wb.data(), N, K, b, nullptr, xa);
         }
         width_[id] = N;
@@ -151,12 +166,14 @@ d1o_audio::d1o_audio(st_file& st, int layers, d1o_gemm& gemm, const std::string&
         return id;
     };
     auto linear = [&](const std::string& name, int N, int K, const char* what, float scale = 1.f) {
-        auto W = name.rfind("audio.encoder.", 0) == 0 ? st.read<float>(name + ".weight", "F32", {N, K})
-                                                       : f32_of(st.read<uint16_t>(name + ".weight", "BF16", {N, K}));
         auto b = st.read<float>(name + ".bias", "F32", {N});
-        for (auto& w : W) w *= scale;   // a power of 2: exact
-        for (auto& x : b) x *= scale;
-        return add(W, N, K, b.data(), what);
+        for (auto& x : b) x *= scale;   // a power of 2: exact
+        return add({name + ".weight"}, N, K, b.data(), what, [&] {
+            auto W = name.rfind("audio.encoder.", 0) == 0 ? st.read<float>(name + ".weight", "F32", {N, K})
+                                                           : f32_of(st.read<uint16_t>(name + ".weight", "BF16", {N, K}));
+            for (auto& w : W) w *= scale;
+            return W;
+        });
     };
     auto vec = [&](const std::string& name, int n) { return st.read<float>(name, "F32", {n}); };
 
@@ -185,19 +202,21 @@ d1o_audio::d1o_audio(st_file& st, int layers, d1o_gemm& gemm, const std::string&
     conv3x3(2, c2_w_, c2_b_);
     conv3x3(5, c5_w_, c5_b_);
     auto pointwise = [&](int i, const char* what) {
-        const auto W = st.read<float>(pre + "conv." + std::to_string(i) + ".weight", "F32", {CH, CH, 1, 1});
-        return add(W, CH, CH, vec(pre + "conv." + std::to_string(i) + ".bias", CH).data(), what);
+        const std::string w = pre + "conv." + std::to_string(i) + ".weight";
+        return add({w}, CH, CH, vec(pre + "conv." + std::to_string(i) + ".bias", CH).data(), what,
+                   [&] { return st.read<float>(w, "F32", {CH, CH, 1, 1}); });
     };
     c3_ = pointwise(3, "pw3");
     c6_ = pointwise(6, "pw6");
-    {   // upstream flattens (channel, frequency); the rows here are (frequency, channel): permute the weight's columns
+    // upstream flattens (channel, frequency); the rows here are (frequency, channel): permute the weight's columns
+    sub_out_ = add({pre + "out.weight"}, D, CH * F3, vec(pre + "out.bias", D).data(), "sub", [&] {
         const auto W = st.read<float>(pre + "out.weight", "F32", {D, CH * F3});
         std::vector<float> Wp(W.size());
         for (int n = 0; n < D; ++n)
             for (int c = 0; c < CH; ++c)
                 for (int f = 0; f < F3; ++f) Wp[(size_t)n * CH * F3 + f * CH + c] = W[(size_t)n * CH * F3 + c * F3 + f];
-        sub_out_ = add(Wp, D, CH * F3, vec(pre + "out.bias", D).data(), "sub");
-    }
+        return Wp;
+    });
 
     // relative position sinusoids (upstream's pos_emb, in float32), rows R = 0 .. NPOS - 1 for positions MAX_T - 1 - R
     std::vector<float> pe((size_t)NPOS * D);
@@ -229,14 +248,21 @@ d1o_audio::d1o_audio(st_file& st, int layers, d1o_gemm& gemm, const std::string&
         L.ff2_1 = linear(p + "feed_forward2.linear1", FF, D, "ff2_1");
         L.ff2_2 = linear(p + "feed_forward2.linear2", D, FF, "ff2_2", 0.5f);
         {
-            std::vector<float> w, b;
+            std::vector<std::string> names;
+            std::vector<float> b;
             for (const char* m : {"linear_q", "linear_k", "linear_v"}) {
-                const auto wm = st.read<float>(p + "self_attn." + m + ".weight", "F32", {D, D});
+                names.push_back(p + "self_attn." + m + ".weight");
                 const auto bm = vec(p + "self_attn." + m + ".bias", D);
-                w.insert(w.end(), wm.begin(), wm.end());
                 b.insert(b.end(), bm.begin(), bm.end());
             }
-            L.qkv = add(w, 3 * D, D, b.data(), "qkv");
+            L.qkv = add(names, 3 * D, D, b.data(), "qkv", [&] {
+                std::vector<float> w;
+                for (const auto& n : names) {
+                    const auto wm = st.read<float>(n, "F32", {D, D});
+                    w.insert(w.end(), wm.begin(), wm.end());
+                }
+                return w;
+            });
         }
         L.out = linear(p + "self_attn.linear_out", D, D, "out");
         L.u = st.read<float>(p + "self_attn.pos_bias_u", "F32", {HEADS, HD});
@@ -254,10 +280,11 @@ d1o_audio::d1o_audio(st_file& st, int layers, d1o_gemm& gemm, const std::string&
                 }
         }
         {
-            const auto w1 = st.read<float>(p + "conv.pointwise_conv1.weight", "F32", {2 * D, D, 1});
-            L.pw1 = add(w1, 2 * D, D, vec(p + "conv.pointwise_conv1.bias", 2 * D).data(), "pw1");
-            const auto w2 = st.read<float>(p + "conv.pointwise_conv2.weight", "F32", {D, D, 1});
-            L.pw2 = add(w2, D, D, vec(p + "conv.pointwise_conv2.bias", D).data(), "pw2");
+            const std::string w1 = p + "conv.pointwise_conv1.weight", w2 = p + "conv.pointwise_conv2.weight";
+            L.pw1 = add({w1}, 2 * D, D, vec(p + "conv.pointwise_conv1.bias", 2 * D).data(), "pw1",
+                        [&] { return st.read<float>(w1, "F32", {2 * D, D, 1}); });
+            L.pw2 = add({w2}, D, D, vec(p + "conv.pointwise_conv2.bias", D).data(), "pw2",
+                        [&] { return st.read<float>(w2, "F32", {D, D, 1}); });
         }
         {   // the depthwise convolution, then BatchNorm (eval): one per-channel affine, folded into its taps and bias
             const auto W = st.read<float>(p + "conv.depthwise_conv.weight", "F32", {D, 1, KER});

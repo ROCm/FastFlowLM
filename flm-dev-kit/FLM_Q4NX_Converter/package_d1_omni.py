@@ -16,7 +16,12 @@
     engine uses for each trunk matmul (op = conv in_proj / attention q|k|v, out = conv / attention out_proj,
     ffn = w1|w3, w2 = w2). See channel_perms().
 
-    python package_d1_omni.py --hf DIR --out DIR [--flm-version X.Y.Z] [--no-perms]
+    With --bfp16 each of those NPU weights is stored already encoded instead, as <HF name>.bfp16 (uint8 [N, K / 8 * 9],
+    the audio encoder's [N, 2K / 8 * 9]): the rows the engine would pack at load, bit for bit, so it only copies them
+    (faster load, smaller file). The token embedding, head.scorer.1 and the audio position projection (the host
+    multiplies with those) keep their bf16 / FP32 form. See npu_bfp16().
+
+    python package_d1_omni.py --hf DIR --out DIR [--flm-version X.Y.Z] [--no-perms] [--bfp16]
 
 Why bf16 and not q4nx: the model was trained in FP32 and its decisions sit close to 0.5 more often than an LLM's
 next token; Q4 weights flip ~15 % of the answers and Q8_0 more than bf16 does, so the engine packs these bf16
@@ -31,6 +36,7 @@ import json
 import os
 import shutil
 
+import numpy as np
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -115,12 +121,131 @@ def is_matmul_weight(name: str, shape) -> bool:
     return len(shape) == 2 and min(shape) >= 64 or len(shape) == 3 and shape[-1] == 1 and shape[1] > 1
 
 
+def bf16_bits(t: torch.Tensor) -> np.ndarray:
+    """The bf16 bits of t (round to nearest even), uint16."""
+    return t.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+
+
+def encode_bfp16(v: np.ndarray) -> np.ndarray:
+    """bf16 bits [N, K] -> bfp16 [N, K / 8 * 9]: each 8 consecutive values as their largest exponent byte, then 8 int8
+    mantissas scaled to it (round to nearest even, 127 at most). Bit for bit the engine's seqg::encode_block."""
+    N, K = v.shape
+    b = v.reshape(N, K // 8, 8).astype(np.int64)
+    ex = (b >> 7) & 0xFF
+    mx = ex.max(axis=2, keepdims=True)
+    mag = ((b & 0x7F) << 16) | np.where(ex > 0, 0x800000, 0)
+    s = np.where(b & 0x8000, -mag, mag)
+    sh = np.minimum(17 + mx - ex, 31)
+    q = s >> sh   # arithmetic: floor, as the engine's int32 shift
+    rem, half = s - (q << sh), 1 << (sh - 1)
+    q = np.minimum(q + ((rem > half) | ((rem == half) & ((q & 1) == 1))), 127)
+    out = np.empty((N, K // 8, 9), np.uint8)
+    out[:, :, 0] = mx[:, :, 0]
+    out[:, :, 1:] = q & 0xFF
+    return out.reshape(N, K // 8 * 9)
+
+
+def exact_bfp16(w: torch.Tensor) -> np.ndarray:
+    """FP32 W [N, K] -> [N, 2K / 8 * 9]: the bfp16 of bf16(W), then of bf16(W minus that bfp16's value): W to ~15
+    significant bits in two terms the engine multiplies with A twice (its add_exact_weight)."""
+    w = w.float().contiguous()
+    N, K = w.shape
+    hi = encode_bfp16(bf16_bits(w))
+    blk = hi.reshape(N, K // 8, 9)
+    value = np.ldexp(blk[:, :, 1:].view(np.int8).astype(np.float32), blk[:, :, :1].astype(np.int32) - 133)
+    assert value.dtype == np.float32
+    rest = w.numpy().reshape(N, K // 8, 8) - value
+    return np.concatenate([hi, encode_bfp16(bf16_bits(torch.from_numpy(rest.reshape(N, K))))], axis=1)
+
+
+def npu_bfp16(tensors: dict, cfg: dict) -> int:
+    """Replace every weight the NPU multiplies with by <name>.bfp16 (uint8 [N, K / 8 * 9], exact ones [N, 2K / 8 * 9]):
+    its rows as the engine packs them, so the engine copies them instead of encoding. Each row is in the engine's
+    channel order (npu_perm applied, the trunk FFN's hidden order folded into w1 / w3 rows and w2 columns), with the
+    engine's load-time transforms done here: the audio feed-forward linear2 x 0.5, the subsampling output's columns as
+    (frequency, channel). Returns the bytes saved."""
+    before = sum(t.numel() * t.element_size() for t in tensors.values())
+
+    def put(name, enc):
+        del tensors[name]
+        tensors[name + ".bfp16"] = torch.from_numpy(np.ascontiguousarray(enc))
+
+    def bf16(name, kperm=None, rows=None, cols=None):   # a bf16 weight as is (its order changed)
+        w = tensors[name]
+        w = w.reshape(w.shape[0], -1)
+        if rows is not None:
+            w = w[rows]
+        if cols is not None:
+            w = w[:, cols]
+        if kperm is not None:
+            w = w[:, kperm.long()]
+        put(name, encode_bfp16(bf16_bits(w)))
+
+    tc = cfg["text_config"]
+    for i, kind in enumerate(tc["layer_types"]):
+        p = f"encoder.layers.{i}."
+        perm = {k: tensors.get(f"npu_perm.{p}{k}") for k in ("op", "out", "ffn", "w2")}
+        if kind == "full_attention":
+            for m in ("q", "k", "v"):
+                bf16(f"{p}self_attn.{m}_proj.weight", perm["op"])
+            bf16(f"{p}self_attn.out_proj.weight", perm["out"])
+        else:
+            bf16(f"{p}conv.in_proj.weight", perm["op"])
+            bf16(f"{p}conv.out_proj.weight", perm["out"])
+        hid = None if perm["w2"] is None else perm["w2"].long()   # hidden unit k = checkpoint unit hid[k]
+        bf16(f"{p}feed_forward.w1.weight", perm["ffn"], rows=hid)
+        bf16(f"{p}feed_forward.w3.weight", perm["ffn"], rows=hid)
+        bf16(f"{p}feed_forward.w2.weight", cols=hid)
+    for i in range(cfg["head_layers"]):
+        p = f"head.head.layers.{i}."
+        for name in ("self_attn.in_proj_weight", "self_attn.out_proj.weight", "linear1.weight", "linear2.weight"):
+            bf16(p + name)
+
+    if "vision_config" in cfg:
+        t = "vision.tower.vision_model."
+        bf16(t + "embeddings.patch_embedding.weight")
+        for i in range(cfg["vision_config"]["num_hidden_layers"]):
+            p = f"{t}encoder.layers.{i}."
+            for name in ("q_proj", "k_proj", "v_proj", "out_proj"):
+                bf16(f"{p}self_attn.{name}.weight")
+            bf16(p + "mlp.fc1.weight")
+            bf16(p + "mlp.fc2.weight")
+        bf16("vision.projector.linear_1.weight")
+        bf16("vision.projector.linear_2.weight")
+
+    if "audio_config" in cfg:   # the encoder's weights exact (FP32 in the bf16 package), the adapter's bf16
+        def exact(name, scale=1.0, cols=None):
+            w = tensors[name].float()
+            w = w.reshape(w.shape[0], -1) * scale   # a power of 2: exact
+            put(name, exact_bfp16(w if cols is None else w[:, cols]))
+
+        pre = "audio.encoder.pre_encode."
+        exact(pre + "conv.3.weight")
+        exact(pre + "conv.6.weight")
+        D, F3 = tensors[pre + "out.weight"].shape[0], 16
+        CH = tensors[pre + "out.weight"].shape[1] // F3
+        exact(pre + "out.weight", cols=torch.arange(CH * F3).reshape(CH, F3).t().reshape(-1))   # column f CH + c = c F3 + f
+        for i in range(cfg["audio_config"]["n_layers"]):
+            p = f"audio.encoder.layers.{i}."
+            for ff in ("feed_forward1", "feed_forward2"):
+                exact(f"{p}{ff}.linear1.weight")
+                exact(f"{p}{ff}.linear2.weight", 0.5)   # x + 0.5 FF(x)
+            for name in ("linear_q", "linear_k", "linear_v", "linear_out"):
+                exact(f"{p}self_attn.{name}.weight")
+            exact(f"{p}conv.pointwise_conv1.weight")
+            exact(f"{p}conv.pointwise_conv2.weight")
+        for name in ("adapter.linear_1", "adapter.linear_2", "residual.down", "residual.up"):
+            bf16(f"audio.{name}.weight")
+    return before - sum(t.numel() * t.element_size() for t in tensors.values())
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--hf", required=True, help="HF LiquidAI/d1-omni-600M folder")
     ap.add_argument("--out", required=True)
     ap.add_argument("--flm-version", default=None)
     ap.add_argument("--no-perms", action="store_true", help="skip channel_perms() (the engine then keeps HF order)")
+    ap.add_argument("--bfp16", action="store_true", help="store the NPU's weights pre-encoded (npu_bfp16())")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
@@ -138,10 +263,12 @@ def main():
                 n32 += t.numel()
     if not args.no_perms:
         tensors.update(channel_perms(args.hf))
-    save_file(tensors, os.path.join(args.out, "model.safetensors"), metadata={"format": "pt"})
-
     with open(os.path.join(args.hf, "config.json")) as f:
         cfg = json.load(f)
+    if args.bfp16:
+        print(f"bfp16: {npu_bfp16(tensors, cfg) / 1e6:.1f} MB smaller")
+    save_file(tensors, os.path.join(args.out, "model.safetensors"), metadata={"format": "pt"})
+
     cfg.pop("auto_map", None)               # no Python code ships with the NPU folder
     if args.flm_version:
         cfg["flm_version"] = args.flm_version
