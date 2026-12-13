@@ -15,7 +15,8 @@ done
 {
   echo "runner ${RUNNER_NAME:-?}"; grep -m1 "model name" /proc/cpuinfo; nproc; grep MemTotal /proc/meminfo
   uname -r; cat /sys/module/amdxdna/version 2>/dev/null; cat /sys/class/accel/accel*/device/fw_version 2>/dev/null
-  ldconfig -p | grep -E "libxrt_(coreutil|driver_xdna)" ; ulimit -l
+  ls -la /usr/lib/x86_64-linux-gnu/libxrt_driver_xdna.so* /opt/xilinx/xrt/lib/libxrt_driver_xdna.so* 2>&1; ulimit -l
+  grep -E "Swap|Huge" /proc/meminfo; cat /proc/swaps; grep -E "pgmigrate|compact_(migrate|stall|success)|thp_" /proc/vmstat
   cat /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null
   ls /sys/module/amdxdna/parameters 2>/dev/null && grep . /sys/module/amdxdna/parameters/* 2>/dev/null
 } 2>&1 | tee "${out}/machine.txt"
@@ -32,12 +33,13 @@ run() {
 }
 OFF="D1O_NO_FLUSH_OUT=1 D1O_QROW0=0"
 variants="x225"
-ldconfig -p | grep -q libxrt_driver_xdna && variants="sys x225"
+[ -e /usr/lib/x86_64-linux-gnu/libxrt_driver_xdna.so.2 ] && variants="sys x225"
 for v in ${variants}; do
-  if [ "${v}" = sys ]; then LIBS="${R}"; else LIBS="${R}/xrt225:${R}"; fi
+  if [ "${v}" = sys ]; then LIBS="${R}"; else LIBS="${R}/xrt225/usr/lib/x86_64-linux-gnu:${R}"; fi
   run "${v}-on" 3 1 || exit 1
   run "${v}-off" 20 1 ${OFF} || exit 1
   run "${v}-off30" 1 30 ${OFF} || exit 1
   run "${v}-unfused" 10 3 ${OFF} D1O_NO_FUSE=1 D1O_HOST_GLU=1 || exit 1
 done
+grep -E "pgmigrate|compact_(migrate|stall|success)|thp_" /proc/vmstat | tee "${out}/vmstat_after.txt"
 exit 0
