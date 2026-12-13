@@ -299,7 +299,8 @@ public:
                     (uint32_t)g_.v_head_dim,
                     (uint32_t)L_start,
                     /*S_in_out_offset_fp32=*/0,
-                    (uint32_t)_ab_half());
+                    (uint32_t)_ab_half(),
+                    /*o_group_major=*/false);
                 dn_shape_[c] = {Lc, L_start};
             }
             _dispatch(PROF8_DEV((*dn_[c])(S_, qkv_, ab_, o_)), "deltanet", Lc, L_start);

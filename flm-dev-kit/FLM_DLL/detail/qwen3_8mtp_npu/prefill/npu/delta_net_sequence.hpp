@@ -35,6 +35,10 @@
 ///                                     axis of 2 strides by exactly this. Pass
 ///                                     the *whole* buffer's L_PAD * NUM_HEAD and
 ///                                     it is right for every chunk.
+///   o_group_major                     false here: o row-major over all heads.
+///                                     The prototype must match the shared
+///                                     definition exactly, or the symbol
+///                                     dangles (a .so links anyway).
 ///
 /// Arguments to the app itself are `(S_in_out, QKV_in, alpha_beta_in, O_out)`.
 #ifndef __QWEN3_8MTP_NPU_DELTA_NET_SEQUENCE_HPP__
@@ -54,6 +58,7 @@ void generate_gate_delta_net_prefill_sequence(
     uint32_t DQ, uint32_t DK, uint32_t DV,
     uint32_t L_start,
     uint32_t S_in_out_offset_fp32,
-    uint32_t beta_start_offset_fp32);
+    uint32_t beta_start_offset_fp32,
+    bool o_group_major);
 
 #endif  // __QWEN3_8MTP_NPU_DELTA_NET_SEQUENCE_HPP__
