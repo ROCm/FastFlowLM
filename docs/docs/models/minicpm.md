@@ -179,6 +179,7 @@ flm run minicpm5:15b-a2.5b
 - Sampling follows the model card's thinking-mode settings: temperature 1.0, top_p 0.95, min_p 0 (top_k 50).
 - Tool calls use the model's own XML format (`<function name="..."><param name="...">...</param></function>`); the server returns them as OpenAI `tool_calls`.
 - Text only. Speculative decoding is not used.
+- On 24 GB RAM systems, launch with `-c 8192` or `-c 32768` instead of the default 128k context: with `-c 8192` on a Ryzen AI 7 350 (Krackan Point, Linux), peak RSS is ~10.4 GiB (~9.2 GiB NPU-pinned + ~1.2 GiB host) and decode runs at 21.5–27.2 tokens/s at 1k–8k.
 - Speeds: see [MiniCPM5 benchmarks](https://fastflowlm.com/docs/benchmarks/minicpm5_results/).
 
 ---

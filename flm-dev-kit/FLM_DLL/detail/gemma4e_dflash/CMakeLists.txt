@@ -60,6 +60,9 @@ file(GLOB SOURCES
     "*.cpp"
     "../vision_common/norm.cpp"
 )
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/mtp_draft.cpp" PROPERTIES
+    COMPILE_OPTIONS "$<$<BOOL:${MSVC}>:/fp:precise>$<$<NOT:$<BOOL:${MSVC}>>:-fno-fast-math>"
+)
 file(GLOB HEADERS "../../include/*.hpp" "*.hpp")
 
 
@@ -100,6 +103,7 @@ set_target_properties(gemma4e_dflash PROPERTIES
 # ———————————————————————————————————————————————
 target_include_directories(gemma4e_dflash PUBLIC
     ${CMAKE_SOURCE_DIR}/../../include
+    ${CMAKE_SOURCE_DIR}/../../../aie2p-launchlib/launchlib/include
     ${XRT_INCLUDE_DIR} ${HRX_INCLUDE_DIRS} ${FLM_BOOST_INCLUDE_DIR}
 )
 

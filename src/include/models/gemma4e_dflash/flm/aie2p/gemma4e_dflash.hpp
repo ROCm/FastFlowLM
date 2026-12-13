@@ -168,10 +168,15 @@ public:
 
     /// \brief load the draft package (draft_dir/config.json + its draft_weight file); false = speculation stays off
     bool load_draft(const std::string& draft_dir);
+    /// \brief load the Gemma4 MTP assistant package (assistant_dir/config.json + mtp_weight.q4nx); false = speculation stays off
+    bool load_mtp_assistant(const std::string& assistant_dir);
     /// \brief true when the draft is loaded and FLM_DFLASH != 0 and no decline condition holds right now
     bool draft_ready() const;
     /// \brief token ids that end a generation (a verify batch is cut one past the first one inside the accepted prefix)
     void set_stop_tokens(const std::vector<int>& ids);
+    /// \brief true for a seeded request: the adaptive guard is then off (always speculate), so the same request speculates at the
+    ///        same steps and the same seed gives the same text
+    void set_deterministic_guard(bool on);
 
     /// \brief draft up to 7 tokens after `last_token` (the sampled token that has no KV row yet, at position = current context length)
     /// \param drafts out: capacity >= 7

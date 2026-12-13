@@ -28,6 +28,11 @@ extern "C"
 
         // NOTE: need to sync with the python definition, for now just hardcode it
 
+#ifdef ATTN_ROUND_EVEN
+        // fp32->bf16/bfp16 conversions default to truncation (biased low); use round-to-nearest-even
+        aie::set_rounding(aie::rounding_mode::conv_even);
+#endif
+
         constexpr int DH = 64;
 
         constexpr int LQ_internal = 32;

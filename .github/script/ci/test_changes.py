@@ -337,8 +337,9 @@ class Cli(unittest.TestCase):
     def test_engine_paths(self):
         cases = {
             "src/include/AutoModel/modeling_lfm2.hpp": {"lfm2", "lfm2.5-tk"},
-            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark"},
-            "src/lib/hrx/liblfm3_npu.so": {"lfm3", "lfm3-dspark"},
+            # d1 runs on the lfm3 engine; the frontend file selects it with the engine, as qwen3vl-flash above.
+            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark", "d1"},
+            "src/lib/hrx/liblfm3_npu.so": {"lfm3", "lfm3-dspark", "d1"},
             "src/common/AutoModel/modeling_qwen3vl_image.cpp": {"qwen3vl", "qwen3vl-flash"},
             # One file, two frontends: Gemma4e_DFlash and Gemma4e_DFlash_Flash.
             "src/common/AutoModel/modeling_gemma4e_dflash.cpp": {"gemma4e-dflash", "gemma4e-dflash-flash"},
@@ -349,9 +350,17 @@ class Cli(unittest.TestCase):
             "src/detail/gemm/gemm.cpp": {"gemma4e", "gemma4e-flash"},
             "src/xclbins/Gemma3-4B-NPU2/a.xclbin": {"gemma3"},
             "src/common/AutoEmbeddingModel/modeling_gemma_embedding.cpp": {"embed-gemma"},
-            "src/common/decision/py_json.cpp": {"d3"},
+            "src/common/decision/py_json.cpp": {"d3", "d1"},
+            "src/common/decision/d1_contract.cpp": {"d1"},
+            "src/common/AutoDecisionModel/d1_decision_model.cpp": {"d1"},
+            "src/common/AutoDecisionModel/d1o_decision_model.cpp": {"d1"},
+            "src/include/decision/d1o_contract.hpp": {"d1"},
+            "src/include/models/d1o/flm/aie2p/d1o_npu.hpp": {"d1"},
+            "src/lib/xrt/libd1o_npu.so": {"d1"},
             "src/test/d3_video/fixtures/h264.mp4": {"d3"},
-            "src/include/whisper/whisper_npu.hpp": {"whisper-v3"},
+            "src/include/whisper/whisper_npu.hpp": {"whisper-v3", "whisper"},
+            "src/lib/xrt/libwhisper_npu.so": {"whisper-v3", "whisper"},
+            "src/xclbins/Whisper-Medium-NPU2/whisper_head.xclbin": {"whisper"},
             # Shared by every engine: the pr tier's one model per engine covers it.
             "src/lib/xrt/libgemm.so": set(),
             "src/common/AutoModel/automodel.cpp": set(),
@@ -369,6 +378,7 @@ class Cli(unittest.TestCase):
 
     def test_asr_paths(self):
         for f in ("src/common/whisper/modeling_whisper.cpp", "src/xclbins/Whisper-V3-Turbo-NPU2/x",
+                  "src/xclbins/Whisper-Medium-NPU2/x",
                   "src/lib/hrx/libwhisper_npu.so", "src/common/AutoModel/modeling_gemma4e_audio.cpp",
                   "src/detail/gemma4e_npu/gemma4e_audio.cpp", "src/server/multipart.cpp",
                   ".github/script/npu_test/assets/asr_eval/expected.json"):
@@ -398,6 +408,7 @@ class Cli(unittest.TestCase):
     def test_suites_scoped_to_the_change(self):
         cases = {
             ("src/common/whisper/whisper.cpp",): "asr",
+            ("src/xclbins/Whisper-Medium-NPU2/whisper_head.xclbin",): "asr",
             (".github/script/npu_test/assets/asr_eval/manifest.json",): "asr",
             ("src/common/AutoDecisionModel/auto_decision_model.cpp",): "decision",
             (".github/script/npu_test/assets/d3_goldens.jsonl",): "decision",
@@ -1194,7 +1205,7 @@ class DevKitFamilies(unittest.TestCase):
         del base["engines"]["lfm3_npu"]
         git = FakeGit(base={changes.DEVKIT_ENGINES: json.dumps(base)})
         d = changes.decide([changes.DEVKIT_ENGINES], git, None, changes.DevkitEngines.parse(json.dumps(head)))
-        self.assertEqual(d.devkit_families, {"qwen2", "lfm3", "lfm3-dspark"})
+        self.assertEqual(d.devkit_families, {"qwen2", "lfm3", "lfm3-dspark", "d1"})
         # Without the base to compare with: every family.
         d = changes.decide([changes.DEVKIT_ENGINES], None, None, changes.DevkitEngines.parse(json.dumps(head)))
         self.assertEqual(d.devkit_families, self.all)

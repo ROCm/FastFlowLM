@@ -717,6 +717,21 @@ RTP_LM8_FINAL_SCALE_5_5 61440
 RTP_LM8_FINAL_SCALE_5_6 61440
 RTP_LM8_FINAL_SCALE_5_7 61440
 
+[xclbins-Gemma4_mtp_assistant/mtp_projection_rtp_addresses.txt]
+RTP_mtp_projection_2_0 4128
+RTP_mtp_projection_2_1 4128
+RTP_mtp_projection_2_2 4128
+RTP_mtp_projection_2_3 4128
+
+[xclbins-Gemma4_mtp_assistant_attention/mtp_attention_rtp_addresses.txt]
+RTP_mtp_attention_2_0 4128
+RTP_mtp_attention_2_1 4128
+RTP_mtp_attention_2_2 4128
+RTP_mtp_attention_2_3 4128
+
+[xclbins-Gemma4_mtp_assistant_ops/mtp_ops_rtp_addresses.txt]
+RTP_mtp_ops_2_0 4128
+
 [xclbins-Gemma4_verify_decoding_GEMMA4_E4B/fused8_rtp_addresses.txt]
 RTP_PROJ_IS_SWA_BUFFER_2_0 53248
 RTP_PROJ_IS_SWA_BUFFER_2_1 53248
@@ -824,6 +839,40 @@ RTP_L_attn_qk_core_4_3 5120
 RTP_L_attn_qk_core_4_4 5120
 RTP_router_expert_bias 53248
 RTP_router_layer 53760
+
+[xclbins-LiquidAI_d1o_switches/rtp_addresses.txt]
+rtp_2_0 58112
+rtp_2_1 58112
+rtp_2_2 58112
+rtp_2_3 58112
+rtp_2_4 58112
+rtp_2_5 58112
+rtp_2_6 58112
+rtp_2_7 58112
+rtp_3_0 58112
+rtp_3_1 58112
+rtp_3_2 58112
+rtp_3_3 58112
+rtp_3_4 58112
+rtp_3_5 58112
+rtp_3_6 58112
+rtp_3_7 58112
+rtp_4_0 58112
+rtp_4_1 58112
+rtp_4_2 58112
+rtp_4_3 58112
+rtp_4_4 58112
+rtp_4_5 58112
+rtp_4_6 58112
+rtp_4_7 58112
+rtp_5_0 58112
+rtp_5_1 58112
+rtp_5_2 58112
+rtp_5_3 58112
+rtp_5_4 58112
+rtp_5_5 58112
+rtp_5_6 58112
+rtp_5_7 58112
 
 [xclbins-LiquidAI_lfm3_lm_head_8_LFM3_1_7B/rtp_addresses.txt]
 

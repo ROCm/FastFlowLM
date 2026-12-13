@@ -10,9 +10,12 @@
 #include "model_loader.hpp"
 #include "harmony_filter.hpp"
 #include "inkling_filter.hpp"
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
+#include "build_features.hpp"
+#ifndef FLM_NO_AUDIO
+#include "segment_printer.hpp"
 #endif
+#include "input_file.hpp"
 #include <iostream>
 #include <sstream>
 #include <filesystem>
@@ -43,7 +46,7 @@ std::map<std::string, runner_cmd_t> cmd_map = {
 Runner::Runner(model_list& supported_models, ModelDownloader& downloader, program_args_t& args,
                flm_rt::device* npu_device)
     : tag(args.model_tag), modelscope(args.modelscope), asr(args.asr), asr_tag(args.asr_tag),
-      embed(args.embed), supported_models(supported_models), downloader(downloader),
+      timestamps(args.timestamps), embed(args.embed), supported_models(supported_models), downloader(downloader),
       npu_device_inst(npu_device), power_mode(args.power_mode), preemption(args.preemption),
       backend(args.backend), img_pre_resize(args.img_pre_resize) {
 
@@ -102,7 +105,7 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
 
     header_print("FLM", "Loading model: " << this->tag);
 
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     if (this->asr) {
         // check if multi-modal model with ASR support is loaded, if not, load the default whisper model for ASR
         if (!asr_supported) 
@@ -136,9 +139,12 @@ Runner::Runner(model_list& supported_models, ModelDownloader& downloader, progra
             header_print("FLM", "The loaded model (" + this->tag + ") already supports ASR. No additional ASR model is needed.");
         }
     }
+    if (this->timestamps && !this->whisper_engine) {
+        header_print("Warning", "--timestamps is ignored: only a Whisper ASR model (-a whisper-v3:turbo or -a whisper:medium) gives timed segments");
+    }
 #else
     if (this->asr) {
-        header_print("Error", "ASR models are not supported in this build");
+        header_print("Error", flm::kNoAudioMessage);
     }
 #endif
 }
@@ -293,8 +299,8 @@ void Runner::run() {
                     uniformed_input.images.push_back(filename);
                     uniformed_input.image_payload_types.push_back(FILE_NAME);
                 }
-                else if (filename.find(".wav") != std::string::npos || filename.find(".mp3") != std::string::npos || filename.find(".ogg") != std::string::npos || filename.find(".m4a") != std::string::npos) {
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+                else if (cli_input::is_audio_file(filename)) {
+#ifndef FLM_NO_AUDIO
                     if (this->asr_supported) {
                         // gemma4 process
                         uniformed_input.audios.push_back(filename);
@@ -307,11 +313,28 @@ void Runner::run() {
                             header_print("FLM", "Please check if the file exists and is readable.");
                             continue;
                         }
-                        this->whisper_engine->load_audio(filename);
-                        std::cout << "Audio content: " << std::flush;
-                        std::pair<std::string, std::string> audio_result = this->whisper_engine->generate(Whisper::whisper_task_type_t::e_transcribe, true, false, std::cout);
-                        audio_context = audio_result.first;
-                        std::cout << std::endl;
+                        try {
+                            this->whisper_engine->load_audio(filename);
+                        }
+                        catch (const Whisper::undecodable_audio& e) {
+                            header_print("FLM", "Error: " << e.what());
+                            continue;
+                        }
+                        std::pair<std::string, std::string> audio_result;
+                        if (this->timestamps) {
+                            std::cout << "Audio content:" << std::endl;
+                            transcript::SegmentPrinter segment_printer(std::cout, this->whisper_engine->audio_duration());
+                            std::ostream segment_stream(&segment_printer);
+                            audio_result = this->whisper_engine->generate(Whisper::whisper_task_type_t::e_transcribe, true, true, segment_stream);
+                            segment_printer.finish();
+                            audio_context = transcript::strip_time_stamps(audio_result.first);
+                        }
+                        else {
+                            std::cout << "Audio content: " << std::flush;
+                            audio_result = this->whisper_engine->generate(Whisper::whisper_task_type_t::e_transcribe, true, false, std::cout);
+                            audio_context = audio_result.first;
+                            std::cout << std::endl;
+                        }
                         input = "Audio content (" + audio_result.second + "): " + audio_context + "\n";
                     }
                     else {
@@ -319,25 +342,18 @@ void Runner::run() {
                         continue;
                     }
 #else
-                    header_print("Warning", "ASR models are not supported in this build");
+                    header_print("Warning", flm::kNoAudioMessage);
                     continue;
 #endif
 
                 }
                 else{
 #ifdef _WIN32
-                    std::wifstream file(utf8_to_wstring(filename));
-                    if (!file.is_open()) {
-                        header_print("FLM", "Error: Could not open file: " << filename);
-                        header_print("FLM", "Please check if the file exists and is readable.");
-                        continue;
-                    }
-                    file.imbue(std::locale(file.getloc(), new std::codecvt_utf8<wchar_t>));  // treat file content as UTF-8
-                    std::wstring file_content_original((std::istreambuf_iterator<wchar_t>(file)), std::istreambuf_iterator<wchar_t>());
-                    std::string file_content = utf8conv.to_bytes(file_content_original);
-                    file.close();
+                    const std::filesystem::path file_path = utf8_to_wstring(filename);
+                    std::ifstream file(file_path);
 #else
                     std::ifstream file(filename);
+#endif
                     if (!file.is_open()) {
                         header_print("FLM", "Error: Could not open file: " << filename);
                         header_print("FLM", "Please check if the file exists and is readable.");
@@ -345,7 +361,10 @@ void Runner::run() {
                     }
                     std::string file_content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
                     file.close();
-#endif
+                    if (!cli_input::is_utf8(file_content)) {
+                        header_print("FLM", "Error: " << filename << " is not UTF-8 text. /input reads text files, images (.jpg, .jpeg, .png) and audio (.wav, .flac, .mp3, .ogg, .opus, .webm)");
+                        continue;
+                    }
                     input = file_content + "\n";
                     std::cout << std::endl;
                 }

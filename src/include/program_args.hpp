@@ -23,6 +23,7 @@ struct program_args_t {
     bool embed = false;
     std::string asr_tag = "whisper-v3:turbo";   // ASR model to load when asr is set (-a <tag>)
     std::string embed_tag = "embed-gemma:300m"; // embedding model to load when embed is set (-e <tag>)
+    bool timestamps = false; // run: print an audio transcript as timed segments (--timestamps, Whisper -a models)
     std::string decision = ""; // --decision <tag>: serve a decision model (POST /v1/systemone)
     bool auto_model = false; // --auto-model: enable experimental automatic model routing (serve)
     std::string auto_models; // --auto-models <tag,tag>: allowlist for --auto-model (serve)

@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 
+#include "inkling2_paged_kv.hpp"
 #include "inkling2_pool.hpp"
 
 namespace inkling2_host {
@@ -347,6 +348,9 @@ void lm_head(const weights& w, const float* x, float* logits);
 /// \brief raw (no softcap) lm_head logits of T final-normed rows x[T][D]: logits[T][VOCAB]
 void lm_head_raw(const weights& w, const float* x, int T, float* logits);
 
+/// \brief decode one row of lm_head[id][D] to float32 (used by DFlash2 pruned vocab head)
+void decode_lm_head_row(const weights& w, int id, float* dst);
+
 /// \brief the input row of a token: rms_norm(embed[id]) * embed_norm
 void embed_token(const weights& w, int id, float* out);
 
@@ -401,6 +405,11 @@ public:
     ///        sequence when it still fits
     void set_max_length(int max_len);
     int max_length() const;
+    /// \brief configure compact paged global KV cache format (bf16, int8 VNNI, or q8k_q4v)
+    void set_kv_fmt(kv_fmt fmt, bool paged = true);
+    kv_fmt get_kv_fmt() const;
+    /// \brief bytes currently allocated by global KV cache slots
+    size_t global_kv_bytes() const;
     /// \brief forget the sequence
     void reset();
     /// \brief tokens so far
@@ -446,6 +455,9 @@ public:
     /// \param image_rows bf16 [image_count][D]: the rows that stand in for the tokens equal to image_id, in order, as
     ///        they are (no RMSNorm); null: those tokens are embedded like any other. Throws if the counts differ.
     void run(const int* ids, int n, float* logits, const u16* image_rows = nullptr, int image_count = 0, int image_id = -1);
+    /// \brief batched host speculative verification: runs T tokens in one pass, writes softcapped
+    ///        logits[T][VOCAB] and per-token conv snapshots conv_snaps[T + 1][conv_floats()]
+    void run_verify(const int* ids, int T, float* logits_all, float* conv_snaps);
     /// \brief the most tokens run() hands one step: CHUNK, or INKLING2_CHUNK
     static int chunk();
 
@@ -458,7 +470,8 @@ public:
 
     struct state;   // caches + the sequence position
 private:
-    void step(const int* ids, int T, float* logits, const u16* image_rows = nullptr, int image_id = -1);
+    void step(const int* ids, int T, float* logits, const u16* image_rows = nullptr, int image_id = -1,
+              float* logits_all = nullptr, float* conv_snaps = nullptr);
     std::unique_ptr<q4nx_file> file_;
     std::unique_ptr<weights> w_;
     std::unique_ptr<state> s_;

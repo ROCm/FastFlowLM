@@ -232,6 +232,48 @@ CMake caches `FLM_BUILD_GEMMA4E`. To switch back to the prebuilt engine, reconfi
 | `FLM_ENGINE_DEBUG_LEVEL` | `0` | Set the debug level for the source-built engine. |
 | `FLM_OVERRIDE_FLAGS` | empty | Add compile flags for operator overrides. See `src/include/flm_override.hpp`. |
 
+#### Text-only Build (no audio)
+
+`FLM_ENABLE_AUDIO=OFF` builds FLM without any audio code. The `linux-text-only` preset sets it and builds into `src/build_text_only`:
+
+```sh
+cd src
+cmake --preset linux-text-only
+cmake --build --preset linux-text-only -j$(nproc)
+sudo cmake --install build_text_only
+```
+
+What the text-only build leaves out:
+
+- the audio decoders: libopus, libogg and libvorbis (not downloaded, built or linked) and dr_wav / dr_flac / dr_mp3
+- pocketfft (the FFT behind the audio features) and all audio feature code
+- the speech-to-text models Whisper (`whisper-v3:turbo`, `whisper:medium`), Qwen3-ASR (`r2t2`) and Cohere Transcribe (`cohere-transcribe2:nano`): their code, their engine libraries (`libwhisper_npu.so`, `libqwen3_asr_npu.so`, `libcohere_asr_npu.so`) and their NPU kernels are not installed
+- loading FFmpeg at run time for video input (`FLM_VIDEO_FFMPEG` is forced `OFF`): flm never opens libavformat or libavcodec
+
+What still works: every text model, image input, embeddings, and the d3 decision models (frame lists; encoded videos are refused). Gemma 4 and Nemotron 3.5 Bolt keep text and image input and lose only audio input.
+
+How a text-only build answers audio requests:
+
+| Request | Answer |
+|---|---|
+| `flm list`, `GET /v1/models` | no speech-to-text models; no model lists `audio` |
+| `flm pull` / `flm run` / `flm serve` of a speech-to-text model | error: not in this build |
+| `flm run` / `flm serve` with `--asr` / `-a` | error: not in this build |
+| `POST /v1/audio/transcriptions` | HTTP 400 |
+| audio in a chat request (`input_audio` parts, `audios`) | HTTP 400 |
+| `flm version` | `FLM v<version> (text-only build: no audio)`; `--json` and `GET /api/version` add `"audio": false` |
+
+**Audio libraries and their licences.** FLM no longer uses FFTW (GPL-2.0-or-later): v1.0.10 replaced it with pocketfft. In the standard build the audio code is:
+
+| Library | Licence | How it is used |
+|---|---|---|
+| pocketfft | BSD-3-Clause (its FFTW-derived DCT-IV part is under the same BSD-3-Clause licence by permission of the FFTW authors, and FLM does not compile it in) | compiled into flm |
+| libopus 1.6.1, libogg 1.3.6, libvorbis 1.3.7 | BSD-3-Clause | static libraries linked into flm |
+| dr_wav, dr_flac, dr_mp3 (dr_libs) | public domain (Unlicense) or MIT-0, your choice | compiled into flm |
+| FFmpeg | LGPL-2.1-or-later, or GPL when built with GPL parts | not linked and not shipped; the standard build loads the FFmpeg already installed on the machine at run time, only to decode video for d3 |
+
+Their notices are in `THIRD_PARTY_NOTICES.txt`, which every package installs. The text-only build removes all of the libraries in this table.
+
 #### Advanced Build Options
 
 **Static Build with Bundled XRT/XDNA**

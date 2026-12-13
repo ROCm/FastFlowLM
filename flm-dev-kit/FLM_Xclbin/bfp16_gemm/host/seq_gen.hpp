@@ -14,9 +14,9 @@
 /// DDR layouts (all bfp16ebs8, 9 B per 8 k; see pack_bfp16.hpp for the block encoding):
 ///   x  [M / 16 row blocks][KC][16 k tiles][2 row halves][8 rows][9 B]          (2304 B per block and kc)
 ///   w  [NB][8 columns][KC][lo | hi][4 jp][16 k tiles][2][8 columns][9 B] + 64 bf16 bias  (9344 B per half)
-///   y  bf16 row-major, row pitch ldy elements
-/// The memtile weight path is not in the design: each call writes its descriptors, panel locks and
-/// start queues (check_memtile_bds.py verifies at build time that the design leaves them free).
+///   y  bf16 row-major, row pitch ldy elements; act 2 (SwiGLU): bfp16 in the x layout of the next product
+/// The memtile weight path is not in the design, nor is y out in the GLU=1 build (host_y_out): each call writes their
+/// descriptors, panel locks and start queues (check_memtile_bds.py verifies at build time that the design leaves them free).
 #ifndef __BFP16_GEMM_SEQ_GEN_HPP__
 #define __BFP16_GEMM_SEQ_GEN_HPP__
 #pragma once
@@ -48,6 +48,10 @@ static constexpr uint32_t MT_RING_FREE = 8, MT_RING_LO = 10, MT_RING_HI = 11;
 static constexpr uint32_t MT_CHUNK_LO[2] = {8, 9}, MT_CHUNK_HI[2] = {10, 11};
 static constexpr uint32_t MT_LO_PANEL_BD[2] = {18, 19}, MT_HI_PANEL_BD[2] = {46, 47};
 static constexpr uint32_t MAX_QUEUE_REPEAT = 256;   // start queue repeat field: 8 bits
+// y out (MM2S2): one descriptor per core row's 16 KB row block (4 strips of 4 KB at MT_Y_ADDR 0), chained in
+// row order; it takes the row's 4 strip credits (lock 4 + r) and returns them (lock r)
+static constexpr uint32_t MT_YOUT_BD[4] = {12, 13, 14, 15}, MT_MM2S2_QUEUE = 0xA0644;
+static constexpr uint32_t MT_Y_ROW_WORDS = 4096, MT_Y_STRIP_WORDS = 1024;
 
 inline uint32_t mt_lock_word(uint32_t acq_id, int acq_ge, uint32_t rel_id, int rel_val) {
     return (1u << 31) | ((uint32_t)(rel_val & 0x7F) << 24) | ((MT_OWN_LOCK + rel_id) << 16) | (1u << 15) |
@@ -67,11 +71,16 @@ struct call_t {
     uint32_t rounds;      //!< R: 256-row rounds, <= MAX_ROUNDS
     uint32_t kc;          //!< K / 128, <= KC_SINGLE
     uint32_t nb;          //!< N blocks of 1024 columns
-    uint32_t ldy;         //!< row pitch of y in elements (>= 1024 nb)
-    uint32_t act;         //!< 0 none, 1 GELU (tanh form)
+    uint32_t ldy;         //!< row pitch of y in elements (>= 1024 nb); unused with act 2
+    uint32_t act;         //!< 0 none, 1 GELU (tanh form), 2 SwiGLU (see below)
     size_t x_words = 0;   //!< first 16-row block of x
     size_t w_words = 0;   //!< first N block of w
-    size_t y_elems = 0;   //!< y[0][0] of this call
+    size_t y_elems = 0;   //!< y[0][0] of this call; act 2: 2 x the word offset of the next product's x chunk 0
+    /// act 2: column c of an N block holds 64 gate columns (lo half) and the 64 up columns of the same hidden
+    /// channels (hi half), so N block j makes the next product's x chunks 4 j .. 4 j + 3 (512 channels), written
+    /// as bfp16 into y in the x layout above; ldx is that x's 16-row block pitch in words (its KC x 576).
+    uint32_t ldx = 0;
+    bool host_y_out = false;   //!< the xclbin is the GLU=1 build: this sequence programs y out (required by act 2)
     cache_flag_t x_cache = normal_cache;   //!< x is read once per N block
     bool stream = false;  //!< stream mode even if the panel fits (KC > KC_SINGLE always streams)
     bool hybrid = true;   //!< KC <= KC_DOUBLE: round 1 sends each chunk as it lands (false: after the whole panel)
@@ -91,8 +100,15 @@ inline void gen_gemm(npu_sequence* seq, const call_t& c) {
     assert(c.kc >= 1 && c.nb >= 1);
     assert(!stream || (c.kc % 4 == 0 && c.kc * c.rounds <= MAX_QUEUE_REPEAT));
     assert((uint64_t)16 * c.kc * X_BLOCK_WORDS <= (1u << 20));   // x round stride, in words
-    assert(c.ldy % 2 == 0 && c.ldy >= BLOCK_COLS * c.nb);
-    assert((uint64_t)128 * c.ldy <= (1u << 20));   // y round stride, in words
+    const bool glu = c.act == 2;
+    assert(!glu || c.host_y_out);
+    if (glu) {
+        assert(c.ldx >= 4 * c.nb * X_BLOCK_WORDS && c.y_elems % 2 == 0);
+        assert((uint64_t)16 * c.ldx <= (1u << 20));   // y round stride, in words
+    } else {
+        assert(c.ldy % 2 == 0 && c.ldy >= BLOCK_COLS * c.nb);
+        assert((uint64_t)128 * c.ldy <= (1u << 20));   // y round stride, in words
+    }
     const uint32_t R = c.rounds, KC = c.kc;
     const bool two_panels = !stream && KC <= KC_DOUBLE, hybrid = hybrids(c);
     const uint32_t panel_words = KC * W_CHUNK_WORDS;
@@ -124,6 +140,17 @@ inline void gen_gemm(npu_sequence* seq, const call_t& c) {
     auto bd_word = [](uint32_t bd, uint32_t w) { return MT_BD_BASE + MT_BD_STRIDE * bd + 4 * w; };
     for (uint32_t col = 0; col < COLUMNS; col++) {
         const npu_tiles mt = get_tile(1, col);
+        // y out: bf16 sends each row block whole (64 rows x 128 columns); act 2 sends the first 1152 B of each
+        // strip, where the kernel left its bfp16 half chunk
+        for (uint32_t r = 0; r < CORE_ROWS && c.host_y_out; r++) {
+            const uint32_t base = MT_OWN_WORDS + MT_Y_ROW_WORDS * r;
+            const uint32_t next = r + 1 < CORE_ROWS ? (1u << 19) | (MT_YOUT_BD[r + 1] << 20) : 0;
+            const uint32_t lock = mt_lock_word(4 + r, 4, r, 4);
+            const uint32_t bd_bf16[8] = {MT_Y_ROW_WORDS, base | next, 0, 0, 0, 0, 0, lock};
+            const uint32_t bd_glu[8] = {4 * X_BLOCK_WORDS / 2, base | next, mt_dim(X_BLOCK_WORDS / 2, 1),
+                                        mt_dim(4, MT_Y_STRIP_WORDS), 0, 0, 0, lock};
+            for (uint32_t w = 0; w < 8; w++) seq->rtp_write(mt, bd_word(MT_YOUT_BD[r], w), glu ? bd_glu[w] : bd_bf16[w]);
+        }
         if (stream) {
             seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_RING_FREE, slots);
             seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_RING_LO, 0);
@@ -188,6 +215,7 @@ inline void gen_gemm(npu_sequence* seq, const call_t& c) {
             seq->rtp_write(mt, MT_S2MM0_QUEUE, ((fills - 1) << 16) | MT_S2MM0_BD[b]);
             seq->rtp_write(mt, MT_MM2S0_QUEUE, ((sends - 1) << 16) | MT_LO_BD[b]);
             seq->rtp_write(mt, MT_MM2S1_QUEUE, ((sends - 1) << 16) | MT_HI_BD[b]);
+            if (c.host_y_out) seq->rtp_write(mt, MT_MM2S2_QUEUE, ((R - 1) << 16) | MT_YOUT_BD[0]);
             if (hybrid && R > 1) {
                 seq->rtp_write(mt, MT_MM2S0_QUEUE, ((R - 2) << 16) | MT_LO_PANEL_BD[b]);
                 seq->rtp_write(mt, MT_MM2S1_QUEUE, ((R - 2) << 16) | MT_HI_PANEL_BD[b]);
@@ -198,10 +226,17 @@ inline void gen_gemm(npu_sequence* seq, const call_t& c) {
             seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[col], npu_bd_id(0 + o), it_channel_0,
                 {0, 0, 0, (uint32_t)(c.w_words + ((size_t)j * COLUMNS + col) * panel_words)},
                 {stream ? R : 1, 1, 1, panel_words}, {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
-            // y: R rounds of 256 rows x the column's 128 columns
-            seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(2 + o), it_channel_0,
-                {0, 0, 0, (uint32_t)((c.y_elems + (size_t)j * BLOCK_COLS + 128 * col) / 2)},
-                {R, 1, ROUND_ROWS, 64}, {128 * c.ldy, 0, c.ldy / 2, 1}, -1, 0, true);
+            if (glu) {
+                // y: R rounds of 16 row blocks, each half (column parity) of x chunk 4 j + col / 2
+                seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(2 + o), it_channel_0,
+                    {0, 0, 0, (uint32_t)(c.y_elems / 2 + ((size_t)4 * j + col / 2) * X_BLOCK_WORDS + (col % 2) * X_BLOCK_WORDS / 2)},
+                    {R, 1, 16, X_BLOCK_WORDS / 2}, {16 * c.ldx, 0, c.ldx, 1}, -1, 0, true);
+            } else {
+                // y: R rounds of 256 rows x the column's 128 columns
+                seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(2 + o), it_channel_0,
+                    {0, 0, 0, (uint32_t)((c.y_elems + (size_t)j * BLOCK_COLS + 128 * col) / 2)},
+                    {R, 1, ROUND_ROWS, 64}, {128 * c.ldy, 0, c.ldy / 2, 1}, -1, 0, true);
+            }
         }
         for (uint32_t r = 0; r < CORE_ROWS; r++) {
             // x of core row r: per round, per kc, its 4 strips (16-row blocks 16 t + 4 r + s)

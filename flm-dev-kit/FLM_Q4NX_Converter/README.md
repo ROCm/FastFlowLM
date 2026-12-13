@@ -165,6 +165,27 @@ python convert.py -i Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf -o un
 
 Here, **`-f qwen3.5-9B`** tells the converter to use the Qwen 3.5 9B architecture, since the GGUF metadata from the community model may not be detected correctly.
 
+## Whisper (HF safetensors, no GGUF)
+
+Whisper packages are built straight from the Hugging Face checkpoint by `package_whisper.py`; `convert.py` is not used.
+
+```bash
+python package_whisper.py --hf <whisper-hf-folder> --out <Name>-NPU2 --flm-version <x.y.z>
+```
+
+It writes `model.q4nx`, `config.json`, `tokenizer.json` and `tokenizer_config.json`. In `model.q4nx` every
+`nn.Linear` weight of the encoder and decoder layers, plus `lm_head.weight` (quantized from the tied token
+embedding), is a Q4_1 block of 32 rows x 128 columns (bf16 scales and mins per 32 inputs, two 16-row nibble
+planes, 2560 bytes, the `_pack_q4nx` layout with `parallel_size` 16). Everything else stays bf16 under its HF
+name. `embed_tokens` is zero-padded to a multiple of 32 rows and the encoder positions to 1536 rows. All
+dimensions come from `config.json`.
+
+- `--quant minmax` (default): ggml Q4_1, min/max per 32 weights, scale and min rounded to fp16 and then bf16.
+- `--quant refined`: `q4nx/q41_npu.py` `quantize_q41` (bf16 scale/min chosen first, least-squares refit).
+- `--tables q41`: round `embed_tokens` and both `embed_positions` through Q4_1 as well. With `--quant minmax`
+  this rebuilds the published `Whisper-V3-Turbo-NPU2` `model.q4nx` byte for byte from `openai/whisper-large-v3-turbo`.
+  The default `--tables bf16` keeps them in plain bf16.
+
 
 ## Step-by-Step Converting and Registering Custom FLM Models
 

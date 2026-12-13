@@ -348,7 +348,8 @@ BENCH_CI = re.compile(
 # they can: cpu-tests.yml builds and runs the src/test and src/tests
 # programs it lists (oga_hipep through oga_hipep_tests.ps1),
 # pr-security-scan.yml reads the scan configs, smolvla-package.yml tests
-# itself. The rest run on a schedule or dispatch (build-container.yml, which
+# itself. The rest run on
+# a schedule or dispatch (build-container.yml, which
 # builds the root Dockerfile into the image the Linux builds pull; the weekly
 # scan; auto-label.yml, on new issues and pull requests; release.yml, which
 # calls Build and Test, never the other way; signing-test.yml, which signs
@@ -634,12 +635,16 @@ ENGINES = {
     ("inkling2",):                           ("inkling-2", "inkling-2-dflash2"),
     ("gpt_oss",):                            ("gpt-oss",),
     ("lfm2",):                               ("lfm2", "lfm2.5-tk"),
-    ("lfm3",):                               ("lfm3", "lfm3-dspark"),
+    # d1 (LiquidAI d1-Omni) runs its one-pass decision backbone on the lfm3 engine.
+    ("lfm3",):                               ("lfm3", "lfm3-dspark", "d1"),
+    ("d1",):                                 ("d1",),
+    # d1o: d1-omni:600m's own engine (FLM_DLL/detail/d1o_npu).
+    ("d1o",):                                ("d1",),
     ("nanbeige",):                           ("nanbeige",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
     ("d3",):                                 ("d3",),
-    ("whisper",):                            ("whisper-v3",),
+    ("whisper",):                            ("whisper-v3", "whisper"),
     # r2t2 (Confucius4-R2T2) runs on the qwen3_asr engine; qwen3_asr_stream is
     # its streaming frontend.
     ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2",),
@@ -672,12 +677,16 @@ FRONTEND_FAMILIES = {
 
 # Subsystems outside the per-engine layout, each serving one family.
 SUBSYSTEMS = (
-    ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3",)),
+    ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3", "whisper")),
     ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
      ("embed-gemma",)),
+    # d1's own contracts and models, d1o (d1-omni:600m) included (first match wins: before the shared decision code)
+    ("d1 decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/d1o?_"
+     r"|src/include/models/d1/|src/test/d1_contract/", ("d1",)),
     ("decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/"
-     r"|src/include/decision_model\.hpp$|src/test/d3_video/fixtures/", ("d3",)),
+     r"|src/include/decision_model\.hpp$", ("d3", "d1")),
+    ("d3 video fixtures", r"src/test/d3_video/fixtures/", ("d3",)),
     # src/detail builds the gemma4e engine from source; gemma4e_flash
     # includes it.
     ("gemma4e engine source", r"src/detail/", ("gemma4e", "gemma4e-flash")),
@@ -722,7 +731,7 @@ SHARED_TESTS = re.compile(r"^src/test/phi4_core/test_model_downloader\.cpp$")
 # with the test scripts moved to npu_test.
 ASR_ONLY = re.compile(
     r"^(src/(common|include)/whisper/"
-    r"|src/xclbins/Whisper-V3-Turbo-NPU2/"
+    r"|src/xclbins/Whisper-(V3-Turbo|Medium)-NPU2/"
     r"|src/lib/(xrt|hrx)/[^/]*whisper_npu"
     r"|src/(common|include)/models/qwen3_asr/"
     r"|src/(common|include)/AutoModel/modeling_qwen3_asr[^/]*\.(cpp|hpp)$"
@@ -766,11 +775,12 @@ def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
     """The suites that exercise models of these families."""
     out = set()
     for fam in families:
-        if fam == "d3":
+        if fam in ("d3", "d1"):
+            # decision models answer System One requests only, never chat
             out.add("decision")
         elif fam == "embed-gemma":
             out.add("embedding")
-        elif fam == "whisper-v3":
+        elif fam in ("whisper-v3", "whisper"):
             out.add("asr")
         else:
             out |= {"chat", "prefix_cache"}

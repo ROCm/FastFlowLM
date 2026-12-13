@@ -48,7 +48,7 @@ public:
 
     // ---- the weights in place, for the prefill overlay (qwen4_moe_prefill.cpp)
     /// \brief the dense products of a layer
-    enum product { HCD_A, HCU_A, HCD_F, HCU_F, SH_GU, SH_D, O_PROJ, IN_G, IN_A };
+    enum product { HCD_A, HCU_A, HCD_F, HCU_F, SH_GU, SH_D, O_PROJ, IN_G, IN_A, LM };
     /// \brief where a dense product's Q8_0 half-block units sit in dense_buffer(): channel c of 16 at base + c w_ch,
     ///        G groups of nb units over nc column blocks ([g][cb][b]), its K in S splits; U units of 16 stacked rows
     struct dense_units {
@@ -56,7 +56,11 @@ public:
         int U = 0, S = 1, nc = 0, nb = 0, G = 0;
     };
     dense_units units(product p) const;
-    /// \brief layer il's dense weights (il == NL: the head mixer's, at HCD_A and HCU_A)
+    /// \brief an mHC down round planned with S column splits (the verify's: fewer x bytes per channel), base 0
+    dense_units hc_down_split(int S) const;
+    /// \brief layer il's mixer (0 attn, 1 ffn; il == NL: the head's) down weights as hc_down_split(S) at dst
+    void pack_hc_down(int S, int il, int mixer, uint8_t* dst) const;
+    /// \brief layer il's dense weights (il == NL: the head mixer's, at HCD_A and HCU_A; NL + 1: lm_head's, at LM)
     buffer<uint8_t>& dense_buffer(int il);
     /// \brief layer il's routed experts: expert e's gate | up units at e expert_gate_up_bytes(), [h 2][g 8][cb 8][gate,
     ///        up]; its down units at e expert_down_bytes(), [h 2][g 16][cb 2][2 row blocks]

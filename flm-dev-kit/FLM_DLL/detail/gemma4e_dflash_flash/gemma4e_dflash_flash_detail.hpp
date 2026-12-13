@@ -233,8 +233,10 @@ struct gemma4e_dflash_flash::Impl{
     int  spec_lm_head_argmax(const bf16* hidden, const bf16* norm_w);
     std::vector<flm_rt::runlist> seg_runs;            // tap mode: runs of layers [0..5] [6..11] [12..17] [18..23] [24..35] [36..41]
     bool load_draft(const std::string& draft_dir);
+    bool load_mtp_assistant(const std::string& assistant_dir);
     bool draft_ready() const;
     void set_stop_tokens(const std::vector<int>& ids);
+    void set_deterministic_guard(bool on);
     int dflash_draft(int last_token, int* drafts);
     const bf16* dflash_verify(int last_token, const int* drafts, int n_drafts);
     const bf16* dflash_verify_impl(int last_token, const int* drafts, int n_drafts);

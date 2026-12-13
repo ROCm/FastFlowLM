@@ -49,27 +49,43 @@ inline int pool_threads() {
     return nt;
 }
 
+/// \brief fan-out of the pool's wake tree (Q4M_POOL_FAN, default 8; 0: one notify_all wakes every worker)
+/// \note A job of n < threads() items wakes only n - 1 workers, and each woken worker wakes the next F: the caller
+///       makes F futex calls, not one that walks all 31 waiters (an empty job of 8 items 23 -> 7.5 us, of 32 23 -> 19 us).
+inline int pool_fan() {
+    static const int f = [] {
+        const char* e = std::getenv("Q4M_POOL_FAN");
+        const int v = e ? std::atoi(e) : 8;
+        return v < 0 ? 0 : v;
+    }();
+    return f;
+}
+
 class host_pool {
 public:
-    explicit host_pool(int threads) : T(std::max(1, threads)) {
+    explicit host_pool(int threads) : T(std::max(1, threads)), F(pool_fan()), go(std::max(1, threads)) {
         for (int t = 1; t < T; t++) workers.emplace_back([this, t] { _work(t); });
     }
     ~host_pool() {
         stop.store(true);
         gen.fetch_add(1, std::memory_order_release);
         gen.notify_all();
+        for (int t = 1; t < T; t++) {
+            go[t].v.fetch_add(1, std::memory_order_release);
+            go[t].v.notify_one();
+        }
         for (std::thread& w : workers) w.join();
     }
     host_pool(const host_pool&) = delete;
     host_pool& operator=(const host_pool&) = delete;
     int threads() const { return T; }
 
-    /// \brief f(begin, end, part) over [0, n) in threads() contiguous parts (part 0 on the caller), like an OpenMP
-    ///        static schedule; returns when all are done
+    /// \brief f(begin, end, part) over [0, n) in min(n, threads()) contiguous parts (part 0 on the caller), like an
+    ///        OpenMP static schedule; returns when all are done
     /// \note One job at a time: callers on other threads wait; f must not call run().
-    template <typename F>
-    void run(int64_t n, F&& f) {
-        using Fn = std::remove_reference_t<F>;
+    template <typename Fx>
+    void run(int64_t n, Fx&& f) {
+        using Fn = std::remove_reference_t<Fx>;
         if (n <= 0) return;
         if (T == 1 || n == 1) {
             f((int64_t)0, n, 0);
@@ -79,39 +95,58 @@ public:
         job_fn = [](void* ctx, int64_t b, int64_t e, int p) { (*static_cast<Fn*>(ctx))(b, e, p); };
         job_ctx = (void*)std::addressof(f);
         job_n = n;
-        pending.store(T - 1, std::memory_order_relaxed);
-        gen.fetch_add(1, std::memory_order_release);
-        gen.notify_all();
+        job_k = F > 0 ? (int)std::min<int64_t>(T, n) : T;
+        pending.store(job_k - 1, std::memory_order_relaxed);
+        if (F > 0) {
+            _wake(0);
+        } else {
+            gen.fetch_add(1, std::memory_order_release);
+            gen.notify_all();
+        }
         _part(0);
         for (int left; (left = pending.load(std::memory_order_acquire)) != 0;) pending.wait(left, std::memory_order_acquire);
     }
 
 private:
+    struct alignas(64) slot {
+        std::atomic<uint32_t> v{0};
+    };
     void _part(int p) const {
-        const int64_t b = job_n * p / T, e = job_n * (p + 1) / T;
+        const int64_t b = job_n * p / job_k, e = job_n * (p + 1) / job_k;
         if (b < e) job_fn(job_ctx, b, e, p);
     }
+    // wake part p's children in the tree of the job's job_k parts
+    void _wake(int p) {
+        for (int c = p * F + 1; c <= p * F + F && c < job_k; c++) {
+            go[c].v.fetch_add(1, std::memory_order_release);
+            go[c].v.notify_one();
+        }
+    }
     void _work(int t) {
+        std::atomic<uint32_t>& w = F > 0 ? go[t].v : gen;
         uint32_t seen = 0;
         for (;;) {
-            gen.wait(seen, std::memory_order_acquire);
-            seen = gen.load(std::memory_order_acquire);
+            w.wait(seen, std::memory_order_acquire);
+            seen = w.load(std::memory_order_acquire);
             if (stop.load()) return;
+            if (F > 0) _wake(t);
             _part(t);
             if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) pending.notify_one();
         }
     }
 
-    const int T;
+    const int T, F;
     std::vector<std::thread> workers;
-    std::atomic<uint32_t> gen{0};
+    std::vector<slot> go;  // per worker generation (wake tree)
+    std::atomic<uint32_t> gen{0};  // all workers' generation (F == 0)
     std::atomic<int> pending{0};
     std::atomic<bool> stop{false};
     std::mutex busy;
-    // the job of generation gen; every worker takes part, so none is read while written
+    // the job; a worker reads it only after its wake, and the caller writes the next one only after all parts are done
     void (*job_fn)(void*, int64_t, int64_t, int) = nullptr;
     void* job_ctx = nullptr;
     int64_t job_n = 0;
+    int job_k = 1;
 };
 
 /// \brief one thread for a job that overlaps the caller's work (a decode pass's PLE products overlap layer 0); started on

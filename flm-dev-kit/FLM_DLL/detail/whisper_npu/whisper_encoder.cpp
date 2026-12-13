@@ -5,7 +5,7 @@
 #include "whisper_prof.hpp"
 
 WhisperEncoder::WhisperEncoder(Whisper_Config config, npu_xclbin_manager *npu)
-: config(config), npu(npu){
+: dims(config), config(config), npu(npu){
     
     // register all xclbins
     this->mm_xclbin        = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "encoder_mm.xclbin"));
@@ -20,10 +20,10 @@ WhisperEncoder::WhisperEncoder(Whisper_Config config, npu_xclbin_manager *npu)
     this->down_proj = this->mm_xclbin->create_app();
     this->conv1_mm = this->mm_xclbin->create_app();
     this->conv2_mm = this->mm_xclbin->create_app();
-    this->conv1_x = this->conv1_mm.create_bo_buffer<bf16>((size_t)CONV1_ROWS * 128);
-    this->conv1_w = this->conv1_mm.create_bo_buffer<bf16>((size_t)1280 * CONV1_K);
-    this->conv2_x = this->conv2_mm.create_bo_buffer<bf16>((size_t)CONV1_ROWS * 1280);
-    this->conv2_w = this->conv2_mm.create_bo_buffer<bf16>((size_t)1280 * CONV2_K);
+    this->conv1_x = this->conv1_mm.create_bo_buffer<bf16>((size_t)CONV1_ROWS * MEL);
+    this->conv1_w = this->conv1_mm.create_bo_buffer<bf16>((size_t)D * CONV1_K);
+    this->conv2_x = this->conv2_mm.create_bo_buffer<bf16>((size_t)CONV1_ROWS * D);
+    this->conv2_w = this->conv2_mm.create_bo_buffer<bf16>((size_t)D * CONV2_K);
     for (int h = 0; h < 2; h++){
         this->o_half[h] = this->mm_xclbin->create_app();
         this->up_half[h] = this->mm_xclbin->create_app();
@@ -59,14 +59,14 @@ WhisperEncoder::WhisperEncoder(Whisper_Config config, npu_xclbin_manager *npu)
     this->fc1_biases.resize(num_hidden_layers);
     this->fc2_biases.resize(num_hidden_layers);
 
-    this->cross_attn_kv_proj_weights.resize(WHISPER_DECODER_LAYERS);
-    this->cross_attn_v_proj_biases.resize(WHISPER_DECODER_LAYERS);
+    this->cross_attn_kv_proj_weights.resize(num_decoder_layers);
+    this->cross_attn_v_proj_biases.resize(num_decoder_layers);
 
-    for (size_t i = 0; i < num_hidden_layers; i++){
+    for (int i = 0; i < num_hidden_layers; i++){
         this->proj_weights[i] = this->dequant_qkv.create_bo_buffer<u8>(total_proj_weights_size);
     }
 
-    for (size_t i = 0; i < WHISPER_DECODER_LAYERS; i++){
+    for (int i = 0; i < num_decoder_layers; i++){
         this->cross_attn_kv_proj_weights[i] = dequant_kv_cache.create_bo_buffer<u8>(DK * DK * 5 / 8 + DV * DV * 5 / 8);
     }
     
@@ -75,19 +75,19 @@ WhisperEncoder::WhisperEncoder(Whisper_Config config, npu_xclbin_manager *npu)
     this->weights_up = this->dequant_up.create_bo_buffer<bf16>(weight_up_size);
     this->weights_down = this->dequant_down.create_bo_buffer<bf16>(weight_down_size);
     
-    this->buf_attn_output = this->mha_engine.create_bo_buffer<bf16>(1536 * 1280);
+    this->buf_attn_output = this->mha_engine.create_bo_buffer<bf16>((size_t)L * D);
 
-    this->KV_CACHE = buffer<bf16>(WHISPER_DECODER_LAYERS * (L * DK + L * DV));
+    this->KV_CACHE = buffer<bf16>((size_t)num_decoder_layers * (L * DK + L * DV));
     memset(this->KV_CACHE.data(), 0, this->KV_CACHE.size() * sizeof(bf16));  // rows past a short window are masked but must be finite
     this->buf_k_cache = this->k_cache_proj.create_bo_buffer<bf16>(L * DK);
     this->buf_v_cache = this->v_cache_proj.create_bo_buffer<bf16>(L * DV);
     this->buf_kv_cache_proj_weight = this->dequant_kv_cache.create_bo_buffer<bf16>(DK * DK + DV * DV);
 
-    for (size_t i = 0; i < WHISPER_DECODER_LAYERS; i++){
+    for (int i = 0; i < num_decoder_layers; i++){
         this->cross_attn_v_proj_biases[i] = buffer<bf16>(DV);
     }
 
-    for (size_t i = 0; i < num_hidden_layers; i++){
+    for (int i = 0; i < num_hidden_layers; i++){
         this->attn_norm_weights[i] = buffer<bf16>(hidden_size);
         this->attn_norm_biases[i] = buffer<bf16>(hidden_size);
         this->mlp_norm_weights[i] = buffer<bf16>(hidden_size);
@@ -98,17 +98,17 @@ WhisperEncoder::WhisperEncoder(Whisper_Config config, npu_xclbin_manager *npu)
         this->fc1_biases[i] = buffer<bf16>(intermediate_size);
         this->fc2_biases[i] = buffer<bf16>(hidden_size);
     }
-    this->conv1d_1_weight = buffer<bf16>(1280 * 128 * 3);
-    this->conv1d_1_bias   = buffer<bf16>(1280);
-    this->conv1d_2_weight = buffer<bf16>(1280 * 1280 * 3);
-    this->conv1d_2_bias   = buffer<bf16>(1280);
+    this->conv1d_1_weight = buffer<bf16>((size_t)D * MEL * 3);
+    this->conv1d_1_bias   = buffer<bf16>(D);
+    this->conv1d_2_weight = buffer<bf16>((size_t)D * D * 3);
+    this->conv1d_2_bias   = buffer<bf16>(D);
 
-    this->positional_embedding = buffer<bf16>(1536 * 1280);
+    this->positional_embedding = buffer<bf16>((size_t)L * D);
 
-    this->encoder_out = buffer<bf16>(1536 * 1280);
+    this->encoder_out = buffer<bf16>((size_t)L * D);
 
-    this->residual_buffer = buffer<bf16>(1536 * 1280);
-    this->residual_f32.assign((size_t)1536 * 1280, 0.0f);
+    this->residual_buffer = buffer<bf16>((size_t)L * D);
+    this->residual_f32.assign((size_t)L * D, 0.0f);
 
     
     prepare_sequences();
@@ -157,7 +157,7 @@ void WhisperEncoder::load_weights(Q4NX& q4nx){
         this->proj_weights[layer_idx].sync_to_device();
     }
 
-    for (int layer_idx = 0; layer_idx < WHISPER_DECODER_LAYERS; layer_idx++){
+    for (int layer_idx = 0; layer_idx < num_decoder_layers; layer_idx++){
         buffer<u8> k_weight;
         buffer<u8> v_weight;
         u8* w_ptr = this->cross_attn_kv_proj_weights[layer_idx].data();
@@ -261,7 +261,7 @@ buffer<bf16> WhisperEncoder::forward(buffer<bf16>& mel_feature){
     
     bf16* out_ptr = KV_CACHE.data();
 
-    for (int layer_idx = 0; layer_idx < WHISPER_DECODER_LAYERS; layer_idx++){
+    for (int layer_idx = 0; layer_idx < num_decoder_layers; layer_idx++){
         // dequant the K/V projection weights (cached per decoder layer if the cache is on)
         if (cache_dequant && !kv_dequant_cached[layer_idx]) {
             cache_kv[layer_idx] = this->dequant_kv_cache.create_bo_buffer<bf16>(DK * DK + DV * DV);
@@ -481,10 +481,10 @@ void WhisperEncoder::prepare_dequant(npu_sequence* seq_ptr, const u32 D_in, cons
 }
 
 void WhisperEncoder::prepare_attention(npu_sequence* seq, const uint32_t Lq, const uint32_t Lk, const uint32_t valid_keys){
-    static constexpr int Heads = 20;
-    static constexpr int DH = 64;
+    const int Heads = num_attention_heads;
+    static constexpr int DH = head_dim;
     static constexpr int lq = 64;
-    static constexpr int MAX_L = 1536;
+    static constexpr int MAX_L = L;
 
     npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
 
@@ -597,11 +597,10 @@ void WhisperEncoder::prepare_attention(npu_sequence* seq, const uint32_t Lq, con
 // Matmul and attention sequences for the 30 s window (L rows).
 void WhisperEncoder::prepare_sequences(){
     constexpr int rows = L;
-    // conv1: one matmul row per mel frame (3000 frames padded to 3072 for a full window)
-    constexpr int conv1_m = 3072;   // 3000 mel frames, padded to the matmul's 768-row step
-    prepare_mm(conv1_mm.seq(), conv1_m, CONV1_K, 1280, 96, 256, 64, 0, 0, 0, 128);
+    // conv1: one matmul row per mel frame (3000 frames padded to CONV1_M for a full window)
+    prepare_mm(conv1_mm.seq(), CONV1_M, CONV1_K, D, 96, 256, 64, 0, 0, 0, MEL);
     // conv2 (stride 2): one matmul row per encoder row, reading three conv1 rows two rows apart
-    prepare_mm(conv2_mm.seq(), rows, CONV2_K, 1280, 96, 256, 64, 0, 0, 0, 2 * 1280);
+    prepare_mm(conv2_mm.seq(), rows, CONV2_K, D, 96, 256, 64, 0, 0, 0, 2 * D);
     prepare_mm(q_proj.seq(), rows, D, DQ, 96, 256, 64, 0);
     prepare_mm(k_proj.seq(), rows, D, DK, 96, 256, 64, D * DQ, 0);                   // K half of kv_cache
     prepare_mm(v_proj.seq(), rows, D, DV, 96, 256, 64, D * (DQ + DK), L * DK);      // V half of kv_cache
@@ -710,8 +709,8 @@ void WhisperEncoder::post_attention_split(int layer_idx, buffer<bf16>& w_o, buff
 // needed: with the input stored one frame per row (row 0 = the zero padding frame), the K inputs
 // of output row t are consecutive rows of that buffer, and the matmul's x row stride is set to
 // one frame (conv1) or two frames (conv2, stride 2) instead of K.
-//   conv1: K = 4 frames x 128 mel bins (the 4th frame has zero weights; K must be a multiple of 256)
-//   conv2: K = 3 frames x 1280 channels
+//   conv1: K = 3 frames x MEL bins, rounded up to a multiple of 256 with zero weights (turbo: 4 x 128)
+//   conv2: K = 3 frames x D channels
 // The weights are reordered once to match: W[oc][k * C + c] = w[oc][c][k], stored the way the matmul
 // kernel streams W: blocks of 64 output rows, and inside a block one 64 x 256 row-major tile per 256
 // inputs (mm_w_index).
@@ -728,14 +727,14 @@ static inline size_t mm_w_index(int n, int kk, int K){
 
 void WhisperEncoder::pack_conv_weights(){
     memset(conv1_w.data(), 0, conv1_w.size() * sizeof(bf16));
-    for (int oc = 0; oc < 1280; oc++)
-        for (int c = 0; c < 128; c++)
+    for (int oc = 0; oc < D; oc++)
+        for (int c = 0; c < MEL; c++)
             for (int k = 0; k < 3; k++)
-                conv1_w[mm_w_index(oc, k * 128 + c, CONV1_K)] = conv1d_1_weight[((size_t)oc * 128 + c) * 3 + k];
-    for (int oc = 0; oc < 1280; oc++)
-        for (int ic = 0; ic < 1280; ic++)
+                conv1_w[mm_w_index(oc, k * MEL + c, CONV1_K)] = conv1d_1_weight[((size_t)oc * MEL + c) * 3 + k];
+    for (int oc = 0; oc < D; oc++)
+        for (int ic = 0; ic < D; ic++)
             for (int k = 0; k < 3; k++)
-                conv2_w[mm_w_index(oc, k * 1280 + ic, CONV2_K)] = conv1d_2_weight[((size_t)oc * 1280 + ic) * 3 + k];
+                conv2_w[mm_w_index(oc, k * D + ic, CONV2_K)] = conv1d_2_weight[((size_t)oc * D + ic) * 3 + k];
     conv1_w.sync_to_device();
     conv2_w.sync_to_device();
     conv1_bias_f32.assign(conv1d_1_bias.begin(), conv1d_1_bias.end());
@@ -743,8 +742,9 @@ void WhisperEncoder::pack_conv_weights(){
 }
 
 void WhisperEncoder::conv_front_end(const buffer<bf16>& mel){
-    constexpr int MEL = 128, MEL_FRAMES = 3000, C = 1280;
+    constexpr int MEL_FRAMES = WHISPER_MEL_FRAMES;
     constexpr int rows = L, frames = MEL_FRAMES;
+    const int MEL = this->MEL, C = D;
     // conv1 input: frame f of the mel at row f + 1; row 0 and rows past `frames` are zero padding
     bf16* x1 = conv1_x.data();
     memset(x1, 0, conv1_x.size() * sizeof(bf16));
@@ -753,7 +753,7 @@ void WhisperEncoder::conv_front_end(const buffer<bf16>& mel){
         for (int c = 0; c < MEL; c++)
             x1[(size_t)(f + 1) * MEL + c] = mel[(size_t)c * MEL_FRAMES + f];
     conv1_x.sync_to_device();
-    conv1_mm(buf_up, conv1_x, conv1_w);             // [conv1_m][1280]
+    conv1_mm(buf_up, conv1_x, conv1_w);             // [CONV1_M][D]
     buf_up.sync_from_device();
     PROF_LAP("conv1");
 
@@ -763,7 +763,7 @@ void WhisperEncoder::conv_front_end(const buffer<bf16>& mel){
     memset(x2 + (size_t)(frames + 1) * C, 0, (conv2_x.size() - (size_t)(frames + 1) * C) * sizeof(bf16));
     add_bias_gelu_to(x2 + C, buf_up.data(), conv1_bias_f32.data(), frames, C);
     conv2_x.sync_to_device();
-    conv2_mm(buf_q_o_d, conv2_x, conv2_w);          // [rows][1280]; row t reads conv1 rows 2t-1 .. 2t+1
+    conv2_mm(buf_q_o_d, conv2_x, conv2_w);          // [rows][D]; row t reads conv1 rows 2t-1 .. 2t+1
     buf_q_o_d.sync_from_device();
     PROF_LAP("conv2");
 

@@ -72,7 +72,25 @@ inline aie::vector<bfloat16, m> exp2_bf16_noLUT(aie::vector<bfloat16, m> &x)
 
     aie::vector<bfloat16, m> cur_x = aie::clamp(x, min_value, max_value);
     aie::accum<accfloat, m> Vec_acc = aie::mul(cur_x, exp2_scale);
+#ifdef ATTN_EXP2_MCORR
+    // bf16(log2e) is 0.18% low (a temperature error on every score): add the residue log2e - 1.4453125.
+    Vec_acc = aie::mac(Vec_acc, cur_x, (bfloat16)-0.0026174f);
+#endif
     aie::vector<bfloat16, m> res_temp = aie::exp2<bfloat16>(Vec_acc.template to_vector<float>());
+#ifdef ATTN_EXP2_MCORR
+    // aie::exp2 is linear between integers: y = 2^n (1 + f), up to 6% high mid-way. The mantissa of y is
+    // mb = 1 + f, so scale by c(mb) ~ 2^f / (1 + f) = 1 - k (mb - 1)(2 - mb), evaluated as (k mb - 3k) mb + (1 + 2k).
+    // k = 0.2355 (minimax): 0.5% max. mb = y with its exponent field forced to that of 1.0.
+    constexpr float k = 0.2355f;
+    aie::vector<int16, m> ybits = res_temp.template cast_to<int16>();
+    aie::vector<bfloat16, m> mb = aie::bit_or(aie::bit_and(ybits, aie::broadcast<int16, m>((int16)0x007F)),
+                                              aie::broadcast<int16, m>((int16)0x3F80)).template cast_to<bfloat16>();
+    aie::accum<accfloat, m> h_acc(aie::broadcast<float, m>(-3.0f * k));
+    aie::vector<bfloat16, m> h = aie::mac(h_acc, mb, (bfloat16)k).template to_vector<bfloat16>();
+    aie::accum<accfloat, m> c_acc(aie::broadcast<float, m>(1.0f + 2.0f * k));
+    aie::vector<bfloat16, m> c = aie::mac(c_acc, h, mb).template to_vector<bfloat16>();
+    res_temp = aie::mul(res_temp, c).template to_vector<bfloat16>();
+#endif
 
     return res_temp;
 }

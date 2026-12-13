@@ -5,6 +5,7 @@
 #pragma once
 #include "gemma4e_dflash_flash_detail.hpp"
 #include "dflash_draft.hpp"
+#include "../gemma4e_dflash/mtp_draft.hpp"
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -44,6 +45,11 @@ inline constexpr int kTapLayers[kTaps] = {5, 11, 17, 23, 35};
 
 struct gemma4e_dflash_flash::Impl::Spec {
     dflash_draft_host draft;
+    std::unique_ptr<flm_mtp::mtp_draft> mtp;
+    int mtp_k = flm_mtp::kDefaultDraftTokens;
+    std::vector<bf16> mtp_hidden;       // residual hidden state before final norm of last committed token
+    std::vector<bf16> mtp_verify_hidden;// [kBlock][D] final-layer residual rows from last fused verify
+    std::vector<bf16> ckpt_mtp_hidden;  // saved mtp_hidden at checkpoint() for warm restore()
     bool draft_loaded = false;
     bool env_off = false;               // FLM_DFLASH=0, or no fused verify (see load_draft)
     bool seq_forced = false;            // FLM_DFLASH_VERIFY=seq: speculate with the sequential verify (8 decode passes, debug / reference)
@@ -75,6 +81,7 @@ struct gemma4e_dflash_flash::Impl::Spec {
 
     // adaptive guard (see draft_ready): speculation is only worth it while  AL * t_plain(ctx) > margin * t_cycle(ctx)
     bool guard_off = false;
+    bool guard_deterministic = false;   // seeded request: the guard is off (always speculate), so the schedule is the same every run
     double ema_al = 2.6;                // running mean of tokens per cycle, optimistic at the start of every request
     int plain_since = 0;                // plain steps since the last speculative cycle (probe trigger)
     // measured costs (ms, running means; 0 = not measured yet: the fitted model of draft_ready is used instead)

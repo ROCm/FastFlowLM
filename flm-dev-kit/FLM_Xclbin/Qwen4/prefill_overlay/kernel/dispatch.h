@@ -58,7 +58,29 @@ extern "C" {
                     rtp_i + RTP_DQ_K_DIV_K, rtp_i + RTP_DQ_ACT);
 #endif
             }
+        } else if (op == OP_DQX) {
+            // the x ring's DMA chain starts again at its first BD after a switch; between runs of dqx it
+            // carries on where the last call left it (a call's chunk count is no multiple of the ring size)
+            if (switched) rtp_v[RTP_DQX_RING] = 0;
+            for (int c = 0; c < calls; c++) {
+#if DQ_EVEN
+                dq::dequant_mm_xe(
+                    at_byte<bfloat16>(arena, CT_DQ_E_Y0), at_byte<bfloat16>(arena, CT_DQ_E_Y1),
+                    at_byte<bfloat16>(arena, CT_DQ_E_X0),
+                    at_byte<uint8>(arena, CT_DQ_E_QW0), at_byte<uint8>(arena, CT_DQ_E_QW1),
+                    at_byte<uint8>(arena, CT_DQ_E_WS), at_byte<uint8>(other, CT_DQ_O_WS),
+                    at_byte<float>(arena, CT_DQ_E_Y_ACC),
+                    rtp_i + RTP_DQ_K_DIV_K, rtp_i + RTP_DQ_ACT, rtp_i + RTP_DQX_RING);
+#else
+                dq::dequant_mm_xo(
+                    at_byte<bfloat16>(arena, CT_DQ_O_Y0), at_byte<bfloat16>(arena, CT_DQ_O_Y1),
+                    at_byte<bfloat16>(arena, CT_DQ_O_X0),
+                    at_byte<uint8>(other, CT_DQ_E_QW0), at_byte<uint8>(other, CT_DQ_E_QW1),
+                    at_byte<uint8>(other, CT_DQ_E_WS), at_byte<uint8>(arena, CT_DQ_O_WS),
+                    at_byte<float>(arena, CT_DQ_O_Y_ACC),
+                    rtp_i + RTP_DQ_K_DIV_K, rtp_i + RTP_DQ_ACT, rtp_i + RTP_DQX_RING);
+#endif
+            }
         }
-        (void)switched;
     }
 }

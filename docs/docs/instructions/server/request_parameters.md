@@ -162,6 +162,7 @@ What `seed` does:
 - **It applies to its own request only.** The sampler's random generator restarts from the seed when the request starts. A request without `seed` gets a generator seeded from the clock.
 - **The [penalty window](#-the-penalty-window) starts empty**, as it does for every request, so the same seeded request samples the same way whatever ran before it.
 - **The other sampling fields come from the request or the model's defaults**, never from an earlier request, so two calls with the same fields and `seed` give the same text.
+- **Speculative models speculate on a fixed schedule.** On the DFlash and MTP tags (`nemotron3.5-bolt-dflash*`, `gemma4-mtp:e4b`, `gemma4e-mtp-flash:e4b`), a seeded request always speculates. The adaptive guard, which would otherwise pause speculation when it isn't paying off based on live timings, is off for it, so the same request takes the same steps every time. On text the draft predicts poorly, a seeded request can decode a little slower than an unseeded one.
 
 There is no `system_fingerprint` to compare: non-streaming responses have none, and each stream gets a random one.
 
@@ -276,7 +277,7 @@ Before generating, FLM reads the prompt into the model's KV cache. This is the *
 
 | Models | `max_prefill_len` |
 |---|---|
-| Flash models (`gemma4e-flash:*`, `nemotron3.5-bolt-dflash-flash:e4b`, `qwen3vl-flash:4b`) | 1024 |
+| Flash models (`gemma4e-flash:*`, `gemma4e-mtp-flash:e4b`, `nemotron3.5-bolt-dflash-flash:e4b`, `qwen3vl-flash:4b`) | 1024 |
 | `hy-mt2-flash:1.8b`, `hy-mt3-flash:1.8b`, every other chat model | 4096 |
 
 **`max_prefill_len` is not a limit on the prompt.** A longer prompt just takes more chunks. A 32,000-token prompt on a model with 4096-token chunks is read in eight passes, seven of 4096 tokens and one of 3,328, and the server log shows each one:

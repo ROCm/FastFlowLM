@@ -1,0 +1,13 @@
+{
+    "q4nx_config": {
+        "row_block_size": 32,
+        "col_block_size": 256,
+        "parallel_size": 32,
+        "keep_block_in_2D": true
+    },
+    "default_tensor_type": "Q4_K",
+    "mtp_config": {
+        "matrix_layout": "n32_k256_kmajor",
+        "note": "Gemma4 E2B/E4B MTP Assistant (HF BF16 safetensors) -> mtp_weight.q4nx. Linear matrices are BF16 tiles [N/32, K/256, 256, 32]; the tied embedding/head stays row-major BF16 [262144, 256]; norms and layer scalars stay 1D BF16; token_ordering stays 1D I64."
+    }
+}

@@ -1337,6 +1337,7 @@ void AutoModel::save_request_settings() {
 /// \note Recreates the sampler, so its penalty window starts empty and, without a seed, its
 ///       random generator is seeded from the clock
 void AutoModel::restore_request_settings() {
+    this->seeded_request_ = false;
     sampler_config config = this->loaded_sampler_config;
     this->set_sampler(config);
     this->configure_parameter("enable_think", this->loaded_thinking);
@@ -1572,6 +1573,7 @@ void AutoModel::set_penalty_window(int penalty_window) {
 void AutoModel::set_seed(uint64_t seed) {
     this->sampler->set_seed(seed);
     this->sampler->reset_penalties();
+    this->seeded_request_ = true;
 }
 
 /// \brief Start the ttft timer

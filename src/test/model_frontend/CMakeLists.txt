@@ -198,10 +198,11 @@ target_compile_definitions(test_model_frontend PRIVATE
 add_dependencies(test_model_frontend fake_embedding_extension)
 
 # Exercise the real embedding HTTP handler with a borrowed fake device and no
-# built-in embedding model. This also keeps the limited-model declarations built.
+# built-in embedding model. FLM_NO_AUDIO keeps the Whisper headers out of
+# rest_handler.hpp and the text-only build's declarations built.
 target_include_directories(test_model_frontend PRIVATE
     "${FLM_SOURCE_DIR}/server" "${FLM_SOURCE_DIR}/pull")
-target_compile_definitions(test_model_frontend PRIVATE FASTFLOWLM_LINUX_LIMITED_MODELS)
+target_compile_definitions(test_model_frontend PRIVATE FLM_NO_AUDIO)
 find_package(Threads REQUIRED)
 target_link_libraries(test_model_frontend PRIVATE Threads::Threads)
 

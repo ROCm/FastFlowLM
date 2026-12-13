@@ -269,6 +269,29 @@
                 }
             }
         },
+        "whisper": {
+            "medium": {
+                "name": "Whisper-Medium-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Whisper-Medium-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Whisper-Medium-NPU2/tree/main",
+                "size": 800000000,
+                "flm_min_version": "1.0.16",
+                "files": [
+                    "config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "model.q4nx"
+                ],
+                "default_context_length": 448,
+                "details": {
+                    "format": "NPU2",
+                    "family": "whisper",
+                    "think": false,
+                    "parameter_size": "0.8B",
+                    "quantization_level": "Q4_1"
+                }
+            }
+        },
         "gemma3": {
             "270m": {
                 "name": "Gemma3-270M-NPU2",

@@ -129,11 +129,11 @@ bool gemma4e_dflash::Impl::verify_load() {
     Spec& S = *this->spec;
     const char* mode = std::getenv("FLM_DFLASH_VERIFY");
     const std::string m = mode ? mode : "";
-    if (m == "seq") {
+    if (!S.mtp && m == "seq") {
         header_print("FLM", "gemma4e_dflash: FLM_DFLASH_VERIFY=seq, sequential verify");
         return false;
     }
-    S.verify_check = (m == "check");
+    S.verify_check = !S.mtp && (m == "check");
     if (this->npu->is_preemption_enabled()) {
         header_print("FLM", "gemma4e_dflash: preemption enabled, sequential verify");
         return false;
@@ -522,7 +522,7 @@ void gemma4e_dflash::Impl::verify_prepare(int ctx0) {
         // fixed in verify_gen_seq by the token ledger; FLM_Xclbin/Gemma4/verify_decoding/notes/hang_rootcause.md).
         static const long long reload_every = std::getenv("FLM_DFLASH_VERIFY_RELOAD") ? std::atoll(std::getenv("FLM_DFLASH_VERIFY_RELOAD")) : 0;
         static const int per_cycle = std::getenv("FLM_DFLASH_VERIFY_NLAYERS") ? std::atoi(std::getenv("FLM_DFLASH_VERIFY_NLAYERS")) : (int)num_hidden_layers;
-        if (reload_every > 0 && V.runs_since_load + per_cycle > reload_every) {
+        if (!S.mtp && reload_every > 0 && V.runs_since_load + per_cycle > reload_every) {
             auto tr = clk::now();
             V.open_context();
             static const bool dbg_r = std::getenv("FLM_DFLASH_DEBUG") != nullptr;
@@ -675,12 +675,14 @@ const bf16* gemma4e_dflash::Impl::verify_fused(int last_token, const int* drafts
 
     // ---- taps ----
     t0 = clk::now();
-    for (int t = 0; t < kTaps; t++) V.xbo[kTapLayers[t] + 1].sync_from_device();
+    if (!S.mtp)
+        for (int t = 0; t < kTaps; t++) V.xbo[kTapLayers[t] + 1].sync_from_device();
     for (int i = 0; i <= n_drafts; i++) {
         const long long p = (long long)ctx0 + i;
         if (S.tap_hi != p) { S.tap_lo = S.tap_hi = p; }
-        for (int t = 0; t < kTaps; t++)
-            std::memcpy(S.tap_ring.data() + ((size_t)(p % kRing) * kTaps + t) * D, V.xbo[kTapLayers[t] + 1].data() + (size_t)i * D, (size_t)D * sizeof(bf16));
+        if (!S.mtp)
+            for (int t = 0; t < kTaps; t++)
+                std::memcpy(S.tap_ring.data() + ((size_t)(p % kRing) * kTaps + t) * D, V.xbo[kTapLayers[t] + 1].data() + (size_t)i * D, (size_t)D * sizeof(bf16));
         S.tap_hi = p + 1;
         if (S.tap_hi - S.tap_lo > kRing) S.tap_lo = S.tap_hi - kRing;
         S.ids.push_back(tok[i]);
@@ -692,6 +694,8 @@ const bf16* gemma4e_dflash::Impl::verify_fused(int last_token, const int* drafts
     t0 = clk::now();
     if (dbg) std::fprintf(stderr, "[verify] lm_head_8\n");
     V.xbo[num_hidden_layers].sync_from_device();
+    if (S.mtp)
+        S.mtp_verify_hidden.assign(V.xbo[num_hidden_layers].data(), V.xbo[num_hidden_layers].data() + (size_t)kL * D);
     lm8_pack(V.lm8_x.data(), V.xbo[num_hidden_layers].data(), S.target_norm.data(), (int)D);
     V.lm8_x.sync_to_device();
     V.lm8(V.lm8_y, this->lm_head_weights, V.lm8_x);

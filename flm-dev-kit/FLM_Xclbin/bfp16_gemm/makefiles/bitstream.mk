@@ -36,7 +36,7 @@ ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	@# the host sequence programs the memtile weight path on descriptors / locks the design leaves free
-	@python3 ${HOME_DIR}/check_memtile_bds.py ${@D}
+	@python3 ${HOME_DIR}/check_memtile_bds.py ${@D} $(if $(filter 1,$(GLU)),--glu)
 	mkdir -p build/$(MODEL_TYPE)/xclbins
 	cp ${@} build/$(MODEL_TYPE)/xclbins/
 	@# the test host's seq_gen.hpp CT_RTP_ADDR

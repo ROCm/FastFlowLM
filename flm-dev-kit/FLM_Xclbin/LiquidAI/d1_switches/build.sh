@@ -1,0 +1,57 @@
+#!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+#
+# The control-packet switches of the d1 prompt pass (see ../../../FLM_DLL/detail/lfm3_npu/d1_launch.hpp): the acc16
+# prompt matmul (dequant_mm_bfp16_acc16_512x1024, MODEL_TYPE TEXT_W16) and the set / sliding-window attention
+# (LiquidAI/d1_set_attention) built as aie2p-launchlib packages, and from them the warm switches mm -> attn and
+# attn -> mm, packed into one file, d1.switches.
+#
+#   build.sh <out dir>        out/: d1.switches, d1_switches_base.xclbin (the mm build's xclbin)
+#
+# Each app is built from a copy of its unit (the unit's `make kernel`, its iron/ design with the unit's IRON_ARGS,
+# aiecc with the unit's bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees are left alone; the
+# toolchain is the one on PATH (the aie-build image, or the environment of FLM_Xclbin/README.md). The switches load the
+# mm app cold (cold_mm), so the engine's base hardware context only has to be an xclbin with the same partition.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+X=$(cd "$HERE/../.." && pwd)
+LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
+OUT=$(mkdir -p "$1" && cd "$1" && pwd)
+WORK=$(dirname "$OUT")/work
+FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
+MM_UNIT=dequant_mm_bfp16_acc16_512x1024
+
+# build_one APP UNIT IRON_SCRIPT EXTRA_AIECC_FLAGS MAKE_VARS [IRON_ARGS...]
+build_one() {
+    local app=$1 src=$X/$2 script=$3 extra=${4:-} vars=${5:-}
+    shift 5
+    local unit=$WORK/src_$app out=$WORK/$app
+    echo "== $app ($src) $vars"
+    mkdir -p "$unit"
+    (cd "$src" && tar cf - --exclude=./build --exclude='*.exe' --exclude='*.log' .) | (cd "$unit" && tar xf -)
+    (cd "$unit" && make kernel $vars)
+    mkdir -p "$out"
+    python3 "$unit/iron/$script" "$@" > "$out/design.mlir"
+    cp "$unit"/build/*/kernel/*.o "$out/" 2>/dev/null || cp "$unit"/build/kernel/*.o "$out/"
+    (cd "$out" && aiecc.py $FLAGS $extra --aie-generate-xclbin --xclbin-name="$app.xclbin" \
+        --aie-generate-txn --txn-name="${app}_txn.mlir" design.mlir)
+    # aiecc names the ELFs main_core_C_R.elf; make_package.py wants core_C_R.elf
+    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
+}
+
+rm -rf "$WORK" && mkdir -p "$WORK"
+build_one mm $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" MODEL_TYPE=TEXT_W16 TEXT_W16
+# the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
+python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"
+build_one attn LiquidAI/d1_set_attention attn_aie.py "" ""
+
+python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" attn="$WORK/attn"
+
+# The switch generator needs no NPU and no XRT. Only the switches the engine takes (d1_launch.hpp names).
+${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$HERE/switch_files.cpp" -o "$WORK/switch_files"
+"$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps mm,attn --pairs mm:attn,attn:mm --file d1.switches
+
+# The base xclbin the switches were built against (the engine's mm context is this unit's xclbin).
+cp "$WORK/mm/mm.xclbin" "$OUT/d1_switches_base.xclbin"
+ls -l "$OUT"

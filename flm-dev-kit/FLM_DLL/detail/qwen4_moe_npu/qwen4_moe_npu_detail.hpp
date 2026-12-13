@@ -139,7 +139,7 @@ struct qwen4_moe_npu::Impl {
     } sc;
     // Adaptive guard (see guard_allows): a cycle is only worth it while it commits more tokens than plain decoding would
     // in its time. FLM_DFLASH_GUARD=0 always speculates.
-    static constexpr double GUARD_START = 3.0, GUARD_BREAK_EVEN = 2.6;
+    static constexpr double GUARD_START = 3.0, GUARD_BREAK_EVEN = 1.9;
     struct spec_guard_t {
         bool off = false;
         double ema_tokens = GUARD_START;   // running mean of the tokens a full block commits, optimistic per prompt

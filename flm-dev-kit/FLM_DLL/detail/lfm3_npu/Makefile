@@ -120,6 +120,9 @@ harness: all
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/lfm3_engine_run tools/lfm3_engine_run.cpp \
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -llfm3_npu -lq4_npu_eXpress -lgemm -ldequant -lmha $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/d1_engine_run tools/d1_engine_run.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -llfm3_npu -lq4_npu_eXpress -lgemm -ldequant -lmha $(LDFLAGS) \
+		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 
 
 -include $(DEPS)

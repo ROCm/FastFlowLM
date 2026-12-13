@@ -85,6 +85,9 @@ inline size_t hid_tile_offset_share(uint32_t g8, uint32_t kt, uint32_t channels)
 }
 
 // rows a multiple of 512, Din of 256, Dout (weight rows) of 1024, or of 512 and >= 1536 when act != 3 / 5;
+// one k half of the pre-packed bf16 weights of 128 columns (VISION / TEXT_W16 builds, see acc16_pack_w16)
+static constexpr uint32_t W16_HALF_BYTES = 4 * 16 * 4 * TILE_BYTES + 128 * 2;   // 18688
+
 // offsets in bytes (w, x) / elements (y); y_pitch = y row pitch in elements (0: Dout)
 //   act 0 none, 1 silu, 2 gelu: y[:, n] = act(x . w[n])
 //   act 3 GLU: weights in slabs [up 512 | gate 512]; y[:, glu_col(512 s + i)] = silu(x . gate_i) * (x . up_i) of slab s
@@ -95,14 +98,17 @@ inline size_t hid_tile_offset_share(uint32_t g8, uint32_t kt, uint32_t channels)
 //   Dout % 1024 == 512: per 512 rows a first round computes columns 0-511 (core columns 0-3, memtiles 0-3);
 //   core columns 4-7 repeat that work and memtiles 4-7 write it to columns 1024-1535, which the same shim
 //   channel overwrites in the next round. The full rounds then cover columns 512 ..
+//   w16: the TEXT_W16 build, weights of acc16_pack_w16 (act 3 / 5: of acc16_pack_w16_glu) instead of Q4_K
 // share: for the SHARE build (same weights and rounds; x, y and act 5 / x_hid patterns as above, GLU columns of
-// glu_col_share)
+// glu_col_share); Q4_K weights only (not with w16)
 inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const uint32_t Din, const uint32_t Dout,
                                  const size_t w_offset, const size_t y_offset, const int act, const size_t x_offset = 0,
-                                 uint32_t y_pitch = 0, const bool x_hid = false, const bool share = false) {
+                                 uint32_t y_pitch = 0, const bool x_hid = false, const bool w16 = false,
+                                 const bool share = false) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     const bool glu = act == 3 || act == 5, half = Dout % ROUND_N == 512;
     assert(rows % ROUND_M == 0 && Din % K_SLICE == 0 && act >= 0 && act <= 5 && act != 4);
+    assert(!(share && w16));
     assert(Dout % ROUND_N == 0 || (half && !glu && Dout >= 3 * 512));
     assert(!x_hid || Din / K_SLICE <= 64);   // the slices are the x BD's repeat count
     if (y_pitch == 0) y_pitch = Dout;
@@ -127,11 +133,22 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
         const uint32_t bd_offset = (round % 2) * 8;
         const npu_bd_id y_bd = npu_bd_id(0 + bd_offset), x_bd = npu_bd_id(1 + bd_offset), w_bd = npu_bd_id(2 + bd_offset);
         for (uint32_t c = 0; c < 8; c++) {
-            // per k slice the 4 blocks in order (first pair: blocks 0, 1; second pair: blocks 2, 3)
-            const uint32_t w_word = (uint32_t)(w_offset / 4) + pair(c) * pair_all_k;
-            seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[c], w_bd, it_channel_1,
-                {0, 0, 0, w_word}, {slices, 2, 4, pair_words / 4}, {pair_words, pair_step * pair_all_k, pair_words / 4, 1},
-                -1, 0, false, aggressive_cache);
+            if (w16) {
+                // the 128-row group of the column's pairs (GLU: acc16_pack_w16_glu put up pair p and gate pair p + 8
+                // of a slab into group 8 (p / 16) + p % 16)
+                const uint32_t p = pair(c), group = glu ? 8 * (p / 16) + p % 16 : p / 2;
+                const uint32_t slice_words = 2 * W16_HALF_BYTES / 4;
+                const uint32_t w_word = (uint32_t)(w_offset / 4) + group * slices * slice_words;
+                seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[c], w_bd, it_channel_1,
+                    {0, 0, 0, w_word}, {1, slices, 16, slice_words / 16}, {0, slice_words, slice_words / 16, 1},
+                    -1, 0, false, aggressive_cache);
+            } else {
+                // per k slice the 4 blocks in order (first pair: blocks 0, 1; second pair: blocks 2, 3)
+                const uint32_t w_word = (uint32_t)(w_offset / 4) + pair(c) * pair_all_k;
+                seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[c], w_bd, it_channel_1,
+                    {0, 0, 0, w_word}, {slices, 2, 4, pair_words / 4}, {pair_words, pair_step * pair_all_k, pair_words / 4, 1},
+                    -1, 0, false, aggressive_cache);
+            }
             if (share) {
                 // memtile c: rows 256 (c % 2) .., the columns of core columns 2 a, 2 a + 1 (a = c / 2)
                 const uint32_t a = c / 2, ycol = col(2 * a) + 256 * (a % 2);
@@ -286,7 +303,6 @@ inline void gen_dequant_mm_conv(npu_sequence* seq, const uint32_t rows, const ui
 // Per 128 output columns p and 256 k slice s, two k halves kh of W16_HALF_BYTES: the 4 half regions of the
 // cores' w (block b = columns 128 p + 32 b ..: [kt 16][n8 4] tiles of 8 weight rows x 8 k, one bfp16 block per
 // row) followed by the 128 bf16 biases of the columns.
-static constexpr uint32_t W16_HALF_BYTES = 4 * 16 * 4 * TILE_BYTES + 128 * 2;   // 18688
 inline size_t w16_bytes(uint32_t Din, uint32_t Dout) { return (size_t)Dout / 128 * (Din / K_SLICE) * 2 * W16_HALF_BYTES; }
 
 // w bf16 [Dout][Din] (row major), bias bf16 [Dout] (nullptr: zero) -> dst of w16_bytes(Din, Dout)
@@ -312,6 +328,22 @@ inline void acc16_pack_w16(uint8_t* dst, const T* w, const T* bias, uint32_t Din
                 T* bh = (T*)(h + 4 * 16 * 4 * TILE_BYTES);
                 for (uint32_t n = 0; n < 128; n++) bh[n] = bias ? bias[128 * p + n] : T(0.0f);
             }
+}
+
+// GLU weights (slabs [up 512 | gate 512], act 3 / 5 of the TEXT_W16 build): packed as acc16_pack_w16 with the rows
+// reordered so that 128-row group 8 s + c holds up rows 1024 s + 64 c .. and gate rows 1024 s + 512 + 64 c ..
+// (the 64 channels of core column c, as the Q4_K pairs c and c + 8 of the text build)
+template <typename T>
+inline void acc16_pack_w16_glu(uint8_t* dst, const T* w, uint32_t Din, uint32_t Dout) {
+    assert(Dout % 1024 == 0);
+    std::vector<T> p((size_t)Dout * Din);
+#pragma omp parallel for
+    for (uint32_t r = 0; r < Dout; r++) {
+        const uint32_t g = r / 128, s = g / 8, c = g % 8, i = r % 128;
+        const uint32_t src = 1024 * s + (i < 64 ? 0 : 512) + 64 * c + i % 64;
+        memcpy(&p[(size_t)r * Din], &w[(size_t)src * Din], Din * sizeof(T));
+    }
+    acc16_pack_w16(dst, p.data(), (const T*)nullptr, Din, Dout);
 }
 
 // weight (row, k) as the cores see it (for references)

@@ -43,6 +43,23 @@ order (`kernel/dq/q4_core.h`).
 * **fused GLU** (act 3): an array column takes 32 gate rows and the matching 32
   up rows and writes `silu(gate) * up`.
 
+### dqx: x as bfp16 A tiles
+
+The `dqx` op is dq with x already converted on the host into the bfp16 A tiles
+the cores multiply (`host/xbfp.hpp`: blocks of one row's 8 k, a shared exponent
+byte and 8 int8 mantissas, rounded exactly as the cores' `conv_even` does). x
+then takes 1.78x fewer bytes and the cores skip the conversion; y is bit for bit
+dq's. A core takes x through a ring of 3 chunks of 16 rows x 128 k (2304 B) at
+its x0, whose position (RTP 9) the core keeps across calls and resets after a
+switch. Same weights, y, routes for w and y, and rules as dq.
+
+* job x layout: `[Din / 512 k tiles][NB 16-row blocks][64 k8][16 rows][9 B]`
+  at `dq_job::xb_off`, NB = `xb_nb` (a run of many jobs packs each job's rows on
+  their own, so no k-tile stride exceeds the shim's)
+* the NPU time of the 40 layers' products at 2048 tokens: dq 1365 ms, dqx
+  1217-1229 ms
+* a switch between dq and dqx (or any full switch) costs about 260 us
+
 ### Where the weights are
 
 An array column computes one *group* per pass: 64 output rows, or 32 GLU
@@ -70,7 +87,7 @@ the same way.
 * **base xclbin** (`iron/overlay_aie.py base`): per core an *arena*
   (`iron/layout.py`), an RTP block and an op lock; per mem tile an arena; the core
   programs. No routes, no DMA chains.
-* **op variant** (`overlay_aie.py dq`): base + the op's locks, chains and routes
+* **op variants** (`overlay_aie.py dq`, `dqx`): base + the op's locks, chains and routes
   (`iron/dq_tiles.py`). Never run: `aiecc --aie-generate-txn` dumps its load-time
   configuration as register writes, `tools/extract_txn2.py` turns it into
   `host/op_configs.hpp`. `tools/check_memtile_bds.py` checks that the mem tile
@@ -101,7 +118,11 @@ export PEANO_INSTALL_DIR=/path/to/llvm-aie   # the pinned Peano
 source ../../setup.sh   # FLM_Xclbin/setup.sh
 make            # kernels, base xclbin, txn dump, op table (+ checks), run.exe
 ./run.exe       # --iters N (timing), --soak N (dispatches per case), --quick (checks only)
+./run.exe --xbfp   # the same with dqx, after checking every case bit for bit against dq
 ```
+
+`DQ_SWTIME=1` also times an op switch; `DQ_SWEEP=1` the experts' time per
+expert against their row count.
 
 `run.exe` packs random q4nx weights the way the decode engine does and checks
 
@@ -113,7 +134,8 @@ make            # kernels, base xclbin, txn dump, op table (+ checks), run.exe
 3. a soak: 200 dispatches per case, cases and row counts shuffled;
 4. speed, and one layer's experts at 2048 tokens.
 
-Result 2026-12-04: PASSED, soak 1800 / 1800.
+Result 2026-12-04: PASSED, soak 1800 / 1800. 2026-12-10 `--xbfp`: all nine
+products at 2048 and 200 rows dqx == dq bit for bit.
 
 ## Peano
 
