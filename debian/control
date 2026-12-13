@@ -22,5 +22,6 @@ Standards-Version: 4.7.3
 Package: fastflowlm
 Architecture: amd64
 Depends: ${shlibs:Depends}, ${misc:Depends}, ${flm:RuntimeDepends}
+Recommends: ${flm:RuntimeRecommends}
 Description: FastFlowLM CLI
  FastFlowLM runtime and CLI.
