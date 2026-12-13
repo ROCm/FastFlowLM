@@ -133,6 +133,13 @@ Allocation and device errors are separate hard failures. PSS does not bound
 pinned device buffer bytes, and available memory is not a device allocation
 guarantee.
 
+In a memory-capped container, buffered verification of a large model can
+itself charge file cache to the benchmark cgroup. On filesystems that support
+Linux direct I/O, `--direct-model-hash` reads and hashes every LFS model byte
+without populating that cache. Failure to read or a digest mismatch still
+blocks execution. This does not evict already resident pages or change the
+admission limits; process-cold does not imply a cold filesystem cache.
+
 Samples are taken every 0.5 s, with rates computed from monotonic elapsed
 time and Linux's actual base page size. Evaluate non-overlapping windows of
 at least 3 s, and stop on **two consecutive windows** over any limits below.

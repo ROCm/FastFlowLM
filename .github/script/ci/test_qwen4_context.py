@@ -1,5 +1,6 @@
 """CPU-only fixtures for the opt-in Qwen4 context benchmark."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -165,6 +166,17 @@ class Cli(unittest.TestCase):
             (root / "model.q4nx").write_bytes(b"bad! weights")
             with self.assertRaisesRegex(bench.Problem, "pin mismatch"):
                 bench.pinned_package("mock:base", root, cat, listing)
+
+    def test_direct_model_hash_checks_the_full_file_including_unaligned_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "weights"
+            path.write_bytes(b"abc\x00" * (1024 * 1024) + b"unaligned final read")
+            try:
+                self.assertEqual(bench.direct_model_hash(path), bench.file_hash(path))
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+                    raise
+                self.skipTest("fixture filesystem does not support direct reads")
 
     def test_execution_requires_loopback_only_before_device_or_binary_access(self):
         args = SimpleNamespace(authorize_idle_npu=True, target_dir=Path("/target"), draft_dir=Path("/draft"),

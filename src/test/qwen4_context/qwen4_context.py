@@ -9,6 +9,7 @@ import hashlib
 import http.client
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -446,7 +447,30 @@ def file_hash(path, algorithm="sha256", git_blob=False):
     return digestor.hexdigest()
 
 
-def pinned_package(tag, path, catalog, entries):
+def direct_model_hash(path):
+    digestor = hashlib.sha256()
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    try:
+        before = os.fstat(fd)
+        offset = 0
+        with mmap.mmap(-1, 4 * 1024 * 1024) as block:
+            while offset < before.st_size:
+                count = os.preadv(fd, [block], offset)
+                if count <= 0 or offset + count > before.st_size:
+                    raise OSError("unexpected length during direct model hash")
+                with memoryview(block)[:count] as view:
+                    digestor.update(view)
+                offset += count
+        after = path.stat()
+        if (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
+                after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns, after.st_size):
+            raise OSError("model changed during direct hash")
+        return digestor.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def pinned_package(tag, path, catalog, entries, *, direct=False):
     family, size = tag.split(":")
     meta = next(section[family][size] for section in catalog.values()
                 if isinstance(section, dict) and family in section and size in section[family])
@@ -459,7 +483,11 @@ def pinned_package(tag, path, catalog, entries):
             raise Problem("blocked", f"missing or wrong-size pinned {tag} artifact: {name}")
         oid = entry.get("lfs", {}).get("oid") or entry["oid"]
         algo = "sha256" if "lfs" in entry else "sha1"
-        value = file_hash(p, algo, git_blob=algo == "sha1")
+        try:
+            value = (direct_model_hash(p) if direct and algo == "sha256" else
+                     file_hash(p, algo, git_blob=algo == "sha1"))
+        except OSError as exc:
+            raise Problem("blocked", f"could not read pinned {tag} artifact {name} for hashing (errno {exc.errno})") from exc
         if value != oid:
             raise Problem("blocked", f"pin mismatch for {tag}: {name}")
         files[name] = {"oid": oid, "algorithm": "git-blob-sha1" if algo == "sha1" else algo,
@@ -482,8 +510,9 @@ def verify_bundle(args, binary_sha):
         if hashes[name] != file_hash(stock) or git("diff", "HEAD", "--", f"src/{name}") != "":
             raise Problem("blocked", f"bundle {name} differs from the pinned checkout")
         result.update(json.loads(candidate.read_text()))
-    _, base = pinned_package(BASE, args.target_dir, catalog, entries)
-    draft_meta, draft = pinned_package(DRAFT, args.draft_dir, catalog, entries)
+    direct = getattr(args, "direct_model_hash", False)
+    _, base = pinned_package(BASE, args.target_dir, catalog, entries, direct=direct)
+    draft_meta, draft = pinned_package(DRAFT, args.draft_dir, catalog, entries, direct=direct)
     folder = draft_meta["xclbin_folder"]
     overlays = {}
     for name in OVERLAYS:
@@ -498,6 +527,7 @@ def verify_bundle(args, binary_sha):
             "draft": {"tag": DRAFT, "files": draft}, "overlay_folder": folder,
             "overlays_sha256": overlays, "prefill_chunk": draft_meta["max_prefill_len"],
             "package_bytes": sum(v["bytes"] for v in [*base.values(), *draft.values()]),
+            "model_hash_io": "direct_lfs" if direct else "buffered",
             "build": {key: lock.get("build", {}).get(key, "unknown") for key in
                       ("compiler", "cmake", "container_digest", "mlir_aie", "peano")},
             "runtime_versions": {key: lock.get("runtime_versions", {}).get(key, "unknown") for key in
@@ -987,6 +1017,8 @@ def arguments(argv):
     parser.add_argument("--strict-swap", action="store_true", help="abort on any sampled system swap I/O")
     parser.add_argument("--allow-pinned-template", action="store_true",
                         help="use the pinned text template when the frontend explicitly lacks prompt diagnostics")
+    parser.add_argument("--direct-model-hash", action="store_true",
+                        help="verify every LFS model byte via Linux direct I/O without filling page cache")
     parser.add_argument("--execute", action="store_true", help="opt in to starting the verified binary")
     parser.add_argument("--authorize-idle-npu", action="store_true", help="attest permission and exclusive NPU access")
     for path in ("target-dir", "draft-dir", "assets", "artifact-lock"):
