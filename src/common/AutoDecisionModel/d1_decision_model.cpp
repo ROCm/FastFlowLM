@@ -9,17 +9,14 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <set>
-#include <sstream>
 
 #include "AutoDecisionModel/auto_decision_model.hpp"   // DecisionReply
+#include "AutoDecisionModel/d1_media.hpp"
 #include "AutoDecisionModel/decision_audio.hpp"
 #include "AutoDecisionModel/decision_image.hpp"
-#include "audio/audio_decoder.hpp"
-#include "build_features.hpp"
-#include "decision/d3_contract.hpp"                    // smart_resize, data URLs, base64
+#include "decision/d3_contract.hpp"                    // smart_resize
 #include "models/d1/flm/aie2p/d1_npu.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "tokenizer/tokenizer.hpp"
@@ -29,41 +26,8 @@ namespace {
 
 namespace d1 = flm::d1;
 using flm::d3::PyValue;
-
-std::string read_text(const std::filesystem::path& p) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open " + p.string());
-    std::stringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
-
-/// The reply body: json.dumps of the package's answer dict (ints stay ints, key order kept).
-nlohmann::ordered_json to_json(const PyValue& v) {
-    switch (v.kind) {
-        case PyValue::Kind::Null: return nullptr;
-        case PyValue::Kind::Bool: return v.b;
-        case PyValue::Kind::Int:
-            try {
-                return std::stoll(v.text);
-            } catch (const std::out_of_range&) {
-                return std::stod(v.text);
-            }
-        case PyValue::Kind::Float: return v.f;
-        case PyValue::Kind::String: return v.text;
-        case PyValue::Kind::Array: {
-            auto a = nlohmann::ordered_json::array();
-            for (const auto& x : v.items) a.push_back(to_json(x));
-            return a;
-        }
-        case PyValue::Kind::Object: {
-            auto o = nlohmann::ordered_json::object();
-            for (const auto& [k, x] : v.members) o[k] = to_json(x);
-            return o;
-        }
-    }
-    return nullptr;
-}
+using flm::d1_media::read_file;
+using flm::d1_media::to_json;
 
 /// The bytes of every token of a ByteLevel vocabulary (GPT-2's byte alphabet undone); an added token is its content.
 std::vector<std::string> vocabulary_bytes(const nlohmann::json& tokenizer) {
@@ -98,13 +62,6 @@ std::vector<std::string> vocabulary_bytes(const nlohmann::json& tokenizer) {
     return out;
 }
 
-/// A waveform sample: a JSON number (not a bool).
-float sample(const PyValue& v) {
-    if (v.kind == PyValue::Kind::Float) return static_cast<float>(v.f);
-    if (v.kind == PyValue::Kind::Int) return static_cast<float>(std::stod(v.text));
-    throw d1::RequestError("a waveform is a list of numbers, or a list of channels (or of frames) of numbers");
-}
-
 }  // namespace
 
 D1DecisionModel::D1DecisionModel(flm_rt::device* npu_device_inst, std::string model_tag)
@@ -118,13 +75,13 @@ void D1DecisionModel::load_model(const std::string& model_path, bool enable_pree
     header_print("FLM", "Loading decision model: " << model_path);
 
     // the contract: config.json's d1_* keys, the tokenizer's specials and the calibration
-    const std::string tokenizer_text = read_text(root / "tokenizer.json");
+    const std::string tokenizer_text = read_file(root / "tokenizer.json");
     const auto tokenizer_json = nlohmann::json::parse(tokenizer_text);
     token_bytes_ = vocabulary_bytes(tokenizer_json);
-    auto tokenizer_config = flm::d3::parse_json(read_text(root / "tokenizer_config.json"));
+    auto tokenizer_config = flm::d3::parse_json(read_file(root / "tokenizer_config.json"));
     const auto added = flm::d3::parse_json(tokenizer_json.value("added_tokens", nlohmann::json::array()).dump());
-    d1::Config cfg = d1::Config::load(flm::d3::parse_json(read_text(root / "config.json")), tokenizer_config, added,
-                                      flm::d3::parse_json(read_text(root / "calibration.json")));
+    d1::Config cfg = d1::Config::load(flm::d3::parse_json(read_file(root / "config.json")), tokenizer_config, added,
+                                      flm::d3::parse_json(read_file(root / "calibration.json")));
     tokenizer_ = std::make_unique<Tokenizer>(model_path);
     contract_ = std::make_unique<d1::Contract>(
         std::move(cfg), [this](const std::string& s) { return tokenizer_->encode(s); },
@@ -148,7 +105,7 @@ void D1DecisionModel::load_model(const std::string& model_path, bool enable_pree
     // pictures: the vision tower's weights, and the processor the package records (the one this host code is)
     if (fs::exists(root / "vision_weight.q4nx")) {
         namespace di = flm::decision_image;
-        const auto pc = nlohmann::json::parse(read_text(root / "processor_config.json"));
+        const auto pc = nlohmann::json::parse(read_file(root / "processor_config.json"));
         const auto& ip = pc.at("image_processor");
         const bool same = ip.value("patch_size", 0) == di::PATCH_SIZE && ip.value("merge_size", 0) == di::MERGE_SIZE &&
                           ip.value("temporal_patch_size", 0) == di::TEMPORAL_PATCH_SIZE && ip.value("resample", 0) == 3 &&
@@ -162,7 +119,7 @@ void D1DecisionModel::load_model(const std::string& model_path, bool enable_pree
         if (!same) throw std::runtime_error("processor_config.json: an image processor this build does not run");
         min_pixels_ = ip.at("size").at("shortest_edge").get<int>();
         max_pixels_ = ip.at("size").at("longest_edge").get<int>();
-        const auto cfg_json = nlohmann::json::parse(read_text(root / "config.json"));
+        const auto cfg_json = nlohmann::json::parse(read_file(root / "config.json"));
         vision_max_pixels_ = cfg_json.value("d1_vision_max_pixels", vision_max_pixels_);
         const auto image = tokenizer_->encode("<|image|>");
         if (image.size() != 1 || tokenizer_->encode("<|vision_start|>").size() != 1 ||
@@ -175,7 +132,7 @@ void D1DecisionModel::load_model(const std::string& model_path, bool enable_pree
     }
     // audio: the audio tower's weights, and the feature extractor the package records (the one the engine runs)
     if (fs::exists(root / "audio_weight.q4nx")) {
-        const auto pc = nlohmann::json::parse(read_text(root / "processor_config.json"));
+        const auto pc = nlohmann::json::parse(read_file(root / "processor_config.json"));
         const auto& fe = pc.at("feature_extractor");
         const bool same = fe.value("sampling_rate", 0) == AUDIO_RATE && fe.value("n_fft", 0) == 400 &&
                           fe.value("hop_length", 0) == 160 && fe.value("win_length", 0) == 400 &&
@@ -204,31 +161,7 @@ D1DecisionModel::Picture D1DecisionModel::picture(const d1::Media& m) {
         throw d1::RequestError("a picture is a file path or base64 data (a data: URL), not " +
                                (m.value.is_object() ? std::string("a dict") : d1::py_repr(m.value)));
     }
-    const std::string& text = m.value.text;
-    std::string file;
-    try {
-        if (text.compare(0, 5, "data:") == 0) {
-            std::string payload;
-            flm::d3::split_data_url(text, "image", payload);
-            file = flm::d3::decode_base64(payload, MAX_IMAGE_BYTES);
-        } else if (m.source == "data") {
-            file = flm::d3::decode_base64(text, MAX_IMAGE_BYTES);
-        } else {
-            std::error_code ec;
-            const auto size = std::filesystem::file_size(text, ec);
-            if (ec) throw d1::RequestError("cannot open the picture " + text);
-            if (size > static_cast<unsigned long long>(MAX_IMAGE_BYTES)) {
-                throw d1::RequestError("the picture " + text + " has " + std::to_string(size) + " bytes; at most " +
-                                       std::to_string(MAX_IMAGE_BYTES) + " are read");
-            }
-            file = read_text(text);
-        }
-    } catch (const flm::d3::ContractError& e) {
-        throw d1::RequestError(std::string("a picture's data: ") + e.what());
-    } catch (const std::runtime_error& e) {
-        if (dynamic_cast<const d1::RequestError*>(&e)) throw;
-        throw d1::RequestError("cannot open the picture " + text);
-    }
+    const std::string file = flm::d1_media::item_bytes(m, "image", "picture", MAX_IMAGE_BYTES);
     image_data_t rgb;
     if (!image_reader_.load_image_bytes(file, rgb)) {
         throw d1::RequestError("the picture could not be decoded (send PNG, JPEG or WebP)");
@@ -269,94 +202,9 @@ D1DecisionModel::Picture D1DecisionModel::picture(const d1::Media& m) {
 
 std::vector<float> D1DecisionModel::clip(const d1::Media& m) {
     namespace da = flm::decision_audio;
-    std::vector<float> wave;
-    int rate = 0;
-    if (m.value.is_array()) {
-        // a decoded waveform: samples, or (channels, samples) / (samples, channels); it needs its sampling_rate
-        const PyValue& r = m.sampling_rate;
-        if (r.is_null()) throw d1::RequestError("a waveform needs its sampling_rate");
-        long long given = 0;
-        try {
-            given = r.kind == PyValue::Kind::Int ? std::stoll(r.text) : -1;
-        } catch (const std::out_of_range&) {
-            given = -1;
-        }
-        if (given <= 0 || given > 1000000) {
-            throw d1::RequestError("a waveform's sampling_rate is a whole number of samples a second (1 to 1000000), not " +
-                                   d1::py_repr(r));
-        }
-        rate = static_cast<int>(given);
-        const auto& items = m.value.items;
-        if (!items.empty() && items[0].is_array()) {
-            const size_t rows = items.size(), cols = items[0].items.size();
-            std::vector<float> grid(rows * cols);
-            for (size_t i = 0; i < rows; i++) {
-                if (!items[i].is_array() || items[i].items.size() != cols) {
-                    throw d1::RequestError("a waveform's rows (channels or frames) all have the same length");
-                }
-                for (size_t j = 0; j < cols; j++) grid[i * cols + j] = sample(items[i].items[j]);
-            }
-            if (rows > cols) {   // (samples, channels): interleaved already
-                wave = da::to_mono(grid, static_cast<int>(cols));
-            } else {             // (channels, samples)
-                wave.assign(cols, 0.0f);
-                for (size_t j = 0; j < cols; j++) {
-                    float acc = 0.0f;
-                    for (size_t i = 0; i < rows; i++) acc += grid[i * cols + j];
-                    wave[j] = acc / static_cast<float>(rows);
-                }
-            }
-        } else {
-            wave.reserve(items.size());
-            for (const auto& x : items) wave.push_back(sample(x));
-        }
-    } else if (m.value.is_string()) {
-        const std::string& text = m.value.text;
-        std::string file;
-        try {
-            if (text.compare(0, 5, "data:") == 0) {
-                std::string payload;
-                flm::d3::split_data_url(text, "audio", payload);
-                file = flm::d3::decode_base64(payload, MAX_AUDIO_BYTES);
-            } else if (m.source == "data") {
-                file = flm::d3::decode_base64(text, MAX_AUDIO_BYTES);
-            } else {
-                std::error_code ec;
-                const auto size = std::filesystem::file_size(text, ec);
-                if (ec) throw d1::RequestError("cannot open the audio clip " + text);
-                if (size > static_cast<unsigned long long>(MAX_AUDIO_BYTES)) {
-                    throw d1::RequestError("the audio clip " + text + " has " + std::to_string(size) + " bytes; at most " +
-                                           std::to_string(MAX_AUDIO_BYTES) + " are read");
-                }
-                file = read_text(text);
-            }
-        } catch (const flm::d3::ContractError& e) {
-            throw d1::RequestError(std::string("an audio clip's data: ") + e.what());
-        } catch (const std::runtime_error& e) {
-            if (dynamic_cast<const d1::RequestError*>(&e)) throw;
-            throw d1::RequestError("cannot open the audio clip " + text);
-        }
-#ifdef FLM_NO_AUDIO
-        // a text-only build has no audio decoders; waveforms still work
-        throw d1::RequestError(std::string(flm::kNoAudioMessage) + "; send the clip as a waveform");
-#else
-        audio::DecodedAudio decoded;
-        std::string error;
-        if (!audio::decode_audio_file(reinterpret_cast<const uint8_t*>(file.data()), file.size(), decoded, error) ||
-            decoded.sample_rate <= 0 || decoded.channels <= 0) {
-            throw d1::RequestError("the audio clip could not be decoded (send WAV, FLAC, MP3, Ogg or WebM Opus)");
-        }
-        rate = decoded.sample_rate;
-        wave = da::to_mono(decoded.samples, decoded.channels);
-#endif
-    } else {
-        throw d1::RequestError("an audio clip is a file path, base64 data (a data: URL) or a waveform, not " +
-                               (m.value.is_object() ? std::string("a dict") : d1::py_repr(m.value)));
-    }
-    if (wave.empty()) throw d1::RequestError("the audio clip has no samples");
-    for (float x : wave) {
-        if (!std::isfinite(x)) throw d1::RequestError("a waveform holds a sample that is not a finite number");
-    }
+    const flm::d1_media::Wave w = flm::d1_media::audio_wave(m, MAX_AUDIO_BYTES);
+    const std::vector<float>& wave = w.samples;
+    const int rate = w.rate;
     // refuse before resampling what cannot fit a sequence
     const long long samples = da::resampled_length(static_cast<long long>(wave.size()), rate, AUDIO_RATE);
     if (samples > static_cast<long long>(MAX_INPUT_TOKENS) * 1280) {

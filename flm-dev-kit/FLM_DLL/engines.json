@@ -18,6 +18,15 @@
       ],
       "uses": []
     },
+    "d1o_npu": {
+      "families": [
+        "d1"
+      ],
+      "models": [
+        "d1-omni:600m"
+      ],
+      "uses": []
+    },
     "d3_npu": {
       "families": [
         "d3"

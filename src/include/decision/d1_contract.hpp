@@ -110,6 +110,11 @@ struct Media {
     PyValue sampling_rate, fps;
 };
 
+/// media.as_media: one item of a request's `media` list (RequestError when it is not one).
+Media as_media(const PyValue& item);
+/// The request's `media` list (empty when absent or falsy); RequestError for anything but a list.
+std::vector<Media> media_list(const PyValue* items);
+
 struct Question {
     enum class Kind { Choice, Noul, Score, Read, Estimate, Box, Boxes };
     Kind kind = Kind::Choice;

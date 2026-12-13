@@ -941,6 +941,25 @@ turns it off.
 (`"xclbin_folder": "D1-Omni-2B-NPU2"` in its catalog entry); its package ships the linears pre-packed in the bfp16
 tiles of `mm.xclbin` (`convert_d1_omni.py --weights bfp16`).
 
+#### `d1-omni:600m` → `D1-Omni-600M-NPU2`
+
+LiquidAI d1-Omni-600M is a one-pass decision model on a bidirectional 16-layer LFM2 encoder (10 conv and 6 attention
+layers, 1024 wide), served by the `d1o_npu` engine. Its products run on the bfp16 GEMM (`bfp16_gemm`) with
+host-generated sequences, and its attention on the whole-array attention (`VisionAttention/hostAttention_whoel_array`,
+head dim 64) built with `ATTN_EXP2_MCORR` and `ATTN_ROUND_EVEN`. All three files come from one build, so the switches
+always match the two kernels they switch between.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-LiquidAI_d1o_switches` | Peano |
+| `d1o.switches` | `xclbins-LiquidAI_d1o_switches` | Peano |
+| `gemm.xclbin` | `xclbins-LiquidAI_d1o_switches` | Peano |
+
+`d1o.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let the attention run in the
+hardware context of `gemm.xclbin` (each attention layer then costs about 0.1 ms of switching instead of ~2.3 ms); see
+`LiquidAI/d1o_switches/README.md`. The engine uses it when it is in the folder and preemption is off; `D1O_NO_SWITCH=1`
+turns it off.
+
 #### `phi4-mini-it:4b` → `Phi4-mini-Instruct-NPU2`
 
 | Kernels | Artifacts | Compiler |

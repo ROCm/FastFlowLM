@@ -7900,5 +7900,37 @@
             "size": 282743,
             "path": "tokenizer_config.json"
         }
+    ],
+    "d1-omni:600m": [
+        {
+            "type": "file",
+            "oid": "7549b421bdc519212e264d85b094c36359c1f4b3",
+            "size": 1910,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "f17a6c093c363628fc2601baa4fb175834f9066b",
+            "size": 853779076,
+            "lfs": {
+                "oid": "ddd17a4d5d80e47febb73902453bf4e1f76a5dd999cde54857ebde4f26025540",
+                "size": 853779076,
+                "pointerSize": 134
+            },
+            "xetHash": "b14c837b84fb4f143954585396c3896bb28d7fdb1aa346eb2c4334d35702a5e1",
+            "path": "model.safetensors"
+        },
+        {
+            "type": "file",
+            "oid": "53d5df363b01234edae97ee6e05139d2c067b31a",
+            "size": 4733371,
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "35217dbb96b3356b37ab820ec7feef483c8c12dc",
+            "size": 259,
+            "path": "tokenizer_config.json"
+        }
     ]
 }
