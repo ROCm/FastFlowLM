@@ -2003,7 +2003,7 @@
                 "url": "https://huggingface.co/FastFlowLM/D1-Omni-600M-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/D1-Omni-600M-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/D1-Omni-600M-NPU2",
-                "size": 1399670320,
+                "size": 858514616,
                 "flm_min_version": "1.0.17",
                 "files": [
                     "config.json",
@@ -2018,7 +2018,7 @@
                     "family": "d1",
                     "think": false,
                     "parameter_size": "600M",
-                    "quantization_level": "BF16"
+                    "quantization_level": "BFP16"
                 },
                 "label":[
                     "decision"
