@@ -99,6 +99,18 @@ For exactly one cold code pair, use `--repetitions 1 --workload code
 the owned server's raw stdout/stderr per executed case in the output directory;
 keep those logs private because they can contain local paths and prompt data.
 
+Some shipped frontends do not implement prompt diagnostics. For the fixed
+text-only workload, `--allow-pinned-template` permits offline rendering with
+Jinja2 only when the server explicitly returns HTTP 501 for missing frontend
+prompt diagnostics. Bind the verified model template and an installed Jinja2
+runtime read-only in the execution environment. Both arms still receive the
+same JSON messages; the harness still requires the exact input count and
+context capacity from measured server usage. It records the template digest,
+Jinja2 version and evidence method; direct server tokenizer-ID parity is
+unavailable on this path. Before using it with an unfamiliar bundle, compare
+the pinned template's rendered bytes for these messages against the native
+renderer. Other HTTP failures and count mismatches still fail the run.
+
 The run budget includes binary diagnostics and the sweep, after artifact
 hashing. The stage budget bounds load, counting, prefill and decode. The harness
 binds its own server to loopback with an OS-assigned port, does not attach to
@@ -173,8 +185,9 @@ returns incomplete for performance purposes.
 - The main sweep uses synthetic code and prose, deterministically seeded, and
   requests `C − B` rendered prompt tokens and at most `B` generated tokens.
   `B` defaults to 32; a separate run can request 256. The whole rendered prompt
-  is counted offline; a short rendered probe must agree with the server
-  tokenizer and completion usage must match the exact prompt count. Dedicated
+  is counted offline; when live diagnostics are supported, a short rendered
+  probe must agree with the server tokenizer. Completion usage must always
+  match the exact prompt count. Dedicated
   full and one-token-over input probes use the smallest selected context and
   are not throughput samples. An early EOS records the actual completion count.
 - Plain leaves the drafter resident but disables speculation. Spec keeps the

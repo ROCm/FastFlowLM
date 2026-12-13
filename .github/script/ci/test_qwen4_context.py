@@ -205,6 +205,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(501 if self.path == '/unsupported' else 400, {'error': {'message': message}})
             return
         if self.path == '/apply-template':
+            if 'no-preview' in sys.argv:
+                self.send_json(501, {'error': {'message': 'Prompt diagnostics are not supported for this frontend'}})
+                return
             self.send_json(200, {'prompt': render(request) if 'messages' in request else 'assistant ' + request['text']})
             return
         if self.path == '/tokenize':
@@ -431,6 +434,26 @@ class OwnedProcess(unittest.TestCase):
                 with self.assertRaises(bench.Problem) as failure:
                     server.check()
             self.assertEqual(failure.exception.status, "pressure")
+
+    def test_pinned_template_fallback_requires_the_precise_501_and_checks_usage(self):
+        case = bench.plan([1024], 1, 32, False, False)[1]
+        tokenize = lambda text: [len(word) for word in text.split()]
+        args = SimpleNamespace(seed=41)
+        with self.owned("no-preview", timeout=5) as server:
+            port, tag, _, _ = server.ready()
+            with self.assertRaises(bench.Problem) as failure:
+                bench.measure(server, port, tag, case, args, tokenize, case.row())
+            self.assertEqual(failure.exception.status, "prompt_diagnostics_unavailable")
+            args.pinned_renderer = lambda request: "assistant " + request["messages"][-1]["content"]
+            row = case.row()
+            bench.measure(server, port, tag, case, args, tokenize, row)
+            self.assertEqual(row["prompt_evidence"], "pinned_template_and_server_usage")
+            self.assertEqual((row["status"], row["prompt_tokens"], row["observed_context_capacity"]), ("ok", 992, 1024))
+            args.pinned_renderer = lambda request: request["messages"][-1]["content"]
+            mismatched = case.row()
+            bench.measure(server, port, tag, case, args, tokenize, mismatched)
+            self.assertEqual(mismatched["status"], "count_mismatch")
+        self.assertEqual(bench.response_problem({"error": {"message": "unexpected"}}, 501).status, "unsupported")
 
 
 if __name__ == "__main__":

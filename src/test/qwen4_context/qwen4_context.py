@@ -207,6 +207,8 @@ def response_problem(event, status=None):
     if counts:
         return Problem("context_refusal", "server refused the prompt at the context boundary",
                        context_counts=tuple(map(int, counts.groups())))
+    if status == 501 and message == "Prompt diagnostics are not supported for this frontend":
+        return Problem("prompt_diagnostics_unavailable", message)
     if status in (404, 501) or re.search(r"not supported|unsupported", message, re.I):
         return Problem("unsupported", "requested server feature or model is unavailable")
     return Problem("server_error", f"server rejected the request (HTTP {status or 'stream'})")
@@ -277,6 +279,8 @@ def summarize(samples):
             continue
         first, second = pair
         if any(first.get(k) != second.get(k) for k in matched) or not all(first.get(k) for k in matched[-3:]):
+            continue
+        if first.get("prompt_evidence") != second.get("prompt_evidence"):
             continue
         if any(r["status"] != "ok" or r["requested_mode"] != r["observed_mode"] or
                r.get("memory_contamination") for r in pair):
@@ -758,19 +762,53 @@ def completion(server, port, prompt, seed, budget):
                    "max_tokens": budget, "stream": True, "stream_options": {"include_usage": True}}, stream=True)
 
 
-def measure(server, port, tag, case, args, tokenize, row):
-    server.set_stage("prompt_counting")
+def pinned_prompt_renderer(target):
+    try:
+        from jinja2 import StrictUndefined, TemplateError, __version__
+        from jinja2.sandbox import SandboxedEnvironment
+    except ImportError as exc:
+        raise Problem("blocked", "offline pinned-template rendering requires Jinja2") from exc
+    path = target / "chat_template.jinja"
+    try:
+        template = SandboxedEnvironment(undefined=StrictUndefined).from_string(path.read_text(encoding="utf-8"))
+    except (TemplateError, OSError, UnicodeError) as exc:
+        raise Problem("blocked", "could not compile the verified chat template") from exc
 
+    def render(prompt):
+        try:
+            return template.render(messages=prompt["messages"], tools=[], add_generation_prompt=True,
+                                   reasoning_effort="high" if prompt["think"] else "off")
+        except TemplateError as exc:
+            raise Problem("count_mismatch", "verified chat template could not render the benchmark messages") from exc
+
+    return render, {"sha256": file_hash(path), "jinja2_version": __version__}
+
+
+def prompt_renderer(server, port, tag, args, tokenize, row):
     def render(text):
         preview = request(server, port, "/apply-template", payload(tag, text)).get("prompt")
         if not isinstance(preview, str):
             raise Problem("malformed_response", "template preview lacked rendered text")
         return preview
 
-    probe = render("Tokenizer parity check: Café and 2048.")
+    try:
+        probe = render("Tokenizer parity check: Café and 2048.")
+    except Problem as exc:
+        pinned = getattr(args, "pinned_renderer", None)
+        if exc.status != "prompt_diagnostics_unavailable" or pinned is None:
+            raise
+        row["prompt_evidence"] = "pinned_template_and_server_usage"
+        return lambda text: pinned(payload(tag, text))
     server_ids = request(server, port, "/tokenize", {"model": tag, "content": probe}).get("tokens")
     if server_ids != tokenize(probe):
         raise Problem("count_mismatch", "server and pinned offline tokenizer disagree on the rendered probe")
+    row["prompt_evidence"] = "server_template_and_tokenizer_probe"
+    return render
+
+
+def measure(server, port, tag, case, args, tokenize, row):
+    server.set_stage("prompt_counting")
+    render = prompt_renderer(server, port, tag, args, tokenize, row)
     text, ids = exact_prompt(render, tokenize, case.input_tokens, args.seed, case.workload)
     prompt = payload(tag, text)
     row.update(rendered_prompt_tokens=len(ids), rendered_id_sha256=digest(ids),
@@ -914,6 +952,10 @@ def provision(args, manifest, groups):
     tokenizer.no_truncation()
     tokenizer.no_padding()
     manifest["offline_tokenizer_version"] = __version__
+    if args.allow_pinned_template:
+        if "chat_template.jinja" not in bundle["target"]["files"]:
+            raise Problem("blocked", "offline rendering requires a pinned chat template")
+        args.pinned_renderer, manifest["offline_template_renderer"] = pinned_prompt_renderer(args.target_dir)
     deadline = time.monotonic() + args.run_timeout_s
     manifest["memory_admission"] = []
     qualify_memory(args, groups, deadline, manifest["memory_admission"])
@@ -943,6 +985,8 @@ def arguments(argv):
     parser.add_argument("--capture-server-logs", action="store_true", help="keep private raw server logs in --out")
     parser.add_argument("--memory-policy", type=Path, help="JSON overrides for rate-based memory policy defaults")
     parser.add_argument("--strict-swap", action="store_true", help="abort on any sampled system swap I/O")
+    parser.add_argument("--allow-pinned-template", action="store_true",
+                        help="use the pinned text template when the frontend explicitly lacks prompt diagnostics")
     parser.add_argument("--execute", action="store_true", help="opt in to starting the verified binary")
     parser.add_argument("--authorize-idle-npu", action="store_true", help="attest permission and exclusive NPU access")
     for path in ("target-dir", "draft-dir", "assets", "artifact-lock"):
@@ -1009,6 +1053,7 @@ def main(argv=None):
                 "policy": {"seed": args.seed, "prompt_generator_version": 1, "sampling": SAMPLING,
                            "model": DRAFT, "cold_prefix_slots": 0, "warm_prefix_slots": 1,
                            "capture_server_logs": args.capture_server_logs,
+                           "allow_pinned_template": args.allow_pinned_template,
                            "memory_pressure": asdict(args.memory_policy),
                            "warm_prefix_cache_gib": WARM_CACHE_GIB, "server_power_mode": "no_override_on_linux",
                            "working_set_gib": args.working_set_gib, "reserve_gib": args.reserve_gib,
