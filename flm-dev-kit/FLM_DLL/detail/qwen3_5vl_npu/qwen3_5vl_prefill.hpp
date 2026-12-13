@@ -555,12 +555,15 @@ struct qwen3_5vl_linear_block_prefill_context{
         const bool ab_ahead = ab_for == ssm_weights.data() && ab_L == L;
         const bool merged = ab_ahead && gm;
         ab_for = nullptr;
+#if !defined(FLM_USE_HRX)
         std::vector<qwen3_5vl_launch::hop> hops_ab;
+#endif
         // z chunks [0, z_n) started ahead (z_start; queued before this layer's window)
         const int z_n = merged && z_for == ssm_weights.data() && z_L == L ? (int)z_pending.size() : 0;
         z_for = nullptr;
         if (!z_n) z_drain();
 
+#if !defined(FLM_USE_HRX)
         if (merged) {
             common_bufs->repeat_tail_rows(L, desc->conv_kernel_size - 1, desc->D);
             cache.sync_range_from_device_exact(0, conv_state_bytes);
@@ -596,7 +599,9 @@ struct qwen3_5vl_linear_block_prefill_context{
             // gm: the gate is first read by the gated norm, so it is synced under the delta net instead
             if (!gm) common_bufs->gate.sync_from_device();
             PREFILL_PROF_TICK("linear:g+conv_mm+alpha_beta");
-        } else if (overlap) {
+        } else
+#endif
+        if (overlap) {
             // alpha / beta on the host while the array runs the qkv projection, the conv state swap while it runs the z
             // projection; only the conv state rows of qkv cross between host and device
             auto qkv_run = common_bufs->mm_x([&](auto& xb) { return linear_qkv_proj.create_run(qkv, xb, proj_weights); });
