@@ -530,8 +530,9 @@ bool AutoModel::_prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_in
     //   - the history before the last user turn, so prompts that share everything but their last
     //     message (few-shot examples, a document followed by different questions) can resume there.
     // A prompt with pictures still to read is not split.
-    const PrefixSlotCache::heads_t heads = cache.plan_heads(
-        full_tokens, PrefixSlotCache::find_user_turns(full_tokens, this->tokenizer->encode(boundary_marker)), match_len, payload == nullptr);
+    const auto turns = boundary_marker.empty() ? PrefixSlotCache::user_turns_t{} :
+        PrefixSlotCache::find_user_turns(full_tokens, this->tokenizer->encode(boundary_marker));
+    const PrefixSlotCache::heads_t heads = cache.plan_heads(full_tokens, turns, match_len, payload == nullptr);
     auto save_head = [&](size_t length) {
         std::vector<int> head(full_tokens.begin(), full_tokens.begin() + length);
         chat_meta_info_t head_meta;
@@ -615,6 +616,59 @@ prompt_reuse_t AutoModel::_plan_reuse(const std::vector<int>& tokens, const std:
                             << plan.skipped_media[prompt_media_t::kAudio] << " cached audio clip(s) from payload");
     }
     return plan;
+}
+
+bool AutoModel::insert_text_completion(chat_meta_info_t& meta_info, const std::string& prompt,
+                                      std::optional<int> output_budget, std::function<bool()> is_cancelled) {
+    _shared_guard_poisoned();
+    profiler_list[TKOEN_ENCODE_TIME].start();
+    std::vector<int> tokens = encode_text(prompt);
+    profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
+    if (tokens.empty()) {
+        throw ModelRequestError(400, false, "Text Completions prompt must encode to at least one token");
+    }
+
+    const auto contains_token = [&](int id) {
+        return id >= 0 && std::find(tokens.begin(), tokens.end(), id) != tokens.end();
+    };
+    bool media = contains_token(prefix_cache_.image_token_id);
+    if (tokenizer) {
+        for (const char* marker : {"<|image_pad|>", "<|video_pad|>", "<|audio_pad|>",
+                                   "<image_soft_token>", "<audio_soft_token>", "<|image|>", "<|audio|>",
+                                   "<start_of_image>", "<start_of_audio>", "<|video|>"}) {
+            media = media || contains_token(tokenizer->token_to_id(marker));
+        }
+    }
+    if (media) {
+        throw ModelRequestError(400, false, "Text Completions cannot include media placeholders");
+    }
+
+    _shared_validate_capacity(tokens.size(), output_budget);
+    if (_prefix_slot_mode(meta_info, tokens.size(), 0)) {
+        return _prefix_text_insert(meta_info, tokens, 0, {}, std::move(is_cancelled), output_budget);
+    }
+
+    _prefix_legacy_path();
+    if (meta_info.restore_allowed && !checkpoint_his.empty() && checkpoint_media_ && checkpoint_media_->empty()) {
+        const int restored = lm_engine->restore();
+        if (restored >= 0) {
+            total_tokens = restored;
+            _restore_history();
+        }
+    }
+    _plan_reuse(tokens, {});
+    const bool success = _shared_insert(meta_info, tokens, std::move(is_cancelled), nullptr, 0, output_budget);
+    if (success) {
+        _checkpoint_history();
+        lm_engine->checkpoint();
+    }
+    return success;
+}
+
+std::string AutoModel::generate_text_completion(chat_meta_info_t& meta_info, int length_limit,
+                                                std::ostream& os, std::function<bool()> is_cancelled) {
+    _shared_guard_poisoned();
+    return _shared_generate(meta_info, length_limit, os, std::move(is_cancelled));
 }
 
 bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled, void* payload, int first_len_run, std::optional<int> requested_max_new_tokens, bool sample_next) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect model availability and a resident model's prompt without inference."""
+"""Inspect model availability, prompt diagnostics and Text Completion input."""
 import os
 from urllib.parse import quote
 
@@ -125,6 +125,46 @@ def resident_prompt(api: Api):
                              [{"type": "image_url", "image_url": {"url": "unused"}}]}]})):
         status, _, body = call(api, "POST", path, fields)
         expect(status == 400 and body["error"].get("param"), f"{status}: {body}")
+
+
+@case
+def text_completion_uses_supplied_prefix(api: Api):
+    if api.model not in ("qwen3:4b", "qwen3:0.6b") or os.getenv("FLM_TEST_NO_ENGINE") == "1":
+        raise Skip("requires a loaded built-in Qwen3 frontend")
+
+    def post(path, **fields):
+        status, _, body = call(api, "POST", path, {"model": api.model, **fields})
+        expect(status == 200, f"{path}: {status} {body}")
+        return body
+
+    plain = "The capital of France is"
+    rendered = post("/apply-template", messages=[{"role": "user", "content": plain}])["prompt"]
+    expect(rendered != plain, "fixture must have a real chat template")
+    for prompt in (plain, rendered):
+        tokens = post("/tokenize", content=prompt)["tokens"]
+        usage = post("/v1/completions", prompt=prompt, max_tokens=1,
+                     temperature=0, ignore_eos=True)["usage"]
+        expect(usage["prompt_tokens"] == len(tokens), f"prompt was modified: {usage}")
+        expect(usage["completion_tokens"] == 1, f"output budget changed: {usage}")
+
+    # Prime enough tokens for a snapshot, then append to exactly that token prefix.
+    prefix = "<|im_start|>user\n" + " one two three four five six seven eight" * 18 + "\n"
+    followup = prefix + plain + "<|im_end|>\n<|im_start|>assistant\n"
+    prefix_ids = post("/tokenize", content=prefix)["tokens"]
+    followup_ids = post("/tokenize", content=followup)["tokens"]
+    expect(followup_ids[:len(prefix_ids)] == prefix_ids, "fixture must preserve the token prefix")
+    prime = post("/v1/completions", prompt=prefix, max_tokens=1, temperature=0, ignore_eos=True)
+    expect(prime["usage"]["prompt_tokens"] == len(prefix_ids), f"prime was modified: {prime['usage']}")
+
+    streamed = api.stream({"model": api.model, "prompt": followup, "max_tokens": 1,
+                           "temperature": 0, "ignore_eos": True,
+                           "stream_options": {"include_usage": True}}, url=api.completions_url())
+    expect(streamed.status == 200 and streamed.done and streamed.error is None,
+           f"incomplete Text Completion stream: {streamed}")
+    usage = streamed.chunks[-1].get("usage", {}) if streamed.chunks else {}
+    expect(usage.get("prompt_tokens") == len(followup_ids), f"follow-up was modified: {usage}")
+    expect(usage.get("prompt_tokens_details", {}).get("cached_tokens") == len(prefix_ids),
+           f"follow-up did not reuse the complete prime: {usage}")
 
 
 CASES = flm_api.collect(globals())

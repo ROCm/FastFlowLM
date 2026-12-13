@@ -3944,12 +3944,12 @@ void RestHandler::handle_openai_completion(const json& request,
             send_response(flm::error_model::make_error(400, "'prompt' is required and must be a non-empty string", "prompt"));
             return;
         }
-        std::string prompt = request.at("prompt");
+        const auto& prompt = request.at("prompt").get_ref<const std::string&>();
         std::string model = value_or(request, "model", current_chat_tag());
         const std::string request_backend = value_or(request, "backend", std::string());
         bool stream = value_or(request, "stream", false);
         // direct return if model not supported
-        if (auto error = generation_model_error(model)) {
+        if (auto error = chat_model_error(model)) {
             send_response(*error);
             return;
         }
@@ -3975,9 +3975,11 @@ void RestHandler::handle_openai_completion(const json& request,
         meta_info.max_prefill_len = chat->prefill_chunk;
         meta_info.ignore_eos = value_or(request, "ignore_eos", false);
         meta_info.min_tokens = value_or(request, "min_tokens", 0);
-        lm_uniform_input_t uniformed_input;
-        uniformed_input.requested_max_new_tokens = budget;
         header_print("FLM", "Start generating...");
+        const auto is_cancelled = [&] { return cancellation_token && cancellation_token->cancelled(); };
+        const auto insert = [&] {
+            return auto_chat_engine->insert_text_completion(meta_info, prompt, budget, is_cancelled);
+        };
 
         const auto finish_reason = [&] {
             return meta_info.stop_reason == MAX_LENGTH_REACHED ? "length" : "stop";
@@ -3993,8 +3995,7 @@ void RestHandler::handle_openai_completion(const json& request,
             return usage;
         };
         const auto generate = [&](std::ostream& out) {
-            auto_chat_engine->generate(meta_info, length_limit, out,
-                                       [&] { return cancellation_token && cancellation_token->cancelled(); });
+            auto_chat_engine->generate_text_completion(meta_info, length_limit, out, is_cancelled);
             if (meta_info.stop_reason == ERROR_DETECTED) {
                 throw std::runtime_error("Generation failed");
             }
@@ -4029,9 +4030,8 @@ void RestHandler::handle_openai_completion(const json& request,
                     send_response(error_response);
                 }
                 };
-            uniformed_input.prompt = prompt;
             try {
-                bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token && cancellation_token->cancelled(); });
+                bool success = insert();
                 if (!success) {
                     if (meta_info.stop_reason == CANCEL_DETECTED || (cancellation_token && cancellation_token->cancelled())) {
                         meta_info.stop_reason = CANCEL_DETECTED;
@@ -4073,9 +4073,8 @@ void RestHandler::handle_openai_completion(const json& request,
             std::stringstream ss;
             wstream_buf obuf(ss);
             std::ostream ostream(&obuf);
-            uniformed_input.prompt = prompt;
             try {
-                bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token && cancellation_token->cancelled(); });
+                bool success = insert();
                 if (!success) {
                     if (meta_info.stop_reason == CANCEL_DETECTED || (cancellation_token && cancellation_token->cancelled())) {
                         header_print("❌ ", "Prefill Cancelled!");
@@ -4102,7 +4101,6 @@ void RestHandler::handle_openai_completion(const json& request,
                 return;
             }
             std::string response_text = ss.str();
-            auto history = auto_chat_engine->get_history();
 
             json response = {
                 {"id", flm::openai::random_id("cmpl-", 24)},

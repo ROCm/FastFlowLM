@@ -681,6 +681,12 @@ public:
 	///       Tokenizer object across the stable ABI.
 	virtual std::vector<int> encode_text(const std::string& text);
 
+	// Text Completions operate on the supplied prefix and start from the prefill sample.
+	bool insert_text_completion(chat_meta_info_t& meta_info, const std::string& prompt,
+	                            std::optional<int> output_budget, std::function<bool()> is_cancelled);
+	std::string generate_text_completion(chat_meta_info_t& meta_info, int length_limit,
+	                                     std::ostream& os, std::function<bool()> is_cancelled);
+
 	/// A private host-only renderer for diagnostics, or null if this frontend cannot reproduce
 	/// its prompt without a live engine. No device, cache or per-request state is shared.
 	virtual std::unique_ptr<AutoModel> make_prompt_renderer() const { return {}; }
