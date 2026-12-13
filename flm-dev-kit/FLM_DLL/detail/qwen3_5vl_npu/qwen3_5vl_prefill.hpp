@@ -1770,6 +1770,11 @@ struct qwen3_5vl_prefill_context{
         if (in_norm_ready) {
             // the previous layer's MLP residual pass (layer 0: embed_layer0) left this layer's normed rows in xh / xq
             in_norm_ready = false;
+#if defined(FLM_USE_HRX)
+            // HRX: the per-chunk ranged flushes made while the MLP runs are in flight do not all reach the device
+            // (racy wrong prefill); flush xq whole once
+            common_bufs.xq.sync_range_to_device_exact(0, common_bufs.xq.size());
+#endif
         } else if (common_bufs.acc16) {
             common_bufs.norm_pack(residual.data(), rms_weights.data(), L, desc->D);
         } else {
