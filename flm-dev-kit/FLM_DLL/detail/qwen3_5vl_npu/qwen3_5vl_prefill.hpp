@@ -277,6 +277,12 @@ struct qwen3_5vl_linear_block_prefill_context{
     std::vector<qwen3_5vl_run> z_pending;
     const void* z_for = nullptr;
     int z_L = -1;
+    /// wait, then drop, the z chunks started ahead. Even where a later runlist on the context has completed them, each
+    /// run learns it only when waited, and XRT aborts when it destroys a run it still sees in flight (seen on Krackan).
+    void z_drain() {
+        for (auto& r : z_pending) flm::npu::wait_for_completion(r, "linear_z_chunk");
+        z_pending.clear();
+    }
 
     // the padded-size state of the size used before the current one (sequences with their compiled kernels, BOs),
     // swapped back in when that size returns: the speculative path's 4-token think preamble (512 rows) alternates with
@@ -316,7 +322,7 @@ struct qwen3_5vl_linear_block_prefill_context{
     bool z_start(int c, int L, buffer<u8>& proj_weights, buffer<bf16>& ssm_weights) {
         const int R = (int)qwen3_5vl_acc16::ROUND_M, L_padded = (L + R - 1) / R * R;
         if (!z_ahead || !use_size(L_padded) || (!z_last && (c + 1) * R >= L) || !merge_ok(L)) return false;
-        if (c == 0) { z_pending.clear(); z_for = ssm_weights.data(); z_L = L; }
+        if (c == 0) { z_drain(); z_for = ssm_weights.data(); z_L = L; }
         if (z_for != ssm_weights.data() || z_L != L || (int)z_pending.size() != c) return false;
         z_chunk_app(c);
         z_pending.push_back(z_chunk[c].create_run(common_bufs->gate, common_bufs->xq, proj_weights));
@@ -553,10 +559,7 @@ struct qwen3_5vl_linear_block_prefill_context{
         // z chunks [0, z_n) started ahead (z_start; queued before this layer's window)
         const int z_n = merged && z_for == ssm_weights.data() && z_L == L ? (int)z_pending.size() : 0;
         z_for = nullptr;
-        if (!z_n) {
-            for (auto& r : z_pending) flm::npu::wait_for_completion(r, "linear_z_chunk");
-            z_pending.clear();
-        }
+        if (!z_n) z_drain();
 
         if (merged) {
             common_bufs->repeat_tail_rows(L, desc->conv_kernel_size - 1, desc->D);
@@ -719,7 +722,7 @@ struct qwen3_5vl_linear_block_prefill_context{
                 }
                 PREFILL_PROF_TICK("linear:gn_overlap(groups)");
                 rl.wait();
-                z_pending.clear();
+                z_drain();
                 if (merged && G == 1) common_bufs->gate.sync_range_from_device_exact(0, gate_bytes);
                 PREFILL_PROF_TICK("linear:conv_mm+deltanet");
                 const uint32_t t = G - 1;
