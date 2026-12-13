@@ -129,32 +129,47 @@ def resident_prompt(api: Api):
 
 @case
 def text_completion_uses_supplied_prefix(api: Api):
-    if api.model not in ("qwen3:4b", "qwen3:0.6b") or os.getenv("FLM_TEST_NO_ENGINE") == "1":
-        raise Skip("requires a loaded built-in Qwen3 frontend")
+    npu_fixture = api.model in ("qwen3:4b", "qwen3:0.6b")
+    gpu_fixture = api.model in ("qwen3.8-oga-hipep:27b", "qwen4-oga-hipep:35b-a3b")
+    if os.getenv("FLM_TEST_NO_ENGINE") == "1" or not (npu_fixture or gpu_fixture):
+        raise Skip("requires a Qwen3 NPU or supported Qwen HIPEP fixture")
 
     def post(path, **fields):
         status, _, body = call(api, "POST", path, {"model": api.model, **fields})
         expect(status == 200, f"{path}: {status} {body}")
         return body
 
-    plain = "The capital of France is"
-    rendered = post("/apply-template", messages=[{"role": "user", "content": plain}])["prompt"]
-    expect(rendered != plain, "fixture must have a real chat template")
-    for prompt in (plain, rendered):
-        tokens = post("/tokenize", content=prompt)["tokens"]
+    def check_completion(prompt, token_count):
         usage = post("/v1/completions", prompt=prompt, max_tokens=1,
                      temperature=0, ignore_eos=True)["usage"]
-        expect(usage["prompt_tokens"] == len(tokens), f"prompt was modified: {usage}")
+        expect(usage["prompt_tokens"] == token_count, f"prompt was modified: {usage}")
         expect(usage["completion_tokens"] == 1, f"output budget changed: {usage}")
 
     # Prime enough tokens for a snapshot, then append to exactly that token prefix.
+    plain = "The capital of France is"
     prefix = "<|im_start|>user\n" + " one two three four five six seven eight" * 18 + "\n"
     followup = prefix + plain + "<|im_end|>\n<|im_start|>assistant\n"
-    prefix_ids = post("/tokenize", content=prefix)["tokens"]
-    followup_ids = post("/tokenize", content=followup)["tokens"]
-    expect(followup_ids[:len(prefix_ids)] == prefix_ids, "fixture must preserve the token prefix")
-    prime = post("/v1/completions", prompt=prefix, max_tokens=1, temperature=0, ignore_eos=True)
-    expect(prime["usage"]["prompt_tokens"] == len(prefix_ids), f"prime was modified: {prime['usage']}")
+    if gpu_fixture:
+        status, _, body = call(api, "GET", "/api/ps")
+        expect(status == 200, f"/api/ps: {status} {body}")
+        expect(any(row["model"] == api.model and row["details"].get("backend") == "oga-hipep"
+                   and row["details"].get("device") == "gpu" for row in body["models"]),
+               f"expected the HIPEP model to be resident on GPU: {body}")
+        # HIPEP lacks /tokenize for these frontends. Counts come from the packaged
+        # tokenizers, which also agree that the follow-up begins with the prime IDs.
+        plain_count, prefix_count, followup_count = 5, 148, 158
+    else:
+        rendered = post("/apply-template", messages=[{"role": "user", "content": plain}])["prompt"]
+        expect(rendered != plain, "fixture must have a real chat template")
+        check_completion(rendered, len(post("/tokenize", content=rendered)["tokens"]))
+        plain_count = len(post("/tokenize", content=plain)["tokens"])
+        prefix_ids = post("/tokenize", content=prefix)["tokens"]
+        followup_ids = post("/tokenize", content=followup)["tokens"]
+        expect(followup_ids[:len(prefix_ids)] == prefix_ids, "fixture must preserve the token prefix")
+        prefix_count, followup_count = len(prefix_ids), len(followup_ids)
+
+    check_completion(plain, plain_count)
+    check_completion(prefix, prefix_count)
 
     streamed = api.stream({"model": api.model, "prompt": followup, "max_tokens": 1,
                            "temperature": 0, "ignore_eos": True,
@@ -162,8 +177,8 @@ def text_completion_uses_supplied_prefix(api: Api):
     expect(streamed.status == 200 and streamed.done and streamed.error is None,
            f"incomplete Text Completion stream: {streamed}")
     usage = streamed.chunks[-1].get("usage", {}) if streamed.chunks else {}
-    expect(usage.get("prompt_tokens") == len(followup_ids), f"follow-up was modified: {usage}")
-    expect(usage.get("prompt_tokens_details", {}).get("cached_tokens") == len(prefix_ids),
+    expect(usage.get("prompt_tokens") == followup_count, f"follow-up was modified: {usage}")
+    expect(usage.get("prompt_tokens_details", {}).get("cached_tokens") == prefix_count,
            f"follow-up did not reuse the complete prime: {usage}")
 
 
