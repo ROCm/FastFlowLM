@@ -67,8 +67,8 @@ public:
     int add_weight(const uint16_t* W, int N, int K, const float* bias = nullptr, const int32_t* perm = nullptr, bool exact_a = false);
     /// a weight kept to about 16 bits: W fp32 [N][K], K a multiple of 128; no perm. Twice the NPU work and memory of add_weight.
     int add_exact_weight(const float* W, int N, int K, const float* bias = nullptr, bool exact_a = false);
-    /// the hidden columns [n0, n1) of a SwiGLU FFN: W1 (gate) and W3 (up), each bf16 [hidden][K]. Each 1024-column block
-    /// holds 512 gate columns then the same 512 up columns, so an output block unpacks to 512 hidden values.
+    /// the hidden columns [n0, n1) of a SwiGLU FFN: W1 (gate) and W3 (up), each bf16 [hidden][K]. Each 128-column group
+    /// (one core pair's columns) holds 64 gate columns then the same 64 up columns, so the cores can apply SwiGLU.
     int add_swiglu(const uint16_t* W1, const uint16_t* W3, int n0, int n1, int K, const int32_t* perm = nullptr, bool exact_a = false);
 
     /// C of every out = A [M][K] times its weight; the weights must share K, perm and exact_a
@@ -78,8 +78,9 @@ public:
         run([A, lda](int r, float*) { return A + (size_t)r * lda; }, M, outs);
     }
     /// C [M][ldc] += w2(silu(gate) * up): the FFN in one go. ffn0 and ffn1 are the add_swiglu weights of consecutive hidden
-    /// columns (a multiple of 128 each), w2 an add_weight that reads them in order (no perm, no exact_a). SwiGLU is
-    /// unpacked straight into w2's packed A, so the hidden activations never go through fp32 memory.
+    /// columns (a multiple of 128 each), w2 an add_weight that reads them in order (no perm, no exact_a). The cores apply
+    /// SwiGLU and write w2's packed A themselves (kernel act 2) when the gate+up weights have no exact_a, their hidden
+    /// columns are multiples of 512 and w2 is not exact; otherwise, or with D1O_HOST_GLU=1, the host unpacks y into it.
     void run_ffn(const rows_fn& A, int M, int ffn0, int ffn1, int w2, float* C, int ldc);
     /// C [M][ldc] += w2(act(w1 A)): the MLP in one go, as run_ffn. w1 an add_weight of N a multiple of 128, w2 one of K
     /// w1's N (no perm, no exact_a); act one of relu, gelu_tanh, gelu_erf, silu, store (none).
@@ -97,8 +98,9 @@ private:
         std::vector<int32_t> perm;   // empty: in order
         std::vector<float> bias;     // bf16 values, what the cores add (the rest of A gets it too)
     };
-    using shape_t = std::tuple<uint32_t, uint32_t, uint32_t>;   // rounds, kc, nb
-    npu_app& app_for(uint32_t rounds, uint32_t kc, uint32_t nb);
+    using shape_t = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, size_t>;   // rounds, kc, nb, act, ldx, y_elems
+    /// act 2 (SwiGLU into the next product's x): ldx its 16-row block pitch in words, y_elems 2 x its first chunk's word offset
+    npu_app& app_for(uint32_t rounds, uint32_t kc, uint32_t nb, uint32_t act = 0, uint32_t ldx = 0, size_t y_elems = 0);
     void grow(size_t x_bytes, size_t y_elems, int k);
     void unpack(const weight_t& w, const out_t& o, int m0, int rows, size_t lo_elems);
     static __m512 y_at(const weight_t& w, const uint16_t* yh, const uint16_t* yl, int n);
@@ -114,6 +116,7 @@ private:
     npu_app io_app_;   // owns no sequence: creates the X and Y buffers
     buffer<u8> x_;     // A in bfp16, then its rest (exact_a)
     buffer<u8> x2_;    // run_ffn: w2's A
+    bool npu_glu_ = true;   // run_ffn: SwiGLU on the cores (D1O_HOST_GLU=1: on the host)
     buffer<u16> y_;
     std::vector<float> tmp_;   // 2 x 16 rows of A per thread (the row, and the row in perm order)
     std::mutex own_mu_;

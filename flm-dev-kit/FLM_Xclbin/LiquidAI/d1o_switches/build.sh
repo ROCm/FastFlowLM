@@ -15,6 +15,8 @@
 #   ATTN_EXP2_MCORR  corrects aie::exp2 (linear between integers, up to 6% high) and the bf16 log2e;
 #   ATTN_ROUND_EVEN  rounds fp32 -> bf16 to nearest even instead of truncating.
 # They are defined in this build's copy of the kernel source only; the other models' attention builds are unchanged.
+# Likewise the GEMM is the unit's GLU=1 build (act 2, SwiGLU to bfp16, and y out programmed by the host sequence); the
+# unit's default build, the other models' audio_gemm.xclbin, keeps y out in the design.
 #
 # Each app is built from a copy of its unit (the unit's `make kernel`, its iron/ design with the unit's IRON_ARGS, aiecc
 # with the unit's bitstream.mk flags) plus --aie-generate-txn, so the units' own build trees are left alone; the
@@ -29,10 +31,11 @@ FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
 ATTN_SRC=kernel/attention/attention_8_8_8/attention_32_512_32_32_mm_8_8_8_DH_64_LOW_PRECISION.cc
 CT_RTP_ADDR=58112   # FLM_DLL/detail/d1o_npu/d1o_gemm_seq.hpp
 
-# build_one APP COPY_ROOT UNIT_SUBDIR IRON_SCRIPT EXTRA_AIECC_FLAGS [PREP]
-#   COPY_ROOT is copied whole (VisionAttention units include ../makefiles and ../kernel); PREP runs in the copy first
+# build_one APP COPY_ROOT UNIT_SUBDIR IRON_SCRIPT EXTRA_AIECC_FLAGS [PREP] [MAKE_VARS]
+#   COPY_ROOT is copied whole (VisionAttention units include ../makefiles and ../kernel); PREP runs in the copy first;
+#   MAKE_VARS go to the unit's make (its kernel flags and IRON_ARGS)
 build_one() {
-    local app=$1 root=$X/$2 sub=$3 script=$4 extra=${5:-} prep=${6:-}
+    local app=$1 root=$X/$2 sub=$3 script=$4 extra=${5:-} prep=${6:-} vars=${7:-}
     local copy=$WORK/src_$app out=$WORK/$app
     echo "== $app ($root/$sub)"
     mkdir -p "$copy"
@@ -40,10 +43,12 @@ build_one() {
         (cd "$copy" && tar xf -)
     [ -z "$prep" ] || (cd "$copy" && $prep)
     local unit=$copy/$sub
-    (cd "$unit" && make -j"$(nproc)" kernel)
-    # IRON_ARGS of the unit's defaults (bfp16_gemm has none)
+    # shellcheck disable=SC2086
+    (cd "$unit" && make -j"$(nproc)" $vars kernel)
+    # the unit's IRON_ARGS (bfp16_gemm: --glu with GLU=1)
     local args
-    args=$(cd "$unit" && make -pn kernel 2>/dev/null | sed -n 's/^IRON_ARGS := //p')
+    # shellcheck disable=SC2086
+    args=$(cd "$unit" && make -pn $vars kernel 2>/dev/null | sed -n 's/^IRON_ARGS := //p')
     mkdir -p "$out"
     # shellcheck disable=SC2086
     (cd "$unit" && python3 "iron/$script" $args) > "$out/design.mlir"
@@ -62,9 +67,10 @@ attn_defines() {
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
-build_one mm bfp16_gemm . gemm_aie.py "--alloc-scheme=basic-sequential"
-# the host sequence programs the memtile weight path on descriptors / locks the design leaves free (the unit's own rule)
-python3 "$X/bfp16_gemm/check_memtile_bds.py" "$WORK/mm"
+build_one mm bfp16_gemm . gemm_aie.py "--alloc-scheme=basic-sequential" "" "GLU=1"
+# the host sequence programs the memtile weight path and y out on descriptors / locks the design leaves free (the unit's
+# own rule)
+python3 "$X/bfp16_gemm/check_memtile_bds.py" "$WORK/mm" --glu
 # the engine writes the core RTPs at a fixed address
 grep "%rtp_" "$WORK"/mm/design.mlir.prj/input_with_addresses.mlir | grep "aie.buffer" | awk '{print $1, $6}' |
     sed 's/%//g' | sort > "$OUT/rtp_addresses.txt"

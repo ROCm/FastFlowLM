@@ -176,7 +176,9 @@ void flush_head(B& y) {
 }  // namespace
 
 d1o_gemm::d1o_gemm(npu_app_manager* mgr, std::mutex* npu_lock)
-    : mgr_(mgr), io_app_(mgr->create_app()), mu_(npu_lock ? *npu_lock : own_mu_) {}
+    : mgr_(mgr), io_app_(mgr->create_app()), mu_(npu_lock ? *npu_lock : own_mu_) {
+    if (const char* e = std::getenv("D1O_HOST_GLU")) npu_glu_ = std::atoi(e) == 0;
+}
 
 int d1o_gemm::add_weight(const uint16_t* W, int N, int K, const float* bias, const int32_t* perm, bool exact_a) {
     if (N % 16 || K % 16) throw std::runtime_error("d1o_gemm: N and K must be multiples of 16");
@@ -238,21 +240,23 @@ int d1o_gemm::add_swiglu(const uint16_t* W1, const uint16_t* W3, int n0, int n1,
     w->w = io_app_.create_bo_buffer<u8>(seqg::w_bytes(w->n_pad, w->k_pad));
     pack_w(w->w.data(), [&](int n, float* b) -> const uint16_t* {
         *b = 0.f;
-        const int hid = n0 + n / 1024 * 512 + n % 512;   // block: 512 gate columns, then the same 512 up columns
+        const int hid = n0 + n / 128 * 64 + n % 64;   // 128 columns: 64 gate columns, then the same 64 up columns
         if (hid >= n1) return nullptr;
-        return (n % 1024 < 512 ? W1 : W3) + (size_t)hid * K;
+        return (n % 128 < 64 ? W1 : W3) + (size_t)hid * K;
     }, w->perm, K, w->n_pad, w->k_pad);
     w->w.sync_to_device();
     weights_.push_back(std::move(w));
     return (int)weights_.size() - 1;
 }
 
-npu_app& d1o_gemm::app_for(uint32_t rounds, uint32_t kc, uint32_t nb) {
-    const shape_t s{rounds, kc, nb};
+npu_app& d1o_gemm::app_for(uint32_t rounds, uint32_t kc, uint32_t nb, uint32_t act, uint32_t ldx, size_t y_elems) {
+    const shape_t s{rounds, kc, nb, act, ldx, y_elems};
     auto it = apps_.find(s);
     if (it != apps_.end()) return *it->second;
     auto app = std::make_unique<npu_app>(mgr_->create_app());
-    seqg::call_t call{rounds, kc, nb, nb * seqg::BLOCK_COLS, /*act=*/0};
+    seqg::call_t call{rounds, kc, nb, nb * seqg::BLOCK_COLS, act};
+    call.ldx = ldx;
+    call.y_elems = y_elems;
     seqg::gen_gemm(app->seq(), call);
     return *apps_.emplace(s, std::move(app)).first->second;
 }
@@ -286,8 +290,8 @@ void d1o_gemm::unpack(const weight_t& w, const out_t& o, int m0, int rows, size_
         }
         if (w.swiglu) {
             for (int h = 0; h < w.N; h += 16) {
-                const int n = h / 512 * 1024 + h % 512;
-                _mm512_storeu_ps(out + h, _mm512_mul_ps(simd::silu(y(n)), y(n + 512)));
+                const int n = h / 64 * 128 + h % 64;
+                _mm512_storeu_ps(out + h, _mm512_mul_ps(simd::silu(y(n)), y(n + 64)));
             }
             continue;
         }
@@ -369,8 +373,8 @@ void d1o_gemm::pack_hidden(uint8_t* x, const weight_t& w, epi act, int rows, siz
                     const int hid = 128 * kc + 8 * kt;
                     __m512 v;
                     if (w.swiglu) {
-                        const int n = hid / 512 * 1024 + hid % 512;
-                        v = _mm512_mul_ps(simd::silu(y_at(w, yh, yh + lo_elems, n)), y_at(w, yh, yh + lo_elems, n + 512));
+                        const int n = hid / 64 * 128 + hid % 64;
+                        v = _mm512_mul_ps(simd::silu(y_at(w, yh, yh + lo_elems, n)), y_at(w, yh, yh + lo_elems, n + 64));
                     } else {
                         v = y_at(w, yh, yh + lo_elems, hid);
                         if (act == epi::relu) v = _mm512_max_ps(v, zero);
@@ -425,6 +429,14 @@ void d1o_gemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& 
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::duration t) { return std::chrono::duration<double, std::milli>(t).count(); };
     constexpr size_t BLOCK = seqg::X_BLOCK_WORDS * 4;
+    // SwiGLU on the cores (act 2): each gate / up product writes its hidden chunks, in bfp16, straight into w2's A
+    bool on_npu = npu_glu_ && act == epi::swiglu && parts == 1 && !d.dup;
+    int hidden_chunks = 0;
+    for (const weight_t* w : g) {
+        on_npu = on_npu && w->N % 512 == 0;
+        hidden_chunks += w->N / 128;
+    }
+    on_npu = on_npu && hidden_chunks == (int)KC2;
     for (int m0 = 0; m0 < M; m0 += per) {
         const int rows = std::min(per, M - m0), rows16 = (rows + 15) / 16 * 16;
         const int R1 = (parts * rows16 + 255) / 256, R2 = (rows16 + 255) / 256;
@@ -433,36 +445,51 @@ void d1o_gemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& 
         int n_max = d.n_pad;
         for (const weight_t* w : g) n_max = std::max(n_max, w->n_pad);
         grow(xr, (size_t)std::max(R1, R2) * 256 * n_max, g[0]->K);
-        if (x2_.size() < xr2) x2_ = io_app_.create_bo_buffer<u8>(xr2);
+        if (x2_.size() < xr2) {
+            x2_ = io_app_.create_bo_buffer<u8>(xr2);
+            x2_.sync_to_device();   // the NPU path never writes it on the host: no zero-fill left in the cache to land later
+        }
         const auto t0 = clk::now();
         pack_x(x_.data(), g[0]->exact_a ? x_.data() + xb : nullptr, A, g[0]->K, g[0]->perm, m0, rows, KC1, tmp_.data(), g[0]->dup);
         std::memset(x_.data() + parts * xb, 0, xr - parts * xb);
         x_.sync_to_device_bytes(xr);
         double npu = 0, host = ms(clk::now() - t0);
         int kc0 = 0;
-        for (weight_t* w : g) {   // act(w A) -> w2's A, hidden chunks [kc0, kc0 + N / 128)
+        if (on_npu) {
             const auto t1 = clk::now();
-            flush_head(y_);
-            app_for((uint32_t)R1, KC1, (uint32_t)(w->n_pad / 1024))(y_, x_, w->w);
-            const auto t2 = clk::now();
-            const size_t ye = (size_t)rows16 * w->n_pad;
-            y_.sync_from_device_bytes(parts * ye * sizeof(u16));
-            pack_hidden(x2_.data(), *w, act, rows, ye, (int)KC2, kc0);
-            kc0 += w->N / 128;
-            npu += ms(t2 - t1);
-            host += ms(clk::now() - t2);
-        }
-        const auto t3 = clk::now();
-        if (d.dup)   // an exact w2: the hidden chunks again, right after them
-            for (int rb = 0; rb < rows16 / 16; rb++) {
-                uint8_t* x = x2_.data() + (size_t)rb * KC2 * BLOCK;
-                std::memcpy(x + (size_t)kc0 * BLOCK, x, (size_t)kc0 * BLOCK);
+            for (weight_t* w : g) {   // hidden chunk kc0 starts kc0 blocks into each 16-row block row of KC2 blocks
+                flush_head(x2_);
+                app_for((uint32_t)R1, KC1, (uint32_t)(w->n_pad / 1024), 2, KC2 * seqg::X_BLOCK_WORDS,
+                        (size_t)2 * kc0 * seqg::X_BLOCK_WORDS)(x2_, x_, w->w);
+                kc0 += w->N / 128;
             }
-        const int filled = d.dup ? 2 * kc0 : kc0;
-        if (filled < (int)KC2)   // w2's K padding (none at the d1o sizes)
-            for (int rb = 0; rb < rows16 / 16; rb++) std::memset(x2_.data() + ((size_t)rb * KC2 + filled) * BLOCK, 0, (KC2 - filled) * BLOCK);
-        std::memset(x2_.data() + xb2, 0, xr2 - xb2);
-        x2_.sync_to_device_bytes(xr2);
+            npu += ms(clk::now() - t1);
+        } else {
+            for (weight_t* w : g) {   // act(w A) -> w2's A, hidden chunks [kc0, kc0 + N / 128)
+                const auto t1 = clk::now();
+                flush_head(y_);
+                app_for((uint32_t)R1, KC1, (uint32_t)(w->n_pad / 1024))(y_, x_, w->w);
+                const auto t2 = clk::now();
+                const size_t ye = (size_t)rows16 * w->n_pad;
+                y_.sync_from_device_bytes(parts * ye * sizeof(u16));
+                pack_hidden(x2_.data(), *w, act, rows, ye, (int)KC2, kc0);
+                kc0 += w->N / 128;
+                npu += ms(t2 - t1);
+                host += ms(clk::now() - t2);
+            }
+            const auto t3 = clk::now();
+            if (d.dup)   // an exact w2: the hidden chunks again, right after them
+                for (int rb = 0; rb < rows16 / 16; rb++) {
+                    uint8_t* x = x2_.data() + (size_t)rb * KC2 * BLOCK;
+                    std::memcpy(x + (size_t)kc0 * BLOCK, x, (size_t)kc0 * BLOCK);
+                }
+            const int filled = d.dup ? 2 * kc0 : kc0;
+            if (filled < (int)KC2)   // w2's K padding (none at the d1o sizes)
+                for (int rb = 0; rb < rows16 / 16; rb++) std::memset(x2_.data() + ((size_t)rb * KC2 + filled) * BLOCK, 0, (KC2 - filled) * BLOCK);
+            std::memset(x2_.data() + xb2, 0, xr2 - xb2);
+            x2_.sync_to_device_bytes(xr2);
+            host += ms(clk::now() - t3);
+        }
         const auto t4 = clk::now();
         flush_head(y_);
         app_for((uint32_t)R2, KC2, (uint32_t)(d.n_pad / 1024))(y_, x2_, d.w);
@@ -470,7 +497,9 @@ void d1o_gemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>& 
         y_.sync_from_device_bytes((size_t)rows16 * d.n_pad * sizeof(u16));
         unpack(d, out_t{-1, C, ldc, epi::add}, m0, rows, (size_t)rows16 * d.n_pad);
         npu += ms(t5 - t4);
-        host += ms(t4 - t3) + ms(clk::now() - t5);
-        if (prof) std::fprintf(stderr, "[d1o_gemm] ffn M %d K %d H %d R %d/%d: host %.2f npu %.2f ms\n", rows, g[0]->K, d.K, R1, R2, host, npu);
+        host += ms(clk::now() - t5);
+        if (prof)
+            std::fprintf(stderr, "[d1o_gemm] ffn%s M %d K %d H %d R %d/%d: host %.2f npu %.2f ms\n", on_npu ? " (npu glu)" : "", rows, g[0]->K, d.K, R1,
+                         R2, host, npu);
     }
 }
