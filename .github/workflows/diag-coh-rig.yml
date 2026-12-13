@@ -1,0 +1,71 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+# Output-BO coherence diagnostic (branch diag/coh-rig only, temporary, never merged): runs .github/diag/coh_ci.sh
+# once on each Linux NPU runner kind (xsjnuckrck02, xsjnuckrck03, xconucstr*). Runners cannot be pinned by label, so
+# the job fans out over the sweep pool; a slot on a wanted kind runs only if it is the earliest-started job of this
+# run on that kind (jobs API), any other slot exits.
+
+name: diag coherence rig (temporary)
+
+on:
+  push:
+    branches: [diag/coh-rig]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  diag:
+    name: slot ${{ matrix.slot }}
+    runs-on: [self-hosted, linux, x64, npu, sweep]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - name: Runner guard
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e -uo pipefail
+          kind=""
+          case "${RUNNER_NAME}" in
+            xsjnuckrck02*) kind=xsjnuckrck02 ;;
+            xsjnuckrck03*) kind=xsjnuckrck03 ;;
+            xconucstrhalo*) kind="" ;;
+            xconucstr[0-9]*) kind=xconucstr ;;
+          esac
+          if [ -z "${kind}" ]; then echo "${RUNNER_NAME}: not a wanted kind, skip"; echo "run=0" >> "${GITHUB_OUTPUT}"; exit 0; fi
+          sleep 20
+          first=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
+            --jq ".jobs[] | select(.runner_name != null and (.runner_name | startswith(\"${kind}\"))) | select(.runner_name | startswith(\"xconucstrhalo\") | not) | \"\(.started_at) \(.id) \(.runner_name)\"" | sort | head -1)
+          echo "first on ${kind}: ${first}"
+          if [ "$(echo "${first}" | awk '{print $3}')" = "${RUNNER_NAME}" ] && [ -n "${first}" ]; then
+            me=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
+              --jq ".jobs[] | select(.name == \"slot ${{ matrix.slot }}\") | .id")
+            if [ "$(echo "${first}" | awk '{print $2}')" = "${me}" ]; then echo "run=1" >> "${GITHUB_OUTPUT}"; exit 0; fi
+          fi
+          echo "run=0" >> "${GITHUB_OUTPUT}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.guard.outputs.run == '1'
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/diag
+            src/xclbins/D1-Omni-600M-NPU2
+      - name: Rig
+        if: steps.guard.outputs.run == '1'
+        run: bash .github/diag/coh_ci.sh "${RUNNER_TEMP}/coh-out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.guard.outputs.run == '1'
+        with:
+          name: coh-${{ runner.name }}
+          path: |
+            ${{ runner.temp }}/coh-out/*.log
+            ${{ runner.temp }}/coh-out/machine.txt
+          if-no-files-found: ignore
+          retention-days: 7
