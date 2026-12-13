@@ -1,0 +1,1020 @@
+#!/usr/bin/env python3
+"""Opt-in, exact-token Qwen4 DFlash2 baseline for a local Linux bundle."""
+
+import argparse
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+import csv
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import random
+import re
+import resource
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[3]
+BASE = "qwen4:35b-a3b"
+DRAFT = "qwen4-dflash2:35b-a3b"
+CONTEXTS = (1024, 4096, 16384, 32768, 65536, 131072)
+WORKLOADS = ("code", "prose")
+SAMPLING = {"think": False, "temperature": 0, "top_k": 1,
+            "frequency_penalty": 0, "presence_penalty": 0}
+FALLBACK = re.compile(r"drafter is not loaded|fall(?:ing)? back to (?:the )?(?:host|cpu|plain)|"
+                      r"(?:prefill|decode).{0,30} on the host|decode is not on the NPU|"
+                      r"(?:prefill|decode).{0,32}(?:CPU|host) (?:path|fallback)", re.I)
+ACCEPTANCE = re.compile(r"DFlash acceptance length: (\d+\.\d+), hit rate: (\d+\.\d+)%")
+
+
+class Problem(Exception):
+    def __init__(self, status, reason, *, context_counts=None):
+        super().__init__(reason)
+        self.status = status
+        self.context_counts = context_counts
+
+
+@dataclass(frozen=True)
+class Case:
+    context: int
+    input_tokens: int
+    budget: int
+    kind: str
+    workload: str
+    repetition: int
+    mode: str
+
+    @property
+    def pair_id(self):
+        return f"{self.kind}-{self.workload}-{self.context}-{self.input_tokens}-{self.budget}-{self.repetition}"
+
+    def row(self):
+        return {"case_id": f"{self.pair_id}-{self.mode}", "pair_id": self.pair_id,
+                "context": self.context, "requested_prompt_tokens": self.input_tokens,
+                "output_budget": self.budget, "kind": self.kind, "workload": self.workload,
+                "repetition": self.repetition, "requested_mode": self.mode, "observed_mode": None,
+                "process_state": "live_after_prime" if self.kind == "warm" else "fresh",
+                "os_page_cache": "unknown", "prefix_slots": int(self.kind == "warm"),
+                "prompt_tokens": None, "generated_tokens": None, "cached_tokens": None,
+                "rendered_prompt_tokens": None, "rendered_id_sha256": None,
+                "payload_sha256": None, "finish_reason": None, "speculation": None}
+
+
+def plan(contexts, repetitions, budget, warm, boundaries=True, *, workloads=WORKLOADS):
+    if not contexts or list(contexts) != sorted(set(contexts)) or any(
+        not CONTEXTS[0] <= c <= CONTEXTS[-1] for c in contexts
+    ):
+        raise ValueError("contexts must be increasing, distinct and between 1024 and 131072")
+    if repetitions < 1 or not 1 <= budget <= 256:
+        raise ValueError("repetitions must be positive and output budget must be 1–256")
+    cases = []
+    for context in contexts:
+        for repetition in range(repetitions):
+            modes = ("plain", "spec") if repetition % 2 == 0 else ("spec", "plain")
+            for kind in ("cold", "warm") if warm else ("cold",):
+                cases.extend(Case(context, context - budget, budget, kind, workload, repetition, mode)
+                             for workload in workloads for mode in modes)
+        if boundaries and context == contexts[0]:
+            cases.extend(Case(context, length, 1, "boundary", "code", 0, "plain")
+                         for length in (context, context + 1))
+    return cases
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def exact_prompt(render, tokenize, target, seed, workload):
+    rng = random.Random(seed)
+    start = {"code": "# Calibration input: synthetic test vectors\n",
+             "prose": "Synthetic archive of observations:\n"}[workload]
+    end = {"code": "\nWrite Python code that generates the first 100 Fibonacci numbers.",
+           "prose": "\nExplain how you would investigate contradictions in these notes."}[workload]
+    words = ("river", "amber", "glass", "quartz", "meadow", "window", "crane", "cloud")
+
+    def entry(i):
+        nonce = rng.getrandbits(64)
+        if workload == "code":
+            return f"\nvector_{i} = 0x{nonce:016x}"
+        return f"\nObservation {i}: the {rng.choice(words)} marker was labelled {nonce:016x}."
+
+    # Estimate with a bracket, but never accept a count assembled from partial encodings.
+    entries = []
+    low, high = 0, min(target, max(1, target // 16))
+    base = None
+    while low <= high:
+        n = high if len(entries) < high else (low + high) // 2
+        entries.extend(entry(i) for i in range(len(entries), n))
+        prefix = start + "".join(entries[:n])
+        body = prefix + end
+        ids = tokenize(render(body))
+        if len(ids) == target:
+            return body, ids
+        if len(ids) < target:
+            low, base = n + 1, (prefix, len(ids))
+            if n == high and high < target:
+                high = min(target, high * 2)
+        else:
+            high = n - 1
+    if base and 0 < target - base[1] <= 64:
+        prefix, count = base
+        for steps in sorted(range(1, 65), key=lambda n: abs(n - (target - count))):
+            body = prefix + " x" * steps + end
+            ids = tokenize(render(body))
+            if len(ids) == target:
+                return body, ids
+    raise Problem("count_mismatch", "could not produce an exact whole-render token count")
+
+
+def serve_command(binary, target, overlay, context, slots):
+    return [str(binary), "serve", "--model-dir", str(target), "--family", "qwen4-dflash2",
+            "--xclbin-folder", overlay, "--host", "127.0.0.1", "--port", "0",
+            "--ctx-len", str(context), "--prefix-slots", str(slots)]
+
+
+def server_env(inherited, assets, draft, mode):
+    env = {k: v for k, v in inherited.items()
+           if not k.startswith(("FLM_", "Q4M_")) and k not in {"LD_PRELOAD", "LD_AUDIT"}}
+    env.update(FLM_CONFIG_PATH=str(assets / "model_list.json"),
+               FLM_MODELINFO_PATH=str(assets / "model_info.json"),
+               FLM_XCLBIN_PATH=str(assets), FLM_DFLASH_PATH=str(draft), FLM_DISABLE_UPDATE_CHECK="1")
+    if mode == "plain":
+        env["FLM_DISABLE_SPECULATION"] = "1"
+    return env
+
+
+def sse_events(lines):
+    data = []
+    for raw in lines:
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if not line:
+            if data:
+                yield "\n".join(data)
+                data.clear()
+        elif line.startswith("data:"):
+            data.append(line[5:].lstrip(" "))
+
+
+def read_stream(lines, start, clock=time.monotonic, first_token=lambda: None):
+    first = finish = usage = None
+    visible = hashlib.sha256()
+    try:
+        for data in sse_events(line for raw in lines for line in raw.splitlines(keepends=True)):
+            if data == "[DONE]":
+                if usage is not None and finish is not None:
+                    return {"usage": usage, "finish_reason": finish,
+                            "visible_text_sha256": visible.hexdigest() if first is not None else None,
+                            "timings_s": {"first_visible_token": first, "completion": clock() - start}}
+                break
+            event = json.loads(data)
+            if "error" in event:
+                raise response_problem(event)
+            if event.get("usage") is not None:
+                if usage is not None or not isinstance(event["usage"], dict):
+                    break
+                usage = event["usage"]
+            for choice in event.get("choices", []):
+                delta = choice.get("delta", {})
+                if isinstance(delta.get("content"), str) and delta["content"]:
+                    if first is None:
+                        first = clock() - start
+                        first_token()
+                    visible.update(delta["content"].encode())
+                finish = choice.get("finish_reason") or finish
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise Problem("malformed_response", "invalid SSE event") from exc
+    raise Problem("malformed_response", "SSE lacked a complete finish, usage and [DONE]")
+
+
+def response_problem(event, status=None):
+    error = event.get("error", {}) if isinstance(event, dict) else {}
+    message = str(error.get("message", "")) if isinstance(error, dict) else ""
+    counts = re.search(r"Prompt does not fit in the context window: (\d+) new prompt tokens on top of the "
+                       r"(\d+) already held exceed the context length of (\d+) tokens", message)
+    if counts:
+        return Problem("context_refusal", "server refused the prompt at the context boundary",
+                       context_counts=tuple(map(int, counts.groups())))
+    if status in (404, 501) or re.search(r"not supported|unsupported", message, re.I):
+        return Problem("unsupported", "requested server feature or model is unavailable")
+    return Problem("server_error", f"server rejected the request (HTTP {status or 'stream'})")
+
+
+def assess(case, result, log):
+    usage = result["usage"]
+    counts = usage.get("prompt_tokens_details")
+    prompt = usage.get("prompt_tokens")
+    cached = counts.get("cached_tokens") if isinstance(counts, dict) else None
+    generated = usage.get("completion_tokens")
+    finish = result["finish_reason"]
+    acceptance = ACCEPTANCE.search(log)
+    observed = "spec" if acceptance else ("plain" if case.mode == "plain" else None)
+    timings = dict(result["timings_s"])
+    for field in ("load_duration", "prefill_duration_ttft", "decoding_duration"):
+        value = usage.get(field)
+        timings[field] = value if type(value) in (float, int) and math.isfinite(value) and value >= 0 else None
+    status, reason = classify(case, prompt, cached, generated, usage.get("total_tokens"), finish, log, observed)
+    rates = {field: usage[field] for field in ("prefill_speed_tps", "decoding_speed_tps")
+             if type(usage.get(field)) in (int, float) and math.isfinite(usage[field]) and usage[field] >= 0}
+    return {"status": status, "reason": reason, "observed_mode": observed,
+            "prompt_tokens": prompt if type(prompt) is int else None, "cached_tokens": cached if type(cached) is int else None,
+            "generated_tokens": generated if type(generated) is int else None,
+            "finish_reason": finish if isinstance(finish, str) else None, "timings_s": timings, "rates_tps": rates,
+            "visible_text_sha256": result["visible_text_sha256"],
+            "speculation": {"acceptance_length": float(acceptance[1]), "hit_rate_pct": float(acceptance[2]),
+                            "proposed_tokens": None, "accepted_tokens": None, "committed_tokens": None,
+                            "counter_reason": "stock server logs expose rounded rates, not exact counts"}
+            if acceptance else None}
+
+
+def classify(case, prompt, cached, generated, total, finish, log, observed):
+    if FALLBACK.search(log):
+        return "fallback", "server logged an unexpected backend or drafter fallback"
+    if any(type(n) is not int or n < 0 for n in (prompt, cached, generated, total)):
+        return "malformed_response", "expected integer prompt, completion, total and cached usage"
+    if prompt != case.input_tokens:
+        return "count_mismatch", "server prompt usage differs from offline whole-render count"
+    if cached > prompt or (cached > 0) != (case.kind == "warm"):
+        return "cache_mismatch", "server cached usage differs from the intended cache state"
+    if total != prompt + generated or generated > case.budget or prompt + generated > case.context:
+        return "generation_mismatch", "inconsistent usage or exceeded token capacity"
+    if case.kind == "boundary":
+        status = "boundary_observed" if generated == 0 and finish == "length" else "boundary_unexpected"
+        return status, "exact-full response consumed no output tokens" if status == "boundary_observed" else "unexpected boundary completion"
+    if finish not in ("stop", "length") or (finish == "length" and generated != case.budget):
+        return "generation_mismatch", "unexpected stop or incomplete length-limited generation"
+    if observed != case.mode:
+        return ("spec_unconfirmed" if case.mode == "spec" else "mode_mismatch",
+                "fresh request did not demonstrate the requested decode path")
+    return "ok", None
+
+
+SUMMARY_FIELDS = ("context", "kind", "workload", "output_budget", "configuration_sha256", "mode",
+                  "metric", "n", "median_s", "min_s", "max_s")
+
+
+def summarize(samples):
+    pairs = defaultdict(list)
+    groups = defaultdict(list)
+    for row in samples:
+        pairs[row["pair_id"]].append(row)
+    compared = ("context", "kind", "workload", "output_budget", "configuration_sha256")
+    matched = (*compared, "rendered_id_sha256", "payload_sha256")
+    for pair in pairs.values():
+        if len(pair) != 2 or {r["requested_mode"] for r in pair} != {"plain", "spec"}:
+            continue
+        first, second = pair
+        if any(first.get(k) != second.get(k) for k in matched) or not all(first.get(k) for k in matched[-3:]):
+            continue
+        if any(r["status"] != "ok" or r["requested_mode"] != r["observed_mode"] for r in pair):
+            continue
+        for metric in first["timings_s"].keys() & second["timings_s"].keys():
+            values = [r["timings_s"][metric] for r in pair]
+            if all(type(v) in (int, float) and math.isfinite(v) for v in values):
+                for row, value in zip(pair, values):
+                    key = (*(row.get(k) for k in compared), row["observed_mode"], metric)
+                    groups[key].append(value)
+    return [dict(zip(SUMMARY_FIELDS, (*key, len(values), statistics.median(values), min(values), max(values))))
+            for key, values in sorted(groups.items())]
+
+
+GIB = 1024 ** 3
+CONTEXT_BYTES_PER_TOKEN_ALLOWANCE = 28 * 1024
+WARM_CACHE_GIB = 4
+OVERLAYS = ("decode.xclbin", "prefill_overlay.xclbin", "verify.xclbin",
+            "vision_attn.xclbin", "vision_mm.xclbin")
+ENGINE = "libqwen4_moe_npu.so"
+PORT = re.compile(r"WebServer started on port (\d+) with \d+ I/O threads")
+CONFIG_PATH = re.compile(r"Using custom model list path: (.+)")
+LOCAL_TAG = re.compile(r" runs as ([\w.:-]+) \(family qwen4-dflash2, flm\)")
+DEVICE_FAILURE = re.compile(r"device (?:lost|busy|not found)|failed to (?:open|initialize) (?:the )?(?:NPU|XRT|HRX)|"
+                            r"(?:NPU|XRT|HRX).{0,30}(?:timed out|timeout)|out of memory", re.I)
+THREAD_KEYS = ("OMP_NUM_THREADS", "OMP_PROC_BIND", "OMP_PLACES", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+
+
+def proc_fields(path):
+    return dict(line.split(None, 1) for line in (read_text(path) or "").splitlines()
+                if len(line.split(None, 1)) == 2)
+
+
+def integer(fields, name):
+    value = fields.get(name, "").split()
+    return int(value[0]) if value and value[0].isdigit() else None
+
+
+def kib(fields, name):
+    value = integer(fields, name)
+    return value * 1024 if value is not None else None
+
+
+def cgroups():
+    group = next((s[3:] for s in (read_text("/proc/self/cgroup") or "").splitlines() if s.startswith("0::")), None)
+    if group is None:
+        return []
+    for line in (read_text("/proc/self/mountinfo") or "").splitlines():
+        mount, _, fs = line.partition(" - ")
+        if fs.startswith("cgroup2 "):
+            root, base = (Path(s) for s in mount.split()[3:5])
+            try:
+                child = base / Path(group).relative_to(root)
+            except ValueError:
+                continue
+            if not child.is_dir():
+                continue
+            return [p for p in (child, *child.parents) if p == base or base in p.parents]
+    return []
+
+
+def group_memory(groups):
+    rows = []
+    for depth, path in enumerate(groups):
+        def field(name):
+            value = read_text(path / name)
+            return int(value) if value and value.isdigit() else value
+
+        rows.append({"ancestor": depth, "current_bytes": field("memory.current"),
+                     "max_bytes": field("memory.max"), "high_bytes": field("memory.high"),
+                     "events": proc_fields(path / "memory.events")})
+    return rows
+
+
+def thermal():
+    observations = []
+    for path in sorted(Path("/sys/class/thermal").glob("thermal_zone*")):
+        value = read_text(path / "temp")
+        if value and value.lstrip("-").isdigit():
+            observations.append({"sensor": read_text(path / "type"), "millidegrees_c": int(value)})
+    return observations
+
+
+def memory(groups, pid=None):
+    mem = proc_fields("/proc/meminfo")
+    vm = proc_fields("/proc/vmstat")
+    process = proc_fields(f"/proc/{pid}/smaps_rollup") if pid else {}
+    stat = read_text(f"/proc/{pid}/stat") if pid else None
+    counters = stat.rsplit(") ", 1)[-1].split() if stat else []
+    return {"available_bytes": kib(mem, "MemAvailable:"), "total_bytes": kib(mem, "MemTotal:"),
+            "swap_free_bytes": kib(mem, "SwapFree:"), "swap_in_pages": integer(vm, "pswpin"),
+            "swap_out_pages": integer(vm, "pswpout"), "major_faults": integer(vm, "pgmajfault"),
+            "rss_bytes": kib(process, "Rss:"), "pss_bytes": kib(process, "Pss:"),
+            "pss_anon_bytes": kib(process, "Pss_Anon:"), "pss_file_bytes": kib(process, "Pss_File:"),
+            "process_minor_faults": int(counters[7]) if len(counters) > 9 else None,
+            "process_major_faults": int(counters[9]) if len(counters) > 9 else None,
+            "cgroups": group_memory(groups), "thermal": thermal(), "driver_bo_bytes": None}
+
+
+def headroom(row):
+    limits = [row["available_bytes"]]
+    for group in row["cgroups"]:
+        for key in ("max_bytes", "high_bytes"):
+            limit, current = group[key], group["current_bytes"]
+            if isinstance(limit, int) and isinstance(current, int):
+                limits.append(max(0, limit - current))
+    return min(limits) if None not in limits else 0
+
+
+def pressure(row, baseline, reserve, budget):
+    if headroom(row) < reserve:
+        return "available memory or cgroup headroom fell below reserve"
+    if (row["pss_bytes"] or 0) > budget or headroom(baseline) - headroom(row) > budget:
+        return "observed memory growth exceeded the working-set budget"
+    for key in ("swap_in_pages", "swap_out_pages"):
+        if row[key] is not None and baseline[key] is not None and row[key] > baseline[key]:
+            return "system swap I/O increased"
+    for now, start in zip(row["cgroups"], baseline["cgroups"]):
+        if any(int(now["events"].get(k, 0)) > int(start["events"].get(k, 0))
+               for k in ("high", "max", "oom", "oom_kill")):
+            return "cgroup hit memory pressure or an OOM event"
+    return None
+
+
+def git(*args):
+    try:
+        return subprocess.check_output(["git", *args], cwd=ROOT, timeout=10,
+                                       stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def repository():
+    state = git("status", "--porcelain")
+    submodules = git("submodule", "status", "--recursive")
+    return {"sha": git("rev-parse", "HEAD"), "dirty": bool(state) if state is not None else None,
+            "submodules": submodules.splitlines() if submodules is not None else None}
+
+
+def file_hash(path, algorithm="sha256", git_blob=False):
+    if not path.is_file():
+        raise Problem("blocked", f"expected a regular artifact: {path.name}")
+    digestor = hashlib.new(algorithm)
+    with path.open("rb") as stream:
+        if git_blob:
+            digestor.update(f"blob {os.fstat(stream.fileno()).st_size}\0".encode())
+        for data in iter(lambda: stream.read(4 * 1024 * 1024), b""):
+            digestor.update(data)
+    return digestor.hexdigest()
+
+
+def pinned_package(tag, path, catalog, entries):
+    family, size = tag.split(":")
+    meta = next(section[family][size] for section in catalog.values()
+                if isinstance(section, dict) and family in section and size in section[family])
+    expected = {item["path"]: item for item in entries[tag]}
+    files = {}
+    for name in meta["files"]:
+        p = path / name
+        entry = expected[name]
+        if not p.is_file() or p.stat().st_size != entry["size"]:
+            raise Problem("blocked", f"missing or wrong-size pinned {tag} artifact: {name}")
+        oid = entry.get("lfs", {}).get("oid") or entry["oid"]
+        algo = "sha256" if "lfs" in entry else "sha1"
+        value = file_hash(p, algo, git_blob=algo == "sha1")
+        if value != oid:
+            raise Problem("blocked", f"pin mismatch for {tag}: {name}")
+        files[name] = {"oid": oid, "algorithm": "git-blob-sha1" if algo == "sha1" else algo,
+                       "bytes": entry["size"]}
+    return meta, files
+
+
+def verify_bundle(args, binary_sha):
+    lock = json.loads(args.artifact_lock.read_text())
+    revision = lock.get("source_sha")
+    runtime = lock.get("runtime")
+    if revision != git("rev-parse", "HEAD") or runtime not in {"xrt", "hrx"} or lock.get("binary_sha256") != binary_sha:
+        raise Problem("blocked", "binary, source revision or runtime differs from the artifact lock")
+    catalog, entries = {}, {}
+    hashes = {}
+    for name, result in (("model_list.json", catalog), ("model_info.json", entries)):
+        stock = ROOT / "src" / name
+        candidate = args.assets / name
+        hashes[name] = file_hash(candidate)
+        if hashes[name] != file_hash(stock) or git("diff", "HEAD", "--", f"src/{name}") != "":
+            raise Problem("blocked", f"bundle {name} differs from the pinned checkout")
+        result.update(json.loads(candidate.read_text()))
+    _, base = pinned_package(BASE, args.target_dir, catalog, entries)
+    draft_meta, draft = pinned_package(DRAFT, args.draft_dir, catalog, entries)
+    folder = draft_meta["xclbin_folder"]
+    overlays = {}
+    for name in OVERLAYS:
+        rel = Path("xclbins") / folder / name
+        actual = file_hash(args.assets / rel)
+        if actual != file_hash(ROOT / "src" / rel) or git("diff", "HEAD", "--", str(Path("src") / rel)) != "":
+            raise Problem("blocked", f"bundle {name} differs from the shipped overlay")
+        overlays[name] = actual
+    libraries = verify_libraries(lock, runtime)
+    return {"source_sha": revision, "runtime": runtime, "binary_sha256": binary_sha,
+            "catalog_sha256": hashes, "target": {"tag": BASE, "files": base},
+            "draft": {"tag": DRAFT, "files": draft}, "overlay_folder": folder,
+            "overlays_sha256": overlays, "prefill_chunk": draft_meta["max_prefill_len"],
+            "package_bytes": sum(v["bytes"] for v in [*base.values(), *draft.values()]),
+            "build": {key: lock.get("build", {}).get(key, "unknown") for key in
+                      ("compiler", "cmake", "container_digest", "mlir_aie", "peano")},
+            "runtime_versions": {key: lock.get("runtime_versions", {}).get(key, "unknown") for key in
+                                 ("xrt", "hrx", "amdxdna", "firmware")}}, libraries
+
+
+def verify_libraries(lock, runtime):
+    libraries = {}
+    for key, value in lock.get("libraries", {}).items():
+        path = Path(key)
+        if not path.is_absolute():
+            raise Problem("blocked", "locked runtime library paths must be absolute")
+        if file_hash(path) != value:
+            raise Problem("blocked", f"runtime library hash mismatch: {path.name}")
+        libraries[path.resolve(strict=True)] = value
+    engines = [p for p in libraries if p.name.startswith(ENGINE)]
+    prefix = "libxrt_core" if runtime == "xrt" else "libhrx"
+    if len(engines) != 1 or not any(p.name.startswith(prefix) for p in libraries):
+        raise Problem("blocked", "lock must include the Qwen4 engine and selected runtime libraries")
+    stock = Path("src/lib") / runtime / ENGINE
+    if libraries[engines[0]] != file_hash(ROOT / stock) or git("diff", "HEAD", "--", str(stock)) != "":
+        raise Problem("blocked", "locked Qwen4 engine differs from the shipped engine")
+    return libraries
+
+
+def check_device():
+    devices = list(Path("/dev/accel").glob("accel[0-9]*"))
+    if len(devices) != 1 or not devices[0].is_char_device() or not os.access(devices[0], os.R_OK | os.W_OK):
+        raise Problem("blocked", "expected one accessible Linux accelerator device")
+    device = devices[0]
+    info = Path("/sys/class/accel") / device.name / "device"
+    if not (info / "driver").exists() or (info / "driver").resolve().name != "amdxdna":
+        raise Problem("blocked", "accelerator is not bound to the amdxdna driver")
+    for fd in Path("/proc").glob("[0-9]*/fd/*"):
+        try:
+            if fd.readlink() == device:
+                raise Problem("blocked", "accelerator is already open by a visible process")
+        except OSError:
+            continue
+    return device, {"node": device.name, "driver": "amdxdna", "version": read_text("/sys/module/amdxdna/version"),
+                    "firmware": read_text(info / "fw_version"), "board": read_text(info / "vbnv"),
+                    "idle_check": "visible /proc + exclusive-use operator attestation"}
+
+
+def host_manifest(out, groups):
+    cpu = {}
+    for line in (read_text("/proc/cpuinfo") or "").split("\n\n")[0].splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() in {"vendor_id", "cpu family", "model", "model name", "stepping", "microcode"}:
+            cpu[key.strip()] = value.strip()
+    return {"os": platform.freedesktop_os_release().get("PRETTY_NAME", "unknown"), "kernel": platform.release(),
+            "cpu": cpu, "disk_available_bytes": shutil.disk_usage(out).free,
+            "memlock_bytes": resource.getrlimit(resource.RLIMIT_MEMLOCK), "memory": memory(groups),
+            "power_profile": read_text("/sys/firmware/acpi/platform_profile"),
+            "thread_environment": {key: os.environ[key] for key in THREAD_KEYS if key in os.environ},
+            "telemetry_notes": {"driver_bo_bytes": "not exposed by stock portable telemetry",
+                                "memory_channels_speed_and_bandwidth": "not measured",
+                                "thermal": "only exported Linux thermal zones; empty means unavailable"}}
+
+
+class OwnedServer:
+    def __init__(self, command, env, cwd, groups, reserve, working_set, timeout, run_deadline, *, log_path=None):
+        self.started = time.monotonic()
+        self.groups, self.reserve, self.working_set = groups, reserve, working_set
+        self.timeout, self.run_deadline = timeout, run_deadline
+        self.baseline = memory(groups)
+        if headroom(self.baseline) < reserve + working_set:
+            raise Problem("pressure", "headroom fell below working set plus reserve before launch")
+        self.window = ("load", min(self.started + timeout, run_deadline))
+        self.stage_at_failure = None
+        self.forced_unload = False
+        self.failed = None
+        self.telemetry = []
+        self.stop = threading.Event()
+        if log_path is None:
+            self.logfile = tempfile.TemporaryFile(dir=cwd)
+        else:
+            self.logfile = open(log_path, "x+b", opener=lambda path, flags: os.open(path, flags, 0o600))
+        try:
+            self.proc = subprocess.Popen(command, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                                         stdout=self.logfile, stderr=subprocess.STDOUT)
+        except BaseException:
+            self.logfile.close()
+            raise
+        self.worker = threading.Thread(target=self.monitor, daemon=True)
+        self.worker.start()
+
+    def set_stage(self, name):
+        self.window = (name, min(time.monotonic() + self.timeout, self.run_deadline))
+
+    @property
+    def stage(self):
+        return self.window[0]
+
+    def observe(self, stage):
+        row = memory(self.groups, self.proc.pid)
+        row.update(stage=stage, elapsed_s=time.monotonic() - self.started)
+        self.telemetry.append(row)
+        return row
+
+    def monitor(self):
+        offset, tail = 0, ""
+        try:
+            while not self.stop.is_set() and self.proc.poll() is None:
+                now = time.monotonic()
+                stage, deadline = self.window
+                if now >= deadline:
+                    raise Problem("timeout", f"wall-clock deadline exceeded during {stage}")
+                reason = pressure(self.observe(stage), self.baseline, self.reserve, self.working_set)
+                if reason:
+                    raise Problem("pressure", reason)
+                previous = self.log_offset()
+                text = tail + self.log(offset, previous)
+                self.check_log(text)
+                offset, tail = previous, text[-512:]
+                self.stop.wait(0.5)
+        except (Problem, OSError, ValueError) as exc:
+            self.stage_at_failure = self.stage
+            self.failed = exc if isinstance(exc, Problem) else Problem("monitor_error", "resource monitoring failed")
+            self.proc.kill()
+
+    def check(self):
+        if self.failed:
+            raise self.failed
+        if self.proc.poll() is not None:
+            raise Problem("server_exit", f"owned server exited during {self.stage} (code {self.proc.returncode})")
+
+    def log_offset(self):
+        return os.fstat(self.logfile.fileno()).st_size
+
+    def log(self, offset=0, end=None):
+        size = (self.log_offset() if end is None else end) - offset
+        if size > 4 * 1024 * 1024:
+            raise Problem("server_error", "owned server exceeded the diagnostic log budget")
+        raw = os.pread(self.logfile.fileno(), size, offset)
+        return re.sub(r"\x1b\[[0-9;]*m", "", raw.decode(errors="replace"))
+
+    def ready(self):
+        while True:
+            log = self.log()
+            self.check_log(log)
+            self.check()
+            port, tag = PORT.search(log), LOCAL_TAG.search(log)
+            if port and tag and 0 < int(port[1]) <= 65535:
+                return int(port[1]), tag[1], time.monotonic() - self.started, log
+            time.sleep(0.05)
+
+    @staticmethod
+    def check_log(log):
+        if FALLBACK.search(log):
+            raise Problem("fallback", "server logged an unexpected backend or drafter fallback")
+        if DEVICE_FAILURE.search(log):
+            raise Problem("device_failure", "server logged a device or allocation failure")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *_):
+        try:
+            if exc_type is not None and not self.stage_at_failure:
+                self.stage_at_failure = self.stage
+            self.set_stage("unload")
+            if self.proc.poll() is None:
+                self.proc.send_signal(signal.SIGINT)
+            try:
+                self.proc.wait(timeout=min(5, self.timeout))
+            except subprocess.TimeoutExpired:
+                self.forced_unload = True
+                self.proc.kill()
+                self.proc.wait()
+        finally:
+            self.stop.set()
+            self.worker.join()
+            try:
+                self.observe("after_unload")
+            finally:
+                self.logfile.close()
+
+
+def request(server, port, path, body, stream=False):
+    server.check()
+    start = time.monotonic()
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=server.timeout * 2)
+    try:
+        connection.request("POST", path, body=json.dumps(body).encode(), headers={
+            "Content-Type": "application/json", "Connection": "close"})
+        response = connection.getresponse()
+        if stream and response.status == 200 and response.getheader("Content-Type", "").startswith("text/event-stream"):
+            def lines():
+                while True:
+                    line = response.readline(1024 * 1024)
+                    if not line:
+                        break
+                    if len(line) >= 1024 * 1024:
+                        raise Problem("malformed_response", "oversized SSE line")
+                    server.check()
+                    yield line
+
+            return read_stream(lines(), start, first_token=lambda: server.set_stage("decode"))
+        data = response.read(8 * 1024 * 1024 + 1)
+        server.check()
+        if len(data) > 8 * 1024 * 1024:
+            raise Problem("malformed_response", "oversized JSON response")
+        event = json.loads(data)
+        if not isinstance(event, dict):
+            raise Problem("malformed_response", "server response was not a JSON object")
+        if response.status != 200 or "error" in event:
+            raise response_problem(event, response.status)
+        if stream:
+            raise Problem("malformed_response", "expected an SSE completion")
+        return event
+    except TimeoutError as exc:
+        server.check()
+        raise Problem("timeout", f"HTTP timed out during {server.stage}") from exc
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        server.check()
+        raise Problem("malformed_response", f"incomplete HTTP or invalid JSON during {server.stage}") from exc
+    finally:
+        connection.close()
+
+
+def verify_loaded(server, binary, libraries, startup, bundle, args):
+    pid = server.proc.pid
+    if Path(f"/proc/{pid}/exe").resolve(strict=True) != binary:
+        raise Problem("provenance_mismatch", "running ELF differs from the intended benchmark executable")
+    mappings = read_text(f"/proc/{pid}/maps") or ""
+    paths = {Path(parts[5]) for line in mappings.splitlines() if len(parts := line.split(maxsplit=5)) == 6
+             and parts[5].startswith("/")}
+    if not set(libraries).issubset(paths):
+        raise Problem("provenance_mismatch", "locked runtime library or engine not present in the owned process maps")
+    if any(p.name.startswith((ENGINE, "libxrt", "libhrx")) and p not in libraries for p in paths):
+        raise Problem("provenance_mismatch", "unlocked Qwen4 engine or runtime library in the owned process maps")
+    draft = re.search(r"DFlash2 drafter loaded from (.+)", startup)
+    catalog = CONFIG_PATH.search(startup)
+    if not draft or Path(draft[1].strip()).resolve() != args.draft_dir.resolve():
+        raise Problem("fallback", "no matching DFlash2 drafter-load proof")
+    if not catalog or Path(catalog[1].strip()).resolve() != (args.assets / "model_list.json").resolve():
+        raise Problem("provenance_mismatch", "server did not log the pinned catalog path")
+    overlay = bundle["overlay_folder"]
+    if args.target_dir.name != overlay and f"on the kernels of {overlay} (--xclbin-folder)" not in startup:
+        raise Problem("provenance_mismatch", "server did not confirm the requested overlay folder")
+    return {"executable_verified": True, "runtime": bundle["runtime"], "drafter_load_verified": True,
+            "libraries_sha256": {p.name: v for p, v in libraries.items()},
+            "overlay_sha256": bundle["overlays_sha256"],
+            "overlay_evidence": "explicit verified asset root and kernel folder; draft load confirms verify overlay"}
+
+
+def payload(tag, text):
+    return {"model": tag, "messages": [{"role": "system", "content": "Respond to the final request."},
+                                        {"role": "user", "content": text}], "think": SAMPLING["think"]}
+
+
+def completion(server, port, prompt, seed, budget):
+    return request(server, port, "/v1/chat/completions", {**prompt, **SAMPLING, "seed": seed,
+                   "max_tokens": budget, "stream": True, "stream_options": {"include_usage": True}}, stream=True)
+
+
+def measure(server, port, tag, case, args, tokenize, row):
+    server.set_stage("prompt_counting")
+
+    def render(text):
+        preview = request(server, port, "/apply-template", payload(tag, text)).get("prompt")
+        if not isinstance(preview, str):
+            raise Problem("malformed_response", "template preview lacked rendered text")
+        return preview
+
+    probe = render("Tokenizer parity check: Café and 2048.")
+    server_ids = request(server, port, "/tokenize", {"model": tag, "content": probe}).get("tokens")
+    if server_ids != tokenize(probe):
+        raise Problem("count_mismatch", "server and pinned offline tokenizer disagree on the rendered probe")
+    text, ids = exact_prompt(render, tokenize, case.input_tokens, args.seed, case.workload)
+    prompt = payload(tag, text)
+    row.update(rendered_prompt_tokens=len(ids), rendered_id_sha256=digest(ids),
+               payload_sha256=digest({k: v for k, v in prompt.items() if k != "model"}))
+    if case.kind == "warm":
+        server.set_stage("warmup_prefill")
+        offset = server.log_offset()
+        prime = completion(server, port, prompt, args.seed, 1)
+        prime_log = server.log(offset)
+        server.check_log(prime_log)
+        usage = prime["usage"]
+        if usage.get("prompt_tokens") != len(ids) or usage.get("completion_tokens") != 1 or ACCEPTANCE.search(prime_log):
+            raise Problem("warmup_failed", "one-token warmup did not leave an attributable live prefix")
+        row["warmup"] = {"generated_tokens": 1, "excluded_from_summary": True, "spec_cycles_reported": False}
+    offset = server.log_offset()
+    server.set_stage("prefill")
+    try:
+        result = completion(server, port, prompt, args.seed, case.budget)
+    except Problem as exc:
+        server.check_log(server.log(offset))
+        if case.kind == "boundary" and exc.context_counts == (case.input_tokens, 0, case.context):
+            row.update(status="boundary_observed", reason=str(exc), finish_reason="context_refusal",
+                       observed_context_capacity=case.context, refused_prompt_tokens=case.input_tokens)
+            return
+        raise
+    request_log = server.log(offset)
+    server.check_log(request_log)
+    row.update(assess(case, result, request_log))
+    capacity = result["usage"].get("max_kv_token_capacity")
+    row["observed_context_capacity"] = capacity if type(capacity) is int else None
+    if row["observed_context_capacity"] != case.context:
+        raise Problem("context_mismatch", "server reported a different context allocation")
+
+
+def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
+    row = case.row()
+    row["configuration_sha256"] = config
+    command = serve_command(args.flm_bin, args.target_dir, bundle["overlay_folder"], case.context, row["prefix_slots"])
+    command.extend(("--prefill-chunk-len", str(bundle["prefill_chunk"])))
+    if case.kind == "warm":
+        command.extend(("--prefix-cache-mb", str(WARM_CACHE_GIB * 1024)))
+    env = server_env(os.environ, args.assets, args.draft_dir, case.mode)
+    phase = "pre_launch"
+    server = None
+    try:
+        check_device()
+        if time.monotonic() >= deadline:
+            raise Problem("timeout", "total run deadline exceeded before launch")
+        log_path = args.out / f"{row['case_id']}.server.log" if args.capture_server_logs else None
+        with OwnedServer(command, env, args.out, groups, args.reserve_gib * GIB, args.working_set_gib * GIB,
+                         args.timeout_s, deadline, log_path=log_path) as server:
+            if log_path is not None:
+                row["server_log"] = log_path.name
+            port, tag, load, startup = server.ready()
+            row["timings_s"] = {"process_start_to_ready": load}
+            row["load_evidence"] = verify_loaded(server, args.flm_bin, libraries, startup, bundle, args)
+            phase = "after_load"
+            measure(server, port, tag, case, args, tokenize, row)
+            row.setdefault("timings_s", {})["process_start_to_ready"] = load
+        if server.failed:
+            raise server.failed
+        if server.forced_unload:
+            raise Problem("timeout", "owned server did not unload within its grace period")
+    except Problem as exc:
+        row.update(status=exc.status, reason=str(exc), failure_phase=phase,
+                   failure_stage=server.stage_at_failure if server else "pre_launch")
+    except (OSError, ValueError) as exc:
+        row.update(status="runner_error", reason=type(exc).__name__, failure_phase=phase)
+    if server:
+        row["telemetry"] = server.telemetry
+        row["termination"] = {"returncode": server.proc.returncode, "forced": server.forced_unload}
+    return row
+
+
+def diagnostics(args, deadline):
+    results = {}
+    env = server_env(os.environ, args.assets, args.draft_dir, "spec")
+    for action, flags in (("help", []), ("version", ["--json"]), ("validate", ["--json"])):
+        left = min(args.timeout_s, deadline - time.monotonic())
+        if left <= 0:
+            raise Problem("blocked", "run deadline exceeded during binary diagnostics")
+        try:
+            proc = subprocess.run([str(args.flm_bin), action, *flags], cwd=args.out, env=env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=left)
+        except subprocess.TimeoutExpired as exc:
+            raise Problem("blocked", f"exact executable timed out during {action}") from exc
+        results[action] = {"exit_code": proc.returncode, "stdout_sha256": hashlib.sha256(proc.stdout).hexdigest(),
+                           "stderr_sha256": hashlib.sha256(proc.stderr).hexdigest()}
+        if proc.returncode:
+            raise Problem("blocked", f"exact executable did not pass {action}")
+        if action == "help":
+            flags = (b"--model-dir", b"--family", b"--xclbin-folder", b"--ctx-len", b"--prefix-slots", b"--port")
+            if not all(flag in proc.stdout for flag in flags):
+                raise Problem("blocked", "exact executable help lacks required serve options")
+        if action == "version":
+            match = re.search(rb'"version"\s*:\s*"([\w.+-]+)"', proc.stdout)
+            if not match:
+                raise Problem("blocked", "exact executable version response could not be verified")
+            results[action]["version"] = match[1].decode()
+    return results
+
+
+def provision(args, manifest, groups):
+    if not args.authorize_idle_npu:
+        raise Problem("blocked", "execution requires explicit exclusive-use NPU authorization")
+    if not all((args.target_dir, args.draft_dir, args.assets, args.artifact_lock)):
+        raise Problem("blocked", "execution requires the local target, draft, bundle assets and artifact lock")
+    if not all((args.working_set_gib, args.reserve_gib, args.timeout_s, args.run_timeout_s)):
+        raise Problem("blocked", "execution requires explicit working-set, reserve, stage and run budgets")
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise Problem("blocked", "execution requires a loopback-only network namespace (Docker --network none)")
+    manifest["network_policy"] = "loopback_only"
+    if not groups or manifest["host"]["memory"]["swap_out_pages"] is None:
+        raise Problem("blocked", "cannot observe the Linux cgroup or system memory pressure")
+    reserve = args.reserve_gib * GIB
+    budget = args.working_set_gib * GIB
+    if manifest["host"]["disk_available_bytes"] < GIB or headroom(memory(groups)) < budget + reserve:
+        raise Problem("blocked", "insufficient disk space or memory budget plus reserve")
+    with args.flm_bin.open("rb") as stream:
+        if stream.read(4) != b"\x7fELF":
+            raise Problem("blocked", "execution requires the exact Linux ELF, not a launcher or shell wrapper")
+    _, manifest["accelerator"] = check_device()
+    bundle, libraries = verify_bundle(args, manifest["binary"]["sha256"])
+    manifest["bundle"] = bundle
+    bundle["libraries_sha256"] = {p.name: oid for p, oid in libraries.items()}
+    # This floor is not peak memory: the operator must also budget BOs, scratch and working pages.
+    floor = bundle["package_bytes"] + max(args.contexts) * CONTEXT_BYTES_PER_TOKEN_ALLOWANCE
+    if args.warm:
+        floor += WARM_CACHE_GIB * GIB
+    if budget < floor:
+        raise Problem("blocked", "working-set budget does not cover package bytes and a context-state allowance")
+    try:
+        from tokenizers import Tokenizer, __version__
+    except ImportError as exc:
+        raise Problem("blocked", "offline Hugging Face tokenizers is not installed") from exc
+    tokenizer = Tokenizer.from_file(str(args.target_dir / "tokenizer.json"))
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    manifest["offline_tokenizer_version"] = __version__
+    if headroom(memory(groups)) < budget + reserve:
+        raise Problem("blocked", "memory headroom fell below budget plus reserve during preflight")
+    check_device()
+    deadline = time.monotonic() + args.run_timeout_s
+    manifest["binary"]["diagnostics"] = diagnostics(args, deadline)
+    return bundle, libraries, lambda text: tokenizer.encode(text, add_special_tokens=False).ids, deadline
+
+
+def positive_int(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return number
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--flm-bin", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True, help="empty output directory outside the checkout")
+    parser.add_argument("--contexts", default=CONTEXTS, type=lambda s: tuple(map(int, s.split(","))))
+    parser.add_argument("--repetitions", type=positive_int, default=3)
+    parser.add_argument("--seed", type=int, default=41)
+    parser.add_argument("--output-budget", type=positive_int, default=32)
+    parser.add_argument("--workload", choices=WORKLOADS, help="run just this workload (default: both)")
+    parser.add_argument("--warm", action="store_true", help="also repeat the same prompt after a one-token primer")
+    parser.add_argument("--no-boundaries", action="store_true")
+    parser.add_argument("--capture-server-logs", action="store_true", help="keep private raw server logs in --out")
+    parser.add_argument("--execute", action="store_true", help="opt in to starting the verified binary")
+    parser.add_argument("--authorize-idle-npu", action="store_true", help="attest permission and exclusive NPU access")
+    for path in ("target-dir", "draft-dir", "assets", "artifact-lock"):
+        parser.add_argument(f"--{path}", type=Path)
+    for key in ("working-set-gib", "reserve-gib", "timeout-s", "run-timeout-s"):
+        parser.add_argument(f"--{key}", type=positive_int)
+    args = parser.parse_args(argv)
+    if not 0 <= args.seed < 2 ** 64:
+        parser.error("seed must be an unsigned 64-bit integer")
+    if not args.flm_bin.is_absolute():
+        parser.error("--flm-bin must be an absolute path")
+    for attr in ("flm_bin", "out", "target_dir", "draft_dir", "assets", "artifact_lock"):
+        path = getattr(args, attr)
+        if path is not None:
+            setattr(args, attr, path.resolve())
+    if args.out == ROOT or ROOT in args.out.parents:
+        parser.error("--out must be outside the checkout")
+    try:
+        workloads = (args.workload,) if args.workload else WORKLOADS
+        cases = plan(args.contexts, args.repetitions, args.output_budget, args.warm, not args.no_boundaries,
+                     workloads=workloads)
+        args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if any(args.out.iterdir()):
+            raise ValueError("--out must be empty")
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    return args, cases
+
+
+def add_evidence(stream, samples, row):
+    stream.write(json.dumps(row, allow_nan=False, sort_keys=True) + "\n")
+    stream.flush()
+    samples.append(row)
+
+
+def run_sweep(args, cases, prepared, groups, manifest, stream):
+    samples = []
+    config = digest({"bundle": manifest["bundle"], "policy": manifest["policy"],
+                     "threads": manifest["host"]["thread_environment"],
+                     "tokenizer": manifest["offline_tokenizer_version"]}) if prepared else None
+    stop = None
+    for case in cases:
+        if manifest["status"] != "ready" or stop:
+            status = "skipped" if stop else manifest["status"]
+            row = dict(case.row(), status=status, reason=stop or manifest["reason"], configuration_sha256=config)
+        else:
+            row = run_case(args, case, *prepared[:2], groups, *prepared[2:], config)
+            if row["status"] not in {"ok", "boundary_observed", "spec_unconfirmed", "cache_mismatch", "warmup_failed"}:
+                stop = f"stopped after {row['case_id']}: {row['status']}"
+        add_evidence(stream, samples, row)
+    return samples
+
+
+def main(argv=None):
+    args, cases = arguments(argv)
+    groups = cgroups()
+    manifest = {"schema_version": 1, "status": "planned", "reason": "plan only; --execute was not provided",
+                "repository": repository(), "cases": [asdict(c) for c in cases],
+                "host": host_manifest(args.out, groups),
+                "policy": {"seed": args.seed, "prompt_generator_version": 1, "sampling": SAMPLING,
+                           "model": DRAFT, "cold_prefix_slots": 0, "warm_prefix_slots": 1,
+                           "capture_server_logs": args.capture_server_logs,
+                           "warm_prefix_cache_gib": WARM_CACHE_GIB, "server_power_mode": "no_override_on_linux",
+                           "working_set_gib": args.working_set_gib, "reserve_gib": args.reserve_gib,
+                           "stage_timeout_s": args.timeout_s, "run_timeout_s": args.run_timeout_s,
+                           "units": {"time": "seconds", "memory": "bytes", "swap_io": "pages"}}}
+    prepared = None
+    try:
+        if not os.access(args.flm_bin, os.X_OK) or not args.flm_bin.is_file():
+            raise Problem("blocked", "exact benchmark executable is missing or not executable")
+        manifest["binary"] = {"sha256": file_hash(args.flm_bin),
+                              "realpath_sha256": hashlib.sha256(os.fsencode(args.flm_bin)).hexdigest()}
+        if args.execute:
+            prepared = provision(args, manifest, groups)
+            manifest.update(status="ready", reason=None)
+    except Problem as exc:
+        manifest.update(status=exc.status, reason=str(exc))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration) as exc:
+        manifest.update(status="blocked", reason=f"invalid or inaccessible preflight input ({type(exc).__name__})")
+    with (args.out / "manifest.json").open("x") as output:
+        json.dump(manifest, output, indent=2, sort_keys=True, allow_nan=False)
+        output.write("\n")
+    with (args.out / "samples.jsonl").open("x") as output:
+        samples = run_sweep(args, cases, prepared, groups, manifest, output)
+    with (args.out / "summary.csv").open("x", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=SUMMARY_FIELDS)
+        writer.writeheader()
+        writer.writerows(summarize(samples))
+    if manifest["status"] == "planned":
+        return 0
+    if manifest["status"] != "ready" or any(r["status"] not in {"ok", "boundary_observed"} for r in samples):
+        print("Baseline incomplete; see the manifest and sample statuses.", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

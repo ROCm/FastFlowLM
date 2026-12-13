@@ -1,0 +1,160 @@
+# Reproduce a Qwen4 DFlash2 context baseline
+
+This opt-in Linux tool compares plain and DFlash2 decoding of the **same shipped
+35B-A3B target and draft**, using an unchanged FastFlowLM bundle. It measures
+existing context sizes only (1,024–131,072 total model tokens). Normal CI runs
+only CPU fixtures; it does not fetch models, start FastFlowLM or need a device.
+
+## Plan without starting FastFlowLM
+
+From the repository root, with the exact executable you intend to use:
+
+```sh
+python3 src/test/qwen4_context/qwen4_context.py \
+  --flm-bin "$FLM_BIN" --out "$EMPTY_RESULTS" --contexts 1024 --repetitions 3
+```
+
+Use the absolute path to the ELF, not a package wrapper or another executable
+on `PATH`. Output must be a new or empty directory **outside** the checkout.
+Planning reads the binary and Linux metadata but never launches the binary or
+opens the NPU. An execution request that cannot pass admission emits blocked
+rows instead of attempting a load.
+
+## Prepare an authorized hardware run
+
+1. Follow the [build instructions](../../../CONTRIBUTING.md#build) in the
+   repository's [Docker build environment](../../../Dockerfile): initialize
+   recursive submodules; from the source directory configure with the
+   `linux-default` preset and build. Use a single unmodified distribution for
+   both arms. With installed bundles, point the harness at the actual ELF and
+   set the library search path as needed for that bundle. The harness will
+   check the executable and mapped runtime/engine; it never substitutes one.
+2. Separately provision the official target and draft into **read-only** local
+   directories, and keep the bundle read-only for the run. The required files
+   are the catalog entries `qwen4:35b-a3b` and `qwen4-dflash2:35b-a3b`; file sizes
+   and OIDs come from the pinned [package manifest](../../model_info.json).
+   Point `--assets` at the directory containing the matching model catalog,
+   package manifest and overlay directory. The tool byte-checks the shipped
+   Qwen4 engine/overlays and hashes the package files before launch. The runner
+   uses `serve --model-dir` with the DFlash2 family and the official draft path
+   to prevent implicit model pulls, so the server API uses a local alias rather
+   than the catalog tag. An ordinary local model package is never downloaded.
+3. Keep an artifact lock **outside the checkout**, from trusted build or
+   package outputs. The lock's structure is:
+
+   ```json
+   {
+     "source_sha": "checked-out Git commit used to build the bundle",
+     "binary_sha256": "sha256 of the exact ELF",
+     "runtime": "xrt",
+     "libraries": {
+       "/absolute/path/to/libqwen4_moe_npu.so": "sha256",
+       "/absolute/path/to/libxrt_coreutil.so": "sha256"
+     },
+     "build": {
+       "compiler": "version",
+       "cmake": "version",
+       "container_digest": "sha256:...",
+       "mlir_aie": "unknown",
+       "peano": "unknown"
+     },
+     "runtime_versions": {"xrt": "version", "amdxdna": "version", "firmware": "version"}
+   }
+   ```
+
+   Include **all** the mapped XRT or HRX libraries in the lock, not just those
+   in the example. For HRX, use `hrx` with the HRX engine and runtime libraries.
+   Record unknown build metadata as `unknown`; don't infer a version from a
+   marketing name. The runner captures exit status and digests for the exact
+   binary's help/version/validate output and the parsed product version. It
+   does not publish absolute paths, raw terminal logs or raw prompt text by default.
+4. Arrange exclusive, authorized access to a single idle amdxdna accelerator.
+   Run from a Docker container with `--network none`, explicit authorized
+   device access, read-only input mounts and a separate writable output mount.
+   The runner refuses execution if the namespace has any non-loopback
+   interface; even an unexpected downloader code path cannot reach a registry.
+   The runner checks device permissions and scans visible process descriptors;
+   that scan cannot establish idleness for processes outside your visibility.
+   Do not sign the authorization flag unless you can independently confirm
+   idleness and the artifacts will stay immutable. Budget host/cgroup memory
+   for weights, packed NPU buffers, context state, scratch, working pages and
+   (if used) warm prefix snapshots, **plus** an explicit OS reserve. Package
+   size plus the context allowance is only a floor, not a peak estimate.
+
+Start with 1K and expand only after reviewing a valid pair, memory pressure and
+device behavior. The following variables must be set by the operator based on
+the actual bundle and host; there are no default execution budgets:
+
+```sh
+python3 src/test/qwen4_context/qwen4_context.py \
+  --flm-bin "$FLM_BIN" --assets "$ASSETS" --target-dir "$TARGET" --draft-dir "$DRAFT" \
+  --artifact-lock "$LOCK" --out "$EMPTY_RESULTS" --contexts 1024 --repetitions 3 --seed 41 \
+  --working-set-gib "$WORKING_SET_GIB" --reserve-gib "$RESERVE_GIB" \
+  --timeout-s "$STAGE_SECONDS" --run-timeout-s "$RUN_SECONDS" \
+  --execute --authorize-idle-npu
+```
+
+For exactly one cold code pair, use `--repetitions 1 --workload code
+--no-boundaries` and omit `--warm`. Opt in to `--capture-server-logs` to retain
+the owned server's raw stdout/stderr per executed case in the output directory;
+keep those logs private because they can contain local paths and prompt data.
+
+The run budget includes binary diagnostics and the sweep, after artifact
+hashing. The stage budget bounds load, counting, prefill and decode. The harness
+binds its own server to loopback with an OS-assigned port, does not attach to
+stock services, and stops only its child. It stops the sweep on pressure, swap
+I/O, timeouts, device errors, fallback or inconsistent token counts. A missing
+warm cache hit or cycle proof marks that cell incomplete. No global cache
+drop, swap, driver or power-mode changes are performed by the harness. Run on a
+trusted host; loopback is not a security boundary against other local users.
+
+## Interpret results
+
+- Cold cells use a fresh process and zero prefix slots. The reported load
+  number is process start to ready; OS page-cache residency is unknown. An
+  opt-in `--warm` cell is an identical repeat in the same live server after an
+  unmeasured one-token primer, using one prefix slot capped at 4 GiB. Missing
+  cache reuse is recorded separately, never pooled with cold. Compare like
+  process/cache states only.
+- The main sweep uses synthetic code and prose, deterministically seeded, and
+  requests `C − B` rendered prompt tokens and at most `B` generated tokens.
+  `B` defaults to 32; a separate run can request 256. The whole rendered prompt
+  is counted offline; a short rendered probe must agree with the server
+  tokenizer and completion usage must match the exact prompt count. Dedicated
+  full and one-token-over input probes use the smallest selected context and
+  are not throughput samples. An early EOS records the actual completion count.
+- Plain leaves the drafter resident but disables speculation. Spec keeps the
+  normal adaptive guard and is only confirmed by an acceptance log from the
+  measured request. Rounded acceptance length/hit rate are not token counters.
+  Guarded and tail steps can still run plainly. Missing proof is
+  `spec_unconfirmed`, not speculative throughput. Visible output hashes are
+  available for comparison without retaining generated text.
+- The manifest records configuration and preflight; sample rows record actual
+  status, counts, timing, bounded-mode evidence and sampled memory. Timing is
+  in seconds, memory in bytes and swap I/O in pages. Client first visible token
+  and completion are wall times; the stock server's engine phase metrics are
+  separate. Null or absent measurements are unavailable. In particular, RSS
+  and PSS are not device BO usage. The summary only aggregates valid matched
+  plain/spec cells, reports the median and range, and does not report p95.
+- Exit status 2 means blocked or incomplete; read the row reasons. A CPU
+  fixture, boundary refusal, plan or failed run does not validate any hardware
+  context length. The highest completed length needs an actual matched pair.
+  For nominal stock throughput stages, see the existing
+  [dev-kit benchmark runner](../../../.github/script/devkit-bench/perf.py); those stage labels and CSVs are not exact
+  rendered Chat Completions counts and must not be pooled into these summaries.
+
+## CPU fixture reproduction
+
+Use an existing Python Docker image (no device access or network needed):
+
+```sh
+docker run --rm --pull=never --network none \
+  -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=ci \
+  -v "$(pwd):/work:ro" -w /work/.github/script python:3.12-slim \
+  python3 -m unittest -v test_qwen4_context
+```
+
+Python's standard library suffices for planning and fixtures. Install the
+Hugging Face `tokenizers` Python package separately in the execution
+environment for offline counting; the runner records its version and never
+installs dependencies itself.
