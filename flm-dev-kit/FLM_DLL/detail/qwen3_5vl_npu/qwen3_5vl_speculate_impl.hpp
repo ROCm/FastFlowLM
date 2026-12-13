@@ -72,6 +72,10 @@ void run_window(xrt::runlist& rl, const char* what) {
         throw std::runtime_error(std::string("qwen3.5 verify: ") + what + " window did not complete");
     }
 }
+// the switches into and out of the verify attention: attn, or attn2 under QWEN35_VERIFY_ATTN_G=2
+const char* sw_to_attn() { return q35v::verify_attn2() ? "gdn_then_attn2" : "gdn_then_attn"; }
+const char* sw_attn_to_gdn() { return q35v::verify_attn2() ? "attn2_then_gdn" : "attn_then_gdn"; }
+const char* sw_attn_to_lm8() { return q35v::verify_attn2() ? "attn2_then_lm8" : "attn_then_lm8"; }
 }  // namespace
 
 bool qwen3_5vl_npu::Impl::spec_make_verify() {
@@ -82,8 +86,11 @@ bool qwen3_5vl_npu::Impl::spec_make_verify() {
     if (this->npu->is_preemption_enabled()) throw std::runtime_error("preemption is on (the verify needs runlists)");
     if (!this->lm_head_q4k || !q35v::lm8::fits(this->lm_head_weights.size())) throw std::runtime_error("the lm_head is not Q4_K");
     s.vmgr = this->npu->register_xclbin(xb);
+    s.vll.optional = {"gdn_then_attn2", "attn2_then_gdn", "attn2_then_lm8"};
     if (!s.vll.ensure(s.vmgr, utils::path_join(xdir, "qwen3_5_verify.switches")))
         throw std::runtime_error("no control-packet switches for verify.xclbin");
+    if (q35v::verify_attn2() && !s.vll.has("gdn_then_attn2"))
+        throw std::runtime_error("QWEN35_VERIFY_ATTN_G=2: qwen3_5_verify.switches has no attn2");
 
     s.gl = q35v::gdn_layout::build(desc, qwen35_spec::R);
     s.al = q35v::attn_layout::build(desc, qwen35_spec::R, (int)this->MAX_L, q35v::verify_attn_g());
@@ -513,23 +520,23 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
             bool attn = false;
             for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
                 const bool a = is_attn_layer(i);
-                if (a != attn) one(s.vll.make_run(a ? "gdn_then_attn" : "attn_then_gdn"), s.sc.lp_sw_us);
+                if (a != attn) one(s.vll.make_run(a ? sw_to_attn() : sw_attn_to_gdn()), s.sc.lp_sw_us);
                 attn = a;
                 if (a) one(s.attn_runs[i], s.sc.lp_attn_us);
                 else one(s.gdn_runs[i], s.sc.lp_gdn_us);
             }
-            one(s.vll.make_run(attn ? "attn_then_lm8" : "gdn_then_attn"), s.sc.lp_sw_us);
+            one(s.vll.make_run(attn ? sw_attn_to_lm8() : sw_to_attn()), s.sc.lp_sw_us);
         } else {
         xrt::runlist rl = s.vmgr->create_runlist();
         rl.add(s.vll.make_run("draft_then_gdn"));
         bool attn = false;
         for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
             const bool a = is_attn_layer(i);
-            if (a != attn) rl.add(s.vll.make_run(a ? "gdn_then_attn" : "attn_then_gdn"));
+            if (a != attn) rl.add(s.vll.make_run(a ? sw_to_attn() : sw_attn_to_gdn()));
             attn = a;
             rl.add(a ? s.attn_runs[i] : s.gdn_runs[i]);
         }
-        rl.add(s.vll.make_run(attn ? "attn_then_lm8" : "gdn_then_attn"));
+        rl.add(s.vll.make_run(attn ? sw_attn_to_lm8() : sw_to_attn()));
         tl = clk::now();
         run_window(rl, "layers");
         }
