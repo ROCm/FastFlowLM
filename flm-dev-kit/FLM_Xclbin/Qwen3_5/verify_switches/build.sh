@@ -6,7 +6,9 @@
 # ../../../FLM_DLL/detail/qwen3_5vl_npu/verify): one hardware context runs the 8-row verify of the 32 layers, the 8-row
 # lm_head and the drafter, each built as an aie2p-launchlib package:
 #   gdn    the 8-row Gated DeltaNet layer   (Qwen3_8/gate_delta_net_verify, MODEL_TYPE QWEN3_5_4B)
-#   attn   the 8-row gated attention layer  (Qwen3_8/gated_attention_verify, MODEL_TYPE QWEN3_5_4B, ATTN_G 2)
+#   attn   the 8-row gated attention layer  (Qwen3_8/gated_attention_verify, MODEL_TYPE QWEN3_5_4B, ATTN_G 1)
+#   attn2  the same with ATTN_G 2 (half the KV replays, ~1.3 ms per cycle faster; opt-in QWEN35_VERIFY_ATTN_G=2: its
+#          output varied run to run on some Windows machines)
 #   lm8    the 8-row q4_k lm_head           (Qwen3_5/lm_head8, MODEL_TYPE QWEN3_5_4B_Q4K)
 #   draft  the drafter overlay              (Qwen3_5/dflash2_layer)
 # and from them cold_draft plus the switches of the cycle, packed into qwen3_5_verify.switches (same format as
@@ -52,31 +54,34 @@ build_one() {
 rm -rf "$WORK" && mkdir -p "$WORK"
 # The verify kernels' fast paths: the chunked delta rule (gdn), the 8-row Q4_K block (Q4K_V2) with x tiled by the core's
 # DMA (Q4K_XT in the kernel, FLM_Q4K_XT=1 in the IRON design; the two go together). ~2.3 ms per GDN layer instead of ~4.2.
-KX="-DDELTA_CHUNKED -DQ4K_V2 -DQ4K_XT" \
+# (VERIFY_GDN_KX / VERIFY_ATTN_KX replace the defines, for experiments)
+KX="${VERIFY_GDN_KX:--DDELTA_CHUNKED -DQ4K_V2 -DQ4K_XT}" \
 build_one gdn   Qwen3_8/gate_delta_net_verify  deltanet_layer_aie.py "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 FLM_Q4K_XT=1"
-KX="-DQ4K_V2 -DQ4K_XT" \
-build_one attn  Qwen3_8/gated_attention_verify layer_aie.py          "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 ATTN_G=2 FLM_Q4K_XT=1"
+KX="${VERIFY_ATTN_KX:--DQ4K_V2 -DQ4K_XT}" \
+build_one attn  Qwen3_8/gated_attention_verify layer_aie.py          "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 ATTN_G=${VERIFY_ATTN_G:-1} ATTN_PACK=${VERIFY_ATTN_PACK:-1} FLM_Q4K_XT=1"
+KX="${VERIFY_ATTN_KX:--DQ4K_V2 -DQ4K_XT}" \
+build_one attn2 Qwen3_8/gated_attention_verify layer_aie.py          "MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 ATTN_G=2 ATTN_PACK=1 FLM_Q4K_XT=1"
 build_one lm8   Qwen3_5/lm_head8               lm_head_aie.py        "MODEL_TYPE=QWEN3_5_4B_Q4K"
 build_one draft Qwen3_5/dflash2_layer          verify_aie.py         "" "--alloc-scheme=basic-sequential"
 
 # The engine writes the attention context length to fixed RTP addresses (gated_attention_verify/makefiles/bitstream.mk):
-# every switch into attn restores this build's attention, so its RTPs must be where the engine writes them.
+# every switch into attn (attn2) restores that build's attention, so its RTPs must be where the engine writes them.
 grep -hoE 'address = [0-9]+ : i32, mem_bank = [0-9]+ : i32, sym_name = "RTP_L_attn_(qk|kv)_core_[0-9_]+"' \
-    "$WORK"/attn/design.mlir.prj/input_with_addresses.mlir |
+    "$WORK"/attn/design.mlir.prj/input_with_addresses.mlir "$WORK"/attn2/design.mlir.prj/input_with_addresses.mlir |
     sed -E 's/address = ([0-9]+) .*sym_name = "(RTP_L_attn_(qk|kv))_core_([0-9_]+)"/\1 \2 \4/' |
     awk '{ want = ($2 == "RTP_L_attn_qk") ? 57344 : 36864; n++ }
          $1 != want { printf "error: %s_core_%s is at %s, FLM_DLL expects %s\n", $2, $3, $1, want; bad = 1 }
          END { if (n == 0) { print "error: no attention RTP buffers found"; bad = 1 } exit bad }'
 
-python3 "$LL/tools/make_package.py" -o "$WORK/pkg" gdn="$WORK/gdn" attn="$WORK/attn" lm8="$WORK/lm8" draft="$WORK/draft"
+python3 "$LL/tools/make_package.py" -o "$WORK/pkg" gdn="$WORK/gdn" attn="$WORK/attn" attn2="$WORK/attn2" lm8="$WORK/lm8" draft="$WORK/draft"
 
 # The switch generator (../prefill_switches/switch_files.cpp) needs no NPU and no XRT. The cycle: the drafter, the 32
 # verify layers (gdn x3, attn), the lm_head; a cycle starts from cold_draft (another context may have run since the last
 # cycle).
 ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$HERE/../prefill_switches/switch_files.cpp" \
     -o "$WORK/switch_files"
-"$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps gdn,attn,lm8,draft --file qwen3_5_verify.switches \
-    --cold draft --pairs gdn:attn,attn:gdn,attn:lm8,lm8:gdn,draft:gdn
+"$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps gdn,attn,lm8,draft,attn2 --file qwen3_5_verify.switches \
+    --cold draft --pairs gdn:attn,attn:gdn,attn:lm8,lm8:gdn,draft:gdn,gdn:attn2,attn2:gdn,attn2:lm8
 
 # The xclbin the switches were built against (the engine's verify context is this unit's gdn xclbin).
 cp "$WORK/gdn/gdn.xclbin" "$OUT/verify.xclbin"

@@ -189,8 +189,9 @@ def flow_arch(model_type: str = "QWEN3_8_27B"):
                     shim_tile = IT[col],
                     model_config = model_config,
                     ctx = ctx,
+                    # ATTN_KV_STACK: ATTN_G / ATTN_PACK = 4 needs the kv core's stack cut
                     qk_stack_size = 1024,
-                    kv_stack_size = 1024,
+                    kv_stack_size = int(os.environ.get("ATTN_KV_STACK", "1024")),
                     qk_link_with = model_config.attn_qk_link_with,
                     kv_link_with = model_config.attn_kv_link_with,
                 )

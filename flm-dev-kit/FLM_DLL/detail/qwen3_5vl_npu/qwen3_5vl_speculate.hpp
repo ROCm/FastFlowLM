@@ -34,6 +34,7 @@
 #include "buffer.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "qwen3_5vl_launch.hpp"
+#include "qwen3_5vl_prime.hpp"
 #include "speculate/dflash2_draft.hpp"
 #include "speculate/dflash2_matmul.hpp"
 #include "typedef.hpp"
@@ -140,6 +141,9 @@ struct qwen35_spec {
     int attn_pos = -1, attn_gidx = -1;      ///< the position the attention sequence and the rope rows were made for
     std::vector<buffer<bf16>> rope;         ///< per attention layer: | cos|sin per row | q_norm | k_norm |
     std::unique_ptr<q35v::lm8> lm;
+    std::unique_ptr<qwen3_5vl_prime> prime;   ///< the prompt prime on the prefill mm context (null: 8 rows at a time)
+    int prime_min_rows = 64;                  ///< QWEN35_PRIME_MIN_ROWS: shorter prompts prime 8 rows at a time
+    bool prime_check = false;                 ///< QWEN35_PRIME_CHECK=1: DIAG, compare with the 8-row prime
     buffer<bf16> xbo;                       ///< 7 slots of R x D
 #endif
     bool ready = false;
@@ -178,6 +182,8 @@ struct qwen35_spec {
         uint64_t prep_us = 0, pack_us = 0, lm_read_us = 0, c_read_us = 0, c_replay_us = 0, c_write_us = 0;
         uint64_t c_wait_us = 0;             ///< the verify waiting for the previous commit job
         uint64_t c_attn_us = 0, attn_misses = 0;   ///< the job making the next cycle's attention runs; cycles that made them inline
+        uint64_t lp_gdn_us = 0, lp_attn_us = 0, lp_sw_us = 0;   ///< QWEN35_VERIFY_LAYER_PROF=1 (DIAG): per kind, one runlist per run
+        double d_dyn = 0, d_attn = 0, d_mm = 0, d_elem = 0, d_lm = 0, d_sel = 0;   ///< draft phases, seconds (drafter::phases)
     } sc;
 
     qwen35_commit_worker cw;                ///< last member: it ends, finishing its job, before the rest

@@ -25,6 +25,11 @@ export L_TOKENS
 ATTN_G ?= 1
 export ATTN_G
 
+# Tokens per 8-row score mmul (iron/constants.py). 2 packs two tokens' 4 real q
+# heads where 1 pads one token's to 8 (Qwen3.5-4B only).
+ATTN_PACK ?= 1
+export ATTN_PACK
+
 # Debug lever for the a/b stage. The a/b kernel finishes with exp(a * softplus)
 # and a tanh-based sigmoid, both approximated in bf16 (a 64-entry linear-approx
 # LUT for softplus), which is a much coarser floor than the q8_0 mvm feeding
@@ -34,7 +39,7 @@ export ATTN_G
 # from git history if the a/b stage ever needs re-bisecting.
 AB_SKIP_ACTIVATION ?= 0
 
-KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} -DL_TOKENS=${L_TOKENS} -DATTN_G=${ATTN_G} -DAB_SKIP_ACTIVATION=${AB_SKIP_ACTIVATION}
+KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} -DL_TOKENS=${L_TOKENS} -DATTN_G=${ATTN_G} -DATTN_PACK=${ATTN_PACK} -DAB_SKIP_ACTIVATION=${AB_SKIP_ACTIVATION}
 IRON_ARGS := ${MODEL_TYPE}
 
 # Kernel makefile

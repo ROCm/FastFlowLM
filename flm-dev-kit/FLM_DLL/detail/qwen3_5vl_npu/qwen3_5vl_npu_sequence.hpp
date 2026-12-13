@@ -69,6 +69,10 @@ struct qwen3_5vl_npu_sequence{
     static constexpr uint32_t l_begin_mha_address = 61568;
     static constexpr uint32_t l_end_mha_address = 11904;
     static constexpr uint32_t window_size_address = 61600;
+    // the bfp16 attention of FLM_Xclbin/Qwen3_5/gated_attention_prefill_chunked (app attnc of the prefill switches)
+    static constexpr uint32_t mha_bfp16_l_begin = 64256;
+    static constexpr uint32_t mha_bfp16_l_end = 64288;
+    static constexpr uint32_t mha_bfp16_window_size = 64320;
 
     void _gen_sequence(npu_sequence* seq, int L);
     void _send_hidden_states(npu_sequence* seq);
@@ -101,6 +105,8 @@ struct qwen3_5vl_npu_sequence{
     /// the mm hw_context runs mm_acc16.xclbin (qwen3_5vl_acc16.hpp): gen_dequant_mm_512 makes its sequences (rtp_act 0
     /// and 1), x is the bfp16 operand (qwen3_5vl_acc16::pack_x), the MLP calls qwen3_5vl_acc16::gen_mm itself (act 5)
     bool mm_acc16 = false;
+    /// ... and it is mm_acc16s.xclbin, the SHARE build (qwen3_5vl_acc16::gen_mm's share)
+    bool mm_share = false;
     /// y descriptor set of the mm_rtm2_glu memtiles: the fused GLU one (rtp_act 3), or the design's again after one
     enum mm_y_mode : uint32_t { MM_Y_GLU = 1, MM_Y_RESTORE = 2 };
     static void mm_rearm_y(npu_sequence* seq, const uint32_t ymode);
@@ -118,12 +124,19 @@ struct qwen3_5vl_npu_sequence{
     }
     void gen_layer_seq(npu_sequence* seq, const uint32_t L, bool is_attn_layer, bool is_first = true);
     void gen_mha_engine_seq(npu_sequence* seq, const uint32_t L_begin, const uint32_t L_wanted);
+    /// the bfp16 attention (attnc): q as bfp16 tiles [head][L_wanted / 16], the K and chunk-major V^T tiles of
+    /// qwen3_5vl_attn_bfp16 in one buffer of kv_bfp16_rows rows per kv head; L_wanted % 256 == 0. q_row0 (a multiple
+    /// of 256): only the query rows [q_row0, L_wanted) run (their outputs written, the rows before left as they were)
+    void gen_mha_engine_seq_bfp16(npu_sequence* seq, const uint32_t L_begin, const uint32_t L_wanted, const uint32_t kv_bfp16_rows,
+                                  const uint32_t q_row0 = 0);
     void gen_seq_conv1d(
         npu_sequence* seq,
         const uint32_t L_PADDED, // assume padded
         const uint32_t D,
         const uint32_t L_OUT,
-        const uint32_t weight_offset
+        const uint32_t weight_offset,
+        // the block conv1d design (Qwen3_5/conv1d_prefill with CONV_T > 1); L_OUT a multiple of its block
+        const bool conv_block = false
     );
     void gen_seq_conv1d_small(
         npu_sequence* seq,

@@ -25,7 +25,7 @@ endif
 # iron generate mlir
 ${MLIR_O_DIR}/%.mlir: ${HOST_DIR}/iron/%_aie.py ${OTHER_IRON_SRC}
 	mkdir -p ${@D}
-	python3 $< ${IRON_ARGS} > $@
+	python3 $< ${IRON_ARGS} ${IRON_EXTRA} > $@
 
 # Build xclbin
 ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}

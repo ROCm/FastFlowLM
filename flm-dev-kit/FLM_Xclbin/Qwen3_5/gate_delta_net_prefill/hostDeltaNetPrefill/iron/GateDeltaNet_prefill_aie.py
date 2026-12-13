@@ -59,8 +59,9 @@ def gateDeltaNetPrefill(
     L:int, MT_L_size:int, CT_L_size:int,
     DQ:int, DK:int, DV:int, 
     NUM_CT_PER_COLUMN:int, NUM_OF_COLUMN:int,     
-    QKV_bffer_L_head_row_major:int,  
-    arch="npu2", trace_size:int=0,             
+    QKV_bffer_L_head_row_major:int,
+    arch="npu2", trace_size:int=0,
+    qk_tiles:int=0,
     ):
  
     trace_size = 2048*1024 # in byte
@@ -187,8 +188,9 @@ def gateDeltaNetPrefill(
                     ping_pong_ty=ping_pong_ty, rtp_config_ty=rtp_config_ty,
                     ping_pong_rtp_len=ping_pong_rtp_len, CT_L_size=CT_L_size,
                     actual_valid_qkv_data_size_per_L=Q_K_V_size_bf16,
-                    padded_qkv_data_size_per_L=Q_K_V_size_bf16_align_32
-                    
+                    padded_qkv_data_size_per_L=Q_K_V_size_bf16_align_32,
+                    qk_tiles=qk_tiles
+
                 )
                 
                 CT_per_column.append(CT_core)
@@ -219,7 +221,8 @@ def gateDeltaNetPrefill(
         
         MT_S_in_block_ty = np.ndarray[ ( MT_S_in_size_fp32,), dtype_S_chunk]
         MT_Output_ty = np.ndarray[(MT_Output_size_bf16,), dtype_O ]
-        MT_qkv_alpha_beta_in_ty = np.ndarray[  (MT_qkv_alpha_beta_in_size_bf16,), dtype_Q_K_V]
+        # qk_tiles: 8 spare elements, read (not used) when the last token goes out as 136 elements
+        MT_qkv_alpha_beta_in_ty = np.ndarray[  (MT_qkv_alpha_beta_in_size_bf16 + (8 if qk_tiles else 0),), dtype_Q_K_V]
 
         for col_idx in range(NUM_OF_COLUMN):
             MT_core = setup_MT(
@@ -236,7 +239,8 @@ def gateDeltaNetPrefill(
                 MT_qkv_alpha_beta_in_ty=MT_qkv_alpha_beta_in_ty,
                 NUM_CT_PER_COLUMN=NUM_CT_PER_COLUMN,
                 DQ=DQ, DK=DK, DV=DV,
-                DV_chunk_per_CT=DV_chunk_per_CT
+                DV_chunk_per_CT=DV_chunk_per_CT,
+                qk_tiles=qk_tiles
             )
             MT_columns.append(MT_core)
         
@@ -588,6 +592,8 @@ with mlir_mod_ctx() as ctx:
     parser.add_argument("NUM_HEAD", type=int)
     parser.add_argument("QK_HEAD_GROUP", type=int)    
     parser.add_argument("QKV_buffer_L_head_row_major", type=int)
+    # 1 = Q and K reach the cores as 8 x 8 tiles; needs the kernel built with GDN_QK_TILES=1 (chunked core only)
+    parser.add_argument("--qk-tiles", type=int, default=0)
     args = parser.parse_args()
     gateDeltaNetPrefill(
         arch=args.arch,
@@ -602,7 +608,8 @@ with mlir_mod_ctx() as ctx:
         CT_L_size=args.CT_L_chunk_size,
         NUM_HEAD=args.NUM_HEAD,
         QK_HEAD_GROUP=args.QK_HEAD_GROUP,
-        QKV_bffer_L_head_row_major=args.QKV_buffer_L_head_row_major
+        QKV_bffer_L_head_row_major=args.QKV_buffer_L_head_row_major,
+        qk_tiles=args.qk_tiles
     )
     res = ctx.module.operation.verify()
     if res == True:

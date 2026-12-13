@@ -841,6 +841,12 @@
         "xclbins-Qwen3_5_prefill_switches_acc16"
       ]
     },
+    "Qwen3_5/prefill_switches_acc16s": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_prefill_switches_acc16s"
+      ]
+    },
     "Qwen3_5/vision_switches_acc16": {
       "model_types": [],
       "artifacts": [
@@ -1265,11 +1271,13 @@
     },
     "dequant_mm_bfp16_acc16_512x1024": {
       "model_types": [
+        "SHARE",
         "TEXT",
         "TEXT_W16",
         "VISION"
       ],
       "artifacts": [
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"

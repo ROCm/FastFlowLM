@@ -110,6 +110,8 @@ struct qwen3_5vl_launch {
     /// @brief the switches to load: the cold one (mm's own state), and to and from each guest
     std::vector<std::string> names = {"cold_mm", "mm_then_conv", "conv_then_gdn", "gdn_then_mm",
                                       "mm_then_attn", "attn_then_mm"};
+    /// @brief switches loaded when the file has them (see has()), not required
+    std::vector<std::string> optional;
     /// @brief prefix of the instance's environment switches: <env>_NO_SWITCH, <env>_SWITCH_DIR
     std::string env = "QWEN35";
 
@@ -126,7 +128,8 @@ struct qwen3_5vl_launch {
     };
     std::map<std::string, Sw> sw;
 
-    /// @brief one hop of a window: the switch into a guest, then the guest's runs
+    /// @brief one hop of a window: the switch into a guest, then the guest's runs (to null: no switch, runs of the
+    ///        app the array is in, e.g. mm right after cold_mm)
     struct hop {
         const char* to;
         std::vector<xrt::run> runs;
@@ -141,7 +144,8 @@ struct qwen3_5vl_launch {
     /// @brief one switch: aiebu ELF of the instruction stream, an ext kernel in the mm context, the packet BO
     void _add(const std::string& name, int arg, const char* txn, size_t txn_size, const char* pkt, size_t pkt_size,
               xrt::device* dev, xrt::hw_context* ctx, const std::string& kernel_name) {
-        if (std::find(names.begin(), names.end(), name) == names.end()) return;
+        if (std::find(names.begin(), names.end(), name) == names.end()
+            && std::find(optional.begin(), optional.end(), name) == optional.end()) return;
         void* elf_buf = nullptr;
         const int elf_size = aiebu_assembler_get_elf(aiebu_assembler_buffer_type_blob_instr_transaction, txn, txn_size,
                                                      nullptr, 0, &elf_buf, nullptr, 0, "", "", nullptr, 0);
@@ -230,31 +234,42 @@ struct qwen3_5vl_launch {
     ///        mm's own state whatever ran on the array since the last one (it sets the lanes the control packets
     ///        rely on).
     template <class Mgr>
-    void window(Mgr* mgr, std::vector<hop>& hops, const char* back) {
-        submit(mgr, hops, back).wait();
+    void window(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
+        submit(mgr, hops, back, cold).wait();
     }
 
     /// @brief window() without the wait: the submitted runlist, for the caller to wait on
     template <class Mgr>
-    xrt::runlist submit(Mgr* mgr, std::vector<hop>& hops, const char* back) {
-        xrt::runlist rl = build(mgr, hops, back);
+    xrt::runlist submit(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
+        xrt::runlist rl = build(mgr, hops, back, cold);
         rl.execute();
         return rl;
     }
 
-    /// @brief the window's runlist, not started; one whose runs keep their arguments can be executed again
+    /// @brief the window's runlist, not started; one whose runs keep their arguments can be executed again.
+    ///        cold false (profiling only): no cold_mm, the array must still be in mm from the previous window
     template <class Mgr>
-    xrt::runlist build(Mgr* mgr, std::vector<hop>& hops, const char* back) {
+    xrt::runlist build(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
         xrt::runlist rl = mgr->create_runlist();
-        rl.add(make_run(names[0]));
+        if (cold) rl.add(make_run(names[0]));
         for (hop& h : hops) {
-            rl.add(make_run(h.to));
+            if (h.to) rl.add(make_run(h.to));
             for (xrt::run& r : h.runs) rl.add(r);
         }
-        rl.add(make_run(back));
+        if (back) rl.add(make_run(back));   // null: the window stays in mm
         return rl;
     }
 #endif
+
+    /// @brief whether a switch (one of names or optional) is loaded
+    bool has(const std::string& name) const {
+#if !defined(FLM_USE_HRX)
+        return ready && sw.count(name) > 0;
+#else
+        (void)name;
+        return false;
+#endif
+    }
 
     /// @brief load the switches for the mm app manager's context: <env>_SWITCH_DIR (a directory, rig), else
     ///        `file`, unless <env>_NO_SWITCH=1. A failure is logged and leaves every kernel in its own context.
