@@ -197,7 +197,8 @@
       "models": [
         "lfm3:1.7b",
         "lfm3-dspark:1.7b",
-        "d1-omni:2b"
+        "d1-omni:2b",
+        "d1:2b"
       ],
       "uses": []
     },

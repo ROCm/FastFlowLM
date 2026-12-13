@@ -23,7 +23,7 @@
 #endif
 
 std::unordered_set<std::string> decisionModelTags = {"d3:edge", "d3:lite", "d3:nano", "d3:mini", "d3:flash", "d3:turbo", "d3:ultra",
-                                                      "d1-omni:2b", "d1-omni:600m"};
+                                                      "d1-omni:2b", "d1-omni:600m", "d1:2b"};
 
 /// d1 checkpoints (D1DecisionModel, D1oDecisionModel): the d1 request schema, not d3's.
 static bool is_d1_tag(const std::string& tag) { return tag.rfind("d1-", 0) == 0 || tag.rfind("d1:", 0) == 0; }
@@ -84,16 +84,15 @@ std::vector<int> AutoDecisionModel::encode(const std::string& text) {
 
 void AutoDecisionModel::load_model(const std::string& model_path, const nlohmann::json& model_info,
                                    bool enable_preemption) {
-    (void)model_info;
     if (is_d1_tag(tag_)) {
-        // d1-omni-600M ships as a BF16 folder (model.safetensors); d1-omni:2b as Q4NX (model.q4nx)
+        // d1-omni-600M ships a safetensors folder (model.safetensors); d1-omni:2b and d1:2b a Q4NX one (model.q4nx)
         const std::filesystem::path root(model_path);
         if (!std::filesystem::exists(root / "model.q4nx") && std::filesystem::exists(root / "model.safetensors")) {
             d1o_ = std::make_shared<D1oDecisionModel>(npu_device_inst_, tag_);
             d1o_->load_model(model_path, enable_preemption);
         } else {
             d1_ = std::make_shared<D1DecisionModel>(npu_device_inst_, tag_);
-            d1_->load_model(model_path, enable_preemption);
+            d1_->load_model(model_path, enable_preemption, model_info.value("xclbin_folder", std::string()));
         }
         name_ = std::filesystem::path(model_path).filename().string();
         return;

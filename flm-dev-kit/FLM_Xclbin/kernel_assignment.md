@@ -937,6 +937,10 @@ hardware context of `mm.xclbin` (about 0.1 ms per switch instead of ~2.7 ms for 
 `LiquidAI/d1_switches/README.md`. The engine uses it when it is in the folder and preemption is off; `D1_NO_SWITCH=1`
 turns it off.
 
+`d1:2b` (LiquidAI d1-2B: the same backbone and vision tower, no audio) runs these kernels from this folder
+(`"xclbin_folder": "D1-Omni-2B-NPU2"` in its catalog entry); its package ships the linears pre-packed in the bfp16
+tiles of `mm.xclbin` (`convert_d1_omni.py --weights bfp16`).
+
 #### `d1-omni:600m` → `D1-Omni-600M-NPU2`
 
 LiquidAI d1-Omni-600M is a one-pass decision model on a bidirectional 16-layer LFM2 encoder (10 conv and 6 attention
