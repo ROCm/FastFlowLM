@@ -153,9 +153,12 @@ def messages_pr_budget(api: Api):
            "expected thinking followed by nonempty text")
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def messages_manual_budget(api: Api):
-    """Slow NPU fixture: both requests must use the same prompt and total output limit."""
+    """Slow NPU fixture: both requests must use the same prompt and total output limit.
+
+    Manual: needs qwen3:4b on the flm NPU backend and FLM_TEST_MESSAGES_BUDGET=1.
+    """
     if os.environ.get("FLM_TEST_MESSAGES_BUDGET") != "1":
         raise flm_api.Skip("set FLM_TEST_MESSAGES_BUDGET=1 on the Qwen3-4B FLM NPU backend")
     prompt = BUDGET_PROMPT

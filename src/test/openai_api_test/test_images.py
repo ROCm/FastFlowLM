@@ -236,9 +236,12 @@ def media_validation_precedes_model_load(api: Api) -> None:
                param="messages[0].content[1].image_url.url", backend="wp07-test-nonexistent-backend")
 
 
-@case(tier="full")
+@case(tier="manual")
 def invalid_template_kwargs_still_precede_media(api: Api) -> None:
-    """Pre-load media checks do not replace the known Qwen request option error."""
+    """Pre-load media checks do not replace the known Qwen request option error.
+
+    Manual: needs qwen3.5:4b, which no CI api run tests.
+    """
     if api.model != "qwen3.5:4b":
         raise flm_api.Skip("Qwen3.5 template-kwargs ordering control")
     expect_400(api, ask({"type": "image_url", "image_url": {}}), "chat_template_kwargs must be an object",

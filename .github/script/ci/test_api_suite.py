@@ -526,8 +526,44 @@ class ApiCaseTags(unittest.TestCase):
     def test_every_case_declares_a_tier(self) -> None:
         missing = [f"{m.__name__}.{f.__name__}" for m in self.modules for f in m.CASES
                    if not getattr(f, "tier_declared", False)]
-        self.assertEqual(missing, [], "give each @case a tier: @case(tier=\"core\"|\"variant\"|\"full\"); "
-                                      "a new case is full (nightly only) unless it must run on pull requests")
+        self.assertEqual(missing, [], "give each @case a tier: @case(tier=\"core\"|\"variant\"|\"full\"|"
+                                      "\"manual\"); a new case is full (nightly only) unless it must run on "
+                                      "pull requests, or manual if no CI job can give it what it needs")
+
+    def test_manual_cases_say_what_they_need(self) -> None:
+        """No CI job runs a manual case (flm_api.CI_TIERS leaves it out, and
+        --sensitive does not pick it), so its docstring says what would."""
+        f = self.flm_api
+        self.assertEqual(f.CI_TIERS, tuple(t for t in f.TIERS if t != "manual"))
+        tiers = importlib.import_module("test_case_tiers")
+        self.assertEqual(f.TIERS, tiers.API_CASE_TIERS)
+        manual = {f"{m.__name__}.{c.__name__}": c for m in self.modules for c in m.CASES
+                  if c.tier == "manual"}
+        unsaid = [name for name, c in manual.items()
+                  if not any(l.strip().startswith("Manual: needs ") for l in (c.__doc__ or "").splitlines())]
+        self.assertEqual(unsaid, [], "say in the docstring of each manual case, on a line starting "
+                                     "\"Manual: needs \", what a run needs to run it")
+        # The cases #1404 left on the nightly that no nightly job can run
+        # (issue #1410). A case leaves this list when a job gives it what it
+        # needs and its tier says which.
+        self.assertEqual(set(manual), {
+            "test_connections.write_half_close_idle",
+            "test_connections.write_half_close_queued",
+            "test_models.context_length_follows_ctx_len",
+            "test_messages.messages_manual_budget",
+            "test_reasoning.openrouter_budget_template_errors",
+            "test_response_shape.exact_retry_interleaved_aba_reuses_prompt",
+            "test_images.invalid_template_kwargs_still_precede_media",
+            "test_log_privacy.test_embeddings_input_is_not_logged",
+            "test_auto_model.q2_enabled_discovery_and_isolation",
+            "test_auto_model.validation_ordering_and_named_preview",
+            "test_auto_model.preview_isolation_and_privacy",
+            "test_auto_model.default_and_null_preview_match_chat_default",
+            "test_auto_model.dual_device_busy_bypass",
+            "test_auto_model.pinned_named_promotion_vs_routed_deferred",
+            "test_auto_model.disjoint_capabilities_return_404",
+            "test_auto_model.q3_warm_r2t2_default_and_transcription",
+        })
 
     def test_run_all_runs_every_case_module_but_the_manual_ones(self) -> None:
         manual = {"test_backend_metadata"}  # needs a GPU server; see its docstring
@@ -631,7 +667,11 @@ class ApiCaseRunner(unittest.TestCase):
         def d(api):
             pass
 
-        return [a, b, c, d]
+        @f.case(tier="manual", sensitive=("os",))
+        def e(api):
+            pass
+
+        return [a, b, c, d, e]
 
     def _run(self, **kw) -> tuple[list[str], object]:
         out = io.StringIO()
@@ -651,12 +691,15 @@ class ApiCaseRunner(unittest.TestCase):
 
     def test_selection(self) -> None:
         for kw, expected in (
-            ({}, ["a", "b", "c", "d"]),
+            ({}, ["a", "b", "c", "d", "e"]),
             ({"tiers": ["core", "variant"]}, ["a", "b"]),
             ({"tiers": ["core"], "sensitive": ["runtime"]}, ["a", "c"]),
+            # A manual case is never picked by its sensitivity, as on Windows XRT.
             ({"tiers": ["core"], "sensitive": ["os", "runtime"]}, ["a", "b", "c"]),
             ({"sensitive": ["os"]}, ["b"]),
             ({"tiers": ["full"]}, ["c", "d"]),
+            ({"tiers": ["core", "variant", "full"]}, ["a", "b", "c", "d"]),
+            ({"tiers": ["manual"]}, ["e"]),
             ({"tiers": ["core", "variant"], "only": "b"}, ["b"]),
         ):
             with self.subTest(kw=kw):
@@ -679,16 +722,28 @@ class ApiCaseRunner(unittest.TestCase):
             [sys.executable, str(script), "--list", "--sensitive", "os"],
             capture_output=True, text=True, encoding="utf-8", cwd=str(API_TESTS), check=True).stdout
         lines = listing.splitlines()
-        self.assertEqual(lines[-1], "14 cases")
+        # The 14 os-sensitive cases less the two manual ones (write_half_close_*).
+        self.assertEqual(lines[-1], "12 cases")
         self.assertTrue(all("sensitive=os" in l for l in lines[:-1]), listing)
+        self.assertFalse(any("tier=manual" in l for l in lines), listing)
         bad = subprocess.run([sys.executable, str(script), "--list", "--tier", "nightly"],
                              capture_output=True, text=True, cwd=str(API_TESTS))
         self.assertNotEqual(bad.returncode, 0)
-        self.assertIn("not one of core, variant, full", bad.stderr)
+        self.assertIn("not one of core, variant, full, manual", bad.stderr)
         listing = subprocess.run(
             [sys.executable, str(script), "--list", "--modules", "test_device_load"],
             capture_output=True, text=True, encoding="utf-8", cwd=str(API_TESTS), check=True).stdout
         self.assertEqual(listing.splitlines()[-1], "3 cases")
+        # --all-tiers: every case of a CI tier in the module, beside --tier's picks elsewhere.
+        listing = subprocess.run(
+            [sys.executable, str(script), "--list", "--tier", "core", "--all-tiers", "test_device_load,test_connections"],
+            capture_output=True, text=True, encoding="utf-8", cwd=str(API_TESTS), check=True).stdout
+        names = {l.split()[0]: l for l in listing.splitlines()[:-1]}
+        self.assertIn("test_device_load.activity_belongs_to_the_serving_process", names)
+        self.assertIn("test_device_load.device_load_snapshot", names)
+        self.assertNotIn("test_connections.write_half_close_idle", names)  # manual
+        self.assertTrue(all("tier=core" in l for n, l in names.items()
+                            if not n.startswith(("test_device_load.", "test_connections."))), listing)
         # A model is still needed to run cases.
         none = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
                               cwd=str(API_TESTS))

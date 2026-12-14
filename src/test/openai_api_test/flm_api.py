@@ -558,9 +558,15 @@ Case = Callable[[Api], None]
 # Where CI runs a case. The npu_test api suite picks tiers with --tier:
 # core runs on every package a pull request tests; variant on one of them
 # once the merge queue tests the rest (on every one until then); full only
-# on the nightly. A case without a tier is full, and the CI unit tests
-# (.github/script/ci/test_api_suite.py) fail until it names one.
-TIERS = ("core", "variant", "full")
+# on the nightly. manual is for a case that needs an environment no CI job
+# provides (a server flag, a second model, an environment variable naming
+# the server's setup): CI never runs it, and reports it as left out, so
+# nothing reads as covered that is not. Its docstring says, on a line that
+# starts "Manual:", what it needs. A case without a tier is full, and the CI
+# unit tests (.github/script/ci/test_api_suite.py) fail until it names one.
+TIERS = ("core", "variant", "full", "manual")
+# The tiers some CI job runs: every one but manual.
+CI_TIERS = ("core", "variant", "full")
 # What the case depends on: the model, only its family's template, or
 # neither (once: one model per job would do; recorded, not yet acted on).
 SCOPES = ("model", "family", "once")
@@ -579,7 +585,8 @@ def case(func: Case | None = None, *, tier: str | None = None, scope: str = "mod
     besides the model the case depends on (SENSITIVE); a case that uses
     sockets, files, processes or non-ASCII text without being sensitive says
     why in ``os_reviewed``. ``guards`` names the change or issue whose
-    regression the case would catch.
+    regression the case would catch. A ``tier="manual"`` case's docstring
+    has a line starting ``Manual:`` that says what it needs.
     """
     if tier is not None and tier not in TIERS:
         raise ValueError(f"tier {tier!r} is not one of {TIERS}")
@@ -606,10 +613,15 @@ def case(func: Case | None = None, *, tier: str | None = None, scope: str = "mod
 
 def selected(func: Case, tiers: list[str] | None = None, sensitive: list[str] | None = None) -> bool:
     """Whether --tier / --sensitive pick the case: its tier is one of tiers,
-    or it is sensitive to one of sensitive. With neither, every case runs."""
+    or it is sensitive to one of sensitive. With neither, every case runs.
+    A manual case runs only when tiers name manual or nothing is picked:
+    --sensitive, which a CI job passes, does not run one."""
     if tiers is None and sensitive is None:
         return True
-    in_tier = tiers is not None and getattr(func, "tier", "full") in tiers
+    tier = getattr(func, "tier", "full")
+    in_tier = tiers is not None and tier in tiers
+    if tier == "manual":
+        return in_tier
     return in_tier or bool(set(sensitive or ()) & set(getattr(func, "sensitive", ())))
 
 
@@ -714,6 +726,10 @@ def parse_args(description: str, *, modules: tuple[str, ...] = ()) -> argparse.N
     if modules:
         parser.add_argument("--modules", type=_choices(modules),
                             help="run only these comma-separated modules (default: all)")
+        parser.add_argument("--all-tiers", type=_choices(modules), default=[],
+                            help=f"run every case of these comma-separated modules whose tier is "
+                                 f"one of {', '.join(CI_TIERS)}, whatever --tier and --sensitive "
+                                 f"pick (CI: the modules a pull request changes)")
     parser.add_argument("--list", action="store_true",
                         help="print the cases the other options pick, with their tags, and run none")
     parser.add_argument("-v", "--verbose", action="store_true", help="print tracebacks of failures")

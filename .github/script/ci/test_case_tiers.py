@@ -47,6 +47,9 @@ from npu_test import harness  # noqa: E402
 # Set to True by the change that adds tier= (and sensitive= / os_reviewed=)
 # to the API modules' @case: until then they have none to check.
 API_MODULES_TAGGED = True
+# The API modules' tiers (flm_api.TIERS): the harness's, and manual for a
+# case that needs an environment no CI job provides, which CI never runs.
+API_CASE_TIERS = (*harness.CASE_TIERS, "manual")
 
 
 def npu_test_files() -> list[Path]:
@@ -201,17 +204,19 @@ def first_statement(body: list):
     return None
 
 
-def problems(sites: list[CaseSite], gated: bool = True) -> list[str]:
-    """What is wrong with these cases' tags; gated: npu_test cases, which call case.gate()."""
+def problems(sites: list[CaseSite], gated: bool = True,
+             known_tiers: tuple = harness.CASE_TIERS) -> list[str]:
+    """What is wrong with these cases' tags; gated: npu_test cases, which call
+    case.gate(); known_tiers: the tiers they may name."""
     out = []
     for s in sites:
         if "tier" not in s.keywords:
             out.append(f"{s.where}: no tier= (core, variant or full; a new case is full)")
             continue
         tiers = s.tier_values()
-        bad = [t for t in tiers if t is not None and t not in harness.CASE_TIERS]
+        bad = [t for t in tiers if t is not None and t not in known_tiers]
         if bad:
-            out.append(f"{s.where}: tier {bad[0]!r} is not one of {', '.join(harness.CASE_TIERS)}")
+            out.append(f"{s.where}: tier {bad[0]!r} is not one of {', '.join(known_tiers)}")
         scope = s.literal("scope")
         if "scope" in s.keywords and scope not in harness.SCOPES:
             out.append(f"{s.where}: scope must be one of {', '.join(harness.SCOPES)}")
@@ -250,7 +255,7 @@ class Tiers(unittest.TestCase):
             self.skipTest("the API modules' @case takes no tier yet (API_MODULES_TAGGED)")
         sites = api_sites()
         self.assertGreater(len(sites), 100)
-        self.assertEqual(problems(sites, gated=False), [])
+        self.assertEqual(problems(sites, gated=False, known_tiers=API_CASE_TIERS), [])
 
     def test_a_case_left_untagged_is_full(self):
         """The harness's default, so a case the lint has not seen yet still starts on the nightly."""
@@ -481,6 +486,16 @@ class Scanner(unittest.TestCase):
                           "def helper():\n    pass\n", api=True)
         self.assertEqual(len(found), 1)
         self.assertIn(" a:", found[0])
+
+    def test_manual_is_an_api_tier_only(self):
+        """An API case may be manual (flm_api.TIERS); an npu_test case may not."""
+        api = "@case(tier='manual')\ndef a(api):\n    pass\n"
+        self.assertEqual(problems(Module(API_TESTS / "test_x.py", api, api=True).sites, gated=False,
+                                  known_tiers=API_CASE_TIERS), [])
+        found = self.scan("def run(ctx):\n"
+                          "    with ctx.case('s', 'a', tier='manual') as case:\n        case.gate()\n")
+        self.assertEqual(len(found), 1)
+        self.assertIn("'manual' is not one of", found[0])
 
 
 if __name__ == "__main__":
