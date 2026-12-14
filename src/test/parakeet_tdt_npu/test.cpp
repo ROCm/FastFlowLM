@@ -143,6 +143,8 @@ int main(int argc, char* argv[]) {
         refused = true;
     }
     if (!refused) ok = fail("language 'de' was not refused");
+    for (const char* name : {"en", "EN", "english", "English"})
+        if (!asr.has_language(name)) ok = fail(std::string("language '") + name + "' was refused");
 
     std::cout << (ok ? "PASS" : "FAILED") << std::endl;
     return ok ? 0 : 1;

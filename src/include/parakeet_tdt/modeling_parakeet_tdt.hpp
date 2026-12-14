@@ -50,13 +50,13 @@ public:
     ///        (<xclbins>/<xclbin_folder>); empty: everything on the host
     /// \throws std::runtime_error when the files are missing
     void load_model(const std::string& model_path, const std::string& xclbin_dir);
-    /// English only: "en", or empty
+    /// English only: "en" or "english" in any case, or empty
     bool has_language(const std::string& language) const;
     /// the languages for an error message
-    static const char* languages() { return "English only: en, or none"; }
+    static const char* languages() { return "English only: en or english, or none"; }
 
     /// \param audio the uploaded file's bytes
-    /// \param language "en" or empty
+    /// \param language "en" or "english" in any case, or empty
     /// \param timed word times and segments cut at sentence ends; otherwise one segment per chunk
     /// \param on_segment each segment as soon as its chunk is done (optional)
     /// \param cancelled polled between decoder steps (optional)

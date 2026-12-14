@@ -5,6 +5,8 @@
 /// \brief ParakeetASR: Parakeet-TDT behind the server's /v1/audio/transcriptions (see the header).
 #include "parakeet_tdt/modeling_parakeet_tdt.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <stdexcept>
 
@@ -52,7 +54,9 @@ void ParakeetASR::load_model(const std::string& model_path, const std::string& x
 }
 
 bool ParakeetASR::has_language(const std::string& language) const {
-    return language.empty() || language == "en";
+    std::string lower = language;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    return lower.empty() || lower == "en" || lower == "english";
 }
 
 std::vector<ParakeetASR::segment> ParakeetASR::group_words(const std::vector<word>& in) {
