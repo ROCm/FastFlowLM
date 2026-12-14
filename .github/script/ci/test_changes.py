@@ -512,7 +512,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "summary"])
+                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -2394,6 +2394,168 @@ class MsiInputs(unittest.TestCase):
     def test_swap_verified_smoke_tests_nothing(self):
         out = cli("--files", "src/wix/flm.wxs", "src/lib/xrt/libqwen3_npu.so", "--swap-verified", "true")
         self.assertEqual(out["msi"], "false")
+
+
+class Build(unittest.TestCase):
+    """build: "false" only on a pull request none of whose files a product
+    package is built from (builds_from), so main's packages are its own byte
+    for byte and its NPU tests may install them (reuse_main.py). Any doubt
+    builds."""
+
+    NO_BUILD = (".github/script/npu_test/harness.py", ".github/script/npu_test/suites/chat.py",
+                ".github/script/npu_test/known_failures.json", ".github/script/npu_test/assets/x.wav",
+                ".github/ci/budgets.yml", ".github/ci/manifest.yml", ".github/hipep-machines.json",
+                "src/test/openai_api_test/test_chat.py", "src/test/openai_usage/usage.py",
+                "src/test/d3_video/fixtures/a.u8", "docs/index.md", "README.md", "assets/logo.png",
+                ".github/CODEOWNERS", ".github/actionlint.yaml",
+                ".github/actions/install-package/action.yml", ".github/workflows/cpu-tests.yml",
+                ".github/workflows/ci-alert.yml", ".github/workflows/devkit-bench.yml",
+                ".github/script/devkit-bench/resolve.py", ".github/script/assets/d3_goldens_flash.jsonl",
+                ".github/script/ci/test_changes.py", ".github/script/ci/reuse_main.py",
+                ".github/script/ci/auto_label.py")
+    BUILD = ("src/server/server.cpp", "src/model_list.json", "src/README.md", "src/test/CMakeLists.txt",
+             "src/test/phi4_core/test.cpp", "src/test/model_extension_gemma4e/x.cpp",
+             "src/test/d3_video/test_d3_video.cpp", "src/CMakeLists.txt", "src/lib/xrt/libqwen3_npu.so",
+             "src/xclbins/Qwen3-0.6B-NPU2/attn.xclbin", "src/wix/flm.wxs", "third_party/curl/x.h",
+             "debian/control", "docker/aie-build.Dockerfile", "Dockerfile", "hrx-integration/hrx-release.env",
+             "LICENSE_BINARY.txt", "THIRD_PARTY_NOTICES.txt", ".gitmodules",
+             "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", "flm-dev-kit/README.md",
+             ".github/windows-deps/boost_program_options/x.lib", ".github/workflows/build-and-test.yml",
+             ".github/workflows/lin-build.yml", ".github/workflows/win-build.yml",
+             ".github/workflows/model-extension-build.yml", ".github/workflows/devkit-engines.yml",
+             ".github/workflows/devkit-xclbins.yml", ".github/actions/lin-build/action.yml",
+             ".github/actions/win-build/action.yml", ".github/actions/win-msi/action.yml",
+             ".github/actions/devkit-stage-apply/action.yml", ".github/actions/remove-package/action.yml",
+             ".github/script/ci/setup_windows_deps.ps1", ".github/script/ci/check_no_copyleft_libs.sh",
+             ".github/script/ci/msi_smoke.py", ".github/script/ci/devkit_stage.py", ".github/script/ci/lib/x.py",
+             ".github/actions/", ".github/new.json", "newdir/x.txt")
+
+    def build(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)["build"]
+
+    def test_files_no_package_is_built_from(self):
+        for f in self.NO_BUILD:
+            with self.subTest(f=f):
+                self.assertEqual(self.build(f), "false")
+        self.assertEqual(self.build(*self.NO_BUILD), "false")
+
+    def test_build_inputs_and_unknown_paths(self):
+        for f in self.BUILD:
+            with self.subTest(f=f):
+                self.assertEqual(self.build(f), "true")
+                self.assertEqual(self.build(".github/script/npu_test/harness.py", f), "true")
+
+    def test_only_a_pull_request(self):
+        for event in ("push", "schedule", "workflow_dispatch", "workflow_call", "merge_group", ""):
+            with self.subTest(event=event):
+                self.assertEqual(self.build("docs/index.md", event=event), "true")
+        self.assertEqual(cli("--files", "docs/index.md")["build"], "true")
+
+    def test_unknown_or_no_files_build(self):
+        for files in (None, []):
+            d = changes.decide(files)
+            d.pull_request = True
+            self.assertTrue(d.builds())
+        self.assertEqual(cli("--files", "--event", "pull_request")["build"], "true")
+        self.assertEqual(cli("--base", "0" * 40, "--event", "pull_request")["build"], "true")
+
+    def test_guards_keep_their_builds(self):
+        """A rule that one day lets a no-build file run the source builds, a
+        .deb, the MSI smoke test or staging still builds."""
+        for attr in ("source_build", "deb", "msi"):
+            with self.subTest(attr=attr):
+                d = changes.decide(["docs/index.md"])
+                d.pull_request = True
+                d.deb = d.msi = False
+                self.assertFalse(d.builds())
+                setattr(d, attr, True)
+                self.assertTrue(d.builds())
+        d = changes.decide(["docs/index.md"])
+        d.pull_request, d.deb, d.msi = True, False, False
+        d.devkit_areas, d.devkit_families = {"dll"}, {"qwen3"}
+        self.assertTrue(d.devkit_stage())
+        self.assertTrue(d.builds())
+        # The npu-test action builds no package, but the models-from-source
+        # tests run for it (source), and only this run builds their packages.
+        out = cli("--files", ".github/actions/npu-test/action.yml", "--event", "pull_request")
+        self.assertEqual((out["source"], out["build"]), ("true", "true"))
+
+    def test_no_build_paths_hold_nothing_a_build_reads(self):
+        """No CMake file builds or installs a NO_BINARY directory under src/
+        (a test may name it as its argument), and the NPU test jobs check
+        each of them out (a test input, not a build input)."""
+        root = changes.REPO_ROOT
+        dirs = re.findall(r"src/test/\(([^)]*)\)/", changes.NO_BINARY.pattern)[0].split("|")
+        cmake = [p for p in (root / "src").rglob("*") if p.name == "CMakeLists.txt" or p.suffix == ".cmake"]
+        for d in dirs:
+            with self.subTest(d=d):
+                self.assertFalse(any((root / "src/test" / d).rglob("CMakeLists.txt")))
+                self.assertFalse(any((root / "src/test" / d).rglob("*.cmake")))
+                leaf = d.split("/")[-1]
+                for p in cmake:
+                    rel = p.relative_to(root).as_posix()
+                    if "/" in d and not rel.startswith(f"src/test/{d.split('/')[0]}/"):
+                        continue  # "fixtures" elsewhere is another test's
+                    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                        code = line.split("#", 1)[0]
+                        if leaf in code:
+                            self.assertTrue(code.strip().startswith("add_test("), f"{rel}: {line}")
+        bat = (root / ".github/workflows/build-and-test.yml").read_text(encoding="utf-8")
+        checkout = bat[bat.index("&checkout-tests"):]
+        checkout = checkout[:checkout.index("filter: blob:none")]
+        for d in dirs:
+            with self.subTest(checkout=d):
+                self.assertIn(f"src/test/{d}", checkout)
+
+    def test_every_tracked_file_under_src_builds_but_the_test_inputs(self):
+        out = subprocess.run(["git", "-C", str(changes.REPO_ROOT), "ls-files", "src", "flm-dev-kit", "third_party",
+                              "debian", "hrx-integration", ".github/windows-deps"],
+                             capture_output=True, text=True, check=True).stdout.split()
+        allowed = ("src/test/openai_api_test/", "src/test/openai_usage/", "src/test/d3_video/fixtures/")
+        closure = changes.build_closure()
+        self.assertIsNotNone(closure)
+        wrong = [f for f in out if not f.startswith(allowed) and not changes.builds_from(f, closure)]
+        self.assertEqual(wrong, [])
+
+    def test_build_closure(self):
+        c = changes.build_closure()
+        for path in (".github/workflows/lin-build.yml", ".github/workflows/win-build.yml",
+                     ".github/actions/lin-build/", ".github/actions/win-build/", ".github/actions/win-msi/",
+                     ".github/script/ci/setup_windows_deps.ps1", ".github/script/ci/check_no_copyleft_libs.sh"):
+            with self.subTest(path=path):
+                self.assertIn(path, c)
+        for path in (".github/workflows/build-and-test.yml", ".github/workflows/cpu-tests.yml",
+                     ".github/actions/npu-test/", ".github/actions/install-package/",
+                     ".github/script/ci/reuse_main.py"):
+            with self.subTest(path=path):
+                self.assertNotIn(path, c)
+        # A script a build starts to call, or deletes while it still names it, builds.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            shutil.copytree(changes.REPO_ROOT / ".github", repo / ".github")
+            lin = repo / ".github/workflows/lin-build.yml"
+            lin.write_text(lin.read_text(encoding="utf-8") + "# runs new_step.py\n", encoding="utf-8")
+            (repo / ".github/script/ci/new_step.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / ".github/script/ci/check_no_copyleft_libs.sh").unlink()
+            changes.build_closure.cache_clear()
+            try:
+                self.assertEqual(changes.binary_files([".github/script/ci/new_step.py",
+                                                       ".github/script/ci/check_no_copyleft_libs.sh",
+                                                       ".github/script/ci/reuse_main.py"], repo),
+                                 [".github/script/ci/new_step.py", ".github/script/ci/check_no_copyleft_libs.sh"])
+                # A build workflow gone: every CI file builds.
+                lin.unlink()
+                changes.build_closure.cache_clear()
+                self.assertIsNone(changes.build_closure(repo))
+                self.assertEqual(changes.binary_files([".github/script/ci/reuse_main.py"], repo),
+                                 [".github/script/ci/reuse_main.py"])
+            finally:
+                changes.build_closure.cache_clear()
+
+    def test_reuse_is_a_pull_request_only_decision_in_the_action(self):
+        action = (changes.REPO_ROOT / ".github/actions/detect-changes/action.yml").read_text(encoding="utf-8")
+        self.assertIn('--event "${EVENT}"', action)
+        self.assertIn("EVENT: ${{ github.event_name }}", action)
 
 
 if __name__ == "__main__":

@@ -183,6 +183,14 @@ outputs:
       unknown: a pull request smoke-tests its MSI on a hosted runner only
       then (build-and-test.yml msi-smoke).
     value: ${{ steps.changes.outputs.msi }}
+  build:
+    description: >
+      "false" on a pull request when no changed file is one a product package
+      is built from (changes.py build: the npu_test harness and suites, docs,
+      CI no build uses, ...): Build and Test may test main's packages instead
+      (build-and-test.yml "Find main's packages"). "true" otherwise, and on
+      every other event.
+    value: ${{ steps.changes.outputs.build }}
 
 runs:
   using: composite
@@ -201,9 +209,10 @@ runs:
         BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
         HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         SWAP_VERIFIED: ${{ inputs.swap-verified }}
+        EVENT: ${{ github.event_name }}
       run: |
         python3 .github/script/ci/changes.py --base "${BASE}" --head "${HEAD}" \
-          --swap-verified "${SWAP_VERIFIED}" --github-output
+          --swap-verified "${SWAP_VERIFIED}" --event "${EVENT}" --github-output
 
     - name: Pick tier
       id: tier

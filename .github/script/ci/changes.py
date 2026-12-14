@@ -247,6 +247,16 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              build workflows and actions, msi_smoke.py), or the changed
              files are unknown or none. Every other run smoke-tests the MSI
              it builds whatever changed; a verified swap commit builds none
+  build      false only with --event pull_request when no changed file is a
+             build input (builds_from: everything but NO_BINARY and the CI
+             files outside build_closure) and nothing else asks for a build
+             of the pull request's own (models-from-source, deb, msi,
+             dev-kit staging): its packages would be main's, so Build and
+             Test may test the ones a main run built (its "Find main's
+             packages" step, which also checks what main changed since; not
+             named here, so this file's build closure does not take that
+             script in). True for unknown or no
+             changed files and for every other event
   summary    one line for the job log
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
@@ -1163,9 +1173,15 @@ def build_and_test_closure(repo: Path = REPO_ROOT, gone: frozenset = frozenset()
     (gone: the changed script/ci file names the checkout lacks) is tested,
     and fails there. A mention is enough, so it errs towards testing. None
     when build-and-test.yml cannot be read: then no CI file counts as outside."""
+    return ci_closure(repo, ("build-and-test.yml",), gone)
+
+
+def ci_closure(repo: Path, starts: tuple, gone: frozenset = frozenset()) -> Optional[frozenset]:
+    """build_and_test_closure's walk, from the workflows starts names (file
+    names under .github/workflows); None when one of them cannot be read.
+    Not cached: its callers are, so their tests can clear them."""
     gh = repo / ".github"
-    start = gh / "workflows" / "build-and-test.yml"
-    if not start.is_file():
+    if not all((gh / "workflows" / s).is_file() for s in starts):
         return None
     ci = gh / "script" / "ci"
     # The CI unit tests (test_*) run in the changes job on every event and
@@ -1175,7 +1191,7 @@ def build_and_test_closure(repo: Path = REPO_ROOT, gone: frozenset = frozenset()
     named = re.compile(r"(?<![\w-])(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
                        + r")(?!\w)") if names else None
     out: set = set()
-    todo = [start]
+    todo = [gh / "workflows" / s for s in starts]
     while todo:
         path = todo.pop()
         rel = path.relative_to(repo).as_posix()
@@ -1211,6 +1227,72 @@ def unused_ci(path: str, closure: Optional[frozenset]) -> bool:
     if path.startswith(".github/script/ci/") and "/" in path[len(".github/script/ci/"):]:
         return False
     return path not in closure
+
+
+# The workflows that build what goes into a product package: the product
+# builds, the Gemma4-open bundle and the dev-kit engines and kernels (staged
+# into the packages). build_closure follows them as build_and_test_closure
+# does Build and Test; build-and-test.yml itself, which calls them, counts
+# as a build file whatever the closure says (NO_BINARY).
+BUILD_WORKFLOWS = ("lin-build.yml", "win-build.yml", "model-extension-build.yml",
+                   "devkit-engines.yml", "devkit-xclbins.yml")
+
+# The files no product package is built from: documentation, the top-level
+# notes, the repository's own configuration, the CI data the test jobs and
+# summary read (.github/ci: the suite budgets and the manifest), the npu_test
+# harness, its suites and known failures, the dev-kit bench scripts, the
+# test assets, and the src/test directories the NPU test jobs check out
+# (openai_api_test, openai_usage: no CMake file builds them; the d3_video
+# fixtures, which its test reads at run time). A pull request
+# made only of these, and of CI files outside build_closure (binary_files),
+# can test main's packages instead of building its own (build). Anything
+# else under src/, flm-dev-kit/, third_party/, debian/, docker/,
+# hrx-integration/, .github/windows-deps/, the root CMake and licence files,
+# the Dockerfile and any file this list does not name builds: a new path is
+# a build input until it is added here.
+NO_BINARY = re.compile(
+    r"^(docs/|assets/"
+    r"|[^/]+\.md$"
+    r"|\.mailmap$|\.gitignore$"
+    r"|\.github/(ISSUE_TEMPLATE/|scan_tools_configs/|ci/"
+    r"|(PULL_REQUEST_TEMPLATE[^/]*|CODEOWNERS|FUNDING\.yml|dependabot\.yml|actionlint\.yaml"
+    r"|hipep-machines\.json)$"
+    r"|script/(npu_test|devkit-bench|assets)/)"
+    r"|src/test/(openai_api_test|openai_usage|d3_video/fixtures)/)")
+
+
+@lru_cache(maxsize=None)
+def build_closure(repo: Path = REPO_ROOT, gone: frozenset = frozenset()) -> Optional[frozenset]:
+    """The CI files a package build can use (BUILD_WORKFLOWS and what they
+    call or name, as build_and_test_closure); None when one of them cannot
+    be read: then every CI file is a build input."""
+    return ci_closure(repo, BUILD_WORKFLOWS, gone)
+
+
+def builds_from(path: str, closure: Optional[frozenset]) -> bool:
+    """Whether a product package can be built from path: false only for
+    NO_BINARY and for the workflows, actions and top-level script/ci files
+    outside build_closure (build-and-test.yml, which calls the builds, and
+    a file below a script/ci subdirectory count as build files)."""
+    if NO_BINARY.match(path):
+        return False
+    if closure is None or path == ".github/workflows/build-and-test.yml":
+        return True
+    if path.startswith(".github/actions/"):
+        return path.count("/") < 3 or "/".join(path.split("/")[:3]) + "/" in closure
+    if path.startswith(".github/workflows/"):
+        return "/" in path[len(".github/workflows/"):] or path in closure
+    if path.startswith(".github/script/ci/"):
+        return "/" in path[len(".github/script/ci/"):] or path in closure
+    return True
+
+
+def binary_files(files: list[str], repo: Path = REPO_ROOT) -> list[str]:
+    """The changed files a product package is built from (builds_from)."""
+    gone = frozenset(f.rsplit("/", 1)[1] for f in files
+                     if f.startswith(".github/script/ci/") and f.count("/") == 3 and not (repo / f).exists())
+    closure = build_closure(repo, gone)
+    return [f for f in files if builds_from(f, closure)]
 
 
 def is_non_code(path: str) -> bool:
@@ -1324,6 +1406,12 @@ class Decision:
     deb: bool = True
     # A pull request smoke-tests its MSI on a hosted runner (msi, MSI_INPUTS).
     msi: bool = True
+    # The changed files a product package is built from (binary_files);
+    # None: the changed files are unknown or none.
+    binary: Optional[list] = None
+    # The run is a pull request's (--event pull_request): only it may reuse
+    # main's packages (build).
+    pull_request: bool = False
     # A file the dev-kit catalog check reads changed (DEVKIT_CATALOG).
     devkit_catalog: bool = False
     # Only shipped kernels (SHIPPED_KERNEL) selected the xclbin area.
@@ -1530,6 +1618,17 @@ class Decision:
             parts.append("GPU families edited: " + ", ".join(sorted(self.gpu_edit_families)))
         return "; ".join(parts)
 
+    def builds(self) -> bool:
+        """build: false only on a pull request none of whose changed files a
+        product package is built from, and that runs neither the
+        models-from-source builds nor a .deb, MSI or dev-kit staging of its
+        own (each implies a build input, and is kept here in case a rule
+        changes): its packages would be main's, byte for byte, so its test
+        jobs may test main's instead (build-and-test.yml reuse). Unknown or
+        no changed files, and every other event, build."""
+        return not (self.pull_request and self.binary == [] and not self.source_build
+                    and not self.deb and not self.msi and not self.devkit_stage())
+
     def bench_models_value(self) -> str:
         """devkit_bench_models: a JSON list when the benches run on the
         selection, else empty (no bench, or the selection is unknown)."""
@@ -1572,6 +1671,7 @@ class Decision:
                 "swap_verified": str(self.swap_verified).lower(),
                 "deb": str(self.deb).lower(),
                 "msi": str(self.msi).lower(),
+                "build": str(self.builds()).lower(),
                 "summary": self.summary()}
 
 
@@ -1948,6 +2048,12 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
     source, so a stale one asks for a swap again)."""
     d = _decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo)
     if files:
+        d.binary = binary_files(files, repo or REPO_ROOT)
+        if d.binary:
+            d.reasons.append(f"{d.binary[0]}: a product package is built from it -> the run builds its own")
+        else:
+            d.reasons.append("no changed file is a build input (NO_BINARY, CI outside build_closure): "
+                             "a pull request may test main's packages")
         deb = [f for f in files if DEB_INPUTS.match(f)]
         d.deb = bool(deb)
         if deb:
@@ -2324,6 +2430,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--repo", type=Path, default=REPO_ROOT)
     parser.add_argument("--github-output", action="store_true",
                         help="Also append the outputs to $GITHUB_OUTPUT.")
+    parser.add_argument("--event", default="",
+                        help="The GitHub event; only pull_request may reuse main's packages (build).")
     parser.add_argument("--swap-verified", default="", choices=("", "true", "false"),
                         help="\"true\": the head is a verified dev-kit swap commit (devkit_swap.py verify), "
                              "so nothing is built or tested again")
@@ -2355,6 +2463,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     except ConfigError as exc:
         print(f"::error::{exc}")
         return 1
+    decision.pull_request = args.event == "pull_request"
     if args.swap_verified == "true":
         decision.skip_for_swap()
     elif git and decision.devkit_stage():
