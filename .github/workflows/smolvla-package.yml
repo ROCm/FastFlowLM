@@ -29,12 +29,14 @@ jobs:
           ls flm-dev-kit/FLM_Pybind/SmolVLA/packaging
       # The newest Build and Test run on main (a push, the nightly or a
       # dispatch of this repository, not a pull request from a branch named
-      # main) whose devkit-xclbins-main assemble job succeeded and whose
-      # devkit-xclbins artifact (every assigned kernel, SmolVLA's included;
-      # kept 7 days) is still there. The run's own conclusion does not
-      # matter: the nightly, which builds every kernel, often fails on a
-      # product test, and a push builds the kernels only when it touches
-      # them (build-and-test.yml devkit-xclbins-main).
+      # main) whose devkit-xclbins-main build shards and assemble job all
+      # succeeded and whose devkit-xclbins artifact (every assigned kernel,
+      # SmolVLA's included; kept 7 days) is still there. assemble also runs
+      # after a failed shard and then holds a partial tree, so every shard
+      # must have succeeded; Stage checks SmolVLA's kernels again. The run's
+      # own conclusion does not matter: the nightly, which builds every
+      # kernel, often fails on a product test, and a push builds the kernels
+      # only when it touches them (build-and-test.yml devkit-xclbins-main).
       - name: Find the bitstream run
         id: xr
         shell: bash
@@ -51,14 +53,17 @@ jobs:
                                          headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"})
               return json.load(urllib.request.urlopen(r))
           def assembled(run_id):
-              page = 1
+              jobs, page = [], 1
               while True:
-                  jobs = get("/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d" % (run_id, page))["jobs"]
-                  if any(j["name"] == "devkit-xclbins-main / assemble" and j["conclusion"] == "success" for j in jobs):
-                      return True
-                  if len(jobs) < 100:
-                      return False
+                  got = get("/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d" % (run_id, page))["jobs"]
+                  jobs += got
+                  if len(got) < 100:
+                      break
                   page += 1
+              mine = [j for j in jobs if j["name"] == "devkit-xclbins-main / assemble"
+                      or j["name"].startswith("devkit-xclbins-main / build (shard ")]
+              return (any(j["name"] == "devkit-xclbins-main / assemble" for j in mine)
+                      and all(j["conclusion"] == "success" for j in mine))
           run = os.environ.get("INPUT_RUN", "").strip()
           if not run:
               for r in get("/actions/workflows/build-and-test.yml/runs?branch=main&status=completed&per_page=30")["workflow_runs"]:
@@ -67,7 +72,7 @@ jobs:
                   if any(a["name"] == "devkit-xclbins" and not a["expired"] for a in get("/actions/runs/%d/artifacts?per_page=100" % r["id"])["artifacts"]) \
                           and assembled(r["id"]):
                       run = str(r["id"]); break
-          assert run, "no run with a devkit-xclbins artifact"
+          assert run, "no run with a complete devkit-xclbins artifact"
           print("run=" + run)
           PY
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -86,10 +91,15 @@ jobs:
           "$S/.venv/bin/python" -m pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch numpy safetensors pybind11 setuptools wheel build
       - name: Stage CI-built bitstreams
         shell: bash
+        env:
+          XR_RUN: ${{ steps.xr.outputs.run }}
         run: |
           set -euo pipefail
           S=flm-dev-kit/FLM_Pybind/SmolVLA
           mkdir -p "$S/XCLBINS"
+          # Every kernel kernel_assignment.json assigns SmolVLA, or a clear error.
+          missing=$(python3 -c 'import json, os, sys; m = json.load(open(sys.argv[1]))["models"]["smolvla:500m"]; print(" ".join(k for k in m["kernels"] if not os.path.isfile(os.path.join("ci-xclbins", m["folder"], k))))' flm-dev-kit/FLM_Xclbin/kernel_assignment.json)
+          if [ -n "$missing" ]; then echo "::error::run ${XR_RUN}'s devkit-xclbins lacks SmolVLA kernels: $missing"; exit 1; fi
           cp ci-xclbins/SmolVLA-500M-NPU2/* "$S/XCLBINS/"
           ls -l "$S/XCLBINS"
           sha256sum "$S/XCLBINS"/*

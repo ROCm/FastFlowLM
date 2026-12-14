@@ -1258,10 +1258,15 @@ class Wiring(unittest.TestCase):
                               jobs[job])
                 self.assertNotIn("github.event_name == 'push'", jobs[job])
         # smolvla-package.yml takes its bitstreams from the newest run whose
-        # devkit-xclbins-main assemble job succeeded, whatever the run's
-        # conclusion (the nightly's often fails on a product test).
+        # devkit-xclbins-main build shards and assemble job all succeeded
+        # (assemble also runs after a failed shard, with a partial tree),
+        # whatever the run's conclusion (the nightly's often fails on a
+        # product test), and checks SmolVLA's kernels are all there.
         smolvla = (dc.REPO_ROOT / ".github/workflows/smolvla-package.yml").read_text(encoding="utf-8")
         self.assertIn('"devkit-xclbins-main / assemble"', smolvla)
+        self.assertIn('"devkit-xclbins-main / build (shard "', smolvla)
+        self.assertIn('all(j["conclusion"] == "success" for j in mine)', smolvla)
+        self.assertIn('["models"]["smolvla:500m"]', smolvla)
         self.assertNotIn("status=success", smolvla)
         xclbins = dc._jobs((dc.REPO_ROOT / ".github/workflows/devkit-xclbins.yml").read_text(encoding="utf-8"))
         self.assertIn("assemble", xclbins)
