@@ -6,10 +6,16 @@ FLM_USE_HRX ?= OFF
 FLM_CMAKE_ARGS ?=
 
 # The XRT package needs the system XRT runtime; the HRX one bundles libhrx.
+# The oga-hipep backend (GPU models) builds only with XRT. It loads HIP and
+# hipBLASLt with dlopen() when a GPU model starts, so the XRT package recommends
+# them, and NPU models run without them.
 ifeq ($(FLM_USE_HRX),ON)
 FLM_RUNTIME_DEPENDS :=
+FLM_RUNTIME_RECOMMENDS :=
 else
 FLM_RUNTIME_DEPENDS := libxrt-npu2
+FLM_RUNTIME_RECOMMENDS := libamdhip64-7, libhipblaslt1
+FLM_CMAKE_ARGS += -DFLM_ENABLE_OGA_HIPEP=ON
 endif
 
 %:
@@ -34,4 +40,4 @@ override_dh_auto_install:
 	ln -sf /opt/fastflowlm/bin/flm debian/fastflowlm/usr/bin/flm
 
 override_dh_gencontrol:
-	dh_gencontrol -- -Vflm:RuntimeDepends="$(FLM_RUNTIME_DEPENDS)"
+	dh_gencontrol -- -Vflm:RuntimeDepends="$(FLM_RUNTIME_DEPENDS)" -Vflm:RuntimeRecommends="$(FLM_RUNTIME_RECOMMENDS)"
