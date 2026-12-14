@@ -33,7 +33,8 @@ public:
     parakeet_tdt_enc_npu(const parakeet_tdt_enc_npu&) = delete;
     parakeet_tdt_enc_npu& operator=(const parakeet_tdt_enc_npu&) = delete;
 
-    /// the encoder pass of one chunk (parakeet_tdt_frames(frames) <= max_frames); throws when an array run fails twice.
+    /// the encoder pass of one chunk (parakeet_tdt_frames(frames) <= max_frames); throws when an array run fails twice,
+    /// or parakeet_tdt_npu_stuck at once when a run is still not done 2 s after its abort.
     /// keep_blocks: block outputs to keep in out.keep (-1: the subsampling output), read back after their run
     void encode(const float* mel, int frames, parakeet_tdt_encoder::output& out, const std::vector<int>& keep_blocks = {});
 

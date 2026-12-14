@@ -23,6 +23,7 @@
 #include "decoder/parakeet_tdt_tokenizer.hpp"
 #include "npu/parakeet_tdt_dec_npu.hpp"
 #include "npu/parakeet_tdt_enc_npu.hpp"
+#include "npu/parakeet_tdt_npu_stuck.hpp"
 
 namespace {
 using clk = std::chrono::steady_clock;
@@ -90,6 +91,20 @@ struct parakeet_tdt_npu::Impl {
     std::unique_ptr<parakeet_tdt_tokenizer> tok;
     double frame_s = 0.08;   // seconds per encoder frame
     timing t;
+    // the part whose command got stuck: kept (never used again) because the array may still use its buffers
+    std::unique_ptr<parakeet_tdt_enc_npu> stuck_enc;
+    std::unique_ptr<parakeet_tdt_dec_npu> stuck_dec;
+
+    /// a command still runs after its abort: the encoder and the decoder go to the host for the engine's life
+    void all_to_host(const parakeet_tdt_npu_stuck& ex, bool encoder_stuck) {
+        std::fprintf(stderr, "parakeet_tdt: %s; the encoder and the decoder run on the host from now on\n", ex.what());
+        if (enc_npu) why_not_npu_encoder = ex.what();
+        if (dec_npu) why_not_npu_decoder = ex.what();
+        if (encoder_stuck) stuck_enc = std::move(enc_npu);
+        else stuck_dec = std::move(dec_npu);
+        enc_npu.reset();
+        dec_npu.reset();
+    }
 };
 
 parakeet_tdt_npu::parakeet_tdt_npu(npu_xclbin_manager* npu, const std::string& model_dir, const std::string& xclbin_dir) {
@@ -197,6 +212,8 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
                 d.steps = I.dec_npu->greedy(joint_enc.data(), frames);
                 d.secs = since(t0);
                 return d;
+            } catch (const parakeet_tdt_npu_stuck& ex) {
+                I.all_to_host(ex, false);
             } catch (const std::exception& ex) {
                 std::fprintf(stderr, "parakeet_tdt: %s; the decoder runs on the host from now on\n", ex.what());
                 I.why_not_npu_decoder = ex.what();
@@ -246,6 +263,8 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
             try {
                 I.enc_npu->encode(f.data(), frames, o);
                 done = true;
+            } catch (const parakeet_tdt_npu_stuck& ex) {
+                I.all_to_host(ex, true);
             } catch (const std::exception& ex) {
                 std::fprintf(stderr, "parakeet_tdt: %s; the encoder runs on the host from now on\n", ex.what());
                 I.why_not_npu_encoder = ex.what();

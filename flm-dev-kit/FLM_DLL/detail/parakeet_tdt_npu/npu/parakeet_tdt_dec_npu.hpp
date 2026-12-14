@@ -41,7 +41,8 @@ public:
     parakeet_tdt_dec_npu& operator=(const parakeet_tdt_dec_npu&) = delete;
 
     /// the greedy loop over joint_enc [frames][640] (frames <= max_frames), the host decoder's rules; a failed launch
-    /// runs the chunk once more, a second failure throws
+    /// runs the chunk once more, a second failure throws; a launch still not done 2 s after its abort throws
+    /// parakeet_tdt_npu_stuck at once
     std::vector<parakeet_tdt_decoder::step> greedy(const float* joint_enc, int frames, bool* capped = nullptr);
 
     /// teacher-forced on a path (t[k], the path's token[k]): logits [S][vocab + durations] of every step

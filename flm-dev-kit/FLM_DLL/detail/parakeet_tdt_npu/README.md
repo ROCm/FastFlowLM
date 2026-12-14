@@ -51,7 +51,8 @@ recently used; a new shape costs about 0.5 ms (encoder) or 0.3 ms (decoder). Eac
 | `PARAKEET_NPU_EPRIME` | `1` (default), `0` | NPU decoder path E' (`dec_loop_e.xclbin`): W_ih0 . emb[token] from a table built at load, fetched per token by a hub-written shim BD |
 | `PARAKEET_NPU_CTRL` | `0` (default), `1` | with `PARAKEET_NPU_EPRIME=0`: NPU decoder path (a) (`dec_loop.xclbin`): the hub starts each weight lap with control packets; without E' or (a), path (b): the host gives K laps per launch (no control packets; the only path on HRX) |
 | `PARAKEET_PIPELINE` | `0` (default), `1` | with the host decoder: decode chunk i on a second thread while chunk i + 1 is encoded (no buffers shared; same text) |
-| `PARAKEET_NPU_TIMEOUT_MS` | ms (5000) | an array run or decoder launch that takes longer is aborted (an aborted run counts as failed even if it completes); the chunk runs once more, then the host takes over for the rest of the engine's life |
+| `PARAKEET_NPU_TIMEOUT_MS` | ms (5000) | an array run or decoder launch that takes longer is aborted (an aborted run counts as failed even if it completes); the chunk runs once more, then the host takes over for the rest of the engine's life. A run still not done 2 s after its abort is not run again: the encoder and the decoder both go to the host |
+| `PARAKEET_NPU_TEST_STUCK` | unset (default), `enc:N`, `dec:N` | test only: the encoder's array run N or the decoder's launch N (from 0 since load, XRT) is aborted at once and then looks as if it never ends |
 
 ## Config fields used
 

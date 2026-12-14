@@ -23,6 +23,7 @@
 #include "npu/parakeet_tdt_lru.hpp"
 #include "npu/parakeet_tdt_npu_pack.hpp"
 #include "npu/parakeet_tdt_npu_seq.hpp"
+#include "npu/parakeet_tdt_npu_stuck.hpp"
 #include "npu_utils/npu_utils.hpp"
 
 namespace pk = parakeet_tdt_pack;
@@ -393,7 +394,7 @@ struct parakeet_tdt_dec_npu::Impl {
     parakeet_tdt_lru::cache<launch_key, seq_t> seqs{SEQ_CACHE};
     std::vector<uint16_t> enc;   // the chunk's joint_enc, bf16
     timing t;
-    long launch_count = 0, abort_launch = -1;
+    long launch_count = 0, abort_launch = -1, stuck_launch = parakeet_tdt_test::stuck_at("dec");
     int abort_us = 0;
 
     explicit Impl(path p_) : p(p_), L(p_ == path::e) {}
@@ -420,19 +421,27 @@ struct parakeet_tdt_dec_npu::Impl {
         flm::npu::wait_for_completion(r, "parakeet_tdt decoder launch");
 #else
         // poll (a blocking wait after an idle gap costs ~0.5 ms more); abort on a timeout. On this driver an aborted
-        // launch may still complete: it counts as failed either way.
-        const auto limit = std::chrono::milliseconds(timeout_ms());
+        // launch may still complete: it counts as failed either way. Still not done 2 s after the abort: stuck, no
+        // retry in this hardware context.
+        const auto limit = std::chrono::milliseconds(timeout_ms()), grace = std::chrono::milliseconds(2000);
         bool aborted = false;
+        clk::time_point t_abort;
         ert_cmd_state st;
         for (;;) {
             st = r.state();
+            if (id == stuck_launch) st = ERT_CMD_STATE_RUNNING;
             if (st != ERT_CMD_STATE_NEW && st != ERT_CMD_STATE_QUEUED && st != ERT_CMD_STATE_RUNNING && st != ERT_CMD_STATE_SUBMITTED) break;
-            const auto el = clk::now() - t0;
-            if (!aborted && ((id == abort_launch && el >= std::chrono::microseconds(abort_us)) || el > limit)) {
+            const auto now = clk::now();
+            const auto el = now - t0;
+            const bool test_abort = (id == abort_launch && el >= std::chrono::microseconds(abort_us)) || id == stuck_launch;
+            if (!aborted && (test_abort || el > limit)) {
                 r.abort();
                 aborted = true;
+                t_abort = now;
             }
-            if (el > limit + std::chrono::milliseconds(2000)) break;
+            if (aborted && now - t_abort > grace)
+                throw parakeet_tdt_npu_stuck("parakeet_tdt decoder launch " + std::to_string(id) + " is still in state " + std::to_string((int)st) +
+                                             " 2 s after its abort");
             std::this_thread::yield();
         }
         if (st != ERT_CMD_STATE_COMPLETED || aborted)
