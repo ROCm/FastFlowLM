@@ -18,6 +18,9 @@ flm::backend::BackendFactory core_factory() {
         .context_rule = "1.." + std::to_string(kCoreContextLimit),
         // generation_config.json's eos_token_id (hy_place_holder_no_2)
         .eos_ids = {120020},
+        // tencent/Hy-MT3-1.8B's tokenizer_config.json names its bos_token but
+        // states no bos_token_id
+        .read_bos = true,
     });
 }
 
