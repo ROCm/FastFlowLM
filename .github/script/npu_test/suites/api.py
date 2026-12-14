@@ -58,6 +58,97 @@ USAGE_PASSED = re.compile(r"^Test (\d+) PASSED$")
 USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 
 
+# Which cases a job runs. Every case in src/test/openai_api_test names a tier
+# (flm_api.TIERS): core runs on every package a pull request tests, variant
+# on the primary package only once the merge queue tests the others
+# (CI_MQ_LIVE=true; until then on every package, as before), full only on the
+# nightly. Whatever the tier, a Windows XRT job also runs the cases sensitive
+# to the OS and a Linux HRX job those sensitive to the runtime.
+# FLM_CASE_TIERS=off runs every case on every tier, as before the tiers.
+PR_CASE_TIERS = ["core", "variant"]
+PRIMARY_LABEL = "linux-xrt"  # label prefix of the primary package
+SENSITIVE_BY_LABEL = {"windows-xrt": ["os"], "linux-hrx": ["runtime"]}
+USAGE_MODULE = "openai_usage"
+USAGE_TIER_LINE = re.compile(r'^TIER = "(\w+)"', re.MULTILINE)
+
+
+class CaseSelection:
+    """The cases of this suite one job runs; tiers, sensitive or modules None
+    means no restriction."""
+
+    def __init__(self, tiers: list[str] | None, sensitive: list[str] | None,
+                 modules: list[str] | None):
+        self.tiers = tiers
+        self.sensitive = sensitive
+        self.modules = modules
+
+    def args(self) -> list[str]:
+        """run_all.py's arguments for this selection. Sensitive cases are
+        picked on top of tiers, so without tiers (every case) they add nothing."""
+        args = []
+        if self.tiers is not None:
+            args += ["--tier", ",".join(self.tiers)]
+            if self.sensitive:
+                args += ["--sensitive", ",".join(self.sensitive)]
+        run_all_modules = self.run_all_modules()
+        if run_all_modules:
+            args += ["--modules", ",".join(run_all_modules)]
+        return args
+
+    def run_all_modules(self) -> list[str] | None:
+        if self.modules is None:
+            return None
+        return [m for m in self.modules if m != USAGE_MODULE]
+
+    def runs_run_all(self) -> bool:
+        return self.modules is None or bool(self.run_all_modules())
+
+    def runs_usage(self, tier: str | None) -> bool:
+        """Whether the usage script, whose tests are of this tier, runs."""
+        if self.modules is not None and USAGE_MODULE not in self.modules:
+            return False
+        return self.tiers is None or (tier or "full") in self.tiers
+
+
+def case_selection(ctx) -> CaseSelection:
+    """Which cases ctx's job runs.
+
+    The harness may set ctx.case_tiers, ctx.sensitive and ctx.api_modules to
+    choose outright, and ctx.mq_live and ctx.primary to say whether the merge
+    queue is live and this is the primary package; otherwise they follow from
+    the tier, the label and CI_MQ_LIVE.
+    """
+    tier = getattr(ctx, "tier", None)
+    label = getattr(ctx, "label", "") or ""
+    modules = getattr(ctx, "api_modules", None)
+    modules = list(modules) if modules else None
+    if os.environ.get("FLM_CASE_TIERS", "on") == "off":
+        return CaseSelection(None, None, modules)
+    tiers = getattr(ctx, "case_tiers", None)
+    if tiers is not None:
+        tiers = list(tiers)
+    elif tier == "pr":
+        mq_live = getattr(ctx, "mq_live", None)
+        if mq_live is None:
+            mq_live = os.environ.get("CI_MQ_LIVE", "") == "true"
+        primary = getattr(ctx, "primary", None)
+        if primary is None:
+            primary = label.startswith(PRIMARY_LABEL)
+        tiers = PR_CASE_TIERS if primary or not mq_live else ["core"]
+    sensitive = getattr(ctx, "sensitive", None)
+    if sensitive is None and tiers is not None:
+        sensitive = next((tags for prefix, tags in SENSITIVE_BY_LABEL.items()
+                          if label.startswith(prefix)), None)
+    return CaseSelection(list(tiers) if tiers is not None else None,
+                         list(sensitive) if sensitive else None, modules)
+
+
+def usage_tier(script: Path) -> str | None:
+    """The tier test_usage_contract.py declares (TIER = "..."), if any."""
+    m = USAGE_TIER_LINE.search(script.read_text(encoding="utf-8"))
+    return m.group(1) if m else None
+
+
 # Content logging mode pinned on this suite's server and declared to run_all.py
 # so test_request_id.py and test_log_privacy.py match the server even if the
 # runner environment sets FLM_LOG_CONTENT or FLM_LOG_RAW_OUTPUT.
@@ -152,19 +243,23 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
     always_thinks = ["--always-thinks"] if info.always_thinks else []
     if info.reasoning_budget:
         always_thinks += ["--reasoning-budget", str(info.reasoning_budget)]
-    with ctx.case(NAME, "openai_api_test", model, server, tier="core",
-                  os_reviewed="runs run_all.py as a process; its modules' cases carry "
-                              "their own sensitivities") as case:
-        parser = RunAllParser(ctx, model, server)
-        timeout = LONG_REASONING_RUN_ALL_TIMEOUT if info.reasoning_budget else RUN_ALL_TIMEOUT
-        out = run_script(ctx, run_all, common + always_thinks, model, timeout,
-                         on_line=parser.feed, server_log=server.log_path)
-        case.data.update(out.data())
-        parser.flush()
-        # Before the output checks: after a crash, they would only blame run_all.py.
-        expect(server.alive(), f"flm serve exited during run_all.py, in "
-                               f"{parser.module} after {parser.last_case or 'no case'}")
-        parser.check(out)
+    selection = case_selection(ctx, model)
+    if selection.runs_run_all():
+        with ctx.case(NAME, "openai_api_test", model, server, tier="core",
+                      os_reviewed="runs run_all.py as a process; its modules' cases carry "
+                                  "their own sensitivities") as case:
+            parser = RunAllParser(ctx, model, server)
+            timeout = LONG_REASONING_RUN_ALL_TIMEOUT if info.reasoning_budget else RUN_ALL_TIMEOUT
+            out = run_script(ctx, run_all, common + always_thinks + selection.args(), model, timeout,
+                             on_line=parser.feed, server_log=server.log_path)
+            case.data.update(out.data())
+            parser.flush()
+            # Before the output checks: after a crash, they would only blame run_all.py.
+            expect(server.alive(), f"flm serve exited during run_all.py, in "
+                                   f"{parser.module} after {parser.last_case or 'no case'}")
+            parser.check(out)
+    if not selection.runs_usage(usage_tier(usage)):
+        return
     with ctx.case(NAME, "openai_usage", model, server, tier="core",
                   os_reviewed="runs test_usage_contract.py as a process; usage is host "
                               "logic") as case:
