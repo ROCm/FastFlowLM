@@ -310,10 +310,19 @@ struct snapshot {
     std::vector<float> idx_pool[N_ATTN];       // complete pools kv_from / IDX_POOL .. length / IDX_POOL - 1
     std::vector<float> conv[NL], ssm[NL];      // GDN layers
     std::vector<float> ple_hist;
+    /// \brief extra recurrent-depth pass state for Looped-Qwen4 core layers (empty when inactive)
+    struct pass_state {
+        std::vector<u16> kc[N_ATTN], vc[N_ATTN];
+        std::vector<float> idx_raw[N_ATTN], idx_pool[N_ATTN];
+        std::vector<float> conv[NL], ssm[NL];
+    };
+    std::vector<pass_state> extra_pass;
 
     /// \brief host bytes of a snapshot of `length` tokens with rows from `from` on
-    static size_t bytes(int length, int from);
+    static size_t bytes(int length, int from, int extra_passes = 0, int core_start = 0, int core_end = 0);
 };
+
+class loop_adapter;
 
 /// \brief the whole model on the host, one sequence
 class model {
@@ -407,6 +416,10 @@ public:
     static constexpr int N_TAP = 5;
     static constexpr int TAP_LAYERS[N_TAP] = {19, 23, 27, 31, 35};
 
+    /// \brief optional Looped-Qwen4 recurrent-depth adapter (null/inactive unless opted in)
+    const loop_adapter* loop() const { return loop_.get(); }
+    bool load_loop_adapter(const std::string& model_dir, const std::string& explicit_path = "", int explicit_passes = 0);
+
     struct state;   // caches + the sequence position
 private:
     float* tap_ = nullptr;
@@ -415,6 +428,7 @@ private:
     std::unique_ptr<ple_table> ple_;
     std::unique_ptr<state> s_;
     std::unique_ptr<imatrix_collector> imatrix_;
+    std::unique_ptr<loop_adapter> loop_;
     mv_backend* be_ = nullptr;
     mm_backend* mm_ = nullptr;
     mm_backend* vb_ = nullptr;

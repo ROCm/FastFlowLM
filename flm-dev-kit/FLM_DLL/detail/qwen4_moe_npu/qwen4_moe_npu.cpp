@@ -4,6 +4,7 @@
 /// \file qwen4_moe_npu.cpp
 /// \brief qwen4_moe_npu: the causal_lm interface over q4m::model
 #include "qwen4_moe_npu_detail.hpp"
+#include "qwen4_moe_loop.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -207,6 +208,11 @@ void qwen4_moe_npu::load_weights(Q4NX& q4nx) {
     std::thread([d, &err] {
         try {
             d->model.load(utils::path_join(d->config.model_path, "model.q4nx"));
+            const std::string loop_path = d->config._json_config.value("loop_adapter", std::string());
+            const int loop_passes = d->config._json_config.value("loop_passes", 0);
+            if (!loop_path.empty() || loop_passes > 1) {
+                d->model.load_loop_adapter(d->config.model_path, loop_path, loop_passes);
+            }
             d->model.set_max_length(d->MAX_L);
             d->model.set_chunk(PREFILL_CHUNK);
         } catch (...) {
@@ -290,6 +296,7 @@ void qwen4_moe_npu::Impl::load_drafter() {
     auto warn = [](const std::string& why) {
         header_print_r("WARNING", "qwen4_moe: the DFlash2 drafter is not loaded (" + why + "): decoding one token at a time");
     };
+    if (this->model.loop() && this->model.loop()->active()) return warn("Looped-Qwen4 is active");
     static_assert(q4m_dflash2::D == D && q4m_dflash2::NTAP == q4m::model::N_TAP && q4m_dflash2::VOCAB == VOCAB,
                   "drafter / target shapes");
     const std::string wfile = utils::path_join(dir, "dflash_weight.q4nx");
@@ -697,7 +704,15 @@ int qwen4_moe_npu::restore() {
     return d->legacy ? d->write_context(*d->legacy, false) : -1;
 }
 
-flm_state* qwen4_moe_npu::new_state() { return reinterpret_cast<flm_state*>(new saved_context()); }
+flm_state* qwen4_moe_npu::new_state() {
+    auto* c = new saved_context();
+    if (const auto* lp = this->_impl->model.loop(); lp && lp->active()) {
+        c->loop_extra_passes = lp->num_passes() - 1;
+        c->loop_core_start = lp->core_start();
+        c->loop_core_end = lp->core_end();
+    }
+    return reinterpret_cast<flm_state*>(c);
+}
 
 int qwen4_moe_npu::read_state(flm_state* state, int kv_from) {
     saved_context* c = as_context(state);
@@ -745,7 +760,11 @@ extern "C" const flm_state_api* qwen4_moe_state_api(void* engine) {
             return c ? c->snap.kv_from : 0;
         },
         // the image rows (4 KiB per image token from `from` on) are not counted: the estimate knows no tokens
-        [](const flm_state*, int length, int from) -> size_t {
+        [](const flm_state* s, int length, int from) -> size_t {
+            const saved_context* c = as_context(s);
+            if (c && c->loop_extra_passes > 0) {
+                return snapshot::bytes(length, from, c->loop_extra_passes, c->loop_core_start, c->loop_core_end);
+            }
             return snapshot::bytes(length, from) + q4m_dflash2::drafter::context_bytes(length);
         },
     };

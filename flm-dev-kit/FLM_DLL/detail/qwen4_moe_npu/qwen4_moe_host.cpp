@@ -4,6 +4,7 @@
 /// \file qwen4_moe_host.cpp
 /// \brief Qwen4-35B-A3B on the host: config check, model.q4nx loader, n-gram table
 #include "qwen4_moe_host.hpp"
+#include "qwen4_moe_loop.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -371,6 +372,17 @@ void model::load(const std::string& q4nx_path, const std::string& table_dir) {
     const std::string table = (std::filesystem::path(dir) / f.meta("ple.table_file")).string();
     t.open(table, (size_t)f.meta_int("ple.table_offset"), n_rows, (size_t)f.meta_int("ple.table_row_bytes"),
            (size_t)f.meta_int("ple.table_file_size"));
+    if (loop_) {
+        loop_->load(dir);
+        if (max_length() > 0) set_max_length(max_length());
+    }
+}
+
+bool model::load_loop_adapter(const std::string& model_dir, const std::string& explicit_path, int explicit_passes) {
+    if (!loop_) return false;
+    const bool ok = loop_->load(model_dir, explicit_path, explicit_passes);
+    if (max_length() > 0) set_max_length(max_length());
+    return ok;
 }
 
 void model::embed_token(int id, float* out) const {
