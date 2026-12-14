@@ -108,12 +108,41 @@ class StreamEvidence(unittest.TestCase):
     def test_pairs_never_mix_prompt_or_configuration(self):
         case = {"pair_id": "case", "kind": "cold", "workload": "code", "context": 1024,
                 "status": "ok", "rendered_id_sha256": "ids", "payload_sha256": "prompt",
-                "configuration_sha256": "same", "timings_s": {"completion": 2.0}}
+                "prompt_evidence": "native", "prompt_tokens": 992, "rendered_prompt_tokens": 992,
+                "output_budget": 32, "generated_tokens": 32, "cached_tokens": 0, "finish_reason": "length",
+                "observed_context_capacity": 1024, "configuration_sha256": "same", "timings_s": {"completion": 2.0}}
         plain, spec = [dict(case, requested_mode=mode, observed_mode=mode) for mode in ("plain", "spec")]
         self.assertEqual(len(bench.summarize([plain, spec])), 2)
         for key in ["rendered_id_sha256", "payload_sha256", "configuration_sha256", "status", "observed_mode"]:
             self.assertEqual(bench.summarize([plain, dict(spec, **{key: "different"})]), [])
         self.assertEqual(bench.summarize([plain, dict(spec, memory_contamination=["host swap-out observed"])]), [])
+
+        self.assertTrue(bench.summarize([dict(plain, visible_text_sha256="a"), dict(spec, visible_text_sha256="b")]))
+        for change in ({"generated_tokens": 2, "finish_reason": "stop"}, {"finish_reason": "stop"},
+                       {"cached_tokens": 1}, {"prompt_tokens": 991}, {"rendered_prompt_tokens": None},
+                       {"observed_context_capacity": 4096}):
+            with self.subTest(change=change):
+                self.assertFalse(bench.summarize([plain, dict(spec, **change)]))
+        warm = [dict(r, kind="warm", cached_tokens=55) for r in (plain, spec)]
+        self.assertTrue(bench.summarize(warm))
+        self.assertFalse(bench.summarize([warm[0], dict(warm[1], cached_tokens=56)]))
+
+    def test_request_verification_and_failure_precedence(self):
+        result = bench.read_stream(self.stream(), 0)
+        case = bench.Case(1024, 992, 32, "cold", "code", 0, "spec")
+        stats = "DFlash acceptance length: 0.00, hit rate: 0.0%"
+        for message, status in [
+            ("qwen4_moe: the DFlash2 drafter failed (test): decoding one token at a time", "fallback"),
+            ("speculation committed 2 token(s) for 2 chosen, first difference at row 1; "
+             "speculation is off for the rest of this reply", "chooser_mismatch"),
+            ("", "ok"), ("2 declined, 8 tokens decoded plainly (acceptance too low to pay off)", "ok"),
+        ]:
+            with self.subTest(message=message):
+                row = bench.assess(case, result, message + "\n" + stats)
+                self.assertEqual(row["status"], status)
+                self.assertTrue(row["speculation"]["verification_evidence"])
+                self.assertEqual(bool(row["speculation"]["failure"]), status != "ok")
+        self.assertEqual(bench.assess(case, result, "")["status"], "spec_unconfirmed")
 
 
 class Cli(unittest.TestCase):

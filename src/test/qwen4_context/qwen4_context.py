@@ -35,9 +35,20 @@ CONTEXTS = (1024, 4096, 16384, 32768, 65536, 131072)
 WORKLOADS = ("code", "prose")
 SAMPLING = {"think": False, "temperature": 0, "top_k": 1,
             "frequency_penalty": 0, "presence_penalty": 0}
-FALLBACK = re.compile(r"drafter is not loaded|fall(?:ing)? back to (?:the )?(?:host|cpu|plain)|"
+FALLBACK = re.compile(r"drafter failed \(|drafter is not loaded|fall(?:ing)? back to (?:the )?(?:host|cpu|plain)|"
                       r"(?:prefill|decode).{0,30} on the host|decode is not on the NPU|"
                       r"(?:prefill|decode).{0,32}(?:CPU|host) (?:path|fallback)", re.I)
+CHOOSER_MISMATCH = re.compile(r"speculation committed \d+ token\(s\) for \d+ chosen, first difference at row \d+")
+
+
+def execution_failure(log):
+    if CHOOSER_MISMATCH.search(log):
+        return "chooser_mismatch", "server committed tokens not selected by the target chooser"
+    if FALLBACK.search(log):
+        return "fallback", "server logged an unexpected backend or drafter fallback"
+    return None
+
+
 ACCEPTANCE = re.compile(r"DFlash acceptance length: (\d+\.\d+), hit rate: (\d+\.\d+)%")
 
 
@@ -236,15 +247,18 @@ def assess(case, result, log):
             "generated_tokens": generated if type(generated) is int else None,
             "finish_reason": finish if isinstance(finish, str) else None, "timings_s": timings, "rates_tps": rates,
             "visible_text_sha256": result["visible_text_sha256"],
-            "speculation": {"acceptance_length": float(acceptance[1]), "hit_rate_pct": float(acceptance[2]),
+            "speculation": {"verification_evidence": bool(acceptance), "verification_cycles": None,
+                            "failure": (execution_failure(log) or (None,))[0],
+                            "acceptance_length": float(acceptance[1]) if acceptance else None,
+                            "hit_rate_pct": float(acceptance[2]) if acceptance else None,
                             "proposed_tokens": None, "accepted_tokens": None, "committed_tokens": None,
                             "counter_reason": "stock server logs expose rounded rates, not exact counts"}
-            if acceptance else None}
+            }
 
 
 def classify(case, prompt, cached, generated, total, finish, log, observed):
-    if FALLBACK.search(log):
-        return "fallback", "server logged an unexpected backend or drafter fallback"
+    if failure := execution_failure(log):
+        return failure
     if any(type(n) is not int or n < 0 for n in (prompt, cached, generated, total)):
         return "malformed_response", "expected integer prompt, completion, total and cached usage"
     if prompt != case.input_tokens:
@@ -268,29 +282,46 @@ SUMMARY_FIELDS = ("context", "kind", "workload", "output_budget", "configuration
                   "metric", "n", "median_s", "min_s", "max_s")
 
 
-def summarize(samples):
+GROUP_FIELDS = ("context", "kind", "workload", "output_budget", "configuration_sha256")
+
+
+def pair_disposition(pair):
+    if len(pair) != 2 or {r["requested_mode"] for r in pair} != {"plain", "spec"}:
+        return "incomplete_pair"
+    if any(r["status"] != "ok" or r["requested_mode"] != r["observed_mode"] or
+           r.get("memory_contamination") for r in pair):
+        return "ineligible_execution"
+    a, b = pair
+    # Configuration binds target artifacts, generation policy and tokenizer; payload excludes only the local tag.
+    identity = (*GROUP_FIELDS, "rendered_id_sha256", "payload_sha256", "prompt_evidence", "observed_context_capacity")
+    if any(a.get(k) is None or a[k] != b.get(k) for k in identity):
+        return "different_or_unknown_configuration"
+    counts = ("prompt_tokens", "rendered_prompt_tokens", "cached_tokens", "generated_tokens")
+    if any(type(r.get(k)) is not int or r[k] < 0 for r in pair for k in counts):
+        return "unknown_work"
+    if any(a[k] != b[k] for k in counts) or a.get("finish_reason") not in ("stop", "length") or a["finish_reason"] != b.get("finish_reason"):
+        return "unequal_work"
+    return "matched_work"
+
+
+def paired(samples):
     pairs = defaultdict(list)
-    groups = defaultdict(list)
     for row in samples:
         pairs[row["pair_id"]].append(row)
-    compared = ("context", "kind", "workload", "output_budget", "configuration_sha256")
-    matched = (*compared, "rendered_id_sha256", "payload_sha256")
-    for pair in pairs.values():
-        if len(pair) != 2 or {r["requested_mode"] for r in pair} != {"plain", "spec"}:
+    return pairs
+
+
+def summarize(samples):
+    groups = defaultdict(list)
+    for pair in paired(samples).values():
+        if pair_disposition(pair) != "matched_work":
             continue
         first, second = pair
-        if any(first.get(k) != second.get(k) for k in matched) or not all(first.get(k) for k in matched[-3:]):
-            continue
-        if first.get("prompt_evidence") != second.get("prompt_evidence"):
-            continue
-        if any(r["status"] != "ok" or r["requested_mode"] != r["observed_mode"] or
-               r.get("memory_contamination") for r in pair):
-            continue
         for metric in first["timings_s"].keys() & second["timings_s"].keys():
             values = [r["timings_s"][metric] for r in pair]
             if all(type(v) in (int, float) and math.isfinite(v) for v in values):
                 for row, value in zip(pair, values):
-                    key = (*(row.get(k) for k in compared), row["observed_mode"], metric)
+                    key = (*(row.get(k) for k in GROUP_FIELDS), row["observed_mode"], metric)
                     groups[key].append(value)
     return [dict(zip(SUMMARY_FIELDS, (*key, len(values), statistics.median(values), min(values), max(values))))
             for key, values in sorted(groups.items())]
@@ -681,8 +712,8 @@ class OwnedServer:
 
     @staticmethod
     def check_log(log):
-        if FALLBACK.search(log):
-            raise Problem("fallback", "server logged an unexpected backend or drafter fallback")
+        if failure := execution_failure(log):
+            raise Problem(*failure)
         if DEVICE_FAILURE.search(log):
             raise Problem("device_failure", "server logged a device or allocation failure")
 
@@ -878,8 +909,8 @@ def measure(server, port, tag, case, args, tokenize, row):
             return
         raise
     request_log = server.log(offset)
-    server.check_log(request_log)
     row.update(assess(case, result, request_log))
+    server.check_log(request_log)
     capacity = result["usage"].get("max_kv_token_capacity")
     row["observed_context_capacity"] = capacity if type(capacity) is int else None
     if row["observed_context_capacity"] != case.context:
@@ -1122,6 +1153,8 @@ def main(argv=None):
         output.write("\n")
     with (args.out / "samples.jsonl").open("x") as output:
         samples = run_sweep(args, cases, prepared, groups, manifest, output)
+    with (args.out / "pair-qualification.json").open("x") as output:
+        json.dump({key: pair_disposition(pair) for key, pair in paired(samples).items()}, output, indent=2)
     with (args.out / "summary.csv").open("x", newline="") as output:
         writer = csv.DictWriter(output, fieldnames=SUMMARY_FIELDS)
         writer.writeheader()
