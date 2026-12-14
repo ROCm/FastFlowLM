@@ -2667,7 +2667,7 @@
                     "quantization_level": "Q4_1"
                 },
                 "label":[
-                    "rerank"
+                    "reranking"
                 ],
                 "footprint": 5.6
             }
