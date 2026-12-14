@@ -335,7 +335,7 @@ overlays:
   # it as the "windows" output; no job reads it yet.
   windows:
     paths:
-      - {paths: [".github/windows-deps/**", ".github/script/ci/setup_windows_deps.ps1", "src/WinSetup.ps1",
+      - {paths: [".github/windows-deps/**", ".github/script/ci/setup_windows_deps.ps1",
                  "third_party/curl/libcurl.def", "src/lib/*.dll"], variants: [win-xrt, win-hrx], kind: npu}
       - {paths: [".github/actions/{win-build,devkit-build-lib-win}/**", ".github/workflows/win-build.yml"],
          variants: [win-xrt, win-hrx], kind: npu}
@@ -357,8 +357,10 @@ overlays:
       # rule runs the primary variant only.
       - {paths: [".github/script/npu_test/suites/shutdown.py"], variants: [win-xrt], kind: npu, hipep: true}
     # Windows files no CI job uses: test_select.py checks this list, so none
-    # becomes a rule unnoticed.
-    inert: ["docs/setup.ps1", "src/inno/{flm.iss,terms.txt,.gitignore}", "src/test/phi4_core/*.ps1",
+    # becomes a rule unnoticed. src/WinSetup.ps1 is the developer setup: it
+    # runs setup_windows_deps.ps1, not the other way round, and CI never
+    # runs it.
+    inert: ["docs/setup.ps1", "src/WinSetup.ps1", "src/inno/{flm.iss,terms.txt,.gitignore}", "src/test/phi4_core/*.ps1",
             "flm-dev-kit/aie2p-launchlib/*/tools/*.ps1", "src/Makefile"]
     hunks:
       detector: ".github/script/ci/platform_hunks.py"

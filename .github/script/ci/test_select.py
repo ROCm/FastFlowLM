@@ -325,7 +325,8 @@ class ManifestData(unittest.TestCase):
 
     def test_windows_inert(self):
         m = self.s.manifest
-        for path in ("docs/setup.ps1", "src/inno/flm.iss", "src/Makefile", "src/test/phi4_core/run.ps1"):
+        for path in ("docs/setup.ps1", "src/inno/flm.iss", "src/Makefile", "src/test/phi4_core/run.ps1",
+                     "src/WinSetup.ps1"):
             self.assertTrue(m.windows_inert.match(path), path)
         for path in ("src/inno/get_files.bat", "src/inno/logo.ico", "src/inno/terms.rtf"):
             self.assertFalse(m.windows_inert.match(path), f"{path} is an MSI input")
