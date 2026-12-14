@@ -207,6 +207,41 @@ def job_key(name: str) -> str:
     return re.sub(r"\s*\([^)]*\)\s*$", "", name).strip()
 
 
+MODEL_ID = re.compile(r"(?<![\w:])[A-Za-z][\w.-]*:[\w.-]*\w(?![\w:])")
+URL = re.compile(r"https?://\S+")
+JSON_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)+)"')
+# A job's failures that share one error across this many models are one
+# cascade: the first model broke the device or the server, and every model
+# after it failed the same way (an HRX buffer the runtime could no longer
+# allocate made 40 cases of 11 models fail in run 49265586574, which had
+# been 11 issues).
+CASCADE_MODELS = 3
+
+
+def error_key(detail: str) -> str:
+    """A failure's error without what names the model or the request:
+    the same cause on two models gives the same key."""
+    text = (detail or "").split("\n", 1)[0]
+    # A server error's JSON body: its message says it, the rest is the request.
+    m = JSON_MESSAGE.search(text)
+    if m:
+        text = m.group(1)
+    text = MODEL_ID.sub("<model>", URL.sub("<url>", text))
+    return normalize(text)[:120]
+
+
+def cascade_keys(failures: list) -> set:
+    """The error keys a job's failures share across CASCADE_MODELS models or more."""
+    models: dict[str, set] = {}
+    for f in failures:
+        if f.suite in ("job", "infra") or not f.model:
+            continue
+        key = error_key(f.detail)
+        if key:
+            models.setdefault(key, set()).add(f.model)
+    return {k for k, m in models.items() if len(m) >= CASCADE_MODELS}
+
+
 def signature(f: Failure) -> str:
     """The key of the issue a failure belongs to. A case is the same
     failure whatever job ran it; a job-level failure is keyed by its job."""
@@ -610,8 +645,11 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
 
     groups: dict[str, list] = {}
     for j in real:
+        cascades = cascade_keys(j.failures)
         for f in j.failures:
-            groups.setdefault(signature(f), []).append(f)
+            key = error_key(f.detail) if f.suite not in ("job", "infra") else ""
+            sig = f"cascade: {key}" if key in cascades else signature(f)
+            groups.setdefault(sig, []).append(f)
 
     open_by_id = {}
     for issue in api.open_issues(LABEL):

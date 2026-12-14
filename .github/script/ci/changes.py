@@ -453,7 +453,10 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/scan_tools_configs/"
     r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan|auto-label"
     r"|build-container|release|signing-test|ci-alert)\.yml$"
-    r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1)$"
+    # ci_alert.py runs only in ci-alert.yml; build-and-test.yml names it in a
+    # comment, which would put it in the closure (and every dev-kit area).
+    r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1"
+    r"|ci_alert\.py)$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     # Read by the NPU tests only to report an owned failure as a warning: a
     # change to it changes no test (ci/test_known_failures.py checks it), and
