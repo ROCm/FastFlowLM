@@ -233,7 +233,7 @@ class Selection(unittest.TestCase):
     def test_families(self):
         out, notes = do.select_tests(self.catalog(), {"qwen3"}, False, [], ["llama3.2:1b"])
         self.assertEqual(out, {"models": "qwen3:0.6b,qwen3:8b", "families": "qwen3",
-                               "suites": "chat,prefix_cache", "required": "llama3.2:1b", "test": "true"})
+                               "suites": "chat,prefix_cache,api", "required": "llama3.2:1b", "test": "true"})
         self.assertEqual(notes, [])
 
     def test_kernels_only(self):
@@ -245,11 +245,11 @@ class Selection(unittest.TestCase):
     def test_every_family_leaves_the_pick_to_the_pr_tier(self):
         out, _ = do.select_tests(self.catalog(), {"qwen3", "llama3", "d3"}, True, [], [])
         self.assertEqual((out["models"], out["families"], out["suites"], out["test"]),
-                         ("", "", "chat,prefix_cache,decision", "true"))
+                         ("", "", "chat,prefix_cache,api,decision", "true"))
 
     def test_new_models_choose_suites(self):
         out, _ = do.select_tests(self.catalog(), {"qwen3"}, False, [], ["d3:lite"])
-        self.assertEqual((out["suites"], out["required"]), ("chat,prefix_cache,decision", "d3:lite"))
+        self.assertEqual((out["suites"], out["required"]), ("chat,prefix_cache,api,decision", "d3:lite"))
         out, _ = do.select_tests(self.catalog(), set(), False, [], ["d3:lite"])
         self.assertEqual((out["suites"], out["test"]), ("decision", "true"))
 

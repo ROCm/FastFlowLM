@@ -1248,8 +1248,28 @@ class Wiring(unittest.TestCase):
                      # waiting for nothing.
                      "    needs: [changes, devkit-engines, devkit-xclbins]"):
             self.assertIn(line, stage)
-        for job in ("devkit-engines-main", "devkit-xclbins-main"):
-            self.assertIn("github.event_name != 'pull_request'", jobs[job])
+        for job, area in (("devkit-engines-main", "dll"), ("devkit-xclbins-main", "xclbin")):
+            with self.subTest(job=job):
+                self.assertIn("github.event_name != 'pull_request'", jobs[job])
+                # Nightly always; a push or dispatch only when it selects
+                # the area (a dispatch selects every area), not every push.
+                self.assertIn("github.event_name == 'schedule'", jobs[job])
+                self.assertIn(f"contains(format(',{{0}},', needs.changes.outputs.devkit-areas), ',{area},')",
+                              jobs[job])
+                self.assertNotIn("github.event_name == 'push'", jobs[job])
+        # smolvla-package.yml takes its bitstreams from the newest run whose
+        # devkit-xclbins-main build shards and assemble job all succeeded
+        # (assemble also runs after a failed shard, with a partial tree),
+        # whatever the run's conclusion (the nightly's often fails on a
+        # product test), and checks SmolVLA's kernels are all there.
+        smolvla = (dc.REPO_ROOT / ".github/workflows/smolvla-package.yml").read_text(encoding="utf-8")
+        self.assertIn('"devkit-xclbins-main / assemble"', smolvla)
+        self.assertIn('"devkit-xclbins-main / build (shard "', smolvla)
+        self.assertIn('all(j["conclusion"] == "success" for j in mine)', smolvla)
+        self.assertIn('["models"]["smolvla:500m"]', smolvla)
+        self.assertNotIn("status=success", smolvla)
+        xclbins = dc._jobs((dc.REPO_ROOT / ".github/workflows/devkit-xclbins.yml").read_text(encoding="utf-8"))
+        self.assertIn("assemble", xclbins)
         for job in ("build-lin-xrt-portable", "build-lin-hrx-deb", "build-win-xrt", "build-win-source"):
             with self.subTest(job=job):
                 self.assertIn("    needs: [changes, devkit-stage]", jobs[job])

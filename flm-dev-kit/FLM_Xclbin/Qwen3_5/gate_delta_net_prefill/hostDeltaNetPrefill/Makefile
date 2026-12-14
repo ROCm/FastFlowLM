@@ -48,6 +48,10 @@ IRON_ARGS += ${NUM_HEAD}
 IRON_ARGS += ${QK_HEAD_GROUP}
 IRON_ARGS += ${QKV_buffer_L_head_row_major}
 
+# 1 = Q and K reach the cores as 8 x 8 tiles (kernel GDN_QK_TILES + iron --qk-tiles); chunked core only
+GDN_QK_TILES ?= 0
+IRON_EXTRA := --qk-tiles ${GDN_QK_TILES}
+
 
 
 

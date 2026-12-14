@@ -34,7 +34,8 @@ void qwen3_5vl_npu_sequence::gen_seq_conv1d(
     const uint32_t L_PADDED, // assume padded, L_OUT + (window_size-1)
     const uint32_t D,
     const uint32_t L_OUT,
-    const uint32_t weight_offset
+    const uint32_t weight_offset,
+    const bool conv_block
 ){
 
     auto round_up_to_multiple = [](int x, int multiple) -> int {
@@ -49,8 +50,10 @@ void qwen3_5vl_npu_sequence::gen_seq_conv1d(
     seq->clear_cmds();
 
     // Note: this is bind to be specific per xclbin
+    // Block design: the 3 conv state rows (the first 3 of the input) follow the 4 weight rows on the weight channel,
+    // so the x stream carries the L_OUT rows after them; L sits at the start of bank 3.
 
-    const int l_address = 49664;
+    const int l_address = conv_block ? 49152 : 49664;
     uint32_t window_size = 4;
     const uint32_t d_per_column = 1024;
 
@@ -67,12 +70,14 @@ void qwen3_5vl_npu_sequence::gen_seq_conv1d(
     uint32_t X_transaction_block_size = 256;
     uint32_t Y_transaction_block_size = 1024;
 
-    uint32_t L_DIV_PADD_REQUIREMENT = L_PADDED;
+    const uint32_t x_skip_rows = conv_block ? window_size - 1 : 0;
+    uint32_t L_DIV_PADD_REQUIREMENT = L_PADDED - x_skip_rows;
     int num_input_L_blocks = L_DIV_PADD_REQUIREMENT / X_transaction_block_size;
     int input_L_remainder  = L_DIV_PADD_REQUIREMENT % X_transaction_block_size;
 
     uint32_t w_bd_id = 2;
     uint32_t x_input_bd_id = 3;
+    uint32_t w_state_bd_id = 4;
 
     std::vector<int> y_output_ping_pong(8, 0);
     std::vector<int> y_ping_pong_flag(8, 0);
@@ -104,15 +109,36 @@ void qwen3_5vl_npu_sequence::gen_seq_conv1d(
                 {0, 0, D, 1},
                 -1, 0, false
             );
+            if (conv_block) {
+                seq->npu_dma_memcpy_nd(
+                    sizeof(bf16), conv1d_in_out_arg_idx,
+                    MM2S, IT[col_idx],
+                    (npu_bd_id)(w_state_bd_id), it_channel_1,
+                    {0,0,0, (uint32_t)((whole_array_round * num_compute_col + col_idx) * d_per_column)},
+                    {1, 1, x_skip_rows, (uint32_t)d_per_column},
+                    {0, 0, D, 1},
+                    -1, 0, false
+                );
+            }
         }
 
         // Something special, we do a single transaction
         // now, send x and receive the output
         for(int col_idx = 0; col_idx < num_valid_col_this_round; col_idx++){
 
-            uint32_t x_offset = (whole_array_round * num_compute_col + col_idx) * d_per_column;
+            uint32_t x_offset = (whole_array_round * num_compute_col + col_idx) * d_per_column + x_skip_rows * D;
             // NOTE: the logic will be more complexed if num_input_L_blocks ends up overflow, which probably not possible with small models
-            if (num_input_L_blocks > 0) {
+            if (num_input_L_blocks > 0 && input_L_remainder == 0) {
+                seq->npu_dma_memcpy_nd(
+                    sizeof(bf16), conv1d_in_out_arg_idx,
+                    MM2S, IT[col_idx],
+                    (npu_bd_id)(x_input_bd_id), it_channel_0,
+                    {0,0,0, x_offset},
+                    {1, (uint32_t)num_input_L_blocks, (uint32_t)X_transaction_block_size, (uint32_t)d_per_column},
+                    {0, (uint32_t)(X_transaction_block_size * D), (uint32_t)D, 1},
+                    -1, 0, false
+                );
+            } else if (num_input_L_blocks > 0) {
                 seq->npu_dma_memcpy_nd(
                     sizeof(bf16), conv1d_in_out_arg_idx,
                     MM2S, IT[col_idx],
@@ -458,6 +484,108 @@ void qwen3_5vl_npu_sequence::gen_mha_engine_seq(
     seq->cmds2seq();
 }
 
+void qwen3_5vl_npu_sequence::gen_mha_engine_seq_bfp16(
+    npu_sequence* seq,
+    const uint32_t L_begin,
+    const uint32_t L_wanted,
+    const uint32_t kv_bfp16_rows,
+    const uint32_t q_row0
+){
+    npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
+
+    const int Heads = desc->num_heads;
+    const int Num_of_d_in_KV_cache = desc->num_kv_heads;
+    // a round: 8 cores per q head x 32 query rows each
+    const int data_per_round = 32 * 8;
+    const int rows_per_memtile = data_per_round / 2;
+    const uint32_t row_bytes = desc->DH * 9 / 8;
+    assert((L_wanted) % data_per_round == 0);
+    const int using_window_size = MAX_L;
+    const int Q_chunks = L_wanted / data_per_round;
+    assert(q_row0 % data_per_round == 0 && q_row0 < L_wanted);
+    // the kernel runs l_end rounds from query position l_begin
+    const int r0 = q_row0 / data_per_round;
+    seq->clear_cmds();
+
+    for (int row = 2; row < 6; row++){
+        for (int col = 0; col < 8; col++){
+            npu_tiles tile = get_tile(row, col);
+            seq->rtp_write(tile, mha_bfp16_l_begin, L_begin + q_row0);
+            seq->rtp_write(tile, mha_bfp16_l_end, Q_chunks - r0);
+            seq->rtp_write(tile, mha_bfp16_window_size, using_window_size);
+        }
+    }
+    // each CU has 8 CTs and works on 1 head; the 4 heads of a round share one kv head
+    const int num_cu = 4;
+    for (int head = 0; head < Heads / num_cu; head++){
+        for (int round = r0; round < Q_chunks; round++){
+            const int Lq_current = L_begin + round * data_per_round;
+            const int kv_begin = ((Lq_current - using_window_size) > 0) ? (Lq_current - using_window_size) : 0;
+            const int kv_end = (Lq_current + data_per_round + 128 - 1) / 128 * 128;
+            const int kv_length = kv_end - kv_begin;
+
+            const int bd_offset = ((round - r0) % 2) * 8;
+            for (int cu = 0; cu < num_cu; cu++){
+                const int head_offset = head * num_cu + cu;
+                for (int col = 0; col < 2; col++){
+                    // receive y
+                    size_t y_offset = head_offset * desc->DH + (round * data_per_round + col * rows_per_memtile) * desc->DH * Heads;
+                    seq->npu_dma_memcpy_nd(
+                        2, 0,
+                        S2MM, IT[cu][col],
+                        (npu_bd_id)(bd_offset + 0), it_channel_0,
+                        {0, 0, 0, (uint32_t)y_offset},
+                        {1, 1, (uint32_t)rows_per_memtile, (uint32_t)(desc->DH)},
+                        {0, 0, (uint32_t)desc->DH * Heads, 1},
+                        -1, 0, true
+                    );
+                }
+                // send q: tiles [head][L_wanted / 16][DH / 8][2][72 B], the two halves of a round
+                const uint32_t q_bytes = (head_offset * L_wanted + round * data_per_round) * row_bytes;
+                for (int half = 0; half < 2; half++) {
+                    seq->npu_dma_memcpy_nd(
+                        1, 1,
+                        MM2S, IT[cu][0],
+                        (npu_bd_id)(bd_offset + 1 + half), half == 0 ? it_channel_0 : it_channel_1,
+                        {0, 0, 0, q_bytes + half * (uint32_t)rows_per_memtile * row_bytes},
+                        {1, 1, (uint32_t)rows_per_memtile * row_bytes / 512, 512},
+                        {0, 0, 512, 1},
+                        -1, 0, false
+                    );
+                }
+            } // cu
+
+            // K tiles [kv head][kv_bfp16_rows / 16][DH / 8][2][72 B], then the V^T tiles of the kv heads
+            const int kv_head_offset_in_chunk = head % Num_of_d_in_KV_cache;
+            for (int part = 0; part < 2; part++) {
+                const uint32_t kv_bytes = ((part * Num_of_d_in_KV_cache + kv_head_offset_in_chunk) * kv_bfp16_rows + kv_begin) * row_bytes;
+                seq->npu_dma_memcpy_nd(
+                    1, 2,
+                    MM2S, IT[1][1],
+                    (npu_bd_id)(bd_offset + 3 + part), part == 0 ? it_channel_0 : it_channel_1,
+                    {0, 0, 0, kv_bytes},
+                    {1, (uint32_t)kv_length / 128, 128 * row_bytes / 512, 512},
+                    {0, 128 * row_bytes, 512, 1},
+                    -1, 0, false
+                );
+            }
+            if (round > r0){
+                for (int cu = 0; cu < num_cu; cu++){
+                    for (int col = 0; col < 2; col++){
+                        seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
+                    }
+                }
+            }
+        } // round
+        for (int cu = 0; cu < num_cu; cu++){
+            for (int col = 0; col < 2; col++){
+                seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
+            }
+        }
+    } // head
+    seq->cmds2seq();
+}
+
 namespace {
     // mm_rtm2_glu.xclbin memtile registers (FLM_Xclbin/dequant_mm_bfp16_rtm2_glu_512x512x512/check_memtile_bds.py checks them in the CDO)
     constexpr uint32_t MT_BD_BASE = 0xA0000, MT_BD_STRIDE = 0x20, MT_LOCK_BASE = 0xC0000, MT_LOCK_STRIDE = 0x10;
@@ -515,7 +643,7 @@ void qwen3_5vl_npu_sequence::gen_dequant_mm_512(npu_sequence* seq, const uint32_
         assert(rtp_act == 0 || rtp_act == 1);
         std::vector<qwen3_5vl_acc16::seg> s;
         for (const auto& g : segs) s.push_back({g.cols, g.base});
-        qwen3_5vl_acc16::gen_mm(seq, L, Din, s, weight_offset, rtp_act);
+        qwen3_5vl_acc16::gen_mm(seq, L, Din, s, weight_offset, rtp_act, 0, false, mm_share);
         return;
     }
     uint32_t Dout = 0;

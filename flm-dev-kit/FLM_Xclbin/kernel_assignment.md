@@ -269,9 +269,11 @@ columns on each of the two DDR channels.
 | `lm_head_q4k.xclbin` | `xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K` | Peano |
 | `mm.xclbin` | `xclbins-dequant_mm_512x512x512` | Peano |
 | `mm_acc16.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT` | Peano |
+| `mm_acc16s.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE` | Peano |
 | `mm_rtm2_glu.xclbin` | `xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512` | Peano |
 | `qwen3_5.switches` | `xclbins-Qwen3_5_prefill_switches` | Peano |
 | `qwen3_5_acc16.switches` | `xclbins-Qwen3_5_prefill_switches_acc16` | Peano |
+| `qwen3_5_acc16s.switches` | `xclbins-Qwen3_5_prefill_switches_acc16s` | Peano |
 | `qwen3_5_decode.switches` | `xclbins-Qwen3_5_decode_switches` | Peano |
 | `qwen3_5_verify.switches` | `xclbins-Qwen3_5_verify_switches` | Peano |
 | `qwen3_5_vision.switches` | `xclbins-Qwen3_5_vision_switches` | Peano |
@@ -286,6 +288,9 @@ operands, bf16 partial sums between k slices): when they are in the folder the p
 linears run on them instead of `mm_rtm2_glu.xclbin` and `vision_mm.xclbin`, with `qwen3_5_acc16.switches` and
 `qwen3_5_vision_acc16.switches` in place of `qwen3_5.switches` and `qwen3_5_vision.switches` (same apps, the acc16
 matmul). `QWEN35_NO_BF16ACC=1` (prefill) and `QWEN35_VIS_NO_BF16ACC=1` (vision) turn them off.
+`mm_acc16s.xclbin` (the `SHARE` build: the 4 cores of a column split n, so each Q4_K block is dequantised once per
+column) with `qwen3_5_acc16s.switches` takes the place of `mm_acc16.xclbin` and `qwen3_5_acc16.switches` in the prompt
+when both are in the folder; `QWEN35_NO_MM_SHARE=1` turns it off.
 
 `qwen3_5.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let the prefill's conv1d,
 gated delta net and attention run in the hardware context of `mm_rtm2_glu.xclbin` (about 0.1 ms per switch instead of
@@ -919,6 +924,67 @@ and the target's eight-row path uses `verify.xclbin` and `lm_head_8.xclbin`.
 | `lm_head_8.xclbin` | `xclbins-LiquidAI_lfm3_lm_head_8_LFM3_1_7B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 | `verify.xclbin` | `xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B` | Peano |
+
+#### `d1-omni:2b` → `D1-Omni-2B-NPU2`
+
+LiquidAI d1-Omni-2B is a one-pass decision model on the `lfm3:1.7b` backbone (13 conv, 6 full-attention and 5
+sliding-window attention layers), served by the `lfm3_npu` engine. Its full-attention layers use a set mask (a state
+row sees every token; a question row sees the state and its own question, not the other questions), so attention is
+its own kernel, and its matmuls are the acc16 build with bfp16 weights and bfp16 activations (`TEXT_W16`).
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-LiquidAI_d1_set_attention` | Peano |
+| `d1.switches` | `xclbins-LiquidAI_d1_switches` | Peano |
+| `mm.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16` | Peano |
+
+`d1.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let attention run in the
+hardware context of `mm.xclbin` (about 0.1 ms per switch instead of ~2.7 ms for a second context); see
+`LiquidAI/d1_switches/README.md`. The engine uses it when it is in the folder and preemption is off; `D1_NO_SWITCH=1`
+turns it off.
+
+`d1:2b` (LiquidAI d1-2B: the same backbone and vision tower, no audio) runs these kernels from this folder
+(`"xclbin_folder": "D1-Omni-2B-NPU2"` in its catalog entry); its package ships the linears pre-packed in the bfp16
+tiles of `mm.xclbin` (`convert_d1_omni.py --weights bfp16`).
+
+#### `d1-omni:600m` → `D1-Omni-600M-NPU2`
+
+LiquidAI d1-Omni-600M is a one-pass decision model on a bidirectional 16-layer LFM2 encoder (10 conv and 6 attention
+layers, 1024 wide), served by the `d1o_npu` engine. Its products run on the bfp16 GEMM (`bfp16_gemm`) with
+host-generated sequences, and its attention on the whole-array attention (`VisionAttention/hostAttention_whoel_array`,
+head dim 64) built with `ATTN_EXP2_MCORR` and `ATTN_ROUND_EVEN`. All three files come from one build, so the switches
+always match the two kernels they switch between.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-LiquidAI_d1o_switches` | Peano |
+| `d1o.switches` | `xclbins-LiquidAI_d1o_switches` | Peano |
+| `gemm.xclbin` | `xclbins-LiquidAI_d1o_switches` | Peano |
+
+`d1o.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let the attention run in the
+hardware context of `gemm.xclbin` (each attention layer then costs about 0.1 ms of switching instead of ~2.3 ms); see
+`LiquidAI/d1o_switches/README.md`. The engine uses it when it is in the folder and preemption is off; `D1O_NO_SWITCH=1`
+turns it off.
+
+#### `d1:3b` → `D1-3B-NPU2`
+
+LiquidAI d1-3B is a one-pass decision model on the LFM2-2.6B backbone (22 conv and 8 attention layers, 2048 wide),
+served by the `lfm3_npu` engine (`d1_lfm2.cpp`). Its prompt pass reads a tree: the state is a causal trunk and every
+question a causal branch that sees the trunk and itself, so attention is `LiquidAI/d1_set_attention` in its tree mode.
+The package keeps most linears in Q4_K (the acc16 matmul, `MODEL_TYPE=TEXT`, `mmq.xclbin`) and the rest in 8 bits as
+bfp16 tiles (`MODEL_TYPE=TEXT_W16`, `mm16.xclbin`). All four files come from one build, so the switches always match
+the kernels they switch between.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-LiquidAI_d1q_switches` | Peano |
+| `d1q.switches` | `xclbins-LiquidAI_d1q_switches` | Peano |
+| `mm16.xclbin` | `xclbins-LiquidAI_d1q_switches` | Peano |
+| `mmq.xclbin` | `xclbins-LiquidAI_d1q_switches` | Peano |
+
+`d1q.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let the bfp16-tile matmul
+and the attention run in the hardware context of `mmq.xclbin`; see `LiquidAI/d1q_switches/README.md`. The engine uses
+it when it is in the folder and preemption is off; `D1_NO_SWITCH=1` turns it off.
 
 #### `phi4-mini-it:4b` → `Phi4-mini-Instruct-NPU2`
 

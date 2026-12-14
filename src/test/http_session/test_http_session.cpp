@@ -1003,10 +1003,47 @@ void async_decision_does_not_block_control() {
     server.release_decision_turn();
 }
 
+// The server parses a request body once, before the route runs: the route takes that parse
+// (take_request_body) instead of making its own, a malformed body still reaches the route that
+// wants JSON as a 400, and a route that takes any body still sees it whole.
+void body_parsed_once() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(1);
+    server.register_handler("POST", "/v1/completions", [](const auto& request, auto reply, auto, auto session, auto) {
+        const bool server_parsed = session->chat_request.parsed;
+        json body = take_request_body(request, session);
+        reply(json{{"model", body.at("model")},
+                   {"server_parsed", server_parsed},
+                   {"handed_over", session->chat_request.body.is_null()}});
+    });
+    server.register_handler("POST", "/echo", [](const auto& request, auto reply, auto, auto, auto) {
+        reply(request.body());
+    });
+    server.start();
+    net::io_context io;
+    const auto post = [&](const char* path, const char* content_type, const std::string& body, int expected) {
+        auto peer = connect(io, server);
+        send(peer, std::string("POST ") + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" +
+                       "Content-Type: " + content_type + "\r\nContent-Length: " +
+                       std::to_string(body.size()) + "\r\n\r\n" + body);
+        return response(peer, expected).body();
+    };
+
+    const json taken = json::parse(post("/v1/completions", "application/json", R"({"model": "m"})", 200));
+    require(taken.at("model") == "m", "the route did not get the body the server parsed");
+    require(taken.at("server_parsed") == true, "the server did not parse the body before the route");
+    require(taken.at("handed_over") == true, "the parsed body was copied, not handed to the route");
+
+    post("/v1/completions", "application/json", "{\"model\"", 400);  // malformed: the route's 400
+    require(post("/echo", "text/plain", "not json", 200) == "not json", "a raw body did not reach its route");
+    server.stop();
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
+             {"body_parsed_once", body_parsed_once},
              {"route_header_isolation", route_header_isolation},
              {"async_decision_does_not_block_control", async_decision_does_not_block_control},
              {"close_matrix", close_matrix},

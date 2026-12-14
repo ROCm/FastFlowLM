@@ -225,7 +225,11 @@ bool gemma4e_dflash::Impl::draft_ready() const {
     if (!(S.draft_loaded && !S.env_off && this->current_context_length > 0 &&
           (int)S.ids.size() == this->current_context_length &&
           this->current_context_length + kBlock <= this->MAX_L)) return false;
-    if (S.guard_off || !this->verify_fused_ready()) return true;
+    // A seeded request always speculates. The guard decides from measured times, which vary from run to run and carry over
+    // between requests, and from the acceptance rate, which depends on how much of the prompt the draft saw (cold vs prefix-cache
+    // hit). Either would change which steps go through a verify row and which through a plain step. The two round differently,
+    // so a near-tie could then sample a different token, and the same seed would not give the same text.
+    if (S.guard_off || S.guard_deterministic || !this->verify_fused_ready()) return true;
     // Adaptive guard. A verify cycle costs about 114 + 0.0024*ctx ms, a plain step about 75 + 0.0022*ctx ms (both fitted on the Bolt E4B
     // measurements of FLM_Xclbin/Gemma4/verify_decoding/notes/e2e_results.md, verify with K/V read once per verify), so a cycle that yields AL
     // tokens only pays off when AL > t_cycle / t_plain: about 1.5 at 1k to 1.4 at 16k. The running mean of AL (reset per request, optimistic start)
@@ -241,6 +245,8 @@ bool gemma4e_dflash::Impl::draft_ready() const {
 bool gemma4e_dflash::Impl::supports_speculation() const { return this->spec->draft_loaded && !this->spec->env_off; }
 
 void gemma4e_dflash::Impl::set_stop_tokens(const std::vector<int>& ids) { this->spec->stop_ids = ids; }
+
+void gemma4e_dflash::Impl::set_deterministic_guard(bool on) { this->spec->guard_deterministic = on; }
 
 int gemma4e_dflash::Impl::spec_vocab_size() const { return this->vocab_size; }
 
