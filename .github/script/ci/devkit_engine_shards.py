@@ -35,8 +35,9 @@ assembled. The step summary gets the estimate of each build, single and
 sharded.
 
 --max-shards: the repository variable CI_ENGINE_SHARDS when set, else
-.github/ci/budgets.yml's engine_shards (a tuning knob). 1 builds every
-runtime in one job, as before the shards.
+ENGINE_SHARDS (a tuning knob, here so that a change to it builds every
+engine in shards on its own pull request: changes.py ENGINE_BUILD_CI). 1
+builds every runtime in one job, as before the shards.
 
 assemble: checks that <dir>/devkit-engine-shard-<key>-<n>/ (as
 download-artifact lays them out) holds, for every shard n of <key>'s plan,
@@ -64,7 +65,6 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
 DLL = "flm-dev-kit/FLM_DLL"
 SECONDS = HERE / "devkit_engine_seconds.json"
-BUDGETS = HERE.parents[1] / "ci" / "budgets.yml"
 
 # build.sh's priority_dirs and build.ps1's $priority (test_devkit_engine_shards
 # checks they agree): every shard builds them first.
@@ -81,6 +81,19 @@ BUILD_FILE = {"lin": "Makefile", "win": "CMakeLists.txt"}
 # a typical pull request's engines closure: one engine and its users, 0.5
 # to 3 min) stays one job; every engine (14-24 min of engines) gets 4 to 6.
 PER_SHARD_SECONDS = 240
+# The most shards each engine build (lin-xrt, lin-hrx, win-xrt, win-hrx) is
+# split into: a tuning knob. A change to it (this file is ENGINE_BUILD_CI)
+# builds every engine on its pull request, so the pull request runs it.
+ENGINE_SHARDS = 6
+# The repository variable CI_ENGINE_SHARDS overrides ENGINE_SHARDS without a
+# pull request (rollback value 1): activated the day the shards merge,
+# observed for two weeks, deleted (devkit-engines.yml reads it no more) by
+# OVERRIDE_DELETE_BY; ENGINE_SHARDS stays. test_devkit_engine_shards fails
+# after that date while the workflow still reads the variable. The dates
+# assume a merge on 2026-12-15: move them with the real merge date.
+OVERRIDE_ACTIVATED = "2026-12-15"
+OVERRIDE_OBSERVE_UNTIL = "2026-12-29"
+OVERRIDE_DELETE_BY = "2027-01-12"
 MAX_SHARDS_LIMIT = 16
 ENGINES_RX = re.compile(r"^[A-Za-z0-9_, ]+$")
 ARTIFACT = "devkit-libs-{key}"
@@ -231,20 +244,11 @@ def summary(result: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def budget_shards(path: Path = BUDGETS) -> int:
-    sys.path.insert(0, str(HERE))
-    import merge_reports  # noqa: E402  (its reader of budgets.yml)
-    value = merge_reports.load_budgets(path).get("engine_shards")
-    if not isinstance(value, int) or isinstance(value, bool):
-        raise ShardError(f"{path.name}: engine_shards must be a whole number, not {value!r}")
-    return value
-
-
 def max_shards_of(text: str) -> int:
-    """--max-shards: CI_ENGINE_SHARDS when set (empty: budgets.yml's)."""
+    """--max-shards: CI_ENGINE_SHARDS when set (empty: ENGINE_SHARDS)."""
     text = (text or "").strip()
     if not text:
-        return budget_shards()
+        return ENGINE_SHARDS
     if not text.isdigit():
         raise ShardError(f"CI_ENGINE_SHARDS must be a whole number from 1 to {MAX_SHARDS_LIMIT}, not {text[:20]!r}")
     return int(text)
@@ -305,7 +309,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p = sub.add_parser("plan")
     p.add_argument("--engines", default="all")
     p.add_argument("--runtimes", default="xrt,hrx")
-    p.add_argument("--max-shards", default="", help="Most shards per build (empty: budgets.yml's engine_shards).")
+    p.add_argument("--max-shards", default="", help="Most shards per build (empty: ENGINE_SHARDS).")
     p.add_argument("--repo", type=Path, default=REPO_ROOT)
     p.add_argument("--github-output", action="store_true", help="Also append the outputs to $GITHUB_OUTPUT.")
     a = sub.add_parser("assemble")

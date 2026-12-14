@@ -11,12 +11,10 @@
 # Until then they are recorded, not checked: they are the merge queue's PR
 # shard targets, and today's whole-suite PR jobs are over them.
 #
-# Read by merge_reports.py (a small subset of YAML: nested keys, numbers,
-# null; see load_budgets there) and, for engine_shards only, by
-# devkit_engine_shards.py with the same reader. It changes no test, so a
-# change to it alone runs none (changes.py OUTSIDE_BUILD_AND_TEST);
-# test_merge_reports.py checks that it parses and holds what the reporter
-# reads, test_devkit_engine_shards.py that engine_shards is valid.
+# Read by merge_reports.py only (a small subset of YAML: nested keys, numbers,
+# null; see load_budgets there), and changes no test, so a change to it alone
+# runs none (changes.py OUTSIDE_BUILD_AND_TEST); test_merge_reports.py checks
+# that it parses and holds what the reporter reads.
 
 warn_at: 0.9
 
@@ -41,14 +39,3 @@ shards:
 # The most shards a job is split into: a tuning knob, set once the size of
 # the NPU runner pool is known. null for none.
 shard_max: null
-
-# The most shards devkit-engines.yml splits each engine build (lin-xrt,
-# lin-hrx, win-xrt, win-hrx) into: a tuning knob, read by
-# devkit_engine_shards.py (the plan job), not merge_reports.py. 1 builds
-# each runtime in one job, as before the shards. The repository variable
-# CI_ENGINE_SHARDS overrides it without a pull request (rollback value 1):
-# activated 2026-12-15 (the day the shards merge), observed until
-# 2026-12-29, and the override is deleted by 2027-01-12; this knob stays.
-# A change here runs nothing on its own pull request: the next run that
-# builds every engine (the nightly) uses it.
-engine_shards: 6

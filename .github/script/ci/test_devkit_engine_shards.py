@@ -148,11 +148,31 @@ class Planner(unittest.TestCase):
             des.max_shards_of("six")
 
     def test_the_knob(self):
-        # budgets.yml's engine_shards is the default; CI_ENGINE_SHARDS overrides it.
-        self.assertEqual(des.budget_shards(), 6)
+        # ENGINE_SHARDS is the default; CI_ENGINE_SHARDS overrides it.
+        self.assertEqual(des.ENGINE_SHARDS, 6)
         self.assertEqual(des.max_shards_of(""), 6)
         self.assertEqual(des.max_shards_of("1"), 1)
-        self.assertTrue(1 <= des.budget_shards() <= des.MAX_SHARDS_LIMIT)
+        self.assertTrue(1 <= des.ENGINE_SHARDS <= des.MAX_SHARDS_LIMIT)
+
+    def test_knob_change_builds_every_engine(self):
+        # The knob lives in the planner, an ENGINE_BUILD_CI path: a pull
+        # request changing it builds every engine in shards (budgets.yml,
+        # outside Build and Test, would run nothing).
+        import changes
+        self.assertTrue(changes.ENGINE_BUILD_CI.match(".github/script/ci/devkit_engine_shards.py"))
+        self.assertNotIn("engine_shards", (REPO / ".github/ci/budgets.yml").read_text(encoding="utf-8"))
+
+    def test_override_deleted_by_its_date(self):
+        # The CI_ENGINE_SHARDS override is temporary: past OVERRIDE_DELETE_BY
+        # the workflow must read it no more (delete the variable, the env line
+        # in the plan job and these dates; ENGINE_SHARDS stays).
+        import datetime
+        dates = [datetime.date.fromisoformat(d) for d in
+                 (des.OVERRIDE_ACTIVATED, des.OVERRIDE_OBSERVE_UNTIL, des.OVERRIDE_DELETE_BY)]
+        self.assertEqual(dates, sorted(dates))
+        if datetime.date.today() > dates[-1]:
+            self.assertNotIn("CI_ENGINE_SHARDS", WORKFLOW.read_text(encoding="utf-8"),
+                             f"the CI_ENGINE_SHARDS override was due for deletion by {des.OVERRIDE_DELETE_BY}")
 
     def test_seconds_file(self):
         seconds = des.load_seconds()
