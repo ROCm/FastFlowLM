@@ -34,6 +34,10 @@ def d1_post(server, body):
         return 422, {"detail": "could not read the body as JSON (parse error)"}
     answers = {}
     for name, q in body.get("questions", {}).items():
+        # Question by question, the type before the instructions (Contract::ask).
+        if q.get("type") not in ("choice", "noul", "score"):
+            return 422, {"detail": f"question '{name}': \"type\" is one of noul, choice, score, not "
+                                   f"'{q.get('type')}'"}
         if not q.get("instructions"):
             return 422, {"detail": f"question '{name}': \"instructions\" is the question as text"}
         if q["type"] == "choice":
@@ -42,12 +46,10 @@ def d1_post(server, body):
                              "probabilities": {k: 1 / len(keys) for k in keys}}
         elif q["type"] == "noul":
             answers[name] = {"type": "noul", "noul": 0.7}
-        elif q["type"] == "score":
+        else:
             answers[name] = {"type": "score", "score": 1.0, "confidence": 0.5,
                              "probabilities": {"0": 0.2, "1": 0.5, "2": 0.3},
                              "legend": {str(i): c for i, c in enumerate(q["criteria"])}}
-        else:
-            return 422, {"detail": f"question '{name}': \"type\" is one of noul, choice, score"}
     return 200, {"answers": answers, "usage": {"input_tokens": 42, "output_tokens": 0}}
 
 
@@ -78,6 +80,23 @@ class D1Contract(unittest.TestCase):
                 reply["answers"]["urgent"] = {"type": "noul"}
             return status, reply
         self.assertEqual(run("d1:2b", post=no_usage)["types"], FAIL)
+
+    def test_invalid_reaches_the_type_check(self):
+        """The invalid case fails when the type check is broken, not only when
+        a question lacks its instructions."""
+        def accepts_rank(server, body):
+            if isinstance(body, dict):
+                body = {"questions": {k: (dict(q, type="noul") if q.get("type") == "rank" else q)
+                                      for k, q in body.get("questions", {}).items()}}
+            return d1_post(server, body)
+
+        def refuses_without_naming(server, body):
+            status, reply = d1_post(server, body)
+            if status == 422 and isinstance(body, dict):
+                reply = {"detail": "bad request"}
+            return status, reply
+        self.assertEqual(run("d1:2b", post=accepts_rank)["invalid"], FAIL)
+        self.assertEqual(run("d1:2b", post=refuses_without_naming)["invalid"], FAIL)
 
     def test_d3_checks_would_reject_d1_replies(self):
         """Why d1 needs its own checks: d3's pin its key order."""

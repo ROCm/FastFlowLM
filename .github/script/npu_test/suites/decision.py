@@ -271,9 +271,15 @@ def check_other(ctx, server, model: str) -> None:
     if ctx.tier == "install":
         return
     with ctx.case(NAME, "invalid", model, server):
-        status, body = post(server, {"questions": {"ok": {"type": "noul"}, "bad": {"type": "rank"}}})
+        # Both questions carry their instructions (d1 requires them, and
+        # checks them before the type), so only the unknown type is wrong.
+        status, body = post(server, {"questions": {
+            "ok": {"type": "noul", "instructions": "Is it urgent?"},
+            "bad": {"type": "rank", "instructions": "Rank the tickets"}}})
         expect(status == 422, f"status {status}: {brief(body)}")
-        expect(isinstance(body.get("detail"), (str, dict)) and body.get("detail"), f"reply {brief(body)}")
+        detail = body.get("detail")
+        expect(isinstance(detail, (str, dict)) and "rank" in json.dumps(detail),
+               f"detail should name the type 'rank': {brief(body)}")
     not_json(ctx, server, model)
 
 
