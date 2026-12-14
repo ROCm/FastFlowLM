@@ -13,32 +13,28 @@ class WhisperDecoder {
 private:
     /// @brief constexprs
 
-    static constexpr int hidden_size = WHISPER_D;
-    static constexpr int num_attention_heads = WHISPER_DECODER_HEADS;
-    static constexpr int head_dim = 64;
-    static constexpr int num_key_value_heads = WHISPER_DECODER_HEADS;
-    static constexpr int intermediate_size = WHISPER_DECODER_FFN_D;
-    static constexpr int CROSS_ATTN_L = 1536;
-    static constexpr int SELF_ATTN_L = 448;
-    static constexpr int D = hidden_size;
-    static constexpr int DQ = head_dim * num_attention_heads;
-    static constexpr int DK = head_dim * num_key_value_heads;
-    static constexpr int DV = head_dim * num_key_value_heads;
-    static constexpr int num_hidden_layers = WHISPER_DECODER_LAYERS;
-    static constexpr float SCALING = 0.125f;
+    const WhisperDims dims;
+    const int hidden_size = dims.d_model;
+    const int num_attention_heads = dims.decoder_heads;
+    static constexpr int head_dim = WHISPER_HEAD_DIM;
+    const int num_key_value_heads = dims.decoder_heads;
+    const int intermediate_size = dims.decoder_ffn;
+    static constexpr int CROSS_ATTN_L = WHISPER_PADDED_FRAMES;
+    static constexpr int SELF_ATTN_L = WHISPER_MAX_LENGTH;
+    const int D = hidden_size;
+    const int DQ = head_dim * num_attention_heads;
+    const int DK = head_dim * num_key_value_heads;
+    const int DV = head_dim * num_key_value_heads;
+    const int num_hidden_layers = dims.decoder_layers;
+    static constexpr float SCALING = 0.125f;  // 1 / sqrt(head_dim)
 
-    static constexpr size_t total_proj_weights =
-        (num_attention_heads * head_dim) * hidden_size * 2
-    +   (num_key_value_heads * head_dim) * hidden_size * 2
-    +   hidden_size * hidden_size * 2
-    +   intermediate_size * hidden_size * 2;
+    const size_t total_proj_weights =
+        (size_t)(num_attention_heads * head_dim) * hidden_size * 2
+    +   (size_t)(num_key_value_heads * head_dim) * hidden_size * 2
+    +   (size_t)hidden_size * hidden_size * 2
+    +   (size_t)intermediate_size * hidden_size * 2;
 
-    static constexpr size_t total_proj_weights_size = total_proj_weights * 5 / 8;
-    static constexpr size_t weight_qkv_size = D * (DQ + DK + DV) * 5 / 8;
-    static constexpr size_t weight_o_size = D * DQ * 5 / 8;
-    static constexpr size_t weight_q_size = D * DQ * 5 / 8;
-    static constexpr size_t weight_up_size = intermediate_size * D * 5 / 8;
-    static constexpr size_t weight_down_size = D * intermediate_size * 5 / 8;
+    const size_t total_proj_weights_size = total_proj_weights * 5 / 8;
 
     static constexpr int proj_y_group_id = 3;
     static constexpr int proj_x_group_id = 4;

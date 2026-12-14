@@ -242,6 +242,7 @@ public:
         this->_json_config["hidden_size"] = hidden_size;
         this->_json_config["intermediate_size"] = intermediate_size;
         this->_json_config["vocab_size"] = (vocab_size + 31) / 32 * 32;
+        this->_json_config["vocab_size_unpadded"] = vocab_size;
 
         this->_json_config["is_vlm"] = false;
         this->_json_config["is_audio"] = false;

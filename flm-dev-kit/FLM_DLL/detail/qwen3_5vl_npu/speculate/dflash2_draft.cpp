@@ -420,6 +420,81 @@ void drafter::extend(int pos0, int n, const float* taps) {
     s.filled = pos0 + n;
 }
 
+bool drafter::prime_weights(const uint8_t** fc, std::vector<const uint8_t*>* kv) const {
+    const impl& s = *p_;
+    if (!s.fc.q4k) return false;
+    kv->clear();
+    for (const layer& y : s.L) {
+        if (!y.k.q4k || !y.v.q4k) return false;
+        kv->push_back(y.k.data);
+        kv->push_back(y.v.data);
+    }
+    *fc = s.fc.data;
+    return true;
+}
+
+const float* drafter::ctx_row(int layer, int pos, bool v) const {
+    return &(v ? p_->V : p_->K)[layer][(size_t)(pos % CAP) * KVD];
+}
+
+void drafter::hidden_norm(float* x, int n) const {
+    for (int t = 0; t < n; t++) rms(x + (size_t)t * D, x + (size_t)t * D, p_->hidden_norm.data(), D);
+}
+
+void drafter::extend_kv(int pos0, int n, const std::function<const uint16_t*(int t)>& row) {
+    static_assert(KV_ROW == NL * 2 * KVD, "extend_kv's row");
+    impl& s = *p_;
+    if (pos0 > s.filled || pos0 < s.base) s.base = pos0;
+    if (n > CAP - BLOCK) {
+        const int skip = n - (CAP - BLOCK);
+        const auto r0 = row;
+        extend_kv(pos0 + skip, n - skip, [&](int t) { return r0(t + skip); });
+        return;
+    }
+    // k_norm and rope per position (each with its own angles: rope()'s cache is not for threads), into the ring
+#pragma omp parallel num_threads(OMP_T)
+    {
+        std::vector<float> cs(HD), k(KVD);
+#pragma omp for schedule(static)
+        for (int t = 0; t < n; t++) {
+            const int pos = pos0 + t;
+            for (int i = 0; i < HD / 2; i++) {
+                const double ang = (double)pos * std::pow((double)THETA, -2.0 * i / HD);
+                cs[i] = (float)std::cos(ang);
+                cs[HD / 2 + i] = (float)std::sin(ang);
+            }
+            const u16* r = row(t);
+            for (int l = 0; l < NL; l++) {
+                const u16* kr = r + (size_t)l * 2 * KVD;
+                for (int i = 0; i < KVD; i++) k[i] = bf2f(kr[i]);
+                for (int h = 0; h < KVH; h++) {
+                    float* v = k.data() + h * HD;
+                    rms(v, v, s.L[l].k_norm.data(), HD);
+                    for (int i = 0; i < HD / 2; i++) {
+                        const float c = cs[i], sn = cs[HD / 2 + i], a = v[i], b = v[i + HD / 2];
+                        v[i] = a * c - b * sn;
+                        v[i + HD / 2] = b * c + a * sn;
+                    }
+                }
+                std::memcpy(&s.K[l][(size_t)(pos % CAP) * KVD], k.data(), KVD * sizeof(float));
+                float* vd = &s.V[l][(size_t)(pos % CAP) * KVD];
+                for (int i = 0; i < KVD; i++) vd[i] = bf2f(kr[KVD + i]);
+            }
+        }
+    }
+    if (s.be) {
+        // the device ring: a layer's slots are its own (one thread per layer)
+#pragma omp parallel for num_threads(NL) schedule(static, 1)
+        for (int l = 0; l < NL; l++)
+            for (int t = 0; t < n; t++) {
+                const int pos = pos0 + t;
+                s.be->attn_store(l, pos, &s.K[l][(size_t)(pos % CAP) * KVD], &s.V[l][(size_t)(pos % CAP) * KVD]);
+            }
+        s.be->attn_flush();
+    }
+    s.filled = pos0 + n;
+}
+
 void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mask_emb, const lm_head_fn& lm, int* out) {
     impl& s = *p_;
     if (a != s.filled) throw std::runtime_error("dflash2: draft() position is not the context length");

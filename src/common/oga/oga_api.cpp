@@ -17,17 +17,34 @@
 #include <tuple>
 #include <utility>
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
 #include <winver.h>
+#else
+#include <dlfcn.h>
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 namespace flm::oga {
 namespace {
-/// \brief the DLLs a hip-ep package must have; the first is OGA itself
+/// \brief the libraries a hip-ep package must have; the first is OGA itself
+#ifdef _WIN32
 constexpr std::array<std::string_view, 3> kPackageFiles{
     "onnxruntime-genai.dll", "onnxruntime.dll", kAmdGpuProviderLibrary};
+#else
+constexpr std::array<std::string_view, 3> kPackageFiles{
+    "libonnxruntime-genai.so", "libonnxruntime.so.1", kAmdGpuProviderLibrary};
+#endif
+
+#ifdef _WIN32
+using ModuleHandle = HMODULE;
+#else
+using ModuleHandle = void*;
+#endif
 
 constexpr const wchar_t* kPackageRootVariable = L"HIPEP_PKG_ROOT";
 constexpr std::string_view kHipEpFolder = "hip-ep";
@@ -45,10 +62,19 @@ struct DefaultFolder {
     const char* label;
 };
 /// \brief in this order, a tie between equal versions prefers the first
+#ifdef _WIN32
 constexpr std::array<DefaultFolder, 2> kDefaultFolders{{
     {L"LOCALAPPDATA", "%LOCALAPPDATA%"},
     {L"ProgramFiles", "%ProgramFiles%"},
 }};
+constexpr const char* kSourceSeparator = "\\";
+#else
+/// \note EnvironmentPath answers XDG_DATA_HOME with ~/.local/share when it is not set.
+constexpr std::array<DefaultFolder, 1> kDefaultFolders{{
+    {L"XDG_DATA_HOME", "$XDG_DATA_HOME"},
+}};
+constexpr const char* kSourceSeparator = "/";
+#endif
 
 /// \brief the numeric parts of the first dotted number in a folder name, such as "0.5.2" in
 /// "hipep_0.5.2_windows"; empty when the name has no dotted number
@@ -105,14 +131,44 @@ bool TriedBefore(const FoundVersion& a, const FoundVersion& b) {
     return a.name < b.name;
 }
 
-HMODULE LoadFromPackage(const std::filesystem::path& file) {
+ModuleHandle LoadFromPackage(const std::filesystem::path& file) {
+#ifdef _WIN32
     HMODULE module = LoadLibraryExW(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!module) {
         throw std::runtime_error("failed to load '" + Text(file) + "' (Windows error " +
                                  std::to_string(GetLastError()) + ")");
     }
     return module;
+#else
+    // RTLD_GLOBAL: OGA resolves onnxruntime's symbols from the global scope, as it would
+    // with the DLL search order on Windows.
+    void* module = dlopen(file.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    if (!module) {
+        const char* why = dlerror();
+        throw std::runtime_error("failed to load '" + Text(file) + "': " +
+                                 (why ? why : "unknown error"));
+    }
+    return module;
+#endif
 }
+
+#ifndef _WIN32
+/// \brief load the hipBLASLt the system provides, into the global scope
+/// \note hip-ep resolves hipBLASLt's symbols from the process when it JIT-compiles a
+///       model, so the library has to be loaded RTLD_GLOBAL first. A caller no longer
+///       needs LD_PRELOAD for that. On Ubuntu the library is in libhipblaslt1.
+void LoadSystemHipBlasLt() {
+    for (const char* name : {"libhipblaslt.so.1", "libhipblaslt.so"}) {
+        if (dlopen(name, RTLD_NOW | RTLD_GLOBAL)) return;
+    }
+    const char* why = dlerror();
+    throw std::runtime_error(
+        std::string("failed to load libhipblaslt.so.1, which hip-ep needs: ") +
+        (why ? why : "unknown error") +
+        ". Install the distribution's hipBLASLt (Ubuntu: libhipblaslt1) or set LD_LIBRARY_PATH "
+        "to a ROCm that has it.");
+}
+#endif
 
 /// \brief what GetOrCreate shares with the API it hands out
 struct Cache {
@@ -135,22 +191,42 @@ std::shared_ptr<const OgaApi> LoadHipEp(std::optional<FileVersion> model_minimum
     // The DLLs stay loaded, and OGA keeps the registration, until the process exits.
     static std::optional<Package> registered;
     Package package = registered ? *registered : EnsureHipEpPackage(EnvironmentPath, model_minimum);
+#ifdef _WIN32
     if (GetEnvironmentVariableW(L"HIPDNN_EP_STRICT", nullptr, 0) == 0)
         _putenv_s("HIPDNN_EP_STRICT", "1");
+#else
+    setenv("HIPDNN_EP_STRICT", "1", /*overwrite=*/0);
+#endif
     hipep_loaded = true;
     // hipgpu.dll loads hipblaslt.dll by name when it creates a model, and delay-loads
     // amdhip64_7.dll by name, which the GPU driver also puts in System32. Loading
     // hipblaslt.dll from the package loads its amdhip64_7.dll from there too, so both
     // names resolve to modules already loaded, and the process DLL search path is
     // left as it was.
+#ifdef _WIN32
     LoadFromPackage(package.bin / "hipblaslt.dll");
     // A System32 onnxruntime.dll of another version would otherwise satisfy
     // onnxruntime-genai.dll's import.
     LoadFromPackage(package.bin / "onnxruntime.dll");
-    HMODULE genai = LoadFromPackage(package.bin / kPackageFiles.front());
+#else
+    // On Linux the ROCm libraries come from the system (LD_LIBRARY_PATH / ldconfig), not
+    // from the package. Load hipblaslt from the package if it carries one, otherwise the
+    // system's, and load the onnxruntime the package was built against before OGA's own
+    // dependency is resolved.
+    if (std::filesystem::is_regular_file(package.bin / "libhipblaslt.so"))
+        LoadFromPackage(package.bin / "libhipblaslt.so");
+    else
+        LoadSystemHipBlasLt();
+    LoadFromPackage(package.bin / kPackageFiles[1]);
+#endif
+    ModuleHandle genai = LoadFromPackage(package.bin / kPackageFiles.front());
     OgaApi::Resolver resolver = [genai](std::string_view name) -> void* {
         const std::string terminated(name);
+#ifdef _WIN32
         return reinterpret_cast<void*>(GetProcAddress(genai, terminated.c_str()));
+#else
+        return dlsym(genai, terminated.c_str());
+#endif
     };
     auto api = OgaApi::ResolveForTest(std::move(resolver), std::move(package));
     if (!registered) {
@@ -171,6 +247,7 @@ std::string VersionText(FileVersion version) {
            std::to_string(version.build);
 }
 
+#ifdef _WIN32
 std::optional<FileVersion> ReadFileVersion(const std::filesystem::path& file) {
     DWORD ignored = 0;
     const DWORD size = GetFileVersionInfoSizeW(file.c_str(), &ignored);
@@ -186,13 +263,32 @@ std::optional<FileVersion> ReadFileVersion(const std::filesystem::path& file) {
     return FileVersion{HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS),
                        HIWORD(info->dwFileVersionLS), LOWORD(info->dwFileVersionLS)};
 }
+#else
+// ELF shared objects carry no version resource, so a Linux package has no version to read.
+// InspectPackage then trusts the package the user named in HIPEP_PKG_ROOT.
+std::optional<FileVersion> ReadFileVersion(const std::filesystem::path&) { return std::nullopt; }
+#endif
 
 std::filesystem::path EnvironmentPath(const wchar_t* name) {
+#ifdef _WIN32
     const DWORD needed = GetEnvironmentVariableW(name, nullptr, 0);
     if (needed == 0) return {};
     std::wstring value(needed, L'\0');
     value.resize(GetEnvironmentVariableW(name, value.data(), needed));
     return value;
+#else
+    // The variable names here are ASCII, so a plain narrowing copy is exact.
+    std::string narrow;
+    for (const wchar_t* c = name; *c; ++c) narrow.push_back(static_cast<char>(*c));
+    const char* value = std::getenv(narrow.c_str());
+    if (value && *value) return std::filesystem::path(value);
+    // The XDG default for the per-user data folder, where the installer places hip-ep.
+    if (narrow == "XDG_DATA_HOME") {
+        if (const char* home = std::getenv("HOME"); home && *home)
+            return std::filesystem::path(home) / ".local" / "share";
+    }
+    return {};
+#endif
 }
 
 PackageSearch SearchPackages(const PackageEnvironment& environment) {
@@ -223,8 +319,8 @@ PackageSearch SearchPackages(const PackageEnvironment& environment) {
             std::error_code entry_error;
             if (!entry->is_directory(entry_error)) continue;
             std::string name = Text(entry->path().filename());
-            const std::string source = std::string(folder.label) + "\\" +
-                                       std::string(kHipEpFolder) + "\\" + name;
+            const std::string source = std::string(folder.label) + kSourceSeparator +
+                                       std::string(kHipEpFolder) + kSourceSeparator + name;
             found.push_back({entry->path(), source, name, ParseVersionName(name), index});
         }
         if (found.size() == before)
@@ -242,9 +338,20 @@ std::variant<Package, std::string> InspectPackage(const PackageCandidate& candid
     std::error_code error;
     if (!std::filesystem::is_directory(candidate.root, error))
         return "'" + Text(candidate.root) + "' is not a directory";
+#ifdef _WIN32
     const std::filesystem::path bin = std::filesystem::is_directory(candidate.root / "bin", error)
                                           ? candidate.root / "bin"
                                           : candidate.root;
+#else
+    // The Linux zip keeps its shared libraries in lib/ (bin/ holds the tools), so look there first.
+    std::filesystem::path bin = candidate.root;
+    for (const char* sub : {"lib", "bin"}) {
+        if (std::filesystem::is_regular_file(candidate.root / sub / kPackageFiles.front(), error)) {
+            bin = candidate.root / sub;
+            break;
+        }
+    }
+#endif
     std::string missing;
     for (const std::string_view file : kPackageFiles) {
         if (std::filesystem::is_regular_file(bin / file, error)) continue;
@@ -254,21 +361,26 @@ std::variant<Package, std::string> InspectPackage(const PackageCandidate& candid
     if (!missing.empty()) return "'" + Text(bin) + "' has no " + missing;
     const std::filesystem::path oga = bin / kPackageFiles.front();
     const std::optional<FileVersion> version = ReadFileVersion(oga);
+#ifdef _WIN32
     if (!version) return "'" + Text(oga) + "' has no file version";
-    if (!AtLeast(*version, kMinimumOgaVersion)) {
+#endif
+    if (version && !AtLeast(*version, kMinimumOgaVersion)) {
         return "'" + Text(oga) + "' is OGA " + VersionText(*version) + ", older than " +
                VersionText(kMinimumOgaVersion);
     }
     const auto provider = bin / kAmdGpuProviderLibrary;
     const auto ep_version = ReadFileVersion(provider);
     if (minimum_ep_version) {
+#ifdef _WIN32
         if (!ep_version) return "'" + Text(provider) + "' has no file version";
-        if (!AtLeast(*ep_version, *minimum_ep_version)) {
+#endif
+        if (ep_version && !AtLeast(*ep_version, *minimum_ep_version)) {
             return "'" + Text(provider) + "' is hip-ep " + VersionText(*ep_version) + ", older than " +
                    VersionText(*minimum_ep_version);
         }
     }
-    return Package{candidate.source, bin, *version, ep_version};
+    // On Linux the OGA and hip-ep versions are unknown; the package is used as the user supplied it.
+    return Package{candidate.source, bin, version.value_or(kMinimumOgaVersion), ep_version};
 }
 
 Package FindPackage(const std::vector<PackageCandidate>& candidates,
@@ -285,10 +397,18 @@ Package FindPackage(const std::vector<PackageCandidate>& candidates,
         "no usable hip-ep package for the oga-hipep backend:" + reasons +
         "\nInstall hip-ep " + (minimum_ep_version ? VersionText(*minimum_ep_version) : kMinimumHipEp) +
         " or later (OGA " + VersionText(kMinimumOgaVersion) +
-        " or later). hip-ep's amdgpu-<version>.zip has no installer, so unzip it into"
+        " or later). "
+#ifdef _WIN32
+        "hip-ep's amdgpu-<version>.zip has no installer, so unzip it into"
         " %LOCALAPPDATA%\\hip-ep or %ProgramFiles%\\hip-ep, where"
         " each folder that holds the DLLs (or a bin directory holding them) is a package. Or set"
         " HIPEP_PKG_ROOT to the package root: when it is set, no other folder is tried.");
+#else
+        "Unzip the hip-ep Linux package (hipep_<version>_linux.zip) into $XDG_DATA_HOME/hip-ep"
+        " (default ~/.local/share/hip-ep), where each folder that holds lib/ or bin/ with"
+        " libonnxruntime-genai.so, libonnxruntime.so.1 and libamdgpu-ep.so is a package. Or set"
+        " HIPEP_PKG_ROOT to the package root: when it is set, no other folder is tried.");
+#endif
 }
 
 OgaApi::OgaApi(Resolver resolver, Package package) : package_(std::move(package)) {
@@ -316,7 +436,17 @@ bool HipEpLoaded() noexcept { return hipep_loaded.load(); }
 std::shared_ptr<const OgaApi> OgaApi::GetOrCreate(std::optional<FileVersion> model_minimum) {
     auto api = GetOrCreateWith([model_minimum] { return LoadHipEp(model_minimum); });
     const auto& loaded = api->package();
-    if (model_minimum && (!loaded.ep_version || !AtLeast(*loaded.ep_version, *model_minimum))) {
+    bool too_old = false;
+    if (model_minimum) {
+#ifdef _WIN32
+        too_old = !loaded.ep_version || !AtLeast(*loaded.ep_version, *model_minimum);
+#else
+        // Linux packages carry no version resource, so an unknown hip-ep version cannot be
+        // rejected here; only a known older version is.
+        too_old = loaded.ep_version && !AtLeast(*loaded.ep_version, *model_minimum);
+#endif
+    }
+    if (too_old) {
         throw std::runtime_error("this model requires hip-ep " + VersionText(*model_minimum) +
                                  " or later; flm already loaded hip-ep from '" + Text(loaded.bin) +
                                  "'. Restart flm with a compatible package");
@@ -350,6 +480,7 @@ void OgaApi::Check(OgaResult* result, std::string_view what) const {
 void RegisterAmdGpuProvider(const OgaApi& api) {
     const std::string library = Text(api.package().bin / kAmdGpuProviderLibrary);
     // OGA loads the library through the ANSI code page before it registers it through UTF-8.
+#ifdef _WIN32
     const bool ascii =
         std::all_of(library.begin(), library.end(), [](unsigned char c) { return c < 0x80; });
     if (!ascii && GetACP() != CP_UTF8) {
@@ -357,6 +488,7 @@ void RegisterAmdGpuProvider(const OgaApi& api) {
                                  "' with OGA, which needs an ASCII path for it. Set HIPEP_PKG_ROOT"
                                  " to a hip-ep package under an ASCII path");
     }
+#endif
     // OGA reports a failed registration by throwing rather than by an OgaResult.
     const std::string failed = "failed to register '" + library + "' as " + kAmdGpuProviderName;
     try {

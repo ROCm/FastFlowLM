@@ -54,8 +54,8 @@ name: Dev-kit xclbins
 # requests restore nothing and save nothing.
 #
 # Build and Test (build-and-test.yml) calls this with mode changed when a pull
-# request selects the dev kit's xclbin area, with assigned on every push to
-# main and all on the nightly run.
+# request selects the dev kit's xclbin area, with assigned on a push to main
+# or a dispatch that selects it, and all on the nightly run.
 on:
   workflow_call:
     inputs:

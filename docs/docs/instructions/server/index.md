@@ -40,7 +40,7 @@ flm serve lfm2:1.2b -a whisper-v3:turbo
 
 Each loaded model holds NPU hardware contexts, and the driver allows only 16 per NPU device. An LLM together with **both** Whisper and the embedding model can exceed that limit, in which case the model that loads last fails (`DRM_IOCTL_AMDXDNA_CREATE_HWCTX IOCTL failed`). If that happens, load at most one of Whisper / the embedding model next to the LLM, or use separate server processes as shown below. Leaving out `-e` does not keep the embedding model off the NPU: a `/v1/embeddings` request loads the embedding model it names whether or not `-e` was given.
 
-`-a` / `-e` take a model tag; `-a 1` / `-e 1` still select the default ASR (`whisper-v3:turbo`) / embedding (`embed-gemma:300m`) model. `-e` only preloads the embedding model at startup.
+`-a` / `-e` take a model tag (for example `-a whisper:medium`); `-a 1` / `-e 1` still select the default ASR (`whisper-v3:turbo`) / embedding (`embed-gemma:300m`) model. `-e` only preloads the embedding model at startup.
 
 ### Run model types in separate server processes (different ports)
 
@@ -56,12 +56,18 @@ flm serve lfm2:1.2b --port 52628
 ## Decision Model (System One)
 
 A decision model answers typed questions about a state (choices, yes / no, scores) with a probability for every
-option, over `POST /v1/systemone`; requests may carry images (base64 data URLs). It is served next to a chat model or
-on its own:
+option, over `POST /v1/systemone`; requests may carry images (base64 data URLs). The d1 models add estimate, date,
+text and box answers, and `d1-omni:2b` also reads audio clips and spoken questions; the small `d1-omni:600m` answers
+yes / no, choice and score questions about text, pictures or one audio clip, and the larger `d1:3b` the same
+question types about text and pictures. It is served next to a chat model or on its own:
 
 ```shell
 flm serve --decision d3:lite                 # decision model only
 flm serve qwen3.5:4b --decision d3:lite      # next to a chat model
+flm serve --decision d1:2b                   # d1: text and pictures
+flm serve --decision d1-omni:2b              # d1: text, pictures and audio
+flm serve --decision d1-omni:600m            # d1, small: text, pictures or one audio clip
+flm serve --decision d1:3b                   # d1, largest: text and pictures (yes / no, choice, score)
 ```
 
 `GET /v1/systemone/models` lists the loaded decision model with its input limit and modalities. Requests share the
@@ -69,7 +75,7 @@ NPU with the chat model and run one at a time, so a decision waits for a chat co
 second `flm serve` for the decision model does not avoid this (the two processes contend for the NPU). The decision
 model takes one NPU hardware context, two once a prompt of 1,536 tokens or more arrives, and two more on the first
 request with images; mind this when the chat model and others already use most of the device's 16. Request format, a smoke test and latency:
-[Decision 3.0 (d3)](https://fastflowlm.com/docs/models/d3/).
+[Decision 3.0 (d3)](https://fastflowlm.com/docs/models/d3/) and [Decision d1](https://fastflowlm.com/docs/models/d1/).
 
 ## Automatic Model Routing (Experimental)
 

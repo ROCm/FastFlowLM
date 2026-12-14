@@ -3,7 +3,7 @@
 #include "whisper_decoder.hpp"
 
 WhisperDecoder::WhisperDecoder(Whisper_Config config, npu_xclbin_manager *npu)
-: config(config), npu(npu){
+: dims(config), config(config), npu(npu){
     this->embedding = std::make_unique<Embedding>(config.get("vocab_size"), config.get("hidden_size"));
 
     // register all xclbins
@@ -48,7 +48,7 @@ WhisperDecoder::WhisperDecoder(Whisper_Config config, npu_xclbin_manager *npu)
     this->buf_up = this->proj_up.create_bo_buffer<bf16>(intermediate_size);
     this->buf_x = this->proj_down.create_bo_buffer<bf16>(D);
 
-    for (size_t i = 0; i < num_hidden_layers; i++){
+    for (int i = 0; i < num_hidden_layers; i++){
         this->self_attn_k_cache[i] = this->self_attn_qkT.create_bo_buffer<bf16>(SELF_ATTN_L * DK);
         this->self_attn_v_cache[i] = this->self_attn_sv.create_bo_buffer<bf16>(SELF_ATTN_L * DV);
         this->cross_attn_k_cache[i] = this->cross_attn_qkT.create_bo_buffer<bf16>(CROSS_ATTN_L * DK);
@@ -56,7 +56,7 @@ WhisperDecoder::WhisperDecoder(Whisper_Config config, npu_xclbin_manager *npu)
         this->proj_weights[i] = this->proj_self_attn_qkv.create_bo_buffer<u8>(total_proj_weights_size);
     }
 
-    for (size_t i = 0; i < num_hidden_layers; i++){
+    for (int i = 0; i < num_hidden_layers; i++){
         this->self_attn_norm_weights[i] = buffer<bf16>(D);
         this->self_attn_norm_biases[i] = buffer<bf16>(D);
         this->cross_attn_norm_weights[i] = buffer<bf16>(D);
@@ -128,7 +128,7 @@ void WhisperDecoder::load_weights(Q4NX& q4nx){
 }
 
 void WhisperDecoder::load_cross_attn_kv_cache(buffer<bf16>& kv_cache){
-    tensor_2d<bf16> kv_cache_tensor(kv_cache, 1536 * 1280);
+    tensor_2d<bf16> kv_cache_tensor(kv_cache, CROSS_ATTN_L * DK);
     // 0: k_0
     // 1: v_0
     // 2: k_1
@@ -156,10 +156,11 @@ void WhisperDecoder::load_cross_attn_kv_cache(buffer<bf16>& kv_cache){
 
 buffer<bf16> WhisperDecoder::forward(int ids){
     int L_padded = (context_length + 1 + 63) / 64 * 64;
-    prepare_qkt(self_attn_qkT.seq(), L_padded, DK, SELF_ATTN_L, 16, 64, 20, 0);
-    prepare_sv(self_attn_sv.seq(), DV, SELF_ATTN_L, L_padded, 16, 64, 20, 0);
-    prepare_qkt(cross_attn_qkT.seq(), CROSS_ATTN_L, DK, CROSS_ATTN_L, 16, 64, 20, 0);
-    prepare_sv(cross_attn_sv.seq(), DV, CROSS_ATTN_L, CROSS_ATTN_L, 16, 64, 20, 0);
+    const int heads = num_key_value_heads;
+    prepare_qkt(self_attn_qkT.seq(), L_padded, DK, SELF_ATTN_L, 16, 64, heads, 0);
+    prepare_sv(self_attn_sv.seq(), DV, SELF_ATTN_L, L_padded, 16, 64, heads, 0);
+    prepare_qkt(cross_attn_qkT.seq(), CROSS_ATTN_L, DK, CROSS_ATTN_L, 16, 64, heads, 0);
+    prepare_sv(cross_attn_sv.seq(), DV, CROSS_ATTN_L, CROSS_ATTN_L, 16, 64, heads, 0);
     // embed tokens
     this->embedding->forward(ids, this->residual_buffer);
     bf16_to_f32(residual_f32.data(), residual_buffer.data(), D);
@@ -408,12 +409,12 @@ void WhisperDecoder::prepare_proj(npu_sequence* seq, const uint32_t D_in, const 
 }
 
 ///@brief Do q * k'
-///@note q: (1 * DQ) -> (20, 64)
-///@note k: (L_MAX * DQ) -> (L_MAX, 20, 64)
-///@note y: (20, 1, L_padded), 20 is the number of attention heads or batch
+///@note q: (1 * DQ) -> (heads, 64)
+///@note k: (L_MAX * DQ) -> (L_MAX, heads, 64)
+///@note y: (heads, 1, L_padded), heads is the batch
 ///@note W -> k
 ///@note X -> q
-///@note output s: (20, 1, L_MAX)
+///@note output s: (heads, 1, L_MAX)
 ///@param seq: npu_sequence pointer
 ///@param L_padded: L_padded, real useful L in k cache (was named as M)
 ///@param DK: DK (was named as K)
@@ -547,9 +548,9 @@ void WhisperDecoder::prepare_qkt(
 }
 
 ///@brief Do s * v
-///@note s: (20, L_MAX)
-///@note v: (L_MAX * DV) -> (L_MAX, 20, 64)
-///@note y: (20, 1, 64), 20 is the number of attention heads or batch
+///@note s: (heads, L_MAX)
+///@note v: (L_MAX * DV) -> (L_MAX, heads, 64)
+///@note y: (heads, 1, 64), heads is the batch
 ///@note W -> v
 ///@note X -> s
 ///@param seq: npu_sequence pointer

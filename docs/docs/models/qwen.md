@@ -111,7 +111,7 @@ flm run qwen3:8b
 - **Backend:** `core` — one engine for all four sizes. The GGUF's own metadata selects the size and is cross-checked against it.
 - **Source format:** GGUF, read directly by corelib. With a Hugging Face token that can read AMD's private repositories (`HF_TOKEN`, or `hf auth login`), `flm pull` fetches AMD's 4-bit file, which packs exactly as it is; without one, a tag below on an AMD file cannot be pulled, as corelib's own runner has no public fallback either. Only Qwen3-0.6B and Llama, which AMD ships no 4-bit file of, pull a public `Q8_0`, requantized to 4-bit groups on every load, which is lossy; corelib refuses `Q8_0` for Qwen3.5, Qwen3.6, Gemma 4 and Phi-4-mini.
 - **Context:** each tag's limit is the most corelib runs that model at; the default is lower where corelib or our own runs found answers going wrong past it. Over-capacity requests are rejected with HTTP 400 before any work reaches the device.
-- **Availability:** developer build against corelib 0.232.0 — see [Phi-4 on the core backend](phi.md).
+- **Availability:** developer build against corelib 0.237.0 — see [Phi-4 on the core backend](phi.md).
 
 The same corelib path runs every `-core` tag:
 
@@ -845,7 +845,7 @@ The `-r` option determines the image's height:
 
 - **Type:** Image-Text-to-Text, with speculative decoding
 - **What it is:** the same model as [`qwen4:35b-a3b`](#-model-card-qwen4-35b-a3b), decoded with a DFlash 2 draft. The draft reads features of the main model's layers, writes a block of 7 tokens in one pass and picks one coherent path through its top candidates; the NPU checks all 7 (and the last token) in one 8-row pass
-- **Speed:** 2.1x the decode speed of `qwen4:35b-a3b` on average over five thinking-mode prompts (31.4 against 14.9 tokens per second), from 1.2x to 2.7x per prompt (math and step-by-step answers gain most, open chat least; [benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/))
+- **Speed:** 2.7x the decode speed of `qwen4:35b-a3b` on average over five thinking-mode prompts (40.0 against 14.8 tokens per second), from 1.6x to 3.7x per prompt (math and step-by-step answers gain most, open chat least; [benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/))
 - **Think / Tool Calling / Vision / Prefix cache:** as `qwen4:35b-a3b`
 - **Packages:** two downloads. The main weights are the `qwen4:35b-a3b` package (`Qwen4-35B-A3B-NPU2`); the draft is [`Qwen4-35B-A3B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2) (405 MiB). `flm pull qwen4-dflash2:35b-a3b` downloads whichever is missing
 - **Draft:** about 0.5B parameters, Q4_K, run on the CPU; it adds about 0.5 GB of memory
@@ -932,4 +932,5 @@ Ryzen AI MAX+ PRO 395, Linux, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it i
 - The routed experts run on the CPU (all cores) from memory-mapped files; everything else runs on the NPU. Heavy work in other programs slows decoding down.
 - After a 2K-token prompt the process holds about 8.3 GB that the OS cannot drop, plus the experts it has touched as file cache. It keeps its speed with 16 GB available to it and still runs, more slowly, with 10–12 GB (the OS re-reads expert pages from disk).
 - The first answer after a cold start decodes more slowly (about 11 tokens/s) while the experts are read from disk.
+- On a 24 GB RAM laptop (Ryzen AI 7 350, Krackan Point, Linux), launch with `-c 8192`: the process pins 3.8 GiB for the NPU plus ~1.1 GiB of host memory and peaks at ~16.8 GiB RSS during 8k prefill (mostly reclaimable file cache, leaving >13 GiB available). Decode reaches 13.5–14.2 tokens/s at 1k–8k (~8% below Strix Halo on v1.0.16), but prefill is ~2.4x slower (~148–160 vs ~352–373 tokens/s; an 8k prompt takes ~53 s) because the CPU experts saturate dual-channel memory bandwidth. Competing load on all 8 CPU cores cuts decode to ~6–8 tokens/s. See [Qwen4 benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/).
 - Sampling defaults, image input and the multi-token prediction head (not included) are as on `qwen4:35b-a3b`.

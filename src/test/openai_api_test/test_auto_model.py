@@ -33,6 +33,9 @@ from fixtures import WEATHER_TOOLS, user
 from flm_api import Api, Skip, case, expect
 from test_http_safety import LOCAL_ORIGIN, call, cors_mode
 
+# Why the cases that send raw HTTP are not OS-sensitive (flm_api.case).
+OS_REVIEWED = "http.client only reads status and headers; auto routing is OS-neutral host code"
+
 CHAT = "/v1/chat/completions"
 ROUTE = "/v1/route"
 PIXEL = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGA"
@@ -102,7 +105,7 @@ def read_sse_stream(api: Api, payload: dict[str, Any], headers: dict[str, str] |
         return resp.status, resp.headers, chunks, done
 
 
-@case
+@case(tier="core", scope="once", os_reviewed=OS_REVIEWED)
 def off_by_default_contract(api: Api) -> None:
     """When --auto-model is off: auto is 404, /v1/route is 404, /v1/models has no auto."""
     if auto_mode() != "off":
@@ -126,7 +129,7 @@ def off_by_default_contract(api: Api) -> None:
     expect(not hdr.get_all("x-flm-route"), "disabled chat auto emitted x-flm-route")
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def q3_wrong_kind_chat_refusals(api: Api) -> None:
     """Known non-chat models (!caps.completion) are refused with 400 param:model in both stream modes, on or off."""
     ps_before = ps_models(api)
@@ -144,8 +147,14 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
     known_non_chat = [
         ("d3:mini", "/v1/systemone"),
         ("d3", "/v1/systemone"),
+        ("d1-omni:2b", "/v1/systemone"),
+        ("d1:2b", "/v1/systemone"),
+        ("d1:3b", "/v1/systemone"),
+        ("d1-omni:600m", "/v1/systemone"),
         ("whisper-v3:turbo", "/v1/audio/transcriptions"),
         ("whisper-v3", "/v1/audio/transcriptions"),
+        ("whisper:medium", "/v1/audio/transcriptions"),
+        ("whisper", "/v1/audio/transcriptions"),
         ("embed-gemma:300m", "embedding model"),
     ]
     cases = [(tag, hint if is_aie2p else None) for tag, hint in known_non_chat]
@@ -168,7 +177,7 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
            f"wrong-kind refusal mutated server state: before={ps_before}/{health_before} after={ps_models(api)}/{health_model(api)}")
 
 
-@case
+@case(tier="full")
 def q2_enabled_discovery_and_isolation(api: Api) -> None:
     """When --auto-model is on: virtual 'auto' row appended last, detail matches, excluded from installed/Ollama."""
     if auto_mode() != "on":
@@ -205,7 +214,7 @@ def q2_enabled_discovery_and_isolation(api: Api) -> None:
                f"non-empty pool auto row missing completion/context: {row}")
 
 
-@case
+@case(tier="full", os_reviewed=OS_REVIEWED)
 def validation_ordering_and_named_preview(api: Api) -> None:
     """Validation runs before routing/d3 on both /v1/route and auto Chat; named preview validates only that tag."""
     if auto_mode() != "on":
@@ -264,7 +273,7 @@ def validation_ordering_and_named_preview(api: Api) -> None:
     expect(ps_models(api) == ps_before, "validation/preview changed /api/ps")
 
 
-@case
+@case(tier="full", os_reviewed=OS_REVIEWED)
 def preview_isolation_and_privacy(api: Api) -> None:
     """POST /v1/route is side-effect-free, handles stream:true as JSON, leaks no prompt text, respects d3/rules-only."""
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
@@ -303,7 +312,7 @@ def preview_isolation_and_privacy(api: Api) -> None:
            f"preview mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
 
 
-@case
+@case(tier="full", os_reviewed=OS_REVIEWED)
 def default_and_null_preview_match_chat_default(api: Api) -> None:
     """F2: omitted, null, and model-faker /v1/route preview the current default without d3/auto, matching Chat."""
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
@@ -385,7 +394,7 @@ def default_and_null_preview_match_chat_default(api: Api) -> None:
            f"default/null preview mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
 
 
-@case
+@case(tier="core", os_reviewed=OS_REVIEWED)
 def routed_chat_json_sse_headers_and_named_isolation(api: Api) -> None:
     """Real auto Chat returns canonical executing tag in JSON and every SSE frame (incl usage), plus x-flm-route & CORS."""
     if auto_mode() != "on" or os.getenv("FLM_TEST_NO_ENGINE") == "1" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
@@ -444,7 +453,7 @@ def routed_chat_json_sse_headers_and_named_isolation(api: Api) -> None:
             expect("x-flm-route" not in exposed(hdr_n), "named/default exposed x-flm-route")
 
 
-@case
+@case(tier="full", os_reviewed=OS_REVIEWED)
 def dual_device_busy_bypass(api: Api) -> None:
     """While NPU is busy streaming, auto bypasses to warm idle GPU without waiting/reloading; and reversed."""
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DUAL") != "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":
@@ -516,7 +525,7 @@ def dual_device_busy_bypass(api: Api) -> None:
     expect(auto_done < long_end[0], f"busy GPU + tools did not finish on {npu_tag} before {gpu_tag} ended")
 
 
-@case
+@case(tier="full", os_reviewed="the test reads its WAV fixture itself; routing is OS-neutral host code")
 def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
     """Warm r2t2 via /v1/audio/transcriptions preserves named/default audio-via-Chat while literal auto excludes r2t2."""
     wav_path = os.getenv("FLM_TEST_R2T2_AUDIO")
@@ -570,7 +579,7 @@ def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
     expect(st2 == 200, f"r2t2 transcription follow-up failed: {st2} {raw2[:300]!r}")
 
 
-@case
+@case(tier="full")
 def disjoint_capabilities_return_404(api: Api) -> None:
     """Q2: combined capabilities across models do not satisfy a request needing both on one candidate."""
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DISJOINT") != "1":
@@ -589,7 +598,7 @@ def disjoint_capabilities_return_404(api: Api) -> None:
         expect(status == 404 and body["error"]["param"] == "model", f"disjoint {path}: {status} {body}")
 
 
-@case
+@case(tier="full", os_reviewed=OS_REVIEWED)
 def pinned_named_promotion_vs_routed_deferred(api: Api) -> None:
     """F11: eligible named pinned Chat restores parent promotion before post-load validation, while auto Chat stays deferred."""
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DUAL") != "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":

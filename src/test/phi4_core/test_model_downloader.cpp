@@ -1053,6 +1053,28 @@ void TestShippedCatalogDeclaresTheDflashDependant() {
     TEST_REQUIRE(ink_base.at("name") == "Inkling-2-Mini-NPU2");
     TEST_REQUIRE(!ink_base.contains("base_model") && !ink_base.contains("draft_model_path"));
     TEST_REQUIRE(!dev04.is_model_supported(ink));
+
+    // Gemma4-E4B with the Gemma4 MTP NPU assistant: base weights from gemma4-it:e4b, draft package holds
+    // config.json + mtp_weight.q4nx, and its flash variant shares both packages.
+    const char* mtp = "gemma4-mtp:e4b";
+    TEST_REQUIRE(models.is_model_supported(mtp));
+    TEST_REQUIRE(models.get_base_model(mtp) == std::string("gemma4-it:e4b"));
+    const auto mtp_info = models.get_model_info(mtp).second;
+    TEST_REQUIRE(mtp_info.at("name") == "Gemma4-E4B-MTP-NPU2");
+    TEST_REQUIRE(mtp_info.at("details").at("family") == "gemma4e-dflash");
+    TEST_REQUIRE(mtp_info.at("xclbin_folder") == "Gemma4-E4B-MTP-NPU2");
+    TEST_REQUIRE(mtp_info.at("files").get<std::vector<std::string>>() ==
+                 (std::vector<std::string>{"config.json", "mtp_weight.q4nx"}));
+    const char* mtp_flash = "gemma4e-mtp-flash:e4b";
+    TEST_REQUIRE(models.is_model_supported(mtp_flash));
+    TEST_REQUIRE(models.get_base_model(mtp_flash) == std::string("gemma4-it:e4b"));
+    const auto mtp_flash_info = models.get_model_info(mtp_flash).second;
+    TEST_REQUIRE(mtp_flash_info.at("name") == "Gemma4-E4B-MTP-NPU2");
+    TEST_REQUIRE(mtp_flash_info.at("details").at("family") == "gemma4e-dflash-flash");
+    TEST_REQUIRE(mtp_flash_info.at("default_context_length") == 1024);
+    TEST_REQUIRE(mtp_flash_info.at("max_prefill_len") == 1024);
+    TEST_REQUIRE(!dev04.is_model_supported(mtp));
+    TEST_REQUIRE(!dev04.is_model_supported(mtp_flash));
 }
 
 download_utils::DownloadRequest Request(const fs::path& source, const fs::path& destination,

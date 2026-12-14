@@ -261,6 +261,24 @@
         "xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B"
       ]
     },
+    "Gemma4/mtp_assistant": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_mtp_assistant"
+      ]
+    },
+    "Gemma4/mtp_assistant_attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_mtp_assistant_attention"
+      ]
+    },
+    "Gemma4/mtp_assistant_ops": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_mtp_assistant_ops"
+      ]
+    },
     "Gemma4/verify_decoding": {
       "model_types": [
         "GEMMA4_E4B"
@@ -435,6 +453,30 @@
       "model_types": [],
       "artifacts": [
         "xclbins-LiquidAI_conv1d"
+      ]
+    },
+    "LiquidAI/d1_set_attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_d1_set_attention"
+      ]
+    },
+    "LiquidAI/d1_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_d1_switches"
+      ]
+    },
+    "LiquidAI/d1o_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_d1o_switches"
+      ]
+    },
+    "LiquidAI/d1q_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_d1q_switches"
       ]
     },
     "LiquidAI/lfm3_lm_head_8": {
@@ -805,6 +847,12 @@
         "xclbins-Qwen3_5_prefill_switches_acc16"
       ]
     },
+    "Qwen3_5/prefill_switches_acc16s": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_prefill_switches_acc16s"
+      ]
+    },
     "Qwen3_5/vision_switches_acc16": {
       "model_types": [],
       "artifacts": [
@@ -1117,6 +1165,12 @@
         "xclbins-Whisper_whisper_lm_head_npu_bin"
       ]
     },
+    "Whisper/whisper_medium_lm_head_npu_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Whisper_whisper_medium_lm_head_npu_bin"
+      ]
+    },
     "bfp16_gemm": {
       "model_types": [],
       "artifacts": [
@@ -1223,11 +1277,15 @@
     },
     "dequant_mm_bfp16_acc16_512x1024": {
       "model_types": [
+        "SHARE",
         "TEXT",
+        "TEXT_W16",
         "VISION"
       ],
       "artifacts": [
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"
       ]
     },

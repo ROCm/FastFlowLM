@@ -11,6 +11,7 @@ Here rather than beside the scripts so the changes job's
 """
 from __future__ import annotations
 
+import fnmatch
 import io
 import json
 import os
@@ -33,6 +34,7 @@ import report  # noqa: E402
 import resolve  # noqa: E402
 import score_anls  # noqa: E402
 import select_models  # noqa: E402
+import devkit_bench_select  # noqa: E402  (.github/script/ci, on the path through select_models)
 
 REPO = Path(__file__).resolve().parents[3]
 SHA_A = "a" * 40
@@ -435,6 +437,37 @@ class SelectModels(unittest.TestCase):
         self.assertEqual(res["models"], [{"model": "gemma3:4b", "vlm": True}])
         self.assertEqual(res["skipped"], ["smolvla:500m"])
 
+    def test_pr_models_from_changes(self):
+        # changes.py's selection, in its order (new tags first), capped; the
+        # families and kernels are then not looked at.
+        res = self.select(mode="pr", pr_models=["qwen3:8b", "qwen3:0.6b", "embed-gemma:300m", "llama3.2:1b",
+                                                "gemma3:4b", "qwen3-it:4b"],
+                          families=["qwen3", "qwen3-it", "llama3", "gemma3"], xclbin_models=["gemma3:4b"])
+        self.assertEqual(self.names(res), ["qwen3:8b", "qwen3:0.6b", "llama3.2:1b", "gemma3:4b"])
+        self.assertEqual(res["dropped"], ["qwen3-it:4b"])
+        self.assertEqual(res["skipped"], ["embed-gemma:300m"])
+        self.assertTrue(res["models"][3]["vlm"])
+        # Shared code alone: changes.py picked nothing, so nothing (not the
+        # smallest model of every engine).
+        res = self.select(mode="pr", pr_models=[], families=["qwen3", "qwen3-it", "llama3", "gemma3"])
+        self.assertEqual((res["models"], res["dropped"]), ([], []))
+
+    def test_nightly_after_a_shared_change(self):
+        engines = select_models.changes.DevkitEngines.parse(json.dumps(ENGINES))
+        catalog = select_models.changes.load_catalog(json.dumps(CATALOG))
+        firsts = select_models.engine_firsts(engines, catalog, ASSIGNMENT["models"])
+        # One benchable model per engine, smallest first; embedding is not benched.
+        self.assertEqual(firsts, ["qwen3:0.6b", "llama3.2:1b", "gemma3:4b"])
+        res = self.select(mode="nightly", cap=2, rotation=1, priority=firsts)
+        # The engines' firsts take the night, in turns when they are more
+        # than the cap; the rotation fills nothing here.
+        self.assertEqual(self.names(res), ["gemma3:4b", "qwen3:0.6b"])
+        res = self.select(mode="nightly", cap=4, rotation=0, priority=firsts)
+        self.assertEqual(self.names(res)[:3], firsts)
+        self.assertEqual(len(res["models"]), 4)
+        # Without a priority the rotation is as before.
+        self.assertEqual(self.names(self.select(mode="nightly", cap=2, rotation=1)), ["gemma3:4b", "qwen3-it:4b"])
+
     def test_nightly_and_dispatch(self):
         res = self.select(mode="nightly")
         self.assertEqual(self.names(res), ["qwen3:0.6b", "llama3.2:1b", "gemma3:4b", "qwen3-it:4b", "qwen3:8b"])
@@ -485,6 +518,244 @@ class SelectModels(unittest.TestCase):
         # in: no 8.7 GB dflash draft ahead of the sub-1 GB models.
         footprints = [float(catalog[m["model"]].get("footprint") or 0) for m in res["models"]]
         self.assertLess(max(footprints), 2.0, res["models"])
+
+
+SEL_CATALOG = {"models": {
+    "lfm3": {"1.7b": {"footprint": 1.7, "details": {"family": "lfm3"}}},
+    "lfm3-dspark": {"1.7b": {"footprint": 2.0, "details": {"family": "lfm3-dspark"}}},
+    "d1": {"2b": {"footprint": 2.0, "details": {"family": "d1"}}},
+    "qwen3": {"0.6b": {"footprint": 0.6, "details": {"family": "qwen3"}},
+              "8b": {"footprint": 8.0, "details": {"family": "qwen3"}}},
+    "qwen3-it": {"4b": {"footprint": 4.0, "details": {"family": "qwen3-it"}}},
+    "d3": {"nano": {"footprint": 1.0, "details": {"family": "d3"}}},
+    "llama3.2": {"1b": {"footprint": 1.0, "details": {"family": "llama3"}}},
+}}
+SEL_ENGINES = {"shared": ["gemm"], "engines": {
+    "lfm3_npu": {"families": ["lfm3", "lfm3-dspark", "d1"], "models": ["lfm3:1.7b", "lfm3-dspark:1.7b", "d1:2b"]},
+    "qwen3_npu": {"families": ["qwen3", "qwen3-it"], "models": ["qwen3:0.6b", "qwen3:8b", "qwen3-it:4b"]},
+    "d3_npu": {"families": ["d3"], "models": ["d3:nano"], "uses": ["qwen3_npu"]},
+    "llama_npu": {"families": ["llama3"], "models": ["llama3.2:1b"]},
+}}
+SEL_UNITS = {"units": {
+    "LiquidAI/lfm3_layer": {"model_types": [], "artifacts": ["xclbins-LiquidAI_lfm3_layer"]},
+    "LiquidAI/d1_switches": {"model_types": [], "artifacts": ["xclbins-LiquidAI_d1_switches"]},
+    "Qwen3/layer": {"model_types": ["A", "B"]},
+    "MM/host7": {"model_types": [], "artifacts": ["xclbins-MM_host7"]},
+}}
+SEL_ASSIGNMENT = {"models": {
+    "lfm3:1.7b": {"kernels": {"layer.xclbin": "xclbins-LiquidAI_lfm3_layer", "mm.xclbin": "xclbins-MM_host7"}},
+    "lfm3-dspark:1.7b": {"kernels": {"layer.xclbin": "xclbins-LiquidAI_lfm3_layer"}},
+    "d1:2b": {"kernels": {"sw.xclbin": "xclbins-LiquidAI_d1_switches"}},
+    "qwen3:0.6b": {"kernels": {"layer.xclbin": "xclbins-Qwen3_layer_A", "mm.xclbin": "xclbins-MM_host7"}},
+    "qwen3:8b": {"kernels": {"layer.xclbin": "xclbins-Qwen3_layer_A"}},
+    "d3:nano": {"kernels": {"layer.xclbin": "xclbins-Qwen3_layer_B"}},
+    "llama3.2:1b": {"kernels": {"mm.xclbin": "xclbins-MM_host7"}},
+}}
+LFM3_MAKEFILE = """SPEC_SOURCES := verify/lfm3_verify.cpp speculate/dspark_draft.cpp
+SOURCES = $(wildcard *.cpp)
+
+all: directories $(TARGET)
+\tcp $(TARGET) $(FINAL_LIB_DIR)
+
+$(TARGET): $(SOURCES) $(SPEC_OBJECTS) | directories
+\t$(CXX) $(LIB_FLAGS) -o $@ $^ $(LDFLAGS)
+
+# Host harness (tools/lfm3_engine_run.cpp)
+harness: all
+\t$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/lfm3_engine_run tools/lfm3_engine_run.cpp \\
+\t\t-L$(LIB_DIR) -llfm3_npu $(LDFLAGS)
+\t$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/d1_engine_run tools/d1_engine_run.cpp \\
+\t\t-L$(LIB_DIR) -llfm3_npu $(LDFLAGS)
+
+.PHONY: all clean harness
+"""
+
+
+class SelGit:
+    """Stands in for changes.Git: base and head file contents and one
+    file's -U0 diff."""
+
+    def __init__(self, base=None, head=None, diffs=None):
+        self.sides = {"base": base or {}, "head": head or {}}
+        self.diffs = diffs or {}
+
+    def show(self, side, path):
+        return self.sides[side].get(path)
+
+    def diff_u0(self, path):
+        return self.diffs.get(path)
+
+
+class BenchSelect(unittest.TestCase):
+    """devkit_bench_select.py: a model's own code benches that model; shared
+    code alone benches nothing."""
+
+    DLL = "flm-dev-kit/FLM_DLL/"
+    XCL = "flm-dev-kit/FLM_Xclbin/"
+
+    def maps(self, **over) -> dict:
+        maps = {"src/model_list.json": SEL_CATALOG, f"{self.DLL}engines.json": SEL_ENGINES,
+                f"{self.XCL}build_units.json": SEL_UNITS, f"{self.XCL}kernel_assignment.json": SEL_ASSIGNMENT}
+        maps.update(over)
+        return {k: v if isinstance(v, str) else json.dumps(v) for k, v in maps.items()}
+
+    def select(self, *files, base=None, head=None, diffs=None):
+        git = SelGit(base=self.maps(**(base or {})), head=self.maps(**(head or {})), diffs=diffs)
+        return devkit_bench_select.select(list(files), devkit_bench_select.Sources(git))
+
+    def test_shared_code_alone_benches_nothing(self):
+        s = self.select(f"{self.DLL}detail/gemm/gemm.cpp", f"{self.DLL}include/npu_utils/npu_cmd.hpp",
+                        f"{self.DLL}build.sh", f"{self.XCL}MM/host7/kernel.cc")
+        self.assertTrue(s.known)
+        self.assertEqual((s.bench, s.metric_ts), ([], set()))
+        self.assertTrue(s.shared_only())
+        self.assertIn("MM/host7", s.shared)
+
+    def test_own_engine_code_benches_one_model_per_family(self):
+        s = self.select(f"{self.DLL}detail/qwen3_npu/qwen3_npu.cpp")
+        self.assertEqual(s.bench, ["qwen3:0.6b", "qwen3-it:4b"])
+        # Beside shared code too; engines using qwen3_npu (d3_npu) are not benched.
+        s = self.select(f"{self.DLL}detail/qwen3_npu/qwen3_npu.cpp", f"{self.DLL}detail/gemm/gemm.cpp")
+        self.assertEqual(s.bench, ["qwen3:0.6b", "qwen3-it:4b"])
+        self.assertFalse(s.shared_only())
+        self.assertEqual(s.metric_ts, set())
+
+    def test_family_files_and_speculative_dirs(self):
+        s = self.select(f"{self.DLL}detail/lfm3_npu/speculate/dspark_draft.cpp")
+        self.assertEqual(s.bench, ["lfm3-dspark:1.7b"])
+        s = self.select(f"{self.DLL}detail/lfm3_npu/d1_npu.cpp")
+        self.assertEqual((s.bench, s.metric_ts), ([], {"d1"}))
+        self.assertFalse(s.shared_only())
+        s = self.select(f"{self.DLL}detail/lfm3_npu/lfm3_npu.cpp")
+        self.assertEqual((s.bench, s.metric_ts), (["lfm3:1.7b", "lfm3-dspark:1.7b"], {"d1"}))
+
+    def test_headers(self):
+        s = self.select(f"{self.DLL}include/models/d1/d1_npu.hpp")
+        self.assertEqual((s.bench, s.metric_ts), ([], {"d1"}))
+        s = self.select(f"{self.DLL}include/models/qwen3/qwen3_npu.hpp")
+        self.assertEqual(s.bench, ["qwen3:0.6b", "qwen3-it:4b"])
+        # A header directory no engine owns: an error, not "every engine".
+        with self.assertRaisesRegex(select_models.changes.ConfigError, "include/models/nova.*HEADERS"):
+            self.select(f"{self.DLL}include/models/nova/nova.hpp")
+
+    def test_engines_json_names_added_tags_only(self):
+        path = f"{self.DLL}engines.json"
+        base = json.loads(json.dumps(SEL_ENGINES))
+        base["engines"]["qwen3_npu"]["models"].remove("qwen3:8b")
+        s = self.select(path, base={path: base})
+        self.assertEqual(s.bench, ["qwen3:8b"])
+        base = json.loads(json.dumps(SEL_ENGINES))
+        base["engines"]["d3_npu"]["uses"] = []
+        self.assertEqual(self.select(path, base={path: base}).bench, [])
+        git = SelGit(base={}, head=self.maps())
+        self.assertFalse(devkit_bench_select.select([path], devkit_bench_select.Sources(git)).known)
+
+    def test_kernels_by_lineage(self):
+        # Only lfm3_npu's models use it: the smallest of each family.
+        s = self.select(f"{self.XCL}LiquidAI/lfm3_layer/kernel.cc")
+        self.assertEqual(s.bench, ["lfm3:1.7b", "lfm3-dspark:1.7b"])
+        # d1 only: no bench, its suite's metrics.
+        s = self.select(f"{self.XCL}LiquidAI/d1_switches/sw.cc")
+        self.assertEqual((s.bench, s.metric_ts), ([], {"d1"}))
+        # qwen3_npu and d3_npu (which uses it) are one lineage.
+        s = self.select(f"{self.XCL}Qwen3/layer/kernel.cc")
+        self.assertEqual((s.bench, s.metric_ts), (["qwen3:0.6b"], {"d3"}))
+        # A directory above the units: every unit below; across lineages, shared.
+        s = self.select(f"{self.XCL}LiquidAI/common.mk")
+        self.assertEqual(s.bench, ["lfm3:1.7b", "lfm3-dspark:1.7b"])
+        self.assertEqual(s.metric_ts, {"d1"})
+        # Documentation, host-only code and the RTP lock count as nothing.
+        s = self.select(f"{self.XCL}host_common/x.cpp", f"{self.XCL}rtp_addresses.lock.txt")
+        self.assertEqual((s.bench, s.shared), ([], []))
+
+    def test_assignment_and_build_units(self):
+        ka, bu = f"{self.XCL}kernel_assignment.json", f"{self.XCL}build_units.json"
+        base = json.loads(json.dumps(SEL_ASSIGNMENT))
+        base["models"]["qwen3:8b"]["kernels"]["layer.xclbin"] = "xclbins-Qwen3_layer_B"
+        self.assertEqual(self.select(ka, base={ka: base}).bench, ["qwen3:8b"])
+        base = json.loads(json.dumps(SEL_UNITS))
+        base["units"]["MM/host7"]["model_types"] = ["X"]
+        base["units"]["LiquidAI/lfm3_layer"]["model_types"] = ["X"]
+        s = self.select(bu, base={bu: base})
+        self.assertEqual(s.bench, ["lfm3:1.7b", "lfm3-dspark:1.7b"])
+        self.assertEqual(s.shared, ["MM/host7"])
+
+    def test_new_catalog_tags_first(self):
+        head = json.loads(json.dumps(SEL_CATALOG))
+        head["models"]["qwen3"]["4b"] = {"footprint": 4.0, "details": {"family": "qwen3"}}
+        head["models"]["d1"]["9b"] = {"footprint": 9.0, "details": {"family": "d1"}}
+        s = self.select("src/model_list.json", f"{self.DLL}detail/llama_npu/llama.cpp",
+                        head={"src/model_list.json": head})
+        self.assertEqual(s.new, ["qwen3:4b", "d1:9b"])
+        self.assertEqual(s.bench, ["qwen3:4b", "llama3.2:1b"])
+        self.assertEqual(s.metric_ts, {"d1"})
+
+    def test_named_tag_replaces_its_family_representative(self):
+        # The engine changed and a kernel names qwen3's 8b: 8b, not 0.6b.
+        ka = f"{self.XCL}kernel_assignment.json"
+        base = json.loads(json.dumps(SEL_ASSIGNMENT))
+        base["models"]["qwen3:8b"]["kernels"] = {}
+        s = self.select(f"{self.DLL}detail/qwen3_npu/qwen3_npu.cpp", ka, base={ka: base})
+        self.assertEqual(s.bench, ["qwen3-it:4b", "qwen3:8b"])
+
+    def make_diff(self, path, hunks):
+        return "".join(f"@@ -{o},{len(minus)} +{n},{len(plus)} @@\n" + "".join(f"-{l}\n" for l in minus)
+                       + "".join(f"+{l}\n" for l in plus) for o, n, minus, plus in hunks)
+
+    def test_build_file_lines(self):
+        path = f"{self.DLL}detail/lfm3_npu/Makefile"
+        head = {path: LFM3_MAKEFILE}
+        lines = LFM3_MAKEFILE.splitlines()
+        base_text = "\n".join(lines[:12] + lines[14:]) + "\n"
+        # A build line added to the harness rule (tools/): nothing to bench.
+        diff = self.make_diff(path, [(12, 13, [], lines[12:14])])
+        s = self.select(path, base={path: base_text}, head=head, diffs={path: diff})
+        self.assertEqual((s.bench, s.metric_ts, s.engines), ([], set(), {"lfm3_npu": set()}))
+        # .PHONY and comments: nothing.
+        diff = self.make_diff(path, [(16, 16, [".PHONY: all clean"], [lines[16]]), (9, 9, ["# Harness"], [lines[8]])])
+        s = self.select(path, head=head, diffs={path: diff})
+        self.assertEqual(s.bench, [])
+        # The speculative sources: the speculative family only.
+        diff = self.make_diff(path, [(1, 1, ["SPEC_SOURCES := verify/lfm3_verify.cpp"], [lines[0]])])
+        self.assertEqual(self.select(path, head=head, diffs={path: diff}).bench, ["lfm3-dspark:1.7b"])
+        # A d1_ source: d1 only.
+        diff = self.make_diff(path, [(1, 1, [], ["D1_SOURCES := d1_npu.cpp d1_audio.cpp"])])
+        s = self.select(path, head=head, diffs={path: diff})
+        self.assertEqual((s.bench, s.metric_ts), ([], {"d1"}))
+        # Anything else (the library's sources, flags): every family.
+        diff = self.make_diff(path, [(2, 2, ["SOURCES = a.cpp"], [lines[1]])])
+        s = self.select(path, head=head, diffs={path: diff})
+        self.assertEqual((s.bench, s.metric_ts), (["lfm3:1.7b", "lfm3-dspark:1.7b"], {"d1"}))
+        # No diff: every family.
+        s = self.select(path, head=head)
+        self.assertEqual(s.bench, ["lfm3:1.7b", "lfm3-dspark:1.7b"])
+
+    def test_without_git_reads_the_checkout(self):
+        s = devkit_bench_select.select(["flm-dev-kit/FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_decode.cpp"],
+                                       devkit_bench_select.Sources(None, REPO))
+        self.assertTrue(s.known)
+        self.assertEqual(set(s.bench), {"qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"})
+
+    def test_the_repositorys_headers_and_family_files_have_owners(self):
+        engines = select_models.changes.DevkitEngines.parse(
+            (REPO / "flm-dev-kit/FLM_DLL/engines.json").read_text(encoding="utf-8"))
+        models = REPO / "flm-dev-kit/FLM_DLL/include/models"
+        for d in sorted(p.name for p in models.iterdir() if p.is_dir()):
+            with self.subTest(header=d):
+                owner = devkit_bench_select.HEADERS.get(d, (engines.header_owner(d), ()))[0]
+                self.assertIn(owner, engines.engines, f"include/models/{d}: add it to HEADERS")
+        for engine, rules in devkit_bench_select.FAMILY_FILES.items():
+            for pattern, fams in rules:
+                with self.subTest(engine=engine, pattern=pattern):
+                    self.assertTrue(set(fams) <= engines.families(engine))
+                    files = [p.name for p in (REPO / "flm-dev-kit/FLM_DLL/detail" / engine).iterdir()]
+                    self.assertTrue(any(fnmatch.fnmatchcase(f, pattern) for f in files))
+
+    def test_cli(self):
+        out = subprocess.run([sys.executable, str(Path(devkit_bench_select.__file__)), "--files",
+                              "flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp"], capture_output=True, text=True, check=True)
+        res = json.loads(out.stdout)
+        self.assertEqual((res["bench"], res["shared_only"]), ([], True))
 
 
 def bench_comment_sanitize():
@@ -603,6 +874,15 @@ class Resolve(unittest.TestCase):
         self.assertEqual(p["builds"]["win-xrt"]["package"], f"fastflowlm-windows-{SHA_B}")
         self.assertFalse(p["builds"]["win-hrx"]["ok"])
         self.assertIsNone(p["bench_models"])
+        self.assertIsNone(p["pr_models"])
+        p = resolve.parse_plan(resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, builds=builds,
+                                                  engines="success", pr_models='["qwen3:0.6b"]'))
+        self.assertEqual(p["pr_models"], ["qwen3:0.6b"])
+        self.assertEqual(resolve.parse_plan(resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, builds=builds,
+                                                               engines="success", pr_models="[]"))["pr_models"], [])
+        with self.assertRaises(resolve.PlanError):
+            resolve.parse_plan(resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, builds=builds,
+                                                  engines="success", pr_models='["$(x)"]'))
         # Engines not asked for: packages bench without libraries; failed: nothing benches.
         p = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, builds=builds, engines="skipped")
         self.assertEqual((p["builds"]["lin-xrt"]["ok"], p["builds"]["lin-xrt"]["libs"]), (True, ""))
@@ -653,6 +933,16 @@ class Resolve(unittest.TestCase):
         p = resolve.parse_plan(resolve.plan_from_artifacts(index, SHA_A, "success", built))
         self.assertEqual(p["builds"]["win-xrt"], {"ok": True, "package": f"fastflowlm-windows-{SHA_B}", "libs": ""})
         self.assertEqual(p["builds"]["lin-xrt"]["libs"], "")
+        # A pull request run that staged its engines into the packages
+        # (devkit-stage-<key>, even expired): they bench as built, since
+        # its devkit-libs-* hold only the engines it staged and their users.
+        staged = resolve.artifact_index([
+            {"id": 1, "name": "portable"}, {"id": 2, "name": "devkit-libs-lin-xrt"},
+            {"id": 3, "name": "devkit-stage-lin-xrt", "expired": True}, {"id": 4, "name": "HRX-portable"},
+            {"id": 5, "name": "devkit-libs-lin-hrx"}])
+        p = resolve.parse_plan(resolve.plan_from_artifacts(staged, SHA_A, "success"))
+        self.assertEqual(p["builds"]["lin-xrt"], {"ok": True, "package": "portable", "libs": ""})
+        self.assertEqual(p["builds"]["lin-hrx"]["libs"], "devkit-libs-lin-hrx")
         # Engines failed: nothing benches, as write_plan.
         p = resolve.parse_plan(resolve.plan_from_artifacts(index, SHA_A, "failure"))
         self.assertFalse(any(b["ok"] for b in p["builds"].values()))
@@ -763,10 +1053,21 @@ class Resolve(unittest.TestCase):
         rc, out, plan = self.find_build(run_obj={**main_run, "conclusion": "cancelled"}, artifacts=arts,
                                         jobs=built, ref="refs/heads/main")
         self.assertEqual((out["ok"], plan), ("false", None))
-        rc, out, plan = self.find_build(run_obj=main_run, artifacts=arts[:1], ref="refs/heads/main",
+        # A push run on main that built no dev-kit engines or kernels (a docs
+        # or server change: devkit-xclbins-main skipped): its package as built.
+        rc, out, plan = self.find_build(run_obj=main_run, artifacts=arts[:1] + arts[2:3], ref="refs/heads/main",
+                                        jobs=[{"name": "devkit-engines", "conclusion": "skipped"},
+                                              {"name": "devkit-xclbins-main", "conclusion": "skipped"}])
+        self.assertEqual((out["ok"], out["head-sha"]), ("true", SHA_B))
+        plan = resolve.parse_plan(plan)
+        self.assertEqual(plan["xclbins"], "")
+        self.assertEqual(plan["builds"]["win-xrt"], {"ok": True, "package": f"fastflowlm-windows-{SHA_B}", "libs": ""})
+        self.assertEqual(plan["builds"]["lin-xrt"], {"ok": True, "package": "portable", "libs": ""})
+        # Still no package: nothing.
+        rc, out, plan = self.find_build(run_obj=main_run, artifacts=arts[3:], ref="refs/heads/main",
                                         jobs=[{"name": "devkit-engines", "conclusion": "skipped"}])
         self.assertEqual((out["ok"], plan), ("false", None))
-        self.assertIn("no dev-kit engines or kernels", out["reason"])
+        self.assertIn("no portable package", out["reason"])
         # Without a run id only a run of exactly this commit is taken.
         rc, out, plan = self.find_build(run_obj=main_run, artifacts=arts, jobs=built, run_id="",
                                         ref="refs/heads/main")
@@ -788,16 +1089,19 @@ class Resolve(unittest.TestCase):
             self.assertFalse(resolve.is_ancestor(Path(d), second, first))
             self.assertFalse(resolve.is_ancestor(Path(d), SHA_B, second))
 
-    def plan_cli(self, plan, *extra, changed=False, rc=0):
-        """cmd_plan with source_changed stubbed; its outputs."""
+    def plan_cli(self, plan, *extra, changed=False, shared=False, rc=0, baseline=None, shared_since=None):
+        """cmd_plan with source_changed stubbed (shared_since: base -> its
+        devkit_bench_shared, else shared); its outputs."""
         saved = resolve.source_changed
         calls = []
-        resolve.source_changed = lambda root, base, head: (calls.append((base, head)) or (changed, "x"))
+        since = shared_since or {}
+        resolve.source_changed = lambda root, base, head: (calls.append((base, head))
+                                                           or (changed, "x", since.get(base, shared)))
         try:
             with tempfile.TemporaryDirectory() as d:
                 path, base = os.path.join(d, "plan.json"), os.path.join(d, "baseline.json")
                 Path(path).write_text(json.dumps(plan), encoding="utf-8")
-                Path(base).write_text(json.dumps({"sha": SHA_B}), encoding="utf-8")
+                Path(base).write_text(json.dumps(baseline or {"sha": SHA_B}), encoding="utf-8")
                 out = os.path.join(d, "out")
                 os.environ["GITHUB_OUTPUT"] = out
                 try:
@@ -850,6 +1154,79 @@ class Resolve(unittest.TestCase):
         matrix = json.loads(v["matrix"])
         self.assertTrue(matrix)
         self.assertTrue(all(e["families"] for e in matrix))
+
+    def test_plan_cli_pr_models(self):
+        # changes.py's selection replaces the families' (qwen3 here).
+        plan = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, engines="success", families="qwen3",
+                                  builds={"lin-xrt": "success"}, pr_models='["llama3.2:1b"]')
+        v = self.plan_cli(plan, "--mode", "pr")
+        self.assertEqual([e["model"] for e in json.loads(v["matrix"])], ["llama3.2:1b"])
+        plan = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, engines="success", families="qwen3",
+                                  builds={"lin-xrt": "success"}, pr_models="[]")
+        self.assertEqual(self.plan_cli(plan, "--mode", "pr")["bench"], "false")
+
+    def test_nightly_after_a_shared_change_benches_every_engine_first(self):
+        nightly = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_A, engines="success",
+                                     builds={"lin-xrt": "success"})
+        real = resolve.load_maps
+        resolve.load_maps = lambda root, ref="": real(root)
+        try:
+            v = self.plan_cli(nightly, "--mode", "nightly", changed=True, shared=True)
+        finally:
+            resolve.load_maps = real
+        self.assertEqual(v["bench"], "true")
+        self.assertIn("one model of each such engine first", v["reason"])
+        catalog, engines, assignment = real(REPO)
+        firsts = select_models.engine_firsts(engines, catalog, assignment["models"])
+        models = [e["model"] for e in json.loads(v["matrix"])]
+        self.assertTrue(set(models) <= set(firsts) or set(firsts) <= set(models), (models, firsts))
+
+    def test_engines_left_out_stay_owed_the_next_night(self):
+        # Night 1 (baseline SHA_C, a shared change since): two engine firsts
+        # benched at SHA_B. Night 2 (baseline SHA_B, nothing changed since):
+        # only the firsts whose numbers are older than the change are benched.
+        sha_c = "c" * 40
+        nightly = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_A, engines="success",
+                                     builds={"lin-xrt": "success"})
+        real = resolve.load_maps
+        catalog, engines, assignment = real(REPO)
+        firsts = select_models.engine_firsts(engines, catalog, assignment["models"])
+        done, old = firsts[:2], firsts[2:5]
+        entries = {m: {"gsm8k": {"score": 0.5, "sha": SHA_B}} for m in done}
+        entries.update({m: {"perf": {"strix": {"rows": [], "sha": sha_c}}} for m in old})
+        baseline = {"schema": 1, "sha": SHA_B, "entries": {"lin-xrt": entries}}
+        resolve.load_maps = lambda root, ref="": real(root)
+        try:
+            v = self.plan_cli(nightly, "--mode", "nightly", baseline=baseline,
+                              shared_since={SHA_B: False, sha_c: True})
+            # Nothing owed (no numbers older than a shared change): the baseline stands.
+            w = self.plan_cli(nightly, "--mode", "nightly", baseline=baseline, shared_since={SHA_B: False})
+        finally:
+            resolve.load_maps = real
+        self.assertEqual(v["bench"], "true")
+        self.assertEqual({e["model"] for e in json.loads(v["matrix"])}, set(old))
+        self.assertIn("still owed", v["reason"])
+        self.assertEqual(sorted(set(v["calls"])), [(SHA_B, SHA_A), (sha_c, SHA_A)])
+        self.assertEqual(w["bench"], "false")
+        self.assertIn("previous baseline stands", w["reason"])
+
+    def test_benched_shas(self):
+        sha_c = "c" * 40
+        baseline = {"entries": {"lin-xrt": {"m": {"gsm8k": {"sha": SHA_A}, "perf": {"k": {"sha": SHA_B}}}},
+                                "lin-hrx": {"m": {"docvqa": {"sha": sha_c}}, "n": {"gsm8k": {"sha": "x"}}},
+                                "bad": "garbage"}}
+        self.assertEqual(resolve.benched_shas(baseline, "m"), {SHA_A, SHA_B, sha_c})
+        self.assertEqual(resolve.benched_shas(baseline, "n"), set())
+        self.assertEqual(resolve.benched_shas({}, "m"), set())
+
+    def test_source_changed_reads_the_source_output(self):
+        # The nightly keys on devkit_bench_source (any engine or kernel
+        # source), not on whether a pull request would bench it.
+        script = (BENCH.parent / "ci/changes.py").read_text(encoding="utf-8")
+        self.assertIn('"devkit_bench_source"', script)
+        self.assertIn('"devkit_bench_shared"', script)
+        text = Path(resolve.__file__).read_text(encoding="utf-8")
+        self.assertIn('key = "devkit_bench_source" if "devkit_bench_source" in out else "devkit_bench"', text)
 
     def test_plan_cli_pr(self):
         # Called from Build and Test: this run's artifacts, no index.
@@ -1014,6 +1391,20 @@ class Resolve(unittest.TestCase):
                 resolve.read_data(root, "data.json", "c" * 40)
             with self.assertRaises(OSError):
                 resolve.read_data(root, "missing.json", first)
+
+    def test_workflows_pass_the_selection(self):
+        bench, build = workflow("devkit-bench.yml"), workflow("build-and-test.yml")
+        # Passed only to a base whose resolve.py knows the option.
+        self.assertIn("grep -q -- '--pr-models' .github/script/devkit-bench/resolve.py", bench)
+        self.assertIn("PR_MODELS: ${{ inputs.pr-models }}", bench)
+        self.assertIn("pr-models: ${{ github.event_name == 'pull_request' "
+                      "&& needs.changes.outputs.devkit-bench-models || '' }}", build)
+        self.assertIn("devkit-bench-models: ${{ steps.detect.outputs.devkit-bench-models }}", build)
+        # A new catalog tag alone stages nothing and still benches.
+        self.assertIn("&& (needs.devkit-stage.outputs.staged == 'true' "
+                      "|| needs.changes.outputs.devkit-stage != 'true'))) }}", build)
+        action = (REPO / ".github/actions/detect-changes/action.yml").read_text(encoding="utf-8")
+        self.assertIn("value: ${{ steps.changes.outputs.devkit_bench_models }}", action)
 
     def test_workflow_selects_from_the_head_only_on_a_pr(self):
         text = workflow("devkit-bench.yml")

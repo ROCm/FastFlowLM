@@ -100,7 +100,7 @@ def strings(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
-@case
+@case(tier="variant")
 def every_entry_has_the_fields(api: Api) -> None:
     for entry in listing(api):
         name = entry.get("id")
@@ -139,7 +139,7 @@ def every_entry_has_the_fields(api: Api) -> None:
                f"{name}: thinking and supported_parameters disagree: {entry}")
 
 
-@case
+@case(tier="variant")
 def a_vision_model_lists_images_and_a_text_model_does_not(api: Api) -> None:
     seen = 0
     for model, image, tools in (("qwen3.5:4b", True, True), ("llama3.2:1b", False, False)):
@@ -158,7 +158,7 @@ def a_vision_model_lists_images_and_a_text_model_does_not(api: Api) -> None:
         raise Skip("this server lists neither qwen3.5:4b nor llama3.2:1b")
 
 
-@case
+@case(tier="full", os_reviewed="the test reads the catalog file itself; the listing is OS-neutral host code")
 def context_length_follows_ctx_len(api: Api) -> None:
     declared = os.environ.get("FLM_TEST_CTX_LEN")
     if not declared:
@@ -188,7 +188,7 @@ def needs_engine(api: Api) -> dict[str, Any]:
     return entry
 
 
-@case
+@case(tier="variant")
 def a_model_listed_with_tools_answers_a_forced_call(api: Api) -> None:
     entry = needs_engine(api)
     reply = api.post(api.body(user("What is the weather in Paris?"), max_tokens=128,
@@ -207,7 +207,7 @@ def a_model_listed_with_tools_answers_a_forced_call(api: Api) -> None:
                f"{reply.status}: {str(reply.body)[:200]}")
 
 
-@case
+@case(tier="variant")
 def a_model_listed_with_image_input_accepts_an_image(api: Api) -> None:
     entry = needs_engine(api)
     message = {"role": "user", "content": [

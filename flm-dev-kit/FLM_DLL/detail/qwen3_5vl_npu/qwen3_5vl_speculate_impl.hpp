@@ -72,6 +72,10 @@ void run_window(xrt::runlist& rl, const char* what) {
         throw std::runtime_error(std::string("qwen3.5 verify: ") + what + " window did not complete");
     }
 }
+// the switches into and out of the verify attention: attn, or attn2 under QWEN35_VERIFY_ATTN_G=2
+const char* sw_to_attn() { return q35v::verify_attn2() ? "gdn_then_attn2" : "gdn_then_attn"; }
+const char* sw_attn_to_gdn() { return q35v::verify_attn2() ? "attn2_then_gdn" : "attn_then_gdn"; }
+const char* sw_attn_to_lm8() { return q35v::verify_attn2() ? "attn2_then_lm8" : "attn_then_lm8"; }
 }  // namespace
 
 bool qwen3_5vl_npu::Impl::spec_make_verify() {
@@ -82,11 +86,14 @@ bool qwen3_5vl_npu::Impl::spec_make_verify() {
     if (this->npu->is_preemption_enabled()) throw std::runtime_error("preemption is on (the verify needs runlists)");
     if (!this->lm_head_q4k || !q35v::lm8::fits(this->lm_head_weights.size())) throw std::runtime_error("the lm_head is not Q4_K");
     s.vmgr = this->npu->register_xclbin(xb);
+    s.vll.optional = {"gdn_then_attn2", "attn2_then_gdn", "attn2_then_lm8"};
     if (!s.vll.ensure(s.vmgr, utils::path_join(xdir, "qwen3_5_verify.switches")))
         throw std::runtime_error("no control-packet switches for verify.xclbin");
+    if (q35v::verify_attn2() && !s.vll.has("gdn_then_attn2"))
+        throw std::runtime_error("QWEN35_VERIFY_ATTN_G=2: qwen3_5_verify.switches has no attn2");
 
     s.gl = q35v::gdn_layout::build(desc, qwen35_spec::R);
-    s.al = q35v::attn_layout::build(desc, qwen35_spec::R, (int)this->MAX_L, 2);
+    s.al = q35v::attn_layout::build(desc, qwen35_spec::R, (int)this->MAX_L, q35v::verify_attn_g());
     if (s.al.rope_dim != (int)desc.RoPE_DIM) throw std::runtime_error("rope dims disagree");
     s.xbo = s.vmgr->create_app().create_bo_buffer<bf16>(SLOTS * LD);
     std::memset(s.xbo.data(), 0, s.xbo.size() * sizeof(bf16));
@@ -217,6 +224,19 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>& lm_head_q80) {
         return warn(ex.what());
     }
     s.taps.assign((size_t)qwen35_spec::TAP_WINDOW * qwen35_spec::NTAP * qwen35_spec::D, 0);
+    // the prompt's prime on the prefill's mm_acc16 context (qwen3_5vl_prime.hpp); QWEN35_PRIME_8ROW=1: 8 rows at a time
+    if (const char* e = std::getenv("QWEN35_PRIME_MIN_ROWS")) s.prime_min_rows = std::max(1, std::atoi(e));
+    if (const char* e = std::getenv("QWEN35_PRIME_CHECK")) s.prime_check = std::strcmp(e, "0") != 0;
+    const char* p8 = std::getenv("QWEN35_PRIME_8ROW");
+    if (this->pctx && this->pctx->common_bufs.acc16 && !(p8 && p8[0] == '1')) {
+        try {
+            auto pr = std::make_unique<qwen3_5vl_prime>();
+            pr->share = this->pctx->seq_gen->mm_share;
+            if (pr->init(this->pctx->gemm_app_manager, *s.df)) s.prime = std::move(pr);
+        } catch (const std::exception& ex) {
+            header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime stays on 8-row runs (") + ex.what() + ")");
+        }
+    }
     header_print("FLM", "DFlash2 drafter loaded from " << dir << " (" << head_rows << "-token draft head, verify of 8 on the NPU)");
 }
 #else
@@ -226,6 +246,11 @@ void qwen3_5vl_npu::Impl::spec_load(buffer<u8>&) {
 }
 #endif
 
+bool qwen3_5vl_npu::Impl::spec_tapped(int layer_idx) {
+    return this->spec && std::find(qwen35_spec::TAP_LAYER, qwen35_spec::TAP_LAYER + qwen35_spec::NTAP, layer_idx)
+        != qwen35_spec::TAP_LAYER + qwen35_spec::NTAP;
+}
+
 void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0) {
     if (!this->spec) return;
     qwen35_spec& s = *this->spec;
@@ -233,6 +258,20 @@ void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int
     const int k = (int)(std::find(qwen35_spec::TAP_LAYER, qwen35_spec::TAP_LAYER + qwen35_spec::NTAP, layer_idx) - qwen35_spec::TAP_LAYER);
     if (k == qwen35_spec::NTAP) return;
     const int from = std::max(0, L_in - qwen35_spec::TAP_WINDOW);
+#if !defined(FLM_USE_HRX)
+    // the prime's rows [pos0 + from, pos0 + L_in) (spec_prime's lo / hi): the tap packed into the prime's x while the
+    // array runs the next layers, instead of all taps after the last one; QWEN35_NO_PRIME_PACK_AHEAD=1 off
+    static const bool no_pack_ahead = std::getenv("QWEN35_NO_PRIME_PACK_AHEAD") != nullptr;
+    if (s.prime && !s.df_broken && !no_pack_ahead && L_in - from >= s.prime_min_rows) {
+        try {
+            s.prime->pack_tap(k, hs + (size_t)from * qwen35_spec::D, pos0 + from, pos0 + L_in, [&s](int pos) { return s.tap_row(pos); });
+        } catch (const std::exception& ex) {
+            header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime failed, 8-row runs from now on (") + ex.what() + ")");
+            s.prime.reset();
+        }
+    }
+    if (!s.prime || s.df_broken || no_pack_ahead || L_in - from < s.prime_min_rows)
+#endif
     for (int l = from; l < L_in; l++)
         std::memcpy(s.tap_row(pos0 + l) + (size_t)k * qwen35_spec::D, hs + (size_t)l * qwen35_spec::D, qwen35_spec::D * sizeof(bf16));
     if (k == qwen35_spec::NTAP - 1) {
@@ -241,16 +280,39 @@ void qwen3_5vl_npu::Impl::spec_taps(int layer_idx, const bf16* hs, int L_in, int
         s.tap_hi = pos0 + L_in;
         s.tap_lo = std::max(s.tap_lo, s.tap_hi - qwen35_spec::TAP_WINDOW);
         s.prime_pending = true;
+#if !defined(FLM_USE_HRX)
+        if (s.prime) s.prime->lo = s.prime->hi = 0;   // spec_prime() makes the new rows
+#endif
         // a prompt: a new reply
         s.reply_cycles = s.reply_tokens = 0;
         s.reply_off = false;
     }
 }
 
+void qwen3_5vl_npu::Impl::spec_prime(int L_in, int pos0) {
+#if !defined(FLM_USE_HRX)
+    if (!this->spec || !this->spec->prime || this->spec->df_broken) return;
+    qwen35_spec& s = *this->spec;
+    const int hi = pos0 + L_in, lo = std::max(s.tap_lo, pos0);
+    if (s.tap_hi != hi || hi - lo < s.prime_min_rows) return;
+    try {
+        s.prime->run(*s.df, [&s](int pos) { return (const uint16_t*)s.tap_row(pos); }, lo, hi);
+    } catch (const std::exception& ex) {
+        header_print_r("WARNING", std::string("qwen3.5: the drafter's prompt prime failed, 8-row runs from now on (") + ex.what() + ")");
+        s.prime.reset();
+    }
+#else
+    (void)L_in; (void)pos0;
+#endif
+}
+
 void qwen3_5vl_npu::Impl::spec_forget(int L, bool reset) {
     if (!this->spec) return;
     qwen35_spec& s = *this->spec;
     s.kv_host_ok = false;
+#if !defined(FLM_USE_HRX)
+    if (s.prime) s.prime->lo = s.prime->hi = 0;
+#endif
     s.tap_lo = s.tap_hi = std::max(0, L);
     if (reset) {
         s.df_reset_pending = true;
@@ -294,7 +356,7 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     const int pos = this->current_context_length, gidx = this->general_token_idx;
     if (s.al.MAX_L != (int)this->MAX_L) {
         // update_max_length settled the commit job, then gave the attention layers new caches
-        s.al = q35v::attn_layout::build(desc, R, (int)this->MAX_L, 2);
+        s.al = q35v::attn_layout::build(desc, R, (int)this->MAX_L, q35v::verify_attn_g());
         s.attn_pos = s.attn_gidx = -1;
     }
     // the attention layers' sequence, runs and rope rows for position p (gidx gx): a new instruction stream
@@ -361,13 +423,47 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
                 const int from = std::max(have, s.tap_lo);
                 if (from > have) s.df->restart(from);
                 ext_rows = pos - from;
+                // the prompt's rows primed on the prefill context: those of [mid, pos), 8-row runs for the rest
+                qwen3_5vl_prime* pr = s.prime && s.prime->hi == pos && s.prime->lo < pos ? s.prime.get() : nullptr;
+                const int mid = pr ? std::max(from, pr->lo) : pos;
                 s.ext.resize((size_t)ext_rows * NTAP * D);
                 for (int p = from; p < pos; p++) {
                     const uint16_t* src = s.tap_row(p);
                     float* dst = s.ext.data() + (size_t)(p - from) * NTAP * D;
                     for (int i = 0; i < NTAP * D; i++) dst[i] = bf_bits(src[i]);
                 }
-                s.df->extend(from, ext_rows, s.ext.data());
+                if (mid > from) s.df->extend(from, mid - from, s.ext.data());
+                if (pr) {
+                    s.df->extend_kv(mid, pos - mid, [pr, mid](int t) { return pr->row(mid + t); });
+                    if (s.prime_check) {
+                        // DIAG: the 8-row prime of the same rows, K / V compared per layer
+                        constexpr int NL = qwen35_dflash2::KV_ROW / 2048, KVD = 1024;
+                        std::vector<float> keep((size_t)(pos - mid) * NL * 2 * KVD);
+                        for (int p = mid; p < pos; p++)
+                            for (int l = 0; l < NL; l++)
+                                for (int v = 0; v < 2; v++)
+                                    std::memcpy(&keep[(((size_t)(p - mid) * NL + l) * 2 + v) * KVD], s.df->ctx_row(l, p, v), KVD * 4);
+                        s.df->extend(mid, pos - mid, s.ext.data() + (size_t)(mid - from) * NTAP * D);
+                        for (int l = 0; l < NL; l++)
+                            for (int v = 0; v < 2; v++) {
+                                double dd = 0, nn = 0, mx = 0;
+                                for (int p = mid; p < pos; p++) {
+                                    const float* a = &keep[(((size_t)(p - mid) * NL + l) * 2 + v) * KVD];
+                                    const float* b = s.df->ctx_row(l, p, v);
+                                    for (int i = 0; i < KVD; i++) {
+                                        dd += (double)(a[i] - b[i]) * (a[i] - b[i]);
+                                        nn += (double)b[i] * b[i];
+                                        mx = std::max(mx, (double)std::fabs(a[i] - b[i]));
+                                    }
+                                }
+                                std::printf("[prime-check] rows %d layer %d %s rel_rms %.4f max_abs %.4f\n", pos - mid, l, v ? "V" : "K",
+                                            std::sqrt(dd / std::max(nn, 1e-30)), mx);
+                            }
+                        // keep the prime's rows (what the drafter runs on without the check)
+                        s.df->extend_kv(mid, pos - mid, [pr, mid](int t) { return pr->row(mid + t); });
+                    }
+                    pr->lo = pr->hi = 0;
+                }
             } else {
                 // tokens ran without taps (one-token decode): the drafter starts over at the anchor
                 s.df->restart(pos);
@@ -409,20 +505,44 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
             prep_attn(pos, gidx);
             s.sc.attn_misses++;
         }
+        static const bool layer_prof = [] { const char* e = std::getenv("QWEN35_VERIFY_LAYER_PROF"); return e && e[0] == '1'; }();
+        if (layer_prof) {
+            // DIAG: every run in a runlist of its own, timed by kind (each pays one submission)
+            auto one = [&s](xrt::run r, uint64_t& acc) {
+                const auto a = clk::now();
+                xrt::runlist l = s.vmgr->create_runlist();
+                l.add(std::move(r));
+                run_window(l, "layer prof");
+                acc += us(a, clk::now());
+            };
+            tl = clk::now();
+            one(s.vll.make_run("draft_then_gdn"), s.sc.lp_sw_us);
+            bool attn = false;
+            for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
+                const bool a = is_attn_layer(i);
+                if (a != attn) one(s.vll.make_run(a ? sw_to_attn() : sw_attn_to_gdn()), s.sc.lp_sw_us);
+                attn = a;
+                if (a) one(s.attn_runs[i], s.sc.lp_attn_us);
+                else one(s.gdn_runs[i], s.sc.lp_gdn_us);
+            }
+            one(s.vll.make_run(attn ? sw_attn_to_lm8() : sw_to_attn()), s.sc.lp_sw_us);
+        } else {
         xrt::runlist rl = s.vmgr->create_runlist();
         rl.add(s.vll.make_run("draft_then_gdn"));
         bool attn = false;
         for (int i = 0; i < (int)desc.num_hidden_layers; i++) {
             const bool a = is_attn_layer(i);
-            if (a != attn) rl.add(s.vll.make_run(a ? "gdn_then_attn" : "attn_then_gdn"));
+            if (a != attn) rl.add(s.vll.make_run(a ? sw_to_attn() : sw_attn_to_gdn()));
             attn = a;
             rl.add(a ? s.attn_runs[i] : s.gdn_runs[i]);
         }
-        rl.add(s.vll.make_run(attn ? "attn_then_lm8" : "gdn_then_attn"));
+        rl.add(s.vll.make_run(attn ? sw_attn_to_lm8() : sw_to_attn()));
         tl = clk::now();
         run_window(rl, "layers");
+        }
         t3 = clk::now();
-        s.xbo.sync_range_from_device_exact((size_t)S1 * LD * sizeof(bf16), (size_t)R * D * sizeof(bf16));   // the last layer's rows
+        // the last layer's rows (S1) and the taps (T3, T0 .. T4: the commit copies them), slots S1 .. SLOTS - 1
+        s.xbo.sync_range_from_device_exact((size_t)S1 * LD * sizeof(bf16), (size_t)(SLOTS - S1) * LD * sizeof(bf16));
         s.lm->pack(s.xbo.data() + (size_t)S1 * LD, R, D, this->x.data() + D);
         tq = clk::now();
         {
@@ -544,6 +664,11 @@ void qwen3_5vl_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     s.sc.tokens += commit;
     s.sc.hist[std::min(acc_stat, R - 1)]++;
     s.sc.draft_us += us(t1, t2);
+    {
+        const auto& ph = s.df->last_phases();
+        s.sc.d_dyn += ph.dyn; s.sc.d_attn += ph.attn; s.sc.d_mm += ph.mm;
+        s.sc.d_elem += ph.elem; s.sc.d_lm += ph.lm; s.sc.d_sel += ph.sel;
+    }
     s.sc.verify_us += us(t2, t4);
     s.sc.layers_us += us(t2, t3);
     s.sc.lm_us += us(t3, t4);
@@ -606,11 +731,17 @@ std::string qwen3_5vl_npu::Impl::spec_timing_block() const {
                        (unsigned long long)c.extend_rows, c.extend_us / 1e3, pct(c.extend_us), c.extend_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n, "      Draft   (%llu block passes, 5 layers): %9.1f ms  %5.1f%%  %8.2f ms/pass\n",
                        (unsigned long long)c.cycles, c.draft_us / 1e3, pct(c.draft_us), c.draft_us / 1e3 / c.cycles);
-    n += std::snprintf(buf + n, sizeof buf - n, "      Verify  (%llu x %d rows):             %9.1f ms  %5.1f%%  %8.2f ms/verify (layers %.2f, lm_head %.2f)\n",
+    n += std::snprintf(buf + n, sizeof buf - n, "        draft phases: dyn %.2f, attn %.2f, mm %.2f, elem %.2f, lm %.2f, sel %.2f (ms/pass)\n",
+                       c.d_dyn * 1e3 / c.cycles, c.d_attn * 1e3 / c.cycles, c.d_mm * 1e3 / c.cycles, c.d_elem * 1e3 / c.cycles,
+                       c.d_lm * 1e3 / c.cycles, c.d_sel * 1e3 / c.cycles);
+    n += std::snprintf(buf + n, sizeof buf - n, "      Verify (%llu x %d rows):             %9.1f ms  %5.1f%%  %8.2f ms/verify (layers %.2f, lm_head %.2f)\n",
                        (unsigned long long)c.cycles, qwen35_spec::R, c.verify_us / 1e3, pct(c.verify_us), c.verify_us / 1e3 / c.cycles,
                        c.layers_us / 1e3 / c.cycles, c.lm_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n, "        host: %.2f before the layers window, %.2f read x + pack, %.2f read y + argmax (ms/cycle)\n",
                        c.prep_us / 1e3 / c.cycles, c.pack_us / 1e3 / c.cycles, c.lm_read_us / 1e3 / c.cycles);
+    if (c.lp_gdn_us)
+        n += std::snprintf(buf + n, sizeof buf - n, "        layer prof: 24 gdn %.2f, 8 attn %.2f, switches %.2f (ms/cycle, one runlist per run)\n",
+                           c.lp_gdn_us / 1e3 / c.cycles, c.lp_attn_us / 1e3 / c.cycles, c.lp_sw_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n, "      Commit  (accept + rollback):        %9.1f ms  %5.1f%%  %8.2f ms/cycle\n", c.commit_us / 1e3,
                        pct(c.commit_us), c.commit_us / 1e3 / c.cycles);
     n += std::snprintf(buf + n, sizeof buf - n,

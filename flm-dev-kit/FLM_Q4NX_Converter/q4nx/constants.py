@@ -44,6 +44,9 @@ class ModelArch(IntEnum):
     MINICPM_V_1B_Q80 = auto()
     QWEN4_A3B = auto()
     LFM3_DSPARK = auto()
+    D1_OMNI = auto()
+    D1_LFM2 = auto()
+    GEMMA4_MTP = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -100,11 +103,17 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.INKLING2_DFLASH2: [],
     # Read from the HF safetensors by convert_lfm3_dspark.py.
     ModelArch.LFM3_DSPARK: [],
+    # Read from the HF safetensors by convert_d1_omni.py.
+    ModelArch.D1_OMNI: [],
+    # Read from the HF safetensors and the d1-3B GGUFs by convert_d1_lfm2.py.
+    ModelArch.D1_LFM2: [],
     # MiniCPM5-15B-A2.5B reports general.architecture = "minicpm5_moe".
     ModelArch.MINICPM5_MOE: ["minicpm5_moe", "minicpm5"],
     # Qwen4-35B-A3B reports general.architecture = "qwen4exp"; its mmproj ("clip", no basename) is
     # matched by general.name. No bare "qwen4" alias: -f matching is by prefix.
     ModelArch.QWEN4_A3B: ["qwen4exp", "qwen4-35b-a3b", "qwen4_35b_a3b"],
+    # Read from the HF safetensors by convert_gemma4_mtp.py, never detected from a GGUF.
+    ModelArch.GEMMA4_MTP: [],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -142,6 +151,9 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.INKLING2_LOOP: "inkling2_loop.json",
     ModelArch.INKLING2_DFLASH2: "inkling2_dflash2.json",
     ModelArch.LFM3_DSPARK: "lfm3_dspark.json",
+    ModelArch.D1_OMNI: "d1_omni.json",
+    ModelArch.D1_LFM2: "d1_lfm2.json",
     ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
     ModelArch.QWEN4_A3B: "qwen4_a3b.json",
+    ModelArch.GEMMA4_MTP: "gemma4_mtp.json",
 }

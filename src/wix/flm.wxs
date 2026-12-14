@@ -29,7 +29,7 @@
 
   <Package Name="FLM"
            Manufacturer="FastFlowLM"
-           Version="1.0.16"
+           Version="1.0.17"
            UpgradeCode="5A5B2872-1E63-4934-9F57-088554CF4959"
            Language="1033"
            Scope="perMachine"
@@ -300,6 +300,12 @@
       </Component>
       <Component Id="Comp_THIRD_PARTY_NOTICES.txt" Guid="*">
         <File Id="File_THIRD_PARTY_NOTICES.txt" Source="$(SourceDir)\THIRD_PARTY_NOTICES.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_LICENSE_RUNTIME.txt" Guid="*">
+        <File Id="File_LICENSE_RUNTIME.txt" Source="$(SourceDir)\LICENSE_RUNTIME.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_LICENSE_BINARY.txt" Guid="*">
+        <File Id="File_LICENSE_BINARY.txt" Source="$(SourceDir)\LICENSE_BINARY.txt" KeyPath="yes" />
       </Component>
 
     </ComponentGroup>

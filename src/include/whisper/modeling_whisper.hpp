@@ -29,6 +29,8 @@
 #include "tokenizer/tokenizer.hpp"
 #include "modules/sampler.hpp"
 #include "whisper/language_table.hpp"
+#include "whisper/mel_filters.hpp"
+#include "whisper/window_record.hpp"
 
 class FFT400 {
 public:
@@ -71,14 +73,16 @@ private:
     static constexpr int WINDOW_LENGTH = 30; // seconds
     static constexpr int WINDOW_SAMPLES = FS * WINDOW_LENGTH;
     static constexpr int MAX_L = 448;
-    static constexpr int start_of_transcript = 50258;
-    static constexpr int first_language_token = 50259;
-    static constexpr int last_language_token = 50358;
-    static constexpr int start_of_prev_token = 50362;
-    static constexpr int no_time_stamp_token = 50364;
-    static constexpr int translate_token = 50359;
-    static constexpr int transcribe_token = 50360;
-    static constexpr int eot_token = 50257;
+    int start_of_transcript = -1;
+    int first_language_token = -1;
+    int last_language_token = -1;
+    int start_of_prev_token = -1;
+    int no_time_stamp_token = -1;
+    int no_speech_token = -1;
+    int translate_token = -1;
+    int transcribe_token = -1;
+    int eot_token = -1;
+    int vocab_size = 0;
     static constexpr int max_initial_time_stamp = 50;  // <|1.00|>, as openai-whisper
     typedef enum {
         PREFILL_TIME,
@@ -94,7 +98,24 @@ private:
 	time_utils::time_with_unit last_prefill_time;
     std::vector<float> audio_buffer;
     buffer<bf16> mel_feature;
+    WhisperMelFilters mel_filters;
     float time_stamp;
+    std::vector<whisper_window::Record> windows;
+
+    struct WindowDecode {
+        std::vector<int> tokens;
+        std::vector<std::string> pieces;
+        double sum_logprob = 0.0;
+        int scored_tokens = 0;
+        bool reached_eot = false;
+        float no_speech_prob = 0.0f;
+        float temperature = 0.0f;
+        float compression_ratio = 0.0f;
+        int steps = 0;
+        int language = -1;
+        std::string text;
+        float avg_logprob() const { return float(sum_logprob / (scored_tokens + (reached_eot ? 0 : 1))); }
+    };
 
     std::string model_path;
     std::unique_ptr<FFT400> fft_400;
@@ -107,6 +128,7 @@ private:
 
 	std::unique_ptr<Tokenizer> tokenizer = nullptr;
 	std::unique_ptr<Sampler> sampler = nullptr;
+    sampler_config greedy_config;
 
 	std::string bos_token;
     std::string eos_token;
@@ -144,14 +166,26 @@ private:
     }
 
     inline bool _is_normal_token(int& token){
-        return token < 50257;
+        return token < eot_token;
     }
+
+    void _read_special_tokens();
+    int _special_token(const std::string& token);
+    int _sample(buffer<bf16>& logits, sample_logprobs_t* logprobs = nullptr);
+    int _sample_scored(buffer<bf16>& logits, WindowDecode& decode);
+    float _no_speech_prob(buffer<bf16>& logits);
+    void _use_temperature(float temperature, uint64_t seed);
+    WindowDecode _decode_window(const std::vector<int>& prompt_tokens, int language_token, int task_token,
+                                bool enable_time_stamp, float temperature, uint64_t seed);
+    bool _needs_fallback(const WindowDecode& decode);
+    double _offset_seconds(int token, float offset);
 
     int _sample_in_language(buffer<bf16>& logits);
     int _language_token(const std::string& language);
 
-    int _sample_in_time_stamp(buffer<bf16>& logits);
+    int _sample_in_time_stamp(buffer<bf16>& logits, WindowDecode& decode);
     void _apply_time_stamp_rules(buffer<bf16>& logits, int prev_idx, int last_idx, int last_time_stamp_idx);
+    void _apply_time_stamp_mass_rule(buffer<bf16>& logits);
     inline void _mask(buffer<bf16>& logits, int begin, int end){
         for (int i = begin; i < end; i++){
             logits[i] = -0x1.FEp127f;
@@ -174,6 +208,11 @@ public:
         e_transcribe = 1
     } whisper_task_type_t;
 
+    /// the audio is in no format the audio decoder reads; what() gives the decoder's reason (the server answers 415)
+    struct undecodable_audio : std::invalid_argument {
+        using std::invalid_argument::invalid_argument;
+    };
+
     Whisper(flm_rt::device* npu_device_inst);
 
     void load_model(std::string model_path, nlohmann::ordered_json model_inf, bool enable_preemption = false);
@@ -186,5 +225,7 @@ public:
     /// \param prompt text to condition the decoder on, as OpenAI's `prompt`
     std::pair<std::string, std::string> generate(whisper_task_type_t task, bool enable_time_stamp, bool return_time_stamp, std::ostream& os,
                                                  const std::string& language = "", const std::string& prompt = "");
+    /// \return one record per window of the last generate(): the decode it kept, its numbers and emitted segments
+    const std::vector<whisper_window::Record>& last_windows() const { return this->windows; }
     void setup_tokenizer(std::string model_path);
 };

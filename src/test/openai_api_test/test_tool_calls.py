@@ -79,7 +79,7 @@ def expect_streamed_calls(api: Api, body: dict, tools: list[dict], *, at_least: 
 # ---------------------------------------------------------------- auto
 
 
-@case
+@case(tier="core")
 def auto_nonstream(api: Api) -> None:
     """tool_choice auto: any calls the model makes are valid."""
     choice = api.ok(api.body(user(WEATHER_PROMPT), tools=WEATHER_TOOLS))
@@ -90,7 +90,7 @@ def auto_nonstream(api: Api) -> None:
         expect(choice["finish_reason"] in ("stop", "length"), f"finish_reason {choice['finish_reason']!r}")
 
 
-@case
+@case(tier="core")
 def auto_stream(api: Api) -> None:
     """tool_choice auto, streamed: any calls are well formed and valid."""
     folded = flm_api.check_stream_contract(
@@ -100,7 +100,7 @@ def auto_stream(api: Api) -> None:
         expect(folded.finish_reason == "tool_calls", f"finish_reason {folded.finish_reason!r}")
 
 
-@case
+@case(tier="core")
 def no_tools_no_calls(api: Api) -> None:
     """Without tools in the request nothing is parsed as a tool call."""
     if api.model in CALLS_WITHOUT_TOOLS:
@@ -112,28 +112,28 @@ def no_tools_no_calls(api: Api) -> None:
 # ---------------------------------------------------------------- required
 
 
-@case
+@case(tier="core")
 def required_nonstream(api: Api) -> None:
     """tool_choice required: at least one valid call."""
     expect_calls(api.ok(api.body(user(WEATHER_PROMPT), tools=WEATHER_TOOLS, tool_choice="required")),
                  WEATHER_TOOLS)
 
 
-@case
+@case(tier="core")
 def required_stream(api: Api) -> None:
     """tool_choice required, streamed: at least one valid call."""
     expect_streamed_calls(api, api.body(user(WEATHER_PROMPT), tools=WEATHER_TOOLS, tool_choice="required"),
                           WEATHER_TOOLS)
 
 
-@case
+@case(tier="core")
 def required_even_when_off_topic(api: Api) -> None:
     """required forces a call even when the prompt does not need a tool."""
     expect_calls(api.ok(api.body(user("Tell me a joke about cats."), tools=WEATHER_TOOLS, tool_choice="required")),
                  WEATHER_TOOLS)
 
 
-@case
+@case(tier="core")
 def required_single_call(api: Api) -> None:
     """required + parallel_tool_calls=false: exactly one call, even when two are asked for."""
     body = api.body(user(TWO_CITIES_PROMPT), tools=WEATHER_TOOLS, tool_choice="required",
@@ -148,7 +148,7 @@ def required_single_call(api: Api) -> None:
 # ---------------------------------------------------------------- forced function
 
 
-@case
+@case(tier="core")
 def function_nonstream(api: Api) -> None:
     """Forcing a function returns exactly one call to it and no content."""
     body = api.body(user(WEATHER_PROMPT), tools=WEATHER_TOOLS, tool_choice=function_choice("get_time"))
@@ -160,7 +160,7 @@ def function_nonstream(api: Api) -> None:
            f"a forced call must leave content null, got {choice['message'].get('content')!r}")
 
 
-@case
+@case(tier="core")
 def function_stream(api: Api) -> None:
     """Forcing a function, streamed: one call to it, arguments sent as growing JSON."""
     body = api.body(user(WEATHER_PROMPT), tools=WEATHER_TOOLS, tool_choice=function_choice("get_time"))
@@ -177,7 +177,7 @@ def function_stream(api: Api) -> None:
     expect("".join(pieces) == folded.tool_calls[0]["function"]["arguments"], "argument pieces do not add up")
 
 
-@case
+@case(tier="core")
 def function_typed_arguments(api: Api) -> None:
     """Integers, numbers, booleans, enums and typed arrays all follow the schema."""
     prompt = ("Book 2 passengers from Paris to Rome in business class, refundable, "
@@ -190,7 +190,7 @@ def function_typed_arguments(api: Api) -> None:
     expect(isinstance(args["refundable"], bool), f"refundable is not a boolean: {args['refundable']!r}")
 
 
-@case
+@case(tier="core")
 def function_unanchored_pattern(api: Api) -> None:
     """An unanchored string pattern only has to match somewhere in the string, as JSON Schema reads it."""
     tool = json.loads(json.dumps(GET_WEATHER))
@@ -205,7 +205,7 @@ NOTE = ("The quarterly review moved to Thursday at three in the afternoon, "
         "in the large conference room on the fourth floor.")
 
 
-@case
+@case(tier="core", guards="#1047")
 def function_pattern_keeps_length_bounds(api: Api) -> None:
     """A one-character pattern such as \\S still leaves maxLength in force."""
     if api.model in ENDLESS_ON_CONTRADICTION:
@@ -220,7 +220,7 @@ def function_pattern_keeps_length_bounds(api: Api) -> None:
     expect(0 < len(text) <= 20 and not text.isspace(), f"text {text!r} is not 1..20 characters with a non-blank one")
 
 
-@case
+@case(tier="core", guards="#1047")
 def function_nested_long_bounded_pattern(api: Api) -> None:
     """A \\S pattern with a long maxLength inside a nested object still gets a grammar."""
     caption = {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "\\S"}
@@ -236,7 +236,7 @@ def function_nested_long_bounded_pattern(api: Api) -> None:
     expect(0 < len(spec["caption"]) <= 512, f"caption length {len(spec['caption'])} is outside 1..512")
 
 
-@case
+@case(tier="core")
 def function_with_thinking(api: Api) -> None:
     """A forced call still works when the model thinks first."""
     body = api.body(user(WEATHER_PROMPT), think=True, max_tokens=1536, tools=WEATHER_TOOLS,
@@ -245,7 +245,7 @@ def function_with_thinking(api: Api) -> None:
     expect(calls[0]["function"]["name"] == "get_weather", "wrong function called")
 
 
-@case
+@case(tier="core")
 def non_strict_tool(api: Api) -> None:
     """strict=false only requires well-formed JSON arguments."""
     if api.model in ENDLESS_ON_CONTRADICTION:
@@ -263,7 +263,7 @@ def non_strict_tool(api: Api) -> None:
 # ---------------------------------------------------------------- none
 
 
-@case
+@case(tier="core")
 def none_nonstream(api: Api) -> None:
     """tool_choice none: plain text, no calls, no tool markup."""
     choice = api.ok(api.body(user(WEATHER_PROMPT), tools=WEATHER_TOOLS, tool_choice="none", max_tokens=96))
@@ -272,7 +272,7 @@ def none_nonstream(api: Api) -> None:
     expect(choice["finish_reason"] in ("stop", "length"), f"finish_reason {choice['finish_reason']!r}")
 
 
-@case
+@case(tier="core")
 def none_stream(api: Api) -> None:
     """tool_choice none, streamed: no tool call deltas."""
     s = api.ok_stream(api.body(user(WEATHER_PROMPT), tools=WEATHER_TOOLS, tool_choice="none", max_tokens=96))
@@ -308,7 +308,7 @@ def prompt_usage(api: Api, **fields) -> tuple[int, int | None]:
     return usage["prompt_tokens"], (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
 
 
-@case
+@case(tier="core")
 def definitions_reach_the_prompt(api: Api) -> None:
     """Offered definitions are in the prompt: a longer description is a longer prompt; none shows nothing."""
     plain, _ = prompt_usage(api)
@@ -335,7 +335,7 @@ def definitions_reach_the_prompt(api: Api) -> None:
 # ---------------------------------------------------------------- multi turn
 
 
-@case
+@case(tier="core")
 def round_trip(api: Api) -> None:
     """A call, its tool result, then a final answer that uses the result."""
     messages = user(WEATHER_PROMPT)
@@ -373,7 +373,7 @@ def positional_shelf_history(api: Api) -> tuple[list[dict], list[dict]]:
     return turns, results
 
 
-@case
+@case(tier="core", guards="#1069")
 def positional_parallel_results(api: Api) -> None:
     """Cold reversed delivery, repeated history, and a genuine ID-only remap, over JSON and SSE."""
     turns, results = positional_shelf_history(api)
@@ -408,7 +408,7 @@ def positional_parallel_results(api: Api) -> None:
     expect(not mismatches, "; ".join(mismatches))
 
 
-@case
+@case(tier="core", guards="#1069")
 def positional_parallel_errors(api: Api) -> None:
     """Unresolvable parallel histories get indexed JSON errors, even when streaming was requested."""
     turns, (red, blue) = positional_shelf_history(api)
@@ -445,7 +445,7 @@ def positional_parallel_errors(api: Api) -> None:
            "valid request failed after the errors")
 
 
-@case
+@case(tier="core", guards="#1069")
 def positional_single_round_trips(api: Api) -> None:
     """Replay a real named call using the ID returned on each wire format."""
     positional_shelf_history(api)

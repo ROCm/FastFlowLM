@@ -372,8 +372,8 @@ int qwen4_moe_npu::Impl::sync_drafter(int pos) {
 bool qwen4_moe_npu::Impl::guard_allows() const {
     const spec_guard_t& g = this->guard;
     if (g.off) return true;
-    // A cycle that commits n tokens pays off when n * t_plain > t_cycle: a plain step is about 67 ms and a cycle about
-    // 176 ms (draft 18, verify 155, commit 3), so the break-even is GUARD_BREAK_EVEN tokens per cycle. The costs are fixed,
+    // A cycle that commits n tokens pays off when n * t_plain > t_cycle: a plain step is about 68 ms and a cycle about
+    // 127 ms, so the break-even is GUARD_BREAK_EVEN tokens per cycle. The costs are fixed,
     // not measured, so the guard's choices (and with them greedy text: the verify rows round differently from a plain
     // step) depend on the tokens alone, never on timing. The running mean of the tokens per cycle (reset per prompt,
     // optimistic start) decides, 5% below break-even tolerated since a cycle's count is very noisy (1..8). Every 48

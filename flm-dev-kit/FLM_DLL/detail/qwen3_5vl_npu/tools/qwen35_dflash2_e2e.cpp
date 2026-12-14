@@ -24,6 +24,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "lm_config.hpp"
@@ -131,6 +132,29 @@ int main(int argc, char** argv) {
     if (!e.supports_speculation()) return 1;
     e.set_stop_tokens({STOPS[0], STOPS[1]});
 
+    // E2E_REF_OUT=<file>: plain's tokens and top-100 rows (the prefill's, then each step's) per prompt; E2E_REF_IN=<file>:
+    // KL(ref || plain) per row while plain's tokens match the reference's (an engine change against a reference run)
+    struct ref_run { std::vector<int> toks; std::vector<top_lp> rows; };
+    std::vector<std::pair<std::string, ref_run>> refs;
+    const char* ref_out = std::getenv("E2E_REF_OUT");
+    const char* ref_in = std::getenv("E2E_REF_IN");
+    FILE* rf_out = ref_out ? std::fopen(ref_out, "w") : nullptr;
+    if (ref_in) {
+        std::ifstream f(ref_in);
+        std::string name;
+        size_t nt, nr;
+        while (f >> name >> nt >> nr) {
+            ref_run r;
+            r.toks.resize(nt);
+            for (auto& x : r.toks) f >> x;
+            r.rows.resize(nr);
+            for (auto& row : r.rows) for (int i = 0; i < TOPN; i++) f >> row.id[i] >> row.lp[i];
+            refs.emplace_back(name, std::move(r));
+        }
+    }
+    double rk_sum = 0, rk_max = 0;
+    long rk_n = 0, rk_big = 0;
+
     double pl_tok = 0, pl_s = 0, sp_tok = 0, sp_s = 0, prime_s = 0, kl_sum = 0, kl_max = 0, tps_ratio = 0, pre_ms_sum = 0;
     long kl_n = 0, kl_big = 0;
     int bad = 0, declines = 0;
@@ -140,13 +164,31 @@ int main(int argc, char** argv) {
         // ---- plain
         e.clear_context();
         std::vector<int> ids = pr.ids;
+        t = clk::now();
         auto l = e.prefill(ids);
+        std::printf("   prefill %d tok %.1f ms\n", P, 1e3 * since(t));
         const int V = (int)l.size();
         int tok = 0;
         for (int c = 1; c < V; c++) if (float(l[c]) > float(l[tok])) tok = c;
         const int tok0 = tok;
         std::vector<int> ptoks{tok};
         std::vector<top_lp> pref;
+        // reference rows: row j (j = 0 the prefill's) counts while plain's tokens 0 .. j - 1 match the reference's
+        const ref_run* rr = nullptr;
+        for (const auto& r : refs) if (r.first == pr.name) rr = &r.second;
+        std::vector<top_lp> rows_out;
+        double rk_p = 0, rk_pm = 0;
+        long rk_pn = 0;
+        auto ref_row = [&](size_t j) {
+            if (rf_out) rows_out.push_back(top100(lp));
+            if (!rr || j >= rr->rows.size()) return;
+            for (size_t i = 0; i < j; i++) if (i >= rr->toks.size() || rr->toks[i] != ptoks[i]) return;
+            const double k = kld(rr->rows[j], lp);
+            rk_p += k; rk_pm = std::max(rk_pm, k); rk_pn++;
+            rk_sum += k; rk_max = std::max(rk_max, k); rk_n++; rk_big += k > 0.01;
+        };
+        log_softmax([&](int c) { return float(l[c]); }, V, lp);
+        ref_row(0);
         double ps = 0;
         while ((int)ptoks.size() <= n_new && !is_stop(tok)) {
             t = clk::now();
@@ -154,10 +196,26 @@ int main(int argc, char** argv) {
             ps += since(t);
             log_softmax([&](int c) { return float(lf[c]); }, V, lp);
             pref.push_back(top100(lp));
+            ref_row(ptoks.size());
             tok = pref.back().id[0];
             ptoks.push_back(tok);
         }
         const int pn = (int)ptoks.size() - 1;
+        if (rr) {
+            size_t same = 0;
+            while (same < ptoks.size() && same < rr->toks.size() && ptoks[same] == rr->toks[same]) same++;
+            std::printf("   ref: KLD mean %.6f max %.5f (%ld rows), tokens same %zu / %zu\n",
+                        rk_pn ? rk_p / rk_pn : 0.0, rk_pm, rk_pn, same, ptoks.size());
+        }
+        if (rf_out) {
+            std::fprintf(rf_out, "%s %zu %zu\n", pr.name.c_str(), ptoks.size(), rows_out.size());
+            for (int x : ptoks) std::fprintf(rf_out, "%d ", x);
+            std::fprintf(rf_out, "\n");
+            for (const auto& row : rows_out) {
+                for (int i = 0; i < TOPN; i++) std::fprintf(rf_out, "%d %.9g ", row.id[i], row.lp[i]);
+                std::fprintf(rf_out, "\n");
+            }
+        }
 
         // ---- speculation
         e.clear_context();
@@ -171,6 +229,11 @@ int main(int argc, char** argv) {
             ls = e.prefill(ids);
             pre_ms = 1e3 * since(t);
             pre_ms_sum += pre_ms;
+        }
+        if (const char* ck = std::getenv("E2E_CKPT")) {
+            // as flm does after every prompt; E2E_CKPT=sleep: the same pause without it (a timing probe)
+            if (!std::strcmp(ck, "sleep")) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            else e.checkpoint();
         }
         tok = 0;
         for (int c = 1; c < V; c++) if (float(ls[c]) > float(ls[tok])) tok = c;
@@ -248,5 +311,7 @@ int main(int argc, char** argv) {
                 prompts.size(), pl_tok, pl_tok / pl_s, sp_tok, sp_tok / sp_s, (sp_tok / sp_s) / (pl_tok / pl_s), tps_ratio / n, 1e3 * prime_s,
                 kl_n ? kl_sum / kl_n : 0.0, kl_max, kl_n, kl_big, bad, declines);
     if (pre > 0) std::printf("split prefill of the last %d tokens: %.1f ms mean\n", pre, pre_ms_sum / std::max<size_t>(1, prompts.size()));
+    if (ref_in) std::printf("REF KLD mean %.6f max %.5f over %ld rows (%ld > 0.01)\n", rk_n ? rk_sum / rk_n : 0.0, rk_max, rk_n, rk_big);
+    if (rf_out) std::fclose(rf_out);
     return bad || declines ? 1 : 0;
 }
