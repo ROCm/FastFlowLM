@@ -408,8 +408,8 @@ class Plumbing(unittest.TestCase):
         """CI_MQ_LIVE from the repository variable, off unless it is "true"; os on
         Windows XRT, runtime on Linux HRX, the primary variant on Linux XRT."""
         self.assertIn("\nenv:\n  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}\n", self.workflow)
-        # The rollback switch: on unless the variable says off.
-        self.assertIn("\n  FLM_CASE_TIERS: ${{ vars.FLM_CASE_TIERS == 'off' && 'off' || 'on' }}\n",
+        # The rollback switch: on unless the variable says off; a release runs every case.
+        self.assertIn("\n  FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}\n",
                       self.workflow)
 
         def with_block(label: str) -> str:

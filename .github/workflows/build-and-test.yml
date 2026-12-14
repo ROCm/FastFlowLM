@@ -228,9 +228,11 @@ concurrency:
 # unset is on): "off" runs every case on the pr tier too, as before the
 # tiers. Values off|on, default on, legacy off; observed for two weeks from
 # the day it is merged, then deleted with the off path two weeks after that.
+# A release (release.yml) always runs every case: it runs the pr tier, and
+# nothing yet holds it for a green nightly that ran the full cases.
 env:
   CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}
-  FLM_CASE_TIERS: ${{ vars.FLM_CASE_TIERS == 'off' && 'off' || 'on' }}
+  FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}
 
 jobs:
   changes:
