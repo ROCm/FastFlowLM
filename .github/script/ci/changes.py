@@ -30,6 +30,12 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              runs, or a changed file is oga-hipep code, a GPU catalog entry,
              the frontend of a family with a GPU entry, or a test of the chat,
              api and shutdown suites that job runs
+  source     true when the models-from-source and model-extension builds and
+             their tests can see the change (SOURCE_BUILD and the src/include
+             headers source_build_headers finds): the Gemma4e engine compiled
+             from src/detail, the Gemma4-open bundle and what builds or loads
+             them. Anything else is in the prebuilt-engine packages the other
+             test jobs test. True when the changed files are unknown or none
   new_models comma-separated NPU catalog entries (model ids) the change adds,
              or whose weights it points at another package (name or url):
              entries no runner has yet. The test jobs download them whatever
@@ -760,6 +766,84 @@ GPU_ONLY_SUITES = {"shutdown"}
 # it, so they run chat (and the extension jobs) without HIPEP.
 EXTENSION_TESTS = re.compile(r"^src/test/model_extension_(gemma4e|consumer)/")
 
+# What the models-from-source and model-extension jobs (build-*-source,
+# build-*-extension-*, test-*-source, test-*-extension-*) build or load that
+# the prebuilt-engine packages do not: the Source variants compile the
+# Gemma4e engine from src/detail (FLM_BUILD_GEMMA4E, src/detail/CMakeLists.txt)
+# into an otherwise ordinary package, and model-extension-build.yml compiles
+# src/detail again, with src/test/model_extension_gemma4e, into the
+# Gemma4-open bundle, against the package's model-extension interface (the
+# only package code it links: AutoModel/model_extension.h through
+# FastFlowLM::ModelExtension) and src/lib's q4_npu_eXpress, mha and aiebu,
+# with the tokenizers and the codecs from third_party/ and src/cmake/. The
+# package then loads it through its model-extension frontend and backend.
+# The server, the runtime and every other engine are the same in these
+# packages as in the ones the other test jobs test, so a change to them
+# leaves these jobs out; so does a change to the npu_test harness, which
+# those jobs run too. The src/include headers the engine and the bundle
+# compile are found by source_build_headers.
+SOURCE_BUILD = re.compile(
+    r"^(src/detail/"
+    r"|src/test/model_extension_(gemma4e|consumer)/"
+    r"|src/schemas/"
+    r"|src/cmake/(FastFlowLMModelExtension[^/]*|FlmAudioCodecs\.cmake|FlmImageCodecs\.cmake)$"
+    r"|src/(CMakeLists\.txt|CMakePresets\.json)$"
+    r"|src/include/models/gemma4e/"
+    r"|src/(include|common)/AutoModel/(modeling_gemma4e(_image|_audio)?\.(hpp|cpp)|model_extension[^/]*)$"
+    r"|src/common/AutoEmbeddingModel/model_extension[^/]*$"
+    r"|src/lib/(xrt|hrx)/(lib)?(q4_npu_eXpress|mha|aiebu|aiebu_static)\.(so|dll|lib|a)$"
+    r"|third_party/"
+    r"|\.github/workflows/(lin-build|win-build|model-extension-build)\.yml$"
+    r"|\.github/actions/(lin-build|win-build)/"
+    r"|\.github/script/ci/setup_windows_deps\.ps1$"
+    r"|\.github/windows-deps/)")
+# The sources whose quoted #includes source_build_headers follows, and the
+# include directories they are compiled with (src/detail/CMakeLists.txt,
+# src/test/model_extension_gemma4e/CMakeLists.txt).
+SOURCE_BUILD_ROOTS = ("src/detail", "src/test/model_extension_gemma4e")
+SOURCE_BUILD_INCLUDE_DIRS = ("src/include", "src/detail")
+QUOTED_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.MULTILINE)
+C_SOURCE = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".inc")
+
+
+@lru_cache(maxsize=None)
+def source_build_headers(repo: Path = REPO_ROOT) -> frozenset:
+    """The files outside SOURCE_BUILD_ROOTS that the from-source Gemma4e
+    engine and the Gemma4-open bundle compile: the quoted #includes of their
+    sources, followed transitively, each looked up beside the including file
+    and then in SOURCE_BUILD_INCLUDE_DIRS, as the compiler does. Repository
+    paths; empty when the roots are not in the checkout."""
+    root = repo.resolve()
+    dirs = [root / d for d in SOURCE_BUILD_INCLUDE_DIRS]
+    todo = [f for r in SOURCE_BUILD_ROOTS if (root / r).is_dir()
+            for f in (root / r).rglob("*") if f.is_file() and f.suffix.lower() in C_SOURCE]
+    seen: set = set()
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for name in QUOTED_INCLUDE.findall(text):
+            for base in (path.parent, *dirs):
+                hit = Path(os.path.normpath(base / name))
+                if hit.is_file():
+                    todo.append(hit)
+                    break
+    out = set()
+    for path in seen:
+        try:
+            out.add(path.relative_to(root).as_posix())
+        except ValueError:
+            continue
+    return frozenset(p for p in out if not p.startswith(tuple(r + "/" for r in SOURCE_BUILD_ROOTS)))
+
+
+def reaches_source_build(path: str, repo: Path = REPO_ROOT) -> bool:
+    """Whether the models-from-source or model-extension jobs can see a
+    change to path (see SOURCE_BUILD)."""
+    return bool(SOURCE_BUILD.match(path)) or path in source_build_headers(repo)
+
 # Tests of shared code kept in an engine's test directory, which name no family:
 # test_model_downloader tests src/pull, beside the phi4 corelib tests it came
 # with. A change to phi4's own entries shows in the catalog.
@@ -963,6 +1047,9 @@ class Decision:
     suites: Optional[set] = field(default_factory=set)
     # A changed file reaches an oga-hipep model (every suite running does too).
     hipep: bool = False
+    # A changed file reaches the models-from-source or model-extension jobs
+    # (reaches_source_build).
+    source_build: bool = False
     # NPU catalog entries no runner has yet (see new_downloads).
     new_models: list = field(default_factory=list)
     # The oga-hipep entries with weights no runner has yet (new_downloads'
@@ -1029,6 +1116,7 @@ class Decision:
         self.suites = set()
         self.families = set()
         self.hipep = False
+        self.source_build = False
         self.new_models = []
         self.gpu_models = set()
         self.gpu_edit_families = set()
@@ -1152,6 +1240,7 @@ class Decision:
         if self.new_models:
             parts.append("new models: " + ", ".join(self.new_models))
         parts.append(hipep)
+        parts.append("models-from-source and extension jobs: " + ("run" if self.source_build else "skipped"))
         if self.gpu_models:
             parts.append("GPU models with new weights: " + ", ".join(sorted(self.gpu_models)))
         if self.gpu_edit_families:
@@ -1174,6 +1263,7 @@ class Decision:
                 # own selection devkit_stage.py adds).
                 "suites": self.suites_value() if self.run_tests else "none",
                 "hipep": str(self.runs_hipep()).lower(),
+                "source": str(self.run_tests and self.source_build).lower(),
                 "new_models": ",".join(self.new_models),
                 "hipep_models": ",".join(sorted(self.gpu_models)),
                 "hipep_families": ",".join(sorted(self.families | self.gpu_edit_families)),
@@ -1576,6 +1666,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         engine_libs = engine_library_files(devkit_engines)
     if files is None:
         d.asr_full = True
+        d.source_build = True
         d.devkit_catalog = True
         d.devkit_areas = set(ALL_DEVKIT_AREAS)
         d.source_areas = set(ALL_DEVKIT_AREAS)
@@ -1588,6 +1679,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     if not files:
         # Tests more, as everywhere here, but no bench: the user's rule is to
         # bench only when engine or kernel source changed.
+        d.source_build = True
         d.reasons.append("no changed files: running the tests anyway; no dev-kit benches")
         return d
 
@@ -1716,6 +1808,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.xclbin_compare_only = True
         d.reasons.append(f"{shipped[0]}{f' and {len(shipped) - 1} more' if len(shipped) > 1 else ''}: "
                          "shipped kernel(s) -> xclbin, rebuilt from the dev kit to compare (nothing staged)")
+
+    source = next((f for f in code if reaches_source_build(f, root)), None)
+    if source is not None:
+        d.source_build = True
+        d.reasons.append(f"{source}: built or loaded by the models-from-source and model-extension jobs")
 
     head_catalog = load_catalog(head_catalog_text)
     gpu_fams = gpu_families(head_catalog)

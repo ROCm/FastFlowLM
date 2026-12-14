@@ -84,7 +84,75 @@ class SwapVerified(unittest.TestCase):
         d = changes.decide(list(self.FILES))
         d.skip_for_swap()
         self.assertFalse(d.devkit_stage() or d.bench() or d.runs_hipep())
+        self.assertEqual(d.outputs()["source"], "false")
         self.assertTrue(d.devkit_catalog)
+
+
+class SourceBuild(unittest.TestCase):
+    """The models-from-source and model-extension jobs run only for what they
+    build or load beyond the prebuilt-engine packages (SOURCE_BUILD and the
+    headers source_build_headers finds)."""
+
+    def source(self, *files: str) -> bool:
+        return changes.decide(list(files)).outputs()["source"] == "true"
+
+    def test_the_gemma4e_source_path_runs_them(self):
+        for f in ("src/detail/x.cpp", "src/detail/gemma4e_npu/gemma4e_npu.cpp", "src/detail/CMakeLists.txt",
+                  "src/test/model_extension_gemma4e/model_extension.cpp",
+                  "src/test/model_extension_consumer/provider.c",
+                  "src/schemas/model-extension-manifest-v1.schema.json",
+                  "src/cmake/FastFlowLMModelExtension.cmake", "src/cmake/FastFlowLMModelExtensionConfig.cmake.in",
+                  "src/cmake/FlmImageCodecs.cmake", "src/CMakeLists.txt",
+                  "src/include/models/gemma4e/gemma4e_payload.hpp",
+                  "src/common/AutoModel/modeling_gemma4e.cpp", "src/common/AutoModel/modeling_gemma4e_audio.cpp",
+                  "src/include/AutoModel/modeling_gemma4e.hpp",
+                  "src/common/AutoModel/model_extension_backend.cpp", "src/include/AutoModel/model_extension.h",
+                  "src/common/AutoEmbeddingModel/model_extension_embedding.cpp",
+                  "src/lib/xrt/libq4_npu_eXpress.so", "src/lib/xrt/mha.lib", "src/lib/hrx/libaiebu.a",
+                  # Headers the engine and the bundle compile.
+                  "src/include/npu_utils/npu_utils.hpp", "src/include/typedef.hpp",
+                  "third_party/tokenizers-cpp",
+                  ".github/workflows/lin-build.yml", ".github/workflows/win-build.yml",
+                  ".github/workflows/model-extension-build.yml", ".github/actions/win-build/action.yml",
+                  ".github/script/ci/setup_windows_deps.ps1"):
+            with self.subTest(f=f):
+                self.assertTrue(self.source(f))
+
+    def test_other_shared_code_and_other_families_leave_them_out(self):
+        for f in ("src/lib/xrt/libqwen3_npu.so", "src/lib/xrt/qwen3_npu.dll", "src/server/rest_handler.cpp",
+                  "src/server/server.cpp", "src/common/oga/x.cpp", "src/common/AutoModel/modeling_qwen3.cpp",
+                  "src/common/AutoModel/modeling_gemma4e_dflash.cpp", "src/include/models/gemma4e_flash/x.hpp",
+                  "src/lib/xrt/libgemma4e_npu.so", "src/common/whisper/whisper.cpp",
+                  ".github/script/npu_test/suites/chat.py", ".github/script/npu_test/harness.py",
+                  "src/model_list.json", "docs/index.md"):
+            with self.subTest(f=f):
+                self.assertFalse(self.source(f))
+
+    def test_unknown_or_no_files_run_them(self):
+        self.assertEqual(changes.decide(None).outputs()["source"], "true")
+        self.assertEqual(changes.decide([]).outputs()["source"], "true")
+        self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["source"], "true")
+
+    def test_nothing_built_runs_none(self):
+        self.assertEqual(cli("--files", "src/detail/README.md")["source"], "false")
+
+    def test_headers_follow_the_includes(self):
+        headers = changes.source_build_headers(changes.REPO_ROOT)
+        for h in ("src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp", "src/include/AutoModel/model_extension.h",
+                  "src/include/tensor_utils/q4_npu_eXpress.hpp"):
+            with self.subTest(h=h):
+                self.assertIn(h, headers)
+        self.assertFalse([h for h in headers if h.startswith(("src/server/", "src/common/oga/", "src/detail/"))])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src/detail/e").mkdir(parents=True)
+            (root / "src/include/sub").mkdir(parents=True)
+            (root / "src/detail/e/a.cpp").write_text('#include "sub/b.hpp"\n', encoding="utf-8")
+            (root / "src/include/sub/b.hpp").write_text('  #  include "c.hpp"\n', encoding="utf-8")
+            (root / "src/include/sub/c.hpp").write_text("", encoding="utf-8")
+            (root / "src/include/d.hpp").write_text("", encoding="utf-8")
+            self.assertEqual(changes.source_build_headers(root),
+                             {"src/include/sub/b.hpp", "src/include/sub/c.hpp"})
 
 
 class Cli(unittest.TestCase):
@@ -399,7 +467,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep",
+                         ["run_tests", "families", "asr_full", "suites", "hipep", "source",
                           "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog",
                           "devkit_areas",
                           "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench",

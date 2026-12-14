@@ -828,8 +828,10 @@ jobs:
       variants: HRX-portable
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
 
-  # The models-from-source builds are only tested when the chat suite runs, so
-  # they are only built then. Every product build stages the run's dev-kit
+  # The models-from-source builds are only tested when the change reaches the
+  # Gemma4e engine built from src/detail or what builds it (detect-changes
+  # source; always on the nightly and a dispatch), so they are only built
+  # then. Every product build stages the run's dev-kit
   # files (devkit-stage) when there are any, so each package is what main
   # would ship after the swap.
   build-lin-source-portable:
