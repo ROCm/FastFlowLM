@@ -1686,6 +1686,120 @@ void delta_head(const layer_weights& L, int j, float* S, const float* c, const f
     }
 }
 
+/// \brief delta_head() in chunks of C tokens: one sweep of S per chunk, not per token. With S0 the state before the
+///        chunk, G_c the decay from the chunk's start to token c and R_mc = G_c / G_m (products of the decays):
+///        mem_c = G_c S0^T k_c + sum_{m<c} R_mc (k_m.k_c) d_m, d_c = (v_c - mem_c) beta_c,
+///        o_c = G_c S0^T q_c + sum_{m<=c} R_mc (k_m.q_c) d_m, S = G_{C-1} S0 + sum_m R_m,C-1 k_m d_m^T.
+///        The sweep that writes a chunk's S also forms the next chunk's S^T k and S^T q. The same values as
+///        delta_head() up to fp32 rounding (sums in another order); o not null
+template <int C>
+void delta_head_chunk(const layer_weights& L, int j, float* S, const float* c, const float* al, const float* be, int T, float* o) {
+    const float qscale = 1.0f / std::sqrt((float)GDH);
+    constexpr int NV = GDH / 16;
+    auto decay = [&](int t) { return std::exp(softplus(al[(size_t)t * GV_H + j] + L.dt_bias[j]) * L.ssm_a[j]); };
+    // the chunk's k and q * qscale (zero past the pass's end), a chunk's S^T k and S^T q
+    alignas(64) float kc[2][C][GDH], qc[2][C][GDH], SK[C][GDH], SQ[C][GDH], dm[C][GDH], W[C][GDH];
+    auto load = [&](int b, int t0) {
+        for (int m = 0; m < C; m++) {
+            const int t = t0 + m;
+            if (t < T) {
+                const float* ct = c + (size_t)t * GCONV_CH;
+                std::memcpy(kc[b][m], ct + GQKD + (j / 2) * GDH, GDH * sizeof(float));
+                const float* q = ct + (j / 2) * GDH;
+                for (int i = 0; i < GDH; i++) qc[b][m][i] = q[i] * qscale;
+            } else {
+                std::memset(kc[b][m], 0, sizeof(kc[b][m]));
+                std::memset(qc[b][m], 0, sizeof(qc[b][m]));
+            }
+        }
+    };
+    load(0, 0);
+    for (int e = 0; e < NV; e++) {
+        __m512 ak[C], aq[C];
+        for (int m = 0; m < C; m++) ak[m] = aq[m] = _mm512_setzero_ps();
+        for (int i = 0; i < GDH; i++) {
+            const __m512 sv = _mm512_loadu_ps(S + (size_t)i * GDH + e * 16);
+            for (int m = 0; m < C; m++) {
+                ak[m] = _mm512_fmadd_ps(_mm512_set1_ps(kc[0][m][i]), sv, ak[m]);
+                aq[m] = _mm512_fmadd_ps(_mm512_set1_ps(qc[0][m][i]), sv, aq[m]);
+            }
+        }
+        for (int m = 0; m < C; m++) {
+            _mm512_store_ps(SK[m] + e * 16, ak[m]);
+            _mm512_store_ps(SQ[m] + e * 16, aq[m]);
+        }
+    }
+    for (int t0 = 0, b = 0; t0 < T; t0 += C, b ^= 1) {
+        const int n = std::min(C, T - t0);
+        float g[C], G[C], R[C][C];
+        for (int m = 0; m < C; m++) g[m] = m < n ? decay(t0 + m) : 1.0f;
+        for (int m = 0; m < C; m++) G[m] = m ? G[m - 1] * g[m] : g[m];
+        for (int m = 0; m < C; m++) {
+            R[m][m] = 1.0f;
+            for (int x = m + 1; x < C; x++) R[m][x] = R[m][x - 1] * g[x];
+        }
+        // d and o of the chunk's tokens, one after the other
+        for (int x = 0; x < n; x++) {
+            const int t = t0 + x;
+            const float bt = sigmoid(be[(size_t)t * GV_H + j]);
+            const float* v = c + (size_t)t * GCONV_CH + 2 * GQKD + j * GDH;
+            __m512 mem[NV], acc[NV];
+            const __m512 gx = _mm512_set1_ps(G[x]);
+            for (int e = 0; e < NV; e++) {
+                mem[e] = _mm512_mul_ps(gx, _mm512_load_ps(SK[x] + e * 16));
+                acc[e] = _mm512_mul_ps(gx, _mm512_load_ps(SQ[x] + e * 16));
+            }
+            for (int m = 0; m < x; m++) {
+                const __m512 wk = _mm512_set1_ps(R[m][x] * dot(kc[b][m], kc[b][x], GDH));
+                const __m512 wq = _mm512_set1_ps(R[m][x] * dot(kc[b][m], qc[b][x], GDH));
+                for (int e = 0; e < NV; e++) {
+                    const __m512 dv = _mm512_load_ps(dm[m] + e * 16);
+                    mem[e] = _mm512_fmadd_ps(wk, dv, mem[e]);
+                    acc[e] = _mm512_fmadd_ps(wq, dv, acc[e]);
+                }
+            }
+            const __m512 bv = _mm512_set1_ps(bt);
+            const __m512 wq = _mm512_set1_ps(dot(kc[b][x], qc[b][x], GDH));
+            float* ot = o + (size_t)t * GVD + j * GDH;
+            for (int e = 0; e < NV; e++) {
+                const __m512 dv = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v + e * 16), mem[e]), bv);
+                _mm512_store_ps(dm[x] + e * 16, dv);
+                _mm512_storeu_ps(ot + e * 16, _mm512_fmadd_ps(wq, dv, acc[e]));
+            }
+        }
+        for (int m = n; m < C; m++) std::memset(dm[m], 0, sizeof(dm[m]));
+        // S = G_{n-1} S + sum_m R_m,n-1 k_m d_m^T, and the next chunk's S^T k and S^T q
+        for (int m = 0; m < C; m++)
+            for (int i = 0; i < GDH; i++) W[m][i] = m < n ? R[m][n - 1] * kc[b][m][i] : 0.0f;
+        const __m512 gl = _mm512_set1_ps(G[n - 1]);
+        const bool next = t0 + C < T;
+        if (next) load(b ^ 1, t0 + C);
+        for (int e = 0; e < NV; e++) {
+            __m512 dv[C], ak[C], aq[C];
+            for (int m = 0; m < C; m++) {
+                dv[m] = _mm512_load_ps(dm[m] + e * 16);
+                ak[m] = aq[m] = _mm512_setzero_ps();
+            }
+            for (int i = 0; i < GDH; i++) {
+                float* Si = S + (size_t)i * GDH + e * 16;
+                __m512 sv = _mm512_mul_ps(gl, _mm512_loadu_ps(Si));
+                for (int m = 0; m < C; m++) sv = _mm512_fmadd_ps(_mm512_set1_ps(W[m][i]), dv[m], sv);
+                _mm512_storeu_ps(Si, sv);
+                if (next)
+                    for (int m = 0; m < C; m++) {
+                        ak[m] = _mm512_fmadd_ps(_mm512_set1_ps(kc[b ^ 1][m][i]), sv, ak[m]);
+                        aq[m] = _mm512_fmadd_ps(_mm512_set1_ps(qc[b ^ 1][m][i]), sv, aq[m]);
+                    }
+            }
+            if (next)
+                for (int m = 0; m < C; m++) {
+                    _mm512_store_ps(SK[m] + e * 16, ak[m]);
+                    _mm512_store_ps(SQ[m] + e * 16, aq[m]);
+                }
+        }
+    }
+}
+
 void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* bk, mm_backend* mm) {
     const int P0 = (int)s.tokens.size();
     sub_prof& sp = sub(T);
@@ -1755,8 +1869,10 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(bf2f(zt[d]));
     };
     // the delta rule, one v head per work item; yr (if not null): the gate's z of tokens [a, a + n) in the in_proj's y
-    // (pitch ld)
-    auto delta = [&](int a, int n, bool gated = false, const u16* yr = nullptr, size_t ld = 0) {
+    // (pitch ld). A pass of 16 tokens or more: in chunks of Q4M_GDN_CHUNK tokens (8 or 4, default 8; 0: token by token),
+    // one sweep of the state per chunk
+    static const int chunk = [] { const char* e = std::getenv("Q4M_GDN_CHUNK"); return e ? std::atoi(e) : 8; }();
+    auto delta =[&](int a, int n, bool gated = false, const u16* yr = nullptr, size_t ld = 0) {
         auto vhead = [&](int j) {
             const size_t h = (size_t)j * GDH * GDH;
             float* S = s.ssm[il].data() + h;
@@ -1765,7 +1881,10 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
                 std::memcpy(Sp, S, (size_t)GDH * GDH * sizeof(float));
                 S = Sp;
             }
-            delta_head(L, j, S, c + (size_t)a * CH, al.data() + (size_t)a * GV_H, be.data() + (size_t)a * GV_H, n, o + (size_t)a * GVD);
+            const float *ca = c + (size_t)a * CH, *ala = al.data() + (size_t)a * GV_H, *bea = be.data() + (size_t)a * GV_H;
+            if (chunk == 8 && !s.spec.on && n >= 16) delta_head_chunk<8>(L, j, S, ca, ala, bea, n, o + (size_t)a * GVD);
+            else if (chunk == 4 && !s.spec.on && n >= 16) delta_head_chunk<4>(L, j, S, ca, ala, bea, n, o + (size_t)a * GVD);
+            else delta_head(L, j, S, ca, ala, bea, n, o + (size_t)a * GVD);
             if (gated && yr)
                 for (int t = a; t < a + n; t++) gate_y((int64_t)t * GV_H + j, yr + (size_t)(t - a) * ld + CH + (size_t)j * GDH);
             else if (gated)
