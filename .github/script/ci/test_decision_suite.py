@@ -20,7 +20,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from npu_test.harness import FAIL, PASS, WARN, Context  # noqa: E402
+from npu_test.harness import FAIL, PASS, SKIP, WARN, Context  # noqa: E402
 from npu_test.plan import Model, Plan  # noqa: E402
 from npu_test.suites import decision  # noqa: E402
 
@@ -53,13 +53,13 @@ def d1_post(server, body):
     return 200, {"answers": answers, "usage": {"input_tokens": 42, "output_tokens": 0}}
 
 
-def run(model: str, tier: str = "pr", post=d1_post) -> dict:
-    """check_model's results, case -> status."""
+def run(model: str, tier: str = "pr", post=d1_post, **selection) -> dict:
+    """check_model's results, case -> status; selection as harness.Context takes it."""
     catalog = {m.id: m for m in (Model(id="d1:2b", family="d1", labels=["decision"]),
                                  Model(id="d3:lite", family="d3", labels=["decision"]))}
     with tempfile.TemporaryDirectory() as tmp:
         ctx = Context(flm_bin="flm", label="test", tier=tier, plan=Plan(catalog, tier, []),
-                      out_dir=Path(tmp), request_timeout=1)
+                      out_dir=Path(tmp), request_timeout=1, **selection)
         with mock.patch.object(decision, "post", post), contextlib.redirect_stdout(io.StringIO()):
             decision.check_model(ctx, SERVER, model)
     return {r.case: r.status for r in ctx.results}
@@ -71,6 +71,12 @@ class D1Contract(unittest.TestCase):
 
     def test_install_runs_goldens_and_types(self):
         self.assertEqual(run("d1:2b", "install"), {"goldens": WARN, "types": PASS})
+
+    def test_variant_cases_leave_a_secondary_variant_once_the_merge_queue_is_live(self):
+        """invalid and not-json are variant; goldens and types core (harness.py)."""
+        self.assertEqual(run("d1:2b", mq_live=True), {"goldens": WARN, "types": PASS})
+        self.assertEqual(run("d1:2b", mq_live=True, primary=True),
+                         {"goldens": WARN, "types": PASS, "invalid": PASS, "not-json": PASS})
 
     def test_a_wrong_reply_fails(self):
         def no_usage(server, body):
@@ -109,6 +115,48 @@ class D1Contract(unittest.TestCase):
         self.assertTrue(decision.is_d3(ctx, "d3:lite"))
         self.assertTrue(decision.is_d3(ctx, "d3:edge"))
         self.assertFalse(decision.is_d3(ctx, "d1:2b"))
+
+
+class PrefixTiers(unittest.TestCase):
+    """d3:turbo's own checks are variant: a pull request that changes d3 runs
+    them on every job until the merge queue is live, then on the primary
+    variant. track, which only Windows XRT can pass (FFmpeg through
+    LoadLibraryA), is full and os-sensitive, so --sensitive os keeps it."""
+
+    def run_prefix(self, tier: str, **selection) -> dict:
+        listing = {"data": [{"question_types": ["box", "track"], "assets": True,
+                             "long_context": False}]}
+        server = SimpleNamespace(name="decision-test", alive=lambda: True,
+                                 died=lambda grace=0.0: False,
+                                 client=SimpleNamespace(get_json=lambda path, timeout=0: listing))
+
+        def no_ffmpeg(server, body):
+            return 422, {"detail": "decoding backend not available"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = Context(flm_bin="flm", label="test", tier=tier, plan=None, out_dir=Path(tmp),
+                          request_timeout=1, **selection)
+            with mock.patch.object(decision, "post", no_ffmpeg), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                decision.prefix_bidirectional(ctx, server, "d3:turbo")
+        return {r.case: r.status for r in ctx.results}
+
+    OWN = {"models", "box", "state-once-usage", "box-image", "assets", "long-context"}
+
+    def test_pr_tier(self):
+        self.assertEqual(set(self.run_prefix("pr")), self.OWN)
+        self.assertEqual(set(self.run_prefix("pr", sensitive=("os",))), self.OWN | {"track"})
+
+    def test_pr_tier_once_the_merge_queue_is_live(self):
+        self.assertEqual(self.run_prefix("pr", mq_live=True), {"models": PASS})
+        self.assertEqual(set(self.run_prefix("pr", mq_live=True, primary=True)), self.OWN)
+        self.assertEqual(self.run_prefix("pr", mq_live=True, sensitive=("os",)),
+                         {"models": PASS, "track": SKIP})
+
+    def test_full_tier(self):
+        self.assertEqual(set(self.run_prefix("full")),
+                         {"models", "box", "state-once-usage", "box-image", "assets", "track",
+                          "long-context"})
 
 
 if __name__ == "__main__":

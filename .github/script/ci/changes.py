@@ -459,6 +459,10 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     # change to it changes no test (ci/test_known_failures.py checks it), and
     # the next run shows its effect.
     r"|\.github/script/npu_test/known_failures\.json$"
+    # The suite time budgets: merge_reports.py, in the summary job of every
+    # run, warns on them and never fails, and no test reads them, so a change
+    # to them changes no test (test_merge_reports.py checks the file).
+    r"|\.github/ci/budgets\.yml$"
     r"|\.github/script/npu_test/assets/(test_audio\.mp3|test_image2\.jpg)$"
     r"|\.github/script/assets/d3_goldens_flash\.jsonl$"
     r"|src/(home_install\.sh|update_qwen35\.sh|WinSetup\.ps1|CMakeSettings\.json)$"

@@ -72,7 +72,9 @@ def run(ctx) -> None:
     run_all = tests / "openai_api_test" / "run_all.py"
     auto_model_test = tests / "openai_api_test" / "test_auto_model.py"
     usage = tests / "openai_usage" / "test_usage_contract.py"
-    with ctx.case(NAME, "scripts-present") as case:
+    with ctx.case(NAME, "scripts-present", tier="core", scope="once",
+                  os_reviewed="checks the checkout holds the scripts") as case:
+        case.gate()
         missing = [str(p) for p in (run_all, auto_model_test, usage) if not p.is_file()]
         # The workflow sparse-checks-out these directories; a path change there
         # would otherwise look like every model passing nothing.
@@ -110,7 +112,9 @@ def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
     with ctx.server(f"{NAME}-auto-model", server_args) as server:
         args = [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout),
                 *always_thinks, "-k", AUTO_MODEL_CASE]
-        with ctx.case(NAME, "auto_model_rules_only", model, server) as case:
+        with ctx.case(NAME, "auto_model_rules_only", model, server, tier="variant",
+                      os_reviewed="runs test_auto_model.py; routing is host logic") as case:
+            case.gate()
             parser = RunAllParser(ctx, model, server, case_prefix=AUTO_MODEL_CASE_PREFIX)
             out = run_script(ctx, auto_model_test, args, model, AUTO_MODEL_TIMEOUT,
                              on_line=parser.feed, extra_env=AUTO_MODEL_ENV)
@@ -130,7 +134,12 @@ def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
 
 
 def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
-    with ctx.case(NAME, "load", model, server) as case:
+    # The first load on Windows: the model directory (SHGetFolderPathA or
+    # FLM_MODEL_PATH), paths joined with backslashes and opened as ANSI, the
+    # delay-loaded engine DLL. Every api case depends on it.
+    with ctx.case(NAME, "load", model, server, tier="core", sensitive=("os",),
+                  guards="#1066 / 72d54c0a (delay-loaded engine DLL), issue #83 (model "
+                         "directory)") as case:
         # Loading (and downloading) gets its own case and timeout, so a model
         # that cannot load is one failure rather than every case timing out.
         server.client.chat(model, [{"role": "user", "content": "Hi"}], stream=False,
@@ -143,7 +152,9 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
     always_thinks = ["--always-thinks"] if info.always_thinks else []
     if info.reasoning_budget:
         always_thinks += ["--reasoning-budget", str(info.reasoning_budget)]
-    with ctx.case(NAME, "openai_api_test", model, server) as case:
+    with ctx.case(NAME, "openai_api_test", model, server, tier="core",
+                  os_reviewed="runs run_all.py as a process; its modules' cases carry "
+                              "their own sensitivities") as case:
         parser = RunAllParser(ctx, model, server)
         timeout = LONG_REASONING_RUN_ALL_TIMEOUT if info.reasoning_budget else RUN_ALL_TIMEOUT
         out = run_script(ctx, run_all, common + always_thinks, model, timeout,
@@ -154,7 +165,9 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
         expect(server.alive(), f"flm serve exited during run_all.py, in "
                                f"{parser.module} after {parser.last_case or 'no case'}")
         parser.check(out)
-    with ctx.case(NAME, "openai_usage", model, server) as case:
+    with ctx.case(NAME, "openai_usage", model, server, tier="core",
+                  os_reviewed="runs test_usage_contract.py as a process; usage is host "
+                              "logic") as case:
         out = run_script(ctx, usage, common, model, USAGE_TIMEOUT)
         case.data.update(out.data())
         check_usage(ctx, model, out)

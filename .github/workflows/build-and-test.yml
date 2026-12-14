@@ -217,6 +217,23 @@ concurrency:
   group: build-and-test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+# Whether the merge queue is live (repository variable; unset is false). Until
+# it is, the pr tier runs the variant cases on every NPU job; after, on the
+# primary variant's only (npu_test/harness.py). An environment variable, so
+# the npu-test action, which cannot read vars, sees it. The summary job's
+# merge_reports.py checks the suite time budgets (.github/ci/budgets.yml)
+# only once it is live.
+#
+# FLM_CASE_TIERS is the case tiers' rollback switch (repository variable;
+# unset is on): "off" runs every case on the pr tier too, as before the
+# tiers. Values off|on, default on, legacy off; observed for two weeks from
+# the day it is merged, then deleted with the off path two weeks after that.
+# A release (release.yml) always runs every case: it runs the pr tier, and
+# nothing yet holds it for a green nightly that ran the full cases.
+env:
+  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}
+  FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -1200,6 +1217,7 @@ jobs:
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux
+          primary-variant: "true"
 
   test-lin-hrx-portable:
     name: Test Linux HRX portable
@@ -1253,6 +1271,7 @@ jobs:
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux-hrx
+          sensitive: runtime
 
   # Only the engines differ from the XRT portable build, and only the Gemma 4
   # engines are built from source so far.
@@ -1560,6 +1579,7 @@ jobs:
         with:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: windows-xrt
+          sensitive: os
           required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models }}
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
@@ -2151,10 +2171,13 @@ jobs:
     steps:
       # History, trees only (blob:none): devkit_swap.py pending compares the
       # staged files' blob ids with the branch's and names a swap CI change.
+      # .github/ci holds the suite time budgets merge_reports.py warns on.
       - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: .github/script/ci
+          sparse-checkout: |
+            .github/script/ci
+            .github/ci
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
