@@ -10,6 +10,14 @@ set(CMAKE_BUILD_TYPE Release)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# OpenMP for the host packing, norm and residual loops (the Makefile builds with -fopenmp)
+find_package(OpenMP)
+if(OpenMP_CXX_FOUND)
+    message(STATUS "OpenMP found - enabling multi-threading support")
+else()
+    message(WARNING "OpenMP not found - the host loops will run single-threaded")
+endif()
+
 # Force x64 architecture on Windows
 if(WIN32)
     set(CMAKE_GENERATOR_PLATFORM x64)
@@ -106,6 +114,14 @@ target_compile_options(qwen3_rerank_npu PUBLIC
     $<$<BOOL:${MSVC}>:/arch:AVX512 /O3 /fp:fast>
     $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O3>
 )
+
+if(OpenMP_CXX_FOUND)
+    target_compile_options(qwen3_rerank_npu PUBLIC
+        $<$<BOOL:${MSVC}>:/openmp>
+        $<$<NOT:$<BOOL:${MSVC}>>:-fopenmp>
+    )
+    target_link_libraries(qwen3_rerank_npu PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 # Add AVX2 specific link flags for MSVC
 if(MSVC)
