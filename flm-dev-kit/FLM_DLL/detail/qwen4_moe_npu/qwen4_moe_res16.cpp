@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "qwen4_moe_hct.hpp"
 #include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_xbfp.hpp"
 
@@ -81,14 +82,16 @@ void combine(u16* res, const float* out, const float* inj, int T) {
 void hc_mix(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bool ffn, mm_backend* mm, const float* cout,
             const float* cinj, const std::function<void(const char*)>& lap) {
     uint32_t nb = 0, rg = 16;
-    u8* const xq = mm->hc_xq(T, nb, rg);
+    u8* const xt = mm->hc_xt(T);   // mHC down transposed: xn as its Q8_0 weights
+    const uint32_t xt_g = q4m::hct::groups(T);
+    u8* const xq = xt ? nullptr : mm->hc_xq(T, nb, rg);
     // byte offset of token t, column col (a multiple of 8) in xq: k chunks of kc columns, each kc / 8 blocks of 8
     auto xq_off = [nb, rg](uint32_t t, uint32_t col) {
         const uint32_t kc = 32 * rg;
         return (((size_t)(col / kc) * nb + t / rg) * (kc / 8) + col % kc / 8) * (rg * q4m_xbfp::XB_ROW8) + t % rg * q4m_xbfp::XB_ROW8;
     };
-    u16* const xb = xq ? nullptr : mm->hc_x(T);
-    if (!xq && !xb) throw std::logic_error("qwen4_moe: the bf16 residual needs the backend's hc x");
+    u16* const xb = xq || xt ? nullptr : mm->hc_x(T);
+    if (!xt && !xq && !xb) throw std::logic_error("qwen4_moe: the bf16 residual needs the backend's hc x");
     std::vector<float> rinv((size_t)T * HC);
     const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
     // the combine (rounded), rms_norm() per stream and the backend's x in one sweep
@@ -110,6 +113,14 @@ void hc_mix(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bo
         const __m512 inv = _mm512_set1_ps(rn);
         rinv[i] = rn;
         const uint32_t qt = (uint32_t)(i / HC), qc = (uint32_t)(i % HC) * D;
+        if (xt) {
+            for (int d = 0; d < D; d += 32) {
+                const __m512 v0 = _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(row + d), inv), _mm512_loadu_ps(g + d));
+                const __m512 v1 = _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(row + d + 16), inv), _mm512_loadu_ps(g + d + 16));
+                q4m::hct::put32(xt, xt_g, qt, qc + d, v0, v1);
+            }
+            return;
+        }
         for (int d = 0; d < D; d += 16) {
             const __m512 v = _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(row + d), inv), _mm512_loadu_ps(g + d));
             if (xb) store_bf16x16(xb + i * D + d, v);

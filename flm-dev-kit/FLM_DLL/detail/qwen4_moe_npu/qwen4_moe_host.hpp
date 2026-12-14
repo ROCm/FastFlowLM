@@ -248,6 +248,9 @@ public:
     ///        columns, nb row blocks per chunk; rg 16: qwen4_moe_xbfp.hpp's A tiles): the caller packs xn's rows there
     ///        instead (nullptr: no such path), then hc_bf16 as above
     virtual u8* hc_xq(int T, uint32_t& nb, uint32_t& rg) { (void)T; (void)nb; (void)rg; return nullptr; }
+    /// \brief hc_x as the Q8_0 weights of mHC down transposed (qwen4_moe_hct.hpp, groups hct::groups(T)): the caller
+    ///        writes xn's 32-column groups there with hct::put32 instead (nullptr: no such path), then hc_bf16 as above
+    virtual u8* hc_xt(int T) { (void)T; return nullptr; }
     /// \brief hc in place on the device's own x and y (the same products and roundings as hc()): hc_begin() readies the
     ///        down product's headers (false: no such path) and tells where the caller writes x[t][col] as bf16 and
     ///        flushes it; hc_run() then runs both products and tells where gate[t][row] is in the y units (fp32, rows of

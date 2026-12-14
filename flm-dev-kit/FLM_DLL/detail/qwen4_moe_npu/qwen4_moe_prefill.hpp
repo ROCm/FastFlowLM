@@ -34,6 +34,7 @@ public:
     void hc(int il, int mixer, const float* xn, int T, float* gate) override;
     u16* hc_x(int T) override;
     u8* hc_xq(int T, uint32_t& nb, uint32_t& rg) override;
+    u8* hc_xt(int T) override;
     const u16* hc_bf16(int il, int mixer, int T) override;
     void in_proj(int il, const float* x, int T, float* y) override;
     const u16* in_proj_bf16(int il, const float* x, int T, size_t& ld) override;

@@ -30,6 +30,7 @@
 #include "npu_utils/npu_utils.hpp"
 #include "qwen4_moe_attn_npu.hpp"
 #include "qwen4_moe_decode.hpp"
+#include "qwen4_moe_hct.hpp"
 #include "qwen4_moe_overlay.hpp"
 #include "qwen4_moe_pool.hpp"
 
@@ -162,6 +163,14 @@ int sx_mask() {
     return m;
 }
 
+// Q4M_HCD_T=0: mHC down as its own sx round (x = xn) at every T, instead of transposed (qwen4_moe_hct.hpp) from
+// Q4M_HCD_T_MIN tokens (default 1024; fewer: the plain round is as fast)
+bool hct_env(int T) {
+    static const bool on = [] { const char* e = std::getenv("Q4M_HCD_T"); return !e || std::atoi(e) != 0; }();
+    static const int min_t = [] { const char* e = std::getenv("Q4M_HCD_T_MIN"); return e ? std::atoi(e) : 1024; }();
+    return on && T >= min_t;
+}
+
 /// \brief u16 elements of x[rows][Din] as bfp16 A tiles
 size_t xq_elems(int rows, uint32_t Din) { return (size_t)rows * Din * 9 / 16; }
 
@@ -258,6 +267,12 @@ struct npu_prefill::Impl {
     std::unique_ptr<buffer<u8>> ple_w;
     npu_decode::dense_units ple_u;
     std::unique_ptr<buffer<u16>> xp, yp;
+    // mHC down transposed (hcT): hc_bf16's x is xt (hc_xt); every mixer's down rows as sx x of 256 rows, made on its
+    // first use (2.36 MB each, 81 mixers), and y [256][hct::y_pitch(T)]
+    bool hct_ok = false, hc_t = false;
+    std::unique_ptr<buffer<u8>> xt;
+    std::vector<std::unique_ptr<buffer<u16>>> hct_x;
+    std::unique_ptr<buffer<u16>> yt;
 
     // step_ms: the stepwise runs (written by run_worker only; part of the product's total)
     struct prof { long runs = 0; double run_ms = 0, prep_ms = 0, total_ms = 0, step_ms = 0, ops = 0; } pf[P_N];
@@ -487,6 +502,65 @@ struct npu_prefill::Impl {
         run(cat, ops, ov::OP_SX, [&](int from) -> npu_app& { return sx_app(p, T, from, K, y_pitch); }, y, x, w);
     }
 
+    /// \brief the hcT run of G groups (all 64 G units: the padding tokens' y is dropped), the array coming from op `from`
+    static constexpr int HCT = npu_decode::LM + 2;
+    npu_app& hct_app(uint32_t G, int from) {
+        const auto key = std::make_tuple(HCT, (int)G, from, 2);
+        auto it = dense_runs.find(key);
+        if (it != dense_runs.end()) return *it->second;
+        if (dense_runs.size() >= 256) dense_runs.clear();
+        const auto t0 = clk::now();
+        auto a = std::make_unique<npu_app>(am->create_app());
+        use_elf_writer(*a);
+        ov::sx_job j;
+        j.rows = HC_RANK;
+        j.y_pitch = hct::S * G * 1024;
+        j.x_groups = HC_RANK / 8;
+        j.w.fmt = ov::DQ_FMT_Q8;
+        j.w.base = 0;
+        j.w.U = 64 * G;
+        j.w.S = hct::S;
+        j.w.nc = hct::NC;
+        j.w.nb = hct::NB;
+        j.w.G = G;
+        j.w.w_ch = (size_t)G * hct::NC * hct::NB * ov::UNIT;
+        int c = from;
+        ov::gen_sx_seq(a->seq(), c, j, HCD);
+        gen_ms += ms_since(t0);
+        a->update_ctrl_seq();
+        seq_ms += ms_since(t0);
+        return *dense_runs.emplace(key, std::move(a)).first->second;
+    }
+
+    /// \brief layer il's mixer (2: the head's) down rows (times the 1 / HC the decode folds into them) as the hcT x:
+    ///        bf16 q d / HC of each Q8_0 value, in the sx layout of 256 rows; made on first use
+    buffer<u16>& hct_down(int il, int mixer) {
+        std::unique_ptr<buffer<u16>>& b = hct_x.at(mixer == 2 ? 2 * NL : 2 * il + mixer);
+        if (b) return *b;
+        const auto t0 = clk::now();
+        const weights& W = dec->host_weights();
+        const qmat& q = mixer == 2 ? W.hc_head.down : mixer == 1 ? W.layer[il].hc_ffn.down : W.layer[il].hc_attn.down;
+        std::vector<float> f((size_t)HC_RANK * HCD);
+        const int CB = HCD / QCOLS;
+        par_for(HC_RANK / QROWS * CB, [&](int k) {
+            const int rb = k / CB, cb = k % CB;
+            const u8* blk = q.block(rb, cb);
+            for (int r = 0; r < QROWS; r++)
+                for (int g = 0; g < QCOLS / 32; g++) {
+                    u16 d;
+                    std::memcpy(&d, blk + 2 * (g * 32 + r), 2);
+                    const float df = bf2f(f2bf(bf2f(d) * (1.0f / HC)));
+                    float* o = f.data() + (size_t)(QROWS * rb + r) * HCD + QCOLS * cb + 32 * g;
+                    for (int c = 0; c < 32; c++) o[c] = (float)(int8_t)blk[512 + (32 * g + c) * 32 + r] * df;
+                }
+        });
+        b = std::make_unique<buffer<u16>>(am->create_bo_buffer<u16>(xq_elems(HC_RANK, HCD)));
+        pack_sx(reinterpret_cast<u8*>(b->data()), f.data(), HCD, HC_RANK, HC_RANK);
+        b->sync_to_device();
+        conv_ms += ms_since(t0);
+        return *b;
+    }
+
     /// \brief the experts' run for the array coming from a run of its own op (its commands and kernel), made on a
     ///        worker; the ms of the commands and of the whole returned
     static std::future<std::pair<double, double>> expert_cmds(npu_app& a, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act,
@@ -545,6 +619,15 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     }
     P.sx_hcd = P.sx[npu_decode::HCD_A] && P.sx[npu_decode::HCD_F];
     P.sx[npu_decode::HCD_A] = P.sx[npu_decode::HCD_F] = P.sx_hcd;
+    // hcT where both mHC products are on sx and every down matrix is Q8_0 256 x HCD
+    {
+        const weights& W = dec.host_weights();
+        auto q8 = [](const qmat& q) { return q.fmt == qfmt::q80 && q.N == HC_RANK && q.K == HCD && q.data; };
+        bool ok = P.sx_hcd && P.sx[npu_decode::HCU_A] && P.sx[npu_decode::HCU_F] && q8(W.hc_head.down);
+        for (int il = 0; ok && il < NL; il++) ok = q8(W.layer[il].hc_attn.down) && q8(W.layer[il].hc_ffn.down);
+        P.hct_ok = ok;
+        P.hct_x.resize(2 * NL + 1);
+    }
     // the attention kernel beside the overlay, when there is one
     if (npu_attn::on()) {
         const size_t slash = xclbin.find_last_of("/\\");
@@ -637,11 +720,23 @@ u16* npu_prefill::hc_x(int T) {
     buffer<u16>& x = P.ensure(P.xa, (size_t)R * HCD);
     std::memset(x.data() + (size_t)T * HCD, 0, (size_t)(R - T) * HCD * sizeof(u16));
     P.hc_q = false;
+    P.hc_t = false;
     return x.data();
+}
+
+u8* npu_prefill::hc_xt(int T) {
+    Impl& P = *p_;
+    if (!P.hct_ok || !hct_env(T)) return nullptr;
+    const size_t n = hct::bytes(T);
+    // the units past T's tokens are never read back (their y columns are dropped)
+    if (!P.xt || P.xt->size() < n) P.xt = std::make_unique<buffer<u8>>(P.am->create_bo_buffer<u8>(n + n / 4));
+    P.hc_t = true;
+    return P.xt->data();
 }
 
 u8* npu_prefill::hc_xq(int T, uint32_t& nb, uint32_t& rg) {
     Impl& P = *p_;
+    P.hc_t = false;
     if (P.sx_hcd) {
         const int R = (int)ov::sx_rows((uint32_t)T);
         u8* x = reinterpret_cast<u8*>(P.ensure(P.xa, xq_elems(R, HCD)).data());
@@ -669,16 +764,48 @@ const u16* npu_prefill::hc_bf16(int il, int mixer, int T) {
     buffer<u8>& w = P.dec->dense_buffer(mixer == 2 ? NL : il);
     const int R = (int)ov::dq_rows(T);
     constexpr uint32_t UP_DIN = 512;   // mHC up's x: 256 columns, zero padded
-    const bool q = P.hc_q, sxd = P.sx[down];
+    const bool q = P.hc_q, sxd = P.sx[down], ht = P.hc_t;
     // mHC down's rows and y pitch (sx: two partial sums, at 0 and 1024)
     const int RD = P.rows_of(down, T);
     const uint32_t LO = sxd ? P.y_pitch(down) : 512, PART = sxd ? LO / 2 : 0;
-    buffer<u16>& x = P.ensure(P.xa, q ? xq_elems(RD, HCD) : (size_t)R * HCD);
-    buffer<u16>& lo = P.ensure(P.ya, (size_t)RD * LO);
     const bool sxu = P.sx[up];
     const int RU = P.rows_of(up, T);   // mHC up's rows
     buffer<u16>& x2 = P.ensure(P.xb, (size_t)RU * UP_DIN);
     buffer<u16>& y = P.ensure(P.yb, (size_t)std::max(R, RU) * HCD);
+    if (ht) {
+        // transposed: y [256][LT] = down . xn^T, token t's partial sums at t and LT / 2 + t of each row
+        const uint32_t G = hct::groups(T), LT = hct::y_pitch(T);
+        buffer<u16>& dx = P.hct_down(il, mixer);
+        buffer<u16>& yt = P.ensure(P.yt, (size_t)HC_RANK * LT);
+        buffer<u8>& xt = *P.xt;
+        {
+            const auto t1 = clk::now();
+            Impl::sync_pieces(hct::bytes(T), [&](size_t o, size_t n) { xt.sync_range_to_device_exact(o, n); });
+            P.sync_ms += ms_since(t1);
+        }
+        P.run(P_HC, 2.0 * T * HCD * HC_RANK, ov::OP_SX, [&](int from) -> npu_app& { return P.hct_app(G, from); }, yt, dx, xt);
+        P.sync_from(yt, (size_t)HC_RANK * LT);
+        u8* d = reinterpret_cast<u8*>(x2.data());
+        const uint32_t G8 = (uint32_t)RU / 8, HALF = LT / 2;
+        par_for((int)G8, [&](int g) {
+            alignas(64) u16 v[8][HC_RANK];   // the sx path's values exactly (its partial sums added, then silu)
+            const int r0 = 8 * g;
+            for (int i = 0; i < HC_RANK; i++) {
+                const u16* s = yt.data() + (size_t)i * LT + r0;
+                for (int k = 0; k < 8; k++) v[k][i] = r0 + k < T ? f2bf(silu(bf2f(s[k]) + bf2f(s[HALF + k]))) : 0;
+            }
+            for (int k = 0; k < 8; k++)
+                for (uint32_t c = 0; c < (uint32_t)HC_RANK; c += 16)
+                    xq::put16_bf16(v[k] + c, d + ov::sx_off(G8, (uint32_t)(r0 + k), c), d + ov::sx_off(G8, (uint32_t)(r0 + k), c + 8));
+        });
+        P.sync_to(x2, xq_elems(RU, HC_RANK));
+        P.dense_sx(P_HC, up, w, T, HC_RANK, x2, y, HCD, 2.0 * T * HC_RANK * HCD);
+        P.sync_from(y, (size_t)T * HCD);
+        P.pf[P_HC].total_ms += ms_since(t0);
+        return y.data();
+    }
+    buffer<u16>& x = P.ensure(P.xa, q ? xq_elems(RD, HCD) : (size_t)R * HCD);
+    buffer<u16>& lo = P.ensure(P.ya, (size_t)RD * LO);
     P.sync_to(x, q ? xq_elems(RD, HCD) : (size_t)R * HCD);
     if (sxd) P.dense_sx(P_HC, down, w, T, HCD, x, lo, LO, 2.0 * T * HCD * HC_RANK);
     else P.dense(P_HC, down, w, T, HCD, false, 1, x, lo, LO, 2.0 * T * HCD * HC_RANK, q);
