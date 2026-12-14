@@ -246,7 +246,7 @@ def exact_retry_reuses_prompt(api: Api) -> None:
     )
 
 
-@case(tier="full")
+@case(tier="core", guards="#1096")
 def exact_retry_multi_chunk_reuses_prompt(api: Api) -> None:
     """A >4,096-token prompt (spanning default 4,096-token prefill chunks) reuses the full prompt on retry.
 

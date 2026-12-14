@@ -120,8 +120,9 @@ class D1Contract(unittest.TestCase):
 class PrefixTiers(unittest.TestCase):
     """d3:turbo's own checks are variant: a pull request that changes d3 runs
     them on every job until the merge queue is live, then on the primary
-    variant. track, which only Windows XRT can pass (FFmpeg through
-    LoadLibraryA), is full and os-sensitive, so --sensitive os keeps it."""
+    variant. track (FFmpeg through LoadLibraryA) is variant too, and
+    os-sensitive, so --sensitive os also keeps it. FFmpeg is per machine, not
+    per job, so any job may pass it; these runs have none and it skips."""
 
     def run_prefix(self, tier: str, **selection) -> dict:
         listing = {"data": [{"question_types": ["box", "track"], "assets": True,
@@ -141,22 +142,22 @@ class PrefixTiers(unittest.TestCase):
                 decision.prefix_bidirectional(ctx, server, "d3:turbo")
         return {r.case: r.status for r in ctx.results}
 
-    OWN = {"models", "box", "state-once-usage", "box-image", "assets", "long-context"}
+    OWN = {"models", "box", "state-once-usage", "box-image", "assets", "track", "long-context"}
 
     def test_pr_tier(self):
         self.assertEqual(set(self.run_prefix("pr")), self.OWN)
-        self.assertEqual(set(self.run_prefix("pr", sensitive=("os",))), self.OWN | {"track"})
+        self.assertEqual(set(self.run_prefix("pr", sensitive=("os",))), self.OWN)
+        self.assertEqual(self.run_prefix("pr")["track"], SKIP)
 
     def test_pr_tier_once_the_merge_queue_is_live(self):
         self.assertEqual(self.run_prefix("pr", mq_live=True), {"models": PASS})
         self.assertEqual(set(self.run_prefix("pr", mq_live=True, primary=True)), self.OWN)
+        # The Windows XRT job keeps the os-sensitive track and drops the rest.
         self.assertEqual(self.run_prefix("pr", mq_live=True, sensitive=("os",)),
                          {"models": PASS, "track": SKIP})
 
     def test_full_tier(self):
-        self.assertEqual(set(self.run_prefix("full")),
-                         {"models", "box", "state-once-usage", "box-image", "assets", "track",
-                          "long-context"})
+        self.assertEqual(set(self.run_prefix("full")), self.OWN)
 
 
 if __name__ == "__main__":

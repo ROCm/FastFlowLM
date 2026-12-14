@@ -409,9 +409,12 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
 
     if "track" in listed:
         # FFmpeg is loaded at run time (LoadLibraryA, a path joined with
-        # backslashes), and only Windows XRT has it: os-sensitive, so the
-        # Windows XRT job runs it whatever the tier.
-        with ctx.case(NAME, "track", model, server, tier="full", sensitive=("os",),
+        # backslashes). No package ships it: whether a runner has it depends on
+        # the machine, not the job (both Windows jobs share one runner pool), and
+        # a machine without it skips. variant like d3's other checks, so every
+        # job of a d3 pull request tries it; os-sensitive, so the Windows XRT
+        # job keeps it once the merge queue is live.
+        with ctx.case(NAME, "track", model, server, tier="variant", sensitive=("os",),
                       guards="FFmpeg found through LoadLibraryA and the DLL search path") as case:
             case.gate()
             # A track question needs an encoded video (a frame list is only read

@@ -126,7 +126,7 @@ def test_completions_prompt_is_not_logged(api: Api) -> None:
           generates=True)
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="full", os_reviewed=OS_REVIEWED, guards="#1055")
 def test_generate_prompt_and_system_are_not_logged(api: Api) -> None:
     check(api, "/api/generate", lambda m: {
         "model": api.model, "stream": False, "options": {"num_predict": 4}, "system": m, "prompt": "say " + m},

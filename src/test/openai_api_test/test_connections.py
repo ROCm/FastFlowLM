@@ -260,7 +260,7 @@ def closed_requests_and_errors_end_the_connection(api: Api) -> None:
 OLLAMA_FAULT = "FLM_TEST_PREFILL_FAULT: say hi."  # the test_errors.py hook
 
 
-@case(tier="full",
+@case(tier="full", guards="#1226",
       os_reviewed="Ollama API, unmaintained; the OS-specific close paths are the sensitive cases")
 def ollama_failures_end_the_connection(api: Api) -> None:
     """A failed /api/generate or /api/chat ends its connection, even when its reply is a 200.
