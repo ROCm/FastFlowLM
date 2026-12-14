@@ -303,7 +303,7 @@ class ScriptOutput:
 
 def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
                on_line=None, *, server_log: Path | None = None,
-               extra_env: dict[str, str] | None = None) -> ScriptOutput:
+               extra_env: dict[str, str] | None = None, suite: str = NAME) -> ScriptOutput:
     """Runs one test script to completion or timeout, keeping its output.
 
     on_line sees each line as it comes and may return a reason to stop the
@@ -311,7 +311,7 @@ def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
     report keeps only a tail of it.
     """
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", model)
-    out = ScriptOutput(script, ctx.out_dir / f"api-{script.stem}-{safe}.log")
+    out = ScriptOutput(script, ctx.out_dir / f"{suite}-{script.stem}-{safe}.log")
     env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
                PYTHONDONTWRITEBYTECODE="1")
     if server_log is not None:
@@ -329,7 +329,7 @@ def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
     if catalog.is_file():
         env.setdefault("FLM_MODEL_LIST", str(catalog))
     cmd = [sys.executable, "-u", str(script)] + args
-    print(f"  [{NAME}] {model}: {script.name} (log: {out.log.name})", flush=True)
+    print(f"  [{suite}] {model}: {script.name} (log: {out.log.name})", flush=True)
     started = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             cwd=str(script.parent), env=env)
@@ -370,8 +370,9 @@ class RunAllParser:
     next marker line (or the end of output) closes it.
     """
 
-    def __init__(self, ctx, model: str, server, *, case_prefix: str = ""):
+    def __init__(self, ctx, model: str, server, *, case_prefix: str = "", suite: str = NAME):
         self.ctx = ctx
+        self.suite = suite
         self.model = model
         self.server = server
         self.case_prefix = case_prefix
@@ -387,7 +388,7 @@ class RunAllParser:
         if m:
             self.flush()
             mark, name, seconds, detail = m.groups()
-            self._pending = Result(NAME, f"{self.case_prefix}{name}", STATUS[mark], self.model,
+            self._pending = Result(self.suite, f"{self.case_prefix}{name}", STATUS[mark], self.model,
                                    (detail or "").strip(), float(seconds or 0))
             if "cannot reach the server" in self._pending.detail and self.server.died(grace=3):
                 # Every later case would fail the same way; the crash is the

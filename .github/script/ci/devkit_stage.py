@@ -134,7 +134,7 @@ SUMS_FILE = "devkit-stage.sha256"
 # (os, runtime) pairs, in output order.
 TARGETS = (("linux", "xrt"), ("linux", "hrx"), ("windows", "xrt"), ("windows", "hrx"))
 # detect-changes' HRX suites for "all": the HRX packages skip api and serving.
-HRX_ALL = "chat,prefix_cache,embedding,decision,asr"
+HRX_ALL = "chat,prefix_cache,embedding,rerank,decision,asr"
 HRX_SKIP = {"api", "serving", "none"}
 # A Windows import library is an ar archive.
 AR_MAGIC = b"!<arch>\n"

@@ -60,7 +60,7 @@ Each touched engine family benches the tags of that family the change named,
 or else its smallest benchable model (footprint first, see size_of). The
 engines that use a touched engine ("uses") are not benched: their NPU tests
 run as before. Every named tag is benched. Models the benches cannot measure
-(NOT_BENCHED: embedding, ASR, the decision models) are not; their families
+(NOT_BENCHED: embedding, ASR, reranking, the decision models) are not; their families
 are listed as metric_ts (their suites' own metrics stand in). New catalog
 tags come first, then smallest first.
 
@@ -93,8 +93,9 @@ BUILD_UNITS = f"{XCLBIN}build_units.json"
 RTP_LOCK = f"{XCLBIN}rtp_addresses.lock.txt"
 
 # The families flm bench and the chat benches cannot measure: embedding,
-# ASR and the decision models.
-NOT_BENCHED = {"embed-gemma", "whisper-v3", "whisper", "cohere-transcribe2", "parakeet-tdt-v2", "r2t2", "d3", "d1"}
+# ASR, reranking and the decision models.
+NOT_BENCHED = {"embed-gemma", "whisper-v3", "whisper", "cohere-transcribe2", "r2t2", "d3", "d1",
+               "qwen3-reranker", "parakeet-tdt-v2"}
 MODEL_ID = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 # include/models/<x> directories whose name is no engine's: x -> (engine,

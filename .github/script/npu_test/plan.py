@@ -96,15 +96,18 @@ PR_CHAT = {
 WHISPER_FAMILIES = {"whisper-v3", "whisper"}
 TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2"}
 
+# Reranking models: served alone and tested through /v1/rerank by the rerank suite.
+RERANK_FAMILIES = {"qwen3-reranker"}
+
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
-NON_CHAT_FAMILIES = {"embed-gemma", "d3", "d1", "r2t2"} | TRANSCRIBE_FAMILIES
+NON_CHAT_FAMILIES = {"embed-gemma", "d3", "d1", "r2t2"} | TRANSCRIBE_FAMILIES | RERANK_FAMILIES
 
 # Catalog labels that mark a model no chat suite tests, whatever its family
 # (changes.py LABEL_SUITES routes a change by the same labels): decision
 # models answer /v1/systemone only and the decision suite tests them, so a new
 # family of them needs no line in NON_CHAT_FAMILIES.
 DECISION_LABEL = "decision"
-NON_CHAT_LABELS = {DECISION_LABEL, "embeddings", "transcription"}
+NON_CHAT_LABELS = {DECISION_LABEL, "embeddings", "transcription", "rerank"}
 
 
 def is_chat(model: "Model") -> bool:
@@ -201,6 +204,13 @@ SUITE_MODELS = {
         "install": ["embed-gemma:300m"],
         "pr": ["embed-gemma:300m"],
         "full": None,  # every embed-gemma model
+    },
+    # An 8B package: a pull request loads it only when it touches or adds a
+    # reranking family; the nightly tests them all.
+    "rerank": {
+        "install": [],
+        "pr": [],
+        "full": None,  # every model of RERANK_FAMILIES
     },
     "decision": {
         "install": ["d3:lite"],
@@ -447,6 +457,7 @@ class Plan:
                 "asr_chat": [m.id for m in self.catalog.values()
                              if m.asr and m.family not in TRANSCRIBE_FAMILIES],
                 "embedding": self._family("embed-gemma"),
+                "rerank": [m.id for m in self.catalog.values() if m.family in RERANK_FAMILIES],
                 "decision": [m.id for m in self.catalog.values() if is_decision(m)],
                 "whisper": [m.id for m in self.catalog.values() if m.family in TRANSCRIBE_FAMILIES],
             }[name]
@@ -456,6 +467,7 @@ class Plan:
                 "asr_chat": self._added(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._added(is_decision),
                 "embedding": self._added(lambda m: m.family == "embed-gemma"),
+                "rerank": self._added(lambda m: m.family in RERANK_FAMILIES),
                 "whisper": self._added(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         elif self.tier == "pr":
@@ -467,6 +479,7 @@ class Plan:
                 "asr_chat": self._touched(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._touched(is_decision),
                 "embedding": self._touched(lambda m: m.family == "embed-gemma"),
+                "rerank": self._touched(lambda m: m.family in RERANK_FAMILIES),
                 "whisper": self._touched(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         else:

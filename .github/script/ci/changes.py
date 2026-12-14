@@ -1044,7 +1044,7 @@ ASR_WORDS = re.compile(r"audio|transcri|whisper|multipart|speech|\basr\b|\bwav\b
 
 
 # The npu_test suites, in run order; "all" when a change is not scoped.
-SUITES = ("chat", "serving", "prefix_cache", "api", "embedding", "decision", "asr", "shutdown")
+SUITES = ("chat", "serving", "prefix_cache", "api", "embedding", "rerank", "decision", "asr", "shutdown")
 
 # Test-side files that matter to one suite only. Anything else in npu_test
 # (the client, server, harness, plan) runs every suite.
@@ -1053,6 +1053,7 @@ TEST_SCOPES = (
     (r"\.github/script/npu_test/console\.py$", {"shutdown"}),
     (r"\.github/script/npu_test/assets/d3_goldens[^/]*\.jsonl$", {"decision"}),
     (r"\.github/script/npu_test/assets/(vision/|test_image1\.jpg$)", {"chat"}),
+    (r"src/test/openai_api_test/test_rerank\.py$", {"rerank"}),
     (r"src/test/(openai_api_test|openai_usage)/", {"api"}),
     # The Gemma4-open bundle and its NPU tests run with chat (the model-
     # extension contracts are OUTSIDE_BUILD_AND_TEST: cpu-tests.yml).
@@ -1068,13 +1069,20 @@ TEST_SCOPES = (
 # tests (r2t2 through its asr_chat list). Read from the entries, so a new
 # family of such models needs no line here. npu_test/plan.py reads the same
 # labels from `flm list --json`.
-LABEL_SUITES = (("decision", "decision"), ("embeddings", "embedding"), ("transcription", "asr"))
+LABEL_SUITES = (("decision", "decision"), ("rerank", "rerank"), ("embeddings", "embedding"),
+                ("transcription", "asr"))
 # The same for the known families of such models, for an entry with no label
 # or a family the given catalog does not list (a removed one, or no catalog at
 # hand).
 NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding",
                           "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr",
-                          "cohere-transcribe2": "asr"}
+                          "cohere-transcribe2": "asr", "qwen3-reranker": "rerank"}
+
+
+# Suites whose pr tier lists no fixed model (an 8B reranker is too big for every
+# pull request): a change scoped to one of them also picks these families, so the
+# pr tier loads a model of them (npu_test/plan.py: touched families).
+SUITE_FAMILIES = {"rerank": ("qwen3-reranker",)}
 
 
 def entry_suite(entry: dict) -> Optional[str]:
@@ -2153,6 +2161,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
                 scope = names if names is not None else (
                     {m.group(1)} if m.group(1) in SUITES else None)
                 break
+        for name in sorted(scope or ()):
+            new = set(SUITE_FAMILIES.get(name, ())) - d.families
+            if new:
+                d.families |= new
+                d.reasons.append(f"{path}: the {name} suite lists no pr model -> {', '.join(sorted(new))}")
         if scope and scope & GPU_SUITES and not EXTENSION_TESTS.match(path):
             d.reach_hipep(f"{path}: tests the {', '.join(sorted(scope & GPU_SUITES))} suite,"
                           " which Test Windows HIPEP runs")
