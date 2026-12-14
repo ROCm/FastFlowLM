@@ -1361,6 +1361,9 @@ class Resolve(unittest.TestCase):
         self.assertIn("pr-models: ${{ github.event_name == 'pull_request' "
                       "&& needs.changes.outputs.devkit-bench-models || '' }}", build)
         self.assertIn("devkit-bench-models: ${{ steps.detect.outputs.devkit-bench-models }}", build)
+        # A new catalog tag alone stages nothing and still benches.
+        self.assertIn("&& (needs.devkit-stage.outputs.staged == 'true' "
+                      "|| needs.changes.outputs.devkit-stage != 'true'))) }}", build)
         action = (REPO / ".github/actions/detect-changes/action.yml").read_text(encoding="utf-8")
         self.assertIn("value: ${{ steps.changes.outputs.devkit_bench_models }}", action)
 

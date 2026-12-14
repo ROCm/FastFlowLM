@@ -1825,18 +1825,19 @@ jobs:
   # them), on the NPU sweep runners: on a pull request that changed a
   # model's own dev-kit code or names a tag (changes devkit-bench, which
   # also picks the models, devkit-bench-models: never for shared dev-kit
-  # code alone, docs or CI) and that staged something, of its own portable
-  # packages, which
+  # code alone, docs or CI) and that staged something (or, for a new NPU
+  # catalog tag alone, stages nothing), of its own portable packages, which
   # hold the staged files: the pull request's numbers only, no A/B against
   # a base package and no nightly-baseline comparison (a comparison is to be
   # designed later). The dev-kit full refresh benches every benchable model
   # on the four runtimes (mode refresh): this run's numbers, no A/B and no
   # baseline comparison. Nightly, devkit-bench-nightly below. Not on
   # pushes, other dispatches or a release. Gated as the NPU test jobs
-  # (npu-gate, npu-approve: devkit-bench implies devkit-stage, so
-  # npu-approve already asks for it). Waits for the portable test jobs, so
-  # the benches do not take the sweep runners from them. The resolve job
-  # inside decides per runtime from the build results passed here; a failed
+  # (npu-gate, npu-approve: devkit-bench implies devkit-stage or a catalog
+  # change, so npu-approve already asks for it). Waits for the portable
+  # test jobs, so the benches do not take the sweep runners from them. The
+  # resolve job inside decides per runtime from the build results passed
+  # here; a failed
   # build leaves its runtime out. summary's Dev-kit checks fails a pull
   # request only when a model failed acc_common's hard gate (the bench's
   # hard-gate output); any other bench failure (perf giving no result, a
@@ -1870,7 +1871,7 @@ jobs:
       && needs.changes.result == 'success'
       && (needs.changes.outputs.devkit-full-refresh == 'true'
           || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench == 'true'
-              && needs.devkit-stage.outputs.staged == 'true')) }}
+              && (needs.devkit-stage.outputs.staged == 'true' || needs.changes.outputs.devkit-stage != 'true'))) }}
     permissions:
       contents: read
       actions: read

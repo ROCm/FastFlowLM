@@ -1394,6 +1394,23 @@ class DevKitBench(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.bench(path), "false")
 
+    def test_new_catalog_tag_benches_without_staging(self):
+        # A tag the NPU catalog adds is benched even when no dev-kit file
+        # changed (it runs on an engine the product already ships).
+        base = (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")
+        data = json.loads(base)
+        data["models"]["qwen3"]["0.6b-x"] = data["models"]["qwen3"]["0.6b"]
+        head = json.dumps(data)
+        git = FakeGit(base={changes.MODEL_LIST: base}, head={changes.MODEL_LIST: head})
+        out = changes.decide([changes.MODEL_LIST], git, head).outputs()
+        self.assertEqual((out["devkit_bench"], out["devkit_stage"], out["devkit_bench_source"]),
+                         ("true", "false", "false"))
+        self.assertEqual(json.loads(out["devkit_bench_models"]), ["qwen3:0.6b-x"])
+        # An edit that adds no tag benches nothing.
+        out = changes.decide([changes.MODEL_LIST], FakeGit(base={changes.MODEL_LIST: base},
+                                                           head={changes.MODEL_LIST: base}), base).outputs()
+        self.assertEqual((out["devkit_bench"], out["devkit_bench_models"]), ("false", ""))
+
     def test_mixed_benches_when_any_file_is_source(self):
         self.assertEqual(self.bench(".github/workflows/devkit-bench.yml", "docs/a.md",
                                     "flm-dev-kit/FLM_Xclbin/Gemma4/decoding/kernel/k.cc"), "true")
