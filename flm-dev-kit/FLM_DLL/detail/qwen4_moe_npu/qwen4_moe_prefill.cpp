@@ -228,10 +228,25 @@ struct npu_prefill::Impl {
     // step_ms: the stepwise runs (written by run_worker only; part of the product's total)
     struct prof { long runs = 0; double run_ms = 0, prep_ms = 0, total_ms = 0, step_ms = 0, ops = 0; } pf[P_N];
     double seq_ms = 0, gen_ms = 0, moe_ms = 0, conv_ms = 0, sync_ms = 0;
-    // slot 1 of the stepwise in_proj / out_proj (slot 0: xa, ya)
-    std::unique_ptr<buffer<u16>> xc, yc;
-    std::unique_ptr<buffer<u16>>& slot_x(int s) { return s ? xc : xa; }
-    std::unique_ptr<buffer<u16>>& slot_y(int s) { return s ? yc : ya; }
+    // slots 1 and 2 of the stepwise in_proj / out_proj (slot 0: xa, ya)
+    std::unique_ptr<buffer<u16>> xc, yc, xd, yd;
+    std::unique_ptr<buffer<u16>>& slot_x(int s) { return s == 0 ? xa : s == 1 ? xc : xd; }
+    std::unique_ptr<buffer<u16>>& slot_y(int s) { return s == 0 ? ya : s == 1 ? yc : yd; }
+    /// \brief the stepwise run of slot s (on run_worker)
+    void step(int s, bool out, int il, int T) {
+        const auto t0 = clk::now();
+        buffer<u16>& x = *slot_x(s);
+        buffer<u16>& y = *slot_y(s);
+        if (out) {
+            const int K = is_attn(il) ? QD : GVD;
+            proj(P_OUT, npu_decode::O_PROJ, dec->dense_buffer(il), T, K, x, y, 2.0 * T * K * D, dqx);
+        } else {
+            const product p = is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G;
+            const int N = is_attn(il) ? IN_ATTN : IN_GDN;
+            proj(P_IN, p, dec->dense_buffer(il), T, D, x, y, 2.0 * T * D * N, dqx);
+        }
+        pf[out ? P_OUT : P_IN].step_ms += ms_since(t0);
+    }
     // persistent worker overlapping NPU shared expert with host VNNI routed experts (declared last so it joins before any other member is destroyed)
     side_thread sh_worker;
     // the stepwise products' runs (start / wait): only the run itself, no pool work, so the caller's par_for goes on
@@ -697,19 +712,14 @@ void npu_prefill::out_put(int s, int il, const float* o, int T) {
 
 void npu_prefill::start(int s, bool out, int il, int T) {
     Impl& P = *p_;
-    P.run_worker.post([&P, s, out, il, T] {
-        const auto t0 = clk::now();
-        buffer<u16>& x = *P.slot_x(s);
-        buffer<u16>& y = *P.slot_y(s);
-        if (out) {
-            const int K = is_attn(il) ? QD : GVD;
-            P.proj(P_OUT, npu_decode::O_PROJ, P.dec->dense_buffer(il), T, K, x, y, 2.0 * T * K * D, P.dqx);
-        } else {
-            const product p = is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G;
-            const int N = is_attn(il) ? IN_ATTN : IN_GDN;
-            P.proj(P_IN, p, P.dec->dense_buffer(il), T, D, x, y, 2.0 * T * D * N, P.dqx);
-        }
-        P.pf[out ? P_OUT : P_IN].step_ms += ms_since(t0);
+    P.run_worker.post([&P, s, out, il, T] { P.step(s, out, il, T); });
+}
+
+void npu_prefill::start_pair(int s, bool out, int T, int s2, bool out2, int T2, int il) {
+    Impl& P = *p_;
+    P.run_worker.post([&P, s, out, T, s2, out2, T2, il] {
+        P.step(s, out, il, T);
+        P.step(s2, out2, il, T2);
     });
 }
 

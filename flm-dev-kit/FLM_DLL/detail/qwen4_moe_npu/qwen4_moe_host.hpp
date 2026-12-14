@@ -263,12 +263,16 @@ public:
     /// \brief out[T][D] = out_proj . o[T][GVD or QD]
     virtual void out_proj(int il, const float* o, int T, float* out) = 0;
     /// \brief in_proj / out_proj in steps, so that the caller's host work on one part of a pass overlaps the device's run
-    ///        of another: put x (T rows) into slot s (0 or 1), start its run (on the backend's own thread, one at a time),
-    ///        wait, take y (in: bf16 rows of pitch ld, valid until slot s is put again; out: out[T][D]). false: no such path
+    ///        of another: put x (T rows) into slot s (0, 1 or 2), start its run (on the backend's own thread, one at a
+    ///        time; start_pair: slot s's run, then slot s2's), wait, take y (in: bf16 rows of pitch ld, valid until slot s
+    ///        is put again; out: out[T][D]). false: no such path
     virtual bool steps() const { return false; }
     virtual void in_put(int s, int il, const float* x, int T) { (void)s; (void)il; (void)x; (void)T; }
     virtual void out_put(int s, int il, const float* o, int T) { (void)s; (void)il; (void)o; (void)T; }
     virtual void start(int s, bool out, int il, int T) { (void)s; (void)out; (void)il; (void)T; }
+    virtual void start_pair(int s, bool out, int T, int s2, bool out2, int T2, int il) {
+        (void)s; (void)out; (void)T; (void)s2; (void)out2; (void)T2; (void)il;
+    }
     virtual void wait() {}
     virtual const u16* in_take(int s, int il, int T, size_t& ld) { (void)s; (void)il; (void)T; (void)ld; return nullptr; }
     virtual void out_take(int s, int il, int T, float* out) { (void)s; (void)il; (void)T; (void)out; }

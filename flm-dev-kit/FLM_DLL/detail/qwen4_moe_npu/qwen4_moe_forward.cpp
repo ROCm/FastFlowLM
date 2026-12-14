@@ -1770,11 +1770,11 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     // a short pass (Q4M_GDN_FUSE=0: off): conv, silu and the L2 norms in one round of token x 128-channel blocks (a block
     // is a q or k head, or a quarter v head), the gate inside each v head's delta rule; the same operations per element
     static const bool fuse = !(std::getenv("Q4M_GDN_FUSE") && std::atoi(std::getenv("Q4M_GDN_FUSE")) == 0);
-    auto conv_silu_l2 = [&](int n) {
+    auto conv_silu_l2 = [&](int a, int n) {
         constexpr int NB = CH / GDH;
         static_assert(CH % GDH == 0, "128-channel blocks");
         par_for((int64_t)n * NB, [&](int64_t k) {
-            const int t = (int)(k / NB), b = (int)(k % NB), P = P0 + t, c0 = b * GDH;
+            const int t = a + (int)(k / NB), b = (int)(k % NB), P = P0 + t, c0 = b * GDH;
             float* ct = c + (size_t)t * CH;
             const float* xt = qkv + (size_t)t * CH;
             const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
@@ -1804,12 +1804,18 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             for (int k = 0; k < GV_H; k++) be[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + GV_H + k]);
         }, n > 1);
     };
-    // a prefill pass in two halves: the NPU's in_proj / out_proj of one half overlaps the host steps of the other
-    // (Q4M_GDN_SPLIT=0: one range; the same operations either way, so the same results)
-    static const bool split_off = std::getenv("Q4M_GDN_SPLIT") && std::atoi(std::getenv("Q4M_GDN_SPLIT")) == 0;
-    if (!split_off && mm && mm->steps() && T >= 256 && !s.spec.on && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr) {
+    // a prefill pass in Q4M_GDN_SPLIT ranges (default 4, at most T / 128; 0: one range): the NPU's out_proj of range
+    // k - 1 and in_proj of range k + 1 (one job, slots k % 3) overlap the host steps of range k. The same host
+    // operations for any number of ranges; the NPU's out_proj rows can move by a bf16 ulp with the run's tile height
+    // (ranges of 512 rows: 128 as in one 2048-row run, the same results)
+    static const int split = [] { const char* e = std::getenv("Q4M_GDN_SPLIT"); return e ? std::atoi(e) : 4; }();
+    if (split > 1 && mm && mm->steps() && T >= 256 && !s.spec.on && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr) {
         if (touching) s.side.wait();   // s.side takes one job at a time
-        const int TA = T / 2 / 64 * 64, TB = T - TA;
+        const int N = std::min(split, T / 128);
+        std::vector<int> ra(N + 1);
+        for (int k = 0; k < N; k++) ra[k] = T * k / N / 64 * 64;
+        ra[N] = T;
+        auto rn = [&](int k) { return ra[k + 1] - ra[k]; };
         struct waiter {
             mm_backend* m;
             ~waiter() {
@@ -1817,42 +1823,38 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             }
         } guard{mm};
         size_t ld = 0;
-        mm->in_put(0, il, x, TA);
-        mm->in_put(1, il, x + (size_t)TA * D, TB);
-        mm->start(0, false, il, TA);
+        mm->in_put(0, il, x, rn(0));
+        mm->start(0, false, il, rn(0));
+        for (int k = 0; k < N; k++) {
+            const int a = ra[k], n = rn(k), sk = k % 3;
+            mm->wait();
+            sp.lap("gd_npu");
+            if (k >= 2) mm->out_take((k - 2) % 3, il, rn(k - 2), out + (size_t)ra[k - 2] * D);
+            const u16* y = mm->in_take(sk, il, n, ld);   // (ld is set by the call: not an argument beside it)
+            unpack(y, ld, a, n);
+            if (k + 1 < N) mm->in_put((k + 1) % 3, il, x + (size_t)ra[k + 1] * D, rn(k + 1));
+            if (k >= 1 && k + 1 < N) mm->start_pair((k - 1) % 3, true, rn(k - 1), (k + 1) % 3, false, rn(k + 1), il);
+            else if (k >= 1) mm->start((k - 1) % 3, true, il, rn(k - 1));
+            else if (k + 1 < N) mm->start((k + 1) % 3, false, il, rn(k + 1));
+            sp.lap("gd_in");
+            if (fuse) conv_silu_l2(a, n);
+            else {
+                conv(a, n);
+                silu_l2(a, n);
+            }
+            sp.lap("gd_conv");
+            delta(a, n, fuse);
+            sp.lap("gd_delta");
+            if (!fuse) gate(a, n);
+            mm->out_put(sk, il, o + (size_t)a * GVD, n);
+            sp.lap("gd_gate");
+        }
         mm->wait();
-        mm->start(1, false, il, TB);
-        const u16* ya = mm->in_take(0, il, TA, ld);   // (ld is set by the call: not an argument beside it)
-        unpack(ya, ld, 0, TA);
-        sp.lap("gd_in");
-        conv(0, TA);
-        sp.lap("gd_conv");
-        silu_l2(0, TA);
-        sp.lap("gd_silu_l2");
-        delta(0, TA);
-        sp.lap("gd_delta");
-        gate(0, TA);
-        sp.lap("gd_gate");
-        mm->out_put(0, il, o, TA);
+        if (N >= 2) mm->out_take((N - 2) % 3, il, rn(N - 2), out + (size_t)ra[N - 2] * D);
+        mm->start((N - 1) % 3, true, il, rn(N - 1));
         mm->wait();
-        const u16* yb = mm->in_take(1, il, TB, ld);
-        unpack(yb, ld, TA, TB);
-        sp.lap("gd_in");
-        mm->start(0, true, il, TA);
-        conv(TA, TB);
-        sp.lap("gd_conv");
-        silu_l2(TA, TB);
-        sp.lap("gd_silu_l2");
-        delta(TA, TB);
-        sp.lap("gd_delta");
-        gate(TA, TB);
-        sp.lap("gd_gate");
-        mm->out_put(1, il, o + (size_t)TA * GVD, TB);
-        mm->wait();
-        mm->out_take(0, il, TA, out);
-        mm->start(1, true, il, TB);
-        mm->wait();
-        mm->out_take(1, il, TB, out + (size_t)TA * D);
+        sp.lap("gd_npu");
+        mm->out_take((N - 1) % 3, il, rn(N - 1), out + (size_t)ra[N - 1] * D);
         for (int t = std::max(0, T - (GCONV - 1)); t < T; t++)
             std::memcpy(ring + (size_t)((P0 + t) % (GCONV - 1)) * CH, qkv + (size_t)t * CH, CH * sizeof(float));
         sp.lap("gd_out");
@@ -1879,7 +1881,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     sp.lap("gd_in");
 
     const bool fused = fuse && T > 1 && std::getenv("Q4M_TRACE") == nullptr;
-    if (fused) conv_silu_l2(T);
+    if (fused) conv_silu_l2(0, T);
     else conv(0, T);
     // the ring: the raw q, k, v of the last GCONV - 1 positions (read above, so written after; a speculative pass's
     // by spec_commit)

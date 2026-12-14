@@ -42,6 +42,7 @@ public:
     void in_put(int s, int il, const float* x, int T) override;
     void out_put(int s, int il, const float* o, int T) override;
     void start(int s, bool out, int il, int T) override;
+    void start_pair(int s, bool out, int T, int s2, bool out2, int T2, int il) override;
     void wait() override;
     const u16* in_take(int s, int il, int T, size_t& ld) override;
     void out_take(int s, int il, int T, float* out) override;
