@@ -236,11 +236,12 @@ def media_validation_precedes_model_load(api: Api) -> None:
                param="messages[0].content[1].image_url.url", backend="wp07-test-nonexistent-backend")
 
 
-@case(tier="manual")
+@case(tier="full")
 def invalid_template_kwargs_still_precede_media(api: Api) -> None:
     """Pre-load media checks do not replace the known Qwen request option error.
 
-    Manual: needs qwen3.5:4b, which no CI api run tests.
+    It checks qwen3.5:4b and skips on any other model. The nightly's api plan
+    does not test that model, but a pull request that adds it runs every case.
     """
     if api.model != "qwen3.5:4b":
         raise flm_api.Skip("Qwen3.5 template-kwargs ordering control")

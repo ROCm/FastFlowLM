@@ -470,7 +470,7 @@ class ApiCaseSelection(unittest.TestCase):
         every = api.list_cases(run_all, [])
         self.assertGreater(len(every), 200)
         manual = {n for n, t in every.items() if t == "manual"}
-        self.assertEqual(len(manual), 16)
+        self.assertEqual(len(manual), 15)
         for ctx, left_out in (
             # The nightly leaves out the manual cases only.
             (_ctx(tier="full", deselected=[]), manual),
@@ -628,7 +628,6 @@ class ApiCaseTags(unittest.TestCase):
             "test_messages.messages_manual_budget",
             "test_reasoning.openrouter_budget_template_errors",
             "test_response_shape.exact_retry_interleaved_aba_reuses_prompt",
-            "test_images.invalid_template_kwargs_still_precede_media",
             "test_log_privacy.test_embeddings_input_is_not_logged",
             "test_auto_model.q2_enabled_discovery_and_isolation",
             "test_auto_model.validation_ordering_and_named_preview",
