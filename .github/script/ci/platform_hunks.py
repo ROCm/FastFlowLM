@@ -615,7 +615,7 @@ GUARD_LINE = re.compile(r"^\s*(#\s*(if|ifdef|ifndef|elif|elifdef|elifndef)\b|(if
 @dataclass
 class Hit:
     path: str
-    rule: str          # H, G, T or E12 (path rules are ci_select.py's: P)
+    rule: str          # H, G, T or E12 (ci_select.py's: P a path rule, U a change it cannot read)
     variants: frozenset
     kind: str          # npu, build or cpu-win
     hipep: bool

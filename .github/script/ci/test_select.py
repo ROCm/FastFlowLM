@@ -656,6 +656,35 @@ class Hunks(unittest.TestCase):
         self.assertEqual(ph.parse_diff(diff), {"src/a.cpp": [[("-", 3, "x"), ("+", 3, "y"), ("+", 4, "z")]],
                                                "src/gone.cpp": [[("-", 1, "q")]]})
 
+    def test_overlay_fails_closed(self):
+        m = Shared.load().manifest
+        unknown = ci_select.windows_hits(m, None, None, REPO)
+        self.assertEqual([(h.rule, h.variants, h.hipep) for h in unknown], [("U", W, True)])
+        # --files without git: the path rules alone, by design.
+        self.assertEqual(ci_select.windows_hits(m, ["src/server/server.cpp"], None, REPO), [])
+        no_base = changes.Git(REPO, "0123456789abcdef0123456789abcdef01234567", "HEAD")
+        self.assertIsNone(no_base.merge_base)
+        self.assertEqual([h.rule for h in ci_select.windows_hits(m, ["src/server/server.cpp"], no_base, REPO)],
+                         ["U"])
+        git = changes.Git(REPO, "HEAD", "HEAD")
+        self.assertTrue(git.merge_base)
+        self.assertEqual(ci_select.windows_hits(m, ["src/server/server.cpp"], git, REPO), [])
+        broken = ci_select.blobs
+        try:
+            ci_select.blobs = lambda repo, specs: None
+            self.assertEqual([h.rule for h in ci_select.windows_hits(m, ["src/server/server.cpp"], git, REPO)],
+                             ["U"])
+        finally:
+            ci_select.blobs = broken
+        git._git = lambda *a: None
+        self.assertEqual([h.rule for h in ci_select.windows_hits(m, ["src/server/server.cpp"], git, REPO)], ["U"])
+
+    def test_unknown_base_is_windows(self):
+        inp = ci_select.Inputs(None, None, None, Shared.load().engines, Shared.load().libs, REPO, False)
+        outputs, _, got = ci_select.select_outputs(inp, Shared.load().manifest)
+        self.assertEqual(outputs["windows"], "true")
+        self.assertEqual([h.rule for h in got], ["U"])
+
     def test_overlay_paths(self):
         m = Shared.load().manifest
         got = {h.path: (h.variants, h.kind, h.hipep) for h in m.windows_path_hits([

@@ -31,8 +31,10 @@ requests through both.
 
 windows: true when the change touches code only a Windows package compiles
 (the manifest's overlays.windows: its pure-Windows paths, and with a diff
-the changed lines platform_hunks.py finds in Windows-only regions). Shown
-in the shadow report only; no job reads it yet.
+the changed lines platform_hunks.py finds in Windows-only regions). It
+fails closed: unknown files, a base without a merge base or a diff git
+cannot give count as a Windows change. Shown in the shadow report only;
+no job reads it yet.
 
 --compare also runs changes.py's decision on the same inputs, and --report
 appends a markdown table of the keys that differ and of the rule each
@@ -752,16 +754,18 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
 # ---------------------------------------------------------------------------
 # The Windows overlay.
 
-def blobs(repo: Path, specs: list) -> dict:
+def blobs(repo: Path, specs: list) -> Optional[dict]:
     """git cat-file --batch for "rev:path" specs -> {spec: text or None}
-    (None: absent or binary)."""
+    (None: absent or binary); None when git cannot answer."""
     if not specs:
         return {}
     try:
         res = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"],
                              input=("\n".join(specs) + "\n").encode("utf-8"), capture_output=True)
     except OSError:
-        return {s: None for s in specs}
+        return None
+    if res.returncode != 0:
+        return None
     data, pos, out = res.stdout, 0, {}
     for spec in specs:
         end = data.find(b"\n", pos)
@@ -780,21 +784,33 @@ def blobs(repo: Path, specs: list) -> dict:
     return out
 
 
-def windows_hits(manifest: Manifest, files: list, git: Optional[changes.Git], repo: Path) -> list:
+def unknown_hit(why: str) -> platform_hunks.Hit:
+    """The overlay's answer when it cannot read the change: every Windows
+    variant, the HIPEP job too (D1: an unknown change runs everything)."""
+    return platform_hunks.Hit("(the change)", "U", platform_hunks.WINDOWS, "npu", True, why)
+
+
+def windows_hits(manifest: Manifest, files: Optional[list], git: Optional[changes.Git], repo: Path) -> list:
     """The overlay's hits: path rules for every file, and with a diff the
-    changed lines platform_hunks finds Windows-only."""
+    changed lines platform_hunks finds Windows-only. Fails closed: unknown
+    files, a base with no merge base, or a diff git cannot give is a hit
+    (rule U). Without git (--files) only the path rules apply."""
+    if files is None:
+        return [unknown_hit("the changed files are unknown")]
     hits = manifest.windows_path_hits(files)
-    if git is None or not git.merge_base:
+    if git is None:
         return hits
+    if not git.merge_base:
+        return hits + [unknown_hit(f"no merge base of {git.base} and {git.head}: the changed lines are unknown")]
     code = [f for f in files if platform_hunks.language(f) and not manifest.windows_inert.match(f)]
     if not code:
         return hits
     diff = git._git("diff", "-U0", "--no-renames", "--no-color", f"{git.base}...{git.head}", "--",
                     *(f":(literal){f}" for f in code))
-    if diff is None:
-        return hits
     specs = [f"{rev}:{f}" for f in code for rev in (git.merge_base, git.head)]
-    texts = blobs(repo, specs)
+    texts = blobs(repo, specs) if diff is not None else None
+    if diff is None or texts is None:
+        return hits + [unknown_hit("git could not give the diff or the files: the changed lines are unknown")]
 
     def show(side: str, path: str) -> Optional[str]:
         return texts.get(f"{git.merge_base if side == 'base' else git.head}:{path}")
@@ -859,7 +875,7 @@ def select_outputs(inp: Inputs, manifest: Manifest) -> tuple:
 
     d = decide(inp.files, manifest, inp.git, inp.head_catalog, inp.engines, inp.engine_libs, inp.repo)
     outputs = finish(d, inp, decide_fn)
-    hits = [] if inp.files is None else windows_hits(manifest, inp.files, inp.git, inp.repo)
+    hits = windows_hits(manifest, inp.files, inp.git, inp.repo)
     outputs["windows"] = str(bool(hits) and not inp.swap_verified).lower()
     return outputs, d.reasons, hits
 
