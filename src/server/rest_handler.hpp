@@ -189,6 +189,7 @@ private:
         std::string backend_id;
         long long max_length = 0;
         long long decode_cap = 0;
+        bool enforces_output_budget = false;
     };
     struct ChatModel {
         flm::frontend::FrontendPtr engine;

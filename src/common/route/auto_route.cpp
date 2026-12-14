@@ -479,9 +479,9 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     bool missing_prompt_incompatible = false;
     bool any_exact_context_miss = false;
     bool any_estimated_context_miss = false;
+    bool any_estimated_output_miss = false;
     const long long req_out = signals.requested_output_tokens.value_or(0);
     const long long exact_req_out = req_out > 0 ? req_out : 1;
-
     for (const auto& c : all_candidates) {
         if (!c.completion || !c.installed) continue;
         considered_tags.push_back(c.tag);
@@ -508,33 +508,49 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
             missing_multi_turn = true;
         }
 
+        const bool strict_output_budget =
+            (c.context_fit.has_value() && c.context_fit->enforces_output_budget.has_value())
+                ? *c.context_fit->enforces_output_budget
+                : backend_enforces_output_budget(c.backend);
+        const long long required_output = strict_output_budget ? exact_req_out : 1;
+
         ContextCheckSource ctx_source = ContextCheckSource::Estimated;
         std::optional<long long> eval_prompt_tokens;
         std::optional<long long> eval_max_output_tokens;
         bool ctx_ok = true;
+        bool handled_context = false;
         if (c.context_fit.has_value()) {
             const auto& fit = *c.context_fit;
             ctx_source = fit.source;
             if (!fit.rejection_deficit.empty()) {
                 deficits.push_back(fit.rejection_deficit);
                 missing_prompt_incompatible = true;
+                handled_context = true;
             } else if (fit.source == ContextCheckSource::Exact) {
                 eval_prompt_tokens = fit.prompt_tokens;
                 eval_max_output_tokens = fit.max_output_tokens;
                 if (fit.max_output_tokens.has_value()) {
-                    ctx_ok = *fit.max_output_tokens >= exact_req_out;
+                    ctx_ok = *fit.max_output_tokens >= required_output;
                 } else if (c.context_length > 0 && fit.prompt_tokens.has_value()) {
-                    ctx_ok = (*fit.prompt_tokens + exact_req_out) <= c.context_length;
+                    ctx_ok = *fit.prompt_tokens < c.context_length &&
+                             required_output <= (c.context_length - *fit.prompt_tokens);
                 }
                 if (!ctx_ok) any_exact_context_miss = true;
-            } else if (c.context_length > 0) {
-                // Preserve baseline estimated fallback semantics for cold/media/unsupported candidates.
-                const long long est_prompt = fit.prompt_tokens.value_or(signals.estimated_prompt_tokens);
-                ctx_ok = est_prompt <= c.context_length;
-                if (!ctx_ok) any_estimated_context_miss = true;
+                handled_context = true;
             }
-        } else if (c.context_length > 0) {
-            ctx_ok = signals.estimated_prompt_tokens <= c.context_length;
+        }
+        if (!handled_context && c.context_length > 0) {
+            const long long est_prompt =
+                (c.context_fit.has_value() && c.context_fit->prompt_tokens.has_value())
+                    ? *c.context_fit->prompt_tokens
+                    : signals.estimated_prompt_tokens;
+            if (strict_output_budget) {
+                const long long est_cap = c.context_length > 1 ? (c.context_length - 1) : c.context_length;
+                ctx_ok = est_prompt < est_cap && (req_out <= 0 || req_out <= (est_cap - est_prompt));
+                if (!ctx_ok && est_prompt < est_cap && req_out > 0) any_estimated_output_miss = true;
+            } else {
+                ctx_ok = est_prompt <= c.context_length;
+            }
             if (!ctx_ok) any_estimated_context_miss = true;
         }
         if (!ctx_ok) {
@@ -578,6 +594,9 @@ bool filter_candidates(const RequestSignals& signals, const std::vector<Candidat
     if (missing_context) {
         if (any_exact_context_miss && !any_estimated_context_miss) {
             reqs.push_back("context capacity for rendered prompt and requested output");
+        } else if (any_estimated_output_miss) {
+            reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens) +
+                           " estimated prompt + " + std::to_string(req_out) + " requested output tokens");
         } else {
             reqs.push_back("context >= " + std::to_string(signals.estimated_prompt_tokens) + " estimated tokens");
         }

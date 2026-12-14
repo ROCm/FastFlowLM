@@ -839,22 +839,28 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         // A private renderer and tokenizer let /tokenize, /detokenize, /apply-template,
         // and per-candidate context-fit checks inspect this slot's prompts without touching
         // its live engine. It lives and dies with the slot.
-        try {
-            if (auto renderer = record->engine->make_prompt_renderer()) {
-                auto view = std::make_shared<DiagnosticFrontend>();
-                view->default_think = renderer->thinking_enabled();
-                view->public_diagnostics = dynamic_cast<Qwen3*>(record->engine.get()) != nullptr;
-                view->positional_tool_results = record->positional_tool_results;
-                view->active_tool_reasoning = record->active_tool_reasoning;
-                view->backend_id = id;
-                view->max_length = static_cast<long long>(record->engine->get_max_length());
-                view->decode_cap = static_cast<long long>(record->engine->get_decode_cap());
-                view->renderer = std::move(renderer);
-                view->tokenizer = std::make_unique<Tokenizer>(path);
-                record->diagnostic = std::move(view);
+        // Build it only when public diagnostics (Qwen3) or --auto-model need it so default
+        // NPU loads do not parse and retain a second tokenizer.json.
+        const bool public_diagnostics = dynamic_cast<Qwen3*>(record->engine.get()) != nullptr;
+        if (public_diagnostics || auto_model_enabled) {
+            try {
+                if (auto renderer = record->engine->make_prompt_renderer()) {
+                    auto view = std::make_shared<DiagnosticFrontend>();
+                    view->default_think = renderer->thinking_enabled();
+                    view->public_diagnostics = public_diagnostics;
+                    view->positional_tool_results = record->positional_tool_results;
+                    view->active_tool_reasoning = record->active_tool_reasoning;
+                    view->backend_id = id;
+                    view->max_length = static_cast<long long>(record->engine->get_max_length());
+                    view->decode_cap = static_cast<long long>(record->engine->get_decode_cap());
+                    view->enforces_output_budget = record->engine->enforces_output_budget();
+                    view->renderer = std::move(renderer);
+                    view->tokenizer = std::make_unique<Tokenizer>(path);
+                    record->diagnostic = std::move(view);
+                }
+            } catch (const std::exception&) {
+                header_print("WARNING", "Prompt diagnostics unavailable for this model");
             }
-        } catch (const std::exception&) {
-            header_print("WARNING", "Prompt diagnostics unavailable for this model");
         }
         std::lock_guard lock(model_info_mutex);
         last_chat = index;
@@ -2086,6 +2092,7 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
     bool continue_final,
     const flm::route::RequestSignals& signals) const {
     flm::route::CandidateContextFit fit;
+    if (diag) fit.enforces_output_budget = diag->enforces_output_budget;
     if (signals.has_image || signals.has_audio) {
         fit.source = flm::route::ContextCheckSource::Estimated;
         fit.prompt_tokens = signals.estimated_prompt_tokens;
@@ -2170,7 +2177,7 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
         cap_in.max_length = diag->max_length;
         cap_in.decode_cap = diag->decode_cap;
         cap_in.cap_uses_rendered_tokens = is_oga;
-        cap_in.first_token_from_prefill = (!is_oga && engine_lead == 0);
+        cap_in.first_token_from_prefill = (!diag->enforces_output_budget && engine_lead == 0);
         const long long offered = flm::route::offered_output_tokens(cap_in);
 
         fit.source = flm::route::ContextCheckSource::Exact;

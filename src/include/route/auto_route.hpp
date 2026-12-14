@@ -86,11 +86,19 @@ inline long long offered_output_tokens(const ContextCapacityInput& in) {
     return (cap - effective_used) + (in.first_token_from_prefill ? 1 : 0);
 }
 
+/// \brief Whether a backend enforces prompt + requested output <= decode cap with HTTP 400
+///        (true for backends with a non-zero max_decode_length such as "oga-hipep" and "core";
+///         false for native NPU "flm", which caps decode at MAX_L with finish_reason="length").
+inline bool backend_enforces_output_budget(std::string_view backend) {
+    return backend == "oga-hipep" || backend == "core";
+}
+
 struct CandidateContextFit {
     ContextCheckSource source = ContextCheckSource::Estimated;
     std::optional<long long> prompt_tokens;
     std::optional<long long> max_output_tokens;
     std::string rejection_deficit;  ///< non-empty for candidate-specific non-context rejections (e.g. "prompt_incompatible")
+    std::optional<bool> enforces_output_budget = std::nullopt;  ///< overrides backend_enforces_output_budget(candidate.backend) when known from loaded engine
 };
 
 enum class Difficulty { Easy, Medium, Hard };
