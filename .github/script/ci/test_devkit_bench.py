@@ -653,6 +653,16 @@ class Resolve(unittest.TestCase):
         p = resolve.parse_plan(resolve.plan_from_artifacts(index, SHA_A, "success", built))
         self.assertEqual(p["builds"]["win-xrt"], {"ok": True, "package": f"fastflowlm-windows-{SHA_B}", "libs": ""})
         self.assertEqual(p["builds"]["lin-xrt"]["libs"], "")
+        # A pull request run that staged its engines into the packages
+        # (devkit-stage-<key>, even expired): they bench as built, since
+        # its devkit-libs-* hold only the engines it staged and their users.
+        staged = resolve.artifact_index([
+            {"id": 1, "name": "portable"}, {"id": 2, "name": "devkit-libs-lin-xrt"},
+            {"id": 3, "name": "devkit-stage-lin-xrt", "expired": True}, {"id": 4, "name": "HRX-portable"},
+            {"id": 5, "name": "devkit-libs-lin-hrx"}])
+        p = resolve.parse_plan(resolve.plan_from_artifacts(staged, SHA_A, "success"))
+        self.assertEqual(p["builds"]["lin-xrt"], {"ok": True, "package": "portable", "libs": ""})
+        self.assertEqual(p["builds"]["lin-hrx"]["libs"], "devkit-libs-lin-hrx")
         # Engines failed: nothing benches, as write_plan.
         p = resolve.parse_plan(resolve.plan_from_artifacts(index, SHA_A, "failure"))
         self.assertFalse(any(b["ok"] for b in p["builds"].values()))

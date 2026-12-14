@@ -127,6 +127,24 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              dll area is selected only by the pinned HRX package
              (hrx-integration/, HRX_PIN), which no XRT build reads. Product
              builds and suites are not narrowed by it
+  devkit_engines
+             the engines devkit-engines builds after the shared priority
+             units (flm-dev-kit/FLM_DLL/detail directory names, comma-
+             separated), when the dll area is selected: those devkit-stage
+             stages (every engine serving one of devkit_families, as
+             devkit_overlay.units_to_overlay picks them) and the changed
+             engines and every engine that uses them (engines.json "uses";
+             an engine serving no family is built, not staged). "all" when
+             devkit_families holds every engine's families (shared code, a
+             library the engines link, the HRX pin, an unknown change) or
+             is empty while the dll area is selected (the dev-kit CI, which
+             builds everything to exercise it; files that build into no
+             engine library; an engine serving no family on its own), so a
+             partial build always comes with staging, and every engine it
+             does not build ships from src/lib; also when the engine build
+             CI itself changed (ENGINE_BUILD_CI: devkit-engines.yml, the
+             devkit-build-lib-* actions, devkit_symbol_clash.py). Empty
+             when the dll area is not selected
   devkit_stage
              true when a pull request's run (and the dev-kit full refresh)
              stages dev-kit files into its product builds (build-and-test.yml
@@ -322,6 +340,14 @@ DEVKIT_ONLY = (
 DEVKIT_CI = re.compile(
     r"^\.github/(workflows/(build-and-test|devkit-(?!bench)[^/]+)\.yml$"
     r"|actions/(detect-changes|devkit(?!-bench)[^/]*)/|script/ci/)")
+
+# The part of DEVKIT_CI that builds and checks the engines themselves: with
+# it changed, a pull request builds every engine (devkit_engines), not only
+# the ones it stages. The rest (changes.py's own tables, the other dev-kit
+# jobs) does not change how an engine builds.
+ENGINE_BUILD_CI = re.compile(
+    r"^\.github/(workflows/devkit-engines\.yml$|actions/devkit-build-lib-[^/]+/"
+    r"|script/ci/devkit_symbol_clash\.py$)")
 
 # The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml, their
 # actions, scripts and the scripts' tests). Build and Test calls
@@ -542,6 +568,12 @@ class DevkitEngines:
 
     def all_families(self) -> set:
         return {f for e in self.engines for f in self.families(e)}
+
+    def serving(self, families: set) -> set:
+        """The engines serving one of these families: what devkit-stage
+        stages for them (devkit_overlay.units_to_overlay, below every
+        family)."""
+        return {e for e in self.engines if self.families(e) & families}
 
     def with_users(self, engines: set) -> set:
         """These engines and every engine that uses one of them, transitively."""
@@ -943,6 +975,8 @@ class Decision:
     source_areas: set = field(default_factory=set)
     # Catalog families of the dev-kit engines the change touches.
     devkit_families: set = field(default_factory=set)
+    # The engines devkit-engines builds (devkit_engines); None: every one.
+    devkit_build: Optional[set] = None
     # Changed kernel build image files (DEVKIT_ONLY).
     image_only: list = field(default_factory=list)
     # The runtimes whose dev-kit engines devkit-engines builds and
@@ -976,6 +1010,7 @@ class Decision:
         self.devkit_areas = set(since.devkit_areas)
         self.source_areas = set()
         self.devkit_families = set()
+        self.devkit_build = None
         self.bench_source = None
         self.xclbin_compare_only = since.xclbin_compare_only
         self.reasons.append(f"swap commit {swap[:10]} brought in this pull request's dev-kit binaries and no "
@@ -997,6 +1032,7 @@ class Decision:
         self.devkit_areas = set()
         self.source_areas = set()
         self.devkit_families = set()
+        self.devkit_build = None
         self.bench_source = None
         self.xclbin_compare_only = False
         self.devkit_catalog = True
@@ -1029,6 +1065,14 @@ class Decision:
 
     def devkit_value(self) -> str:
         return ",".join(area for area, _ in DEVKIT_AREAS if area in self.devkit_areas)
+
+    def engines_value(self) -> str:
+        """devkit_engines (see the docstring)."""
+        if "dll" not in self.devkit_areas:
+            return ""
+        if self.devkit_build is None or not self.devkit_families:
+            return "all"
+        return ",".join(sorted(self.devkit_build))
 
     def devkit_stage(self) -> bool:
         """Whether a pull request's run stages dev-kit files into its product
@@ -1135,6 +1179,7 @@ class Decision:
                 "devkit_areas": self.devkit_value(),
                 "devkit_families": ",".join(sorted(self.devkit_families)),
                 "devkit_runtimes": ",".join(self.devkit_runtimes),
+                "devkit_engines": self.engines_value(),
                 "devkit_stage": str(self.devkit_stage()).lower(),
                 "devkit_bench": str(self.bench()).lower(),
                 "swap_verified": str(self.swap_verified).lower(),
@@ -1453,6 +1498,15 @@ def add_devkit_families(d: Decision, files: list[str], code: list[str],
     if hit and engines is not None:
         users = engines.with_users(hit)
         d.devkit_families = {f for e in users for f in engines.families(e)}
+        # What devkit-stage will stage, and the changed engines and their
+        # users (an engine of no family is built, not staged); an engine
+        # engines.json dropped has no directory left to build. A change to
+        # how the engines are built (ENGINE_BUILD_CI) beside them builds
+        # every engine, as the dev-kit CI does alone.
+        build = (users | engines.serving(d.devkit_families)) & set(engines.engines)
+        ci = any(ENGINE_BUILD_CI.match(p) for p in code)
+        if d.devkit_families < every_engine_family(engines) and build < set(engines.engines) and not ci:
+            d.devkit_build = build
         more = sorted(users - hit)
         d.reasons.append(f"dev-kit engine(s) {', '.join(sorted(hit))}"
                          + (f", used by {', '.join(more)}" if more else "")

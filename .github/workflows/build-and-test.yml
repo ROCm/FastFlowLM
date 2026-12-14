@@ -219,6 +219,8 @@ jobs:
       # "hrx" when only the pinned HRX package selects the dll area: the XRT
       # dev-kit engines are neither built nor staged (changes.py HRX_PIN).
       devkit-runtimes: ${{ steps.detect.outputs.devkit-runtimes }}
+      # The engines a pull request's devkit-engines builds ("all" or a list).
+      devkit-engines: ${{ steps.detect.outputs.devkit-engines }}
       devkit-stage: ${{ steps.detect.outputs.devkit-stage }}
       # Whether a pull request runs the dev-kit benches (devkit-bench).
       devkit-bench: ${{ steps.detect.outputs.devkit-bench }}
@@ -430,6 +432,13 @@ jobs:
     with:
       # The full refresh builds every engine of every runtime.
       runtimes: ${{ needs.changes.outputs.devkit-full-refresh == 'true' && 'xrt,hrx' || needs.changes.outputs.devkit-runtimes || 'xrt,hrx' }}
+      # A pull request builds the engines devkit-stage stages (those serving
+      # devkit-families) and every engine that uses a changed one, after the
+      # shared priority units; "all" for shared code, the dev-kit CI alone
+      # or the engine build CI (changes.py devkit_engines). An engine not
+      # built is not staged, so the package ships it from src/lib as main
+      # does.
+      engines: ${{ needs.changes.outputs.devkit-full-refresh == 'true' && 'all' || needs.changes.outputs.devkit-engines || 'all' }}
 
   devkit-engines-main:
     needs: changes

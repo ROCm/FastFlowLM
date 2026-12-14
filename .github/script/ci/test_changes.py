@@ -402,8 +402,8 @@ class Cli(unittest.TestCase):
                          ["run_tests", "families", "asr_full", "suites", "hipep",
                           "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog",
                           "devkit_areas",
-                          "devkit_families", "devkit_runtimes", "devkit_stage", "devkit_bench", "swap_verified",
-                          "summary"])
+                          "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench",
+                          "swap_verified", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -1244,6 +1244,130 @@ class DevKitFamilies(unittest.TestCase):
                 self.assertEqual(set(entry["families"]) - known, set())
                 served = {changes.family_of(cat[m]) for m in entry["models"] if m in cat}
                 self.assertEqual(served - set(entry["families"]), set())
+
+
+def devkit_engines(out: dict[str, str]) -> set[str]:
+    return set(filter(None, out["devkit_engines"].split(",")))
+
+
+class DevKitEngineBuild(unittest.TestCase):
+    """devkit_engines: the engines devkit-engines builds, those devkit-stage
+    stages and their users, or all of them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.engines = changes.load_devkit_engines()
+        assert cls.engines is not None, changes.DEVKIT_ENGINES
+
+    def test_one_engine_builds_what_is_staged_and_its_users(self):
+        cases = {
+            "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp": {"qwen3_npu"},
+            # d3_npu compiles qwen3_5vl_npu's vision sources.
+            "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp": {"qwen3_5vl_npu", "d3_npu"},
+            "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp":
+                {"gemma4e_npu", "gemma4e_flash", "gemma4e_dflash", "gemma4e_dflash_flash"},
+            # A user does not pull in what it uses.
+            "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp": {"d3_npu"},
+        }
+        for path, want in cases.items():
+            with self.subTest(path=path):
+                out = cli("--files", path)
+                self.assertEqual(devkit_engines(out), want)
+                self.assertEqual(out["devkit_stage"], "true")
+
+    def test_build_covers_what_devkit_stage_stages(self):
+        """devkit_stage.py stages devkit_overlay.units_to_overlay(families)
+        from the devkit-libs-* the build uploads: every one must be built."""
+        import devkit_overlay
+        for engine in sorted(self.engines.engines):
+            if not self.engines.families(engine):
+                continue
+            files = [f"flm-dev-kit/FLM_DLL/detail/{engine}/x.cpp"]
+            d = changes.decide(files, None, None, self.engines, frozenset())
+            with self.subTest(engine=engine):
+                units, every = devkit_overlay.units_to_overlay(self.engines, d.devkit_families)
+                self.assertFalse(every)
+                built = set(filter(None, d.outputs()["devkit_engines"].split(",")))
+                self.assertLessEqual(set(units), built)
+                self.assertLessEqual(self.engines.with_users({engine}), built)
+                self.assertNotIn("all", built)
+                # Every name is a directory build.sh and build.ps1 accept.
+                for name in built:
+                    self.assertTrue((changes.REPO_ROOT / "flm-dev-kit/FLM_DLL/detail" / name).is_dir(), name)
+
+    def test_shared_or_unscoped_changes_build_every_engine(self):
+        for files in (("flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp",),
+                      ("flm-dev-kit/FLM_DLL/include/buffer.hpp",),
+                      ("flm-dev-kit/FLM_DLL/build.sh",),
+                      ("src/lib/xrt/libaiebu.a",),
+                      ("hrx-integration/hrx-release.env",),
+                      # The dev-kit CI builds everything to exercise it, stages nothing.
+                      (".github/workflows/devkit-engines.yml",),
+                      (".github/actions/devkit-build-lib-lin/action.yml",),
+                      # Files that build into no engine library: no families, no staging.
+                      ("flm-dev-kit/FLM_DLL/build_qwen3vl.sh",),
+                      ("flm-dev-kit/FLM_DLL/tests/hrx_executable_ownership_test.cpp",),
+                      # An engine serving no family stages nothing: built in full, as before.
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_5_omni/x.cpp",),
+                      # One engine plus shared code, or plus the engine build CI.
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
+                       "flm-dev-kit/FLM_DLL/detail/mha/mha.cpp"),
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
+                       ".github/actions/devkit-build-lib-win/action.yml"),
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
+                       ".github/workflows/devkit-engines.yml"),
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
+                       ".github/script/ci/devkit_symbol_clash.py")):
+            with self.subTest(files=files):
+                self.assertEqual(cli("--files", *files)["devkit_engines"], "all")
+        # The rest of the dev-kit CI (a new engine's row in changes.py, the
+        # other dev-kit jobs) does not change how an engine builds.
+        for ci in (".github/script/ci/changes.py", ".github/script/ci/test_changes.py",
+                   ".github/workflows/build-and-test.yml", ".github/actions/devkit-stage-apply/action.yml"):
+            with self.subTest(ci=ci):
+                out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", ci)
+                self.assertEqual(out["devkit_engines"], "qwen3_npu")
+        self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["devkit_engines"], "all")
+        self.assertEqual(changes.decide(None).outputs()["devkit_engines"], "all")
+
+    def test_no_dll_area_builds_nothing(self):
+        for path in ("docs/a.md", "src/server/server.cpp", "flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py",
+                     "flm-dev-kit/FLM_DLL/README.md"):
+            with self.subTest(path=path):
+                self.assertEqual(cli("--files", path)["devkit_engines"], "")
+        d = changes.decide(["flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp"])
+        d.skip_for_swap()
+        self.assertEqual(d.outputs()["devkit_engines"], "")
+
+    def test_engines_json_change_builds_the_changed_entries_that_remain(self):
+        head = json.loads((changes.REPO_ROOT / changes.DEVKIT_ENGINES).read_text(encoding="utf-8"))
+        base = json.loads(json.dumps(head))
+        base["engines"]["qwen2_npu"]["models"] = []
+        base["engines"]["gone_npu"] = {"families": ["gone"], "models": [], "uses": []}
+        git = FakeGit(base={changes.DEVKIT_ENGINES: json.dumps(base)})
+        d = changes.decide([changes.DEVKIT_ENGINES], git, None, changes.DevkitEngines.parse(json.dumps(head)))
+        self.assertEqual(d.outputs()["devkit_engines"], "qwen2_npu")
+        # Only a dropped engine changed: no family, so every engine, as before.
+        base = json.loads(json.dumps(head))
+        base["engines"]["gone_npu"] = {"families": ["gone"], "models": [], "uses": []}
+        git = FakeGit(base={changes.DEVKIT_ENGINES: json.dumps(base)})
+        d = changes.decide([changes.DEVKIT_ENGINES], git, None, changes.DevkitEngines.parse(json.dumps(head)))
+        self.assertEqual(d.outputs()["devkit_engines"], "all")
+
+    def test_engines_that_serve_a_staged_family_are_built(self):
+        """Two engines serving one family: a change to one stages both, so
+        both are built."""
+        engines = changes.DevkitEngines.parse(json.dumps({"shared": ["q4nx"], "engines": {
+            "a_npu": {"families": ["fa", "shared-fam"], "models": [], "uses": []},
+            "b_npu": {"families": ["shared-fam"], "models": [], "uses": []},
+            "c_npu": {"families": ["fc"], "models": [], "uses": []}}}))
+        d = changes.decide(["flm-dev-kit/FLM_DLL/detail/a_npu/a.cpp"], None, None, engines, frozenset())
+        self.assertEqual(d.devkit_families, {"fa", "shared-fam"})
+        self.assertEqual(d.outputs()["devkit_engines"], "a_npu,b_npu")
+        # Every engine touched: "all", not a list.
+        d = changes.decide(["flm-dev-kit/FLM_DLL/detail/a_npu/a.cpp", "flm-dev-kit/FLM_DLL/detail/c_npu/c.cpp"],
+                           None, None, engines, frozenset())
+        self.assertEqual(d.outputs()["devkit_engines"], "all")
 
 
 class Prebuilts(unittest.TestCase):

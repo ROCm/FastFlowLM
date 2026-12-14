@@ -122,7 +122,8 @@ accuracy. Do not invent a `make test` or claim tests pass.
   as long as the run stages it (below); anywhere else it is an error.
 - `devkit-engines`: `FLM_DLL` built for Linux and Windows, XRT and HRX, on hosted runners, when a
   change touches it or a `../src/lib/xrt/` library it links (on a pull request or a push to main),
-  and every night.
+  and every night. A pull request builds only the engines it stages and the engines that use the
+  changed ones (`engines.json` `uses`); shared code or a change to the engine build CI builds them all.
 - `devkit-xclbins`: `FLM_Xclbin` built with Peano in the `aie-build` image (Chess needs a license no
   hosted runner has). A pull request builds the kernels it touches, plus the kernel assigned to each
   `../src/xclbins/` file it replaces; a push to main that touches it builds every assigned kernel,

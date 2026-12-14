@@ -29,6 +29,10 @@ name: Dev-kit engines
 # narrows the jobs to one runtime's: "hrx" when only the pinned HRX package
 # (hrx-integration/) changed, which no XRT build reads (changes.py HRX_PIN);
 # the XRT jobs are then skipped, so no rebuilt XRT library is staged.
+# engines narrows a pull request's build to the engines devkit-stage stages
+# and the users of the changed ones (changes.py devkit_engines; the shared
+# priority units always build): devkit-libs-* then hold only those, and
+# the Linux singleton check reads the other engines from src/lib.
 #
 # No compiler cache: 21 of the 36 FLM_DLL Makefiles compile and link in one
 # g++ call, which ccache cannot cache (the other 15, such as gemma4e*,
