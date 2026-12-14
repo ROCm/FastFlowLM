@@ -1100,7 +1100,7 @@ void RestHandler::handle_systemone(const std::string& raw_body,
     json reply;
     if (!this->decision_engine) {
         reply["__http_status"] = 404;
-        reply["__http_body"] = {{"detail", "no decision model is loaded; start the server with --decision d3:edge, d3:lite, d3:nano, d3:mini, d3:flash, d3:turbo, d3:ultra, d1-omni:2b, d1-omni:600m or d1:2b"}};
+        reply["__http_body"] = {{"detail", "no decision model is loaded; start the server with --decision d3:edge, d3:lite, d3:nano, d3:mini, d3:flash, d3:turbo, d3:ultra, d1-omni:2b, d1-omni:600m, d1:2b or d1:3b"}};
         send_response(reply);
         return;
     }

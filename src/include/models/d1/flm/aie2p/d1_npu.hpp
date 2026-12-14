@@ -35,7 +35,9 @@ struct d1_sequence {
     std::vector<int> rows;
 };
 
-/// One image for the vision tower: its patches as the LFM3-VL image processor lays them out
+/// One image for the vision tower: its patches as the LFM3-VL image processor lays them out. On the LFM2 backbone
+/// (d1-3B) one crop of the LFM2-VL image processor instead: bf16 [grid_h x grid_w][768] (16 x 16 pixels x 3
+/// channels, channel fastest), raster order.
 struct d1_image {
     int grid_h = 0, grid_w = 0;        ///< patch grid (both even): grid_h x grid_w patches of 16 x 16 pixels
     /// bf16 [grid_h x grid_w][1536] (3 channels x 2 frames x 16 x 16), merge-block order (2 x 2 blocks, block-major)
@@ -76,7 +78,7 @@ public:
     void load_vision(const std::string& path);
     bool has_vision() const;
     /// per image its grid_h x grid_w / 4 image-token rows, bf16 [tokens][hidden_size()]; `tower` (optional, checks)
-    /// receives each image's tower output, float32 [patches][1024]
+    /// receives each image's tower output, float32 [patches][1024] (LFM2: [patches][1152], after post_layernorm)
     std::vector<buffer<bf16>> encode_images(const std::vector<d1_image>& images,
                                             std::vector<std::vector<float>>* tower = nullptr);
 

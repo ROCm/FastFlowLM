@@ -965,6 +965,26 @@ hardware context of `gemm.xclbin` (each attention layer then costs about 0.1 ms 
 `LiquidAI/d1o_switches/README.md`. The engine uses it when it is in the folder and preemption is off; `D1O_NO_SWITCH=1`
 turns it off.
 
+#### `d1:3b` → `D1-3B-NPU2`
+
+LiquidAI d1-3B is a one-pass decision model on the LFM2-2.6B backbone (22 conv and 8 attention layers, 2048 wide),
+served by the `lfm3_npu` engine (`d1_lfm2.cpp`). Its prompt pass reads a tree: the state is a causal trunk and every
+question a causal branch that sees the trunk and itself, so attention is `LiquidAI/d1_set_attention` in its tree mode.
+The package keeps most linears in Q4_K (the acc16 matmul, `MODEL_TYPE=TEXT`, `mmq.xclbin`) and the rest in 8 bits as
+bfp16 tiles (`MODEL_TYPE=TEXT_W16`, `mm16.xclbin`). All four files come from one build, so the switches always match
+the kernels they switch between.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-LiquidAI_d1q_switches` | Peano |
+| `d1q.switches` | `xclbins-LiquidAI_d1q_switches` | Peano |
+| `mm16.xclbin` | `xclbins-LiquidAI_d1q_switches` | Peano |
+| `mmq.xclbin` | `xclbins-LiquidAI_d1q_switches` | Peano |
+
+`d1q.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let the bfp16-tile matmul
+and the attention run in the hardware context of `mmq.xclbin`; see `LiquidAI/d1q_switches/README.md`. The engine uses
+it when it is in the folder and preemption is off; `D1_NO_SWITCH=1` turns it off.
+
 #### `phi4-mini-it:4b` → `Phi4-mini-Instruct-NPU2`
 
 | Kernels | Artifacts | Compiler |

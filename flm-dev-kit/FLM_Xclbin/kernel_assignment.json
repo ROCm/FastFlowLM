@@ -704,6 +704,15 @@
         "gemm.xclbin": "xclbins-LiquidAI_d1o_switches"
       }
     },
+    "d1:3b": {
+      "folder": "D1-3B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-LiquidAI_d1q_switches",
+        "d1q.switches": "xclbins-LiquidAI_d1q_switches",
+        "mm16.xclbin": "xclbins-LiquidAI_d1q_switches",
+        "mmq.xclbin": "xclbins-LiquidAI_d1q_switches"
+      }
+    },
     "phi4-mini-it:4b": {
       "folder": "Phi4-mini-Instruct-NPU2",
       "kernels": {

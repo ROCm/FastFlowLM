@@ -595,7 +595,8 @@ See the ASR guide [here](https://fastflowlm.com/docs/models/whisper/)
 (text and images, up to 32,768 input tokens per question; FastFlowLM 1.0.11 or later). `d1:2b` reads text and pictures
 (FastFlowLM 1.0.17 or later), `d1-omni:2b` also audio clips and spoken questions (FastFlowLM 1.0.16 or later); both take
 32,768 input tokens per question set. `d1-omni:600m` is the small one (yes / no, choice and score questions about text,
-pictures or one audio clip, 16,384 positions per question; FastFlowLM 1.0.17 or later).
+pictures or one audio clip, 16,384 positions per question; FastFlowLM 1.0.17 or later), `d1:3b` the largest (yes / no,
+choice and score questions about text and pictures, 32,768 input tokens per question set; FastFlowLM 1.0.17 or later).
 Decision models run in **Server Mode only** (`flm run d3:lite` prints how to serve it).
 
 ```shell
@@ -604,6 +605,7 @@ flm serve qwen3.5:4b --decision d3:lite      # next to a chat model
 flm serve --decision d1:2b                   # d1: text and pictures
 flm serve --decision d1-omni:2b              # text, pictures and audio
 flm serve --decision d1-omni:600m            # small: text, pictures or one audio clip
+flm serve --decision d1:3b                   # largest: text and pictures (yes / no, choice, score)
 ```
 
 See the d3 guide [here](https://fastflowlm.com/docs/models/d3/) and the d1 guide [here](https://fastflowlm.com/docs/models/d1/)

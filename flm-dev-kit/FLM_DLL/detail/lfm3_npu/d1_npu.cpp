@@ -12,6 +12,8 @@
 #include "models/d1/d1_npu.hpp"
 #include "lfm3_model_def.hpp"
 #include "d1_acc16.hpp"
+#include "d1_host.hpp"
+#include "d1_lfm2.hpp"
 #include "d1_attn_seq.hpp"
 #include "d1_audio.hpp"
 #include "d1_launch.hpp"
@@ -30,116 +32,11 @@
 #include <string>
 
 using namespace lfm3_cpu;
+using namespace d1_host;
 
 namespace {
 
 constexpr uint32_t CHUNK = 4096;   // rows per matmul call (bounds the y / hidden-channel buffers)
-
-// ---- AVX-512 row helpers ----
-inline __m512 ld_bf(const uint16_t* p) {
-    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)p)), 16));
-}
-/// 16 floats -> bf16, round to nearest even
-inline void st_bf(uint16_t* p, __m512 v) {
-    __m512i u = _mm512_castps_si512(v);
-    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
-    u = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb));
-    _mm256_storeu_si256((__m256i*)p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(u, 16)));
-}
-inline float sum_sq_f32(const float* x, int n) {
-    __m512 s = _mm512_setzero_ps();
-    for (int i = 0; i < n; i += 16) { const __m512 v = _mm512_loadu_ps(x + i); s = _mm512_fmadd_ps(v, v, s); }
-    return _mm512_reduce_add_ps(s);
-}
-inline float sum_sq_bf(const uint16_t* x, int n) {
-    __m512 s = _mm512_setzero_ps();
-    for (int i = 0; i < n; i += 16) { const __m512 v = ld_bf(x + i); s = _mm512_fmadd_ps(v, v, s); }
-    return _mm512_reduce_add_ps(s);
-}
-/// y = bf16(w * x * rsqrt(mean(x^2) + eps)), x fp32
-inline void norm_f32_to_bf(uint16_t* y, const float* x, const float* w, int n, float eps) {
-    const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(sum_sq_f32(x, n) / (float)n + eps));
-    for (int i = 0; i < n; i += 16)
-        st_bf(y + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(x + i), r), _mm512_loadu_ps(w + i)));
-}
-/// x += w * y * rsqrt(mean(y^2) + eps), y bf16
-inline void add_norm_bf(float* x, const uint16_t* y, const float* w, int n, float eps) {
-    const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(sum_sq_bf(y, n) / (float)n + eps));
-    for (int i = 0; i < n; i += 16)
-        _mm512_storeu_ps(x + i, _mm512_fmadd_ps(_mm512_mul_ps(ld_bf(y + i), r), _mm512_loadu_ps(w + i), _mm512_loadu_ps(x + i)));
-}
-inline float dot_bf_f32(const uint16_t* a, const float* w, int n) {
-    __m512 s = _mm512_setzero_ps();
-    for (int i = 0; i < n; i += 16) s = _mm512_fmadd_ps(ld_bf(a + i), _mm512_loadu_ps(w + i), s);
-    return _mm512_reduce_add_ps(s);
-}
-/// one head of 128: rmsnorm (weight w) then RoPE on pairs (i, i + 64) with cos / sin [64], bf16 out
-inline void norm_rope_head(uint16_t* y, const uint16_t* x, const float* w, const float* cs, const float* sn, float eps) {
-    const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(sum_sq_bf(x, 128) / 128.0f + eps));
-    for (int i = 0; i < 64; i += 16) {
-        const __m512 a = _mm512_mul_ps(_mm512_mul_ps(ld_bf(x + i), r), _mm512_loadu_ps(w + i));
-        const __m512 b = _mm512_mul_ps(_mm512_mul_ps(ld_bf(x + 64 + i), r), _mm512_loadu_ps(w + 64 + i));
-        const __m512 c = _mm512_loadu_ps(cs + i), s = _mm512_loadu_ps(sn + i);
-        st_bf(y + i, _mm512_fnmadd_ps(b, s, _mm512_mul_ps(a, c)));
-        st_bf(y + 64 + i, _mm512_fmadd_ps(a, s, _mm512_mul_ps(b, c)));
-    }
-}
-
-struct stage_timer {
-    bool on = std::getenv("D1_PROFILE") != nullptr;
-    std::vector<std::pair<std::string, double>> acc;
-    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-    void start() { acc.clear(); t0 = std::chrono::steady_clock::now(); }
-    void tick(const char* name) {
-        if (!on) return;
-        const auto now = std::chrono::steady_clock::now();
-        const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
-        t0 = now;
-        for (auto& a : acc) if (a.first == name) { a.second += ms; return; }
-        acc.emplace_back(name, ms);
-    }
-    void print(int rows, int tokens) {
-        if (!on) return;
-        double tot = 0;
-        for (auto& a : acc) tot += a.second;
-        std::fprintf(stderr, "d1 profile (%d tokens, %d rows, %.1f ms):", tokens, rows, tot);
-        for (auto& a : acc) std::fprintf(stderr, "  %s %.2f", a.first.c_str(), a.second);
-        std::fprintf(stderr, "\n");
-    }
-};
-
-void load_bf16(SafeTensors& st, buffer<bf16>& b, const std::string& name, size_t n) {
-    if (!st.has_tensor(name)) throw std::runtime_error("d1_npu: missing tensor " + name);
-    st.load_weights(b, name);
-    if (b.size() != n)
-        throw std::runtime_error("d1_npu: tensor " + name + " has " + std::to_string(b.size()) + " elements, expected " + std::to_string(n));
-}
-
-/// a matmul weight into a new BO of w16_bytes(Din, Dout): the package's pre-packed bfp16 tiles <key> (U8, from a
-/// converter run with --weights bfp16) as they are, else fill(dst) packs the BF16 weights here
-template <typename F>
-void load_w16(SafeTensors& st, npu_app& bo_maker, buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout,
-              const std::string& key, F&& fill) {
-    const size_t n = d1_acc16::w16_bytes(Din, Dout);
-    dst = bo_maker.create_bo_buffer<uint8_t>(n);
-    if (st.has_tensor(key)) {
-        const tensor_metadata m = st.get_tensor_metadata(key);
-        if (m.dtype != "U8" || m.byte_size != n)
-            throw std::runtime_error("d1_npu: tensor " + key + " is " + m.dtype + " of " + std::to_string(m.byte_size) +
-                                     " bytes, expected U8 of " + std::to_string(n));
-        st.load_weights(dst, key);
-    } else {
-        fill(dst);
-    }
-    dst.sync_to_device();
-}
-
-std::vector<float> to_f32(const buffer<bf16>& b) {
-    std::vector<float> v(b.size());
-    const uint16_t* p = u16p(b.data());
-    for (size_t i = 0; i < v.size(); i++) v[i] = bf2f(p[i]);
-    return v;
-}
 
 } // namespace
 
@@ -191,8 +88,14 @@ struct d1_npu::Impl {
     struct set_entry { std::vector<int> key; npu_app app; };
     std::list<set_entry> set_apps;      // most recent first
     stage_timer T;
+    std::unique_ptr<d1_lfm2> lfm2;      // the LFM2 backbone (d1-3B): its own engine
 
     Impl(LM_Config c, npu_xclbin_manager* n, int ml) : config(c), npu(n), max_len(ml) {
+        if (config.get<std::string>("model_type", "") == "lfm2") {
+            lfm2 = std::make_unique<d1_lfm2>(config, n, ml);
+            D = (uint32_t)lfm2->hidden_size();
+            return;
+        }
         desc.build(config);
         D = desc.D; DH = desc.DH; NH = desc.num_heads; NKV = desc.num_kv_heads; I = desc.intermediate_size;
         if (D != 2048 || DH != 128 || NH != 16 || NKV != 4 || I % 256 || desc.conv_kernel != 7)
@@ -251,6 +154,7 @@ struct d1_npu::Impl {
 
     // ---- weights ----
     void load_weights(Q4NX& q4nx) {
+        if (lfm2) return lfm2->load_weights(q4nx);
         q4nx.load_weights(emb, "model.token_embd.weight");
         if (emb.size() != (size_t)desc.vocab_size * D) throw std::runtime_error("d1_npu: embedding size");
         auto f32 = [&](const std::string& name, size_t n) {
@@ -375,6 +279,7 @@ struct d1_npu::Impl {
     struct seq_rows { uint32_t r0, n, Lp; d1_attn::set_pack set; };
 
     std::vector<std::vector<buffer<bf16>>> run(const std::vector<d1_sequence>& seqs) {
+        if (lfm2) return lfm2->run(seqs);
         // warm switches need the array to themselves from the first layer to the last (d1_launch.hpp)
         d1_array_lock array(ll.ready);
         T.start();
@@ -1804,10 +1709,16 @@ buffer<bf16> d1_npu::encode(const std::vector<int>& ids, void* payload) {
 }
 int d1_npu::max_length() { return _impl->max_len; }
 int d1_npu::hidden_size() { return (int)_impl->D; }
-const bf16* d1_npu::embedding_row(int id) const { return _impl->emb.data() + (size_t)id * _impl->D; }
-void d1_npu::load_vision(const std::string& path) { _impl->load_vision(path); }
-bool d1_npu::has_vision() const { return !_impl->vis.empty(); }
+const bf16* d1_npu::embedding_row(int id) const {
+    if (_impl->lfm2) return _impl->lfm2->embedding_row(id);
+    return _impl->emb.data() + (size_t)id * _impl->D; }
+void d1_npu::load_vision(const std::string& path) {
+    if (_impl->lfm2) return _impl->lfm2->load_vision(path);
+    _impl->load_vision(path);
+}
+bool d1_npu::has_vision() const { return _impl->lfm2 ? _impl->lfm2->has_vision() : !_impl->vis.empty(); }
 std::vector<buffer<bf16>> d1_npu::encode_images(const std::vector<d1_image>& images, std::vector<std::vector<float>>* tower) {
+    if (_impl->lfm2) return _impl->lfm2->encode_images(images, tower);
     return _impl->encode_images(images, tower);
 }
 void d1_npu::load_audio(const std::string& path) { _impl->load_audio(path); }
