@@ -7,10 +7,16 @@ and config.json.
 
 config.json lifts text_config to the top level (the backbone's shape) and keeps the rest of the HF config: the
 special token ids, the image processor keys and vision_config. flm_version is the oldest flm that runs the package.
+The d1_* keys are the contract FLM serves (d1_attention "tree": the prefix a trunk, each question a branch, at most
+d1_set_size branches a sequence; d1_vision_max_pixels: runner.VISION_MAX_PIXELS). The tokenizer, chat template and
+processor files are copied as they are.
 """
 import argparse
 import json
+import shutil
 from pathlib import Path
+
+COPIED = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "processor_config.json")
 
 from q4nx.models.d1_lfm2 import D1LFM2
 
@@ -27,8 +33,11 @@ def main():
     hf = json.loads((a.hf_dir / "config.json").read_text(encoding="utf-8"))
     config = dict(hf["text_config"])
     config.update({k: v for k, v in hf.items() if k != "text_config" and k not in config})
+    config.update({"d1_attention": "tree", "d1_set_size": 16, "d1_vision_max_pixels": 1024 * 1024})
     config["flm_version"] = a.flm_version
     (a.out_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    for name in COPIED:
+        shutil.copyfile(a.hf_dir / name, a.out_dir / name)
 
 
 if __name__ == "__main__":

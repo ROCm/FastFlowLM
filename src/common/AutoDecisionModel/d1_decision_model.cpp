@@ -80,8 +80,11 @@ void D1DecisionModel::load_model(const std::string& model_path, bool enable_pree
     token_bytes_ = vocabulary_bytes(tokenizer_json);
     auto tokenizer_config = flm::d3::parse_json(read_file(root / "tokenizer_config.json"));
     const auto added = flm::d3::parse_json(tokenizer_json.value("added_tokens", nlohmann::json::array()).dump());
-    d1::Config cfg = d1::Config::load(flm::d3::parse_json(read_file(root / "config.json")), tokenizer_config, added,
-                                      flm::d3::parse_json(read_file(root / "calibration.json")));
+    // calibration.json: none on a tree-attention package (d1-3B reads its softmax as it is)
+    const auto calibration = fs::exists(root / "calibration.json") ? flm::d3::parse_json(read_file(root / "calibration.json"))
+                                                                   : flm::d3::parse_json("{}");
+    d1::Config cfg = d1::Config::load(flm::d3::parse_json(read_file(root / "config.json")), tokenizer_config, added, calibration);
+    cfg.max_tokens = MAX_INPUT_TOKENS;
     tokenizer_ = std::make_unique<Tokenizer>(model_path);
     contract_ = std::make_unique<d1::Contract>(
         std::move(cfg), [this](const std::string& s) { return tokenizer_->encode(s); },
@@ -103,7 +106,7 @@ void D1DecisionModel::load_model(const std::string& model_path, bool enable_pree
     hidden_ = engine_->hidden_size();
 
     // pictures: the vision tower's weights, and the processor the package records (the one this host code is)
-    if (fs::exists(root / "vision_weight.q4nx")) {
+    if (fs::exists(root / "vision_weight.q4nx") && !contract_->config().tree) {   // S6 TODO: the LFM2-VL processor
         namespace di = flm::decision_image;
         const auto pc = nlohmann::json::parse(read_file(root / "processor_config.json"));
         const auto& ip = pc.at("image_processor");
@@ -333,10 +336,13 @@ DecisionReply D1DecisionModel::system_one(const std::string& raw_body) {
         if (body.is_object()) {
             static const std::set<std::string> known = {"state",         "questions",     "media",   "model",
                                                         "score_readout", "abstain_below", "set_size"};
+            static const std::set<std::string> known_tree = {"state", "questions", "media", "model"};
+            const bool tree = contract_->config().tree;
             for (const auto& [key, value] : body.members) {
-                if (known.count(key)) continue;
-                std::string detail = "unknown field " + key + " (fields: state, questions, media, model, score_readout, "
-                                     "abstain_below, set_size)";
+                if ((tree ? known_tree : known).count(key)) continue;
+                std::string detail = "unknown field " + key + (tree ? std::string(" (fields: state, questions, media, model)")
+                                                                     : std::string(" (fields: state, questions, media, model, "
+                                                                                   "score_readout, abstain_below, set_size)"));
                 if (key == "images" || key == "image" || key == "audio" || key == "audios" || key == "video") {
                     detail += "; pictures and audio go in media: [{\"type\": \"image\", \"data\": ...}]";
                 }
@@ -420,6 +426,7 @@ nlohmann::json D1DecisionModel::modalities() const {
 }
 
 std::vector<std::string> D1DecisionModel::question_types() const {
+    if (contract_->config().tree) return {"choice", "noul", "score"};
     return {"choice", "noul", "score", "text", "number", "date", "box", "boxes"};
 }
 
