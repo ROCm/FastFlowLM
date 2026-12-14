@@ -94,6 +94,7 @@ RerankResult Qwen3_Reranker::score(const std::string& instruction, const std::st
     result.scores.resize(documents.size());
     std::vector<std::vector<int>> prompts(documents.size());
     for (size_t i = 0; i < documents.size(); ++i) {
+        if (cancelled()) throw RerankCancelled();
         std::vector<int> document = this->encode_document(documents[i]);
         RerankScore& entry = result.scores[i];
         if (document.size() > room) {

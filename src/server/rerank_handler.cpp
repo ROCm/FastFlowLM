@@ -74,8 +74,10 @@ void RestHandler::handle_rerank(const json& request,
             ? instruction_it->get<std::string>() : std::string(Qwen3_Reranker::kDefaultInstruction);
         const std::string query = request.at("query").get<std::string>();
         std::vector<std::string> documents;
-        for (const auto& item : request.at("documents"))
+        for (const auto& item : request.at("documents")) {
+            if (cancelled()) throw RerankCancelled();
             documents.push_back((item.is_object() ? item.at("text") : item).get<std::string>());
+        }
         size_t top_n = documents.size();
         if (const auto it = request.find("top_n"); it != request.end() && !it->is_null())
             top_n = static_cast<size_t>(std::min<uint64_t>(it->get<uint64_t>(), documents.size()));
@@ -128,6 +130,7 @@ void RestHandler::handle_rerank(const json& request,
     }
     catch (const std::exception& e) {
         if (cancelled() || dynamic_cast<const RerankCancelled*>(&e)) {
+            header_print("❌ ", "Rerank Cancelled!");
             send_response({{"error", {{"message", "Rerank request cancelled"},
                                       {"type", "request_cancelled"}, {"code", 499}}}});
             return;
