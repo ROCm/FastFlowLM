@@ -2161,10 +2161,13 @@ jobs:
     steps:
       # History, trees only (blob:none): devkit_swap.py pending compares the
       # staged files' blob ids with the branch's and names a swap CI change.
+      # .github/ci holds the suite time budgets merge_reports.py warns on.
       - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: .github/script/ci
+          sparse-checkout: |
+            .github/script/ci
+            .github/ci
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false

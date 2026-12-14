@@ -10,20 +10,114 @@ runners failed which suites.
 Build and Test's summary job runs it on every run (its Summarize step, before
 Verdict): test_merge_reports.py tests it, on reports the npu_test harness
 writes, so a change to it alone runs no NPU test (changes.py).
+
+It also compares each pr-tier report's suite times with .github/ci/budgets.yml
+and warns (a section of the summary and a ::warning annotation) when a suite
+uses the budget's warn_at share or more. It never fails the run.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
+
+BUDGETS = Path(__file__).resolve().parents[2] / "ci" / "budgets.yml"
+
+
+def load_budgets(path: Path) -> dict:
+    """budgets.yml: the YAML it uses, no more (the runner's Python has no YAML module).
+
+    Nested "key:" blocks by indentation, "key: value" with a number, null,
+    true, false or a plain string; comments from "#". Anything else is an
+    error, so the file cannot quietly hold what this does not read.
+    """
+    root: dict = {}
+    stack = [(-1, root)]
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = re.sub(r"(^|\s)#.*$", "", raw).rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        match = re.fullmatch(r"([A-Za-z0-9_.-]+):(?:\s+(.*))?", line.strip())
+        if not match:
+            raise ValueError(f"{path.name}:{number}: not a 'key: value' line: {raw!r}")
+        while indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+        key, value = match.group(1), match.group(2)
+        if value is None:
+            parent[key] = {}
+            stack.append((indent, parent[key]))
+        else:
+            parent[key] = scalar(value)
+    return root
+
+
+def scalar(text: str):
+    if text in ("null", "~"):
+        return None
+    if text in ("true", "false"):
+        return text == "true"
+    for kind in (int, float):
+        try:
+            return kind(text)
+        except ValueError:
+            pass
+    return text
+
+
+def budget_rows(reports: list, budgets: dict) -> list[dict]:
+    """The pr-tier suites at or over warn_at of their budget, one row per job and suite."""
+    warn_at = budgets.get("warn_at", 0.9)
+    rows = []
+    for report in reports:
+        if report.get("tier") != "pr":
+            continue
+        for suite, budget in (budgets.get("suites") or {}).items():
+            results = [r for r in report["results"] if r["suite"] == suite]
+            if not results:
+                continue
+            seconds = sum(r.get("seconds") or 0.0 for r in results)
+            if budget.get("seconds_per_model"):
+                models = {r["model"] for r in results if r.get("model")}
+                if not models:
+                    continue
+                measured, limit = seconds / len(models), budget["seconds_per_model"]
+                what = f"{measured:.0f} s per model ({len(models)} models)"
+            elif budget.get("seconds"):
+                measured, limit = seconds, budget["seconds"]
+                what = f"{measured:.0f} s"
+            else:
+                continue
+            share = measured / limit
+            if share >= warn_at:
+                rows.append({"label": report["label"], "suite": suite, "what": what,
+                             "limit": limit, "share": share})
+    return rows
+
+
+def budget_section(rows: list[dict], warn_at: float) -> list[str]:
+    if not rows:
+        return []
+    lines = ["### Suite time budgets (pr tier, .github/ci/budgets.yml)", "",
+             f"Suites at {warn_at:.0%} of their budget or more. A warning only: no run fails on it.",
+             "", "| Package | Suite | Case time | Budget | Used |", "|---|---|---|---|---|"]
+    for row in rows:
+        mark = "⚠️ over" if row["share"] > 1 else "near"
+        lines.append(f"| {row['label']} | {row['suite']} | {row['what']} | {row['limit']:g} s "
+                     f"| {row['share']:.0%} {mark} |")
+    return lines + [""]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("reports", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--budgets", type=Path, default=BUDGETS,
+                        help="Suite time budgets (default: .github/ci/budgets.yml).")
     args = parser.parse_args(argv)
 
     reports = []
@@ -72,6 +166,21 @@ def main(argv: list[str] | None = None) -> int:
             if len(failures) > 200:
                 lines.append(f"| | | | | {len(failures) - 200} more not shown |")
             lines += ["", "</details>", ""]
+
+        # A broken budgets file must not cost the summary, which gates a release.
+        try:
+            budgets = load_budgets(args.budgets) if args.budgets.is_file() else {}
+        except (OSError, ValueError) as exc:
+            print(f"::warning title=NPU time budgets::cannot read {args.budgets.name}: {exc}",
+                  file=sys.stderr)
+            budgets = {}
+        rows = budget_rows(reports, budgets)
+        lines += budget_section(rows, budgets.get("warn_at", 0.9))
+        # The annotations go to stderr: stdout is the step summary.
+        for row in rows:
+            print(f"::warning title=NPU time budget::{row['label']}: {row['suite']} took "
+                  f"{row['what']}, {row['share']:.0%} of its {row['limit']:g} s budget",
+                  file=sys.stderr)
 
     text = "\n".join(lines) + "\n"
     if args.output:
