@@ -10,31 +10,31 @@ route 27 0 0 DMAControl 0 0 2 TileControl 0
 route 29 0 0 DMAControl 0 0 3 TileControl 0
 route 30 0 0 DMAControl 1 0 4 TileControl 0
 route 31 0 0 DMAControl 1 0 5 TileControl 0
-route 1 0 1 Control32 0 0 0 DMATrace 0
-route 1 0 2 Control32 0 0 0 DMATrace 0
-route 1 0 3 Control32 0 0 0 DMATrace 0
-route 1 0 4 Control32 0 0 0 DMATrace 0
-route 1 0 5 Control32 0 0 0 DMATrace 0
+route 25 0 1 Control32 0 0 0 DMATrace 0
+route 25 0 2 Control32 0 0 0 DMATrace 0
+route 25 0 3 Control32 0 0 0 DMATrace 0
+route 25 0 4 Control32 0 0 0 DMATrace 0
+route 25 0 5 Control32 0 0 0 DMATrace 0
 route 26 1 0 DMAControl 0 1 1 TileControl 0
 route 27 1 0 DMAControl 0 1 2 TileControl 0
 route 29 1 0 DMAControl 0 1 3 TileControl 0
 route 30 1 0 DMAControl 1 1 4 TileControl 0
 route 31 1 0 DMAControl 1 1 5 TileControl 0
-route 1 1 1 Control32 0 1 0 DMATrace 0
-route 1 1 2 Control32 0 1 0 DMATrace 0
-route 1 1 3 Control32 0 1 0 DMATrace 0
-route 1 1 4 Control32 0 1 0 DMATrace 0
-route 1 1 5 Control32 0 1 0 DMATrace 0
+route 25 1 1 Control32 0 1 0 DMATrace 0
+route 25 1 2 Control32 0 1 0 DMATrace 0
+route 25 1 3 Control32 0 1 0 DMATrace 0
+route 25 1 4 Control32 0 1 0 DMATrace 0
+route 25 1 5 Control32 0 1 0 DMATrace 0
 route 26 2 0 DMAControl 0 2 1 TileControl 0
 route 27 2 0 DMAControl 0 2 2 TileControl 0
 route 29 2 0 DMAControl 0 2 3 TileControl 0
 route 30 2 0 DMAControl 1 2 4 TileControl 0
 route 31 2 0 DMAControl 1 2 5 TileControl 0
-route 1 2 1 Control32 0 2 0 DMATrace 0
-route 1 2 2 Control32 0 2 0 DMATrace 0
-route 1 2 3 Control32 0 2 0 DMATrace 0
-route 1 2 4 Control32 0 2 0 DMATrace 0
-route 1 2 5 Control32 0 2 0 DMATrace 0
+route 25 2 1 Control32 0 2 0 DMATrace 0
+route 25 2 2 Control32 0 2 0 DMATrace 0
+route 25 2 3 Control32 0 2 0 DMATrace 0
+route 25 2 4 Control32 0 2 0 DMATrace 0
+route 25 2 5 Control32 0 2 0 DMATrace 0
 core 0 2
 core 0 3
 core 0 4
@@ -58,7 +58,7 @@ buffer dk_scale_0_0 0 2 59904 3072
 buffer dk_pick_0_0 0 2 62976 2048
 buffer dk_pp_0_0 0 2 65152 8
 buffer dk_rtp_0_0 0 2 65280 8
-buffer core_data_0_2 0 2 65024 16
+buffer core_data_0_2 0 2 65024 20
 buffer dk_x0_0_1 0 3 4096 16384
 buffer dk_x1_0_1 0 3 20480 16384
 buffer dk_qw0_0_1 0 3 36864 9472
@@ -70,7 +70,7 @@ buffer dk_scale_0_1 0 3 59904 3072
 buffer dk_pick_0_1 0 3 62976 2048
 buffer dk_pp_0_1 0 3 65152 8
 buffer dk_rtp_0_1 0 3 65280 8
-buffer core_data_0_3 0 3 65024 16
+buffer core_data_0_3 0 3 65024 20
 buffer dk_x0_0_2 0 4 4096 16384
 buffer dk_x1_0_2 0 4 20480 16384
 buffer dk_qw0_0_2 0 4 36864 9472
@@ -82,7 +82,7 @@ buffer dk_scale_0_2 0 4 59904 3072
 buffer dk_pick_0_2 0 4 62976 2048
 buffer dk_pp_0_2 0 4 65152 8
 buffer dk_rtp_0_2 0 4 65280 8
-buffer core_data_0_4 0 4 65024 16
+buffer core_data_0_4 0 4 65024 20
 buffer dk_x0_0_3 0 5 4096 16384
 buffer dk_x1_0_3 0 5 20480 16384
 buffer dk_qw0_0_3 0 5 36864 9472
@@ -94,7 +94,7 @@ buffer dk_scale_0_3 0 5 59904 3072
 buffer dk_pick_0_3 0 5 62976 2048
 buffer dk_pp_0_3 0 5 65152 8
 buffer dk_rtp_0_3 0 5 65280 8
-buffer core_data_0_5 0 5 65024 16
+buffer core_data_0_5 0 5 65024 20
 buffer dk_mt_x0_0 0 1 0 262144
 buffer dk_mt_x1_0 0 1 262144 262144
 buffer dk_mt_x2_0 0 1 524288 262144
@@ -126,7 +126,7 @@ buffer dk_scale_1_0 1 2 59904 3072
 buffer dk_pick_1_0 1 2 62976 2048
 buffer dk_pp_1_0 1 2 65152 8
 buffer dk_rtp_1_0 1 2 65280 8
-buffer core_data_1_2 1 2 65024 16
+buffer core_data_1_2 1 2 65024 20
 buffer dk_x0_1_1 1 3 4096 16384
 buffer dk_x1_1_1 1 3 20480 16384
 buffer dk_qw0_1_1 1 3 36864 9472
@@ -138,7 +138,7 @@ buffer dk_scale_1_1 1 3 59904 3072
 buffer dk_pick_1_1 1 3 62976 2048
 buffer dk_pp_1_1 1 3 65152 8
 buffer dk_rtp_1_1 1 3 65280 8
-buffer core_data_1_3 1 3 65024 16
+buffer core_data_1_3 1 3 65024 20
 buffer dk_x0_1_2 1 4 4096 16384
 buffer dk_x1_1_2 1 4 20480 16384
 buffer dk_qw0_1_2 1 4 36864 9472
@@ -150,7 +150,7 @@ buffer dk_scale_1_2 1 4 59904 3072
 buffer dk_pick_1_2 1 4 62976 2048
 buffer dk_pp_1_2 1 4 65152 8
 buffer dk_rtp_1_2 1 4 65280 8
-buffer core_data_1_4 1 4 65024 16
+buffer core_data_1_4 1 4 65024 20
 buffer dk_x0_1_3 1 5 4096 16384
 buffer dk_x1_1_3 1 5 20480 16384
 buffer dk_qw0_1_3 1 5 36864 9472
@@ -162,7 +162,7 @@ buffer dk_scale_1_3 1 5 59904 3072
 buffer dk_pick_1_3 1 5 62976 2048
 buffer dk_pp_1_3 1 5 65152 8
 buffer dk_rtp_1_3 1 5 65280 8
-buffer core_data_1_5 1 5 65024 16
+buffer core_data_1_5 1 5 65024 20
 buffer dk_mt_x0_1 1 1 0 262144
 buffer dk_mt_x1_1 1 1 262144 262144
 buffer dk_mt_x2_1 1 1 524288 262144
@@ -194,7 +194,7 @@ buffer dk_scale_2_0 2 2 59904 3072
 buffer dk_pick_2_0 2 2 62976 2048
 buffer dk_pp_2_0 2 2 65152 8
 buffer dk_rtp_2_0 2 2 65280 8
-buffer core_data_2_2 2 2 65024 16
+buffer core_data_2_2 2 2 65024 20
 buffer dk_x0_2_1 2 3 4096 16384
 buffer dk_x1_2_1 2 3 20480 16384
 buffer dk_qw0_2_1 2 3 36864 9472
@@ -206,7 +206,7 @@ buffer dk_scale_2_1 2 3 59904 3072
 buffer dk_pick_2_1 2 3 62976 2048
 buffer dk_pp_2_1 2 3 65152 8
 buffer dk_rtp_2_1 2 3 65280 8
-buffer core_data_2_3 2 3 65024 16
+buffer core_data_2_3 2 3 65024 20
 buffer dk_x0_2_2 2 4 4096 16384
 buffer dk_x1_2_2 2 4 20480 16384
 buffer dk_qw0_2_2 2 4 36864 9472
@@ -218,7 +218,7 @@ buffer dk_scale_2_2 2 4 59904 3072
 buffer dk_pick_2_2 2 4 62976 2048
 buffer dk_pp_2_2 2 4 65152 8
 buffer dk_rtp_2_2 2 4 65280 8
-buffer core_data_2_4 2 4 65024 16
+buffer core_data_2_4 2 4 65024 20
 buffer dk_x0_2_3 2 5 4096 16384
 buffer dk_x1_2_3 2 5 20480 16384
 buffer dk_qw0_2_3 2 5 36864 9472
@@ -230,7 +230,7 @@ buffer dk_scale_2_3 2 5 59904 3072
 buffer dk_pick_2_3 2 5 62976 2048
 buffer dk_pp_2_3 2 5 65152 8
 buffer dk_rtp_2_3 2 5 65280 8
-buffer core_data_2_5 2 5 65024 16
+buffer core_data_2_5 2 5 65024 20
 buffer dk_mt_x0_2 2 1 0 262144
 buffer dk_mt_x1_2 2 1 262144 262144
 buffer dk_mt_x2_2 2 1 524288 262144
