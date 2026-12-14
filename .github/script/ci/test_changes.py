@@ -916,6 +916,7 @@ class Decide(unittest.TestCase):
         self.assertEqual(changes.model_suites({"details": {"family": "d1"}}), {"decision"})
         self.assertEqual(changes.model_suites({"label": ["embeddings"], "details": {"family": "e"}}),
                          {"embedding"})
+        self.assertEqual(changes.model_suites({"label": ["reranking"], "details": {"family": "r"}}), {"rerank"})
         self.assertEqual(changes.model_suites({"label": ["audio", "transcription"], "asr": True,
                                                "details": {"family": "t"}}), {"asr"})
         # A chat model with audio added to a family whose other entries are

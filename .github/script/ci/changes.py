@@ -1069,7 +1069,7 @@ TEST_SCOPES = (
 # tests (r2t2 through its asr_chat list). Read from the entries, so a new
 # family of such models needs no line here. npu_test/plan.py reads the same
 # labels from `flm list --json`.
-LABEL_SUITES = (("decision", "decision"), ("rerank", "rerank"), ("embeddings", "embedding"),
+LABEL_SUITES = (("decision", "decision"), ("reranking", "rerank"), ("embeddings", "embedding"),
                 ("transcription", "asr"))
 # The same for the known families of such models, for an entry with no label
 # or a family the given catalog does not list (a removed one, or no catalog at
