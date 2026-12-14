@@ -356,10 +356,15 @@ class Rule:
     impact: str
     fields: dict
     rx: re.Pattern
+    ignore_case: bool = False
 
-    def label(self) -> str:
-        first = self.globs[0] + (f" (+{len(self.globs) - 1})" if len(self.globs) > 1 else "")
-        return f"rules[{self.index}] {first} -> {self.impact}"
+    def glob_for(self, path: str) -> str:
+        """The glob of this rule that matches path (its first if none)."""
+        return next((g for g in self.globs if compile_globs([g], self.ignore_case).match(path)), self.globs[0])
+
+    def label(self, path: Optional[str] = None) -> str:
+        glob = self.glob_for(path) if path else self.globs[0]
+        return f"rules[{self.index}] {glob} -> {self.impact}"
 
 
 @dataclass
@@ -409,7 +414,8 @@ class Manifest:
             fields.update({k: v for k, v in entry.items() if k not in ("paths", "impact", "ignore_case", "why")})
             self._check_fields(f"rules[{index}]", fields)
             self.rules.append(Rule(index, entry["paths"], entry["impact"], fields,
-                                   compile_globs(entry["paths"], bool(entry.get("ignore_case")))))
+                                   compile_globs(entry["paths"], bool(entry.get("ignore_case"))),
+                                   bool(entry.get("ignore_case"))))
         self.also: list = []
         for index, entry in enumerate(data.get("also") or []):
             add = entry.get("add") if isinstance(entry, dict) else None
@@ -532,7 +538,7 @@ def _families(m: Match, xclbin_families: dict) -> Optional[tuple]:
     if fam == "by-path":
         return changes.engine_families(m.path, xclbin_families)
     if isinstance(fam, list):
-        return f"{m.rule.label()}", tuple(fam)
+        return m.rule.label(m.path), tuple(fam)
     return None
 
 
@@ -604,7 +610,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         d.outside = outside
         files = [f for f in files if cls(f) != "outside"]
         d.reasons.append(f"{len(outside)} file(s) no Build and Test job uses, e.g. {outside[0]} "
-                         f"({matches[outside[0]].rule.label()})")
+                         f"({matches[outside[0]].rule.label(outside[0])})")
         if not [f for f in files if cls(f) != "docs"]:
             d.run_tests = False
             d.suites = set()
@@ -700,7 +706,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         m = matches[path]
         if m.get("build_only"):
             d.build_only.append(path)
-            d.reasons.append(f"{path}: packaged or checks a package ({m.rule.label()}): packages build")
+            d.reasons.append(f"{path}: packaged or checks a package ({m.rule.label(path)}): packages build")
             continue
         hit = _families(m, xclbin_families)
         if m.get("gpu"):
@@ -722,7 +728,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         elif suites == "family" and hit and hit[1]:
             d.add_suites(changes.family_suites(hit[1], head_catalog))
         else:
-            d.all_suites(path, hit[0] if hit else m.rule.label())
+            d.all_suites(path, hit[0] if hit else m.rule.label(path))
     if gpu_code:
         d.reach_hipep(f"{gpu_code[0]}: oga-hipep backend, which Test Windows HIPEP tests")
     tagged = [f for f in code if "hipep" in matches[f].tags]
@@ -878,8 +884,8 @@ def report(path: Path, inp: Inputs, manifest: Manifest, ours: Optional[dict], le
         out += ["| changed file | rule | impact |", "|---|---|---|"]
         for f in inp.files[:limit]:
             rule = manifest.rule_for(f)
-            out.append(f"| `{f}` | {('`' + rule.globs[0] + '` (rules[' + str(rule.index) + '])') if rule else '**none**'}"
-                       f" | {rule.impact if rule else '-'} |")
+            where = f"`{rule.glob_for(f)}` (rules[{rule.index}])" if rule else "**none**"
+            out.append(f"| `{f}` | {where} | {rule.impact if rule else '-'} |")
         if len(inp.files) > limit:
             out.append(f"| ... {len(inp.files) - limit} more | | |")
     with open(path, "a", encoding="utf-8", newline="\n") as fh:

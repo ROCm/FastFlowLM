@@ -99,7 +99,7 @@ class Coverage(unittest.TestCase):
             legacy, ours = both([f])
             keys = [k for k in legacy if legacy[k] != ours[k]]
             if keys:
-                wrong.append(f"{f}: {self.s.manifest.rule_for(f).label()}: {keys}")
+                wrong.append(f"{f}: {self.s.manifest.rule_for(f).label(f)}: {keys}")
         self.assertEqual(wrong[:20], [], f"{len(wrong)} path(s) differ")
 
     def test_every_rule_is_the_first_match_of_a_path(self):

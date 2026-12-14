@@ -222,8 +222,10 @@ rules:
   # DEVKIT_XCLBIN_UNSTAGED). A file that builds into nothing staged keeps
   # its area (its builds still run) with stage: false.
   - {paths: ["flm-dev-kit/FLM_DLL/**/.gitattributes"], impact: engine, stage: false}
-  - {paths: ["flm-dev-kit/FLM_DLL/detail/qwen3_5_omni/**", "flm-dev-kit/FLM_DLL/build_manylinux.sh"], impact: engine}
-  - {paths: ["flm-dev-kit/FLM_DLL/detail/*/{tools,host_ref}/**/CMakeLists.txt"], impact: engine, ignore_case: true}
+  # qwen3_5_omni globs its sources recursively, and a CMakeLists.txt under
+  # tools/ or host_ref/ is read by a quoted include: both build.
+  - {paths: ["flm-dev-kit/FLM_DLL/detail/qwen3_5_omni/**", "flm-dev-kit/FLM_DLL/build_manylinux.sh",
+             "flm-dev-kit/FLM_DLL/detail/*/{tools,host_ref}/**/CMakeLists.txt"], impact: engine, ignore_case: true}
   - {paths: ["flm-dev-kit/FLM_DLL/detail/*/{tools,host_ref}/**/*.{cpp,cc,cxx,py,sh,json,md,txt}",
              "flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu/audio/test/*.{cpp,cc,cxx,py,sh,json,md}"],
      impact: engine, stage: false, ignore_case: true}
@@ -247,8 +249,8 @@ rules:
   - {paths: ["flm-dev-kit/FLM_Q4NX_Converter/**"], impact: devkit-area, areas: [converter]}
   - {paths: ["flm-dev-kit/FLM_Pybind/**"], impact: devkit-area, areas: [pybind]}
   - {paths: ["flm-dev-kit/aie2p-launchlib/**"], impact: devkit-area, areas: [launchlib]}
-  # In no dev-kit area: every area builds.
-  - {paths: ["flm-dev-kit/**"], impact: devkit-area}
+  # No rule for the rest of flm-dev-kit/: a new top-level directory there
+  # needs one (changes.py builds every area for it).
 
 also:
   # A file the dev-kit catalog check (devkit-static) reads (DEVKIT_CATALOG).
