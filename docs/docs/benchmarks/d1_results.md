@@ -200,7 +200,9 @@ ties (this package: 98.9%): the layers the GGUF keeps at higher precision are ru
 
 Answers do not depend on what else is in a request or on the server: during a 10-minute run of 4 clients that send
 text and pictures, invalid requests and requests they hang up on, all 1,401 finished answers are bit-identical to the
-same requests sent alone.
+same requests sent alone; the same holds with a chat model served and used next to `d1:3b`. The XRT and HRX builds
+give bit-identical answers. On Windows (Ryzen AI 9 HX 370) the answers differ slightly from these (by 0.006 on average; only near ties
+change their top answer), with the same accuracy: 98.6% without ties and no confident answer flipped.
 
 ### Latency
 
