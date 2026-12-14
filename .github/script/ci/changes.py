@@ -775,11 +775,14 @@ GPU_ONLY_SUITES = {"shutdown"}
 # requests through the server, which reads their images, templates the chat
 # and hands it to the backend through the AutoModel dispatch; the command
 # line (src/src, src/runner) starts it and flm pull (src/pull) downloads its
-# weights. A change to any of these runs it, whatever the NPU suites. Other
-# shared code (the NPU runtime and engines' libraries and headers, audio,
-# video, the Linux builds, the dev kit, the CI scripts the unit tests cover)
-# does not reach the GPU, so it no longer runs HIPEP just because it runs
-# every NPU suite.
+# weights. A change to any of these, or to a src/include header they include
+# directly (the response filters, the prompt caches, routing, JSON, the
+# corelib and device-load interfaces), runs it, whatever the NPU suites;
+# test_changes checks that every such header is here or named as off the GPU
+# path. Other shared code (the NPU runtime and engines' libraries and
+# headers, audio, video, the decision and embedding models, the Linux builds,
+# the dev kit, the CI scripts the unit tests cover) does not reach the GPU,
+# so it no longer runs HIPEP just because it runs every NPU suite.
 HIPEP_SHARED = re.compile(
     r"^(src/server/"
     r"|src/src/"
@@ -789,7 +792,8 @@ HIPEP_SHARED = re.compile(
     r"|src/(common|include)/(chat|tokenizer|image)/"
     r"|src/include/(minja|onnxruntime-genai|utils)/"
     r"|src/include/(causal_lm|model_list|program_args|base64|model_residency|build_features"
-    r"|wstream_buf)\.hpp$"
+    r"|wstream_buf|harmony_filter|inkling_filter|prompt_cache|prefix_slot_cache|update|device_load)\.hpp$"
+    r"|src/include/(route|nlohmann|core)/"
     r"|src/common/utils\.cpp$"
     r"|src/(CMakeLists\.txt|CMakePresets\.json)$"
     r"|src/lib/[^/]+$"  # the Windows DLLs every package ships
@@ -813,13 +817,19 @@ EXTENSION_TESTS = re.compile(r"^src/test/model_extension_(gemma4e|consumer)/")
 # Gemma4-open bundle, against the package's model-extension interface (the
 # only package code it links: AutoModel/model_extension.h through
 # FastFlowLM::ModelExtension) and src/lib's q4_npu_eXpress, mha and aiebu,
-# with the tokenizers and the codecs from third_party/ and src/cmake/. The
-# package then loads it through its model-extension frontend and backend.
+# with the tokenizers and the codecs from third_party/ and src/cmake/, and
+# compiles in the shared chat, image and audio sources its CMakeLists.txt
+# names (source_build_headers finds those and every header the engine and
+# the bundle include). The package then loads it through its model-extension
+# frontend and backend, fed by model_frontend's loader (manifest, paths,
+# catalog overlay) and the --model-extension option (main.cpp, program_args,
+# vm_args); the npu-test action passes that option, win-msi places the SDK
+# the Windows bundle builds against, and build-and-test.yml wires the jobs
+# (conditions, needs, artifact names) from detect-changes' source output.
 # The server, the runtime and every other engine are the same in these
 # packages as in the ones the other test jobs test, so a change to them
 # leaves these jobs out; so does a change to the npu_test harness, which
-# those jobs run too. The src/include headers the engine and the bundle
-# compile are found by source_build_headers.
+# those jobs run too.
 SOURCE_BUILD = re.compile(
     r"^(src/detail/"
     r"|src/test/model_extension_(gemma4e|consumer)/"
@@ -827,12 +837,15 @@ SOURCE_BUILD = re.compile(
     r"|src/cmake/(FastFlowLMModelExtension[^/]*|FlmAudioCodecs\.cmake|FlmImageCodecs\.cmake)$"
     r"|src/(CMakeLists\.txt|CMakePresets\.json)$"
     r"|src/include/models/gemma4e/"
-    r"|src/(include|common)/AutoModel/(modeling_gemma4e(_image|_audio)?\.(hpp|cpp)|model_extension[^/]*)$"
+    r"|src/(include|common)/AutoModel/(modeling_gemma4e(_image|_audio)?\.(hpp|cpp)|model_extension[^/]*"
+    r"|model_frontend\.(hpp|cpp)|model_catalog_overlay\.hpp)$"
     r"|src/common/AutoEmbeddingModel/model_extension[^/]*$"
+    r"|src/src/main\.cpp$"
+    r"|src/include/(program_args|utils/vm_args)\.hpp$"
     r"|src/lib/(xrt|hrx)/(lib)?(q4_npu_eXpress|mha|aiebu|aiebu_static)\.(so|dll|lib|a)$"
     r"|third_party/"
-    r"|\.github/workflows/(lin-build|win-build|model-extension-build)\.yml$"
-    r"|\.github/actions/(lin-build|win-build)/"
+    r"|\.github/workflows/(build-and-test|lin-build|win-build|model-extension-build)\.yml$"
+    r"|\.github/actions/(lin-build|win-build|win-msi|npu-test|detect-changes)/"
     r"|\.github/script/ci/setup_windows_deps\.ps1$"
     r"|\.github/windows-deps/)")
 # The sources whose quoted #includes source_build_headers follows, and the
@@ -842,19 +855,45 @@ SOURCE_BUILD_ROOTS = ("src/detail", "src/test/model_extension_gemma4e")
 SOURCE_BUILD_INCLUDE_DIRS = ("src/include", "src/detail")
 QUOTED_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.MULTILINE)
 C_SOURCE = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".inc")
+# The CMake files that name single sources outside SOURCE_BUILD_ROOTS for the
+# engine or the bundle to compile (the bundle's shared chat, image and audio
+# sources; the codecs' lodepng and audio_decoder). ${FLM_SOURCE_DIR} is src/,
+# ${CMAKE_CURRENT_LIST_DIR} the CMake file's own directory.
+SOURCE_BUILD_CMAKE = ("src/detail/CMakeLists.txt", "src/test/model_extension_gemma4e/CMakeLists.txt",
+                      "src/cmake/FlmImageCodecs.cmake", "src/cmake/FlmAudioCodecs.cmake")
+CMAKE_SOURCE = re.compile(r"\$\{(FLM_SOURCE_DIR|CMAKE_CURRENT_LIST_DIR)\}/([^\s\"'()*${}]+)")
+
+
+def cmake_sources(repo: Path = REPO_ROOT) -> list:
+    """The C/C++ files SOURCE_BUILD_CMAKE names one by one, as existing
+    absolute paths (its globs cover SOURCE_BUILD_ROOTS only)."""
+    root = repo.resolve()
+    out = []
+    for rel in SOURCE_BUILD_CMAKE:
+        cmake = root / rel
+        if not cmake.is_file():
+            continue
+        for var, tail in CMAKE_SOURCE.findall(cmake.read_text(encoding="utf-8", errors="replace")):
+            base = root / "src" if var == "FLM_SOURCE_DIR" else cmake.parent
+            hit = Path(os.path.normpath(base / tail))
+            if hit.suffix.lower() in C_SOURCE and hit.is_file():
+                out.append(hit)
+    return out
 
 
 @lru_cache(maxsize=None)
 def source_build_headers(repo: Path = REPO_ROOT) -> frozenset:
     """The files outside SOURCE_BUILD_ROOTS that the from-source Gemma4e
-    engine and the Gemma4-open bundle compile: the quoted #includes of their
-    sources, followed transitively, each looked up beside the including file
-    and then in SOURCE_BUILD_INCLUDE_DIRS, as the compiler does. Repository
-    paths; empty when the roots are not in the checkout."""
+    engine and the Gemma4-open bundle compile: the sources SOURCE_BUILD_CMAKE
+    names (cmake_sources) and the quoted #includes of all their sources,
+    followed transitively, each looked up beside the including file and then
+    in SOURCE_BUILD_INCLUDE_DIRS, as the compiler does. Repository paths;
+    empty when the roots are not in the checkout."""
     root = repo.resolve()
     dirs = [root / d for d in SOURCE_BUILD_INCLUDE_DIRS]
     todo = [f for r in SOURCE_BUILD_ROOTS if (root / r).is_dir()
             for f in (root / r).rglob("*") if f.is_file() and f.suffix.lower() in C_SOURCE]
+    todo += cmake_sources(repo)
     seen: set = set()
     while todo:
         path = todo.pop()

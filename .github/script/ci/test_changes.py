@@ -114,7 +114,19 @@ class SourceBuild(unittest.TestCase):
                   "third_party/tokenizers-cpp",
                   ".github/workflows/lin-build.yml", ".github/workflows/win-build.yml",
                   ".github/workflows/model-extension-build.yml", ".github/actions/win-build/action.yml",
-                  ".github/script/ci/setup_windows_deps.ps1"):
+                  ".github/script/ci/setup_windows_deps.ps1",
+                  # The shared sources the bundle's CMakeLists.txt compiles in, and the codecs'.
+                  "src/common/chat/chat_gemma4_tools.cpp", "src/common/chat/chat_continue.cpp",
+                  "src/common/image/image_reader.cpp", "src/common/image_process_utils/imageprocAVX512.cpp",
+                  "src/common/audio/audio_decoder.cpp", "src/common/audio_process_utils/audioproc.cpp",
+                  "src/include/lodepng/lodepng.cpp",
+                  # The loader and the --model-extension option that feed the extension.
+                  "src/common/AutoModel/model_frontend.cpp", "src/include/AutoModel/model_frontend.hpp",
+                  "src/include/AutoModel/model_catalog_overlay.hpp", "src/src/main.cpp",
+                  "src/include/program_args.hpp", "src/include/utils/vm_args.hpp",
+                  # The jobs' wiring.
+                  ".github/workflows/build-and-test.yml", ".github/actions/npu-test/action.yml",
+                  ".github/actions/detect-changes/action.yml", ".github/actions/win-msi/action.yml"):
             with self.subTest(f=f):
                 self.assertTrue(self.source(f))
 
@@ -124,6 +136,8 @@ class SourceBuild(unittest.TestCase):
                   "src/common/AutoModel/modeling_gemma4e_dflash.cpp", "src/include/models/gemma4e_flash/x.hpp",
                   "src/lib/xrt/libgemma4e_npu.so", "src/common/whisper/whisper.cpp",
                   ".github/script/npu_test/suites/chat.py", ".github/script/npu_test/harness.py",
+                  "src/common/utils.cpp", "src/common/chat/chat_parser.cpp",
+                  ".github/workflows/cpu-tests.yml", ".github/actions/install-package/action.yml",
                   "src/model_list.json", "docs/index.md"):
             with self.subTest(f=f):
                 self.assertFalse(self.source(f))
@@ -153,6 +167,25 @@ class SourceBuild(unittest.TestCase):
             (root / "src/include/d.hpp").write_text("", encoding="utf-8")
             self.assertEqual(changes.source_build_headers(root),
                              {"src/include/sub/b.hpp", "src/include/sub/c.hpp"})
+
+    def test_cmake_named_sources_and_their_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for d in ("src/detail", "src/test/model_extension_gemma4e", "src/common/chat", "src/include/chat",
+                      "src/cmake", "src/include/lodepng"):
+                (root / d).mkdir(parents=True)
+            (root / "src/detail/CMakeLists.txt").write_text("", encoding="utf-8")
+            (root / "src/test/model_extension_gemma4e/CMakeLists.txt").write_text(
+                'add_library(x SHARED\n  "${FLM_SOURCE_DIR}/common/chat/t.cpp"\n'
+                '  "${FLM_SOURCE_DIR}/detail/g/*.cpp"\n  "${FLM_SOURCE_DIR}/gone.cpp")\n', encoding="utf-8")
+            (root / "src/cmake/FlmImageCodecs.cmake").write_text(
+                "target_sources(c INTERFACE ${CMAKE_CURRENT_LIST_DIR}/../include/lodepng/lodepng.cpp)\n",
+                encoding="utf-8")
+            (root / "src/common/chat/t.cpp").write_text('#include "chat/t.hpp"\n', encoding="utf-8")
+            (root / "src/include/chat/t.hpp").write_text("", encoding="utf-8")
+            (root / "src/include/lodepng/lodepng.cpp").write_text("", encoding="utf-8")
+            self.assertEqual(changes.source_build_headers(root),
+                             {"src/common/chat/t.cpp", "src/include/chat/t.hpp", "src/include/lodepng/lodepng.cpp"})
 
 
 class Cli(unittest.TestCase):
@@ -546,6 +579,16 @@ class Cli(unittest.TestCase):
             ("src/include/AutoModel/model_backend.hpp",): "true",
             ("src/common/chat/x.cpp",): "true",
             ("src/include/minja/minja.hpp",): "true",
+            # Headers the server, the command line or the backend include.
+            ("src/include/harmony_filter.hpp",): "true",
+            ("src/include/inkling_filter.hpp",): "true",
+            ("src/include/prompt_cache.hpp",): "true",
+            ("src/include/prefix_slot_cache.hpp",): "true",
+            ("src/include/route/auto_route.hpp",): "true",
+            ("src/include/nlohmann/json.hpp",): "true",
+            ("src/include/update.hpp",): "true",
+            ("src/include/core/corelib_runtime.hpp",): "true",
+            ("src/include/device_load.hpp",): "true",
             ("src/include/model_list.hpp",): "true",
             ("src/common/image/image_reader.cpp",): "true",
             ("src/CMakeLists.txt",): "true",
@@ -580,6 +623,26 @@ class Cli(unittest.TestCase):
         for files, expected in cases.items():
             with self.subTest(files=files):
                 self.assertEqual(cli("--files", *files)["hipep"], expected)
+
+    def test_hipep_shared_covers_what_the_gpu_path_includes(self):
+        """Every src/include file the server, the command line, flm pull or
+        the oga-hipep backend includes directly runs HIPEP, unless it is
+        named here as off the GPU path (the NPU-only models' frontends and
+        audio, the decision and embedding models, the NPU driver header)."""
+        off_gpu = re.compile(r"^src/include/(AutoModel/modeling_|AutoDecisionModel/|AutoEmbeddingModel/"
+                             r"|audio/|whisper/|cohere_asr/|npu_utils/)")
+        root = changes.REPO_ROOT
+        missing = set()
+        for top in ("src/server", "src/src", "src/runner", "src/pull", "src/common/oga", "src/include/oga"):
+            for f in (root / top).rglob("*"):
+                if not (f.is_file() and f.suffix.lower() in changes.C_SOURCE):
+                    continue
+                for name in changes.QUOTED_INCLUDE.findall(f.read_text(encoding="utf-8", errors="replace")):
+                    rel = f"src/include/{name}"
+                    if ((root / rel).is_file() and not off_gpu.match(rel)
+                            and not changes.HIPEP_SHARED.match(rel) and not changes.GPU_ONLY.match(rel)):
+                        missing.add(rel)
+        self.assertEqual(missing, set())
 
     def test_hipep_no_longer_follows_every_suite(self):
         """Every NPU suite running (shared NPU code) is no reason on its own;
