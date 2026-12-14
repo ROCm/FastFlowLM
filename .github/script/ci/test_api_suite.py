@@ -467,6 +467,90 @@ class ApiCaseSelection(unittest.TestCase):
                 {"suite": "api", "case": name, "model": "qwen3:0.6b", "tier": "full", "why": "full tier"}
                 for name in ("usage.non_stream", "usage.stream")])
 
+    def _run_suite(self, run_all_source: str, **extra) -> tuple[SimpleNamespace, list[str]]:
+        """api.run() for qwen3:0.6b on a pull request's Windows XRT job, with
+        this run_all.py; the job's ctx and the arguments the run got."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            tests = root / "src" / "test"
+            (tests / "openai_api_test").mkdir(parents=True)
+            (tests / "openai_usage").mkdir(parents=True)
+            (tests / "openai_api_test" / "run_all.py").write_text(run_all_source, encoding="utf-8")
+            (tests / "openai_api_test" / "test_auto_model.py").write_text("", encoding="utf-8")
+            (tests / "openai_usage" / "test_usage_contract.py").write_text(
+                'TIER = "full"\n', encoding="utf-8")
+
+            @contextmanager
+            def fake_server(name: str, args: list[str] | None = None, env: dict | None = None):
+                log = out_dir / f"server-{name}.log"
+                log.write_text("", encoding="utf-8")
+                yield _FakeServer(log, env=env, args=args)
+
+            results: list = []
+            ctx = SimpleNamespace(
+                tier="pr", label="windows-xrt", out_dir=out_dir, flm_bin="flm", request_timeout=30.0,
+                repo_root=root, results=results, server=fake_server, record=results.append,
+                deselected=[], case=lambda *a, **kw: _FakeCase(),
+                not_attempted=lambda *a, **kw: self.fail(f"unexpected not_attempted: {a}"),
+                plan=SimpleNamespace(suite=lambda name: ["qwen3:0.6b"],
+                                     model=lambda m: SimpleNamespace(always_thinks=False,
+                                                                     reasoning_budget=None)),
+                **extra)
+            with mock.patch.object(api, "test_auto_model_rules_only"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                api.run(ctx)
+            log = (out_dir / "api-run_all-qwen3_0.6b.log").read_text(encoding="utf-8")
+            return ctx, json.loads(next(l for l in log.splitlines() if l.startswith("ARGV "))[5:])
+
+    # A run_all.py that runs test_connections only, and lists, or fails to
+    # list, as LIST says.
+    FAKE_RUN_ALL = (
+        "import json, sys\n"
+        "test_connections = None\n"
+        "MODULES = [test_connections]\n"
+        "LIST = {list!r}\n"
+        "if '--list' in sys.argv:\n"
+        "    if LIST is None:\n"
+        "        sys.exit('cannot import test_x')\n"
+        "    print(LIST)\n"
+        "    sys.exit(0)\n"
+        "print('ARGV ' + json.dumps(sys.argv[2:]))\n"
+        "print('== test_connections')\n"
+        "print('PASS  test_connections.server_still_serves (0.1s)')\n"
+        "print('1 passed, 0 failed, 0 skipped')\n")
+
+    def test_only_modules_run_all_runs_reach_all_tiers(self) -> None:
+        """A changed module run_all.py does not run (test_backend_metadata)
+        never reaches --all-tiers, which run_all.py would refuse."""
+        listing = "test_connections.server_still_serves tier=core scope=model"
+        ctx, argv = self._run_suite(self.FAKE_RUN_ALL.format(list=listing),
+                                    api_modules=["test_backend_metadata", "test_connections"])
+        self.assertEqual(argv[-2:], ["--all-tiers", "test_connections"])
+        self.assertFalse(any(r.status == api.WARN for r in ctx.results), ctx.results)
+        # With no MODULES list to check against, no module reaches --all-tiers,
+        # and the job says so.
+        source = self.FAKE_RUN_ALL.format(list=listing).replace("MODULES = ", "OTHER = ")
+        ctx, argv = self._run_suite(source, api_modules=["test_connections"])
+        self.assertNotIn("--all-tiers", argv)
+        warns = [r for r in ctx.results if r.status == api.WARN]
+        self.assertEqual([(r.suite, r.case, r.model) for r in warns], [("api", "case_listing", "qwen3:0.6b")])
+        self.assertIn("no MODULES list in run_all.py", warns[0].detail)
+
+    def test_a_failed_listing_is_a_warning(self) -> None:
+        """When run_all.py --list fails, the job cannot report what it leaves
+        out; it records a WARN for the model rather than an empty list."""
+        ctx, argv = self._run_suite(self.FAKE_RUN_ALL.format(list=None))
+        self.assertEqual(argv[-4:], ["--tier", "core,variant", "--sensitive", "os"])
+        warns = [r for r in ctx.results if r.status == api.WARN]
+        self.assertEqual([(r.suite, r.case, r.model) for r in warns], [("api", "case_listing", "qwen3:0.6b")])
+        self.assertIn("exited 1: cannot import test_x", warns[0].detail)
+        self.assertIn("the cases this job leaves out are not reported", warns[0].detail)
+        # The cases still ran.
+        self.assertIn(("test_connections.server_still_serves", PASS),
+                      [(r.case, r.status) for r in ctx.results])
+
     def test_deselected_cases_are_reported(self) -> None:
         """What run_all.py --list picks with and without the job's arguments,
         on the real modules: the difference goes to ctx.deselected."""
@@ -645,6 +729,9 @@ class ApiCaseTags(unittest.TestCase):
         manual = {"test_backend_metadata"}  # needs a GPU server; see its docstring
         self.assertEqual({m.__name__ for m in self.run_all.MODULES},
                          {m.__name__ for m in self.modules} - manual)
+        # What the api suite reads from run_all.py's source to filter --all-tiers.
+        self.assertEqual(api.run_all_modules(API_TESTS / "run_all.py"),
+                         {m.__name__ for m in self.run_all.MODULES})
 
     def test_appendix_a_os_cases_are_tagged(self) -> None:
         # The cases a Windows XRT job must always run, whatever their tier.

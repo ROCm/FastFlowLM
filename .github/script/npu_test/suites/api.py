@@ -10,6 +10,7 @@ so a failure shows by name in the report rather than as "run_all.py exited 1".
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shutil
@@ -19,7 +20,7 @@ import threading
 import time
 from pathlib import Path
 
-from ..harness import FAIL, PASS, SKIP, Result, ServerGone, expect
+from ..harness import FAIL, PASS, SKIP, WARN, Result, ServerGone, expect
 from ..plan import GPU_BACKENDS
 
 NAME = "api"
@@ -165,9 +166,12 @@ def usage_tier(script: Path) -> str | None:
     return m.group(1) if m else None
 
 
-def list_cases(run_all: Path, args: list[str]) -> dict[str, str] | None:
+def list_cases(run_all: Path, args: list[str],
+               errors: list[str] | None = None) -> dict[str, str] | None:
     """The cases run_all.py picks with these selection arguments (none:
-    every case), by name, with their tiers; None if it cannot list them."""
+    every case), by name, with their tiers; None if it cannot list them,
+    after appending why to errors."""
+    why = ""
     try:
         out = subprocess.run([sys.executable, str(run_all), "--list", *args],
                              capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -175,13 +179,31 @@ def list_cases(run_all: Path, args: list[str]) -> dict[str, str] | None:
                              env=dict(os.environ, PYTHONIOENCODING="utf-8",
                                       PYTHONDONTWRITEBYTECODE="1"))
     except (OSError, subprocess.SubprocessError) as e:
-        print(f"  [{NAME}] cannot list the cases run_all.py {' '.join(args)} picks: {e}", flush=True)
+        why = f"cannot run run_all.py --list {' '.join(args)}: {e}"
+    else:
+        if out.returncode == 0:
+            return {m.group(1): m.group(2) for m in map(LIST_LINE.match, out.stdout.splitlines()) if m}
+        why = (f"run_all.py --list {' '.join(args)} exited {out.returncode}: "
+               f"{(out.stderr or out.stdout).strip()[-300:]}")
+    print(f"  [{NAME}] {why}", flush=True)
+    if errors is not None:
+        errors.append(why)
+    return None
+
+
+def run_all_modules(run_all: Path) -> set[str] | None:
+    """The modules run_all.py runs, by name: the names in its MODULES list,
+    read from the source rather than imported (which would import every
+    test module); None if it has no such list."""
+    try:
+        tree = ast.parse(run_all.read_text(encoding="utf-8"), filename=str(run_all))
+    except (OSError, SyntaxError, ValueError):
         return None
-    if out.returncode != 0:
-        print(f"  [{NAME}] run_all.py --list {' '.join(args)} exited {out.returncode}: "
-              f"{(out.stderr or out.stdout).strip()[-300:]}", flush=True)
-        return None
-    return {m.group(1): m.group(2) for m in map(LIST_LINE.match, out.stdout.splitlines()) if m}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.List)
+                and any(isinstance(t, ast.Name) and t.id == "MODULES" for t in node.targets)):
+            return {e.id for e in node.value.elts if isinstance(e, ast.Name)}
+    return None
 
 
 def deselect(ctx, model: str, every_case: dict[str, str] | None,
@@ -313,12 +335,25 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
     if info.reasoning_budget:
         always_thinks += ["--reasoning-budget", str(info.reasoning_budget)]
     selection = case_selection(ctx, model)
-    every_case = list_cases(run_all, [])
-    if every_case is not None:
-        # run_all.py refuses a module it does not run (test_backend_metadata).
-        known = {name.split(".", 1)[0] for name in every_case} | {USAGE_MODULE}
-        selection.modules = [m for m in selection.modules if m in known]
-    deselect(ctx, model, every_case, list_cases(run_all, selection.args()))
+    # run_all.py refuses a module it does not run (test_backend_metadata),
+    # and would then run nothing: only its MODULES reach --all-tiers.
+    known = run_all_modules(run_all)
+    changed = selection.modules
+    selection.modules = [m for m in changed
+                         if m == USAGE_MODULE or (known is not None and m in known)]
+    errors: list[str] = []
+    if known is None and any(m != USAGE_MODULE for m in changed):
+        errors.append(f"no MODULES list in {run_all.name}: the changed modules "
+                      f"run only the cases of this job's tiers")
+    every_case = list_cases(run_all, [], errors)
+    picked = list_cases(run_all, selection.args(), errors)
+    if every_case is None or picked is None:
+        errors.append("the cases this job leaves out are not reported")
+    if errors:
+        # A warning rather than a silence: the report would otherwise look
+        # as if this job left nothing out.
+        ctx.record(Result(NAME, "case_listing", WARN, model, "; ".join(errors)))
+    deselect(ctx, model, every_case, picked)
     with ctx.case(NAME, "openai_api_test", model, server, tier="core",
                   os_reviewed="runs run_all.py as a process; its modules' cases carry "
                               "their own sensitivities") as case:
