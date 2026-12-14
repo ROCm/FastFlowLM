@@ -2651,7 +2651,7 @@
                 "ms_url": "https://modelscope.cn/models/amd/Qwen3-Reranker-8B-NPU2",
                 "modified_at": "2026-12-11T00:00:00Z",
                 "size": 8000000000,
-                "flm_min_version": "1.0.16",
+                "flm_min_version": "1.0.17",
                 "files": [
                     "config.json",
                     "model.q4nx",
