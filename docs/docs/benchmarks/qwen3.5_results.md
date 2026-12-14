@@ -12,6 +12,7 @@ This section reports the performance of Qwen 3.5 on NPU with FastFlowLM (FLM).
 > **Note:** 
 > - Results are based on FastFlowLM v0.9.38.  
 > - Qwen3.5-4B prefill, decoding and image input are faster from v1.0.15: see [Test System 2](#test-system-2-qwen35-4b-from-v1015) below.  
+> - Coming in v1.0.17: Qwen3.5-4B prefill (`qwen3.5:4b` and `qwen3.5-dflash2:4b`) is a further 1.5× to 2.2× faster, and `qwen3.5-dflash2:4b` decodes faster too: see [v1.0.17](#coming-in-v1017-faster-prefill) below.  
 > - `qwen3.5-dflash2:4b` (v1.0.15) decodes Qwen3.5-4B with a DFlash 2 draft, 1.37× faster on average and up to 2.5× on math: see [DFlash 2 draft](#-dflash-2-draft-qwen35-dflash24b-against-qwen354b-tps-greedy-decode) below.  
 > - Under FLM's default NPU power mode (Performance)    
 > - Newer versions may deliver improved performance.
@@ -113,6 +114,29 @@ A 1k-token prompt now answers in 0.65 s instead of 1.82 s.
 > - Decoding and prefill: `flm bench qwen3.5:4b -c 32768`, mean of 3 runs.
 > - Images: one photo cropped to 16:9 and scaled to each resolution (JPEG), the prompt “Describe this image.”, `flm serve -r 0` (no pre-resize), prefix cache off; streamed time to the first token, median of 5 runs after a warm-up.
 > - The answers do not change beyond quantization noise: top-100 KL divergence against v1.0.14 over 35 prompts (text, multi-turn chat, images), mean 0.018; the bf16 running sums alone add mean 0.0016 against the build before them.
+
+#### Coming in v1.0.17: faster prefill
+
+Same machine and method as above. Before is the v1.0.16 Qwen3.5-4B engine. Prefill runs more of its work on the NPU and overlaps it: the short convolution and the gated norm are fused into the gated delta rule window, attention runs in bfp16 chunks, the MLP matrix multiplications overlap the weight dequantization with the multiply, and the next layer's work starts while the current one finishes. Decoding speed is unchanged.
+
+**Prefill Speed (TPS, with different prompt lengths)**
+
+| **Qwen3.5-4B** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|----------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| v1.0.16 | 1542.85 | 1594.60 | 1548.03 | 1454.05 | 1315.18 | 1065.99 |
+| v1.0.17 | 2267.51 | 2381.80 | 2443.81 | 2405.35 | 2597.41 | 2339.41 |
+| Speed-up | 1.47× | 1.49× | 1.58× | 1.65× | 1.97× | 2.19× |
+
+**Time to First Token (Seconds)**
+
+| **Qwen3.5-4B** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|----------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| v1.0.16 | 0.65 | 1.24 | 2.52 | 5.35 | 11.80 | 29.09 |
+| v1.0.17 | 0.45 | 0.83 | 1.61 | 3.24 | 5.99 | 13.28 |
+
+> - `flm bench qwen3.5:4b -c 32768`, mean of 3 runs, both builds in the same session.
+> - `qwen3.5-dflash2:4b` uses the same prefill, and its verify step (the NPU pass that checks the draft's tokens) is faster as well: greedy GSM8K decoding goes from 43.4 to 48.4 tokens/s on this machine.
+> - The answers do not change beyond near-ties: KL divergence against v1.0.16 over 39 prompts (text, code, tool calls, long documents, images, multi-turn chat), mean 0.0013, top-1 token match 99.3%.
 
 ---
 
