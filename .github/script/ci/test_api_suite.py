@@ -82,6 +82,7 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
             request_timeout=30.0,
             repo_root=self.root,
             results=[],
+            deselected=[],
         )
 
     def tearDown(self) -> None:
@@ -275,6 +276,10 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
                     api.test_auto_model_rules_only(self.ctx, "qwen3:0.6b", auto_model)
 
 
+# What a job that runs every case asks run_all.py for: every case but the manual ones.
+EVERY_CI_TIER = ["--tier", "core,variant,full"]
+
+
 def _ctx(tier: str = "pr", label: str = "linux-xrt-portable", **extra) -> SimpleNamespace:
     return SimpleNamespace(tier=tier, label=label, **extra)
 
@@ -332,26 +337,26 @@ class ApiCaseSelection(unittest.TestCase):
                                       sensitive={"os", "runtime"},
                                       api_modules=["test_connections", "openai_usage"]))
         self.assertEqual(sel.args(), ["--tier", "core", "--sensitive", "os,runtime",
-                                      "--modules", "test_connections"])
-        self.assertTrue(sel.runs_usage("core"))
+                                      "--all-tiers", "test_connections"])
+        self.assertTrue(sel.runs_usage("full"))
         self.assertIsNone(api.case_selection(_ctx(label="windows-xrt", sensitive=set())).sensitive)
-        self.assertFalse(api.case_selection(_ctx(api_modules=["test_errors"])).runs_usage("core"))
+        self.assertFalse(api.case_selection(_ctx(api_modules=["test_errors"])).runs_usage("full"))
 
     def test_harness_switch_off_and_an_added_model_run_every_case(self) -> None:
-        self.assertEqual(api.case_selection(_ctx(case_tiers=False)).args(), [])
+        self.assertEqual(api.case_selection(_ctx(case_tiers=False)).args(), EVERY_CI_TIER)
         self.assertEqual(api.case_selection(_ctx(case_tiers=True)).args(), ["--tier", "core,variant"])
         ctx = _ctx(added=lambda m: m == "new:1b")
-        self.assertEqual(api.case_selection(ctx, "new:1b").args(), [])
+        self.assertEqual(api.case_selection(ctx, "new:1b").args(), EVERY_CI_TIER)
         self.assertEqual(api.case_selection(ctx, "old:1b").args(), ["--tier", "core,variant"])
 
     def test_full_and_install_tiers_and_the_switch_run_every_case(self) -> None:
         for ctx in (_ctx(tier="full"), _ctx(tier="install"), _ctx(tier="full", label="windows-xrt")):
             with self.subTest(tier=ctx.tier, label=ctx.label):
                 sel = api.case_selection(ctx)
-                self.assertEqual(sel.args(), [])
+                self.assertEqual(sel.args(), EVERY_CI_TIER)
                 self.assertTrue(sel.runs_usage("full"))
         with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": "off"}):
-            self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).args(), [])
+            self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).args(), EVERY_CI_TIER)
 
     def test_a_release_runs_every_case(self) -> None:
         # release.yml calls build-and-test.yml on the pr tier with release:
@@ -370,7 +375,7 @@ class ApiCaseSelection(unittest.TestCase):
             for label in ("linux-xrt-portable", "windows-xrt", "linux-hrx-portable"):
                 with self.subTest(label=label):
                     sel = api.case_selection(_ctx(tier="pr", label=label))
-                    self.assertEqual(sel.args(), [])
+                    self.assertEqual(sel.args(), EVERY_CI_TIER)
                     self.assertTrue(sel.runs_usage("full"))
         # Unset (vars.FLM_CASE_TIERS empty on any other run): tiers on.
         with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": ""}):
@@ -415,6 +420,7 @@ class ApiCaseSelection(unittest.TestCase):
             ctx = SimpleNamespace(
                 tier="pr", label="windows-xrt", out_dir=out_dir, flm_bin="flm", request_timeout=30.0,
                 repo_root=root, results=results, server=fake_server, record=results.append,
+                deselected=[],
                 case=lambda *a, **kw: _FakeCase(),
                 not_attempted=lambda *a, **kw: self.fail(f"unexpected not_attempted: {a}"),
                 plan=SimpleNamespace(suite=lambda name: ["qwen3:0.6b"],
@@ -428,8 +434,72 @@ class ApiCaseSelection(unittest.TestCase):
             self.assertEqual(argv[-4:], ["--tier", "core,variant", "--sensitive", "os"])
             self.assertEqual([r.case for r in results], ["test_connections.server_still_serves"])
             self.assertEqual(results[0].status, PASS)
-            # A full-tier usage script is left to the nightly, not run and not failed.
+            # A full-tier usage script is left to the nightly, not run and not failed,
+            # and reported as left out.
             self.assertFalse((out_dir / "api-test_usage_contract-qwen3_0.6b.log").exists())
+            self.assertEqual(ctx.deselected, [
+                {"suite": "api", "case": name, "model": "qwen3:0.6b", "tier": "full", "why": "full tier"}
+                for name in ("usage.non_stream", "usage.stream")])
+
+    def test_deselected_cases_are_reported(self) -> None:
+        """What run_all.py --list picks with and without the job's arguments,
+        on the real modules: the difference goes to ctx.deselected."""
+        run_all = API_TESTS / "run_all.py"
+        every = api.list_cases(run_all, [])
+        self.assertGreater(len(every), 200)
+        manual = {n for n, t in every.items() if t == "manual"}
+        self.assertEqual(len(manual), 16)
+        for ctx, left_out in (
+            # The nightly leaves out the manual cases only.
+            (_ctx(tier="full", deselected=[]), manual),
+            # A pull request on Windows XRT: the full cases but the os ones, and the manual ones.
+            (_ctx(label="windows-xrt", deselected=[]),
+             {n for n, t in every.items() if t in ("full", "manual")} - {
+                 "test_device_load.activity_belongs_to_the_serving_process"}),
+            # A changed module runs all of its cases but the manual ones.
+            (_ctx(api_modules=["test_device_load", "test_connections"], deselected=[]),
+             {n for n, t in every.items() if t in ("full", "manual")
+              and not (n.startswith(("test_device_load.", "test_connections.")) and t == "full")}),
+        ):
+            with self.subTest(tier=ctx.tier, label=ctx.label):
+                picked = api.list_cases(run_all, api.case_selection(ctx).args())
+                api.deselect(ctx, "m:1b", every, picked)
+                self.assertEqual({d["case"] for d in ctx.deselected}, left_out)
+                for d in ctx.deselected:
+                    self.assertEqual((d["suite"], d["model"], d["tier"]), ("api", "m:1b", every[d["case"]]))
+                    self.assertEqual(d["why"], api.MANUAL_WHY if d["tier"] == "manual" else f"{d['tier']} tier")
+        # A listing that failed reports nothing rather than everything.
+        ctx = _ctx(deselected=[])
+        api.deselect(ctx, "m:1b", every, None)
+        self.assertEqual(ctx.deselected, [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(api.list_cases(run_all, ["--tier", "nightly"]))
+
+    def test_the_summary_counts_manual_cases_apart(self) -> None:
+        from npu_test import harness
+        report = {"label": "l", "tier": "full", "flm_version": "v", "suites": ["api"], "seconds": 60,
+                  "counts": {"pass": 1, "fail": 0, "warn": 0, "skip": 0}, "results": [],
+                  "deselected": [{"tier": "manual"}, {"tier": "manual"}, {"tier": "full"}]}
+        self.assertIn("1 cases left to another tier and 2 manual cases no CI job runs (results.json",
+                      harness.render_markdown(report))
+        report["deselected"] = report["deselected"][:2]
+        self.assertIn(" 2 manual cases no CI job runs (results.json", harness.render_markdown(report))
+
+    def test_the_nightly_measures_device_load_on_windows_xrt_and_hipep(self) -> None:
+        """The #1160 guard (test_device_load.activity_belongs_to_the_serving_process)
+        gets FLM_TEST_DEVICE_LOAD, naming the model's device, on those nightly jobs only."""
+        plan = SimpleNamespace(model=lambda m: SimpleNamespace(
+            backend="oga-hipep" if "hipep" in m else "flm"))
+        for tier, label, model, env in (
+            ("full", "windows-xrt", "qwen3:0.6b", {"FLM_TEST_DEVICE_LOAD": "npu"}),
+            ("full", "windows-hipep-halo", "qwen3.8-oga-hipep:27b", {"FLM_TEST_DEVICE_LOAD": "gpu"}),
+            ("pr", "windows-xrt", "qwen3:0.6b", {}),
+            ("pr", "windows-hipep-halo", "qwen3.8-oga-hipep:27b", {}),
+            ("full", "windows-hrx", "qwen3:0.6b", {}),
+            ("full", "linux-xrt-portable", "qwen3:0.6b", {}),
+        ):
+            with self.subTest(tier=tier, label=label):
+                self.assertEqual(api.device_load_env(_ctx(tier=tier, label=label, plan=plan), model), env)
 
 
 # ---------------------------------------------------------------- case tags

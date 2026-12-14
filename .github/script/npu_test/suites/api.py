@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from ..harness import FAIL, PASS, SKIP, Result, ServerGone, expect
+from ..plan import GPU_BACKENDS
 
 NAME = "api"
 DESCRIPTION = "OpenAI API and usage contract tests from src/test, per model"
@@ -67,66 +68,68 @@ USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 # FLM_CASE_TIERS=off runs every case on every tier, as before the tiers;
 # build-and-test.yml sets it for a release, which runs on the pr tier but has
 # no nightly to catch what the full cases would, and from vars.FLM_CASE_TIERS.
+# "Every case" is every case of a CI tier: a manual case needs what no job
+# provides, so no job runs it, and each reports it as left out instead.
+# A module the pull request changes (ctx.api_modules) runs every case of a
+# CI tier too, so a new or changed case runs on the pull request that adds it.
 PR_CASE_TIERS = ["core", "variant"]
+CI_CASE_TIERS = ["core", "variant", "full"]  # flm_api.CI_TIERS
 PRIMARY_LABEL = "linux-xrt"  # label prefix of the primary package
 SENSITIVE_BY_LABEL = {"windows-xrt": ["os"], "linux-hrx": ["runtime"]}
 USAGE_MODULE = "openai_usage"
 USAGE_TIER_LINE = re.compile(r'^TIER = "(\w+)"', re.MULTILINE)
+# run_all.py --list: "test_x.case tier=core scope=model [sensitive=os]".
+LIST_LINE = re.compile(r"^(\S+) tier=(\w+) ")
+LIST_TIMEOUT = 120
+MANUAL_WHY = "manual: needs what no CI job provides (see its docstring)"
 
 
 class CaseSelection:
-    """The cases of this suite one job runs; tiers, sensitive or modules None
-    means no restriction."""
+    """The cases of this suite one job runs: tiers None means every CI tier
+    (sensitive then adds nothing); modules are those of which every case of
+    a CI tier runs whatever the tiers."""
 
     def __init__(self, tiers: list[str] | None, sensitive: list[str] | None,
-                 modules: list[str] | None):
+                 modules: list[str] | None = None):
         self.tiers = tiers
         self.sensitive = sensitive
-        self.modules = modules
+        self.modules = list(modules or [])
 
     def args(self) -> list[str]:
-        """run_all.py's arguments for this selection. Sensitive cases are
-        picked on top of tiers, so without tiers (every case) they add nothing."""
-        args = []
-        if self.tiers is not None:
-            args += ["--tier", ",".join(self.tiers)]
-            if self.sensitive:
-                args += ["--sensitive", ",".join(self.sensitive)]
-        run_all_modules = self.run_all_modules()
+        """run_all.py's arguments for this selection."""
+        if self.tiers is None:
+            return ["--tier", ",".join(CI_CASE_TIERS)]
+        args = ["--tier", ",".join(self.tiers)]
+        if self.sensitive:
+            args += ["--sensitive", ",".join(self.sensitive)]
+        run_all_modules = [m for m in self.modules if m != USAGE_MODULE]
         if run_all_modules:
-            args += ["--modules", ",".join(run_all_modules)]
+            args += ["--all-tiers", ",".join(run_all_modules)]
         return args
-
-    def run_all_modules(self) -> list[str] | None:
-        if self.modules is None:
-            return None
-        return [m for m in self.modules if m != USAGE_MODULE]
-
-    def runs_run_all(self) -> bool:
-        return self.modules is None or bool(self.run_all_modules())
 
     def runs_usage(self, tier: str | None) -> bool:
         """Whether the usage script, whose tests are of this tier, runs."""
-        if self.modules is not None and USAGE_MODULE not in self.modules:
-            return False
-        return self.tiers is None or (tier or "full") in self.tiers
+        tier = tier or "full"
+        if self.tiers is None or USAGE_MODULE in self.modules:
+            return tier in CI_CASE_TIERS
+        return tier in self.tiers
 
 
 def case_selection(ctx, model: str = "") -> CaseSelection:
     """Which cases ctx's job runs for model.
 
-    Every case runs off the pr tier, with the case tiers off (FLM_CASE_TIERS,
-    or the harness's ctx.case_tiers False), and for a model the change adds
-    (ctx.added). On the pr tier, core and variant run until the merge queue
-    is live (ctx.mq_live), then core only except on the primary package
-    (ctx.primary); the sensitivities the job names (ctx.sensitive) run
-    whatever their tier. Without those harness fields they follow from the
-    label and CI_MQ_LIVE. ctx.api_modules narrows the modules either way.
+    Every case of a CI tier runs off the pr tier, with the case tiers off
+    (FLM_CASE_TIERS, or the harness's ctx.case_tiers False), and for a model
+    the change adds (ctx.added). On the pr tier, core and variant run until
+    the merge queue is live (ctx.mq_live), then core only except on the
+    primary package (ctx.primary); the sensitivities the job names
+    (ctx.sensitive) run whatever their tier, and so does every case of a CI
+    tier in the modules the change touches (ctx.api_modules). Without those
+    harness fields they follow from the label and CI_MQ_LIVE.
     """
     tier = getattr(ctx, "tier", None)
     label = getattr(ctx, "label", "") or ""
-    modules = getattr(ctx, "api_modules", None)
-    modules = list(modules) if modules else None
+    modules = list(getattr(ctx, "api_modules", None) or [])
     added = getattr(ctx, "added", None)
     if (os.environ.get("FLM_CASE_TIERS", "on") == "off" or getattr(ctx, "case_tiers", True) is False
             or tier != "pr" or (model and callable(added) and added(model))):
@@ -150,6 +153,57 @@ def usage_tier(script: Path) -> str | None:
     """The tier test_usage_contract.py declares (TIER = "..."), if any."""
     m = USAGE_TIER_LINE.search(script.read_text(encoding="utf-8"))
     return m.group(1) if m else None
+
+
+def list_cases(run_all: Path, args: list[str]) -> dict[str, str] | None:
+    """The cases run_all.py picks with these selection arguments (none:
+    every case), by name, with their tiers; None if it cannot list them."""
+    try:
+        out = subprocess.run([sys.executable, str(run_all), "--list", *args],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             cwd=str(run_all.parent), timeout=LIST_TIMEOUT,
+                             env=dict(os.environ, PYTHONIOENCODING="utf-8",
+                                      PYTHONDONTWRITEBYTECODE="1"))
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"  [{NAME}] cannot list the cases run_all.py {' '.join(args)} picks: {e}", flush=True)
+        return None
+    if out.returncode != 0:
+        print(f"  [{NAME}] run_all.py --list {' '.join(args)} exited {out.returncode}: "
+              f"{(out.stderr or out.stdout).strip()[-300:]}", flush=True)
+        return None
+    return {m.group(1): m.group(2) for m in map(LIST_LINE.match, out.stdout.splitlines()) if m}
+
+
+def deselect(ctx, model: str, every_case: dict[str, str] | None,
+             picked: dict[str, str] | None) -> None:
+    """Reports the cases of run_all.py this job leaves out for model in
+    ctx.deselected, as the harness does its own (Case.gate): the summary
+    counts them and results.json lists them. A manual case is among them on
+    every job, the nightly too."""
+    if every_case is None or picked is None:
+        return
+    for name, tier in every_case.items():
+        if name not in picked:
+            ctx.deselected.append({"suite": NAME, "case": name, "model": model, "tier": tier,
+                                   "why": MANUAL_WHY if tier == "manual" else f"{tier} tier"})
+
+
+# test_device_load.activity_belongs_to_the_serving_process (the #1160 guard)
+# needs FLM_TEST_DEVICE_LOAD naming the device the model runs on, on a
+# Windows host whose counters report per-process use: the nightly's Windows
+# XRT and Windows HIPEP jobs. It is a full case, so only the nightly gets the
+# variable; a pull request's Windows XRT job runs the case (sensitive os) to
+# a skip, as before.
+DEVICE_LOAD_LABELS = ("windows-xrt", "windows-hipep")
+
+
+def device_load_env(ctx, model: str) -> dict[str, str]:
+    """FLM_TEST_DEVICE_LOAD for model on a nightly job that can measure it, else nothing."""
+    label = getattr(ctx, "label", "") or ""
+    if getattr(ctx, "tier", None) != "full" or not label.startswith(DEVICE_LOAD_LABELS):
+        return {}
+    backend = getattr(ctx.plan.model(model), "backend", "") or ""
+    return {"FLM_TEST_DEVICE_LOAD": "gpu" if backend in GPU_BACKENDS else "npu"}
 
 
 # Content logging mode pinned on this suite's server and declared to run_all.py
@@ -247,21 +301,32 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
     if info.reasoning_budget:
         always_thinks += ["--reasoning-budget", str(info.reasoning_budget)]
     selection = case_selection(ctx, model)
-    if selection.runs_run_all():
-        with ctx.case(NAME, "openai_api_test", model, server, tier="core",
-                      os_reviewed="runs run_all.py as a process; its modules' cases carry "
-                                  "their own sensitivities") as case:
-            parser = RunAllParser(ctx, model, server)
-            timeout = LONG_REASONING_RUN_ALL_TIMEOUT if info.reasoning_budget else RUN_ALL_TIMEOUT
-            out = run_script(ctx, run_all, common + always_thinks + selection.args(), model, timeout,
-                             on_line=parser.feed, server_log=server.log_path)
-            case.data.update(out.data())
-            parser.flush()
-            # Before the output checks: after a crash, they would only blame run_all.py.
-            expect(server.alive(), f"flm serve exited during run_all.py, in "
-                                   f"{parser.module} after {parser.last_case or 'no case'}")
-            parser.check(out)
-    if not selection.runs_usage(usage_tier(usage)):
+    every_case = list_cases(run_all, [])
+    if every_case is not None:
+        # run_all.py refuses a module it does not run (test_backend_metadata).
+        known = {name.split(".", 1)[0] for name in every_case} | {USAGE_MODULE}
+        selection.modules = [m for m in selection.modules if m in known]
+    deselect(ctx, model, every_case, list_cases(run_all, selection.args()))
+    with ctx.case(NAME, "openai_api_test", model, server, tier="core",
+                  os_reviewed="runs run_all.py as a process; its modules' cases carry "
+                              "their own sensitivities") as case:
+        parser = RunAllParser(ctx, model, server)
+        timeout = LONG_REASONING_RUN_ALL_TIMEOUT if info.reasoning_budget else RUN_ALL_TIMEOUT
+        out = run_script(ctx, run_all, common + always_thinks + selection.args(), model, timeout,
+                         on_line=parser.feed, server_log=server.log_path,
+                         extra_env=device_load_env(ctx, model))
+        case.data.update(out.data())
+        parser.flush()
+        # Before the output checks: after a crash, they would only blame run_all.py.
+        expect(server.alive(), f"flm serve exited during run_all.py, in "
+                               f"{parser.module} after {parser.last_case or 'no case'}")
+        parser.check(out)
+    tier = usage_tier(usage)
+    if not selection.runs_usage(tier):
+        ctx.deselected.extend(
+            {"suite": NAME, "case": name, "model": model, "tier": tier or "full",
+             "why": MANUAL_WHY if tier == "manual" else f"{tier or 'full'} tier"}
+            for name in USAGE_TESTS.values())
         return
     with ctx.case(NAME, "openai_usage", model, server, tier="core",
                   os_reviewed="runs test_usage_contract.py as a process; usage is host "

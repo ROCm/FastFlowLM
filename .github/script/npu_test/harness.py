@@ -493,8 +493,14 @@ def render_markdown(report: dict) -> str:
         "",
     ]
     if report.get("deselected"):
-        lines[-2] += (f" {len(report['deselected'])} cases left to another tier "
-                      f"(results.json lists them).")
+        # The api suite's manual cases (src/test/openai_api_test) run in no CI
+        # job: counted on their own, so they do not read as the nightly's.
+        manual = sum(1 for d in report["deselected"] if d.get("tier") == "manual")
+        tiered = len(report["deselected"]) - manual
+        left = [f"{tiered} cases left to another tier"] if tiered else []
+        if manual:
+            left.append(f"{manual} manual cases no CI job runs")
+        lines[-2] += f" {' and '.join(left)} (results.json lists them)."
     notable = [r for r in report["results"] if r["status"] in (FAIL, WARN)]
     if notable:
         lines += ["| | Suite | Case | Model | Detail |", "|---|---|---|---|---|"]
