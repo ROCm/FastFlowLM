@@ -42,7 +42,8 @@ this occurrence. The issue names:
     earlier weekly runs, and the nightly never with it)
   - the last green run of main, the place to bisect from
 A push whose pull request is known, and that brought at least one new
-failure, also gets a comment on that pull request. Nobody is @-mentioned:
+failure or hit a cascade (one error on several models, CASCADE_MODELS),
+also gets a comment on that pull request. Nobody is @-mentioned:
 log text and commit subjects go into code spans.
 
 Cases the known-failures file (.github/script/npu_test/known_failures.json)
@@ -125,6 +126,14 @@ class Failure:
     case: str
     model: str = ""
     detail: str = ""
+    # The error key of the whole detail (error_key), read before the detail
+    # is cut to fit a table cell: a long model id or URL can push the
+    # server's message past the cut. Empty: computed from the detail.
+    cause: str = ""
+
+    @property
+    def error(self) -> str:
+        return self.cause or error_key(self.detail)
 
     @property
     def group(self) -> str:
@@ -153,13 +162,20 @@ def clean(line: str) -> str:
     return ANSI.sub("", TIMESTAMP.sub("", line.rstrip("\r\n")))
 
 
-def normalize(text: str) -> str:
+def normalize(text: str, keep: Optional[re.Pattern] = None) -> str:
     """A line without what differs between occurrences: numbers, hex ids,
-    ports, temp paths. Two occurrences of a failure group together."""
-    text = re.sub(r"(/tmp|[A-Za-z]:\\[^\s:]*Temp)[^\s:]*", "<tmp>", text)
-    text = re.sub(r"0x[0-9a-fA-F]+|\b[0-9a-f]{7,40}\b", "#", text)
-    text = re.sub(r"\d+(\.\d+)?", "#", text)
-    return re.sub(r"\s+", " ", text).strip()[:160]
+    ports, temp paths. Two occurrences of a failure group together. What
+    keep matches stays as it is."""
+    def plain(part: str) -> str:
+        part = re.sub(r"(/tmp|[A-Za-z]:\\[^\s:]*Temp)[^\s:]*", "<tmp>", part)
+        part = re.sub(r"0x[0-9a-fA-F]+|\b[0-9a-f]{7,40}\b", "#", part)
+        return re.sub(r"\d+(\.\d+)?", "#", part)
+    out, pos = [], 0
+    for m in (keep.finditer(text) if keep else ()):
+        out += [plain(text[pos:m.start()]), m.group(0)]
+        pos = m.end()
+    out.append(plain(text[pos:]))
+    return re.sub(r"\s+", " ", "".join(out)).strip()[:160]
 
 
 def parse_log(job: str, text: str, step: str = "") -> list:
@@ -171,8 +187,9 @@ def parse_log(job: str, text: str, step: str = "") -> list:
         line = clean(raw)
         m = FAIL_LINE.match(line)
         if m:
+            detail = (m["detail"] or "").strip()
             cases.append(Failure(job, m["suite"], m["case"].strip(), m["model"] or "",
-                                 (m["detail"] or "").strip()[:300]))
+                                 detail[:300], error_key(detail)))
             continue
         m = UNITTEST_LINE.match(line)
         if m:
@@ -209,13 +226,25 @@ def job_key(name: str) -> str:
 
 MODEL_ID = re.compile(r"(?<![\w:])[A-Za-z][\w.-]*:[\w.-]*\w(?![\w:])")
 URL = re.compile(r"https?://\S+")
-JSON_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)+)"')
+# The closing quote is optional: HttpError cuts the body it prints, and a
+# long message can run past the cut.
+JSON_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)+)"?')
+# What tells one error from another where normalize sees only a number: an
+# HTTP status, an exit or status code, an NTSTATUS (flm serve exiting with
+# 0xC0000005, an access violation, is not 0xC0000409, a stack overrun).
+KEEP_CODES = re.compile(r"\b(?:HTTP|status|code)[ :=]+(?:0x[0-9A-Fa-f]+|-?\d+)\b|\b0x[Cc]0[0-9A-Fa-f]{6}\b",
+                        re.I)
 # A job's failures that share one error across this many models are one
 # cascade: the first model broke the device or the server, and every model
 # after it failed the same way (an HRX buffer the runtime could no longer
 # allocate made 40 cases of 11 models fail in run 49265586574, which had
 # been 11 issues).
 CASCADE_MODELS = 3
+# Errors too generic to name a cause: a model's inference failing says
+# nothing of why, and a cascade keyed by one would take in any later,
+# unrelated failure that ends the same way. Each case keeps its own issue.
+GENERIC_CAUSES = re.compile(r"\bInference failed; (?:the current conversation was cleared"
+                            r"|unload/reload is required)")
 
 
 def error_key(detail: str) -> str:
@@ -227,16 +256,42 @@ def error_key(detail: str) -> str:
     if m:
         text = m.group(1)
     text = MODEL_ID.sub("<model>", URL.sub("<url>", text))
+    return normalize(text, KEEP_CODES)
+
+
+LEGACY_JSON_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)+)"')
+
+
+def legacy_error_key(detail: str) -> str:
+    """error_key as #1402 had it (no suite, codes made "#", the message cut
+    at 120 characters), of the detail as stored. A cascade issue opened
+    with it (#1405) is still found by it; drop this once no open
+    "cascade:" issue was opened before #1409."""
+    text = (detail or "").split("\n", 1)[0]
+    m = LEGACY_JSON_MESSAGE.search(text)
+    if m:
+        text = m.group(1)
+    text = MODEL_ID.sub("<model>", URL.sub("<url>", text))
     return normalize(text)[:120]
 
 
+def cascade_key(f: Failure) -> str:
+    """The suite and error a case failure could share with other models
+    ("chat: Failed to load <model> model: ..."), or "" for a job-level
+    failure, a case without a model, or a generic error."""
+    if f.suite in ("job", "infra") or not f.model:
+        return ""
+    err = f.error
+    if not err or GENERIC_CAUSES.search(err):
+        return ""
+    return f"{f.suite}: {err}"
+
+
 def cascade_keys(failures: list) -> set:
-    """The error keys a job's failures share across CASCADE_MODELS models or more."""
+    """The cascade keys a job's failures share across CASCADE_MODELS models or more."""
     models: dict[str, set] = {}
     for f in failures:
-        if f.suite in ("job", "infra") or not f.model:
-            continue
-        key = error_key(f.detail)
+        key = cascade_key(f)
         if key:
             models.setdefault(key, set()).add(f.model)
     return {k for k, m in models.items() if len(m) >= CASCADE_MODELS}
@@ -558,10 +613,10 @@ def failure_table(failures: list) -> str:
     return "\n".join(rows)
 
 
-def issue_body(sig: str, failures: list, ctx: Context) -> str:
+def issue_body(sig: str, failures: list, ctx: Context, extra: str = "") -> str:
     body = (f"{MARKER.format(sig_id(sig))}\n"
             f"Build and Test failed on main with {code(sig, 250)}.\n\n"
-            f"{describe(ctx)}\n\n{failure_table(failures)}\n\n"
+            f"{describe(ctx)}{extra}\n\n{failure_table(failures)}\n\n"
             f"Opened by `.github/workflows/ci-alert.yml`. Later occurrences are added as comments. "
             f"Close this issue once the fix is on main. If the failure is known and someone owns it, "
             f"an entry in `.github/script/npu_test/known_failures.json` turns it into a warning "
@@ -569,8 +624,32 @@ def issue_body(sig: str, failures: list, ctx: Context) -> str:
     return body[:MAX_BODY]
 
 
-def comment_body(failures: list, ctx: Context) -> str:
-    return f"Again:\n\n{describe(ctx)}\n\n{failure_table(failures)}"[:MAX_BODY]
+def comment_body(failures: list, ctx: Context, extra: str = "") -> str:
+    return f"Again:\n\n{describe(ctx)}{extra}\n\n{failure_table(failures)}"[:MAX_BODY]
+
+
+# Where a body names an issue this run may open: its number is known only
+# once apply() has opened it, and fill_refs() puts it in then.
+ISSUE_REF = "<!-- ci-alert-ref:{} -->"
+ISSUE_REF_RE = re.compile(r"<!-- ci-alert-ref:([0-9a-f]{16}) -->")
+
+
+def fill_refs(body: str, numbers: dict) -> str:
+    """body with each ISSUE_REF made the number of the issue opened for it."""
+    ids = {sig_id(sig): n for sig, n in numbers.items() if n}
+    return ISSUE_REF_RE.sub(lambda m: f"#{ids[m.group(1)]}" if m.group(1) in ids else "a new issue",
+                            body)
+
+
+def preceded_line(job: str, before: Optional[str], open_by_id: dict) -> str:
+    """What failed in the job just before a cascade began: often its cause
+    (a model that broke the device), with an issue of its own."""
+    if before is None:
+        return f"\n- preceded by: nothing; it is the first failure of {code(job)}"
+    existing = open_by_id.get(sig_id(before))
+    ref = f"#{existing['number']}" if existing else ISSUE_REF.format(sig_id(before))
+    return (f"\n- preceded by {code(before, 250)} ({ref}), the last other failure of {code(job)} "
+            f"before this cascade: the cascade may have started there")
 
 
 @dataclass
@@ -583,6 +662,7 @@ class Plan:
     add_labels: list = field(default_factory=list)  # (number, labels)
     pull_note: Optional[tuple] = None              # (number, [(signature, issue or None)], intro, outro)
     notes: list = field(default_factory=list)
+    aliases: dict = field(default_factory=dict)    # signature: older signatures of its issue
 
 
 def check_run(run: dict, repo: str) -> str:
@@ -643,12 +723,27 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
             ctx.previous = previous[0]
             ctx.since = merged_since(api, ctx.previous.get("head_sha", ""), sha)
 
+    # A cascade is one in a job that reaches CASCADE_MODELS models; a job
+    # with fewer models failing the same way joins it (the same cascade on
+    # Linux and Windows is one issue even when one of them ran few models).
+    cascades = set().union(*(cascade_keys(j.failures) for j in real))
     groups: dict[str, list] = {}
+    preceded: dict[str, tuple] = {}  # cascade signature: (job, last other failure's signature)
     for j in real:
-        cascades = cascade_keys(j.failures)
+        before = None
         for f in j.failures:
-            key = error_key(f.detail) if f.suite not in ("job", "infra") else ""
-            sig = f"cascade: {key}" if key in cascades else signature(f)
+            key = cascade_key(f)
+            if key not in cascades:
+                sig = before = signature(f)
+            else:
+                sig = f"cascade: {key}"
+                if sig not in groups:
+                    preceded[sig] = (j.name, before)
+                legacy = legacy_error_key(f.detail)
+                if legacy:
+                    plan.aliases.setdefault(sig, [])
+                    if f"cascade: {legacy}" not in plan.aliases[sig]:
+                        plan.aliases[sig].append(f"cascade: {legacy}")
             groups.setdefault(sig, []).append(f)
 
     open_by_id = {}
@@ -660,9 +755,10 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
     plan.labels = [(LABEL, LABEL_COLOR, "A Build and Test failure on main (ci-alert)")] + list(CATEGORY_LABELS.values())
     touched, overflow = [], []
     for sig, failures in groups.items():
-        existing = open_by_id.get(sig_id(sig))
+        existing = find_open(open_by_id, sig, plan.aliases)
+        extra = preceded_line(*preceded[sig], open_by_id) if sig in preceded else ""
         if existing:
-            plan.comments.append((int(existing["number"]), comment_body(failures, ctx)))
+            plan.comments.append((int(existing["number"]), comment_body(failures, ctx, extra)))
             plan.add_labels.append((int(existing["number"]), [CATEGORY_LABELS["recurring"][0]]))
             touched.append((sig, int(existing["number"])))
             continue
@@ -670,7 +766,7 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
             overflow.append((sig, failures))
             continue
         cat = "infra" if sig.startswith("infra: ") else ("stale-base" if ctx.stale else "new")
-        plan.issues.append((sig, f"CI failure on main: {sig}"[:250], issue_body(sig, failures, ctx),
+        plan.issues.append((sig, f"CI failure on main: {sig}"[:250], issue_body(sig, failures, ctx, extra),
                             [LABEL, CATEGORY_LABELS[cat][0]]))
         touched.append((sig, None))
     if overflow:
@@ -681,7 +777,11 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
                             f"the rest, in one issue:\n\n{describe(ctx)}\n\n{table}"[:MAX_BODY],
                             [LABEL, CATEGORY_LABELS["new"][0]]))
         touched.append((sig, None))
-    if ctx.pull and any(existing is None for _, existing in touched):
+    # A cascade already open still gets the note: it takes in any case of
+    # its suite that fails with its error, and a later, unrelated cause
+    # that ends in the same error would otherwise never reach its pull
+    # request.
+    if ctx.pull and any(existing is None or sig.startswith("cascade: ") for sig, existing in touched):
         stale = (f"\n\nIts last Build and Test run did not include main's latest commits "
                  f"({ctx.stale_why}), so the failure may come from the combination." if ctx.stale else "")
         plan.pull_note = (int(ctx.pull["number"]), touched,
@@ -697,8 +797,20 @@ def pull_note_text(note: tuple, numbers: dict) -> str:
     for sig, existing in touched:
         number = existing or numbers.get(sig)
         where = f"#{number}" if number else "a new issue"
-        lines.append(f"- {code(sig, 250)}: {where}{' (seen before)' if existing else ''}")
+        seen = ""
+        if existing:
+            seen = (" (open already; a cascade takes in any case with this error, so this may be a new cause)"
+                    if sig.startswith("cascade: ") else " (seen before)")
+        lines.append(f"- {code(sig, 250)}: {where}{seen}")
     return f"{intro}\n\n" + "\n".join(lines) + outro
+
+
+def find_open(open_by_id: dict, sig: str, aliases: dict) -> Optional[dict]:
+    """The open issue of a signature, or of an older signature it had."""
+    for s in [sig] + list(aliases.get(sig, ())):
+        if sig_id(s) in open_by_id:
+            return open_by_id[sig_id(s)]
+    return None
 
 
 def apply(api, plan: Plan, run_id: int, dispatch_ref: str = "") -> None:
@@ -715,7 +827,8 @@ def apply(api, plan: Plan, run_id: int, dispatch_ref: str = "") -> None:
         now_open = {m.group(1): i for i in api.open_issues(LABEL)
                     for m in [MARKER_RE.search(i.get("body") or "")] if m}
     for sig, title, body, labels in plan.issues:
-        again = now_open.get(sig_id(sig))
+        body = fill_refs(body, numbers)
+        again = find_open(now_open, sig, plan.aliases)
         if again:
             api.comment(int(again["number"]), "Again (reported by another alert at the same time):\n\n" + body)
             numbers[sig] = again["number"]
@@ -726,7 +839,7 @@ def apply(api, plan: Plan, run_id: int, dispatch_ref: str = "") -> None:
     for number, labels in plan.add_labels:
         api.add_labels(number, labels)
     for number, body in plan.comments:
-        api.comment(number, body)
+        api.comment(number, fill_refs(body, numbers))
     if plan.pull_note:
         api.comment(plan.pull_note[0], pull_note_text(plan.pull_note, numbers))
 
@@ -736,9 +849,9 @@ def render(plan: Plan) -> str:
     if plan.rerun:
         out.append("would re-run the failed jobs, then report the re-run")
     for _, title, body, labels in plan.issues:
-        out.append(f"would open issue [{', '.join(labels)}] {title}\n{body}\n")
+        out.append(f"would open issue [{', '.join(labels)}] {title}\n{fill_refs(body, {})}\n")
     for number, body in plan.comments:
-        out.append(f"would comment on #{number}:\n{body}\n")
+        out.append(f"would comment on #{number}:\n{fill_refs(body, {})}\n")
     for number, labels in plan.add_labels:
         out.append(f"would label #{number}: {', '.join(labels)}")
     if plan.pull_note:
