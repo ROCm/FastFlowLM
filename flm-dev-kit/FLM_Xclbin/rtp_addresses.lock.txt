@@ -16,6 +16,7 @@
 #   python3 .github/script/ci/devkit_rtp_lock.py generate <dir> -o flm-dev-kit/FLM_Xclbin/rtp_addresses.lock.txt --update
 # Generated from Build and Test run 44643363368 (be628bbe), which built all 184 builds.
 # Left out: 6 artifacts that run built but no kernel_assignment.json model uses (Gemma4_12B_QAT_causal/sliding_attention_decoding, Gemma4_attention_decoding, Qwen3_6_attention_decoding, generic_decoding_layer_HUNYUAN_DENSE_1_8B, generic_decoding_layer_QWEN3_ASR_1_7B).
+# The parakeet_tdt stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
 
 [xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B/rtp_addresses.txt]
 K_div_k_2_0 53760
@@ -1771,3 +1772,41 @@ RTP_proj_mode_5_1 33280
 RTP_proj_mode_5_6 33280
 RTP_proj_mode_5_7 33280
 RTP_rms_mode_2_2 34816
+
+[xclbins-parakeet_tdt_block_fused_g1/rtp_addresses.txt]
+rtp_2_0 64000
+rtp_2_1 64000
+rtp_2_2 64000
+rtp_2_3 64000
+rtp_2_4 64000
+rtp_2_5 64000
+rtp_2_6 64000
+rtp_2_7 64000
+rtp_3_0 64000
+rtp_3_1 64000
+rtp_3_2 64000
+rtp_3_3 64000
+rtp_3_4 64000
+rtp_3_5 64000
+rtp_3_6 64000
+rtp_3_7 64000
+rtp_4_0 64000
+rtp_4_1 64000
+rtp_4_2 64000
+rtp_4_3 64000
+rtp_4_4 64000
+rtp_4_5 64000
+rtp_4_6 64000
+rtp_4_7 64000
+rtp_5_0 64000
+rtp_5_1 64000
+rtp_5_2 64000
+rtp_5_3 64000
+rtp_5_4 64000
+rtp_5_5 64000
+rtp_5_6 64000
+rtp_5_7 64000
+
+[xclbins-parakeet_tdt_dec_loop_g1/rtp_addresses_dec_loop.txt]
+
+[xclbins-parakeet_tdt_dec_loop_g1/rtp_addresses_dec_loop_e.txt]

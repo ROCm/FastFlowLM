@@ -756,6 +756,14 @@
         "cohere_enc.xclbin": "xclbins-cohere_asr_encoder_switches"
       }
     },
+    "parakeet-tdt-v2:0.6b": {
+      "folder": "Parakeet-TDT-0.6B-v2-NPU2",
+      "kernels": {
+        "block_fused.xclbin": "xclbins-parakeet_tdt_block_fused_g1",
+        "dec_loop.xclbin": "xclbins-parakeet_tdt_dec_loop_g1",
+        "dec_loop_e.xclbin": "xclbins-parakeet_tdt_dec_loop_g1"
+      }
+    },
     "whisper-v3:turbo": {
       "folder": "Whisper-V3-Turbo-NPU2",
       "kernels": {

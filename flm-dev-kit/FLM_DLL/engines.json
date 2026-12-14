@@ -291,6 +291,15 @@
       ],
       "uses": []
     },
+    "parakeet_tdt_npu": {
+      "families": [
+        "parakeet-tdt-v2"
+      ],
+      "models": [
+        "parakeet-tdt-v2:0.6b"
+      ],
+      "uses": []
+    },
     "phi4_npu": {
       "families": [
         "phi4"

@@ -1231,6 +1231,22 @@
         "xclbins-cohere_asr_subsample"
       ]
     },
+    "parakeet_tdt/block_fused": {
+      "model_types": [
+        "g1"
+      ],
+      "artifacts": [
+        "xclbins-parakeet_tdt_block_fused_g1"
+      ]
+    },
+    "parakeet_tdt/dec_loop": {
+      "model_types": [
+        "g1"
+      ],
+      "artifacts": [
+        "xclbins-parakeet_tdt_dec_loop_g1"
+      ]
+    },
     "conv1d": {
       "model_types": [],
       "artifacts": [
