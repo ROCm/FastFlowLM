@@ -209,16 +209,6 @@ on:
 permissions:
   contents: read
 
-# Which API test cases the npu-test jobs run (npu_test/suites/api.py): on the
-# pr tier only the core and variant ones, the full ones on the nightly.
-# FLM_CASE_TIERS=off runs every case on every tier. A release (release.yml,
-# tier pr) always does: nothing yet holds a release until a nightly with the
-# full cases passed on its commit. Setting the FLM_CASE_TIERS variable to off
-# does the same for every run, should the tiers need rolling back. The
-# harness's clean environment keeps FLM_* variables.
-env:
-  FLM_CASE_TIERS: ${{ inputs.release && 'off' || vars.FLM_CASE_TIERS }}
-
 # A superseded pull request commit only holds the NPU and HIPEP runners up, so
 # a new push cancels its run. Pushes to main, nightly runs and tags each get
 # their own group here and always finish, except a push to main's NPU test
@@ -236,7 +226,8 @@ concurrency:
 #
 # FLM_CASE_TIERS is the case tiers' rollback switch (repository variable;
 # unset is on): "off" runs every case on the pr tier too, as before the
-# tiers. Values off|on, default on, legacy off; observed for two weeks from
+# tiers, in the harness's own suites and in the API tests run_all.py runs
+# (npu_test/suites/api.py; the harness's clean environment keeps FLM_*). Values off|on, default on, legacy off; observed for two weeks from
 # the day it is merged, then deleted with the off path two weeks after that.
 # A release (release.yml) always runs every case: it runs the pr tier, and
 # nothing yet holds it for a green nightly that ran the full cases.

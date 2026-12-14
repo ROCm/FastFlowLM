@@ -112,37 +112,38 @@ class CaseSelection:
         return self.tiers is None or (tier or "full") in self.tiers
 
 
-def case_selection(ctx) -> CaseSelection:
-    """Which cases ctx's job runs.
+def case_selection(ctx, model: str = "") -> CaseSelection:
+    """Which cases ctx's job runs for model.
 
-    The harness may set ctx.case_tiers, ctx.sensitive and ctx.api_modules to
-    choose outright, and ctx.mq_live and ctx.primary to say whether the merge
-    queue is live and this is the primary package; otherwise they follow from
-    the tier, the label and CI_MQ_LIVE.
+    Every case runs off the pr tier, with the case tiers off (FLM_CASE_TIERS,
+    or the harness's ctx.case_tiers False), and for a model the change adds
+    (ctx.added). On the pr tier, core and variant run until the merge queue
+    is live (ctx.mq_live), then core only except on the primary package
+    (ctx.primary); the sensitivities the job names (ctx.sensitive) run
+    whatever their tier. Without those harness fields they follow from the
+    label and CI_MQ_LIVE. ctx.api_modules narrows the modules either way.
     """
     tier = getattr(ctx, "tier", None)
     label = getattr(ctx, "label", "") or ""
     modules = getattr(ctx, "api_modules", None)
     modules = list(modules) if modules else None
-    if os.environ.get("FLM_CASE_TIERS", "on") == "off":
+    added = getattr(ctx, "added", None)
+    if (os.environ.get("FLM_CASE_TIERS", "on") == "off" or getattr(ctx, "case_tiers", True) is False
+            or tier != "pr" or (model and callable(added) and added(model))):
         return CaseSelection(None, None, modules)
-    tiers = getattr(ctx, "case_tiers", None)
-    if tiers is not None:
-        tiers = list(tiers)
-    elif tier == "pr":
-        mq_live = getattr(ctx, "mq_live", None)
-        if mq_live is None:
-            mq_live = os.environ.get("CI_MQ_LIVE", "") == "true"
-        primary = getattr(ctx, "primary", None)
-        if primary is None:
-            primary = label.startswith(PRIMARY_LABEL)
-        tiers = PR_CASE_TIERS if primary or not mq_live else ["core"]
+    mq_live = getattr(ctx, "mq_live", None)
+    if mq_live is None:
+        mq_live = os.environ.get("CI_MQ_LIVE", "") == "true"
+    primary = getattr(ctx, "primary", None)
+    if primary is None:
+        primary = label.startswith(PRIMARY_LABEL)
+    tiers = PR_CASE_TIERS if primary or not mq_live else ["core"]
     sensitive = getattr(ctx, "sensitive", None)
-    if sensitive is None and tiers is not None:
+    if sensitive is None:
         sensitive = next((tags for prefix, tags in SENSITIVE_BY_LABEL.items()
                           if label.startswith(prefix)), None)
     return CaseSelection(list(tiers) if tiers is not None else None,
-                         list(sensitive) if sensitive else None, modules)
+                         sorted(sensitive) if sensitive else None, modules)
 
 
 def usage_tier(script: Path) -> str | None:

@@ -326,12 +326,23 @@ class ApiCaseSelection(unittest.TestCase):
         self.assertEqual(sel.tiers, ["core", "variant"])
         sel = api.case_selection(_ctx(label="windows-xrt", mq_live=True, primary=True))
         self.assertEqual(sel.tiers, ["core", "variant"])
-        sel = api.case_selection(_ctx(case_tiers=["core"], sensitive=["os", "runtime"],
+        # The harness's own fields (npu_test.harness.Context): its sensitive
+        # set wins over the label, even empty.
+        sel = api.case_selection(_ctx(label="linux-xrt-portable", mq_live=True, primary=False,
+                                      sensitive={"os", "runtime"},
                                       api_modules=["test_connections", "openai_usage"]))
         self.assertEqual(sel.args(), ["--tier", "core", "--sensitive", "os,runtime",
                                       "--modules", "test_connections"])
         self.assertTrue(sel.runs_usage("core"))
+        self.assertIsNone(api.case_selection(_ctx(label="windows-xrt", sensitive=set())).sensitive)
         self.assertFalse(api.case_selection(_ctx(api_modules=["test_errors"])).runs_usage("core"))
+
+    def test_harness_switch_off_and_an_added_model_run_every_case(self) -> None:
+        self.assertEqual(api.case_selection(_ctx(case_tiers=False)).args(), [])
+        self.assertEqual(api.case_selection(_ctx(case_tiers=True)).args(), ["--tier", "core,variant"])
+        ctx = _ctx(added=lambda m: m == "new:1b")
+        self.assertEqual(api.case_selection(ctx, "new:1b").args(), [])
+        self.assertEqual(api.case_selection(ctx, "old:1b").args(), ["--tier", "core,variant"])
 
     def test_full_and_install_tiers_and_the_switch_run_every_case(self) -> None:
         for ctx in (_ctx(tier="full"), _ctx(tier="install"), _ctx(tier="full", label="windows-xrt")):
@@ -351,7 +362,7 @@ class ApiCaseSelection(unittest.TestCase):
         self.assertIn("env:", lines, "build-and-test.yml has no workflow-level env")
         env = lines[lines.index("env:") + 1:]
         env = env[:next(i for i, line in enumerate(env) if not line.startswith("  "))]
-        self.assertIn("  FLM_CASE_TIERS: ${{ inputs.release && 'off' || vars.FLM_CASE_TIERS }}", env)
+        self.assertIn("  FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}", env)
         release = (workflows / "release.yml").read_text(encoding="utf-8")
         self.assertRegex(release, r"uses: \./\.github/workflows/build-and-test\.yml\s+with:"
                                   r"(?:\s+[\w-]+: \S+)*?\s+release: true")

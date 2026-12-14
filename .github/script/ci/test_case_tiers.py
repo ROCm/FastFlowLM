@@ -46,7 +46,7 @@ from npu_test import harness  # noqa: E402
 
 # Set to True by the change that adds tier= (and sensitive= / os_reviewed=)
 # to the API modules' @case: until then they have none to check.
-API_MODULES_TAGGED = False
+API_MODULES_TAGGED = True
 
 
 def npu_test_files() -> list[Path]:
