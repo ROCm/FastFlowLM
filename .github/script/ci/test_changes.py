@@ -2518,6 +2518,8 @@ class Build(unittest.TestCase):
     # NO_BINARY) or reviewed and added here.
     NAMES_NO_BINARY = {
         ".github/script/ci/changes.py": "selects the jobs and suites a change runs",
+        ".github/script/ci/ci_select.py": "the shadow selector; reads .github/ci/manifest.yml to decide what runs",
+        ".github/script/ci/platform_hunks.py": "ci_select.py's Windows-hunk detector; a docstring names the manifest",
         ".github/script/ci/devkit_swap.py": "selects what a dev-kit swap commit may touch",
         ".github/script/ci/devkit_xclbin_plan.py": "selects the xclbins a change rebuilds",
         ".github/script/ci/devkit_check.py": "checks dev-kit sources; reads no NO_BINARY file",
