@@ -1,6 +1,6 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
-"""Tests for devkit_engine_shards.py:
+"""Tests for devkit_engine_shards.py and its wiring in devkit-engines.yml:
 python3 -m unittest discover -s ci -p 'test_*.py' -t ci"""
 
 from __future__ import annotations
@@ -17,9 +17,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "devkit-bench"))
 import devkit_engine_shards as des  # noqa: E402
+import resolve  # noqa: E402  (devkit-bench: reads the engine jobs by name)
 
 REPO = HERE.parents[2]
+WORKFLOW = REPO / ".github/workflows/devkit-engines.yml"
+ACTIONS = REPO / ".github/actions"
 
 
 def all_plan(max_shards: int = 6, runtimes: str = "xrt,hrx") -> dict:
@@ -266,6 +270,109 @@ class Assemble(unittest.TestCase):
         name = des.SHARD_ARTIFACT.format(key="lin-xrt", n=1)
         self.assertFalse(name.startswith("devkit-libs-"))
         self.assertEqual(des.ARTIFACT.format(key="lin-xrt"), "devkit-libs-lin-xrt")
+
+
+class Wiring(unittest.TestCase):
+    """devkit-engines.yml and its actions as the planner and the readers of
+    the jobs and artifacts expect them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = WORKFLOW.read_text(encoding="utf-8")
+        cls.lin = (ACTIONS / "devkit-build-lib-lin/action.yml").read_text(encoding="utf-8")
+        cls.win = (ACTIONS / "devkit-build-lib-win/action.yml").read_text(encoding="utf-8")
+        cls.assemble = (ACTIONS / "devkit-build-lib-assemble/action.yml").read_text(encoding="utf-8")
+        cls.check = (ACTIONS / "devkit-build-lib-check/action.yml").read_text(encoding="utf-8")
+
+    def job(self, name: str) -> str:
+        m = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:\n|\Z)", self.workflow, re.M | re.S)
+        self.assertIsNotNone(m, name)
+        return m.group(1)
+
+    def test_plan_job(self):
+        plan = self.job("plan")
+        self.assertIn("MAX_SHARDS: ${{ vars.CI_ENGINE_SHARDS }}", plan)
+        self.assertIn("devkit_engine_shards.py plan", plan)
+        for out in ("lin-xrt", "lin-hrx", "win", "assemble", "assemble-needed", "plan"):
+            self.assertIn(f"{out}: ${{{{ steps.plan.outputs.{out} }}}}", plan)
+        # The sparse checkout has what the planner reads.
+        for path in (".github/ci", ".github/script/ci", des.DLL):
+            self.assertRegex(plan, rf"\n\s+{re.escape(path)}\n")
+
+    def test_build_jobs(self):
+        for job, output in (("lin-xrt", "lin-xrt"), ("lin-hrx", "lin-hrx"), ("win", "win")):
+            with self.subTest(job=job):
+                text = self.job(job)
+                self.assertIn("name: ${{ matrix.name }}", text)
+                self.assertIn("needs: plan", text)
+                self.assertIn(f"matrix: ${{{{ fromJSON(needs.plan.outputs.{output}) }}}}", text)
+                self.assertIn("fail-fast: false", text)
+                self.assertIn("engines: ${{ matrix.engines }}", text)
+                self.assertIn("shard: ${{ matrix.shard }}", text)
+                self.assertNotIn("inputs.engines", text)
+
+    def test_assemble_job(self):
+        text = self.job("assemble")
+        self.assertIn("name: ${{ matrix.key }}", text)
+        self.assertIn("needs: [plan, lin-xrt, lin-hrx, win]", text)
+        self.assertIn("!cancelled() && needs.plan.outputs.assemble-needed == 'true'", text)
+        self.assertIn("matrix: ${{ fromJSON(needs.plan.outputs.assemble) }}", text)
+        self.assertIn("${{ matrix.sparse }}", text)
+        self.assertIn("uses: ./.github/actions/devkit-build-lib-assemble", text)
+        self.assertIn("runs-on: ubuntu-latest", text)
+        # Nothing here runs on a self-hosted runner.
+        self.assertNotRegex(self.workflow, r"runs-on:.*(self-hosted|npu|sweep)")
+
+    def test_artifact_names(self):
+        for text, os_name in ((self.lin, "lin"), (self.win, "win")):
+            with self.subTest(os=os_name):
+                self.assertIn(f"format('devkit-libs-{os_name}-{{0}}', inputs.runtime)", text)
+                self.assertIn(f"format('devkit-engine-shard-{os_name}-{{0}}-{{1}}', inputs.runtime, inputs.shard)",
+                              text)
+                self.assertEqual(des.SHARD_ARTIFACT.format(key=f"{os_name}-xrt", n=2),
+                                 f"devkit-engine-shard-{os_name}-xrt-2")
+        self.assertIn("pattern: devkit-engine-shard-${{ inputs.key }}-*", self.assemble)
+        self.assertIn("name: devkit-libs-${{ inputs.key }}", self.assemble)
+        self.assertIn("retention-days: 7", self.assemble)
+
+    def test_only_shard_one_saves_a_cache(self):
+        for text in (self.lin, self.win):
+            saves = re.findall(r"if: (.*)\n\s+uses: actions/cache@", text)
+            restores = re.findall(r"if: (.*)\n\s+uses: actions/cache/restore@", text)
+            self.assertTrue(saves)
+            self.assertEqual(len(saves), len(restores))
+            for cond in saves:
+                self.assertIn("inputs.shard == '' || inputs.shard == '1'", cond)
+            for cond in restores:
+                self.assertIn("inputs.shard != '' && inputs.shard != '1'", cond)
+
+    def test_whole_set_checks(self):
+        # A single job checks its own libraries; a shard leaves them to assemble, which checks Linux.
+        self.assertRegex(self.lin, r"if: inputs.shard == ''\n\s+uses: ./.github/actions/devkit-build-lib-check")
+        self.assertRegex(self.assemble, r"if: startsWith\(inputs.key, 'lin-'\)\n\s+uses: ./.github/actions/"
+                                        r"devkit-build-lib-check")
+        self.assertIn("devkit_symbol_clash.py", self.check)
+        self.assertIn("readelf -d", self.check)
+        self.assertNotIn("devkit_symbol_clash.py", self.lin)
+
+    def test_resolve_reads_a_sharded_run(self):
+        # devkit-bench's resolve.py: the assemble jobs carry the single jobs' names.
+        jobs = [{"name": "devkit-engines / plan", "conclusion": "success"}]
+        for key in des.KEYS:
+            jobs += [{"name": f"devkit-engines / {key} (shard {n} of 6)", "conclusion": "success"}
+                     for n in range(1, 7)]
+            jobs.append({"name": f"devkit-engines / {key}", "conclusion": "success"})
+        self.assertEqual(resolve.engines_built(jobs), set(resolve.PACKAGES))
+        self.assertEqual(resolve.engines_result(jobs), "success")
+        jobs[3]["conclusion"] = "failure"
+        self.assertEqual(resolve.engines_result(jobs), "failure")
+        # One runtime asked for: the other's jobs skipped, its assemble entry absent.
+        hrx = [{"name": "devkit-engines / plan", "conclusion": "success"},
+               {"name": "devkit-engines / ${{ matrix.name }}", "conclusion": "skipped"},
+               {"name": "devkit-engines / lin-hrx (shard 1 of 5)", "conclusion": "success"},
+               {"name": "devkit-engines / lin-hrx", "conclusion": "success"},
+               {"name": "devkit-engines / win-hrx", "conclusion": "success"}]
+        self.assertEqual(resolve.engines_built(hrx), {"lin-hrx", "win-hrx"})
 
 
 if __name__ == "__main__":

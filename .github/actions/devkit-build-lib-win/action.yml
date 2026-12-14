@@ -20,6 +20,14 @@ inputs:
       directory names, comma-separated), or "all".
     required: false
     default: all
+  shard:
+    description: >
+      Empty: this job is the whole build and uploads devkit-libs-win-<runtime>.
+      A number n: shard n of a build split by devkit_engine_shards.py; it
+      uploads devkit-engine-shard-win-<runtime>-<n> for
+      devkit-build-lib-assemble.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -29,6 +37,7 @@ runs:
       env:
         RUNTIME: ${{ inputs.runtime }}
         ENGINES: ${{ inputs.engines || 'all' }}
+        SHARD: ${{ inputs.shard }}
       run: |
         if ($env:RUNTIME -cnotmatch '^(xrt|hrx)$') {
           Write-Host "::error::runtime must be xrt or hrx, not '$env:RUNTIME'."
@@ -38,11 +47,26 @@ runs:
           Write-Host "::error::engines must be detail/ directory names separated by commas, or all."
           exit 1
         }
+        if ($env:SHARD -cnotmatch '^([1-9][0-9]?)?$') {
+          Write-Host "::error::shard must be empty or a shard number."
+          exit 1
+        }
 
     # The C:\dev layout (XRT headers, xrt_coreutil.lib, Boost) and its
-    # cache, exactly as the win-build action restores them.
+    # cache, exactly as the win-build action restores them. Of a build split
+    # into shards, only shard 1 saves a cache on a miss (here and the HRX
+    # release below): the others restore only, so the shards never race to
+    # save one key.
     - name: Restore build dependencies
+      if: inputs.shard == '' || inputs.shard == '1'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: C:\dev
+        key: windows-deps-${{ hashFiles('.github/script/ci/setup_windows_deps.ps1', '.github/windows-deps/**') }}
+
+    - name: Restore build dependencies (restore only)
+      if: inputs.shard != '' && inputs.shard != '1'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: C:\dev
         key: windows-deps-${{ hashFiles('.github/script/ci/setup_windows_deps.ps1', '.github/windows-deps/**') }}
@@ -57,8 +81,15 @@ runs:
         arch: x64
 
     - name: Restore HRX release
-      if: inputs.runtime == 'hrx'
+      if: inputs.runtime == 'hrx' && (inputs.shard == '' || inputs.shard == '1')
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: hrx-integration/.hrx-release/*.zip
+        key: hrx-release-windows-${{ hashFiles('hrx-integration/hrx-release.env') }}
+
+    - name: Restore HRX release (restore only)
+      if: inputs.runtime == 'hrx' && inputs.shard != '' && inputs.shard != '1'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: hrx-integration/.hrx-release/*.zip
         key: hrx-release-windows-${{ hashFiles('hrx-integration/hrx-release.env') }}
@@ -75,12 +106,13 @@ runs:
         & .\flm-dev-kit\FLM_DLL\build.ps1 -Runtime ($env:RUNTIME.ToUpperInvariant()) -Engines $env:ENGINES
         exit $LASTEXITCODE
 
+    # A shard's libraries are only for this run's assemble job.
     - name: Upload libraries
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: devkit-libs-win-${{ inputs.runtime }}
+        name: ${{ inputs.shard == '' && format('devkit-libs-win-{0}', inputs.runtime) || format('devkit-engine-shard-win-{0}-{1}', inputs.runtime, inputs.shard) }}
         path: |
           flm-dev-kit/FLM_DLL/build/lib/*.dll
           flm-dev-kit/FLM_DLL/build/lib/*.lib
-        retention-days: 7
+        retention-days: ${{ inputs.shard == '' && 7 || 1 }}
         if-no-files-found: error
