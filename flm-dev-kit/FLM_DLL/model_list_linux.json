@@ -693,7 +693,7 @@
                 "name": "MiniCPM-V-4.7-1B-NPU2",
                 "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B-NPU2/resolve/main",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B-NPU2/tree/main",
-                "size": 2223999154,
+                "size": 1088851218,
                 "flm_min_version": "0.9.43",
                 "files": [
                     "config.json",
