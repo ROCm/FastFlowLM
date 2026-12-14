@@ -334,6 +334,10 @@ class Wiring(unittest.TestCase):
         self.assertIn("pattern: devkit-engine-shard-${{ inputs.key }}-*", self.assemble)
         self.assertIn("name: devkit-libs-${{ inputs.key }}", self.assemble)
         self.assertIn("retention-days: 7", self.assemble)
+        # A shard is kept as long as devkit-libs-*: re-running a failed shard
+        # re-runs the assemble jobs, which read every shard of the earlier attempt.
+        for text in (self.lin, self.win):
+            self.assertEqual(re.findall(r"retention-days: (.*)", text), ["7"])
 
     def test_only_shard_one_saves_a_cache(self):
         for text in (self.lin, self.win):

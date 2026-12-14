@@ -275,7 +275,8 @@ def assemble(key: str, result: dict, src: Path, out: Path, repo: Path = REPO_ROO
     for n, names in enumerate(planned["shards"], 1):
         folder = src / SHARD_ARTIFACT.format(key=key, n=n)
         if not folder.is_dir():
-            errors.append(f"{folder.name}: not downloaded (did shard {n} fail?)")
+            errors.append(f"{folder.name}: not downloaded (did shard {n} fail, or did its artifact expire?"
+                          " Re-run every job of the build.)")
             continue
         found = {p.name for p in folder.iterdir()}
         want = priority | expected_files(key, names, repo)

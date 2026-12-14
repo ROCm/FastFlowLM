@@ -106,7 +106,9 @@ runs:
         & .\flm-dev-kit\FLM_DLL\build.ps1 -Runtime ($env:RUNTIME.ToUpperInvariant()) -Engines $env:ENGINES
         exit $LASTEXITCODE
 
-    # A shard's libraries are only for this run's assemble job.
+    # A shard's libraries are only for this run's assemble job, kept as long
+    # as devkit-libs-* so a re-run of a failed shard days later (which
+    # re-runs the assemble jobs too) still finds the other shards'.
     - name: Upload libraries
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
@@ -114,5 +116,5 @@ runs:
         path: |
           flm-dev-kit/FLM_DLL/build/lib/*.dll
           flm-dev-kit/FLM_DLL/build/lib/*.lib
-        retention-days: ${{ inputs.shard == '' && 7 || 1 }}
+        retention-days: 7
         if-no-files-found: error

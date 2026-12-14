@@ -25,7 +25,7 @@ name: Dev-kit engines
 # variable; unset: .github/ci/budgets.yml's engine_shards, 6; 1: one job per
 # build, as before), longest engines first onto the least loaded shard.
 # Each shard job ("win-xrt (shard 2 of 6)") builds the priority units and
-# its engines and uploads devkit-engine-shard-<key>-<n> (one day, this run
+# its engines and uploads devkit-engine-shard-<key>-<n> (seven days, this run
 # only, a name devkit-stage's devkit-libs-* never matches); the assemble
 # job of that build, named like the single job ("win-xrt"), checks the
 # shards hold exactly their libraries, runs the Linux whole-set checks on
