@@ -818,6 +818,36 @@ class Decide(unittest.TestCase):
                                                          head={changes.MODEL_LIST: head}), head)
         self.assertEqual((d.families, d.suites_value(), d.new_models), ({"d1"}, "decision", ["d1:2b"]))
 
+    def test_a_new_model_runs_every_suite_of_its_kind(self):
+        """Not just its family's: a chat model chat, prefix_cache and api
+        (asr too with audio), a decision or embedding model its own suite."""
+        self.assertEqual(changes.model_suites({"details": {"family": "qwen3"}}),
+                         {"chat", "prefix_cache", "api"})
+        self.assertEqual(changes.model_suites({"asr": True, "details": {"family": "gemma4e"}}),
+                         {"chat", "prefix_cache", "api", "asr"})
+        self.assertEqual(changes.model_suites({"label": ["decision"], "details": {"family": "d9"}}), {"decision"})
+        self.assertEqual(changes.model_suites({"details": {"family": "d1"}}), {"decision"})
+        self.assertEqual(changes.model_suites({"label": ["embeddings"], "details": {"family": "e"}}),
+                         {"embedding"})
+        self.assertEqual(changes.model_suites({"label": ["audio", "transcription"], "asr": True,
+                                               "details": {"family": "t"}}), {"asr"})
+        # A chat model with audio added to a family whose other entries are
+        # transcription models: its own suites, not only the family's asr.
+        base = {"model_path": "models", "models": {"mix": {"a": {
+            "name": "A", "label": ["transcription"], "asr": True, "details": {"family": "mix"}}}}}
+        head = json.loads(json.dumps(base))
+        head["models"]["mix"]["chat"] = {"name": "B", "asr": True, "details": {"family": "mix"}}
+        base, head = json.dumps(base), json.dumps(head)
+        d = changes.decide([changes.MODEL_LIST], FakeGit(base={changes.MODEL_LIST: base},
+                                                         head={changes.MODEL_LIST: head}), head)
+        self.assertEqual((d.new_models, d.suites_value()), (["mix:chat"], "chat,prefix_cache,api,asr"))
+        # Republished weights (model_info.json) count as new too.
+        cat = catalog(qwen3__0_6b=("Qwen3-0.6B-NPU2", "qwen3"))
+        git = FakeGit(base={changes.MODEL_LIST: cat, changes.MODEL_INFO: '{"qwen3:0_6b": 1}'},
+                      head={changes.MODEL_LIST: cat, changes.MODEL_INFO: '{"qwen3:0_6b": 2}'})
+        d = changes.decide([changes.MODEL_INFO], git, cat)
+        self.assertEqual((d.new_models, d.suites_value()), (["qwen3:0_6b"], "chat,prefix_cache,api"))
+
     def test_new_models_are_entries_with_new_weights(self):
         base = json.loads(catalog(qwen3__0_6b=("Qwen3-0.6B-NPU2", "qwen3"), lfm2__1b=("LFM2", "lfm2"),
                                   **{"qwen3.5-oga-hipep__9b": ("Q35-9B_gpuep", "qwen3.5")}))

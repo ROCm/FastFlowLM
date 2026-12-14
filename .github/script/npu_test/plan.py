@@ -14,7 +14,10 @@ A GPU backend run (--backend) tests that backend's models instead: one per
 family on the install and pr tiers (PR_GPU; some families only when the
 change touches them), and every one on the full tier.
 
-Every tier also tests the models the change requires (--required-models):
+Every tier also tests the models the change requires (--required-models), in
+every suite of their kind (a chat model in chat, prefix_cache and api, and
+asr_chat with audio; a decision, embedding or transcription model in its own;
+the install tier, which runs no api or prefix_cache, leaves those out):
 for the NPU, the entries it adds or whose weights it republishes; for a GPU
 backend, the entries it adds, republishes or moves onto it; an entry it
 only edits counts its family as touched (--families) instead.
@@ -445,11 +448,21 @@ class Plan:
             }.get(name, [])
         elif self.tier == "pr":
             extra = {
-                "api": self._api_touched(),
+                # A chat model the change adds gets the api and prefix_cache
+                # suites as well as chat, on both OSes, like a touched family.
+                "api": self._api_touched() + self._added(is_chat),
+                "prefix_cache": self._added(is_chat),
                 "asr_chat": self._touched(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._touched(is_decision),
                 "embedding": self._touched(lambda m: m.family == "embed-gemma"),
                 "whisper": self._touched(lambda m: m.family in TRANSCRIBE_FAMILIES),
+            }.get(name, [])
+        else:
+            # The full tier derives the other lists from the catalog, which
+            # holds the added models already.
+            extra = {
+                "api": self._added(is_chat),
+                "prefix_cache": self._added(is_chat),
             }.get(name, [])
         return self._known(list(listed) + extra)
 

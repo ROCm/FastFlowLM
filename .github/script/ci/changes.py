@@ -45,7 +45,10 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              or whose weights it points at another package (name or url):
              entries no runner has yet. The test jobs download them whatever
              their size, outside the pr tier's download budget, and fail if
-             they cannot; only entries an NPU2 (aie2p) runner can run
+             they cannot; only entries an NPU2 (aie2p) runner can run. Each
+             adds every suite of its kind to suites (model_suites: chat,
+             prefix_cache and api for a chat model, asr too with audio; its
+             own suite for a decision, embedding or transcription model)
   hipep_models
              comma-separated oga-hipep entries (model ids) with weights no
              runner has yet: entries the change adds, whose download fields
@@ -953,6 +956,17 @@ def entry_suite(entry: dict) -> Optional[str]:
     return next((suite for label, suite in LABEL_SUITES if label in labels), None)
 
 
+def model_suites(entry: dict) -> set:
+    """Every suite one catalog entry needs, by what it is rather than by its
+    family: its labelled suite (LABEL_SUITES) for a decision, embedding or
+    transcription model, else chat, prefix_cache and api, and asr for a chat
+    model with audio. A model the change adds runs them all (new_models)."""
+    kind = entry_suite(entry) or NON_CHAT_FAMILY_SUITES.get(family_of(entry))
+    if kind:
+        return {kind}
+    return {"chat", "prefix_cache", "api"} | ({"asr"} if entry.get("asr") else set())
+
+
 def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
     """The suites that exercise models of these families: each entry's
     labelled suite (LABEL_SUITES), and the chat suites for its chat models."""
@@ -1202,12 +1216,21 @@ class Decision:
         if self.suites is not None:
             self.suites |= names
 
-    def add_new_downloads(self, path: str, npu: list, gpu: list) -> None:
+    def add_new_downloads(self, path: str, npu: list, gpu: list,
+                          catalog: Optional[dict] = None) -> None:
+        """Models with new weights, tested whatever their size; each NPU one
+        in every suite of its kind (model_suites), not just its family's."""
         self.new_models = sorted(set(self.new_models) | set(npu))
         self.gpu_models |= set(gpu)
         if npu or gpu:
             self.reasons.append(f"{path}: new weights, tested whatever their size: "
                                 + ", ".join(npu + gpu))
+        suites = set()
+        for mid in npu:
+            if catalog and mid in catalog:
+                suites |= model_suites(catalog[mid])
+        if suites:
+            self.add_suites(suites)
 
     def reach_hipep(self, reason: str) -> None:
         self.hipep = True
@@ -1952,7 +1975,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
                 d.reach_hipep(f"{MODEL_LIST}: those fields serve its oga-hipep entries too")
             add_catalog_change(d, MODEL_LIST, *catalog_diff(base, head_catalog), head_catalog,
                                "no family (top-level fields only)")
-            d.add_new_downloads(MODEL_LIST, *new_downloads(base, head_catalog))
+            d.add_new_downloads(MODEL_LIST, *new_downloads(base, head_catalog), head_catalog)
             moved = moved_onto_gpu(base, head_catalog)
             if moved:
                 d.gpu_models |= set(moved)
@@ -1970,7 +1993,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         else:
             fams, gpu, ids = diff
             add_catalog_change(d, MODEL_INFO, fams, gpu, head_catalog, "no family")
-            d.add_new_downloads(MODEL_INFO, *split_downloads(ids, head_catalog))
+            d.add_new_downloads(MODEL_INFO, *split_downloads(ids, head_catalog), head_catalog)
 
     # A family the head catalog lacks (removed, or never listed) has no model
     # the plan could run.

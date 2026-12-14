@@ -178,6 +178,25 @@ class Required(unittest.TestCase):
                 self.assertIn("d3:huge", p.planned(["decision"]))
         self.assertEqual(plan("install").planned(["chat", "decision"]), ["qwen3:0.6b", "d3:lite"])
 
+    def test_a_new_chat_model_runs_every_chat_suite(self):
+        """A chat model the change adds runs chat, prefix_cache and api (on
+        both OSes, on the pr and full tiers); a decision model only its own
+        suite."""
+        for tier in ("pr", "full"):
+            for host in ("", "linux", "windows"):
+                with self.subTest(tier=tier, host=host):
+                    p = plan(tier, required=["big:120b", "d3:huge"], host_os=host)
+                    for suite in ("api", "prefix_cache"):
+                        self.assertIn("big:120b", p.suite(suite))
+                        self.assertNotIn("d3:huge", p.suite(suite))
+                    self.assertIn("big:120b", p.planned(["chat", "prefix_cache", "api"]))
+        self.assertEqual(plan().suite("prefix_cache"), ["qwen3:0.6b"])
+        # The install tier runs neither.
+        p = plan("install", required=["big:120b"])
+        self.assertEqual((p.suite("api"), p.suite("prefix_cache")), ([], []))
+        # A GPU model it adds is the GPU run's.
+        self.assertNotIn("new-oga-hipep:70b", plan(required=["new-oga-hipep:70b"]).suite("prefix_cache"))
+
     def test_a_new_model_runs_past_models(self):
         p = plan(only_models=["qwen3:0.6b"], required=["big:120b"])
         self.assertEqual(p.chat(), ["qwen3:0.6b", "big:120b"])
