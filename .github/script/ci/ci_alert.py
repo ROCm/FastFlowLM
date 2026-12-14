@@ -243,8 +243,10 @@ CASCADE_MODELS = 3
 # Errors too generic to name a cause: a model's inference failing says
 # nothing of why, and a cascade keyed by one would take in any later,
 # unrelated failure that ends the same way. Each case keeps its own issue.
+# Only the bare message: the server appends the exception as " (<what>)"
+# (fail_inference), and that names the cause, so it still forms a cascade.
 GENERIC_CAUSES = re.compile(r"\bInference failed; (?:the current conversation was cleared"
-                            r"|unload/reload is required)")
+                            r"|unload/reload is required because the model is poisoned)\.?\s*$")
 
 
 def error_key(detail: str) -> str:

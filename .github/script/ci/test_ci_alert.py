@@ -308,6 +308,20 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(sorted(s for s, _, _, _ in plan.issues),
                          ["chat/answer [a:1b]", "chat/answer [b:2b]", "chat/answer [c:3b]"])
 
+    def test_generic_error_with_a_cause_forms_a_cascade(self):
+        lines = [f"{TS}  FAIL chat/answer [{m}] (0.5s): HttpError: HTTP 500 from http://h:1/v1/chat/completions: "
+                 f'{{"error":{{"message":"Inference failed; the current conversation was cleared '
+                 f'(hrx_buffer_allocate failed)"}}}}'
+                 for m in ("a:1b", "b:2b", "c:3b")]
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "\n".join(lines)}), 9, "o/r")
+        self.assertEqual([s for s, _, _, _ in plan.issues],
+                         ["cascade: chat: Inference failed; the current conversation was cleared "
+                          "(hrx_buffer_allocate failed)"])
+        bare = "Inference failed; unload/reload is required because the model is poisoned"
+        self.assertEqual(ca.cascade_key(ca.Failure("j", "chat", "answer", "a:1b", bare)), "")
+        self.assertEqual(ca.cascade_key(ca.Failure("j", "chat", "answer", "a:1b", bare + " (bad fence)")),
+                         f"chat: {bare} (bad fence)")
+
     def test_two_models_failing_alike_are_no_cascade(self):
         lines = [f"{TS}  FAIL chat/answer [{m}] (0.5s): same error" for m in ("a:1b", "b:2b")]
         plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "\n".join(lines)}), 9, "o/r")
