@@ -351,9 +351,11 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
         return
     listed = entry.get("question_types") or []
 
-    # The checks of d3:turbo and d3:ultra's own features, below, are full:
-    # the nightly runs both models, a pull request neither unless it changes d3.
-    with ctx.case(NAME, "box", model, server, tier="full") as case:
+    # The checks of d3:turbo and d3:ultra's own features, below, are variant,
+    # not full: a pull request runs these models only when it changes d3
+    # (plan.py), and that pull request is where the checks belong. Full
+    # would leave them to the nightly after the merge.
+    with ctx.case(NAME, "box", model, server, tier="variant") as case:
         case.gate()
         # Listed: the engine returns the four hidden rows a box reads. Not
         # listed: refused inline, the rest of the request still answered.
@@ -369,7 +371,7 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
             expect(answer.get("error") == "invalid_question"
                    and answer.get("reason") == "box_unsupported", f"answer {brief(answer)}")
 
-    with ctx.case(NAME, "state-once-usage", model, server, tier="full") as case:
+    with ctx.case(NAME, "state-once-usage", model, server, tier="variant") as case:
         case.gate()
         # The state block is prefilled once, however many questions share it.
         long_state = "The customer wrote: " + "the parcel is late, again. " * 40
@@ -385,7 +387,7 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
         expect(0 < n1 < n4 < 4 * n1, f"input_tokens 1 question {n1}, 4 questions {n4}")
 
     if "box" in listed:
-        with ctx.case(NAME, "box-image", model, server, tier="full") as case:
+        with ctx.case(NAME, "box-image", model, server, tier="variant") as case:
             case.gate()
             status, body = post(server, {"state": "A small test picture.", "images": [IMAGE],
                                          "questions": {"b": {"type": "box",
@@ -396,7 +398,7 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
             expect((body.get("usage") or {}).get("input_tokens", 0) > 100, f"usage {body.get('usage')}")
 
     if entry.get("assets"):
-        with ctx.case(NAME, "assets", model, server, tier="full") as case:
+        with ctx.case(NAME, "assets", model, server, tier="variant") as case:
             case.gate()
             status, body = post(server, {"state": "Picture: <pic>", "assets": {"<pic>": IMAGE},
                                          "questions": {"bg": BACKGROUND_QUESTION}})
@@ -433,7 +435,7 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
                        and 0.0 <= m["visible"] <= 1.0 for m in moments),
                    f"bad track entries: {json.dumps(moments)[:200]}")
 
-    with ctx.case(NAME, "long-context", model, server, tier="full") as case:
+    with ctx.case(NAME, "long-context", model, server, tier="variant") as case:
         case.gate()
         # Refused exactly when the model entry says long_context is unavailable.
         status, body = post(server, {"state": STATE, "long_context": True,
