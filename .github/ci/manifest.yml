@@ -441,6 +441,17 @@ switches:
     observe_until: "2026-12-29"
     delete_by: "2027-01-12"
     note: "any whole number 1-16 (devkit_engine_shards.py MAX_SHARDS_LIMIT); unset: ENGINE_SHARDS"
+  # A pull request no package is built from tests main's packages (changes
+  # build: false; build-and-test.yml "Find main's packages"); "off" builds
+  # its own, as before. activated is a placeholder: move it, observe_until
+  # and delete_by to the day this merges (+14, +28 days).
+  CI_REUSE_MAIN_PACKAGES:
+    values: ["off", "on"]
+    default: "off"
+    legacy: "off"
+    activated: "2026-12-15"
+    observe_until: "2026-12-29"
+    delete_by: "2027-01-12"
     owner: zaneni6
   CI_MQ_LIVE:
     values: ["false", "true"]
