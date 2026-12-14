@@ -69,9 +69,6 @@ void RestHandler::handle_rerank(const json& request,
                 "Reranking is disabled; start the server with a reranking model, e.g. `flm serve qwen3-reranker:8b`", 400));
             return;
         }
-        const auto model_it = request.find("model");
-        const std::string model = model_it != request.end() && model_it->is_string()
-            ? model_it->get<std::string>() : current_rerank_tag;
         const auto instruction_it = request.find("instruction");
         const std::string instruction = instruction_it != request.end() && instruction_it->is_string()
             ? instruction_it->get<std::string>() : std::string(Qwen3_Reranker::kDefaultInstruction);
@@ -87,6 +84,9 @@ void RestHandler::handle_rerank(const json& request,
 
         if (cancelled()) throw RerankCancelled();
         std::lock_guard lock(rerank_mutex);
+        const auto model_it = request.find("model");
+        const std::string model = model_it != request.end() && model_it->is_string()
+            ? model_it->get<std::string>() : current_rerank_tag;
         ensure_rerank_model_loaded(model);
         const auto start = std::chrono::steady_clock::now();
         const RerankResult result = rerank_engine->score(instruction, query, documents, cancelled);
