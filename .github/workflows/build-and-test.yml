@@ -268,6 +268,10 @@ jobs:
       hipep-machines: ${{ steps.hipep.outputs.machines }}
       hipep-families: ${{ steps.detect.outputs.hipep-families }}
       new-models: ${{ steps.detect.outputs.new-models }}
+      # changes.py api_modules: the API test modules the change adds or edits,
+      # whose every case but the manual ones the api suite runs on the pull
+      # request. None on the weekly run, which runs no product suite.
+      api-modules: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.api-modules || '' }}
       # For the dev-kit jobs. flm-dev-kit/ paths select no product suite,
       # only the portable builds their staged files are tested in
       # (devkit-stage); see .github/script/ci/changes.py.
@@ -1336,6 +1340,7 @@ jobs:
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux
           primary-variant: "true"
+          api-modules: ${{ needs.changes.outputs.api-modules }}
 
   test-lin-hrx-portable:
     name: Test Linux HRX portable
@@ -1721,6 +1726,7 @@ jobs:
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows
+          api-modules: ${{ needs.changes.outputs.api-modules }}
 
   # The XRT zip's oga-hipep models, on the GPU, one job per kind of machine in
   # .github/hipep-machines.json: the STX Halo, whose labels (oga-hipep,
@@ -1843,6 +1849,7 @@ jobs:
           required-models: ${{ matrix.changed-models }}
           backend: oga-hipep
           max-model-gb: ${{ matrix.max-model-gb }}
+          api-modules: ${{ needs.changes.outputs.api-modules }}
 
   test-win-hrx:
     name: Test Windows HRX

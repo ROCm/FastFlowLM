@@ -333,7 +333,7 @@ class Selection(unittest.TestCase):
         self.assertEqual(len(report["deselected"]), 1)
         self.assertEqual(report["results"][0]["tier"], "core")
         self.assertEqual(report["selection"], {"sensitive": [], "mq_live": False, "primary": False,
-                                               "case_tiers": True})
+                                               "case_tiers": True, "api_modules": []})
         self.assertIn("1 cases left to another tier", harness.render_markdown(report))
 
     def test_bad_tags_are_refused(self):

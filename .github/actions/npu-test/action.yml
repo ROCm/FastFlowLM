@@ -78,6 +78,13 @@ inputs:
       cannot read vars itself.
     required: false
     default: ""
+  api-modules:
+    description: >
+      Comma-separated API test modules the change adds or edits (detect-changes
+      api-modules): the api suite runs every case of theirs but the manual
+      ones on the pr tier, whatever its tier, besides the tiered selection.
+    required: false
+    default: ""
   case-tiers:
     description: >
       "off" runs every case on the pr tier too, as before the case tiers:
@@ -177,6 +184,7 @@ runs:
         PRIMARY_VARIANT: ${{ inputs.primary-variant }}
         MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
+        API_MODULES: ${{ inputs.api-modules }}
       run: |
         export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
         args=(--flm-bin "${FLM_BIN}" --label "${LABEL}" --tier "${TIER}" --suites "${SUITES}"
@@ -191,6 +199,7 @@ runs:
         [ "${PRIMARY_VARIANT}" = "true" ] && args+=(--primary-variant)
         [ "${MQ_LIVE}" = "true" ] && args+=(--mq-live true)
         [ "${CASE_TIERS}" = "off" ] && args+=(--case-tiers off)
+        [ -n "${API_MODULES}" ] && args+=(--api-modules "${API_MODULES}")
         run=(python3)
         if [ "${CLEAN_ENV}" = "true" ]; then
           keep=()
@@ -234,6 +243,7 @@ runs:
         PRIMARY_VARIANT: ${{ inputs.primary-variant }}
         MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
+        API_MODULES: ${{ inputs.api-modules }}
       run: |
         if (-not $env:FLM_MODEL_PATH) {
           $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
@@ -259,6 +269,7 @@ runs:
         if ($env:PRIMARY_VARIANT -eq 'true') { $cmdArgs += '--primary-variant' }
         if ($env:MQ_LIVE -eq 'true') { $cmdArgs += '--mq-live=true' }
         if ($env:CASE_TIERS -eq 'off') { $cmdArgs += '--case-tiers=off' }
+        if ($env:API_MODULES) { $cmdArgs += "--api-modules=$env:API_MODULES" }
         if ($env:CLEAN_ENV -eq 'true') {
           $keep = @('Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'OS',
                     'TEMP', 'TMP', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'HOMEDRIVE', 'HOMEPATH',

@@ -191,6 +191,13 @@ outputs:
       (build-and-test.yml "Find main's packages"). "true" otherwise, and on
       every other event.
     value: ${{ steps.changes.outputs.build }}
+  api-modules:
+    description: >
+      Comma-separated API test modules the change adds or edits
+      (src/test/openai_api_test/test_*.py, and openai_usage for the usage
+      script): the api suite runs every case of theirs but the manual ones
+      on the pull request, whatever its tier. Empty when none changed.
+    value: ${{ steps.changes.outputs.api_modules }}
 
 runs:
   using: composite

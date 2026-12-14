@@ -91,7 +91,7 @@ Every case names the tier CI runs it on; the CI unit tests (`.github/script/ci/t
 |---|---|
 | `core` | Every package a pull request tests. For cases that guard a past regression. |
 | `variant` | One package per pull request once the merge queue tests the others; until then, every package. |
-| `full` | The nightly only. Start a new case here unless it must run on pull requests. |
+| `full` | The nightly only. Start a new case here unless it must run on pull requests; a case that guards a fix does (see below). |
 | `manual` | No CI job. For a case that needs what no CI job provides (a server flag, another model, an environment variable describing the server); its docstring has a line `Manual: needs ...` saying what. CI reports these cases as left out rather than running them to a skip. |
 
 Other tags:
@@ -100,5 +100,7 @@ Other tags:
 - `sensitive=("os",)` marks a case whose code differs between Windows and Linux (socket close and reset, files, encoding, process exit). A Windows XRT job runs these cases whatever their tier. `sensitive=("runtime",)` is the XRT vs HRX equivalent, run on Linux HRX.
 - A case that uses sockets, `http.client`, files, processes, signals or non-ASCII text, directly or through a helper in its module, must be `sensitive` or say why not in `os_reviewed="..."`. Every case in `test_connections.py` must too.
 - `guards="#123"` names the change or issue whose regression the case would catch.
+
+A case that guards a fix, such as a fix's own regression test, starts at `core` (or `variant`) with `guards=`, so every later pull request runs it, not only the nightly. Whatever its tier, a new or changed case runs on the pull request that adds it: CI runs every case but the `manual` ones of each `test_*.py` module the pull request changes (`changes.py` `api_modules`, `run_all.py --all-tiers`). A job reports the cases it leaves out, the `manual` ones included, in its summary and `results.json`.
 
 To pick cases by tag, pass `--tier core,variant` (tiers), `--sensitive os` (added to the tiers; alone, only those cases), or, with `run_all.py`, `--modules test_errors,test_images`. `--list` prints the cases picked with their tags and runs nothing; it needs no model or server.

@@ -274,6 +274,9 @@ class Context:
         self.primary = primary
         # Suites that run every case whatever the tier (asr on --asr-full).
         self.full_suites: set[str] = set()
+        # API test modules the change touches (--api-modules): the api suite
+        # runs every case of theirs but the manual ones (suites/api.py).
+        self.api_modules: list[str] = []
         self.ran_once: set[tuple[str, str]] = set()
         self.deselected: list[dict] = []
         self.plan = plan
@@ -470,7 +473,8 @@ class Context:
             "seconds": round(seconds, 1),
             "counts": counts,
             "selection": {"sensitive": sorted(self.sensitive), "mq_live": self.mq_live,
-                          "primary": self.primary, "case_tiers": self.case_tiers},
+                          "primary": self.primary, "case_tiers": self.case_tiers,
+                          "api_modules": self.api_modules},
             "results": [asdict(r) for r in self.results],
             # The cases the tier left out (Case.gate), for a reader asking where one went.
             "deselected": self.deselected,

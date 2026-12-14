@@ -502,6 +502,54 @@ class ApiCaseSelection(unittest.TestCase):
                 self.assertEqual(api.device_load_env(_ctx(tier=tier, label=label, plan=plan), model), env)
 
 
+class ApiModulesPlumbing(unittest.TestCase):
+    """changes.py api_modules reaches the api suite as ctx.api_modules: the
+    detect-changes action, Build and Test's changes job and the test jobs
+    that run the api suite, the npu-test action, run.py --api-modules."""
+
+    def test_the_workflow_and_actions_hand_it_on(self) -> None:
+        detect = (REPO / ".github/actions/detect-changes/action.yml").read_text(encoding="utf-8")
+        self.assertIn("  api-modules:\n", detect)
+        self.assertIn("value: ${{ steps.changes.outputs.api_modules }}", detect)
+        action = (REPO / ".github/actions/npu-test/action.yml").read_text(encoding="utf-8")
+        self.assertIn("\n  api-modules:\n", action)
+        self.assertEqual(action.count("API_MODULES: ${{ inputs.api-modules }}"), 2)
+        self.assertIn('[ -n "${API_MODULES}" ] && args+=(--api-modules "${API_MODULES}")', action)
+        self.assertIn('if ($env:API_MODULES) { $cmdArgs += "--api-modules=$env:API_MODULES" }', action)
+        workflow = (REPO / ".github/workflows/build-and-test.yml").read_text(encoding="utf-8")
+        self.assertIn("      api-modules: ${{ steps.packaging.outputs.weekly != 'true' && "
+                      "steps.detect.outputs.api-modules || '' }}\n", workflow)
+
+        def with_block(label: str) -> str:
+            start = workflow.index(f"          label: {label}\n")
+            return workflow[start:workflow.index("\n\n", start)]
+        # Every job whose suites can include api; the HRX packages' hrx-suites never do.
+        for label in ("linux-xrt-portable", "windows-xrt", "windows-hipep-${{ matrix.id }}"):
+            with self.subTest(label=label):
+                self.assertIn("api-modules: ${{ needs.changes.outputs.api-modules }}", with_block(label))
+        self.assertEqual(workflow.count("api-modules: ${{ needs.changes.outputs.api-modules }}"), 3)
+
+    def test_run_py_sets_the_context(self) -> None:
+        from npu_test import harness, run
+        self.assertEqual(run.parse_args(["--label", "x"]).api_modules, "")
+        args = run.parse_args(["--label", "x", "--api-modules", "test_errors, openai_usage"])
+        self.assertEqual(args.api_modules, "test_errors, openai_usage")
+        source = (HERE.parent / "npu_test" / "run.py").read_text(encoding="utf-8")
+        self.assertIn('ctx.api_modules = [m.strip() for m in args.api_modules.split(",") if m.strip()]',
+                      source)
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = harness.Context(flm_bin="flm", label="x", tier="pr", plan=None, out_dir=Path(tmp),
+                                  request_timeout=1)
+            self.assertEqual(ctx.api_modules, [])
+            ctx.api_modules = ["test_errors", "openai_usage"]
+            sel = api.case_selection(ctx)
+            self.assertEqual(sel.args(), ["--tier", "core,variant", "--all-tiers", "test_errors"])
+            self.assertTrue(sel.runs_usage("full"))
+            # Off the pr tier every case of a CI tier runs anyway.
+            ctx.tier = "full"
+            self.assertEqual(api.case_selection(ctx).args(), EVERY_CI_TIER)
+
+
 # ---------------------------------------------------------------- case tags
 
 REPO = HERE.parents[2]
