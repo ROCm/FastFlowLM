@@ -44,6 +44,11 @@ KNOWN_DIFFERENCES = {
           "build_and_test_closure",
 }
 
+# Tracked paths that may decide differently alone, and why: a rule added to
+# the manifest on purpose (changes.py is frozen), shown in the shadow
+# summary until the cutover. Each must still differ.
+PATH_DIFFERENCES: dict = {}
+
 
 def tracked_files() -> list:
     try:
@@ -94,13 +99,17 @@ class Coverage(unittest.TestCase):
     def test_every_path_decides_as_changes_py(self):
         # One path at a time: whatever rule a path takes, it must give what
         # changes.py gives for it, summary included.
-        wrong = []
+        wrong, differ = [], set()
         for f in self.files:
             legacy, ours = both([f])
             keys = [k for k in legacy if legacy[k] != ours[k]]
             if keys:
-                wrong.append(f"{f}: {self.s.manifest.rule_for(f).label(f)}: {keys}")
-        self.assertEqual(wrong[:20], [], f"{len(wrong)} path(s) differ")
+                differ.add(f)
+                if f not in PATH_DIFFERENCES:
+                    wrong.append(f"{f}: {self.s.manifest.rule_for(f).label(f)}: {keys}")
+        self.assertEqual(wrong[:20], [], f"{len(wrong)} path(s) differ: fix the rule, or list the path in "
+                                         "PATH_DIFFERENCES with the reason")
+        self.assertEqual(sorted(set(PATH_DIFFERENCES) - differ), [], "these now agree: drop them")
 
     def test_every_rule_is_the_first_match_of_a_path(self):
         golden = {f for pr in json.loads(FIXTURE.read_text(encoding="utf-8")) for f in pr["files"]}

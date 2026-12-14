@@ -398,7 +398,7 @@ class Manifest:
         if not isinstance(data, dict) or data.get("version") != 1:
             raise ManifestError("version: 1 expected")
         if data.get("unknown_path") != "error":
-            raise ManifestError("unknown_path: error expected (the only mode select.py has)")
+            raise ManifestError("unknown_path: error expected (the only mode there is)")
         self.data = data
         self.impacts = data.get("impacts") or {}
         for name, impact in self.impacts.items():
@@ -782,7 +782,8 @@ def windows_hits(manifest: Manifest, files: list, git: Optional[changes.Git], re
     code = [f for f in files if platform_hunks.language(f) and not manifest.windows_inert.match(f)]
     if not code:
         return hits
-    diff = git._git("diff", "-U0", "--no-renames", "--no-color", f"{git.base}...{git.head}", "--", *code)
+    diff = git._git("diff", "-U0", "--no-renames", "--no-color", f"{git.base}...{git.head}", "--",
+                    *(f":(literal){f}" for f in code))
     if diff is None:
         return hits
     specs = [f"{rev}:{f}" for f in code for rev in (git.merge_base, git.head)]
