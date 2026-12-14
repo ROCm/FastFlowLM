@@ -58,7 +58,8 @@ flm serve lfm2:1.2b --port 52628
 A decision model answers typed questions about a state (choices, yes / no, scores) with a probability for every
 option, over `POST /v1/systemone`; requests may carry images (base64 data URLs). The d1 models add estimate, date,
 text and box answers, and `d1-omni:2b` also reads audio clips and spoken questions; the small `d1-omni:600m` answers
-yes / no, choice and score questions about text, pictures or one audio clip. It is served next to a chat model or on its own:
+yes / no, choice and score questions about text, pictures or one audio clip, and the larger `d1:3b` the same
+question types about text and pictures. It is served next to a chat model or on its own:
 
 ```shell
 flm serve --decision d3:lite                 # decision model only
@@ -66,6 +67,7 @@ flm serve qwen3.5:4b --decision d3:lite      # next to a chat model
 flm serve --decision d1:2b                   # d1: text and pictures
 flm serve --decision d1-omni:2b              # d1: text, pictures and audio
 flm serve --decision d1-omni:600m            # d1, small: text, pictures or one audio clip
+flm serve --decision d1:3b                   # d1, largest: text and pictures (yes / no, choice, score)
 ```
 
 `GET /v1/systemone/models` lists the loaded decision model with its input limit and modalities. Requests share the

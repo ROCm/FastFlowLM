@@ -2066,7 +2066,7 @@
                 "url": "https://huggingface.co/FastFlowLM/D1-3B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/D1-3B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/D1-3B-NPU2",
-                "size": 2990000000,
+                "size": 2990565240,
                 "flm_min_version": "1.0.17",
                 "files": [
                     "config.json",
@@ -2089,7 +2089,7 @@
                 "label":[
                     "decision"
                 ],
-                "footprint": 5.0
+                "footprint": 6.5
             }
         },
         "whisper-v3": {
