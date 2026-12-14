@@ -13,7 +13,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import changes  # noqa: E402
-from npu_test.plan import NON_CHAT_FAMILIES, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan  # noqa: E402
+from npu_test.plan import (ENGLISH_ONLY_FAMILIES, NON_CHAT_FAMILIES, PR_CHAT, TRANSCRIBE_FAMILIES,  # noqa: E402
+                            WHISPER_FAMILIES, Model, Plan)
 from npu_test.suites import serving  # noqa: E402
 
 
@@ -82,15 +83,18 @@ class Required(unittest.TestCase):
             Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
             Model(id="whisper-v3:turbo", family="whisper-v3", size=0.6e9, asr=True),
             Model(id="cohere-transcribe2:nano", family="cohere-transcribe2", size=0.9e9, asr=True),
+            Model(id="parakeet-tdt-v2:0.6b", family="parakeet-tdt-v2", size=0.6e9, asr=True),
             Model(id="gemma4-it:e2b", family="gemma4e", size=3e9, asr=True),
         )}
-        for tier in ("pr", "full"):
-            with self.subTest(tier=tier):
-                p = Plan(cat, tier, ["cohere-transcribe2"])
-                self.assertIn("cohere-transcribe2:nano", p.suite("whisper"))
-                self.assertNotIn("cohere-transcribe2:nano", p.suite("asr_chat"))
-                self.assertNotIn("cohere-transcribe2:nano", p.chat())
-        self.assertNotIn("cohere-transcribe2:nano", Plan(cat, "pr", []).suite("whisper"))
+        for family, tag in (("cohere-transcribe2", "cohere-transcribe2:nano"),
+                            ("parakeet-tdt-v2", "parakeet-tdt-v2:0.6b")):
+            for tier in ("pr", "full"):
+                with self.subTest(family=family, tier=tier):
+                    p = Plan(cat, tier, [family])
+                    self.assertIn(tag, p.suite("whisper"))
+                    self.assertNotIn(tag, p.suite("asr_chat"))
+                    self.assertNotIn(tag, p.chat())
+            self.assertNotIn(tag, Plan(cat, "pr", []).suite("whisper"))
 
     def test_reranking_models_join_the_rerank_suite_not_chat(self):
         """A reranking model is served alone and tested by the rerank suite:
@@ -340,6 +344,7 @@ class Whisper(unittest.TestCase):
         self.assertEqual(WHISPER_FAMILIES, {"whisper-v3", "whisper"})
         self.assertLessEqual(WHISPER_FAMILIES, TRANSCRIBE_FAMILIES)
         self.assertLessEqual(TRANSCRIBE_FAMILIES, NON_CHAT_FAMILIES)
+        self.assertLessEqual(ENGLISH_ONLY_FAMILIES, TRANSCRIBE_FAMILIES)
 
     def test_a_new_whisper_model_goes_to_the_whisper_suite_only(self):
         for tier in ("install", "pr", "full"):
