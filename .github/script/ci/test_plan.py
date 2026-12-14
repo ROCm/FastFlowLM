@@ -121,13 +121,29 @@ class Required(unittest.TestCase):
         self.assertEqual(plan(families=["d3"]).suite("api"), ["qwen3:0.6b"])
         # The full tier keeps its own list.
         self.assertNotIn("big:8b", plan("full", families=["big"]).suite("api"))
-        # A family PR_CHAT leaves out (None) still gets its smallest model here.
+        # A family PR_CHAT leaves out (None) adds none: another family's pick
+        # covers its engine, or it is too large, or it takes the runner down in
+        # api (gpt-oss, deepseek-r1). A qwen3 engine change runs qwen3:0.6b.
         cat = {m.id: m for m in (
             Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="qwen3-it:4b", family="qwen3-it", size=4e9),
+            Model(id="qwen3-tk:4b", family="qwen3-tk", size=4e9),
             Model(id="deepseek-r1-0528:8b", family="deepseek-r1-0528", size=5e9),
+            Model(id="deepseek-r1:8b", family="deepseek-r1", size=5e9),
+            Model(id="llama3.2:1b", family="llama3", size=1e9),
+            Model(id="gpt-oss:20b", family="gpt-oss", size=20e9),
+            Model(id="qwen4:80b", family="qwen4", size=45e9),
         )}
-        self.assertEqual(Plan(cat, "pr", ["deepseek-r1-0528"], host_os="windows").suite("api"),
-                         ["qwen3:0.6b", "deepseek-r1-0528:8b"])
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                qwen3 = ["qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"]
+                self.assertEqual(Plan(cat, "pr", qwen3, host_os=host).suite("api"), ["qwen3:0.6b"])
+                api = Plan(cat, "pr", ["gpt-oss", "deepseek-r1", "llama3", "qwen4"], host_os=host).suite("api")
+                self.assertIn("llama3.2:1b", api)
+                for m in ("gpt-oss:20b", "deepseek-r1:8b", "qwen4:80b"):
+                    self.assertNotIn(m, api)
+        # A model the change adds still runs api, whatever PR_CHAT says.
+        self.assertIn("gpt-oss:20b", Plan(cat, "pr", ["gpt-oss"], required=["gpt-oss:20b"]).suite("api"))
 
     def test_the_pr_tier_api_suite_runs_one_model_per_os(self):
         """Each OS runs the api suite with one of the two models; the full
@@ -263,7 +279,10 @@ class Decision(unittest.TestCase):
                 self.assertNotIn("d1:2b", p.suite("api"))
 
     def test_touching_d1_tests_every_d1_model(self):
-        self.assertEqual(decision_plan().suite("decision"), ["d3:lite"])
+        # Untouched, the pr tier tests one d3 and one d1 model: the server's
+        # /v1/systemone handler and the frontend branch on the contract.
+        self.assertEqual(decision_plan().suite("decision"), ["d3:lite", "d1-omni:600m"])
+        self.assertEqual(decision_plan("install").suite("decision"), ["d3:lite"])
         self.assertEqual(decision_plan(families=["d1"]).suite("decision"),
                          ["d3:lite", "d1-omni:600m", "d1:2b"])
 

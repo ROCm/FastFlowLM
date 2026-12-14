@@ -204,7 +204,9 @@ SUITE_MODELS = {
     },
     "decision": {
         "install": ["d3:lite"],
-        "pr": ["d3:lite"],
+        # d1 answers its own contract (/v1/systemone branches in the server,
+        # the frontend and the catalog), so the smallest d1 model stands for it.
+        "pr": ["d3:lite", "d1-omni:600m"],
         "full": None,  # every decision model (is_decision): d3, d1
     },
     "whisper": {
@@ -229,7 +231,10 @@ API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 # On the pr tier the api suite also tests, on both OSes, one model of each chat
 # family the change touches (--families): the family's PR_CHAT pick, else its
 # smallest NPU model, so a change to a family's frontend or engine meets the
-# OpenAI contract through that family. Families here add every model instead:
+# OpenAI contract through that family. A family PR_CHAT maps to None adds
+# none (its engine is covered by another family's pick, or it is too large;
+# gpt-oss and deepseek-r1 take the runner down in the api suite), so a qwen3
+# engine change runs api on qwen3:0.6b only. Families here add every model instead:
 # each pairs its target with a draft of its own, and speculative decoding is
 # where that contract broke before (#1252, #1347).
 API_EVERY_TOUCHED_MODEL = {"gemma4e-dflash", "gemma4e-dflash-flash"}
@@ -367,8 +372,9 @@ class Plan:
 
     def _api_touched(self) -> list[str]:
         """The pr tier's api models for the touched chat families: one per
-        family (PR_CHAT's pick, else its smallest model this backend runs),
-        every model of an API_EVERY_TOUCHED_MODEL family."""
+        family (PR_CHAT's pick, else its smallest model this backend runs;
+        none when PR_CHAT maps it to None), every model of an
+        API_EVERY_TOUCHED_MODEL family."""
         out = []
         for family in sorted(self.families):
             members = [m for m in self.catalog.values()
@@ -377,6 +383,12 @@ class Plan:
                 continue
             if family in API_EVERY_TOUCHED_MODEL:
                 out += [m.id for m in members]
+                continue
+            if family in PR_CHAT and PR_CHAT[family] is None:
+                # PR_CHAT leaves it out on purpose (another family's pick
+                # covers its engine, or it is too large to repeat through
+                # api; gpt-oss and deepseek-r1 also take the runner down there):
+                # the chat suite tests it, and api only a model the change adds.
                 continue
             pick = PR_CHAT.get(family)
             out.append(pick if pick in {m.id for m in members}
