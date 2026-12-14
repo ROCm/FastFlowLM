@@ -24,7 +24,9 @@ load; the block input and output stay in an NPU buffer between blocks. Features,
 stay on the host. On Linux (XRT) the greedy TDT loop runs on the array by default (`PARAKEET_DECODER=host` keeps it on
 the host; HRX and Windows use the host by default) (`npu/parakeet_tdt_dec_npu`, kernel `FLM_Xclbin/parakeet_tdt/dec_loop`): one launch runs many steps (LSTM,
 projector, joint, argmax, frame skip) and returns only tokens and durations. It uses the whole array, so it has its own
-hardware context next to the encoder's (each chunk switches twice). Each stage is its own function:
+hardware context next to the encoder's (each chunk switches twice). Instruction sequences are made on first use of a
+shape and cached: run B's (one per frame count) in the 8 most recently used, the decoder's launches in the 64 most
+recently used; a new shape costs about 0.5 ms (encoder) or 0.3 ms (decoder). Each stage is its own function:
 
 | stage | function |
 |---|---|

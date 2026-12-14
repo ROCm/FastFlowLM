@@ -20,6 +20,7 @@
 #include <tuple>
 
 #include "audio/parakeet_tdt_common.hpp"
+#include "npu/parakeet_tdt_lru.hpp"
 #include "npu/parakeet_tdt_npu_pack.hpp"
 #include "npu/parakeet_tdt_npu_seq.hpp"
 #include "npu_utils/npu_utils.hpp"
@@ -45,6 +46,7 @@ constexpr int OB_STEPS = 1, OB_STATE = 2, OB_END = 3, OB_LOGITS = 4;
 constexpr int FL_LOGITS = 1, FL_CTRL = 2;
 constexpr int R_END = 1, R_CAP = 2;
 constexpr int FRAME_BUCKET = 16;
+constexpr size_t SEQ_CACHE = 64;   // launch sequences kept (one per launch_key; path e uses at most 48)
 constexpr size_t IN_RECS = 1 + parakeet_tdt_dec_npu::max_forced_steps + 16;
 constexpr size_t OUT_BLOCKS = parakeet_tdt_dec_npu::max_forced_steps + 1;
 
@@ -388,7 +390,7 @@ struct parakeet_tdt_dec_npu::Impl {
         std::unique_ptr<xrt::run> run;
 #endif
     };
-    std::map<launch_key, seq_t> seqs;
+    parakeet_tdt_lru::cache<launch_key, seq_t> seqs{SEQ_CACHE};
     std::vector<uint16_t> enc;   // the chunk's joint_enc, bf16
     timing t;
     long launch_count = 0, abort_launch = -1;
@@ -398,8 +400,7 @@ struct parakeet_tdt_dec_npu::Impl {
     bool ctrl() const { return p != path::b; }
 
     seq_t& get(const launch_key& k) {
-        auto it = seqs.find(k);
-        if (it != seqs.end()) return it->second;
+        if (seq_t* hit = seqs.find(k)) return *hit;
         const auto t0 = clk::now();
         seq_t s;
         s.app = std::make_unique<npu_app>(mgr->create_app());
@@ -408,7 +409,7 @@ struct parakeet_tdt_dec_npu::Impl {
         s.run = std::make_unique<xrt::run>(s.app->create_run(W, in, out));
 #endif
         t.setup += since(t0);
-        return seqs.emplace(k, std::move(s)).first->second;
+        return seqs.put(k, std::move(s));
     }
 
     template <class Run>

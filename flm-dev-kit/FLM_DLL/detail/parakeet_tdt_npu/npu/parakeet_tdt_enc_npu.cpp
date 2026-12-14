@@ -10,11 +10,11 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
-#include <map>
 #include <stdexcept>
 #include <thread>
 
 #include "audio/parakeet_tdt_common.hpp"
+#include "npu/parakeet_tdt_lru.hpp"
 #include "npu/parakeet_tdt_npu_pack.hpp"
 #include "npu/parakeet_tdt_npu_seq.hpp"
 #include "npu_utils/npu_utils.hpp"
@@ -28,6 +28,7 @@ using clk = std::chrono::steady_clock;
 double since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
 
 constexpr int D = 1024, FF = 4096;
+constexpr size_t APP_B_CACHE = 8;   // run B apps kept (one per frame count T)
 enum { FF1U, FF1D, QKV, O, PW1, PW2, FF2U, FF2D, NPROD };
 struct prod_info {
     int K, N;
@@ -83,7 +84,7 @@ struct parakeet_tdt_enc_npu::Impl {
     size_t g0[NPROD + 1] = {}, stream_chunks = 0, w_layer = 0;
     std::vector<std::vector<float>> R;   // per block: the position projection of the 2 max_frames - 1 positions
     std::unique_ptr<npu_app> app_a[sq::MAX_STRIPS + 1];
-    std::map<int, std::unique_ptr<npu_app>> app_b;   // per T (the conv pass zeroes rows >= T)
+    parakeet_tdt_lru::cache<int, std::unique_ptr<npu_app>> app_b{APP_B_CACHE};   // per T (the conv pass zeroes rows >= T)
     std::vector<float> x, qkv, ctx;
     std::vector<uint16_t> ctx_b;
     timing t;
@@ -167,8 +168,7 @@ struct parakeet_tdt_enc_npu::Impl {
     /// run B of T rows: o (x loaded), residual + LN conv, pw1, conv pass, pw2, residual + LN ff2, ff2 up + down,
     /// residual 0.5 + LN out -> the block output slab
     npu_app& run_b_app(int T) {
-        auto it = app_b.find(T);
-        if (it != app_b.end()) return *it->second;
+        if (std::unique_ptr<npu_app>* hit = app_b.find(T)) return **hit;
         const uint32_t S = strips_for(T), SP = sq::ln_strips(S);
         auto a = std::make_unique<npu_app>(mgr->create_app());
         sq::flow_t f(a->seq(), S, 8 * OUT_MAX / 4);
@@ -179,7 +179,7 @@ struct parakeet_tdt_enc_npu::Impl {
                     ln_pass(4, 3, 0.5f, SL_RA, SL_Y, SL_IO, SP)};
         const uint32_t pitch = sq::bfp16_bytes(D, S);
         f.gen(true, pitch, sq::MT_XA, pitch, 0, 0, 0);
-        return *app_b.emplace(T, std::move(a)).first->second;
+        return *app_b.put(T, std::move(a));
     }
 
     template <class Run>
