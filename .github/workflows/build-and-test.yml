@@ -709,8 +709,11 @@ jobs:
   # can require its success: a skipped gate never counts as passed.
   #
   # Trusted means, on a pull request: its branch is in this repository, not
-  # a fork, and neither its author nor whoever triggered this run is a bot
-  # (vars.CI_TRUST_MODE unset or same-repo, the default); or, in either
+  # a fork, its author and whoever triggered this run both have write access
+  # to this repository (asked of the API; a failed call means no), and it
+  # is not a bot's run: neither of them is a bot and the branch is not
+  # dependabot/* (vars.CI_TRUST_MODE unset or same-repo, the default); or,
+  # in either
   # mode, its branch is in this repository and both its author and whoever
   # triggered this run (a push by someone else to the branch, or "Re-run all
   # jobs") are on NPU_TRUSTED. A fork's pull request is never trusted: it
@@ -720,14 +723,16 @@ jobs:
   # back to the list alone; an unknown value counts as list. The list mode
   # is to be watched until 2026-12-27 and deleted by 2027-01-10.
   #
-  # Why a branch in this repository is enough: only someone with write
-  # access can push one, and they can already run anything on these runners
-  # (a workflow of their own on push, or this file edited), so asking them
-  # for approval protects nothing. Who triggered the run does not change
-  # that: a push to the branch and "Re-run all jobs" need write access too,
-  # and a pull request opened or reopened by anyone else runs the same
-  # commits. head.repo comes from GitHub's event, not from the pull
-  # request's files. This holds for pull_request, where a fork's run gets a
+  # Why this is enough: someone with write access can already run anything
+  # on these runners (a workflow of their own on push, or this file
+  # edited), so asking them for approval protects nothing. A branch in this
+  # repository is not enough by itself: anyone who can read the repository
+  # can open a pull request from any of its branches, a bot's included
+  # (dependabot/*), so its author needs write access too, and so does
+  # whoever triggered the run (a push to the branch and "Re-run all jobs"
+  # need it anyway; reopening someone else's pull request needs only
+  # triage, which is not enough here). head.repo, head.ref and the logins
+  # come from GitHub's event, not from the pull request's files. This holds for pull_request, where a fork's run gets a
   # read-only token and no secrets; do not move this workflow to
   # pull_request_target. Bots are left to the list (none is on it):
   # Dependabot pushes branches here whose action updates nobody with write
@@ -770,24 +775,36 @@ jobs:
           AUTHOR_TRUSTED: ${{ contains(fromJSON(env.NPU_TRUSTED), github.event.pull_request.user.login) }}
           ACTOR_TRUSTED: ${{ contains(fromJSON(env.NPU_TRUSTED), github.triggering_actor) }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           trusted=false
           case "${MODE}" in
             list|same-repo) ;;
             *) echo "::warning::CI_TRUST_MODE '${MODE}' is neither list nor same-repo: using list"; MODE=list ;;
           esac
+          # Succeeds when the login has write, maintain or admin on this
+          # repository; anything else, a failed call included, does not.
+          can_push() {
+            local p
+            p=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/$1/permission" --jq .permission 2>/dev/null) || p=error
+            echo "Permission of $1: ${p}"
+            case "${p}" in admin|write) return 0 ;; *) return 1 ;; esac
+          }
           if [ "${IS_PR}" = "true" ]; then
             bot=false
             case "${AUTHOR}" in *"[bot]") bot=true ;; esac
             case "${ACTOR}" in *"[bot]") bot=true ;; esac
+            case "${HEAD_REF}" in dependabot/*) bot=true ;; esac
             if [ "${AUTHOR_TYPE}" = "Bot" ]; then bot=true; fi
             if [ "${AUTHOR_TRUSTED}" = "true" ] && [ "${ACTOR_TRUSTED}" = "true" ] && [ "${SAME_REPO}" = "true" ]; then
               trusted=true
-            elif [ "${MODE}" = "same-repo" ] && [ "${SAME_REPO}" = "true" ] && [ "${bot}" = "false" ]; then
+            elif [ "${MODE}" = "same-repo" ] && [ "${SAME_REPO}" = "true" ] && [ "${bot}" = "false" ] \
+                 && can_push "${AUTHOR}" && { [ "${ACTOR}" = "${AUTHOR}" ] || can_push "${ACTOR}"; }; then
               trusted=true
             fi
             echo "Mode ${MODE}; author ${AUTHOR} (${AUTHOR_TYPE}) trusted: ${AUTHOR_TRUSTED};" \
-                 "triggered by ${ACTOR}, trusted: ${ACTOR_TRUSTED}; bot: ${bot};" \
+                 "triggered by ${ACTOR}, trusted: ${ACTOR_TRUSTED}; bot: ${bot} (branch ${HEAD_REF});" \
                  "branch in this repository: ${SAME_REPO} -> trusted: ${trusted}"
           else
             # A gated dispatch (or push) has no author or fork: the one
