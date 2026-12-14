@@ -139,6 +139,12 @@ class Workflow(unittest.TestCase):
             self.assertIn(f"${{{{ needs.{name}.result }}}}", verdict)
         self.assertIn("needs.changes.outputs.install-tests == 'true'", self.job("npu-approve"))
 
+    def test_msi_smoke_on_a_pull_request_follows_msi(self):
+        self.assertIn("msi: ${{ steps.detect.outputs.msi }}", self.job("changes"))
+        body = self.job("msi-smoke")
+        self.assertIn("(github.event_name != 'pull_request' || needs.changes.outputs.msi != 'false')", body)
+        self.assertIn("${{ needs.msi-smoke.result }}", self.job("summary"))
+
     def test_weekly_runs_no_dev_kit_job(self):
         for name in ("devkit-engines-main", "devkit-xclbins-main", "devkit-bench-nightly"):
             self.assertIn("needs.changes.outputs.weekly != 'true'", self.job(name))

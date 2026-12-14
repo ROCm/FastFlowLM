@@ -500,7 +500,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "summary"])
+                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -2323,6 +2323,38 @@ class DebInputs(unittest.TestCase):
         self.assertEqual((out["run_tests"], out["suites"], out["hipep"], out["devkit"]),
                          ("true", "none", "false", "false"))
         self.assertIn("packaging only", out["summary"])
+
+
+class MsiInputs(unittest.TestCase):
+    """msi: a pull request smoke-tests its MSI on a hosted runner only when
+    an MSI input changed (MSI_INPUTS); every other run always does."""
+
+    def test_msi_inputs_smoke_test_the_msi(self):
+        for f in ("src/wix/flm.wxs", "src/wix/get_files.bat", "src/inno/get_files.bat", "src/inno/terms.rtf",
+                  "src/inno/logo.ico", "LICENSE_BINARY.txt", "THIRD_PARTY_NOTICES.txt",
+                  ".github/workflows/win-build.yml", ".github/actions/win-build/action.yml",
+                  ".github/actions/win-msi/action.yml", ".github/actions/sign-msi/action.yml",
+                  ".github/actions/remove-package/action.yml", ".github/script/ci/msi_smoke.py",
+                  ".github/script/ci/test_msi_smoke.py"):
+            with self.subTest(f=f):
+                self.assertEqual(cli("--files", f)["msi"], "true")
+
+    def test_other_changes_do_not(self):
+        for files in (("src/server/server.cpp",), ("src/CMakeLists.txt",), ("debian/control",),
+                      ("src/inno/flm.iss",), ("src/lib/xrt/libqwen3_npu.so",),
+                      (".github/workflows/build-and-test.yml",), ("docs/index.md",),
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",)):
+            with self.subTest(files=files):
+                self.assertEqual(cli("--files", *files)["msi"], "false")
+
+    def test_unknown_or_no_files_smoke_test_it(self):
+        self.assertTrue(changes.decide(None).msi)
+        self.assertTrue(changes.decide([]).msi)
+        self.assertEqual(cli("--files")["msi"], "true")
+
+    def test_swap_verified_smoke_tests_nothing(self):
+        out = cli("--files", "src/wix/flm.wxs", "src/lib/xrt/libqwen3_npu.so", "--swap-verified", "true")
+        self.assertEqual(out["msi"], "false")
 
 
 if __name__ == "__main__":

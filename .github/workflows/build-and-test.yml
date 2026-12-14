@@ -135,10 +135,11 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # install tests, and no product suite, HIPEP, dev-kit build or bench. The
 # install tests (install-*) run only there, on a release and on a dispatch
 # with tier install, and only when the repository variable
-# FLM_INSTALL_TESTS is "true". Every MSI a run builds (Windows XRT, when
-# product code changed) gets the MSI smoke test (msi-smoke) on a
-# GitHub-hosted runner instead: installed, checked and uninstalled, with no
-# NPU.
+# FLM_INSTALL_TESTS is "true". The MSI a push, the nightly, the weekly run,
+# a dispatch or a release builds (Windows XRT, when product code changed)
+# gets the MSI smoke test (msi-smoke) on a GitHub-hosted runner instead:
+# installed, checked and uninstalled, with no NPU; a pull request's MSI only
+# when an MSI input changed (changes.py msi).
 #
 # release.yml calls this with release: true before publishing a tag.
 on:
@@ -272,6 +273,9 @@ jobs:
       weekly: ${{ steps.packaging.outputs.weekly }}
       deb: ${{ steps.packaging.outputs.deb }}
       install-tests: ${{ steps.packaging.outputs.install-tests }}
+      # changes.py msi: a pull request smoke-tests its MSI only when an MSI
+      # input changed (empty: no answer, so it does).
+      msi: ${{ steps.detect.outputs.msi }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1937,8 +1941,9 @@ jobs:
           mode: ${{ steps.package.outputs.mode }}
           path: package
 
-  # The MSI smoke test (.github/script/ci/msi_smoke.py), for every MSI the
-  # run builds: on a GitHub-hosted Windows runner (elevated, nothing
+  # The MSI smoke test (.github/script/ci/msi_smoke.py), for every MSI a
+  # push, the nightly, the weekly run, a dispatch or a release builds, and
+  # on a pull request when an MSI input changed (changes msi): on a GitHub-hosted Windows runner (elevated, nothing
   # installed), the MSI is installed silently, its files, machine PATH entry
   # (exactly one), FLM_SERVE_PORT and per-user FLM_MODEL_PATH are checked,
   # flm version must run, and the uninstall must remove them again. It
@@ -1953,7 +1958,8 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
       && needs.build-win-xrt.result == 'success'
-      && needs.changes.outputs.run == 'true' }}
+      && needs.changes.outputs.run == 'true'
+      && (github.event_name != 'pull_request' || needs.changes.outputs.msi != 'false') }}
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
