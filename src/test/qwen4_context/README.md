@@ -311,3 +311,14 @@ semantic progression, subject to operational and environmental qualification.
 Request-scoped stock statistics prove verification even at zero accepted draft
 length; they do not disclose the cycle count or prove target-state equivalence.
 Do not revise this grammar in response to future model output.
+
+For the shipped seven-depth synthetic experiment, use `python3 src/test/qwen4_context/retrieval_fixture.py` with the same bundle, budget and
+supervision arguments as the baseline, plus `--workload prose --no-boundaries`
+(without `--warm`). Repetition *i* uses fixture seed 41 + *i* at depths 1, 10,
+25, 50, 75, 90 and 99 percent; request seed is a separate generation setting.
+The benchmark checkout need not be the runtime checkout: retain the build's
+commit in the local Git object database and its trusted, read-only artifact lock.
+Catalogs, engine and overlays are verified against that commit's blobs, not
+against the benchmark HEAD. The manifest separates build metadata from runner
+revision, dirty state, executed module and generator hashes, evaluator versions,
+tokenizer and renderer identity. A local lock is not upstream build certification.

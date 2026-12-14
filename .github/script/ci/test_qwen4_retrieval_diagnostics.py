@@ -189,7 +189,8 @@ class ResponseEvidence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
 
-            def fake_main(_):
+            def fake_main(_, *, experiment):
+                self.assertEqual(experiment["progression"], "synthetic-associations-v3")
                 selected, = bench.plan()
                 row = bench.run_case(SimpleNamespace(out=out), selected)
                 self.assertEqual(row["status"], "retrieval_incorrect")

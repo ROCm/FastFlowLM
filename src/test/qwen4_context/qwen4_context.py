@@ -304,6 +304,7 @@ def assess(case, result, log):
     return {"status": status, "reason": reason, "observed_mode": observed,
             "prompt_tokens": prompt if type(prompt) is int else None, "cached_tokens": cached if type(cached) is int else None,
             "generated_tokens": generated if type(generated) is int else None,
+            "generation_sha256": result.get("generation_sha256"),
             "finish_reason": finish if isinstance(finish, str) else None, "timings_s": timings, "rates_tps": rates,
             "visible_text_sha256": result["visible_text_sha256"],
             "speculation": {"verification_evidence": bool(acceptance), "verification_cycles": None,
@@ -352,7 +353,7 @@ def pair_disposition(pair):
         return "ineligible_execution"
     a, b = pair
     # Configuration binds target artifacts, generation policy and tokenizer; payload excludes only the local tag.
-    identity = (*GROUP_FIELDS, "rendered_id_sha256", "payload_sha256", "prompt_evidence", "observed_context_capacity")
+    identity = (*GROUP_FIELDS, "rendered_id_sha256", "payload_sha256", "prompt_evidence", "observed_context_capacity", "generation_sha256")
     if any(a.get(k) is None or a[k] != b.get(k) for k in identity):
         return "different_or_unknown_configuration"
     counts = ("prompt_tokens", "rendered_prompt_tokens", "cached_tokens", "generated_tokens")
@@ -609,20 +610,31 @@ def pinned_package(tag, path, catalog, entries, *, direct=False):
     return meta, files
 
 
+def check_runtime_blob(revision, relative, path):
+    expected = git("rev-parse", "--verify", f"{revision}:{relative}")
+    if expected != file_hash(path, "sha1", git_blob=True):
+        raise Problem("blocked", f"artifact differs from pinned runtime source: {relative}")
+
+
+def runner_identity(experiment):
+    modules = [Path(__file__), Path(__file__).with_name("memory_pressure.py")]
+    return {**repository(), "modules_sha256": {p.name: file_hash(p) for p in modules},
+            "experiment": experiment or {"generator": "exact_prompt", "version": 1}}
+
+
 def verify_bundle(args, binary_sha):
     lock = json.loads(args.artifact_lock.read_text())
     revision = lock.get("source_sha")
     runtime = lock.get("runtime")
-    if revision != git("rev-parse", "HEAD") or runtime not in {"xrt", "hrx"} or lock.get("binary_sha256") != binary_sha:
+    if (not re.fullmatch("[0-9a-f]{40}", str(revision)) or git("cat-file", "-t", revision) != "commit" or
+            runtime not in {"xrt", "hrx"} or lock.get("binary_sha256") != binary_sha):
         raise Problem("blocked", "binary, source revision or runtime differs from the artifact lock")
     catalog, entries = {}, {}
     hashes = {}
     for name, result in (("model_list.json", catalog), ("model_info.json", entries)):
-        stock = ROOT / "src" / name
         candidate = args.assets / name
         hashes[name] = file_hash(candidate)
-        if hashes[name] != file_hash(stock) or git("diff", "HEAD", "--", f"src/{name}") != "":
-            raise Problem("blocked", f"bundle {name} differs from the pinned checkout")
+        check_runtime_blob(revision, f"src/{name}", candidate)
         result.update(json.loads(candidate.read_text()))
     direct = getattr(args, "direct_model_hash", False)
     _, base = pinned_package(BASE, args.target_dir, catalog, entries, direct=direct)
@@ -632,11 +644,10 @@ def verify_bundle(args, binary_sha):
     for name in OVERLAYS:
         rel = Path("xclbins") / folder / name
         actual = file_hash(args.assets / rel)
-        if actual != file_hash(ROOT / "src" / rel) or git("diff", "HEAD", "--", str(Path("src") / rel)) != "":
-            raise Problem("blocked", f"bundle {name} differs from the shipped overlay")
+        check_runtime_blob(revision, Path("src") / rel, args.assets / rel)
         overlays[name] = actual
     libraries = verify_libraries(lock, runtime)
-    return {"source_sha": revision, "runtime": runtime, "binary_sha256": binary_sha,
+    return {"source_sha": revision, "artifact_lock_sha256": file_hash(args.artifact_lock), "runtime": runtime, "binary_sha256": binary_sha,
             "catalog_sha256": hashes, "target": {"tag": BASE, "files": base},
             "draft": {"tag": DRAFT, "files": draft}, "overlay_folder": folder,
             "overlays_sha256": overlays, "prefill_chunk": draft_meta["max_prefill_len"],
@@ -662,8 +673,7 @@ def verify_libraries(lock, runtime):
     if len(engines) != 1 or not any(p.name.startswith(prefix) for p in libraries):
         raise Problem("blocked", "lock must include the Qwen4 engine and selected runtime libraries")
     stock = Path("src/lib") / runtime / ENGINE
-    if libraries[engines[0]] != file_hash(ROOT / stock) or git("diff", "HEAD", "--", str(stock)) != "":
-        raise Problem("blocked", "locked Qwen4 engine differs from the shipped engine")
+    check_runtime_blob(lock["source_sha"], stock, engines[0])
     return libraries
 
 
@@ -876,7 +886,9 @@ def request(server, port, path, body, stream=False, *, response_capture=None):
                     server.check()
                     yield line
 
-            return read_stream(lines(), start, first_token=lambda: server.set_stage("decode"))
+            result = read_stream(lines(), start, first_token=lambda: server.set_stage("decode"))
+            result["generation_sha256"] = digest({k: v for k, v in body.items() if k not in {"model", "messages"}})
+            return result
         data = response.read(8 * 1024 * 1024 + 1)
         record("body", data)
         server.check()
@@ -1216,6 +1228,7 @@ def add_evidence(stream, samples, row):
 def run_sweep(args, cases, prepared, groups, manifest, stream):
     samples = []
     config = digest({"bundle": manifest["bundle"], "policy": manifest["policy"],
+                     "runner": manifest["benchmark_runner"], "renderer": manifest.get("offline_template_renderer"),
                      "threads": manifest["host"]["thread_environment"],
                      "tokenizer": manifest["offline_tokenizer_version"]}) if prepared else None
     stop = None
@@ -1231,16 +1244,16 @@ def run_sweep(args, cases, prepared, groups, manifest, stream):
     return samples
 
 
-def main(argv=None):
+def main(argv=None, *, experiment=None):
     with operator_signals():
-        return _main(argv)
+        return _main(argv, experiment)
 
 
-def _main(argv):
+def _main(argv, experiment):
     args, cases = arguments(argv)
     groups = cgroups(args.enclosing_cgroup)
     manifest = {"schema_version": 1, "status": "planned", "reason": "plan only; --execute was not provided",
-                "repository": repository(), "cases": [asdict(c) for c in cases],
+                "benchmark_runner": runner_identity(experiment), "cases": [asdict(c) for c in cases],
                 "host": host_manifest(args.out, groups),
                 "policy": {"seed": args.seed, "prompt_generator_version": 1, "sampling": SAMPLING,
                            "model": DRAFT, "cold_prefix_slots": 0, "warm_prefix_slots": 1,

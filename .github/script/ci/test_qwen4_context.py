@@ -108,7 +108,7 @@ class StreamEvidence(unittest.TestCase):
     def test_pairs_never_mix_prompt_or_configuration(self):
         case = {"pair_id": "case", "kind": "cold", "workload": "code", "context": 1024,
                 "status": "ok", "rendered_id_sha256": "ids", "payload_sha256": "prompt",
-                "prompt_evidence": "native", "prompt_tokens": 992, "rendered_prompt_tokens": 992,
+                "generation_sha256": "sampling", "prompt_evidence": "native", "prompt_tokens": 992, "rendered_prompt_tokens": 992,
                 "output_budget": 32, "generated_tokens": 32, "cached_tokens": 0, "finish_reason": "length",
                 "observed_context_capacity": 1024, "configuration_sha256": "same", "timings_s": {"completion": 2.0}}
         plain, spec = [dict(case, requested_mode=mode, observed_mode=mode) for mode in ("plain", "spec")]
@@ -178,6 +178,22 @@ class Cli(unittest.TestCase):
                 text = (out / "manifest.json").read_text()
                 self.assertEqual(json.loads(text)["status"], status)
                 self.assertNotIn(str(root), text)
+
+    def test_runner_and_pinned_build_are_independent(self):
+        commit = bench.git("rev-parse", "HEAD~1")
+        if not commit:
+            self.skipTest("requires Git history for two distinct revisions")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "catalog"
+            relative = "src/model_list.json"
+            path.write_bytes(subprocess.check_output(["git", "show", f"{commit}:{relative}"], cwd=bench.ROOT))
+            bench.check_runtime_blob(commit, relative, path)
+            path.write_text("changed")
+            with self.assertRaises(bench.Problem):
+                bench.check_runtime_blob(commit, relative, path)
+        runner = bench.runner_identity(None)
+        self.assertEqual(runner["sha"], bench.git("rev-parse", "HEAD"))
+        self.assertEqual(runner["modules_sha256"][RUNNER.name], bench.file_hash(RUNNER))
 
     def test_pinned_small_blob_and_lfs_file_are_both_checked(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -2,6 +2,7 @@
 
 import hashlib
 import http.client
+import inspect
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -196,6 +197,12 @@ def run_synthetic(argv, build_prompt, tokenizer_from_file):
 
     harness.plan, harness.exact_prompt, harness.measure, harness.run_case = select, prompt, measure_retrieval, qualify
     try:
-        return harness.main(argv)
+        modules = [Path(__file__), *(Path(m.__file__) for m in (semantics, semantics_v2, semantics_v3))]
+        fixture = Path(inspect.getsourcefile(build_prompt))
+        experiment = {"generator": build_prompt.__qualname__, "generator_sha256": harness.file_hash(fixture),
+                      "fixture_seed_rule": "41 + repetition", "evaluators": ["strict", semantics.VERSION,
+                          semantics_v2.VERSION, semantics_v3.VERSION], "progression": semantics_v3.VERSION,
+                      "modules_sha256": {p.name: harness.file_hash(p) for p in modules}}
+        return harness.main(argv, experiment=experiment)
     finally:
         harness.plan, harness.exact_prompt, harness.measure, harness.run_case = plan, exact_prompt, measure, run_case
