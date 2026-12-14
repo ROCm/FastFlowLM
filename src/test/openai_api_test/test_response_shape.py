@@ -33,7 +33,7 @@ from fixtures import WEATHER_TOOLS, function_choice, user
 PROMPT = "In one short sentence, what is the capital of France?"
 
 
-@case
+@case(tier="core")
 def nonstream_message(api: Api) -> None:
     """A plain answer has role, string content and a usage block that adds up."""
     resp = api.post(api.body(user(PROMPT), max_tokens=64))
@@ -53,7 +53,7 @@ def nonstream_message(api: Api) -> None:
            f"usage does not add up: {usage}")
 
 
-@case
+@case(tier="variant")
 def stream_without_usage(api: Api) -> None:
     """Without include_usage no chunk carries a usage key."""
     s = api.ok_stream(api.body(user(PROMPT), max_tokens=64))
@@ -62,7 +62,7 @@ def stream_without_usage(api: Api) -> None:
     expect(folded.finish_reason in ("stop", "length"), f"finish_reason {folded.finish_reason!r}")
 
 
-@case
+@case(tier="variant")
 def stream_with_usage(api: Api) -> None:
     """include_usage puts usage: null on every chunk and the totals on a last, choice-less chunk."""
     s = api.ok_stream(api.body(user(PROMPT), max_tokens=64, stream_options={"include_usage": True}))
@@ -74,7 +74,7 @@ def stream_with_usage(api: Api) -> None:
     expect(folded.usage["completion_tokens"] > 0, f"usage reports no completion tokens: {folded.usage}")
 
 
-@case
+@case(tier="variant")
 def length_finish(api: Api) -> None:
     """Running out of max_tokens reports finish_reason "length" in both modes."""
     body = api.body(user("Count from 1 to 100, separated by commas."), max_tokens=8)
@@ -84,7 +84,7 @@ def length_finish(api: Api) -> None:
     expect(folded.finish_reason == "length", f"stream finish_reason is {folded.finish_reason!r}")
 
 
-@case
+@case(tier="variant")
 def text_completion_shape(api: Api) -> None:
     """Legacy text completions use cmpl IDs and full choices, including the finish chunk."""
     url = api.completions_url()
@@ -118,14 +118,14 @@ def text_completion_shape(api: Api) -> None:
            f"expected a final choice-less usage chunk: {usage}")
 
 
-@case
+@case(tier="core")
 def stream_matches_nonstream(api: Api) -> None:
     """Greedy streaming and non-streaming answers are the same text."""
     body = api.body(user("Name three primary colors, comma separated."), max_tokens=48)
     flm_api.assert_parity(api, body, lambda m: (m["reasoning_content"], m["content"]))
 
 
-@case
+@case(tier="core")
 def stream_matches_nonstream_tools(api: Api) -> None:
     """With a forced call, both modes return the same call name and arguments."""
     body = api.body(user("What's the weather in Paris?"), tools=WEATHER_TOOLS,
@@ -139,8 +139,9 @@ def stream_matches_nonstream_tools(api: Api) -> None:
 # (qwen2.5-it-oga-hipep:14b, qwen3.8-oga-hipep:27b).
 EXACT_RETRY_FAMILIES = ("qwen2", "qwen3.5")
 # These do not yet: Gemma3 on a text-only prompt, Gemma4e (gemma4-it-oga-hipep:26b-a4b) with thinking
-# off. An exact retry there replays the prompt (cached_tokens 0). Follow-up of WP-33.
-EXACT_RETRY_MISSING_FAMILIES = ("gemma3", "gemma4e")
+# off, MiniCPM-V 4.7 (minicpm-v-4.7-oga-hipep:1b). An exact retry there replays the prompt
+# (cached_tokens 0). Follow-up of WP-33.
+EXACT_RETRY_MISSING_FAMILIES = ("gemma3", "gemma4e", "minicpm-v-4.7")
 # Not known either way: the cases have not run on a model of these families.
 EXACT_RETRY_UNVERIFIED_FAMILIES = ("gemma4-12b", "gpt-oss", "laguna", "nemotron-h", "step3.5")
 # check_exact_retry_families.py (CPU CI) holds the three lists to the catalog: every family with an
@@ -212,7 +213,7 @@ def _check_retry_usage(
     return prompt_tokens
 
 
-@case
+@case(tier="core")
 def exact_retry_reuses_prompt(api: Api) -> None:
     """Single-slot exact retries (JSON and SSE include_usage) reuse the full prompt."""
     _require_oga_exact_retry(api)
@@ -245,7 +246,7 @@ def exact_retry_reuses_prompt(api: Api) -> None:
     )
 
 
-@case
+@case(tier="full")
 def exact_retry_multi_chunk_reuses_prompt(api: Api) -> None:
     """A >4,096-token prompt (spanning default 4,096-token prefill chunks) reuses the full prompt on retry.
 
@@ -284,7 +285,7 @@ def exact_retry_multi_chunk_reuses_prompt(api: Api) -> None:
     )
 
 
-@case
+@case(tier="full")
 def exact_retry_interleaved_aba_reuses_prompt(api: Api) -> None:
     """Interleaved A/B/A exact retry reuses slot A when the server is configured with >= 2 effective slots."""
     _require_oga_exact_retry(api)

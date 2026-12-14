@@ -1,4 +1,4 @@
-"""Whisper through /v1/audio/transcriptions, and chat models fed audio.
+"""Transcription models (Whisper, Cohere Transcribe) through /v1/audio/transcriptions, and chat models fed audio.
 
 Runs the FLEURS evaluation set in assets/asr_eval/ and scores it: WER per set
 (CER for ja and zh) against human transcripts, NFKC-normalised, each file's
@@ -7,7 +7,7 @@ set, plus a pooled rate over every set. Around that it checks feature groups:
 
     verbose_json     segments ordered, inside the clip, non-empty, joining into
                      the text; duration equal to the clip length
-    timestamp_rules  segments never overlap; the first starts within 1 s
+    timestamp_rules  segments never overlap; Whisper's first starts within 1 s
     window_tail      no phrase repeated across 30 s window boundaries
     language         forcing the language is honoured; unknown codes rejected
     prompt           a prompt naming proper nouns does not hurt and helps them
@@ -18,8 +18,10 @@ only warn: window_tail because main's HRX build loops on long-form audio,
 language and quiet_log because main never required them.
 
 The eval set is chosen by tier: install sends 2 en-short clips and skips the
-groups that cost extra requests; pr sends every en-short clip and the first 3
-of every other set; full (or --asr-full) sends all 84.
+groups that cost extra requests; pr sends every en-short clip, the en-long
+clips and the first 3 of one FLEURS set (PR_SETS), which also bounds the
+forced-language checks to that language; full (or --asr-full, which a change
+to speech-recognition code sets) sends all 84.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from pathlib import Path
 
 from ..client import HttpError, is_timeout
 from ..harness import ServerGone, expect, skip, warn
+from ..plan import WHISPER_FAMILIES
 
 NAME = "asr"
 DESCRIPTION = "Whisper transcription accuracy and features, and chat models fed audio"
@@ -62,7 +65,16 @@ POOLED_TOLERANCE = 0.02
 SET_TOLERANCE = 0.05
 SET_CHECK_MIN_FILES = 10
 PR_CLIPS_PER_SET = 3
+# The sets the pr tier sends besides en-short, PR_CLIPS_PER_SET clips each.
+# zh-fleurs keeps one non-English language (and its forced-language check)
+# and the character error rate; the other FLEURS languages and en-longform
+# run on the full tier and on a change to speech recognition (--asr-full).
+PR_SETS = ("en-long", "zh-fleurs")
 INSTALL_CLIPS = 2
+# The eval sets the pr tier sends, whose cases are core; the others are full
+# (a --asr-full run selects them, as it sends their clips). en-long is
+# runtime-sensitive: the HRX build loops on long audio (#792).
+CORE_SETS = ("en-short",) + PR_SETS
 # A sanity bound that holds on every platform (main is at 8-10% on en-short),
 # so a broken decoder fails even when no expected.json row is given.
 EN_SHORT_MAX_WER = 0.5
@@ -149,7 +161,7 @@ def select_items(manifest_items: list[dict], tier: str, full: bool) -> list[dict
         if tier == "install":
             keep = name == "en-short" and taken[name] < INSTALL_CLIPS
         else:
-            keep = name == "en-short" or taken[name] < PR_CLIPS_PER_SET
+            keep = name == "en-short" or (name in PR_SETS and taken[name] < PR_CLIPS_PER_SET)
         if keep:
             taken[name] += 1
             out.append(item)
@@ -191,8 +203,9 @@ class WhisperRun:
         self.segment_failures: Counter = Counter()
         self.verbose_items = 0
 
-    def case(self, name: str):
-        return self.ctx.case(NAME, name, self.model, self.server)
+    def case(self, name: str, **tags):
+        """One case of this model; tags as Context.case (tier=... at least)."""
+        return self.ctx.case(NAME, name, self.model, self.server, **tags)
 
     def path(self, item: dict) -> Path:
         return self.ctx.asset(f"asr_eval/{item['file']}")
@@ -207,7 +220,8 @@ class WhisperRun:
             item = next((i for i in self.items if i["set"] == "en-long"), self.items[0])
         path = self.path(item)
         plain = verbose = None
-        with self.case("formats") as case:
+        with self.case("formats", tier="variant") as case:
+            case.gate()
             case.data["file"] = item["file"]
             plain, _ = transcribe(self.client, self.model, path, response_format="json")
             text = plain.get("text") or ""
@@ -217,7 +231,8 @@ class WhisperRun:
                    f"default format returns {', '.join(sorted(default))}, not model and text")
             ok, detail = same_text(text, default.get("text") or "")
             expect(ok, f"default text differs from json: {detail}")
-        with self.case("verbose-json") as case:
+        with self.case("verbose-json", tier="variant") as case:
+            case.gate()
             case.data["file"] = item["file"]
             if plain is None:
                 skip("the json request failed")
@@ -233,6 +248,9 @@ class WhisperRun:
         """Tallies the verbose_json and timestamp_rules problems of one response."""
         segments = body.get("segments") or []
         text = body.get("text") or ""
+        # Whisper's first timestamp opens its window (0 s); other models time
+        # the first word, which may follow seconds of silence
+        whisper = self.ctx.plan.model(self.model).family in WHISPER_FAMILIES
         problems = {
             ("verbose_json", "duration is the clip length"):
                 not isinstance(body.get("duration"), (int, float))
@@ -251,14 +269,16 @@ class WhisperRun:
             ("timestamp_rules", "segments never overlap"):
                 any(b["start"] < a["end"] - 0.005 for a, b in zip(segments, segments[1:])),
             ("timestamp_rules", "first segment starts within 1 s"):
-                bool(segments) and segments[0]["start"] > 1.0,
+                whisper and bool(segments) and segments[0]["start"] > 1.0,
         }
         for key, bad in problems.items():
             self.segment_failures[key] += bool(bad)
 
     def eval_set(self, set_name: str, set_items: list[dict]) -> None:
         """One verbose_json request per clip: accuracy, speed, segments."""
-        with self.case(f"eval-{set_name}") as case:
+        with self.case(f"eval-{set_name}", tier="core" if set_name in CORE_SETS else "full",
+                       sensitive=("runtime",) if set_name == "en-long" else ()) as case:
+            case.gate()
             pairs, audio_s, wall_s, detected, runaways = [], 0.0, 0.0, 0, []
             errors = []
             for item in set_items:
@@ -327,7 +347,7 @@ class WhisperRun:
     def segment_cases(self) -> None:
         for group, name in (("verbose_json", "segments"),
                             ("timestamp_rules", "timestamp-rules")):
-            with self.case(name) as case:
+            with self.case(name, tier="core") as case:
                 case.data["files"] = self.verbose_items
                 if not self.verbose_items:
                     skip("no verbose_json response with segments to check")
@@ -341,7 +361,7 @@ class WhisperRun:
         if not long_items:
             return
         reference = {i["file"]: i["reference"] for i in self.items}
-        with self.case("window-tail") as case:
+        with self.case("window-tail", tier="core") as case:
             problems = []
             for name in long_items:
                 text = self.results["items"][name]["text"]
@@ -358,7 +378,11 @@ class WhisperRun:
         """Forcing the language: no worse than detecting it, and reported back."""
         for language in sorted({i["language"] for i in self.items} - {"en"}):
             probe = [i for i in self.items if i["language"] == language][:PR_CLIPS_PER_SET]
-            with self.case(f"language-{language}") as case:
+            # The pr tier sends one non-English set (zh-fleurs) and so
+            # forces that language only; the others come with their sets.
+            with self.case(f"language-{language}",
+                           tier="variant" if language == "zh" else "full") as case:
+                case.gate()
                 pairs, reported, problems, failed = [], [], [], []
                 for item in probe:
                     try:
@@ -396,7 +420,8 @@ class WhisperRun:
         english = next((i for i in self.items if i["set"] == "en-short"), None)
         if english is None:
             return
-        with self.case("language-invalid") as case:
+        with self.case("language-invalid", tier="variant") as case:
+            case.gate()
             try:
                 body, _ = transcribe(self.client, self.model, self.path(english),
                                      language="xx")
@@ -413,7 +438,8 @@ class WhisperRun:
     def prompt(self) -> None:
         """A prompt naming the clip's proper nouns should not hurt, and should help them."""
         probe = [i for i in self.items if i["set"] == "en-short"][:5]
-        with self.case("prompt") as case:
+        with self.case("prompt", tier="variant") as case:
+            case.gate()
             hits_without = hits_with = names_total = 0
             pairs_without, pairs_with = [], []
             for item in probe:
@@ -447,7 +473,9 @@ class WhisperRun:
             settle(problems, required=True)
 
     def quiet_log(self) -> None:
-        with self.case("quiet-log") as case:
+        with self.case("quiet-log", tier="core",
+                       os_reviewed="reads the server log; the log policy is OS-independent host "
+                                   "code, with its own CPU test") as case:
             try:
                 log = self.server.log_path.read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
@@ -478,7 +506,12 @@ class WhisperRun:
         key = self.ctx.asr_expected_key
         if not key or not self.results["items"]:
             return
-        with self.case("wer-expected") as case:
+        if self.ctx.plan.model(self.model).family != "whisper-v3":
+            return  # expected.json holds Whisper's rates; the others' are saved, not judged
+        # Core: for whisper-v3 it is the WER gate of a pull request, at no
+        # cost; the gap is that the other ASR models have no expected rates.
+        with self.case("wer-expected", tier="core",
+                       os_reviewed="reads expected.json from the checkout") as case:
             platforms = json.loads(self.ctx.asset("asr_eval/expected.json")
                                    .read_text(encoding="utf-8"))["platforms"]
             expected = platforms.get(key)
@@ -560,7 +593,8 @@ def run_chat(ctx, models: list[str], clips: list[dict]) -> None:
             if model.think:
                 extra["think"] = False
             try:
-                with ctx.case(NAME, "chat-audio", model_id, server) as case:
+                with ctx.case(NAME, "chat-audio", model_id, server, tier="variant") as case:
+                    case.gate()
                     pairs, errors, seconds = [], [], 0.0
                     for item, encoded in audio:
                         try:
@@ -606,15 +640,21 @@ def run(ctx) -> None:
     print(f"[asr] {len(items)} of {len(all_items)} clips, expected rates: "
           f"{getattr(ctx, 'asr_expected_key', '') or 'none'}", flush=True)
 
-    if whisper:
-        # -a 1 loads the ASR sidecar, which serves every Whisper tag.
-        with ctx.server("asr", ["-a", "1"]) as server:
-            for index, model in enumerate(whisper):
+    # -a 1 loads the Whisper sidecar, which serves every Whisper tag; any other
+    # transcription model is the server's ASR model by its own tag.
+    groups = [(["-a", "1"], [m for m in whisper if ctx.plan.model(m).family == "whisper-v3"])]
+    groups += [(["-a", m], [m]) for m in whisper if ctx.plan.model(m).family != "whisper-v3"]
+    for args, models in groups:
+        if not models:
+            continue
+        name = "asr" if args[1] == "1" else "asr-" + re.sub(r"[^\w.-]", "_", args[1])
+        with ctx.server(name, args) as server:
+            for index, model in enumerate(models):
                 try:
                     WhisperRun(ctx, server, model, items, all_items).run()
                 except ServerGone as exc:
                     # This model's remaining cases are lost too.
-                    ctx.not_attempted(NAME, whisper[index:], str(exc))
+                    ctx.not_attempted(NAME, models[index:], str(exc))
                     break
     if chat:
         clips = [i for i in all_items if i["set"] == "en-short"][:CHAT_CLIPS]

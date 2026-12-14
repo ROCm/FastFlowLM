@@ -108,6 +108,8 @@ private:
 
 protected:
     qwen3_5vl_vision_geometry_t vision_geometry;
+    bool qwen4_template_ = false;
+    std::string qwen4_reasoning_effort_ = "high";
 
 public:
     Qwen3_5VL(flm_rt::device* npu_device_inst);
@@ -119,8 +121,20 @@ public:
     std::string generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os = std::cout) override;
     std::string apply_chat_template(nlohmann::ordered_json& messages, nlohmann::ordered_json tools = nlohmann::ordered_json::object(), bool continue_final_message = false) override;
     bool supports_continue_final_message() const override { return true; }
+    /// \brief the shared profile, plus the speculation phase breakdown when the drafter ran
+    std::string show_profile() override;
+    /// \brief the session boundary: also zeroes the engine's speculation counters
+    void clear_context() override;
 
 private:
+    /// \brief the engine when it speculates (qwen3.5-dflash2: the DFlash2 drafter is loaded) and
+    ///        FLM_DISABLE_SPECULATION is not set; nullptr otherwise
+    qwen3_5vl_npu* _speculation_engine();
+    /// \brief generate() when the engine speculates: each step drafts 7 tokens, verifies the block
+    ///        of 8 in one pass and commits the agreeing prefix plus one token. The tokens and stops
+    ///        are generate()'s (sampled requests by speculative sampling).
+    std::string _speculative_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+                                      std::function<bool()> is_cancelled);
 
 public:
 
@@ -139,6 +153,7 @@ public:
         if (parameter_name == "enable_think") {
             try {
                 this->enable_think = std::any_cast<bool>(value);
+                if (this->qwen4_template_) this->qwen4_reasoning_effort_ = "high";
                 return true;
             } catch (const std::bad_any_cast&) {
                 return false;
@@ -148,6 +163,19 @@ public:
             std::string reasoning_effort;
             try {
                 reasoning_effort = std::any_cast<std::string>(value);
+                if (this->qwen4_template_) {
+                    if (reasoning_effort == "none" || reasoning_effort == "off") {
+                        this->enable_think = false;
+                        return true;
+                    }
+                    if (reasoning_effort == "minimal") reasoning_effort = "low";
+                    if (reasoning_effort == "medium") reasoning_effort = "high";
+                    if (reasoning_effort != "low" && reasoning_effort != "high" && reasoning_effort != "xhigh")
+                        return false;
+                    this->enable_think = true;
+                    this->qwen4_reasoning_effort_ = reasoning_effort;
+                    return true;
+                }
                 if (reasoning_effort == "high" || reasoning_effort == "medium" || reasoning_effort == "low") 
                     this->enable_think = true;
                 else if (reasoning_effort == "none") 

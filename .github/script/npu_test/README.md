@@ -112,13 +112,18 @@ calls included, run on the GPU too.
 
 On a pull request, `.github/script/ci/changes.py` also picks the suites: only
 those the changed files can affect (an ASR-only change runs `asr`, a d3-only
-change `decision`, an engine change `chat` and `prefix_cache`), or all of them
+change `decision`, a chat engine change `chat`, `prefix_cache` and `api`, the
+last with one model of each family it touches), or all of them
 when any changed file is shared code. The HRX packages never run `api` or
 `serving`, which test server logic the backend does not touch. Test Windows
-HIPEP runs when every suite does, or when the change reaches an oga-hipep
-model: the oga-hipep backend or its catalog entries, the frontend of a family
-with an oga-hipep entry (qwen3.5, qwen2, gemma3, gemma4e, gemma4-12b, gpt-oss,
-laguna, nemotron-h, step3.5 today, read from the catalog), the `chat`, `api` and `shutdown` tests. A change only to
+HIPEP runs when the change reaches an oga-hipep model: the oga-hipep backend
+or its catalog entries, the frontend of a family with an oga-hipep entry
+(qwen3.5, qwen2, gemma3, gemma4e, gemma4-12b, gpt-oss, laguna, nemotron-h,
+step3.5 today, read from the catalog), the `chat`, `api` and `shutdown` tests,
+or the shared code and CI on its path (`HIPEP_SHARED` in `changes.py`: the
+server, the command line, `flm pull`, the AutoModel dispatch, chat templates,
+the Windows build, this harness). Shared NPU code that runs every NPU suite
+does not run it on its own. A change only to
 the backend, its entries or the `shutdown` tests touches no NPU family and
 runs no NPU test job.
 
@@ -220,7 +225,7 @@ the enabled ones, or to `none`; unset, the enabled ones run. While only
 | `prefix_cache` | Multi-slot KV cache (`--prefix-slots 2`): a hit when a conversation returns, LRU eviction, cached and cold replies agree |
 | `api` | `src/test/openai_api_test` (tools, logprobs, response_format, reasoning, sampling, continue_final_message, errors) and `src/test/openai_usage` |
 | `embedding` | Single and batch vectors, similarity ordering, determinism |
-| `decision` | d3 goldens against the upstream model, answer types, errors, the turbo/ultra prefix features |
+| `decision` | d3 goldens against the upstream model, answer types, errors, the turbo/ultra prefix features; on d1 (and any model the catalog labels `decision`) the contract checks any decision model passes: answer types, errors (no goldens yet) |
 | `asr` | Whisper WER/CER on the FLEURS set (`assets/asr_eval`), response formats, segments, language, prompt; chat-model transcription (Gemma 4, Nemotron 3.5) |
 | `shutdown` | GPU backend runs on Windows only: Ctrl+C ends `flm serve` with its model loaded, and `/bye` and Ctrl+C end `flm run` at its prompt, each within 30 s, with flm in a console of its own as a person runs it (a process that had loaded hip-ep used to hang on its way out, unkillable) |
 

@@ -9,6 +9,7 @@
 #define A_GELU 1
 
 #define QWEN3_8_27B        0
+#define QWEN3_5_4B         1
 
 #define __Q4_1__           0
 #define __Q8_0__           1
@@ -34,4 +35,5 @@ constexpr int Q4NX_ROW_STRIDE_SIZE = Q4NX_ROW_STRIDE; // an alias
 #endif
 
 #include "../models/qwen3.8-27b.h"
+#include "../models/qwen3.5-4b.h"
 #endif // __ALL_MODELS_H__

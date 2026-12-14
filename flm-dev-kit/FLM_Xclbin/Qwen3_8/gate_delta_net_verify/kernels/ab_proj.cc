@@ -259,7 +259,11 @@ void small_proj(
             is_w_ping = !is_w_ping;
             AB_QUANT_BLOCK* w_using = is_w_ping? w_ping : w_pong;
 
+#if !defined(SKIP_AB)  // timing experiment: locks only
             _Q80_x_bf16(y_acc_using, x_using, w_using);
+#else
+            (void)y_acc_using; (void)x_using; (void)w_using;
+#endif
 
             _lock_release(w_prod_lock);
             #endif

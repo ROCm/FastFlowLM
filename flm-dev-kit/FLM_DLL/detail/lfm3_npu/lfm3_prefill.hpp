@@ -68,7 +68,8 @@ struct lfm3_prefill_ctx {
 
     lfm3_prefill_ctx(npu_xclbin_manager* npu, lfm3_desc* d, LM_Config& config, uint32_t max_len)
         : desc(d), MAX_L(max_len) {
-        const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+        const char* xdir = std::getenv("LFM3_XCLBIN_DIR");
+        const std::string dir = (xdir && xdir[0]) ? std::string(xdir) : utils::path_join(config.exec_path, "xclbins", config.model_name);
         gemm_mgr = npu->register_xclbin(utils::path_join(dir, "mm.xclbin"));
         dq_mgr = npu->register_xclbin(utils::path_join(dir, "dequant.xclbin"));
         mha_mgr = npu->register_xclbin(utils::path_join(dir, "attn.xclbin"));

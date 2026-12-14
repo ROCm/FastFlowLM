@@ -121,6 +121,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -399,6 +400,32 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# GitHub answers a large run's jobs list with an occasional 502 (a 73-job
+# Build and Test run did, twice in a row, and failed an auto-swap), so a
+# server error or a dropped connection is retried, after these pauses. A
+# client error (4xx) or a redirect is an answer, and is not retried.
+RETRY_PAUSES = (5, 15, 45)
+RETRY_CODES = frozenset({500, 502, 503, 504})
+
+
+def _retrying(what: str, attempt):
+    """attempt(), again after each of RETRY_PAUSES while it fails with a
+    server error or a network error; the last failure propagates."""
+    for pause in (*RETRY_PAUSES, None):
+        try:
+            return attempt()
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRY_CODES or pause is None:
+                raise
+            reason = f"HTTP {exc.code}"
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if pause is None:
+                raise
+            reason = str(getattr(exc, "reason", exc))
+        print(f"devkit_swap: {what}: {reason}; retrying in {pause} s", file=sys.stderr)
+        time.sleep(pause)
+
+
 class Api:
     """The GitHub REST calls this script makes, and nothing else. The tests
     replace it with a fake of the same methods."""
@@ -419,9 +446,12 @@ class Api:
         # No redirect is followed: urllib would send the token to wherever
         # it points (a moved repository answers 301).
         opener = urllib.request.build_opener(_NoRedirect)
-        try:
+
+        def attempt():
             with opener.open(self._request(path, params), timeout=60) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                return resp.read()
+        try:
+            return json.loads(_retrying(f"GitHub API {path}", attempt).decode("utf-8"))
         except urllib.error.HTTPError as exc:
             moved = " (a redirect, not followed: is --repo the repository's current name?)"                 if 300 <= exc.code < 400 else ""
             raise SwapError(f"GitHub API {path}: HTTP {exc.code}{moved}") from None
@@ -464,8 +494,10 @@ class Api:
         """The artifact's zip to dest, at most limit bytes. GitHub answers
         with a redirect to its storage, followed without the token."""
         opener = urllib.request.build_opener(_NoRedirect)
+        path = f"actions/artifacts/{int(artifact_id)}/zip"
         try:
-            opener.open(self._request(f"actions/artifacts/{int(artifact_id)}/zip"), timeout=60)
+            _retrying(f"artifact {artifact_id}",
+                      lambda: opener.open(self._request(path), timeout=60).close())
             raise SwapError(f"artifact {artifact_id}: no redirect to its download")
         except urllib.error.HTTPError as exc:
             if exc.code not in (301, 302, 303, 307, 308):
@@ -474,8 +506,10 @@ class Api:
         if not location.startswith("https://"):
             raise SwapError(f"artifact {artifact_id}: unexpected download location")
         req = urllib.request.Request(location, headers={"User-Agent": "devkit-swap"})
-        got = 0
-        try:
+
+        def attempt():
+            # From the start each time: "wb" drops what a failed try wrote.
+            got = 0
             with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as out:
                 while True:
                     chunk = resp.read(CHUNK)
@@ -485,6 +519,8 @@ class Api:
                     if got > limit:
                         raise SwapError(f"artifact {artifact_id}: larger than {limit} bytes")
                     out.write(chunk)
+        try:
+            _retrying(f"artifact {artifact_id} download", attempt)
         except (urllib.error.URLError, OSError) as exc:
             raise SwapError(f"artifact {artifact_id}: download failed: {exc}") from None
 

@@ -5,6 +5,7 @@
 #include "audio_process_utils/audioproc.hpp"
 #include "base64.hpp"
 #include "chat/chat_continue.hpp"
+#include "chat/chat_gemma4_tools.hpp"
 #include "image/image_reader.hpp"
 #include "image_process_utils/imageproc.hpp"
 #include "minja/chat-template.hpp"
@@ -280,7 +281,8 @@ public:
 
     std::string Render(json messages, json tools, bool continued,
                        std::string* prompt_tail = nullptr) {
-        NormalizeToolArguments(messages);
+        // the product rule: an argument string becomes its object, and a call the template cannot render is refused
+        messages = gemma4_template_messages(std::move(messages));
         minja::chat_template_options options;
         options.polyfill_tools = false;
         options.polyfill_tool_calls = false;
@@ -430,22 +432,6 @@ private:
         if (cancellation && cancellation->is_cancelled &&
             cancellation->is_cancelled(cancellation->context)) {
             throw Cancelled();
-        }
-    }
-
-    static void NormalizeToolArguments(json& messages) {
-        for (auto& message : messages) {
-            if (!message.is_object() ||
-                !message.contains("tool_calls")) continue;
-            for (auto& call : message["tool_calls"]) {
-                if (!call.contains("function") ||
-                    !call["function"].contains("arguments")) continue;
-                auto& arguments = call["function"]["arguments"];
-                if (!arguments.is_string()) continue;
-                const auto parsed = json::parse(
-                    arguments.get<std::string>(), nullptr, false);
-                if (parsed.is_object()) arguments = parsed;
-            }
         }
     }
 

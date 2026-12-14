@@ -19,14 +19,14 @@ def get(api: Api, path: str) -> dict:
         return json.load(reply)
 
 
-@case
+@case(tier="full")
 def oga_chat(api: Api) -> None:
     reply = api.post(api.body(user("Say hello."), max_tokens=16))
     expect(reply.status == 200, f"chat returned HTTP {reply.status}: {reply.body}")
     expect(reply.body.get("usage", {}).get("completion_tokens", 0) > 0, "no generated tokens")
 
 
-@case
+@case(tier="full")
 def ps_reports_gpu(api: Api) -> None:
     models = get(api, "/api/ps")["models"]
     loaded = next((m for m in models if m["name"] == api.model), None)
@@ -38,7 +38,7 @@ def ps_reports_gpu(api: Api) -> None:
            f"unexpected /api/ps details: {details}")
 
 
-@case
+@case(tier="full")
 def models_reports_gpu(api: Api) -> None:
     reply = get(api, "/v1/models")
     expect(reply["object"] == "list", f"unexpected models envelope: {reply}")
@@ -50,7 +50,7 @@ def models_reports_gpu(api: Api) -> None:
            f"unexpected /v1/models entry: {entry}")
 
 
-@case
+@case(tier="full")
 def refused_npu_switch_keeps_gpu(api: Api) -> None:
     npu_tag = os.environ.get("FLM_TEST_UNAVAILABLE_NPU_MODEL")
     if not npu_tag:

@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <vector>
 #include "program_args.hpp"
+#include "build_features.hpp"
+#include "route/auto_route.hpp"
 
 namespace arg_utils {
 
@@ -39,6 +41,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "Examples:" << std::endl;
     std::cout << "\tflm run llama3.2:1b" << std::endl;
     std::cout << "\tflm run llama3.2:1b --asr whisper-v3:turbo" << std::endl;
+    std::cout << "\tflm run llama3.2:1b --asr whisper:medium --timestamps" << std::endl;
     std::cout << "\tflm run llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --pmode balanced" << std::endl;
     std::cout << "\tflm pull llama3.2:1b --force" << std::endl;
@@ -60,6 +63,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm serve llama3.2:1b --embed embed-gemma:300m" << std::endl;
     std::cout << "\tflm serve --model-dir C:\\models\\Qwen3-VL-4B-NPU2 --family qwen3vl" << std::endl;
     std::cout << "\tflm serve -a whisper-v3:turbo" << std::endl;
+    std::cout << "\tflm serve -a whisper:medium" << std::endl;
     std::cout << "\tflm serve -e embed-gemma:300m" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --modelscope 1" << std::endl;
     std::cout << "\tflm serve qwen3vl-it:4b --img-pre-resize 1" << std::endl;
@@ -88,11 +92,18 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("pmode", po::value<std::string>(&parsed_args.power_mode)->default_value("performance"),
              "Set power mode: powersaver, balanced, performance, turbo")
             ("asr,a", po::value<std::string>(&asr_arg)->default_value("0"),
-             "ASR model to load: a model tag (e.g. whisper-v3:turbo), 1 = the default ASR model, 0 = none")
+             "ASR model to load: a model tag (e.g. whisper-v3:turbo, whisper:medium), 1 = the default ASR model (whisper-v3:turbo), 0 = none")
+            ("timestamps", po::bool_switch(&parsed_args.timestamps),
+             "Run with a Whisper --asr model: print the transcript of an /input audio file as timed segments, "
+             "\"[00:00.000 --> 00:03.420]  text\"; the chat model still gets the plain text")
             ("embed,e", po::value<std::string>(&embed_arg)->default_value("0"),
             "Embedding model to load: a model tag (e.g. embed-gemma:300m), 1 = the default embedding model, 0 = none")
             ("decision,d", po::value<std::string>(&parsed_args.decision)->default_value(""),
              "Serve a decision model next to the chat model, d3:edge, d3:lite, d3:nano, d3:mini, d3:flash, d3:turbo or d3:ultra (POST /v1/systemone)")
+            ("auto-model", po::bool_switch(&parsed_args.auto_model),
+             "Serve (experimental): enable automatic model selection for model \"auto\" and POST /v1/route")
+            ("auto-models", po::value<std::string>(&parsed_args.auto_models)->default_value(""),
+             "Serve with --auto-model: comma-separated catalog chat model tags allowed for automatic routing")
             ("host", po::value<std::string>(&parsed_args.host)->default_value("127.0.0.1"), 
              "Set the server address (for serve command)")
             ("port,p", po::value<int>(&parsed_args.port)->default_value(-1), 
@@ -154,6 +165,8 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             "Set the maximum number of socket connections allowed (for serve command)")
             ("max-loaded-models", po::value<int>(&parsed_args.max_loaded_models)->default_value(1),
              "Serve: keep one chat model (1), or one per NPU/GPU when memory permits (2)")
+            ("allow-request-half-close", po::bool_switch(&parsed_args.allow_request_half_close),
+             "Serve: let a client finish reading a reply after closing its sending half (default: cancel on EOF)")
             ("idle-timeout", po::value<int>(&parsed_args.idle_timeout)->default_value(5),
              "Seconds to receive a complete request header (serve)")
             ("read-timeout", po::value<int>(&parsed_args.read_timeout)->default_value(30),
@@ -202,6 +215,7 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
                   .positional(pos_desc)
                   .run(), vm);
         po::notify(vm);
+        parsed_args.socket_given = !vm["socket"].defaulted();
 
         // -a / -e take a model tag, or the legacy 0 / 1 (off / the default model)
         auto resolve_model_arg = [](const std::string& arg, bool& enabled, std::string& tag) {
@@ -235,6 +249,37 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             (parsed_args.command != "serve" || vm.count("version") ||
              (parsed_args.max_loaded_models != 1 && parsed_args.max_loaded_models != 2))) {
             std::cerr << "Error: --max-loaded-models requires serve and a value of 1 or 2\n";
+            return false;
+        }
+
+        if (parsed_args.allow_request_half_close && (parsed_args.command != "serve" || vm.count("version"))) {
+            std::cerr << "Error: --allow-request-half-close is only supported with serve\n";
+            return false;
+        }
+
+        if (parsed_args.auto_model && (parsed_args.command != "serve" || vm.count("version"))) {
+            std::cerr << "Error: --auto-model is only supported with serve\n";
+            return false;
+        }
+        if (!vm["auto-models"].defaulted()) {
+            if (parsed_args.command != "serve" || vm.count("version") || !parsed_args.auto_model) {
+                std::cerr << "Error: --auto-models requires serve with --auto-model\n";
+                return false;
+            }
+            std::vector<std::string> parsed_list;
+            std::string list_error;
+            if (!flm::route::parse_auto_models_list(parsed_args.auto_models, parsed_list, list_error)) {
+                std::cerr << "Error: " << list_error << "\n";
+                return false;
+            }
+        }
+
+        if (parsed_args.timestamps && (parsed_args.command != "run" || vm.count("version"))) {
+            std::cerr << "Error: --timestamps is only supported with run" << std::endl;
+            return false;
+        }
+        if (parsed_args.timestamps && !flm::kBuildHasAudio) {
+            std::cerr << "Error: --timestamps: " << flm::kNoAudioMessage << std::endl;
             return false;
         }
 

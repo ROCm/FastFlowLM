@@ -1,4 +1,4 @@
-# Host-only check of the ignore_eos branch in AutoModel::_sample.
+# Host-only checks for EOS masking and draft verification in AutoModel.
 # No NPU: the stubs directory shadows the device runtime, same as
 # src/test/model_frontend.
 #   cmake -S src/test/ignore_eos -B build-ignore-eos

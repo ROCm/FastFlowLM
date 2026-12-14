@@ -23,8 +23,10 @@ void MiniCPM_OCR::load_model(std::string model_path, json model_info, int defaul
     // The shipped template renders tools in the same XML format as Qwen3.5.
     this->enable_tool = true;
 
-    // MiniCPM-OCR ships no sampling defaults of its own; its text tower is MiniCPM-V-4.7's
-    // (the Qwen3.5-0.8B shape), so start from the Qwen3.5 non-thinking recommendation.
+    // MiniCPM-OCR ships no sampling defaults of its own (openbmb/MiniCPM-OCR-1.0: empty
+    // generation_config.json, none in the card); its text tower is MiniCPM-V-4.7's (the
+    // Qwen3.5-0.8B shape), so start from the Qwen3.5 non-thinking recommendation, with no
+    // presence penalty: the card sets none and HF applies none.
     sampler_config config;
     config.top_k = 20;
     config.top_p = 0.8;
@@ -32,7 +34,7 @@ void MiniCPM_OCR::load_model(std::string model_path, json model_info, int defaul
     config.temperature = 0.7;
     config.rep_penalty = 1.0;
     config.freq_penalty = 0.0f;
-    config.pre_penalty = 1.5f;  // as minicpm-v-4.7:1b (at 0 its list reply loops); OCR set passes at 1.5 and 0 (0 = neutral)
+    config.pre_penalty = 0.0f;
 
     this->set_sampler(config);
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {

@@ -3,6 +3,7 @@
 /// \file oga_hipep_backend.cpp
 #include "oga/oga_hipep_backend.hpp"
 
+#include "AutoModel/batch_backend.hpp"
 #include "oga/oga_api.hpp"
 #include "oga/oga_engine.hpp"
 #include "oga_runtime_install.hpp"
@@ -10,6 +11,7 @@
 #include "utils/file_access.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -19,13 +21,19 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cstdlib>
+#endif
 
 namespace flm::oga {
 namespace {
@@ -39,11 +47,8 @@ std::string Text(const std::filesystem::path& path) {
 constexpr const char* kSessionOverlay =
     R"({"model":{"decoder":{"session_options":{"session.disable_cpu_ep_fallback":"1"}}}})";
 
-/// \brief gemma4_unified does not capture a graph.
-/// \note A captured graph is baked for one sequence length. past_present_share_buffer stays
-///       as the package states it (false): this export's KV grows by concatenation, so a
-///       present buffer preallocated to max_length fails the first prefill.
-constexpr const char* kGemmaProviderOverlay =
+/// \brief Preserve eager HIP execution for packages that need graph capture disabled.
+constexpr const char* kUncapturedHipProviderOverlay =
     R"({"model":{"decoder":{"session_options":{"provider_options":[{"AMDGPU":{"profile":"hip","enable_graph_capture":"0","hip_graph_enable":"0"}}]}}}})";
 
 nlohmann::json ReadJson(const std::filesystem::path& path) {
@@ -93,6 +98,10 @@ struct GenaiConfig {
     std::vector<int> eos_ids;
     /// \brief image token ids and merge size, when the package has a vision model the engine runs
     std::optional<OgaVisionConfig> vision;
+    /// \brief whether the package has a vision model, run by the engine or not
+    bool has_vision_model = false;
+    /// \brief model.image_token_id, -1 when it does not state one
+    int image_token_id = -1;
     /// \brief whether a text prompt needs a batch of one image without pixels (OgaEngine)
     /// \note gemma3 packages take 3-D image_features, [images, tokens, hidden]
     bool empty_image_batch = false;
@@ -106,10 +115,17 @@ struct GenaiConfig {
 /// \note The engine feeds OGA the inputs of its Qwen3.5 vision pipeline (pixel_values per
 ///       patch, image_grid_thw, num_image_tokens). A package of another type that ships a
 ///       vision model, such as gemma3 or gemma4, runs text on that pipeline. gemma4_unified
-///       images go through the package processor (OgaEngine::StagePromptImages) instead.
+///       images go through the package processor (OgaEngine::StagePromptImages) instead, and
+///       a MiniCPM-V package has inputs of its own (MiniCpmVision).
 bool RunsVisionOf(const std::string& type) {
     return type == "qwen3_5" || type == "qwen3_5_moe";
 }
+
+/// \brief the model type OGA gives a MiniCPM-V package
+/// \note phi3v is OGA's type for any vision, embedding and decoder pipeline, Phi-3 vision
+///       included, so genai_config.json alone does not tell what the vision model takes:
+///       config.json's model_type does (kMiniCpmVModelType).
+constexpr const char* kMiniCpmGenaiType = "phi3v";
 
 GenaiConfig ReadGenaiConfig(const std::filesystem::path& root) {
     const auto file = root / "genai_config.json";
@@ -135,8 +151,10 @@ GenaiConfig ReadGenaiConfig(const std::filesystem::path& root) {
         out.head_size = cfg_get<std::uint64_t>(*decoder, "head_size", 0);
     }
     const auto vision = model->find("vision");
-    out.empty_image_batch = out.type == "gemma3" && vision != model->end() && vision->is_object();
-    if (vision != model->end() && vision->is_object() && RunsVisionOf(out.type)) {
+    out.has_vision_model = vision != model->end() && vision->is_object();
+    out.image_token_id = cfg_get<int>(*model, "image_token_id", -1);
+    out.empty_image_batch = out.type == "gemma3" && out.has_vision_model;
+    if (out.has_vision_model && RunsVisionOf(out.type)) {
         OgaVisionConfig config;
         config.image_token_id = model->value("image_token_id", -1);
         config.vision_start_token_id = model->value("vision_start_token_id", -1);
@@ -157,6 +175,35 @@ std::int64_t PatchValues(const nlohmann::json& vision_config) {
     const auto patch = cfg_get<std::int64_t>(vision_config, "patch_size", 0);
     return cfg_get<std::int64_t>(vision_config, "in_channels", 3) *
            cfg_get<std::int64_t>(vision_config, "temporal_patch_size", 1) * patch * patch;
+}
+
+/// \brief how the prompts of a MiniCPM-V package carry images; nothing for any other package
+/// \note OGA has no image processor for MiniCPM-V, so the frontend preprocesses the pictures
+///       and the engine gives the vision model its inputs (OgaVisionLayout::kPackedPatches).
+///       Each view of a picture, the whole picture or one slice of it, is one image there, and
+///       one image token stands for downsample_mode patches: 16x merges 4 along each side.
+/// \throws std::runtime_error when the package is one but does not state its image geometry
+std::optional<OgaVisionConfig> MiniCpmVision(const GenaiConfig& genai, const LM_Config& config,
+                                             const std::string& name) {
+    if (genai.type != kMiniCpmGenaiType || !genai.has_vision_model ||
+        config.get<std::string>("model_type", "") != kMiniCpmVModelType)
+        return std::nullopt;
+    const nlohmann::json& vision_config = config.sub("vision_config");
+    const std::string downsample = config.get<std::string>("downsample_mode", "");
+    OgaVisionConfig vision;
+    vision.layout = OgaVisionLayout::kPackedPatches;
+    vision.image_token_id = genai.image_token_id;
+    vision.spatial_merge_size = downsample == "16x" ? 4 : downsample == "4x" ? 2 : 0;
+    vision.patch_size = cfg_get<std::int64_t>(vision_config, "patch_size", 0);
+    vision.patch_values =
+        cfg_get<std::int64_t>(vision_config, "num_channels", 3) * vision.patch_size * vision.patch_size;
+    if (vision.image_token_id < 0)
+        throw std::runtime_error(name + " genai_config.json has a vision model but does not state "
+                                        "image_token_id");
+    if (vision.spatial_merge_size <= 0 || vision.patch_values <= 0)
+        throw std::runtime_error(name + " config.json must state downsample_mode (16x or 4x) and "
+                                        "vision_config.patch_size");
+    return vision;
 }
 
 /// \brief whether genai_config.json names a gemma4_unified package
@@ -214,7 +261,8 @@ OgaSlotLimits SlotLimits(const flm::backend::BackendContext& context, std::uint6
 
 }  // namespace
 
-OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path& root) {
+OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path& root,
+                                  bool disable_graph_capture) {
     const auto& f = api.functions();
     const auto directory = root.u8string();
     OgaConfig* raw_config = nullptr;
@@ -224,9 +272,8 @@ OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path
     api.Check(f.config_clear_providers(config.get()), "OgaConfigClearProviders");
     api.Check(f.config_append_provider(config.get(), kAmdGpuProviderName), "OgaConfigAppendProvider");
     api.Check(f.config_overlay(config.get(), kSessionOverlay), "OgaConfigOverlay");
-    if (IsGemma4Unified(root)) {
-        // ClearProviders drops the package's AMDGPU options. This export's KV
-        // grows by concatenation, which graph capture rejects, so capture stays off.
+    if (disable_graph_capture || IsGemma4Unified(root)) {
+        // ClearProviders drops the export's AMDGPU options, including the graph capture setting.
         for (const char* provider : {"AMDGPU", kAmdGpuProviderName}) {
             api.Check(f.config_set_provider_option(config.get(), provider, "profile", "hip"),
                       "OgaConfigSetProviderOption");
@@ -235,7 +282,7 @@ OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path
             api.Check(f.config_set_provider_option(config.get(), provider, "hip_graph_enable", "0"),
                       "OgaConfigSetProviderOption");
         }
-        api.Check(f.config_overlay(config.get(), kGemmaProviderOverlay), "OgaConfigOverlay");
+        api.Check(f.config_overlay(config.get(), kUncapturedHipProviderOverlay), "OgaConfigOverlay");
     }
     OgaModel* raw_model = nullptr;
     api.Check(f.create_model_from_config(config.get(), &raw_model), "OgaCreateModelFromConfig");
@@ -252,10 +299,53 @@ OgaApi::Owned<OgaModel> OpenModel(const OgaApi& api, const std::filesystem::path
 
 namespace {
 
-class OgaHipepBackend final : public flm::backend::ModelBackend {
+std::optional<FileVersion> ReadHipEpMinimum(const std::filesystem::path& root,
+                                           const nlohmann::ordered_json& model_info) {
+    constexpr auto filename = "runtime_compatibility.json";
+    const auto path = root / filename;
+    const auto files = model_info.find("files");
+    const bool required = files != model_info.end() && files->is_array() &&
+        std::find(files->begin(), files->end(), filename) != files->end();
+    if (!required && !std::filesystem::exists(path)) return std::nullopt;
+
+    const auto compatibility = ReadJson(path);
+    const auto schema = compatibility.find("schema_version");
+    if (schema == compatibility.end() || !schema->is_number_integer() || *schema != 1)
+        throw std::invalid_argument(Text(path) + ": expected schema_version 1");
+    const auto runtimes = compatibility.find("runtimes");
+    if (runtimes == compatibility.end() || !runtimes->is_object())
+        throw std::invalid_argument(Text(path) + ": expected a runtimes object");
+    const auto hipep = runtimes->find("hip-ep");
+    if (hipep == runtimes->end()) return std::nullopt;
+
+    const auto field = hipep->find("min_version");
+    const std::string expected = Text(path) + ": hip-ep min_version must be a major.minor.patch string";
+    if (field == hipep->end() || !field->is_string()) throw std::invalid_argument(expected);
+    FileVersion version;
+    auto rest = std::string_view(field->get_ref<const std::string&>());
+    for (auto* component : {&version.major, &version.minor, &version.build}) {
+        const auto dot = rest.find('.');
+        const auto part = rest.substr(0, dot);
+        const bool last = component == &version.build;
+        if (part.empty() || last != (dot == std::string_view::npos))
+            throw std::invalid_argument(expected);
+        const auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), *component);
+        if (error != std::errc{} || end != part.data() + part.size())
+            throw std::invalid_argument(expected);
+        if (!last) rest.remove_prefix(dot + 1);
+    }
+    return version;
+}
+
+class OgaHipepBackend : public flm::backend::ModelBackend {
 public:
-    explicit OgaHipepBackend(const flm::backend::BackendContext& context) {
+    /// \param batch whether the engine is built to run batches (OgaHipepBatchBackend)
+    explicit OgaHipepBackend(const flm::backend::BackendContext& context, bool batch = false) {
         const std::filesystem::path root(context.model_path);
+        const auto hipep_minimum = ReadHipEpMinimum(root, context.model_info);
+        const auto graph_capture = context.model_info.find("oga_disable_graph_capture");
+        const bool disable_graph_capture =
+            graph_capture != context.model_info.end() && graph_capture->get<bool>();
         GenaiConfig genai = ReadGenaiConfig(root);
         const std::string name = "OGA " + genai.type;
         if (context.enable_preemption)
@@ -274,6 +364,8 @@ public:
             genai.vision->patch_values = PatchValues(context.config->sub("vision_config"));
             if (genai.vision->patch_values <= 0)
                 throw std::runtime_error(name + " config.json vision_config states no patch_size");
+        } else {
+            genai.vision = MiniCpmVision(genai, *context.config, name);
         }
 
         const auto tokenizer_config = context.tokenizer_config
@@ -297,14 +389,14 @@ public:
             throw std::runtime_error(name + " package states no EOS token");
         bos_id_ = id_of("bos_token");
 
-        api_ = OgaApi::GetOrCreate();
-        auto model = OpenModel(*api_, root);
+        api_ = OgaApi::GetOrCreate(hipep_minimum);
+        auto model = OpenModel(*api_, root, disable_graph_capture);
         header_print("FLM", "OGA device: AMDGPU (" << Text(api_->package().bin) << ")");
         const std::uint64_t per_position = BytesPerPosition(genai, *context.config);
         const OgaSlotLimits limits = SlotLimits(context, per_position);
         engine_ = std::make_unique<OgaEngine>(api_, std::move(model), name, genai.vocab_size,
                                               genai.context_length, length, genai.vision,
-                                              genai.empty_image_batch, limits);
+                                              genai.empty_image_batch, limits, batch);
         const std::size_t slots = engine_->slot_limit();
         std::ostringstream text;
         text << "OGA generators: up to " << slots << " conversation(s) kept";
@@ -337,6 +429,9 @@ public:
     std::optional<std::vector<int>> forced_eos_ids() const override { return eos_ids_; }
     std::optional<int> forced_bos_id() const override { return bos_id_; }
 
+protected:
+    OgaEngine& oga() const { return *engine_; }
+
 private:
     std::vector<int> eos_ids_;
     std::optional<int> bos_id_;
@@ -344,11 +439,35 @@ private:
     std::unique_ptr<OgaEngine> engine_;
 };
 
+/// \brief the backend of a family registered with BackendFeature::kChatBatch
+/// \note A class of its own, so the backend of every other family is OgaHipepBackend as it
+///       was before batches: no batch interface, and an engine that refuses to run one.
+class OgaHipepBatchBackend final : public OgaHipepBackend, public flm::backend::BatchBackend {
+public:
+    explicit OgaHipepBatchBackend(const flm::backend::BackendContext& context)
+        : OgaHipepBackend(context, /*batch=*/true) {}
+
+    /// \note 0 when the installed hip-ep's OGA lacks a call a batch needs
+    std::size_t batch_rows() const override { return oga().batch_limit(); }
+    flm::backend::BatchTimes run_batch(const std::vector<flm::backend::BatchRow>& rows,
+                                       const flm::backend::BatchPick& pick) override {
+        std::vector<OgaBatchRow> batch;
+        batch.reserve(rows.size());
+        for (const flm::backend::BatchRow& row : rows)
+            batch.push_back({row.tokens, static_cast<const OgaVisionInput*>(row.payload)});
+        const OgaBatchTimes times = oga().RunBatch(batch, pick);
+        return {static_cast<std::uint64_t>(times.prefill.count()), static_cast<std::uint64_t>(times.decode.count())};
+    }
+};
+
 }  // namespace
 
 flm::backend::BackendFactory hipep_factory() {
     return [](const flm::backend::BackendContext& context)
                -> std::unique_ptr<flm::backend::ModelBackend> {
+        // what the family's registration states, which the registry hands on
+        if (context.traits.features.has(flm::backend::BackendFeature::kChatBatch))
+            return std::make_unique<OgaHipepBatchBackend>(context);
         return std::make_unique<OgaHipepBackend>(context);
     };
 }
@@ -360,7 +479,13 @@ void EndProcessIfHipEpLoaded(unsigned int code) {
     std::cout.flush();
     std::cerr.flush();
     std::fflush(nullptr);
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), code);
+#else
+    // Like TerminateProcess: exit now, without running atexit handlers or destroying statics
+    // that the loaded hip-ep package may still use.
+    std::_Exit(static_cast<int>(code));
+#endif
 }
 
 }  // namespace flm::oga

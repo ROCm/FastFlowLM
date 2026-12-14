@@ -458,9 +458,11 @@ struct PreferredSourceFixture {
 
 void TestShippedCoreEntriesPullWhatCorelibDefaultsTo() {
     // corelib's own variants: AMD's Q4 file and no public fallback, but for the
-    // four that AMD ships no Q4 of, which stay on their public Q8_0.
+    // four that AMD ships no Q4 of, which stay on their public Q8_0. Qwen4-35B-A3B's
+    // is AMD's Q4_0 GGUF converted from its ONNX export.
     const std::set<std::string> public_q8 = {
         "qwen3-core:0.6b", "llama3.2-core:1b", "llama3.2-core:3b", "llama3.1-core:8b"};
+    const std::set<std::string> amd_q4_0 = {"qwen4-core:35b-a3b"};
     const auto catalog = ReadJson(FLM_SOURCE_DIR "/model_list.json");
     const auto all_info = ReadJson(FLM_SOURCE_DIR "/model_info.json");
     std::set<std::string> amd;
@@ -494,13 +496,13 @@ void TestShippedCoreEntriesPullWhatCorelibDefaultsTo() {
             amd.insert(tag);
             TEST_REQUIRE(from_amd);
             TEST_REQUIRE(entry.at("use_hf_token") == true);
-            TEST_REQUIRE(quantization.starts_with("Q4_G"));
+            TEST_REQUIRE(quantization.starts_with(amd_q4_0.contains(tag) ? "Q4_0" : "Q4_G"));
         }
     }
     TEST_REQUIRE(amd == std::set<std::string>({
         "phi4-mini-it-core:4b", "qwen3-core:1.7b", "qwen3-core:4b", "qwen3-core:8b",
         "qwen3.5-core:4b", "qwen3.5-core:9b", "qwen3.6-moe-core:35b-a3b", "qwen3.8-core:27b",
-        "gemma4-it-core:e2b", "gemma4-it-core:e4b", "lfm2.5-core:2.6b"}));
+        "gemma4-it-core:e2b", "gemma4-it-core:e4b", "lfm2.5-core:2.6b", "qwen4-core:35b-a3b"}));
 }
 
 const std::vector<std::string> kBaseFiles = {"config.json", "base.gguf"};
@@ -1051,6 +1053,28 @@ void TestShippedCatalogDeclaresTheDflashDependant() {
     TEST_REQUIRE(ink_base.at("name") == "Inkling-2-Mini-NPU2");
     TEST_REQUIRE(!ink_base.contains("base_model") && !ink_base.contains("draft_model_path"));
     TEST_REQUIRE(!dev04.is_model_supported(ink));
+
+    // Gemma4-E4B with the Gemma4 MTP NPU assistant: base weights from gemma4-it:e4b, draft package holds
+    // config.json + mtp_weight.q4nx, and its flash variant shares both packages.
+    const char* mtp = "gemma4-mtp:e4b";
+    TEST_REQUIRE(models.is_model_supported(mtp));
+    TEST_REQUIRE(models.get_base_model(mtp) == std::string("gemma4-it:e4b"));
+    const auto mtp_info = models.get_model_info(mtp).second;
+    TEST_REQUIRE(mtp_info.at("name") == "Gemma4-E4B-MTP-NPU2");
+    TEST_REQUIRE(mtp_info.at("details").at("family") == "gemma4e-dflash");
+    TEST_REQUIRE(mtp_info.at("xclbin_folder") == "Gemma4-E4B-MTP-NPU2");
+    TEST_REQUIRE(mtp_info.at("files").get<std::vector<std::string>>() ==
+                 (std::vector<std::string>{"config.json", "mtp_weight.q4nx"}));
+    const char* mtp_flash = "gemma4e-mtp-flash:e4b";
+    TEST_REQUIRE(models.is_model_supported(mtp_flash));
+    TEST_REQUIRE(models.get_base_model(mtp_flash) == std::string("gemma4-it:e4b"));
+    const auto mtp_flash_info = models.get_model_info(mtp_flash).second;
+    TEST_REQUIRE(mtp_flash_info.at("name") == "Gemma4-E4B-MTP-NPU2");
+    TEST_REQUIRE(mtp_flash_info.at("details").at("family") == "gemma4e-dflash-flash");
+    TEST_REQUIRE(mtp_flash_info.at("default_context_length") == 1024);
+    TEST_REQUIRE(mtp_flash_info.at("max_prefill_len") == 1024);
+    TEST_REQUIRE(!dev04.is_model_supported(mtp));
+    TEST_REQUIRE(!dev04.is_model_supported(mtp_flash));
 }
 
 download_utils::DownloadRequest Request(const fs::path& source, const fs::path& destination,

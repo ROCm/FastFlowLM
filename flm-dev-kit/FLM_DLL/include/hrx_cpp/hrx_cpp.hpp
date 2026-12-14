@@ -128,30 +128,15 @@ inline bool hrx_report(hrx_status_t s, const char* where) {
     return true;
 }
 
-inline hrx_amdxdna_xclbin_identity_t compute_xclbin_identity(
-    const std::vector<uint8_t>& bytes) {
-    uint64_t hash_1 = 1469598103934665603ULL;
-    uint64_t hash_2 = 0xcbf29ce484222325ULL ^ bytes.size();
-    for (uint8_t byte : bytes) {
-        hash_1 ^= byte;
-        hash_1 *= 1099511628211ULL;
-        hash_2 += byte;
-        hash_2 += hash_2 << 10;
-        hash_2 ^= hash_2 >> 6;
-    }
-    hash_2 += hash_2 << 3;
-    hash_2 ^= hash_2 >> 11;
-    hash_2 += hash_2 << 15;
-    return {hash_1, hash_2, static_cast<uint64_t>(bytes.size())};
-}
-
 // Build one executable for an immutable control revision. npu_app owns the
 // returned handle directly and releases it when that revision is replaced.
-// The optional precomputed xclbin identity lets HRX's device-owned bounded
-// cache reuse equivalent native executables without rehashing the image.
+// No xclbin identities (create-parameter ABI v2) on purpose: with them, HRX's
+// device-owned executable cache keeps every buffer an executable dispatched
+// alive after the executable is released, until hrx_gpu_shutdown(). Whisper
+// held 744 MiB that way after all its objects were gone (#1298). Without them,
+// speed was the same on every engine measured.
 inline hrx_executable_t build_executable(
     const std::vector<uint8_t>& xclbin_bytes,
-    const hrx_amdxdna_xclbin_identity_t& xclbin_identity,
     const uint32_t* cc, size_t n,
     uint32_t* ord_out) {
     hrx_executable_t exe = nullptr;
@@ -172,13 +157,10 @@ inline hrx_executable_t build_executable(
     entry_point.run_count = 1;
     hrx_amdxdna_executable_create_params_t params =
         hrx_amdxdna_executable_create_params_default();
-    params.abi_version = HRX_AMDXDNA_EXECUTABLE_CREATE_PARAMS_ABI_VERSION_2;
     params.xclbins = &xclbin;
     params.xclbin_count = 1;
     params.entry_points = &entry_point;
     params.entry_point_count = 1;
-    params.xclbin_identities = &xclbin_identity;
-    params.xclbin_identity_count = 1;
     hrx_status_t create_status =
         hrx_amdxdna_executable_create(rt().dev, &params, &exe);
     if (hrx_report(create_status, "hrx_amdxdna_executable_create")) {
@@ -330,15 +312,10 @@ public:
 class hw_context {
 public:
     std::shared_ptr<std::vector<uint8_t>> xclbin_bytes_;
-    hrx_amdxdna_xclbin_identity_t xclbin_identity_ = {};
 
     hw_context() = default;
     hw_context(const device& /*dev*/, const xclbin& xc)
-        : xclbin_bytes_(xc.bytes_shared()) {
-        if (xclbin_bytes_ && !xclbin_bytes_->empty()) {
-            xclbin_identity_ = compute_xclbin_identity(*xclbin_bytes_);
-        }
-    }
+        : xclbin_bytes_(xc.bytes_shared()) {}
     // The (device, uuid) form is accepted for source compatibility; it carries
     // no xclbin bytes, so prefer the (device, xclbin) form.
     hw_context(const device& /*dev*/, const uuid& /*id*/) {}
@@ -346,9 +323,6 @@ public:
     const std::vector<uint8_t>& xclbin_bytes() const {
         static const std::vector<uint8_t> empty;
         return xclbin_bytes_ ? *xclbin_bytes_ : empty;
-    }
-    const hrx_amdxdna_xclbin_identity_t& xclbin_identity() const {
-        return xclbin_identity_;
     }
 };
 

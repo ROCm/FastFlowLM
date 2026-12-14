@@ -439,12 +439,16 @@ struct value_syntax {
     std::string array_sep;
     /// EBNF for a string of low..high characters (high -1: no upper bound)
     std::function<std::string(int64_t, int64_t)> bounded_string;
+    /// the dialect writes a nested object the way it writes the argument list, so one
+    /// with declared properties is held to them; otherwise any object is taken
+    bool nested_objects = false;
 };
 
 /// \brief A string property's minLength/maxLength as {low, high}, high -1 for none
 /// \return std::nullopt when the property is not a plain string with usable bounds:
-///         none, unsatisfiable ones (left for the model, as before), or ones past
-///         XGRAMMAR_REGEX_REPEAT_LIMIT, which would cost a rule per character
+///         none, unsatisfiable ones (left for the model, as before), or a minLength past
+///         XGRAMMAR_REGEX_REPEAT_LIMIT, which would cost a rule per character. A maxLength
+///         past it is dropped and the minLength kept.
 std::optional<std::pair<int64_t, int64_t>> string_length_bounds(const json& property) {
     if (property.value("type", json()) != "string" || property.contains("enum")) {
         return std::nullopt;
@@ -455,24 +459,63 @@ std::optional<std::pair<int64_t, int64_t>> string_length_bounds(const json& prop
         return std::nullopt;
     }
     const int64_t low = std::max<int64_t>(min_length.get<int64_t>(), 0);
-    const int64_t high = max_length.get<int64_t>() < 0 ? -1 : max_length.get<int64_t>();
-    if ((low == 0 && high < 0) || (high >= 0 && high < low) ||
-        (high < 0 ? low : high) > XGRAMMAR_REGEX_REPEAT_LIMIT) {
+    int64_t high = max_length.get<int64_t>() < 0 ? -1 : max_length.get<int64_t>();
+    if (high >= 0 && high < low) {
+        return std::nullopt;
+    }
+    // a maxLength past the limit is dropped, but the minLength (often 1) is still kept
+    if (high > XGRAMMAR_REGEX_REPEAT_LIMIT) {
+        high = -1;
+    }
+    if ((low == 0 && high < 0) || low > XGRAMMAR_REGEX_REPEAT_LIMIT) {
         return std::nullopt;
     }
     return std::make_pair(low, high);
 }
 
+/// \brief Whether an object schema lists its properties and takes no others
+bool declares_properties(const json& schema) {
+    return schema.is_object() && schema.contains("properties") && schema["properties"].is_object() &&
+           !schema["properties"].empty() && schema.value("additionalProperties", false) == false;
+}
+
+/// \brief The rules of objects nested in argument values, for dialects that write them
+///        like the argument list
+struct nested_object_rules {
+    std::string kv_sep, item_sep;
+    bool sorted;
+    int depth = 0;
+    std::string rules;
+};
+
+/// deeper objects are held to the dialect's syntax only
+constexpr int MAX_NESTED_OBJECT_DEPTH = 8;
+
+std::string argument_list_rules(const json& schema, const std::string& prefix, const std::string& kv_sep,
+                                const std::string& item_sep, const value_syntax& syntax, bool sorted,
+                                nested_object_rules* nested = nullptr);
+
 /// \brief EBNF for one property's value, from its schema type
+/// \param nested collects the rules of nested objects, null when the dialect does not write them
+/// \param prefix keeps the rule names of this value's nested objects apart from all others
 /// \note An array follows its "items" schema, so enums, types and string lengths
-///       inside lists are kept too; objects nested in a value are only held to the
-///       dialect's syntax.
-std::string property_value(const json& property, const value_syntax& syntax) {
+///       inside lists are kept too. An object nested in a value is held to its declared
+///       properties when the dialect writes it like the argument list (Gemma4), and
+///       otherwise only to the dialect's syntax.
+std::string property_value(const json& property, const value_syntax& syntax,
+                           nested_object_rules* nested = nullptr, const std::string& prefix = "") {
     std::string value = value_rule(property, "value");
     if (value == "array" && property.contains("items") && property["items"].is_object() &&
         !property["items"].empty()) {
-        const std::string item = property_value(property["items"], syntax);
+        const std::string item = property_value(property["items"], syntax, nested, prefix + "i_");
         return "(\"[\" (" + item + " (" + syntax.array_sep + " " + item + ")*)? \"]\")";
+    }
+    if (value == "object" && nested && nested->depth < MAX_NESTED_OBJECT_DEPTH && declares_properties(property)) {
+        nested->depth++;
+        nested->rules += argument_list_rules(property, prefix, nested->kv_sep, nested->item_sep, syntax,
+                                             nested->sorted, nested);
+        nested->depth--;
+        return "(\"{\" " + prefix + "args \"}\")";
     }
     if (value == "string") {
         if (const auto bounds = string_length_bounds(property)) {
@@ -504,10 +547,15 @@ std::string property_value(const json& property, const value_syntax& syntax) {
 ///       and each optional one free to be left out. Rule first<i> is the list
 ///       starting at property i, rest<i> the remainder after something was written.
 std::string argument_list_rules(const json& schema, const std::string& prefix, const std::string& kv_sep,
-                                const std::string& item_sep, const value_syntax& syntax, bool sorted) {
+                                const std::string& item_sep, const value_syntax& syntax, bool sorted,
+                                nested_object_rules* nested) {
     std::ostringstream g;
-    const bool declared = schema.is_object() && schema.contains("properties") && schema["properties"].is_object() &&
-                          !schema["properties"].empty() && schema.value("additionalProperties", false) == false;
+    const bool declared = declares_properties(schema);
+    // the argument list collects the rules of every object nested under it
+    nested_object_rules top{kv_sep, item_sep, sorted};
+    if (syntax.nested_objects && !nested) {
+        nested = &top;
+    }
     if (!declared) {
         g << prefix << "args ::= (pair (" << item_sep << " pair)*)?\n";
         return g.str();
@@ -528,7 +576,8 @@ std::string argument_list_rules(const json& schema, const std::string& prefix, c
     auto rule = [&prefix](const char* kind, size_t i) { return prefix + kind + std::to_string(i); };
     for (size_t i = 0; i < n; i++) {
         g << rule("p", i) << " ::= " << ebnf_literal(names[i]) << " " << kv_sep << " "
-          << property_value(schema["properties"][names[i]], syntax) << "\n";
+          << property_value(schema["properties"][names[i]], syntax, syntax.nested_objects ? nested : nullptr,
+                            prefix + "n" + std::to_string(i) + "_") << "\n";
     }
     for (size_t i = 0; i <= n; i++) {
         if (i == n) {
@@ -546,6 +595,9 @@ std::string argument_list_rules(const json& schema, const std::string& prefix, c
         }
     }
     g << prefix << "args ::= " << rule("first", 0) << "\n";
+    if (nested == &top) {
+        g << top.rules;
+    }
     return g.str();
 }
 
@@ -629,7 +681,8 @@ std::string gemma4_arguments_grammar(const json& schema) {
     const value_syntax syntax{[](const std::string& s) { return ebnf_literal("<|\"|>" + s + "<|\"|>"); }, "\",\"",
                               [&strings](int64_t low, int64_t high) {
                                   return "(\"<|\\\"|>\" " + strings.rule(low, high) + " \"<|\\\"|>\")";
-                              }};
+                              },
+                              /* nested_objects= */ true};
     std::ostringstream g;
     g << "root ::= \"{\" args \"}\"\n"
       << argument_list_rules(schema, "", "\":\"", "\",\"", syntax, true)
@@ -780,6 +833,84 @@ json glm_arguments(const json& schema, const json& sent) {
     return sequence(std::move(pairs));
 }
 
+// ---------------------------------------------------------------- minicpm xml arguments
+
+json regex(const std::string& pattern) {
+    return {{"type", "regex"}, {"pattern", pattern}};
+}
+
+/// \brief A value as MiniCPM5 writes it: raw, or in a CDATA section when it holds "<", "&" or a newline
+/// \param raw the value outside CDATA, which holds none of those
+/// \param cdata the value inside the section, which the parser ends at its first "]]>"
+json minicpm_value(json raw, json cdata) {
+    return {{"type", "or"}, {"elements", {std::move(raw), tag("<![CDATA[", std::move(cdata), "]]>")}}};
+}
+
+/// \brief The arguments of a MiniCPM call: <param name="k">v</param> for each
+/// \note MiniCPM5's template writes a string raw and anything else as JSON, with nothing
+///       between the parts. As in the GLM dialect, declared properties come in their
+///       order, each optional one free to be left out, and a string keeps its
+///       minLength/maxLength (inside CDATA it may then hold no "]"); a schema without
+///       declared properties takes any keys.
+/// \param schema the parameters schema, normalized for xgrammar
+/// \param sent the schema as the request sent it, where a string still has its bounds
+json minicpm_arguments(const json& schema, const json& sent) {
+    static const std::string RAW = "[^<&\\n]*";
+    const bool declared = schema.is_object() && schema.contains("properties") && schema["properties"].is_object() &&
+                          !schema["properties"].empty() && schema.value("additionalProperties", false) == false;
+    const json none;
+    const json& sent_properties =
+        sent.is_object() && sent.contains("properties") && sent["properties"].is_object() ? sent["properties"] : none;
+    if (!declared) {
+        return {{"type", "star"},
+                {"content", sequence({tag("<param name=\"", regex("[^\"<>\\n]+"), "\">"),
+                                      minicpm_value(regex(RAW), any_text()), const_string("</param>")})}};
+    }
+    std::set<std::string> required;
+    for (const auto& name : schema.value("required", json::array())) {
+        if (name.is_string()) required.insert(name.get<std::string>());
+    }
+    std::vector<json> pairs;
+    for (const auto& [name, property] : schema["properties"].items()) {
+        json value;
+        const bool string_enum = property.is_object() && property.contains("enum") && property["enum"].is_array() &&
+                                 !property["enum"].empty() &&
+                                 std::all_of(property["enum"].begin(), property["enum"].end(),
+                                             [](const json& v) { return v.is_string(); });
+        if (string_enum) {
+            std::vector<json> options;
+            for (const auto& option : property["enum"]) {
+                const std::string text = option.get<std::string>();
+                const bool wrapped = text.find_first_of("<&\n") != std::string::npos;
+                options.push_back(const_string(wrapped ? "<![CDATA[" + text + "]]>" : text));
+            }
+            value = {{"type", "or"}, {"elements", std::move(options)}};
+        } else if (glm_raw_value(property, schema)) {
+            std::optional<std::pair<int64_t, int64_t>> bounds;
+            if (sent_properties.contains(name) && sent_properties[name].is_object()) {
+                bounds = string_length_bounds(sent_properties[name]);
+            }
+            if (bounds) {
+                const std::string count = "{" + std::to_string(bounds->first) + "," +
+                                          (bounds->second < 0 ? "" : std::to_string(bounds->second)) + "}";
+                value = minicpm_value(regex("[^<&\\n]" + count), regex("[^\\]]" + count));
+            } else {
+                value = minicpm_value(regex(RAW), any_text());
+            }
+        } else {
+            // a $ref in the property points into the schema it came from
+            json sub = property;
+            for (const char* defs : {"$defs", "definitions"}) {
+                if (schema.contains(defs) && !sub.contains(defs)) sub[defs] = schema[defs];
+            }
+            value = minicpm_value(schema_content(sub), schema_content(sub));
+        }
+        json pair = tag("<param name=\"" + name + "\">", std::move(value), "</param>");
+        pairs.push_back(required.count(name) ? std::move(pair) : optional_format(std::move(pair)));
+    }
+    return sequence(std::move(pairs));
+}
+
 // ---------------------------------------------------------------- per format tool tags
 
 /// \brief Where the request's grammar dictates the text, see decode_constraint::penalty_free()
@@ -833,6 +964,11 @@ tool_syntax tool_tags(const chat_format_spec& spec, const std::vector<tool_def>&
                 syntax.trigger = "<tool_call>";
                 syntax.tags.push_back(
                     tag("<tool_call>" + tool.name, glm_arguments(tool.parameters, tool.declared), "</tool_call>"));
+                break;
+            case chat_format_kind::MINICPM_XML:
+                syntax.trigger = "<function name=\"";
+                syntax.tags.push_back(tag("<function name=\"" + tool.name + "\">",
+                                          minicpm_arguments(tool.parameters, tool.declared), "</function>"));
                 break;
             case chat_format_kind::LFM2_PYTHONIC:
             case chat_format_kind::CONTENT_ONLY:

@@ -124,7 +124,7 @@ def stream_entries(api: Api, body: dict[str, Any]) -> tuple[flm_api.Folded, list
     return folded, entries
 
 
-@case
+@case(tier="core")
 def nonstream_logprobs(api: Api) -> None:
     """Every content token has an entry with top_logprobs, and they spell the content."""
     msg, entries = nonstream_entries(api, logprobs_body(api, user(PROMPT)))
@@ -135,7 +135,7 @@ def nonstream_logprobs(api: Api) -> None:
     expect_covers(entries, msg["content"], "non-stream")
 
 
-@case
+@case(tier="core")
 def stream_logprobs(api: Api) -> None:
     """Content chunks carry their tokens' logprobs, the others carry null."""
     folded, entries = stream_entries(api, logprobs_body(api, user(PROMPT)))
@@ -146,7 +146,7 @@ def stream_logprobs(api: Api) -> None:
     expect_covers(entries, folded.content, "stream")
 
 
-@case
+@case(tier="full")
 def stream_matches_nonstream(api: Api) -> None:
     """Greedy streaming and non-streaming report the same tokens."""
     body = logprobs_body(api, user("Name three primary colors, comma separated."))
@@ -163,7 +163,7 @@ def stream_matches_nonstream(api: Api) -> None:
                          f"  non-stream: {plain[0]!r}")
 
 
-@case
+@case(tier="core")
 def max_tokens_is_exact(api: Api) -> None:
     """max_tokens N writes N tokens at most, and usage.completion_tokens counts every one."""
     for n in (1, 2, 5):
@@ -181,7 +181,7 @@ def max_tokens_is_exact(api: Api) -> None:
             expect(completion == n, f"max_tokens {n} stopped for length after {completion} completion tokens")
 
 
-@case
+@case(tier="variant")
 def top_logprobs_default(api: Api) -> None:
     """logprobs without top_logprobs gives every entry an empty top_logprobs."""
     # an answer budget: a model that reasons first gets room for that too
@@ -193,7 +193,7 @@ def top_logprobs_default(api: Api) -> None:
         check_entry(entry, 0, f"content[{i}]")
 
 
-@case
+@case(tier="variant")
 def off_by_default(api: Api) -> None:
     """Without logprobs the choice's logprobs is null and chunks carry none."""
     body = api.body(user(PROMPT), max_tokens=16)
@@ -205,7 +205,7 @@ def off_by_default(api: Api) -> None:
             expect(c.get("logprobs") is None, f"chunk {n}: logprobs was not asked for, got {c.get('logprobs')!r}")
 
 
-@case
+@case(tier="core", guards="reasoning leaking into logprobs.content")
 def reasoning_has_no_logprobs(api: Api) -> None:
     """With thinking on, the reasoning's tokens are left out of logprobs.content."""
     body = logprobs_body(api, user("What is 17 + 25? Answer with the number."), think=True, max_tokens=512)
@@ -220,7 +220,7 @@ def reasoning_has_no_logprobs(api: Api) -> None:
         expect_covers(streamed, folded.content, "stream with reasoning")
 
 
-@case
+@case(tier="core", guards="tool-call markup leaking into logprobs.content")
 def tool_call_has_no_logprobs(api: Api) -> None:
     """A forced tool call is not content, so its tokens have no entries."""
     body = logprobs_body(api, user("What's the weather in Paris?"), tools=WEATHER_TOOLS,
@@ -247,14 +247,14 @@ def expect_400(api: Api, fields: dict[str, Any], message_part: str,
     expect(not s.chunks, "streaming: chunks were sent before the rejection")
 
 
-@case
+@case(tier="variant")
 def top_logprobs_needs_logprobs(api: Api) -> None:
     """top_logprobs without logprobs: true is refused."""
     expect_400(api, {"top_logprobs": 2}, "requires logprobs")
     expect_400(api, {"logprobs": False, "top_logprobs": 2}, "requires logprobs")
 
 
-@case
+@case(tier="variant")
 def bad_top_logprobs(api: Api) -> None:
     """top_logprobs outside 0..20, or not an integer, is refused."""
     expect_400(api, {"logprobs": True, "top_logprobs": 21}, "between 0 and 20")
@@ -262,13 +262,13 @@ def bad_top_logprobs(api: Api) -> None:
     expect_400(api, {"logprobs": True, "top_logprobs": 1.5}, "between 0 and 20")
 
 
-@case
+@case(tier="variant")
 def bad_logprobs(api: Api) -> None:
     """A logprobs that is not a boolean is refused."""
     expect_400(api, {"logprobs": "yes"}, "must be a boolean")
 
 
-@case
+@case(tier="variant")
 def null_logprobs_is_unset(api: Api) -> None:
     """logprobs and top_logprobs sent as null mean not asked for."""
     choice = api.ok(api.body(user("Say hi."), max_tokens=8, logprobs=None, top_logprobs=None))

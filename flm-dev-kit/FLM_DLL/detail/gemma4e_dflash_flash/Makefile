@@ -43,6 +43,7 @@ CXX_FLAGS += $(FLM_MARCH) -ffast-math
 CXX_FLAGS += -fmax-errors=1
 CXX_FLAGS += -I../../include
 CXX_FLAGS += -I../q4nx
+CXX_FLAGS += -I../../../aie2p-launchlib/launchlib/include
 ifeq ($(FLM_USE_HRX),1)
 include ../../hrx.mk
 CXX_FLAGS += $(HRX_INC)
@@ -94,6 +95,7 @@ endif
 
 
 LOCAL_SOURCES = $(wildcard *.cpp)
+MTP_SOURCES = ../gemma4e_dflash/mtp_draft.cpp
 DEQUANT_SOURCES = $(wildcard ../dequant/*.cpp)
 GEMM_SOURCES = $(wildcard ../gemm/*.cpp)
 LM_HEAD_SOURCES = $(wildcard ../lm_head/*.cpp)
@@ -104,12 +106,13 @@ VISION_SOURCES = ../vision_common/norm.cpp
 # Compiling straight from .cpp to the .so (the old rule) made the link depend
 # only on the sources, so editing a header rebuilt nothing.
 LOCAL_OBJS = $(patsubst %.cpp,$(LIB_DIR)/%.o,$(LOCAL_SOURCES))
+MTP_OBJS = $(LIB_DIR)/mtp_draft.o
 DEQUANT_OBJS = $(patsubst %.cpp,$(LIB_DIR)/dequant_%.o,$(notdir $(DEQUANT_SOURCES)))
 GEMM_OBJS = $(patsubst %.cpp,$(LIB_DIR)/gemm_%.o,$(notdir $(GEMM_SOURCES)))
 LM_HEAD_OBJS = $(patsubst %.cpp,$(LIB_DIR)/lm_head_%.o,$(notdir $(LM_HEAD_SOURCES)))
 VISION_OBJS = $(patsubst %.cpp,$(LIB_DIR)/vision_%.o,$(notdir $(VISION_SOURCES)))
 
-OBJS = $(LOCAL_OBJS) $(DEQUANT_OBJS) $(GEMM_OBJS) $(LM_HEAD_OBJS) $(VISION_OBJS)
+OBJS = $(LOCAL_OBJS) $(MTP_OBJS) $(DEQUANT_OBJS) $(GEMM_OBJS) $(LM_HEAD_OBJS) $(VISION_OBJS)
 
 DEPS := $(OBJS:.o=.d)
 
@@ -120,6 +123,10 @@ directories:
 	mkdir -p $(FINAL_LIB_DIR)
 	mkdir -p $(BIN_DIR)
 	mkdir -p $(LIB_DIR)
+
+# Ordered FP32 accumulation and RNE BF16 rounding in host MTP layers require -fno-fast-math.
+$(LIB_DIR)/mtp_draft.o: ../gemma4e_dflash/mtp_draft.cpp | directories
+	$(CXX) $(CXX_FLAGS) -fno-fast-math -c -o $@ $<
 
 $(LIB_DIR)/%.o: %.cpp | directories
 	$(CXX) $(CXX_FLAGS) -c -o $@ $<

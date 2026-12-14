@@ -608,6 +608,100 @@ void parse_glm_xml_block(const std::string& body, bool closed, const param_types
     add_call(calls, name, out);
 }
 
+// ---------------------------------------------------------------- minicpm xml
+
+const std::string MINICPM_NAME_CLOSE = "\">";
+const std::string MINICPM_PARAM_OPEN = "<param name=\"";
+const std::string MINICPM_PARAM_CLOSE = "</param>";
+const std::string CDATA_OPEN = "<![CDATA[";
+const std::string CDATA_CLOSE = "]]>";
+
+/// \brief The call in one MiniCPM block: f"><param name="k">v</param>...
+/// \note The block starts after the opener's '<function name="'. MiniCPM5's template
+///       writes a string raw and anything else as JSON, either one in a CDATA section
+///       when it holds "<", "&" or a newline, so a value is typed by the tool's schema
+///       the way a Qwen XML one is, and kept exactly as written: no whitespace around
+///       it is layout. A raw value ends at its first "</param>", a CDATA one at its "]]>".
+void parse_minicpm_xml_block(const std::string& body, bool closed, const param_types& types,
+                             std::vector<chat_tool_call>& calls) {
+    const size_t name_end = body.find(MINICPM_NAME_CLOSE);
+    if (name_end == npos && !closed) {
+        return; // the name may still be growing
+    }
+    const std::string name = trim(body.substr(0, name_end));
+    if (name.empty()) {
+        return;
+    }
+    std::string out = "{";
+    bool first = true;
+    size_t p = name_end == npos ? npos : name_end + MINICPM_NAME_CLOSE.size();
+    while (p != npos) {
+        const size_t open = body.find(MINICPM_PARAM_OPEN, p);
+        if (open == npos) {
+            break;
+        }
+        const size_t key_begin = open + MINICPM_PARAM_OPEN.size();
+        const size_t key_end = body.find(MINICPM_NAME_CLOSE, key_begin);
+        if (key_end == npos) {
+            if (!closed) {
+                add_call(calls, name, out);
+                return; // the key is still being written
+            }
+            break;
+        }
+        const std::string key = body.substr(key_begin, key_end - key_begin);
+        const size_t value_begin = key_end + MINICPM_NAME_CLOSE.size();
+
+        std::string raw;
+        size_t value_end = npos; // past the value's "</param>"
+        bool value_closed = false;
+        if (starts_with_at(body, value_begin, CDATA_OPEN)) {
+            const size_t text_begin = value_begin + CDATA_OPEN.size();
+            const size_t cdata_end = body.find(CDATA_CLOSE, text_begin);
+            raw = body.substr(text_begin, (cdata_end == npos ? body.size() : cdata_end) - text_begin);
+            if (cdata_end != npos) {
+                value_closed = true;
+                const size_t close = body.find(MINICPM_PARAM_CLOSE, cdata_end + CDATA_CLOSE.size());
+                value_end = close == npos ? npos : close + MINICPM_PARAM_CLOSE.size();
+            } else if (!closed) {
+                raw = cut_partial_marker(raw, {&CDATA_CLOSE});
+            }
+        } else if (!closed && partial_marker_at(body, value_begin, body.size(), CDATA_OPEN)) {
+            raw.clear(); // a CDATA section, or text that starts like one: what follows will tell
+        } else {
+            const size_t close = body.find(MINICPM_PARAM_CLOSE, value_begin);
+            raw = body.substr(value_begin, (close == npos ? body.size() : close) - value_begin);
+            if (close != npos) {
+                value_closed = true;
+                value_end = close + MINICPM_PARAM_CLOSE.size();
+            } else if (!closed) {
+                raw = cut_partial_marker(raw, {&MINICPM_PARAM_CLOSE});
+            }
+        }
+        const type_set allowed = types.of(name, key);
+
+        out += first ? "\"" : ",\"";
+        first = false;
+        chat_json_escape_append(out, key);
+        out += "\":";
+        if (!value_closed && !closed) {
+            if (allowed == type_set{"string"}) {
+                // strings stream as they come; anything else waits for its end
+                out += '"';
+                chat_json_escape_append(out, raw);
+            }
+            add_call(calls, name, out);
+            return;
+        }
+        out += xml_value_to_json(raw, allowed);
+        p = value_end;
+    }
+    if (closed) {
+        out += '}';
+    }
+    add_call(calls, name, out);
+}
+
 // ---------------------------------------------------------------- lfm2 / gemma4
 
 void parse_lfm2_block(const std::string& body, bool closed, std::vector<chat_tool_call>& calls) {
@@ -681,6 +775,9 @@ void parse_tool_block(const chat_format_spec& spec, const std::string& body, boo
             break;
         case chat_format_kind::GLM_XML:
             parse_glm_xml_block(body, closed, types, calls);
+            break;
+        case chat_format_kind::MINICPM_XML:
+            parse_minicpm_xml_block(body, closed, types, calls);
             break;
         case chat_format_kind::LFM2_PYTHONIC:
             parse_lfm2_block(body, closed, calls);

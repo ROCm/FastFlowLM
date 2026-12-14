@@ -101,7 +101,12 @@ void delta_net_norm(
     _lock_acquire(w_cons_lock, 1);
     _lock_acquire(y_prod_lock, 1);
 
-    for (int i = 0; i < Linear_DV / L_V_HEAD_DIM; i++){
+#if !defined(SKIP_NORM)  // timing experiment: locks only
+    for (int i = 0; i < Linear_DV / L_V_HEAD_DIM; i++)
+#else
+    for (int i = 0; i < 0; i++)
+#endif
+    {
         _delta_net_norm(it_y, it_v, w);
         it_y += L_V_HEAD_DIM;
         it_v += L_V_HEAD_DIM;

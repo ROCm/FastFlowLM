@@ -1,0 +1,15 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+#
+# Who reviews a change to CI. The workflows, actions and scripts under .github/
+# decide what runs on the self-hosted NPU runners, and a branch in this
+# repository runs them there without npu-approve (build-and-test.yml
+# npu-gate), so a change to them needs one of these owners' approval. That
+# holds once the main branch ruleset requires code owner review; until then
+# this file only asks for their review. The last matching line wins: a line
+# for a narrower path must list every owner it needs.
+
+/.github/     @zaneni6 @michyu-amd @tawei-amd
+
+# The CI manifest, once it exists.
+/.github/ci/  @zaneni6 @michyu-amd @tawei-amd

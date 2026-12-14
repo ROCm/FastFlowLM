@@ -1,0 +1,313 @@
+{
+    "q4nx_config": {
+        "row_block_size": 32,
+        "col_block_size": 256,
+        "parallel_size": 32,
+        "keep_block_in_2D": true
+    },
+    "vision_config": {
+        "vision_MM_K": 256,
+        "vision_MM_N": 64
+    },
+    "default_tensor_type": "Q4_K",
+    "name_map": {
+        "embedding": {
+            "gguf_name": "token_embd.weight",
+            "q4nx_name": "model.embed_tokens.weight",
+            "default_tensor_type": "BF16"
+        },
+        "q_proj": {
+            "gguf_name": "blk.{bid}.attn_q.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.q_proj.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "q_norm": {
+            "gguf_name": "blk.{bid}.attn_q_norm.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.q_norm.weight",
+            "default_tensor_type": "F32"
+        },
+        "k_proj": {
+            "gguf_name": "blk.{bid}.attn_k.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.k_proj.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "k_norm": {
+            "gguf_name": "blk.{bid}.attn_k_norm.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.k_norm.weight",
+            "default_tensor_type": "F32"
+        },
+        "v_proj": {
+            "gguf_name": "blk.{bid}.attn_v.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.v_proj.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "o_proj": {
+            "gguf_name": "blk.{bid}.attn_output.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.o_proj.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "indexer_q_proj": {
+            "gguf_name": "blk.{bid}.indexer.q_proj.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.indexer.q_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "indexer_k_proj": {
+            "gguf_name": "blk.{bid}.indexer.k_proj.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.indexer.k_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "indexer_q_norm": {
+            "gguf_name": "blk.{bid}.indexer.q_norm.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.indexer.q_norm.weight",
+            "default_tensor_type": "F32"
+        },
+        "indexer_k_norm": {
+            "gguf_name": "blk.{bid}.indexer.k_norm.weight",
+            "q4nx_name": "model.layer.{bid}.self_attn.indexer.k_norm.weight",
+            "default_tensor_type": "F32"
+        },
+        "linear_qkv_gate_proj": {
+            "gguf_name": "blk.{bid}.attn_qkv_gate.weight",
+            "q4nx_name": "model.layer.{bid}.linear_attn.qkv_proj.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "linear_beta_alpha_proj": {
+            "gguf_name": "blk.{bid}.ssm_beta_alpha.weight",
+            "q4nx_name": "model.layer.{bid}.linear_attn.ssm_beta_proj.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "linear_a": {
+            "gguf_name": "blk.{bid}.ssm_a",
+            "q4nx_name": "model.layer.{bid}.linear_attn.ssm_a",
+            "default_tensor_type": "F32"
+        },
+        "linear_dt": {
+            "gguf_name": "blk.{bid}.ssm_dt.bias",
+            "q4nx_name": "model.layer.{bid}.linear_attn.ssm_dt.bias",
+            "default_tensor_type": "F32"
+        },
+        "linear_conv": {
+            "gguf_name": "blk.{bid}.ssm_conv1d.weight",
+            "q4nx_name": "model.layer.{bid}.linear_attn.ssm_conv1d.weight",
+            "default_tensor_type": "BF16"
+        },
+        "linear_norm": {
+            "gguf_name": "blk.{bid}.ssm_norm.weight",
+            "q4nx_name": "model.layer.{bid}.linear_attn.ssm_norm.weight",
+            "default_tensor_type": "BF16"
+        },
+        "linear_out_proj": {
+            "gguf_name": "blk.{bid}.ssm_out.weight",
+            "q4nx_name": "model.layer.{bid}.linear_attn.ssm_out_proj.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "router": {
+            "gguf_name": "blk.{bid}.ffn_gate_inp.weight",
+            "q4nx_name": "model.layer.{bid}.moe_router.weight",
+            "default_tensor_type": "BF16"
+        },
+        "shared_expert_gate": {
+            "gguf_name": "blk.{bid}.ffn_gate_inp_shexp.weight",
+            "q4nx_name": "model.layer.{bid}.shared_expert_gate.weight",
+            "default_tensor_type": "BF16"
+        },
+        "up_exp_proj": {
+            "gguf_name": "blk.{bid}.ffn_up_exps.weight",
+            "q4nx_name": "model.layer.{bid}.mlp.up_exps_proj.weight",
+            "default_tensor_type": "Q4_K"
+        },
+        "up_share_exp_proj": {
+            "gguf_name": "blk.{bid}.ffn_up_shexp.weight",
+            "q4nx_name": "model.layer.{bid}.mlp.share_up_exps_proj.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "gate_exp_proj": {
+            "gguf_name": "blk.{bid}.ffn_gate_exps.weight",
+            "q4nx_name": "model.layer.{bid}.mlp.gate_exps_proj.weight",
+            "default_tensor_type": "Q4_K"
+        },
+        "gate_share_exp_proj": {
+            "gguf_name": "blk.{bid}.ffn_gate_shexp.weight",
+            "q4nx_name": "model.layer.{bid}.mlp.share_gate_exps_proj.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "down_exp_proj": {
+            "gguf_name": "blk.{bid}.ffn_down_exps.weight",
+            "q4nx_name": "model.layer.{bid}.mlp.down_exps_proj.weight",
+            "default_tensor_type": "Q4_K"
+        },
+        "down_share_exp_proj": {
+            "gguf_name": "blk.{bid}.ffn_down_shexp.weight",
+            "q4nx_name": "model.layer.{bid}.mlp.share_down_exps_proj.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "hc_attn_norm": {
+            "gguf_name": "blk.{bid}.hc_attn_norm.weight",
+            "q4nx_name": "model.layer.{bid}.hc_attn.norm.weight",
+            "default_tensor_type": "F32"
+        },
+        "hc_attn_down": {
+            "gguf_name": "blk.{bid}.hc_attn_down_inject.weight",
+            "q4nx_name": "model.layer.{bid}.hc_attn.down.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "hc_attn_up": {
+            "gguf_name": "blk.{bid}.hc_attn_up.weight",
+            "q4nx_name": "model.layer.{bid}.hc_attn.up.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "hc_ffn_norm": {
+            "gguf_name": "blk.{bid}.hc_ffn_norm.weight",
+            "q4nx_name": "model.layer.{bid}.hc_ffn.norm.weight",
+            "default_tensor_type": "F32"
+        },
+        "hc_ffn_down": {
+            "gguf_name": "blk.{bid}.hc_ffn_down_inject.weight",
+            "q4nx_name": "model.layer.{bid}.hc_ffn.down.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "hc_ffn_up": {
+            "gguf_name": "blk.{bid}.hc_ffn_up.weight",
+            "q4nx_name": "model.layer.{bid}.hc_ffn.up.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "hc_head_norm": {
+            "gguf_name": "output_hc_norm.weight",
+            "q4nx_name": "model.hc_head.norm.weight",
+            "default_tensor_type": "F32"
+        },
+        "hc_head_down": {
+            "gguf_name": "output_hc_down.weight",
+            "q4nx_name": "model.hc_head.down.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "hc_head_up": {
+            "gguf_name": "output_hc_up.weight",
+            "q4nx_name": "model.hc_head.up.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "ple_key": {
+            "gguf_name": "blk.{bid}.ple_key.weight",
+            "q4nx_name": "model.layer.{bid}.ple.key_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "ple_value": {
+            "gguf_name": "blk.{bid}.ple_value.weight",
+            "q4nx_name": "model.layer.{bid}.ple.value_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "ple_conv": {
+            "gguf_name": "blk.{bid}.ple_conv1d.weight",
+            "q4nx_name": "model.layer.{bid}.ple.conv1d.weight",
+            "default_tensor_type": "F32"
+        },
+        "ple_norm_key": {
+            "gguf_name": "blk.{bid}.ple_norm_key.weight",
+            "q4nx_name": "model.layer.{bid}.ple.norm_key.weight",
+            "default_tensor_type": "F32"
+        },
+        "ple_norm_query": {
+            "gguf_name": "blk.{bid}.ple_norm_query.weight",
+            "q4nx_name": "model.layer.{bid}.ple.norm_query.weight",
+            "default_tensor_type": "F32"
+        },
+        "ple_norm_conv": {
+            "gguf_name": "blk.{bid}.ple_norm_conv.weight",
+            "q4nx_name": "model.layer.{bid}.ple.norm_conv.weight",
+            "default_tensor_type": "F32"
+        },
+        "lm_head": {
+            "gguf_name": "output.weight",
+            "q4nx_name": "lm_head.weight",
+            "default_tensor_type": "Q8_0"
+        },
+        "vision_position_embed": {
+            "gguf_name": "v.position_embd.weight",
+            "q4nx_name": "model.visual.pos_embed.weight"
+        },
+        "vision_patch_embd_weight": {
+            "gguf_name": "v.patch_embd.weight",
+            "q4nx_name": "model.visual.patch_embed.proj.weight"
+        },
+        "vision_patch_embd_weight1": {
+            "gguf_name": "v.patch_embd.weight.1",
+            "q4nx_name": "model.visual.patch_embed.proj.weight.1"
+        },
+        "vision_patch_embd_bias": {
+            "gguf_name": "v.patch_embd.bias",
+            "q4nx_name": "model.visual.patch_embed.proj.bias"
+        },
+        "visual_merger_norm_weight": {
+            "gguf_name": "v.post_ln.weight",
+            "q4nx_name": "model.visual.merger.norm.weight"
+        },
+        "visual_merger_norm_bias": {
+            "gguf_name": "v.post_ln.bias",
+            "q4nx_name": "model.visual.merger.norm.bias"
+        },
+        "visual_merger_linear_fc1_weight": {
+            "gguf_name": "mm.0.weight",
+            "q4nx_name": "model.visual.merger.linear_fc1.weight"
+        },
+        "visual_merger_linear_fc1_bias": {
+            "gguf_name": "mm.0.bias",
+            "q4nx_name": "model.visual.merger.linear_fc1.bias"
+        },
+        "visual_merger_linear_fc2_weight": {
+            "gguf_name": "mm.2.weight",
+            "q4nx_name": "model.visual.merger.linear_fc2.weight"
+        },
+        "visual_merger_linear_fc2_bias": {
+            "gguf_name": "mm.2.bias",
+            "q4nx_name": "model.visual.merger.linear_fc2.bias"
+        },
+        "visual_attn_out_bias": {
+            "gguf_name": "v.blk.{bid}.attn_out.bias",
+            "q4nx_name": "model.visual.blocks.{bid}.attn.proj.bias"
+        },
+        "visual_attn_out_weight": {
+            "gguf_name": "v.blk.{bid}.attn_out.weight",
+            "q4nx_name": "model.visual.blocks.{bid}.attn.proj.weight"
+        },
+        "visual_attn_qkv_bias": {
+            "gguf_name": "v.blk.{bid}.attn_qkv.bias",
+            "q4nx_name": "model.visual.blocks.{bid}.attn.qkv.bias"
+        },
+        "visual_attn_qkv_weight": {
+            "gguf_name": "v.blk.{bid}.attn_qkv.weight",
+            "q4nx_name": "model.visual.blocks.{bid}.attn.qkv.weight"
+        },
+        "visual_mlp_fc1_bias": {
+            "gguf_name": "v.blk.{bid}.ffn_up.bias",
+            "q4nx_name": "model.visual.blocks.{bid}.mlp.linear_fc1.bias"
+        },
+        "visual_mlp_fc1_weight": {
+            "gguf_name": "v.blk.{bid}.ffn_up.weight",
+            "q4nx_name": "model.visual.blocks.{bid}.mlp.linear_fc1.weight"
+        },
+        "visual_mlp_fc2_weight": {
+            "gguf_name": "v.blk.{bid}.ffn_down.weight",
+            "q4nx_name": "model.visual.blocks.{bid}.mlp.linear_fc2.weight"
+        },
+        "visual_mlp_fc2_bias": {
+            "gguf_name": "v.blk.{bid}.ffn_down.bias",
+            "q4nx_name": "model.visual.blocks.{bid}.mlp.linear_fc2.bias"
+        },
+        "visual_ln1_bias": {
+            "gguf_name": "v.blk.{bid}.ln1.bias",
+            "q4nx_name": "model.visual.blocks.{bid}.norm1.bias"
+        },
+        "visual_ln1_weight": {
+            "gguf_name": "v.blk.{bid}.ln1.weight",
+            "q4nx_name": "model.visual.blocks.{bid}.norm1.weight"
+        },
+        "visual_ln2_bias": {
+            "gguf_name": "v.blk.{bid}.ln2.bias",
+            "q4nx_name": "model.visual.blocks.{bid}.norm2.bias"
+        },
+        "visual_ln2_weight": {
+            "gguf_name": "v.blk.{bid}.ln2.weight",
+            "q4nx_name": "model.visual.blocks.{bid}.norm2.weight"
+        }
+    }
+}

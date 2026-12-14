@@ -7,6 +7,7 @@
 #include "AutoModel/model_extension_frontend.hpp"
 #include "AutoEmbeddingModel/auto_embedding_model.hpp"
 #include "model_extension_detail.hpp"
+#include "whisper/whisper_family.hpp"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -352,7 +353,7 @@ void FrontendDeleter::operator()(AutoModel* frontend) noexcept {
 }
 
 bool is_reserved_builtin_family(std::string_view family) {
-    return family == "whisper-v3" || family == "embed-gemma" || family == "d3";
+    return flm::is_whisper_family(family) || family == "embed-gemma" || family == "d3" || family == "d1";
 }
 
 bool builtin_frontend_requires_builtin_engine(std::string_view family) {
@@ -361,8 +362,9 @@ bool builtin_frontend_requires_builtin_engine(std::string_view family) {
     return family == "qwen3.6-moe" || family == "qwen3.6-moe-pruned" ||
            family == "qwen3.6-moe-mxint8" ||
            family == "minicpm-v-4.7" || family == "minicpm-v-4.7-q8" ||
-           family == "minicpm-v-4.7-mxint8" ||
-           family == "minicpm-v-4.7-moe" || family == "gemma4-12b";
+           family == "minicpm-v-4.7-mxint8" || family == "minicpm-v-4.7-moe" ||
+           family == "minicpm-v-4.7-bf16" || family == "minicpm-v-4.7-q80" ||
+           family == "gemma4-12b";
 }
 
 FrontendRegistry::FrontendRegistry() {

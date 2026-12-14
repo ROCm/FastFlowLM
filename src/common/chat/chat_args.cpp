@@ -94,6 +94,7 @@ private:
     size_t pos_;
     chat_relaxed_dialect dialect_;
     bool done_;
+    int depth_ = 0; // objects and arrays open around pos_
     std::string out_;
 
     bool starved() const {
@@ -271,14 +272,69 @@ private:
         return n;
     }
 
+    /// \brief Whether a plain quote that passed plain_quote_closes really closes the string
+    /// \param i just after the quote
+    /// \note Read as a closer, the quote is followed by members of the call. Those cannot
+    ///       close the call and then go on with more text, and the next real <|"|> has to open
+    ///       a value; one followed by `,` or a closer is this string's own closer. A real
+    ///       marker never sits inside a value, so an opener settles it unless another plain
+    ///       quote on the way could be the closer; then the markers left must pair up.
+    quote_verdict plain_quote_fits(size_t i) const {
+        auto ws = [&](size_t j) {
+            while (j < s_.size() && is_ws(s_[j])) j++;
+            return j;
+        };
+        // {name: "x", age: 3}; would close the call at } with code after it
+        int depth = depth_;
+        for (size_t j = i; j < s_.size(); j++) {
+            const char c = s_[j];
+            if (c == '"' || c == '`' || s_.compare(j, GEMMA4_QUOTE.size(), GEMMA4_QUOTE) == 0) {
+                break;
+            }
+            if (c == '{' || c == '[' || c == '(') {
+                depth++;
+            } else if (is_closer(c) && --depth == 0) {
+                static const std::string CALL = "call:";
+                const size_t k = ws(j + 1);
+                const size_t rem = s_.size() - k;
+                if (rem < CALL.size() && CALL.compare(0, rem, s_, k, rem) == 0) {
+                    if (!done_) return quote_verdict::UNKNOWN;
+                } else if (s_.compare(k, CALL.size(), CALL) != 0) {
+                    return quote_verdict::TEXT;
+                }
+                break;
+            }
+        }
+        const size_t marker = s_.find(GEMMA4_QUOTE, i);
+        if (marker == std::string::npos) {
+            return done_ ? quote_verdict::CLOSES : quote_verdict::UNKNOWN;
+        }
+        const size_t after = ws(marker + GEMMA4_QUOTE.size());
+        if (after >= s_.size()) {
+            return done_ ? quote_verdict::TEXT : quote_verdict::UNKNOWN;
+        }
+        if (s_[after] == ',' || is_closer(s_[after])) {
+            return quote_verdict::TEXT;
+        }
+        // the marker opens the next value; a later quote may still be the closer, as in f("p", q: 1)"
+        for (size_t j = i; j < marker; j++) {
+            if ((s_[j] == '"' || s_[j] == '`') && plain_quote_closes(j + 1) == quote_verdict::CLOSES) {
+                if (!done_) return quote_verdict::UNKNOWN;
+                return real_markers_from(i) % 2 == 0 ? quote_verdict::CLOSES : quote_verdict::TEXT;
+            }
+        }
+        return quote_verdict::CLOSES;
+    }
+
     /// \brief Read a Gemma4 <|"|> string after its opener into dst, JSON escaped
     /// \note Gemma4 strings are raw text, so a <|"|> (or the plain " or ` the
     ///       model sometimes writes instead) only closes the string when the
     ///       value ends right after it; otherwise it is part of the text. Until
     ///       the next non-space character shows which, the candidate is held.
     ///       The real <|"|> ends the value when a `,` or a closer follows; a
-    ///       plain quote needs more proof (see plain_quote_closes) and waits
-    ///       for the end of the call, so a quote in code never ends the value.
+    ///       plain quote needs more proof (plain_quote_closes, plain_quote_fits)
+    ///       and waits until the text gives it, so a quote in code never ends
+    ///       the value.
     bool scan_gemma4_string(std::string& dst) {
         while (true) {
             if (starved()) {
@@ -306,10 +362,7 @@ private:
                 } else {
                     verdict = plain_quote_closes(next);
                     if (verdict == quote_verdict::CLOSES) {
-                        // the string was opened by a real <|"|>: the quote only closes it when the
-                        // markers after it pair up among themselves, an odd one is this string's closer
-                        verdict = !done_ ? quote_verdict::UNKNOWN
-                                         : (real_markers_from(next) % 2 == 0 ? quote_verdict::CLOSES : quote_verdict::TEXT);
+                        verdict = plain_quote_fits(next);
                     }
                 }
                 if (verdict == quote_verdict::UNKNOWN) {
@@ -433,7 +486,15 @@ private:
         return key_status::OK;
     }
 
+    /// \brief Counts the levels open for plain_quote_fits
+    struct level {
+        int& depth;
+        explicit level(int& d) : depth(d) { depth++; }
+        ~level() { depth--; }
+    };
+
     bool members(char close, char sep) {
+        level lv(depth_);
         out_ += '{';
         bool first = true;
         while (true) {
@@ -474,6 +535,7 @@ private:
     }
 
     bool array() {
+        level lv(depth_);
         out_ += '[';
         bool first = true;
         while (true) {

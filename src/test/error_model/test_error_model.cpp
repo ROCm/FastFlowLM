@@ -1,7 +1,8 @@
 /// \file test_error_model.cpp
 /// \brief error_model.hpp: protocol routing, OpenAI / Ollama / System One writers, M4 prefill
 ///        status resolution, M6 model_error mapping, Q7 session_cleared placement, exception
-///        classification, stream error frames, and UTF-8-safe JSON serialization. No NPU needed.
+///        classification, stream error frames, UTF-8-safe JSON serialization, and the model load
+///        failure message. No NPU needed.
 #include "error_model.hpp"
 
 #include <cstdio>
@@ -266,6 +267,18 @@ void test_stream_abort() {
     CHECK(!stream_abort_frames(Protocol::SystemOne, err).has_value());
 }
 
+void test_load_failed_message() {
+    std::printf("load failed message\n");
+    // No reason known: the legacy message, unchanged.
+    CHECK(load_failed_message("qwen3:0.6b", "") == "Failed to load qwen3:0.6b model!");
+    // A reason keeps the legacy prefix so clients matching it still do.
+    const std::string msg = load_failed_message("qwen3:0.6b", "context length 999999 exceeds the maximum");
+    CHECK(msg == "Failed to load qwen3:0.6b model: context length 999999 exceeds the maximum");
+    CHECK(msg.rfind("Failed to load qwen3:0.6b model", 0) == 0);
+    const ojson oai = make_error(ErrorValue{500, "server_error", msg});
+    CHECK(oai["error"]["code"] == 500 && oai["error"]["type"] == "server_error" && oai["error"]["message"] == msg);
+}
+
 }  // namespace
 
 int main() {
@@ -275,6 +288,7 @@ int main() {
     test_exceptions_and_prefill();
     test_stream_and_utf8();
     test_stream_abort();
+    test_load_failed_message();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

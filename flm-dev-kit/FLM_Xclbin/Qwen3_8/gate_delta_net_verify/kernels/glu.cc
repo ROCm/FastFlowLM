@@ -86,7 +86,11 @@ void glu(
         bf16 * y = is_y_ping ? y_ping : y_pong;
         _lock_acquire(y_prod_lock);
 
+#if !defined(SKIP_GLU)  // timing experiment: locks only
         swiglu_round<GLU_ROUND>(y, up, gate);
+#else
+        (void)y; (void)up; (void)gate;
+#endif
 
         _lock_release(x_prod_lock, 2);
         _lock_release(y_cons_lock);

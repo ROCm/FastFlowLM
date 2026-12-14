@@ -201,10 +201,10 @@ class chat_template {
         // GLM-4.5 and Laguna-2.1 write the key as <arg_key>argument_needle</arg_key>. Missed, the
         // template counts as one without tool calls, and the polyfills rewrite its tool calls and
         // tool responses as JSON text. Hy-Memory's dialect, with <tool_sep> after the name, keeps
-        // the polyfills: FLM does not parse its calls.
+        // the polyfills: FLM does not parse its calls. MiniCPM5 writes <param name="argument_needle">.
         const auto renders_argument = [&contains](const std::string & out) {
             return contains(out, "<parameter=argument_needle>") || contains(out, "\"argument_needle\":") ||
-                   contains(out, "'argument_needle':") ||
+                   contains(out, "'argument_needle':") || contains(out, "<param name=\"argument_needle\">") ||
                    (contains(out, ">argument_needle<") && !contains(out, "<tool_sep>"));
         };
         out = try_raw_render(json::array({

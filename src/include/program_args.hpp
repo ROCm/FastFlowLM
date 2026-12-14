@@ -23,7 +23,10 @@ struct program_args_t {
     bool embed = false;
     std::string asr_tag = "whisper-v3:turbo";   // ASR model to load when asr is set (-a <tag>)
     std::string embed_tag = "embed-gemma:300m"; // embedding model to load when embed is set (-e <tag>)
+    bool timestamps = false; // run: print an audio transcript as timed segments (--timestamps, Whisper -a models)
     std::string decision = ""; // --decision <tag>: serve a decision model (POST /v1/systemone)
+    bool auto_model = false; // --auto-model: enable experimental automatic model routing (serve)
+    std::string auto_models; // --auto-models <tag,tag>: allowlist for --auto-model (serve)
     bool json_output = false;
     int ctx_length = -1; // let model decide
      std::string backend = ""; // let the catalog decide; see AutoModel/model_backend.hpp
@@ -62,8 +65,10 @@ struct program_args_t {
     // for serve command
     std::string host = "127.0.0.1";
     size_t max_socket_connections = 10;
+    bool socket_given = false;  // --socket / -s on the command line
     size_t max_npu_queue = 10;
     int max_loaded_models = 1;  // serve: at most one chat engine per device
+    bool allow_request_half_close = false;
     int idle_timeout = 5;
     int read_timeout = 30;
     int write_timeout = 30;

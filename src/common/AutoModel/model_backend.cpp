@@ -219,7 +219,11 @@ std::unique_ptr<ModelBackend> BackendRegistry::create(
     const std::string& family, const std::string& id,
     const std::string& provider,
     const BackendContext& context) const {
-    return lookup(family, id, provider).factory(context);
+    const Entry entry = lookup(family, id, provider);
+    // The factory is told what it was registered with: the one statement of it.
+    BackendContext registered = context;
+    registered.traits = entry.traits;
+    return entry.factory(registered);
 }
 
 BackendSelection resolve_backend_selection(

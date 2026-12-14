@@ -43,7 +43,7 @@ This page says what FLM does with the fields of a `/v1/chat/completions` or `/v1
 | `min_tokens` | 32-bit integer ≥ 0 | vLLM-style extension. End-of-sequence tokens are not sampled until at least `min_tokens` tokens have been generated; the reply can run one or two tokens over (more with speculative decoding). `max_tokens` still ends the reply. |
 | `ignore_eos` | `true` / `false` | vLLM-style extension. End-of-sequence tokens are never sampled, so the reply runs to `max_tokens` (or the context limit). Meant for fixed-length benchmarking. |
 
-> `min_tokens` and `ignore_eos` mask the end-of-sequence ids before sampling, so they work on every sampling path. `qwen3.8-mtp`, `qwen3.8-dflash2` and `inkling-2-dflash2` keep speculating for a sampled request (on `inkling-2-dflash2` also for a greedy request with penalties, `tool_choice` or `response_format`), with the mask applied at every position. Any other greedy request (`temperature` 0 or `top_k` 1) on them decodes one token at a time while either is in force, because its drafts are checked against the model's top token inside the engine; expect a much lower speed there. With `ignore_eos`, `tool_choice` and `response_format` constrain the reply only until the grammar would end it; after that the rest of the reply is unconstrained, so tool calls and JSON output are not guaranteed to be valid.
+> `min_tokens` and `ignore_eos` mask the end-of-sequence ids before sampling, so they work on every sampling path. `qwen3.8-mtp`, `qwen3.8-dflash2`, `inkling-2-dflash2` and `qwen3.5-dflash2` keep speculating for a sampled request (on `inkling-2-dflash2` and `qwen3.5-dflash2` also for a greedy request with penalties, `tool_choice` or `response_format`), with the mask applied at every position. Any other greedy request (`temperature` 0 or `top_k` 1) on them decodes one token at a time while either is in force, because its drafts are checked against the model's top token inside the engine; expect a much lower speed there. With `ignore_eos`, `tool_choice` and `response_format` constrain the reply only until the grammar would end it; after that the rest of the reply is unconstrained, so tool calls and JSON output are not guaranteed to be valid.
 
 Each token is chosen in this order: penalties → the `tool_choice` / `response_format` grammar, if any → `top_k` → `top_p` and the model's min-p cut-off → `temperature` → sample.
 
@@ -77,7 +77,7 @@ A request that sends no sampling fields uses the model's own defaults, which dif
 
 | Models | `presence_penalty` at load |
 |---|---|
-| `qwen3.5:*`, `qwen3.5-core:*`, `qwen3.5-oga-hipep:*`, `qwen3.6-oga-hipep:*`, `qwen3.6-moe:35b-a3b`, `qwen3.6-moe-core:35b-a3b`, `qwen3.8-mtp:27b`, `qwen3.8-core:27b`, `qwen3.8-dflash2:27b`, `qwen3.8-oga-hipep:27b`, `qwen3.8-flash-next-oga-hipep:125b-a6b`, `minicpm-v-4.7:1b`, `minicpm-ocr:1.0` | 1.5 |
+| `qwen3.5:*`, `qwen3.5-dflash2:*`, `qwen3.5-core:*`, `qwen3.5-oga-hipep:*`, `qwen3.6-oga-hipep:*`, `qwen3.6-moe:35b-a3b`, `qwen3.6-moe-core:35b-a3b`, `qwen3.8-mtp:27b`, `qwen3.8-core:27b`, `qwen3.8-dflash2:27b`, `qwen3.8-oga-hipep:27b`, `qwen3.8-flash-next-oga-hipep:125b-a6b`, `minicpm-v-4.7:1b`, `minicpm-ocr:1.0` | 1.5 |
 | every other model | 0 |
 
 Sending `presence_penalty=0` turns the default off for that request.
@@ -106,7 +106,7 @@ The [log probabilities](https://fastflowlm.com/docs/instructions/server/openapi/
 
 > **`qwen3.8-mtp:27b` and `qwen3.8-dflash2:27b`:** a sampled request (`temperature` above 0 and `top_k` not 1) samples every position, drafted or not, with the penalties, `temperature`, `top_k` and `top_p`, and every token enters the penalty window. A greedy request compares drafted tokens with the model's own most likely token: tokens from a speculative batch (drafted, or the model's own correction) skip the penalties and don't enter the penalty window.
 
-> **`inkling-2-dflash2:mini`:** when a request sets any penalty, `tool_choice`/`response_format` grammar or sampling (`temperature` above 0 and `top_k` not 1), every position, drafted or not, is chosen with all of them exactly as in plain decoding, and every token enters the penalty window. A greedy request with none of these compares drafted tokens with the model's most likely token.
+> **`inkling-2-dflash2:mini` and `qwen3.5-dflash2:4b`:** when a request sets any penalty, `tool_choice`/`response_format` grammar or sampling (`temperature` above 0 and `top_k` not 1), every position, drafted or not, is chosen with all of them exactly as in plain decoding, and every token enters the penalty window. A greedy request with none of these compares drafted tokens with the model's most likely token.
 
 ---
 
@@ -162,6 +162,7 @@ What `seed` does:
 - **It applies to its own request only.** The sampler's random generator restarts from the seed when the request starts. A request without `seed` gets a generator seeded from the clock.
 - **The [penalty window](#-the-penalty-window) starts empty**, as it does for every request, so the same seeded request samples the same way whatever ran before it.
 - **The other sampling fields come from the request or the model's defaults**, never from an earlier request, so two calls with the same fields and `seed` give the same text.
+- **Speculative models speculate on a fixed schedule.** On the DFlash and MTP tags (`nemotron3.5-bolt-dflash*`, `gemma4-mtp:e4b`, `gemma4e-mtp-flash:e4b`), a seeded request always speculates. The adaptive guard, which would otherwise pause speculation when it isn't paying off based on live timings, is off for it, so the same request takes the same steps every time. On text the draft predicts poorly, a seeded request can decode a little slower than an unseeded one.
 
 There is no `system_fingerprint` to compare: non-streaming responses have none, and each stream gets a random one.
 
@@ -276,7 +277,7 @@ Before generating, FLM reads the prompt into the model's KV cache. This is the *
 
 | Models | `max_prefill_len` |
 |---|---|
-| Flash models (`gemma4e-flash:*`, `nemotron3.5-bolt-dflash-flash:e4b`, `qwen3vl-flash:4b`) | 1024 |
+| Flash models (`gemma4e-flash:*`, `gemma4e-mtp-flash:e4b`, `nemotron3.5-bolt-dflash-flash:e4b`, `qwen3vl-flash:4b`) | 1024 |
 | `hy-mt2-flash:1.8b`, `hy-mt3-flash:1.8b`, every other chat model | 4096 |
 
 **`max_prefill_len` is not a limit on the prompt.** A longer prompt just takes more chunks. A 32,000-token prompt on a model with 4096-token chunks is read in eight passes, seven of 4096 tokens and one of 3,328, and the server log shows each one:

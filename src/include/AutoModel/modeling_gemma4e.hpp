@@ -350,6 +350,10 @@ public:
         return Gemma4e::apply_chat_template(messages, no_tools, continue_final_message);
     }
 
+    /// \brief The template above drops the tools: no tool grammar, and a forced call is refused
+    ///        rather than made up for a tool the model never saw.
+    bool tools_enabled() const override { return false; }
+
     /// \brief Single-turn (every insert() starts over), so the server rejects
     ///        continue_final_message for it; Gemma4e's true is not inherited.
     bool supports_continue_final_message() const override { return false; }

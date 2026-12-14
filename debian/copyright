@@ -1,0 +1,105 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: FastFlowLM
+Source: https://github.com/ROCm/FastFlowLM
+Comment:
+ The package installs the license texts under /opt/fastflowlm/share/flm/:
+ LICENSE_RUNTIME.txt (MIT, flm and flm-dev-kit), LICENSE_BINARY.txt
+ (FastFlowLM NPU Binary License, the .xclbin files and the prebuilt NPU
+ engine libraries) and THIRD_PARTY_NOTICES.txt (the third-party components
+ that flm is built from or statically links, with their copyright notices
+ and full license texts).
+ .
+ Files in flm-dev-kit/ that carry their own SPDX license line (for example
+ the mlir-aie-derived files under Apache-2.0 WITH LLVM-exception) keep that
+ license; see THIRD_PARTY_NOTICES.txt.
+
+Files: *
+Copyright: 2026 Advanced Micro Devices, Inc.
+License: MIT
+
+Files: src/xclbins/*
+ src/lib/*
+Copyright: 2026 Advanced Micro Devices, Inc.
+License: FastFlowLM-NPU-Binary
+
+Files: third_party/*
+ src/include/aiebu/*
+ src/include/base64.hpp
+ src/include/biovault_bfloat16.h
+ src/include/dr_libs/*
+ src/include/lodepng/*
+ src/include/minja/*
+ src/include/nlohmann/*
+ src/include/npu_utils/amdxdna_accel.h
+ src/include/onnxruntime-genai/*
+ src/include/pocketfft/*
+ src/include/tokenizer/tokenizers_c.h
+ src/include/tokenizer/tokenizers_cpp.h
+ src/pull/picosha2.h
+ src/common/AutoModel/audio_utils.py
+ src/lib/abseil_dll.dll
+ src/lib/libcurl.dll
+ src/lib/libprotobuf.dll
+ src/lib/libprotobuf-lite.dll
+ src/lib/libprotoc.dll
+ src/lib/msvcp140.dll
+ src/lib/pkgconf-7.dll
+ src/lib/vcruntime140.dll
+ src/lib/vcruntime140_1.dll
+ src/lib/zlib1.dll
+ src/lib/xrt/libaiebu.a
+ src/lib/xrt/aiebu_static.lib
+ .github/script/npu_test/assets/asr_eval/*
+ .github/script/devkit-bench/data/gsm8k_100.jsonl
+Copyright: see /opt/fastflowlm/share/flm/THIRD_PARTY_NOTICES.txt
+License: third-party-notices
+
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of this software and associated documentation files (the "Software"), to deal
+ in the Software without restriction, including without limitation the rights
+ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ copies of the Software, and to permit persons to whom the Software is
+ furnished to do so, subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all
+ copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ SOFTWARE.
+
+License: FastFlowLM-NPU-Binary
+ FastFlowLM NPU Binary License
+ .
+ Copyright (c) 2026 Advanced Micro Devices, Inc.
+ .
+ This license covers the FastFlowLM NPU kernel binaries (.xclbin files) and
+ prebuilt NPU engine libraries (the "Binaries"). The Binaries are not open
+ source.
+ .
+ Permission is hereby granted, free of charge, to any person obtaining a copy
+ of the Binaries, to use, copy, and redistribute the Binaries for any purpose,
+ including commercial use, provided that the Binaries are redistributed
+ unmodified and this license is included with them.
+ .
+ THE BINARIES ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ OUT OF OR IN CONNECTION WITH THE BINARIES OR THE USE OR OTHER DEALINGS IN THE
+ BINARIES.
+
+License: third-party-notices
+ These files are third-party components, or are built from them, under their
+ own licenses (Apache-2.0, BSD-2-Clause, BSD-3-Clause, BSL-1.0, ISC, MIT,
+ MIT-CMU, zlib, curl, IJG, CC0-1.0, CC-BY-4.0, GPL-2.0 WITH Linux-syscall-note
+ for the amdxdna_accel.h UAPI header, the Microsoft Visual C++ redistributable
+ terms and others). Each component's copyright notice and full license text is
+ in /opt/fastflowlm/share/flm/THIRD_PARTY_NOTICES.txt, installed with this
+ package (THIRD_PARTY_NOTICES.txt in the source tree).

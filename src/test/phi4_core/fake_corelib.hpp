@@ -153,9 +153,13 @@ struct State {
     std::size_t state_saves{};
     std::size_t state_restores{};
     std::vector<ModelForwardRecord> model_forwards;
-    /// \brief the name passed to each create_model_from_path
+    /// \brief the name passed to each create_model_from_paths
     std::vector<std::string> model_names;
+    /// \brief the last create_model_from_paths' paths, and the first of them
+    std::vector<std::string> model_paths;
     std::string model_path;
+    /// \brief whether the last create_model_from_paths was handed options
+    bool model_options_given{};
 };
 
 State& GetState();

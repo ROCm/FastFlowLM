@@ -4,6 +4,8 @@
 Usage::
 
     python3 run_all.py <model> [--always-thinks] [--endpoint URL] [--timeout T] [-k NAME] [-v]
+                       [--tier core,variant] [--sensitive os] [--modules test_errors,...]
+    python3 run_all.py --list [--tier ...] [--sensitive ...] [--modules ...]
 
 Exits 0 when nothing failed (skips are fine), 1 otherwise.
 """
@@ -23,6 +25,7 @@ import test_images
 import test_logprobs
 import test_message_roles
 import test_models
+import test_auto_model
 import test_aux_endpoints
 import test_reasoning
 import test_request_id
@@ -35,16 +38,28 @@ import test_tool_calls
 
 MODULES = [test_response_shape, test_reasoning, test_tool_calls, test_response_format, test_logprobs, test_sampling,
            test_continue_final_message, test_errors, test_images, test_connections, test_http_safety,
-           test_log_privacy, test_models, test_aux_endpoints, test_message_roles, test_device_load, test_responses, test_request_id, test_messages]
+           test_log_privacy, test_models, test_auto_model, test_aux_endpoints, test_message_roles, test_device_load, test_responses, test_request_id, test_messages]
 
 
 def main() -> None:
-    args = flm_api.parse_args(__doc__.splitlines()[0])
+    args = flm_api.parse_args(__doc__.splitlines()[0], modules=tuple(m.__name__ for m in MODULES))
+    modules = [m for m in MODULES if not args.modules or m.__name__ in args.modules]
+    select = dict(only=args.only, tiers=args.tiers, sensitive=args.sensitive)
+    if args.list:
+        print(f"{sum(flm_api.list_cases(m.CASES, **select) for m in modules)} cases")
+        sys.exit(0)
+    if args.tiers is not None or args.sensitive is not None or args.modules:
+        # Before the first module line, where the npu_test api suite reads
+        # nothing into a case.
+        picked = sum(flm_api.selected(f, args.tiers, args.sensitive) for m in modules for f in m.CASES)
+        print(f"Selected {picked} of {sum(len(m.CASES) for m in MODULES)} cases: "
+              f"tiers {','.join(args.tiers or []) or '-'}, sensitive {','.join(args.sensitive or []) or '-'}, "
+              f"{len(modules)} of {len(MODULES)} modules")
     api = flm_api.make_api(args)
     total = flm_api.Tally()
-    for module in MODULES:
+    for module in modules:
         print(f"\n== {module.__name__}")
-        total.add(flm_api.run_cases(module.CASES, api, only=args.only, verbose=args.verbose))
+        total.add(flm_api.run_cases(module.CASES, api, verbose=args.verbose, **select))
     sys.exit(flm_api.summarize(total))
 
 

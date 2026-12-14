@@ -11,6 +11,8 @@ idle sockets do not. A leaked slot fails the first check, a slot released twice
 fails the second.
 
 Needs a server started with the default ``--socket 10``.
+For the intentional half-close cases, start it with ``--allow-request-half-close``
+and set ``FLM_TEST_ALLOW_REQUEST_HALF_CLOSE=1`` for the test process.
 
 Usage::
 
@@ -23,15 +25,18 @@ import http.client
 import json
 import os
 import socket
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import flm_api
 from flm_api import Api, case, expect
 from fixtures import user
 from test_http_safety import cors_mode
+from test_two_devices import counted_turn, read_stream
 
 LIMIT = 10  # the default --socket
 DROPS = LIMIT + 2  # more than the limit, so a leak per drop cannot go unnoticed
@@ -69,9 +74,8 @@ def drop_clients(api: Api, *, stream: bool, wait_for_reply: bool) -> None:
 def drain(api: Api) -> None:
     """Wait until the server has unwound every dropped request.
 
-    A dropped request keeps its slot until it is dequeued and cancelled, and the
-    server runs one request at a time, so a short request that completes proves
-    all the earlier ones are gone. (It may be turned away while the queue is full.)
+    A short request for the same model waits for earlier turns to unwind. It
+    may be turned away while the queue or connection slots are full.
     """
     deadline = time.monotonic() + BARRIER_S
     while time.monotonic() < deadline:
@@ -130,7 +134,64 @@ def expect_exact_limit(api: Api) -> None:
                                 f"{'served' if admitted else 'turned away'} (leaked or double-released slots)")
 
 
-@case
+def half_closed_chat(api: Api, *, stream: bool, queued: bool) -> None:
+    body = api.body(user("Count from one to ten."), stream=stream, min_tokens=16, max_tokens=16)
+    if stream:
+        body["stream_options"] = {"include_usage": True}
+    with send_chat(api, body) as sock:
+        if queued:
+            url = api.url.replace("/v1/chat/completions", "/v1/flm/devices")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with urllib.request.urlopen(url, timeout=5) as state:
+                    if json.load(state)["server"]["queued_requests"] == 1:
+                        break
+                time.sleep(0.025)
+            else:
+                raise AssertionError("request never entered the queue before half-close")
+        # The complete HTTP request precedes FIN. The receive half is still open.
+        sock.shutdown(socket.SHUT_WR)
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            expect(response.status == 200, f"half-closed client got HTTP {response.status}")
+            expect(response.getheader("Connection") == "close", "missing Connection: close")
+            if stream:
+                expect(response.headers.get_content_type() == "text/event-stream", "expected SSE")
+                _, _, tokens = read_stream(response, api.model)  # content, finish and [DONE]
+            else:
+                expect(response.headers.get_content_type() == "application/json", "expected JSON")
+                reply = json.load(response)
+                choice = reply["choices"][0]
+                message = flm_api.check_message_contract(choice)
+                expect(reply["model"] == api.model and choice["finish_reason"] in ("stop", "length"), str(choice))
+                expect(message.get("content") or message.get("reasoning_content"), "empty half-close reply")
+                tokens = reply["usage"]["completion_tokens"]
+            expect(tokens == 16, f"half-close truncated the reply to {tokens} tokens")
+
+
+@case(tier="full", sensitive=("os",))
+def write_half_close_idle(api: Api) -> None:
+    if os.getenv("FLM_TEST_ALLOW_REQUEST_HALF_CLOSE") != "1":
+        raise flm_api.Skip("requires --allow-request-half-close")
+    for stream in (True, False):
+        half_closed_chat(api, stream=stream, queued=False)
+
+
+@case(tier="full", sensitive=("os",))
+def write_half_close_queued(api: Api) -> None:
+    if os.getenv("FLM_TEST_ALLOW_REQUEST_HALF_CLOSE") != "1":
+        raise flm_api.Skip("requires --allow-request-half-close")
+    endpoint = api.url.removesuffix("/v1/chat/completions")
+    for stream in (True, False):
+        started = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            leader = pool.submit(counted_turn, endpoint, api.model, 96, started.set)
+            expect(started.wait(api.timeout), "no content from leading request")
+            half_closed_chat(api, stream=stream, queued=True)
+            expect(len(leader.result()) > 1, "leading stream did not finish normally")
+
+
+@case(tier="variant", sensitive=("os",), guards="#1261, #1254")
 def connections_are_reused_up_to_the_cap(api: Api) -> None:
     """Fully read replies keep one TCP connection for --max-requests-per-connection requests.
 
@@ -175,7 +236,7 @@ def connections_are_reused_up_to_the_cap(api: Api) -> None:
         client.close()
 
 
-@case
+@case(tier="core", scope="once", sensitive=("os",), guards="#1226")
 def closed_requests_and_errors_end_the_connection(api: Api) -> None:
     """Connection: close, HTTP/1.0 and an error reply each end the connection after the reply."""
     host, port = address(api)
@@ -199,7 +260,8 @@ def closed_requests_and_errors_end_the_connection(api: Api) -> None:
 OLLAMA_FAULT = "FLM_TEST_PREFILL_FAULT: say hi."  # the test_errors.py hook
 
 
-@case
+@case(tier="full",
+      os_reviewed="Ollama API, unmaintained; the OS-specific close paths are the sensitive cases")
 def ollama_failures_end_the_connection(api: Api) -> None:
     """A failed /api/generate or /api/chat ends its connection, even when its reply is a 200.
 
@@ -234,28 +296,29 @@ def ollama_failures_end_the_connection(api: Api) -> None:
         expect(data.count(b"HTTP/1.1 ") == 1, f"{where}: {data.count(b'HTTP/1.1 ')} replies on one connection")
 
 
-@case
+@case(tier="variant", sensitive=("os",), guards="#680, 120ab796, #1197")
 def dropped_streams_release_their_slot(api: Api) -> None:
     """More hang-ups mid-stream than the limit allows leave the limit intact."""
     drop_clients(api, stream=True, wait_for_reply=True)
     expect_exact_limit(api)
 
 
-@case
+@case(tier="variant", sensitive=("os",), guards="#680")
 def dropped_streams_before_first_chunk(api: Api) -> None:
     """Hanging up straight after sending a streaming request (during prefill)."""
     drop_clients(api, stream=True, wait_for_reply=False)
     expect_exact_limit(api)
 
 
-@case
+@case(tier="variant", sensitive=("os",), guards="#680")
 def dropped_non_streaming_requests(api: Api) -> None:
     """Hanging up on a non-streaming request while it generates."""
     drop_clients(api, stream=False, wait_for_reply=False)
     expect_exact_limit(api)
 
 
-@case
+@case(tier="variant",
+      os_reviewed="the clean close; the OS-specific close paths are the sensitive cases")
 def finished_requests_release_their_slot(api: Api) -> None:
     """Completed streaming and non-streaming requests release exactly once."""
     for stream in (True, False):
@@ -268,7 +331,7 @@ def finished_requests_release_their_slot(api: Api) -> None:
     expect_exact_limit(api)
 
 
-@case
+@case(tier="core", scope="once", sensitive=("os",), guards="120ab796")
 def idle_and_malformed_connections(api: Api) -> None:
     """Connections that open and close, or send garbage, release their slot."""
     host, port = address(api)
@@ -284,7 +347,7 @@ def idle_and_malformed_connections(api: Api) -> None:
     expect_exact_limit(api)
 
 
-@case
+@case(tier="core", sensitive=("os",), guards="#680 (after the dropped connections)")
 def server_still_serves(api: Api) -> None:
     """After all the hang-ups a normal request still succeeds."""
     flm_api.check_message_contract(api.ok(api.body(user("Say hi."), max_tokens=16)))

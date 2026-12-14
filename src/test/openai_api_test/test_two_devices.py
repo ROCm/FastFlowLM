@@ -7,13 +7,20 @@ Manual-only for now (not wired into build-and-test.yml / npu_test/plan.py):
   visible to Windows GlobalMemoryStatusEx(). available_host_mib() reads only Windows host
   memory, so loading qwen3.5:4b followed by qwen3.5-oga-hipep:9b trips the conservative
   headroom guard and falls back to single-model switching on that split.
+
+For producer evidence, start FLM with FLM_TEST_TRACE_DECODE=1, capture its stderr
+with stdout and pass --server-log PATH. Without it, overlap is checked on the wire only.
 """
 import argparse
 import json
+from pathlib import Path
+import re
 import statistics
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 
 def request(endpoint, path, body=None):
@@ -27,9 +34,37 @@ def inventory(ep):
         return {m["name"]: m["details"].get("device") for m in json.load(r)["models"]}
 
 
+def read_stream(response, model, on_delta=None):
+    assert response.headers.get_content_type() == "text/event-stream"
+    times, pieces, finish, tokens = [], [], None, 0
+    for line in response:
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            assert times and finish in ("length", "stop") and tokens > 0, (finish, tokens)
+            return times, "".join(pieces), tokens
+        chunk = json.loads(data)
+        assert not chunk.get("error") and chunk["model"] == model, chunk
+        if chunk.get("usage"):
+            tokens = chunk["usage"]["completion_tokens"]
+        for choice in chunk.get("choices", []):
+            finish = choice.get("finish_reason") or finish
+            delta = choice.get("delta", {})
+            piece = (delta.get("reasoning_content") or "") + (delta.get("content") or "")
+            if piece:
+                times.append(time.monotonic())
+                pieces.append(piece)
+                if on_delta:
+                    on_delta()
+    raise AssertionError(f"{model}: stream ended without [DONE]")
+
+
 def chat(ep, model, stream=False, prompt="What is two plus two? Answer in one word."):
     body = {"messages": [{"role": "user", "content": prompt}], "max_tokens": 12,
-            "temperature": 0, "think": False, "stream": stream}
+            "temperature": 0, "top_k": 1, "think": False, "stream": stream}
+    if stream:
+        body["stream_options"] = {"include_usage": True}
     if model:
         body["model"] = model
     begin = time.monotonic()
@@ -38,25 +73,106 @@ def chat(ep, model, stream=False, prompt="What is two plus two? Answer in one wo
             reply = json.load(response)
             assert reply["choices"][0]["message"]["content"] and reply["usage"]["completion_tokens"] > 0, reply
             return reply["model"], reply["choices"][0]["message"]["content"], None
-        first, text, served, done, finished = None, "", None, False, False
-        for line in response:
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                done = True
-                break
-            chunk = json.loads(data)
-            assert not chunk.get("error"), chunk
-            for choice in chunk.get("choices", []):
-                delta = choice.get("delta", {})
-                if delta.get("content") or delta.get("reasoning_content"):
-                    first = time.monotonic() - begin if first is None else first
-                    served = chunk["model"]
-                    text += delta.get("content") or ""
-                finished |= choice.get("finish_reason") is not None
-        assert done and finished and text and first is not None, (done, finished, text)
-        return served, text, first
+        times, text, _ = read_stream(response, model)
+        return model, text, times[0] - begin
+
+
+def counted_turn(ep, model, budget, on_delta=None):
+    body = {"model": model, "messages": [{"role": "user", "content":
+            "Describe the stages of a four-stroke petrol engine in detail."}],
+            "stream": True, "stream_options": {"include_usage": True}, "think": False,
+            "temperature": 0, "top_k": 1, "min_tokens": budget, "max_tokens": budget}
+    with request(ep, "/v1/chat/completions", body) as response:
+        times, _, tokens = read_stream(response, model, on_delta)
+    assert tokens == budget, (model, tokens, budget)
+    return times
+
+
+def producer_turns(path, offset):
+    with path.open("rb") as log:
+        log.seek(offset)
+        text = log.read().decode("utf-8", errors="replace")
+    assert "Loading model:" not in text and "Model loaded in" not in text, "warm turn reloaded weights"
+    progress, completed = {}, []
+    for line in text.splitlines():
+        tick = re.search(r"flm\.test_decode model=(\S+) us=(\d+)", line)
+        if tick:
+            progress.setdefault(tick[1], []).append(int(tick[2]))
+        end = re.search(r"flm\.test_decode_end model=(\S+) tokens=(\d+) cancelled=([01])", line)
+        if end:
+            completed.append((end[1], int(end[2]), end[3] == "1", progress.pop(end[1], [])))
+    assert completed and not progress, "incomplete producer trace; start the server with FLM_TEST_TRACE_DECODE=1"
+    return completed
+
+
+def check_turn_admission(ep, order, devices, limit, server_log=None):
+    long, short = order
+    offset = server_log.stat().st_size if server_log else 0
+    first_long, first_short = threading.Event(), threading.Event()
+    epoch = time.monotonic()
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        a = pool.submit(counted_turn, ep, long, 200, first_long.set)
+        assert first_long.wait(120), f"no content from {long}"
+        b = pool.submit(counted_turn, ep, short, 36, first_short.set)
+        assert first_short.wait(120), f"no content from {short}"
+        # A third request to the busy first device must not share its engine.
+        third = pool.submit(counted_turn, ep, long, 8) if limit == 2 else None
+        x, y = a.result(), b.result()
+        z = third.result() if third else []
+    print(f"{long} long={x[0]-epoch:.3f}..{x[-1]-epoch:.3f}s; "
+          f"{short} short={y[0]-epoch:.3f}..{y[-1]-epoch:.3f}s", flush=True)
+    if limit == 2:
+        assert inventory(ep) == devices
+        assert any(y[0] < t < y[-1] for t in x), "warm streams did not interleave"
+        assert z[0] > x[-1], (z[0], x[-1])
+        if server_log:
+            turns = producer_turns(server_log, offset)
+            windows = {(m, n): t for m, n, cancelled, t in turns if not cancelled}
+            assert len(turns) == len(windows) == 3, [(m, n, c) for m, n, c, _ in turns]
+            x, y, z = windows[long, 200], windows[short, 36], windows[long, 8]
+            assert any(y[0] < t < y[-1] for t in x) and z[0] > x[-1], "producer progress did not match admission"
+            print("producer windows (monotonic us):", {key: (ts[0], ts[-1]) for key, ts in windows.items()})
+    else:
+        assert x[-1] < y[0] and inventory(ep) == {short: devices[short]}
+
+
+def check_disconnect(ep, target, survivor, devices, server_log=None):
+    target_started, peer_started = threading.Event(), threading.Event()
+    offset = server_log.stat().st_size if server_log else 0
+
+    class DropConnection(Exception):
+        pass
+
+    def drop_after_peer():
+        target_started.set()
+        if peer_started.is_set():
+            raise DropConnection()
+
+    def drop_mid_decode():
+        try:
+            counted_turn(ep, target, 240, drop_after_peer)
+        except DropConnection:
+            # The response context has closed the actual socket.
+            return time.monotonic()
+        raise AssertionError("target finished before its peer emitted content")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        target_turn = pool.submit(drop_mid_decode)
+        assert target_started.wait(120), f"no content from {target}"
+        peer = pool.submit(counted_turn, ep, survivor, 200, peer_started.set)
+        closed = target_turn.result()
+        # A new JSON request on the dropped device must run while the survivor is decoding.
+        assert chat(ep, target)[0] == target
+        recovered = time.monotonic()
+        deltas = peer.result()
+    assert deltas[0] <= closed < recovered < deltas[-1], (closed, recovered, deltas[-1])
+    assert inventory(ep) == devices
+    if server_log:
+        turns = producer_turns(server_log, offset)
+        print("disconnect producer finishes:", [(m, n, c) for m, n, c, _ in turns])
+        assert len(turns) == 2
+        assert any(m == target and c and 0 < n < 240 and ts for m, n, c, ts in turns)
+        assert any(m == survivor and not c and n == 200 and ts for m, n, c, ts in turns)
 
 
 def main():
@@ -66,6 +182,7 @@ def main():
     p.add_argument("--gpu", required=True)
     p.add_argument("--limit", type=int, choices=(1, 2), required=True, help="expected server setting")
     p.add_argument("--gpu-first", action="store_true")
+    p.add_argument("--server-log", type=Path, help="combined FLM stdout/stderr from FLM_TEST_TRACE_DECODE=1")
     p.add_argument("--third-gpu", help="installed model on the GPU, to replace the first GPU model")
     p.add_argument("--third-npu", help="installed replacement on the NPU; the GPU must survive")
     p.add_argument("--bad-frontend", help="installed fixture with a nonexistent frontend_provider")
@@ -112,7 +229,9 @@ def main():
               f"range={min(values):.3f}..{max(values):.3f}s n={len(values)}")
         if a.limit == 2:
             assert max(values) < 3, values
+    check_turn_admission(ep, order, devices, a.limit, a.server_log)
     if a.limit == 2:
+        check_disconnect(ep, *order, devices, a.server_log)
         # Plain completions invalidates its own conversation. It must not reset the
         # other model, including on the cancelled stream's cleanup path.
         cached_body = {"model": a.gpu, "messages": [{"role": "user", "content":

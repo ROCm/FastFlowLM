@@ -84,7 +84,7 @@ BackendContext Context(const Package& package, std::uint32_t length,
 }
 
 int WeightLoads() {
-    return fake_corelib::GetState().call_counts["ryzenai_corelib_create_model_from_path"];
+    return fake_corelib::GetState().call_counts["ryzenai_corelib_create_model_from_paths"];
 }
 
 void TestPreemptionIsRefusedBeforeTheWeightsAreOpened() {

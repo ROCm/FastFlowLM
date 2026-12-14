@@ -12,8 +12,10 @@
 #include "chat/chat_continue.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "utils/npu_platform.hpp"
+#include "utils/flm_profile.hpp"
 
 #include <filesystem>
+#include <utility>
 #include <fstream>
 #include <limits>
 #include <numeric>
@@ -134,8 +136,29 @@ nlohmann::json AutoModel::_shared_setup_tokenizer(std::string model_path) {
         header_print("ERROR", "eos_token is null in tokenizer_config.json");
         exit(1);
     }
+    auto& template_source = tokenizer_config["chat_template"].get_ref<std::string&>();
+    if (this->lm_config && this->lm_config->get<std::string>("model_type", "") == "qwen4_moe") {
+        // Minja lacks Jinja's attribute sort. Positions already index the call IDs,
+        // so visit them in order and preserve the arrival order of tied results.
+        constexpr std::string_view sort_tool_results =
+            "{%- set order.pending = order.pending | sort(attribute='position') -%}";
+        const auto sort_start = template_source.find(sort_tool_results);
+        if (sort_start != std::string::npos) {
+            template_source.replace(sort_start, sort_tool_results.size(),
+                R"jinja({%- set sorted = namespace(items=[]) -%}
+{%- for position in range(order.call_ids | length) -%}
+    {%- for item in order.pending -%}
+        {%- if item.position == position -%}
+            {%- set sorted.items = sorted.items + [item] -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endfor -%}
+{%- set order.pending = sorted.items -%})jinja");
+        }
+    }
+
     this->chat_tmpl = std::make_unique<minja::chat_template>(
-        tokenizer_config["chat_template"],
+        template_source,
         this->has_bos_token ? tokenizer_config["bos_token"] : "",
         tokenizer_config["eos_token"]
     );
@@ -179,7 +202,7 @@ nlohmann::json AutoModel::_shared_setup_tokenizer(std::string model_path) {
     }
     this->user_system_prompt = "";
     this->extra_context["user_system_prompt"] = this->user_system_prompt;
-    this->_detect_chat_format(tokenizer_config["chat_template"].get<std::string>());
+    this->_detect_chat_format(template_source);
     return tokenizer_config;
 }
 
@@ -440,8 +463,11 @@ std::string AutoModel::generate_with_prompt(
 size_t AutoModel::_prefix_resume(PrefixSlotCache& cache, const std::vector<int>& full_tokens, const std::vector<uint64_t>& image_hashes) {
     std::vector<int> matched;
     cache.begin_report();
+    const auto prof_lookup_start = flm_prof::now();
     const PrefixSlotCache::resume_t resumed = cache.resume(full_tokens, image_hashes, matched);
+    flm_prof::since("app.cache_lookup", prof_lookup_start, resumed.resumed ? "hit" : "miss");
     if (!resumed.resumed) {
+        flm_prof::scope prof_cold("app.cold_start");
         this->_prefix_cold_start(cache);
         header_print("FLM", "No saved prefix matches: " << resumed.miss_reason << "; prefilling " << full_tokens.size() << " tokens");
         return 0;
@@ -499,37 +525,40 @@ bool AutoModel::_prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_in
                                void* payload, int last_image_token_index, std::function<bool()> is_cancelled,
                                std::optional<int> requested_max_new_tokens) {
     bool success = true;
+    const bool skip_end = std::exchange(cache.skip_end_once, false);
     uint64_t head_prefill_ns = 0;
-    // Save the end of system + tools while prefilling, so a prompt that shares only that part
-    // (another conversation, a side request) can resume there.
-    size_t boundary = 0;
-    {
-        const std::vector<int> marker = this->tokenizer->encode(boundary_marker);
-        for (size_t i = 1; i + marker.size() <= full_tokens.size() && !marker.empty(); i++) {
-            if (std::equal(marker.begin(), marker.end(), full_tokens.begin() + i)) {
-                boundary = i;
-                break;
-            }
-        }
-        if (boundary < cache.min_boundary) boundary = 0;
-    }
-    if (payload == nullptr && boundary > match_len && boundary < full_tokens.size()) {
-        std::vector<int> head(full_tokens.begin(), full_tokens.begin() + boundary);
+    // Save up to two shared heads while prefilling, each where a user turn starts:
+    //   - the end of system + tools (the first user turn), so a prompt that shares only that part
+    //     (another conversation, a side request) can resume there;
+    //   - the history before the last user turn, so prompts that share everything but their last
+    //     message (few-shot examples, a document followed by different questions) can resume there.
+    // A prompt with pictures still to read is not split.
+    const PrefixSlotCache::heads_t heads = cache.plan_heads(
+        full_tokens, PrefixSlotCache::find_user_turns(full_tokens, this->tokenizer->encode(boundary_marker)), match_len, payload == nullptr);
+    auto save_head = [&](size_t length) {
+        std::vector<int> head(full_tokens.begin(), full_tokens.begin() + length);
         chat_meta_info_t head_meta;
         head_meta.max_prefill_len = meta_info.max_prefill_len;
-        success = this->_shared_insert(head_meta, head, is_cancelled, nullptr, 0, std::nullopt, false);
-        if (success) {
-            head_prefill_ns = head_meta.prefill_duration;
-            const std::vector<int> head_tokens(full_tokens.begin(), full_tokens.begin() + boundary);
-            cache.set_live(head_tokens);
-            cache.save(head_tokens, image_hashes, true, 0); // keeps the hashes of the pictures inside the head
-        } else {
+        if (!this->_shared_insert(head_meta, head, is_cancelled, nullptr, 0, std::nullopt, false)) {
             meta_info.stop_reason = head_meta.stop_reason;
             meta_info.error_message = head_meta.error_message;
             meta_info.error_code = head_meta.error_code;
+            return false;
         }
+        head_prefill_ns += head_meta.prefill_duration;
+        const std::vector<int> head_tokens(full_tokens.begin(), full_tokens.begin() + length);
+        cache.set_live(head_tokens);
+        cache.save(head_tokens, image_hashes, true, 0); // keeps the hashes of the pictures inside the head
+        return true;
+    };
+    if (heads.save_boundary) {
+        success = save_head(heads.boundary);
+    }
+    if (success && heads.save_history) {
+        success = save_head(heads.history);
     }
     if (success) {
+        flm_prof::scope prof_insert("app.shared_insert");
         success = payload != nullptr
             ? this->_shared_insert(meta_info, tokens, is_cancelled, payload, last_image_token_index, requested_max_new_tokens)
             : this->_shared_insert(meta_info, tokens, is_cancelled, nullptr, 0, requested_max_new_tokens);
@@ -542,9 +571,13 @@ bool AutoModel::_prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_in
     meta_info.cached_prompt_tokens = static_cast<int>(match_len);
     meta_info.prefill_duration += head_prefill_ns;
     cache.set_live(full_tokens);
-    // the end of this prompt keeps only what follows the shared head, when a slot holds that head
-    if (!cache.boundary_only) {
-        cache.save(full_tokens, image_hashes, false, cache.end_kv_from(full_tokens, boundary));
+    cache.set_last_prompt(full_tokens);
+    // the end of this prompt keeps only what follows the longest shared head a slot holds
+    if (skip_end) {
+        header_print("FLM", "Prefix cache: end snapshot not saved (a single-turn image request cannot be resumed)");
+    } else if (!cache.boundary_only) {
+        flm_prof::scope prof_save("app.cache_save");
+        cache.save(full_tokens, image_hashes, false, cache.end_kv_from(full_tokens, heads));
     }
     meta_info.prefix_cache = cache.report();
     return true;
@@ -660,6 +693,8 @@ bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& to
     y = _chunked_insert(meta_info, tokens, is_cancelled, payload, first_len_run);
 
     auto prefill_end_time = this->profiler_list[PREFILL_TIME].stop(tokens.size());
+    flm_prof::emit("app.engine_prefill", (double)time_utils::duration_ns(prefill_start_time, prefill_end_time).first / 1e6,
+                   "tokens=" + std::to_string(tokens.size()) + " skip=" + std::to_string(skip_count));
     meta_info.prefill_duration = (uint64_t)time_utils::duration_ns(prefill_start_time, prefill_end_time).first;
     // `tokens` was trimmed to the uncached suffix above, so add the prefix served
     // from the KV cache back on: usage.prompt_tokens is the whole prompt, and the
@@ -684,7 +719,9 @@ bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& to
         return true;
     }
     this->profiler_list[SAMPLING_TIME].start();
+    const auto prof_sample_start = flm_prof::now();
     this->last_token = this->_sample(y, meta_info);
+    flm_prof::since("app.prefill_sample", prof_sample_start);
     meta_info.insert_sample_pending = true;
     this->profiler_list[SAMPLING_TIME].stop(1);
     return true;
@@ -949,7 +986,11 @@ int AutoModel::_sample_masked(std::size_t n, At at, Draw draw, chat_meta_info_t&
     return token;
 }
 
-int AutoModel::_sample(buffer<bf16>& logits, chat_meta_info_t& meta_info) {
+bool AutoModel::_eos_masked(const chat_meta_info_t& meta_info, int ahead) const {
+    return meta_info.ignore_eos || meta_info.generated_tokens + ahead < meta_info.min_tokens;
+}
+
+int AutoModel::_sample(buffer<bf16>& logits, chat_meta_info_t& meta_info, int ahead) {
     if (!this->sampler ||
         logits.size() < static_cast<std::size_t>(this->sampler->in_features)) {
         throw std::runtime_error(
@@ -963,7 +1004,7 @@ int AutoModel::_sample(buffer<bf16>& logits, chat_meta_info_t& meta_info) {
         [this, &logits](const std::vector<uint32_t>* mask, sample_logprobs_t* lp) {
             return this->sampler->sample(logits, mask, lp);
         },
-        meta_info, meta_info.ignore_eos || meta_info.generated_tokens < meta_info.min_tokens,
+        meta_info, this->_eos_masked(meta_info, ahead),
         meta_info.logprobs_top_n >= 0 ? &raw : nullptr);
     // The chosen token's logprob is read here rather than in the sampler: the
     // fallback in _sample_masked() may have replaced what the sampler picked.
@@ -971,6 +1012,19 @@ int AutoModel::_sample(buffer<bf16>& logits, chat_meta_info_t& meta_info) {
         this->_record_logprob(meta_info, token, static_cast<float>(logits[token]), raw);
     meta_info.insert_sample_pending = false;
     return token;
+}
+
+std::vector<int> AutoModel::_sample_draft(const bf16* rows, int vocab, const int* drafts, int n_drafts,
+                                         chat_meta_info_t& meta_info) {
+    std::vector<int> emitted;
+    emitted.reserve(n_drafts + 1);
+    for (int i = 0; i <= n_drafts; i++) {
+        buffer<bf16> row(const_cast<bf16*>(rows) + static_cast<size_t>(i) * vocab, static_cast<size_t>(vocab));
+        const int token = this->_sample(row, meta_info, i);
+        emitted.push_back(token);
+        if (this->is_eos(token) || i == n_drafts || token != drafts[i]) break;
+    }
+    return emitted;
 }
 
 int AutoModel::_sample_row(const float* row, int vocab, chat_meta_info_t& meta_info, int ahead, bool greedy) {
@@ -989,7 +1043,7 @@ int AutoModel::_sample_row(const float* row, int vocab, chat_meta_info_t& meta_i
             if (token < 0 && mask != nullptr) token = Sampler::argmax(row, vocab);
             return token < 0 ? 0 : token;
         },
-        meta_info, meta_info.ignore_eos || meta_info.generated_tokens + ahead < meta_info.min_tokens, nullptr);
+        meta_info, this->_eos_masked(meta_info, ahead), nullptr);
 }
 
 bool AutoModel::_record_logprob(chat_meta_info_t& meta_info, int token, float token_logit,
@@ -1064,6 +1118,12 @@ std::shared_ptr<decode_constraint> AutoModel::make_constraint(const chat_constra
 }
 
 std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
+    return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled), {});
+}
+
+std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
+                                       std::function<bool()> is_cancelled,
+                                       const std::function<std::vector<int>(int, int)>& decode_batch) {
     std::vector<int> sampled_tokens;
     std::string result;
     if (length_limit > 0){
@@ -1095,6 +1155,8 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
     this->profiler_list[TKOEN_DECODE_TIME].reset();
     // Some backends refuse to decode past a limit of their own, below MAX_L.
     const uint32_t decode_cap = this->decode_cap();
+    std::vector<int> batch;
+    size_t next = 0;
     if (this->total_tokens >= decode_cap){
         header_print("WARNING", "Max length reached, stopping generation...");
         reason = MAX_LENGTH_REACHED;
@@ -1111,17 +1173,44 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
             reason = MAX_LENGTH_REACHED;
             break;
         }
-        if (is_cancelled()) {
+        // Drain the samples whose inputs the engine already committed before honoring cancellation.
+        if (next == batch.size() && is_cancelled()) {
             reason = CANCEL_DETECTED;
             break;
         }
-        this->profiler_list[DECODING_TIME].start();
-        buffer<bf16> y = this->lm_engine->forward(last_sampled_token);
-        this->profiler_list[DECODING_TIME].stop(1);
+        if (decode_batch && next == batch.size()) {
+            int budget = static_cast<int>(decode_cap - this->total_tokens);
+            if (length_limit > 0) budget = std::min(budget, length_limit - meta_info.generated_tokens);
+            const auto sampling_before = this->profiler_list[SAMPLING_TIME].get_total_time();
+            this->profiler_list[DECODING_TIME].start();
+            batch = decode_batch(last_sampled_token, budget);
+            if (!batch.empty()) {
+                this->profiler_list[DECODING_TIME].stop(batch.size());
+                const auto sampling_after = this->profiler_list[SAMPLING_TIME].get_total_time();
+                const double sampling_delta_us =
+                    time_utils::cast_to_us(sampling_after).first - time_utils::cast_to_us(sampling_before).first;
+                if (sampling_delta_us > 0.0) {
+                    this->profiler_list[DECODING_TIME].add_time(-static_cast<int64_t>(sampling_delta_us));
+                }
+                if (const uint64_t prime_us = this->lm_engine->last_speculation_prime_us()) {
+                    this->profiler_list[DECODING_TIME].add_time(-static_cast<int64_t>(prime_us));
+                    this->profiler_list[PREFILL_TIME].add_time(static_cast<int64_t>(prime_us));
+                }
+            }
+            next = 0;
+        }
+        int sampled_token;
+        if (next < batch.size()) {
+            sampled_token = batch[next++];
+        } else {
+            this->profiler_list[DECODING_TIME].start();
+            buffer<bf16> y = this->lm_engine->forward(last_sampled_token);
+            this->profiler_list[DECODING_TIME].stop(1);
 
-        this->profiler_list[SAMPLING_TIME].start();
-        int sampled_token = this->_sample(y, meta_info);
-        this->profiler_list[SAMPLING_TIME].stop(1);
+            this->profiler_list[SAMPLING_TIME].start();
+            sampled_token = this->_sample(y, meta_info);
+            this->profiler_list[SAMPLING_TIME].stop(1);
+        }
         this->total_tokens++;
         last_sampled_token = sampled_token;
 
@@ -1159,7 +1248,7 @@ std::string AutoModel::_shared_generate(chat_meta_info_t& meta_info, int length_
             reason = MAX_LENGTH_REACHED;
             break;
         }
-        if (this->_stop_generation(meta_info)){
+        if (next == batch.size() && this->_stop_generation(meta_info)){
             reason = MAX_LENGTH_REACHED;
             break;
         }
@@ -1251,6 +1340,7 @@ void AutoModel::save_request_settings() {
 /// \note Recreates the sampler, so its penalty window starts empty and, without a seed, its
 ///       random generator is seeded from the clock
 void AutoModel::restore_request_settings() {
+    this->seeded_request_ = false;
     sampler_config config = this->loaded_sampler_config;
     this->set_sampler(config);
     this->configure_parameter("enable_think", this->loaded_thinking);
@@ -1486,6 +1576,7 @@ void AutoModel::set_penalty_window(int penalty_window) {
 void AutoModel::set_seed(uint64_t seed) {
     this->sampler->set_seed(seed);
     this->sampler->reset_penalties();
+    this->seeded_request_ = true;
 }
 
 /// \brief Start the ttft timer

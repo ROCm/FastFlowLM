@@ -16,6 +16,7 @@
 #include <string>
 
 using flm::backend::BackendContext;
+using flm::backend::BackendFeature;
 using flm::backend::BackendRegistry;
 using flm::backend::BackendTraits;
 using flm::backend::kFlmBackendId;
@@ -116,6 +117,43 @@ void test_traits_are_kept_per_backend() {
     TEST_REQUIRE(!core.needs_npu_xclbin);
     TEST_REQUIRE(!core.supports_preemption);
     TEST_REQUIRE(core.max_context_length == 4096);
+}
+
+/// \note A backend reads what its family is registered with from the context, so the
+///       registration says it once. Whatever the caller left in the context is replaced.
+void test_create_hands_the_registered_traits_to_the_factory() {
+    auto registry = MakeRegistry();
+    BackendTraits seen_by_plain;
+    BackendTraits seen_by_batch;
+    const auto recording = [](BackendTraits* seen) {
+        return [seen](const BackendContext& context) {
+            *seen = context.traits;
+            return std::make_unique<StubBackend>("stub");
+        };
+    };
+    BackendTraits with_batch{false, false, 4096};
+    with_batch.features = BackendFeature::kChatBatch;
+    registry.register_backend("plain", kFlmBackendId, recording(&seen_by_plain));
+    registry.register_backend("batch", kCoreBackendId, recording(&seen_by_batch), with_batch);
+
+    // The defaults state no feature, so a family registered without traits has none.
+    TEST_REQUIRE(BackendTraits{}.features.bits == 0);
+    TEST_REQUIRE(!registry.traits("plain", kFlmBackendId).features.has(BackendFeature::kChatBatch));
+
+    BackendContext context;
+    context.traits = with_batch;   // not the registration: must not reach "plain"
+    registry.create("plain", kFlmBackendId, context);
+    TEST_REQUIRE(seen_by_plain.features.bits == 0);
+    TEST_REQUIRE(seen_by_plain.needs_npu_xclbin);
+    TEST_REQUIRE(seen_by_plain.max_context_length == 0);
+
+    registry.create("batch", kCoreBackendId, BackendContext{});
+    TEST_REQUIRE(seen_by_batch.features.has(BackendFeature::kChatBatch));
+    TEST_REQUIRE(!seen_by_batch.needs_npu_xclbin);
+    TEST_REQUIRE(seen_by_batch.max_context_length == 4096);
+
+    // the caller's context is left as it was
+    TEST_REQUIRE(context.traits.features.has(BackendFeature::kChatBatch));
 }
 
 void test_providers_are_kept_per_backend_contract() {
@@ -409,6 +447,8 @@ void test_resolution_rejects_with_a_readable_message() {
 int main() {
     RunTest(test_register_and_create, "register and create");
     RunTest(test_traits_are_kept_per_backend, "traits are kept per backend");
+    RunTest(test_create_hands_the_registered_traits_to_the_factory,
+            "create hands the registered traits to the factory");
     RunTest(test_providers_are_kept_per_backend_contract,
             "providers are kept per backend contract");
     RunTest(test_backend_defaults, "backend policy defaults");

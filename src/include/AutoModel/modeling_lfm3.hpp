@@ -5,6 +5,8 @@
 #pragma once
 #include "AutoModel/automodel.hpp"
 
+class lfm3_npu;
+
 /************              LFM3 family            **************/
 class LFM3 : public AutoModel {
 private:
@@ -12,6 +14,8 @@ private:
     bool enable_think = true;
 
     void setup_tokenizer(std::string model_path);
+    std::string _speculative_generate(lfm3_npu& engine, chat_meta_info_t& meta_info, int length_limit,
+                                      std::ostream& os, std::function<bool()> is_cancelled);
 
 public:
     LFM3(flm_rt::device* npu_device_inst);

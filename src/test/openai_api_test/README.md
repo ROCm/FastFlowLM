@@ -25,6 +25,10 @@ python3 run_all.py qwen3:4b -k schema  # only cases whose name contains "schema"
 | `--always-thinks` | The model reasons even with `think: false` (`qwen3-tk`, `lfm2.5-tk`, `deepseek-r1`, `deepseek-r1-0528`, `nanbeige4.1`, `gpt-oss`, `step3.5`). Don't require reasoning to disappear, and give every answer room for the reasoning before it. |
 | `--reasoning-budget N` | With `--always-thinks`, tokens added to each request that expects an answer (`max_tokens` ≥ 32), default 1024; npu_test passes 4096 for `step3.5` (`REASONING_BUDGETS` in `.github/script/npu_test/plan.py`) |
 | `-k NAME` | Run only matching cases |
+| `--tier T[,T]` | Run only cases of these tiers (`core`, `variant`, `full`; see [Adding a case](#adding-a-case)) |
+| `--sensitive S[,S]` | Also run the cases sensitive to `os` or `runtime`, whatever their tier |
+| `--modules M[,M]` | `run_all.py` only: run only these modules |
+| `--list` | Print the cases the other options pick, with their tags; run none |
 | `-v` | Print tracebacks for failures |
 
 Each case prints `PASS`, `FAIL` or `SKIP`. The exit code is non-zero if anything failed. A full run takes about a minute on `qwen3:0.6b`.
@@ -70,7 +74,7 @@ Some cases skip by design:
 ## Adding a case
 
 ```python
-@case
+@case(tier="full")
 def my_case(api: Api) -> None:
     """One line saying what is guaranteed."""
     choice = api.ok(api.body(user("..."), tools=WEATHER_TOOLS, tool_choice="required"))
@@ -79,3 +83,20 @@ def my_case(api: Api) -> None:
 ```
 
 Functions marked `@case` are collected in definition order. Raise `AssertionError` (or use `expect()`) to fail, and `Skip` when the case doesn't apply to the model.
+
+Every case names the tier CI runs it on; the CI unit tests (`.github/script/ci/test_api_suite.py`) fail on a case without one:
+
+| `tier` | Runs on |
+|---|---|
+| `core` | Every package a pull request tests. For cases that guard a past regression. |
+| `variant` | One package per pull request once the merge queue tests the others; until then, every package. |
+| `full` | The nightly only. Start a new case here unless it must run on pull requests. |
+
+Other tags:
+
+- `scope="once"` marks a case that does not depend on the model. CI does not act on it yet.
+- `sensitive=("os",)` marks a case whose code differs between Windows and Linux (socket close and reset, files, encoding, process exit). A Windows XRT job runs these cases whatever their tier. `sensitive=("runtime",)` is the XRT vs HRX equivalent, run on Linux HRX.
+- A case that uses sockets, `http.client`, files, processes, signals or non-ASCII text, directly or through a helper in its module, must be `sensitive` or say why not in `os_reviewed="..."`. Every case in `test_connections.py` must too.
+- `guards="#123"` names the change or issue whose regression the case would catch.
+
+To pick cases by tag, pass `--tier core,variant` (tiers), `--sensitive os` (added to the tiers; alone, only those cases), or, with `run_all.py`, `--modules test_errors,test_images`. `--list` prints the cases picked with their tags and runs nothing; it needs no model or server.

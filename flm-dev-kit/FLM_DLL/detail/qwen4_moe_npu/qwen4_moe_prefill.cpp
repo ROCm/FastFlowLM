@@ -1,0 +1,822 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file qwen4_moe_prefill.cpp
+/// \brief npu_prefill: a prefill pass's matrix products on the prefill overlay (FLM_Xclbin/Qwen4/prefill_overlay)
+/// \note The overlay's rules (its README): `configured` is the op the array is set up for, and any other xclbin's run
+///       (the decode) loses it (begin()). A job of r rows computes dq_rows(r) rows: x rows past r are zeros here and
+///       their y rows are dropped. A run that does not complete (the driver ended it and reset the array) runs once
+///       more from a full switch. HRX may load the overlay again between two runs: there every run switches in full.
+#include "qwen4_moe_prefill.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+#if !defined(FLM_USE_HRX)
+#include "launch/txn/elf.hpp"
+#endif
+#include "npu_utils/npu_utils.hpp"
+#include "qwen4_moe_decode.hpp"
+#include "qwen4_moe_overlay.hpp"
+#include "qwen4_moe_pool.hpp"
+
+namespace q4m {
+namespace {
+
+namespace ov = q4m_overlay;
+namespace xq = q4m_xbfp;
+using clk = std::chrono::steady_clock;
+using product = npu_decode::product;
+
+constexpr int OP_NONE = -1;   // the array's configuration is unknown: the next run switches in full
+// the configuration a run leaves for the next: its op's, but unknown where the runtime may load the overlay again
+// between two runs (HRX)
+#if defined(FLM_USE_HRX)
+constexpr int after(int) { return OP_NONE; }
+#else
+constexpr int after(int op) { return op; }
+#endif
+
+double ms_since(clk::time_point t0) { return std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
+
+u16 f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFF + ((u >> 16) & 1);
+    return (u16)(u >> 16);
+}
+float bf2f(u16 v) {
+    const uint32_t u = (uint32_t)v << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+// clamped like the host model's: exp(-v) overflows past 88, and -ffast-math makes v / inf a NaN
+float silu(float v) { return v / (1.0f + std::exp(-std::clamp(v, -80.0f, 80.0f))); }
+
+enum prof_cat { P_HC, P_IN, P_OUT, P_SH, P_EGU, P_EDN, P_N };
+constexpr const char* PROF_NAME[P_N] = {"mhc", "in_proj", "out_proj", "shexp", "exp_gu", "exp_dn"};
+
+/// \brief y columns of a job of `groups` groups: passes of 8 groups, 512 columns each (GLU: 256)
+uint32_t pitch_of(uint32_t groups, bool glu) { return (groups + 7) / 8 * (glu ? 256 : 512); }
+
+// Q4M_FAKE_FAIL_AT=<n>[,<n>...]: the n-th overlay run of the process (0-based) reports a failure
+bool fake_fail() {
+    static const std::set<long> at = [] {
+        std::set<long> s;
+        const char* p = std::getenv("Q4M_FAKE_FAIL_AT");
+        while (p && *p) {
+            char* end = nullptr;
+            const long n = std::strtol(p, &end, 10);
+            if (end == p) break;
+            s.insert(n);
+            p = *end ? end + 1 : end;
+        }
+        return s;
+    }();
+    static std::atomic<long> runs{0};
+    if (at.empty()) return false;
+    return at.count(runs++) > 0;
+}
+
+/// \brief dst[rows][ld] = src[T][n] as bf16; columns past n and rows past T: zeros
+void to_bf16(u16* dst, size_t ld, const float* src, int n, int T, int rows) {
+    par_for(rows, [&](int r) {
+        u16* d = dst + (size_t)r * ld;
+        if (r >= T) {
+            std::memset(d, 0, ld * sizeof(u16));
+            return;
+        }
+        const float* s = src + (size_t)r * n;
+        for (int i = 0; i < n; i++) d[i] = f2bf(s[i]);
+        if ((size_t)n < ld) std::memset(d + n, 0, (ld - n) * sizeof(u16));
+    });
+}
+
+/// \brief dst[T][n] = the first n columns of src[T][ld]
+void from_bf16(float* dst, int n, const u16* src, size_t ld, int T) {
+    par_for(T, [&](int r) {
+        const u16* s = src + (size_t)r * ld;
+        float* d = dst + (size_t)r * n;
+        for (int i = 0; i < n; i++) d[i] = bf2f(s[i]);
+    });
+}
+
+// Q4M_PF_DQX=0: x of every product as bf16 rows (the dq op) instead of the bfp16 A tiles the host packs (the dqx op;
+// the same numbers, 44% fewer x bytes for the array to move); a mask of DQX_HC | DQX_PROJ | DQX_MOE (default all)
+enum { DQX_HC = 1, DQX_PROJ = 2, DQX_MOE = 4 };
+int dqx_mask() {
+    static const int m = [] { const char* e = std::getenv("Q4M_PF_DQX"); return e ? std::atoi(e) : 7; }();
+    return m;
+}
+
+/// \brief u16 elements of x[rows][Din] as bfp16 A tiles
+size_t xq_elems(int rows, uint32_t Din) { return (size_t)rows * Din * 9 / 16; }
+
+/// \brief out = src[T][Din] (fp32, rounded to bf16 first) as bfp16 A tiles of R / 16 16-row blocks; rows past T: zeros
+void pack_f32(u8* out, const float* src, uint32_t Din, int T, int R) {
+    const uint32_t NB = (uint32_t)R / 16;
+    par_for((int)NB, [&](int b) {
+        for (int t = 16 * b; t < 16 * b + 16; t++) {
+            if (t >= T) {
+                xq::zero_row(out, NB, (uint32_t)t, Din);
+                continue;
+            }
+            const float* s = src + (size_t)t * Din;
+            for (uint32_t c = 0; c < Din; c += 16)
+                xq::put16_f32(_mm512_loadu_ps(s + c), out + xq::off(NB, (uint32_t)t, c), out + xq::off(NB, (uint32_t)t, c + 8));
+        }
+    });
+}
+
+/// \brief a run did not complete: Q4M_SUSPECT_FILE (test scripts) marks the device suspect, like the decode does
+void mark_suspect(const char* what, int st) {
+    if (const char* sf = std::getenv("Q4M_SUSPECT_FILE"))
+        if (FILE* f = std::fopen(sf, "w")) {
+            std::fprintf(f, "qwen4_moe prefill %s run state %d\n", what, st);
+            std::fclose(f);
+        }
+}
+
+/// \brief the direct ELF writer, several times faster than aiebu (the experts' sequences are written every call); HRX
+///        builds its executables from the stream itself
+void use_elf_writer(npu_app& a) {
+#if !defined(FLM_USE_HRX)
+    a.set_elf_writer([](const uint32_t* w, size_t n) { return launch::txn::to_elf(std::vector<uint32_t>(w, w + n)); });
+#else
+    (void)a;
+#endif
+}
+
+/// \brief an experts' run's commands, written in Q4M_SEQ_SPLIT slices (default 8; 0 or 1: one thread);
+///        Q4M_SEQ_CHECK=1 compares every split sequence with the one-thread one
+void gen_expert_seq(npu_sequence* seq, int& configured, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act, bool xbfp) {
+    static const int parts = [] { const char* e = std::getenv("Q4M_SEQ_SPLIT"); return e ? std::atoi(e) : 8; }();
+    static const bool check = [] { const char* e = std::getenv("Q4M_SEQ_CHECK"); return e && std::atoi(e) != 0; }();
+    const int from = configured;
+    ov::gen_dq_seq_split(seq, configured, jobs, Din, ov::DQ_FMT_Q4K, act, parts, xbfp);
+    if (!check) return;
+    npu_sequence ref(device_npu2, false);
+    int c = from;
+    ov::gen_dq_seq(&ref, c, jobs, Din, ov::DQ_FMT_Q4K, act, xbfp);
+    const std::pair<uint32_t*, size_t> a = seq->dump(), b = ref.dump();
+    const bool same = a.second == b.second && std::equal(a.first, a.first + a.second, b.first);
+    static int n = 0;
+    if (!same || ++n % 40 == 1) std::fprintf(stderr, "qwen4_moe prefill: split sequence %s (%zu words)\n", same ? "identical" : "DIFFERS", a.second);
+    if (!same) throw std::runtime_error("qwen4_moe prefill: split sequence differs");
+}
+
+}  // namespace
+
+struct npu_prefill::Impl {
+    npu_decode* dec = nullptr;
+    npu_app_manager* am = nullptr;
+    int configured = OP_NONE;
+    // run arguments: a dense product's x and y (xa, ya; mHC up's xb, yb), the experts' x, gate | up y and down y
+    std::unique_ptr<buffer<u16>> xa, ya, xb, yb, xe, ye_gu, ye_dn;
+    // the dense runs by (product, rows, the op the array comes from): one for every layer, whose weights are a run
+    // argument at the same place in each layer's buffer
+    std::map<std::tuple<int, int, int, bool>, std::unique_ptr<npu_app>> dense_runs;   // (..., x as bfp16 A tiles)
+    // dqx: in_proj / out_proj; dqx_hc: mHC; dqx_moe: the gate | up products
+    const bool dqx = dqx_mask() & DQX_PROJ, dqx_hc = dqx_mask() & DQX_HC, dqx_moe = dqx_mask() & DQX_MOE;
+    bool hc_q = false;   // hc_bf16's x: bfp16 A tiles (hc_xq), else bf16 rows (hc_x)
+    std::vector<u8> xrow;   // dqx moe: each token's bfp16 row (D / 8 blocks of 9 bytes), copied to the experts' layouts
+    // the experts' two runs: their jobs change with every call, so the sequence is written each time
+    std::unique_ptr<npu_app> exp_gu, exp_dn;
+
+    // step_ms: the stepwise runs (written by run_worker only; part of the product's total)
+    struct prof { long runs = 0; double run_ms = 0, prep_ms = 0, total_ms = 0, step_ms = 0, ops = 0; } pf[P_N];
+    double seq_ms = 0, gen_ms = 0, moe_ms = 0, conv_ms = 0, sync_ms = 0;
+    // slot 1 of the stepwise in_proj / out_proj (slot 0: xa, ya)
+    std::unique_ptr<buffer<u16>> xc, yc;
+    std::unique_ptr<buffer<u16>>& slot_x(int s) { return s ? xc : xa; }
+    std::unique_ptr<buffer<u16>>& slot_y(int s) { return s ? yc : ya; }
+    // persistent worker overlapping NPU shared expert with host VNNI routed experts (declared last so it joins before any other member is destroyed)
+    side_thread sh_worker;
+    // the stepwise products' runs (start / wait): only the run itself, no pool work, so the caller's par_for goes on
+    side_thread run_worker;
+
+    /// \brief b[rows][ld] = src[T][n] as bf16 (zero padded), synced to the device
+    void put(buffer<u16>& b, size_t ld, const float* src, int n, int T, int rows) {
+        const auto t0 = clk::now();
+        to_bf16(b.data(), ld, src, n, T, rows);
+        const auto t1 = clk::now();
+        sync_pieces((size_t)rows * ld * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_to_device_exact(o, n); });
+        conv_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        sync_ms += ms_since(t1);
+    }
+    /// \brief b = src[T][Din] as bfp16 A tiles of `rows` rows (zero padded), synced to the device
+    void put_q(buffer<u16>& b, const float* src, uint32_t Din, int T, int rows) {
+        const auto t0 = clk::now();
+        pack_f32(reinterpret_cast<u8*>(b.data()), src, Din, T, rows);
+        const auto t1 = clk::now();
+        sync_pieces(xq_elems(rows, Din) * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_to_device_exact(o, n); });
+        conv_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        sync_ms += ms_since(t1);
+    }
+    /// \brief dst[T][n] = the first n columns of b[rows][ld], synced from the device
+    void get(float* dst, int n, buffer<u16>& b, size_t ld, int T, int rows) {
+        const auto t0 = clk::now();
+        sync_pieces((size_t)rows * ld * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_from_device_exact(o, n); });
+        const auto t1 = clk::now();
+        from_bf16(dst, n, b.data(), ld, T);
+        sync_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        conv_ms += ms_since(t1);
+    }
+    /// \brief f(offset, bytes) over [0, bytes): a large range in page-aligned pieces on the pool (a sync is one serial
+    ///        cache flush in the driver; the experts' x and y are ~80 MB a layer). Q4M_PSYNC=0: one piece
+    template <typename F>
+    static void sync_pieces(size_t bytes, F&& f) {
+        static const bool on = [] { const char* e = std::getenv("Q4M_PSYNC"); return !e || std::atoi(e) != 0; }();
+        constexpr size_t MIN = (size_t)4 << 20, PAGE = 4096;
+        constexpr int PIECES = 8;
+        if (!on || bytes < MIN) return f((size_t)0, bytes);
+        const size_t step = (bytes / PIECES + PAGE - 1) / PAGE * PAGE;
+        par_for(PIECES, [&](int i) {
+            const size_t a = (size_t)i * step, e = std::min(bytes, a + step);
+            if (a < e) f(a, e - a);
+        });
+    }
+    void sync_to(buffer<u16>& b, size_t elems) {
+        const auto t0 = clk::now();
+        sync_pieces(elems * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_to_device_exact(o, n); });
+        sync_ms += ms_since(t0);
+    }
+    void sync_from(buffer<u16>& b, size_t elems) {
+        const auto t0 = clk::now();
+        sync_pieces(elems * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_from_device_exact(o, n); });
+        sync_ms += ms_since(t0);
+    }
+
+    buffer<u16>& ensure(std::unique_ptr<buffer<u16>>& b, size_t elems) {
+        // a new buffer only changes a run's argument, never the run
+        if (!b || b->size() < elems) b = std::make_unique<buffer<u16>>(am->create_bo_buffer<u16>(elems + elems / 4));
+        return *b;
+    }
+
+    ov::dq_weights q8_weights(product p, uint32_t reps) const {
+        const npu_decode::dense_units u = dec->units(p);
+        ov::dq_weights w;
+        w.fmt = ov::DQ_FMT_Q8;
+        w.base = u.base;
+        w.w_ch = u.w_ch;
+        w.U = u.U;
+        w.S = u.S;
+        w.nc = u.nc;
+        w.nb = u.nb;
+        w.G = u.G;
+        w.reps = reps;
+        return w;
+    }
+    uint32_t pitch(product p, bool glu) const { return pitch_of(q8_weights(p, 1).groups(glu), glu); }
+
+    /// \brief run app(configured) of op `op` on (y, x, w); once more from a full switch if it did not complete
+    template <typename App>
+    void run(prof_cat cat, double ops, int op, App app, buffer<u16>& y, buffer<u16>& x, buffer<u8>& w) {
+        auto t0 = clk::now();
+        npu_app& a = app(configured);
+        pf[cat].prep_ms += ms_since(t0);
+        t0 = clk::now();
+        ert_cmd_state st = a.run_for_state(y, x, w);
+        const bool fake = fake_fail();
+        if (fake) st = ERT_CMD_STATE_TIMEOUT;
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            std::string detail;
+            std::swap(detail, flm::npu::ert_failure_detail());
+            if (!fake) mark_suspect(PROF_NAME[cat], (int)st);
+            std::fprintf(stderr, "qwen4_moe prefill: %s run ended with state %d%s, not completed: running it again from a full switch\n",
+                         PROF_NAME[cat], (int)st, detail.empty() ? "" : (" (" + detail + ")").c_str());
+            configured = OP_NONE;
+            st = app(configured).run_for_state(y, x, w);
+            if (st != ERT_CMD_STATE_COMPLETED) {
+                mark_suspect(PROF_NAME[cat], (int)st);
+                std::string message = std::string("qwen4_moe prefill: ") + PROF_NAME[cat] + " run failed twice (state " + std::to_string((int)st) + ")";
+                if (!flm::npu::ert_failure_detail().empty()) {
+                    message += ": " + flm::npu::ert_failure_detail();
+                    flm::npu::ert_failure_detail().clear();
+                }
+                throw npu_error(message);
+            }
+        }
+        configured = after(op);
+        prof& p = pf[cat];
+        p.runs++;
+        p.run_ms += ms_since(t0);
+        p.ops += ops;
+    }
+
+    /// \brief the run of dense product p over dq_rows(T) rows, the array coming from op `from` (one run serves every T of
+    ///        a geometry: the sequence depends on the rows only through it)
+    npu_app& dense_app(product p, int T, int from, uint32_t Din, bool glu, uint32_t reps, uint32_t y_pitch, bool xbfp) {
+        const int rows = (int)ov::dq_rows(T);
+        const auto key = std::make_tuple((int)p, rows, from, xbfp);
+        auto it = dense_runs.find(key);
+        if (it != dense_runs.end()) return *it->second;
+        if (dense_runs.size() >= 256) dense_runs.clear();
+        const auto t0 = clk::now();
+        auto a = std::make_unique<npu_app>(am->create_app());
+        use_elf_writer(*a);
+        ov::dq_job j;
+        j.rows = (uint32_t)rows;
+        j.y_pitch = y_pitch;
+        j.w = q8_weights(p, reps);
+        int c = from;
+        ov::gen_dq_seq(a->seq(), c, {j}, Din, ov::DQ_FMT_Q8, glu ? ov::DQ_ACT_GLU : 0, xbfp);
+        gen_ms += ms_since(t0);
+        a->update_ctrl_seq();
+        seq_ms += ms_since(t0);
+        return *dense_runs.emplace(key, std::move(a)).first->second;
+    }
+
+    /// \brief y[dq_rows(T)][y_pitch] = product p of x[dq_rows(T)][Din] (bf16 rows, or bfp16 A tiles when xbfp; the
+    ///        buffers synced by the caller)
+    void dense(prof_cat cat, product p, buffer<u8>& w, int T, uint32_t Din, bool glu, uint32_t reps, buffer<u16>& x, buffer<u16>& y,
+               uint32_t y_pitch, double ops, bool xbfp = false) {
+        run(cat, ops, xbfp ? ov::OP_DQX : ov::OP_DQ, [&](int from) -> npu_app& { return dense_app(p, T, from, Din, glu, reps, y_pitch, xbfp); },
+            y, x, w);
+    }
+
+    /// \brief the experts' run for the array coming from a run of its own op (its commands and kernel), made on a
+    ///        worker; the ms of the commands and of the whole returned
+    static std::future<std::pair<double, double>> expert_cmds(npu_app& a, const std::vector<ov::dq_job>& jobs, uint32_t Din, int act,
+                                                              bool xbfp) {
+        return std::async(std::launch::async, [&a, &jobs, Din, act, xbfp] {
+            const auto t0 = clk::now();
+            int c = after(xbfp ? ov::OP_DQX : ov::OP_DQ);
+            gen_expert_seq(a.seq(), c, jobs, Din, act, xbfp);
+            const double gen = ms_since(t0);
+            a.update_ctrl_seq();
+            return std::make_pair(gen, ms_since(t0));
+        });
+    }
+
+    /// \brief the experts' run a for the array coming from op `from`: the worker's when it was made for it, else made
+    ///        again now
+    npu_app& expert_app(npu_app& a, std::future<std::pair<double, double>>& cmds, const std::vector<ov::dq_job>& jobs, uint32_t Din,
+                        int act, int from, bool xbfp) {
+        if (cmds.valid()) {
+            const std::pair<double, double> ms = cmds.get();
+            gen_ms += ms.first;
+            seq_ms += ms.second;
+        }
+        if (from != after(xbfp ? ov::OP_DQX : ov::OP_DQ)) {
+            const auto t0 = clk::now();
+            int c = from;
+            gen_expert_seq(a.seq(), c, jobs, Din, act, xbfp);
+            gen_ms += ms_since(t0);
+            a.update_ctrl_seq();
+            seq_ms += ms_since(t0);
+        }
+        return a;
+    }
+};
+
+npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu_decode& dec) : p_(std::make_unique<Impl>()) {
+    Impl& P = *p_;
+    P.dec = &dec;
+    P.am = mgr.register_xclbin(xclbin);
+    for (std::unique_ptr<npu_app>* a : {&P.exp_gu, &P.exp_dn}) {
+        *a = std::make_unique<npu_app>(P.am->create_app());
+        use_elf_writer(**a);
+    }
+    // the shapes the overlay takes (its README); the decode's rounds are planned for them
+    if (P.pitch(npu_decode::SH_GU, true) != SFF || P.pitch(npu_decode::SH_D, false) != D || P.pitch(npu_decode::O_PROJ, false) != D
+        || P.pitch(npu_decode::HCU_A, false) != HCD || P.pitch(npu_decode::HCD_A, false) != 512)
+        throw std::runtime_error("qwen4_moe prefill: the decode's rounds do not have the overlay's shapes");
+}
+
+npu_prefill::~npu_prefill() = default;
+
+void npu_prefill::begin() { p_->configured = OP_NONE; }
+
+void npu_prefill::hc(int il, int mixer, const float* xn, int T, float* gate) {
+    Impl& P = *p_;
+    uint32_t nb = 0;
+    if (u8* q = hc_xq(T, nb)) {
+        const auto t0 = clk::now();
+        pack_f32(q, xn, HCD, T, (int)nb * 16);
+        P.conv_ms += ms_since(t0);
+    } else {
+        u16* x = hc_x(T);
+        const auto t0 = clk::now();
+        to_bf16(x, HCD, xn, HCD, T, T);
+        P.conv_ms += ms_since(t0);
+    }
+    const u16* y = hc_bf16(il, mixer, T);
+    const auto t1 = clk::now();
+    from_bf16(gate, HCD, y, HCD, T);
+    P.conv_ms += ms_since(t1);
+}
+
+u16* npu_prefill::hc_x(int T) {
+    Impl& P = *p_;
+    const int R = (int)ov::dq_rows(T);
+    buffer<u16>& x = P.ensure(P.xa, (size_t)R * HCD);
+    std::memset(x.data() + (size_t)T * HCD, 0, (size_t)(R - T) * HCD * sizeof(u16));
+    P.hc_q = false;
+    return x.data();
+}
+
+u8* npu_prefill::hc_xq(int T, uint32_t& nb) {
+    Impl& P = *p_;
+    if (!P.dqx_hc) return nullptr;
+    const int R = (int)ov::dq_rows(T);
+    u8* x = reinterpret_cast<u8*>(P.ensure(P.xa, xq_elems(R, HCD)).data());
+    nb = (uint32_t)R / 16;
+    for (int t = T; t < R; t++) xq::zero_row(x, nb, (uint32_t)t, HCD);
+    P.hc_q = true;
+    return x;
+}
+
+const u16* npu_prefill::hc_bf16(int il, int mixer, int T) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const product down = mixer == 1 ? npu_decode::HCD_F : npu_decode::HCD_A, up = mixer == 1 ? npu_decode::HCU_F : npu_decode::HCU_A;
+    buffer<u8>& w = P.dec->dense_buffer(mixer == 2 ? NL : il);
+    const int R = (int)ov::dq_rows(T);
+    constexpr uint32_t LO = 512, UP_DIN = 512;   // the low-rank y's pitch; mHC up's x: 256 columns, zero padded
+    const bool q = P.hc_q;
+    buffer<u16>& x = P.ensure(P.xa, q ? xq_elems(R, HCD) : (size_t)R * HCD);
+    buffer<u16>& lo = P.ensure(P.ya, (size_t)R * LO);
+    buffer<u16>& x2 = P.ensure(P.xb, (size_t)R * UP_DIN);
+    buffer<u16>& y = P.ensure(P.yb, (size_t)R * HCD);
+    P.sync_to(x, q ? xq_elems(R, HCD) : (size_t)R * HCD);
+    P.dense(P_HC, down, w, T, HCD, false, 1, x, lo, LO, 2.0 * T * HCD * HC_RANK, q);
+    P.sync_from(lo, (size_t)R * LO);
+    // silu (the down weights carry the 1 / HC); mHC up streams its weights twice against the 512 columns
+    if (q) {
+        u8* d = reinterpret_cast<u8*>(x2.data());
+        const uint32_t NB = (uint32_t)R / 16;
+        par_for((int)NB, [&](int b) {
+            u16 v[UP_DIN] = {};   // the bf16 path's values exactly (silu per element, then rounded)
+            for (int r = 16 * b; r < 16 * b + 16; r++) {
+                const u16* s = lo.data() + (size_t)r * LO;
+                for (int i = 0; i < HC_RANK; i++) v[i] = r < T ? f2bf(silu(bf2f(s[i]))) : 0;
+                for (uint32_t c = 0; c < UP_DIN; c += 16)
+                    xq::put16_bf16(v + c, d + xq::off(NB, (uint32_t)r, c), d + xq::off(NB, (uint32_t)r, c + 8));
+            }
+        });
+        P.sync_to(x2, xq_elems(R, UP_DIN));
+    } else {
+        par_for(R, [&](int r) {
+            const u16* s = lo.data() + (size_t)r * LO;
+            u16* d = x2.data() + (size_t)r * UP_DIN;
+            for (int i = 0; i < HC_RANK; i++) d[i] = r < T ? f2bf(silu(bf2f(s[i]))) : 0;
+            std::memset(d + HC_RANK, 0, (UP_DIN - HC_RANK) * sizeof(u16));
+        });
+        P.sync_to(x2, (size_t)R * UP_DIN);
+    }
+    P.dense(P_HC, up, w, T, UP_DIN, false, 2, x2, y, HCD, 2.0 * T * HC_RANK * HCD, q);
+    P.sync_from(y, (size_t)T * HCD);
+    P.pf[P_HC].total_ms += ms_since(t0);
+    return y.data();
+}
+
+void npu_prefill::in_proj(int il, const float* xin, int T, float* yout) {
+    size_t ld = 0;
+    const u16* y = in_proj_bf16(il, xin, T, ld);
+    const auto t0 = clk::now();
+    from_bf16(yout, is_attn(il) ? IN_ATTN : IN_GDN, y, ld, T);
+    p_->conv_ms += ms_since(t0);
+}
+
+const u16* npu_prefill::in_proj_bf16(int il, const float* xin, int T, size_t& ld) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const product p = is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G;
+    const int N = is_attn(il) ? IN_ATTN : IN_GDN;
+    const uint32_t pitch = P.pitch(p, false);
+    const int R = (int)ov::dq_rows(T);
+    buffer<u16>& x = P.ensure(P.xa, (size_t)R * D);
+    buffer<u16>& y = P.ensure(P.ya, (size_t)R * pitch);
+    if (P.dqx) P.put_q(x, xin, D, T, R);
+    else P.put(x, D, xin, D, T, R);
+    P.dense(P_IN, p, P.dec->dense_buffer(il), T, D, false, 1, x, y, pitch, 2.0 * T * D * N, P.dqx);
+    P.sync_from(y, (size_t)T * pitch);
+    P.pf[P_IN].total_ms += ms_since(t0);
+    ld = pitch;
+    return y.data();
+}
+
+void npu_prefill::out_proj(int il, const float* o, int T, float* out) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const int K = is_attn(il) ? QD : GVD;
+    const int R = (int)ov::dq_rows(T);
+    buffer<u16>& x = P.ensure(P.xa, (size_t)R * K);
+    buffer<u16>& y = P.ensure(P.ya, (size_t)R * D);
+    if (P.dqx) P.put_q(x, o, K, T, R);
+    else P.put(x, K, o, K, T, R);
+    P.dense(P_OUT, npu_decode::O_PROJ, P.dec->dense_buffer(il), T, K, false, 1, x, y, D, 2.0 * T * K * D, P.dqx);
+    P.get(out, D, y, D, T, R);
+    P.pf[P_OUT].total_ms += ms_since(t0);
+}
+
+void npu_prefill::in_put(int s, int il, const float* xin, int T) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const int R = (int)ov::dq_rows(T);
+    buffer<u16>& x = P.ensure(P.slot_x(s), (size_t)R * D);
+    P.ensure(P.slot_y(s), (size_t)R * P.pitch(is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G, false));
+    if (P.dqx) P.put_q(x, xin, D, T, R);
+    else P.put(x, D, xin, D, T, R);
+    P.pf[P_IN].total_ms += ms_since(t0);
+}
+
+void npu_prefill::out_put(int s, int il, const float* o, int T) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const int K = is_attn(il) ? QD : GVD;
+    const int R = (int)ov::dq_rows(T);
+    buffer<u16>& x = P.ensure(P.slot_x(s), (size_t)R * K);
+    P.ensure(P.slot_y(s), (size_t)R * D);
+    if (P.dqx) P.put_q(x, o, K, T, R);
+    else P.put(x, K, o, K, T, R);
+    P.pf[P_OUT].total_ms += ms_since(t0);
+}
+
+void npu_prefill::start(int s, bool out, int il, int T) {
+    Impl& P = *p_;
+    P.run_worker.post([&P, s, out, il, T] {
+        const auto t0 = clk::now();
+        buffer<u16>& x = *P.slot_x(s);
+        buffer<u16>& y = *P.slot_y(s);
+        if (out) {
+            const int K = is_attn(il) ? QD : GVD;
+            P.dense(P_OUT, npu_decode::O_PROJ, P.dec->dense_buffer(il), T, K, false, 1, x, y, D, 2.0 * T * K * D, P.dqx);
+        } else {
+            const product p = is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G;
+            const int N = is_attn(il) ? IN_ATTN : IN_GDN;
+            P.dense(P_IN, p, P.dec->dense_buffer(il), T, D, false, 1, x, y, P.pitch(p, false), 2.0 * T * D * N, P.dqx);
+        }
+        P.pf[out ? P_OUT : P_IN].step_ms += ms_since(t0);
+    });
+}
+
+void npu_prefill::wait() { p_->run_worker.wait(); }
+
+const u16* npu_prefill::in_take(int s, int il, int T, size_t& ld) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const uint32_t pitch = P.pitch(is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G, false);
+    buffer<u16>& y = *P.slot_y(s);
+    P.sync_from(y, (size_t)T * pitch);
+    P.pf[P_IN].total_ms += ms_since(t0);
+    ld = pitch;
+    return y.data();
+}
+
+void npu_prefill::out_take(int s, int il, int T, float* out) {
+    Impl& P = *p_;
+    (void)il;
+    const auto t0 = clk::now();
+    P.get(out, D, *P.slot_y(s), D, T, (int)ov::dq_rows(T));
+    P.pf[P_OUT].total_ms += ms_since(t0);
+}
+
+void npu_prefill::moe(int il, const float* xin, int T, const int* top, const float* topw, const float* sgate, float* out) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    const int R = (int)ov::dq_rows(T);
+
+    buffer<u16>& x = P.ensure(P.xa, (size_t)R * D);
+    buffer<u16>& sh = P.ensure(P.ya, (size_t)R * SFF);
+    buffer<u16>& sd = P.ensure(P.yb, (size_t)R * D);
+
+    const layer_weights& L = P.dec->host_weights().layer[il];
+    // the gate | up products take x as bfp16 A tiles (the downs' x is the NPU's own bf16 y)
+    const bool q = P.dqx_moe && !L.host_moe.valid();
+    if (q) P.put_q(x, xin, D, T, R);
+    else P.put(x, D, xin, D, T, R);
+    if (L.host_moe.valid()) {
+        // Overlap NPU Q8_0 shared expert (SH_GU + SH_D + sync_from) on persistent `sh_worker`
+        // with host AVX-512BW VNNI routed experts (disjoint buffers/state; guard joins on unwind).
+        buffer<u8>& w = P.dec->dense_buffer(il);
+        P.sh_worker.post([&] {
+            P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF);
+            P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+            P.sync_from(sd, (size_t)R * D);
+        });
+        struct sh_guard {
+            side_thread& w;
+            bool waited = false;
+            ~sh_guard() {
+                if (!waited) {
+                    try { w.wait(); } catch (...) {}
+                }
+            }
+        } guard{P.sh_worker};
+
+        std::vector<float> routed((size_t)T * D);
+        vnni::eval_host_moe_batch(routed.data(), xin, top, topw, L.host_moe, T, D, FF, NE, TOPK);
+        guard.waited = true;
+        P.sh_worker.wait();
+
+        const auto tg = clk::now();
+        par_for(T, [&](int t) {
+            float* o = out + (size_t)t * D;
+            const u16* s = sd.data() + (size_t)t * D;
+            const float* r = routed.data() + (size_t)t * D;
+            const float sg = sgate[t];
+            for (int d = 0; d < D; d++) o[d] = sg * bf2f(s[d]) + r[d];
+        });
+        P.conv_ms += ms_since(tg);
+        P.moe_ms += ms_since(t0);
+        return;
+    }
+
+    // the routed experts: tokens grouped by expert, each expert's rows padded to the rows its job computes
+    std::vector<int> cnt(NE, 0), row0(NE + 1, 0), slot((size_t)T * TOPK);
+    for (int i = 0; i < T * TOPK; i++) cnt[top[i]]++;
+    for (int e = 0; e < NE; e++) row0[e + 1] = row0[e] + (cnt[e] ? (int)ov::dq_rows(cnt[e]) : 0);
+    {
+        std::vector<int> fill(row0.begin(), row0.end() - 1);
+        for (int i = 0; i < T * TOPK; i++) slot[i] = fill[top[i]]++;
+    }
+    const int RE = row0[NE];
+    std::vector<ov::dq_job> jgu, jdn;
+    for (int e = 0; e < NE; e++) {
+        if (!cnt[e]) continue;
+        ov::dq_job j;
+        j.row = (uint32_t)row0[e];
+        j.rows = (uint32_t)cnt[e];
+        j.w.fmt = ov::DQ_FMT_Q4K;
+        j.groups = FF / 32;   // 32 GLU channels per group
+        j.y_pitch = FF;
+        j.w.base = (size_t)e * npu_decode::expert_gate_up_bytes();
+        j.w.gunits = 16;
+        // dqx: each expert's x a layout of its own (one of all the rows would pass the DMA's stride)
+        if (q) j.xb_off = (size_t)row0[e] / 16 * (D / 512) * xq::XB_BLOCK;
+        jgu.push_back(j);
+        j.xb_off = 0;
+        j.groups = D / 64;
+        j.y_pitch = D;
+        j.w.base = (size_t)e * npu_decode::expert_down_bytes();
+        j.w.gunits = 4;
+        jdn.push_back(j);
+    }
+    // their runs are made while the NPU runs the shared expert and the gate | up (each run follows a run of its op:
+    // the shared expert's gate | up, its down); the down's once the gate | up's is made, so the first needed has the
+    // cores to itself (Q4M_DN_LATE=0: both at once)
+    static const bool dn_late = [] { const char* e = std::getenv("Q4M_DN_LATE"); return !e || std::atoi(e) != 0; }();
+    std::future<std::pair<double, double>> cgu = Impl::expert_cmds(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU, q), cdn;
+    if (!dn_late) cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0, false);
+
+    buffer<u16>& xe = P.ensure(P.xe, q ? xq_elems(RE, D) : (size_t)RE * D);
+    buffer<u16>& gu = P.ensure(P.ye_gu, (size_t)RE * FF);
+    buffer<u16>& dn = P.ensure(P.ye_dn, (size_t)RE * D);
+    // the experts' x (gathered by expert, padded) and its sync; on sh_worker while the NPU runs the shared expert
+    // (Q4M_MOE_OVL=0: after it)
+    auto gather = [&] {
+        const auto tg = clk::now();
+        if (q) {
+            // each token's row converted once, then its 9-byte blocks copied into each expert's layout, a 16-row block
+            // per task (Q4M_MOE_XROW=0: every row converted in place)
+            static const bool xrow = [] { const char* e = std::getenv("Q4M_MOE_XROW"); return !e || std::atoi(e) != 0; }();
+            constexpr uint32_t RB = D / 8 * xq::XB_ROW8;   // bytes of a token's row
+            if (xrow) {
+                P.xrow.resize((size_t)T * RB);
+                par_for(T, [&](int t) {
+                    const float* s = xin + (size_t)t * D;
+                    u8* d = P.xrow.data() + (size_t)t * RB;
+                    for (uint32_t c = 0; c < (uint32_t)D; c += 16)
+                        xq::put16_f32(_mm512_loadu_ps(s + c), d + c / 8 * xq::XB_ROW8, d + c / 8 * xq::XB_ROW8 + xq::XB_ROW8);
+                });
+            }
+            std::vector<int> tok(RE, -1), blk_e(RE / 16);
+            for (int i = 0; i < T * TOPK; i++) tok[slot[i]] = i / TOPK;
+            for (int e = 0; e < NE; e++)
+                for (int b = row0[e] / 16; b < row0[e + 1] / 16; b++) blk_e[b] = e;
+            u8* const base = reinterpret_cast<u8*>(xe.data());
+            par_for(RE / 16, [&](int b) {
+                const int e = blk_e[b];
+                const uint32_t NB = (uint32_t)(row0[e + 1] - row0[e]) / 16;
+                u8* const lay = base + (size_t)row0[e] / 16 * (D / 512) * xq::XB_BLOCK;
+                for (int g = 16 * b; g < 16 * b + 16; g++) {
+                    const uint32_t r = (uint32_t)(g - row0[e]);
+                    if (tok[g] < 0) {
+                        xq::zero_row(lay, NB, r, D);
+                        continue;
+                    }
+                    if (xrow) {
+                        const u8* s = P.xrow.data() + (size_t)tok[g] * RB;
+                        for (uint32_t c = 0; c < (uint32_t)D; c += 8) std::memcpy(lay + xq::off(NB, r, c), s + c / 8 * xq::XB_ROW8, xq::XB_ROW8);
+                        continue;
+                    }
+                    const float* s = xin + (size_t)tok[g] * D;
+                    for (uint32_t c = 0; c < (uint32_t)D; c += 16)
+                        xq::put16_f32(_mm512_loadu_ps(s + c), lay + xq::off(NB, r, c), lay + xq::off(NB, r, c + 8));
+                }
+            });
+            P.conv_ms += ms_since(tg);
+            P.sync_to(xe, xq_elems(RE, D));
+            return;
+        }
+        par_for(T * TOPK, [&](int i) { std::memcpy(xe.data() + (size_t)slot[i] * D, x.data() + (size_t)(i / TOPK) * D, D * sizeof(u16)); });
+        for (int e = 0; e < NE; e++)
+            if (cnt[e]) std::memset(xe.data() + (size_t)(row0[e] + cnt[e]) * D, 0, (size_t)(row0[e + 1] - row0[e] - cnt[e]) * D * sizeof(u16));
+        P.conv_ms += ms_since(tg);
+        P.sync_to(xe, (size_t)RE * D);
+    };
+    static const bool ovl = [] { const char* e = std::getenv("Q4M_MOE_OVL"); return !e || std::atoi(e) != 0; }();
+    struct worker_guard {   // joins the worker on unwind
+        side_thread& w;
+        bool armed = false;
+        void wait() { armed = false; w.wait(); }
+        ~worker_guard() {
+            if (armed) try { w.wait(); } catch (...) {}
+        }
+    } wg{P.sh_worker};
+    if (ovl) {
+        wg.armed = true;
+        P.sh_worker.post(gather);
+    }
+
+    // the shared expert: gate | up with the fused GLU, then down on its y; with dqx (q) its down after the experts'
+    // gate | up, so the two dqx runs and the two dq runs are each back to back
+    buffer<u8>& w = P.dec->dense_buffer(il);
+    const double eops = 2.0 * T * TOPK * D * FF;
+    auto sh_down = [&] {
+        P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+        // the shared expert's y is final: read it in while the experts run
+        if (ovl) {
+            wg.armed = true;
+            P.sh_worker.post([&] { P.sync_from(sd, (size_t)R * D); });
+        }
+    };
+    P.dense(P_SH, npu_decode::SH_GU, w, T, D, true, 1, x, sh, SFF, 2.0 * T * D * 2 * SFF, q);
+    if (!q) P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+    if (ovl) wg.wait();
+    else gather();
+    if (!q && ovl) {
+        wg.armed = true;
+        P.sh_worker.post([&] { P.sync_from(sd, (size_t)R * D); });
+    }
+
+    P.run(P_EGU, 2 * eops, q ? ov::OP_DQX : ov::OP_DQ,
+          [&](int from) -> npu_app& {
+              npu_app& a = P.expert_app(*P.exp_gu, cgu, jgu, D, ov::DQ_ACT_GLU, from, q);
+              if (dn_late && !cdn.valid()) cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0, false);
+              return a;
+          }, gu, xe, P.dec->experts_gate_up(il));
+    if (q) sh_down();
+    P.run(P_EDN, eops, ov::OP_DQ, [&](int from) -> npu_app& { return P.expert_app(*P.exp_dn, cdn, jdn, FF, 0, from, false); }, dn, gu,
+          P.dec->experts_down(il));
+    if (ovl) wg.wait();
+    else P.sync_from(sd, (size_t)R * D);
+    P.sync_from(dn, (size_t)RE * D);
+
+    auto tg = clk::now();
+    par_for(T, [&](int t) {
+        float* o = out + (size_t)t * D;
+        const u16* s = sd.data() + (size_t)t * D;
+        for (int d = 0; d < D; d++) o[d] = sgate[t] * bf2f(s[d]);
+        for (int k = 0; k < TOPK; k++) {
+            const float wk = topw[(size_t)t * TOPK + k];
+            const u16* r = dn.data() + (size_t)slot[(size_t)t * TOPK + k] * D;
+            for (int d = 0; d < D; d++) o[d] += wk * bf2f(r[d]);
+        }
+    });
+    P.conv_ms += ms_since(tg);
+    P.moe_ms += ms_since(t0);
+}
+
+void npu_prefill::print_profile(int passes) {
+    Impl& P = *p_;
+    if (passes <= 0) passes = 1;
+    std::fprintf(stderr, "prefill npu profile, per pass over %d:\n  %-9s %6s %9s %7s %8s %9s\n", passes, "product", "runs", "npu ms", "TOPS",
+                 "prep ms", "+host ms");
+    double run = 0, total = 0;
+    for (int c = 0; c < P_N; c++) {
+        const Impl::prof& p = P.pf[c];
+        if (!p.runs) continue;
+        const bool has_total = c == P_HC || c == P_IN || c == P_OUT;
+        std::fprintf(stderr, "  %-9s %6.0f %9.2f %7.2f %8.2f", PROF_NAME[c], (double)p.runs / passes, p.run_ms / passes,
+                     p.run_ms > 0 ? p.ops / (p.run_ms * 1e9) : 0.0, p.prep_ms / passes);
+        if (has_total) std::fprintf(stderr, " %9.2f", (p.total_ms + p.step_ms) / passes);
+        std::fprintf(stderr, "\n");
+        run += p.run_ms;
+        if (has_total) total += p.total_ms + p.step_ms;
+    }
+    total += P.moe_ms;
+    std::fprintf(stderr, "  moe (shexp + experts + host glue) %.2f ms; sequences written %.2f ms (commands %.2f); npu %.2f ms; products %.2f ms\n",
+                 P.moe_ms / passes, P.seq_ms / passes, P.gen_ms / passes, run / passes, total / passes);
+    std::fprintf(stderr, "  host glue: bf16 conversion / gather / combine %.2f ms, buffer syncs %.2f ms\n", P.conv_ms / passes,
+                 P.sync_ms / passes);
+    for (Impl::prof& p : P.pf) p = Impl::prof();
+    P.seq_ms = P.gen_ms = P.moe_ms = P.conv_ms = P.sync_ms = 0;
+}
+
+}  // namespace q4m

@@ -10,6 +10,7 @@
 #include "runner.hpp"
 #include "server.hpp"
 #include "model_list.hpp"
+#include "build_features.hpp"
 #include "AutoModel/model_backend.hpp"
 #include "AutoModel/model_frontend.hpp"
 #include "AutoModel/local_model_entry.hpp"
@@ -678,11 +679,19 @@ static int run_flm(int argc, char* argv[]) {
     }
 
     if (parsed_args.command == "version") {
+#ifdef FLM_NO_AUDIO
+        if (parsed_args.json_output) {
+            std::cout << "{ \"version\": \"" << __FLM_VERSION__ << "\", \"audio\": false }" << std::endl;
+        } else {
+            std::cout << "FLM v" << __FLM_VERSION__ << " (text-only build: no audio)" << std::endl;
+        }
+#else
         if (parsed_args.json_output) {
             std::cout << "{ \"version\": \"" << __FLM_VERSION__ << "\" }" << std::endl;
         } else {
             std::cout << "FLM v" << __FLM_VERSION__ << std::endl;
         }
+#endif
         return 0;
     }
 
@@ -713,7 +722,7 @@ static int run_flm(int argc, char* argv[]) {
     std::string exe_dir = utils::get_executable_directory();
     std::string config_path;
     try {
-        config_path = utils::find_model_list();
+        config_path = utils::find_model_list(parsed_args.json_output);
         // header_print("FLM", "Fetching models from: " + config_path);
     }
     catch (const std::exception& e) {
@@ -801,6 +810,12 @@ static int run_flm(int argc, char* argv[]) {
 
     if (parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "pull" || parsed_args.command == "remove" || parsed_args.command == "check" || parsed_args.command == "bench") {
         parsed_args.model_tag = availble_models.rectify_model_tag(parsed_args.model_tag);
+#ifdef FLM_NO_AUDIO
+        if (availble_models.is_audio_model_left_out(parsed_args.model_tag)) {
+            header_print("ERROR", parsed_args.model_tag << " is a speech-to-text model, not in this build: " << flm::kNoAudioMessage);
+            return 1;
+        }
+#endif
       if (parsed_args.model_tag != "model-faker" && (!availble_models.is_model_supported(parsed_args.model_tag))) {
             header_print("ERROR", "Model not found: " << parsed_args.model_tag << "; Please check with `flm list` and try again.");
             return 1;
@@ -813,14 +828,21 @@ static int run_flm(int argc, char* argv[]) {
             auto [resolved_tag, info] = availble_models.get_model_info(tag);
             return info.value("details", nlohmann::json::object()).value("family", std::string());
         };
+#ifdef FLM_NO_AUDIO
+        if (parsed_args.asr) {
+            header_print("ERROR", "--asr: " << flm::kNoAudioMessage);
+            return 1;
+        }
+#endif
         if (parsed_args.asr) {
             if (!availble_models.is_model_supported(parsed_args.asr_tag)) {
                 header_print("ERROR", "ASR model not found: " << parsed_args.asr_tag << "; Please check with `flm list` and try again.");
                 return 1;
             }
             const std::string asr_family = family_of(parsed_args.asr_tag);
-            if (asr_family != "whisper-v3" && !(asr_family == "r2t2" && parsed_args.command == "serve")) {
-                header_print("ERROR", parsed_args.asr_tag << " is not an ASR model" << (asr_family == "r2t2" ? " for `flm run`; use `flm serve`" : "") << "; use e.g. -a whisper-v3:turbo");
+            const bool serve_only = asr_family == "r2t2" || asr_family == "cohere-transcribe2";
+            if (!flm::is_whisper_family(asr_family) && !(serve_only && parsed_args.command == "serve")) {
+                header_print("ERROR", parsed_args.asr_tag << " is not an ASR model" << (serve_only ? " for `flm run`; use `flm serve`" : "") << "; use e.g. -a whisper-v3:turbo");
                 return 1;
             }
         }
@@ -832,6 +854,15 @@ static int run_flm(int argc, char* argv[]) {
             }
             if (!is_embedding_model(availble_models.get_model_info(parsed_args.embed_tag).second)) {
                 header_print("ERROR", parsed_args.embed_tag << " is not an embedding model; use e.g. -e embed-gemma:300m");
+                return 1;
+            }
+        }
+        if (parsed_args.command == "serve" && parsed_args.auto_model) {
+            try {
+                const int effective_ctx = parsed_args.ctx_length != -1 ? std::max(parsed_args.ctx_length, 512) : -1;
+                (void)validate_auto_model_config(availble_models, parsed_args, effective_ctx);
+            } catch (const std::exception& e) {
+                header_print("ERROR", e.what());
                 return 1;
             }
         }
@@ -937,6 +968,14 @@ static int run_flm(int argc, char* argv[]) {
             is_embedding_model(availble_models.get_model_info(parsed_args.model_tag).second)) {
             header_print("ERROR", parsed_args.model_tag << " is an embedding model: use `flm serve "
                                   << parsed_args.model_tag << "` and POST /v1/embeddings");
+            return 1;
+        }
+        if ((parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "bench") &&
+            parsed_args.model_tag != "model-faker" &&
+            availble_models.get_model_info(parsed_args.model_tag).second.value("details", nlohmann::json::object())
+                    .value("family", std::string()) == "cohere-transcribe2") {
+            header_print("ERROR", parsed_args.model_tag << " is a transcription model: use `flm serve -a "
+                                  << parsed_args.model_tag << "` and POST /v1/audio/transcriptions");
             return 1;
         }
         flm_rt::device* npu_device = nullptr;

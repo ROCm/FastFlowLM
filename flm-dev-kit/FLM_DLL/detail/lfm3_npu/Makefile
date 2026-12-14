@@ -38,7 +38,7 @@ TARGET = $(LIB_DIR)/liblfm3_npu.so
 CXX := g++-13
 include ../../flags.mk
 CXX_FLAGS := -std=c++20 -fPIC -Wall -O3 -fopenmp
-CXX_FLAGS += $(FLM_MARCH) -ffast-math
+CXX_FLAGS += $(FLM_MARCH) -mavx512bf16 -mclflushopt -ffast-math
 CXX_FLAGS += -fmax-errors=1
 CXX_FLAGS += -I../../include
 ifeq ($(FLM_USE_HRX),1)
@@ -86,12 +86,14 @@ else
 LDFLAGS += -lxrt_coreutil ../../../../src/lib/xrt/libaiebu.a
 endif
 
+SPEC_SOURCES := verify/lfm3_verify.cpp speculate/dspark_draft.cpp speculate/dspark_matmul.cpp
+SPEC_OBJECTS := $(addprefix $(BUILD_DIR)/,$(SPEC_SOURCES:.cpp=.o))
 SOURCES = $(wildcard *.cpp)
 
 HEADERS = $(wildcard *.hpp)
 HEADERS += $(wildcard ../include/*.hpp)
 
-DEPS := $(SOURCES:.cpp=.d)
+DEPS := $(SOURCES:.cpp=.d) $(SPEC_OBJECTS:.o=.d)
 
 all: directories $(TARGET)
 	cp $(TARGET) $(FINAL_LIB_DIR)
@@ -100,9 +102,14 @@ directories:
 	mkdir -p $(FINAL_LIB_DIR)
 	mkdir -p $(BIN_DIR)
 	mkdir -p $(LIB_DIR)
+	mkdir -p $(BUILD_DIR)/speculate
+	mkdir -p $(BUILD_DIR)/verify
 
-$(TARGET): $(SOURCES)
+$(TARGET): $(SOURCES) $(SPEC_OBJECTS) | directories
 	$(CXX) $(LIB_FLAGS) -o $@ $^ $(LDFLAGS)
+
+$(SPEC_OBJECTS): $(BUILD_DIR)/%.o: %.cpp | directories
+	$(CXX) $(CXX_FLAGS) -fno-fast-math -c -o $@ $<
 
 
 clean:
@@ -111,6 +118,9 @@ clean:
 # Host harness (tools/lfm3_engine_run.cpp): prefill token ids, dump logits, greedy decode. Needs no device.
 harness: all
 	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/lfm3_engine_run tools/lfm3_engine_run.cpp \
+		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -llfm3_npu -lq4_npu_eXpress -lgemm -ldequant -lmha $(LDFLAGS) \
+		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
+	$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/d1_engine_run tools/d1_engine_run.cpp \
 		-L$(LIB_DIR) -L$(FINAL_LIB_DIR) -llfm3_npu -lq4_npu_eXpress -lgemm -ldequant -lmha $(LDFLAGS) \
 		-Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,'$$ORIGIN/../../lib'
 

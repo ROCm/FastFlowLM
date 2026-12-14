@@ -7,7 +7,9 @@
 #include <sstream>
 
 void decoding_layer::_load_rtp_addresses() {
-    const std::string path = "build/QWEN3_8_27B/xclbins/rtp_addresses.txt";
+    // Next to the model's layer.xclbin, which is the build it describes.
+    std::string path = model_list::get_layer_xclbin_path(model_type);
+    path = path.substr(0, path.rfind('/') + 1) + "rtp_addresses.txt";
     std::ifstream f(path);
     if (!f) {
         header_print("error", "cannot open " << path
@@ -754,6 +756,11 @@ void decoding_layer::_replay_kv_cache(npu_sequence* seq){
            "the replay's chunk count must equal the kernels' -- see attn_qk.cc");
     (void)kernel_chunks;
 
+    // The CUs score ATTN_G rows against each chunk, so the context goes out
+    // once per group of rows rather than once per row.
+    static_assert(L_TOKENS % ATTN_G == 0, "ATTN_G must divide L_TOKENS");
+    const uint32_t replays = (uint32_t)(L_TOKENS / ATTN_G);
+
     for (int c = 0; c < 2; c++) {
         const uint32_t head_off = (uint32_t)(c * kv_heads_per_column * DH);
         seq->npu_dma_memcpy_nd(
@@ -764,7 +771,7 @@ void decoding_layer::_replay_kv_cache(npu_sequence* seq){
             bd_0,
             it_channel_0,
             {0, 0, 0, (uint32_t)this->k_at(0) + head_off},
-            {(uint32_t)L_TOKENS, chunks,         (uint32_t)L_CHUNK, width},
+            {replays,            chunks,         (uint32_t)L_CHUNK, width},
             {0,                  k_chunk_stride, k_row_stride,      1},
             // no_cache: these are rows the append wrote earlier in this same
             // sequence, so a cached read can serve the pre-append contents.
@@ -778,7 +785,7 @@ void decoding_layer::_replay_kv_cache(npu_sequence* seq){
             bd_1,
             it_channel_1,
             {0, 0, 0, (uint32_t)this->v_at(0) + head_off},
-            {(uint32_t)L_TOKENS, chunks,         (uint32_t)L_CHUNK, width},
+            {replays,            chunks,         (uint32_t)L_CHUNK, width},
             {0,                  v_chunk_stride, v_row_stride,      1},
             -1, 0, false, no_cache
         );

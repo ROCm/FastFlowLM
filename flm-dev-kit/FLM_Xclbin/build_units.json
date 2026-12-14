@@ -261,6 +261,24 @@
         "xclbins-Gemma4_lm_head_npu_bin_GEMMA4_E4B"
       ]
     },
+    "Gemma4/mtp_assistant": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_mtp_assistant"
+      ]
+    },
+    "Gemma4/mtp_assistant_attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_mtp_assistant_attention"
+      ]
+    },
+    "Gemma4/mtp_assistant_ops": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_mtp_assistant_ops"
+      ]
+    },
     "Gemma4/verify_decoding": {
       "model_types": [
         "GEMMA4_E4B"
@@ -437,12 +455,52 @@
         "xclbins-LiquidAI_conv1d"
       ]
     },
+    "LiquidAI/d1_set_attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_d1_set_attention"
+      ]
+    },
+    "LiquidAI/d1_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_d1_switches"
+      ]
+    },
+    "LiquidAI/d1o_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_d1o_switches"
+      ]
+    },
+    "LiquidAI/d1q_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_d1q_switches"
+      ]
+    },
+    "LiquidAI/lfm3_lm_head_8": {
+      "model_types": [
+        "LFM3_1_7B"
+      ],
+      "artifacts": [
+        "xclbins-LiquidAI_lfm3_lm_head_8_LFM3_1_7B"
+      ]
+    },
     "LiquidAI/lfm3_npu_bin": {
       "model_types": [
         "LFM3_1_7B"
       ],
       "artifacts": [
         "xclbins-LiquidAI_lfm3_npu_bin_LFM3_1_7B"
+      ]
+    },
+    "LiquidAI/lfm3_verify_decoding": {
+      "model_types": [
+        "LFM3_1_7B"
+      ],
+      "artifacts": [
+        "xclbins-LiquidAI_lfm3_verify_decoding_LFM3_1_7B"
       ]
     },
     "LiquidAI/lfm_attn_npu_bin": {
@@ -505,6 +563,24 @@
         "xclbins-MM_host7_mt_variant_bias_QWEN3_5-OMNI-VISION-MM-HIGH"
       ]
     },
+    "MiniCPM5/lm_head_npu_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_lm_head_npu_bin"
+      ]
+    },
+    "MiniCPM5/moe_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_moe_decoding"
+      ]
+    },
+    "MiniCPM5/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM5_prefill_overlay"
+      ]
+    },
     "MiniCPM_V/decoding": {
       "model_types": [
         "QWEN3_5_08B_SL"
@@ -529,6 +605,124 @@
       "model_types": [],
       "artifacts": [
         "xclbins-MiniCPM_V_vision_mm_p"
+      ]
+    },
+    "MiniCPM_V_BF16/bfp16_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_bfp16_mm"
+      ]
+    },
+    "MiniCPM_V_BF16/decoding": {
+      "model_types": [
+        "QWEN3_5_08B_BF16_SL"
+      ],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_decoding_QWEN3_5_08B_BF16_SL"
+      ]
+    },
+    "MiniCPM_V_BF16/gated_attention_prefill_chunked": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_gated_attention_prefill_chunked"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_attn": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_attn"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_attn_kv": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_attn_kv"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_mm"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_mm_c": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_mm_c"
+      ]
+    },
+    "MiniCPM_V_BF16/vision_mm_p": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_BF16_vision_mm_p"
+      ]
+    },
+    "MiniCPM_V_Q80/bfp16_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_bfp16_mm"
+      ]
+    },
+    "MiniCPM_V_Q80/decoding": {
+      "model_types": [
+        "QWEN3_5_08B_Q80_SL"
+      ],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_decoding_QWEN3_5_08B_Q80_SL"
+      ]
+    },
+    "MiniCPM_V_Q80/decoding_batch": {
+      "model_types": [
+        "QWEN3_5_08B_Q80_SL",
+        "QWEN3_5_08B_Q80_SL_B5",
+        "QWEN3_5_08B_Q80_SL_B8"
+      ],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL",
+        "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B5",
+        "xclbins-MiniCPM_V_Q80_decoding_batch_QWEN3_5_08B_Q80_SL_B8"
+      ]
+    },
+    "MiniCPM_V_Q80/gated_attention_prefill_chunked": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_gated_attention_prefill_chunked"
+      ]
+    },
+    "MiniCPM_V_Q80/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_prefill_overlay"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_attn_kv": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_attn_kv"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_mm_p": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_mm_p"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_mm_p2": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_mm_p2"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_overlay"
+      ]
+    },
+    "MiniCPM_V_Q80/vision_overlay2": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-MiniCPM_V_Q80_vision_overlay2"
       ]
     },
     "Nanbeige/prefill_attention": {
@@ -577,6 +771,12 @@
         "xclbins-Qwen3_5_conv1d_prefill"
       ]
     },
+    "Qwen3_5/dflash2_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_dflash2_layer"
+      ]
+    },
     "Qwen3_5/gate_delta_net_prefill/hostDeltaNetPrefill": {
       "model_types": [],
       "artifacts": [
@@ -593,6 +793,12 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen3_5_gated_attention_prefill_chunked"
+      ]
+    },
+    "Qwen3_5/lm_head8": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_lm_head8"
       ]
     },
     "Qwen3_5/lm_head_npu_bin": {
@@ -623,6 +829,12 @@
         "xclbins-Qwen3_5_decode_switches"
       ]
     },
+    "Qwen3_5/verify_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_verify_switches"
+      ]
+    },
     "Qwen3_5/vision_switches": {
       "model_types": [],
       "artifacts": [
@@ -633,6 +845,12 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen3_5_prefill_switches_acc16"
+      ]
+    },
+    "Qwen3_5/prefill_switches_acc16s": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen3_5_prefill_switches_acc16s"
       ]
     },
     "Qwen3_5/vision_switches_acc16": {
@@ -763,6 +981,24 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen3_8_vision_mm"
+      ]
+    },
+    "Qwen4/decode_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_decode_layer"
+      ]
+    },
+    "Qwen4/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_prefill_overlay"
+      ]
+    },
+    "Qwen4/verify_layer": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_verify_layer"
       ]
     },
     "SMOLVLA/expert": {
@@ -929,10 +1165,70 @@
         "xclbins-Whisper_whisper_lm_head_npu_bin"
       ]
     },
+    "Whisper/whisper_medium_lm_head_npu_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Whisper_whisper_medium_lm_head_npu_bin"
+      ]
+    },
     "bfp16_gemm": {
       "model_types": [],
       "artifacts": [
         "xclbins-bfp16_gemm"
+      ]
+    },
+    "cohere_asr/align": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_align"
+      ]
+    },
+    "cohere_asr/attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_attention"
+      ]
+    },
+    "cohere_asr/bnorm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_bnorm"
+      ]
+    },
+    "cohere_asr/dec_rows": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_dec_rows"
+      ]
+    },
+    "cohere_asr/encoder_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_encoder_switches"
+      ]
+    },
+    "cohere_asr/gemm_bf16": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_gemm_bf16"
+      ]
+    },
+    "cohere_asr/melfe": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_melfe"
+      ]
+    },
+    "cohere_asr/rowops": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_rowops"
+      ]
+    },
+    "cohere_asr/subsample": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-cohere_asr_subsample"
       ]
     },
     "conv1d": {
@@ -981,11 +1277,15 @@
     },
     "dequant_mm_bfp16_acc16_512x1024": {
       "model_types": [
+        "SHARE",
         "TEXT",
+        "TEXT_W16",
         "VISION"
       ],
       "artifacts": [
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"
       ]
     },

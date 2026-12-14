@@ -111,7 +111,7 @@ flm run qwen3:8b
 - **Backend:** `core` — one engine for all four sizes. The GGUF's own metadata selects the size and is cross-checked against it.
 - **Source format:** GGUF, read directly by corelib. With a Hugging Face token that can read AMD's private repositories (`HF_TOKEN`, or `hf auth login`), `flm pull` fetches AMD's 4-bit file, which packs exactly as it is; without one, a tag below on an AMD file cannot be pulled, as corelib's own runner has no public fallback either. Only Qwen3-0.6B and Llama, which AMD ships no 4-bit file of, pull a public `Q8_0`, requantized to 4-bit groups on every load, which is lossy; corelib refuses `Q8_0` for Qwen3.5, Qwen3.6, Gemma 4 and Phi-4-mini.
 - **Context:** each tag's limit is the most corelib runs that model at; the default is lower where corelib or our own runs found answers going wrong past it. Over-capacity requests are rejected with HTTP 400 before any work reaches the device.
-- **Availability:** developer build against corelib 0.134.0 — see [Phi-4 on the core backend](phi.md).
+- **Availability:** developer build against corelib 0.237.0 — see [Phi-4 on the core backend](phi.md).
 
 The same corelib path runs every `-core` tag:
 
@@ -122,6 +122,7 @@ The same corelib path runs every `-core` tag:
 | `qwen3.5-core:4b` / `9b` | AMD `Q4_G128` | 262144 | 32768 |
 | `qwen3.6-moe-core:35b-a3b` | AMD `Q4_G32` | 262144 | 262144 |
 | `qwen3.8-core:27b` | AMD `Q4_G128`, on the NPU | 262144 | 32768 |
+| `qwen4-core:35b-a3b` | AMD `Q4_0` GGUF (from its ONNX export; FP8 n-gram table), text only | 262144 | 32768 |
 | `gemma4-it-core:e2b` / `e4b` | AMD `Q4_G32` | 131072 | 65536 |
 | `phi4-mini-it-core:4b` | AMD `Q4_G128` | 131072 | 131072 |
 | `llama3.2-core:1b` / `3b`, `llama3.1-core:8b` | `Q8_0`, refit to group 64 | 131072 | 131072 |
@@ -129,7 +130,7 @@ The same corelib path runs every `-core` tag:
 
 Every model's attention is paged: corelib keeps the KV cache in 4096-token pages and grows it a page at a time, so a large context costs memory only as a conversation fills it. Raise the context with `--ctx-len` (`-c`), up to the limit.
 
-FastFlowLM sends a long prompt in chunks of `max_prefill_len` (4096) tokens that end on multiples of 4096 counted from the start of the conversation, not from the start of the turn, so every chunk after a turn's first starts on a page boundary, where corelib runs a whole page as one pass. Llama, Qwen3, Phi-4-mini and Gemma 4 run a later turn together with the earlier tokens of the page it starts in. Qwen3.5, Qwen3.6, Qwen3.8 and LFM2.5 carry recurrent state and continue from where they are; going back to the last checkpoint restores a snapshot, which copies the filled KV pages into host memory, and going back anywhere else replays the conversation.
+FastFlowLM sends a long prompt in chunks of `max_prefill_len` (4096) tokens that end on multiples of 4096 counted from the start of the conversation, not from the start of the turn, so every chunk after a turn's first starts on a page boundary, where corelib runs a whole page as one pass. Llama, Qwen3, Phi-4-mini and Gemma 4 run a later turn together with the earlier tokens of the page it starts in. Qwen3.5, Qwen3.6, Qwen3.8, Qwen4 and LFM2.5 carry recurrent state and continue from where they are; going back to the last checkpoint restores a snapshot, which copies the filled KV pages into host memory, and going back anywhere else replays the conversation.
 
 Known limits, each corelib's (its `docs/known-problems.md` names them):
 
@@ -496,6 +497,53 @@ The `-r` option determines the image's height:
 
 ---
 
+## 🧩 Model Card: [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) with the [DFlash 2 draft](https://huggingface.co/vllm/Qwen3.5-4B-DFlash2)
+
+- **Type:** Image-Text-to-Text, with speculative decoding
+- **What it is:** the same model as [`qwen3.5:4b`](#-model-card-qwen35-4b), decoded with the vLLM project's DFlash 2 draft. The draft reads features of five layers of the main model, writes a block of 7 tokens in one pass and picks one coherent path through its top candidates; the NPU checks all 7 (and the last token) in one 8-row pass
+- **Speed:** 1.37x the decode speed of `qwen3.5:4b` over 104 mixed prompts (27.6 against 20.1 tokens per second), from 2.5x on math to 1.0x on creative writing and CJK text (code and structured answers gain most; [benchmarks](https://fastflowlm.com/docs/benchmarks/qwen3.5_results/))
+- **Think / Tool Calling / Vision / Prefix cache:** as `qwen3.5:4b`
+- **Packages:** two downloads. The main weights are the `qwen3.5:4b` package (`Qwen3.5-4B-NPU2`); the draft is [`Qwen3.5-4B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Qwen3.5-4B-DFlash2-NPU2) (561 MiB). `flm pull qwen3.5-dflash2:4b` downloads whichever is missing
+- **Draft:** 5 layers, Q4_K, a 64k-token output vocabulary (the main model still checks every token over the full vocabulary)
+- **Default Context Length:** 32k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
+- **License:** the draft is [Apache-2.0](https://huggingface.co/vllm/Qwen3.5-4B-DFlash2); the main model's license applies to the main weights
+- **FastFlowLM:** 1.0.15 or later
+
+▶️ Run with FastFlowLM in PowerShell:
+
+```powershell
+flm run qwen3.5-dflash2:4b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:
+
+```powershell
+flm serve qwen3.5-dflash2:4b
+```
+
+🧪 **Smoke test** (a predictable answer, long enough for many speculative steps):
+
+```shell
+flm run qwen3.5-dflash2:4b
+>>> Write a Python function that checks whether a number is prime.
+```
+
+Expected: a correct function with a docstring, decoding about 1.6x faster than with `qwen3.5:4b` (most of the draft is accepted on code).
+
+📝 **Note:**
+
+- Every step drafts 7 tokens and checks them together; the model keeps the longest prefix it agrees with plus one token of its own (1 to 8 tokens per step). Every checked position is chosen with the request's sampling parameters, penalties and `tool_choice` / `response_format` grammar exactly as in plain decoding, and a draft is kept only when that choice equals it, so the reply follows the request as without speculation. A greedy request without penalties and without a grammar compares the drafts with the model's top token instead (this model's default `presence_penalty` is 1.5, so most requests take the first path; send `presence_penalty: 0` for that one).
+- Greedy output can differ from `qwen3.5:4b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time. Over 104 prompts the mean top-100 KL divergence of the checked rows is 0.0016. The reply's first token is computed differently too: the last 4 tokens of the generation prompt are prefilled together (so the draft sees them) instead of decoded one at a time. Over 30 short prompts its mean top-20 KL divergence against `qwen3.5:4b` is 0.013, while both are about 0.065 from the BF16 model, so this changes which of two close tokens wins, not the quality.
+- Speculation is only worth it when the draft is right often enough. After 8 steps of a reply with fewer than 2 tokens per step, the engine decodes the rest of that reply one token at a time; creative writing and CJK text end up at about 0.97x to 0.98x of `qwen3.5:4b`.
+- Long context gains less. A step checks its 8 positions against the whole context, which costs more per token of context than decoding one token (about 0.16 s per step at 8k tokens of context, against 0.06 s per token), so the bar rises with the context: about 2.1 tokens per step at 2k, 2.7 at 8k and 3.2 at 16k. Between 8k and 16k tokens of context, expect about 0.93x to 1.2x of `qwen3.5:4b`, depending on how predictable the reply is. Past about 16k tokens of context the tag decodes one token at a time, at the speed of `qwen3.5:4b`.
+- The draft sees the last 2048 tokens of the conversation. After a saved prompt is reused (server mode prefix cache) it starts without the reused part and fills up again from the tokens that follow, so the first steps accept less.
+- `FLM_DISABLE_SPECULATION=1` in the environment loads the draft but decodes one token at a time: the tag then answers exactly like `qwen3.5:4b`.
+- Part of each step (the delta-net state update of the accepted tokens, the draft's small element-wise parts) runs on the CPU, so heavy foreign CPU load slows decoding. Speculative decoding needs the XRT runtime; under HRX the tag decodes one token at a time.
+- Image input and the image-resize options work as on `qwen3.5:4b` (`-r`).
+- `flm remove qwen3.5-dflash2:4b` removes only the draft package; `qwen3.5:4b` stays installed.
+
+---
+
 ## 🧩 Model Card: [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B)
 
 - **Type:** Image-Text-to-Text
@@ -605,7 +653,7 @@ The `-r` option determines the image's height:
 - **Type:** Image-Text-to-Text
 - **Think:** Yes
 - **Tool Calling Support:** Yes  
-- **Prefix cache (server mode):** Partly: the shared system prompt of text conversations is saved; a conversation that keeps going uses the older single-checkpoint reuse (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
+- **Prefix cache (server mode):** Partly: the shared start of text conversations (the system prompt, and the history before the last user turn) is saved; a conversation that keeps going uses the older single-checkpoint reuse (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
 - **Speculative Decoding:** Yes — built-in MTP draft head (see note below)
 - **Base Model:** [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)
 - **Quantization:** Q4_K
@@ -717,3 +765,172 @@ Expected: a correct function with a docstring, decoding noticeably faster than w
 - `FLM_DFLASH=0` in the environment loads the MTP head instead: the tag then behaves like `qwen3.8-mtp:27b`.
 - Image input, the 16k context and the image-resize options work as on `qwen3.8-mtp:27b` (`-r`).
 - `flm remove qwen3.8-dflash2:27b` removes only the draft package; `qwen3.8-mtp:27b` stays installed.
+
+---
+
+## 🧩 Model Card: [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+
+- **Type:** Image-Text-to-Text
+- **Think:** Reasoning effort `off` / `low` / `high` (default) / `xhigh`
+- **Tool Calling Support:** Yes  
+- **Prefix cache (server mode):** Yes, saved prompts are reused, images included (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
+- **Base Model:** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- **Quantization:** Q4_K routed experts, Q8_0 for every other matrix (attention, Gated DeltaNet, hyper-connections, shared expert, lm_head)
+- **Max Context Length:** 128k tokens  
+- **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))  
+- **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
+- **Package:** [`Qwen4-35B-A3B-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-NPU2), 45 GB on disk, of which 22.2 GB is loaded; the 21.8 GB n-gram embedding table is read from disk, a few rows per token
+- **FastFlowLM:** 1.0.15 or later
+
+▶️ Run with FastFlowLM in PowerShell:  
+
+```powershell
+flm run qwen4:35b-a3b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:  
+
+```powershell
+flm serve qwen4:35b-a3b
+```
+
+▶️ Reasoning effort
+
+The model thinks at effort `high` unless told otherwise. In the CLI:
+
+```shell
+flm run qwen4:35b-a3b
+/set r-eff low
+```
+
+`/set r-eff` takes `none` (no thinking), `low`, `medium` (= `high`), `high` and `xhigh`; `/think` switches thinking off and back on. In server mode, send `"reasoning_effort"` (`none`, `low`, `medium`, `high` or `xhigh`) or the template's own `"chat_template_kwargs": {"reasoning_effort": "off"}` (`off`, `low`, `high`, `xhigh`) with the request.
+
+▶️ Image Resize Options
+
+You can control image resizing when running or serving the model using the `--img-pre-resize` flag or simply `-r`:
+
+```shell
+flm run qwen4:35b-a3b -r 1
+```
+
+```shell
+flm serve qwen4:35b-a3b -r 1
+```
+
+The `-r` option determines the image's height:
+
+- 0: original size 
+- 1: height = 480 px 
+- 2: height = 720 px (default)
+- 3: height = 1080 px 
+- 4: height = 1440 px 
+- 5: height = 2160 px 
+- 6: height = 2880 px 
+- 7: height = 3240 px 
+- 8: height = 4320 px 
+                 
+> Don't worry—if your image is already smaller than the setup, it keeps its original resolution! ✨
+
+📝 **Note**
+
+- The sampling defaults follow the [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)'s thinking-mode setting: `temperature` 1.0, `top_p` 0.95, `top_k` 20. A request's own values replace them.
+- Prefill and the whole decode step's matrix work (experts, dense projections and lm_head) run on the NPU. The model needs about 25 GB of memory; a 64 GB or larger system is recommended.
+- The multi-token prediction head of the base model is not part of the package.
+- Image understanding adapts to image size. Use lower-resolution images (720p or below) unless high resolution is required (e.g. OCR on small text).
+- Video understanding is not supported yet.
+
+---
+
+## 🧩 Model Card: [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) with a DFlash 2 draft
+
+- **Type:** Image-Text-to-Text, with speculative decoding
+- **What it is:** the same model as [`qwen4:35b-a3b`](#-model-card-qwen4-35b-a3b), decoded with a DFlash 2 draft. The draft reads features of the main model's layers, writes a block of 7 tokens in one pass and picks one coherent path through its top candidates; the NPU checks all 7 (and the last token) in one 8-row pass
+- **Speed:** 2.7x the decode speed of `qwen4:35b-a3b` on average over five thinking-mode prompts (40.0 against 14.8 tokens per second), from 1.6x to 3.7x per prompt (math and step-by-step answers gain most, open chat least; [benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/))
+- **Think / Tool Calling / Vision / Prefix cache:** as `qwen4:35b-a3b`
+- **Packages:** two downloads. The main weights are the `qwen4:35b-a3b` package (`Qwen4-35B-A3B-NPU2`); the draft is [`Qwen4-35B-A3B-DFlash2-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-DFlash2-NPU2) (405 MiB). `flm pull qwen4-dflash2:35b-a3b` downloads whichever is missing
+- **Draft:** about 0.5B parameters, Q4_K, run on the CPU; it adds about 0.5 GB of memory
+- **Max Context Length:** 128k tokens, as `qwen4:35b-a3b`
+- **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
+- **FastFlowLM:** 1.0.16 or later
+
+▶️ Run with FastFlowLM in PowerShell:
+
+```powershell
+flm run qwen4-dflash2:35b-a3b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:
+
+```powershell
+flm serve qwen4-dflash2:35b-a3b
+```
+
+🧪 **Smoke test** (a predictable answer, long enough for many speculative steps):
+
+```shell
+flm run qwen4-dflash2:35b-a3b
+>>> Write a Python function that checks whether a number is prime.
+```
+
+Expected: a correct function, decoding about twice as fast as with `qwen4:35b-a3b`.
+
+📝 **Note:**
+
+- Every step drafts 7 tokens and checks them together; the model keeps the longest prefix it agrees with plus one token of its own. Drafted tokens are compared with the token the model samples at that position, so the reply follows the request's sampling parameters; a greedy request compares them with the model's top token.
+- Greedy output can differ from `qwen4:35b-a3b` at near-ties: the NPU checks 8 positions in one pass, which rounds differently from decoding one token at a time.
+- An adaptive guard keeps unpredictable answers (open prose, image descriptions) at about the speed of `qwen4:35b-a3b`: when the draft is accepted too rarely to pay for a step, the model decodes one token at a time and probes the draft again now and then. `FLM_DFLASH_GUARD=0` in the environment switches the guard off.
+- The draft sees the last 2048 tokens of the conversation. The server mode prefix cache saves and restores the draft's state with the prompt.
+- `FLM_DISABLE_SPECULATION=1` in the environment decodes without the draft: the tag then behaves like `qwen4:35b-a3b`.
+- Image input, the context length and the image-resize options work as on `qwen4:35b-a3b` (`-r`).
+- `flm remove qwen4-dflash2:35b-a3b` removes only the draft package; `qwen4:35b-a3b` stays installed.
+
+---
+
+## 🧩 Model Card: [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), low-memory package
+
+- **Type:** Image-Text-to-Text
+- **Think:** Reasoning effort `off` / `low` / `high` (default) / `xhigh`
+- **Tool Calling Support:** Yes  
+- **Prefix cache (server mode):** Yes, saved prompts are reused, images included (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
+- **Base Model:** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- **Quantization:** routed experts taken unchanged from the GSQ-RCO IQ3_XXS GGUF of [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (a per-tensor mix of IQ1_M to IQ3_S, 3.25 bits per weight on average), run on the CPU; every other tensor as in `qwen4:35b-a3b`
+- **Max Context Length:** 128k tokens  
+- **Default Context Length:** 128k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))  
+- **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
+- **Package:** [`Qwen4-35B-A3B-lowmem-NPU2`](https://huggingface.co/FastFlowLM/Qwen4-35B-A3B-lowmem-NPU2), 38.4 GB on disk, of which 4.0 GB is pinned for the NPU; the 15.7 GB of experts and the 21.8 GB n-gram embedding table are read from disk through the file cache
+- **FastFlowLM:** 1.0.16 or later
+- **CPU:** AVX-512 VNNI (every Ryzen AI 300 series and Ryzen AI MAX processor)
+
+▶️ Run with FastFlowLM in PowerShell:  
+
+```powershell
+flm run qwen4-lowmem:35b-a3b
+```
+
+▶️ Serve with FastFlowLM in PowerShell:  
+
+```powershell
+flm serve qwen4-lowmem:35b-a3b
+```
+
+Reasoning effort and the image-resize options (`-r`) work as on `qwen4:35b-a3b`.
+
+▶️ Which one to pick
+
+| | `qwen4:35b-a3b` | `qwen4-lowmem:35b-a3b` |
+| :--- | ---: | ---: |
+| Memory the NPU pins | 22.2 GB | 4.0 GB |
+| Routed experts | Q4_K on the NPU | 2–3-bit (IQ) on the CPU, paged from disk |
+| Download | 45.0 GB | 38.4 GB |
+| Prefill, 2K prompt (tokens/s) | 735 | 353 |
+| Decode (tokens/s) | 15.0 | 14.6 |
+
+Ryzen AI MAX+ PRO 395, Linux, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it is faster on long prompts and closer to the BF16 model. Pick the low-memory package when the 22 GB that the full package pins is more than your machine can spare.
+
+📝 **Note**
+
+- The routed experts run on the CPU (all cores) from memory-mapped files; everything else runs on the NPU. Heavy work in other programs slows decoding down.
+- After a 2K-token prompt the process holds about 8.3 GB that the OS cannot drop, plus the experts it has touched as file cache. It keeps its speed with 16 GB available to it and still runs, more slowly, with 10–12 GB (the OS re-reads expert pages from disk).
+- The first answer after a cold start decodes more slowly (about 11 tokens/s) while the experts are read from disk.
+- On a 24 GB RAM laptop (Ryzen AI 7 350, Krackan Point, Linux), launch with `-c 8192`: the process pins 3.8 GiB for the NPU plus ~1.1 GiB of host memory and peaks at ~16.8 GiB RSS during 8k prefill (mostly reclaimable file cache, leaving >13 GiB available). Decode reaches 13.5–14.2 tokens/s at 1k–8k (~8% below Strix Halo on v1.0.16), but prefill is ~2.4x slower (~148–160 vs ~352–373 tokens/s; an 8k prompt takes ~53 s) because the CPU experts saturate dual-channel memory bandwidth. Competing load on all 8 CPU cores cuts decode to ~6–8 tokens/s. See [Qwen4 benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/).
+- Sampling defaults, image input and the multi-token prediction head (not included) are as on `qwen4:35b-a3b`.

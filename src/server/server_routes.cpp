@@ -10,6 +10,32 @@
 #include "device_load.hpp"
 #include "rest_handler.hpp"
 
+#include <cstdlib>
+#include <string_view>
+#include <utility>
+
+namespace {
+/// \brief serving a minicpm-v-4.7-q80 family model (under any tag): parallel shots (8 slots) and vision groups
+///        of 8 are on unless the caller set FLM_MINICPM_V_BATCH / FLM_MINICPM_V_VISION_AHEAD; any other model
+///        keeps today's defaults (all off)
+void minicpm_v_q80_serve_defaults(const model_list& models, const std::string& model_tag) {
+    if (model_tag == "model-faker") return;
+    const nlohmann::json info = models.get_model_info(model_tag).second;
+    const std::string family = info.value("details", nlohmann::json::object()).value("family", std::string());
+    if (family != "minicpm-v-4.7-q80") return;
+    const std::pair<const char*, const char*> defaults[] = {{"FLM_MINICPM_V_BATCH", "8"},
+                                                              {"FLM_MINICPM_V_VISION_AHEAD", "8"}};
+    for (const auto& [name, value] : defaults) {
+        if (std::getenv(name) != nullptr) continue;
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 0);
+#endif
+    }
+}
+}  // namespace
+
 ///@brief create lm server
 ///@param models the model list
 ///@param downloader the downloader
@@ -18,13 +44,45 @@
 ///@return the server
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
                                             flm_rt::device* npu_device) {
+    minicpm_v_q80_serve_defaults(models, args.model_tag);
+    if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2 && !args.socket_given) {
+        // one connection for every request the server may hold: the batch's shared leases plus the waiting queue
+        const size_t wanted = static_cast<size_t>(2 * slots + 2) + args.max_npu_queue;
+        if (args.max_socket_connections < wanted) {
+            args.max_socket_connections = wanted;
+            header_print("FLM", "FLM_MINICPM_V_BATCH: up to " << wanted << " socket connections (--socket to change)");
+        }
+    }
     auto server = std::make_unique<WebServer>(args.host, args.port, args.cors);
+    server->set_allow_request_half_close(args.allow_request_half_close);
     server->set_idle_timeout(std::chrono::seconds(args.idle_timeout));
     server->set_read_timeout(std::chrono::seconds(args.read_timeout));
     server->set_write_timeout(std::chrono::seconds(args.write_timeout));
     server->set_max_requests_per_connection(static_cast<unsigned>(args.max_requests_per_connection));
     server->set_cors_origins(args.cors_origins);
     auto rest_handler = std::make_shared<RestHandler>(models, downloader, args, npu_device);
+    WebServer* host_ptr = server.get();
+    rest_handler->set_route_hooks({
+        [host_ptr] { return host_ptr->accelerator_busy_state(); },
+        [host_ptr] { return host_ptr->try_acquire_decision_turn(); },
+        [host_ptr] { host_ptr->release_decision_turn(); },
+        [host_ptr](std::function<void()> task) { return host_ptr->post_turn_work(std::move(task)); },
+    });
+    server->set_chat_classifier([rest_handler](const json& body) { return rest_handler->warm_chat_target(body); });
+    if (const int slots = RestHandler::minicpm_v_batch_slots(); slots >= 2) {
+        // a waiting request preps its prompt while the slots decode: room for two of them per slot, and two more
+        server->set_chat_batch([rest_handler](const json& body) { return rest_handler->batch_lease_target(body); },
+                               static_cast<unsigned>(2 * slots + 2));
+    }
+    if (args.auto_model) {
+        server->set_chat_prepare([rest_handler](WebServer::ChatRequestState& chat,
+                                                const std::shared_ptr<CancellationToken>& token,
+                                                std::function<void(std::optional<json>, bool)> done) {
+            return rest_handler->prepare_auto_chat_route(
+                chat.body, chat.auto_routed, chat.preflighted,
+                chat.routed_rule, chat.effort_param, token, std::move(done));
+        });
+    }
 
     // Register Ollama-compatible routes
     server->register_handler("POST", "/api/show",
@@ -35,7 +93,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             std::shared_ptr<CancellationToken> cancellation_token) {
                 json request_json;
                 if (!req.body().empty()) {
-                    request_json = json::parse(req.body());
+                    request_json = take_request_body(req, session);
                 }
                 rest_handler->handle_show(request_json, send_response, send_streaming_response);
         });
@@ -48,7 +106,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                       std::shared_ptr<CancellationToken> cancellation_token) {
             json request_json;
             if (!req.body().empty()) {
-                request_json = json::parse(req.body());
+                request_json = take_request_body(req, session);
             }
             rest_handler->handle_generate(request_json, send_response, send_streaming_response, cancellation_token);
         });
@@ -61,7 +119,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                       std::shared_ptr<CancellationToken> cancellation_token) {
             json request_json;
             if (!req.body().empty()) {
-                request_json = json::parse(req.body());
+                request_json = take_request_body(req, session);
             }
             rest_handler->handle_chat(request_json, send_response, send_streaming_response, cancellation_token);
         });
@@ -84,7 +142,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                       std::shared_ptr<CancellationToken> cancellation_token) {
             json request_json;
             if (!req.body().empty()) {
-                request_json = json::parse(req.body());
+                request_json = take_request_body(req, session);
             }
             rest_handler->handle_embeddings(request_json, send_response, EmbeddingPolicy::Legacy,
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
@@ -112,15 +170,16 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
 
     // Add NPU status endpoint
     server->register_handler("GET", "/api/npu/status",
-        [](const http::request<http::string_body>& req,
+        [host = server.get()](const http::request<http::string_body>& req,
            std::function<void(const json&)> send_response,
            std::function<void(const json&, bool)> send_streaming_response,
            std::shared_ptr<HttpSession> session,
            std::shared_ptr<CancellationToken> cancellation_token) {
+            const auto status = host->accelerator_status();
             json response = {
-                {"npu_available", AcceleratorAccessManager::is_npu_available()},
-                {"active_requests", AcceleratorAccessManager::get_active_npu_requests()},
-                {"message", AcceleratorAccessManager::is_npu_available() ? "NPU is available" : "NPU is currently in use"}
+                {"npu_available", status.active == 0},
+                {"active_requests", status.active},
+                {"message", status.active == 0 ? "NPU is available" : "NPU is currently in use"}
             };
             send_response(response);
         });
@@ -134,7 +193,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                       std::shared_ptr<CancellationToken> cancellation_token) {
             json request_json;
             if (!req.body().empty()) {
-                request_json = json::parse(req.body());
+                request_json = take_request_body(req, session);
             }
             rest_handler->handle_pull(request_json, send_response, send_streaming_response);
         });
@@ -147,10 +206,10 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                         {"own_utilization_percent", d.usage.own}, {"memory_shared_bytes", d.shared},
                         {"memory_dedicated_bytes", d.dedicated}};
             };
-            const auto [busy, queued] = host->accelerator_status();
+            const auto [active, queued] = host->accelerator_status();
             send(json{{"devices", {row("npu", sample.npu), row("gpu", sample.gpu)}},
                       {"system_memory_available_bytes", sample.available}, {"sampled_at", sample.sampled_at},
-                      {"server", {{"accelerator_busy", busy}, {"queued_requests", queued}}}});
+                      {"server", {{"accelerator_busy", active != 0}, {"queued_requests", queued}}}});
         });
 
     // Add OpenAI endpoints
@@ -179,8 +238,8 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
 
     for (const char* path : {"/tokenize", "/detokenize", "/apply-template"}) {
         server->register_handler("POST", path,
-            [rest_handler, path](const auto& req, auto reply, auto, auto, auto) {
-                reply(rest_handler->prompt_diagnostic(path, json::parse(req.body())));
+            [rest_handler, path](const auto& req, auto reply, auto, auto session, auto) {
+                reply(rest_handler->prompt_diagnostic(path, take_request_body(req, session)));
             });
     }
 
@@ -192,7 +251,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             std::shared_ptr<CancellationToken> cancellation_token) {
                 json request_json;
                 if (!req.body().empty()) {
-                    request_json = json::parse(req.body());
+                    request_json = take_request_body(req, session);
                 }
                 rest_handler->handle_embeddings(request_json, send_response, EmbeddingPolicy::OpenAI,
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
@@ -220,30 +279,49 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                 rest_handler->handle_systemone_models(send_response);
         });
 
+    if (args.auto_model) {
+        server->register_handler("POST", "/v1/route",
+            [rest_handler](const http::request<http::string_body>& req,
+                          std::function<void(const json&)> send_response,
+                          std::function<void(const json&, bool)> send_streaming_response,
+                          std::shared_ptr<HttpSession> session,
+                          std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+                if (!req.body().empty()) {
+                    request_json = take_request_body(req, session);
+                }
+                rest_handler->handle_openai_route(request_json, send_response, cancellation_token);
+            });
+    }
+
     server->register_handler("POST", "/v1/chat/completions",
         [rest_handler](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
                       std::function<void(const json&, bool)> send_streaming_response,
                       std::shared_ptr<HttpSession> session,
                       std::shared_ptr<CancellationToken> cancellation_token) {
-            json request_json;
-            if (!req.body().empty()) {
-                request_json = json::parse(req.body());
+            auto& chat = session->chat_request;
+            std::function<void(const std::string&)> set_route_header;
+            if (chat.auto_routed && session) {
+                set_route_header = [session](const std::string& rule) { session->set_route_header(rule); };
             }
-            rest_handler->handle_openai_chat_completion(std::move(request_json), send_response, send_streaming_response, cancellation_token);
+            rest_handler->handle_openai_chat_completion(take_request_body(req, session), send_response, send_streaming_response,
+                                                       cancellation_token, chat.target, chat.auto_routed,
+                                                       chat.preflighted, chat.effort_param, chat.routed_rule,
+                                                       std::move(set_route_header), chat.batched);
         });
 
     server->register_handler("POST", "/v1/messages",
         [rest_handler](const http::request<http::string_body>& req, auto send, auto stream,
-                       std::shared_ptr<HttpSession>, auto cancel) {
-            rest_handler->handle_anthropic_messages(json::parse(req.body()), std::move(send),
+                       std::shared_ptr<HttpSession> session, auto cancel) {
+            rest_handler->handle_anthropic_messages(take_request_body(req, session), std::move(send),
                                                     std::move(stream), std::move(cancel));
         });
 
     server->register_handler("POST", "/v1/responses",
         [rest_handler](const http::request<http::string_body>& req, auto send_response,
-                       auto send_streaming_response, std::shared_ptr<HttpSession>, auto cancellation_token) {
-            rest_handler->handle_openai_responses(json::parse(req.body()), std::move(send_response),
+                       auto send_streaming_response, std::shared_ptr<HttpSession> session, auto cancellation_token) {
+            rest_handler->handle_openai_responses(take_request_body(req, session), std::move(send_response),
                                                  std::move(send_streaming_response), std::move(cancellation_token));
         });
 
@@ -253,6 +331,8 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             std::function<void(const json&, bool)> send_streaming_response,
             std::shared_ptr<HttpSession> session,
             std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+#ifndef FLM_NO_AUDIO
                 std::map<std::string, MultipartPart> parts;
                 try {
                     parts = parse_multipart(req);
@@ -261,7 +341,6 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                         400, std::string("the request must be multipart/form-data with a \"file\" field: ") + e.what()));
                     return;
                 }
-                json request_json;
                 request_json["model"] = parts["model"].content;
                 request_json["file"] = parts["file"].content;
                 for (const char* field : {"language", "prompt", "response_format", "stream", "chunk_size_ms", "lookahead_ms", "unfixed_token_num"}) {
@@ -270,6 +349,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                         request_json[field] = it->second.content;
                     }
                 }
+#endif
                 rest_handler->handle_openai_audio_transcriptions(request_json, send_response, send_streaming_response, cancellation_token);
         });
 
@@ -281,7 +361,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             std::shared_ptr<CancellationToken> cancellation_token) {
                 json request_json;
                 if (!req.body().empty()) {
-                    request_json = json::parse(req.body());
+                    request_json = take_request_body(req, session);
                 }
                 rest_handler->handle_openai_completion(request_json, send_response, send_streaming_response, cancellation_token);
         });
@@ -297,7 +377,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                      std::shared_ptr<CancellationToken> cancellation_token) {
             json request_json;
             if (!req.body().empty()) {
-                request_json = json::parse(req.body());
+                request_json = take_request_body(req, session);
             }
 
             if (!request_json.contains("request_id")) {

@@ -22,6 +22,8 @@ struct HipEpRuntimeRelease {
     std::uint64_t archive_size = 0;
     std::uint64_t expanded_size = 0;
     std::string sha256;
+    /// \brief minimum hipgpu.dll version for packages selected by automatic discovery
+    std::optional<FileVersion> minimum_ep_version;
 };
 
 /// \brief test-only overrides for the private installer
@@ -39,11 +41,13 @@ struct HipEpInstallHooks {
 };
 
 /// \brief find a usable hip-ep package, or auto-install the fixed per-user runtime
-Package EnsureHipEpPackage(const PackageEnvironment& environment);
+Package EnsureHipEpPackage(const PackageEnvironment& environment,
+                           std::optional<FileVersion> model_minimum = {});
 
 /// \brief test hook for the private installer
 Package EnsureHipEpPackageForTest(const PackageEnvironment& environment,
-                                  const HipEpInstallHooks& hooks);
+                                  const HipEpInstallHooks& hooks,
+                                  std::optional<FileVersion> model_minimum = {});
 
 /// \brief remove what EnsureHipEpPackage installed: each %LOCALAPPDATA%\hip-ep\flm-<version>
 ///        its marker claims, and the installer's files

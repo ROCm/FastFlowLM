@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from .harness import FAIL, PASS, SKIP, WARN, Context, Result, configure_stdout
+from .harness import FAIL, PASS, SENSITIVITIES, SKIP, WARN, Context, Result, configure_stdout
 from .model_cache import ModelCache
 from .plan import GPU_BACKENDS, TIERS, Plan, load_catalog
 from .suites import SUITES, ORDER
@@ -57,6 +57,29 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "one of each that it tests only when touched.")
     parser.add_argument("--asr-full", action="store_true",
                         help="Run the whole ASR evaluation set even on the pr tier.")
+    parser.add_argument("--sensitive", type=sensitivities, default=(),
+                        help="Comma-separated sensitivities (os, runtime) whose cases the pr "
+                             "tier runs whatever their tier: os on the Windows XRT job, "
+                             "runtime on the Linux HRX job (harness.py).")
+    # Read from the environment so a hand run matches CI; the npu-test action
+    # passes it as an argument, which a clean environment does not drop.
+    parser.add_argument("--mq-live", choices=("true", "false"),
+                        default="true" if os.environ.get("CI_MQ_LIVE") == "true" else "false",
+                        help="Whether the merge queue is live (the repository variable "
+                             "CI_MQ_LIVE): until it is, the pr tier runs the variant cases on "
+                             "every job; after, only with --primary-variant (default: "
+                             "$CI_MQ_LIVE, else false).")
+    parser.add_argument("--primary-variant", action="store_true",
+                        help="This job is the primary variant (Linux XRT), which runs the "
+                             "variant cases on the pr tier once the merge queue is live.")
+    # The rollback switch of the case tiers (registered switch FLM_CASE_TIERS:
+    # values off|on, default on, legacy off; observed for two weeks from the
+    # day it is merged, deleted with the off path two weeks after that).
+    parser.add_argument("--case-tiers", choices=("on", "off"),
+                        default="off" if os.environ.get("FLM_CASE_TIERS") == "off" else "on",
+                        help="off runs every case on the pr tier too, as before the case "
+                             "tiers: the rollback switch, the repository variable "
+                             "FLM_CASE_TIERS (default: $FLM_CASE_TIERS, else on).")
     parser.add_argument("--required-models", default="",
                         help="Comma-separated model ids the change adds (with --backend: "
                              "gives new weights). Every tier tests them, they are downloaded "
@@ -96,6 +119,15 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "for each server).")
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser.parse_args(argv)
+
+
+def sensitivities(value: str) -> tuple:
+    names = tuple(s.strip() for s in value.split(",") if s.strip())
+    unknown = [s for s in names if s not in SENSITIVITIES]
+    if unknown:
+        raise argparse.ArgumentTypeError(f"unknown sensitivity {', '.join(unknown)}; "
+                                         f"known: {', '.join(SENSITIVITIES)}")
+    return names
 
 
 def pull_budget(args: argparse.Namespace) -> float | None:
@@ -169,17 +201,26 @@ def main(argv=None) -> int:
     only = [m.strip() for m in args.models.split(",") if m.strip()] or None
     required = [m.strip() for m in args.required_models.split(",") if m.strip()]
     plan = Plan(catalog, args.tier, families, only_models=only, backend=args.backend,
-                required=required)
+                required=required, host_os="windows" if os.name == "nt" else "linux")
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,
-                  model_extensions=args.model_extension)
+                  model_extensions=args.model_extension, sensitive=args.sensitive,
+                  mq_live=args.mq_live == "true", primary=args.primary_variant,
+                  case_tiers=args.case_tiers == "on")
     ctx.asr_full = args.asr_full or args.tier == "full"
+    if args.asr_full:
+        # A change to speech recognition runs every asr case, the full tier's too.
+        ctx.full_suites.add("asr")
     ctx.asr_expected_key = args.asr_expected_key
 
     print(f"{args.label}: {args.tier} tier, {len(catalog)} catalog models, "
           f"suites: {', '.join(names)}" + (f", touched families: {', '.join(families)}"
                                            if families else "")
+          + (f", sensitive: {', '.join(args.sensitive)}" if args.sensitive else "")
+          + (", merge queue live" if args.mq_live == "true" else "")
+          + (", primary variant" if args.primary_variant else "")
+          + (", case tiers off" if args.case_tiers == "off" else "")
           + (f", backend: {args.backend}" if args.backend else "")
           + (f", new models: {', '.join(required)}" if required else ""))
     try:

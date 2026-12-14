@@ -185,7 +185,8 @@ public:
             throw std::runtime_error(name + " core: an 8-bit KV cache needs NPU direct, "
                                             "which this corelib runs without");
         auto engine =
-            std::make_unique<CorelibModel>(spec.model, gguf, runtime_, length, kv_cache_);
+            std::make_unique<CorelibModel>(spec.model, std::vector<std::filesystem::path>{gguf},
+                                           runtime_, length, kv_cache_);
         engine->clear_context();
         engine_ = std::move(engine);
     }

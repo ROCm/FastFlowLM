@@ -9,6 +9,21 @@ from enum import IntEnum, auto
 # languages move together.
 L_TOKENS = int(os.environ.get("L_TOKENS", "8"))
 
+# Query rows scored per streamed KV chunk (top-level Makefile, -DATTN_G for the
+# kernels and the host). 1 replays the context once per token.
+ATTN_G = int(os.environ.get("ATTN_G", "1"))
+assert ATTN_G in (1, 2, 4, 8) and L_TOKENS % ATTN_G == 0, f"ATTN_G = {ATTN_G}"
+
+# Tokens packed into the 8 rows of one score mmul (-DATTN_PACK). 1 is one token
+# per row group, its q heads padded to 8. 2 needs 4 real q heads per kv head
+# (Qwen3.5-4B): two tokens fill the 8 rows, so a kv core holds one fp32 y per
+# two tokens and ATTN_G doubles in the same memory.
+ATTN_PACK = int(os.environ.get("ATTN_PACK", "1"))
+assert ATTN_PACK in (1, 2) and ATTN_G % ATTN_PACK == 0, f"ATTN_PACK = {ATTN_PACK}"
+# y accumulators (and score rows of 192) per kv core
+ATTN_NY = ATTN_G // ATTN_PACK
+assert ATTN_NY <= 4, f"ATTN_G / ATTN_PACK = {ATTN_NY}"
+
 class proj_pkt_id(IntEnum):
   
     to_rms = 2    # o,      -> the residual's memtile
@@ -49,6 +64,7 @@ class aux_to_proj_x_in_pkt_id(IntEnum):
 
 class ModelArch(IntEnum):
     QWEN3_8_27B = auto()
+    QWEN3_5_4B = auto()
 
 class QuantType(IntEnum):
     Q4_1 = auto()
@@ -56,5 +72,6 @@ class QuantType(IntEnum):
     Q4_K = auto()
     
 ModelArchNames: dict[ModelArch, str] = {
-    ModelArch.QWEN3_8_27B: "QWEN3_8_27B"
+    ModelArch.QWEN3_8_27B: "QWEN3_8_27B",
+    ModelArch.QWEN3_5_4B: "QWEN3_5_4B"
 }

@@ -304,7 +304,7 @@ On `/v1/chat/completions`, `reasoning_effort` accepts the seven OpenAI levels (`
 
 | `reasoning_effort` | On/off thinking models (Qwen3, Qwen3.5, Gemma4, MiniCPM, LFM3, …) | `gpt-oss` | `hy-memory` | `inkling-2`, `inkling-2-dflash2` |
 |---|---|---|---|---|
-| `none` | thinking off | **HTTP 400** (cannot turn reasoning off) | `no_think` | `none` |
+| `none` | thinking off | `low` (it cannot turn reasoning off, so it reasons as little as it can) | `no_think` | `none` |
 | `minimal` | thinking on (`low`) | `low` | `low` | `minimal` |
 | `low` | thinking on (`low`) | `low` | `low` | `low` |
 | `medium` | thinking on (`medium`) | `medium` | `high` | `medium` |
@@ -314,7 +314,7 @@ On `/v1/chat/completions`, `reasoning_effort` accepts the seven OpenAI levels (`
 | `no_think` | **HTTP 400** | **HTTP 400** | `no_think` | **HTTP 400** |
 | anything else | **HTTP 400** | **HTTP 400** | **HTTP 400** | numeric string in `[0, 0.99]`, else **HTTP 400** |
 
-For the Qwen3.5 models, FLM also reads the switch from the shape Qwen's model card uses, so a client written for another Qwen server works unchanged:
+For the Qwen3 and Qwen3.5 models, FLM also reads the switch from the shape Qwen's model card uses, so a client written for another Qwen server works unchanged:
 
 ```python
 client.chat.completions.create(model="qwen3.5:9b", messages=msgs,

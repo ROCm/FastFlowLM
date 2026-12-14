@@ -116,7 +116,17 @@ void mvm(
             QUANT_BLOCK* w_using = is_w_ping ? w_ping : w_pong;
 
 
-            #if QUANT_TYPE == __Q4_K__
+            #if defined(Q4K_SKIP_MATH)
+                // timing experiment: the data movement without the block math
+            #elif QUANT_TYPE == __Q4_K__ && defined(Q4K_V3)
+                // the column-sum buffers are pass A scratch here; the group sums
+                // come from the mmul
+                static_assert(B_BLOCKS_LO * B_BLOCK_LIMBS * 2 >= 4608 &&
+                              (B_BLOCKS - B_BLOCKS_LO) * B_BLOCK_LIMBS * 2 >= 4608,
+                              "pass A scratch needs 4.5 KiB per column-sum buffer");
+                _Q4K_x_bf16_L_v3<L>(c_accum_s, c_accum_m, acc_s_group, x_using, w_using,
+                                    b_col_reduce_add_lo, b_col_reduce_add_hi, q_scratch, y_acc);
+            #elif QUANT_TYPE == __Q4_K__
                 // [column block][row][group], two bf16 limbs per group. The
                 // cache is cut in half on a column-block boundary; see above.
                 static_assert(B_BLOCK_LIMBS == L * 2 * groups_per_block,
@@ -125,6 +135,8 @@ void mvm(
                     ? b_col_reduce_add_lo + j * B_BLOCK_LIMBS
                     : b_col_reduce_add_hi + (j - B_BLOCKS_LO) * B_BLOCK_LIMBS;
                 // special logic for i == 0, avoid recompute if it is repeat.
+                // Q4K_V2 takes the group sums from the mmul and never reads it.
+                #if !defined(Q4K_V2)
                 if(i == 0){
                     // Fill the b_col_reduce_add.  aie::reduce_add over a bf16
                     // vector already sums in accfloat, but returns bf16 and
@@ -155,6 +167,7 @@ void mvm(
                         }
                     }
                 }
+                #endif
                 _Q4K_x_bf16_L<L>(c_accum_s, c_accum_m, acc_s_group,
                                  x_using, w_using, b_col_reduce_add_ptr, q_scratch);
             #elif QUANT_TYPE == __Q8_0__

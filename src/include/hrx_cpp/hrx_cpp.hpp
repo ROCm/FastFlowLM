@@ -32,6 +32,10 @@
 #include "hrx_coh_ranges.hpp"
 #include "hrx_runtime.h"
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
 // ---- ert_cmd_state: command states that FLM's npu_utils returns/maps.
 #ifndef FLM_ERT_CMD_STATE_DEFINED
 #define FLM_ERT_CMD_STATE_DEFINED
@@ -60,6 +64,30 @@ namespace hrx {
 inline bool& runtime_owns_shutdown() {
     static bool owns = false;
     return owns;
+}
+
+/// \brief What Runtime::shutdown() did.
+enum class shutdown_status {
+    released,     ///< stream released and hrx_gpu_shutdown() called: the device memory and the accel fd are back
+    not_open,     ///< nothing was open
+    not_owner,    ///< another module's hrx_gpu_initialize() opened the device, so only that module may close it
+    busy,         ///< executables in exe_cache() are still referenced. Only executables built through this header
+                  ///< count: engines build their own and are not visible here, so in flm this never fires.
+    unsupported,  ///< this Runtime is not the only one in the process (Windows, or a copy that is not GNU-unique)
+    failed,       ///< hrx_gpu_shutdown() reported an error; the stream is released and the Runtime reset anyway.
+                  ///< Ownership is given up too, so if HRX stayed open, later calls return not_owner until exit.
+};
+
+inline const char* shutdown_status_name(shutdown_status s) {
+    switch (s) {
+    case shutdown_status::released: return "released";
+    case shutdown_status::not_open: return "not_open";
+    case shutdown_status::not_owner: return "not_owner";
+    case shutdown_status::busy: return "busy";
+    case shutdown_status::unsupported: return "unsupported";
+    case shutdown_status::failed: return "failed";
+    }
+    return "unknown";
 }
 
 // ---------------------------------------------------------------------------
@@ -105,8 +133,24 @@ public:
     // then calls hrx_gpu_shutdown(), which destroys the device and its heap.
     ~Runtime();
 
+    /// \brief Give the NPU device memory and the /dev/accel fd back while the process keeps running (#792).
+    /// \note Call it only once every FLM model, engine, buffer and run has been destroyed, from one thread, with
+    ///       nothing loading. HRX cannot report live objects, and the engines' buffer registry has a different
+    ///       layout from this header's, so this cannot check for them; a model still alive would lose its device.
+    ///       The next rt() opens the device again, and must come from this module (flm: require_npu_device())
+    ///       before any engine runs: an engine's own ensure() re-opens it unowned, and later calls then return
+    ///       shutdown_status::not_owner. Linux only: on Windows every engine DLL holds its own Runtime
+    ///       and stream, which this module cannot release, so it returns shutdown_status::unsupported.
+    /// \return what was done; only shutdown_status::released means the fd is closed
+    shutdown_status shutdown();
+
 private:
     Runtime() = default;
+    /// \brief Release this stream and, as the owner, shut HRX down. Safe to call twice.
+    /// \return false if hrx_gpu_shutdown() reported an error
+    bool release();
+    /// \brief Whether this object is the process-wide Runtime the engines also use.
+    bool is_process_runtime() const;
 };
 
 inline Runtime& rt() {
@@ -465,15 +509,16 @@ inline std::unordered_map<hrx_buffer_t, BufCoh>& buf_coh() {
     return m;
 }
 
-inline Runtime::~Runtime() {
-    if (!stream && !runtime_owns_shutdown()) return;
+inline bool Runtime::release() {
+    if (!stream && !runtime_owns_shutdown()) return true;
+    bool failed = false;
     // hrx_stream_create() retains the device, and hrx_gpu_shutdown() does not
     // release streams, so drop this stream first.
     if (stream) hrx_stream_release(stream);
     stream = nullptr;
     if (runtime_owns_shutdown()) {
         // No hrx_device_release(): hrx_gpu_shutdown() already owns that reference.
-        hrx_report(hrx_gpu_shutdown(), "hrx_gpu_shutdown");
+        failed = hrx_report(hrx_gpu_shutdown(), "hrx_gpu_shutdown");
         runtime_owns_shutdown() = false;
     }
     dev = nullptr;
@@ -481,6 +526,51 @@ inline Runtime::~Runtime() {
     if (std::getenv("HRX_DEBUG"))
         std::fprintf(stderr, "[hrx] device+stream released (Runtime@%p)\n",
                      (void*)this);
+    return !failed;
+}
+
+inline Runtime::~Runtime() { release(); }
+
+inline bool Runtime::is_process_runtime() const {
+#ifdef _WIN32
+    return false;
+#else
+    // On Linux the app and every engine library define Runtime::get()'s static as STB_GNU_UNIQUE, so the
+    // dynamic linker binds them all to one object. Releasing anything else would leave the engines' stream
+    // holding the device. A copy that is not exported (static link, hidden visibility, -fno-gnu-unique) is
+    // not found here, and is refused.
+    return dlsym(RTLD_DEFAULT, "_ZZN3hrx7Runtime3getEvE1r") == static_cast<const void*>(this);
+#endif
+}
+
+inline shutdown_status Runtime::shutdown() {
+    if (!stream && !dev && !runtime_owns_shutdown()) return shutdown_status::not_open;
+    if (!is_process_runtime()) {
+        std::fprintf(stderr, "[hrx] shutdown refused: this Runtime is not the process-wide one\n");
+        return shutdown_status::unsupported;
+    }
+    // Only the module whose hrx_gpu_initialize() succeeded may call hrx_gpu_shutdown(). Releasing the stream
+    // alone would leave the device open, so a non-owner changes nothing.
+    if (!runtime_owns_shutdown()) return shutdown_status::not_owner;
+    // No check of buf_coh() here: the engines are built from the dev kit's copy of this header, whose BufCoh
+    // differs, and on Linux buf_coh()'s static is GNU-unique. Using it from this module would bind every
+    // engine to a map of this module's BufCoh. Only exe_cache() is checked, which no engine has.
+    // Nothing may be in flight once the executables go.
+    if (stream) hrx_report(hrx_stream_synchronize(stream), "Runtime::shutdown hrx_stream_synchronize");
+    std::vector<hrx_executable_t> unowned;
+    {
+        std::lock_guard<std::mutex> lk(exe_cache_mu());
+        size_t owned = 0;
+        for (const auto& entry : exe_cache()) owned += entry.second.refs > 0;
+        if (owned) {
+            std::fprintf(stderr, "[hrx] shutdown refused: %zu executables still referenced\n", owned);
+            return shutdown_status::busy;
+        }
+        for (const auto& entry : exe_cache()) unowned.push_back(entry.second.exe);
+        exe_cache().clear();
+    }
+    for (hrx_executable_t exe : unowned) hrx_executable_release(exe);
+    return release() ? shutdown_status::released : shutdown_status::failed;
 }
 
 // ---------------------------------------------------------------------------

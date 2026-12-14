@@ -7,11 +7,15 @@
 ///       (an offline CRL or OCSP server behind a proxy) does not fail the download
 ///       (CURLSSLOPT_REVOKE_BEST_EFFORT); a revoked certificate still does.
 ///       FLM_INSECURE_DOWNLOAD=1 turns verification off, explicitly and with a warning.
+///       Elsewhere a libcurl built on another distribution can carry a CA bundle path that does
+///       not exist here (the FastFlow SDK's has Red Hat's on Ubuntu, #1288); then ca_bundle_override
+///       names the bundle to use instead.
 ///       No curl header here, so a host test can check the settings without libcurl.
 #pragma once
 
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
 namespace download_utils {
@@ -47,6 +51,46 @@ inline TlsSettings tls_settings() {
     s.verify_peer = 0;
     s.verify_host = 0;
     return s;
+}
+
+/// the bundles libcurl's own builds look for (Debian/Ubuntu, Red Hat/Fedora, SUSE, Alpine/macOS)
+inline constexpr const char* kKnownCaBundles[] = {
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+};
+
+/// the CA bundle to pass to CURLOPT_CAINFO, or "" to keep libcurl's compiled-in default
+/// \param compiled_cainfo curl_version_info()->cainfo, may be null
+/// \note Only when that default is missing: SSL_CERT_FILE or CURL_CA_BUNDLE if they name a file,
+///       else the first known bundle that exists. Never on Windows, which uses the system store.
+inline std::string ca_bundle_override([[maybe_unused]] const char* compiled_cainfo) {
+#ifdef _WIN32
+    return {};
+#else
+    auto is_file = [](const char* path) {
+        std::error_code ec;
+        return path != nullptr && path[0] != '\0' && std::filesystem::is_regular_file(path, ec);
+    };
+    if (is_file(compiled_cainfo)) return {};
+    for (const char* name : {"SSL_CERT_FILE", "CURL_CA_BUNDLE"}) {
+        if (const char* value = std::getenv(name); is_file(value)) return value;
+    }
+    for (const char* path : kKnownCaBundles) {
+        if (is_file(path)) return path;
+    }
+    return {};
+#endif
+}
+
+/// the CA bundle to pass to CURLOPT_CAINFO for a handle, or "" to keep libcurl's default
+/// \param info curl_version_info(CURLVERSION_NOW); its cainfo exists from struct age 7 (libcurl 7.70)
+/// \note A template, so this header needs no curl include: Info is curl_version_info_data.
+template <class Info>
+std::string curl_ca_bundle(const Info* info, int cainfo_age) {
+    const char* compiled = info != nullptr && info->age >= cainfo_age ? info->cainfo : nullptr;
+    return ca_bundle_override(compiled);
 }
 
 /// whether a curl result code means the certificate (or the TLS handshake) was refused:

@@ -233,6 +233,15 @@ public:
         exit(1);
     }
 
+    /// \brief Whether the file has a tensor of this name
+    /// \param tensor_name the tensor name
+    bool has_tensor(const std::string& tensor_name) const {
+        for (const auto& t : this->tensors_data) {
+            if (t.name == tensor_name) return true;
+        }
+        return false;
+    }
+
     /// \brief Get the tensor metadata
     /// \param tensor_name the tensor name
     /// \return the tensor metadata

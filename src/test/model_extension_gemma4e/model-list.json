@@ -5,12 +5,12 @@
       "e2b": {
         "supported_platforms": ["aie2p"],
         "name": "Gemma4-Open-E2B-IT-NPU2",
-        "url": "https://huggingface.co/FastFlowLM/Gemma4-E2B-IT-NPU2",
-        "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E2B-IT-NPU2/tree/main",
+        "url": "https://huggingface.co/FastFlowLM/Gemma4-E2B-IT-NPU2/resolve/flm_1.0.16",
+        "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-E2B-IT-NPU2/tree/flm_1.0.16",
         "model_info_key": "gemma4-it:e2b",
-        "ms_url": "https://modelscope.cn/models/amd/Gemma4-E2B-IT-NPU2",
+        "ms_url": "https://modelscope.cn/models/amd/Gemma4-E2B-IT-NPU2/resolve/flm_1.0.16",
         "size": 2000000000,
-        "flm_min_version": "0.9.43",
+        "flm_min_version": "1.0.16",
         "files": [
           "config.json",
           "model.q4nx",

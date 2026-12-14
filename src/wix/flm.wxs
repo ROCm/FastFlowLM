@@ -29,7 +29,7 @@
 
   <Package Name="FLM"
            Manufacturer="FastFlowLM"
-           Version="1.0.15"
+           Version="1.0.17"
            UpgradeCode="5A5B2872-1E63-4934-9F57-088554CF4959"
            Language="1033"
            Scope="perMachine"
@@ -192,6 +192,18 @@
       <Component Id="Comp_minicpm_v_4_7_moe_npu.dll" Guid="*">
         <File Id="File_minicpm_v_4_7_moe_npu.dll" Source="$(SourceDir)\minicpm_v_4_7_moe_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_minicpm_v_4_7_bf16_npu.dll" Guid="*">
+        <File Id="File_minicpm_v_4_7_bf16_npu.dll" Source="$(SourceDir)\minicpm_v_4_7_bf16_npu.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_minicpm_v_4_7_q80_npu.dll" Guid="*">
+        <File Id="File_minicpm_v_4_7_q80_npu.dll" Source="$(SourceDir)\minicpm_v_4_7_q80_npu.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_minicpm5_moe_npu.dll" Guid="*">
+        <File Id="File_minicpm5_moe_npu.dll" Source="$(SourceDir)\minicpm5_moe_npu.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_qwen4_moe_npu.dll" Guid="*">
+        <File Id="File_qwen4_moe_npu.dll" Source="$(SourceDir)\qwen4_moe_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_qwen3_5_omni_npu.dll" Guid="*">
         <File Id="File_qwen3_5_omni_npu.dll" Source="$(SourceDir)\qwen3_5_omni_npu.dll" KeyPath="yes" />
       </Component>
@@ -203,6 +215,9 @@
       </Component>
       <Component Id="Comp_qwen3_asr_npu.dll" Guid="*">
         <File Id="File_qwen3_asr_npu.dll" Source="$(SourceDir)\qwen3_asr_npu.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_cohere_asr_npu.dll" Guid="*">
+        <File Id="File_cohere_asr_npu.dll" Source="$(SourceDir)\cohere_asr_npu.dll" KeyPath="yes" />
       </Component>
       <Component Id="Comp_nanbeige_npu.dll" Guid="*">
         <File Id="File_nanbeige_npu.dll" Source="$(SourceDir)\nanbeige_npu.dll" KeyPath="yes" />
@@ -285,6 +300,12 @@
       </Component>
       <Component Id="Comp_THIRD_PARTY_NOTICES.txt" Guid="*">
         <File Id="File_THIRD_PARTY_NOTICES.txt" Source="$(SourceDir)\THIRD_PARTY_NOTICES.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_LICENSE_RUNTIME.txt" Guid="*">
+        <File Id="File_LICENSE_RUNTIME.txt" Source="$(SourceDir)\LICENSE_RUNTIME.txt" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_LICENSE_BINARY.txt" Guid="*">
+        <File Id="File_LICENSE_BINARY.txt" Source="$(SourceDir)\LICENSE_BINARY.txt" KeyPath="yes" />
       </Component>
 
     </ComponentGroup>

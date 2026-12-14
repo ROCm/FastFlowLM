@@ -55,10 +55,15 @@
 /// \brief entry points an OGA may lack; OgaFunctions holds null for each one it does not export
 /// \note OGA 0.17 exports no OgaGenerator_SnapshotState. The image-processor
 ///       entries are optional so a text-only API still resolves; a prompt that
-///       stages images checks them and names the one that is missing.
+///       stages images checks them and names the one that is missing. Without the
+///       three a batch needs (a search flag, OgaGenerator_GenerateNextToken and
+///       OgaGenerator_SetLogits) the engine runs no batch (OgaEngine::batch_limit).
 #define FLM_OGA_OPTIONAL_FUNCTIONS(X)                                              \
     X(generator_snapshot_state, OgaGenerator_SnapshotState)                        \
     X(generator_rewind_to, OgaGenerator_RewindTo)                                  \
+    X(generator_params_set_search_bool, OgaGeneratorParamsSetSearchBool)           \
+    X(generator_generate_next_token, OgaGenerator_GenerateNextToken)               \
+    X(generator_set_logits, OgaGenerator_SetLogits)                                \
     X(load_images_from_buffers, OgaLoadImagesFromBuffers)                          \
     X(destroy_images, OgaDestroyImages)                                            \
     X(create_multimodal_processor, OgaCreateMultiModalProcessor)                   \
@@ -77,9 +82,10 @@ struct FileVersion {
 };
 
 /// \brief the oldest onnxruntime-genai the backend takes; the vendored header matches its C API
-/// \note Discovery passes over an older package, so flm installs hip-ep 0.5.3 (OGA 0.19) in place
-///       of hip-ep 0.5.2 (OGA 0.17), which cannot rewind a hybrid model's recurrent state.
+/// \note OGA 0.17 (hip-ep 0.5.2) cannot rewind a hybrid model's recurrent state.
 inline constexpr FileVersion kMinimumOgaVersion{0, 19, 0, 0};
+
+inline constexpr FileVersion kLegacyHipEpVersion{0, 5, 3, 0};
 
 /// \brief the oldest onnxruntime-genai that can rewind a hybrid model's recurrent state
 /// \note OGA 0.19 snapshots that state (OgaGenerator_SnapshotState) and restores
@@ -94,7 +100,12 @@ bool AtLeast(FileVersion version, FileVersion minimum);
 inline constexpr const char* kAmdGpuProviderName = "AMDGPUExecutionProvider";
 
 /// \brief the EP library of a hip-ep package, registered under kAmdGpuProviderName
+#ifdef _WIN32
 inline constexpr const char* kAmdGpuProviderLibrary = "hipgpu.dll";
+#else
+// The Linux hip-ep package ships the same EP entry points (CreateEpFactories) as libhipgpu.so.
+inline constexpr const char* kAmdGpuProviderLibrary = "libamdgpu-ep.so";
+#endif
 
 /// \brief one place a hip-ep package may be, in the order they are tried
 struct PackageCandidate {
@@ -111,6 +122,8 @@ struct Package {
     std::filesystem::path bin;
     /// \brief onnxruntime-genai.dll's file version
     FileVersion oga_version;
+    /// \brief hipgpu.dll's file version when present
+    std::optional<FileVersion> ep_version;
 };
 
 /// \brief "major.minor.build"
@@ -141,13 +154,15 @@ PackageSearch SearchPackages(const PackageEnvironment& environment);
 
 /// \brief check one candidate
 /// \return the package, or why the candidate does not qualify
-std::variant<Package, std::string> InspectPackage(const PackageCandidate& candidate);
+std::variant<Package, std::string> InspectPackage(const PackageCandidate& candidate,
+                                                  std::optional<FileVersion> minimum_ep_version = {});
 
 /// \brief the first candidate that qualifies
 /// \param notes appended to the error when no candidate qualifies
 /// \throws std::runtime_error naming every candidate and why it was rejected
 Package FindPackage(const std::vector<PackageCandidate>& candidates,
-                    const std::vector<std::string>& notes = {});
+                    const std::vector<std::string>& notes = {},
+                    std::optional<FileVersion> minimum_ep_version = {});
 
 struct OgaFunctions {
 #define FLM_DECLARE_OGA_FUNCTION(member, symbol) decltype(&::symbol) member{};
@@ -167,7 +182,7 @@ class OgaApi final {
 public:
     using Resolver = std::function<void*(std::string_view)>;
 
-    /// \brief the API of the hip-ep package that FindPackage(SearchPackages()) picks
+    /// \brief the API of the process's hip-ep package, subject to the model's minimum version
     /// \note The first load in a process registers the package's EP library
     ///       (RegisterAmdGpuProvider), so every later load must pick the same package.
     ///       The cache holds no owning reference. The API lives as long as an
@@ -180,7 +195,7 @@ public:
     ///       again. Measured with `flm serve`: oga-hipep, then an NPU model, then
     ///       oga-hipep again crashes with the call and passes without it. A process
     ///       that loaded hip-ep ends through EndProcessIfHipEpLoaded.
-    static std::shared_ptr<const OgaApi> GetOrCreate();
+    static std::shared_ptr<const OgaApi> GetOrCreate(std::optional<FileVersion> model_minimum = {});
 
     /// \brief GetOrCreate with `load` in place of the hip-ep loader
     static std::shared_ptr<const OgaApi> GetOrCreateWith(

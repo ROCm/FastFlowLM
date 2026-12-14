@@ -57,8 +57,8 @@ Expected: `1, 2, 3, ..., 40` followed by `done`, at a visibly higher speed than 
   best tokens are not within a hair of each other).
 - Speculation works on both NPU runtimes (XRT and HRX) with the same speed and output.
 - `FLM_DFLASH=0` in the environment turns speculation off: the tag then decodes exactly like `nemotron3.5-bolt:e4b`.
-- Speculation pauses while a tool-call or JSON grammar constrains the output, and whenever it would not be faster (for example at very
-  long contexts); it resumes by itself.
+- Tool calls and JSON output use speculative decoding too: every verified token is sampled under the current grammar.
+  Speculation pauses whenever it would not be faster (for example at very long contexts) and resumes by itself.
 - `flm remove nemotron3.5-bolt-dflash:e4b` removes only the draft package; `nemotron3.5-bolt:e4b` stays installed.
 
 ---

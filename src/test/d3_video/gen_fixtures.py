@@ -60,7 +60,8 @@ def pattern(seed, noise, frames, h, w):
 
 
 def md5(b):
-    return hashlib.md5(b).hexdigest()
+    # fixture checksum, not a security hash (bandit B324)
+    return hashlib.md5(b, usedforsecurity=False).hexdigest()
 
 
 def fnv64(data: bytes, h=0xCBF29CE484222325):

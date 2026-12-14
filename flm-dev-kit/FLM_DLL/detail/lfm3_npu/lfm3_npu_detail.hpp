@@ -7,6 +7,7 @@
 #include "lfm3_model_def.hpp"
 #include "lfm3_prefill.hpp"
 #include "lfm3_npu_sequence.hpp"
+#include "verify/lfm3_verify.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct lfm3_npu::Impl {
@@ -25,6 +26,26 @@ struct lfm3_npu::Impl {
     int checkpoint();
     int restore();
 
+    std::unique_ptr<lfm3_dspark::speculation> spec;
+    void load_dspark(const std::string& package_dir);
+    buffer<bf16> run_lm_head_8(const buffer<bf16>& hidden, bool on_npu);
+    bool can_verify_block() const;
+    void verify_embeddings(const int* ids, int rows, uint16_t* x) const;
+    void verify_target_layer(uint32_t li, uint16_t* x, lfm3_dspark::verify_workspace& work);
+    void verify_target_hidden(const int* ids, int rows, uint16_t* x);
+    buffer<bf16> verify_target_block(const int* ids, int rows);
+    void finish_verify_target(int keep);
+    buffer<bf16> verify8_forward(const int* ids, int rows);
+    void verify8_hammer(const int* ids, int count);
+    std::vector<int> speculate(int anchor, int max_tokens, std::span<const int> stop_tokens,
+                               const std::function<int(int, buffer<bf16>&)>& choose);
+    bool begin_dspark_taps(int rows);
+    static int dspark_tap_slot(int layer);
+    void record_dspark_tap(int slot, const uint16_t* values, int rows);
+    void rewind_dspark_taps(int length);
+    void save_dspark_taps(hybrid_engine_state& state) const;
+    void restore_dspark_taps(const hybrid_engine_state& state);
+
     kv_row_layout kv_layout() const;
     std::unique_ptr<hybrid_engine_state> new_state();
     int read_state(hybrid_engine_state& state, int kv_from);
@@ -40,6 +61,8 @@ struct lfm3_npu::Impl {
     buffer<bf16> prefill_npu_pass(const int* ids, int n, bool want_logits);
     /// LFM3_DUMP_DIR support: residual rows (n x D) after layer `li`, first call only
     void dump_layer(int li, const uint16_t* rows, int n);
+    static const char* decode_dump_dir();
+    void dump_decode_layer(const char* dir, int li, const uint16_t* rows, int n);
 
     /// \brief Runs `n` tokens through the model starting at position `ctx` and advances the context.
     /// \return logits of the last token when `want_logits`, else an empty buffer
@@ -60,11 +83,11 @@ struct lfm3_npu::Impl {
     bool stage_attn_swa = false;             ///< sliding-window layers on attn.xclbin
     int npu_prefill_min = 128;               ///< shorter prompts stay on the host (the fixed per-layer dequant cost dominates)
 
-    /// proj buffers are device BOs when an NPU stage is on (prefill dequant or decode layer), so the kernels can read them
-    bool proj_on_device() const { return pctx != nullptr || decode_npu; }
+    /// proj buffers are device BOs when an NPU stage reads them (prefill dequant or decode layer)
+    bool proj_on_device() const { return pctx != nullptr || layer_mgr != nullptr; }
     buffer<u8> alloc_proj(size_t bytes) {
         if (pctx) return pctx->dq_mgr->create_bo_buffer<u8>(bytes);
-        if (decode_npu) return layer_mgr->create_bo_buffer<u8>(bytes);
+        if (layer_mgr) return layer_mgr->create_bo_buffer<u8>(bytes);
         return buffer<u8>(bytes);
     }
     void sync_proj(buffer<u8>& proj) { if (proj_on_device()) proj.sync_to_device(); }
@@ -78,12 +101,16 @@ struct lfm3_npu::Impl {
     bool decode_verify = false;
     npu_app_manager* layer_mgr = nullptr;
     npu_app conv_app, attn_full_app, attn_swa_app, lm_app;
+    std::vector<npu_app> conv_apps;          ///< pre-built conv sequences for all R = K-1 cyclic ring positions (0..R-1)
+    std::vector<std::vector<flm_rt::run>> conv_runs; ///< [layer][ring_pos] pre-created runs (zero per-token run/ELF overhead)
     std::unique_ptr<lfm3_npu_sequence> dseq;
     std::vector<buffer<bf16>> d_rms;         ///< per layer: operator | post_operator | ffn | post_ffn norms (4 x D)
     std::vector<buffer<bf16>> d_taps;        ///< per conv layer: conv taps [K][D]
     std::vector<buffer<bf16>> d_ring;        ///< per conv layer: history ring [K-1][D], slot = position % (K-1)
     std::vector<float> d_gate_h;             ///< scratch: the normed layer input as fp32 (multiple of 16 long)
     std::vector<std::vector<float>> d_gate_w; ///< per attention layer: the gate projection [heads][D] as fp32 (exact bf16 values)
+    std::vector<uint16_t> d_x_host, d_rope_tab; ///< pre-allocated per-token scratch (zero heap allocs in decode_token)
+    std::vector<float> d_cs, d_sn;
     std::vector<buffer<bf16>> d_rope;        ///< per attention layer: cos[DH/2] sin[DH/2] q_norm[DH] k_norm[DH] (cos/sin rewritten per token)
     /// where the KV caches are authoritative: the host mapping or the device (after NPU decode steps wrote rows)
     /// per attention layer: who holds the current K/V rows, the host mapping or the device (0 host, 1 device)

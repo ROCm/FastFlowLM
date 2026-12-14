@@ -1,15 +1,24 @@
 """Tests for npu_test/suites/api.py: python3 .github/script/ci/test_api_suite.py
 
-Checks that the api suite pins content/raw-output logging off on its server and
+Checks that the api suite pins content/raw-output logging off on its server,
 passes FLM_TEST_SERVER_LOG, FLM_TEST_MESSAGES_SERVER_LOG, and FLM_TEST_LOG_CONTENT
-to run_all.py so request-ID and log-privacy log assertions actually run in CI."""
+to run_all.py so request-ID and log-privacy log assertions actually run in CI,
+and runs the separate rules-only --auto-model config pinned to the first planned model.
+
+Also which cases each job asks run_all.py for (--tier, --sensitive, --modules),
+and that every case in src/test/openai_api_test declares a tier and, if it
+touches sockets, files, processes or non-ASCII text, whether it is OS-sensitive."""
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import importlib
 import io
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,7 +29,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from npu_test.harness import PASS  # noqa: E402
+from npu_test.harness import FAIL, PASS  # noqa: E402
 from npu_test.suites import api  # noqa: E402
 
 
@@ -35,11 +44,16 @@ class _FakeCase:
     def __exit__(self, *exc) -> bool:
         return False
 
+    def gate(self) -> None:
+        """Every case is selected here (harness.Case.gate)."""
+
 
 class _FakeServer:
-    def __init__(self, log_path: Path, env: dict[str, str] | None = None) -> None:
+    def __init__(self, log_path: Path, env: dict[str, str] | None = None,
+                 args: list[str] | None = None) -> None:
         self.log_path = log_path
         self.env = dict(env or {})
+        self.args = list(args or [])
         self.base_url = "http://127.0.0.1:52625"
         self.client = SimpleNamespace(chat=lambda *a, **kw: None)
 
@@ -128,6 +142,7 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
 
     def test_run_pins_server_logging_off_and_wires_run_all_env(self) -> None:
         run_all = self.root / "src" / "test" / "openai_api_test" / "run_all.py"
+        auto_model = self.root / "src" / "test" / "openai_api_test" / "test_auto_model.py"
         usage = self.root / "src" / "test" / "openai_usage" / "test_usage_contract.py"
         run_all.parent.mkdir(parents=True)
         usage.parent.mkdir(parents=True)
@@ -140,6 +155,15 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
             "print('1 passed, 0 failed, 0 skipped')\n",
             encoding="utf-8",
         )
+        auto_model.write_text(
+            "import json, os, sys\n"
+            "keys = ('FLM_TEST_AUTO_MODEL', 'FLM_TEST_AUTO_D3', 'FLM_TEST_NO_ENGINE', 'FLM_TEST_AUTO_EMPTY')\n"
+            "print('ENV ' + json.dumps({k: os.environ.get(k) for k in keys}))\n"
+            "print('ARGV ' + json.dumps(sys.argv[1:]))\n"
+            f"print('PASS  test_auto_model.{api.AUTO_MODEL_CASE} (0.1s)')\n"
+            "print('1 passed, 0 failed, 0 skipped')\n",
+            encoding="utf-8",
+        )
         usage.write_text(
             "print('Test 1: non-stream')\n"
             "print('Test 1 PASSED')\n"
@@ -148,17 +172,18 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
             encoding="utf-8",
         )
 
-        server_log = self.out_dir / "server-api.log"
-        server_log.write_text("", encoding="utf-8")
-        started_envs: list[dict[str, str]] = []
+        started_servers: list[tuple[str, list[str], dict[str, str]]] = []
 
         @contextmanager
-        def fake_server(name: str, env: dict[str, str] | None = None):
-            started_envs.append(dict(env or {}))
-            yield _FakeServer(server_log, env=env)
+        def fake_server(name: str, args: list[str] | None = None,
+                        env: dict[str, str] | None = None):
+            started_servers.append((name, list(args or []), dict(env or {})))
+            log_path = self.out_dir / f"server-{name}.log"
+            log_path.write_text("", encoding="utf-8")
+            yield _FakeServer(log_path, env=env, args=args)
 
         self.ctx.plan = SimpleNamespace(
-            suite=lambda name: ["qwen3:0.6b"],
+            suite=lambda name: ["qwen3:0.6b", "gemma4-it:e2b"],
             model=lambda m: SimpleNamespace(always_thinks=False, reasoning_budget=None),
         )
         self.ctx.server = fake_server
@@ -171,23 +196,505 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
             "FLM_LOG_RAW_OUTPUT": "1",
             "FLM_TEST_SERVER_LOG": "/wrong/path.log",
             "FLM_TEST_LOG_CONTENT": "1",
+            "FLM_TEST_AUTO_MODEL": "off",
+            "FLM_TEST_AUTO_D3": "1",
+            "FLM_TEST_NO_ENGINE": "1",
+            "FLM_TEST_AUTO_EMPTY": "1",
         }), contextlib.redirect_stdout(io.StringIO()):
             api.run(self.ctx)
 
-        self.assertEqual(len(started_envs), 1)
-        self.assertEqual(started_envs[0]["FLM_TEST_PREFILL_FAULT"], "throw")
-        self.assertEqual(started_envs[0]["FLM_LOG_CONTENT"], "0")
-        self.assertEqual(started_envs[0]["FLM_LOG_RAW_OUTPUT"], "0")
+        self.assertEqual(len(started_servers), 2)
+        first_name, first_args, first_env = started_servers[0]
+        self.assertEqual(first_name, "api")
+        self.assertEqual(first_args, [])
+        self.assertEqual(first_env["FLM_TEST_PREFILL_FAULT"], "throw")
+        self.assertEqual(first_env["FLM_LOG_CONTENT"], "0")
+        self.assertEqual(first_env["FLM_LOG_RAW_OUTPUT"], "0")
+
+        second_name, second_args, _ = started_servers[1]
+        self.assertEqual(second_name, "api-auto-model")
+        self.assertEqual(second_args, ["--auto-model", "--auto-models", "qwen3:0.6b"])
+        self.assertNotIn("--decision", second_args)
 
         run_all_log = (self.out_dir / "api-run_all-qwen3_0.6b.log").read_text(encoding="utf-8")
         env_line = next(l for l in run_all_log.splitlines() if l.startswith("ENV "))
         got = json.loads(env_line[4:])
-        expected_log = str(server_log.resolve())
+        expected_log = str((self.out_dir / "server-api.log").resolve())
         self.assertEqual(got, {
             "FLM_TEST_SERVER_LOG": expected_log,
             "FLM_TEST_MESSAGES_SERVER_LOG": expected_log,
             "FLM_TEST_LOG_CONTENT": "0",
         })
+
+        auto_log = (self.out_dir / "api-test_auto_model-qwen3_0.6b.log").read_text(encoding="utf-8")
+        self.assertFalse((self.out_dir / "api-test_auto_model-gemma4-it_e2b.log").exists())
+        auto_env_line = next(l for l in auto_log.splitlines() if l.startswith("ENV "))
+        self.assertEqual(json.loads(auto_env_line[4:]), api.AUTO_MODEL_ENV)
+        auto_argv_line = next(l for l in auto_log.splitlines() if l.startswith("ARGV "))
+        self.assertEqual(json.loads(auto_argv_line[5:]), [
+            "qwen3:0.6b",
+            "--endpoint", "http://127.0.0.1:52625",
+            "--timeout", "30.0",
+            "-k", api.AUTO_MODEL_CASE,
+        ])
+
+        expected_case = f"{api.AUTO_MODEL_CASE_PREFIX}test_auto_model.{api.AUTO_MODEL_CASE}"
+        auto_results = [r for r in self.ctx.results if r.case == expected_case]
+        self.assertEqual(len(auto_results), 1)
+        self.assertEqual(auto_results[0].status, PASS)
+        self.assertEqual(auto_results[0].model, "qwen3:0.6b")
+        self.assertFalse(any(r.status == FAIL for r in self.ctx.results))
+
+    def test_auto_model_rules_only_rejects_skip_and_non_execution(self) -> None:
+        auto_model = self.root / "src" / "test" / "openai_api_test" / "test_auto_model.py"
+        auto_model.parent.mkdir(parents=True)
+
+        @contextmanager
+        def fake_server(name: str, args: list[str] | None = None,
+                        env: dict[str, str] | None = None):
+            log_path = self.out_dir / f"server-{name}.log"
+            log_path.write_text("", encoding="utf-8")
+            yield _FakeServer(log_path, env=env, args=args)
+
+        self.ctx.plan = SimpleNamespace(
+            suite=lambda name: ["qwen3:0.6b"],
+            model=lambda m: SimpleNamespace(always_thinks=False),
+        )
+        self.ctx.server = fake_server
+        self.ctx.case = lambda *a, **kw: _FakeCase()
+        self.ctx.record = self.ctx.results.append
+
+        for label, body in (
+            ("non-execution", "print('0 passed, 0 failed, 0 skipped')\n"),
+            ("skipped", f"print('SKIP  test_auto_model.{api.AUTO_MODEL_CASE}: off')\n"
+                        "print('0 passed, 0 failed, 1 skipped')\n"),
+        ):
+            with self.subTest(label=label):
+                auto_model.write_text(body, encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(AssertionError):
+                    api.test_auto_model_rules_only(self.ctx, "qwen3:0.6b", auto_model)
+
+
+def _ctx(tier: str = "pr", label: str = "linux-xrt-portable", **extra) -> SimpleNamespace:
+    return SimpleNamespace(tier=tier, label=label, **extra)
+
+
+class ApiCaseSelection(unittest.TestCase):
+    """What api.case_selection() asks run_all.py for, per tier and package."""
+
+    def setUp(self) -> None:
+        # Neither switch from the runner leaks in.
+        patcher = mock.patch.dict(os.environ, {}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name in ("CI_MQ_LIVE", "FLM_CASE_TIERS"):
+            os.environ.pop(name, None)
+
+    def test_pr_tier_runs_core_and_variant_everywhere_until_the_merge_queue(self) -> None:
+        for label in ("linux-xrt-portable", "windows-xrt", "windows-hipep-npu-runners", "linux-hrx-portable"):
+            with self.subTest(label=label):
+                sel = api.case_selection(_ctx(label=label))
+                self.assertEqual(sel.tiers, ["core", "variant"])
+                self.assertIn("--tier", sel.args())
+                self.assertEqual(sel.args()[sel.args().index("--tier") + 1], "core,variant")
+
+    def test_windows_xrt_always_adds_os_cases_and_hrx_runtime_cases(self) -> None:
+        self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).sensitive, ["os"])
+        self.assertEqual(api.case_selection(_ctx(label="linux-hrx-portable")).sensitive, ["runtime"])
+        self.assertIsNone(api.case_selection(_ctx(label="linux-xrt-portable")).sensitive)
+        self.assertIsNone(api.case_selection(_ctx(label="windows-hrx")).sensitive)
+        # Not behind CI_MQ_LIVE: the os cases stay on win-xrt either way.
+        with mock.patch.dict(os.environ, {"CI_MQ_LIVE": "true"}):
+            sel = api.case_selection(_ctx(label="windows-xrt"))
+        self.assertEqual((sel.tiers, sel.sensitive), (["core"], ["os"]))
+        self.assertEqual(sel.args(), ["--tier", "core", "--sensitive", "os"])
+
+    def test_merge_queue_live_keeps_variant_cases_on_the_primary_package_only(self) -> None:
+        with mock.patch.dict(os.environ, {"CI_MQ_LIVE": "true"}):
+            self.assertEqual(api.case_selection(_ctx()).tiers, ["core", "variant"])
+            self.assertEqual(api.case_selection(_ctx(label="linux-xrt-model-extension")).tiers,
+                             ["core", "variant"])
+            self.assertEqual(api.case_selection(_ctx(label="linux-hrx-portable")).tiers, ["core"])
+        # Off, unset, or anything but "true": as today.
+        for value in ("false", "", "on"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"CI_MQ_LIVE": value}):
+                self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).tiers, ["core", "variant"])
+
+    def test_context_fields_win_over_the_environment(self) -> None:
+        with mock.patch.dict(os.environ, {"CI_MQ_LIVE": "true"}):
+            sel = api.case_selection(_ctx(label="windows-xrt", mq_live=False))
+        self.assertEqual(sel.tiers, ["core", "variant"])
+        sel = api.case_selection(_ctx(label="windows-xrt", mq_live=True, primary=True))
+        self.assertEqual(sel.tiers, ["core", "variant"])
+        # The harness's own fields (npu_test.harness.Context): its sensitive
+        # set wins over the label, even empty.
+        sel = api.case_selection(_ctx(label="linux-xrt-portable", mq_live=True, primary=False,
+                                      sensitive={"os", "runtime"},
+                                      api_modules=["test_connections", "openai_usage"]))
+        self.assertEqual(sel.args(), ["--tier", "core", "--sensitive", "os,runtime",
+                                      "--modules", "test_connections"])
+        self.assertTrue(sel.runs_usage("core"))
+        self.assertIsNone(api.case_selection(_ctx(label="windows-xrt", sensitive=set())).sensitive)
+        self.assertFalse(api.case_selection(_ctx(api_modules=["test_errors"])).runs_usage("core"))
+
+    def test_harness_switch_off_and_an_added_model_run_every_case(self) -> None:
+        self.assertEqual(api.case_selection(_ctx(case_tiers=False)).args(), [])
+        self.assertEqual(api.case_selection(_ctx(case_tiers=True)).args(), ["--tier", "core,variant"])
+        ctx = _ctx(added=lambda m: m == "new:1b")
+        self.assertEqual(api.case_selection(ctx, "new:1b").args(), [])
+        self.assertEqual(api.case_selection(ctx, "old:1b").args(), ["--tier", "core,variant"])
+
+    def test_full_and_install_tiers_and_the_switch_run_every_case(self) -> None:
+        for ctx in (_ctx(tier="full"), _ctx(tier="install"), _ctx(tier="full", label="windows-xrt")):
+            with self.subTest(tier=ctx.tier, label=ctx.label):
+                sel = api.case_selection(ctx)
+                self.assertEqual(sel.args(), [])
+                self.assertTrue(sel.runs_usage("full"))
+        with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": "off"}):
+            self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).args(), [])
+
+    def test_a_release_runs_every_case(self) -> None:
+        # release.yml calls build-and-test.yml on the pr tier with release:
+        # true; its workflow-level env turns the tiers off for that, so the
+        # release's api suite still runs the full cases (no nightly gate yet).
+        workflows = REPO / ".github" / "workflows"
+        lines = (workflows / "build-and-test.yml").read_text(encoding="utf-8").splitlines()
+        self.assertIn("env:", lines, "build-and-test.yml has no workflow-level env")
+        env = lines[lines.index("env:") + 1:]
+        env = env[:next(i for i, line in enumerate(env) if not line.startswith("  "))]
+        self.assertIn("  FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}", env)
+        release = (workflows / "release.yml").read_text(encoding="utf-8")
+        self.assertRegex(release, r"uses: \./\.github/workflows/build-and-test\.yml\s+with:"
+                                  r"(?:\s+[\w-]+: \S+)*?\s+release: true")
+        with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": "off"}):
+            for label in ("linux-xrt-portable", "windows-xrt", "linux-hrx-portable"):
+                with self.subTest(label=label):
+                    sel = api.case_selection(_ctx(tier="pr", label=label))
+                    self.assertEqual(sel.args(), [])
+                    self.assertTrue(sel.runs_usage("full"))
+        # Unset (vars.FLM_CASE_TIERS empty on any other run): tiers on.
+        with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": ""}):
+            self.assertEqual(api.case_selection(_ctx()).tiers, ["core", "variant"])
+
+    def test_usage_runs_when_its_tier_is_picked(self) -> None:
+        sel = api.case_selection(_ctx())
+        self.assertTrue(sel.runs_usage("core"))
+        self.assertTrue(sel.runs_usage("variant"))
+        self.assertFalse(sel.runs_usage("full"))
+        self.assertEqual(api.usage_tier(REPO / "src" / "test" / "openai_usage" / "test_usage_contract.py"),
+                         "core")
+
+    def test_selection_reaches_run_all_and_keeps_the_result_lines_parseable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            tests = root / "src" / "test"
+            (tests / "openai_api_test").mkdir(parents=True)
+            (tests / "openai_usage").mkdir(parents=True)
+            (tests / "openai_api_test" / "run_all.py").write_text(
+                "import json, sys\n"
+                "print('ARGV ' + json.dumps(sys.argv[2:]))\n"
+                "print('Selected 1 of 2 cases: tiers core,variant, sensitive os, 2 of 2 modules')\n"
+                "print('== test_connections')\n"
+                "print('PASS  test_connections.server_still_serves (0.1s)')\n"
+                "print('1 passed, 0 failed, 0 skipped')\n", encoding="utf-8")
+            (tests / "openai_api_test" / "test_auto_model.py").write_text("", encoding="utf-8")
+            (tests / "openai_usage" / "test_usage_contract.py").write_text(
+                'TIER = "full"\n', encoding="utf-8")
+            results: list = []
+            servers: list[str] = []
+
+            @contextmanager
+            def fake_server(name: str, args: list[str] | None = None, env: dict | None = None):
+                servers.append(name)
+                log = out_dir / f"server-{name}.log"
+                log.write_text("", encoding="utf-8")
+                yield _FakeServer(log, env=env, args=args)
+
+            ctx = SimpleNamespace(
+                tier="pr", label="windows-xrt", out_dir=out_dir, flm_bin="flm", request_timeout=30.0,
+                repo_root=root, results=results, server=fake_server, record=results.append,
+                case=lambda *a, **kw: _FakeCase(),
+                not_attempted=lambda *a, **kw: self.fail(f"unexpected not_attempted: {a}"),
+                plan=SimpleNamespace(suite=lambda name: ["qwen3:0.6b"],
+                                     model=lambda m: SimpleNamespace(always_thinks=False,
+                                                                     reasoning_budget=None)))
+            with mock.patch.object(api, "test_auto_model_rules_only"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                api.run(ctx)
+            log = (out_dir / "api-run_all-qwen3_0.6b.log").read_text(encoding="utf-8")
+            argv = json.loads(next(l for l in log.splitlines() if l.startswith("ARGV "))[5:])
+            self.assertEqual(argv[-4:], ["--tier", "core,variant", "--sensitive", "os"])
+            self.assertEqual([r.case for r in results], ["test_connections.server_still_serves"])
+            self.assertEqual(results[0].status, PASS)
+            # A full-tier usage script is left to the nightly, not run and not failed.
+            self.assertFalse((out_dir / "api-test_usage_contract-qwen3_0.6b.log").exists())
+
+
+# ---------------------------------------------------------------- case tags
+
+REPO = HERE.parents[2]
+API_TESTS = REPO / "src" / "test" / "openai_api_test"
+USAGE_SCRIPT = REPO / "src" / "test" / "openai_usage" / "test_usage_contract.py"
+
+# What makes a case depend on the OS: process, signal, socket
+# and raw HTTP connection APIs, paths and files, platform checks, console
+# control events, and non-ASCII text. Names and dotted prefixes as written.
+OS_NAMES = {"subprocess", "signal", "socket", "shutil", "pathlib", "Path", "open"}
+OS_PREFIXES = ("http.client", "os.path", "sys.platform", "os.kill", "os.getpid")
+OS_NAME_PATTERN = re.compile(r"^CTRL_\w+_EVENT$")
+# Modules every case of which is about connections ending, which Windows
+# and Linux deliver differently.
+OS_MODULES = {"test_connections"}
+
+
+def _dotted(node: ast.AST) -> str:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def _is_case_decorator(node: ast.AST) -> bool:
+    target = node.func if isinstance(node, ast.Call) else node
+    return _dotted(target) in ("case", "flm_api.case")
+
+
+def os_uses(path: Path) -> dict[str, list[str]]:
+    """For each @case function of a test module, the OS-dependent things it
+    or a module-level function it reaches uses; empty lists left out."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+
+    def direct(func: ast.FunctionDef) -> tuple[set[str], set[str]]:
+        uses, calls = set(), set()
+        docstring = ast.get_docstring(func, clean=False)
+        for node in ast.walk(func):
+            if isinstance(node, ast.Name):
+                if node.id in OS_NAMES or OS_NAME_PATTERN.match(node.id):
+                    uses.add(node.id)
+                if node.id in funcs and node.id != func.name:
+                    calls.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                name = _dotted(node)
+                uses.update(p for p in OS_PREFIXES if name == p or name.startswith(p + "."))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if node.value != docstring and not node.value.isascii():
+                    uses.add("non-ASCII text")
+        return uses, calls
+
+    found = {}
+    for name, func in funcs.items():
+        if not any(_is_case_decorator(d) for d in func.decorator_list):
+            continue
+        seen, todo, uses = {name}, [name], set()
+        while todo:
+            more, calls = direct(funcs[todo.pop()])
+            uses |= more
+            todo += [c for c in calls - seen]
+            seen |= calls
+        if uses:
+            found[name] = sorted(uses)
+    return found
+
+
+def case_modules() -> list:
+    """Every module of src/test/openai_api_test that defines cases."""
+    if str(API_TESTS) not in sys.path:
+        sys.path.append(str(API_TESTS))
+    names = sorted(p.stem for p in API_TESTS.glob("test_*.py")
+                   if "flm_api.collect(" in p.read_text(encoding="utf-8"))
+    with contextlib.redirect_stdout(io.StringIO()):
+        return [importlib.import_module(n) for n in names]
+
+
+class ApiCaseTags(unittest.TestCase):
+    """Every API case says where CI runs it (flm_api.TIERS) and, if it
+    touches the OS, whether that makes it OS-sensitive."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.modules = case_modules()
+        cls.flm_api = importlib.import_module("flm_api")
+        cls.run_all = importlib.import_module("run_all")
+
+    def test_every_case_declares_a_tier(self) -> None:
+        missing = [f"{m.__name__}.{f.__name__}" for m in self.modules for f in m.CASES
+                   if not getattr(f, "tier_declared", False)]
+        self.assertEqual(missing, [], "give each @case a tier: @case(tier=\"core\"|\"variant\"|\"full\"); "
+                                      "a new case is full (nightly only) unless it must run on pull requests")
+
+    def test_run_all_runs_every_case_module_but_the_manual_ones(self) -> None:
+        manual = {"test_backend_metadata"}  # needs a GPU server; see its docstring
+        self.assertEqual({m.__name__ for m in self.run_all.MODULES},
+                         {m.__name__ for m in self.modules} - manual)
+
+    def test_cases_that_touch_the_os_say_whether_they_are_sensitive(self) -> None:
+        unreviewed = []
+        for module in self.modules:
+            uses = os_uses(Path(module.__file__))
+            for func in module.CASES:
+                why = uses.get(func.__name__)
+                if module.__name__ in OS_MODULES:
+                    why = (why or []) + [f"module {module.__name__}"]
+                if why and not func.sensitive and not func.os_reviewed:
+                    unreviewed.append(f"{module.__name__}.{func.__name__} ({', '.join(why)})")
+        self.assertEqual(unreviewed, [],
+                         "these cases use sockets, files, processes, signals or non-ASCII text: add "
+                         "sensitive=(\"os\",) (then a Windows job always runs them) or "
+                         "os_reviewed=\"why the OS does not matter\"")
+
+    def test_appendix_a_os_cases_are_tagged(self) -> None:
+        # The cases a Windows XRT job must always run, whatever their tier.
+        expected = {
+            "test_connections.dropped_streams_release_their_slot",
+            "test_connections.dropped_streams_before_first_chunk",
+            "test_connections.dropped_non_streaming_requests",
+            "test_connections.idle_and_malformed_connections",
+            "test_connections.closed_requests_and_errors_end_the_connection",
+            "test_connections.connections_are_reused_up_to_the_cap",
+            "test_connections.server_still_serves",
+            "test_connections.write_half_close_idle",
+            "test_connections.write_half_close_queued",
+            "test_http_safety.over_connection_cap_reply_follows_cors",
+            "test_request_id.log_join_under_concurrency",
+            "test_aux_endpoints.resident_prompt",
+            "test_device_load.device_load_snapshot",
+            "test_device_load.activity_belongs_to_the_serving_process",
+        }
+        got = {f"{m.__name__}.{f.__name__}" for m in self.modules for f in m.CASES if "os" in f.sensitive}
+        self.assertEqual(got, expected)
+
+    def test_the_usage_script_declares_a_tier(self) -> None:
+        self.assertIn(api.usage_tier(USAGE_SCRIPT), self.flm_api.TIERS)
+
+    def test_os_uses_follows_helpers_and_ignores_docstrings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test_x.py"
+            path.write_text(
+                "import socket\n"
+                "def helper():\n"
+                "    return socket.create_connection(('h', 1))\n"
+                "def reader(p):\n"
+                "    return open(p).read()\n"
+                "@case(tier='core')\n"
+                "def uses_helper(api):\n"
+                "    '''Docstring with ü is fine.'''\n"
+                "    helper()\n"
+                "@case\n"
+                "def plain(api):\n"
+                "    api.ok({})\n"
+                "@flm_api.case(tier='full')\n"
+                "def text(api):\n"
+                "    api.ok({'content': 'Hello 世界'})\n"
+                "@case(tier='full')\n"
+                "def logs(api):\n"
+                "    reader(os.path.join('a', 'b'))\n"
+                "def not_a_case():\n"
+                "    open('x')\n", encoding="utf-8")
+            self.assertEqual(os_uses(path), {
+                "uses_helper": ["socket"],
+                "text": ["non-ASCII text"],
+                "logs": ["open", "os.path"],
+            })
+
+
+class ApiCaseRunner(unittest.TestCase):
+    """flm_api's tier, sensitive and module selection, without a server."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        case_modules()
+        cls.flm_api = importlib.import_module("flm_api")
+
+    def _cases(self):
+        f = self.flm_api
+
+        @f.case(tier="core")
+        def a(api):
+            pass
+
+        @f.case(tier="variant", sensitive=("os",))
+        def b(api):
+            pass
+
+        @f.case(tier="full", sensitive=("runtime",))
+        def c(api):
+            pass
+
+        @f.case
+        def d(api):
+            pass
+
+        return [a, b, c, d]
+
+    def _run(self, **kw) -> tuple[list[str], object]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tally = self.flm_api.run_cases(self._cases(), SimpleNamespace(), **kw)
+        return [l.split()[1].rsplit(".", 1)[1] for l in out.getvalue().splitlines()], tally
+
+    def test_an_undeclared_tier_is_full(self) -> None:
+        d = self._cases()[3]
+        self.assertEqual((d.tier, d.tier_declared), ("full", False))
+        self.assertTrue(self._cases()[0].tier_declared)
+
+    def test_bad_tags_are_refused(self) -> None:
+        for kw in ({"tier": "nightly"}, {"scope": "job"}, {"sensitive": ("windows",)}):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                self.flm_api.case(**kw)
+
+    def test_selection(self) -> None:
+        for kw, expected in (
+            ({}, ["a", "b", "c", "d"]),
+            ({"tiers": ["core", "variant"]}, ["a", "b"]),
+            ({"tiers": ["core"], "sensitive": ["runtime"]}, ["a", "c"]),
+            ({"tiers": ["core"], "sensitive": ["os", "runtime"]}, ["a", "b", "c"]),
+            ({"sensitive": ["os"]}, ["b"]),
+            ({"tiers": ["full"]}, ["c", "d"]),
+            ({"tiers": ["core", "variant"], "only": "b"}, ["b"]),
+        ):
+            with self.subTest(kw=kw):
+                ran, tally = self._run(**kw)
+                self.assertEqual(ran, expected)
+                self.assertEqual(tally.passed, len(expected))
+
+    def test_result_lines_still_match_the_api_suite_parser(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.flm_api.run_cases(self._cases()[:2], SimpleNamespace(), tiers=["core"], sensitive=["os"])
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertIsNotNone(api.CASE_LINE.match(line), line)
+
+    def test_run_all_list_and_selection_header(self) -> None:
+        script = API_TESTS / "run_all.py"
+        listing = subprocess.run(
+            [sys.executable, str(script), "--list", "--sensitive", "os"],
+            capture_output=True, text=True, encoding="utf-8", cwd=str(API_TESTS), check=True).stdout
+        lines = listing.splitlines()
+        self.assertEqual(lines[-1], "14 cases")
+        self.assertTrue(all("sensitive=os" in l for l in lines[:-1]), listing)
+        bad = subprocess.run([sys.executable, str(script), "--list", "--tier", "nightly"],
+                             capture_output=True, text=True, cwd=str(API_TESTS))
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("not one of core, variant, full", bad.stderr)
+        listing = subprocess.run(
+            [sys.executable, str(script), "--list", "--modules", "test_device_load"],
+            capture_output=True, text=True, encoding="utf-8", cwd=str(API_TESTS), check=True).stdout
+        self.assertEqual(listing.splitlines()[-1], "3 cases")
+        # A model is still needed to run cases.
+        none = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
+                              cwd=str(API_TESTS))
+        self.assertNotEqual(none.returncode, 0)
+        # Nothing before the first module line becomes a case in the api suite.
+        self.assertIsNone(api.CASE_LINE.match("Selected 1 of 2 cases: tiers core, sensitive os, 1 of 1 modules"))
 
 
 if __name__ == "__main__":

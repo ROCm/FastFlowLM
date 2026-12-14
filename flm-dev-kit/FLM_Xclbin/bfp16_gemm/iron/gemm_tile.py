@@ -25,7 +25,7 @@ W_CONS = (1, 3)
 X_PROD, X_CONS = 4, 5
 Y_PROD, Y_CONS = 6, 7
 
-# memtile layout and locks; the host sequence programs the weight path on these
+# memtile layout and locks; the host sequence programs the weight path (and, built with --glu, y out) on these
 MT_Y_ADDR = 0
 MT_PANEL_ADDR = (65536, 294912)
 MT_Y_PROD = (0, 1, 2, 3)        # per core row, 4 strip credits
@@ -110,7 +110,7 @@ def gemm_pair(tile_e: tile_with_location, tile_o: tile_with_location, mctx: mlir
     _core_dma(tile_o, acc_o, x_o, w_o, locks_o)
 
 
-def gemm_memtile(tile: tile_with_location, mctx: mlir_context):
+def gemm_memtile(tile: tile_with_location, mctx: mlir_context, host_y_out: bool = False):
     mt = tile.tile
     y = aie.buffer(tile=mt, datatype=mctx.y_mem_ty, name=f"y_{tile.row}_{tile.col}", address=MT_Y_ADDR)
     for i in range(2):
@@ -142,13 +142,16 @@ def gemm_memtile(tile: tile_with_location, mctx: mlir_context):
                     lock_release(y_cons[r], 1)
                     aie.next_bd(block[first + (s + 1) % 4])
             first = chain + 1
-        # y out: the 4 row blocks of a round in row order, 64 rows x 128 columns each
-        chain = start(chain, aie.DMAChannelDir.MM2S, 2, first)
-        for r in range(4):
-            with block[first + r]:
-                lock_acquire(y_cons[r], 4)
-                dma_bd_compat(y, offset=8192 * r, len=8192)
-                lock_release(y_prod[r], 4)
-                aie.next_bd(block[first + (r + 1) % 4])
+        # y out (MM2S2). With host_y_out it has no descriptors here: the host sequence writes them per call, as bf16
+        # row blocks or (act 2) the bfp16 halves of the next product's x chunks.
+        if not host_y_out:
+            # the 4 row blocks of a round in row order, 64 rows x 128 columns each
+            chain = start(chain, aie.DMAChannelDir.MM2S, 2, first)
+            for r in range(4):
+                with block[first + r]:
+                    lock_acquire(y_cons[r], 4)
+                    dma_bd_compat(y, offset=8192 * r, len=8192)
+                    lock_release(y_prod[r], 4)
+                    aie.next_bd(block[first + (r + 1) % 4])
         with block[chain]:
             aie.EndOp()

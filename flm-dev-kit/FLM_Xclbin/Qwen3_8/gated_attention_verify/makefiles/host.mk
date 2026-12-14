@@ -39,6 +39,11 @@ CXX_FLAGS += -DVERBOSE=$(VERBOSE)
 # repeated here so `make host` works when host.mk is included standalone.
 L_TOKENS ?= 8
 CXX_FLAGS += -DL_TOKENS=$(L_TOKENS)
+ATTN_G ?= 1
+CXX_FLAGS += -DATTN_G=$(ATTN_G)
+# cpu_ref_common.hpp's golden geometry follows the model the kernel is built for.
+MODEL_TYPE ?= QWEN3_8_27B
+CXX_FLAGS += -DHOST_MODEL_$(MODEL_TYPE)=1
 
 LDFLAGS += -fopenmp
 LDFLAGS += -L/opt/xilinx/xrt/lib

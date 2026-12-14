@@ -1,16 +1,22 @@
 /// \file test_http_guard.cpp
-/// \brief http_guard.hpp: route normalization, the NPU route list against server.cpp's route table,
+/// \brief http_guard.hpp: route normalization, the NPU route list against server_routes.cpp's route table,
 ///        Origin/Host policy, CORS headers, and the 400s the Ollama-style handlers answer for a
 ///        missing or mistyped field. No NPU needed.
 #include "http_guard.hpp"
+#include "accelerator_queue.hpp"
 #include "openai_generation_params.hpp"
 
+#include <atomic>
+#include <barrier>
 #include <cstdio>
 #include <fstream>
 #include <regex>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 
 using namespace flm::http_guard;
 
@@ -36,6 +42,254 @@ bool is_400_for(const std::optional<ojson>& e, const char* param) {
     const bool code_ok = err["code"].is_number_integer() && err["code"].get<int>() == 400;
     const bool param_ok = param == nullptr ? true : (err["param"].is_string() && err["param"].get<std::string>() == param);
     return code_ok && param_ok && err["type"] == "invalid_request_error" && err["message"].is_string();
+}
+
+void test_device_queue() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    using Admission = Queue::Admission;
+    // Hold handoffs in a fake timer until the test explicitly delivers them.
+    std::vector<Queue::Task> timers;
+    Queue queue([&](Queue::Task task) { timers.push_back(std::move(task)); }, 2);
+    int keys[8]{};
+    std::vector<int> started;
+    auto add = [&](int id, Target target) {
+        return queue.admit(&keys[id], [target] { return target; }, [&, id, target](Target granted, bool deferred) {
+            CHECK(granted == target);
+            CHECK(deferred == (id == 1 || id == 3));
+            started.push_back(id);
+        });
+    };
+    CHECK(add(0, Target::npu) == Admission::run_now);
+    CHECK(add(1, Target::npu) == Admission::queued);
+    CHECK(add(3, Target::npu) == Admission::queued);
+    CHECK(add(4, Target::exclusive) == Admission::queue_full);
+    CHECK(add(2, Target::gpu) == Admission::run_now);  // even with a full NPU backlog
+    CHECK(queue.status().active == 2 && queue.status().queued == 2);
+    queue.complete(Target::npu);
+    queue.complete(Target::gpu);
+    CHECK(timers.size() == 1);
+    CHECK(add(5, Target::gpu) == Admission::run_now);  // peer unaffected by reserved handoff
+    if (timers.size() != 1) return;
+    timers[0]();
+    queue.complete(Target::npu);
+    CHECK(timers.size() == 2);
+    if (timers.size() != 2) return;
+    timers[1]();
+    queue.complete(Target::npu);
+    queue.complete(Target::gpu);
+    CHECK((started == std::vector<int>{0, 2, 5, 1, 3}));
+    CHECK(queue.status().active == 0 && queue.status().queued == 0 && timers.size() == 2);
+}
+
+void test_exclusive_fence_and_cancellation() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    using Admission = Queue::Admission;
+    Queue queue([](Queue::Task task) { task(); }, 3);
+    int keys[6]{};
+    auto resident = Target::npu;
+    std::vector<Target> started;
+    auto run = [&](Target target, bool) { started.push_back(target); };
+    auto npu = [] { return Target::npu; };
+    auto gpu = [] { return Target::gpu; };
+    auto exclusive = [] { return Target::exclusive; };
+    CHECK(queue.admit(&keys[0], npu, run) == Admission::run_now);
+    CHECK(queue.admit(&keys[1], gpu, run) == Admission::run_now);
+    CHECK(queue.admit(&keys[2], exclusive, run) == Admission::queued);
+    CHECK(queue.admit(&keys[3], [&] { return resident; }, run) == Admission::queued);
+    CHECK(queue.admit(&keys[4], gpu, run) == Admission::queued);
+    queue.cancel(&keys[4]);  // only waiting work can be removed by socket loss
+    queue.cancel(&keys[0]);  // active generator still owns its lease
+    queue.complete(Target::gpu);
+    CHECK(queue.status().active == 1 && queue.status().queued == 2);
+    CHECK(queue.admit(&keys[5], gpu, run) == Admission::queued);  // cannot barge past the switch
+    queue.complete(Target::npu);
+    CHECK(started.back() == Target::exclusive && queue.status().active == 1);
+    resident = Target::exclusive;  // replacement: no longer a warm hit on the original NPU
+    queue.complete(Target::exclusive);
+    CHECK(started.back() == Target::exclusive && queue.status().queued == 1);
+    queue.complete(Target::exclusive);
+    CHECK(started.back() == Target::gpu && queue.status().queued == 0);
+    queue.complete(Target::gpu);
+    CHECK((started == std::vector<Target>{Target::npu, Target::gpu, Target::exclusive,
+                                          Target::exclusive, Target::gpu}));
+    queue.set_capacity(0);
+    CHECK(queue.admit(&keys[0], npu, run) == Admission::run_now);
+    CHECK(queue.admit(&keys[1], npu, run) == Admission::queue_full);
+    CHECK(queue.admit(&keys[2], gpu, run) == Admission::run_now);
+    queue.complete(Target::gpu);
+    queue.complete(Target::npu);
+}
+
+void test_cancel_racing_device_release() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    Queue queue([](Queue::Task task) { task(); });
+    int keys[4];
+    for (int round = 0; round < 32; ++round) {
+        auto hold = [](Target, bool) {};
+        queue.admit(&keys[0], [] { return Target::npu; }, hold);
+        queue.admit(&keys[1], [] { return Target::gpu; }, hold);
+        std::atomic<unsigned> switches{0}, followers{0};
+        queue.admit(&keys[2], [] { return Target::exclusive; }, [&](Target target, bool) {
+            ++switches;
+            queue.complete(target);
+        });
+        queue.admit(&keys[3], [] { return Target::gpu; }, [&](Target target, bool) {
+            ++followers;
+            queue.complete(target);
+        });
+        std::barrier start(3);
+        auto release = [&](Target target) { start.arrive_and_wait(); queue.complete(target); };
+        std::thread a(release, Target::npu), b(release, Target::gpu);
+        start.arrive_and_wait();
+        queue.cancel(&keys[2]);
+        a.join();
+        b.join();
+        CHECK(switches <= 1 && followers == 1);
+        CHECK(queue.status().active == 0 && queue.status().queued == 0);
+    }
+}
+
+void test_dispatch_with_an_occupied_peer() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    using Admission = Queue::Admission;
+    Queue queue([](Queue::Task task) { task(); });
+    int keys[7]{};
+    std::vector<int> started;
+    auto add = [&](int id, Target target) {
+        return queue.admit(&keys[id], [target] { return target; }, [&, id](Target, bool) { started.push_back(id); });
+    };
+    CHECK(add(0, Target::exclusive) == Admission::run_now);
+    CHECK(add(1, Target::npu) == Admission::queued);
+    CHECK(add(2, Target::gpu) == Admission::queued);
+    queue.complete(Target::exclusive);
+    CHECK((started == std::vector<int>{0, 1, 2}));
+    CHECK(queue.status().active == 2 && queue.status().queued == 0);
+
+    CHECK(add(3, Target::npu) == Admission::queued);
+    CHECK(add(4, Target::gpu) == Admission::queued);
+    queue.complete(Target::gpu);  // skip the still-blocked NPU waiter
+    CHECK((started == std::vector<int>{0, 1, 2, 4}));
+    CHECK(queue.status().active == 2 && queue.status().queued == 1);
+    queue.complete(Target::gpu);
+    queue.complete(Target::npu);
+
+    CHECK(add(5, Target::exclusive) == Admission::queued);
+    CHECK(add(6, Target::gpu) == Admission::queued);
+    CHECK(queue.status().active == 1 && queue.status().queued == 2);
+    queue.cancel(&keys[5]);  // the NPU is still running; the fence no longer blocks GPU
+    CHECK((started == std::vector<int>{0, 1, 2, 4, 3, 6}));
+    CHECK(queue.status().active == 2 && queue.status().queued == 0);
+    queue.complete(Target::gpu);
+    queue.complete(Target::npu);
+    CHECK(queue.status().active == 0 && queue.status().queued == 0);
+}
+
+void test_exclusive_queue_drains_once() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    Queue::Task handoff;
+    Queue queue([&](Queue::Task task) { handoff = std::move(task); }, 3);
+    int keys[5]{};
+    std::vector<int> completed;
+    int idle_transitions = 0;
+    auto finish = [&](int id) {
+        completed.push_back(id);
+        queue.complete(Target::exclusive);
+        if (queue.status().active == 0) ++idle_transitions;
+    };
+    auto submit = [&](int id) {
+        return queue.admit(&keys[id], [] { return Target::exclusive; }, [&, id](Target, bool deferred) {
+            if (deferred) finish(id);
+        });
+    };
+    CHECK(submit(0) == Queue::Admission::run_now);
+    for (int id : {1, 2, 3}) CHECK(submit(id) == Queue::Admission::queued);
+    CHECK(submit(4) == Queue::Admission::queue_full);
+    finish(0);
+    while (handoff) {
+        auto next = std::exchange(handoff, {});
+        next();
+    }
+    CHECK((completed == std::vector<int>{0, 1, 2, 3}));
+    CHECK(idle_transitions == 1 && queue.status().active == 0 && queue.status().queued == 0);
+}
+
+void test_failed_lookup_falls_back_to_exclusive() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    std::vector<Target> started;
+    Queue queue([](Queue::Task task) { task(); });
+    int keys[3];
+    auto run = [&](Target target, bool) { started.push_back(target); };
+    auto unclassified = []() -> Target { throw std::runtime_error("catalog lookup failed"); };
+    queue.admit(&keys[0], [] { return Target::exclusive; }, run);
+    queue.admit(&keys[1], [] { return Target::npu; }, run);
+    queue.admit(&keys[2], unclassified, run);
+    // A failure after reserving the first waiter must still deliver it. The second
+    // waiter runs only when the normal exclusive handler can validate its request.
+    bool escaped = false;
+    try {
+        queue.complete(Target::exclusive);
+        CHECK(queue.status().active == 1 && queue.status().queued == 1);
+        queue.complete(Target::npu);
+        queue.complete(Target::exclusive);
+        queue.admit(&keys[2], unclassified, run);  // same fallback on immediate admission
+        queue.complete(Target::exclusive);
+    } catch (const std::exception&) {
+        escaped = true;
+    }
+    CHECK(!escaped);
+    CHECK((started == std::vector<Target>{Target::exclusive, Target::npu, Target::exclusive, Target::exclusive}));
+    CHECK(queue.status().active == 0 && queue.status().queued == 0);
+}
+
+void test_try_acquire_exclusive_and_busy_state() {
+    using Queue = AcceleratorRequestCoordinator;
+    using Target = Queue::Target;
+    using Admission = Queue::Admission;
+    std::vector<Queue::Task> timers;
+    Queue queue([&](Queue::Task task) { timers.push_back(std::move(task)); }, 3);
+    int keys[4]{};
+    std::vector<int> started;
+    auto run = [&](int id) { return [&, id](Target, bool) { started.push_back(id); }; };
+
+    // Idle: busy_state all false; try_acquire_exclusive succeeds.
+    auto st = queue.busy_state();
+    CHECK(!st.npu && !st.gpu && !st.exclusive && st.active == 0 && st.queued == 0);
+    CHECK(queue.try_acquire_exclusive());
+    st = queue.busy_state();
+    CHECK(st.npu && st.gpu && st.exclusive && st.active == 1);
+    // Second try_acquire fails while exclusive decision turn is held.
+    CHECK(!queue.try_acquire_exclusive());
+    // Chat request queues behind held exclusive decision turn; no overlap.
+    CHECK(queue.admit(&keys[0], [] { return Target::npu; }, run(0)) == Admission::queued);
+    CHECK(started.empty());
+    // Releasing decision turn reserves the queued NPU handoff; try_acquire must NOT overtake handoff!
+    queue.complete(Target::exclusive);
+    CHECK(timers.size() == 1);
+    CHECK(!queue.try_acquire_exclusive());
+    st = queue.busy_state();
+    CHECK(st.npu && !st.gpu);
+    timers[0]();
+    CHECK(started == std::vector<int>{0});
+    CHECK(!queue.try_acquire_exclusive());
+    queue.complete(Target::npu);
+
+    // Active GPU blocks try_acquire_exclusive and sets gpu=true, npu=false.
+    CHECK(queue.admit(&keys[1], [] { return Target::gpu; }, run(1)) == Admission::run_now);
+    st = queue.busy_state();
+    CHECK(!st.npu && st.gpu && !st.exclusive);
+    CHECK(!queue.try_acquire_exclusive());
+    queue.complete(Target::gpu);
+
+    // Back to idle: try_acquire_exclusive succeeds again.
+    CHECK(queue.try_acquire_exclusive());
+    queue.complete(Target::exclusive);
+    CHECK(queue.status().active == 0 && queue.status().queued == 0);
 }
 
 void test_route_path() {
@@ -66,6 +320,8 @@ void test_engine_routes_take_npu_queue() {
     const std::set<std::string> engine = {"handle_generate", "handle_chat", "handle_embeddings",
         "handle_openai_chat_completion", "handle_openai_responses", "handle_anthropic_messages", "handle_openai_completion", "handle_openai_audio_transcriptions",
         "handle_systemone"};
+    // Routes that optionally acquire a non-blocking exclusive decision turn without globally queueing on the NPU.
+    const std::set<std::string> optional_decision = {"handle_openai_route"};
     const std::set<std::string> no_engine = {"handle_show", "handle_ps", "handle_models", "model_inventory", "health", "prompt_diagnostic",
         "handle_version", "handle_pull", "handle_systemone_models"};
 
@@ -100,7 +356,7 @@ void test_engine_routes_take_npu_queue() {
         std::smatch c;
         if (!std::regex_search(body, c, call)) continue;  // inline handler (cancel, npu/status): no engine
         const std::string handler = c[1];
-        const bool known = engine.count(handler) || no_engine.count(handler);
+        const bool known = engine.count(handler) || optional_decision.count(handler) || no_engine.count(handler);
         if (!known) std::printf("  unknown handler %s: add it to one of the sets in this test\n", handler.c_str());
         CHECK(known);
         for (const auto& path : paths) {
@@ -108,6 +364,9 @@ void test_engine_routes_take_npu_queue() {
                 ++engine_routes;
                 if (!requires_npu_access(method, path)) std::printf("  %s %s calls %s but skips the NPU queue\n", method.c_str(), path.c_str(), handler.c_str());
                 CHECK(requires_npu_access(method, path));
+            } else if (optional_decision.count(handler)) {
+                // Dry-run routing tries a non-blocking exclusive decision turn only when d3 can change the winner.
+                CHECK(!requires_npu_access(method, path));
             } else if (no_engine.count(handler)) {
                 CHECK(!requires_npu_access(method, path));
             }
@@ -116,6 +375,7 @@ void test_engine_routes_take_npu_queue() {
     CHECK(engine_routes >= 9);
     CHECK(requires_npu_access("POST", "/api/embeddings"));
     CHECK(requires_npu_access("POST", "/v1/messages"));
+    CHECK(!requires_npu_access("POST", "/v1/route"));
     CHECK(!requires_npu_access("POST", "/v1/messages/count_tokens"));
     CHECK(!requires_npu_access("GET", "/api/embeddings"));
     CHECK(!requires_npu_access("POST", "/api/show"));
@@ -335,6 +595,13 @@ void test_required_fields() {
 }  // namespace
 
 int main() {
+    test_device_queue();
+    test_exclusive_fence_and_cancellation();
+    test_cancel_racing_device_release();
+    test_dispatch_with_an_occupied_peer();
+    test_exclusive_queue_drains_once();
+    test_failed_lookup_falls_back_to_exclusive();
+    test_try_acquire_exclusive_and_busy_state();
     test_route_path();
     test_engine_routes_take_npu_queue();
     test_origins();

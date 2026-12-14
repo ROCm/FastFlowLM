@@ -995,6 +995,79 @@ class Redirects(unittest.TestCase):
         self.assertEqual([p for p, _ in seen], [f"/repos/{REPO}/actions/runs/1"])
 
 
+class Retries(unittest.TestCase):
+    """A server error or a dropped connection is retried; a client error is
+    an answer. GitHub answered a 73-job run's jobs list with 502s."""
+
+    def serve(self, codes: list[int]) -> tuple["ds.Api", list[str]]:
+        import http.server
+        import threading
+        seen, codes = [], list(codes)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                code = codes.pop(0) if codes else 200
+                body = b'{"jobs": [{"id": 7}]}' if code == 200 else b"{}"
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        sleep = mock.patch.object(ds.time, "sleep")
+        self.sleeps = sleep.start()
+        self.addCleanup(sleep.stop)
+        return ds.Api(REPO, "secret", base=f"http://127.0.0.1:{server.server_port}"), seen
+
+    def test_server_errors_are_retried(self):
+        api, seen = self.serve([502, 503])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(api.jobs("1"), [{"id": 7}])
+        self.assertEqual(len(seen), 3)
+        self.assertEqual([c.args[0] for c in self.sleeps.call_args_list], list(ds.RETRY_PAUSES[:2]))
+        self.assertIn("HTTP 502; retrying", err.getvalue())
+
+    def test_a_client_error_is_not_retried(self):
+        api, seen = self.serve([404])
+        with self.assertRaisesRegex(ds.SwapError, "HTTP 404"):
+            api.run("1")
+        self.assertEqual(len(seen), 1)
+        self.sleeps.assert_not_called()
+
+    def test_gives_up_after_the_last_pause(self):
+        api, seen = self.serve([502] * (len(ds.RETRY_PAUSES) + 1))
+        with contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaisesRegex(ds.SwapError, r"actions/runs/1: HTTP 502$"):
+            api.run("1")
+        self.assertEqual(len(seen), len(ds.RETRY_PAUSES) + 1)
+
+    def test_a_dropped_connection_is_retried(self):
+        calls = []
+
+        def attempt():
+            calls.append(1)
+            if len(calls) == 1:
+                raise ConnectionResetError("reset by peer")
+            return "ok"
+        with mock.patch.object(ds.time, "sleep"), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ds._retrying("x", attempt), "ok")
+        self.assertEqual(len(calls), 2)
+
+    def test_a_swap_error_is_not_retried(self):
+        def attempt():
+            raise ds.SwapError("artifact 1: larger than 10 bytes")
+        with mock.patch.object(ds.time, "sleep") as sleep, self.assertRaises(ds.SwapError):
+            ds._retrying("x", attempt)
+        sleep.assert_not_called()
+
+
 class Targets(unittest.TestCase):
     def test_symlinked_directory_is_refused(self):
         tmp = Path(tempfile.mkdtemp())
@@ -1175,8 +1248,28 @@ class Wiring(unittest.TestCase):
                      # waiting for nothing.
                      "    needs: [changes, devkit-engines, devkit-xclbins]"):
             self.assertIn(line, stage)
-        for job in ("devkit-engines-main", "devkit-xclbins-main"):
-            self.assertIn("github.event_name != 'pull_request'", jobs[job])
+        for job, area in (("devkit-engines-main", "dll"), ("devkit-xclbins-main", "xclbin")):
+            with self.subTest(job=job):
+                self.assertIn("github.event_name != 'pull_request'", jobs[job])
+                # Nightly always; a push or dispatch only when it selects
+                # the area (a dispatch selects every area), not every push.
+                self.assertIn("github.event_name == 'schedule'", jobs[job])
+                self.assertIn(f"contains(format(',{{0}},', needs.changes.outputs.devkit-areas), ',{area},')",
+                              jobs[job])
+                self.assertNotIn("github.event_name == 'push'", jobs[job])
+        # smolvla-package.yml takes its bitstreams from the newest run whose
+        # devkit-xclbins-main build shards and assemble job all succeeded
+        # (assemble also runs after a failed shard, with a partial tree),
+        # whatever the run's conclusion (the nightly's often fails on a
+        # product test), and checks SmolVLA's kernels are all there.
+        smolvla = (dc.REPO_ROOT / ".github/workflows/smolvla-package.yml").read_text(encoding="utf-8")
+        self.assertIn('"devkit-xclbins-main / assemble"', smolvla)
+        self.assertIn('"devkit-xclbins-main / build (shard "', smolvla)
+        self.assertIn('all(j["conclusion"] == "success" for j in mine)', smolvla)
+        self.assertIn('["models"]["smolvla:500m"]', smolvla)
+        self.assertNotIn("status=success", smolvla)
+        xclbins = dc._jobs((dc.REPO_ROOT / ".github/workflows/devkit-xclbins.yml").read_text(encoding="utf-8"))
+        self.assertIn("assemble", xclbins)
         for job in ("build-lin-xrt-portable", "build-lin-hrx-deb", "build-win-xrt", "build-win-source"):
             with self.subTest(job=job):
                 self.assertIn("    needs: [changes, devkit-stage]", jobs[job])

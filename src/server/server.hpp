@@ -25,3 +25,7 @@ class model_list;
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args,
                                             flm_rt::device* npu_device);
 
+/// Validate --auto-model / --auto-models against the model catalog; throws std::invalid_argument on error.
+std::vector<std::string> validate_auto_model_config(const model_list& models, const program_args_t& args,
+                                                    int effective_ctx_length);
+

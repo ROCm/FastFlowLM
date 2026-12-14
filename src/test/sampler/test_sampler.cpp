@@ -77,6 +77,46 @@ void TestGreedyTieTakesTheSmallestId() {
     }
 }
 
+void TestMaskedGreedyTieAfterPenalties() {
+    constexpr int vocab = 19;
+    const Entries entries{
+        {1, 20.0f}, {7, 6.0f}, {8, 5.0f}, {12, std::numeric_limits<float>::quiet_NaN()}, {18, 5.0f},
+    };
+    auto bf16_row = logits_of(vocab, entries);
+    std::vector<float> fp32_row(vocab);
+    for (int id = 0; id < vocab; ++id) {
+        fp32_row[id] = bf16_row[id];
+    }
+
+    auto config = config_of(1, 0.0f);
+    config.repeat_last_n = 16;
+    config.pre_penalty = 1.0f;
+    const std::vector<uint32_t> allowed{(1u << 7) | (1u << 8) | (1u << 12) | (1u << 18)};
+    const std::vector<uint32_t> disallowed{0u};
+    Sampler bf16_sampler(vocab, config), fp32_sampler(vocab, config);
+    CHECK(bf16_sampler.sample(bf16_row, &allowed) == 7, "BF16 selects the first allowed maximum");
+    CHECK(fp32_sampler.sample(fp32_row.data(), &allowed) == 7, "FP32 selects the first allowed maximum");
+    CHECK(bf16_sampler.sample(bf16_row, &allowed) == 7, "BF16 ties after applying the presence penalty");
+    CHECK(fp32_sampler.sample(fp32_row.data(), &allowed) == 7, "FP32 ties after applying the presence penalty");
+    CHECK(bf16_sampler.sample(bf16_row, &disallowed) == 0, "BF16 preserves the empty-mask fallback");
+    CHECK(fp32_sampler.sample(fp32_row.data(), &disallowed) == 0, "FP32 preserves the empty-mask fallback");
+
+    config.repeat_last_n = 0;
+    for (float first : {-0.0f, 0.0f}) {
+        const float later = -first;
+        auto zeros = logits_of(vocab, {{7, first}, {8, later}, {15, later}, {18, later}});
+        std::vector<float> float_zeros(vocab);
+        for (int id = 0; id < vocab; ++id) {
+            float_zeros[id] = zeros[id];
+        }
+        Sampler bf16_tie(vocab, config), fp32_tie(vocab, config);
+        CHECK(bf16_tie.sample(zeros, &allowed) == 7, "BF16 picks the earliest signed zero");
+        CHECK(fp32_tie.sample(float_zeros.data(), &allowed) == 7, "FP32 picks the earliest signed zero");
+        CHECK(std::signbit(bf16_tie.top_k_logits.front().logits) == std::signbit(first), "BF16 keeps the winning zero's sign");
+        CHECK(std::signbit(fp32_tie.top_k_logits.front().logits) == std::signbit(first), "FP32 keeps the winning zero's sign");
+    }
+}
+
 // top_k <= 0 means no top-k (vLLM and llama.cpp); what is set at the sampler must never leave the previous token's
 // candidates in place, nor crash.
 void TestTopKOfZeroOrBelowIsOffAndLeavesNoStaleCandidates() {
@@ -796,6 +836,7 @@ int main(int argc, char** argv) {
     const std::string only = argc > 1 ? argv[1] : "";
     const std::vector<std::pair<const char*, std::function<void()>>> tests = {
         {"TestGreedyTieTakesTheSmallestId", TestGreedyTieTakesTheSmallestId},
+        {"TestMaskedGreedyTieAfterPenalties", TestMaskedGreedyTieAfterPenalties},
         {"TestTopKOfZeroOrBelowIsOffAndLeavesNoStaleCandidates", TestTopKOfZeroOrBelowIsOffAndLeavesNoStaleCandidates},
         {"TestSamplerBuiltWithAnOutOfRangeTopKDoesNotCrash", TestSamplerBuiltWithAnOutOfRangeTopKDoesNotCrash},
         {"TestTinyTemperatureIsGreedy", TestTinyTemperatureIsGreedy},
