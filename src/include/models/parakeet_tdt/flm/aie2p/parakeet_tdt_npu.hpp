@@ -47,22 +47,22 @@ public:
     /// the sample rate transcribe() takes
     static constexpr int sample_rate = 16000;
 
-    /// \param samples mono, 16 kHz, [-1, 1]
-    /// \param on_chunk called with each chunk as soon as it is transcribed (optional)
-    /// \param cancelled polled between decoder steps (optional): true stops, and the chunks so far are returned
-    /// \return the chunks in order; the transcript is their texts joined with a space
-    std::vector<chunk> transcribe(const float* samples, size_t n, const options& opt,
-                                  const std::function<void(const chunk&)>& on_chunk = {},
-                                  const std::function<bool()>& cancelled = {});
-
-    /// seconds spent in the last transcribe(): features, encoder (with the joint's encoder projection), decoder
+    /// seconds spent in one transcribe(): features, encoder (with the joint's encoder projection), decoder
     struct timing {
         double features = 0, encoder = 0, decoder = 0;
         int frames = 0;   ///< encoder frames
         int steps = 0;    ///< decoder steps (joint evaluations)
         int tokens = 0;   ///< emitted tokens (predictor steps)
     };
-    timing last_timing() const;
+
+    /// \param samples mono, 16 kHz, [-1, 1]
+    /// \param on_chunk called with each chunk as soon as it is transcribed (optional)
+    /// \param cancelled polled between decoder steps (optional): true stops, and the chunks so far are returned
+    /// \param timing_out this call's timing (optional; calls from several threads each get their own)
+    /// \return the chunks in order; the transcript is their texts joined with a space
+    std::vector<chunk> transcribe(const float* samples, size_t n, const options& opt,
+                                  const std::function<void(const chunk&)>& on_chunk = {},
+                                  const std::function<bool()>& cancelled = {}, timing* timing_out = nullptr);
 
 private:
     struct Impl;

@@ -91,6 +91,7 @@ ParakeetASR::result ParakeetASR::transcribe(const std::vector<uint8_t>& audio, c
     r.duration = (double)n / parakeet_tdt_npu::sample_rate;
     parakeet_tdt_npu::options opt;
     opt.timestamps = timed;
+    parakeet_tdt_npu::timing t;
     engine_->transcribe(pcm.samples.data(), n, opt, [&](const parakeet_tdt_npu::chunk& c) {
         const std::string text = trim(c.text);
         if (!text.empty()) r.text += (r.text.empty() ? "" : " ") + text;
@@ -107,8 +108,7 @@ ParakeetASR::result ParakeetASR::transcribe(const std::vector<uint8_t>& audio, c
             if (on_segment) on_segment(s);
             r.segments.push_back(std::move(s));
         }
-    }, cancelled);
-    const auto t = engine_->last_timing();
+    }, cancelled, &t);
     header_print("FLM", "Parakeet-TDT: " << r.duration << " s of audio, " << t.tokens << " tokens: features " << t.features
                  << " s, encoder " << t.encoder << " s, decoder " << t.decoder << " s");
     return r;

@@ -485,14 +485,13 @@ int run_bench_api(const args& a) {
     for (int it = 0; it <= a.iters; it++) {
         if (a.gap_s > 0 && it > 0) std::this_thread::sleep_for(std::chrono::duration<double>(a.gap_s));
         const auto t0 = clk::now();
-        const auto ch = P.transcribe(x.data(), x.size(), parakeet_tdt_npu::options{});
+        const auto ch = P.transcribe(x.data(), x.size(), parakeet_tdt_npu::options{}, {}, {}, &tm);
         const double wall = since(t0);
         std::string text;
         for (const auto& c : ch) text += c.text + "|";
         if (it == 0) text0 = text;
         else if (text != text0) throw std::runtime_error("transcribe() gave another text on repeat " + std::to_string(it));
         chunks = (int)ch.size();
-        tm = P.last_timing();
         if (it == 0) continue;
         v["wall"].push_back(wall);
         v["features"].push_back(tm.features);
@@ -529,7 +528,8 @@ int run_api(const args& a) {
         if (!a.only.empty() && !a.only.count(id)) continue;
         if (a.limit >= 0 && done >= a.limit) break;
         const std::vector<float> x = read_audio(id, item["path"], a.audio_dir);
-        const auto chunks = P.transcribe(x.data(), x.size(), parakeet_tdt_npu::options{});
+        parakeet_tdt_npu::timing t;
+        const auto chunks = P.transcribe(x.data(), x.size(), parakeet_tdt_npu::options{}, {}, {}, &t);
         std::string text;
         std::vector<std::string> cids;
         json words = json::array();
@@ -541,7 +541,6 @@ int run_api(const args& a) {
         tx << json{{"id", id}, {"set", item["set"]}, {"chunks", cids}, {"text", text}}.dump() << "\n";
         wd << json{{"id", id}, {"words", words}}.dump() << "\n";
         done++;
-        const auto t = P.last_timing();
         std::fprintf(stderr, "[%d] %s: features %.3f, encoder %.3f, decoder %.3f s, %d steps\n", done, id.c_str(), t.features, t.encoder, t.decoder, t.steps);
     }
     return 0;

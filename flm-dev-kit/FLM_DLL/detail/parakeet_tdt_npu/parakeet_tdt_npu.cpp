@@ -90,7 +90,6 @@ struct parakeet_tdt_npu::Impl {
     bool pipeline = false;   // host decoder of chunk i on a second thread while chunk i + 1 is encoded
     std::unique_ptr<parakeet_tdt_tokenizer> tok;
     double frame_s = 0.08;   // seconds per encoder frame
-    timing t;
     // the part whose command got stuck: kept (never used again) because the array may still use its buffers
     std::unique_ptr<parakeet_tdt_enc_npu> stuck_enc;
     std::unique_ptr<parakeet_tdt_dec_npu> stuck_dec;
@@ -182,14 +181,13 @@ std::string parakeet_tdt_npu::decoder(std::string* why_not_npu) const {
     return impl_->dec_npu ? std::string("npu (") + parakeet_tdt_dec_npu::name(impl_->dec_npu->which()) + ")" : "host";
 }
 
-parakeet_tdt_npu::timing parakeet_tdt_npu::last_timing() const { return impl_->t; }
-
 std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* samples, size_t n, const options& opt,
                                                                   const std::function<void(const chunk&)>& on_chunk,
-                                                                  const std::function<bool()>& cancelled) {
+                                                                  const std::function<bool()>& cancelled, timing* timing_out) {
     Impl& I = *impl_;
     std::lock_guard<std::mutex> lock(I.mu);
-    I.t = {};
+    timing t;
+    if (timing_out) *timing_out = t;
     std::vector<chunk> out;
     if (n == 0) return out;
     const int blank = I.dec->config().blank;
@@ -223,8 +221,8 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
         return host_decode(joint_enc, frames);
     };
     auto finish = [&](chunk& c, const decoded& d) {
-        I.t.decoder += d.secs;
-        I.t.steps += (int)d.steps.size();
+        t.decoder += d.secs;
+        t.steps += (int)d.steps.size();
         std::vector<int> ids, ts, ds;
         for (const auto& s : d.steps)
             if (s.token != blank) {
@@ -232,7 +230,7 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
                 ts.push_back(s.t);
                 ds.push_back(s.duration);
             }
-        I.t.tokens += (int)ids.size();
+        t.tokens += (int)ids.size();
         c.text = strip(I.tok->decode(ids));
         if (opt.timestamps)
             for (const auto& w : I.tok->words(ids, ts, ds))
@@ -250,7 +248,7 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
         auto t0 = clk::now();
         const std::vector<float> f = I.mel->features(samples + b, e - b);
         const int frames = I.mel->frames(e - b);
-        I.t.features += since(t0);
+        t.features += since(t0);
         t0 = clk::now();
         parakeet_tdt_encoder::output o;
         bool done = false;
@@ -272,8 +270,8 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
             }
         }
         if (!done) I.enc->encode(f.data(), frames, o);
-        I.t.encoder += since(t0);
-        I.t.frames += o.frames;
+        t.encoder += since(t0);
+        t.frames += o.frames;
         if (I.pipeline) {
             // the previous chunk's host decoding ran while this chunk was encoded; this chunk's runs during the next encode
             decoded prev;
@@ -295,5 +293,6 @@ std::vector<parakeet_tdt_npu::chunk> parakeet_tdt_npu::transcribe(const float* s
         const decoded d = pending.get();
         if (!(cancelled && cancelled())) finish(pending_c, d);
     }
+    if (timing_out) *timing_out = t;
     return out;
 }
