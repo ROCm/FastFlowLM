@@ -2188,6 +2188,18 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.reach_hipep(f"{shared_gpu[0]}{more}: shared code or CI on the oga-hipep path (HIPEP_SHARED), "
                       "which Test Windows HIPEP tests")
 
+    add_catalog_files(d, code, git, head_catalog_text, head_catalog)
+    drop_unlisted_families(d, head_catalog)
+    add_asr(d, [f for f in code if ASR_ONLY.match(f)], [f for f in code if ASR_SHARED.match(f)], git)
+    return d
+
+
+def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_catalog_text: Optional[str],
+                      head_catalog: dict[str, dict]) -> None:
+    """What a change to the catalog files among the changed product files
+    selects: the families, oga-hipep entries and new weights of the entries
+    it changed (model_list.json, model_info.json), or every suite when the
+    two sides cannot be compared. ci_select.py calls it too."""
     if MODEL_LIST in code:
         base_text = git.show("base", MODEL_LIST) if git else None
         base = load_catalog(base_text)
@@ -2223,8 +2235,10 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             add_catalog_change(d, MODEL_INFO, fams, gpu, head_catalog, "no family")
             d.add_new_downloads(MODEL_INFO, *split_downloads(ids, head_catalog), head_catalog)
 
-    # A family the head catalog lacks (removed, or never listed) has no model
-    # the plan could run.
+
+def drop_unlisted_families(d: Decision, head_catalog: dict[str, dict]) -> None:
+    """A family the head catalog lacks (removed, or never listed) has no
+    model the plan could run."""
     if head_catalog:
         known = {family_of(e) for e in head_catalog.values()}
         gone = d.families - known
@@ -2232,8 +2246,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             d.families -= gone
             d.reasons.append(f"not in the head catalog, so not tested: {', '.join(sorted(gone))}")
 
-    asr = [f for f in code if ASR_ONLY.match(f)]
-    shared = [f for f in code if ASR_SHARED.match(f)]
+
+def add_asr(d: Decision, asr: list[str], shared: list[str], git: Optional[Git]) -> None:
+    """asr_full for the changed speech-only files (asr), or for the shared
+    server files (shared) when a changed line of theirs is about audio or
+    speech, or cannot be read."""
     if asr:
         d.asr_full = True
         d.reasons.append(f"ASR-only file(s) changed, e.g. {asr[0]}: whole ASR set")
@@ -2250,11 +2267,10 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
                                  f"{words[0][:100]}")
             else:
                 d.reasons.append(f"{', '.join(shared)} changed, but no changed line is about audio")
-    return d
 
 
 def after_swap(d: Decision, git, head_catalog_text: Optional[str],
-               engines: Optional[DevkitEngines], repo: Path = REPO_ROOT) -> None:
+               engines: Optional[DevkitEngines], repo: Path = REPO_ROOT, decide_fn=None) -> None:
     """A push after a swap commit (a review fix, a merge of main): the
     base...head diff still holds the dev-kit source the swap came from, but
     when nothing a dev-kit build reads changed since the newest swap commit
@@ -2262,14 +2278,16 @@ def after_swap(d: Decision, git, head_catalog_text: Optional[str],
     would rebuild bytes that differ from the swapped ones (kernel builds and
     Windows DLLs are not byte-reproducible) and ask for another swap. A swap
     commit that does not verify fails devkit_swap.py check, which keeps its
-    binaries out whatever this says."""
+    binaries out whatever this says. decide_fn decides the files changed
+    since the swap: decide by default (ci_select.py passes its own)."""
     swap = git.last_swap()
     if not swap:
         return
     files = git.files_since(swap)
     if files is None:
         return
-    since = decide(files, None, head_catalog_text, engines, engine_library_files(engines, repo), repo)
+    since = (decide_fn or decide)(files, None, head_catalog_text, engines,
+                                  engine_library_files(engines, repo), repo)
     if not since.devkit_stage():
         d.keep_swap(swap, since)
     elif since.devkit_runtimes == ("hrx",) and d.devkit_runtimes != ("hrx",):
