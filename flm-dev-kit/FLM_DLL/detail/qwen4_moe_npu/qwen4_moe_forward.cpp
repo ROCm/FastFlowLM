@@ -841,10 +841,10 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
     // the backend's x as bfp16 A tiles (xq, nb 16-row blocks per k tile), else as bf16 (xb): no fp32 copies of x or the gate
     uint32_t nb = 0, rg = 16;
     u8* const xq = mm ? mm->hc_xq(T, nb, rg) : nullptr;
-    // byte offset of token t, column col (a multiple of 8) in xq
+    // byte offset of token t, column col (a multiple of 8) in xq: k chunks of kc columns, each kc / 8 blocks of 8
     auto xq_off = [nb, rg](uint32_t t, uint32_t col) {
         const uint32_t kc = 32 * rg;
-        return (((size_t)(col / kc) * nb + t / rg) * 32 + col % kc / 8) * (rg * q4m_xbfp::XB_ROW8) + t % rg * q4m_xbfp::XB_ROW8;
+        return (((size_t)(col / kc) * nb + t / rg) * (kc / 8) + col % kc / 8) * (rg * q4m_xbfp::XB_ROW8) + t % rg * q4m_xbfp::XB_ROW8;
     };
     u16* const xb = mm && !xq ? mm->hc_x(T) : nullptr;
     static const bool tracing = std::getenv("Q4M_TRACE") != nullptr;
