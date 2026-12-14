@@ -520,7 +520,11 @@ def cmd_find_build(args) -> int:
         write_outputs({"ok": "false", "run-id": str(run["id"]),
                        "reason": f"Build and Test run {run['id']} uploaded no portable package"})
         return 0
-    if engines == "skipped" and not plan["xclbins"]:
+    # A push run on main that touched no dev-kit area (devkit-engines is a
+    # pull request job; devkit-xclbins-main builds on a push only when it
+    # touches the kernels) benches its packages as built: what main ships
+    # at that commit. Any other run with nothing built benches nothing.
+    if engines == "skipped" and not plan["xclbins"] and not main_push_run(run, repo=args.repo):
         write_outputs({"ok": "false", "run-id": str(run["id"]),
                        "reason": f"Build and Test run {run['id']} built no dev-kit engines or kernels"})
         return 0

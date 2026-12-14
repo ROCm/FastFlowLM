@@ -89,7 +89,8 @@ name: Dev-kit Bench
 # whose artifacts are looked up and checked across runs, with the
 # rules the call uses (a runtime whose dev-kit engines failed or whose
 # libraries are gone is left out; a run that built no dev-kit engines or
-# kernels benches nothing); models replaces the selection, which otherwise is
+# kernels benches nothing, except a push run on main, which then benches its
+# packages as built, i.e. what main ships at that commit); models replaces the selection, which otherwise is
 # the nightly's (16 of the assigned set in turns: which families or kernels
 # that run's change touched is not known here, so name the models when
 # re-benching a pull request); runtimes (e.g. lin-xrt,lin-hrx,win-xrt);
