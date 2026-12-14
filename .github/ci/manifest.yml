@@ -139,10 +139,12 @@ rules:
              ".github/workflows/model-extension-build.yml",
              ".github/actions/{detect-changes,install-package,lin-build,npu-test,win-build}/**",
              ".github/actions/devkit-{assemble-xclbins,build-lib-lin,build-lib-win,build-xclbins}/**",
+             ".github/actions/devkit-{build-lib-assemble,build-lib-check}/**",
              ".github/actions/devkit-{overlay-package,stage-apply,xclbin-plan}/**",
              ".github/script/ci/{aie_image_hash,changes,check_sampler_defaults,devkit_assemble_xclbins}.py",
              ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
              ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
+             ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json}",
              ".github/script/ci/package_plan.py"], impact: workflow}
   # No catch-all for .github/workflows/: a new workflow matches no rule
   # until it is named here or in the ci-unit rule above (one Build and Test
@@ -319,8 +321,8 @@ also:
              ".github/actions/{detect-changes,devkit*}/**", ".github/script/ci/**"],
      unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**"], add: [devkit-ci]}
   - {paths: [".github/workflows/devkit-engines.yml", ".github/actions/devkit-build-lib-*/**",
-             ".github/script/ci/{devkit_symbol_clash.py,setup_windows_deps.ps1}", ".github/windows-deps/**"],
-     add: [engine-build-ci]}
+             ".github/script/ci/{devkit_symbol_clash.py,devkit_engine_shards.py,devkit_engine_seconds.json}",
+             ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [engine-build-ci]}
   # Product files the dev kit builds from (DEVKIT_FROM_PRODUCT). A library
   # an engines.json unit builds is the dev kit's output, not an input.
   - {paths: ["src/lib/xrt/{libaiebu.a,aiebu_static.lib}"], add: [devkit-link],
