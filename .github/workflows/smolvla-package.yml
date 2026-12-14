@@ -86,7 +86,9 @@ jobs:
         run: |
           set -euo pipefail
           S=flm-dev-kit/FLM_Pybind/SmolVLA
-          export PATH=$HOME/.local/bin:$PATH; command -v uv >/dev/null || python3 -m pip install -q --user --break-system-packages uv; PY=$(command -v python3.12 || true); if [ -z "$PY" ]; then uv venv --python 3.12 --seed "$S/.venv"; else "$PY" -m venv "$S/.venv"; fi; "$S/.venv/bin/python" --version
+          # A pip older than 23.0.1 (one runner's python3) has no
+          # --break-system-packages, and needs none: it predates the guard.
+          export PATH=$HOME/.local/bin:$PATH; command -v uv >/dev/null || python3 -m pip install -q --user --break-system-packages uv || python3 -m pip install -q --user uv; PY=$(command -v python3.12 || true); if [ -z "$PY" ]; then uv venv --python 3.12 --seed "$S/.venv"; else "$PY" -m venv "$S/.venv"; fi; "$S/.venv/bin/python" --version
           "$S/.venv/bin/python" -m pip install -q --upgrade pip
           "$S/.venv/bin/python" -m pip install -q --extra-index-url https://download.pytorch.org/whl/cpu torch numpy safetensors pybind11 setuptools wheel build
       - name: Stage CI-built bitstreams
