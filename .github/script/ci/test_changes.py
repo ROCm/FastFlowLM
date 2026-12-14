@@ -520,6 +520,9 @@ class Cli(unittest.TestCase):
             (".github/script/npu_test/assets/d3_goldens.jsonl",): "decision",
             (".github/script/npu_test/suites/serving.py",): "serving",
             ("src/test/openai_api_test/test_errors.py",): "api",
+            # The rerank suite runs test_rerank.py, which run_all.py leaves out.
+            ("src/test/openai_api_test/test_rerank.py",): "rerank",
+            (".github/script/npu_test/suites/rerank.py",): "rerank",
             ("src/lib/xrt/libqwen3_npu.so",): "chat,prefix_cache,api",
             # The oga-hipep backend alone runs no NPU suite, only Test Windows HIPEP.
             ("src/common/oga/oga_hipep_backend.cpp",): "none",
@@ -548,6 +551,22 @@ class Cli(unittest.TestCase):
         for files, expected in cases.items():
             with self.subTest(files=files):
                 self.assertEqual(cli("--files", *files)["suites"], expected)
+
+    def test_a_reranking_family_runs_the_rerank_suite(self):
+        self.assertEqual(changes.family_suites({"qwen3-reranker"}, {}), {"rerank"})
+
+    def test_a_rerank_suite_change_loads_a_reranker(self):
+        """The rerank suite's pr tier lists no model, so a change to its script
+        or suite also picks the reranking family (SUITE_FAMILIES); with no
+        reranker in the catalog the family is dropped and nothing runs."""
+        qwen3 = {"qwen3__0.6b": ("Qwen3-0.6B-NPU2", "qwen3")}
+        reranker = {"qwen3-reranker__8b": ("Qwen3-Reranker-8B-NPU2", "qwen3-reranker")}
+        with_reranker = catalog(**qwen3, **reranker)
+        without_reranker = catalog(**qwen3)
+        for path in ("src/test/openai_api_test/test_rerank.py", ".github/script/npu_test/suites/rerank.py"):
+            with self.subTest(path=path):
+                self.assertEqual(changes.decide([path], None, with_reranker).families, {"qwen3-reranker"})
+                self.assertEqual(changes.decide([path], None, without_reranker).families, set())
 
     def test_oga_hipep_code_runs_only_hipep(self):
         out = cli("--files", "src/common/oga/oga_engine.cpp", "src/test/oga_hipep/test_oga_hipep.cpp")
