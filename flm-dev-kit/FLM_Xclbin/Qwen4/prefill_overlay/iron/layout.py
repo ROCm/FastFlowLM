@@ -15,7 +15,7 @@ Q4_K 32 x 256 unit or one padded Q8_0 16 x 256 unit), y and the bfp16 w slice.
     python3 layout.py > overlay_layout.h      # the same numbers for the core code
 """
 
-STACK = 4096          # bytes; dequant_mm uses ~2.5 KB (512 B Q4_K scale scratch)
+STACK = 4096          # bytes; dequant_mm uses ~3 KB (1 KB Q4_K scale scratch)
 
 # ---- core tile arena (byte offsets from the arena start = address - STACK) ----
 # dequant_mm even core (rows 2, 4): weight units arrive here; w slice 0 (bfp16)

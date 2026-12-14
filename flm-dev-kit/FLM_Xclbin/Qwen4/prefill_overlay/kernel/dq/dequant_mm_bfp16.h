@@ -276,7 +276,7 @@ static __attribute__((noinline)) void dequant_mm_body(bf16 *y_ping, bf16 *y_pong
     const aie::rounding_mode kernel_rnd = aie::swap_rounding(aie::rounding_mode::conv_even);
     constexpr int region = EVEN ? 0 : W_REGION_BYTES;
     constexpr int H = EVEN ? 0 : 1;
-    alignas(64) bf16 scr[256];
+    alignas(64) bf16 scr[512];
     int m_div_m_slice = NPU_M_TILE / m_slice;
     // ping/pong parity: every call toggles each flag an even number of times, so it is `false` at every call start
     bool is_x_ping = false, is_y_ping = false;
@@ -354,6 +354,8 @@ static __attribute__((noinline)) void dequant_mm_body(bf16 *y_ping, bf16 *y_pong
             is_y_ping = !is_y_ping;
             bf16 *y = is_y_ping ? y_ping : y_pong;
             glu_chunk_aie(y_acc + i * (8 * 64), y);
+            // GLU is per channel: gate and up carry the same column order, so the output is put back afterwards
+            if (Q4_Y_UNZIP && fmt != DQ_FMT_Q8) { q4_unzip_pair(y); q4_unzip_pair(y + 128); }
             _lock_release(y_cons_lock);
         }
         aie::set_rounding(kernel_rnd);
@@ -365,6 +367,8 @@ static __attribute__((noinline)) void dequant_mm_body(bf16 *y_ping, bf16 *y_pong
         is_y_ping = !is_y_ping;
         bf16 *y = is_y_ping ? y_ping : y_pong;
         passThrough_aie<float, bf16>(y_acc + i * y_slice, y);
+        // a y chunk is 4 n8 tiles = 2 core tile pairs (Q4_K: see _Q4_K_bfp16_q4m)
+        if (Q4_Y_UNZIP && fmt != DQ_FMT_Q8) { q4_unzip_pair(y); q4_unzip_pair(y + 128); }
         if (use_activation == 1){
             silu_aie(y, y, y_slice);
         }
