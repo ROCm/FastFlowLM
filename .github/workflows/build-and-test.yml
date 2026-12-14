@@ -147,8 +147,9 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # and HRX, and HIPEP) install the packages of a push or nightly run on main
 # at a commit since which no build input changed (changes' "Find main's
 # packages", which documents the rule and its switch,
-# CI_REUSE_MAIN_PACKAGES). Without one it builds its own. A push to main
-# or a nightly keeps its Linux portable tarballs 14 days for that.
+# CI_REUSE_MAIN_PACKAGES: "on" reuses). Without one it builds its own. A
+# push to main or a nightly keeps its Linux portable tarballs 14 days for
+# that.
 #
 # release.yml calls this with release: true before publishing a tag.
 on:
@@ -439,16 +440,20 @@ jobs:
       # builds its own, as before. Pushes, the nightly, the weekly run, a
       # dispatch and a release always build.
       #
-      # CI_REUSE_MAIN_PACKAGES (repository variable) is the rollback switch:
-      # "off" builds every pull request's own packages; unset or "on"
-      # reuses. Values on|off, default on, legacy off. Active from the day
-      # it merges (2026-12-15 expected): observed until 2026-12-29, then the
-      # off path and the variable are deleted by 2027-01-12.
+      # CI_REUSE_MAIN_PACKAGES (repository variable) is the switch: "on"
+      # reuses; unset or "off" builds every pull request's own packages.
+      # Values on|off, default off, legacy off. It merges off: set to "on"
+      # for one canary pull request that changes only the npu_test harness
+      # (this step names a run, the four builds are skipped, the test jobs
+      # download from that run, "Main's packages" passes), then left on and
+      # observed until 2026-12-29; by 2027-01-12 the off path and the
+      # variable are deleted. Back to "off" (or unset) to roll back; a run
+      # already started keeps its reuse-run (see "Main's packages").
       - name: Find main's packages
         id: reuse
         if: >-
           github.event_name == 'pull_request' && !inputs.release
-          && vars.CI_REUSE_MAIN_PACKAGES != 'off'
+          && vars.CI_REUSE_MAIN_PACKAGES == 'on'
           && steps.detect.outputs.build == 'false' && steps.detect.outputs.run == 'true'
         continue-on-error: true
         env:
@@ -2385,6 +2390,11 @@ jobs:
       # had to run on them did not, or failed, while its build was skipped,
       # so a reuse that went wrong (an artifact gone before the download)
       # cannot pass as a skip. The gate step above reports a held gate.
+      # Recovery is "Re-run all jobs" or a new push: "Re-run failed jobs"
+      # keeps changes' outputs, so the same reuse-run and skipped builds,
+      # and changes alone reads CI_REUSE_MAIN_PACKAGES. reuse_main.py wants a
+      # day of artifact lifetime left; an approval (npu-approve) held longer
+      # than that can outlive it.
       - name: Main's packages
         if: ${{ !cancelled() && github.event_name == 'pull_request' }}
         env:
@@ -2425,8 +2435,8 @@ jobs:
             [ "${want}" = true ] && [ "${GATE_OPEN}" = true ] || continue
             case "${result}" in
               success) ;;
-              skipped) echo "::error::${job} was skipped, though it was to test main's packages from run ${REUSE_RUN} and no package was built: re-run, or set CI_REUSE_MAIN_PACKAGES=off"; rc=1 ;;
-              *) echo "::error::${job} ${result} on main's packages from run ${REUSE_RUN} (if its Download package step failed, that run's artifacts were unavailable: re-run, or set CI_REUSE_MAIN_PACKAGES=off)"; rc=1 ;;
+              skipped) echo "::error::${job} was skipped, though it was to test main's packages from run ${REUSE_RUN} and no package was built: Re-run all jobs (Re-run failed jobs keeps this reuse-run), or push"; rc=1 ;;
+              *) echo "::error::${job} ${result} on main's packages from run ${REUSE_RUN} (if its Download package step failed, that run's artifacts were unavailable: Re-run all jobs, which looks again and builds if none is found; Re-run failed jobs keeps this reuse-run and fails again)"; rc=1 ;;
             esac
           done
           exit "${rc}"

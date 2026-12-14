@@ -227,7 +227,7 @@ class Workflow(unittest.TestCase):
         step = self.text[self.text.index("- name: Find main's packages"):]
         step = step[:step.index("\n\n")]
         for need in ("github.event_name == 'pull_request'", "!inputs.release",
-                     "vars.CI_REUSE_MAIN_PACKAGES != 'off'", "steps.detect.outputs.build == 'false'"):
+                     "vars.CI_REUSE_MAIN_PACKAGES == 'on'", "steps.detect.outputs.build == 'false'"):
             with self.subTest(need=need):
                 self.assertIn(need, step)
 

@@ -10,7 +10,7 @@ test instead of building its own.
 Build and Test's changes job runs it on a pull request whose changed files
 no product package is built from (changes.py build "false": the npu_test
 harness, its suites, CI scripts no build uses, docs, ...), while the
-repository variable CI_REUSE_MAIN_PACKAGES is not "off". The run tests
+repository variable CI_REUSE_MAIN_PACKAGES is "on". The run tests
 refs/pull/<n>/merge: main as it is now plus the pull request. Main's
 packages stand in for its own only when the two would be the same bytes,
 so a candidate is a commit C on the first-parent history of the merge
