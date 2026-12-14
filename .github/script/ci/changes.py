@@ -457,6 +457,14 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     # comment, which would put it in the closure (and every dev-kit area).
     r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1"
     r"|ci_alert\.py)$"
+    # The manifest selector in shadow (ci_select.py, its Windows hunk
+    # detector, the manifest and the unit tests' fixtures): the changes job
+    # runs it beside this file for its step summary only, and no job reads
+    # its answer yet, so a change to it runs the CI unit tests alone. The
+    # cutover to the manifest takes these out again.
+    r"|\.github/script/ci/(ci_select|platform_hunks)\.py$"
+    r"|\.github/script/ci/fixtures/"
+    r"|\.github/ci/manifest\.yml$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     # Read by the NPU tests only to report an owned failure as a warning: a
     # change to it changes no test (ci/test_known_failures.py checks it), and
