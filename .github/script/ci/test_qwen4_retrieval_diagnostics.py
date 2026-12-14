@@ -129,7 +129,7 @@ class ResponseEvidence(unittest.TestCase):
     def test_synthetic_driver_retains_and_qualifies_the_case(self):
         case = bench.Case(1024, 992, 32, "cold", "prose", 0, "plain")
         encoder = SimpleNamespace(encode=lambda _: [42] * 992)
-        fact = SimpleNamespace(value="123456", depth=50, document_percent=50, rendered_token=500)
+        fact = SimpleNamespace(key="sample", value="123456", depth=50, document_percent=50, rendered_token=500)
         server = SimpleNamespace(check=lambda: None, set_stage=lambda _: None, stage="prefill", timeout=1)
         actual = '["000000"]'
         usage = {"prompt_tokens": 992, "completion_tokens": 10, "total_tokens": 1002,

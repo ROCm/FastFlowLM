@@ -120,6 +120,24 @@ probabilities exposed by the response are retained; the capture does not
 request them or change generation settings. Keep diagnostic outputs for
 synthetic cases only and outside commits, along with raw logs and telemetry.
 
+The legacy score and status remain unchanged. The separate
+[`synthetic-associations-v1`](retrieval_semantics.py) research metrics require
+ordered fixture keys and values. The canonical schema is an exact-length
+array of strings; value correctness is independent of syntax and schema.
+Semantic scoring also accepts a flat string map, an array of singleton
+string maps, or either of those inside one neutral field (optionally in a
+singleton outer array). A neutral field must not be a fixture key or value.
+Mappings must use one orientation throughout: exactly one side of each
+pair identifies an expected key. Extra, ambiguous, duplicate or conflicting
+associations cannot pass; values are never searched for in unrelated text.
+Wrong-length positional arrays are not aligned by guessing which item is missing.
+
+A schema failure remains a strict failure even if all associations are
+correct. The independent research gate also requires complete collection,
+matching rendered/observed prompt counts and capacity, a clean environment,
+and the requested mode with positive verification for speculation. It does
+not replace separate reservation, device, memory, or numerical checks.
+
 ### Pinned prompt rendering
 
 Some shipped frontends do not implement prompt diagnostics. For the fixed

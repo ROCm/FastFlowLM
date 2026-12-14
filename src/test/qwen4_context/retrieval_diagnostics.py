@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import qwen4_context as harness
+import retrieval_semantics as semantics
 from qwen4_context import Problem, sse_events
 
 
@@ -63,10 +64,10 @@ def collection_failure(error, response_headers):
     return error.status
 
 
-def collect(directory, metadata, expected, send):
+def collect(directory, metadata, expected, send, *, facts=None):
     """Persist bytes before parsing, including data read before failed collection."""
     directory.mkdir(mode=0o700)
-    write_json(directory / "case.json", {**metadata, "expected": expected})
+    write_json(directory / "case.json", {**metadata, "expected": expected, "expected_associations": facts})
     http = result = failure = None
     with (directory / "response.body").open("xb", buffering=0) as raw:
         def capture(event, value):
@@ -97,6 +98,9 @@ def collect(directory, metadata, expected, send):
                 "finish_reason": finish, "generated_tokens": (usage or {}).get("completion_tokens"),
                 "usage": usage, "api_token_evidence": tokens or None,
                 "evaluation": evaluate(visible, expected)}
+    if facts is not None:
+        evidence["retrieval_metrics"] = {**semantics.evaluate(visible, facts),
+                                         "strict_score": sum(evidence["evaluation"]["scores"])}
     write_json(directory / "diagnostics.json", evidence)
     if failure is not None:
         raise failure
@@ -147,7 +151,8 @@ def run_synthetic(argv, build_prompt, tokenizer_from_file):
             row["retrieval_diagnostics"] = path.name
             result, evidence = collect(path, metadata, [f.value for f in facts],
                                        lambda record: completion(server, port, prompt, seed, budget,
-                                                                 response_capture=record))
+                                                                 response_capture=record),
+                                       facts=[(f.key, f.value) for f in facts])
             if evidence["visible_text_sha256"] != result["visible_text_sha256"]:
                 raise Problem("capture_mismatch", "retained output does not match the harness digest")
             row["retrieval"] = [{"depth_percent": f.depth, "document_percent": f.document_percent,
@@ -160,6 +165,7 @@ def run_synthetic(argv, build_prompt, tokenizer_from_file):
             measure(server, port, tag, case, args, tokenize, row)
         finally:
             harness.completion = completion
+        row["retrieval_measurement_status"] = row["status"]
         if row["status"] in {"ok", "spec_unconfirmed"} and not all(f["correct"] for f in row["retrieval"]):
             row.update(status="retrieval_incorrect", reason="visible output did not recover all seven facts")
 
@@ -173,8 +179,11 @@ def run_synthetic(argv, build_prompt, tokenizer_from_file):
                 outcome = (evidence["evaluation"]["classification"] if evidence["collection"] == "complete"
                            else evidence["collection"])
                 row["retrieval_disposition"] = disposition(row, outcome)
+                row["retrieval_metrics"] = evidence["retrieval_metrics"]
+                row["retrieval_research_gate"] = semantics.research_gate(row, evidence, row["retrieval_metrics"])
                 write_json(directory / "qualification.json", {k: row[k] for k in (
-                    "case_id", "status", "reason", "memory_contamination", "retrieval_disposition")})
+                    "case_id", "status", "reason", "memory_contamination", "retrieval_disposition",
+                    "retrieval_research_gate")})
         return row
 
     harness.plan, harness.exact_prompt, harness.measure, harness.run_case = select, prompt, measure_retrieval, qualify
