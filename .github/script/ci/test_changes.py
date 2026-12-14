@@ -411,6 +411,15 @@ class Cli(unittest.TestCase):
                                 or changes.DEVKIT_CI.match(path) or changes.devkit_only_areas(path) is not None,
                                 f"{path}: add it to OUTSIDE_BUILD_AND_TEST if Build and Test does not run it")
 
+    def test_ci_alert_tests_nothing(self):
+        """ci-alert.yml and its script read Build and Test's runs and run none
+        of its jobs; a comment naming the script must not pull it in."""
+        for f in (".github/script/ci/ci_alert.py", ".github/workflows/ci-alert.yml",
+                  ".github/script/npu_test/known_failures.json"):
+            with self.subTest(path=f):
+                out = cli("--files", f)
+                self.assertEqual((out["run_tests"], out["devkit_areas"]), ("false", ""))
+
     def test_src_test_paths_ci_reads_are_not_outside(self):
         """Every src/test path a workflow or action other than cpu-tests.yml
         names stays in NPU_TEST_INPUTS, so its change still runs its suite."""
