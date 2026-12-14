@@ -351,6 +351,10 @@ jobs:
   # other branch is trusted when whoever dispatched it is on the list, and
   # otherwise npu-approve asks the npu-approval environment's reviewers,
   # who must review the branch's .github/ changes, which decide what runs.
+  # Build and Test's same-repo rule (vars.CI_TRUST_MODE) trusts a pull
+  # request's branch in this repository; no pull request reaches this gate
+  # (it calls this with mode set), so a dispatch here goes by the list in
+  # either mode, as Build and Test's gated dispatches do.
   # A skipped gate never counts as passed.
   npu-gate:
     if: ${{ !inputs.mode && github.ref != 'refs/heads/main' }}
