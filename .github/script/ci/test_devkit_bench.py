@@ -452,6 +452,22 @@ class SelectModels(unittest.TestCase):
         res = self.select(mode="pr", pr_models=[], families=["qwen3", "qwen3-it", "llama3", "gemma3"])
         self.assertEqual((res["models"], res["dropped"]), ([], []))
 
+    def test_nightly_after_a_shared_change(self):
+        engines = select_models.changes.DevkitEngines.parse(json.dumps(ENGINES))
+        catalog = select_models.changes.load_catalog(json.dumps(CATALOG))
+        firsts = select_models.engine_firsts(engines, catalog, ASSIGNMENT["models"])
+        # One benchable model per engine, smallest first; embedding is not benched.
+        self.assertEqual(firsts, ["qwen3:0.6b", "llama3.2:1b", "gemma3:4b"])
+        res = self.select(mode="nightly", cap=2, rotation=1, priority=firsts)
+        # The engines' firsts take the night, in turns when they are more
+        # than the cap; the rotation fills nothing here.
+        self.assertEqual(self.names(res), ["gemma3:4b", "qwen3:0.6b"])
+        res = self.select(mode="nightly", cap=4, rotation=0, priority=firsts)
+        self.assertEqual(self.names(res)[:3], firsts)
+        self.assertEqual(len(res["models"]), 4)
+        # Without a priority the rotation is as before.
+        self.assertEqual(self.names(self.select(mode="nightly", cap=2, rotation=1)), ["gemma3:4b", "qwen3-it:4b"])
+
     def test_nightly_and_dispatch(self):
         res = self.select(mode="nightly")
         self.assertEqual(self.names(res), ["qwen3:0.6b", "llama3.2:1b", "gemma3:4b", "qwen3-it:4b", "qwen3:8b"])
@@ -1147,6 +1163,22 @@ class Resolve(unittest.TestCase):
         plan = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, engines="success", families="qwen3",
                                   builds={"lin-xrt": "success"}, pr_models="[]")
         self.assertEqual(self.plan_cli(plan, "--mode", "pr")["bench"], "false")
+
+    def test_nightly_after_a_shared_change_benches_every_engine_first(self):
+        nightly = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_A, engines="success",
+                                     builds={"lin-xrt": "success"})
+        real = resolve.load_maps
+        resolve.load_maps = lambda root, ref="": real(root)
+        try:
+            v = self.plan_cli(nightly, "--mode", "nightly", changed=True, shared=True)
+        finally:
+            resolve.load_maps = real
+        self.assertEqual(v["bench"], "true")
+        self.assertIn("one model of each engine first", v["reason"])
+        catalog, engines, assignment = real(REPO)
+        firsts = select_models.engine_firsts(engines, catalog, assignment["models"])
+        models = [e["model"] for e in json.loads(v["matrix"])]
+        self.assertTrue(set(models) <= set(firsts) or set(firsts) <= set(models), (models, firsts))
 
     def test_source_changed_reads_the_source_output(self):
         # The nightly keys on devkit_bench_source (any engine or kernel

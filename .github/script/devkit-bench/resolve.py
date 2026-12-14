@@ -60,7 +60,9 @@ overlay takes. A runtime whose package or libraries did not build, or
 reason. Nightly, the bench runs only if dev-kit engine or kernel source
 changed since the commit the latest baseline benched (changes.py
 devkit_bench_source between the two), or with no baseline; otherwise the
-previous baseline stands. A dispatch benches regardless (it was asked for); only a
+previous baseline stands. When shared dev-kit code or kernels changed in
+that span (devkit_bench_shared), the night benches the smallest model of
+each engine first. A dispatch benches regardless (it was asked for); only a
 dispatch with --no-force and no --models follows the nightly rule. The
 dev-kit full refresh (refresh) benches the whole assigned set, uncapped,
 every engine overlaid, whatever changed.
@@ -579,6 +581,7 @@ def cmd_plan(args) -> int:
         return 0
 
     notes = []
+    shared_change = False
     requested = [m.strip() for m in args.models.split(",") if m.strip()]
     # A pull request benches because its change is source (Build and Test's
     # changes devkit-bench); the nightly only when the source changed since
@@ -592,7 +595,7 @@ def cmd_plan(args) -> int:
             except ValueError:
                 base = ""
         if SHA.match(base):
-            changed, why, _ = source_changed(repo_root, base, plan["head_sha"])
+            changed, why, shared_change = source_changed(repo_root, base, plan["head_sha"])
             if not changed:
                 write_outputs({**no, "reason": f"no dev-kit engine or kernel source change since the "
                                f"baseline's {base[:10]}: the previous baseline stands"})
@@ -639,10 +642,18 @@ def cmd_plan(args) -> int:
         mode = "nightly"
     else:
         mode = args.mode
+    # After a change to shared dev-kit code or kernels, the night benches one
+    # model of every engine first.
+    priority = (select_models.engine_firsts(engines, catalog, (assignment or {}).get("models", {}))
+                if mode == "nightly" and shared_change else [])
+    if priority:
+        notes.append(f"shared dev-kit code or kernels changed: one model of each engine first "
+                     f"({len(priority)} engines)")
     chosen = select_models.select(mode=mode, catalog=catalog, engines=engines, assignment=assignment,
                                   families=plan["families"], xclbin_models=plan["xclbin_models"],
                                   xclbin_bench_models=plan["bench_models"], requested=requested,
-                                  rotation=int(time.time() // 86400), pr_models=plan["pr_models"])
+                                  rotation=int(time.time() // 86400), pr_models=plan["pr_models"],
+                                  priority=priority)
     runtimes = [r.strip() for r in args.runtimes.split(",") if r.strip()]
     bad = [r for r in runtimes if r not in RUNTIMES]
     if bad:

@@ -23,7 +23,10 @@ devkit-bench.yml, or a dispatched run's artifacts) and this checkout:
                 turns: NIGHTLY_CAP models a night, the window moving by
                 NIGHTLY_CAP each day (rotation, the day number), so the
                 whole set is benched every few nights; the baseline keeps
-                each model's latest numbers.
+                each model's latest numbers. After a change to shared
+                dev-kit code or kernels (priority), the night first benches
+                the smallest benchable model of each engine, the engines
+                taken in turns too, then the rotation fills the rest.
   refresh       the dev-kit full refresh: the whole assigned set,
                 uncapped, smallest first.
   dispatch      the models named, uncapped.
@@ -74,14 +77,29 @@ def engine_models(engines: changes.DevkitEngines, families: set, catalog: dict[s
     return out
 
 
+def engine_firsts(engines: Optional[changes.DevkitEngines], catalog: dict[str, dict],
+                  assigned: Iterable[str]) -> list[str]:
+    """The smallest benchable assigned model of each engine, smallest first:
+    what a night after a shared-code change benches first."""
+    catalog = npu_catalog(catalog)
+    assigned = set(assigned)
+    out = []
+    for name in sorted(engines.engines if engines else {}):
+        models = [m for m in engines.engines[name]["models"] if m in assigned and benchable(m, catalog)]
+        if models:
+            out.append(ordered(models, catalog)[0])
+    return ordered(out, catalog)
+
+
 def select(*, mode: str, catalog: dict[str, dict], engines: Optional[changes.DevkitEngines],
            assignment: dict, families: Iterable[str] = (), xclbin_models: Iterable[str] = (),
            xclbin_bench_models: Optional[Iterable[str]] = None, requested: Iterable[str] = (),
-           cap: Optional[int] = None, rotation: int = 0,
-           pr_models: Optional[Iterable[str]] = None) -> dict:
+           cap: Optional[int] = None, rotation: int = 0, pr_models: Optional[Iterable[str]] = None,
+           priority: Iterable[str] = ()) -> dict:
     """{"models": [{"model", "vlm"}], "dropped": [...], "skipped": [...]}.
     mode: pr, nightly, refresh or dispatch. pr_models: changes.py's
-    selection (pr; None: the families and kernels instead)."""
+    selection (pr; None: the families and kernels instead). priority
+    (nightly): models benched first, in turns when more than the cap."""
     catalog = npu_catalog(catalog)
     assigned = assignment.get("models", {}) if isinstance(assignment, dict) else {}
     families = set(families)
@@ -118,8 +136,14 @@ def select(*, mode: str, catalog: dict[str, dict], engines: Optional[changes.Dev
     chosen = [m for m in wanted if benchable(m, catalog)]
     chosen = list(dict.fromkeys(chosen)) if mode == "dispatch" else ordered(chosen, catalog)
     if mode == "nightly" and cap and len(chosen) > cap:
-        start = (rotation * cap) % len(chosen)
-        chosen = chosen[start:] + chosen[:start]
+        first = [m for m in dict.fromkeys(priority) if m in chosen]
+        if len(first) > cap:
+            start = (rotation * cap) % len(first)
+            first = first[start:] + first[:start]
+        first = first[:cap]
+        rest = [m for m in chosen if m not in first]
+        start = (rotation * cap) % len(rest) if rest else 0
+        chosen = first + rest[start:] + rest[:start]
     dropped = chosen[cap:] if cap is not None else []
     chosen = chosen[:cap] if cap is not None else chosen
     return {"models": [{"model": m, "vlm": bool(assigned.get(m, {}).get("vlm"))} for m in chosen],
