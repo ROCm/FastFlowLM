@@ -265,10 +265,11 @@ static inline __attribute__((always_inline)) void pair_sync() {
 // XB (the dqx op): x arrives already as bfp16 A tiles (host/xbfp.hpp), one 2304 B chunk per DMA buffer in a ring
 // of XB_RING at x_ping; an m16 group holds both its chunks while it multiplies, the third buffer fills meanwhile.
 // A call's chunk count is no multiple of 3, so the ring position lives on in *ring (reset at a switch).
-template <bool EVEN, bool XB = false>
-static inline void dequant_mm_body(bf16 *y_ping, bf16 *y_pong, bf16 *x_ping, bf16 *x_pong,
+// XB is a run-time flag (one out-of-line body for both ops: the core's program memory also holds sx).
+template <bool EVEN>
+static __attribute__((noinline)) void dequant_mm_body(bf16 *y_ping, bf16 *y_pong, bf16 *x_ping, bf16 *x_pong,
                                    uint8 *qw0, uint8 *qw1, uint8 *w_s0, uint8 *w_s1, uint8 *xc,
-                                   float *y_acc, int *K_div_k, int *rtp_activate, int *ring = nullptr) {
+                                   float *y_acc, int *K_div_k, int *rtp_activate, int *ring, bool XB) {
     // Rows per core row (K_div_k[1], in 16 row groups) and the weight format (K_div_k[3]) are read once the first
     // weights of the call have arrived. Every conversion of this call rounds to nearest even (the design's default
     // mode, floor, biases each of them downwards); the mode is put back before the call returns.
@@ -312,7 +313,7 @@ static inline void dequant_mm_body(bf16 *y_ping, bf16 *y_pong, bf16 *x_ping, bf1
                 int mr = ((volatile int *)K_div_k)[1];
                 m_div_m_slice = ((unsigned)(mr - 1) < (unsigned)(NPU_M_TILE / m_slice)) ? mr : NPU_M_TILE / m_slice;
             }
-            if constexpr (XB) {
+            if (XB) {
                 int xi = *ring;
                 for (int i = 0; i < m_div_m_slice; i++){
                     _lock_acquire(x_cons_lock, 2);

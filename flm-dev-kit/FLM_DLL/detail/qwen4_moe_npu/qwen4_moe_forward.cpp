@@ -839,8 +839,13 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
     float* const xn = st.buf(state::SC_XN, (size_t)T * HCD);
     float* const gate = st.buf(state::SC_GATE, (size_t)T * HCD);
     // the backend's x as bfp16 A tiles (xq, nb 16-row blocks per k tile), else as bf16 (xb): no fp32 copies of x or the gate
-    uint32_t nb = 0;
-    u8* const xq = mm ? mm->hc_xq(T, nb) : nullptr;
+    uint32_t nb = 0, rg = 16;
+    u8* const xq = mm ? mm->hc_xq(T, nb, rg) : nullptr;
+    // byte offset of token t, column col (a multiple of 8) in xq
+    auto xq_off = [nb, rg](uint32_t t, uint32_t col) {
+        const uint32_t kc = 32 * rg;
+        return (((size_t)(col / kc) * nb + t / rg) * 32 + col % kc / 8) * (rg * q4m_xbfp::XB_ROW8) + t % rg * q4m_xbfp::XB_ROW8;
+    };
     u16* const xb = mm && !xq ? mm->hc_x(T) : nullptr;
     static const bool tracing = std::getenv("Q4M_TRACE") != nullptr;
     // with the backend's bf16 x and gate, the mix reads res again (scaled by rinv) instead of an fp32 copy: a pass of
@@ -871,7 +876,7 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
             const __m512 v = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xr + d), inv), _mm512_loadu_ps(g + d));
             if (!lean) _mm512_storeu_ps(xn + i * D + d, v);
             if (xb) store_bf16x16(xb + i * D + d, v);
-            if (xq) q4m_xbfp::put16_f32(v, xq + q4m_xbfp::off(nb, qt, qc + d), xq + q4m_xbfp::off(nb, qt, qc + d + 8));
+            if (xq) q4m_xbfp::put16_f32(v, xq + xq_off(qt, qc + d), xq + xq_off(qt, qc + d + 8));
             if (fused) {
                 // column col of token t: split col / split_cols, its 64-column chunk row of 128 bytes (this part's alone)
                 const int t = (int)(i / HC), col = (int)(i % HC) * D + d, cs = col % xm.split_cols;

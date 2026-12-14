@@ -122,6 +122,15 @@ int dqx_mask() {
     return m;
 }
 
+// Q4M_PF_SX: the dense Q8_0 products on the sx op (x as bfp16 A tiles in its own layout, 128 n per array column; the
+// same numbers as dqx up to the order of the sums) instead of dq / dqx: a mask of SX_HC (mHC up) | SX_IN (in_proj) |
+// SX_OUT (out_proj) | SX_HCD (mHC down, its two splits' partial sums added on the host), default all; 0: none
+enum { SX_HC = 1, SX_IN = 2, SX_OUT = 4, SX_HCD = 8 };
+int sx_mask() {
+    static const int m = [] { const char* e = std::getenv("Q4M_PF_SX"); return e ? std::atoi(e) : 15; }();
+    return m;
+}
+
 /// \brief u16 elements of x[rows][Din] as bfp16 A tiles
 size_t xq_elems(int rows, uint32_t Din) { return (size_t)rows * Din * 9 / 16; }
 
@@ -137,6 +146,22 @@ void pack_f32(u8* out, const float* src, uint32_t Din, int T, int R) {
             const float* s = src + (size_t)t * Din;
             for (uint32_t c = 0; c < Din; c += 16)
                 xq::put16_f32(_mm512_loadu_ps(s + c), out + xq::off(NB, (uint32_t)t, c), out + xq::off(NB, (uint32_t)t, c + 8));
+        }
+    });
+}
+
+/// \brief out = src[T][K] (fp32, rounded to bf16 first) in the sx layout of R rows (ov::sx_off); rows past T: zeros
+void pack_sx(u8* out, const float* src, uint32_t K, int T, int R) {
+    const uint32_t G8 = (uint32_t)R / 8;
+    par_for((int)G8, [&](int g) {
+        for (int t = 8 * g; t < 8 * g + 8; t++) {
+            if (t >= T) {
+                for (uint32_t c = 0; c < K; c += 8) std::memset(out + ov::sx_off(G8, (uint32_t)t, c), 0, xq::XB_ROW8);
+                continue;
+            }
+            const float* s = src + (size_t)t * K;
+            for (uint32_t c = 0; c < K; c += 16)
+                xq::put16_f32(_mm512_loadu_ps(s + c), out + ov::sx_off(G8, (uint32_t)t, c), out + ov::sx_off(G8, (uint32_t)t, c + 8));
         }
     });
 }
@@ -188,10 +213,12 @@ struct npu_prefill::Impl {
     std::unique_ptr<buffer<u16>> xa, ya, xb, yb, xe, ye_gu, ye_dn;
     // the dense runs by (product, rows, the op the array comes from): one for every layer, whose weights are a run
     // argument at the same place in each layer's buffer
-    std::map<std::tuple<int, int, int, bool>, std::unique_ptr<npu_app>> dense_runs;   // (..., x as bfp16 A tiles)
+    std::map<std::tuple<int, int, int, int>, std::unique_ptr<npu_app>> dense_runs;   // (..., 0 dq / 1 dqx / 2 sx)
     // dqx: in_proj / out_proj; dqx_hc: mHC; dqx_moe: the gate | up products
     const bool dqx = dqx_mask() & DQX_PROJ, dqx_hc = dqx_mask() & DQX_HC, dqx_moe = dqx_mask() & DQX_MOE;
+    bool sx[npu_decode::LM + 1] = {};   // the products on the sx op (set by the constructor)
     bool hc_q = false;   // hc_bf16's x: bfp16 A tiles (hc_xq), else bf16 rows (hc_x)
+    bool sx_hcd = false;   // mHC down (both mixers) on sx: hc_xq's x in the sx layout
     std::vector<u8> xrow;   // dqx moe: each token's bfp16 row (D / 8 blocks of 9 bytes), copied to the experts' layouts
     // the experts' two runs: their jobs change with every call, so the sequence is written each time
     std::unique_ptr<npu_app> exp_gu, exp_dn;
@@ -223,6 +250,15 @@ struct npu_prefill::Impl {
         pack_f32(reinterpret_cast<u8*>(b.data()), src, Din, T, rows);
         const auto t1 = clk::now();
         sync_pieces(xq_elems(rows, Din) * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_to_device_exact(o, n); });
+        conv_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        sync_ms += ms_since(t1);
+    }
+    /// \brief b = src[T][K] in the sx layout of `rows` rows (zero padded), synced to the device
+    void put_sx(buffer<u16>& b, const float* src, uint32_t K, int T, int rows) {
+        const auto t0 = clk::now();
+        pack_sx(reinterpret_cast<u8*>(b.data()), src, K, T, rows);
+        const auto t1 = clk::now();
+        sync_pieces(xq_elems(rows, K) * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_to_device_exact(o, n); });
         conv_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
         sync_ms += ms_since(t1);
     }
@@ -282,6 +318,28 @@ struct npu_prefill::Impl {
     }
     uint32_t pitch(product p, bool glu) const { return pitch_of(q8_weights(p, 1).groups(glu), glu); }
 
+    // a plain (no GLU, reps 1) product on whichever op serves it: sx, else dqx (when x_q) or dq
+    /// \brief the rows a run of T rows computes (x and y span them)
+    int rows_of(product p, int T) const { return (int)(sx[p] ? ov::sx_rows((uint32_t)T) : ov::dq_rows((uint32_t)T)); }
+    /// \brief y's pitch
+    uint32_t y_pitch(product p) const {
+        const npu_decode::dense_units u = dec->units(p);
+        return sx[p] ? (uint32_t)(u.S * ((u.U + 63) / 64) * 1024) : pitch(p, false);
+    }
+    /// \brief b = x[T][K] the way product p takes it, synced; x_q: dqx (else dq) when p is not on sx
+    buffer<u16>& put_x(std::unique_ptr<buffer<u16>>& b, product p, const float* src, uint32_t K, int T, bool x_q) {
+        const int R = rows_of(p, T);
+        buffer<u16>& x = ensure(b, (size_t)R * K);
+        if (sx[p]) put_sx(x, src, K, T, R);
+        else if (x_q) put_q(x, src, K, T, R);
+        else put(x, K, src, (int)K, T, R);
+        return x;
+    }
+    void proj(prof_cat cat, product p, buffer<u8>& w, int T, uint32_t K, buffer<u16>& x, buffer<u16>& y, double ops, bool x_q) {
+        if (sx[p]) dense_sx(cat, p, w, T, K, x, y, y_pitch(p), ops);
+        else dense(cat, p, w, T, K, false, 1, x, y, y_pitch(p), ops, x_q);
+    }
+
     /// \brief run app(configured) of op `op` on (y, x, w); once more from a full switch if it did not complete
     template <typename App>
     void run(prof_cat cat, double ops, int op, App app, buffer<u16>& y, buffer<u16>& x, buffer<u8>& w) {
@@ -321,7 +379,7 @@ struct npu_prefill::Impl {
     ///        a geometry: the sequence depends on the rows only through it)
     npu_app& dense_app(product p, int T, int from, uint32_t Din, bool glu, uint32_t reps, uint32_t y_pitch, bool xbfp) {
         const int rows = (int)ov::dq_rows(T);
-        const auto key = std::make_tuple((int)p, rows, from, xbfp);
+        const auto key = std::make_tuple((int)p, rows, from, (int)xbfp);
         auto it = dense_runs.find(key);
         if (it != dense_runs.end()) return *it->second;
         if (dense_runs.size() >= 256) dense_runs.clear();
@@ -346,6 +404,34 @@ struct npu_prefill::Impl {
                uint32_t y_pitch, double ops, bool xbfp = false) {
         run(cat, ops, xbfp ? ov::OP_DQX : ov::OP_DQ, [&](int from) -> npu_app& { return dense_app(p, T, from, Din, glu, reps, y_pitch, xbfp); },
             y, x, w);
+    }
+
+    /// \brief the sx run of dense product p (Q8_0, S 1, nb | 8) over sx_rows(T) rows, the array coming from op `from`
+    npu_app& sx_app(product p, int T, int from, uint32_t K, uint32_t y_pitch) {
+        const int rows = (int)ov::sx_rows((uint32_t)T);
+        const auto key = std::make_tuple((int)p, rows, from, 2);
+        auto it = dense_runs.find(key);
+        if (it != dense_runs.end()) return *it->second;
+        if (dense_runs.size() >= 256) dense_runs.clear();
+        const auto t0 = clk::now();
+        auto a = std::make_unique<npu_app>(am->create_app());
+        use_elf_writer(*a);
+        ov::sx_job j;
+        j.rows = (uint32_t)rows;
+        j.y_pitch = y_pitch;
+        j.w = q8_weights(p, 1);
+        j.x_groups = (uint32_t)rows / 8;
+        int c = from;
+        ov::gen_sx_seq(a->seq(), c, j, K);
+        gen_ms += ms_since(t0);
+        a->update_ctrl_seq();
+        seq_ms += ms_since(t0);
+        return *dense_runs.emplace(key, std::move(a)).first->second;
+    }
+
+    /// \brief y[sx_rows(T)][y_pitch] = product p of x[sx_rows(T)][K] in the sx layout (the buffers synced by the caller)
+    void dense_sx(prof_cat cat, product p, buffer<u8>& w, int T, uint32_t K, buffer<u16>& x, buffer<u16>& y, uint32_t y_pitch, double ops) {
+        run(cat, ops, ov::OP_SX, [&](int from) -> npu_app& { return sx_app(p, T, from, K, y_pitch); }, y, x, w);
     }
 
     /// \brief the experts' run for the array coming from a run of its own op (its commands and kernel), made on a
@@ -395,6 +481,17 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     if (P.pitch(npu_decode::SH_GU, true) != SFF || P.pitch(npu_decode::SH_D, false) != D || P.pitch(npu_decode::O_PROJ, false) != D
         || P.pitch(npu_decode::HCU_A, false) != HCD || P.pitch(npu_decode::HCD_A, false) != 512)
         throw std::runtime_error("qwen4_moe prefill: the decode's rounds do not have the overlay's shapes");
+    // sx takes a round whose groups' units divide the 8 a column takes per pass, of one split (mHC down: of two, whose
+    // partial sums the reader adds)
+    const std::pair<product, int> sx_ops[] = {{npu_decode::HCU_A, SX_HC}, {npu_decode::HCU_F, SX_HC}, {npu_decode::IN_G, SX_IN},
+                                              {npu_decode::IN_A, SX_IN}, {npu_decode::O_PROJ, SX_OUT},
+                                              {npu_decode::HCD_A, SX_HCD}, {npu_decode::HCD_F, SX_HCD}};
+    for (const auto& [p, bit] : sx_ops) {
+        const npu_decode::dense_units u = dec.units(p);
+        P.sx[p] = (sx_mask() & bit) && (u.S == 1 || (bit == SX_HCD && u.S == 2)) && 8 % u.nb == 0;
+    }
+    P.sx_hcd = P.sx[npu_decode::HCD_A] && P.sx[npu_decode::HCD_F];
+    P.sx[npu_decode::HCD_A] = P.sx[npu_decode::HCD_F] = P.sx_hcd;
 }
 
 npu_prefill::~npu_prefill() = default;
@@ -403,10 +500,11 @@ void npu_prefill::begin() { p_->configured = OP_NONE; }
 
 void npu_prefill::hc(int il, int mixer, const float* xn, int T, float* gate) {
     Impl& P = *p_;
-    uint32_t nb = 0;
-    if (u8* q = hc_xq(T, nb)) {
+    uint32_t nb = 0, rg = 16;
+    if (u8* q = hc_xq(T, nb, rg)) {
         const auto t0 = clk::now();
-        pack_f32(q, xn, HCD, T, (int)nb * 16);
+        if (P.sx_hcd) pack_sx(q, xn, HCD, T, (int)nb * 8);
+        else pack_f32(q, xn, HCD, T, (int)nb * 16);
         P.conv_ms += ms_since(t0);
     } else {
         u16* x = hc_x(T);
@@ -429,12 +527,23 @@ u16* npu_prefill::hc_x(int T) {
     return x.data();
 }
 
-u8* npu_prefill::hc_xq(int T, uint32_t& nb) {
+u8* npu_prefill::hc_xq(int T, uint32_t& nb, uint32_t& rg) {
     Impl& P = *p_;
+    if (P.sx_hcd) {
+        const int R = (int)ov::sx_rows((uint32_t)T);
+        u8* x = reinterpret_cast<u8*>(P.ensure(P.xa, xq_elems(R, HCD)).data());
+        nb = (uint32_t)R / 8;
+        rg = 8;
+        for (int t = T; t < R; t++)
+            for (uint32_t c = 0; c < HCD; c += 8) std::memset(x + ov::sx_off(nb, (uint32_t)t, c), 0, xq::XB_ROW8);
+        P.hc_q = true;
+        return x;
+    }
     if (!P.dqx_hc) return nullptr;
     const int R = (int)ov::dq_rows(T);
     u8* x = reinterpret_cast<u8*>(P.ensure(P.xa, xq_elems(R, HCD)).data());
     nb = (uint32_t)R / 16;
+    rg = 16;
     for (int t = T; t < R; t++) xq::zero_row(x, nb, (uint32_t)t, HCD);
     P.hc_q = true;
     return x;
@@ -446,24 +555,46 @@ const u16* npu_prefill::hc_bf16(int il, int mixer, int T) {
     const product down = mixer == 1 ? npu_decode::HCD_F : npu_decode::HCD_A, up = mixer == 1 ? npu_decode::HCU_F : npu_decode::HCU_A;
     buffer<u8>& w = P.dec->dense_buffer(mixer == 2 ? NL : il);
     const int R = (int)ov::dq_rows(T);
-    constexpr uint32_t LO = 512, UP_DIN = 512;   // the low-rank y's pitch; mHC up's x: 256 columns, zero padded
-    const bool q = P.hc_q;
-    buffer<u16>& x = P.ensure(P.xa, q ? xq_elems(R, HCD) : (size_t)R * HCD);
-    buffer<u16>& lo = P.ensure(P.ya, (size_t)R * LO);
-    buffer<u16>& x2 = P.ensure(P.xb, (size_t)R * UP_DIN);
-    buffer<u16>& y = P.ensure(P.yb, (size_t)R * HCD);
-    P.sync_to(x, q ? xq_elems(R, HCD) : (size_t)R * HCD);
-    P.dense(P_HC, down, w, T, HCD, false, 1, x, lo, LO, 2.0 * T * HCD * HC_RANK, q);
-    P.sync_from(lo, (size_t)R * LO);
-    // silu (the down weights carry the 1 / HC); mHC up streams its weights twice against the 512 columns
-    if (q) {
+    constexpr uint32_t UP_DIN = 512;   // mHC up's x: 256 columns, zero padded
+    const bool q = P.hc_q, sxd = P.sx[down];
+    // mHC down's rows and y pitch (sx: two partial sums, at 0 and 1024)
+    const int RD = P.rows_of(down, T);
+    const uint32_t LO = sxd ? P.y_pitch(down) : 512, PART = sxd ? LO / 2 : 0;
+    buffer<u16>& x = P.ensure(P.xa, q ? xq_elems(RD, HCD) : (size_t)R * HCD);
+    buffer<u16>& lo = P.ensure(P.ya, (size_t)RD * LO);
+    const bool sxu = P.sx[up];
+    const int RU = P.rows_of(up, T);   // mHC up's rows
+    buffer<u16>& x2 = P.ensure(P.xb, (size_t)RU * UP_DIN);
+    buffer<u16>& y = P.ensure(P.yb, (size_t)std::max(R, RU) * HCD);
+    P.sync_to(x, q ? xq_elems(RD, HCD) : (size_t)R * HCD);
+    if (sxd) P.dense_sx(P_HC, down, w, T, HCD, x, lo, LO, 2.0 * T * HCD * HC_RANK);
+    else P.dense(P_HC, down, w, T, HCD, false, 1, x, lo, LO, 2.0 * T * HCD * HC_RANK, q);
+    P.sync_from(lo, (size_t)T * LO);
+    // mHC down's value i of row r (sx: its partial sums added)
+    auto lo_at = [&](const u16* s, int i) { return sxd ? bf2f(s[i]) + bf2f(s[PART + i]) : bf2f(s[i]); };
+    // silu (the down weights carry the 1 / HC); mHC up streams its weights twice against the 512 columns (sx: once
+    // against its 256)
+    if (sxu) {
+        u8* d = reinterpret_cast<u8*>(x2.data());
+        const uint32_t G8 = (uint32_t)RU / 8;
+        par_for((int)G8, [&](int g) {
+            u16 v[HC_RANK];   // the bf16 path's values exactly
+            for (int r = 8 * g; r < 8 * g + 8; r++) {
+                const u16* s = lo.data() + (size_t)r * LO;
+                for (int i = 0; i < HC_RANK; i++) v[i] = r < T ? f2bf(silu(lo_at(s, i))) : 0;
+                for (uint32_t c = 0; c < (uint32_t)HC_RANK; c += 16)
+                    xq::put16_bf16(v + c, d + ov::sx_off(G8, (uint32_t)r, c), d + ov::sx_off(G8, (uint32_t)r, c + 8));
+            }
+        });
+        P.sync_to(x2, xq_elems(RU, HC_RANK));
+    } else if (q) {
         u8* d = reinterpret_cast<u8*>(x2.data());
         const uint32_t NB = (uint32_t)R / 16;
         par_for((int)NB, [&](int b) {
             u16 v[UP_DIN] = {};   // the bf16 path's values exactly (silu per element, then rounded)
             for (int r = 16 * b; r < 16 * b + 16; r++) {
                 const u16* s = lo.data() + (size_t)r * LO;
-                for (int i = 0; i < HC_RANK; i++) v[i] = r < T ? f2bf(silu(bf2f(s[i]))) : 0;
+                for (int i = 0; i < HC_RANK; i++) v[i] = r < T ? f2bf(silu(lo_at(s, i))) : 0;
                 for (uint32_t c = 0; c < UP_DIN; c += 16)
                     xq::put16_bf16(v + c, d + xq::off(NB, (uint32_t)r, c), d + xq::off(NB, (uint32_t)r, c + 8));
             }
@@ -473,12 +604,13 @@ const u16* npu_prefill::hc_bf16(int il, int mixer, int T) {
         par_for(R, [&](int r) {
             const u16* s = lo.data() + (size_t)r * LO;
             u16* d = x2.data() + (size_t)r * UP_DIN;
-            for (int i = 0; i < HC_RANK; i++) d[i] = r < T ? f2bf(silu(bf2f(s[i]))) : 0;
+            for (int i = 0; i < HC_RANK; i++) d[i] = r < T ? f2bf(silu(lo_at(s, i))) : 0;
             std::memset(d + HC_RANK, 0, (UP_DIN - HC_RANK) * sizeof(u16));
         });
         P.sync_to(x2, (size_t)R * UP_DIN);
     }
-    P.dense(P_HC, up, w, T, UP_DIN, false, 2, x2, y, HCD, 2.0 * T * HC_RANK * HCD, q);
+    if (sxu) P.dense_sx(P_HC, up, w, T, HC_RANK, x2, y, HCD, 2.0 * T * HC_RANK * HCD);
+    else P.dense(P_HC, up, w, T, UP_DIN, false, 2, x2, y, HCD, 2.0 * T * HC_RANK * HCD, q);
     P.sync_from(y, (size_t)T * HCD);
     P.pf[P_HC].total_ms += ms_since(t0);
     return y.data();
@@ -497,13 +629,10 @@ const u16* npu_prefill::in_proj_bf16(int il, const float* xin, int T, size_t& ld
     const auto t0 = clk::now();
     const product p = is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G;
     const int N = is_attn(il) ? IN_ATTN : IN_GDN;
-    const uint32_t pitch = P.pitch(p, false);
-    const int R = (int)ov::dq_rows(T);
-    buffer<u16>& x = P.ensure(P.xa, (size_t)R * D);
-    buffer<u16>& y = P.ensure(P.ya, (size_t)R * pitch);
-    if (P.dqx) P.put_q(x, xin, D, T, R);
-    else P.put(x, D, xin, D, T, R);
-    P.dense(P_IN, p, P.dec->dense_buffer(il), T, D, false, 1, x, y, pitch, 2.0 * T * D * N, P.dqx);
+    const uint32_t pitch = P.y_pitch(p);
+    buffer<u16>& x = P.put_x(P.xa, p, xin, D, T, P.dqx);
+    buffer<u16>& y = P.ensure(P.ya, (size_t)P.rows_of(p, T) * pitch);
+    P.proj(P_IN, p, P.dec->dense_buffer(il), T, D, x, y, 2.0 * T * D * N, P.dqx);
     P.sync_from(y, (size_t)T * pitch);
     P.pf[P_IN].total_ms += ms_since(t0);
     ld = pitch;
@@ -514,12 +643,10 @@ void npu_prefill::out_proj(int il, const float* o, int T, float* out) {
     Impl& P = *p_;
     const auto t0 = clk::now();
     const int K = is_attn(il) ? QD : GVD;
-    const int R = (int)ov::dq_rows(T);
-    buffer<u16>& x = P.ensure(P.xa, (size_t)R * K);
+    const int R = P.rows_of(npu_decode::O_PROJ, T);
+    buffer<u16>& x = P.put_x(P.xa, npu_decode::O_PROJ, o, K, T, P.dqx);
     buffer<u16>& y = P.ensure(P.ya, (size_t)R * D);
-    if (P.dqx) P.put_q(x, o, K, T, R);
-    else P.put(x, K, o, K, T, R);
-    P.dense(P_OUT, npu_decode::O_PROJ, P.dec->dense_buffer(il), T, K, false, 1, x, y, D, 2.0 * T * K * D, P.dqx);
+    P.proj(P_OUT, npu_decode::O_PROJ, P.dec->dense_buffer(il), T, K, x, y, 2.0 * T * K * D, P.dqx);
     P.get(out, D, y, D, T, R);
     P.pf[P_OUT].total_ms += ms_since(t0);
 }
@@ -527,11 +654,9 @@ void npu_prefill::out_proj(int il, const float* o, int T, float* out) {
 void npu_prefill::in_put(int s, int il, const float* xin, int T) {
     Impl& P = *p_;
     const auto t0 = clk::now();
-    const int R = (int)ov::dq_rows(T);
-    buffer<u16>& x = P.ensure(P.slot_x(s), (size_t)R * D);
-    P.ensure(P.slot_y(s), (size_t)R * P.pitch(is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G, false));
-    if (P.dqx) P.put_q(x, xin, D, T, R);
-    else P.put(x, D, xin, D, T, R);
+    const product p = is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G;
+    P.put_x(P.slot_x(s), p, xin, D, T, P.dqx);
+    P.ensure(P.slot_y(s), (size_t)P.rows_of(p, T) * P.y_pitch(p));
     P.pf[P_IN].total_ms += ms_since(t0);
 }
 
@@ -539,11 +664,8 @@ void npu_prefill::out_put(int s, int il, const float* o, int T) {
     Impl& P = *p_;
     const auto t0 = clk::now();
     const int K = is_attn(il) ? QD : GVD;
-    const int R = (int)ov::dq_rows(T);
-    buffer<u16>& x = P.ensure(P.slot_x(s), (size_t)R * K);
-    P.ensure(P.slot_y(s), (size_t)R * D);
-    if (P.dqx) P.put_q(x, o, K, T, R);
-    else P.put(x, K, o, K, T, R);
+    P.put_x(P.slot_x(s), npu_decode::O_PROJ, o, K, T, P.dqx);
+    P.ensure(P.slot_y(s), (size_t)P.rows_of(npu_decode::O_PROJ, T) * D);
     P.pf[P_OUT].total_ms += ms_since(t0);
 }
 
@@ -555,11 +677,11 @@ void npu_prefill::start(int s, bool out, int il, int T) {
         buffer<u16>& y = *P.slot_y(s);
         if (out) {
             const int K = is_attn(il) ? QD : GVD;
-            P.dense(P_OUT, npu_decode::O_PROJ, P.dec->dense_buffer(il), T, K, false, 1, x, y, D, 2.0 * T * K * D, P.dqx);
+            P.proj(P_OUT, npu_decode::O_PROJ, P.dec->dense_buffer(il), T, K, x, y, 2.0 * T * K * D, P.dqx);
         } else {
             const product p = is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G;
             const int N = is_attn(il) ? IN_ATTN : IN_GDN;
-            P.dense(P_IN, p, P.dec->dense_buffer(il), T, D, false, 1, x, y, P.pitch(p, false), 2.0 * T * D * N, P.dqx);
+            P.proj(P_IN, p, P.dec->dense_buffer(il), T, D, x, y, 2.0 * T * D * N, P.dqx);
         }
         P.pf[out ? P_OUT : P_IN].step_ms += ms_since(t0);
     });
@@ -570,7 +692,7 @@ void npu_prefill::wait() { p_->run_worker.wait(); }
 const u16* npu_prefill::in_take(int s, int il, int T, size_t& ld) {
     Impl& P = *p_;
     const auto t0 = clk::now();
-    const uint32_t pitch = P.pitch(is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G, false);
+    const uint32_t pitch = P.y_pitch(is_attn(il) ? npu_decode::IN_A : npu_decode::IN_G);
     buffer<u16>& y = *P.slot_y(s);
     P.sync_from(y, (size_t)T * pitch);
     P.pf[P_IN].total_ms += ms_since(t0);
@@ -582,7 +704,7 @@ void npu_prefill::out_take(int s, int il, int T, float* out) {
     Impl& P = *p_;
     (void)il;
     const auto t0 = clk::now();
-    P.get(out, D, *P.slot_y(s), D, T, (int)ov::dq_rows(T));
+    P.get(out, D, *P.slot_y(s), D, T, P.rows_of(npu_decode::O_PROJ, T));
     P.pf[P_OUT].total_ms += ms_since(t0);
 }
 

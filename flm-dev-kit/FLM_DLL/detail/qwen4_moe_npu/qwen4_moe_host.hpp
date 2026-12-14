@@ -244,9 +244,10 @@ public:
     ///        padding rows are the backend's), then hc_bf16 returns the gate as bf16 [T][HCD], valid until the next product
     virtual u16* hc_x(int T) { (void)T; return nullptr; }
     virtual const u16* hc_bf16(int il, int mixer, int T) { (void)il; (void)mixer; (void)T; return nullptr; }
-    /// \brief hc_x as the device's bfp16 A tiles (qwen4_moe_xbfp.hpp, nb 16-row blocks per k tile): the caller packs
-    ///        xn's rows there instead (nullptr: no such path), then hc_bf16 as above
-    virtual u8* hc_xq(int T, uint32_t& nb) { (void)T; (void)nb; return nullptr; }
+    /// \brief hc_x as the device's bfp16 tiles of rg rows (8 columns x rg rows of 9 B each, in k chunks of 32 rg
+    ///        columns, nb row blocks per chunk; rg 16: qwen4_moe_xbfp.hpp's A tiles): the caller packs xn's rows there
+    ///        instead (nullptr: no such path), then hc_bf16 as above
+    virtual u8* hc_xq(int T, uint32_t& nb, uint32_t& rg) { (void)T; (void)nb; (void)rg; return nullptr; }
     /// \brief hc in place on the device's own x and y (the same products and roundings as hc()): hc_begin() readies the
     ///        down product's headers (false: no such path) and tells where the caller writes x[t][col] as bf16 and
     ///        flushes it; hc_run() then runs both products and tells where gate[t][row] is in the y units (fp32, rows of

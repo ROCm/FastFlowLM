@@ -207,8 +207,35 @@ void Qwen4_MOEVLImageEncoder::init_weights(SafeTensors &q4nx){
     );
 }
 
+namespace {
+// Q4M_VIS_PROF=1: the encoder's stages summed over the layers, printed once per encode (us)
+struct vis_prof {
+    enum { SETUP, EMBED, LN1, QKV_W, QKV, ROPE, MHA, O_W, O, RES_LN2, FC_W, FC1, FC2, RES2, MERGER, N };
+    const bool on = std::getenv("Q4M_VIS_PROF") != nullptr;
+    double us[N] = {};
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now(), start = t0;
+    void tick(int s) {
+        if (!on) return;
+        auto t = std::chrono::steady_clock::now();
+        us[s] += std::chrono::duration<double, std::micro>(t - t0).count();
+        t0 = t;
+    }
+    void print(int seq_len) const {
+        if (!on) return;
+        static const char* name[N] = {"setup", "embed", "ln1", "qkv_w", "qkv", "rope", "mha", "o_w", "o",
+                                      "res_ln2", "fc_w", "fc1", "fc2", "res2", "merger"};
+        double total = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        printf("[q4m vis] seq %d total %.1f ms:", seq_len, total / 1e3);
+        for (int i = 0; i < N; i++) printf(" %s %.1f", name[i], us[i] / 1e3);
+        printf("\n");
+        fflush(stdout);
+    }
+};
+}
+
 std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payload_ptr)
 {
+    vis_prof vp;
     //
     //DEBUG
     #ifdef DEBUG_PRINT_ENCODE_ERROR_METRICS
@@ -365,6 +392,7 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         memset(mha_qkv_output_mm_o_input.data(), 0, mha_qkv_output_mm_o_input.size() * sizeof(bf16));
         mha_qkv_output_mm_o_input.sync_to_device();
     }
+    vp.tick(vis_prof::SETUP);
 
     DEBUG_BLOCK(
         1,
@@ -532,6 +560,7 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
     )
 
     constexpr bool DEBUG_NO_REGRESSION_ERROR = false;
+    vp.tick(vis_prof::EMBED);
 
     for(int layer_idx = 0; layer_idx < QWEN4_MOE_VISION_NUM_LAYERS; layer_idx++){
 
@@ -594,11 +623,14 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
 
         #endif
 
+        vp.tick(vis_prof::LN1);
         auto time_start_qkv_projection = std::chrono::high_resolution_clock::now();
         mm_qkv_input.sync_to_device();
         attn_qkv_weight[layer_idx].sync_to_device();
+        vp.tick(vis_prof::QKV_W);
         qkv_projection_app( mm_qkv_input,  attn_qkv_weight[layer_idx], mm_qkv_output_mha_input   );
         mm_qkv_output_mha_input.sync_from_device();
+        vp.tick(vis_prof::QKV);
         DEBUG_BLOCK(1,
         if (layer_idx == 0) {
             header_print_r("DEBUG", "After QKV projection, before adding bias, hidden states");
@@ -708,11 +740,13 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         #endif
 
         // now mha
+        vp.tick(vis_prof::ROPE);
         auto time_start_mha = std::chrono::high_resolution_clock::now();
         mm_qkv_output_mha_input.sync_to_device();
         mha_qkv_output_mm_o_input.sync_to_device();
         flash_attention_app(mha_qkv_output_mm_o_input, mm_qkv_output_mha_input);
         mha_qkv_output_mm_o_input.sync_from_device();
+        vp.tick(vis_prof::MHA);
 
         DEBUG_BLOCK(1,
         if (layer_idx == 0) {
@@ -748,8 +782,10 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         auto time_start_o_projection = std::chrono::high_resolution_clock::now();
         mha_qkv_output_mm_o_input.sync_to_device();
         o_proj_weight[layer_idx].sync_to_device();
+        vp.tick(vis_prof::O_W);
         o_projection_app( mha_qkv_output_mm_o_input,  o_proj_weight[layer_idx], mm_o_output_fc1_proj_input   );
         mm_o_output_fc1_proj_input.sync_from_device();
+        vp.tick(vis_prof::O);
 
         DEBUG_BLOCK(1,
         if (layer_idx == 0) {
@@ -833,10 +869,13 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
 
         // now to fc1
         auto time_start_fc1 = std::chrono::high_resolution_clock::now();
+        vp.tick(vis_prof::RES_LN2);
         mm_o_output_fc1_proj_input.sync_to_device();
         mlp_fc1_weight[layer_idx].sync_to_device();
         mlp_fc2_weight[layer_idx].sync_to_device();
+        vp.tick(vis_prof::FC_W);
         mlp_fc1_app( mm_o_output_fc1_proj_input,  mlp_fc1_weight[layer_idx],   mm_fc1_output_fc2_input );
+        vp.tick(vis_prof::FC1);
         // mm_fc1_output_fc2_input.sync_from_device();
         auto time_end_fc1 = std::chrono::high_resolution_clock::now();
         #ifdef DEBUG_PRINT_ENCODE_TIME_DETAIL
@@ -879,6 +918,7 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         auto time_start_mlp_fc2 = std::chrono::high_resolution_clock::now();
         mlp_fc2_app( mm_fc1_output_fc2_input,  mlp_fc2_weight[layer_idx],   mm_fc2_output );
         mm_fc2_output.sync_from_device();
+        vp.tick(vis_prof::FC2);
 
         DEBUG_BLOCK(1,
         if (layer_idx == 0) {
@@ -949,6 +989,7 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         header_print_r("DEBUG", "After layer " + std::to_string(layer_idx) + ", hidden states");
         utils::print_matrix(hidden_state, Padded_QWEN4_MOE_VISION_HIDDEN_SIZE, 8, 10);
         )
+        vp.tick(vis_prof::RES2);
     }
 
     // // do it for last layer deepstack
@@ -987,6 +1028,11 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
 
     memcpy(final_deepstack_hidden_vector.data(), merger_fc2_output.data(), sizeof(bf16) *merger_seq_len * Padded_QWEN4_MOE_VISION_OUT_HIDDEN_SIZE);
     final_res.push_back(final_deepstack_hidden_vector);
+    vp.tick(vis_prof::MERGER);
+    vp.print(seq_len);
+    if (vp.on) printf("[q4m vis] dims layers %u embed %u heads %u head_dim %u inter %u pad %d\n",
+        QWEN4_MOE_VISION_NUM_LAYERS, QWEN4_MOE_VISION_EMBED_DIM, QWEN4_MOE_VISION_NUM_HEADS,
+        QWEN4_MOE_VISION_HEAD_DIM, _QWEN4_MOE_VISION_MLP_INTERMEDIATE_SIZE, seq_len_padded);
     #ifdef DEBUG_PRINT_ENCODE_ERROR_METRICS
         // compare with the reference
         buffer<bf16> deepstack_output_ptr_ref;
