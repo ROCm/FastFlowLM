@@ -57,8 +57,8 @@ overlay takes. A runtime whose package or libraries did not build, or
 (dispatch, with --artifacts) whose artifacts expired, is left out with a
 reason. Nightly, the bench runs only if dev-kit engine or kernel source
 changed since the commit the latest baseline benched (changes.py
-devkit_bench between the two), or with no baseline; otherwise the previous
-baseline stands. A dispatch benches regardless (it was asked for); only a
+devkit_bench_source between the two), or with no baseline; otherwise the
+previous baseline stands. A dispatch benches regardless (it was asked for); only a
 dispatch with --no-force and no --models follows the nightly rule. The
 dev-kit full refresh (refresh) benches the whole assigned set, uncapped,
 every engine overlaid, whatever changed.
@@ -427,15 +427,18 @@ def load_maps(repo_root: Path, ref: str = "") -> tuple[dict, "select_models.chan
     return catalog, engines, assignment
 
 
-def source_changed(repo_root: Path, base: str, head: str) -> tuple[bool, str]:
-    """changes.py devkit_bench between two commits."""
+def source_changed(repo_root: Path, base: str, head: str) -> tuple[bool, str, bool]:
+    """changes.py between two commits: (devkit_bench_source, its summary,
+    devkit_bench_shared). A changes.py from before those outputs:
+    devkit_bench, which meant the same then."""
     proc = subprocess.run([sys.executable, str(repo_root / ".github/script/ci/changes.py"),
                            "--repo", str(repo_root), "--base", base, "--head", head],
                           capture_output=True, text=True)
     out = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
-    if proc.returncode != 0 or "devkit_bench" not in out:
-        return True, "change detection failed: benching"
-    return out["devkit_bench"] == "true", out.get("summary", "")
+    key = "devkit_bench_source" if "devkit_bench_source" in out else "devkit_bench"
+    if proc.returncode != 0 or key not in out:
+        return True, "change detection failed: benching", False
+    return out[key] == "true", out.get("summary", ""), out.get("devkit_bench_shared") == "true"
 
 
 # ── Commands ─────────────────────────────────────────────────────────────────
@@ -581,7 +584,7 @@ def cmd_plan(args) -> int:
             except ValueError:
                 base = ""
         if SHA.match(base):
-            changed, why = source_changed(repo_root, base, plan["head_sha"])
+            changed, why, _ = source_changed(repo_root, base, plan["head_sha"])
             if not changed:
                 write_outputs({**no, "reason": f"no dev-kit engine or kernel source change since the "
                                f"baseline's {base[:10]}: the previous baseline stands"})

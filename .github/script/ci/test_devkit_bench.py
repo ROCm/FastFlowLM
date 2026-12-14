@@ -1050,11 +1050,12 @@ class Resolve(unittest.TestCase):
             self.assertFalse(resolve.is_ancestor(Path(d), second, first))
             self.assertFalse(resolve.is_ancestor(Path(d), SHA_B, second))
 
-    def plan_cli(self, plan, *extra, changed=False, rc=0):
+    def plan_cli(self, plan, *extra, changed=False, shared=False, rc=0):
         """cmd_plan with source_changed stubbed; its outputs."""
         saved = resolve.source_changed
         calls = []
-        resolve.source_changed = lambda root, base, head: (calls.append((base, head)) or (changed, "x"))
+        resolve.source_changed = lambda root, base, head: (calls.append((base, head))
+                                                           or (changed, "x", shared))
         try:
             with tempfile.TemporaryDirectory() as d:
                 path, base = os.path.join(d, "plan.json"), os.path.join(d, "baseline.json")
@@ -1112,6 +1113,15 @@ class Resolve(unittest.TestCase):
         matrix = json.loads(v["matrix"])
         self.assertTrue(matrix)
         self.assertTrue(all(e["families"] for e in matrix))
+
+    def test_source_changed_reads_the_source_output(self):
+        # The nightly keys on devkit_bench_source (any engine or kernel
+        # source), not on whether a pull request would bench it.
+        script = (BENCH.parent / "ci/changes.py").read_text(encoding="utf-8")
+        self.assertIn('"devkit_bench_source"', script)
+        self.assertIn('"devkit_bench_shared"', script)
+        text = Path(resolve.__file__).read_text(encoding="utf-8")
+        self.assertIn('key = "devkit_bench_source" if "devkit_bench_source" in out else "devkit_bench"', text)
 
     def test_plan_cli_pr(self):
         # Called from Build and Test: this run's artifacts, no index.
