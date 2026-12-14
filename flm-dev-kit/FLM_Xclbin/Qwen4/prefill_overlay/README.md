@@ -88,6 +88,11 @@ both cores of a pair. x is the host's bfp16 tiles in the sx layout
 | in_proj attention, Q8_0 2048 -> 9216 | 3282 us | 23.6 TOPS |
 | out, Q8_0 4096 -> 2048 | 1438 us | 23.9 TOPS |
 | mHC up, Q8_0 256 -> 8192 | 1071 us | 8.0 TOPS |
+| mHC down, Q8_0 8192 -> 256 | 1603 us | 5.4 TOPS |
+
+mHC down alone is slower on sx than on dq, but in a layer it sits between mHC
+products that run on sx: on sx it saves the switches, and the layer's mHC time is
+the same either way.
 
 ### Where the weights are
 
@@ -167,7 +172,8 @@ checked bit for bit against runs after a full switch.
 4. speed, and one layer's experts at 2048 tokens.
 
 Result 2026-12-04: PASSED, soak 1800 / 1800. 2026-12-10 `--xbfp`: all nine
-products at 2048 and 200 rows dqx == dq bit for bit.
+products at 2048 and 200 rows dqx == dq bit for bit. 2026-12-13 `--sx`: PASSED,
+fp64 rel-rms 0.89-0.95 %, soak 200 / 200.
 
 ## Peano
 
