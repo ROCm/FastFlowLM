@@ -219,6 +219,51 @@ class Required(unittest.TestCase):
         self.assertEqual(chat("pr"), ["qwen3.5-oga-hipep:9b"])
 
 
+def decision_plan(tier="pr", families=(), **kw) -> Plan:
+    cat = {m.id: m for m in (
+        Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+        Model(id="d3:lite", family="d3", size=0.8e9, labels=["decision"]),
+        Model(id="d3:turbo", family="d3", size=16e9, labels=["decision"]),
+        Model(id="d1-omni:600m", family="d1", size=0.9e9, labels=["decision"]),
+        Model(id="d1:2b", family="d1", size=2.4e9, labels=["decision"]),
+        # A decision family no table here names: its label routes it.
+        Model(id="d9:1b", family="d9", size=1e9, labels=["decision"]),
+    )}
+    return Plan(cat, tier, list(families), **kw)
+
+
+class Decision(unittest.TestCase):
+    def test_d1_and_labelled_models_are_decision_models_not_chat(self):
+        for tier in ("install", "pr", "full"):
+            with self.subTest(tier=tier):
+                p = decision_plan(tier, ["d1", "d9"], required=["d1:2b", "d9:1b"])
+                self.assertNotIn("d1:2b", p.chat())
+                self.assertNotIn("d9:1b", p.chat())
+                self.assertIn("d1:2b", p.suite("decision"))
+                self.assertIn("d9:1b", p.suite("decision"))
+                self.assertNotIn("d1:2b", p.suite("api"))
+
+    def test_touching_d1_tests_every_d1_model(self):
+        self.assertEqual(decision_plan().suite("decision"), ["d3:lite"])
+        self.assertEqual(decision_plan(families=["d1"]).suite("decision"),
+                         ["d3:lite", "d1-omni:600m", "d1:2b"])
+
+    def test_full_tests_every_decision_model(self):
+        self.assertEqual(sorted(decision_plan("full").suite("decision")),
+                         ["d1-omni:600m", "d1:2b", "d3:lite", "d3:turbo", "d9:1b"])
+
+    def test_the_catalog_labels_its_decision_models(self):
+        """The labels plan.py and changes.py route by are on every entry of
+        the known non-chat families, and route each to its suite."""
+        expected = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding",
+                    "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr", "cohere-transcribe2": "asr"}
+        for model_id, entry in real_catalog().items():
+            family = changes.family_of(entry)
+            if family in expected:
+                with self.subTest(model=model_id):
+                    self.assertEqual(changes.entry_suite(entry), expected[family])
+
+
 def whisper_plan(tier="pr", families=(), **kw) -> Plan:
     cat = {m.id: m for m in (
         Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),

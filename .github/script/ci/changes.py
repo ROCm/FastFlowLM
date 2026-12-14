@@ -929,18 +929,39 @@ TEST_SCOPES = (
 )
 
 
+# Catalog labels ("label") that mark a model no chat suite tests, and the suite
+# that tests it: decision models answer /v1/systemone only (the decision
+# suite), embedding models /v1/embeddings, and transcription models (Whisper,
+# Cohere Transcribe, r2t2) are the server's ASR model, which the asr suite
+# tests (r2t2 through its asr_chat list). Read from the entries, so a new
+# family of such models needs no line here. npu_test/plan.py reads the same
+# labels from `flm list --json`.
+LABEL_SUITES = (("decision", "decision"), ("embeddings", "embedding"), ("transcription", "asr"))
+# The same for the known families of such models, for an entry with no label
+# or a family the given catalog does not list (a removed one, or no catalog at
+# hand).
+NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding",
+                          "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr",
+                          "cohere-transcribe2": "asr"}
+
+
+def entry_suite(entry: dict) -> Optional[str]:
+    """The suite a non-chat catalog entry belongs to (LABEL_SUITES), None for
+    a chat model."""
+    labels = entry.get("label")
+    labels = labels if isinstance(labels, list) else []
+    return next((suite for label, suite in LABEL_SUITES if label in labels), None)
+
+
 def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
-    """The suites that exercise models of these families."""
+    """The suites that exercise models of these families: each entry's
+    labelled suite (LABEL_SUITES), and the chat suites for its chat models."""
     out = set()
     for fam in families:
-        if fam in ("d3", "d1"):
-            # decision models answer System One requests only, never chat
-            out.add("decision")
-        elif fam == "embed-gemma":
-            out.add("embedding")
-        elif fam in ("whisper-v3", "whisper"):
-            out.add("asr")
-        else:
+        fallback = NON_CHAT_FAMILY_SUITES.get(fam)
+        kinds = {entry_suite(e) or fallback for e in catalog.values() if family_of(e) == fam} or {fallback}
+        out |= kinds - {None}
+        if None in kinds:
             # api too: the OpenAI contract (tools, streaming, usage) goes
             # through each family's frontend, and npu_test's pr tier adds a
             # model of every touched family to it (plan.py). Without it an
@@ -948,7 +969,8 @@ def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
             # (#1252, #1347) until an unrelated push ran every suite.
             out |= {"chat", "prefix_cache", "api"}
             # Chat models with an audio encoder are tested by the asr suite.
-            if any(family_of(e) == fam and e.get("asr") for e in catalog.values()):
+            if any(family_of(e) == fam and e.get("asr") and not (entry_suite(e) or fallback)
+                   for e in catalog.values()):
                 out.add("asr")
     return out
 

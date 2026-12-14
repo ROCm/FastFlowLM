@@ -788,6 +788,36 @@ class Decide(unittest.TestCase):
                 self.assertEqual((families(out), out["suites"], out["asr_full"]),
                                  ({"r2t2"}, "asr", "true"))
 
+    def test_family_suites_route_by_catalog_label(self):
+        """Decision, embedding and transcription entries go to the suite that
+        tests them, by their label, whatever the family: d1 to decision,
+        r2t2 and cohere-transcribe2 to asr (never chat); chat families to
+        chat, prefix_cache and api, and asr too when one has audio."""
+        real = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        for fams, want in (({"d1"}, {"decision"}), ({"d3"}, {"decision"}),
+                           ({"embed-gemma"}, {"embedding"}), ({"whisper-v3"}, {"asr"}),
+                           ({"r2t2"}, {"asr"}), ({"cohere-transcribe2"}, {"asr"}),
+                           ({"qwen3"}, {"chat", "prefix_cache", "api"}),
+                           ({"gemma4e"}, {"chat", "prefix_cache", "api", "asr"})):
+            with self.subTest(fams=fams):
+                self.assertEqual(changes.family_suites(fams, real), want)
+                # The same without a catalog that lists them.
+                if "chat" not in want:
+                    self.assertEqual(changes.family_suites(fams, {}), want)
+        labelled = {"d9:1b": {"label": ["decision"], "details": {"family": "d9"}},
+                    "mix:a": {"label": ["transcription"], "asr": True, "details": {"family": "mix"}},
+                    "mix:b": {"details": {"family": "mix"}}}
+        self.assertEqual(changes.family_suites({"d9"}, labelled), {"decision"})
+        self.assertEqual(changes.family_suites({"mix"}, labelled), {"asr", "chat", "prefix_cache", "api"})
+        # A model_list.json change to a d1 entry selects decision alone.
+        base = catalog(qwen3__0_6b=("Qwen3-0.6B-NPU2", "qwen3"))
+        head = json.loads(base)
+        head["models"]["d1"] = {"2b": {"name": "D1-2B-NPU2", "label": ["decision"], "details": {"family": "d1"}}}
+        head = json.dumps(head)
+        d = changes.decide([changes.MODEL_LIST], FakeGit(base={changes.MODEL_LIST: base},
+                                                         head={changes.MODEL_LIST: head}), head)
+        self.assertEqual((d.families, d.suites_value(), d.new_models), ({"d1"}, "decision", ["d1:2b"]))
+
     def test_new_models_are_entries_with_new_weights(self):
         base = json.loads(catalog(qwen3__0_6b=("Qwen3-0.6B-NPU2", "qwen3"), lfm2__1b=("LFM2", "lfm2"),
                                   **{"qwen3.5-oga-hipep__9b": ("Q35-9B_gpuep", "qwen3.5")}))
