@@ -288,3 +288,13 @@ Python's standard library suffices for planning and fixtures. Install the
 Hugging Face `tokenizers` Python package separately in the execution
 environment for offline counting; the runner records its version and never
 installs dependencies itself.
+
+Execution requires live Linux cgroup v2 evidence. Use the host cgroup namespace and
+an unobscured, read-only view of the full hierarchy. The runner verifies the cgroup2
+filesystem root, memory controller, and its own PID in the selected leaf. If automatic
+path resolution cannot establish that view, `--enclosing-cgroup PATH` may identify the
+job leaf on a separately mounted full host hierarchy. The same live checks apply; a
+number from a scheduler, a private mount root, or host MemAvailable alone cannot admit
+a run. Each non-root ancestor must expose current usage, max, high, and memory events.
+Effective headroom is the minimum of host availability and remaining finite max/high
+at each ancestor. A verified global root is not subject to those child controls.

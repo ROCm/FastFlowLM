@@ -68,7 +68,7 @@ class MemoryPolicy:
 
 def headroom(row):
     available = row.get("available_bytes")
-    if available is None:
+    if not has_counters(row):
         return 0
     for group in row["cgroups"]:
         for limit in (group["max_bytes"], group["high_bytes"]):
@@ -82,11 +82,15 @@ def has_counters(row):
     for key in ("available_bytes", "swap_in_pages", "swap_out_pages", "page_size_bytes"):
         if type(row.get(key)) is not int or row[key] < (1 if key == "page_size_bytes" else 0):
             return False
+    if row.get("hierarchy_verified") is not True or not row.get("cgroups"):
+        return False
     for group in row["cgroups"]:
+        if group.get("kernel_root"):
+            continue  # The verified global root has no memory.max/high or memory.events.
         limits = (group["max_bytes"], group["high_bytes"])
-        scoped = group.get("non_root", False) or any(v is not None for v in limits)
-        if scoped and (None in limits or not isinstance(group["current_bytes"], int) or
-                       not all(k in group["events"] for k in EVENTS[:-1])):
+        if (any(v != "max" and (type(v) is not int or v < 0) for v in limits) or
+                type(group["current_bytes"]) is not int or group["current_bytes"] < 0 or
+                not all(type(group["events"].get(k)) is int for k in EVENTS[:-1])):
             return False
     return True
 

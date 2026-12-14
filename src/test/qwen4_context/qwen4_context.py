@@ -421,7 +421,25 @@ def kib(fields, name):
     return value * 1024 if value is not None else None
 
 
-def cgroups():
+def kernel_cgroup_root(path):
+    # kernfs inode 1 denotes the filesystem root, not merely a namespace's mount point.
+    stat = path.stat()
+    device = f"{os.major(stat.st_dev)}:{os.minor(stat.st_dev)}"
+    return stat.st_ino == 1 and any(line.split()[2] == device and " - cgroup2 " in line
+                                   for line in (read_text("/proc/self/mountinfo") or "").splitlines())
+
+
+def visible_hierarchy(groups):
+    try:
+        return bool(groups and kernel_cgroup_root(groups[-1]) and
+                    "memory" in (read_text(groups[-1] / "cgroup.controllers") or "").split() and
+                    str(os.getpid()) in (read_text(groups[0] / "cgroup.procs") or "").split() and
+                    all(p.stat().st_dev == groups[-1].stat().st_dev for p in groups))
+    except OSError:
+        return False
+
+
+def cgroups(enclosing_leaf=None):
     group = next((s[3:] for s in (read_text("/proc/self/cgroup") or "").splitlines() if s.startswith("0::")), None)
     if group is None:
         return []
@@ -430,12 +448,16 @@ def cgroups():
         if fs.startswith("cgroup2 "):
             root, base = (Path(s) for s in mount.split()[3:5])
             try:
-                child = base / Path(group).relative_to(root)
-            except ValueError:
+                child = enclosing_leaf.resolve(strict=True) if enclosing_leaf else base / Path(group).relative_to(root)
+                if ".." in child.parts or not child.is_relative_to(base):
+                    continue
+            except (ValueError, OSError):
                 continue
             if not child.is_dir():
                 continue
-            return [p for p in (child, *child.parents) if p == base or base in p.parents]
+            paths = [p for p in (child, *child.parents) if p == base or base in p.parents]
+            if visible_hierarchy(paths):
+                return paths
     return []
 
 
@@ -448,6 +470,7 @@ def group_memory(groups):
 
         events = proc_fields(path / "memory.events")
         rows.append({"ancestor": depth, "non_root": depth < len(groups) - 1,
+                     "kernel_root": depth == len(groups) - 1 and kernel_cgroup_root(path),
                      "current_bytes": field("memory.current"),
                      "max_bytes": field("memory.max"), "high_bytes": field("memory.high"),
                      "events": {key: value for key in EVENTS if (value := integer(events, key)) is not None}})
@@ -489,7 +512,7 @@ def memory(groups, pid=None):
             "pss_anon_bytes": kib(process, "Pss_Anon:"), "pss_file_bytes": kib(process, "Pss_File:"),
             "process_minor_faults": int(counters[7]) if len(counters) > 9 else None,
             "process_major_faults": int(counters[9]) if len(counters) > 9 else None,
-            "cgroups": group_memory(groups), "thermal": thermal(), "driver_bo_bytes": None}
+            "hierarchy_verified": visible_hierarchy(groups), "cgroups": group_memory(groups), "thermal": thermal(), "driver_bo_bytes": None}
 
 
 def qualify_memory(args, groups, deadline, samples):
@@ -1150,6 +1173,7 @@ def arguments(argv):
                         help="use the pinned text template when the frontend explicitly lacks prompt diagnostics")
     parser.add_argument("--direct-model-hash", action="store_true",
                         help="verify every LFS model byte via Linux direct I/O without filling page cache")
+    parser.add_argument("--enclosing-cgroup", type=Path, help="job leaf on a full host cgroup2 mount")
     parser.add_argument("--execute", action="store_true", help="opt in to starting the verified binary")
     parser.add_argument("--authorize-idle-npu", action="store_true", help="attest permission and exclusive NPU access")
     for path in ("target-dir", "draft-dir", "assets", "artifact-lock"):
@@ -1214,7 +1238,7 @@ def main(argv=None):
 
 def _main(argv):
     args, cases = arguments(argv)
-    groups = cgroups()
+    groups = cgroups(args.enclosing_cgroup)
     manifest = {"schema_version": 1, "status": "planned", "reason": "plan only; --execute was not provided",
                 "repository": repository(), "cases": [asdict(c) for c in cases],
                 "host": host_manifest(args.out, groups),

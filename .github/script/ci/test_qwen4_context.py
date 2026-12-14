@@ -292,7 +292,7 @@ def memory_reading(t=0, available=66 * bench.GIB, pages_in=0, pages_out=0, page_
     return {"memory_time_s": t, "available_bytes": available, "page_size_bytes": page_size,
             "swap_in_pages": pages_in, "swap_out_pages": pages_out, "oom_kills": oom,
             "memory_psi": {"some_total_us": psi_us, "full_total_us": psi_us}, "cgroup_memory_psi": None,
-            "pss_bytes": 0, "cgroups": [{"current_bytes": 0, "max_bytes": "max", "high_bytes": "max",
+            "hierarchy_verified": True, "pss_bytes": 0, "cgroups": [{"current_bytes": 0, "max_bytes": "max", "high_bytes": "max",
                                          "events": events}]}
 
 
@@ -300,6 +300,34 @@ class PressurePolicy(unittest.TestCase):
     def guard(self, *, phase="admission", baseline=None, policy=None):
         return bench.MemoryGuard(baseline or memory_reading(), 8 * bench.GIB, 55 * bench.GIB,
                                  phase, policy or bench.MemoryPolicy())
+
+    def test_effective_enclosing_headroom(self):
+        row = memory_reading()
+        group, = row["cgroups"]
+        self.assertEqual(bench.headroom(row), 66 * bench.GIB)
+        for groups, verified in [([], True), ([dict(group, current_bytes=None)], True),
+                                 ([dict(group, max_bytes=None)], True), ([dict(group, high_bytes=None)], True),
+                                 ([dict(group, events={})], True), ([group], False),
+                                 ([dict(group, non_root=False, current_bytes=None, max_bytes=None,
+                                        high_bytes=None, events={})], True)]:
+            sample = dict(row, cgroups=groups, hierarchy_verified=verified)
+            self.assertFalse(bench.has_counters(sample))
+            self.assertEqual(bench.headroom(sample), 0)
+        nested = [group, dict(group, current_bytes=35, max_bytes=70), dict(group, current_bytes=88, high_bytes=100)]
+        self.assertEqual(bench.headroom(dict(row, cgroups=nested)), 12)
+
+    def test_host_mount_evidence_is_required_even_for_explicit_leaf(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            leaf = root / "job"
+            leaf.mkdir()
+            (leaf / "cgroup.procs").write_text(str(os.getpid()))
+            (root / "cgroup.controllers").write_text("memory cpu")
+            self.assertFalse(bench.visible_hierarchy([leaf, root]))  # Not the cgroup2 filesystem root.
+            with patch.object(bench, "kernel_cgroup_root", return_value=True):
+                self.assertTrue(bench.visible_hierarchy([leaf, root]))
+                (leaf / "cgroup.procs").write_text("0")
+                self.assertFalse(bench.visible_hierarchy([leaf, root]))
 
     def test_idle_and_recorded_isolated_swap_in_get_admitted(self):
         for deltas in ((0, 0, 0), (22, 1, 6)):
