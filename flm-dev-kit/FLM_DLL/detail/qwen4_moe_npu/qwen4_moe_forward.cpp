@@ -1748,8 +1748,15 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         rms_norm(ot, ot, L.ssm_norm, GDH);
         for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(zt[d]);
     };
-    // the delta rule, one v head per work item
-    auto delta = [&](int a, int n, bool gated = false) {
+    // gate_one with z read from the in_proj's y (zt: bf16 z of the head)
+    auto gate_y = [&](int64_t i, const u16* zt) {
+        float* ot = o + i * GDH;
+        rms_norm(ot, ot, L.ssm_norm, GDH);
+        for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(bf2f(zt[d]));
+    };
+    // the delta rule, one v head per work item; yr (if not null): the gate's z of tokens [a, a + n) in the in_proj's y
+    // (pitch ld)
+    auto delta = [&](int a, int n, bool gated = false, const u16* yr = nullptr, size_t ld = 0) {
         auto vhead = [&](int j) {
             const size_t h = (size_t)j * GDH * GDH;
             float* S = s.ssm[il].data() + h;
@@ -1759,7 +1766,9 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
                 S = Sp;
             }
             delta_head(L, j, S, c + (size_t)a * CH, al.data() + (size_t)a * GV_H, be.data() + (size_t)a * GV_H, n, o + (size_t)a * GVD);
-            if (gated)
+            if (gated && yr)
+                for (int t = a; t < a + n; t++) gate_y((int64_t)t * GV_H + j, yr + (size_t)(t - a) * ld + CH + (size_t)j * GDH);
+            else if (gated)
                 for (int t = a; t < a + n; t++) gate_one((int64_t)t * GV_H + j);
         };
         if (T > 1) par_for(GV_H, vhead);
@@ -1796,12 +1805,45 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             }
         });
     };
-    auto unpack = [&](const u16* y, size_t ld, int a, int n) {
+    // conv_silu_l2 with the q, k, v of tokens [a, a + n) read from the in_proj's y (pitch ld); qkv then holds only the
+    // range's last GCONV - 1 tokens (the next range's and the ring's)
+    auto conv_silu_l2_y = [&](int a, int n, const u16* yr, size_t ld) {
+        constexpr int NB = CH / GDH;
+        par_for((int64_t)n * NB, [&](int64_t k) {
+            const int t = a + (int)(k / NB), b = (int)(k % NB), P = P0 + t, c0 = b * GDH;
+            float* ct = c + (size_t)t * CH;
+            const u16* xt = yr + (size_t)(t - a) * ld;
+            const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
+            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = bf2f(w3[ch]) * bf2f(xt[ch]);
+            for (int j = 1; j < GCONV; j++) {
+                const int pj = P - j;
+                if (pj < 0) break;
+                const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
+                if (pj - P0 >= a) {
+                    const u16* xj = yr + (size_t)(pj - P0 - a) * ld;
+                    for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] += bf2f(wj[ch]) * bf2f(xj[ch]);
+                } else {
+                    const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
+                    for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
+                }
+            }
+            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = silu(ct[ch]);
+            if (b < 2 * GK_H) {
+                float* v = ct + c0;
+                const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
+                for (int d = 0; d < GDH; d++) v[d] *= inv;
+            }
+        });
+    };
+    // direct: q, k, v of the range's last GCONV - 1 tokens only, no z (conv_silu_l2_y and gate_y read them from y)
+    auto unpack = [&](const u16* y, size_t ld, int a, int n, bool direct = false) {
         par_for(n, [&](int i) {
             const int t = a + i;
             const u16* yt = y + (size_t)i * ld;
-            for (int k = 0; k < CH; k++) qkv[(size_t)t * CH + k] = bf2f(yt[k]);
-            for (int k = 0; k < GVD; k++) z[(size_t)t * GVD + k] = bf2f(yt[CH + k]);
+            if (!direct || i >= n - (GCONV - 1))
+                for (int k = 0; k < CH; k++) qkv[(size_t)t * CH + k] = bf2f(yt[k]);
+            if (!direct)
+                for (int k = 0; k < GVD; k++) z[(size_t)t * GVD + k] = bf2f(yt[CH + k]);
             for (int k = 0; k < GV_H; k++) al[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + k]);
             for (int k = 0; k < GV_H; k++) be[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + GV_H + k]);
         }, n > 1);
@@ -1825,6 +1867,10 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             }
         } guard{mm};
         size_t ld = 0;
+        // the range's q, k, v and z read from the in_proj's y (valid until its slot is put again, after the gate), not
+        // from an fp32 copy: the same values, about 96 MB per layer less written and read (Q4M_GDN_DIRECT=0: off)
+        static const bool direct_env = !(std::getenv("Q4M_GDN_DIRECT") && std::atoi(std::getenv("Q4M_GDN_DIRECT")) == 0);
+        const bool direct = direct_env && fuse;
         mm->in_put(0, il, x, rn(0));
         mm->start(0, false, il, rn(0));
         for (int k = 0; k < N; k++) {
@@ -1833,19 +1879,20 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             sp.lap("gd_npu");
             if (k >= 2) mm->out_take((k - 2) % 3, il, rn(k - 2), out + (size_t)ra[k - 2] * D);
             const u16* y = mm->in_take(sk, il, n, ld);   // (ld is set by the call: not an argument beside it)
-            unpack(y, ld, a, n);
+            unpack(y, ld, a, n, direct);
             if (k + 1 < N) mm->in_put((k + 1) % 3, il, x + (size_t)ra[k + 1] * D, rn(k + 1));
             if (k >= 1 && k + 1 < N) mm->start_pair((k - 1) % 3, true, rn(k - 1), (k + 1) % 3, false, rn(k + 1), il);
             else if (k >= 1) mm->start((k - 1) % 3, true, il, rn(k - 1));
             else if (k + 1 < N) mm->start((k + 1) % 3, false, il, rn(k + 1));
             sp.lap("gd_in");
-            if (fuse) conv_silu_l2(a, n);
+            if (direct) conv_silu_l2_y(a, n, y, ld);
+            else if (fuse) conv_silu_l2(a, n);
             else {
                 conv(a, n);
                 silu_l2(a, n);
             }
             sp.lap("gd_conv");
-            delta(a, n, fuse);
+            delta(a, n, fuse, direct ? y : nullptr, ld);
             sp.lap("gd_delta");
             if (!fuse) gate(a, n);
             mm->out_put(sk, il, o + (size_t)a * GVD, n);
