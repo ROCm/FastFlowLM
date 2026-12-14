@@ -260,8 +260,9 @@ struct npu_prefill::Impl {
     bool hc_q = false;   // hc_bf16's x: bfp16 A tiles (hc_xq), else bf16 rows (hc_x)
     bool sx_hcd = false;   // mHC down (both mixers) on sx: hc_xq's x in the sx layout
     std::vector<u8> xrow;   // dqx moe: each token's bfp16 row (D / 8 blocks of 9 bytes), copied to the experts' layouts
-    // the experts' two runs: their jobs change with every call, so the sequence is written each time
-    std::unique_ptr<npu_app> exp_gu, exp_dn;
+    // the experts' runs: their jobs change with every call, so the sequence is written each time (exp_gu2: the gate |
+    // up's second run, Q4M_EXP_SPLIT)
+    std::unique_ptr<npu_app> exp_gu, exp_gu2, exp_dn;
     std::unique_ptr<npu_attn> at;   // the dense attention (null: on the host)
     // the PLE block's key | value matrices as one Q8_0 round (null: on the host), its x and y
     std::unique_ptr<buffer<u8>> ple_w;
@@ -600,7 +601,7 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     Impl& P = *p_;
     P.dec = &dec;
     P.am = mgr.register_xclbin(xclbin);
-    for (std::unique_ptr<npu_app>* a : {&P.exp_gu, &P.exp_dn}) {
+    for (std::unique_ptr<npu_app>* a : {&P.exp_gu, &P.exp_gu2, &P.exp_dn}) {
         *a = std::make_unique<npu_app>(P.am->create_app());
         use_elf_writer(**a);
     }
@@ -1030,7 +1031,24 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     // the shared expert's gate | up, its down); the down's once the gate | up's is made, so the first needed has the
     // cores to itself (Q4M_DN_LATE=0: both at once)
     static const bool dn_late = [] { const char* e = std::getenv("Q4M_DN_LATE"); return !e || std::atoi(e) != 0; }();
-    std::future<std::pair<double, double>> cgu = Impl::expert_cmds(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU, q), cdn;
+    // the gate | up in two runs (Q4M_EXP_SPLIT: % of the rows in the first, default 35; 0: one run): the first's
+    // commands are written in about a third of the time, the second's while it runs. Each expert keeps its job (its
+    // tile height, its results)
+    static const int split_pct = [] { const char* e = std::getenv("Q4M_EXP_SPLIT"); return e ? std::atoi(e) : 35; }();
+    std::vector<ov::dq_job> jgb;
+    double fa = 1;   // the first run's share of the rows
+    if (split_pct > 0 && split_pct < 100) {
+        size_t na = 0;
+        while (na < jgu.size() && (int64_t)jgu[na].row * 100 < (int64_t)RE * split_pct) na++;
+        if (na > 0 && na < jgu.size()) {
+            int ra = 0;
+            for (size_t k = 0; k < na; k++) ra += (int)jgu[k].rows;
+            fa = (double)ra / (T * TOPK);
+            jgb.assign(jgu.begin() + (std::ptrdiff_t)na, jgu.end());
+            jgu.resize(na);
+        }
+    }
+    std::future<std::pair<double, double>> cgu = Impl::expert_cmds(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU, q), cgb, cdn;
     if (!dn_late) cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0, false);
 
     buffer<u16>& xe = P.ensure(P.xe, q ? xq_elems(RE, D) : (size_t)RE * D);
@@ -1124,12 +1142,22 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
         P.sh_worker.post([&] { P.sync_from(sd, (size_t)R * D); });
     }
 
-    P.run(P_EGU, 2 * eops, q ? ov::OP_DQX : ov::OP_DQ,
+    // each gate | up run starts the next run's commands (the second gate | up's, then the down's) before it goes
+    P.run(P_EGU, 2 * eops * fa, q ? ov::OP_DQX : ov::OP_DQ,
           [&](int from) -> npu_app& {
               npu_app& a = P.expert_app(*P.exp_gu, cgu, jgu, D, ov::DQ_ACT_GLU, from, q);
-              if (dn_late && !cdn.valid()) cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0, false);
+              if (!jgb.empty()) {
+                  if (!cgb.valid()) cgb = Impl::expert_cmds(*P.exp_gu2, jgb, D, ov::DQ_ACT_GLU, q);
+              } else if (dn_late && !cdn.valid()) cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0, false);
               return a;
           }, gu, xe, P.dec->experts_gate_up(il));
+    if (!jgb.empty())
+        P.run(P_EGU, 2 * eops * (1 - fa), q ? ov::OP_DQX : ov::OP_DQ,
+              [&](int from) -> npu_app& {
+                  npu_app& a = P.expert_app(*P.exp_gu2, cgb, jgb, D, ov::DQ_ACT_GLU, from, q);
+                  if (dn_late && !cdn.valid()) cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0, false);
+                  return a;
+              }, gu, xe, P.dec->experts_gate_up(il));
     if (q) sh_down();
     P.run(P_EDN, eops, ov::OP_DQ, [&](int from) -> npu_app& { return P.expert_app(*P.exp_dn, cdn, jdn, FF, 0, from, false); }, dn, gu,
           P.dec->experts_down(il));
