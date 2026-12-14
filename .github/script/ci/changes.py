@@ -143,7 +143,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              partial build always comes with staging, and every engine it
              does not build ships from src/lib; also when the engine build
              CI itself changed (ENGINE_BUILD_CI: devkit-engines.yml, the
-             devkit-build-lib-* actions, devkit_symbol_clash.py). Empty
+             devkit-build-lib-* actions, devkit_symbol_clash.py, the Windows
+             dependencies: setup_windows_deps.ps1, windows-deps/). Empty
              when the dll area is not selected
   devkit_stage
              true when a pull request's run (and the dev-kit full refresh)
@@ -343,11 +344,13 @@ DEVKIT_CI = re.compile(
 
 # The part of DEVKIT_CI that builds and checks the engines themselves: with
 # it changed, a pull request builds every engine (devkit_engines), not only
-# the ones it stages. The rest (changes.py's own tables, the other dev-kit
-# jobs) does not change how an engine builds.
+# the ones it stages. The Windows dependencies every Windows engine compiles
+# and links against (setup_windows_deps.ps1 and windows-deps/, which
+# devkit-build-lib-win lays out) count too. The rest (changes.py's own
+# tables, the other dev-kit jobs) does not change how an engine builds.
 ENGINE_BUILD_CI = re.compile(
     r"^\.github/(workflows/devkit-engines\.yml$|actions/devkit-build-lib-[^/]+/"
-    r"|script/ci/devkit_symbol_clash\.py$)")
+    r"|script/ci/(devkit_symbol_clash\.py|setup_windows_deps\.ps1)$|windows-deps/)")
 
 # The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml, their
 # actions, scripts and the scripts' tests). Build and Test calls

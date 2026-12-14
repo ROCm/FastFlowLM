@@ -1317,7 +1317,12 @@ class DevKitEngineBuild(unittest.TestCase):
                       ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
                        ".github/workflows/devkit-engines.yml"),
                       ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
-                       ".github/script/ci/devkit_symbol_clash.py")):
+                       ".github/script/ci/devkit_symbol_clash.py"),
+                      # The Windows dependencies every Windows engine builds against.
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
+                       ".github/script/ci/setup_windows_deps.ps1"),
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
+                       ".github/windows-deps/xrt_coreutil.def")):
             with self.subTest(files=files):
                 self.assertEqual(cli("--files", *files)["devkit_engines"], "all")
         # The rest of the dev-kit CI (a new engine's row in changes.py, the
