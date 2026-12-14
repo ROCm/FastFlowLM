@@ -467,9 +467,11 @@ class ApiCaseSelection(unittest.TestCase):
                 {"suite": "api", "case": name, "model": "qwen3:0.6b", "tier": "full", "why": "full tier"}
                 for name in ("usage.non_stream", "usage.stream")])
 
-    def _run_suite(self, run_all_source: str, **extra) -> tuple[SimpleNamespace, list[str]]:
+    def _run_suite(self, run_all_source: str, modules: dict[str, str] | None = None,
+                   **extra) -> tuple[SimpleNamespace, list[str]]:
         """api.run() for qwen3:0.6b on a pull request's Windows XRT job, with
-        this run_all.py; the job's ctx and the arguments the run got."""
+        this run_all.py and these test modules beside it (name -> source);
+        the job's ctx and the arguments the run got."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out_dir = root / "out"
@@ -479,6 +481,8 @@ class ApiCaseSelection(unittest.TestCase):
             (tests / "openai_usage").mkdir(parents=True)
             (tests / "openai_api_test" / "run_all.py").write_text(run_all_source, encoding="utf-8")
             (tests / "openai_api_test" / "test_auto_model.py").write_text("", encoding="utf-8")
+            for name, source in (modules or {}).items():
+                (tests / "openai_api_test" / f"{name}.py").write_text(source, encoding="utf-8")
             (tests / "openai_usage" / "test_usage_contract.py").write_text(
                 'TIER = "full"\n', encoding="utf-8")
 
@@ -537,6 +541,43 @@ class ApiCaseSelection(unittest.TestCase):
         warns = [r for r in ctx.results if r.status == api.WARN]
         self.assertEqual([(r.suite, r.case, r.model) for r in warns], [("api", "case_listing", "qwen3:0.6b")])
         self.assertIn("no MODULES list in run_all.py", warns[0].detail)
+
+    def test_modules_importing_a_changed_one_run_every_case(self) -> None:
+        """A changed module's helpers run in the run_all.py modules that
+        import them: those reach --all-tiers too, even when the changed
+        module is not one run_all.py runs (test_two_devices)."""
+        listing = "test_connections.server_still_serves tier=core scope=model"
+        ctx, argv = self._run_suite(self.FAKE_RUN_ALL.format(list=listing), modules={
+            "test_two_devices": "def read_stream():\n    pass\n",
+            "test_connections": "from test_two_devices import read_stream\n",
+        }, api_modules=["test_two_devices"])
+        self.assertEqual(argv[-2:], ["--all-tiers", "test_connections"])
+        self.assertFalse(any(r.status == api.WARN for r in ctx.results), ctx.results)
+
+    def test_with_importers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name, source in {
+                "test_c": "def f():\n    pass\n",
+                "test_b": "from test_c import f as g\n",
+                "test_a": "import test_b as b\n",
+                "test_d": "import flm_api\nfrom fixtures import user\n",
+                "test_e": "def broken(:\n",
+                "helper": "from test_c import f\n",  # not a test module
+            }.items():
+                (d / f"{name}.py").write_text(source, encoding="utf-8")
+            # Through test_b, test_a uses test_c's helper too.
+            self.assertEqual(api.with_importers(d, ["test_c"]), ["test_c", "test_a", "test_b"])
+            self.assertEqual(api.with_importers(d, ["test_b", "openai_usage"]),
+                             ["test_b", "openai_usage", "test_a"])
+            self.assertEqual(api.with_importers(d, ["test_d"]), ["test_d"])
+            self.assertEqual(api.with_importers(d, []), [])
+        # The real modules: test_logprobs's helpers are test_sampling's and
+        # test_continue_final_message's; test_two_devices's are test_connections's.
+        self.assertEqual(api.with_importers(API_TESTS, ["test_logprobs"]),
+                         ["test_logprobs", "test_continue_final_message", "test_sampling"])
+        self.assertEqual(api.with_importers(API_TESTS, ["test_two_devices"]),
+                         ["test_two_devices", "test_connections"])
 
     def test_a_failed_listing_is_a_warning(self) -> None:
         """When run_all.py --list fails, the job cannot report what it leaves

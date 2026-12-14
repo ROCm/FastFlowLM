@@ -43,6 +43,7 @@ NPU_TEST = HERE.parent / "npu_test"
 API_TESTS = REPO / "src" / "test" / "openai_api_test"
 sys.path.insert(0, str(HERE.parent))
 from npu_test import harness  # noqa: E402
+from npu_test.suites import api as api_suite  # noqa: E402
 
 # Set to True by the change that adds tier= (and sensitive= / os_reviewed=)
 # to the API modules' @case: until then they have none to check.
@@ -146,17 +147,9 @@ class Module:
                         for n in c.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         # What it imports from sibling test modules (test_*.py beside it):
         # local name -> (module, function) for from test_x import f, and
-        # local name -> module for import test_x.
-        self.imported: dict[str, tuple[str, str]] = {}
-        self.imported_modules: dict[str, str] = {}
-        for n in self.tree.body:
-            if isinstance(n, ast.ImportFrom) and n.level == 0 and (n.module or "").startswith("test_"):
-                for alias in n.names:
-                    self.imported[alias.asname or alias.name] = (n.module, alias.name)
-            elif isinstance(n, ast.Import):
-                for alias in n.names:
-                    if alias.name.startswith("test_") and "." not in alias.name:
-                        self.imported_modules[alias.asname or alias.name] = alias.name
+        # local name -> module for import test_x. The api suite reads the
+        # same imports to run the modules that use a changed one's helpers.
+        self.imported, self.imported_modules = api_suite.sibling_imports(self.tree)
         self.sites: list[CaseSite] = []
         self._with_calls: set[int] = set()
         if api:

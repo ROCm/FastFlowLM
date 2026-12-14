@@ -79,7 +79,9 @@ USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 # "Every case" is every case of a CI tier: a manual case needs what no job
 # provides, so no job runs it, and each reports it as left out instead.
 # A module the pull request changes (ctx.api_modules) runs every case of a
-# CI tier too, so a new or changed case runs on the pull request that adds it.
+# CI tier too, so a new or changed case runs on the pull request that adds it,
+# and so does each run_all.py module that imports from it (with_importers),
+# whose cases run the changed module's helpers.
 PR_CASE_TIERS = ["core", "variant"]
 CI_CASE_TIERS = ["core", "variant", "full"]  # flm_api.CI_TIERS
 # Label prefixes of the primary packages: Linux XRT for the NPU backends,
@@ -189,6 +191,46 @@ def list_cases(run_all: Path, args: list[str],
     if errors is not None:
         errors.append(why)
     return None
+
+
+def sibling_imports(tree: ast.Module) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    """What a test module imports from the test modules beside it
+    (test_*.py), at its top level: local name -> (module, function) for
+    from test_x import f, and local name -> module for import test_x.
+    test_case_tiers.py's scanner follows the same imports."""
+    imported: dict[str, tuple[str, str]] = {}
+    imported_modules: dict[str, str] = {}
+    for n in tree.body:
+        if isinstance(n, ast.ImportFrom) and n.level == 0 and (n.module or "").startswith("test_"):
+            for alias in n.names:
+                imported[alias.asname or alias.name] = (n.module, alias.name)
+        elif isinstance(n, ast.Import):
+            for alias in n.names:
+                if alias.name.startswith("test_") and "." not in alias.name:
+                    imported_modules[alias.asname or alias.name] = alias.name
+    return imported, imported_modules
+
+
+def with_importers(test_dir: Path, modules: list[str]) -> list[str]:
+    """modules, then the test modules in test_dir that import from one of
+    them, directly or through another (sorted): a helper a changed module
+    defines runs in the cases of the modules that use it too. A module that
+    cannot be read or parsed imports nothing here."""
+    uses: dict[str, set[str]] = {}
+    for path in sorted(test_dir.glob("test_*.py")):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        imported, imported_modules = sibling_imports(tree)
+        uses[path.stem] = {m for m, _ in imported.values()} | set(imported_modules.values())
+    reached = set(modules)
+    while True:
+        more = {m for m, used in uses.items() if m not in reached and used & reached}
+        if not more:
+            break
+        reached |= more
+    return list(modules) + sorted(reached - set(modules))
 
 
 def run_all_modules(run_all: Path) -> set[str] | None:
@@ -335,10 +377,16 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
     if info.reasoning_budget:
         always_thinks += ["--reasoning-budget", str(info.reasoning_budget)]
     selection = case_selection(ctx, model)
-    # run_all.py refuses a module it does not run (test_backend_metadata),
-    # and would then run nothing: only its MODULES reach --all-tiers.
+    # A changed module's helpers run in the modules that import them, which
+    # run every case too; run_all.py refuses a module it does not run
+    # (test_backend_metadata), and would then run nothing: only its MODULES
+    # reach --all-tiers.
+    changed = with_importers(run_all.parent, selection.modules)
+    if changed != selection.modules:
+        print(f"  [{NAME}] {model}: also every case of "
+              f"{', '.join(changed[len(selection.modules):])}, which import from "
+              f"{', '.join(selection.modules)}", flush=True)
     known = run_all_modules(run_all)
-    changed = selection.modules
     selection.modules = [m for m in changed
                          if m == USAGE_MODULE or (known is not None and m in known)]
     errors: list[str] = []
