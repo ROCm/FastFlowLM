@@ -13,9 +13,15 @@ Three kinds:
   unit      the rule order, the unknown-path error, the YAML subset, the
             globs, and the Windows hunk detector's edge cases
 
-Slow ones (every path against changes.py, the real diffs) are skipped with
-FLM_CI_SELECTOR_TESTS=quick, which Build and Test sets when neither the
-selector nor changes.py changed. FLM_CI_GOLDEN_GIT=1 adds the real-diff
+The checks against the repository's paths (every path has a rule, every
+rule is reached, every path decides as changes.py does, the facets, Build
+and Test's CI is never outside) are skipped with FLM_CI_SELECTOR_TESTS=quick,
+which Build and Test sets when the selector side (the manifest, ci_select.py,
+platform_hunks.py, this file, the fixtures) did not change. While the
+selector runs in shadow, a pull request that only changes changes.py or adds
+a path somewhere new is not held up by the manifest: the shadow summary shows
+the difference, and the manifest catches up. At the cutover they become
+mandatory again. FLM_CI_GOLDEN_GIT=1 adds the real-diff
 replay of both selectors' whole decision (minutes; by hand).
 """
 
@@ -62,7 +68,7 @@ SHADOW = ("the CI manifest .github/ci/manifest.yml (read by ci_select.py, which 
           "changes.py until the cutover; it fails closed, so every path needs a rule)")
 
 FULL = os.environ.get("FLM_CI_SELECTOR_TESTS", "full") != "quick"
-slow = unittest.skipUnless(FULL, "FLM_CI_SELECTOR_TESTS=quick: neither the selector nor changes.py changed")
+slow = unittest.skipUnless(FULL, "FLM_CI_SELECTOR_TESTS=quick: the selector side did not change (shadow)")
 
 
 def tracked_files() -> list:
@@ -107,6 +113,7 @@ class Coverage(unittest.TestCase):
             raise unittest.SkipTest("git ls-files is not available")
         cls.s = Shared.load()
 
+    @slow
     def test_every_path_matches_a_rule(self):
         unknown = [f for f in self.files if self.s.manifest.rule_for(f) is None]
         self.assertEqual(unknown, [], f"{SHADOW}: " + self.s.manifest.hint(unknown) if unknown else "")
@@ -127,6 +134,7 @@ class Coverage(unittest.TestCase):
                                          "PATH_DIFFERENCES with the reason")
         self.assertEqual(sorted(set(PATH_DIFFERENCES) - differ), [], "these now agree: drop them")
 
+    @slow
     def test_every_rule_is_the_first_match_of_a_path(self):
         golden = {f for pr in json.loads(FIXTURE.read_text(encoding="utf-8")) for f in pr["files"]}
         hit = {self.s.manifest.rule_for(f).index for f in set(self.files) | golden
@@ -135,6 +143,7 @@ class Coverage(unittest.TestCase):
         self.assertEqual(dead, [], f"a rule of {SHADOW} that no tracked or golden path reaches: remove it "
                                    "(a deleted file keeps the base revision's rule) or move it up")
 
+    @slow
     def test_build_and_test_ci_is_never_outside(self):
         # The workflows and actions Build and Test reaches through uses:
         # (changes.build_and_test_closure, which follows them) must take a
@@ -233,6 +242,7 @@ class Facets(unittest.TestCase):
         "hipep": (changes.HIPEP_SHARED.match, False),
     }
 
+    @slow
     def test_facets_match_the_regexes_they_replace(self):
         files = tracked_files()
         if not files:

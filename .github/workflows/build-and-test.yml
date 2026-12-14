@@ -440,10 +440,11 @@ jobs:
       # The change-detection tests, including the ones that check its engine
       # table and the pr tier's model table against src/model_list.json, so a
       # model family added without them fails here, not silently later.
-      # The manifest selector's slow checks (every tracked path against
-      # changes.py, the merged pull requests' real diffs) run only when the
-      # selector, its manifest, its fixtures or changes.py changed, or the
-      # base is unknown (FLM_CI_SELECTOR_TESTS, test_select.py).
+      # The manifest selector's checks against every tracked path run only
+      # when the selector side (its manifest, ci_select.py, platform_hunks.py,
+      # test_select.py, its fixtures) changed, or the base is unknown
+      # (FLM_CI_SELECTOR_TESTS, test_select.py). While it runs in shadow, a
+      # change to changes.py alone is not held to the manifest.
       - name: Test change detection and the test plan
         working-directory: .github/script
         env:
@@ -452,7 +453,7 @@ jobs:
         run: |
           FLM_CI_SELECTOR_TESTS=full
           if [ -n "${BASE//0/}" ] && git diff --quiet "${BASE}...${HEAD}" -- ../ci/manifest.yml \
-              ci/changes.py ci/ci_select.py ci/platform_hunks.py ci/test_select.py ci/fixtures; then
+              ci/ci_select.py ci/platform_hunks.py ci/test_select.py ci/fixtures; then
             FLM_CI_SELECTOR_TESTS=quick
           fi
           echo "FLM_CI_SELECTOR_TESTS=${FLM_CI_SELECTOR_TESTS}"
