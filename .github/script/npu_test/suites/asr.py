@@ -36,7 +36,7 @@ from pathlib import Path
 
 from ..client import HttpError, is_timeout
 from ..harness import ServerGone, expect, skip, warn
-from ..plan import WHISPER_FAMILIES
+from ..plan import ENGLISH_ONLY_FAMILIES, WHISPER_FAMILIES
 
 NAME = "asr"
 DESCRIPTION = "Whisper transcription accuracy and features, and chat models fed audio"
@@ -376,7 +376,9 @@ class WhisperRun:
 
     def language(self) -> None:
         """Forcing the language: no worse than detecting it, and reported back."""
-        for language in sorted({i["language"] for i in self.items} - {"en"}):
+        english_only = self.ctx.plan.model(self.model).family in ENGLISH_ONLY_FAMILIES
+        forced = set() if english_only else {i["language"] for i in self.items} - {"en"}
+        for language in sorted(forced):
             probe = [i for i in self.items if i["language"] == language][:PR_CLIPS_PER_SET]
             # The pr tier sends one non-English set (zh-fleurs) and so
             # forces that language only; the others come with their sets.

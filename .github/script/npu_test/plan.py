@@ -94,7 +94,10 @@ PR_CHAT = {
 # Whisper models: whisper-v3 (large-v3 turbo) and whisper (the original sizes,
 # whisper:medium). Same set as flm::is_whisper_family in the app.
 WHISPER_FAMILIES = {"whisper-v3", "whisper"}
-TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2"}
+TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2", "parakeet-tdt-v2"}
+# Transcription families that know English only: the asr suite forces no other
+# language on them (it still sends every clip and checks that 'xx' is refused).
+ENGLISH_ONLY_FAMILIES = {"parakeet-tdt-v2"}
 
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
 NON_CHAT_FAMILIES = {"embed-gemma", "d3", "d1", "r2t2"} | TRANSCRIBE_FAMILIES
