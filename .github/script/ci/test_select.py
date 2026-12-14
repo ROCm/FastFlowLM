@@ -118,6 +118,31 @@ class Coverage(unittest.TestCase):
         dead = [r.label() for r in self.s.manifest.rules if r.index not in hit]
         self.assertEqual(dead, [], "a rule no tracked or golden path reaches: remove it or move it up")
 
+    def test_build_and_test_ci_is_never_outside(self):
+        # The workflows and actions Build and Test reaches through uses:
+        # (changes.build_and_test_closure, which follows them) must take a
+        # rule that runs something: a reusable workflow it calls is tested
+        # before it merges. The scripts are named one by one in the rules.
+        closure = changes.build_and_test_closure(REPO)
+        self.assertIsNotNone(closure)
+        outside = []
+        for entry in sorted(closure):
+            if not entry.startswith((".github/workflows/", ".github/actions/")):
+                continue
+            paths = [entry] if not entry.endswith("/") else \
+                [f for f in self.files if f.startswith(entry)]
+            for f in paths:
+                rule = self.s.manifest.rule_for(f)
+                if rule is None or rule.fields["class"] == "outside":
+                    outside.append(f"{f}: {rule.label(f) if rule else 'no rule'}")
+        self.assertEqual(outside, [], "Build and Test runs these: name them in .github/ci/manifest.yml's "
+                                      "workflow rule (or the one for what they build)")
+
+    def test_no_workflow_catch_all(self):
+        # A new workflow is unknown until someone says what it is.
+        self.assertIsNone(self.s.manifest.rule_for(".github/workflows/brand-new.yml"))
+        self.assertIsNone(self.s.manifest.rule_for(".github/actions/brand-new/action.yml"))
+
     def test_intended_rules(self):
         # What a few paths are, as the manifest's comments say.
         expect = {

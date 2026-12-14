@@ -144,8 +144,9 @@ rules:
              ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
              ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
              ".github/script/ci/package_plan.py"], impact: workflow}
-  # A workflow Build and Test does not call; one it calls is named above.
-  - {paths: [".github/workflows/*.{yml,yaml}"], impact: ci-unit}
+  # No catch-all for .github/workflows/: a new workflow matches no rule
+  # until it is named here or in the ci-unit rule above (one Build and Test
+  # calls through uses: must be here; test_select checks the closure).
 
   # The npu_test harness: a suite's own files run that suite
   # (changes.py TEST_SCOPES), anything else every suite.
