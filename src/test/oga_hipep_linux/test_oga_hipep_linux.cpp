@@ -13,7 +13,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -294,6 +296,185 @@ void TestInstallAfterUninstallWorks() {
     REQUIRE(flm::oga::AcquireHipEpUsageLock(package.bin).held());
 }
 
+void TestUsageLockFallsBackWhenFlockIsUnsupported() {
+    Fixture fixture;
+    const auto package = fixture.Install();
+    const std::vector<int> best_effort_errors = {
+        ENOLCK,
+        EOPNOTSUPP,
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+        ENOTSUP,
+#endif
+        ENOSYS,
+        EINVAL,
+    };
+    for (const int err : best_effort_errors) {
+        int opened_fd = -1;
+        int seen_op = 0;
+        std::vector<std::string> warnings;
+        flm::oga::HipEpUsageLockHooks hooks;
+        hooks.flock_file = [&](int fd, int op) {
+            opened_fd = fd;
+            seen_op = op;
+            errno = err;
+            return -1;
+        };
+        hooks.warn = [&](std::string_view text) { warnings.emplace_back(text); };
+
+        const auto lock = flm::oga::AcquireHipEpUsageLockForTest(package.bin, hooks);
+        REQUIRE(!lock.held());
+        REQUIRE(opened_fd >= 0);
+        REQUIRE(seen_op == (LOCK_SH | LOCK_NB));
+        REQUIRE(::fcntl(opened_fd, F_GETFD) == -1 && errno == EBADF);
+        REQUIRE(warnings.size() == 1);
+        REQUIRE(Contains(warnings.front(), "could not lock hip-ep usage lock"));
+        REQUIRE(Contains(warnings.front(), std::strerror(err)));
+        REQUIRE(Contains(warnings.front(), "continuing without usage lock"));
+    }
+
+    // EINTR is retried and succeeds without warning.
+    {
+        int calls = 0;
+        std::vector<std::string> warnings;
+        flm::oga::HipEpUsageLockHooks hooks;
+        hooks.flock_file = [&](int fd, int op) {
+            if (++calls == 1) {
+                errno = EINTR;
+                return -1;
+            }
+            return ::flock(fd, op);
+        };
+        hooks.warn = [&](std::string_view text) { warnings.emplace_back(text); };
+
+        const auto lock = flm::oga::AcquireHipEpUsageLockForTest(package.bin, hooks);
+        REQUIRE(lock.held());
+        REQUIRE(calls == 2);
+        REQUIRE(warnings.empty());
+    }
+
+    // EWOULDBLOCK / EAGAIN still reject loading while uninstall holds the lock.
+    for (const int err : {EWOULDBLOCK, EAGAIN}) {
+        int opened_fd = -1;
+        std::vector<std::string> warnings;
+        flm::oga::HipEpUsageLockHooks hooks;
+        hooks.flock_file = [&](int fd, int) {
+            opened_fd = fd;
+            errno = err;
+            return -1;
+        };
+        hooks.warn = [&](std::string_view text) { warnings.emplace_back(text); };
+
+        const std::string text = Throws<std::runtime_error>(
+            [&] { (void)flm::oga::AcquireHipEpUsageLockForTest(package.bin, hooks); });
+        REQUIRE(Contains(text, "is being uninstalled"));
+        REQUIRE(opened_fd >= 0);
+        REQUIRE(::fcntl(opened_fd, F_GETFD) == -1 && errno == EBADF);
+        REQUIRE(warnings.empty());
+    }
+
+    // Unexpected flock errors outside the best-effort set still fail loudly.
+    {
+        int opened_fd = -1;
+        std::vector<std::string> warnings;
+        flm::oga::HipEpUsageLockHooks hooks;
+        hooks.flock_file = [&](int fd, int) {
+            opened_fd = fd;
+            errno = EIO;
+            return -1;
+        };
+        hooks.warn = [&](std::string_view text) { warnings.emplace_back(text); };
+
+        const std::string text = Throws<std::runtime_error>(
+            [&] { (void)flm::oga::AcquireHipEpUsageLockForTest(package.bin, hooks); });
+        REQUIRE(Contains(text, "failed to lock hip-ep usage lock"));
+        REQUIRE(opened_fd >= 0);
+        REQUIRE(::fcntl(opened_fd, F_GETFD) == -1 && errno == EBADF);
+        REQUIRE(warnings.empty());
+    }
+}
+
+void TestUsageLockFallsBackOnNonEnoentOpenErrors() {
+    Fixture fixture;
+    const auto package = fixture.Install();
+
+    for (const int err : {EACCES, EROFS, EMFILE}) {
+        std::vector<std::string> warnings;
+        flm::oga::HipEpUsageLockHooks hooks;
+        hooks.open_marker = [&](const fs::path&) {
+            errno = err;
+            return -1;
+        };
+        hooks.warn = [&](std::string_view text) { warnings.emplace_back(text); };
+
+        const auto lock = flm::oga::AcquireHipEpUsageLockForTest(package.bin, hooks);
+        REQUIRE(!lock.held());
+        REQUIRE(warnings.size() == 1);
+        REQUIRE(Contains(warnings.front(), "could not open hip-ep usage lock"));
+        REQUIRE(Contains(warnings.front(), std::strerror(err)));
+        REQUIRE(Contains(warnings.front(), "continuing without usage lock"));
+    }
+
+    // ENOENT means the package disappeared while loading and must still fail.
+    {
+        std::vector<std::string> warnings;
+        flm::oga::HipEpUsageLockHooks hooks;
+        hooks.open_marker = [&](const fs::path&) {
+            errno = ENOENT;
+            return -1;
+        };
+        hooks.warn = [&](std::string_view text) { warnings.emplace_back(text); };
+
+        const std::string text = Throws<std::runtime_error>(
+            [&] { (void)flm::oga::AcquireHipEpUsageLockForTest(package.bin, hooks); });
+        REQUIRE(Contains(text, "was removed while loading"));
+        REQUIRE(warnings.empty());
+    }
+
+    // Real O_NOFOLLOW open() failure (ELOOP) warns and continues unlocked on load, while uninstall still fails loudly.
+    {
+        const fs::path target = fixture.root / "marker-target.json";
+        fs::rename(fixture.marker(), target);
+        fs::create_symlink(target, fixture.marker());
+
+        std::vector<std::string> warnings;
+        flm::oga::HipEpUsageLockHooks hooks;
+        hooks.warn = [&](std::string_view text) { warnings.emplace_back(text); };
+
+        const auto lock = flm::oga::AcquireHipEpUsageLockForTest(package.bin, hooks);
+        REQUIRE(!lock.held());
+        REQUIRE(warnings.size() == 1);
+        REQUIRE(Contains(warnings.front(), "could not open hip-ep usage lock"));
+        REQUIRE(Contains(warnings.front(), "continuing without usage lock"));
+        REQUIRE(!flm::oga::AcquireHipEpUsageLock(package.bin).held());
+
+        const std::string uninstall_error = Throws<std::runtime_error>([&] { (void)fixture.Uninstall(); });
+        REQUIRE(Contains(uninstall_error, "failed to open hip-ep usage lock"));
+    }
+}
+
+void TestUsageLockThrowsWhenRemovedAfterFlock() {
+    Fixture fixture;
+    const auto package = fixture.Install();
+
+    int opened_fd = -1;
+    std::vector<std::string> warnings;
+    flm::oga::HipEpUsageLockHooks hooks;
+    hooks.flock_file = [&](int fd, int op) {
+        opened_fd = fd;
+        std::error_code error;
+        fs::remove(fixture.marker(), error);
+        return ::flock(fd, op);
+    };
+    hooks.warn = [&](std::string_view text) { warnings.emplace_back(text); };
+
+    const std::string text =
+        Throws<std::runtime_error>([&] { (void)flm::oga::AcquireHipEpUsageLockForTest(package.bin, hooks); });
+    REQUIRE(Contains(text, "was removed while loading"));
+    REQUIRE(opened_fd >= 0);
+    REQUIRE(::fcntl(opened_fd, F_GETFD) == -1 && errno == EBADF);
+    REQUIRE(warnings.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -312,6 +493,9 @@ int main() {
          TestUninstallRefusesWhileAnotherProcessInstallsOrUninstalls},
         {"concurrent uninstalls remove everything once", TestConcurrentUninstallsRemoveEverythingOnce},
         {"install after uninstall works", TestInstallAfterUninstallWorks},
+        {"usage lock falls back when flock is unsupported", TestUsageLockFallsBackWhenFlockIsUnsupported},
+        {"usage lock falls back on non-ENOENT open errors", TestUsageLockFallsBackOnNonEnoentOpenErrors},
+        {"usage lock throws when removed after flock", TestUsageLockThrowsWhenRemovedAfterFlock},
     };
     for (const auto& test : tests) {
         const int before = g_failures;

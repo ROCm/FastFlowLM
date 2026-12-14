@@ -203,15 +203,36 @@ private:
     int fd_ = -1;
 };
 
-/// \return 0 on lock acquired, EWOULDBLOCK when held by another open file description,
-///         or another positive errno on failure
-int FlockNonBlocking(int fd, int operation) noexcept {
+template <typename FlockFn>
+int FlockNonBlockingWith(int fd, int operation, FlockFn&& flock_fn) {
     for (;;) {
-        if (::flock(fd, operation | LOCK_NB) == 0) return 0;
+        if (flock_fn(fd, operation | LOCK_NB) == 0) return 0;
         const int err = errno;
         if (err == EINTR) continue;
         if (err == EAGAIN || err == EWOULDBLOCK) return EWOULDBLOCK;
         return err;
+    }
+}
+
+/// \return 0 on lock acquired, EWOULDBLOCK when held by another open file description,
+///         or another positive errno on failure
+int FlockNonBlocking(int fd, int operation) noexcept {
+    return FlockNonBlockingWith(fd, operation, [](int locked_fd, int op) noexcept { return ::flock(locked_fd, op); });
+}
+
+/// \return whether a flock() failure indicates locking is unavailable/unsupported on the filesystem
+bool IsBestEffortFlockError(int err) noexcept {
+    switch (err) {
+        case ENOLCK:
+        case EOPNOTSUPP:
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+        case ENOTSUP:
+#endif
+        case ENOSYS:
+        case EINVAL:
+            return true;
+        default:
+            return false;
     }
 }
 
@@ -618,24 +639,41 @@ void HipEpUsageLock::reset() noexcept {
     }
 }
 
-HipEpUsageLock AcquireHipEpUsageLock(const std::filesystem::path& package_bin) {
+HipEpUsageLock AcquireHipEpUsageLockForTest(const std::filesystem::path& package_bin,
+                                            const HipEpUsageLockHooks& hooks) {
+    const auto warn = [&](std::string_view text) {
+        if (hooks.warn) {
+            hooks.warn(text);
+        } else {
+            header_print("WARNING", text);
+        }
+    };
     const auto root = ManagedRootForBin(package_bin);
     if (!root) return {};
     const std::filesystem::path marker = *root / kMarkerName;
-    const int fd = ::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const int fd = hooks.open_marker ? hooks.open_marker(marker)
+                                     : ::open(marker.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         const int err = errno;
         if (err == ENOENT) {
             throw std::runtime_error("hip-ep at '" + Text(*root) + "' was removed while loading");
         }
-        throw std::runtime_error("failed to open hip-ep usage lock '" + Text(marker) + "': " + std::strerror(err));
+        warn("could not open hip-ep usage lock '" + Text(marker) + "': " + std::strerror(err) +
+             "; continuing without usage lock (a concurrent `flm uninstall hipep` will not detect this process)");
+        return {};
     }
-    const int err = FlockNonBlocking(fd, LOCK_SH);
+    const int err =
+        hooks.flock_file ? FlockNonBlockingWith(fd, LOCK_SH, hooks.flock_file) : FlockNonBlocking(fd, LOCK_SH);
     if (err != 0) {
         ::close(fd);
         if (err == EWOULDBLOCK) {
             throw std::runtime_error("hip-ep at '" + Text(*root) +
                                      "' is being uninstalled; run again once uninstall finishes");
+        }
+        if (IsBestEffortFlockError(err)) {
+            warn("could not lock hip-ep usage lock '" + Text(marker) + "': " + std::strerror(err) +
+                 "; continuing without usage lock (a concurrent `flm uninstall hipep` will not detect this process)");
+            return {};
         }
         throw std::runtime_error("failed to lock hip-ep usage lock '" + Text(marker) + "': " + std::strerror(err));
     }
@@ -647,6 +685,10 @@ HipEpUsageLock AcquireHipEpUsageLock(const std::filesystem::path& package_bin) {
         throw std::runtime_error("hip-ep at '" + Text(*root) + "' was removed while loading");
     }
     return HipEpUsageLock(fd);
+}
+
+HipEpUsageLock AcquireHipEpUsageLock(const std::filesystem::path& package_bin) {
+    return AcquireHipEpUsageLockForTest(package_bin, {});
 }
 
 Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<FileVersion> model_minimum) {
