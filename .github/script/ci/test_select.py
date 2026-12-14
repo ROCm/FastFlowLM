@@ -39,9 +39,11 @@ FIXTURE = HERE / "fixtures" / "merged_prs.json"
 # Pull requests of the fixture whose outputs differ between the two
 # selectors, and why. Each must still differ (a stale entry fails).
 KNOWN_DIFFERENCES = {
-    1324: "deletes .github/script/ci/check_text_only.sh, which no rule names: the file is gone, so no rule "
-          "is kept for it and unknown_path fails the plan; changes.py counted the deleted script as outside "
-          "build_and_test_closure",
+    1324: "deletes .github/script/ci/check_text_only.sh and .github/workflows/text-only-build.yml, which no "
+          "rule names: a deleted path is classified by the base revision's manifest (deleted_paths), and "
+          "#1324's base predates the manifest, so unknown_path fails the plan; changes.py counted both as "
+          "outside build_and_test_closure. Once the manifest is on main every base has one, so this cannot "
+          "recur",
 }
 
 # Tracked paths that may decide differently alone, and why: a rule added to
@@ -420,6 +422,42 @@ class Rules(unittest.TestCase):
         self.assertEqual(cm.exception.paths, ["newdir/tool/x.py"])
         self.assertIn('{paths: ["newdir/tool/**"], impact: <one of', str(cm.exception))
         self.assertIn(ci_select.MANIFEST, str(cm.exception))
+
+    def test_a_deleted_path_takes_the_base_manifest_rule(self):
+        # A pull request deleting the last file a rule matched may delete
+        # the rule too (test_every_rule_is_the_first_match_of_a_path asks
+        # it to): the base revision's manifest still names the file.
+        rules = '  - {paths: ["src/**"], impact: runtime}\n'
+        base_text = ("version: 1\nunknown_path: error\nimpacts:\n  docs: {class: docs}\n"
+                     "  runtime: {class: code, suites: all}\n  outside: {class: outside}\n"
+                     f"rules:\n{rules}" + '  - {paths: ["tools/old.py"], impact: outside}\n')
+        head = small_manifest(rules)
+
+        class FakeGit:
+            merge_base = "base"
+
+            def __init__(self, exists):
+                self.exists = exists
+
+            def show(self, side, path):
+                if path == ci_select.MANIFEST:
+                    return base_text if side == "base" else None
+                return "text" if side == "base" or path in self.exists else None
+
+        libs = frozenset()
+        matches = head.match_all(["tools/old.py", "src/a.cpp"], libs, ci_select.deleted_paths(FakeGit(()), libs))
+        self.assertEqual(matches["tools/old.py"].rule.impact, "outside")
+        # Still there: unknown, whatever the base said.
+        with self.assertRaises(ci_select.UnknownPath):
+            head.match_all(["tools/old.py"], libs, ci_select.deleted_paths(FakeGit({"tools/old.py"}), libs))
+        # Deleted, and no rule in the base either: unknown.
+        with self.assertRaises(ci_select.UnknownPath):
+            head.match_all(["tools/other.py"], libs, ci_select.deleted_paths(FakeGit(()), libs))
+        # No base manifest (the base predates it, #1324): unknown.
+        nobase = FakeGit(())
+        nobase.show = lambda side, path: None
+        with self.assertRaises(ci_select.UnknownPath):
+            head.match_all(["tools/old.py"], libs, ci_select.deleted_paths(nobase, libs))
 
     def test_cli_fails_on_an_unknown_path(self):
         out = subprocess.run([sys.executable, str(HERE / "ci_select.py"), "--files", "no_such_dir/x.txt"],

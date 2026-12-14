@@ -502,10 +502,16 @@ class Manifest:
             tags_out |= tags
         return tags_out, areas
 
-    def match_all(self, files: Iterable[str], engine_libs: frozenset = frozenset()) -> dict:
+    def match_all(self, files: Iterable[str], engine_libs: frozenset = frozenset(),
+                  deleted=None) -> dict:
+        """Every file's Match. deleted(path), when given, is the Match of a
+        path no rule here names, if the change deleted it (by the base
+        revision's manifest), else None."""
         out, unknown = {}, []
         for f in files:
             m = self.match(f, engine_libs)
+            if m is None and deleted is not None:
+                m = deleted(f)
             if m is None:
                 unknown.append(f)
             else:
@@ -560,7 +566,7 @@ def decide(files: Optional[list], manifest: Manifest, git: Optional[changes.Git]
         devkit_engines = changes.load_devkit_engines()
     if engine_libs is None:
         engine_libs = changes.engine_library_files(devkit_engines)
-    matches = manifest.match_all(files or [], engine_libs)
+    matches = manifest.match_all(files or [], engine_libs, deleted_paths(git, engine_libs))
     d = _decide(files, matches, git, head_catalog_text, devkit_engines, engine_libs, repo)
     if files:
         deb = [f for f in files if "deb" in matches[f].tags]
@@ -584,6 +590,29 @@ def decide(files: Optional[list], manifest: Manifest, git: Optional[changes.Git]
         d.reasons.append(f"{pin[0]}: the pinned HRX package, which only the HRX builds read, and nothing "
                          "else selects the dll area -> the HRX dev-kit engines alone are built and staged")
     return d
+
+
+def deleted_paths(git: Optional[changes.Git], engine_libs: frozenset):
+    """For match_all: a path the change deleted is matched by the base
+    revision's manifest, which named it while it existed (a rule may go
+    with the last file it matched). None without git; a path that still
+    exists, or a base with no readable manifest, stays unknown."""
+    if git is None or not git.merge_base:
+        return None
+    base: list = []
+
+    def match(path: str) -> Optional[Match]:
+        if git.show("head", path) is not None:
+            return None
+        if not base:
+            text = git.show("base", MANIFEST)
+            try:
+                base.append(Manifest(parse_yaml(text)) if text is not None else None)
+            except ManifestError:
+                base.append(None)
+        return base[0].match(path, engine_libs) if base[0] is not None else None
+
+    return match
 
 
 def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit_engines, engine_libs,
