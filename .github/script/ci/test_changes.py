@@ -2411,7 +2411,7 @@ class Build(unittest.TestCase):
                 ".github/actions/install-package/action.yml", ".github/workflows/cpu-tests.yml",
                 ".github/workflows/ci-alert.yml", ".github/workflows/devkit-bench.yml",
                 ".github/script/devkit-bench/resolve.py", ".github/script/assets/d3_goldens_flash.jsonl",
-                ".github/script/ci/test_changes.py", ".github/script/ci/reuse_main.py",
+                ".github/script/ci/test_changes.py", ".github/script/ci/test_reuse_main.py",
                 ".github/script/ci/auto_label.py")
     BUILD = ("src/server/server.cpp", "src/model_list.json", "src/README.md", "src/test/CMakeLists.txt",
              "src/test/phi4_core/test.cpp", "src/test/model_extension_gemma4e/x.cpp",
@@ -2428,7 +2428,10 @@ class Build(unittest.TestCase):
              ".github/actions/devkit-stage-apply/action.yml", ".github/actions/remove-package/action.yml",
              ".github/script/ci/setup_windows_deps.ps1", ".github/script/ci/check_no_copyleft_libs.sh",
              ".github/script/ci/msi_smoke.py", ".github/script/ci/devkit_stage.py", ".github/script/ci/lib/x.py",
-             ".github/actions/", ".github/new.json", "newdir/x.txt")
+             ".github/actions/", ".github/new.json", "newdir/x.txt",
+             # What decides the reuse: a pull request does not judge its own.
+             ".github/script/ci/reuse_main.py", ".github/script/ci/changes.py",
+             ".github/actions/detect-changes/action.yml")
 
     def build(self, *files, event="pull_request"):
         return cli("--files", *files, "--event", event)["build"]
@@ -2507,6 +2510,68 @@ class Build(unittest.TestCase):
             with self.subTest(checkout=d):
                 self.assertIn(f"src/test/{d}", checkout)
 
+    # Files a build input may name a NO_BINARY path in without putting it in
+    # a package: the selectors and reports, which decide what runs or say
+    # what ran, and the .deb's licence notes, which list the test data's
+    # licences. Each entry is a reviewed exception; a new mention fails the
+    # test below until it is either made a build input (taken out of
+    # NO_BINARY) or reviewed and added here.
+    NAMES_NO_BINARY = {
+        ".github/script/ci/changes.py": "selects the jobs and suites a change runs",
+        ".github/script/ci/devkit_swap.py": "selects what a dev-kit swap commit may touch",
+        ".github/script/ci/devkit_xclbin_plan.py": "selects the xclbins a change rebuilds",
+        ".github/script/ci/devkit_check.py": "checks dev-kit sources; reads no NO_BINARY file",
+        ".github/script/ci/devkit_symbol_clash.py": "an error message naming its own README",
+        ".github/script/ci/ci_alert.py": "reports failures; names known_failures.json",
+        ".github/script/ci/hipep_machines.py": "picks HIPEP test machines from hipep-machines.json",
+        ".github/script/ci/merge_reports.py": "merges test reports; reads .github/ci/budgets.yml",
+        "debian/copyright": "licence notes for test data; installs none of it",
+    }
+
+    def test_no_build_input_names_a_no_build_path(self):
+        """A build input that read a NO_BINARY path would make a change to
+        that path change the package while the pull request reuses main's.
+        So no build workflow, build action, script they run, CMake file,
+        debian/ or docker/ file names one, outside comments and the reviewed
+        NAMES_NO_BINARY."""
+        root = changes.REPO_ROOT
+        tracked = subprocess.run(["git", "-C", str(root), "ls-files"], capture_output=True, text=True,
+                                 check=True).stdout.split()
+        closure = changes.build_closure()
+        self.assertIsNotNone(closure)
+        files = [f for f in tracked
+                 if any(f == c or (c.endswith("/") and f.startswith(c)) for c in closure)
+                 or re.search(r"(^|/)CMakeLists\.txt$|\.cmake$|^debian/|^docker/|^Dockerfile$"
+                              r"|^\.github/windows-deps/", f)]
+        self.assertIn(".github/workflows/lin-build.yml", files)
+        self.assertIn("src/CMakeLists.txt", files)
+        # A NO_BINARY path as a path, not the tail of another
+        # (flm-dev-kit/docs/, src/assets/), but after a variable or "../"
+        # (${CMAKE_SOURCE_DIR}/../docs/, ${{ github.workspace }}/docs/).
+        named = re.compile(
+            r"(?:(?<![\w.\-/])|(?<=[})]/)|(?<=\.\./))(?:\./)?(docs/|assets/|[A-Za-z_]+\.md\b|\.mailmap|\.gitignore"
+            r"|\.github/(?:ISSUE_TEMPLATE|PULL_REQUEST_TEMPLATE|CODEOWNERS|FUNDING|dependabot|actionlint"
+            r"|hipep-machines|ci/|script/(?:npu_test|devkit-bench|assets))"
+            r"|script/(?:npu_test|devkit-bench|assets)/"
+            r"|src/test/(?:openai_api_test|openai_usage|d3_video/fixtures))")
+        found = []
+        for f in files:
+            if f in self.NAMES_NO_BINARY or (root / f).suffix in (".lib", ".dll", ".a", ".so", ".exe"):
+                continue
+            try:
+                text = (root / f).read_text(encoding="utf-8")
+            except (UnicodeDecodeError, FileNotFoundError):
+                continue
+            for n, line in enumerate(text.splitlines(), 1):
+                if line.lstrip().startswith("#"):
+                    continue
+                code = line.split(" #", 1)[0] if not f.endswith(".py") else line
+                found += [f"{f}:{n}: {m.group(0)}" for m in named.finditer(code)]
+        self.assertEqual(found, [])
+        for f in self.NAMES_NO_BINARY:
+            with self.subTest(exception=f):
+                self.assertIn(f, files)
+
     def test_every_tracked_file_under_src_builds_but_the_test_inputs(self):
         out = subprocess.run(["git", "-C", str(changes.REPO_ROOT), "ls-files", "src", "flm-dev-kit", "third_party",
                               "debian", "hrx-integration", ".github/windows-deps"],
@@ -2541,14 +2606,14 @@ class Build(unittest.TestCase):
             try:
                 self.assertEqual(changes.binary_files([".github/script/ci/new_step.py",
                                                        ".github/script/ci/check_no_copyleft_libs.sh",
-                                                       ".github/script/ci/reuse_main.py"], repo),
+                                                       ".github/script/ci/auto_label.py"], repo),
                                  [".github/script/ci/new_step.py", ".github/script/ci/check_no_copyleft_libs.sh"])
                 # A build workflow gone: every CI file builds.
                 lin.unlink()
                 changes.build_closure.cache_clear()
                 self.assertIsNone(changes.build_closure(repo))
-                self.assertEqual(changes.binary_files([".github/script/ci/reuse_main.py"], repo),
-                                 [".github/script/ci/reuse_main.py"])
+                self.assertEqual(changes.binary_files([".github/script/ci/auto_label.py"], repo),
+                                 [".github/script/ci/auto_label.py"])
             finally:
                 changes.build_closure.cache_clear()
 

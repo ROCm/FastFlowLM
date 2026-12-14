@@ -1261,6 +1261,16 @@ NO_BINARY = re.compile(
     r"|src/test/(openai_api_test|openai_usage|d3_video/fixtures)/)")
 
 
+# The code that decides whether a pull request tests main's packages and
+# which run's: this file, the detect-changes action that runs it, and the
+# resolver build-and-test.yml runs after it ("Find main's packages"; not
+# named in full here, so the closure does not take it in). The test jobs
+# download from whatever run it names without checking again, so a pull
+# request that changes any of it builds its own packages and does not judge
+# its own reuse.
+REUSE_DECIDERS = re.compile(r"^\.github/(script/ci/(changes|reuse_main)\.py$|actions/detect-changes/)")
+
+
 @lru_cache(maxsize=None)
 def build_closure(repo: Path = REPO_ROOT, gone: frozenset = frozenset()) -> Optional[frozenset]:
     """The CI files a package build can use (BUILD_WORKFLOWS and what they
@@ -1272,11 +1282,12 @@ def build_closure(repo: Path = REPO_ROOT, gone: frozenset = frozenset()) -> Opti
 def builds_from(path: str, closure: Optional[frozenset]) -> bool:
     """Whether a product package can be built from path: false only for
     NO_BINARY and for the workflows, actions and top-level script/ci files
-    outside build_closure (build-and-test.yml, which calls the builds, and
-    a file below a script/ci subdirectory count as build files)."""
+    outside build_closure (build-and-test.yml, which calls the builds,
+    REUSE_DECIDERS and a file below a script/ci subdirectory count as build
+    files)."""
     if NO_BINARY.match(path):
         return False
-    if closure is None or path == ".github/workflows/build-and-test.yml":
+    if closure is None or path == ".github/workflows/build-and-test.yml" or REUSE_DECIDERS.match(path):
         return True
     if path.startswith(".github/actions/"):
         return path.count("/") < 3 or "/".join(path.split("/")[:3]) + "/" in closure
