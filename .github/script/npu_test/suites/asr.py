@@ -1,4 +1,4 @@
-"""Transcription models (Whisper, Cohere Transcribe) through /v1/audio/transcriptions, and chat models fed audio.
+"""Transcription models (Whisper, Cohere, Parakeet-TDT) through /v1/audio/transcriptions, and chat models fed audio.
 
 Runs the FLEURS evaluation set in assets/asr_eval/ and scores it: WER per set
 (CER for ja and zh) against human transcripts, NFKC-normalised, each file's
@@ -21,7 +21,9 @@ The eval set is chosen by tier: install sends 2 en-short clips and skips the
 groups that cost extra requests; pr sends every en-short clip, the en-long
 clips and the first 3 of one FLEURS set (PR_SETS), which also bounds the
 forced-language checks to that language; full (or --asr-full, which a change
-to speech-recognition code sets) sends all 84.
+to speech-recognition code sets) sends all 84. English-only models
+(ENGLISH_ONLY_FAMILIES) get only the English clips of the tier, and their
+language check forces "en" instead of the other languages.
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from ..harness import ServerGone, expect, skip, warn
 from ..plan import ENGLISH_ONLY_FAMILIES, WHISPER_FAMILIES
 
 NAME = "asr"
-DESCRIPTION = "Whisper transcription accuracy and features, and chat models fed audio"
+DESCRIPTION = "Transcription accuracy and features (Whisper, Cohere, Parakeet-TDT), and chat models fed audio"
 
 # verbose_json's language, as OpenAI reports it: openai-whisper's lower-case names.
 LANGUAGE_NAMES = {
@@ -195,7 +197,8 @@ class WhisperRun:
         self.server = server
         self.client = server.client
         self.model = model
-        self.items = items
+        self.english_only = ctx.plan.model(model).family in ENGLISH_ONLY_FAMILIES
+        self.items = [i for i in items if i["language"] == "en"] if self.english_only else items
         self.all_items = all_items
         self.eval_dir = ctx.assets / "asr_eval"
         self.results: dict = {"items": {}, "sets": {}, "overall": {}, "language": {},
@@ -376,14 +379,17 @@ class WhisperRun:
 
     def language(self) -> None:
         """Forcing the language: no worse than detecting it, and reported back."""
-        english_only = self.ctx.plan.model(self.model).family in ENGLISH_ONLY_FAMILIES
-        forced = set() if english_only else {i["language"] for i in self.items} - {"en"}
+        if self.english_only:
+            forced = {"en"}
+        else:
+            forced = {i["language"] for i in self.items} - {"en"}
         for language in sorted(forced):
             probe = [i for i in self.items if i["language"] == language][:PR_CLIPS_PER_SET]
             # The pr tier sends one non-English set (zh-fleurs) and so
             # forces that language only; the others come with their sets.
+            # An English-only model forces "en" on the pr tier too.
             with self.case(f"language-{language}",
-                           tier="variant" if language == "zh" else "full") as case:
+                           tier="variant" if language in ("zh", "en") else "full") as case:
                 case.gate()
                 pairs, reported, problems, failed = [], [], [], []
                 for item in probe:
