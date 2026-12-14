@@ -160,6 +160,8 @@ class ResponseEvidence(unittest.TestCase):
                 self.assertEqual(row["status"], "retrieval_incorrect")
                 self.assertEqual(row["retrieval_disposition"], "semantic_failure")
                 self.assertEqual(row["retrieval"][0]["correct"], False)
+                self.assertEqual(row["retrieval_metrics"]["semantic_score"], 0)
+                self.assertEqual(row["retrieval_metrics_v2"]["semantic_score"], 0)
                 evidence = out / row["retrieval_diagnostics"]
                 self.assertEqual((evidence / "visible.txt").read_text(), actual)
                 self.assertEqual((evidence / "response.body").read_bytes(), body)

@@ -138,6 +138,21 @@ matching rendered/observed prompt counts and capacity, a clean environment,
 and the requested mode with positive verification for speculation. It does
 not replace separate reservation, device, memory, or numerical checks.
 
+[`synthetic-associations-v2`](retrieval_semantics_v2.py) is an additional
+metric, not a replacement for strict or v1. For each of at most two JSON
+documents it checks a limit of 65,536 UTF-8 bytes and 16 levels of array/object
+nesting before parsing. It parses the complete outer document and decodes once
+more **only** if the outer root is a string. That inner document must be a
+complete supported v1 representation, not another string. It never decodes
+string members of arrays or objects. Duplicate keys at either level, extra
+content and repeated encodings cannot pass. Normalization uses only the outer
+root type, never the expected values or a candidate score. Ordered values use
+the original declared order. Syntax and schema metrics still describe the
+outer response, not the normalized document. An unsupported representation
+stays unresolved, distinct from an understood response with incorrect or
+missing facts. Do not extend these frozen rules in response to individual
+validation outputs.
+
 ### Pinned prompt rendering
 
 Some shipped frontends do not implement prompt diagnostics. For the fixed

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import qwen4_context as harness
 import retrieval_semantics as semantics
+import retrieval_semantics_v2 as semantics_v2
 from qwen4_context import Problem, sse_events
 
 
@@ -99,8 +100,9 @@ def collect(directory, metadata, expected, send, *, facts=None):
                 "usage": usage, "api_token_evidence": tokens or None,
                 "evaluation": evaluate(visible, expected)}
     if facts is not None:
-        evidence["retrieval_metrics"] = {**semantics.evaluate(visible, facts),
-                                         "strict_score": sum(evidence["evaluation"]["scores"])}
+        strict_score = sum(evidence["evaluation"]["scores"])
+        evidence["retrieval_metrics"] = {**semantics.evaluate(visible, facts), "strict_score": strict_score}
+        evidence["retrieval_metrics_v2"] = {**semantics_v2.evaluate(visible, facts), "strict_score": strict_score}
     write_json(directory / "diagnostics.json", evidence)
     if failure is not None:
         raise failure
@@ -181,9 +183,11 @@ def run_synthetic(argv, build_prompt, tokenizer_from_file):
                 row["retrieval_disposition"] = disposition(row, outcome)
                 row["retrieval_metrics"] = evidence["retrieval_metrics"]
                 row["retrieval_research_gate"] = semantics.research_gate(row, evidence, row["retrieval_metrics"])
+                row["retrieval_metrics_v2"] = evidence["retrieval_metrics_v2"]
+                row["retrieval_research_gate_v2"] = semantics_v2.research_gate(row, evidence, row["retrieval_metrics_v2"])
                 write_json(directory / "qualification.json", {k: row[k] for k in (
                     "case_id", "status", "reason", "memory_contamination", "retrieval_disposition",
-                    "retrieval_research_gate")})
+                    "retrieval_research_gate", "retrieval_research_gate_v2")})
         return row
 
     harness.plan, harness.exact_prompt, harness.measure, harness.run_case = select, prompt, measure_retrieval, qualify

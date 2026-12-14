@@ -58,16 +58,28 @@ def orient(pairs, expected):
     return observed, ambiguous, unexpected, directions
 
 
-def evaluate(text, facts):
-    """Score explicit, single-orientation associations without searching arbitrary text."""
+def fixture_mapping(facts):
     facts = list(facts)
     expected = dict(facts)
     if not expected or len(expected) != len(facts) or not all(
         isinstance(k, str) and k and isinstance(v, str) for k, v in facts
     ):
         raise ValueError("semantic fixtures require distinct nonempty string keys and string values")
-    value, duplicate_keys, error = load_json(text)
-    canonical = isinstance(value, list) and len(value) == len(expected) and all(isinstance(v, str) for v in value)
+    return expected
+
+
+def canonical_schema(value, count):
+    return isinstance(value, list) and len(value) == count and all(isinstance(v, str) for v in value)
+
+
+def evaluate(text, facts):
+    """Score explicit, single-orientation associations without searching arbitrary text."""
+    expected = fixture_mapping(facts)
+    return score_document(*load_json(text), expected)
+
+
+def score_document(value, duplicate_keys, error, expected):
+    canonical = canonical_schema(value, len(expected))
     observed, ambiguous, unexpected, directions = {}, [], [], set()
     representation = "unsupported"
     if canonical:
