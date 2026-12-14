@@ -2082,9 +2082,7 @@ jobs:
       - build-lin-hrx-portable
       - build-win-xrt
       - build-win-hrx
-    if: >-
-      ${{ github.event_name == 'schedule' && !cancelled() && !inputs.release && needs.changes.result == 'success'
-      && needs.changes.outputs.weekly != 'true' }}
+    if: ${{ github.event_name == 'schedule' && !cancelled() && !inputs.release && needs.changes.result == 'success' && needs.changes.outputs.weekly != 'true' }}
     permissions:
       contents: read
       actions: read
