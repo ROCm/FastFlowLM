@@ -232,7 +232,9 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
   deb        true when a pull request's run builds the Ubuntu 24.04 .debs:
              a changed file is a .deb input (DEB_INPUTS: debian/, the
              licence texts the .deb ships, the package check, the Linux
-             build that makes it), or the changed files are unknown or none
+             build that makes it, src/CMakeLists.txt, CMakePresets.json and
+             src/cmake/, whose non-portable branches only the .deb
+             configures), or the changed files are unknown or none
              (tests more, as everywhere here). Pushes, the nightly and
              dispatches build that .deb whatever changed, and the weekly run
              and a release every distribution's (.github/script/ci/
@@ -474,12 +476,17 @@ BUILD_ONLY = re.compile(
 
 # What a .deb is built from beyond the source every package compiles: its
 # packaging (debian/), the licence texts it ships, the check it must pass,
-# and the Linux build that makes it. A pull request builds the Ubuntu 24.04
-# .debs only when one of these changed (deb); otherwise they compile the
-# same code the portable packages do. Pushes and the nightly build them
+# the Linux build that makes it, and the CMake files whose non-portable
+# branches (the linux-default preset, if(NOT FLM_PORTABLE_BUILD) link and
+# install rules) only the .deb configures. A pull request builds the Ubuntu
+# 24.04 .debs only when one of these changed (deb); otherwise they compile
+# the same code the portable packages do. Pushes and the nightly build them
 # whatever changed, so a toolchain break shows on main the same day.
 DEB_INPUTS = re.compile(
     r"^(debian/"
+    r"|src/CMakeLists\.txt$"
+    r"|src/CMakePresets\.json$"
+    r"|src/cmake/"
     r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
     r"|\.github/script/ci/check_no_copyleft_libs\.sh$"
     r"|\.github/workflows/lin-build\.yml$"

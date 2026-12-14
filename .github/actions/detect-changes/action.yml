@@ -170,7 +170,8 @@ outputs:
   deb:
     description: >
       "true" when a .deb input changed (debian/, the licence texts, the
-      package check, the Linux build), or the changed files are unknown: a
+      package check, the Linux build, src/CMakeLists.txt, CMakePresets.json,
+      src/cmake/), or the changed files are unknown: a
       pull request builds the Ubuntu 24.04 .debs only then
       (.github/script/ci/package_plan.py decides for every event).
     value: ${{ steps.changes.outputs.deb }}

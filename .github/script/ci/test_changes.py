@@ -2289,14 +2289,15 @@ class DebInputs(unittest.TestCase):
     def test_deb_inputs_build_the_deb(self):
         for f in ("debian/control", "debian/rules", "debian/changelog.in", "LICENSE_BINARY.txt",
                   "THIRD_PARTY_NOTICES.txt", ".github/script/ci/check_no_copyleft_libs.sh",
-                  ".github/workflows/lin-build.yml", ".github/actions/lin-build/action.yml"):
+                  ".github/workflows/lin-build.yml", ".github/actions/lin-build/action.yml",
+                  "src/CMakeLists.txt", "src/CMakePresets.json", "src/cmake/FlmAudioCodecs.cmake"):
             with self.subTest(f=f):
                 out = cli("--files", f)
                 self.assertEqual(out["deb"], "true")
                 self.assertEqual(out["run_tests"], "true")
 
     def test_other_changes_do_not(self):
-        for files in (("src/server/server.cpp",), ("src/CMakeLists.txt",), ("src/wix/flm.wxs",),
+        for files in (("src/server/server.cpp",), ("src/detail/CMakeLists.txt",), ("src/wix/flm.wxs",),
                       ("src/inno/get_files.bat",), (".github/workflows/win-build.yml",),
                       (".github/workflows/build-and-test.yml",), ("docs/index.md",),
                       ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",),

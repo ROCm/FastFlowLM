@@ -123,7 +123,8 @@ name: Build and Test
 # Installers: the .debs build for Ubuntu 24.04 (the NPU runners' system) on
 # pushes, the nightly and dispatches, and on a pull request only when a .deb
 # input changed (changes.py deb: debian/, the licence texts, the package
-# check, the Linux build); the weekly run, a release and a dispatch with
+# check, the Linux build, the top-level CMake files whose non-portable
+# branches only the .deb configures); the weekly run, a release and a dispatch with
 # tier install build them for every distribution they ship for
 # (.github/script/ci/package_plan.py). The weekly run (Sunday, after the
 # nightly) is a packaging run: every distribution's .debs, the MSI and the
