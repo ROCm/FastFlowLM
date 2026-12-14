@@ -201,7 +201,7 @@ class Cli(unittest.TestCase):
         for f in ("src/CMakeLists.txt", "hrx-integration/x.patch"):
             self.assertEqual(cli("--files", f)["run_tests"], "true", f)
 
-    def test_packaging_only_builds_and_tests_nothing(self):
+    def test_package_plan_only_builds_and_tests_nothing(self):
         """Installer inputs, licence texts and package checks: the packages
         build, but no NPU suite or HIPEP runs for them."""
         for f in ("LICENSE_BINARY.txt", "LICENSE_RUNTIME.txt", "THIRD_PARTY_NOTICES.txt", "debian/control",
@@ -500,12 +500,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source",
-                          "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog",
-                          "devkit_areas",
-                          "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench",
-                          "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified",
-                          "summary"])
+                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -2284,6 +2279,42 @@ class DevKitNoStageGuards(unittest.TestCase):
         refs = subprocess.run(["git", "-C", str(REPO), "grep", "-ln", "SMOLVLA", "--", f"{XB}*Makefile", f"{XB}*.mk"],
                               capture_output=True, text=True).stdout.split()
         self.assertEqual([r for r in refs if not r.startswith(f"{XB}SMOLVLA/")], [])
+
+
+class DebInputs(unittest.TestCase):
+    """deb: a pull request builds the Ubuntu 24.04 .debs only when a .deb
+    input changed (DEB_INPUTS); package_plan.py turns it into the distributions
+    built."""
+
+    def test_deb_inputs_build_the_deb(self):
+        for f in ("debian/control", "debian/rules", "debian/changelog.in", "LICENSE_BINARY.txt",
+                  "THIRD_PARTY_NOTICES.txt", ".github/script/ci/check_no_copyleft_libs.sh",
+                  ".github/workflows/lin-build.yml", ".github/actions/lin-build/action.yml"):
+            with self.subTest(f=f):
+                out = cli("--files", f)
+                self.assertEqual(out["deb"], "true")
+                self.assertEqual(out["run_tests"], "true")
+
+    def test_other_changes_do_not(self):
+        for files in (("src/server/server.cpp",), ("src/CMakeLists.txt",), ("src/wix/flm.wxs",),
+                      ("src/inno/get_files.bat",), (".github/workflows/win-build.yml",),
+                      (".github/workflows/build-and-test.yml",), ("docs/index.md",),
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",)):
+            with self.subTest(files=files):
+                self.assertEqual(cli("--files", *files)["deb"], "false")
+
+    def test_beside_other_code(self):
+        out = cli("--files", "src/server/server.cpp", "debian/control")
+        self.assertEqual((out["deb"], out["suites"]), ("true", "all"))
+
+    def test_unknown_or_no_files_build_it(self):
+        self.assertTrue(changes.decide(None).deb)
+        self.assertTrue(changes.decide([]).deb)
+        self.assertEqual(cli("--files")["deb"], "true")
+
+    def test_swap_verified_builds_nothing(self):
+        out = cli("--files", "debian/control", "src/lib/xrt/libqwen3_npu.so", "--swap-verified", "true")
+        self.assertEqual((out["deb"], out["run_tests"]), ("false", "false"))
 
 
 if __name__ == "__main__":

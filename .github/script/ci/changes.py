@@ -229,6 +229,14 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              NPU-tested). Everything else is then off: run_tests false,
              suites "none", no family, model, dev-kit area, staging or bench;
              devkit_catalog true, so devkit-static still checks the catalog
+  deb        true when a pull request's run builds the Ubuntu 24.04 .debs:
+             a changed file is a .deb input (DEB_INPUTS: debian/, the
+             licence texts the .deb ships, the package check, the Linux
+             build that makes it), or the changed files are unknown or none
+             (tests more, as everywhere here). Pushes, the nightly and
+             dispatches build that .deb whatever changed, and the weekly run
+             and a release every distribution's (.github/script/ci/
+             package_plan.py); a verified swap commit builds nothing
   summary    one line for the job log
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
@@ -453,8 +461,8 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
 # but that no NPU or GPU test can observe: the packages build (so a broken
 # one fails the run) and no NPU suite or HIPEP runs for them. The .deb and
 # MSI installers (debian/, src/wix/, the src/inno files src/wix/get_files.bat
-# copies) have install tests of their own, off unless FLM_INSTALL_TESTS is
-# set; the licence texts ship beside the binary.
+# copies) have install tests of their own, on the weekly run and a release
+# when FLM_INSTALL_TESTS is set; the licence texts ship beside the binary.
 BUILD_ONLY = re.compile(
     r"^(debian/"
     r"|src/wix/"
@@ -462,6 +470,19 @@ BUILD_ONLY = re.compile(
     r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
     r"|\.github/actions/(win-msi|remove-package)/"
     r"|\.github/script/ci/check_no_copyleft_libs\.sh$)")
+
+# What a .deb is built from beyond the source every package compiles: its
+# packaging (debian/), the licence texts it ships, the check it must pass,
+# and the Linux build that makes it. A pull request builds the Ubuntu 24.04
+# .debs only when one of these changed (deb); otherwise they compile the
+# same code the portable packages do. Pushes and the nightly build them
+# whatever changed, so a toolchain break shows on main the same day.
+DEB_INPUTS = re.compile(
+    r"^(debian/"
+    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|\.github/script/ci/check_no_copyleft_libs\.sh$"
+    r"|\.github/workflows/lin-build\.yml$"
+    r"|\.github/actions/lin-build/)")
 
 # The dev-kit engines (flm-dev-kit/FLM_DLL/detail/<engine>) and what they
 # serve: engine -> families, models, uses (the engines whose code it
@@ -1236,6 +1257,8 @@ class Decision:
     outside: list = field(default_factory=list)
     # Changed package and installer files no test observes (BUILD_ONLY).
     build_only: list = field(default_factory=list)
+    # A pull request builds the Ubuntu 24.04 .debs (deb, DEB_INPUTS).
+    deb: bool = True
     # A file the dev-kit catalog check reads changed (DEVKIT_CATALOG).
     devkit_catalog: bool = False
     # Only shipped kernels (SHIPPED_KERNEL) selected the xclbin area.
@@ -1282,6 +1305,7 @@ class Decision:
         self.bench_selection = None
         self.xclbin_compare_only = False
         self.devkit_catalog = True
+        self.deb = False
         self.reasons.append("the head is a verified dev-kit swap commit (devkit_swap.py verify): no product "
                             "build, NPU test, dev-kit build, staging or bench; devkit-static only")
 
@@ -1480,6 +1504,7 @@ class Decision:
                 "devkit_bench_models": self.bench_models_value(),
                 "devkit_bench_shared": str(self.bench_shared()).lower(),
                 "swap_verified": str(self.swap_verified).lower(),
+                "deb": str(self.deb).lower(),
                 "summary": self.summary()}
 
 
@@ -1855,6 +1880,11 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
     earlier swap brought in: the XRT engines are rebuilt from the current
     source, so a stale one asks for a swap again)."""
     d = _decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo)
+    if files:
+        deb = [f for f in files if DEB_INPUTS.match(f)]
+        d.deb = bool(deb)
+        if deb:
+            d.reasons.append(f"{deb[0]}: a .deb input -> a pull request builds the Ubuntu 24.04 .debs")
     if files is None or "dll" not in d.devkit_areas:
         return d
     pin = [f for f in files if HRX_PIN.match(f) and not is_non_code(f)]
