@@ -115,10 +115,14 @@ those the changed files can affect (an ASR-only change runs `asr`, a d3-only
 change `decision`, an engine change `chat` and `prefix_cache`), or all of them
 when any changed file is shared code. The HRX packages never run `api` or
 `serving`, which test server logic the backend does not touch. Test Windows
-HIPEP runs when every suite does, or when the change reaches an oga-hipep
-model: the oga-hipep backend or its catalog entries, the frontend of a family
-with an oga-hipep entry (qwen3.5, qwen2, gemma3, gemma4e, gemma4-12b, gpt-oss,
-laguna, nemotron-h, step3.5 today, read from the catalog), the `chat`, `api` and `shutdown` tests. A change only to
+HIPEP runs when the change reaches an oga-hipep model: the oga-hipep backend
+or its catalog entries, the frontend of a family with an oga-hipep entry
+(qwen3.5, qwen2, gemma3, gemma4e, gemma4-12b, gpt-oss, laguna, nemotron-h,
+step3.5 today, read from the catalog), the `chat`, `api` and `shutdown` tests,
+or the shared code and CI on its path (`HIPEP_SHARED` in `changes.py`: the
+server, the command line, `flm pull`, the AutoModel dispatch, chat templates,
+the Windows build, this harness). Shared NPU code that runs every NPU suite
+does not run it on its own. A change only to
 the backend, its entries or the `shutdown` tests touches no NPU family and
 runs no NPU test job.
 

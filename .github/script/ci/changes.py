@@ -26,10 +26,15 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              model_list.json field outside its model entries, such as
              model_path, gives "all"
   hipep      true when the change can reach an oga-hipep model, which Test
-             Windows HIPEP runs on the GPU (one per family): when every suite
-             runs, or a changed file is oga-hipep code, a GPU catalog entry,
-             the frontend of a family with a GPU entry, or a test of the chat,
-             api and shutdown suites that job runs
+             Windows HIPEP runs on the GPU (one per family): when a changed
+             file is oga-hipep code, a GPU catalog entry, the frontend of a
+             family with a GPU entry, a test of the chat, api and shutdown
+             suites that job runs, or shared code or CI on its path
+             (HIPEP_SHARED: the server, the command line, flm pull, the
+             AutoModel dispatch, chat templates, the Windows build, the
+             npu_test harness), or when the changed files are unknown or
+             none. Not merely because every NPU suite runs: shared NPU code
+             does not reach the GPU
   source     true when the models-from-source and model-extension builds and
              their tests can see the change (SOURCE_BUILD and the src/include
              headers source_build_headers finds): the Gemma4e engine compiled
@@ -761,6 +766,36 @@ GPU_FRONTEND = re.compile(r"^src/(include|common)/AutoModel/")
 GPU_SUITES = {"chat", "api", "shutdown"}
 # Those that test no NPU model, so a change to their tests runs no NPU job.
 GPU_ONLY_SUITES = {"shutdown"}
+# Shared code and CI on the oga-hipep path besides the backend (GPU_ONLY) and
+# the frontends (GPU_FRONTEND): Test Windows HIPEP installs the Windows XRT
+# package (win-build) with the pull request's npu_test harness and sends its
+# requests through the server, which reads their images, templates the chat
+# and hands it to the backend through the AutoModel dispatch; the command
+# line (src/src, src/runner) starts it and flm pull (src/pull) downloads its
+# weights. A change to any of these runs it, whatever the NPU suites. Other
+# shared code (the NPU runtime and engines' libraries and headers, audio,
+# video, the Linux builds, the dev kit, the CI scripts the unit tests cover)
+# does not reach the GPU, so it no longer runs HIPEP just because it runs
+# every NPU suite.
+HIPEP_SHARED = re.compile(
+    r"^(src/server/"
+    r"|src/src/"
+    r"|src/runner/"
+    r"|src/pull/"
+    r"|src/(common|include)/AutoModel/(?!modeling_)"
+    r"|src/(common|include)/(chat|tokenizer|image)/"
+    r"|src/include/(minja|onnxruntime-genai|utils)/"
+    r"|src/include/(causal_lm|model_list|program_args|base64|model_residency|build_features"
+    r"|wstream_buf)\.hpp$"
+    r"|src/common/utils\.cpp$"
+    r"|src/(CMakeLists\.txt|CMakePresets\.json)$"
+    r"|src/lib/[^/]+$"  # the Windows DLLs every package ships
+    r"|third_party/"
+    r"|\.github/workflows/(build-and-test|win-build)\.yml$"
+    r"|\.github/actions/(win-build|install-package|npu-test|detect-changes)/"
+    r"|\.github/script/npu_test/(?!suites/|assets/|tools/)"
+    r"|\.github/script/ci/setup_windows_deps\.ps1$"
+    r"|\.github/windows-deps/)")
 
 # The extension bundle's own sources: Test Windows HIPEP never builds or loads
 # it, so they run chat (and the extension jobs) without HIPEP.
@@ -1152,7 +1187,8 @@ class Decision:
         self.reasons.append(reason)
 
     def runs_hipep(self) -> bool:
-        return self.run_tests and (self.hipep or self.suites_value() == "all")
+        # Not every suite running: that is any shared NPU code too.
+        return self.run_tests and self.hipep
 
     def devkit_value(self) -> str:
         return ",".join(area for area, _ in DEVKIT_AREAS if area in self.devkit_areas)
@@ -1667,6 +1703,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     if files is None:
         d.asr_full = True
         d.source_build = True
+        d.hipep = True
         d.devkit_catalog = True
         d.devkit_areas = set(ALL_DEVKIT_AREAS)
         d.source_areas = set(ALL_DEVKIT_AREAS)
@@ -1680,6 +1717,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         # Tests more, as everywhere here, but no bench: the user's rule is to
         # bench only when engine or kernel source changed.
         d.source_build = True
+        d.hipep = True
         d.reasons.append("no changed files: running the tests anyway; no dev-kit benches")
         return d
 
@@ -1866,6 +1904,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     if gpu_code:
         more = f" and {len(gpu_code) - 1} more" if len(gpu_code) > 1 else ""
         d.reach_hipep(f"{gpu_code[0]}{more}: oga-hipep backend, which Test Windows HIPEP tests")
+    shared_gpu = [f for f in code if HIPEP_SHARED.match(f)]
+    if shared_gpu:
+        more = f" and {len(shared_gpu) - 1} more" if len(shared_gpu) > 1 else ""
+        d.reach_hipep(f"{shared_gpu[0]}{more}: shared code or CI on the oga-hipep path (HIPEP_SHARED), "
+                      "which Test Windows HIPEP tests")
 
     if MODEL_LIST in code:
         base_text = git.show("base", MODEL_LIST) if git else None
@@ -1873,11 +1916,13 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         if git is None or not base or not head_catalog:
             d.reasons.append(f"{MODEL_LIST} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_LIST)
+            d.reach_hipep(f"{MODEL_LIST}: its oga-hipep entries may have changed too")
         else:
             fields = catalog_fields_diff(base_text, head_catalog_text)
             if fields:
                 d.reasons.append(f"{MODEL_LIST}: {', '.join(fields)} changed, outside its model entries")
                 d.all_suites(MODEL_LIST)
+                d.reach_hipep(f"{MODEL_LIST}: those fields serve its oga-hipep entries too")
             add_catalog_change(d, MODEL_LIST, *catalog_diff(base, head_catalog), head_catalog,
                                "no family (top-level fields only)")
             d.add_new_downloads(MODEL_LIST, *new_downloads(base, head_catalog))
@@ -1894,6 +1939,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         if diff is None:
             d.reasons.append(f"{MODEL_INFO} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_INFO)
+            d.reach_hipep(f"{MODEL_INFO}: its oga-hipep entries may have changed too")
         else:
             fams, gpu, ids = diff
             add_catalog_change(d, MODEL_INFO, fams, gpu, head_catalog, "no family")

@@ -536,7 +536,38 @@ class Cli(unittest.TestCase):
             (".github/script/npu_test/console.py",): "true",
             (".github/script/npu_test/assets/vision/cat.png",): "true",
             ("src/test/openai_api_test/test_errors.py",): "true",
+            # Shared code and CI on its path (HIPEP_SHARED).
             ("src/server/server.cpp",): "true",
+            ("src/server/rest_handler.cpp",): "true",
+            ("src/src/main.cpp",): "true",
+            ("src/runner/runner.cpp",): "true",
+            ("src/pull/model_downloader.cpp",): "true",
+            ("src/common/AutoModel/automodel.cpp",): "true",
+            ("src/include/AutoModel/model_backend.hpp",): "true",
+            ("src/common/chat/x.cpp",): "true",
+            ("src/include/minja/minja.hpp",): "true",
+            ("src/include/model_list.hpp",): "true",
+            ("src/common/image/image_reader.cpp",): "true",
+            ("src/CMakeLists.txt",): "true",
+            ("src/lib/onnxruntime.dll",): "true",
+            ("third_party/tokenizers-cpp",): "true",
+            (".github/workflows/win-build.yml",): "true",
+            (".github/workflows/build-and-test.yml",): "true",
+            (".github/actions/npu-test/action.yml",): "true",
+            (".github/script/npu_test/harness.py",): "true",
+            (".github/script/npu_test/plan.py",): "true",
+            # Shared NPU code runs every NPU suite, but never reaches the GPU.
+            ("src/lib/xrt/libgemm.so",): "false",
+            ("src/lib/xrt/aiebu_static.lib",): "false",
+            ("src/include/npu_utils/npu_utils.hpp",): "false",
+            ("src/include/buffer.hpp",): "false",
+            ("src/common/npu_device.cpp",): "false",
+            ("src/common/audio/audio_decoder.cpp",): "false",
+            ("src/detail/x.cpp",): "false",
+            ("src/xclbins/README.txt",): "false",
+            (".github/workflows/lin-build.yml",): "false",
+            (".github/actions/lin-build/action.yml",): "false",
+            (".github/script/ci/changes.py",): "false",
             # The qwen3.5 NPU engine, other frontends, other suites, docs.
             ("src/lib/xrt/qwen3_5vl_npu.dll",): "false",
             ("src/common/models/qwen35/core/dev04/a.cpp",): "false",
@@ -549,6 +580,19 @@ class Cli(unittest.TestCase):
         for files, expected in cases.items():
             with self.subTest(files=files):
                 self.assertEqual(cli("--files", *files)["hipep"], expected)
+
+    def test_hipep_no_longer_follows_every_suite(self):
+        """Every NPU suite running (shared NPU code) is no reason on its own;
+        unknown or no changed files still run it."""
+        d = changes.decide(["src/include/npu_utils/npu_utils.hpp"])
+        self.assertEqual((d.suites_value(), d.runs_hipep()), ("all", False))
+        d = changes.decide(["src/include/npu_utils/npu_utils.hpp", "src/server/server.cpp"])
+        self.assertEqual((d.suites_value(), d.runs_hipep()), ("all", True))
+        self.assertTrue(changes.decide(None).runs_hipep())
+        self.assertTrue(changes.decide([]).runs_hipep())
+        self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["hipep"], "true")
+        # Documentation alone still runs nothing.
+        self.assertFalse(changes.decide(["docs/index.md"]).runs_hipep())
 
 
 class Decide(unittest.TestCase):
@@ -718,6 +762,8 @@ class Decide(unittest.TestCase):
         d = changes.decide([changes.MODEL_LIST], None, catalog(a__b=("A", "qwen3")))
         self.assertTrue(d.run_tests)
         self.assertEqual(d.families, set())
+        # Its oga-hipep entries may have changed too.
+        self.assertTrue(d.runs_hipep())
 
     def test_model_info_change_maps_through_catalog(self):
         cat = catalog(**{"qwen3-core__4b": ("x", "qwen3"), "lfm2__1b": ("y", "lfm2")})
@@ -1737,9 +1783,10 @@ class HrxPin(unittest.TestCase):
             with self.subTest(path=path):
                 o = self.out(path)
                 self.assertEqual((o["devkit_runtimes"], o["devkit_areas"], o["devkit_stage"]), ("hrx", "dll", "true"))
-                # Every engine family; and every product suite and HIPEP, as before.
+                # Every engine family and every product suite, as before; no
+                # HIPEP: the HRX pin is not in the Windows XRT package.
                 self.assertEqual(devkit_families(o), changes.load_devkit_engines().all_families())
-                self.assertEqual((o["run_tests"], o["suites"], o["hipep"]), ("true", "all", "true"))
+                self.assertEqual((o["run_tests"], o["suites"], o["hipep"]), ("true", "all", "false"))
 
     def test_anything_else_selecting_dll_builds_both(self):
         for other in ("flm-dev-kit/FLM_DLL/detail/qwen2_npu/qwen2_npu.cpp", "flm-dev-kit/FLM_DLL/hrx.mk",
