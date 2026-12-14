@@ -167,6 +167,22 @@ outputs:
   short-sha:
     description: First 7 characters of the commit, as the .deb artifact names use it.
     value: ${{ steps.tier.outputs.short-sha }}
+  deb:
+    description: >
+      "true" when a .deb input changed (debian/, the licence texts, the
+      package check, the Linux build, src/CMakeLists.txt, CMakePresets.json,
+      src/cmake/), or the changed files are unknown: a
+      pull request builds the Ubuntu 24.04 .debs only then
+      (.github/script/ci/package_plan.py decides for every event).
+    value: ${{ steps.changes.outputs.deb }}
+  msi:
+    description: >
+      "true" when an MSI input changed (src/wix/, the src/inno files
+      get_files.bat copies, the licence texts, the Windows build and MSI
+      workflows and actions, msi_smoke.py), or the changed files are
+      unknown: a pull request smoke-tests its MSI on a hosted runner only
+      then (build-and-test.yml msi-smoke).
+    value: ${{ steps.changes.outputs.msi }}
 
 runs:
   using: composite

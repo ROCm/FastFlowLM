@@ -38,6 +38,8 @@ this occurrence. The issue names:
     onto (stale base: main changed under it, so its green run did not test
     this tree)
   - for the nightly: the pull requests merged since the previous nightly
+    (the weekly packaging run, also a schedule run, is compared only with
+    earlier weekly runs, and the nightly never with it)
   - the last green run of main, the place to bisect from
 A push whose pull request is known, and that brought at least one new
 failure, also gets a comment on that pull request. Nobody is @-mentioned:
@@ -361,12 +363,26 @@ def parse_time(value: str) -> Optional[datetime]:
         return None
 
 
+# build-and-test.yml's run-name for the weekly packaging run (a schedule run
+# like the nightly, but it runs no product suite, so it says nothing about
+# the code the nightly tests). test_package_plan.py checks the two agree.
+WEEKLY_TITLE = "Build and Test (weekly packaging)"
+
+
+def is_weekly(run: dict) -> bool:
+    return run.get("event") == "schedule" and run.get("display_title") == WEEKLY_TITLE
+
+
 def earlier(api, run: dict, params: dict) -> list:
-    """Runs of main matching params that started before this one, newest first."""
+    """Runs of main matching params that started before this one, newest
+    first. Schedule runs are compared with their own kind: a nightly with
+    nightlies, the weekly run with weekly runs."""
     created = parse_time(run.get("created_at", ""))
     out = []
     for r in api.runs({"branch": "main", **params}, limit=100):
         t = parse_time(r.get("created_at", ""))
+        if r.get("event") == "schedule" and is_weekly(r) != is_weekly(run):
+            continue
         if r.get("id") != run.get("id") and (created is None or (t is not None and t < created)):
             out.append(r)
     return out
@@ -491,7 +507,8 @@ def describe(ctx: Context) -> str:
     if ctx.previous:
         shown = ", ".join(f"#{n}" for n in ctx.since[:30]) or "none"
         more = f" and {len(ctx.since) - 30} more" if len(ctx.since) > 30 else ""
-        lines.append(f"- pull requests merged since the previous nightly ({ctx.previous.get('html_url')}): "
+        kind = "weekly run" if is_weekly(run) else "nightly"
+        lines.append(f"- pull requests merged since the previous {kind} ({ctx.previous.get('html_url')}): "
                      f"{shown}{more}")
     return "\n".join(lines)
 

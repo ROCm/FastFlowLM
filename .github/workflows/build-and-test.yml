@@ -1,15 +1,20 @@
 name: Build and Test
+# The weekly run gets a title of its own, so ci_alert.py (WEEKLY_TITLE) can
+# tell it from the nightly; every other run keeps GitHub's default title
+# (a whitespace-only run-name falls back to it).
+run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly packaging)' || '' }}
 
 # Builds every FastFlowLM package and tests each one on the NPU runners as soon
 # as its own build finishes.
 #
 #   Linux    XRT portable ─ test     HRX portable ─ test     Source portable ─ test
 #                └ extension ─ test      └ extension ─ test
-#            XRT .deb ─ install test (off)   HRX .deb ─ install test (off)
+#            XRT .deb ─ install test (weekly)   HRX .deb ─ install test (weekly)
 #   Windows  XRT zip ─ test          HRX zip ─ test          Source zip ─ test
 #                └ extension ─ test      └ extension ─ test
 #            XRT zip ─ HIPEP test
-#            XRT MSI ─ install test (off)
+#            XRT MSI ─ MSI smoke test (hosted)
+#                    └ install test (weekly)
 #
 # Each package is its own build call, so its tests do not wait on the other
 # packages' builds, and XRT and HRX are tested side by side. HRX skips the api
@@ -119,6 +124,23 @@ name: Build and Test
 # built:
 #   gh workflow run build-and-test.yml --ref <branch> -f devkit-full-refresh=true
 #
+# Installers: the .debs build for Ubuntu 24.04 (the NPU runners' system) on
+# pushes, the nightly and dispatches, and on a pull request only when a .deb
+# input changed (changes.py deb: debian/, the licence texts, the package
+# check, the Linux build, the top-level CMake files whose non-portable
+# branches only the .deb configures); the weekly run, a release and a dispatch with
+# tier install build them for every distribution they ship for
+# (.github/script/ci/package_plan.py). The weekly run (Sunday, after the
+# nightly) is a packaging run: every distribution's .debs, the MSI and the
+# install tests, and no product suite, HIPEP, dev-kit build or bench. The
+# install tests (install-*) run only there, on a release and on a dispatch
+# with tier install, and only when the repository variable
+# FLM_INSTALL_TESTS is "true". The MSI a push, the nightly, the weekly run,
+# a dispatch or a release builds (Windows XRT, when product code changed)
+# gets the MSI smoke test (msi-smoke) on a GitHub-hosted runner instead:
+# installed, checked and uninstalled, with no NPU; a pull request's MSI only
+# when an MSI input changed (changes.py msi).
+#
 # release.yml calls this with release: true before publishing a tag.
 on:
   push:
@@ -127,12 +149,16 @@ on:
   pull_request:
     branches:
       - main
+  # package_plan.py WEEKLY_CRON names the weekly entry; keep the two equal.
   schedule:
     - cron: '17 6 * * *'  # nightly, full tier
+    - cron: '43 13 * * 0'  # weekly packaging run (Sunday)
   workflow_dispatch:
     inputs:
       tier:
-        description: Test tier
+        description: >-
+          Test tier. install also builds every distribution's .debs and, when FLM_INSTALL_TESTS is
+          "true", runs the install tests, as the weekly run does
         type: choice
         options: [pr, full, install]
         default: pr
@@ -203,12 +229,14 @@ jobs:
       run: ${{ steps.detect.outputs.run }}
       families: ${{ steps.detect.outputs.families }}
       asr-full: ${{ steps.detect.outputs.asr-full }}
-      tier: ${{ steps.detect.outputs.tier }}
+      # The weekly run tests no product suite (see the top): its packages
+      # get the install tests alone.
+      tier: ${{ steps.packaging.outputs.weekly == 'true' && 'install' || steps.detect.outputs.tier }}
       short-sha: ${{ steps.detect.outputs.short-sha }}
-      suites: ${{ steps.detect.outputs.suites }}
-      hrx-suites: ${{ steps.detect.outputs.hrx-suites }}
-      source: ${{ steps.detect.outputs.source }}
-      hipep: ${{ steps.detect.outputs.hipep }}
+      suites: ${{ steps.packaging.outputs.weekly == 'true' && 'none' || steps.detect.outputs.suites }}
+      hrx-suites: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.hrx-suites || '' }}
+      source: ${{ steps.packaging.outputs.weekly == 'true' && 'false' || steps.detect.outputs.source }}
+      hipep: ${{ steps.packaging.outputs.weekly == 'true' && 'false' || steps.detect.outputs.hipep }}
       hipep-machines: ${{ steps.hipep.outputs.machines }}
       hipep-families: ${{ steps.detect.outputs.hipep-families }}
       new-models: ${{ steps.detect.outputs.new-models }}
@@ -240,6 +268,14 @@ jobs:
       # success, failure or skipped: devkit_swap.py check (summary fails a
       # pull request on failure).
       binaries-check: ${{ steps.binaries.outcome }}
+      # package_plan.py: "true" on the weekly run; the .debs built (all,
+      # first or none); whether the install tests run.
+      weekly: ${{ steps.packaging.outputs.weekly }}
+      deb: ${{ steps.packaging.outputs.deb }}
+      install-tests: ${{ steps.packaging.outputs.install-tests }}
+      # changes.py msi: a pull request smoke-tests its MSI only when an MSI
+      # input changed (empty: no answer, so it does).
+      msi: ${{ steps.detect.outputs.msi }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -276,6 +312,24 @@ jobs:
         with:
           tier: ${{ inputs.tier }}
           swap-verified: ${{ steps.swap.outputs.swap-verified }}
+
+      # Which .debs build and whether the install tests run: the weekly run
+      # (github.event.schedule is its cron), a release and a dispatch with
+      # tier install build every distribution's; a pull request builds
+      # Ubuntu 24.04's only when a .deb input changed (detect deb).
+      - name: Pick packaging
+        id: packaging
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          RELEASE: ${{ inputs.release }}
+          TIER: ${{ inputs.tier }}
+          DEB_CHANGED: ${{ steps.detect.outputs.deb }}
+          INSTALL_TESTS: ${{ vars.FLM_INSTALL_TESTS }}
+        run: >-
+          python3 .github/script/ci/package_plan.py --event "${EVENT}" --schedule "${SCHEDULE}"
+          --release "${RELEASE}" --tier "${TIER}" --deb-changed "${DEB_CHANGED}"
+          --install-tests-var "${INSTALL_TESTS}" --github-output
 
       # Every pull request: a change under src/lib or src/xclbins that no
       # verified swap commit brought in is a hand edit (devkit_swap.py
@@ -449,6 +503,7 @@ jobs:
     needs: changes
     if: >-
       ${{ !inputs.release && github.event_name != 'pull_request'
+      && needs.changes.outputs.weekly != 'true'
       && needs.changes.outputs.devkit-full-refresh != 'true'
       && (github.event_name == 'schedule'
           || contains(format(',{0},', needs.changes.outputs.devkit-areas), ',dll,')) }}
@@ -494,6 +549,7 @@ jobs:
     needs: changes
     if: >-
       ${{ !inputs.release && github.event_name != 'pull_request'
+      && needs.changes.outputs.weekly != 'true'
       && needs.changes.outputs.devkit-full-refresh != 'true'
       && (github.event_name == 'schedule'
           || contains(format(',{0},', needs.changes.outputs.devkit-areas), ',xclbin,')) }}
@@ -839,7 +895,7 @@ jobs:
                || needs.changes.outputs.hrx-suites != ''
                || needs.changes.outputs.source == 'true'
                || (needs.changes.outputs.hipep == 'true' && needs.changes.outputs.hipep-machines != '[]')
-               || vars.FLM_INSTALL_TESTS == 'true'))
+               || needs.changes.outputs.install-tests == 'true'))
           || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
     runs-on: ubuntu-latest
     environment: npu-approval
@@ -910,19 +966,25 @@ jobs:
       variants: Source-portable
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
 
+  # The .debs: for every distribution on the weekly run, a release and a
+  # dispatch with tier install; for Ubuntu 24.04 on pushes, the nightly and
+  # other dispatches, and on a pull request only when a .deb input changed
+  # (changes deb, package_plan.py). release.yml checks it got every
+  # distribution's (deb-distros).
   build-lin-xrt-deb:
     name: Linux XRT .deb
     needs: [changes, devkit-stage]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
-      && needs.changes.outputs.run == 'true' }}
+      && needs.changes.outputs.run == 'true' && needs.changes.outputs.deb != 'none' }}
     permissions:
       contents: read
       packages: read  # the build-environment container on GHCR
     uses: ./.github/workflows/lin-build.yml
     with:
       variants: XRT-deb
+      deb-distros: ${{ needs.changes.outputs.deb }}
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
 
   build-lin-hrx-deb:
@@ -931,13 +993,14 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
-      && needs.changes.outputs.run == 'true' }}
+      && needs.changes.outputs.run == 'true' && needs.changes.outputs.deb != 'none' }}
     permissions:
       contents: read
       packages: read  # the build-environment container on GHCR
     uses: ./.github/workflows/lin-build.yml
     with:
       variants: HRX-deb
+      deb-distros: ${{ needs.changes.outputs.deb }}
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
 
   # ── Windows builds ───────────────────────────────────────────────────────
@@ -1354,11 +1417,13 @@ jobs:
           models: gemma4-open-it:e2b
           model-extension: ${{ github.workspace }}/model-extension/extension.json
 
-  # The .deb and MSI install tests are off unless the repository variable
-  # FLM_INSTALL_TESTS is "true": the runners cannot install yet (no
-  # passwordless sudo on Linux, an FLM already installed on Windows), so they
-  # only tested the unpacked payload. When turning them on, also add them to
-  # the summary's verdict, so a release waits for them.
+  # The .deb and MSI install tests run on the weekly run, a release and a
+  # dispatch with tier install (changes install-tests, package_plan.py), and
+  # only when the repository variable FLM_INSTALL_TESTS is "true". A runner
+  # that cannot install (no passwordless sudo on Linux, an unelevated
+  # session or an FLM already installed on Windows) tests the unpacked
+  # payload instead, with a warning (install-package). They count in the
+  # summary's verdict, so a release waits for them.
   #
   # The NPU runners run Ubuntu 24.04, so that is the .deb that can be
   # installed; the other distributions' builds are covered by their build.
@@ -1376,7 +1441,7 @@ jobs:
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
       && needs.build-lin-xrt-deb.result == 'success'
-      && (vars.FLM_INSTALL_TESTS == 'true') }}
+      && needs.changes.outputs.install-tests == 'true' }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
     timeout-minutes: 60
     steps:
@@ -1419,7 +1484,7 @@ jobs:
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
       && needs.build-lin-hrx-deb.result == 'success'
-      && (vars.FLM_INSTALL_TESTS == 'true') }}
+      && needs.changes.outputs.install-tests == 'true' }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
     timeout-minutes: 60
     steps:
@@ -1846,7 +1911,7 @@ jobs:
       && needs.changes.result == 'success'
       && needs.build-win-xrt.result == 'success'
       && needs.changes.outputs.run == 'true'
-      && (vars.FLM_INSTALL_TESTS == 'true') }}
+      && needs.changes.outputs.install-tests == 'true' }}
     runs-on: [self-hosted, windows, x64, npu, sweep]
     timeout-minutes: 60
     steps:
@@ -1875,6 +1940,53 @@ jobs:
           kind: msi
           mode: ${{ steps.package.outputs.mode }}
           path: package
+
+  # The MSI smoke test (.github/script/ci/msi_smoke.py), for every MSI a
+  # push, the nightly, the weekly run, a dispatch or a release builds, and
+  # on a pull request when an MSI input changed (changes msi): on a GitHub-hosted Windows runner (elevated, nothing
+  # installed), the MSI is installed silently, its files, machine PATH entry
+  # (exactly one), FLM_SERVE_PORT and per-user FLM_MODEL_PATH are checked,
+  # flm version must run, and the uninstall must remove them again. It
+  # catches an installer that breaks (src/wix, src/inno inputs, the MSI
+  # action, a DLL flm.exe needs that the MSI does not ship) without an NPU
+  # runner, so it is not gated: the MSI is this run's own build, and the job
+  # holds no secret. It counts in the XRT verdict, so a pull request fails
+  # on it and a release waits for it.
+  msi-smoke:
+    name: MSI smoke test (hosted)
+    needs: [changes, build-win-xrt]
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success'
+      && needs.build-win-xrt.result == 'success'
+      && needs.changes.outputs.run == 'true'
+      && (github.event_name != 'pull_request' || needs.changes.outputs.msi != 'false') }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Checkout the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/script/ci
+          persist-credentials: false
+
+      - name: Download MSI
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm-windows-msi-${{ github.sha }}
+          path: package
+
+      - name: Install, check and uninstall
+        shell: pwsh
+        run: python .github/script/ci/msi_smoke.py --msi package --logs msi-logs
+
+      - name: Upload msiexec logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msi-smoke-logs
+          path: msi-logs/
+          retention-days: 7
+          if-no-files-found: ignore
 
   # ── Dev-kit benches ──────────────────────────────────────────────────────
   # Perf (flm bench) and GSM8K accuracy (devkit-bench.yml, which documents
@@ -1970,7 +2082,7 @@ jobs:
       - build-lin-hrx-portable
       - build-win-xrt
       - build-win-hrx
-    if: ${{ github.event_name == 'schedule' && !cancelled() && !inputs.release && needs.changes.result == 'success' }}
+    if: ${{ github.event_name == 'schedule' && !cancelled() && !inputs.release && needs.changes.result == 'success' && needs.changes.outputs.weekly != 'true' }}
     permissions:
       contents: read
       actions: read
@@ -2027,6 +2139,7 @@ jobs:
       - test-win-extension-xrt
       - test-win-extension-hrx
       - install-win-msi
+      - msi-smoke
       - devkit-stage
       - devkit-bench
       - devkit-bench-nightly
@@ -2069,12 +2182,15 @@ jobs:
             ${{ needs.test-win-hipep.result }}
             ${{ needs.build-lin-extension-xrt.result }} ${{ needs.build-win-extension-xrt.result }}
             ${{ needs.test-lin-extension-xrt.result }} ${{ needs.test-win-extension-xrt.result }}
+            ${{ needs.install-lin-xrt-deb.result }} ${{ needs.install-win-msi.result }}
+            ${{ needs.msi-smoke.result }}
           HRX: >-
             ${{ needs.build-lin-hrx-portable.result }} ${{ needs.build-lin-hrx-deb.result }}
             ${{ needs.build-win-hrx.result }}
             ${{ needs.test-lin-hrx-portable.result }} ${{ needs.test-win-hrx.result }}
             ${{ needs.build-lin-extension-hrx.result }} ${{ needs.build-win-extension-hrx.result }}
             ${{ needs.test-lin-extension-hrx.result }} ${{ needs.test-win-extension-hrx.result }}
+            ${{ needs.install-lin-hrx-deb.result }}
         run: |
           verdict() {
             for result in $1; do

@@ -13,6 +13,9 @@ name: Linux Build
 #
 # Build and Test (build-and-test.yml) calls this once per package on every pull
 # request, push and tag; dispatch it to build packages without testing them.
+# deb-distros picks the distributions the .debs build for: Build and Test
+# asks for every one on its weekly run and a release, and for Ubuntu 24.04
+# alone otherwise (.github/script/ci/package_plan.py).
 # With devkit-stage, a pull request's dev-kit engines and kernels are copied
 # into the checkout first (.github/actions/devkit-stage-apply).
 on:
@@ -31,6 +34,13 @@ on:
           the checkout before building, so the package is built from them.
         type: boolean
         default: false
+      deb-distros:
+        description: >
+          "all" builds the .debs for every distribution they ship for;
+          "first" for Ubuntu 24.04 alone (the first, and the one the NPU
+          runners run).
+        type: string
+        default: all
     outputs:
       deb_distros:
         description: How many distributions each .deb variant is built for.
@@ -58,7 +68,7 @@ jobs:
         env:
           VARIANTS: ${{ inputs.variants || 'all' }}
           SHA: ${{ github.sha }}
-          EVENT: ${{ github.event_name }}
+          DEB_DISTROS: ${{ inputs.deb-distros || 'all' }}
         run: |
           set -euo pipefail
           # The .debs ship for each of these; the portable tarballs are built
@@ -69,14 +79,16 @@ jobs:
             {"distro": "ubuntu", "version": "26.04", "codename": "resolute"},
             {"distro": "debian", "version": "13",    "codename": "trixie"}
           ]'
-          # A pull request builds only the Ubuntu 24.04 .deb (the first above, and
-          # the one the NPU runners run): the same source compiled for the other
-          # distributions only tells something about their toolchains, which a
-          # pull request does not change. Pushes to main, the nightly run and
-          # releases build them all.
-          if [ "${EVENT}" = "pull_request" ]; then
-            deb_distros=$(jq -c '.[:1]' <<< "${deb_distros}")
-          fi
+          # "first": only the Ubuntu 24.04 .deb (the first above, and the one
+          # the NPU runners run). The same source compiled for the other
+          # distributions only tells something about their toolchains, so
+          # Build and Test builds them all only on its weekly run and for a
+          # release (deb-distros).
+          case "${DEB_DISTROS}" in
+            all) ;;
+            first) deb_distros=$(jq -c '.[:1]' <<< "${deb_distros}") ;;
+            *) echo "::error::Unknown deb-distros '${DEB_DISTROS}' (all or first)."; exit 1 ;;
+          esac
           portable_distro='{"distro": "debian", "version": "13", "codename": "trixie"}'
           short_sha="${SHA:0:7}"
 

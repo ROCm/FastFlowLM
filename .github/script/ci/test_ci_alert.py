@@ -244,6 +244,31 @@ class PlanTests(unittest.TestCase):
         self.assertIn("#1301, #1302", plan.issues[0][2])
         self.assertIsNone(plan.pull_note)
 
+    def test_nightly_skips_the_weekly_run(self):
+        # The weekly run (Sunday) ran after the culprit but no product suite:
+        # Monday's nightly bisects from Sunday's nightly, not from it.
+        weekly = {"event": "schedule", "display_title": ca.WEEKLY_TITLE, "status": "success",
+                  "created_at": "2026-12-10T13:43:00Z", "html_url": "weekly", "head_sha": "w" * 40}
+        nightly = {"event": "schedule", "display_title": "Build and Test", "status": "success",
+                   "created_at": "2026-12-10T06:17:00Z", "html_url": "nightly", "head_sha": "n" * 40}
+        run = {**run_dict(event="schedule"), "display_title": "Build and Test"}
+        api = FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}, runs=[weekly, nightly])
+        body = ca.plan_alert(api, 9, "o/r").issues[0][2]
+        self.assertIn("last green schedule run of main: nightly", body)
+        self.assertIn("since the previous nightly (nightly)", body)
+        self.assertNotIn("weekly", body)
+
+    def test_weekly_run_compares_with_weekly_runs(self):
+        weekly = {"event": "schedule", "display_title": ca.WEEKLY_TITLE, "status": "success",
+                  "created_at": "2026-12-04T13:43:00Z", "html_url": "weekly", "head_sha": "w" * 40}
+        nightly = {"event": "schedule", "display_title": "Build and Test", "status": "success",
+                   "created_at": "2026-12-11T06:17:00Z", "html_url": "nightly", "head_sha": "n" * 40}
+        run = {**run_dict(event="schedule"), "display_title": ca.WEEKLY_TITLE}
+        api = FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}, runs=[nightly, weekly])
+        body = ca.plan_alert(api, 9, "o/r").issues[0][2]
+        self.assertIn("last green schedule run of main: weekly", body)
+        self.assertIn("since the previous weekly run (weekly)", body)
+
     def test_no_pull_note_when_every_failure_is_known(self):
         issues = [{"number": 70 + i, "body": ca.MARKER.format(ca.sig_id(sig))}
                   for i, sig in enumerate(["api/test_reasoning [lfm2.5-tk:1.2b]", "chat/answer [gpt-oss:20b]",
