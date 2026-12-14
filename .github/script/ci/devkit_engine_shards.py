@@ -86,14 +86,9 @@ PER_SHARD_SECONDS = 240
 # builds every engine on its pull request, so the pull request runs it.
 ENGINE_SHARDS = 6
 # The repository variable CI_ENGINE_SHARDS overrides ENGINE_SHARDS without a
-# pull request (rollback value 1): activated the day the shards merge,
-# observed for two weeks, deleted (devkit-engines.yml reads it no more) by
-# OVERRIDE_DELETE_BY; ENGINE_SHARDS stays. test_devkit_engine_shards fails
-# after that date while the workflow still reads the variable. The dates
-# assume a merge on 2026-12-15: move them with the real merge date.
-OVERRIDE_ACTIVATED = "2026-12-15"
-OVERRIDE_OBSERVE_UNTIL = "2026-12-29"
-OVERRIDE_DELETE_BY = "2027-01-12"
+# pull request (rollback value 1): a D7 switch, whose dates are in
+# .github/ci/manifest.yml switches: (test_switches.py fails past its
+# delete_by). Then devkit-engines.yml reads it no more; ENGINE_SHARDS stays.
 MAX_SHARDS_LIMIT = 16
 ENGINES_RX = re.compile(r"^[A-Za-z0-9_, ]+$")
 ARTIFACT = "devkit-libs-{key}"

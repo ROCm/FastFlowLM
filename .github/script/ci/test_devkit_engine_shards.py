@@ -162,18 +162,6 @@ class Planner(unittest.TestCase):
         self.assertTrue(changes.ENGINE_BUILD_CI.match(".github/script/ci/devkit_engine_shards.py"))
         self.assertNotIn("engine_shards", (REPO / ".github/ci/budgets.yml").read_text(encoding="utf-8"))
 
-    def test_override_deleted_by_its_date(self):
-        # The CI_ENGINE_SHARDS override is temporary: past OVERRIDE_DELETE_BY
-        # the workflow must read it no more (delete the variable, the env line
-        # in the plan job and these dates; ENGINE_SHARDS stays).
-        import datetime
-        dates = [datetime.date.fromisoformat(d) for d in
-                 (des.OVERRIDE_ACTIVATED, des.OVERRIDE_OBSERVE_UNTIL, des.OVERRIDE_DELETE_BY)]
-        self.assertEqual(dates, sorted(dates))
-        if datetime.date.today() > dates[-1]:
-            self.assertNotIn("CI_ENGINE_SHARDS", WORKFLOW.read_text(encoding="utf-8"),
-                             f"the CI_ENGINE_SHARDS override was due for deletion by {des.OVERRIDE_DELETE_BY}")
-
     def test_seconds_file(self):
         seconds = des.load_seconds()
         for key in des.KEYS:

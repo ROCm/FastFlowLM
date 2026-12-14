@@ -426,6 +426,20 @@ switches:
     observe_until: "2026-12-28"
     delete_by: "2027-01-11"
     owner: zaneni6
+  # devkit-engines.yml's most engine shards per build, overriding
+  # devkit_engine_shards.py's ENGINE_SHARDS (unset) without a pull request;
+  # "1" builds each runtime in one job, as before the shards. activated is
+  # a placeholder: move it, observe_until and delete_by to the day the
+  # shards merge (+14, +28 days).
+  CI_ENGINE_SHARDS:
+    values: [unset, "1"]
+    default: unset
+    legacy: "1"
+    activated: "2026-12-15"
+    observe_until: "2026-12-29"
+    delete_by: "2027-01-12"
+    note: "any whole number 1-16 (devkit_engine_shards.py MAX_SHARDS_LIMIT); unset: ENGINE_SHARDS"
+    owner: zaneni6
   CI_MQ_LIVE:
     values: ["false", "true"]
     default: "false"
