@@ -982,7 +982,10 @@ def main(argv: Optional[list] = None) -> int:
     if args.report:
         report(args.report, inp, manifest, ours, legacy, hits, error)
     if error:
-        print(f"::error file={MANIFEST}::" + error.replace("\n", "%0A"))
+        # In shadow (--report) no job reads this answer: a warning, so a
+        # passing run carries no error annotation for a file it did not touch.
+        level = "warning" if args.report else "error"
+        print(f"::{level} file={MANIFEST}::" + error.replace("\n", "%0A"))
         return 1
     for reason in reasons:
         print(f"select: {reason}")

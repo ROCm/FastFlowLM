@@ -8,14 +8,21 @@ Three kinds:
             every rule is the first match of some path
   golden    the last 100 merged pull requests (fixtures/merged_prs.json,
             their file lists) decide the same through both selectors, bar
-            KNOWN_DIFFERENCES
+            KNOWN_DIFFERENCES; with their merge commits in the clone, the
+            Windows overlay on their real diffs gives WINDOWS_PRS
   unit      the rule order, the unknown-path error, the YAML subset, the
             globs, and the Windows hunk detector's edge cases
+
+Slow ones (every path against changes.py, the real diffs) are skipped with
+FLM_CI_SELECTOR_TESTS=quick, which Build and Test sets when neither the
+selector nor changes.py changed. FLM_CI_GOLDEN_GIT=1 adds the real-diff
+replay of both selectors' whole decision (minutes; by hand).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -50,6 +57,12 @@ KNOWN_DIFFERENCES = {
 # the manifest on purpose (changes.py is frozen), shown in the shadow
 # summary until the cutover. Each must still differ.
 PATH_DIFFERENCES: dict = {}
+
+SHADOW = ("the CI manifest .github/ci/manifest.yml (read by ci_select.py, which runs in shadow beside "
+          "changes.py until the cutover; it fails closed, so every path needs a rule)")
+
+FULL = os.environ.get("FLM_CI_SELECTOR_TESTS", "full") != "quick"
+slow = unittest.skipUnless(FULL, "FLM_CI_SELECTOR_TESTS=quick: neither the selector nor changes.py changed")
 
 
 def tracked_files() -> list:
@@ -96,8 +109,9 @@ class Coverage(unittest.TestCase):
 
     def test_every_path_matches_a_rule(self):
         unknown = [f for f in self.files if self.s.manifest.rule_for(f) is None]
-        self.assertEqual(unknown, [], self.s.manifest.hint(unknown) if unknown else "")
+        self.assertEqual(unknown, [], f"{SHADOW}: " + self.s.manifest.hint(unknown) if unknown else "")
 
+    @slow
     def test_every_path_decides_as_changes_py(self):
         # One path at a time: whatever rule a path takes, it must give what
         # changes.py gives for it, summary included.
@@ -118,7 +132,8 @@ class Coverage(unittest.TestCase):
         hit = {self.s.manifest.rule_for(f).index for f in set(self.files) | golden
                if self.s.manifest.rule_for(f) is not None}
         dead = [r.label() for r in self.s.manifest.rules if r.index not in hit]
-        self.assertEqual(dead, [], "a rule no tracked or golden path reaches: remove it or move it up")
+        self.assertEqual(dead, [], f"a rule of {SHADOW} that no tracked or golden path reaches: remove it "
+                                   "(a deleted file keeps the base revision's rule) or move it up")
 
     def test_build_and_test_ci_is_never_outside(self):
         # The workflows and actions Build and Test reaches through uses:
@@ -281,6 +296,97 @@ class Golden(unittest.TestCase):
         self.assertEqual(hit, WINDOWS_PATH_PRS)
 
 
+def have_commits(*revs: str) -> bool:
+    try:
+        return all(subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{r}^{{commit}}"],
+                                  capture_output=True).returncode == 0 for r in revs)
+    except OSError:
+        return False
+
+
+@slow
+class HunkGolden(unittest.TestCase):
+    """The Windows overlay on the fixture's real diffs (each merge commit
+    against its first parent) and on #1241, the case for D1's hunk rule:
+    exactly WINDOWS_PRS, with the hunk-only hits where expected."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.prs = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        cls.prs.append({"number": 1241, "merge_commit": PR_1241, "files": None})
+        if not have_commits(*(pr["merge_commit"] for pr in cls.prs)):
+            raise unittest.SkipTest("the fixture's merge commits are not in this clone (fetch-depth 0 needed)")
+
+    def test_windows_prs(self):
+        m = Shared.load().manifest
+        got, hunk_only = [], {}
+        for pr in self.prs:
+            git = changes.Git(REPO, pr["merge_commit"] + "^1", pr["merge_commit"])
+            files = pr["files"] or git.files()
+            found = ci_select.windows_hits(m, files, git, REPO)
+            if found:
+                got.append(pr["number"])
+                if not m.windows_path_hits(files):
+                    hunk_only[pr["number"]] = sorted({(h.path, h.kind) for h in found})
+        self.assertEqual(sorted(got), WINDOWS_PRS)
+        self.assertEqual(hunk_only, HUNK_ONLY_PRS)
+
+
+PR_1241 = "3bcd50763372c3ad234df0545e4a76c0fe706c60"
+# The fixture's pull requests (and #1241) the Windows overlay hits on their
+# real diffs: the path rules (WINDOWS_PATH_PRS) and the hunk-only ones.
+WINDOWS_PRS = [1241, 1252, 1253, 1259, 1265, 1266, 1278, 1279, 1282, 1290, 1295, 1297, 1300, 1301, 1303, 1306,
+               1309, 1311, 1318, 1319, 1321, 1322, 1324, 1330, 1342, 1344, 1347, 1350, 1353, 1356, 1361, 1364,
+               1370, 1373, 1377, 1403]
+HUNK_ONLY_PRS = {
+    1241: [("src/runner/runner.cpp", "npu"), ("src/server/rest_handler.cpp", "npu"),
+           ("src/server/server.cpp", "npu")],
+    1282: [("src/include/hrx_cpp/hrx_cpp.hpp", "npu")],
+    1295: [("src/pull/download_tls.hpp", "npu")],
+    1318: [("src/test/model_config_tolerance/test_model_config_tolerance.cpp", "cpu-win")],
+}
+
+
+@unittest.skipUnless(os.environ.get("FLM_CI_GOLDEN_GIT") == "1", "FLM_CI_GOLDEN_GIT=1 replays the real diffs")
+class GitGolden(unittest.TestCase):
+    """Both selectors' whole decision on real diffs: the catalog diff, the
+    ASR lines, engines.json, the swap rules. The fixture's merge commits,
+    and the pull request branches holding dev-kit swap commits that are
+    still on origin, with swap-verified false and true."""
+
+    SWAP_BRANCHES = ("origin/feat/d1-3b", "origin/perf/qwen35-dflash2-4b", "origin/feat/d1-omni",
+                     "origin/fix/dflash-seeded-deterministic-guard")
+
+    def compare(self, base: str, head: str, swap_verified: str) -> dict:
+        args = SimpleNamespace(base=base, head=head, files=None, repo=REPO, swap_verified=swap_verified)
+        inp = ci_select.gather(args)
+        ours, _, _ = ci_select.select_outputs(inp, Shared.load().manifest)
+        legacy = ci_select.legacy_outputs(inp)
+        return {k: (legacy[k], ours.get(k)) for k in legacy if legacy[k] != ours.get(k)}
+
+    def test_merge_commits(self):
+        differ = {}
+        for pr in json.loads(FIXTURE.read_text(encoding="utf-8")):
+            if not have_commits(pr["merge_commit"]):
+                continue
+            try:
+                keys = self.compare(pr["merge_commit"] + "^1", pr["merge_commit"], "")
+            except ci_select.UnknownPath as exc:
+                keys = {"unknown": exc.paths}
+            if keys:
+                differ[pr["number"]] = keys
+        self.assertEqual(sorted(set(differ) - set(KNOWN_DIFFERENCES)), [], differ)
+
+    def test_swap_branches(self):
+        branches = [b for b in self.SWAP_BRANCHES if have_commits(b)]
+        if not branches:
+            self.skipTest("no swap-commit branch on origin")
+        for branch in branches:
+            for verified in ("false", "true"):
+                with self.subTest(branch=branch, swap_verified=verified):
+                    self.assertEqual(self.compare("origin/main", branch, verified), {})
+
+
 # The fixture's pull requests whose file lists hit overlays.windows.paths.
 WINDOWS_PATH_PRS = [1252, 1253, 1259, 1265, 1266, 1278, 1279, 1290, 1297, 1300, 1301, 1303, 1306, 1309, 1311, 1319, 1321,
                     1322, 1324, 1330, 1342, 1344, 1347, 1350, 1353, 1356, 1361, 1364, 1370, 1373, 1377, 1403]
@@ -355,7 +461,8 @@ class ManifestData(unittest.TestCase):
             windows = sum(1 for i in code if ph.windows_only(rmap.sets[i]))
             if windows >= 0.9 * len(code) and not m.windows_path_hits([f]):
                 missing.append(f)
-        self.assertEqual(missing, [], "add these to overlays.windows.paths")
+        self.assertEqual(missing, [], f"(nearly) all Windows-only code: add these to overlays.windows.paths "
+                                      f"of {SHADOW}")
 
     def test_no_new_derived_macros(self):
         # E10: a macro #defined only in Windows code and tested later counts
@@ -371,7 +478,9 @@ class ManifestData(unittest.TestCase):
                                       self.s.manifest.unknown_macros)
             if names:
                 found[f] = sorted(names)
-        self.assertEqual(found, DERIVED_MACROS)
+        self.assertEqual(found, DERIVED_MACROS, "a macro #defined only in Windows code and tested later: "
+                         "the Windows overlay (platform_hunks.py) counts it as Windows; check it does what you "
+                         "mean and update DERIVED_MACROS in .github/script/ci/test_select.py")
 
 
 # Derived macros at HEAD (path -> names); see test_no_new_derived_macros.
@@ -459,12 +568,70 @@ class Rules(unittest.TestCase):
         with self.assertRaises(ci_select.UnknownPath):
             head.match_all(["tools/old.py"], libs, ci_select.deleted_paths(nobase, libs))
 
+    def test_shadow_report_warns_rather_than_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.run([sys.executable, str(HERE / "ci_select.py"), "--files", "no_such_dir/x.txt",
+                                  "--report", str(Path(tmp) / "summary.md")],
+                                 capture_output=True, text=True, encoding="utf-8")
+            self.assertIn("no_such_dir/**", (Path(tmp) / "summary.md").read_text(encoding="utf-8"))
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("::warning file=.github/ci/manifest.yml::", out.stdout)
+        self.assertNotIn("::error", out.stdout)
+
     def test_cli_fails_on_an_unknown_path(self):
         out = subprocess.run([sys.executable, str(HERE / "ci_select.py"), "--files", "no_such_dir/x.txt"],
                              capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(out.returncode, 1)
         self.assertIn("::error file=.github/ci/manifest.yml::", out.stdout)
         self.assertIn("no_such_dir/**", out.stdout)
+
+    def test_multi_file_cases(self):
+        # The rules that look at the other files of a change (no fixture
+        # pull request has them): the HRX pin beside the dev-kit CI or an
+        # XRT library, and the engine build CI beside an engine.
+        engine = "flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp"
+        for files in (["hrx-integration/fetch-hrx-release.sh"],
+                      ["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"],
+                      ["hrx-integration/fetch-hrx-release.sh", "src/lib/xrt/libxrt_coreutil.so"],
+                      ["hrx-integration/fetch-hrx-release.sh", engine],
+                      [".github/workflows/devkit-engines.yml", engine],
+                      [".github/actions/devkit-build-lib-win/action.yml", engine],
+                      ["src/lib/xrt/libaiebu.a", "docs/a.md"]):
+            with self.subTest(files=files):
+                legacy, ours = both(files)
+                self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+        legacy, ours = both(["hrx-integration/fetch-hrx-release.sh"])
+        self.assertEqual(ours["devkit_runtimes"], "hrx")
+        legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
+        self.assertNotEqual(ours["devkit_runtimes"], "hrx")
+
+    def test_after_swap_uses_the_manifest(self):
+        # A push after a swap commit: the files since it are decided by the
+        # selector's own decide (decide_fn), and both agree.
+        s = Shared.load()
+        engine = ["flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp"]
+        calls = []
+        real = ci_select.decide
+
+        def counting(files, *a, **kw):
+            calls.append(list(files or []))
+            return real(files, *a, **kw)
+
+        for since in (["docs/a.md"], ["hrx-integration/fetch-hrx-release.sh"], engine):
+            with self.subTest(since=since):
+                git = SimpleNamespace(last_swap=lambda: "a" * 40, files_since=lambda c, f=since: f)
+                inp = ci_select.Inputs(engine, git, s.catalog, s.engines, s.libs, REPO, False)
+                legacy = ci_select.finish(changes.decide(engine, None, s.catalog, s.engines, s.libs), inp,
+                                          changes.decide)
+                calls.clear()
+                try:
+                    ci_select.decide = counting
+                    ours = ci_select.finish(real(engine, s.manifest, None, s.catalog, s.engines, s.libs), inp,
+                                            lambda f, g, c, e, l, r: ci_select.decide(f, s.manifest, g, c, e, l, r))
+                finally:
+                    ci_select.decide = real
+                self.assertEqual(calls, [since])
+                self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
 
     def test_the_selector_alone_runs_the_unit_tests_only(self):
         for f in (".github/ci/manifest.yml", ".github/script/ci/ci_select.py",

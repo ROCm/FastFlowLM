@@ -440,9 +440,24 @@ jobs:
       # The change-detection tests, including the ones that check its engine
       # table and the pr tier's model table against src/model_list.json, so a
       # model family added without them fails here, not silently later.
+      # The manifest selector's slow checks (every tracked path against
+      # changes.py, the merged pull requests' real diffs) run only when the
+      # selector, its manifest, its fixtures or changes.py changed, or the
+      # base is unknown (FLM_CI_SELECTOR_TESTS, test_select.py).
       - name: Test change detection and the test plan
         working-directory: .github/script
-        run: python3 -m unittest discover -s ci -p 'test_*.py' -t ci
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          FLM_CI_SELECTOR_TESTS=full
+          if [ -n "${BASE//0/}" ] && git diff --quiet "${BASE}...${HEAD}" -- ../ci/manifest.yml \
+              ci/changes.py ci/ci_select.py ci/platform_hunks.py ci/test_select.py ci/fixtures; then
+            FLM_CI_SELECTOR_TESTS=quick
+          fi
+          echo "FLM_CI_SELECTOR_TESTS=${FLM_CI_SELECTOR_TESTS}"
+          export FLM_CI_SELECTOR_TESTS
+          python3 -m unittest discover -s ci -p 'test_*.py' -t ci
 
       # Every event, whatever it touches: no tracked file may name internal
       # repositories, tickets, personal paths or NPU crash details.
