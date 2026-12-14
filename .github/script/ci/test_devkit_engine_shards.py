@@ -360,9 +360,12 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("devkit_symbol_clash.py", self.lin)
 
     def test_assembly_is_swap_ci(self):
-        # It writes the devkit-libs-* a swap takes: a change to it carries no verified swap.
+        # They build, check or write the devkit-libs-* a swap takes: a change
+        # to any of them carries no verified swap.
         import devkit_swap
-        for path in (".github/script/ci/devkit_engine_shards.py", ".github/actions/devkit-build-lib-assemble/action.yml"):
+        for path in (".github/script/ci/devkit_engine_shards.py", ".github/actions/devkit-build-lib-assemble/action.yml",
+                     ".github/actions/devkit-build-lib-lin/action.yml", ".github/actions/devkit-build-lib-win/action.yml",
+                     ".github/actions/devkit-build-lib-check/action.yml"):
             with self.subTest(path=path):
                 self.assertTrue(any(path.startswith(p) for p in devkit_swap.SWAP_CI_PATHS), path)
 
