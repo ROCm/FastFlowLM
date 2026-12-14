@@ -1,0 +1,579 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+"""Tests of ci_select.py, .github/ci/manifest.yml and platform_hunks.py.
+
+Three kinds:
+  coverage  every tracked path matches a rule, decides alone what
+            changes.py decides for it, and takes the rule meant for it;
+            every rule is the first match of some path
+  golden    the last 100 merged pull requests (fixtures/merged_prs.json,
+            their file lists) decide the same through both selectors, bar
+            KNOWN_DIFFERENCES
+  unit      the rule order, the unknown-path error, the YAML subset, the
+            globs, and the Windows hunk detector's edge cases
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+sys.path.insert(0, str(HERE))
+import changes  # noqa: E402
+
+sys.modules.setdefault("changes", changes)
+import ci_select  # noqa: E402
+import platform_hunks as ph  # noqa: E402
+
+MANIFEST = REPO / ci_select.MANIFEST
+FIXTURE = HERE / "fixtures" / "merged_prs.json"
+
+# Pull requests of the fixture whose outputs differ between the two
+# selectors, and why. Each must still differ (a stale entry fails).
+KNOWN_DIFFERENCES = {
+    1324: "deletes .github/script/ci/check_text_only.sh, which no rule names: the file is gone, so no rule "
+          "is kept for it and unknown_path fails the plan; changes.py counted the deleted script as outside "
+          "build_and_test_closure",
+}
+
+
+def tracked_files() -> list:
+    try:
+        out = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(REPO), "ls-files"],
+                             capture_output=True, text=True, encoding="utf-8", check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return [f for f in out.splitlines() if f]
+
+
+class Shared:
+    manifest = None
+    catalog = None
+    engines = None
+    libs = None
+
+    @classmethod
+    def load(cls):
+        if cls.manifest is None:
+            cls.manifest = ci_select.Manifest.load(MANIFEST)
+            cls.catalog = (REPO / changes.MODEL_LIST).read_text(encoding="utf-8")
+            cls.engines = changes.load_devkit_engines()
+            cls.libs = changes.engine_library_files(cls.engines)
+        return cls
+
+
+def both(files: list) -> tuple:
+    s = Shared.load()
+    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs).outputs()
+    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs).outputs()
+    return legacy, ours
+
+
+class Coverage(unittest.TestCase):
+    """Every tracked path, alone."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.files = tracked_files()
+        if not cls.files:
+            raise unittest.SkipTest("git ls-files is not available")
+        cls.s = Shared.load()
+
+    def test_every_path_matches_a_rule(self):
+        unknown = [f for f in self.files if self.s.manifest.rule_for(f) is None]
+        self.assertEqual(unknown, [], self.s.manifest.hint(unknown) if unknown else "")
+
+    def test_every_path_decides_as_changes_py(self):
+        # One path at a time: whatever rule a path takes, it must give what
+        # changes.py gives for it, summary included.
+        wrong = []
+        for f in self.files:
+            legacy, ours = both([f])
+            keys = [k for k in legacy if legacy[k] != ours[k]]
+            if keys:
+                wrong.append(f"{f}: {self.s.manifest.rule_for(f).label()}: {keys}")
+        self.assertEqual(wrong[:20], [], f"{len(wrong)} path(s) differ")
+
+    def test_every_rule_is_the_first_match_of_a_path(self):
+        golden = {f for pr in json.loads(FIXTURE.read_text(encoding="utf-8")) for f in pr["files"]}
+        hit = {self.s.manifest.rule_for(f).index for f in set(self.files) | golden
+               if self.s.manifest.rule_for(f) is not None}
+        dead = [r.label() for r in self.s.manifest.rules if r.index not in hit]
+        self.assertEqual(dead, [], "a rule no tracked or golden path reaches: remove it or move it up")
+
+    def test_intended_rules(self):
+        # What a few paths are, as the manifest's comments say.
+        expect = {
+            "docs/index.md": "docs",
+            ".github/script/devkit-bench/README.md": "bench-ci",
+            ".github/script/ci/ci_alert.py": "ci-unit",          # #1402: only ci-alert.yml runs it
+            ".github/script/ci/ci_select.py": "ci-unit",
+            ".github/ci/manifest.yml": "ci-unit",
+            ".github/script/ci/test_select.py": "ci-unit",
+            ".github/script/ci/fixtures/merged_prs.json": "ci-unit",
+            ".github/script/ci/changes.py": "workflow",
+            ".github/script/ci/setup_windows_deps.ps1": "win-deps",
+            ".github/script/ci/hipep_machines.py": "gpu",
+            ".github/script/ci/msi_smoke.py": "packaging",
+            ".github/workflows/build-and-test.yml": "workflow",
+            ".github/workflows/cpu-tests.yml": "ci-unit",
+            ".github/script/npu_test/known_failures.json": "ci-unit",
+            ".github/script/npu_test/harness.py": "harness",
+            ".github/script/npu_test/suites/shutdown.py": "suite",
+            "src/server/server.cpp": "server",
+            "src/model_list.json": "catalog",
+            "src/common/oga/oga_runtime_install.cpp": "gpu",
+            "src/test/openai_api_test/test_tools.py": "suite",
+            "src/test/sampler/CMakeLists.txt": "cpu-only",
+            "src/common/AutoModel/modeling_qwen3.cpp": "family",
+            "src/common/AutoModel/automodel.cpp": "runtime",
+            "flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp": "engine",
+            "flm-dev-kit/FLM_Xclbin/toolchain.lock": "kernel-image",
+            "docker/aie-build.Dockerfile": "kernel-image",
+            "Dockerfile": "outside",
+            "debian/control": "packaging",
+        }
+        for path, impact in expect.items():
+            with self.subTest(path=path):
+                rule = self.s.manifest.rule_for(path)
+                self.assertIsNotNone(rule)
+                self.assertEqual(rule.impact, impact)
+
+
+class Golden(unittest.TestCase):
+    """The last 100 merged pull requests' file lists, through both."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.prs = json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+    def test_fixture(self):
+        self.assertEqual(len(self.prs), 100)
+        for pr in self.prs:
+            self.assertEqual(set(pr), {"number", "merged_at", "merge_commit", "files"})
+            self.assertTrue(pr["files"])
+
+    def test_same_outputs(self):
+        differ = {}
+        for pr in self.prs:
+            try:
+                legacy, ours = both(pr["files"])
+            except ci_select.UnknownPath as exc:
+                differ[pr["number"]] = f"unknown path(s): {exc.paths}"
+                continue
+            keys = [k for k in legacy if legacy[k] != ours[k]]
+            if keys:
+                differ[pr["number"]] = keys
+        unexplained = {n: why for n, why in differ.items() if n not in KNOWN_DIFFERENCES}
+        self.assertEqual(unexplained, {}, "a pull request decides differently: fix the manifest, or add it to "
+                                          "KNOWN_DIFFERENCES with the reason")
+        stale = sorted(set(KNOWN_DIFFERENCES) - set(differ))
+        self.assertEqual(stale, [], "these now agree: drop them from KNOWN_DIFFERENCES")
+
+    def test_windows_paths(self):
+        # The overlay's path rules alone (the fixture holds no hunks): the
+        # pull requests that touch a pure-Windows path.
+        s = Shared.load()
+        hit = sorted(pr["number"] for pr in self.prs if s.manifest.windows_path_hits(pr["files"]))
+        self.assertEqual(hit, WINDOWS_PATH_PRS)
+
+
+# The fixture's pull requests whose file lists hit overlays.windows.paths.
+WINDOWS_PATH_PRS = [1252, 1253, 1259, 1265, 1266, 1278, 1279, 1290, 1297, 1300, 1301, 1303, 1306, 1309, 1311, 1319, 1321,
+                    1322, 1324, 1330, 1342, 1344, 1347, 1350, 1353, 1356, 1361, 1364, 1370, 1373, 1377, 1403]
+
+
+class ManifestData(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.s = Shared.load()
+        cls.data = cls.s.manifest.data
+
+    def test_parser_agrees_with_pyyaml(self):
+        try:
+            import yaml  # noqa: F401  (not on the runners: checked where it is installed)
+        except ImportError:
+            self.skipTest("PyYAML not installed")
+        text = MANIFEST.read_text(encoding="utf-8")
+        self.assertEqual(ci_select.parse_yaml(text), yaml.safe_load(text))
+
+    def test_model_sets_exist(self):
+        for name, ref in self.data["model_sets"].items():
+            with self.subTest(name=name):
+                text = (REPO / ref["source"]).read_text(encoding="utf-8")
+                self.assertRegex(text, rf"(?m)^{re.escape(ref['name'])}\s*[:=]")
+
+    def test_capabilities_match_changes_py(self):
+        caps = self.data["capabilities_to_suites"]
+        chat = {"x:1": {"details": {"family": "fam"}}}
+        self.assertEqual(changes.family_suites({"fam"}, chat), set(caps["chat"]))
+        audio = {"x:1": {"details": {"family": "fam"}, "asr": True}}
+        self.assertEqual(changes.family_suites({"fam"}, audio), set(caps["chat"]) | set(caps["audio_in"]))
+        by_label = {label: suite for label, suite in changes.LABEL_SUITES}
+        self.assertEqual({by_label["decision"]}, set(caps["decision"]))
+        self.assertEqual({by_label["embeddings"]}, set(caps["embedding"]))
+        self.assertEqual({by_label["transcription"]}, set(caps["transcribe"]))
+
+    def test_quarantine(self):
+        entries = self.data["quarantine"]
+        self.assertIsInstance(entries, list)
+        self.assertLessEqual(len(entries), 10)
+        for entry in entries:
+            self.assertEqual(set(entry), {"case", "models", "variants", "owner", "issue", "expires"})
+
+    def test_windows_inert(self):
+        m = self.s.manifest
+        for path in ("docs/setup.ps1", "src/inno/flm.iss", "src/Makefile", "src/test/phi4_core/run.ps1"):
+            self.assertTrue(m.windows_inert.match(path), path)
+        for path in ("src/inno/get_files.bat", "src/inno/logo.ico", "src/inno/terms.rtf"):
+            self.assertFalse(m.windows_inert.match(path), f"{path} is an MSI input")
+            self.assertTrue(m.windows_path_hits([path]), path)
+        for f in tracked_files():
+            if m.windows_inert.match(f):
+                for rx, _ in m.windows_paths:
+                    self.assertFalse(rx.match(f), f"{f} is both inert and a Windows path")
+
+    def test_whole_file_windows_sources_have_path_rules(self):
+        # E8: a source that is (nearly) all Windows-only code changes Windows
+        # above or below its guard too, which no hunk shows: it needs a path
+        # rule. A new such file fails here until it has one.
+        m = self.s.manifest
+        missing = []
+        for f in tracked_files():
+            if not f.startswith("src/") or ph.language(f) != "cpp":
+                continue
+            lines = (REPO / f).read_text(encoding="utf-8", errors="replace").splitlines()
+            code = [i for i, line in enumerate(lines, 1) if line.strip()]
+            if len(code) < 20:
+                continue
+            rmap = ph.regions(f, lines, m.unknown_macros)
+            windows = sum(1 for i in code if ph.windows_only(rmap.sets[i]))
+            if windows >= 0.9 * len(code) and not m.windows_path_hits([f]):
+                missing.append(f)
+        self.assertEqual(missing, [], "add these to overlays.windows.paths")
+
+    def test_no_new_derived_macros(self):
+        # E10: a macro #defined only in Windows code and tested later counts
+        # as Windows. None exists today; a new one should be looked at.
+        found = {}
+        for f in tracked_files():
+            if ph.language(f) != "cpp" or not f.startswith(("src/", "flm-dev-kit/FLM_DLL/")):
+                continue
+            path = REPO / f
+            if not path.is_file():
+                continue
+            names = ph.derived_macros(path.read_text(encoding="utf-8", errors="replace").splitlines(),
+                                      self.s.manifest.unknown_macros)
+            if names:
+                found[f] = sorted(names)
+        self.assertEqual(found, DERIVED_MACROS)
+
+
+# Derived macros at HEAD (path -> names); see test_no_new_derived_macros.
+# All in vendored headers, and Windows-only as the detector takes them
+# (each is set only under _WIN32 or _MSC_VER).
+DERIVED_MACROS = {
+    "flm-dev-kit/FLM_DLL/include/nlohmann/thirdparty/hedley/hedley.hpp": ["JSON_HEDLEY_MSVC_VERSION"],
+    "src/include/dr_libs/dr_flac.h": ["DRFLAC_HAS_WFOPEN", "DRFLAC_IMPLEMENT_CLZ_MSVC"],
+    "src/include/dr_libs/dr_mp3.h": ["DRMP3_HAS_WFOPEN"],
+    "src/include/dr_libs/dr_wav.h": ["DRWAV_HAS_WFOPEN"],
+    "src/include/nlohmann/thirdparty/hedley/hedley.hpp": ["JSON_HEDLEY_MSVC_VERSION"],
+}
+
+
+def small_manifest(rules: str, also: str = "") -> ci_select.Manifest:
+    text = ("version: 1\nunknown_path: error\nimpacts:\n  docs: {class: docs}\n"
+            "  runtime: {class: code, suites: all}\n  outside: {class: outside}\n"
+            f"rules:\n{rules}" + (f"also:\n{also}" if also else ""))
+    return ci_select.Manifest(ci_select.parse_yaml(text))
+
+
+class Rules(unittest.TestCase):
+
+    def test_first_match_wins(self):
+        m = small_manifest('  - {paths: ["src/a/**"], impact: outside}\n'
+                           '  - {paths: ["src/**"], impact: runtime}\n')
+        self.assertEqual(m.rule_for("src/a/x.cpp").impact, "outside")
+        self.assertEqual(m.rule_for("src/b/x.cpp").impact, "runtime")
+        m = small_manifest('  - {paths: ["src/**"], impact: runtime}\n'
+                           '  - {paths: ["src/a/**"], impact: outside}\n')
+        self.assertEqual(m.rule_for("src/a/x.cpp").impact, "runtime")
+
+    def test_union_across_files(self):
+        legacy, ours = both(["docs/index.md", "src/server/server.cpp"])
+        self.assertEqual(ours["run_tests"], "true")
+        self.assertEqual(legacy, ours)
+
+    def test_also_adds_whatever_the_rule(self):
+        m = small_manifest('  - {paths: ["**"], impact: runtime}\n',
+                           '  - {paths: ["src/a/**"], unless: ["src/a/b/**"], add: [deb]}\n')
+        self.assertEqual(m.match("src/a/x").tags, {"deb"})
+        self.assertEqual(m.match("src/a/b/x").tags, set())
+
+    def test_unknown_path_names_the_rule_to_add(self):
+        m = small_manifest('  - {paths: ["src/**"], impact: runtime}\n')
+        with self.assertRaises(ci_select.UnknownPath) as cm:
+            ci_select.decide(["newdir/tool/x.py", "src/a.cpp"], m, None, None, None, frozenset())
+        self.assertEqual(cm.exception.paths, ["newdir/tool/x.py"])
+        self.assertIn('{paths: ["newdir/tool/**"], impact: <one of', str(cm.exception))
+        self.assertIn(ci_select.MANIFEST, str(cm.exception))
+
+    def test_cli_fails_on_an_unknown_path(self):
+        out = subprocess.run([sys.executable, str(HERE / "ci_select.py"), "--files", "no_such_dir/x.txt"],
+                             capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("::error file=.github/ci/manifest.yml::", out.stdout)
+        self.assertIn("no_such_dir/**", out.stdout)
+
+    def test_the_selector_alone_runs_the_unit_tests_only(self):
+        for f in (".github/ci/manifest.yml", ".github/script/ci/ci_select.py",
+                  ".github/script/ci/platform_hunks.py", ".github/script/ci/test_switches.py"):
+            with self.subTest(f=f):
+                legacy, ours = both([f])
+                self.assertEqual((legacy["run_tests"], ours["run_tests"]), ("false", "false"))
+                self.assertEqual(legacy["devkit"], "false")
+
+    def test_bad_manifests(self):
+        for text in ("version: 2\nunknown_path: error\n", "version: 1\nunknown_path: warn\n",
+                     "version: 1\nunknown_path: error\nimpacts:\n  x: {class: nope}\n",
+                     "version: 1\nunknown_path: error\nimpacts:\n  x: {class: docs}\nrules:\n"
+                     "  - {paths: [\"a\"], impact: y}\n",
+                     "version: 1\nunknown_path: error\nimpacts:\n  x: {class: docs}\nrules:\n"
+                     "  - {paths: \"a\", impact: x}\n"):
+            with self.subTest(text=text), self.assertRaises(ci_select.ManifestError):
+                ci_select.Manifest(ci_select.parse_yaml(text))
+
+
+class Yaml(unittest.TestCase):
+
+    def test_subset(self):
+        text = ("# c\na:\n  b: {x: [1, \"two\", 'three'], y: null}  # c\n  c:\n    - {p: [\"q\", \"r\"],\n"
+                "       s: true}\n    - plain words\nd: \"a: b # not a comment\"\ne: qwen3:0.6b\n")
+        self.assertEqual(ci_select.parse_yaml(text), {
+            "a": {"b": {"x": [1, "two", "three"], "y": None},
+                  "c": [{"p": ["q", "r"], "s": True}, "plain words"]},
+            "d": "a: b # not a comment", "e": "qwen3:0.6b"})
+
+    def test_errors(self):
+        for text in ("a: [1, 2\n", "a:\n\t- x\n", "a: *alias\n", "a: {x: 1, x: 2}\n", "- k: v\n", "a: 1\na: 2\n",
+                     "a: >-\n  folded\n"):
+            with self.subTest(text=text), self.assertRaises(ci_select.ManifestError):
+                ci_select.parse_yaml(text)
+
+    def test_globs(self):
+        rx = ci_select.compile_globs(["src/**/*.cpp", "a/{b,c}/*", "**/x.md", "d/**", "e/{,lib}f.so"])
+        for path in ("src/a.cpp", "src/x/y/a.cpp", "a/b/z", "a/c/z", "x.md", "q/x.md", "d/1/2", "e/f.so",
+                     "e/libf.so"):
+            self.assertTrue(rx.match(path), path)
+        for path in ("src/a.hpp", "a/d/z", "a/b/z/w", "qx.md", "d", "e/xf.so"):
+            self.assertFalse(rx.match(path), path)
+        with self.assertRaises(ci_select.ManifestError):
+            ci_select.compile_globs(["src/{engine}/**"])
+
+
+class Report(unittest.TestCase):
+
+    def test_markdown(self):
+        s = Shared.load()
+        inp = SimpleNamespace(files=["src/server/server.cpp", "docs/a.md"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.md"
+            ci_select.report(path, inp, s.manifest, {"suites": "all", "windows": "false"},
+                             {"suites": "chat", "summary": "x"}, [], None)
+            text = path.read_text(encoding="utf-8")
+        self.assertIn("| suites | `chat` | `all` |", text)
+        self.assertIn("| `src/server/server.cpp` | `src/server/**` (rules[", text)
+        self.assertIn("| `docs/a.md` |", text)
+
+
+# ---------------------------------------------------------------------------
+# The Windows hunk detector.
+
+def hits(path: str, old: str, new: str, **kw) -> list:
+    """The hits of the change old -> new (the diff of the two texts)."""
+    old_lines, new_lines = old.splitlines(), new.splitlines()
+    import difflib
+    hunks = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        hunks.append([("-", i + 1, old_lines[i]) for i in range(i1, i2)]
+                     + [("+", j + 1, new_lines[j]) for j in range(j1, j2)])
+    return ph.analyze(path, hunks, old_lines, new_lines, **kw)
+
+
+def region_of(text: str, line_text: str, path: str = "a.cpp") -> frozenset:
+    lines = text.splitlines()
+    rmap = ph.regions(path, lines, frozenset({"_IS_WINDOWS_"}))
+    return rmap.sets[lines.index(line_text) + 1]
+
+
+W, L = ph.WINDOWS, ph.LINUX
+
+
+class Regions(unittest.TestCase):
+
+    def test_nested_runtime_split(self):  # E1
+        text = "#ifdef _WIN32\n#if FLM_USE_HRX\nhrx();\n#else\nxrt();\n#endif\n#endif\n"
+        self.assertEqual(region_of(text, "hrx();"), {"win-hrx"})
+        self.assertEqual(region_of(text, "xrt();"), {"win-xrt"})
+
+    def test_else_of_a_non_windows_block(self):  # E2
+        text = "#ifndef _WIN32\nposix();\n#else\nwin();\n#endif\n"
+        self.assertEqual(region_of(text, "win();"), W)
+        self.assertEqual(region_of(text, "posix();"), L)
+        text = "#if !defined(_WIN32) && !defined(__WINDOWS__)\nposix();\n#else\nwin();\n#endif\n"
+        self.assertEqual(region_of(text, "win();"), W)
+
+    def test_unknown_macros(self):  # E3
+        text = "#if defined(_WIN32) && defined(SOMETHING)\nw();\n#endif\n#if defined(_WIN64) || defined(_LP64)\ns();\n#endif\n"
+        self.assertEqual(region_of(text, "w();"), W)
+        self.assertEqual(region_of(text, "s();"), ph.ALL)
+
+    def test_no_macos_build(self):  # E4
+        self.assertEqual(region_of("#if defined(_WIN32) || defined(__APPLE__)\nw();\n#endif\n", "w();"), W)
+
+    def test_elif_windows(self):  # E5
+        text = "#if FOO\nf();\n#elif defined(_WIN32)\nw();\n#else\no();\n#endif\n"
+        self.assertEqual(region_of(text, "w();"), W)
+        # FOO is unknown, but on Windows the #elif is true: #else is Linux-only.
+        self.assertEqual(region_of(text, "o();"), L)
+
+    def test_dead_code(self):  # E6
+        self.assertEqual(region_of("#if 0\nx();\n#endif\n", "x();"), frozenset())
+        self.assertEqual(region_of("#ifdef _IS_WINDOWS_\nx();\n#endif\n", "x();"), ph.ALL)  # unknown, not Windows
+        old, new = "#if 0\nx();\n#endif\n", "#if 0\ny();\n#endif\n"
+        self.assertEqual(hits("a.cpp", old, new), [])
+
+    def test_msc_ver_comparison_and_has_include(self):
+        self.assertEqual(region_of("#if _MSC_VER >= 1900\nw();\n#endif\n", "w();"), W)
+        self.assertEqual(region_of("#if __has_include(<windows.h>)\nw();\n#endif\n", "w();"), W)
+        self.assertEqual(region_of("#if __has_include(<unistd.h>)\nu();\n#endif\n", "u();"), ph.ALL)
+
+    def test_continuations_and_block_comments(self):  # E11
+        text = "#if defined(_WIN32) && \\\n    defined(FLM_USE_HRX)\nw();\n#endif\n/* #ifdef _WIN32\n*/\nx();\n"
+        self.assertEqual(region_of(text, "w();"), {"win-hrx"})
+        self.assertEqual(region_of(text, "x();"), ph.ALL)
+
+    def test_derived_macro(self):  # E10
+        text = "#ifdef _WIN32\n#define HAVE_WIN_PIPES 1\n#endif\n#ifdef HAVE_WIN_PIPES\nw();\n#endif\n"
+        self.assertEqual(ph.derived_macros(text.splitlines()), {"HAVE_WIN_PIPES"})
+        self.assertEqual(region_of(text, "w();"), W)
+        both_sides = "#ifdef _WIN32\n#define API 1\n#else\n#define API 2\n#endif\n#if API\nx();\n#endif\n"
+        self.assertEqual(ph.derived_macros(both_sides.splitlines()), frozenset())
+        self.assertEqual(region_of(both_sides, "x();"), ph.ALL)
+
+    def test_cmake(self):
+        text = ("if(WIN32)\n  w()\nelse()\n  l()\nendif()\n"
+                "if(FLM_ENABLE_OGA_HIPEP AND WIN32)\n  hip()\nendif()\n"
+                "if(CMAKE_SYSTEM_NAME STREQUAL \"Windows\"\n   AND NOT FLM_USE_HRX)\n  wx()\nendif()\n"
+                "if(EXISTS foo)\n  e()\nendif()\n")
+        self.assertEqual(region_of(text, "  w()", "CMakeLists.txt"), W)
+        self.assertEqual(region_of(text, "  l()", "CMakeLists.txt"), L)
+        self.assertEqual(region_of(text, "  hip()", "CMakeLists.txt"), {"win-xrt"})
+        self.assertEqual(region_of(text, "  wx()", "CMakeLists.txt"), {"win-xrt"})
+        self.assertEqual(region_of(text, "  e()", "CMakeLists.txt"), ph.ALL)
+
+    def test_make(self):
+        text = "ifeq ($(OS),Windows_NT)\nW := 1\nelse\nL := 1\nendif\n"
+        self.assertEqual(region_of(text, "W := 1", "Makefile"), W)
+        self.assertEqual(region_of(text, "L := 1", "Makefile"), L)
+
+    def test_presets(self):  # E12
+        text = json.dumps({"configurePresets": [{"name": "windows-default", "cacheVariables": {"A": "1"}},
+                                                {"name": "linux-default", "cacheVariables": {"B": "1"}}]},
+                          indent=2)
+        self.assertEqual(region_of(text, '        "A": "1"', "src/CMakePresets.json"), W)
+        self.assertEqual(region_of(text, '        "B": "1"', "src/CMakePresets.json"), ph.ALL)
+
+
+class Hunks(unittest.TestCase):
+
+    def test_windows_line_hits(self):
+        old = "a();\n#ifdef _WIN32\nw1();\n#endif\n"
+        new = "a();\n#ifdef _WIN32\nw2();\n#endif\n"
+        got = hits("src/server/x.cpp", old, new)
+        self.assertEqual({(h.rule, h.kind) for h in got}, {("H", "npu")})
+        self.assertEqual(got[0].variants, W)
+
+    def test_shared_line_does_not(self):
+        self.assertEqual(hits("src/x.cpp", "a();\n#ifdef _WIN32\nw();\n#endif\n",
+                              "b();\n#ifdef _WIN32\nw();\n#endif\n"), [])
+
+    def test_deleted_windows_code_judged_on_the_base(self):  # E7
+        got = hits("src/x.cpp", "#ifdef _WIN32\nw();\nv();\n#endif\n", "#ifdef _WIN32\nw();\n#endif\n")
+        self.assertEqual([(h.rule, h.where) for h in got], [("H", "old:3")])
+
+    def test_pragma_only_hunk_is_a_build(self):  # interpretation (d)
+        old = "#ifdef _MSC_VER\n#pragma warning(disable: 4996)\n#endif\nx();\n"
+        new = "#ifdef _MSC_VER\n#pragma warning(disable: 4244)\n#pragma comment(lib, \"ws2_32.lib\")\n#endif\nx();\n"
+        self.assertEqual({h.kind for h in hits("src/x.cpp", old, new)}, {"build"})
+
+    def test_msc_ver_runtime_branch_is_npu(self):  # E15
+        old = "#ifdef _MSC_VER\nok = IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE);\n#else\n" \
+              "ok = __builtin_cpu_supports(\"avx2\");\n#endif\n"
+        new = old.replace("PF_AVX2_INSTRUCTIONS_AVAILABLE", "PF_AVX512F_INSTRUCTIONS_AVAILABLE")
+        self.assertEqual({h.kind for h in hits("src/common/AutoModel/x.cpp", old, new)}, {"npu"})
+
+    def test_hipep_region(self):
+        old = "if(FLM_ENABLE_OGA_HIPEP AND WIN32)\n  set(A 1)\nendif()\n"
+        got = hits("src/CMakeLists.txt", old, old.replace("A 1", "A 2"))
+        self.assertEqual({(h.variants, h.hipep, h.where) for h in got},
+                         {(frozenset({"win-xrt"}), True, "old:2"), (frozenset({"win-xrt"}), True, "new:2")})
+
+    def test_new_linux_only_block_does_not_hit(self):  # E9
+        old = "a();\n"
+        new = "a();\n#ifndef _WIN32\nposix();\n#endif\n"
+        self.assertEqual(hits("src/x.cpp", old, new), [])
+
+    def test_guard_edit_moving_code_hits(self):  # G
+        old = "a();\nb();\n"
+        new = "#ifndef _WIN32\na();\nb();\n#endif\n"
+        got = hits("src/x.cpp", old, new)
+        self.assertEqual([(h.rule, h.variants) for h in got], [("G", W)])
+        # A guard edit that moves nothing (a comment, an equivalent spelling).
+        old = "#ifdef _WIN32\nw();\n#endif\n"
+        self.assertEqual(hits("src/x.cpp", old, old.replace("#ifdef _WIN32", "#if defined(_WIN32)")), [])
+
+    def test_token_outside_a_region(self):  # T
+        got = hits("src/x.cpp", "int a;\n", "int a;\nHANDLE h = CreateFileW(p, 0, 0, 0, 0, 0, 0);\n")
+        self.assertEqual([h.rule for h in got], ["T"])
+        self.assertEqual(hits("src/x.txt", "", "HANDLE h;\n"), [])
+        self.assertEqual(hits("CMakeLists.txt", "", "option(X \"x\" ON CACHE BOOL)\n"), [])
+
+    def test_kinds_by_path(self):
+        old, new = "#ifdef _WIN32\nw();\n#endif\n", "#ifdef _WIN32\nv();\n#endif\n"
+        got = hits("src/test/t/t.cpp", old, new, kind_of=lambda p: "cpu-win" if p.startswith("src/test/") else None)
+        self.assertEqual({h.kind for h in got}, {"cpu-win"})
+        got = hits("third_party/x.h", old, new, vendored=lambda p: p.startswith("third_party/"))
+        self.assertEqual({h.kind for h in got}, {"build"})
+
+    def test_parse_diff(self):
+        diff = ("diff --git a/src/a.cpp b/src/a.cpp\n--- a/src/a.cpp\n+++ b/src/a.cpp\n@@ -3 +3,2 @@\n-x\n+y\n+z\n"
+                "diff --git a/src/gone.cpp b/src/gone.cpp\n--- a/src/gone.cpp\n+++ /dev/null\n@@ -1 +0,0 @@\n-q\n")
+        self.assertEqual(ph.parse_diff(diff), {"src/a.cpp": [[("-", 3, "x"), ("+", 3, "y"), ("+", 4, "z")]],
+                                               "src/gone.cpp": [[("-", 1, "q")]]})
+
+    def test_overlay_paths(self):
+        m = Shared.load().manifest
+        got = {h.path: (h.variants, h.kind, h.hipep) for h in m.windows_path_hits([
+            ".github/script/ci/setup_windows_deps.ps1", ".github/script/npu_test/suites/shutdown.py",
+            "src/wix/flm.wxs", ".github/script/ci/oga_hipep_tests.ps1", "docs/setup.ps1", "src/server/server.cpp"])}
+        self.assertEqual(got, {
+            ".github/script/ci/setup_windows_deps.ps1": (W, "npu", False),
+            ".github/script/npu_test/suites/shutdown.py": (frozenset({"win-xrt"}), "npu", True),
+            "src/wix/flm.wxs": (frozenset({"win-xrt"}), "build", False),
+            ".github/script/ci/oga_hipep_tests.ps1": (W, "cpu-win", False)})
+
+
+if __name__ == "__main__":
+    unittest.main()
