@@ -24,8 +24,9 @@ devkit-bench.yml, or a dispatched run's artifacts) and this checkout:
                 NIGHTLY_CAP each day (rotation, the day number), so the
                 whole set is benched every few nights; the baseline keeps
                 each model's latest numbers. After a change to shared
-                dev-kit code or kernels (priority), the night first benches
-                the smallest benchable model of each engine, the engines
+                dev-kit code or kernels, the nights first bench the
+                smallest benchable model of each engine still owed one
+                (priority, resolve.py owed_engine_firsts), the engines
                 taken in turns too, then the rotation fills the rest.
   refresh       the dev-kit full refresh: the whole assigned set,
                 uncapped, smallest first.

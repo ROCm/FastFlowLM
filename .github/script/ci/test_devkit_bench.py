@@ -1090,17 +1090,19 @@ class Resolve(unittest.TestCase):
             self.assertFalse(resolve.is_ancestor(Path(d), second, first))
             self.assertFalse(resolve.is_ancestor(Path(d), SHA_B, second))
 
-    def plan_cli(self, plan, *extra, changed=False, shared=False, rc=0):
-        """cmd_plan with source_changed stubbed; its outputs."""
+    def plan_cli(self, plan, *extra, changed=False, shared=False, rc=0, baseline=None, shared_since=None):
+        """cmd_plan with source_changed stubbed (shared_since: base -> its
+        devkit_bench_shared, else shared); its outputs."""
         saved = resolve.source_changed
         calls = []
+        since = shared_since or {}
         resolve.source_changed = lambda root, base, head: (calls.append((base, head))
-                                                           or (changed, "x", shared))
+                                                           or (changed, "x", since.get(base, shared)))
         try:
             with tempfile.TemporaryDirectory() as d:
                 path, base = os.path.join(d, "plan.json"), os.path.join(d, "baseline.json")
                 Path(path).write_text(json.dumps(plan), encoding="utf-8")
-                Path(base).write_text(json.dumps({"sha": SHA_B}), encoding="utf-8")
+                Path(base).write_text(json.dumps(baseline or {"sha": SHA_B}), encoding="utf-8")
                 out = os.path.join(d, "out")
                 os.environ["GITHUB_OUTPUT"] = out
                 try:
@@ -1174,11 +1176,49 @@ class Resolve(unittest.TestCase):
         finally:
             resolve.load_maps = real
         self.assertEqual(v["bench"], "true")
-        self.assertIn("one model of each engine first", v["reason"])
+        self.assertIn("one model of each such engine first", v["reason"])
         catalog, engines, assignment = real(REPO)
         firsts = select_models.engine_firsts(engines, catalog, assignment["models"])
         models = [e["model"] for e in json.loads(v["matrix"])]
         self.assertTrue(set(models) <= set(firsts) or set(firsts) <= set(models), (models, firsts))
+
+    def test_engines_left_out_stay_owed_the_next_night(self):
+        # Night 1 (baseline SHA_C, a shared change since): two engine firsts
+        # benched at SHA_B. Night 2 (baseline SHA_B, nothing changed since):
+        # only the firsts whose numbers are older than the change are benched.
+        sha_c = "c" * 40
+        nightly = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_A, engines="success",
+                                     builds={"lin-xrt": "success"})
+        real = resolve.load_maps
+        catalog, engines, assignment = real(REPO)
+        firsts = select_models.engine_firsts(engines, catalog, assignment["models"])
+        done, old = firsts[:2], firsts[2:5]
+        entries = {m: {"gsm8k": {"score": 0.5, "sha": SHA_B}} for m in done}
+        entries.update({m: {"perf": {"strix": {"rows": [], "sha": sha_c}}} for m in old})
+        baseline = {"schema": 1, "sha": SHA_B, "entries": {"lin-xrt": entries}}
+        resolve.load_maps = lambda root, ref="": real(root)
+        try:
+            v = self.plan_cli(nightly, "--mode", "nightly", baseline=baseline,
+                              shared_since={SHA_B: False, sha_c: True})
+            # Nothing owed (no numbers older than a shared change): the baseline stands.
+            w = self.plan_cli(nightly, "--mode", "nightly", baseline=baseline, shared_since={SHA_B: False})
+        finally:
+            resolve.load_maps = real
+        self.assertEqual(v["bench"], "true")
+        self.assertEqual({e["model"] for e in json.loads(v["matrix"])}, set(old))
+        self.assertIn("still owed", v["reason"])
+        self.assertEqual(sorted(set(v["calls"])), [(SHA_B, SHA_A), (sha_c, SHA_A)])
+        self.assertEqual(w["bench"], "false")
+        self.assertIn("previous baseline stands", w["reason"])
+
+    def test_benched_shas(self):
+        sha_c = "c" * 40
+        baseline = {"entries": {"lin-xrt": {"m": {"gsm8k": {"sha": SHA_A}, "perf": {"k": {"sha": SHA_B}}}},
+                                "lin-hrx": {"m": {"docvqa": {"sha": sha_c}}, "n": {"gsm8k": {"sha": "x"}}},
+                                "bad": "garbage"}}
+        self.assertEqual(resolve.benched_shas(baseline, "m"), {SHA_A, SHA_B, sha_c})
+        self.assertEqual(resolve.benched_shas(baseline, "n"), set())
+        self.assertEqual(resolve.benched_shas({}, "m"), set())
 
     def test_source_changed_reads_the_source_output(self):
         # The nightly keys on devkit_bench_source (any engine or kernel

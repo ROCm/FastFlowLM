@@ -60,9 +60,12 @@ overlay takes. A runtime whose package or libraries did not build, or
 reason. Nightly, the bench runs only if dev-kit engine or kernel source
 changed since the commit the latest baseline benched (changes.py
 devkit_bench_source between the two), or with no baseline; otherwise the
-previous baseline stands. When shared dev-kit code or kernels changed in
-that span (devkit_bench_shared), the night benches the smallest model of
-each engine first. A dispatch benches regardless (it was asked for); only a
+previous baseline stands. After shared dev-kit code or kernels changed
+(devkit_bench_shared), the nights bench the smallest model of each engine
+first, NIGHTLY_CAP a night, until every engine has numbers from after the
+change (owed_engine_firsts, from the commits baseline.json records per
+model): about two nights for every engine. A night with no other source
+change benches only the engines still owed. A dispatch benches regardless (it was asked for); only a
 dispatch with --no-force and no --models follows the nightly rule. The
 dev-kit full refresh (refresh) benches the whole assigned set, uncapped,
 every engine overlaid, whatever changed.
@@ -453,6 +456,48 @@ def source_changed(repo_root: Path, base: str, head: str) -> tuple[bool, str, bo
 
 # ── Commands ─────────────────────────────────────────────────────────────────
 
+def benched_shas(baseline: dict, model: str) -> set[str]:
+    """The commits baseline.json (report.py) holds a model's numbers from,
+    over every runtime, accuracy bench and machine kind."""
+    out = set()
+    entries = baseline.get("entries") if isinstance(baseline, dict) else None
+    for models in (entries.values() if isinstance(entries, dict) else ()):
+        entry = models.get(model) if isinstance(models, dict) else None
+        for bench, value in (entry.items() if isinstance(entry, dict) else ()):
+            parts = value.values() if bench == "perf" and isinstance(value, dict) else (value,)
+            for part in parts:
+                sha = part.get("sha") if isinstance(part, dict) else None
+                if isinstance(sha, str) and SHA.match(sha):
+                    out.add(sha)
+    return out
+
+
+def owed_engine_firsts(repo_root: Path, firsts: list[str], baseline: dict, base: str,
+                       shared_change: bool, head: str) -> list[str]:
+    """The engine firsts (select_models.engine_firsts) still owed a bench
+    after a shared dev-kit change: shared code or kernels changed between
+    every commit the baseline holds their numbers from and head (changes.py
+    devkit_bench_shared). A model with no numbers is owed when the change
+    since the baseline's commit (base) is shared. No state is kept: a night
+    that benches a model moves its numbers past the change, so an engine
+    left out of one night (more engines than NIGHTLY_CAP) is benched the
+    next. A model whose bench keeps failing keeps its old numbers, and
+    stays owed."""
+    shared = {base: shared_change, head: False}
+
+    def shared_since(sha: str) -> bool:
+        if sha not in shared:
+            shared[sha] = source_changed(repo_root, sha, head)[2]
+        return shared[sha]
+
+    out = []
+    for m in firsts:
+        shas = benched_shas(baseline, m)
+        if all(shared_since(s) for s in shas) if shas else shared_change:
+            out.append(m)
+    return out
+
+
 def write_outputs(values: dict) -> None:
     for k, v in values.items():
         print(f"{k}={v}")
@@ -582,28 +627,39 @@ def cmd_plan(args) -> int:
 
     notes = []
     shared_change = False
+    stands = False
+    base = ""
+    baseline: dict = {}
     requested = [m.strip() for m in args.models.split(",") if m.strip()]
+
+    def stand() -> int:
+        write_outputs({**no, "reason": f"no dev-kit engine or kernel source change since the "
+                       f"baseline's {base[:10]}: the previous baseline stands"})
+        step_summary(f"### Dev-kit bench ({args.mode})\n\nNot benched: nothing to bench changed "
+                     f"between the baseline's `{base[:10]}` and `{plan['head_sha'][:10]}`; "
+                     f"the previous baseline stands.")
+        return 0
+
     # A pull request benches because its change is source (Build and Test's
     # changes devkit-bench); the nightly only when the source changed since
-    # the baseline. A dispatch was asked for: it benches unless it opted
-    # out of force and named no models.
+    # the baseline, or when an engine is still owed a bench after a shared
+    # change (owed_engine_firsts). A dispatch was asked for: it benches
+    # unless it opted out of force and named no models.
     if args.mode == "nightly" or (args.mode == "dispatch" and not force and not requested):
-        base = ""
         if args.baseline and Path(args.baseline).is_file():
             try:
-                base = str(json.loads(Path(args.baseline).read_text(encoding="utf-8")).get("sha") or "")
+                data = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
             except ValueError:
-                base = ""
+                data = None
+            if isinstance(data, dict):
+                baseline = data
+                base = str(data.get("sha") or "")
         if SHA.match(base):
             changed, why, shared_change = source_changed(repo_root, base, plan["head_sha"])
-            if not changed:
-                write_outputs({**no, "reason": f"no dev-kit engine or kernel source change since the "
-                               f"baseline's {base[:10]}: the previous baseline stands"})
-                step_summary(f"### Dev-kit bench ({args.mode})\n\nNot benched: nothing to bench changed "
-                             f"between the baseline's `{base[:10]}` and `{plan['head_sha'][:10]}`; "
-                             f"the previous baseline stands.")
-                return 0
-            notes.append(f"changed since the baseline's {base[:10]}: {why}")
+            if changed:
+                notes.append(f"changed since the baseline's {base[:10]}: {why}")
+            else:
+                stands = True
         else:
             notes.append("no baseline yet: benching the assigned set")
 
@@ -633,6 +689,8 @@ def cmd_plan(args) -> int:
         try:
             catalog, engines, assignment = load_maps(repo_root)
         except (OSError, ValueError) as exc:
+            if stands:
+                return stand()
             write_outputs({**no, "reason": f"cannot read the catalog or dev-kit maps: {exc}"})
             return 1
     if requested:
@@ -642,18 +700,30 @@ def cmd_plan(args) -> int:
         mode = "nightly"
     else:
         mode = args.mode
-    # After a change to shared dev-kit code or kernels, the night benches one
-    # model of every engine first.
-    priority = (select_models.engine_firsts(engines, catalog, (assignment or {}).get("models", {}))
-                if mode == "nightly" and shared_change else [])
+    # After a change to shared dev-kit code or kernels, the nights bench one
+    # model of every engine first, NIGHTLY_CAP a night, until each has
+    # numbers from after the change.
+    priority = []
+    if mode == "nightly" and SHA.match(base):
+        firsts = select_models.engine_firsts(engines, catalog, (assignment or {}).get("models", {}))
+        priority = owed_engine_firsts(repo_root, firsts, baseline, base, shared_change, plan["head_sha"])
+    if stands and not priority:
+        return stand()
     if priority:
-        notes.append(f"shared dev-kit code or kernels changed: one model of each engine first "
-                     f"({len(priority)} engines)")
+        notes.append(f"shared dev-kit code or kernels changed since their latest numbers: one model "
+                     f"of each such engine first ({len(priority)} engines)")
     chosen = select_models.select(mode=mode, catalog=catalog, engines=engines, assignment=assignment,
                                   families=plan["families"], xclbin_models=plan["xclbin_models"],
                                   xclbin_bench_models=plan["bench_models"], requested=requested,
                                   rotation=int(time.time() // 86400), pr_models=plan["pr_models"],
                                   priority=priority)
+    if stands:
+        # No source change since the baseline: only the engines still owed.
+        notes.append(f"no dev-kit engine or kernel source change since the baseline's {base[:10]}: "
+                     f"only the engines still owed a bench after a shared change")
+        owed = set(priority)
+        chosen["dropped"] = [m for m in chosen["dropped"] if m in owed]
+        chosen["models"] = [e for e in chosen["models"] if e["model"] in owed]
     runtimes = [r.strip() for r in args.runtimes.split(",") if r.strip()]
     bad = [r for r in runtimes if r not in RUNTIMES]
     if bad:
