@@ -66,9 +66,9 @@ class Planning(unittest.TestCase):
 
 class StreamEvidence(unittest.TestCase):
     def stream(self, count=992, cached=0, generated=2, finish="stop", done=True):
-        events = [{"choices": [{"delta": {"role": "assistant"}}]},
-                  {"choices": [{"delta": {"content": "one"}}]},
-                  {"choices": [{"finish_reason": finish}]},
+        events = [{"choices": [{"index": 0, "delta": {"role": "assistant"}}]},
+                  {"choices": [{"index": 0, "delta": {"content": "one"}}]},
+                  {"choices": [{"index": 0, "finish_reason": finish}]},
                   {"choices": [], "usage": {"prompt_tokens": count, "completion_tokens": generated,
                     "total_tokens": count + generated, "prompt_tokens_details": {"cached_tokens": cached},
                     "prefill_duration_ttft": 0.1, "decoding_duration": 0.2}}]
@@ -267,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        events = [{'choices': [{'delta': {'content': 'sample'}, 'finish_reason': 'stop'}]},
+        events = [{'choices': [{'index': 0, 'delta': {'content': 'sample'}, 'finish_reason': 'stop'}]},
                   {'choices': [], 'usage': {'prompt_tokens': n, 'completion_tokens': 1,
                    'total_tokens': n + 1, 'max_kv_token_capacity': 1024,
                    'prompt_tokens_details': {'cached_tokens': cached}}}]

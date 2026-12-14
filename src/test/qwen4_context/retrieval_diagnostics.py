@@ -9,7 +9,7 @@ from pathlib import Path
 import qwen4_context as harness
 import retrieval_semantics as semantics
 import retrieval_semantics_v2 as semantics_v2
-from qwen4_context import Problem, sse_events
+from qwen4_context import Problem, consume_stream
 
 
 def evaluate(text, expected):
@@ -29,27 +29,17 @@ def evaluate(text, expected):
 
 def stream_evidence(lines):
     chunks, token_evidence = [], []
+    def observe(content, choice, delta):
+        chunks.append(content)
+        for source in (choice, delta):
+            tokens = {key: source[key] for key in ("token_ids", "logprobs") if source.get(key) is not None}
+            if tokens:
+                token_evidence.append(tokens)
+
     finish = usage = error = None
     try:
-        for data in sse_events(lines):
-            if data == "[DONE]":
-                break
-            event = json.loads(data)
-            if not isinstance(event, dict):
-                raise ValueError("SSE data must be a JSON object")
-            if isinstance(event.get("usage"), dict):
-                usage = event["usage"]
-            for choice in event.get("choices", []):
-                delta = choice.get("delta", {})
-                content = delta.get("content")
-                if isinstance(content, str):
-                    chunks.append(content)
-                finish = choice.get("finish_reason") or finish
-                for source in (choice, delta):
-                    tokens = {key: source[key] for key in ("token_ids", "logprobs") if source.get(key) is not None}
-                    if tokens:
-                        token_evidence.append(tokens)
-    except (ValueError, AttributeError, TypeError) as exc:
+        finish, usage = consume_stream(lines, observe)
+    except Problem as exc:
         error = str(exc)
     return "".join(chunks), token_evidence, finish, usage, error
 
@@ -84,12 +74,14 @@ def collect(directory, metadata, expected, send, *, facts=None):
             result = send(capture)
         except Problem as exc:
             failure = exc
+        except (UnicodeError, ValueError, OSError, http.client.HTTPException) as exc:
+            failure = Problem("collection_failure", type(exc).__name__)
 
     with (directory / "response.body").open("rb") as raw:
         visible, tokens, finish, usage, event_error = stream_evidence(raw)
     (directory / "visible.txt").write_bytes(visible.encode())
-    if result is not None:
-        finish, usage = result["finish_reason"], result["usage"]
+    if event_error and failure is None:
+        failure = Problem("malformed_response", event_error)
     evidence = {"collection": collection_failure(failure, http), "http": http,
                 "request_error": str(failure) if failure is not None else None,
                 "request_error_cause": type(failure.__cause__).__name__
@@ -97,14 +89,21 @@ def collect(directory, metadata, expected, send, *, facts=None):
                 "sse_error": event_error,
                 "visible_text_sha256": hashlib.sha256(visible.encode()).hexdigest() if visible else None,
                 "finish_reason": finish, "generated_tokens": (usage or {}).get("completion_tokens"),
-                "usage": usage, "api_token_evidence": tokens or None,
-                "evaluation": evaluate(visible, expected)}
-    if facts is not None:
-        strict_score = sum(evidence["evaluation"]["scores"])
-        evidence["retrieval_metrics"] = {**semantics.evaluate(visible, facts), "strict_score": strict_score}
-        evidence["retrieval_metrics_v2"] = {**semantics_v2.evaluate(visible, facts), "strict_score": strict_score}
+                "usage": usage, "api_token_evidence": tokens or None}
+    try:
+        evidence["evaluation"] = evaluate(visible, expected)
+        if facts is not None:
+            strict_score = sum(evidence["evaluation"]["scores"])
+            evidence["retrieval_metrics"] = {**semantics.evaluate(visible, facts), "strict_score": strict_score}
+            evidence["retrieval_metrics_v2"] = {**semantics_v2.evaluate(visible, facts), "strict_score": strict_score}
+    except Exception as exc:
+        failure = failure or Problem("evaluator_failure", type(exc).__name__)
+        evidence.update(collection=failure.status, evaluation_error=type(exc).__name__,
+                        evaluation={"classification": "not_evaluated", "scores": [False] * len(expected)})
     write_json(directory / "diagnostics.json", evidence)
     if failure is not None:
+        write_json(directory / "collection-failure.json", {"qualified": False, "reason": str(failure),
+                                                            "category": evidence["collection"]})
         raise failure
     return result, evidence
 
@@ -114,7 +113,7 @@ def disposition(row, classification):
         return "environmentally_contaminated"
     if row["status"] == "timeout":
         return "transport_failure"
-    return classification if row["status"] in {"ok", "retrieval_incorrect", "malformed_response"} else row["status"]
+    return classification if row["status"] in {"ok", "retrieval_incorrect"} else row["status"]
 
 
 def write_json(path, value):
@@ -181,13 +180,15 @@ def run_synthetic(argv, build_prompt, tokenizer_from_file):
                 outcome = (evidence["evaluation"]["classification"] if evidence["collection"] == "complete"
                            else evidence["collection"])
                 row["retrieval_disposition"] = disposition(row, outcome)
-                row["retrieval_metrics"] = evidence["retrieval_metrics"]
-                row["retrieval_research_gate"] = semantics.research_gate(row, evidence, row["retrieval_metrics"])
-                row["retrieval_metrics_v2"] = evidence["retrieval_metrics_v2"]
-                row["retrieval_research_gate_v2"] = semantics_v2.research_gate(row, evidence, row["retrieval_metrics_v2"])
-                write_json(directory / "qualification.json", {k: row[k] for k in (
-                    "case_id", "status", "reason", "memory_contamination", "retrieval_disposition",
-                    "retrieval_research_gate", "retrieval_research_gate_v2")})
+                verdict = {k: row.get(k) for k in ("case_id", "status", "reason", "memory_contamination", "retrieval_disposition")}
+                verdict.update(collection=evidence["collection"], answer=evidence["evaluation"]["classification"])
+                for suffix, evaluator in (("", semantics), ("_v2", semantics_v2)):
+                    key = "retrieval_metrics" + suffix
+                    if key in evidence:
+                        row[key] = evidence[key]
+                        gate = "retrieval_research_gate" + suffix
+                        row[gate] = verdict[gate] = evaluator.research_gate(row, evidence, row[key])
+                write_json(directory / "qualification.json", verdict)
         return row
 
     harness.plan, harness.exact_prompt, harness.measure, harness.run_case = select, prompt, measure_retrieval, qualify

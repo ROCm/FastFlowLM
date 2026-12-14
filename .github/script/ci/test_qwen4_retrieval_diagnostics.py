@@ -41,7 +41,42 @@ class StrictEvaluation(unittest.TestCase):
 
 class ResponseEvidence(unittest.TestCase):
     request_bytes = b'{"messages":[{"role":"user","content":"synthetic only"}],"seed":41}'
-    event = b'data: {"choices":[{"delta":{"content":"[bad"},"logprobs":{"content":[{"token":"["}]}}]}\n\n'
+    event = b'data: {"choices":[{"index":0,"delta":{"content":"[bad"},"logprobs":{"content":[{"token":"["}]}}]}\n\n'
+
+    ending = (b'data: {"choices":[{"index":0,"finish_reason":"length"}]}\n\n'
+              b'data: {"choices":[],"usage":{"completion_tokens":1,"prompt_tokens":2,"total_tokens":3,'
+              b'"prompt_tokens_details":{"cached_tokens":0}}}\n\ndata: [DONE]\n\n')
+
+    def test_choice_integrity_and_invalid_scalars(self):
+        a = {"index": 0, "delta": {"content": '["one",'}}
+        b = {"index": 1, "delta": {"content": '"two"]'}}
+        for frames in ([[a,b]], [[a],[b]], [[dict(a, finish_reason="stop")],[a]],
+                       [[dict(a, delta={"content": "\ud800"})]]):
+            raw = b"".join(("data: " + json.dumps({"choices": c}) + "\n\n").encode() for c in frames) + self.ending
+            with self.subTest(frames=frames), tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "case"
+                def send(capture):
+                    capture("body", raw)
+                    return bench.read_stream(raw.splitlines(True), 0)
+                with self.assertRaises(bench.Problem):
+                    diag.collect(path, {}, ["one","two"], send)
+                self.assertEqual((path / "response.body").read_bytes(), raw)
+                self.assertNotEqual(json.loads((path / "diagnostics.json").read_text())["collection"], "complete")
+                self.assertIsNotNone(diag.stream_evidence(raw.splitlines(True))[-1])
+
+    def test_invalid_usage_and_evaluator_failure_persist_verdict(self):
+        self.assertNotEqual(diag.disposition({"status": "malformed_response"}, "pass"), "pass")
+        for malformed in (False, True):
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "case"
+                body = self.event + self.ending.replace(b'"total_tokens":3', b'"total_tokens":null') if malformed else self.event + self.ending
+                def send(capture):
+                    capture("body", body)
+                    return bench.read_stream(body.splitlines(True), 0)
+                with patch.object(diag, "evaluate", side_effect=RuntimeError("fixture")), self.assertRaises(bench.Problem):
+                    diag.collect(path, {}, ["x"], send)
+                self.assertEqual((path / "response.body").read_bytes(), body)
+                self.assertNotEqual(json.loads((path / "diagnostics.json").read_text())["collection"], "complete")
 
     def send(self, capture, stop=None):
         capture("request", self.request_bytes)
@@ -54,7 +89,7 @@ class ResponseEvidence(unittest.TestCase):
                 raise bench.Problem("malformed_response", "incomplete HTTP") from cause
         if stop == "stream":
             return bench.read_stream([self.event], 0)
-        capture("body", b'data: [DONE]\n\n')
+        capture("body", self.ending)
         return {"finish_reason": "length", "usage": {"completion_tokens": 1}}
 
     def test_writes_failed_answer_before_evaluating(self):
@@ -65,7 +100,7 @@ class ResponseEvidence(unittest.TestCase):
             def check_files(text, expected):
                 self.assertEqual((path / "visible.txt").read_bytes(), b"[bad")
                 self.assertEqual((path / "request.json").read_bytes(), self.request_bytes)
-                self.assertEqual((path / "response.body").read_bytes(), self.event + b'data: [DONE]\n\n')
+                self.assertEqual((path / "response.body").read_bytes(), self.event + self.ending)
                 return evaluate(text, expected)
 
             with patch.object(diag, "evaluate", side_effect=check_files) as evaluator:
@@ -134,7 +169,7 @@ class ResponseEvidence(unittest.TestCase):
         actual = '["000000"]'
         usage = {"prompt_tokens": 992, "completion_tokens": 10, "total_tokens": 1002,
                  "prompt_tokens_details": {"cached_tokens": 0}, "max_kv_token_capacity": 1024}
-        events = [{"choices": [{"delta": {"content": actual}, "finish_reason": "stop"}]}, {"usage": usage}]
+        events = [{"choices": [{"index": 0, "delta": {"content": actual}, "finish_reason": "stop"}]}, {"usage": usage}]
         body = b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events) + b"data: [DONE]\n\n"
         response = Mock(status=200)
         response.getheader.return_value = "text/event-stream"

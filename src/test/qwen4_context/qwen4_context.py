@@ -180,35 +180,68 @@ def sse_events(lines):
             data.append(line[5:].lstrip(" "))
 
 
-def read_stream(lines, start, clock=time.monotonic, first_token=lambda: None):
-    first = finish = usage = None
-    visible = hashlib.sha256()
+def validate_usage(usage):
+    details = usage.get("prompt_tokens_details", {})
+    prompt, generated, total, cached = (usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                                        usage.get("total_tokens"), details.get("cached_tokens"))
+    if (any(type(n) is not int or n < 0 for n in (prompt, generated, total, cached)) or
+            total != prompt + generated or cached > prompt):
+        raise ValueError("invalid token usage")
+
+
+def consume_stream(lines, on_delta):
+    finish = usage = None
     try:
         for data in sse_events(line for raw in lines for line in raw.splitlines(keepends=True)):
             if data == "[DONE]":
                 if usage is not None and finish is not None:
-                    return {"usage": usage, "finish_reason": finish,
-                            "visible_text_sha256": visible.hexdigest() if first is not None else None,
-                            "timings_s": {"first_visible_token": first, "completion": clock() - start}}
+                    return finish, usage
                 break
             event = json.loads(data)
             if "error" in event:
                 raise response_problem(event)
-            if event.get("usage") is not None:
-                if usage is not None or not isinstance(event["usage"], dict):
-                    break
-                usage = event["usage"]
-            for choice in event.get("choices", []):
+            choices = event.get("choices", [])
+            if not isinstance(choices, list) or len(choices) > 1:
+                raise ValueError("expected one response choice")
+            if choices:
+                choice, = choices
+                if type(choice.get("index")) is not int or choice["index"] != 0 or finish is not None:
+                    raise ValueError("unexpected or finished choice")
                 delta = choice.get("delta", {})
-                if isinstance(delta.get("content"), str) and delta["content"]:
-                    if first is None:
-                        first = clock() - start
-                        first_token()
-                    visible.update(delta["content"].encode())
-                finish = choice.get("finish_reason") or finish
-    except (ValueError, AttributeError, TypeError) as exc:
-        raise Problem("malformed_response", "invalid SSE event") from exc
+                content = delta.get("content")
+                if content is not None:
+                    content.encode("utf-8", errors="strict")
+                on_delta(content or "", choice, delta)
+                finish = choice.get("finish_reason")
+                if finish is not None and (not isinstance(finish, str) or not finish):
+                    raise ValueError("invalid finish reason")
+            if event.get("usage") is not None:
+                if usage is not None or finish is None:
+                    raise ValueError("unexpected usage event")
+                usage = event["usage"]
+                validate_usage(usage)
+            elif not choices:
+                raise ValueError("event without choice or usage")
+    except (ValueError, AttributeError, TypeError, RecursionError) as exc:
+        raise Problem("malformed_response", f"invalid SSE event: {exc}") from exc
     raise Problem("malformed_response", "SSE lacked a complete finish, usage and [DONE]")
+
+
+def read_stream(lines, start, clock=time.monotonic, first_token=lambda: None):
+    first = None
+    visible = hashlib.sha256()
+
+    def observe(content, choice, delta):
+        nonlocal first
+        if content and first is None:
+            first = clock() - start
+            first_token()
+        visible.update(content.encode())
+
+    finish, usage = consume_stream(lines, observe)
+    return {"usage": usage, "finish_reason": finish,
+            "visible_text_sha256": visible.hexdigest() if first is not None else None,
+            "timings_s": {"first_visible_token": first, "completion": clock() - start}}
 
 
 def response_problem(event, status=None):
@@ -747,6 +780,8 @@ class OwnedServer:
 
 def request(server, port, path, body, stream=False, *, response_capture=None):
     def record(event, value):
+        if event == "body" and stream and getattr(server, "response_file", None):
+            server.response_file.write(value)
         if response_capture is not None:
             response_capture(event, value)
 
@@ -943,7 +978,10 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
             row["timings_s"] = {"process_start_to_ready": load}
             row["load_evidence"] = verify_loaded(server, args.flm_bin, libraries, startup, bundle, args)
             phase = "after_load"
-            measure(server, port, tag, case, args, tokenize, row)
+            response_path = args.out / (row["case_id"] + ".response.body")
+            with response_path.open("xb") as server.response_file:
+                row["raw_response"] = response_path.name
+                measure(server, port, tag, case, args, tokenize, row)
             row.setdefault("timings_s", {})["process_start_to_ready"] = load
         if server.failed:
             raise server.failed
@@ -958,6 +996,8 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
         row["telemetry"] = server.telemetry
         row["memory_contamination"] = sorted(server.memory_guard.contamination)
         row["termination"] = {"returncode": server.proc.returncode, "forced": server.forced_unload}
+    if row.get("raw_response") and row.get("status") in {"ok", "boundary_observed"}:
+        (args.out / row.pop("raw_response")).unlink()
     return row
 
 
