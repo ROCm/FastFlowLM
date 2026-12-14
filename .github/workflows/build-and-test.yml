@@ -141,6 +141,15 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # installed, checked and uninstalled, with no NPU; a pull request's MSI only
 # when an MSI input changed (changes.py msi).
 #
+# Main's packages: a pull request none of whose files a product package is
+# built from (changes.py build: the npu_test harness and suites, docs, CI no
+# build uses) builds nothing and its NPU test jobs (Linux and Windows, XRT
+# and HRX, and HIPEP) install the packages of a push or nightly run on main
+# at a commit since which no build input changed (changes' "Find main's
+# packages", which documents the rule and its switch,
+# CI_REUSE_MAIN_PACKAGES). Without one it builds its own. A push to main
+# or a nightly keeps its Linux portable tarballs 14 days for that.
+#
 # release.yml calls this with release: true before publishing a tag.
 on:
   push:
@@ -294,6 +303,13 @@ jobs:
       # changes.py msi: a pull request smoke-tests its MSI only when an MSI
       # input changed (empty: no answer, so it does).
       msi: ${{ steps.detect.outputs.msi }}
+      # changes.py build: "false" on a pull request no product package is
+      # built from. reuse-run and reuse-sha: the main run (and its commit)
+      # whose packages the NPU test jobs install instead of building them
+      # (reuse_main.py); empty: the run builds its own.
+      build: ${{ steps.detect.outputs.build }}
+      reuse-run: ${{ steps.reuse.outputs.run-id }}
+      reuse-sha: ${{ steps.reuse.outputs.sha }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -410,6 +426,34 @@ jobs:
           echo "full-refresh=${refresh}" >> "$GITHUB_OUTPUT"
           echo "base=${base}" >> "$GITHUB_OUTPUT"
           echo "dev-kit full refresh: ${refresh}; base: ${base:-none}"
+
+      # A pull request whose changed files no product package is built from
+      # (changes.py build "false": the npu_test harness and suites, docs, CI
+      # no build uses, ...) tests the packages a main run built, when one
+      # stands in for its own byte for byte (reuse_main.py: a push or
+      # nightly run of this repository on main, whose four build jobs
+      # succeeded and whose artifacts last a day more, at a commit since
+      # which nothing a package is built from changed, the pull request
+      # included). The product builds are then skipped and the NPU test
+      # jobs download from that run. Found nothing, or failed: the run
+      # builds its own, as before. Pushes, the nightly, the weekly run, a
+      # dispatch and a release always build.
+      #
+      # CI_REUSE_MAIN_PACKAGES (repository variable) is the rollback switch:
+      # "off" builds every pull request's own packages; unset or "on"
+      # reuses. Values on|off, default on, legacy off. Active from the day
+      # it merges (2026-12-15 expected): observed until 2026-12-29, then the
+      # off path and the variable are deleted by 2027-01-12.
+      - name: Find main's packages
+        id: reuse
+        if: >-
+          github.event_name == 'pull_request' && !inputs.release
+          && vars.CI_REUSE_MAIN_PACKAGES != 'off'
+          && steps.detect.outputs.build == 'false' && steps.detect.outputs.run == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/script/ci/reuse_main.py --repository "${GITHUB_REPOSITORY}" --head HEAD --github-output
 
       # One Test Windows HIPEP job per kind of GPU machine, each with the tier
       # it runs and the changed models it tests. A standby kind (the STX
@@ -973,7 +1017,8 @@ jobs:
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
       && (needs.changes.outputs.run == 'true'
-          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')) }}
+          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
+      && needs.changes.outputs.reuse-run == '' }}
     permissions:
       contents: read
       packages: read  # the build-environment container on GHCR
@@ -991,7 +1036,8 @@ jobs:
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
       && (needs.changes.outputs.run == 'true'
-          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')) }}
+          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
+      && needs.changes.outputs.reuse-run == '' }}
     permissions:
       contents: read
       packages: read  # the build-environment container on GHCR
@@ -1068,7 +1114,8 @@ jobs:
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
       && (needs.changes.outputs.run == 'true'
-          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')) }}
+          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
+      && needs.changes.outputs.reuse-run == '' }}
     uses: ./.github/workflows/win-build.yml
     with:
       variants: XRT
@@ -1084,7 +1131,8 @@ jobs:
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
       && (needs.changes.outputs.run == 'true'
-          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')) }}
+          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
+      && needs.changes.outputs.reuse-run == '' }}
     uses: ./.github/workflows/win-build.yml
     with:
       variants: HRX
@@ -1203,9 +1251,13 @@ jobs:
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
-      && needs.build-lin-xrt-portable.result == 'success'
+      && (needs.build-lin-xrt-portable.result == 'success'
+          || (needs.build-lin-xrt-portable.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true') }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
+    permissions:
+      contents: read
+      actions: read  # main's packages (reuse-run): another run's artifacts
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1232,11 +1284,15 @@ jobs:
             src/test/openai_usage
             src/test/d3_video/fixtures
           filter: blob:none
+      # From the main run changes picked (reuse-run, which needs actions: read),
+      # or this run's own build.
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: portable
           path: package
+          run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
         id: package
         uses: ./.github/actions/install-package
@@ -1270,9 +1326,13 @@ jobs:
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
-      && needs.build-lin-hrx-portable.result == 'success'
+      && (needs.build-lin-hrx-portable.result == 'success'
+          || (needs.build-lin-hrx-portable.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true') }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
+    permissions:
+      contents: read
+      actions: read  # main's packages (reuse-run): another run's artifacts
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1286,11 +1346,15 @@ jobs:
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     steps:
       - *checkout-tests
+      # From the main run changes picked (reuse-run, which needs actions: read),
+      # or this run's own build.
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: HRX-portable
           path: package
+          run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
         id: package
         uses: ./.github/actions/install-package
@@ -1585,9 +1649,13 @@ jobs:
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
-      && needs.build-win-xrt.result == 'success'
+      && (needs.build-win-xrt.result == 'success'
+          || (needs.build-win-xrt.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true') }}
     runs-on: [self-hosted, windows, x64, npu, sweep]
+    permissions:
+      contents: read
+      actions: read  # main's packages (reuse-run): another run's artifacts
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1601,11 +1669,15 @@ jobs:
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     steps:
       - *checkout-tests
+      # From the main run changes picked (reuse-run, which needs actions: read),
+      # or this run's own build.
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fastflowlm-windows-${{ github.sha }}
+          name: fastflowlm-windows-${{ needs.changes.outputs.reuse-sha || github.sha }}
           path: package
+          run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
         id: package
         uses: ./.github/actions/install-package
@@ -1671,7 +1743,8 @@ jobs:
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
-      && needs.build-win-xrt.result == 'success'
+      && (needs.build-win-xrt.result == 'success'
+          || (needs.build-win-xrt.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.hipep == 'true')
       && (needs.changes.outputs.hipep-machines != '[]') }}
     strategy:
@@ -1681,6 +1754,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.hipep-machines) }}
     runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: read
+      actions: read  # main's packages (reuse-run): another run's artifacts
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1694,11 +1770,15 @@ jobs:
     timeout-minutes: ${{ matrix.minutes }}
     steps:
       - *checkout-tests
+      # From the main run changes picked (reuse-run, which needs actions: read),
+      # or this run's own build.
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fastflowlm-windows-${{ github.sha }}
+          name: fastflowlm-windows-${{ needs.changes.outputs.reuse-sha || github.sha }}
           path: package
+          run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
         id: package
         uses: ./.github/actions/install-package
@@ -1753,9 +1833,13 @@ jobs:
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
-      && needs.build-win-hrx.result == 'success'
+      && (needs.build-win-hrx.result == 'success'
+          || (needs.build-win-hrx.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true') }}
     runs-on: [self-hosted, windows, x64, npu, sweep]
+    permissions:
+      contents: read
+      actions: read  # main's packages (reuse-run): another run's artifacts
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1769,11 +1853,15 @@ jobs:
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     steps:
       - *checkout-tests
+      # From the main run changes picked (reuse-run, which needs actions: read),
+      # or this run's own build.
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: HRX-fastflowlm-windows-${{ github.sha }}
+          name: HRX-fastflowlm-windows-${{ needs.changes.outputs.reuse-sha || github.sha }}
           path: package
+          run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
         id: package
         uses: ./.github/actions/install-package
@@ -2291,6 +2379,57 @@ jobs:
           if [ "${XRT_OK}" != true ] || [ "${HRX_OK}" != true ]; then
             echo "::error::a package failed to build or its tests failed"; exit 1
           fi
+
+      # A pull request that tested main's packages (changes reuse-run, see
+      # "Find main's packages"): says which, and fails when a test job that
+      # had to run on them did not, or failed, while its build was skipped,
+      # so a reuse that went wrong (an artifact gone before the download)
+      # cannot pass as a skip. The gate step above reports a held gate.
+      - name: Main's packages
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BUILD: ${{ needs.changes.outputs.build }}
+          REUSE_RUN: ${{ needs.changes.outputs.reuse-run }}
+          REUSE_SHA: ${{ needs.changes.outputs.reuse-sha }}
+          SWITCH: ${{ vars.CI_REUSE_MAIN_PACKAGES }}
+          GATE_OPEN: ${{ needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success' }}
+          XRT_TESTS: ${{ needs.changes.outputs.suites != 'none' }}
+          HRX_TESTS: ${{ needs.changes.outputs.hrx-suites != '' }}
+          HIPEP_TESTS: ${{ needs.changes.outputs.hipep == 'true' && needs.changes.outputs.hipep-machines != '[]' }}
+          BUILDS: >-
+            build-lin-xrt-portable=${{ needs.build-lin-xrt-portable.result }}
+            build-lin-hrx-portable=${{ needs.build-lin-hrx-portable.result }}
+            build-win-xrt=${{ needs.build-win-xrt.result }}
+            build-win-hrx=${{ needs.build-win-hrx.result }}
+          TESTS: >-
+            XRT:test-lin-xrt-portable=${{ needs.test-lin-xrt-portable.result }}
+            XRT:test-win-xrt=${{ needs.test-win-xrt.result }}
+            HRX:test-lin-hrx-portable=${{ needs.test-lin-hrx-portable.result }}
+            HRX:test-win-hrx=${{ needs.test-win-hrx.result }}
+            HIPEP:test-win-hipep=${{ needs.test-win-hipep.result }}
+        run: |
+          if [ -z "${REUSE_RUN}" ]; then
+            echo "Built this run's own packages (changes build: ${BUILD:-none}; CI_REUSE_MAIN_PACKAGES: ${SWITCH:-unset})"
+            exit 0
+          fi
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN}"
+          echo "Tested main's packages: run ${REUSE_RUN} at ${REUSE_SHA} (${url}); ${BUILDS}"
+          echo "NPU tests ran on main's packages from [run ${REUSE_RUN}](${url}) at ${REUSE_SHA}: no file a package is built from changed since." >> "$GITHUB_STEP_SUMMARY"
+          rc=0
+          for entry in ${BUILDS}; do
+            case "${entry#*=}" in skipped) ;; *) echo "::error::${entry%%=*} ran (${entry#*=}) though main's packages were reused"; rc=1 ;; esac
+          done
+          for entry in ${TESTS}; do
+            kind="${entry%%:*}"; rest="${entry#*:}"; job="${rest%%=*}"; result="${rest#*=}"
+            case "${kind}" in XRT) want="${XRT_TESTS}" ;; HRX) want="${HRX_TESTS}" ;; *) want="${HIPEP_TESTS}" ;; esac
+            [ "${want}" = true ] && [ "${GATE_OPEN}" = true ] || continue
+            case "${result}" in
+              success) ;;
+              skipped) echo "::error::${job} was skipped, though it was to test main's packages from run ${REUSE_RUN} and no package was built: re-run, or set CI_REUSE_MAIN_PACKAGES=off"; rc=1 ;;
+              *) echo "::error::${job} ${result} on main's packages from run ${REUSE_RUN} (if its Download package step failed, that run's artifacts were unavailable: re-run, or set CI_REUSE_MAIN_PACKAGES=off)"; rc=1 ;;
+            esac
+          done
+          exit "${rc}"
 
       # A pull request whose dev-kit data does not check out (devkit-static,
       # whose catalog rules also run for changes to src/model_list.json,
