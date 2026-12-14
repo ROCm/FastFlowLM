@@ -46,6 +46,9 @@ public:
     const u16* in_take(int s, int il, int T, size_t& ld) override;
     void out_take(int s, int il, int T, float* out) override;
     void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) override;
+    /// \brief the attention kernel (attn_bfp16c.xclbin beside the overlay; qwen4_moe_attn_npu.hpp), on another
+    ///        hw_context: the next product switches in full
+    bool attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) override;
 
     /// \brief per product kind: runs, NPU ms and TOPS, ms with the host side; per pass of `passes`; then reset
     void print_profile(int passes);

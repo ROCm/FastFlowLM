@@ -286,6 +286,9 @@ public:
     ///        [T][D]; the stacked matrices' rows) by the host meanwhile; proj_end() puts the device's rows into y
     virtual bool proj_begin(bool out, int il, const float* x, int T, std::vector<std::pair<int, int>>& host_rows) { (void)out; (void)il; (void)x; (void)T; (void)host_rows; return false; }
     virtual void proj_end(bool out, int il, int T, float* y) { (void)out; (void)il; (void)T; (void)y; }
+    /// \brief o[T][QD] = the gated attention of T queries that see every key before them (qf[T][2 QD]: q normed and
+    ///        rotated | gate) over the bf16 caches kc, vc ([P0 + T][KVD]). false: no such path (o untouched)
+    virtual bool attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) { (void)qf; (void)kc; (void)vc; (void)P0; (void)T; (void)o; return false; }
 };
 
 /// \brief a pass's inputs beside the token ids (model::run / forward)

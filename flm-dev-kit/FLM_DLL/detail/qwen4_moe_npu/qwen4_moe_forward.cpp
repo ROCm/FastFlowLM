@@ -31,6 +31,7 @@
 #include "qwen4_moe_host.hpp"
 #include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_q4nx_file.hpp"
+#include "qwen4_moe_res16.hpp"
 #include "qwen4_moe_xbfp.hpp"
 
 namespace q4m {
@@ -493,6 +494,8 @@ struct model::state {
         }
         std::fill(ple_hist.begin(), ple_hist.end(), 0.0f);
     }
+
+    std::vector<u16> res16;   // a long pass's bf16 residual (qwen4_moe_res16.hpp), a work buffer as scratch
 };
 
 model::model() : w_(std::make_unique<weights>()), ple_(std::make_unique<ple_table>()), s_(std::make_unique<state>()) {}
@@ -1017,6 +1020,14 @@ void hc_combine(float* res, const float* out, const float* inj, int T) {
         const float* o = out + (i / HC) * D;
         for (int d = 0; d < D; d++) r[d] += w * o[d];
     }, T > 1);
+}
+
+/// \brief res16::hc_mix with the pass's profile laps
+__attribute__((noinline)) void hc_mix16(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bool ffn,
+                                        mm_backend* mm, const float* cout, const float* cinj) {
+    sub_prof& sp = sub(T);
+    sp.start();
+    res16::hc_mix(m, res, T, x, inj, il, ffn, mm, cout, cinj, [&sp](const char* part) { sp.lap(part); });
 }
 
 /// \brief the PLE block's table rows of a pass and their key and value products, into s.ple_*: they read the ids and
@@ -1545,7 +1556,9 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     } else if (T > 1) {
         int td = 0;
         while (td < T && sel[td].empty()) td++;
-        const int nb = (td + AB_Q - 1) / AB_Q;
+        // the dense tokens on the device when it has the attention
+        const bool dev = mm && !per_head && td > 0 && mm->attn(qf, s.kc[a].data(), s.vc[a].data(), P0, td, o);
+        const int nb = dev ? 0 : (td + AB_Q - 1) / AB_Q;
         const int64_t blocks = (int64_t)nb * NKV;
         static std::vector<std::unique_ptr<attn_scratch>> scratch(pool().threads());
         if (per_head) {
@@ -2248,6 +2261,11 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         }
         for (int st = 1; st < HC; st++) std::memcpy(res + (size_t)t * HCD + st * D, res + (size_t)t * HCD, D * sizeof(float));
     }, T > 1);
+    // a long pass on the prefill backend: the residual as bf16 from here (res: the PLE block's fp32 copy)
+    const bool r16 = res16::on() && mm_ && T >= res16::MIN_T && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr;
+    if (r16 && s.res16.size() < (size_t)T * HCD) s.res16.resize((size_t)T * HCD);
+    u16* const res16 = r16 ? s.res16.data() : nullptr;
+    if (r16) res16::narrow(res16, res, T);
     auto tr = [&](const char* what, int il, const float* v, int n) { trace(what, il, v, n, T); };
     mv_backend* const be = T == 1 ? be_ : nullptr;
     mm_backend* const mm = T > 1 ? (T <= 8 && vb_ ? vb_ : mm_) : nullptr;
@@ -2288,18 +2306,27 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
     const float* pend = nullptr;
     auto combine = [&] {
         if (cf) pend = out;
+        else if (r16) res16::combine(res16, out, inj.data(), T);
         else hc_combine(res, out, inj.data(), T);
     };
     auto take = [&] { return std::exchange(pend, nullptr); };
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];
         if (il == PLE_LAYER) {
-            if (const float* p = take()) hc_combine(res, p, inj.data(), T);
+            // r16: the PLE block on an fp32 copy of the residual, rounded back
+            const float* p = take();
+            if (r16 && p) res16::combine(res16, p, inj.data(), T);
+            else if (p) hc_combine(res, p, inj.data(), T);
+            if (r16) res16::widen(res, res16, T);
             ple_block(L, *ple_, s, ids, T, res, posted);
+            if (r16) res16::narrow(res16, res, T);
             tr("ple", il, res, HCD);
             lap(host_prof::PLE);
         }
-        {
+        if (r16) {
+            const float* p = take();
+            hc_mix16(L.hc_attn, res16, T, x, inj.data(), il, false, mm, p, p ? inj.data() : nullptr);
+        } else {
             const float* p = take();
             hc_mix(s, L.hc_attn, res, T, x, inj.data(), il, false, be, mm, p, p ? inj.data() : nullptr);
         }
@@ -2320,7 +2347,10 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         combine();
         tr("res_a", il, res, HCD);
         lap(host_prof::COMB_A);
-        {
+        if (r16) {
+            const float* p = take();
+            hc_mix16(L.hc_ffn, res16, T, x, inj.data(), il, true, mm, p, p ? inj.data() : nullptr);
+        } else {
             const float* p = take();
             hc_mix(s, L.hc_ffn, res, T, x, inj.data(), il, true, be, mm, p, p ? inj.data() : nullptr);
         }
@@ -2333,7 +2363,10 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         tr("res", il, res, HCD);
         lap(host_prof::COMB_F);
     }
-    {
+    if (r16) {
+        const float* p = take();
+        hc_mix16(w.hc_head, res16, T, head, nullptr, -1, false, mm, p, p ? inj.data() : nullptr);
+    } else {
         const float* p = take();
         hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm, p, p ? inj.data() : nullptr);
     }

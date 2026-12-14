@@ -1,0 +1,148 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file qwen4_moe_res16.cpp
+/// \brief the bf16 residual of a long pass (qwen4_moe_res16.hpp): the same operations as qwen4_moe_forward.cpp's
+///        hc_combine and hc_mix (lean path), on bf16 rows
+#include "qwen4_moe_res16.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <immintrin.h>
+#include <stdexcept>
+#include <vector>
+
+#include "qwen4_moe_pool.hpp"
+#include "qwen4_moe_xbfp.hpp"
+
+namespace q4m::res16 {
+namespace {
+
+// copies of qwen4_moe_forward.cpp's helpers (the same roundings)
+inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-std::clamp(x, -80.0f, 80.0f))); }
+
+inline __m512 exp16(__m512 x) {
+    const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125f), x);
+    r = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428606765330187e-6f), r);
+    __m512 p = _mm512_set1_ps(1.0f / 720);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 120));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 24));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 6));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    return _mm512_scalef_ps(p, n);
+}
+
+inline __m512 sigmoid16(__m512 x) {
+    x = _mm512_min_ps(_mm512_max_ps(x, _mm512_set1_ps(-80.0f)), _mm512_set1_ps(80.0f));
+    const __m512 one = _mm512_set1_ps(1.0f);
+    return _mm512_div_ps(one, _mm512_add_ps(one, exp16(_mm512_sub_ps(_mm512_setzero_ps(), x))));
+}
+
+inline void store_bf16x16(u16* p, __m512 v) {
+    __m512i u = _mm512_castps_si512(v);
+    u = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1))));
+    _mm256_storeu_si256((__m256i*)p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(u, 16)));
+}
+
+inline float dot(const float* a, const float* b, int n) {
+    __m512 acc = _mm512_setzero_ps();
+    for (int i = 0; i < n; i += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
+    return _mm512_reduce_add_ps(acc);
+}
+
+}  // namespace
+
+bool on() {
+    static const bool v = !(std::getenv("Q4M_RES16") && std::atoi(std::getenv("Q4M_RES16")) == 0);
+    return v;
+}
+
+void narrow(u16* res16, const float* res, int T) {
+    par_for((int64_t)T * HCD / 16, [&](int64_t i) { store_bf16x16(res16 + i * 16, _mm512_loadu_ps(res + i * 16)); });
+}
+
+void widen(float* res, const u16* res16, int T) {
+    par_for((int64_t)T * HCD / 16, [&](int64_t i) { _mm512_storeu_ps(res + i * 16, load_bf16x16(res16 + i * 16)); });
+}
+
+void combine(u16* res, const float* out, const float* inj, int T) {
+    par_for((int64_t)T * HC, [&](int64_t i) {
+        const __m512 w = _mm512_set1_ps(2.0f * sigmoid(inj[i]));
+        u16* r = res + i * D;
+        const float* o = out + (i / HC) * D;
+        for (int d = 0; d < D; d += 16) store_bf16x16(r + d, _mm512_fmadd_ps(w, _mm512_loadu_ps(o + d), load_bf16x16(r + d)));
+    });
+}
+
+void hc_mix(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bool ffn, mm_backend* mm, const float* cout,
+            const float* cinj, const std::function<void(const char*)>& lap) {
+    uint32_t nb = 0, rg = 16;
+    u8* const xq = mm->hc_xq(T, nb, rg);
+    // byte offset of token t, column col (a multiple of 8) in xq: k chunks of kc columns, each kc / 8 blocks of 8
+    auto xq_off = [nb, rg](uint32_t t, uint32_t col) {
+        const uint32_t kc = 32 * rg;
+        return (((size_t)(col / kc) * nb + t / rg) * (kc / 8) + col % kc / 8) * (rg * q4m_xbfp::XB_ROW8) + t % rg * q4m_xbfp::XB_ROW8;
+    };
+    u16* const xb = xq ? nullptr : mm->hc_x(T);
+    if (!xq && !xb) throw std::logic_error("qwen4_moe: the bf16 residual needs the backend's hc x");
+    std::vector<float> rinv((size_t)T * HC);
+    const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
+    // the combine (rounded), rms_norm() per stream and the backend's x in one sweep
+    par_for((int64_t)T * HC, [&](int64_t i) {
+        u16* const r = res + i * D;
+        alignas(64) float row[D];
+        if (cout) {
+            const __m512 w = _mm512_set1_ps(2.0f * sigmoid(cinj[i]));
+            const float* o = cout + (i / HC) * D;
+            for (int d = 0; d < D; d += 16) {
+                store_bf16x16(r + d, _mm512_fmadd_ps(w, _mm512_loadu_ps(o + d), load_bf16x16(r + d)));
+                _mm512_store_ps(row + d, load_bf16x16(r + d));
+            }
+        } else {
+            for (int d = 0; d < D; d += 16) _mm512_store_ps(row + d, load_bf16x16(r + d));
+        }
+        const float* g = m.norm + (size_t)(i % HC) * D;
+        const float rn = 1.0f / std::sqrt(dot(row, row, D) / D + EPS);
+        const __m512 inv = _mm512_set1_ps(rn);
+        rinv[i] = rn;
+        const uint32_t qt = (uint32_t)(i / HC), qc = (uint32_t)(i % HC) * D;
+        for (int d = 0; d < D; d += 16) {
+            const __m512 v = _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(row + d), inv), _mm512_loadu_ps(g + d));
+            if (xb) store_bf16x16(xb + i * D + d, v);
+            else q4m_xbfp::put16_f32(v, xq + xq_off(qt, qc + d), xq + xq_off(qt, qc + d + 8));
+        }
+    });
+    lap("hc_norm");
+    const u16* const g16 = mm->hc_bf16(bl, mx, T);
+    lap("hc_mm");
+    // stream by stream, so the inject dots sum in dot()'s order
+    par_for(T, [&](int t) {
+        const u16* rt = res + (size_t)t * HCD;
+        const u16* gt = g16 + (size_t)t * HCD;
+        float* o = x + (size_t)t * D;
+        __m512 ia[HC];
+        for (int k = 0; k < HC; k++) ia[k] = _mm512_setzero_ps();
+        for (int s = 0; s < HC; s++) {
+            const __m512 inv = _mm512_set1_ps(rinv[(size_t)t * HC + s]);
+            const float* nw = m.norm + (size_t)s * D;
+            for (int d = 0; d < D; d += 16) {
+                const __m512 xv = _mm512_mul_ps(_mm512_mul_ps(load_bf16x16(rt + s * D + d), inv), _mm512_loadu_ps(nw + d));
+                const __m512 prev = s ? _mm512_loadu_ps(o + d) : _mm512_setzero_ps();
+                _mm512_storeu_ps(o + d, _mm512_fmadd_ps(xv, sigmoid16(load_bf16x16(gt + s * D + d)), prev));
+                if (inj)
+                    for (int k = 0; k < HC; k++)
+                        ia[k] = _mm512_fmadd_ps(_mm512_loadu_ps(m.inject + (size_t)k * HCD + s * D + d), xv, ia[k]);
+            }
+        }
+        for (int d = 0; d < D; d += 16) _mm512_storeu_ps(o + d, _mm512_mul_ps(_mm512_loadu_ps(o + d), _mm512_set1_ps(1.0f / HC)));
+        if (inj)
+            for (int k = 0; k < HC; k++) inj[t * HC + k] = _mm512_reduce_add_ps(ia[k]) / HC;
+    });
+    lap("hc_mix");
+}
+
+}  // namespace q4m::res16

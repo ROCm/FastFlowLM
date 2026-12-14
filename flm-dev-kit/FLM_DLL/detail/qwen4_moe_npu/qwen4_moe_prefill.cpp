@@ -28,6 +28,7 @@
 #include "launch/txn/elf.hpp"
 #endif
 #include "npu_utils/npu_utils.hpp"
+#include "qwen4_moe_attn_npu.hpp"
 #include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_overlay.hpp"
 #include "qwen4_moe_pool.hpp"
@@ -222,6 +223,7 @@ struct npu_prefill::Impl {
     std::vector<u8> xrow;   // dqx moe: each token's bfp16 row (D / 8 blocks of 9 bytes), copied to the experts' layouts
     // the experts' two runs: their jobs change with every call, so the sequence is written each time
     std::unique_ptr<npu_app> exp_gu, exp_dn;
+    std::unique_ptr<npu_attn> at;   // the dense attention (null: on the host)
 
     // step_ms: the stepwise runs (written by run_worker only; part of the product's total)
     struct prof { long runs = 0; double run_ms = 0, prep_ms = 0, total_ms = 0, step_ms = 0, ops = 0; } pf[P_N];
@@ -492,11 +494,33 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     }
     P.sx_hcd = P.sx[npu_decode::HCD_A] && P.sx[npu_decode::HCD_F];
     P.sx[npu_decode::HCD_A] = P.sx[npu_decode::HCD_F] = P.sx_hcd;
+    // the attention kernel beside the overlay, when there is one
+    if (npu_attn::on()) {
+        const size_t slash = xclbin.find_last_of("/\\");
+        const std::string attn = (slash == std::string::npos ? std::string() : xclbin.substr(0, slash + 1)) + "attn_bfp16c.xclbin";
+        if (std::FILE* f = std::fopen(attn.c_str(), "rb")) {
+            std::fclose(f);
+            try {
+                P.at = std::make_unique<npu_attn>(mgr, attn);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "qwen4_moe prefill: attention on the host (%s)\n", e.what());
+            }
+        }
+    }
 }
 
 npu_prefill::~npu_prefill() = default;
 
 void npu_prefill::begin() { p_->configured = OP_NONE; }
+
+bool npu_prefill::attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) {
+    Impl& P = *p_;
+    // fewer rows: the host's is about as fast (Q4M_NPU_ATTN_MIN)
+    static const int min_t = std::getenv("Q4M_NPU_ATTN_MIN") ? std::atoi(std::getenv("Q4M_NPU_ATTN_MIN")) : 256;
+    if (!P.at || T < min_t) return false;
+    P.configured = OP_NONE;   // another hw_context runs: the overlay's next run switches in full
+    return P.at->run(qf, kc, vc, P0, T, o);
+}
 
 void npu_prefill::hc(int il, int mixer, const float* xn, int T, float* gate) {
     Impl& P = *p_;
