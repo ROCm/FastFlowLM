@@ -104,7 +104,6 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            .github/ci
             .github/script/ci
             flm-dev-kit/FLM_DLL
 

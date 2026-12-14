@@ -303,9 +303,12 @@ class Wiring(unittest.TestCase):
         self.assertIn("devkit_engine_shards.py plan", plan)
         for out in ("lin-xrt", "lin-hrx", "win", "assemble", "assemble-needed", "plan"):
             self.assertIn(f"{out}: ${{{{ steps.plan.outputs.{out} }}}}", plan)
-        # The sparse checkout has what the planner reads.
-        for path in (".github/ci", ".github/script/ci", des.DLL):
+        # The sparse checkout has what the planner reads, and no .github/ci:
+        # the shard count lives in devkit_engine_shards.py, and .github/ci is
+        # data no build reads (changes.py NO_BINARY).
+        for path in (".github/script/ci", des.DLL):
             self.assertRegex(plan, rf"\n\s+{re.escape(path)}\n")
+        self.assertNotRegex(plan, r"\n\s+\.github/ci\n")
 
     def test_build_jobs(self):
         for job, output in (("lin-xrt", "lin-xrt"), ("lin-hrx", "lin-hrx"), ("win", "win")):
