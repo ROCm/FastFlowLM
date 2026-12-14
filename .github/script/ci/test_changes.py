@@ -504,7 +504,8 @@ class Cli(unittest.TestCase):
                           "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog",
                           "devkit_areas",
                           "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench",
-                          "swap_verified", "summary"])
+                          "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified",
+                          "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -1245,16 +1246,24 @@ class DevKit(unittest.TestCase):
 
 
 class DevKitBench(unittest.TestCase):
-    """devkit_bench: the perf and accuracy benches run only for dev-kit engine
-    or kernel source (code or build inputs under FLM_DLL or FLM_Xclbin), and
-    only when Build and Test stages something for them (devkit_stage)."""
+    """devkit_bench: the perf and accuracy benches run only for a model's own
+    dev-kit code (devkit_bench_select.py: its engine's code or headers, a
+    kernel only its lineage uses, a tag added to engines.json or
+    kernel_assignment.json), not for shared code alone, and only when Build
+    and Test stages something for them (devkit_stage). devkit_bench_source
+    keeps the old meaning (any engine or kernel source, staged), which the
+    nightly benches use."""
 
     def bench(self, *paths: str) -> str:
         out = cli("--files", *paths)
         # Invariant: a bench always has staged packages to bench.
         if out["devkit_bench"] == "true":
             self.assertEqual(out["devkit_stage"], "true", paths)
+            self.assertEqual(out["devkit_bench_source"], "true", paths)
         return out["devkit_bench"]
+
+    def source(self, *paths: str) -> str:
+        return cli("--files", *paths)["devkit_bench_source"]
 
     def test_ci_only_changes_do_not_bench(self):
         for path in (".github/workflows/devkit-bench.yml", ".github/workflows/devkit-bench-comment.yml",
@@ -1305,13 +1314,34 @@ class DevKitBench(unittest.TestCase):
                      "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu_detail.hpp",
                      "flm-dev-kit/FLM_DLL/detail/qwen3_npu/Makefile",
                      "flm-dev-kit/FLM_DLL/detail/qwen3_npu/CMakeLists.txt",
-                     "flm-dev-kit/FLM_DLL/include/models/qwen3/qwen3_npu.hpp",
-                     "flm-dev-kit/FLM_DLL/include/causal_lm.hpp",
-                     "flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp",
-                     "flm-dev-kit/FLM_DLL/build.sh", "flm-dev-kit/FLM_DLL/build_manylinux.sh",
-                     "flm-dev-kit/FLM_DLL/engines.json"):
+                     "flm-dev-kit/FLM_DLL/include/models/qwen3/qwen3_npu.hpp"):
             with self.subTest(path=path):
                 self.assertEqual(self.bench(path), "true")
+        out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp")
+        models = json.loads(out["devkit_bench_models"])
+        # One model of each of qwen3_npu's families, smallest first.
+        self.assertEqual(len(models), 4, models)
+        self.assertIn("qwen3:0.6b", models)
+        self.assertIn("dev-kit benches run (4 models)", out["summary"])
+        self.assertEqual(out["devkit_bench_shared"], "false")
+
+    def test_shared_engine_code_alone_does_not_bench(self):
+        for path in ("flm-dev-kit/FLM_DLL/include/causal_lm.hpp",
+                     "flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp",
+                     "flm-dev-kit/FLM_DLL/build.sh", "flm-dev-kit/FLM_DLL/build_manylinux.sh"):
+            with self.subTest(path=path):
+                out = cli("--files", path)
+                self.assertEqual((out["devkit_bench"], out["devkit_bench_source"], out["devkit_bench_shared"],
+                                  out["devkit_bench_models"]), ("false", "true", "true", ""))
+                self.assertIn("no dev-kit bench", out["summary"])
+
+    def test_own_code_benches_beside_shared_code(self):
+        out = cli("--files", "flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp",
+                  "flm-dev-kit/FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_decode.cpp")
+        self.assertEqual(out["devkit_bench"], "true")
+        self.assertEqual(out["devkit_bench_shared"], "true")
+        self.assertEqual(set(json.loads(out["devkit_bench_models"])),
+                         {"qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"})
 
     def test_engine_serving_no_family_does_not_bench(self):
         # qwen3_5_omni serves no catalog family: nothing staged, nothing to bench.
@@ -1319,17 +1349,43 @@ class DevKitBench(unittest.TestCase):
 
     def test_kernel_source_benches(self):
         for path in ("flm-dev-kit/FLM_Xclbin/Gemma4/decoding/kernel/k.cc",
-                     "flm-dev-kit/FLM_Xclbin/Gemma4/decoding/kernel/k.h",
-                     "flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py",
-                     "flm-dev-kit/FLM_Xclbin/MM/Makefile",
-                     "flm-dev-kit/FLM_Xclbin/MM/makefiles/common.mk",
-                     "flm-dev-kit/FLM_Xclbin/build_units.json",
-                     "flm-dev-kit/FLM_Xclbin/kernel_assignment.json",
-                     "flm-dev-kit/FLM_Xclbin/rtp_addresses.lock.txt",
-                     # Selects the xclbin area: the kernels rebuild in the pinned image.
-                     "flm-dev-kit/FLM_Xclbin/toolchain.image"):
+                     "flm-dev-kit/FLM_Xclbin/Gemma4/decoding/kernel/k.h"):
             with self.subTest(path=path):
                 self.assertEqual(self.bench(path), "true")
+
+    def test_unknown_selection_benches_nothing_and_counts_as_shared(self):
+        # A map whose base git cannot show (no --base here): the models cannot
+        # be picked. No pull request bench (no fallback to an earlier rule);
+        # the nightly gives every engine a first bench.
+        for path in ("flm-dev-kit/FLM_DLL/engines.json", "flm-dev-kit/FLM_Xclbin/build_units.json",
+                     "flm-dev-kit/FLM_Xclbin/kernel_assignment.json"):
+            with self.subTest(path=path):
+                out = cli("--files", path)
+                self.assertEqual((out["devkit_bench"], out["devkit_bench_source"], out["devkit_bench_shared"],
+                                  out["devkit_bench_models"]), ("false", "true", "true", ""))
+                self.assertIn("could not be picked", out["summary"])
+
+    def test_unowned_header_directory_fails(self):
+        res = subprocess.run([sys.executable, str(SCRIPT), "--files",
+                              "flm-dev-kit/FLM_DLL/include/models/nosuch/x.hpp"],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("::error::", res.stdout)
+        self.assertIn("include/models/nosuch", res.stdout)
+        self.assertIn("HEADERS", res.stdout)
+        self.assertNotIn("devkit_bench=", res.stdout)
+
+    def test_shared_kernels_alone_do_not_bench(self):
+        # Kernels models of several lineages use, the RTP lock, and the
+        # toolchain (which rebuilds every kernel): source, benched nightly.
+        for path in ("flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py",
+                     "flm-dev-kit/FLM_Xclbin/MM/Makefile",
+                     "flm-dev-kit/FLM_Xclbin/MM/makefiles/common.mk",
+                     "flm-dev-kit/FLM_Xclbin/rtp_addresses.lock.txt",
+                     "flm-dev-kit/FLM_Xclbin/toolchain.image"):
+            with self.subTest(path=path):
+                self.assertEqual(self.bench(path), "false")
+                self.assertEqual(self.source(path), "true")
 
     def test_kernel_build_image_does_not_bench(self):
         # devkit-aie-image.yml tests these; Build and Test builds nothing for
@@ -1354,12 +1410,32 @@ class DevKitBench(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.bench(path), "false")
 
+    def test_new_catalog_tag_benches_without_staging(self):
+        # A tag the NPU catalog adds is benched even when no dev-kit file
+        # changed (it runs on an engine the product already ships).
+        base = (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")
+        data = json.loads(base)
+        data["models"]["qwen3"]["0.6b-x"] = data["models"]["qwen3"]["0.6b"]
+        head = json.dumps(data)
+        git = FakeGit(base={changes.MODEL_LIST: base}, head={changes.MODEL_LIST: head})
+        out = changes.decide([changes.MODEL_LIST], git, head).outputs()
+        self.assertEqual((out["devkit_bench"], out["devkit_stage"], out["devkit_bench_source"]),
+                         ("true", "false", "false"))
+        self.assertEqual(json.loads(out["devkit_bench_models"]), ["qwen3:0.6b-x"])
+        # An edit that adds no tag benches nothing.
+        out = changes.decide([changes.MODEL_LIST], FakeGit(base={changes.MODEL_LIST: base},
+                                                           head={changes.MODEL_LIST: base}), base).outputs()
+        self.assertEqual((out["devkit_bench"], out["devkit_bench_models"]), ("false", ""))
+
     def test_mixed_benches_when_any_file_is_source(self):
         self.assertEqual(self.bench(".github/workflows/devkit-bench.yml", "docs/a.md",
-                                    "flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py"), "true")
+                                    "flm-dev-kit/FLM_Xclbin/Gemma4/decoding/kernel/k.cc"), "true")
 
     def test_unknown_and_empty(self):
-        self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["devkit_bench"], "true")
+        # Unknown changed files: no pull request bench, shared for the nightly.
+        out = cli("--base", "0" * 40, "--head", "HEAD")
+        self.assertEqual((out["devkit_bench"], out["devkit_bench_source"], out["devkit_bench_shared"]),
+                         ("false", "true", "true"))
         # No changed files tests more on the product side ("when in doubt it
         # tests more"), but the user's rule (bench only when engine or kernel
         # source changed) deliberately overrides that for the benches.
@@ -1409,7 +1485,6 @@ class DevKitFamilies(unittest.TestCase):
                      "flm-dev-kit/FLM_DLL/detail/lm_head/lm_head.cpp",
                      "flm-dev-kit/FLM_DLL/detail/vision_common/conv3dPatchEmbedding.cpp",
                      "flm-dev-kit/FLM_DLL/include/buffer.hpp",
-                     "flm-dev-kit/FLM_DLL/include/models/nosuch/x.hpp",
                      "flm-dev-kit/FLM_DLL/detail/nosuch/x.cpp",
                      "flm-dev-kit/FLM_DLL/cmake/flm_hrx.cmake",
                      "flm-dev-kit/FLM_DLL/build.sh",

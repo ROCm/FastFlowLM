@@ -180,7 +180,29 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
   devkit_bench
              true when the dev-kit perf and accuracy benches
              (devkit-bench.yml, which Build and Test's devkit-bench job
-             calls on a pull request) run: a changed file is dev-kit engine or
+             calls on a pull request) run: devkit_bench_select.py picked a
+             model to bench, that is a model's own code changed (its
+             engine's code or headers, a kernel only its lineage uses) or
+             the change names a tag (added to engines.json, to the NPU
+             catalog, or an added or changed kernel_assignment.json entry).
+             Shared dev-kit code or kernels alone pick none: false, and
+             the nightly benches cover them. When the selection cannot be
+             made (devkit_bench_select.py's unknown cases, or the changed
+             files are unknown), false as well, and the change counts as
+             shared (devkit_bench_shared). An include/models directory no
+             engine owns fails the job (ConfigError)
+  devkit_bench_models
+             the models devkit_bench_select.py picked, a JSON list in bench
+             order (new catalog tags first, then smallest first), uncapped:
+             select_models.py benches the first PR_CAP. Empty when
+             devkit_bench is false or the selection is unknown
+  devkit_bench_shared
+             true when the selection found shared dev-kit code or kernels
+             among the changes, or could not be made while engine or kernel
+             source changed (devkit_bench_source): the nightly benches every
+             engine first after such a change
+  devkit_bench_source
+             true when a changed file is dev-kit engine or
              kernel source, that is a code or build-input file under
              flm-dev-kit/FLM_DLL/ or flm-dev-kit/FLM_Xclbin/ (sources,
              Makefiles, CMakeLists, iron/ Python, build_units.json,
@@ -196,7 +218,10 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              the converter, pybind and launchlib, the product, and CI-only
              changes (.github/, the dev-kit and bench CI included) give
              false. Unknown changed files give true, as everything else here
-             does; no changed files give false (nothing changed to bench)
+             does (devkit_bench stays false for them); no changed files give
+             false (nothing changed to bench).
+             The nightly benches run when it is true between their baseline
+             and the night's commit (devkit-bench resolve.py)
   swap_verified
              true with --swap-verified true: the head is a dev-kit swap
              commit devkit_swap.py verify accepted (it holds exactly the
@@ -547,6 +572,11 @@ def is_bench_source(path: str, units: Optional[Iterable[str]] = None) -> bool:
     return bool(DEVKIT_BENCH_SOURCE.match(path)) and devkit_only_areas(path) is None and not (
         is_non_code(path) or DEVKIT_DLL_NO_BUILD.match(path) or BENCH_NOT_SOURCE.search(path)
         or xclbin_no_bitstream(path, units) or DEVKIT_XCLBIN_UNSTAGED.match(path))
+
+
+class ConfigError(ValueError):
+    """A dev-kit map the selection needs is incomplete (an include/models
+    directory no engine owns): the changes job fails with it."""
 
 
 @dataclass
@@ -1135,6 +1165,11 @@ class Git:
         return "\n".join(l for l in out.splitlines()
                          if l[:1] in ("+", "-") and not l.startswith(("+++", "---")))
 
+    def diff_u0(self, path: str) -> Optional[str]:
+        """One file's diff without context (the bench selection reads which
+        lines of a Makefile changed)."""
+        return self._git("diff", "-U0", "--no-renames", f"{self.base}...{self.head}", "--", path)
+
     def show(self, rev_side: str, path: str) -> Optional[str]:
         rev = self.merge_base if rev_side == "base" else self.head
         return self._git("show", f"{rev}:{path}") if rev else None
@@ -1192,6 +1227,9 @@ class Decision:
     # source changed. The benches run only when Build and Test also builds
     # something to bench (bench()).
     bench_source: Optional[str] = None
+    # Which models the benches bench (devkit_bench_select.Selection); None
+    # when not asked (no source or catalog change).
+    bench_selection: Optional[object] = None
     # Changed bench CI files (BENCH_CI), which Build and Test leaves alone.
     bench_ci: list = field(default_factory=list)
     # Changed files no Build and Test job uses (OUTSIDE_BUILD_AND_TEST).
@@ -1217,6 +1255,7 @@ class Decision:
         self.devkit_families = set()
         self.devkit_build = None
         self.bench_source = None
+        self.bench_selection = None
         self.xclbin_compare_only = since.xclbin_compare_only
         self.reasons.append(f"swap commit {swap[:10]} brought in this pull request's dev-kit binaries and no "
                             "dev-kit source changed since (devkit_swap.py check verifies it): nothing staged "
@@ -1240,6 +1279,7 @@ class Decision:
         self.devkit_families = set()
         self.devkit_build = None
         self.bench_source = None
+        self.bench_selection = None
         self.xclbin_compare_only = False
         self.devkit_catalog = True
         self.reasons.append("the head is a verified dev-kit swap commit (devkit_swap.py verify): no product "
@@ -1308,13 +1348,36 @@ class Decision:
         return (bool(self.devkit_families and "dll" in self.devkit_areas)
                 or "xclbin" in self.source_areas)
 
-    def bench(self) -> bool:
-        """Whether Build and Test runs the dev-kit benches (its devkit-bench
-        job, devkit-bench.yml) on a pull request: engine or kernel source
-        changed and it stages it into the portable packages they bench
-        (devkit_stage). An engine serving no
+    def bench_source_changed(self) -> bool:
+        """Engine or kernel source changed and the run stages it into the
+        portable packages (devkit_stage): what the nightly benches look for
+        since their baseline (devkit_bench_source). An engine serving no
         catalog family (qwen3_5_omni) is source but builds nothing to bench."""
         return self.bench_source is not None and self.devkit_stage()
+
+    def bench_models(self) -> Optional[list]:
+        """The models devkit_bench_select.py picked, in bench order and
+        uncapped; None when it was not asked or could not tell."""
+        sel = self.bench_selection
+        return list(sel.bench) if sel is not None and sel.known else None
+
+    def bench(self) -> bool:
+        """Whether Build and Test runs the dev-kit benches (its devkit-bench
+        job, devkit-bench.yml) on a pull request: devkit_bench_select.py
+        picked a model (from a model's own engine code, headers or kernels,
+        or a tag added to engines.json, kernel_assignment.json or the NPU
+        catalog). Shared code alone picks none; nor does a selection that
+        could not be made (bench_shared: the nightly covers it)."""
+        return bool(self.bench_models())
+
+    def bench_shared(self) -> bool:
+        """devkit_bench_shared: the selection found shared dev-kit code or
+        kernels, or could not be made while engine or kernel source
+        changed."""
+        sel = self.bench_selection
+        if sel is None:
+            return False
+        return bool(sel.shared) if sel.known else self.bench_source_changed()
 
     def summary(self) -> str:
         if self.swap_verified:
@@ -1327,7 +1390,12 @@ class Decision:
         if self.devkit_stage():
             devkit += "; dev-kit files staged into the product builds"
         if self.bench():
-            devkit += "; dev-kit benches run"
+            models = self.bench_models()
+            devkit += f"; dev-kit benches run ({len(models)} models)" if models else "; dev-kit benches run"
+        elif self.bench_source_changed():
+            sel = self.bench_selection
+            devkit += ("; no dev-kit bench (no model's own code changed)" if sel is None or sel.known
+                       else "; no dev-kit bench (the models could not be picked: the nightly benches it)")
         if self.devkit_catalog and not self.devkit_areas:
             devkit += "; dev-kit catalog check runs"
         if not self.run_tests:
@@ -1372,6 +1440,14 @@ class Decision:
             parts.append("GPU families edited: " + ", ".join(sorted(self.gpu_edit_families)))
         return "; ".join(parts)
 
+    def bench_models_value(self) -> str:
+        """devkit_bench_models: a JSON list when the benches run on the
+        selection, else empty (no bench, or the selection is unknown)."""
+        models = self.bench_models()
+        if not self.bench() or models is None:
+            return ""
+        return json.dumps(models, separators=(",", ":"))
+
     def suites_value(self) -> str:
         if self.suites is None:
             return "all"
@@ -1400,6 +1476,9 @@ class Decision:
                 "devkit_engines": self.engines_value(),
                 "devkit_stage": str(self.devkit_stage()).lower(),
                 "devkit_bench": str(self.bench()).lower(),
+                "devkit_bench_source": str(self.bench_source_changed()).lower(),
+                "devkit_bench_models": self.bench_models_value(),
+                "devkit_bench_shared": str(self.bench_shared()).lower(),
                 "swap_verified": str(self.swap_verified).lower(),
                 "summary": self.summary()}
 
@@ -1745,6 +1824,24 @@ def devkit_engines_diff(git: Optional[Git], head: Optional[DevkitEngines]) -> Op
             if base.engines.get(e) != head.engines.get(e)}
 
 
+def bench_select():
+    """devkit_bench_select.py, which imports this module."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import devkit_bench_select  # noqa: E402
+    return devkit_bench_select
+
+
+def add_bench_selection(d: Decision, files: list[str], git: Optional[Git],
+                        engines: Optional[DevkitEngines], repo: Path) -> None:
+    """d.bench_selection: the models the dev-kit benches bench
+    (devkit_bench_select.py), its reasons added to d.reasons. Raises
+    ConfigError for an include/models directory no engine owns."""
+    select = bench_select()
+    sel = select.select(files, select.Sources(git, repo), engines)
+    d.bench_selection = sel
+    d.reasons += sel.reasons
+
+
 def decide(files: Optional[list[str]], git: Optional[Git] = None,
            head_catalog_text: Optional[str] = None,
            devkit_engines: Optional[DevkitEngines] = None,
@@ -1798,9 +1895,10 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.source_areas = set(ALL_DEVKIT_AREAS)
         d.devkit_families = every_engine_family(devkit_engines)
         d.bench_source = "changed files unknown"
+        d.bench_selection = bench_select().unknown("changed files unknown")
         d.reasons.append("changed files unknown (new branch, shallow clone or force-push): "
-                         "running everything, ASR set in full, every dev-kit area and engine family, "
-                         "dev-kit benches")
+                         "running everything, ASR set in full, every dev-kit area and engine family; "
+                         "no dev-kit benches (the models cannot be picked: the nightly benches it)")
         return d
     if not files:
         # Tests more, as everywhere here, but no bench: the user's rule is to
@@ -1853,8 +1951,9 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     bench = next((f for f in files if is_bench_source(f, units)), None)
     if bench is not None:
         d.bench_source = bench
-        d.reasons.append(f"{bench}: dev-kit engine or kernel source (benched when the dev-kit "
-                         f"run stages something for it)")
+        d.reasons.append(f"{bench}: dev-kit engine or kernel source")
+    if bench is not None or MODEL_LIST in files:
+        add_bench_selection(d, files, git, devkit_engines, root)
 
     # flm-dev-kit/ code selects dev-kit areas only; the product rules below
     # see the other files. Its documentation counts as nothing. The kernel
@@ -2126,8 +2225,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         except OSError:
             engines_text = None
     devkit_engines = DevkitEngines.parse(engines_text)
-    decision = decide(files, git, head_catalog, devkit_engines,
-                      engine_library_files(devkit_engines, args.repo), args.repo)
+    try:
+        decision = decide(files, git, head_catalog, devkit_engines,
+                          engine_library_files(devkit_engines, args.repo), args.repo)
+    except ConfigError as exc:
+        print(f"::error::{exc}")
+        return 1
     if args.swap_verified == "true":
         decision.skip_for_swap()
     elif git and decision.devkit_stage():
@@ -2148,4 +2251,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # devkit_bench_select.py imports this module as changes: the same one,
+    # so its ConfigError is the one main catches.
+    sys.modules.setdefault("changes", sys.modules[__name__])
     sys.exit(main())

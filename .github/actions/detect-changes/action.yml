@@ -137,15 +137,24 @@ outputs:
   devkit-bench:
     description: >
       "true" when the dev-kit perf and accuracy benches (devkit-bench.yml)
-      run: dev-kit engine or kernel source changed (code or build inputs
-      under flm-dev-kit/FLM_DLL/ or flm-dev-kit/FLM_Xclbin/) and the
-      run stages something to bench (devkit-stage), or the
-      changed files are unknown. Documentation, CI-only changes (the bench
-      CI included), the kernel build image and toolchain.lock, and the
-      converter, pybind and launchlib give "false". Build and Test's
-      devkit-bench job calls devkit-bench.yml on a pull request when it is
-      "true".
+      run: the change touches a model's own dev-kit code (its engine's code
+      or headers, a kernel only its lineage uses) or names a tag (added to
+      engines.json or the NPU catalog, or an added or changed
+      kernel_assignment.json entry); see devkit_bench_select.py. Shared
+      dev-kit code or kernels alone give "false" (the nightly benches cover
+      them), as do documentation, CI-only changes (the bench CI included),
+      the kernel build image and toolchain.lock, and the converter, pybind
+      and launchlib, and a selection that cannot be made (the changed
+      files unknown, or a base map git cannot show: devkit_bench_shared
+      instead, for the nightly). Build and Test's devkit-bench job calls
+      devkit-bench.yml on a pull request when it is "true".
     value: ${{ steps.changes.outputs.devkit_bench }}
+  devkit-bench-models:
+    description: >
+      JSON list of the models the benches bench (changes.py
+      devkit_bench_models: in bench order, uncapped; devkit-bench.yml
+      benches the first four). Empty when devkit-bench is "false".
+    value: ${{ steps.changes.outputs.devkit_bench_models }}
   swap-verified:
     description: >
       "true" when the head is a verified dev-kit swap commit (the swap-verified
