@@ -941,7 +941,12 @@ def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
         elif fam in ("whisper-v3", "whisper"):
             out.add("asr")
         else:
-            out |= {"chat", "prefix_cache"}
+            # api too: the OpenAI contract (tools, streaming, usage) goes
+            # through each family's frontend, and npu_test's pr tier adds a
+            # model of every touched family to it (plan.py). Without it an
+            # MTP change broke the api suite on its own family unseen
+            # (#1252, #1347) until an unrelated push ran every suite.
+            out |= {"chat", "prefix_cache", "api"}
             # Chat models with an audio encoder are tested by the asr suite.
             if any(family_of(e) == fam and e.get("asr") for e in catalog.values()):
                 out.add("asr")

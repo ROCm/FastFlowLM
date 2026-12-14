@@ -103,6 +103,32 @@ class Required(unittest.TestCase):
         self.assertNotIn("nemotron3.5-bolt-dflash:e4b", untouched.suite("api"))
         self.assertNotIn("nemotron3.5-bolt-dflash-flash:e4b", untouched.suite("api"))
 
+    def test_a_touched_chat_family_joins_the_api_suite_with_one_model(self):
+        """changes.py runs api for every chat family a change touches; the pr
+        tier then adds one model of each (PR_CHAT's pick, else its smallest
+        NPU model) on both OSes, every model of a draft family, and nothing
+        for an untouched or non-chat family."""
+        self.assertEqual(plan().suite("api"), ["qwen3:0.6b"])
+        for host in ("", "linux", "windows"):
+            with self.subTest(host=host):
+                api = plan(families=["big"], host_os=host).suite("api")
+                self.assertIn("big:8b", api)
+                self.assertNotIn("big:120b", api)
+        # PR_CHAT's pick, and never the family's GPU entry.
+        self.assertEqual(plan(families=["qwen3"], host_os="linux").suite("api"), ["qwen3:0.6b"])
+        self.assertNotIn("new-oga-hipep:70b", plan(families=["qwen3"]).suite("api"))
+        # A decision family is no chat family.
+        self.assertEqual(plan(families=["d3"]).suite("api"), ["qwen3:0.6b"])
+        # The full tier keeps its own list.
+        self.assertNotIn("big:8b", plan("full", families=["big"]).suite("api"))
+        # A family PR_CHAT leaves out (None) still gets its smallest model here.
+        cat = {m.id: m for m in (
+            Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="deepseek-r1-0528:8b", family="deepseek-r1-0528", size=5e9),
+        )}
+        self.assertEqual(Plan(cat, "pr", ["deepseek-r1-0528"], host_os="windows").suite("api"),
+                         ["qwen3:0.6b", "deepseek-r1-0528:8b"])
+
     def test_the_pr_tier_api_suite_runs_one_model_per_os(self):
         """Each OS runs the api suite with one of the two models; the full
         tier, a run that names no OS and one that names its models keep both."""

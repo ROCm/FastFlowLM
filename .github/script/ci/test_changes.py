@@ -182,7 +182,7 @@ class Cli(unittest.TestCase):
                 self.assertIn("packaging only", out["summary"])
         # Beside code, the code decides.
         out = cli("--files", "debian/control", "src/lib/xrt/libqwen3_npu.so")
-        self.assertEqual((out["suites"], out["hipep"]), ("chat,prefix_cache", "false"))
+        self.assertEqual((out["suites"], out["hipep"]), ("chat,prefix_cache,api", "false"))
         out = cli("--files", "debian/control", "src/server/server.cpp")
         self.assertEqual((out["suites"], out["hipep"]), ("all", "true"))
         # With dev-kit files staged, the staged packages are NPU-tested.
@@ -228,7 +228,7 @@ class Cli(unittest.TestCase):
                              ".github/script/npu_test/harness.py")["suites"], "all")
         # Beside product code, the product code decides.
         out = cli("--files", ".github/workflows/cpu-tests.yml", "src/lib/xrt/libqwen3_npu.so")
-        self.assertEqual((out["run_tests"], out["suites"]), ("true", "chat,prefix_cache"))
+        self.assertEqual((out["run_tests"], out["suites"]), ("true", "chat,prefix_cache,api"))
         # What a Build and Test job reads from src/test keeps its suite.
         for f, suites in (("src/test/openai_api_test/test_errors.py", "api"),
                           ("src/test/d3_video/fixtures/h264.mp4", "decision"),
@@ -482,7 +482,7 @@ class Cli(unittest.TestCase):
             (".github/script/npu_test/assets/d3_goldens.jsonl",): "decision",
             (".github/script/npu_test/suites/serving.py",): "serving",
             ("src/test/openai_api_test/test_errors.py",): "api",
-            ("src/lib/xrt/libqwen3_npu.so",): "chat,prefix_cache",
+            ("src/lib/xrt/libqwen3_npu.so",): "chat,prefix_cache,api",
             # The oga-hipep backend alone runs no NPU suite, only Test Windows HIPEP.
             ("src/common/oga/oga_hipep_backend.cpp",): "none",
             # Nor does shutdown, which tests no NPU model.
@@ -490,8 +490,8 @@ class Cli(unittest.TestCase):
             (".github/script/npu_test/console.py",): "none",
             (".github/script/npu_test/suites/shutdown.py", ".github/script/npu_test/suites/serving.py"):
                 "serving",
-            ("src/test/oga_hipep/test_oga_hipep.cpp", "src/lib/xrt/libqwen3_npu.so"): "chat,prefix_cache",
-            ("src/include/oga/oga_vision.hpp",): "chat,prefix_cache",
+            ("src/test/oga_hipep/test_oga_hipep.cpp", "src/lib/xrt/libqwen3_npu.so"): "chat,prefix_cache,api",
+            ("src/include/oga/oga_vision.hpp",): "chat,prefix_cache,api",
             # The extension bundle, its fixture and schemas: chat runs the extension jobs
             # (the contracts run in cpu-tests.yml: nothing here).
             ("src/test/model_frontend/fake_model_extension.c",): "none",
@@ -500,7 +500,7 @@ class Cli(unittest.TestCase):
             ("src/schemas/model-catalog-overlay-v1.schema.json",): "chat",
             ("src/cmake/FastFlowLMModelExtension.cmake",): "chat",
             # An engine with an audio encoder is also tested by asr.
-            ("src/lib/xrt/libgemma4e_npu.so",): "chat,prefix_cache,asr",
+            ("src/lib/xrt/libgemma4e_npu.so",): "chat,prefix_cache,api,asr",
             ("src/test/openai_api_test/test_errors.py", "src/lib/xrt/libd3_npu.so"): "api,decision",
             # Shared code, or the harness itself, runs everything.
             ("src/server/server.cpp",): "all",
@@ -620,7 +620,7 @@ class Decide(unittest.TestCase):
         both = json.dumps(head)
         git = FakeGit(base={changes.MODEL_LIST: base}, head={changes.MODEL_LIST: both})
         d = changes.decide([changes.MODEL_LIST], git, both)
-        self.assertEqual((d.families, d.suites_value(), d.runs_hipep()), ({"lfm2"}, "chat,prefix_cache", True))
+        self.assertEqual((d.families, d.suites_value(), d.runs_hipep()), ({"lfm2"}, "chat,prefix_cache,api", True))
         # A removed one still runs HIPEP, but is no model to test.
         git = FakeGit(base={changes.MODEL_LIST: gpu_only}, head={changes.MODEL_LIST: base})
         d = changes.decide([changes.MODEL_LIST], git, base)
@@ -921,7 +921,7 @@ class DevKit(unittest.TestCase):
     def test_mixed_keeps_product_rules_for_product_paths(self):
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", "src/lib/xrt/libqwen3_npu.so")
         self.assertEqual((out["run_tests"], out["suites"], out["devkit"], out["devkit_areas"]),
-                         ("true", "chat,prefix_cache", "true", "dll"))
+                         ("true", "chat,prefix_cache,api", "true", "dll"))
         self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
         out = cli("--files", "flm-dev-kit/FLM_Xclbin/MM/Makefile", "src/server/server.cpp")
         self.assertEqual((out["run_tests"], out["suites"], out["devkit_areas"]), ("true", "all", "xclbin"))
@@ -1537,7 +1537,7 @@ class Prebuilts(unittest.TestCase):
         # The real catalog: qwen3.8-dflash2 runs Qwen3.8-27B-NPU2's kernels.
         out = cli("--files", "src/xclbins/Qwen3.8-27B-NPU2/layer.xclbin")
         self.assertEqual(families(out), {"qwen3.8-mtp", "qwen3.8-dflash2"})
-        self.assertEqual(out["suites"], "chat,prefix_cache")
+        self.assertEqual(out["suites"], "chat,prefix_cache,api")
 
     def test_unknown_xclbin_paths_run_every_suite(self):
         for path in ("src/xclbins/No-Such-Model-NPU2/a.xclbin", "src/xclbins/README.txt"):

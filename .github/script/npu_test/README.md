@@ -112,7 +112,8 @@ calls included, run on the GPU too.
 
 On a pull request, `.github/script/ci/changes.py` also picks the suites: only
 those the changed files can affect (an ASR-only change runs `asr`, a d3-only
-change `decision`, an engine change `chat` and `prefix_cache`), or all of them
+change `decision`, a chat engine change `chat`, `prefix_cache` and `api`, the
+last with one model of each family it touches), or all of them
 when any changed file is shared code. The HRX packages never run `api` or
 `serving`, which test server logic the backend does not touch. Test Windows
 HIPEP runs when the change reaches an oga-hipep model: the oga-hipep backend

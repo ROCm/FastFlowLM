@@ -205,6 +205,14 @@ SUITE_MODELS = {
 # names its models (--models) keeps the full pr list.
 API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 
+# On the pr tier the api suite also tests, on both OSes, one model of each chat
+# family the change touches (--families): the family's PR_CHAT pick, else its
+# smallest NPU model, so a change to a family's frontend or engine meets the
+# OpenAI contract through that family. Families here add every model instead:
+# each pairs its target with a draft of its own, and speculative decoding is
+# where that contract broke before (#1252, #1347).
+API_EVERY_TOUCHED_MODEL = {"gemma4e-dflash", "gemma4e-dflash-flash"}
+
 INSTALL_CHAT = ["qwen3:0.6b"]
 
 
@@ -336,6 +344,24 @@ class Plan:
         return [m.id for m in self.catalog.values()
                 if (m.family in self.families or m.id in self.required) and predicate(m)]
 
+    def _api_touched(self) -> list[str]:
+        """The pr tier's api models for the touched chat families: one per
+        family (PR_CHAT's pick, else its smallest model this backend runs),
+        every model of an API_EVERY_TOUCHED_MODEL family."""
+        out = []
+        for family in sorted(self.families - NON_CHAT_FAMILIES):
+            members = [m for m in self.catalog.values()
+                       if m.family == family and self.backend_serves(m.id)]
+            if not members:
+                continue
+            if family in API_EVERY_TOUCHED_MODEL:
+                out += [m.id for m in members]
+                continue
+            pick = PR_CHAT.get(family)
+            out.append(pick if pick in {m.id for m in members}
+                       else min(members, key=lambda m: (m.size, m.id)).id)
+        return out
+
     def chat(self) -> list[str]:
         # --models names exactly what to test, whatever the tier would pick.
         if self.only_models:
@@ -401,10 +427,7 @@ class Plan:
             }.get(name, [])
         elif self.tier == "pr":
             extra = {
-                "api": self._touched(lambda m: m.family in {
-                    "gemma4e-dflash",
-                    "gemma4e-dflash-flash",
-                }),
+                "api": self._api_touched(),
                 "asr_chat": self._touched(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._touched(lambda m: m.family == "d3"),
                 "embedding": self._touched(lambda m: m.family == "embed-gemma"),
