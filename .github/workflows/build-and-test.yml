@@ -707,19 +707,45 @@ jobs:
   #
   # npu-gate runs on every gated run, whatever changed, so a self-hosted job
   # can require its success: a skipped gate never counts as passed.
-  # Trusted means: on a pull request, the author and whoever triggered this
-  # run (a push by someone else to the branch, or "Re-run all jobs") are on
-  # the list, and the branch is in this repository, not a fork; on a gated
-  # dispatch, whoever dispatched it is on the list. Trust covers whoever
-  # triggered this run, not every commit's author: an untrusted user's commit
-  # on a trusted author's branch runs unapproved once a trusted user triggers
-  # the next run. "Re-run failed jobs" and single-job re-runs keep the
-  # original run's npu-gate and npu-approve results, so the re-runner is not
-  # checked (the commit is the same, so no new code runs).
+  #
+  # Trusted means, on a pull request: its branch is in this repository, not
+  # a fork, and neither its author nor whoever triggered this run is a bot
+  # (vars.CI_TRUST_MODE unset or same-repo, the default); or, in either
+  # mode, its branch is in this repository and both its author and whoever
+  # triggered this run (a push by someone else to the branch, or "Re-run all
+  # jobs") are on NPU_TRUSTED. A fork's pull request is never trusted: it
+  # waits for npu-approve. On a gated dispatch (or a release.yml run on a
+  # branch other than main), whoever dispatched it must be on the list, in
+  # either mode. Setting the repository variable CI_TRUST_MODE to list goes
+  # back to the list alone; an unknown value counts as list. The list mode
+  # is to be watched until 2026-12-27 and deleted by 2027-01-10.
+  #
+  # Why a branch in this repository is enough: only someone with write
+  # access can push one, and they can already run anything on these runners
+  # (a workflow of their own on push, or this file edited), so asking them
+  # for approval protects nothing. Who triggered the run does not change
+  # that: a push to the branch and "Re-run all jobs" need write access too,
+  # and a pull request opened or reopened by anyone else runs the same
+  # commits. head.repo comes from GitHub's event, not from the pull
+  # request's files. This holds for pull_request, where a fork's run gets a
+  # read-only token and no secrets; do not move this workflow to
+  # pull_request_target. Bots are left to the list (none is on it):
+  # Dependabot pushes branches here whose action updates nobody with write
+  # access chose, and the dev-kit swap App's pushes run nothing on the NPU
+  # (a verified swap builds nothing again). A bot's run that has NPU work
+  # waits for npu-approve, as before.
+  #
+  # In list mode, trust covers whoever triggered this run, not every
+  # commit's author: an untrusted user's commit on a trusted author's branch
+  # runs unapproved once a trusted user triggers the next run. "Re-run
+  # failed jobs" and single-job re-runs keep the original run's npu-gate and
+  # npu-approve results, so the re-runner is not checked (the commit is the
+  # same, so no new code runs).
   #
   # The npu-approval environment's reviewers are a separate list, kept by
   # repository admins; it should prevent self-review and not let admins
-  # bypass it.
+  # bypass it. .github/CODEOWNERS names who must review a change to .github/
+  # (in effect once the main branch ruleset requires code owner review).
   npu-gate:
     if: >-
       ${{ !(github.event_name == 'schedule'
@@ -736,23 +762,36 @@ jobs:
       - name: Check whether the run is trusted
         id: trust
         env:
+          MODE: ${{ vars.CI_TRUST_MODE || 'same-repo' }}
           IS_PR: ${{ github.event_name == 'pull_request' }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
           ACTOR: ${{ github.triggering_actor }}
           AUTHOR_TRUSTED: ${{ contains(fromJSON(env.NPU_TRUSTED), github.event.pull_request.user.login) }}
           ACTOR_TRUSTED: ${{ contains(fromJSON(env.NPU_TRUSTED), github.triggering_actor) }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           trusted=false
+          case "${MODE}" in
+            list|same-repo) ;;
+            *) echo "::warning::CI_TRUST_MODE '${MODE}' is neither list nor same-repo: using list"; MODE=list ;;
+          esac
           if [ "${IS_PR}" = "true" ]; then
+            bot=false
+            case "${AUTHOR}" in *"[bot]") bot=true ;; esac
+            case "${ACTOR}" in *"[bot]") bot=true ;; esac
+            if [ "${AUTHOR_TYPE}" = "Bot" ]; then bot=true; fi
             if [ "${AUTHOR_TRUSTED}" = "true" ] && [ "${ACTOR_TRUSTED}" = "true" ] && [ "${SAME_REPO}" = "true" ]; then
               trusted=true
+            elif [ "${MODE}" = "same-repo" ] && [ "${SAME_REPO}" = "true" ] && [ "${bot}" = "false" ]; then
+              trusted=true
             fi
-            echo "Author ${AUTHOR} trusted: ${AUTHOR_TRUSTED}; triggered by ${ACTOR}, trusted: ${ACTOR_TRUSTED};" \
+            echo "Mode ${MODE}; author ${AUTHOR} (${AUTHOR_TYPE}) trusted: ${AUTHOR_TRUSTED};" \
+                 "triggered by ${ACTOR}, trusted: ${ACTOR_TRUSTED}; bot: ${bot};" \
                  "branch in this repository: ${SAME_REPO} -> trusted: ${trusted}"
           else
             # A gated dispatch (or push) has no author or fork: the one
-            # triggering it decides.
+            # triggering it decides, in either mode.
             if [ "${ACTOR_TRUSTED}" = "true" ]; then trusted=true; fi
             echo "${GITHUB_EVENT_NAME} on ${GITHUB_REF} by ${ACTOR}, trusted: ${trusted}"
           fi
