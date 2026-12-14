@@ -27,6 +27,11 @@ Checks, from src/wix/flm.wxs:
   uninstall  msiexec /x /qn exits 0 (or 3010), and afterwards flm.exe, the
              PATH entry and both variables are gone
 
+msiexec /i and /x are retried (MSIEXEC_TRIES, MSIEXEC_WAIT seconds apart)
+while another installation holds the Windows Installer (1618): a
+hosted image can still be running one of its own. If it never frees up,
+the error says so, as a runner problem rather than an installer defect.
+
 Exit status 1 when a check fails (each one is printed as an ::error::), 2
 when the machine is not clean to begin with. The uninstall runs whenever
 the install did. msiexec's verbose logs go to --logs (msi-install.log,
@@ -43,6 +48,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -55,6 +61,12 @@ USER_ENV = "Environment"
 SERVE_PORT = "52625"
 # msiexec: success, and success with a reboot required.
 MSIEXEC_OK = (0, 3010)
+# msiexec: another installation is in progress (ERROR_INSTALL_ALREADY_RUNNING),
+# retried. (Installer message 1500 says the same in the log, but msiexec
+# exits with 1618 for it.)
+MSIEXEC_BUSY = (1618,)
+MSIEXEC_TRIES = 3
+MSIEXEC_WAIT = 30
 VERSION_LINE = re.compile(r"^FLM v\S+", re.MULTILINE)
 FLM_TIMEOUT = 120
 
@@ -183,7 +195,26 @@ def log_tail(log: Path, lines: int = 40) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
-def smoke(machine, msi: str, logs: Path) -> int:
+def msiexec(machine, action: str, msi: str, log: str, sleep=time.sleep) -> int:
+    """machine.msiexec, retried while the Windows Installer is busy."""
+    for attempt in range(1, MSIEXEC_TRIES + 1):
+        code = machine.msiexec(action, msi, log)
+        if code not in MSIEXEC_BUSY or attempt == MSIEXEC_TRIES:
+            return code
+        print(f"msiexec {action} exited with {code} (another installation is in progress); "
+              f"retrying in {MSIEXEC_WAIT} s ({attempt}/{MSIEXEC_TRIES})", flush=True)
+        sleep(MSIEXEC_WAIT)
+    return code
+
+
+def failed(action: str, code: int, log: str) -> str:
+    if code in MSIEXEC_BUSY:
+        return (f"msiexec {action} exited with {code} {MSIEXEC_TRIES} times: another installation kept "
+                f"the Windows Installer busy on this runner (a runner problem, not the MSI; re-run the job)")
+    return f"msiexec {action} exited with {code}; see {log}"
+
+
+def smoke(machine, msi: str, logs: Path, sleep=time.sleep) -> int:
     folder = machine.folder
     before = machine.state()
     dirty = removed_problems(before, folder)
@@ -194,10 +225,10 @@ def smoke(machine, msi: str, logs: Path) -> int:
 
     problems: list[str] = []
     install_log = logs / "msi-install.log"
-    code = machine.msiexec("/i", msi, str(install_log))
+    code = msiexec(machine, "/i", msi, str(install_log), sleep)
     if code not in MSIEXEC_OK:
         print(log_tail(install_log))
-        print(f"::error::msiexec /i exited with {code}; see msi-install.log")
+        print(f"::error::{failed('/i', code, 'msi-install.log')}")
         return 1
     print(f"install: msiexec /i exited with {code}")
     try:
@@ -209,10 +240,10 @@ def smoke(machine, msi: str, logs: Path) -> int:
         problems += found
     finally:
         uninstall_log = logs / "msi-uninstall.log"
-        code = machine.msiexec("/x", msi, str(uninstall_log))
+        code = msiexec(machine, "/x", msi, str(uninstall_log), sleep)
         if code not in MSIEXEC_OK:
             print(log_tail(uninstall_log))
-            problems.append(f"msiexec /x exited with {code}; see msi-uninstall.log")
+            problems.append(failed("/x", code, "msi-uninstall.log"))
         else:
             print(f"uninstall: msiexec /x exited with {code}")
             found = removed_problems(machine.state(), folder)

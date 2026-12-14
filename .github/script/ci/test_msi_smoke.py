@@ -45,10 +45,15 @@ class FakeMachine:
         self.codes = {"/i": install, "/x": uninstall}
         self.version = version
         self.calls = []
+        self.sleeps = []
 
     def msiexec(self, action, msi, log):
         self.calls.append(action)
-        return self.codes[action]
+        code = self.codes[action]
+        # A list: one exit code per call, the last one repeated.
+        if isinstance(code, list):
+            return code.pop(0) if len(code) > 1 else code[0]
+        return code
 
     def state(self):
         return self.states.pop(0)
@@ -61,7 +66,7 @@ class FakeMachine:
 def run(machine) -> tuple[int, str]:
     buf = io.StringIO()
     with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(buf):
-        code = msi_smoke.smoke(machine, r"C:\pkg\flm-setup.msi", Path(tmp))
+        code = msi_smoke.smoke(machine, r"C:\pkg\flm-setup.msi", Path(tmp), sleep=machine.sleeps.append)
     return code, buf.getvalue()
 
 
@@ -144,6 +149,26 @@ class Smoke(unittest.TestCase):
         code, out = run(FakeMachine([clean(), installed()], uninstall=1603))
         self.assertEqual(code, 1)
         self.assertIn("msiexec /x exited with 1603", out)
+
+    def test_busy_installer_is_retried(self):
+        m = FakeMachine([clean(), installed(), clean()], install=[1618, 0], uninstall=[1618, 1618, 0])
+        code, out = run(m)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(m.calls, ["/i", "/i", "version", "/x", "/x", "/x"])
+        self.assertEqual(m.sleeps, [msi_smoke.MSIEXEC_WAIT] * 3)
+        self.assertNotIn("::error::", out)
+
+    def test_installer_busy_throughout_is_a_runner_problem(self):
+        m = FakeMachine([clean()], install=[1618])
+        code, out = run(m)
+        self.assertEqual((code, m.calls), (1, ["/i"] * msi_smoke.MSIEXEC_TRIES))
+        self.assertEqual(len(m.sleeps), msi_smoke.MSIEXEC_TRIES - 1)
+        self.assertIn("a runner problem, not the MSI", out)
+
+    def test_other_failures_are_not_retried(self):
+        m = FakeMachine([clean()], install=[1603, 0])
+        code, out = run(m)
+        self.assertEqual((code, m.calls, m.sleeps), (1, ["/i"], []))
 
     def test_install_problems_are_reported(self):
         code, out = run(FakeMachine([clean(), installed(serve_port="1"), clean()]))
