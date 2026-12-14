@@ -439,11 +439,12 @@ void qwen3_rerank_npu::Impl::update_max_length(uint32_t MAX_L)
         this->kv_caches[i].sync_from_device();
         memcpy(static_cast<void *>(kv_cache_temp.data()), static_cast<void *>(this->kv_caches[i].data()), this->kv_caches[i].size() * sizeof(bf16));
         this->kv_caches[i] = layer.create_bo_buffer<bf16>(kv_cache_size);
-        this->kv_caches[i].sync_to_device();
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->K03_offset), static_cast<void *>(kv_cache_temp.data() + original_k03_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->V03_offset), static_cast<void *>(kv_cache_temp.data() + original_v03_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->K47_offset), static_cast<void *>(kv_cache_temp.data() + original_k47_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));
         memcpy(static_cast<void *>(this->kv_caches[i].data() + this->V47_offset), static_cast<void *>(kv_cache_temp.data() + original_v47_offset), (kv_cache_temp.size() / 4) * sizeof(bf16));
+        // prefill flushes only the kv rows it writes, so the copy has to reach the device here
+        this->kv_caches[i].sync_to_device();
     }
     this->set_context_length(this->current_context_length); // regenerate sequence
 }

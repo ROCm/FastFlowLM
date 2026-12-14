@@ -256,7 +256,7 @@ struct qwen3_rerank_attn_block_prefill_context {
         const uint32_t bias_offset = 0;
 
         if (L_padded_old != s.L_padded && !gemm_seq_gen) {
-            // K1: k and v stay on the host (fill_kv_cache copies them), so plain memory, never a device buffer with unflushed writes
+            // K1: k and v stay on the host (write_kv_rows copies them), so plain memory, never a device buffer with unflushed writes
             this->q = this->mha_engine.create_bo_buffer<bf16>((size_t)s.L_padded * DQ);
             this->k = buffer<bf16>((size_t)s.L_padded * DK);
             this->v = buffer<bf16>((size_t)s.L_padded * DV);
@@ -389,6 +389,31 @@ struct qwen3_rerank_attn_block_prefill_context {
             v_03_ptr += DV / 2;
             v_47_ptr += DV / 2;
         }
+    }
+
+    /// @brief K1: writes the new k/v rows into the kv cache and flushes only those rows, as K2 does (the NPU never writes the
+    ///        cache in prefill, and every earlier host write to it was flushed when it was made)
+    void write_kv_rows(buffer<bf16>& kv_cache, const qwen3_rerank_prefill_shape& s) {
+        const size_t DK = desc->DK;
+        const size_t DV = desc->DV;
+        bf16* k_03 = kv_cache.data() + this->K03_offset + (size_t)s.L_begin * DK / 2;
+        bf16* k_47 = kv_cache.data() + this->K47_offset + (size_t)s.L_begin * DK / 2;
+        bf16* v_03 = kv_cache.data() + this->V03_offset + (size_t)s.L_begin * DV / 2;
+        bf16* v_47 = kv_cache.data() + this->V47_offset + (size_t)s.L_begin * DV / 2;
+        for (int l = 0; l < s.L_in; l++) {
+            const bf16* k_row = this->k.data() + ((size_t)s.L_offset + l) * DK;
+            const bf16* v_row = this->v.data() + ((size_t)s.L_offset + l) * DV;
+            memcpy(k_03 + (size_t)l * DK / 2, k_row, DK / 2 * sizeof(bf16));
+            memcpy(k_47 + (size_t)l * DK / 2, k_row + DK / 2, DK / 2 * sizeof(bf16));
+            memcpy(v_03 + (size_t)l * DV / 2, v_row, DV / 2 * sizeof(bf16));
+            memcpy(v_47 + (size_t)l * DV / 2, v_row + DV / 2, DV / 2 * sizeof(bf16));
+        }
+        const size_t k_bytes = (size_t)s.L_in * DK / 2 * sizeof(bf16);
+        const size_t v_bytes = (size_t)s.L_in * DV / 2 * sizeof(bf16);
+        kv_cache.sync_range_to_device_exact((size_t)(k_03 - kv_cache.data()) * sizeof(bf16), k_bytes);
+        kv_cache.sync_range_to_device_exact((size_t)(k_47 - kv_cache.data()) * sizeof(bf16), k_bytes);
+        kv_cache.sync_range_to_device_exact((size_t)(v_03 - kv_cache.data()) * sizeof(bf16), v_bytes);
+        kv_cache.sync_range_to_device_exact((size_t)(v_47 - kv_cache.data()) * sizeof(bf16), v_bytes);
     }
 };
 
@@ -704,8 +729,7 @@ struct qwen3_rerank_prefill_context {
         PREFILL_PROF_TICK("k1:qkv_gemm");
         this->attn_block->split_qkv(s, this->k1->y_qkv, rope_rms_w);
         PREFILL_PROF_TICK("k1:qkv_split+norm+rope");
-        this->attn_block->fill_kv_cache(kv_cache, s);
-        kv_cache.sync_to_device();
+        this->attn_block->write_kv_rows(kv_cache, s);
         PREFILL_PROF_TICK("attn:fill_kv_cache");
         // the host read attn_out last layer (the o pack); flush those lines before the NPU rewrites it, or the read-back can
         // return the old first cache line
