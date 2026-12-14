@@ -24,10 +24,13 @@ name: Build and Test
 # its own, beside the NPU tests, on standby: it runs every model nightly, and
 # a pull request only when the shared runners cannot test it (new weights, or
 # a model larger than they hold). Test Windows XRT tests the NPU models.
-# HIPEP runs when every suite does, or when a change reaches an oga-hipep
-# model (the backend, its catalog entries, the frontend of a family that has
-# one, the chat, api and shutdown tests); a change only to the backend or its
-# entries runs no NPU test.
+# HIPEP runs on the nightly and a dispatch, and when a change reaches an
+# oga-hipep model (the backend, its catalog entries, the frontend of a family
+# that has one, the chat, api and shutdown tests, and the shared code and CI
+# on its path: the server, the command line, flm pull, the AutoModel
+# dispatch, chat templates, the Windows build, the npu_test harness; see
+# HIPEP_SHARED in changes.py), not for shared NPU code alone; a change only
+# to the backend or its entries runs no NPU test.
 #
 # A pull request runs only the suites its changes can affect (an ASR-only
 # change runs asr, a d3-only change decision); see .github/script/ci/changes.py.
@@ -828,8 +831,10 @@ jobs:
       variants: HRX-portable
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
 
-  # The models-from-source builds are only tested when the chat suite runs, so
-  # they are only built then. Every product build stages the run's dev-kit
+  # The models-from-source builds are only tested when the change reaches the
+  # Gemma4e engine built from src/detail or what builds it (detect-changes
+  # source; always on the nightly and a dispatch), so they are only built
+  # then. Every product build stages the run's dev-kit
   # files (devkit-stage) when there are any, so each package is what main
   # would ship after the swap.
   build-lin-source-portable:

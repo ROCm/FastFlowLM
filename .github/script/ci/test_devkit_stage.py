@@ -336,7 +336,7 @@ class Selection(StageCase):
         code, text, out = self.stage("--suites", "asr", "--product-families", "d3", "--new-models", "d3:lite",
                                      families="", kernels=["qwen3:0.6b"])
         self.assertEqual(code, 0, text)
-        self.assertEqual(out["suites"], "chat,prefix_cache,decision,asr")
+        self.assertEqual(out["suites"], "chat,prefix_cache,api,decision,asr")
         self.assertEqual(out["hrx-suites"], "chat,prefix_cache,decision,asr")
         self.assertEqual(out["families"], "d3")
         self.assertEqual(out["required"], "d3:lite,qwen3:0.6b")

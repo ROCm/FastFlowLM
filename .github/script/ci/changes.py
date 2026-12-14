@@ -26,15 +26,29 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              model_list.json field outside its model entries, such as
              model_path, gives "all"
   hipep      true when the change can reach an oga-hipep model, which Test
-             Windows HIPEP runs on the GPU (one per family): when every suite
-             runs, or a changed file is oga-hipep code, a GPU catalog entry,
-             the frontend of a family with a GPU entry, or a test of the chat,
-             api and shutdown suites that job runs
+             Windows HIPEP runs on the GPU (one per family): when a changed
+             file is oga-hipep code, a GPU catalog entry, the frontend of a
+             family with a GPU entry, a test of the chat, api and shutdown
+             suites that job runs, or shared code or CI on its path
+             (HIPEP_SHARED: the server, the command line, flm pull, the
+             AutoModel dispatch, chat templates, the Windows build, the
+             npu_test harness), or when the changed files are unknown or
+             none. Not merely because every NPU suite runs: shared NPU code
+             does not reach the GPU
+  source     true when the models-from-source and model-extension builds and
+             their tests can see the change (SOURCE_BUILD and the src/include
+             headers source_build_headers finds): the Gemma4e engine compiled
+             from src/detail, the Gemma4-open bundle and what builds or loads
+             them. Anything else is in the prebuilt-engine packages the other
+             test jobs test. True when the changed files are unknown or none
   new_models comma-separated NPU catalog entries (model ids) the change adds,
              or whose weights it points at another package (name or url):
              entries no runner has yet. The test jobs download them whatever
              their size, outside the pr tier's download budget, and fail if
-             they cannot; only entries an NPU2 (aie2p) runner can run
+             they cannot; only entries an NPU2 (aie2p) runner can run. Each
+             adds every suite of its kind to suites (model_suites: chat,
+             prefix_cache and api for a chat model, asr too with audio; its
+             own suite for a decision, embedding or transcription model)
   hipep_models
              comma-separated oga-hipep entries (model ids) with weights no
              runner has yet: entries the change adds, whose download fields
@@ -755,10 +769,157 @@ GPU_FRONTEND = re.compile(r"^src/(include|common)/AutoModel/")
 GPU_SUITES = {"chat", "api", "shutdown"}
 # Those that test no NPU model, so a change to their tests runs no NPU job.
 GPU_ONLY_SUITES = {"shutdown"}
+# Shared code and CI on the oga-hipep path besides the backend (GPU_ONLY) and
+# the frontends (GPU_FRONTEND): Test Windows HIPEP installs the Windows XRT
+# package (win-build) with the pull request's npu_test harness and sends its
+# requests through the server, which reads their images, templates the chat
+# and hands it to the backend through the AutoModel dispatch; the command
+# line (src/src, src/runner) starts it and flm pull (src/pull) downloads its
+# weights. A change to any of these, or to a src/include header they include
+# directly (the response filters, the prompt caches, routing, JSON, the
+# corelib and device-load interfaces), runs it, whatever the NPU suites;
+# test_changes checks that every such header is here or named as off the GPU
+# path. Other shared code (the NPU runtime and engines' libraries and
+# headers, audio, video, the decision and embedding models, the Linux builds,
+# the dev kit, the CI scripts the unit tests cover) does not reach the GPU,
+# so it no longer runs HIPEP just because it runs every NPU suite.
+HIPEP_SHARED = re.compile(
+    r"^(src/server/"
+    r"|src/src/"
+    r"|src/runner/"
+    r"|src/pull/"
+    r"|src/(common|include)/AutoModel/(?!modeling_)"
+    r"|src/(common|include)/(chat|tokenizer|image)/"
+    r"|src/include/(minja|onnxruntime-genai|utils)/"
+    r"|src/include/(causal_lm|model_list|program_args|base64|model_residency|build_features"
+    r"|wstream_buf|harmony_filter|inkling_filter|prompt_cache|prefix_slot_cache|update|device_load)\.hpp$"
+    r"|src/include/(route|nlohmann|core)/"
+    r"|src/common/utils\.cpp$"
+    r"|src/(CMakeLists\.txt|CMakePresets\.json)$"
+    r"|src/lib/[^/]+$"  # the Windows DLLs every package ships
+    r"|third_party/"
+    r"|\.github/workflows/(build-and-test|win-build)\.yml$"
+    r"|\.github/actions/(win-build|install-package|npu-test|detect-changes)/"
+    r"|\.github/script/npu_test/(?!suites/|assets/|tools/)"
+    r"|\.github/script/ci/setup_windows_deps\.ps1$"
+    r"|\.github/windows-deps/)")
 
 # The extension bundle's own sources: Test Windows HIPEP never builds or loads
 # it, so they run chat (and the extension jobs) without HIPEP.
 EXTENSION_TESTS = re.compile(r"^src/test/model_extension_(gemma4e|consumer)/")
+
+# What the models-from-source and model-extension jobs (build-*-source,
+# build-*-extension-*, test-*-source, test-*-extension-*) build or load that
+# the prebuilt-engine packages do not: the Source variants compile the
+# Gemma4e engine from src/detail (FLM_BUILD_GEMMA4E, src/detail/CMakeLists.txt)
+# into an otherwise ordinary package, and model-extension-build.yml compiles
+# src/detail again, with src/test/model_extension_gemma4e, into the
+# Gemma4-open bundle, against the package's model-extension interface (the
+# only package code it links: AutoModel/model_extension.h through
+# FastFlowLM::ModelExtension) and src/lib's q4_npu_eXpress, mha and aiebu,
+# with the tokenizers and the codecs from third_party/ and src/cmake/, and
+# compiles in the shared chat, image and audio sources its CMakeLists.txt
+# names (source_build_headers finds those and every header the engine and
+# the bundle include). The package then loads it through its model-extension
+# frontend and backend, fed by model_frontend's loader (manifest, paths,
+# catalog overlay) and the --model-extension option (main.cpp, program_args,
+# vm_args); the npu-test action passes that option, win-msi places the SDK
+# the Windows bundle builds against, and build-and-test.yml wires the jobs
+# (conditions, needs, artifact names) from detect-changes' source output.
+# The server, the runtime and every other engine are the same in these
+# packages as in the ones the other test jobs test, so a change to them
+# leaves these jobs out; so does a change to the npu_test harness, which
+# those jobs run too.
+SOURCE_BUILD = re.compile(
+    r"^(src/detail/"
+    r"|src/test/model_extension_(gemma4e|consumer)/"
+    r"|src/schemas/"
+    r"|src/cmake/(FastFlowLMModelExtension[^/]*|FlmAudioCodecs\.cmake|FlmImageCodecs\.cmake)$"
+    r"|src/(CMakeLists\.txt|CMakePresets\.json)$"
+    r"|src/include/models/gemma4e/"
+    r"|src/(include|common)/AutoModel/(modeling_gemma4e(_image|_audio)?\.(hpp|cpp)|model_extension[^/]*"
+    r"|model_frontend\.(hpp|cpp)|model_catalog_overlay\.hpp)$"
+    r"|src/common/AutoEmbeddingModel/model_extension[^/]*$"
+    r"|src/src/main\.cpp$"
+    r"|src/include/(program_args|utils/vm_args)\.hpp$"
+    r"|src/lib/(xrt|hrx)/(lib)?(q4_npu_eXpress|mha|aiebu|aiebu_static)\.(so|dll|lib|a)$"
+    r"|third_party/"
+    r"|\.github/workflows/(build-and-test|lin-build|win-build|model-extension-build)\.yml$"
+    r"|\.github/actions/(lin-build|win-build|win-msi|npu-test|detect-changes)/"
+    r"|\.github/script/ci/setup_windows_deps\.ps1$"
+    r"|\.github/windows-deps/)")
+# The sources whose quoted #includes source_build_headers follows, and the
+# include directories they are compiled with (src/detail/CMakeLists.txt,
+# src/test/model_extension_gemma4e/CMakeLists.txt).
+SOURCE_BUILD_ROOTS = ("src/detail", "src/test/model_extension_gemma4e")
+SOURCE_BUILD_INCLUDE_DIRS = ("src/include", "src/detail")
+QUOTED_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.MULTILINE)
+C_SOURCE = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".inc")
+# The CMake files that name single sources outside SOURCE_BUILD_ROOTS for the
+# engine or the bundle to compile (the bundle's shared chat, image and audio
+# sources; the codecs' lodepng and audio_decoder). ${FLM_SOURCE_DIR} is src/,
+# ${CMAKE_CURRENT_LIST_DIR} the CMake file's own directory.
+SOURCE_BUILD_CMAKE = ("src/detail/CMakeLists.txt", "src/test/model_extension_gemma4e/CMakeLists.txt",
+                      "src/cmake/FlmImageCodecs.cmake", "src/cmake/FlmAudioCodecs.cmake")
+CMAKE_SOURCE = re.compile(r"\$\{(FLM_SOURCE_DIR|CMAKE_CURRENT_LIST_DIR)\}/([^\s\"'()*${}]+)")
+
+
+def cmake_sources(repo: Path = REPO_ROOT) -> list:
+    """The C/C++ files SOURCE_BUILD_CMAKE names one by one, as existing
+    absolute paths (its globs cover SOURCE_BUILD_ROOTS only)."""
+    root = repo.resolve()
+    out = []
+    for rel in SOURCE_BUILD_CMAKE:
+        cmake = root / rel
+        if not cmake.is_file():
+            continue
+        for var, tail in CMAKE_SOURCE.findall(cmake.read_text(encoding="utf-8", errors="replace")):
+            base = root / "src" if var == "FLM_SOURCE_DIR" else cmake.parent
+            hit = Path(os.path.normpath(base / tail))
+            if hit.suffix.lower() in C_SOURCE and hit.is_file():
+                out.append(hit)
+    return out
+
+
+@lru_cache(maxsize=None)
+def source_build_headers(repo: Path = REPO_ROOT) -> frozenset:
+    """The files outside SOURCE_BUILD_ROOTS that the from-source Gemma4e
+    engine and the Gemma4-open bundle compile: the sources SOURCE_BUILD_CMAKE
+    names (cmake_sources) and the quoted #includes of all their sources,
+    followed transitively, each looked up beside the including file and then
+    in SOURCE_BUILD_INCLUDE_DIRS, as the compiler does. Repository paths;
+    empty when the roots are not in the checkout."""
+    root = repo.resolve()
+    dirs = [root / d for d in SOURCE_BUILD_INCLUDE_DIRS]
+    todo = [f for r in SOURCE_BUILD_ROOTS if (root / r).is_dir()
+            for f in (root / r).rglob("*") if f.is_file() and f.suffix.lower() in C_SOURCE]
+    todo += cmake_sources(repo)
+    seen: set = set()
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for name in QUOTED_INCLUDE.findall(text):
+            for base in (path.parent, *dirs):
+                hit = Path(os.path.normpath(base / name))
+                if hit.is_file():
+                    todo.append(hit)
+                    break
+    out = set()
+    for path in seen:
+        try:
+            out.add(path.relative_to(root).as_posix())
+        except ValueError:
+            continue
+    return frozenset(p for p in out if not p.startswith(tuple(r + "/" for r in SOURCE_BUILD_ROOTS)))
+
+
+def reaches_source_build(path: str, repo: Path = REPO_ROOT) -> bool:
+    """Whether the models-from-source or model-extension jobs can see a
+    change to path (see SOURCE_BUILD)."""
+    return bool(SOURCE_BUILD.match(path)) or path in source_build_headers(repo)
 
 # Tests of shared code kept in an engine's test directory, which name no family:
 # test_model_downloader tests src/pull, beside the phi4 corelib tests it came
@@ -810,21 +971,59 @@ TEST_SCOPES = (
 )
 
 
+# Catalog labels ("label") that mark a model no chat suite tests, and the suite
+# that tests it: decision models answer /v1/systemone only (the decision
+# suite), embedding models /v1/embeddings, and transcription models (Whisper,
+# Cohere Transcribe, r2t2) are the server's ASR model, which the asr suite
+# tests (r2t2 through its asr_chat list). Read from the entries, so a new
+# family of such models needs no line here. npu_test/plan.py reads the same
+# labels from `flm list --json`.
+LABEL_SUITES = (("decision", "decision"), ("embeddings", "embedding"), ("transcription", "asr"))
+# The same for the known families of such models, for an entry with no label
+# or a family the given catalog does not list (a removed one, or no catalog at
+# hand).
+NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding",
+                          "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr",
+                          "cohere-transcribe2": "asr"}
+
+
+def entry_suite(entry: dict) -> Optional[str]:
+    """The suite a non-chat catalog entry belongs to (LABEL_SUITES), None for
+    a chat model."""
+    labels = entry.get("label")
+    labels = labels if isinstance(labels, list) else []
+    return next((suite for label, suite in LABEL_SUITES if label in labels), None)
+
+
+def model_suites(entry: dict) -> set:
+    """Every suite one catalog entry needs, by what it is rather than by its
+    family: its labelled suite (LABEL_SUITES) for a decision, embedding or
+    transcription model, else chat, prefix_cache and api, and asr for a chat
+    model with audio. A model the change adds runs them all (new_models)."""
+    kind = entry_suite(entry) or NON_CHAT_FAMILY_SUITES.get(family_of(entry))
+    if kind:
+        return {kind}
+    return {"chat", "prefix_cache", "api"} | ({"asr"} if entry.get("asr") else set())
+
+
 def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
-    """The suites that exercise models of these families."""
+    """The suites that exercise models of these families: each entry's
+    labelled suite (LABEL_SUITES), and the chat suites for its chat models."""
     out = set()
     for fam in families:
-        if fam in ("d3", "d1"):
-            # decision models answer System One requests only, never chat
-            out.add("decision")
-        elif fam == "embed-gemma":
-            out.add("embedding")
-        elif fam in ("whisper-v3", "whisper"):
-            out.add("asr")
-        else:
-            out |= {"chat", "prefix_cache"}
+        fallback = NON_CHAT_FAMILY_SUITES.get(fam)
+        kinds = {entry_suite(e) or fallback for e in catalog.values() if family_of(e) == fam} or {fallback}
+        out |= kinds - {None}
+        if None in kinds:
+            # api too: the OpenAI contract (tools, streaming, usage) goes
+            # through each family's frontend, and npu_test's pr tier adds a
+            # model of every touched family to it (plan.py). Without it an
+            # MTP change broke the api suite on its own family unseen
+            # (#1252, #1347) until an unrelated push ran every suite.
+            out |= {"chat", "prefix_cache", "api"}
             # Chat models with an audio encoder are tested by the asr suite.
-            if any(family_of(e) == fam and e.get("asr") for e in catalog.values()):
+            if any(family_of(e) == fam and e.get("asr") and not (entry_suite(e) or fallback)
+                   for e in catalog.values()):
                 out.add("asr")
     return out
 
@@ -963,6 +1162,9 @@ class Decision:
     suites: Optional[set] = field(default_factory=set)
     # A changed file reaches an oga-hipep model (every suite running does too).
     hipep: bool = False
+    # A changed file reaches the models-from-source or model-extension jobs
+    # (reaches_source_build).
+    source_build: bool = False
     # NPU catalog entries no runner has yet (see new_downloads).
     new_models: list = field(default_factory=list)
     # The oga-hipep entries with weights no runner has yet (new_downloads'
@@ -1029,6 +1231,7 @@ class Decision:
         self.suites = set()
         self.families = set()
         self.hipep = False
+        self.source_build = False
         self.new_models = []
         self.gpu_models = set()
         self.gpu_edit_families = set()
@@ -1052,19 +1255,29 @@ class Decision:
         if self.suites is not None:
             self.suites |= names
 
-    def add_new_downloads(self, path: str, npu: list, gpu: list) -> None:
+    def add_new_downloads(self, path: str, npu: list, gpu: list,
+                          catalog: Optional[dict] = None) -> None:
+        """Models with new weights, tested whatever their size; each NPU one
+        in every suite of its kind (model_suites), not just its family's."""
         self.new_models = sorted(set(self.new_models) | set(npu))
         self.gpu_models |= set(gpu)
         if npu or gpu:
             self.reasons.append(f"{path}: new weights, tested whatever their size: "
                                 + ", ".join(npu + gpu))
+        suites = set()
+        for mid in npu:
+            if catalog and mid in catalog:
+                suites |= model_suites(catalog[mid])
+        if suites:
+            self.add_suites(suites)
 
     def reach_hipep(self, reason: str) -> None:
         self.hipep = True
         self.reasons.append(reason)
 
     def runs_hipep(self) -> bool:
-        return self.run_tests and (self.hipep or self.suites_value() == "all")
+        # Not every suite running: that is any shared NPU code too.
+        return self.run_tests and self.hipep
 
     def devkit_value(self) -> str:
         return ",".join(area for area, _ in DEVKIT_AREAS if area in self.devkit_areas)
@@ -1152,6 +1365,7 @@ class Decision:
         if self.new_models:
             parts.append("new models: " + ", ".join(self.new_models))
         parts.append(hipep)
+        parts.append("models-from-source and extension jobs: " + ("run" if self.source_build else "skipped"))
         if self.gpu_models:
             parts.append("GPU models with new weights: " + ", ".join(sorted(self.gpu_models)))
         if self.gpu_edit_families:
@@ -1174,6 +1388,7 @@ class Decision:
                 # own selection devkit_stage.py adds).
                 "suites": self.suites_value() if self.run_tests else "none",
                 "hipep": str(self.runs_hipep()).lower(),
+                "source": str(self.run_tests and self.source_build).lower(),
                 "new_models": ",".join(self.new_models),
                 "hipep_models": ",".join(sorted(self.gpu_models)),
                 "hipep_families": ",".join(sorted(self.families | self.gpu_edit_families)),
@@ -1576,6 +1791,8 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         engine_libs = engine_library_files(devkit_engines)
     if files is None:
         d.asr_full = True
+        d.source_build = True
+        d.hipep = True
         d.devkit_catalog = True
         d.devkit_areas = set(ALL_DEVKIT_AREAS)
         d.source_areas = set(ALL_DEVKIT_AREAS)
@@ -1588,6 +1805,8 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     if not files:
         # Tests more, as everywhere here, but no bench: the user's rule is to
         # bench only when engine or kernel source changed.
+        d.source_build = True
+        d.hipep = True
         d.reasons.append("no changed files: running the tests anyway; no dev-kit benches")
         return d
 
@@ -1717,6 +1936,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.reasons.append(f"{shipped[0]}{f' and {len(shipped) - 1} more' if len(shipped) > 1 else ''}: "
                          "shipped kernel(s) -> xclbin, rebuilt from the dev kit to compare (nothing staged)")
 
+    source = next((f for f in code if reaches_source_build(f, root)), None)
+    if source is not None:
+        d.source_build = True
+        d.reasons.append(f"{source}: built or loaded by the models-from-source and model-extension jobs")
+
     head_catalog = load_catalog(head_catalog_text)
     gpu_fams = gpu_families(head_catalog)
     xclbin_families = xclbin_folders(head_catalog)
@@ -1769,6 +1993,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     if gpu_code:
         more = f" and {len(gpu_code) - 1} more" if len(gpu_code) > 1 else ""
         d.reach_hipep(f"{gpu_code[0]}{more}: oga-hipep backend, which Test Windows HIPEP tests")
+    shared_gpu = [f for f in code if HIPEP_SHARED.match(f)]
+    if shared_gpu:
+        more = f" and {len(shared_gpu) - 1} more" if len(shared_gpu) > 1 else ""
+        d.reach_hipep(f"{shared_gpu[0]}{more}: shared code or CI on the oga-hipep path (HIPEP_SHARED), "
+                      "which Test Windows HIPEP tests")
 
     if MODEL_LIST in code:
         base_text = git.show("base", MODEL_LIST) if git else None
@@ -1776,14 +2005,16 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         if git is None or not base or not head_catalog:
             d.reasons.append(f"{MODEL_LIST} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_LIST)
+            d.reach_hipep(f"{MODEL_LIST}: its oga-hipep entries may have changed too")
         else:
             fields = catalog_fields_diff(base_text, head_catalog_text)
             if fields:
                 d.reasons.append(f"{MODEL_LIST}: {', '.join(fields)} changed, outside its model entries")
                 d.all_suites(MODEL_LIST)
+                d.reach_hipep(f"{MODEL_LIST}: those fields serve its oga-hipep entries too")
             add_catalog_change(d, MODEL_LIST, *catalog_diff(base, head_catalog), head_catalog,
                                "no family (top-level fields only)")
-            d.add_new_downloads(MODEL_LIST, *new_downloads(base, head_catalog))
+            d.add_new_downloads(MODEL_LIST, *new_downloads(base, head_catalog), head_catalog)
             moved = moved_onto_gpu(base, head_catalog)
             if moved:
                 d.gpu_models |= set(moved)
@@ -1797,10 +2028,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         if diff is None:
             d.reasons.append(f"{MODEL_INFO} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_INFO)
+            d.reach_hipep(f"{MODEL_INFO}: its oga-hipep entries may have changed too")
         else:
             fams, gpu, ids = diff
             add_catalog_change(d, MODEL_INFO, fams, gpu, head_catalog, "no family")
-            d.add_new_downloads(MODEL_INFO, *split_downloads(ids, head_catalog))
+            d.add_new_downloads(MODEL_INFO, *split_downloads(ids, head_catalog), head_catalog)
 
     # A family the head catalog lacks (removed, or never listed) has no model
     # the plan could run.

@@ -84,7 +84,108 @@ class SwapVerified(unittest.TestCase):
         d = changes.decide(list(self.FILES))
         d.skip_for_swap()
         self.assertFalse(d.devkit_stage() or d.bench() or d.runs_hipep())
+        self.assertEqual(d.outputs()["source"], "false")
         self.assertTrue(d.devkit_catalog)
+
+
+class SourceBuild(unittest.TestCase):
+    """The models-from-source and model-extension jobs run only for what they
+    build or load beyond the prebuilt-engine packages (SOURCE_BUILD and the
+    headers source_build_headers finds)."""
+
+    def source(self, *files: str) -> bool:
+        return changes.decide(list(files)).outputs()["source"] == "true"
+
+    def test_the_gemma4e_source_path_runs_them(self):
+        for f in ("src/detail/x.cpp", "src/detail/gemma4e_npu/gemma4e_npu.cpp", "src/detail/CMakeLists.txt",
+                  "src/test/model_extension_gemma4e/model_extension.cpp",
+                  "src/test/model_extension_consumer/provider.c",
+                  "src/schemas/model-extension-manifest-v1.schema.json",
+                  "src/cmake/FastFlowLMModelExtension.cmake", "src/cmake/FastFlowLMModelExtensionConfig.cmake.in",
+                  "src/cmake/FlmImageCodecs.cmake", "src/CMakeLists.txt",
+                  "src/include/models/gemma4e/gemma4e_payload.hpp",
+                  "src/common/AutoModel/modeling_gemma4e.cpp", "src/common/AutoModel/modeling_gemma4e_audio.cpp",
+                  "src/include/AutoModel/modeling_gemma4e.hpp",
+                  "src/common/AutoModel/model_extension_backend.cpp", "src/include/AutoModel/model_extension.h",
+                  "src/common/AutoEmbeddingModel/model_extension_embedding.cpp",
+                  "src/lib/xrt/libq4_npu_eXpress.so", "src/lib/xrt/mha.lib", "src/lib/hrx/libaiebu.a",
+                  # Headers the engine and the bundle compile.
+                  "src/include/npu_utils/npu_utils.hpp", "src/include/typedef.hpp",
+                  "third_party/tokenizers-cpp",
+                  ".github/workflows/lin-build.yml", ".github/workflows/win-build.yml",
+                  ".github/workflows/model-extension-build.yml", ".github/actions/win-build/action.yml",
+                  ".github/script/ci/setup_windows_deps.ps1",
+                  # The shared sources the bundle's CMakeLists.txt compiles in, and the codecs'.
+                  "src/common/chat/chat_gemma4_tools.cpp", "src/common/chat/chat_continue.cpp",
+                  "src/common/image/image_reader.cpp", "src/common/image_process_utils/imageprocAVX512.cpp",
+                  "src/common/audio/audio_decoder.cpp", "src/common/audio_process_utils/audioproc.cpp",
+                  "src/include/lodepng/lodepng.cpp",
+                  # The loader and the --model-extension option that feed the extension.
+                  "src/common/AutoModel/model_frontend.cpp", "src/include/AutoModel/model_frontend.hpp",
+                  "src/include/AutoModel/model_catalog_overlay.hpp", "src/src/main.cpp",
+                  "src/include/program_args.hpp", "src/include/utils/vm_args.hpp",
+                  # The jobs' wiring.
+                  ".github/workflows/build-and-test.yml", ".github/actions/npu-test/action.yml",
+                  ".github/actions/detect-changes/action.yml", ".github/actions/win-msi/action.yml"):
+            with self.subTest(f=f):
+                self.assertTrue(self.source(f))
+
+    def test_other_shared_code_and_other_families_leave_them_out(self):
+        for f in ("src/lib/xrt/libqwen3_npu.so", "src/lib/xrt/qwen3_npu.dll", "src/server/rest_handler.cpp",
+                  "src/server/server.cpp", "src/common/oga/x.cpp", "src/common/AutoModel/modeling_qwen3.cpp",
+                  "src/common/AutoModel/modeling_gemma4e_dflash.cpp", "src/include/models/gemma4e_flash/x.hpp",
+                  "src/lib/xrt/libgemma4e_npu.so", "src/common/whisper/whisper.cpp",
+                  ".github/script/npu_test/suites/chat.py", ".github/script/npu_test/harness.py",
+                  "src/common/utils.cpp", "src/common/chat/chat_parser.cpp",
+                  ".github/workflows/cpu-tests.yml", ".github/actions/install-package/action.yml",
+                  "src/model_list.json", "docs/index.md"):
+            with self.subTest(f=f):
+                self.assertFalse(self.source(f))
+
+    def test_unknown_or_no_files_run_them(self):
+        self.assertEqual(changes.decide(None).outputs()["source"], "true")
+        self.assertEqual(changes.decide([]).outputs()["source"], "true")
+        self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["source"], "true")
+
+    def test_nothing_built_runs_none(self):
+        self.assertEqual(cli("--files", "src/detail/README.md")["source"], "false")
+
+    def test_headers_follow_the_includes(self):
+        headers = changes.source_build_headers(changes.REPO_ROOT)
+        for h in ("src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp", "src/include/AutoModel/model_extension.h",
+                  "src/include/tensor_utils/q4_npu_eXpress.hpp"):
+            with self.subTest(h=h):
+                self.assertIn(h, headers)
+        self.assertFalse([h for h in headers if h.startswith(("src/server/", "src/common/oga/", "src/detail/"))])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src/detail/e").mkdir(parents=True)
+            (root / "src/include/sub").mkdir(parents=True)
+            (root / "src/detail/e/a.cpp").write_text('#include "sub/b.hpp"\n', encoding="utf-8")
+            (root / "src/include/sub/b.hpp").write_text('  #  include "c.hpp"\n', encoding="utf-8")
+            (root / "src/include/sub/c.hpp").write_text("", encoding="utf-8")
+            (root / "src/include/d.hpp").write_text("", encoding="utf-8")
+            self.assertEqual(changes.source_build_headers(root),
+                             {"src/include/sub/b.hpp", "src/include/sub/c.hpp"})
+
+    def test_cmake_named_sources_and_their_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for d in ("src/detail", "src/test/model_extension_gemma4e", "src/common/chat", "src/include/chat",
+                      "src/cmake", "src/include/lodepng"):
+                (root / d).mkdir(parents=True)
+            (root / "src/detail/CMakeLists.txt").write_text("", encoding="utf-8")
+            (root / "src/test/model_extension_gemma4e/CMakeLists.txt").write_text(
+                'add_library(x SHARED\n  "${FLM_SOURCE_DIR}/common/chat/t.cpp"\n'
+                '  "${FLM_SOURCE_DIR}/detail/g/*.cpp"\n  "${FLM_SOURCE_DIR}/gone.cpp")\n', encoding="utf-8")
+            (root / "src/cmake/FlmImageCodecs.cmake").write_text(
+                "target_sources(c INTERFACE ${CMAKE_CURRENT_LIST_DIR}/../include/lodepng/lodepng.cpp)\n",
+                encoding="utf-8")
+            (root / "src/common/chat/t.cpp").write_text('#include "chat/t.hpp"\n', encoding="utf-8")
+            (root / "src/include/chat/t.hpp").write_text("", encoding="utf-8")
+            (root / "src/include/lodepng/lodepng.cpp").write_text("", encoding="utf-8")
+            self.assertEqual(changes.source_build_headers(root),
+                             {"src/common/chat/t.cpp", "src/include/chat/t.hpp", "src/include/lodepng/lodepng.cpp"})
 
 
 class Cli(unittest.TestCase):
@@ -114,7 +215,7 @@ class Cli(unittest.TestCase):
                 self.assertIn("packaging only", out["summary"])
         # Beside code, the code decides.
         out = cli("--files", "debian/control", "src/lib/xrt/libqwen3_npu.so")
-        self.assertEqual((out["suites"], out["hipep"]), ("chat,prefix_cache", "false"))
+        self.assertEqual((out["suites"], out["hipep"]), ("chat,prefix_cache,api", "false"))
         out = cli("--files", "debian/control", "src/server/server.cpp")
         self.assertEqual((out["suites"], out["hipep"]), ("all", "true"))
         # With dev-kit files staged, the staged packages are NPU-tested.
@@ -160,7 +261,7 @@ class Cli(unittest.TestCase):
                              ".github/script/npu_test/harness.py")["suites"], "all")
         # Beside product code, the product code decides.
         out = cli("--files", ".github/workflows/cpu-tests.yml", "src/lib/xrt/libqwen3_npu.so")
-        self.assertEqual((out["run_tests"], out["suites"]), ("true", "chat,prefix_cache"))
+        self.assertEqual((out["run_tests"], out["suites"]), ("true", "chat,prefix_cache,api"))
         # What a Build and Test job reads from src/test keeps its suite.
         for f, suites in (("src/test/openai_api_test/test_errors.py", "api"),
                           ("src/test/d3_video/fixtures/h264.mp4", "decision"),
@@ -399,7 +500,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep",
+                         ["run_tests", "families", "asr_full", "suites", "hipep", "source",
                           "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog",
                           "devkit_areas",
                           "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench",
@@ -414,7 +515,7 @@ class Cli(unittest.TestCase):
             (".github/script/npu_test/assets/d3_goldens.jsonl",): "decision",
             (".github/script/npu_test/suites/serving.py",): "serving",
             ("src/test/openai_api_test/test_errors.py",): "api",
-            ("src/lib/xrt/libqwen3_npu.so",): "chat,prefix_cache",
+            ("src/lib/xrt/libqwen3_npu.so",): "chat,prefix_cache,api",
             # The oga-hipep backend alone runs no NPU suite, only Test Windows HIPEP.
             ("src/common/oga/oga_hipep_backend.cpp",): "none",
             # Nor does shutdown, which tests no NPU model.
@@ -422,8 +523,8 @@ class Cli(unittest.TestCase):
             (".github/script/npu_test/console.py",): "none",
             (".github/script/npu_test/suites/shutdown.py", ".github/script/npu_test/suites/serving.py"):
                 "serving",
-            ("src/test/oga_hipep/test_oga_hipep.cpp", "src/lib/xrt/libqwen3_npu.so"): "chat,prefix_cache",
-            ("src/include/oga/oga_vision.hpp",): "chat,prefix_cache",
+            ("src/test/oga_hipep/test_oga_hipep.cpp", "src/lib/xrt/libqwen3_npu.so"): "chat,prefix_cache,api",
+            ("src/include/oga/oga_vision.hpp",): "chat,prefix_cache,api",
             # The extension bundle, its fixture and schemas: chat runs the extension jobs
             # (the contracts run in cpu-tests.yml: nothing here).
             ("src/test/model_frontend/fake_model_extension.c",): "none",
@@ -432,7 +533,7 @@ class Cli(unittest.TestCase):
             ("src/schemas/model-catalog-overlay-v1.schema.json",): "chat",
             ("src/cmake/FastFlowLMModelExtension.cmake",): "chat",
             # An engine with an audio encoder is also tested by asr.
-            ("src/lib/xrt/libgemma4e_npu.so",): "chat,prefix_cache,asr",
+            ("src/lib/xrt/libgemma4e_npu.so",): "chat,prefix_cache,api,asr",
             ("src/test/openai_api_test/test_errors.py", "src/lib/xrt/libd3_npu.so"): "api,decision",
             # Shared code, or the harness itself, runs everything.
             ("src/server/server.cpp",): "all",
@@ -468,7 +569,48 @@ class Cli(unittest.TestCase):
             (".github/script/npu_test/console.py",): "true",
             (".github/script/npu_test/assets/vision/cat.png",): "true",
             ("src/test/openai_api_test/test_errors.py",): "true",
+            # Shared code and CI on its path (HIPEP_SHARED).
             ("src/server/server.cpp",): "true",
+            ("src/server/rest_handler.cpp",): "true",
+            ("src/src/main.cpp",): "true",
+            ("src/runner/runner.cpp",): "true",
+            ("src/pull/model_downloader.cpp",): "true",
+            ("src/common/AutoModel/automodel.cpp",): "true",
+            ("src/include/AutoModel/model_backend.hpp",): "true",
+            ("src/common/chat/x.cpp",): "true",
+            ("src/include/minja/minja.hpp",): "true",
+            # Headers the server, the command line or the backend include.
+            ("src/include/harmony_filter.hpp",): "true",
+            ("src/include/inkling_filter.hpp",): "true",
+            ("src/include/prompt_cache.hpp",): "true",
+            ("src/include/prefix_slot_cache.hpp",): "true",
+            ("src/include/route/auto_route.hpp",): "true",
+            ("src/include/nlohmann/json.hpp",): "true",
+            ("src/include/update.hpp",): "true",
+            ("src/include/core/corelib_runtime.hpp",): "true",
+            ("src/include/device_load.hpp",): "true",
+            ("src/include/model_list.hpp",): "true",
+            ("src/common/image/image_reader.cpp",): "true",
+            ("src/CMakeLists.txt",): "true",
+            ("src/lib/onnxruntime.dll",): "true",
+            ("third_party/tokenizers-cpp",): "true",
+            (".github/workflows/win-build.yml",): "true",
+            (".github/workflows/build-and-test.yml",): "true",
+            (".github/actions/npu-test/action.yml",): "true",
+            (".github/script/npu_test/harness.py",): "true",
+            (".github/script/npu_test/plan.py",): "true",
+            # Shared NPU code runs every NPU suite, but never reaches the GPU.
+            ("src/lib/xrt/libgemm.so",): "false",
+            ("src/lib/xrt/aiebu_static.lib",): "false",
+            ("src/include/npu_utils/npu_utils.hpp",): "false",
+            ("src/include/buffer.hpp",): "false",
+            ("src/common/npu_device.cpp",): "false",
+            ("src/common/audio/audio_decoder.cpp",): "false",
+            ("src/detail/x.cpp",): "false",
+            ("src/xclbins/README.txt",): "false",
+            (".github/workflows/lin-build.yml",): "false",
+            (".github/actions/lin-build/action.yml",): "false",
+            (".github/script/ci/changes.py",): "false",
             # The qwen3.5 NPU engine, other frontends, other suites, docs.
             ("src/lib/xrt/qwen3_5vl_npu.dll",): "false",
             ("src/common/models/qwen35/core/dev04/a.cpp",): "false",
@@ -481,6 +623,39 @@ class Cli(unittest.TestCase):
         for files, expected in cases.items():
             with self.subTest(files=files):
                 self.assertEqual(cli("--files", *files)["hipep"], expected)
+
+    def test_hipep_shared_covers_what_the_gpu_path_includes(self):
+        """Every src/include file the server, the command line, flm pull or
+        the oga-hipep backend includes directly runs HIPEP, unless it is
+        named here as off the GPU path (the NPU-only models' frontends and
+        audio, the decision and embedding models, the NPU driver header)."""
+        off_gpu = re.compile(r"^src/include/(AutoModel/modeling_|AutoDecisionModel/|AutoEmbeddingModel/"
+                             r"|audio/|whisper/|cohere_asr/|npu_utils/)")
+        root = changes.REPO_ROOT
+        missing = set()
+        for top in ("src/server", "src/src", "src/runner", "src/pull", "src/common/oga", "src/include/oga"):
+            for f in (root / top).rglob("*"):
+                if not (f.is_file() and f.suffix.lower() in changes.C_SOURCE):
+                    continue
+                for name in changes.QUOTED_INCLUDE.findall(f.read_text(encoding="utf-8", errors="replace")):
+                    rel = f"src/include/{name}"
+                    if ((root / rel).is_file() and not off_gpu.match(rel)
+                            and not changes.HIPEP_SHARED.match(rel) and not changes.GPU_ONLY.match(rel)):
+                        missing.add(rel)
+        self.assertEqual(missing, set())
+
+    def test_hipep_no_longer_follows_every_suite(self):
+        """Every NPU suite running (shared NPU code) is no reason on its own;
+        unknown or no changed files still run it."""
+        d = changes.decide(["src/include/npu_utils/npu_utils.hpp"])
+        self.assertEqual((d.suites_value(), d.runs_hipep()), ("all", False))
+        d = changes.decide(["src/include/npu_utils/npu_utils.hpp", "src/server/server.cpp"])
+        self.assertEqual((d.suites_value(), d.runs_hipep()), ("all", True))
+        self.assertTrue(changes.decide(None).runs_hipep())
+        self.assertTrue(changes.decide([]).runs_hipep())
+        self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["hipep"], "true")
+        # Documentation alone still runs nothing.
+        self.assertFalse(changes.decide(["docs/index.md"]).runs_hipep())
 
 
 class Decide(unittest.TestCase):
@@ -508,7 +683,7 @@ class Decide(unittest.TestCase):
         both = json.dumps(head)
         git = FakeGit(base={changes.MODEL_LIST: base}, head={changes.MODEL_LIST: both})
         d = changes.decide([changes.MODEL_LIST], git, both)
-        self.assertEqual((d.families, d.suites_value(), d.runs_hipep()), ({"lfm2"}, "chat,prefix_cache", True))
+        self.assertEqual((d.families, d.suites_value(), d.runs_hipep()), ({"lfm2"}, "chat,prefix_cache,api", True))
         # A removed one still runs HIPEP, but is no model to test.
         git = FakeGit(base={changes.MODEL_LIST: gpu_only}, head={changes.MODEL_LIST: base})
         d = changes.decide([changes.MODEL_LIST], git, base)
@@ -650,6 +825,8 @@ class Decide(unittest.TestCase):
         d = changes.decide([changes.MODEL_LIST], None, catalog(a__b=("A", "qwen3")))
         self.assertTrue(d.run_tests)
         self.assertEqual(d.families, set())
+        # Its oga-hipep entries may have changed too.
+        self.assertTrue(d.runs_hipep())
 
     def test_model_info_change_maps_through_catalog(self):
         cat = catalog(**{"qwen3-core__4b": ("x", "qwen3"), "lfm2__1b": ("y", "lfm2")})
@@ -673,6 +850,66 @@ class Decide(unittest.TestCase):
                 out = cli("--files", f)
                 self.assertEqual((families(out), out["suites"], out["asr_full"]),
                                  ({"r2t2"}, "asr", "true"))
+
+    def test_family_suites_route_by_catalog_label(self):
+        """Decision, embedding and transcription entries go to the suite that
+        tests them, by their label, whatever the family: d1 to decision,
+        r2t2 and cohere-transcribe2 to asr (never chat); chat families to
+        chat, prefix_cache and api, and asr too when one has audio."""
+        real = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        for fams, want in (({"d1"}, {"decision"}), ({"d3"}, {"decision"}),
+                           ({"embed-gemma"}, {"embedding"}), ({"whisper-v3"}, {"asr"}),
+                           ({"r2t2"}, {"asr"}), ({"cohere-transcribe2"}, {"asr"}),
+                           ({"qwen3"}, {"chat", "prefix_cache", "api"}),
+                           ({"gemma4e"}, {"chat", "prefix_cache", "api", "asr"})):
+            with self.subTest(fams=fams):
+                self.assertEqual(changes.family_suites(fams, real), want)
+                # The same without a catalog that lists them.
+                if "chat" not in want:
+                    self.assertEqual(changes.family_suites(fams, {}), want)
+        labelled = {"d9:1b": {"label": ["decision"], "details": {"family": "d9"}},
+                    "mix:a": {"label": ["transcription"], "asr": True, "details": {"family": "mix"}},
+                    "mix:b": {"details": {"family": "mix"}}}
+        self.assertEqual(changes.family_suites({"d9"}, labelled), {"decision"})
+        self.assertEqual(changes.family_suites({"mix"}, labelled), {"asr", "chat", "prefix_cache", "api"})
+        # A model_list.json change to a d1 entry selects decision alone.
+        base = catalog(qwen3__0_6b=("Qwen3-0.6B-NPU2", "qwen3"))
+        head = json.loads(base)
+        head["models"]["d1"] = {"2b": {"name": "D1-2B-NPU2", "label": ["decision"], "details": {"family": "d1"}}}
+        head = json.dumps(head)
+        d = changes.decide([changes.MODEL_LIST], FakeGit(base={changes.MODEL_LIST: base},
+                                                         head={changes.MODEL_LIST: head}), head)
+        self.assertEqual((d.families, d.suites_value(), d.new_models), ({"d1"}, "decision", ["d1:2b"]))
+
+    def test_a_new_model_runs_every_suite_of_its_kind(self):
+        """Not just its family's: a chat model chat, prefix_cache and api
+        (asr too with audio), a decision or embedding model its own suite."""
+        self.assertEqual(changes.model_suites({"details": {"family": "qwen3"}}),
+                         {"chat", "prefix_cache", "api"})
+        self.assertEqual(changes.model_suites({"asr": True, "details": {"family": "gemma4e"}}),
+                         {"chat", "prefix_cache", "api", "asr"})
+        self.assertEqual(changes.model_suites({"label": ["decision"], "details": {"family": "d9"}}), {"decision"})
+        self.assertEqual(changes.model_suites({"details": {"family": "d1"}}), {"decision"})
+        self.assertEqual(changes.model_suites({"label": ["embeddings"], "details": {"family": "e"}}),
+                         {"embedding"})
+        self.assertEqual(changes.model_suites({"label": ["audio", "transcription"], "asr": True,
+                                               "details": {"family": "t"}}), {"asr"})
+        # A chat model with audio added to a family whose other entries are
+        # transcription models: its own suites, not only the family's asr.
+        base = {"model_path": "models", "models": {"mix": {"a": {
+            "name": "A", "label": ["transcription"], "asr": True, "details": {"family": "mix"}}}}}
+        head = json.loads(json.dumps(base))
+        head["models"]["mix"]["chat"] = {"name": "B", "asr": True, "details": {"family": "mix"}}
+        base, head = json.dumps(base), json.dumps(head)
+        d = changes.decide([changes.MODEL_LIST], FakeGit(base={changes.MODEL_LIST: base},
+                                                         head={changes.MODEL_LIST: head}), head)
+        self.assertEqual((d.new_models, d.suites_value()), (["mix:chat"], "chat,prefix_cache,api,asr"))
+        # Republished weights (model_info.json) count as new too.
+        cat = catalog(qwen3__0_6b=("Qwen3-0.6B-NPU2", "qwen3"))
+        git = FakeGit(base={changes.MODEL_LIST: cat, changes.MODEL_INFO: '{"qwen3:0_6b": 1}'},
+                      head={changes.MODEL_LIST: cat, changes.MODEL_INFO: '{"qwen3:0_6b": 2}'})
+        d = changes.decide([changes.MODEL_INFO], git, cat)
+        self.assertEqual((d.new_models, d.suites_value()), (["qwen3:0_6b"], "chat,prefix_cache,api"))
 
     def test_new_models_are_entries_with_new_weights(self):
         base = json.loads(catalog(qwen3__0_6b=("Qwen3-0.6B-NPU2", "qwen3"), lfm2__1b=("LFM2", "lfm2"),
@@ -807,7 +1044,7 @@ class DevKit(unittest.TestCase):
     def test_mixed_keeps_product_rules_for_product_paths(self):
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", "src/lib/xrt/libqwen3_npu.so")
         self.assertEqual((out["run_tests"], out["suites"], out["devkit"], out["devkit_areas"]),
-                         ("true", "chat,prefix_cache", "true", "dll"))
+                         ("true", "chat,prefix_cache,api", "true", "dll"))
         self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
         out = cli("--files", "flm-dev-kit/FLM_Xclbin/MM/Makefile", "src/server/server.cpp")
         self.assertEqual((out["run_tests"], out["suites"], out["devkit_areas"]), ("true", "all", "xclbin"))
@@ -1423,7 +1660,7 @@ class Prebuilts(unittest.TestCase):
         # The real catalog: qwen3.8-dflash2 runs Qwen3.8-27B-NPU2's kernels.
         out = cli("--files", "src/xclbins/Qwen3.8-27B-NPU2/layer.xclbin")
         self.assertEqual(families(out), {"qwen3.8-mtp", "qwen3.8-dflash2"})
-        self.assertEqual(out["suites"], "chat,prefix_cache")
+        self.assertEqual(out["suites"], "chat,prefix_cache,api")
 
     def test_unknown_xclbin_paths_run_every_suite(self):
         for path in ("src/xclbins/No-Such-Model-NPU2/a.xclbin", "src/xclbins/README.txt"):
@@ -1669,9 +1906,10 @@ class HrxPin(unittest.TestCase):
             with self.subTest(path=path):
                 o = self.out(path)
                 self.assertEqual((o["devkit_runtimes"], o["devkit_areas"], o["devkit_stage"]), ("hrx", "dll", "true"))
-                # Every engine family; and every product suite and HIPEP, as before.
+                # Every engine family and every product suite, as before; no
+                # HIPEP: the HRX pin is not in the Windows XRT package.
                 self.assertEqual(devkit_families(o), changes.load_devkit_engines().all_families())
-                self.assertEqual((o["run_tests"], o["suites"], o["hipep"]), ("true", "all", "true"))
+                self.assertEqual((o["run_tests"], o["suites"], o["hipep"]), ("true", "all", "false"))
 
     def test_anything_else_selecting_dll_builds_both(self):
         for other in ("flm-dev-kit/FLM_DLL/detail/qwen2_npu/qwen2_npu.cpp", "flm-dev-kit/FLM_DLL/hrx.mk",
