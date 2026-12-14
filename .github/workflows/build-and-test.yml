@@ -217,6 +217,13 @@ concurrency:
   group: build-and-test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+# Whether the merge queue is live (repository variable; unset is false). Until
+# it is, the pr tier runs the variant cases on every NPU job; after, on the
+# primary variant's only (npu_test/harness.py). An environment variable, so
+# the npu-test action, which cannot read vars, sees it.
+env:
+  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -1200,6 +1207,7 @@ jobs:
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux
+          primary-variant: "true"
 
   test-lin-hrx-portable:
     name: Test Linux HRX portable
@@ -1253,6 +1261,7 @@ jobs:
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux-hrx
+          sensitive: runtime
 
   # Only the engines differ from the XRT portable build, and only the Gemma 4
   # engines are built from source so far.
@@ -1560,6 +1569,7 @@ jobs:
         with:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: windows-xrt
+          sensitive: os
           required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models }}
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}

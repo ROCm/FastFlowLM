@@ -56,6 +56,28 @@ inputs:
     description: Row of asr_eval/expected.json to check WER against (linux, linux-hrx, windows, windows-hrx).
     required: false
     default: ""
+  sensitive:
+    description: >
+      Comma-separated sensitivities (os, runtime) whose cases run on the pr
+      tier whatever their tier: os on the Windows XRT job, runtime on the
+      Linux HRX job (npu_test/harness.py).
+    required: false
+    default: ""
+  primary-variant:
+    description: >
+      "true" on the primary variant's job (Linux XRT), which runs the variant
+      cases on the pr tier once the merge queue is live.
+    required: false
+    default: "false"
+  mq-live:
+    description: >
+      "true" once the merge queue is live: the pr tier then runs the variant
+      cases on the primary variant only. Empty takes the CI_MQ_LIVE
+      environment variable, which build-and-test.yml sets from the
+      repository variable of that name (unset: false). A composite action
+      cannot read vars itself.
+    required: false
+    default: ""
   harness-dir:
     description: >
       Absolute path of a checkout whose .github/script/npu_test to run, with
@@ -143,6 +165,9 @@ runs:
         ASR_FULL: ${{ inputs.asr-full }}
         ASR_KEY: ${{ inputs.asr-expected-key }}
         CLEAN_ENV: ${{ inputs.clean-env }}
+        SENSITIVE: ${{ inputs.sensitive }}
+        PRIMARY_VARIANT: ${{ inputs.primary-variant }}
+        MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}
       run: |
         export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
         args=(--flm-bin "${FLM_BIN}" --label "${LABEL}" --tier "${TIER}" --suites "${SUITES}"
@@ -152,6 +177,10 @@ runs:
               --output-dir "${GITHUB_WORKSPACE}/npu-test-results/${LABEL}")
         [ "${ASR_FULL}" = "true" ] && args+=(--asr-full)
         [ -n "${MODEL_EXTENSION}" ] && args+=(--model-extension "${MODEL_EXTENSION}")
+        # Passed only when set, so a harness-dir from before these options still runs.
+        [ -n "${SENSITIVE}" ] && args+=(--sensitive "${SENSITIVE}")
+        [ "${PRIMARY_VARIANT}" = "true" ] && args+=(--primary-variant)
+        [ "${MQ_LIVE}" = "true" ] && args+=(--mq-live true)
         run=(python3)
         if [ "${CLEAN_ENV}" = "true" ]; then
           keep=()
@@ -191,6 +220,9 @@ runs:
         ASR_FULL: ${{ inputs.asr-full }}
         ASR_KEY: ${{ inputs.asr-expected-key }}
         CLEAN_ENV: ${{ inputs.clean-env }}
+        SENSITIVE: ${{ inputs.sensitive }}
+        PRIMARY_VARIANT: ${{ inputs.primary-variant }}
+        MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}
       run: |
         if (-not $env:FLM_MODEL_PATH) {
           $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
@@ -211,6 +243,10 @@ runs:
         if ($env:MODEL_EXTENSION) {
           $cmdArgs += "--model-extension=$env:MODEL_EXTENSION"
         }
+        # Passed only when set, so a harness-dir from before these options still runs.
+        if ($env:SENSITIVE) { $cmdArgs += "--sensitive=$env:SENSITIVE" }
+        if ($env:PRIMARY_VARIANT -eq 'true') { $cmdArgs += '--primary-variant' }
+        if ($env:MQ_LIVE -eq 'true') { $cmdArgs += '--mq-live=true' }
         if ($env:CLEAN_ENV -eq 'true') {
           $keep = @('Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'OS',
                     'TEMP', 'TMP', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'HOMEDRIVE', 'HOMEPATH',

@@ -359,6 +359,35 @@ class Selection(unittest.TestCase):
             run.parse_args(["--label", "x", "--sensitive", "gpu"])
 
 
+class Plumbing(unittest.TestCase):
+    """The npu-test action and Build and Test hand the selection to run.py."""
+
+    def setUp(self):
+        self.action = (REPO / ".github/actions/npu-test/action.yml").read_text(encoding="utf-8")
+        self.workflow = (REPO / ".github/workflows/build-and-test.yml").read_text(encoding="utf-8")
+
+    def test_the_action_passes_each_option_on_both_systems(self):
+        for name in ("sensitive:", "primary-variant:", "mq-live:"):
+            self.assertIn(f"\n  {name}\n", self.action)
+        self.assertEqual(self.action.count("MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}"), 2)
+        for option in ('--sensitive "${SENSITIVE}"', "--primary-variant)", "--mq-live true",
+                       '"--sensitive=$env:SENSITIVE"', "'--primary-variant'", "'--mq-live=true'"):
+            self.assertIn(option, self.action)
+
+    def test_the_switch_and_the_selectors(self):
+        """CI_MQ_LIVE from the repository variable, off unless it is "true"; os on
+        Windows XRT, runtime on Linux HRX, the primary variant on Linux XRT."""
+        self.assertIn("\nenv:\n  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}\n", self.workflow)
+
+        def with_block(label: str) -> str:
+            start = self.workflow.index(f"          label: {label}\n")
+            return self.workflow[start:self.workflow.index("\n\n", start)]
+        self.assertIn("sensitive: os", with_block("windows-xrt"))
+        self.assertIn("sensitive: runtime", with_block("linux-hrx-portable"))
+        self.assertIn('primary-variant: "true"', with_block("linux-xrt-portable"))
+        self.assertEqual(self.workflow.count("primary-variant:"), 1)
+
+
 class Scanner(unittest.TestCase):
     """The checks themselves, on small sources."""
 
