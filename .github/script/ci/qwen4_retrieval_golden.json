@@ -1,0 +1,239 @@
+{
+  "sources": {
+    "strict": "62bbb98b321c245d133d01437cdc828047f3bf85",
+    "v1": "ef4ad19c588411f68dc4d5d20e09c0ac9c1a930e",
+    "v2": "500ad737cb72a8f572c07a5c070c19158ec36f67"
+  },
+  "facts": [
+    [
+      "oak",
+      "red"
+    ],
+    [
+      "pine",
+      "blue"
+    ]
+  ],
+  "cases": [
+    {
+      "text": "[\"red\",\"blue\"]",
+      "strict": [
+        "pass",
+        [
+          true,
+          true
+        ]
+      ],
+      "v1": [
+        2,
+        true,
+        "ordered_values",
+        true
+      ],
+      "v2": [
+        2,
+        true,
+        "ordered_values",
+        true
+      ]
+    },
+    {
+      "text": "[\"blue\",\"red\"]",
+      "strict": [
+        "semantic_failure",
+        [
+          false,
+          false
+        ]
+      ],
+      "v1": [
+        0,
+        false,
+        "ordered_values",
+        true
+      ],
+      "v2": [
+        0,
+        false,
+        "ordered_values",
+        true
+      ]
+    },
+    {
+      "text": "[\"red\"]",
+      "strict": [
+        "format_failure",
+        [
+          false,
+          false
+        ]
+      ],
+      "v1": [
+        0,
+        false,
+        "unsupported",
+        false
+      ],
+      "v2": [
+        0,
+        false,
+        "unsupported",
+        false
+      ]
+    },
+    {
+      "text": "{\"oak\":\"red\",\"pine\":\"blue\"}",
+      "strict": [
+        "format_failure",
+        [
+          false,
+          false
+        ]
+      ],
+      "v1": [
+        2,
+        true,
+        "key_to_value",
+        false
+      ],
+      "v2": [
+        2,
+        true,
+        "key_to_value",
+        false
+      ]
+    },
+    {
+      "text": "{\"these associations are false\":{\"oak\":\"red\",\"pine\":\"blue\"}}",
+      "strict": [
+        "format_failure",
+        [
+          false,
+          false
+        ]
+      ],
+      "v1": [
+        2,
+        true,
+        "key_to_value",
+        false
+      ],
+      "v2": [
+        2,
+        true,
+        "key_to_value",
+        false
+      ]
+    },
+    {
+      "text": "{\"red\":\"oak\",\"blue\":\"pine\"}",
+      "strict": [
+        "format_failure",
+        [
+          false,
+          false
+        ]
+      ],
+      "v1": [
+        2,
+        true,
+        "value_to_key",
+        false
+      ],
+      "v2": [
+        2,
+        true,
+        "value_to_key",
+        false
+      ]
+    },
+    {
+      "text": "{\"oak\":\"red\",\"oak\":\"blue\"}",
+      "strict": [
+        "format_failure",
+        [
+          false,
+          false
+        ]
+      ],
+      "v1": [
+        0,
+        false,
+        "unsupported",
+        false
+      ],
+      "v2": [
+        0,
+        false,
+        "unsupported",
+        false
+      ]
+    },
+    {
+      "text": "\"[\\\"red\\\",\\\"blue\\\"]\"",
+      "strict": [
+        "format_failure",
+        [
+          false,
+          false
+        ]
+      ],
+      "v1": [
+        0,
+        false,
+        "unsupported",
+        false
+      ],
+      "v2": [
+        2,
+        true,
+        "ordered_values",
+        false
+      ]
+    },
+    {
+      "text": "{\"x\":\"[\\\"red\\\",\\\"blue\\\"]\"}",
+      "strict": [
+        "format_failure",
+        [
+          false,
+          false
+        ]
+      ],
+      "v1": [
+        0,
+        false,
+        "mapping",
+        false
+      ],
+      "v2": [
+        0,
+        false,
+        "mapping",
+        false
+      ]
+    },
+    {
+      "text": "[] extra",
+      "strict": [
+        "format_failure",
+        [
+          false,
+          false
+        ]
+      ],
+      "v1": [
+        0,
+        false,
+        "unsupported",
+        false
+      ],
+      "v2": [
+        0,
+        false,
+        "unsupported",
+        false
+      ]
+    }
+  ]
+}

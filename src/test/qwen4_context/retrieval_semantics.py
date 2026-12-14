@@ -109,7 +109,7 @@ def score_document(value, duplicate_keys, error, expected):
             "output_format_failure": "invalid_json" if error else (None if canonical else "schema_mismatch")}
 
 
-def research_gate(row, evidence, metrics):
+def research_gate(row, evidence, metrics, *, mode_verified=None):
     """Classify one collected arm; operators separately verify reservation and device logs."""
     environmental = "unavailable"
     if row.get("memory_contamination") or row["status"] == "pressure":
@@ -119,9 +119,10 @@ def research_gate(row, evidence, metrics):
     prompt_match = (row.get("context") == row.get("observed_context_capacity") is not None
                     and row.get("requested_prompt_tokens") == row.get("rendered_prompt_tokens")
                     == row.get("prompt_tokens") is not None and row.get("cached_tokens") == 0)
-    mode = row.get("requested_mode")
-    mode_verified = mode == row.get("observed_mode") and (mode == "plain" or (
-        mode == "spec" and ((row.get("speculation") or {}).get("acceptance_length") or 0) > 0))
+    if mode_verified is None:  # Historical v1/v2 gate.
+        mode = row.get("requested_mode")
+        mode_verified = mode == row.get("observed_mode") and (mode == "plain" or (
+            mode == "spec" and ((row.get("speculation") or {}).get("acceptance_length") or 0) > 0))
     finish = evidence.get("finish_reason")
     termination = {"stop": "normal_stop", "length": "output_budget_reached"}.get(finish, "unconfirmed")
     checks = {"environment": environmental == "clean", "complete_response": evidence.get("collection") == "complete",

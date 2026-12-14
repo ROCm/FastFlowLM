@@ -298,3 +298,16 @@ number from a scheduler, a private mount root, or host MemAvailable alone cannot
 a run. Each non-root ancestor must expose current usage, max, high, and memory events.
 Effective headroom is the minimum of host availability and remaining finite max/high
 at each ancestor. A verified global root is not subject to those child controls.
+
+**Frozen semantic progression contract (v3).** Strict, v1 and v2 are historical
+scores, not alternative progression gates. V3 reads one complete JSON document
+(maximum 65,536 UTF-8 bytes and 16 nesting levels). It accepts only a root array
+of strings in fixture order or a root object of direct key-to-string assertions.
+No wrapper, reverse orientation, encoded root/member, or trailing content is
+interpreted. Duplicate keys are ambiguous. Missing, incorrect or extra facts never
+pass. An unsupported representation is unresolved, not demonstrated information
+loss. Schema compliance still requires the canonical array. Only v3 is used for
+semantic progression, subject to operational and environmental qualification.
+Request-scoped stock statistics prove verification even at zero accepted draft
+length; they do not disclose the cycle count or prove target-state equivalence.
+Do not revise this grammar in response to future model output.

@@ -9,6 +9,7 @@ from pathlib import Path
 import qwen4_context as harness
 import retrieval_semantics as semantics
 import retrieval_semantics_v2 as semantics_v2
+import retrieval_semantics_v3 as semantics_v3
 from qwen4_context import Problem, consume_stream
 
 
@@ -95,6 +96,7 @@ def collect(directory, metadata, expected, send, *, facts=None):
         if facts is not None:
             strict_score = sum(evidence["evaluation"]["scores"])
             evidence["retrieval_metrics"] = {**semantics.evaluate(visible, facts), "strict_score": strict_score}
+            evidence["retrieval_metrics_v3"] = {**semantics_v3.evaluate(visible, facts), "strict_score": strict_score}
             evidence["retrieval_metrics_v2"] = {**semantics_v2.evaluate(visible, facts), "strict_score": strict_score}
     except Exception as exc:
         failure = failure or Problem("evaluator_failure", type(exc).__name__)
@@ -182,12 +184,13 @@ def run_synthetic(argv, build_prompt, tokenizer_from_file):
                 row["retrieval_disposition"] = disposition(row, outcome)
                 verdict = {k: row.get(k) for k in ("case_id", "status", "reason", "memory_contamination", "retrieval_disposition")}
                 verdict.update(collection=evidence["collection"], answer=evidence["evaluation"]["classification"])
-                for suffix, evaluator in (("", semantics), ("_v2", semantics_v2)):
+                for suffix, evaluator in (("", semantics), ("_v2", semantics_v2), ("_v3", semantics_v3)):
                     key = "retrieval_metrics" + suffix
                     if key in evidence:
                         row[key] = evidence[key]
                         gate = "retrieval_research_gate" + suffix
                         row[gate] = verdict[gate] = evaluator.research_gate(row, evidence, row[key])
+                verdict["semantic_progression"] = verdict.get("retrieval_research_gate_v3", {}).get("status", "blocked")
                 write_json(directory / "qualification.json", verdict)
         return row
 
