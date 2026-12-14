@@ -216,16 +216,35 @@ int FlockNonBlocking(int fd, int operation) noexcept {
 }
 
 /// \brief the installer lock at `path`, or no descriptor while another process holds it
+/// \note Uninstall removes lock files. A process that opened the file just before that would lock an
+///       inode no path names any more, while the next process creates a new file and locks that one,
+///       so two processes would both hold "the" lock. After locking, check that `path` still names
+///       the file that was locked, and lock the current file when it does not.
 UniqueFd TryLock(const std::filesystem::path& path) {
-    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (fd < 0) throw std::runtime_error("failed to open installer lock '" + Text(path) + "': " + std::strerror(errno));
-    const int err = FlockNonBlocking(fd, LOCK_EX);
-    if (err == 0) return UniqueFd(fd);
-    ::close(fd);
-    if (err != EWOULDBLOCK) {
-        throw std::runtime_error("failed to lock installer lock '" + Text(path) + "': " + std::strerror(err));
+    constexpr int kAttempts = 16;
+    for (int attempt = 0; attempt < kAttempts; ++attempt) {
+        const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0)
+            throw std::runtime_error("failed to open installer lock '" + Text(path) + "': " + std::strerror(errno));
+        const int err = FlockNonBlocking(fd, LOCK_EX);
+        if (err == 0) {
+            struct stat fd_stat{};
+            struct stat path_stat{};
+            if (::fstat(fd, &fd_stat) == 0 && ::lstat(path.c_str(), &path_stat) == 0 &&
+                fd_stat.st_dev == path_stat.st_dev && fd_stat.st_ino == path_stat.st_ino) {
+                return UniqueFd(fd);
+            }
+            ::close(fd);
+            continue;
+        }
+        ::close(fd);
+        if (err != EWOULDBLOCK) {
+            throw std::runtime_error("failed to lock installer lock '" + Text(path) + "': " + std::strerror(err));
+        }
+        return {};
     }
-    return {};
+    throw std::runtime_error("installer lock '" + Text(path) + "' was replaced " + std::to_string(kAttempts) +
+                             " times while locking it");
 }
 
 /// \brief exclusive lock on a managed package's install marker, or no descriptor while a running
@@ -672,38 +691,46 @@ bool UninstallHipEpPackage(const PackageEnvironment& environment, const HipEpIns
     EnsureDirectories(paths.installer_root, "installer root");
     std::vector<std::filesystem::path> lock_files;
     std::vector<UniqueFd> installer_locks;
-    for (const std::string& version : versions) {
+    // The lock files this call created or took are removed while their locks are still held (TryLock
+    // re-checks the path after locking, so a process that raced with the removal locks the new file).
+    // A refused uninstall removes them too, so it leaves nothing behind.
+    const auto drop_installer_locks = [&] {
+        std::error_code remove_error;
+        for (const auto& lock_file : lock_files) std::filesystem::remove(lock_file, remove_error);
+        installer_locks.clear();
+    };
+    const auto lock_installer = [&](const std::string& version) {
         std::filesystem::path lock_file = paths.installer_root / ("lock-" + version);
         UniqueFd lock = TryLock(lock_file);
         if (!lock.valid()) {
-            hooks.log("Another flm process is installing hip-ep " + version +
+            hooks.log("Another flm process is installing or uninstalling hip-ep " + version +
                       ", so nothing was removed. Run `flm uninstall hipep` again when it is done");
             return false;
         }
         lock_files.push_back(std::move(lock_file));
         installer_locks.push_back(std::move(lock));
+        return true;
+    };
+    for (const std::string& version : versions) {
+        if (!lock_installer(version)) {
+            drop_installer_locks();
+            return false;
+        }
     }
 
     // Re-scan under the installer locks in case an install finished just before we acquired them.
     ScanManagedRoot(paths.package_root, runtimes, unowned);
     std::sort(runtimes.begin(), runtimes.end());
     for (const auto& [version, root] : runtimes) {
-        if (versions.insert(version).second) {
-            std::filesystem::path lock_file = paths.installer_root / ("lock-" + version);
-            UniqueFd lock = TryLock(lock_file);
-            if (!lock.valid()) {
-                hooks.log("Another flm process is installing hip-ep " + version +
-                          ", so nothing was removed. Run `flm uninstall hipep` again when it is done");
-                return false;
-            }
-            lock_files.push_back(std::move(lock_file));
-            installer_locks.push_back(std::move(lock));
+        if (versions.insert(version).second && !lock_installer(version)) {
+            drop_installer_locks();
+            return false;
         }
     }
 
     // Refuse before removing anything if a running flm process holds a shared lock on any managed
-    // package. Keep the exclusive usage locks until removal completes so a concurrent flm cannot
-    // open a package while it is being deleted.
+    // package. Keep the exclusive usage locks until the package is out of discovery, so a concurrent
+    // flm cannot open a package while it is being moved.
     std::vector<UniqueFd> usage_locks;
     usage_locks.reserve(runtimes.size());
     for (const auto& [version, root] : runtimes) {
@@ -712,13 +739,15 @@ bool UninstallHipEpPackage(const PackageEnvironment& environment, const HipEpIns
             hooks.log("hip-ep " + version +
                       " is in use by a running flm process, so nothing was removed. Stop that process "
                       "and run `flm uninstall hipep` again");
+            drop_installer_locks();
             return false;
         }
         usage_locks.push_back(std::move(usage_lock));
     }
 
     bool clean = true;
-    for (const auto& [version, root] : runtimes) {
+    for (std::size_t index = 0; index < runtimes.size(); ++index) {
+        const auto& [version, root] = runtimes[index];
         hooks.log("Removing " + Text(root));
         // Rename out of discovery first so concurrent flm processes never see a half-deleted tree.
         EnsureDirectories(paths.staging_root, "installer staging root");
@@ -728,6 +757,12 @@ bool UninstallHipEpPackage(const PackageEnvironment& environment, const HipEpIns
         if (move_error) {
             RemoveTree(root);
         } else {
+            // The package is out of discovery now. Release its usage lock (the open marker) before
+            // deleting it: on NFS, deleting a file this process still holds open leaves a .nfsXXXX file
+            // in its directory, which then cannot be removed, and uninstall would report a failure.
+            // A loader that opened the marker earlier is turned away by AcquireHipEpUsageLock, whose
+            // check finds that the marker's path no longer names the file it locked.
+            usage_locks[index] = UniqueFd();
             RemoveTree(staged);
         }
         std::error_code check_error;
@@ -739,9 +774,8 @@ bool UninstallHipEpPackage(const PackageEnvironment& environment, const HipEpIns
     remove_error.clear();
     std::filesystem::remove_all(paths.staging_root, remove_error);
     if (remove_error) clean = false;
-    for (const auto& lock_file : lock_files) std::filesystem::remove(lock_file, error);
     usage_locks.clear();
-    installer_locks.clear();
+    drop_installer_locks();
     std::filesystem::remove(paths.installer_root, error);
     std::filesystem::remove(paths.package_root, error);
     ReportKept(environment, unowned, hooks);
