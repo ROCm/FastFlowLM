@@ -1076,7 +1076,7 @@ LABEL_SUITES = (("decision", "decision"), ("rerank", "rerank"), ("embeddings", "
 # hand).
 NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding",
                           "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr",
-                          "cohere-transcribe2": "asr", "qwen3-reranker": "rerank"}
+                          "cohere-transcribe2": "asr", "parakeet-tdt-v2": "asr", "qwen3-reranker": "rerank"}
 
 
 # Suites whose pr tier lists no fixed model (an 8B reranker is too big for every
