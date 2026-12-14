@@ -79,7 +79,8 @@ def run(ctx) -> None:
         return
     # The reject-model checks test the server's routing, not the loaded
     # engine: on the pr tier they run with the first text model and the first
-    # vision model only (the full tier runs them with every model).
+    # vision model only (a run that selects the full tier runs them with
+    # every model).
     rejected: set = set()
     try:
         with ctx.server("chat") as server:
@@ -107,7 +108,9 @@ def _reject_non_generation_models(ctx, server, model_id) -> None:
             ("Ollama/embed-gemma:300m", 400, "embedding model"),
             ("no-such-model:missing", 404, "does not exist"),
         ):
-            with ctx.case(NAME, f"reject-model:{path}:{tag}", model_id, server):
+            with ctx.case(NAME, f"reject-model:{path}:{tag}", model_id, server,
+                          tier="variant") as case:
+                case.gate()
                 before = client.get_json("/api/ps")["models"][0]["name"]
                 for stream in (False, True):
                     try:
@@ -151,7 +154,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
         else:
             expect(reply.content.strip(), f"{what}: empty content")
 
-    with ctx.case(NAME, "answer", model.id, server) as case:
+    with ctx.case(NAME, "answer", model.id, server, tier="core") as case:
         if translator:
             prompt, word = _translate_prompt(model.id, TRANSLATE_TEXT), TRANSLATE_WORD
         else:
@@ -173,11 +176,11 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
     if crashed():
         return
     kind = "vision" if model.vlm else "text"
-    if ctx.tier != "pr" or kind not in rejected:
+    if ctx.selects("full", NAME) or kind not in rejected:
         rejected.add(kind)
         _reject_non_generation_models(ctx, server, model.id)
 
-    with ctx.case(NAME, "stream-two-turns", model.id, server) as case:
+    with ctx.case(NAME, "stream-two-turns", model.id, server, tier="core") as case:
         turns = ([_translate_prompt(model.id, t) for t in TRANSLATE_TURNS] if translator
                  else list(TURNS))
         messages = [{"role": "user", "content": turns[0]}]
@@ -204,7 +207,8 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
 
     if crashed():
         return
-    with ctx.case(NAME, "non-stream", model.id, server) as case:
+    with ctx.case(NAME, "non-stream", model.id, server, tier="variant") as case:
+        case.gate()
         prompt = (_translate_prompt(model.id, TRANSLATE_TEXT) if translator
                   else NON_STREAM_PROMPT)
         reply = chat([{"role": "user", "content": prompt}], TURN_TOKENS, stream=False,
@@ -223,7 +227,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
 
     if not model.vlm or crashed():
         return
-    with ctx.case(NAME, "vision", model.id, server) as case:
+    with ctx.case(NAME, "vision", model.id, server, tier="core") as case:
         if model.translation:
             # A translator answers the question with its translation, so the
             # colour word is not a fair check; the photo case still runs.
@@ -237,7 +241,8 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
 
     if crashed():
         return
-    with ctx.case(NAME, "vision-stale", model.id, server) as case:
+    with ctx.case(NAME, "vision-stale", model.id, server, tier="core",
+                  guards="#959: a cached image reused for another of the same size") as case:
         # The red and blue squares are the same size, so they expand to the
         # same tokens: a cache that matches on tokens alone takes a resend
         # with turn 1's image swapped as a hit and answers from the old
@@ -298,8 +303,9 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
 
     if crashed():
         return
-    with ctx.case(NAME, "vision-photo", model.id, server) as case:
-        if (ctx.tier == "pr" and model.family in PR_NO_PHOTO_FAMILIES
+    with ctx.case(NAME, "vision-photo", model.id, server, tier="variant") as case:
+        case.gate()
+        if (not ctx.selects("full", NAME) and model.family in PR_NO_PHOTO_FAMILIES
                 and model.family not in ctx.plan.families):
             skip("pr tier: the photo case of this family runs nightly (vision and vision-stale ran)")
         reply = chat([_image_message(ctx.asset(PHOTO), PHOTO_PROMPT)], TURN_TOKENS)

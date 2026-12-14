@@ -36,6 +36,9 @@ class _FakeCase:
     def __exit__(self, *exc) -> bool:
         return False
 
+    def gate(self) -> None:
+        """Every case is selected here (harness.Case.gate)."""
+
 
 class _FakeServer:
     def __init__(self, log_path: Path, env: dict[str, str] | None = None,

@@ -148,9 +148,14 @@ def _check_usage(reply, report: dict, label: str) -> None:
 
 def _model_cases(ctx, server, model) -> None:
     session = _Session(server, model)
-    later = ("hit-after-switch", "lru-eviction", "cached-matches-cold")
+    # The cases after cold-miss, which skip when it does not pass, and their tiers.
+    later = {"hit-after-switch": "core", "lru-eviction": "variant",
+             "cached-matches-cold": "full"}
 
-    with ctx.case(NAME, "cold-miss", model.id, server) as case:
+    # The snapshot goes to a device buffer, and HRX caches executables by
+    # xclbin digest (#946): runtime-sensitive.
+    with ctx.case(NAME, "cold-miss", model.id, server, tier="core", sensitive=("runtime",),
+                  guards="#946: snapshots in device buffers, executables cached by digest") as case:
         if model.single_turn:
             skip("single-turn model: no conversation to resume")
         reports = {"A1": session.ask("A", probe=True)[1], "B1": session.ask("B")[1]}
@@ -165,13 +170,17 @@ def _model_cases(ctx, server, model) -> None:
                f"B1: slots_used {reports['B1'].get('slots_used')}, expected 2")
     if not case.ok:
         reason = (ctx.results[-1].detail if case.status == "skip" else "needs cold-miss to pass")
-        for name in later:
-            with ctx.case(NAME, name, model.id, server):
+        for name, tier in later.items():
+            with ctx.case(NAME, name, model.id, server, tier=tier) as case:
+                case.gate()
                 skip(reason)
         return
 
     a = session.conversations["A"]
-    with ctx.case(NAME, "hit-after-switch", model.id, server) as case:
+    # Resuming from a snapshot is the check here that depends most on the
+    # backend, so it stays core on every job.
+    with ctx.case(NAME, "hit-after-switch", model.id, server, tier="core", sensitive=("runtime",),
+                  guards="812382ca: restoring a snapshot on the backend") as case:
         a_slot = a.slot
         reply, report = session.ask("A")
         case.data["trace"] = session.trace[-1:]
@@ -183,7 +192,8 @@ def _model_cases(ctx, server, model) -> None:
         expect(reply.content.strip() or reply.reasoning.strip(), "A2: empty reply")
     hit_ok = case.ok
 
-    with ctx.case(NAME, "lru-eviction", model.id, server) as case:
+    with ctx.case(NAME, "lru-eviction", model.id, server, tier="variant") as case:
+        case.gate()
         if not hit_ok:
             skip("needs hit-after-switch to pass")
         if session.boundary_seen:
@@ -205,7 +215,8 @@ def _model_cases(ctx, server, model) -> None:
                f"B2 resumed from B1's slot {b_slot}, which C1 should have evicted as least recently used")
         expect(b2["lookup"] == "miss", f"B2: hit on slot {b2.get('slot')}, expected a miss")
 
-    with ctx.case(NAME, "cached-matches-cold", model.id, server) as case:
+    with ctx.case(NAME, "cached-matches-cold", model.id, server, tier="full") as case:
+        case.gate()
         if not hit_ok:
             skip("needs hit-after-switch to pass")
         # D1 pushes out A's snapshot (least recently used again), so replaying

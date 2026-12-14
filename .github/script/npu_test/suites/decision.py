@@ -133,7 +133,9 @@ def check_model(ctx, server, model: str) -> None:
 # -- cases -------------------------------------------------------------------
 
 def goldens(ctx, server, model: str) -> None:
-    with ctx.case(NAME, "goldens", model, server) as case:
+    # Core and runtime-sensitive: the numeric gate is what differs between runtimes.
+    with ctx.case(NAME, "goldens", model, server, tier="core", sensitive=("runtime",),
+                  guards="d3 answers drifting from the upstream BF16 model") as case:
         # Each d3 size has its own BF16 answers: d3_goldens.jsonl is d3:lite's,
         # d3_goldens_<size>.jsonl the others'.
         size = model.split(":", 1)[-1]
@@ -200,7 +202,7 @@ TYPE_QUESTIONS = {
 
 
 def types(ctx, server, model: str) -> None:
-    with ctx.case(NAME, "types", model, server):
+    with ctx.case(NAME, "types", model, server, tier="core"):
         questions = TYPE_QUESTIONS
         status, body = post(server, {"state": STATE, "questions": questions})
         expect(status == 200, f"status {status}: {brief(body)}")
@@ -215,7 +217,7 @@ def types(ctx, server, model: str) -> None:
 
 
 def two_letter(ctx, server, model: str) -> None:
-    with ctx.case(NAME, "two-letter", model, server):
+    with ctx.case(NAME, "two-letter", model, server, tier="core"):
         criteria = {f"option{i:02d}": f"Option number {i}" for i in range(27)}
         status, body = post(server, {"state": STATE,
                                      "questions": {"q": {"type": "choice", "criteria": criteria}}})
@@ -227,7 +229,8 @@ def two_letter(ctx, server, model: str) -> None:
 
 
 def invalid(ctx, server, model: str) -> None:
-    with ctx.case(NAME, "invalid", model, server):
+    with ctx.case(NAME, "invalid", model, server, tier="variant") as case:
+        case.gate()
         status, body = post(server, {"questions": {"ok": {"type": "noul"}, "bad": {"type": "rank"}}})
         expect(status == 422, f"status {status}: {brief(body)}")
         want = {"detail": {"invalid_questions": {
@@ -237,7 +240,8 @@ def invalid(ctx, server, model: str) -> None:
 
 
 def not_json(ctx, server, model: str) -> None:
-    with ctx.case(NAME, "not-json", model, server):
+    with ctx.case(NAME, "not-json", model, server, tier="variant") as case:
+        case.gate()
         status, body = post(server, b'{"questions": ')
         expect(status == 422, f"status {status}: {brief(body)}")
         expect(str(body.get("detail", "")).startswith("could not read the body as JSON"),
@@ -264,13 +268,14 @@ ANY_QUESTIONS = {
 
 def check_other(ctx, server, model: str) -> None:
     """The checks any decision model passes (see the module docstring)."""
-    with ctx.case(NAME, "goldens", model, server):
+    with ctx.case(NAME, "goldens", model, server, tier="core"):
         warn(f"no upstream goldens for {model} yet: only the contract checks run "
              "(types, invalid, not-json)")
     types_any(ctx, server, model)
     if ctx.tier == "install":
         return
-    with ctx.case(NAME, "invalid", model, server):
+    with ctx.case(NAME, "invalid", model, server, tier="variant") as case:
+        case.gate()
         # Both questions carry their instructions (d1 requires them, and
         # checks them before the type), so only the unknown type is wrong.
         status, body = post(server, {"questions": {
@@ -284,7 +289,7 @@ def check_other(ctx, server, model: str) -> None:
 
 
 def types_any(ctx, server, model: str) -> None:
-    with ctx.case(NAME, "types", model, server):
+    with ctx.case(NAME, "types", model, server, tier="core"):
         status, body = post(server, {"state": STATE, "questions": ANY_QUESTIONS})
         expect(status == 200, f"status {status}: {brief(body)}")
         answers = body.get("answers") or {}
@@ -300,7 +305,8 @@ def types_any(ctx, server, model: str) -> None:
 
 
 def too_long(ctx, server, model: str) -> None:
-    with ctx.case(NAME, "too-long", model, server):
+    with ctx.case(NAME, "too-long", model, server, tier="variant") as case:
+        case.gate()
         status, body = post(server, {"state": "word " * 33000, "questions": {"q": {"type": "noul"}}})
         expect(status == 200, f"status {status}: {brief(body)}")
         answer = (body.get("answers") or {}).get("q", {})
@@ -310,7 +316,7 @@ def too_long(ctx, server, model: str) -> None:
 
 
 def image(ctx, server, model: str) -> None:
-    with ctx.case(NAME, "image", model, server) as case:
+    with ctx.case(NAME, "image", model, server, tier="core") as case:
         status, body = post(server, {"questions": {"bg": BACKGROUND_QUESTION}, "images": [IMAGE]})
         expect(status == 200, f"status {status}: {brief(body)}")
         answer = (body.get("answers") or {}).get("bg", {})
@@ -318,7 +324,8 @@ def image(ctx, server, model: str) -> None:
         case.data["choice"] = answer.get("choice")
         # The image tokens must have reached the prefill, not just the text.
         expect((body.get("usage") or {}).get("input_tokens", 0) > 100, f"usage {body.get('usage')}")
-    with ctx.case(NAME, "image-broken", model, server):
+    with ctx.case(NAME, "image-broken", model, server, tier="variant") as case:
+        case.gate()
         status, body = post(server, {"questions": {"bg": BACKGROUND_QUESTION}, "images": [IMAGE[:120]]})
         expect(status == 422, f"status {status}: {brief(body)}")
         expect(str(body.get("detail", "")).startswith("images[0]: "), f"reply {brief(body)}")
@@ -334,7 +341,7 @@ def box_ok(answer: dict) -> bool:
 def prefix_bidirectional(ctx, server, model: str) -> None:
     """d3:turbo / d3:ultra: what /v1/systemone/models lists is what the build answers."""
     entry = None
-    with ctx.case(NAME, "models", model, server) as case:
+    with ctx.case(NAME, "models", model, server, tier="core") as case:
         data = server.client.get_json("/v1/systemone/models", timeout=30).get("data") or []
         expect(data and isinstance(data[0], dict), f"no model entry: {data!r}"[:200])
         entry = data[0]
@@ -344,7 +351,10 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
         return
     listed = entry.get("question_types") or []
 
-    with ctx.case(NAME, "box", model, server):
+    # The checks of d3:turbo and d3:ultra's own features, below, are full:
+    # the nightly runs both models, a pull request neither unless it changes d3.
+    with ctx.case(NAME, "box", model, server, tier="full") as case:
+        case.gate()
         # Listed: the engine returns the four hidden rows a box reads. Not
         # listed: refused inline, the rest of the request still answered.
         status, body = post(server, {"state": STATE, "questions": {
@@ -359,7 +369,8 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
             expect(answer.get("error") == "invalid_question"
                    and answer.get("reason") == "box_unsupported", f"answer {brief(answer)}")
 
-    with ctx.case(NAME, "state-once-usage", model, server) as case:
+    with ctx.case(NAME, "state-once-usage", model, server, tier="full") as case:
+        case.gate()
         # The state block is prefilled once, however many questions share it.
         long_state = "The customer wrote: " + "the parcel is late, again. " * 40
         one = {"q1": {"type": "noul", "instructions": "Is the customer upset?"}}
@@ -374,7 +385,8 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
         expect(0 < n1 < n4 < 4 * n1, f"input_tokens 1 question {n1}, 4 questions {n4}")
 
     if "box" in listed:
-        with ctx.case(NAME, "box-image", model, server):
+        with ctx.case(NAME, "box-image", model, server, tier="full") as case:
+            case.gate()
             status, body = post(server, {"state": "A small test picture.", "images": [IMAGE],
                                          "questions": {"b": {"type": "box",
                                                              "instructions": "The yellow rectangle"}}})
@@ -384,7 +396,8 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
             expect((body.get("usage") or {}).get("input_tokens", 0) > 100, f"usage {body.get('usage')}")
 
     if entry.get("assets"):
-        with ctx.case(NAME, "assets", model, server):
+        with ctx.case(NAME, "assets", model, server, tier="full") as case:
+            case.gate()
             status, body = post(server, {"state": "Picture: <pic>", "assets": {"<pic>": IMAGE},
                                          "questions": {"bg": BACKGROUND_QUESTION}})
             expect(status == 200, f"status {status}: {brief(body)}")
@@ -393,7 +406,12 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
             expect((body.get("usage") or {}).get("input_tokens", 0) > 100, f"usage {body.get('usage')}")
 
     if "track" in listed:
-        with ctx.case(NAME, "track", model, server) as case:
+        # FFmpeg is loaded at run time (LoadLibraryA, a path joined with
+        # backslashes), and only Windows XRT has it: os-sensitive, so the
+        # Windows XRT job runs it whatever the tier.
+        with ctx.case(NAME, "track", model, server, tier="full", sensitive=("os",),
+                      guards="FFmpeg found through LoadLibraryA and the DLL search path") as case:
+            case.gate()
             # A track question needs an encoded video (a frame list is only read
             # by plain questions).
             clip = ctx.repo_root / TRACK_CLIP
@@ -415,7 +433,8 @@ def prefix_bidirectional(ctx, server, model: str) -> None:
                        and 0.0 <= m["visible"] <= 1.0 for m in moments),
                    f"bad track entries: {json.dumps(moments)[:200]}")
 
-    with ctx.case(NAME, "long-context", model, server):
+    with ctx.case(NAME, "long-context", model, server, tier="full") as case:
+        case.gate()
         # Refused exactly when the model entry says long_context is unavailable.
         status, body = post(server, {"state": STATE, "long_context": True,
                                      "questions": {"q": {"type": "noul"}}})
