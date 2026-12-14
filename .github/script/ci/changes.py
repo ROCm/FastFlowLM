@@ -275,6 +275,10 @@ MODEL_INFO = "src/model_info.json"
 # devkit_swap.py TRAILER_RUN: marks a swap commit (after_swap).
 SWAP_TRAILER = "Devkit-Swap-Run"
 
+# The path tables below also live in .github/ci/manifest.yml, which
+# ci_select.py runs in shadow until it replaces them: change a rule here and
+# there together (test_select.py fails when the two decide a path apart).
+
 # Files that are never built, packaged or read by a test. A change made only
 # of these skips the NPU tests. LICENSE_*.txt and THIRD_PARTY_NOTICES.txt are
 # not here: the packages ship them.

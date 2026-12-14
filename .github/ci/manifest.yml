@@ -158,6 +158,7 @@ rules:
   - {paths: [".github/script/npu_test/suites/prefix_cache.py"], impact: suite, suites: [prefix_cache]}
   - {paths: [".github/script/npu_test/suites/api.py"], impact: suite, suites: [api]}
   - {paths: [".github/script/npu_test/suites/embedding.py"], impact: suite, suites: [embedding]}
+  - {paths: [".github/script/npu_test/suites/rerank.py"], impact: suite, suites: [rerank]}
   - {paths: [".github/script/npu_test/suites/decision.py", ".github/script/npu_test/assets/d3_goldens*.jsonl"],
      impact: suite, suites: [decision]}
   # The shutdown suite runs on Test Windows HIPEP only (also: hipep).
@@ -378,6 +379,7 @@ capabilities_to_suites:
   audio_in: [asr]
   transcribe: [asr]
   embedding: [embedding]
+  rerank: [rerank]
   decision: [decision]
 
 # Known flaky cases skipped on a pull request: at most 10, each
