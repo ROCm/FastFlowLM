@@ -255,7 +255,7 @@ void TestUninstallRefusesWhileAnotherProcessInstallsOrUninstalls() {
 }
 
 void TestConcurrentUninstallsRemoveEverythingOnce() {
-    for (int round = 0; round < 3; ++round) {
+    for (int round = 0; round < 20; ++round) {
         Fixture fixture;
         fixture.Install();
         std::vector<pid_t> children;
@@ -267,6 +267,9 @@ void TestConcurrentUninstallsRemoveEverythingOnce() {
                     auto hooks = fixture.hooks();
                     hooks.log = [](std::string_view) {};
                     ::_exit(flm::oga::UninstallHipEpPackage(fixture.environment(), hooks) ? 0 : 1);
+                } catch (const std::exception& error) {
+                    std::cerr << "  child exception: " << error.what() << "\n";
+                    ::_exit(2);
                 } catch (...) {
                     ::_exit(2);
                 }
@@ -283,8 +286,78 @@ void TestConcurrentUninstallsRemoveEverythingOnce() {
         }
         REQUIRE(removed_or_found_nothing >= 1);
         REQUIRE(!fs::exists(fixture.root / "hip-ep"));
+        REQUIRE(!fs::exists(fixture.root / "hip-ep-install"));
         REQUIRE(fixture.LockFiles().empty());
     }
+}
+
+void TestInstallRecoversWhenUninstallRemovesInstallerDir() {
+    Fixture fixture;
+    fixture.Install();
+    const fs::path installer_root = fixture.root / "hip-ep-install";
+    const fs::path lock_file = installer_root / "lock-9.9.9";
+    const int fd = ::open(lock_file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    REQUIRE(fd >= 0);
+    REQUIRE(::flock(fd, LOCK_EX | LOCK_NB) == 0);
+    // Simulate an uninstall that removed the package and is about to remove hip-ep-install.
+    fs::remove_all(fixture.root / "hip-ep");
+
+    int waiting_pipe[2];
+    if (::pipe(waiting_pipe) != 0) {
+        ::close(fd);
+        REQUIRE(false);
+    }
+    const pid_t child = ::fork();
+    if (child < 0) {
+        ::close(fd);
+        ::close(waiting_pipe[0]);
+        ::close(waiting_pipe[1]);
+        REQUIRE(false);
+    }
+    if (child == 0) {
+        ::close(fd);
+        ::close(waiting_pipe[0]);
+        try {
+            auto hooks = fixture.hooks();
+            hooks.lock_poll = std::chrono::milliseconds(20);
+            hooks.log = [&](std::string_view text) {
+                if (waiting_pipe[1] >= 0 && text.find("Waiting for another FLM process") != std::string_view::npos) {
+                    const char byte = 'w';
+                    if (::write(waiting_pipe[1], &byte, 1) != 1) ::_exit(3);
+                    ::close(waiting_pipe[1]);
+                    waiting_pipe[1] = -1;
+                }
+            };
+            const auto package = flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks);
+            ::_exit(fs::is_regular_file(package.bin / "libonnxruntime-genai.so") ? 0 : 4);
+        } catch (const std::exception& error) {
+            std::cerr << "  child exception: " << error.what() << "\n";
+            ::_exit(2);
+        } catch (...) {
+            ::_exit(2);
+        }
+    }
+    ::close(waiting_pipe[1]);
+    char byte = 0;
+    const ssize_t got = ::read(waiting_pipe[0], &byte, 1);
+    ::close(waiting_pipe[0]);
+
+    // Finish uninstall cleanup while the installer child is polling TryLock(): remove cache,
+    // staging, lock file, and the entire hip-ep-install directory.
+    std::error_code remove_error;
+    fs::remove_all(installer_root / "cache", remove_error);
+    fs::remove_all(installer_root / "staging", remove_error);
+    fs::remove(lock_file, remove_error);
+    ::close(fd);
+    fs::remove(installer_root, remove_error);
+
+    int status = 0;
+    ::waitpid(child, &status, 0);
+    REQUIRE(got == 1 && byte == 'w');
+    REQUIRE(WIFEXITED(status));
+    REQUIRE(WEXITSTATUS(status) == 0);
+    REQUIRE(fs::is_regular_file(fixture.managed() / "lib" / "libonnxruntime-genai.so"));
+    REQUIRE(flm::oga::AcquireHipEpUsageLock(fixture.managed() / "lib").held());
 }
 
 void TestInstallAfterUninstallWorks() {
@@ -492,6 +565,7 @@ int main() {
         {"uninstall refuses while another process installs or uninstalls",
          TestUninstallRefusesWhileAnotherProcessInstallsOrUninstalls},
         {"concurrent uninstalls remove everything once", TestConcurrentUninstallsRemoveEverythingOnce},
+        {"install recovers when uninstall removes installer dir", TestInstallRecoversWhenUninstallRemovesInstallerDir},
         {"install after uninstall works", TestInstallAfterUninstallWorks},
         {"usage lock falls back when flock is unsupported", TestUsageLockFallsBackWhenFlockIsUnsupported},
         {"usage lock falls back on non-ENOENT open errors", TestUsageLockFallsBackOnNonEnoentOpenErrors},
