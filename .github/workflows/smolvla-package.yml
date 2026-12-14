@@ -27,6 +27,14 @@ jobs:
           git sparse-checkout disable || true
           git log --oneline -1
           ls flm-dev-kit/FLM_Pybind/SmolVLA/packaging
+      # The newest Build and Test run on main (a push, the nightly or a
+      # dispatch of this repository, not a pull request from a branch named
+      # main) whose devkit-xclbins-main assemble job succeeded and whose
+      # devkit-xclbins artifact (every assigned kernel, SmolVLA's included;
+      # kept 7 days) is still there. The run's own conclusion does not
+      # matter: the nightly, which builds every kernel, often fails on a
+      # product test, and a push builds the kernels only when it touches
+      # them (build-and-test.yml devkit-xclbins-main).
       - name: Find the bitstream run
         id: xr
         shell: bash
@@ -37,14 +45,27 @@ jobs:
           set -euo pipefail
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os, urllib.request
+          repo = os.environ["GITHUB_REPOSITORY"]
           def get(u):
-              r = urllib.request.Request("https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + u,
+              r = urllib.request.Request("https://api.github.com/repos/" + repo + u,
                                          headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"})
               return json.load(urllib.request.urlopen(r))
+          def assembled(run_id):
+              page = 1
+              while True:
+                  jobs = get("/actions/runs/%d/jobs?filter=latest&per_page=100&page=%d" % (run_id, page))["jobs"]
+                  if any(j["name"] == "devkit-xclbins-main / assemble" and j["conclusion"] == "success" for j in jobs):
+                      return True
+                  if len(jobs) < 100:
+                      return False
+                  page += 1
           run = os.environ.get("INPUT_RUN", "").strip()
           if not run:
-              for r in get("/actions/workflows/build-and-test.yml/runs?branch=main&status=success&per_page=20")["workflow_runs"]:
-                  if any(a["name"] == "devkit-xclbins" and not a["expired"] for a in get("/actions/runs/%d/artifacts?per_page=100" % r["id"])["artifacts"]):
+              for r in get("/actions/workflows/build-and-test.yml/runs?branch=main&status=completed&per_page=30")["workflow_runs"]:
+                  if r["event"] not in ("push", "schedule", "workflow_dispatch") or (r.get("head_repository") or {}).get("full_name") != repo:
+                      continue
+                  if any(a["name"] == "devkit-xclbins" and not a["expired"] for a in get("/actions/runs/%d/artifacts?per_page=100" % r["id"])["artifacts"]) \
+                          and assembled(r["id"]):
                       run = str(r["id"]); break
           assert run, "no run with a devkit-xclbins artifact"
           print("run=" + run)

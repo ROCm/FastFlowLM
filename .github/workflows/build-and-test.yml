@@ -47,9 +47,9 @@ name: Build and Test
 # one only under flm-dev-kit/ runs no product suite of its own, the dev-kit
 # checks (devkit-static), and the dev-kit engine builds (devkit-engines) when
 # it selects the dll area and the kernel builds (devkit-xclbins) when it
-# selects the xclbin area. Pushes to main, the nightly and dispatches build
-# the dev kit too (devkit-engines-main, devkit-xclbins-main), which no
-# product job waits for.
+# selects the xclbin area. The nightly builds the whole dev kit too
+# (devkit-engines-main, devkit-xclbins-main), and so do dispatches and the
+# pushes to main that select the area, which no product job waits for.
 #
 # Dev-kit staging: on a pull request whose dev-kit engine or kernel source
 # changed (changes.py devkit_stage), devkit-stage puts what those builds
@@ -405,11 +405,17 @@ jobs:
   # callers that never run in the same run. devkit-engines: on a pull
   # request that selects the dll dev-kit area, and on the dev-kit full
   # refresh; devkit-stage, and so the product builds, wait for it.
-  # devkit-engines-main: on every push to main and nightly run (so main
-  # stays green), and a dispatch that selects the area; nothing waits for
-  # it, so those runs' product builds start at once. Not for a release: the
-  # dev kit ships in no package. packages: read pulls the build-environment
-  # container.
+  # devkit-engines-main: on every nightly run (so main stays green), and on
+  # a push to main or a dispatch that selects the area (a dispatch has no
+  # diff, so it selects every area: a manual run still builds everything);
+  # nothing waits for it, so those runs' product builds start at once. A
+  # push that selects no dll area (most of them) skips it: the engines
+  # built from that commit are the ones the previous run built, and no job
+  # of a push run reads devkit-libs-* (devkit-bench-nightly runs on the
+  # schedule only, devkit-stage and devkit_swap.py read the pull request's
+  # devkit-engines, and summary counts a skipped job as passed). Not for a
+  # release: the dev kit ships in no package. packages: read pulls the
+  # build-environment container.
   devkit-engines:
     needs: changes
     if: >-
@@ -431,7 +437,6 @@ jobs:
       ${{ !inputs.release && github.event_name != 'pull_request'
       && needs.changes.outputs.devkit-full-refresh != 'true'
       && (github.event_name == 'schedule'
-          || (github.event_name == 'push' && github.ref == 'refs/heads/main')
           || contains(format(',{0},', needs.changes.outputs.devkit-areas), ',dll,')) }}
     permissions:
       contents: read
@@ -446,10 +451,15 @@ jobs:
   # and head; a replaced src/xclbins/<folder>/<slot> rebuilds the artifact
   # assigned to that slot, only to compare it), and on the dev-kit full
   # refresh every kernel the product ships (assigned); devkit-stage waits
-  # for it. devkit-xclbins-main: on every push to main, every kernel the
-  # product ships (assigned); nightly, every build (all); on a dispatch that
-  # selects the area (no base to diff), assigned; nothing waits for it. Not
-  # for a release. packages: read pulls the image from GHCR.
+  # for it. devkit-xclbins-main: nightly, every build (all); on a push to
+  # main or a dispatch that selects the xclbin area (a dispatch selects
+  # every area), every kernel the product ships (assigned); nothing waits
+  # for it. A push that selects no xclbin area skips it, as the engines
+  # above. Its devkit-xclbins artifact is read by smolvla-package.yml (the
+  # SmolVLA bitstreams), which takes the newest run on main whose
+  # devkit-xclbins-main assemble job succeeded, the nightly's included
+  # (whose other jobs may have failed), so it is never more than a day old.
+  # Not for a release. packages: read pulls the image from GHCR.
   devkit-xclbins:
     needs: changes
     if: >-
@@ -472,7 +482,6 @@ jobs:
       ${{ !inputs.release && github.event_name != 'pull_request'
       && needs.changes.outputs.devkit-full-refresh != 'true'
       && (github.event_name == 'schedule'
-          || (github.event_name == 'push' && github.ref == 'refs/heads/main')
           || contains(format(',{0},', needs.changes.outputs.devkit-areas), ',xclbin,')) }}
     permissions:
       contents: read

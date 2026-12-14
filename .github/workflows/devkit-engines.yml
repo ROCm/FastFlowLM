@@ -23,8 +23,9 @@ name: Dev-kit engines
 # on the runner's CPU. The jobs are independent: one failing does not cancel
 # the others. Nothing here runs on a self-hosted runner.
 #
-# Build and Test (build-and-test.yml) calls this when a change selects the
-# dev kit's dll area, and on every push to main and nightly run. runtimes
+# Build and Test (build-and-test.yml) calls this when a pull request, a push
+# to main or a dispatch selects the dev kit's dll area, and on every nightly
+# run. runtimes
 # narrows the jobs to one runtime's: "hrx" when only the pinned HRX package
 # (hrx-integration/) changed, which no XRT build reads (changes.py HRX_PIN);
 # the XRT jobs are then skipped, so no rebuilt XRT library is staged.
