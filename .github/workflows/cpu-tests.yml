@@ -392,6 +392,22 @@ jobs:
           cmake --build build-local-model-oga -j"$(nproc)"
           ctest --test-dir build-local-model-oga --output-on-failure
 
+  # Linux hip-ep installer: the usage lock that makes `flm uninstall hipep` refuse while a running flm has the
+  # runtime loaded, lock release when that process dies, concurrent uninstalls, and what an uninstall leaves
+  # behind. The OGA libraries are empty files and the download is a stub: no GPU, no network.
+  oga-hipep-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the Linux hip-ep installer test
+        run: |
+          cmake -S src/test/oga_hipep_linux -B build-oga-hipep-linux -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-oga-hipep-linux -j"$(nproc)"
+          ctest --test-dir build-oga-hipep-linux --output-on-failure
+
   # --think / --tools on the command line: the on/off parser, and parse_options refusing a flag without --model-dir.
   # Needs Boost program_options. The headers and library live under .ci-cache, same as the other
   # caches in this repo (actions/cache, pinned), so a hit does not apt-get install them again.
