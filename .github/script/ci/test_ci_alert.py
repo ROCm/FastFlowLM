@@ -84,6 +84,8 @@ class Parse(unittest.TestCase):
         self.assertIn("test_every_case_declares_a_tier", fs[0].detail)
         self.assertEqual([(f.suite, f.model) for f in ca.parse_log("Test Windows XRT", log)],
                          [("api", "lfm2.5-tk:1.2b")])
+        self.assertEqual([(f.suite, f.model) for f in ca.parse_log("Install test Linux XRT .deb", log)],
+                         [("api", "lfm2.5-tk:1.2b")])
 
     def test_compiler_error(self):
         fs = ca.parse_log("Build", TS + "src/a.cpp(12): error C2065: 'x': undeclared identifier", "Build")

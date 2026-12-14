@@ -179,12 +179,13 @@ def normalize(text: str, keep: Optional[re.Pattern] = None) -> str:
 
 
 def npu_test_job(job: str) -> bool:
-    """Whether a job runs the NPU tests (npu_test prints FAIL case lines).
-    Only there is "FAIL <suite>/<case> [<model>]" a case: the changes job's
+    """Whether a job runs the NPU tests (npu_test prints FAIL case lines):
+    the Test ... jobs and the Install test ... jobs (tier install). Only
+    there is "FAIL <suite>/<case> [<model>]" a case: the changes job's
     unit tests print such lines as fixtures (test_known_failures does), and
     reading them as cases filed main's red changes job under an old NPU
     issue (four runs after #1327)."""
-    return job.startswith("Test ")
+    return job.startswith(("Test ", "Install test "))
 
 
 def parse_log(job: str, text: str, step: str = "") -> list:
