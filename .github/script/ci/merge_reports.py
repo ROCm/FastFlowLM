@@ -11,15 +11,19 @@ Build and Test's summary job runs it on every run (its Summarize step, before
 Verdict): test_merge_reports.py tests it, on reports the npu_test harness
 writes, so a change to it alone runs no NPU test (changes.py).
 
-It also compares each pr-tier report's suite times with .github/ci/budgets.yml
-and warns (a section of the summary and a ::warning annotation) when a suite
-uses the budget's warn_at share or more. It never fails the run.
+Once the merge queue is live (CI_MQ_LIVE, or --check-budgets), it also
+compares each pr-tier report's suite times with .github/ci/budgets.yml and
+warns (a section of the summary and a ::warning annotation) when a suite
+uses the budget's warn_at share or more. It never fails the run. The
+budgets are what the merge queue's PR shards aim for, so before it today's
+whole-suite PR jobs would only trip them on every run.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -69,6 +73,24 @@ def scalar(text: str):
     return text
 
 
+def timed_results(report: dict, suite: str, budget: dict) -> list[dict]:
+    """The results a suite's time is the sum of.
+
+    Only the harness's own cases when the report names their tiers: a
+    suite may also record what a case's script reported, one result per
+    line of its output (the api suite's run_all.py cases, inside the
+    openai_api_test case's time), which would count that time twice.
+    leave_out names cases (comma-separated) a suite records that its budget
+    is not for, such as asr_chat's chat-audio under asr.
+    """
+    left_out = {c.strip() for c in str(budget.get("leave_out") or "").split(",") if c.strip()}
+    results = [r for r in report["results"]
+               if r["suite"] == suite and r["case"] not in left_out]
+    if any(r.get("tier") for r in results):
+        results = [r for r in results if r.get("tier")]
+    return results
+
+
 def budget_rows(reports: list, budgets: dict) -> list[dict]:
     """The pr-tier suites at or over warn_at of their budget, one row per job and suite."""
     warn_at = budgets.get("warn_at", 0.9)
@@ -77,7 +99,7 @@ def budget_rows(reports: list, budgets: dict) -> list[dict]:
         if report.get("tier") != "pr":
             continue
         for suite, budget in (budgets.get("suites") or {}).items():
-            results = [r for r in report["results"] if r["suite"] == suite]
+            results = timed_results(report, suite, budget)
             if not results:
                 continue
             seconds = sum(r.get("seconds") or 0.0 for r in results)
@@ -118,6 +140,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--budgets", type=Path, default=BUDGETS,
                         help="Suite time budgets (default: .github/ci/budgets.yml).")
+    parser.add_argument("--check-budgets", action="store_true",
+                        default=os.environ.get("CI_MQ_LIVE") == "true",
+                        help="Warn on the suites over their budgets (default: when "
+                             "$CI_MQ_LIVE is true, the merge queue live).")
     args = parser.parse_args(argv)
 
     reports = []
@@ -169,7 +195,8 @@ def main(argv: list[str] | None = None) -> int:
 
         # A broken budgets file must not cost the summary, which gates a release.
         try:
-            budgets = load_budgets(args.budgets) if args.budgets.is_file() else {}
+            budgets = (load_budgets(args.budgets)
+                       if args.check_budgets and args.budgets.is_file() else {})
         except (OSError, ValueError) as exc:
             print(f"::warning title=NPU time budgets::cannot read {args.budgets.name}: {exc}",
                   file=sys.stderr)

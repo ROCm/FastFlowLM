@@ -11,10 +11,12 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -37,6 +39,10 @@ class Merge(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
+        # Build and Test's own CI_MQ_LIVE would decide whether budgets are checked.
+        env = mock.patch.dict(os.environ, {"CI_MQ_LIVE": ""})
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -167,10 +173,43 @@ class Budgets(unittest.TestCase):
     def timed(self, suite, *seconds, model="m:1b") -> list:
         return [dict(res(suite, PASS, case=f"c{i}", model=model), seconds=s) for i, s in enumerate(seconds)]
 
+    def run_merge(self, *extra: str) -> tuple[int, str, str]:
+        return Merge.run_merge(self, "--check-budgets", *extra)
+
+    def test_checked_only_once_the_merge_queue_is_live(self):
+        self.put("a", report("A", ["chat"], self.timed("chat", 900)))
+        for live, checked in (("", False), ("false", False), ("true", True)):
+            with self.subTest(live=live), mock.patch.dict(os.environ, {"CI_MQ_LIVE": live}):
+                rc, text, err = Merge.run_merge(self)
+                self.assertEqual(rc, 0)
+                self.assertEqual("### Suite time budgets" in text, checked)
+                self.assertEqual("::warning" in err, checked)
+
+    def test_a_scripts_own_cases_are_not_counted_twice(self):
+        """api records run_all.py's lines (no tier) inside openai_api_test's time."""
+        api = [dict(res("api", PASS, case="load"), seconds=2, tier="core"),
+               dict(res("api", PASS, case="openai_api_test"), seconds=80, tier="core"),
+               dict(res("api", PASS, case="test_x.case_a"), seconds=40),
+               dict(res("api", PASS, case="test_x.case_b"), seconds=40),
+               dict(res("api", PASS, case="openai_usage"), seconds=3, tier="core")]
+        self.put("a", report("A", ["api"], api))
+        _, text, _ = self.run_merge()
+        self.assertIn("| A | api | 85 s per model (1 models) | 90 s | 94% near |", text)
+
+    def test_left_out_cases(self):
+        """asr_chat's chat-audio is recorded under asr; the asr budget is whisper's."""
+        asr = [dict(res("asr", PASS, case="wer"), seconds=50, tier="core"),
+               dict(res("asr", PASS, case="chat-audio", model="g:4b"), seconds=300, tier="variant")]
+        self.put("a", report("A", ["asr"], asr))
+        _, text, err = self.run_merge()
+        self.assertNotIn("budget", text)
+        self.assertEqual(err, "")
+
     def test_the_budgets_file(self):
         budgets = merge_reports.load_budgets(merge_reports.BUDGETS)
         self.assertEqual(budgets["warn_at"], 0.9)
-        self.assertEqual(budgets["suites"], {"chat": {"seconds": 150}, "asr": {"seconds": 120},
+        self.assertEqual(budgets["suites"], {"chat": {"seconds": 150},
+                                             "asr": {"seconds": 120, "leave_out": "chat-audio"},
                                              "api": {"seconds_per_model": 90}})
         self.assertEqual(budgets["shards"], {"api-one-variant": 180, "win-xrt-os-sensitive": 75})
         self.assertIsNone(budgets["shard_max"])
