@@ -14,7 +14,10 @@ A GPU backend run (--backend) tests that backend's models instead: one per
 family on the install and pr tiers (PR_GPU; some families only when the
 change touches them), and every one on the full tier.
 
-Every tier also tests the models the change requires (--required-models):
+Every tier also tests the models the change requires (--required-models), in
+every suite of their kind (a chat model in chat, prefix_cache and api, and
+asr_chat with audio; a decision, embedding or transcription model in its own;
+the install tier, which runs no api or prefix_cache, leaves those out):
 for the NPU, the entries it adds or whose weights it republishes; for a GPU
 backend, the entries it adds, republishes or moves onto it; an entry it
 only edits counts its family as touched (--families) instead.
@@ -91,10 +94,34 @@ PR_CHAT = {
 # Whisper models: whisper-v3 (large-v3 turbo) and whisper (the original sizes,
 # whisper:medium). Same set as flm::is_whisper_family in the app.
 WHISPER_FAMILIES = {"whisper-v3", "whisper"}
-TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2"}
+TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2", "parakeet-tdt-v2"}
+# Transcription families that know English only: the asr suite forces no other
+# language on them (it still sends every clip and checks that 'xx' is refused).
+ENGLISH_ONLY_FAMILIES = {"parakeet-tdt-v2"}
+
+# Reranking models: served alone and tested through /v1/rerank by the rerank suite.
+RERANK_FAMILIES = {"qwen3-reranker"}
 
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
-NON_CHAT_FAMILIES = {"embed-gemma", "d3", "d1", "r2t2"} | TRANSCRIBE_FAMILIES
+NON_CHAT_FAMILIES = {"embed-gemma", "d3", "d1", "r2t2"} | TRANSCRIBE_FAMILIES | RERANK_FAMILIES
+
+# Catalog labels that mark a model no chat suite tests, whatever its family
+# (changes.py LABEL_SUITES routes a change by the same labels): decision
+# models answer /v1/systemone only and the decision suite tests them, so a new
+# family of them needs no line in NON_CHAT_FAMILIES.
+DECISION_LABEL = "decision"
+NON_CHAT_LABELS = {DECISION_LABEL, "embeddings", "transcription", "rerank"}
+
+
+def is_chat(model: "Model") -> bool:
+    """Whether the chat suites (chat, api) test this model."""
+    return model.family not in NON_CHAT_FAMILIES and not NON_CHAT_LABELS & set(model.labels)
+
+
+def is_decision(model: "Model") -> bool:
+    """Whether the decision suite tests this model: d3, d1 and any other
+    model the catalog labels a decision model."""
+    return DECISION_LABEL in model.labels or model.family in {"d3", "d1"}
 
 # Backends that run their models on the GPU rather than the NPU. Only a run
 # that asks for one (--backend) tests its models.
@@ -181,10 +208,19 @@ SUITE_MODELS = {
         "pr": ["embed-gemma:300m"],
         "full": None,  # every embed-gemma model
     },
+    # An 8B package: a pull request loads it only when it touches or adds a
+    # reranking family; the nightly tests them all.
+    "rerank": {
+        "install": [],
+        "pr": [],
+        "full": None,  # every model of RERANK_FAMILIES
+    },
     "decision": {
         "install": ["d3:lite"],
-        "pr": ["d3:lite"],
-        "full": None,  # every d3 model
+        # d1 answers its own contract (/v1/systemone branches in the server,
+        # the frontend and the catalog), so the smallest d1 model stands for it.
+        "pr": ["d3:lite", "d1-omni:600m"],
+        "full": None,  # every decision model (is_decision): d3, d1
     },
     "whisper": {
         "install": ["whisper-v3:turbo"],
@@ -204,6 +240,17 @@ SUITE_MODELS = {
 # image-input listing). A Plan with no host_os (the unit tests) or a run that
 # names its models (--models) keeps the full pr list.
 API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
+
+# On the pr tier the api suite also tests, on both OSes, one model of each chat
+# family the change touches (--families): the family's PR_CHAT pick, else its
+# smallest NPU model, so a change to a family's frontend or engine meets the
+# OpenAI contract through that family. A family PR_CHAT maps to None adds
+# none (its engine is covered by another family's pick, or it is too large;
+# gpt-oss and deepseek-r1 take the runner down in the api suite), so a qwen3
+# engine change runs api on qwen3:0.6b only. Families here add every model instead:
+# each pairs its target with a draft of its own, and speculative decoding is
+# where that contract broke before (#1252, #1347).
+API_EVERY_TOUCHED_MODEL = {"gemma4e-dflash", "gemma4e-dflash-flash"}
 
 INSTALL_CHAT = ["qwen3:0.6b"]
 
@@ -336,15 +383,40 @@ class Plan:
         return [m.id for m in self.catalog.values()
                 if (m.family in self.families or m.id in self.required) and predicate(m)]
 
+    def _api_touched(self) -> list[str]:
+        """The pr tier's api models for the touched chat families: one per
+        family (PR_CHAT's pick, else its smallest model this backend runs;
+        none when PR_CHAT maps it to None), every model of an
+        API_EVERY_TOUCHED_MODEL family."""
+        out = []
+        for family in sorted(self.families):
+            members = [m for m in self.catalog.values()
+                       if m.family == family and is_chat(m) and self.backend_serves(m.id)]
+            if not members:
+                continue
+            if family in API_EVERY_TOUCHED_MODEL:
+                out += [m.id for m in members]
+                continue
+            if family in PR_CHAT and PR_CHAT[family] is None:
+                # PR_CHAT leaves it out on purpose (another family's pick
+                # covers its engine, or it is too large to repeat through
+                # api; gpt-oss and deepseek-r1 also take the runner down there):
+                # the chat suite tests it, and api only a model the change adds.
+                continue
+            pick = PR_CHAT.get(family)
+            out.append(pick if pick in {m.id for m in members}
+                       else min(members, key=lambda m: (m.size, m.id)).id)
+        return out
+
     def chat(self) -> list[str]:
         # --models names exactly what to test, whatever the tier would pick.
         if self.only_models:
             return [m for m in dict.fromkeys(self.only_models + self.required)
                     if m in self.catalog and self._serves(m)
-                    and self.catalog[m].family not in NON_CHAT_FAMILIES]
+                    and is_chat(self.catalog[m])]
         if self.backend:
             models = [m for m in self.catalog.values()
-                      if m.backend == self.backend and m.family not in NON_CHAT_FAMILIES]
+                      if m.backend == self.backend and is_chat(m)]
             if self.tier == "full":
                 return self._known(m.id for m in models)
             picked = []
@@ -358,8 +430,8 @@ class Plan:
                 picked.append(pick if pick in {m.id for m in members} else smallest.id)
             return self._known(picked + self.required)
         if self.tier == "install":
-            return self._known(INSTALL_CHAT + self._added(lambda m: m.family not in NON_CHAT_FAMILIES))
-        chat_models = [m for m in self.catalog.values() if m.family not in NON_CHAT_FAMILIES]
+            return self._known(INSTALL_CHAT + self._added(is_chat))
+        chat_models = [m for m in self.catalog.values() if is_chat(m)]
         if self.tier == "full":
             return self._known(m.id for m in chat_models)
         picked = []
@@ -371,7 +443,7 @@ class Plan:
                 members = sorted((m for m in chat_models if m.family == family),
                                  key=lambda m: (m.size, m.id))
                 picked.append(members[0].id)
-        picked += self._touched(lambda m: m.family not in NON_CHAT_FAMILIES)
+        picked += self._touched(is_chat)
         return self._known(picked)
 
     def suite(self, name: str) -> list[str]:
@@ -388,27 +460,37 @@ class Plan:
                 "asr_chat": [m.id for m in self.catalog.values()
                              if m.asr and m.family not in TRANSCRIBE_FAMILIES],
                 "embedding": self._family("embed-gemma"),
-                "decision": self._family("d3"),
+                "rerank": [m.id for m in self.catalog.values() if m.family in RERANK_FAMILIES],
+                "decision": [m.id for m in self.catalog.values() if is_decision(m)],
                 "whisper": [m.id for m in self.catalog.values() if m.family in TRANSCRIBE_FAMILIES],
             }[name]
         extra = []
         if self.tier == "install":
             extra = {
                 "asr_chat": self._added(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
-                "decision": self._added(lambda m: m.family == "d3"),
+                "decision": self._added(is_decision),
                 "embedding": self._added(lambda m: m.family == "embed-gemma"),
+                "rerank": self._added(lambda m: m.family in RERANK_FAMILIES),
                 "whisper": self._added(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
         elif self.tier == "pr":
             extra = {
-                "api": self._touched(lambda m: m.family in {
-                    "gemma4e-dflash",
-                    "gemma4e-dflash-flash",
-                }),
+                # A chat model the change adds gets the api and prefix_cache
+                # suites as well as chat, on both OSes, like a touched family.
+                "api": self._api_touched() + self._added(is_chat),
+                "prefix_cache": self._added(is_chat),
                 "asr_chat": self._touched(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
-                "decision": self._touched(lambda m: m.family == "d3"),
+                "decision": self._touched(is_decision),
                 "embedding": self._touched(lambda m: m.family == "embed-gemma"),
+                "rerank": self._touched(lambda m: m.family in RERANK_FAMILIES),
                 "whisper": self._touched(lambda m: m.family in TRANSCRIBE_FAMILIES),
+            }.get(name, [])
+        else:
+            # The full tier derives the other lists from the catalog, which
+            # holds the added models already.
+            extra = {
+                "api": self._added(is_chat),
+                "prefix_cache": self._added(is_chat),
             }.get(name, [])
         return self._known(list(listed) + extra)
 

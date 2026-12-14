@@ -16,6 +16,7 @@
 #ifndef FLM_NO_AUDIO
 #include "whisper/modeling_whisper.hpp"
 #include "cohere_asr/modeling_cohere_asr.hpp"
+#include "parakeet_tdt/modeling_parakeet_tdt.hpp"
 #endif
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "AutoDecisionModel/auto_decision_model.hpp"
@@ -158,8 +159,11 @@ public:
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
 #ifndef FLM_NO_AUDIO
-    /// \brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...): the same formats as Whisper's
-    void handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
+    /// \brief /v1/audio/transcriptions on an ASR engine of its own (-a cohere-transcribe2:..., -a parakeet-tdt-v2:...):
+    ///        the same formats as Whisper's. Asr is CohereASR or ParakeetASR (the same result types and calls).
+    template <class Asr>
+    void handle_engine_transcription(Asr& engine, const std::string& tag, const json& request,
+                                     const std::string& response_format, bool stream,
                                      std::function<void(const json&)> send_response,
                                      StreamResponseCallback send_streaming_response,
                                      std::shared_ptr<CancellationToken> cancellation_token);
@@ -290,6 +294,9 @@ private:
     /// \brief the --asr model when it is Cohere Transcribe (cohere-transcribe2:...): answers every transcription
     std::unique_ptr<CohereASR> cohere_asr_engine;
     std::string cohere_asr_tag;
+    /// \brief the --asr model when it is Parakeet-TDT (parakeet-tdt-v2:...): answers every transcription
+    std::unique_ptr<ParakeetASR> parakeet_asr_engine;
+    std::string parakeet_asr_tag;
 #endif
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
     std::string current_embedding_tag;

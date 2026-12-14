@@ -7038,6 +7038,68 @@
             "path": "vision_weight.q4nx"
         }
     ],
+    "d1:3b": [
+        {
+            "type": "file",
+            "oid": "38eec85cfdbc6610bd269ad611330fd86cdf0db3",
+            "size": 5436,
+            "path": "chat_template.jinja"
+        },
+        {
+            "type": "file",
+            "oid": "f9617db4e2e93f4879d418e70cb6a80e337938ed",
+            "size": 2499,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "97d47ac7f2f0e45351b7729c9f141addbdbd2d14",
+            "size": 2120017080,
+            "lfs": {
+                "oid": "f37bad0acb4a7161c7e7579a8b8f9c64d509aa8b3a5241c7cd030feea7578460",
+                "size": 2120017080,
+                "pointerSize": 135
+            },
+            "xetHash": "c0dc9adc48488d27bb1d858daf203858bcf71dbd42dc1107e475201d10d0f763",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "c7935746d01e761b65f6f652ead87337df966acf",
+            "size": 824,
+            "path": "processor_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "c0f4fad3f4ebe8304f8b1fe1d875e52826b9f92a",
+            "size": 17905750,
+            "lfs": {
+                "oid": "8096ecb9f54599d756c8de728a598a340bc1e43c0deb77ddd62456c38349fcee",
+                "size": 17905750,
+                "pointerSize": 133
+            },
+            "xetHash": "f598d654bb37d1d744a8899d3523440c11cd430a530145af8475bb11781f9e4e",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "ce0731a98d90502591ad7b190fa3688c8c308fee",
+            "size": 507,
+            "path": "tokenizer_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "5d5e9a54a7f9735ccb1282f6426c6f189ddba405",
+            "size": 852633144,
+            "lfs": {
+                "oid": "5727c03431f6e1d73c870a3b48dbfbb038948aa7c0c6465dd562f1221c7fa712",
+                "size": 852633144,
+                "pointerSize": 134
+            },
+            "xetHash": "79802964779ba301bb2f58deb99f24d855625b631b18bc4ca266a4791a9b7281",
+            "path": "vision_weight.q4nx"
+        }
+    ],
     "lfm3:1.7b": [
         {
             "type": "file",
@@ -7931,6 +7993,56 @@
             "oid": "35217dbb96b3356b37ab820ec7feef483c8c12dc",
             "size": 259,
             "path": "tokenizer_config.json"
+        }
+    ],
+    "parakeet-tdt-v2:0.6b": [
+        {
+            "type": "file",
+            "oid": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+            "size": 1519,
+            "path": ".gitattributes"
+        },
+        {
+            "type": "file",
+            "oid": "8c6c081f0a1a3138350d13ae5dff7796f46770d5",
+            "size": 23640,
+            "path": "README.md"
+        },
+        {
+            "type": "file",
+            "oid": "a636c8abfb3a752851fea72a412a45d8fd48395d",
+            "size": 1179,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "dc54f1017d9e41ca2a5111aa5470e8fedbb85faa",
+            "size": 62,
+            "path": "configuration.json"
+        },
+        {
+            "type": "file",
+            "oid": "63a8a90aa57c920a69af543deb122c5705ff49e9",
+            "size": 1236646088,
+            "lfs": {
+                "oid": "b5462dc2ab60e594cf6dfce4c8d55c73df48320a656de3391e2a8d40f08210a2",
+                "size": 1236646088,
+                "pointerSize": 135
+            },
+            "xetHash": "a5e6a874542063f6b015b5ff2e29be3097d306c7963457c57e7e4f0fd65f10b9",
+            "path": "model.safetensors"
+        },
+        {
+            "type": "file",
+            "oid": "934fa28d7864abea13faea83744d46833a7aebf3",
+            "size": 417,
+            "path": "processor_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "db0d9533fafdb003c526edf662c213d43732b76a",
+            "size": 389203,
+            "path": "tokenizer.json"
         }
     ]
 }

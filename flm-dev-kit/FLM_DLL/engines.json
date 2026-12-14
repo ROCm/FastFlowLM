@@ -198,7 +198,8 @@
         "lfm3:1.7b",
         "lfm3-dspark:1.7b",
         "d1-omni:2b",
-        "d1:2b"
+        "d1:2b",
+        "d1:3b"
       ],
       "uses": []
     },
@@ -287,6 +288,15 @@
       ],
       "models": [
         "nanbeige4.1:3b"
+      ],
+      "uses": []
+    },
+    "parakeet_tdt_npu": {
+      "families": [
+        "parakeet-tdt-v2"
+      ],
+      "models": [
+        "parakeet-tdt-v2:0.6b"
       ],
       "uses": []
     },

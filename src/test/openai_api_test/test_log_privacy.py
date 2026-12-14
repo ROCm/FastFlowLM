@@ -34,6 +34,11 @@ from typing import Any
 import flm_api
 from flm_api import Api, Skip, case, expect
 
+# Why reading the server log does not make these cases OS-sensitive
+# (flm_api.case): the logging policy is OS-neutral host code, and a CPU
+# test checks it too.
+OS_REVIEWED = "reads the server log; the logging policy is OS-neutral host code"
+
 RAW_MARK = "Model RAW Output:"
 
 
@@ -89,7 +94,7 @@ def check(api: Api, path: str, make_body, *, generates: bool, query: bool = Fals
         expect(RAW_MARK not in text, f"the log carries a '{RAW_MARK}' dump of the {path} reply")
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def test_chat_text_is_not_logged(api: Api) -> None:
     check(api, "/v1/chat/completions", lambda m: {
         "model": api.model, "max_tokens": 4,
@@ -97,7 +102,7 @@ def test_chat_text_is_not_logged(api: Api) -> None:
         generates=True)
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def test_chat_parts_and_schema_are_not_logged(api: Api) -> None:
     check(api, "/v1/chat/completions", lambda m: {
         "model": api.model, "max_tokens": 4, "stream": True,
@@ -106,7 +111,7 @@ def test_chat_parts_and_schema_are_not_logged(api: Api) -> None:
         generates=True)
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def test_setting_named_keys_and_query_are_not_logged(api: Api) -> None:
     # "role" and "detail" name settings elsewhere in a request; here they carry text
     check(api, "/v1/chat/completions", lambda m: {
@@ -115,20 +120,20 @@ def test_setting_named_keys_and_query_are_not_logged(api: Api) -> None:
         generates=True, query=True)
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def test_completions_prompt_is_not_logged(api: Api) -> None:
     check(api, "/v1/completions", lambda m: {"model": api.model, "max_tokens": 4, "prompt": "say " + m},
           generates=True)
 
 
-@case
+@case(tier="full", os_reviewed=OS_REVIEWED, guards="#1055")
 def test_generate_prompt_and_system_are_not_logged(api: Api) -> None:
     check(api, "/api/generate", lambda m: {
         "model": api.model, "stream": False, "options": {"num_predict": 4}, "system": m, "prompt": "say " + m},
         generates=True)
 
 
-@case
+@case(tier="full", os_reviewed=OS_REVIEWED)
 def test_embeddings_input_is_not_logged(api: Api) -> None:
     check(api, "/v1/embeddings", lambda m: {"model": "embed-gemma:300m", "input": m}, generates=False)
 

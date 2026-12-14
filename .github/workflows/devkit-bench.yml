@@ -25,15 +25,21 @@ name: Dev-kit Bench
 # gate the call; this workflow has its own only for a dispatch.
 #
 #   resolve   hosted: turns the caller's inputs (what was built and
-#             succeeded, the touched families, the models whose kernels
-#             were rebuilt) into the plan (resolve.py write-plan); picks the
-#             models (select_models.py: the touched engines' models and
-#             those whose kernels were rebuilt, at most 4 per runtime,
-#             smallest first; nightly, 16 of the assigned set in turns) and
+#             succeeded; on a pull request the models changes.py picked,
+#             else the touched families and the models whose kernels were
+#             rebuilt) into the plan (resolve.py write-plan); picks the
+#             models (select_models.py: changes.py's, which are the models
+#             whose own code changed and the tags the change names, none
+#             for shared code alone, at most 4 per runtime; nightly, 16 of
+#             the assigned set in turns, after a shared-code change one
+#             model of each engine first until every engine has numbers
+#             from after it) and
 #             the runtimes (Linux XRT and HRX; nightly on Mondays also
 #             Windows XRT); finds the latest nightly baseline. Nightly
 #             benches only if engine or kernel source changed since the
-#             commit that baseline benched; otherwise the baseline stands.
+#             commit that baseline benched, or an engine is still owed a
+#             bench after a shared-code change (then only those);
+#             otherwise the baseline stands.
 #             Runs the scripts of the pull request's base.
 #   docvqa    hosted, when enabled (repository variable FLM_BENCH_DOCVQA, or
 #             the dispatch input) and a vision model is benched: the DocVQA
@@ -129,6 +135,13 @@ on:
         default: '[]'
       bench-models:
         description: JSON list of the rebuilt-kernel models worth benching (devkit-xclbins bench-models); empty nightly.
+        type: string
+        default: ''
+      pr-models:
+        description: >
+          JSON list of the models to bench on a pull request (changes
+          devkit-bench-models, in bench order); empty when changes could not
+          pick them, or nightly: families, xclbin-models and bench-models select.
         type: string
         default: ''
       xclbins:
@@ -235,12 +248,19 @@ jobs:
           FAMILIES: ${{ inputs.families }}
           XCLBIN_MODELS: ${{ inputs.xclbin-models }}
           BENCH_MODELS: ${{ inputs.bench-models }}
+          PR_MODELS: ${{ inputs.pr-models }}
           XCLBINS: ${{ inputs.xclbins }}
         run: |
+          extra=()
+          # changes.py's selection, to a base whose resolve.py reads it (an
+          # older one selects from the families and kernels).
+          if [ -n "${PR_MODELS}" ] && grep -q -- '--pr-models' .github/script/devkit-bench/resolve.py; then
+            extra+=(--pr-models "${PR_MODELS}")
+          fi
           python3 .github/script/devkit-bench/resolve.py write-plan --out "${RUNNER_TEMP}/plan.json" \
             --head-sha "${HEAD_SHA}" --package-sha "${GITHUB_SHA}" --builds "${BUILDS}" --engines "${ENGINES}" \
             --families "${FAMILIES}" --xclbin-models "${XCLBIN_MODELS}" --bench-models "${BENCH_MODELS}" \
-            --xclbins "${XCLBINS}"
+            --xclbins "${XCLBINS}" "${extra[@]}"
 
       # Dispatch: an earlier Build and Test run, checked (this repository,
       # this commit, completed) and its artifacts listed; waits for it. On
@@ -351,6 +371,10 @@ jobs:
   # other branch is trusted when whoever dispatched it is on the list, and
   # otherwise npu-approve asks the npu-approval environment's reviewers,
   # who must review the branch's .github/ changes, which decide what runs.
+  # Build and Test's same-repo rule (vars.CI_TRUST_MODE) trusts a pull
+  # request's branch in this repository; no pull request reaches this gate
+  # (it calls this with mode set), so a dispatch here goes by the list in
+  # either mode, as Build and Test's gated dispatches do.
   # A skipped gate never counts as passed.
   npu-gate:
     if: ${{ !inputs.mode && github.ref != 'refs/heads/main' }}

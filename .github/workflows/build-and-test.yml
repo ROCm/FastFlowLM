@@ -1,15 +1,20 @@
 name: Build and Test
+# The weekly run gets a title of its own, so ci_alert.py (WEEKLY_TITLE) can
+# tell it from the nightly; every other run keeps GitHub's default title
+# (a whitespace-only run-name falls back to it).
+run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly packaging)' || '' }}
 
 # Builds every FastFlowLM package and tests each one on the NPU runners as soon
 # as its own build finishes.
 #
 #   Linux    XRT portable ─ test     HRX portable ─ test     Source portable ─ test
 #                └ extension ─ test      └ extension ─ test
-#            XRT .deb ─ install test (off)   HRX .deb ─ install test (off)
+#            XRT .deb ─ install test (weekly)   HRX .deb ─ install test (weekly)
 #   Windows  XRT zip ─ test          HRX zip ─ test          Source zip ─ test
 #                └ extension ─ test      └ extension ─ test
 #            XRT zip ─ HIPEP test
-#            XRT MSI ─ install test (off)
+#            XRT MSI ─ MSI smoke test (hosted)
+#                    └ install test (weekly)
 #
 # Each package is its own build call, so its tests do not wait on the other
 # packages' builds, and XRT and HRX are tested side by side. HRX skips the api
@@ -24,10 +29,13 @@ name: Build and Test
 # its own, beside the NPU tests, on standby: it runs every model nightly, and
 # a pull request only when the shared runners cannot test it (new weights, or
 # a model larger than they hold). Test Windows XRT tests the NPU models.
-# HIPEP runs when every suite does, or when a change reaches an oga-hipep
-# model (the backend, its catalog entries, the frontend of a family that has
-# one, the chat, api and shutdown tests); a change only to the backend or its
-# entries runs no NPU test.
+# HIPEP runs on the nightly and a dispatch, and when a change reaches an
+# oga-hipep model (the backend, its catalog entries, the frontend of a family
+# that has one, the chat, api and shutdown tests, and the shared code and CI
+# on its path: the server, the command line, flm pull, the AutoModel
+# dispatch, chat templates, the Windows build, the npu_test harness; see
+# HIPEP_SHARED in changes.py), not for shared NPU code alone; a change only
+# to the backend or its entries runs no NPU test.
 #
 # A pull request runs only the suites its changes can affect (an ASR-only
 # change runs asr, a d3-only change decision); see .github/script/ci/changes.py.
@@ -116,6 +124,23 @@ name: Build and Test
 # built:
 #   gh workflow run build-and-test.yml --ref <branch> -f devkit-full-refresh=true
 #
+# Installers: the .debs build for Ubuntu 24.04 (the NPU runners' system) on
+# pushes, the nightly and dispatches, and on a pull request only when a .deb
+# input changed (changes.py deb: debian/, the licence texts, the package
+# check, the Linux build, the top-level CMake files whose non-portable
+# branches only the .deb configures); the weekly run, a release and a dispatch with
+# tier install build them for every distribution they ship for
+# (.github/script/ci/package_plan.py). The weekly run (Sunday, after the
+# nightly) is a packaging run: every distribution's .debs, the MSI and the
+# install tests, and no product suite, HIPEP, dev-kit build or bench. The
+# install tests (install-*) run only there, on a release and on a dispatch
+# with tier install, and only when the repository variable
+# FLM_INSTALL_TESTS is "true". The MSI a push, the nightly, the weekly run,
+# a dispatch or a release builds (Windows XRT, when product code changed)
+# gets the MSI smoke test (msi-smoke) on a GitHub-hosted runner instead:
+# installed, checked and uninstalled, with no NPU; a pull request's MSI only
+# when an MSI input changed (changes.py msi).
+#
 # release.yml calls this with release: true before publishing a tag.
 on:
   push:
@@ -124,12 +149,16 @@ on:
   pull_request:
     branches:
       - main
+  # package_plan.py WEEKLY_CRON names the weekly entry; keep the two equal.
   schedule:
     - cron: '17 6 * * *'  # nightly, full tier
+    - cron: '43 13 * * 0'  # weekly packaging run (Sunday)
   workflow_dispatch:
     inputs:
       tier:
-        description: Test tier
+        description: >-
+          Test tier. install also builds every distribution's .debs and, when FLM_INSTALL_TESTS is
+          "true", runs the install tests, as the weekly run does
         type: choice
         options: [pr, full, install]
         default: pr
@@ -188,6 +217,24 @@ concurrency:
   group: build-and-test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
+# Whether the merge queue is live (repository variable; unset is false). Until
+# it is, the pr tier runs the variant cases on every NPU job; after, on the
+# primary variant's only (npu_test/harness.py). An environment variable, so
+# the npu-test action, which cannot read vars, sees it. The summary job's
+# merge_reports.py checks the suite time budgets (.github/ci/budgets.yml)
+# only once it is live.
+#
+# FLM_CASE_TIERS is the case tiers' rollback switch (repository variable;
+# unset is on): "off" runs every case on the pr tier too, as before the
+# tiers, in the harness's own suites and in the API tests run_all.py runs
+# (npu_test/suites/api.py; the harness's clean environment keeps FLM_*). Values off|on, default on, legacy off; observed for two weeks from
+# the day it is merged, then deleted with the off path two weeks after that.
+# A release (release.yml) always runs every case: it runs the pr tier, and
+# nothing yet holds it for a green nightly that ran the full cases.
+env:
+  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}
+  FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -200,12 +247,14 @@ jobs:
       run: ${{ steps.detect.outputs.run }}
       families: ${{ steps.detect.outputs.families }}
       asr-full: ${{ steps.detect.outputs.asr-full }}
-      tier: ${{ steps.detect.outputs.tier }}
+      # The weekly run tests no product suite (see the top): its packages
+      # get the install tests alone.
+      tier: ${{ steps.packaging.outputs.weekly == 'true' && 'install' || steps.detect.outputs.tier }}
       short-sha: ${{ steps.detect.outputs.short-sha }}
-      suites: ${{ steps.detect.outputs.suites }}
-      hrx-suites: ${{ steps.detect.outputs.hrx-suites }}
-      source: ${{ steps.detect.outputs.source }}
-      hipep: ${{ steps.detect.outputs.hipep }}
+      suites: ${{ steps.packaging.outputs.weekly == 'true' && 'none' || steps.detect.outputs.suites }}
+      hrx-suites: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.hrx-suites || '' }}
+      source: ${{ steps.packaging.outputs.weekly == 'true' && 'false' || steps.detect.outputs.source }}
+      hipep: ${{ steps.packaging.outputs.weekly == 'true' && 'false' || steps.detect.outputs.hipep }}
       hipep-machines: ${{ steps.hipep.outputs.machines }}
       hipep-families: ${{ steps.detect.outputs.hipep-families }}
       new-models: ${{ steps.detect.outputs.new-models }}
@@ -224,6 +273,8 @@ jobs:
       devkit-stage: ${{ steps.detect.outputs.devkit-stage }}
       # Whether a pull request runs the dev-kit benches (devkit-bench).
       devkit-bench: ${{ steps.detect.outputs.devkit-bench }}
+      # Which models it benches (JSON list; changes.py devkit_bench_models).
+      devkit-bench-models: ${{ steps.detect.outputs.devkit-bench-models }}
       # "true": the head is a verified dev-kit swap commit; nothing builds.
       swap-verified: ${{ steps.detect.outputs.swap-verified }}
       # "true" on a dev-kit full refresh dispatch (see the top).
@@ -235,6 +286,14 @@ jobs:
       # success, failure or skipped: devkit_swap.py check (summary fails a
       # pull request on failure).
       binaries-check: ${{ steps.binaries.outcome }}
+      # package_plan.py: "true" on the weekly run; the .debs built (all,
+      # first or none); whether the install tests run.
+      weekly: ${{ steps.packaging.outputs.weekly }}
+      deb: ${{ steps.packaging.outputs.deb }}
+      install-tests: ${{ steps.packaging.outputs.install-tests }}
+      # changes.py msi: a pull request smoke-tests its MSI only when an MSI
+      # input changed (empty: no answer, so it does).
+      msi: ${{ steps.detect.outputs.msi }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -271,6 +330,24 @@ jobs:
         with:
           tier: ${{ inputs.tier }}
           swap-verified: ${{ steps.swap.outputs.swap-verified }}
+
+      # Which .debs build and whether the install tests run: the weekly run
+      # (github.event.schedule is its cron), a release and a dispatch with
+      # tier install build every distribution's; a pull request builds
+      # Ubuntu 24.04's only when a .deb input changed (detect deb).
+      - name: Pick packaging
+        id: packaging
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          RELEASE: ${{ inputs.release }}
+          TIER: ${{ inputs.tier }}
+          DEB_CHANGED: ${{ steps.detect.outputs.deb }}
+          INSTALL_TESTS: ${{ vars.FLM_INSTALL_TESTS }}
+        run: >-
+          python3 .github/script/ci/package_plan.py --event "${EVENT}" --schedule "${SCHEDULE}"
+          --release "${RELEASE}" --tier "${TIER}" --deb-changed "${DEB_CHANGED}"
+          --install-tests-var "${INSTALL_TESTS}" --github-output
 
       # Every pull request: a change under src/lib or src/xclbins that no
       # verified swap commit brought in is a hand edit (devkit_swap.py
@@ -444,6 +521,7 @@ jobs:
     needs: changes
     if: >-
       ${{ !inputs.release && github.event_name != 'pull_request'
+      && needs.changes.outputs.weekly != 'true'
       && needs.changes.outputs.devkit-full-refresh != 'true'
       && (github.event_name == 'schedule'
           || contains(format(',{0},', needs.changes.outputs.devkit-areas), ',dll,')) }}
@@ -489,6 +567,7 @@ jobs:
     needs: changes
     if: >-
       ${{ !inputs.release && github.event_name != 'pull_request'
+      && needs.changes.outputs.weekly != 'true'
       && needs.changes.outputs.devkit-full-refresh != 'true'
       && (github.event_name == 'schedule'
           || contains(format(',{0},', needs.changes.outputs.devkit-areas), ',xclbin,')) }}
@@ -707,19 +786,50 @@ jobs:
   #
   # npu-gate runs on every gated run, whatever changed, so a self-hosted job
   # can require its success: a skipped gate never counts as passed.
-  # Trusted means: on a pull request, the author and whoever triggered this
-  # run (a push by someone else to the branch, or "Re-run all jobs") are on
-  # the list, and the branch is in this repository, not a fork; on a gated
-  # dispatch, whoever dispatched it is on the list. Trust covers whoever
-  # triggered this run, not every commit's author: an untrusted user's commit
-  # on a trusted author's branch runs unapproved once a trusted user triggers
-  # the next run. "Re-run failed jobs" and single-job re-runs keep the
-  # original run's npu-gate and npu-approve results, so the re-runner is not
-  # checked (the commit is the same, so no new code runs).
+  #
+  # Trusted means, on a pull request: its branch is in this repository, not
+  # a fork, its author and whoever triggered this run both have write access
+  # to this repository (asked of the API; a failed call means no), and it
+  # is not a bot's run: neither of them is a bot and the branch is not
+  # dependabot/* (vars.CI_TRUST_MODE unset or same-repo, the default); or,
+  # in either
+  # mode, its branch is in this repository and both its author and whoever
+  # triggered this run (a push by someone else to the branch, or "Re-run all
+  # jobs") are on NPU_TRUSTED. A fork's pull request is never trusted: it
+  # waits for npu-approve. On a gated dispatch (or a release.yml run on a
+  # branch other than main), whoever dispatched it must be on the list, in
+  # either mode. Setting the repository variable CI_TRUST_MODE to list goes
+  # back to the list alone; an unknown value counts as list. The list mode
+  # is to be watched until 2026-12-27 and deleted by 2027-01-10.
+  #
+  # Why this is enough: someone with write access can already run anything
+  # on these runners (a workflow of their own on push, or this file
+  # edited), so asking them for approval protects nothing. A branch in this
+  # repository is not enough by itself: anyone who can read the repository
+  # can open a pull request from any of its branches, a bot's included
+  # (dependabot/*), so its author needs write access too, and so does
+  # whoever triggered the run (a push to the branch and "Re-run all jobs"
+  # need it anyway; reopening someone else's pull request needs only
+  # triage, which is not enough here). head.repo, head.ref and the logins
+  # come from GitHub's event, not from the pull request's files. This holds for pull_request, where a fork's run gets a
+  # read-only token and no secrets; do not move this workflow to
+  # pull_request_target. Bots are left to the list (none is on it):
+  # Dependabot pushes branches here whose action updates nobody with write
+  # access chose, and the dev-kit swap App's pushes run nothing on the NPU
+  # (a verified swap builds nothing again). A bot's run that has NPU work
+  # waits for npu-approve, as before.
+  #
+  # In list mode, trust covers whoever triggered this run, not every
+  # commit's author: an untrusted user's commit on a trusted author's branch
+  # runs unapproved once a trusted user triggers the next run. "Re-run
+  # failed jobs" and single-job re-runs keep the original run's npu-gate and
+  # npu-approve results, so the re-runner is not checked (the commit is the
+  # same, so no new code runs).
   #
   # The npu-approval environment's reviewers are a separate list, kept by
   # repository admins; it should prevent self-review and not let admins
-  # bypass it.
+  # bypass it. .github/CODEOWNERS names who must review a change to .github/
+  # (in effect once the main branch ruleset requires code owner review).
   npu-gate:
     if: >-
       ${{ !(github.event_name == 'schedule'
@@ -736,23 +846,48 @@ jobs:
       - name: Check whether the run is trusted
         id: trust
         env:
+          MODE: ${{ vars.CI_TRUST_MODE || 'same-repo' }}
           IS_PR: ${{ github.event_name == 'pull_request' }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
           ACTOR: ${{ github.triggering_actor }}
           AUTHOR_TRUSTED: ${{ contains(fromJSON(env.NPU_TRUSTED), github.event.pull_request.user.login) }}
           ACTOR_TRUSTED: ${{ contains(fromJSON(env.NPU_TRUSTED), github.triggering_actor) }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           trusted=false
+          case "${MODE}" in
+            list|same-repo) ;;
+            *) echo "::warning::CI_TRUST_MODE '${MODE}' is neither list nor same-repo: using list"; MODE=list ;;
+          esac
+          # Succeeds when the login has write, maintain or admin on this
+          # repository; anything else, a failed call included, does not.
+          can_push() {
+            local p
+            p=$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/$1/permission" --jq .permission 2>/dev/null) || p=error
+            echo "Permission of $1: ${p}"
+            case "${p}" in admin|write) return 0 ;; *) return 1 ;; esac
+          }
           if [ "${IS_PR}" = "true" ]; then
+            bot=false
+            case "${AUTHOR}" in *"[bot]") bot=true ;; esac
+            case "${ACTOR}" in *"[bot]") bot=true ;; esac
+            case "${HEAD_REF}" in dependabot/*) bot=true ;; esac
+            if [ "${AUTHOR_TYPE}" = "Bot" ]; then bot=true; fi
             if [ "${AUTHOR_TRUSTED}" = "true" ] && [ "${ACTOR_TRUSTED}" = "true" ] && [ "${SAME_REPO}" = "true" ]; then
               trusted=true
+            elif [ "${MODE}" = "same-repo" ] && [ "${SAME_REPO}" = "true" ] && [ "${bot}" = "false" ] \
+                 && can_push "${AUTHOR}" && { [ "${ACTOR}" = "${AUTHOR}" ] || can_push "${ACTOR}"; }; then
+              trusted=true
             fi
-            echo "Author ${AUTHOR} trusted: ${AUTHOR_TRUSTED}; triggered by ${ACTOR}, trusted: ${ACTOR_TRUSTED};" \
+            echo "Mode ${MODE}; author ${AUTHOR} (${AUTHOR_TYPE}) trusted: ${AUTHOR_TRUSTED};" \
+                 "triggered by ${ACTOR}, trusted: ${ACTOR_TRUSTED}; bot: ${bot} (branch ${HEAD_REF});" \
                  "branch in this repository: ${SAME_REPO} -> trusted: ${trusted}"
           else
             # A gated dispatch (or push) has no author or fork: the one
-            # triggering it decides.
+            # triggering it decides, in either mode.
             if [ "${ACTOR_TRUSTED}" = "true" ]; then trusted=true; fi
             echo "${GITHUB_EVENT_NAME} on ${GITHUB_REF} by ${ACTOR}, trusted: ${trusted}"
           fi
@@ -778,7 +913,7 @@ jobs:
                || needs.changes.outputs.hrx-suites != ''
                || needs.changes.outputs.source == 'true'
                || (needs.changes.outputs.hipep == 'true' && needs.changes.outputs.hipep-machines != '[]')
-               || vars.FLM_INSTALL_TESTS == 'true'))
+               || needs.changes.outputs.install-tests == 'true'))
           || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
     runs-on: ubuntu-latest
     environment: npu-approval
@@ -828,8 +963,10 @@ jobs:
       variants: HRX-portable
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
 
-  # The models-from-source builds are only tested when the chat suite runs, so
-  # they are only built then. Every product build stages the run's dev-kit
+  # The models-from-source builds are only tested when the change reaches the
+  # Gemma4e engine built from src/detail or what builds it (detect-changes
+  # source; always on the nightly and a dispatch), so they are only built
+  # then. Every product build stages the run's dev-kit
   # files (devkit-stage) when there are any, so each package is what main
   # would ship after the swap.
   build-lin-source-portable:
@@ -847,19 +984,25 @@ jobs:
       variants: Source-portable
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
 
+  # The .debs: for every distribution on the weekly run, a release and a
+  # dispatch with tier install; for Ubuntu 24.04 on pushes, the nightly and
+  # other dispatches, and on a pull request only when a .deb input changed
+  # (changes deb, package_plan.py). release.yml checks it got every
+  # distribution's (deb-distros).
   build-lin-xrt-deb:
     name: Linux XRT .deb
     needs: [changes, devkit-stage]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
-      && needs.changes.outputs.run == 'true' }}
+      && needs.changes.outputs.run == 'true' && needs.changes.outputs.deb != 'none' }}
     permissions:
       contents: read
       packages: read  # the build-environment container on GHCR
     uses: ./.github/workflows/lin-build.yml
     with:
       variants: XRT-deb
+      deb-distros: ${{ needs.changes.outputs.deb }}
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
 
   build-lin-hrx-deb:
@@ -868,13 +1011,14 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
-      && needs.changes.outputs.run == 'true' }}
+      && needs.changes.outputs.run == 'true' && needs.changes.outputs.deb != 'none' }}
     permissions:
       contents: read
       packages: read  # the build-environment container on GHCR
     uses: ./.github/workflows/lin-build.yml
     with:
       variants: HRX-deb
+      deb-distros: ${{ needs.changes.outputs.deb }}
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
 
   # ── Windows builds ───────────────────────────────────────────────────────
@@ -1074,6 +1218,7 @@ jobs:
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux
+          primary-variant: "true"
 
   test-lin-hrx-portable:
     name: Test Linux HRX portable
@@ -1127,6 +1272,7 @@ jobs:
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux-hrx
+          sensitive: runtime
 
   # Only the engines differ from the XRT portable build, and only the Gemma 4
   # engines are built from source so far.
@@ -1291,11 +1437,13 @@ jobs:
           models: gemma4-open-it:e2b
           model-extension: ${{ github.workspace }}/model-extension/extension.json
 
-  # The .deb and MSI install tests are off unless the repository variable
-  # FLM_INSTALL_TESTS is "true": the runners cannot install yet (no
-  # passwordless sudo on Linux, an FLM already installed on Windows), so they
-  # only tested the unpacked payload. When turning them on, also add them to
-  # the summary's verdict, so a release waits for them.
+  # The .deb and MSI install tests run on the weekly run, a release and a
+  # dispatch with tier install (changes install-tests, package_plan.py), and
+  # only when the repository variable FLM_INSTALL_TESTS is "true". A runner
+  # that cannot install (no passwordless sudo on Linux, an unelevated
+  # session or an FLM already installed on Windows) tests the unpacked
+  # payload instead, with a warning (install-package). They count in the
+  # summary's verdict, so a release waits for them.
   #
   # The NPU runners run Ubuntu 24.04, so that is the .deb that can be
   # installed; the other distributions' builds are covered by their build.
@@ -1313,7 +1461,7 @@ jobs:
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
       && needs.build-lin-xrt-deb.result == 'success'
-      && (vars.FLM_INSTALL_TESTS == 'true') }}
+      && needs.changes.outputs.install-tests == 'true' }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
     timeout-minutes: 60
     steps:
@@ -1356,7 +1504,7 @@ jobs:
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
       && needs.build-lin-hrx-deb.result == 'success'
-      && (vars.FLM_INSTALL_TESTS == 'true') }}
+      && needs.changes.outputs.install-tests == 'true' }}
     runs-on: [self-hosted, linux, x64, npu, sweep]
     timeout-minutes: 60
     steps:
@@ -1432,6 +1580,7 @@ jobs:
         with:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: windows-xrt
+          sensitive: os
           required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models }}
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
@@ -1783,7 +1932,7 @@ jobs:
       && needs.changes.result == 'success'
       && needs.build-win-xrt.result == 'success'
       && needs.changes.outputs.run == 'true'
-      && (vars.FLM_INSTALL_TESTS == 'true') }}
+      && needs.changes.outputs.install-tests == 'true' }}
     runs-on: [self-hosted, windows, x64, npu, sweep]
     timeout-minutes: 60
     steps:
@@ -1813,21 +1962,71 @@ jobs:
           mode: ${{ steps.package.outputs.mode }}
           path: package
 
+  # The MSI smoke test (.github/script/ci/msi_smoke.py), for every MSI a
+  # push, the nightly, the weekly run, a dispatch or a release builds, and
+  # on a pull request when an MSI input changed (changes msi): on a GitHub-hosted Windows runner (elevated, nothing
+  # installed), the MSI is installed silently, its files, machine PATH entry
+  # (exactly one), FLM_SERVE_PORT and per-user FLM_MODEL_PATH are checked,
+  # flm version must run, and the uninstall must remove them again. It
+  # catches an installer that breaks (src/wix, src/inno inputs, the MSI
+  # action, a DLL flm.exe needs that the MSI does not ship) without an NPU
+  # runner, so it is not gated: the MSI is this run's own build, and the job
+  # holds no secret. It counts in the XRT verdict, so a pull request fails
+  # on it and a release waits for it.
+  msi-smoke:
+    name: MSI smoke test (hosted)
+    needs: [changes, build-win-xrt]
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success'
+      && needs.build-win-xrt.result == 'success'
+      && needs.changes.outputs.run == 'true'
+      && (github.event_name != 'pull_request' || needs.changes.outputs.msi != 'false') }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Checkout the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/script/ci
+          persist-credentials: false
+
+      - name: Download MSI
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm-windows-msi-${{ github.sha }}
+          path: package
+
+      - name: Install, check and uninstall
+        shell: pwsh
+        run: python .github/script/ci/msi_smoke.py --msi package --logs msi-logs
+
+      - name: Upload msiexec logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msi-smoke-logs
+          path: msi-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
   # ── Dev-kit benches ──────────────────────────────────────────────────────
   # Perf (flm bench) and GSM8K accuracy (devkit-bench.yml, which documents
-  # them), on the NPU sweep runners: on a pull request whose dev-kit engine
-  # or kernel source changed (changes devkit-bench; never for docs or CI
-  # alone) and that staged something, of its own portable packages, which
+  # them), on the NPU sweep runners: on a pull request that changed a
+  # model's own dev-kit code or names a tag (changes devkit-bench, which
+  # also picks the models, devkit-bench-models: never for shared dev-kit
+  # code alone, docs or CI) and that staged something (or, for a new NPU
+  # catalog tag alone, stages nothing), of its own portable packages, which
   # hold the staged files: the pull request's numbers only, no A/B against
   # a base package and no nightly-baseline comparison (a comparison is to be
   # designed later). The dev-kit full refresh benches every benchable model
   # on the four runtimes (mode refresh): this run's numbers, no A/B and no
   # baseline comparison. Nightly, devkit-bench-nightly below. Not on
   # pushes, other dispatches or a release. Gated as the NPU test jobs
-  # (npu-gate, npu-approve: devkit-bench implies devkit-stage, so
-  # npu-approve already asks for it). Waits for the portable test jobs, so
-  # the benches do not take the sweep runners from them. The resolve job
-  # inside decides per runtime from the build results passed here; a failed
+  # (npu-gate, npu-approve: devkit-bench implies devkit-stage or a catalog
+  # change, so npu-approve already asks for it). Waits for the portable
+  # test jobs, so the benches do not take the sweep runners from them. The
+  # resolve job inside decides per runtime from the build results passed
+  # here; a failed
   # build leaves its runtime out. summary's Dev-kit checks fails a pull
   # request only when a model failed acc_common's hard gate (the bench's
   # hard-gate output); any other bench failure (perf giving no result, a
@@ -1861,7 +2060,7 @@ jobs:
       && needs.changes.result == 'success'
       && (needs.changes.outputs.devkit-full-refresh == 'true'
           || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench == 'true'
-              && needs.devkit-stage.outputs.staged == 'true')) }}
+              && (needs.devkit-stage.outputs.staged == 'true' || needs.changes.outputs.devkit-stage != 'true'))) }}
     permissions:
       contents: read
       actions: read
@@ -1876,6 +2075,10 @@ jobs:
       families: ${{ github.event_name == 'pull_request' && needs.changes.outputs.devkit-families || '' }}
       xclbin-models: ${{ needs.devkit-xclbins.outputs.touched-models || '[]' }}
       bench-models: ${{ github.event_name == 'pull_request' && needs.devkit-xclbins.outputs.bench-models || '' }}
+      # The models to bench (changes devkit-bench is true only when it
+      # picked some). families, xclbin-models and bench-models select only
+      # for a caller from before it (select_models.py).
+      pr-models: ${{ github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench-models || '' }}
       xclbins: >-
         ${{ needs.devkit-xclbins.result == 'success' && needs.devkit-xclbins.outputs.touched-models != ''
         && needs.devkit-xclbins.outputs.touched-models != '[]' && 'devkit-xclbins' || '' }}
@@ -1900,7 +2103,7 @@ jobs:
       - build-lin-hrx-portable
       - build-win-xrt
       - build-win-hrx
-    if: ${{ github.event_name == 'schedule' && !cancelled() && !inputs.release && needs.changes.result == 'success' }}
+    if: ${{ github.event_name == 'schedule' && !cancelled() && !inputs.release && needs.changes.result == 'success' && needs.changes.outputs.weekly != 'true' }}
     permissions:
       contents: read
       actions: read
@@ -1957,6 +2160,7 @@ jobs:
       - test-win-extension-xrt
       - test-win-extension-hrx
       - install-win-msi
+      - msi-smoke
       - devkit-stage
       - devkit-bench
       - devkit-bench-nightly
@@ -1968,10 +2172,13 @@ jobs:
     steps:
       # History, trees only (blob:none): devkit_swap.py pending compares the
       # staged files' blob ids with the branch's and names a swap CI change.
+      # .github/ci holds the suite time budgets merge_reports.py warns on.
       - name: Checkout scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: .github/script/ci
+          sparse-checkout: |
+            .github/script/ci
+            .github/ci
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
@@ -1999,12 +2206,15 @@ jobs:
             ${{ needs.test-win-hipep.result }}
             ${{ needs.build-lin-extension-xrt.result }} ${{ needs.build-win-extension-xrt.result }}
             ${{ needs.test-lin-extension-xrt.result }} ${{ needs.test-win-extension-xrt.result }}
+            ${{ needs.install-lin-xrt-deb.result }} ${{ needs.install-win-msi.result }}
+            ${{ needs.msi-smoke.result }}
           HRX: >-
             ${{ needs.build-lin-hrx-portable.result }} ${{ needs.build-lin-hrx-deb.result }}
             ${{ needs.build-win-hrx.result }}
             ${{ needs.test-lin-hrx-portable.result }} ${{ needs.test-win-hrx.result }}
             ${{ needs.build-lin-extension-hrx.result }} ${{ needs.build-win-extension-hrx.result }}
             ${{ needs.test-lin-extension-hrx.result }} ${{ needs.test-win-extension-hrx.result }}
+            ${{ needs.install-lin-hrx-deb.result }}
         run: |
           verdict() {
             for result in $1; do

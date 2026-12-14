@@ -473,6 +473,12 @@
         "xclbins-LiquidAI_d1o_switches"
       ]
     },
+    "LiquidAI/d1q_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-LiquidAI_d1q_switches"
+      ]
+    },
     "LiquidAI/lfm3_lm_head_8": {
       "model_types": [
         "LFM3_1_7B"
@@ -1223,6 +1229,22 @@
       "model_types": [],
       "artifacts": [
         "xclbins-cohere_asr_subsample"
+      ]
+    },
+    "parakeet_tdt/block_fused": {
+      "model_types": [
+        "g1"
+      ],
+      "artifacts": [
+        "xclbins-parakeet_tdt_block_fused_g1"
+      ]
+    },
+    "parakeet_tdt/dec_loop": {
+      "model_types": [
+        "g1"
+      ],
+      "artifacts": [
+        "xclbins-parakeet_tdt_dec_loop_g1"
       ]
     },
     "conv1d": {

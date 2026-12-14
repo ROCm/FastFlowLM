@@ -1,0 +1,4 @@
+# The prebuilt NPU engines in src/lib are named like build output (*.so, *.a),
+# which dpkg-source leaves out of a source package by default, so only the git
+# metadata is left out.
+tar-ignore = .git

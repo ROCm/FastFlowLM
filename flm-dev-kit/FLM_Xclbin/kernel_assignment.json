@@ -704,6 +704,15 @@
         "gemm.xclbin": "xclbins-LiquidAI_d1o_switches"
       }
     },
+    "d1:3b": {
+      "folder": "D1-3B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-LiquidAI_d1q_switches",
+        "d1q.switches": "xclbins-LiquidAI_d1q_switches",
+        "mm16.xclbin": "xclbins-LiquidAI_d1q_switches",
+        "mmq.xclbin": "xclbins-LiquidAI_d1q_switches"
+      }
+    },
     "phi4-mini-it:4b": {
       "folder": "Phi4-mini-Instruct-NPU2",
       "kernels": {
@@ -745,6 +754,14 @@
         "audio_gemm.xclbin": "xclbins-bfp16_gemm",
         "cohere_enc.switches": "xclbins-cohere_asr_encoder_switches",
         "cohere_enc.xclbin": "xclbins-cohere_asr_encoder_switches"
+      }
+    },
+    "parakeet-tdt-v2:0.6b": {
+      "folder": "Parakeet-TDT-0.6B-v2-NPU2",
+      "kernels": {
+        "block_fused.xclbin": "xclbins-parakeet_tdt_block_fused_g1",
+        "dec_loop.xclbin": "xclbins-parakeet_tdt_dec_loop_g1",
+        "dec_loop_e.xclbin": "xclbins-parakeet_tdt_dec_loop_g1"
       }
     },
     "whisper-v3:turbo": {

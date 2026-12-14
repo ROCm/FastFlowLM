@@ -74,6 +74,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 - [Microsoft/Phi](#microsoftphi)
 - [Nanbeige](#nanbeige)
 - [Hunyuan](#hunyuan)
+- [Parakeet-TDT](#parakeet-tdt)
 - [Whisper](#whisper)
 - [EmbeddingGemma](#embeddinggemma)
 - [SmolVLA](#smolvla)
@@ -965,6 +966,26 @@ hardware context of `gemm.xclbin` (each attention layer then costs about 0.1 ms 
 `LiquidAI/d1o_switches/README.md`. The engine uses it when it is in the folder and preemption is off; `D1O_NO_SWITCH=1`
 turns it off.
 
+#### `d1:3b` → `D1-3B-NPU2`
+
+LiquidAI d1-3B is a one-pass decision model on the LFM2-2.6B backbone (22 conv and 8 attention layers, 2048 wide),
+served by the `lfm3_npu` engine (`d1_lfm2.cpp`). Its prompt pass reads a tree: the state is a causal trunk and every
+question a causal branch that sees the trunk and itself, so attention is `LiquidAI/d1_set_attention` in its tree mode.
+The package keeps most linears in Q4_K (the acc16 matmul, `MODEL_TYPE=TEXT`, `mmq.xclbin`) and the rest in 8 bits as
+bfp16 tiles (`MODEL_TYPE=TEXT_W16`, `mm16.xclbin`). All four files come from one build, so the switches always match
+the kernels they switch between.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-LiquidAI_d1q_switches` | Peano |
+| `d1q.switches` | `xclbins-LiquidAI_d1q_switches` | Peano |
+| `mm16.xclbin` | `xclbins-LiquidAI_d1q_switches` | Peano |
+| `mmq.xclbin` | `xclbins-LiquidAI_d1q_switches` | Peano |
+
+`d1q.switches` is not a kernel: it packs the aie2p-launchlib control-packet switches that let the bfp16-tile matmul
+and the attention run in the hardware context of `mmq.xclbin`; see `LiquidAI/d1q_switches/README.md`. The engine uses
+it when it is in the folder and preemption is off; `D1_NO_SWITCH=1` turns it off.
+
 #### `phi4-mini-it:4b` → `Phi4-mini-Instruct-NPU2`
 
 | Kernels | Artifacts | Compiler |
@@ -1044,6 +1065,26 @@ the rest on the host. `COHERE_ASR_NPU=off` keeps the decoder and the aligner on 
 `cohere_enc.xclbin` is the `gemm` app's xclbin, the context the switches run in; `cohere_enc.switches` packs a cold start
 of every app and a warm switch for every ordered pair (`cohere_asr/encoder_switches/README.md`). The engine has the
 package's RTP addresses built in (the lock's `xclbins-cohere_asr_encoder_switches` stanza).
+
+### Parakeet-TDT
+
+#### `parakeet-tdt-v2:0.6b` → `Parakeet-TDT-0.6B-v2-NPU2`
+
+On Linux with XRT the encoder's 24 Conformer blocks run on `block_fused.xclbin` (two array runs per block, the rel_pos
+attention core on the host between them); the features, the subsampling and the joint projection stay on the host. The
+greedy TDT loop runs on the array by default on Linux XRT, in its own hardware context, on `dec_loop_e.xclbin` (path
+E', the default) or `dec_loop.xclbin` (paths (a) and (b)); `PARAKEET_DECODER=host` keeps it on the host. On HRX and Windows the encoder runs
+on the host unless `PARAKEET_ENCODER=npu`, and the NPU decoder uses path (b) on HRX. See
+`FLM_DLL/detail/parakeet_tdt_npu/README.md`. The weights are the bf16 safetensors checkpoint, packed to bfp16 at load.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `block_fused.xclbin` | `xclbins-parakeet_tdt_block_fused_g1` | Peano |
+| `dec_loop.xclbin` | `xclbins-parakeet_tdt_dec_loop_g1` | Peano |
+| `dec_loop_e.xclbin` | `xclbins-parakeet_tdt_dec_loop_g1` | Peano |
+
+The engine has `block_fused`'s RTP address built in (every core at 64000, the lock's
+`xclbins-parakeet_tdt_block_fused_g1` stanza); `dec_loop` has no RTP buffers.
 
 ### Whisper
 

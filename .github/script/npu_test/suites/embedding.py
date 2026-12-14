@@ -72,7 +72,8 @@ def run(ctx) -> None:
     if not models:
         return
     with ctx.server("embedding-disabled", ["-e", "0"]) as server:
-        with ctx.case(NAME, "disabled", models[0], server):
+        with ctx.case(NAME, "disabled", models[0], server, tier="variant") as case:
+            case.gate()
             try:
                 embed(server, models[0], SINGLE_INPUT)
             except HttpError as error:
@@ -90,15 +91,18 @@ def run(ctx) -> None:
 
     for model in models:
         with ctx.server("embedding-primary", [model]) as server:
-            with ctx.case(NAME, "primary-model", model, server):
+            with ctx.case(NAME, "primary-model", model, server, tier="variant") as case:
+                case.gate()
                 expect(len(embed(server, model, SINGLE_INPUT)) == 1,
                        "standalone embedding server did not return one vector")
 
 
 def check(ctx, server, model: str) -> None:
-    with ctx.case(NAME, "base64", model, server):
+    with ctx.case(NAME, "base64", model, server, tier="variant") as case:
+        case.gate()
         check_wire_encoding(server, model)
-    with ctx.case(NAME, "invalid-input", model, server):
+    with ctx.case(NAME, "invalid-input", model, server, tier="variant") as case:
+        case.gate()
         for value in ("", ["valid", ""], [], [123]):
             try:
                 server.client.post_json("/v1/embeddings", {"model": model, "input": value})
@@ -107,9 +111,11 @@ def check(ctx, server, model: str) -> None:
             else:
                 raise AssertionError("accepted an empty string, empty batch, or token array")
     if model == "embed-gemma:300m":
-        with ctx.case(NAME, "length-policy", model, server):
+        with ctx.case(NAME, "length-policy", model, server, tier="variant") as case:
+            case.gate()
             check_length_policy(server, model)
-        with ctx.case(NAME, "dimensions", model, server):
+        with ctx.case(NAME, "dimensions", model, server, tier="variant") as case:
+            case.gate()
             req = {"model": model, "input": SINGLE_INPUT}
             native = embed(server, model, SINGLE_INPUT)[0]
             expect(len(native) == 768, "wrong native dimension")
@@ -119,7 +125,8 @@ def check(ctx, server, model: str) -> None:
                 norm = math.sqrt(sum(x*x for x in native[:dim]))
                 expect(len(v) == dim and all(abs(a - b / norm) < 1e-5 for a, b in zip(v, native)),
                        f"{dim}-dimensional vector is not the normalized native prefix")
-    with ctx.case(NAME, "single", model, server) as case:
+    with ctx.case(NAME, "single", model, server, tier="variant") as case:
+        case.gate()
         vectors = embed(server, model, SINGLE_INPUT)
         expect(len(vectors) == 1, f"expected 1 vector, got {len(vectors)}")
         vector = vectors[0]
@@ -127,7 +134,8 @@ def check(ctx, server, model: str) -> None:
         expect(norm > 0.0, "zero vector")
         case.data.update(dim=len(vector), norm=round(norm, 4))
 
-    with ctx.case(NAME, "batch", model, server) as case:
+    with ctx.case(NAME, "batch", model, server, tier="variant") as case:
+        case.gate()
         vectors = embed(server, model, BATCH_INPUTS)
         expect(len(vectors) == len(BATCH_INPUTS),
                f"expected {len(BATCH_INPUTS)} vectors, got {len(vectors)}")
@@ -135,7 +143,7 @@ def check(ctx, server, model: str) -> None:
         expect(len(dims) == 1, f"inconsistent dimensions across batch: {dims}")
         case.data["dim"] = dims[0]
 
-    with ctx.case(NAME, "similarity", model, server) as case:
+    with ctx.case(NAME, "similarity", model, server, tier="core") as case:
         vectors = embed(server, model, list(SIMILARITY_TRIPLE))
         expect(len(vectors) == 3, f"expected 3 vectors, got {len(vectors)}")
         near = cosine(vectors[0], vectors[1])
@@ -147,7 +155,7 @@ def check(ctx, server, model: str) -> None:
         expect(far <= MAX_UNRELATED_SIMILARITY,
                f"unrelated sentence scored {far:.4f}, above {MAX_UNRELATED_SIMILARITY}")
 
-    with ctx.case(NAME, "deterministic", model, server) as case:
+    with ctx.case(NAME, "deterministic", model, server, tier="core") as case:
         first = embed(server, model, SINGLE_INPUT)[0]
         second = embed(server, model, SINGLE_INPUT)[0]
         expect(len(first) == len(second),

@@ -291,6 +291,39 @@
                 "footprint": 1.2
             }
         },
+        "parakeet-tdt-v2": {
+            "0.6b": {
+                "supported_platforms": ["aie2p"],
+                "name": "Parakeet-TDT-0.6B-v2-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Parakeet-TDT-0.6B-v2-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Parakeet-TDT-0.6B-v2-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Parakeet-TDT-0.6B-v2-NPU2",
+                "modified_at": "2026-12-14T00:00:00Z",
+                "size": 1237036887,
+                "flm_min_version": "1.0.17",
+                "default_context_length": 4096,
+                "files": [
+                    "config.json",
+                    "model.safetensors",
+                    "processor_config.json",
+                    "tokenizer.json"
+                ],
+                "vlm": false,
+                "asr": true,
+                "details": {
+                    "format": "safetensors",
+                    "family": "parakeet-tdt-v2",
+                    "think": false,
+                    "parameter_size": "0.6B",
+                    "quantization_level": "BF16"
+                },
+                "label": [
+                    "audio",
+                    "transcription"
+                ],
+                "footprint": 2.2
+            }
+        },
         "nanbeige4.1": {
             "3b": {
                 "supported_platforms": ["aie2p"],
@@ -2059,6 +2092,37 @@
                     "decision"
                 ],
                 "footprint": 4.0
+            },
+            "3b": {
+                "supported_platforms": ["aie2p"],
+                "name": "D1-3B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/D1-3B-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/D1-3B-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/D1-3B-NPU2",
+                "size": 2990565240,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "vision_weight.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja",
+                    "processor_config.json"
+                ],
+                "default_context_length": 32768,
+                "max_prefill_len": 32768,
+                "details": {
+                    "format": "NPU2",
+                    "family": "d1",
+                    "think": false,
+                    "parameter_size": "3B",
+                    "quantization_level": "Q4_K"
+                },
+                "label":[
+                    "decision"
+                ],
+                "footprint": 6.5
             }
         },
         "whisper-v3": {
