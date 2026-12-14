@@ -634,10 +634,9 @@ class BenchSelect(unittest.TestCase):
         self.assertEqual((s.bench, s.metric_ts), ([], {"d1"}))
         s = self.select(f"{self.DLL}include/models/qwen3/qwen3_npu.hpp")
         self.assertEqual(s.bench, ["qwen3:0.6b", "qwen3-it:4b"])
-        # A header directory no engine owns: unknown, not "every engine".
-        s = self.select(f"{self.DLL}include/models/nova/nova.hpp")
-        self.assertFalse(s.known)
-        self.assertIn("HEADERS", s.reasons[0])
+        # A header directory no engine owns: an error, not "every engine".
+        with self.assertRaisesRegex(select_models.changes.ConfigError, "include/models/nova.*HEADERS"):
+            self.select(f"{self.DLL}include/models/nova/nova.hpp")
 
     def test_engines_json_names_added_tags_only(self):
         path = f"{self.DLL}engines.json"

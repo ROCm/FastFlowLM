@@ -10,9 +10,11 @@ devkit-bench.yml, or a dispatched run's artifacts) and this checkout:
                 .github/script/ci/devkit_bench_select.py: the models whose
                 own code the change touched, and the tags it names; nothing
                 for shared code alone), in that order, capped at PR_CAP; the
-                rest is reported as over the cap. Without that list (a
-                caller from before it, or a selection changes.py could not
-                make) as before: the models of the dev-kit engines serving
+                rest is reported as over the cap. Without that list (only
+                a pull request whose build-and-test.yml predates it: when
+                changes.py cannot pick, it benches nothing) as before, kept
+                unchanged until those are rebased, then to be removed: the
+                models of the dev-kit engines serving
                 the touched families (engines.json "models"; only those
                 whose catalog family was touched), plus the models whose
                 kernels Build and Test rebuilt (devkit-xclbins.yml

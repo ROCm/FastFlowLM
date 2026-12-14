@@ -30,8 +30,9 @@ the benches count as source (changes.is_bench_source) is one of:
                     for every family. Without the diff, every family.
   own headers       flm-dev-kit/FLM_DLL/include/models/<x>/: HEADERS[x], else
                     the engine named x or x_npu (changes.header_owner), with
-                    all its families. A header directory neither names makes
-                    the selection unknown: add it to HEADERS.
+                    all its families. A header directory neither names is an
+                    error (changes.ConfigError: Build and Test's changes job
+                    fails): add it to HEADERS.
   engines.json      the tags added to an engine's "models" are named; edits
                     to "uses" or "families" count as nothing.
   shared code       the rest of flm-dev-kit/FLM_DLL: the shared units
@@ -64,9 +65,9 @@ are listed as metric_ts (their suites' own metrics stand in). New catalog
 tags come first, then smallest first.
 
 Unknown: no engines.json, or a base side needed to compare (engines.json,
-kernel_assignment.json, build_units.json) that git cannot show, or an
-include/models directory no engine owns. The caller then falls back to its
-own rule.
+kernel_assignment.json, build_units.json) that git cannot show. The caller
+(changes.py) then benches nothing on the pull request and counts the change
+as shared: the nightly benches cover it. No earlier rule is fallen back on.
 
 Standard library and git only.
 """
@@ -184,7 +185,7 @@ class Sources:
 @dataclass
 class Selection:
     # False: the selection could not be made (see reasons); the caller
-    # falls back to its own rule.
+    # benches nothing and leaves the change to the nightly benches.
     known: bool = True
     # The models to bench, in order, uncapped.
     bench: list = field(default_factory=list)
@@ -449,12 +450,14 @@ def _dll_file(path: str, engines: changes.DevkitEngines, src: Sources, s: Select
         if parts[2] in HEADERS:
             engine, fams = HEADERS[parts[2]]
             if engine not in engines.engines:
-                return f"{path}: HEADERS names {engine}, which engines.json does not"
+                raise changes.ConfigError(f"{path}: devkit_bench_select.py HEADERS names {engine}, "
+                                          f"which engines.json does not")
             s.engines.setdefault(engine, set()).update(set(fams) & engines.families(engine))
             return None
         engine = engines.header_owner(parts[2])
         if engine is None:
-            return f"{path}: no engine owns include/models/{parts[2]} (add it to HEADERS)"
+            raise changes.ConfigError(f"{path}: no engine owns include/models/{parts[2]}: add it to "
+                                      f"HEADERS in .github/script/ci/devkit_bench_select.py")
         s.engines.setdefault(engine, set()).update(engines.families(engine))
         return None
     s.shared.append(path)
@@ -523,7 +526,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     if files is None:
         print(json.dumps(unknown("changed files unknown").as_dict(), indent=1))
         return 0
-    print(json.dumps(select([f.replace("\\", "/") for f in files], Sources(git, args.repo)).as_dict(), indent=1))
+    try:
+        sel = select([f.replace("\\", "/") for f in files], Sources(git, args.repo))
+    except changes.ConfigError as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(sel.as_dict(), indent=1))
     return 0
 
 

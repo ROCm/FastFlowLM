@@ -1310,13 +1310,11 @@ class DevKitBench(unittest.TestCase):
                                     "flm-dev-kit/FLM_DLL/.gitignore"), "false")
 
     def test_engine_source_benches(self):
-        # engines.json: its diff is unknown without git, so the old rule.
         for path in ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
                      "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu_detail.hpp",
                      "flm-dev-kit/FLM_DLL/detail/qwen3_npu/Makefile",
                      "flm-dev-kit/FLM_DLL/detail/qwen3_npu/CMakeLists.txt",
-                     "flm-dev-kit/FLM_DLL/include/models/qwen3/qwen3_npu.hpp",
-                     "flm-dev-kit/FLM_DLL/engines.json"):
+                     "flm-dev-kit/FLM_DLL/include/models/qwen3/qwen3_npu.hpp"):
             with self.subTest(path=path):
                 self.assertEqual(self.bench(path), "true")
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp")
@@ -1350,14 +1348,32 @@ class DevKitBench(unittest.TestCase):
         self.assertEqual(self.bench("flm-dev-kit/FLM_DLL/detail/qwen3_5_omni/qwen3_5_omni_npu.cpp"), "false")
 
     def test_kernel_source_benches(self):
-        # build_units.json and kernel_assignment.json: their diff is unknown
-        # without git, so the old rule.
         for path in ("flm-dev-kit/FLM_Xclbin/Gemma4/decoding/kernel/k.cc",
-                     "flm-dev-kit/FLM_Xclbin/Gemma4/decoding/kernel/k.h",
-                     "flm-dev-kit/FLM_Xclbin/build_units.json",
-                     "flm-dev-kit/FLM_Xclbin/kernel_assignment.json"):
+                     "flm-dev-kit/FLM_Xclbin/Gemma4/decoding/kernel/k.h"):
             with self.subTest(path=path):
                 self.assertEqual(self.bench(path), "true")
+
+    def test_unknown_selection_benches_nothing_and_counts_as_shared(self):
+        # A map whose base git cannot show (no --base here): the models cannot
+        # be picked. No pull request bench (no fallback to an earlier rule);
+        # the nightly gives every engine a first bench.
+        for path in ("flm-dev-kit/FLM_DLL/engines.json", "flm-dev-kit/FLM_Xclbin/build_units.json",
+                     "flm-dev-kit/FLM_Xclbin/kernel_assignment.json"):
+            with self.subTest(path=path):
+                out = cli("--files", path)
+                self.assertEqual((out["devkit_bench"], out["devkit_bench_source"], out["devkit_bench_shared"],
+                                  out["devkit_bench_models"]), ("false", "true", "true", ""))
+                self.assertIn("could not be picked", out["summary"])
+
+    def test_unowned_header_directory_fails(self):
+        res = subprocess.run([sys.executable, str(SCRIPT), "--files",
+                              "flm-dev-kit/FLM_DLL/include/models/nosuch/x.hpp"],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("::error::", res.stdout)
+        self.assertIn("include/models/nosuch", res.stdout)
+        self.assertIn("HEADERS", res.stdout)
+        self.assertNotIn("devkit_bench=", res.stdout)
 
     def test_shared_kernels_alone_do_not_bench(self):
         # Kernels models of several lineages use, the RTP lock, and the
@@ -1416,7 +1432,10 @@ class DevKitBench(unittest.TestCase):
                                     "flm-dev-kit/FLM_Xclbin/Gemma4/decoding/kernel/k.cc"), "true")
 
     def test_unknown_and_empty(self):
-        self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["devkit_bench"], "true")
+        # Unknown changed files: no pull request bench, shared for the nightly.
+        out = cli("--base", "0" * 40, "--head", "HEAD")
+        self.assertEqual((out["devkit_bench"], out["devkit_bench_source"], out["devkit_bench_shared"]),
+                         ("false", "true", "true"))
         # No changed files tests more on the product side ("when in doubt it
         # tests more"), but the user's rule (bench only when engine or kernel
         # source changed) deliberately overrides that for the benches.
@@ -1466,7 +1485,6 @@ class DevKitFamilies(unittest.TestCase):
                      "flm-dev-kit/FLM_DLL/detail/lm_head/lm_head.cpp",
                      "flm-dev-kit/FLM_DLL/detail/vision_common/conv3dPatchEmbedding.cpp",
                      "flm-dev-kit/FLM_DLL/include/buffer.hpp",
-                     "flm-dev-kit/FLM_DLL/include/models/nosuch/x.hpp",
                      "flm-dev-kit/FLM_DLL/detail/nosuch/x.cpp",
                      "flm-dev-kit/FLM_DLL/cmake/flm_hrx.cmake",
                      "flm-dev-kit/FLM_DLL/build.sh",

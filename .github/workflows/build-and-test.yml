@@ -1886,8 +1886,9 @@ jobs:
       families: ${{ github.event_name == 'pull_request' && needs.changes.outputs.devkit-families || '' }}
       xclbin-models: ${{ needs.devkit-xclbins.outputs.touched-models || '[]' }}
       bench-models: ${{ github.event_name == 'pull_request' && needs.devkit-xclbins.outputs.bench-models || '' }}
-      # The models to bench, when changes could pick them (families,
-      # xclbin-models and bench-models select otherwise).
+      # The models to bench (changes devkit-bench is true only when it
+      # picked some). families, xclbin-models and bench-models select only
+      # for a caller from before it (select_models.py).
       pr-models: ${{ github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench-models || '' }}
       xclbins: >-
         ${{ needs.devkit-xclbins.result == 'success' && needs.devkit-xclbins.outputs.touched-models != ''
