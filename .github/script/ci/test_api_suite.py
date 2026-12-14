@@ -342,6 +342,29 @@ class ApiCaseSelection(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": "off"}):
             self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).args(), [])
 
+    def test_a_release_runs_every_case(self) -> None:
+        # release.yml calls build-and-test.yml on the pr tier with release:
+        # true; its workflow-level env turns the tiers off for that, so the
+        # release's api suite still runs the full cases (no nightly gate yet).
+        workflows = REPO / ".github" / "workflows"
+        lines = (workflows / "build-and-test.yml").read_text(encoding="utf-8").splitlines()
+        self.assertIn("env:", lines, "build-and-test.yml has no workflow-level env")
+        env = lines[lines.index("env:") + 1:]
+        env = env[:next(i for i, line in enumerate(env) if not line.startswith("  "))]
+        self.assertIn("  FLM_CASE_TIERS: ${{ inputs.release && 'off' || vars.FLM_CASE_TIERS }}", env)
+        release = (workflows / "release.yml").read_text(encoding="utf-8")
+        self.assertRegex(release, r"uses: \./\.github/workflows/build-and-test\.yml\s+with:"
+                                  r"(?:\s+[\w-]+: \S+)*?\s+release: true")
+        with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": "off"}):
+            for label in ("linux-xrt-portable", "windows-xrt", "linux-hrx-portable"):
+                with self.subTest(label=label):
+                    sel = api.case_selection(_ctx(tier="pr", label=label))
+                    self.assertEqual(sel.args(), [])
+                    self.assertTrue(sel.runs_usage("full"))
+        # Unset (vars.FLM_CASE_TIERS empty on any other run): tiers on.
+        with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": ""}):
+            self.assertEqual(api.case_selection(_ctx()).tiers, ["core", "variant"])
+
     def test_usage_runs_when_its_tier_is_picked(self) -> None:
         sel = api.case_selection(_ctx())
         self.assertTrue(sel.runs_usage("core"))

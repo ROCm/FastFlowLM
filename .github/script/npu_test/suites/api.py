@@ -64,7 +64,9 @@ USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 # (CI_MQ_LIVE=true; until then on every package, as before), full only on the
 # nightly. Whatever the tier, a Windows XRT job also runs the cases sensitive
 # to the OS and a Linux HRX job those sensitive to the runtime.
-# FLM_CASE_TIERS=off runs every case on every tier, as before the tiers.
+# FLM_CASE_TIERS=off runs every case on every tier, as before the tiers;
+# build-and-test.yml sets it for a release, which runs on the pr tier but has
+# no nightly to catch what the full cases would, and from vars.FLM_CASE_TIERS.
 PR_CASE_TIERS = ["core", "variant"]
 PRIMARY_LABEL = "linux-xrt"  # label prefix of the primary package
 SENSITIVE_BY_LABEL = {"windows-xrt": ["os"], "linux-hrx": ["runtime"]}
