@@ -157,6 +157,65 @@ class Coverage(unittest.TestCase):
                 self.assertEqual(rule.impact, impact)
 
 
+def near_paths(files: list) -> set:
+    """Paths beside the tracked ones that no tracked file shows: each path
+    as a directory, a new subdirectory beside it, and a name it is the
+    prefix or suffix of. A glob ending where changes.py's regex only
+    matches a prefix (or the reverse) differs on these."""
+    out = set()
+    for f in files:
+        folder, _, name = f.rpartition("/")
+        folder = folder + "/" if folder else ""
+        out |= {f, f + "/x/y.cpp", f"{folder}zz_new/y.cpp", f"{folder}zz_{name}", f"{folder}{name}_zz"}
+    return out
+
+
+class Facets(unittest.TestCase):
+    """Each also: facet against the changes.py table it replaces, on the
+    tracked paths and the paths next to them (near_paths)."""
+
+    # facet -> (changes.py's test, whether the facet must equal it or only
+    # include it: hipep also names the suites Test Windows HIPEP runs).
+    TABLES = {
+        "deb": (changes.DEB_INPUTS.match, True),
+        "msi": (changes.MSI_INPUTS.match, True),
+        "devkit-catalog": (changes.DEVKIT_CATALOG.match, True),
+        "source": (changes.SOURCE_BUILD.match, True),
+        "asr-full": (changes.ASR_ONLY.match, True),
+        "asr-lines": (changes.ASR_SHARED.match, True),
+        "devkit-ci": (changes.DEVKIT_CI.match, True),
+        "engine-build-ci": (changes.ENGINE_BUILD_CI.match, True),
+        "hrx-pin": (changes.HRX_PIN.match, True),
+        "shipped-kernel": (changes.SHIPPED_KERNEL.match, True),
+        "xrt-library": (lambda p: p.startswith("src/lib/xrt/"), True),
+        "hipep": (changes.HIPEP_SHARED.match, False),
+    }
+
+    def test_facets_match_the_regexes_they_replace(self):
+        files = tracked_files()
+        if not files:
+            self.skipTest("git ls-files is not available")
+        m = Shared.load().manifest
+        wrong: dict = {}
+        for path in sorted(near_paths(files)):
+            tags, _ = m.facets(path)
+            for tag, (test, equal) in self.TABLES.items():
+                legacy = bool(test(path))
+                if legacy != (tag in tags) and (equal or legacy):
+                    wrong.setdefault(tag, []).append(f"{path}: changes.py {legacy}, manifest {tag in tags}")
+        self.assertEqual({t: w[:5] for t, w in wrong.items()}, {},
+                         "an also: glob in .github/ci/manifest.yml matches other paths than the changes.py "
+                         "table it replaces (a prefix regex wants ** at the end of the glob)")
+
+    def test_the_prefix_cases(self):
+        # The ones a whole-name glob missed: changes.py reads them as prefixes.
+        for path in (".github/script/npu_test/lib/x.py", "src/detail/gemma4e_npu/gemma4e_audio/x.cpp",
+                     "src/lib/xrt/qwen3_asr_npu/x", "src/lib/xrt/whisper_npu_dir/x.so"):
+            with self.subTest(path=path):
+                legacy, ours = both([path])
+                self.assertEqual({k: ours[k] for k in legacy if legacy[k] != ours[k]}, {})
+
+
 class Golden(unittest.TestCase):
     """The last 100 merged pull requests' file lists, through both."""
 

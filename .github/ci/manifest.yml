@@ -175,7 +175,7 @@ rules:
   - {paths: ["src/{common,include}/oga/**"], impact: gpu}
 
   # The Gemma4e engine built from source.
-  - {paths: ["src/detail/gemma4e_npu/gemma4e_audio*"], impact: gemma4e-ext, suites: [asr]}
+  - {paths: ["src/detail/gemma4e_npu/gemma4e_audio**"], impact: gemma4e-ext, suites: [asr]}
   - {paths: ["src/detail/**"], impact: gemma4e-ext}
 
   # The src/test programs: the NPU suites read a few (NPU_TEST_INPUTS),
@@ -200,7 +200,8 @@ rules:
   - {paths: ["src/{common,include}/AutoModel/modeling_qwen3_asr*.{cpp,hpp}", "src/common/AutoModel/*_audio.cpp"],
      impact: asr, families: by-path, hipep: gpu-family}
   - {paths: ["src/{common,include}/{audio_process_utils,audio}/**", "src/include/{pocketfft,dr_libs}/**"], impact: asr}
-  - {paths: ["src/lib/{xrt,hrx}/*whisper_npu*", "src/lib/{xrt,hrx}/*qwen3_asr_npu*"], impact: asr, families: by-path}
+  # Prefixes, as changes.py ASR_ONLY reads them: a directory of that name too.
+  - {paths: ["src/lib/{xrt,hrx}/*whisper_npu**", "src/lib/{xrt,hrx}/*qwen3_asr_npu**"], impact: asr, families: by-path}
   - {paths: ["src/xclbins/{Whisper-V3-Turbo-NPU2,Whisper-Medium-NPU2,Confucius4-R2T2-NPU2}/**"],
      impact: asr, families: by-path}
 
@@ -276,11 +277,15 @@ also:
              "src/include/{update,device_load}.hpp", "src/common/utils.cpp", "src/{CMakeLists.txt,CMakePresets.json}",
              "src/lib/*", "third_party/**", ".github/workflows/{build-and-test,win-build}.yml",
              ".github/actions/{win-build,install-package,npu-test,detect-changes}/**",
-             ".github/script/npu_test/*", ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**",
+             ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**",
              ".github/script/npu_test/suites/{chat,api,shutdown}.py", ".github/script/npu_test/console.py",
              ".github/script/npu_test/assets/{vision/**,test_image1.jpg}", "src/test/{openai_api_test,openai_usage}/**",
              "src/schemas/**", "src/cmake/FastFlowLMModelExtension*.cmake", "src/cmake/FastFlowLMModelExtension*.cmake.in"],
      unless: ["src/{common,include}/AutoModel/modeling_**"], add: [hipep]}
+  # The harness at any depth, bar the suites, assets and tools (the suites
+  # Test Windows HIPEP runs are named above).
+  - {paths: [".github/script/npu_test/**"], unless: [".github/script/npu_test/{suites,assets,tools}/**"],
+     add: [hipep]}
   # What the models-from-source and model-extension jobs build or load
   # (SOURCE_BUILD; changes.source_build_headers adds the headers they include).
   - {paths: ["src/detail/**", "src/test/{model_extension_gemma4e,model_extension_consumer}/**", "src/schemas/**",
@@ -297,10 +302,10 @@ also:
   # Speech-only code: the whole ASR set (ASR_ONLY); the shared server
   # files whose changed lines are read for audio wording (ASR_SHARED).
   - {paths: ["src/{common,include}/whisper/**", "src/xclbins/{Whisper-V3-Turbo-NPU2,Whisper-Medium-NPU2}/**",
-             "src/lib/{xrt,hrx}/*whisper_npu*", "src/{common,include}/models/qwen3_asr/**",
+             "src/lib/{xrt,hrx}/*whisper_npu**", "src/{common,include}/models/qwen3_asr/**",
              "src/{common,include}/AutoModel/modeling_qwen3_asr*.{cpp,hpp}", "src/xclbins/Confucius4-R2T2-NPU2/**",
-             "src/lib/{xrt,hrx}/*qwen3_asr_npu*", "src/{common,include}/{audio_process_utils,audio}/**",
-             "src/common/AutoModel/*_audio.cpp", "src/detail/gemma4e_npu/gemma4e_audio*",
+             "src/lib/{xrt,hrx}/*qwen3_asr_npu**", "src/{common,include}/{audio_process_utils,audio}/**",
+             "src/common/AutoModel/*_audio.cpp", "src/detail/gemma4e_npu/gemma4e_audio**",
              "src/include/{pocketfft,dr_libs}/**", "src/cmake/FlmAudioCodecs.cmake", "src/server/multipart.{cpp,hpp}",
              ".github/script/npu_test/suites/{asr,whisper}*.py", ".github/script/npu_test/assets/asr_eval/**"],
      add: [asr-full]}

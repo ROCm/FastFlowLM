@@ -481,6 +481,13 @@ class Manifest:
         if rule is None:
             return None
         m = Match(path, rule)
+        m.tags, m.link_areas = self.facets(path, engine_libs)
+        return m
+
+    def facets(self, path: str, engine_libs: frozenset = frozenset()) -> tuple:
+        """(tags, dev-kit link areas) the also: entries give path, whatever
+        its rule (or none)."""
+        tags_out, areas = set(), set()
         for also in self.also:
             if not also.rx.match(path) or (also.unless is not None and also.unless.match(path)):
                 continue
@@ -489,9 +496,9 @@ class Manifest:
                 tags.discard("devkit-link")
                 lib = path.rsplit("/", 1)[-1]
                 if not (also.except_engine_libraries and lib in engine_libs):
-                    m.link_areas |= also.areas
-            m.tags |= tags
-        return m
+                    areas |= also.areas
+            tags_out |= tags
+        return tags_out, areas
 
     def match_all(self, files: Iterable[str], engine_libs: frozenset = frozenset()) -> dict:
         out, unknown = {}, []
