@@ -64,7 +64,7 @@ def nonstream_json(api: Api, body: dict, schema: Any) -> tuple[dict, Any]:
 # ---------------------------------------------------------------- json_object
 
 
-@case
+@case(tier="core")
 def json_object_nonstream(api: Api) -> None:
     """json_object returns a JSON object."""
     body = api.body(user("Describe the color red as JSON with keys name and hex."),
@@ -73,7 +73,7 @@ def json_object_nonstream(api: Api) -> None:
     expect(isinstance(value, dict), f"json_object returned {type(value).__name__}")
 
 
-@case
+@case(tier="variant")
 def json_object_stream(api: Api) -> None:
     """json_object, streamed: the folded content is a JSON object."""
     body = api.body(user("Describe the color red as JSON with keys name and hex."),
@@ -85,7 +85,7 @@ def json_object_stream(api: Api) -> None:
 # ---------------------------------------------------------------- json_schema
 
 
-@case
+@case(tier="variant")
 def schema_flat(api: Api) -> None:
     """A flat schema with required string and integer fields."""
     body = api.body(user("Extract the person: Alice is 31 years old and lives in Berlin."),
@@ -93,7 +93,7 @@ def schema_flat(api: Api) -> None:
     nonstream_json(api, body, PERSON_SCHEMA)
 
 
-@case
+@case(tier="variant")
 def schema_enum(api: Api) -> None:
     """A string enum only lets the listed labels through."""
     body = api.body(user("Classify the sentiment of: 'I loved this movie!'"),
@@ -101,7 +101,7 @@ def schema_enum(api: Api) -> None:
     nonstream_json(api, body, SENTIMENT_SCHEMA)
 
 
-@case
+@case(tier="variant")
 def schema_nested_refs(api: Api) -> None:
     """Pydantic style $defs/$ref nesting, a list of objects."""
     body = api.body(user("Bob orders 2 apples and 3 pears. Extract the order."),
@@ -109,7 +109,7 @@ def schema_nested_refs(api: Api) -> None:
     nonstream_json(api, body, ORDER_SCHEMA)
 
 
-@case
+@case(tier="variant")
 def schema_keywords(api: Api) -> None:
     """const, anyOf, integer bounds and a string pattern."""
     body = api.body(user("Review a margherita pizza eaten on 2026-03-14: score it 1-5 and say if it is vegetarian."),
@@ -117,7 +117,7 @@ def schema_keywords(api: Api) -> None:
     nonstream_json(api, body, REVIEW_SCHEMA)
 
 
-@case
+@case(tier="variant")
 def schema_unanchored_pattern(api: Api) -> None:
     """An unanchored pattern only has to match somewhere in the string."""
     if api.model in UNKEYED_JSON_LOOPS:
@@ -130,7 +130,7 @@ def schema_unanchored_pattern(api: Api) -> None:
     expect("paris" in value["city"].lower(), f"the pattern \\S did not leave room for the city: {value['city']!r}")
 
 
-@case
+@case(tier="core")
 def schema_stream(api: Api) -> None:
     """json_schema, streamed: the folded content validates."""
     body = api.body(user("Bob orders 2 apples and 3 pears. Extract the order."),
@@ -140,7 +140,7 @@ def schema_stream(api: Api) -> None:
     expect_json(folded.content, folded.finish_reason, ORDER_SCHEMA)
 
 
-@case
+@case(tier="core")
 def schema_with_thinking(api: Api) -> None:
     """Thinking stays free text; only content is held to the schema."""
     body = api.body(user("Extract the person: Alice is 31 years old and lives in Berlin."),
@@ -150,7 +150,7 @@ def schema_with_thinking(api: Api) -> None:
     flm_api.assert_no_markers(msg.get("reasoning_content"), "reasoning_content")
 
 
-@case
+@case(tier="variant")
 def schema_without_thinking(api: Api) -> None:
     """With thinking off the grammar leaves no room for a reasoning block."""
     body = api.body(user("Extract the person: Alice is 31 years old and lives in Berlin."),
@@ -160,7 +160,7 @@ def schema_without_thinking(api: Api) -> None:
         expect("reasoning_content" not in msg, "think=false with a schema still produced reasoning_content")
 
 
-@case
+@case(tier="variant")
 def schema_beats_auto_tools(api: Api) -> None:
     """With tool_choice auto, response_format wins: JSON content and no calls."""
     body = api.body(user("Extract the person: Alice is 31 years old and lives in Berlin."),
@@ -168,7 +168,7 @@ def schema_beats_auto_tools(api: Api) -> None:
     nonstream_json(api, body, PERSON_SCHEMA)
 
 
-@case
+@case(tier="variant")
 def text_format(api: Api) -> None:
     """response_format text is plain, unconstrained output."""
     choice = api.ok(api.body(user("Say hello."), response_format={"type": "text"}, max_tokens=32))

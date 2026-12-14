@@ -226,7 +226,8 @@ concurrency:
 #
 # FLM_CASE_TIERS is the case tiers' rollback switch (repository variable;
 # unset is on): "off" runs every case on the pr tier too, as before the
-# tiers. Values off|on, default on, legacy off; observed for two weeks from
+# tiers, in the harness's own suites and in the API tests run_all.py runs
+# (npu_test/suites/api.py; the harness's clean environment keeps FLM_*). Values off|on, default on, legacy off; observed for two weeks from
 # the day it is merged, then deleted with the off path two weeks after that.
 # A release (release.yml) always runs every case: it runs the pr tier, and
 # nothing yet holds it for a green nightly that ran the full cases.
