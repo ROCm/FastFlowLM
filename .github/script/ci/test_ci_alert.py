@@ -102,6 +102,15 @@ class Signatures(unittest.TestCase):
     def test_code_spans_neutralize_markup(self):
         self.assertEqual(ca.code("raw '</think>' by @someone `x`"), "`raw '</think>' by @someone 'x'`")
 
+    def test_error_key_drops_the_model_and_the_request(self):
+        a = ('HttpError: HTTP 500 from http://127.0.0.1:46753/v1/chat/completions: {"error":{"message":'
+             '"Failed to load minicpm5:15b-a2.5b model: Failed to allocate hrx::ext::bo: hrx_buffer_allocate failed",'
+             '"type":"server_error"}}')
+        b = a.replace("46753", "1").replace("minicpm5:15b-a2.5b", "phi4-mini-it:4b")
+        self.assertEqual(ca.error_key(a), ca.error_key(b))
+        self.assertEqual(ca.error_key(a),
+                         "Failed to load <model> model: Failed to allocate hrx::ext::bo: hrx_buffer_allocate failed")
+
     def test_marker_roundtrip(self):
         body = ca.issue_body("chat/answer [m]", [ca.Failure("j", "chat", "answer", "m")],
                              ca.Context({"html_url": "u", "event": "push", "head_sha": "a" * 40}))
@@ -180,8 +189,26 @@ class PlanTests(unittest.TestCase):
         self.assertFalse(plan.rerun)
         self.assertTrue(plan.issues)
 
+    def test_a_cascade_is_one_issue(self):
+        err = ('HttpError: HTTP 500: {"error":{"message":"Failed to load {m} model: hrx_buffer_allocate failed"}}')
+        lines = [f"{TS}  FAIL chat/vision-photo [minicpm-ocr:1.0] (63.8s): Inference failed"]
+        for m in ("a:1b", "b:2b", "c:3b"):
+            for case in ("answer", "non-stream"):
+                lines.append(f"{TS}  FAIL chat/{case} [{m}] (0.5s): " + err.replace("{m}", m))
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "\n".join(lines)}), 9, "o/r")
+        sigs = sorted(s for s, _, _, _ in plan.issues)
+        self.assertEqual(sigs, ["cascade: Failed to load <model> model: hrx_buffer_allocate failed",
+                                "chat/vision-photo [minicpm-ocr:1.0]"])
+        body = next(b for s, _, b, _ in plan.issues if s.startswith("cascade"))
+        self.assertEqual(body.count("| Test Linux XRT portable |"), 6)
+
+    def test_two_models_failing_alike_are_no_cascade(self):
+        lines = [f"{TS}  FAIL chat/answer [{m}] (0.5s): same error" for m in ("a:1b", "b:2b")]
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "\n".join(lines)}), 9, "o/r")
+        self.assertEqual(sorted(s for s, _, _, _ in plan.issues), ["chat/answer [a:1b]", "chat/answer [b:2b]"])
+
     def test_new_issues_are_capped(self):
-        log = "\n".join(f"{TS}  FAIL chat/answer [m{i}:1b] (1.0s): x" for i in range(25))
+        log = "\n".join(f"{TS}  FAIL chat/answer [m{i}:1b] (1.0s): error {chr(97 + i)}" for i in range(25))
         plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: log}), 9, "o/r")
         self.assertEqual(len(plan.issues), ca.MAX_NEW_ISSUES + 1)
         self.assertIn("15 more failures", plan.issues[-1][1])
