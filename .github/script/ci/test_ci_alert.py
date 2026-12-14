@@ -1,0 +1,324 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+"""Tests for ci_alert.py: log parsing, grouping, classification and the plan,
+against a fake of its GitHub calls."""
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ci_alert as ca  # noqa: E402
+
+TS = "2026-12-13T08:01:02.1234567Z "
+
+NPU_LOG = "\n".join(TS + line for line in [
+    "== api: 3 models",
+    "  PASS api/test_sampling.seed_reproduces [gemma4-it:e2b] (2.0s)",
+    "  FAIL api/test_reasoning.think_on_stream [lfm2.5-tk:1.2b] (11.9s): raw marker '</think>' leaked",
+    "  FAIL api/test_reasoning.think_off_stream [lfm2.5-tk:1.2b] (11.9s): raw marker '</think>' leaked",
+    "  FAIL chat/answer [gpt-oss:20b] (40.7s): HttpError: HTTP 500",
+    "  FAIL api/openai_api_test [qwen3.6-oga-hipep:27b] (1800.0s): run_all.py killed: timed out",
+    "  WARN chat/vision [gemma4-it:e2b] (1.0s): known failure",
+    "##[error]NPU tests failed; see the summary and the npu-test-linux-xrt-portable artifact.",
+    "##[error]Process completed with exit code 1.",
+])
+
+BUILD_LOG = "\n".join(TS + line for line in [
+    "check_routes: FAILED",
+    "##[error]MiniCPM5/moe_decoding: make bitstream failed (exit 2)",
+    "##[error]Kernel builds that failed: xclbins-MiniCPM5_moe_decoding",
+    "##[error]Process completed with exit code 1.",
+])
+
+
+class Parse(unittest.TestCase):
+    def test_case_lines(self):
+        fs = ca.parse_log("Test Linux XRT portable", NPU_LOG)
+        self.assertEqual([(f.suite, f.case, f.model) for f in fs], [
+            ("api", "test_reasoning.think_on_stream", "lfm2.5-tk:1.2b"),
+            ("api", "test_reasoning.think_off_stream", "lfm2.5-tk:1.2b"),
+            ("chat", "answer", "gpt-oss:20b"),
+            ("api", "openai_api_test", "qwen3.6-oga-hipep:27b"),
+        ])
+        self.assertIn("</think>", fs[0].detail)
+
+    def test_ansi_and_timestamps(self):
+        fs = ca.parse_log("j", TS + "\x1b[31m  FAIL chat/answer [m:1b] (1.0s): x\x1b[0m")
+        self.assertEqual((fs[0].suite, fs[0].case, fs[0].model), ("chat", "answer", "m:1b"))
+
+    def test_first_specific_error_without_cases(self):
+        fs = ca.parse_log("devkit-xclbins-main / build (shard 6)", BUILD_LOG, "Build")
+        self.assertEqual(len(fs), 1)
+        self.assertEqual(fs[0].suite, "job")
+        self.assertIn("MiniCPM#/moe_decoding", fs[0].case)
+
+    def test_empty_log(self):
+        fs = ca.parse_log("j", "", "Test")
+        self.assertEqual(fs[0].case, "Test: failed")
+        self.assertIn("could not be read", fs[0].detail)
+
+    def test_case_with_spaces(self):
+        fs = ca.parse_log("j", TS + "  FAIL setup/new model [foo:1b] (0.0s): not listed")
+        self.assertEqual((fs[0].suite, fs[0].case, fs[0].model), ("setup", "new model", "foo:1b"))
+
+    def test_unittest_failures(self):
+        log = "\n".join(TS + l for l in [
+            "FAIL: test_ci_scripts_outside_the_closure_have_a_caller (test_changes.Cli.test_x) (path='a')",
+            "Traceback (most recent call last):", "AssertionError: 'x' not found",
+            "##[error]Process completed with exit code 1."])
+        fs = ca.parse_log("changes", log, "Test change detection and the test plan")
+        self.assertEqual(fs[0].case, "Test change detection and the test plan: unit tests")
+        self.assertIn("test_ci_scripts_outside_the_closure_have_a_caller", fs[0].detail)
+
+    def test_compiler_error(self):
+        fs = ca.parse_log("Build", TS + "src/a.cpp(12): error C2065: 'x': undeclared identifier", "Build")
+        self.assertTrue(fs[0].case.startswith("Build: "))
+        self.assertIn("C#", fs[0].case)
+
+    def test_no_specific_line_keeps_the_tail(self):
+        fs = ca.parse_log("j", TS + "something went wrong\n" + TS + "##[error]Process completed with exit code 1.", "Run")
+        self.assertEqual(fs[0].case, "Run: failed")
+        self.assertIn("something went wrong", fs[0].detail)
+
+
+class Signatures(unittest.TestCase):
+    def test_api_module_groups_per_model(self):
+        a = ca.Failure("Test Linux XRT portable", "api", "test_reasoning.think_on_stream", "lfm2.5-tk:1.2b")
+        b = ca.Failure("Test Windows XRT", "api", "test_reasoning.think_off_stream", "lfm2.5-tk:1.2b")
+        c = ca.Failure("Test Windows XRT", "api", "test_reasoning.think_off_stream", "qwen3:4b")
+        self.assertEqual(ca.signature(a), ca.signature(b))
+        self.assertNotEqual(ca.signature(a), ca.signature(c))
+
+    def test_job_errors_group_across_shards(self):
+        a = ca.Failure("devkit-xclbins-main / build (shard 6)", "job", "x")
+        b = ca.Failure("devkit-xclbins-main / build (shard 2)", "job", "x")
+        self.assertEqual(ca.signature(a), ca.signature(b))
+
+    def test_normalize_drops_numbers_and_ids(self):
+        self.assertEqual(ca.normalize("port 34425 failed at 0xdeadbeef in abcdef1234"),
+                         ca.normalize("port 1 failed at 0x1 in 1234567abc"))
+
+    def test_code_spans_neutralize_markup(self):
+        self.assertEqual(ca.code("raw '</think>' by @someone `x`"), "`raw '</think>' by @someone 'x'`")
+
+    def test_error_key_drops_the_model_and_the_request(self):
+        a = ('HttpError: HTTP 500 from http://127.0.0.1:46753/v1/chat/completions: {"error":{"message":'
+             '"Failed to load minicpm5:15b-a2.5b model: Failed to allocate hrx::ext::bo: hrx_buffer_allocate failed",'
+             '"type":"server_error"}}')
+        b = a.replace("46753", "1").replace("minicpm5:15b-a2.5b", "phi4-mini-it:4b")
+        self.assertEqual(ca.error_key(a), ca.error_key(b))
+        self.assertEqual(ca.error_key(a),
+                         "Failed to load <model> model: Failed to allocate hrx::ext::bo: hrx_buffer_allocate failed")
+
+    def test_marker_roundtrip(self):
+        body = ca.issue_body("chat/answer [m]", [ca.Failure("j", "chat", "answer", "m")],
+                             ca.Context({"html_url": "u", "event": "push", "head_sha": "a" * 40}))
+        self.assertEqual(ca.MARKER_RE.search(body).group(1), ca.sig_id("chat/answer [m]"))
+
+
+class FakeApi:
+    def __init__(self, *, run, jobs, logs, notes=None, pulls=None, runs=None,
+                 runs_for_sha=None, commits=None, issues=None):
+        self._run, self._jobs, self._logs = run, jobs, logs
+        self._notes, self._pulls = notes or {}, pulls or {}
+        self._runs, self._runs_for_sha = runs or [], runs_for_sha or {}
+        self._commits, self._issues = commits or {}, issues or []
+
+    def run(self, run_id):
+        return self._run
+
+    def jobs(self, run_id):
+        return self._jobs
+
+    def check_annotations(self, job_id):
+        return self._notes.get(job_id, [])
+
+    def job_log(self, job_id):
+        return self._logs.get(job_id, "")
+
+    def commit_pulls(self, sha):
+        return self._pulls.get(sha, [])
+
+    def commit(self, sha):
+        return self._commits[sha]
+
+    def compare_commits(self, base, head):
+        return [{"commit": {"message": "x (#1301)\n\nbody"}}, {"commit": {"message": "Merge pull request #1302 from a/b"}}]
+
+    def runs(self, params, limit=100):
+        return [r for r in self._runs if r.get("event") == params.get("event")]
+
+    def runs_for_sha(self, sha):
+        return self._runs_for_sha.get(sha, [])
+
+    def open_issues(self, label):
+        return self._issues
+
+
+def run_dict(event="push", attempt=1, conclusion="failure"):
+    return {"id": 9, "event": event, "run_attempt": attempt, "conclusion": conclusion,
+            "status": "completed", "head_branch": "main", "head_repository": {"full_name": "o/r"},
+            "html_url": "https://x/runs/9", "head_sha": "m" * 40, "created_at": "2026-12-11T17:45:00Z",
+            "head_commit": {"message": "Merge pull request #1324\n\nbody"}}
+
+
+JOB = {"id": 1, "name": "Test Linux XRT portable", "conclusion": "failure", "html_url": "https://x/job/1"}
+LOST = [{"message": "The self-hosted runner lost communication with the server."}]
+
+
+class PlanTests(unittest.TestCase):
+    def test_only_main_push_and_schedule(self):
+        for run in ({**run_dict(), "head_branch": "feat"}, {**run_dict(), "event": "pull_request"},
+                    {**run_dict(), "head_repository": {"full_name": "fork/r"}}):
+            plan = ca.plan_alert(FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}), 9, "o/r")
+            self.assertEqual(plan.issues, [])
+            self.assertTrue(plan.notes)
+
+    def test_infra_on_a_rerun_gets_an_issue_per_runner(self):
+        job = {**JOB, "runner_name": "xsjnuckrck01"}
+        plan = ca.plan_alert(FakeApi(run=run_dict(attempt=2), jobs=[job], logs={1: ""}, notes={1: LOST}), 9, "o/r")
+        self.assertFalse(plan.rerun)
+        self.assertEqual([s for s, _, _, _ in plan.issues], ["infra: runner xsjnuckrck01 lost contact"])
+        self.assertIn("ci-failure:infra", plan.issues[0][3])
+
+    def test_timeout_is_not_infra(self):
+        notes = {1: [{"message": "The job has exceeded the maximum execution time"},
+                     {"message": "The operation was canceled."}]}
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "x"}, notes=notes), 9, "o/r")
+        self.assertFalse(plan.rerun)
+        self.assertTrue(plan.issues)
+
+    def test_a_cascade_is_one_issue(self):
+        err = ('HttpError: HTTP 500: {"error":{"message":"Failed to load {m} model: hrx_buffer_allocate failed"}}')
+        lines = [f"{TS}  FAIL chat/vision-photo [minicpm-ocr:1.0] (63.8s): Inference failed"]
+        for m in ("a:1b", "b:2b", "c:3b"):
+            for case in ("answer", "non-stream"):
+                lines.append(f"{TS}  FAIL chat/{case} [{m}] (0.5s): " + err.replace("{m}", m))
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "\n".join(lines)}), 9, "o/r")
+        sigs = sorted(s for s, _, _, _ in plan.issues)
+        self.assertEqual(sigs, ["cascade: Failed to load <model> model: hrx_buffer_allocate failed",
+                                "chat/vision-photo [minicpm-ocr:1.0]"])
+        body = next(b for s, _, b, _ in plan.issues if s.startswith("cascade"))
+        self.assertEqual(body.count("| Test Linux XRT portable |"), 6)
+
+    def test_two_models_failing_alike_are_no_cascade(self):
+        lines = [f"{TS}  FAIL chat/answer [{m}] (0.5s): same error" for m in ("a:1b", "b:2b")]
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "\n".join(lines)}), 9, "o/r")
+        self.assertEqual(sorted(s for s, _, _, _ in plan.issues), ["chat/answer [a:1b]", "chat/answer [b:2b]"])
+
+    def test_new_issues_are_capped(self):
+        log = "\n".join(f"{TS}  FAIL chat/answer [m{i}:1b] (1.0s): error {chr(97 + i)}" for i in range(25))
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: log}), 9, "o/r")
+        self.assertEqual(len(plan.issues), ca.MAX_NEW_ISSUES + 1)
+        self.assertIn("15 more failures", plan.issues[-1][1])
+
+
+    def test_infra_first_attempt_reruns(self):
+        api = FakeApi(run=run_dict(), jobs=[JOB], logs={1: ""}, notes={1: LOST})
+        plan = ca.plan_alert(api, 9, "o/r")
+        self.assertTrue(plan.rerun)
+        self.assertEqual(plan.issues, [])
+
+    def test_lost_runner_with_case_failures_is_not_infra(self):
+        api = FakeApi(run=run_dict(), jobs=[JOB], logs={1: NPU_LOG}, notes={1: LOST})
+        plan = ca.plan_alert(api, 9, "o/r")
+        self.assertFalse(plan.rerun)
+        self.assertTrue(plan.issues)
+
+    def test_success_reports_nothing(self):
+        plan = ca.plan_alert(FakeApi(run=run_dict(conclusion="success"), jobs=[], logs={}), 9, "o/r")
+        self.assertEqual((plan.issues, plan.comments, plan.rerun), ([], [], False))
+
+    def stale_api(self, pr_run_created, parent_landed, issues=None):
+        sha = "m" * 40
+        return FakeApi(
+            run=run_dict(), jobs=[JOB], logs={1: NPU_LOG},
+            pulls={sha: [{"number": 1324, "title": "t", "merged_at": "x", "head": {"sha": "h" * 40},
+                          "user": {"login": "a"}}]},
+            runs_for_sha={"h" * 40: [{"event": "pull_request", "created_at": pr_run_created,
+                                      "html_url": "https://x/runs/1"}]},
+            commits={sha: {"parents": [{"sha": "p" * 40}]},
+                     "p" * 40: {"sha": "p" * 40, "commit": {"committer": {"date": parent_landed}}}},
+            runs=[{"event": "push", "created_at": "2026-12-11T16:00:00Z", "html_url": "g", "head_sha": "g" * 40}],
+            issues=issues)
+
+    def test_stale_base(self):
+        plan = ca.plan_alert(self.stale_api("2026-12-10T21:46:00Z", "2026-12-11T16:10:00Z"), 9, "o/r")
+        self.assertTrue(all("ci-failure:stale-base" in labels for _, _, _, labels in plan.issues))
+        self.assertEqual(len(plan.issues), 3)  # test_reasoning, chat/answer, openai_api_test
+        self.assertEqual(plan.pull_note[0], 1324)
+        self.assertIn("did not include main's latest commits", ca.pull_note_text(plan.pull_note, {}))
+
+    def test_fresh_base(self):
+        plan = ca.plan_alert(self.stale_api("2026-12-11T17:00:00Z", "2026-12-11T16:10:00Z"), 9, "o/r")
+        self.assertTrue(all("ci-failure:new" in labels for _, _, _, labels in plan.issues))
+        self.assertNotIn("did not include", ca.pull_note_text(plan.pull_note, {}))
+
+    def test_existing_issue_gets_a_comment(self):
+        sig = "chat/answer [gpt-oss:20b]"
+        issue = {"number": 77, "body": f"x {ca.MARKER.format(ca.sig_id(sig))} y"}
+        plan = ca.plan_alert(self.stale_api("2026-12-11T17:00:00Z", "2026-12-11T16:10:00Z", [issue]), 9, "o/r")
+        self.assertIn(77, [n for n, _ in plan.comments])
+        self.assertNotIn(f"CI failure on main: {sig}", [t for _, t, _, _ in plan.issues])
+        self.assertIn("#77 (seen before)", ca.pull_note_text(plan.pull_note, {}))
+
+    def test_nightly_lists_merged_pull_requests(self):
+        api = FakeApi(run=run_dict(event="schedule"), jobs=[JOB], logs={1: NPU_LOG},
+                      runs=[{"event": "schedule", "created_at": "2026-12-10T06:00:00Z", "html_url": "g",
+                             "head_sha": "g" * 40}])
+        plan = ca.plan_alert(api, 9, "o/r")
+        self.assertIn("#1301, #1302", plan.issues[0][2])
+        self.assertIsNone(plan.pull_note)
+
+    def test_nightly_skips_the_weekly_run(self):
+        # The weekly run (Sunday) ran after the culprit but no product suite:
+        # Monday's nightly bisects from Sunday's nightly, not from it.
+        weekly = {"event": "schedule", "display_title": ca.WEEKLY_TITLE, "status": "success",
+                  "created_at": "2026-12-10T13:43:00Z", "html_url": "weekly", "head_sha": "w" * 40}
+        nightly = {"event": "schedule", "display_title": "Build and Test", "status": "success",
+                   "created_at": "2026-12-10T06:17:00Z", "html_url": "nightly", "head_sha": "n" * 40}
+        run = {**run_dict(event="schedule"), "display_title": "Build and Test"}
+        api = FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}, runs=[weekly, nightly])
+        body = ca.plan_alert(api, 9, "o/r").issues[0][2]
+        self.assertIn("last green schedule run of main: nightly", body)
+        self.assertIn("since the previous nightly (nightly)", body)
+        self.assertNotIn("weekly", body)
+
+    def test_weekly_run_compares_with_weekly_runs(self):
+        weekly = {"event": "schedule", "display_title": ca.WEEKLY_TITLE, "status": "success",
+                  "created_at": "2026-12-04T13:43:00Z", "html_url": "weekly", "head_sha": "w" * 40}
+        nightly = {"event": "schedule", "display_title": "Build and Test", "status": "success",
+                   "created_at": "2026-12-11T06:17:00Z", "html_url": "nightly", "head_sha": "n" * 40}
+        run = {**run_dict(event="schedule"), "display_title": ca.WEEKLY_TITLE}
+        api = FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}, runs=[nightly, weekly])
+        body = ca.plan_alert(api, 9, "o/r").issues[0][2]
+        self.assertIn("last green schedule run of main: weekly", body)
+        self.assertIn("since the previous weekly run (weekly)", body)
+
+    def test_no_pull_note_when_every_failure_is_known(self):
+        issues = [{"number": 70 + i, "body": ca.MARKER.format(ca.sig_id(sig))}
+                  for i, sig in enumerate(["api/test_reasoning [lfm2.5-tk:1.2b]", "chat/answer [gpt-oss:20b]",
+                                           "api/openai_api_test [qwen3.6-oga-hipep:27b]"])]
+        plan = ca.plan_alert(self.stale_api("2026-12-11T17:00:00Z", "2026-12-11T16:10:00Z", issues), 9, "o/r")
+        self.assertEqual(plan.issues, [])
+        self.assertIsNone(plan.pull_note)
+
+    def test_rebase_merge_walks_to_the_base(self):
+        # m and m1 belong to the pull request (a rebase merge of two commits); b is main's.
+        api = FakeApi(run=run_dict(), jobs=[], logs={},
+                      pulls={"m" * 40: [{"number": 5, "merged_at": "x"}], "m1": [{"number": 5, "merged_at": "x"}]},
+                      commits={"m" * 40: {"parents": [{"sha": "m1"}]}, "m1": {"parents": [{"sha": "b"}]},
+                               "b": {"sha": "b", "commit": {"committer": {"date": "2026-12-10T00:00:00Z"}}}})
+        self.assertEqual(ca.merge_base(api, {"number": 5}, "m" * 40)["sha"], "b")
+
+    def test_issue_numbers_fill_the_pull_note(self):
+        plan = ca.plan_alert(self.stale_api("2026-12-11T17:00:00Z", "2026-12-11T16:10:00Z"), 9, "o/r")
+        numbers = {sig: 100 + i for i, (sig, _, _, _) in enumerate(plan.issues)}
+        text = ca.pull_note_text(plan.pull_note, numbers)
+        self.assertIn("#100", text)
+        self.assertNotIn("a new issue", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

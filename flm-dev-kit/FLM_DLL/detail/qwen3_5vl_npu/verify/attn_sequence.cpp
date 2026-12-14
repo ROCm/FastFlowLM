@@ -12,6 +12,7 @@
 #include "weight_desc.hpp"
 
 #include <cassert>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -249,6 +250,15 @@ void _move_weights(npu_sequence* seq, size_t Dout, size_t Din, size_t w_words) {
 // ==========================================================================
 // the pass
 // ==========================================================================
+namespace {
+/// QWEN35_VERIFY_ATTN_ZLATE=1: the z rounds after the replay is issued, so the
+/// append waits (and the replay behind them) do not queue behind z.
+bool attn_z_late() {
+    static const bool v = [] { const char* e = std::getenv("QWEN35_VERIFY_ATTN_ZLATE"); return e && e[0] == '1'; }();
+    return v;
+}
+} // namespace
+
 void gen_attn_seq(npu_sequence* seq, const attn_layout& t, int ctx,
                   size_t x_in, size_t x_out, const attn_rtp& rtp) {
     if (!t.fits(ctx))
@@ -267,7 +277,7 @@ void gen_attn_seq(npu_sequence* seq, const attn_layout& t, int ctx,
     _receive_h2(seq, t, x_out);
 
     _move_weights(seq, t.qkv_out, t.D, t.w_qkv);
-    _move_weights(seq, t.DQ, t.D, t.w_z);
+    if (!attn_z_late()) _move_weights(seq, t.DQ, t.D, t.w_z);
 
     // the append, per column and per plane, before the replay on the same shims
     for (int c = 0; c < 2; c++) {
@@ -275,6 +285,7 @@ void gen_attn_seq(npu_sequence* seq, const attn_layout& t, int ctx,
         seq->npu_dma_wait(attn_col_tiles[c], S2MM, it_channel_1);   // v
     }
     _replay_kv_cache(seq, t, ctx);
+    if (attn_z_late()) _move_weights(seq, t.DQ, t.D, t.w_z);
 
     // o reduces over the gated row (Din = DQ), so it goes after the replay
     _move_weights(seq, t.D, t.DQ, t.w_o);

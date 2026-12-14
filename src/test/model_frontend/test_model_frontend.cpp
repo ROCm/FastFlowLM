@@ -631,6 +631,7 @@ void test_extensions_cannot_claim_protected_builtin_families() {
     TEST_REQUIRE(is_reserved_builtin_family("whisper"));
     TEST_REQUIRE(is_reserved_builtin_family("embed-gemma"));
     TEST_REQUIRE(is_reserved_builtin_family("d3"));
+    TEST_REQUIRE(is_reserved_builtin_family("d1"));
     TEST_REQUIRE(!is_reserved_builtin_family("gemma4e"));
     TEST_REQUIRE(builtin_frontend_requires_builtin_engine("qwen3.6-moe"));
     TEST_REQUIRE(builtin_frontend_requires_builtin_engine("gemma4-12b"));

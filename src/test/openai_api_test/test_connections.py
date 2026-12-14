@@ -169,7 +169,7 @@ def half_closed_chat(api: Api, *, stream: bool, queued: bool) -> None:
             expect(tokens == 16, f"half-close truncated the reply to {tokens} tokens")
 
 
-@case
+@case(tier="full", sensitive=("os",))
 def write_half_close_idle(api: Api) -> None:
     if os.getenv("FLM_TEST_ALLOW_REQUEST_HALF_CLOSE") != "1":
         raise flm_api.Skip("requires --allow-request-half-close")
@@ -177,7 +177,7 @@ def write_half_close_idle(api: Api) -> None:
         half_closed_chat(api, stream=stream, queued=False)
 
 
-@case
+@case(tier="full", sensitive=("os",))
 def write_half_close_queued(api: Api) -> None:
     if os.getenv("FLM_TEST_ALLOW_REQUEST_HALF_CLOSE") != "1":
         raise flm_api.Skip("requires --allow-request-half-close")
@@ -191,7 +191,7 @@ def write_half_close_queued(api: Api) -> None:
             expect(len(leader.result()) > 1, "leading stream did not finish normally")
 
 
-@case
+@case(tier="variant", sensitive=("os",), guards="#1261, #1254")
 def connections_are_reused_up_to_the_cap(api: Api) -> None:
     """Fully read replies keep one TCP connection for --max-requests-per-connection requests.
 
@@ -236,7 +236,7 @@ def connections_are_reused_up_to_the_cap(api: Api) -> None:
         client.close()
 
 
-@case
+@case(tier="core", scope="once", sensitive=("os",), guards="#1226")
 def closed_requests_and_errors_end_the_connection(api: Api) -> None:
     """Connection: close, HTTP/1.0 and an error reply each end the connection after the reply."""
     host, port = address(api)
@@ -260,7 +260,8 @@ def closed_requests_and_errors_end_the_connection(api: Api) -> None:
 OLLAMA_FAULT = "FLM_TEST_PREFILL_FAULT: say hi."  # the test_errors.py hook
 
 
-@case
+@case(tier="full",
+      os_reviewed="Ollama API, unmaintained; the OS-specific close paths are the sensitive cases")
 def ollama_failures_end_the_connection(api: Api) -> None:
     """A failed /api/generate or /api/chat ends its connection, even when its reply is a 200.
 
@@ -295,28 +296,29 @@ def ollama_failures_end_the_connection(api: Api) -> None:
         expect(data.count(b"HTTP/1.1 ") == 1, f"{where}: {data.count(b'HTTP/1.1 ')} replies on one connection")
 
 
-@case
+@case(tier="variant", sensitive=("os",), guards="#680, 120ab796, #1197")
 def dropped_streams_release_their_slot(api: Api) -> None:
     """More hang-ups mid-stream than the limit allows leave the limit intact."""
     drop_clients(api, stream=True, wait_for_reply=True)
     expect_exact_limit(api)
 
 
-@case
+@case(tier="variant", sensitive=("os",), guards="#680")
 def dropped_streams_before_first_chunk(api: Api) -> None:
     """Hanging up straight after sending a streaming request (during prefill)."""
     drop_clients(api, stream=True, wait_for_reply=False)
     expect_exact_limit(api)
 
 
-@case
+@case(tier="variant", sensitive=("os",), guards="#680")
 def dropped_non_streaming_requests(api: Api) -> None:
     """Hanging up on a non-streaming request while it generates."""
     drop_clients(api, stream=False, wait_for_reply=False)
     expect_exact_limit(api)
 
 
-@case
+@case(tier="variant",
+      os_reviewed="the clean close; the OS-specific close paths are the sensitive cases")
 def finished_requests_release_their_slot(api: Api) -> None:
     """Completed streaming and non-streaming requests release exactly once."""
     for stream in (True, False):
@@ -329,7 +331,7 @@ def finished_requests_release_their_slot(api: Api) -> None:
     expect_exact_limit(api)
 
 
-@case
+@case(tier="core", scope="once", sensitive=("os",), guards="120ab796")
 def idle_and_malformed_connections(api: Api) -> None:
     """Connections that open and close, or send garbage, release their slot."""
     host, port = address(api)
@@ -345,7 +347,7 @@ def idle_and_malformed_connections(api: Api) -> None:
     expect_exact_limit(api)
 
 
-@case
+@case(tier="core", sensitive=("os",), guards="#680 (after the dropped connections)")
 def server_still_serves(api: Api) -> None:
     """After all the hang-ups a normal request still succeeds."""
     flm_api.check_message_contract(api.ok(api.body(user("Say hi."), max_tokens=16)))

@@ -234,6 +234,7 @@ struct gemma4e_dflash::Impl{
     bool load_mtp_assistant(const std::string& assistant_dir);
     bool draft_ready() const;
     void set_stop_tokens(const std::vector<int>& ids);
+    void set_deterministic_guard(bool on);
     int dflash_draft(int last_token, int* drafts);
     const bf16* dflash_verify(int last_token, const int* drafts, int n_drafts);
     const bf16* dflash_verify_impl(int last_token, const int* drafts, int n_drafts);
