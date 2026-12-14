@@ -162,8 +162,8 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
             "keys = ('FLM_TEST_AUTO_MODEL', 'FLM_TEST_AUTO_D3', 'FLM_TEST_NO_ENGINE', 'FLM_TEST_AUTO_EMPTY')\n"
             "print('ENV ' + json.dumps({k: os.environ.get(k) for k in keys}))\n"
             "print('ARGV ' + json.dumps(sys.argv[1:]))\n"
-            f"print('PASS  test_auto_model.{api.AUTO_MODEL_CASE} (0.1s)')\n"
-            "print('1 passed, 0 failed, 0 skipped')\n",
+            + "".join(f"print('PASS  test_auto_model.{name} (0.1s)')\n" for name in api.AUTO_MODEL_CASES)
+            + f"print('{len(api.AUTO_MODEL_CASES)} passed, 0 failed, 0 skipped')\n",
             encoding="utf-8",
         )
         usage.write_text(
@@ -237,14 +237,15 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
             "qwen3:0.6b",
             "--endpoint", "http://127.0.0.1:52625",
             "--timeout", "30.0",
+            "-k", "q2_enabled_discovery_and_isolation",
+            "-k", "validation_ordering_and_named_preview",
             "-k", api.AUTO_MODEL_CASE,
         ])
 
-        expected_case = f"{api.AUTO_MODEL_CASE_PREFIX}test_auto_model.{api.AUTO_MODEL_CASE}"
-        auto_results = [r for r in self.ctx.results if r.case == expected_case]
-        self.assertEqual(len(auto_results), 1)
-        self.assertEqual(auto_results[0].status, PASS)
-        self.assertEqual(auto_results[0].model, "qwen3:0.6b")
+        auto_results = [r for r in self.ctx.results if r.case.startswith(api.AUTO_MODEL_CASE_PREFIX)]
+        self.assertEqual([r.case for r in auto_results],
+                         [f"{api.AUTO_MODEL_CASE_PREFIX}test_auto_model.{name}" for name in api.AUTO_MODEL_CASES])
+        self.assertTrue(all(r.status == PASS and r.model == "qwen3:0.6b" for r in auto_results))
         self.assertFalse(any(r.status == FAIL for r in self.ctx.results))
 
     def test_auto_model_rules_only_rejects_skip_and_non_execution(self) -> None:
@@ -268,6 +269,9 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
 
         for label, body in (
             ("non-execution", "print('0 passed, 0 failed, 0 skipped')\n"),
+            # The routed case alone, as before the discovery and validation cases joined it.
+            ("one case", f"print('PASS  test_auto_model.{api.AUTO_MODEL_CASE} (0.1s)')\n"
+                         "print('1 passed, 0 failed, 0 skipped')\n"),
             ("skipped", f"print('SKIP  test_auto_model.{api.AUTO_MODEL_CASE}: off')\n"
                         "print('0 passed, 0 failed, 1 skipped')\n"),
         ):
@@ -470,7 +474,7 @@ class ApiCaseSelection(unittest.TestCase):
         every = api.list_cases(run_all, [])
         self.assertGreater(len(every), 200)
         manual = {n for n, t in every.items() if t == "manual"}
-        self.assertEqual(len(manual), 15)
+        self.assertEqual(len(manual), 13)
         for ctx, left_out in (
             # The nightly leaves out the manual cases only.
             (_ctx(tier="full", deselected=[]), manual),
@@ -629,8 +633,6 @@ class ApiCaseTags(unittest.TestCase):
             "test_reasoning.openrouter_budget_template_errors",
             "test_response_shape.exact_retry_interleaved_aba_reuses_prompt",
             "test_log_privacy.test_embeddings_input_is_not_logged",
-            "test_auto_model.q2_enabled_discovery_and_isolation",
-            "test_auto_model.validation_ordering_and_named_preview",
             "test_auto_model.preview_isolation_and_privacy",
             "test_auto_model.default_and_null_preview_match_chat_default",
             "test_auto_model.dual_device_busy_bypass",
@@ -731,6 +733,9 @@ class ApiCaseRunner(unittest.TestCase):
             ({"tiers": ["core", "variant", "full"]}, ["a", "b", "c", "d"]),
             ({"tiers": ["manual"]}, ["e"]),
             ({"tiers": ["core", "variant"], "only": "b"}, ["b"]),
+            # -k repeated picks the cases matching any of them.
+            ({"only": ["b", "d"]}, ["b", "d"]),
+            ({"tiers": ["core", "variant"], "only": ["b", "d"]}, ["b"]),
         ):
             with self.subTest(kw=kw):
                 ran, tally = self._run(**kw)
@@ -774,6 +779,17 @@ class ApiCaseRunner(unittest.TestCase):
         self.assertNotIn("test_connections.write_half_close_idle", names)  # manual
         self.assertTrue(all("tier=core" in l for n, l in names.items()
                             if not n.startswith(("test_device_load.", "test_connections."))), listing)
+        # The rules-only --auto-model run's -k picks exactly its cases, in its
+        # order, and none is manual (which that run would otherwise hide).
+        auto_model = API_TESTS / "test_auto_model.py"
+        listing = subprocess.run(
+            [sys.executable, str(auto_model), "--list",
+             *(arg for name in api.AUTO_MODEL_CASES for arg in ("-k", name))],
+            capture_output=True, text=True, encoding="utf-8", cwd=str(API_TESTS), check=True).stdout
+        lines = listing.splitlines()[:-1]
+        self.assertEqual([l.split()[0] for l in lines],
+                         [f"test_auto_model.{name}" for name in api.AUTO_MODEL_CASES])
+        self.assertFalse(any("tier=manual" in l for l in lines), listing)
         # A model is still needed to run cases.
         none = subprocess.run([sys.executable, str(script)], capture_output=True, text=True,
                               cwd=str(API_TESTS))

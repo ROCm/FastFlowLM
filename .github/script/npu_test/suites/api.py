@@ -37,6 +37,13 @@ AUTO_MODEL_TIMEOUT = 10 * 60
 USAGE_TIMEOUT = 10 * 60
 
 AUTO_MODEL_CASE = "routed_chat_json_sse_headers_and_named_isolation"
+# The cases of test_auto_model.py the rules-only server runs, in the order
+# the module runs them: what a server with --auto-model and one pinned
+# candidate can show. The discovery and validation cases need no second
+# candidate and load nothing; the others need d3, two devices, an empty or
+# split pool, or r2t2, and are manual.
+AUTO_MODEL_CASES = ("q2_enabled_discovery_and_isolation", "validation_ordering_and_named_preview",
+                    AUTO_MODEL_CASE)
 AUTO_MODEL_CASE_PREFIX = "auto_model."
 AUTO_MODEL_ENV = {
     "FLM_TEST_AUTO_MODEL": "on",
@@ -252,17 +259,19 @@ def run(ctx) -> None:
 
 
 def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
-    """Runs the routed JSON/SSE/header contract on one rules-only --auto-model server.
+    """Runs the auto row, validation ordering and routed JSON/SSE/header
+    contracts (AUTO_MODEL_CASES) on one rules-only --auto-model server.
 
     Pinned to the already-planned first model via --auto-models (no --decision /
     d3 sidecar, no new pulls), covering both NPU and GPU API plans.
     """
     server_args = ["--auto-model", "--auto-models", model]
     always_thinks = ["--always-thinks"] if ctx.plan.model(model).always_thinks else []
-    expected_case = f"{AUTO_MODEL_CASE_PREFIX}test_auto_model.{AUTO_MODEL_CASE}"
+    expected_cases = [f"{AUTO_MODEL_CASE_PREFIX}test_auto_model.{name}" for name in AUTO_MODEL_CASES]
+    expected_summary = (len(AUTO_MODEL_CASES), 0, 0)
     with ctx.server(f"{NAME}-auto-model", server_args) as server:
         args = [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout),
-                *always_thinks, "-k", AUTO_MODEL_CASE]
+                *always_thinks, *(arg for name in AUTO_MODEL_CASES for arg in ("-k", name))]
         with ctx.case(NAME, "auto_model_rules_only", model, server, tier="variant",
                       os_reviewed="runs test_auto_model.py; routing is host logic") as case:
             case.gate()
@@ -275,13 +284,13 @@ def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
                    f"flm serve exited during {auto_model_test.name}, after "
                    f"{parser.last_case or 'no case'}")
             parser.check(out)
-            if parser.summary != (1, 0, 0) or parser.cases != [expected_case]:
+            if parser.summary != expected_summary or parser.cases != expected_cases:
                 case.data["output_tail"] = out.tail()
-            expect(parser.summary == (1, 0, 0),
-                   f"expected 1 passed, 0 failed, 0 skipped from {auto_model_test.name}, "
-                   f"got {parser.summary}")
-            expect(parser.cases == [expected_case],
-                   f"expected case {expected_case}, ran {parser.cases}")
+            expect(parser.summary == expected_summary,
+                   f"expected {len(AUTO_MODEL_CASES)} passed, 0 failed, 0 skipped from "
+                   f"{auto_model_test.name}, got {parser.summary}")
+            expect(parser.cases == expected_cases,
+                   f"expected cases {expected_cases}, ran {parser.cases}")
 
 
 def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:

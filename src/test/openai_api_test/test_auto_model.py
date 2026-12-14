@@ -181,11 +181,11 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
            f"wrong-kind refusal mutated server state: before={ps_before}/{health_before} after={ps_models(api)}/{health_model(api)}")
 
 
-@case(tier="manual", os_reviewed=OS_REVIEWED)
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def q2_enabled_discovery_and_isolation(api: Api) -> None:
     """When --auto-model is on: virtual 'auto' row appended last, detail matches, excluded from installed/Ollama.
 
-    Manual: needs a server started with --auto-model, FLM_TEST_AUTO_MODEL=on, and a run without -k.
+    CI runs it on the api suite's rules-only --auto-model server (suites/api.py AUTO_MODEL_CASES).
     """
     if auto_mode() != "on":
         raise Skip("set FLM_TEST_AUTO_MODEL=on for enabled routing checks")
@@ -221,11 +221,11 @@ def q2_enabled_discovery_and_isolation(api: Api) -> None:
                f"non-empty pool auto row missing completion/context: {row}")
 
 
-@case(tier="manual", os_reviewed=OS_REVIEWED)
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def validation_ordering_and_named_preview(api: Api) -> None:
     """Validation runs before routing/d3 on both /v1/route and auto Chat; named preview validates only that tag.
 
-    Manual: needs a server started with --auto-model, FLM_TEST_AUTO_MODEL=on, and a run without -k.
+    CI runs it on the api suite's rules-only --auto-model server (suites/api.py AUTO_MODEL_CASES).
     """
     if auto_mode() != "on":
         raise Skip("set FLM_TEST_AUTO_MODEL=on")
