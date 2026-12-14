@@ -26,7 +26,9 @@ import subprocess
 import sys
 import time
 import traceback
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from datetime import date
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from .client import is_timeout
@@ -38,6 +40,7 @@ PASS, FAIL, SKIP, WARN = "pass", "fail", "skip", "warn"
 SCRIPT_DIR = Path(__file__).resolve().parent
 ASSETS = SCRIPT_DIR / "assets"
 REPO_ROOT = SCRIPT_DIR.parents[2]
+KNOWN_FAILURES = SCRIPT_DIR / "known_failures.json"
 
 
 class Skip(Exception):
@@ -63,6 +66,42 @@ def skip(message: str):
 
 def warn(message: str):
     raise Warn(message)
+
+
+class KnownFailures:
+    """Failures someone owns and is fixing, reported as WARN until they expire.
+
+    known_failures.json is a list of entries:
+        {"suite": "api", "case": "test_reasoning.*", "models": ["lfm2.5-tk:1.2b"],
+         "labels": ["*"], "owner": "<login>", "issue": "<url>", "expires": "YYYY-MM-DD",
+         "why": "<one line>"}
+    case, models and labels (the job's --label) are fnmatch patterns; models
+    and labels default to every one. A FAIL that matches an entry whose
+    expires is today or later becomes a WARN that names the entry, so the
+    run (the nightly above all) stays green and a new failure stands out. An
+    expired entry is ignored: its failure fails the run again, and ci-alert
+    opens an issue for it. ci/test_known_failures.py checks the file.
+    """
+
+    FIELDS = ("suite", "case", "owner", "issue", "expires", "why")
+
+    def __init__(self, entries: list, today: date | None = None):
+        self.today = today or date.today()
+        self.entries = [e for e in entries if date.fromisoformat(e["expires"]) >= self.today]
+
+    @classmethod
+    def load(cls, path: Path = KNOWN_FAILURES, today: date | None = None) -> "KnownFailures":
+        if not path.is_file():
+            return cls([], today)
+        return cls(json.loads(path.read_text(encoding="utf-8")), today)
+
+    def match(self, result: "Result", label: str) -> dict | None:
+        for e in self.entries:
+            if (e["suite"] == result.suite and fnmatchcase(result.case, e["case"])
+                    and any(fnmatchcase(result.model, m) for m in e.get("models", ["*"]))
+                    and any(fnmatchcase(label, l) for l in e.get("labels", ["*"]))):
+                return e
+        return None
 
 
 @dataclass
@@ -159,6 +198,7 @@ class Context:
         self.model_extensions = list(model_extensions or [])
         self.results: list[Result] = []
         self.servers: list[FlmServer] = []
+        self.known = KnownFailures.load()
         self.version = "unknown"
         self.assets = ASSETS
         self.repo_root = REPO_ROOT
@@ -182,6 +222,13 @@ class Context:
         return Case(self, suite, name, model, server)
 
     def record(self, result: Result) -> None:
+        # A known failure is kept as a WARN copy: the caller's Result (a
+        # suite may count its statuses, as api.RunAllParser does) is not changed.
+        entry = self.known.match(result, self.label) if result.status == FAIL else None
+        if entry:
+            result = replace(result, status=WARN,
+                             detail=f"known failure until {entry['expires']} ({entry['issue']}, "
+                                    f"@{entry['owner']}): {result.detail}")
         self.results.append(result)
         mark = {PASS: "PASS", FAIL: "FAIL", SKIP: "SKIP", WARN: "WARN"}[result.status]
         where = f" [{result.model}]" if result.model else ""
