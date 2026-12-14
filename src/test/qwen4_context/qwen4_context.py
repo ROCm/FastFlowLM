@@ -3,6 +3,7 @@
 
 import argparse
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import csv
 import hashlib
@@ -57,6 +58,31 @@ class Problem(Exception):
         super().__init__(reason)
         self.status = status
         self.context_counts = context_counts
+
+
+_operator_signal = None
+
+
+@contextmanager
+def operator_signals():
+    # Defer cancellation through normal ownership/row boundaries, including during Popen.
+    global _operator_signal
+    def remember(number, frame):
+        global _operator_signal
+        _operator_signal = number
+
+    previous = {sig: signal.signal(sig, remember) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        _operator_signal = None
+
+
+def check_operator():
+    if _operator_signal is not None:
+        raise Problem("interrupted", f"operator requested {signal.Signals(_operator_signal).name}")
 
 
 @dataclass(frozen=True)
@@ -473,6 +499,7 @@ def qualify_memory(args, groups, deadline, samples):
     deadline = min(deadline, time.monotonic() + args.timeout_s)
     row = baseline
     while True:
+        check_operator()
         samples.append(row)
         if reason := guard.observe(row):
             raise Problem("pressure", reason)
@@ -700,6 +727,7 @@ class OwnedServer:
         offset, tail = 0, ""
         try:
             while not self.stop.is_set() and self.proc.poll() is None:
+                check_operator()
                 now = time.monotonic()
                 stage, deadline = self.window
                 if now >= deadline:
@@ -715,9 +743,11 @@ class OwnedServer:
         except (Problem, OSError, ValueError) as exc:
             self.stage_at_failure = self.stage
             self.failed = exc if isinstance(exc, Problem) else Problem("monitor_error", "resource monitoring failed")
+            self.forced_unload = True
             self.proc.kill()
 
     def check(self):
+        check_operator()
         if self.failed:
             raise self.failed
         if self.proc.poll() is not None:
@@ -758,17 +788,32 @@ class OwnedServer:
             if exc_type is not None and not self.stage_at_failure:
                 self.stage_at_failure = self.stage
             self.set_stage("unload")
-            if self.proc.poll() is None:
+            requested = self.proc.poll() is None
+            self.termination = {"shutdown_requested": requested, "signal": "SIGINT" if requested else None,
+                                "spontaneous": not requested and not self.forced_unload}
+            grace = min(5, self.timeout)
+            if requested:
                 self.proc.send_signal(signal.SIGINT)
             try:
-                self.proc.wait(timeout=min(5, self.timeout))
+                self.proc.wait(timeout=grace)
             except subprocess.TimeoutExpired:
                 self.forced_unload = True
                 self.proc.kill()
-                self.proc.wait()
+                try:
+                    self.proc.wait(timeout=grace)
+                except subprocess.TimeoutExpired:
+                    pass  # Unreaped is an explicit failure, never an unlimited wait.
         finally:
             self.stop.set()
-            self.worker.join()
+            self.worker.join(timeout=min(5, self.timeout))
+            rc = self.proc.returncode
+            success = (requested and not self.worker.is_alive() and not self.forced_unload and
+                       rc in (0, -signal.SIGINT))
+            self.termination.update(returncode=rc, forced=self.forced_unload, successful=success,
+                                    reaped=rc is not None)
+            if not success and self.failed is None:
+                self.stage_at_failure = "unload"
+                self.failed = Problem("unload_failure", f"abnormal owned server teardown: {self.termination}")
             try:
                 reason = self.memory_guard.observe(self.observe("after_unload"))
                 if reason and self.failed is None:
@@ -963,6 +1008,7 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
     phase = "pre_launch"
     server = None
     try:
+        check_operator()
         check_device()
         if time.monotonic() >= deadline:
             raise Problem("timeout", "total run deadline exceeded before launch")
@@ -983,10 +1029,9 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
                 row["raw_response"] = response_path.name
                 measure(server, port, tag, case, args, tokenize, row)
             row.setdefault("timings_s", {})["process_start_to_ready"] = load
+        check_operator()
         if server.failed:
             raise server.failed
-        if server.forced_unload:
-            raise Problem("timeout", "owned server did not unload within its grace period")
     except Problem as exc:
         row.update(status=exc.status, reason=str(exc), failure_phase=phase,
                    failure_stage=server.stage_at_failure if server else "pre_launch")
@@ -995,7 +1040,9 @@ def run_case(args, case, bundle, libraries, groups, tokenize, deadline, config):
     if server:
         row["telemetry"] = server.telemetry
         row["memory_contamination"] = sorted(server.memory_guard.contamination)
-        row["termination"] = {"returncode": server.proc.returncode, "forced": server.forced_unload}
+        row["termination"] = server.termination
+        if not server.termination["successful"] and row["status"] != "interrupted" and server.failed:
+            row.update(status=server.failed.status, reason=str(server.failed), failure_stage=server.stage_at_failure)
     if row.get("raw_response") and row.get("status") in {"ok", "boundary_observed"}:
         (args.out / row.pop("raw_response")).unlink()
     return row
@@ -1161,6 +1208,11 @@ def run_sweep(args, cases, prepared, groups, manifest, stream):
 
 
 def main(argv=None):
+    with operator_signals():
+        return _main(argv)
+
+
+def _main(argv):
     args, cases = arguments(argv)
     groups = cgroups()
     manifest = {"schema_version": 1, "status": "planned", "reason": "plan only; --execute was not provided",

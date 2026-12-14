@@ -399,6 +399,62 @@ class OwnedProcess(unittest.TestCase):
         return bench.OwnedServer([sys.executable, str(self.fixture), *args], dict(os.environ), self.cwd,
                                  [], 10, 10, timeout, time.monotonic() + 10)
 
+    def test_unload_exit_dispositions(self):
+        import signal
+        for action, expected in [("sys.exit(0)", True), ("sys.exit(73)", False), ("None", False)]:
+            with self.subTest(action=action):
+                script = ("import signal,sys,time;signal.signal(signal.SIGINT,lambda *_:" + action +
+                          ");print('ready',flush=True);time.sleep(10)")
+                with bench.OwnedServer([sys.executable, "-c", script], None, self.cwd, [], 1, 1, 1,
+                                       time.monotonic() + 5) as server:
+                    while not server.log():
+                        server.check()
+                        time.sleep(.01)
+                self.assertEqual(server.termination["successful"], expected)
+                self.assertEqual(server.termination["returncode"], {"sys.exit(0)":0, "sys.exit(73)":73, "None":-signal.SIGKILL}[action])
+                self.assertEqual(server.failed is None, expected)
+        with bench.OwnedServer([sys.executable, "-c", "pass"], None, self.cwd, [], 1, 1, 1,
+                               time.monotonic() + 5) as server:
+            server.proc.wait(timeout=2)
+        self.assertTrue(server.termination["spontaneous"])
+        self.assertFalse(server.termination["successful"])
+
+    def test_parent_only_cancel_persists_interruption(self):
+        script = """
+import os, sys, time
+from pathlib import Path
+from unittest.mock import patch
+from types import SimpleNamespace
+import qwen4_context as b
+from test_qwen4_context import memory_reading
+out = Path(sys.argv[1])
+case = b.Case(1024, 992, 32, 'cold', 'code', 0, 'plain')
+args = SimpleNamespace(out=out, flm_bin=Path(sys.executable), target_dir=out, draft_dir=out, assets=out,
+                       working_set_gib=1, reserve_gib=1, capture_server_logs=False, timeout_s=10, memory_policy=b.MemoryPolicy())
+cmd = [sys.executable, '-c', 'import os,time;print(os.getpid(),flush=True);time.sleep(20)']
+def ready(s):
+    while not s.log(): time.sleep(.01)
+    (out/'pid').write_text(s.log().strip())
+    while True: s.check();time.sleep(.01)
+with b.operator_signals(), patch.object(b,'check_device'), patch.object(b,'qualify_memory'), patch.object(b,'serve_command',return_value=cmd), patch.object(b,'memory',side_effect=lambda *a:dict(memory_reading(),memory_time_s=time.monotonic())), patch.object(b.OwnedServer,'ready',ready):
+    with (out/'rows').open('w') as stream:
+        row=b.run_case(args,case,{'overlay_folder':'x','prefill_chunk':1},{},[],None,time.monotonic()+15,'config')
+        b.add_evidence(stream,[],row)
+"""
+        with subprocess.Popen([sys.executable, "-c", script, str(self.cwd)], env={**os.environ,
+                "PYTHONPATH": os.pathsep.join([str(RUNNER.parent), str(Path(__file__).parent)])}) as parent:
+            for _ in range(300):
+                if (self.cwd / "pid").exists() or parent.poll() is not None:
+                    break
+                time.sleep(.01)
+            self.assertTrue((self.cwd / "pid").exists())
+            parent.terminate()
+            self.assertEqual(parent.wait(timeout=8), 0)
+        row = json.loads((self.cwd / "rows").read_text())
+        self.assertEqual(row["status"], "interrupted")
+        self.assertIsNotNone(row["termination"]["returncode"])
+        self.assertFalse(Path('/proc', (self.cwd/'pid').read_text()).exists())
+
     def test_only_owned_process_and_actual_http(self):
         with self.owned() as server, self.owned(timeout=5) as other:
             port, tag, _, _ = server.ready()
