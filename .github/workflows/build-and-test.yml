@@ -227,6 +227,8 @@ jobs:
       devkit-stage: ${{ steps.detect.outputs.devkit-stage }}
       # Whether a pull request runs the dev-kit benches (devkit-bench).
       devkit-bench: ${{ steps.detect.outputs.devkit-bench }}
+      # Which models it benches (JSON list; changes.py devkit_bench_models).
+      devkit-bench-models: ${{ steps.detect.outputs.devkit-bench-models }}
       # "true": the head is a verified dev-kit swap commit; nothing builds.
       swap-verified: ${{ steps.detect.outputs.swap-verified }}
       # "true" on a dev-kit full refresh dispatch (see the top).
@@ -1820,9 +1822,11 @@ jobs:
 
   # ── Dev-kit benches ──────────────────────────────────────────────────────
   # Perf (flm bench) and GSM8K accuracy (devkit-bench.yml, which documents
-  # them), on the NPU sweep runners: on a pull request whose dev-kit engine
-  # or kernel source changed (changes devkit-bench; never for docs or CI
-  # alone) and that staged something, of its own portable packages, which
+  # them), on the NPU sweep runners: on a pull request that changed a
+  # model's own dev-kit code or names a tag (changes devkit-bench, which
+  # also picks the models, devkit-bench-models: never for shared dev-kit
+  # code alone, docs or CI) and that staged something, of its own portable
+  # packages, which
   # hold the staged files: the pull request's numbers only, no A/B against
   # a base package and no nightly-baseline comparison (a comparison is to be
   # designed later). The dev-kit full refresh benches every benchable model
@@ -1881,6 +1885,9 @@ jobs:
       families: ${{ github.event_name == 'pull_request' && needs.changes.outputs.devkit-families || '' }}
       xclbin-models: ${{ needs.devkit-xclbins.outputs.touched-models || '[]' }}
       bench-models: ${{ github.event_name == 'pull_request' && needs.devkit-xclbins.outputs.bench-models || '' }}
+      # The models to bench, when changes could pick them (families,
+      # xclbin-models and bench-models select otherwise).
+      pr-models: ${{ github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench-models || '' }}
       xclbins: >-
         ${{ needs.devkit-xclbins.result == 'success' && needs.devkit-xclbins.outputs.touched-models != ''
         && needs.devkit-xclbins.outputs.touched-models != '[]' && 'devkit-xclbins' || '' }}

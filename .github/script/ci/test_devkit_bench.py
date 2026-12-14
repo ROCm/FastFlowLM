@@ -437,6 +437,21 @@ class SelectModels(unittest.TestCase):
         self.assertEqual(res["models"], [{"model": "gemma3:4b", "vlm": True}])
         self.assertEqual(res["skipped"], ["smolvla:500m"])
 
+    def test_pr_models_from_changes(self):
+        # changes.py's selection, in its order (new tags first), capped; the
+        # families and kernels are then not looked at.
+        res = self.select(mode="pr", pr_models=["qwen3:8b", "qwen3:0.6b", "embed-gemma:300m", "llama3.2:1b",
+                                                "gemma3:4b", "qwen3-it:4b"],
+                          families=["qwen3", "qwen3-it", "llama3", "gemma3"], xclbin_models=["gemma3:4b"])
+        self.assertEqual(self.names(res), ["qwen3:8b", "qwen3:0.6b", "llama3.2:1b", "gemma3:4b"])
+        self.assertEqual(res["dropped"], ["qwen3-it:4b"])
+        self.assertEqual(res["skipped"], ["embed-gemma:300m"])
+        self.assertTrue(res["models"][3]["vlm"])
+        # Shared code alone: changes.py picked nothing, so nothing (not the
+        # smallest model of every engine).
+        res = self.select(mode="pr", pr_models=[], families=["qwen3", "qwen3-it", "llama3", "gemma3"])
+        self.assertEqual((res["models"], res["dropped"]), ([], []))
+
     def test_nightly_and_dispatch(self):
         res = self.select(mode="nightly")
         self.assertEqual(self.names(res), ["qwen3:0.6b", "llama3.2:1b", "gemma3:4b", "qwen3-it:4b", "qwen3:8b"])
@@ -844,6 +859,15 @@ class Resolve(unittest.TestCase):
         self.assertEqual(p["builds"]["win-xrt"]["package"], f"fastflowlm-windows-{SHA_B}")
         self.assertFalse(p["builds"]["win-hrx"]["ok"])
         self.assertIsNone(p["bench_models"])
+        self.assertIsNone(p["pr_models"])
+        p = resolve.parse_plan(resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, builds=builds,
+                                                  engines="success", pr_models='["qwen3:0.6b"]'))
+        self.assertEqual(p["pr_models"], ["qwen3:0.6b"])
+        self.assertEqual(resolve.parse_plan(resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, builds=builds,
+                                                               engines="success", pr_models="[]"))["pr_models"], [])
+        with self.assertRaises(resolve.PlanError):
+            resolve.parse_plan(resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, builds=builds,
+                                                  engines="success", pr_models='["$(x)"]'))
         # Engines not asked for: packages bench without libraries; failed: nothing benches.
         p = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, builds=builds, engines="skipped")
         self.assertEqual((p["builds"]["lin-xrt"]["ok"], p["builds"]["lin-xrt"]["libs"]), (True, ""))
@@ -1114,6 +1138,16 @@ class Resolve(unittest.TestCase):
         self.assertTrue(matrix)
         self.assertTrue(all(e["families"] for e in matrix))
 
+    def test_plan_cli_pr_models(self):
+        # changes.py's selection replaces the families' (qwen3 here).
+        plan = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, engines="success", families="qwen3",
+                                  builds={"lin-xrt": "success"}, pr_models='["llama3.2:1b"]')
+        v = self.plan_cli(plan, "--mode", "pr")
+        self.assertEqual([e["model"] for e in json.loads(v["matrix"])], ["llama3.2:1b"])
+        plan = resolve.write_plan(head_sha=SHA_A, package_sha=SHA_B, engines="success", families="qwen3",
+                                  builds={"lin-xrt": "success"}, pr_models="[]")
+        self.assertEqual(self.plan_cli(plan, "--mode", "pr")["bench"], "false")
+
     def test_source_changed_reads_the_source_output(self):
         # The nightly keys on devkit_bench_source (any engine or kernel
         # source), not on whether a pull request would bench it.
@@ -1286,6 +1320,17 @@ class Resolve(unittest.TestCase):
                 resolve.read_data(root, "data.json", "c" * 40)
             with self.assertRaises(OSError):
                 resolve.read_data(root, "missing.json", first)
+
+    def test_workflows_pass_the_selection(self):
+        bench, build = workflow("devkit-bench.yml"), workflow("build-and-test.yml")
+        # Passed only to a base whose resolve.py knows the option.
+        self.assertIn("grep -q -- '--pr-models' .github/script/devkit-bench/resolve.py", bench)
+        self.assertIn("PR_MODELS: ${{ inputs.pr-models }}", bench)
+        self.assertIn("pr-models: ${{ github.event_name == 'pull_request' "
+                      "&& needs.changes.outputs.devkit-bench-models || '' }}", build)
+        self.assertIn("devkit-bench-models: ${{ steps.detect.outputs.devkit-bench-models }}", build)
+        action = (REPO / ".github/actions/detect-changes/action.yml").read_text(encoding="utf-8")
+        self.assertIn("value: ${{ steps.changes.outputs.devkit_bench_models }}", action)
 
     def test_workflow_selects_from_the_head_only_on_a_pr(self):
         text = workflow("devkit-bench.yml")

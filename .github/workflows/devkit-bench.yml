@@ -25,11 +25,13 @@ name: Dev-kit Bench
 # gate the call; this workflow has its own only for a dispatch.
 #
 #   resolve   hosted: turns the caller's inputs (what was built and
-#             succeeded, the touched families, the models whose kernels
-#             were rebuilt) into the plan (resolve.py write-plan); picks the
-#             models (select_models.py: the touched engines' models and
-#             those whose kernels were rebuilt, at most 4 per runtime,
-#             smallest first; nightly, 16 of the assigned set in turns) and
+#             succeeded; on a pull request the models changes.py picked,
+#             else the touched families and the models whose kernels were
+#             rebuilt) into the plan (resolve.py write-plan); picks the
+#             models (select_models.py: changes.py's, which are the models
+#             whose own code changed and the tags the change names, none
+#             for shared code alone, at most 4 per runtime; nightly, 16 of
+#             the assigned set in turns) and
 #             the runtimes (Linux XRT and HRX; nightly on Mondays also
 #             Windows XRT); finds the latest nightly baseline. Nightly
 #             benches only if engine or kernel source changed since the
@@ -129,6 +131,13 @@ on:
         default: '[]'
       bench-models:
         description: JSON list of the rebuilt-kernel models worth benching (devkit-xclbins bench-models); empty nightly.
+        type: string
+        default: ''
+      pr-models:
+        description: >
+          JSON list of the models to bench on a pull request (changes
+          devkit-bench-models, in bench order); empty when changes could not
+          pick them, or nightly: families, xclbin-models and bench-models select.
         type: string
         default: ''
       xclbins:
@@ -235,12 +244,19 @@ jobs:
           FAMILIES: ${{ inputs.families }}
           XCLBIN_MODELS: ${{ inputs.xclbin-models }}
           BENCH_MODELS: ${{ inputs.bench-models }}
+          PR_MODELS: ${{ inputs.pr-models }}
           XCLBINS: ${{ inputs.xclbins }}
         run: |
+          extra=()
+          # changes.py's selection, to a base whose resolve.py reads it (an
+          # older one selects from the families and kernels).
+          if [ -n "${PR_MODELS}" ] && grep -q -- '--pr-models' .github/script/devkit-bench/resolve.py; then
+            extra+=(--pr-models "${PR_MODELS}")
+          fi
           python3 .github/script/devkit-bench/resolve.py write-plan --out "${RUNNER_TEMP}/plan.json" \
             --head-sha "${HEAD_SHA}" --package-sha "${GITHUB_SHA}" --builds "${BUILDS}" --engines "${ENGINES}" \
             --families "${FAMILIES}" --xclbin-models "${XCLBIN_MODELS}" --bench-models "${BENCH_MODELS}" \
-            --xclbins "${XCLBINS}"
+            --xclbins "${XCLBINS}" "${extra[@]}"
 
       # Dispatch: an earlier Build and Test run, checked (this repository,
       # this commit, completed) and its artifacts listed; waits for it. On

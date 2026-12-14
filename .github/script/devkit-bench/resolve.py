@@ -8,7 +8,8 @@ GitHub-hosted runner.
                              --builds lin-xrt=success,lin-hrx=failure,...
                              --engines success|failure|skipped
                              [--families a,b] [--xclbin-models JSON]
-                             [--bench-models JSON] [--xclbins devkit-xclbins]
+                             [--bench-models JSON] [--pr-models JSON]
+                             [--xclbins devkit-xclbins]
     resolve.py find-build    --repo R --head-sha S [--run-id N] [--ref R]
                              [--wait-minutes 200] --plan-out plan.json
                              [--artifacts-out artifacts.json]
@@ -19,9 +20,10 @@ GitHub-hosted runner.
                              [--baseline baseline.json] [--no-force]
 
 Build and Test (build-and-test.yml) calls devkit-bench.yml in the same run,
-after its builds: write-plan turns what it passes (the touched families,
-the models whose kernels were rebuilt, which portable packages and dev-kit
-builds succeeded) into the plan; their artifacts are in this run.
+after its builds: write-plan turns what it passes (on a pull request the
+models changes.py picked, else the touched families and the models whose
+kernels were rebuilt; which portable packages and dev-kit builds succeeded)
+into the plan; their artifacts are in this run.
 
 find-build is the dispatch path only (rebenching an earlier Build and Test
 run): it finds that run and waits (polling) for it to complete. The run must
@@ -270,6 +272,7 @@ def parse_plan(plan) -> dict:
         "families": [f for f in str(plan.get("families") or "").split(",") if f],
         "xclbin_models": _list(plan.get("xclbin_models", []), select_models.MODEL_ID, "xclbin_models"),
         "bench_models": None,
+        "pr_models": None,
         "xclbins": _str(plan, "xclbins", ARTIFACT),
         "builds": {},
     }
@@ -277,6 +280,8 @@ def parse_plan(plan) -> dict:
         raise PlanError("families: unexpected value")
     if plan.get("bench_models") not in (None, ""):
         out["bench_models"] = _list(plan["bench_models"], select_models.MODEL_ID, "bench_models")
+    if plan.get("pr_models") not in (None, ""):
+        out["pr_models"] = _list(plan["pr_models"], select_models.MODEL_ID, "pr_models")
     builds = plan.get("builds")
     if not isinstance(builds, dict):
         raise PlanError("builds: expected an object")
@@ -290,16 +295,19 @@ def parse_plan(plan) -> dict:
 
 
 def write_plan(*, head_sha: str, package_sha: str, builds: dict, engines: str, families: str = "",
-               xclbin_models: str = "[]", bench_models: str = "", xclbins: str = "") -> dict:
+               xclbin_models: str = "[]", bench_models: str = "", xclbins: str = "",
+               pr_models: str = "") -> dict:
     """The plan of this Build and Test run, from what it passes to
     devkit-bench.yml: builds maps a runtime key to its portable package
-    build's result, engines is devkit-engines' result. A runtime is ok when
-    its package built and the engines built (all four, or none) or were not
-    asked for; its libraries count only when the engines built."""
+    build's result, engines is devkit-engines' result, pr_models changes.py's
+    devkit_bench_models (empty: select from the families and kernels). A
+    runtime is ok when its package built and the engines built (all four, or
+    none) or were not asked for; its libraries count only when the engines
+    built."""
     libs_ok = engines == "success"
     out = {"schema": 1, "bench": True, "head_sha": head_sha, "families": families,
-           "xclbin_models": xclbin_models or "[]", "bench_models": bench_models, "xclbins": xclbins,
-           "builds": {}}
+           "xclbin_models": xclbin_models or "[]", "bench_models": bench_models, "pr_models": pr_models,
+           "xclbins": xclbins, "builds": {}}
     for key, result in builds.items():
         if key not in RUNTIMES or result not in JOB_RESULTS:
             raise PlanError(f"builds: unexpected entry {str(key)[:40]!r}={str(result)[:20]!r}")
@@ -470,7 +478,7 @@ def cmd_write_plan(args) -> int:
         builds = dict(item.split("=", 1) for item in args.builds.split(",") if "=" in item)
         plan = write_plan(head_sha=args.head_sha, package_sha=args.package_sha, builds=builds,
                           engines=args.engines, families=args.families, xclbin_models=args.xclbin_models,
-                          bench_models=args.bench_models, xclbins=args.xclbins)
+                          bench_models=args.bench_models, xclbins=args.xclbins, pr_models=args.pr_models)
         parse_plan(plan)
     except PlanError as exc:
         print(f"::error::bench plan: {exc}")
@@ -634,7 +642,7 @@ def cmd_plan(args) -> int:
     chosen = select_models.select(mode=mode, catalog=catalog, engines=engines, assignment=assignment,
                                   families=plan["families"], xclbin_models=plan["xclbin_models"],
                                   xclbin_bench_models=plan["bench_models"], requested=requested,
-                                  rotation=int(time.time() // 86400))
+                                  rotation=int(time.time() // 86400), pr_models=plan["pr_models"])
     runtimes = [r.strip() for r in args.runtimes.split(",") if r.strip()]
     bad = [r for r in runtimes if r not in RUNTIMES]
     if bad:
@@ -677,6 +685,7 @@ def main(argv=None) -> int:
     p.add_argument("--families", default="")
     p.add_argument("--xclbin-models", default="[]")
     p.add_argument("--bench-models", default="")
+    p.add_argument("--pr-models", default="", help="changes.py devkit_bench_models (JSON list)")
     p.add_argument("--xclbins", default="")
     p = sub.add_parser("find-build")
     p.add_argument("--repo", required=True)
