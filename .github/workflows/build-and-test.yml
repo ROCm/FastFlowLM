@@ -1850,6 +1850,10 @@ jobs:
           backend: oga-hipep
           max-model-gb: ${{ matrix.max-model-gb }}
           api-modules: ${{ needs.changes.outputs.api-modules }}
+          # The primary variant of its backend: no other job runs oga-hipep, so
+          # once the merge queue is live (CI_MQ_LIVE) it still runs the variant
+          # cases, among them the backend's cancel paths (test_connections).
+          primary-variant: "true"
 
   test-win-hrx:
     name: Test Windows HRX

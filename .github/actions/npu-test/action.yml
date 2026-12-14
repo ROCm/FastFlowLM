@@ -65,7 +65,8 @@ inputs:
     default: ""
   primary-variant:
     description: >
-      "true" on the primary variant's job (Linux XRT), which runs the variant
+      "true" on a primary variant's job (Linux XRT for the NPU backends,
+      Windows HIPEP for oga-hipep, which no other job runs), which runs the variant
       cases on the pr tier once the merge queue is live.
     required: false
     default: "false"

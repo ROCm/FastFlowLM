@@ -74,7 +74,10 @@ USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 # CI tier too, so a new or changed case runs on the pull request that adds it.
 PR_CASE_TIERS = ["core", "variant"]
 CI_CASE_TIERS = ["core", "variant", "full"]  # flm_api.CI_TIERS
-PRIMARY_LABEL = "linux-xrt"  # label prefix of the primary package
+# Label prefixes of the primary packages: Linux XRT for the NPU backends,
+# Windows HIPEP for oga-hipep, which no other job tests (build-and-test.yml
+# gives both --primary-variant, which the harness's ctx.primary carries).
+PRIMARY_LABELS = ("linux-xrt", "windows-hipep")
 SENSITIVE_BY_LABEL = {"windows-xrt": ["os"], "linux-hrx": ["runtime"]}
 USAGE_MODULE = "openai_usage"
 USAGE_TIER_LINE = re.compile(r'^TIER = "(\w+)"', re.MULTILINE)
@@ -139,7 +142,7 @@ def case_selection(ctx, model: str = "") -> CaseSelection:
         mq_live = os.environ.get("CI_MQ_LIVE", "") == "true"
     primary = getattr(ctx, "primary", None)
     if primary is None:
-        primary = label.startswith(PRIMARY_LABEL)
+        primary = label.startswith(PRIMARY_LABELS)
     tiers = PR_CASE_TIERS if primary or not mq_live else ["core"]
     sensitive = getattr(ctx, "sensitive", None)
     if sensitive is None:

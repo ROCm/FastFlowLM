@@ -326,6 +326,27 @@ class ApiCaseSelection(unittest.TestCase):
             with self.subTest(value=value), mock.patch.dict(os.environ, {"CI_MQ_LIVE": value}):
                 self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).tiers, ["core", "variant"])
 
+    def test_hipep_keeps_variant_cases_once_the_merge_queue_is_live(self) -> None:
+        """Windows HIPEP is the only job of its backend, so it is that backend's
+        primary package: the variant cases it alone can run on oga-hipep (the
+        cancel paths in test_connections among them) stay on it."""
+        with mock.patch.dict(os.environ, {"CI_MQ_LIVE": "true"}):
+            for label in ("windows-hipep-halo", "windows-hipep-npu-runners"):
+                with self.subTest(label=label):
+                    sel = api.case_selection(_ctx(label=label))
+                    self.assertEqual(sel.tiers, ["core", "variant"])
+                    self.assertIsNone(sel.sensitive)
+            # As the harness sees it: build-and-test.yml gives the job --primary-variant.
+            sel = api.case_selection(_ctx(label="windows-hipep-halo", mq_live=True, primary=True,
+                                          sensitive=set()))
+            self.assertEqual(sel.args(), ["--tier", "core,variant"])
+        listing = subprocess.run(
+            [sys.executable, str(API_TESTS / "run_all.py"), "--list", *sel.args()],
+            capture_output=True, text=True, encoding="utf-8", cwd=str(API_TESTS), check=True).stdout
+        for name in ("test_connections.dropped_streams_release_their_slot",
+                     "test_connections.dropped_non_streaming_requests"):
+            self.assertIn(name, listing)
+
     def test_context_fields_win_over_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"CI_MQ_LIVE": "true"}):
             sel = api.case_selection(_ctx(label="windows-xrt", mq_live=False))

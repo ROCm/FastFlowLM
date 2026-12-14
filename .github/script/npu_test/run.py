@@ -70,7 +70,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "every job; after, only with --primary-variant (default: "
                              "$CI_MQ_LIVE, else false).")
     parser.add_argument("--primary-variant", action="store_true",
-                        help="This job is the primary variant (Linux XRT), which runs the "
+                        help="This job is a primary variant (Linux XRT; Windows HIPEP for "
+                             "its backend), which runs the "
                              "variant cases on the pr tier once the merge queue is live.")
     # The rollback switch of the case tiers (registered switch FLM_CASE_TIERS:
     # values off|on, default on, legacy off; observed for two weeks from the

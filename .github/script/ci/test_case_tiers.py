@@ -448,7 +448,8 @@ class Plumbing(unittest.TestCase):
 
     def test_the_switch_and_the_selectors(self):
         """CI_MQ_LIVE from the repository variable, off unless it is "true"; os on
-        Windows XRT, runtime on Linux HRX, the primary variant on Linux XRT."""
+        Windows XRT, runtime on Linux HRX, the primary variant on Linux XRT and,
+        for the oga-hipep backend no other job runs, on Windows HIPEP."""
         self.assertIn("\nenv:\n  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}\n", self.workflow)
         # The rollback switch: on unless the variable says off; a release runs every case.
         self.assertIn("\n  FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}\n",
@@ -460,7 +461,8 @@ class Plumbing(unittest.TestCase):
         self.assertIn("sensitive: os", with_block("windows-xrt"))
         self.assertIn("sensitive: runtime", with_block("linux-hrx-portable"))
         self.assertIn('primary-variant: "true"', with_block("linux-xrt-portable"))
-        self.assertEqual(self.workflow.count("primary-variant:"), 1)
+        self.assertIn('primary-variant: "true"', with_block("windows-hipep-${{ matrix.id }}"))
+        self.assertEqual(self.workflow.count("primary-variant:"), 2)
 
 
 class Scanner(unittest.TestCase):
