@@ -1712,9 +1712,13 @@ int d1_npu::hidden_size() { return (int)_impl->D; }
 const bf16* d1_npu::embedding_row(int id) const {
     if (_impl->lfm2) return _impl->lfm2->embedding_row(id);
     return _impl->emb.data() + (size_t)id * _impl->D; }
-void d1_npu::load_vision(const std::string& path) { _impl->load_vision(path); }
-bool d1_npu::has_vision() const { return !_impl->vis.empty(); }
+void d1_npu::load_vision(const std::string& path) {
+    if (_impl->lfm2) return _impl->lfm2->load_vision(path);
+    _impl->load_vision(path);
+}
+bool d1_npu::has_vision() const { return _impl->lfm2 ? _impl->lfm2->has_vision() : !_impl->vis.empty(); }
 std::vector<buffer<bf16>> d1_npu::encode_images(const std::vector<d1_image>& images, std::vector<std::vector<float>>* tower) {
+    if (_impl->lfm2) return _impl->lfm2->encode_images(images, tower);
     return _impl->encode_images(images, tower);
 }
 void d1_npu::load_audio(const std::string& path) { _impl->load_audio(path); }

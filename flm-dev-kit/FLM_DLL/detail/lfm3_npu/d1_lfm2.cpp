@@ -56,7 +56,15 @@ inline void norm_rope_head64(uint16_t* y, const uint16_t* x, const float* w, con
     }
 }
 
-enum lfm2_mm_kind { Q_IN, Q_QKV, Q_O, Q_GLU, Q_DOWN, W_QKV_16, W_DOWN_16 };
+// the vision tower (SigLIP2 so400m) and the projector: widths padded to the bfp16 kernel's (Din a multiple of 256,
+// Dout of 512 and >= 1536)
+constexpr uint32_t VC = 1152, VCP = 1280, VCO = 1536, VNH = 16, VHD = 72, VFF = 4304, VFFK = 4352, VFFO = 4608,
+                   VQKV = 3584, VPATCH = 768, VMERGED = 4 * VC, VPROJ = 2048, VGRID = 16;
+constexpr float VEPS = 1e-6f;
+constexpr float VQ_SCALE = 4.0f / 3.0f;   // sqrt(128 / 72): the attention kernel scales by 1 / sqrt(128)
+constexpr size_t VIS_GROUP = 16384;       // patches per tower call
+
+enum lfm2_mm_kind { Q_IN, Q_QKV, Q_O, Q_GLU, Q_DOWN, W_QKV_16, W_DOWN_16, V_PATCH, V_QKV, V_O, V_FC1, V_FC2, V_P1, V_P2 };
 enum lfm2_app { APP_MMQ, APP_MM16, APP_ATTN };
 
 } // namespace
@@ -340,7 +348,7 @@ struct d1_lfm2::Impl {
     npu_app& mm_app(int kind, uint32_t rows) {
         auto it = mm_apps.find({kind, rows});
         if (it != mm_apps.end()) return it->second;
-        const int app = kind == W_QKV_16 || kind == W_DOWN_16 ? APP_MM16 : APP_MMQ;
+        const int app = kind >= W_QKV_16 ? APP_MM16 : APP_MMQ;
         npu_app& a = mm_apps.emplace(std::make_pair(kind, rows), mgr[app]->create_app()).first->second;
         switch (kind) {
             case Q_IN:      d1_acc16q::gen_mm(a.seq(), rows, D, W_IN, 0, 0, 0); break;
@@ -350,6 +358,13 @@ struct d1_lfm2::Impl {
             case Q_DOWN:    d1_acc16q::gen_mm(a.seq(), rows, I, D, 0, 0, 0, 0, 0, true); break;
             case W_QKV_16:  d1_acc16::gen_mm(a.seq(), rows, D, W_QKV, 0, 0, 0); break;
             case W_DOWN_16: d1_acc16::gen_mm(a.seq(), rows, I, D, 0, 0, 0, 0, 0, true); break;
+            case V_PATCH:   d1_acc16::gen_mm(a.seq(), rows, VPATCH, VCO, 0, 0, 0); break;
+            case V_QKV:     d1_acc16::gen_mm(a.seq(), rows, VCP, VQKV, 0, 0, 0); break;
+            case V_O:       d1_acc16::gen_mm(a.seq(), rows, VCP, VCO, 0, 0, 0); break;
+            case V_FC1:     d1_acc16::gen_mm(a.seq(), rows, VCP, VFFO, 0, 0, 2); break;
+            case V_FC2:     d1_acc16::gen_mm(a.seq(), rows, VFFK, VCO, 0, 0, 0); break;
+            case V_P1:      d1_acc16::gen_mm(a.seq(), rows, VMERGED, VPROJ, 0, 0, 0); break;
+            case V_P2:      d1_acc16::gen_mm(a.seq(), rows, VPROJ, D, 0, 0, 0); break;
         }
         return a;
     }
@@ -752,6 +767,477 @@ struct d1_lfm2::Impl {
             if (next) d1_acc16::pack_group(xp.data() + d1_acc16::x_bytes(r8, D), &H[(size_t)r8 * D], D, D);
         }
     }
+
+    // ---- the vision tower (SigLIP2 so400m: LayerNorm, 16 heads x 72, tanh GELU MLP) and the projector ----
+    // The patches of one call's crops sit back to back, padded to 512 rows. Every linear runs on the NPU as bfp16
+    // tiles with its bias in the kernel (mm16.xclbin), the widths zero-padded (VCP, VCO, VFFK, VFFO); fc1 also
+    // applies the GELU there. The host keeps the fp32 residual and does the positions, the LayerNorms, the q / K / V
+    // scatter, the projector's pixel unshuffle and its erf GELU. The attention (bidirectional per crop) runs on the
+    // set kernel with one question over every patch: a call holds 4 heads (72 dims zero-padded to 128, q scaled by
+    // sqrt(128 / 72)), its 16 q slots those heads over the 4 quarters of the patches, so 4 calls per crop and layer.
+    struct vis_layer {
+        buffer<uint8_t> w_qkv, w_o, w_fc1, w_fc2;
+        std::vector<float> ln1_w, ln1_b, ln2_w, ln2_b;
+    };
+    std::vector<vis_layer> vis;
+    buffer<uint8_t> vw_patch, vw_p1, vw_p2;
+    std::vector<float> v_pos, v_post_w, v_post_b;   // the position grid [16 x 16][VC]; post_layernorm
+    std::map<std::pair<int, int>, std::vector<float>> v_pos_cache;   // resized: [ph x pw][VC]
+    size_t v_cap = 0, v_xcap = 0, v_qcap = 0, v_kvcap = 0;
+    buffer<uint8_t> vxp, vxf;           // bfp16 x: of the group's rows; of one chunk (fc2, linear_2)
+    buffer<bf16> vq, vo;                // per crop at q0: 4 calls x [Lq][16 slots x 128]
+    buffer<uint8_t> vkvp;               // per crop at kv0 x 9 / 8: per call pack_kv of its K / V
+    std::vector<uint16_t> VKV;          // per crop at kv0: per call K [Lp][4 x 128], then V
+    std::vector<float> VX;              // residual [rows][VC]
+    std::vector<uint16_t> VH, VS;       // bf16: the next matmul's x [rows][<= VCP] or [tokens][VMERGED]; staging
+    std::list<set_entry> vattn_apps;
+
+    void load_vision(const std::string& path) {
+        if (!std::filesystem::exists(path)) throw std::runtime_error("d1_lfm2: no vision weights at " + path);
+        SafeTensors st(path);
+        auto f32 = [&](const std::string& name, size_t n) {
+            buffer<bf16> b;
+            load_bf16(st, b, name, n);
+            return to_f32(b);
+        };
+        // linears <name>.weight [rows][din] / .bias [rows] stacked, zero-padded to [Dout][Din], packed with the biases
+        struct lin_part { std::string name; uint32_t rows, din; };
+        auto lin = [&](buffer<uint8_t>& dst, uint32_t Din, uint32_t Dout, const std::vector<lin_part>& parts) {
+            std::vector<uint16_t> W((size_t)Dout * Din, 0), B(Dout, 0);
+            uint32_t r0 = 0;
+            for (const lin_part& p : parts) {
+                buffer<bf16> w, b;
+                load_bf16(st, w, p.name + ".weight", (size_t)p.rows * p.din);
+                load_bf16(st, b, p.name + ".bias", p.rows);
+                for (uint32_t r = 0; r < p.rows; r++)
+                    std::memcpy(&W[(size_t)(r0 + r) * Din], u16p(w.data()) + (size_t)r * p.din, (size_t)p.din * 2);
+                std::memcpy(&B[r0], u16p(b.data()), (size_t)p.rows * 2);
+                r0 += p.rows;
+            }
+            dst = bo_maker.create_bo_buffer<uint8_t>(d1_acc16::w16_bytes(Din, Dout));
+            d1_acc16::pack_w16(dst.data(), [&](uint32_t r, uint32_t k) { return &W[(size_t)r * Din + k]; }, Din, Dout, B.data());
+            dst.sync_to_device();
+        };
+        const std::string t = "model.vision_tower.vision_model.";
+        lin(vw_patch, VPATCH, VCO, {{t + "embeddings.patch_embedding", VC, VPATCH}});
+        v_pos = f32(t + "embeddings.position_embedding.weight", (size_t)VGRID * VGRID * VC);
+        std::vector<vis_layer> L;
+        for (int l = 0; st.has_tensor(t + "encoder.layers." + std::to_string(l) + ".layer_norm1.weight"); l++) {
+            const std::string p = t + "encoder.layers." + std::to_string(l) + ".";
+            vis_layer v;
+            v.ln1_w = f32(p + "layer_norm1.weight", VC);
+            v.ln1_b = f32(p + "layer_norm1.bias", VC);
+            v.ln2_w = f32(p + "layer_norm2.weight", VC);
+            v.ln2_b = f32(p + "layer_norm2.bias", VC);
+            lin(v.w_qkv, VCP, VQKV, {{p + "self_attn.q_proj", VC, VC}, {p + "self_attn.k_proj", VC, VC}, {p + "self_attn.v_proj", VC, VC}});
+            lin(v.w_o, VCP, VCO, {{p + "self_attn.out_proj", VC, VC}});
+            lin(v.w_fc1, VCP, VFFO, {{p + "mlp.fc1", VFF, VC}});
+            lin(v.w_fc2, VFFK, VCO, {{p + "mlp.fc2", VC, VFF}});
+            L.push_back(std::move(v));
+        }
+        if (L.empty()) throw std::runtime_error("d1_lfm2: no vision tower layers in " + path);
+        v_post_w = f32(t + "post_layernorm.weight", VC);
+        v_post_b = f32(t + "post_layernorm.bias", VC);
+        const std::string m = "model.multi_modal_projector.";
+        lin(vw_p1, VMERGED, VPROJ, {{m + "linear_1", VPROJ, VMERGED}});
+        lin(vw_p2, VPROJ, D, {{m + "linear_2", D, VPROJ}});
+        vxf = bo_maker.create_bo_buffer<uint8_t>(d1_acc16::x_bytes(CHUNK, VFFK));
+        vis = std::move(L);
+    }
+
+    /// the position grid resized to ph x pw (F.interpolate bilinear, align_corners=False, antialias=True, in fp32):
+    /// the columns, then the rows
+    const std::vector<float>& positions(int ph, int pw) {
+        auto it = v_pos_cache.find({ph, pw});
+        if (it != v_pos_cache.end()) return it->second;
+        if (v_pos_cache.size() >= 32) v_pos_cache.clear();
+        auto weights = [](int n) {   // [n][VGRID]
+            std::vector<float> w((size_t)n * VGRID, 0.f);
+            const float scale = (float)VGRID / n, support = std::max(scale, 1.f);
+            for (int i = 0; i < n; ++i) {
+                const float center = (i + 0.5f) * scale - 0.5f;
+                float total = 0;
+                for (int s = 0; s < (int)VGRID; ++s)
+                    total += w[(size_t)i * VGRID + s] = std::max(0.f, 1.f - std::abs((float)s - center) / support);
+                for (int s = 0; s < (int)VGRID; ++s) w[(size_t)i * VGRID + s] /= total;
+            }
+            return w;
+        };
+        const auto wr = weights(ph), wc = weights(pw);
+        std::vector<float> cols((size_t)VGRID * pw * VC, 0.f);   // [grid row][output column][VC]
+        std::vector<float> out((size_t)ph * pw * VC, 0.f);
+        #pragma omp parallel for num_threads(host_threads())
+        for (int a = 0; a < (int)VGRID; ++a)
+            for (int j = 0; j < pw; ++j) {
+                float* o = &cols[((size_t)a * pw + j) * VC];
+                for (int b = 0; b < (int)VGRID; ++b) {
+                    const float wt = wc[(size_t)j * VGRID + b];
+                    if (wt == 0.f) continue;
+                    const float* src = &v_pos[((size_t)a * VGRID + b) * VC];
+                    for (uint32_t k = 0; k < VC; ++k) o[k] += wt * src[k];
+                }
+            }
+        #pragma omp parallel for num_threads(host_threads())
+        for (int i = 0; i < ph; ++i)
+            for (int a = 0; a < (int)VGRID; ++a) {
+                const float wt = wr[(size_t)i * VGRID + a];
+                if (wt == 0.f) continue;
+                for (int j = 0; j < pw; ++j) {
+                    float* o = &out[((size_t)i * pw + j) * VC];
+                    const float* src = &cols[((size_t)a * pw + j) * VC];
+                    for (uint32_t k = 0; k < VC; ++k) o[k] += wt * src[k];
+                }
+            }
+        return v_pos_cache.emplace(std::make_pair(ph, pw), std::move(out)).first->second;
+    }
+
+    void vis_grow(size_t rows, size_t tok_rows) {
+        if (rows > v_cap) {
+            v_cap = rows;
+            VX.assign(rows * VC, 0.0f);
+            VS.assign(rows * VC, 0);
+        }
+        const size_t hb = std::max(rows * VCP, tok_rows * VMERGED);
+        if (VH.size() < hb) VH.assign(hb, 0);
+        const size_t xb = std::max(d1_acc16::x_bytes(rows, VCP), d1_acc16::x_bytes(tok_rows, VMERGED));
+        if (xb > v_xcap) {
+            v_xcap = xb;
+            vxp = bo_maker.create_bo_buffer<uint8_t>(xb);
+        }
+    }
+
+    /// one bfp16 matmul of `rows` rows (x at byte xo, Din columns) into y, waited for
+    void vmm(int kind, uint32_t rows, uint32_t Din, buffer<bf16>& y, buffer<uint8_t>& x, size_t xo, buffer<uint8_t>& w) {
+        x.sync_range_to_device_exact(xo, d1_acc16::x_bytes(rows, Din));
+        std::vector<job> jobs;
+        jobs.push_back({APP_MM16, mm_app(kind, rows).create_run(bound_arg{&y, 0}, bound_arg{&x, xo}, w)});
+        submit(jobs).wait();
+    }
+
+    /// fp32 LayerNorm of one row of VC
+    static void ln_row(float* y, const float* x, const float* w, const float* b) {
+        __m512 s = _mm512_setzero_ps();
+        for (uint32_t d = 0; d < VC; d += 16) s = _mm512_add_ps(s, _mm512_loadu_ps(x + d));
+        const __m512 mean = _mm512_set1_ps(_mm512_reduce_add_ps(s) / (float)VC);
+        __m512 v = _mm512_setzero_ps();
+        for (uint32_t d = 0; d < VC; d += 16) {
+            const __m512 c = _mm512_sub_ps(_mm512_loadu_ps(x + d), mean);
+            v = _mm512_fmadd_ps(c, c, v);
+        }
+        const __m512 inv = _mm512_set1_ps(1.0f / std::sqrt(_mm512_reduce_add_ps(v) / (float)VC + VEPS));
+        for (uint32_t d = 0; d < VC; d += 16) {
+            const __m512 c = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(x + d), mean), inv);
+            _mm512_storeu_ps(y + d, _mm512_fmadd_ps(c, _mm512_loadu_ps(w + d), _mm512_loadu_ps(b + d)));
+        }
+    }
+
+    /// VH = bf16(LayerNorm(VX)) [Rp][VCP] (zero past row R and column VC), packed into vxp
+    void vis_ln_pack(uint32_t R, uint32_t Rp, const std::vector<float>& w, const std::vector<float>& b) {
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (int g = 0; g < (int)Rp / 8; g++) {
+            float tmp[VC];
+            for (uint32_t r = 8u * g; r < 8u * g + 8; r++) {
+                uint16_t* h = &VH[(size_t)r * VCP];
+                std::fill(h + VC, h + VCP, (uint16_t)0);
+                if (r >= R) { std::fill(h, h + VC, (uint16_t)0); continue; }
+                ln_row(tmp, &VX[(size_t)r * VC], w.data(), b.data());
+                for (uint32_t d = 0; d < VC; d += 16) st_bf(h + d, _mm512_loadu_ps(tmp + d));
+            }
+            d1_acc16::pack_group(vxp.data() + d1_acc16::x_bytes(8 * g, VCP), &VH[(size_t)8 * g * VCP], VCP, VCP);
+        }
+    }
+
+    /// VX[r] += the first VC columns of y_o's rows (pitch VCO), r < R
+    void vis_residual(uint32_t c0, uint32_t rows, uint32_t R) {
+        y_o.sync_range_from_device_exact(0, (size_t)rows * VCO * 2);
+        const uint16_t* y = u16p(y_o.data());
+        #pragma omp parallel for num_threads(host_threads()) schedule(static)
+        for (int i = 0; i < (int)rows; i++) {
+            if (c0 + i >= R) continue;
+            float* x = &VX[(size_t)(c0 + i) * VC];
+            const uint16_t* yr = y + (size_t)i * VCO;
+            for (uint32_t d = 0; d < VC; d += 16) _mm512_storeu_ps(x + d, _mm512_add_ps(_mm512_loadu_ps(x + d), ld_bf(yr + d)));
+        }
+    }
+
+    struct vis_img { uint32_t r0, n, ph, pw, Lq, Lp; size_t q0, kv0; };
+
+    npu_app& vattn_app(const vis_img& v) {
+        std::vector<int> key = {(int)v.n, (int)v.Lq, (int)v.Lp};
+        for (auto it = vattn_apps.begin(); it != vattn_apps.end(); ++it)
+            if (it->key == key) {
+                vattn_apps.splice(vattn_apps.begin(), vattn_apps, it);
+                return vattn_apps.front().app;
+            }
+        if (vattn_apps.size() >= 32) vattn_apps.pop_back();
+        vattn_apps.push_front(set_entry{key, mgr[APP_ATTN]->create_app()});
+        npu_app& a = vattn_apps.front().app;
+        d1_attn::set_pack set;
+        set.n = (int)v.n; set.ng = 0; set.e[0] = (int)v.n;
+        d1_attn::gen_seq(a.seq(), 0, v.Lq, (int)v.Lp, 0, false, &set);
+        return a;
+    }
+
+    /// one tower + projector call over crops (back to back): each crop's tokens, and its tower output
+    void vis_group(const std::vector<d1_image>& imgs, const std::vector<size_t>& idx, std::vector<buffer<bf16>>& out,
+                   std::vector<std::vector<float>>* tower) {
+        const int nt = host_threads();
+        std::vector<vis_img> V;
+        uint32_t R = 0;
+        size_t q_el = 0, kv_el = 0;
+        for (size_t j : idx) {
+            vis_img v;
+            v.ph = (uint32_t)imgs[j].grid_h; v.pw = (uint32_t)imgs[j].grid_w;
+            v.r0 = R; v.n = v.ph * v.pw;
+            v.Lp = (v.n + 127) / 128 * 128;
+            v.Lq = ((v.n + 3) / 4 + d1_attn::ROWS - 1) / d1_attn::ROWS * d1_attn::ROWS;
+            v.q0 = q_el; v.kv0 = kv_el;
+            q_el += (size_t)4 * v.Lq * 2048;
+            kv_el += (size_t)4 * 2 * v.Lp * 512;
+            R += v.n;
+            V.push_back(v);
+        }
+        const uint32_t Rp = (R + 511) / 512 * 512, T4 = R / 4, Tp = (T4 + 511) / 512 * 512;
+        vis_grow(Rp, Tp);
+        if (q_el > v_qcap) { v_qcap = q_el; vq = bo_maker.create_bo_buffer<bf16>(q_el); vo = bo_maker.create_bo_buffer<bf16>(q_el); }
+        if (kv_el > v_kvcap) { v_kvcap = kv_el; vkvp = bo_maker.create_bo_buffer<uint8_t>(kv_el * 9 / 8); }
+        if (VKV.size() < kv_el) VKV.resize(kv_el);
+        // the padding (dims 72..127, q slots past the crop) stays zero over the layers
+        std::memset(vq.data(), 0, q_el * 2);
+        std::memset(VKV.data(), 0, kv_el * 2);
+        std::vector<int> row_img(Rp, -1);
+        for (size_t b = 0; b < V.size(); b++)
+            std::fill(row_img.begin() + V[b].r0, row_img.begin() + V[b].r0 + V[b].n, (int)b);
+
+        // patch embedding (+ bias), then the resized positions
+        std::vector<const float*> pos(V.size());
+        for (size_t b = 0; b < V.size(); b++) pos[b] = positions((int)V[b].ph, (int)V[b].pw).data();
+        {
+            uint16_t* P = VH.data();
+            for (size_t b = 0; b < V.size(); b++)
+                std::memcpy(P + (size_t)V[b].r0 * VPATCH, imgs[idx[b]].patches, (size_t)V[b].n * VPATCH * 2);
+            std::fill(P + (size_t)R * VPATCH, P + (size_t)Rp * VPATCH, (uint16_t)0);
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int g = 0; g < (int)Rp / 8; g++)
+                d1_acc16::pack_group(vxp.data() + d1_acc16::x_bytes(8 * g, VPATCH), P + (size_t)8 * g * VPATCH, VPATCH, VPATCH);
+        }
+        T.tick("v_prep");
+        for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Rp - c0);
+            vmm(V_PATCH, rows, VPATCH, y_o, vxp, d1_acc16::x_bytes(c0, VPATCH), vw_patch);
+            y_o.sync_range_from_device_exact(0, (size_t)rows * VCO * 2);
+            const uint16_t* y = u16p(y_o.data());
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int i = 0; i < (int)rows; i++) {
+                const uint32_t r = c0 + i;
+                float* x = &VX[(size_t)r * VC];
+                if (r >= R) { std::fill(x, x + VC, 0.0f); continue; }
+                const vis_img& v = V[row_img[r]];
+                const float* pr = pos[row_img[r]] + (size_t)(r - v.r0) * VC;
+                const uint16_t* yr = y + (size_t)i * VCO;
+                for (uint32_t d = 0; d < VC; d += 16) _mm512_storeu_ps(x + d, _mm512_add_ps(ld_bf(yr + d), _mm512_loadu_ps(pr + d)));
+            }
+        }
+        T.tick("v_patch");
+
+        uint16_t* qh = u16p(vq.data());
+        for (vis_layer& L : vis) {
+            // attention: q / K / V into the calls' slots (head 4 c + s: KV slot s of call c, q slot 4 s + quarter)
+            vis_ln_pack(R, Rp, L.ln1_w, L.ln1_b);
+            T.tick("v_ln");
+            for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+                const uint32_t rows = std::min(CHUNK, Rp - c0);
+                vmm(V_QKV, rows, VCP, y_in, vxp, d1_acc16::x_bytes(c0, VCP), L.w_qkv);
+                y_in.sync_range_from_device_exact(0, (size_t)rows * VQKV * 2);
+                T.tick("v_mm_qkv");
+                const uint16_t* y = u16p(y_in.data());
+                #pragma omp parallel for num_threads(nt) schedule(static)
+                for (int i = 0; i < (int)rows; i++) {
+                    const uint32_t r = c0 + i;
+                    if (r >= R) continue;
+                    const vis_img& v = V[row_img[r]];
+                    const uint32_t p = r - v.r0, u = p / v.Lq, qi = p % v.Lq;
+                    const uint16_t* row = y + (size_t)i * VQKV;
+                    for (uint32_t h = 0; h < VNH; h++) {
+                        const uint32_t c = h / 4, s = h % 4;
+                        uint16_t* qd = qh + v.q0 + ((size_t)c * v.Lq + qi) * 2048 + (4 * s + u) * 128;
+                        const uint16_t* qs = row + h * VHD;
+                        for (uint32_t d = 0; d < VHD; d++) qd[d] = f2bf(bf2f(qs[d]) * VQ_SCALE);
+                        uint16_t* kd = &VKV[v.kv0 + (size_t)c * 2 * v.Lp * 512 + (size_t)p * 512 + s * 128];
+                        std::memcpy(kd, row + VC + h * VHD, VHD * 2);
+                        std::memcpy(kd + (size_t)v.Lp * 512, row + 2 * VC + h * VHD, VHD * 2);
+                    }
+                }
+                T.tick("v_scatter");
+            }
+            vq.sync_range_to_device_exact(0, q_el * 2);
+            {
+                std::vector<std::array<uint32_t, 3>> jobs;   // (crop, call, 16-key block)
+                for (uint32_t b = 0; b < V.size(); b++)
+                    for (uint32_t c = 0; c < 4; c++)
+                        for (uint32_t k = 0; k < V[b].Lp / 16; k++) jobs.push_back({b, c, k});
+                #pragma omp parallel for num_threads(nt) schedule(static)
+                for (int j = 0; j < (int)jobs.size(); j++) {
+                    const vis_img& v = V[jobs[j][0]];
+                    const size_t e = v.kv0 + (size_t)jobs[j][1] * 2 * v.Lp * 512;
+                    d1_attn::pack_kv(vkvp.data() + e * 9 / 8, &VKV[e], &VKV[e + (size_t)v.Lp * 512], (int)v.Lp,
+                                     (int)jobs[j][2], (int)jobs[j][2] + 1);
+                }
+            }
+            vkvp.sync_range_to_device_exact(0, kv_el * 9 / 8);
+            T.tick("v_kv_pack");
+#if !defined(FLM_USE_HRX)
+            std::vector<d1_launch::hop> hops(1);
+            hops[0].to = "mmq_then_attn";
+            auto flush = [&]() {
+                if (hops[0].runs.empty()) return;
+                ll.window(mgr[APP_MMQ], hops, "attn_then_mmq");
+                hops[0].runs.clear();
+            };
+#endif
+            for (const vis_img& v : V)
+                for (uint32_t c = 0; c < 4; c++) {
+                    npu_app& a = vattn_app(v);
+                    const size_t qo = (v.q0 + (size_t)c * v.Lq * 2048) * 2;
+                    const bound_arg ob{&vo, qo}, qb{&vq, qo}, kb{&vkvp, (v.kv0 + (size_t)c * 2 * v.Lp * 512) * 9 / 8};
+#if !defined(FLM_USE_HRX)
+                    if (ll.ready) {
+                        hops[0].runs.push_back(a.create_run(ob, qb, kb));
+                        if (hops[0].runs.size() == 16) flush();
+                        continue;
+                    }
+#endif
+                    a(ob, qb, kb);
+                }
+#if !defined(FLM_USE_HRX)
+            flush();
+#endif
+            vo.sync_range_from_device_exact(0, q_el * 2);
+            T.tick("v_attn");
+            const uint16_t* oh = u16p(vo.data());
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int g = 0; g < (int)Rp / 8; g++) {
+                for (uint32_t r = 8u * g; r < 8u * g + 8; r++) {
+                    uint16_t* h = &VH[(size_t)r * VCP];
+                    std::fill(h + VC, h + VCP, (uint16_t)0);
+                    if (r >= R) { std::fill(h, h + VC, (uint16_t)0); continue; }
+                    const vis_img& v = V[row_img[r]];
+                    const uint32_t p = r - v.r0, u = p / v.Lq, qi = p % v.Lq;
+                    for (uint32_t hd = 0; hd < VNH; hd++) {
+                        const uint32_t c = hd / 4, s = hd % 4;
+                        std::memcpy(h + hd * VHD, oh + v.q0 + ((size_t)c * v.Lq + qi) * 2048 + (4 * s + u) * 128, VHD * 2);
+                    }
+                }
+                d1_acc16::pack_group(vxp.data() + d1_acc16::x_bytes(8 * g, VCP), &VH[(size_t)8 * g * VCP], VCP, VCP);
+            }
+            T.tick("v_o_gather");
+            for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+                const uint32_t rows = std::min(CHUNK, Rp - c0);
+                vmm(V_O, rows, VCP, y_o, vxp, d1_acc16::x_bytes(c0, VCP), L.w_o);
+                vis_residual(c0, rows, R);
+            }
+            T.tick("v_mm_o");
+
+            // MLP: fc1 + GELU on the cores, its output repacked as fc2's x
+            vis_ln_pack(R, Rp, L.ln2_w, L.ln2_b);
+            T.tick("v_ln");
+            for (uint32_t c0 = 0; c0 < Rp; c0 += CHUNK) {
+                const uint32_t rows = std::min(CHUNK, Rp - c0);
+                vmm(V_FC1, rows, VCP, y_in, vxp, d1_acc16::x_bytes(c0, VCP), L.w_fc1);
+                y_in.sync_range_from_device_exact(0, (size_t)rows * VFFO * 2);
+                T.tick("v_mm_fc1");
+                const uint16_t* y = u16p(y_in.data());
+                #pragma omp parallel for num_threads(nt) schedule(static)
+                for (int g = 0; g < (int)rows / 8; g++)
+                    d1_acc16::pack_group(vxf.data() + d1_acc16::x_bytes(8 * g, VFFK), y + (size_t)8 * g * VFFO, VFFO, VFFK);
+                T.tick("v_fc_pack");
+                vmm(V_FC2, rows, VFFK, y_o, vxf, 0, L.w_fc2);
+                vis_residual(c0, rows, R);
+                T.tick("v_mm_fc2");
+            }
+        }
+
+        // post_layernorm, then the projector: pixel unshuffle (token (i, j) = patches (2 i + b, 2 j + a) at block
+        // 2 b + a), linear_1, erf GELU, linear_2
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int r = 0; r < (int)R; r++) {
+            float* x = &VX[(size_t)r * VC];
+            ln_row(x, x, v_post_w.data(), v_post_b.data());
+            for (uint32_t d = 0; d < VC; d += 16) st_bf(&VS[(size_t)r * VC + d], _mm512_loadu_ps(x + d));
+        }
+        if (tower)
+            for (size_t b = 0; b < V.size(); b++)
+                (*tower)[idx[b]].assign(VX.begin() + (size_t)V[b].r0 * VC, VX.begin() + (size_t)(V[b].r0 + V[b].n) * VC);
+        uint16_t* P = VH.data();
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int t = 0; t < (int)Tp; t++) {
+            uint16_t* o = P + (size_t)t * VMERGED;
+            if ((uint32_t)t >= T4) { std::fill(o, o + VMERGED, (uint16_t)0); continue; }
+            const vis_img& v = V[row_img[4 * t]];   // a crop's tokens start at its r0 / 4
+            const uint32_t k = t - v.r0 / 4, i = k / (v.pw / 2), j = k % (v.pw / 2);
+            for (uint32_t blk = 0; blk < 4; blk++) {
+                const uint32_t a = blk % 2, b = blk / 2;
+                std::memcpy(o + blk * VC, &VS[(size_t)(v.r0 + (2 * i + b) * v.pw + 2 * j + a) * VC], VC * 2);
+            }
+        }
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int g = 0; g < (int)Tp / 8; g++)
+            d1_acc16::pack_group(vxp.data() + d1_acc16::x_bytes(8 * g, VMERGED), P + (size_t)8 * g * VMERGED, VMERGED, VMERGED);
+        T.tick("v_post");
+        for (size_t b = 0; b < V.size(); b++) out[idx[b]] = buffer<bf16>((size_t)(V[b].n / 4) * D);
+        std::vector<uint16_t> G((size_t)std::min(CHUNK, Tp) * VPROJ);
+        for (uint32_t c0 = 0; c0 < Tp; c0 += CHUNK) {
+            const uint32_t rows = std::min(CHUNK, Tp - c0);
+            vmm(V_P1, rows, VMERGED, y_o, vxp, d1_acc16::x_bytes(c0, VMERGED), vw_p1);
+            y_o.sync_range_from_device_exact(0, (size_t)rows * VPROJ * 2);
+            T.tick("v_mm_p1");
+            const uint16_t* y = u16p(y_o.data());
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int g = 0; g < (int)rows / 8; g++) {
+                for (uint32_t i = 8u * g; i < 8u * g + 8; i++)
+                    for (uint32_t d = 0; d < VPROJ; d++) {
+                        const float v = c0 + i < T4 ? bf2f(y[(size_t)i * VPROJ + d]) : 0.0f;
+                        G[(size_t)i * VPROJ + d] = f2bf(0.5f * v * (1.0f + std::erf(v * 0.70710678118654752f)));
+                    }
+                d1_acc16::pack_group(vxf.data() + d1_acc16::x_bytes(8 * g, VPROJ), &G[(size_t)8 * g * VPROJ], VPROJ, VPROJ);
+            }
+            T.tick("v_gelu");
+            vmm(V_P2, rows, VPROJ, y_o, vxf, 0, vw_p2);
+            y_o.sync_range_from_device_exact(0, (size_t)rows * D * 2);
+            const uint16_t* y2 = u16p(y_o.data());
+            for (size_t b = 0; b < V.size(); b++) {
+                const uint32_t t0 = V[b].r0 / 4, tn = V[b].n / 4;
+                const uint32_t lo = std::max(t0, c0), hi = std::min(t0 + tn, c0 + rows);
+                if (lo < hi)
+                    std::memcpy(u16p(out[idx[b]].data()) + (size_t)(lo - t0) * D, y2 + (size_t)(lo - c0) * D, (size_t)(hi - lo) * D * 2);
+            }
+            T.tick("v_mm_p2");
+        }
+    }
+
+    std::vector<buffer<bf16>> encode_images(const std::vector<d1_image>& imgs, std::vector<std::vector<float>>* tower) {
+        if (vis.empty()) throw std::runtime_error("d1_lfm2: the vision tower is not loaded");
+        for (const d1_image& im : imgs)
+            if (!im.patches || im.grid_h < 2 || im.grid_w < 2 || im.grid_h % 2 || im.grid_w % 2 ||
+                (size_t)im.grid_h * im.grid_w > VIS_GROUP)
+                throw std::invalid_argument("d1_npu: bad image grid");
+        std::vector<buffer<bf16>> out(imgs.size());
+        if (tower) tower->assign(imgs.size(), {});
+        d1_array_lock array(ll.ready);
+        T.start();
+        size_t patches = 0, n = 0;
+        std::vector<size_t> group;
+        for (size_t j = 0; j < imgs.size(); j++) {
+            const size_t np = (size_t)imgs[j].grid_h * imgs[j].grid_w;
+            if (!group.empty() && n + np > VIS_GROUP) { vis_group(imgs, group, out, tower); group.clear(); n = 0; }
+            group.push_back(j);
+            n += np;
+            patches += np;
+        }
+        if (!group.empty()) vis_group(imgs, group, out, tower);
+        T.print((int)patches, (int)patches / 4);
+        return out;
+    }
 };
 
 d1_lfm2::d1_lfm2(LM_Config config, npu_xclbin_manager* npu, int max_len) : _impl(new Impl(config, npu, max_len)) {}
@@ -760,3 +1246,9 @@ void d1_lfm2::load_weights(Q4NX& q4nx) { _impl->load_weights(q4nx); }
 std::vector<std::vector<buffer<bf16>>> d1_lfm2::run(const std::vector<d1_sequence>& seqs) { return _impl->run(seqs); }
 const bf16* d1_lfm2::embedding_row(int id) const { return reinterpret_cast<const bf16*>(_impl->emb + (size_t)id * D); }
 int d1_lfm2::hidden_size() const { return (int)D; }
+void d1_lfm2::load_vision(const std::string& path) { _impl->load_vision(path); }
+bool d1_lfm2::has_vision() const { return !_impl->vis.empty(); }
+std::vector<buffer<bf16>> d1_lfm2::encode_images(const std::vector<d1_image>& images,
+                                                 std::vector<std::vector<float>>* tower) {
+    return _impl->encode_images(images, tower);
+}

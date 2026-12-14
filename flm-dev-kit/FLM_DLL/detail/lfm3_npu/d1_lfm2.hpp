@@ -27,6 +27,13 @@ public:
     const bf16* embedding_row(int id) const;
     int hidden_size() const;
 
+    /// the SigLIP2 vision tower and the projector (the package's vision_weight.q4nx)
+    void load_vision(const std::string& path);
+    bool has_vision() const;
+    /// per crop (a d1_image of the LFM2-VL image processor) its grid_h x grid_w / 4 image-token rows, bf16 [2048];
+    /// `tower` (optional) receives each crop's tower output after post_layernorm, float32 [patches][1152]
+    std::vector<buffer<bf16>> encode_images(const std::vector<d1_image>& images, std::vector<std::vector<float>>* tower);
+
     struct Impl;
 private:
     std::unique_ptr<Impl> _impl;

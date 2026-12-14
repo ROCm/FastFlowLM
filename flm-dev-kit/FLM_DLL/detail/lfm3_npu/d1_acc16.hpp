@@ -24,7 +24,7 @@ namespace d1_acc16 {
 
 // RTP addresses (build/TEXT_W16/xclbins/rtp_addresses.txt of the unit; the same on every core row)
 static constexpr uint32_t K_DIV_K_ADDR = 5376;   // Din / 256
-static constexpr uint32_t ACT_ADDR     = 5440;   // 0 none, 1 silu, 3 GLU, 5 GLU -> bfp16 x
+static constexpr uint32_t ACT_ADDR     = 5440;   // 0 none, 1 silu, 2 tanh GELU (bf16), 3 GLU, 5 GLU -> bfp16 x
 
 static constexpr uint32_t ROUND_M = 512, ROUND_N = 1024, K_SLICE = 256;
 static constexpr uint32_t TILE_BYTES = 72;
@@ -78,9 +78,10 @@ static constexpr uint32_t W16_HALF_BYTES = 4 * 16 * 4 * TILE_BYTES + 128 * 2;   
 inline size_t w16_bytes(uint32_t Din, uint32_t Dout) { return (size_t)Dout / 128 * (Din / K_SLICE) * 2 * W16_HALF_BYTES; }
 
 /// w(row, k): pointer to the 16 consecutive bf16 weights (row, k ..) (k a multiple of 16) -> dst of
-/// w16_bytes(Din, Dout), zero biases. Bit-exact with the unit's acc16_pack_w16.
+/// w16_bytes(Din, Dout), with the bf16 biases [Dout] (nullptr: zero; the kernel starts every output from its bias).
+/// Bit-exact with the unit's acc16_pack_w16.
 template <typename W>
-inline void pack_w16(uint8_t* dst, W&& w, uint32_t Din, uint32_t Dout) {
+inline void pack_w16(uint8_t* dst, W&& w, uint32_t Din, uint32_t Dout, const uint16_t* bias = nullptr) {
     assert(Din % K_SLICE == 0 && Dout % 128 == 0);
     const uint32_t slices = Din / K_SLICE;
     // one flat loop over (p, s) with a signed index: MSVC's /openmp is OpenMP 2.0 (no collapse, C3016)
@@ -97,7 +98,9 @@ inline void pack_w16(uint8_t* dst, W&& w, uint32_t Din, uint32_t Dout) {
                             uint8_t* d = h + ((b * 16 + kt) * 4 + j) * TILE_BYTES + r * 9;
                             pack16(w(128 * p + 32 * b + 8 * j + r, K_SLICE * s + 128 * kh + 8 * kt), d, d + 4 * TILE_BYTES);
                         }
-            memset(h + 4 * 16 * 4 * TILE_BYTES, 0, 128 * sizeof(bf16));
+            uint8_t* bh = h + 4 * 16 * 4 * TILE_BYTES;
+            if (bias) memcpy(bh, bias + 128 * p, 128 * sizeof(bf16));
+            else memset(bh, 0, 128 * sizeof(bf16));
         }
     }
 }
@@ -112,7 +115,7 @@ inline std::pair<bool, uint32_t> glu_row(uint32_t r) {
 
 /// rows a multiple of 512, Din of 256, Dout (weight rows) of 1024, or of 512 and >= 1536 when not GLU; offsets in
 /// bytes (w, x) / elements (y); y_pitch = y row pitch in elements (0: Dout)
-///   act 0 none: y[:, n] = x . w[n]
+///   act 0 none: y[:, n] = x . w[n] (+ the packed bias); act 2: tanh GELU of that, in bf16
 ///   act 5 GLU, y = the Dout / 2 hidden channels silu(gate) * up as bfp16 x in hid_bytes(rows, Dout / 2)
 ///   x_hid: x is such an act 5 output with Din channels (at x_offset)
 inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, const uint32_t Dout,
@@ -120,7 +123,7 @@ inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, c
                    uint32_t y_pitch = 0, const bool x_hid = false) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     const bool glu = act == 3 || act == 5, half = Dout % ROUND_N == 512;
-    assert(rows % ROUND_M == 0 && Din % K_SLICE == 0 && (act == 0 || act == 1 || act == 5));
+    assert(rows % ROUND_M == 0 && Din % K_SLICE == 0 && (act == 0 || act == 1 || act == 2 || act == 5));
     assert(Dout % ROUND_N == 0 || (half && !glu && Dout >= 3 * 512));
     assert(!x_hid || Din / K_SLICE <= 64);   // the slices are the x BD's repeat count
     if (y_pitch == 0) y_pitch = Dout;
