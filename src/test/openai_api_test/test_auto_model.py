@@ -656,7 +656,7 @@ def pinned_named_promotion_vs_routed_deferred(api: Api) -> None:
            f"eligible named pinned chat did not restore parent promotion to {gpu_tag}: got {health_model(api)}")
 
 
-@case
+@case(tier="full", os_reviewed=OS_REVIEWED)
 def candidate_context_fit_tool_history(api: Api) -> None:
     """WP-57: per-candidate exact context check for Qwen3.5 text/tool histories without mutating residency."""
     if auto_mode() != "on" or os.getenv("FLM_TEST_NO_ENGINE") == "1" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
