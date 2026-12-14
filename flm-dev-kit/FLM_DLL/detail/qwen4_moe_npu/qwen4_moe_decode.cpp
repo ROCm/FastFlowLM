@@ -881,10 +881,11 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     if (GVD != QD) throw std::runtime_error("qwen4_moe npu: ssm_out and o_proj differ in width");
     const size_t in_off = off;
     // nb 4: the prefill overlay streams 4 units of a group at a time, and nb 5 (the GEMV's best, 4% fewer bytes) puts
-    // some groups' units into two GEMV groups unevenly; in_a too (its best is nb 6, 7% fewer units): the prefill's sx op
-    // takes nb | 8
+    // some groups' units into two GEMV groups unevenly; in_a too (its best is nb 6, 7% fewer units) when the prefill
+    // runs in_proj on its sx op (Q4M_PF_SX bit 2, default on), which takes nb | 8
+    static const bool sx_in = [] { const char* e = std::getenv("Q4M_PF_SX"); return !e || (std::atoi(e) & 2); }();
     P.in_g = plan(rows_of({Lg.qkv, Lg.z, Lg.alpha, Lg.beta}), D, in_off, 4);
-    P.in_a = plan(rows_of({La.q, La.k, La.v}), D, in_off, 4);
+    P.in_a = sx_in ? plan(rows_of({La.q, La.k, La.v}), D, in_off, 4) : plan(rows_of({La.q, La.k, La.v}), D, in_off);
     if (P.in_g.rows() != IN_GDN || P.in_a.rows() != IN_ATTN) throw std::runtime_error("qwen4_moe npu: in_proj rows");
     P.lmr = plan(VOCAB, D, 0);
 

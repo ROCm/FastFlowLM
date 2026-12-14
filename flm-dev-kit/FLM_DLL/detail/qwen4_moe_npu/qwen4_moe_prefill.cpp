@@ -594,7 +594,8 @@ const u16* npu_prefill::hc_bf16(int il, int mixer, int T) {
             u16 v[UP_DIN] = {};   // the bf16 path's values exactly (silu per element, then rounded)
             for (int r = 16 * b; r < 16 * b + 16; r++) {
                 const u16* s = lo.data() + (size_t)r * LO;
-                for (int i = 0; i < HC_RANK; i++) v[i] = r < T ? f2bf(silu(lo_at(s, i))) : 0;
+                if (sxd) for (int i = 0; i < HC_RANK; i++) v[i] = r < T ? f2bf(silu(lo_at(s, i))) : 0;
+                else for (int i = 0; i < HC_RANK; i++) v[i] = r < T ? f2bf(silu(bf2f(s[i]))) : 0;   // as before sx, bit for bit
                 for (uint32_t c = 0; c < UP_DIN; c += 16)
                     xq::put16_bf16(v + c, d + xq::off(NB, (uint32_t)r, c), d + xq::off(NB, (uint32_t)r, c + 8));
             }
@@ -604,7 +605,8 @@ const u16* npu_prefill::hc_bf16(int il, int mixer, int T) {
         par_for(R, [&](int r) {
             const u16* s = lo.data() + (size_t)r * LO;
             u16* d = x2.data() + (size_t)r * UP_DIN;
-            for (int i = 0; i < HC_RANK; i++) d[i] = r < T ? f2bf(silu(lo_at(s, i))) : 0;
+            if (sxd) for (int i = 0; i < HC_RANK; i++) d[i] = r < T ? f2bf(silu(lo_at(s, i))) : 0;
+            else for (int i = 0; i < HC_RANK; i++) d[i] = r < T ? f2bf(silu(bf2f(s[i]))) : 0;
             std::memset(d + HC_RANK, 0, (UP_DIN - HC_RANK) * sizeof(u16));
         });
         P.sync_to(x2, (size_t)R * UP_DIN);
