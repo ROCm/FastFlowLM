@@ -54,7 +54,17 @@ int Qwen3_Reranker::single_token(const std::string& text) {
 }
 
 void Qwen3_Reranker::set_prefill_chunk_len(int length) {
-    this->prefill_chunk = length >= 512 ? 1 << static_cast<int>(std::ceil(std::log2(length))) : 0;
+    if (length < 512) {
+        this->prefill_chunk = 0;
+        return;
+    }
+    // a chunk (and a K2 pass) never needs more rows than the context holds; clamp before rounding so the shift cannot overflow
+    const int limit = this->MAX_L > 0 ? static_cast<int>(this->MAX_L) : (1 << 30);
+    if (length >= limit) {
+        this->prefill_chunk = limit;
+        return;
+    }
+    this->prefill_chunk = std::min(1 << static_cast<int>(std::ceil(std::log2(length))), limit);
 }
 
 std::vector<int> Qwen3_Reranker::encode_shared(const std::string& instruction, const std::string& query) {
