@@ -107,7 +107,7 @@ NON_CHAT_FAMILIES = {"embed-gemma", "d3", "d1", "r2t2"} | TRANSCRIBE_FAMILIES | 
 # models answer /v1/systemone only and the decision suite tests them, so a new
 # family of them needs no line in NON_CHAT_FAMILIES.
 DECISION_LABEL = "decision"
-NON_CHAT_LABELS = {DECISION_LABEL, "embeddings", "transcription", "rerank"}
+NON_CHAT_LABELS = {DECISION_LABEL, "embeddings", "transcription", "reranking"}
 
 
 def is_chat(model: "Model") -> bool:
