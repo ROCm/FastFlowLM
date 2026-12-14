@@ -9,7 +9,8 @@ name: Build and Test
 #   Windows  XRT zip ─ test          HRX zip ─ test          Source zip ─ test
 #                └ extension ─ test      └ extension ─ test
 #            XRT zip ─ HIPEP test
-#            XRT MSI ─ install test (weekly)
+#            XRT MSI ─ MSI smoke test (hosted)
+#                    └ install test (weekly)
 #
 # Each package is its own build call, so its tests do not wait on the other
 # packages' builds, and XRT and HRX are tested side by side. HRX skips the api
@@ -129,7 +130,10 @@ name: Build and Test
 # install tests, and no product suite, HIPEP, dev-kit build or bench. The
 # install tests (install-*) run only there, on a release and on a dispatch
 # with tier install, and only when the repository variable
-# FLM_INSTALL_TESTS is "true".
+# FLM_INSTALL_TESTS is "true". Every MSI a run builds (Windows XRT, when
+# product code changed) gets the MSI smoke test (msi-smoke) on a
+# GitHub-hosted runner instead: installed, checked and uninstalled, with no
+# NPU.
 #
 # release.yml calls this with release: true before publishing a tag.
 on:
@@ -1928,6 +1932,51 @@ jobs:
           mode: ${{ steps.package.outputs.mode }}
           path: package
 
+  # The MSI smoke test (.github/script/ci/msi_smoke.py), for every MSI the
+  # run builds: on a GitHub-hosted Windows runner (elevated, nothing
+  # installed), the MSI is installed silently, its files, machine PATH entry
+  # (exactly one), FLM_SERVE_PORT and per-user FLM_MODEL_PATH are checked,
+  # flm version must run, and the uninstall must remove them again. It
+  # catches an installer that breaks (src/wix, src/inno inputs, the MSI
+  # action, a DLL flm.exe needs that the MSI does not ship) without an NPU
+  # runner, so it is not gated: the MSI is this run's own build, and the job
+  # holds no secret. It counts in the XRT verdict, so a pull request fails
+  # on it and a release waits for it.
+  msi-smoke:
+    name: MSI smoke test (hosted)
+    needs: [changes, build-win-xrt]
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success'
+      && needs.build-win-xrt.result == 'success'
+      && needs.changes.outputs.run == 'true' }}
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Checkout the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/script/ci
+          persist-credentials: false
+
+      - name: Download MSI
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm-windows-msi-${{ github.sha }}
+          path: package
+
+      - name: Install, check and uninstall
+        shell: pwsh
+        run: python .github/script/ci/msi_smoke.py --msi package --logs msi-logs
+
+      - name: Upload msiexec logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: msi-smoke-logs
+          path: msi-logs/
+          retention-days: 7
+          if-no-files-found: ignore
+
   # ── Dev-kit benches ──────────────────────────────────────────────────────
   # Perf (flm bench) and GSM8K accuracy (devkit-bench.yml, which documents
   # them), on the NPU sweep runners: on a pull request that changed a
@@ -2081,6 +2130,7 @@ jobs:
       - test-win-extension-xrt
       - test-win-extension-hrx
       - install-win-msi
+      - msi-smoke
       - devkit-stage
       - devkit-bench
       - devkit-bench-nightly
@@ -2124,6 +2174,7 @@ jobs:
             ${{ needs.build-lin-extension-xrt.result }} ${{ needs.build-win-extension-xrt.result }}
             ${{ needs.test-lin-extension-xrt.result }} ${{ needs.test-win-extension-xrt.result }}
             ${{ needs.install-lin-xrt-deb.result }} ${{ needs.install-win-msi.result }}
+            ${{ needs.msi-smoke.result }}
           HRX: >-
             ${{ needs.build-lin-hrx-portable.result }} ${{ needs.build-lin-hrx-deb.result }}
             ${{ needs.build-win-hrx.result }}

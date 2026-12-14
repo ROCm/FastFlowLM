@@ -2299,7 +2299,8 @@ class DebInputs(unittest.TestCase):
         for files in (("src/server/server.cpp",), ("src/CMakeLists.txt",), ("src/wix/flm.wxs",),
                       ("src/inno/get_files.bat",), (".github/workflows/win-build.yml",),
                       (".github/workflows/build-and-test.yml",), ("docs/index.md",),
-                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",)):
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",),
+                      (".github/script/ci/msi_smoke.py",)):
             with self.subTest(files=files):
                 self.assertEqual(cli("--files", *files)["deb"], "false")
 
@@ -2315,6 +2316,12 @@ class DebInputs(unittest.TestCase):
     def test_swap_verified_builds_nothing(self):
         out = cli("--files", "debian/control", "src/lib/xrt/libqwen3_npu.so", "--swap-verified", "true")
         self.assertEqual((out["deb"], out["run_tests"]), ("false", "false"))
+
+    def test_msi_smoke_script_is_packaging_only(self):
+        out = cli("--files", ".github/script/ci/msi_smoke.py")
+        self.assertEqual((out["run_tests"], out["suites"], out["hipep"], out["devkit"]),
+                         ("true", "none", "false", "false"))
+        self.assertIn("packaging only", out["summary"])
 
 
 if __name__ == "__main__":

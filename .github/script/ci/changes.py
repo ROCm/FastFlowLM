@@ -462,14 +462,15 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
 # one fails the run) and no NPU suite or HIPEP runs for them. The .deb and
 # MSI installers (debian/, src/wix/, the src/inno files src/wix/get_files.bat
 # copies) have install tests of their own, on the weekly run and a release
-# when FLM_INSTALL_TESTS is set; the licence texts ship beside the binary.
+# when FLM_INSTALL_TESTS is set, and every MSI a run builds gets the hosted
+# MSI smoke test (msi_smoke.py); the licence texts ship beside the binary.
 BUILD_ONLY = re.compile(
     r"^(debian/"
     r"|src/wix/"
     r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
     r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
     r"|\.github/actions/(win-msi|remove-package)/"
-    r"|\.github/script/ci/check_no_copyleft_libs\.sh$)")
+    r"|\.github/script/ci/(check_no_copyleft_libs\.sh|msi_smoke\.py)$)")
 
 # What a .deb is built from beyond the source every package compiles: its
 # packaging (debian/), the licence texts it ships, the check it must pass,
