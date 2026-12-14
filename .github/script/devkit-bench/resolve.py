@@ -345,14 +345,19 @@ def plan_from_artifacts(index: dict, head_sha: str, engines: str, built: Optiona
     families and kernels the change touched is not known: a dispatch names
     its models, or gets the nightly selection. built: the runtimes whose
     engine job ran (engines_built); a runtime outside it benches its
-    package as built, as when no engines were asked for. None: all."""
+    package as built, as when no engines were asked for. None: all. A
+    runtime whose package devkit-stage staged into (devkit-stage-<key>,
+    a pull request or the full refresh) also benches its package as
+    built: the package already holds the engines that run staged, and a
+    pull request builds only those and their users (changes.py
+    devkit_engines), so the every-engine overlay would miss the rest."""
     builds = {}
     for key, pattern in PACKAGES.items():
         names = [n for n in index if re.fullmatch(pattern.format(sha="[0-9a-f]{40}"), n)]
         if not names:
             continue
         name = sorted(names)[-1]
-        asked = built is None or key in built
+        asked = (built is None or key in built) and f"devkit-stage-{key}" not in index
         libs = libs_artifact(key) if engines == "success" and asked else ""
         builds[key] = {"ok": usable_artifact(index, name) and engines in ("success", "skipped")
                        and (not libs or usable_artifact(index, libs)),
@@ -515,7 +520,11 @@ def cmd_find_build(args) -> int:
         write_outputs({"ok": "false", "run-id": str(run["id"]),
                        "reason": f"Build and Test run {run['id']} uploaded no portable package"})
         return 0
-    if engines == "skipped" and not plan["xclbins"]:
+    # A push run on main that touched no dev-kit area (devkit-engines is a
+    # pull request job; devkit-xclbins-main builds on a push only when it
+    # touches the kernels) benches its packages as built: what main ships
+    # at that commit. Any other run with nothing built benches nothing.
+    if engines == "skipped" and not plan["xclbins"] and not main_push_run(run, repo=args.repo):
         write_outputs({"ok": "false", "run-id": str(run["id"]),
                        "reason": f"Build and Test run {run['id']} built no dev-kit engines or kernels"})
         return 0

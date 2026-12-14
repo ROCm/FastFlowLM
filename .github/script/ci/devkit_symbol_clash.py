@@ -22,7 +22,8 @@ engine compiles from the same shared header with the same value; add one only
 after checking that it is the same in every library.
 
 Run by devkit-engines.yml on flm-dev-kit/FLM_DLL/build/lib (Linux XRT and
-HRX). Standard library and binutils' nm.
+HRX), or, when it built only some engines, on src/lib/<runtime>'s libraries
+with the built ones over them. Standard library and binutils' nm.
 """
 import argparse
 import collections

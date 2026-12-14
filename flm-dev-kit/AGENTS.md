@@ -121,10 +121,13 @@ accuracy. Do not invent a `make test` or claim tests pass.
   `../src/` lacks yet (a new model's kernels, a new engine's libraries) is *pending*, not an error,
   as long as the run stages it (below); anywhere else it is an error.
 - `devkit-engines`: `FLM_DLL` built for Linux and Windows, XRT and HRX, on hosted runners, when a
-  change touches it or a `../src/lib/xrt/` library it links, and on every push to main and nightly.
+  change touches it or a `../src/lib/xrt/` library it links (on a pull request or a push to main),
+  and every night. A pull request builds only the engines it stages and the engines that use the
+  changed ones (`engines.json` `uses`); shared code or a change to the engine build CI builds them all.
 - `devkit-xclbins`: `FLM_Xclbin` built with Peano in the `aie-build` image (Chess needs a license no
   hosted runner has). A pull request builds the kernels it touches, plus the kernel assigned to each
-  `../src/xclbins/` file it replaces; main builds every assigned kernel, nightly every build unit. The result is compared with
+  `../src/xclbins/` file it replaces; a push to main that touches it builds every assigned kernel,
+  nightly every build unit. The result is compared with
   `../src/xclbins/` (a report, never a failure), and a kernel whose RTP addresses differ from
   `FLM_Xclbin/rtp_addresses.lock.txt` fails the job.
 - `devkit-stage` (pull requests whose engine or kernel source changed, and the full refresh below;

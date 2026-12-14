@@ -137,10 +137,26 @@ runs:
 
     # flm loads every engine into one process on Linux: two engines that
     # export the same GNU-unique symbol (inline variable, function-local
-    # static) silently share one copy. See the script's docstring.
+    # static) silently share one copy. See the script's docstring. When only
+    # some engines were built, the rest are checked as the package will
+    # ship them, from src/lib/<runtime>, with the built ones over them.
     - name: Check engines do not share process-wide singletons
       shell: bash
-      run: python3 .github/script/ci/devkit_symbol_clash.py flm-dev-kit/FLM_DLL/build/lib
+      env:
+        RUNTIME: ${{ inputs.runtime }}
+        ENGINES: ${{ inputs.engines || 'all' }}
+      run: |
+        set -euo pipefail
+        dir=flm-dev-kit/FLM_DLL/build/lib
+        if [ "${ENGINES}" != all ]; then
+          merged="${RUNNER_TEMP}/devkit-clash-libs"
+          rm -rf "${merged}"
+          mkdir -p "${merged}"
+          cp src/lib/"${RUNTIME}"/lib*.so "${merged}"/
+          cp -f "${dir}"/*.so "${merged}"/
+          dir="${merged}"
+        fi
+        python3 .github/script/ci/devkit_symbol_clash.py "${dir}"
 
     - name: Upload libraries
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

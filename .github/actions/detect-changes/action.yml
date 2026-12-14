@@ -103,6 +103,17 @@ outputs:
       devkit-stage stages: "xrt,hrx", or "hrx" when only the pinned HRX package
       (hrx-integration/) selects the dll area.
     value: ${{ steps.changes.outputs.devkit_runtimes }}
+  devkit-engines:
+    description: >
+      The engines devkit-engines builds after the shared priority units
+      (flm-dev-kit/FLM_DLL/detail directory names, comma-separated) when the
+      dll area is selected: the engines devkit-stage stages (those serving
+      devkit-families) and the changed engines' users. "all" when every
+      engine's families are touched, or when none are (the dev-kit CI, files
+      that build no engine library), so a partial build always comes with
+      staging, and when the engine build CI itself changed. Empty when the
+      dll area is not selected.
+    value: ${{ steps.changes.outputs.devkit_engines }}
   devkit-stage:
     description: >
       "true" when a pull request's run stages dev-kit files into its product

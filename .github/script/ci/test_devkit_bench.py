@@ -653,6 +653,16 @@ class Resolve(unittest.TestCase):
         p = resolve.parse_plan(resolve.plan_from_artifacts(index, SHA_A, "success", built))
         self.assertEqual(p["builds"]["win-xrt"], {"ok": True, "package": f"fastflowlm-windows-{SHA_B}", "libs": ""})
         self.assertEqual(p["builds"]["lin-xrt"]["libs"], "")
+        # A pull request run that staged its engines into the packages
+        # (devkit-stage-<key>, even expired): they bench as built, since
+        # its devkit-libs-* hold only the engines it staged and their users.
+        staged = resolve.artifact_index([
+            {"id": 1, "name": "portable"}, {"id": 2, "name": "devkit-libs-lin-xrt"},
+            {"id": 3, "name": "devkit-stage-lin-xrt", "expired": True}, {"id": 4, "name": "HRX-portable"},
+            {"id": 5, "name": "devkit-libs-lin-hrx"}])
+        p = resolve.parse_plan(resolve.plan_from_artifacts(staged, SHA_A, "success"))
+        self.assertEqual(p["builds"]["lin-xrt"], {"ok": True, "package": "portable", "libs": ""})
+        self.assertEqual(p["builds"]["lin-hrx"]["libs"], "devkit-libs-lin-hrx")
         # Engines failed: nothing benches, as write_plan.
         p = resolve.parse_plan(resolve.plan_from_artifacts(index, SHA_A, "failure"))
         self.assertFalse(any(b["ok"] for b in p["builds"].values()))
@@ -763,10 +773,21 @@ class Resolve(unittest.TestCase):
         rc, out, plan = self.find_build(run_obj={**main_run, "conclusion": "cancelled"}, artifacts=arts,
                                         jobs=built, ref="refs/heads/main")
         self.assertEqual((out["ok"], plan), ("false", None))
-        rc, out, plan = self.find_build(run_obj=main_run, artifacts=arts[:1], ref="refs/heads/main",
+        # A push run on main that built no dev-kit engines or kernels (a docs
+        # or server change: devkit-xclbins-main skipped): its package as built.
+        rc, out, plan = self.find_build(run_obj=main_run, artifacts=arts[:1] + arts[2:3], ref="refs/heads/main",
+                                        jobs=[{"name": "devkit-engines", "conclusion": "skipped"},
+                                              {"name": "devkit-xclbins-main", "conclusion": "skipped"}])
+        self.assertEqual((out["ok"], out["head-sha"]), ("true", SHA_B))
+        plan = resolve.parse_plan(plan)
+        self.assertEqual(plan["xclbins"], "")
+        self.assertEqual(plan["builds"]["win-xrt"], {"ok": True, "package": f"fastflowlm-windows-{SHA_B}", "libs": ""})
+        self.assertEqual(plan["builds"]["lin-xrt"], {"ok": True, "package": "portable", "libs": ""})
+        # Still no package: nothing.
+        rc, out, plan = self.find_build(run_obj=main_run, artifacts=arts[3:], ref="refs/heads/main",
                                         jobs=[{"name": "devkit-engines", "conclusion": "skipped"}])
         self.assertEqual((out["ok"], plan), ("false", None))
-        self.assertIn("no dev-kit engines or kernels", out["reason"])
+        self.assertIn("no portable package", out["reason"])
         # Without a run id only a run of exactly this commit is taken.
         rc, out, plan = self.find_build(run_obj=main_run, artifacts=arts, jobs=built, run_id="",
                                         ref="refs/heads/main")
