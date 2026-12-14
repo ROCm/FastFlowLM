@@ -143,12 +143,14 @@ inline void attn_cpu_ref(buffer<bf16>& o, const buffer<bf16>& q, const buffer<bf
                         [w](int qp, int kp) { return kp <= qp && kp > qp - w; });
 }
 
-/// \brief d1 set-mask reference over a row of n real tokens: (q < S) | (k < S) | (group(q) == group(k)), k < n
+/// \brief d1 set-mask reference over a row of n real tokens: (q < S) | (k < S) | (group(q) == group(k)), k < n;
+/// tree: also k <= q for the real rows (q < n)
 inline void attn_cpu_ref_set(buffer<bf16>& o, const buffer<bf16>& q, const buffer<bf16>& k, const buffer<bf16>& v,
                              const int L_q, const int L_kv, const std::vector<int>& group, const int S, const int n,
-                             const attn_ref_config& cfg) {
+                             const attn_ref_config& cfg, const bool tree = false) {
     attn_cpu_ref_masked(o, q, k, v, L_q, 0, L_kv, cfg, [&](int qp, int kp) {
         if (kp >= n) return false;
+        if (tree && qp < n && kp > qp) return false;
         return qp < S || kp < S || (qp < n && group[qp] == group[kp]);
     });
 }

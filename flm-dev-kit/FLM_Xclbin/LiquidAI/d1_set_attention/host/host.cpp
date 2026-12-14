@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
     desc.add_options()("L_wanted,l", po::value<int>()->default_value(256), "Number of query tokens");
     desc.add_options()("L_begin,b", po::value<int>()->default_value(0), "Global position of the first query token, multiple of 128");
     desc.add_options()("Iteration,i", po::value<int>()->default_value(100), "Iteration");
-    desc.add_options()("Mode,m", po::value<int>()->default_value(1), "0 causal (sliding window -w, 0 = none), 1 d1 set mask");
+    desc.add_options()("Mode,m", po::value<int>()->default_value(1), "0 causal (sliding window -w, 0 = none), 1 d1 set mask, 2 d1 tree mask");
     desc.add_options()("Window,w", po::value<int>()->default_value(0), "causal mode: sliding window, 0 = plain causal");
     desc.add_options()("State,S", po::value<int>()->default_value(-1), "set mode: state length (default L_wanted / 2)");
     desc.add_options()("Questions,g", po::value<int>()->default_value(4), "set mode: questions after the state (<= 16), random lengths");
@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
     // set mode: one row, [state][q1]..[qN] over the L_wanted real tokens, the rest padding
     d1_set_pack pack;
     std::vector<int> group(L_end, -1);
-    if (MODE == 1) {
+    if (MODE >= 1) {
         if (L_begin != 0) { header_print("error", "set mode runs a whole row: L_begin must be 0"); return 1; }
         const int S = vm["State"].as<int>() >= 0 ? vm["State"].as<int>() : L_wanted / 2;
         const int ng = std::min(vm["Questions"].as<int>(), L_wanted - S);
@@ -106,6 +106,7 @@ int main(int argc, char **argv) {
         cuts.resize(std::max(0, ng - 1));
         std::sort(cuts.begin(), cuts.end());
         pack.n = L_wanted;
+        pack.tree = MODE == 2;
         pack.ng = ng;
         pack.e[0] = S;
         for (int g = 1; g < ng; g++) pack.e[g] = cuts[g - 1];
@@ -137,7 +138,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < Q_VOLUME; i++) q_host[i] = (bf16)(q_scale * dist(rng));
     for (int i = 0; i < K_VOLUME; i++) k_host[i] = (bf16)dist(rng);
     for (int i = 0; i < V_VOLUME; i++) v_host[i] = (bf16)dist(rng);
-    if (MODE == 1) {
+    if (MODE >= 1) {
         // padding keys large (an unmasked one would take the softmax), padding values zero (bfp16 blocks)
         for (int r = L_wanted; r < MAX_L; r++)
             for (int c = 0; c < DK; c++) { k_host[(size_t)r * DK + c] = (bf16)30.0f; v_host[(size_t)r * DV + c] = (bf16)0.0f; }
@@ -171,7 +172,7 @@ int main(int argc, char **argv) {
     header_print("info", "Running runtime test.");
     header_print("info", "Running kernel with bare call (direct based).");
     gen_seq_1_4(app_0.seq(), L_begin, L_end, MAX_L, WINDOW_SIZE, KERNEL_LQ, d, HEADS,
-                KV_HEADS_PER_CHUNK, KV_CACHE_SIZE, IS_SLIDING, MODE == 1 ? &pack : nullptr);
+                KV_HEADS_PER_CHUNK, KV_CACHE_SIZE, IS_SLIDING, MODE >= 1 ? &pack : nullptr);
 
     for (int i = 0; i < NT; i++) {
         time_utils::time_point start = time_utils::now();
@@ -199,8 +200,8 @@ int main(int argc, char **argv) {
         cfg.scale = 1.0f / std::sqrt((float)d);
         buffer<bf16> o_ref(L_q_rows * DQ);
         time_utils::time_point cpu_start = time_utils::now();
-        if (MODE == 1)
-            attn_cpu_ref_set(o_ref, q_host, k_host, v_host, L_q_rows, MAX_L, group, pack.e[0], pack.n, cfg);
+        if (MODE >= 1)
+            attn_cpu_ref_set(o_ref, q_host, k_host, v_host, L_q_rows, MAX_L, group, pack.e[0], pack.n, cfg, MODE == 2);
         else
             attn_cpu_ref(o_ref, q_host, k_host, v_host, L_q_rows, L_begin, cfg);
         time_utils::time_with_unit cpu_time = time_utils::duration_ms(cpu_start, time_utils::now());

@@ -104,43 +104,51 @@ void apply_mask_and_get_max(
 }
 
 // d1 set mask. The RTP words past slot 0 of the three int[8] RTP buffers carry the packing:
-//   window_size_buffer: [0] n (real tokens), [1] mode (1), [2] ng (questions, <= 16), [3..7] e0..e4
+//   window_size_buffer: [0] n (real tokens), [1] mode (1 set, 2 tree), [2] ng (questions, <= 16), [3..7] e0..e4
 //   L_begin_buffer[1..7]: e5..e11,  L_end_buffer[1..7]: e12..e18
 // e0 = S (state length) < e1 < ... < e_ng: question g owns tokens [e_g, e_g+1).
 static inline int set_edge(int g, const int* Lb, const int* Le, const int* W) {
     return g < 5 ? W[3 + g] : (g < 12 ? Lb[g - 4] : Le[g - 11]);
 }
 
-// Key range [lo, hi) of this core's lq query rows, on top of the state keys [0, S) every row sees:
-// a state row (and a padding row) sees [0, n), a question row its own question.
+// Key range of this core's lq query rows: a row keeps the keys below hi that are in the state [0, S) or at or
+// past lo. Set mode (1): a state row (and a padding row) sees [0, n), a question row the state and its own
+// question. Tree mode (2): the same, causally: a real row q also stops at hi = q + 1 (the state is the trunk,
+// every question a branch on it; with S = 0 the questions are independent packed rows).
 void set_row_ranges(int* lo, int* hi, int q0, int n, const int* Lb, const int* Le, const int* W) {
+    const bool tree = W[1] == 2;
     const int ng = W[2];
     const int S = W[3];
+    const int end = set_edge(ng, Lb, Le, W);
     for (int r = 0; r < lq; r++) {
         const int q = q0 + r;
         lo[r] = 0;
         hi[r] = n;
+        if (q >= end) continue;   // padding
+        if (tree) hi[r] = q + 1;
         if (q < S) continue;
         int a = S;
         for (int g = 1; g <= ng; g++) {
             const int b = set_edge(g, Lb, Le, W);
-            if (q < b) { lo[r] = a; hi[r] = b; break; }
+            if (q < b) { lo[r] = a; hi[r] = tree ? q + 1 : b; break; }
             a = b;
         }
     }
 }
 
-// Score tile [query row][key lane], key = k_current + lane: keep (key < S) | (lo_row <= key < hi_row).
-// hi <= n and S <= n, so padding keys (>= n) are always masked.
+// Score tile [query row][key lane], key = k_current + lane: keep key < hi_row & (key < S | key >= lo_row).
+// hi <= n and S <= n, so padding keys (>= n) are always masked. all_valid: every key below it is kept by every
+// row (set mode S; tree mode min(S, q0 + 1)), so such tiles skip the mask.
 void apply_set_mask_and_get_max(
     bf16*__restrict pS,
     bf16*__restrict m,
     int S,
+    int all_valid,
     const int* lo,
     const int* hi,
     int pointer_block_inner_k_current
 ){
-    if (pointer_block_inner_k_current + lk <= S) {
+    if (pointer_block_inner_k_current + lk <= all_valid) {
         for (int i = 0; i < lq; i += 4) {
             aie::store_v(m, aie::max(aie::load_v<64>(m), aie::load_v<64>(pS)));
             pS += 4 * lk;
@@ -153,8 +161,8 @@ void apply_set_mask_and_get_max(
     aie::vector<int, lk> key_vec = aie::add(aie::broadcast<int, lk>(pointer_block_inner_k_current), aie::load_v<16>(idx_buf));
     aie::mask<lk> in_state = aie::lt(key_vec, aie::broadcast<int, lk>(S));
     for (int i = 0; i < lq; i++){
-        aie::mask<lk> valid = in_state | (aie::ge(key_vec, aie::broadcast<int, lk>(lo[i])) &
-                                          aie::lt(key_vec, aie::broadcast<int, lk>(hi[i])));
+        aie::mask<lk> valid = aie::lt(key_vec, aie::broadcast<int, lk>(hi[i])) &
+                              (in_state | aie::ge(key_vec, aie::broadcast<int, lk>(lo[i])));
         aie::vector<bf16, lk> In_vec = aie::load_v<lk>(pS);
         aie::vector<bf16, lk> s_vec = aie::select(bf16(-0x1.FEp127f), In_vec, valid);
         aie::vector<bf16, lk> m_vec = aie::load_v<lk>(m);
