@@ -5,19 +5,20 @@ passes FLM_TEST_SERVER_LOG, FLM_TEST_MESSAGES_SERVER_LOG, and FLM_TEST_LOG_CONTE
 to run_all.py so request-ID and log-privacy log assertions actually run in CI,
 and runs the separate rules-only --auto-model config pinned to the first planned model.
 
-Also which cases each job asks run_all.py for (--tier, --sensitive, --modules),
-and that every case in src/test/openai_api_test declares a tier and, if it
-touches sockets, files, processes or non-ASCII text, whether it is OS-sensitive."""
+Also which cases each job asks run_all.py for (--tier, --sensitive,
+--all-tiers), which it reports as left out, and that every case in
+src/test/openai_api_test declares a tier. Whether a case that touches
+sockets, files, processes or non-ASCII text is OS-sensitive is
+test_sensitive_tags.py's check, the one OS lint for the API modules and the
+npu_test suites."""
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import importlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
@@ -556,71 +557,6 @@ REPO = HERE.parents[2]
 API_TESTS = REPO / "src" / "test" / "openai_api_test"
 USAGE_SCRIPT = REPO / "src" / "test" / "openai_usage" / "test_usage_contract.py"
 
-# What makes a case depend on the OS: process, signal, socket
-# and raw HTTP connection APIs, paths and files, platform checks, console
-# control events, and non-ASCII text. Names and dotted prefixes as written.
-OS_NAMES = {"subprocess", "signal", "socket", "shutil", "pathlib", "Path", "open"}
-OS_PREFIXES = ("http.client", "os.path", "sys.platform", "os.kill", "os.getpid")
-OS_NAME_PATTERN = re.compile(r"^CTRL_\w+_EVENT$")
-# Modules every case of which is about connections ending, which Windows
-# and Linux deliver differently.
-OS_MODULES = {"test_connections"}
-
-
-def _dotted(node: ast.AST) -> str:
-    parts = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if isinstance(node, ast.Name):
-        parts.append(node.id)
-        return ".".join(reversed(parts))
-    return ""
-
-
-def _is_case_decorator(node: ast.AST) -> bool:
-    target = node.func if isinstance(node, ast.Call) else node
-    return _dotted(target) in ("case", "flm_api.case")
-
-
-def os_uses(path: Path) -> dict[str, list[str]]:
-    """For each @case function of a test module, the OS-dependent things it
-    or a module-level function it reaches uses; empty lists left out."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
-
-    def direct(func: ast.FunctionDef) -> tuple[set[str], set[str]]:
-        uses, calls = set(), set()
-        docstring = ast.get_docstring(func, clean=False)
-        for node in ast.walk(func):
-            if isinstance(node, ast.Name):
-                if node.id in OS_NAMES or OS_NAME_PATTERN.match(node.id):
-                    uses.add(node.id)
-                if node.id in funcs and node.id != func.name:
-                    calls.add(node.id)
-            elif isinstance(node, ast.Attribute):
-                name = _dotted(node)
-                uses.update(p for p in OS_PREFIXES if name == p or name.startswith(p + "."))
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                if node.value != docstring and not node.value.isascii():
-                    uses.add("non-ASCII text")
-        return uses, calls
-
-    found = {}
-    for name, func in funcs.items():
-        if not any(_is_case_decorator(d) for d in func.decorator_list):
-            continue
-        seen, todo, uses = {name}, [name], set()
-        while todo:
-            more, calls = direct(funcs[todo.pop()])
-            uses |= more
-            todo += [c for c in calls - seen]
-            seen |= calls
-        if uses:
-            found[name] = sorted(uses)
-    return found
-
-
 def case_modules() -> list:
     """Every module of src/test/openai_api_test that defines cases."""
     if str(API_TESTS) not in sys.path:
@@ -688,21 +624,6 @@ class ApiCaseTags(unittest.TestCase):
         self.assertEqual({m.__name__ for m in self.run_all.MODULES},
                          {m.__name__ for m in self.modules} - manual)
 
-    def test_cases_that_touch_the_os_say_whether_they_are_sensitive(self) -> None:
-        unreviewed = []
-        for module in self.modules:
-            uses = os_uses(Path(module.__file__))
-            for func in module.CASES:
-                why = uses.get(func.__name__)
-                if module.__name__ in OS_MODULES:
-                    why = (why or []) + [f"module {module.__name__}"]
-                if why and not func.sensitive and not func.os_reviewed:
-                    unreviewed.append(f"{module.__name__}.{func.__name__} ({', '.join(why)})")
-        self.assertEqual(unreviewed, [],
-                         "these cases use sockets, files, processes, signals or non-ASCII text: add "
-                         "sensitive=(\"os\",) (then a Windows job always runs them) or "
-                         "os_reviewed=\"why the OS does not matter\"")
-
     def test_appendix_a_os_cases_are_tagged(self) -> None:
         # The cases a Windows XRT job must always run, whatever their tier.
         expected = {
@@ -727,35 +648,6 @@ class ApiCaseTags(unittest.TestCase):
     def test_the_usage_script_declares_a_tier(self) -> None:
         self.assertIn(api.usage_tier(USAGE_SCRIPT), self.flm_api.TIERS)
 
-    def test_os_uses_follows_helpers_and_ignores_docstrings(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "test_x.py"
-            path.write_text(
-                "import socket\n"
-                "def helper():\n"
-                "    return socket.create_connection(('h', 1))\n"
-                "def reader(p):\n"
-                "    return open(p).read()\n"
-                "@case(tier='core')\n"
-                "def uses_helper(api):\n"
-                "    '''Docstring with ü is fine.'''\n"
-                "    helper()\n"
-                "@case\n"
-                "def plain(api):\n"
-                "    api.ok({})\n"
-                "@flm_api.case(tier='full')\n"
-                "def text(api):\n"
-                "    api.ok({'content': 'Hello 世界'})\n"
-                "@case(tier='full')\n"
-                "def logs(api):\n"
-                "    reader(os.path.join('a', 'b'))\n"
-                "def not_a_case():\n"
-                "    open('x')\n", encoding="utf-8")
-            self.assertEqual(os_uses(path), {
-                "uses_helper": ["socket"],
-                "text": ["non-ASCII text"],
-                "logs": ["open", "os.path"],
-            })
 
 
 class ApiCaseRunner(unittest.TestCase):

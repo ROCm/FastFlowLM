@@ -11,6 +11,8 @@ from test_http_safety import call, cors_mode
 
 # Why reading the server log does not make these cases OS-sensitive (flm_api.case).
 OS_REVIEWED = "reads the server log for token counts; the Messages API is OS-neutral host code"
+CALL_REVIEWED = ("sends raw requests through test_http_safety.call (http.client) to read status, "
+                 "headers and body; the Messages API is OS-neutral host code")
 
 
 def messages_body(api, **changes):
@@ -29,7 +31,7 @@ def post_stream_error(api, **changes):
     return flm_api.Response(status, body)
 
 
-@case(tier="variant")
+@case(tier="variant", os_reviewed=CALL_REVIEWED)
 def messages_errors(api: Api):
     for field, changes in [
         ("thinking.budget_tokens", {"max_tokens": 2048, "thinking": {"type": "enabled", "budget_tokens": 7}}),
@@ -199,7 +201,7 @@ def messages_manual_budget(api: Api):
     expect(("".join(reasoning),"".join(output),stream_stop)==(low,answer,stop),"JSON/SSE budget responses differ")
 
 
-@case(tier="variant")
+@case(tier="variant", os_reviewed=CALL_REVIEWED)
 def messages_unknown_model(api: Api):
     reply = post_stream_error(api, model="wp47-no-such-model:1b")
     expect(reply.status == 404 and reply.body.get("type") == "error" and
@@ -207,7 +209,7 @@ def messages_unknown_model(api: Api):
            "model" in reply.body["error"]["message"], str(reply.body))
 
 
-@case(tier="variant")
+@case(tier="variant", os_reviewed=CALL_REVIEWED)
 def messages_invalid_image(api: Api):
     """Malformed inline image reports the Anthropic source path before loading any model."""
     status, _, catalog = call(api, "GET", "/v1/models")
@@ -233,7 +235,7 @@ def messages_invalid_image(api: Api):
                f"expected single Anthropic source path without OpenAI image_url: {msg!r}")
 
 
-@case(tier="variant")
+@case(tier="variant", os_reviewed=CALL_REVIEWED)
 def messages_unsupported_budget(api: Api):
     # Must refuse at ingress; this model must not be downloaded or made resident.
     reply = post_stream_error(api, model="gpt-oss:20b", max_tokens=2048,
@@ -244,7 +246,7 @@ def messages_unsupported_budget(api: Api):
            "thinking.budget_tokens" in reply.body["error"]["message"], str(reply.body))
 
 
-@case(tier="variant")
+@case(tier="variant", os_reviewed=CALL_REVIEWED)
 def messages_browser_preflight(api: Api):
     status, headers, _ = call(api, "OPTIONS", "/v1/messages", headers={
         "Origin": "http://localhost", "Access-Control-Request-Method": "POST"})

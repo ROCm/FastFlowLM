@@ -98,7 +98,7 @@ Other tags:
 
 - `scope="once"` marks a case that does not depend on the model. CI does not act on it yet.
 - `sensitive=("os",)` marks a case whose code differs between Windows and Linux (socket close and reset, files, encoding, process exit). A Windows XRT job runs these cases whatever their tier. `sensitive=("runtime",)` is the XRT vs HRX equivalent, run on Linux HRX.
-- A case that uses sockets, `http.client`, files, processes, signals or non-ASCII text, directly or through a helper in its module, must be `sensitive` or say why not in `os_reviewed="..."`. Every case in `test_connections.py` must too.
+- A case that uses sockets, `http.client`, files, processes, signals or non-ASCII text, directly or through a helper (one in its module, or one it imports from another `test_*.py` module, such as `test_http_safety.call`), must be `sensitive` or say why not in `os_reviewed="..."`. Every case in `test_connections.py` must too. `.github/script/ci/test_sensitive_tags.py` checks this, for these cases and the npu_test suites'.
 - `guards="#123"` names the change or issue whose regression the case would catch.
 
 A case that guards a fix, such as a fix's own regression test, starts at `core` (or `variant`) with `guards=`, so every later pull request runs it, not only the nightly. Whatever its tier, a new or changed case runs on the pull request that adds it: CI runs every case but the `manual` ones of each `test_*.py` module the pull request changes (`changes.py` `api_modules`, `run_all.py --all-tiers`). A job reports the cases it leaves out, the `manual` ones included, in its summary and `results.json`.

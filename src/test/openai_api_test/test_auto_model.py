@@ -181,7 +181,7 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
            f"wrong-kind refusal mutated server state: before={ps_before}/{health_before} after={ps_models(api)}/{health_model(api)}")
 
 
-@case(tier="manual")
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def q2_enabled_discovery_and_isolation(api: Api) -> None:
     """When --auto-model is on: virtual 'auto' row appended last, detail matches, excluded from installed/Ollama.
 
@@ -606,7 +606,7 @@ def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
     expect(st2 == 200, f"r2t2 transcription follow-up failed: {st2} {raw2[:300]!r}")
 
 
-@case(tier="manual")
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def disjoint_capabilities_return_404(api: Api) -> None:
     """Q2: combined capabilities across models do not satisfy a request needing both on one candidate.
 

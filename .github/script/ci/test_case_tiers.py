@@ -104,21 +104,32 @@ class CaseSite:
         return self.values("tier")
 
     def reach(self) -> list:
-        """The case's body and, transitively, the module functions and methods it names."""
+        """The case's body and, transitively, the functions and methods it
+        names: its module's, and those of a sibling test module it imports
+        them from (from test_x import f, or import test_x and test_x.f),
+        whose own helpers are followed in turn."""
         nodes, seen = list(self.body), set()
-        queue = list(self.body)
+        queue = [(stmt, self.module) for stmt in self.body]
         while queue:
-            for node in ast.walk(queue.pop()):
-                target = None
+            top, module = queue.pop()
+            for node in ast.walk(top):
+                target, owner = None, module
                 if isinstance(node, ast.Name):
-                    target = self.module.functions.get(node.id)
-                elif (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-                      and node.value.id == "self" and self.owner_class):
-                    target = self.module.methods.get((self.owner_class, node.attr))
+                    target = module.functions.get(node.id)
+                    if target is None and node.id in module.imported:
+                        owner, name = module.imported[node.id]
+                        owner = module.sibling(owner)
+                        target = owner.functions.get(name) if owner else None
+                elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                    if node.value.id == "self" and self.owner_class and module is self.module:
+                        target = module.methods.get((self.owner_class, node.attr))
+                    elif node.value.id in module.imported_modules:
+                        owner = module.sibling(module.imported_modules[node.value.id])
+                        target = owner.functions.get(node.attr) if owner else None
                 if target is not None and id(target) not in seen:
                     seen.add(id(target))
                     nodes += target.body
-                    queue += target.body
+                    queue += [(stmt, owner) for stmt in target.body]
         return nodes
 
 
@@ -127,17 +138,40 @@ class Module:
 
     def __init__(self, path: Path, source: str | None = None, api: bool = False):
         self.path = path
+        self.api = api
         self.tree = ast.parse(source if source is not None else path.read_text(encoding="utf-8"))
         self.functions = {n.name: n for n in self.tree.body
                           if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         self.methods = {(c.name, n.name): n for c in self.tree.body if isinstance(c, ast.ClassDef)
                         for n in c.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        # What it imports from sibling test modules (test_*.py beside it):
+        # local name -> (module, function) for from test_x import f, and
+        # local name -> module for import test_x.
+        self.imported: dict[str, tuple[str, str]] = {}
+        self.imported_modules: dict[str, str] = {}
+        for n in self.tree.body:
+            if isinstance(n, ast.ImportFrom) and n.level == 0 and (n.module or "").startswith("test_"):
+                for alias in n.names:
+                    self.imported[alias.asname or alias.name] = (n.module, alias.name)
+            elif isinstance(n, ast.Import):
+                for alias in n.names:
+                    if alias.name.startswith("test_") and "." not in alias.name:
+                        self.imported_modules[alias.asname or alias.name] = alias.name
         self.sites: list[CaseSite] = []
         self._with_calls: set[int] = set()
         if api:
             self._api_sites()
         else:
             self._visit(self.tree, None, "")
+
+    def sibling(self, name: str) -> "Module | None":
+        """The test module name beside this one, parsed once per run (so
+        modules that import from each other reach each function once);
+        None if there is none."""
+        path = self.path.parent / f"{name}.py"
+        if path not in _SIBLINGS:
+            _SIBLINGS[path] = Module(path, api=self.api) if path.is_file() else None
+        return _SIBLINGS[path]
 
     def _visit(self, node, function, owner_class) -> None:
         if isinstance(node, ast.ClassDef):
@@ -180,6 +214,9 @@ class Module:
                     keywords = {k.arg: k.value for k in call.keywords if k.arg} if call else {}
                     self.sites.append(CaseSite(self.path, node.lineno, node.name, keywords,
                                                False, node.body, "", False, self, ""))
+
+
+_SIBLINGS: dict = {}  # Module.sibling's: path -> Module, or None
 
 
 def is_case_call(node) -> bool:
