@@ -3,7 +3,7 @@
 # Portions of this file consist of AI-generated content.
 """Decides what CI must test from .github/ci/manifest.yml and the diff.
 
-    ci_select.py --base <sha> --head <sha> [--swap-verified true|false] [--github-output]
+    ci_select.py --base <sha> --head <sha> [--swap-verified true|false] [--event <name>] [--github-output]
     ci_select.py --files src/server/server.cpp docs/index.md
     ci_select.py --base <sha> --head <sha> --compare --report "$GITHUB_STEP_SUMMARY"
 
@@ -569,6 +569,7 @@ def decide(files: Optional[list], manifest: Manifest, git: Optional[changes.Git]
     matches = manifest.match_all(files or [], engine_libs, deleted_paths(git, engine_libs))
     d = _decide(files, matches, git, head_catalog_text, devkit_engines, engine_libs, repo)
     if files:
+        changes.add_binary(d, files, repo)
         deb = [f for f in files if "deb" in matches[f].tags]
         d.deb = bool(deb)
         if deb:
@@ -860,6 +861,7 @@ class Inputs:
     engine_libs: frozenset
     repo: Path
     swap_verified: bool
+    pull_request: bool = False
 
 
 def gather(args) -> Inputs:
@@ -884,11 +886,12 @@ def gather(args) -> Inputs:
             engines_text = None
     engines = changes.DevkitEngines.parse(engines_text)
     return Inputs(files, git, head_catalog, engines, changes.engine_library_files(engines, args.repo),
-                  args.repo, args.swap_verified == "true")
+                  args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request")
 
 
 def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
-    """changes.main's swap handling, then the outputs."""
+    """changes.main's event and swap handling, then the outputs."""
+    decision.pull_request = inp.pull_request
     if inp.swap_verified:
         decision.skip_for_swap()
     elif inp.git and decision.devkit_stage():
@@ -956,6 +959,8 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--github-output", action="store_true",
                         help="Also append the outputs to $GITHUB_OUTPUT.")
     parser.add_argument("--swap-verified", default="", choices=("", "true", "false"))
+    parser.add_argument("--event", default="",
+                        help="The GitHub event; only pull_request may reuse main's packages (build).")
     parser.add_argument("--compare", action="store_true",
                         help="Also run changes.py's decision and print the outputs that differ.")
     parser.add_argument("--report", type=Path, default=None,

@@ -98,9 +98,12 @@ class Shared:
 
 def both(files: list) -> tuple:
     s = Shared.load()
-    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs).outputs()
-    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs).outputs()
-    return legacy, ours
+    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs)
+    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs)
+    # As a pull request's run, the one event whose build output depends on
+    # the files.
+    legacy.pull_request = ours.pull_request = True
+    return legacy.outputs(), ours.outputs()
 
 
 class Coverage(unittest.TestCase):
@@ -368,7 +371,8 @@ class GitGolden(unittest.TestCase):
                      "origin/fix/dflash-seeded-deterministic-guard")
 
     def compare(self, base: str, head: str, swap_verified: str) -> dict:
-        args = SimpleNamespace(base=base, head=head, files=None, repo=REPO, swap_verified=swap_verified)
+        args = SimpleNamespace(base=base, head=head, files=None, repo=REPO, swap_verified=swap_verified,
+                               event="pull_request")
         inp = ci_select.gather(args)
         ours, _, _ = ci_select.select_outputs(inp, Shared.load().manifest)
         legacy = ci_select.legacy_outputs(inp)

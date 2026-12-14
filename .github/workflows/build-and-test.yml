@@ -363,9 +363,10 @@ jobs:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           SWAP_VERIFIED: ${{ steps.swap.outputs.swap-verified }}
+          EVENT: ${{ github.event_name }}
         run: >-
           python3 .github/script/ci/ci_select.py --base "${BASE}" --head "${HEAD}"
-          --swap-verified "${SWAP_VERIFIED}" --compare --report "${GITHUB_STEP_SUMMARY}" || true
+          --swap-verified "${SWAP_VERIFIED}" --event "${EVENT}" --compare --report "${GITHUB_STEP_SUMMARY}" || true
 
       # Which .debs build and whether the install tests run: the weekly run
       # (github.event.schedule is its cron), a release and a dispatch with

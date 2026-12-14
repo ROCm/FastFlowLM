@@ -1306,6 +1306,17 @@ def binary_files(files: list[str], repo: Path = REPO_ROOT) -> list[str]:
     return [f for f in files if builds_from(f, closure)]
 
 
+def add_binary(d: "Decision", files: list[str], repo: Optional[Path] = None) -> None:
+    """d.binary for changed files, with its reason (decide; ci_select.py
+    calls it too)."""
+    d.binary = binary_files(files, repo or REPO_ROOT)
+    if d.binary:
+        d.reasons.append(f"{d.binary[0]}: a product package is built from it -> the run builds its own")
+    else:
+        d.reasons.append("no changed file is a build input (NO_BINARY, CI outside build_closure): "
+                         "a pull request may test main's packages")
+
+
 def is_non_code(path: str) -> bool:
     return bool(NON_CODE.match(path))
 
@@ -2059,12 +2070,7 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
     source, so a stale one asks for a swap again)."""
     d = _decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo)
     if files:
-        d.binary = binary_files(files, repo or REPO_ROOT)
-        if d.binary:
-            d.reasons.append(f"{d.binary[0]}: a product package is built from it -> the run builds its own")
-        else:
-            d.reasons.append("no changed file is a build input (NO_BINARY, CI outside build_closure): "
-                             "a pull request may test main's packages")
+        add_binary(d, files, repo)
         deb = [f for f in files if DEB_INPUTS.match(f)]
         d.deb = bool(deb)
         if deb:
