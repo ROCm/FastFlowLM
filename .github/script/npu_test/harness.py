@@ -3,7 +3,7 @@
 A suite is a module in suites/ with NAME, a one-line DESCRIPTION, and
 run(ctx). It records each check as a case:
 
-    with ctx.case("chat", "stream-two-turns", model) as case:
+    with ctx.case("chat", "stream-two-turns", model, tier="core") as case:
         reply = server.client.chat(model, messages)
         expect(reply.content, "empty content")
         case.data["tokens"] = reply.usage.get("completion_tokens")
@@ -16,6 +16,29 @@ out, ServerGone ends the suite and its remaining models are reported as not
 attempted. A request that times out restarts the server the same way: flm
 keeps working on a request its client gave up on, and every later request
 would only queue behind it.
+
+Every case names its tier, which decides where it runs (ci/test_case_tiers.py
+fails on a case that does not):
+    core     every job that runs its suite, on every tier
+    variant  on the pr tier, every job too until the merge queue is live
+             (--mq-live); after that only the primary variant's job
+             (--primary-variant), the merge queue running the rest
+    full     the full tier (nightly) only; a new case starts here
+A case may also name what it is sensitive to: sensitive=("os",) runs it
+wherever --sensitive os is given (the Windows XRT job), whatever its tier,
+and "runtime" likewise (the Linux HRX job). A case whose code touches
+processes, sockets, paths, encodings or signals names one, or says in
+os_reviewed why it needs none (ci/test_sensitive_tags.py). scope is where
+the check's subject lives: "model" (the default), "family", or "once" for a
+check of the server that one model per job covers, which runs once per job
+once the merge queue is live. The tier gates nothing on the install and
+full tiers, whose own selection (plan.py, the suites' install checks) is
+unchanged. A case other than core calls case.gate() first, which ends it
+unrecorded when this run does not select it:
+
+    with ctx.case("chat", "non-stream", model, tier="variant") as case:
+        case.gate()
+        ...
 """
 
 from __future__ import annotations
@@ -42,9 +65,18 @@ ASSETS = SCRIPT_DIR / "assets"
 REPO_ROOT = SCRIPT_DIR.parents[2]
 KNOWN_FAILURES = SCRIPT_DIR / "known_failures.json"
 
+# A case's tier, scope and sensitivities (see the module docstring).
+CASE_TIERS = ("core", "variant", "full")
+SCOPES = ("model", "family", "once")
+SENSITIVITIES = ("os", "runtime")
+
 
 class Skip(Exception):
     """Raised inside a case: the check does not apply here."""
+
+
+class NotSelected(Exception):
+    """Raised by Case.gate(): this run does not select the case, which is not recorded."""
 
 
 class Warn(Exception):
@@ -113,19 +145,50 @@ class Result:
     detail: str = ""
     seconds: float = 0.0
     data: dict = field(default_factory=dict)
+    # The case's tier; empty for the records a case does not make (setup,
+    # server-crash, not-attempted, ...).
+    tier: str = ""
 
 
 class Case:
     def __init__(self, ctx: "Context", suite: str, name: str, model: str,
-                 server: FlmServer | None):
+                 server: FlmServer | None, *, tier: str = "full", scope: str = "model",
+                 sensitive: tuple = (), os_reviewed: str = "", guards: str = ""):
+        if tier not in CASE_TIERS:
+            raise ValueError(f"{suite}/{name}: tier {tier!r} is not one of {', '.join(CASE_TIERS)}")
+        if scope not in SCOPES:
+            raise ValueError(f"{suite}/{name}: scope {scope!r} is not one of {', '.join(SCOPES)}")
+        unknown = set(sensitive) - set(SENSITIVITIES)
+        if isinstance(sensitive, str) or unknown:
+            raise ValueError(f"{suite}/{name}: sensitive must be a tuple of "
+                             f"{', '.join(SENSITIVITIES)}, not {sensitive!r}")
         self.ctx = ctx
         self.suite = suite
         self.name = name
         self.model = model
         self.server = server
+        self.tier = tier
+        self.scope = scope
+        self.sensitive = tuple(sensitive)
+        self.os_reviewed = os_reviewed
+        self.guards = guards
         self.data: dict = {}
         self.status = PASS
         self._started = 0.0
+
+    def gate(self) -> None:
+        """Ends the case, unrecorded, when this run does not select it.
+
+        The first statement of every case that is not core: a with block
+        cannot skip its own body, so the case leaves it this way.
+        """
+        if not self.ctx.selects(self.tier, self.suite, self.sensitive):
+            raise NotSelected(f"{self.tier} tier")
+        if self.scope == "once" and self.ctx.once_only():
+            key = (self.suite, self.name)
+            if key in self.ctx.ran_once:
+                raise NotSelected("scope once: ran with an earlier model")
+            self.ctx.ran_once.add(key)
 
     def __enter__(self) -> "Case":
         self._started = time.monotonic()
@@ -134,6 +197,14 @@ class Case:
     def __exit__(self, exc_type, exc, tb) -> bool:
         seconds = time.monotonic() - self._started
         detail = ""
+        if exc_type is not None and issubclass(exc_type, NotSelected):
+            # Not a skip: the run does not ask for it. Counted in the report,
+            # so a reader sees what the tier left out.
+            self.status = SKIP
+            self.ctx.deselected.append({"suite": self.suite, "case": self.name,
+                                        "model": self.model, "tier": self.tier,
+                                        "why": str(exc)})
+            return True
         if exc_type is None:
             self.status = PASS
         elif issubclass(exc_type, Skip):
@@ -160,7 +231,7 @@ class Case:
         if timed_out:
             detail += "; flm serve restarted to drop the request"
         self.ctx.record(Result(self.suite, self.name, self.status, self.model, detail,
-                               round(seconds, 2), self.data))
+                               round(seconds, 2), self.data, tier=self.tier))
         if timed_out:
             print(f"[server:{self.server.name}] restarting after a request timed out",
                   flush=True)
@@ -185,10 +256,19 @@ class Context:
     def __init__(self, *, flm_bin: str, label: str, tier: str, plan: Plan,
                  out_dir: Path, request_timeout: float, port: int | None = None,
                  verbose: bool = False,
-                 model_extensions: list[str] | None = None):
+                 model_extensions: list[str] | None = None,
+                 sensitive: tuple = (), mq_live: bool = False, primary: bool = False):
         self.flm_bin = flm_bin
         self.label = label
         self.tier = tier
+        # Which cases the pr tier selects beyond core (see selects()).
+        self.sensitive = set(sensitive)
+        self.mq_live = mq_live
+        self.primary = primary
+        # Suites that run every case whatever the tier (asr on --asr-full).
+        self.full_suites: set[str] = set()
+        self.ran_once: set[tuple[str, str]] = set()
+        self.deselected: list[dict] = []
         self.plan = plan
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -218,8 +298,37 @@ class Context:
         return server
 
     def case(self, suite: str, name: str, model: str = "",
-             server: FlmServer | None = None) -> Case:
-        return Case(self, suite, name, model, server)
+             server: FlmServer | None = None, *, tier: str = "full", scope: str = "model",
+             sensitive: tuple = (), os_reviewed: str = "", guards: str = "") -> Case:
+        """One case; tier is required in practice (ci/test_case_tiers.py), full if left out."""
+        return Case(self, suite, name, model, server, tier=tier, scope=scope,
+                    sensitive=sensitive, os_reviewed=os_reviewed, guards=guards)
+
+    def selects(self, tier: str, suite: str = "", sensitive: tuple = ()) -> bool:
+        """Whether this run runs a case of this tier (see the module docstring).
+
+        Only the pr tier selects by case: the install and full tiers run
+        every case their suites reach. On the pr tier core always runs; a
+        case sensitive to what --sensitive names runs whatever its tier
+        (the selector does not depend on --mq-live); variant runs on every
+        job until the merge queue is live, then on the primary variant's
+        only; full runs only in a suite this run asks for in full (asr on
+        --asr-full).
+        """
+        if tier not in CASE_TIERS:
+            raise ValueError(f"tier {tier!r} is not one of {', '.join(CASE_TIERS)}")
+        if self.tier != "pr" or tier == "core" or suite in self.full_suites:
+            return True
+        if self.sensitive & set(sensitive):
+            return True
+        if tier == "variant":
+            return not self.mq_live or self.primary
+        return False
+
+    def once_only(self) -> bool:
+        """Whether a scope-once case runs with the first model only: the pr
+        tier's, once the merge queue is live."""
+        return self.tier == "pr" and self.mq_live
 
     def record(self, result: Result) -> None:
         # A known failure is kept as a WARN copy: the caller's Result (a
@@ -264,7 +373,12 @@ class Context:
             limit = timeout if remaining is None else min(timeout, remaining)
             log = self.out_dir / f"pull-{re.sub(r'[^A-Za-z0-9._-]+', '_', model)}.log"
             print(f"  [setup] {model}: flm pull (log: {log.name})", flush=True)
-            with self.case("setup", "pull", model) as case:
+            # Every job pulls what it lacks, whatever the tier. flm pull writes the
+            # model directory, but every suite after it reads the same files, so
+            # the Windows path handling is covered by api/load (sensitive os).
+            with self.case("setup", "pull", model, tier="core",
+                           os_reviewed="writes the model directory every later case reads; "
+                                       "api/load covers its Windows paths") as case:
                 case.data["log"] = log.name
                 try:
                     with open(log, "wb") as out:
@@ -334,7 +448,11 @@ class Context:
             "suites": suites,
             "seconds": round(seconds, 1),
             "counts": counts,
+            "selection": {"sensitive": sorted(self.sensitive), "mq_live": self.mq_live,
+                          "primary": self.primary},
             "results": [asdict(r) for r in self.results],
+            # The cases the tier left out (Case.gate), for a reader asking where one went.
+            "deselected": self.deselected,
         }
         path = self.out_dir / "results.json"
         path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -353,6 +471,9 @@ def render_markdown(report: dict) -> str:
         f"in {report['seconds'] / 60:.1f} min. Suites: {', '.join(report['suites'])}.",
         "",
     ]
+    if report.get("deselected"):
+        lines[-2] += (f" {len(report['deselected'])} cases left to another tier "
+                      f"(results.json lists them).")
     notable = [r for r in report["results"] if r["status"] in (FAIL, WARN)]
     if notable:
         lines += ["| | Suite | Case | Model | Detail |", "|---|---|---|---|---|"]
