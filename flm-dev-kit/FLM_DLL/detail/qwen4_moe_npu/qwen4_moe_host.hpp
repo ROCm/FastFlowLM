@@ -293,6 +293,11 @@ public:
     /// \brief o[T][QD] = the gated attention of T queries that see every key before them (qf[T][2 QD]: q normed and
     ///        rotated | gate) over the bf16 caches kc, vc ([P0 + T][KVD]). false: no such path (o untouched)
     virtual bool attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) { (void)qf; (void)kc; (void)vc; (void)P0; (void)T; (void)o; return false; }
+    /// \brief whether ple() runs the PLE block's products of a pass of T tokens (the pass then runs them in the block,
+    ///        not on the side thread)
+    virtual bool ple_on(int T) const { (void)T; return false; }
+    /// \brief key[T][HCD], value[T][D] = the PLE block's products of emb[T][PLE_DIM]
+    virtual void ple(const float* emb, int T, float* key, float* value) { (void)emb; (void)T; (void)key; (void)value; }
 };
 
 /// \brief a pass's inputs beside the token ids (model::run / forward)

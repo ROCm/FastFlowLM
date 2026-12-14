@@ -1122,6 +1122,22 @@ void npu_decode::pack_hc_down(int S, int il, int mixer, uint8_t* dst) const {
     pack(plan(HC_RANK, HCD, 0, 0, S), {q}, dst, 1.0f / HC);
 }
 
+npu_decode::dense_units npu_decode::pack_dense(const qmat& q, int nb, uint8_t* dst) {
+    const round_t r = plan(q.N, q.K, 0, nb);
+    if (dst) pack(r, {q}, dst);
+    dense_units u;
+    u.base = 0;
+    u.w_ch = r.w_ch;
+    u.U = r.U;
+    u.S = r.S;
+    u.nc = r.nc;
+    u.nb = r.nb;
+    u.G = r.G;
+    return u;
+}
+
+size_t npu_decode::dense_bytes(const dense_units& u) { return CH * u.w_ch + PK_SLACK; }
+
 buffer<u8>& npu_decode::dense_buffer(int il) { return il == NL + 1 ? *p_->lm : il == NL ? *p_->head : *p_->lbo.at(il); }
 buffer<u8>& npu_decode::experts_gate_up(int il) {
     auto& p = p_->gu.at(il);

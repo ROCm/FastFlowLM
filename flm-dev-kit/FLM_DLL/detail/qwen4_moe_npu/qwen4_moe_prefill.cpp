@@ -67,8 +67,38 @@ float bf2f(u16 v) {
 // clamped like the host model's: exp(-v) overflows past 88, and -ffast-math makes v / inf a NaN
 float silu(float v) { return v / (1.0f + std::exp(-std::clamp(v, -80.0f, 80.0f))); }
 
-enum prof_cat { P_HC, P_IN, P_OUT, P_SH, P_EGU, P_EDN, P_N };
-constexpr const char* PROF_NAME[P_N] = {"mhc", "in_proj", "out_proj", "shexp", "exp_gu", "exp_dn"};
+enum prof_cat { P_HC, P_IN, P_OUT, P_SH, P_EGU, P_EDN, P_PLE, P_N };
+constexpr const char* PROF_NAME[P_N] = {"mhc", "in_proj", "out_proj", "shexp", "exp_gu", "exp_dn", "ple"};
+
+// Q4M_PLE_NPU=0: the PLE block's products on the host (bf16 weights) instead of the sx op (their Q8_0 copy)
+bool ple_npu() {
+    static const bool on = [] { const char* e = std::getenv("Q4M_PLE_NPU"); return !e || std::atoi(e) != 0; }();
+    return on;
+}
+
+/// \brief the bf16 w[N][K] as Q8_0 blocks (qmat's layout) at dst: per row and 32 columns a bf16 scale amax / 127 and
+///        the values over it rounded to int8
+void q8_from_bf16(u8* dst, const u16* w, int N, int K) {
+    const int CB = K / QCOLS;
+    par_for(N / QROWS * CB, [&](int i) {
+        const int rb = i / CB, cb = i % CB;
+        u8* b = dst + (size_t)i * Q80_BYTES;
+        for (int r = 0; r < QROWS; r++) {
+            const u16* row = w + (size_t)(QROWS * rb + r) * K + cb * QCOLS;
+            for (int g = 0; g < QCOLS / 32; g++) {
+                float amax = 0;
+                for (int k = 0; k < 32; k++) amax = std::max(amax, std::fabs(bf2f(row[32 * g + k])));
+                const u16 d = f2bf(amax / 127.0f);
+                std::memcpy(b + 2 * (g * 32 + r), &d, 2);
+                const float df = bf2f(d), id = df > 0 ? 1.0f / df : 0.0f;
+                for (int k = 0; k < 32; k++) {
+                    const float q = std::nearbyint(bf2f(row[32 * g + k]) * id);
+                    b[512 + (32 * g + k) * 32 + r] = (u8)(int8_t)std::clamp(q, -127.0f, 127.0f);
+                }
+            }
+        }
+    });
+}
 
 /// \brief y columns of a job of `groups` groups: passes of 8 groups, 512 columns each (GLU: 256)
 uint32_t pitch_of(uint32_t groups, bool glu) { return (groups + 7) / 8 * (glu ? 256 : 512); }
@@ -224,6 +254,10 @@ struct npu_prefill::Impl {
     // the experts' two runs: their jobs change with every call, so the sequence is written each time
     std::unique_ptr<npu_app> exp_gu, exp_dn;
     std::unique_ptr<npu_attn> at;   // the dense attention (null: on the host)
+    // the PLE block's key | value matrices as one Q8_0 round (null: on the host), its x and y
+    std::unique_ptr<buffer<u8>> ple_w;
+    npu_decode::dense_units ple_u;
+    std::unique_ptr<buffer<u16>> xp, yp;
 
     // step_ms: the stepwise runs (written by run_worker only; part of the product's total)
     struct prof { long runs = 0; double run_ms = 0, prep_ms = 0, total_ms = 0, step_ms = 0, ops = 0; } pf[P_N];
@@ -319,8 +353,8 @@ struct npu_prefill::Impl {
         return *b;
     }
 
-    ov::dq_weights q8_weights(product p, uint32_t reps) const {
-        const npu_decode::dense_units u = dec->units(p);
+    ov::dq_weights q8_weights(product p, uint32_t reps) const { return q8_weights(dec->units(p), reps); }
+    static ov::dq_weights q8_weights(const npu_decode::dense_units& u, uint32_t reps) {
         ov::dq_weights w;
         w.fmt = ov::DQ_FMT_Q8;
         w.base = u.base;
@@ -423,10 +457,12 @@ struct npu_prefill::Impl {
             y, x, w);
     }
 
-    /// \brief the sx run of dense product p (Q8_0, S 1, nb | 8) over sx_rows(T) rows, the array coming from op `from`
-    npu_app& sx_app(product p, int T, int from, uint32_t K, uint32_t y_pitch) {
+    /// \brief the sx run of dense product p (Q8_0, S 1, nb | 8) over sx_rows(T) rows, the array coming from op `from`;
+    ///        p PLE: the PLE block's matrices (ple_u)
+    static constexpr int PLE = npu_decode::LM + 1;
+    npu_app& sx_app(int p, int T, int from, uint32_t K, uint32_t y_pitch) {
         const int rows = (int)ov::sx_rows((uint32_t)T);
-        const auto key = std::make_tuple((int)p, rows, from, 2);
+        const auto key = std::make_tuple(p, rows, from, 2);
         auto it = dense_runs.find(key);
         if (it != dense_runs.end()) return *it->second;
         if (dense_runs.size() >= 256) dense_runs.clear();
@@ -436,7 +472,7 @@ struct npu_prefill::Impl {
         ov::sx_job j;
         j.rows = (uint32_t)rows;
         j.y_pitch = y_pitch;
-        j.w = q8_weights(p, 1);
+        j.w = p == PLE ? q8_weights(ple_u, 1) : q8_weights((product)p, 1);
         j.x_groups = (uint32_t)rows / 8;
         int c = from;
         ov::gen_sx_seq(a->seq(), c, j, K);
@@ -447,7 +483,7 @@ struct npu_prefill::Impl {
     }
 
     /// \brief y[sx_rows(T)][y_pitch] = product p of x[sx_rows(T)][K] in the sx layout (the buffers synced by the caller)
-    void dense_sx(prof_cat cat, product p, buffer<u8>& w, int T, uint32_t K, buffer<u16>& x, buffer<u16>& y, uint32_t y_pitch, double ops) {
+    void dense_sx(prof_cat cat, int p, buffer<u8>& w, int T, uint32_t K, buffer<u16>& x, buffer<u16>& y, uint32_t y_pitch, double ops) {
         run(cat, ops, ov::OP_SX, [&](int from) -> npu_app& { return sx_app(p, T, from, K, y_pitch); }, y, x, w);
     }
 
@@ -522,6 +558,44 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
             }
         }
     }
+    // the PLE block's key | value rows stacked (HCD + D rows of PLE_DIM), 4 units a group (sx: nb | 8)
+    const layer_weights& L = dec.host_weights().layer[PLE_LAYER];
+    if (ple_npu() && L.ple_key && L.ple_value) {
+        constexpr int N = HCD + D;
+        std::vector<u8> q((size_t)N / QROWS * (PLE_DIM / QCOLS) * Q80_BYTES);
+        q8_from_bf16(q.data(), L.ple_key, HCD, PLE_DIM);
+        q8_from_bf16(q.data() + (size_t)HCD / QROWS * (PLE_DIM / QCOLS) * Q80_BYTES, L.ple_value, D, PLE_DIM);
+        const qmat m{qfmt::q80, N, PLE_DIM, q.data()};
+        P.ple_u = npu_decode::pack_dense(m, 4, nullptr);
+        if (P.ple_u.S == 1 && 8 % P.ple_u.nb == 0) {
+            P.ple_w = std::make_unique<buffer<u8>>(P.am->create_bo_buffer<u8>(npu_decode::dense_bytes(P.ple_u)));
+            npu_decode::pack_dense(m, 4, P.ple_w->data());
+            P.ple_w->sync_to_device();
+        }
+    }
+}
+
+bool npu_prefill::ple_on(int T) const {
+    static const int min_t = std::getenv("Q4M_PLE_NPU_MIN") ? std::atoi(std::getenv("Q4M_PLE_NPU_MIN")) : 256;
+    return p_->ple_w != nullptr && T >= min_t;
+}
+
+void npu_prefill::ple(const float* emb, int T, float* key, float* value) {
+    Impl& P = *p_;
+    const auto t0 = clk::now();
+    constexpr int N = HCD + D;
+    const int R = (int)ov::sx_rows((uint32_t)T);
+    const uint32_t pitch = (uint32_t)(P.ple_u.S * ((P.ple_u.U + 63) / 64) * 1024);
+    buffer<u16>& x = P.ensure(P.xp, xq_elems(R, PLE_DIM));
+    P.put_sx(x, emb, PLE_DIM, T, R);
+    buffer<u16>& y = P.ensure(P.yp, (size_t)R * pitch);
+    P.dense_sx(P_PLE, Impl::PLE, *P.ple_w, T, PLE_DIM, x, y, pitch, 2.0 * T * PLE_DIM * N);
+    P.sync_from(y, (size_t)T * pitch);
+    const auto t1 = clk::now();
+    from_bf16(key, HCD, y.data(), pitch, T);
+    from_bf16(value, D, y.data() + HCD, pitch, T);
+    P.conv_ms += ms_since(t1);
+    P.pf[P_PLE].total_ms += ms_since(t0);
 }
 
 npu_prefill::~npu_prefill() = default;

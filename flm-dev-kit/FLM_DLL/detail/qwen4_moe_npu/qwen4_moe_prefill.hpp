@@ -50,6 +50,10 @@ public:
     /// \brief the attention kernel (attn_bfp16c.xclbin beside the overlay; qwen4_moe_attn_npu.hpp), on another
     ///        hw_context: the next product switches in full
     bool attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) override;
+    /// \brief the PLE block's key | value products as one sx run of their Q8_0 copy (made at construction; the bf16
+    ///        matrices rounded per 32 columns), from Q4M_PLE_NPU_MIN tokens (default 256). Q4M_PLE_NPU=0: on the host
+    bool ple_on(int T) const override;
+    void ple(const float* emb, int T, float* key, float* value) override;
 
     /// \brief per product kind: runs, NPU ms and TOPS, ms with the host side; per pass of `passes`; then reset
     void print_profile(int passes);

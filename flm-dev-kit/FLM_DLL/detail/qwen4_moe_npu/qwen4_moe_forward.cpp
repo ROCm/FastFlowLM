@@ -1031,8 +1031,8 @@ __attribute__((noinline)) void hc_mix16(const hc_mixer& m, u16* res, int T, floa
 }
 
 /// \brief the PLE block's table rows of a pass and their key and value products, into s.ple_*: they read the ids and
-///        the earlier tokens only, so a decode pass runs them on s.side while layer 0 runs
-void ple_products(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T) {
+///        the earlier tokens only, so a decode pass runs them on s.side while layer 0 runs; mm: the products on it
+void ple_products(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, mm_backend* mm = nullptr) {
     const int P0 = (int)s.tokens.size();
     s.ple_emb.resize((size_t)T * PLE_DIM);
     s.ple_key.resize((size_t)T * HCD);
@@ -1045,18 +1045,20 @@ void ple_products(const layer_weights& L, const ple_table& tab, state& s, const 
         tab.hash(ids[t], prev, rows);
         tab.gather(rows, s.ple_emb.data() + (size_t)t * PLE_DIM);
     }, T > 1);
+    if (mm) return mm->ple(s.ple_emb.data(), T, s.ple_key.data(), s.ple_value.data());
     dense_mm(s.ple_key.data(), L.ple_key, HCD, PLE_DIM, s.ple_emb.data(), T);
     dense_mm(s.ple_value.data(), L.ple_value, D, PLE_DIM, s.ple_emb.data(), T);
 }
 
 /// \brief layer PLE_LAYER's n-gram block: adds the gated table rows and their dilated conv to every stream; posted: the
 ///        products run on s.side (waited for here)
-void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, float* res, bool posted) {
+void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, float* res, bool posted,
+               mm_backend* mm) {
     sub_prof& sp = sub(T);
     sp.start();
     const int P0 = (int)s.tokens.size();
     if (posted) s.side.wait();
-    else ple_products(L, tab, s, ids, T);
+    else ple_products(L, tab, s, ids, T, mm);
     sp.lap(posted ? "ple_wait" : "ple_mm");
     float* const key = s.ple_key.data();
     const float* const value = s.ple_value.data();
@@ -2279,7 +2281,9 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
     // and a pass on the NPU's products too (2K prefill: ~135 ms beside layer 0; Q4M_PLE_SIDE_PF=0: inline)
     static const bool side_off = std::getenv("Q4M_PLE_SIDE") && std::atoi(std::getenv("Q4M_PLE_SIDE")) == 0;
     static const bool side_pf_off = std::getenv("Q4M_PLE_SIDE_PF") && std::atoi(std::getenv("Q4M_PLE_SIDE_PF")) == 0;
-    const bool posted = (be || (mm && !side_pf_off)) && PLE_LAYER > 0 && !side_off;
+    // ple_mm: the products on the prefill backend, in the block (they would hold the host pool on the side)
+    mm_backend* const ple_mm = mm && mm->ple_on(T) ? mm : nullptr;
+    const bool posted = (be || (mm && !ple_mm && !side_pf_off)) && PLE_LAYER > 0 && !side_off;
     struct side_guard {
         state* s;
         ~side_guard() {
@@ -2320,7 +2324,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
             if (r16 && p) res16::combine(res16, p, inj.data(), T);
             else if (p) hc_combine(res, p, inj.data(), T);
             if (r16) res16::widen(res, res16, T);
-            ple_block(L, *ple_, s, ids, T, res, posted);
+            ple_block(L, *ple_, s, ids, T, res, posted, ple_mm);
             if (r16) res16::narrow(res16, res, T);
             tr("ple", il, res, HCD);
             lap(host_prof::PLE);
