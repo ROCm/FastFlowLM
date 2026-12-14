@@ -865,9 +865,12 @@ def main_moved(git: Git, since: str, until: str) -> list[str]:
 # NON_CODE.
 # npu_test's pr-tier table (plan.py PR_CHAT) needs no entry for a new
 # family (it gets its smallest model), so a new model needs no harness edit.
+# The engine shards' assembly (devkit_engine_shards.py, the
+# devkit-build-lib-assemble action) writes the devkit-libs-* a swap takes.
 SWAP_CI_PATHS = (
     ".github/script/ci/devkit_stage.py", ".github/script/ci/devkit_overlay.py",
     ".github/script/ci/devkit_swap.py", ".github/script/ci/devkit_check.py",
+    ".github/script/ci/devkit_engine_shards.py", ".github/actions/devkit-build-lib-assemble/",
     ".github/actions/devkit-stage-apply/", ".github/actions/detect-changes/",
     ".github/actions/lin-build/", ".github/actions/win-build/",
     ".github/workflows/build-and-test.yml", ".github/workflows/lin-build.yml",

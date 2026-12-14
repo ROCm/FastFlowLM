@@ -355,6 +355,13 @@ class Wiring(unittest.TestCase):
         self.assertIn("readelf -d", self.check)
         self.assertNotIn("devkit_symbol_clash.py", self.lin)
 
+    def test_assembly_is_swap_ci(self):
+        # It writes the devkit-libs-* a swap takes: a change to it carries no verified swap.
+        import devkit_swap
+        for path in (".github/script/ci/devkit_engine_shards.py", ".github/actions/devkit-build-lib-assemble/action.yml"):
+            with self.subTest(path=path):
+                self.assertTrue(any(path.startswith(p) for p in devkit_swap.SWAP_CI_PATHS), path)
+
     def test_resolve_reads_a_sharded_run(self):
         # devkit-bench's resolve.py: the assemble jobs carry the single jobs' names.
         jobs = [{"name": "devkit-engines / plan", "conclusion": "success"}]
