@@ -145,6 +145,22 @@ inline void group(const tables& tb, const float* y, long n, int t0, int T, float
         for (int m = 0; m < MELS; m++) out[(size_t)(t0 + l) * MELS + m] = lm[m][l];
 }
 
+/// per-bin sums over each block of BT frames of out [T][MELS] into part [blocks][MELS]: of x, or of (x - mu)^2 when mu is given
+inline void block_sums(const float* out, int T, int BT, int blocks, const float* mu, double* part, int threads) {
+#pragma omp parallel for num_threads(threads) schedule(static)
+    for (int b = 0; b < blocks; b++) {
+        double* p = part + (size_t)b * MELS;
+        for (int m = 0; m < MELS; m++) p[m] = 0.0;
+        for (int t = b * BT; t < std::min(T, (b + 1) * BT); t++) {
+            const float* r = out + (size_t)t * MELS;
+            for (int m = 0; m < MELS; m++) {
+                const double d = mu ? (double)(r[m] - mu[m]) : (double)r[m];
+                p[m] += mu ? d * d : d;
+            }
+        }
+    }
+}
+
 inline std::vector<float> features(const tables& tb, const float* x, size_t n, int threads) {
     const int T = (int)(n / HOP);
     std::vector<float> out((size_t)T * MELS);
@@ -165,28 +181,14 @@ inline std::vector<float> features(const tables& tb, const float* x, size_t n, i
     // (the same sums for any thread count)
     const int BT = 64, blocks = (T + BT - 1) / BT;
     std::vector<double> part((size_t)blocks * MELS);
-    auto block_sums = [&](const float* mu) {
-#pragma omp parallel for num_threads(threads) schedule(static)
-        for (int b = 0; b < blocks; b++) {
-            double* p = &part[(size_t)b * MELS];
-            for (int m = 0; m < MELS; m++) p[m] = 0.0;
-            for (int t = b * BT; t < std::min(T, (b + 1) * BT); t++) {
-                const float* r = out.data() + (size_t)t * MELS;
-                for (int m = 0; m < MELS; m++) {
-                    const double d = mu ? (double)(r[m] - mu[m]) : (double)r[m];
-                    p[m] += mu ? d * d : d;
-                }
-            }
-        }
-    };
     alignas(64) float mu[MELS], inv[MELS];
-    block_sums(nullptr);
+    block_sums(out.data(), T, BT, blocks, nullptr, part.data(), threads);
     for (int m = 0; m < MELS; m++) {
         double s = 0;
         for (int b = 0; b < blocks; b++) s += part[(size_t)b * MELS + m];
         mu[m] = (float)(s / T);
     }
-    block_sums(mu);
+    block_sums(out.data(), T, BT, blocks, mu, part.data(), threads);
     for (int m = 0; m < MELS; m++) {
         double q = 0;
         for (int b = 0; b < blocks; b++) q += part[(size_t)b * MELS + m];
