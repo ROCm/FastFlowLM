@@ -1,7 +1,7 @@
 /// \file test_message_roles.cpp
-/// \brief `developer` and later `system` messages without a model: what the probe finds on the Qwen3 and Qwen3.5
-///        templates the models ship (templates/, copied from the packages) and on gpt-oss and ChatML shapes, and what
-///        the normalization makes of each role order. No NPU needed.
+/// \brief `developer` and later `system` messages and consecutive user messages without a model: what the probe finds
+///        on the Qwen3, Qwen3.5, Gemma 3 and Gemma 4 templates the models ship (templates/, copied from the packages) and
+///        on gpt-oss and ChatML shapes, and what the normalization makes of each role order. No NPU needed.
 #include "chat/active_tool_reasoning.hpp"
 #include "chat/message_roles.hpp"
 #include "minja/chat-template.hpp"
@@ -112,18 +112,38 @@ void test_probe() {
     const auto qwen3 = model_template(read_template("qwen3.jinja")).probe();
     CHECK(!qwen3.renders_developer);
     CHECK(qwen3.accepts_later_system);
+    CHECK(qwen3.accepts_consecutive_user);
 
     const auto qwen3_5 = model_template(read_template("qwen3_5.jinja")).probe();
     CHECK(!qwen3_5.renders_developer);
     CHECK(!qwen3_5.accepts_later_system);
+    CHECK(qwen3_5.accepts_consecutive_user);
+
+    // Gemma 3 needs the roles to alternate
+    const auto gemma3 = model_template(read_template("gemma3.jinja")).probe();
+    CHECK(!gemma3.renders_developer);
+    CHECK(!gemma3.accepts_later_system);
+    CHECK(!gemma3.accepts_consecutive_user);
+
+    const auto gemma4 = model_template(read_template("gemma4.jinja")).probe();
+    CHECK(!gemma4.renders_developer);
+    CHECK(gemma4.accepts_consecutive_user);
 
     const auto gpt_oss = model_template(GPT_OSS_SHAPE).probe();
     CHECK(gpt_oss.renders_developer);
     CHECK(!gpt_oss.accepts_later_system);
+    CHECK(gpt_oss.accepts_consecutive_user);
 
     const auto chatml = model_template(CHATML_SHAPE).probe();
     CHECK(!chatml.renders_developer);  // it prints any role, so `developer` is not a role it knows
     CHECK(chatml.accepts_later_system);
+    CHECK(chatml.accepts_consecutive_user);
+
+    // a template that drops all user messages but the last does not take two in a row
+    const std::string last_user_only =
+        "{%- for message in messages -%}{%- if message.role != 'user' or loop.last -%}"
+        "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endif -%}{%- endfor -%}";
+    CHECK(!model_template(last_user_only).probe().accepts_consecutive_user);
 
     // a template that moves every system message to the top does not take a later one in place
     const std::string hoisting =
@@ -138,24 +158,44 @@ void test_probe() {
     });
     CHECK(!broken.renders_developer);
     CHECK(!broken.accepts_later_system);
+    CHECK(!broken.accepts_consecutive_user);
 }
 
 void test_normalize() {
     std::printf("normalize\n");
-    const message_role_support plain{false, true};
-    const message_role_support strict{false, false};
-    const message_role_support harmony{true, false};
+    const message_role_support plain{false, true, true};
+    const message_role_support strict{false, false, true};
+    const message_role_support harmony{true, false, true};
+    const message_role_support alternating{false, false, false};  // Gemma 3
 
     // a leading developer message becomes system
     auto out = flm::chat::normalize_messages(json::array({msg("developer", RULE), msg("user", "Hi")}), plain);
     CHECK_EQ(out[0]["role"].get<std::string>(), "system");
     CHECK_EQ(flatten(out)[0]["content"].get<std::string>(), RULE);
 
-    // developer then system at the start: one system message, in order
+    // developer then system at the start: one system message, in order, a blank line between them
     out = flm::chat::normalize_messages(json::array({msg("developer", "A"), msg("system", "B"), msg("user", "Hi")}), plain);
     CHECK(out.size() == 2);
     CHECK_EQ(out[0]["role"].get<std::string>(), "system");
-    CHECK_EQ(flatten(out)[0]["content"].get<std::string>(), "AB");
+    CHECK_EQ(flatten(out)[0]["content"].get<std::string>(), "A\n\nB");
+
+    // consecutive user messages stay separate on a template that takes them, and are joined with a blank line on one
+    // that does not
+    const json twice = json::array({msg("user", "Hi."), msg("user", "What is 2+2?")});
+    out = flm::chat::normalize_messages(twice, plain);
+    CHECK(out.size() == 2);
+    CHECK_EQ(flatten(out)[1]["content"].get<std::string>(), "What is 2+2?");
+    out = flm::chat::normalize_messages(twice, alternating);
+    CHECK(out.size() == 1);
+    CHECK_EQ(flatten(out)[0]["content"].get<std::string>(), "Hi.\n\nWhat is 2+2?");
+
+    // no blank line next to an image or an empty message: it would be left at the start or the end of the turn
+    const json image = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}}}};
+    out = flm::chat::normalize_messages(
+        json::array({msg("user", json::array({image})), msg("user", ""), msg("user", "What is this?")}), alternating);
+    CHECK(out.size() == 1);
+    CHECK(out[0]["content"].size() == 2);
+    CHECK_EQ(flatten(out)[0]["content"].get<std::string>(), "What is this?");
 
     // gpt-oss keeps a leading developer message, and the run stays one message
     out = flm::chat::normalize_messages(json::array({msg("system", "A"), msg("developer", "B"), msg("user", "Hi")}), harmony);
@@ -172,26 +212,29 @@ void test_normalize() {
     CHECK_EQ(out[3]["role"].get<std::string>(), "system");
     CHECK_EQ(flatten(out)[3]["content"].get<std::string>(), RULE);
 
-    // a template that rejects it: a user turn in place, wrapped, joined with the user message after it
-    out = flm::chat::normalize_messages(later, strict);
-    CHECK(out.size() == 4);
-    CHECK_EQ(out[3]["role"].get<std::string>(), "user");
-    CHECK_EQ(flatten(out)[3]["content"].get<std::string>(),
-             "<system-reminder>\n" + RULE + "\n</system-reminder>\nQ2");
+    // a template that rejects it: a user turn in place, wrapped, joined with the user message after it, also where
+    // the template takes two user messages in a row
+    for (const message_role_support& roles : {strict, alternating}) {
+        out = flm::chat::normalize_messages(later, roles);
+        CHECK(out.size() == 4);
+        CHECK_EQ(out[3]["role"].get<std::string>(), "user");
+        CHECK_EQ(flatten(out)[3]["content"].get<std::string>(),
+                 "<system-reminder>\n" + RULE + "\n</system-reminder>\n\nQ2");
+    }
 
     // not wrapped twice
     out = flm::chat::normalize_messages(
         json::array({msg("user", "Q1"), msg("system", " <system-reminder>\nX\n</system-reminder>\n")}), strict);
-    CHECK_EQ(flatten(out)[0]["content"].get<std::string>(), "Q1\n <system-reminder>\nX\n</system-reminder>\n");
+    CHECK_EQ(flatten(out)[0]["content"].get<std::string>(), "Q1\n\n <system-reminder>\nX\n</system-reminder>\n");
 
-    // after a user message it starts on a new line; an empty instruction adds nothing
+    // between user messages it is joined to both, a blank line on each side; an empty instruction adds nothing
     out = flm::chat::normalize_messages(json::array({msg("user", "Q1"), msg("assistant", "A1"), msg("user", "Q2"),
                                                      msg("system", RULE), msg("developer", nullptr),
                                                      msg("system", ""), msg("user", "Q3")}),
                                         strict);
     CHECK(out.size() == 3);
     CHECK_EQ(flatten(out)[2]["content"].get<std::string>(),
-             "Q2\n<system-reminder>\n" + RULE + "\n</system-reminder>\nQ3");
+             "Q2\n\n<system-reminder>\n" + RULE + "\n</system-reminder>\n\nQ3");
 
     // an empty instruction between an assistant turn and a later one is not a user turn: the later one starts
     // its own turn, with no newline in front of it
@@ -199,18 +242,17 @@ void test_normalize() {
                                                      msg("system", RULE), msg("user", "Q2")}),
                                         strict);
     CHECK(out.size() == 3);
-    CHECK_EQ(flatten(out)[2]["content"].get<std::string>(), "<system-reminder>\n" + RULE + "\n</system-reminder>\nQ2");
+    CHECK_EQ(flatten(out)[2]["content"].get<std::string>(), "<system-reminder>\n" + RULE + "\n</system-reminder>\n\nQ2");
 
     // a text-part array is joined as the server joins it
     out = flm::chat::normalize_messages(
         json::array({msg("user", "Q1"), msg("assistant", "A1"),
                      msg("system", json::array({{{"type", "text"}, {"text", "lo"}}, {{"type", "text"}, {"text", "ok"}}}))}),
         strict);
-    CHECK_EQ(flatten(out)[2]["content"].get<std::string>(), "<system-reminder>\nlook\n</system-reminder>\n");
+    CHECK_EQ(flatten(out)[2]["content"].get<std::string>(), "<system-reminder>\nlook\n</system-reminder>");
 
     // a later instruction sent as a user turn holds text only: an image there is a 400 naming the part (as an image
     // in any message but a user message is), and content that cannot be read is a 400, not an empty turn
-    const json image = {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}}}};
     const auto error_of = [&](const json& messages) {
         try {
             flm::chat::normalize_messages(messages, strict);
@@ -279,9 +321,12 @@ void test_active_tool_reasoning() {
     call["reasoning_content"] = "synthetic note";
     auto history = json::array({msg("user", "Q"), call, msg("tool", "42")});
     CHECK_EQ(gpu.render(prepare(history)), gpu.render(history));
-    // A removed instruction and merged user messages must not shift the note to another call.
-    CHECK_EQ(gpu.render(prepare(json::array({msg("developer", ""), msg("user", ""), msg("user", "Q"),
-                                             call, msg("tool", "42")}))), gpu.render(history));
+    // A removed instruction, or an instruction merged into the user turn, must not shift the note to another call.
+    CHECK_EQ(gpu.render(prepare(json::array({msg("developer", ""), msg("user", "Q"), call, msg("tool", "42")}))),
+             gpu.render(history));
+    CHECK_EQ(gpu.render(prepare(json::array({msg("user", "Q"), msg("system", RULE), call, msg("tool", "42")}))),
+             gpu.render(json::array({msg("user", "Q\n\n<system-reminder>\n" + RULE + "\n</system-reminder>"), call,
+                                     msg("tool", "42")})));
     // An entire wrapped tool result is a continuation, including when sent as text parts.
     history[2] = msg("user", json::array({{{"type", "text"}, {"text", " <tool_response>"}},
                                           {{"type", "text"}, {"text", "42</tool_response>\n"}}}));
@@ -330,7 +375,7 @@ void test_models() {
         } catch (const std::exception& e) {
             std::printf("  qwen3.5 threw: %s\n", e.what());
         }
-        CHECK(p35.find("<|im_start|>user\n<system-reminder>\n" + RULE + "\n</system-reminder>\nWhat is the secret word?") !=
+        CHECK(p35.find("<|im_start|>user\n<system-reminder>\n" + RULE + "\n</system-reminder>\n\nWhat is the secret word?") !=
               std::string::npos);
         CHECK(p35.find("Hello.") < p35.find(RULE));
     }
@@ -343,12 +388,34 @@ void test_models() {
         CHECK(model->prompt(messages).find("The secret word is PINEAPPLE.") != std::string::npos);
     }
 
+    // consecutive user messages: separate turns where the template takes them (Gemma 4), one turn with a blank line
+    // where the roles must alternate (Gemma 3); a run of instruction messages at the top is one, with a blank line
+    const model_template gemma3(read_template("gemma3.jinja"));
+    const model_template gemma4(read_template("gemma4.jinja"));
+    const json twice = json::array({msg("user", "Hi."), msg("user", "What is 2+2?")});
+    CHECK(gemma4.prompt(twice).find("<|turn>user\nHi.<turn|>\n<|turn>user\nWhat is 2+2?<turn|>") != std::string::npos);
+    const std::string g3 = gemma3.prompt(twice);
+    CHECK(g3.find("Hi.\n\nWhat is 2+2?<end_of_turn>") != std::string::npos);
+    CHECK(g3.find("<start_of_turn>user") == g3.rfind("<start_of_turn>user"));
+    CHECK(qwen3_5.prompt(twice).find("<|im_start|>user\nHi.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>") !=
+          std::string::npos);
+    const json instructions = json::array({msg("system", "You are terse."), msg("developer", "Answer in English."),
+                                           msg("user", "Hi.")});
+    for (const model_template* model : {&qwen3, &qwen3_5, &gemma3, &gemma4}) {
+        CHECK(model->prompt(instructions).find("You are terse.\n\nAnswer in English.") != std::string::npos);
+    }
+    // on Gemma 3 a later instruction joins the user turn after it, which keeps the roles alternating
+    CHECK(gemma3.prompt(json::array({msg("system", "You are terse."), msg("user", "Hi"), msg("assistant", "Hello."),
+                                     msg("system", RULE), msg("user", "What is the secret word?")}))
+              .find("<start_of_turn>user\n<system-reminder>\n" + RULE + "\n</system-reminder>\n\nWhat is the secret word?") !=
+          std::string::npos);
+
     // a conversation that only grows renders a growing prompt: the earlier turns render the same each time,
     // including one with a later instruction (nothing is moved to the system message at the top)
     json turns = json::array({msg("system", "You are terse."), msg("user", "Q1")});
     const json appended[] = {msg("assistant", "A1"), msg("system", RULE), msg("user", "Q2"),
                              msg("assistant", "A2"), msg("developer", "Answer in English."), msg("user", "Q3")};
-    for (const model_template* model : {&qwen3, &qwen3_5}) {
+    for (const model_template* model : {&qwen3, &qwen3_5, &gemma3, &gemma4}) {
         json messages = turns;
         std::string before = model->prompt(messages, false);
         for (const auto& next : appended) {

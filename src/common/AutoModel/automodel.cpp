@@ -815,7 +815,9 @@ const flm::chat::message_role_support& AutoModel::message_roles() {
             header_print("FLM", std::string("Chat template roles: developer ") +
                                 (this->message_roles_.renders_developer ? "rendered" : "sent as system") +
                                 ", later system " +
-                                (this->message_roles_.accepts_later_system ? "rendered in place" : "sent as a <system-reminder> user turn"));
+                                (this->message_roles_.accepts_later_system ? "rendered in place" : "sent as a <system-reminder> user turn") +
+                                ", consecutive user " +
+                                (this->message_roles_.accepts_consecutive_user ? "rendered as separate turns" : "merged"));
         }
     }
     return this->message_roles_;
