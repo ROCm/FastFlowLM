@@ -8,7 +8,7 @@ from flm_api import Api, Skip, case, expect
 from test_http_safety import call
 
 
-@case
+@case(tier="core", scope="once")
 def discovery(api: Api):
     def get(path):
         status, _, body = call(api, "GET", path)
@@ -33,7 +33,7 @@ def discovery(api: Api):
     expect(status == 404 and body["error"]["param"] == "model", str(body))
 
 
-@case
+@case(tier="variant")
 def passive_model_selection(api: Api):
     status, _, body = call(api, "POST", "/tokenize", {"model": "no-such-wp11-model", "content": "hi"})
     expect(status == 404 and body["error"]["param"] == "model", str(body))
@@ -66,7 +66,7 @@ def passive_model_selection(api: Api):
         expect(status == 501 and body["error"]["param"] == "model", str(body))
 
 
-@case
+@case(tier="core", sensitive=("os",))
 def resident_prompt(api: Api):
     if api.model not in ("qwen3:4b", "qwen3:0.6b") or os.getenv("FLM_TEST_NO_ENGINE") == "1":
         raise Skip("requires a loaded built-in Qwen3 frontend")
