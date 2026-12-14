@@ -109,6 +109,12 @@ class Workflow(unittest.TestCase):
         crons = re.findall(r"^\s*-\s*cron:\s*'([^']+)'", on, re.MULTILINE)
         self.assertEqual(sorted(crons), sorted([NIGHTLY, WEEKLY]))
 
+    def test_weekly_run_name(self):
+        # ci_alert.py tells the weekly run from the nightly by this title.
+        import ci_alert
+        self.assertIn(f"\nrun-name: ${{{{ github.event.schedule == '{WEEKLY}' && "
+                      f"'{ci_alert.WEEKLY_TITLE}' || '' }}}}\n", self.text)
+
     def test_changes_job_runs_it(self):
         self.assertIn("python3 .github/script/ci/package_plan.py", self.text)
         self.assertIn("SCHEDULE: ${{ github.event.schedule }}", self.text)

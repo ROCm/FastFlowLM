@@ -1,4 +1,8 @@
 name: Build and Test
+# The weekly run gets a title of its own, so ci_alert.py (WEEKLY_TITLE) can
+# tell it from the nightly; every other run keeps GitHub's default title
+# (a whitespace-only run-name falls back to it).
+run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly packaging)' || '' }}
 
 # Builds every FastFlowLM package and tests each one on the NPU runners as soon
 # as its own build finishes.
