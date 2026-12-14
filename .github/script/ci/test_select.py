@@ -638,6 +638,70 @@ class Hunks(unittest.TestCase):
         old = "#ifdef _WIN32\nw();\n#endif\n"
         self.assertEqual(hits("src/x.cpp", old, old.replace("#ifdef _WIN32", "#if defined(_WIN32)")), [])
 
+    def test_moved_endif_or_else_hits(self):  # G, without a platform name on the edited line
+        old = "#ifndef _WIN32\nposix_a();\n#endif\nshared_b();\n"
+        new = "#ifndef _WIN32\nposix_a();\nshared_b();\n#endif\n"
+        self.assertEqual([(h.rule, h.variants) for h in hits("src/x.cpp", old, new)], [("G", W)])
+        # git may show the edit as the #endif moved (the region check) or as
+        # the line moved (removed and added lines paired).
+        old_l, new_l = old.splitlines(), new.splitlines()
+        endif_moved = [[("-", 3, "#endif")], [("+", 4, "#endif")]]
+        self.assertEqual([h.rule for h in ph.analyze("src/x.cpp", endif_moved, old_l, new_l)], ["G"])
+        line_moved = [[("+", 3, "shared_b();")], [("-", 4, "shared_b();")]]
+        self.assertEqual([h.rule for h in ph.analyze("src/x.cpp", line_moved, old_l, new_l)], ["G"])
+        old = "#ifdef _WIN32\nwin_a();\n#else\nmoved_b();\nposix_c();\n#endif\n"
+        new = "#ifdef _WIN32\nwin_a();\nmoved_b();\n#else\nposix_c();\n#endif\n"
+        self.assertTrue(hits("src/x.cpp", old, new))
+        old_l, new_l = old.splitlines(), new.splitlines()
+        else_moved = [[("-", 3, "#else")], [("+", 4, "#else")]]
+        self.assertEqual([h.rule for h in ph.analyze("src/x.cpp", else_moved, old_l, new_l)], ["G"])
+        old = "if(NOT WIN32)\n  posix_w()\nendif()\n  shared_b()\n"
+        new = "if(NOT WIN32)\n  posix_w()\n  shared_b()\nendif()\n"
+        self.assertTrue(hits("CMakeLists.txt", old, new))
+        endif_moved = [[("-", 3, "endif()")], [("+", 4, "endif()")]]
+        self.assertEqual([h.rule for h in ph.analyze("CMakeLists.txt", endif_moved, old.splitlines(),
+                                                     new.splitlines())], ["G"])
+        old = "ifneq ($(OS),Windows_NT)\nPOSIX_W := 1\nendif\nSHARED_B := 1\n"
+        new = "ifneq ($(OS),Windows_NT)\nPOSIX_W := 1\nSHARED_B := 1\nendif\n"
+        endif_moved = [[("-", 3, "endif")], [("+", 4, "endif")]]
+        self.assertEqual([h.rule for h in ph.analyze("Makefile", endif_moved, old.splitlines(),
+                                                     new.splitlines())], ["G"])
+        # An #endif that moves nothing Windows compiles.
+        old = "#ifdef FOO\nfoo_a();\n#endif\nshared_b();\n"
+        self.assertEqual(hits("src/x.cpp", old, "#ifdef FOO\nfoo_a();\nshared_b();\n#endif\n"), [])
+
+    def test_oga_hipep_is_not_windows_only(self):
+        # The Linux XRT .deb builds with FLM_ENABLE_OGA_HIPEP=ON (debian/rules).
+        text = "#if defined(FLM_ENABLE_OGA_HIPEP)\nhip();\n#else\nnpu();\n#endif\n"
+        self.assertEqual(region_of(text, "hip();"), {"win-xrt", "lin-xrt"})
+        self.assertEqual(hits("src/src/main.cpp", text, text.replace("hip();", "hip2();")), [])
+        # Under _WIN32 it is Windows-only; HIPEP comes from evaluation, not
+        # from the directive's text (a comment, or the #if !defined branch).
+        old = ("#ifdef _WIN32\n#if !defined(FLM_ENABLE_OGA_HIPEP)\nplain();\n#else // FLM_ENABLE_OGA_HIPEP\n"
+               "hip();\n#endif\n#endif\n")
+        got = {h.where: h.hipep for h in hits("src/x.cpp", old, old.replace("plain();", "plain2();"))}
+        self.assertEqual(got, {"old:3": False, "new:3": False})
+        got = {h.where: (h.variants, h.hipep) for h in hits("src/x.cpp", old, old.replace("hip();", "hip2();"))}
+        self.assertEqual(got, {"old:5": ({"win-xrt"}, True), "new:5": ({"win-xrt"}, True)})
+        rmap = ph.regions("x.cpp", "#ifdef _WIN32\n// FLM_ENABLE_OGA_HIPEP\nw();\n#endif\n".splitlines())
+        self.assertFalse(rmap.hipep[3])
+
+    def test_1241_localtime_s(self):
+        # The case for D1's hunk rule: #1241 put localtime_s beside
+        # localtime_r in shared server and runner code (server.cpp:76,
+        # rest_handler.cpp, runner.cpp:514). The _WIN32 branch hits.
+        old = ("std::string get_current_time_string() {\n    auto now = std::chrono::system_clock::now();\n"
+               "    auto in_time_t = std::chrono::system_clock::to_time_t(now);\n    std::stringstream ss;\n"
+               "    ss << std::put_time(std::localtime(&in_time_t), \"%H:%M:%S %m:%d:%Y\");\n"
+               "    return ss.str();\n}\n")
+        new = ("std::string get_current_time_string() {\n    auto now = std::chrono::system_clock::now();\n"
+               "    auto in_time_t = std::chrono::system_clock::to_time_t(now);\n    std::tm local_tm{};\n"
+               "#ifdef _WIN32\n    localtime_s(&local_tm, &in_time_t);\n#else\n"
+               "    localtime_r(&in_time_t, &local_tm);\n#endif\n    std::stringstream ss;\n"
+               "    ss << std::put_time(&local_tm, \"%H:%M:%S %m:%d:%Y\");\n    return ss.str();\n}\n")
+        got = hits("src/server/server.cpp", old, new)
+        self.assertEqual([(h.rule, h.variants, h.kind, h.where) for h in got], [("H", W, "npu", "new:6")])
+
     def test_token_outside_a_region(self):  # T
         got = hits("src/x.cpp", "int a;\n", "int a;\nHANDLE h = CreateFileW(p, 0, 0, 0, 0, 0, 0);\n")
         self.assertEqual([h.rule for h in got], ["T"])

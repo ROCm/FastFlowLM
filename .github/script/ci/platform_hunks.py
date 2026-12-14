@@ -28,6 +28,9 @@ file, an added one in the head file):
      itself. After the file, the unchanged lines of the two versions are
      aligned, and the file is a hit if one of them changed which Windows
      variants compile it (the edit moved code into or out of Windows).
+     Any other changed conditional line (#else, #endif, else(), endif(),
+     a condition on another macro) asks the same question after the file,
+     and is judged as a line too.
   T  any other changed line naming a Windows-only API, header or MSVC flag
      (WIN_TOKENS), for code only a Windows CMake source list compiles. Not
      for vendored files.
@@ -36,9 +39,14 @@ file, an added one in the head file):
 A hit's kind says what Windows needs: "cpu-win" under the test paths (a
 hosted Windows build of the CPU tests), "build" for vendored headers and
 for a hunk whose changed lines are all #pragma warning, #pragma comment(lib)
-or __declspec/attribute spellings (MSVC only compiles them), else "npu". A
-hit inside FLM_ENABLE_OGA_HIPEP (only the Windows XRT build turns it on)
-also asks for the HIPEP job.
+or __declspec/attribute spellings (MSVC only compiles them), else "npu".
+
+FLM_ENABLE_OGA_HIPEP is on in the Windows XRT build (win-build) and in the
+Linux XRT .deb (debian/rules) but not its portable build, and off with
+HRX: on win-xrt, unknown on lin-xrt, off on the HRX variants. A hit on a
+line win-xrt compiles only with it on (evaluated: a pseudo-variant,
+win-xrt without it, is carried beside the four) also asks for the HIPEP
+job.
 
 A macro #defined only inside Windows-only code and then tested by an #if
 (a derived macro) counts as Windows for the rest of the file
@@ -58,8 +66,15 @@ VARIANTS = ("lin-xrt", "lin-hrx", "win-xrt", "win-hrx")
 ALL = frozenset(VARIANTS)
 WINDOWS = frozenset(v for v in VARIANTS if v.startswith("win-"))
 LINUX = ALL - WINDOWS
-ENV = {v: {"WIN": v.startswith("win-"), "HRX": v.endswith("-hrx")} for v in VARIANTS}
 U = None  # unknown
+# win-xrt built without FLM_ENABLE_OGA_HIPEP: evaluated beside the four, so
+# a line win-xrt compiles and this does not is HIPEP code. Never reported.
+NO_HIPEP = "win-xrt/no-hipep"
+EVAL = VARIANTS + (NO_HIPEP,)
+EVAL_ALL = frozenset(EVAL)
+ENV = {v: {"WIN": v.startswith("win-"), "HRX": v.endswith("-hrx"),
+           "HIPEP": True if v == "win-xrt" else (U if v == "lin-xrt" else False)} for v in VARIANTS}
+ENV[NO_HIPEP] = {"WIN": True, "HRX": False, "HIPEP": False}
 
 # The macros a C/C++ condition may test, and what each is on a variant.
 # _MSC_VER is Windows: MSVC is the only Windows compiler CI uses. A build
@@ -72,8 +87,9 @@ OS_WIN = frozenset({"_WIN32", "_WIN64", "WIN32", "_WINDOWS", "__WINDOWS__", "__M
 OS_LINUX = frozenset({"__linux__", "__linux", "linux", "__gnu_linux__", "__unix__", "__unix", "unix",
                       "_POSIX_VERSION", "__GLIBC__", "_LP64", "__LP64__"})
 NO_BUILD = frozenset({"__APPLE__", "__MACH__", "__EMSCRIPTEN__", "__FreeBSD__"})
-# The CMake option only the Windows XRT build turns on (win-build
-# action.yml; the HRX build stops with FATAL_ERROR when it is set).
+# The CMake option the XRT builds turn on: win-build always, the Linux
+# .deb (debian/rules) but not the portable build; the HRX build stops with
+# FATAL_ERROR when it is set (ENV "HIPEP").
 OGA_HIPEP = "FLM_ENABLE_OGA_HIPEP"
 WIN_HEADERS = (r"windows\.h|winsock2?\.h|ws2tcpip\.h|io\.h|direct\.h|process\.h|conio\.h|shlobj\.h"
                r"|tlhelp32\.h|psapi\.h|dxcore\.h|dxgi\.h|d3d12\.h|wbemidl\.h|comdef\.h|shellapi\.h"
@@ -110,7 +126,7 @@ def cpp_atom(name: str, env: dict, aliases: frozenset = frozenset(),
     if name == "FLM_USE_HRX":
         return env["HRX"]
     if name == OGA_HIPEP:
-        return env["WIN"] and not env["HRX"]
+        return env["HIPEP"]
     return U
 
 
@@ -253,7 +269,7 @@ def cmake_eval(expr: str, env: dict, unknown: frozenset = frozenset()):
             return U
         if t in unknown:
             return U
-        return {"W": win, "L": not win, "H": hrx, "O": win and not hrx}.get(t, U)
+        return {"W": win, "L": not win, "H": hrx, "O": env["HIPEP"]}.get(t, U)
 
     def andx():
         v = unary()
@@ -278,15 +294,16 @@ def cmake_eval(expr: str, env: dict, unknown: frozenset = frozenset()):
 @dataclass
 class RegionMap:
     """Per line (1-based; index 0 unused): the variants that compile it,
-    whether an enclosing condition is FLM_ENABLE_OGA_HIPEP, and whether the
-    line is a condition directive itself."""
+    whether win-xrt compiles it only with FLM_ENABLE_OGA_HIPEP on, and
+    whether the line is a condition directive itself."""
     sets: list = field(default_factory=lambda: [ALL])
     hipep: list = field(default_factory=lambda: [False])
     directive: list = field(default_factory=lambda: [False])
 
-    def add(self, s: frozenset, hipep: bool, directive: bool) -> None:
-        self.sets.append(s)
-        self.hipep.append(hipep)
+    def add(self, s: frozenset, directive: bool) -> None:
+        """s: the live set over EVAL (NO_HIPEP included)."""
+        self.sets.append(s & ALL)
+        self.hipep.append("win-xrt" in s and NO_HIPEP not in s)
         self.directive.append(directive)
 
     def at(self, line: int) -> Optional[frozenset]:
@@ -331,8 +348,8 @@ def cpp_regions(lines: list, aliases: frozenset = frozenset(), unknown: frozense
     #define."""
     code = _strip_block_comments(lines)
     out = RegionMap()
-    stack: list = []  # [parent set, taken per variant, parent hipep, branch hipep]
-    cur, cur_hipep = ALL, False
+    stack: list = []  # [parent set, taken per variant]
+    cur = EVAL_ALL
     i = 0
     while i < len(code):
         text = code[i]
@@ -345,9 +362,9 @@ def cpp_regions(lines: list, aliases: frozenset = frozenset(), unknown: frozense
             if defines is not None:
                 d = CPP_DEFINE.match(text)
                 if d:
-                    defines.append((d.group(1), cur))
+                    defines.append((d.group(1), cur & ALL))
             for _ in range(span):
-                out.add(cur, cur_hipep, False)
+                out.add(cur, False)
             i += span
             continue
         kind, rest = m.group(1), m.group(2).strip()
@@ -358,31 +375,28 @@ def cpp_regions(lines: list, aliases: frozenset = frozenset(), unknown: frozense
             expr = f"!defined({name})"
         else:
             expr = rest
-        mentions_hipep = OGA_HIPEP in expr
         if kind in ("if", "ifdef", "ifndef"):
-            vals = {v: cpp_eval(expr, ENV[v], aliases, unknown) for v in VARIANTS}
-            stack.append([cur, dict(vals), cur_hipep])
+            vals = {v: cpp_eval(expr, ENV[v], aliases, unknown) for v in EVAL}
+            stack.append([cur, dict(vals)])
             for _ in range(span):
-                out.add(cur, cur_hipep, True)
+                out.add(cur, True)
             cur = _live(vals, cur)
-            cur_hipep = stack[-1][2] or mentions_hipep
         elif kind in ("elif", "elifdef", "elifndef", "else") and stack:
-            parent, taken, parent_hipep = stack[-1]
-            vals = {v: True if kind == "else" else cpp_eval(expr, ENV[v], aliases, unknown) for v in VARIANTS}
+            parent, taken = stack[-1]
+            vals = {v: True if kind == "else" else cpp_eval(expr, ENV[v], aliases, unknown) for v in EVAL}
             for _ in range(span):
-                out.add(parent, parent_hipep, True)
+                out.add(parent, True)
             cur = _live(vals, parent, taken)
-            for v in VARIANTS:
+            for v in EVAL:
                 taken[v] = t_or(taken[v], vals[v])
-            cur_hipep = parent_hipep or mentions_hipep
         elif kind == "endif" and stack:
-            parent, _, parent_hipep = stack.pop()
+            parent, _ = stack.pop()
             for _ in range(span):
-                out.add(parent, parent_hipep, True)
-            cur, cur_hipep = parent, parent_hipep
+                out.add(parent, True)
+            cur = parent
         else:
             for _ in range(span):
-                out.add(cur, cur_hipep, True)
+                out.add(cur, True)
         i += span
     return out
 
@@ -422,13 +436,13 @@ def cmake_regions(lines: list, unknown: frozenset = frozenset()) -> RegionMap:
     code = [re.sub(r"(^|\s)#.*$", "", line) for line in lines]
     out = RegionMap()
     stack: list = []
-    cur, cur_hipep = ALL, False
+    cur = EVAL_ALL
     i = 0
     while i < len(code):
         text = code[i]
         m = CMAKE_DIRECTIVE.match(text)
         if not m:
-            out.add(cur, cur_hipep, False)
+            out.add(cur, False)
             i += 1
             continue
         span = 1
@@ -438,31 +452,28 @@ def cmake_regions(lines: list, unknown: frozenset = frozenset()) -> RegionMap:
         m = CMAKE_DIRECTIVE.match(text)
         kind, body = m.group(1).lower(), m.group(2)
         body = body[: body.rfind(")")] if ")" in body else body
-        mentions_hipep = OGA_HIPEP in body
         if kind == "if":
-            vals = {v: cmake_eval(body, ENV[v], unknown) for v in VARIANTS}
-            stack.append([cur, dict(vals), cur_hipep])
+            vals = {v: cmake_eval(body, ENV[v], unknown) for v in EVAL}
+            stack.append([cur, dict(vals)])
             for _ in range(span):
-                out.add(cur, cur_hipep, True)
+                out.add(cur, True)
             cur = _live(vals, cur)
-            cur_hipep = cur_hipep or mentions_hipep
         elif kind in ("elseif", "else") and stack:
-            parent, taken, parent_hipep = stack[-1]
-            vals = {v: True if kind == "else" else cmake_eval(body, ENV[v], unknown) for v in VARIANTS}
+            parent, taken = stack[-1]
+            vals = {v: True if kind == "else" else cmake_eval(body, ENV[v], unknown) for v in EVAL}
             for _ in range(span):
-                out.add(parent, parent_hipep, True)
+                out.add(parent, True)
             cur = _live(vals, parent, taken)
-            for v in VARIANTS:
+            for v in EVAL:
                 taken[v] = t_or(taken[v], vals[v])
-            cur_hipep = parent_hipep or mentions_hipep
         elif kind == "endif" and stack:
-            parent, _, parent_hipep = stack.pop()
+            parent, _ = stack.pop()
             for _ in range(span):
-                out.add(parent, parent_hipep, True)
-            cur, cur_hipep = parent, parent_hipep
+                out.add(parent, True)
+            cur = parent
         else:
             for _ in range(span):
-                out.add(cur, cur_hipep, True)
+                out.add(cur, True)
         i += span
     return out
 
@@ -481,35 +492,35 @@ def make_regions(lines: list) -> RegionMap:
     known (and "else ifeq ...")."""
     out = RegionMap()
     stack: list = []
-    cur = ALL
+    cur = EVAL_ALL
     for line in lines:
         m = MAKE_DIRECTIVE.match(line)
         if not m:
-            out.add(cur, False, False)
+            out.add(cur, False)
             continue
         kind, rest = m.group(1), m.group(2)
         if kind in ("ifeq", "ifneq", "ifdef", "ifndef"):
-            vals = {v: _make_value(kind, rest, ENV[v]) for v in VARIANTS}
+            vals = {v: _make_value(kind, rest, ENV[v]) for v in EVAL}
             stack.append([cur, dict(vals)])
-            out.add(cur, False, True)
+            out.add(cur, True)
             cur = _live(vals, cur)
         elif kind == "else" and stack:
             parent, taken = stack[-1]
             inner = MAKE_DIRECTIVE.match(rest.strip())
             if inner and inner.group(1) in ("ifeq", "ifneq", "ifdef", "ifndef"):
-                vals = {v: _make_value(inner.group(1), inner.group(2), ENV[v]) for v in VARIANTS}
+                vals = {v: _make_value(inner.group(1), inner.group(2), ENV[v]) for v in EVAL}
             else:
-                vals = {v: True for v in VARIANTS}
-            out.add(parent, False, True)
+                vals = {v: True for v in EVAL}
+            out.add(parent, True)
             cur = _live(vals, parent, taken)
-            for v in VARIANTS:
+            for v in EVAL:
                 taken[v] = t_or(taken[v], vals[v])
         elif kind == "endif" and stack:
             parent, _ = stack.pop()
-            out.add(parent, False, True)
+            out.add(parent, True)
             cur = parent
         else:
-            out.add(cur, False, True)
+            out.add(cur, True)
     return out
 
 
@@ -541,7 +552,7 @@ def presets_regions(lines: list) -> RegionMap:
                 opens.pop()
         named = [n for n in inside if n]
         win = bool(named) and named[-1].startswith("windows-")
-        out.add(WINDOWS if win else ALL, False, False)
+        out.add(WINDOWS | {NO_HIPEP} if win else EVAL_ALL, False)
     return out
 
 
@@ -610,6 +621,16 @@ PLATFORM_NAME = re.compile(
     r"|__has_include")
 GUARD_LINE = re.compile(r"^\s*(#\s*(if|ifdef|ifndef|elif|elifdef|elifndef)\b|(if|elseif)\s*\(|ifeq\b|ifneq\b)",
                         re.I)
+# A removed and an added line this long (comments and spaces dropped) with
+# the same text are one line moved; shorter ones ("}", "break;") are not.
+MOVED_MIN = 8
+# Any conditional line, per language: editing one (an #else or #endif moved,
+# a condition on another macro) can move code into or out of Windows too.
+CONDITIONAL_LINE = {
+    "cpp": re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)\b"),
+    "cmake": re.compile(r"^\s*(if|elseif|else|endif)\s*\(", re.I),
+    "make": re.compile(r"^\s*(ifeq|ifneq|ifdef|ifndef|else|endif)\b"),
+}
 
 
 @dataclass
@@ -674,18 +695,30 @@ def _strip_comment(text: str, lang: str) -> str:
     return re.sub(r"//.*|/\*.*?\*/", "", text)
 
 
-def _membership_changed(old: list, new: list, old_map: RegionMap, new_map: RegionMap) -> list:
+def _unchanged_pairs(old: list, new: list, hunks: list) -> list:
+    """(old index, new index) of the lines the diff leaves alone, 0-based:
+    the lines outside the hunks, in order. If the hunks do not fit the two
+    texts, difflib's alignment instead."""
+    gone = {n for hunk in hunks for side, n, _ in hunk if side == "-"}
+    came = {n for hunk in hunks for side, n, _ in hunk if side == "+"}
+    keep_old = [i for i in range(len(old)) if i + 1 not in gone]
+    keep_new = [j for j in range(len(new)) if j + 1 not in came]
+    if len(keep_old) == len(keep_new) and all(old[i] == new[j] for i, j in zip(keep_old, keep_new)):
+        return list(zip(keep_old, keep_new))
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    return [(a + k, b + k) for a, b, size in matcher.get_matching_blocks() for k in range(size)]
+
+
+def _membership_changed(old: list, new: list, old_map: RegionMap, new_map: RegionMap, hunks: list) -> list:
     """(old line, new line, Windows variants gained or lost) for the lines
     both versions hold whose Windows variants differ (G)."""
     out = []
-    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
-    for a, b, size in matcher.get_matching_blocks():
-        for k in range(size):
-            o, n = old_map.at(a + k + 1), new_map.at(b + k + 1)
-            if o is None or n is None or new_map.directive[b + k + 1] or not new[b + k].strip():
-                continue
-            if (o & WINDOWS) != (n & WINDOWS):
-                out.append((a + k + 1, b + k + 1, (o ^ n) & WINDOWS))
+    for a, b in _unchanged_pairs(old, new, hunks):
+        o, n = old_map.at(a + 1), new_map.at(b + 1)
+        if o is None or n is None or new_map.directive[b + 1] or not new[b].strip():
+            continue
+        if (o & WINDOWS) != (n & WINDOWS):
+            out.append((a + 1, b + 1, (o ^ n) & WINDOWS))
     return out
 
 
@@ -705,6 +738,11 @@ def analyze(path: str, hunks: list, old_lines: Optional[list], new_lines: Option
     forced = kind_of(path) or ("build" if vendored(path) else None)
     hits: list = []
     guard_edited = False
+    # Changed lines by their text, with the Windows variants that compile
+    # them: the same line removed on one side and added on the other is
+    # code moved, which git may show instead of the conditional line.
+    removed: dict = {}
+    added: dict = {}
     for hunk in hunks:
         changed = [t for _, _, t in hunk if _strip_comment(t, lang).strip()]
         build_hunk = bool(changed) and all(BUILD_ONLY_LINE.match(t) for t in changed)
@@ -712,9 +750,14 @@ def analyze(path: str, hunks: list, old_lines: Optional[list], new_lines: Option
             rmap = old_map if side == "-" else new_map
             s = rmap.at(number) if rmap is not None else None
             where = f"{'old' if side == '-' else 'new'}:{number}"
+            key = _strip_comment(text, lang).strip()
+            if s is not None and len(key) >= MOVED_MIN and lang != "presets":
+                (removed if side == "-" else added).setdefault(key, []).append((s & WINDOWS, where))
             if lang != "presets" and GUARD_LINE.match(text) and PLATFORM_NAME.search(text):
                 guard_edited = True
                 continue
+            if lang in CONDITIONAL_LINE and CONDITIONAL_LINE[lang].match(text):
+                guard_edited = True
             if s is not None and not s:
                 continue  # compiled nowhere (#if 0, an unknown dead guard)
             if s is not None and windows_only(s):
@@ -727,11 +770,18 @@ def analyze(path: str, hunks: list, old_lines: Optional[list], new_lines: Option
                 if token:
                     hits.append(Hit(path, "T", WINDOWS, forced or "npu", False, f"{where} {token.group(0)}"))
     if guard_edited and old_map is not None and new_map is not None:
-        moved = _membership_changed(old_lines, new_lines, old_map, new_map)
+        moved = _membership_changed(old_lines, new_lines, old_map, new_map, hunks)
         if moved:
             variants = frozenset().union(*(m[2] for m in moved))
             hits.append(Hit(path, "G", variants, forced or "npu", False,
                             f"old:{moved[0][0]}->new:{moved[0][1]} ({len(moved)} unchanged line(s) moved)"))
+    if not any(h.rule == "G" for h in hits):
+        for key in sorted(removed.keys() & added.keys()):
+            pair = next(((o, n) for o in removed[key] for n in added[key] if o[0] != n[0]), None)
+            if pair:
+                hits.append(Hit(path, "G", pair[0][0] ^ pair[1][0], forced or "npu", False,
+                                f"{pair[0][1]}->{pair[1][1]} (a line moved into or out of Windows)"))
+                break
     return hits
 
 
