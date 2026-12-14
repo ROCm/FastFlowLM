@@ -79,7 +79,7 @@ struct qwen3_rerank_k2_block {
         norm_rows(input_norm);
         k1->pack(k1->x_hidden, x, 0, rows, D);
         PREFILL_PROF_TICK("k2:input_norm+pack");
-        run(kind::QKV, k1->y_qkv, k1->x_hidden, proj_weights);
+        k1->run(kind::QKV, k1->y_qkv, k1->x_hidden, proj_weights);
         PREFILL_PROF_TICK("k2:qkv_gemm");
         split_qkv(rope_rms_weights);
         PREFILL_PROF_TICK("k2:qkv_split+norm+rope");
@@ -88,19 +88,19 @@ struct qwen3_rerank_k2_block {
         }
         PREFILL_PROF_TICK("k2:attention (all prompts)");
         k1->pack(k1->x_attn, attn, 0, rows, desc->DQ);
-        run(kind::O, k1->y_out, k1->x_attn, proj_weights);
+        k1->run(kind::O, k1->y_out, k1->x_attn, proj_weights);
         residual_add(k1->y_out);
         PREFILL_PROF_TICK("k2:o_pack+gemm+residual");
 
         norm_rows(post_attn_norm);
         k1->pack(k1->x_hidden, x, 0, rows, D);
         PREFILL_PROF_TICK("k2:post_attn_norm+pack");
-        run(kind::GATE, k1->y_gate, k1->x_hidden, proj_weights);
-        run(kind::UP, k1->y_up, k1->x_hidden, proj_weights);
+        k1->run(kind::GATE, k1->y_gate, k1->x_hidden, proj_weights);
+        k1->run(kind::UP, k1->y_up, k1->x_hidden, proj_weights);
         PREFILL_PROF_TICK("k2:gate+up_gemm");
         k1->pack_glu(0, rows);
         PREFILL_PROF_TICK("k2:glu_pack");
-        run(kind::DOWN, k1->y_out, k1->x_mlp, proj_weights);
+        k1->run(kind::DOWN, k1->y_out, k1->x_mlp, proj_weights);
         residual_add(k1->y_out);
         PREFILL_PROF_TICK("k2:down_gemm+residual");
     }
@@ -137,12 +137,6 @@ private:
     buffer<bf16> q_mha;
     buffer<bf16> attn_out;
     size_t mha_elems = 0;
-
-    /// a K1 projection; the host read y after the last run, so its lines are flushed before the NPU writes it again
-    void run(qwen3_rerank_k1_block::kind_t kind, buffer<bf16>& y, buffer<uint8_t>& x_packed, buffer<u8>& proj_weights) {
-        y.sync_to_device();
-        k1->run(kind, y, x_packed, proj_weights);
-    }
 
     void norm_rows(buffer<bf16>& weight) {
         const size_t D = desc->D;

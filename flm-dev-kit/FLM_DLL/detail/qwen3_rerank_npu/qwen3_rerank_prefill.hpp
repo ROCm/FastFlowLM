@@ -312,6 +312,8 @@ struct qwen3_rerank_attn_block_prefill_context {
         flm::npu::wait_for_completion(run_k, "run_k");
         this->k.sync_from_device();
 
+        // v, o, gate and up were read by the host last layer: flush them before the NPU rewrites them
+        this->v.sync_to_device();
         auto run_v = this->v_proj.create_run(this->v, common_bufs->x, qkv_weights);
         run_v.start();
         for (int ll = 0; ll < s.L_in; ll++) {
@@ -332,6 +334,7 @@ struct qwen3_rerank_attn_block_prefill_context {
         this->attn_out.sync_from_device();
         PREFILL_PROF_TICK("attn:mha");
 
+        common_bufs->o.sync_to_device();
         this->o_proj(common_bufs->o, this->attn_out, o_weights);
         common_bufs->o.sync_from_device();
         PREFILL_PROF_TICK("attn:o_proj");
@@ -441,9 +444,11 @@ struct qwen3_rerank_mlp_prefill_context {
     /// @brief Runs the mlp block; the result lands in common_bufs->o.
     buffer<bf16> forward(buffer<bf16>& gate_weights, buffer<bf16>& up_weights, buffer<bf16>& down_weights) {
         PREFILL_PROF_INIT();
+        this->gate.sync_to_device();
         this->gate_proj(this->gate, common_bufs->x, gate_weights);
         this->gate.sync_from_device();
 
+        this->up.sync_to_device();
         this->up_proj(this->up, common_bufs->x, up_weights);
         this->up.sync_from_device();
         PREFILL_PROF_TICK("mlp:gate+up_proj");

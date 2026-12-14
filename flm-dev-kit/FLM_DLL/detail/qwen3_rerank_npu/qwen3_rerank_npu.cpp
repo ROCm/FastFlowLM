@@ -148,6 +148,8 @@ buffer<bf16> qwen3_rerank_npu::Impl::forward(int ids)
         }
     }
 
+    // the host read the logits of the last call: flush them before the NPU rewrites them
+    this->logits.sync_to_device();
     this->lm_head_run.start();
     this->set_context_length(this->current_context_length + 1);
     flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
@@ -329,6 +331,8 @@ buffer<bf16> qwen3_rerank_npu::Impl::get_logits(buffer<bf16> &predict)
 {
     memcpy(this->x.data(), predict.data(), desc.D * sizeof(bf16));
     this->x.sync_to_device();
+    // the host read the logits of the last call: flush them before the NPU rewrites them
+    this->logits.sync_to_device();
     this->lm_head_run.start();
     flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
     this->logits.sync_from_device();

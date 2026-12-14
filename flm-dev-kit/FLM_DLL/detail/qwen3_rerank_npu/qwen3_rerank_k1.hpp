@@ -88,8 +88,10 @@ struct qwen3_rerank_k1_block {
         x_mlp.sync_to_device();
     }
 
-    /// One projection: Y = act(X W^T), then Y is read back to the host.
+    /// One projection: Y = act(X W^T), then Y is read back to the host.  The host read Y after its last run, so its lines are
+    /// flushed before the NPU writes it again (else the read-back can return a stale first cache line).
     void run(kind_t kind, buffer<bf16>& y, buffer<uint8_t>& x, buffer<u8>& proj_weights) {
+        y.sync_to_device();
         apps[kind](y, x, proj_weights);
         y.sync_from_device();
     }
