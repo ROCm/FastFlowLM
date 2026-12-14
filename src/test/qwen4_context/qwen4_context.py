@@ -714,20 +714,29 @@ class OwnedServer:
                 self.logfile.close()
 
 
-def request(server, port, path, body, stream=False):
+def request(server, port, path, body, stream=False, *, response_capture=None):
+    def record(event, value):
+        if response_capture is not None:
+            response_capture(event, value)
+
     server.check()
     start = time.monotonic()
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=server.timeout * 2)
     try:
-        connection.request("POST", path, body=json.dumps(body).encode(), headers={
+        payload_bytes = json.dumps(body).encode()
+        record("request", payload_bytes)
+        connection.request("POST", path, body=payload_bytes, headers={
             "Content-Type": "application/json", "Connection": "close"})
         response = connection.getresponse()
-        if stream and response.status == 200 and response.getheader("Content-Type", "").startswith("text/event-stream"):
+        content_type = response.getheader("Content-Type", "")
+        record("http", {"status": response.status, "content_type": content_type})
+        if stream and response.status == 200 and content_type.startswith("text/event-stream"):
             def lines():
                 while True:
                     line = response.readline(1024 * 1024)
                     if not line:
                         break
+                    record("body", line)
                     if len(line) >= 1024 * 1024:
                         raise Problem("malformed_response", "oversized SSE line")
                     server.check()
@@ -735,6 +744,7 @@ def request(server, port, path, body, stream=False):
 
             return read_stream(lines(), start, first_token=lambda: server.set_stage("decode"))
         data = response.read(8 * 1024 * 1024 + 1)
+        record("body", data)
         server.check()
         if len(data) > 8 * 1024 * 1024:
             raise Problem("malformed_response", "oversized JSON response")
@@ -750,6 +760,8 @@ def request(server, port, path, body, stream=False):
         server.check()
         raise Problem("timeout", f"HTTP timed out during {server.stage}") from exc
     except (OSError, http.client.HTTPException, ValueError) as exc:
+        if isinstance(exc, http.client.IncompleteRead):
+            record("body", exc.partial)
         server.check()
         raise Problem("malformed_response", f"incomplete HTTP or invalid JSON during {server.stage}") from exc
     finally:
@@ -787,9 +799,10 @@ def payload(tag, text):
                                         {"role": "user", "content": text}], "think": SAMPLING["think"]}
 
 
-def completion(server, port, prompt, seed, budget):
+def completion(server, port, prompt, seed, budget, *, response_capture=None):
     return request(server, port, "/v1/chat/completions", {**prompt, **SAMPLING, "seed": seed,
-                   "max_tokens": budget, "stream": True, "stream_options": {"include_usage": True}}, stream=True)
+                   "max_tokens": budget, "stream": True, "stream_options": {"include_usage": True}}, stream=True,
+                   **({"response_capture": response_capture} if response_capture is not None else {}))
 
 
 def pinned_prompt_renderer(target):

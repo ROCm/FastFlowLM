@@ -99,6 +99,29 @@ For exactly one cold code pair, use `--repetitions 1 --workload code
 the owned server's raw stdout/stderr per executed case in the output directory;
 keep those logs private because they can contain local paths and prompt data.
 
+### Private synthetic retrieval diagnostics
+
+Synthetic retrieval drivers can opt in through
+[`run_synthetic()`](retrieval_diagnostics.py), passing their pinned prompt
+builder and tokenizer loader. It runs only one cold workload at a time (omit
+`--warm`, set `--no-boundaries` and one `--workload`). Keep the normal artifact,
+reservation, and telemetry checks. The default CLI never enables this capture.
+
+Each submitted retrieval completion writes a private case directory under the
+requested output directory. It contains the exact API request bytes, case and
+expected-answer metadata, response body bytes read from HTTP, decoded visible
+text, and strict evaluation and qualification records. Body bytes received
+before a stream or transport error are retained. The parsed answer is not
+repaired: only a JSON array with the expected number of elements is scored and
+each value is compared exactly. A missing finish, usage, or stream terminator
+does not become a pass, even if the partial text would score correctly. Host
+contamination is recorded separately from collection and scoring. Any token
+probabilities exposed by the response are retained; the capture does not
+request them or change generation settings. Keep diagnostic outputs for
+synthetic cases only and outside commits, along with raw logs and telemetry.
+
+### Pinned prompt rendering
+
 Some shipped frontends do not implement prompt diagnostics. For the fixed
 text-only workload, `--allow-pinned-template` permits offline rendering with
 Jinja2 only when the server explicitly returns HTTP 501 for missing frontend
