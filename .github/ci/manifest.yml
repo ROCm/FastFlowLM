@@ -389,7 +389,8 @@ quarantine: []
 # old and new behaviour) with its deadline. Observed for at most two weeks
 # from activation (the day it merged), then the old path is kept at most
 # two more weeks as the rollback and deleted. ci/test_switches.py fails
-# once today is past delete_by, and fails on a vars.X a workflow reads that
+# once the commit under test is dated past delete_by (warning a week
+# before), and fails on a vars.X a workflow reads that
 # is in neither this list nor variables: below. A later delete_by needs a
 # pull request a code owner approves. CI_MQ_LIVE is the one exception: its
 # dates follow the merge queue's P6 exit criteria, so they are null until
@@ -407,6 +408,17 @@ switches:
     values: ["off", "on"]
     default: "on"
     legacy: "off"
+    activated: "2026-12-14"
+    observe_until: "2026-12-28"
+    delete_by: "2027-01-11"
+    owner: zaneni6
+  # The manifest selector's shadow run in Build and Test's changes job
+  # (P4). legacy skips it; the cutover adds "manifest" (the selector
+  # decides) and changes.py goes by delete_by.
+  CI_SELECTOR:
+    values: [legacy, shadow]
+    default: shadow
+    legacy: legacy
     activated: "2026-12-14"
     observe_until: "2026-12-28"
     delete_by: "2027-01-11"

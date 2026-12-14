@@ -336,8 +336,10 @@ jobs:
       # the same diff as detect-changes. It writes to the step summary the
       # outputs where it and changes.py differ, the rule each changed file
       # took and its Windows overlay. No step reads its answer, and it never
-      # fails the job.
+      # fails the job. vars.CI_SELECTOR=legacy turns it off (a D7 switch:
+      # .github/ci/manifest.yml switches: has its dates).
       - name: Manifest selector (shadow)
+        if: vars.CI_SELECTOR != 'legacy'
         continue-on-error: true
         timeout-minutes: 5
         env:

@@ -12,8 +12,11 @@ more as the rollback, then deleted. These tests fail:
     cannot slip in unregistered;
   - when a registered switch lacks a field, has dates out of order or
     beyond the four weeks, or is read by no workflow (stale);
-  - once today is past a switch's delete_by: delete the old path and the
-    switch, or move the date in a pull request a code owner approves.
+  - once the commit under test is dated past a switch's delete_by: delete
+    the old path and the switch, or move the date in a pull request a code
+    owner approves. The commit's date, not today's: an old commit or tag
+    (a hotfix release) stays buildable, and every new pull request, push
+    and nightly fails. A week before, the run prints a ::warning::.
 CI_MQ_LIVE alone has no dates yet (null, with a note): they follow the merge
 queue's P6 exit criteria.
 """
@@ -22,6 +25,7 @@ from __future__ import annotations
 
 import datetime
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -36,6 +40,7 @@ FIELDS = {"values", "default", "legacy", "activated", "observe_until", "delete_b
 DATELESS = {"CI_MQ_LIVE"}
 OBSERVE_DAYS = 14
 LIFETIME_DAYS = 28
+WARN_DAYS = 7
 VARS = re.compile(r"\bvars\.([A-Z][A-Z0-9_]*)\b")
 
 
@@ -56,6 +61,31 @@ def variables_read() -> dict:
 
 def date(text) -> datetime.date:
     return datetime.date.fromisoformat(text)
+
+
+def commit_date(repo: Path = REPO) -> datetime.date:
+    """The committer date of HEAD (a pull request's merge ref is made when
+    the run starts); today when git cannot say."""
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%cs", "HEAD"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        return date(out)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return datetime.date.today()
+
+
+def overdue(switches: dict, on: datetime.date) -> tuple:
+    """(overdue, due within WARN_DAYS) switch names on a date."""
+    late, soon = [], []
+    for name, s in switches.items():
+        if s.get("delete_by") is None:
+            continue
+        left = (date(s["delete_by"]) - on).days
+        if left < 0:
+            late.append(name)
+        elif left <= WARN_DAYS:
+            soon.append(name)
+    return late, soon
 
 
 class Switches(unittest.TestCase):
@@ -104,14 +134,27 @@ class Switches(unittest.TestCase):
         self.assertLessEqual(dateless, DATELESS)
 
     def test_deadlines(self):
-        today = datetime.date.today()
-        for name, s in self.switches.items():
-            if s.get("delete_by") is None:
-                continue
+        on = commit_date()
+        late, soon = overdue(self.switches, on)
+        for name in soon:
+            s = self.switches[name]
+            print(f"::warning file=.github/ci/manifest.yml::{name} is due for deletion on {s['delete_by']}: "
+                  f"delete its old path ({s['legacy']}) and the switch before then, or move delete_by in a "
+                  "reviewed pull request")
+        for name in late:
+            s = self.switches[name]
             with self.subTest(switch=name):
-                self.assertLessEqual(today, date(s["delete_by"]),
-                                     f"{name} was due for deletion on {s['delete_by']}: delete its old path "
-                                     f"({s['legacy']}) and the switch, or move delete_by in a reviewed pull request")
+                self.fail(f"{name} was due for deletion on {s['delete_by']} (this commit is dated {on}): delete "
+                          f"its old path ({s['legacy']}) and the switch, or move delete_by in a reviewed pull "
+                          "request (.github/ci/manifest.yml switches:)")
+
+    def test_overdue_by_commit_date(self):
+        switches = {"A": {"delete_by": "2027-01-11"}, "B": {"delete_by": None}}
+        self.assertEqual(overdue(switches, date("2027-01-03")), ([], []))
+        self.assertEqual(overdue(switches, date("2027-01-04")), ([], ["A"]))
+        self.assertEqual(overdue(switches, date("2027-01-11")), ([], ["A"]))
+        self.assertEqual(overdue(switches, date("2027-01-12")), (["A"], []))
+        self.assertIsInstance(commit_date(), datetime.date)
 
     def test_the_scan_finds_a_switch(self):
         self.assertEqual(VARS.findall("a: ${{ vars.FLM_CASE_TIERS == 'off' }} vars.id"), ["FLM_CASE_TIERS"])
