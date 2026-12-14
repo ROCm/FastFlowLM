@@ -33,8 +33,12 @@ the check's subject lives: "model" (the default), "family", or "once" for a
 check of the server that one model per job covers, which runs once per job
 once the merge queue is live. The tier gates nothing on the install and
 full tiers, whose own selection (plan.py, the suites' install checks) is
-unchanged. A case other than core calls case.gate() first, which ends it
-unrecorded when this run does not select it:
+unchanged. A model the change adds (--required-models) runs every case,
+whatever its tier: its own pull request is where it is tested in full.
+--case-tiers off (the repository variable FLM_CASE_TIERS, the rollback
+switch) turns the selection off, and every tier runs every case its suites
+reach, as before tiers. A case other than core calls case.gate() first,
+which ends it unrecorded when this run does not select it:
 
     with ctx.case("chat", "non-stream", model, tier="variant") as case:
         case.gate()
@@ -182,9 +186,9 @@ class Case:
         The first statement of every case that is not core: a with block
         cannot skip its own body, so the case leaves it this way.
         """
-        if not self.ctx.selects(self.tier, self.suite, self.sensitive):
+        if not self.ctx.selects(self.tier, self.suite, self.sensitive, self.model):
             raise NotSelected(f"{self.tier} tier")
-        if self.scope == "once" and self.ctx.once_only():
+        if self.scope == "once" and self.ctx.once_only() and not self.ctx.added(self.model):
             key = (self.suite, self.name)
             if key in self.ctx.ran_once:
                 raise NotSelected("scope once: ran with an earlier model")
@@ -257,10 +261,13 @@ class Context:
                  out_dir: Path, request_timeout: float, port: int | None = None,
                  verbose: bool = False,
                  model_extensions: list[str] | None = None,
-                 sensitive: tuple = (), mq_live: bool = False, primary: bool = False):
+                 sensitive: tuple = (), mq_live: bool = False, primary: bool = False,
+                 case_tiers: bool = True):
         self.flm_bin = flm_bin
         self.label = label
         self.tier = tier
+        # The rollback switch (FLM_CASE_TIERS): off, every case runs (see selects()).
+        self.case_tiers = case_tiers
         # Which cases the pr tier selects beyond core (see selects()).
         self.sensitive = set(sensitive)
         self.mq_live = mq_live
@@ -304,20 +311,23 @@ class Context:
         return Case(self, suite, name, model, server, tier=tier, scope=scope,
                     sensitive=sensitive, os_reviewed=os_reviewed, guards=guards)
 
-    def selects(self, tier: str, suite: str = "", sensitive: tuple = ()) -> bool:
+    def selects(self, tier: str, suite: str = "", sensitive: tuple = (),
+                model: str = "") -> bool:
         """Whether this run runs a case of this tier (see the module docstring).
 
-        Only the pr tier selects by case: the install and full tiers run
-        every case their suites reach. On the pr tier core always runs; a
-        case sensitive to what --sensitive names runs whatever its tier
-        (the selector does not depend on --mq-live); variant runs on every
-        job until the merge queue is live, then on the primary variant's
-        only; full runs only in a suite this run asks for in full (asr on
-        --asr-full).
+        Only the pr tier selects by case, and only with the case tiers on
+        (--case-tiers): the install and full tiers run every case their
+        suites reach. On the pr tier core always runs, and so does every
+        case of a model the change adds; a case sensitive to what
+        --sensitive names runs whatever its tier (the selector does not
+        depend on --mq-live); variant runs on every job until the merge
+        queue is live, then on the primary variant's only; full runs only
+        in a suite this run asks for in full (asr on --asr-full).
         """
         if tier not in CASE_TIERS:
             raise ValueError(f"tier {tier!r} is not one of {', '.join(CASE_TIERS)}")
-        if self.tier != "pr" or tier == "core" or suite in self.full_suites:
+        if (not self.case_tiers or self.tier != "pr" or tier == "core"
+                or suite in self.full_suites or self.added(model)):
             return True
         if self.sensitive & set(sensitive):
             return True
@@ -325,10 +335,21 @@ class Context:
             return not self.mq_live or self.primary
         return False
 
+    def added(self, model: str) -> bool:
+        """Whether the change adds this model (--required-models)."""
+        return bool(model) and self.plan is not None and model in self.plan.required
+
+    def runs_full(self, suite: str) -> bool:
+        """Whether a suite runs its full-tier extras that are not cases
+        (chat's reject sweep and photo models): off the pr tier, or in a
+        suite asked for in full. The rollback switch does not change it,
+        since these checks were tier checks before the case tiers."""
+        return self.tier != "pr" or suite in self.full_suites
+
     def once_only(self) -> bool:
         """Whether a scope-once case runs with the first model only: the pr
-        tier's, once the merge queue is live."""
-        return self.tier == "pr" and self.mq_live
+        tier's, once the merge queue is live and the case tiers are on."""
+        return self.case_tiers and self.tier == "pr" and self.mq_live
 
     def record(self, result: Result) -> None:
         # A known failure is kept as a WARN copy: the caller's Result (a
@@ -449,7 +470,7 @@ class Context:
             "seconds": round(seconds, 1),
             "counts": counts,
             "selection": {"sensitive": sorted(self.sensitive), "mq_live": self.mq_live,
-                          "primary": self.primary},
+                          "primary": self.primary, "case_tiers": self.case_tiers},
             "results": [asdict(r) for r in self.results],
             # The cases the tier left out (Case.gate), for a reader asking where one went.
             "deselected": self.deselected,

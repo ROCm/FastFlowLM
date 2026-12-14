@@ -221,8 +221,14 @@ concurrency:
 # it is, the pr tier runs the variant cases on every NPU job; after, on the
 # primary variant's only (npu_test/harness.py). An environment variable, so
 # the npu-test action, which cannot read vars, sees it.
+#
+# FLM_CASE_TIERS is the case tiers' rollback switch (repository variable;
+# unset is on): "off" runs every case on the pr tier too, as before the
+# tiers. Values off|on, default on, legacy off; observed for two weeks from
+# the day it is merged, then deleted with the off path two weeks after that.
 env:
   CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}
+  FLM_CASE_TIERS: ${{ vars.FLM_CASE_TIERS == 'off' && 'off' || 'on' }}
 
 jobs:
   changes:

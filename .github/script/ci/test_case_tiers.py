@@ -34,6 +34,7 @@ import tempfile
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -326,7 +327,8 @@ class Selection(unittest.TestCase):
         report = json.loads(ctx.write_report(["s"], 1.0).read_text(encoding="utf-8"))
         self.assertEqual(len(report["deselected"]), 1)
         self.assertEqual(report["results"][0]["tier"], "core")
-        self.assertEqual(report["selection"], {"sensitive": [], "mq_live": False, "primary": False})
+        self.assertEqual(report["selection"], {"sensitive": [], "mq_live": False, "primary": False,
+                                               "case_tiers": True})
         self.assertIn("1 cases left to another tier", harness.render_markdown(report))
 
     def test_bad_tags_are_refused(self):
@@ -340,16 +342,41 @@ class Selection(unittest.TestCase):
 
     def test_the_folded_tier_checks_match_the_old_ones(self):
         """chat's reject-model and vision-photo checks moved from `ctx.tier != "pr"` to
-        ctx.selects("full", ...): the same answer on every tier with no selector given."""
+        ctx.runs_full(...): the same answer on every tier, whatever the switches."""
         for tier in ("install", "pr", "full"):
             for mq_live in (False, True):
-                self.assertEqual(self.ctx(tier, mq_live=mq_live).selects("full", "chat"), tier != "pr")
+                for case_tiers in (False, True):
+                    ctx = self.ctx(tier, mq_live=mq_live, case_tiers=case_tiers)
+                    self.assertEqual(ctx.runs_full("chat"), tier != "pr")
+
+    def test_the_rollback_switch_runs_every_case(self):
+        """--case-tiers off (FLM_CASE_TIERS): the pr tier runs every case, as before tiers."""
+        for mq_live in (False, True):
+            ctx = self.ctx(mq_live=mq_live, case_tiers=False)
+            self.assertEqual({self.run_case(ctx, t) for t in harness.CASE_TIERS}, {harness.PASS})
+            self.assertEqual({self.run_case(ctx, "core", "once", model=m) for m in "abc"},
+                             {harness.PASS})
+
+    def test_a_model_the_change_adds_runs_every_case(self):
+        """Its own pull request tests a new model in full (--required-models)."""
+        ctx = self.ctx(mq_live=True)
+        ctx.plan = SimpleNamespace(required=["new:1b"])
+        self.assertEqual({self.run_case(ctx, t, model="new:1b") for t in harness.CASE_TIERS},
+                         {harness.PASS})
+        self.assertEqual([self.run_case(ctx, "core", "once", model=m) for m in ("old", "new:1b")],
+                         [harness.PASS, harness.PASS])
+        self.assertEqual(self.run_case(ctx, "full", model="old:1b"), "deselected")
 
     def test_run_arguments(self):
         from npu_test import run
         with mock.patch.dict(os.environ, {"CI_MQ_LIVE": ""}):
             args = run.parse_args(["--label", "x"])
         self.assertEqual((args.sensitive, args.mq_live, args.primary_variant), ((), "false", False))
+        with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": ""}):
+            self.assertEqual(run.parse_args(["--label", "x"]).case_tiers, "on")
+        with mock.patch.dict(os.environ, {"FLM_CASE_TIERS": "off"}):
+            self.assertEqual(run.parse_args(["--label", "x"]).case_tiers, "off")
+            self.assertEqual(run.parse_args(["--label", "x", "--case-tiers", "on"]).case_tiers, "on")
         with mock.patch.dict(os.environ, {"CI_MQ_LIVE": "true"}):
             self.assertEqual(run.parse_args(["--label", "x"]).mq_live, "true")
             self.assertEqual(run.parse_args(["--label", "x", "--mq-live", "false"]).mq_live, "false")
@@ -367,17 +394,23 @@ class Plumbing(unittest.TestCase):
         self.workflow = (REPO / ".github/workflows/build-and-test.yml").read_text(encoding="utf-8")
 
     def test_the_action_passes_each_option_on_both_systems(self):
-        for name in ("sensitive:", "primary-variant:", "mq-live:"):
+        for name in ("sensitive:", "primary-variant:", "mq-live:", "case-tiers:"):
             self.assertIn(f"\n  {name}\n", self.action)
         self.assertEqual(self.action.count("MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}"), 2)
+        self.assertEqual(
+            self.action.count("CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}"), 2)
         for option in ('--sensitive "${SENSITIVE}"', "--primary-variant)", "--mq-live true",
-                       '"--sensitive=$env:SENSITIVE"', "'--primary-variant'", "'--mq-live=true'"):
+                       '"--sensitive=$env:SENSITIVE"', "'--primary-variant'", "'--mq-live=true'",
+                       "--case-tiers off)", "'--case-tiers=off'"):
             self.assertIn(option, self.action)
 
     def test_the_switch_and_the_selectors(self):
         """CI_MQ_LIVE from the repository variable, off unless it is "true"; os on
         Windows XRT, runtime on Linux HRX, the primary variant on Linux XRT."""
         self.assertIn("\nenv:\n  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}\n", self.workflow)
+        # The rollback switch: on unless the variable says off.
+        self.assertIn("\n  FLM_CASE_TIERS: ${{ vars.FLM_CASE_TIERS == 'off' && 'off' || 'on' }}\n",
+                      self.workflow)
 
         def with_block(label: str) -> str:
             start = self.workflow.index(f"          label: {label}\n")

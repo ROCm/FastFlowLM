@@ -79,8 +79,8 @@ def run(ctx) -> None:
         return
     # The reject-model checks test the server's routing, not the loaded
     # engine: on the pr tier they run with the first text model and the first
-    # vision model only (a run that selects the full tier runs them with
-    # every model).
+    # vision model only (a run that takes the full tier's extras,
+    # ctx.runs_full(), runs them with every model).
     rejected: set = set()
     try:
         with ctx.server("chat") as server:
@@ -176,7 +176,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
     if crashed():
         return
     kind = "vision" if model.vlm else "text"
-    if ctx.selects("full", NAME) or kind not in rejected:
+    if ctx.runs_full(NAME) or kind not in rejected:
         rejected.add(kind)
         _reject_non_generation_models(ctx, server, model.id)
 
@@ -305,7 +305,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
         return
     with ctx.case(NAME, "vision-photo", model.id, server, tier="variant") as case:
         case.gate()
-        if (not ctx.selects("full", NAME) and model.family in PR_NO_PHOTO_FAMILIES
+        if (not ctx.runs_full(NAME) and model.family in PR_NO_PHOTO_FAMILIES
                 and model.family not in ctx.plan.families):
             skip("pr tier: the photo case of this family runs nightly (vision and vision-stale ran)")
         reply = chat([_image_message(ctx.asset(PHOTO), PHOTO_PROMPT)], TURN_TOKENS)

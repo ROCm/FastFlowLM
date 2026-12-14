@@ -72,6 +72,14 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--primary-variant", action="store_true",
                         help="This job is the primary variant (Linux XRT), which runs the "
                              "variant cases on the pr tier once the merge queue is live.")
+    # The rollback switch of the case tiers (registered switch FLM_CASE_TIERS:
+    # values off|on, default on, legacy off; observed for two weeks from the
+    # day it is merged, deleted with the off path two weeks after that).
+    parser.add_argument("--case-tiers", choices=("on", "off"),
+                        default="off" if os.environ.get("FLM_CASE_TIERS") == "off" else "on",
+                        help="off runs every case on the pr tier too, as before the case "
+                             "tiers: the rollback switch, the repository variable "
+                             "FLM_CASE_TIERS (default: $FLM_CASE_TIERS, else on).")
     parser.add_argument("--required-models", default="",
                         help="Comma-separated model ids the change adds (with --backend: "
                              "gives new weights). Every tier tests them, they are downloaded "
@@ -198,7 +206,8 @@ def main(argv=None) -> int:
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,
                   model_extensions=args.model_extension, sensitive=args.sensitive,
-                  mq_live=args.mq_live == "true", primary=args.primary_variant)
+                  mq_live=args.mq_live == "true", primary=args.primary_variant,
+                  case_tiers=args.case_tiers == "on")
     ctx.asr_full = args.asr_full or args.tier == "full"
     if args.asr_full:
         # A change to speech recognition runs every asr case, the full tier's too.
@@ -211,6 +220,7 @@ def main(argv=None) -> int:
           + (f", sensitive: {', '.join(args.sensitive)}" if args.sensitive else "")
           + (", merge queue live" if args.mq_live == "true" else "")
           + (", primary variant" if args.primary_variant else "")
+          + (", case tiers off" if args.case_tiers == "off" else "")
           + (f", backend: {args.backend}" if args.backend else "")
           + (f", new models: {', '.join(required)}" if required else ""))
     try:
