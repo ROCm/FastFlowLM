@@ -11,6 +11,7 @@ Here rather than beside the scripts so the changes job's
 """
 from __future__ import annotations
 
+import fnmatch
 import io
 import json
 import os
@@ -33,6 +34,7 @@ import report  # noqa: E402
 import resolve  # noqa: E402
 import score_anls  # noqa: E402
 import select_models  # noqa: E402
+import devkit_bench_select  # noqa: E402  (.github/script/ci, on the path through select_models)
 
 REPO = Path(__file__).resolve().parents[3]
 SHA_A = "a" * 40
@@ -485,6 +487,245 @@ class SelectModels(unittest.TestCase):
         # in: no 8.7 GB dflash draft ahead of the sub-1 GB models.
         footprints = [float(catalog[m["model"]].get("footprint") or 0) for m in res["models"]]
         self.assertLess(max(footprints), 2.0, res["models"])
+
+
+SEL_CATALOG = {"models": {
+    "lfm3": {"1.7b": {"footprint": 1.7, "details": {"family": "lfm3"}}},
+    "lfm3-dspark": {"1.7b": {"footprint": 2.0, "details": {"family": "lfm3-dspark"}}},
+    "d1": {"2b": {"footprint": 2.0, "details": {"family": "d1"}}},
+    "qwen3": {"0.6b": {"footprint": 0.6, "details": {"family": "qwen3"}},
+              "8b": {"footprint": 8.0, "details": {"family": "qwen3"}}},
+    "qwen3-it": {"4b": {"footprint": 4.0, "details": {"family": "qwen3-it"}}},
+    "d3": {"nano": {"footprint": 1.0, "details": {"family": "d3"}}},
+    "llama3.2": {"1b": {"footprint": 1.0, "details": {"family": "llama3"}}},
+}}
+SEL_ENGINES = {"shared": ["gemm"], "engines": {
+    "lfm3_npu": {"families": ["lfm3", "lfm3-dspark", "d1"], "models": ["lfm3:1.7b", "lfm3-dspark:1.7b", "d1:2b"]},
+    "qwen3_npu": {"families": ["qwen3", "qwen3-it"], "models": ["qwen3:0.6b", "qwen3:8b", "qwen3-it:4b"]},
+    "d3_npu": {"families": ["d3"], "models": ["d3:nano"], "uses": ["qwen3_npu"]},
+    "llama_npu": {"families": ["llama3"], "models": ["llama3.2:1b"]},
+}}
+SEL_UNITS = {"units": {
+    "LiquidAI/lfm3_layer": {"model_types": [], "artifacts": ["xclbins-LiquidAI_lfm3_layer"]},
+    "LiquidAI/d1_switches": {"model_types": [], "artifacts": ["xclbins-LiquidAI_d1_switches"]},
+    "Qwen3/layer": {"model_types": ["A", "B"]},
+    "MM/host7": {"model_types": [], "artifacts": ["xclbins-MM_host7"]},
+}}
+SEL_ASSIGNMENT = {"models": {
+    "lfm3:1.7b": {"kernels": {"layer.xclbin": "xclbins-LiquidAI_lfm3_layer", "mm.xclbin": "xclbins-MM_host7"}},
+    "lfm3-dspark:1.7b": {"kernels": {"layer.xclbin": "xclbins-LiquidAI_lfm3_layer"}},
+    "d1:2b": {"kernels": {"sw.xclbin": "xclbins-LiquidAI_d1_switches"}},
+    "qwen3:0.6b": {"kernels": {"layer.xclbin": "xclbins-Qwen3_layer_A", "mm.xclbin": "xclbins-MM_host7"}},
+    "qwen3:8b": {"kernels": {"layer.xclbin": "xclbins-Qwen3_layer_A"}},
+    "d3:nano": {"kernels": {"layer.xclbin": "xclbins-Qwen3_layer_B"}},
+    "llama3.2:1b": {"kernels": {"mm.xclbin": "xclbins-MM_host7"}},
+}}
+LFM3_MAKEFILE = """SPEC_SOURCES := verify/lfm3_verify.cpp speculate/dspark_draft.cpp
+SOURCES = $(wildcard *.cpp)
+
+all: directories $(TARGET)
+\tcp $(TARGET) $(FINAL_LIB_DIR)
+
+$(TARGET): $(SOURCES) $(SPEC_OBJECTS) | directories
+\t$(CXX) $(LIB_FLAGS) -o $@ $^ $(LDFLAGS)
+
+# Host harness (tools/lfm3_engine_run.cpp)
+harness: all
+\t$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/lfm3_engine_run tools/lfm3_engine_run.cpp \\
+\t\t-L$(LIB_DIR) -llfm3_npu $(LDFLAGS)
+\t$(CXX) $(CXX_FLAGS) -o $(BIN_DIR)/d1_engine_run tools/d1_engine_run.cpp \\
+\t\t-L$(LIB_DIR) -llfm3_npu $(LDFLAGS)
+
+.PHONY: all clean harness
+"""
+
+
+class SelGit:
+    """Stands in for changes.Git: base and head file contents and one
+    file's -U0 diff."""
+
+    def __init__(self, base=None, head=None, diffs=None):
+        self.sides = {"base": base or {}, "head": head or {}}
+        self.diffs = diffs or {}
+
+    def show(self, side, path):
+        return self.sides[side].get(path)
+
+    def diff_u0(self, path):
+        return self.diffs.get(path)
+
+
+class BenchSelect(unittest.TestCase):
+    """devkit_bench_select.py: a model's own code benches that model; shared
+    code alone benches nothing."""
+
+    DLL = "flm-dev-kit/FLM_DLL/"
+    XCL = "flm-dev-kit/FLM_Xclbin/"
+
+    def maps(self, **over) -> dict:
+        maps = {"src/model_list.json": SEL_CATALOG, f"{self.DLL}engines.json": SEL_ENGINES,
+                f"{self.XCL}build_units.json": SEL_UNITS, f"{self.XCL}kernel_assignment.json": SEL_ASSIGNMENT}
+        maps.update(over)
+        return {k: v if isinstance(v, str) else json.dumps(v) for k, v in maps.items()}
+
+    def select(self, *files, base=None, head=None, diffs=None):
+        git = SelGit(base=self.maps(**(base or {})), head=self.maps(**(head or {})), diffs=diffs)
+        return devkit_bench_select.select(list(files), devkit_bench_select.Sources(git))
+
+    def test_shared_code_alone_benches_nothing(self):
+        s = self.select(f"{self.DLL}detail/gemm/gemm.cpp", f"{self.DLL}include/npu_utils/npu_cmd.hpp",
+                        f"{self.DLL}build.sh", f"{self.XCL}MM/host7/kernel.cc")
+        self.assertTrue(s.known)
+        self.assertEqual((s.bench, s.metric_ts), ([], set()))
+        self.assertTrue(s.shared_only())
+        self.assertIn("MM/host7", s.shared)
+
+    def test_own_engine_code_benches_one_model_per_family(self):
+        s = self.select(f"{self.DLL}detail/qwen3_npu/qwen3_npu.cpp")
+        self.assertEqual(s.bench, ["qwen3:0.6b", "qwen3-it:4b"])
+        # Beside shared code too; engines using qwen3_npu (d3_npu) are not benched.
+        s = self.select(f"{self.DLL}detail/qwen3_npu/qwen3_npu.cpp", f"{self.DLL}detail/gemm/gemm.cpp")
+        self.assertEqual(s.bench, ["qwen3:0.6b", "qwen3-it:4b"])
+        self.assertFalse(s.shared_only())
+        self.assertEqual(s.metric_ts, set())
+
+    def test_family_files_and_speculative_dirs(self):
+        s = self.select(f"{self.DLL}detail/lfm3_npu/speculate/dspark_draft.cpp")
+        self.assertEqual(s.bench, ["lfm3-dspark:1.7b"])
+        s = self.select(f"{self.DLL}detail/lfm3_npu/d1_npu.cpp")
+        self.assertEqual((s.bench, s.metric_ts), ([], {"d1"}))
+        self.assertFalse(s.shared_only())
+        s = self.select(f"{self.DLL}detail/lfm3_npu/lfm3_npu.cpp")
+        self.assertEqual((s.bench, s.metric_ts), (["lfm3:1.7b", "lfm3-dspark:1.7b"], {"d1"}))
+
+    def test_headers(self):
+        s = self.select(f"{self.DLL}include/models/d1/d1_npu.hpp")
+        self.assertEqual((s.bench, s.metric_ts), ([], {"d1"}))
+        s = self.select(f"{self.DLL}include/models/qwen3/qwen3_npu.hpp")
+        self.assertEqual(s.bench, ["qwen3:0.6b", "qwen3-it:4b"])
+        # A header directory no engine owns: unknown, not "every engine".
+        s = self.select(f"{self.DLL}include/models/nova/nova.hpp")
+        self.assertFalse(s.known)
+        self.assertIn("HEADERS", s.reasons[0])
+
+    def test_engines_json_names_added_tags_only(self):
+        path = f"{self.DLL}engines.json"
+        base = json.loads(json.dumps(SEL_ENGINES))
+        base["engines"]["qwen3_npu"]["models"].remove("qwen3:8b")
+        s = self.select(path, base={path: base})
+        self.assertEqual(s.bench, ["qwen3:8b"])
+        base = json.loads(json.dumps(SEL_ENGINES))
+        base["engines"]["d3_npu"]["uses"] = []
+        self.assertEqual(self.select(path, base={path: base}).bench, [])
+        git = SelGit(base={}, head=self.maps())
+        self.assertFalse(devkit_bench_select.select([path], devkit_bench_select.Sources(git)).known)
+
+    def test_kernels_by_lineage(self):
+        # Only lfm3_npu's models use it: the smallest of each family.
+        s = self.select(f"{self.XCL}LiquidAI/lfm3_layer/kernel.cc")
+        self.assertEqual(s.bench, ["lfm3:1.7b", "lfm3-dspark:1.7b"])
+        # d1 only: no bench, its suite's metrics.
+        s = self.select(f"{self.XCL}LiquidAI/d1_switches/sw.cc")
+        self.assertEqual((s.bench, s.metric_ts), ([], {"d1"}))
+        # qwen3_npu and d3_npu (which uses it) are one lineage.
+        s = self.select(f"{self.XCL}Qwen3/layer/kernel.cc")
+        self.assertEqual((s.bench, s.metric_ts), (["qwen3:0.6b"], {"d3"}))
+        # A directory above the units: every unit below; across lineages, shared.
+        s = self.select(f"{self.XCL}LiquidAI/common.mk")
+        self.assertEqual(s.bench, ["lfm3:1.7b", "lfm3-dspark:1.7b"])
+        self.assertEqual(s.metric_ts, {"d1"})
+        # Documentation, host-only code and the RTP lock count as nothing.
+        s = self.select(f"{self.XCL}host_common/x.cpp", f"{self.XCL}rtp_addresses.lock.txt")
+        self.assertEqual((s.bench, s.shared), ([], []))
+
+    def test_assignment_and_build_units(self):
+        ka, bu = f"{self.XCL}kernel_assignment.json", f"{self.XCL}build_units.json"
+        base = json.loads(json.dumps(SEL_ASSIGNMENT))
+        base["models"]["qwen3:8b"]["kernels"]["layer.xclbin"] = "xclbins-Qwen3_layer_B"
+        self.assertEqual(self.select(ka, base={ka: base}).bench, ["qwen3:8b"])
+        base = json.loads(json.dumps(SEL_UNITS))
+        base["units"]["MM/host7"]["model_types"] = ["X"]
+        base["units"]["LiquidAI/lfm3_layer"]["model_types"] = ["X"]
+        s = self.select(bu, base={bu: base})
+        self.assertEqual(s.bench, ["lfm3:1.7b", "lfm3-dspark:1.7b"])
+        self.assertEqual(s.shared, ["MM/host7"])
+
+    def test_new_catalog_tags_first(self):
+        head = json.loads(json.dumps(SEL_CATALOG))
+        head["models"]["qwen3"]["4b"] = {"footprint": 4.0, "details": {"family": "qwen3"}}
+        head["models"]["d1"]["9b"] = {"footprint": 9.0, "details": {"family": "d1"}}
+        s = self.select("src/model_list.json", f"{self.DLL}detail/llama_npu/llama.cpp",
+                        head={"src/model_list.json": head})
+        self.assertEqual(s.new, ["qwen3:4b", "d1:9b"])
+        self.assertEqual(s.bench, ["qwen3:4b", "llama3.2:1b"])
+        self.assertEqual(s.metric_ts, {"d1"})
+
+    def test_named_tag_replaces_its_family_representative(self):
+        # The engine changed and a kernel names qwen3's 8b: 8b, not 0.6b.
+        ka = f"{self.XCL}kernel_assignment.json"
+        base = json.loads(json.dumps(SEL_ASSIGNMENT))
+        base["models"]["qwen3:8b"]["kernels"] = {}
+        s = self.select(f"{self.DLL}detail/qwen3_npu/qwen3_npu.cpp", ka, base={ka: base})
+        self.assertEqual(s.bench, ["qwen3-it:4b", "qwen3:8b"])
+
+    def make_diff(self, path, hunks):
+        return "".join(f"@@ -{o},{len(minus)} +{n},{len(plus)} @@\n" + "".join(f"-{l}\n" for l in minus)
+                       + "".join(f"+{l}\n" for l in plus) for o, n, minus, plus in hunks)
+
+    def test_build_file_lines(self):
+        path = f"{self.DLL}detail/lfm3_npu/Makefile"
+        head = {path: LFM3_MAKEFILE}
+        lines = LFM3_MAKEFILE.splitlines()
+        base_text = "\n".join(lines[:12] + lines[14:]) + "\n"
+        # A build line added to the harness rule (tools/): nothing to bench.
+        diff = self.make_diff(path, [(12, 13, [], lines[12:14])])
+        s = self.select(path, base={path: base_text}, head=head, diffs={path: diff})
+        self.assertEqual((s.bench, s.metric_ts, s.engines), ([], set(), {"lfm3_npu": set()}))
+        # .PHONY and comments: nothing.
+        diff = self.make_diff(path, [(16, 16, [".PHONY: all clean"], [lines[16]]), (9, 9, ["# Harness"], [lines[8]])])
+        s = self.select(path, head=head, diffs={path: diff})
+        self.assertEqual(s.bench, [])
+        # The speculative sources: the speculative family only.
+        diff = self.make_diff(path, [(1, 1, ["SPEC_SOURCES := verify/lfm3_verify.cpp"], [lines[0]])])
+        self.assertEqual(self.select(path, head=head, diffs={path: diff}).bench, ["lfm3-dspark:1.7b"])
+        # A d1_ source: d1 only.
+        diff = self.make_diff(path, [(1, 1, [], ["D1_SOURCES := d1_npu.cpp d1_audio.cpp"])])
+        s = self.select(path, head=head, diffs={path: diff})
+        self.assertEqual((s.bench, s.metric_ts), ([], {"d1"}))
+        # Anything else (the library's sources, flags): every family.
+        diff = self.make_diff(path, [(2, 2, ["SOURCES = a.cpp"], [lines[1]])])
+        s = self.select(path, head=head, diffs={path: diff})
+        self.assertEqual((s.bench, s.metric_ts), (["lfm3:1.7b", "lfm3-dspark:1.7b"], {"d1"}))
+        # No diff: every family.
+        s = self.select(path, head=head)
+        self.assertEqual(s.bench, ["lfm3:1.7b", "lfm3-dspark:1.7b"])
+
+    def test_without_git_reads_the_checkout(self):
+        s = devkit_bench_select.select(["flm-dev-kit/FLM_DLL/detail/qwen4_moe_npu/qwen4_moe_decode.cpp"],
+                                       devkit_bench_select.Sources(None, REPO))
+        self.assertTrue(s.known)
+        self.assertEqual(set(s.bench), {"qwen4-lowmem:35b-a3b", "qwen4-dflash2:35b-a3b"})
+
+    def test_the_repositorys_headers_and_family_files_have_owners(self):
+        engines = select_models.changes.DevkitEngines.parse(
+            (REPO / "flm-dev-kit/FLM_DLL/engines.json").read_text(encoding="utf-8"))
+        models = REPO / "flm-dev-kit/FLM_DLL/include/models"
+        for d in sorted(p.name for p in models.iterdir() if p.is_dir()):
+            with self.subTest(header=d):
+                owner = devkit_bench_select.HEADERS.get(d, (engines.header_owner(d), ()))[0]
+                self.assertIn(owner, engines.engines, f"include/models/{d}: add it to HEADERS")
+        for engine, rules in devkit_bench_select.FAMILY_FILES.items():
+            for pattern, fams in rules:
+                with self.subTest(engine=engine, pattern=pattern):
+                    self.assertTrue(set(fams) <= engines.families(engine))
+                    files = [p.name for p in (REPO / "flm-dev-kit/FLM_DLL/detail" / engine).iterdir()]
+                    self.assertTrue(any(fnmatch.fnmatchcase(f, pattern) for f in files))
+
+    def test_cli(self):
+        out = subprocess.run([sys.executable, str(Path(devkit_bench_select.__file__)), "--files",
+                              "flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp"], capture_output=True, text=True, check=True)
+        res = json.loads(out.stdout)
+        self.assertEqual((res["bench"], res["shared_only"]), ([], True))
 
 
 def bench_comment_sanitize():
