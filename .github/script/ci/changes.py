@@ -26,15 +26,29 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              model_list.json field outside its model entries, such as
              model_path, gives "all"
   hipep      true when the change can reach an oga-hipep model, which Test
-             Windows HIPEP runs on the GPU (one per family): when every suite
-             runs, or a changed file is oga-hipep code, a GPU catalog entry,
-             the frontend of a family with a GPU entry, or a test of the chat,
-             api and shutdown suites that job runs
+             Windows HIPEP runs on the GPU (one per family): when a changed
+             file is oga-hipep code, a GPU catalog entry, the frontend of a
+             family with a GPU entry, a test of the chat, api and shutdown
+             suites that job runs, or shared code or CI on its path
+             (HIPEP_SHARED: the server, the command line, flm pull, the
+             AutoModel dispatch, chat templates, the Windows build, the
+             npu_test harness), or when the changed files are unknown or
+             none. Not merely because every NPU suite runs: shared NPU code
+             does not reach the GPU
+  source     true when the models-from-source and model-extension builds and
+             their tests can see the change (SOURCE_BUILD and the src/include
+             headers source_build_headers finds): the Gemma4e engine compiled
+             from src/detail, the Gemma4-open bundle and what builds or loads
+             them. Anything else is in the prebuilt-engine packages the other
+             test jobs test. True when the changed files are unknown or none
   new_models comma-separated NPU catalog entries (model ids) the change adds,
              or whose weights it points at another package (name or url):
              entries no runner has yet. The test jobs download them whatever
              their size, outside the pr tier's download budget, and fail if
-             they cannot; only entries an NPU2 (aie2p) runner can run
+             they cannot; only entries an NPU2 (aie2p) runner can run. Each
+             adds every suite of its kind to suites (model_suites: chat,
+             prefix_cache and api for a chat model, asr too with audio; its
+             own suite for a decision, embedding or transcription model)
   hipep_models
              comma-separated oga-hipep entries (model ids) with weights no
              runner has yet: entries the change adds, whose download fields
@@ -127,6 +141,25 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              dll area is selected only by the pinned HRX package
              (hrx-integration/, HRX_PIN), which no XRT build reads. Product
              builds and suites are not narrowed by it
+  devkit_engines
+             the engines devkit-engines builds after the shared priority
+             units (flm-dev-kit/FLM_DLL/detail directory names, comma-
+             separated), when the dll area is selected: those devkit-stage
+             stages (every engine serving one of devkit_families, as
+             devkit_overlay.units_to_overlay picks them) and the changed
+             engines and every engine that uses them (engines.json "uses";
+             an engine serving no family is built, not staged). "all" when
+             devkit_families holds every engine's families (shared code, a
+             library the engines link, the HRX pin, an unknown change) or
+             is empty while the dll area is selected (the dev-kit CI, which
+             builds everything to exercise it; files that build into no
+             engine library; an engine serving no family on its own), so a
+             partial build always comes with staging, and every engine it
+             does not build ships from src/lib; also when the engine build
+             CI itself changed (ENGINE_BUILD_CI: devkit-engines.yml, the
+             devkit-build-lib-* actions, devkit_symbol_clash.py, the Windows
+             dependencies: setup_windows_deps.ps1, windows-deps/). Empty
+             when the dll area is not selected
   devkit_stage
              true when a pull request's run (and the dev-kit full refresh)
              stages dev-kit files into its product builds (build-and-test.yml
@@ -147,7 +180,29 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
   devkit_bench
              true when the dev-kit perf and accuracy benches
              (devkit-bench.yml, which Build and Test's devkit-bench job
-             calls on a pull request) run: a changed file is dev-kit engine or
+             calls on a pull request) run: devkit_bench_select.py picked a
+             model to bench, that is a model's own code changed (its
+             engine's code or headers, a kernel only its lineage uses) or
+             the change names a tag (added to engines.json, to the NPU
+             catalog, or an added or changed kernel_assignment.json entry).
+             Shared dev-kit code or kernels alone pick none: false, and
+             the nightly benches cover them. When the selection cannot be
+             made (devkit_bench_select.py's unknown cases, or the changed
+             files are unknown), false as well, and the change counts as
+             shared (devkit_bench_shared). An include/models directory no
+             engine owns fails the job (ConfigError)
+  devkit_bench_models
+             the models devkit_bench_select.py picked, a JSON list in bench
+             order (new catalog tags first, then smallest first), uncapped:
+             select_models.py benches the first PR_CAP. Empty when
+             devkit_bench is false or the selection is unknown
+  devkit_bench_shared
+             true when the selection found shared dev-kit code or kernels
+             among the changes, or could not be made while engine or kernel
+             source changed (devkit_bench_source): the nightly benches every
+             engine first after such a change
+  devkit_bench_source
+             true when a changed file is dev-kit engine or
              kernel source, that is a code or build-input file under
              flm-dev-kit/FLM_DLL/ or flm-dev-kit/FLM_Xclbin/ (sources,
              Makefiles, CMakeLists, iron/ Python, build_units.json,
@@ -163,7 +218,10 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              the converter, pybind and launchlib, the product, and CI-only
              changes (.github/, the dev-kit and bench CI included) give
              false. Unknown changed files give true, as everything else here
-             does; no changed files give false (nothing changed to bench)
+             does (devkit_bench stays false for them); no changed files give
+             false (nothing changed to bench).
+             The nightly benches run when it is true between their baseline
+             and the night's commit (devkit-bench resolve.py)
   swap_verified
              true with --swap-verified true: the head is a dev-kit swap
              commit devkit_swap.py verify accepted (it holds exactly the
@@ -171,6 +229,23 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              NPU-tested). Everything else is then off: run_tests false,
              suites "none", no family, model, dev-kit area, staging or bench;
              devkit_catalog true, so devkit-static still checks the catalog
+  deb        true when a pull request's run builds the Ubuntu 24.04 .debs:
+             a changed file is a .deb input (DEB_INPUTS: debian/, the
+             licence texts the .deb ships, the package check, the Linux
+             build that makes it, src/CMakeLists.txt, CMakePresets.json and
+             src/cmake/, whose non-portable branches only the .deb
+             configures), or the changed files are unknown or none
+             (tests more, as everywhere here). Pushes, the nightly and
+             dispatches build that .deb whatever changed, and the weekly run
+             and a release every distribution's (.github/script/ci/
+             package_plan.py); a verified swap commit builds nothing
+  msi        true when a pull request's run gives its MSI the hosted MSI
+             smoke test (build-and-test.yml msi-smoke): a changed file is an
+             MSI input (MSI_INPUTS: src/wix/, the src/inno files
+             get_files.bat copies, the licence texts, the MSI and Windows
+             build workflows and actions, msi_smoke.py), or the changed
+             files are unknown or none. Every other run smoke-tests the MSI
+             it builds whatever changed; a verified swap commit builds none
   summary    one line for the job log
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
@@ -323,6 +398,16 @@ DEVKIT_CI = re.compile(
     r"^\.github/(workflows/(build-and-test|devkit-(?!bench)[^/]+)\.yml$"
     r"|actions/(detect-changes|devkit(?!-bench)[^/]*)/|script/ci/)")
 
+# The part of DEVKIT_CI that builds and checks the engines themselves: with
+# it changed, a pull request builds every engine (devkit_engines), not only
+# the ones it stages. The Windows dependencies every Windows engine compiles
+# and links against (setup_windows_deps.ps1 and windows-deps/, which
+# devkit-build-lib-win lays out) count too. The rest (changes.py's own
+# tables, the other dev-kit jobs) does not change how an engine builds.
+ENGINE_BUILD_CI = re.compile(
+    r"^\.github/(workflows/devkit-engines\.yml$|actions/devkit-build-lib-[^/]+/"
+    r"|script/ci/(devkit_symbol_clash\.py|setup_windows_deps\.ps1)$|windows-deps/)")
+
 # The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml, their
 # actions, scripts and the scripts' tests). Build and Test calls
 # devkit-bench.yml only for engine or kernel source, so a
@@ -367,9 +452,20 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/(dependabot\.yml|actionlint\.yaml)$"
     r"|\.github/scan_tools_configs/"
     r"|\.github/workflows/(smolvla-package|cpu-tests|pr-security-scan|weekly-security-scan|auto-label"
-    r"|build-container|release|signing-test)\.yml$"
-    r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1)$"
+    r"|build-container|release|signing-test|ci-alert)\.yml$"
+    # ci_alert.py runs only in ci-alert.yml; build-and-test.yml names it in a
+    # comment, which would put it in the closure (and every dev-kit area).
+    r"|\.github/script/ci/(test_[^/]*\.py|check_internal_refs\.py|merge_reports\.py|oga_hipep_tests\.ps1"
+    r"|ci_alert\.py)$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
+    # Read by the NPU tests only to report an owned failure as a warning: a
+    # change to it changes no test (ci/test_known_failures.py checks it), and
+    # the next run shows its effect.
+    r"|\.github/script/npu_test/known_failures\.json$"
+    # The suite time budgets: merge_reports.py, in the summary job of every
+    # run, warns on them and never fails, and no test reads them, so a change
+    # to them changes no test (test_merge_reports.py checks the file).
+    r"|\.github/ci/budgets\.yml$"
     r"|\.github/script/npu_test/assets/(test_audio\.mp3|test_image2\.jpg)$"
     r"|\.github/script/assets/d3_goldens_flash\.jsonl$"
     r"|src/(home_install\.sh|update_qwen35\.sh|WinSetup\.ps1|CMakeSettings\.json)$"
@@ -381,15 +477,48 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
 # but that no NPU or GPU test can observe: the packages build (so a broken
 # one fails the run) and no NPU suite or HIPEP runs for them. The .deb and
 # MSI installers (debian/, src/wix/, the src/inno files src/wix/get_files.bat
-# copies) have install tests of their own, off unless FLM_INSTALL_TESTS is
-# set; the licence texts ship beside the binary.
+# copies) have install tests of their own, on the weekly run and a release
+# when FLM_INSTALL_TESTS is set, and every MSI a run builds gets the hosted
+# MSI smoke test (msi_smoke.py); the licence texts ship beside the binary.
 BUILD_ONLY = re.compile(
     r"^(debian/"
     r"|src/wix/"
     r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
     r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
     r"|\.github/actions/(win-msi|remove-package)/"
-    r"|\.github/script/ci/check_no_copyleft_libs\.sh$)")
+    r"|\.github/script/ci/(check_no_copyleft_libs\.sh|msi_smoke\.py)$)")
+
+# What a .deb is built from beyond the source every package compiles: its
+# packaging (debian/), the licence texts it ships, the check it must pass,
+# the Linux build that makes it, and the CMake files whose non-portable
+# branches (the linux-default preset, if(NOT FLM_PORTABLE_BUILD) link and
+# install rules) only the .deb configures. A pull request builds the Ubuntu
+# 24.04 .debs only when one of these changed (deb); otherwise they compile
+# the same code the portable packages do. Pushes and the nightly build them
+# whatever changed, so a toolchain break shows on main the same day.
+DEB_INPUTS = re.compile(
+    r"^(debian/"
+    r"|src/CMakeLists\.txt$"
+    r"|src/CMakePresets\.json$"
+    r"|src/cmake/"
+    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|\.github/script/ci/check_no_copyleft_libs\.sh$"
+    r"|\.github/workflows/lin-build\.yml$"
+    r"|\.github/actions/lin-build/)")
+
+# What the MSI is made from beyond the binaries every Windows package ships:
+# the WiX source, the src/inno files src/wix/get_files.bat copies, the
+# licence texts, the Windows build that packs it, the actions that build and
+# remove it and the smoke test itself. A pull request smoke-tests its MSI on
+# a hosted runner (msi-smoke) only when one of these changed (msi); pushes,
+# the nightly, the weekly run, dispatches and a release always do.
+MSI_INPUTS = re.compile(
+    r"^(src/wix/"
+    r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
+    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|\.github/workflows/win-build\.yml$"
+    r"|\.github/actions/(win-build|win-msi|sign-msi|remove-package)/"
+    r"|\.github/script/ci/(test_)?msi_smoke\.py$)")
 
 # The dev-kit engines (flm-dev-kit/FLM_DLL/detail/<engine>) and what they
 # serve: engine -> families, models, uses (the engines whose code it
@@ -502,6 +631,11 @@ def is_bench_source(path: str, units: Optional[Iterable[str]] = None) -> bool:
         or xclbin_no_bitstream(path, units) or DEVKIT_XCLBIN_UNSTAGED.match(path))
 
 
+class ConfigError(ValueError):
+    """A dev-kit map the selection needs is incomplete (an include/models
+    directory no engine owns): the changes job fails with it."""
+
+
 @dataclass
 class DevkitEngines:
     """flm-dev-kit/FLM_DLL/engines.json, parsed."""
@@ -538,6 +672,12 @@ class DevkitEngines:
 
     def all_families(self) -> set:
         return {f for e in self.engines for f in self.families(e)}
+
+    def serving(self, families: set) -> set:
+        """The engines serving one of these families: what devkit-stage
+        stages for them (devkit_overlay.units_to_overlay, below every
+        family)."""
+        return {e for e in self.engines if self.families(e) & families}
 
     def with_users(self, engines: set) -> set:
         """These engines and every engine that uses one of them, transitively."""
@@ -635,7 +775,11 @@ ENGINES = {
     ("inkling2",):                           ("inkling-2", "inkling-2-dflash2"),
     ("gpt_oss",):                            ("gpt-oss",),
     ("lfm2",):                               ("lfm2", "lfm2.5-tk"),
-    ("lfm3",):                               ("lfm3", "lfm3-dspark"),
+    # d1 (LiquidAI d1-Omni, d1-2B, d1-3B) runs its one-pass decision backbones on the lfm3 engine.
+    ("lfm3",):                               ("lfm3", "lfm3-dspark", "d1"),
+    ("d1",):                                 ("d1",),
+    # d1o: d1-omni:600m's own engine (FLM_DLL/detail/d1o_npu).
+    ("d1o",):                                ("d1",),
     ("nanbeige",):                           ("nanbeige",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
@@ -677,8 +821,12 @@ SUBSYSTEMS = (
     ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
      ("embed-gemma",)),
+    # d1's own contracts and models, d1o (d1-omni:600m) included (first match wins: before the shared decision code)
+    ("d1 decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/d1o?_"
+     r"|src/include/models/d1/|src/test/d1_contract/", ("d1",)),
     ("decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/"
-     r"|src/include/decision_model\.hpp$|src/test/d3_video/fixtures/", ("d3",)),
+     r"|src/include/decision_model\.hpp$", ("d3", "d1")),
+    ("d3 video fixtures", r"src/test/d3_video/fixtures/", ("d3",)),
     # src/detail builds the gemma4e engine from source; gemma4e_flash
     # includes it.
     ("gemma4e engine source", r"src/detail/", ("gemma4e", "gemma4e-flash")),
@@ -708,10 +856,157 @@ GPU_FRONTEND = re.compile(r"^src/(include|common)/AutoModel/")
 GPU_SUITES = {"chat", "api", "shutdown"}
 # Those that test no NPU model, so a change to their tests runs no NPU job.
 GPU_ONLY_SUITES = {"shutdown"}
+# Shared code and CI on the oga-hipep path besides the backend (GPU_ONLY) and
+# the frontends (GPU_FRONTEND): Test Windows HIPEP installs the Windows XRT
+# package (win-build) with the pull request's npu_test harness and sends its
+# requests through the server, which reads their images, templates the chat
+# and hands it to the backend through the AutoModel dispatch; the command
+# line (src/src, src/runner) starts it and flm pull (src/pull) downloads its
+# weights. A change to any of these, or to a src/include header they include
+# directly (the response filters, the prompt caches, routing, JSON, the
+# corelib and device-load interfaces), runs it, whatever the NPU suites;
+# test_changes checks that every such header is here or named as off the GPU
+# path. Other shared code (the NPU runtime and engines' libraries and
+# headers, audio, video, the decision and embedding models, the Linux builds,
+# the dev kit, the CI scripts the unit tests cover) does not reach the GPU,
+# so it no longer runs HIPEP just because it runs every NPU suite.
+HIPEP_SHARED = re.compile(
+    r"^(src/server/"
+    r"|src/src/"
+    r"|src/runner/"
+    r"|src/pull/"
+    r"|src/(common|include)/AutoModel/(?!modeling_)"
+    r"|src/(common|include)/(chat|tokenizer|image)/"
+    r"|src/include/(minja|onnxruntime-genai|utils)/"
+    r"|src/include/(causal_lm|model_list|program_args|base64|model_residency|build_features"
+    r"|wstream_buf|harmony_filter|inkling_filter|prompt_cache|prefix_slot_cache|update|device_load)\.hpp$"
+    r"|src/include/(route|nlohmann|core)/"
+    r"|src/common/utils\.cpp$"
+    r"|src/(CMakeLists\.txt|CMakePresets\.json)$"
+    r"|src/lib/[^/]+$"  # the Windows DLLs every package ships
+    r"|third_party/"
+    r"|\.github/workflows/(build-and-test|win-build)\.yml$"
+    r"|\.github/actions/(win-build|install-package|npu-test|detect-changes)/"
+    r"|\.github/script/npu_test/(?!suites/|assets/|tools/)"
+    r"|\.github/script/ci/setup_windows_deps\.ps1$"
+    r"|\.github/windows-deps/)")
 
 # The extension bundle's own sources: Test Windows HIPEP never builds or loads
 # it, so they run chat (and the extension jobs) without HIPEP.
 EXTENSION_TESTS = re.compile(r"^src/test/model_extension_(gemma4e|consumer)/")
+
+# What the models-from-source and model-extension jobs (build-*-source,
+# build-*-extension-*, test-*-source, test-*-extension-*) build or load that
+# the prebuilt-engine packages do not: the Source variants compile the
+# Gemma4e engine from src/detail (FLM_BUILD_GEMMA4E, src/detail/CMakeLists.txt)
+# into an otherwise ordinary package, and model-extension-build.yml compiles
+# src/detail again, with src/test/model_extension_gemma4e, into the
+# Gemma4-open bundle, against the package's model-extension interface (the
+# only package code it links: AutoModel/model_extension.h through
+# FastFlowLM::ModelExtension) and src/lib's q4_npu_eXpress, mha and aiebu,
+# with the tokenizers and the codecs from third_party/ and src/cmake/, and
+# compiles in the shared chat, image and audio sources its CMakeLists.txt
+# names (source_build_headers finds those and every header the engine and
+# the bundle include). The package then loads it through its model-extension
+# frontend and backend, fed by model_frontend's loader (manifest, paths,
+# catalog overlay) and the --model-extension option (main.cpp, program_args,
+# vm_args); the npu-test action passes that option, win-msi places the SDK
+# the Windows bundle builds against, and build-and-test.yml wires the jobs
+# (conditions, needs, artifact names) from detect-changes' source output.
+# The server, the runtime and every other engine are the same in these
+# packages as in the ones the other test jobs test, so a change to them
+# leaves these jobs out; so does a change to the npu_test harness, which
+# those jobs run too.
+SOURCE_BUILD = re.compile(
+    r"^(src/detail/"
+    r"|src/test/model_extension_(gemma4e|consumer)/"
+    r"|src/schemas/"
+    r"|src/cmake/(FastFlowLMModelExtension[^/]*|FlmAudioCodecs\.cmake|FlmImageCodecs\.cmake)$"
+    r"|src/(CMakeLists\.txt|CMakePresets\.json)$"
+    r"|src/include/models/gemma4e/"
+    r"|src/(include|common)/AutoModel/(modeling_gemma4e(_image|_audio)?\.(hpp|cpp)|model_extension[^/]*"
+    r"|model_frontend\.(hpp|cpp)|model_catalog_overlay\.hpp)$"
+    r"|src/common/AutoEmbeddingModel/model_extension[^/]*$"
+    r"|src/src/main\.cpp$"
+    r"|src/include/(program_args|utils/vm_args)\.hpp$"
+    r"|src/lib/(xrt|hrx)/(lib)?(q4_npu_eXpress|mha|aiebu|aiebu_static)\.(so|dll|lib|a)$"
+    r"|third_party/"
+    r"|\.github/workflows/(build-and-test|lin-build|win-build|model-extension-build)\.yml$"
+    r"|\.github/actions/(lin-build|win-build|win-msi|npu-test|detect-changes)/"
+    r"|\.github/script/ci/setup_windows_deps\.ps1$"
+    r"|\.github/windows-deps/)")
+# The sources whose quoted #includes source_build_headers follows, and the
+# include directories they are compiled with (src/detail/CMakeLists.txt,
+# src/test/model_extension_gemma4e/CMakeLists.txt).
+SOURCE_BUILD_ROOTS = ("src/detail", "src/test/model_extension_gemma4e")
+SOURCE_BUILD_INCLUDE_DIRS = ("src/include", "src/detail")
+QUOTED_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.MULTILINE)
+C_SOURCE = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".inc")
+# The CMake files that name single sources outside SOURCE_BUILD_ROOTS for the
+# engine or the bundle to compile (the bundle's shared chat, image and audio
+# sources; the codecs' lodepng and audio_decoder). ${FLM_SOURCE_DIR} is src/,
+# ${CMAKE_CURRENT_LIST_DIR} the CMake file's own directory.
+SOURCE_BUILD_CMAKE = ("src/detail/CMakeLists.txt", "src/test/model_extension_gemma4e/CMakeLists.txt",
+                      "src/cmake/FlmImageCodecs.cmake", "src/cmake/FlmAudioCodecs.cmake")
+CMAKE_SOURCE = re.compile(r"\$\{(FLM_SOURCE_DIR|CMAKE_CURRENT_LIST_DIR)\}/([^\s\"'()*${}]+)")
+
+
+def cmake_sources(repo: Path = REPO_ROOT) -> list:
+    """The C/C++ files SOURCE_BUILD_CMAKE names one by one, as existing
+    absolute paths (its globs cover SOURCE_BUILD_ROOTS only)."""
+    root = repo.resolve()
+    out = []
+    for rel in SOURCE_BUILD_CMAKE:
+        cmake = root / rel
+        if not cmake.is_file():
+            continue
+        for var, tail in CMAKE_SOURCE.findall(cmake.read_text(encoding="utf-8", errors="replace")):
+            base = root / "src" if var == "FLM_SOURCE_DIR" else cmake.parent
+            hit = Path(os.path.normpath(base / tail))
+            if hit.suffix.lower() in C_SOURCE and hit.is_file():
+                out.append(hit)
+    return out
+
+
+@lru_cache(maxsize=None)
+def source_build_headers(repo: Path = REPO_ROOT) -> frozenset:
+    """The files outside SOURCE_BUILD_ROOTS that the from-source Gemma4e
+    engine and the Gemma4-open bundle compile: the sources SOURCE_BUILD_CMAKE
+    names (cmake_sources) and the quoted #includes of all their sources,
+    followed transitively, each looked up beside the including file and then
+    in SOURCE_BUILD_INCLUDE_DIRS, as the compiler does. Repository paths;
+    empty when the roots are not in the checkout."""
+    root = repo.resolve()
+    dirs = [root / d for d in SOURCE_BUILD_INCLUDE_DIRS]
+    todo = [f for r in SOURCE_BUILD_ROOTS if (root / r).is_dir()
+            for f in (root / r).rglob("*") if f.is_file() and f.suffix.lower() in C_SOURCE]
+    todo += cmake_sources(repo)
+    seen: set = set()
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for name in QUOTED_INCLUDE.findall(text):
+            for base in (path.parent, *dirs):
+                hit = Path(os.path.normpath(base / name))
+                if hit.is_file():
+                    todo.append(hit)
+                    break
+    out = set()
+    for path in seen:
+        try:
+            out.add(path.relative_to(root).as_posix())
+        except ValueError:
+            continue
+    return frozenset(p for p in out if not p.startswith(tuple(r + "/" for r in SOURCE_BUILD_ROOTS)))
+
+
+def reaches_source_build(path: str, repo: Path = REPO_ROOT) -> bool:
+    """Whether the models-from-source or model-extension jobs can see a
+    change to path (see SOURCE_BUILD)."""
+    return bool(SOURCE_BUILD.match(path)) or path in source_build_headers(repo)
 
 # Tests of shared code kept in an engine's test directory, which name no family:
 # test_model_downloader tests src/pull, beside the phi4 corelib tests it came
@@ -764,22 +1059,66 @@ TEST_SCOPES = (
 )
 
 
+# Catalog labels ("label") that mark a model no chat suite tests, and the suite
+# that tests it: decision models answer /v1/systemone only (the decision
+# suite), embedding models /v1/embeddings, and transcription models (Whisper,
+# Cohere Transcribe, r2t2) are the server's ASR model, which the asr suite
+# tests (r2t2 through its asr_chat list). Read from the entries, so a new
+# family of such models needs no line here. npu_test/plan.py reads the same
+# labels from `flm list --json`.
+LABEL_SUITES = (("decision", "decision"), ("rerank", "rerank"), ("embeddings", "embedding"),
+                ("transcription", "asr"))
+# The same for the known families of such models, for an entry with no label
+# or a family the given catalog does not list (a removed one, or no catalog at
+# hand).
+NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding",
+                          "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr",
+                          "cohere-transcribe2": "asr", "qwen3-reranker": "rerank"}
+
+
+# Suites whose pr tier lists no fixed model (an 8B reranker is too big for every
+# pull request): a change scoped to one of them also picks these families, so the
+# pr tier loads a model of them (npu_test/plan.py: touched families).
+SUITE_FAMILIES = {"rerank": ("qwen3-reranker",)}
+
+
+def entry_suite(entry: dict) -> Optional[str]:
+    """The suite a non-chat catalog entry belongs to (LABEL_SUITES), None for
+    a chat model."""
+    labels = entry.get("label")
+    labels = labels if isinstance(labels, list) else []
+    return next((suite for label, suite in LABEL_SUITES if label in labels), None)
+
+
+def model_suites(entry: dict) -> set:
+    """Every suite one catalog entry needs, by what it is rather than by its
+    family: its labelled suite (LABEL_SUITES) for a decision, embedding or
+    transcription model, else chat, prefix_cache and api, and asr for a chat
+    model with audio. A model the change adds runs them all (new_models)."""
+    kind = entry_suite(entry) or NON_CHAT_FAMILY_SUITES.get(family_of(entry))
+    if kind:
+        return {kind}
+    return {"chat", "prefix_cache", "api"} | ({"asr"} if entry.get("asr") else set())
+
+
 def family_suites(families: Iterable[str], catalog: dict[str, dict]) -> set:
-    """The suites that exercise models of these families."""
+    """The suites that exercise models of these families: each entry's
+    labelled suite (LABEL_SUITES), and the chat suites for its chat models."""
     out = set()
     for fam in families:
-        if fam == "d3":
-            out.add("decision")
-        elif fam == "embed-gemma":
-            out.add("embedding")
-        elif fam == "qwen3-reranker":
-            out.add("rerank")
-        elif fam in ("whisper-v3", "whisper"):
-            out.add("asr")
-        else:
-            out |= {"chat", "prefix_cache"}
+        fallback = NON_CHAT_FAMILY_SUITES.get(fam)
+        kinds = {entry_suite(e) or fallback for e in catalog.values() if family_of(e) == fam} or {fallback}
+        out |= kinds - {None}
+        if None in kinds:
+            # api too: the OpenAI contract (tools, streaming, usage) goes
+            # through each family's frontend, and npu_test's pr tier adds a
+            # model of every touched family to it (plan.py). Without it an
+            # MTP change broke the api suite on its own family unseen
+            # (#1252, #1347) until an unrelated push ran every suite.
+            out |= {"chat", "prefix_cache", "api"}
             # Chat models with an audio encoder are tested by the asr suite.
-            if any(family_of(e) == fam and e.get("asr") for e in catalog.values()):
+            if any(family_of(e) == fam and e.get("asr") and not (entry_suite(e) or fallback)
+                   for e in catalog.values()):
                 out.add("asr")
     return out
 
@@ -891,6 +1230,11 @@ class Git:
         return "\n".join(l for l in out.splitlines()
                          if l[:1] in ("+", "-") and not l.startswith(("+++", "---")))
 
+    def diff_u0(self, path: str) -> Optional[str]:
+        """One file's diff without context (the bench selection reads which
+        lines of a Makefile changed)."""
+        return self._git("diff", "-U0", "--no-renames", f"{self.base}...{self.head}", "--", path)
+
     def show(self, rev_side: str, path: str) -> Optional[str]:
         rev = self.merge_base if rev_side == "base" else self.head
         return self._git("show", f"{rev}:{path}") if rev else None
@@ -918,6 +1262,9 @@ class Decision:
     suites: Optional[set] = field(default_factory=set)
     # A changed file reaches an oga-hipep model (every suite running does too).
     hipep: bool = False
+    # A changed file reaches the models-from-source or model-extension jobs
+    # (reaches_source_build).
+    source_build: bool = False
     # NPU catalog entries no runner has yet (see new_downloads).
     new_models: list = field(default_factory=list)
     # The oga-hipep entries with weights no runner has yet (new_downloads'
@@ -933,6 +1280,8 @@ class Decision:
     source_areas: set = field(default_factory=set)
     # Catalog families of the dev-kit engines the change touches.
     devkit_families: set = field(default_factory=set)
+    # The engines devkit-engines builds (devkit_engines); None: every one.
+    devkit_build: Optional[set] = None
     # Changed kernel build image files (DEVKIT_ONLY).
     image_only: list = field(default_factory=list)
     # The runtimes whose dev-kit engines devkit-engines builds and
@@ -943,12 +1292,19 @@ class Decision:
     # source changed. The benches run only when Build and Test also builds
     # something to bench (bench()).
     bench_source: Optional[str] = None
+    # Which models the benches bench (devkit_bench_select.Selection); None
+    # when not asked (no source or catalog change).
+    bench_selection: Optional[object] = None
     # Changed bench CI files (BENCH_CI), which Build and Test leaves alone.
     bench_ci: list = field(default_factory=list)
     # Changed files no Build and Test job uses (OUTSIDE_BUILD_AND_TEST).
     outside: list = field(default_factory=list)
     # Changed package and installer files no test observes (BUILD_ONLY).
     build_only: list = field(default_factory=list)
+    # A pull request builds the Ubuntu 24.04 .debs (deb, DEB_INPUTS).
+    deb: bool = True
+    # A pull request smoke-tests its MSI on a hosted runner (msi, MSI_INPUTS).
+    msi: bool = True
     # A file the dev-kit catalog check reads changed (DEVKIT_CATALOG).
     devkit_catalog: bool = False
     # Only shipped kernels (SHIPPED_KERNEL) selected the xclbin area.
@@ -966,7 +1322,9 @@ class Decision:
         self.devkit_areas = set(since.devkit_areas)
         self.source_areas = set()
         self.devkit_families = set()
+        self.devkit_build = None
         self.bench_source = None
+        self.bench_selection = None
         self.xclbin_compare_only = since.xclbin_compare_only
         self.reasons.append(f"swap commit {swap[:10]} brought in this pull request's dev-kit binaries and no "
                             "dev-kit source changed since (devkit_swap.py check verifies it): nothing staged "
@@ -981,15 +1339,20 @@ class Decision:
         self.suites = set()
         self.families = set()
         self.hipep = False
+        self.source_build = False
         self.new_models = []
         self.gpu_models = set()
         self.gpu_edit_families = set()
         self.devkit_areas = set()
         self.source_areas = set()
         self.devkit_families = set()
+        self.devkit_build = None
         self.bench_source = None
+        self.bench_selection = None
         self.xclbin_compare_only = False
         self.devkit_catalog = True
+        self.deb = False
+        self.msi = False
         self.reasons.append("the head is a verified dev-kit swap commit (devkit_swap.py verify): no product "
                             "build, NPU test, dev-kit build, staging or bench; devkit-static only")
 
@@ -1003,22 +1366,40 @@ class Decision:
         if self.suites is not None:
             self.suites |= names
 
-    def add_new_downloads(self, path: str, npu: list, gpu: list) -> None:
+    def add_new_downloads(self, path: str, npu: list, gpu: list,
+                          catalog: Optional[dict] = None) -> None:
+        """Models with new weights, tested whatever their size; each NPU one
+        in every suite of its kind (model_suites), not just its family's."""
         self.new_models = sorted(set(self.new_models) | set(npu))
         self.gpu_models |= set(gpu)
         if npu or gpu:
             self.reasons.append(f"{path}: new weights, tested whatever their size: "
                                 + ", ".join(npu + gpu))
+        suites = set()
+        for mid in npu:
+            if catalog and mid in catalog:
+                suites |= model_suites(catalog[mid])
+        if suites:
+            self.add_suites(suites)
 
     def reach_hipep(self, reason: str) -> None:
         self.hipep = True
         self.reasons.append(reason)
 
     def runs_hipep(self) -> bool:
-        return self.run_tests and (self.hipep or self.suites_value() == "all")
+        # Not every suite running: that is any shared NPU code too.
+        return self.run_tests and self.hipep
 
     def devkit_value(self) -> str:
         return ",".join(area for area, _ in DEVKIT_AREAS if area in self.devkit_areas)
+
+    def engines_value(self) -> str:
+        """devkit_engines (see the docstring)."""
+        if "dll" not in self.devkit_areas:
+            return ""
+        if self.devkit_build is None or not self.devkit_families:
+            return "all"
+        return ",".join(sorted(self.devkit_build))
 
     def devkit_stage(self) -> bool:
         """Whether a pull request's run stages dev-kit files into its product
@@ -1038,13 +1419,36 @@ class Decision:
         return (bool(self.devkit_families and "dll" in self.devkit_areas)
                 or "xclbin" in self.source_areas)
 
-    def bench(self) -> bool:
-        """Whether Build and Test runs the dev-kit benches (its devkit-bench
-        job, devkit-bench.yml) on a pull request: engine or kernel source
-        changed and it stages it into the portable packages they bench
-        (devkit_stage). An engine serving no
+    def bench_source_changed(self) -> bool:
+        """Engine or kernel source changed and the run stages it into the
+        portable packages (devkit_stage): what the nightly benches look for
+        since their baseline (devkit_bench_source). An engine serving no
         catalog family (qwen3_5_omni) is source but builds nothing to bench."""
         return self.bench_source is not None and self.devkit_stage()
+
+    def bench_models(self) -> Optional[list]:
+        """The models devkit_bench_select.py picked, in bench order and
+        uncapped; None when it was not asked or could not tell."""
+        sel = self.bench_selection
+        return list(sel.bench) if sel is not None and sel.known else None
+
+    def bench(self) -> bool:
+        """Whether Build and Test runs the dev-kit benches (its devkit-bench
+        job, devkit-bench.yml) on a pull request: devkit_bench_select.py
+        picked a model (from a model's own engine code, headers or kernels,
+        or a tag added to engines.json, kernel_assignment.json or the NPU
+        catalog). Shared code alone picks none; nor does a selection that
+        could not be made (bench_shared: the nightly covers it)."""
+        return bool(self.bench_models())
+
+    def bench_shared(self) -> bool:
+        """devkit_bench_shared: the selection found shared dev-kit code or
+        kernels, or could not be made while engine or kernel source
+        changed."""
+        sel = self.bench_selection
+        if sel is None:
+            return False
+        return bool(sel.shared) if sel.known else self.bench_source_changed()
 
     def summary(self) -> str:
         if self.swap_verified:
@@ -1057,7 +1461,12 @@ class Decision:
         if self.devkit_stage():
             devkit += "; dev-kit files staged into the product builds"
         if self.bench():
-            devkit += "; dev-kit benches run"
+            models = self.bench_models()
+            devkit += f"; dev-kit benches run ({len(models)} models)" if models else "; dev-kit benches run"
+        elif self.bench_source_changed():
+            sel = self.bench_selection
+            devkit += ("; no dev-kit bench (no model's own code changed)" if sel is None or sel.known
+                       else "; no dev-kit bench (the models could not be picked: the nightly benches it)")
         if self.devkit_catalog and not self.devkit_areas:
             devkit += "; dev-kit catalog check runs"
         if not self.run_tests:
@@ -1095,11 +1504,20 @@ class Decision:
         if self.new_models:
             parts.append("new models: " + ", ".join(self.new_models))
         parts.append(hipep)
+        parts.append("models-from-source and extension jobs: " + ("run" if self.source_build else "skipped"))
         if self.gpu_models:
             parts.append("GPU models with new weights: " + ", ".join(sorted(self.gpu_models)))
         if self.gpu_edit_families:
             parts.append("GPU families edited: " + ", ".join(sorted(self.gpu_edit_families)))
         return "; ".join(parts)
+
+    def bench_models_value(self) -> str:
+        """devkit_bench_models: a JSON list when the benches run on the
+        selection, else empty (no bench, or the selection is unknown)."""
+        models = self.bench_models()
+        if not self.bench() or models is None:
+            return ""
+        return json.dumps(models, separators=(",", ":"))
 
     def suites_value(self) -> str:
         if self.suites is None:
@@ -1117,6 +1535,7 @@ class Decision:
                 # own selection devkit_stage.py adds).
                 "suites": self.suites_value() if self.run_tests else "none",
                 "hipep": str(self.runs_hipep()).lower(),
+                "source": str(self.run_tests and self.source_build).lower(),
                 "new_models": ",".join(self.new_models),
                 "hipep_models": ",".join(sorted(self.gpu_models)),
                 "hipep_families": ",".join(sorted(self.families | self.gpu_edit_families)),
@@ -1125,9 +1544,15 @@ class Decision:
                 "devkit_areas": self.devkit_value(),
                 "devkit_families": ",".join(sorted(self.devkit_families)),
                 "devkit_runtimes": ",".join(self.devkit_runtimes),
+                "devkit_engines": self.engines_value(),
                 "devkit_stage": str(self.devkit_stage()).lower(),
                 "devkit_bench": str(self.bench()).lower(),
+                "devkit_bench_source": str(self.bench_source_changed()).lower(),
+                "devkit_bench_models": self.bench_models_value(),
+                "devkit_bench_shared": str(self.bench_shared()).lower(),
                 "swap_verified": str(self.swap_verified).lower(),
+                "deb": str(self.deb).lower(),
+                "msi": str(self.msi).lower(),
                 "summary": self.summary()}
 
 
@@ -1443,6 +1868,15 @@ def add_devkit_families(d: Decision, files: list[str], code: list[str],
     if hit and engines is not None:
         users = engines.with_users(hit)
         d.devkit_families = {f for e in users for f in engines.families(e)}
+        # What devkit-stage will stage, and the changed engines and their
+        # users (an engine of no family is built, not staged); an engine
+        # engines.json dropped has no directory left to build. A change to
+        # how the engines are built (ENGINE_BUILD_CI) beside them builds
+        # every engine, as the dev-kit CI does alone.
+        build = (users | engines.serving(d.devkit_families)) & set(engines.engines)
+        ci = any(ENGINE_BUILD_CI.match(p) for p in code)
+        if d.devkit_families < every_engine_family(engines) and build < set(engines.engines) and not ci:
+            d.devkit_build = build
         more = sorted(users - hit)
         d.reasons.append(f"dev-kit engine(s) {', '.join(sorted(hit))}"
                          + (f", used by {', '.join(more)}" if more else "")
@@ -1463,6 +1897,24 @@ def devkit_engines_diff(git: Optional[Git], head: Optional[DevkitEngines]) -> Op
             if base.engines.get(e) != head.engines.get(e)}
 
 
+def bench_select():
+    """devkit_bench_select.py, which imports this module."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import devkit_bench_select  # noqa: E402
+    return devkit_bench_select
+
+
+def add_bench_selection(d: Decision, files: list[str], git: Optional[Git],
+                        engines: Optional[DevkitEngines], repo: Path) -> None:
+    """d.bench_selection: the models the dev-kit benches bench
+    (devkit_bench_select.py), its reasons added to d.reasons. Raises
+    ConfigError for an include/models directory no engine owns."""
+    select = bench_select()
+    sel = select.select(files, select.Sources(git, repo), engines)
+    d.bench_selection = sel
+    d.reasons += sel.reasons
+
+
 def decide(files: Optional[list[str]], git: Optional[Git] = None,
            head_catalog_text: Optional[str] = None,
            devkit_engines: Optional[DevkitEngines] = None,
@@ -1476,6 +1928,15 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
     earlier swap brought in: the XRT engines are rebuilt from the current
     source, so a stale one asks for a swap again)."""
     d = _decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo)
+    if files:
+        deb = [f for f in files if DEB_INPUTS.match(f)]
+        d.deb = bool(deb)
+        if deb:
+            d.reasons.append(f"{deb[0]}: a .deb input -> a pull request builds the Ubuntu 24.04 .debs")
+        msi = [f for f in files if MSI_INPUTS.match(f)]
+        d.msi = bool(msi)
+        if msi:
+            d.reasons.append(f"{msi[0]}: an MSI input -> a pull request smoke-tests its MSI")
     if files is None or "dll" not in d.devkit_areas:
         return d
     pin = [f for f in files if HRX_PIN.match(f) and not is_non_code(f)]
@@ -1509,18 +1970,23 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         engine_libs = engine_library_files(devkit_engines)
     if files is None:
         d.asr_full = True
+        d.source_build = True
+        d.hipep = True
         d.devkit_catalog = True
         d.devkit_areas = set(ALL_DEVKIT_AREAS)
         d.source_areas = set(ALL_DEVKIT_AREAS)
         d.devkit_families = every_engine_family(devkit_engines)
         d.bench_source = "changed files unknown"
+        d.bench_selection = bench_select().unknown("changed files unknown")
         d.reasons.append("changed files unknown (new branch, shallow clone or force-push): "
-                         "running everything, ASR set in full, every dev-kit area and engine family, "
-                         "dev-kit benches")
+                         "running everything, ASR set in full, every dev-kit area and engine family; "
+                         "no dev-kit benches (the models cannot be picked: the nightly benches it)")
         return d
     if not files:
         # Tests more, as everywhere here, but no bench: the user's rule is to
         # bench only when engine or kernel source changed.
+        d.source_build = True
+        d.hipep = True
         d.reasons.append("no changed files: running the tests anyway; no dev-kit benches")
         return d
 
@@ -1567,8 +2033,9 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     bench = next((f for f in files if is_bench_source(f, units)), None)
     if bench is not None:
         d.bench_source = bench
-        d.reasons.append(f"{bench}: dev-kit engine or kernel source (benched when the dev-kit "
-                         f"run stages something for it)")
+        d.reasons.append(f"{bench}: dev-kit engine or kernel source")
+    if bench is not None or MODEL_LIST in files:
+        add_bench_selection(d, files, git, devkit_engines, root)
 
     # flm-dev-kit/ code selects dev-kit areas only; the product rules below
     # see the other files. Its documentation counts as nothing. The kernel
@@ -1650,6 +2117,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.reasons.append(f"{shipped[0]}{f' and {len(shipped) - 1} more' if len(shipped) > 1 else ''}: "
                          "shipped kernel(s) -> xclbin, rebuilt from the dev kit to compare (nothing staged)")
 
+    source = next((f for f in code if reaches_source_build(f, root)), None)
+    if source is not None:
+        d.source_build = True
+        d.reasons.append(f"{source}: built or loaded by the models-from-source and model-extension jobs")
+
     head_catalog = load_catalog(head_catalog_text)
     gpu_fams = gpu_families(head_catalog)
     xclbin_families = xclbin_folders(head_catalog)
@@ -1686,6 +2158,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
                 scope = names if names is not None else (
                     {m.group(1)} if m.group(1) in SUITES else None)
                 break
+        for name in sorted(scope or ()):
+            new = set(SUITE_FAMILIES.get(name, ())) - d.families
+            if new:
+                d.families |= new
+                d.reasons.append(f"{path}: the {name} suite lists no pr model -> {', '.join(sorted(new))}")
         if scope and scope & GPU_SUITES and not EXTENSION_TESTS.match(path):
             d.reach_hipep(f"{path}: tests the {', '.join(sorted(scope & GPU_SUITES))} suite,"
                           " which Test Windows HIPEP runs")
@@ -1702,6 +2179,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     if gpu_code:
         more = f" and {len(gpu_code) - 1} more" if len(gpu_code) > 1 else ""
         d.reach_hipep(f"{gpu_code[0]}{more}: oga-hipep backend, which Test Windows HIPEP tests")
+    shared_gpu = [f for f in code if HIPEP_SHARED.match(f)]
+    if shared_gpu:
+        more = f" and {len(shared_gpu) - 1} more" if len(shared_gpu) > 1 else ""
+        d.reach_hipep(f"{shared_gpu[0]}{more}: shared code or CI on the oga-hipep path (HIPEP_SHARED), "
+                      "which Test Windows HIPEP tests")
 
     if MODEL_LIST in code:
         base_text = git.show("base", MODEL_LIST) if git else None
@@ -1709,14 +2191,16 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         if git is None or not base or not head_catalog:
             d.reasons.append(f"{MODEL_LIST} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_LIST)
+            d.reach_hipep(f"{MODEL_LIST}: its oga-hipep entries may have changed too")
         else:
             fields = catalog_fields_diff(base_text, head_catalog_text)
             if fields:
                 d.reasons.append(f"{MODEL_LIST}: {', '.join(fields)} changed, outside its model entries")
                 d.all_suites(MODEL_LIST)
+                d.reach_hipep(f"{MODEL_LIST}: those fields serve its oga-hipep entries too")
             add_catalog_change(d, MODEL_LIST, *catalog_diff(base, head_catalog), head_catalog,
                                "no family (top-level fields only)")
-            d.add_new_downloads(MODEL_LIST, *new_downloads(base, head_catalog))
+            d.add_new_downloads(MODEL_LIST, *new_downloads(base, head_catalog), head_catalog)
             moved = moved_onto_gpu(base, head_catalog)
             if moved:
                 d.gpu_models |= set(moved)
@@ -1730,10 +2214,11 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         if diff is None:
             d.reasons.append(f"{MODEL_INFO} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_INFO)
+            d.reach_hipep(f"{MODEL_INFO}: its oga-hipep entries may have changed too")
         else:
             fams, gpu, ids = diff
             add_catalog_change(d, MODEL_INFO, fams, gpu, head_catalog, "no family")
-            d.add_new_downloads(MODEL_INFO, *split_downloads(ids, head_catalog))
+            d.add_new_downloads(MODEL_INFO, *split_downloads(ids, head_catalog), head_catalog)
 
     # A family the head catalog lacks (removed, or never listed) has no model
     # the plan could run.
@@ -1827,8 +2312,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         except OSError:
             engines_text = None
     devkit_engines = DevkitEngines.parse(engines_text)
-    decision = decide(files, git, head_catalog, devkit_engines,
-                      engine_library_files(devkit_engines, args.repo), args.repo)
+    try:
+        decision = decide(files, git, head_catalog, devkit_engines,
+                          engine_library_files(devkit_engines, args.repo), args.repo)
+    except ConfigError as exc:
+        print(f"::error::{exc}")
+        return 1
     if args.swap_verified == "true":
         decision.skip_for_swap()
     elif git and decision.devkit_stage():
@@ -1849,4 +2338,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # devkit_bench_select.py imports this module as changes: the same one,
+    # so its ConfigError is the one main catches.
+    sys.modules.setdefault("changes", sys.modules[__name__])
     sys.exit(main())

@@ -9,6 +9,9 @@ import flm_api
 from flm_api import Api, case, expect
 from test_http_safety import call, cors_mode
 
+# Why reading the server log does not make these cases OS-sensitive (flm_api.case).
+OS_REVIEWED = "reads the server log for token counts; the Messages API is OS-neutral host code"
+
 
 def messages_body(api, **changes):
     return {"model": api.model, "max_tokens": 48,
@@ -26,7 +29,7 @@ def post_stream_error(api, **changes):
     return flm_api.Response(status, body)
 
 
-@case
+@case(tier="variant")
 def messages_errors(api: Api):
     for field, changes in [
         ("thinking.budget_tokens", {"max_tokens": 2048, "thinking": {"type": "enabled", "budget_tokens": 7}}),
@@ -42,14 +45,14 @@ def messages_errors(api: Api):
                field in reply.body["error"]["message"], f"{field}: {reply.status} {reply.body}")
 
 
-@case
+@case(tier="variant")
 def messages_text(api: Api):
     reply = post(api)
     expect(reply.status == 200 and reply.body["type"] == "message" and
            reply.body["role"] == "assistant" and reply.body["content"], str(reply.body))
 
 
-@case
+@case(tier="variant")
 def messages_sse(api: Api):
     payload = messages_body(api, stream=True, temperature=0)
     req = urllib.request.Request(api.url.removesuffix("/chat/completions") + "/messages",
@@ -125,7 +128,7 @@ BUDGET_PROMPT = (
 )
 
 
-@case
+@case(tier="core", os_reviewed=OS_REVIEWED)
 def messages_pr_budget(api: Api):
     if api.model != "qwen3:0.6b":
         raise flm_api.Skip("requires qwen3:0.6b on NPU")
@@ -150,7 +153,7 @@ def messages_pr_budget(api: Api):
            "expected thinking followed by nonempty text")
 
 
-@case
+@case(tier="full", os_reviewed=OS_REVIEWED)
 def messages_manual_budget(api: Api):
     """Slow NPU fixture: both requests must use the same prompt and total output limit."""
     if os.environ.get("FLM_TEST_MESSAGES_BUDGET") != "1":
@@ -193,7 +196,7 @@ def messages_manual_budget(api: Api):
     expect(("".join(reasoning),"".join(output),stream_stop)==(low,answer,stop),"JSON/SSE budget responses differ")
 
 
-@case
+@case(tier="variant")
 def messages_unknown_model(api: Api):
     reply = post_stream_error(api, model="wp47-no-such-model:1b")
     expect(reply.status == 404 and reply.body.get("type") == "error" and
@@ -201,7 +204,7 @@ def messages_unknown_model(api: Api):
            "model" in reply.body["error"]["message"], str(reply.body))
 
 
-@case
+@case(tier="variant")
 def messages_invalid_image(api: Api):
     """Malformed inline image reports the Anthropic source path before loading any model."""
     status, _, catalog = call(api, "GET", "/v1/models")
@@ -227,7 +230,7 @@ def messages_invalid_image(api: Api):
                f"expected single Anthropic source path without OpenAI image_url: {msg!r}")
 
 
-@case
+@case(tier="variant")
 def messages_unsupported_budget(api: Api):
     # Must refuse at ingress; this model must not be downloaded or made resident.
     reply = post_stream_error(api, model="gpt-oss:20b", max_tokens=2048,
@@ -238,7 +241,7 @@ def messages_unsupported_budget(api: Api):
            "thinking.budget_tokens" in reply.body["error"]["message"], str(reply.body))
 
 
-@case
+@case(tier="variant")
 def messages_browser_preflight(api: Api):
     status, headers, _ = call(api, "OPTIONS", "/v1/messages", headers={
         "Origin": "http://localhost", "Access-Control-Request-Method": "POST"})

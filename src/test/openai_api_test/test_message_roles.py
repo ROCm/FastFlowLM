@@ -65,7 +65,7 @@ def prompt_tokens(api: Api, messages: list[dict[str, Any]]) -> int:
     return usage_of(api, messages, max_tokens=1)[1]["prompt_tokens"]
 
 
-@case
+@case(tier="variant")
 def developer_renders_as_system(api: Api) -> None:
     """A leading developer instruction gives the prompt of the same system instruction."""
     as_system = prompt_tokens(api, [msg("system", RULE), msg("user", QUESTION)])
@@ -74,7 +74,7 @@ def developer_renders_as_system(api: Api) -> None:
            f"developer prompt has {as_developer} tokens, the same instruction as system {as_system}")
 
 
-@case
+@case(tier="variant")
 def developer_then_system_is_one_message(api: Api) -> None:
     """developer followed by system at the start render as one system message, in order."""
     merged = prompt_tokens(api, [msg("system", RULE + " " + STYLE), msg("user", QUESTION)])
@@ -90,19 +90,19 @@ def later_instruction(api: Api, role: str) -> None:
     flm_api.assert_no_markers(message.get("content"), "content")
 
 
-@case
+@case(tier="variant")
 def later_system_answers(api: Api) -> None:
     """A system message after the first turn answers 200 and reaches the prompt."""
     later_instruction(api, "system")
 
 
-@case
+@case(tier="variant")
 def later_developer_answers(api: Api) -> None:
     """A developer message after the first turn answers 200 and reaches the prompt."""
     later_instruction(api, "developer")
 
 
-@case
+@case(tier="variant")
 def later_instruction_with_image_is_400(api: Api) -> None:
     """An image in a later instruction is refused, naming the part, whether or not the template takes the message."""
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
@@ -112,7 +112,7 @@ def later_instruction_with_image_is_400(api: Api) -> None:
     expect("messages[3].content[1]" in resp.error_message(), f"the error does not name the part: {resp.error_message()}")
 
 
-@case
+@case(tier="variant")
 def later_instruction_keeps_prefix(api: Api) -> None:
     """A conversation that adds an instruction on a later turn reuses the whole earlier prompt."""
     first = history() + [msg("user", "Name a fruit.")]

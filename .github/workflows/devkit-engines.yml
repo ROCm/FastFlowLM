@@ -23,11 +23,16 @@ name: Dev-kit engines
 # on the runner's CPU. The jobs are independent: one failing does not cancel
 # the others. Nothing here runs on a self-hosted runner.
 #
-# Build and Test (build-and-test.yml) calls this when a change selects the
-# dev kit's dll area, and on every push to main and nightly run. runtimes
+# Build and Test (build-and-test.yml) calls this when a pull request, a push
+# to main or a dispatch selects the dev kit's dll area, and on every nightly
+# run. runtimes
 # narrows the jobs to one runtime's: "hrx" when only the pinned HRX package
 # (hrx-integration/) changed, which no XRT build reads (changes.py HRX_PIN);
 # the XRT jobs are then skipped, so no rebuilt XRT library is staged.
+# engines narrows a pull request's build to the engines devkit-stage stages
+# and the users of the changed ones (changes.py devkit_engines; the shared
+# priority units always build): devkit-libs-* then hold only those, and
+# the Linux singleton check reads the other engines from src/lib.
 #
 # No compiler cache: 21 of the 36 FLM_DLL Makefiles compile and link in one
 # g++ call, which ccache cannot cache (the other 15, such as gemma4e*,

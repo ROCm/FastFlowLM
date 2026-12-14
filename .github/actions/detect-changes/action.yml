@@ -39,10 +39,21 @@ outputs:
       test server logic the backend does not touch. Empty when nothing is left.
     value: ${{ steps.tier.outputs.hrx-suites }}
   source:
-    description: '"true" when the chat suite runs, the only suite the models-from-source and model-extension tests run.'
+    description: >
+      "true" when the models-from-source and model-extension builds and tests
+      run: on a pull request or push, when the change reaches the Gemma4e
+      engine built from src/detail, the Gemma4-open bundle or what builds or
+      loads them (changes.py source); on every other event (nightly,
+      dispatch, a tag), always.
     value: ${{ steps.tier.outputs.source }}
   hipep:
-    description: '"true" when every suite runs or the change reaches an oga-hipep model, which Test Windows HIPEP tests one per family.'
+    description: >
+      "true" when the change reaches an oga-hipep model, which Test Windows
+      HIPEP tests one per family (changes.py hipep: the backend, GPU catalog
+      entries, their families' frontends, the suites that job runs, and the
+      shared code and CI on its path), and on every event other than a pull
+      request or push (nightly, dispatch, a tag). Shared NPU code that runs
+      every NPU suite does not run it.
     value: ${{ steps.tier.outputs.hipep }}
   new-models:
     description: >
@@ -103,6 +114,17 @@ outputs:
       devkit-stage stages: "xrt,hrx", or "hrx" when only the pinned HRX package
       (hrx-integration/) selects the dll area.
     value: ${{ steps.changes.outputs.devkit_runtimes }}
+  devkit-engines:
+    description: >
+      The engines devkit-engines builds after the shared priority units
+      (flm-dev-kit/FLM_DLL/detail directory names, comma-separated) when the
+      dll area is selected: the engines devkit-stage stages (those serving
+      devkit-families) and the changed engines' users. "all" when every
+      engine's families are touched, or when none are (the dev-kit CI, files
+      that build no engine library), so a partial build always comes with
+      staging, and when the engine build CI itself changed. Empty when the
+      dll area is not selected.
+    value: ${{ steps.changes.outputs.devkit_engines }}
   devkit-stage:
     description: >
       "true" when a pull request's run stages dev-kit files into its product
@@ -115,15 +137,24 @@ outputs:
   devkit-bench:
     description: >
       "true" when the dev-kit perf and accuracy benches (devkit-bench.yml)
-      run: dev-kit engine or kernel source changed (code or build inputs
-      under flm-dev-kit/FLM_DLL/ or flm-dev-kit/FLM_Xclbin/) and the
-      run stages something to bench (devkit-stage), or the
-      changed files are unknown. Documentation, CI-only changes (the bench
-      CI included), the kernel build image and toolchain.lock, and the
-      converter, pybind and launchlib give "false". Build and Test's
-      devkit-bench job calls devkit-bench.yml on a pull request when it is
-      "true".
+      run: the change touches a model's own dev-kit code (its engine's code
+      or headers, a kernel only its lineage uses) or names a tag (added to
+      engines.json or the NPU catalog, or an added or changed
+      kernel_assignment.json entry); see devkit_bench_select.py. Shared
+      dev-kit code or kernels alone give "false" (the nightly benches cover
+      them), as do documentation, CI-only changes (the bench CI included),
+      the kernel build image and toolchain.lock, and the converter, pybind
+      and launchlib, and a selection that cannot be made (the changed
+      files unknown, or a base map git cannot show: devkit_bench_shared
+      instead, for the nightly). Build and Test's devkit-bench job calls
+      devkit-bench.yml on a pull request when it is "true".
     value: ${{ steps.changes.outputs.devkit_bench }}
+  devkit-bench-models:
+    description: >
+      JSON list of the models the benches bench (changes.py
+      devkit_bench_models: in bench order, uncapped; devkit-bench.yml
+      benches the first four). Empty when devkit-bench is "false".
+    value: ${{ steps.changes.outputs.devkit_bench_models }}
   swap-verified:
     description: >
       "true" when the head is a verified dev-kit swap commit (the swap-verified
@@ -136,6 +167,22 @@ outputs:
   short-sha:
     description: First 7 characters of the commit, as the .deb artifact names use it.
     value: ${{ steps.tier.outputs.short-sha }}
+  deb:
+    description: >
+      "true" when a .deb input changed (debian/, the licence texts, the
+      package check, the Linux build, src/CMakeLists.txt, CMakePresets.json,
+      src/cmake/), or the changed files are unknown: a
+      pull request builds the Ubuntu 24.04 .debs only then
+      (.github/script/ci/package_plan.py decides for every event).
+    value: ${{ steps.changes.outputs.deb }}
+  msi:
+    description: >
+      "true" when an MSI input changed (src/wix/, the src/inno files
+      get_files.bat copies, the licence texts, the Windows build and MSI
+      workflows and actions, msi_smoke.py), or the changed files are
+      unknown: a pull request smoke-tests its MSI on a hosted runner only
+      then (build-and-test.yml msi-smoke).
+    value: ${{ steps.changes.outputs.msi }}
 
 runs:
   using: composite
@@ -167,6 +214,7 @@ runs:
         SHA: ${{ github.sha }}
         SUITES: ${{ steps.changes.outputs.suites }}
         HIPEP: ${{ steps.changes.outputs.hipep }}
+        SOURCE: ${{ steps.changes.outputs.source }}
       run: |
         tier="${REQUESTED}"
         if [ -z "${tier}" ]; then
@@ -174,16 +222,18 @@ runs:
         fi
         # The nightly and any requested tier test everything, whatever changed.
         suites="${SUITES:-all}"
-        [ "${EVENT}" = "pull_request" ] || [ "${EVENT}" = "push" ] || suites=all
+        source="${SOURCE:-true}"
+        hipep="${HIPEP:-true}"
+        if [ "${EVENT}" != "pull_request" ] && [ "${EVENT}" != "push" ]; then
+          suites=all
+          source=true
+          hipep=true
+        fi
         if [ "${suites}" = "all" ]; then
           hrx="chat,prefix_cache,embedding,rerank,decision,asr"
         else
           hrx=$(echo "${suites}" | tr ',' '\n' | { grep -vxE 'api|serving|none' || true; } | paste -sd, -)
         fi
-        source=false
-        { [ "${suites}" = "all" ] || echo ",${suites}," | grep -q ",chat,"; } && source=true
-        hipep=false
-        { [ "${suites}" = "all" ] || [ "${HIPEP}" = "true" ]; } && hipep=true
         {
           echo "tier=${tier}"
           echo "short-sha=${SHA:0:7}"

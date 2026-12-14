@@ -26,7 +26,9 @@ def run(ctx) -> None:
     if not models:
         return
     script = ctx.repo_root / "src" / "test" / "openai_api_test" / "test_rerank.py"
-    with ctx.case(NAME, "script-present") as case:
+    with ctx.case(NAME, "script-present", tier="core", scope="once",
+                  os_reviewed="checks the checkout holds the script") as case:
+        case.gate()
         expect(script.is_file(), f"missing: {script}")
     if case.status != PASS:
         ctx.not_attempted(NAME, models, "test_rerank.py missing")
@@ -42,10 +44,16 @@ def run(ctx) -> None:
 
 
 def check(ctx, server, model: str, script) -> None:
-    with ctx.case(NAME, "test_rerank", model, server) as case:
+    # Loading gets its own case, so a model that cannot load is one failure,
+    # not a failed script.
+    with ctx.case(NAME, "load", model, server, tier="core") as case:
+        server.client.post_json("/v1/rerank", {"model": model, "query": "Hi", "documents": ["Hello"]})
+    if case.status != PASS:
+        return
+    with ctx.case(NAME, "test_rerank", model, server, tier="core") as case:
         parser = api.RunAllParser(ctx, model, server, suite=NAME)
         args = [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout)]
-        out = api.run_script(ctx, script, args, model, RUN_TIMEOUT, on_line=parser.feed)
+        out = api.run_script(ctx, script, args, model, RUN_TIMEOUT, on_line=parser.feed, suite=NAME)
         case.data.update(out.data())
         parser.flush()
         expect(server.alive(), f"flm serve exited during {script.name}, after "

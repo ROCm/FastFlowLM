@@ -49,7 +49,12 @@ def run(ctx) -> None:
     stuck = ""
     for model in models:
         for name, command, how in CASES:
-            with ctx.case(NAME, name, model) as case:
+            # Core, though one model would do: the hang it guards (#1013,
+            # 40d70a91) is in the process's exit, not the model, but the
+            # suite runs on GPU backend jobs only, never on the primary
+            # variant that a variant case is left to.
+            with ctx.case(NAME, name, model, tier="core", sensitive=("os",),
+                          guards="#1013 / 40d70a91 (hang in hip-ep's DLL teardown)") as case:
                 if os.name != "nt":
                     skip("needs a Windows console")
                 if stuck:

@@ -125,6 +125,48 @@ class Required(unittest.TestCase):
         self.assertNotIn("nemotron3.5-bolt-dflash:e4b", untouched.suite("api"))
         self.assertNotIn("nemotron3.5-bolt-dflash-flash:e4b", untouched.suite("api"))
 
+    def test_a_touched_chat_family_joins_the_api_suite_with_one_model(self):
+        """changes.py runs api for every chat family a change touches; the pr
+        tier then adds one model of each (PR_CHAT's pick, else its smallest
+        NPU model) on both OSes, every model of a draft family, and nothing
+        for an untouched or non-chat family."""
+        self.assertEqual(plan().suite("api"), ["qwen3:0.6b"])
+        for host in ("", "linux", "windows"):
+            with self.subTest(host=host):
+                api = plan(families=["big"], host_os=host).suite("api")
+                self.assertIn("big:8b", api)
+                self.assertNotIn("big:120b", api)
+        # PR_CHAT's pick, and never the family's GPU entry.
+        self.assertEqual(plan(families=["qwen3"], host_os="linux").suite("api"), ["qwen3:0.6b"])
+        self.assertNotIn("new-oga-hipep:70b", plan(families=["qwen3"]).suite("api"))
+        # A decision family is no chat family.
+        self.assertEqual(plan(families=["d3"]).suite("api"), ["qwen3:0.6b"])
+        # The full tier keeps its own list.
+        self.assertNotIn("big:8b", plan("full", families=["big"]).suite("api"))
+        # A family PR_CHAT leaves out (None) adds none: another family's pick
+        # covers its engine, or it is too large, or it takes the runner down in
+        # api (gpt-oss, deepseek-r1). A qwen3 engine change runs qwen3:0.6b.
+        cat = {m.id: m for m in (
+            Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+            Model(id="qwen3-it:4b", family="qwen3-it", size=4e9),
+            Model(id="qwen3-tk:4b", family="qwen3-tk", size=4e9),
+            Model(id="deepseek-r1-0528:8b", family="deepseek-r1-0528", size=5e9),
+            Model(id="deepseek-r1:8b", family="deepseek-r1", size=5e9),
+            Model(id="llama3.2:1b", family="llama3", size=1e9),
+            Model(id="gpt-oss:20b", family="gpt-oss", size=20e9),
+            Model(id="qwen4:80b", family="qwen4", size=45e9),
+        )}
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                qwen3 = ["qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"]
+                self.assertEqual(Plan(cat, "pr", qwen3, host_os=host).suite("api"), ["qwen3:0.6b"])
+                api = Plan(cat, "pr", ["gpt-oss", "deepseek-r1", "llama3", "qwen4"], host_os=host).suite("api")
+                self.assertIn("llama3.2:1b", api)
+                for m in ("gpt-oss:20b", "deepseek-r1:8b", "qwen4:80b"):
+                    self.assertNotIn(m, api)
+        # A model the change adds still runs api, whatever PR_CHAT says.
+        self.assertIn("gpt-oss:20b", Plan(cat, "pr", ["gpt-oss"], required=["gpt-oss:20b"]).suite("api"))
+
     def test_the_pr_tier_api_suite_runs_one_model_per_os(self):
         """Each OS runs the api suite with one of the two models; the full
         tier, a run that names no OS and one that names its models keep both."""
@@ -174,6 +216,25 @@ class Required(unittest.TestCase):
                 self.assertIn("d3:huge", p.planned(["decision"]))
         self.assertEqual(plan("install").planned(["chat", "decision"]), ["qwen3:0.6b", "d3:lite"])
 
+    def test_a_new_chat_model_runs_every_chat_suite(self):
+        """A chat model the change adds runs chat, prefix_cache and api (on
+        both OSes, on the pr and full tiers); a decision model only its own
+        suite."""
+        for tier in ("pr", "full"):
+            for host in ("", "linux", "windows"):
+                with self.subTest(tier=tier, host=host):
+                    p = plan(tier, required=["big:120b", "d3:huge"], host_os=host)
+                    for suite in ("api", "prefix_cache"):
+                        self.assertIn("big:120b", p.suite(suite))
+                        self.assertNotIn("d3:huge", p.suite(suite))
+                    self.assertIn("big:120b", p.planned(["chat", "prefix_cache", "api"]))
+        self.assertEqual(plan().suite("prefix_cache"), ["qwen3:0.6b"])
+        # The install tier runs neither.
+        p = plan("install", required=["big:120b"])
+        self.assertEqual((p.suite("api"), p.suite("prefix_cache")), ([], []))
+        # A GPU model it adds is the GPU run's.
+        self.assertNotIn("new-oga-hipep:70b", plan(required=["new-oga-hipep:70b"]).suite("prefix_cache"))
+
     def test_a_new_model_runs_past_models(self):
         p = plan(only_models=["qwen3:0.6b"], required=["big:120b"])
         self.assertEqual(p.chat(), ["qwen3:0.6b", "big:120b"])
@@ -213,6 +274,54 @@ class Required(unittest.TestCase):
         # A PR_GPU model gone from the catalog: the family's smallest stands in.
         del cat["qwen3.8-oga-hipep:27b"]
         self.assertEqual(chat("pr"), ["qwen3.5-oga-hipep:9b"])
+
+
+def decision_plan(tier="pr", families=(), **kw) -> Plan:
+    cat = {m.id: m for m in (
+        Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+        Model(id="d3:lite", family="d3", size=0.8e9, labels=["decision"]),
+        Model(id="d3:turbo", family="d3", size=16e9, labels=["decision"]),
+        Model(id="d1-omni:600m", family="d1", size=0.9e9, labels=["decision"]),
+        Model(id="d1:2b", family="d1", size=2.4e9, labels=["decision"]),
+        # A decision family no table here names: its label routes it.
+        Model(id="d9:1b", family="d9", size=1e9, labels=["decision"]),
+    )}
+    return Plan(cat, tier, list(families), **kw)
+
+
+class Decision(unittest.TestCase):
+    def test_d1_and_labelled_models_are_decision_models_not_chat(self):
+        for tier in ("install", "pr", "full"):
+            with self.subTest(tier=tier):
+                p = decision_plan(tier, ["d1", "d9"], required=["d1:2b", "d9:1b"])
+                self.assertNotIn("d1:2b", p.chat())
+                self.assertNotIn("d9:1b", p.chat())
+                self.assertIn("d1:2b", p.suite("decision"))
+                self.assertIn("d9:1b", p.suite("decision"))
+                self.assertNotIn("d1:2b", p.suite("api"))
+
+    def test_touching_d1_tests_every_d1_model(self):
+        # Untouched, the pr tier tests one d3 and one d1 model: the server's
+        # /v1/systemone handler and the frontend branch on the contract.
+        self.assertEqual(decision_plan().suite("decision"), ["d3:lite", "d1-omni:600m"])
+        self.assertEqual(decision_plan("install").suite("decision"), ["d3:lite"])
+        self.assertEqual(decision_plan(families=["d1"]).suite("decision"),
+                         ["d3:lite", "d1-omni:600m", "d1:2b"])
+
+    def test_full_tests_every_decision_model(self):
+        self.assertEqual(sorted(decision_plan("full").suite("decision")),
+                         ["d1-omni:600m", "d1:2b", "d3:lite", "d3:turbo", "d9:1b"])
+
+    def test_the_catalog_labels_its_decision_models(self):
+        """The labels plan.py and changes.py route by are on every entry of
+        the known non-chat families, and route each to its suite."""
+        expected = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding",
+                    "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr", "cohere-transcribe2": "asr"}
+        for model_id, entry in real_catalog().items():
+            family = changes.family_of(entry)
+            if family in expected:
+                with self.subTest(model=model_id):
+                    self.assertEqual(changes.entry_suite(entry), expected[family])
 
 
 def whisper_plan(tier="pr", families=(), **kw) -> Plan:

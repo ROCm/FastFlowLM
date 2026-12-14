@@ -3,7 +3,9 @@
 
 // bfp16 GEMM test: random bf16 X / W / bias, packed to bfp16 on the host, Y = act(X W^T + b) on the NPU,
 // checked against an fp32 product of the packed (decoded) operands, and timed.
-//   ./run.exe --M 1024 --K 1024 --N 4096 [--act 1] [--iters 20]
+//   ./run.exe --M 1024 --K 1024 --N 4096 [--act 1] [--iters 20]      (GLU=1 build: --glu 1 [--act 2])
+// --act 2 (SwiGLU): the N columns are N / 2 gate / up pairs, interleaved per 128 (64 gate, then their 64 up); the NPU
+// writes silu(gate) * up as the bfp16 x of a next product with K = N / 2, checked against exact silu(bf16 gate) * bf16 up.
 // A run that does not complete in 10 s leaves ~/.npu_suspect (or $NPU_SUSPECT_FILE) and holds the
 // hardware context 90 s, so the driver's job timeout can recover the device before the process exits.
 
@@ -78,8 +80,31 @@ static float gelu_bf16(float x) {
     return bf16r(x * bf16r(0.5f * bf16r(t + 1.0f)));
 }
 
+
+// encode_block for 8 fp32 values (the core's accfloat -> bfp16 conversion): the same shifts on all 24 mantissa bits
+static void encode_block_f32(uint8_t* out, const float* v) {
+    uint32_t b[8];
+    std::memcpy(b, v, 32);
+    int ex[8], mx = 0;
+    for (int i = 0; i < 8; i++) { ex[i] = (b[i] >> 23) & 0xFF; if (ex[i] > mx) mx = ex[i]; }
+    out[0] = (uint8_t)mx;
+    for (int i = 0; i < 8; i++) {
+        int32_t mag = (int32_t)(b[i] & 0x7FFFFFu);
+        if (ex[i]) mag |= 0x800000;
+        const int32_t s = (b[i] & 0x80000000u) ? -mag : mag;
+        int sh = 17 + mx - ex[i]; if (sh > 31) sh = 31;
+        int32_t q = s >> sh;
+        const int32_t rem = s - (int32_t)((uint32_t)q << sh), half = 1 << (sh - 1);
+        if (rem > half || (rem == half && (q & 1))) q++;
+        if (q > 127) q = 127;
+        out[1 + i] = (uint8_t)(int8_t)q;
+    }
+}
+
+static float decode_lane(const uint8_t* blk, int i) { return std::ldexp((float)(int8_t)blk[1 + i], (int)blk[0] - 133); }
+
 int main(int argc, char** argv) {
-    uint32_t M, K, N, act, iters, seed, xcache, reuse, stream, hybrid;
+    uint32_t M, K, N, act, glu, iters, seed, xcache, reuse, stream, hybrid;
     std::string xclbin;
     po::options_description desc("bfp16 GEMM test");
     desc.add_options()("help,h", "help")
@@ -88,7 +113,8 @@ int main(int argc, char** argv) {
         ("stream", po::value<uint32_t>(&stream)->default_value(0), "1: stream the weights even if they fit")
         ("hybrid", po::value<uint32_t>(&hybrid)->default_value(1), "K <= 1536: 0 waits for the whole weight panel")
         ("N", po::value<uint32_t>(&N)->default_value(1024), "output columns, multiple of 1024")
-        ("act", po::value<uint32_t>(&act)->default_value(0), "0 none, 1 GELU")
+        ("act", po::value<uint32_t>(&act)->default_value(0), "0 none, 1 GELU, 2 SwiGLU to bfp16 (needs --glu 1)")
+        ("glu", po::value<uint32_t>(&glu)->default_value(0), "1: the xclbin is the GLU=1 build (host-programmed y out)")
         ("iters", po::value<uint32_t>(&iters)->default_value(1), "timed calls")
         ("seed", po::value<uint32_t>(&seed)->default_value(0), "rng seed")
         ("xcache", po::value<uint32_t>(&xcache)->default_value(1), "x read cache hint: 0 no, 1 normal, 2 aggressive")
@@ -102,8 +128,11 @@ int main(int argc, char** argv) {
     bfp16_gemm::call_t call{R, K / 128, N / 1024, N, act};
     call.stream = stream != 0;
     call.hybrid = hybrid != 0;
+    call.host_y_out = glu != 0;
+    const uint32_t H = N / 2;   // act 2: hidden channels = K of the next product
+    if (act == 2) call.ldx = H / 128 * bfp16_gemm::X_BLOCK_WORDS;
     const bool streamed = bfp16_gemm::streams(call);
-    if (K % 128 || N % 1024 || R > bfp16_gemm::MAX_ROUNDS || act > 1 ||
+    if (K % 128 || N % 1024 || R > bfp16_gemm::MAX_ROUNDS || act > 2 || (act == 2 && !glu) ||
         (streamed && (K % 512 || call.kc * R > bfp16_gemm::MAX_QUEUE_REPEAT))) {
         std::cerr << "unsupported shape\n";
         return 2;
@@ -129,10 +158,11 @@ int main(int argc, char** argv) {
 
     buffer<u8> bx = app.create_bo_buffer<u8>(bfp16_gemm::x_bytes(m_pad, K));
     buffer<u8> bw = app.create_bo_buffer<u8>(bfp16_gemm::w_bytes(N, K));
-    buffer<u16> by = app.create_bo_buffer<u16>((size_t)m_pad * N);
+    buffer<u16> by = app.create_bo_buffer<u16>(act == 2 ? bfp16_gemm::x_bytes(m_pad, H) / 2 : (size_t)m_pad * N);
     pack_x(bx.data(), x, M, m_pad, K);
     pack_w(bw.data(), w, bias, N, K);
-    std::fill(by.data(), by.data() + by.size(), (uint16_t)0x7FC0);   // NaN: shows rows / columns never written
+    // NaN (act 2: a 0xA5 pattern no block has): shows rows / columns never written
+    std::fill(by.data(), by.data() + by.size(), act == 2 ? (uint16_t)0xA5A5 : (uint16_t)0x7FC0);
     bx.sync_to_device();
     bw.sync_to_device();
     by.sync_to_device();
@@ -163,16 +193,91 @@ int main(int argc, char** argv) {
     std::vector<float> xd, wd;
     decode_rows(xd, x, M, K);
     decode_rows(wd, w, N, K);
+    auto dot = [&](uint32_t r, uint32_t n) {
+        float acc = 0;
+        const float* a = &xd[(size_t)r * K];
+        const float* b = &wd[(size_t)n * K];
+        for (uint32_t k = 0; k < K; k++) acc += a[k] * b[k];
+        return acc;
+    };
+    std::sort(us.begin(), us.end());
+    const double med = us[us.size() / 2];
+    const double flop = 2.0 * m_pad * N * K;
+    std::printf("NPU: min %.1f us  median %.1f us  -> %.2f TFLOPS (padded rows), %.2f (real rows)\n", us[0], med,
+                flop / med * 1e-6, flop * M / m_pad / med * 1e-6);
+    if (act == 2) {
+        // per 8 hidden channels of a row: exact silu(bf16 gate) * bf16 up (the core's inputs; its sigmoid has bf16 steps
+        // and a hardware exp2, so it is not emulated bit for bit), encoded as the core does, vs the NPU's block; and
+        // both against SwiGLU of the fp32 gate / up
+        const uint8_t* yb = (const uint8_t*)by.data();
+        const uint32_t KC2 = H / 128;
+        size_t bad = 0, unwritten = 0, exact = 0;
+        double se = 0, sr = 0, se_x = 0, se_e = 0, sr_x = 0, max_err = 0;
+        // GLU_DUMP=<file>: per lane bf16 gate, bf16 up, NPU value, NPU block exponent - reference's, as float32
+        const char* dump_path = std::getenv("GLU_DUMP");
+        std::vector<float> dump(dump_path ? (size_t)M * H * 4 : 0);
+#pragma omp parallel for reduction(+ : bad, unwritten, exact, se, sr, se_x, se_e, sr_x) reduction(max : max_err)
+        for (uint32_t r = 0; r < M; r++)
+            for (uint32_t h8 = 0; h8 < H / 8; h8++) {
+                float emu[8], ideal[8], gb[8], ub[8];
+                for (int i = 0; i < 8; i++) {
+                    const uint32_t h = 8 * h8 + i, ng = h / 64 * 128 + h % 64, nu = ng + 64;
+                    const float g = dot(r, ng) + bf16_to_f32(bias[ng]), u = dot(r, nu) + bf16_to_f32(bias[nu]);
+                    emu[i] = bf16r(g) / (1.0f + std::exp(-bf16r(g))) * bf16r(u);
+                    ideal[i] = g / (1.0f + std::exp(-g)) * u;
+                    gb[i] = bf16r(g);
+                    ub[i] = bf16r(u);
+                }
+                uint8_t ref[9];
+                encode_block_f32(ref, emu);
+                const uint32_t kc = h8 / 16, kt = h8 % 16;
+                const uint8_t* got = yb + ((size_t)(r / 16) * KC2 + kc) * bfp16_gemm::X_BLOCK_WORDS * 4 + kt * 144 +
+                                     ((r % 16) / 8) * 72 + (r % 8) * 9;
+                bool fill = true;
+                for (int i = 0; i < 9; i++) fill = fill && got[i] == 0xA5;
+                if (fill) { unwritten++; continue; }
+                if (std::memcmp(ref, got, 9) == 0) exact++;
+                const double step = std::ldexp(1.0, (int)got[0] - 133);
+                for (int i = 0; i < 8; i++) {
+                    const double g = decode_lane(got, i), e = std::fabs(g - emu[i]);
+                    if (dump_path) {
+                        float* d = &dump[((size_t)r * H + 8 * h8 + i) * 4];
+                        d[0] = gb[i], d[1] = ub[i], d[2] = (float)g, d[3] = (float)((int)got[0] - (int)ref[0]);
+                    }
+                    se += e * e;
+                    sr += (double)emu[i] * emu[i];
+                    se_x += (g - ideal[i]) * (g - ideal[i]);
+                    se_e += ((double)decode_lane(ref, i) - ideal[i]) * ((double)decode_lane(ref, i) - ideal[i]);
+                    sr_x += (double)ideal[i] * ideal[i];
+                    max_err = std::max(max_err, e / (std::fabs(emu[i]) + step));
+                    if (e > 0.03 * std::fabs(emu[i]) + 2 * step && ++bad <= 8) {
+                        const uint32_t h = 8 * h8 + i, ng = h / 64 * 128 + h % 64;
+#pragma omp critical
+                        std::printf("  bad y[%u][%u]: npu %.5g ref %.5g (gate %.5g up %.5g, step %.3g)\n", r, h, g, emu[i],
+                                    bf16r(dot(r, ng) + bf16_to_f32(bias[ng])), bf16r(dot(r, ng + 64) + bf16_to_f32(bias[ng + 64])), step);
+                    }
+                }
+                if (r == M - 1 && h8 == H / 8 - 1)
+#pragma omp critical
+                    std::printf("  y[%u][%u..] npu %.5g %.5g  ref %.5g %.5g\n", r, 8 * h8, decode_lane(got, 6),
+                                decode_lane(got, 7), emu[6], emu[7]);
+            }
+        std::printf("vs silu of the bf16 gate / up: rel L2 %.3e  max err / (|ref| + step) %.3e  blocks bit-exact %.2f%%  out of "
+                    "tolerance %zu  unwritten blocks %zu\n",
+                    std::sqrt(se / std::max(sr, 1e-30)), max_err, 100.0 * exact / ((double)M * H / 8), bad, unwritten);
+        if (dump_path) std::ofstream(dump_path, std::ios::binary).write((const char*)dump.data(), dump.size() * sizeof(float));
+        std::printf("vs fp32 SwiGLU: NPU rel L2 %.3e  exact on bf16 inputs %.3e\n", std::sqrt(se_x / std::max(sr_x, 1e-30)),
+                    std::sqrt(se_e / std::max(sr_x, 1e-30)));
+        const bool pass = bad == 0 && unwritten == 0;
+        std::printf("%s\n", pass ? "PASSED" : "FAILED");
+        return pass ? 0 : 1;
+    }
     size_t bad = 0, nan = 0, exact = 0;
     double se = 0, sr = 0, max_err = 0;
 #pragma omp parallel for reduction(+ : bad, nan, exact, se, sr) reduction(max : max_err)
     for (uint32_t r = 0; r < M; r++)
         for (uint32_t n = 0; n < N; n++) {
-            float acc = 0;
-            const float* a = &xd[(size_t)r * K];
-            const float* b = &wd[(size_t)n * K];
-            for (uint32_t k = 0; k < K; k++) acc += a[k] * b[k];
-            float ref = bf16r(acc + bf16_to_f32(bias[n]));
+            float ref = bf16r(dot(r, n) + bf16_to_f32(bias[n]));
             if (act == 1) ref = gelu_bf16(ref);
             const uint16_t gb = by.data()[(size_t)r * N + n];
             if ((gb & 0x7FFF) > 0x7F80) { nan++; continue; }   // bit test: -ffast-math drops isnan
@@ -187,11 +292,6 @@ int main(int argc, char** argv) {
             max_err = std::max(max_err, e);
             if (e > 0.02 * std::fabs(ref) + 0.02) bad++;
         }
-    std::sort(us.begin(), us.end());
-    const double med = us[us.size() / 2];
-    const double flop = 2.0 * m_pad * N * K;
-    std::printf("NPU: min %.1f us  median %.1f us  -> %.2f TFLOPS (padded rows), %.2f (real rows)\n", us[0], med,
-                flop / med * 1e-6, flop * M / m_pad / med * 1e-6);
     std::printf("vs fp32 of packed operands: rel L2 %.3e  max abs %.3e  bit-exact %.2f%%  out of tolerance %zu  unwritten %zu\n",
                 std::sqrt(se / std::max(sr, 1e-30)), max_err, 100.0 * exact / ((double)M * N), bad, nan);
     const bool pass = bad == 0 && nan == 0;

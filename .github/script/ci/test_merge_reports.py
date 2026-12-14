@@ -11,10 +11,12 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -37,6 +39,10 @@ class Merge(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
+        # Build and Test's own CI_MQ_LIVE would decide whether budgets are checked.
+        env = mock.patch.dict(os.environ, {"CI_MQ_LIVE": ""})
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -156,6 +162,107 @@ class Merge(unittest.TestCase):
         self.assertEqual(rows[2], ["Windows HRX", "pr", "1.2.3", "", "✅", "✅", "2 min"])
         self.assertIn("| Linux XRT portable | api | tools | qwen3:0.6b | HTTP 500: k_proj_run failed \\| timeout |",
                       text)
+
+
+class Budgets(unittest.TestCase):
+    """The suite time budgets of .github/ci/budgets.yml: a warning, never a failure."""
+
+    setUp, tearDown, put, run_merge, table = (Merge.setUp, Merge.tearDown, Merge.put, Merge.run_merge,
+                                              Merge.table)
+
+    def timed(self, suite, *seconds, model="m:1b") -> list:
+        return [dict(res(suite, PASS, case=f"c{i}", model=model), seconds=s) for i, s in enumerate(seconds)]
+
+    def run_merge(self, *extra: str) -> tuple[int, str, str]:
+        return Merge.run_merge(self, "--check-budgets", *extra)
+
+    def test_checked_only_once_the_merge_queue_is_live(self):
+        self.put("a", report("A", ["chat"], self.timed("chat", 900)))
+        for live, checked in (("", False), ("false", False), ("true", True)):
+            with self.subTest(live=live), mock.patch.dict(os.environ, {"CI_MQ_LIVE": live}):
+                rc, text, err = Merge.run_merge(self)
+                self.assertEqual(rc, 0)
+                self.assertEqual("### Suite time budgets" in text, checked)
+                self.assertEqual("::warning" in err, checked)
+
+    def test_a_scripts_own_cases_are_not_counted_twice(self):
+        """api records run_all.py's lines (no tier) inside openai_api_test's time."""
+        api = [dict(res("api", PASS, case="load"), seconds=2, tier="core"),
+               dict(res("api", PASS, case="openai_api_test"), seconds=80, tier="core"),
+               dict(res("api", PASS, case="test_x.case_a"), seconds=40),
+               dict(res("api", PASS, case="test_x.case_b"), seconds=40),
+               dict(res("api", PASS, case="openai_usage"), seconds=3, tier="core")]
+        self.put("a", report("A", ["api"], api))
+        _, text, _ = self.run_merge()
+        self.assertIn("| A | api | 85 s per model (1 models) | 90 s | 94% near |", text)
+
+    def test_left_out_cases(self):
+        """asr_chat's chat-audio is recorded under asr; the asr budget is whisper's."""
+        asr = [dict(res("asr", PASS, case="wer"), seconds=50, tier="core"),
+               dict(res("asr", PASS, case="chat-audio", model="g:4b"), seconds=300, tier="variant")]
+        self.put("a", report("A", ["asr"], asr))
+        _, text, err = self.run_merge()
+        self.assertNotIn("budget", text)
+        self.assertEqual(err, "")
+
+    def test_the_budgets_file(self):
+        budgets = merge_reports.load_budgets(merge_reports.BUDGETS)
+        self.assertEqual(budgets["warn_at"], 0.9)
+        self.assertEqual(budgets["suites"], {"chat": {"seconds": 150},
+                                             "asr": {"seconds": 120, "leave_out": "chat-audio"},
+                                             "api": {"seconds_per_model": 90}})
+        self.assertEqual(budgets["shards"], {"api-one-variant": 180, "win-xrt-os-sensitive": 75})
+        self.assertIsNone(budgets["shard_max"])
+
+    def test_parser(self):
+        path = self.dir / "b.yml"
+        path.write_text("# c\nwarn_at: 0.5  # half\nsuites:\n  chat:\n    seconds: 10\n"
+                        "  api:\n    seconds_per_model: 2.5\nother: text\nnone: null\n", encoding="utf-8")
+        self.assertEqual(merge_reports.load_budgets(path),
+                         {"warn_at": 0.5, "suites": {"chat": {"seconds": 10}, "api": {"seconds_per_model": 2.5}},
+                          "other": "text", "none": None})
+        path.write_text("suites:\n  - chat\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            merge_reports.load_budgets(path)
+
+    def test_warns_at_90_percent_and_over(self):
+        self.put("a", report("A", ["chat", "asr"], self.timed("chat", 100, 35) + self.timed("asr", 100)))
+        self.put("b", report("B", ["chat"], self.timed("chat", 200)))
+        rc, text, err = self.run_merge()
+        self.assertEqual(rc, 0)
+        self.assertIn("### Suite time budgets", text)
+        self.assertIn("| A | chat | 135 s | 150 s | 90% near |", text)
+        self.assertIn("| B | chat | 200 s | 150 s | 133% ⚠️ over |", text)
+        self.assertNotIn("| A | asr |", text)  # 83%
+        self.assertEqual(err.count("::warning title=NPU time budget::"), 2)
+
+    def test_per_model_and_tier(self):
+        api = self.timed("api", 80, 20, model="a:1b") + self.timed("api", 50, model="b:1b")
+        self.put("a", report("A", ["api"], api))  # 150 s over 2 models: 75 s, 83%
+        self.put("b", report("B", ["api"], self.timed("api", 85, model="a:1b")))  # 94%
+        self.put("c", report("C", ["chat"], self.timed("chat", 900), tier="full"))
+        _, text, err = self.run_merge()
+        self.assertIn("| B | api | 85 s per model (1 models) | 90 s | 94% near |", text)
+        self.assertNotIn("| A | api", text)
+        self.assertNotIn("| C |", text.split("### Suite time budgets")[1])
+        self.assertEqual(err.count("::warning"), 1)
+
+    def test_nothing_near_budget_adds_nothing(self):
+        self.put("a", report("A", ["chat"], self.timed("chat", 10)))
+        _, text, err = self.run_merge()
+        self.assertNotIn("budget", text)
+        self.assertEqual(err, "")
+
+    def test_a_broken_or_missing_file_does_not_cost_the_summary(self):
+        self.put("a", report("A", ["chat"], self.timed("chat", 900)))
+        broken = self.dir / "broken.yml"
+        broken.write_text("suites: [chat]\nnot yaml we read\n", encoding="utf-8")
+        rc, text, err = self.run_merge("--budgets", str(broken))
+        self.assertEqual(rc, 0)
+        self.assertIn("cannot read broken.yml", err)
+        self.assertEqual(self.table(text)[1][0], "A")
+        rc, text, err = self.run_merge("--budgets", str(self.dir / "absent.yml"))
+        self.assertEqual((rc, err), (0, ""))
 
 
 if __name__ == "__main__":
