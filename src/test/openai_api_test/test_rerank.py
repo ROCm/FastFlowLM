@@ -73,7 +73,7 @@ def scores(body: dict[str, Any]) -> dict[int, float]:
     return {r["index"]: r["relevance_score"] for r in body["results"]}
 
 
-@case
+@case(tier="core")
 def reply_has_the_rerank_shape(api: Api) -> None:
     """object/model/results/usage; results sorted by score, each index once, no document by default."""
     body = rerank(api, DOCUMENTS)
@@ -94,7 +94,7 @@ def reply_has_the_rerank_shape(api: Api) -> None:
            and usage.get("total_tokens") == usage["prompt_tokens"], f"usage: {usage}")
 
 
-@case
+@case(tier="core")
 def a_relevant_document_scores_above_unrelated_ones(api: Api) -> None:
     """The Beijing sentence ranks first for 'capital of China', the gravity text last."""
     body = rerank(api, DOCUMENTS)
@@ -103,7 +103,7 @@ def a_relevant_document_scores_above_unrelated_ones(api: Api) -> None:
     expect(by_index[1] > 0.5 > by_index[0], f"scores {by_index}")
 
 
-@case
+@case(tier="core")
 def top_n_cuts_the_sorted_list(api: Api) -> None:
     """top_n keeps the best n; a top_n above the document count keeps them all."""
     full = rerank(api, DOCUMENTS)["results"]
@@ -113,7 +113,7 @@ def top_n_cuts_the_sorted_list(api: Api) -> None:
     expect(many == full, f"top_n 10: {many}, full {full}")
 
 
-@case
+@case(tier="core")
 def return_documents_and_object_documents(api: Api) -> None:
     """return_documents adds {"text"}; documents given as {"text": ...} score as the strings do."""
     plain = rerank(api, DOCUMENTS)
@@ -123,7 +123,7 @@ def return_documents_and_object_documents(api: Api) -> None:
     expect(scores(returned) == scores(plain), f"objects {scores(returned)} vs strings {scores(plain)}")
 
 
-@case
+@case(tier="core")
 def scores_do_not_depend_on_the_other_documents(api: Api) -> None:
     """Each document alone, all in one request, reversed, and repeated: the same score, bit for bit."""
     together = scores(rerank(api, DOCUMENTS))
@@ -137,7 +137,7 @@ def scores_do_not_depend_on_the_other_documents(api: Api) -> None:
         expect(alone == together[i], f"document {i}: alone {alone!r}, in the request {together[i]!r}")
 
 
-@case
+@case(tier="core")
 def aliases_answer_like_v1_rerank(api: Api) -> None:
     """/rerank, /v1/reranking and /api/rerank give the /v1/rerank reply."""
     reference = rerank(api, DOCUMENTS)
@@ -145,7 +145,7 @@ def aliases_answer_like_v1_rerank(api: Api) -> None:
         expect(rerank(api, DOCUMENTS, path=path) == reference, f"{path} differs from /v1/rerank")
 
 
-@case
+@case(tier="core")
 def instruction_reaches_the_prompt(api: Api) -> None:
     """A custom instruction is accepted and changes the prompt tokens."""
     default = rerank(api, [BEIJING])["usage"]["prompt_tokens"]
@@ -153,7 +153,7 @@ def instruction_reaches_the_prompt(api: Api) -> None:
     expect(custom != default, f"prompt_tokens {custom} with a custom instruction, {default} without")
 
 
-@case
+@case(tier="core")
 def malformed_requests_get_400(api: Api) -> None:
     """Missing or mistyped fields, an empty batch and a non-reranking model get HTTP 400."""
     needs_reranker(api)
@@ -181,7 +181,7 @@ def malformed_requests_get_400(api: Api) -> None:
     expect(post(api, good).status == 200, "the server stopped serving after the malformed requests")
 
 
-@case
+@case(tier="core")
 def chat_on_the_reranking_model_gets_400(api: Api) -> None:
     """Chat and text completions name the model a reranking model."""
     needs_reranker(api)
