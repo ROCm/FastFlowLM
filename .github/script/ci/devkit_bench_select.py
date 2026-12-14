@@ -95,7 +95,7 @@ RTP_LOCK = f"{XCLBIN}rtp_addresses.lock.txt"
 # The families flm bench and the chat benches cannot measure: embedding,
 # ASR, reranking and the decision models.
 NOT_BENCHED = {"embed-gemma", "whisper-v3", "whisper", "cohere-transcribe2", "r2t2", "d3", "d1",
-               "qwen3-reranker"}
+               "qwen3-reranker", "parakeet-tdt-v2"}
 MODEL_ID = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 
 # include/models/<x> directories whose name is no engine's: x -> (engine,

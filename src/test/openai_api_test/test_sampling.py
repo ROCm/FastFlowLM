@@ -128,7 +128,7 @@ def window_whole_reply(api: Api) -> None:
     expect_same(api, whole, huge, "repeat_last_n -1 and 2**40 differ")
 
 
-@case(tier="full")
+@case(tier="full", guards="#1030")
 def top_k_zero_turns_top_k_off(api: Api) -> None:
     """top_k 0 and -1 are accepted and turn top-k off; a vocabulary-wide top_k samples the same."""
     for off in (0, -1):

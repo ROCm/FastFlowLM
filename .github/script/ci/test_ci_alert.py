@@ -111,6 +111,47 @@ class Signatures(unittest.TestCase):
         self.assertEqual(ca.error_key(a),
                          "Failed to load <model> model: Failed to allocate hrx::ext::bo: hrx_buffer_allocate failed")
 
+    def test_error_key_keeps_exit_codes_and_http_status(self):
+        self.assertNotEqual(ca.error_key("flm serve exited with code 0xC0000005 before it was ready"),
+                            ca.error_key("flm serve exited with code 0xC0000409 before it was ready"))
+        self.assertNotEqual(ca.error_key("HttpError: HTTP 404 from http://h:1/v1/models: not found"),
+                            ca.error_key("HttpError: HTTP 500 from http://h:1/v1/models: not found"))
+        # What differs between occurrences still goes: the port in the URL,
+        # a pointer, a count.
+        self.assertEqual(ca.error_key("HTTP 500 from http://h:46753/x: buffer at 0xdeadbeef, 12 bytes"),
+                         ca.error_key("HTTP 500 from http://h:1/x: buffer at 0x1234, 7 bytes"))
+
+    def test_error_key_reads_an_unterminated_message(self):
+        cut = '{"error":{"message":"Failed to load a:1b model: Failed to allocate hrx::ext::bo: hrx_buffer_alloc'
+        self.assertEqual(ca.error_key("HttpError: HTTP 500 from http://h:1/v1/chat/completions: " + cut),
+                         "Failed to load <model> model: Failed to allocate hrx::ext::bo: hrx_buffer_alloc")
+
+    def test_error_key_keeps_the_end_of_a_long_message(self):
+        msg = "Failed to load <model> model: " + "x" * 100 + " the cause"
+        self.assertTrue(ca.error_key(msg).endswith("the cause"))
+        self.assertEqual(len(ca.error_key("y " * 200)), 160)
+
+    def test_long_detail_gives_one_key(self):
+        # The message is read from the whole line: a long model id and URL
+        # push its closing quote past the stored detail's 300 characters.
+        def line(model):
+            return (f"{TS}  FAIL chat/answer [{model}] (0.5s): HttpError: HTTP 500 from "
+                    f"http://127.0.0.1:46753/v1/chat/completions/{'p' * 80}: "
+                    f'{{"error":{{"message":"Failed to load {model} model: Failed to allocate hrx::ext::bo: '
+                    f'hrx::ext::bo: hrx_buffer_allocate failed","type":"server_error"}}}}')
+        fs = ca.parse_log("j", "\n".join([line("a:1b"), line("qwen3.6-moe-very-long-model-name:35b-a3b")]))
+        self.assertEqual(len(fs[1].detail), 300)
+        self.assertEqual(fs[0].error, fs[1].error)
+        self.assertEqual(fs[0].error, "Failed to load <model> model: Failed to allocate hrx::ext::bo: "
+                                      "hrx::ext::bo: hrx_buffer_allocate failed")
+
+    def test_generic_and_job_failures_form_no_cascade_key(self):
+        self.assertEqual(ca.cascade_key(ca.Failure("j", "chat", "answer", "a:1b",
+                                                   "AssertionError: Inference failed; the current "
+                                                   "conversation was cleared")), "")
+        self.assertEqual(ca.cascade_key(ca.Failure("j", "job", "Build: x", "", "x")), "")
+        self.assertEqual(ca.cascade_key(ca.Failure("j", "chat", "answer", "a:1b", "boom")), "chat: boom")
+
     def test_marker_roundtrip(self):
         body = ca.issue_body("chat/answer [m]", [ca.Failure("j", "chat", "answer", "m")],
                              ca.Context({"html_url": "u", "event": "push", "head_sha": "a" * 40}))
@@ -166,6 +207,18 @@ def run_dict(event="push", attempt=1, conclusion="failure"):
 JOB = {"id": 1, "name": "Test Linux XRT portable", "conclusion": "failure", "html_url": "https://x/job/1"}
 LOST = [{"message": "The self-hosted runner lost communication with the server."}]
 
+CASCADE_ERR = 'HttpError: HTTP 500: {"error":{"message":"Failed to load {m} model: hrx_buffer_allocate failed"}}'
+CASCADE = "cascade: chat: Failed to load <model> model: hrx_buffer_allocate failed"
+
+
+def cascade_log() -> str:
+    """One model's failure, then three models failing alike after it (run 49265586574)."""
+    lines = [f"{TS}  FAIL chat/vision-photo [minicpm-ocr:1.0] (63.8s): Inference failed"]
+    for m in ("a:1b", "b:2b", "c:3b"):
+        for case in ("answer", "non-stream"):
+            lines.append(f"{TS}  FAIL chat/{case} [{m}] (0.5s): " + CASCADE_ERR.replace("{m}", m))
+    return "\n".join(lines)
+
 
 class PlanTests(unittest.TestCase):
     def test_only_main_push_and_schedule(self):
@@ -190,17 +243,84 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(plan.issues)
 
     def test_a_cascade_is_one_issue(self):
-        err = ('HttpError: HTTP 500: {"error":{"message":"Failed to load {m} model: hrx_buffer_allocate failed"}}')
-        lines = [f"{TS}  FAIL chat/vision-photo [minicpm-ocr:1.0] (63.8s): Inference failed"]
-        for m in ("a:1b", "b:2b", "c:3b"):
-            for case in ("answer", "non-stream"):
-                lines.append(f"{TS}  FAIL chat/{case} [{m}] (0.5s): " + err.replace("{m}", m))
-        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "\n".join(lines)}), 9, "o/r")
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: cascade_log()}), 9, "o/r")
         sigs = sorted(s for s, _, _, _ in plan.issues)
-        self.assertEqual(sigs, ["cascade: Failed to load <model> model: hrx_buffer_allocate failed",
-                                "chat/vision-photo [minicpm-ocr:1.0]"])
+        self.assertEqual(sigs, [CASCADE, "chat/vision-photo [minicpm-ocr:1.0]"])
         body = next(b for s, _, b, _ in plan.issues if s.startswith("cascade"))
         self.assertEqual(body.count("| Test Linux XRT portable |"), 6)
+        # It names what came before it, by the issue this run opens for it.
+        self.assertIn("preceded by `chat/vision-photo [minicpm-ocr:1.0]` (", body)
+        self.assertIn("(#31)", ca.fill_refs(body, {"chat/vision-photo [minicpm-ocr:1.0]": 31}))
+        self.assertIn("(a new issue)", ca.render(plan))
+
+    def test_an_open_cascade_gets_a_comment_and_the_pull_note(self):
+        # A second run with the cascade issue open: a comment, no new issue,
+        # and still a note on the merged pull request, whose change may be a
+        # new cause of the same error.
+        issues = [{"number": 1405, "body": ca.MARKER.format(ca.sig_id(CASCADE))},
+                  {"number": 1389, "body": ca.MARKER.format(ca.sig_id("chat/vision-photo [minicpm-ocr:1.0]"))}]
+        api = self.stale_api("2026-12-11T17:00:00Z", "2026-12-11T16:10:00Z", issues)
+        api._logs = {1: cascade_log()}
+        plan = ca.plan_alert(api, 9, "o/r")
+        self.assertEqual(plan.issues, [])
+        self.assertEqual(sorted(n for n, _ in plan.comments), [1389, 1405])
+        comment = dict(plan.comments)[1405]
+        self.assertIn("preceded by `chat/vision-photo [minicpm-ocr:1.0]` (#1389)", comment)
+        self.assertEqual(plan.pull_note[0], 1324)
+        note = ca.pull_note_text(plan.pull_note, {})
+        self.assertIn("#1405 (open already; a cascade", note)
+        self.assertIn("#1389 (seen before)", note)
+
+    def test_a_cascade_issue_with_the_old_key_is_found(self):
+        # #1405 was opened with the key #1402 made: no suite, codes as "#".
+        old = "cascade: Failed to load <model> model: hrx_buffer_allocate failed"
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: cascade_log()},
+                                     issues=[{"number": 1405, "body": ca.MARKER.format(ca.sig_id(old))}]),
+                             9, "o/r")
+        self.assertIn(1405, [n for n, _ in plan.comments])
+        self.assertEqual([s for s, _, _, _ in plan.issues], ["chat/vision-photo [minicpm-ocr:1.0]"])
+        self.assertEqual(plan.aliases[CASCADE], [old])
+
+    def test_a_cascade_counts_across_jobs(self):
+        # Three models on Linux make it a cascade; two on Windows join it.
+        win = {**JOB, "id": 2, "name": "Test Windows XRT"}
+        lines = [f"{TS}  FAIL chat/answer [{m}] (0.5s): " + CASCADE_ERR.replace("{m}", m) for m in ("d:1b", "e:2b")]
+        api = FakeApi(run=run_dict(), jobs=[JOB, win], logs={1: cascade_log(), 2: "\n".join(lines)})
+        plan = ca.plan_alert(api, 9, "o/r")
+        self.assertEqual(sorted(s for s, _, _, _ in plan.issues), [CASCADE, "chat/vision-photo [minicpm-ocr:1.0]"])
+        body = next(b for s, _, b, _ in plan.issues if s == CASCADE)
+        self.assertEqual(body.count("| Test Windows XRT |"), 2)
+
+    def test_a_cascade_is_per_suite(self):
+        lines = [f"{TS}  FAIL {suite}/answer [{m}] (0.5s): server gone"
+                 for suite in ("chat", "embed") for m in ("a:1b", "b:2b", "c:3b")]
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "\n".join(lines)}), 9, "o/r")
+        self.assertEqual(sorted(s for s, _, _, _ in plan.issues),
+                         ["cascade: chat: server gone", "cascade: embed: server gone"])
+        body = next(b for s, _, b, _ in plan.issues if s == "cascade: chat: server gone")
+        self.assertIn("preceded by: nothing", body)
+
+    def test_generic_errors_form_no_cascade(self):
+        lines = [f"{TS}  FAIL chat/answer [{m}] (0.5s): HttpError: HTTP 500 from http://h:1/v1/chat/completions: "
+                 f'{{"error":{{"message":"Inference failed; the current conversation was cleared"}}}}'
+                 for m in ("a:1b", "b:2b", "c:3b")]
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "\n".join(lines)}), 9, "o/r")
+        self.assertEqual(sorted(s for s, _, _, _ in plan.issues),
+                         ["chat/answer [a:1b]", "chat/answer [b:2b]", "chat/answer [c:3b]"])
+
+    def test_generic_error_with_a_cause_forms_a_cascade(self):
+        lines = [f"{TS}  FAIL chat/answer [{m}] (0.5s): HttpError: HTTP 500 from http://h:1/v1/chat/completions: "
+                 f'{{"error":{{"message":"Inference failed; the current conversation was cleared '
+                 f'(hrx_buffer_allocate failed)"}}}}'
+                 for m in ("a:1b", "b:2b", "c:3b")]
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: "\n".join(lines)}), 9, "o/r")
+        self.assertEqual([s for s, _, _, _ in plan.issues],
+                         ["cascade: chat: Inference failed; the current conversation was cleared "
+                          "(hrx_buffer_allocate failed)"])
+        bare = "Inference failed; unload/reload is required because the model is poisoned"
+        self.assertEqual(ca.cascade_key(ca.Failure("j", "chat", "answer", "a:1b", bare)), "")
+        self.assertEqual(ca.cascade_key(ca.Failure("j", "chat", "answer", "a:1b", bare + " (bad fence)")),
+                         f"chat: {bare} (bad fence)")
 
     def test_two_models_failing_alike_are_no_cascade(self):
         lines = [f"{TS}  FAIL chat/answer [{m}] (0.5s): same error" for m in ("a:1b", "b:2b")]

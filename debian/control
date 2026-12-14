@@ -4,6 +4,7 @@ Priority: optional
 Maintainer: FastFlowLM <noreply@example.com>
 Build-Depends: debhelper-compat (= 13),
  build-essential,
+ ca-certificates,
  cargo,
  cmake,
  git,

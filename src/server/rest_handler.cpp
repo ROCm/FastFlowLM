@@ -909,7 +909,7 @@ std::optional<json> RestHandler::chat_model_error(const std::string& model_tag) 
         std::string message;
         if (family == "d3" || family == "d1") {
             message = "Model '" + tag + "' is a decision model, not a chat model; use POST /v1/systemone.";
-        } else if (flm::is_whisper_family(family) || family == "cohere-transcribe2") {
+        } else if (flm::is_whisper_family(family) || flm::is_engine_asr_family(family)) {
             message = "Model '" + tag + "' is a transcription model, not a chat model; use POST /v1/audio/transcriptions.";
         } else {
             message = "Model '" + tag + "' does not support chat completions.";
@@ -1001,6 +1001,24 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
             this->cohere_asr_engine->load_model(this->supported_models.get_model_path(tag),
                                                 utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
             this->cohere_asr_tag = tag;
+        }
+        catch (const std::exception& e) {
+            header_print("ERROR", "Failed to load ASR model: " + std::string(e.what()));
+            exit(EXIT_FAILURE);
+        }
+        return;
+    }
+    if (asr_family == "parakeet-tdt-v2") {
+        // Parakeet-TDT: an engine of its own beside the chat model, as Cohere Transcribe; its kernels are in the
+        // model's xclbin folder
+        try {
+            auto [tag, info] = this->supported_models.get_model_info(ensure_tag);
+            auto* device = utils::require_npu_device(npu_device_inst, power_mode);
+            const std::string folder = info.value("xclbin_folder", info.at("name").get<std::string>());
+            this->parakeet_asr_engine = std::make_unique<ParakeetASR>(device, this->preemption);
+            this->parakeet_asr_engine->load_model(this->supported_models.get_model_path(tag),
+                                                  utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
+            this->parakeet_asr_tag = tag;
         }
         catch (const std::exception& e) {
             header_print("ERROR", "Failed to load ASR model: " + std::string(e.what()));
@@ -3402,20 +3420,25 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
 }
 
 #ifndef FLM_NO_AUDIO
-///@brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...), with the Whisper path's formats:
+///@brief /v1/audio/transcriptions on an ASR engine of its own: Cohere Transcribe (-a cohere-transcribe2:...) or
+///       Parakeet-TDT (-a parakeet-tdt-v2:...), with the Whisper path's formats:
 ///       json {model, text}; text; verbose_json {task, language, duration, text, segments, words, model}; srt; vtt. With
-///       stream, the OpenAI transcription events: one transcript.text.delta per segment as each chunk (<= 35 s) is done
-///       (with the segment's start, end and words beside the delta), then transcript.text.done and `data: [DONE]`. Segments are cut from the word times at pauses (CohereASR::group_words), or are the chunks when
-///       the request needs no times (json, text).
-void RestHandler::handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
+///       stream, the OpenAI transcription events: one transcript.text.delta per segment as each chunk (Cohere <= 35 s,
+///       Parakeet <= 30 s) is done (with the segment's start, end and words beside the delta), then transcript.text.done
+///       and `data: [DONE]`. Segments are cut from the word times (Asr::group_words), or are the chunks when the request
+///       needs no times (json, text).
+///@param engine CohereASR or ParakeetASR
+///@param tag the model that ran (the answer's model), not the name the request asked for
+template <class Asr>
+void RestHandler::handle_engine_transcription(Asr& engine, const std::string& tag, const json& request,
+                                              const std::string& response_format, bool stream,
                                               std::function<void(const json&)> send_response,
                                               StreamResponseCallback send_streaming_response,
                                               std::shared_ptr<CancellationToken> cancellation_token) {
     const std::string language = request.value("language", "");
-    const std::string answer_model = this->cohere_asr_tag;  // the model that ran, not the name the request asked for
-    if (!language.empty() && !this->cohere_asr_engine->has_language(language)) {
-        send_response({{"error", {{"message", this->cohere_asr_tag + " has no language '" + language +
-                                              "' (ar de el en es fr it ja ko nl pl pt vi zh; none to detect it)"},
+    const std::string answer_model = tag;
+    if (!language.empty() && !engine.has_language(language)) {
+        send_response({{"error", {{"message", tag + " has no language '" + language + "' (" + Asr::languages() + ")"},
                                   {"type", "invalid_request_error"}, {"code", 400}}}});
         return;
     }
@@ -3423,17 +3446,17 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
     const std::vector<uint8_t> audio(file_content.begin(), file_content.end());
     const bool timed = stream || response_format == "verbose_json" || response_format == "srt" || response_format == "vtt";
     auto cancelled = [&cancellation_token] { return cancellation_token && cancellation_token->cancelled(); };
-    auto words_json = [](const std::vector<CohereASR::word>& words) {
+    auto words_json = [](const std::vector<typename Asr::word>& words) {
         json a = json::array();
         for (const auto& w : words) a.push_back({{"word", w.text}, {"start", w.start}, {"end", w.end}});
         return a;
     };
     const bool log_transcript = flm::log_privacy::raw_output_enabled();
-    header_print("FLM", "Transforming audio to text (" << this->cohere_asr_tag << (stream ? ", streaming" : "") << ")...");
-    CohereASR::result r;
+    header_print("FLM", "Transforming audio to text (" << tag << (stream ? ", streaming" : "") << ")...");
+    typename Asr::result r;
     int seg_id = 0;
     try {
-        r = this->cohere_asr_engine->transcribe(audio, language, timed, [&](const CohereASR::segment& s) {
+        r = engine.transcribe(audio, language, timed, [&](const typename Asr::segment& s) {
             if (log_transcript) std::cout << "[" << s.start << " - " << s.end << "] " << s.text << std::endl;
             if (!stream) return;
             // the delta carries the separator the full text puts between segments (none for Chinese and Japanese)
@@ -3442,7 +3465,7 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
             if (!s.words.empty()) event["words"] = words_json(s.words);
             send_streaming_response(json("data: " + event.dump() + "\n\n"), false);
         }, cancelled);
-    } catch (const CohereASR::undecodable_audio& e) {
+    } catch (const typename Asr::undecodable_audio& e) {
         // nothing was streamed yet: the audio and the language are checked before the first chunk
         send_response({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}, {"code", 415}}}});
         return;
@@ -3789,7 +3812,14 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         const bool timed = response_format == "verbose_json" || response_format == "srt" || response_format == "vtt";
         if (this->cohere_asr_engine) {
             // -a cohere-transcribe2:...: it answers every transcription, whatever the model name
-            handle_cohere_transcription(request, response_format, stream, send_response, send_streaming_response, cancellation_token);
+            handle_engine_transcription(*this->cohere_asr_engine, this->cohere_asr_tag, request, response_format, stream,
+                                        send_response, send_streaming_response, cancellation_token);
+            return;
+        }
+        if (this->parakeet_asr_engine) {
+            // -a parakeet-tdt-v2:...: the same, English only
+            handle_engine_transcription(*this->parakeet_asr_engine, this->parakeet_asr_tag, request, response_format, stream,
+                                        send_response, send_streaming_response, cancellation_token);
             return;
         }
         // A model that transcribes by itself (r2t2) answers when it is the one asked for; any other model name is served by

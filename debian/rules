@@ -5,6 +5,12 @@
 FLM_USE_HRX ?= OFF
 FLM_CMAKE_ARGS ?=
 
+# Cargo keeps the crates it downloads under CARGO_HOME, by default ~/.cargo, and
+# clean-chroot builders like sbuild set HOME to a directory that does not exist.
+# A CARGO_HOME from the environment, like the one of the CI container, stays.
+CARGO_HOME ?= $(CURDIR)/debian/cargo-home
+export CARGO_HOME
+
 # The XRT package needs the system XRT runtime; the HRX one bundles libhrx.
 # The oga-hipep backend (GPU models) builds only with XRT. It loads HIP and
 # hipBLASLt with dlopen() when a GPU model starts, so the XRT package recommends

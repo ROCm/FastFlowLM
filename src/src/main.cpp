@@ -792,7 +792,7 @@ static int run_flm(int argc, char* argv[]) {
                 return 1;
             }
             const std::string asr_family = family_of(parsed_args.asr_tag);
-            const bool serve_only = asr_family == "r2t2" || asr_family == "cohere-transcribe2";
+            const bool serve_only = asr_family == "r2t2" || flm::is_engine_asr_family(asr_family);
             if (!flm::is_whisper_family(asr_family) && !(serve_only && parsed_args.command == "serve")) {
                 header_print("ERROR", parsed_args.asr_tag << " is not an ASR model" << (serve_only ? " for `flm run`; use `flm serve`" : "") << "; use e.g. -a whisper-v3:turbo");
                 return 1;
@@ -931,8 +931,8 @@ static int run_flm(int argc, char* argv[]) {
         }
         if ((parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "bench") &&
             parsed_args.model_tag != "model-faker" &&
-            availble_models.get_model_info(parsed_args.model_tag).second.value("details", nlohmann::json::object())
-                    .value("family", std::string()) == "cohere-transcribe2") {
+            flm::is_engine_asr_family(availble_models.get_model_info(parsed_args.model_tag).second
+                                     .value("details", nlohmann::json::object()).value("family", std::string()))) {
             header_print("ERROR", parsed_args.model_tag << " is a transcription model: use `flm serve -a "
                                   << parsed_args.model_tag << "` and POST /v1/audio/transcriptions");
             return 1;

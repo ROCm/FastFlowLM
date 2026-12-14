@@ -654,7 +654,7 @@ class Cli(unittest.TestCase):
         named here as off the GPU path (the NPU-only models' frontends and
         audio, the decision and embedding models, the NPU driver header)."""
         off_gpu = re.compile(r"^src/include/(AutoModel/modeling_|AutoDecisionModel/|AutoEmbeddingModel/"
-                             r"|audio/|whisper/|cohere_asr/|npu_utils/)")
+                             r"|audio/|whisper/|cohere_asr/|parakeet_tdt/|npu_utils/)")
         root = changes.REPO_ROOT
         missing = set()
         for top in ("src/server", "src/src", "src/runner", "src/pull", "src/common/oga", "src/include/oga"):

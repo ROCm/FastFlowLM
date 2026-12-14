@@ -7995,6 +7995,56 @@
             "path": "tokenizer_config.json"
         }
     ],
+    "parakeet-tdt-v2:0.6b": [
+        {
+            "type": "file",
+            "oid": "a6344aac8c09253b3b630fb776ae94478aa0275b",
+            "size": 1519,
+            "path": ".gitattributes"
+        },
+        {
+            "type": "file",
+            "oid": "8c6c081f0a1a3138350d13ae5dff7796f46770d5",
+            "size": 23640,
+            "path": "README.md"
+        },
+        {
+            "type": "file",
+            "oid": "a636c8abfb3a752851fea72a412a45d8fd48395d",
+            "size": 1179,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "dc54f1017d9e41ca2a5111aa5470e8fedbb85faa",
+            "size": 62,
+            "path": "configuration.json"
+        },
+        {
+            "type": "file",
+            "oid": "63a8a90aa57c920a69af543deb122c5705ff49e9",
+            "size": 1236646088,
+            "lfs": {
+                "oid": "b5462dc2ab60e594cf6dfce4c8d55c73df48320a656de3391e2a8d40f08210a2",
+                "size": 1236646088,
+                "pointerSize": 135
+            },
+            "xetHash": "a5e6a874542063f6b015b5ff2e29be3097d306c7963457c57e7e4f0fd65f10b9",
+            "path": "model.safetensors"
+        },
+        {
+            "type": "file",
+            "oid": "934fa28d7864abea13faea83744d46833a7aebf3",
+            "size": 417,
+            "path": "processor_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "db0d9533fafdb003c526edf662c213d43732b76a",
+            "size": 389203,
+            "path": "tokenizer.json"
+        }
+    ],
     "qwen3-reranker:8b": [
         {
             "type": "file",
