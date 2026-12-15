@@ -28,8 +28,9 @@
 # sh for the recipes; or CMakeLists.txt. Dependencies under C:/dev: XRT's headers,
 # xrt_coreutil.lib (xrtNPUfromDLL). launchlib writes the ELF itself (no aiebu).
 
-# FastFlowLM's names for this engine (flm looks for these; keep them)
-LIB_NAME := qwen3_5vl_npu_aie_next
+# FastFlowLM's names for this engine (flm looks for these). The images names keep
+# -dev04 until the other prebuilt engines move too: they equal model_list's "name".
+LIB_NAME := qwen3_5vl_npu_aie4
 IMAGES_2b := Qwen3.5-2B-dev04
 IMAGES_4b := Qwen3.5-4B-dev04
 
@@ -176,7 +177,7 @@ endif
 
 # -- into FastFlowLM -------------------------------------------------------------------
 # images: each size's programs (common + its own, without the headers) into
-# src/xclbins/images/<IMAGES_size>, as the flm_aie_next branch has them
+# src/xclbins/images/<IMAGES_size>, as the flm_aie4 branch has them
 images: $(OPS_STAMP)
 	mkdir -p $(FLM_IMAGES)
 	for size in $(SIZES); do \

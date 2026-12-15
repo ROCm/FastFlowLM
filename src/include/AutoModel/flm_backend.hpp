@@ -17,17 +17,17 @@
 namespace flm::backend {
 
 /// \brief whether Engine is built from the frontend's device
-/// \note The aie_next engines have no xclbin manager: they take the device the
+/// \note The aie4 engines have no xclbin manager: they take the device the
 ///       frontend opened, and must never open one of their own. The aie2p
 ///       engines take an npu_xclbin_manager instead.
 template <class Engine>
 inline constexpr bool kTakesDevice =
     std::is_constructible_v<Engine, LM_Config, flm_rt::device*, int>;
 
-/// \brief an engine built by an aie_next engine library loaded at run time
-/// \note An aie2p build links the aie2p engines. On dev04 silicon a family
-///       whose engine also has an aie_next build runs that one instead, from
-///       the library <engine>_aie_next beside the linked engines: the same
+/// \brief an engine built by an aie4 engine library loaded at run time
+/// \note An aie2p build links the aie2p engines. On npu3 silicon a family
+///       whose engine also has an aie4 build runs that one instead, from
+///       the library <engine>_aie4 beside the linked engines: the same
 ///       class with the same layout, so the frontend's casts to it still hold.
 ///       The library stays loaded for the rest of the process.
 struct NextEngine {
@@ -35,18 +35,18 @@ struct NextEngine {
     const flm_state_api* state_api = nullptr;  ///< the library's own table
 };
 
-/// \brief whether this machine runs the aie_next engine library `library`
-/// \param library e.g. "qwen3_6_moe_npu_aie_next"; nullptr for a family without one
+/// \brief whether this machine runs the aie4 engine library `library`
+/// \param library e.g. "qwen3_6_moe_npu_aie4"; nullptr for a family without one
 /// \note utils::get_device(), the platform the catalog picked the weights for.
 bool runs_next_engine(const char* library);
 
-/// \brief build an engine with the aie_next engine library `library`
+/// \brief build an engine with the aie4 engine library `library`
 /// \throws std::runtime_error if the library or its entry point is missing
 NextEngine create_next_engine(const char* library, const LM_Config& config,
                               flm_rt::device* device, int max_length);
 
 /// \brief the traits an flm engine registers with
-/// \param next_library the family's aie_next engine library, if it has one
+/// \param next_library the family's aie4 engine library, if it has one
 template <class Engine>
 BackendTraits flm_traits(const char* next_library = nullptr) {
     BackendTraits traits;
@@ -69,7 +69,7 @@ public:
         if (!context.config) {
             throw std::runtime_error("flm backend needs an LM_Config");
         }
-        // The library first: in an aie_next build the linked engine of a
+        // The library first: in an aie4 build the linked engine of a
         // shared class (qwen3_6_moe_npu) is one family's, not every family's.
         const bool next = runs_next_engine(next_library);
         if (kTakesDevice<Engine> || next) {
@@ -123,7 +123,7 @@ private:
 
 /// \brief a factory building FlmBackend<Engine>
 /// \tparam Engine the concrete engine type
-/// \param next_library the family's aie_next engine library, if it has one
+/// \param next_library the family's aie4 engine library, if it has one
 /// \return a factory suitable for BackendRegistry::register_backend
 template <class Engine>
 BackendFactory flm_factory(const char* next_library = nullptr) {

@@ -1620,7 +1620,7 @@ def catalog_diff(base: dict[str, dict], head: dict[str, dict]) -> tuple[set, lis
 
 
 # The NPU the self-hosted test runners have. A new entry for another NPU only
-# (a dev04 corelib entry) is one `flm list` leaves out there, so no runner can
+# (a npu3 corelib entry) is one `flm list` leaves out there, so no runner can
 # test it.
 RUNNER_PLATFORMS = {"aie2p"}
 # The fields that decide what an entry downloads: a change to any is weights

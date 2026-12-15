@@ -44,7 +44,7 @@ AMD Ryzen™ AI 7 350 (Kraken Point) with 32 GB DRAM; performance is comparable 
 
 ---
 
-## 🧪 Phi-4-mini-instruct Q8_0 GGUF on the core backend (`phi4-mini-it-core:4b`, `dev04`)
+## 🧪 Phi-4-mini-instruct Q8_0 GGUF on the core backend (`phi4-mini-it-core:4b`, `npu3`)
 
 These are **descriptive measurements from individual runs**, not a benchmark sweep and not a pass threshold. Each figure below comes from one run, not from an average over many. They are not comparable to the tables above, which sweep 1k–32k on NPU2.
 
@@ -52,7 +52,7 @@ These are **descriptive measurements from individual runs**, not a benchmark swe
 
 | | |
 |---|---|
-| Machine | dev04 development machine |
+| Machine | npu3 development machine |
 | OS | Microsoft Windows 11 Enterprise 10.0.26100 |
 | FastFlowLM commit | `16943bc4` |
 | corelib commit / version | `a8c6e8d` / `0.11.0`, built from source, loaded from beside `flm.exe` |

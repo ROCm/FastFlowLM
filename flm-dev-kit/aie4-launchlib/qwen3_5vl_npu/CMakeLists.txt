@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-# Windows (MSVC) build of the aie4 Qwen3.5 engine: qwen3_5vl_npu_aie_next.dll + .lib.
+# Windows (MSVC) build of the aie4 Qwen3.5 engine: qwen3_5vl_npu_aie4.dll + .lib.
 # Linux uses the Makefile. The same flags as the Makefile's Windows branch.
 #
 #   cmake -S . -B ../build/qwen3_5vl_npu/msvc -A x64 [-DQWEN3_5VL_OPS_DIR=<ops folder>]
@@ -21,8 +21,8 @@ if(NOT MSVC)
     message(FATAL_ERROR "CMakeLists.txt is the Windows (MSVC) build; on Linux use the Makefile.")
 endif()
 
-# FastFlowLM's name for this engine: flm loads qwen3_5vl_npu_aie_next.dll
-set(LIB_NAME qwen3_5vl_npu_aie_next)
+# FastFlowLM's name for this engine: flm loads qwen3_5vl_npu_aie4.dll
+set(LIB_NAME qwen3_5vl_npu_aie4)
 
 get_filename_component(AIE4_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 get_filename_component(FLM_DLL "${AIE4_ROOT}/../FLM_DLL" ABSOLUTE)

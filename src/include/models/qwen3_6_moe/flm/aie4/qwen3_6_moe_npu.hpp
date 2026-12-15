@@ -1,8 +1,8 @@
 /// \file qwen3_6_moe_npu.hpp
-/// \brief qwen3_6_moe_npu for the aie_next NPU
+/// \brief qwen3_6_moe_npu for the aie4 NPU
 /// \note Same class, fields and order as the aie2p header, so FLM's frontend
 ///       can read the vision fields directly; only one of the two headers is
-///       ever compiled into a build. The constructor differs: aie_next has no
+///       ever compiled into a build. The constructor differs: aie4 has no
 ///       xclbin manager, so it takes the frontend's device instead.
 #pragma once
 #include "lm_config.hpp"

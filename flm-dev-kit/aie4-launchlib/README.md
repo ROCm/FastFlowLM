@@ -25,15 +25,16 @@ FastFlowLM checkout.
 
 ## Names
 
-aie4 is the NPU generation, npu3 its device name in mlir-aie (`AIEDevice.npu3`).
-FastFlowLM itself still uses older names for this engine, and the build keeps them,
-so flm finds what it loads:
+aie4 is the NPU generation, npu3 its device name in mlir-aie (`AIEDevice.npu3`) and
+flm's platform id. The images folders keep their `-dev04` names for now: the prebuilt
+engines in `src/lib/xrt/` look for them, so they change when those engines are rebuilt.
+flm finds what it loads by these names:
 
 | What | Name flm uses |
 |---|---|
-| engine library | `qwen3_5vl_npu_aie_next.dll` / `libqwen3_5vl_npu_aie_next.so` (in `src/lib/xrt/`) |
+| engine library | `qwen3_5vl_npu_aie4.dll` / `libqwen3_5vl_npu_aie4.so` (in `src/lib/xrt/`) |
 | images folders | `src/xclbins/images/Qwen3.5-2B-dev04/`, `Qwen3.5-4B-dev04/` |
-| model_list platform | `dev04` |
+| model_list platform | `npu3` |
 
 ## 1. Set up the toolchain (Linux)
 
@@ -91,7 +92,7 @@ make install                        # the .so -> FastFlowLM src/lib/xrt/
 
 `make copy` copies into the FastFlowLM checkout that holds this folder (`FLM_REPO`, default
 `../../..`); pass `FLM_REPO=<path>` for another one. Copy the images only into a FastFlowLM
-whose flm loads the aie4 engine (the `flm_aie_next` branch today).
+whose flm loads the aie4 engine (the `flm_aie4` branch today).
 
 | Target | What it does | Needs |
 |---|---|---|

@@ -1,6 +1,6 @@
 /// \file test_llama_core_backend.cpp
 /// \brief flm::llama::core_factory against the fake corelib: the spec Llama 3 states
-#include "models/llama/core/dev04/llama_core_backend.hpp"
+#include "models/llama/core/npu3/llama_core_backend.hpp"
 #include "core/corelib_runtime.hpp"
 #include "../phi4_core/fake_corelib.hpp"
 #include "../phi4_core/test_support.hpp"

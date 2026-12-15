@@ -87,7 +87,7 @@ std::string FileUrl(const fs::path& path) {
 }
 
 void TestCoreCatalogHasExactlyFourFilesAndExpectedDirectoryName() {
-    const auto model = ResolvedModel(kCoreTag, "dev04");
+    const auto model = ResolvedModel(kCoreTag, "npu3");
     const std::vector<std::string> expected = {
         "Phi-4-mini-instruct-Q4_G128.gguf", "tokenizer.json",
         "tokenizer_config.json", "config.json"};
@@ -101,7 +101,7 @@ void TestCoreCatalogHasExactlyFourFilesAndExpectedDirectoryName() {
 }
 
 void TestGgufUrlContainsAmdRevisionAndFilename() {
-    const auto model = ResolvedModel(kCoreTag, "dev04");
+    const auto model = ResolvedModel(kCoreTag, "npu3");
     const auto source = resolve_file_source(model, "Phi-4-mini-instruct-Q4_G128.gguf", false);
     TEST_REQUIRE(source.url == std::string("https://huggingface.co/amd/Phi-4-mini-instruct-Q4_G128-GGUF/resolve/") +
                                   kAmdRevision + "/Phi-4-mini-instruct-Q4_G128.gguf?download=true");
@@ -109,7 +109,7 @@ void TestGgufUrlContainsAmdRevisionAndFilename() {
 }
 
 void TestThreeFrontendUrlsContainMicrosoftRevisionAndFilename() {
-    const auto model = ResolvedModel(kCoreTag, "dev04");
+    const auto model = ResolvedModel(kCoreTag, "npu3");
     for (const std::string filename : {"tokenizer.json", "tokenizer_config.json", "config.json"}) {
         const auto source = resolve_file_source(model, filename, false);
         TEST_REQUIRE(source.url == std::string("https://huggingface.co/microsoft/Phi-4-mini-instruct/resolve/") +
@@ -153,7 +153,7 @@ void TestActualCoreCatalogTreatsPinnedConfigWithoutFlmVersionAsCompatible() {
     const auto root = TempDirectory("actual-catalog-version");
     // Take the resolved entry and re-home it in a temp catalog, under the same
     // family: the tag is what says these are corelib artifacts.
-    const auto model = ResolvedModel(kCoreTag, "dev04");
+    const auto model = ResolvedModel(kCoreTag, "npu3");
     const nlohmann::json catalog = {
         {"model_path", "models"},
         {"models", {{"phi4-mini-it-core", {{"4b", model}}}}}};
@@ -163,7 +163,7 @@ void TestActualCoreCatalogTreatsPinnedConfigWithoutFlmVersionAsCompatible() {
     std::string root_string = root.string();
     // The tag names the corelib flow and the entry the next generation, so say
     // both are here.
-    model_list models(catalog_string, root_string, "dev04", {"flm", "core"});
+    model_list models(catalog_string, root_string, "npu3", {"flm", "core"});
     const auto model_path = root / "models" / kCoreDirName;
     for (const auto& filename : model.at("files")) {
         Write(model_path / filename.get<std::string>(), "placeholder");
@@ -1021,9 +1021,9 @@ void TestShippedCatalogDeclaresTheDflashDependant() {
     TEST_REQUIRE(std::find(labels.begin(), labels.end(), "single-turn") != labels.end());
     TEST_REQUIRE(std::find(labels.begin(), labels.end(), "tool-calling") == labels.end());
     // a platform without the base prunes the dependant with it
-    model_list dev04(path, exe_dir, "dev04", {"flm"});
-    TEST_REQUIRE(!dev04.is_model_supported(dflash));
-    TEST_REQUIRE(!dev04.is_model_supported(dflash_flash));
+    model_list npu3(path, exe_dir, "npu3", {"flm"});
+    TEST_REQUIRE(!npu3.is_model_supported(dflash));
+    TEST_REQUIRE(!npu3.is_model_supported(dflash_flash));
 
     // Qwen3.8 with the DFlash 2 draft: the same engine, the base's kernels (no xclbin copy), the draft package only
     // adds weights
@@ -1052,7 +1052,7 @@ void TestShippedCatalogDeclaresTheDflashDependant() {
     const auto ink_base = models.get_model_info("inkling-2:mini").second;
     TEST_REQUIRE(ink_base.at("name") == "Inkling-2-Mini-NPU2");
     TEST_REQUIRE(!ink_base.contains("base_model") && !ink_base.contains("draft_model_path"));
-    TEST_REQUIRE(!dev04.is_model_supported(ink));
+    TEST_REQUIRE(!npu3.is_model_supported(ink));
 
     // Gemma4-E4B with the Gemma4 MTP NPU assistant: base weights from gemma4-it:e4b, draft package holds
     // config.json + mtp_weight.q4nx, and its flash variant shares both packages.
@@ -1073,8 +1073,8 @@ void TestShippedCatalogDeclaresTheDflashDependant() {
     TEST_REQUIRE(mtp_flash_info.at("details").at("family") == "gemma4e-dflash-flash");
     TEST_REQUIRE(mtp_flash_info.at("default_context_length") == 1024);
     TEST_REQUIRE(mtp_flash_info.at("max_prefill_len") == 1024);
-    TEST_REQUIRE(!dev04.is_model_supported(mtp));
-    TEST_REQUIRE(!dev04.is_model_supported(mtp_flash));
+    TEST_REQUIRE(!npu3.is_model_supported(mtp));
+    TEST_REQUIRE(!npu3.is_model_supported(mtp_flash));
 }
 
 download_utils::DownloadRequest Request(const fs::path& source, const fs::path& destination,

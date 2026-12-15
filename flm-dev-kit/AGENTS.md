@@ -53,7 +53,7 @@ flm-dev-kit/
 └── aie4-launchlib/          aie4 (npu3): launchlib, include/npu_utils, std_ops, qwen3_5vl_npu.
                              Public mlir-aie + Peano wheels (MLIR_AIE_SETUP.md); no compiled
                              file in git: `make copy` builds the ops and copies the images into
-                             ../src/xclbins/images. Output names keep flm's aie_next/dev04.
+                             ../src/xclbins/images (folder names still end in -dev04).
 ```
 
 The aiebu libraries are not in the dev kit: XRT builds link FastFlowLM's `../src/lib/xrt/libaiebu.a`

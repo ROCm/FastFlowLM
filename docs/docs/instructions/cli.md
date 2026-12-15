@@ -292,7 +292,7 @@ flm serve llama3.2:1b --ctx-len 8192
 | `core` | AMD's ryzenai-corelib | the next NPU generation |
 | `oga-hipep` | onnxruntime-genai with a hip-ep runtime installed on demand | a compatible AMD GPU on Windows or Linux |
 
-You normally never set this. The model tag already names the flow — a family ending in `-core` wants corelib's kernels, one ending in `-oga-hipep` wants the GPU through hip-ep, everything else FastFlowLM's — and `flm list` filters by the available backends and the NPU generation. OGA checks the GPU and runtime when the model loads. `flm run` separately prints the silicon as `NPU platform: dev04`. A model family has at most one engine per backend, so there is nothing to choose between.
+You normally never set this. The model tag already names the flow — a family ending in `-core` wants corelib's kernels, one ending in `-oga-hipep` wants the GPU through hip-ep, everything else FastFlowLM's — and `flm list` filters by the available backends and the NPU generation. OGA checks the GPU and runtime when the model loads. `flm run` separately prints the silicon as `NPU platform: npu3`. A model family has at most one engine per backend, so there is nothing to choose between.
 
 The flag exists for overriding what the tag says, and for the targets that will join this list later:
 

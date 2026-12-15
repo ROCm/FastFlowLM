@@ -188,7 +188,7 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
 
 #ifdef _WIN32
 /// \brief the NPU PCI IDs (AMD vendor 1022) validate accepts
-/// \note 17F0 is XDNA2 (aie2p); 17F1 is the next generation (dev04). The
+/// \note 17F0 is XDNA2 (aie2p); 17F1 is the next generation (npu3). The
 ///       driver's display name differs between them ("NPU Compute Accelerator
 ///       Device" vs "AMD XDNA(TM) NPU"), so the driver is found by this ID too.
 struct npu_pci_id {
@@ -288,13 +288,13 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
     bool print_human = !quiet && !json_output;
 #ifdef FLM_ENABLE_CORE
     // The stock checks below hold an XDNA2 device ID, driver line, firmware and
-    // column count against what FastFlowLM's own kernels need. On dev04 only
+    // column count against what FastFlowLM's own kernels need. On npu3 only
     // corelib's models run, so the NPU is ready when corelib says it can run
     // them: the same gate the core backend comes up behind, which loads XRT
     // and asks whether the NPU stack is one corelib supports, opening no
     // context. On aie2p a corelib build runs FastFlowLM's own models, and they
     // are checked as in any other.
-    if (utils::get_device() == utils::npu_platform::dev04) {
+    if (utils::get_device() == utils::npu_platform::npu3) {
         nlohmann::json validation_json = {
             {"object", "npu_stack_validation"},
 #ifdef _WIN32
@@ -302,7 +302,7 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
 #else
             {"platform", "linux"},
 #endif
-            {"npu_platform", std::string(utils::platform_id(utils::npu_platform::dev04))},
+            {"npu_platform", std::string(utils::platform_id(utils::npu_platform::npu3))},
             {"backend", "core"}
         };
         bool corelib_npu_ok = true;
@@ -523,7 +523,7 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
         sscanf(drv.c_str(), "%d.%d.%d.%d", &ver[0], &ver[1], &ver[2], &ver[3]) == 4;
     bool drv_ok = drv_parsed;
     if (drv_ok && device_gen == utils::npu_platform::aie2p) {
-        // __NPU_VERSION__ is the minimum of the aie2p driver line; dev04 ships
+        // __NPU_VERSION__ is the minimum of the aie2p driver line; npu3 ships
         // on its own driver line, which that minimum says nothing about.
         int mver[4] = {0, 0, 0, 0};
         if (sscanf(__NPU_VERSION__, "%d.%d.%d.%d", &mver[0], &mver[1], &mver[2], &mver[3]) == 4)

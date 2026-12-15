@@ -8,8 +8,8 @@
 
 #include "AutoModel/modeling_qwen3_5vl.hpp"
 #include "metrices.hpp"
-#if defined(FLM_NPU_AIE_NEXT)
-#include "models/qwen3_5vl/flm/aie_next/qwen3_5vl_npu.hpp"
+#if defined(FLM_NPU_AIE4)
+#include "models/qwen3_5vl/flm/aie4/qwen3_5vl_npu.hpp"
 #else
 #include "models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp"
 #endif
@@ -49,9 +49,9 @@ void release_idle_heap() {
 
 /// The engine if it speculates (the qwen3.5-dflash2 drafter is loaded), else nullptr.
 ///
-/// The speculation methods of qwen3_5vl_npu are not virtual: they run the aie2p library's code. On dev04 the
-/// engine is the same class built by the aie_next library, which has none of them. supports_speculation() is
-/// virtual, so the engine's own library answers it (false on aie_next).
+/// The speculation methods of qwen3_5vl_npu are not virtual: they run the aie2p library's code. On npu3 the
+/// engine is the same class built by the aie4 library, which has none of them. supports_speculation() is
+/// virtual, so the engine's own library answers it (false on aie4).
 qwen3_5vl_npu* speculating_engine(causal_lm* lm_engine) {
     if (lm_engine == nullptr || !lm_engine->supports_speculation()) return nullptr;
     return dynamic_cast<qwen3_5vl_npu*>(lm_engine);

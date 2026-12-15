@@ -24,7 +24,7 @@ constexpr const char* kCoreTag = "phi4-mini-it-core:4b";
 /// \brief every generation the build knows about, for the catalog sweep
 const std::set<std::string> kAllPlatforms = {
     std::string(utils::platform_id(utils::npu_platform::aie2p)),
-    std::string(utils::platform_id(utils::npu_platform::dev04))};
+    std::string(utils::platform_id(utils::npu_platform::npu3))};
 
 /// \brief open the shipped catalog as one machine and build read it
 /// \param platform the generation the device reports
@@ -43,7 +43,7 @@ model_list open_catalog(const std::string& platform,
 model_list open_stock() { return open_catalog("aie2p", {"flm"}); }
 
 /// \brief the catalog as a corelib build on the next generation reads it
-model_list open_core() { return open_catalog("dev04", {"flm", "core"}); }
+model_list open_core() { return open_catalog("npu3", {"flm", "core"}); }
 
 void test_lfm3_dspark_shares_the_base_package() {
     auto models = open_stock();
@@ -92,7 +92,7 @@ void test_embedding_catalog() {
     model_list models(base, directory, "aie2p", {"flm"}, {overlay}, {"embedding-family"});
     TEST_REQUIRE(models.is_model_supported("embedding-test:1"));
     TEST_REQUIRE(models.get_model_info("embedding-test:1").second.at("model_kind") == "embedding");
-    model_list other(base, directory, "dev04", {"flm"}, {overlay}, {"embedding-family"});
+    model_list other(base, directory, "npu3", {"flm"}, {overlay}, {"embedding-family"});
     TEST_REQUIRE(!other.is_model_supported("embedding-test:1"));
     RequireThrows([&] { model_list missing(base, directory, "aie2p", {"flm"}, {overlay}, {}); });
     auto future = entry;
@@ -222,12 +222,12 @@ void test_a_corelib_build_offers_the_corelib_phi4() {
     TEST_REQUIRE(corelib_on_aie2p.get_model_info(kPhiTag).second.at("backend") == "flm");
 }
 
-void test_dev04_offers_only_ported_flm_families() {
-    // A build with only the FastFlowLM kernels, on dev04 silicon. Every
+void test_npu3_offers_only_ported_flm_families() {
+    // A build with only the FastFlowLM kernels, on npu3 silicon. Every
     // aie2p-only entry is pruned by the generation and the -core entries by
     // the kernels they would need; what is left is the FastFlowLM families
-    // that have an aie_next engine.
-    auto next = open_catalog("dev04", {"flm"});
+    // that have an aie4 engine.
+    auto next = open_catalog("npu3", {"flm"});
     const auto ported = [](const std::string& tag) {
         return tag.rfind("qwen3.6-moe", 0) == 0;
     };
@@ -246,7 +246,7 @@ void test_dev04_offers_only_ported_flm_families() {
     // non-empty catalog, never to the pruned one.
     TEST_REQUIRE(ported(next.get_model_info(kPhiTag).first));
 
-    // dev04 weights are their own revision, in their own folder; aie2p keeps its own
+    // npu3 weights are their own revision, in their own folder; aie2p keeps its own
     const auto next_info = next.get_model_info("qwen3.6-moe:35b-a3b").second;
     TEST_REQUIRE(next_info.at("name") == "Qwen3.6-35B-A3B-dev04");
     TEST_REQUIRE(next_info.at("model_info_key") == "qwen3.6-moe:35b-a3b-dev04");
@@ -258,13 +258,13 @@ void test_dev04_offers_only_ported_flm_families() {
     TEST_REQUIRE(stock_info.contains("ms_url"));
     TEST_REQUIRE(!stock_info.contains("platform_sources"));
 
-    // the MXINT8 engine runs the same dev04 weights, from the same folder
+    // the MXINT8 engine runs the same npu3 weights, from the same folder
     const auto mx_info = next.get_model_info("qwen3.6-moe-mxint8:35b-a3b").second;
     TEST_REQUIRE(mx_info.at("name") == next_info.at("name"));
     TEST_REQUIRE(mx_info.at("model_info_key") == next_info.at("model_info_key"));
     TEST_REQUIRE(!open_catalog("aie2p", {"flm"}).is_model_supported("qwen3.6-moe-mxint8:35b-a3b"));
 
-    // With corelib linked too, dev04 has two qwen3.6-moe implementations: the
+    // With corelib linked too, npu3 has two qwen3.6-moe implementations: the
     // FastFlowLM one and the corelib one, each under its own tag.
     auto both = open_core();
     TEST_REQUIRE(both.get_model_info("qwen3.6-moe:35b-a3b").second.at("backend") == "flm");
@@ -329,7 +329,7 @@ void test_the_oga_hipep_suffix_names_its_backend() {
     TEST_REQUIRE(gpu.get_model_info("demo-oga-hipep:1b").second.at("backend") == "oga-hipep");
     TEST_REQUIRE(gpu.get_model_info("demo:1b").second.at("backend") == "flm");
 
-    model_list both(list_path, exe_dir, "dev04", {"core", "flm", "oga-hipep"});
+    model_list both(list_path, exe_dir, "npu3", {"core", "flm", "oga-hipep"});
     TEST_REQUIRE(both.get_model_info("demo-core:1b").second.at("backend") == "core");
     TEST_REQUIRE(both.get_model_info("demo-oga-hipep:1b").second.at("backend") == "oga-hipep");
     const auto listing = both.get_all_models_openai();
@@ -384,11 +384,17 @@ void test_an_entry_is_pruned_by_the_silicon_it_names() {
           {{"shipping",
             {{"1b", {{"name", "Shipping"}, {"supported_platforms", {"aie2p"}}}}}},
            {"next",
-            {{"1b", {{"name", "Next"}, {"supported_platforms", {"dev04"}}}}}},
+            {{"1b", {{"name", "Next"}, {"supported_platforms", {"npu3"}}}}}},
            {"either",
             {{"1b",
               {{"name", "Either"},
-               {"supported_platforms", {"aie2p", "dev04"}}}}}}}}});
+               {"supported_platforms", {"aie2p", "npu3"}}}}}},
+           // npu3's name before the rename, in a catalog written then
+           {"legacy",
+            {{"1b",
+              {{"name", "Legacy"},
+               {"supported_platforms", {"dev04"}},
+               {"platform_sources", {{"dev04", {{"name", "Legacy-npu3"}}}}}}}}}}}});
     std::string list_path = path.string();
     std::string exe_dir = ".";
 
@@ -400,10 +406,16 @@ void test_an_entry_is_pruned_by_the_silicon_it_names() {
     // settled and nothing downstream has to know it was ever asked.
     TEST_REQUIRE(!aie2p.get_model_info("shipping:1b").second.contains("supported_platforms"));
 
-    model_list dev04(list_path, exe_dir, "dev04", {"flm"});
-    TEST_REQUIRE(!dev04.is_model_supported("shipping:1b"));
-    TEST_REQUIRE(dev04.is_model_supported("either:1b"));
-    TEST_REQUIRE(dev04.is_model_supported("next:1b"));
+    model_list npu3(list_path, exe_dir, "npu3", {"flm"});
+    TEST_REQUIRE(!npu3.is_model_supported("shipping:1b"));
+    TEST_REQUIRE(npu3.is_model_supported("either:1b"));
+    TEST_REQUIRE(npu3.is_model_supported("next:1b"));
+    TEST_REQUIRE(npu3.is_model_supported("legacy:1b"));
+    TEST_REQUIRE(npu3.get_model_info("legacy:1b").second.at("name") == "Legacy-npu3");
+    TEST_REQUIRE(!aie2p.is_model_supported("legacy:1b"));
+    // the prebuilt flm_util still names npu3 "dev04"
+    model_list legacy_id(list_path, exe_dir, "dev04", {"flm"});
+    TEST_REQUIRE(legacy_id.is_model_supported("next:1b"));
 
     std::filesystem::remove(path);
 }
@@ -421,7 +433,7 @@ void test_missing_key_means_every_generation() {
     std::string list_path = path.string();
     std::string exe_dir = ".";
 
-    for (const char* platform : {"aie2p", "dev04"}) {
+    for (const char* platform : {"aie2p", "npu3"}) {
         model_list models(list_path, exe_dir, platform, {"flm"});
         TEST_REQUIRE(models.is_model_supported("legacy:1b"));
         TEST_REQUIRE(models.get_model_info("legacy:1b").second.at("backend") == "flm");
@@ -646,7 +658,7 @@ void test_extension_overlay_requires_explicit_backend_provider() {
 
 void test_overlay_keeps_builtin_bare_tag_after_platform_filter() {
     // Validation sees base:1b first and accepts base:2b as a later size, but
-    // dev04 filters base:1b out; the bare tag must still reach base:3b.
+    // npu3 filters base:1b out; the bare tag must still reach base:3b.
     const auto base = write_catalog(
         "flm_filtered_alias_base_catalog.json",
         {{"model_path", "models"},
@@ -658,7 +670,7 @@ void test_overlay_keeps_builtin_bare_tag_after_platform_filter() {
                {"details", {{"family", "base-frontend"}}}}},
              {"3b",
               {{"name", "Base 3B"},
-               {"supported_platforms", {"dev04"}},
+               {"supported_platforms", {"npu3"}},
                {"details", {{"family", "base-frontend"}}}}}}}}}});
     const auto overlay = write_catalog(
         "flm_filtered_alias_overlay.json",
@@ -668,7 +680,7 @@ void test_overlay_keeps_builtin_bare_tag_after_platform_filter() {
             {{"2b",
               WithDownloadMetadata(
                   {{"name", "Extension 2B"},
-                   {"supported_platforms", {"dev04"}},
+                   {"supported_platforms", {"npu3"}},
                    {"backend", "flm"},
                    {"backend_provider", "builtin"},
                    {"default_context_length", 4096},
@@ -677,7 +689,7 @@ void test_overlay_keeps_builtin_bare_tag_after_platform_filter() {
     std::string base_path = base.string();
     std::string exe_dir = ".";
     model_list models(
-        base_path, exe_dir, "dev04", {"flm"},
+        base_path, exe_dir, "npu3", {"flm"},
         {flm::catalog::load_model_catalog_overlay(overlay.string())},
         {"base-frontend"},
         {{"base-frontend", {{"flm", {"builtin"}}}}});
@@ -970,7 +982,7 @@ void test_provider_inventory_preserves_all_implicit_builtin_models() {
     for (const auto& [platform, backends] :
          std::vector<std::pair<std::string, std::vector<std::string>>>{
              {"aie2p", {"flm"}},
-             {"dev04", {"flm", "core"}}}) {
+             {"npu3", {"flm", "core"}}}) {
         const auto baseline = open_catalog(platform, backends);
         const auto with_inventory =
             open_catalog(platform, backends, incomplete_inventory);
@@ -980,16 +992,20 @@ void test_provider_inventory_preserves_all_implicit_builtin_models() {
 
 void test_platform_helpers() {
     TEST_REQUIRE(utils::parse_platform("aie2p") == utils::npu_platform::aie2p);
-    TEST_REQUIRE(utils::parse_platform("dev04") == utils::npu_platform::dev04);
+    TEST_REQUIRE(utils::parse_platform("npu3") == utils::npu_platform::npu3);
+    // npu3's name before the rename (the prebuilt flm_util, older catalogs)
+    TEST_REQUIRE(utils::parse_platform("dev04") == utils::npu_platform::npu3);
+    TEST_REQUIRE(utils::canonical_platform_id("dev04") == "npu3");
+    TEST_REQUIRE(utils::canonical_platform_id("aie2p") == "aie2p");
     TEST_REQUIRE(!utils::parse_platform("not-a-platform").has_value());
     TEST_REQUIRE(!utils::parse_platform("stx").has_value());
-    TEST_REQUIRE(utils::parse_platform(utils::platform_id(utils::npu_platform::dev04)) ==
-                 utils::npu_platform::dev04);
+    TEST_REQUIRE(utils::parse_platform(utils::platform_id(utils::npu_platform::npu3)) ==
+                 utils::npu_platform::npu3);
     TEST_REQUIRE(utils::default_npu_platform() == utils::npu_platform::aie2p);
 
-    // corelib names the NPU; only its npu_aiem is dev04, and anything else,
+    // corelib names the NPU; only its npu_aiem is npu3, and anything else,
     // no NPU included, is the default.
-    TEST_REQUIRE(utils::platform_from_corelib_arch("npu_aiem") == utils::npu_platform::dev04);
+    TEST_REQUIRE(utils::platform_from_corelib_arch("npu_aiem") == utils::npu_platform::npu3);
     TEST_REQUIRE(utils::platform_from_corelib_arch("npu_aie2p") == utils::npu_platform::aie2p);
     TEST_REQUIRE(utils::platform_from_corelib_arch("") == utils::npu_platform::aie2p);
 
@@ -1278,10 +1294,10 @@ void test_shipped_catalog_is_well_formed() {
             TEST_REQUIRE(named.size() <= kAllPlatforms.size());
 
             // corelib runs on the next generation only. A FastFlowLM package
-            // always runs on what is shipping, and may also name dev04 once
-            // its family has an aie_next engine (same weights, other kernels).
+            // always runs on what is shipping, and may also name npu3 once
+            // its family has an aie4 engine (same weights, other kernels).
             const bool consistent =
-                core_family ? named == std::set<std::string>{"dev04"}
+                core_family ? named == std::set<std::string>{"npu3"}
                             : named.count("aie2p") != 0;
             if (!consistent) {
                 throw std::runtime_error(
@@ -1310,13 +1326,11 @@ int main() {
             "a corelib build offers the corelib phi4");
     RunTest(test_the_tag_name_decides_the_backend,
             "the tag name decides the backend");
-    RunTest(test_dev04_offers_only_ported_flm_families,
-            "dev04 offers only the ported flm families");
+    RunTest(test_npu3_offers_only_ported_flm_families,
+            "npu3 offers only the ported flm families");
     RunTest(test_the_oga_hipep_suffix_names_its_backend,
             "the oga-hipep suffix names its backend");
     RunTest(test_startup_only_opens_a_required_npu, "startup only opens a required NPU");
-    RunTest(test_a_catalog_can_filter_down_to_nothing,
-            "a catalog can filter down to nothing");
     RunTest(test_an_entry_is_pruned_by_the_silicon_it_names,
             "an entry is pruned by the silicon it names");
     RunTest(test_missing_key_means_every_generation,

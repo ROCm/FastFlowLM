@@ -459,7 +459,7 @@ class Cli(unittest.TestCase):
             "src/lib/hrx/gemma4e_dflash.dll": {"gemma4e-dflash"},
             "src/include/models/gemma_text/flm/aie2p/gemma_text_gemm.hpp": {"gemma3-text"},
             "src/include/models/qwen3/core/x.hpp": {"qwen3"},
-            "src/common/models/qwen35/core/dev04/a.cpp": {"qwen3.5"},
+            "src/common/models/qwen35/core/npu3/a.cpp": {"qwen3.5"},
             "src/detail/gemm/gemm.cpp": {"gemma4e", "gemma4e-flash"},
             "src/xclbins/Gemma3-4B-NPU2/a.xclbin": {"gemma3"},
             "src/common/AutoEmbeddingModel/modeling_gemma_embedding.cpp": {"embed-gemma"},
@@ -640,7 +640,7 @@ class Cli(unittest.TestCase):
             (".github/script/ci/changes.py",): "false",
             # The qwen3.5 NPU engine, other frontends, other suites, docs.
             ("src/lib/xrt/qwen3_5vl_npu.dll",): "false",
-            ("src/common/models/qwen35/core/dev04/a.cpp",): "false",
+            ("src/common/models/qwen35/core/npu3/a.cpp",): "false",
             ("src/common/AutoModel/modeling_lfm2.cpp",): "false",
             ("src/common/AutoModel/modeling_gemma3_text.cpp",): "false",
             (".github/script/npu_test/suites/serving.py",): "false",
@@ -954,7 +954,7 @@ class Decide(unittest.TestCase):
         # A new NPU model, a new corelib-only one no runner can run, a new GPU one.
         head["models"]["big"] = {"120b": {"name": "Big-120B-NPU2", "supported_platforms": ["aie2p"],
                                           "details": {"family": "big"}},
-                                 "120b-core": {"name": "Big-core", "supported_platforms": ["dev04"],
+                                 "120b-core": {"name": "Big-core", "supported_platforms": ["npu3"],
                                                "details": {"family": "big"}}}
         head["models"]["big-oga-hipep"] = {"70b": {"name": "Big_gpuep", "details": {"family": "big"}}}
         base, head = json.dumps(base), json.dumps(head)

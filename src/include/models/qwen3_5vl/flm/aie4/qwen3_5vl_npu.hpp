@@ -1,12 +1,12 @@
 /// \file qwen3_5vl_npu.hpp
-/// \brief qwen3_5vl_npu for the aie_next NPU: the only header the application compiles
-///        against (FLM_DLL/include/models/qwen3_5vl/aie_next/qwen3_5vl_npu.hpp).
+/// \brief qwen3_5vl_npu for the aie4 NPU: the only header the application compiles
+///        against (FLM_DLL/include/models/qwen3_5vl/aie4/qwen3_5vl_npu.hpp).
 /// \note  The aie2p engine of the same class exists: this class has the same
 ///        public fields in the same order as its header
 ///        (FastFlowLM src/include/models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp),
 ///        and the same image payload types. FLM's frontend reads the vision
 ///        preprocessing fields directly, and only one of the two headers is
-///        compiled into a build. Only the constructor differs: aie_next has no
+///        compiled into a build. Only the constructor differs: aie4 has no
 ///        xclbin manager, so it takes the frontend's device.
 #pragma once
 #include "lm_config.hpp"

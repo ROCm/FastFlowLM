@@ -1,6 +1,6 @@
 /// \file test_phi4_core_backend.cpp
 /// \brief flm::phi4::core_factory against the fake corelib: the spec Phi-4 states
-#include "models/phi4/core/dev04/phi4_core_backend.hpp"
+#include "models/phi4/core/npu3/phi4_core_backend.hpp"
 #include "core/corelib_runtime.hpp"
 #include "../phi4_core/fake_corelib.hpp"
 #include "../phi4_core/test_support.hpp"

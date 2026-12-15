@@ -1,7 +1,7 @@
 # qwen3_5vl_npu for aie4 (Qwen3.5-2B and -4B, text + vision)
 
 FastFlowLM's `qwen3_5vl_npu` class (family `qwen3.5`) on the aie4 NPU:
-`libqwen3_5vl_npu_aie_next.so` / `qwen3_5vl_npu_aie_next.dll`. flm loads it on
+`libqwen3_5vl_npu_aie4.so` / `qwen3_5vl_npu_aie4.dll`. flm loads it on
 aie4 silicon and calls `flm_engine_create`. One library serves two sizes:
 the constructor reads config.json's `hidden_size` (2048: 2B, 2560: 4B) and
 refuses any other, or a config whose other numbers differ from that size's.
@@ -132,7 +132,7 @@ make -C ../../FLM_DLL/detail/q4nx      # libq4_npu_eXpress.so (FLM_DLL/build/lib
 make copy                # the op packages (AIE toolchain, one aiecc at a time), then
                          # src/xclbins/images/Qwen3.5-{2B,4B}-dev04 in this FastFlowLM
                          # CONFIG_SETS=4b: only the 4B's text ops (8 ops, about 7 min)
-make -j8 all             # ../build/lib/libqwen3_5vl_npu_aie_next.so, against the same packages' headers
+make -j8 all             # ../build/lib/libqwen3_5vl_npu_aie4.so, against the same packages' headers
 make install             # the .so into src/lib/xrt (and the images again)
 ```
 
@@ -145,12 +145,13 @@ cmake --build ..\build\qwen3_5vl_npu\msvc --config Release --target flm_install
 ```
 
 or GNU make after `. C:\dev\flm-devenv.ps1`: `make all` / `make install` (`OPS_BUILD=<ops folder>`).
-Both write `qwen3_5vl_npu_aie_next.dll` + `.lib`. The images come from the Linux `make copy`
+Both write `qwen3_5vl_npu_aie4.dll` + `.lib`. The images come from the Linux `make copy`
 (`make images` copies them into FastFlowLM from an ops folder).
 
-The library and images keep the names flm uses today (`qwen3_5vl_npu_aie_next`,
+The library and images have the names flm looks for (`qwen3_5vl_npu_aie4`,
 `Qwen3.5-{2B,4B}-dev04`): the variables at the top of the Makefile and `qwen3_5vl_spec.hpp`'s
-`images_name`.
+`images_name`. The images names keep `-dev04` until every prebuilt engine is rebuilt with
+new ones (they must equal FastFlowLM's model_list `name`).
 
 ## Tests and numbers (2026-11-13, model folders `qwen3_5_2b_r2-aie4`, `qwen3_5_4b_r2-aie4`)
 

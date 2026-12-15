@@ -280,7 +280,7 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
 - Engine class: qwen3_5vl_npu
 - Family: qwen3.5
 - Tag: qwen3.5:2b
-- Library: libqwen3_5vl_npu_aie_next.so (flm loads it on npu3 via flm_engine_create)
+- Library: libqwen3_5vl_npu_aie4.so (flm loads it on npu3 via flm_engine_create)
 - Model folder name (IMAGES_NAME, model_list name): Qwen3.5-2B-dev04
 - Existing family in FastFlowLM: yes (`RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", ...)`, no aie4
   library argument yet: the integrate stage adds it). Public header to match:
@@ -292,7 +292,7 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
   `image_token_id`, `vision_start_token_id`, `vision_end_token_id` kept for the VLM (the 2B catalog entry is
   `vlm: true`); `tokenizer_config.json` with `"eos_token_id": [248044, 248046, 248048]`; `tokenizer.json`,
   `chat_template.jinja`; `model.q4nx` (text) and `vision_weight.q4nx` (vision tower).
-- model_list (dev04): `qwen3.5.2b` gets `"dev04"` in supported_platforms and a `platform_sources.dev04`
+- model_list (npu3): `qwen3.5.2b` gets `"npu3"` in supported_platforms and a `platform_sources.npu3`
   entry (name Qwen3.5-2B-dev04, model_info_key `qwen3.5:2b-dev04`). FLM: default_context_length 32768,
   max_prefill_len 4096.
 

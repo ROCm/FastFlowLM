@@ -362,7 +362,7 @@ void test_model_list_checks_the_platform_an_entry_names() {
 
     // one that names another platform is refused
     auto other = local.entry;
-    other["supported_platforms"] = nlohmann::json::array({"dev04"});
+    other["supported_platforms"] = nlohmann::json::array({"npu3"});
     auto refused = open_catalog(kQwenProviders);
     RequireContains(RequireThrows<std::runtime_error>([&] {
         refused.add_local_model(local.model_type, local.size, other);

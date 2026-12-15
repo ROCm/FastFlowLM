@@ -1,7 +1,7 @@
 /// \file test_gemma4_registry.cpp
 /// \brief Gemma 4's core backend as AutoModel and the server see it: its
 ///        traits, its registration under gemma4e, and the shipped catalog
-#include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
+#include "models/gemma4/core/npu3/gemma4_core_backend.hpp"
 #include "core/corelib_runtime.hpp"
 
 #include "AutoModel/model_backend.hpp"
@@ -320,13 +320,13 @@ model_list OpenCatalog(const std::string& platform) {
     return model_list(path, exe_dir, platform, {"flm", "core"});
 }
 
-void TestTripwireOneTheDev04FallbackIsGemma4AndItsFamilyCanLoad() {
+void TestTripwireOneTheNpu3FallbackIsGemma4AndItsFamilyCanLoad() {
     // D1 flagged this and said to re-check it once a core backend existed for
     // gemma4e. fallback_model() returns the first entry in SORTED KEY order
     // (nlohmann::json's object type is std::map), llama3.2 is pruned on
-    // dev04, and "gemma4-it-core" < "phi4-mini-it-core". So an unresolvable
+    // npu3, and "gemma4-it-core" < "phi4-mini-it-core". So an unresolvable
     // tag lands on gemma4-it-core:e2b.
-    auto catalog = OpenCatalog("dev04");
+    auto catalog = OpenCatalog("npu3");
     const auto [tag, info] = catalog.get_model_info("bogus:9b");
     TEST_REQUIRE(tag == "gemma4-it-core:e2b");
     TEST_REQUIRE(std::string("gemma4-it-core") < std::string("phi4-mini-it-core"));
@@ -348,7 +348,7 @@ void TestTripwireOneAnUnresolvableTagStillLoadsRatherThanThrowing() {
     // Not merely "a factory is registered": the entry the fallback returns is
     // actually taken through that factory, with the context length the
     // catalog gives it, and a backend comes out.
-    auto catalog = OpenCatalog("dev04");
+    auto catalog = OpenCatalog("npu3");
     const auto [tag, info] = catalog.get_model_info("bogus:9b");
     const auto family = info.at("details").at("family").get<std::string>();
     const auto context_length =
@@ -398,15 +398,15 @@ void TestAPrefixedTagResolvesToItsOwnFamilyRatherThanTheDefault() {
     TEST_REQUIRE(info.at("details").at("family") == "qwen3");
 }
 
-void TestTripwireTwoTheServerFallbackTagIsItselfUnsupportedOnDev04() {
+void TestTripwireTwoTheServerFallbackTagIsItselfUnsupportedOnNpu3() {
     // The second tripwire. D1 looked at RestHandler and concluded the path
     // "looks unreachable today" because main.cpp gates an unsupported CLI tag
     // first. Re-checked now: the gate that matters is get_auto_model's, and
     // what it does on a miss is return the LITERAL "llama3.2:1b" -- the same
-    // literal RestHandler's constructor substitutes. On dev04 that tag is
+    // literal RestHandler's constructor substitutes. On npu3 that tag is
     // itself unsupported, so model_list::get_model_info falls through to
     // fallback_model() and hands back gemma4-it-core:e2b's entry.
-    auto catalog = OpenCatalog("dev04");
+    auto catalog = OpenCatalog("npu3");
     TEST_REQUIRE(!catalog.is_model_supported("llama3.2:1b"));
     const auto [tag, info] = catalog.get_model_info("llama3.2:1b");
     TEST_REQUIRE(tag == "gemma4-it-core:e2b");
@@ -424,7 +424,7 @@ void TestTripwireTwoTheServerFallbackTagIsItselfUnsupportedOnDev04() {
 // it: /api/generate, /api/chat and rest_handler.cpp:1156 passed
 // request["model"] straight to ensure_model_loaded with no check, and
 // get_auto_model answered an unknown tag with the LITERAL "llama3.2:1b" plus
-// a Llama3 frontend -- a tag that is itself pruned on dev04, so the
+// a Llama3 frontend -- a tag that is itself pruned on npu3, so the
 // catalog then resolved it to gemma4-it-core:e2b and paired a Llama-3 chat
 // template with the Gemma 4 engine. Two things had to change and both are
 // asserted here: the server refuses the name, and get_auto_model no longer
@@ -452,7 +452,7 @@ void TestTheServerGateAdmitsEveryShippedTagOnBothPlatforms() {
     // THE REGRESSION TEST FOR EVERY FAMILY, NOT JUST GEMMA 4. A gate that
     // rejected a tag the server used to serve would be a worse outcome than
     // the bug it closes, so this walks the whole catalog on both platforms.
-    for (const char* platform : {"aie2p", "dev04"}) {
+    for (const char* platform : {"aie2p", "npu3"}) {
         auto catalog = OpenCatalog(platform);
         TEST_REQUIRE(!catalog.all_tags.empty());
         for (const auto& tag : catalog.all_tags) {
@@ -466,20 +466,20 @@ void TestTheServerGateAdmitsEveryShippedTagOnBothPlatforms() {
 }
 
 void TestTheServerGateRejectsNamesThatUsedToBeSubstituted() {
-    for (const char* platform : {"aie2p", "dev04"}) {
+    for (const char* platform : {"aie2p", "npu3"}) {
         auto catalog = OpenCatalog(platform);
         // A typo, a real family with a size that does not exist, and the
         // empty string. Each one used to be answered with a substituted
         // model on aie2p and, after C10 registered a backend for gemma4e, with
-        // a dead server process on dev04.
+        // a dead server process on npu3.
         TEST_REQUIRE(!ServerWouldAccept(catalog, "typo"));
         TEST_REQUIRE(!ServerWouldAccept(catalog, "gemma4-it:e9z"));
         TEST_REQUIRE(!ServerWouldAccept(catalog, ""));
     }
-    // And the one that mattered: on dev04 the historical default tag is
+    // And the one that mattered: on npu3 the historical default tag is
     // itself pruned, which is what turned a typo into a Gemma 4 load.
-    auto dev04 = OpenCatalog("dev04");
-    TEST_REQUIRE(!ServerWouldAccept(dev04, "llama3.2:1b"));
+    auto npu3 = OpenCatalog("npu3");
+    TEST_REQUIRE(!ServerWouldAccept(npu3, "llama3.2:1b"));
     auto aie2p = OpenCatalog("aie2p");
     TEST_REQUIRE(ServerWouldAccept(aie2p, "llama3.2:1b"));
 }
@@ -560,11 +560,11 @@ int main() {
     RUN_TEST(TestResolveBackendSelectionPicksCoreForGemma4e);
     RUN_TEST(TestAnUnknownBackendIdForGemma4eNamesTheRealOne);
 
-    RUN_TEST(TestTripwireOneTheDev04FallbackIsGemma4AndItsFamilyCanLoad);
+    RUN_TEST(TestTripwireOneTheNpu3FallbackIsGemma4AndItsFamilyCanLoad);
     RUN_TEST(TestTripwireOneAnUnresolvableTagStillLoadsRatherThanThrowing);
     RUN_TEST(TestTripwireOneStxIsUnaffected);
     RUN_TEST(TestAPrefixedTagResolvesToItsOwnFamilyRatherThanTheDefault);
-    RUN_TEST(TestTripwireTwoTheServerFallbackTagIsItselfUnsupportedOnDev04);
+    RUN_TEST(TestTripwireTwoTheServerFallbackTagIsItselfUnsupportedOnNpu3);
 
     RUN_TEST(TestTheServerGateAdmitsEveryShippedTagOnBothPlatforms);
     RUN_TEST(TestTheServerGateRejectsNamesThatUsedToBeSubstituted);

@@ -284,7 +284,7 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
 - Engine class: qwen3_5vl_npu
 - Family: qwen3.5
 - Tag: qwen3.5:4b
-- Library: libqwen3_5vl_npu_aie_next.so (the base run's library; flm loads it on npu3 via flm_engine_create)
+- Library: libqwen3_5vl_npu_aie4.so (the base run's library; flm loads it on npu3 via flm_engine_create)
 - Model folder name (model_list name): Qwen3.5-4B-dev04
 - Existing family in FastFlowLM: yes (`RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", ...)`; the base run
   added the aie4 library argument). Public header to match: `src/include/models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp`.
@@ -303,7 +303,7 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
   `tokenizer_config.json` with `"eos_token_id": [248044, 248046, 248048]`; `tokenizer.json`,
   `chat_template.jinja`; `model.q4nx` (text) and `vision_weight.q4nx` (vision tower). Folder:
   a local folder (`MODEL_DIR`) (request.md).
-- model_list (dev04): `qwen3.5.4b` gets `"dev04"` in supported_platforms and a `platform_sources.dev04`
+- model_list (npu3): `qwen3.5.4b` gets `"npu3"` in supported_platforms and a `platform_sources.npu3`
   entry (name Qwen3.5-4B-dev04, model_info_key `qwen3.5:4b-dev04`), `vlm: true` as the 2B's.
   FLM: default_context_length 32768, max_prefill_len 4096 (as the 2B).
 

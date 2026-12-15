@@ -67,7 +67,7 @@ endif()
 # ryzenai-corelib (exactly 0.258.0) beside FastFlowLM's own engines: the two
 # share no engine, and each model tag is served by one of them (a family ending
 # in "-core" is corelib's), so both are offered side by side -- with
-# FLM_NPU_PLATFORM=aie_next, the aie_next flm engines next to corelib's models.
+# FLM_NPU_PLATFORM=aie4, the aie4 flm engines next to corelib's models.
 # corelib also tells which NPU generation this host has: utils/npu_platform.hpp.
 option(FLM_ENABLE_CORE
        "Also reach kernels through ryzenai-corelib, beside FastFlowLM's own flow" OFF)
@@ -147,34 +147,34 @@ set(FLM_ENGINE_LIB_DIR "${CMAKE_SOURCE_DIR}/lib/${FLM_RUNTIME_NAME}")
 
 # ———————————————————————————————————————————————
 # NPU platform. aie2p is every engine in lib/<runtime>. An engine that also has
-# an aie_next build ships beside it as <engine>_aie_next: same class, same
-# header shape (include/models/<m>/flm/aie_next/), so the frontend is unchanged.
-# An aie2p build loads it at run time on dev04 silicon (flm_backend.hpp); an
-# aie_next build links it in place of the aie2p engine. Families without one
+# an aie4 build ships beside it as <engine>_aie4: same class, same
+# header shape (include/models/<m>/flm/aie4/), so the frontend is unchanged.
+# An aie2p build loads it at run time on npu3 silicon (flm_backend.hpp); an
+# aie4 build links it in place of the aie2p engine. Families without one
 # keep their aie2p engine; the catalog's supported_platforms is what keeps them
-# off aie_next silicon.
+# off aie4 silicon.
 # ———————————————————————————————————————————————
-set(FLM_NPU_PLATFORM "aie2p" CACHE STRING "NPU platform the flm engines are built for (aie2p or aie_next)")
-set_property(CACHE FLM_NPU_PLATFORM PROPERTY STRINGS aie2p aie_next)
+set(FLM_NPU_PLATFORM "aie2p" CACHE STRING "NPU platform the flm engines are built for (aie2p or aie4)")
+set_property(CACHE FLM_NPU_PLATFORM PROPERTY STRINGS aie2p aie4)
 set(FLM_NEXT_ENGINE_LIBS "")
 set(FLM_ENGINE_RPATH "${FLM_ENGINE_LIB_DIR}")
-if(FLM_NPU_PLATFORM STREQUAL "aie_next")
+if(FLM_NPU_PLATFORM STREQUAL "aie4")
     if(FLM_USE_HRX)
-        message(FATAL_ERROR "FLM_NPU_PLATFORM=aie_next is XRT only for now")
+        message(FATAL_ERROR "FLM_NPU_PLATFORM=aie4 is XRT only for now")
     endif()
     # Windows: the import libs of the DLLs beside them
     if(WIN32)
-        file(GLOB FLM_NEXT_ENGINE_LIBS "${FLM_ENGINE_LIB_DIR}/*_aie_next.lib")
+        file(GLOB FLM_NEXT_ENGINE_LIBS "${FLM_ENGINE_LIB_DIR}/*_aie4.lib")
     else()
-        file(GLOB FLM_NEXT_ENGINE_LIBS "${FLM_ENGINE_LIB_DIR}/lib*_aie_next.so")
+        file(GLOB FLM_NEXT_ENGINE_LIBS "${FLM_ENGINE_LIB_DIR}/lib*_aie4.so")
     endif()
     if(NOT FLM_NEXT_ENGINE_LIBS)
-        message(FATAL_ERROR "FLM_NPU_PLATFORM=aie_next but ${FLM_ENGINE_LIB_DIR} has no *_aie_next engine library")
+        message(FATAL_ERROR "FLM_NPU_PLATFORM=aie4 but ${FLM_ENGINE_LIB_DIR} has no *_aie4 engine library")
     endif()
-    add_compile_definitions(FLM_NPU_AIE_NEXT=1)
-    message(STATUS "FLM NPU platform: aie_next (engines: ${FLM_NEXT_ENGINE_LIBS})")
+    add_compile_definitions(FLM_NPU_AIE4=1)
+    message(STATUS "FLM NPU platform: aie4 (engines: ${FLM_NEXT_ENGINE_LIBS})")
 elseif(NOT FLM_NPU_PLATFORM STREQUAL "aie2p")
-    message(FATAL_ERROR "FLM_NPU_PLATFORM must be aie2p or aie_next, got '${FLM_NPU_PLATFORM}'")
+    message(FATAL_ERROR "FLM_NPU_PLATFORM must be aie2p or aie4, got '${FLM_NPU_PLATFORM}'")
 endif()
 
 # The flash engine libs (qwen3vl_flash, gemma4e_flash) are always shipped in
@@ -333,9 +333,9 @@ if(NOT FLM_ENABLE_AUDIO)
     target_compile_definitions(flm PRIVATE FLM_NO_AUDIO=1)
 endif()
 
-# An aie_next flm links other engines, so it must not land on the stock one in
+# An aie4 flm links other engines, so it must not land on the stock one in
 # build/: the stock tree would then take it for up to date.
-if(FLM_NPU_PLATFORM STREQUAL "aie_next")
+if(FLM_NPU_PLATFORM STREQUAL "aie4")
     set_target_properties(flm PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
         RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
@@ -390,7 +390,7 @@ if(FLM_ENABLE_CORE)
 elseif(NOT FLM_USE_HRX)
     # Without corelib, flm_util (prebuilt, in lib/xrt) tells which
     # NPU generation this host has (common/npu_platform.cpp), so a default build
-    # runs the aie_next engines on dev04 (flm_backend.hpp). A corelib build
+    # runs the aie4 engines on npu3 (flm_backend.hpp). A corelib build
     # asks corelib and does not link it.
     if(WIN32)
         set(_flm_util_lib "${FLM_ENGINE_LIB_DIR}/flm_util.lib")
@@ -775,11 +775,11 @@ endif()
 # Link your custom libraries (these may still be DLLs if no static versions available)
 target_link_libraries(flm PRIVATE flm_xgrammar)
 
-# aie_next: link each <engine>_aie_next in place of <engine> (empty on aie2p)
+# aie4: link each <engine>_aie4 in place of <engine> (empty on aie2p)
 foreach(_next_lib ${FLM_NEXT_ENGINE_LIBS})
     get_filename_component(_next_name "${_next_lib}" NAME_WE)
     string(REGEX REPLACE "^lib" "" _next_name "${_next_name}")
-    string(REGEX REPLACE "_aie_next$" "" _engine_name "${_next_name}")
+    string(REGEX REPLACE "_aie4$" "" _engine_name "${_next_name}")
     list(TRANSFORM FLM_ENGINE_LINK_LIBS REPLACE "^${_engine_name}$" "${_next_name}")
 endforeach()
 
@@ -935,7 +935,7 @@ endif()
 # ———————————————————————————————————————————————
 # Copy the build flm.exe into the out directory (for local dev)
 # ———————————————————————————————————————————————
-if(WIN32 AND NOT FLM_NPU_PLATFORM STREQUAL "aie_next")
+if(WIN32 AND NOT FLM_NPU_PLATFORM STREQUAL "aie4")
     add_custom_command(TARGET flm POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy
             $<TARGET_FILE:flm>
@@ -1292,7 +1292,7 @@ if(NOT FLM_ENABLE_AUDIO)
     set(_flm_xclbin_excludes PATTERN "Whisper-*" EXCLUDE PATTERN "Confucius4-R2T2-*" EXCLUDE
         PATTERN "Cohere-Transcribe-*" EXCLUDE PATTERN "Parakeet-TDT-*" EXCLUDE)
 endif()
-# xclbins/images/<model>/ (aie_next engines' array programs, loaded at run time)
+# xclbins/images/<model>/ (aie4 engines' array programs, loaded at run time)
 # are not xclbins: the engines look for them in share/flm/images.
 install(DIRECTORY xclbins DESTINATION "${FLM_SHARE_DESTINATION}" PATTERN "images" EXCLUDE ${_flm_xclbin_excludes})
 if(IS_DIRECTORY "${CMAKE_SOURCE_DIR}/xclbins/images")

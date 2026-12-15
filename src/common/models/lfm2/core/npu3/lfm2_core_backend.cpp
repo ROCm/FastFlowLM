@@ -1,6 +1,6 @@
 /// \file lfm2_core_backend.cpp
 /// \brief LFM2.5-2.6B on corelib's "lfm2" model
-#include "models/lfm2/core/dev04/lfm2_core_backend.hpp"
+#include "models/lfm2/core/npu3/lfm2_core_backend.hpp"
 
 #include "core/corelib_model_backend.hpp"
 

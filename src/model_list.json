@@ -842,9 +842,9 @@
             },
             "2b": {
                 "tools": true,
-                "supported_platforms": ["aie2p", "dev04"],
+                "supported_platforms": ["aie2p", "npu3"],
                 "platform_sources": {
-                    "dev04": {
+                    "npu3": {
                         "name": "Qwen3.5-2B-dev04",
                         "model_info_key": "qwen3.5:2b-dev04",
                         "url": "https://huggingface.co/FastFlowLM/Qwen3.5-2B-NPU2/resolve/aie_next",
@@ -887,9 +887,9 @@
             },
             "4b": {
                 "tools": true,
-                "supported_platforms": ["aie2p", "dev04"],
+                "supported_platforms": ["aie2p", "npu3"],
                 "platform_sources": {
-                    "dev04": {
+                    "npu3": {
                         "name": "Qwen3.5-4B-dev04",
                         "model_info_key": "qwen3.5:4b-dev04",
                         "url": "https://huggingface.co/FastFlowLM/Qwen3.5-4B-NPU2/resolve/aie_next",
@@ -1009,9 +1009,9 @@
         "minicpm-v-4.7": {
             "1b": {
                 "tools": true,
-                "supported_platforms": ["aie2p", "dev04"],
+                "supported_platforms": ["aie2p", "npu3"],
                 "platform_sources": {
-                    "dev04": {
+                    "npu3": {
                         "name": "MiniCPM-V-4.7-1B-dev04",
                         "model_info_key": "minicpm-v-4.7:1b-dev04",
                         "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B/resolve/main/bf16",
@@ -1060,9 +1060,9 @@
 
         "minicpm-v-4.7-q8": {
             "1b": {
-                "supported_platforms": ["dev04"],
+                "supported_platforms": ["npu3"],
                 "platform_sources": {
-                    "dev04": {
+                    "npu3": {
                         "name": "MiniCPM-V-4.7-1B-Q8-dev04",
                         "model_info_key": "minicpm-v-4.7-q8:1b-dev04",
                         "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B/resolve/main/q8_0",
@@ -1107,9 +1107,9 @@
 
         "minicpm-v-4.7-mxint8": {
             "1b": {
-                "supported_platforms": ["dev04"],
+                "supported_platforms": ["npu3"],
                 "platform_sources": {
-                    "dev04": {
+                    "npu3": {
                         "name": "MiniCPM-V-4.7-1B-MXINT8-dev04",
                         "model_info_key": "minicpm-v-4.7-mxint8:1b-dev04",
                         "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B/resolve/main/mxint8",
@@ -1308,9 +1308,9 @@
         "qwen3.6-moe": {
             "35b-a3b": {
                 "tools": true,
-                "supported_platforms": ["aie2p", "dev04"],
+                "supported_platforms": ["aie2p", "npu3"],
                 "platform_sources": {
-                    "dev04": {
+                    "npu3": {
                         "name": "Qwen3.6-35B-A3B-dev04",
                         "model_info_key": "qwen3.6-moe:35b-a3b-dev04",
                         "url": "https://huggingface.co/FastFlowLM/Qwen3.6-35B-A3B-NPU2/resolve/aie_next",
@@ -1354,9 +1354,9 @@
         },
         "qwen3.6-moe-pruned": {
             "35b-a3b": {
-                "supported_platforms": ["dev04"],
+                "supported_platforms": ["npu3"],
                 "platform_sources": {
-                    "dev04": {
+                    "npu3": {
                         "name": "Qwen3.6-35B-A3B-pruned-dev04",
                         "model_info_key": "qwen3.6-moe-pruned:35b-a3b-dev04",
                         "url": "https://huggingface.co/FastFlowLM/Qwen3.6-35B-A3B-pruned-NPU2/resolve/aie_next",
@@ -1400,9 +1400,9 @@
         },
         "qwen3.6-moe-mxint8": {
             "35b-a3b": {
-                "supported_platforms": ["dev04"],
+                "supported_platforms": ["npu3"],
                 "platform_sources": {
-                    "dev04": {
+                    "npu3": {
                         "name": "Qwen3.6-35B-A3B-dev04",
                         "model_info_key": "qwen3.6-moe:35b-a3b-dev04",
                         "url": "https://huggingface.co/FastFlowLM/Qwen3.6-35B-A3B-NPU2/resolve/aie_next",
@@ -1883,7 +1883,7 @@
         },
         "phi4-mini-it-core": {
             "4b": {
-                "supported_platforms": ["dev04"],
+                "supported_platforms": ["npu3"],
                 "name": "phi4-mini-it-core",
                 "url": "https://huggingface.co/amd/Phi-4-mini-instruct-Q4_G128-GGUF/resolve/812448440ca39fa1a18e1f0f874c18dfdc5be075",
                 "file_url": "https://huggingface.co/api/models/amd/Phi-4-mini-instruct-Q4_G128-GGUF/tree/812448440ca39fa1a18e1f0f874c18dfdc5be075",
@@ -1925,7 +1925,7 @@
         },
         "lfm2.5-core": {
             "2.6b": {
-                "supported_platforms": ["dev04"],
+                "supported_platforms": ["npu3"],
                 "name": "LFM2.5-2.6B-core",
                 "url": "https://huggingface.co/amd/LFM2.5-2.6B-Q4_G32-GGUF/resolve/a676c5f70216cb159aded242b34104a091543385",
                 "file_url": "https://huggingface.co/api/models/amd/LFM2.5-2.6B-Q4_G32-GGUF/tree/a676c5f70216cb159aded242b34104a091543385",
@@ -3034,7 +3034,7 @@
         "e2b": {
             "tools": true,
             "supported_platforms": [
-                "dev04"
+                "npu3"
             ],
             "name": "gemma4-it-core-e2b",
             "url": "https://huggingface.co/amd/gemma-4-E2B-it-Q4_G32-GGUF/resolve/cccdcfeae91175e7e5e64c41900b5e6a986148e6",
@@ -3087,7 +3087,7 @@
         "e4b": {
             "tools": true,
             "supported_platforms": [
-                "dev04"
+                "npu3"
             ],
             "name": "gemma4-it-core-e4b",
             "url": "https://huggingface.co/amd/gemma-4-E4B-it-Q4_G32-GGUF/resolve/1aeafabf9fb3f92c6858e506d56881bf78e55243",
@@ -3142,7 +3142,7 @@
         "4b": {
             "tools": true,
             "supported_platforms": [
-                "dev04"
+                "npu3"
             ],
             "name": "Qwen3.5-4B",
             "url": "https://huggingface.co/amd/Qwen3.5-4B-Q4_G128-GGUF/resolve/bcc0151518cc195478cba3df3821a09e057ad187",
@@ -3189,7 +3189,7 @@
         "9b": {
             "tools": true,
             "supported_platforms": [
-                "dev04"
+                "npu3"
             ],
             "name": "Qwen3.5-9B",
             "url": "https://huggingface.co/amd/Qwen3.5-9B-Q4_G128-GGUF/resolve/4e22acd7dd3b686965d09a8f48bf24a3fea1aeb8",
@@ -4000,7 +4000,7 @@
         "35b-a3b": {
             "tools": true,
             "supported_platforms": [
-                "dev04"
+                "npu3"
             ],
             "name": "Qwen3.6-35B-A3B",
             "url": "https://huggingface.co/amd/Qwen3.6-35B-A3B-Q4_G32-GGUF/resolve/53a2155ba4237f4bffc3914b2f63cbb0bc68585b",
@@ -4054,7 +4054,7 @@
             "35b-a3b": {
                 "tools": true,
                 "supported_platforms": [
-                    "dev04"
+                    "npu3"
                 ],
                 "name": "Qwen4-35B-A3B",
                 "url": "https://huggingface.co/amd/Qwen4-35B-A3B-int4-gs32-GGUF/resolve/3338cef726b03fa57ea75dc354ce185b999708cd",
@@ -4105,7 +4105,7 @@
         "27b": {
             "tools": true,
             "supported_platforms": [
-                "dev04"
+                "npu3"
             ],
             "name": "Qwen3.8-27B",
             "url": "https://huggingface.co/amd/Qwen3.8-27B-Q4_G128-GGUF/resolve/deab6eafc90811fc6738db7c05ec615130074cb3",
@@ -4158,7 +4158,7 @@
         "qwen3-core":     {
         "0.6b": {
             "supported_platforms": [
-                "dev04"
+                "npu3"
             ],
             "name": "qwen3-0.6b-core",
             "url": "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/50968a4468ef4233ed78cd7c3de230dd1d61a56b",
@@ -4200,7 +4200,7 @@
         },
         "1.7b": {
             "supported_platforms": [
-                "dev04"
+                "npu3"
             ],
             "name": "qwen3-1.7b-core",
             "url": "https://huggingface.co/amd/Qwen3-1.7B-Q4_G128-GGUF/resolve/02e64d5de4076fbc3a989c1685a63ca9cb830c85",
@@ -4245,7 +4245,7 @@
             "tools": true,
             "label": ["tool-calling"],
             "supported_platforms": [
-                "dev04"
+                "npu3"
             ],
             "name": "qwen3-4b-core",
             "url": "https://huggingface.co/amd/Qwen3-4B-Q4_G128-GGUF/resolve/80a8efd4277fe4d5846d3f04c5cdbd17e913aa11",
@@ -4290,7 +4290,7 @@
             "tools": true,
             "label": ["tool-calling"],
             "supported_platforms": [
-                "dev04"
+                "npu3"
             ],
             "name": "qwen3-8b-core",
             "url": "https://huggingface.co/amd/Qwen3-8B-Q4_G128-GGUF/resolve/f34630e023ed33ce47ff6c0fe33548cd34dbd731",
@@ -4334,7 +4334,7 @@
     },
         "llama3.2-core": {
             "1b": {
-                "supported_platforms": ["dev04"],
+                "supported_platforms": ["npu3"],
                 "name": "llama3.2-1b-core",
                 "url": "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/067b946cf014b7c697f3654f621d577a3e3afd1c",
                 "file_url": "https://huggingface.co/api/models/bartowski/Llama-3.2-1B-Instruct-GGUF/tree/067b946cf014b7c697f3654f621d577a3e3afd1c",
@@ -4373,7 +4373,7 @@
                 "footprint": 1.32
             },
             "3b": {
-                "supported_platforms": ["dev04"],
+                "supported_platforms": ["npu3"],
                 "name": "llama3.2-3b-core",
                 "url": "https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/5ab33fa94d1d04e903623ae72c95d1696f09f9e8",
                 "file_url": "https://huggingface.co/api/models/bartowski/Llama-3.2-3B-Instruct-GGUF/tree/5ab33fa94d1d04e903623ae72c95d1696f09f9e8",
@@ -4414,7 +4414,7 @@
         },
         "llama3.1-core": {
             "8b": {
-                "supported_platforms": ["dev04"],
+                "supported_platforms": ["npu3"],
                 "name": "llama3.1-8b-core",
                 "url": "https://huggingface.co/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/resolve/bf5b95e96dac0462e2a09145ec66cae9a3f12067",
                 "file_url": "https://huggingface.co/api/models/bartowski/Meta-Llama-3.1-8B-Instruct-GGUF/tree/bf5b95e96dac0462e2a09145ec66cae9a3f12067",

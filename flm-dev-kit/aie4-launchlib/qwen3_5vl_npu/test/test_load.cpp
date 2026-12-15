@@ -1,4 +1,4 @@
-//===- test_load.cpp - libqwen3_5vl_npu_aie_next.so loaded as flm loads it -*- C++ -*-===//
+//===- test_load.cpp - libqwen3_5vl_npu_aie4.so loaded as flm loads it -*- C++ -*-===//
 //
 // Copyright (C) 2026, Advanced Micro Devices, Inc.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception

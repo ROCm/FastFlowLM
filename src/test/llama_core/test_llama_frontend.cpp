@@ -6,7 +6,7 @@
 
 #include <AutoModel/model_backend.hpp>
 #include <AutoModel/modeling_llama3.hpp>
-#include <models/llama/core/dev04/llama_core_backend.hpp>
+#include <models/llama/core/npu3/llama_core_backend.hpp>
 
 #include <cstdint>
 #include <filesystem>

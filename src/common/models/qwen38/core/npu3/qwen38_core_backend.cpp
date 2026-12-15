@@ -1,6 +1,6 @@
 /// \file qwen38_core_backend.cpp
 /// \brief Qwen3.8-27B text on corelib's "qwen38" model
-#include "models/qwen38/core/dev04/qwen38_core_backend.hpp"
+#include "models/qwen38/core/npu3/qwen38_core_backend.hpp"
 
 #include "core/corelib_model_backend.hpp"
 

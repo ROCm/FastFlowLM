@@ -6,8 +6,8 @@
 /// \note This is a source file for the Qwen3_6_MOE image processing functionality
 
 #include "AutoModel/modeling_qwen3_6_moe.hpp"
-#if defined(FLM_NPU_AIE_NEXT)
-#include "models/qwen3_6_moe/flm/aie_next/qwen3_6_moe_npu.hpp"
+#if defined(FLM_NPU_AIE4)
+#include "models/qwen3_6_moe/flm/aie4/qwen3_6_moe_npu.hpp"
 #else
 #include "models/qwen3_6_moe/flm/aie2p/qwen3_6_moe_npu.hpp"
 #endif

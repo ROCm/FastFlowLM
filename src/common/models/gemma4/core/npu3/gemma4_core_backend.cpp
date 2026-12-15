@@ -1,6 +1,6 @@
 /// \file gemma4_core_backend.cpp
 /// \brief Gemma 4 E2B and E4B on corelib's "gemma4" model
-#include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
+#include "models/gemma4/core/npu3/gemma4_core_backend.hpp"
 
 #include "core/corelib_model_backend.hpp"
 

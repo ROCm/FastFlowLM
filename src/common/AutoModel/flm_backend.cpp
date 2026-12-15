@@ -1,5 +1,5 @@
 /// \file flm_backend.cpp
-/// \brief The aie_next engine libraries an aie2p build loads on dev04 silicon
+/// \brief The aie4 engine libraries an aie2p build loads on npu3 silicon
 #include "AutoModel/flm_backend.hpp"
 
 #include "utils/npu_platform.hpp"
@@ -16,7 +16,7 @@
 namespace flm::backend {
 namespace {
 
-/// \brief the entry point every aie_next engine library exports
+/// \brief the entry point every aie4 engine library exports
 /// \note The engine on the frontend's device, and the library's saved-state
 ///       table: the frontend's own `<engine>_state_api` is the linked aie2p
 ///       library's, which must never be handed this engine.
@@ -27,12 +27,12 @@ using CreateFn = causal_lm* (*)(const LM_Config* config, flm_rt::device* device,
 
 bool runs_next_engine(const char* library) {
 #if defined(FLM_USE_HRX)
-    // the aie_next engines take an XRT device
+    // the aie4 engines take an XRT device
     (void)library;
     return false;
 #else
     return library != nullptr &&
-           utils::get_device() == utils::npu_platform::dev04;
+           utils::get_device() == utils::npu_platform::npu3;
 #endif
 }
 

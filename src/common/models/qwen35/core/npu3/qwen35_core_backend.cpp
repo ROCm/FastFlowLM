@@ -1,6 +1,6 @@
 /// \file qwen35_core_backend.cpp
 /// \brief Dense Qwen3.5 on corelib's "qwen35" model
-#include "models/qwen35/core/dev04/qwen35_core_backend.hpp"
+#include "models/qwen35/core/npu3/qwen35_core_backend.hpp"
 
 #include "core/corelib_model_backend.hpp"
 

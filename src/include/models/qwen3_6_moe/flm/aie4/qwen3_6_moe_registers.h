@@ -1,5 +1,5 @@
 /// \file qwen3_6_moe_registers.h
-/// \brief soft registers on the aie_next Qwen3.6 engine: caller-given bf16 rows run through the whole model in
+/// \brief soft registers on the aie4 Qwen3.6 engine: caller-given bf16 rows run through the whole model in
 ///        place of token embeddings, their final hidden states read back, no lm_head, and an exact discard after.
 /// \note Plain C, as flm_state_api.h: the engine library exports qwen3_6_moe_register_api(); the table's calls take
 ///       the engine (the causal_lm * flm_engine_create returned). Nothing here is called by FLM's own requests: an
@@ -68,7 +68,7 @@ typedef struct qwen3_6_moe_register_table {
     int (*logits_from_hidden)(void *engine, const uint16_t *row, uint16_t *logits);
 } qwen3_6_moe_register_table;
 
-/// the table of this engine; NULL if `engine` is not an aie_next qwen3_6_moe_npu
+/// the table of this engine; NULL if `engine` is not an aie4 qwen3_6_moe_npu
 const qwen3_6_moe_register_table *qwen3_6_moe_register_api(void *engine);
 
 #ifdef __cplusplus

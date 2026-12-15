@@ -12,12 +12,12 @@ to reach for:
 - **corelib has only the ops**: write the engine yourself, op by op — the rest
   of this document, from §2 on, walks through it. No model in the tree does
   this any more; the last one, Phi-4's, is under
-  `src/common/models/phi4/core/dev04/` in the history before Phi-4 moved to
+  `src/common/models/phi4/core/npu3/` in the history before Phi-4 moved to
   corelib's `phi4mini` model, and the files §2–§4 name are its.
 
 A backend names *where the kernels come from*: `flm` is FastFlowLM's own kernel
 flow, `core` is corelib. That is a separate axis from which silicon the host has,
-which is `utils::npu_platform` (`aie2p`, `dev04`) and is answered at run time
+which is `utils::npu_platform` (`aie2p`, `npu3`) and is answered at run time
 by `utils::get_device()`. They are genuinely independent: a build links every
 flow it was configured with, and several flows can serve one generation. Keying
 either axis off the other is how adding corelib once took the FastFlowLM models
@@ -26,10 +26,10 @@ away.
 `get_device()` asks the machine, once per process. A build that links corelib
 asks corelib what NPU it has (`CorelibRuntime::NpuArch`, the
 `ryzenai_corelib_has_feature` NPU named by `ryzenai_corelib_feature_name`):
-`npu_aiem` is `dev04`, and `npu_aie2p`, no NPU, or a corelib that cannot be loaded is
+`npu_aiem` is `npu3`, and `npu_aie2p`, no NPU, or a corelib that cannot be loaded is
 `default_npu_platform()`, `aie2p`. corelib reads the device itself, so
 FastFlowLM holds no table of devices and names none. A build without corelib
-answers `aie2p`: every `dev04` model is a corelib one. Linking corelib still
+answers `aie2p`: every `npu3` model is a corelib one. Linking corelib still
 says nothing about the silicon — it is what lets the build ask.
 
 This is a contributor document. For *using* a backend once it exists — `--backend`,
@@ -42,7 +42,7 @@ This is a contributor document. For *using* a backend once it exists — `--back
 | | |
 |---|---|
 | **Platform** | Windows and Linux. Both configure and build; only Windows has been run on hardware, and the `src/test/phi4_core` suite is still Windows-only. |
-| **Hardware** | An dev04 NPU. There is no simulator; a wrong shape shows up as garbage output, not an error. |
+| **Hardware** | An npu3 NPU. There is no simulator; a wrong shape shows up as garbage output, not an error. |
 | **corelib headers** | The corelib ABI is still pre-1.0, so FastFlowLM requires an **exact `0.258.0`** match on major, minor and patch. [`corelib_api.hpp`](../../include/core/corelib_api.hpp) `#error`s on any other version — deliberately, because the C ABI has changed shape between patch releases. The version is queried before any other entry point, so a mismatched runtime reports a version error rather than a missing symbol. corelib's default build gives one `ryzenai_corelib_model_<name>` library per model, carrying its kernels, which must sit beside corelib. A per-op engine enables its model's kernel bundle on the stream it opens; a model corelib runs whole enables its own. |
 | **NPU direct** | The corelib a core build links is built with `build.py --npu-direct` (Windows with WSL, and the AMD network). corelib then runs NPU direct on every stream where a model's core image carries the call; nothing on the FastFlowLM side asks for it. `CorelibRuntime` reads `ryzenai_corelib_has_feature(ryzenai_corelib_feature_npu_direct)` once, which answers for the build alone, and `RYZENAI_CORELIB_NPU_DIRECT`, which corelib reads at each stream and which turns NPU direct off at `0`; it warns when either says off, and the backend's `detail()` says which. |
 | **KV cache** | BF16 unless `--kv-cache-bits 8` or `FLM_KV_CACHE_BITS=8` asks for corelib's 8-bit layout (`ryzenai_corelib_model_session_options.kv_cache_bits`). `CorelibModel` hands every session it creates the same bits, a longer context's too, since a snapshot restores only into a session of its own. The backend refuses 8 bits without NPU direct before the weights are opened, and a model corelib keeps no 8-bit cache for fails at its first session, saying so. A spec states nothing about it. |
@@ -138,7 +138,7 @@ src/common/models/<model>/<backend>/<platform>/   the implementation
 
 Both axes from the top of this document appear in the path, in that order: the
 family owns the directory, the kernel provider comes next, and the silicon
-generation last — `phi4/core/dev04/` for the corelib implementation, and
+generation last — `phi4/core/npu3/` for the corelib implementation, and
 `phi4/flm/aie2p/` for the FastFlowLM one. Nothing keys one axis off the other;
 the path just records both answers, so a family that gains a second provider or
 a second generation grows a sibling folder instead of a conditional.
@@ -146,7 +146,7 @@ a second generation grows a sibling folder instead of a conditional.
 FastFlowLM's own engines have no *sources* here — they ship as prebuilt libraries
 under `lib/<runtime>/` — but their headers follow the same three levels. Headers
 mirror the source split, so an `#include` says which provider and which silicon
-it belongs to (`models/phi4/core/dev04/phi4_core_backend.hpp` against
+it belongs to (`models/phi4/core/npu3/phi4_core_backend.hpp` against
 `models/phi4/flm/aie2p/phi4_npu.hpp`), and a grep for `models/<model>/core/` finds
 everything the core path pulls in.
 
@@ -337,7 +337,7 @@ So the corelib flavour of a model is **its own top-level family**, named
 ```jsonc
 "<family>-core": {
   "<size>": {
-    "supported_platforms": ["dev04"],
+    "supported_platforms": ["npu3"],
     "name": "<dir name under models/>",
     "url": "...", "file_url": "...", "size": 4100140571,
     "default_context_length": 4096,
@@ -361,10 +361,10 @@ Points that are easy to get wrong:
   `src/test/model_list_platform` fails if one is missing or disagrees with its
   family name. Omitting it is legal — it means *every* generation, which is what
   a catalog written before the key meant — but a shipped entry should say what
-  it was built for. Every FastFlowLM entry names `"aie2p"`, and also `"dev04"`
-  once its family has an aie_next engine (built with
-  `-DFLM_NPU_PLATFORM=aie_next`, from `lib/<runtime>/aie_next/`); every `-core`
-  entry is `["dev04"]`. So a family can have two implementations on dev04, e.g.
+  it was built for. Every FastFlowLM entry names `"aie2p"`, and also `"npu3"`
+  once its family has an aie4 engine (built with
+  `-DFLM_NPU_PLATFORM=aie4`, from `lib/<runtime>/aie4/`); every `-core`
+  entry is `["npu3"]`. So a family can have two implementations on npu3, e.g.
   `qwen3.6-moe` (FastFlowLM kernels) and `qwen3.6-moe-core` (corelib). An
   `-oga-hipep` entry runs on the GPU, so it names no generation and omits the key.
 - Separate families mean **separate tags**, so no `model_info_key` redirect is
@@ -386,7 +386,7 @@ Points that are easy to get wrong:
   it: corelib has no public fallback for a model AMD ships a Q4 file of, so
   neither does the catalog.
 - The two keys are checked independently, and **the platform is checked first
-  and for everyone**. On a `dev04` NPU a corelib build offers the `-core` tags
+  and for everyone**. On a `npu3` NPU a corelib build offers the `-core` tags
   and nothing else; on an `aie2p` one, or none, every build offers the
   FastFlowLM tags and none of the `-core` ones.
 - An empty catalog is therefore an ordinary state, not a crash: `model_list`
@@ -464,5 +464,5 @@ Check, in order:
 - [ ] registered in `builtin_backends.cpp` under `#if defined(FLM_ENABLE_CORE)`
 - [ ] no `#if FLM_ENABLE_CORE` anywhere in the frontend
 - [ ] `model_list.json` and `model_info.json` agree, the corelib family is
-      named `-core` and its `supported_platforms` says `dev04`
+      named `-core` and its `supported_platforms` says `npu3`
 - [ ] frozen headers: no layout or virtual changes

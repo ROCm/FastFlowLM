@@ -223,7 +223,7 @@ void test_model_list_takes_an_npu_entry() {
     TEST_REQUIRE(listed);
 
     // a package for another generation, a build without the backend, a family without it
-    const auto other = flm::catalog::build_local_model_entry(folder.path, "qwen3vl", "dev04");
+    const auto other = flm::catalog::build_local_model_entry(folder.path, "qwen3vl", "npu3");
     auto wrong_silicon = open_catalog(kNpuProviders);
     RequireContains(RequireThrows<std::runtime_error>([&] {
         wrong_silicon.add_local_model(other.model_type, other.size, other.entry);

@@ -8,7 +8,7 @@
 #include <AutoModel/modeling_phi4.hpp>
 #if defined(FLM_ENABLE_CORE)
 #include <core/corelib_runtime.hpp>
-#include <models/phi4/core/dev04/phi4_core_backend.hpp>
+#include <models/phi4/core/npu3/phi4_core_backend.hpp>
 #endif
 #include "server.hpp"
 

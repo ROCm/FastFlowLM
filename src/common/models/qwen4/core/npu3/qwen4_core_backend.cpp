@@ -1,6 +1,6 @@
 /// \file qwen4_core_backend.cpp
 /// \brief Qwen4-35B-A3B text on corelib's "qwen4" model
-#include "models/qwen4/core/dev04/qwen4_core_backend.hpp"
+#include "models/qwen4/core/npu3/qwen4_core_backend.hpp"
 
 #include "core/corelib_model_backend.hpp"
 

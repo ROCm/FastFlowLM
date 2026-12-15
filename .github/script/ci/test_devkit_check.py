@@ -424,9 +424,9 @@ class Catalog(Synthetic):
 
     def test_npu_catalog_follows_flm_filter(self):
         cat = {"models": {
-            "m": {"1b": {"supported_platforms": ["aie2p"]}, "2b": {"supported_platforms": ["dev04"]},
+            "m": {"1b": {"supported_platforms": ["aie2p"]}, "2b": {"supported_platforms": ["npu3"]},
                   "3b": {}, "4b": {"supported_platforms": ["aie2p"], "backend": "oga-hipep"}},
-            "m-core": {"1b": {"supported_platforms": ["dev04"]}, "2b": {"supported_platforms": ["aie2p"]}},
+            "m-core": {"1b": {"supported_platforms": ["npu3"]}, "2b": {"supported_platforms": ["aie2p"]}},
             "m-oga-hipep": {"1b": {}, "2b": {"backend": "flm"}},
             "e": {"1b": {"supported_platforms": ["aie2p"], "model_kind": "embedding", "backend": "x"}}}}
         self.assertEqual(sorted(dc.npu_catalog(cat)), ["e:1b", "m-oga-hipep:2b", "m:1b", "m:3b"])
@@ -437,7 +437,7 @@ class Catalog(Synthetic):
         self.entry("m:2b", name="M-2B")  # no supported_platforms: an NPU model
         self.assertError("model m:2b has no", "add \"m:2b\": {\"folder\": \"M-2B\"")
         del self.tree.catalog["models"]["m"]["2b"]
-        self.entry("m:3b", name="M-3B", supported_platforms=["dev04"])
+        self.entry("m:3b", name="M-3B", supported_platforms=["npu3"])
         self.entry("m-core:1b", name="M-Core", supported_platforms=["aie2p"])
         self.entry("m-oga-hipep:1b", name="M-GPU", supported_platforms=None)
         self.assertEqual(self.tree.errors(), [])

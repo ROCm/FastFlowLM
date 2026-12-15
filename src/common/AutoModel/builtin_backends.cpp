@@ -33,13 +33,13 @@
 #include "models/qwen2/flm/aie2p/qwen2_npu.hpp"
 #include "models/qwen2vl/flm/aie2p/qwen2vl_npu.hpp"
 #include "models/qwen3/flm/aie2p/qwen3_npu.hpp"
-#if defined(FLM_NPU_AIE_NEXT)
-#include "models/qwen3_5vl/flm/aie_next/qwen3_5vl_npu.hpp"
+#if defined(FLM_NPU_AIE4)
+#include "models/qwen3_5vl/flm/aie4/qwen3_5vl_npu.hpp"
 #else
 #include "models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp"
 #endif
-#if defined(FLM_NPU_AIE_NEXT)
-#include "models/qwen3_6_moe/flm/aie_next/qwen3_6_moe_npu.hpp"
+#if defined(FLM_NPU_AIE4)
+#include "models/qwen3_6_moe/flm/aie4/qwen3_6_moe_npu.hpp"
 #else
 #include "models/qwen3_6_moe/flm/aie2p/qwen3_6_moe_npu.hpp"
 #endif
@@ -55,15 +55,15 @@
 #include "AutoModel/minicpm_v_q80_fake_engine.hpp"
 #endif
 #if defined(FLM_ENABLE_CORE)
-#include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
-#include "models/lfm2/core/dev04/lfm2_core_backend.hpp"
-#include "models/llama/core/dev04/llama_core_backend.hpp"
-#include "models/phi4/core/dev04/phi4_core_backend.hpp"
-#include "models/qwen3/core/dev04/qwen3_core_backend.hpp"
-#include "models/qwen35/core/dev04/qwen35_core_backend.hpp"
-#include "models/qwen36/core/dev04/qwen36_core_backend.hpp"
-#include "models/qwen38/core/dev04/qwen38_core_backend.hpp"
-#include "models/qwen4/core/dev04/qwen4_core_backend.hpp"
+#include "models/gemma4/core/npu3/gemma4_core_backend.hpp"
+#include "models/lfm2/core/npu3/lfm2_core_backend.hpp"
+#include "models/llama/core/npu3/llama_core_backend.hpp"
+#include "models/phi4/core/npu3/phi4_core_backend.hpp"
+#include "models/qwen3/core/npu3/qwen3_core_backend.hpp"
+#include "models/qwen35/core/npu3/qwen35_core_backend.hpp"
+#include "models/qwen36/core/npu3/qwen36_core_backend.hpp"
+#include "models/qwen38/core/npu3/qwen38_core_backend.hpp"
+#include "models/qwen4/core/npu3/qwen4_core_backend.hpp"
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
 #include "oga/oga_hipep_backend.hpp"
@@ -76,7 +76,7 @@ namespace {
 /// \tparam Engine the concrete engine type
 /// \param registry the registry to populate
 /// \param family the family name, as in details.family
-/// \param next_library its aie_next engine library, run on dev04 (flm_backend.hpp)
+/// \param next_library its aie4 engine library, run on npu3 (flm_backend.hpp)
 template <class Engine>
 void RegisterFlm(BackendRegistry& registry, const char* family,
                  const char* next_library = nullptr) {
@@ -98,13 +98,13 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_npu>(registry, "qwen3-tk");
     RegisterFlm<qwen3vl_npu>(registry, "qwen3vl");
     RegisterFlm<qwen3vl_flash>(registry, "qwen3vl-flash");
-    RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", "qwen3_5vl_npu_aie_next");
+    RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", "qwen3_5vl_npu_aie4");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
-    RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7", "minicpm_v_4_7_npu_aie_next");
-    // the same class with Q8_0 weights (its own dev04 folder)
-    RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7-q8", "minicpm_v_4_7_q8_npu_aie_next");
-    // the same class with MXINT8 weights (its own dev04 folder)
-    RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7-mxint8", "minicpm_v_4_7_mxint8_npu_aie_next");
+    RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7", "minicpm_v_4_7_npu_aie4");
+    // the same class with Q8_0 weights (its own npu3 folder)
+    RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7-q8", "minicpm_v_4_7_q8_npu_aie4");
+    // the same class with MXINT8 weights (its own npu3 folder)
+    RegisterFlm<minicpm_v_4_7_npu>(registry, "minicpm-v-4.7-mxint8", "minicpm_v_4_7_mxint8_npu_aie4");
     RegisterFlm<minicpm_ocr_npu>(registry, "minicpm-ocr");
     RegisterFlm<minicpm_v_4_7_moe_npu>(registry, "minicpm-v-4.7-moe");
     RegisterFlm<minicpm_v_4_7_bf16_npu>(registry, "minicpm-v-4.7-bf16");
@@ -115,11 +115,11 @@ void register_builtin_backends(BackendRegistry& registry) {
         registry.replace_backend("minicpm-v-4.7-q80", kFlmBackendId, minicpm_v_q80_fake_factory(), minicpm_v_q80_fake_traits());
     }
 #endif
-    RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe", "qwen3_6_moe_npu_aie_next");
-    // the same class, a 192-expert build: one aie_next library per family
-    RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe-pruned", "qwen3_6_pruned_npu3_aie_next");
-    // the same class with the MXINT8 ops, on the qwen3.6-moe dev04 weights (same folder)
-    RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe-mxint8", "qwen3_6_moe_mxint8_npu_aie_next");
+    RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe", "qwen3_6_moe_npu_aie4");
+    // the same class, a 192-expert build: one aie4 library per family
+    RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe-pruned", "qwen3_6_pruned_npu3_aie4");
+    // the same class with the MXINT8 ops, on the qwen3.6-moe npu3 weights (same folder)
+    RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe-mxint8", "qwen3_6_moe_mxint8_npu_aie4");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-mtp");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
 #ifndef FLM_NO_AUDIO

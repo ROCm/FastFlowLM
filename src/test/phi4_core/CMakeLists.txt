@@ -206,7 +206,7 @@ function(add_frontend_compile_guard TARGET_NAME ENABLE_CORELIB)
   target_link_libraries(${TARGET_NAME} PRIVATE flm_xgrammar)
   if(ENABLE_CORELIB)
     target_sources(${TARGET_NAME} PRIVATE
-        "${FLM_SOURCE_DIR}/common/models/phi4/core/dev04/phi4_core_backend.cpp")
+        "${FLM_SOURCE_DIR}/common/models/phi4/core/npu3/phi4_core_backend.cpp")
     target_compile_definitions(${TARGET_NAME} PRIVATE
         FLM_ENABLE_CORE=1)
     target_include_directories(${TARGET_NAME} PRIVATE

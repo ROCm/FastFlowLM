@@ -3,6 +3,7 @@
 #pragma once
 
 #include "AutoModel/backend_contract.hpp"
+#include "utils/npu_platform.hpp"
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
@@ -294,8 +295,9 @@ inline void validate_catalog_entry(const nlohmann::json& entry,
                     "Model extension catalog entry '" + tag +
                     "' supported_platforms must contain strings");
             }
-            const auto value = platform.get<std::string>();
-            if ((value != "aie2p" && value != "dev04") ||
+            // "dev04": npu3's name before the rename
+            const std::string value(utils::canonical_platform_id(platform.get<std::string>()));
+            if ((value != "aie2p" && value != "npu3") ||
                 !seen.insert(value).second) {
                 throw std::runtime_error(
                     "Model extension catalog entry '" + tag +

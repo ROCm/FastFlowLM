@@ -234,7 +234,7 @@ if(RYZENAI_CORELIB_INCLUDE_DIR AND BOOST_INCLUDE_DIR AND XRT_INCLUDE_DIR)
         "${FLM_SOURCE_DIR}/common/core/host_ops.cpp"
         "${FLM_SOURCE_DIR}/common/core/corelib_model.cpp"
         "${FLM_SOURCE_DIR}/common/core/corelib_model_backend.cpp"
-        "${FLM_SOURCE_DIR}/common/models/gemma4/core/dev04/gemma4_core_backend.cpp")
+        "${FLM_SOURCE_DIR}/common/models/gemma4/core/npu3/gemma4_core_backend.cpp")
     target_include_directories(test_gemma4_registry PRIVATE
         "${CMAKE_CURRENT_LIST_DIR}"
         "${FLM_SOURCE_DIR}/include"

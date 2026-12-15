@@ -1,6 +1,6 @@
 /// \file phi4_core_backend.cpp
 /// \brief Phi-4-mini on corelib's "phi4mini" model
-#include "models/phi4/core/dev04/phi4_core_backend.hpp"
+#include "models/phi4/core/npu3/phi4_core_backend.hpp"
 
 #include "core/corelib_model_backend.hpp"
 

@@ -169,7 +169,7 @@ flm serve lfm3-dspark:1.7b
 
 ## 🧪 Model Card: [LiquidAI/LFM2.5-2.6B](https://huggingface.co/LiquidAI/LFM2.5-2.6B) on the core backend (developer preview)
 
-- **Tag:** `lfm2.5-core:2.6b` — on an AIE4 (`dev04`) NPU, through ryzenai-corelib's `lfm2` model
+- **Tag:** `lfm2.5-core:2.6b` — on an AIE4 (`npu3`) NPU, through ryzenai-corelib's `lfm2` model
 - **Type:** Text-to-Text
 - **Think:** Yes (always on: the chat template opens every reply with `<think>`)
 - **Tool Calling Support:** No

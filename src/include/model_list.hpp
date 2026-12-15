@@ -10,6 +10,7 @@
 #include "AutoModel/backend_contract.hpp"
 #include "AutoModel/context_length.hpp"
 #include "AutoModel/model_catalog_overlay.hpp"
+#include "utils/npu_platform.hpp"
 #include "whisper/whisper_family.hpp"
 #include "build_features.hpp"
 #include "nlohmann/json.hpp"
@@ -44,7 +45,7 @@ class model_list {
         /// \param list_path the path to the model list
         /// \param exe_dir the executable directory for resolving relative paths
         /// \param platform the NPU generation this machine has ("aie2p" or
-        ///        "dev04"); an entry whose supported_platforms names a
+        ///        "npu3"); an entry whose supported_platforms names a
         ///        different generation is pruned, because these artifacts do
         ///        not run on this silicon
         /// \param backends the kernel flows this build links, as backend ids;
@@ -116,7 +117,7 @@ class model_list {
         }
 
         /// \brief the NPU generation this catalog was filtered for
-        /// \return "aie2p" or "dev04"
+        /// \return "aie2p" or "npu3"
         const std::string& platform() const { return this->platform_; }
 
         /// \brief get the model info
@@ -794,7 +795,8 @@ class model_list {
                     throw std::runtime_error(
                         "supported_platforms must contain strings: " + tag);
                 }
-                if (value.get<std::string>() == this->platform_) return true;
+                if (utils::canonical_platform_id(value.get<std::string>()) ==
+                    utils::canonical_platform_id(this->platform_)) return true;
             }
             return false;
         }
@@ -890,7 +892,11 @@ class model_list {
                     model_info[flm::backend::kBackendProviderKey] = provider;
                     if (const auto sources = model_info.find("platform_sources");
                         sources != model_info.end()) {
-                        const nlohmann::json overlay = sources->value(this->platform_, nlohmann::json());
+                        nlohmann::json overlay;
+                        for (const auto& [key, patch] : sources->items()) {
+                            if (utils::canonical_platform_id(key) ==
+                                utils::canonical_platform_id(this->platform_)) overlay = patch;
+                        }
                         model_info.erase(sources);
                         if (!overlay.is_null()) model_info.merge_patch(overlay);
                     }

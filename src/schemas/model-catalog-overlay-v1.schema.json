@@ -125,6 +125,7 @@
           "items": {
             "enum": [
               "aie2p",
+              "npu3",
               "dev04"
             ]
           }
