@@ -40,7 +40,7 @@ struct _mx_hdr_guard {}
 #define namespace ; namespace
 #include "mxint8_ref.hpp"
 #undef namespace
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 #include "qwen_model.hpp"
 
 namespace {

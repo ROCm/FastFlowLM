@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include "npu_utils/npu_sequence.hpp"
+#include "npu_utils/aie4/npu_sequence.hpp"
 
 #include <array>
 #include <cstddef>

@@ -21,8 +21,8 @@
 #include <variant>
 #include <vector>
 
-#include "npu_utils/bind.hpp"
-#include "npu_utils/npu_sequence.hpp"
+#include "npu_utils/aie4/bind.hpp"
+#include "npu_utils/aie4/npu_sequence.hpp"
 
 namespace std_ops {
 

@@ -22,7 +22,7 @@
 
 #pragma once
 
-#include "npu_utils/bind.hpp"
+#include "npu_utils/aie4/bind.hpp"
 #include "seq_common.hpp"
 #include "dqmm_mxwr_params.hpp"
 #include "dqmm_mxws_params.hpp"

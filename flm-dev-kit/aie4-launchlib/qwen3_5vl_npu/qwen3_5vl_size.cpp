@@ -25,11 +25,11 @@
 // hold only the engine and its ops (a header included in it a second time is skipped).
 #include "qwen3_5vl_engine.hpp"
 
-#include "npu_utils/arena.hpp"
-#include "npu_utils/npu_utils.hpp"
-#include "npu_utils/quiet_output.hpp"
-#include "q4nx/q4k_chunk.hpp"
-#include "q4nx/q4nx_file.hpp"
+#include "npu_utils/aie4/arena.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
+#include "npu_utils/aie4/quiet_output.hpp"
+#include "q4nx/aie4/q4k_chunk.hpp"
+#include "q4nx/aie4/q4nx_file.hpp"
 
 #include <algorithm>
 #include <array>

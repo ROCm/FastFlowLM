@@ -5,7 +5,7 @@
 ///        must not meet in one namespace. Nothing here depends on a size.
 #pragma once
 
-#include "models/qwen3_5vl/aie4/qwen3_5vl_npu.hpp"
+#include "models/qwen3_5vl/flm/aie4/qwen3_5vl_npu.hpp"
 
 #include <cstddef>
 #include <cstdint>

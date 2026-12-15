@@ -38,11 +38,11 @@
 
 #pragma once
 
-#include "npu_utils/arena.hpp"
-#include "npu_utils/npu_utils.hpp"
-#include "npu_utils/quiet_output.hpp"
-#include "q4nx/q4k_chunk.hpp"
-#include "q4nx/q4nx_file.hpp"
+#include "npu_utils/aie4/arena.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
+#include "npu_utils/aie4/quiet_output.hpp"
+#include "q4nx/aie4/q4k_chunk.hpp"
+#include "q4nx/aie4/q4nx_file.hpp"
 #include "qwen3_5vl_layout.hpp"
 
 #include "attn_fused_seq.hpp"

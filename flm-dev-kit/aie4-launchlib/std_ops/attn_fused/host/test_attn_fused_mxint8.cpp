@@ -27,7 +27,7 @@
 #include "attn_fused_mxint8_seq.hpp"
 #include "cpu_ref.hpp"
 #include "mxint8_ref.hpp"
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 #include "qwen_model.hpp"
 #if __has_include("qk_norm_rope_mxint8_seq.hpp") && __has_include("qk_norm_rope_mx_params.hpp")
 #include "qk_norm_rope_mxint8_seq.hpp"

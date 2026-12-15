@@ -12,7 +12,7 @@
 #pragma once
 
 #include "attn_fused_s_params.hpp"
-#include "npu_utils/bind.hpp"
+#include "npu_utils/aie4/bind.hpp"
 #include "seq_common.hpp"
 
 #include <algorithm>

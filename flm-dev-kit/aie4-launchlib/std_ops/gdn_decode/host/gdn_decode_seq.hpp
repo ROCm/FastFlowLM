@@ -25,7 +25,7 @@
 
 #include "seq_common.hpp"
 
-#include "npu_utils/bind.hpp"
+#include "npu_utils/aie4/bind.hpp"
 #include "gdn_decode_params.hpp"
 
 #include <cstring>

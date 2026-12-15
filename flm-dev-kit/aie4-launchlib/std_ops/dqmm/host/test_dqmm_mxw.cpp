@@ -26,7 +26,7 @@
 #include "cpu_ref.hpp"
 #include "dqmm_mxw_seq.hpp"
 #include "mxint8_ref.hpp"
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 
 #include <algorithm>
 #include <cmath>

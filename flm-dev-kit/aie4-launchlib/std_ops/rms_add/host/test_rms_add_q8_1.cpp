@@ -10,7 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 #include "q8_1_ref.hpp"
 #include "rms_add_q8_1_seq.hpp"
 

@@ -50,7 +50,9 @@ flm-dev-kit/
 ├── FLM_Pybind/SmolVLA/      pybind11 module for the SmolVLA policy
 ├── aie2p-launchlib/         EXPERIMENTAL app switching inside one AIE2P hw_context; nothing
 │                            else in the dev kit links it. Needs MLIR_AIE_DIR.
-└── aie4-launchlib/          aie4 (npu3): launchlib, include/npu_utils, std_ops, qwen3_5vl_npu.
+└── aie4-launchlib/          aie4 (npu3): launchlib, include/npu_utils/aie4, std_ops, qwen3_5vl_npu.
+                             include/ is mirrored at the same paths in ../src/include
+                             (tools/sync_include.py --write after an edit).
                              Public mlir-aie + Peano wheels (MLIR_AIE_SETUP.md); no compiled
                              file in git: `make copy` builds the ops and copies the images into
                              ../src/xclbins/images (folder names still end in -dev04).

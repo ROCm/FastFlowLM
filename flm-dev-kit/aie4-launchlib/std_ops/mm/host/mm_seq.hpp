@@ -32,7 +32,7 @@
 
 #pragma once
 
-#include "npu_utils/bind.hpp"
+#include "npu_utils/aie4/bind.hpp"
 #include "seq_common.hpp"
 #include "mm_t8_params.hpp"
 #include "mm_h6_params.hpp"

@@ -22,8 +22,8 @@
 
 #include "cpu_ref.hpp"
 #include "mvm_seq.hpp"
-#include "npu_utils/npu_utils.hpp"
-#include "q4nx/q4k_chunk.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
+#include "q4nx/aie4/q4k_chunk.hpp"
 #include "rms_add_seq.hpp"
 
 #include <cmath>

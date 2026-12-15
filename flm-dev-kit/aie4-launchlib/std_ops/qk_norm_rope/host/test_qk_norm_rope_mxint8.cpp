@@ -32,7 +32,7 @@
 
 #include "cpu_ref.hpp"
 #include "mxint8_ref.hpp"
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 #include "qk_norm_rope_mxint8_seq.hpp"
 
 #include <algorithm>

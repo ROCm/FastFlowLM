@@ -16,7 +16,7 @@
 #include "cpu_ref.hpp"
 #include "dqmm_mx_params.hpp"
 #include "mxint8_ref.hpp"
-#include "q4nx/q4k_chunk.hpp"
+#include "q4nx/aie4/q4k_chunk.hpp"
 
 #include <xrt/experimental/xrt_elf.h>
 #include <xrt/experimental/xrt_ext.h>

@@ -230,7 +230,7 @@ def make_numbers(config, program):
         n.add("STEP_LEN", n.PANEL_ROWS * n.TILE_K, "bf16 of a step.")
         n.add("CHUNK_WORDS", n.PANEL_ROWS * n.CHUNK_K // 2, "int32 of a chunk.")
     else:
-        # The Q4_K chunk (q4nx/q4k_chunk.hpp)
+        # The Q4_K chunk (q4nx/aie4/q4k_chunk.hpp)
         n.add("TILE_K", 32, "k of a group (the MMAC depth).")
         n.add("CHUNK_K", 256, "k of a chunk (one super-block).")
         n.add("TILES", n.CHUNK_K // n.TILE_K, "Groups of a chunk.")

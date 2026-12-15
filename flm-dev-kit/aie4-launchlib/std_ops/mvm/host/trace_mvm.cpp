@@ -13,7 +13,7 @@
 
 #include "aie_trace.hpp" // NPU_Visualization/design/targets/aie4/host
 #include "mvm_params.hpp"
-#include "q4nx/q4k_chunk.hpp"
+#include "q4nx/aie4/q4k_chunk.hpp"
 
 #include <xrt/experimental/xrt_elf.h>
 #include <xrt/experimental/xrt_ext.h>

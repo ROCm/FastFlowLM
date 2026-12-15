@@ -53,8 +53,8 @@
 
 #pragma once
 
-#include "npu_utils/npu_sequence.hpp"
-#include "npu_utils/submit_log.hpp"
+#include "npu_utils/aie4/npu_sequence.hpp"
+#include "npu_utils/aie4/submit_log.hpp"
 
 #include "launch/fuse.hpp"
 #include "launch/launch.hpp"

@@ -5,12 +5,16 @@
 #
 #   make copy       Linux + AIE toolchain: build the op packages of CONFIG_SETS
 #                   (default: common and every size) into $(OPS_BUILD), then put each
-#                   size's programs into FastFlowLM's src/xclbins/images/$(IMAGES_<size>)
+#                   size's programs into FastFlowLM's src/xclbins/images/$(IMAGES_<size>),
+#                   and the aie4 headers into its src/include (make headers)
 #   make all        the engine library (host C++ and XRT only). Needs the op headers
 #                   of `make copy` in $(OPS_BUILD); on Windows copy that folder from Linux
 #                   or pass OPS_BUILD=<folder>
-#   make install    all, then the library into FastFlowLM's src/lib/xrt and the
-#                   programs into src/xclbins/images (no rebuild of the ops)
+#   make install    all, then the library into FastFlowLM's src/lib/xrt, the
+#                   programs into src/xclbins/images and the headers into src/include
+#   make headers    ../include (npu_utils/aie4, q4nx/aie4, models/qwen3_5vl/flm/aie4)
+#                   into FastFlowLM's src/include, at the same paths; check_headers
+#                   only compares them (../tools/sync_include.py)
 #   make flm_test   Linux: test/test_flm (the library as FLM drives it), FLM_TEST="gen|prefill|state|grow|multiturn|image"
 #   make load_test  Linux: test/test_load (loaded as flm loads it, after the aie2p library)
 #
@@ -60,6 +64,12 @@ FLM_TEST ?= gen
 CONFIG_SETS ?= common $(SIZES)
 
 ifeq ($(OS),Windows_NT)
+PYTHON ?= python
+else
+PYTHON ?= python3
+endif
+
+ifeq ($(OS),Windows_NT)
 # Git's tools last: its link and find must not shadow MSVC's link and System32's find.
 GIT_USR_BIN ?= C:/PROGRA~1/Git/usr/bin
 export PATH := $(PATH);$(GIT_USR_BIN)
@@ -69,7 +79,8 @@ else
 FIND := find
 endif
 
-# aie4 headers first: FLM_DLL/include has the aie2p npu_utils of the same name
+# the aie4 headers sit in aie4/ folders (npu_utils/aie4, q4nx/aie4), the same
+# paths as in FastFlowLM's src/include, so they never clash with FLM_DLL/include
 ENGINE_INC := -I$(ROOT)/include -I$(LAUNCHLIB)/include -I$(FLM_DLL)/include -I$(FLM_DLL)/detail/q4nx -I. -Iengine
 
 # a set's op packages, as `make copy` built them
@@ -110,8 +121,8 @@ LEAK_GREP = strings -a $< | grep -iE '$(LEAK_PATTERN)'
 endif
 
 HDRS := $(wildcard *.hpp engine/*.hpp) \
-        $(wildcard $(ROOT)/include/models/qwen3_5vl/aie4/*.hpp) \
-        $(shell $(FIND) $(LAUNCHLIB)/include/launch $(ROOT)/include/npu_utils $(ROOT)/include/q4nx -name "*.hpp")
+        $(wildcard $(ROOT)/include/models/qwen3_5vl/flm/aie4/*.hpp) \
+        $(shell $(FIND) $(LAUNCHLIB)/include/launch $(ROOT)/include/npu_utils/aie4 $(ROOT)/include/q4nx/aie4 -name "*.hpp")
 
 # build paths that must never appear in a shipped binary
 LEAK_PATTERN := /home/|/scratch/
@@ -177,7 +188,7 @@ endif
 
 # -- into FastFlowLM -------------------------------------------------------------------
 # images: each size's programs (common + its own, without the headers) into
-# src/xclbins/images/<IMAGES_size>, as the flm_aie4 branch has them
+# src/xclbins/images/<IMAGES_size>, the folder the engine looks for
 images: $(OPS_STAMP)
 	mkdir -p $(FLM_IMAGES)
 	for size in $(SIZES); do \
@@ -190,7 +201,7 @@ images: $(OPS_STAMP)
 		echo "images: $(FLM_IMAGES)/$$name"; \
 	done
 
-install: all images
+install: all images headers
 	mkdir -p $(FLM_REPO)/src/lib/xrt
 	cp $(FINAL_TARGET) $(FLM_REPO)/src/lib/xrt/
 ifeq ($(OS),Windows_NT)
@@ -214,8 +225,15 @@ else
 	@touch $(OPS_STAMP)
 endif
 
+# headers: FastFlowLM carries the aie4 headers too, at the same paths under src/include
+headers:
+	$(PYTHON) $(ROOT)/tools/sync_include.py --write --flm-repo $(FLM_REPO)
+
+check_headers:
+	$(PYTHON) $(ROOT)/tools/sync_include.py --flm-repo $(FLM_REPO)
+
 copy: ops
-	$(MAKE) images
+	$(MAKE) images headers
 
 # -- tests (Linux, not shipped) ----------------------------------------------------------
 # The programs are found beside the library (build/lib/images/<the size's name>).
@@ -246,4 +264,4 @@ clean:
 distclean:
 	rm -rf $(BUILD_DIR) $(FINAL_LIB_DIR)
 
-.PHONY: all images install ops copy flm_test load_test clean distclean
+.PHONY: all images headers check_headers install ops copy flm_test load_test clean distclean

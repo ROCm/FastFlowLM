@@ -13,7 +13,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "models/qwen3_5vl/aie4/qwen3_5vl_npu.hpp"
+#include "models/qwen3_5vl/flm/aie4/qwen3_5vl_npu.hpp"
 #include "qwen3_5vl_spec.hpp"
 
 #include <xrt/xrt_device.h>

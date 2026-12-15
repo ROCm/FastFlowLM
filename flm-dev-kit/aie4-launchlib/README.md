@@ -11,17 +11,25 @@ npu_utils program model on top of it, the ops, and the Qwen3.5-2B / 4B engine.
 | Folder | What is in it |
 |---|---|
 | [`launchlib/`](launchlib/README.md) | The launch library: header-only C++20. It builds one control ELF at run time that loads each program into one of two PM banks and starts it, so a program switch is a `warm` kernel (~7-8 us), not a full array reload. Also its IRON side (`iron/`), tools (`make_package.py`) and host unit tests. |
-| [`include/npu_utils/`](include/npu_utils/README.md) | The program model the engines use: `create_app`, runlists, `build()`. It chains the runs of a runlist on launchlib automatically (chain starts, warm calls, PM banks). |
-| `include/q4nx/` | The aie4 weight layout (`model.q4nx` reader, Q4_K chunks). |
+| [`include/npu_utils/aie4/`](include/npu_utils/aie4/README.md) | The program model the engines use: `create_app`, runlists, `build()`. It chains the runs of a runlist on launchlib automatically (chain starts, warm calls, PM banks). |
+| `include/q4nx/aie4/` | The aie4 weight layout (`model.q4nx` reader, Q4_K chunks). |
 | [`std_ops/`](std_ops/README.md) | The ops Qwen3.5 runs (IRON designs, Peano kernels, host sequences, tests): attn_fused, attn_prefill, conv1d, dqmm, gdn_decode, gdn_prefill, mm, mvm, qk_norm_rope, rms_add, rms_gated, vision_attn. |
 | [`qwen3_5vl_npu/`](qwen3_5vl_npu/README.md) | The Qwen3.5-2B and -4B engine (text + vision): one library for both sizes. |
 | [`MLIR_AIE_SETUP.md`](MLIR_AIE_SETUP.md) | The toolchain setup in full (versions, sha256, checks, troubleshooting). |
+| `tools/sync_include.py` | Checks or copies `include/` into FastFlowLM's `src/include` (see below). |
 
 The git history of these files came with them: `git log -- flm-dev-kit/aie4-launchlib`.
 
 **Nothing compiled is in git.** The op packages, the images and the engine library are
 build output (`build/`, ignored). `make copy` makes the images and puts them into this
 FastFlowLM checkout.
+
+**FastFlowLM carries the same headers.** Every file under `include/` is also in
+FastFlowLM's `src/include`, at the same path (`npu_utils/aie4/`, `q4nx/aie4/`,
+`models/qwen3_5vl/flm/aie4/`). The `aie4/` folders keep them apart from the aie2p
+`npu_utils` of the same file names. This folder is the source: after an edit here, run
+`python tools/sync_include.py --write` (or `make headers` in `qwen3_5vl_npu/`);
+`python tools/sync_include.py` alone only checks and exits 1 when the two differ.
 
 ## Names
 
@@ -92,7 +100,7 @@ make install                        # the .so -> FastFlowLM src/lib/xrt/
 
 `make copy` copies into the FastFlowLM checkout that holds this folder (`FLM_REPO`, default
 `../../..`); pass `FLM_REPO=<path>` for another one. Copy the images only into a FastFlowLM
-whose flm loads the aie4 engine (the `flm_aie4` branch today).
+whose flm loads the aie4 engines (`src/common/AutoModel/builtin_backends.cpp`).
 
 | Target | What it does | Needs |
 |---|---|---|
@@ -100,6 +108,7 @@ whose flm loads the aie4 engine (the `flm_aie4` branch today).
 | `make all` | the engine library, `../build/lib/` | the ops folder of `make copy` |
 | `make install` | `all`, then the library into `src/lib/xrt` and the images again | the ops folder |
 | `make images` | the images only, from an existing ops folder | the ops folder |
+| `make headers`, `make check_headers` | copy `../include` into FastFlowLM's `src/include`, or only compare them (`copy` and `install` run `headers`) | Python 3 |
 | `make flm_test`, `make load_test` | the engine on the NPU (Linux) | a model folder (`MODEL_DIR`) |
 
 The op headers and the images must come from the same `make copy`: a header that does

@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "npu_utils/bind.hpp"
+#include "npu_utils/aie4/bind.hpp"
 #include "seq_common.hpp"
 #include "dqmm_q8_params.hpp"
 #include "dqmm_q8s_params.hpp"

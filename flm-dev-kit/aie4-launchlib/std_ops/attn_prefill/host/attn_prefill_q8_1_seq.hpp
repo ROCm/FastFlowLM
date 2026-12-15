@@ -14,7 +14,7 @@
 
 #pragma once
 
-#include "npu_utils/bind.hpp"
+#include "npu_utils/aie4/bind.hpp"
 #include "seq_common.hpp"
 #include "attn_prefill_q8_params.hpp"
 

@@ -1,6 +1,7 @@
 /// \file qwen3_5vl_npu.hpp
 /// \brief qwen3_5vl_npu for the aie4 NPU: the only header the application compiles
-///        against (FLM_DLL/include/models/qwen3_5vl/aie4/qwen3_5vl_npu.hpp).
+///        against (models/qwen3_5vl/flm/aie4/, the same path in FastFlowLM src/include
+///        and aie4-launchlib/include).
 /// \note  The aie2p engine of the same class exists: this class has the same
 ///        public fields in the same order as its header
 ///        (FastFlowLM src/include/models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp),

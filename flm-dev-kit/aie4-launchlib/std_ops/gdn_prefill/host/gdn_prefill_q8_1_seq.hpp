@@ -15,7 +15,7 @@
 #pragma once
 
 #include "gdn_prefill_q8_params.hpp"
-#include "npu_utils/bind.hpp"
+#include "npu_utils/aie4/bind.hpp"
 #include "seq_common.hpp"
 
 #include <algorithm>

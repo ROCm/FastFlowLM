@@ -30,8 +30,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "cpu_ref.hpp"
-#include "npu_utils/arena.hpp"
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/arena.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 #include "qwen_model.hpp" // CPU_THREADS
 #include "vision_attn_seq.hpp"
 

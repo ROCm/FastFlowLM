@@ -23,7 +23,7 @@
 #include "gdn_decode_seq.hpp"
 #include "gdn_prefill_mxint8_seq.hpp"
 #include "mxint8_ref.hpp"
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 #include "qwen_model.hpp"
 
 #include <algorithm>

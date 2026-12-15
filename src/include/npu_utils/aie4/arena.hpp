@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "npu_utils/bind.hpp"
+#include "npu_utils/aie4/bind.hpp"
 
 #include <xrt/experimental/xrt_ext.h>
 #include <xrt/xrt_bo.h>

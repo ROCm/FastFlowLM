@@ -11,7 +11,7 @@
 
 #include "attn_prefill_q8_1_seq.hpp"
 #include "cpu_ref.hpp"
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 #include "q8_1_ref.hpp"
 #include "qwen_model.hpp"
 #if __has_include("qk_norm_rope_q8_1_seq.hpp")

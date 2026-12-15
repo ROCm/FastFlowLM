@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // libqwen3_5vl_npu_aie4.so for FastFlowLM: the class FLM's header declares
-// (aie4-launchlib/include/models/qwen3_5vl/aie4/qwen3_5vl_npu.hpp), the saved-state table
+// (aie4-launchlib/include/models/qwen3_5vl/flm/aie4/qwen3_5vl_npu.hpp), the saved-state table
 // and FLM's entry point. One library serves Qwen3.5-2B and -4B: the constructor picks
 // the size whose hidden_size config.json has (qwen3_5vl_size.cpp, built once a size)
 // and every call goes to it.
@@ -19,7 +19,7 @@
 #include "qwen3_5vl_engine.hpp"
 #include "qwen3_5vl_spec.hpp" // the numbers both sizes share
 
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX

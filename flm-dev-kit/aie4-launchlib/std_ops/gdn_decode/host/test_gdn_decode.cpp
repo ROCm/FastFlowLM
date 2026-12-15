@@ -41,7 +41,7 @@
 #include "conv1d_seq.hpp"
 #include "cpu_ref.hpp"
 #include "gdn_decode_seq.hpp"
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 #include "qwen_model.hpp"
 
 #include <algorithm>

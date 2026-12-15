@@ -39,7 +39,7 @@ endif
 HOST_HDRS := $(wildcard ${HOME_DIR}/include/*.hpp ${HOME_DIR}/common/*.hpp ${HOME_DIR}/common/host/*.hpp) ${HOST_PKG_HDRS} \
              $(wildcard ${OP_DIR}/host/*.hpp ${OP_DIR}/kernel/*.h ${OP_DIR}/kernel/*.hpp) $(foreach o,${OTHER_HOST_OPS},$(wildcard $(call op_dir,$(o))/host/*.hpp $(call op_dir,$(o))/kernel/*.h $(call op_dir,$(o))/kernel/*.hpp)) \
              $(foreach d,${TEST_INCLUDES},$(wildcard $(d)/*.hpp)) \
-             $(shell ${FIND} ${LAUNCHLIB}/include/launch ${AIE4_INC}/npu_utils ${AIE4_INC}/q4nx -name '*.hpp')
+             $(shell ${FIND} ${LAUNCHLIB}/include/launch ${AIE4_INC}/npu_utils/aie4 ${AIE4_INC}/q4nx/aie4 -name '*.hpp')
 
 ifeq ($(OS),Windows_NT)
 ${OP_BLD}/cpu_ref.obj: ${HOME_DIR}/include/cpu_ref.cpp ${HOME_DIR}/include/cpu_ref.hpp

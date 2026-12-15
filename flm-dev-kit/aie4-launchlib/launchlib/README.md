@@ -20,7 +20,7 @@ launch::Result r = launch::build(list, seqs);              // r.elf, r.packets, 
 
 The host starts `r.kernel_names[i]` (`main:<name>`) with the arguments A, B and C.
 For the packets transport, argument 3 is `r.packets`.
-Full host programs: `../include/npu_utils/npu_utils.hpp` (FLM's runtime on top of launchlib)
+Full host programs: `../include/npu_utils/aie4/npu_utils.hpp` (FLM's runtime on top of launchlib)
 and the ops' tests, `../std_ops/<op>/host/test_*.cpp`.
 
 **Requirements**

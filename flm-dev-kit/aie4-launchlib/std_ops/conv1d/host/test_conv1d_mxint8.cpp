@@ -31,7 +31,7 @@
 #include "cpu_ref.hpp"
 #include "exp2_t12.hpp"
 #include "mxint8_ref.hpp"
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 #if __has_include("gdn_prefill_mxint8_params.hpp")
 #include "gdn_prefill_mxint8_params.hpp"
 #define HAVE_GDN_MX 1

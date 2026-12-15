@@ -2,7 +2,7 @@
 /// \brief CPU reference ops for the aie4 Qwen3.6 engine (test only: bench check).
 #include "cpu_ref.hpp"
 #include "qwen_model.hpp"
-#include "q4nx/q4k_chunk.hpp"
+#include "q4nx/aie4/q4k_chunk.hpp"
 
 #include <immintrin.h>
 #include <omp.h>

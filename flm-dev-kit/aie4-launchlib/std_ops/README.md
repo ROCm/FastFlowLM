@@ -36,7 +36,7 @@ package and hands the op a metadata object.
                       build folder and copies the programs into FastFlowLM. build/pkg/ is the tests' package root: a TEST_OPS
                       op there is a link to the build/pkg/<test_op> of its variant folder
 include/              what the tests share: cpu_ref (cpux, the CPU reference), qwen_model
-                      (bind.hpp is in aie4-launchlib/include/npu_utils, q4k_chunk.hpp in .../q4nx)
+                      (bind.hpp is in aie4-launchlib/include/npu_utils/aie4, q4k_chunk.hpp in .../q4nx/aie4)
 common/placed.py      Numbers (the params header), Bd, Chain, dma_chains, dma_flow,
                       acquire, release, core_name, vector
 makefiles/            op.mk (Peano, the design, aiecc, make_package, the header; one aiecc
@@ -178,7 +178,7 @@ state `[3][8192]` bf16. Keep them, so `model.q4nx` loads as it is.
 
 ## npu_utils and launchlib
 
-`npu_utils` (`aie4-launchlib/include/npu_utils`, its README) is the program
+`npu_utils` (`aie4-launchlib/include/npu_utils/aie4`, its README) is the program
 model: `create_app(metadata object)`, `runlist.add(app, {buffers})`,
 `build()`. It derives the kernels on launchlib: the first call of a runlist is
 `chain_start` (resets the array, ~36 us), every other one `warm` with `prev`

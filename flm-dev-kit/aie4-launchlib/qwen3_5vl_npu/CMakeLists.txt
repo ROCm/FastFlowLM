@@ -45,7 +45,8 @@ function(op_include_dirs set_name out_var)
 endfunction()
 op_include_dirs(common COMMON_OP_INCLUDES)
 
-# aie4 headers first: FLM_DLL/include has the aie2p npu_utils of the same name
+# the aie4 headers sit in aie4/ folders (npu_utils/aie4, q4nx/aie4), the same
+# paths as in FastFlowLM's src/include, so they never clash with FLM_DLL/include
 set(ENGINE_INCLUDES
     ${AIE4_ROOT}/include
     ${AIE4_ROOT}/launchlib/include

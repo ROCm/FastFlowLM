@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // A chunk is PANEL_ROWS rows x CHUNK_K k of FLM's Q4_K, w = S s_j q + M m_j
-// (aie4-launchlib/include/q4nx/q4k_chunk.hpp). The whole chunk is in L1:
+// (aie4-launchlib/include/q4nx/aie4/q4k_chunk.hpp). The whole chunk is in L1:
 // s | m | S | M (SM_WORDS int32), then q (Q_WORDS int32).
 //
 // Reduce first, then scale. The MMAC does each integer -> float step: a

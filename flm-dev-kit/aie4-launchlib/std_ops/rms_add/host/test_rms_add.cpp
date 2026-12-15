@@ -10,7 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "npu_utils/npu_utils.hpp"
+#include "npu_utils/aie4/npu_utils.hpp"
 #include "rms_add_seq.hpp"
 #include "rms_add_grouped_test.hpp"
 
