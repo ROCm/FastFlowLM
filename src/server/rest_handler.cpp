@@ -636,6 +636,10 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         is_embedding_model(supported_models.get_model_info(default_model_tag).second);
     embeddings_enabled = args.embed || embedding_only;
     if (embedding_only) ensure_embed_model_loaded(default_model_tag);
+    const bool rerank_only = supported_models.is_model_supported(default_model_tag) &&
+        flm::catalog::is_rerank_model(supported_models.get_model_info(default_model_tag).second);
+    reranking_enabled = rerank_only;
+    if (rerank_only) ensure_rerank_model_loaded(default_model_tag);
     // Initialize chat bot with default model
 #ifndef FLM_NO_AUDIO
     if (this->asr) {
@@ -660,7 +664,7 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         header_print("WARNING", "--auto-model is enabled without --decision; automatic routing will use rules-only mode.");
     }
 
-    if (default_model_tag != "model-faker" && !embedding_only) {
+    if (default_model_tag != "model-faker" && !embedding_only && !rerank_only) {
         if (!supported_models.is_model_supported(default_model_tag)) {
             header_print("Warning", "Default model tag '" << default_model_tag << "' is not supported. Falling back to 'llama3.2:1b'.");
             this->default_model_tag = "llama3.2:1b";
@@ -892,6 +896,11 @@ std::optional<json> RestHandler::generation_model_error(const std::string& model
     if (!supported_models.is_model_supported(tag)) return UnknownModelResponse(model_tag);
     if (is_embedding_model(supported_models.get_model_info(tag).second)) {
         return json{{"error", {{"message", "Model '" + tag + "' is an embedding model, not a generation model."},
+                               {"type", "invalid_request_error"},
+                               {"param", "model"}, {"code", 400}}}};
+    }
+    if (flm::catalog::is_rerank_model(supported_models.get_model_info(tag).second)) {
+        return json{{"error", {{"message", "Model '" + tag + "' is a reranking model, not a generation model; use POST /v1/rerank."},
                                {"type", "invalid_request_error"},
                                {"param", "model"}, {"code", 400}}}};
     }

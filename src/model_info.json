@@ -8076,5 +8076,43 @@
             "size": 389203,
             "path": "tokenizer.json"
         }
+    ],
+    "qwen3-reranker:8b": [
+        {
+            "type": "file",
+            "oid": "a0b24223044772cb7a55c98d7e3cdced625a3f6d",
+            "size": 871,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "8337bb9a0459be19bb2b6dd29d39345fc7770cb8",
+            "size": 5972539736,
+            "lfs": {
+                "oid": "f5da478c79ca3ad56ef9dc9677ad7f6b461c0a54e3343c5917a5cfee17952c49",
+                "size": 5972539736,
+                "pointerSize": 135
+            },
+            "xetHash": "e759c03588a6e6ca60d40d17a4905039f5b76ff43c27b4390a2a9c72e3d24a49",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "cd71f61a15a522601badb3dc960d800d9cb3766c",
+            "size": 11422654,
+            "lfs": {
+                "oid": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+                "size": 11422654,
+                "pointerSize": 133
+            },
+            "xetHash": "693ec4b3922b0bd306bf7b4989e115ffbfeb7b0c08b31bc6d956818c6bb07f61",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "7345216a0785dc7086e8c245b2a9d3896ce2b756",
+            "size": 9706,
+            "path": "tokenizer_config.json"
+        }
     ]
 }

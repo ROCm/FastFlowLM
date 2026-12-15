@@ -2725,6 +2725,37 @@
                 "footprint": 3.1
             }
         },
+        "qwen3-reranker": {
+            "8b": {
+                "model_kind": "rerank",
+                "supported_platforms": ["aie2p"],
+                "name": "Qwen3-Reranker-8B-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Qwen3-Reranker-8B-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3-Reranker-8B-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Qwen3-Reranker-8B-NPU2",
+                "modified_at": "2026-12-14T00:00:00Z",
+                "size": 5983972967,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json"
+                ],
+                "default_context_length": 8192,
+                "max_prefill_len": 4096,
+                "details": {
+                    "family": "qwen3-reranker",
+                    "think": false,
+                    "parameter_size": "8B",
+                    "quantization_level": "Q4_1"
+                },
+                "label":[
+                    "reranking"
+                ],
+                "footprint": 5.6
+            }
+        },
         "gpt-oss": {
             "20b": {
                 "supported_platforms": ["aie2p"],

@@ -33,6 +33,7 @@
 #include "models/qwen2/flm/aie2p/qwen2_npu.hpp"
 #include "models/qwen2vl/flm/aie2p/qwen2vl_npu.hpp"
 #include "models/qwen3/flm/aie2p/qwen3_npu.hpp"
+#include "models/qwen3_rerank/flm/aie2p/qwen3_rerank_npu.hpp"
 #include "models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp"
 #include "models/qwen3_6_moe/flm/aie2p/qwen3_6_moe_npu.hpp"
 #include "models/qwen3_8mtp/flm/aie2p/qwen3_8mtp_npu.hpp"
@@ -86,6 +87,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_npu>(registry, "qwen3");
     RegisterFlm<qwen3_npu>(registry, "qwen3-it");
     RegisterFlm<qwen3_npu>(registry, "qwen3-tk");
+    RegisterFlm<qwen3_rerank_npu>(registry, "qwen3-reranker");
     RegisterFlm<qwen3vl_npu>(registry, "qwen3vl");
     RegisterFlm<qwen3vl_flash>(registry, "qwen3vl-flash");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5");

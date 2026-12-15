@@ -205,6 +205,19 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `layer.xclbin` | `xclbins-generic_decoding_layer_QWEN3_4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 
+#### `qwen3-reranker:8b` → `Qwen3-Reranker-8B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4` | Peano |
+| `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
+| `dequant_mm_bfp.xclbin` | `xclbins-Qwen3_Reranker_dequant_mm_bfp_QWEN3_8B` | Peano |
+| `layer.xclbin` | `xclbins-generic_decoding_layer_QWEN3_8B` | Peano |
+| `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+
+`dequant_mm_bfp.xclbin` runs the prefill projections (K1); `dequant.xclbin` and `mm.xclbin` serve the old prefill path
+behind `FLM_RERANK_NO_K1=1`.
+
 #### `qwen3vl-it:4b` → `Qwen3-VL-4B-Instruct-NPU2`
 
 | Kernels | Artifacts | Compiler |

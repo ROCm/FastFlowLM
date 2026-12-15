@@ -1489,6 +1489,9 @@ class DevKitFamilies(unittest.TestCase):
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp")
         self.assertEqual(devkit_families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
         self.assertEqual((out["run_tests"], out["families"]), ("false", ""))
+        # The reranker's copy of the qwen3 engine serves only the reranker.
+        out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_rerank_npu/qwen3_rerank_prefill.hpp")
+        self.assertEqual(devkit_families(out), {"qwen3-reranker"})
         # r2t2's engine (#1068): ASR only, through either spelling of its dirs.
         for path in ("flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu/qwen3_asr_npu.cpp",
                      "flm-dev-kit/FLM_DLL/include/models/qwen3_asr/qwen3_asr_npu.hpp"):
