@@ -698,6 +698,45 @@ class MergeQueueTests(unittest.TestCase):
         self.assertNotIn("| summary |", plan.queue_note[1])
         self.assertEqual(plan.requeue, (1302, PR_HEAD))
 
+    def test_summary_with_its_own_error_beside_a_lost_runner_is_the_failure(self):
+        """summary's own errors (Dev-kit checks, after Gate and verdict's
+        restatement) are not a lost runner's: no "Only runners were lost",
+        no retry, and the table names summary's own error."""
+        job = {**JOB, "runner_name": "xsjstrnuc101"}
+        own = ("src/lib or src/xclbins changed by hand (not by a verified swap commit): see the changes job's "
+               "\"Check the prebuilt binaries come from CI\" step",
+               "src/ lacks binaries the dev kit assigns or builds (npu_x.xclbin) and this run staged none: "
+               "add the dev-kit source that builds them, or drop their entries",
+               "devkit-stage did not pass (failure): the dev-kit files were not staged, so the product builds "
+               "and their NPU tests did not run")
+        for error in own:
+            with self.subTest(error[:30]):
+                log = "\n".join(TS + line for line in [
+                    "##[error]a package failed to build or its tests failed",
+                    "##[error]Process completed with exit code 1.",
+                    f"##[error]{error}",
+                    "##[error]Process completed with exit code 1.",
+                ])
+                plan = ca.plan_alert(QueueApi(jobs=[job, SUMMARY], logs={1: "", 2: log}, notes={1: LOST}),
+                                     9, "o/r")
+                body = plan.queue_note[1]
+                self.assertNotIn("Only runners were lost", body)
+                self.assertIn("Fix the failure", body)
+                self.assertIn("| summary |", body)
+                self.assertIn(error[:40], body)
+                self.assertNotIn("a package failed to build", body)
+                self.assertIsNone(plan.requeue)
+
+    def test_summary_with_only_its_own_error_keeps_its_failure(self):
+        """summary failed on its own check only (no restatement) beside a
+        lost runner: it is kept as parse_log read it."""
+        job = {**JOB, "runner_name": "r1"}
+        log = TS + "##[error]devkit-static did not pass"
+        plan = ca.plan_alert(QueueApi(jobs=[job, SUMMARY], logs={1: "", 2: log}, notes={1: LOST}), 9, "o/r")
+        self.assertIn("devkit-static did not pass", plan.queue_note[1])
+        self.assertNotIn("Only runners were lost", plan.queue_note[1])
+        self.assertIsNone(plan.requeue)
+
     def test_summary_alone_is_the_failure(self):
         """Only summary failed (its gate, say): that is the entry's failure."""
         plan = ca.plan_alert(QueueApi(jobs=[SUMMARY], logs={2: SUMMARY_LOG}), 9, "o/r")
