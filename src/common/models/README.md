@@ -43,7 +43,7 @@ This is a contributor document. For *using* a backend once it exists — `--back
 |---|---|
 | **Platform** | Windows and Linux. Both configure and build; only Windows has been run on hardware, and the `src/test/phi4_core` suite is still Windows-only. |
 | **Hardware** | An dev04 NPU. There is no simulator; a wrong shape shows up as garbage output, not an error. |
-| **corelib headers** | The corelib ABI is still pre-1.0, so FastFlowLM requires an **exact `0.237.0`** match on major, minor and patch. [`corelib_api.hpp`](../../include/core/corelib_api.hpp) `#error`s on any other version — deliberately, because the C ABI has changed shape between patch releases. The version is queried before any other entry point, so a mismatched runtime reports a version error rather than a missing symbol. corelib's default build gives one `ryzenai_corelib_model_<name>` library per model, carrying its kernels, which must sit beside corelib. A per-op engine enables its model's kernel bundle on the stream it opens; a model corelib runs whole enables its own. |
+| **corelib headers** | The corelib ABI is still pre-1.0, so FastFlowLM requires an **exact `0.258.0`** match on major, minor and patch. [`corelib_api.hpp`](../../include/core/corelib_api.hpp) `#error`s on any other version — deliberately, because the C ABI has changed shape between patch releases. The version is queried before any other entry point, so a mismatched runtime reports a version error rather than a missing symbol. corelib's default build gives one `ryzenai_corelib_model_<name>` library per model, carrying its kernels, which must sit beside corelib. A per-op engine enables its model's kernel bundle on the stream it opens; a model corelib runs whole enables its own. |
 | **NPU direct** | The corelib a core build links is built with `build.py --npu-direct` (Windows with WSL, and the AMD network). corelib then runs NPU direct on every stream where a model's core image carries the call; nothing on the FastFlowLM side asks for it. `CorelibRuntime` reads `ryzenai_corelib_has_feature(ryzenai_corelib_feature_npu_direct)` once, which answers for the build alone, and `RYZENAI_CORELIB_NPU_DIRECT`, which corelib reads at each stream and which turns NPU direct off at `0`; it warns when either says off, and the backend's `detail()` says which. |
 | **KV cache** | BF16 unless `--kv-cache-bits 8` or `FLM_KV_CACHE_BITS=8` asks for corelib's 8-bit layout (`ryzenai_corelib_model_session_options.kv_cache_bits`). `CorelibModel` hands every session it creates the same bits, a longer context's too, since a snapshot restores only into a session of its own. The backend refuses 8 bits without NPU direct before the weights are opened, and a model corelib keeps no 8-bit cache for fails at its first session, saying so. A spec states nothing about it. |
 | **Weights** | A GGUF corelib's model reads: a Q4_G128 or Q4_G32 one, whose codes it packs as they are, or, for Qwen3 and Llama only, a Q8_0 one, which it requantizes on every load. The catalog pulls what corelib's own runner does: AMD's Q4 file, with no public fallback, for every model but Qwen3-0.6B and Llama, which AMD ships no Q4 of and which stay on a public Q8_0. See §6. |
@@ -361,9 +361,12 @@ Points that are easy to get wrong:
   `src/test/model_list_platform` fails if one is missing or disagrees with its
   family name. Omitting it is legal — it means *every* generation, which is what
   a catalog written before the key meant — but a shipped entry should say what
-  it was built for. Every FastFlowLM entry is `["aie2p"]`; every `-core` entry is
-  `["dev04"]`. An `-oga-hipep` entry runs on the GPU, so it names no
-  generation and omits the key.
+  it was built for. Every FastFlowLM entry names `"aie2p"`, and also `"dev04"`
+  once its family has an aie_next engine (built with
+  `-DFLM_NPU_PLATFORM=aie_next`, from `lib/<runtime>/aie_next/`); every `-core`
+  entry is `["dev04"]`. So a family can have two implementations on dev04, e.g.
+  `qwen3.6-moe` (FastFlowLM kernels) and `qwen3.6-moe-core` (corelib). An
+  `-oga-hipep` entry runs on the GPU, so it names no generation and omits the key.
 - Separate families mean **separate tags**, so no `model_info_key` redirect is
   needed: `model_info.json` keys the corelib records under `<family>-core:<size>`
   directly, which is also the tag a user types.

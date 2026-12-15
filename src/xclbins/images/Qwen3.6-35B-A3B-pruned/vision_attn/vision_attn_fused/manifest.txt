@@ -1,0 +1,290 @@
+design vision_attn_fused
+route 0 0 0 Control32 0 0 0 Controller32 0
+route 0 0 0 Control32 1 0 0 Controller32 0
+route 1 1 0 Control32 0 0 0 Controller32 0
+route 1 1 0 Control32 1 0 0 Controller32 0
+route 2 2 0 Control32 0 0 0 Controller32 0
+route 2 2 0 Control32 1 0 0 Controller32 0
+route 26 0 0 DMAControl 0 0 1 TileControl 0
+route 27 0 0 DMAControl 0 0 2 TileControl 0
+route 29 0 0 DMAControl 0 0 3 TileControl 0
+route 30 0 0 DMAControl 1 0 4 TileControl 0
+route 31 0 0 DMAControl 1 0 5 TileControl 0
+route 25 0 1 Control32 0 0 0 DMATrace 0
+route 25 0 2 Control32 0 0 0 DMATrace 0
+route 25 0 3 Control32 0 0 0 DMATrace 0
+route 25 0 4 Control32 0 0 0 DMATrace 0
+route 25 0 5 Control32 0 0 0 DMATrace 0
+route 26 1 0 DMAControl 0 1 1 TileControl 0
+route 27 1 0 DMAControl 0 1 2 TileControl 0
+route 29 1 0 DMAControl 0 1 3 TileControl 0
+route 30 1 0 DMAControl 1 1 4 TileControl 0
+route 31 1 0 DMAControl 1 1 5 TileControl 0
+route 25 1 1 Control32 0 1 0 DMATrace 0
+route 25 1 2 Control32 0 1 0 DMATrace 0
+route 25 1 3 Control32 0 1 0 DMATrace 0
+route 25 1 4 Control32 0 1 0 DMATrace 0
+route 25 1 5 Control32 0 1 0 DMATrace 0
+route 26 2 0 DMAControl 0 2 1 TileControl 0
+route 27 2 0 DMAControl 0 2 2 TileControl 0
+route 29 2 0 DMAControl 0 2 3 TileControl 0
+route 30 2 0 DMAControl 1 2 4 TileControl 0
+route 31 2 0 DMAControl 1 2 5 TileControl 0
+route 25 2 1 Control32 0 2 0 DMATrace 0
+route 25 2 2 Control32 0 2 0 DMATrace 0
+route 25 2 3 Control32 0 2 0 DMATrace 0
+route 25 2 4 Control32 0 2 0 DMATrace 0
+route 25 2 5 Control32 0 2 0 DMATrace 0
+route 20 0 1 DMA 0 0 2 Core 1
+route 20 0 1 DMA 0 0 3 Core 1
+route 20 0 1 DMA 0 0 4 Core 1
+route 20 0 1 DMA 0 0 5 Core 1
+route 21 0 1 DMA 0 0 2 Core 1
+route 21 0 1 DMA 0 0 3 Core 1
+route 16 0 2 DMA 0 0 1 DMA 0
+route 17 0 3 DMA 0 0 1 DMA 1
+route 18 0 4 DMA 0 0 1 DMA 2
+route 19 0 5 DMA 0 0 1 DMA 3
+route 20 1 1 DMA 0 1 2 Core 1
+route 20 1 1 DMA 0 1 3 Core 1
+route 20 1 1 DMA 0 1 4 Core 1
+route 20 1 1 DMA 0 1 5 Core 1
+route 21 1 1 DMA 0 1 2 Core 1
+route 21 1 1 DMA 0 1 3 Core 1
+route 16 1 2 DMA 0 1 1 DMA 0
+route 17 1 3 DMA 0 1 1 DMA 1
+route 18 1 4 DMA 0 1 1 DMA 2
+route 19 1 5 DMA 0 1 1 DMA 3
+route 20 2 1 DMA 0 2 2 Core 1
+route 20 2 1 DMA 0 2 3 Core 1
+route 20 2 1 DMA 0 2 4 Core 1
+route 20 2 1 DMA 0 2 5 Core 1
+route 21 2 1 DMA 0 2 2 Core 1
+route 21 2 1 DMA 0 2 3 Core 1
+route 16 2 2 DMA 0 2 1 DMA 0
+route 17 2 3 DMA 0 2 1 DMA 1
+route 18 2 4 DMA 0 2 1 DMA 2
+route 19 2 5 DMA 0 2 1 DMA 3
+core 0 2
+core 0 3
+core 0 4
+core 0 5
+core 1 2
+core 1 3
+core 1 4
+core 1 5
+core 2 2
+core 2 3
+core 2 4
+core 2 5
+buffer vf_qin_0_0 0 2 2048 24576
+buffer vf_hdr_0_0 0 2 26624 256
+buffer vf_pp_0_0 0 2 26880 16
+buffer vf_b1_0_0 0 2 32768 32768
+buffer vf_b2_0_0 0 2 65536 32768
+buffer vf_b3_0_0 0 2 98304 32768
+buffer core_data_0_2 0 2 27008 1068
+buffer vf_qin_0_1 0 3 2048 24576
+buffer vf_hdr_0_1 0 3 26624 256
+buffer vf_pp_0_1 0 3 26880 16
+buffer vf_b1_0_1 0 3 32768 32768
+buffer vf_b2_0_1 0 3 65536 32768
+buffer vf_b3_0_1 0 3 98304 32768
+buffer core_data_0_3 0 3 27008 1068
+buffer vf_qin_0_2 0 4 2048 24576
+buffer vf_hdr_0_2 0 4 26624 256
+buffer vf_pp_0_2 0 4 26880 16
+buffer vf_b1_0_2 0 4 32768 32768
+buffer vf_b2_0_2 0 4 65536 32768
+buffer vf_b3_0_2 0 4 98304 32768
+buffer core_data_0_4 0 4 27008 1280
+buffer vf_qin_0_3 0 5 2048 24576
+buffer vf_hdr_0_3 0 5 26624 256
+buffer vf_pp_0_3 0 5 26880 16
+buffer vf_b1_0_3 0 5 32768 32768
+buffer vf_b2_0_3 0 5 65536 32768
+buffer vf_b3_0_3 0 5 98304 32768
+buffer core_data_0_5 0 5 27008 1068
+buffer vf_mt_0 0 1 0 3145728
+buffer vf_qin_1_0 1 2 2048 24576
+buffer vf_hdr_1_0 1 2 26624 256
+buffer vf_pp_1_0 1 2 26880 16
+buffer vf_b1_1_0 1 2 32768 32768
+buffer vf_b2_1_0 1 2 65536 32768
+buffer vf_b3_1_0 1 2 98304 32768
+buffer core_data_1_2 1 2 27008 1068
+buffer vf_qin_1_1 1 3 2048 24576
+buffer vf_hdr_1_1 1 3 26624 256
+buffer vf_pp_1_1 1 3 26880 16
+buffer vf_b1_1_1 1 3 32768 32768
+buffer vf_b2_1_1 1 3 65536 32768
+buffer vf_b3_1_1 1 3 98304 32768
+buffer core_data_1_3 1 3 27008 1068
+buffer vf_qin_1_2 1 4 2048 24576
+buffer vf_hdr_1_2 1 4 26624 256
+buffer vf_pp_1_2 1 4 26880 16
+buffer vf_b1_1_2 1 4 32768 32768
+buffer vf_b2_1_2 1 4 65536 32768
+buffer vf_b3_1_2 1 4 98304 32768
+buffer core_data_1_4 1 4 27008 1280
+buffer vf_qin_1_3 1 5 2048 24576
+buffer vf_hdr_1_3 1 5 26624 256
+buffer vf_pp_1_3 1 5 26880 16
+buffer vf_b1_1_3 1 5 32768 32768
+buffer vf_b2_1_3 1 5 65536 32768
+buffer vf_b3_1_3 1 5 98304 32768
+buffer core_data_1_5 1 5 27008 1068
+buffer vf_mt_1 1 1 0 3145728
+buffer vf_qin_2_0 2 2 2048 24576
+buffer vf_hdr_2_0 2 2 26624 256
+buffer vf_pp_2_0 2 2 26880 16
+buffer vf_b1_2_0 2 2 32768 32768
+buffer vf_b2_2_0 2 2 65536 32768
+buffer vf_b3_2_0 2 2 98304 32768
+buffer core_data_2_2 2 2 27008 1068
+buffer vf_qin_2_1 2 3 2048 24576
+buffer vf_hdr_2_1 2 3 26624 256
+buffer vf_pp_2_1 2 3 26880 16
+buffer vf_b1_2_1 2 3 32768 32768
+buffer vf_b2_2_1 2 3 65536 32768
+buffer vf_b3_2_1 2 3 98304 32768
+buffer core_data_2_3 2 3 27008 1068
+buffer vf_qin_2_2 2 4 2048 24576
+buffer vf_hdr_2_2 2 4 26624 256
+buffer vf_pp_2_2 2 4 26880 16
+buffer vf_b1_2_2 2 4 32768 32768
+buffer vf_b2_2_2 2 4 65536 32768
+buffer vf_b3_2_2 2 4 98304 32768
+buffer core_data_2_4 2 4 27008 1280
+buffer vf_qin_2_3 2 5 2048 24576
+buffer vf_hdr_2_3 2 5 26624 256
+buffer vf_pp_2_3 2 5 26880 16
+buffer vf_b1_2_3 2 5 32768 32768
+buffer vf_b2_2_3 2 5 65536 32768
+buffer vf_b3_2_3 2 5 98304 32768
+buffer core_data_2_5 2 5 27008 1068
+buffer vf_mt_2 2 1 0 3145728
+lock lock_0_2 0 2 0 2
+lock lock_0_2_0 0 2 1 0
+lock lock_0_2_1 0 2 2 1
+lock lock_0_2_2 0 2 3 0
+lock lock_0_3 0 3 0 2
+lock lock_0_3_3 0 3 1 0
+lock lock_0_3_4 0 3 2 1
+lock lock_0_3_5 0 3 3 0
+lock lock_0_4 0 4 0 2
+lock lock_0_4_6 0 4 1 0
+lock lock_0_4_7 0 4 2 1
+lock lock_0_4_8 0 4 3 0
+lock lock_0_4_9 0 4 4 0
+lock lock_0_4_10 0 4 5 0
+lock lock_0_5 0 5 0 2
+lock lock_0_5_11 0 5 1 0
+lock lock_0_5_12 0 5 2 1
+lock lock_0_5_13 0 5 3 0
+lock lock_0_5_14 0 5 4 0
+lock lock_0_5_15 0 5 5 0
+lock lock_0_1 0 1 0 2
+lock lock_0_1_16 0 1 1 2
+lock lock_0_1_17 0 1 2 0
+lock lock_0_1_18 0 1 3 0
+lock lock_0_1_19 0 1 4 0
+lock lock_0_1_20 0 1 5 2
+lock lock_0_1_21 0 1 6 2
+lock lock_0_1_22 0 1 7 2
+lock lock_0_1_23 0 1 8 2
+lock lock_0_1_24 0 1 9 0
+lock lock_0_1_25 0 1 10 0
+lock lock_0_1_26 0 1 11 0
+lock lock_0_1_27 0 1 12 0
+lock lock_0_1_28 0 1 13 2
+lock lock_0_1_29 0 1 14 2
+lock lock_0_1_30 0 1 15 2
+lock lock_0_1_31 0 1 16 2
+lock lock_0_1_32 0 1 17 0
+lock lock_0_1_33 0 1 18 0
+lock lock_0_1_34 0 1 19 0
+lock lock_0_1_35 0 1 20 0
+lock lock_1_2 1 2 0 2
+lock lock_1_2_36 1 2 1 0
+lock lock_1_2_37 1 2 2 1
+lock lock_1_2_38 1 2 3 0
+lock lock_1_3 1 3 0 2
+lock lock_1_3_39 1 3 1 0
+lock lock_1_3_40 1 3 2 1
+lock lock_1_3_41 1 3 3 0
+lock lock_1_4 1 4 0 2
+lock lock_1_4_42 1 4 1 0
+lock lock_1_4_43 1 4 2 1
+lock lock_1_4_44 1 4 3 0
+lock lock_1_4_45 1 4 4 0
+lock lock_1_4_46 1 4 5 0
+lock lock_1_5 1 5 0 2
+lock lock_1_5_47 1 5 1 0
+lock lock_1_5_48 1 5 2 1
+lock lock_1_5_49 1 5 3 0
+lock lock_1_5_50 1 5 4 0
+lock lock_1_5_51 1 5 5 0
+lock lock_1_1 1 1 0 2
+lock lock_1_1_52 1 1 1 2
+lock lock_1_1_53 1 1 2 0
+lock lock_1_1_54 1 1 3 0
+lock lock_1_1_55 1 1 4 0
+lock lock_1_1_56 1 1 5 2
+lock lock_1_1_57 1 1 6 2
+lock lock_1_1_58 1 1 7 2
+lock lock_1_1_59 1 1 8 2
+lock lock_1_1_60 1 1 9 0
+lock lock_1_1_61 1 1 10 0
+lock lock_1_1_62 1 1 11 0
+lock lock_1_1_63 1 1 12 0
+lock lock_1_1_64 1 1 13 2
+lock lock_1_1_65 1 1 14 2
+lock lock_1_1_66 1 1 15 2
+lock lock_1_1_67 1 1 16 2
+lock lock_1_1_68 1 1 17 0
+lock lock_1_1_69 1 1 18 0
+lock lock_1_1_70 1 1 19 0
+lock lock_1_1_71 1 1 20 0
+lock lock_2_2 2 2 0 2
+lock lock_2_2_72 2 2 1 0
+lock lock_2_2_73 2 2 2 1
+lock lock_2_2_74 2 2 3 0
+lock lock_2_3 2 3 0 2
+lock lock_2_3_75 2 3 1 0
+lock lock_2_3_76 2 3 2 1
+lock lock_2_3_77 2 3 3 0
+lock lock_2_4 2 4 0 2
+lock lock_2_4_78 2 4 1 0
+lock lock_2_4_79 2 4 2 1
+lock lock_2_4_80 2 4 3 0
+lock lock_2_4_81 2 4 4 0
+lock lock_2_4_82 2 4 5 0
+lock lock_2_5 2 5 0 2
+lock lock_2_5_83 2 5 1 0
+lock lock_2_5_84 2 5 2 1
+lock lock_2_5_85 2 5 3 0
+lock lock_2_5_86 2 5 4 0
+lock lock_2_5_87 2 5 5 0
+lock lock_2_1 2 1 0 2
+lock lock_2_1_88 2 1 1 2
+lock lock_2_1_89 2 1 2 0
+lock lock_2_1_90 2 1 3 0
+lock lock_2_1_91 2 1 4 0
+lock lock_2_1_92 2 1 5 2
+lock lock_2_1_93 2 1 6 2
+lock lock_2_1_94 2 1 7 2
+lock lock_2_1_95 2 1 8 2
+lock lock_2_1_96 2 1 9 0
+lock lock_2_1_97 2 1 10 0
+lock lock_2_1_98 2 1 11 0
+lock lock_2_1_99 2 1 12 0
+lock lock_2_1_100 2 1 13 2
+lock lock_2_1_101 2 1 14 2
+lock lock_2_1_102 2 1 15 2
+lock lock_2_1_103 2 1 16 2
+lock lock_2_1_104 2 1 17 0
+lock lock_2_1_105 2 1 18 0
+lock lock_2_1_106 2 1 19 0
+lock lock_2_1_107 2 1 20 0
+trace 0

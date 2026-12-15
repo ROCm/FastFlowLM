@@ -1,0 +1,7 @@
+D = 1024
+EPS = 1e-6
+
+[instance]
+pkg = "rms_add_bf16"
+design = "bf16"
+namespace = "rms_add_bf16"

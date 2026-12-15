@@ -1,0 +1,7 @@
+HEAD_DIM = 256
+Q_HEADS = 16
+KV_HEADS = 2
+ROPE_DIM = 64
+EPS = 1e-06
+HAS_QK_NORM = true
+HAS_GATE = true

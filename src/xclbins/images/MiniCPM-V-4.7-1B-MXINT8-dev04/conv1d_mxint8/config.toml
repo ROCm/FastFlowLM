@@ -1,0 +1,3 @@
+D = 6144
+TAPS = 4
+ACTIVATION = "silu"

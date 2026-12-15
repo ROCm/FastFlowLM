@@ -83,12 +83,16 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Qwen3_5VL>(registry, "qwen3.5");
     Register<Qwen3_5VL>(registry, "qwen3.5-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<MiniCPM_V>(registry, "minicpm-v-4.7");
+    Register<MiniCPM_V>(registry, "minicpm-v-4.7-q8");
+    Register<MiniCPM_V>(registry, "minicpm-v-4.7-mxint8");
     Register<MiniCPM_V_MOE>(registry, "minicpm-v-4.7-moe");
     Register<MiniCPM_V_BF16>(registry, "minicpm-v-4.7-bf16");
     Register<MiniCPM_V_Q80>(registry, "minicpm-v-4.7-q80");
     Register<MiniCPM_OCR>(registry, "minicpm-ocr");
     Register<Qwen3_5_Omni>(registry, "qwen3.5-omni");
     Register<Qwen3_6_MOE>(registry, "qwen3.6-moe");
+    Register<Qwen3_6_MOE>(registry, "qwen3.6-moe-pruned");
+    Register<Qwen3_6_MOE>(registry, "qwen3.6-moe-mxint8");
     Register<Qwen3_8MTP>(registry, "qwen3.8-mtp");
     Register<Qwen3_8DFlash2>(registry, "qwen3.8-dflash2");
 #ifndef FLM_NO_AUDIO

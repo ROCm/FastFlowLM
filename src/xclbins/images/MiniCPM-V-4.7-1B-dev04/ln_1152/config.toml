@@ -1,0 +1,7 @@
+D = 1152
+EPS = 1e-6
+
+[instance]
+pkg = "ln_1152"
+design = "bf16"
+namespace = "ln_1152"

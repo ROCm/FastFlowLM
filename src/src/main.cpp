@@ -63,6 +63,7 @@
 #include <libdrm/drm.h>
 #include <sys/utsname.h>
 #include <cerrno>
+#include <signal.h>
 #include "npu_utils/amdxdna_accel.h"
 #endif
 
@@ -186,15 +187,30 @@ void signal_handler(int signal) {
 std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader& downloader, program_args_t& args, flm_rt::device* npu_device);
 
 #ifdef _WIN32
-std::string get_driver_version(const std::string& device_name) {
+/// \brief the NPU PCI IDs (AMD vendor 1022) validate accepts
+/// \note 17F0 is XDNA2 (aie2p); 17F1 is the next generation (dev04). The
+///       driver's display name differs between them ("NPU Compute Accelerator
+///       Device" vs "AMD XDNA(TM) NPU"), so the driver is found by this ID too.
+struct npu_pci_id {
+    const wchar_t* pattern;  ///< WQL LIKE pattern matching the PnP device ID
+    const char* label;       ///< what validate prints for it
+};
+static constexpr npu_pci_id kNpuPciIds[] = {
+    {L"%VEN_1022&DEV_17F0%", "XDNA2 (PCI 1022:17F0)"},
+    {L"%VEN_1022&DEV_17F1%", "XDNA (PCI 1022:17F1)"},
+};
+
+///@brief the driver version of the device whose PnP ID matches pattern
+///@return "" when WMI is unavailable or no such driver is installed
+std::string get_driver_version(const wchar_t* device_id_pattern) {
     std::string driver_version;
     wmi::WMIConnection wmi;
     if (!wmi.is_valid()) {
         return "";
     }
 
-    std::wstring query = L"SELECT * FROM Win32_PnPSignedDriver WHERE DeviceName LIKE '%" +
-        wmi::string_to_wstring(device_name) + L"%'";
+    std::wstring query = L"SELECT DriverVersion FROM Win32_PnPSignedDriver WHERE DeviceID LIKE '" +
+        std::wstring(device_id_pattern) + L"'";
 
     wmi.query(query, [&driver_version](IWbemClassObject* pObj) {
         if (driver_version.empty()) {  // Only get first match
@@ -205,24 +221,25 @@ std::string get_driver_version(const std::string& device_name) {
     return driver_version;
 }
 
-std::string identify_npu_arch() {
+///@brief the first supported NPU present in this host
+///@return its entry in kNpuPciIds, or nullptr when there is none
+const npu_pci_id* identify_npu_arch() {
     wmi::WMIConnection wmi_conn;
     if (!wmi_conn.is_valid()) {
-        return "";
+        return nullptr;
     }
 
-    // XDNA2 NPU: AMD vendor 1022, device 17F0
-    bool found_xdna2 = false;
-    wmi_conn.query(
-        L"SELECT PNPDeviceID FROM Win32_PnPEntity WHERE PNPDeviceID LIKE '%VEN_1022&DEV_17F0%'",
-        [&found_xdna2](IWbemClassObject* pObj) {
-            found_xdna2 = true;
-        });
-
-    if (found_xdna2) {
-        return "XDNA2";
+    for (const auto& id : kNpuPciIds) {
+        bool found = false;
+        wmi_conn.query(
+            L"SELECT PNPDeviceID FROM Win32_PnPEntity WHERE PNPDeviceID LIKE '" +
+                std::wstring(id.pattern) + L"'",
+            [&found](IWbemClassObject*) { found = true; });
+        if (found) {
+            return &id;
+        }
     }
-    return "";
+    return nullptr;
 }
 
 #endif
@@ -327,8 +344,9 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
     };
     validation_json["platform"] = "linux";
     // The same generation the catalog was filtered for in main().
+    auto device_gen = utils::get_device();
     validation_json["npu_platform"] =
-        std::string(utils::platform_id(utils::get_device()));
+        std::string(utils::platform_id(device_gen));
     // Check kernel version
     struct utsname u_name;
     if (uname(&u_name) != 0) {
@@ -426,7 +444,7 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
         get_info.buffer = (unsigned long)&query_aie_metadata;
         if (ioctl(fd, DRM_IOCTL_AMDXDNA_GET_INFO, &get_info) == 0) {
             device_entry["cols"] = query_aie_metadata.cols;
-            if (query_aie_metadata.cols < 8) {
+            if ((device_gen == utils::npu_platform::aie2p) && (query_aie_metadata.cols < 8)) {
                 enough_cols = false;
                 if (print_human) {
                     header_print_r("ERROR", "NPU " + dev_name + " does not have enough columns (" << query_aie_metadata.cols << " < 8)");
@@ -476,19 +494,20 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
 
     return overall_ok;
 #else
+    // The same generation the catalog was filtered for in main().
+    const auto device_gen = utils::get_device();
     nlohmann::json validation_json = {
         {"object", "npu_stack_validation"},
         {"platform", "windows"},
         {"amd_device_found", true},
         {"npu_driver_ok", true},
-        {"npu_platform",
-         std::string(utils::platform_id(utils::get_device()))},
+        {"npu_platform", std::string(utils::platform_id(device_gen))},
         {"ready", true}
     };
-    std::string npu_arch = identify_npu_arch();
-    if (npu_arch.empty()) {
+    const npu_pci_id* npu = identify_npu_arch();
+    if (npu == nullptr) {
         if (print_human)
-            header_print("Error", "No XDNA2 NPU hardware detected");
+            header_print("Error", "No supported AMD NPU hardware detected");
         validation_json["ready"] = false;
         validation_json["amd_device_found"] = false;
         if (json_output) {
@@ -497,16 +516,26 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
         return false;
     }
 
-    std::string min_drv = __NPU_VERSION__;
-    std::string drv = get_driver_version("NPU Compute Accelerator Device");
-    int mver_0, mver_1, mver_2, mver_3;
-    int ver_0, ver_1, ver_2, ver_3;
-    sscanf(min_drv.c_str(), "%d.%d.%d.%d", &mver_0, &mver_1, &mver_2, &mver_3);
-    sscanf(drv.c_str(), "%d.%d.%d.%d", &ver_0, &ver_1, &ver_2, &ver_3);
+    std::string drv = get_driver_version(npu->pattern);
+    validation_json["npu_driver_version"] = drv;
+    int ver[4] = {0, 0, 0, 0};
+    const bool drv_parsed =
+        sscanf(drv.c_str(), "%d.%d.%d.%d", &ver[0], &ver[1], &ver[2], &ver[3]) == 4;
+    bool drv_ok = drv_parsed;
+    if (drv_ok && device_gen == utils::npu_platform::aie2p) {
+        // __NPU_VERSION__ is the minimum of the aie2p driver line; dev04 ships
+        // on its own driver line, which that minimum says nothing about.
+        int mver[4] = {0, 0, 0, 0};
+        if (sscanf(__NPU_VERSION__, "%d.%d.%d.%d", &mver[0], &mver[1], &mver[2], &mver[3]) == 4)
+            drv_ok = ver[3] >= mver[3];
+    }
 
-    if (ver_3 < mver_3) {
+    if (!drv_ok) {
         if (print_human) {
-            header_print("Error", "NPU driver version doesn't meet the minimum!");
+            if (!drv_parsed)
+                header_print("Error", "NPU driver version could not be read" << (drv.empty() ? std::string() : " (" + drv + ")"));
+            else
+                header_print("Error", "NPU driver version " << drv << " doesn't meet the minimum " << __NPU_VERSION__ << "!");
         }
         validation_json["ready"] = false;
         validation_json["npu_driver_ok"] = false;
@@ -517,8 +546,8 @@ static bool sanity_check_npu_stack(bool quiet, bool json_output = false) {
     }
 
     if (print_human) {
-        header_print_g("Windows", "NPU: " << npu_arch);
-        header_print_g("Windows", "NPU dirver version: " << drv);
+        header_print_g("Windows", "NPU: " << npu->label);
+        header_print_g("Windows", "NPU driver version: " << drv);
         header_print_g("Windows", "NPU platform: " << validation_json["npu_platform"].get<std::string>());
     }
 
@@ -607,6 +636,20 @@ static bool register_local_model(program_args_t& args, model_list& models, const
 ///@param argv the arguments
 ///@return the exit code
 static int run_flm(int argc, char* argv[]) {
+#ifndef _WIN32
+    // Block SIGINT/SIGTERM before any thread exists, so every thread inherits the mask
+    // and no signal interrupts an NPU submit ioctl. amdxdna publishes a command chain
+    // one command at a time; a signal between two of them leaves a chain without its
+    // last command that never completes, and the job then holds the process's mm, so
+    // its NPU buffers (~22 GB for qwen3.6) outlive the process until a reboot.
+    // serve takes the signal with sigwait() and shuts down; the other commands unblock
+    // it below and keep the default Ctrl+C.
+    sigset_t stop_signals;
+    sigemptyset(&stop_signals);
+    sigaddset(&stop_signals, SIGINT);
+    sigaddset(&stop_signals, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
+#endif
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
@@ -625,6 +668,11 @@ static int run_flm(int argc, char* argv[]) {
     if (!arg_utils::parse_options(argc, argv, parsed_args)) {
         return 1;
     }
+#ifndef _WIN32
+    if (parsed_args.command != "serve") {
+        pthread_sigmask(SIG_UNBLOCK, &stop_signals, nullptr);
+    }
+#endif
 
     if (parsed_args.command == "help") {
         return 0;
@@ -981,12 +1029,21 @@ static int run_flm(int argc, char* argv[]) {
             header_print("FLM", "Starting server on port " << port << "...");
             server->start();
             header_print("FLM", "Press Ctrl+C to stop.");
+#ifdef _WIN32
             {
                 std::unique_lock<std::mutex> lock(mtx);
                 cv.wait(lock, [] { return !running.load(); });
             }
-            // header_print("FLM", "Stopping server...");
-            // server->stop();
+#else
+            int stop_signal = 0;
+            sigwait(&stop_signals, &stop_signal);
+            header_print("FLM", "Stopping server...");
+            // A second Ctrl+C ends the process at once, should the shutdown hang.
+            pthread_sigmask(SIG_UNBLOCK, &stop_signals, nullptr);
+            // Join the I/O threads (a running request finishes), then free the models and
+            // their hardware contexts before the device, a function-local static, goes at exit.
+            server.reset();
+#endif
         }
         else if (parsed_args.command == "pull") {
                 bool success = downloader.pull_model(parsed_args.model_tag, parsed_args.modelscope, parsed_args.force_redownload);

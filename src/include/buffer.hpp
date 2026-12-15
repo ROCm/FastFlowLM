@@ -5,6 +5,7 @@
 /// \version 0.9.10
 /// \note This class is used to manage the memory.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <cassert>
@@ -361,6 +362,60 @@ public:
     void sync_from_device() { assert(bo_); bo_->sync(XCL_BO_SYNC_BO_FROM_DEVICE); }
 #endif
 
+    // Partial and ranged syncs: the same entry points as flm-dev-kit/FLM_DLL/include/buffer.hpp, so engine
+    // code builds against either header. Non-virtual inline members: the layout of bytes is unchanged.
+#if defined(FLM_USE_HRX)
+    // This hrx_cpp has no ranged flush / invalidate: each of these syncs the whole buffer.
+    void sync_to_device_bytes(size_t nbytes) { (void)nbytes; sync_to_device(); }
+    void sync_from_device_bytes(size_t nbytes) { (void)nbytes; sync_from_device(); }
+    void sync_range_to_device(size_t offset_bytes, size_t size_bytes) { (void)offset_bytes; (void)size_bytes; sync_to_device(); }
+    void sync_range_from_device(size_t offset_bytes, size_t size_bytes) { (void)offset_bytes; (void)size_bytes; sync_from_device(); }
+    void sync_range_to_device_exact(size_t offset_bytes, size_t size_bytes) { (void)offset_bytes; (void)size_bytes; sync_to_device(); }
+    void sync_range_from_device_exact(size_t offset_bytes, size_t size_bytes) { (void)offset_bytes; (void)size_bytes; sync_from_device(); }
+#else
+    /// \brief sync only the first `nbytes` bytes
+    void sync_to_device_bytes(size_t nbytes) {
+        assert(bo_ && nbytes <= size());
+        bo_->sync(XCL_BO_SYNC_BO_TO_DEVICE, nbytes, 0);
+        // A ranged sync is a cache flush loop whose last lines are not ordered against what
+        // comes next (a full sync takes long enough to hide it). Without the fence the host can
+        // still read a stale line right after sync_from_device_bytes(), or the NPU can start
+        // before the last flushed line is visible: rare, intermittent output differences.
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    void sync_from_device_bytes(size_t nbytes) {
+        assert(bo_ && nbytes <= size());
+        bo_->sync(XCL_BO_SYNC_BO_FROM_DEVICE, nbytes, 0);
+        std::atomic_thread_fence(std::memory_order_seq_cst);   // see sync_to_device_bytes
+    }
+    /// \brief sync bytes [offset_bytes, offset_bytes + size_bytes) of the bo to device
+    void sync_range_to_device(size_t offset_bytes, size_t size_bytes) {
+        assert(bo_);
+        assert(offset_bytes + size_bytes <= bo_->size());
+        bo_->sync(XCL_BO_SYNC_BO_TO_DEVICE, size_bytes, offset_bytes);
+    }
+    /// \brief sync bytes [offset_bytes, offset_bytes + size_bytes) of the bo from device
+    void sync_range_from_device(size_t offset_bytes, size_t size_bytes) {
+        assert(bo_);
+        assert(offset_bytes + size_bytes <= bo_->size());
+        bo_->sync(XCL_BO_SYNC_BO_FROM_DEVICE, size_bytes, offset_bytes);
+    }
+    /// \brief ranged H2D of exactly [offset_bytes, offset_bytes + size_bytes) (XRT: the ranged sync plus the fence)
+    void sync_range_to_device_exact(size_t offset_bytes, size_t size_bytes) {
+        assert(bo_);
+        assert(offset_bytes + size_bytes <= bo_->size());
+        bo_->sync(XCL_BO_SYNC_BO_TO_DEVICE, size_bytes, offset_bytes);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    /// \brief ranged D2H of exactly [offset_bytes, offset_bytes + size_bytes)
+    void sync_range_from_device_exact(size_t offset_bytes, size_t size_bytes) {
+        assert(bo_);
+        assert(offset_bytes + size_bytes <= bo_->size());
+        bo_->sync(XCL_BO_SYNC_BO_FROM_DEVICE, size_bytes, offset_bytes);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+#endif
+
     /// \brief bo
     /// \return the bo
     flm_rt::bo& bo() { assert(bo_); return *bo_; }
@@ -412,6 +467,15 @@ public:
     /// \param other the other buffer
     /// \note Transfers ownership (owned_data_/owned_bo_) so a returned buffer does not dangle.
     buffer(buffer&& other) noexcept : bytes(std::move(other)) {}
+
+#ifdef FLM_DEVICE_BUFFER
+    using bytes::sync_to_device;      // the whole buffer
+    using bytes::sync_from_device;
+
+    /// \brief sync only the first `elems` elements of T
+    void sync_to_device(size_t elems) { this->sync_to_device_bytes(elems * sizeof(T)); }
+    void sync_from_device(size_t elems) { this->sync_from_device_bytes(elems * sizeof(T)); }
+#endif
 
 #ifdef FLM_DEVICE_BUFFER
     /// \brief constructor

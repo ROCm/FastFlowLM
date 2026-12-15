@@ -1,0 +1,11 @@
+# window_attn/config.toml -- the default model numbers of window_attn (the MiniCPM-V-4.7 window merger).
+#
+# window_attn/iron/window_attn_design.py reads this file. An engine can give its own
+# file: make -C window_attn package CONFIG=PATH. The file must have each key below and
+# no other key.
+
+# Attention heads.
+HEADS = 16
+
+# Dimension of a head (q, k and v). A multiple of 4 up to 96.
+HEAD_DIM = 72

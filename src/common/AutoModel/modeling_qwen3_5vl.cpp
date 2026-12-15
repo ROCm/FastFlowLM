@@ -8,7 +8,11 @@
 
 #include "AutoModel/modeling_qwen3_5vl.hpp"
 #include "metrices.hpp"
+#if defined(FLM_NPU_AIE_NEXT)
+#include "models/qwen3_5vl/flm/aie_next/qwen3_5vl_npu.hpp"
+#else
 #include "models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp"
+#endif
 #include "oga/oga_vision.hpp"
 
 #include <algorithm>
@@ -41,6 +45,16 @@ void release_idle_heap() {
         header_print("FLM", "heap trim took " << ms << " ms");
     }
 #endif
+}
+
+/// The engine if it speculates (the qwen3.5-dflash2 drafter is loaded), else nullptr.
+///
+/// The speculation methods of qwen3_5vl_npu are not virtual: they run the aie2p library's code. On dev04 the
+/// engine is the same class built by the aie_next library, which has none of them. supports_speculation() is
+/// virtual, so the engine's own library answers it (false on aie_next).
+qwen3_5vl_npu* speculating_engine(causal_lm* lm_engine) {
+    if (lm_engine == nullptr || !lm_engine->supports_speculation()) return nullptr;
+    return dynamic_cast<qwen3_5vl_npu*>(lm_engine);
 }
 
 }  // namespace
@@ -76,7 +90,7 @@ void Qwen3_5VL::load_model(std::string model_path, json model_info, int default_
     this->setup_tokenizer(model_path);
     // The engine cuts a speculative block after its first stop token, so it needs the list is_eos() tests: a token
     // committed past the stop would be a cache row that token_history does not describe.
-    if (auto* engine = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine)) engine->set_stop_tokens(this->eos_token_ids);
+    if (auto* engine = speculating_engine(this->lm_engine)) engine->set_stop_tokens(this->eos_token_ids);
     this->sampler.reset();
 
     // The catalog's "tools" flag decides; without it, the size does (the 0.8B is too small). A draft package's
@@ -808,12 +822,12 @@ std::string Qwen3_5VL::generate(chat_meta_info_t& meta_info, int length_limit, s
 }
 
 qwen3_5vl_npu* Qwen3_5VL::_speculation_engine() {
-    auto* engine = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine);
+    auto* engine = speculating_engine(this->lm_engine);
     // FLM_DISABLE_SPECULATION=1 decodes one token at a time with the drafter loaded, to compare against plain
     // decoding (output, logprobs) on the same build
     const char* no_spec = std::getenv("FLM_DISABLE_SPECULATION");
     const bool disabled = no_spec != nullptr && no_spec[0] != '\0' && std::strcmp(no_spec, "0") != 0;
-    return engine != nullptr && !disabled && engine->supports_speculation() ? engine : nullptr;
+    return engine != nullptr && !disabled ? engine : nullptr;
 }
 
 std::string Qwen3_5VL::_speculative_generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os,
@@ -1034,14 +1048,14 @@ std::string Qwen3_5VL::show_profile() {
     std::string ss = this->AutoModel::show_profile();
     // Decoding has phases with unrelated costs (extend, draft, verify, commit) inside one speculate() call; the engine
     // times them. Empty before the first cycle, so the plain tag's profile is unchanged.
-    if (auto* engine = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine)) ss += engine->speculation_timing();
+    if (auto* engine = speculating_engine(this->lm_engine)) ss += engine->speculation_timing();
     return ss;
 }
 
 void Qwen3_5VL::clear_context() {
     this->AutoModel::clear_context();
     // The engine counts cycles since it was loaded; a session is the runtime's notion, so the reset is here.
-    if (auto* engine = dynamic_cast<qwen3_5vl_npu*>(this->lm_engine)) engine->reset_speculation_stats();
+    if (auto* engine = speculating_engine(this->lm_engine)) engine->reset_speculation_stats();
 }
 
 std::string Qwen3_5VL::generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os) {
