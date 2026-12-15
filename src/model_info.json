@@ -3916,6 +3916,38 @@
             "sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f"
         }
     ],
+    "hy-mt3-core:1.8b": [
+        {
+            "type": "file",
+            "path": "Hy-MT3-1.8B-Q8_0.gguf",
+            "size": 1908528448,
+            "sha256": "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8"
+        },
+        {
+            "type": "file",
+            "path": "tokenizer.json",
+            "size": 9527287,
+            "sha256": "b475bbef1b0b2fd57dcb865332b546475bd1ede2deb3bb91bafd0c047a8a530a"
+        },
+        {
+            "type": "file",
+            "path": "tokenizer_config.json",
+            "size": 165815,
+            "sha256": "53bd8581b601a8ee9caefeb988207de50b3fc0b733295bdf5ad68dec4cc0b07c"
+        },
+        {
+            "type": "file",
+            "path": "config.json",
+            "size": 1348,
+            "sha256": "478ada4b2ad7673c55fb76c1fa2501a2751bf55d545c32807275e3198428f0f6"
+        },
+        {
+            "type": "file",
+            "path": "chat_template.jinja",
+            "size": 654,
+            "sha256": "b7491ec0e9c869dfce20f2176758099bf248d979dd05530ede99deb21698acee"
+        }
+    ],
     "qwen3.6-moe-core:35b-a3b": [
         {
             "type": "file",
