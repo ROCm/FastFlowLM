@@ -830,8 +830,29 @@ class DraftPullRequests(unittest.TestCase):
 
     def test_the_npu_output(self):
         gate = job(self.wf, "npu-gate")
-        self.assertIn("npu: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft "
-                      "&& !contains(github.event.pull_request.labels.*.name, 'run-npu')) }}", gate)
+        self.assertIn("npu: ${{ steps.npu.outputs.npu || 'true' }}", gate)
+        # Read from the pull request as it is now: a re-run replays the event's copy.
+        self.assertNotIn("github.event.pull_request.labels", gate)
+        self.assertEqual(value(step(gate, "Draft without run-npu"), "if", 8), "github.event_name == 'pull_request'")
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_the_npu_step_reads_the_live_pull_request(self):
+        block = step(job(self.wf, "npu-gate"), "Draft without run-npu")
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        # The fake gh prints what the call's --jq would ("<draft> <has run-npu>"); None: it fails.
+        for state, want in (("true false", "false"), ("true true", "true"), ("false false", "true"),
+                            ("false true", "true"), (None, "true")):
+            with self.subTest(state=state), TempOutput() as out:
+                fake = out.parent / "gh"
+                body = "exit 1" if state is None else f"echo '{state}'"
+                fake.write_bytes(f"#!/usr/bin/env bash\n{body}\n".encode())
+                fake.chmod(0o755)
+                env = dict(os.environ, GITHUB_OUTPUT=str(out), GITHUB_REPOSITORY="ROCm/FastFlowLM", PR="7",
+                           GH_TOKEN="token", PATH=str(out.parent) + os.pathsep + os.environ["PATH"])
+                res = subprocess.run([BASH, "-e", "-c", script], env=env, capture_output=True, text=True,
+                                     check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(out.read_text(encoding="utf-8").strip(), f"npu={want}")
 
     def test_summary_does_not_count_a_drafts_skipped_npu_jobs(self):
         summary = job(self.wf, "summary")

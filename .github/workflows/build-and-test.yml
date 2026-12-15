@@ -1149,8 +1149,9 @@ jobs:
       # and CPU checks run, no NPU job does (nor npu-approve), so trying a
       # change costs no NPU runner. Marking it ready for review (an event of
       # this workflow) runs them; so does the label, read when a run starts
-      # (push, or Re-run all jobs). "true" otherwise.
-      npu: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'run-npu')) }}
+      # (push, or Re-run all jobs). "true" otherwise, and whenever the pull
+      # request cannot be read (see "Draft without run-npu").
+      npu: ${{ steps.npu.outputs.npu || 'true' }}
     env:
       # The one list of trusted logins, for both checks below.
       NPU_TRUSTED: '["zaneni6", "michyu-amd", "tawei-amd", "alfxu-amd", "shdu-amd"]'
@@ -1232,6 +1233,28 @@ jobs:
             echo "${GITHUB_EVENT_NAME} on ${GITHUB_REF} by ${ACTOR}, trusted: ${trusted}"
           fi
           echo "trusted=${trusted}" >> "$GITHUB_OUTPUT"
+
+      # The pull request as it is now, not the event's copy: a re-run replays
+      # the event that started the run, so a run-npu label added since, or a
+      # draft marked ready since, would not show in github.event (actions/
+      # runner#3149). Any error runs the NPU jobs.
+      - name: Draft without run-npu
+        id: npu
+        if: github.event_name == 'pull_request'
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          npu=true
+          if state=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" \
+                       --jq '"\(.draft) \([.labels[].name] | index("run-npu") != null)"'); then
+            read -r draft label <<< "${state}"
+            if [ "${draft}" = true ] && [ "${label}" = false ]; then npu=false; fi
+            echo "Pull request #${PR}: draft ${draft}, run-npu label ${label} -> NPU jobs: ${npu}"
+          else
+            echo "::warning::cannot read pull request #${PR}: running the NPU jobs"
+          fi
+          echo "npu=${npu}" >> "$GITHUB_OUTPUT"
 
   # The approval path for a gated run that is not trusted, asked only when
   # a package is built and some NPU job would run (the conditions below are
@@ -2703,7 +2726,7 @@ jobs:
         run: |
           echo "npu-gate: ${GATE} (trusted: ${TRUSTED}, npu: ${NPU}); npu-approve: ${APPROVE}; xrt: ${XRT_OK}; hrx: ${HRX_OK}"
           if [ "${NPU}" = false ]; then
-            msg="draft pull request: no NPU test ran (builds and CPU checks did). Mark it ready for review, or add the run-npu label and re-run all jobs, to run them."
+            msg="draft pull request: no NPU test ran (builds and CPU checks did). Mark it ready for review, or add the run-npu label and push or re-run all jobs, to run them. A staged dev-kit swap can be fetched only from a run whose NPU tests ran."
             echo "::notice::${msg}"
             echo "> [!NOTE]" >> "$GITHUB_STEP_SUMMARY"
             echo "> ${msg}" >> "$GITHUB_STEP_SUMMARY"
