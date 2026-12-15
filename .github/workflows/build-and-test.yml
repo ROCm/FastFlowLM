@@ -154,7 +154,7 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # Merge queue: once the main ruleset requires a merge queue, each queue entry
 # gets a merge_group run on its gh-readonly-queue/main/pr-<n>-<sha> ref, the
 # exact tree main will have: main plus the entries ahead of it plus the pull
-# request. Nothing here runs on that event before. The run diffs
+# request. Until then the event never fires. The run diffs
 # merge_group.base_sha (the commit the entry is built on) to its head, so it
 # selects from the pull request's own change as the pull request's run did,
 # and tests that selection on every variant: the variant cases on every job,
@@ -272,9 +272,10 @@ permissions:
 # A superseded pull request commit only holds the NPU and HIPEP runners up, so
 # a new push cancels its run. Pushes to main, nightly runs and tags each get
 # their own group here and always finish, except a push to main's NPU test
-# jobs, which a newer push to main cancels (see test-lin-xrt-portable). So
-# does each merge queue entry's run (merge_group): an entry's run never
-# cancels another's, and GitHub decides when the queue drops one.
+# jobs, which a newer push to main cancels (see test-lin-xrt-portable). Each
+# merge queue entry's run (merge_group) gets its own group too, here and in
+# the NPU test jobs: an entry's run never cancels another's, and GitHub
+# decides when the queue drops one.
 concurrency:
   group: build-and-test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
@@ -695,8 +696,8 @@ jobs:
   # schedule only, devkit-stage and devkit_swap.py read the pull request's
   # devkit-engines, and summary counts a skipped job as passed). Not for a
   # release, nor a merge queue entry, which tests the binaries its pull
-  # request's swap committed: the dev kit ships in no package. packages: read pulls the
-  # build-environment container. Every engine (shared code, the full
+  # request's swap committed: the dev kit ships in no package. packages:
+  # read pulls the build-environment container. Every engine (shared code, the full
   # refresh, the nightly) builds in shards, up to CI_ENGINE_SHARDS per
   # runtime, and is assembled into the same devkit-libs-* (devkit-engines.yml).
   devkit-engines:
