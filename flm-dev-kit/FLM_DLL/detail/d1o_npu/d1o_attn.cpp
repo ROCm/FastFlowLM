@@ -317,9 +317,10 @@ void d1o_attn::pack_rows(int lo, int hi, int heads, bool gqa, const par_fn& par,
 }
 
 void d1o_attn::send_kv(int b0, int b1, int heads, bool gqa) {
-    // a head's range at a time, over the threads (a sync is one thread flushing its lines)
+    // a head's range at a time, over the threads (a sync is one thread flushing its lines); the full team even for fewer
+    // heads, as libgomp ends the pool threads a smaller team leaves out (see sync_par in d1o_gemm.cpp)
     const int step = gqa ? 2 : 1, nh = (heads + step - 1) / step;
-#pragma omp parallel for num_threads(std::min(nh, simd::threads()))
+#pragma omp parallel for num_threads(simd::threads())
     for (int g = 0; g < nh; g++)
         kv_.sync_range_to_device_exact(((size_t)g * step * kv_blocks_ + b0) * BLOCK, (size_t)(b1 - b0) * BLOCK);
 }
