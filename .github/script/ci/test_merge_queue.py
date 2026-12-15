@@ -402,13 +402,14 @@ class MergeGroupRun(unittest.TestCase):
         self.assertRegex(on, r"(?m)^  merge_group:\n    types: \[checks_requested\]$")
 
     def test_diff_base_is_the_entry_base(self):
-        """detect-changes and the changes job's selector steps diff
-        merge_group.base_sha to the head (github.sha, the entry's commit);
-        every other event as before."""
+        """detect-changes, the changes job's selector steps and ci-checks'
+        test step diff merge_group.base_sha to the head (github.sha, the
+        entry's commit); every other event as before."""
         sources = re.findall(r"^\s+BASE: (\$\{\{.*\}\})$", self.detect, re.M)
-        sources += re.findall(r"^\s+BASE: (\$\{\{.*\}\})$", job(self.wf, "changes"), re.M)
         heads = re.findall(r"^\s+HEAD: (\$\{\{.*\}\})$", self.detect, re.M)
-        heads += re.findall(r"^\s+HEAD: (\$\{\{.*\}\})$", job(self.wf, "changes"), re.M)
+        for name in ("changes", "ci-checks"):
+            sources += re.findall(r"^\s+BASE: (\$\{\{.*\}\})$", job(self.wf, name), re.M)
+            heads += re.findall(r"^\s+HEAD: (\$\{\{.*\}\})$", job(self.wf, name), re.M)
         self.assertEqual(len(sources), 3)
         self.assertEqual(len(heads), 3)
         want = {"pull_request": "b" * 40, "merge_group": "a" * 40, "push": "e" * 40, "push-tag": "",

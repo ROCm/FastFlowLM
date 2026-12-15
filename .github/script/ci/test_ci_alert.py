@@ -75,7 +75,7 @@ class Parse(unittest.TestCase):
         self.assertIn("test_ci_scripts_outside_the_closure_have_a_caller", fs[0].detail)
 
     def test_unit_test_fixtures_are_not_npu_cases(self):
-        """The changes job's unit tests print harness lines as fixtures
+        """The ci-checks job's unit tests print harness lines as fixtures
         (test_known_failures does): only an NPU test job's are cases."""
         log = "\n".join(TS + l for l in [
             "  FAIL api/test_tool_calls.x [lfm2.5-tk:1.2b] (0.0s): other",
