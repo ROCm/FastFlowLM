@@ -92,7 +92,7 @@ Every case names the tier CI runs it on; the CI unit tests (`.github/script/ci/t
 | `core` | Every package a pull request tests. For cases that guard a past regression. |
 | `variant` | One package per pull request once the merge queue tests the others; until then, every package. |
 | `full` | The nightly only. Start a new case here unless it must run on pull requests; a case that guards a fix does (see below). |
-| `manual` | No CI job. For a case that needs what no CI job provides (a server flag, an environment variable describing the server); its docstring has a line `Manual: needs ...` saying what. CI reports these cases as left out rather than running them to a skip. A case that needs only a particular model is not manual: it skips on the others, and runs on the pull request that adds that model, which runs every case. |
+| `manual` | No CI job. For a case that needs what no CI job provides (a server flag, an environment variable describing the server); its docstring has a line `Manual: needs ...` saying what. CI reports these cases as left out rather than running them to a skip. A case that needs only a particular model is not manual: it skips on the others, and runs on the pull request that adds that model, which runs every case. Such a case, for example `invalid_template_kwargs_still_precede_media` on `qwen3.5:4b`, stays `full`, but it runs only when a job's plan includes that model (for example a pull request that adds or republishes it), not on every nightly. |
 
 Other tags:
 
