@@ -230,7 +230,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              NPU-tested). Everything else is then off: run_tests false,
              suites "none", no family, model, dev-kit area, staging or bench;
              devkit_catalog true, so devkit-static still checks the catalog
-  deb        true when a pull request's run builds the Ubuntu 24.04 .debs:
+  deb        true when a pull request's (or a merge queue entry's) run
+             builds the Ubuntu 24.04 .debs:
              a changed file is a .deb input (DEB_INPUTS: debian/, the
              licence texts the .deb ships, the package check, the Linux
              build that makes it, src/CMakeLists.txt, CMakePresets.json and
