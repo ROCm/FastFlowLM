@@ -23,8 +23,11 @@ name: CI alert
 #           auto-swap App's token (an entry the workflow's token adds starts
 #           no merge_group run). The first attempt of every push run of main
 #           is read too, whatever it concluded: once main's rules require
-#           the queue, a push no merge_group run tested opens or comments on
-#           the one "push to main bypassed the merge queue" issue; until
+#           the queue, a push that is not queue-tested (no merge_group run
+#           with exactly its SHA as head whose summary job concluded
+#           success, the rule Build and Test's provenance step applies
+#           too) opens or comments on the one "push to main bypassed the
+#           merge queue" issue; until
 #           then that run writes nothing. None of this happens before the
 #           queue is on (.github/ci/MERGE_QUEUE.md)
 #
@@ -34,7 +37,8 @@ name: CI alert
 # accepted are in it). The App's key is read only by the requeue job, in the
 # environment devkit-auto-swap (deployment branches: main only; see
 # devkit-auto-swap.yml), and only to re-add a pull request at the head the
-# queue had (enqueue checks the head and that it is open).
+# queue had: ci_alert.py retry_head skips one whose head moved since the
+# failed run, and enqueue checks the head and that it is open.
 
 on:  # zizmor: ignore[dangerous-triggers] only main's runs are read; nothing from a pull request is checked out or run
   workflow_run:
