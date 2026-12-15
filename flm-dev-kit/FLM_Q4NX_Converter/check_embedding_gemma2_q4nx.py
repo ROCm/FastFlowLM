@@ -11,7 +11,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from check_lfm3_dspark_q4nx import unpack_matmul
-from q4nx.models.embedding_gemma2 import PREFIX, EmbeddingGemma2
+from q4nx.models.embedding_gemma2 import HOST_MATMULS, PREFIX, EmbeddingGemma2
 
 
 def main():
@@ -39,10 +39,11 @@ def main():
             w = src.get_tensor(k)
             q = pkg.get_tensor(EmbeddingGemma2.q4nx_name(k))
             if EmbeddingGemma2.is_matmul(k):
-                d = unpack_matmul(q, w.shape, fmt)
+                f = "bfp16" if k.endswith(HOST_MATMULS) else fmt
+                d = unpack_matmul(q, w.shape, f)
                 ref = w.float()
                 e = (d - ref).norm() / ref.norm().clamp_min(1e-30) if d is not None else float("nan")
-                ok, detail = e <= max_l2, f"{fmt} relL2 {e:.5f}"
+                ok, detail = e <= (a.max_l2_bfp16 if f == "bfp16" else max_l2), f"{f} relL2 {e:.5f}"
             else:
                 d, detail = q, "BF16 exact"
                 ok = q.dtype == torch.bfloat16 and q.shape == w.shape and torch.equal(

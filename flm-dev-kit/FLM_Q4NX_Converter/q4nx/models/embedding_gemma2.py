@@ -11,7 +11,8 @@ tensors are written here; the vision and audio towers are the Gemma 4 ones and g
 Storage, tensor names "model." + the HF name without "language_model.":
   * matrices (q/k/v/o, gate/up/down, the PLE gate and projection, ple.per_layer_model_projection [12288, 512] and
     embedding_projection [768, 512]): bfp16 uint8 [N, K/8, 9] (inkling2_dflash2.bfp16_pack), or with matmul_format="q4k"
-    the FLM q4_k block int8 [N/32, K/256, 4736] from ggml's Q4_K quantizer, weighted by an importance matrix if given
+    the FLM q4_k block int8 [N/32, K/256, 4736] from ggml's Q4_K quantizer, weighted by an importance matrix if given;
+    embedding_projection stays bfp16 in both (the engine applies it once, to the pooled vector, on the host)
   * embed_tokens [262144, 512]: BF16 (a few rows are gathered per request; the engine maps it read-only)
   * norms and layer_scalar: BF16 as in the checkpoint
 """
@@ -31,14 +32,16 @@ PREFIX = "language_model."
 MATMULS = ("q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight", "gate_proj.weight", "up_proj.weight",
            "down_proj.weight", "per_layer_input_gate.weight", "per_layer_projection.weight",
            "per_layer_model_projection.weight", "embedding_projection.weight")
+HOST_MATMULS = ("embedding_projection.weight",)
 
 
 class EmbeddingGemma2(Inkling2DFlash2, model_arch=ModelArch.EMBEDDING_GEMMA2):
     """Not driven by a GGUF: `EmbeddingGemma2(hf_dir, matmul_format=..., imatrix=...)`, then `convert(out_dir)`.
 
-    imatrix: a safetensors file with "<HF name>.in_sum2" [K] and "<HF name>.counts" [1] per matrix (llama.cpp's
-    importance: the sum of squared inputs per column and the number of rows seen); Q4_K is then quantized with
-    in_sum2 / counts as llama-quantize --imatrix does. Without it the quantization is unweighted.
+    imatrix: a safetensors file with "<HF module>.in_sum2" [K] and "<HF module>.counts" [1] per matrix, the module
+    being the HF weight name without ".weight" (llama.cpp's importance: the sum of squared inputs per column and the
+    number of rows seen); Q4_K is then quantized with in_sum2 / counts as llama-quantize --imatrix does.
+    Without it the quantization is unweighted.
     """
 
     def __init__(self, hf_dir, ggml_lib=None, matmul_format="bfp16", imatrix=None):
@@ -62,8 +65,9 @@ class EmbeddingGemma2(Inkling2DFlash2, model_arch=ModelArch.EMBEDDING_GEMMA2):
     def importance(self, hf_name, k):
         if self.imatrix is None:
             return None
+        base = hf_name[:-len(".weight")] if hf_name.endswith(".weight") else hf_name
         try:
-            s, c = self.imatrix[hf_name + ".in_sum2"], self.imatrix[hf_name + ".counts"]
+            s, c = self.imatrix[base + ".in_sum2"], self.imatrix[base + ".counts"]
         except KeyError:
             raise ValueError(f"the importance matrix has no entry for {hf_name}") from None
         if s.shape != (k,) or float(c) <= 0:
@@ -89,7 +93,7 @@ class EmbeddingGemma2(Inkling2DFlash2, model_arch=ModelArch.EMBEDDING_GEMMA2):
                 if not name.startswith(PREFIX) or (only and not only(name)):
                     continue
                 w = f.get_tensor(name)
-                if self.is_matmul(name) and self.matmul_format == "q4k":
+                if self.is_matmul(name) and self.matmul_format == "q4k" and not name.endswith(HOST_MATMULS):
                     kind, packed = "Q4_K", self.pack_q4k_weighted(name, w)
                 elif self.is_matmul(name):
                     kind, packed = "bfp16", bfp16_pack(w)
