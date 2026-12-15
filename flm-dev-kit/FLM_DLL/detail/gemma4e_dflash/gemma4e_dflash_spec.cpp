@@ -160,6 +160,7 @@ void gemma4e_dflash::Impl::spec_cold(int length) {
     S.prime_pending = true;
     S.mtp_hidden.clear();
     S.mtp_verify_hidden.clear();
+    S.mtp_full_synced_rows = 0;
     if (S.draft_loaded && !S.mtp) S.draft.reset();
 }
 
