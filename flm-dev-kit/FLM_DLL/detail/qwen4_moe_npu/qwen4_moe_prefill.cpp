@@ -306,6 +306,12 @@ void gen_expert_seq(npu_sequence* seq, int& configured, const std::vector<ov::dq
     if (!same) throw std::runtime_error("qwen4_moe prefill: split sequence differs");
 }
 
+/// \brief back-to-back runs queued (Q4M_RUNQ, default on; 0: each run waited for before the next is started)
+bool runq_on() {
+    static const bool on = [] { const char* e = std::getenv("Q4M_RUNQ"); return !e || std::atoi(e) != 0; }();
+    return on;
+}
+
 }  // namespace
 
 struct npu_prefill::Impl {
@@ -342,7 +348,10 @@ struct npu_prefill::Impl {
         }
         pre.reset();
     }
-    ~Impl() { pre_wait(); }
+    ~Impl() {
+        abandon();
+        pre_wait();
+    }
     // the PLE block's key | value matrices as one Q8_0 round (null: on the host), its x and y
     std::unique_ptr<buffer<u8>> ple_w;
     npu_decode::dense_units ple_u;
@@ -495,6 +504,12 @@ struct npu_prefill::Impl {
         npu_app& a = app(configured);
         pf[cat].prep_ms += ms_since(t0);
         t0 = clk::now();
+        if (queue_runs) {
+            runq.push_back({cat, ops, op, app, &y, &x, &w, a.create_run(y, x, w), t0});
+            runq.back().run.start();
+            configured = after(op);
+            return;
+        }
         ert_cmd_state st = a.run_for_state(y, x, w);
         const bool fake = fake_fail();
         if (fake) st = ERT_CMD_STATE_TIMEOUT;
@@ -523,6 +538,76 @@ struct npu_prefill::Impl {
         p.ops += ops;
     }
 
+    // queued runs (queue_runs, Q4M_RUNQ): run() starts its run behind the ones queued and returns, so the NPU goes
+    // from one to the next without a round trip through the host; drain() waits for them in order (a queued run's
+    // run_ms: its start to its wait's return). A run that does not complete is run again with every run queued after
+    // it, one at a time from a full switch (their inputs are intact: a queue holds runs of one chain)
+    struct queued {
+        prof_cat cat;
+        double ops;
+        int op;
+        std::function<npu_app&(int)> app;
+        buffer<u16>* y;
+        buffer<u16>* x;
+        buffer<u8>* w;
+        run_t run;
+        clk::time_point t0;
+    };
+    bool queue_runs = false;
+    std::vector<queued> runq;
+    size_t runq_done = 0;   // the runs waited for
+    /// \brief wait for the first n queued runs (all: the queue then empty)
+    void drain(size_t n = SIZE_MAX) {
+        n = std::min(n, runq.size());
+        for (; runq_done < n; runq_done++) {
+            queued& r = runq[runq_done];
+            ert_cmd_state st = r.run.wait();
+            const bool fake = fake_fail();
+            if (fake) st = ERT_CMD_STATE_TIMEOUT;
+            if (st != ERT_CMD_STATE_COMPLETED) {
+                std::string detail;
+                std::swap(detail, flm::npu::ert_failure_detail());
+                if (!fake) mark_suspect(PROF_NAME[r.cat], (int)st);
+                std::fprintf(stderr, "qwen4_moe prefill: queued %s run ended with state %d%s, not completed: running it and the %zu after it again\n",
+                             PROF_NAME[r.cat], (int)st, detail.empty() ? "" : (" (" + detail + ")").c_str(), runq.size() - runq_done - 1);
+                for (size_t i = runq_done + 1; i < runq.size(); i++) {
+                    try { runq[i].run.wait(); } catch (...) {}
+                }
+                std::vector<queued> again(std::make_move_iterator(runq.begin() + (std::ptrdiff_t)runq_done), std::make_move_iterator(runq.end()));
+                runq.clear();
+                runq_done = 0;
+                const bool qr = queue_runs;
+                queue_runs = false;
+                configured = OP_NONE;
+                try {
+                    for (queued& g : again) run(g.cat, g.ops, g.op, g.app, *g.y, *g.x, *g.w);
+                } catch (...) {
+                    queue_runs = qr;
+                    throw;
+                }
+                queue_runs = qr;
+                return;
+            }
+            prof& p = pf[r.cat];
+            p.runs++;
+            p.run_ms += ms_since(r.t0);
+            p.ops += r.ops;
+        }
+        if (runq_done == runq.size()) {
+            runq.clear();
+            runq_done = 0;
+        }
+    }
+    /// \brief the queue left on an exception: its runs waited for, their states dropped
+    void abandon() noexcept {
+        queue_runs = false;
+        for (size_t i = runq_done; i < runq.size(); i++) {
+            try { runq[i].run.wait(); } catch (...) {}
+        }
+        runq.clear();
+        runq_done = 0;
+    }
+
     /// \brief the run of dense product p over dq_rows(T) rows, the array coming from op `from` (one run serves every T of
     ///        a geometry: the sequence depends on the rows only through it)
     npu_app& dense_app(product p, int T, int from, uint32_t Din, bool glu, uint32_t reps, uint32_t y_pitch, bool xbfp) {
@@ -530,7 +615,7 @@ struct npu_prefill::Impl {
         const auto key = std::make_tuple((int)p, rows, from, (int)xbfp);
         auto it = dense_runs.find(key);
         if (it != dense_runs.end()) return *it->second;
-        if (dense_runs.size() >= 256) dense_runs.clear();
+        if (dense_runs.size() >= 256 && runq.empty()) dense_runs.clear();   // (not under a queued run)
         const auto t0 = clk::now();
         auto a = std::make_unique<npu_app>(am->create_app());
         use_elf_writer(*a);
@@ -550,8 +635,9 @@ struct npu_prefill::Impl {
     ///        buffers synced by the caller)
     void dense(prof_cat cat, product p, buffer<u8>& w, int T, uint32_t Din, bool glu, uint32_t reps, buffer<u16>& x, buffer<u16>& y,
                uint32_t y_pitch, double ops, bool xbfp = false) {
-        run(cat, ops, xbfp ? ov::OP_DQX : ov::OP_DQ, [&](int from) -> npu_app& { return dense_app(p, T, from, Din, glu, reps, y_pitch, xbfp); },
-            y, x, w);
+        // (by value: a queued run's app may be made again after this returns)
+        run(cat, ops, xbfp ? ov::OP_DQX : ov::OP_DQ,
+            [this, p, T, Din, glu, reps, y_pitch, xbfp](int from) -> npu_app& { return dense_app(p, T, from, Din, glu, reps, y_pitch, xbfp); }, y, x, w);
     }
 
     /// \brief the sx run of dense product p (Q8_0, S 1, nb | 8) over sx_rows(T) rows, the array coming from op `from`;
@@ -562,7 +648,7 @@ struct npu_prefill::Impl {
         const auto key = std::make_tuple(p, rows, from, 2);
         auto it = dense_runs.find(key);
         if (it != dense_runs.end()) return *it->second;
-        if (dense_runs.size() >= 256) dense_runs.clear();
+        if (dense_runs.size() >= 256 && runq.empty()) dense_runs.clear();   // (not under a queued run)
         const auto t0 = clk::now();
         auto a = std::make_unique<npu_app>(am->create_app());
         use_elf_writer(*a);
@@ -581,7 +667,7 @@ struct npu_prefill::Impl {
 
     /// \brief y[sx_rows(T)][y_pitch] = product p of x[sx_rows(T)][K] in the sx layout (the buffers synced by the caller)
     void dense_sx(prof_cat cat, int p, buffer<u8>& w, int T, uint32_t K, buffer<u16>& x, buffer<u16>& y, uint32_t y_pitch, double ops) {
-        run(cat, ops, ov::OP_SX, [&](int from) -> npu_app& { return sx_app(p, T, from, K, y_pitch); }, y, x, w);
+        run(cat, ops, ov::OP_SX, [this, p, T, K, y_pitch](int from) -> npu_app& { return sx_app(p, T, from, K, y_pitch); }, y, x, w);
     }
 
     /// \brief the hcT run of G groups (all 64 G units: the padding tokens' y is dropped), the array coming from op `from`
@@ -590,7 +676,7 @@ struct npu_prefill::Impl {
         const auto key = std::make_tuple(HCT, (int)G, from, 2);
         auto it = dense_runs.find(key);
         if (it != dense_runs.end()) return *it->second;
-        if (dense_runs.size() >= 256) dense_runs.clear();
+        if (dense_runs.size() >= 256 && runq.empty()) dense_runs.clear();   // (not under a queued run)
         const auto t0 = clk::now();
         auto a = std::make_unique<npu_app>(am->create_app());
         use_elf_writer(*a);
@@ -1030,9 +1116,19 @@ void npu_prefill::start(int s, bool out, int il, int T) {
 
 void npu_prefill::start_pair(int s, bool out, int T, int s2, bool out2, int T2, int il) {
     Impl& P = *p_;
+    // the two runs queued (Q4M_RUNQ=0: each waited for)
     P.run_worker.post([&P, s, out, T, s2, out2, T2, il] {
+        struct queue_guard {
+            Impl& P;
+            ~queue_guard() { P.abandon(); }
+        } qg{P};
+        P.queue_runs = runq_on();
         P.step(s, out, il, T);
         P.step(s2, out2, il, T2);
+        const auto t0 = clk::now();
+        P.drain();
+        P.queue_runs = false;
+        P.pf[out2 ? P_OUT : P_IN].step_ms += ms_since(t0);
     });
 }
 
@@ -1261,10 +1357,18 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     // gate | up, so the two dqx runs and the two dq runs are each back to back
     buffer<u8>& w = P.dec->dense_buffer(il);
     const double eops = 2.0 * T * TOPK * D * FF;
+    // with dqx: the five runs queued (Q4M_RUNQ=0: each waited for), the shared expert's y read in once its down is done
+    struct queue_guard {   // the queue's runs waited for on unwind
+        Impl& P;
+        ~queue_guard() { P.abandon(); }
+    } qg{P};
+    P.queue_runs = q && ovl && runq_on();
+    size_t sd_runs = 0;   // the queued runs up to the shared expert's down
     auto sh_down = [&] {
         P.dense(P_SH, npu_decode::SH_D, w, T, SFF, false, 1, sh, sd, D, 2.0 * T * SFF * D);
+        sd_runs = P.runq.size();
         // the shared expert's y is final: read it in while the experts run
-        if (ovl) {
+        if (ovl && !P.queue_runs) {
             wg.armed = true;
             P.sh_worker.post([&] { P.sync_from(sd, (size_t)R * D); });
         }
@@ -1297,6 +1401,13 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     if (q) sh_down();
     P.run(P_EDN, eops, ov::OP_DQ, [&](int from) -> npu_app& { return P.expert_app(*P.exp_dn, cdn, jdn, FF, 0, from, false); }, dn, gu,
           P.dec->experts_down(il));
+    if (P.queue_runs) {
+        P.drain(sd_runs);
+        wg.armed = true;
+        P.sh_worker.post([&] { P.sync_from(sd, (size_t)R * D); });
+        P.drain();
+        P.queue_runs = false;
+    }
     if (ovl) wg.wait();
     else P.sync_from(sd, (size_t)R * D);
     P.sync_from(dn, (size_t)RE * D);
