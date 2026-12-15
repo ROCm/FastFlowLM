@@ -84,10 +84,12 @@ class Required(unittest.TestCase):
             Model(id="whisper-v3:turbo", family="whisper-v3", size=0.6e9, asr=True),
             Model(id="cohere-transcribe2:nano", family="cohere-transcribe2", size=0.9e9, asr=True),
             Model(id="parakeet-tdt-v2:0.6b", family="parakeet-tdt-v2", size=0.6e9, asr=True),
+            Model(id="parakeet-tdt-v3:0.6b", family="parakeet-tdt-v3", size=0.6e9, asr=True),
             Model(id="gemma4-it:e2b", family="gemma4e", size=3e9, asr=True),
         )}
         for family, tag in (("cohere-transcribe2", "cohere-transcribe2:nano"),
-                            ("parakeet-tdt-v2", "parakeet-tdt-v2:0.6b")):
+                            ("parakeet-tdt-v2", "parakeet-tdt-v2:0.6b"),
+                            ("parakeet-tdt-v3", "parakeet-tdt-v3:0.6b")):
             for tier in ("pr", "full"):
                 with self.subTest(family=family, tier=tier):
                     p = Plan(cat, tier, [family])
