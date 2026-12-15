@@ -170,9 +170,17 @@ int main(int argc, char** argv) {
                 best = ms;
                 best_media = media_ms;
             }
-            if (std::getenv("D1O_RIG_ALL"))   // every iteration's first scores (a repeatability check)
-                std::fprintf(stderr, "[rig] %s it %d: %.7f %.7f\n", r["id"].get<std::string>().c_str(), it, logits[0][0],
-                             logits[0].size() > 1 ? logits[0][1] : 0.f);
+            if (std::getenv("D1O_RIG_ALL")) {   // every iteration's first scores and a hash of all (a repeatability check)
+                uint64_t hash = 1469598103934665603ull;
+                for (const auto& l : logits)
+                    for (float f : l) {
+                        uint32_t b;
+                        std::memcpy(&b, &f, 4);
+                        hash = (hash ^ b) * 1099511628211ull;
+                    }
+                std::fprintf(stderr, "[rig] %s it %d: %.7f %.7f hash %016llx\n", r["id"].get<std::string>().c_str(), it,
+                             logits[0][0], logits[0].size() > 1 ? logits[0][1] : 0.f, (unsigned long long)hash);
+            }
         }
         out << nlohmann::json{{"id", r["id"]}, {"logits", logits}, {"ms", best}, {"media_ms", best_media}}.dump() << "\n";
         out.flush();
