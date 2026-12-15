@@ -30,6 +30,7 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--required-models a,b` | Models a change adds (with `--backend`, adds, republishes or moves onto it): tested on every tier (even past `--models`), downloaded whatever their size, and a failure if the package does not list them or they do not download |
 | `--required-pull-budget MINUTES` | Time for downloading the `--required-models`, all together (default 420) |
 | `--asr-full` | The whole ASR evaluation set on the pr tier |
+| `--api-modules a,b` | API test modules a change adds or edits (`changes.py` `api_modules`): on the pr tier the `api` suite runs every case of theirs but the `manual` ones, whatever its tier, and of the `run_all.py` modules that import from them |
 | `--asr-expected-key KEY` | Check WER against this row of `assets/asr_eval/expected.json` |
 | `--pull-budget MINUTES` | Time for downloading missing models, all together (default 30 on `install`/`pr`, else no limit; 0 for no limit) |
 | `--output-dir DIR` | Where `results.json`, `summary.md` and the server logs go |

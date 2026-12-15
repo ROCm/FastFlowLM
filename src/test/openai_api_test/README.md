@@ -24,10 +24,11 @@ python3 run_all.py qwen3:4b -k schema  # only cases whose name contains "schema"
 | `--timeout T` | Per-request timeout in seconds, default 300 |
 | `--always-thinks` | The model reasons even with `think: false` (`qwen3-tk`, `lfm2.5-tk`, `deepseek-r1`, `deepseek-r1-0528`, `nanbeige4.1`, `gpt-oss`, `step3.5`). Don't require reasoning to disappear, and give every answer room for the reasoning before it. |
 | `--reasoning-budget N` | With `--always-thinks`, tokens added to each request that expects an answer (`max_tokens` ≥ 32), default 1024; npu_test passes 4096 for `step3.5` (`REASONING_BUDGETS` in `.github/script/npu_test/plan.py`) |
-| `-k NAME` | Run only matching cases |
-| `--tier T[,T]` | Run only cases of these tiers (`core`, `variant`, `full`; see [Adding a case](#adding-a-case)) |
-| `--sensitive S[,S]` | Also run the cases sensitive to `os` or `runtime`, whatever their tier |
+| `-k NAME` | Run only cases whose name contains `NAME`; repeat it to run those matching any of several |
+| `--tier T[,T]` | Run only cases of these tiers (`core`, `variant`, `full`, `manual`; see [Adding a case](#adding-a-case)) |
+| `--sensitive S[,S]` | Also run the cases sensitive to `os` or `runtime`, whatever their tier (but `manual`) |
 | `--modules M[,M]` | `run_all.py` only: run only these modules |
+| `--all-tiers M[,M]` | `run_all.py` only: in these modules, run every case but the `manual` ones, whatever `--tier` and `--sensitive` pick (CI passes the modules a pull request changes) |
 | `--list` | Print the cases the other options pick, with their tags; run none |
 | `-v` | Print tracebacks for failures |
 
@@ -90,13 +91,16 @@ Every case names the tier CI runs it on; the CI unit tests (`.github/script/ci/t
 |---|---|
 | `core` | Every package a pull request tests. For cases that guard a past regression. |
 | `variant` | One package per pull request once the merge queue tests the others; until then, every package. |
-| `full` | The nightly only. Start a new case here unless it must run on pull requests. |
+| `full` | The nightly only. Start a new case here unless it must run on pull requests; a case that guards a fix does (see below). |
+| `manual` | No CI job. For a case that needs what no CI job provides (a server flag, an environment variable describing the server); its docstring has a line `Manual: needs ...` saying what. CI reports these cases as left out rather than running them to a skip. A case that needs only a particular model is not manual: it skips on the others, and runs on the pull request that adds that model, which runs every case. Such a case, for example `invalid_template_kwargs_still_precede_media` on `qwen3.5:4b`, stays `full`, but it runs only when a job's plan includes that model (for example a pull request that adds or republishes it), not on every nightly. |
 
 Other tags:
 
 - `scope="once"` marks a case that does not depend on the model. CI does not act on it yet.
 - `sensitive=("os",)` marks a case whose code differs between Windows and Linux (socket close and reset, files, encoding, process exit). A Windows XRT job runs these cases whatever their tier. `sensitive=("runtime",)` is the XRT vs HRX equivalent, run on Linux HRX.
-- A case that uses sockets, `http.client`, files, processes, signals or non-ASCII text, directly or through a helper in its module, must be `sensitive` or say why not in `os_reviewed="..."`. Every case in `test_connections.py` must too.
+- A case that uses sockets, `http.client`, files, processes, signals or non-ASCII text, directly or through a helper (one in its module, or one it imports from another `test_*.py` module, such as `test_http_safety.call`), must be `sensitive` or say why not in `os_reviewed="..."`. Every case in `test_connections.py` must too. `.github/script/ci/test_sensitive_tags.py` checks this, for these cases and the npu_test suites'.
 - `guards="#123"` names the change or issue whose regression the case would catch.
+
+A case that guards a fix, such as a fix's own regression test, starts at `core` (or `variant`) with `guards=`, so every later pull request runs it, not only the nightly. Whatever its tier, a new or changed case runs on the pull request that adds it: CI runs every case but the `manual` ones of each `test_*.py` module the pull request changes (`changes.py` `api_modules`, `run_all.py --all-tiers`), and of each module that imports a helper from one (`from test_x import f`), since its cases run that helper. A job reports the cases it leaves out, the `manual` ones included, in its summary and `results.json`.
 
 To pick cases by tag, pass `--tier core,variant` (tiers), `--sensitive os` (added to the tiers; alone, only those cases), or, with `run_all.py`, `--modules test_errors,test_images`. `--list` prints the cases picked with their tags and runs nothing; it needs no model or server.

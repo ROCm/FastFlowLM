@@ -181,9 +181,12 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
            f"wrong-kind refusal mutated server state: before={ps_before}/{health_before} after={ps_models(api)}/{health_model(api)}")
 
 
-@case(tier="full")
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def q2_enabled_discovery_and_isolation(api: Api) -> None:
-    """When --auto-model is on: virtual 'auto' row appended last, detail matches, excluded from installed/Ollama."""
+    """When --auto-model is on: virtual 'auto' row appended last, detail matches, excluded from installed/Ollama.
+
+    CI runs it on the api suite's rules-only --auto-model server (suites/api.py AUTO_MODEL_CASES).
+    """
     if auto_mode() != "on":
         raise Skip("set FLM_TEST_AUTO_MODEL=on for enabled routing checks")
     status, _, full = call(api, "GET", "/v1/models")
@@ -218,9 +221,12 @@ def q2_enabled_discovery_and_isolation(api: Api) -> None:
                f"non-empty pool auto row missing completion/context: {row}")
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def validation_ordering_and_named_preview(api: Api) -> None:
-    """Validation runs before routing/d3 on both /v1/route and auto Chat; named preview validates only that tag."""
+    """Validation runs before routing/d3 on both /v1/route and auto Chat; named preview validates only that tag.
+
+    CI runs it on the api suite's rules-only --auto-model server (suites/api.py AUTO_MODEL_CASES).
+    """
     if auto_mode() != "on":
         raise Skip("set FLM_TEST_AUTO_MODEL=on")
     ps_before = ps_models(api)
@@ -277,9 +283,14 @@ def validation_ordering_and_named_preview(api: Api) -> None:
     expect(ps_models(api) == ps_before, "validation/preview changed /api/ps")
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def preview_isolation_and_privacy(api: Api) -> None:
-    """POST /v1/route is side-effect-free, handles stream:true as JSON, leaks no prompt text, respects d3/rules-only."""
+    """POST /v1/route is side-effect-free, handles stream:true as JSON, leaks no prompt text, respects d3/rules-only.
+
+    Manual: needs a server started with --auto-model and installed candidates,
+    FLM_TEST_AUTO_MODEL=on, and FLM_TEST_AUTO_D3, FLM_TEST_AUTO_EMPTY and FLM_TEST_NO_ENGINE set
+    to match it.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
         raise Skip("requires FLM_TEST_AUTO_MODEL=on with installed candidates")
     ps_before = ps_models(api)
@@ -316,9 +327,14 @@ def preview_isolation_and_privacy(api: Api) -> None:
            f"preview mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def default_and_null_preview_match_chat_default(api: Api) -> None:
-    """F2: omitted, null, and model-faker /v1/route preview the current default without d3/auto, matching Chat."""
+    """F2: omitted, null, and model-faker /v1/route preview the current default without d3/auto, matching Chat.
+
+    Manual: needs a server started with --auto-model and installed candidates,
+    FLM_TEST_AUTO_MODEL=on, and FLM_TEST_AUTO_D3, FLM_TEST_AUTO_EMPTY and FLM_TEST_NO_ENGINE set
+    to match it.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
         raise Skip("requires FLM_TEST_AUTO_MODEL=on with installed candidates")
 
@@ -457,9 +473,13 @@ def routed_chat_json_sse_headers_and_named_isolation(api: Api) -> None:
             expect("x-flm-route" not in exposed(hdr_n), "named/default exposed x-flm-route")
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def dual_device_busy_bypass(api: Api) -> None:
-    """While NPU is busy streaming, auto bypasses to warm idle GPU without waiting/reloading; and reversed."""
+    """While NPU is busy streaming, auto bypasses to warm idle GPU without waiting/reloading; and reversed.
+
+    Manual: needs a warm dual-device (NPU and GPU) server started with --auto-model,
+    FLM_TEST_AUTO_MODEL=on and FLM_TEST_AUTO_DUAL=1.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DUAL") != "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":
         raise Skip("set FLM_TEST_AUTO_MODEL=on FLM_TEST_AUTO_DUAL=1 on a warm dual-device server")
     status, _, ps = call(api, "GET", "/api/ps")
@@ -529,9 +549,12 @@ def dual_device_busy_bypass(api: Api) -> None:
     expect(auto_done < long_end[0], f"busy GPU + tools did not finish on {npu_tag} before {gpu_tag} ended")
 
 
-@case(tier="full", os_reviewed="the test reads its WAV fixture itself; routing is OS-neutral host code")
+@case(tier="manual", os_reviewed="the test reads its WAV fixture itself; routing is OS-neutral host code")
 def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
-    """Warm r2t2 via /v1/audio/transcriptions preserves named/default audio-via-Chat while literal auto excludes r2t2."""
+    """Warm r2t2 via /v1/audio/transcriptions preserves named/default audio-via-Chat while literal auto excludes r2t2.
+
+    Manual: needs r2t2 installed and no -a sidecar, FLM_TEST_R2T2_AUDIO (and FLM_TEST_R2T2_MODEL).
+    """
     wav_path = os.getenv("FLM_TEST_R2T2_AUDIO")
     r2t2_tag = os.getenv("FLM_TEST_R2T2_MODEL", "r2t2:1.7b")
     if not wav_path:
@@ -583,9 +606,13 @@ def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
     expect(st2 == 200, f"r2t2 transcription follow-up failed: {st2} {raw2[:300]!r}")
 
 
-@case(tier="full")
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def disjoint_capabilities_return_404(api: Api) -> None:
-    """Q2: combined capabilities across models do not satisfy a request needing both on one candidate."""
+    """Q2: combined capabilities across models do not satisfy a request needing both on one candidate.
+
+    Manual: needs a server started with --auto-model whose candidates split the capabilities,
+    FLM_TEST_AUTO_MODEL=on and FLM_TEST_AUTO_DISJOINT=1.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DISJOINT") != "1":
         raise Skip("set FLM_TEST_AUTO_MODEL=on FLM_TEST_AUTO_DISJOINT=1")
     payload = {
@@ -602,9 +629,13 @@ def disjoint_capabilities_return_404(api: Api) -> None:
         expect(status == 404 and body["error"]["param"] == "model", f"disjoint {path}: {status} {body}")
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def pinned_named_promotion_vs_routed_deferred(api: Api) -> None:
-    """F11: eligible named pinned Chat restores parent promotion before post-load validation, while auto Chat stays deferred."""
+    """F11: eligible named pinned Chat restores parent promotion before post-load validation, while auto Chat stays deferred.
+
+    Manual: needs a warm dual-device (NPU and GPU) server started with --auto-model,
+    FLM_TEST_AUTO_MODEL=on and FLM_TEST_AUTO_DUAL=1.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DUAL") != "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":
         raise Skip("set FLM_TEST_AUTO_MODEL=on FLM_TEST_AUTO_DUAL=1 on a warm dual-device server")
     status, _, ps = call(api, "GET", "/api/ps")
@@ -656,9 +687,13 @@ def pinned_named_promotion_vs_routed_deferred(api: Api) -> None:
            f"eligible named pinned chat did not restore parent promotion to {gpu_tag}: got {health_model(api)}")
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def candidate_context_fit_tool_history(api: Api) -> None:
-    """WP-57: per-candidate exact context check for Qwen3.5 text/tool histories without mutating residency."""
+    """WP-57: per-candidate exact context check for Qwen3.5 text/tool histories without mutating residency.
+
+    Manual: needs a server started with --auto-model and a live engine, FLM_TEST_AUTO_MODEL=on,
+    and a warm qwen3.5 resident.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_NO_ENGINE") == "1" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
         raise Skip("requires FLM_TEST_AUTO_MODEL=on with live engine")
     residents = ps_models(api)

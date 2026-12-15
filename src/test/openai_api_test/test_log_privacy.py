@@ -133,8 +133,12 @@ def test_generate_prompt_and_system_are_not_logged(api: Api) -> None:
         generates=True)
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def test_embeddings_input_is_not_logged(api: Api) -> None:
+    """The /v1/embeddings input is not logged.
+
+    Manual: needs embed-gemma:300m loaded on the server under test.
+    """
     check(api, "/v1/embeddings", lambda m: {"model": "embed-gemma:300m", "input": m}, generates=False)
 
 

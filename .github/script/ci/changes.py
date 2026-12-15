@@ -257,6 +257,14 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              named here, so this file's build closure does not take that
              script in). True for unknown or no
              changed files and for every other event
+  api_modules
+             comma-separated API test modules the change adds or edits: the
+             src/test/openai_api_test/test_*.py module names, and
+             openai_usage for src/test/openai_usage/test_usage_contract.py.
+             The api suite runs every case of theirs but the manual ones on
+             the pull request, whatever its tier (run_all.py --all-tiers),
+             so a new or changed case runs on the pull request that adds it.
+             Empty when none changed or the changed files are unknown
   summary    one line for the job log
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
@@ -547,6 +555,20 @@ MSI_INPUTS = re.compile(
     r"|\.github/workflows/win-build\.yml$"
     r"|\.github/actions/(win-build|win-msi|sign-msi|remove-package)/"
     r"|\.github/script/ci/(test_)?msi_smoke\.py$)")
+
+# The API test modules whose every case (but the manual ones) the api suite
+# runs on the pull request that changes them (api_modules): the module, or
+# openai_usage for the usage script.
+API_TEST_MODULE = re.compile(r"^src/test/(?:openai_api_test/(test_\w+)|(openai_usage)/test_usage_contract)\.py$")
+
+
+def add_api_modules(d, files: list) -> None:
+    """d.api_modules from the changed files (ci_select.py calls it too)."""
+    d.api_modules = sorted({next(g for g in m.groups() if g)
+                            for m in map(API_TEST_MODULE.match, files) if m})
+    if d.api_modules:
+        d.reasons.append(f"API test module(s) {', '.join(d.api_modules)} changed -> the api suite "
+                         "runs every case of theirs but the manual ones")
 
 # The dev-kit engines (flm-dev-kit/FLM_DLL/detail/<engine>) and what they
 # serve: engine -> families, models, uses (the engines whose code it
@@ -1442,6 +1464,8 @@ class Decision:
     xclbin_compare_only: bool = False
     # The head is a verified dev-kit swap commit (devkit_swap.py verify).
     swap_verified: bool = False
+    # The API test modules the change adds or edits (api_modules, API_TEST_MODULE).
+    api_modules: list = field(default_factory=list)
     reasons: list = field(default_factory=list)
 
     def keep_swap(self, swap: str, since: "Decision") -> None:
@@ -1484,6 +1508,7 @@ class Decision:
         self.devkit_catalog = True
         self.deb = False
         self.msi = False
+        self.api_modules = []
         self.reasons.append("the head is a verified dev-kit swap commit (devkit_swap.py verify): no product "
                             "build, NPU test, dev-kit build, staging or bench; devkit-static only")
 
@@ -1697,6 +1722,7 @@ class Decision:
                 "deb": str(self.deb).lower(),
                 "msi": str(self.msi).lower(),
                 "build": str(self.builds()).lower(),
+                "api_modules": ",".join(self.api_modules),
                 "summary": self.summary()}
 
 
@@ -2082,6 +2108,7 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.msi = bool(msi)
         if msi:
             d.reasons.append(f"{msi[0]}: an MSI input -> a pull request smoke-tests its MSI")
+        add_api_modules(d, files)
     if files is None or "dll" not in d.devkit_areas:
         return d
     pin = [f for f in files if HRX_PIN.match(f) and not is_non_code(f)]

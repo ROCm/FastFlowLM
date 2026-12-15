@@ -512,7 +512,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "summary"])
+                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -2623,6 +2623,30 @@ class Build(unittest.TestCase):
         action = (changes.REPO_ROOT / ".github/actions/detect-changes/action.yml").read_text(encoding="utf-8")
         self.assertIn('--event "${EVENT}"', action)
         self.assertIn("EVENT: ${{ github.event_name }}", action)
+class ApiModules(unittest.TestCase):
+    """api_modules: the API test modules a change adds or edits, whose every
+    case but the manual ones the api suite runs on its pull request."""
+
+    def test_changed_modules(self):
+        out = cli("--files", "src/test/openai_api_test/test_errors.py",
+                  "src/test/openai_api_test/test_connections.py", "src/test/openai_api_test/flm_api.py",
+                  "src/test/openai_api_test/run_all.py", "src/test/openai_api_test/README.md",
+                  "src/test/openai_usage/test_usage_contract.py", "src/server/server.cpp")
+        self.assertEqual(out["api_modules"], "openai_usage,test_connections,test_errors")
+        self.assertIn("API test module(s) openai_usage, test_connections, test_errors changed",
+                      " ".join(changes.decide(["src/test/openai_api_test/test_errors.py",
+                                               "src/test/openai_api_test/test_connections.py",
+                                               "src/test/openai_usage/test_usage_contract.py"]).reasons))
+
+    def test_none(self):
+        for files in (("src/server/server.cpp",), ("src/test/openai_api_test/flm_api.py",),
+                      ("src/test/openai_api_test/sub/test_x.py",), ("src/test/test_x.py",)):
+            with self.subTest(files=files):
+                self.assertEqual(cli("--files", *files)["api_modules"], "")
+        self.assertEqual(changes.decide(None).api_modules, [])
+        self.assertEqual(cli("--files")["api_modules"], "")
+        out = cli("--files", "src/test/openai_api_test/test_errors.py", "--swap-verified", "true")
+        self.assertEqual(out["api_modules"], "")
 
 
 if __name__ == "__main__":

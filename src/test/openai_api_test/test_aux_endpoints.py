@@ -7,8 +7,11 @@ import flm_api
 from flm_api import Api, Skip, case, expect
 from test_http_safety import call
 
+OS_REVIEWED = ("every request goes through test_http_safety.call (http.client), which only reads "
+               "status, headers and body; model discovery and selection are OS-neutral host code")
 
-@case(tier="core", scope="once")
+
+@case(tier="core", scope="once", os_reviewed=OS_REVIEWED)
 def discovery(api: Api):
     def get(path):
         status, _, body = call(api, "GET", path)
@@ -33,7 +36,7 @@ def discovery(api: Api):
     expect(status == 404 and body["error"]["param"] == "model", str(body))
 
 
-@case(tier="variant")
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def passive_model_selection(api: Api):
     status, _, body = call(api, "POST", "/tokenize", {"model": "no-such-wp11-model", "content": "hi"})
     expect(status == 404 and body["error"]["param"] == "model", str(body))
