@@ -174,9 +174,42 @@ bool hct_env(int T) {
 /// \brief u16 elements of x[rows][Din] as bfp16 A tiles
 size_t xq_elems(int rows, uint32_t Din) { return (size_t)rows * Din * 9 / 16; }
 
+// pack_f32 / pack_sx: each contiguous block of the layout made in L1, then streamed past the caches (the sync then has
+// little to flush; Q4M_PACK_NT=0: written in place); out 64-byte aligned only
+bool pack_nt(const u8* out) {
+    static const bool on = [] { const char* e = std::getenv("Q4M_PACK_NT"); return !e || std::atoi(e) != 0; }();
+    return on && reinterpret_cast<uintptr_t>(out) % 64 == 0;
+}
+/// \brief dst[0 .. n) = stg (n a multiple of 64, both 64-byte aligned) with streaming stores
+inline void stream_out(u8* dst, const u8* stg, size_t n) {
+    for (size_t o = 0; o < n; o += 64) _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + o), _mm512_load_si512(stg + o));
+}
+
 /// \brief out = src[T][Din] (fp32, rounded to bf16 first) as bfp16 A tiles of R / 16 16-row blocks; rows past T: zeros
 void pack_f32(u8* out, const float* src, uint32_t Din, int T, int R) {
     const uint32_t NB = (uint32_t)R / 16;
+    if (Din % 512 == 0 && pack_nt(out)) {
+        static_assert(xq::XB_BLOCK % 64 == 0, "a block streams in whole lines");
+        par_for((int)NB, [&](int b) {
+            alignas(64) u8 stg[xq::XB_BLOCK];
+            for (uint32_t ch = 0; ch < Din / 512; ch++) {
+                for (uint32_t r = 0; r < 16; r++) {
+                    const int t = 16 * b + (int)r;
+                    u8* d = stg + r * xq::XB_ROW8;
+                    if (t >= T) {
+                        for (uint32_t k8 = 0; k8 < 64; k8++) std::memset(d + k8 * xq::XB_K8, 0, xq::XB_ROW8);
+                        continue;
+                    }
+                    const float* s = src + (size_t)t * Din + 512 * ch;
+                    for (uint32_t c = 0; c < 512; c += 16)
+                        xq::put16_f32(_mm512_loadu_ps(s + c), d + c / 8 * xq::XB_K8, d + (c / 8 + 1) * xq::XB_K8);
+                }
+                stream_out(out + ((size_t)ch * NB + b) * xq::XB_BLOCK, stg, xq::XB_BLOCK);
+            }
+        });
+        _mm_sfence();
+        return;
+    }
     par_for((int)NB, [&](int b) {
         for (int t = 16 * b; t < 16 * b + 16; t++) {
             if (t >= T) {
@@ -193,6 +226,30 @@ void pack_f32(u8* out, const float* src, uint32_t Din, int T, int R) {
 /// \brief out = src[T][K] (fp32, rounded to bf16 first) in the sx layout of R rows (ov::sx_off); rows past T: zeros
 void pack_sx(u8* out, const float* src, uint32_t K, int T, int R) {
     const uint32_t G8 = (uint32_t)R / 8;
+    // a group's 256 k: 32 tiles of 8 rows, contiguous
+    constexpr uint32_t TB = 32 * ov::SX_TILE;
+    if (K % 256 == 0 && pack_nt(out)) {
+        static_assert(TB % 64 == 0, "a block streams in whole lines");
+        par_for((int)G8, [&](int g) {
+            alignas(64) u8 stg[TB];
+            for (uint32_t kb = 0; kb < K / 256; kb++) {
+                for (uint32_t r = 0; r < 8; r++) {
+                    const int t = 8 * g + (int)r;
+                    u8* d = stg + r * xq::XB_ROW8;
+                    if (t >= T) {
+                        for (uint32_t k8 = 0; k8 < 32; k8++) std::memset(d + k8 * ov::SX_TILE, 0, xq::XB_ROW8);
+                        continue;
+                    }
+                    const float* s = src + (size_t)t * K + 256 * kb;
+                    for (uint32_t c = 0; c < 256; c += 16)
+                        xq::put16_f32(_mm512_loadu_ps(s + c), d + c / 8 * ov::SX_TILE, d + (c / 8 + 1) * ov::SX_TILE);
+                }
+                stream_out(out + ((size_t)kb * G8 + g) * TB, stg, TB);
+            }
+        });
+        _mm_sfence();
+        return;
+    }
     par_for((int)G8, [&](int g) {
         for (int t = 8 * g; t < 8 * g + 8; t++) {
             if (t >= T) {
