@@ -44,6 +44,7 @@
 #include "AutoModel/modeling_gpt_oss.hpp"
 #include "AutoModel/modeling_hy_memory.hpp"
 #include "AutoModel/modeling_inkling2.hpp"
+#include "AutoModel/modeling_lfm3.hpp"
 #include "AutoModel/modeling_minicpm5.hpp"
 #include "AutoModel/modeling_qwen4.hpp"
 #include "AutoModel/modeling_qwen3.hpp"
@@ -636,6 +637,10 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         is_embedding_model(supported_models.get_model_info(default_model_tag).second);
     embeddings_enabled = args.embed || embedding_only;
     if (embedding_only) ensure_embed_model_loaded(default_model_tag);
+    const bool rerank_only = supported_models.is_model_supported(default_model_tag) &&
+        flm::catalog::is_rerank_model(supported_models.get_model_info(default_model_tag).second);
+    reranking_enabled = rerank_only;
+    if (rerank_only) ensure_rerank_model_loaded(default_model_tag);
     // Initialize chat bot with default model
 #ifndef FLM_NO_AUDIO
     if (this->asr) {
@@ -660,7 +665,7 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         header_print("WARNING", "--auto-model is enabled without --decision; automatic routing will use rules-only mode.");
     }
 
-    if (default_model_tag != "model-faker" && !embedding_only) {
+    if (default_model_tag != "model-faker" && !embedding_only && !rerank_only) {
         if (!supported_models.is_model_supported(default_model_tag)) {
             header_print("Warning", "Default model tag '" << default_model_tag << "' is not supported. Falling back to 'llama3.2:1b'.");
             this->default_model_tag = "llama3.2:1b";
@@ -895,6 +900,11 @@ std::optional<json> RestHandler::generation_model_error(const std::string& model
                                {"type", "invalid_request_error"},
                                {"param", "model"}, {"code", 400}}}};
     }
+    if (flm::catalog::is_rerank_model(supported_models.get_model_info(tag).second)) {
+        return json{{"error", {{"message", "Model '" + tag + "' is a reranking model, not a generation model; use POST /v1/rerank."},
+                               {"type", "invalid_request_error"},
+                               {"param", "model"}, {"code", 400}}}};
+    }
     return std::nullopt;
 }
 
@@ -1012,16 +1022,16 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
         }
         return;
     }
-    if (asr_family == "parakeet-tdt-v2") {
+    if (asr_family == "parakeet-tdt-v2" || asr_family == "parakeet-tdt-v3") {
         // Parakeet-TDT: an engine of its own beside the chat model, as Cohere Transcribe; its kernels are in the
-        // model's xclbin folder
+        // model's xclbin folder; the family sets the languages (v2 English, v3 25 European languages)
         try {
             auto [tag, info] = this->supported_models.get_model_info(ensure_tag);
             auto* device = utils::require_npu_device(npu_device_inst, power_mode);
             const std::string folder = info.value("xclbin_folder", info.at("name").get<std::string>());
             this->parakeet_asr_engine = std::make_unique<ParakeetASR>(device, this->preemption);
             this->parakeet_asr_engine->load_model(this->supported_models.get_model_path(tag),
-                                                  utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
+                                                  utils::path_join(utils::find_xclbin_path(), "xclbins", folder), asr_family);
             this->parakeet_asr_tag = tag;
         }
         catch (const std::exception& e) {
@@ -2001,9 +2011,21 @@ std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& ou
     return std::nullopt;
 }
 
+// The loaded models whose chat template reads chat_template_kwargs.enable_thinking: the
+// classes of the families family_reads_template_think names.
+static bool model_reads_template_think(const AutoModel* model) {
+    return dynamic_cast<const Qwen3*>(model) != nullptr || dynamic_cast<const Qwen3_5VL*>(model) != nullptr ||
+           dynamic_cast<const MiniCPM5*>(model) != nullptr || dynamic_cast<const Qwen4*>(model) != nullptr ||
+           dynamic_cast<const LFM3*>(model) != nullptr;
+}
+
+// The families whose chat template reads chat_template_kwargs.enable_thinking (the
+// model class passes it as enable_think): the nested switch is validated and applied
+// for them. LFM3 and its DSpark variant render `<think></think>` when it is false.
 bool family_reads_template_think(std::string_view family) {
     return family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
-           family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2";
+           family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2" ||
+           family == "lfm3" || family == "lfm3-dspark";
 }
 
 bool catalog_family_checks(const json& request, const nlohmann::json& info, const std::string& effort_param,
@@ -2139,10 +2161,7 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
             return fit;
         }
         std::optional<bool> nested_think;
-        if (dynamic_cast<Qwen3*>(&renderer) != nullptr ||
-            dynamic_cast<Qwen3_5VL*>(&renderer) != nullptr ||
-            dynamic_cast<MiniCPM5*>(&renderer) != nullptr ||
-            dynamic_cast<Qwen4*>(&renderer) != nullptr) {
+        if (model_reads_template_think(&renderer)) {
             if (!chat_thinking_override_from_openai(request, nested_think, err_msg)) {
                 fit.source = flm::route::ContextCheckSource::Unknown;
                 return fit;
@@ -2985,10 +3004,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_inkling = dynamic_cast<Inkling2*>(current) != nullptr;
             pre_is_gpt_oss = dynamic_cast<GPT_OSS*>(current) != nullptr;
             pre_is_hy_memory = dynamic_cast<HyMemory*>(current) != nullptr;
-            pre_reads_template_think = dynamic_cast<Qwen3*>(current) != nullptr ||
-                                       dynamic_cast<Qwen3_5VL*>(current) != nullptr ||
-                                       dynamic_cast<MiniCPM5*>(current) != nullptr ||
-                                       dynamic_cast<Qwen4*>(current) != nullptr;
+            pre_reads_template_think = model_reads_template_think(current);
         } else {
             const auto info = supported_models.get_model_info(supported_models.rectify_model_tag(model)).second;
             const std::string family = info.contains("details") && info["details"].is_object()
@@ -3120,13 +3136,10 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             return;
         }
 
-        // The Qwen spelling of think, honored by the Qwen3, Qwen3.5, MiniCPM5 and Qwen4 packages (their templates
-        // read enable_thinking); any other model keeps ignoring it. Refused here, before anything streams.
+        // The Qwen spelling of think, honored by the Qwen3, Qwen3.5, MiniCPM5, Qwen4 and LFM3 packages (their
+        // templates read enable_thinking); any other model keeps ignoring it. Refused here, before anything streams.
         std::optional<bool> nested_think;
-        if (dynamic_cast<Qwen3*>(auto_chat_engine.get()) != nullptr ||
-            dynamic_cast<Qwen3_5VL*>(auto_chat_engine.get()) != nullptr ||
-            dynamic_cast<MiniCPM5*>(auto_chat_engine.get()) != nullptr ||
-            dynamic_cast<Qwen4*>(auto_chat_engine.get()) != nullptr) {
+        if (model_reads_template_think(auto_chat_engine.get())) {
             if (!read_template_think(nested_think)) return;
             if (nested_think.has_value() && !*nested_think) {
                 constraint_request.allow_reasoning = false;
@@ -3589,7 +3602,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
 
 #ifndef FLM_NO_AUDIO
 ///@brief /v1/audio/transcriptions on an ASR engine of its own: Cohere Transcribe (-a cohere-transcribe2:...) or
-///       Parakeet-TDT (-a parakeet-tdt-v2:...), with the Whisper path's formats:
+///       Parakeet-TDT (-a parakeet-tdt-v2:... or parakeet-tdt-v3:...), with the Whisper path's formats:
 ///       json {model, text}; text; verbose_json {task, language, duration, text, segments, words, model}; srt; vtt. With
 ///       stream, the OpenAI transcription events: one transcript.text.delta per segment as each chunk (Cohere <= 35 s,
 ///       Parakeet <= 30 s) is done (with the segment's start, end and words beside the delta), then transcript.text.done
@@ -3606,7 +3619,7 @@ void RestHandler::handle_engine_transcription(Asr& engine, const std::string& ta
     const std::string language = request.value("language", "");
     const std::string answer_model = tag;
     if (!language.empty() && !engine.has_language(language)) {
-        send_response({{"error", {{"message", tag + " has no language '" + language + "' (" + Asr::languages() + ")"},
+        send_response({{"error", {{"message", tag + " has no language '" + language + "' (" + engine.languages() + ")"},
                                   {"type", "invalid_request_error"}, {"code", 400}}}});
         return;
     }
@@ -3985,7 +3998,7 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
             return;
         }
         if (this->parakeet_asr_engine) {
-            // -a parakeet-tdt-v2:...: the same, English only
+            // -a parakeet-tdt-v2:... (English) or parakeet-tdt-v3:... (25 European languages): the same
             handle_engine_transcription(*this->parakeet_asr_engine, this->parakeet_asr_tag, request, response_format, stream,
                                         send_response, send_streaming_response, cancellation_token);
             return;

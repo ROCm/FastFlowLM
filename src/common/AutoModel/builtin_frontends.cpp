@@ -29,6 +29,7 @@
 #include "AutoModel/modeling_qwen3_5vl.hpp"
 #include "AutoModel/modeling_qwen3_6_moe.hpp"
 #include "AutoModel/modeling_qwen3_8mtp.hpp"
+#include "AutoModel/modeling_qwen3_reranker.hpp"
 #ifndef FLM_NO_AUDIO
 #include "AutoModel/modeling_qwen3_asr.hpp"
 #endif
@@ -78,6 +79,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Qwen3>(registry, "qwen3");
     Register<Qwen3_IT>(registry, "qwen3-it");
     Register<Qwen3_TK>(registry, "qwen3-tk");
+    Register<Qwen3_Reranker>(registry, "qwen3-reranker");
     Register<Qwen3VL>(registry, "qwen3vl");
     Register<Qwen3VL_Flash>(registry, "qwen3vl-flash");
     Register<Qwen3_5VL>(registry, "qwen3.5");

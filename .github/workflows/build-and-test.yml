@@ -125,8 +125,8 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #   gh workflow run build-and-test.yml --ref <branch> -f devkit-full-refresh=true
 #
 # Installers: the .debs build for Ubuntu 24.04 (the NPU runners' system) on
-# pushes, the nightly and dispatches, and on a pull request only when a .deb
-# input changed (changes.py deb: debian/, the licence texts, the package
+# pushes, the nightly and dispatches, and on a pull request or a merge queue
+# entry only when a .deb input changed (changes.py deb: debian/, the licence texts, the package
 # check, the Linux build, the top-level CMake files whose non-portable
 # branches only the .deb configures); the weekly run, a release and a dispatch with
 # tier install build them for every distribution they ship for
@@ -141,6 +141,69 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # installed, checked and uninstalled, with no NPU; a pull request's MSI only
 # when an MSI input changed (changes.py msi).
 #
+# Main's packages: a pull request none of whose files a product package is
+# built from (changes.py build: the npu_test harness and suites, docs, CI no
+# build uses) builds nothing and its NPU test jobs (Linux and Windows, XRT
+# and HRX, and HIPEP) install the packages of a push or nightly run on main
+# at a commit since which no build input changed (changes' "Find main's
+# packages", which documents the rule and its switch,
+# CI_REUSE_MAIN_PACKAGES: "on" reuses). Without one it builds its own. A
+# push to main or a nightly keeps its Linux portable tarballs 14 days for
+# that.
+#
+# Merge queue: once the main ruleset requires a merge queue, each queue entry
+# gets a merge_group run on its gh-readonly-queue/main/pr-<n>-<sha> ref, the
+# exact tree main will have: main plus the entries ahead of it plus the pull
+# request. Until then the event never fires. The run diffs
+# merge_group.base_sha (the commit the entry is built on) to its head, so it
+# selects from the pull request's own change as the pull request's run did,
+# and tests that selection on every variant: the variant cases on every job,
+# whatever CI_MQ_LIVE says (the workflow env below), and Test Windows HIPEP
+# when changes.py's hipep says so. It builds its own packages (never main's),
+# no dev-kit engine or kernel (the swap commit's binaries are in the tree
+# and its tests test them) and runs no bench. npu-gate trusts an entry whose
+# pull request is from a branch of this repository and fails a fork's (see
+# npu-gate). That trust ignores CI_TRUST_MODE=list on purpose: an entry has
+# passed the ruleset's review and someone with write access enqueued it,
+# which is what the list's author and triggerer checks stand for on a pull
+# request. summary, the required check, judges it as a pull request's
+# run. Each entry's run has a group of its own and is never cancelled by
+# another entry's.
+#
+# CI_MQ_LIVE (repository variable; unset is false, today's behaviour) moves
+# coverage to the queue once it is required and its exit criteria hold:
+#   pull request  the pr tier runs the variant cases on the primary
+#                 variant's jobs only (npu_test/harness.py). Job selection
+#                 does not change: Windows XRT and HRX still run every suite
+#                 and model the change selects (no job reads a Windows
+#                 signal yet; ci_select.py's windows output is in shadow).
+#                 At case level it does: test-win-hrx, neither the primary
+#                 variant nor sensitive, runs core cases only, and
+#                 test-win-xrt (--sensitive os) runs core plus os-sensitive
+#                 cases; the queue runs their variant cases.
+#   merge_group   unchanged: every variant, as above.
+#   push to main  no NPU test job when a merge_group run of this workflow
+#                 has exactly the pushed commit as its head and its summary
+#                 job concluded success (changes' "Merge queue
+#                 provenance", mq-tested); the builds still run and keep
+#                 their packages for reuse. A push that did not come through
+#                 the queue (a bypass) runs them as before and says so in a
+#                 warning ci_alert.py can read.
+#   anything else unchanged: the nightly, the weekly run, a dispatch, a tag
+#                 and a release.
+# CI_MQ_RUNNER_LABEL (repository variable; unset by default) is the label a
+# merge_group run's Linux and Windows NPU test jobs ask for, beside npu,
+# instead of sweep: ci-mq once the runners reserved for the queue carry it
+# and no longer carry sweep, which every other NPU job asks for (here,
+# devkit-bench.yml, smolvla-package.yml), so nothing else lands on them; a
+# label both pools carry lets the queue use either. Test Windows HIPEP keeps
+# the shared oga-hipep runners. Unset, the queue's jobs ask for sweep as
+# every NPU job does. Set it only after the runners are labelled: a job
+# asking for a label no runner has waits a day and fails. Label them no
+# earlier than the day the ruleset requires the queue: only a merge_group
+# run asks for the label, so until then a runner without sweep takes no job
+# at all (no dispatch here runs the queue's selection on them either).
+#
 # release.yml calls this with release: true before publishing a tag.
 on:
   push:
@@ -149,6 +212,11 @@ on:
   pull_request:
     branches:
       - main
+  # The merge queue (see "Merge queue" above): GitHub starts a run for each
+  # entry once the main ruleset requires the queue; until then this event
+  # never fires.
+  merge_group:
+    types: [checks_requested]
   # package_plan.py WEEKLY_CRON names the weekly entry; keep the two equal.
   schedule:
     - cron: '17 6 * * *'  # nightly, full tier
@@ -212,17 +280,22 @@ permissions:
 # A superseded pull request commit only holds the NPU and HIPEP runners up, so
 # a new push cancels its run. Pushes to main, nightly runs and tags each get
 # their own group here and always finish, except a push to main's NPU test
-# jobs, which a newer push to main cancels (see test-lin-xrt-portable).
+# jobs, which a newer push to main cancels (see test-lin-xrt-portable). Each
+# merge queue entry's run (merge_group) gets its own group too, here and in
+# the NPU test jobs: an entry's run never cancels another's, and GitHub
+# decides when the queue drops one.
 concurrency:
   group: build-and-test-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 # Whether the merge queue is live (repository variable; unset is false). Until
 # it is, the pr tier runs the variant cases on every NPU job; after, on the
-# primary variant's only (npu_test/harness.py). An environment variable, so
-# the npu-test action, which cannot read vars, sees it. The summary job's
+# primary variant's only (npu_test/harness.py). A merge queue entry's run
+# (merge_group) is where the rest run, so there it is always false: every
+# job runs the variant cases. An environment variable, so the npu-test
+# action, which cannot read vars, sees it. The summary job's
 # merge_reports.py checks the suite time budgets (.github/ci/budgets.yml)
-# only once it is live.
+# only where it is true.
 #
 # FLM_CASE_TIERS is the case tiers' rollback switch (repository variable;
 # unset is on): "off" runs every case on the pr tier too, as before the
@@ -232,7 +305,7 @@ concurrency:
 # A release (release.yml) always runs every case: it runs the pr tier, and
 # nothing yet holds it for a green nightly that ran the full cases.
 env:
-  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}
+  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && github.event_name != 'merge_group' }}
   FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}
 
 jobs:
@@ -258,6 +331,16 @@ jobs:
       hipep-machines: ${{ steps.hipep.outputs.machines }}
       hipep-families: ${{ steps.detect.outputs.hipep-families }}
       new-models: ${{ steps.detect.outputs.new-models }}
+      # changes.py api_modules: the API test modules the change adds or edits,
+      # whose every case but the manual ones the api suite runs on the pull
+      # request. None on the weekly run, which runs no product suite.
+      api-modules: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.api-modules || '' }}
+      # changes.py families_only: "true" on a pull request whose changed
+      # product files reach only their own model families; the product test
+      # jobs then test those families (and the required models) alone, not
+      # the pr tier's one model of every family. Pushes, the merge queue and
+      # the nightly always get the whole tier.
+      families-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.families-only || 'false' }}
       # For the dev-kit jobs. flm-dev-kit/ paths select no product suite,
       # only the portable builds their staged files are tested in
       # (devkit-stage); see .github/script/ci/changes.py.
@@ -294,12 +377,36 @@ jobs:
       # changes.py msi: a pull request smoke-tests its MSI only when an MSI
       # input changed (empty: no answer, so it does).
       msi: ${{ steps.detect.outputs.msi }}
+      # changes.py build: "false" on a pull request no product package is
+      # built from. reuse-run and reuse-sha: the main run (and its commit)
+      # whose packages the NPU test jobs install instead of building them
+      # (reuse_main.py); empty: the run builds its own.
+      build: ${{ steps.detect.outputs.build }}
+      reuse-run: ${{ steps.reuse.outputs.run-id }}
+      reuse-sha: ${{ steps.reuse.outputs.sha }}
+      # "true" on a push to main that is the head of a merge queue entry's
+      # run whose summary job concluded success (see "Merge queue
+      # provenance"); empty otherwise.
+      mq-tested: ${{ steps.provenance.outputs.tested }}
     steps:
+      # The whole history (commits and trees only: blob:none), which the
+      # merge base, the swap commit search and the base side of the diff
+      # need; fetching it takes seconds. The work tree leaves out the
+      # prebuilt binaries (src/lib, src/xclbins: about 1 GB of the 1.2 GB,
+      # most of the checkout's minute): no step here reads them from disk.
+      # devkit_swap.py hashes the ones a change touches through git cat-file,
+      # which fetches just those. The checks that read the whole tree run in
+      # ci-checks, beside this job.
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/src/lib/
+            !/src/xclbins/
 
       # A swap commit (devkit_swap.py fetch) at the head of a pull request:
       # its parent's Build and Test run built and NPU-tested exactly these
@@ -343,12 +450,13 @@ jobs:
         continue-on-error: true
         timeout-minutes: 5
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           SWAP_VERIFIED: ${{ steps.swap.outputs.swap-verified }}
+          EVENT: ${{ github.event_name }}
         run: >-
           python3 .github/script/ci/ci_select.py --base "${BASE}" --head "${HEAD}"
-          --swap-verified "${SWAP_VERIFIED}" --compare --report "${GITHUB_STEP_SUMMARY}" || true
+          --swap-verified "${SWAP_VERIFIED}" --event "${EVENT}" --compare --report "${GITHUB_STEP_SUMMARY}" || true
 
       # Which .debs build and whether the install tests run: the weekly run
       # (github.event.schedule is its cron), a release and a dispatch with
@@ -411,6 +519,91 @@ jobs:
           echo "base=${base}" >> "$GITHUB_OUTPUT"
           echo "dev-kit full refresh: ${refresh}; base: ${base:-none}"
 
+      # A pull request whose changed files no product package is built from
+      # (changes.py build "false": the npu_test harness and suites, docs, CI
+      # no build uses, ...) tests the packages a main run built, when one
+      # was built from the same inputs as its own (reuse_main.py: a push or
+      # nightly run of this repository on main, whose four build jobs
+      # succeeded and whose artifacts last a day more, at a commit since
+      # which nothing a package is built from changed, the pull request
+      # included). The product builds are then skipped and the NPU test
+      # jobs download from that run. Found nothing, or failed: the run
+      # builds its own, as before. Pushes, the nightly, the weekly run, a
+      # dispatch and a release always build.
+      #
+      # CI_REUSE_MAIN_PACKAGES (repository variable) is the switch: "on"
+      # reuses; unset or "off" builds every pull request's own packages.
+      # Values on|off, default off, legacy off. It merges off: set to "on"
+      # for one canary pull request that changes only the npu_test harness
+      # (this step names a run, the four builds are skipped, the test jobs
+      # download from that run, "Main's packages" passes), then left on and
+      # observed until 2026-12-29; by 2027-01-12 the off path and the
+      # variable are deleted. Back to "off" (or unset) to roll back; a run
+      # already started keeps its reuse-run (see "Main's packages").
+      - name: Find main's packages
+        id: reuse
+        if: >-
+          github.event_name == 'pull_request' && !inputs.release
+          && vars.CI_REUSE_MAIN_PACKAGES == 'on'
+          && steps.detect.outputs.build == 'false' && steps.detect.outputs.run == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/script/ci/reuse_main.py --repository "${GITHUB_REPOSITORY}" --head HEAD --github-output
+
+      # A push to main that came through the merge queue: main requires a
+      # queue (its branch rules) and the push is queue-tested. The one rule
+      # for that, shared with ci_alert.py's bypass check: a push SHA is
+      # queue-tested iff a merge_group run of this workflow has exactly
+      # that head SHA and its summary job (the required check) concluded
+      # success. Not the whole run's conclusion (a job summary does not
+      # judge can fail while the entry merges), not a run with the same
+      # tree, and not any conclusion (main moves to the commit the queue
+      # tested). Then tested is "true", and with CI_MQ_LIVE "true" the NPU
+      # test jobs skip the push (see "Merge queue" at the top): the entry's
+      # run tested this exact tree. A push the queue requires but did not
+      # test (a bypass, or a main that does not move to the tested commit)
+      # warns with the words "merge queue bypass", for ci_alert.py, and
+      # tests as before; so does any answer the API does not give. Main's
+      # rules unreadable warns too and tests as before. While main requires
+      # no queue (today) this only logs.
+      - name: Merge queue provenance
+        id: provenance
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          queue=$(gh api "repos/${GITHUB_REPOSITORY}/rules/branches/main" --jq 'any(.[]; .type == "merge_queue")') || queue=unknown
+          if [ "${queue}" = unknown ]; then
+            echo "::warning title=Merge queue provenance::cannot read main's branch rules (queue=unknown): whether the merge queue tested ${GITHUB_SHA} is not known, so this push runs the NPU tests"
+            exit 0
+          fi
+          if [ "${queue}" != true ]; then
+            echo "main requires no merge queue (${queue}): this push is tested as before"
+            exit 0
+          fi
+          found=none
+          if runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build-and-test.yml/runs?event=merge_group&head_sha=${GITHUB_SHA}&per_page=100" \
+              --jq ".workflow_runs[] | select(.head_sha == \"${GITHUB_SHA}\") | .id"); then
+            for id in ${runs}; do
+              if ! ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs?filter=latest&per_page=100" --paginate \
+                  --jq '.jobs[] | select(.name == "summary" and .conclusion == "success") | .id'); then
+                found="run ${id}: jobs unreadable"
+                continue
+              fi
+              if [ -n "${ok}" ]; then
+                echo "tested=true" >> "$GITHUB_OUTPUT"
+                echo "merge_group run ${id} on ${GITHUB_SHA}: its summary passed, the merge queue tested this push"
+                exit 0
+              fi
+              found="run ${id}: summary did not pass"
+            done
+          else
+            found=unreadable
+          fi
+          echo "::warning title=Merge queue bypass::merge queue bypass: ${GITHUB_SHA} reached main without a merge_group run of this workflow on it whose summary passed (${found}); this push runs the NPU tests"
+
       # One Test Windows HIPEP job per kind of GPU machine, each with the tier
       # it runs and the changed models it tests. A standby kind (the STX
       # Halo) runs below the full tier only when the others cannot test the
@@ -429,6 +622,29 @@ jobs:
           python3 .github/script/ci/hipep_machines.py --tier "${TIER}" --changed-models "${CHANGED}" \
             --families "${FAMILIES}" --models "${MODELS}" --only "${ONLY}" --github-output
 
+  # The CI's own checks: its unit tests (change detection, the test plan,
+  # the dev-kit and swap scripts, which also check src/model_list.json and
+  # the dev-kit JSON), the manifest drift while it is in shadow, the
+  # internal-reference and sampler-default scans. They decide nothing the
+  # other jobs read, so they run beside changes instead of in it, and the
+  # builds and NPU tests start without waiting for them (about three
+  # minutes). They still count: summary fails the run when this job did not
+  # pass, on every event, so a pull request, a merge queue entry and a
+  # release cannot pass with them red. The whole work tree: the unit tests
+  # read the repository as it is.
+  ci-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
       # Every npu_test run imports every suite, but a change to the shutdown
       # suite or console.py runs Test Windows HIPEP alone. A Windows-only
       # import there would break the Linux NPU jobs unseen until a change that
@@ -440,25 +656,47 @@ jobs:
       # The change-detection tests, including the ones that check its engine
       # table and the pr tier's model table against src/model_list.json, so a
       # model family added without them fails here, not silently later.
-      # The manifest selector's checks against every tracked path run only
-      # when the selector side (its manifest, ci_select.py, platform_hunks.py,
-      # test_select.py, its fixtures) changed, or the base is unknown
-      # (FLM_CI_SELECTOR_TESTS, test_select.py). While it runs in shadow, a
-      # change to changes.py alone is not held to the manifest.
+      # The manifest selector's checks against every tracked path run here
+      # only when the selector side (its manifest, ci_select.py,
+      # platform_hunks.py, test_select.py, its fixtures) changed
+      # (FLM_CI_SELECTOR_TESTS, test_select.py); a run with no base is quick.
+      # While it runs in shadow, a change to changes.py alone is not held to
+      # the manifest: the next step runs those checks on every run and warns.
       - name: Test change detection and the test plan
         working-directory: .github/script
         env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        # While the selector runs in shadow, a run with no base (the nightly,
+        # a dispatch) is quick too: drift from a changes.py-only pull request
+        # must not stop the nightly before its NPU suites. The next step
+        # reports it instead.
         run: |
-          FLM_CI_SELECTOR_TESTS=full
-          if [ -n "${BASE//0/}" ] && git diff --quiet "${BASE}...${HEAD}" -- ../ci/manifest.yml \
+          FLM_CI_SELECTOR_TESTS=quick
+          if [ -n "${BASE//0/}" ] && ! git diff --quiet "${BASE}...${HEAD}" -- ../ci/manifest.yml \
               ci/ci_select.py ci/platform_hunks.py ci/test_select.py ci/fixtures; then
-            FLM_CI_SELECTOR_TESTS=quick
+            FLM_CI_SELECTOR_TESTS=full
           fi
           echo "FLM_CI_SELECTOR_TESTS=${FLM_CI_SELECTOR_TESTS}"
           export FLM_CI_SELECTOR_TESTS
           python3 -m unittest discover -s ci -p 'test_*.py' -t ci
+
+      # Shadow only: the manifest's checks against every tracked path, on
+      # every run, as a warning. A failure shows in this step's log, as an
+      # annotation and in the step summary, without failing the job; at the
+      # cutover they move into the step above.
+      - name: Manifest selector drift (shadow, warns only)
+        if: ${{ vars.CI_SELECTOR != 'legacy' }}
+        continue-on-error: true
+        working-directory: .github/script
+        timeout-minutes: 10
+        run: |
+          if ! FLM_CI_SELECTOR_TESTS=full python3 -m unittest discover -s ci -p test_select.py -t ci 2>&1; then
+            msg="the CI manifest (.github/ci/manifest.yml) fails its checks against the tracked paths (drift from changes.py, the Windows path rules or derived macros): see the step \"Manifest selector drift\" log; fix the manifest or the source it names"
+            echo "::warning::${msg}"
+            echo "> [!WARNING]" >> "$GITHUB_STEP_SUMMARY"
+            echo "> ${msg}" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # Every event, whatever it touches: no tracked file may name internal
       # repositories, tickets, personal paths or NPU crash details.
@@ -479,7 +717,7 @@ jobs:
   # (devkit) and for a change to what src/ ships or to the dev-kit JSON
   # (devkit-catalog: src/model_list.json, src/xclbins/, src/lib/), which
   # start no dev-kit build. Standard-library Python on a hosted runner; its
-  # unit tests run in changes. A release runs it too (its changes job sees
+  # unit tests run in ci-checks. A release runs it too (its changes job sees
   # every file as changed), deliberately: it checks the very catalog being
   # released, in about a minute, but only summary's Dev-kit checks, which
   # runs on pull requests, acts on its result, so it holds no release up.
@@ -528,8 +766,11 @@ jobs:
   # of a push run reads devkit-libs-* (devkit-bench-nightly runs on the
   # schedule only, devkit-stage and devkit_swap.py read the pull request's
   # devkit-engines, and summary counts a skipped job as passed). Not for a
-  # release: the dev kit ships in no package. packages: read pulls the
-  # build-environment container.
+  # release, nor a merge queue entry, which tests the binaries its pull
+  # request's swap committed: the dev kit ships in no package. packages:
+  # read pulls the build-environment container. Every engine (shared code, the full
+  # refresh, the nightly) builds in shards, up to CI_ENGINE_SHARDS per
+  # runtime, and is assembled into the same devkit-libs-* (devkit-engines.yml).
   devkit-engines:
     needs: changes
     if: >-
@@ -555,7 +796,7 @@ jobs:
   devkit-engines-main:
     needs: changes
     if: >-
-      ${{ !inputs.release && github.event_name != 'pull_request'
+      ${{ !inputs.release && github.event_name != 'pull_request' && github.event_name != 'merge_group'
       && needs.changes.outputs.weekly != 'true'
       && needs.changes.outputs.devkit-full-refresh != 'true'
       && (github.event_name == 'schedule'
@@ -581,7 +822,8 @@ jobs:
   # SmolVLA bitstreams), which takes the newest run on main whose
   # devkit-xclbins-main assemble job succeeded, the nightly's included
   # (whose other jobs may have failed), so it is never more than a day old.
-  # Not for a release. packages: read pulls the image from GHCR.
+  # Not for a release or a merge queue entry (as the engines). packages:
+  # read pulls the image from GHCR.
   devkit-xclbins:
     needs: changes
     if: >-
@@ -601,7 +843,7 @@ jobs:
   devkit-xclbins-main:
     needs: changes
     if: >-
-      ${{ !inputs.release && github.event_name != 'pull_request'
+      ${{ !inputs.release && github.event_name != 'pull_request' && github.event_name != 'merge_group'
       && needs.changes.outputs.weekly != 'true'
       && needs.changes.outputs.devkit-full-refresh != 'true'
       && (github.event_name == 'schedule'
@@ -807,8 +1049,9 @@ jobs:
   # trusted or npu-approve was approved by one of the npu-approval
   # environment's reviewers. Builds on hosted runners still start right away.
   # Ungated: nightly, a push to main or a tag (release.yml), and a dispatch on
-  # main (also release.yml's). Everything else is gated: pull requests, and a
-  # dispatch of this workflow or release.yml on any other branch or tag.
+  # main (also release.yml's). Everything else is gated: pull requests, merge
+  # queue entries, and a dispatch of this workflow or release.yml on any
+  # other branch or tag.
   #
   # This gate is defense in depth, not the boundary: a pull request runs this
   # file and ./.github/actions from its own merge commit, so it can edit the
@@ -861,6 +1104,24 @@ jobs:
   # npu-approve results, so the re-runner is not checked (the commit is the
   # same, so no new code runs).
   #
+  # A merge queue entry (merge_group) is gated too. Someone with write
+  # access queued it once the ruleset's review was in, so it is trusted
+  # when the pull request its queue ref names is from a branch of this
+  # repository, in either mode: only those with write access push there.
+  # A fork's entry is never trusted and fails here, closed, as does one
+  # whose pull request cannot be read: a maintainer takes the change
+  # through a branch of this repository instead. The ruleset keeps an
+  # approval after a push (dismiss_stale_reviews_on_push and
+  # require_last_push_approval are off), so a fork could push anything,
+  # .github/ or src/, after its review, and the queue has no per-run
+  # approval as npu-approve is for a pull request. This check is no
+  # boundary either: a merge_group run runs the entry's own workflow, which
+  # such a push could change. Forks stay out of the queue until the ruleset
+  # requires approval of the last push (require_last_push_approval: true);
+  # until then a maintainer takes a fork's change through a branch of this
+  # repository. The ruleset's require_last_push_approval: false is safe
+  # only because of this block.
+  #
   # The npu-approval environment's reviewers are a separate list, kept by
   # repository admins; it should prevent self-review and not let admins
   # bypass it. .github/CODEOWNERS names who must review a change to .github/
@@ -872,6 +1133,11 @@ jobs:
                && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
     runs-on: ubuntu-latest
+    # pull-requests: read: a merge queue entry's pull request (is it a
+    # fork's). release.yml grants it to this workflow for that.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       trusted: ${{ steps.trust.outputs.trusted }}
     env:
@@ -883,6 +1149,8 @@ jobs:
         env:
           MODE: ${{ vars.CI_TRUST_MODE || 'same-repo' }}
           IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_MQ: ${{ github.event_name == 'merge_group' }}
+          MQ_REF: ${{ github.event.merge_group.head_ref }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
           AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
           ACTOR: ${{ github.triggering_actor }}
@@ -920,6 +1188,32 @@ jobs:
             echo "Mode ${MODE}; author ${AUTHOR} (${AUTHOR_TYPE}) trusted: ${AUTHOR_TRUSTED};" \
                  "triggered by ${ACTOR}, trusted: ${ACTOR_TRUSTED}; bot: ${bot} (branch ${HEAD_REF});" \
                  "branch in this repository: ${SAME_REPO} -> trusted: ${trusted}"
+          elif [ "${IS_MQ}" = "true" ]; then
+            # A merge queue entry, which someone with write access queued
+            # after the review the ruleset requires: trusted when the pull
+            # request the queue ref names is from a branch of this
+            # repository, in either mode; one from a fork never (see
+            # above). Anything this cannot read fails the job, and so
+            # summary.
+            pr=""
+            if [[ "${MQ_REF}" =~ ^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]+$ ]]; then
+              pr="${BASH_REMATCH[1]}"
+            fi
+            if [ -z "${pr}" ]; then
+              echo "::error::the merge queue ref ${MQ_REF} names no pull request: not trusted"
+              exit 1
+            fi
+            if ! head_repo=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.head.repo.full_name // ""'); then
+              echo "::error::cannot read pull request #${pr} to tell whether it is from a fork: not trusted"
+              exit 1
+            fi
+            if [ "${head_repo}" != "${GITHUB_REPOSITORY}" ]; then
+              echo "::error::pull request #${pr} is from a fork (${head_repo:-deleted}): the merge queue runs no fork's code on the NPU runners, as nobody approves its last push. A maintainer takes it through a branch of this repository (push its commits to a branch here, open a pull request from that branch and queue that one instead)."
+              exit 1
+            fi
+            trusted=true
+            echo "merge_group ${MQ_REF}: pull request #${pr} from ${head_repo}" \
+                 "(queued by ${ACTOR}) -> trusted: ${trusted}"
           else
             # A gated dispatch (or push) has no author or fork: the one
             # triggering it decides, in either mode.
@@ -971,7 +1265,8 @@ jobs:
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
       && (needs.changes.outputs.run == 'true'
-          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')) }}
+          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
+      && needs.changes.outputs.reuse-run == '' }}
     permissions:
       contents: read
       packages: read  # the build-environment container on GHCR
@@ -989,7 +1284,8 @@ jobs:
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
       && (needs.changes.outputs.run == 'true'
-          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')) }}
+          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
+      && needs.changes.outputs.reuse-run == '' }}
     permissions:
       contents: read
       packages: read  # the build-environment container on GHCR
@@ -1021,8 +1317,8 @@ jobs:
 
   # The .debs: for every distribution on the weekly run, a release and a
   # dispatch with tier install; for Ubuntu 24.04 on pushes, the nightly and
-  # other dispatches, and on a pull request only when a .deb input changed
-  # (changes deb, package_plan.py). release.yml checks it got every
+  # other dispatches, and on a pull request or a merge queue entry only when
+  # a .deb input changed (changes deb, package_plan.py). release.yml checks it got every
   # distribution's (deb-distros).
   build-lin-xrt-deb:
     name: Linux XRT .deb
@@ -1066,7 +1362,8 @@ jobs:
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
       && (needs.changes.outputs.run == 'true'
-          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')) }}
+          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
+      && needs.changes.outputs.reuse-run == '' }}
     uses: ./.github/workflows/win-build.yml
     with:
       variants: XRT
@@ -1082,7 +1379,8 @@ jobs:
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
       && (needs.changes.outputs.run == 'true'
-          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')) }}
+          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
+      && needs.changes.outputs.reuse-run == '' }}
     uses: ./.github/workflows/win-build.yml
     with:
       variants: HRX
@@ -1191,19 +1489,29 @@ jobs:
     # dispatch on main; otherwise npu-gate must have succeeded and found the
     # run trusted, or npu-approve must have been approved (see npu-gate).
     # npu-approve is skipped for trusted ones, so spell out what the implicit
-    # success() check would require.
+    # success() check would require. Once CI_MQ_LIVE is "true", a push to
+    # main the merge queue tested (changes mq-tested) runs no NPU test job:
+    # every self-hosted test job here says so too. A merge queue entry's
+    # Linux and Windows NPU test jobs ask for CI_MQ_RUNNER_LABEL instead of
+    # sweep when it is set (the reserved runners; see the top).
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
-      && needs.build-lin-xrt-portable.result == 'success'
+      && (needs.build-lin-xrt-portable.result == 'success'
+          || (needs.build-lin-xrt-portable.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true') }}
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
+    permissions:
+      contents: read
+      actions: read  # main's packages (reuse-run): another run's artifacts
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1230,11 +1538,15 @@ jobs:
             src/test/openai_usage
             src/test/d3_video/fixtures
           filter: blob:none
+      # From the main run changes picked (reuse-run, which needs actions: read),
+      # or this run's own build.
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: portable
           path: package
+          run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
         id: package
         uses: ./.github/actions/install-package
@@ -1250,10 +1562,12 @@ jobs:
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
+          families-only: ${{ needs.changes.outputs.families-only }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux
           primary-variant: "true"
+          api-modules: ${{ needs.changes.outputs.api-modules }}
 
   test-lin-hrx-portable:
     name: Test Linux HRX portable
@@ -1263,14 +1577,20 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
-      && needs.build-lin-hrx-portable.result == 'success'
+      && (needs.build-lin-hrx-portable.result == 'success'
+          || (needs.build-lin-hrx-portable.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true') }}
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
+    permissions:
+      contents: read
+      actions: read  # main's packages (reuse-run): another run's artifacts
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1284,11 +1604,15 @@ jobs:
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     steps:
       - *checkout-tests
+      # From the main run changes picked (reuse-run, which needs actions: read),
+      # or this run's own build.
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: HRX-portable
           path: package
+          run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
         id: package
         uses: ./.github/actions/install-package
@@ -1304,6 +1628,7 @@ jobs:
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
+          families-only: ${{ needs.changes.outputs.families-only }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux-hrx
@@ -1319,14 +1644,16 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
       && needs.build-lin-source-portable.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1368,7 +1695,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1376,7 +1705,7 @@ jobs:
       && needs.build-lin-xrt-portable.result == 'success'
       && needs.build-lin-extension-xrt.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1424,7 +1753,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1432,7 +1763,7 @@ jobs:
       && needs.build-lin-hrx-portable.result == 'success'
       && needs.build-lin-extension-hrx.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1490,7 +1821,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1533,7 +1866,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1578,14 +1913,20 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
-      && needs.build-win-xrt.result == 'success'
+      && (needs.build-win-xrt.result == 'success'
+          || (needs.build-win-xrt.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true') }}
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
+    permissions:
+      contents: read
+      actions: read  # main's packages (reuse-run): another run's artifacts
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1599,11 +1940,15 @@ jobs:
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     steps:
       - *checkout-tests
+      # From the main run changes picked (reuse-run, which needs actions: read),
+      # or this run's own build.
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fastflowlm-windows-${{ github.sha }}
+          name: fastflowlm-windows-${{ needs.changes.outputs.reuse-sha || github.sha }}
           path: package
+          run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
         id: package
         uses: ./.github/actions/install-package
@@ -1620,9 +1965,11 @@ jobs:
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
+          families-only: ${{ needs.changes.outputs.families-only }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows
+          api-modules: ${{ needs.changes.outputs.api-modules }}
 
   # The XRT zip's oga-hipep models, on the GPU, one job per kind of machine in
   # .github/hipep-machines.json: the STX Halo, whose labels (oga-hipep,
@@ -1664,12 +2011,15 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
-      && needs.build-win-xrt.result == 'success'
+      && (needs.build-win-xrt.result == 'success'
+          || (needs.build-win-xrt.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.hipep == 'true')
       && (needs.changes.outputs.hipep-machines != '[]') }}
     strategy:
@@ -1679,6 +2029,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.hipep-machines) }}
     runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: read
+      actions: read  # main's packages (reuse-run): another run's artifacts
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1692,11 +2045,15 @@ jobs:
     timeout-minutes: ${{ matrix.minutes }}
     steps:
       - *checkout-tests
+      # From the main run changes picked (reuse-run, which needs actions: read),
+      # or this run's own build.
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: fastflowlm-windows-${{ github.sha }}
+          name: fastflowlm-windows-${{ needs.changes.outputs.reuse-sha || github.sha }}
           path: package
+          run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
         id: package
         uses: ./.github/actions/install-package
@@ -1737,6 +2094,13 @@ jobs:
           required-models: ${{ matrix.changed-models }}
           backend: oga-hipep
           max-model-gb: ${{ matrix.max-model-gb }}
+          api-modules: ${{ needs.changes.outputs.api-modules }}
+          # Primary for the oga-hipep backend: no other job runs oga-hipep, so
+          # once the merge queue is live (CI_MQ_LIVE) it still runs the variant
+          # cases, among them the backend's cancel paths (test_connections).
+          # This is on the matrix, so both HIPEP machine kinds (stx-halo when
+          # it runs, and npu-runners) are primary; that is intended.
+          primary-variant: "true"
 
   test-win-hrx:
     name: Test Windows HRX
@@ -1746,14 +2110,20 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
-      && needs.build-win-hrx.result == 'success'
+      && (needs.build-win-hrx.result == 'success'
+          || (needs.build-win-hrx.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true') }}
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
+    permissions:
+      contents: read
+      actions: read  # main's packages (reuse-run): another run's artifacts
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1767,11 +2137,15 @@ jobs:
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     steps:
       - *checkout-tests
+      # From the main run changes picked (reuse-run, which needs actions: read),
+      # or this run's own build.
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: HRX-fastflowlm-windows-${{ github.sha }}
+          name: HRX-fastflowlm-windows-${{ needs.changes.outputs.reuse-sha || github.sha }}
           path: package
+          run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
+          github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
         id: package
         uses: ./.github/actions/install-package
@@ -1787,6 +2161,7 @@ jobs:
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
+          families-only: ${{ needs.changes.outputs.families-only }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows-hrx
@@ -1799,14 +2174,16 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
       && needs.changes.result == 'success'
       && needs.build-win-source.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1848,7 +2225,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1856,7 +2235,7 @@ jobs:
       && needs.build-win-xrt.result == 'success'
       && needs.build-win-extension-xrt.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1904,7 +2283,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1912,7 +2293,7 @@ jobs:
       && needs.build-win-hrx.result == 'success'
       && needs.build-win-extension-hrx.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1960,7 +2341,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -2158,12 +2541,17 @@ jobs:
 
   # ── Summary ──────────────────────────────────────────────────────────────
 
-  # On a gated run (pull requests), make summary the one required check: a
-  # test job skipped because npu-gate failed or npu-approve was rejected
-  # reports "skipped", which branch protection counts as passing.
+  # On a gated run (pull requests and merge queue entries), make summary the
+  # one required check: a test job skipped because npu-gate failed or
+  # npu-approve was rejected reports "skipped", which branch protection
+  # counts as passing. A merge queue entry's run is judged as a pull
+  # request's (the queue merges only on its pass). A push to main is not
+  # judged: it only reports, so the NPU test jobs it skips once CI_MQ_LIVE
+  # is true (skipped counts as passed in the verdict) cannot fail it.
   summary:
     needs:
       - changes
+      - ci-checks
       - devkit-static
       - devkit-engines
       - devkit-xclbins
@@ -2250,8 +2638,14 @@ jobs:
             ${{ needs.build-lin-extension-hrx.result }} ${{ needs.build-win-extension-hrx.result }}
             ${{ needs.test-lin-extension-hrx.result }} ${{ needs.test-win-extension-hrx.result }}
             ${{ needs.install-lin-hrx-deb.result }}
+          # The CI's own checks hold both runtimes back: release.yml signs and
+          # publishes on these outputs, not on this job's result. Unlike the
+          # jobs above, a skipped ci-checks does not pass (only a cancelled run
+          # skips it).
+          CI_CHECKS: ${{ needs.ci-checks.result }}
         run: |
           verdict() {
+            [ "${CI_CHECKS}" = success ] || { echo false; return; }
             for result in $1; do
               case "${result}" in success|skipped) ;; *) echo false; return ;; esac
             done
@@ -2259,14 +2653,18 @@ jobs:
           }
           echo "xrt=$(verdict "${XRT}")" >> "$GITHUB_OUTPUT"
           echo "hrx=$(verdict "${HRX}")" >> "$GITHUB_OUTPUT"
+          echo "ci-checks: ${CI_CHECKS}"
           echo "XRT: ${XRT} -> $(verdict "${XRT}")"
           echo "HRX: ${HRX} -> $(verdict "${HRX}")"
 
       # Fails a gated run whose NPU jobs did not get to run (gate failed or
       # approval rejected) or whose packages did not pass, so the skipped test
-      # jobs cannot pass as green. Ungated runs only report the verdict.
+      # jobs cannot pass as green: a pull request, a merge queue entry and a
+      # gated dispatch. Ungated runs only report the verdict.
       - name: Gate and verdict
-        if: github.event_name == 'pull_request' || needs.npu-gate.result != 'skipped'
+        if: >-
+          github.event_name == 'pull_request' || github.event_name == 'merge_group'
+          || needs.npu-gate.result != 'skipped'
         env:
           GATE: ${{ needs.npu-gate.result }}
           APPROVE: ${{ needs.npu-approve.result }}
@@ -2277,7 +2675,10 @@ jobs:
           STAGED: ${{ needs.devkit-stage.outputs.staged }}
         run: |
           echo "npu-gate: ${GATE} (trusted: ${TRUSTED}); npu-approve: ${APPROVE}; xrt: ${XRT_OK}; hrx: ${HRX_OK}"
-          case "${GATE}" in success) ;; *) echo "::error::npu-gate did not succeed"; exit 1 ;; esac
+          case "${GATE}" in
+            success) ;;
+            *) echo "::error::npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's pull request)"; exit 1 ;;
+          esac
           # A missing approval fails only when some NPU job needed it: a
           # dev-kit pull request that staged nothing runs none (npu-approve
           # asks before that is known). Dev-kit checks fails a staged run
@@ -2287,8 +2688,82 @@ jobs:
             echo "::error::NPU tests were not approved"; exit 1
           fi
           if [ "${XRT_OK}" != true ] || [ "${HRX_OK}" != true ]; then
-            echo "::error::a package failed to build or its tests failed"; exit 1
+            echo "::error::a package failed to build or its tests failed, or ci-checks did not pass (see the CI checks step)"; exit 1
           fi
+
+      # The CI's own checks (ci-checks) count on every event, as they did
+      # when they ran in changes, whose failure skipped every later job:
+      # nothing passes with them red. A skipped ci-checks (it has no if:, so
+      # only a cancelled run skips it) fails too. Verdict folds them into
+      # xrt-passed and hrx-passed, which release.yml publishes on; this step
+      # names the cause. After the gate step, so that step's message shows
+      # too when both fail.
+      - name: CI checks
+        if: ${{ !cancelled() }}
+        env:
+          CI_CHECKS: ${{ needs.ci-checks.result }}
+        run: |
+          echo "ci-checks: ${CI_CHECKS}"
+          if [ "${CI_CHECKS}" != success ]; then
+            echo "::error::ci-checks did not pass (${CI_CHECKS}): the CI unit tests or the internal-reference or sampler-default scans failed; see that job"
+            exit 1
+          fi
+
+      # A pull request that tested main's packages (changes reuse-run, see
+      # "Find main's packages"): says which, and fails when a test job that
+      # had to run on them did not, or failed, while its build was skipped,
+      # so a reuse that went wrong (an artifact gone before the download)
+      # cannot pass as a skip. The gate step above reports a held gate.
+      # Recovery is "Re-run all jobs" or a new push: "Re-run failed jobs"
+      # keeps changes' outputs, so the same reuse-run and skipped builds,
+      # and changes alone reads CI_REUSE_MAIN_PACKAGES. reuse_main.py wants a
+      # day of artifact lifetime left; an approval (npu-approve) held longer
+      # than that can outlive it.
+      - name: Main's packages
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        env:
+          BUILD: ${{ needs.changes.outputs.build }}
+          REUSE_RUN: ${{ needs.changes.outputs.reuse-run }}
+          REUSE_SHA: ${{ needs.changes.outputs.reuse-sha }}
+          SWITCH: ${{ vars.CI_REUSE_MAIN_PACKAGES }}
+          GATE_OPEN: ${{ needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success' }}
+          XRT_TESTS: ${{ needs.changes.outputs.suites != 'none' }}
+          HRX_TESTS: ${{ needs.changes.outputs.hrx-suites != '' }}
+          HIPEP_TESTS: ${{ needs.changes.outputs.hipep == 'true' && needs.changes.outputs.hipep-machines != '[]' }}
+          BUILDS: >-
+            build-lin-xrt-portable=${{ needs.build-lin-xrt-portable.result }}
+            build-lin-hrx-portable=${{ needs.build-lin-hrx-portable.result }}
+            build-win-xrt=${{ needs.build-win-xrt.result }}
+            build-win-hrx=${{ needs.build-win-hrx.result }}
+          TESTS: >-
+            XRT:test-lin-xrt-portable=${{ needs.test-lin-xrt-portable.result }}
+            XRT:test-win-xrt=${{ needs.test-win-xrt.result }}
+            HRX:test-lin-hrx-portable=${{ needs.test-lin-hrx-portable.result }}
+            HRX:test-win-hrx=${{ needs.test-win-hrx.result }}
+            HIPEP:test-win-hipep=${{ needs.test-win-hipep.result }}
+        run: |
+          if [ -z "${REUSE_RUN}" ]; then
+            echo "Built this run's own packages (changes build: ${BUILD:-none}; CI_REUSE_MAIN_PACKAGES: ${SWITCH:-unset})"
+            exit 0
+          fi
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${REUSE_RUN}"
+          echo "Tested main's packages: run ${REUSE_RUN} at ${REUSE_SHA} (${url}); ${BUILDS}"
+          echo "NPU tests ran on main's packages from [run ${REUSE_RUN}](${url}) at ${REUSE_SHA}: no file a package is built from changed since." >> "$GITHUB_STEP_SUMMARY"
+          rc=0
+          for entry in ${BUILDS}; do
+            case "${entry#*=}" in skipped) ;; *) echo "::error::${entry%%=*} ran (${entry#*=}) though main's packages were reused"; rc=1 ;; esac
+          done
+          for entry in ${TESTS}; do
+            kind="${entry%%:*}"; rest="${entry#*:}"; job="${rest%%=*}"; result="${rest#*=}"
+            case "${kind}" in XRT) want="${XRT_TESTS}" ;; HRX) want="${HRX_TESTS}" ;; *) want="${HIPEP_TESTS}" ;; esac
+            [ "${want}" = true ] && [ "${GATE_OPEN}" = true ] || continue
+            case "${result}" in
+              success) ;;
+              skipped) echo "::error::${job} was skipped, though it was to test main's packages from run ${REUSE_RUN} and no package was built: Re-run all jobs (Re-run failed jobs keeps this reuse-run), or push"; rc=1 ;;
+              *) echo "::error::${job} ${result} on main's packages from run ${REUSE_RUN} (if its Download package step failed, that run's artifacts were unavailable: Re-run all jobs, which looks again and builds if none is found; Re-run failed jobs keeps this reuse-run and fails again)"; rc=1 ;;
+            esac
+          done
+          exit "${rc}"
 
       # A pull request whose dev-kit data does not check out (devkit-static,
       # whose catalog rules also run for changes to src/model_list.json,
@@ -2306,11 +2781,15 @@ jobs:
       # the gate held them, which the checks above already report). The
       # dev-kit full refresh is checked the same way. A verified swap commit
       # (swap-verified) requests no build or staging, so only changes and
-      # devkit-static count for it. Other runs only show the dev-kit jobs'
-      # own results: the dev kit ships in no package, so it does not hold up
-      # a release.
+      # devkit-static count for it. A merge queue entry is checked the same
+      # way: it builds and stages no dev-kit file, so changes and
+      # devkit-static (whose catalog rules allow no pending binary there)
+      # are what count. Other runs only show the dev-kit jobs' own results:
+      # the dev kit ships in no package, so it does not hold up a release.
       - name: Dev-kit checks
-        if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.changes.outputs.devkit-full-refresh == 'true') }}
+        if: >-
+          ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group'
+          || needs.changes.outputs.devkit-full-refresh == 'true') }}
         env:
           CHANGES: ${{ needs.changes.result }}
           SWAP_VERIFIED: ${{ needs.changes.outputs.swap-verified }}

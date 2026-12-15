@@ -94,10 +94,12 @@ PR_CHAT = {
 # Whisper models: whisper-v3 (large-v3 turbo) and whisper (the original sizes,
 # whisper:medium). Same set as flm::is_whisper_family in the app.
 WHISPER_FAMILIES = {"whisper-v3", "whisper"}
-TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2", "parakeet-tdt-v2"}
-# Transcription families that know English only: the asr suite forces no other
-# language on them (it still sends every clip and checks that 'xx' is refused).
-ENGLISH_ONLY_FAMILIES = {"parakeet-tdt-v2"}
+TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2", "parakeet-tdt-v2", "parakeet-tdt-v3"}
+# Transcription families the asr suite tests in English only: it sends their
+# English clips, forces no other language and checks that 'xx' is refused.
+# parakeet-tdt-v2 knows English only; parakeet-tdt-v3 knows 25 European
+# languages (no ar, ja or zh), and its run is kept short.
+ENGLISH_ONLY_FAMILIES = {"parakeet-tdt-v2", "parakeet-tdt-v3"}
 
 # Reranking models: served alone and tested through /v1/rerank by the rerank suite.
 RERANK_FAMILIES = {"qwen3-reranker"}
@@ -329,7 +331,8 @@ def load_catalog(flm_bin: str,
 class Plan:
     def __init__(self, catalog: dict[str, Model], tier: str, families: list[str],
                  only_models: list[str] | None = None, backend: str = "",
-                 required: list[str] | None = None, host_os: str = ""):
+                 required: list[str] | None = None, host_os: str = "",
+                 families_only: bool = False):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
@@ -346,6 +349,13 @@ class Plan:
         # "linux" or "windows" on a CI run (run.py), else empty: picks the pr
         # tier's api model (API_PR_BY_OS).
         self.host_os = host_os
+        # --families-only (changes.py families_only, pull requests only): the
+        # change reaches only the families it touches, so the NPU pr tier
+        # tests those families and the required models alone. No model of an
+        # untouched family (PR_CHAT's one per family, the suites' fixed pr
+        # lists) would see anything the change did. Not with --models, a GPU
+        # backend or another tier.
+        self.families_only = families_only and tier == "pr" and not backend and not only_models
         # Models no suite tests: ones the run could not pull (Context.pull), or
         # larger than the runner holds (--max-model-gb).
         self.unavailable: set[str] = set()
@@ -435,7 +445,9 @@ class Plan:
         if self.tier == "full":
             return self._known(m.id for m in chat_models)
         picked = []
-        for family in sorted({m.family for m in chat_models}):
+        # One model per family, unless the change reaches only its own.
+        every = () if self.families_only else sorted({m.family for m in chat_models})
+        for family in every:
             if family in PR_CHAT:
                 if PR_CHAT[family]:
                     picked.append(PR_CHAT[family])
@@ -455,6 +467,8 @@ class Plan:
         if (name == "api" and self.tier == "pr" and self.host_os in API_PR_BY_OS
                 and not self.only_models):
             listed = API_PR_BY_OS[self.host_os]
+        if self.families_only:
+            listed = []
         if listed is None:  # full tier: derive from the catalog
             listed = {
                 "asr_chat": [m.id for m in self.catalog.values()
@@ -478,7 +492,9 @@ class Plan:
                 # A chat model the change adds gets the api and prefix_cache
                 # suites as well as chat, on both OSes, like a touched family.
                 "api": self._api_touched() + self._added(is_chat),
-                "prefix_cache": self._added(is_chat),
+                # families_only: no fixed model stands in for the touched
+                # families, so they get prefix_cache on their api picks.
+                "prefix_cache": (self._api_touched() if self.families_only else []) + self._added(is_chat),
                 "asr_chat": self._touched(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._touched(is_decision),
                 "embedding": self._touched(lambda m: m.family == "embed-gemma"),

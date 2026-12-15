@@ -672,6 +672,7 @@ set(FLM_ENGINE_LINK_LIBS
     qwen2_npu
     qwen2vl_npu
     qwen3_npu
+    qwen3_rerank_npu
     qwen3vl_npu
 )
 

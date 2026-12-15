@@ -3,7 +3,7 @@
 # Portions of this file consist of AI-generated content.
 """Decides what CI must test from .github/ci/manifest.yml and the diff.
 
-    ci_select.py --base <sha> --head <sha> [--swap-verified true|false] [--github-output]
+    ci_select.py --base <sha> --head <sha> [--swap-verified true|false] [--event <name>] [--github-output]
     ci_select.py --files src/server/server.cpp docs/index.md
     ci_select.py --base <sha> --head <sha> --compare --report "$GITHUB_STEP_SUMMARY"
 
@@ -569,6 +569,7 @@ def decide(files: Optional[list], manifest: Manifest, git: Optional[changes.Git]
     matches = manifest.match_all(files or [], engine_libs, deleted_paths(git, engine_libs))
     d = _decide(files, matches, git, head_catalog_text, devkit_engines, engine_libs, repo)
     if files:
+        changes.add_binary(d, files, repo)
         deb = [f for f in files if "deb" in matches[f].tags]
         d.deb = bool(deb)
         if deb:
@@ -577,6 +578,7 @@ def decide(files: Optional[list], manifest: Manifest, git: Optional[changes.Git]
         d.msi = bool(msi)
         if msi:
             d.reasons.append(f"{msi[0]}: an MSI input -> a pull request smoke-tests its MSI")
+        changes.add_api_modules(d, files)
     if files is None or "dll" not in d.devkit_areas:
         return d
     pin = [f for f in files if "hrx-pin" in matches[f].tags and matches[f].cls != "docs"]
@@ -716,6 +718,10 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     for path in code:
         m = matches[path]
         if "devkit-ci" in m.tags and not (m.get("build_only") or m.get("gpu")):
+            # changes.py's line rule for build-and-test.yml (bat_devkit_change).
+            if path == changes.BUILD_AND_TEST and not changes.bat_devkit_change(git):
+                d.reasons.append(f"{path}: only jobs the dev-kit jobs do not run changed: no dev-kit area for it")
+                continue
             new = set(DEVKIT_AREAS) - d.devkit_areas
             d.devkit_areas |= set(DEVKIT_AREAS)
             if new:
@@ -761,6 +767,14 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         suites = m.get("suites")
         if suites == "catalog":
             continue
+        # changes.py families_only: confined only when the file's suites come
+        # from its families (not tests, the harness, speech code or no family).
+        if isinstance(suites, list):
+            d.unconfine(f"{path} changes tests or the harness")
+        elif "asr-full" in m.tags:
+            d.unconfine(f"{path} is speech code the whole ASR set tests")
+        elif not (suites == "family" and hit and hit[1]):
+            d.unconfine(f"{path} belongs to no model family")
         if isinstance(suites, list):
             d.add_suites(set(suites))
         elif suites == "family" and hit and hit[1]:
@@ -860,6 +874,7 @@ class Inputs:
     engine_libs: frozenset
     repo: Path
     swap_verified: bool
+    pull_request: bool = False
 
 
 def gather(args) -> Inputs:
@@ -884,11 +899,12 @@ def gather(args) -> Inputs:
             engines_text = None
     engines = changes.DevkitEngines.parse(engines_text)
     return Inputs(files, git, head_catalog, engines, changes.engine_library_files(engines, args.repo),
-                  args.repo, args.swap_verified == "true")
+                  args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request")
 
 
 def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
-    """changes.main's swap handling, then the outputs."""
+    """changes.main's event and swap handling, then the outputs."""
+    decision.pull_request = inp.pull_request
     if inp.swap_verified:
         decision.skip_for_swap()
     elif inp.git and decision.devkit_stage():
@@ -956,6 +972,8 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument("--github-output", action="store_true",
                         help="Also append the outputs to $GITHUB_OUTPUT.")
     parser.add_argument("--swap-verified", default="", choices=("", "true", "false"))
+    parser.add_argument("--event", default="",
+                        help="The GitHub event; only pull_request may reuse main's packages (build).")
     parser.add_argument("--compare", action="store_true",
                         help="Also run changes.py's decision and print the outputs that differ.")
     parser.add_argument("--report", type=Path, default=None,

@@ -4,7 +4,9 @@ vision encoder, sees.
 Replaces the old per-model sweeps, which only checked that a reply arrived:
 each check here has a known answer, so a model that loads but emits garbage
 fails. One plain server serves the whole suite; the model switches with each
-request, which also exercises unload/load between engines.
+request, which also exercises unload/load between engines. Each case names
+its tier (harness.Context.case): which pull request jobs run it, and which
+only the nightly does.
 """
 
 from __future__ import annotations

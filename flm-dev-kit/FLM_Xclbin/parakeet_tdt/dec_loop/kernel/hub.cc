@@ -27,6 +27,11 @@ struct ctx_t {
     uint8* ls02;
     volatile int32_t* ctrl_a;
     volatile int32_t* ctrl_b;
+#ifdef DEC_V3
+    volatile int32_t* ctrl_c;
+    volatile int32_t* ctrl_d;
+    bool just_pred;
+#endif
     int flags;
     int blocks;
     int qn;
@@ -113,7 +118,19 @@ void restore(ctx_t& c) {
 void pred(ctx_t& c, int s, int prev) {
     if (c.flags & FL_CTRL) {
         acq(D_NORTH, CTRL_SENT);
-#ifdef DEC_EPRIME
+#if defined(DEC_V3)
+        // rows 0, a, b, a + b, 2 b, a + 2 b: the last one is the token's (a <= 2732, a * E_ROW_W < 2^20)
+        const uint32_t idx = (uint32_t)prev + 3, b = idx / 3, a = idx - 2 * b;
+        const int32_t w4 = (int32_t)(0xC0000000u | (2u << 20) | (a * E_ROW_W - 1));
+        const int32_t w5 = (int32_t)((2u << 24) | (b * E_ROW_W - 1));
+        c.ctrl_a[1] = w4;
+        c.ctrl_a[2] = w5;
+        c.ctrl_b[1] = w4;
+        c.ctrl_b[2] = w5;
+        c.ctrl_c[1] = 8;
+        c.ctrl_d[1] = 9;
+        c.just_pred = true;
+#elif defined(DEC_EPRIME)
         const uint32_t idx = (uint32_t)prev + 2, a = (idx + 1) >> 1, b = idx - a;
         const int32_t w4 = (int32_t)(0xC0000000u | (2u << 20) | (a * E_ROW_W - 1));
         const int32_t w5 = (int32_t)((2u << 24) | (b * E_ROW_W - 1));
@@ -162,6 +179,17 @@ void pred(ctx_t& c, int s, int prev) {
 /// one joint step on the enc row (bf16); returns the merged best (token, duration index)
 best_t joint(ctx_t& c, int s, const uint8* enc_row) {
     const uint32_t t0 = now();
+#ifdef DEC_V3
+    // the streamed head rows: chained after the lap if this step ran the predictor, else shim BDs 10/11 now (packets
+    // A/B write BDs 8/9 again with the same dims: idle, the last gather is done)
+    if ((c.flags & FL_CTRL) && !c.just_pred) {
+        acq(D_NORTH, CTRL_SENT);
+        c.ctrl_c[1] = 10;
+        c.ctrl_d[1] = 11;
+        rel(D_NORTH, CTRL_GO);
+    }
+    c.just_pred = false;
+#endif
     uint8* o = o_take(c, MT_Z, s, 0);
     const bf16* enc = (const bf16*)enc_row;
     bf16* z = (bf16*)(o + 64);
@@ -252,7 +280,10 @@ inline int duration_of(const best_t& b) {
 
 extern "C" {
 
-#ifdef DEC_EPRIME
+#if defined(DEC_V3)
+void hub(uint8* ws, uint8* dec, uint8* r0, uint8* r1, uint8* o0, uint8* o1, uint8* q, uint8* ws02, uint8* ls02,
+         int32_t* ctrl_a, int32_t* ctrl_b, int32_t* ctrl_c, int32_t* ctrl_d, int col, int row) {
+#elif defined(DEC_EPRIME)
 void hub(uint8* ws, uint8* dec, uint8* r0, uint8* r1, uint8* o0, uint8* o1, uint8* q, uint8* ws02, uint8* ls02,
          int32_t* ctrl_a, int32_t* ctrl_b, int col, int row) {
 #else
@@ -262,7 +293,11 @@ void hub(uint8* ws, uint8* dec, uint8* r0, uint8* r1, uint8* o0, uint8* o1, uint
     int32_t* ctrl_b = nullptr;
 #endif
     aie::set_rounding(aie::rounding_mode::conv_even);
+#ifdef DEC_V3
+    ctx_t c{ws, (float*)dec, r0, r1, o0, o1, q, ws02, ls02, ctrl_a, ctrl_b, ctrl_c, ctrl_d, false, 0, 0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}};
+#else
     ctx_t c{ws, (float*)dec, r0, r1, o0, o1, q, ws02, ls02, ctrl_a, ctrl_b, 0, 0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0}};
+#endif
     const uint32_t t_begin = now();
     prologue(c);
 

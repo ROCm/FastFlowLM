@@ -21,10 +21,17 @@ namespace flm::catalog {
 
 inline constexpr const char* kGenerationModelKind = "generation";
 inline constexpr const char* kEmbeddingModelKind = "embedding";
+/// \note Built-in catalog only; extension catalogs do not offer it.
+inline constexpr const char* kRerankModelKind = "rerank";
 
 /// \brief Read a model's kind; catalogs without it describe generation models.
 inline std::string model_kind(const nlohmann::json& info) {
     return info.value("model_kind", kGenerationModelKind);
+}
+
+/// \brief Whether a catalog entry scores (query, document) pairs for /v1/rerank.
+inline bool is_rerank_model(const nlohmann::json& info) {
+    return info.is_object() && model_kind(info) == kRerankModelKind;
 }
 
 struct ModelCatalogOverlay {

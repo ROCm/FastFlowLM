@@ -13,8 +13,9 @@
 #
 # The attention is the shared kernel with two compile switches on (VisionAttention/kernel/attention):
 #   ATTN_EXP2_MCORR  corrects aie::exp2 (linear between integers, up to 6% high) and the bf16 log2e;
-#   ATTN_ROUND_EVEN  rounds fp32 -> bf16 to nearest even instead of truncating.
-# They are defined in this build's copy of the kernel source only; the other models' attention builds are unchanged.
+#   ATTN_ROUND_EVEN  rounds fp32 -> bf16 to nearest even instead of truncating;
+# and its online softmax from d1o_softmax.h (log2 units, a pipelined P loop: about 20% faster). attn_prep.py makes
+# these changes in this build's copy of the unit only; the other models' attention builds are unchanged.
 # Likewise the GEMM is the unit's GLU=1 build (act 2, SwiGLU to bfp16, and y out programmed by the host sequence); the
 # unit's default build, the other models' audio_gemm.xclbin, keeps y out in the design.
 #
@@ -28,8 +29,7 @@ LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 WORK=$(dirname "$OUT")/work
 FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
-ATTN_SRC=kernel/attention/attention_8_8_8/attention_32_512_32_32_mm_8_8_8_DH_64_LOW_PRECISION.cc
-CT_RTP_ADDR=58112   # FLM_DLL/detail/d1o_npu/d1o_gemm_seq.hpp
+CT_RTP_ADDR=60160   # FLM_DLL/detail/d1o_npu/d1o_gemm_seq.hpp
 
 # build_one APP COPY_ROOT UNIT_SUBDIR IRON_SCRIPT EXTRA_AIECC_FLAGS [PREP] [MAKE_VARS]
 #   COPY_ROOT is copied whole (VisionAttention units include ../makefiles and ../kernel); PREP runs in the copy first;
@@ -60,10 +60,9 @@ build_one() {
     for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
 }
 
-# prepends the attention's compile switches to the copy's kernel source
-attn_defines() {
-    { printf '#define ATTN_EXP2_MCORR\n#define ATTN_ROUND_EVEN\n'; cat "$ATTN_SRC"; } > "$ATTN_SRC.new"
-    mv "$ATTN_SRC.new" "$ATTN_SRC"
+# the d1-omni-600M changes to the copy of the attention unit
+attn_prep() {
+    python3 "$HERE/attn_prep.py" .
 }
 
 rm -rf "$WORK" && mkdir -p "$WORK"
@@ -77,7 +76,8 @@ grep "%rtp_" "$WORK"/mm/design.mlir.prj/input_with_addresses.mlir | grep "aie.bu
 if [ ! -s "$OUT/rtp_addresses.txt" ] || awk -v a=$CT_RTP_ADDR '$2 != a { bad = 1 } END { exit !bad }' "$OUT/rtp_addresses.txt"; then
     echo "GEMM RTPs not all at $CT_RTP_ADDR:" >&2; cat "$OUT/rtp_addresses.txt" >&2; exit 1
 fi
-build_one attn VisionAttention hostAttention_whoel_array attention_bf16_aie.py "" attn_defines
+build_one attn VisionAttention hostAttention_whoel_array attention_bf16_aie.py "" attn_prep \
+    "LQ_PER_CT=64 LK_PER_CT=64 LQ_internal=64 lk_lv_internal=64 CU_MODE=3"
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" attn="$WORK/attn"
 

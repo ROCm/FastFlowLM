@@ -20,6 +20,7 @@
 #endif
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "AutoDecisionModel/auto_decision_model.hpp"
+class Qwen3_Reranker;
 #include "model_list.hpp"
 #include "chat/chat_parser.hpp"
 #include "chat/chat_stream.hpp"
@@ -70,6 +71,10 @@ public:
                           std::function<void(const json&)> send_response,
                           EmbeddingPolicy policy,
                           std::function<bool()> cancelled = [] { return false; });
+
+    void handle_rerank(const json& request,
+                       std::function<void(const json&)> send_response,
+                       std::function<bool()> cancelled = [] { return false; });
     
 
     void handle_models(const json& request,
@@ -159,7 +164,7 @@ public:
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
 #ifndef FLM_NO_AUDIO
-    /// \brief /v1/audio/transcriptions on an ASR engine of its own (-a cohere-transcribe2:..., -a parakeet-tdt-v2:...):
+    /// \brief /v1/audio/transcriptions on an ASR engine of its own (-a cohere-transcribe2:..., -a parakeet-tdt-v2/v3:...):
     ///        the same formats as Whisper's. Asr is CohereASR or ParakeetASR (the same result types and calls).
     template <class Asr>
     void handle_engine_transcription(Asr& engine, const std::string& tag, const json& request,
@@ -250,6 +255,7 @@ private:
                              std::function<void(AutoRouteOutcome, bool)> on_complete);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
+    void ensure_rerank_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
     void configure_chat_engine_parameters(AutoModel& engine, const json& request, bool signed_penalties,
                                           std::optional<bool> nested_think = std::nullopt,
@@ -293,7 +299,7 @@ private:
     /// \brief the --asr model when it is Cohere Transcribe (cohere-transcribe2:...): answers every transcription
     std::unique_ptr<CohereASR> cohere_asr_engine;
     std::string cohere_asr_tag;
-    /// \brief the --asr model when it is Parakeet-TDT (parakeet-tdt-v2:...): answers every transcription
+    /// \brief the --asr model when it is Parakeet-TDT (parakeet-tdt-v2:... or parakeet-tdt-v3:...): answers every transcription
     std::unique_ptr<ParakeetASR> parakeet_asr_engine;
     std::string parakeet_asr_tag;
 #endif
@@ -301,6 +307,12 @@ private:
     std::string current_embedding_tag;
     std::mutex embedding_mutex;
     bool embeddings_enabled = false;
+    /// \brief the served reranking model (flm serve <rerank tag>); rerank_engine views rerank_frontend
+    flm::frontend::FrontendPtr rerank_frontend;
+    Qwen3_Reranker* rerank_engine = nullptr;
+    std::string current_rerank_tag;
+    std::mutex rerank_mutex;
+    bool reranking_enabled = false;
     model_list& supported_models;
     ModelDownloader& downloader;
     std::mutex model_info_mutex;

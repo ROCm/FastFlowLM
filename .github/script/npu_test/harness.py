@@ -34,7 +34,9 @@ check of the server that one model per job covers, which runs once per job
 once the merge queue is live. The tier gates nothing on the install and
 full tiers, whose own selection (plan.py, the suites' install checks) is
 unchanged. A model the change adds (--required-models) runs every case,
-whatever its tier: its own pull request is where it is tested in full.
+whatever its tier: its own pull request is where it is tested in full. So
+does a case whose suite says the change touches what it runs
+(case.gate(changed=True)).
 --case-tiers off (the repository variable FLM_CASE_TIERS, the rollback
 switch) turns the selection off, and every tier runs every case its suites
 reach, as before tiers. A case other than core calls case.gate() first,
@@ -180,13 +182,16 @@ class Case:
         self.status = PASS
         self._started = 0.0
 
-    def gate(self) -> None:
+    def gate(self, changed: bool = False) -> None:
         """Ends the case, unrecorded, when this run does not select it.
 
         The first statement of every case that is not core: a with block
-        cannot skip its own body, so the case leaves it this way.
+        cannot skip its own body, so the case leaves it this way. changed:
+        the change touches what the case runs (the api suite's rules-only
+        auto server when test_auto_model.py changes), which selects it
+        whatever its tier, as a model the change adds does.
         """
-        if not self.ctx.selects(self.tier, self.suite, self.sensitive, self.model):
+        if not changed and not self.ctx.selects(self.tier, self.suite, self.sensitive, self.model):
             raise NotSelected(f"{self.tier} tier")
         if self.scope == "once" and self.ctx.once_only() and not self.ctx.added(self.model):
             key = (self.suite, self.name)
@@ -274,6 +279,9 @@ class Context:
         self.primary = primary
         # Suites that run every case whatever the tier (asr on --asr-full).
         self.full_suites: set[str] = set()
+        # API test modules the change touches (--api-modules): the api suite
+        # runs every case of theirs but the manual ones (suites/api.py).
+        self.api_modules: list[str] = []
         self.ran_once: set[tuple[str, str]] = set()
         self.deselected: list[dict] = []
         self.plan = plan
@@ -470,7 +478,8 @@ class Context:
             "seconds": round(seconds, 1),
             "counts": counts,
             "selection": {"sensitive": sorted(self.sensitive), "mq_live": self.mq_live,
-                          "primary": self.primary, "case_tiers": self.case_tiers},
+                          "primary": self.primary, "case_tiers": self.case_tiers,
+                          "api_modules": self.api_modules},
             "results": [asdict(r) for r in self.results],
             # The cases the tier left out (Case.gate), for a reader asking where one went.
             "deselected": self.deselected,
@@ -493,8 +502,16 @@ def render_markdown(report: dict) -> str:
         "",
     ]
     if report.get("deselected"):
-        lines[-2] += (f" {len(report['deselected'])} cases left to another tier "
-                      f"(results.json lists them).")
+        # The api suite's manual cases (src/test/openai_api_test) run in no CI
+        # job: counted on their own, so they do not read as the nightly's.
+        # deselected has a row per model; the counts are of distinct cases.
+        cases = {(d.get("suite"), d.get("case")): d.get("tier") for d in report["deselected"]}
+        manual = sum(1 for tier in cases.values() if tier == "manual")
+        tiered = len(cases) - manual
+        left = [f"{tiered} cases left to another tier"] if tiered else []
+        if manual:
+            left.append(f"{manual} manual cases no CI job runs")
+        lines[-2] += f" {' and '.join(left)} (results.json lists them)."
     notable = [r for r in report["results"] if r["status"] in (FAIL, WARN)]
     if notable:
         lines += ["| | Suite | Case | Model | Detail |", "|---|---|---|---|---|"]

@@ -970,6 +970,13 @@ static int run_flm(int argc, char* argv[]) {
                                   << parsed_args.model_tag << "` and POST /v1/embeddings");
             return 1;
         }
+        if ((parsed_args.command == "run" || parsed_args.command == "bench") &&
+            parsed_args.model_tag != "model-faker" &&
+            flm::catalog::is_rerank_model(availble_models.get_model_info(parsed_args.model_tag).second)) {
+            header_print("ERROR", parsed_args.model_tag << " is a reranking model: use `flm serve "
+                                  << parsed_args.model_tag << "` and POST /v1/rerank");
+            return 1;
+        }
         if ((parsed_args.command == "run" || parsed_args.command == "serve" || parsed_args.command == "bench") &&
             parsed_args.model_tag != "model-faker" &&
             flm::is_engine_asr_family(availble_models.get_model_info(parsed_args.model_tag).second
@@ -982,7 +989,7 @@ static int run_flm(int argc, char* argv[]) {
         if ((parsed_args.command == "serve" || parsed_args.command == "bench") &&
             parsed_args.model_tag != "model-faker") {
             const auto info = availble_models.get_model_info(parsed_args.model_tag).second;
-            if (!is_embedding_model(info)) {
+            if (!is_embedding_model(info) && !flm::catalog::is_rerank_model(info)) {
                 npu_device = resolve_model_load(parsed_args.model_tag, availble_models, parsed_args.backend)
                                  .prepare_device(nullptr, parsed_args.power_mode);
             }

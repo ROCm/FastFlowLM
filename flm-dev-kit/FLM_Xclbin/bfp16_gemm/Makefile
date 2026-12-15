@@ -16,6 +16,8 @@ IRON_ARGS := ${MODEL_TYPE}
 GLU ?= 0
 ifeq ($(GLU),1)
 KERNEL_ARGS += -DGEMM_GLU=1
+# the flat block loop (strip_pass_f) is ~80 bundles; the post-RA pipeliner gives up above II 60 by default
+PEANO_KARGS := -mllvm -aie-postpipeliner-maxii=140
 IRON_ARGS += --glu
 endif
 

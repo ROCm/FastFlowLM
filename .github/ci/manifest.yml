@@ -139,11 +139,13 @@ rules:
              ".github/workflows/model-extension-build.yml",
              ".github/actions/{detect-changes,install-package,lin-build,npu-test,win-build}/**",
              ".github/actions/devkit-{assemble-xclbins,build-lib-lin,build-lib-win,build-xclbins}/**",
+             ".github/actions/devkit-{build-lib-assemble,build-lib-check}/**",
              ".github/actions/devkit-{overlay-package,stage-apply,xclbin-plan}/**",
              ".github/script/ci/{aie_image_hash,changes,check_sampler_defaults,devkit_assemble_xclbins}.py",
              ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
              ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
-             ".github/script/ci/package_plan.py"], impact: workflow}
+             ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json}",
+             ".github/script/ci/{package_plan,reuse_main}.py"], impact: workflow}
   # No catch-all for .github/workflows/: a new workflow matches no rule
   # until it is named here or in the ci-unit rule above (one Build and Test
   # calls through uses: must be here; test_select checks the closure).
@@ -158,7 +160,7 @@ rules:
   - {paths: [".github/script/npu_test/suites/prefix_cache.py"], impact: suite, suites: [prefix_cache]}
   - {paths: [".github/script/npu_test/suites/api.py"], impact: suite, suites: [api]}
   - {paths: [".github/script/npu_test/suites/embedding.py"], impact: suite, suites: [embedding]}
-  - {paths: [".github/script/npu_test/suites/rerank.py"], impact: suite, suites: [rerank]}
+  - {paths: [".github/script/npu_test/suites/rerank.py"], impact: suite, suites: [rerank], families: [qwen3-reranker]}
   - {paths: [".github/script/npu_test/suites/decision.py", ".github/script/npu_test/assets/d3_goldens*.jsonl"],
      impact: suite, suites: [decision]}
   # The shutdown suite runs on Test Windows HIPEP only (also: hipep).
@@ -182,6 +184,7 @@ rules:
 
   # The src/test programs: the NPU suites read a few (NPU_TEST_INPUTS),
   # cpu-tests.yml builds and runs the rest.
+  - {paths: ["src/test/openai_api_test/test_rerank.py"], impact: suite, suites: [rerank], families: [qwen3-reranker]}
   - {paths: ["src/test/{openai_api_test,openai_usage}/**"], impact: suite, suites: [api]}
   - {paths: ["src/test/d3_video/fixtures/**"], impact: family, families: [d3]}
   - {paths: ["src/test/{model_extension_gemma4e,model_extension_consumer}/**"], impact: suite, suites: [chat]}
@@ -209,7 +212,7 @@ rules:
 
   # One family's code (changes.py SUBSYSTEMS, ENGINES, CORE_FAMILIES).
   - {paths: ["src/{common,include}/cohere_asr/**"], impact: family, families: [cohere-transcribe2]}
-  - {paths: ["src/{common,include}/parakeet_tdt/**"], impact: family, families: [parakeet-tdt-v2]}
+  - {paths: ["src/{common,include}/parakeet_tdt/**"], impact: family, families: [parakeet-tdt-v2, parakeet-tdt-v3]}
   - {paths: ["src/{common,include}/AutoEmbeddingModel/**", "src/include/embedding_model.hpp"],
      impact: family, families: [embed-gemma]}
   - {paths: ["src/{common,include}/{decision,AutoDecisionModel}/{d1_,d1o_}**", "src/include/models/d1/**"],
@@ -287,7 +290,7 @@ also:
              ".github/script/npu_test/suites/{chat,api,shutdown}.py", ".github/script/npu_test/console.py",
              ".github/script/npu_test/assets/{vision/**,test_image1.jpg}", "src/test/{openai_api_test,openai_usage}/**",
              "src/schemas/**", "src/cmake/FastFlowLMModelExtension*.cmake", "src/cmake/FastFlowLMModelExtension*.cmake.in"],
-     unless: ["src/{common,include}/AutoModel/modeling_**"], add: [hipep]}
+     unless: ["src/{common,include}/AutoModel/modeling_**", "src/test/openai_api_test/test_rerank.py"], add: [hipep]}
   # The harness at any depth, bar the suites, assets and tools (the suites
   # Test Windows HIPEP runs are named above).
   - {paths: [".github/script/npu_test/**"], unless: [".github/script/npu_test/{suites,assets,tools}/**"],
@@ -318,12 +321,14 @@ also:
   - {paths: ["src/server/{rest_handler,server,server_routes}.cpp"], add: [asr-lines]}
   # The CI that decides and runs the dev-kit jobs: every dev-kit area
   # (DEVKIT_CI); the part of it that builds the engines (ENGINE_BUILD_CI).
+  # build-and-test.yml only when its dev-kit view changed (ci_select.py
+  # calls changes.bat_devkit_change; a path rule cannot say which job).
   - {paths: [".github/workflows/build-and-test.yml", ".github/workflows/devkit-*.yml",
              ".github/actions/{detect-changes,devkit*}/**", ".github/script/ci/**"],
      unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**"], add: [devkit-ci]}
   - {paths: [".github/workflows/devkit-engines.yml", ".github/actions/devkit-build-lib-*/**",
-             ".github/script/ci/{devkit_symbol_clash.py,setup_windows_deps.ps1}", ".github/windows-deps/**"],
-     add: [engine-build-ci]}
+             ".github/script/ci/{devkit_symbol_clash.py,devkit_engine_shards.py,devkit_engine_seconds.json}",
+             ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [engine-build-ci]}
   # Product files the dev kit builds from (DEVKIT_FROM_PRODUCT). A library
   # an engines.json unit builds is the dev kit's output, not an input.
   - {paths: ["src/lib/xrt/{libaiebu.a,aiebu_static.lib}"], add: [devkit-link],
@@ -429,6 +434,32 @@ switches:
     observe_until: "2026-12-28"
     delete_by: "2027-01-11"
     owner: zaneni6
+  # devkit-engines.yml's most engine shards per build, overriding
+  # devkit_engine_shards.py's ENGINE_SHARDS (unset) without a pull request;
+  # "1" builds each runtime in one job, as before the shards. activated is
+  # a placeholder: move it, observe_until and delete_by to the day the
+  # shards merge (+14, +28 days).
+  CI_ENGINE_SHARDS:
+    values: [unset, "1"]
+    default: unset
+    legacy: "1"
+    activated: "2026-12-15"
+    observe_until: "2026-12-29"
+    delete_by: "2027-01-12"
+    note: "any whole number 1-16 (devkit_engine_shards.py MAX_SHARDS_LIMIT); unset: ENGINE_SHARDS"
+    owner: zaneni6
+  # A pull request no package is built from tests main's packages (changes
+  # build: false; build-and-test.yml "Find main's packages"); "off" builds
+  # its own, as before. Merged on 2026-12-15 with the variable off; turned
+  # on with the canary #1432 (passed: run 49448963274).
+  CI_REUSE_MAIN_PACKAGES:
+    values: ["off", "on"]
+    default: "off"
+    legacy: "off"
+    activated: "2026-12-15"
+    observe_until: "2026-12-29"
+    delete_by: "2027-01-12"
+    owner: zaneni6
   CI_MQ_LIVE:
     values: ["false", "true"]
     default: "false"
@@ -437,8 +468,9 @@ switches:
     observe_until: null
     delete_by: null
     # Not a dual path until the merge queue goes live: "false" keeps today's
-    # pull request coverage.
-    note: "dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    # pull request coverage. What "true" changes is in build-and-test.yml
+    # ("Merge queue" at the top); test_merge_queue.py holds it per event.
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job; a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
     owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.
@@ -449,3 +481,4 @@ variables:
   AUTO_LABEL_LIVE: "lets the issue labeller (auto-label.yml) write labels; outside Build and Test"
   AUTO_LABEL_MODEL: "the model the issue labeller asks; a setting"
   DEVKIT_AUTO_SWAP_MERGE_METHOD: "how devkit-auto-swap.yml merges a swap commit; a setting"
+  CI_MQ_RUNNER_LABEL: "the runner label a merge queue entry's Linux and Windows NPU test jobs ask for instead of sweep (ci-mq: the reserved runners); a tuning knob, unset until those runners carry it, and they carry it (and drop sweep) no earlier than the day the queue is required: nothing else asks for ci-mq"

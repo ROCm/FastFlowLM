@@ -205,6 +205,19 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `layer.xclbin` | `xclbins-generic_decoding_layer_QWEN3_4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
 
+#### `qwen3-reranker:8b` → `Qwen3-Reranker-8B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4` | Peano |
+| `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
+| `dequant_mm_bfp.xclbin` | `xclbins-Qwen3_Reranker_dequant_mm_bfp_QWEN3_8B` | Peano |
+| `layer.xclbin` | `xclbins-generic_decoding_layer_QWEN3_8B` | Peano |
+| `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+
+`dequant_mm_bfp.xclbin` runs the prefill projections (K1); `dequant.xclbin` and `mm.xclbin` serve the old prefill path
+behind `FLM_RERANK_NO_K1=1`.
+
 #### `qwen3vl-it:4b` → `Qwen3-VL-4B-Instruct-NPU2`
 
 | Kernels | Artifacts | Compiler |
@@ -1085,6 +1098,20 @@ on the host unless `PARAKEET_ENCODER=npu`, and the NPU decoder uses path (b) on 
 
 The engine has `block_fused`'s RTP address built in (every core at 64000, the lock's
 `xclbins-parakeet_tdt_block_fused_g1` stanza); `dec_loop` has no RTP buffers.
+
+#### `parakeet-tdt-v3:0.6b` → `Parakeet-TDT-0.6B-v3-NPU2`
+
+The same engine and encoder as v2 (the encoder's shapes are v2's): `block_fused.xclbin` is the same artifact. v3's
+joint head (8198 outputs, 25 European languages) does not fit v2's resident head, so on Linux XRT the greedy TDT loop
+runs on `dec_loop_v3.xclbin` (path E' only): tokens 0..1023, the blank and the durations stay resident as in v2, and
+the rows of tokens 1024..8191 are streamed from DDR to 15 of the cores every step. It is built by the same
+`parakeet_tdt/dec_loop` unit as v2's two xclbins. `PARAKEET_DECODER=host` keeps the loop on the host; on HRX and
+Windows it runs on the host.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `block_fused.xclbin` | `xclbins-parakeet_tdt_block_fused_g1` | Peano |
+| `dec_loop_v3.xclbin` | `xclbins-parakeet_tdt_dec_loop_g1` | Peano |
 
 ### Whisper
 

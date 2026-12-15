@@ -293,10 +293,12 @@
     },
     "parakeet_tdt_npu": {
       "families": [
-        "parakeet-tdt-v2"
+        "parakeet-tdt-v2",
+        "parakeet-tdt-v3"
       ],
       "models": [
-        "parakeet-tdt-v2:0.6b"
+        "parakeet-tdt-v2:0.6b",
+        "parakeet-tdt-v3:0.6b"
       ],
       "uses": []
     },
@@ -390,6 +392,15 @@
         "qwen3-it:4b",
         "qwen3-tk:4b",
         "deepseek-r1-0528:8b"
+      ],
+      "uses": []
+    },
+    "qwen3_rerank_npu": {
+      "families": [
+        "qwen3-reranker"
+      ],
+      "models": [
+        "qwen3-reranker:8b"
       ],
       "uses": []
     },

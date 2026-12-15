@@ -33,6 +33,7 @@
 #include "models/qwen2/flm/aie2p/qwen2_npu.hpp"
 #include "models/qwen2vl/flm/aie2p/qwen2vl_npu.hpp"
 #include "models/qwen3/flm/aie2p/qwen3_npu.hpp"
+#include "models/qwen3_rerank/flm/aie2p/qwen3_rerank_npu.hpp"
 #if defined(FLM_NPU_AIE4)
 #include "models/qwen3_5vl/flm/aie4/qwen3_5vl_npu.hpp"
 #else
@@ -56,6 +57,7 @@
 #endif
 #if defined(FLM_ENABLE_CORE)
 #include "models/gemma4/core/npu3/gemma4_core_backend.hpp"
+#include "models/hunyuan/core/npu3/hunyuan_core_backend.hpp"
 #include "models/lfm2/core/npu3/lfm2_core_backend.hpp"
 #include "models/llama/core/npu3/llama_core_backend.hpp"
 #include "models/phi4/core/npu3/phi4_core_backend.hpp"
@@ -96,6 +98,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_npu>(registry, "qwen3");
     RegisterFlm<qwen3_npu>(registry, "qwen3-it");
     RegisterFlm<qwen3_npu>(registry, "qwen3-tk");
+    RegisterFlm<qwen3_rerank_npu>(registry, "qwen3-reranker");
     RegisterFlm<qwen3vl_npu>(registry, "qwen3vl");
     RegisterFlm<qwen3vl_flash>(registry, "qwen3vl-flash");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", "qwen3_5vl_npu_aie4");
@@ -175,6 +178,9 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("lfm2", flm::backend::kCoreBackendId,
                               flm::lfm2::core_factory(),
                               flm::lfm2::core_traits());
+    registry.register_backend("hunyuan", flm::backend::kCoreBackendId,
+                              flm::hunyuan::core_factory(),
+                              flm::hunyuan::core_traits());
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
     registry.register_backend("qwen3.5", flm::backend::kOgaHipepBackendId,

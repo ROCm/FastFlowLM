@@ -15,12 +15,15 @@ Three kinds:
 
 The checks against the repository's paths (every path has a rule, every
 rule is reached, every path decides as changes.py does, the facets, Build
-and Test's CI is never outside) are skipped with FLM_CI_SELECTOR_TESTS=quick,
-which Build and Test sets when the selector side (the manifest, ci_select.py,
-platform_hunks.py, this file, the fixtures) did not change. While the
-selector runs in shadow, a pull request that only changes changes.py or adds
-a path somewhere new is not held up by the manifest: the shadow summary shows
-the difference, and the manifest catches up. At the cutover they become
+and Test's CI is never outside, the hunk golden, the Windows-inert paths,
+whole-file Windows sources have a path rule, no new derived macro) are
+skipped with FLM_CI_SELECTOR_TESTS=quick, which Build and Test sets when the
+selector side (the manifest, ci_select.py, platform_hunks.py, this file, the
+fixtures) did not change, and on a run with no base. While the selector runs
+in shadow, a pull request that only changes changes.py or adds a path
+somewhere new is not held up by the manifest: the step "Manifest selector
+drift" runs them on every run and only warns, the shadow summary shows the
+difference, and the manifest catches up. At the cutover they become
 mandatory again. FLM_CI_GOLDEN_GIT=1 adds the real-diff
 replay of both selectors' whole decision (minutes; by hand).
 """
@@ -98,9 +101,12 @@ class Shared:
 
 def both(files: list) -> tuple:
     s = Shared.load()
-    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs).outputs()
-    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs).outputs()
-    return legacy, ours
+    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs)
+    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs)
+    # As a pull request's run, the one event whose build output depends on
+    # the files.
+    legacy.pull_request = ours.pull_request = True
+    return legacy.outputs(), ours.outputs()
 
 
 class Coverage(unittest.TestCase):
@@ -173,6 +179,7 @@ class Coverage(unittest.TestCase):
         # What a few paths are, as the manifest's comments say.
         expect = {
             "docs/index.md": "docs",
+            ".github/ci/MERGE_QUEUE.md": "docs",                 # the merge queue runbook: no CI reads it
             ".github/script/devkit-bench/README.md": "bench-ci",
             ".github/script/ci/ci_alert.py": "ci-unit",          # #1402: only ci-alert.yml runs it
             ".github/script/ci/ci_select.py": "ci-unit",
@@ -368,7 +375,8 @@ class GitGolden(unittest.TestCase):
                      "origin/fix/dflash-seeded-deterministic-guard")
 
     def compare(self, base: str, head: str, swap_verified: str) -> dict:
-        args = SimpleNamespace(base=base, head=head, files=None, repo=REPO, swap_verified=swap_verified)
+        args = SimpleNamespace(base=base, head=head, files=None, repo=REPO, swap_verified=swap_verified,
+                               event="pull_request")
         inp = ci_select.gather(args)
         ours, _, _ = ci_select.select_outputs(inp, Shared.load().manifest)
         legacy = ci_select.legacy_outputs(inp)
@@ -441,6 +449,7 @@ class ManifestData(unittest.TestCase):
         for entry in entries:
             self.assertEqual(set(entry), {"case", "models", "variants", "owner", "issue", "expires"})
 
+    @slow
     def test_windows_inert(self):
         m = self.s.manifest
         for path in ("docs/setup.ps1", "src/inno/flm.iss", "src/Makefile", "src/test/phi4_core/run.ps1",
@@ -454,6 +463,7 @@ class ManifestData(unittest.TestCase):
                 for rx, _ in m.windows_paths:
                     self.assertFalse(rx.match(f), f"{f} is both inert and a Windows path")
 
+    @slow
     def test_whole_file_windows_sources_have_path_rules(self):
         # E8: a source that is (nearly) all Windows-only code changes Windows
         # above or below its guard too, which no hunk shows: it needs a path
@@ -474,6 +484,7 @@ class ManifestData(unittest.TestCase):
         self.assertEqual(missing, [], f"(nearly) all Windows-only code: add these to overlays.windows.paths "
                                       f"of {SHADOW}")
 
+    @slow
     def test_no_new_derived_macros(self):
         # E10: a macro #defined only in Windows code and tested later counts
         # as Windows. None exists today; a new one should be looked at.

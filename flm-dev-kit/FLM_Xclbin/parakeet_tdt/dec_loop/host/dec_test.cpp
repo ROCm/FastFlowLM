@@ -88,7 +88,8 @@ int main(int argc, char** argv) {
                 host.pick(hl.data(), t1, d1);
                 host.pick(lg.data() + k * NO, t2, d2);
                 top1 += t1 == t2;
-                for (int i = 0; i < NO; i++) cw = std::max(cw, (double)std::fabs(hl[i] - lg[k * NO + i]));
+                for (int i = 0; i < NO; i++)   // v3: the streamed tokens other than the best come back as -inf
+                    if (std::isfinite(lg[k * NO + i])) cw = std::max(cw, (double)std::fabs(hl[i] - lg[k * NO + i]));
                 if (tok[k] != cfg.blank) host.predict(st, tok[k]);
             }
             steps += (int)tv.size();

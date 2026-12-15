@@ -1084,6 +1084,11 @@ void test_every_shipped_entry_has_a_capability_record() {
                 TEST_REQUIRE(words == std::vector<std::string>{"embedding"});
                 continue;
             }
+            if (flm::catalog::is_rerank_model(entry)) {
+                TEST_REQUIRE(record.rerank && !record.completion);
+                TEST_REQUIRE(words == std::vector<std::string>{"rerank"});
+                continue;
+            }
             if (flm::is_transcription_only_family(kind)) {
                 TEST_REQUIRE(record.audio && !record.completion && !record.tools);
                 continue;

@@ -15,7 +15,7 @@ public mlir-aie Python API ("IRON Python", "IRON's object FIFOs"), so only the
 forms that mean the repository are. Prints "check_internal_refs: error:
 <path>:<line>: <pattern>: <text>" per hit and exits 1 when there is one.
 
-Standard library and git only. Run by build-and-test.yml's changes job on
+Standard library and git only. Run by build-and-test.yml's ci-checks job on
 every event; its tests are test_check_internal_refs.py.
 """
 

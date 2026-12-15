@@ -1,4 +1,13 @@
 # The prebuilt NPU engines in src/lib are named like build output (*.so, *.a),
-# which dpkg-source leaves out of a source package by default, so only the git
-# metadata is left out.
+# which dpkg-source leaves out of a source package by default. So this list
+# replaces the default one: it leaves out the git metadata and what a build in
+# the tree adds, the CMake build tree and the files debhelper writes. A
+# directory named build exists only as build output.
 tar-ignore = .git
+tar-ignore = build
+tar-ignore = debian/fastflowlm
+tar-ignore = debian/cargo-home
+tar-ignore = debian/.debhelper
+tar-ignore = debian/debhelper-build-stamp
+tar-ignore = debian/*.substvars
+tar-ignore = debian/*.debhelper.log

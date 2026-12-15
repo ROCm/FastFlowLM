@@ -169,16 +169,26 @@ def half_closed_chat(api: Api, *, stream: bool, queued: bool) -> None:
             expect(tokens == 16, f"half-close truncated the reply to {tokens} tokens")
 
 
-@case(tier="full", sensitive=("os",))
+@case(tier="manual", sensitive=("os",))
 def write_half_close_idle(api: Api) -> None:
+    """A write half-close on an idle request still gets its reply.
+
+    Manual: needs a server started with --allow-request-half-close, and
+    FLM_TEST_ALLOW_REQUEST_HALF_CLOSE=1.
+    """
     if os.getenv("FLM_TEST_ALLOW_REQUEST_HALF_CLOSE") != "1":
         raise flm_api.Skip("requires --allow-request-half-close")
     for stream in (True, False):
         half_closed_chat(api, stream=stream, queued=False)
 
 
-@case(tier="full", sensitive=("os",))
+@case(tier="manual", sensitive=("os",))
 def write_half_close_queued(api: Api) -> None:
+    """A write half-close on a queued request still gets its reply.
+
+    Manual: needs a server started with --allow-request-half-close, and
+    FLM_TEST_ALLOW_REQUEST_HALF_CLOSE=1.
+    """
     if os.getenv("FLM_TEST_ALLOW_REQUEST_HALF_CLOSE") != "1":
         raise flm_api.Skip("requires --allow-request-half-close")
     endpoint = api.url.removesuffix("/v1/chat/completions")

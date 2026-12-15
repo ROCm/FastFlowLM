@@ -125,7 +125,7 @@ cmake --build build --config Release --parallel
 ```
 
 For a build without any audio code (no audio decoders, no FFT, no Whisper,
-Qwen3-ASR or Cohere Transcribe, no run-time FFmpeg loading), use the `windows-text-only` preset,
+Qwen3-ASR, Cohere Transcribe or Parakeet-TDT, no run-time FFmpeg loading), use the `windows-text-only` preset,
 which is `windows-ninja` with `FLM_ENABLE_AUDIO=OFF`. It builds into
 `src\build_text_only`:
 

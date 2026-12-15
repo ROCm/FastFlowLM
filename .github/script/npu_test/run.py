@@ -70,7 +70,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "every job; after, only with --primary-variant (default: "
                              "$CI_MQ_LIVE, else false).")
     parser.add_argument("--primary-variant", action="store_true",
-                        help="This job is the primary variant (Linux XRT), which runs the "
+                        help="This job is a primary variant (Linux XRT; Windows HIPEP for "
+                             "its backend), which runs the "
                              "variant cases on the pr tier once the merge queue is live.")
     # The rollback switch of the case tiers (registered switch FLM_CASE_TIERS:
     # values off|on, default on, legacy off; observed for two weeks from the
@@ -80,6 +81,14 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="off runs every case on the pr tier too, as before the case "
                              "tiers: the rollback switch, the repository variable "
                              "FLM_CASE_TIERS (default: $FLM_CASE_TIERS, else on).")
+    parser.add_argument("--api-modules", default="",
+                        help="Comma-separated API test modules the change adds or edits "
+                             "(changes.py api_modules): on the pr tier the api suite runs "
+                             "every case of theirs but the manual ones, whatever its tier.")
+    parser.add_argument("--families-only", action="store_true",
+                        help="On the pr tier, test the touched families (--families) and the "
+                             "required models alone: not one model of every family, nor the "
+                             "api suite's fixed models (changes.py families_only).")
     parser.add_argument("--required-models", default="",
                         help="Comma-separated model ids the change adds (with --backend: "
                              "gives new weights). Every tier tests them, they are downloaded "
@@ -201,7 +210,8 @@ def main(argv=None) -> int:
     only = [m.strip() for m in args.models.split(",") if m.strip()] or None
     required = [m.strip() for m in args.required_models.split(",") if m.strip()]
     plan = Plan(catalog, args.tier, families, only_models=only, backend=args.backend,
-                required=required, host_os="windows" if os.name == "nt" else "linux")
+                required=required, host_os="windows" if os.name == "nt" else "linux",
+                families_only=args.families_only)
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,
@@ -213,16 +223,24 @@ def main(argv=None) -> int:
         # A change to speech recognition runs every asr case, the full tier's too.
         ctx.full_suites.add("asr")
     ctx.asr_expected_key = args.asr_expected_key
+    ctx.api_modules = [m.strip() for m in args.api_modules.split(",") if m.strip()]
 
     print(f"{args.label}: {args.tier} tier, {len(catalog)} catalog models, "
           f"suites: {', '.join(names)}" + (f", touched families: {', '.join(families)}"
                                            if families else "")
           + (f", sensitive: {', '.join(args.sensitive)}" if args.sensitive else "")
           + (", merge queue live" if args.mq_live == "true" else "")
+          + (", touched families only" if plan.families_only else "")
           + (", primary variant" if args.primary_variant else "")
           + (", case tiers off" if args.case_tiers == "off" else "")
+          + (f", API modules in full: {', '.join(ctx.api_modules)}" if ctx.api_modules else "")
           + (f", backend: {args.backend}" if args.backend else "")
           + (f", new models: {', '.join(required)}" if required else ""))
+    if plan.families_only and catalog and not plan.planned(names):
+        # A green run with no case is not coverage: say why it tests nothing (a
+        # family with no NPU model, e.g. an oga-hipep-only template family).
+        print(f"{args.label}: touched families only, and no NPU model in them "
+              f"({', '.join(families) or 'none'}): no suite has a model to test")
     try:
         if catalog_error:
             print(catalog_error)

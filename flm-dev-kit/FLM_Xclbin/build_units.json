@@ -983,6 +983,14 @@
         "xclbins-Qwen3_8_vision_mm"
       ]
     },
+    "Qwen3_Reranker/dequant_mm_bfp": {
+      "model_types": [
+        "QWEN3_8B"
+      ],
+      "artifacts": [
+        "xclbins-Qwen3_Reranker_dequant_mm_bfp_QWEN3_8B"
+      ]
+    },
     "Qwen4/decode_layer": {
       "model_types": [],
       "artifacts": [
