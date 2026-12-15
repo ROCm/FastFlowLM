@@ -18,6 +18,7 @@
 #include <cstring>
 #include <future>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -41,6 +42,11 @@ namespace ov = q4m_overlay;
 namespace xq = q4m_xbfp;
 using clk = std::chrono::steady_clock;
 using product = npu_decode::product;
+#ifdef FLM_USE_HRX
+using run_t = hrx::run;
+#else
+using run_t = xrt::run;
+#endif
 
 constexpr int OP_NONE = -1;   // the array's configuration is unknown: the next run switches in full
 // the configuration a run leaves for the next: its op's, but unknown where the runtime may load the overlay again
@@ -321,6 +327,22 @@ struct npu_prefill::Impl {
     // up's second run, Q4M_EXP_SPLIT)
     std::unique_ptr<npu_app> exp_gu, exp_gu2, exp_dn;
     std::unique_ptr<npu_attn> at;   // the dense attention (null: on the host)
+    // the switch back from the attention's hw_context (Q4M_ATTN_PRESW): a run of one RTP write (every run's header
+    // writes it), started by attn(), waited for by the next run
+    std::unique_ptr<npu_app> pre_app;
+    std::unique_ptr<buffer<u16>> pre_bo;
+    std::optional<run_t> pre;
+    void pre_wait() {
+        if (!pre) return;
+        try {
+            const ert_cmd_state st = pre->wait();
+            if (st != ERT_CMD_STATE_COMPLETED) std::fprintf(stderr, "qwen4_moe prefill: switch run ended with state %d\n", (int)st);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "qwen4_moe prefill: switch run: %s\n", e.what());
+        }
+        pre.reset();
+    }
+    ~Impl() { pre_wait(); }
     // the PLE block's key | value matrices as one Q8_0 round (null: on the host), its x and y
     std::unique_ptr<buffer<u8>> ple_w;
     npu_decode::dense_units ple_u;
@@ -469,6 +491,7 @@ struct npu_prefill::Impl {
     template <typename App>
     void run(prof_cat cat, double ops, int op, App app, buffer<u16>& y, buffer<u16>& x, buffer<u8>& w) {
         auto t0 = clk::now();
+        pre_wait();
         npu_app& a = app(configured);
         pf[cat].prep_ms += ms_since(t0);
         t0 = clk::now();
@@ -744,13 +767,43 @@ npu_prefill::~npu_prefill() = default;
 
 void npu_prefill::begin() { p_->configured = OP_NONE; }
 
+namespace {
+// fewer rows: the host's attention is about as fast (Q4M_NPU_ATTN_MIN)
+int attn_min_t() {
+    static const int v = std::getenv("Q4M_NPU_ATTN_MIN") ? std::atoi(std::getenv("Q4M_NPU_ATTN_MIN")) : 256;
+    return v;
+}
+bool attn_presw() {
+    static const bool v = [] { const char* e = std::getenv("Q4M_ATTN_PRESW"); return !e || std::atoi(e) != 0; }();
+    return v;
+}
+}  // namespace
+
+void npu_prefill::attn_ahead(int T) {
+    Impl& P = *p_;
+    if (!P.at || T < attn_min_t() || !attn_presw()) return;
+    P.configured = OP_NONE;
+    P.at->pre_switch();
+}
+
 bool npu_prefill::attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) {
     Impl& P = *p_;
-    // fewer rows: the host's is about as fast (Q4M_NPU_ATTN_MIN)
-    static const int min_t = std::getenv("Q4M_NPU_ATTN_MIN") ? std::atoi(std::getenv("Q4M_NPU_ATTN_MIN")) : 256;
-    if (!P.at || T < min_t) return false;
+    if (!P.at || T < attn_min_t()) return false;
     P.configured = OP_NONE;   // another hw_context runs: the overlay's next run switches in full
-    return P.at->run(qf, kc, vc, P0, T, o);
+    if (!attn_presw()) return P.at->run(qf, kc, vc, P0, T, o);
+    return P.at->run(qf, kc, vc, P0, T, o, [&P] {
+        if (!P.pre_app) {
+            P.pre_app = std::make_unique<npu_app>(P.am->create_app());
+            use_elf_writer(*P.pre_app);
+            P.pre_bo = std::make_unique<buffer<u16>>(P.pre_app->create_bo_buffer<u16>(1024));
+            npu_sequence* seq = P.pre_app->seq();
+            seq->clear_cmds();
+            ov::write_reg(seq, 2, 0, ov::RTP_ADDR + 4 * ov::RTP_SWITCHED, 1);
+            seq->cmds2seq();
+        }
+        P.pre.emplace(P.pre_app->create_run(*P.pre_bo, *P.pre_bo, *P.pre_bo));
+        P.pre->start();
+    });
 }
 
 void npu_prefill::hc(int il, int mixer, const float* xn, int T, float* gate) {

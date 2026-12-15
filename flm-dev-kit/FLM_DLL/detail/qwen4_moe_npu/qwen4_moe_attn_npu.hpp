@@ -7,6 +7,7 @@
 ///        run of the array, 256 query rows per round), 16 q heads over 2 kv heads. The gate stays on the host.
 ///        Q4M_NPU_ATTN=0: the host's attention
 #pragma once
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -26,7 +27,11 @@ public:
 
     /// \brief o[t][QD] (t < T) = gate * softmax(q k^T / 16) v over keys 0 .. P0 + t of the bf16 caches kc, vc
     ///        ([P0 + T][KVD]); qf: [T][2 QD] (q normed and rotated | gate). false: not run (o untouched)
-    bool run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o);
+    ///        done (if set): called once the device's run completed, before the host reads its output
+    bool run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o, const std::function<void()>& done = {});
+    /// \brief start a run of one register write (the next run rewrites it): the hw_context switch happens meanwhile;
+    ///        run() waits for it
+    void pre_switch();
 
     /// \brief env Q4M_NPU_ATTN (default on)
     static bool on();

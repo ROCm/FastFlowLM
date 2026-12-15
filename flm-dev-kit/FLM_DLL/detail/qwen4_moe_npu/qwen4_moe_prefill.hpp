@@ -51,6 +51,9 @@ public:
     /// \brief the attention kernel (attn_bfp16c.xclbin beside the overlay; qwen4_moe_attn_npu.hpp), on another
     ///        hw_context: the next product switches in full
     bool attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) override;
+    /// \brief Q4M_ATTN_PRESW (default 1): the switch to the attention's hw_context starts now (a run of one register
+    ///        write), during the host's steps before attn(); attn() starts the switch back the same way
+    void attn_ahead(int T) override;
     /// \brief the PLE block's key | value products as one sx run of their Q8_0 copy (made at construction; the bf16
     ///        matrices rounded per 32 columns), from Q4M_PLE_NPU_MIN tokens (default 256). Q4M_PLE_NPU=0: on the host
     bool ple_on(int T) const override;

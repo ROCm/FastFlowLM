@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
+#include <optional>
 #include <stdexcept>
 
 #include "npu_utils/npu_utils.hpp"
@@ -20,6 +21,12 @@
 
 namespace q4m {
 namespace {
+
+#ifdef FLM_USE_HRX
+using run_t = hrx::run;
+#else
+using run_t = xrt::run;
+#endif
 
 // the kernel's RTPs (FLM_Xclbin/rtp_addresses.lock.txt, Qwen3_5/gated_attention_prefill_chunked)
 constexpr uint32_t RTP_L_BEGIN = 64256, RTP_L_END = 64288, RTP_WINDOW = 64320;
@@ -90,6 +97,22 @@ struct npu_attn::Impl {
     int q_rows = 0, kv_rows = 0;            // the buffers' rows (q: per head; kv: per part and kv head)
     int seq_begin = -1, seq_rows = -1, seq_kv = -1;
     bool failed = false;
+    // pre_switch(): its app (one write of RTP_WINDOW, which every run writes), a buffer for its arguments, the run
+    std::unique_ptr<npu_app> pre_app;
+    std::unique_ptr<buffer<u16>> pre_bo;
+    std::optional<run_t> pre;
+
+    ~Impl() { pre_wait(); }
+    void pre_wait() {
+        if (!pre) return;
+        try {
+            const ert_cmd_state st = pre->wait();
+            if (st != ERT_CMD_STATE_COMPLETED) std::fprintf(stderr, "qwen4_moe: prefill attention switch run ended with state %d\n", (int)st);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "qwen4_moe: prefill attention switch run: %s\n", e.what());
+        }
+        pre.reset();
+    }
 
     /// \brief the run's sequence (the kernel's host/seq_gen.hpp; q head h reads kv head h / (NH / NKV))
     void gen_seq(int L_begin, int L) {
@@ -154,7 +177,22 @@ npu_attn::npu_attn(npu_xclbin_manager& mgr, const std::string& xclbin) : p_(std:
 
 npu_attn::~npu_attn() = default;
 
-bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) {
+void npu_attn::pre_switch() {
+    Impl& P = *p_;
+    if (P.failed || P.pre) return;
+    if (!P.pre_app) {
+        P.pre_app = std::make_unique<npu_app>(P.am->create_app());
+        P.pre_bo = std::make_unique<buffer<u16>>(P.pre_app->create_bo_buffer<u16>(1024));
+        npu_sequence* seq = P.pre_app->seq();
+        seq->clear_cmds();
+        seq->rtp_write(get_tile(2, 0), RTP_WINDOW, MAX_ROWS);
+        seq->cmds2seq();
+    }
+    P.pre.emplace(P.pre_app->create_run(*P.pre_bo, *P.pre_bo, *P.pre_bo));
+    P.pre->start();
+}
+
+bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o, const std::function<void()>& done) {
     Impl& P = *p_;
     if (P.failed || T <= 0) return false;
     static const bool prof = std::getenv("Q4M_ATTN_PROF") != nullptr;
@@ -231,6 +269,7 @@ bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T,
     }
     P.qb->sync_to_device_bytes((size_t)NH * L * ROW_B);
     P.kvb->sync_to_device();
+    P.pre_wait();
     lap(2);
     const ert_cmd_state st = P.app->run_for_state(*P.ob, *P.qb, *P.kvb);
     lap(3);
@@ -239,6 +278,7 @@ bool npu_attn::run(const float* qf, const u16* kc, const u16* vc, int P0, int T,
         P.failed = true;
         return false;
     }
+    if (done) done();
     P.ob->sync_from_device_bytes((size_t)T * QD * sizeof(u16));
     const u16* const y = P.ob->data();
     par_for(T, [&](int t) {

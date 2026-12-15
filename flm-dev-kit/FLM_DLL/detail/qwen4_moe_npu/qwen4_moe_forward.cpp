@@ -1443,6 +1443,8 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         qmm({{L.q, x, D, T, qf, 2 * QD}, {L.k, x, D, T, kk, KVD}, {L.v, x, D, T, vv, KVD}});
     }
     sp.lap("at_in");
+    // the device's attention to come (its first token dense, see below): it may get ready during the host's steps
+    if (mm && T > 1 && (P0 + 1) / IDX_POOL <= IDX_TOPK && !std::getenv("Q4M_ATTN_HEADS")) mm->attn_ahead(T);
     // the indexer's raw keys straight into the cache
     dense_mm(s.idx_raw[a].data() + (size_t)P0 * IDX_DH, L.idx_k, IDX_DH, D, x, T);
     sp.lap("at_idxk");
