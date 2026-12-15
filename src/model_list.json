@@ -174,8 +174,8 @@
             "1.8b-q4g32": {
                 "supported_platforms": ["dev04"],
                 "name": "Hy-MT3-1.8B-Q4_G32",
-                "url": "https://huggingface.co/amd/Hy-MT3-1.8B-Q4_G32-GGUF/resolve/main",
-                "file_url": "https://huggingface.co/api/models/amd/Hy-MT3-1.8B-Q4_G32-GGUF/tree/main",
+                "url": "https://huggingface.co/amd/Hy-MT3-1.8B-Q4_G32-GGUF/resolve/6935a160dfaebc7ebf67de3e5941680874b931e9",
+                "file_url": "https://huggingface.co/api/models/amd/Hy-MT3-1.8B-Q4_G32-GGUF/tree/6935a160dfaebc7ebf67de3e5941680874b931e9",
                 "use_hf_token": true,
                 "size": 1573591200,
                 "flm_min_version": "1.0.16",
