@@ -2441,8 +2441,12 @@ jobs:
   # baseline comparison. Nightly, devkit-bench-nightly below. Not on
   # pushes, other dispatches or a release. Gated as the NPU test jobs
   # (npu-gate, npu-approve: devkit-bench implies devkit-stage or a catalog
-  # change, so npu-approve already asks for it). Waits for the portable
-  # test jobs, so the benches do not take the sweep runners from them. The
+  # change, so npu-approve already asks for it). Starts once the builds and
+  # the staging are done, beside the portable test jobs, not after them: the
+  # benches read the packages, not the tests' results, and on a bench pull
+  # request they are the run's longest jobs, so waiting cost the whole test
+  # time (#1470: 35-42 min). Each runner runs one job, so a bench never
+  # shares a machine with a test. The
   # resolve job inside decides per runtime from the build results passed
   # here; a failed
   # build leaves its runtime out. summary's Dev-kit checks fails a pull
@@ -2466,10 +2470,6 @@ jobs:
       - build-win-xrt
       - build-win-hrx
       - devkit-stage
-      - test-lin-xrt-portable
-      - test-lin-hrx-portable
-      - test-win-xrt
-      - test-win-hrx
     if: >-
       ${{ github.event_name != 'schedule' && !cancelled() && !inputs.release
       && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
