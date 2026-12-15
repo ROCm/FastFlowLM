@@ -814,14 +814,39 @@ class BypassTests(unittest.TestCase):
         self.assertIn("#1400 `t`, merged outside the queue", ca.plan_alert(api, 9, "o/r").bypass)
 
     def test_queue_merges_are_no_bypass(self):
-        for queued in (self.QUEUED, {**self.QUEUED, "head_sha": "z" * 40},
-                       {**self.QUEUED, "conclusion": "failure", "head_commit": {}}):
+        """The one rule: a merge_group run with exactly the push's SHA whose
+        summary job concluded success, whatever the whole run concluded (a
+        job summary does not judge may have failed)."""
+        for queued in (self.QUEUED, {**self.QUEUED, "conclusion": "failure"}):
             plan = ca.plan_alert(self.api(runs=[queued]), 9, "o/r")
             self.assertEqual(plan.bypass, "", queued)
+            self.assertIn("came through the merge queue", ca.render(plan))
+        # A failed run on the SHA before a passed one (a re-queue).
+        plan = ca.plan_alert(self.api(runs=[{**self.QUEUED, "id": 30}, self.QUEUED],
+                                      run_jobs={"30": [{"name": "summary", "conclusion": "failure"}],
+                                                "31": self.PASSED}), 9, "o/r")
+        self.assertEqual(plan.bypass, "")
 
-    def test_a_failed_queue_run_of_the_same_tree_is_no_alibi(self):
-        queued = {**self.QUEUED, "head_sha": "z" * 40, "conclusion": "failure"}
-        self.assertTrue(ca.plan_alert(self.api(runs=[queued]), 9, "o/r").bypass)
+    def test_only_a_passed_summary_on_the_exact_sha_counts(self):
+        for name, runs, run_jobs in (
+                ("summary failed", [self.QUEUED],
+                 {"31": [{"name": "summary", "conclusion": "failure"}, self.PASSED[1]]}),
+                ("summary skipped or cancelled", [self.QUEUED],
+                 {"31": [{"name": "summary", "conclusion": "cancelled"}]}),
+                ("no summary job", [self.QUEUED], {"31": [self.PASSED[1]]}),
+                ("another SHA, the same tree", [{**self.QUEUED, "head_sha": "z" * 40}], {"31": self.PASSED})):
+            with self.subTest(name):
+                plan = ca.plan_alert(self.api(runs=runs, run_jobs=run_jobs), 9, "o/r")
+                self.assertIn("has a summary job that concluded success", plan.bypass)
+
+    def test_the_rule_reads_the_runs_of_the_sha(self):
+        api = self.api(runs=[self.QUEUED])
+        asked = []
+        runs = api.runs
+        api.runs = lambda params, limit=100: asked.append(params) or runs(params, limit)
+        self.assertTrue(ca.queue_tested(api, "m" * 40))
+        self.assertIn({"event": "merge_group", "head_sha": "m" * 40}, asked)
+        self.assertFalse(ca.queue_tested(api, ""))
 
     def test_a_failed_bypass_push_gets_both(self):
         plan = ca.plan_alert(self.api(run=push_run(conclusion="failure"), jobs=[JOB], logs={1: NPU_LOG}), 9, "o/r")

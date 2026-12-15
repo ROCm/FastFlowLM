@@ -1120,7 +1120,7 @@ def queue_required(api, branch: str, attempts: int = 3, wait: float = 5.0) -> bo
 
 
 def check_bypass(api, plan: Plan, run: dict, run_id: int) -> None:
-    """plan.bypass for a push to main that no merge_group run tested, once
+    """plan.bypass for a push to main that is not queue-tested, once
     main's active rules require the merge queue. A failed lookup is a
     note: the run's failures are still reported."""
     try:
@@ -1135,17 +1135,28 @@ def check_bypass(api, plan: Plan, run: dict, run_id: int) -> None:
         plan.notes.append(f"run {run_id}: {str(run.get('head_sha'))[:12]} came through the merge queue")
 
 
+def queue_tested(api, sha: str) -> bool:
+    """The one rule for "came through the merge queue", which Build and
+    Test's "Merge queue provenance" step applies too: a push SHA is
+    queue-tested iff a merge_group run of Build and Test has exactly that
+    head SHA and its summary job (the required check) concluded success.
+    Not the whole run's conclusion, not a run of the same tree, not any
+    conclusion. A lookup that fails raises."""
+    for r in api.runs({"event": "merge_group", "head_sha": sha}, limit=100):
+        if not sha or r.get("head_sha") != sha:
+            continue
+        if any(j.get("name") == SUMMARY_JOB and j.get("conclusion") == "success"
+               for j in api.jobs(str(r.get("id")))):
+            return True
+    return False
+
+
 def bypass_entry(api, run: dict) -> str:
-    """"" when a merge_group run of Build and Test tested this push's commit
-    (or, having passed, its tree: the queue may make a new commit of the
-    tested tree), else the push's entry for the bypass issue."""
+    """"" when the push's commit is queue-tested (queue_tested), else the
+    push's entry for the bypass issue."""
     sha = str(run.get("head_sha") or "")
-    tree = (run.get("head_commit") or {}).get("tree_id")
-    for r in api.runs({"event": "merge_group"}, limit=100):
-        if r.get("head_sha") == sha:
-            return ""
-        if tree and (r.get("head_commit") or {}).get("tree_id") == tree and r.get("conclusion") == "success":
-            return ""
+    if queue_tested(api, sha):
+        return ""
     commit = run.get("head_commit") or {}
     subject = str(commit.get("message") or "").split("\n", 1)[0]
     author = (commit.get("author") or {}).get("name") or "?"
@@ -1157,7 +1168,8 @@ def bypass_entry(api, run: dict) -> str:
     if pull:
         lines.append(f"- pull request: #{pull.get('number')} {code(pull.get('title', ''))}, merged outside the "
                      f"queue (a bypass actor's merge)")
-    lines.append("- no merge_group run of Build and Test (the last 100) tested this commit or its tree")
+    lines.append("- no merge_group run of Build and Test with this commit as its head has a summary job "
+                 "that concluded success")
     return "\n".join(lines)
 
 
@@ -1165,8 +1177,8 @@ def bypass_issue_body(entry: str) -> str:
     return (f"{BYPASS_MARKER}\nMain requires the merge queue, so every push to main should be a queue "
             f"merge. This push was not, so its tree was not tested as a merge group before it landed:\n\n"
             f"{entry}\n\nOpened by `.github/workflows/ci-alert.yml`; later bypasses are added as comments. "
-            f"See `.github/ci/MERGE_QUEUE.md` (bypass) for what to check, including a Build and Test run "
-            f"of the commit in the queue's mode. Close this issue once each push is accounted for.")[:MAX_BODY]
+            f"See `.github/ci/MERGE_QUEUE.md` (bypass) for what to check; the push's own Build and Test run "
+            f"runs the NPU tests. Close this issue once each push is accounted for.")[:MAX_BODY]
 
 
 def pull_note_text(note: tuple, numbers: dict) -> str:
