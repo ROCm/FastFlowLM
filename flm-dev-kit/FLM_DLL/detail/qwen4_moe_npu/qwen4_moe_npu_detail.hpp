@@ -89,6 +89,9 @@ struct saved_context {
     snapshot snap;
     std::vector<u16> rows;   // [image tokens among tokens[kv_from, length)][D] bf16
     q4m_dflash2::drafter::context df;   // the drafter's context at `length` (none: the drafter starts over after it)
+    int loop_extra_passes = 0;
+    int loop_core_start = 0;
+    int loop_core_end = 0;
 };
 
 }  // namespace q4m
