@@ -331,6 +331,21 @@ jobs:
           cmake --build build-http-guard -j"$(nproc)"
           ctest --test-dir build-http-guard --output-on-failure
 
+  # Server console writes (src/include/utils/async_console.hpp): lines from many threads arrive whole and in
+  # order, and a thread that logs does not wait for a stalled sink. CPU only.
+  async-console:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the async console test
+        run: |
+          cmake -S src/test/async_console -B build-async-console -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-async-console -j"$(nproc)"
+          ctest --test-dir build-async-console --output-on-failure
+
   # Finding model_list.json: FLM_CONFIG_PATH is honoured, and `--json` commands do not announce it on stderr (a
   # caller that merges stderr into stdout must still read one JSON document). CPU only.
   model-list-path:

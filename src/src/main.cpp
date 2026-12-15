@@ -19,6 +19,7 @@
 #include "AutoModel/local_model_oga.hpp"
 #include "utils/utils.hpp"
 #include "utils/npu_platform.hpp"
+#include "utils/async_console.hpp"
 #include "program_args.hpp"
 #include "AutoModel/local_model_npu.hpp"
 #include "minja/chat-template.hpp"
@@ -971,6 +972,8 @@ static int run_flm(int argc, char* argv[]) {
             runner.run();
 
         } else if (parsed_args.command == "serve") {
+            // Request threads log on every request; keep them from waiting on a redirected console.
+            flm::async_console::Console console;
             check_and_notify_new_version();
             // Create the server
             int port = utils::get_server_port(parsed_args.port);
