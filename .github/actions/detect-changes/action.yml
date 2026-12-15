@@ -207,6 +207,13 @@ outputs:
       other family nor the api suite's fixed models. "false" otherwise, and
       on every other event, which keep the whole pr tier.
     value: ${{ steps.changes.outputs.families_only }}
+  panel:
+    description: >
+      "server" or "http" on a pull request whose shared product files are all
+      server or chat-format code (changes.py panel): the chat suite runs that
+      panel's models (npu_test plan.py PANELS) instead of one model of every
+      family. Empty otherwise, and on every other event.
+    value: ${{ steps.changes.outputs.panel }}
 
 runs:
   using: composite

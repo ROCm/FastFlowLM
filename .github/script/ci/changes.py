@@ -1585,10 +1585,26 @@ class Decision:
     unconfined: Optional[str] = None
     # The dev-kit change needs every engine's families (add_devkit_families).
     devkit_everything: bool = False
+    # panel (see the docstring): the panels the changed shared files allow
+    # ("server", "http"), and the first changed file that allows none.
+    panel_kinds: set = field(default_factory=set)
+    panel_block: Optional[str] = None
 
     def unconfine(self, why: str) -> None:
         if self.unconfined is None:
             self.unconfined = why
+
+    def panel(self) -> str:
+        """panel (see the docstring): on a pull request whose shared product
+        files are all server or chat-format code (SERVER_PANEL; HTTP_PANEL
+        for the HTTP plumbing alone), the chat suite runs that panel's models
+        (npu_test plan.py PANELS) instead of one model of every family; the
+        touched families' models still run. Empty otherwise, and on every
+        other event, which keep the whole tier."""
+        if not (self.pull_request and self.run_tests and self.panel_kinds) or self.panel_block \
+                or self.devkit_everything:
+            return ""
+        return "http" if self.panel_kinds == {"http"} else "server"
 
     def families_only(self) -> bool:
         """families_only (see the docstring): a pull request whose product
@@ -1865,6 +1881,7 @@ class Decision:
                 "build": str(self.builds()).lower(),
                 "api_modules": ",".join(self.api_modules),
                 "families_only": str(self.families_only()).lower(),
+                "panel": self.panel(),
                 "summary": self.summary()}
 
 
@@ -2489,10 +2506,13 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         if path not in (MODEL_LIST, MODEL_INFO) and not (GPU_ONLY.match(path) and not (hit and hit[1])):
             if test_scoped:
                 d.unconfine(f"{path} changes tests or the harness")
+                d.panel_block = d.panel_block or path
             elif ASR_ONLY.match(path):
                 d.unconfine(f"{path} is speech code the whole ASR set tests")
+                d.panel_block = d.panel_block or path
             elif not (hit and hit[1]):
                 d.unconfine(f"{path} belongs to no model family")
+                add_panel(d, path)
         for name in sorted(scope or ()):
             new = set(SUITE_FAMILIES.get(name, ())) - d.families
             if new:
@@ -2524,6 +2544,28 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     drop_unlisted_families(d, head_catalog)
     add_asr(d, [f for f in code if ASR_ONLY.match(f)], [f for f in code if ASR_SHARED.match(f)], git)
     return d
+
+
+# Shared code no family owns whose models are a panel (panel): the server
+# (src/server/) and the chat formats every model's output is parsed by
+# (src/{common,include}/chat/). It branches by format and by kind of model, so
+# the panel holds one small model of each (npu_test plan.py PANELS), not the
+# pr tier's one model of every family. HTTP_PANEL: the HTTP plumbing alone,
+# which no model's format reaches, so one model. The rest of the shared code
+# (the AutoModel glue, the engines' shared units, the harness) keeps the whole
+# tier.
+SERVER_PANEL = re.compile(r"^src/(server/|(common|include)/chat/)")
+HTTP_PANEL = re.compile(r"^src/server/(http_guard\.hpp|http_server\.hpp|error_model\.hpp"
+                        r"|openai_response_id\.hpp)$")
+
+
+def add_panel(d: Decision, path: str) -> None:
+    """A changed product file no family owns: the panel it allows, if any
+    (SERVER_PANEL); otherwise it holds the whole tier (panel_block)."""
+    if SERVER_PANEL.match(path):
+        d.panel_kinds.add("http" if HTTP_PANEL.match(path) else "server")
+    else:
+        d.panel_block = d.panel_block or path
 
 
 def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_catalog_text: Optional[str],
