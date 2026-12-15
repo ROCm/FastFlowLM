@@ -191,7 +191,7 @@ Turning thinking on and off, streaming examples and the full message format: [Re
 
 ## Pre-rendered text prompts
 
-`POST /v1/completions` tokenizes the supplied text on both GPU and NPU, then generates a continuation. The caller supplies any model-specific formatting and generation markers. This route accepts text prefixes and rejects media placeholders.
+`POST /v1/completions` tokenizes the supplied text on both GPU and NPU, then generates a continuation. The caller supplies any model-specific formatting and generation markers. If the tokenizer requires a beginning-of-sequence token, FLM adds it only when the prefix lacks it. This route accepts text prefixes and rejects media placeholders.
 
 For a user message that FLM should format, send `{"messages": [{"role": "user", "content": "..."}]}` to `/v1/chat/completions`. Read `choices[0].message` in a non-streamed response or `choices[0].delta` in a stream.
 

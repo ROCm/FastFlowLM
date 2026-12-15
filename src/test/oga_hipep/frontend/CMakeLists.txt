@@ -59,7 +59,7 @@ function(add_frontend_test name)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
-add_frontend_test(test_qwen_frontend modeling_qwen3_5vl.cpp modeling_qwen2.cpp)
+add_frontend_test(test_qwen_frontend modeling_qwen3_5vl.cpp modeling_qwen2.cpp modeling_hunyuan.cpp)
 # The Qwen3.5 frontend's speculative path calls raw_logprobs and qwen3_5vl_npu's speculation members directly;
 # without the engine library and sampler.cpp, the stubs define them (the fake backend never reaches them).
 target_sources(test_qwen_frontend PRIVATE

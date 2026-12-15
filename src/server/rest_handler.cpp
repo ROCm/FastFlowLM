@@ -3944,7 +3944,8 @@ void RestHandler::handle_openai_completion(const json& request,
             send_response(flm::error_model::make_error(400, "'prompt' is required and must be a non-empty string", "prompt"));
             return;
         }
-        const auto& prompt = request.at("prompt").get_ref<const std::string&>();
+        lm_uniform_input_t input;
+        input.prompt = request.at("prompt").get<std::string>();
         std::string model = value_or(request, "model", current_chat_tag());
         const std::string request_backend = value_or(request, "backend", std::string());
         bool stream = value_or(request, "stream", false);
@@ -3975,10 +3976,12 @@ void RestHandler::handle_openai_completion(const json& request,
         meta_info.max_prefill_len = chat->prefill_chunk;
         meta_info.ignore_eos = value_or(request, "ignore_eos", false);
         meta_info.min_tokens = value_or(request, "min_tokens", 0);
+        meta_info.text_completion = true;
+        input.requested_max_new_tokens = budget;
         header_print("FLM", "Start generating...");
         const auto is_cancelled = [&] { return cancellation_token && cancellation_token->cancelled(); };
         const auto insert = [&] {
-            return auto_chat_engine->insert_text_completion(meta_info, prompt, budget, is_cancelled);
+            return auto_chat_engine->insert(meta_info, input, is_cancelled);
         };
 
         const auto finish_reason = [&] {
@@ -3995,7 +3998,7 @@ void RestHandler::handle_openai_completion(const json& request,
             return usage;
         };
         const auto generate = [&](std::ostream& out) {
-            auto_chat_engine->generate_text_completion(meta_info, length_limit, out, is_cancelled);
+            auto_chat_engine->generate(meta_info, length_limit, out, is_cancelled);
             if (meta_info.stop_reason == ERROR_DETECTED) {
                 throw std::runtime_error("Generation failed");
             }

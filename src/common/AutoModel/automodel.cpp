@@ -101,6 +101,11 @@ nlohmann::json AutoModel::_shared_setup_tokenizer(std::string model_path) {
     else {
         this->has_bos_token = true;
     }
+    // Older Gemma and Llama packages can omit add_bos_token. An explicit false wins.
+    const auto& bos = tokenizer_config["bos_token"];
+    const auto policy = tokenizer_config.find("add_bos_token");
+    add_completion_bos_ = has_bos_token && (policy != tokenizer_config.end() && policy->is_boolean()
+        ? policy->get<bool>() : bos == "<bos>" || bos == "<|begin_of_text|>");
     // load chat template
     //check if chat_template.jinja exists
     #ifdef _WIN32
@@ -618,12 +623,11 @@ prompt_reuse_t AutoModel::_plan_reuse(const std::vector<int>& tokens, const std:
     return plan;
 }
 
-bool AutoModel::insert_text_completion(chat_meta_info_t& meta_info, const std::string& prompt,
-                                      std::optional<int> output_budget, std::function<bool()> is_cancelled) {
-    _shared_guard_poisoned();
-    profiler_list[TKOEN_ENCODE_TIME].start();
-    std::vector<int> tokens = encode_text(prompt);
-    profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
+std::vector<int> AutoModel::_encode_prompt(const chat_meta_info_t& meta, const lm_uniform_input_t& input,
+                                           const std::string& rendered) {
+    if (!meta.text_completion) return tokenizer->encode(rendered);
+
+    auto tokens = encode_text(input.prompt);
     if (tokens.empty()) {
         throw ModelRequestError(400, false, "Text Completions prompt must encode to at least one token");
     }
@@ -643,32 +647,11 @@ bool AutoModel::insert_text_completion(chat_meta_info_t& meta_info, const std::s
         throw ModelRequestError(400, false, "Text Completions cannot include media placeholders");
     }
 
-    _shared_validate_capacity(tokens.size(), output_budget);
-    if (_prefix_slot_mode(meta_info, tokens.size(), 0)) {
-        return _prefix_text_insert(meta_info, tokens, 0, {}, std::move(is_cancelled), output_budget);
+    if (add_completion_bos_ && bos_token_id >= 0 && tokens.front() != bos_token_id) {
+        tokens.insert(tokens.begin(), bos_token_id);
     }
-
-    _prefix_legacy_path();
-    if (meta_info.restore_allowed && !checkpoint_his.empty() && checkpoint_media_ && checkpoint_media_->empty()) {
-        const int restored = lm_engine->restore();
-        if (restored >= 0) {
-            total_tokens = restored;
-            _restore_history();
-        }
-    }
-    _plan_reuse(tokens, {});
-    const bool success = _shared_insert(meta_info, tokens, std::move(is_cancelled), nullptr, 0, output_budget);
-    if (success) {
-        _checkpoint_history();
-        lm_engine->checkpoint();
-    }
-    return success;
-}
-
-std::string AutoModel::generate_text_completion(chat_meta_info_t& meta_info, int length_limit,
-                                                std::ostream& os, std::function<bool()> is_cancelled) {
-    _shared_guard_poisoned();
-    return _shared_generate(meta_info, length_limit, os, std::move(is_cancelled));
+    _shared_validate_capacity(tokens.size(), input.requested_max_new_tokens);
+    return tokens;
 }
 
 bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled, void* payload, int first_len_run, std::optional<int> requested_max_new_tokens, bool sample_next) {
@@ -938,7 +921,7 @@ std::string AutoModel::token_text(int token) {
     try {
         return this->tokenizer->run_time_decoder(token);
     } catch (const std::runtime_error&) {
-        // added tokens outside the byte map, e.g. DeepSeek's <｜Assistant｜>,
+        // added tokens outside the byte map, e.g. DeepSeek's <ï½œAssistantï½œ>,
         // are stored as plain text; the full decoder handles them
         return this->tokenizer->decode({token});
     }

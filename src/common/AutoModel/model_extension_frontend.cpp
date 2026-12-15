@@ -164,8 +164,13 @@ public:
   bool insert(chat_meta_info_t &meta, lm_uniform_input_t &input,
               std::function<bool()> cancelled) override {
     _shared_guard_poisoned();
-    const std::string request_json =
-        RequestJson(input, meta.continue_final_message).dump();
+    auto request = RequestJson(input, meta.continue_final_message);
+    std::vector<int> raw;
+    if (meta.text_completion) {
+      request["text_completion"] = true;
+      raw = _encode_prompt(meta, input, {});
+    }
+    const std::string request_json = request.dump();
     PreparedRequest prepared;
     auto &output = prepared.get();
     ErrorCapture error;
@@ -202,6 +207,12 @@ public:
             "Extension frontend did not return a continuation prompt tail");
       }
       continued_turn_ = copy_span(output.prompt_tail);
+    }
+    // Keep the provider's opaque payload paired with the exact tokens it prepared.
+    if (meta.text_completion &&
+        (output.tokens.size != raw.size() ||
+         !std::equal(raw.begin(), raw.end(), output.tokens.data))) {
+      throw ModelRequestError(400, false, "Extension did not preserve the text completion prefix");
     }
     if (output.has_payload) {
       output.payload.provider = span(provider_);

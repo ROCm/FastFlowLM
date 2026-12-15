@@ -103,7 +103,7 @@ bool Qwen4::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
         }
         templated_text = this->apply_chat_template(messages, input.tools, meta_info.continue_final_message);
     }
-    else { // a plain text prompt, usually from the CLI, with its image files
+    else if (!meta_info.text_completion) { // a plain text prompt, usually from the CLI, with its image files
         nlohmann::ordered_json content = nlohmann::ordered_json::array();
         for (const auto& img : input.images) {
             if (!this->add_image(img, false, image_payload)) {
@@ -126,7 +126,7 @@ bool Qwen4::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
     }
 
     // each image's placeholder becomes one token per merge x merge patches of its grid
-    const std::vector<int> rendered = this->tokenizer->encode(templated_text);
+    const std::vector<int> rendered = _encode_prompt(meta_info, input, templated_text);
     std::vector<int> tokens;
     std::vector<size_t> image_token_counts;
     const qwen4_moe_npu* eng = reinterpret_cast<qwen4_moe_npu*>(this->lm_engine);

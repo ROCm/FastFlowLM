@@ -661,7 +661,7 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
         // decoded images/audio.
         templated_text = this->apply_chat_template(gemma4_message, input.tools, meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
         nlohmann::ordered_json content;
         content["role"] = "user";
@@ -715,7 +715,7 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     }
 #endif
 
-    std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens_init = _encode_prompt(meta_info, input, templated_text);
 
     // update the tokens to include the image tokens
     std::vector<int> tokens;

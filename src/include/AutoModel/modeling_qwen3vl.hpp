@@ -62,7 +62,7 @@ protected:
     bool _build_vl_tokens(lm_uniform_input_t& input,
                           qwen3vl_image_payload_t& image_payload,
                           std::vector<int>& tokens,
-                          bool continue_final_message = false);
+                          const chat_meta_info_t& meta_info);
 
     /// \note The Qwen3-VL checkpoint is served by two engines that share this
     ///       whole wrapper -- the tokenizer, chat template, sampler and image

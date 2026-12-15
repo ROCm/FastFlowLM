@@ -116,6 +116,10 @@ struct chat_meta_info_t {
 	///       prompt, and the turn starts right after the message's text: insert()
 	///       trims no prompt tokens and generate() feeds no preamble of its own.
 	bool continue_final_message = false;
+	// Raw text and assistant continuations both keep the entire prefix and
+	// start with the prefill sample. Only the latter renders chat messages.
+	bool text_completion = false;
+	bool preserve_prompt_tokens() const { return text_completion || continue_final_message; }
 	/// \brief Why insert() returned false, for the reply to the client; empty when it did not say
 	/// \note A cancelled prefill leaves it empty: stop_reason (CANCEL_DETECTED) tells that case.
 	std::string error_message;
@@ -222,6 +226,9 @@ protected:
     std::string eos_token;
     std::string boi_token;
     std::string eoi_token;
+    bool add_completion_bos_ = false;
+    std::vector<int> _encode_prompt(const chat_meta_info_t& meta, const lm_uniform_input_t& input,
+                                    const std::string& rendered);
     bool has_bos_token;
     int bos_token_id;
     std::vector<int> eos_token_ids;
@@ -680,12 +687,6 @@ public:
 	/// \note Extension frontends override this instead of exposing a C++
 	///       Tokenizer object across the stable ABI.
 	virtual std::vector<int> encode_text(const std::string& text);
-
-	// Text Completions operate on the supplied prefix and start from the prefill sample.
-	bool insert_text_completion(chat_meta_info_t& meta_info, const std::string& prompt,
-	                            std::optional<int> output_budget, std::function<bool()> is_cancelled);
-	std::string generate_text_completion(chat_meta_info_t& meta_info, int length_limit,
-	                                     std::ostream& os, std::function<bool()> is_cancelled);
 
 	/// A private host-only renderer for diagnostics, or null if this frontend cannot reproduce
 	/// its prompt without a live engine. No device, cache or per-request state is shared.

@@ -4,6 +4,12 @@
 #include "utils/vm_args.hpp"
 #include "AutoModel/modeling_qwen3_8mtp.hpp"
 #include "model_list.hpp"
+#include "models/qwen3_8mtp/flm/aie2p/qwen3_8mtp_npu.hpp"
+
+struct MtpProbe : Qwen3_8MTP {
+    using Qwen3_8MTP::Qwen3_8MTP;
+    uint64_t cycles() const { return dynamic_cast<qwen3_8mtp_npu&>(*lm_engine).speculation_cycles(); }
+};
 
 flm_rt::device npu_device_global;
 
@@ -18,6 +24,7 @@ int main(int argc, char* argv[]) {
     arg_utils::po::options_description desc("Allowed options");
     arg_utils::po::variables_map vm;
     desc.add_options()("model,m", arg_utils::po::value<std::string>()->required(), "Model file");
+    desc.add_options()("raw", arg_utils::po::bool_switch(), "Check text completion prefix and MTP cycles");
     desc.add_options()("Short,s", arg_utils::po::value<bool>()->default_value(true), "Short Prompt");
     desc.add_options()("Preemption,p", arg_utils::po::value<bool>()->default_value(false), "Preemption");
     desc.add_options()("Think,t", arg_utils::po::value<bool>()->default_value(false), "Enable thinking");
@@ -43,7 +50,7 @@ int main(int argc, char* argv[]) {
     nlohmann::json model_info = model_info_pair.second;
     std::cout << "Model path: " << model_path << std::endl;
 
-    std::unique_ptr<AutoModel> chat = std::make_unique<Qwen3_8MTP>(&npu_device_global);
+    std::unique_ptr<AutoModel> chat = std::make_unique<MtpProbe>(&npu_device_global);
     npu_device_global = flm_rt::device(0);
 
     chat->load_model(model_path, model_info, -1, preemption);
@@ -72,6 +79,18 @@ int main(int argc, char* argv[]) {
     greedy.pre_penalty  = 0.0f;
     chat->set_sampler(greedy);
     chat->configure_parameter("enable_think", enable_think);
+    if (vm["raw"].as<bool>()) {
+        meta_info.text_completion = true;
+        meta_info.max_prefill_len = 512;
+        uniformed_input.prompt = "1, 2, 3, 4, 5, 6,";
+        const auto ids = chat->encode_text(uniformed_input.prompt);
+        if (!chat->insert(meta_info, uniformed_input) || meta_info.prompt_tokens != ids.size()) return 1;
+        const auto& probe = static_cast<const MtpProbe&>(*chat);
+        const auto before = probe.cycles();
+        chat->generate(meta_info, 16, std::cout);
+        return probe.cycles() > before ? 0 : 1;
+    }
+
 
     if (short_prompt) {
         // uniformed_input.prompt = "Describe what is in the image.";
