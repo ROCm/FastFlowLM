@@ -473,6 +473,22 @@ class Workflow(unittest.TestCase):
         report = self.text.split("- name: Report", 1)[1]
         self.assertIn('[ -z "${MODE}" ]', report)
 
+    def test_the_plan_job_still_ignores_merge_group_runs(self):
+        """The plan job's if: is main's (e6413511): merge_group, push and
+        workflow_call runs of Build and Test never reach the bot, queue or
+        not."""
+        block = self.text.split("\n  plan:\n", 1)[1].split("    runs-on:", 1)[0]
+        cond = " ".join(line.strip() for line in block.split("if: >-\n", 1)[1].splitlines())
+        self.assertEqual(cond, (
+            "github.event.workflow_run.repository.full_name == github.repository"
+            " && github.event.workflow_run.head_repository.full_name == github.repository"
+            " && ((github.event.workflow_run.path == '.github/workflows/build-and-test.yml'"
+            " && contains(fromJSON('[\"pull_request\", \"workflow_dispatch\"]'), github.event.workflow_run.event)"
+            " && contains(fromJSON('[\"success\", \"failure\"]'), github.event.workflow_run.conclusion))"
+            " || (github.event.workflow_run.path == '.github/workflows/devkit-swap-review.yml'"
+            " && github.event.workflow_run.event == 'pull_request_review'))"))
+        self.assertNotIn("CI_MQ_LIVE", self.text)
+
     def test_both_paths_keep_the_head_check(self):
         step = self.text.split("- name: Merge\n", 1)[1].split("- name:", 1)[0]
         self.assertIn('"${MODE}" = queue', step)
