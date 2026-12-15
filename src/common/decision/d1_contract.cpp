@@ -763,15 +763,22 @@ Config Config::load(const PyValue& config, const PyValue& tokenizer_config, cons
     if (auto* v = get("d1_prompt")) c.prompt = static_cast<int>(as_double(*v));
     if (auto* v = get("d1_set_size")) c.set_size = static_cast<int>(as_double(*v));
     std::string attention = get("d1_attention") ? get("d1_attention")->text : "causal";
-    if (attention != "set") throw ContractError("d1: only `set` attention is served, not " + attention);
+    if (attention != "set" && attention != "tree") throw ContractError("d1: `set` or `tree` attention is served, not " + attention);
+    c.tree = attention == "tree";
     if (c.box_edges != "median" && c.box_edges != "interp") throw ContractError("d1_box_edges is median or interp");
     if (c.prompt != 1 && c.prompt != 2) throw ContractError("d1_prompt is 1 or 2");
     if (c.set_size < 2 || c.set_size > 128) throw ContractError("d1_set_size must be between 2 and 128");
     std::string model_type = get("model_type") ? get("model_type")->text : "";
-    if (model_type != "lfm3" && model_type != "lfm3_vl" && model_type != "lfm3_omni") {
-        throw ContractError("d1: no measured answer lead for model_type " + model_type);
+    if (c.tree) {
+        // prompt.LEADS: nothing on LFM2-VL, whose template opens no reasoning block
+        if (model_type != "lfm2" && model_type != "lfm2_vl") throw ContractError("d1: `tree` attention runs an LFM2 backbone, not " + model_type);
+        if (c.codes != 1 || c.numbers || c.prompt != 1) throw ContractError("d1: `tree` attention reads the first prompt and codes");
+    } else {
+        if (model_type != "lfm3" && model_type != "lfm3_vl" && model_type != "lfm3_omni") {
+            throw ContractError("d1: no measured answer lead for model_type " + model_type);
+        }
+        c.lead = "<think></think>";  // lfm3.LEADS
     }
-    c.lead = "<think></think>";  // lfm3.LEADS
 
     auto token_text = [](const PyValue* v) -> std::string {
         if (!v || v->is_null()) return "";
@@ -1194,7 +1201,7 @@ std::string Contract::state_block(const PyValue& state) const {
 
 std::string Contract::prefix_text(const PyValue& state, const std::string& media) const {
     std::string body;
-    if (!state.is_null()) body = to_utf8(plain(from_utf8(state_block(state)))) + "\n" + "QUESTION:\n";
+    if (!state.is_null()) body = (config_.tree ? state_block(state) : to_utf8(plain(from_utf8(state_block(state))))) + "\n" + "QUESTION:\n";
     return config_.bos + IM_START + "user\n" + media + body;
 }
 
@@ -1336,6 +1343,7 @@ std::pair<std::string, std::vector<int>> Contract::marked_suffix(const std::stri
 
 std::pair<std::string, std::vector<int>> Contract::suffix_layout(const Question& q) const {
     std::string body = question_block(q);
+    if (config_.tree) return {body + IM_END + "\n" + IM_START + "assistant\n" + config_.lead, {0}};
     switch (q.kind) {
         case Question::Kind::Read: return marked_suffix(body, {"start", "end"}, "");
         case Question::Kind::Box: return marked_suffix(body, {"present", "top", "bottom", "left", "right"}, "");
@@ -1402,7 +1410,6 @@ StatePositions Contract::state_positions(const PyValue& state, const ustr& prefi
 
 // ---- requests ---------------------------------------------------------------------------------------------------
 
-namespace {
 Media as_media(const PyValue& item) {
     if (!item.is_object()) {
         throw RequestError("a media item is a picture or a dict with its type, not " + type_name(item));
@@ -1432,22 +1439,33 @@ std::vector<Media> media_list(const PyValue* items) {
     if (items->is_object() || items->is_string()) throw RequestError("a media item is a picture or a dict with its type, not str");
     throw RequestError("'" + type_name(*items) + "' object is not iterable");
 }
-}  // namespace
 
 Question Contract::ask(const PyValue& q) const {
     // prompt.check_question
     if (!q.is_object()) {
         throw RequestError("a question is a dict such as {\"type\": \"noul\", \"instructions\": \"Is it urgent?\"}, not " + type_name(q));
     }
-    static const PyValue none;
+    static const PyValue none, choice = PyValue::string("choice");
     const PyValue* kind_p = q.get("type");
-    const PyValue& kind = kind_p ? *kind_p : none;
+    // tree: prompt.as_question reads a question with no type as a choice
+    const PyValue& kind = kind_p && !(config_.tree && kind_p->is_null()) ? *kind_p : config_.tree ? choice : none;
     const PyValue* said = q.get("instructions");
     const PyValue* criteria = q.get("criteria");
-    bool known = kind.is_string() && std::any_of(std::begin(QUESTION_TYPES), std::end(QUESTION_TYPES),
+    const size_t types = config_.tree ? 3 : std::size(QUESTION_TYPES);   // tree: prompt.as_question's three
+    bool known = kind.is_string() && std::any_of(std::begin(QUESTION_TYPES), std::begin(QUESTION_TYPES) + types,
                                                  [&](const char* t) { return kind.text == t; });
-    if (!known) throw RequestError("\"type\" is one of noul, choice, score, text, number, date, box, boxes, not " + py_repr(kind));
+    if (!known) {
+        std::string names;
+        for (size_t i = 0; i < types; i++) names += std::string(i ? ", " : "") + QUESTION_TYPES[i];
+        throw RequestError("\"type\" is one of " + names + ", not " + py_repr(kind));
+    }
     const std::string& type = kind.text;
+    if (config_.tree && (!said || !said->is_string() || text::strip(from_utf8(said->text)).empty())) {
+        throw RequestError("\"instructions\" is the question as text");
+    }
+    if (config_.tree && q.get("multiple") && q.get("multiple")->truthy()) {
+        throw RequestError("a choice picks one option here; \"multiple\" is not served");
+    }
     if (!said || said->is_null() || (said->is_string() && text::strip(from_utf8(said->text)).empty())) {
         throw RequestError("\"instructions\" is the question as text (or a spoken one, {\"type\": \"audio\", \"path\": ...})");
     }
@@ -1550,6 +1568,14 @@ Request Contract::parse(const PyValue& body) const {
     if (!body.is_object()) throw RequestError("the request is a JSON object: {\"state\": ..., \"questions\": {...}}");
     Request r;
     if (const PyValue* s = body.get("state")) r.state = *s;
+    if (config_.tree) {
+        // api.answer: a score is its expected level; nothing abstains, and the branches are the engine's to pack
+        for (const char* key : {"score_readout", "abstain_below", "set_size"}) {
+            const PyValue* v = body.get(key);
+            if (v && !v->is_null()) throw RequestError(std::string(key) + " is not served by this model");
+        }
+        r.score_readout = "mean";
+    }
     const PyValue* readout = body.get("score_readout");
     if (readout && !readout->is_null()) {
         if (!(readout->is_string() && (readout->text == "mean" || readout->text == "median" || readout->text == "argmax"))) {
@@ -1619,6 +1645,51 @@ Plan Contract::plan(const Request& r, const MarkupFn& markup) const {
         }
         suffixes.push_back(std::move(suffix));
         offsets.push_back(std::move(slots));
+    }
+    if (config_.tree) {
+        // runner._request: one question is one plain pass over its whole prompt; more share the prefix, a trunk
+        // read once, each question a branch over it read at its last token (at most set_size branches and
+        // max_tokens tokens a sequence, the trunk in each)
+        std::vector<int> trunk;
+        std::vector<std::vector<int>> branches;
+        if (qs.size() == 1) {
+            branches.push_back(encode(from_utf8(prefix + suffixes[0])));
+        } else {
+            trunk = encode(from_utf8(prefix));
+            for (const auto& s : suffixes) branches.push_back(encode(from_utf8(s)));
+        }
+        plan.usage = static_cast<long long>(trunk.size());
+        for (const auto& b : branches) plan.usage += static_cast<long long>(b.size());
+        for (size_t k = 0; k < branches.size();) {
+            Sequence s;
+            s.first = k;
+            s.text = prefix + suffixes[k];
+            s.ids = trunk;
+            s.state_len = static_cast<int>(trunk.size());
+            s.question.assign(trunk.size(), -1);
+            s.media = state_media;
+            size_t j = k;
+            while (j < branches.size() && j - k < static_cast<size_t>(config_.set_size) &&
+                   (j == k || config_.max_tokens <= 0 ||
+                    s.ids.size() + branches[j].size() <= static_cast<size_t>(config_.max_tokens))) {
+                s.ids.insert(s.ids.end(), branches[j].begin(), branches[j].end());
+                s.question.resize(s.ids.size(), static_cast<int>(j - k + 1));
+                s.ends.push_back({static_cast<int>(s.ids.size()) - 1});
+                j++;
+            }
+            const size_t seq = plan.seqs.size();
+            plan.seqs.push_back(std::move(s));
+            for (size_t i = k; i < j; i++) {
+                Slot slot;
+                slot.seq = seq;
+                slot.pos = plan.seqs[seq].ends[i - k][0];
+                slot.question = i;
+                slot.table = table(question_slots(qs[i].second)[0]);
+                plan.slots.push_back(std::move(slot));
+            }
+            k = j;
+        }
+        return plan;
     }
     const std::string header = r.state.is_null() ? "" : "QUESTION:\n";
     size_t step = static_cast<size_t>(std::min<long long>(r.set_size.value_or(config_.set_size), 1LL << 40));

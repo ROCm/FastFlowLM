@@ -52,7 +52,8 @@ def setup_MT(
     MT_qkv_alpha_beta_in_ty, # in bfloat16, use for receive q, k, v. alpha & beta from host
     NUM_CT_PER_COLUMN:int,
     DQ:int, DK:int, DV:int, 
-    DV_chunk_per_CT:int 
+    DV_chunk_per_CT:int,
+    qk_tiles:int=0
 ):
     assert Q_K_V_size_bf16 == DQ+2 == DK+2 == DV+2
     assert MT_qkv_alpha_beta_in_size_bf16 == 3*MT_L_size * Q_K_V_size_bf16
@@ -124,14 +125,18 @@ def setup_MT(
         (MT_L_size, Q_K_V_size_bf16),
         (DV,1),
     ]    
+    # with qk_tiles each token goes out as a whole number of 8-element groups (the CT stores Q and K as 8 x 8 tiles):
+    # 6 elements of the next row (or, for the last row, of the 8 spare elements at the end of the buffer) ride along
+    out_row = (Q_K_V_size_bf16 + 7) // 8 * 8 if qk_tiles else Q_K_V_size_bf16
+    MT_to_CT_len = 3*MT_L_size*out_row
     MT_to_CT_MT_qkv_alpha_beta_in_buffer = [
-        
+
         (MT_L_size//CT_L_size,   CT_L_size*Q_K_V_size_bf16),
         (3, MT_L_size*Q_K_V_size_bf16),
         (CT_L_size,Q_K_V_size_bf16 ),
-        (Q_K_V_size_bf16, 1)        
+        (out_row, 1)
         # (CT_L_size*Q_K_V_size_bf16, 1)
-        
+
     ]
     S_IN_port = 0
     QKV_alpha_beta_in_port = 5
@@ -218,12 +223,12 @@ def setup_MT(
             s1 = dma_start(DMAChannelDir.MM2S, QKV_alpha_beta_out_port, dest=block[15], chain=block[17])
         with block[15]:
             use_lock(MT_a_b_qkv_con_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[0],offset=0, len=MT_qkv_alpha_beta_in_size_bf16, dimensions=MT_to_CT_MT_qkv_alpha_beta_in_buffer)
+            dma_bd(MT_qkv_alpha_beta_in_buffer[0],offset=0, len=MT_to_CT_len, dimensions=MT_to_CT_MT_qkv_alpha_beta_in_buffer)
             use_lock(MT_alpha_prod_lock, LockAction.Release, value=1)
             next_bd(block[16])
         with block[16]:
             use_lock(MT_a_b_qkv_con_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(MT_qkv_alpha_beta_in_buffer[1],offset=0, len=MT_qkv_alpha_beta_in_size_bf16, dimensions=MT_to_CT_MT_qkv_alpha_beta_in_buffer)
+            dma_bd(MT_qkv_alpha_beta_in_buffer[1],offset=0, len=MT_to_CT_len, dimensions=MT_to_CT_MT_qkv_alpha_beta_in_buffer)
             use_lock(MT_alpha_prod_lock, LockAction.Release, value=1)
             next_bd(block[15])
             

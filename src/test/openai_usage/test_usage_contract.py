@@ -54,6 +54,11 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+# Where CI runs both tests (the tiers of src/test/openai_api_test/flm_api.py,
+# read by .github/script/npu_test/suites/api.py): core, every package a pull
+# request tests, since they guard the prompt_tokens regression above.
+TIER = "core"
+
 DEFAULT_ENDPOINT = "http://127.0.0.1:52625"
 DEFAULT_TIMEOUT = 300.0
 MAX_TOKENS = 64

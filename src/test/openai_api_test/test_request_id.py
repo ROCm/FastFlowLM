@@ -23,6 +23,10 @@ from flm_api import Api, Skip, case, expect
 from test_http_safety import FOREIGN_ORIGIN, LOCAL_ORIGIN, cors_mode
 from test_log_privacy import declared, log_since, log_size
 
+# Why the cases that send raw HTTP are not OS-sensitive (flm_api.case);
+# log_join_under_concurrency, which reads a log many threads wrote, is.
+OS_REVIEWED = "http.client only reads headers; request IDs are OS-neutral host code"
+
 CHAT = '/v1/chat/completions'
 INBOUND = {'X-Request-Id': 'caller-header-marker', 'X-Client-Request-Id': 'client-header-marker',
            'Authorization': 'Bearer auth-marker', 'Content-Type': 'application/json'}
@@ -50,7 +54,7 @@ def response_id(headers):
     return value
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def normalized_scope_and_errors(api: Api) -> None:
     """Early and routed HTTP errors get IDs; a near-prefix or an Ollama route does not."""
     log = os.getenv('FLM_TEST_SERVER_LOG')
@@ -77,7 +81,7 @@ def normalized_scope_and_errors(api: Api) -> None:
         check_records(log, offset, seen)
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def cors_and_preflight_reuse(api: Api) -> None:
     """A preflight and its follow-up GET each get their own ID, CORS headers and log record.
 
@@ -151,7 +155,7 @@ def exposed(headers):
     return {v.strip().lower() for line in headers.get_all('Access-Control-Expose-Headers', []) for v in line.split(',')}
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def retry_and_stream(api: Api) -> None:
     if os.getenv('FLM_TEST_NO_ENGINE') == '1':
         raise Skip('needs a model for real chat and SSE')
@@ -193,7 +197,7 @@ def retry_and_stream(api: Api) -> None:
         check_records(log, offset, seen)
 
 
-@case
+@case(tier="variant", sensitive=("os",))
 def log_join_under_concurrency(api: Api) -> None:
     """FLM_TEST_SERVER_LOG names the isolated server log; run in both content logging modes."""
     log, _ = declared()

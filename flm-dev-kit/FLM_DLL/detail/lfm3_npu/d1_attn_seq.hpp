@@ -18,8 +18,10 @@ namespace d1_attn {
 
 /// d1 set packing of one row, [state][q1]..[qN]: question g owns tokens [e[g - 1], e[g]), e[0] = S (the state
 /// length), e[ng] <= n. Every token sees the state, the state sees every token, a question token its own question.
+/// tree: the same, causally (the state a trunk, the questions its branches).
 struct set_pack {
     int n = 0;          ///< real tokens of the row
+    bool tree = false;  ///< mode 2 (tree) instead of 1 (set)
     int ng = 0;         ///< questions, <= 16
     int e[17] = {0};    ///< group edges
 };
@@ -63,7 +65,7 @@ inline void rtps(npu_sequence* seq, npu_tiles tile, uint32_t L_begin, uint32_t L
     seq->rtp_write(tile, L_BEGIN_ADDR, L_begin);
     seq->rtp_write(tile, L_END_ADDR, L_end);
     seq->rtp_write(tile, WINDOW_ADDR, set ? set->n : window);
-    seq->rtp_write(tile, WINDOW_ADDR + 4, set ? 1 : 0);
+    seq->rtp_write(tile, WINDOW_ADDR + 4, set ? (set->tree ? 2 : 1) : 0);
     if (!set) return;
     seq->rtp_write(tile, WINDOW_ADDR + 8, set->ng);
     for (int g = 0; g <= set->ng; g++) {

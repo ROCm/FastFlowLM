@@ -535,9 +535,8 @@ bool AutoModel::_prefix_insert(PrefixSlotCache& cache, chat_meta_info_t& meta_in
     //   - the history before the last user turn, so prompts that share everything but their last
     //     message (few-shot examples, a document followed by different questions) can resume there.
     // A prompt with pictures still to read is not split.
-    const auto turns = boundary_marker.empty() ? PrefixSlotCache::user_turns_t{} :
-        PrefixSlotCache::find_user_turns(full_tokens, this->tokenizer->encode(boundary_marker));
-    const PrefixSlotCache::heads_t heads = cache.plan_heads(full_tokens, turns, match_len, payload == nullptr);
+    const PrefixSlotCache::heads_t heads = cache.plan_heads(
+        full_tokens, PrefixSlotCache::find_user_turns(full_tokens, this->tokenizer->encode(boundary_marker)), match_len, payload == nullptr);
     auto save_head = [&](size_t length) {
         std::vector<int> head(full_tokens.begin(), full_tokens.begin() + length);
         chat_meta_info_t head_meta;
@@ -852,7 +851,9 @@ const flm::chat::message_role_support& AutoModel::message_roles() {
             header_print("FLM", std::string("Chat template roles: developer ") +
                                 (this->message_roles_.renders_developer ? "rendered" : "sent as system") +
                                 ", later system " +
-                                (this->message_roles_.accepts_later_system ? "rendered in place" : "sent as a <system-reminder> user turn"));
+                                (this->message_roles_.accepts_later_system ? "rendered in place" : "sent as a <system-reminder> user turn") +
+                                ", consecutive user " +
+                                (this->message_roles_.accepts_consecutive_user ? "rendered as separate turns" : "merged"));
         }
     }
     return this->message_roles_;
@@ -921,7 +922,7 @@ std::string AutoModel::token_text(int token) {
     try {
         return this->tokenizer->run_time_decoder(token);
     } catch (const std::runtime_error&) {
-        // added tokens outside the byte map, e.g. DeepSeek's <ï½œAssistantï½œ>,
+        // added tokens outside the byte map, e.g. DeepSeek's <｜Assistant｜>,
         // are stored as plain text; the full decoder handles them
         return this->tokenizer->decode({token});
     }

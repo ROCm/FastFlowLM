@@ -37,6 +37,9 @@ import flm_api
 from flm_api import Api, case, expect
 from fixtures import WEATHER_TOOLS, function_choice, json_schema_format, user
 
+# Why the cases that send raw HTTP are not OS-sensitive (flm_api.case).
+OS_REVIEWED = "http.client only sends raw bodies and reads the status; errors are OS-neutral host code"
+
 
 def expect_400(api: Api, fields: dict[str, Any], message_part: str) -> None:
     """Non-streaming and streaming both refuse, naming the problem."""
@@ -53,58 +56,58 @@ def expect_400(api: Api, fields: dict[str, Any], message_part: str) -> None:
     expect(not s.chunks, "streaming: chunks were sent before the rejection")
 
 
-@case
+@case(tier="core", scope="once")
 def bad_tool_choice_string(api: Api) -> None:
     """An unknown tool_choice string."""
     expect_400(api, {"tools": WEATHER_TOOLS, "tool_choice": "sometimes"}, "tool_choice must be")
 
 
-@case
+@case(tier="core", scope="once")
 def bad_tool_choice_object(api: Api) -> None:
     """A tool_choice object without function.name."""
     expect_400(api, {"tools": WEATHER_TOOLS, "tool_choice": {"type": "function"}}, "tool_choice must be")
 
 
-@case
+@case(tier="core", scope="once")
 def required_without_tools(api: Api) -> None:
     """required with no tools to call."""
     expect_400(api, {"tool_choice": "required"}, "has no tools")
 
 
-@case
+@case(tier="variant")
 def function_without_tools(api: Api) -> None:
     """A forced function with no tools at all."""
     expect_400(api, {"tool_choice": function_choice("get_weather")}, "has no tools")
 
 
-@case
+@case(tier="core", scope="once")
 def unknown_function(api: Api) -> None:
     """A forced function that is not among the tools."""
     expect_400(api, {"tools": WEATHER_TOOLS, "tool_choice": function_choice("launch_rocket")},
                "not in tools")
 
 
-@case
+@case(tier="core", scope="once")
 def bad_response_format_type(api: Api) -> None:
     """An unknown response_format type."""
     expect_400(api, {"response_format": {"type": "xml"}}, "response_format type must be")
 
 
-@case
+@case(tier="core", scope="once")
 def json_schema_without_schema(api: Api) -> None:
     """json_schema without its schema."""
     expect_400(api, {"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}},
                "needs json_schema.schema")
 
 
-@case
+@case(tier="variant")
 def uncompilable_schema(api: Api) -> None:
     """A schema the grammar compiler cannot build: a dangling $ref."""
     schema = {"type": "object", "properties": {"a": {"$ref": "#/$defs/Missing"}}, "required": ["a"]}
     expect_400(api, {"response_format": json_schema_format("bad", schema)}, "cannot build the decoding grammar")
 
 
-@case
+@case(tier="variant")
 def unknown_model(api: Api) -> None:
     """A model name the catalog does not have is a 404 on both endpoints, as OpenAI's."""
     model = "no-such-model:1b"
@@ -135,7 +138,7 @@ def unknown_model(api: Api) -> None:
     expect_404(status, reply, "completions")
 
 
-@case
+@case(tier="variant")
 def null_options_are_unset(api: Api) -> None:
     """Options sent as null, as some clients do for unset ones, are not an error."""
     body = api.body(user("Say hi."), max_tokens=16, tools=WEATHER_TOOLS, tool_choice=None,
@@ -186,7 +189,7 @@ def context_words(api: Api) -> int:
     return 1 << 18
 
 
-@case
+@case(tier="variant")
 def prompt_longer_than_context(api: Api) -> None:
     """A prompt the context cannot hold gets an error status naming the problem, on both endpoints."""
     text = "hello " * context_words(api)
@@ -203,7 +206,7 @@ def prompt_longer_than_context(api: Api) -> None:
 FAULT_PROMPT = "FLM_TEST_PREFILL_FAULT: say hi."
 
 
-@case
+@case(tier="variant")
 def prefill_fault(api: Api) -> None:
     """A prefill the engine fails is an HTTP 500 with an OpenAI error body, streamed or not, on both endpoints."""
     body = api.body(user(FAULT_PROMPT), max_tokens=8)
@@ -277,7 +280,7 @@ def _check_ollama_err(status: int, body: Any, want_status: int, where: str) -> N
     expect(isinstance(err, str) and bool(err), f"{where}: expected Ollama string error, got {body!r:.200}")
 
 
-@case
+@case(tier="core", scope="once", os_reviewed=OS_REVIEWED)
 def shape_follows_route(api: Api) -> None:
     """Server-layer and guard errors use OpenAI on /v1/*, Ollama on /api/*, and {detail} on System One."""
     for method, body in (("POST", b'{"model":"x"}'), ("GET", None)):
@@ -323,7 +326,7 @@ def shape_follows_route(api: Api) -> None:
     expect(parsed["error"]["param"] == "prompt", f"empty prompt param: {parsed!r:.200}")
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def wrong_type_is_400(api: Api) -> None:
     """Wrong field types return 400 on both /v1/* and /api/* instead of 500 or 200."""
     msgs = [{"role": "user", "content": "hi"}]
@@ -344,7 +347,7 @@ def wrong_type_is_400(api: Api) -> None:
         _check_ollama_err(st, parsed, 400, f"wrong type {path}")
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def invalid_generation_parameters(api: Api) -> None:
     """Reject invalid sampling inputs as JSON even when the caller requested SSE."""
     common = [("n", 2), ("n", 0), ("n", "1"), ("max_tokens", 0), ("max_completion_tokens", 0.5),
@@ -368,7 +371,7 @@ def invalid_generation_parameters(api: Api) -> None:
             expect(errors[0] == errors[1], f"streaming changed the error for {field}")
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def generation_parameter_boundaries(api: Api) -> None:
     """Both routes honor the budget (including its alias) and single-choice boundaries."""
     for path, prompt in (("/v1/chat/completions", {"messages": user("Count to ten.")}),
@@ -382,7 +385,7 @@ def generation_parameter_boundaries(api: Api) -> None:
             expect(reply["usage"]["completion_tokens"] == 1, f"{path}: budget ignored: {reply['usage']}")
 
 
-@case
+@case(tier="variant")
 def invalid_parameters_precede_model_selection(api: Api) -> None:
     """If validation moves past model selection this gets a model 404, not the parameter 400."""
     for url, prompt in ((api.url, {"messages": user("hi")}), (api.completions_url(), {"prompt": "hi"})):
@@ -390,7 +393,7 @@ def invalid_parameters_precede_model_selection(api: Api) -> None:
         expect(reply.status == 400 and reply.body["error"]["param"] == "n", f"{url}: {reply.body}")
 
 
-@case
+@case(tier="variant")
 def rejected_request_preserves_settings(api: Api) -> None:
     """A rejected chat between two seeded text completions cannot alter their sampling."""
     body = {"model": api.model, "prompt": "The capital of France is", "max_tokens": 1, "seed": 42}
@@ -406,7 +409,7 @@ def rejected_request_preserves_settings(api: Api) -> None:
     expect(control() == before, "the seeded control differed after a rejected request")
 
 
-@case
+@case(tier="core")
 def server_still_serves(api: Api) -> None:
     """After the rejections a normal request still succeeds."""
     flm_api.check_message_contract(api.ok(api.body(user("Say hi."), max_tokens=16)))

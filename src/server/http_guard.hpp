@@ -63,7 +63,8 @@ inline bool requires_npu_access(const std::string& method, const std::string& pa
     return path == "/api/generate" || path == "/api/chat" || path == "/api/embeddings" ||
            path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/responses" || path == "/v1/messages" ||
            path == "/v1/audio/transcriptions" || path == "/v1/embeddings" ||
-           path == "/v1/systemone" || path == "/v1/decisions";
+           path == "/v1/systemone" || path == "/v1/decisions" ||
+           path == "/v1/rerank" || path == "/rerank" || path == "/v1/reranking" || path == "/api/rerank";
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -347,6 +348,31 @@ inline std::optional<ojson> validate_embeddings(const ojson& r) {
     } else if (!valid_item(*it)) {
         return error_body("'input' must be text, an object, or a batch of them.", 400, "input");
     }
+    return std::nullopt;
+}
+
+/// Rerank requests: "query" (string) and a non-empty "documents" array of texts or {"text": ...};
+/// "model" and "instruction" are strings, "top_n" a positive integer, "return_documents" a boolean.
+inline std::optional<ojson> validate_rerank(const ojson& r) {
+    if (auto e = require_string(r, "query")) return e;
+    if (auto e = require_array(r, "documents")) return e;
+    const auto& documents = r.at("documents");
+    if (documents.empty()) return error_body("'documents' must not be empty.", 400, "documents");
+    for (const auto& item : documents) {
+        const bool text = item.is_string() ||
+            (item.is_object() && item.contains("text") && item.at("text").is_string());
+        if (!text) return error_body("Each 'documents' item must be text or an object with a 'text' string.", 400, "documents");
+    }
+    for (const char* key : {"model", "instruction"}) {
+        const auto it = r.find(key);
+        if (it != r.end() && !it->is_null() && !it->is_string())
+            return error_body(std::string("Invalid type for '") + key + "': expected a string.", 400, key);
+    }
+    if (const auto it = r.find("top_n"); it != r.end() && !it->is_null() &&
+        (!it->is_number_integer() || (it->is_number_unsigned() ? it->get<uint64_t>() == 0 : it->get<int64_t>() < 1)))
+        return error_body("'top_n' must be a positive integer.", 400, "top_n");
+    if (const auto it = r.find("return_documents"); it != r.end() && !it->is_null() && !it->is_boolean())
+        return error_body("'return_documents' must be a boolean.", 400, "return_documents");
     return std::nullopt;
 }
 

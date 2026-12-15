@@ -62,6 +62,7 @@ Source: "phi4_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen2_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen2vl_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "qwen3_rerank_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3vl_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3vl_flash.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_5vl_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -75,6 +76,7 @@ Source: "qwen3_6_moe_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_8mtp_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_asr_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "cohere_asr_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "parakeet_tdt_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "nanbeige_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_flash.dll"; DestDir: "{app}"; Flags: ignoreversion

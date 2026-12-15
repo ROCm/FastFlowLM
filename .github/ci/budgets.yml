@@ -1,0 +1,41 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+#
+# Time budgets of the NPU test suites on a pull request (the pr tier). A
+# suite's time is the sum of its case times in one job's results.json, so it
+# leaves out server starts and the gaps between cases, and counts only the
+# harness's own cases (not the run_all.py lines the api suite also records).
+# Once the merge queue is live (CI_MQ_LIVE), merge_reports.py (Build and
+# Test's summary job) compares every pr-tier report with these and warns
+# when a suite uses warn_at of its budget or more. It never fails a run.
+# Until then they are recorded, not checked: they are the merge queue's PR
+# shard targets, and today's whole-suite PR jobs are over them.
+#
+# Read by merge_reports.py only (a small subset of YAML: nested keys, numbers,
+# null; see load_budgets there), and changes no test, so a change to it alone
+# runs none (changes.py OUTSIDE_BUILD_AND_TEST); test_merge_reports.py checks
+# that it parses and holds what the reporter reads.
+
+warn_at: 0.9
+
+suites:
+  chat:
+    seconds: 150
+  asr:
+    seconds: 120
+    # asr_chat's case, recorded under asr: a chat model's time, not whisper's.
+    leave_out: chat-audio
+  api:
+    # The core cases of one model (load, run_all, usage), each model of a job.
+    seconds_per_model: 90
+
+# Shards the merge queue phase adds: the api suite's one-variant part, and the
+# Windows XRT shard of the os-sensitive cases (about 58 s measured). Recorded
+# here, not checked until those shards exist.
+shards:
+  api-one-variant: 180
+  win-xrt-os-sensitive: 75
+
+# The most shards a job is split into: a tuning knob, set once the size of
+# the NPU runner pool is known. null for none.
+shard_max: null

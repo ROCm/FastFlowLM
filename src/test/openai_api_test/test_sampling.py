@@ -89,7 +89,7 @@ def expect_same(api: Api, body_a: dict[str, Any], body_b: dict[str, Any], what: 
     raise AssertionError(f"{what}:\n  first:  {seen[0][0]!r}\n  second: {seen[0][1]!r}")
 
 
-@case
+@case(tier="core", guards="#1252, #1347 (MTP seed reproducibility)")
 def seed_reproduces(api: Api) -> None:
     """The same seed samples the same text, whatever ran in between."""
     seeded = sampled(api, STORY, seed=1234)
@@ -97,7 +97,7 @@ def seed_reproduces(api: Api) -> None:
                 between=sampled(api, STORY))
 
 
-@case
+@case(tier="core", guards="#1252, #1347 (MTP seed reproducibility)")
 def seed_stream_matches_nonstream(api: Api) -> None:
     """A seeded stream folds to the seeded non-streaming answer."""
     body = sampled(api, STORY, seed=99)
@@ -110,7 +110,7 @@ def seed_stream_matches_nonstream(api: Api) -> None:
     raise AssertionError(f"stream {folded.content!r} differs from non-stream {plain!r}")
 
 
-@case
+@case(tier="full")
 def window_zero_turns_penalties_off(api: Api) -> None:
     """With repeat_last_n 0, large penalties change nothing."""
     off = api.body(user(REPEAT), max_tokens=48, **no_penalties(repeat_last_n=0))
@@ -119,7 +119,7 @@ def window_zero_turns_penalties_off(api: Api) -> None:
     expect_same(api, off, heavy, "penalties applied with repeat_last_n 0")
 
 
-@case
+@case(tier="full")
 def window_whole_reply(api: Api) -> None:
     """-1 and a window longer than any reply both cover the whole reply."""
     fields = {"presence_penalty": 0.5, "frequency_penalty": 0.5}
@@ -128,7 +128,7 @@ def window_whole_reply(api: Api) -> None:
     expect_same(api, whole, huge, "repeat_last_n -1 and 2**40 differ")
 
 
-@case
+@case(tier="full", guards="#1030")
 def top_k_zero_turns_top_k_off(api: Api) -> None:
     """top_k 0 and -1 are accepted and turn top-k off; a vocabulary-wide top_k samples the same."""
     for off in (0, -1):
@@ -141,7 +141,7 @@ def top_k_zero_turns_top_k_off(api: Api) -> None:
     expect_same(api, seeded_off, seeded_wide, "top_k 0 and a top_k above the vocabulary sample differently")
 
 
-@case
+@case(tier="variant")
 def settings_do_not_carry_over(api: Api) -> None:
     """A request that leaves the sampling fields out gets the model's defaults, whatever ran before."""
     plain = api.body(user(STORY), max_tokens=48, seed=7)
@@ -151,7 +151,7 @@ def settings_do_not_carry_over(api: Api) -> None:
     expect_same(api, plain, plain, "an earlier request's sampling fields carried over", between=contaminating)
 
 
-@case
+@case(tier="full")
 def bad_repeat_last_n(api: Api) -> None:
     """repeat_last_n below -1, or not an integer, is refused."""
     expect_400(api, {"repeat_last_n": -2}, "repeat_last_n must be an integer")
@@ -159,20 +159,20 @@ def bad_repeat_last_n(api: Api) -> None:
     expect_400(api, {"repeat_last_n": "64"}, "repeat_last_n must be an integer")
 
 
-@case
+@case(tier="full")
 def bad_seed(api: Api) -> None:
     """A seed that is not an integer is refused."""
     expect_400(api, {"seed": "7"}, "seed must be an integer")
     expect_400(api, {"seed": 1.5}, "seed must be an integer")
 
 
-@case
+@case(tier="variant")
 def null_is_unset(api: Api) -> None:
     """seed and repeat_last_n sent as null mean not sent."""
     api.ok(api.body(user("Say hi."), max_tokens=8, seed=None, repeat_last_n=None))
 
 
-@case
+@case(tier="core", guards="#1252, #1347 (MTP seed reproducibility)")
 def negative_and_large_seeds(api: Api) -> None:
     """Any 64-bit integer is a seed, as at OpenAI."""
     for seed in (-1, 0, 2 ** 63 - 1, 2 ** 64 - 1):

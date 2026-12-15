@@ -110,6 +110,11 @@ struct Media {
     PyValue sampling_rate, fps;
 };
 
+/// media.as_media: one item of a request's `media` list (RequestError when it is not one).
+Media as_media(const PyValue& item);
+/// The request's `media` list (empty when absent or falsy); RequestError for anything but a list.
+std::vector<Media> media_list(const PyValue* items);
+
 struct Question {
     enum class Kind { Choice, Noul, Score, Read, Estimate, Box, Boxes };
     Kind kind = Kind::Choice;
@@ -151,9 +156,14 @@ struct Config {
     std::string lead;           ///< what follows the assistant header (lfm3: "<think></think>")
     std::vector<ustr> specials; ///< prompt._specials: special token strings, longest first
     Calibration calibration;
+    /// `tree` attention (d1-3B, the LFM2 backbone): the prefix is a causal trunk read once, each question a causal
+    /// branch over it (runner._request); the prompt is the raw text (no plain()), questions are choice, noul and
+    /// score, and a score reads as its mean. `set_size` is then the most branches one sequence holds.
+    bool tree = false;
+    int max_tokens = 0;         ///< tree: the most tokens one sequence holds (the engine's; 0: no limit)
 
-    /// From config.json, tokenizer_config.json, tokenizer.json's `added_tokens` and calibration.json. Only `set`
-    /// attention is served.
+    /// From config.json, tokenizer_config.json, tokenizer.json's `added_tokens` and calibration.json. `set` and
+    /// `tree` attention are served.
     static Config load(const PyValue& config, const PyValue& tokenizer_config, const PyValue& added_tokens,
                        const PyValue& calibration);
 };

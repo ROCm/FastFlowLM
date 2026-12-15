@@ -21,6 +21,7 @@ namespace qwen35_dflash2 {
 
 constexpr int D = 2560, NTAP = 5, BLOCK = 8, NDRAFT = BLOCK - 1;
 constexpr int VOCAB = 248320;   // the tied embedding's rows (= the selector codebooks' rows)
+constexpr int KV_ROW = 5 * 2 * 1024;   // a position's k / v projections of the 5 layers: [layer][k, v][KVD]
 
 /// \brief a block of rows of a package matrix: uint8 [N][K/8][9] (bfp16ebs8) or, q4k, the FLM q4_k blocks
 ///        [N/32][K/256][4736] (N a multiple of 32)
@@ -90,6 +91,16 @@ public:
     ///        pos0 <= context_length(): rows from it on are recomputed (a rollback); a pos0 beyond it drops the older
     ///        context (the taps kept by the target are a window)
     void extend(int pos0, int n, const float* taps);
+    /// \brief the Q4_K blocks of fc ([D][NTAP D]) and of the layers' k / v projections ([KVD][D] each, l0 k, l0 v, l1 k
+    ///        ..., KV_ROW rows together) for a prime on another matmul; false when one of them is not Q4_K
+    bool prime_weights(const uint8_t** fc, std::vector<const uint8_t*>* kv) const;
+    /// \brief x[n][D] = rms(x) hidden_norm: fc's output into the k / v projections' input
+    void hidden_norm(float* x, int n) const;
+    /// \brief extend() with fc, the hidden norm and the k / v projections done elsewhere: row(t) is position pos0 + t's
+    ///        k / v projections, bf16 [KV_ROW] (before k_norm and rope)
+    void extend_kv(int pos0, int n, const std::function<const uint16_t*(int t)>& row);
+    /// \brief DIAG: the context K (v = false) or V row [KVD] of a layer at a position in [base, context_length())
+    const float* ctx_row(int layer, int pos, bool v) const;
     /// \brief draft the 7 tokens after `anchor` (token id; the first token of the block, at position `pos`, which is
     ///        context_length()). anchor_emb / mask_emb: the block's input rows (the target's token embeddings), [D] each.
     ///        Greedy: out[j] is the selector's pick for the token after block position j (j = 0 .. 6)

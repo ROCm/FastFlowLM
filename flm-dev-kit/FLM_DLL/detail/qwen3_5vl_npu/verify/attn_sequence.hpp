@@ -6,10 +6,11 @@
 ///
 /// Port of `decoding_layer::_gen_sequence()` from
 /// FLM_Xclbin/Qwen3_8/gated_attention_verify/host (built with
-/// MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 ATTN_G=2, see
-/// FLM_Xclbin/Qwen3_5/verify_switches/build.sh), argument for argument. The
-/// structure follows detail/qwen3_8mtp_npu/verify/npu/attn_sequence.hpp, which
-/// is the ATTN_G=1 form; here the context is replayed L/ATTN_G times.
+/// MODEL_TYPE=QWEN3_5_4B L_TOKENS=8 ATTN_G=1, the app attn, or ATTN_G=2, the
+/// app attn2, see FLM_Xclbin/Qwen3_5/verify_switches/build.sh), argument for
+/// argument. The structure follows
+/// detail/qwen3_8mtp_npu/verify/npu/attn_sequence.hpp; here the context is
+/// replayed L/ATTN_G times.
 ///
 /// The layer runs on the decode engine's own buffers:
 ///   - q|k|v and the output gate from the base weight BO (the base writes
@@ -39,10 +40,22 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 struct qwen3_5vl_desc;
 
 namespace q35v {
+
+/// The verify attention's ATTN_G: 1, the app attn (verify_switches/build.sh VERIFY_ATTN_G; the host must be
+/// told when attn is built with another), or QWEN35_VERIFY_ATTN_G=2, the app attn2. attn2 runs half the KV
+/// replays (~1.3 ms per cycle at 1k) but its output varied run to run on some Windows machines.
+inline int verify_attn_g() {
+    const char* e = std::getenv("QWEN35_VERIFY_ATTN_G");
+    int g = e ? std::atoi(e) : 0;
+    return (g == 1 || g == 2 || g == 4 || g == 8) ? g : 1;
+}
+/// QWEN35_VERIFY_ATTN_G=2 runs the app attn2 (built with ATTN_G=2) in place of attn
+inline bool verify_attn2() { static const bool v = std::getenv("QWEN35_VERIFY_ATTN_G") && verify_attn_g() == 2; return v; }
 
 /// The attention verify design's floorplan (decoding_layer.hpp). Not the
 /// delta-net design's: this xyr_tile is IT2.

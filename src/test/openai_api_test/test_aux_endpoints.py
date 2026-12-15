@@ -7,8 +7,11 @@ import flm_api
 from flm_api import Api, Skip, case, expect
 from test_http_safety import call
 
+OS_REVIEWED = ("every request goes through test_http_safety.call (http.client), which only reads "
+               "status, headers and body; model discovery and selection are OS-neutral host code")
 
-@case
+
+@case(tier="core", scope="once", os_reviewed=OS_REVIEWED)
 def discovery(api: Api):
     def get(path):
         status, _, body = call(api, "GET", path)
@@ -33,7 +36,7 @@ def discovery(api: Api):
     expect(status == 404 and body["error"]["param"] == "model", str(body))
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def passive_model_selection(api: Api):
     status, _, body = call(api, "POST", "/tokenize", {"model": "no-such-wp11-model", "content": "hi"})
     expect(status == 404 and body["error"]["param"] == "model", str(body))
@@ -66,7 +69,7 @@ def passive_model_selection(api: Api):
         expect(status == 501 and body["error"]["param"] == "model", str(body))
 
 
-@case
+@case(tier="core", sensitive=("os",))
 def resident_prompt(api: Api):
     if api.model not in ("qwen3:4b", "qwen3:0.6b") or os.getenv("FLM_TEST_NO_ENGINE") == "1":
         raise Skip("requires a loaded built-in Qwen3 frontend")
@@ -127,7 +130,8 @@ def resident_prompt(api: Api):
         expect(status == 400 and body["error"].get("param"), f"{status}: {body}")
 
 
-@case
+@case(tier="core", guards="#1371",
+      os_reviewed="ASCII prompts and token counts from the API are independent of OS transport details")
 def text_completion_uses_supplied_prefix(api: Api):
     npu_fixture = api.model in ("qwen3:4b", "qwen3:0.6b")
     gpu_fixture = api.model in ("qwen3.8-oga-hipep:27b", "qwen4-oga-hipep:35b-a3b")

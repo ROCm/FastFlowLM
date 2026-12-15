@@ -125,3 +125,105 @@ encoder). The first request after `flm serve` is ready takes 233 ms (steady stat
 
 Resident memory of the server: 3.2 GB after loading, about 4.2 GB in use and up to 4.9 GB with 32,768-token requests in
 the mix; 1,500 requests each of text, pictures, audio and hung-up connections add nothing.
+
+## ⚡ d1-omni:600m on the NPU
+
+Accuracy and latency of `d1-omni:600m` (LiquidAI/d1-omni-600M revision `02b55d70`, package D1-Omni-600M-NPU2) served
+by FastFlowLM 1.0.17.
+
+> **Note:**
+> - AMD Ryzen AI 9 HX 370 (Strix Point, XDNA 2 NPU), Ubuntu 24.04, XRT, FLM's default NPU power mode (Performance).
+> - Latency is per request over HTTP on an otherwise idle machine, median of 7.
+
+### Accuracy against the upstream FP32 model
+
+Same top answer as the upstream model run in float32 with its own code, on 235 requests covering every question type:
+
+| Requests | Answers | Same answer | Mean KL |
+|---|---:|---:|---:|
+| Text only (133 requests) | 294 | 97.96% | 0.0025 |
+| With pictures (54 requests) | 106 | 98.11% | 0.0102 |
+| With an audio clip (48 requests) | 99 | 96.97% | 0.0027 |
+
+Every answer that differs is a close call for the upstream model too: its top two options are at most 0.14 apart
+(within 0.05 in 8 of the 11). One of the three audio ones is a clip of digital silence. Picture questions near a tie
+can still change answer: on upstream's example picture of two cats ("How many cats are there?", one / two / three or
+more) upstream in float32 answers two (0.53) over three or more (0.36), and this package three or more (0.62) over two
+(0.31); the difference comes from the 8-bit vision tower.
+
+Answers repeated 10 times, in any order after other requests and under clients that hang up at random, are
+bit-identical.
+
+### Latency
+
+Each question is read in its own pass over the state, so a request costs about one pass per question:
+
+| Request | Positions per question | Median latency |
+|---|---:|---:|
+| 1 question, short text | 44 | 40 ms |
+| 5 questions, short text | 107 | 90 ms |
+| 1 question | 893 | 103 ms |
+| 1 question | 1,817 | 210 ms |
+| 5 questions | 1,823 | 1.03 s |
+| 1 question | 7,295 | 1.09 s |
+| 1 question | 15,875 | 3.34 s |
+| a 640 × 426 picture, 5 questions | 280 | 163 ms |
+| a 2560 × 1704 picture (tiled), 5 questions | 1,816 | 737 ms |
+| a 4 s clip, 3 questions | 82 | 128 ms |
+| a 30 s clip, 3 questions | 403 | 195 ms |
+
+Resident memory of the server: 0.3 GB after loading (the vision tower and the audio encoder load on their first
+request), about 1.2 GB in use.
+
+## ⚡ d1:3b on the NPU
+
+Accuracy and latency of `d1:3b` (LiquidAI/d1-3B revision `05b80faf`, package D1-3B-NPU2) served by FastFlowLM 1.0.17.
+
+> **Note:**
+> - AMD Ryzen AI MAX+ PRO 395 (Strix Halo, XDNA 2 NPU), 128 GB, Ubuntu 24.04, XRT, FLM's default NPU power mode (Performance).
+> - Latency is per request over HTTP on an otherwise idle machine, median of 7 (30,027 tokens: median of 3).
+
+### Accuracy against the upstream FP32 model
+
+Same top answer as the upstream model run in float32 with its own code, on 160 requests covering every question type
+(yes / no, choice and score; one or many questions, long states, pictures):
+
+| Requests | Answers | Same answer | Ties excluded |
+|---|---:|---:|---:|
+| Text only (129 requests) | 351 | 96.9% | 98.8% |
+| With pictures (31 requests) | 111 | 99.1% | 99.1% |
+
+A tie is an answer whose reference leads its runner-up by less than 0.05. Of the confident answers (a lead of 0.20 or
+more) one flips, a text yes / no question. The answer probabilities differ from the reference by about 0.02 on average.
+For comparison, the d1-3B Q4_K_M GGUF weights run in float32 give the same top answer on 97.1% of the answers without
+ties (this package: 98.9%): the layers the GGUF keeps at higher precision are run from its Q8_0 file in bfp16.
+
+Answers do not depend on what else is in a request or on the server: during a 10-minute run of 4 clients that send
+text and pictures, invalid requests and requests they hang up on, all 1,401 finished answers are bit-identical to the
+same requests sent alone; the same holds with a chat model served and used next to `d1:3b`. The XRT and HRX builds
+give bit-identical answers. On Windows (Ryzen AI 9 HX 370) the answers differ slightly from these (by 0.006 on average; only near ties
+change their top answer), with the same accuracy: 98.6% without ties and no confident answer flipped.
+
+### Latency
+
+| Request | Input tokens | Median latency |
+|---|---:|---:|
+| 1 question | 57 | 121 ms |
+| 1 question | 107 | 123 ms |
+| 4 questions | 238 | 128 ms |
+| 5 questions | 1,138 | 339 ms |
+| 5 questions | 2,038 | 472 ms |
+| 16 questions | 2,751 | 711 ms |
+| 5 questions | 5,738 | 1.66 s |
+| 5 questions | 11,138 | 3.94 s |
+| 1 question | 30,027 | 20.3 s |
+| a 640 × 480 picture, 3 questions | 321 | 358 ms |
+| an 800 × 600 picture, 5 questions | 372 | 351 ms |
+| a 640 × 480 picture, 20 questions | 744 | 557 ms |
+| a 1920 × 1080 picture, 3 questions | 854 | 730 ms |
+
+A request's time follows its input tokens. Above about 8,000 tokens most of it is attention over the long state (at
+30,027 tokens, 15 of the 20.3 s). On top of its tokens, a picture costs its pass through the vision tower: 358 ms for a
+640 × 480 photo with 3 questions, against 128 ms for 238 tokens of text.
+
+Resident memory of the server: 4.5 GB after loading and up to 6.5 GB with pictures and long requests from 4 clients.
