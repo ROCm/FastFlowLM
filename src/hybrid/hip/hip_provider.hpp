@@ -15,6 +15,8 @@ struct Binding {
     const void *host{}, *device{}; // identity witnesses only; expire at release
 };
 struct Stage {
+    // waits: explicit fences only. Each successful device free also implies a
+    // device synchronization. Copies block; registration and allocation can stall.
     Count calls{}, kernels{}, waits{}, frees{}, sync_copies{}, registrations{}, unregistrations{};
     Bytes diagnostic_bytes{}, status_bytes{};
     double register_ms{}, alloc_ms{}, execute_ms{}, wait_ms{}, teardown_ms{};

@@ -50,19 +50,28 @@ void descriptors() {
 }
 
 void decoding() {
-    // Sub-block 7: scale 2*16+3, min 3*16+4, high nibble 5, independent qh bit.
-    unsigned char block[176]{};
-    block[1] = 0x3c;
-    block[3] = 0x38;
-    block[7] = 0x80;
-    block[11] = 0xc0;
-    block[15] = 0x43;
-    block[143] = 0x50;
-    CHECK(gpu::kquant<false>(block, 255) == 35.f * 5 - 52.f / 2);
-    block[175] = 0x50;
-    CHECK(gpu::kquant<true>(block, 255) == 35.f * 5 - 52.f / 2);
-    block[47] = 0x80;
-    CHECK(gpu::kquant<true>(block, 255) == 35.f * 21 - 52.f / 2);
+    // Lane 31 of each group: d=1, dmin=1/2, q=1..8. Hand-packed scales
+    // (1,18,35,52,17,34,53,35) and minima (5,22,39,56,50,35,22,52).
+    unsigned char q4[144]{0, 0x3c, 0, 0x38, 0x41, 0x92, 0xe3, 0xb4,
+                          0xc5, 0x96, 0x67, 0xf8, 0x21, 0x32, 0x65, 0x43};
+    unsigned char q5[176]{};
+    std::copy_n(q4, 16, q5);
+    q4[47] = q5[79] = 0x21;
+    q4[79] = q5[111] = 0x43;
+    q4[111] = q5[143] = 0x65;
+    q4[143] = q5[175] = 0x87;
+    struct Witness { unsigned col; unsigned char bit; float low, high; };
+    constexpr Witness cases[]{
+        {31, 0x01, -1.5f, 14.5f}, {63, 0x02, 25, 313}, {95, 0x04, 85.5f, 645.5f}, {127, 0x08, 180, 1012},
+        {159, 0x10, 60, 332}, {191, 0x20, 186.5f, 730.5f}, {223, 0x40, 360, 1208}, {255, 0x80, 254, 814},
+    };
+    for (auto [col, bit, low, high] : cases) {
+        CHECK(gpu::kquant<false>(q4, col) == low);
+        q5[47] = static_cast<unsigned char>(~bit); // all other groups have bit 4
+        CHECK(gpu::kquant<true>(q5, col) == low);
+        q5[47] = bit;
+        CHECK(gpu::kquant<true>(q5, col) == high);
+    }
     unsigned char tail[68]{};
     tail[34] = 1;
     tail[35] = 0x3c;
@@ -77,6 +86,11 @@ void decoding() {
 struct Recorder final : gpu::Queue {
     int fail_pin = 0, fail_alias = 0, calls = 0;
     bool fail_alloc = false;
+    enum class Fault { none, busy, free_scratch, unpin } fault = Fault::none;
+    unsigned free_calls = 0, unpin_calls = 0;
+    std::vector<Buffer> scratch;
+    Recorder** observer = nullptr;
+    ~Recorder() override { if (observer) *observer = nullptr; }
     std::vector<void*> pinned, unpinned;
     Buffer aperture; // address witness only; never populated with weight bytes
     gpu::Dispatch last{};
@@ -89,13 +103,22 @@ struct Recorder final : gpu::Queue {
         if (int(pinned.size()) == fail_alias) return nullptr;
         return aperture.empty() ? p : aperture.data();
     }
-    bool unpin(void* p) override { unpinned.push_back(p); return true; }
-    void* allocate(Bytes n) override { return fail_alloc ? nullptr : new std::byte[n]; }
-    bool free_scratch(void* ptr) override { delete[] static_cast<std::byte*>(ptr); return true; }
+    bool unpin(void* p) override {
+        ++unpin_calls;
+        if (fault == Fault::unpin) return false;
+        unpinned.push_back(p);
+        return true;
+    }
+    void* allocate(Bytes n) override { return fail_alloc ? nullptr : scratch.emplace_back(n).data(); }
+    bool free_scratch(void* ptr) override {
+        ++free_calls;
+        if (fault == Fault::free_scratch) return false;
+        return std::erase_if(scratch, [ptr](const Buffer& b) { return b.data() == ptr; }) == 1;
+    }
     Error execute(const gpu::Dispatch& a, gpu::Stage&, std::span<gpu::Pick>) override {
         last = a;
         ++calls;
-        return Error::ok;
+        return fault == Fault::busy ? Error::busy : Error::ok;
     }
 };
 
@@ -126,6 +149,88 @@ void registration() {
         CHECK(log.pinned.size() == size_t(fault + 2) && log.calls == 0);
         std::ranges::reverse(log.pinned);
         CHECK(log.pinned == log.unpinned && !trace.live_registered && !trace.live_scratch);
+    }
+}
+
+void quarantine() {
+    using Fault = Recorder::Fault;
+    for (auto fault : {Fault::busy, Fault::free_scratch, Fault::unpin}) {
+        auto data = tensors(2);
+        auto b = open_fixture(data.sources(), budget);
+        auto p = recipe(data.shape, data.rows, budget);
+        std::weak_ptr<Memory> owner = b.memory;
+        gpu::Trace trace;
+        // Destroy the provider first. Normal Recorder destruction clears the
+        // observer; only an abandoned fake (and its stub scratch) needs rescue.
+        struct Rescue { Recorder* ptr; ~Rescue() { delete ptr; } } rescue{nullptr};
+        auto q = std::make_unique<Recorder>();
+        rescue.ptr = q.get();
+        q->observer = &rescue.ptr;
+        q->fault = fault;
+        auto a = gpu::provider(b.memory, std::move(q), &trace);
+        const auto& step = p.steps[0];
+        const auto need = a->probe(p, step, b.views);
+        auto loan = a->borrow(p, step, b.views);
+        CHECK(need.error == Error::ok && loan.error == Error::ok);
+        auto job = a->submit(loan.lease, {1, 2, 1, 7}, {});
+        CHECK(job.error == Error::ok);
+        CHECK(a->complete(job.ticket) == (fault == Fault::busy ? Error::failed : Error::ok));
+        CHECK(a->release(loan.lease) == Error::failed && trace.quarantined);
+        CHECK(a->acquire(job.ticket, get(b.views, Id::s).bytes, Reader::host).error == Error::failed);
+        CHECK(a->borrow(p, step, b.views).error == Error::unsupported);
+        CHECK(a->release(loan.lease) == Error::failed);
+        a.reset();
+        b.memory.reset();
+        CHECK(rescue.ptr && !owner.expired() && rescue.ptr->quarantine == owner.lock());
+        const auto& log = *rescue.ptr;
+        CHECK(log.calls == 1 && log.pinned.size() == 1 && log.unpinned.empty());
+        CHECK(log.free_calls == (fault == Fault::busy ? 0u : 1u));
+        CHECK(log.unpin_calls == (fault == Fault::unpin ? 1u : 0u));
+        CHECK(trace.live_registered == trace.peak_registered && trace.live_registered != 0);
+        CHECK(trace.live_scratch == (fault == Fault::unpin ? 0 : need.scratch));
+        CHECK(log.scratch.size() == (fault == Fault::unpin ? 0u : 1u));
+    }
+}
+
+void external_shared() {
+    for (bool shared_first : {false, true}) {
+        Rig r;
+        auto& raw = r.other;
+        auto& v = r.bound.views;
+        auto& p = r.plan;
+        auto q = std::make_unique<Recorder>();
+        auto& log = *q;
+        auto a = gpu::provider(r.bound.memory, std::move(q), nullptr);
+        CHECK(admit(p, r.bound, {*a, raw}) == Error::ok);
+        auto shared = raw.borrow(p, p.steps[0], v);
+        auto route = a->borrow(p, p.steps[1], v);
+        auto join = a->borrow(p, p.steps[2], v);
+        CHECK(shared.error == Error::ok && route.error == Error::ok && join.error == Error::ok);
+        const auto key = r.request.key;
+        auto s = raw.submit(shared.lease, key, {});
+        auto rg = a->submit(route.lease, key, {});
+        CHECK(s.error == Error::ok && rg.error == Error::ok);
+        if (shared_first) CHECK(raw.complete(s.ticket) == Error::ok);
+        CHECK(a->complete(rg.ticket) == Error::ok);
+        const auto range = get(v, Id::s).bytes;
+        std::array deps{a->acquire(rg.ticket, get(v, Id::r).bytes, Reader::join),
+                        a->acquire(rg.ticket, get(v, Id::g).bytes, Reader::join),
+                        raw.acquire(s.ticket, range, Reader::join)};
+        if (!shared_first) {
+            CHECK(deps[2].error == Error::busy && a->submit(join.lease, key, deps).error == Error::invisible);
+            CHECK(raw.complete(s.ticket) == Error::ok);
+            deps[2] = raw.acquire(s.ticket, range, Reader::join);
+        }
+        CHECK(deps[2].error == Error::ok && raw.sync_bytes == range.size);
+        ++deps[2].ticket.key.attempt;
+        CHECK(a->submit(join.lease, key, deps).error == Error::invisible && log.calls == 1);
+        --deps[2].ticket.key.attempt;
+        auto y = a->submit(join.lease, key, deps);
+        CHECK(y.error == Error::ok && log.calls == 2 && raw.shared == 1 && raw.live() == 1);
+        CHECK(static_cast<const void*>(log.last.s) == bytes(r.bound, Id::s).data());
+        CHECK(a->complete(y.ticket) == Error::ok);
+        CHECK(a->release(join.lease) == Error::ok && a->release(route.lease) == Error::ok);
+        CHECK(raw.release(shared.lease) == Error::ok && log.unpinned == log.pinned);
     }
 }
 
@@ -217,6 +322,8 @@ int main() try {
     descriptors();
     decoding();
     registration();
+    quarantine();
+    external_shared();
     lifetime();
     std::cout << "hip host eligibility and lease protocol OK (no device)\n";
 } catch (const std::exception& e) {

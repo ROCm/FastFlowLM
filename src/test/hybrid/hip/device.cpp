@@ -16,7 +16,38 @@ Bytes hash(Data data) {
     return h;
 }
 
+// Separate immutable weights from request-local bytes, then run all three GPU steps.
+void two_roots() {
+    struct Split final : Memory {
+        mutable std::array<Buffer, 2> roots;
+        Mapping lookup(Bytes id) const override { return {7, Domain::shareable, roots.at(id - 1)}; }
+    };
+    auto data = tensors(2);
+    auto owner = std::make_shared<Split>();
+    Opened b{Error::ok, owner, data.views};
+    for (size_t i = 0; i < b.views.size(); ++i) {
+        auto& v = b.views[i];
+        v.bytes.root = v.access == Access::read && v.id != Id::x ? 1 : 2;
+        auto& root = owner->roots.at(v.bytes.root - 1);
+        v.bytes.offset = root.size() + 64;
+        root.resize(v.bytes.offset + v.bytes.size);
+        std::ranges::copy(data.payloads.at(i), root.data() + v.bytes.offset);
+    }
+    gpu::Trace trace;
+    auto a = gpu::observed(owner, trace);
+    Invocation call{{4, 1, 1, 7}};
+    auto out = scripted(recipe(data.shape, data.rows, budget), b, {*a, *a}, call);
+    CHECK(out.error == Error::ok && call.decision == Decision::published);
+    compare(data, out, false);
+    auto& first = trace.stage(Op::shared_raw);
+    CHECK(first.registrations == 2 && first.unregistrations == 2);
+    CHECK(trace.peak_registered == owner->roots[0].size() + owner->roots[1].size());
+    CHECK(!trace.live_registered && !trace.live_scratch && !trace.quarantined);
+    std::cout << "two roots registered=" << trace.peak_registered << " released=2\n";
+}
+
 void shared_read() {
+    two_roots();
     Rig r;
     auto& b = r.bound;
     auto& p = r.plan;
@@ -53,6 +84,7 @@ void shared_read() {
         CHECK(provider.release(lease) == Error::ok);
         return s;
     };
+    // Keep only owner coordinates after unregistration, never the expired mapping witness.
     auto actual = read_raw(*a, raw.lease);
     CHECK(!proof.live_registered && !proof.live_scratch);
     CHECK(bytes(b, Id::s).back() == std::byte{0xff});
@@ -62,8 +94,8 @@ void shared_read() {
     CHECK(peer.error == Error::ok);
     const auto& same = r.other.jobs.at(peer.lease).bound;
     for (auto id : weights) {
-        CHECK(get(same.views, id).bytes == proof.binding(id).bytes);
-        CHECK(bytes(same, id).data() == proof.binding(id).host);
+        CHECK(get(same.views, id).bytes == get(b.views, id).bytes);
+        CHECK(bytes(same, id).data() == bytes(b, id).data());
     }
     auto expected = read_raw(r.other, peer.lease);
     for (Count i = 0; i < actual->size(); ++i) near((*actual)[i], (*expected)[i], i / width, i % width);
@@ -156,11 +188,11 @@ void routes() {
             const auto [id, w] = picks[t * 8 + j];
             if (id != e) throw std::runtime_error("row " + std::to_string(t) + " slot " + std::to_string(j) +
                 " expected expert " + std::to_string(e) + " got " + std::to_string(id));
-            const double a = std::exp(score(j)) / sum;
-            near(w, a, t, e);
+            const double coefficient = std::exp(score(j)) / sum;
+            near(w, coefficient, t, e);
             mass += w;
             auto value = [](Count q) { return (35. * q - 26.) / 128; };
-            r += a * silu(x * value(5)) * (x * value(1 + e % 8)) * value(16 + e % 13);
+            r += coefficient * silu(x * value(5)) * (x * value(1 + e % 8)) * value(16 + e % 13);
         }
         near(float(mass), 1, t, 0);
         for (Count j = 0; j < layer::d; ++j) {
@@ -203,6 +235,7 @@ void control() {
         for (int arm : {0, 1}) {
             const bool solo = arm == pair % 2;
             trace = {};
+            std::ranges::fill(picks, gpu::Pick{UINT32_MAX, std::numeric_limits<float>::quiet_NaN()});
             trace.picks = picks;
             Invocation call{{1, ++attempt, 1, 7}};
             auto start = Clock::now();
@@ -234,20 +267,20 @@ void control() {
             std::cout << (solo ? "gpu-only" : "gpu+fixture") << " phase=" << phase << " pair=" << pair
                       << " wall_ms=" << elapsed << " y0=" << out.y->front() << " y1=" << out.y->at(1)
                       << " scratch=" << trace.peak_scratch << " registered=" << trace.peak_registered
-                      << " binding=mapped weight_copy=0 activation_staging=0\n";
+                      << " binding=mapped adapter_weight_copy=0 adapter_activation_staging=0\n";
             for (const auto& op : p.steps) {
                 auto& s = trace.stage(op.op);
                 if (!solo && op.op == Op::shared_raw) { CHECK(!s.calls); continue; }
                 const unsigned kernels = op.op == Op::shared_raw ? 2 : op.op == Op::routed_and_gate ? 4 : 1;
                 CHECK(s.calls == 1 && s.waits == 1 && s.kernels == kernels && s.frees == 1);
-                CHECK(s.sync_copies == (op.op == Op::routed_and_gate ? 2 : 1) && s.status_bytes == 4);
+                CHECK(s.sync_copies == (op.op == Op::routed_and_gate ? 2u : 1u) && s.status_bytes == 4);
                 CHECK(s.diagnostic_bytes == (op.op == Op::routed_and_gate ? picks.size() * sizeof(gpu::Pick) : 0));
                 std::cout << "  op=" << int(op.op) << " kernels=" << s.kernels << " register_ms=" << s.register_ms
-                          << " alloc_ms=" << s.alloc_ms << " execute_ms=" << s.execute_ms << " waits=" << s.waits
+                          << " alloc_ms=" << s.alloc_ms << " execute_ms=" << s.execute_ms << " explicit_waits=" << s.waits
                           << " wait_ms=" << s.wait_ms << " sync_copies=" << s.sync_copies
                           << " status_bytes=" << s.status_bytes << " diagnostic_bytes=" << s.diagnostic_bytes
                           << " registrations=" << s.registrations << " unregistrations=" << s.unregistrations
-                          << " frees=" << s.frees << " teardown_ms=" << s.teardown_ms << '\n';
+                          << " implicit_sync_hipFree=" << s.frees << " teardown_ms=" << s.teardown_ms << '\n';
             }
         }
     }
