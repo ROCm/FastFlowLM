@@ -1443,17 +1443,21 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     if (!jdb.empty())
         P.run(P_EDN, eops * (1 - fd), ov::OP_DQ, [&](int from) -> npu_app& { return P.expert_app(*P.exp_dn2, cdb, jdb, FF, 0, from, false); },
               dn, gu, P.dec->experts_down(il));
-    // the experts' y of rows [r0, r1) added to out (in each token's expert order)
-    auto add_rows = [&](int r0, int r1) {
+    // the experts' y of rows below r1 added to out, in each token's expert order: a token's sum stops at its first
+    // expert not read in yet and the next call goes on from there (the order, and so the results, of one run's)
+    std::vector<uint8_t> kdone(jdb.empty() ? 0 : (size_t)T, 0);
+    auto add_rows = [&](int r1) {
         par_for(T, [&](int t) {
             float* o = out + (size_t)t * D;
-            for (int k = 0; k < TOPK; k++) {
+            int k = kdone[(size_t)t];
+            for (; k < TOPK; k++) {
                 const int sl = slot[(size_t)t * TOPK + k];
-                if (sl < r0 || sl >= r1) continue;
+                if (sl >= r1) break;
                 const float wk = topw[(size_t)t * TOPK + k];
                 const u16* r = dn.data() + (size_t)sl * D;
                 for (int d = 0; d < D; d++) o[d] += wk * bf2f(r[d]);
             }
+            kdone[(size_t)t] = (uint8_t)k;
         });
     };
     if (P.queue_runs) {
@@ -1471,7 +1475,7 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
                 const u16* s = sd.data() + (size_t)t * D;
                 for (int d = 0; d < D; d++) o[d] = sgate[t] * bf2f(s[d]);
             });
-            add_rows(0, RA);
+            add_rows(RA);
             P.conv_ms += ms_since(tg);
         }
         P.drain();
@@ -1483,7 +1487,7 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     P.sync_from(dn, (size_t)(RE - r0) * D, (size_t)r0 * D);
 
     auto tg = clk::now();
-    if (!jdb.empty()) add_rows(RA, RE);
+    if (!jdb.empty()) add_rows(RE);
     else
         par_for(T, [&](int t) {
             float* o = out + (size_t)t * D;

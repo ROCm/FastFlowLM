@@ -2445,7 +2445,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         for (int st = 1; st < HC; st++) std::memcpy(res + (size_t)t * HCD + st * D, res + (size_t)t * HCD, D * sizeof(float));
     }, T > 1);
     // a long pass on the prefill backend: the residual as bf16 from here (res: the PLE block's fp32 copy)
-    const bool r16 = res16::on() && mm_ && T >= res16::MIN_T && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr;
+    const bool r16 = res16::on() && mm_ && T >= res16::min_t() && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr;
     if (r16 && s.res16.size() < (size_t)T * HCD) s.res16.resize((size_t)T * HCD);
     u16* const res16 = r16 ? s.res16.data() : nullptr;
     if (r16) res16::narrow(res16, res, T);

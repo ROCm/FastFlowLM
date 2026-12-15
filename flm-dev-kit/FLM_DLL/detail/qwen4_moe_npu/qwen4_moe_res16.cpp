@@ -62,6 +62,11 @@ bool on() {
     return v;
 }
 
+int min_t() {
+    static const int v = std::getenv("Q4M_RES16_MIN") ? std::atoi(std::getenv("Q4M_RES16_MIN")) : 64;
+    return v;
+}
+
 void narrow(u16* res16, const float* res, int T) {
     par_for((int64_t)T * HCD / 16, [&](int64_t i) { store_bf16x16(res16 + i * 16, _mm512_loadu_ps(res + i * 16)); });
 }

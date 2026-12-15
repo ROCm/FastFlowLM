@@ -2,7 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file qwen4_moe_res16.hpp
-/// \brief the bf16 residual of a long pass (Q4M_RES16, default on; 0: off, the fp32 residual): a pass of MIN_T tokens or
+/// \brief the bf16 residual of a long pass (Q4M_RES16, default on; 0: off, the fp32 residual): a pass of min_t() tokens or
 ///        more on the prefill backend keeps the residual streams as bf16 [T][HCD], rounded after every update. The
 ///        mixers' sweeps over it are memory bound (2K prefill: 32 MB instead of 64 MB, read and written about 160 times).
 /// \note  Its own translation unit: code added to qwen4_moe_forward.cpp moves the compiler's inlining there and with it
@@ -16,10 +16,10 @@
 
 namespace q4m::res16 {
 
-constexpr int MIN_T = 64;
-
 /// \brief Q4M_RES16 (read once)
 bool on();
+/// \brief the shortest pass on the bf16 residual (Q4M_RES16_MIN, default 64; read once)
+int min_t();
 
 /// \brief res16[T][HCD] = res rounded to bf16
 void narrow(u16* res16, const float* res, int T);
