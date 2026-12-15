@@ -192,7 +192,8 @@ class Cli(unittest.TestCase):
     def test_docs_only(self):
         out = cli("--files", "docs/docs/models/d3.md", "README.md", "src/README.md",
                   "assets/logo.png", "src/tb_files/panda.png", "src/iceCream.jpg",
-                  "src/home_install.sh~", ".github/ISSUE_TEMPLATE/bug.yml", "src/wix/.gitignore")
+                  "src/home_install.sh~", ".github/ISSUE_TEMPLATE/bug.yml", "src/wix/.gitignore",
+                  ".github/ci/MERGE_QUEUE.md")
         self.assertEqual(out["run_tests"], "false")
         self.assertEqual(out["families"], "")
         self.assertEqual(out["asr_full"], "false")
