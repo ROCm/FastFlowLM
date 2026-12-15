@@ -10,6 +10,7 @@ so a failure shows by name in the report rather than as "run_all.py exited 1".
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shutil
@@ -19,7 +20,8 @@ import threading
 import time
 from pathlib import Path
 
-from ..harness import FAIL, PASS, SKIP, Result, ServerGone, expect
+from ..harness import FAIL, PASS, SKIP, WARN, Result, ServerGone, expect
+from ..plan import GPU_BACKENDS
 
 NAME = "api"
 DESCRIPTION = "OpenAI API and usage contract tests from src/test, per model"
@@ -36,6 +38,13 @@ AUTO_MODEL_TIMEOUT = 10 * 60
 USAGE_TIMEOUT = 10 * 60
 
 AUTO_MODEL_CASE = "routed_chat_json_sse_headers_and_named_isolation"
+# The cases of test_auto_model.py the rules-only server runs, in the order
+# the module runs them: what a server with --auto-model and one pinned
+# candidate can show. The discovery and validation cases need no second
+# candidate and load nothing; the others need d3, two devices, an empty or
+# split pool, or r2t2, and are manual.
+AUTO_MODEL_CASES = ("q2_enabled_discovery_and_isolation", "validation_ordering_and_named_preview",
+                    AUTO_MODEL_CASE)
 AUTO_MODEL_CASE_PREFIX = "auto_model."
 AUTO_MODEL_ENV = {
     "FLM_TEST_AUTO_MODEL": "on",
@@ -58,6 +67,224 @@ USAGE_PASSED = re.compile(r"^Test (\d+) PASSED$")
 USAGE_FAIL = re.compile(r"^FAIL: (.*)$")
 
 
+# Which cases a job runs. Every case in src/test/openai_api_test names a tier
+# (flm_api.TIERS): core runs on every package a pull request tests, variant
+# on the primary package only once the merge queue tests the others
+# (CI_MQ_LIVE=true; until then on every package, as before), full only on the
+# nightly. Whatever the tier, a Windows XRT job also runs the cases sensitive
+# to the OS and a Linux HRX job those sensitive to the runtime.
+# FLM_CASE_TIERS=off runs every case on every tier, as before the tiers;
+# build-and-test.yml sets it for a release, which runs on the pr tier but has
+# no nightly to catch what the full cases would, and from vars.FLM_CASE_TIERS.
+# "Every case" is every case of a CI tier: a manual case needs what no job
+# provides, so no job runs it, and each reports it as left out instead.
+# A module the pull request changes (ctx.api_modules) runs every case of a
+# CI tier too, so a new or changed case runs on the pull request that adds it,
+# and so does each run_all.py module that imports from it (with_importers),
+# whose cases run the changed module's helpers.
+PR_CASE_TIERS = ["core", "variant"]
+CI_CASE_TIERS = ["core", "variant", "full"]  # flm_api.CI_TIERS
+# Label prefixes of the primary packages: Linux XRT for the NPU backends,
+# Windows HIPEP for oga-hipep, which no other job tests (build-and-test.yml
+# gives both --primary-variant, which the harness's ctx.primary carries).
+PRIMARY_LABELS = ("linux-xrt", "windows-hipep")
+SENSITIVE_BY_LABEL = {"windows-xrt": ["os"], "linux-hrx": ["runtime"]}
+USAGE_MODULE = "openai_usage"
+USAGE_TIER_LINE = re.compile(r'^TIER = "(\w+)"', re.MULTILINE)
+# run_all.py --list: "test_x.case tier=core scope=model [sensitive=os]".
+LIST_LINE = re.compile(r"^(\S+) tier=(\w+) ")
+LIST_TIMEOUT = 120
+MANUAL_WHY = "manual: needs what no CI job provides (see its docstring)"
+
+
+class CaseSelection:
+    """The cases of this suite one job runs: tiers None means every CI tier
+    (sensitive then adds nothing); modules are those of which every case of
+    a CI tier runs whatever the tiers."""
+
+    def __init__(self, tiers: list[str] | None, sensitive: list[str] | None,
+                 modules: list[str] | None = None):
+        self.tiers = tiers
+        self.sensitive = sensitive
+        self.modules = list(modules or [])
+
+    def args(self) -> list[str]:
+        """run_all.py's arguments for this selection."""
+        if self.tiers is None:
+            return ["--tier", ",".join(CI_CASE_TIERS)]
+        args = ["--tier", ",".join(self.tiers)]
+        if self.sensitive:
+            args += ["--sensitive", ",".join(self.sensitive)]
+        run_all_modules = [m for m in self.modules if m != USAGE_MODULE]
+        if run_all_modules:
+            args += ["--all-tiers", ",".join(run_all_modules)]
+        return args
+
+    def runs_usage(self, tier: str | None) -> bool:
+        """Whether the usage script, whose tests are of this tier, runs."""
+        tier = tier or "full"
+        if self.tiers is None or USAGE_MODULE in self.modules:
+            return tier in CI_CASE_TIERS
+        return tier in self.tiers
+
+
+def case_selection(ctx, model: str = "") -> CaseSelection:
+    """Which cases ctx's job runs for model.
+
+    Every case of a CI tier runs off the pr tier, with the case tiers off
+    (FLM_CASE_TIERS, or the harness's ctx.case_tiers False), and for a model
+    the change adds (ctx.added). On the pr tier, core and variant run until
+    the merge queue is live (ctx.mq_live), then core only except on the
+    primary package (ctx.primary); the sensitivities the job names
+    (ctx.sensitive) run whatever their tier, and so does every case of a CI
+    tier in the modules the change touches (ctx.api_modules). Without those
+    harness fields they follow from the label and CI_MQ_LIVE.
+    """
+    tier = getattr(ctx, "tier", None)
+    label = getattr(ctx, "label", "") or ""
+    modules = list(getattr(ctx, "api_modules", None) or [])
+    added = getattr(ctx, "added", None)
+    if (os.environ.get("FLM_CASE_TIERS", "on") == "off" or getattr(ctx, "case_tiers", True) is False
+            or tier != "pr" or (model and callable(added) and added(model))):
+        return CaseSelection(None, None, modules)
+    mq_live = getattr(ctx, "mq_live", None)
+    if mq_live is None:
+        mq_live = os.environ.get("CI_MQ_LIVE", "") == "true"
+    primary = getattr(ctx, "primary", None)
+    if primary is None:
+        primary = label.startswith(PRIMARY_LABELS)
+    tiers = PR_CASE_TIERS if primary or not mq_live else ["core"]
+    sensitive = getattr(ctx, "sensitive", None)
+    if sensitive is None:
+        sensitive = next((tags for prefix, tags in SENSITIVE_BY_LABEL.items()
+                          if label.startswith(prefix)), None)
+    return CaseSelection(list(tiers) if tiers is not None else None,
+                         sorted(sensitive) if sensitive else None, modules)
+
+
+def usage_tier(script: Path) -> str | None:
+    """The tier test_usage_contract.py declares (TIER = "..."), if any."""
+    m = USAGE_TIER_LINE.search(script.read_text(encoding="utf-8"))
+    return m.group(1) if m else None
+
+
+def list_cases(run_all: Path, args: list[str],
+               errors: list[str] | None = None) -> dict[str, str] | None:
+    """The cases run_all.py picks with these selection arguments (none:
+    every case), by name, with their tiers; None if it cannot list them,
+    after appending why to errors."""
+    why = ""
+    try:
+        out = subprocess.run([sys.executable, str(run_all), "--list", *args],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             cwd=str(run_all.parent), timeout=LIST_TIMEOUT,
+                             env=dict(os.environ, PYTHONIOENCODING="utf-8",
+                                      PYTHONDONTWRITEBYTECODE="1"))
+    except (OSError, subprocess.SubprocessError) as e:
+        why = f"cannot run run_all.py --list {' '.join(args)}: {e}"
+    else:
+        if out.returncode == 0:
+            return {m.group(1): m.group(2) for m in map(LIST_LINE.match, out.stdout.splitlines()) if m}
+        why = (f"run_all.py --list {' '.join(args)} exited {out.returncode}: "
+               f"{(out.stderr or out.stdout).strip()[-300:]}")
+    print(f"  [{NAME}] {why}", flush=True)
+    if errors is not None:
+        errors.append(why)
+    return None
+
+
+def sibling_imports(tree: ast.Module) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    """What a test module imports from the test modules beside it
+    (test_*.py), at its top level: local name -> (module, function) for
+    from test_x import f, and local name -> module for import test_x.
+    test_case_tiers.py's scanner follows the same imports."""
+    imported: dict[str, tuple[str, str]] = {}
+    imported_modules: dict[str, str] = {}
+    for n in tree.body:
+        if isinstance(n, ast.ImportFrom) and n.level == 0 and (n.module or "").startswith("test_"):
+            for alias in n.names:
+                imported[alias.asname or alias.name] = (n.module, alias.name)
+        elif isinstance(n, ast.Import):
+            for alias in n.names:
+                if alias.name.startswith("test_") and "." not in alias.name:
+                    imported_modules[alias.asname or alias.name] = alias.name
+    return imported, imported_modules
+
+
+def with_importers(test_dir: Path, modules: list[str]) -> list[str]:
+    """modules, then the test modules in test_dir that import from one of
+    them, directly or through another (sorted): a helper a changed module
+    defines runs in the cases of the modules that use it too. A module that
+    cannot be read or parsed imports nothing here."""
+    uses: dict[str, set[str]] = {}
+    for path in sorted(test_dir.glob("test_*.py")):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (OSError, SyntaxError, ValueError):
+            continue
+        imported, imported_modules = sibling_imports(tree)
+        uses[path.stem] = {m for m, _ in imported.values()} | set(imported_modules.values())
+    reached = set(modules)
+    while True:
+        more = {m for m, used in uses.items() if m not in reached and used & reached}
+        if not more:
+            break
+        reached |= more
+    return list(modules) + sorted(reached - set(modules))
+
+
+def run_all_modules(run_all: Path) -> set[str] | None:
+    """The modules run_all.py runs, by name: the names in its MODULES list,
+    read from the source rather than imported (which would import every
+    test module); None if it has no such list."""
+    try:
+        tree = ast.parse(run_all.read_text(encoding="utf-8"), filename=str(run_all))
+    except (OSError, SyntaxError, ValueError):
+        return None
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.List)
+                and any(isinstance(t, ast.Name) and t.id == "MODULES" for t in node.targets)):
+            return {e.id for e in node.value.elts if isinstance(e, ast.Name)}
+    return None
+
+
+def deselect(ctx, model: str, every_case: dict[str, str] | None,
+             picked: dict[str, str] | None) -> None:
+    """Reports the cases of run_all.py this job leaves out for model in
+    ctx.deselected, as the harness does its own (Case.gate): the summary
+    counts them and results.json lists them. A manual case is among them on
+    every job, the nightly too."""
+    if every_case is None or picked is None:
+        return
+    for name, tier in every_case.items():
+        if name not in picked:
+            ctx.deselected.append({"suite": NAME, "case": name, "model": model, "tier": tier,
+                                   "why": MANUAL_WHY if tier == "manual" else f"{tier} tier"})
+
+
+# test_device_load.activity_belongs_to_the_serving_process (the #1160 guard)
+# needs FLM_TEST_DEVICE_LOAD naming the device the model runs on, on a
+# Windows host whose counters report per-process use: the nightly's Windows
+# XRT and Windows HIPEP jobs. It is a full case, so the nightly gets the
+# variable, and so does a pull request that changes test_device_load.py (it
+# runs every case of the module); any other pull request's Windows XRT job
+# runs the case (sensitive os) to a skip, as before.
+DEVICE_LOAD_LABELS = ("windows-xrt", "windows-hipep")
+DEVICE_LOAD_MODULE = "test_device_load"
+
+
+def device_load_env(ctx, model: str) -> dict[str, str]:
+    """FLM_TEST_DEVICE_LOAD for model on a job that can measure it and runs the
+    guard (the nightly, or a pull request that changes its module), else nothing."""
+    label = getattr(ctx, "label", "") or ""
+    runs_it = (getattr(ctx, "tier", None) == "full"
+               or DEVICE_LOAD_MODULE in (getattr(ctx, "api_modules", None) or []))
+    if not runs_it or not label.startswith(DEVICE_LOAD_LABELS):
+        return {}
+    backend = getattr(ctx.plan.model(model), "backend", "") or ""
+    return {"FLM_TEST_DEVICE_LOAD": "gpu" if backend in GPU_BACKENDS else "npu"}
+
+
 # Content logging mode pinned on this suite's server and declared to run_all.py
 # so test_request_id.py and test_log_privacy.py match the server even if the
 # runner environment sets FLM_LOG_CONTENT or FLM_LOG_RAW_OUTPUT.
@@ -72,7 +299,9 @@ def run(ctx) -> None:
     run_all = tests / "openai_api_test" / "run_all.py"
     auto_model_test = tests / "openai_api_test" / "test_auto_model.py"
     usage = tests / "openai_usage" / "test_usage_contract.py"
-    with ctx.case(NAME, "scripts-present") as case:
+    with ctx.case(NAME, "scripts-present", tier="core", scope="once",
+                  os_reviewed="checks the checkout holds the scripts") as case:
+        case.gate()
         missing = [str(p) for p in (run_all, auto_model_test, usage) if not p.is_file()]
         # The workflow sparse-checks-out these directories; a path change there
         # would otherwise look like every model passing nothing.
@@ -98,19 +327,31 @@ def run(ctx) -> None:
     test_auto_model_rules_only(ctx, models[0], auto_model_test)
 
 
+def auto_model_changed(ctx, auto_model_test: Path) -> bool:
+    """Whether the change touches test_auto_model.py, or a module it imports
+    from (ctx.api_modules, with_importers): then the rules-only auto server
+    runs whatever its tier, as every case of a changed module does."""
+    modules = list(getattr(ctx, "api_modules", None) or [])
+    return bool(modules) and auto_model_test.stem in with_importers(auto_model_test.parent, modules)
+
+
 def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
-    """Runs the routed JSON/SSE/header contract on one rules-only --auto-model server.
+    """Runs the auto row, validation ordering and routed JSON/SSE/header
+    contracts (AUTO_MODEL_CASES) on one rules-only --auto-model server.
 
     Pinned to the already-planned first model via --auto-models (no --decision /
     d3 sidecar, no new pulls), covering both NPU and GPU API plans.
     """
     server_args = ["--auto-model", "--auto-models", model]
     always_thinks = ["--always-thinks"] if ctx.plan.model(model).always_thinks else []
-    expected_case = f"{AUTO_MODEL_CASE_PREFIX}test_auto_model.{AUTO_MODEL_CASE}"
+    expected_cases = [f"{AUTO_MODEL_CASE_PREFIX}test_auto_model.{name}" for name in AUTO_MODEL_CASES]
+    expected_summary = (len(AUTO_MODEL_CASES), 0, 0)
     with ctx.server(f"{NAME}-auto-model", server_args) as server:
         args = [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout),
-                *always_thinks, "-k", AUTO_MODEL_CASE]
-        with ctx.case(NAME, "auto_model_rules_only", model, server) as case:
+                *always_thinks, *(arg for name in AUTO_MODEL_CASES for arg in ("-k", name))]
+        with ctx.case(NAME, "auto_model_rules_only", model, server, tier="variant",
+                      os_reviewed="runs test_auto_model.py; routing is host logic") as case:
+            case.gate(changed=auto_model_changed(ctx, auto_model_test))
             parser = RunAllParser(ctx, model, server, case_prefix=AUTO_MODEL_CASE_PREFIX)
             out = run_script(ctx, auto_model_test, args, model, AUTO_MODEL_TIMEOUT,
                              on_line=parser.feed, extra_env=AUTO_MODEL_ENV)
@@ -120,17 +361,22 @@ def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
                    f"flm serve exited during {auto_model_test.name}, after "
                    f"{parser.last_case or 'no case'}")
             parser.check(out)
-            if parser.summary != (1, 0, 0) or parser.cases != [expected_case]:
+            if parser.summary != expected_summary or parser.cases != expected_cases:
                 case.data["output_tail"] = out.tail()
-            expect(parser.summary == (1, 0, 0),
-                   f"expected 1 passed, 0 failed, 0 skipped from {auto_model_test.name}, "
-                   f"got {parser.summary}")
-            expect(parser.cases == [expected_case],
-                   f"expected case {expected_case}, ran {parser.cases}")
+            expect(parser.summary == expected_summary,
+                   f"expected {len(AUTO_MODEL_CASES)} passed, 0 failed, 0 skipped from "
+                   f"{auto_model_test.name}, got {parser.summary}")
+            expect(parser.cases == expected_cases,
+                   f"expected cases {expected_cases}, ran {parser.cases}")
 
 
 def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
-    with ctx.case(NAME, "load", model, server) as case:
+    # The first load on Windows: the model directory (SHGetFolderPathA or
+    # FLM_MODEL_PATH), paths joined with backslashes and opened as ANSI, the
+    # delay-loaded engine DLL. Every api case depends on it.
+    with ctx.case(NAME, "load", model, server, tier="core", sensitive=("os",),
+                  guards="#1066 / 72d54c0a (delay-loaded engine DLL), issue #83 (model "
+                         "directory)") as case:
         # Loading (and downloading) gets its own case and timeout, so a model
         # that cannot load is one failure rather than every case timing out.
         server.client.chat(model, [{"role": "user", "content": "Hi"}], stream=False,
@@ -143,18 +389,56 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
     always_thinks = ["--always-thinks"] if info.always_thinks else []
     if info.reasoning_budget:
         always_thinks += ["--reasoning-budget", str(info.reasoning_budget)]
-    with ctx.case(NAME, "openai_api_test", model, server) as case:
+    selection = case_selection(ctx, model)
+    # A changed module's helpers run in the modules that import them, which
+    # run every case too; run_all.py refuses a module it does not run
+    # (test_backend_metadata), and would then run nothing: only its MODULES
+    # reach --all-tiers.
+    changed = with_importers(run_all.parent, selection.modules)
+    if changed != selection.modules:
+        print(f"  [{NAME}] {model}: also every case of "
+              f"{', '.join(changed[len(selection.modules):])}, which import from "
+              f"{', '.join(selection.modules)}", flush=True)
+    known = run_all_modules(run_all)
+    selection.modules = [m for m in changed
+                         if m == USAGE_MODULE or (known is not None and m in known)]
+    errors: list[str] = []
+    if known is None and any(m != USAGE_MODULE for m in changed):
+        errors.append(f"no MODULES list in {run_all.name}: the changed modules "
+                      f"run only the cases of this job's tiers")
+    every_case = list_cases(run_all, [], errors)
+    picked = list_cases(run_all, selection.args(), errors)
+    if every_case is None or picked is None:
+        errors.append("the cases this job leaves out are not reported")
+    if errors:
+        # A warning rather than a silence: the report would otherwise look
+        # as if this job left nothing out.
+        ctx.record(Result(NAME, "case_listing", WARN, model, "; ".join(errors)))
+    deselect(ctx, model, every_case, picked)
+    with ctx.case(NAME, "openai_api_test", model, server, tier="core",
+                  os_reviewed="runs run_all.py as a process; its modules' cases carry "
+                              "their own sensitivities") as case:
         parser = RunAllParser(ctx, model, server)
         timeout = LONG_REASONING_RUN_ALL_TIMEOUT if info.reasoning_budget else RUN_ALL_TIMEOUT
-        out = run_script(ctx, run_all, common + always_thinks, model, timeout,
-                         on_line=parser.feed, server_log=server.log_path)
+        out = run_script(ctx, run_all, common + always_thinks + selection.args(), model, timeout,
+                         on_line=parser.feed, server_log=server.log_path,
+                         extra_env=device_load_env(ctx, model))
         case.data.update(out.data())
         parser.flush()
         # Before the output checks: after a crash, they would only blame run_all.py.
         expect(server.alive(), f"flm serve exited during run_all.py, in "
                                f"{parser.module} after {parser.last_case or 'no case'}")
         parser.check(out)
-    with ctx.case(NAME, "openai_usage", model, server) as case:
+    tier = usage_tier(usage)
+    if not selection.runs_usage(tier):
+        ctx.deselected.extend(
+            {"suite": NAME, "case": name, "model": model, "tier": tier or "full",
+             "why": MANUAL_WHY if tier == "manual" else f"{tier or 'full'} tier"}
+            for name in USAGE_TESTS.values())
+        return
+    with ctx.case(NAME, "openai_usage", model, server, tier="core",
+                  os_reviewed="runs test_usage_contract.py as a process; usage is host "
+                              "logic") as case:
         out = run_script(ctx, usage, common, model, USAGE_TIMEOUT)
         case.data.update(out.data())
         check_usage(ctx, model, out)
@@ -192,7 +476,7 @@ class ScriptOutput:
 
 def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
                on_line=None, *, server_log: Path | None = None,
-               extra_env: dict[str, str] | None = None) -> ScriptOutput:
+               extra_env: dict[str, str] | None = None, suite: str = NAME) -> ScriptOutput:
     """Runs one test script to completion or timeout, keeping its output.
 
     on_line sees each line as it comes and may return a reason to stop the
@@ -200,7 +484,7 @@ def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
     report keeps only a tail of it.
     """
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", model)
-    out = ScriptOutput(script, ctx.out_dir / f"api-{script.stem}-{safe}.log")
+    out = ScriptOutput(script, ctx.out_dir / f"{suite}-{script.stem}-{safe}.log")
     env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
                PYTHONDONTWRITEBYTECODE="1")
     if server_log is not None:
@@ -218,7 +502,7 @@ def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
     if catalog.is_file():
         env.setdefault("FLM_MODEL_LIST", str(catalog))
     cmd = [sys.executable, "-u", str(script)] + args
-    print(f"  [{NAME}] {model}: {script.name} (log: {out.log.name})", flush=True)
+    print(f"  [{suite}] {model}: {script.name} (log: {out.log.name})", flush=True)
     started = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             cwd=str(script.parent), env=env)
@@ -259,8 +543,9 @@ class RunAllParser:
     next marker line (or the end of output) closes it.
     """
 
-    def __init__(self, ctx, model: str, server, *, case_prefix: str = ""):
+    def __init__(self, ctx, model: str, server, *, case_prefix: str = "", suite: str = NAME):
         self.ctx = ctx
+        self.suite = suite
         self.model = model
         self.server = server
         self.case_prefix = case_prefix
@@ -276,7 +561,7 @@ class RunAllParser:
         if m:
             self.flush()
             mark, name, seconds, detail = m.groups()
-            self._pending = Result(NAME, f"{self.case_prefix}{name}", STATUS[mark], self.model,
+            self._pending = Result(self.suite, f"{self.case_prefix}{name}", STATUS[mark], self.model,
                                    (detail or "").strip(), float(seconds or 0))
             if "cannot reach the server" in self._pending.detail and self.server.died(grace=3):
                 # Every later case would fail the same way; the crash is the

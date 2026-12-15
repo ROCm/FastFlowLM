@@ -121,6 +121,16 @@
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
       }
     },
+    "qwen3-reranker:8b": {
+      "folder": "Qwen3-Reranker-8B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4",
+        "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
+        "dequant_mm_bfp.xclbin": "xclbins-Qwen3_Reranker_dequant_mm_bfp_QWEN3_8B",
+        "layer.xclbin": "xclbins-generic_decoding_layer_QWEN3_8B",
+        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
+      }
+    },
     "qwen3vl-it:4b": {
       "folder": "Qwen3-VL-4B-Instruct-NPU2",
       "kernels": {
@@ -182,9 +192,11 @@
         "lm_head_q4k.xclbin": "xclbins-Qwen3_5_lm_head_npu_bin_QWEN3_5_4B_Q4K",
         "mm.xclbin": "xclbins-dequant_mm_512x512x512",
         "mm_acc16.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
+        "mm_acc16s.xclbin": "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
         "mm_rtm2_glu.xclbin": "xclbins-dequant_mm_bfp16_rtm2_glu_512x512x512",
         "qwen3_5.switches": "xclbins-Qwen3_5_prefill_switches",
         "qwen3_5_acc16.switches": "xclbins-Qwen3_5_prefill_switches_acc16",
+        "qwen3_5_acc16s.switches": "xclbins-Qwen3_5_prefill_switches_acc16s",
         "qwen3_5_decode.switches": "xclbins-Qwen3_5_decode_switches",
         "qwen3_5_verify.switches": "xclbins-Qwen3_5_verify_switches",
         "qwen3_5_vision.switches": "xclbins-Qwen3_5_vision_switches",
@@ -703,6 +715,15 @@
         "gemm.xclbin": "xclbins-LiquidAI_d1o_switches"
       }
     },
+    "d1:3b": {
+      "folder": "D1-3B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-LiquidAI_d1q_switches",
+        "d1q.switches": "xclbins-LiquidAI_d1q_switches",
+        "mm16.xclbin": "xclbins-LiquidAI_d1q_switches",
+        "mmq.xclbin": "xclbins-LiquidAI_d1q_switches"
+      }
+    },
     "phi4-mini-it:4b": {
       "folder": "Phi4-mini-Instruct-NPU2",
       "kernels": {
@@ -744,6 +765,21 @@
         "audio_gemm.xclbin": "xclbins-bfp16_gemm",
         "cohere_enc.switches": "xclbins-cohere_asr_encoder_switches",
         "cohere_enc.xclbin": "xclbins-cohere_asr_encoder_switches"
+      }
+    },
+    "parakeet-tdt-v2:0.6b": {
+      "folder": "Parakeet-TDT-0.6B-v2-NPU2",
+      "kernels": {
+        "block_fused.xclbin": "xclbins-parakeet_tdt_block_fused_g1",
+        "dec_loop.xclbin": "xclbins-parakeet_tdt_dec_loop_g1",
+        "dec_loop_e.xclbin": "xclbins-parakeet_tdt_dec_loop_g1"
+      }
+    },
+    "parakeet-tdt-v3:0.6b": {
+      "folder": "Parakeet-TDT-0.6B-v3-NPU2",
+      "kernels": {
+        "block_fused.xclbin": "xclbins-parakeet_tdt_block_fused_g1",
+        "dec_loop_v3.xclbin": "xclbins-parakeet_tdt_dec_loop_g1"
       }
     },
     "whisper-v3:turbo": {

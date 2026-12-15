@@ -1,0 +1,58 @@
+[
+  {
+    "suite": "api",
+    "case": "test_reasoning.*",
+    "models": [
+      "lfm2.5-tk:1.2b"
+    ],
+    "labels": [
+      "*"
+    ],
+    "owner": "tawei-amd",
+    "issue": "https://github.com/ROCm/FastFlowLM/issues/1379",
+    "expires": "2026-12-29",
+    "why": "lfm2.5-tk leaks a raw </think> into content on every reasoning case"
+  },
+  {
+    "suite": "api",
+    "case": "test_tool_calls.function_*",
+    "models": [
+      "lfm2.5-tk:1.2b"
+    ],
+    "labels": [
+      "*"
+    ],
+    "owner": "tawei-amd",
+    "issue": "https://github.com/ROCm/FastFlowLM/issues/1380",
+    "expires": "2026-12-29",
+    "why": "lfm2.5-tk drops a required nested key or runs out of max_tokens in typed/nested tool calls"
+  },
+  {
+    "suite": "api",
+    "case": "test_tool_calls.function_*",
+    "models": [
+      "gpt-oss:20b"
+    ],
+    "labels": [
+      "*"
+    ],
+    "owner": "zaneni6",
+    "issue": "https://github.com/ROCm/FastFlowLM/issues/1378",
+    "expires": "2026-12-29",
+    "why": "gpt-oss runs out of max_tokens inside long typed/nested tool calls"
+  },
+  {
+    "suite": "api",
+    "case": "openai_api_test",
+    "models": [
+      "qwen3.6-oga-hipep:27b"
+    ],
+    "labels": [
+      "*"
+    ],
+    "owner": "andrew180917",
+    "issue": "https://github.com/ROCm/FastFlowLM/issues/1383",
+    "expires": "2026-12-29",
+    "why": "the api suite on qwen3.6-oga-hipep:27b exceeds the 1800 s run_all budget on stx-halo"
+  }
+]

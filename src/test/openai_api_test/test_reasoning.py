@@ -49,7 +49,7 @@ def require_reasoning(msg: dict) -> None:
         raise Skip("no reasoning_content with think=true: the model does not reason")
 
 
-@case
+@case(tier="core", guards="reasoning leaking into content")
 def think_on_nonstream(api: Api) -> None:
     """think=true puts the thinking in reasoning_content and only the answer in content."""
     choice = api.ok(api.body(user(PROMPT), think=True, max_tokens=THINK_BUDGET))
@@ -59,7 +59,7 @@ def think_on_nonstream(api: Api) -> None:
         expect(msg["content"].strip() != "", "the model stopped after thinking without an answer")
 
 
-@case
+@case(tier="core")
 def think_on_stream(api: Api) -> None:
     """A stream sends all reasoning before any content, and folds to the non-streaming message."""
     body = api.body(user(PROMPT), think=True, max_tokens=THINK_BUDGET)
@@ -75,7 +75,7 @@ def think_on_stream(api: Api) -> None:
     flm_api.assert_parity(api, short, lambda m: (m["reasoning_content"], m["content"]))
 
 
-@case
+@case(tier="core")
 def think_off_nonstream(api: Api) -> None:
     """think=false returns no reasoning_content."""
     choice = api.ok(api.body(user(PROMPT), think=False, max_tokens=128))
@@ -88,7 +88,7 @@ def think_off_nonstream(api: Api) -> None:
     expect(msg["content"].strip() != "", "content is empty")
 
 
-@case
+@case(tier="core", guards="reasoning leaking into a think=false stream")
 def think_off_stream(api: Api) -> None:
     """think=false streams no reasoning_content deltas."""
     s = api.ok_stream(api.body(user(PROMPT), think=False, max_tokens=128))
@@ -145,7 +145,7 @@ def expect_stream_effort_400(s: flm_api.StreamResult, label: str) -> None:
            f"{label}: expected param='reasoning_effort', got {err!r}")
 
 
-@case
+@case(tier="variant")
 def reasoning_effort_none(api: Api) -> None:
     """reasoning_effort "none" turns thinking off like think=false. gpt-oss cannot turn it off, so it
     answers at its lowest level, "low", instead of refusing the request."""
@@ -159,7 +159,7 @@ def reasoning_effort_none(api: Api) -> None:
         expect("reasoning_content" not in msg, "reasoning_effort=none still returned reasoning_content")
 
 
-@case
+@case(tier="variant")
 def reasoning_effort_levels(api: Api) -> None:
     """Every OpenAI reasoning_effort level above 'none' enables reasoning on a thinking model."""
     probe = flm_api.check_message_contract(api.ok(api.body(user(PROMPT), think=True, max_tokens=THINK_BUDGET)))
@@ -171,7 +171,7 @@ def reasoning_effort_levels(api: Api) -> None:
                f"reasoning_effort={level!r} returned no reasoning_content (think=true did)")
 
 
-@case
+@case(tier="variant")
 def reasoning_effort_invalid_is_400(api: Api) -> None:
     """An undefined or ill-typed reasoning_effort is 400 naming the field, JSON and stream."""
     bad_values: list[object] = ["bogus", "", 1, True]
@@ -185,7 +185,7 @@ def reasoning_effort_invalid_is_400(api: Api) -> None:
                                  f"stream reasoning_effort={bad!r}")
 
 
-@case
+@case(tier="variant")
 def reasoning_effort_error_leaves_no_state(api: Api) -> None:
     """A refused reasoning_effort changes nothing and never unloads the active model."""
     default = api.body(user(PROMPT), max_tokens=THINK_BUDGET)
@@ -210,7 +210,7 @@ def reasoning_effort_error_leaves_no_state(api: Api) -> None:
            "a request without reasoning_effort did not get the model's default back after a refused level")
 
 
-@case
+@case(tier="variant")
 def think_switch_is_per_request(api: Api) -> None:
     """Off, on, off again: each request gets what it asked for."""
     off = api.ok(api.body(user(PROMPT), think=False, max_tokens=128))["message"]
@@ -292,7 +292,7 @@ def nested_body(api: Api, enable_thinking, **fields) -> dict:
     return body
 
 
-@case
+@case(tier="core")
 def nested_thinking_switch(api: Api) -> None:
     """chat_template_kwargs.enable_thinking is think: on gives reasoning_content, off gives none.
 
@@ -309,7 +309,7 @@ def nested_thinking_switch(api: Api) -> None:
     expect(off["content"].strip() != "", "content is empty")
 
 
-@case
+@case(tier="variant")
 def nested_thinking_switch_stream(api: Api) -> None:
     """The same switch on a stream: reasoning deltas with it on, none with it off."""
     skip_always_thinking(api)
@@ -322,7 +322,7 @@ def nested_thinking_switch_stream(api: Api) -> None:
         expect(off.reasoning == "", f"enable_thinking=false streamed reasoning: {off.reasoning[:120]!r}")
 
 
-@case
+@case(tier="variant")
 def nested_thinking_is_per_request(api: Api) -> None:
     """Off, on, then no switch at all: a request without it gets the model's default again."""
     skip_always_thinking(api)
@@ -337,7 +337,7 @@ def nested_thinking_is_per_request(api: Api) -> None:
            "a request without the switch did not get the default back after enable_thinking=false")
 
 
-@case
+@case(tier="variant")
 def nested_thinking_wrong_type_is_400(api: Api) -> None:
     """A non-boolean value, a non-object container or a contradicting native control is a 400 that names the field."""
     skip_always_thinking(api)
@@ -367,7 +367,7 @@ def nested_thinking_wrong_type_is_400(api: Api) -> None:
     api.ok(nested_body(api, True))
 
 
-@case
+@case(tier="variant")
 def nested_thinking_off_with_json_object(api: Api) -> None:
     """A grammar-constrained request sees the effective setting: off leaves no room to reason."""
     skip_always_thinking(api)
@@ -387,7 +387,7 @@ def nested_thinking_off_with_json_object(api: Api) -> None:
     expect(isinstance(parsed, dict), f"content is not a JSON object: {msg['content'][:120]!r}")
 
 
-@case
+@case(tier="variant")
 def nested_thinking_error_leaves_no_state(api: Api) -> None:
     """Off, then a refused conflict, then no switch: the refused request changed nothing."""
     skip_always_thinking(api)
@@ -406,7 +406,7 @@ def nested_thinking_error_leaves_no_state(api: Api) -> None:
            "a request without the switch did not get the default back after a refused conflict")
 
 
-@case
+@case(tier="variant")
 def nested_thinking_ignored_elsewhere(api: Api) -> None:
     """A model that does not read the nested switch ignores the field, whatever it holds."""
     if reads_nested_switch(api):
@@ -418,7 +418,7 @@ def nested_thinking_ignored_elsewhere(api: Api) -> None:
         expect(resp.status == 200, f"chat_template_kwargs={value!r}: expected 200, got {resp.status} {resp.error_message()}")
 
 
-@case
+@case(tier="core", guards="#1153 (supplied reasoning in GPU tool calls)")
 def active_tool_reasoning(api: Api) -> None:
     """The pinned GPU template takes a supplied note only while answering the same question."""
     if api.model not in ("qwen3.5-oga-hipep:9b", "qwen3.5:4b"):
@@ -460,7 +460,7 @@ def active_tool_reasoning(api: Api) -> None:
     expect(prompt() == past, "previous user turn still includes the note")
 
 
-@case
+@case(tier="variant")
 def history_with_reasoning(api: Api) -> None:
     """A previous turn's reasoning_content sent back in history is accepted (and dropped)."""
     first = api.ok(api.body(user("Pick a random fruit. One word."), think=True, max_tokens=THINK_BUDGET))["message"]
@@ -473,7 +473,7 @@ def history_with_reasoning(api: Api) -> None:
     flm_api.check_message_contract(choice)
 
 
-@case
+@case(tier="variant")
 def think_does_not_carry_over(api: Api) -> None:
     """A request without think gets the model's default, whatever an earlier request set."""
     def thinks(**fields) -> bool:
@@ -489,7 +489,7 @@ def think_does_not_carry_over(api: Api) -> None:
                f"{'reasoned' if not default else 'did not reason'}, unlike the model's default")
 
 
-@case
+@case(tier="variant")
 def openrouter_errors(api: Api) -> None:
     """Invalid reasoning controls return a named JSON error, including on streaming requests."""
     default = api.body(user(PROMPT), max_tokens=32)
@@ -523,7 +523,7 @@ def openrouter_errors(api: Api) -> None:
     expect(loaded_models(api) == resident, "invalid reasoning changed the resident model")
 
 
-@case
+@case(tier="full")
 def openrouter_effort(api: Api) -> None:
     """On toggleable Qwen, the reasoning object works in both JSON and SSE without changing defaults."""
     if api.always_thinks or loaded_family(api) not in ("qwen3", "qwen3.5"):
@@ -563,9 +563,13 @@ def openrouter_effort(api: Api) -> None:
         expect(thinks({}, stream) == before, "nested reasoning changed next request's default")
 
 
-@case
+@case(tier="manual")
 def openrouter_budget_template_errors(api: Api) -> None:
-    """Bad Qwen3.5 template switches fail before changing the resident model."""
+    """Bad Qwen3.5 template switches fail before changing the resident model.
+
+    Manual: needs FLM_TEST_NONRESIDENT_QWEN35_MODEL naming an installed Qwen3.5 model that is not
+    loaded.
+    """
     target = os.environ.get("FLM_TEST_NONRESIDENT_QWEN35_MODEL")
     if not target:
         raise Skip("set FLM_TEST_NONRESIDENT_QWEN35_MODEL to an installed Qwen3.5 model")

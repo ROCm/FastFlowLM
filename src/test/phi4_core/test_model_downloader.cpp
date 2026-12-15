@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -458,10 +459,13 @@ struct PreferredSourceFixture {
 
 void TestShippedCoreEntriesPullWhatCorelibDefaultsTo() {
     // corelib's own variants: AMD's Q4 file and no public fallback, but for the
-    // four that AMD ships no Q4 of, which stay on their public Q8_0. Qwen4-35B-A3B's
-    // is AMD's Q4_0 GGUF converted from its ONNX export.
-    const std::set<std::string> public_q8 = {
-        "qwen3-core:0.6b", "llama3.2-core:1b", "llama3.2-core:3b", "llama3.1-core:8b"};
+    // ones that AMD ships no Q4 of, which stay on a public file: their Q8_0, and
+    // for Hy-MT3 Tencent's own Q8_0 and Q4_K_M. Qwen4-35B-A3B's is AMD's Q4_0 GGUF
+    // converted from its ONNX export.
+    const std::map<std::string, std::string> public_files = {
+        {"qwen3-core:0.6b", "Q8_0"}, {"llama3.2-core:1b", "Q8_0"},
+        {"llama3.2-core:3b", "Q8_0"}, {"llama3.1-core:8b", "Q8_0"},
+        {"hy-mt3-core:1.8b", "Q8_0"}, {"hy-mt3-core:1.8b-q4km", "Q4_K_M"}};
     const std::set<std::string> amd_q4_0 = {"qwen4-core:35b-a3b"};
     const auto catalog = ReadJson(FLM_SOURCE_DIR "/model_list.json");
     const auto all_info = ReadJson(FLM_SOURCE_DIR "/model_info.json");
@@ -488,9 +492,9 @@ void TestShippedCoreEntriesPullWhatCorelibDefaultsTo() {
             const bool from_amd =
                 entry.at("url").get<std::string>().rfind("https://huggingface.co/amd/", 0) == 0;
             const auto quantization = entry.at("details").at("quantization_level").get<std::string>();
-            if (public_q8.contains(tag)) {
+            if (const auto pub = public_files.find(tag); pub != public_files.end()) {
                 TEST_REQUIRE(!from_amd);
-                TEST_REQUIRE(quantization.starts_with("Q8_0"));
+                TEST_REQUIRE(quantization.starts_with(pub->second));
                 continue;
             }
             amd.insert(tag);
@@ -502,7 +506,8 @@ void TestShippedCoreEntriesPullWhatCorelibDefaultsTo() {
     TEST_REQUIRE(amd == std::set<std::string>({
         "phi4-mini-it-core:4b", "qwen3-core:1.7b", "qwen3-core:4b", "qwen3-core:8b",
         "qwen3.5-core:4b", "qwen3.5-core:9b", "qwen3.6-moe-core:35b-a3b", "qwen3.8-core:27b",
-        "gemma4-it-core:e2b", "gemma4-it-core:e4b", "lfm2.5-core:2.6b", "qwen4-core:35b-a3b"}));
+        "gemma4-it-core:e2b", "gemma4-it-core:e4b", "lfm2.5-core:2.6b", "qwen4-core:35b-a3b",
+        "hy-mt3-core:1.8b-q4g32"}));
 }
 
 const std::vector<std::string> kBaseFiles = {"config.json", "base.gguf"};

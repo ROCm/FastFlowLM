@@ -49,12 +49,70 @@ Package EnsureHipEpPackageForTest(const PackageEnvironment& environment,
                                   const HipEpInstallHooks& hooks,
                                   std::optional<FileVersion> model_minimum = {});
 
+#ifndef _WIN32
+/// \brief test-only overrides for AcquireHipEpUsageLock on Linux
+struct HipEpUsageLockHooks {
+    /// \brief replaces open(marker, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); returns fd >= 0 or -1 with errno set
+    std::function<int(const std::filesystem::path&)> open_marker;
+    /// \brief replaces flock(fd, operation); returns 0 or -1 with errno set
+    std::function<int(int, int)> flock_file;
+    /// \brief receives best-effort fallback warnings (defaults to header_print("WARNING", ...))
+    std::function<void(std::string_view)> warn;
+};
+#endif
+
+/// \brief holds a shared lock on a loaded managed hip-ep package so uninstall refuses to remove it
+///        while this process uses it (POSIX flock on Linux; no-op on Windows)
+class HipEpUsageLock {
+public:
+    HipEpUsageLock() = default;
+    ~HipEpUsageLock();
+    HipEpUsageLock(const HipEpUsageLock&) = delete;
+    HipEpUsageLock& operator=(const HipEpUsageLock&) = delete;
+    HipEpUsageLock(HipEpUsageLock&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
+    HipEpUsageLock& operator=(HipEpUsageLock&& other) noexcept {
+        if (this != &other) {
+            reset();
+            fd_ = other.fd_;
+            other.fd_ = -1;
+        }
+        return *this;
+    }
+
+    bool held() const noexcept { return fd_ >= 0; }
+    void reset() noexcept;
+
+private:
+    friend HipEpUsageLock AcquireHipEpUsageLock(const std::filesystem::path& package_bin);
+#ifndef _WIN32
+    friend HipEpUsageLock AcquireHipEpUsageLockForTest(const std::filesystem::path& package_bin,
+                                                        const HipEpUsageLockHooks& hooks);
+#endif
+    explicit HipEpUsageLock(int fd) noexcept : fd_(fd) {}
+    int fd_ = -1;
+};
+
+/// \brief acquire a shared usage lock on the managed hip-ep package owning `package_bin`
+/// \note Returns an empty lock for unmanaged packages (such as HIPEP_PKG_ROOT or manually unzipped
+///       folders), on Windows (where loaded DLLs already block deletion), and on Linux when the
+///       marker cannot be opened (other than ENOENT) or flock is unsupported/unavailable
+///       (ENOLCK/EOPNOTSUPP/ENOSYS/EINVAL), after logging a warning.
+/// \throws std::runtime_error if a managed package is being uninstalled or was removed while loading
+HipEpUsageLock AcquireHipEpUsageLock(const std::filesystem::path& package_bin);
+
+#ifndef _WIN32
+/// \brief test hook for AcquireHipEpUsageLock on Linux
+HipEpUsageLock AcquireHipEpUsageLockForTest(const std::filesystem::path& package_bin,
+                                            const HipEpUsageLockHooks& hooks);
+#endif
+
 /// \brief remove what EnsureHipEpPackage installed: each %LOCALAPPDATA%\hip-ep\flm-<version>
-///        its marker claims, and the installer's files
+///        (Windows) or $XDG_DATA_HOME/hip-ep/flm-<version> (Linux) its marker claims, and the
+///        installer's files
 /// \note Every other package stays. So does everything, when a runtime is in use or being
 ///       installed. Of the hooks, only `release` (whose lock it also takes) and `log` are read.
 /// \return whether nothing flm installed is left
-/// \throws std::runtime_error when %LOCALAPPDATA% is unset or one of the roots is a reparse point
+/// \throws std::runtime_error when the per-user data root is unset or one of the roots is a link
 bool UninstallHipEpPackage(const PackageEnvironment& environment, const HipEpInstallHooks& hooks = {});
 
 namespace testing {

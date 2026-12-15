@@ -19,7 +19,8 @@ BD_BASE, BD_STRIDE = 0xA0000, 0x20
 LOCK_BASE, LOCK_STRIDE = 0xC0000, 0x10
 # keep in sync with host/seq_gen.hpp
 W_BDS = (18, 19, 20, 21, 22, 23, 44, 45, 46, 47)  # S2MM0 panel 0 / 1, MM2S0 + MM2S1 panel 0 / 1 (+ hybrid)
-PANEL_LOCKS = (8, 9, 10, 11)
+SPLIT_BDS = (8, 9, 10, 11, 16, 17, 32, 33, 34, 35, 36, 37, 38, 39)  # split mode ring chains (--glu only)
+PANEL_LOCKS = (8, 9, 10, 11, 12, 13)               # panel / ring locks, split mode's resident-chunk locks
 W_START_QUEUES = (0xA0604, 0xA0634, 0xA063C)  # S2MM0, MM2S0, MM2S1
 Y_OUT_BDS, Y_OUT_QUEUE = (12, 13, 14, 15), 0xA0644  # MM2S2 y out (--glu)
 MT_OWN_BASE_WORDS = 0x80000 // 4              # memtile own memory in the descriptor address space
@@ -46,7 +47,7 @@ def main():
     dump = "--dump" in sys.argv
     host_bds, host_queues = W_BDS, W_START_QUEUES
     if "--glu" in sys.argv:
-        host_bds, host_queues = Y_OUT_BDS + W_BDS, W_START_QUEUES + (Y_OUT_QUEUE,)
+        host_bds, host_queues = Y_OUT_BDS + W_BDS + SPLIT_BDS, W_START_QUEUES + (Y_OUT_QUEUE,)
     hits = glob.glob(os.path.join(root, "**", "main_aie_cdo_init.bin"), recursive=True) or \
            glob.glob(os.path.join(root, "**", "aie_cdo_init.bin"), recursive=True)
     if not hits:

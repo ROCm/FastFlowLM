@@ -551,6 +551,33 @@ public:
 	/// \return the max length
 	unsigned int get_max_length() const { return MAX_L; }
 
+	/// \brief Effective decode token ceiling (MAX_L, or lower backend-enforced limit)
+	uint32_t get_decode_cap() const { return this->decode_cap(); }
+
+	/// \brief Whether the loaded backend rejects prompt + requested output > decode_cap with HTTP 400
+	/// \note Mirrors AutoModel::_shared_validate_capacity(); backends with max_decode_length() == 0 cap decode at MAX_L.
+	bool enforces_output_budget() const {
+		return backend_ && backend_->max_decode_length() > 0;
+	}
+
+	/// \brief Generation-prefix tokens trimmed from the rendered prompt before prefill
+	virtual size_t prompt_trim_tokens(bool continue_final_message) const {
+		(void)continue_final_message;
+		return 0;
+	}
+
+	/// \brief Extra tokens generate() runs ahead of prefill total_tokens inside MAX_L
+	virtual size_t generate_engine_lead(bool continue_final_message) const {
+		(void)continue_final_message;
+		return 0;
+	}
+
+	/// \brief Whether a text-only encoded prompt passes this frontend's token admission rules
+	virtual bool validate_text_prompt_tokens(const std::vector<int>& tokens) const {
+		(void)tokens;
+		return true;
+	}
+
 	/// \brief Show the model info
 	/// \return the model info
 	virtual std::string show_model_info();

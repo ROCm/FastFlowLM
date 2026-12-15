@@ -13,7 +13,8 @@
 //     row's final-norm hidden state to out, float32 [B][T][2048] (zero on padding), and prints "ok <ms>"
 //   d1_engine_run --pkg <dir> --xclbin-root <dir> --vision <file.bin> [--iters N]
 //     the vision tower + projector (pkg/vision_weight.q4nx) on images: int32 count; per image int32 gh, gw, bf16
-//     patches [gh gw][1536] (merge-block order), float32 reference tower [gh gw][1024] and tokens [gh gw / 4][2048].
+//     patches [gh gw][1536] (merge-block order), float32 reference tower [gh gw][1024] and tokens [gh gw / 4][2048]
+//     (LFM2 backbone: patches [gh gw][768] of one LFM2-VL crop, raster order, tower [gh gw][1152]).
 //     Prints the min / mean row cosines and the call time (all images in one call)
 //   d1_engine_run --pkg <dir> --xclbin-root <dir> --audio <file.bin> [--iters N] [--max-length L]
 //     the audio front end, encoder + projector (pkg/audio_weight.q4nx) on clips: int32 count; per clip int32 samples,
@@ -50,15 +51,19 @@ static int vision_run(const std::string& pkg, const std::string& xroot, const st
     rd(&count, 4);
     std::vector<buffer<bf16>> patches(count);
     std::vector<std::vector<float>> ref_tower(count), ref_tok(count);
+    nlohmann::json cj;
+    { std::ifstream cf(std::filesystem::path(pkg) / "config.json"); cj = nlohmann::json::parse(cf); }
+    const bool lfm2 = cj.value("model_type", "") == "lfm2";
+    const size_t PD = lfm2 ? 768 : 1536, TD = lfm2 ? 1152 : 1024;
     std::vector<d1_image> imgs(count);
     for (int j = 0; j < count; j++) {
         int g[2];
         rd(g, 8);
         const size_t n = (size_t)g[0] * g[1];
-        patches[j] = buffer<bf16>(n * 1536);
-        rd(patches[j].data(), n * 1536 * 2);
-        ref_tower[j].resize(n * 1024);
-        rd(ref_tower[j].data(), n * 1024 * 4);
+        patches[j] = buffer<bf16>(n * PD);
+        rd(patches[j].data(), n * PD * 2);
+        ref_tower[j].resize(n * TD);
+        rd(ref_tower[j].data(), n * TD * 4);
         ref_tok[j].resize(n / 4 * 2048);
         rd(ref_tok[j].data(), n / 4 * 2048 * 4);
         imgs[j] = d1_image{g[0], g[1], patches[j].data()};
@@ -86,7 +91,7 @@ static int vision_run(const std::string& pkg, const std::string& xroot, const st
         const size_t n = (size_t)imgs[j].grid_h * imgs[j].grid_w;
         double tmin = 1, tsum = 0, fmin = 1, fsum = 0;
         for (size_t r = 0; r < n; r++) {
-            const double c = row_cos(&ref_tower[j][r * 1024], &tower[j][r * 1024], 1024);
+            const double c = row_cos(&ref_tower[j][r * TD], &tower[j][r * TD], (int)TD);
             tmin = std::min(tmin, c);
             tsum += c;
         }

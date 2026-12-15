@@ -1,6 +1,7 @@
 /// \file message_roles.hpp
 /// \brief Instruction messages (`system`, `developer`) put where the model's chat template renders them, and the
-///        merge of consecutive messages that FLM does before every chat template.
+///        merge of consecutive messages that FLM does before every chat template: instruction messages always, user
+///        messages only on a template that rejects two in a row. Merged messages are joined with a blank line.
 /// \note OpenAI defines `developer` as `system` under a new name and allows either role anywhere in the conversation.
 ///       Templates differ: Qwen3 drops a `developer` message, Qwen3.5 raises on it and on a `system` message after the
 ///       first turn, gpt-oss renders a leading `developer` message itself. What a template does is found once, by
@@ -25,6 +26,9 @@ struct message_role_support {
     /// \brief a `system` message after the first turn is rendered in place; otherwise it is sent as a user turn,
     ///        wrapped in <system-reminder> tags, at the same position
     bool accepts_later_system = true;
+    /// \brief two user messages in a row are rendered as two turns (Gemma 4, Qwen); otherwise they are merged into one
+    ///        (Gemma 3, whose template needs the roles to alternate)
+    bool accepts_consecutive_user = false;
 };
 
 inline constexpr const char* system_reminder_open = "<system-reminder>";
@@ -33,12 +37,14 @@ inline constexpr const char* system_reminder_close = "</system-reminder>";
 /// \brief Render `messages` with the model's template; may throw
 using message_renderer = std::function<std::string(const nlohmann::ordered_json& messages)>;
 
-/// \brief Find what a template does with `developer` and with a `system` message after the first turn
+/// \brief Find what a template does with `developer`, with a `system` message after the first turn and with two user
+///        messages in a row
 /// \note A render that throws, or leaves the needle out, counts as not supported. A template that renders any role
 ///       name as written (generic ChatML) renders `developer` too, but the model was not trained on it, so
 ///       `renders_developer` also needs the template to leave out a role it cannot know. A later `system` message
 ///       counts as accepted only when it is rendered after the turns before it: a template that moves every system
-///       message to the top would change the prompt prefix on every turn.
+///       message to the top would change the prompt prefix on every turn. Two user messages count as accepted only
+///       when both are rendered, in order, with something between them (the end of one turn and the start of the next).
 ///       The probe renders without tools and with the model's current options; templates seen so far (Qwen2.5, Qwen3,
 ///       Qwen3.5, Gemma3, gpt-oss) give the same answer with tools.
 inline message_role_support probe_message_roles(const message_renderer& render) {
@@ -68,6 +74,12 @@ inline message_role_support probe_message_roles(const message_renderer& render) 
     const auto at_answer = later.find(answer), at_needle = later.find(needle);
     support.accepts_later_system =
         at_needle != std::string::npos && at_answer != std::string::npos && at_needle > at_answer;
+    const std::string second = "<FLM Second User>";
+    const std::string twice = rendered(json::array({{{"role", "user"}, {"content", needle}},
+                                                    {{"role", "user"}, {"content", second}}}));
+    const auto at_first = twice.find(needle), at_second = twice.find(second);
+    support.accepts_consecutive_user = at_first != std::string::npos && at_second != std::string::npos &&
+                                       at_second > at_first + needle.size();
     return support;
 }
 
@@ -98,12 +110,9 @@ inline bool is_system_reminder(const std::string& text) {
 }
 
 /// \brief `text` as one <system-reminder> block
-/// \param after_user the block joins the user message before it, so it starts on a new line: the server joins the
-///        text parts of a merged user turn with nothing between them (for the same reason the block ends with one)
-inline std::string wrap_system_reminder(const std::string& text, bool after_user) {
-    const std::string lead = after_user ? "\n" : "";
-    if (is_system_reminder(text)) return lead + text;
-    return lead + system_reminder_open + "\n" + text + "\n" + system_reminder_close + "\n";
+inline std::string wrap_system_reminder(const std::string& text) {
+    if (is_system_reminder(text)) return text;
+    return system_reminder_open + std::string("\n") + text + "\n" + system_reminder_close;
 }
 
 /// \brief The text of an instruction message's content, its text parts joined as the server joins them
@@ -141,31 +150,50 @@ inline bool has_no_content(const nlohmann::ordered_json& message) {
            (content->is_array() && content->empty());
 }
 
-/// \brief Append the content of `message` to `parts` as typed parts; an empty string adds nothing
+/// \brief Whether `parts` hold a text part with text in it
+inline bool has_text(const nlohmann::ordered_json& parts) {
+    for (const auto& part : parts) {
+        if (!part.is_object() || part.value("type", "text") != "text") continue;
+        const auto t = part.find("text");
+        if (t != part.end() && t->is_string() && !t->get_ref<const std::string&>().empty()) return true;
+    }
+    return false;
+}
+
+/// \brief Append the content of `message` to `parts` as typed parts, after a blank line when both hold text (the
+///        server joins text parts with nothing between them); an empty string adds nothing
 inline void append_content_parts(nlohmann::ordered_json& parts, const nlohmann::ordered_json& message) {
     const auto content = message.find("content");
     if (content == message.end()) return;
+    nlohmann::ordered_json added = nlohmann::ordered_json::array();
     if (content->is_array()) {
-        for (const auto& item : *content) parts.push_back(item);
-    } else if (content->is_string()) {
-        const std::string text = content->get<std::string>();
-        if (!text.empty()) parts.push_back({{"type", "text"}, {"text", text}});
+        added = *content;
+    } else if (content->is_string() && !content->get_ref<const std::string&>().empty()) {
+        added.push_back({{"type", "text"}, {"text", content->get<std::string>()}});
     }
+    if (has_text(parts) && has_text(added)) parts.push_back({{"type", "text"}, {"text", "\n\n"}});
+    for (const auto& part : added) parts.push_back(part);
 }
 
 }  // namespace detail
 
+/// \brief What place_instruction_messages did with a message
+enum class placement {
+    kept,             ///< left as it was, or given the role the template renders
+    left_out,         ///< an instruction message with no text whose role had to change: it would only add an empty turn
+    system_reminder,  ///< a later instruction sent as a user turn, wrapped in <system-reminder> tags
+};
+
 /// \brief Give every `system` and `developer` message a role and a position the template renders
-/// \return for each message, whether it is left out: an instruction message with no text whose role had to change
-///         (a `developer` sent as `system`, or a later instruction sent as a user turn) would only add an empty turn
+/// \return for each message, what was done with it
 /// \throws message_error for a later instruction that becomes a user turn and holds anything but text
 /// \note The leading run of instruction messages becomes one role: `developer` when the template renders it and the
 ///       run has a `developer` message, else `system`. A later instruction message stays where it is: as `system` when
 ///       the template accepts that, else as a user turn wrapped in <system-reminder> tags. No instruction with text is
 ///       dropped or moved, so a conversation that only grows keeps rendering the same prefix.
-inline std::vector<bool> place_instruction_messages(nlohmann::ordered_json& messages, const message_role_support& support) {
-    std::vector<bool> left_out(messages.is_array() ? messages.size() : 0, false);
-    if (!messages.is_array()) return left_out;
+inline std::vector<placement> place_instruction_messages(nlohmann::ordered_json& messages, const message_role_support& support) {
+    std::vector<placement> placed(messages.is_array() ? messages.size() : 0, placement::kept);
+    if (!messages.is_array()) return placed;
     std::size_t lead = 0;
     bool lead_has_developer = false;
     for (; lead < messages.size(); ++lead) {
@@ -175,56 +203,55 @@ inline std::vector<bool> place_instruction_messages(nlohmann::ordered_json& mess
         lead_has_developer = lead_has_developer || role == "developer";
     }
     const char* lead_role = support.renders_developer && lead_has_developer ? "developer" : "system";
-    // Whether the last message kept so far is a user turn: an instruction left out is not a message, so the one
-    // after it joins whatever came before it, not the (emptied) turn it was changed into
-    bool after_user = false;
     for (std::size_t i = 0; i < messages.size(); ++i) {
         auto& message = messages[i];
-        if (!message.is_object()) {
-            after_user = false;
-            continue;
-        }
+        if (!message.is_object()) continue;
         const std::string role = message.value("role", "");
-        if (!detail::is_instruction_role(role)) {
-            after_user = role == "user";
-            continue;
-        }
+        if (!detail::is_instruction_role(role)) continue;
         if (i >= lead && !support.accepts_later_system) {
             const std::string text = detail::instruction_text(message, i);
             if (text.empty()) {
-                left_out[i] = true;
+                placed[i] = placement::left_out;
             } else {
-                message["content"] = detail::wrap_system_reminder(text, after_user);
-                after_user = true;
+                message["content"] = detail::wrap_system_reminder(text);
+                placed[i] = placement::system_reminder;
             }
             message["role"] = "user";
             continue;
         }
-        const std::string placed = i < lead ? lead_role : "system";
-        if (placed != role && detail::has_no_content(message)) left_out[i] = true;
-        else after_user = false;
-        message["role"] = placed;
+        const std::string role_placed = i < lead ? lead_role : "system";
+        if (role_placed != role && detail::has_no_content(message)) placed[i] = placement::left_out;
+        message["role"] = role_placed;
     }
-    return left_out;
+    return placed;
 }
 
 /// \brief Normalize a chat request's messages before the chat template
 /// \param messages the request's messages
-/// \param support what the model's template does with instruction messages
+/// \param support what the model's template does with instruction and user messages
 /// \param original_indices if set, receives the request index of each normalized message
-/// \return the messages with instruction messages placed (place_instruction_messages), consecutive user messages and
-///         consecutive instruction messages of the same role merged into one message with typed content (as Ollama
-///         does), and earlier reasoning removed from assistant messages
+/// \return the messages with instruction messages placed (place_instruction_messages), merged into one message with
+///         typed content, a blank line between the texts: consecutive instruction messages of the same role, a
+///         <system-reminder> turn and the user messages next to it, and consecutive user messages when the template
+///         does not accept two in a row; earlier reasoning is removed from assistant messages
 /// \throws message_error when a message cannot be placed (place_instruction_messages)
 inline nlohmann::ordered_json normalize_messages(nlohmann::ordered_json messages, const message_role_support& support,
                                                  std::vector<std::size_t>* original_indices = nullptr) {
     using json = nlohmann::ordered_json;
     if (messages.empty()) return messages;
-    const std::vector<bool> left_out = place_instruction_messages(messages, support);
+    const std::vector<placement> placed = place_instruction_messages(messages, support);
     std::vector<std::size_t> kept;
     for (std::size_t i = 0; i < messages.size(); ++i) {
-        if (i >= left_out.size() || !left_out[i]) kept.push_back(i);
+        if (i >= placed.size() || placed[i] != placement::left_out) kept.push_back(i);
     }
+    const auto is_reminder = [&](std::size_t i) { return i < placed.size() && placed[i] == placement::system_reminder; };
+    // Whether message b, right after message a, joins a's turn
+    const auto joins = [&](std::size_t a, std::size_t b) {
+        const std::string role = messages[a].value("role", "");
+        if (messages[b].value("role", "") != role) return false;
+        if (role != "user") return detail::is_instruction_role(role);
+        return !support.accepts_consecutive_user || is_reminder(a) || is_reminder(b);
+    };
 
     json normalized = json::array();
     for (std::size_t k = 0; k < kept.size(); k++) {
@@ -237,7 +264,7 @@ inline nlohmann::ordered_json normalize_messages(nlohmann::ordered_json messages
             json merged_content_array = json::array();
             while (true) {
                 detail::append_content_parts(merged_content_array, messages[kept[k]]);
-                if (k + 1 < kept.size() && messages[kept[k + 1]].value("role", "") == role) k++;
+                if (k + 1 < kept.size() && joins(kept[k], kept[k + 1])) k++;
                 else break;
             }
             current_msg["content"] = merged_content_array;

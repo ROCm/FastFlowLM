@@ -48,7 +48,7 @@ extern "C" {
         alignas(aie::vector_decl_align) float l[lq];
         alignas(aie::vector_decl_align) bf16 l_bf16[lq];
         int set_lo[lq], set_hi[lq];
-        int set_S = 0;
+        int set_S = 0, set_all = 0;
 
         // NOT static: a function-local `static` here is lazily initialized via a
         // guard byte in .bss. Under Peano (llvm-aie) the kernel's .bss lands in a
@@ -87,8 +87,8 @@ extern "C" {
             // determine lq
             pointer_block_q = (L_begin_buffer[0]) + i * (8 * lq);
             pointer_block_inner_q = pointer_block_q + col * lq + row * 2 * lq;
-            // window_size_buffer[1]: 0 causal (sliding window window_size_buffer[0]), 1 d1 set mask
-            const bool set_mode = window_size_buffer[1] == 1;
+            // window_size_buffer[1]: 0 causal (sliding window window_size_buffer[0]), 1 d1 set mask, 2 d1 tree mask
+            const bool set_mode = window_size_buffer[1] != 0;
             int kv_blocks;
             if (set_mode) {
                 // Keys [0, ceil128(n)) for every q chunk; this core's rows get their key range [lo, hi).
@@ -97,6 +97,7 @@ extern "C" {
                 kv_blocks = (n + 128 - 1) / 128;
                 set_row_ranges(set_lo, set_hi, pointer_block_inner_q, n, L_begin_buffer, L_end_buffer, window_size_buffer);
                 set_S = window_size_buffer[3];
+                set_all = window_size_buffer[1] == 2 ? (set_S < pointer_block_inner_q + 1 ? set_S : pointer_block_inner_q + 1) : set_S;
             } else {
                 // determine lk
                 int window_size = window_size_buffer[0];
@@ -124,7 +125,7 @@ extern "C" {
                     qk_bfp(s + j * lq * lk, qb, k);
                     _lock_release(in_prod_lock);
                     if (set_mode)
-                        apply_set_mask_and_get_max(s + j * lq * lk, m, set_S, set_lo, set_hi, pointer_block_inner_k_current);
+                        apply_set_mask_and_get_max(s + j * lq * lk, m, set_S, set_all, set_lo, set_hi, pointer_block_inner_k_current);
                     else
                         apply_mask_and_get_max(s + j * lq * lk, m, pointer_block_inner_k, pointer_block_inner_q, pointer_block_inner_k_current);
                 }

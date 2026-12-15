@@ -198,7 +198,8 @@
         "lfm3:1.7b",
         "lfm3-dspark:1.7b",
         "d1-omni:2b",
-        "d1:2b"
+        "d1:2b",
+        "d1:3b"
       ],
       "uses": []
     },
@@ -287,6 +288,17 @@
       ],
       "models": [
         "nanbeige4.1:3b"
+      ],
+      "uses": []
+    },
+    "parakeet_tdt_npu": {
+      "families": [
+        "parakeet-tdt-v2",
+        "parakeet-tdt-v3"
+      ],
+      "models": [
+        "parakeet-tdt-v2:0.6b",
+        "parakeet-tdt-v3:0.6b"
       ],
       "uses": []
     },
@@ -380,6 +392,15 @@
         "qwen3-it:4b",
         "qwen3-tk:4b",
         "deepseek-r1-0528:8b"
+      ],
+      "uses": []
+    },
+    "qwen3_rerank_npu": {
+      "families": [
+        "qwen3-reranker"
+      ],
+      "models": [
+        "qwen3-reranker:8b"
       ],
       "uses": []
     },

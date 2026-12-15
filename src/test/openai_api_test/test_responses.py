@@ -30,29 +30,29 @@ def expect_accepted(api: Api, fields: dict) -> None:
            f"{fields}: expected a response, got {reply.status}: {reply.body}")
 
 
-@case
+@case(tier="variant")
 def previous_response_id_is_refused(api: Api) -> None:
     expect_field_error(api, "previous_response_id", "resp_not_stored")
 
 
-@case
+@case(tier="variant")
 def conversation_is_refused(api: Api) -> None:
     expect_field_error(api, "conversation", "conv_not_stored")
 
 
-@case
+@case(tier="variant")
 def background_is_refused(api: Api) -> None:
     expect_field_error(api, "background", True)
 
 
-@case
+@case(tier="variant")
 def unsupported_controls_are_refused(api: Api) -> None:
     for field, value in (("truncation", "auto"), ("top_logprobs", 2), ("max_tool_calls", 1),
                          ("prompt", {"id": "pmpt_not_stored"})):
         expect_field_error(api, field, value)
 
 
-@case
+@case(tier="variant")
 def null_and_defaults_are_unset(api: Api) -> None:
     expect_accepted(api, {"previous_response_id": None, "conversation": None, "background": False,
                           "truncation": "disabled", "top_logprobs": 0, "max_tool_calls": None,
@@ -61,7 +61,7 @@ def null_and_defaults_are_unset(api: Api) -> None:
                           "include": ["reasoning.encrypted_content"], "metadata": {}})
 
 
-@case
+@case(tier="variant")
 def rejects_mixed_tool_lists(api: Api) -> None:
     function = {"type": "function", "name": "read", "parameters": {"type": "object"}}
     for tools, field in (([function, {"type": "web_search"}], "tools[1].type"),
@@ -72,7 +72,7 @@ def rejects_mixed_tool_lists(api: Api) -> None:
                f"expected 400 naming {field}: {reply.status} {reply.body}")
 
 
-@case
+@case(tier="variant")
 def nullable_function_strict(api: Api) -> None:
     tool = {"type": "function", "name": "read_marker", "parameters": {"type": "object"}, "strict": None}
     body = {"model": api.model, "input": "Say OK.", "tools": [tool], "max_output_tokens": 4}
@@ -85,7 +85,7 @@ def nullable_function_strict(api: Api) -> None:
            f"invalid strict: {reply.status} {reply.body}")
 
 
-@case
+@case(tier="variant")
 def unfinished_parallel_group_rejects_new_call(api: Api) -> None:
     def call(i):
         return {"type":"function_call", "name":"read", "call_id":i, "arguments":"{}"}
@@ -98,7 +98,7 @@ def unfinished_parallel_group_rejects_new_call(api: Api) -> None:
 
 
 
-@case
+@case(tier="variant")
 def unknown_model_is_not_a_route_miss(api: Api) -> None:
     reply = api.post({"model": "wp49-no-such-model:1b", "input": "Hi"}, url=responses_url(api))
     err = reply.body.get("error")
@@ -106,7 +106,7 @@ def unknown_model_is_not_a_route_miss(api: Api) -> None:
            f"expected a routed 404 naming model, got {reply.status}: {reply.body}")
 
 
-@case
+@case(tier="core")
 def creates_a_response(api: Api) -> None:
     reply = api.post({"model": api.model, "input": "Reply with the word OK.",
                       "max_output_tokens": 32, "store": False}, url=responses_url(api))
@@ -119,7 +119,7 @@ def creates_a_response(api: Api) -> None:
            f"missing input token usage: {obj}")
 
 
-@case
+@case(tier="variant")
 def store_does_not_create_a_lookup_route(api: Api) -> None:
     root = responses_url(api)
     created = api.post({"model": api.model, "input": "Say OK.", "max_output_tokens": 8, "store": True}, url=root)
@@ -132,7 +132,7 @@ def store_does_not_create_a_lookup_route(api: Api) -> None:
         expect(e.code == 404, f"lookup should be unrouted, got {e.code}")
 
 
-@case
+@case(tier="variant")
 def stream_has_one_terminal_response(api: Api) -> None:
     body = {"model": api.model, "input": "Count from 1 to 100.", "max_output_tokens": 1, "stream": True}
     req = urllib.request.Request(responses_url(api), data=json.dumps(body).encode(),

@@ -23,6 +23,14 @@ inputs:
       directory names, comma-separated), or "all".
     required: false
     default: all
+  shard:
+    description: >
+      Empty: this job is the whole build, uploads devkit-libs-lin-<runtime>
+      and checks the set. A number n: shard n of a build split by
+      devkit_engine_shards.py; it uploads devkit-engine-shard-lin-<runtime>-<n>
+      for devkit-build-lib-assemble, which checks the merged set.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -32,6 +40,7 @@ runs:
       env:
         RUNTIME: ${{ inputs.runtime }}
         ENGINES: ${{ inputs.engines || 'all' }}
+        SHARD: ${{ inputs.shard }}
       run: |
         case "${RUNTIME}" in
           xrt|hrx) ;;
@@ -42,6 +51,11 @@ runs:
         esac
         if ! printf '%s' "${ENGINES}" | grep -Eq '^[A-Za-z0-9_, ]+$'; then
           echo "::error::engines must be detail/ directory names separated by commas, or all."
+          exit 1
+        fi
+        # Not through grep: an empty shard is no input line, which grep never matches.
+        if [[ ! "${SHARD}" =~ ^([1-9][0-9]?)?$ ]]; then
+          echo "::error::shard must be empty or a shard number."
           exit 1
         fi
 
@@ -61,10 +75,18 @@ runs:
         bash build.sh
 
     # The same key and path as lin-build's, so either job's download serves
-    # both.
+    # both. Of a build split into shards, only shard 1 saves it on a miss:
+    # the others restore only, so the shards never race to save one key.
     - name: Restore HRX release
-      if: inputs.runtime == 'hrx'
+      if: inputs.runtime == 'hrx' && (inputs.shard == '' || inputs.shard == '1')
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: hrx-integration/.hrx-release/*.tar.zst
+        key: hrx-release-linux-${{ hashFiles('hrx-integration/hrx-release.env') }}
+
+    - name: Restore HRX release (restore only)
+      if: inputs.runtime == 'hrx' && inputs.shard != '' && inputs.shard != '1'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: hrx-integration/.hrx-release/*.tar.zst
         key: hrx-release-linux-${{ hashFiles('hrx-integration/hrx-release.env') }}
@@ -96,56 +118,23 @@ runs:
           -o "${RUNNER_TEMP}/hrx_executable_ownership_test"
         "${RUNNER_TEMP}/hrx_executable_ownership_test"
 
-    # No library may need XRT or aiebu. A library that calls the hrx_* API
-    # must need libhrx.so; the CPU-only units (q4nx, gemm, ...) call none,
-    # so --as-needed leaves libhrx.so out of them. At least one library
-    # must call it, or this is not an HRX build.
-    - name: Check the libraries link HRX and not XRT
-      if: inputs.runtime == 'hrx'
-      shell: bash
-      working-directory: flm-dev-kit/FLM_DLL/build/lib
-      run: |
-        set -euo pipefail
-        shopt -s nullglob
-        libs=(*.so)
-        if [ ${#libs[@]} -eq 0 ]; then
-          echo "::error::No engine libraries were built."
-          exit 1
-        fi
-        rc=0
-        users=0
-        for lib in "${libs[@]}"; do
-          needed=$(readelf -d "${lib}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
-          if grep -Eq '^lib(xrt_coreutil|aiebu)' <<< "${needed}"; then
-            echo "::error::${lib} needs XRT: $(tr '\n' ' ' <<< "${needed}")"
-            rc=1
-          fi
-          if nm -D --undefined-only "${lib}" | grep -Eq ' hrx_[a-z_]+'; then
-            users=$((users + 1))
-            if ! grep -q '^libhrx\.so' <<< "${needed}"; then
-              echo "::error::${lib} calls hrx_* but does not need libhrx.so"
-              rc=1
-            fi
-          fi
-        done
-        if [ "${users}" -eq 0 ]; then
-          echo "::error::No library calls the hrx_* API: not an HRX build."
-          rc=1
-        fi
-        echo "${#libs[@]} libraries, ${users} calling HRX."
-        exit "${rc}"
+    # The checks that need the whole set of libraries: here when this job
+    # builds them all, in devkit-build-lib-assemble when it is one shard.
+    - name: Check the libraries
+      if: inputs.shard == ''
+      uses: ./.github/actions/devkit-build-lib-check
+      with:
+        runtime: ${{ inputs.runtime }}
+        engines: ${{ inputs.engines || 'all' }}
+        dir: flm-dev-kit/FLM_DLL/build/lib
 
-    # flm loads every engine into one process on Linux: two engines that
-    # export the same GNU-unique symbol (inline variable, function-local
-    # static) silently share one copy. See the script's docstring.
-    - name: Check engines do not share process-wide singletons
-      shell: bash
-      run: python3 .github/script/ci/devkit_symbol_clash.py flm-dev-kit/FLM_DLL/build/lib
-
+    # A shard's libraries are only for this run's assemble job, kept as long
+    # as devkit-libs-* so a re-run of a failed shard days later (which
+    # re-runs the assemble jobs too) still finds the other shards'.
     - name: Upload libraries
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: devkit-libs-lin-${{ inputs.runtime }}
+        name: ${{ inputs.shard == '' && format('devkit-libs-lin-{0}', inputs.runtime) || format('devkit-engine-shard-lin-{0}-{1}', inputs.runtime, inputs.shard) }}
         path: flm-dev-kit/FLM_DLL/build/lib/*.so
         retention-days: 7
         if-no-files-found: error
