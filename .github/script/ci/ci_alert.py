@@ -988,10 +988,17 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
 
     def open_on_main(f: Failure) -> Optional[dict]:
         """The open issue of the failure: one of its case (or job) with the
-        same error key, or a cascade of its suite and error."""
+        same error key, or a cascade of its suite and error. An issue
+        opened before ERROR_MARKERs has only its table's cells, cut to
+        200 characters (code): the key of f's cell matches it too."""
         issue = open_by_id.get(sig_id(signature(f)))
-        if issue and sig_id(f.error) in issue_errors(issue):
-            return issue
+        if issue:
+            errors = issue_errors(issue)
+            if sig_id(f.error) in errors:
+                return issue
+            if (not ERROR_MARKER_RE.search(str(issue.get("body") or ""))
+                    and sig_id(error_key(code(f.detail).strip("`"))) in errors):
+                return issue
         cascade = cascade_key(f)
         return open_by_id.get(sig_id(f"cascade: {cascade}")) if cascade else None
 

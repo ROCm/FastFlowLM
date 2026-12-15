@@ -662,6 +662,24 @@ class MergeQueueTests(unittest.TestCase):
         legacy = ca.MARKER.format(ca.sig_id("x")) + "\n\n" + ca.failure_table(fs)
         self.assertEqual(ca.issue_errors({"body": legacy}), {ca.sig_id(f.error) for f in fs})
 
+    def test_a_marker_less_issue_matches_its_cut_cell(self):
+        """An issue opened before ERROR_MARKERs: its table cell is the
+        detail cut to 200 characters, whose key differs from the full
+        detail's (#1381, #1401). The failure still counts as open on main."""
+        detail = "HttpError: HTTP 500: " + "9" * 190 + " model not found"
+        log = TS + f"  FAIL chat/answer [gpt-oss:20b] (40.7s): {detail}"
+        fs = ca.parse_log(JOB["name"], log)
+        legacy = ca.MARKER.format(ca.sig_id("chat/answer [gpt-oss:20b]")) + "\n\n" + ca.failure_table(fs)
+        self.assertNotIn(ca.sig_id(fs[0].error), ca.issue_errors({"body": legacy}))
+        plan = ca.plan_alert(QueueApi(logs={1: log}, issues=[{"number": 1381, "body": legacy}]), 9, "o/r")
+        self.assertIn("Every failure is open on main already (#1381)", plan.queue_note[1])
+        self.assertEqual(plan.requeue, (1302, PR_HEAD))
+        # With markers, only the full detail's key counts.
+        marked = legacy + ca.ERROR_MARKER.format(ca.sig_id(ca.error_key("HttpError: HTTP 404")))
+        plan = ca.plan_alert(QueueApi(logs={1: log}, issues=[{"number": 1381, "body": marked}]), 9, "o/r")
+        self.assertIn("Fix the failure", plan.queue_note[1])
+        self.assertIsNone(plan.requeue)
+
     def test_summary_restating_a_lost_runner_still_requeues(self):
         """summary's Gate and verdict fails with every failed run; beside a
         lost runner it is not this pull request's failure."""
