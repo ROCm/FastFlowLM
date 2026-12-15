@@ -7,8 +7,11 @@ description: >
 inputs:
   variant:
     description: >
-      XRT (the default build), HRX (the HRX runtime), or Source (the model
-      engines built from source instead of the prebuilt DLLs in lib\xrt).
+      XRT (the default build), HRX (the HRX runtime), Source (the model
+      engines built from source instead of the prebuilt DLLs in lib\xrt), or
+      Core (kernels through ryzenai-corelib, FLM_ENABLE_CORE). Core
+      downloads corelib from the internal Artifactory, so it only builds on
+      a self-hosted runner.
     required: true
 
 outputs:
@@ -27,7 +30,7 @@ runs:
       env:
         VARIANT: ${{ inputs.variant }}
       run: |
-        if ($env:VARIANT -notin @('XRT', 'HRX', 'Source')) {
+        if ($env:VARIANT -notin @('XRT', 'HRX', 'Source', 'Core')) {
           Write-Host "::error::Unknown Windows build variant '$env:VARIANT'."
           exit 1
         }
@@ -82,7 +85,11 @@ runs:
         VARIANT: ${{ inputs.variant }}
       run: |
         $ErrorActionPreference = "Stop"
-        $buildDir = if ($env:VARIANT -eq 'Source') { 'src/build-models-from-source' } else { 'src/build' }
+        $buildDir = switch ($env:VARIANT) {
+          'Source' { 'src/build-models-from-source' }
+          'Core'   { 'src/build-core' }
+          default  { 'src/build' }
+        }
         New-Item -ItemType Directory -Force .ci-cache\sccache | Out-Null
         $utf8 = [System.Text.UTF8Encoding]::new($false)
         [System.IO.File]::AppendAllText($env:GITHUB_ENV,
@@ -133,12 +140,30 @@ runs:
       working-directory: ${{ github.workspace }}
       run: .\hrx-integration\fetch-hrx-release.ps1
 
+    # corelib_api.hpp's #error check is the corelib pin, as hrx-release.env
+    # is the HRX one; fetch_corelib.ps1 reuses a restored zip whose sha256
+    # still matches Artifactory's.
+    - name: Restore ryzenai-corelib
+      if: inputs.variant == 'Core'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .ci-cache/corelib/*.zip
+        key: corelib-windows-${{ hashFiles('src/include/core/corelib_api.hpp') }}
+
+    - name: Fetch pinned ryzenai-corelib
+      id: corelib
+      if: inputs.variant == 'Core'
+      shell: powershell
+      working-directory: ${{ github.workspace }}
+      run: .\.github\script\ci\fetch_corelib.ps1
+
     - name: Configure CMake
       shell: powershell
       working-directory: ${{ github.workspace }}/src
       env:
         VARIANT: ${{ inputs.variant }}
         HRX_PREFIX: ${{ steps.hrx.outputs.prefix }}
+        CORELIB_ROOT: ${{ steps.corelib.outputs.root }}
       run: |
         $ErrorActionPreference = "Stop"
         $launcher = @('-DCMAKE_C_COMPILER_LAUNCHER=sccache', '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache')
@@ -157,6 +182,15 @@ runs:
               -B build-models-from-source `
               -DFLM_BUILD_GEMMA4E=ON
           }
+          'Core' {
+            if (-not $env:CORELIB_ROOT) {
+              throw 'fetch_corelib.ps1 did not report the corelib SDK root'
+            }
+            cmake --preset windows-ninja @launcher `
+              -B build-core `
+              -DFLM_ENABLE_CORE=ON `
+              "-DRYZENAI_CORELIB_ROOT=$env:CORELIB_ROOT"
+          }
         }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -171,12 +205,19 @@ runs:
       run: |
         $ErrorActionPreference = "Stop"
         sccache --zero-stats | Out-Null
-        if ($env:VARIANT -eq 'Source') {
-          cmake --build build-models-from-source --parallel 2
-          $buildDir = 'src/build-models-from-source'
-        } else {
-          cmake --build build --parallel
-          $buildDir = 'src/build'
+        switch ($env:VARIANT) {
+          'Source' {
+            cmake --build build-models-from-source --parallel 2
+            $buildDir = 'src/build-models-from-source'
+          }
+          'Core' {
+            cmake --build build-core --parallel
+            $buildDir = 'src/build-core'
+          }
+          default {
+            cmake --build build --parallel
+            $buildDir = 'src/build'
+          }
         }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         sccache --show-stats
