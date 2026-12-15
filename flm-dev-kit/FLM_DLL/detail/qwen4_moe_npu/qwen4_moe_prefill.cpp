@@ -330,8 +330,8 @@ struct npu_prefill::Impl {
     bool sx_hcd = false;   // mHC down (both mixers) on sx: hc_xq's x in the sx layout
     std::vector<u8> xrow;   // dqx moe: each token's bfp16 row (D / 8 blocks of 9 bytes), copied to the experts' layouts
     // the experts' runs: their jobs change with every call, so the sequence is written each time (exp_gu2: the gate |
-    // up's second run, Q4M_EXP_SPLIT)
-    std::unique_ptr<npu_app> exp_gu, exp_gu2, exp_dn;
+    // up's second run, Q4M_EXP_SPLIT; exp_dn2: the down's, Q4M_DN_SPLIT)
+    std::unique_ptr<npu_app> exp_gu, exp_gu2, exp_dn, exp_dn2;
     std::unique_ptr<npu_attn> at;   // the dense attention (null: on the host)
     // the switch back from the attention's hw_context (Q4M_ATTN_PRESW): a run of one RTP write (every run's header
     // writes it), started by attn(), waited for by the next run
@@ -446,9 +446,10 @@ struct npu_prefill::Impl {
         sync_pieces(elems * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_to_device_exact(o, n); });
         sync_ms += ms_since(t0);
     }
-    void sync_from(buffer<u16>& b, size_t elems) {
+    void sync_from(buffer<u16>& b, size_t elems, size_t first = 0) {
         const auto t0 = clk::now();
-        sync_pieces(elems * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_from_device_exact(o, n); });
+        const size_t base = first * sizeof(u16);
+        sync_pieces(elems * sizeof(u16), [&](size_t o, size_t n) { b.sync_range_from_device_exact(base + o, n); });
         sync_ms += ms_since(t0);
     }
 
@@ -768,7 +769,7 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
     Impl& P = *p_;
     P.dec = &dec;
     P.am = mgr.register_xclbin(xclbin);
-    for (std::unique_ptr<npu_app>* a : {&P.exp_gu, &P.exp_gu2, &P.exp_dn}) {
+    for (std::unique_ptr<npu_app>* a : {&P.exp_gu, &P.exp_gu2, &P.exp_dn, &P.exp_dn2}) {
         *a = std::make_unique<npu_app>(P.am->create_app());
         use_elf_writer(**a);
     }
@@ -1165,8 +1166,15 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
     const layer_weights& L = P.dec->host_weights().layer[il];
     // the gate | up products take x as bfp16 A tiles (the downs' x is the NPU's own bf16 y)
     const bool q = P.dqx_moe && !L.host_moe.valid();
-    if (q) P.put_q(x, xin, D, T, R);
-    else P.put(x, D, xin, D, T, R);
+    static const bool ovl = [] { const char* e = std::getenv("Q4M_MOE_OVL"); return !e || std::atoi(e) != 0; }();
+    // with dqx and the overlap, the shared expert's x made once the experts' commands and x are under way (they take
+    // xin; Q4M_MOE_EARLY=0: first)
+    static const bool early = [] { const char* e = std::getenv("Q4M_MOE_EARLY"); return !e || std::atoi(e) != 0; }();
+    const bool late_x = q && ovl && early;
+    if (!late_x) {
+        if (q) P.put_q(x, xin, D, T, R);
+        else P.put(x, D, xin, D, T, R);
+    }
     if (L.host_moe.valid()) {
         // Overlap NPU Q8_0 shared expert (SH_GU + SH_D + sync_from) on persistent `sh_worker`
         // with host AVX-512BW VNNI routed experts (disjoint buffers/state; guard joins on unwind).
@@ -1255,7 +1263,25 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
             jgu.resize(na);
         }
     }
-    std::future<std::pair<double, double>> cgu = Impl::expert_cmds(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU, q), cgb, cdn;
+    // with queued runs, the down in two runs too (Q4M_DN_SPLIT: % of the rows in the first, default 75; 0: one run):
+    // the first's y read in and combined while the second runs
+    static const int dn_pct = [] { const char* e = std::getenv("Q4M_DN_SPLIT"); return e ? std::atoi(e) : 75; }();
+    std::vector<ov::dq_job> jdb;
+    int RA = RE;      // the first down run's rows
+    double fd = 1;   // its share of the rows
+    if (q && ovl && runq_on() && dn_pct > 0 && dn_pct < 100) {
+        size_t na = 0;
+        while (na < jdn.size() && (int64_t)jdn[na].row * 100 < (int64_t)RE * dn_pct) na++;
+        if (na > 0 && na < jdn.size()) {
+            int ra = 0;
+            for (size_t k = 0; k < na; k++) ra += (int)jdn[k].rows;
+            fd = (double)ra / (T * TOPK);
+            RA = (int)jdn[na].row;
+            jdb.assign(jdn.begin() + (std::ptrdiff_t)na, jdn.end());
+            jdn.resize(na);
+        }
+    }
+    std::future<std::pair<double, double>> cgu = Impl::expert_cmds(*P.exp_gu, jgu, D, ov::DQ_ACT_GLU, q), cgb, cdn, cdb;
     if (!dn_late) cdn = Impl::expert_cmds(*P.exp_dn, jdn, FF, 0, false);
 
     buffer<u16>& xe = P.ensure(P.xe, q ? xq_elems(RE, D) : (size_t)RE * D);
@@ -1339,7 +1365,6 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
         P.conv_ms += ms_since(tg);
         P.sync_to(xe, (size_t)RE * D);
     };
-    static const bool ovl = [] { const char* e = std::getenv("Q4M_MOE_OVL"); return !e || std::atoi(e) != 0; }();
     struct worker_guard {   // joins the worker on unwind
         side_thread& w;
         bool armed = false;
@@ -1352,6 +1377,7 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
         wg.armed = true;
         P.sh_worker.post(gather);
     }
+    if (late_x) P.put_q(x, xin, D, T, R);
 
     // the shared expert: gate | up with the fused GLU, then down on its y; with dqx (q) its down after the experts'
     // gate | up, so the two dqx runs and the two dq runs are each back to back
@@ -1399,30 +1425,68 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
                   return a;
               }, gu, xe, P.dec->experts_gate_up(il));
     if (q) sh_down();
-    P.run(P_EDN, eops, ov::OP_DQ, [&](int from) -> npu_app& { return P.expert_app(*P.exp_dn, cdn, jdn, FF, 0, from, false); }, dn, gu,
-          P.dec->experts_down(il));
+    P.run(P_EDN, eops * fd, ov::OP_DQ,
+          [&](int from) -> npu_app& {
+              npu_app& a = P.expert_app(*P.exp_dn, cdn, jdn, FF, 0, from, false);
+              if (!jdb.empty() && !cdb.valid()) cdb = Impl::expert_cmds(*P.exp_dn2, jdb, FF, 0, false);
+              return a;
+          }, dn, gu, P.dec->experts_down(il));
+    const size_t dn_runs = P.runq.size();   // the queued runs up to the first down
+    if (!jdb.empty())
+        P.run(P_EDN, eops * (1 - fd), ov::OP_DQ, [&](int from) -> npu_app& { return P.expert_app(*P.exp_dn2, cdb, jdb, FF, 0, from, false); },
+              dn, gu, P.dec->experts_down(il));
+    // the experts' y of rows [r0, r1) added to out (in each token's expert order)
+    auto add_rows = [&](int r0, int r1) {
+        par_for(T, [&](int t) {
+            float* o = out + (size_t)t * D;
+            for (int k = 0; k < TOPK; k++) {
+                const int sl = slot[(size_t)t * TOPK + k];
+                if (sl < r0 || sl >= r1) continue;
+                const float wk = topw[(size_t)t * TOPK + k];
+                const u16* r = dn.data() + (size_t)sl * D;
+                for (int d = 0; d < D; d++) o[d] += wk * bf2f(r[d]);
+            }
+        });
+    };
     if (P.queue_runs) {
         P.drain(sd_runs);
         wg.armed = true;
         P.sh_worker.post([&] { P.sync_from(sd, (size_t)R * D); });
+        if (!jdb.empty()) {
+            // the first down's y combined with the shared expert's while the second down runs
+            P.drain(dn_runs);
+            wg.wait();
+            P.sync_from(dn, (size_t)RA * D);
+            const auto tg = clk::now();
+            par_for(T, [&](int t) {
+                float* o = out + (size_t)t * D;
+                const u16* s = sd.data() + (size_t)t * D;
+                for (int d = 0; d < D; d++) o[d] = sgate[t] * bf2f(s[d]);
+            });
+            add_rows(0, RA);
+            P.conv_ms += ms_since(tg);
+        }
         P.drain();
         P.queue_runs = false;
     }
     if (ovl) wg.wait();
     else P.sync_from(sd, (size_t)R * D);
-    P.sync_from(dn, (size_t)RE * D);
+    const int r0 = jdb.empty() ? 0 : RA;   // the rows not read in yet
+    P.sync_from(dn, (size_t)(RE - r0) * D, (size_t)r0 * D);
 
     auto tg = clk::now();
-    par_for(T, [&](int t) {
-        float* o = out + (size_t)t * D;
-        const u16* s = sd.data() + (size_t)t * D;
-        for (int d = 0; d < D; d++) o[d] = sgate[t] * bf2f(s[d]);
-        for (int k = 0; k < TOPK; k++) {
-            const float wk = topw[(size_t)t * TOPK + k];
-            const u16* r = dn.data() + (size_t)slot[(size_t)t * TOPK + k] * D;
-            for (int d = 0; d < D; d++) o[d] += wk * bf2f(r[d]);
-        }
-    });
+    if (!jdb.empty()) add_rows(RA, RE);
+    else
+        par_for(T, [&](int t) {
+            float* o = out + (size_t)t * D;
+            const u16* s = sd.data() + (size_t)t * D;
+            for (int d = 0; d < D; d++) o[d] = sgate[t] * bf2f(s[d]);
+            for (int k = 0; k < TOPK; k++) {
+                const float wk = topw[(size_t)t * TOPK + k];
+                const u16* r = dn.data() + (size_t)slot[(size_t)t * TOPK + k] * D;
+                for (int d = 0; d < D; d++) o[d] += wk * bf2f(r[d]);
+            }
+        });
     P.conv_ms += ms_since(tg);
     P.moe_ms += ms_since(t0);
 }
