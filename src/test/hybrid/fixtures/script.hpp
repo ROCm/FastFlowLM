@@ -51,6 +51,7 @@ inline Outcome exercise(const Plan& p, const Opened& b, Providers providers, Inv
         for (const auto& step : p.steps) {
             auto& provider = providers.for_op(step.op);
             const auto need = provider.probe(p, step, b.views);
+            if (need.error != Error::ok) return {need.error};
             auto loan = provider.borrow(p, step, b.views);
             if (loan.error != Error::ok) return {loan.error};
             jobs.push_back({provider, loan.lease});

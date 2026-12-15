@@ -65,6 +65,24 @@ inline void admission() {
     get(v, Id::shared_down).axes.x = 127;
     CHECK(admit(r.plan, r.bound, {raw, raw}) == Error::codec);
 
+    // Earlier binding can change availability without a side effect in probe.
+    // Do not even attempt a second borrow after a fresh capability refusal.
+    struct OneSlot : Fake {
+        using Fake::Fake;
+        int attempts = 0;
+        Probe probe(const Plan& p, const Region& step, Views views) const override {
+            return live() ? Probe{Error::unsupported} : Fake::probe(p, step, views);
+        }
+        Loan borrow(const Plan& p, const Region& step, Views views) override {
+            ++attempts;
+            return Fake::borrow(p, step, views);
+        }
+    };
+    Rig slots;
+    OneSlot single{slots.bound.memory, false, {1, Sync::coherent}};
+    CHECK(scripted(slots.plan, slots.bound, {single, slots.other}, slots.request).error == Error::unsupported);
+    CHECK(single.attempts == 1 && !single.live() && !slots.other.live() && !slots.other.submits);
+
     Rig pitched;
     auto& y = get(pitched.bound.views, Id::y);
     y.pitch += 4;
