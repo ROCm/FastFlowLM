@@ -593,6 +593,50 @@ generate_mm_sequence<bf16, bf16>(
 }
 
 void Gemma4e_AudioEncoder::init_weights(SafeTensors &q4nx){
+    // init_weights appends one value per layer to each of these; start empty so it can run again
+    // (release_weights() + init_weights() after the encoder sat idle).
+    for (auto* v : {&this->audio_conv_pw1_input_max,
+                    &this->audio_conv_pw1_input_min,
+                    &this->audio_conv_pw1_output_max,
+                    &this->audio_conv_pw1_output_min,
+                    &this->audio_conv_pw2_input_max,
+                    &this->audio_conv_pw2_input_min,
+                    &this->audio_conv_pw2_output_max,
+                    &this->audio_conv_pw2_output_min,
+                    &this->audio_ffn_down_1_input_max,
+                    &this->audio_ffn_down_1_input_min,
+                    &this->audio_ffn_down_1_output_max,
+                    &this->audio_ffn_down_1_output_min,
+                    &this->audio_ffn_down_input_max,
+                    &this->audio_ffn_down_input_min,
+                    &this->audio_ffn_down_output_max,
+                    &this->audio_ffn_down_output_min,
+                    &this->audio_ffn_up_1_input_max,
+                    &this->audio_ffn_up_1_input_min,
+                    &this->audio_ffn_up_1_output_max,
+                    &this->audio_ffn_up_1_output_min,
+                    &this->audio_ffn_up_input_max,
+                    &this->audio_ffn_up_input_min,
+                    &this->audio_ffn_up_output_max,
+                    &this->audio_ffn_up_output_min,
+                    &this->audio_k_input_max,
+                    &this->audio_k_input_min,
+                    &this->audio_k_output_max,
+                    &this->audio_k_output_min,
+                    &this->audio_o_input_max,
+                    &this->audio_o_input_min,
+                    &this->audio_o_output_max,
+                    &this->audio_o_output_min,
+                    &this->audio_q_input_max,
+                    &this->audio_q_input_min,
+                    &this->audio_q_output_max,
+                    &this->audio_q_output_min,
+                    &this->audio_v_input_max,
+                    &this->audio_v_input_min,
+                    &this->audio_v_output_max,
+                    &this->audio_v_output_min}) {
+        v->clear();
+    }
     DEBUG_BLOCK(1,
     std::cout << "Initializing Gemma4e_AudioEncoder weights from model path: " << model_path << std::endl;
     )

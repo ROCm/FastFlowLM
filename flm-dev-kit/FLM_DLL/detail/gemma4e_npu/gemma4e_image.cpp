@@ -118,6 +118,38 @@ Gemma4e_ImageEncoder::Gemma4e_ImageEncoder(LM_Config config, npu_xclbin_manager 
     layer_norm_2_weight.resize(this->parent_npu_ptr->GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
 }
 void Gemma4e_ImageEncoder::init_weights(SafeTensors &q4nx){
+    // init_weights appends one value per layer to each of these; start empty so it can run again
+    // (release_weights() + init_weights() after the encoder sat idle).
+    for (auto* v : {&this->input_down_max,
+                    &this->input_down_min,
+                    &this->input_gate_max,
+                    &this->input_gate_min,
+                    &this->input_k_max,
+                    &this->input_k_min,
+                    &this->input_o_max,
+                    &this->input_o_min,
+                    &this->input_q_max,
+                    &this->input_q_min,
+                    &this->input_up_max,
+                    &this->input_up_min,
+                    &this->input_v_max,
+                    &this->input_v_min,
+                    &this->output_down_max,
+                    &this->output_down_min,
+                    &this->output_gate_max,
+                    &this->output_gate_min,
+                    &this->output_k_max,
+                    &this->output_k_min,
+                    &this->output_o_max,
+                    &this->output_o_min,
+                    &this->output_q_max,
+                    &this->output_q_min,
+                    &this->output_up_max,
+                    &this->output_up_min,
+                    &this->output_v_max,
+                    &this->output_v_min}) {
+        v->clear();
+    }
     DEBUG_BLOCK(1,
     std::cout << "HIT: init_weights of Gemma4e_ImageEncoder is called. Loading weights from " << this->model_path << std::endl;
     );

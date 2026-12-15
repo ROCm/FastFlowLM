@@ -529,18 +529,18 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
 
         gemma4e_multi_modal_payload_t* multi_modal_payload_ptr = (gemma4e_multi_modal_payload_t*)payload;
 
+        // one lock for both encoders, so the reaper can't drop either while this request uses them
+        std::lock_guard<std::mutex> g(this->enc_mu);
         if(is_audio && multi_modal_payload_ptr->audio_payload.num_audios > 0){
-            std::lock_guard<std::mutex> g(this->enc_mu);
             this->load_audio_weights();
-            audio_embedding = this->gemma4e_audio_encoder->encode(&multi_modal_payload_ptr->audio_payload);
             this->audio_used = std::chrono::steady_clock::now();
+            audio_embedding = this->gemma4e_audio_encoder->encode(&multi_modal_payload_ptr->audio_payload);
             PROF_TICK("audio.encode");
         }
         if(is_vlm && multi_modal_payload_ptr->image_payload.num_images > 0){
-            std::lock_guard<std::mutex> g(this->enc_mu);
             this->load_vision_weights();
-            image_embedding = this->gemma4e_image_encoder->encode(&multi_modal_payload_ptr->image_payload);
             this->vision_used = std::chrono::steady_clock::now();
+            image_embedding = this->gemma4e_image_encoder->encode(&multi_modal_payload_ptr->image_payload);
             PROF_TICK("vision.encode");
         }
 
@@ -852,19 +852,31 @@ void gemma4e_npu::Impl::load_weights(Q4NX& q4nx){
     )
 
     // the encoders' weights on first use (load_vision_weights / load_audio_weights)
-    if (std::getenv("GEMMA4E_EAGER_ENCODERS")) {
+    const char* eager_env = std::getenv("GEMMA4E_EAGER_ENCODERS");
+    const bool eager = eager_env && *eager_env && std::string(eager_env) != "0";
+    // GEMMA4E_ENCODER_IDLE_S: seconds unused before an encoder's weights go; 0 keeps them, anything unreadable is 60
+    const char* idle_env = std::getenv("GEMMA4E_ENCODER_IDLE_S");
+    char* idle_end = nullptr;
+    const long idle_s = idle_env ? std::strtol(idle_env, &idle_end, 10) : 60;
+    this->enc_idle = std::chrono::seconds(idle_env && (*idle_end != '\0' || idle_end == idle_env || idle_s < 0) ? 60 : idle_s);
+    {
         std::lock_guard<std::mutex> g(this->enc_mu);
-        if (is_vlm) this->load_vision_weights();
-        if (is_audio) this->load_audio_weights();
-    } else if ((is_vlm || is_audio) && !this->enc_reaper.joinable()) {
+        // a repeat load_weights starts the encoders over, so none is left on buffers from before
+        if (this->vision_loaded) { this->gemma4e_image_encoder->release_weights(); this->vision_loaded = false; }
+        if (this->audio_loaded) { this->gemma4e_audio_encoder->release_weights(); this->audio_loaded = false; }
+        if (eager) {
+            if (is_vlm) this->load_vision_weights();
+            if (is_audio) this->load_audio_weights();
+        }
+    }
+    if (!eager && (is_vlm || is_audio) && this->enc_idle.count() > 0 && !this->enc_reaper.joinable()) {
         this->enc_reaper = std::jthread([this](std::stop_token st) { this->reap_encoders(st); });
     }
 }
 
-// every 10 s, drop an encoder's weights that went unused for GEMMA4E_ENCODER_IDLE_S (default 60) seconds
+// every 10 s, drop an encoder's weights that went unused for enc_idle
 void gemma4e_npu::Impl::reap_encoders(std::stop_token st){
-    const char* e = std::getenv("GEMMA4E_ENCODER_IDLE_S");
-    const auto idle = std::chrono::seconds(e ? std::max(1, std::atoi(e)) : 60);
+    const auto idle = this->enc_idle;
     std::unique_lock<std::mutex> lk(this->enc_mu);
     while (!st.stop_requested()){
         this->enc_cv.wait_for(lk, st, std::chrono::seconds(10), [] { return false; });
@@ -884,8 +896,13 @@ void gemma4e_npu::Impl::reap_encoders(std::stop_token st){
 
 void gemma4e_npu::Impl::load_vision_weights(){
     if (this->vision_loaded) return;
-    SafeTensors vision_weights(config.get<std::string>("vision_model_weight", ""));
-    this->gemma4e_image_encoder->init_weights(vision_weights);
+    try {
+        SafeTensors vision_weights(config.get<std::string>("vision_model_weight", ""));
+        this->gemma4e_image_encoder->init_weights(vision_weights);
+    } catch (...) {
+        this->gemma4e_image_encoder->release_weights();   // nothing half-loaded stays behind
+        throw;
+    }
     this->vision_loaded = true;
     this->vision_used = std::chrono::steady_clock::now();
     header_print("FLM", "Vision weights loaded");
@@ -893,8 +910,13 @@ void gemma4e_npu::Impl::load_vision_weights(){
 
 void gemma4e_npu::Impl::load_audio_weights(){
     if (this->audio_loaded) return;
-    SafeTensors audio_weights(config.get<std::string>("audio_model_weight", ""));
-    this->gemma4e_audio_encoder->init_weights(audio_weights);
+    try {
+        SafeTensors audio_weights(config.get<std::string>("audio_model_weight", ""));
+        this->gemma4e_audio_encoder->init_weights(audio_weights);
+    } catch (...) {
+        this->gemma4e_audio_encoder->release_weights();   // nothing half-loaded stays behind
+        throw;
+    }
     this->audio_loaded = true;
     this->audio_used = std::chrono::steady_clock::now();
     header_print("FLM", "Audio weights loaded");
@@ -956,6 +978,11 @@ void gemma4e_npu::Impl::_allocate_checkpoint_buffers(){
 
 ///@brief destructor of qwen3vl_npu
 gemma4e_npu::Impl::~Impl(){
+    // stop the reaper first, so it can't release encoder weights while the rest is torn down
+    if (this->enc_reaper.joinable()){
+        this->enc_reaper.request_stop();
+        this->enc_reaper.join();
+    }
     // a preload run may still be in flight; it must complete before the
     // xrt objects it references are torn down
     if (is_preload_launched){
