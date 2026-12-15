@@ -42,6 +42,48 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
+      # The NPU test jobs check out only part of the repo (sparse-checkout)
+      # into this same folder, and the machine keeps it between jobs.
+      # actions/checkout turns sparse checkout off, but files it had left out
+      # can stay marked skip-worktree and missing (a run had no
+      # .github\windows-deps). Clear those marks, restore the files, and stop
+      # if any file of the commit is still missing.
+      - name: Restore the full checkout
+        shell: powershell
+        run: |
+          # Native commands report through exit codes, checked below.
+          $ErrorActionPreference = "Continue"
+          git sparse-checkout disable
+          git config --local --unset-all core.sparseCheckout
+          git config --local --unset-all core.sparseCheckoutCone
+
+          # git ls-files -v marks skip-worktree files with "S".
+          $skipped = @(git ls-files -v | Where-Object { $_ -cmatch '^S ' } | ForEach-Object { $_.Substring(2) })
+          Write-Host "Files marked skip-worktree: $($skipped.Count)"
+          if ($skipped.Count -gt 0) {
+            $skipped | git update-index --no-skip-worktree --stdin
+            if ($LASTEXITCODE -ne 0) { throw "git update-index failed with exit code $LASTEXITCODE" }
+          }
+
+          $missing = @(git ls-files --deleted)
+          Write-Host "Files missing from the working tree: $($missing.Count)"
+          if ($missing.Count -gt 0) {
+            git checkout HEAD -- .
+            if ($LASTEXITCODE -ne 0) { throw "git checkout failed with exit code $LASTEXITCODE" }
+          }
+
+          $stillMissing = @(git ls-files --deleted)
+          if ($stillMissing.Count -gt 0) {
+            Write-Host "::error title=Restore the full checkout::$($stillMissing.Count) files of the commit are still missing, e.g. $($stillMissing[0])"
+            exit 1
+          }
+          if (-not (Test-Path .github\windows-deps)) {
+            Write-Host "::error title=Restore the full checkout::.github\windows-deps is missing after checkout"
+            exit 1
+          }
+          Write-Host "Checkout is complete."
+          exit 0
+
       - name: Build
         id: build
         uses: ./.github/actions/win-build
