@@ -1,0 +1,33 @@
+# mm/bf16/config.toml -- the numbers of the op `mm` that a model can set. The model sizes (L, K, N) are not here: they are
+# arguments of each call.
+#
+# The images of mm (mm/bf16/iron/mm_design.py) read this file. An engine can give its own file:
+# make -C mm/bf16 package CONFIG=PATH. The file must have each key below and no other key.
+#
+# The three sizes of a call are run-time values. The host rounds each up to its granule; a granule is a multiple of the
+# unit that the cores compute (a tile of 64 x 64 and an MMAC step of 32 in K).
+
+# Granule of M (L, the rows of x). The cores compute tiles of 64 rows. The host does not round L: the last segment of a
+# call repeats its rows, and y gets exactly L rows. The key is the size of a tile: a multiple of 64.
+M_PAD = 64
+
+# Granule of K. The host pads each row of x with zeros (the head columns, no copy of x) and the weights with zeros up to a
+# multiple of K_PAD. A multiple of 32. 128: a K of 1152, 1536, 2048, 4096, 4608 is not padded (4304 -> 4352).
+# 256 is a config value, not a second code path: it pads K 1152 to 1280 (11 % more work).
+K_PAD = 128
+
+# Granule of N (the rows of W, the columns of y): one panel of 64. A multiple of 64. The host rounds N up to it (the
+# weights hold zero rows past N, y has the rounded width) and the smallest N is one y group (4 panels, 256).
+N_PAD = 64
+
+# K of the x store: the largest K of a call (a multiple of K_PAD, so is this key). The mem tile holds the x block and the
+# W buffers of this K. An image must hold it: an image that cannot stops the build with a message (it does not take a
+# lower K). One split of each image must hold it; the other splits may hold less (the 2-pass split m of the image mm
+# holds less than 4608). plan() takes for each call only a split whose buffers fit the mem tile for its K.
+# 4608: the largest K of the vision tower (the merger).
+X_K = 4608
+
+# Rows of x in the largest block of any image (a multiple of 64): the split m of the image mm has 4 cores x 2 passes x 64
+# = 512 rows; the other splits have 64, 128 or 256. The weight buffer starts with a head block of this many rows. A split
+# with a larger block stops the build.
+X_ROWS = 512

@@ -1,0 +1,17 @@
+# vision_attn/bf16/config.toml -- the default model numbers of vision_attn
+# (the vision tower of Qwen3.6-35B-A3B).
+#
+# vision_attn/bf16/iron/vision_attn_design.py reads this file. An engine can give
+# its own file: make -C vision_attn/bf16 package CONFIG=PATH. The file must have
+# each key below and no other key.
+
+# Attention heads.
+HEADS = 16
+
+# Dimension of a head (q, k and v). vision_attn supports an even value in
+# 64 .. 78 only. vision_attn_row: tuned for 72; an even value up to 126 that
+# fits L1 builds (README.md).
+HEAD_DIM = 72
+
+# There is no key for the number of rows (tokens): vision_attn_row serves each S. Its limits are shim BD fields
+# (README.md, NOTES.md section 7).

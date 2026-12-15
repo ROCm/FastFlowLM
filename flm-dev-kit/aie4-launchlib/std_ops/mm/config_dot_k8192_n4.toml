@@ -1,0 +1,3 @@
+# mm/config_dot_k8192_n4.toml -- Qwen4-35B-A3B MHC block_inject_weight (hc_count=4, D=2048).
+K = 8192
+N = 4

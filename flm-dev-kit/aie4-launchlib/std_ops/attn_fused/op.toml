@@ -1,0 +1,88 @@
+# attn_fused/op.toml -- active manifest for op family attn_fused.
+
+[op]
+name = "attn_fused"
+default_design = "bf16"
+default_pkg = "attn_fused"
+
+[designs.bf16]
+namespace = "attn_fused_s"
+programs = ["attn_fused_s"]
+kernels = ["attn_fused_s"]
+seq = "host/attn_fused_seq.hpp"
+config = "config.toml"
+tests = ["test_attn_fused"]
+trace_program = "attn_fused_s"
+trace_host = "trace_attn_fused"
+trace_toml = "trace.toml"
+[designs.bf16.io]
+in = { pos = "attn_pos", qkv = "bf16", norm = "bf16" }
+out = { out = "bf16" }
+inout = { k = "bf16", v = "bf16" }
+notes = "decode(kv_rows, pos, qkv, norm, k, v, out). norm read only with HAS_QK_NORM. k, v cache [KV_HEADS][kv_rows][HEAD_DIM]: the op writes row pos."
+[[designs.bf16.combo]]
+name = "default"
+types = { pos = "attn_pos", qkv = "bf16", norm = "bf16", out = "bf16", k = "bf16", v = "bf16" }
+mode = ""
+program = "attn_fused_s"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+namespace = "attn_fused_mx"
+programs = ["attn_fused_mx"]
+kernels = ["attn_fused_mx"]
+seq = "host/attn_fused_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_attn_fused_mxint8"]
+default_config_test_ops = ["qk_norm_rope_mxint8"]
+trace_program = "attn_fused_mx"
+trace_host = "trace_attn_fused_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.asms]
+attn_fused_mx = ["kernel/asm/fv_asm.s", "kernel/asm/qk_asm.s"]
+[designs.mxint8.io]
+in = { pos = "attn_pos", qkv = "bf16", norm = "bf16" }
+out = { out = "bf16" }
+inout = { k = "mx33", v = "mx33" }
+notes = "As bf16, but the k, v cache rows are mx33 [KV_HEADS][kv_rows][HEAD_DIM/32 x 33 B]."
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { pos = "attn_pos", qkv = "bf16", norm = "bf16", out = "bf16", k = "mx33", v = "mx33" }
+mode = ""
+program = "attn_fused_mx"
+api = "metadata"
+status = "general"
+
+[presets.attn_fused]
+design = "bf16"
+config = "config.toml"
+
+[presets.attn_fused_mxint8]
+design = "mxint8"
+config = "config.toml"
+
+[designs.q8_1]
+namespace = "attn_fused_q8"
+programs = ["attn_fused_q8"]
+kernels = ["attn_fused_q8"]
+seq = "host/attn_fused_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_attn_fused_q8_1"]
+default_config_test_ops = ["qk_norm_rope_q8_1"]
+[designs.q8_1.io]
+in = { pos = "attn_pos", qkv = "bf16", norm = "bf16" }
+out = { out = "bf16" }
+inout = { k = "q8_1", v = "q8_1" }
+notes = "As bf16, but the k, v cache rows are Q8_1 [KV_HEADS][kv_rows][HEAD_DIM/256 x 288 B]."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { pos = "attn_pos", qkv = "bf16", norm = "bf16", out = "bf16", k = "q8_1", v = "q8_1" }
+mode = ""
+program = "attn_fused_q8"
+api = "metadata"
+status = "general"
+
+[presets.attn_fused_q8_1]
+design = "q8_1"
+config = "config.toml"

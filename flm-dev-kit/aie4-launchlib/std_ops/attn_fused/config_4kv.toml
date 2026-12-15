@@ -1,0 +1,12 @@
+# attn_fused/bf16/config_4kv.toml -- the 4 kv heads floorplan (Qwen3.5-4B: 16 q heads, 4 kv heads).
+#
+# A test config of the op, not the default: the same keys as config.toml.
+#   make -C attn_fused/bf16 test CONFIG=$PWD/attn_fused/bf16/config_4kv.toml OP_BLD=/abs/path/build_4kv
+
+HEAD_DIM = 256
+Q_HEADS = 16
+KV_HEADS = 4
+ROPE_DIM = 64
+EPS = 1e-6
+HAS_QK_NORM = true
+HAS_GATE = true

@@ -1,0 +1,5 @@
+# `make trace` settings (NPU_Visualization/design/common/trace_config.py).
+# The cores of kv head 0 (all its units) + 1 mem tile unit; one call at TRACE_POS (iron/attn_fused_mx_design.py).
+size = 4194304              # 4 MiB
+buffer_index = 6            # after the 6 tensors of the sequence (pos, qkv, norm, k, v, out)
+trace_to_ddr_shim_col = 1   # shim column that writes the trace to DDR (column 1 has no S2MM of the design with 2 kv heads)

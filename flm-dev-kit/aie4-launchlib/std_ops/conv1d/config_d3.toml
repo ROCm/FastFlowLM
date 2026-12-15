@@ -1,0 +1,12 @@
+# conv1d/config_d3.toml -- dilated causal depthwise conv1d for Qwen4-35B-A3B PLE
+# (Qwen4MoeTextPLELayer._short_conv: hc_count=4 * hidden_size=2048 = 8192,
+# ple_conv_kernel_size=4, dilation=ngram_size=3, short_conv_state_len=9, silu).
+#
+# Build / test:
+#   make -C conv1d test CONFIG=$PWD/config_d3.toml OP_BLD=$PWD/build/d3
+#   make -C conv1d DESIGN=mxint8 test CONFIG=$PWD/config_d3.toml OP_BLD=$PWD/build/d3_mx
+
+D = 8192
+TAPS = 4
+DILATION = 3
+ACTIVATION = "silu"

@@ -1,0 +1,6 @@
+# mvm/io_configs/dot_out_bf16.toml -- L=1 packed bf16 output (e.g. GDN beta|alpha N=64).
+K = 2048
+N = 64
+
+[io]
+out = "bf16"

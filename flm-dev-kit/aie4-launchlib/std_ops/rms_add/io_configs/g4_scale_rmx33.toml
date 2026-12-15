@@ -1,0 +1,8 @@
+D = 2048
+EPS = 1e-6
+GROUPS = 4
+
+[io]
+r = "mx33"
+scale = "bf16_word"
+out_h = "bf16"

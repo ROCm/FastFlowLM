@@ -1,0 +1,135 @@
+# mm/op.toml -- active manifest for op family mm.
+
+[op]
+name = "mm"
+default_design = "bf16"
+default_pkg = "mm"
+
+[designs.bf16]
+programs = ["mm_t8", "mm_h6", "mm", "mm_glu", "mm_w", "mm_glu_w", "mm_k", "mm_glu_k", "mm_vp", "mm_vt"]
+kernels = ["mm", "mm_glu", "mm_v"]
+seq = "host/mm_seq.hpp"
+config = "config.toml"
+tests = ["test_mm", "test_mm_k", "test_mm_limits", "test_vision", "test_mm_act"]
+default_config_tests = ["test_vision", "test_mm_act"]
+test_ops = ["vision_attn"]
+trace_program = "mm"
+trace_host = "trace_mm"
+[designs.bf16.asms]
+mm_v = ["kernel/asm/mm_xr_gelu.s", "kernel/asm/mm_xr_tile_f32.s", "kernel/asm/mm_xr_tiles.s"]
+mm = ["kernel/asm/mm_xr_gelu.s", "kernel/asm/mm_xr_silu.s", "kernel/asm/mm_xr_tile_f32.s", "kernel/asm/mm_xr_tiles.s"]
+mm_glu = ["kernel/asm/mm_xr_gelu.s", "kernel/asm/mm_xr_tile_f32.s", "kernel/asm/mm_xr_tiles.s"]
+[designs.bf16.io]
+in = { x = "bf16", wb = "mm_wb|mm_wbk" }
+out = { y = "bf16" }
+notes = "metadata(k, L, N, act, x, wb, y, x_stride, y_stride, ...). The bias is in wb. The mm_k image uses another wb pack (64 x 32 head, then [N/64][P][S][64][32])."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", wb = "mm_wb", y = "bf16" }
+mode = "K <= X_K (plan)"
+program = "mm_t8 mm_h6 mm mm_glu mm_w mm_glu_w"
+api = "metadata glu_metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "k"
+types = { x = "bf16", wb = "mm_wbk", y = "bf16" }
+mode = "K > X_K (plan)"
+program = "mm_k mm_glu_k"
+api = "metadata glu_metadata"
+status = "general"
+
+[presets.mm]
+design = "bf16"
+config = "config.toml"
+
+[designs.dot_bf16]
+namespace = "mm_dot"
+programs = ["mm_dot"]
+kernels = ["mm_dot"]
+seq = "host/mm_dot_seq.hpp"
+config = "config_dot.toml"
+tests = ["test_mm_dot"]
+[designs.dot_bf16.io]
+in = { x = "bf16", w = "bf16" }
+out = { out = "bf16_word|bf16" }
+notes = "Small-(K, N) L1-resident-W projection over L rows: out [L][N] bf16_word (sw word of moe_combine) or packed bf16."
+[[designs.dot_bf16.combo]]
+name = "default"
+types = { x = "bf16", w = "bf16", out = "bf16_word" }
+mode = ""
+program = "mm_dot"
+api = "metadata"
+status = "general"
+[[designs.dot_bf16.combo]]
+name = "out_bf16"
+types = { x = "bf16", w = "bf16", out = "bf16" }
+mode = "out=bf16"
+program = "mm_dot"
+api = "metadata"
+status = "general"
+
+[designs.dot_mxint8]
+namespace = "mm_dot_mxint8"
+programs = ["mm_dot_mxint8"]
+kernels = ["mm_dot_mxint8"]
+seq = "host/mm_dot_mxint8_seq.hpp"
+config = "config_dot.toml"
+tests = ["test_mm_dot_mxint8"]
+[designs.dot_mxint8.asms]
+mm_dot_mxint8 = ["kernel/asm/vd_dot_mx33.s"]
+[designs.dot_mxint8.io]
+in = { x = "mx33", w = "bf16" }
+out = { out = "bf16_word|bf16" }
+notes = "Small-(K, N) L1-resident-W MX33 projection over L rows: out [L][N] bf16_word or packed bf16."
+[[designs.dot_mxint8.combo]]
+name = "default"
+types = { x = "mx33", w = "bf16", out = "bf16_word" }
+mode = ""
+program = "mm_dot_mxint8"
+api = "metadata"
+status = "general"
+[[designs.dot_mxint8.combo]]
+name = "out_bf16"
+types = { x = "mx33", w = "bf16", out = "bf16" }
+mode = "out=bf16"
+program = "mm_dot_mxint8"
+api = "metadata"
+status = "general"
+
+[designs.dot_q8_1]
+namespace = "mm_dot_q8_1"
+programs = ["mm_dot_q8_1"]
+kernels = ["mm_dot_q8_1"]
+seq = "host/mm_dot_q8_1_seq.hpp"
+config = "config_dot.toml"
+tests = ["test_mm_dot_q8_1"]
+[designs.dot_q8_1.io]
+in = { x = "q8_1", w = "bf16" }
+out = { out = "bf16_word|bf16" }
+notes = "Small-(K, N) L1-resident-W Q8_1 projection over L rows: out [L][N] bf16_word or packed bf16."
+[[designs.dot_q8_1.combo]]
+name = "default"
+types = { x = "q8_1", w = "bf16", out = "bf16_word" }
+mode = ""
+program = "mm_dot_q8_1"
+api = "metadata"
+status = "general"
+[[designs.dot_q8_1.combo]]
+name = "out_bf16"
+types = { x = "q8_1", w = "bf16", out = "bf16" }
+mode = "out=bf16"
+program = "mm_dot_q8_1"
+api = "metadata"
+status = "general"
+
+[presets.mm_dot]
+design = "dot_bf16"
+config = "config_dot.toml"
+
+[presets.mm_dot_mxint8]
+design = "dot_mxint8"
+config = "config_dot.toml"
+
+[presets.mm_dot_q8_1]
+design = "dot_q8_1"
+config = "config_dot.toml"

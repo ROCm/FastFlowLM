@@ -1,0 +1,5 @@
+# `make trace` settings (NPU_Visualization/design/common/trace_config.py).
+# Column 0: 4 cores (core + mem unit each) and its mem tile; one plain call of TRACE_L tokens (iron/gdn_prefill_mxint8_design.py).
+size = 4194304              # 4 MiB
+buffer_index = 5            # after the 5 tensors of the sequence (qkv, ab, ab_w, S, o)
+trace_to_ddr_shim_col = 0   # shim column that writes the trace to DDR (S2MM 1 is free)

@@ -1,0 +1,254 @@
+//===- test_mvm_dot_q8_1.cpp - mvm_dot_q8_1 against the CPU -*- C++ -*-===//
+//
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "npu_utils/npu_utils.hpp"
+#include "q8_1_ref.hpp"
+#include "mvm_dot_q8_1_seq.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <random>
+#include <sstream>
+
+using mvm_dot_q8_1::K;
+using mvm_dot_q8_1::N;
+using mvm_dot_q8_1::X_ROW_BYTES;
+
+static uint32_t f2u(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  return u;
+}
+
+static float u2f(uint32_t u) {
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+static uint16_t bf16(float f) {
+  const uint32_t u = f2u(f);
+  return (uint16_t)((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+}
+
+static float f32(uint16_t b) { return u2f((uint32_t)b << 16); }
+
+static float model_sigmoid(float d) {
+  const float a = std::min(u2f(f2u(d) & 0x7fffffffu), 87.0f);
+  volatile float t = a * -1.44269504f;
+  const float nm = t + 12582912.0f;
+  const float n = nm - 12582912.0f;
+  volatile float f = -a - (float)(volatile float)(n * 0.693359375f);
+  volatile float g = n * -2.12194440e-4f;
+  f = f - g;
+  const float coef[6] = {1.0f / 120, 1.0f / 24, 1.0f / 6, 0.5f, 1.0f, 1.0f};
+  float p = 1.0f / 720;
+  for (int i = 0; i < 6; i++) {
+    volatile float pf = p * f;
+    p = pf + coef[i];
+  }
+  const float scale = u2f((uint32_t)((int32_t)(f2u(nm) - 0x4B400000u) + 127) << 23);
+  volatile float e = p * scale;
+  const float q = e + 1.0f;
+  float r = u2f(0x7EF311C3u - f2u(q));
+  for (int k = 0; k < 4; k++) {
+    volatile float qr = q * r;
+    volatile float s = 2.0f - qr;
+    r = r * s;
+  }
+  volatile float er = e * r;
+  return (f2u(d) >> 31) ? er : r;
+}
+
+static uint32_t model_word(const float *x, const uint16_t *w, int act) {
+  float d0[32] = {}, d1[32] = {}, t[32], u[16];
+  for (int i = 0; i < K / 64; ++i)
+    for (int j = 0; j < 32; ++j) {
+      d0[j] += x[64 * i + j] * f32(w[64 * i + j]);
+      d1[j] += x[64 * i + 32 + j] * f32(w[64 * i + 32 + j]);
+    }
+  for (int j = 0; j < 32; ++j) t[j] = d0[j] + d1[j];
+  for (int j = 16; j-- > 0;) u[j] = t[j] + t[j + 16];
+  for (int k = 8; k >= 1; k /= 2)
+    for (int j = 0; j < k; ++j) u[j] = u[j] + u[j + k];
+  const float d = u[0];
+  volatile float s = d;
+  if (act == mvm_dot_q8_1::ACT_SIGMOID) {
+    s = model_sigmoid(d);
+  } else if (act == mvm_dot_q8_1::ACT_SILU) {
+    s = d * model_sigmoid(d);
+  } else if (act == mvm_dot_q8_1::ACT_GELU) {
+    volatile float d2 = d * d;
+    volatile float d3 = d2 * d;
+    volatile float c = d3 * 0.044715f;
+    volatile float v = d + c;
+    volatile float z = v * 1.5957691216f;
+    s = d * model_sigmoid(z);
+  }
+  return (uint32_t)bf16(s) << 16;
+}
+
+static double act_ref(double d, int act) {
+  const double sig = 1 / (1 + std::exp(-d));
+  if (act == mvm_dot_q8_1::ACT_SIGMOID) return sig;
+  if (act == mvm_dot_q8_1::ACT_SILU) return d * sig;
+  if (act == mvm_dot_q8_1::ACT_GELU) return 0.5 * d * (1 + std::tanh(0.7978845608028654 * (d + 0.044715 * d * d * d)));
+  return d;
+}
+
+struct Error {
+  size_t bad = 0, low = 0, model_off = 0;
+  double worst_ulp = 0;
+  bool ok = false;
+};
+
+int main(int argc, char **argv) {
+  std::string package, Ls = "1", acts = "0,1,2";
+  int calls = 100, iters = 5;
+  bool rerun = true;
+  for (int i = 1; i + 1 < argc; i += 2) {
+    const std::string o = argv[i];
+    if (o == "--package") package = argv[i + 1];
+    else if (o == "--rerun") rerun = std::atoi(argv[i + 1]);
+    else if (o == "--L") Ls = argv[i + 1];
+    else if (o == "--acts") acts = argv[i + 1];
+    else if (o == "--calls") calls = std::atoi(argv[i + 1]);
+    else if (o == "--iters") iters = std::atoi(argv[i + 1]);
+  }
+  struct Case {
+    int L, act;
+    size_t x_at, w_at, out_at, end;
+    xrt::bo arena;
+    std::string key;
+    std::vector<double> ref, mag;
+    std::vector<uint32_t> model;
+  };
+  std::vector<Case> cases;
+  {
+    std::stringstream ss(Ls);
+    for (std::string s; std::getline(ss, s, ',');)
+      if (!s.empty()) cases.push_back({std::stoi(s), mvm_dot_q8_1::ACT_SIGMOID});
+    std::stringstream sa(acts);
+    for (std::string s; std::getline(sa, s, ',');)
+      if (!s.empty()) cases.push_back({1, std::stoi(s)});
+  }
+  xrt::device device(0);
+  npu_utils::npu_app_manager npu(device, package);
+  std::map<std::string, npu_utils::npu_app> apps;
+  std::mt19937 gen(7);
+  std::normal_distribution<float> nd(0, 1);
+  for (Case &c : cases) {
+    const size_t n = (size_t)c.L * K, xn = (size_t)c.L * X_ROW_BYTES;
+    c.x_at = 64;
+    c.w_at = c.x_at + xn;
+    c.out_at = c.w_at + 2 * (size_t)N * K + 4;
+    c.end = c.out_at + 4 * (size_t)c.L * mvm_dot_q8_1::OUT_WORDS_TOTAL;
+    c.arena = xrt::ext::bo{device, c.end};
+    uint16_t *a = c.arena.map<uint16_t *>();
+    uint8_t *xq = c.arena.map<uint8_t *>() + c.x_at;
+    uint16_t *w = a + c.w_at / 2;
+    std::vector<float> xd(n);
+    std::vector<float> row(K);
+    static const float x_scale[] = {1.0f, 0.01f, 3.0f, 0.0f};
+    for (int t = 0; t < c.L; ++t) {
+      for (int i = 0; i < K; ++i) row[i] = x_scale[t % 4] * nd(gen);
+      q8_1_ref::round_q8_1(row.data(), K, xq + (size_t)t * X_ROW_BYTES, xd.data() + (size_t)t * K);
+    }
+    for (int i = 0; i < N * K; ++i) w[i] = bf16(0.05f * nd(gen));
+    for (int t = 0; t < c.L; ++t)
+      for (int o = 0; o < N; ++o) {
+        double d = 0, m = 0;
+        for (int i = 0; i < K; ++i) {
+          const double p = (double)xd[(size_t)t * K + i] * f32(w[(size_t)o * K + i]);
+          d += p, m += std::fabs(p);
+        }
+        c.ref.push_back(act_ref(d, c.act));
+        c.mag.push_back(m);
+        c.model.push_back(model_word(xd.data() + (size_t)t * K, w + (size_t)o * K, c.act));
+      }
+    c.key = std::format("mvm_dot_q8_1_{}_{}", c.L, c.act);
+    auto meta = std::make_unique<mvm_dot_q8_1::metadata>(c.L, c.act, Bind{0, c.x_at}, Bind{0, c.w_at},
+                                                              Bind{0, c.out_at});
+    meta->rerun = rerun;
+    apps[c.key] = npu.create_app(std::move(meta));
+    npu.runlist("one_" + c.key).add(apps.at(c.key), {c.arena});
+    npu.runlist("mixed").add(apps.at(c.key), {c.arena});
+    for (int i = 0; i <= calls; ++i) npu.runlist("many_" + c.key).add(apps.at(c.key), {c.arena});
+  }
+  apps["empty"] = npu.create_app(std::make_unique<npu_utils::empty_metadata>(std::string(mvm_dot_q8_1::PKG_NAME) + "/mvm_dot_q8_1"));
+  for (int i = 0; i < calls; ++i) npu.runlist("many_empty").add(apps.at("empty"), {});
+  npu.build();
+  std::printf("K %d N %d; %s; ELF: %zu kernels, %zu B; packets %zu B; build %.0f ms\n", K, N,
+              rerun ? "1 cold call + reruns" : "no rerun", npu.kernel_count(), npu.elf_bytes(), npu.packet_bytes(),
+              npu.build_ms());
+  {
+    npu_utils::npu_runlist &many = npu.runlist("many_empty");
+    many.run_ms();
+    std::vector<double> t;
+    for (int i = 0; i < iters; ++i) t.push_back(many.run_ms() * 1000 / many.size());
+    std::sort(t.begin(), t.end());
+    std::printf("empty warm launch (no rerun)   %8.1f us/call (median of %d runs of %d calls)\n", t[t.size() / 2],
+                iters, calls);
+  }
+  auto check = [](Case &c) {
+    c.arena.sync(XCL_BO_SYNC_BO_FROM_DEVICE);
+    const uint8_t *out_ptr = c.arena.map<uint8_t *>() + c.out_at;
+    const uint32_t *got = (const uint32_t *)out_ptr;
+    const uint16_t *got_bf = (const uint16_t *)out_ptr;
+    Error e;
+    for (size_t i = 0; i < c.ref.size(); ++i) {
+      const uint32_t w32 = mvm_dot_q8_1::OUT_BF16 ? ((uint32_t)got_bf[i] << 16) : got[i];
+      if constexpr (!mvm_dot_q8_1::OUT_BF16) e.low += (got[i] & 0xffff) != 0;
+      e.model_off += w32 != c.model[i];
+      const double y = u2f(w32 & 0xffff0000u), r = c.ref[i];
+      int ex;
+      std::frexp(r, &ex);
+      const double ulp = r == 0 ? 0 : std::ldexp(1.0, ex - 8), err = std::fabs(y - r);
+      if (ulp > 0) e.worst_ulp = std::max(e.worst_ulp, err / ulp);
+      e.bad += !(err <= ulp || err <= 1.2e-5 * c.mag[i]) || std::isnan(y);
+    }
+    e.ok = !e.bad && !e.low;
+    return e;
+  };
+  auto poison = [](Case &c) {
+    std::memset(c.arena.map<char *>() + c.out_at, 0xa5, c.end - c.out_at);
+    c.arena.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  };
+  int fails = 0;
+  for (Case &c : cases) {
+    poison(c);
+    npu.runlist("one_" + c.key).run_ms();
+    const Error cold = check(c);
+    npu_utils::npu_runlist &many = npu.runlist("many_" + c.key);
+    many.run_ms();
+    poison(c);
+    std::vector<double> t;
+    for (int i = 0; i < iters; ++i) t.push_back(many.run_ms() * 1000 / many.size());
+    const Error warm = check(c);
+    std::sort(t.begin(), t.end());
+    const double us = t[t.size() / 2];
+    const bool ok = cold.ok && warm.ok;
+    fails += !ok;
+    const double bytes = 2.0 * N * K + 1.0 * X_ROW_BYTES + 4.0 * mvm_dot_q8_1::OUT_WORDS_TOTAL;
+    std::printf("L %5d act %d  %s  off %zu, low half %zu, worst %.2f ulp, off the kernel model %zu (cold %zu, %zu)\n",
+                c.L, c.act, ok ? "PASS" : "FAIL", warm.bad, warm.low, warm.worst_ulp, warm.model_off, cold.bad,
+                cold.low);
+    std::printf("        %8.1f us/call (median of %d, %.1f..%.1f; %s)  %6.1f GB/s\n", us, iters, t.front(), t.back(),
+                rerun ? "1 cold + reruns" : "no rerun", bytes / us / 1e3);
+  }
+  npu.runlist("mixed").run_ms();
+  for (Case &c : cases) poison(c);
+  npu.runlist("mixed").run_ms();
+  size_t bad = 0;
+  for (Case &c : cases) bad += !check(c).ok;
+  std::printf("mixed runlist of every case: %zu cases failed  %s\n", bad, bad ? "FAIL" : "PASS");
+  fails += bad != 0;
+  return fails ? 1 : 0;
+}

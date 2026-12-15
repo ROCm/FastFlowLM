@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" class="dg" viewBox="0 0 960 688" width="100%" role="img" aria-labelledby="d07-t"><style>
+.dg{--fg:#1b2130;--muted:#5a6375;--surface:#ffffff;--line:#c9d0dc;
+--host:#2f5bb7;--host-bg:#e6edfb;--lib:#1d7a52;--lib-bg:#e1f3ea;--xrt:#7442a8;--xrt-bg:#efe6f8;
+--win:#b35a00;--win-bg:#fcecd9;--hw:#6b5a3e;--hw-bg:#f1ece3;--risk:#c62828;--risk-bg:#fde4e4;--lin:#4a6a8a;--lin-bg:#e5ecf3}
+@media (prefers-color-scheme: dark){.dg:not(.force-light){--fg:#e2e6ee;--muted:#9aa4b6;--surface:#181c24;--line:#3a4252;
+--host:#8fb0ff;--host-bg:#1e2a45;--lib:#6fd3a3;--lib-bg:#163126;--xrt:#c9a3f2;--xrt-bg:#2c2140;
+--win:#f6b26b;--win-bg:#3a2a16;--hw:#d4c09a;--hw-bg:#2e2a22;--risk:#ff7b7b;--risk-bg:#3d1c1c;--lin:#a9c3dd;--lin-bg:#1f2a36}}
+.dg{font-family:system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;}
+.dg .bg{fill:var(--surface)}
+.dg text{fill:var(--fg);font-size:13px}
+.dg .tt{font-weight:600;font-size:14px}
+.dg .ts{font-size:12px;fill:var(--muted)}
+.dg .tm{font-family:ui-monospace,'Cascadia Mono',Consolas,Menlo,monospace;font-size:12px}
+.dg .tb{font-weight:600;font-size:12px;fill:var(--muted);letter-spacing:.04em;text-transform:uppercase}
+.dg .shape{stroke-width:1.6}
+.dg .k-host .shape{fill:var(--host-bg);stroke:var(--host)}
+.dg .k-lib .shape{fill:var(--lib-bg);stroke:var(--lib)}
+.dg .k-xrt .shape{fill:var(--xrt-bg);stroke:var(--xrt)}
+.dg .k-win .shape{fill:var(--win-bg);stroke:var(--win)}
+.dg .k-hw .shape{fill:var(--hw-bg);stroke:var(--hw)}
+.dg .k-lin .shape{fill:var(--lin-bg);stroke:var(--lin)}
+.dg .k-risk .shape{fill:var(--risk-bg);stroke:var(--risk);stroke-width:2.2}
+.dg .k-plain .shape{fill:var(--surface);stroke:var(--line)}
+.dg .boundary{fill:none;stroke:var(--muted);stroke-width:1.2;stroke-dasharray:7 5}
+.dg .edge path{fill:none;stroke:var(--fg);stroke-width:1.5}
+.dg .edge.data path{stroke-dasharray:6 4}
+.dg .edge.async path{stroke-dasharray:1.5 3.5;stroke-linecap:round;stroke-width:1.8}
+.dg .edge.risk path{stroke:var(--risk);stroke-width:2}
+.dg .edge.muted path{stroke:var(--muted)}
+.dg .elabel{font-size:12px;paint-order:stroke;stroke:var(--surface);stroke-width:5px;stroke-linejoin:round}
+.dg .edge.risk .elabel{fill:var(--risk);font-weight:600}
+.dg .ah{fill:var(--fg)} .dg .ahr{fill:var(--risk)} .dg .ahm{fill:var(--muted)}
+.dg .life{stroke:var(--muted);stroke-dasharray:4 4;stroke-width:1.2}
+.dg .act{fill:var(--surface);stroke:var(--muted)}
+.dg .frame{fill:none;stroke:var(--muted);stroke-width:1.2}
+.dg .frame.risk{stroke:var(--risk)}
+.dg .ftab{fill:var(--surface);stroke:var(--muted)}
+.dg .gridline{stroke:var(--line);stroke-width:1}
+.dg .riskline{stroke:var(--risk);stroke-width:2;stroke-dasharray:6 4}
+.dg .fill-risk{fill:var(--risk)} .dg .fill-lib{fill:var(--lib)} .dg .fill-xrt{fill:var(--xrt)} .dg .fill-hw{fill:var(--hw)}
+.dg .fill-lib2{fill:var(--lib-bg);stroke:var(--lib)} .dg .fill-xrt2{fill:var(--xrt-bg);stroke:var(--xrt)} .dg .fill-hw2{fill:var(--hw-bg);stroke:var(--hw)}
+.dg .fill-win2{fill:var(--win-bg);stroke:var(--win)} .dg .fill-risk2{fill:var(--risk-bg);stroke:var(--risk)} .dg .fill-host2{fill:var(--host-bg);stroke:var(--host)}
+.dg .wtxt{fill:var(--risk)}
+.dg .node{cursor:default}
+.dg .edge.hl path{stroke-width:3}
+.dg.hovering .edge:not(.hl){opacity:.25}
+.dg.hovering .node:not(.hl){opacity:.55}
+</style><title id="d07-t">07 Sequence: the earlier FLM workaround and its error flow</title><desc>Before kMajorUcsOnly: npu_utils on _WIN32 at 6 uCs split each runlist; every part must start with chain_start.</desc><defs><marker id="d07-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="ah" d="M0,0 L10,5 L0,10 z"/></marker><marker id="d07-ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="ahr" d="M0,0 L10,5 L0,10 z"/></marker><marker id="d07-ahm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="ahm" d="M0,0 L10,5 L0,10 z"/></marker></defs><rect class="bg" x="0" y="0" width="960" height="688"/><g class="node k-host" data-node="c"><title>npu_runlist: FLM caller</title><rect class="shape" x="17.0" y="20" width="126" height="52" rx="10"/><text x="80.0" y="42.0" text-anchor="middle" class="tt">npu_runlist</text><text x="80.0" y="58.0" text-anchor="middle" class="tm">FLM caller</text></g><g class="node k-host" data-node="m"><title>npu_app_manager: build()</title><rect class="shape" x="187.0" y="20" width="126" height="52" rx="10"/><text x="250.0" y="42.0" text-anchor="middle" class="tt">npu_app_manager</text><text x="250.0" y="58.0" text-anchor="middle" class="tm">build()</text></g><g class="node k-lib" data-node="b"><title>launch::build: launch.hpp</title><rect class="shape" x="357.0" y="20" width="126" height="52" rx="10"/><text x="420.0" y="42.0" text-anchor="middle" class="tt">launch::build</text><text x="420.0" y="58.0" text-anchor="middle" class="tm">launch.hpp</text></g><g class="node k-xrt" data-node="p"><title>xrt::runlist: lists_[i]</title><rect class="shape" x="527.0" y="20" width="126" height="52" rx="10"/><text x="590.0" y="42.0" text-anchor="middle" class="tt">xrt::runlist</text><text x="590.0" y="58.0" text-anchor="middle" class="tm">lists_[i]</text></g><g class="node k-win" data-node="n"><title>UMD + NPU: Windows</title><rect class="shape" x="737.0" y="20" width="126" height="52" rx="10"/><text x="800.0" y="42.0" text-anchor="middle" class="tt">UMD + NPU</text><text x="800.0" y="58.0" text-anchor="middle" class="tm">Windows</text></g><line class="life" x1="80" y1="72" x2="80" y2="628"/><line class="life" x1="250" y1="72" x2="250" y2="628"/><line class="life" x1="420" y1="72" x2="420" y2="628"/><line class="life" x1="590" y1="72" x2="590" y2="628"/><line class="life" x1="800" y1="72" x2="800" y2="628"/><rect class="frame" x="8" y="306" width="870" height="264" rx="3"/><path class="ftab frame" d="M8,306 h337.2 v13 l-7,7 h-330.2 z"/><text x="14" y="321" text-anchor="start" class="tm" style="font-weight:600">loop: each part (&lt;= 16 runs, 160 B commands)</text><rect class="frame" x="518" y="404" width="354" height="160" rx="3"/><path class="ftab frame" d="M518,404 h249.6 v13 l-7,7 h-242.6 z"/><text x="524" y="419" text-anchor="start" class="tm" style="font-weight:600">alt: part opens with chain_start</text><line class="frame" x1="518" y1="470" x2="872" y2="470" stroke-dasharray="5 4"/><text x="526" y="485" text-anchor="start" class="tm" >else: part opens with warm (before e830612e3)</text><g class="edge " data-from="c" data-to="m"><path d="M85,102 L245,102" marker-end="url(#d07-ah)"/><text class="elabel" x="165.0" y="96" text-anchor="middle">build()</text></g><g class="edge " data-from="m" data-to="m"><path d="M255,130 L278,130 L278,146 L259,146" marker-end="url(#d07-ah)"/><text class="elabel" x="284" y="143" text-anchor="start">index % max_runs_ == 0: chain_start</text></g><rect class="act" x="127.79999999999998" y="161" width="414.4000000000001" height="26" rx="4"/><text x="335.0" y="178" text-anchor="middle" class="ts" >else warm(prev, ...) or rerun; one kernel per distinct config</text><g class="edge " data-from="m" data-to="b"><path d="M255,212 L415,212" marker-end="url(#d07-ah)"/><text class="elabel" x="335.0" y="206" text-anchor="middle">launch::build(list, sequences)</text></g><g class="edge data" data-from="b" data-to="m"><path d="M415,246 L255,246" marker-end="url(#d07-ah)"/><text class="elabel" x="335.0" y="240" text-anchor="middle">Result: ELF, packets</text></g><g class="edge " data-from="m" data-to="m"><path d="M255,274 L278,274 L278,290 L259,290" marker-end="url(#d07-ah)"/><text class="elabel" x="284" y="287" text-anchor="start">split runs_ into parts of max_runs_ (16)</text></g><g class="edge " data-from="c" data-to="p"><path d="M85,352 L585,352" marker-end="url(#d07-ah)"/><text class="elabel" x="335.0" y="346" text-anchor="middle">execute(); wait()</text></g><g class="edge " data-from="p" data-to="n"><path d="M595,386 L795,386" marker-end="url(#d07-ah)"/><text class="elabel" x="695.0" y="380" text-anchor="middle">one chain: 120 + 16 x 168 = 2808 B</text></g><g class="edge async" data-from="n" data-to="p"><path d="M795,450 L595,450" marker-end="url(#d07-ah)"/><text class="elabel" x="695.0" y="444" text-anchor="middle">COMPLETED (array reset + cold load)</text></g><g class="edge risk" data-from="n" data-to="p"><path d="M795,514 L595,514" marker-end="url(#d07-ahr)"/><text class="elabel" x="695.0" y="508" text-anchor="middle">ERT_CMD_STATE_TIMEOUT, UC_CRITICAL_ERROR</text></g><g class="edge risk" data-from="p" data-to="c"><path d="M585,548 L85,548" marker-end="url(#d07-ahr)"/><text class="elabel" x="335.0" y="542" text-anchor="middle">context stays CTX_STATUS_ERROR</text></g><rect class="act" x="184" y="577" width="682" height="26" rx="4"/><text x="525.0" y="594" text-anchor="middle" class="ts" >Now: kMajorUcsOnly (3 uCs, 88 B): max_runs = 2^20, no split; 24-run chains fit</text><g class="legend"><text x="20" y="662" text-anchor="start" class="tb" >Legend</text><g class="edge "><path d="M90,658 L124,658" marker-end="url(#d07-ah)"/></g><text x="132" y="662" text-anchor="start" class="ts" >call</text><g class="edge async"><path d="M182.0,658 L216.0,658" marker-end="url(#d07-ah)"/></g><text x="224.0" y="662" text-anchor="start" class="ts" >completion</text><g class="edge risk"><path d="M316.0,658 L350.0,658" marker-end="url(#d07-ahr)"/></g><text x="358.0" y="662" text-anchor="start" class="ts" >failure</text><rect class="boundary" x="429.0" y="649" width="26" height="18" rx="3"/><text x="461.0" y="662" text-anchor="start" class="ts" >loop / alt</text></g></svg>

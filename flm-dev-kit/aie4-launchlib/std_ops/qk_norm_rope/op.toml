@@ -1,0 +1,85 @@
+# qk_norm_rope/op.toml -- active manifest for op family qk_norm_rope.
+
+[op]
+name = "qk_norm_rope"
+default_design = "bf16"
+default_pkg = "qk_norm_rope"
+
+[designs.bf16]
+programs = ["qk_norm_rope"]
+kernels = ["qk_norm_rope"]
+seq = "host/qk_norm_rope_seq.hpp"
+config = "config.toml"
+tests = ["test_qk_norm_rope"]
+trace_program = "qk_norm_rope"
+trace_host = "trace_qk_norm_rope"
+trace_toml = "trace.toml"
+[designs.bf16.io]
+in = { pos = "int32", qkv = "bf16", norm = "bf16", rope = "bf16" }
+out = { q = "bf16" }
+inout = { k = "bf16", v = "bf16" }
+notes = "sequence(L, kv_rows, pos, qkv, norm, rope, q, k, v, ...). pos: 8 words (pos, rope offset). The op writes cache rows pos .. pos + L - 1 of k, v."
+[[designs.bf16.combo]]
+name = "default"
+types = { pos = "int32", qkv = "bf16", norm = "bf16", rope = "bf16", q = "bf16", k = "bf16", v = "bf16" }
+mode = ""
+program = "qk_norm_rope"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+namespace = "qk_norm_rope_mx"
+programs = ["qk_norm_rope_mx"]
+kernels = ["qk_norm_rope_mx"]
+seq = "host/qk_norm_rope_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_qk_norm_rope_mxint8"]
+trace_program = "qk_norm_rope_mx"
+trace_host = "trace_qk_norm_rope_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.asms]
+qk_norm_rope_mx = ["kernel/asm/qn_heads.s", "kernel/asm/qnr_mx.s"]
+[designs.mxint8.io]
+in = { pos = "int32", qkv = "mx33", norm = "bf16", rope = "bf16" }
+out = { q = "mx33" }
+inout = { k = "mx33", v = "mx33" }
+notes = ""
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { pos = "int32", qkv = "mx33", norm = "bf16", rope = "bf16", q = "mx33", k = "mx33", v = "mx33" }
+mode = ""
+program = "qk_norm_rope_mx"
+api = "metadata"
+status = "general"
+
+[presets.qk_norm_rope]
+design = "bf16"
+config = "config.toml"
+
+[presets.qk_norm_rope_mxint8]
+design = "mxint8"
+config = "config.toml"
+
+[designs.q8_1]
+namespace = "qk_norm_rope_q8"
+programs = ["qk_norm_rope_q8"]
+kernels = ["qk_norm_rope_q8"]
+seq = "host/qk_norm_rope_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_qk_norm_rope_q8_1"]
+[designs.q8_1.io]
+in = { pos = "int32", qkv = "q8_1", norm = "bf16", rope = "bf16" }
+out = { q = "q8_1" }
+inout = { k = "q8_1", v = "q8_1" }
+notes = "qkv, q, k, v rows are Q8_1 (288 B / 256 values). V passes through bit-exact without requantization."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { pos = "int32", qkv = "q8_1", norm = "bf16", rope = "bf16", q = "q8_1", k = "q8_1", v = "q8_1" }
+mode = ""
+program = "qk_norm_rope_q8"
+api = "metadata"
+status = "general"
+
+[presets.qk_norm_rope_q8_1]
+design = "q8_1"
+config = "config.toml"

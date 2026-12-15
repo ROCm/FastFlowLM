@@ -1,0 +1,26 @@
+# dqmm/bf16/config.toml -- the default numbers of dqmm (Qwen3.6-35B-A3B).
+#
+# The dqmm programs (dqmm/bf16/iron/dqmm_design.py, dqmm_s_design.py, dqmm_k_design.py) read this file. An engine can give its own file:
+# make -C dqmm/bf16 package CONFIG=PATH. The file must have each key below and no other key.
+# No program has the model's sizes (hidden size, expert size, v dim): the call gives K, L and N (stage D, 2026-11-13).
+# Linear-layer alpha | beta (bf16 W, N = 64) runs on std_ops/mm.
+
+# Padding granule of K of the run-time programs dqmm and dqmm_s: the K of a call is a multiple of it.
+# The K of a core loop is a whole number of Q4_K chunks of 256 k, and the x and Q4_K slots of a
+# core go back to slot 0 after a panel: that needs an even number of chunks, so 512 k.
+# The streamed-K image dqmm_k (K above X_K, and plain calls of L <= 128) takes any multiple of 256.
+K_PAD = 512
+
+# X_K = the largest K of the resident images dqmm and dqmm_s (a multiple of K_PAD). A larger K goes to dqmm_k
+# (x and W pass through the mem tile in K parts; no K limit). If a resident image cannot hold X_K, the build stops
+# with a message: no lower K. The most that fits: dqmm at X_ROWS 128: 5632;
+# dqmm_s at STREAM_ROWS 256: 4096 (STREAM_ROWS 512: 2048).
+X_K = 4096
+
+# Rows of x in one mem tile block of the use-once image dqmm: 32, 64 or 128 (the largest L block of a call: 1, 2 or 4 M tiles of 32 rows).
+# More than 128 does not fit L1 (the fp32 sums of 4 M tiles take 32 KB): the build stops.
+X_ROWS = 128
+
+# Rows of x that the stream image dqmm_s holds in the mem tile at K = X_K: a multiple of 256 (the group of a call has 256 or 512 rows).
+# A smaller K holds more rows (K = X_K / 2 holds 2 STREAM_ROWS, at most 512). 256 at X_K 4096 = 2 MiB of the 3 MiB.
+STREAM_ROWS = 256

@@ -1,0 +1,15 @@
+# mvm/bf16/config.toml -- the default model numbers of mvm (Qwen3.6-35B-A3B).
+#
+# mvm/bf16/iron/mvm_design.py reads this file. An engine can give its own file:
+# make -C mvm/bf16 package CONFIG=PATH. The file must have each key below and no
+# other key.
+
+# Hidden size: K of norm mode (x = rmsnorm(h + r) w). A multiple of 512.
+D = 2048
+
+# K of the x store: the largest K. K of a call is a multiple of 256 (design bf16w: 128) and at most X_K.
+# A multiple of 512 (bf16w: 256). The x slot is max(3 D, X_K) bf16.
+X_K = 4096
+
+# Epsilon of the RMS norm in norm mode.
+EPS = 1e-6

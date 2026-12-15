@@ -1,0 +1,6 @@
+# `make trace` settings (NPU_Visualization/design/common/trace_config.py).
+# 2 core units (pair 0 of column 0) + 1 mem tile unit; one launch (iron/gdn_decode_design.py,
+# host/trace_gdn_decode.cpp).
+size = 4194304              # 4 MiB
+buffer_index = 8            # after the 8 tensors of the sequence (qkvz .. y)
+trace_to_ddr_shim_col = 0   # shim column that writes the trace to DDR

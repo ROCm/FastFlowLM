@@ -1,0 +1,4 @@
+# mvm/config_xk8192.toml -- Qwen4-35B-A3B MHC decode (X_K = 8192).
+D = 2048
+X_K = 8192
+EPS = 1e-6

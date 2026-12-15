@@ -1,0 +1,915 @@
+//===- dqmm_seq.hpp - the dqmm apps' runtime sequences -----------*- C++ -*-===//
+//
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// y[L x N] = x[L x K] W^T on all 12 cores (iron/dqmm_design.py). Buffers:
+//
+//   x  [L_pad][K] bf16, L_pad = L rounded up to 64; rows past L are read
+//   w  [N / 64][K / 256][9472 B] Q4_K chunks (bf16w: [K / 256][8][64][32] bf16, one panel)
+//   y  [L_pad][N n_out / 64] bf16 (glu: h, 32 per 64-row panel); rows past L are written
+//
+// The work is items: one L block (64 rows; the 4 M tile apps: 128 rows) against
+// R rounds, a round being one 64-wide panel on each of a column's 4 cores (core r
+// of round j takes panel 4j + r of the item). Items go to the columns in turn,
+// kSlots in flight per column (3 shim BDs each: x, W, y). When N / 256 is not a
+// multiple of R the last item of an L block starts early and recomputes a round
+// of the one before it: the same bytes to the same place. A 128-row block of
+// which only the last 64 rows are left (L_pad = 64 mod 128) reads those rows
+// twice and writes the same y rows twice (the same bytes to the same place).
+//
+// An app per kernel binary (the knobs): app_name(shape) names it. The
+// generated headers (gen/<app>_params.hpp) give the numbers; the numbers
+// that all apps share come from namespace dqmm.
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "npu_utils/bind.hpp"
+#include "seq_common.hpp"
+#include "dqmm_params.hpp"
+#include "dqmm_s_params.hpp"
+#include "dqmm_k_params.hpp"
+
+#include <algorithm>
+#include <array>
+#include <format>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace dqmm {
+
+using npu_utils::dma_dir;
+constexpr int kRoundCols = ROUND_COLS; // output features per round
+
+/// One app's knobs (its kernel binary): K, GLU, bf16 weights.
+struct Shape {
+  int k = K_TOTAL;
+  bool glu = false;
+  bool bf16w = false;
+  int m_tiles = M_TILES;                                 // 1: 32-row L blocks (jobs)
+  const char *app = PROGRAM;
+  bool rt_k = false; // the run-time image (program dqmm): the call sets K, M tiles and GLU (RTP word, mem tile words); else the build's
+  int l_block() const { return M * m_tiles; }
+  int replays() const { return bf16w ? 1 : 2; }
+  int k_chunks() const { return k / K_CHUNK; }
+  int n_out() const { return glu ? N_TILE / 2 : N_TILE; } // y columns per panel
+  uint32_t chunk_words() const { return bf16w ? N_TILE * K_CHUNK / 2 : CHUNK_WORDS; }
+};
+
+/// The app built with `s`'s knobs.
+inline const char *app_name(const Shape &s) {
+  if (s.rt_k) return s.app; // the run-time image: one app for each K, M tiles and GLU
+  throw std::invalid_argument(
+      std::format("dqmm: no app for K {} glu {} bf16w {} m_tiles {}", s.k, s.glu, s.bf16w, s.m_tiles));
+}
+
+/// L rounded up to the 64-row L block of the projections
+inline int padded_rows(int L) { return (L + 63) / 64 * 64; }
+
+/// The run-time image (program dqmm) at K, M tiles (1, 2, 4) and GLU. K: a multiple of K_PAD, at most X_K (the K of its x store).
+/// M tiles: at most X_ROWS / M (the rows of its x store). GLU: 1 or 2 M tiles, y [L][N / 2].
+inline constexpr int kRtMax = dqmm::X_K;
+inline constexpr int kImgTiles = dqmm::X_ROWS / M; // the most M tiles of a call
+static_assert(dqmm::K_TOTAL == kRtMax && kImgTiles >= 1 && kImgTiles <= dqmm::M_TILES, "the image is built from X_K and X_ROWS");
+/// `want` M tiles, or the most the image has (X_ROWS 32 or 64).
+constexpr int img_tiles(int want) { return std::min(want, kImgTiles); }
+inline Shape img_shape(int k, int m_tiles, bool glu) {
+  if (k <= 0 || k % dqmm::K_PAD || k > kRtMax)
+    throw std::invalid_argument(std::format("dqmm: K {} of the run-time image: a multiple of {}, at most {}", k,
+                                            (int)dqmm::K_PAD, kRtMax));
+  if (m_tiles != 1 && m_tiles != 2 && m_tiles != 4) throw std::invalid_argument("dqmm: the image takes 1, 2 or 4 M tiles");
+  if (m_tiles > kImgTiles)
+    throw std::invalid_argument(std::format("dqmm: {} M tiles are {} rows of x: X_ROWS {} of the config is less", m_tiles,
+                                            m_tiles * M, (int)dqmm::X_ROWS));
+  Shape s{k, glu, false, m_tiles, dqmm::PROGRAM};
+  s.rt_k = true;
+  return s;
+}
+/// True for a Shape of the image (its K, M tiles and GLU are words of the call).
+inline bool is_img(const Shape &s) { return s.rt_k; }
+
+/// One item: L block `lb` of x and y (job `lb`'s rows) against rounds
+/// [round, round + R), its weights `w`. `row0`: the first row of the block;
+/// `dup`: a 128-row block of which 64 rows are left: they are the block twice.
+struct Item {
+  int lb, round;
+  Bind w;
+  int row0 = 0;
+  bool dup = false;
+};
+
+inline void check(const Shape &s, int L, int N) {
+  if (L <= 0 || N <= 0 || N % kRoundCols || N / kRoundCols < s.replays())
+    throw std::invalid_argument(std::format("dqmm: L {} > 0, N {} a multiple of {}, at least {}", L, N, kRoundCols,
+                                            kRoundCols * s.replays()));
+}
+
+/// Choose R (rounds per x fill) in 1..X_REPLAYS for dynamic image calls.
+inline int pick_replays(const Shape &s, int blocks, int rounds) {
+  if (!is_img(s)) return s.replays();
+  const int max_r = std::min(rounds, (int)X_REPLAYS);
+  if (rounds <= 1 || max_r <= 1) return 1;
+  if (max_r >= 4 && rounds % 4 == 0 && blocks * (rounds / 4) >= COLS) return 4;
+  if (max_r >= 2 && (rounds % 2 == 0 || rounds >= 4)) return 2;
+  return 1;
+}
+
+/// The items of every L block of [L_pad x N] (or of every job), in hand-out order.
+inline std::vector<Item> items(const Shape &s, int rows, int N, Bind w, bool job_args, int R) {
+  const int rounds = N / kRoundCols, lb_rows = s.l_block();
+  const int blocks = (rows + lb_rows - 1) / lb_rows;
+  std::vector<Item> v;
+  for (int lb = 0; lb < blocks; ++lb) {
+    const bool dup = (lb + 1) * lb_rows > rows; // 64 rows left of a 128-row block
+    for (int r = 0; r < rounds; r += R)
+      v.push_back({lb, std::min(r, rounds - R), job_args ? Bind{w.arg + (unsigned)lb, w.byte_offset} : w,
+                   dup ? rows - 64 : lb * lb_rows, dup});
+  }
+  return v;
+}
+
+// ---- run-time K of the dyn apps (stage B): the mem tile words that depend on K ----------------------------------------
+//
+// The x block of an item is L_BLOCK rows of K / 2 words, from word 0 of each of the two x buffers of the mem tile (the
+// buffers have the size of the K of the app). The x fill is one BD of each of the 2 BDs of S2MM MT_S2MM_X; the sends to the
+// cores are the X_REPLAYS BDs of MM2S MT_MM2S_X for each buffer. Only these words depend on K (diff of the CDOs of dqmm_m2
+// and dqmm_k512, 2026-11-12): word 1 of each BD (the length), and for the sends word 3 (D1 step: a row, K / 2 words) and word 4
+// (D2 step: an M tile, M K / 2 words). The channels run rings that never end, and a BD of a running channel cannot be written:
+// the call resets the two channels, sets the two mem tile locks to their start values, writes the words and starts both rings
+// at BD 0 (as the static design does after init.cdo). Register map: AIE4 register database, mem tile.
+inline constexpr int kMemRow = 1;
+constexpr uint32_t mt_s2mm_bd(int ch, int i) { return (ch < 4 ? 0x8000u + 0x300u * ch : 0x48000u + 0x300u * (ch - 4)) + 0x30u * i; }
+constexpr uint32_t mt_mm2s_bd(int ch, int i) { return (ch < 5 ? 0x8C00u + 0x300u * ch : 0x48C00u + 0x300u * (ch - 5)) + 0x30u * i; }
+constexpr uint32_t mt_s2mm_ctrl(int ch) { return ch < 4 ? 0x9E00u + 8u * ch : 0x49E00u + 8u * (ch - 4); }
+constexpr uint32_t mt_mm2s_ctrl(int ch) { return ch < 5 ? 0x9E60u + 8u * ch : 0x49E60u + 8u * (ch - 5); }
+/// Word 1 of a BD: the lock acquire "greater or equal n" (7 bits of -n) and the length in words (23 bits).
+constexpr uint32_t bd_w1(uint32_t acquire, uint32_t words) { return ((uint32_t)(-(int)acquire) & 0x7fu) << 25 | words; }
+
+inline void dyn_k_collect(npu_utils::npu_sequence &seq, int c, const Shape &s, uint32_t R,
+                          std::vector<npu_utils::uc_write32> &set, std::vector<npu_utils::uc_write32> &bds,
+                          std::vector<npu_utils::uc_write32> &starts) {
+  namespace P2 = dqmm; // the image's numbers
+  const uint32_t x_row = (uint32_t)s.k / 2, lb_rows = (uint32_t)s.l_block();
+  std::vector<uint32_t> ctrl = {mt_s2mm_ctrl(P2::MT_S2MM_X), mt_mm2s_ctrl(P2::MT_MM2S_X)};
+  if (is_img(s)) ctrl.push_back(mt_mm2s_ctrl(P2::MT_MM2S_Y)); // the y chain restarts at BD 0 with its new order
+  auto bw = [&](uint32_t off, uint32_t v) { bds.push_back({seq.tile_addr(c, kMemRow, off), v}); };
+  for (uint32_t r : ctrl) {
+    set.push_back({seq.tile_addr(c, kMemRow, r), 2});
+    bw(r, 0);
+    starts.push_back({seq.tile_addr(c, kMemRow, r + 4), 0}); // start at BD 0
+  }
+  for (int i = 0; i < 2; ++i) bw(mt_s2mm_bd(P2::MT_S2MM_X, i) + 4, bd_w1(R, lb_rows * x_row));
+  for (int half = 0; half < 2; ++half) {
+    for (uint32_t i = 0; i < R; ++i) {
+      const uint32_t j = (uint32_t)half * P2::X_REPLAYS + i;
+      const uint32_t next = i + 1 < R ? j + 1 : (half ? 0u : (uint32_t)P2::X_REPLAYS);
+      const uint32_t at = mt_mm2s_bd(P2::MT_MM2S_X, (int)j);
+      bw(at + 4, bd_w1(1, lb_rows * x_row));
+      bw(at + 12, x_row);               // D1 step: a row
+      bw(at + 16, (uint32_t)M * x_row); // D2 step: an M tile
+      if (is_img(s)) bw(at + 40, next << 27 | 1u << 26 | (uint32_t)s.m_tiles << 14);
+    }
+  }
+  if (is_img(s)) {
+    constexpr uint32_t kEnds[8] = {0, 1, 4, 5, 8, 9, 12, 13};
+    constexpr uint32_t kNext[3][8] = {{4, 5, 8, 9, 12, 13, 1, 0},
+                                      {1, 4, 5, 8, 9, 12, 13, 0},
+                                      {1, 2, 5, 6, 9, 10, 13, 14}};
+    const uint32_t *next = kNext[s.m_tiles == 1 ? 0 : s.m_tiles == 2 ? 1 : 2];
+    for (int e = 0; e < 8; ++e)
+      bw(mt_mm2s_bd(P2::MT_MM2S_Y, (int)kEnds[e]) + 40, next[e] << 27 | 1u << 26);
+  }
+}
+
+/// The writes of column c for a call with K: 4 channel resets, 2 lock values, 2 + 3 X_REPLAYS * 2 BD words, 2 task starts.
+
+
+/// The transfers and waits of `work`. `one_panel`: every core of every
+/// round takes the weights' first panel (bf16w's alpha | beta).
+inline void send_items(npu_utils::npu_sequence &seq, const Shape &s, const std::vector<Item> &work, int N, Bind x, Bind y,
+                       bool one_panel, int R_int, int act = ACT_NONE) {
+  const uint32_t cw = s.chunk_words(), kc = s.k_chunks(), R = (uint32_t)R_int;
+  const uint32_t lb_rows = s.l_block(), x_block = lb_rows * s.k / 2, y_row = (uint32_t)(N / N_TILE * s.n_out() / 2);
+  const uint32_t round_w = ROWS * kc * cw, half_out = (uint32_t)s.n_out() / 2;
+  std::vector<int> issued(COLS, 0);
+  if (s.rt_k) {
+    if (s.k <= 0 || s.k % dqmm::K_PAD || s.k > kRtMax)
+      throw std::invalid_argument(std::format("dqmm: K {} of the run-time image: a multiple of {}, at most {}", s.k,
+                                              (int)dqmm::K_PAD, kRtMax));
+    std::vector<uint32_t> panels(COLS, 0);
+    for (size_t i = 0; i < work.size(); ++i) panels[i % COLS] += R;
+    std::vector<npu_utils::uc_write32> set, bds, starts;
+    for (int c = 0; c < COLS; ++c) {
+      if (panels[c]) dyn_k_collect(seq, c, s, R, set, bds, starts);
+      for (int r = 0; r < ROWS; ++r)
+        bds.push_back({seq.buffer_addr(std::format("{}_{}_{}", dqmm::RTP_BUF_NAME, c, r), 0),
+                       kc | (uint32_t)s.m_tiles << 5 | (uint32_t)s.glu << 8 | panels[c] << 9 | ((uint32_t)(s.glu ? 0 : act) << RTP_ACT_SHIFT)});
+    }
+    seq.npu_write32_chain(set);
+    seq.npu_write32_chain(bds);
+    for (int c = 0; c < COLS; ++c)
+      if (panels[c]) {
+        for (int i = 0; i < 2; ++i)
+          seq.npu_maskwrite32(c, kMemRow, mt_s2mm_bd(dqmm::MT_S2MM_X, i) + 8, R << 11, 0x3F800u);
+        seq.set_lock_value(std::format("{}_{}", dqmm::MT_XFREE_NAME, c), 2 * R);
+        seq.set_lock_value(std::format("{}_{}", dqmm::MT_XREADY_NAME, c), 0);
+      }
+    seq.npu_write32_chain(starts);
+    for (int c = 0; c < COLS; ++c)
+      for (int r = 0; r < ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", dqmm::GO_LOCK_NAME, c, r), 1);
+  }
+  for (size_t base = 0; base < work.size(); base += COLS) {
+    const size_t end = std::min(work.size(), base + (size_t)COLS);
+    for (size_t i = base; i < end; ++i) {
+      const int c = (int)(i % COLS);
+      if (issued[c] >= SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
+    }
+    std_ops::BdBatch batch(seq);
+    for (size_t i = base; i < end; ++i) {
+      const int c = (int)(i % COLS);
+      const Item &it = work[i];
+      const uint32_t bd = (uint32_t)(issued[c]++ % SLOTS) * 3;
+      if (it.dup)
+        batch.copy({c, dma_dir::mm2s, SHIM_X}, bd, Dtype::i32, x, (uint32_t)it.row0 * (s.k / 2), {1, 2, 64, (uint32_t)s.k / 2},
+                   {0, 0, (uint32_t)s.k / 2, 1});
+      else
+        batch.linear({c, dma_dir::mm2s, SHIM_X}, bd, Dtype::i32, x, (uint32_t)it.row0 * (s.k / 2), x_block);
+      if (one_panel)
+        batch.copy({c, dma_dir::mm2s, SHIM_W}, bd + 1, Dtype::i32, it.w, 0, {1, kc, cw / 2048, 2048}, {0, cw, 2048, 1});
+      else
+        batch.copy({c, dma_dir::mm2s, SHIM_W}, bd + 1, Dtype::i32, it.w, (uint32_t)it.round * round_w, {R, kc, ROWS, cw},
+                   {round_w, cw, kc * cw, 1});
+      if (it.dup)
+        batch.copy({c, dma_dir::s2mm, SHIM_Y}, bd + 2, Dtype::i32, y,
+                   (uint32_t)it.row0 * y_row + (uint32_t)it.round * ROWS * half_out,
+                   {R * ROWS, 2, 64, half_out}, {half_out, 0, y_row, 1}, true);
+      else if (is_img(s) && s.glu)
+        batch.copy({c, dma_dir::s2mm, SHIM_Y}, bd + 2, Dtype::i32, y,
+                   (uint32_t)it.row0 * y_row + (uint32_t)it.round * ROWS * half_out,
+                   {R * ROWS, lb_rows, 2, half_out}, {half_out, y_row, 0, 1}, true);
+      else
+        batch.copy({c, dma_dir::s2mm, SHIM_Y}, bd + 2, Dtype::i32, y,
+                   (uint32_t)it.row0 * y_row + (uint32_t)it.round * ROWS * half_out,
+                   {1, R * ROWS, lb_rows, half_out}, {0, half_out, y_row, 1}, true);
+    }
+    batch.emit();
+  }
+  for (int c = 0; c < COLS; ++c)
+    for (int i = std::max(0, issued[c] - SLOTS); i < issued[c]; ++i)
+      seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_Y});
+}
+
+/// y = x W^T: the projections (qkv, z, out, router, the shared expert).
+inline void sequence(npu_utils::npu_sequence &seq, const Shape &s, int L, int N, Bind x, Bind w, Bind y, int act = ACT_NONE) {
+  if (act < 0 || act > ACT_SIGMOID) throw std::invalid_argument(std::format("dqmm: act {} out of range", act));
+  if (s.glu && act != ACT_NONE && act != ACT_SILU) throw std::invalid_argument("dqmm: GLU supports act none/silu only");
+  check(s, L, N);
+  if (s.m_tiles == 1)
+    throw std::invalid_argument("dqmm::sequence: 64 or 128-row L blocks only");
+  if (s.bf16w)
+    throw std::invalid_argument("dqmm::sequence: bf16w is shared_panel");
+  const int rows = padded_rows(L), blocks = (rows + s.l_block() - 1) / s.l_block();
+  const int R = pick_replays(s, blocks, N / kRoundCols);
+  send_items(seq, s, items(s, rows, N, w, false, R), N, x, y, false, R, act);
+}
+
+/// The MoE's grouped work: job j is rows [l j, l j + l) of x and y (l = s.l_block(), 64 or 32) against
+/// its own weights, buffer w.arg + j of the call from byte w.byte_offset (an
+/// expert: gate|up at 0, down at EXPERT_DOWN_AT). The engine passes each job's
+/// expert as that buffer (npu_dynamic_list::add).
+inline void jobs(npu_utils::npu_sequence &seq, const Shape &s, int n_jobs, int N, Bind x, Bind w, Bind y, int act = ACT_NONE) {
+  check(s, s.l_block(), N);
+  if (n_jobs <= 0) throw std::invalid_argument(std::format("dqmm::jobs: n_jobs {}: at least one job", n_jobs));
+  if (s.l_block() > 128)
+    throw std::invalid_argument("dqmm::jobs: jobs of 128, 64 or 32 rows");
+  const int R = pick_replays(s, n_jobs, N / kRoundCols);
+  send_items(seq, s, items(s, n_jobs * s.l_block(), N, w, true, R), N, x, y, false, R, act);
+}
+
+/// sequence as an app's op (program dqmm/app_name(s)).
+struct metadata : npu_utils::npu_metadata {
+  metadata(const Shape &s0, int L, int N, Bind x, Bind w, Bind y, int act = ACT_NONE)
+      : npu_metadata(std::string("dqmm/") + app_name(s0), seq_gen), s(s0), L(L), N(N), act(act), x(x), w(w), y(y) {
+    rerun = true;
+  }
+  Shape s;
+  int L, N, act;
+  Bind x, w, y;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const metadata &op = npu_utils::metadata_cast<metadata>(meta);
+    sequence(seq, op.s, op.L, op.N, op.x, op.w, op.y, op.act);
+  }
+};
+
+/// The shape of an expert job: K, GLU and the rows of a job (64: 2 M tiles, 32: 1 M tile). Any K that the image holds.
+inline Shape job_shape(int k, bool glu, int job_rows) {
+  if (job_rows != 128 && job_rows != 64 && job_rows != 32)
+    throw std::invalid_argument(std::format("dqmm: jobs of 128, 64 or 32 rows, not {}", job_rows));
+  if (job_rows > dqmm::X_ROWS)
+    throw std::invalid_argument(std::format("dqmm: jobs of {} rows need X_ROWS of the config to be at least {}, not {}", job_rows, job_rows,
+                                            (int)dqmm::X_ROWS));
+  return img_shape(k, job_rows / M, glu);
+}
+
+/// jobs as an app's op (program dqmm/app_name(s)): a dynamic app of the batched MoE.
+struct jobs_metadata : npu_utils::npu_metadata {
+  jobs_metadata(const Shape &s, int n_jobs, int N, Bind x, Bind w, Bind y)
+      : npu_metadata(std::string("dqmm/") + app_name(s), seq_gen), s(s), n_jobs(n_jobs), N(N), x(x), w(w), y(y) {}
+  /// The engine's entry: the op picks the program from K, GLU and the rows of a job (no program names outside the op).
+  jobs_metadata(int k, bool glu, int job_rows, int n_jobs, int N, Bind x, Bind w, Bind y)
+      : jobs_metadata(job_shape(k, glu, job_rows), n_jobs, N, x, w, y) {}
+  Shape s;
+  int n_jobs, N;
+  Bind x, w, y;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const jobs_metadata &op = npu_utils::metadata_cast<jobs_metadata>(meta);
+    jobs(seq, op.s, op.n_jobs, op.N, op.x, op.w, op.y);
+  }
+};
+
+// ---- dqmm_s: the stream image (iron/dqmm_s_design.py) -------------------------------------------------------------------
+//
+//   x  [L_pad][K] bf16, L_pad = stream_padded_rows(K, L, N, glu); rows past L are read (any finite values)
+//   w  [N / 64][K / 256][9472 B] Q4_K chunks (the same bytes as the image dqmm)
+//   y  [L_pad][N] bf16; rows past L are written
+//
+// glu: a panel of w is 32 gate rows over 32 up rows and y is [L_pad][N / 2]: h = bf16(bf16(silu(gate)) up), 32 for each panel.
+//
+// ONE image serves every K (a multiple of K_PAD, at most X_K), a group of 256 or 512 rows and GLU or not. A group is GROUP_ROWS rows of x,
+// resident in the mem tile of each column; the x store holds STREAM_ROWS rows at K = X_K, so a smaller K holds 512 rows. Column c takes the
+// panels (64 output features) [panels c / COLS, panels (c + 1) / COLS). Per group: S::X_SRC x BDs (token; x is read one time), and a column
+// one Q4_K BD (its panels are contiguous in DDR) and one y BD (token). The x of a group goes in after the y of the group before it is
+// done; the Q4_K goes in after the x tokens. The data phase is on uC 0: 9 BDs and 5 tokens a group.
+//
+// Before the data, a call writes what differs between calls (stream_mem_writes, stream_core_writes), all on uC 0: the mem tile
+// channels are reset, the free locks get their start values, the BD words (base address, length, steps, next BD) are written and
+// the channels start at BD 0; the core DMA is reset and restarted at its first W BD (the ring of a core closes there); the RTP
+// words and the lock `go` start the cores. Then uC 0 sends the data.
+
+namespace S = dqmm_s; // the numbers of the image
+
+/// The mem tile register of the stream image (ops of stream_mem_writes): mask 0 = write the word, else mask write; the special masks
+/// set the value of a mem tile lock by name: Q4_K free / W part free / y free of core `offset` of the column.
+inline constexpr uint32_t kLockQFree = 0xF0000011u, kLockWFree = 0xF0000012u, kLockYFree = 0xF0000013u;
+struct Wr {
+  uint32_t offset, value, mask;
+};
+inline constexpr uint32_t kLocalBase = 0x800000; // word 0 of a BD of the first buffer of the mem tile (the arena)
+inline constexpr uint32_t kNextMask = 0x7C000000u; // Next_BD [30:27] and Use_Next_BD [26] (word 10 of a mem tile BD, word 5 of a core BD)
+constexpr uint32_t next_bits(uint32_t next) { return next << 27 | 1u << 26; }
+inline constexpr uint32_t kRelMask = 0x3F800u; // Lock_Rel_Value of word 2 of a mem tile BD (bit 11 up)
+// the compute tile (core) DMA: BD i at 0xAC000 + 0x20 i, word 5 has Next_BD; MM2S 0 Ctrl 0xACE10 (Reset = bit 1), Start_Queue = Ctrl + 4
+constexpr uint32_t ct_bd(int i) { return 0xAC000u + 0x20u * (uint32_t)i; }
+inline constexpr uint32_t kCtMm2sCtrl = 0xACE10u;
+
+/// The chunks of a panel that core r dequantizes: [first, first + count) (K_CHUNKS a multiple of ROWS: equal parts; K_CHUNKS 6, 10, ...: the
+/// parts differ by one chunk); with fewer chunks than cores (K_CHUNKS 2) each chunk is dequantized by ROWS / K_CHUNKS neighbour cores
+/// (core r takes chunk r / owners: the W send in the order of the cores is the k order).
+struct Fill {
+  int first, count;
+};
+inline std::array<Fill, S::ROWS> stream_fills(int kc) {
+  std::array<Fill, S::ROWS> f;
+  for (int r = 0; r < S::ROWS; ++r)
+    f[r] = kc >= S::ROWS ? Fill{kc * r / S::ROWS, kc * (r + 1) / S::ROWS - kc * r / S::ROWS} : Fill{r / (S::ROWS / kc), 1};
+  return f;
+}
+/// The W send of core r (the BD r of MT_MM2S_W): int32 offset in the panel W and length. With fewer chunks than cores each
+/// core gates a piece of its chunk (the cores of a chunk write the same bytes).
+inline std::array<std::pair<uint32_t, uint32_t>, S::ROWS> stream_sends(int kc) {
+  std::array<std::pair<uint32_t, uint32_t>, S::ROWS> s;
+  const std::array<Fill, S::ROWS> f = stream_fills(kc);
+  const uint32_t wb = S::WB_CHUNK_WORDS;
+  for (int r = 0; r < S::ROWS; ++r) {
+    if (kc >= S::ROWS) {
+      s[r] = {(uint32_t)f[r].first * wb, (uint32_t)f[r].count * wb};
+    } else {
+      const int owners = S::ROWS / kc;
+      const uint32_t piece = wb / (uint32_t)owners;
+      s[r] = {(uint32_t)(r / owners) * wb + (uint32_t)(r % owners) * piece, piece};
+    }
+  }
+  return s;
+}
+
+/// The model of the time of a call (us): a fixed part and the work of the busiest column. Fitted by least squares to the times measured on the NPU
+/// (1 cold + 100 reruns, 2026-11-13: the image at 66 points, the stream image at 222 points; mean error 3.8 % and 1.9 %, at most 16 % and 11 %;
+/// the fit and its data: NOTES.md section 3).
+///   image dqmm, `t` M tiles of 32 rows (blocks of 32 t rows; an item is one block against 2 rounds of 4 panels; the 3 columns take the items in
+///   turn; `p` = panels of the busiest column = items of it x 2): fixed + p (panel + K chunks x (chunk + t tile + GLU glu_chunk)) us.
+///   image dqmm_s: fixed + for each group (group + x load) + for each panel of the busiest column in each group (panel + fill chunks x dequant) +
+///   for each y block of it (block + K steps x step + GLU glu_block) us.
+struct Cost {
+  double img_fixed_us, img_panel_us, img_chunk_us, img_tile_us, img_glu_chunk_us;
+  double s_fixed_us, s_group_us, s_x_us_per_mb, s_panel_us, s_dequant_us, s_block_us, s_step_us, s_glu_block_us;
+};
+inline constexpr Cost kCost = {20.6413, 3.6877, 0.3236, 0.6136, 0.1709, 40.1174, 1.9389, 12.6033, 0.3442, 1.5247, 0.1874, 0.0561, 0.2050};
+
+/// The time that the model gives for the image dqmm_s with the group of `g` rows (us).
+inline double stream_cost_g_us(int k, int L, int N, bool glu, int g) {
+  const int groups = (L + g - 1) / g, panels = N / S::N_TILE;
+  const int busiest = (panels + S::COLS - 1) / S::COLS, kc = k / S::K_CHUNK;
+  const int fill = kc >= S::ROWS ? (kc + S::ROWS - 1) / S::ROWS : 1, lb = g / S::GROUP_ROWS_MIN;
+  const double x_mb = (double)g * k * 2 / 1e6;
+  const double per_panel = kCost.s_panel_us + fill * kCost.s_dequant_us + lb * (kCost.s_block_us + (k / S::K_INNER) * kCost.s_step_us + (glu ? kCost.s_glu_block_us : 0.0));
+  return kCost.s_fixed_us + groups * (kCost.s_group_us + x_mb * kCost.s_x_us_per_mb + busiest * per_panel);
+}
+
+/// True when a group of `g` rows of x at K fits the x store of the image.
+inline bool stream_group_fits(int k, int g) { return (int64_t)g * (k / 2) <= S::X_STORE_WORDS; }
+
+/// The group of a call (256 or 512 rows): the one with the least modelled time among those that the x store holds at K (a tie: the larger).
+/// A small K takes the larger group (fewer groups: each group costs a fixed time), a K with a long dequant the one with fewer padded rows.
+inline int stream_group_rows(int k, int L, int N, bool glu) {
+  int best = 0;
+  double best_us = 0;
+  for (int g = S::GROUP_ROWS_MIN; g <= S::GROUP_ROWS_MAX; g += S::GROUP_ROWS_MIN) {
+    if (!stream_group_fits(k, g)) continue;
+    const double us = stream_cost_g_us(k, L, N, glu, g);
+    if (!best || us < best_us || us == best_us) best = g, best_us = us;
+  }
+  return best;
+}
+
+inline void stream_check(int k, int L, int N, bool glu) {
+  if (k <= 0 || k % S::K_PAD || k > S::X_K)
+    throw std::invalid_argument(std::format("dqmm_s: K {}: a multiple of {}, at most {} (X_K of the config)", k, (int)S::K_PAD, (int)S::X_K));
+  if (L <= 0 || N <= 0 || N % S::N_TILE)
+    throw std::invalid_argument(std::format("dqmm_s: L {} > 0, N {} a multiple of {}", L, N, (int)S::N_TILE));
+  if (stream_group_rows(k, L, N, glu) == 0) throw std::invalid_argument(std::format("dqmm_s: the x store holds no group at K {}", k));
+}
+
+/// L rounded up to the group of the call
+inline int stream_padded_rows(int k, int L, int N, bool glu) {
+  const int g = stream_group_rows(k, L, N, glu);
+  return (L + g - 1) / g * g;
+}
+
+/// The ops of a call on the mem tile of a column (the same in each column), in order: the channel resets (assert, then release), the lock
+/// values, the BD words that depend on K, on the group and on GLU, the task starts. A BD of a running channel cannot be written, so every
+/// channel that has a changed BD is reset and restarted at BD 0; a BD that waits for data HOLDS the free lock it acquired (the reset does
+/// not give it back): the free locks get their start values. The `ready` locks are 0 when a call is done. The chains are rings with
+/// their longest form in the design; the Next_BD of the last BD of a call closes the ring (LB 1 cuts the rings of y, of the W send and of
+/// the x send).
+struct StreamWrites {
+  std::vector<Wr> x;                    // the x channels (reset, BD, start): they must be ready before the x data of group 0
+  std::vector<std::vector<Wr>> groups;  // the other channels, one group each (reset, free locks, BD words, start): needed after the x data
+};
+inline StreamWrites stream_mem_writes_split(int k, int group_rows, bool glu) {
+  const uint32_t lb = (uint32_t)group_rows / S::GROUP_ROWS_MIN, kc = (uint32_t)k / S::K_CHUNK, x_row = (uint32_t)k / 2;
+  const uint32_t blk = S::L_BLOCK * x_row, src_words = (uint32_t)group_rows / S::X_SRC * x_row;
+  const std::array<Fill, S::ROWS> fills = stream_fills((int)kc);
+  const std::array<std::pair<uint32_t, uint32_t>, S::ROWS> sends = stream_sends((int)kc);
+  const uint32_t qw = S::Q4_CHUNK_WORDS, wb = S::WB_CHUNK_WORDS, y_words = glu ? S::Y_WORDS / 2 : S::Y_WORDS;
+  const int qx[S::ROWS] = {S::MT_MM2S_QX0, S::MT_MM2S_QX1, S::MT_MM2S_QX2, S::MT_MM2S_QX3};
+  StreamWrites out;
+  // a group: the reset of a channel, then what the caller adds, then the start at BD 0
+  auto group = [&](uint32_t ctrl, auto fill) {
+    std::vector<Wr> g = {{ctrl, 2, 2}, {ctrl, 0, 2}};
+    fill(g);
+    g.push_back({ctrl + 4, 0, 0});
+    return g;
+  };
+  // x in: one BD a source, the rows [s G / 2, (s + 1) G / 2) of the group
+  for (int s = 0; s < S::X_SRC; ++s) {
+    const uint32_t ctrl = mt_s2mm_ctrl(s ? S::MT_S2MM_X1 : S::MT_S2MM_X0), bd = mt_s2mm_bd(s ? S::MT_S2MM_X1 : S::MT_S2MM_X0, 0);
+    const std::vector<Wr> g = group(ctrl, [&](std::vector<Wr> &g) {
+      g.push_back({bd, kLocalBase + S::X_AT + (uint32_t)s * src_words, 0});
+      g.push_back({bd + 4, bd_w1(0, src_words), 0});
+    });
+    // the x channels of both sources: reset, reset, BD, BD, start, start (the order of the first version)
+    out.x.insert(out.x.end(), g.begin(), g.end());
+  }
+  // a reset does not give back the free lock that a BD holds while it waits for data: the free locks get their start values (after the reset)
+  // Q4_K in: BD r takes the chunks of core r; the Q4_K free locks
+  out.groups.push_back(group(mt_s2mm_ctrl(S::MT_S2MM_Q), [&](std::vector<Wr> &g) {
+    for (int r = 0; r < S::ROWS; ++r) g.push_back({(uint32_t)r, 1, kLockQFree});
+    for (int r = 0; r < S::ROWS; ++r) g.push_back({mt_s2mm_bd(S::MT_S2MM_Q, r) + 4, bd_w1(1, (uint32_t)fills[r].count * qw), 0});
+  }));
+  // W part and y in from core r: BD 0 the W part (it takes LB free, gives LB ready), BD 1 + s the y slot s (LB 1: the ring is BD 0, 1)
+  for (int r = 0; r < S::ROWS; ++r)
+    out.groups.push_back(group(mt_s2mm_ctrl(S::MT_S2MM_WY0 + r), [&](std::vector<Wr> &g) {
+      const uint32_t bd = mt_s2mm_bd(S::MT_S2MM_WY0 + r, 0);
+      g.push_back({(uint32_t)r, lb, kLockWFree});
+      g.push_back({(uint32_t)r, lb, kLockYFree});
+      g.push_back({bd, kLocalBase + S::W_AT + (uint32_t)fills[r].first * wb, 0});
+      g.push_back({bd + 4, bd_w1(lb, (uint32_t)fills[r].count * wb), 0});
+      g.push_back({bd + 8, lb << 11, kRelMask});
+      g.push_back({mt_s2mm_bd(S::MT_S2MM_WY0 + r, 1) + 40, next_bits(lb == 2 ? 2 : 0), kNextMask});
+    }));
+  // W out: the 4 parts in the order of the cores, a ring of 4 BDs. The LB passes of a panel are the lock counts (the part write gives LB
+  // `ready`), not more BDs: aiecc makes the same ring of 4 BDs for LB 1 and LB 2.
+  out.groups.push_back(group(mt_mm2s_ctrl(S::MT_MM2S_W), [&](std::vector<Wr> &g) {
+    for (int r = 0; r < S::ROWS; ++r) {
+      const uint32_t bd = mt_mm2s_bd(S::MT_MM2S_W, r);
+      g.push_back({bd, kLocalBase + S::W_AT + sends[r].first, 0});
+      g.push_back({bd + 4, bd_w1(1, sends[r].second), 0});
+    }
+  }));
+  // Q4_K and x out to core r: BD 0 the Q4_K, BD 1 + s the x block s ROWS + r (step by step, each step the 64 rows of its 32 k)
+  for (int r = 0; r < S::ROWS; ++r)
+    out.groups.push_back(group(mt_mm2s_ctrl(qx[r]), [&](std::vector<Wr> &g) {
+      g.push_back({mt_mm2s_bd(qx[r], 0) + 4, bd_w1(1, (uint32_t)fills[r].count * qw), 0});
+      for (uint32_t s = 0; s < lb; ++s) {
+        const uint32_t bd = mt_mm2s_bd(qx[r], 1 + (int)s);
+        g.push_back({bd, kLocalBase + S::X_AT + (s * S::ROWS + (uint32_t)r) * blk, 0});
+        g.push_back({bd + 4, bd_w1(0, blk), 0});
+        g.push_back({bd + 12, x_row, 0});      // D1 step: a row
+        g.push_back({bd + 16, 32 * x_row, 0}); // D2 step: 32 rows
+      }
+      g.push_back({mt_mm2s_bd(qx[r], 1) + 40, next_bits(lb == 2 ? 2 : 0), kNextMask});
+    }));
+  // y out: block s ROWS + r = slot s of core r; the first half of the slot with GLU
+  out.groups.push_back(group(mt_mm2s_ctrl(S::MT_MM2S_Y), [&](std::vector<Wr> &g) {
+    for (uint32_t s = 0; s < lb; ++s)
+      for (int r = 0; r < S::ROWS; ++r) g.push_back({mt_mm2s_bd(S::MT_MM2S_Y, (int)s * S::ROWS + r) + 4, bd_w1(1, y_words), 0});
+    g.push_back({mt_mm2s_bd(S::MT_MM2S_Y, S::ROWS - 1) + 40, next_bits(lb == 2 ? S::ROWS : 0), kNextMask});
+  }));
+  return out;
+}
+/// All the writes of a call on the mem tile of a column (the x channels first).
+inline std::vector<Wr> stream_mem_writes(int k, int group_rows, bool glu) {
+  StreamWrites s = stream_mem_writes_split(k, group_rows, glu);
+  std::vector<Wr> all = s.x;
+  for (const auto &g : s.groups) all.insert(all.end(), g.begin(), g.end());
+  return all;
+}
+
+/// The ops of a call on the DMA of core r (compute tile): reset the MM2S channel, close the ring [W_0 .. W_(F_MAX - 1), Y_0, Y_1] at the first
+/// W BD of this core (F_MAX - fill: the W BDs before it are not used), start the channel there.
+inline std::vector<Wr> stream_core_writes(int k, int group_rows, int r) {
+  const int lb = group_rows / S::GROUP_ROWS_MIN, kc = k / S::K_CHUNK;
+  const uint32_t head = (uint32_t)(S::F_MAX - stream_fills(kc)[r].count), y0 = S::CT_BD_Y0;
+  return {{kCtMm2sCtrl, 2, 2},
+          {kCtMm2sCtrl, 0, 2},
+          {ct_bd((int)y0) + 20, next_bits(lb == 2 ? y0 + 1 : head), kNextMask},
+          {ct_bd((int)y0 + 1) + 20, next_bits(head), kNextMask},
+          {kCtMm2sCtrl + 4, head, 0}};
+}
+
+/// The RTP word 0 of core r: its fill, the y blocks a panel, GLU and the MMAC steps of a panel.
+inline uint32_t stream_rtp_word(int k, int group_rows, bool glu, int r, int act = ACT_NONE) {
+  const int kc = k / S::K_CHUNK;
+  return (uint32_t)stream_fills(kc)[r].count | (uint32_t)(group_rows / S::GROUP_ROWS_MIN) << S::RTP_LB_SHIFT | (uint32_t)glu << S::RTP_GLU_SHIFT |
+         (uint32_t)(k / S::K_INNER) << S::RTP_STEPS_SHIFT | ((uint32_t)(glu ? 0 : act) << S::RTP_ACT_SHIFT);
+}
+
+/// y = x W^T with the image dqmm_s: N a multiple of 64. glu: h = silu(gate) up, y is N / 2 wide. All on uC 0.
+inline void stream_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false, int act = ACT_NONE) {
+  if (act < 0 || act > ACT_SIGMOID) throw std::invalid_argument(std::format("dqmm_s: act {} out of range", act));
+  if (glu && act != ACT_NONE && act != ACT_SILU) throw std::invalid_argument("dqmm_s: GLU supports act none/silu only");
+  stream_check(k, L, N, glu);
+  const int g_rows = stream_group_rows(k, L, N, glu), panels = N / S::N_TILE, groups = stream_padded_rows(k, L, N, glu) / g_rows, kc = k / S::K_CHUNK;
+  const uint32_t x_row = (uint32_t)k / 2, half_out = (uint32_t)(glu ? S::N_TILE / 2 : S::N_TILE) / 2;
+  const uint32_t y_row = (uint32_t)panels * half_out, g_blocks = (uint32_t)g_rows / S::L_BLOCK;
+  const uint32_t cw = S::Q4_CHUNK_WORDS, dup = kc < S::ROWS ? (uint32_t)(S::ROWS / kc) : 1u;
+  if ((uint64_t)S::L_BLOCK * y_row >= (1u << 22))
+    throw std::invalid_argument(std::format("dqmm_s: N {}: a shim stride of the L block does not fit 22 bits", N));
+  auto first = [&](int c) { return panels * c / S::COLS; };
+  // The writes of the call: first the x channels of the mem tiles, then the rest (the other channels of the mem tiles, the cores).
+  const StreamWrites mw = stream_mem_writes_split(k, g_rows, glu);
+  const char *lock_names[3] = {S::MT_QFREE_NAME, S::MT_WFREE_NAME, S::MT_YFREE_NAME};
+  // uC DMA chains (no order in a chain): the resets, then the reset ends with the plain BD words (and the RTP words); then the lock
+  // values and masked words as plain ops; then the starts (the word after a control word). A reset is a plain word: the design sets
+  // no other bit of a DMA control word (CDO, 2026-11-18).
+  std::vector<Wr> all_mw = mw.x;
+  for (const auto &grp : mw.groups) all_mw.insert(all_mw.end(), grp.begin(), grp.end());
+  std::set<uint32_t> mt_ctrls;
+  for (const Wr &op : all_mw)
+    if (op.mask == 2) mt_ctrls.insert(op.offset);
+  std::array<std::vector<Wr>, S::ROWS> c_ops;
+  for (int r = 0; r < S::ROWS; ++r) c_ops[r] = stream_core_writes(k, g_rows, r);
+  std::vector<npu_utils::uc_write32> set, bds, starts;
+  for (int c = 0; c < S::COLS; ++c) {
+    const uint32_t n_panels = (uint32_t)(first(c + 1) - first(c));
+    if (!n_panels) continue;
+    for (const Wr &op : all_mw) {
+      const npu_utils::uc_write32 uw = {seq.tile_addr(c, kMemRow, op.offset), op.value};
+      if (op.mask == 2) (op.value ? set : bds).push_back(uw);
+      else if (!op.mask) (mt_ctrls.count(op.offset - 4) ? starts : bds).push_back(uw);
+    }
+    for (int r = 0; r < S::ROWS; ++r) {
+      for (const Wr &op : c_ops[r]) {
+        const npu_utils::uc_write32 uw = {seq.tile_addr(c, 2 + r, op.offset), op.value};
+        if (op.mask == 2) (op.value ? set : bds).push_back(uw);
+        else if (!op.mask) starts.push_back(uw);
+      }
+      const std::string rtp = std::format("{}_{}_{}", S::RTP_BUF_NAME, c, r);
+      bds.push_back({seq.buffer_addr(rtp, S::RTP_IDX_PARAMS), stream_rtp_word(k, g_rows, glu, r, act)});
+      bds.push_back({seq.buffer_addr(rtp, S::RTP_IDX_PANELS), n_panels * (uint32_t)groups});
+    }
+  }
+  seq.npu_write32_chain(set);
+  seq.npu_write32_chain(bds);
+  for (int c = 0; c < S::COLS; ++c) {
+    if (first(c + 1) == first(c)) continue;
+    for (const Wr &op : all_mw)
+      if (op.mask >= kLockQFree && op.mask <= kLockYFree)
+        seq.set_lock_value(std::format("{}_{}_{}", lock_names[op.mask - kLockQFree], c, op.offset), op.value);
+      else if (op.mask && op.mask != 2)
+        seq.npu_maskwrite32(c, kMemRow, op.offset, op.value, op.mask);
+    for (int r = 0; r < S::ROWS; ++r)
+      for (const Wr &op : c_ops[r])
+        if (op.mask && op.mask != 2) seq.npu_maskwrite32(c, 2 + r, op.offset, op.value, op.mask);
+  }
+  seq.npu_write32_chain(starts);
+  for (int c = 0; c < S::COLS; ++c)
+    if (first(c + 1) > first(c))
+      for (int r = 0; r < S::ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", S::GO_LOCK_NAME, c, r), 1);
+  for (int g = 0; g < groups; ++g) {
+    const uint32_t bd = (uint32_t)(g % S::BD_GROUPS) * 3;
+    for (int c = 0; c < S::COLS; ++c)
+      if (g > 0 && first(c + 1) > first(c)) seq.npu_dma_wait({c, dma_dir::s2mm, S::SHIM_Y});
+    const uint32_t src_rows = (uint32_t)g_rows / S::X_SRC;
+    {
+      std_ops::BdBatch bx(seq);
+      for (int s = 0; s < S::X_SRC; ++s)
+        bx.linear({s, dma_dir::mm2s, S::SHIM_X}, bd, Dtype::i32, x, ((uint32_t)g * (uint32_t)g_rows + (uint32_t)s * src_rows) * x_row,
+                  src_rows * x_row, true);
+      bx.emit();
+    }
+    for (int s = 0; s < S::X_SRC; ++s) seq.npu_dma_wait({s, dma_dir::mm2s, S::SHIM_X});
+    std_ops::BdBatch bwy(seq);
+    for (int c = 0; c < S::COLS; ++c) {
+      const uint32_t p0 = (uint32_t)first(c), n = (uint32_t)first(c + 1) - p0;
+      if (!n) continue;
+      if (dup == 1)
+        bwy.linear({c, dma_dir::mm2s, S::SHIM_W}, bd + 1, Dtype::i32, w, p0 * (uint32_t)kc * cw, n * (uint32_t)kc * cw);
+      else
+        bwy.copy({c, dma_dir::mm2s, S::SHIM_W}, bd + 1, Dtype::i32, w, p0 * (uint32_t)kc * cw, {n, (uint32_t)kc, dup, cw},
+                 {(uint32_t)kc * cw, cw, 0, 1});
+      bwy.copy({c, dma_dir::s2mm, S::SHIM_Y}, bd + 2, Dtype::i32, y, (uint32_t)g * (uint32_t)g_rows * y_row + p0 * half_out,
+               {n, g_blocks, (uint32_t)S::L_BLOCK, half_out}, {half_out, S::L_BLOCK * y_row, y_row, 1}, true);
+    }
+    bwy.emit();
+  }
+  for (int c = 0; c < S::COLS; ++c)
+    if (first(c + 1) > first(c)) seq.npu_dma_wait({c, dma_dir::s2mm, S::SHIM_Y});
+}
+
+/// stream_sequence as an app's op (program dqmm/dqmm_s). `rerun` is set (the image resets its channels in each call; a rerun call writes no state).
+struct stream_metadata : npu_utils::npu_metadata {
+  stream_metadata(int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false, int act = ACT_NONE)
+      : npu_metadata(std::string("dqmm/") + S::PROGRAM, seq_gen), k(k), L(L), N(N), act(act), x(x), w(w), y(y), glu(glu) {
+    rerun = true;
+  }
+  int k, L, N, act;
+  Bind x, w, y;
+  bool glu;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const stream_metadata &op = npu_utils::metadata_cast<stream_metadata>(meta);
+    stream_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu, op.act);
+  }
+};
+
+// ---- dqmm_k: the run-time image with streamed K (iron/dqmm_k_design.py) ----------------------------------------------
+//
+//   x  [L_pad][K] bf16, L_pad = k_rows(L, tiles): L rounded up to the L block (64 or 128 rows); rows past L are read
+//   w  [N / 64][K / 256][9472 B] Q4_K chunks (the same bytes as the image dqmm)
+//   y  [L_pad][N] bf16 (glu: [L_pad][N / 2]); rows past L are written
+//
+// K: any multiple of 256 from 512 (no X_K limit). N: a multiple of 64, at least 256. An item is one L block against one round (4
+// panels, one a core); the last round of a block starts at panel N / 64 - 4. The shim sends x of an item in parts of `pc` chunks
+// (pc: the largest divisor of K / 256 that is at most X_PART_CHUNKS); the mem tile holds X_BUFS parts and sends each to the 4 cores.
+
+namespace KK = dqmm_k; // the numbers of the image
+
+/// K chunks of an x part of a call
+inline int k_part_chunks(int kc) {
+  for (int d = KK::X_PART_CHUNKS; d > 1; --d)
+    if (kc % d == 0) return d;
+  return 1;
+}
+/// M tiles of a call: 4 (128-row L blocks) when the rows need more than one 64-row block and the image has 4; else 2.
+inline int k_tiles(int L) { return padded_rows(L) > 64 && KK::M_TILES >= 4 ? 4 : 2; }
+/// L rounded up to the L block of the call
+inline int k_rows(int L) {
+  const int b = KK::M * k_tiles(L);
+  return (L + b - 1) / b * b;
+}
+inline void k_check(int k, int L, int N) {
+  const int64_t kc = k / KK::K_CHUNK;
+  if (k <= 0 || k % KK::K_CHUNK || k < KK::K_MIN || kc * KK::CHUNK_WORDS >= (1 << 22))
+    throw std::invalid_argument(std::format("dqmm_k: K {}: a multiple of {}, at least {} (the W step of a core: 22 bits)", k, (int)KK::K_CHUNK,
+                                            (int)KK::K_MIN));
+  if (L <= 0 || N < KK::ROUND_COLS || N % KK::N_TILE)
+    throw std::invalid_argument(std::format("dqmm_k: L {} > 0, N {} a multiple of {}, at least {}", L, N, (int)KK::N_TILE, (int)KK::ROUND_COLS));
+}
+
+/// The writes of column c for a call: reset the x channels and the y send, the x lock values, the x BD words of the part, the y order.
+inline void k_mem_collect(npu_utils::npu_sequence &seq, int c, int tiles, int pc, std::vector<npu_utils::uc_write32> &set,
+                          std::vector<npu_utils::uc_write32> &bds, std::vector<npu_utils::uc_write32> &starts) {
+  const uint32_t rows = (uint32_t)(KK::M * tiles), xp_row = (uint32_t)(pc * KK::K_CHUNK / 2);
+  const uint32_t ctrl[3] = {mt_s2mm_ctrl(KK::MT_S2MM_X), mt_mm2s_ctrl(KK::MT_MM2S_X), mt_mm2s_ctrl(KK::MT_MM2S_Y)};
+  auto bw = [&](uint32_t off, uint32_t v) { bds.push_back({seq.tile_addr(c, kMemRow, off), v}); };
+  for (uint32_t r : ctrl) {
+    set.push_back({seq.tile_addr(c, kMemRow, r), 2});
+    bw(r, 0);
+    starts.push_back({seq.tile_addr(c, kMemRow, r + 4), 0});
+  }
+  for (int i = 0; i < KK::X_BUFS; ++i) {
+    bw(mt_s2mm_bd(KK::MT_S2MM_X, i) + 4, bd_w1(1, rows * xp_row));
+    const uint32_t at = mt_mm2s_bd(KK::MT_MM2S_X, i);
+    bw(at + 4, bd_w1(1, rows * xp_row));
+    bw(at + 12, xp_row);
+    bw(at + 16, (uint32_t)KK::M * xp_row);
+    bw(at + 40, (uint32_t)((i + 1) % KK::X_BUFS) << 27 | 1u << 26 | (uint32_t)tiles << 14);
+  }
+  if (KK::M_TILES == 4) {
+    constexpr uint32_t kEnds[8] = {0, 1, 4, 5, 8, 9, 12, 13};
+    constexpr uint32_t kNext[2][8] = {{1, 4, 5, 8, 9, 12, 13, 0}, {1, 2, 5, 6, 9, 10, 13, 14}};
+    for (int e = 0; e < 8; ++e)
+      bw(mt_mm2s_bd(KK::MT_MM2S_Y, (int)kEnds[e]) + 40, kNext[tiles == 4][e] << 27 | 1u << 26);
+  }
+}
+
+inline void k_mem_writes(npu_utils::npu_sequence &seq, int c, int tiles, int pc) {
+  std::vector<npu_utils::uc_write32> set, bds, starts;
+  k_mem_collect(seq, c, tiles, pc, set, bds, starts);
+  seq.npu_write32_chain(set);
+  seq.npu_write32_chain(bds);
+  seq.set_lock_value(std::format("{}_{}", KK::MT_XFREE_NAME, c), KK::X_BUFS);
+  seq.set_lock_value(std::format("{}_{}", KK::MT_XREADY_NAME, c), 0);
+  seq.npu_write32_chain(starts);
+}
+
+/// y = x W^T with the image dqmm_k (any K, a multiple of 256 from 512). glu: y is N / 2 wide.
+inline void k_sequence(npu_utils::npu_sequence &seq, int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false, int act = ACT_NONE) {
+  if (act < 0 || act > ACT_SIGMOID) throw std::invalid_argument(std::format("dqmm_k: act {} out of range", act));
+  if (glu && act != ACT_NONE && act != ACT_SILU) throw std::invalid_argument("dqmm_k: GLU supports act none/silu only");
+  k_check(k, L, N);
+  const int tiles = k_tiles(L), rows = KK::M * tiles, kc = k / KK::K_CHUNK, pc = k_part_chunks(kc), P = N / KK::N_TILE;
+  const uint32_t x_row = (uint32_t)k / 2, xp_row = (uint32_t)(pc * KK::K_CHUNK / 2), cw = KK::CHUNK_WORDS;
+  const uint32_t half_out = (uint32_t)(glu ? KK::N_TILE / 2 : KK::N_TILE) / 2, y_row = (uint32_t)P * half_out;
+  if ((uint64_t)rows * y_row >= (1u << 22)) throw std::invalid_argument(std::format("dqmm_k: N {}: a y step does not fit 22 bits", N));
+  struct KItem {
+    int row0, p0;
+  };
+  std::vector<KItem> work;
+  for (int r0 = 0; r0 < k_rows(L); r0 += rows)
+    for (int p = 0; p < P; p += KK::ROWS) work.push_back({r0, std::min(p, P - KK::ROWS)});
+  std::vector<uint32_t> panels(KK::COLS, 0);
+  for (size_t i = 0; i < work.size(); ++i) panels[i % KK::COLS] += 1;
+  std::vector<npu_utils::uc_write32> set, bds, starts;
+  for (int c = 0; c < KK::COLS; ++c) {
+    if (panels[c]) k_mem_collect(seq, c, tiles, pc, set, bds, starts);
+    for (int r = 0; r < KK::ROWS; ++r) {
+      const std::string rtp = std::format("{}_{}_{}", KK::RTP_BUF_NAME, c, r);
+      bds.push_back({seq.buffer_addr(rtp, KK::RTP_IDX_SHAPE), (uint32_t)tiles | (uint32_t)glu << 3 | panels[c] << 4 | ((uint32_t)(glu ? 0 : act) << KK::RTP_ACT_SHIFT)});
+      bds.push_back({seq.buffer_addr(rtp, KK::RTP_IDX_K_CHUNKS), (uint32_t)kc});
+    }
+  }
+  seq.npu_write32_chain(set);
+  seq.npu_write32_chain(bds);
+  for (int c = 0; c < KK::COLS; ++c)
+    if (panels[c]) {
+      seq.set_lock_value(std::format("{}_{}", KK::MT_XFREE_NAME, c), KK::X_BUFS);
+      seq.set_lock_value(std::format("{}_{}", KK::MT_XREADY_NAME, c), 0);
+    }
+  seq.npu_write32_chain(starts);
+  for (int c = 0; c < KK::COLS; ++c)
+    for (int r = 0; r < KK::ROWS; ++r) seq.lock_release(std::format("{}_{}_{}", KK::GO_LOCK_NAME, c, r), 1);
+  std::vector<int> issued(KK::COLS, 0);
+  for (size_t base = 0; base < work.size(); base += KK::COLS) {
+    const size_t end = std::min(work.size(), base + (size_t)KK::COLS);
+    for (size_t i = base; i < end; ++i) {
+      const int c = (int)(i % KK::COLS);
+      if (issued[c] >= KK::SLOTS) seq.npu_dma_wait({c, dma_dir::s2mm, KK::SHIM_Y});
+    }
+    std_ops::BdBatch batch(seq);
+    for (size_t i = base; i < end; ++i) {
+      const int c = (int)(i % KK::COLS);
+      const KItem &it = work[i];
+      const uint32_t bd = (uint32_t)(issued[c]++ % KK::SLOTS) * 3;
+      batch.copy({c, dma_dir::mm2s, KK::SHIM_X}, bd, Dtype::i32, x, (uint32_t)it.row0 * x_row, {1, (uint32_t)(kc / pc), (uint32_t)rows, xp_row},
+                 {0, xp_row, x_row, 1});
+      batch.copy({c, dma_dir::mm2s, KK::SHIM_W}, bd + 1, Dtype::i32, w, (uint32_t)it.p0 * (uint32_t)kc * cw, {1, (uint32_t)kc, (uint32_t)KK::ROWS, cw},
+                 {0, cw, (uint32_t)kc * cw, 1});
+      const uint32_t y_at = (uint32_t)it.row0 * y_row + (uint32_t)it.p0 * half_out;
+      if (glu)
+        batch.copy({c, dma_dir::s2mm, KK::SHIM_Y}, bd + 2, Dtype::i32, y, y_at, {(uint32_t)KK::ROWS, (uint32_t)rows, 2, half_out}, {half_out, y_row, 0, 1}, true);
+      else
+        batch.copy({c, dma_dir::s2mm, KK::SHIM_Y}, bd + 2, Dtype::i32, y, y_at, {1, (uint32_t)KK::ROWS, (uint32_t)rows, half_out}, {0, half_out, y_row, 1}, true);
+    }
+    batch.emit();
+  }
+  for (int c = 0; c < KK::COLS; ++c)
+    for (int i = std::max(0, issued[c] - KK::SLOTS); i < issued[c]; ++i) seq.npu_dma_wait({c, dma_dir::s2mm, KK::SHIM_Y});
+}
+
+/// The model of a call of dqmm_k (us): the image formula with one round an item (fitted constants of the image; NOTES.md section 3).
+inline double cost_k_us(int k, int L, int N, bool glu) {
+  const int tiles = k_tiles(L), blocks = k_rows(L) / (KK::M * tiles), P = N / KK::N_TILE;
+  const int items = blocks * ((P + KK::ROWS - 1) / KK::ROWS), panels = (items + KK::COLS - 1) / KK::COLS, kc = k / KK::K_CHUNK;
+  return kCost.img_fixed_us + panels * (kCost.img_panel_us + kc * (kCost.img_chunk_us + tiles * kCost.img_tile_us + (glu ? kCost.img_glu_chunk_us : 0.0)));
+}
+
+/// k_sequence as an app's op (program dqmm/dqmm_k). `rerun` is set (a call resets the channels it changes; the core rings stay in step).
+struct k_metadata : npu_utils::npu_metadata {
+  k_metadata(int k, int L, int N, Bind x, Bind w, Bind y, bool glu = false, int act = ACT_NONE)
+      : npu_metadata(std::string("dqmm/") + KK::PROGRAM, seq_gen), k(k), L(L), N(N), act(act), x(x), w(w), y(y), glu(glu) {
+    rerun = true;
+  }
+  int k, L, N, act;
+  Bind x, w, y;
+  bool glu;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const k_metadata &op = npu_utils::metadata_cast<k_metadata>(meta);
+    k_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu, op.act);
+  }
+};
+
+// ---- linear: the one entry of a projection (the engine names no program) -----------------------------------------
+//
+// y[L x N] = x[L x K] W^T on the Q4_K weights as they are (glu: h = silu(gate) up, y N / 2 wide). plan() picks the path, a pure function of
+// K, L, N and GLU: the image dqmm_s (stream-fed, x resident in the mem tiles; a group of 256 or 512 rows) or the image dqmm (L1-fed) with the
+// M tiles that fit the rows. The choice is the least modelled time (cost_us); the numbers of the model are fitted to the times measured on the
+// NPU (NOTES.md section 3, kCost below). Buffers: x and y have linear_rows(K, L, N, glu) rows.
+
+/// M tiles of the image for a call: 4 (blocks of 128 rows) when the rows need more than one 64-row block, K is at most kFourTileKMax (a 4 M tile
+/// call at a larger K is slower than 64-row blocks, measured 2026-11-13) and there is no GLU; else 2 (64-row blocks).
+inline constexpr int kFourTileKMax = 2048;
+inline int image_tiles(int k, int L, bool glu) { return img_tiles(padded_rows(L) > 64 && !glu && k <= kFourTileKMax ? 4 : 2); }
+
+inline double cost_image_us(int k, int L, int N, int tiles, bool glu) {
+  const int rounds = N / kRoundCols, blocks = (padded_rows(L) + 32 * tiles - 1) / (32 * tiles), items = blocks * ((rounds + 1) / 2);
+  const int panels = (items + COLS - 1) / COLS * 2, kc = k / K_CHUNK;
+  return kCost.img_fixed_us + panels * (kCost.img_panel_us + kc * (kCost.img_chunk_us + tiles * kCost.img_tile_us + (glu ? kCost.img_glu_chunk_us : 0.0)));
+}
+inline double cost_stream_us(int k, int L, int N, bool glu) { return stream_cost_g_us(k, L, N, glu, stream_group_rows(k, L, N, glu)); }
+
+/// What linear() runs for K, L, N, GLU: the stream image or an L1-fed shape.
+struct Plan {
+  bool stream;
+  Shape shape; // the L1-fed shape with the M tiles for L (the stream path: the image shape at 2 M tiles)
+  const char *app;
+  double cost_us = 0;
+  bool k_img = false; // the image dqmm_k (streamed K): K above X_K
+};
+/// A plain call (no GLU) of at most this many rows goes to dqmm_k when its model is not above the resident one. Measured 2026-11-14 (test_dqmm_k
+/// --ab 1 and 2, 52 points at L <= 128, linear path): dqmm_k faster at all, median 0.78 x (0.45..0.97); at L >= 300 it is 1.1..2.0 x slower.
+inline constexpr int kKSmallRows = 128;
+
+/// resident: only the images that keep x in the mem tile (dqmm, dqmm_s); an A/B uses it.
+inline Plan plan(int k, int L, int N, bool glu = false, bool resident = false) {
+  if (L <= 0 || N <= 0) throw std::invalid_argument(std::format("dqmm::plan: L {} and N {} must be positive", L, N));
+  if (k > kRtMax || (k % K_PAD != 0)) { // K above X_K or odd K_CHUNK (e.g. K=256): routed to streamed-K dqmm_k
+    k_check(k, L, N);
+    return {false, Shape{k, glu, false, k_tiles(L), KK::PROGRAM}, KK::PROGRAM, cost_k_us(k, L, N, glu), true};
+  }
+  if (k <= 0 || k % K_PAD) throw std::invalid_argument(std::format("dqmm::plan: K {}: a multiple of {}", k, (int)K_PAD));
+  // the image: N a multiple of the round (256), at least 2 rounds; the stream image: N a multiple of 64
+  const bool image_ok = N % kRoundCols == 0 && N / kRoundCols >= 2;
+  const bool stream_ok = N % S::N_TILE == 0 && stream_group_rows(k, L, N, glu) != 0 && (int64_t)S::L_BLOCK * (N / S::N_TILE * (glu ? S::N_TILE / 4 : S::N_TILE / 2)) < (1 << 22);
+  if (!image_ok && !stream_ok) throw std::invalid_argument(std::format("dqmm::plan: N {} is not served (a multiple of 64 for the stream image)", N));
+  const int tiles = image_tiles(k, L, glu);
+  const Shape s = img_shape(k, tiles, glu);
+  const double ci = image_ok ? cost_image_us(k, L, N, tiles, glu) : 1e30, cs = stream_ok ? cost_stream_us(k, L, N, glu) : 1e30;
+  const double cr = std::min(ci, cs), ck = cost_k_us(k, L, N, glu);
+  if (!resident && !glu && L <= kKSmallRows && N >= KK::ROWS * KK::N_TILE && ck <= cr)
+    return {false, Shape{k, glu, false, k_tiles(L), KK::PROGRAM}, KK::PROGRAM, ck, true};
+  if (cs < ci) return {true, s, S::PROGRAM, cs};
+  return {false, s, app_name(s), ci};
+}
+
+/// Rows that x and y of linear() must have: L rounded up to what the program reads and writes.
+inline int linear_rows(int k, int L, int N, bool glu = false) {
+  const Plan p = plan(k, L, N, glu);
+  return p.k_img ? k_rows(L) : p.stream ? stream_padded_rows(k, L, N, glu) : padded_rows(L);
+}
+
+/// linear() as an app's op (program dqmm/<plan(K, L, N, GLU).app>). `rerun` is set for the stream image (see stream_metadata).
+struct linear_metadata : npu_utils::npu_metadata {
+  linear_metadata(int k, int L, int N, bool glu, Bind x, Bind w, Bind y)
+      : linear_metadata(plan(k, L, N, glu), k, L, N, glu, x, w, y, ACT_NONE) {}
+  /// resident: plan() among dqmm and dqmm_s only (an A/B against dqmm_k). act: 0 none, 1 GELU, 2 SiLU, 3 sigmoid.
+  linear_metadata(int k, int L, int N, bool glu, Bind x, Bind w, Bind y, bool resident, int act = ACT_NONE)
+      : linear_metadata(plan(k, L, N, glu, resident), k, L, N, glu, x, w, y, act) {}
+  Plan p;
+  int k, L, N;
+  bool glu;
+  int act;
+  Bind x, w, y;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const linear_metadata &op = npu_utils::metadata_cast<linear_metadata>(meta);
+    if (op.p.k_img)
+      k_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu, op.act);
+    else if (op.p.stream)
+      stream_sequence(seq, op.k, op.L, op.N, op.x, op.w, op.y, op.glu, op.act);
+    else
+      sequence(seq, op.p.shape, op.L, op.N, op.x, op.w, op.y, op.act);
+  }
+
+private:
+  linear_metadata(const Plan &p, int k, int L, int N, bool glu, Bind x, Bind w, Bind y, int act)
+      : npu_metadata(std::string("dqmm/") + p.app, seq_gen), p(p), k(k), L(L), N(N), glu(glu), act(act), x(x), w(w), y(y) {
+    rerun = true;
+  }
+};
+
+} // namespace dqmm

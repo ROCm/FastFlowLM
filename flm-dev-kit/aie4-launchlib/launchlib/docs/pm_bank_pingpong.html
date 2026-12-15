@@ -1,0 +1,470 @@
+<title>launchlib PM Ping-Pong</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column (~68ch) on pure black; wide tables and the bank timeline scroll in their own boxes. */
+:root {
+  --bg: #000000;          /* pure black, as asked */
+  --fg: #e6e9ee;          /* body text */
+  --dim: #8b93a1;         /* secondary text */
+  --rule: #232830;        /* hairlines, table borders */
+  --panel: #0b0d11;       /* code and table fill */
+  --accent: #5fb4d9;      /* one cool accent: links, labels */
+  --app-vadd: #5fb4d9;
+  --app-vmul: #d9a55f;
+  --app-vminus: #a98ee0;
+  --warn: #e0866b;
+  --display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--fg);
+  font: 16px/1.6 var(--body);
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 48px 96px;
+}
+.wrap { max-width: 980px; margin: 0 auto; display: grid; gap: 64px; }
+.col { max-width: 72ch; min-width: 0; }
+header { display: grid; gap: 16px; }
+.eyebrow { font: 500 12px/1 var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--accent); }
+h1 { font: 600 clamp(34px, 6vw, 56px)/1.05 var(--display); margin: 0; letter-spacing: -.01em; text-wrap: balance; }
+h2 { font: 600 clamp(24px, 3.4vw, 32px)/1.15 var(--display); margin: 0; text-wrap: balance; }
+h3 { font: 600 17px/1.3 var(--body); margin: 8px 0 0; }
+p, ul, ol { margin: 0; }
+ul, ol { padding-left: 1.3em; display: grid; gap: 6px; }
+.lede { color: var(--dim); font-size: 18px; max-width: 64ch; }
+a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+code, .mono { font-family: var(--mono); font-size: .88em; }
+code { color: #cfe3ee; }
+nav ol { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 0; border-top: 1px solid var(--rule); }
+nav li { border-bottom: 1px solid var(--rule); }
+nav a { display: grid; grid-template-columns: 2.2em 1fr; padding: 10px 0; text-decoration: none; color: var(--fg); }
+nav a span { font-family: var(--mono); color: var(--accent); }
+nav a:hover { color: var(--accent); }
+section { display: grid; gap: 18px; scroll-margin-top: 24px; }
+section > .head { display: grid; gap: 6px; border-top: 1px solid var(--rule); padding-top: 20px; }
+.qn { font: 500 12px/1 var(--mono); letter-spacing: .12em; color: var(--accent); text-transform: uppercase; }
+.answer { font-size: 18px; max-width: 70ch; }
+.scroll { overflow-x: auto; min-width: 0; border: 1px solid var(--rule); background: var(--panel); }
+table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--rule); }
+th { font: 500 11px/1.3 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--dim); background: #06080b; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.x { color: var(--accent); font-family: var(--mono); text-align: center; }
+pre { margin: 0; padding: 14px 16px; font: 13px/1.55 var(--mono); color: #cfd6df; white-space: pre; }
+.note { border-left: 2px solid var(--warn); padding: 4px 0 4px 14px; color: var(--fg); max-width: 70ch; }
+.note b { color: var(--warn); font-weight: 600; }
+.flow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font: 13px/1.3 var(--mono); }
+.flow .st { border: 1px solid var(--rule); background: var(--panel); padding: 6px 9px; }
+.flow .bar { border-color: #3a4250; color: var(--dim); }
+.flow .pc { border-color: var(--accent); color: var(--accent); }
+.flow .ar { color: var(--dim); }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 24px; }
+.two > div { min-width: 0; display: grid; gap: 8px; align-content: start; }
+.lbl { font: 500 11px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
+.ok { color: #7fc79a; } .no { color: var(--warn); }
+svg text { font-family: var(--mono); }
+.steps { display: grid; gap: 0; border-top: 1px solid var(--rule); }
+.step { display: grid; grid-template-columns: 7.5em 1fr; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--rule); }
+.step > div { min-width: 0; }
+.sn { font: 500 12px/1.6 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--accent); }
+@media (max-width: 520px) { .step { grid-template-columns: 1fr; gap: 4px; } }
+footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--rule); padding-top: 16px; }
+@media (prefers-reduced-motion: reduce) { * { scroll-behavior: auto !important; } }
+</style>
+
+<div class="wrap">
+<header class="col">
+  <div class="eyebrow">aie4-launchlib · npu3 · read at 5f12d3f, 2026-10-28</div>
+  <h1>Ping-pong program loading with two PM banks</h1>
+  <p class="lede">launchlib builds one control ELF at run time. Each kernel in it resets the array, loads one app and runs its runtime sequence. While the app runs from one half of program memory, the kernel writes the next app's code into the other half. The next kernel only has to point the core's PC there.</p>
+  <nav aria-label="Questions"><ol>
+    <li><a href="#q1"><span>1</span>How the PM bank is switched during a run, and the path the PM takes</a></li>
+    <li><a href="#q2"><span>2</span>Mem tile and core DMA changes at a switch</a></li>
+    <li><a href="#q3"><span>3</span>What comes from the IRON compiler</a></li>
+    <li><a href="#q4"><span>4</span>Software stack and runtime sequences</a></li>
+    <li><a href="#q5"><span>5</span>What changes without a new hw_context</a></li>
+    <li><a href="#q6"><span>6</span>Compared with flm-aie-next</a></li>
+  </ol></nav>
+</header>
+
+<!-- ======================= Q1 ======================= -->
+<section id="q1">
+  <div class="head col"><div class="qn">Question 1</div><h2>How the PM bank is switched during a run</h2></div>
+  <p class="answer col">Each core's 32 KB PM is split into two 16 KB banks. While app N runs from one bank, its kernel writes app N+1's code into the other bank. The next kernel switches by pointing the core's PC at that bank before it releases the core.</p>
+
+  <div class="steps col">
+    <div class="step"><div class="sn">Before</div><div><b>Link each app twice.</b> <code>make_package.py</code> links each core with chess at PM base <code>0x0000</code> (bank 0) and at <code>0x4000</code> (bank 1). Each link reserves the other half of PM, so each image fits its own 16 KB. Only the DM jump table differs between the two images (+0x4000).</div></div>
+    <div class="step"><div class="sn">Kernel N</div><div><b>Prefetch into the idle bank.</b> Before the runtime sequence starts, the <code>next_pm</code> part starts writing app N+1's PM into the other bank. The write runs while app N moves its data. The kernel waits for it only after the sequence.</div></div>
+    <div class="step"><div class="sn">Kernel N+1</div><div><b>Switch the bank.</b> The core is held in reset and released paused, then <code>Core_PC = 0x4000</code> selects bank 1. Bank 0 needs no PC write, because the reset leaves the PC at 0 (a write of 0 hangs the launch). Then DM, BDs, locks and queues are loaded and <code>Core_Control = 1</code> starts the core in the new bank.</div></div>
+  </div>
+
+  <div class="lbl">The switch inside kernel N+1 (<code>kernel/reset.hpp</code>, then the load part)</div>
+  <div class="flow">
+    <span class="st">Core_Control=2 (reset)</span><span class="ar">→</span>
+    <span class="st bar">barrier rb0</span><span class="ar">→</span>
+    <span class="st">Core_Control=0 (paused)</span><span class="ar">→</span>
+    <span class="st">DMA reset · switches</span><span class="ar">→</span>
+    <span class="st pc">Core_PC=0x4000 (bank 1 only)</span><span class="ar">→</span>
+    <span class="st">load DM, BDs, locks, queues</span><span class="ar">→</span>
+    <span class="st pc">Core_Control=1</span>
+  </div>
+  <p class="col" style="color:var(--dim)">The DMA reset and the switch writes sit between the release and the PC write on purpose: a PC write right after the release can be lost (SPEC 5.13.2.2).</p>
+
+  <div class="lbl">The 3-app chain from <code>cycle({"vadd","vmul","vminus"})</code></div>
+  <div class="scroll" role="img" aria-label="Timeline of seven kernels. In each kernel one bank runs the current app and the other bank receives the next app's PM. Banks alternate; the state repeats after six kernels.">
+  <svg viewBox="0 0 1000 250" width="1000" height="250" style="display:block">
+    <defs>
+      <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+        <rect width="6" height="6" fill="#000"/><line x1="0" y1="0" x2="0" y2="6" stroke="#2c323c" stroke-width="2"/>
+      </pattern>
+    </defs>
+    <g font-size="11" fill="#8b93a1">
+      <text x="16" y="28">KERNEL</text>
+      <text x="184" y="28">K0 chain_start</text>
+      <text x="304" y="28">K1 warm</text><text x="424" y="28">K2 warm</text><text x="544" y="28">K3 warm</text>
+      <text x="664" y="28">K4 warm</text><text x="784" y="28">K5 warm</text><text x="904" y="28">K6 warm</text>
+    </g>
+    <g font-size="12" fill="#e6e9ee">
+      <text x="16" y="82">bank 0</text><text x="16" y="98" font-size="10" fill="#8b93a1">0x0000–0x3FFF</text>
+      <text x="16" y="152">bank 1</text><text x="16" y="168" font-size="10" fill="#8b93a1">0x4000–0x7FFF</text>
+    </g>
+    <g font-size="12">
+      <rect x="180" y="60" width="112" height="50" fill="#5fb4d9" fill-opacity=".9"/><text x="190" y="90" fill="#000">run vadd</text>
+      <rect x="180" y="130" width="112" height="50" fill="url(#hatch)" stroke="#d9a55f"/><text x="190" y="160" fill="#d9a55f">write vmul</text>
+      <rect x="300" y="60" width="112" height="50" fill="url(#hatch)" stroke="#a98ee0"/><text x="310" y="90" fill="#a98ee0">write vminus</text>
+      <rect x="300" y="130" width="112" height="50" fill="#d9a55f" fill-opacity=".9"/><text x="310" y="160" fill="#000">run vmul</text>
+      <rect x="420" y="60" width="112" height="50" fill="#a98ee0" fill-opacity=".9"/><text x="430" y="90" fill="#000">run vminus</text>
+      <rect x="420" y="130" width="112" height="50" fill="url(#hatch)" stroke="#5fb4d9"/><text x="430" y="160" fill="#5fb4d9">write vadd</text>
+      <rect x="540" y="60" width="112" height="50" fill="url(#hatch)" stroke="#d9a55f"/><text x="550" y="90" fill="#d9a55f">write vmul</text>
+      <rect x="540" y="130" width="112" height="50" fill="#5fb4d9" fill-opacity=".9"/><text x="550" y="160" fill="#000">run vadd</text>
+      <rect x="660" y="60" width="112" height="50" fill="#d9a55f" fill-opacity=".9"/><text x="670" y="90" fill="#000">run vmul</text>
+      <rect x="660" y="130" width="112" height="50" fill="url(#hatch)" stroke="#a98ee0"/><text x="670" y="160" fill="#a98ee0">write vminus</text>
+      <rect x="780" y="60" width="112" height="50" fill="url(#hatch)" stroke="#5fb4d9"/><text x="790" y="90" fill="#5fb4d9">write vadd</text>
+      <rect x="780" y="130" width="112" height="50" fill="#a98ee0" fill-opacity=".9"/><text x="790" y="160" fill="#000">run vminus</text>
+      <rect x="900" y="60" width="92" height="50" fill="#5fb4d9" fill-opacity=".9"/><text x="908" y="90" fill="#000">run vadd</text>
+      <rect x="900" y="130" width="92" height="50" fill="url(#hatch)" stroke="#d9a55f"/><text x="908" y="160" fill="#d9a55f">write vmul</text>
+    </g>
+    <g font-size="11" fill="#8b93a1">
+      <rect x="180" y="206" width="14" height="10" fill="#e6e9ee"/><text x="200" y="215">the core runs from this bank</text>
+      <rect x="420" y="206" width="14" height="10" fill="url(#hatch)" stroke="#e6e9ee"/><text x="440" y="215">next app's PM written here, during the runtime sequence</text>
+      <text x="180" y="238">The host launches K0 once, then K1…K6 again and again. 3 apps = odd, so the state repeats after 6 kernels.</text>
+    </g>
+  </svg>
+  </div>
+
+  <h3 class="col" id="q1-route">Does the PM load use the data routes?</h3>
+  <p class="col">No. On AIE4 the control packets travel on their own lane of the stream switch, the control-packet overlay (<code>NorthControl</code>/<code>SouthControl</code> ports). The data streams use the <code>North</code>/<code>South</code> ports as circuits. The answers return on the 32-bit packet network (<code>Control32</code> → <code>South32</code> → shim <code>DMATrace</code>). The routed MLIR of vmul (<code>project/input_physical.mlir</code>) shows these three lanes: no stream port is shared between them. The same path carries the app's own PM in a cold kernel (<code>load_pm</code>) and the next app's PM (<code>next_pm</code>).</p>
+  <div class="scroll" role="img" aria-label="One column, shim to core row 5, with three separate lanes: data streams, control-packet requests carrying PM, and answers.">
+  <svg viewBox="0 0 900 400" width="900" height="400" style="display:block">
+    <defs>
+      <marker id="up" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#5fb4d9"/></marker>
+      <marker id="dn" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#d9a55f"/></marker>
+    </defs>
+    <g font-size="11" fill="#8b93a1">
+      <text x="300" y="20" text-anchor="middle">DATA STREAMS</text>
+      <text x="300" y="34" text-anchor="middle">North/South ports, circuits</text>
+      <text x="520" y="20" text-anchor="middle" fill="#5fb4d9">REQUESTS: PM, DM, BDs, LOCKS</text>
+      <text x="520" y="34" text-anchor="middle">ctrl overlay, packet ids 26–31</text>
+      <text x="740" y="20" text-anchor="middle" fill="#d9a55f">ANSWERS</text>
+      <text x="740" y="34" text-anchor="middle">32-bit network, packet id 1</text>
+    </g>
+    <!-- lanes behind the tiles -->
+    <line x1="300" y1="345" x2="300" y2="60" stroke="#59616e" stroke-width="6"/>
+    <line x1="520" y1="300" x2="520" y2="97" stroke="#5fb4d9" stroke-width="2" marker-end="url(#up)"/>
+    <line x1="740" y1="90" x2="740" y2="293" stroke="#d9a55f" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#dn)"/>
+    <g font-size="12">
+      <!-- tiles: rows 5..2, mem, shim -->
+      <g>
+        <rect x="140" y="56" width="720" height="34" fill="#000" stroke="#3a4250"/><text x="150" y="78" fill="#e6e9ee">core 0,5</text>
+        <text x="300" y="78" text-anchor="middle" fill="#8b93a1">DMA</text><text x="520" y="78" text-anchor="middle" fill="#5fb4d9">TileControl → PM</text><text x="740" y="78" text-anchor="middle" fill="#d9a55f">Control32</text>
+      </g>
+      <g>
+        <rect x="140" y="102" width="720" height="34" fill="#000" stroke="#3a4250"/><text x="150" y="124" fill="#e6e9ee">core 0,4</text>
+        <text x="300" y="124" text-anchor="middle" fill="#8b93a1">DMA</text><text x="520" y="124" text-anchor="middle" fill="#5fb4d9">TileControl → PM</text><text x="740" y="124" text-anchor="middle" fill="#d9a55f">Control32</text>
+      </g>
+      <g>
+        <rect x="140" y="148" width="720" height="34" fill="#000" stroke="#3a4250"/><text x="150" y="170" fill="#e6e9ee">core 0,3</text>
+        <text x="300" y="170" text-anchor="middle" fill="#8b93a1">DMA</text><text x="520" y="170" text-anchor="middle" fill="#5fb4d9">TileControl → PM</text><text x="740" y="170" text-anchor="middle" fill="#d9a55f">Control32</text>
+      </g>
+      <g>
+        <rect x="140" y="194" width="720" height="34" fill="#000" stroke="#3a4250"/><text x="150" y="216" fill="#e6e9ee">core 0,2</text>
+        <text x="300" y="216" text-anchor="middle" fill="#8b93a1">DMA</text><text x="520" y="216" text-anchor="middle" fill="#5fb4d9">TileControl → PM</text><text x="740" y="216" text-anchor="middle" fill="#d9a55f">Control32</text>
+      </g>
+      <g>
+        <rect x="140" y="240" width="720" height="34" fill="#000" stroke="#3a4250"/><text x="150" y="262" fill="#e6e9ee">mem 0,1</text>
+        <text x="300" y="262" text-anchor="middle" fill="#8b93a1">DMA</text><text x="520" y="262" text-anchor="middle" fill="#5fb4d9">TileControl</text><text x="740" y="262" text-anchor="middle" fill="#d9a55f">Control32</text>
+      </g>
+      <g>
+        <rect x="140" y="300" width="720" height="44" fill="#000" stroke="#5c6575"/><text x="150" y="326" fill="#e6e9ee">shim 0,0</text>
+        <text x="300" y="320" text-anchor="middle" fill="#8b93a1">MM2S 0/1, S2MM 0</text><text x="300" y="336" text-anchor="middle" font-size="10" fill="#8b93a1">runtime sequence</text>
+        <text x="520" y="320" text-anchor="middle" fill="#5fb4d9">ctrl MM2S 0/1</text><text x="520" y="336" text-anchor="middle" font-size="10" fill="#8b93a1">DMAControl, reads the packet buffer</text>
+        <text x="740" y="320" text-anchor="middle" fill="#d9a55f">trace S2MM 0</text><text x="740" y="336" text-anchor="middle" font-size="10" fill="#8b93a1">DMATrace, token → uC</text>
+      </g>
+    </g>
+    <text x="140" y="378" font-size="11" fill="#8b93a1">Packets transport. ucdma uses no stream lane at all: the uC-DMA writes the PM words by memory-mapped writes.</text>
+  </svg>
+  </div>
+  <p class="col" style="color:var(--dim)">The lanes are separate, but other resources are shared. The control MM2S channels read the packet buffer from DDR through the same shim and NoC as the data. A core's PM takes the new bank's writes while the core runs from the other bank. That last point worked in about 40 × 1000 launches, but there is no hardware proof.</p>
+</section>
+
+<!-- ======================= Q2 ======================= -->
+<section id="q2">
+  <div class="head col"><div class="qn">Question 2</div><h2>When the mem tile or core DMA setup changes at a switch</h2></div>
+  <p class="answer col">This is handled, because only the PM is prefetched. Every warm kernel resets the DMA channels of both apps, reconciles the switches, and reloads everything else the new app needs from its init CDO.</p>
+  <div class="scroll"><table>
+    <tr><th>State</th><th>What a <code>warm</code> kernel does</th><th>Source</th></tr>
+    <tr><td>Mem/core DMA channels</td><td><code>DMA_*_Ctrl = 2</code> (reset), then <code>= 0</code> (whole word), for every channel that <code>prev</code> <i>or</i> <code>run</code> starts. The control register is found as the start-queue address − <code>kDmaCtrlToQueue</code>.</td><td><code>used_by()</code> in reset.hpp</td></tr>
+    <tr><td>Stream switches</td><td>Each switch register of prev ∪ run gets <code>run</code>'s value or 0. A register that <code>prev</code> already set to the same value is skipped (215–349 of 551–623 change, measured on 3 columns).</td><td><code>reset_switches</code></td></tr>
+    <tr><td>BDs (mem + core)</td><td>All BD writes of <code>run</code>'s CDO are written again.</td><td>load part</td></tr>
+    <tr><td>Locks</td><td>All lock init writes of <code>run</code>'s CDO are written again.</td><td>load part</td></tr>
+    <tr><td>Core DM</td><td>The DM image of <code>run</code>'s bank is written again (data, bss, the bank's jump table).</td><td>load part</td></tr>
+    <tr><td>Start</td><td>Start queues, then <code>Core_Control = 1</code>. With packets, each tile starts at the end of its own stream. The shim start queues are written only after the answer barrier.</td><td>load part</td></tr>
+    <tr><td>Core PM</td><td>Not written. It was written by the previous kernel's next_pm part.</td><td>—</td></tr>
+  </table></div>
+  <div class="col" style="display:grid;gap:12px">
+    <h3>Limits</h3>
+    <ul>
+      <li><b>The host must keep the order.</b> A warm kernel resets only what <code>prev</code> and <code>run</code> use. The ELF does not check the order: a warm kernel after the wrong kernel runs the wrong code (A × B instead of A + B, seen on the device).</li>
+      <li><b>Old state can stay behind.</b> BDs and lock values of <code>prev</code> that <code>run</code> does not write are left as they are. They are harmless only if no started channel uses them. Buffer data outside the DM image is not cleared.</li>
+      <li><b>Shim channels are not reset.</b> The runtime sequence drives them.</li>
+      <li><b>The next PM goes over the running app's control routes</b> (packets transport). Every core of the next app must have a request route in the running app. This is why <code>host_test</code> chains only apps on the same cores; the single-core vpick gets cold and rerun only.</li>
+      <li><b>The PM write and the running core share the PM.</b> The uC cannot write <code>Memory_Interleaving</code>, so the PM stays interleaved. No lost write in about 40 × 1000 launches, but there is no hardware proof that it is safe.</li>
+    </ul>
+    <p class="note"><b>Design rules that this depends on:</b> no trace; the design does not reset its own mem-tile channels (the library does); each CDO register has a class in <code>hw_gen.hpp</code>; the CDO's <code>Core_Processor_Bus</code> write must be 1.</p>
+  </div>
+</section>
+
+<!-- ======================= Q3 ======================= -->
+<section id="q3">
+  <div class="head col"><div class="qn">Question 3</div><h2>What is taken from the IRON compiler</h2></div>
+  <p class="answer col">The init CDO, the core objects with their link setup, and facts from the MLIR. aiecc's ELF, PDI and control code are not used to run anything. Its control code is used only to check the C++ sequence.</p>
+  <div class="scroll"><table>
+    <tr><th>aiecc output (in <code>project/</code>)</th><th>Used as</th><th>Package file</th></tr>
+    <tr><td class="mono">cdo_main/main_aie_cdo_init.bin</td><td>All setup writes: switches, BDs, locks, start queues. The C++ loader sorts them per tile by class.</td><td class="mono">init.cdo</td></tr>
+    <tr><td class="mono">*.o, main_core_*.bcf</td><td>Linked again with aiecc's link command (<code>xchesscc_wrapper aie4 … +l bcf</code>) at both PM bases. The ELF is turned into PM/DM blocks.</td><td class="mono">core_c_r_b0.img, _b1.img</td></tr>
+    <tr><td class="mono">input_with_symbols.mlir</td><td><code>aie.packet_flow</code> routes, with ids checked against the tile's controller_id.</td><td class="mono">manifest.txt: route</td></tr>
+    <tr><td class="mono">input_with_addresses.mlir</td><td>Cores, named buffers and locks (address, init), the trace flag.</td><td class="mono">manifest.txt: core, buffer, lock, trace</td></tr>
+    <tr><td class="mono">cdo_main/main_aie_cdo_elfs.bin</td><td>Check only: the bank 0 image must match it.</td><td>—</td></tr>
+    <tr><td class="mono">full_elf_cert.mlir.asm</td><td>Check only: the C++ runtime sequence must write the same values as the Python one (<code>checks/check_sequence</code>).</td><td>—</td></tr>
+    <tr><td class="mono">*.elf (full ELF), PDI</td><td><span class="no">Not used.</span></td><td>—</td></tr>
+  </table></div>
+  <div class="col" style="display:grid;gap:10px">
+    <h3>The one change on the IRON side</h3>
+<pre class="scroll">from launch_routes import launch_routes
+launch_routes(shim, mem, computes, col)   # in device_body, after the tiles exist</pre>
+    <p>It adds the request routes (shim control MM2S 0 → mem tile id 26, rows 2 and 3 ids 27 and 29; MM2S 1 → rows 4 and 5 ids 30 and 31). It also adds the answer routes (each tile's <code>Control32</code> → shim <code>DMATrace</code>, id 1) and their shim allocations. The ids are in one table, <code>iron/launch_plan.py</code>. The ucdma transport needs none of these routes.</p>
+  </div>
+</section>
+
+<!-- ======================= Q4 ======================= -->
+<section id="q4">
+  <div class="head col"><div class="qn">Question 4</div><h2>Software stack and how to write a runtime sequence</h2></div>
+  <p class="answer col">Python and the tools run once per design and leave a package of files. At run time the host gives launchlib a list of kernels and its runtime sequences. launchlib returns the ELF bytes, and XRT runs them.</p>
+  <div class="scroll" role="img" aria-label="Software stack in four bands: build once per design, host at run time with launchlib, XRT, and the NPU.">
+  <svg viewBox="0 0 1000 580" width="1000" height="580" style="display:block">
+    <defs>
+      <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#8b93a1"/></marker>
+    </defs>
+    <!-- bands -->
+    <g font-size="11" fill="#8b93a1">
+      <text x="16" y="44">BUILD</text><text x="16" y="60">once per</text><text x="16" y="74">design</text>
+      <text x="16" y="194">HOST</text><text x="16" y="210">launchlib,</text><text x="16" y="224">run time</text>
+      <text x="16" y="378">HOST</text><text x="16" y="394">XRT</text>
+      <text x="16" y="498">NPU</text>
+    </g>
+    <g stroke="#232830"><line x1="16" y1="138" x2="984" y2="138"/><line x1="16" y1="330" x2="984" y2="330"/><line x1="16" y1="450" x2="984" y2="450"/></g>
+    <g font-size="12">
+      <!-- build band -->
+      <rect x="130" y="36" width="180" height="62" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="142" y="60" fill="#e6e9ee">IRON design</text><text x="142" y="80" fill="#8b93a1" font-size="11">+ launch_routes()</text>
+      <rect x="340" y="36" width="160" height="62" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="352" y="60" fill="#e6e9ee">aiecc + chess</text><text x="352" y="80" fill="#8b93a1" font-size="11">project/</text>
+      <rect x="530" y="36" width="180" height="62" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="542" y="60" fill="#e6e9ee">make_package.py</text><text x="542" y="80" fill="#8b93a1" font-size="11">relink at 0x0 and 0x4000</text>
+      <rect x="740" y="36" width="244" height="62" fill="#000" stroke="#5fb4d9"/>
+      <text x="752" y="58" fill="#5fb4d9">package/&lt;app&gt;/</text><text x="752" y="76" fill="#8b93a1" font-size="11">init.cdo · core_c_r_b0/b1.img</text><text x="752" y="90" fill="#8b93a1" font-size="11">manifest.txt</text>
+      <g stroke="#8b93a1" fill="none" marker-end="url(#ar)"><line x1="310" y1="67" x2="338" y2="67"/><line x1="500" y1="67" x2="528" y2="67"/><line x1="710" y1="67" x2="738" y2="67"/></g>
+
+      <!-- host launchlib band -->
+      <rect x="130" y="160" width="180" height="58" fill="#000" stroke="#5fb4d9"/>
+      <text x="142" y="183" fill="#5fb4d9">ConfigList</text><text x="142" y="202" fill="#8b93a1" font-size="11">JSON or cold()/cycle()…</text>
+      <rect x="130" y="236" width="180" height="58" fill="#000" stroke="#5fb4d9"/>
+      <text x="142" y="259" fill="#5fb4d9">SequenceMap</text><text x="142" y="278" fill="#8b93a1" font-size="11">your sequence.hpp (Rt)</text>
+      <rect x="340" y="160" width="160" height="134" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="352" y="184" fill="#e6e9ee">launch::build()</text>
+      <text x="352" y="206" fill="#8b93a1" font-size="11">validate</text>
+      <text x="352" y="224" fill="#8b93a1" font-size="11">load_package</text>
+      <text x="352" y="242" fill="#8b93a1" font-size="11">make_transport</text>
+      <text x="352" y="260" fill="#8b93a1" font-size="11">one kernel per config</text>
+      <rect x="530" y="160" width="180" height="134" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="542" y="184" fill="#e6e9ee">KernelPipeline</text>
+      <text x="542" y="206" fill="#8b93a1" font-size="11">reset_part</text>
+      <text x="542" y="224" fill="#8b93a1" font-size="11">Transport: load, next_pm</text>
+      <text x="542" y="242" fill="#8b93a1" font-size="11">Rt: runtime sequence</text>
+      <text x="542" y="260" fill="#8b93a1" font-size="11">packets | ucdma</text>
+      <rect x="740" y="160" width="112" height="60" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="750" y="184" fill="#e6e9ee">cert::Writers</text><text x="750" y="204" fill="#8b93a1" font-size="11">ops for 6 uCs</text>
+      <rect x="872" y="160" width="112" height="60" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="882" y="184" fill="#e6e9ee">aiebu</text><text x="882" y="204" fill="#8b93a1" font-size="11">libaiebu.a</text>
+      <rect x="740" y="236" width="244" height="58" fill="#000" stroke="#5fb4d9"/>
+      <text x="752" y="259" fill="#5fb4d9">launch::Result</text><text x="752" y="278" fill="#8b93a1" font-size="11">elf · packets · kernel_names</text>
+      <g stroke="#8b93a1" fill="none" marker-end="url(#ar)">
+        <line x1="310" y1="189" x2="338" y2="189"/><line x1="310" y1="265" x2="338" y2="265"/>
+        <line x1="500" y1="227" x2="528" y2="227"/>
+        <line x1="710" y1="190" x2="738" y2="190"/><line x1="852" y1="190" x2="870" y2="190"/>
+        <line x1="928" y1="220" x2="928" y2="234"/>
+        <polyline points="862,98 862,122 420,122 420,158"/>
+      </g>
+      <text x="610" y="116" fill="#8b93a1" font-size="11">read at run time</text>
+
+      <!-- XRT band -->
+      <rect x="130" y="352" width="150" height="62" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="142" y="376" fill="#e6e9ee">xrt::elf</text><text x="142" y="396" fill="#8b93a1" font-size="11">from r.elf bytes</text>
+      <rect x="300" y="352" width="160" height="62" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="312" y="376" fill="#e6e9ee">xrt::hw_context</text><text x="312" y="396" fill="#8b93a1" font-size="11">one per ELF</text>
+      <rect x="480" y="352" width="180" height="62" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="492" y="376" fill="#e6e9ee">xrt::ext::kernel</text><text x="492" y="396" fill="#8b93a1" font-size="11">"main:&lt;name&gt;" per config</text>
+      <rect x="680" y="352" width="160" height="62" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="692" y="376" fill="#e6e9ee">xrt::run</text><text x="692" y="396" fill="#8b93a1" font-size="11">A, B, C · arg 4 = packets</text>
+      <rect x="860" y="352" width="124" height="62" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="872" y="376" fill="#e6e9ee">xrt::runlist</text><text x="872" y="396" fill="#8b93a1" font-size="11">the chain</text>
+      <g stroke="#8b93a1" fill="none" marker-end="url(#ar)">
+        <polyline points="862,294 862,314 205,314 205,350"/>
+        <line x1="280" y1="383" x2="298" y2="383"/><line x1="460" y1="383" x2="478" y2="383"/>
+        <line x1="660" y1="383" x2="678" y2="383"/><line x1="840" y1="383" x2="858" y2="383"/>
+        <polyline points="922,414 922,436 290,436 290,470"/>
+      </g>
+
+      <!-- NPU band -->
+      <rect x="130" y="472" width="320" height="76" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="142" y="496" fill="#e6e9ee">uC 0…5 run the kernel's pages</text>
+      <text x="142" y="516" fill="#8b93a1" font-size="11">reset → load → next_pm → sequence → wait</text>
+      <text x="142" y="534" fill="#8b93a1" font-size="11">barriers rb0…rb3 join the uCs</text>
+      <rect x="480" y="472" width="250" height="76" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="492" y="496" fill="#e6e9ee">shim · mem · core tiles</text>
+      <text x="492" y="516" fill="#8b93a1" font-size="11">PM bank 0 | PM bank 1</text>
+      <text x="492" y="534" fill="#8b93a1" font-size="11">DM, BDs, locks, switches</text>
+      <rect x="760" y="472" width="224" height="76" fill="#0b0d11" stroke="#3a4250"/>
+      <text x="772" y="496" fill="#e6e9ee">DDR</text>
+      <text x="772" y="516" fill="#8b93a1" font-size="11">A, B, C buffers</text>
+      <text x="772" y="534" fill="#8b93a1" font-size="11">packet buffer (PM, DM, BD words)</text>
+      <g stroke="#8b93a1" fill="none" marker-end="url(#ar)"><line x1="450" y1="510" x2="478" y2="510"/><line x1="758" y1="510" x2="732" y2="510"/></g>
+    </g>
+    <text x="130" y="572" font-size="11" fill="#8b93a1">Blue outline = what you write or get back. Grey = done for you.</text>
+  </svg>
+  </div>
+
+  <div class="lbl">One kernel, by kind (<code>KernelPipeline::build_kernel</code>)</div>
+  <div class="scroll"><table>
+    <tr><th>Kind</th><th>reset</th><th>load</th><th>load own PM</th><th>next_pm</th><th>sequence</th><th>Default name</th></tr>
+    <tr><td>reset</td><td>whole array</td><td></td><td></td><td></td><td></td><td class="mono">reset</td></tr>
+    <tr><td>cold</td><td>whole array</td><td class="x">x</td><td class="x">x</td><td></td><td class="x">x</td><td class="mono">cold_&lt;app&gt;</td></tr>
+    <tr><td>chain_start</td><td>whole array</td><td class="x">x</td><td class="x">x</td><td class="x">x</td><td class="x">x</td><td class="mono">cold_&lt;run&gt;_b&lt;bank&gt;_prep_&lt;next&gt;</td></tr>
+    <tr><td>warm</td><td>prev + run only</td><td class="x">x</td><td></td><td class="x">x</td><td class="x">x</td><td class="mono">&lt;prev&gt;_then_&lt;run&gt;_b&lt;bank&gt;_prep_&lt;next&gt;</td></tr>
+    <tr><td>rerun</td><td></td><td></td><td></td><td></td><td class="x">x</td><td class="mono">rerun_&lt;app&gt;</td></tr>
+  </table></div>
+
+  <div class="two">
+    <div>
+      <div class="lbl">Host: register the files and run</div>
+<pre class="scroll">launch::SequenceMap seqs = {{"vadd", vadd_sequence},
+                            {"vmul", vmul_sequence}};
+launch::ConfigList list{"pkg", launch::Transport::packets,
+                        {launch::reset()}};
+for (auto &c : launch::cycle({"vadd", "vmul"}))
+  list.configs.push_back(c);
+
+launch::Result r = launch::build(list, seqs);
+// r.elf, r.packets (arg r.packet_arg = 4), r.kernel_names
+
+std::istringstream is(std::string(r.elf.begin(), r.elf.end()));
+xrt::elf elf{is};
+xrt::hw_context ctx(device, elf);
+xrt::kernel k = xrt::ext::kernel(ctx, r.kernel_names[i]);
+xrt::run run(k);
+run.set_arg(0, a); run.set_arg(1, b); run.set_arg(2, c);
+run.set_arg(*r.packet_arg, packet_bo);  // copy of r.packets
+xrt::runlist rl(ctx); rl.add(run); rl.execute(); rl.wait();</pre>
+    </div>
+    <div>
+      <div class="lbl">Runtime sequence: the Python calls, in C++</div>
+<pre class="scroll">constexpr ShimChannel A{0, DmaDir::mm2s, 0},
+                      B{0, DmaDir::mm2s, 1},
+                      C{0, DmaDir::s2mm, 0};
+
+inline void vadd_sequence(launch::Rt &rt) {
+  rt.npu_dma_memcpy_nd({.metadata = A, .bd_id = 0,
+      .mem = Arg{0, sizeof(float)},      // arg index, element bytes
+      .offsets = {0,0,0,0}, .sizes = {1,1,1,1024},
+      .strides = {0,0,0,1}, .issue_token = false});
+  /* B: bd 1, arg 1.  C: bd 2, arg 2, issue_token = true */
+  rt.npu_dma_wait(C);
+}</pre>
+      <p>Other calls: <code>npu_rtp_write("buf", i, v)</code>, <code>set_lock_value("lock", v)</code> (by <code>sym_name</code> from the manifest), <code>lock_acquire</code>/<code>lock_release</code>, <code>npu_push_bd</code>, <code>Memcpy{.push = false}</code>, <code>npu_write32</code>/<code>npu_maskwrite32</code>, and <code>READ_32</code>/<code>WRITE_32_D</code> through <code>npu_uc_bundle</code>. <code>rt/actions.hpp</code> has helpers such as <code>rtp_write_bd_address</code> and <code>npu_addr_to_addr</code>.</p>
+    </div>
+  </div>
+  <p class="col">To add a design: write its sequence and one line in <code>sequences()</code>, then run <code>make package DESIGNS="… myop"</code>. That links both banks and checks the sequence against aiecc's control code. Then put the app in a list.</p>
+</section>
+
+<!-- ======================= Q5 ======================= -->
+<section id="q5">
+  <div class="head col"><div class="qn">Question 5</div><h2>What can change without a new hw_context</h2></div>
+  <p class="answer col">One ELF gives one hw_context. Whatever is a constant in the ELF is fixed for that context. Only the kernel arguments and the launch order are free.</p>
+  <div class="two">
+    <div>
+      <div class="lbl ok">Free, same hw_context</div>
+      <ul>
+        <li>Which kernels run, and in which order. A <code>warm</code> kernel must follow its <code>prev</code>; reset, cold and chain_start can follow anything.</li>
+        <li>The buffer arguments (A, B, C, …): <code>APPLY_OFFSET_57</code> patches their addresses at each dispatch.</li>
+        <li>The contents of the packet buffer (argument 4), as long as the layout and the stream lengths stay the same. This is possible because the PM, DM, BD and lock words are read from it at run time. It is not used or tested.</li>
+        <li>Data an app computes on, and data that the uC or a core reads from a buffer at run time (the vpick designs).</li>
+      </ul>
+    </div>
+    <div>
+      <div class="lbl no">Fixed, needs a new ELF and hw_context</div>
+      <ul>
+        <li>The set of apps and configurations (kinds, banks, prev/next).</li>
+        <li>The runtime sequence: sizes, strides, BD ids, channels, RTP values, lock values.</li>
+        <li>The PM code of an app with the ucdma transport (its data is in the ELF).</li>
+        <li>The number of kernel arguments.</li>
+      </ul>
+      <p>Making the ELF takes about 50–100 ms (aiebu 7–30 ms of that). The main cost of a change is the new <code>xrt::hw_context</code> in XRT. A second hw_context open on the NPU makes the ucdma chain time out.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ======================= Q6 ======================= -->
+<section id="q6">
+  <div class="head col"><div class="qn">Question 6</div><h2>Compared with flm-aie-next</h2></div>
+  <p class="answer col">Both build the control ELF on the host. flm-aie-next writes the whole array image again with <code>LOAD_PDI</code> at each stage. launchlib writes its own load and hides the PM, which is most of an image, behind the previous app.</p>
+  <div class="scroll"><table>
+    <tr><th></th><th>flm-aie-next (npu_utils)</th><th>aie4-launchlib</th></tr>
+    <tr><td>Image from aiecc</td><td>The CERT <code>.asm</code> of an <code>aie.device</code> (needs a <code>@main</code> with <code>aiex.configure</code>)</td><td>init CDO + relinked core images + manifest</td></tr>
+    <tr><td>Load an app</td><td><code>LOAD_PDI</code>: PM, DM, locks, BDs, queues, routes again each time</td><td>Own load: DM, BDs, locks, queues; PM only on cold/chain_start</td></tr>
+    <tr><td>PM</td><td>Written in the stage's critical path (PM is about 99% of an image)</td><td>Written into the other bank during the previous runtime sequence</td></tr>
+    <tr><td>PM limit per core</td><td>32 KB</td><td>16 KB (one bank)</td></tr>
+    <tr><td>Same app again</td><td>The firmware skips a load with the same id as the last one</td><td><code>rerun</code>: sequence only</td></tr>
+    <tr><td>Clean-up between apps</td><td>Hand-over at the end of a stage: reset mem-tile channels and the routes of every tile used (about 83 ns a write, about 64 µs for 12 cores)</td><td>At the start of the next kernel: DMA ctrl and switch diff, by uC-DMA</td></tr>
+    <tr><td>Unit of dispatch</td><td>One sequence with many load_pdi stages</td><td>One app per kernel; a chain is an <code>xrt::runlist</code></td></tr>
+    <tr><td>uCs</td><td>uC 0 (engine); optional one uC per column</td><td>6 uCs split by tile, barriers rb0–rb3</td></tr>
+    <tr><td>ELF writer</td><td>Own encoder, no aiebu (FLM_DLL branch uses aiebu)</td><td>aiebu (<code>libaiebu.a</code>)</td></tr>
+    <tr><td>Runtime sequence</td><td><code>npu_sequence</code> with <code>ShimTransfer</code>; column scheduler</td><td><code>launch::Rt</code> with aiex.py names, checked against aiecc</td></tr>
+    <tr><td>Extra routes in the design</td><td>Control32 → Controller32</td><td>Control-packet request and answer routes (<code>launch_routes</code>)</td></tr>
+    <tr><td>Measured time</td><td>0.5 µs per KB of image; 31–43 µs per stage for a 1-core image; 23–192 µs to load 12 cores</td><td>Per launch: chain 18.2 µs (packets) / 34.9 µs (ucdma); rerun 7–10 µs; empty-launch floor about 12 µs</td></tr>
+  </table></div>
+  <div class="col" style="display:grid;gap:10px">
+    <p class="note"><b>Before reuse for the Qwen kernels:</b> the 16 KB per bank limit is the first thing to check. A kernel that needs more than half the PM cannot use the ping-pong. Also, the next app must be reachable over the current app's control routes.</p>
+    <p>The launchlib times come from its HANDOVER (2026-10-26). Its documents disagree on whether those designs used one column or three; the current designs use 3 columns × 4 cores.</p>
+  </div>
+</section>
+
+<footer class="col">Sources: <code>launchlib/README.md</code>, <code>HANDOVER.md</code>, <code>include/launch/{kernel,transport,formats}</code>, <code>tools/make_package.py</code>, <code>iron/</code>, <code>pm_runtime_load_singletile/host_test</code>; flm-aie-next <code>docs/load_pdi.html</code>, <code>docs/elf_workflow.html</code>. Read 2026-10-28.</footer>
+</div>

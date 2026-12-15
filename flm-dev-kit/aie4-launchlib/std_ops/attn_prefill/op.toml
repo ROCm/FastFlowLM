@@ -1,0 +1,87 @@
+# attn_prefill/op.toml -- active manifest for op family attn_prefill.
+
+[op]
+name = "attn_prefill"
+default_design = "bf16"
+default_pkg = "attn_prefill"
+
+[designs.bf16]
+namespace = "attn_prefill_row"
+programs = ["attn_prefill_row"]
+kernels = ["attn_prefill_row"]
+seq = "host/attn_prefill_seq.hpp"
+config = "config.toml"
+tests = ["test_attn_prefill_row"]
+default_config_test_ops = ["qk_norm_rope"]
+trace_program = "attn_prefill_row"
+trace_host = "trace_attn_prefill"
+trace_toml = "trace.toml"
+[designs.bf16.io]
+in = { hdr = "int32", q = "bf16", gate = "bf16", k = "bf16", v = "bf16" }
+out = { out = "bf16" }
+inout = { scratch = "bf16" }
+notes = "prefill(L, cap, kv_rows, gate_stride, hdr, q, gate, k, v, scratch, out). gate is a strided view of the qkv rows (HAS_GATE only). scratch holds V^T blocks and a dump area."
+[[designs.bf16.combo]]
+name = "default"
+types = { hdr = "int32", q = "bf16", gate = "bf16", k = "bf16", v = "bf16", out = "bf16", scratch = "bf16" }
+mode = ""
+program = "attn_prefill_row"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+namespace = "attn_prefill_mx"
+programs = ["attn_prefill_mx", "attn_prefill_mx_s"]
+kernels = ["attn_prefill_mx", "attn_prefill_mx_s"]
+seq = "host/attn_prefill_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_attn_prefill_mx"]
+default_config_test_ops = ["qk_norm_rope_mxint8"]
+trace_program = "attn_prefill_mx"
+trace_host = "trace_attn_prefill_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.io]
+in = { hdr = "int32", q = "mx33", gate = "mx33", k = "mx33", v = "mx33" }
+out = { out = "mx33" }
+inout = { scratch = "bf16" }
+notes = "Two images selected by L: attn_prefill_mx_s (short L, 1-phase direct MX33 K/V) and attn_prefill_mx (V^T dequantized once to scratch across all 12 cores, K streamed directly as MX33)."
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { hdr = "int32", q = "mx33", gate = "mx33", k = "mx33", v = "mx33", out = "mx33", scratch = "bf16" }
+mode = ""
+program = "attn_prefill_mx"
+api = "metadata"
+status = "general"
+
+[presets.attn_prefill]
+design = "bf16"
+config = "config.toml"
+
+[presets.attn_prefill_mxint8]
+design = "mxint8"
+config = "config.toml"
+
+[designs.q8_1]
+namespace = "attn_prefill_q8"
+programs = ["attn_prefill_q8"]
+kernels = ["attn_prefill_q8"]
+seq = "host/attn_prefill_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_attn_prefill_q8"]
+default_config_test_ops = ["qk_norm_rope_q8_1"]
+[designs.q8_1.io]
+in = { hdr = "int32", q = "q8_1", gate = "q8_1", k = "q8_1", v = "q8_1" }
+out = { out = "q8_1" }
+inout = { scratch = "bf16" }
+notes = "Single Q8_1 prefill image: Phase 1 dequantizes Q8_1 K and transposes Q8_1 V into interleaved bf16 pairs in scratch; Phase 2 streams bf16 K/V^T through asm_row/attn_asm.s + fin_asm.s and outputs Q8_1."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { hdr = "int32", q = "q8_1", gate = "q8_1", k = "q8_1", v = "q8_1", out = "q8_1", scratch = "bf16" }
+mode = ""
+program = "attn_prefill_q8"
+api = "metadata"
+status = "general"
+
+[presets.attn_prefill_q8_1]
+design = "q8_1"
+config = "config.toml"

@@ -1,0 +1,6 @@
+# rms_add q8_1 with r = "q8_1"
+D = 2048
+EPS = 1e-6
+
+[io]
+r = "q8_1"

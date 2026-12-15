@@ -1,0 +1,133 @@
+{
+ "schema_version": 1,
+ "arch": "aie4",
+ "units": [
+  {
+   "tile": "0,2",
+   "kind": "core",
+   "mode": "execution",
+   "packet_id": 16,
+   "start": "BROADCAST_3",
+   "stop": "BROADCAST_4",
+   "events": []
+  },
+  {
+   "tile": "0,2",
+   "kind": "mem",
+   "mode": "event-time",
+   "packet_id": 17,
+   "start": "BROADCAST_3",
+   "stop": "BROADCAST_4",
+   "events": [
+    "PC_0",
+    "PC_1",
+    "LOCK_STALL",
+    "STREAM_STALL",
+    "MEMORY_STALL",
+    "INSTR_LOCK_ACQUIRE_REQ",
+    "INSTR_MATRIX",
+    "INSTR_VECTOR"
+   ]
+  },
+  {
+   "tile": "0,3",
+   "kind": "core",
+   "mode": "execution",
+   "packet_id": 18,
+   "start": "BROADCAST_3",
+   "stop": "BROADCAST_4",
+   "events": []
+  },
+  {
+   "tile": "0,3",
+   "kind": "mem",
+   "mode": "event-time",
+   "packet_id": 19,
+   "start": "BROADCAST_3",
+   "stop": "BROADCAST_4",
+   "events": [
+    "PC_0",
+    "PC_1",
+    "LOCK_STALL",
+    "STREAM_STALL",
+    "MEMORY_STALL",
+    "INSTR_LOCK_ACQUIRE_REQ",
+    "INSTR_MATRIX",
+    "INSTR_VECTOR"
+   ]
+  },
+  {
+   "tile": "0,4",
+   "kind": "core",
+   "mode": "execution",
+   "packet_id": 20,
+   "start": "BROADCAST_3",
+   "stop": "BROADCAST_4",
+   "events": []
+  },
+  {
+   "tile": "0,4",
+   "kind": "mem",
+   "mode": "event-time",
+   "packet_id": 21,
+   "start": "BROADCAST_3",
+   "stop": "BROADCAST_4",
+   "events": [
+    "PC_0",
+    "PC_1",
+    "LOCK_STALL",
+    "STREAM_STALL",
+    "MEMORY_STALL",
+    "INSTR_LOCK_ACQUIRE_REQ",
+    "INSTR_MATRIX",
+    "INSTR_VECTOR"
+   ]
+  },
+  {
+   "tile": "0,5",
+   "kind": "core",
+   "mode": "execution",
+   "packet_id": 22,
+   "start": "BROADCAST_3",
+   "stop": "BROADCAST_4",
+   "events": []
+  },
+  {
+   "tile": "0,5",
+   "kind": "mem",
+   "mode": "event-time",
+   "packet_id": 23,
+   "start": "BROADCAST_3",
+   "stop": "BROADCAST_4",
+   "events": [
+    "PC_0",
+    "PC_1",
+    "LOCK_STALL",
+    "STREAM_STALL",
+    "MEMORY_STALL",
+    "INSTR_LOCK_ACQUIRE_REQ",
+    "INSTR_MATRIX",
+    "INSTR_VECTOR"
+   ]
+  },
+  {
+   "tile": "0,1",
+   "kind": "memtile",
+   "mode": "event-time",
+   "packet_id": 24,
+   "start": "BROADCAST_3",
+   "stop": "BROADCAST_4",
+   "events": [
+    "DMA_S2MM_SEL0_START_TASK",
+    "DMA_S2MM_SEL0_FINISHED_BD",
+    "DMA_S2MM_SEL0_STALLED_LOCK",
+    "DMA_S2MM_SEL0_STREAM_STARVATION",
+    "DMA_MM2S_SEL0_START_TASK",
+    "DMA_MM2S_SEL0_FINISHED_BD",
+    "DMA_MM2S_SEL0_STALLED_LOCK",
+    "DMA_MM2S_SEL0_STREAM_BACKPRESSURE"
+   ]
+  }
+ ],
+ "pc_events": []
+}

@@ -1,0 +1,189 @@
+# rms_add/op.toml -- active manifest for op family rms_add.
+
+[op]
+name = "rms_add"
+default_design = "bf16"
+default_pkg = "rms_add"
+
+[designs.bf16]
+programs = ["rms_add"]
+kernels = ["rms_add"]
+seq = "host/rms_add_seq.hpp"
+config = "config.toml"
+tests = ["test_rms_add"]
+trace_program = "rms_add"
+trace_host = "trace_rms_add"
+trace_toml = "trace.toml"
+[designs.bf16.asms]
+rms_add = ["kernel/asm/ra_bf16.s"]
+[designs.bf16.io]
+in = { x = "bf16", r = "bf16|none", scale = "none|bf16_word", w = "bf16" }
+out = { y = "bf16", out_h = "bf16|none" }
+notes = "sequence(L, x, r, w, y, h) or 5-arg sequence(L, x, r, w, yh). out_h = none skips writing h."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", r = "bf16", scale = "none", w = "bf16", y = "bf16", out_h = "bf16" }
+mode = ""
+program = "rms_add"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "no_h"
+types = { x = "bf16", r = "bf16", scale = "none", w = "bf16", y = "bf16", out_h = "none" }
+mode = "out_h=none"
+program = "rms_add"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "r_none"
+types = { x = "bf16", r = "none", scale = "none", w = "bf16", y = "bf16", out_h = "none" }
+mode = "r=none,GROUPS>=1"
+program = "rms_add"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "scale_bf16_word"
+types = { x = "bf16", r = "bf16", scale = "bf16_word", w = "bf16", y = "bf16", out_h = "bf16" }
+mode = "scale=bf16_word,GROUPS>=1"
+program = "rms_add"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "scale_bf16_word_no_h"
+types = { x = "bf16", r = "bf16", scale = "bf16_word", w = "bf16", y = "bf16", out_h = "none" }
+mode = "scale=bf16_word,out_h=none"
+program = "rms_add"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+namespace = "rms_add_mxint8"
+programs = ["rms_add_mxint8"]
+kernels = ["rms_add_mxint8"]
+seq = "host/rms_add_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_rms_add_mxint8"]
+trace_program = "rms_add_mxint8"
+trace_host = "trace_rms_add_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.asms]
+rms_add_mxint8 = ["kernel/asm/ra_bf16.s"]
+[designs.mxint8.io]
+in = { x = "bf16", r = "bf16|mx33|none", scale = "none|bf16_word", w = "bf16" }
+out = { y = "mx33", out_h = "bf16|none", yh = "none|yh_mx33" }
+notes = "sequence(L, x, r, w, y, h) or 5-arg sequence(L, x, r, w, yh). r is bf16 or mx33; out_h is bf16 or none; yh is yh_mx33 for 5-arg packed [y | h]."
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { x = "bf16", r = "bf16", scale = "none", w = "bf16", y = "mx33", out_h = "bf16", yh = "-" }
+mode = ""
+program = "rms_add_mxint8"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_yh"
+types = { x = "bf16", r = "bf16", scale = "none", w = "bf16", y = "-", out_h = "-", yh = "yh_mx33" }
+mode = "5-arg"
+program = "rms_add_mxint8"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_r_mx33"
+types = { x = "bf16", r = "mx33", scale = "none", w = "bf16", y = "mx33", out_h = "bf16", yh = "-" }
+mode = "r=mx33"
+program = "rms_add_mxint8"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_no_h"
+types = { x = "bf16", r = "bf16", scale = "none", w = "bf16", y = "mx33", out_h = "none", yh = "-" }
+mode = "out_h=none"
+program = "rms_add_mxint8"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_r_mx33_no_h"
+types = { x = "bf16", r = "mx33", scale = "none", w = "bf16", y = "mx33", out_h = "none", yh = "-" }
+mode = "r=mx33,out_h=none"
+program = "rms_add_mxint8"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_r_none"
+types = { x = "bf16", r = "none", scale = "none", w = "bf16", y = "mx33", out_h = "none", yh = "-" }
+mode = "r=none,GROUPS>=1"
+program = "rms_add_mxint8"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_scale_bf16_word"
+types = { x = "bf16", r = "bf16", scale = "bf16_word", w = "bf16", y = "mx33", out_h = "bf16", yh = "-" }
+mode = "scale=bf16_word,GROUPS>=1"
+program = "rms_add_mxint8"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_scale_rmx33"
+types = { x = "bf16", r = "mx33", scale = "bf16_word", w = "bf16", y = "mx33", out_h = "bf16", yh = "-" }
+mode = "r=mx33,scale=bf16_word,GROUPS>=1"
+program = "rms_add_mxint8"
+api = "metadata"
+status = "general"
+
+[presets.rms_add]
+design = "bf16"
+config = "config.toml"
+
+[presets.rms_add_mxint8]
+design = "mxint8"
+config = "config.toml"
+
+[designs.q8_1]
+namespace = "rms_add_q8_1"
+programs = ["rms_add_q8_1"]
+kernels = ["rms_add_q8_1"]
+seq = "host/rms_add_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_rms_add_q8_1"]
+[designs.q8_1.io]
+in = { x = "bf16", r = "bf16|q8_1", w = "bf16" }
+out = { y = "q8_1", out_h = "bf16|none", yh = "none|yh_q8_1" }
+notes = "sequence(L, x, r, w, y, h) or 5-arg sequence(L, x, r, w, yh). r is bf16 or q8_1; out_h is bf16 or none; yh is yh_q8_1 for 5-arg packed [y | h]."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { x = "bf16", r = "bf16", w = "bf16", y = "q8_1", out_h = "bf16", yh = "-" }
+mode = ""
+program = "rms_add_q8_1"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_yh"
+types = { x = "bf16", r = "bf16", w = "bf16", y = "-", out_h = "-", yh = "yh_q8_1" }
+mode = "5-arg"
+program = "rms_add_q8_1"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_r_q8_1"
+types = { x = "bf16", r = "q8_1", w = "bf16", y = "q8_1", out_h = "bf16", yh = "-" }
+mode = "r=q8_1"
+program = "rms_add_q8_1"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_no_h"
+types = { x = "bf16", r = "bf16", w = "bf16", y = "q8_1", out_h = "none", yh = "-" }
+mode = "out_h=none"
+program = "rms_add_q8_1"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_r_q8_1_no_h"
+types = { x = "bf16", r = "q8_1", w = "bf16", y = "q8_1", out_h = "none", yh = "-" }
+mode = "r=q8_1,out_h=none"
+program = "rms_add_q8_1"
+api = "metadata"
+status = "general"
+
+[presets.rms_add_q8_1]
+design = "q8_1"
+config = "config.toml"

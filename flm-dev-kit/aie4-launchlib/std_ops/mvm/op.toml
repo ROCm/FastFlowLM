@@ -1,0 +1,231 @@
+# mvm/op.toml -- active manifest for op family mvm.
+
+[op]
+name = "mvm"
+default_design = "bf16"
+default_pkg = "mvm"
+
+[designs.bf16]
+programs = ["mvm", "mvm_glu"]
+kernels = ["mvm", "mvm_glu"]
+seq = "host/mvm_seq.hpp"
+config = "config.toml"
+tests = ["test_mvm", "test_mvm_norm"]
+test_ops = ["rms_add"]
+trace_program = "mvm"
+trace_host = "trace_mvm"
+trace_toml = "trace.toml"
+[designs.bf16.asms]
+mvm = ["kernel/asm/q4k_groups.s"]
+mvm_glu = ["kernel/asm/q4k_groups.s"]
+[designs.bf16.io]
+in = { x = "bf16", w = "q4k", h = "bf16", add = "bf16", gamma = "bf16" }
+out = { y = "bf16", xh = "bf16" }
+notes = "metadata(K, x, segs, act), Segment{w, y, M}: w and y repeat for each segment. mvm_glu: y has M/2. norm_metadata adds h, add, gamma (bf16 in) and xh (bf16 out, [x | h + add])."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", w = "q4k", h = "-", add = "-", gamma = "-", y = "bf16", xh = "-" }
+mode = ""
+program = "mvm mvm_glu"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "norm"
+types = { x = "-", w = "q4k", h = "bf16", add = "bf16", gamma = "bf16", y = "bf16", xh = "bf16" }
+mode = ""
+program = "mvm mvm_glu"
+api = "norm_metadata"
+status = "general"
+
+[designs.bf16w]
+namespace = "mvm_bf16w"
+programs = ["mvm_bf16w", "mvm_bf16w_glu"]
+kernels = ["mvm_bf16w", "mvm_bf16w_glu"]
+seq = "host/mvm_bf16w_seq.hpp"
+config = "config.toml"
+tests = ["test_mvm_bf16w"]
+test_ops = ["rms_add"]
+[designs.bf16w.io]
+in = { x = "bf16", w = "mm_wb", h = "bf16", add = "bf16", gamma = "bf16" }
+out = { y = "bf16", xh = "bf16" }
+notes = "The calls of design bf16 (mvm_bf16w::metadata, norm_metadata, Segment) with bf16 W in mm's packed layout, empty head block (mm::pack_rows(K, dst, w, nullptr, 0, M), K % 128 == 0; GLU: mm::pack_glu_rows). K a multiple of 128, at most X_K (X_K may exceed 3 D)."
+[[designs.bf16w.combo]]
+name = "bf16w_default"
+types = { x = "bf16", w = "mm_wb", h = "-", add = "-", gamma = "-", y = "bf16", xh = "-" }
+mode = ""
+program = "mvm_bf16w mvm_bf16w_glu"
+api = "metadata"
+status = "general"
+[[designs.bf16w.combo]]
+name = "bf16w_norm"
+types = { x = "-", w = "mm_wb", h = "bf16", add = "bf16", gamma = "bf16", y = "bf16", xh = "bf16" }
+mode = ""
+program = "mvm_bf16w mvm_bf16w_glu"
+api = "norm_metadata"
+status = "general"
+
+[designs.q8w]
+namespace = "mvm_q8w"
+programs = ["mvm_q8w", "mvm_q8w_glu"]
+kernels = ["mvm_q8w", "mvm_q8w_glu"]
+seq = "host/mvm_q8w_seq.hpp"
+config = "config.toml"
+tests = ["test_mvm_q8w"]
+test_ops = ["rms_add"]
+[designs.q8w.asms]
+mvm_q8w = ["kernel/asm/q8_blocks.s"]
+mvm_q8w_glu = ["kernel/asm/q8_blocks.s"]
+[designs.q8w.io]
+in = { x = "bf16", w = "q8w", h = "bf16", add = "bf16", gamma = "bf16" }
+out = { y = "bf16", xh = "bf16" }
+notes = "The calls of design bf16 (mvm_q8w::metadata, norm_metadata, Segment) with Q8_0 W in the packed chunks of mvm_q8w::pack_rows / pack_glu_rows (64 rows x 256 k = 17408 B: d fp16 [8][64], q int8 [8][64][32]; the bytes dqmm q8w reads). K a multiple of 256, at most X_K; M a multiple of 256."
+[[designs.q8w.combo]]
+name = "q8w_default"
+types = { x = "bf16", w = "q8w", h = "-", add = "-", gamma = "-", y = "bf16", xh = "-" }
+mode = ""
+program = "mvm_q8w mvm_q8w_glu"
+api = "metadata"
+status = "general"
+[[designs.q8w.combo]]
+name = "q8w_norm"
+types = { x = "-", w = "q8w", h = "bf16", add = "bf16", gamma = "bf16", y = "bf16", xh = "bf16" }
+mode = ""
+program = "mvm_q8w mvm_q8w_glu"
+api = "norm_metadata"
+status = "general"
+
+
+[designs.mxw]
+namespace = "mvm_mxw"
+programs = ["mvm_mxw", "mvm_mxw_glu"]
+kernels = ["mvm_mxw", "mvm_mxw_glu"]
+seq = "host/mvm_mxw_seq.hpp"
+config = "config.toml"
+tests = ["test_mvm_mxw"]
+test_ops = ["rms_add", "rms_add_mxint8"]
+[designs.mxw.io]
+in = { x = "bf16", w = "mx33", h = "bf16", add = "bf16", gamma = "bf16" }
+out = { y = "bf16", xh = "bf16" }
+notes = "The calls of design q8w (mvm_mxw::metadata, norm_metadata, Segment) with MX33 W in the packed tiles of mvm_mxw::pack_rows / pack_glu_rows ([M / 64][K / 256][kp 2][n 64][132 B], 16896 B a tile; the bytes dqmm mxw reads). x is made MX33 on the cores (norm mode: rms_add mxint8's y at L = 1). K a multiple of 256, at most X_K; M a multiple of 256."
+[[designs.mxw.combo]]
+name = "mxw_default"
+types = { x = "bf16", w = "mx33", h = "-", add = "-", gamma = "-", y = "bf16", xh = "-" }
+mode = ""
+program = "mvm_mxw mvm_mxw_glu"
+api = "metadata"
+status = "general"
+[[designs.mxw.combo]]
+name = "mxw_norm"
+types = { x = "-", w = "mx33", h = "bf16", add = "bf16", gamma = "bf16", y = "bf16", xh = "bf16" }
+mode = ""
+program = "mvm_mxw mvm_mxw_glu"
+api = "norm_metadata"
+status = "general"
+
+[presets.mvm]
+design = "bf16"
+config = "config.toml"
+
+[presets.mvm_bf16w]
+design = "bf16w"
+config = "config.toml"
+
+[presets.mvm_q8w]
+design = "q8w"
+config = "config.toml"
+
+[presets.mvm_mxw]
+design = "mxw"
+config = "config.toml"
+
+[designs.dot_bf16]
+namespace = "mvm_dot"
+programs = ["mvm_dot"]
+kernels = ["mvm_dot"]
+seq = "host/mvm_dot_seq.hpp"
+config = "config_dot.toml"
+tests = ["test_mvm_dot"]
+[designs.dot_bf16.io]
+in = { x = "bf16", w = "bf16" }
+out = { out = "bf16_word|bf16" }
+notes = "Dedicated L=1 small/general-(K, N) BF16-W projection: out [N] bf16_word or packed bf16."
+[[designs.dot_bf16.combo]]
+name = "default"
+types = { x = "bf16", w = "bf16", out = "bf16_word" }
+mode = ""
+program = "mvm_dot"
+api = "metadata"
+status = "general"
+[[designs.dot_bf16.combo]]
+name = "out_bf16"
+types = { x = "bf16", w = "bf16", out = "bf16" }
+mode = "out=bf16"
+program = "mvm_dot"
+api = "metadata"
+status = "general"
+
+[designs.dot_mxint8]
+namespace = "mvm_dot_mxint8"
+programs = ["mvm_dot_mxint8"]
+kernels = ["mvm_dot_mxint8"]
+seq = "host/mvm_dot_mxint8_seq.hpp"
+config = "config_dot.toml"
+tests = ["test_mvm_dot_mxint8"]
+[designs.dot_mxint8.asms]
+mvm_dot_mxint8 = ["kernel/asm/vd_dot_mx33.s"]
+[designs.dot_mxint8.io]
+in = { x = "mx33", w = "bf16" }
+out = { out = "bf16_word|bf16" }
+notes = "Dedicated L=1 small/general-(K, N) MX33-x BF16-W projection: out [N] bf16_word or packed bf16."
+[[designs.dot_mxint8.combo]]
+name = "default"
+types = { x = "mx33", w = "bf16", out = "bf16_word" }
+mode = ""
+program = "mvm_dot_mxint8"
+api = "metadata"
+status = "general"
+[[designs.dot_mxint8.combo]]
+name = "out_bf16"
+types = { x = "mx33", w = "bf16", out = "bf16" }
+mode = "out=bf16"
+program = "mvm_dot_mxint8"
+api = "metadata"
+status = "general"
+
+[designs.dot_q8_1]
+namespace = "mvm_dot_q8_1"
+programs = ["mvm_dot_q8_1"]
+kernels = ["mvm_dot_q8_1"]
+seq = "host/mvm_dot_q8_1_seq.hpp"
+config = "config_dot.toml"
+tests = ["test_mvm_dot_q8_1"]
+[designs.dot_q8_1.io]
+in = { x = "q8_1", w = "bf16" }
+out = { out = "bf16_word|bf16" }
+notes = "Dedicated L=1 small/general-(K, N) Q8_1-x BF16-W projection: out [N] bf16_word or packed bf16."
+[[designs.dot_q8_1.combo]]
+name = "default"
+types = { x = "q8_1", w = "bf16", out = "bf16_word" }
+mode = ""
+program = "mvm_dot_q8_1"
+api = "metadata"
+status = "general"
+[[designs.dot_q8_1.combo]]
+name = "out_bf16"
+types = { x = "q8_1", w = "bf16", out = "bf16" }
+mode = "out=bf16"
+program = "mvm_dot_q8_1"
+api = "metadata"
+status = "general"
+
+[presets.mvm_dot]
+design = "dot_bf16"
+config = "config_dot.toml"
+
+[presets.mvm_dot_mxint8]
+design = "dot_mxint8"
+config = "config_dot.toml"
+
+[presets.mvm_dot_q8_1]
+design = "dot_q8_1"
+config = "config_dot.toml"

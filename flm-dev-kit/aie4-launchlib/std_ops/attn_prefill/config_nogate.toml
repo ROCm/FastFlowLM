@@ -1,0 +1,10 @@
+# attn_prefill/bf16/config_nogate.toml -- config.toml with HAS_GATE = false: attention with no output gate
+# (out = softmax(q K^T / 16, causal) V; Llama-like models). Same head numbers as config.toml.
+#   make package host test CONFIG=config_nogate.toml OP_BLD=build_nogate
+
+HEAD_DIM = 256
+Q_HEADS = 16
+KV_HEADS = 2
+
+# No sigmoid(gate): no gate channel, BD or buffer; the app has no `gate` and `gate_stride` arguments.
+HAS_GATE = false

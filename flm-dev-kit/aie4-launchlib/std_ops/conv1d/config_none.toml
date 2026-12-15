@@ -1,0 +1,8 @@
+# conv1d/config_none.toml -- same numbers as config.toml, with no activation (y = conv sum).
+#
+# Test: make -C conv1d test CONFIG=$PWD/config_none.toml OP_BLD=$PWD/build/none
+
+D = 8192
+TAPS = 4
+DILATION = 1
+ACTIVATION = "none"

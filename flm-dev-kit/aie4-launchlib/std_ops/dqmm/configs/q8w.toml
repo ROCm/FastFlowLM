@@ -1,0 +1,14 @@
+# dqmm/configs/q8w.toml -- the default numbers of design q8w (packed Q8_0 W). The keys are those of config.toml (read its notes).
+# The q8w images hold one 17408 B Q8_0 chunk where the Q4_K ones hold two 9472 B ones; the mem tile limits are those of config.toml.
+
+# Padding granule of K: a multiple of 512 (an even number of 256 k chunks in a core loop).
+K_PAD = 512
+
+# The largest K of a call (a multiple of K_PAD). No dqmm_k in q8w: K above X_K is not served.
+X_K = 4096
+
+# Rows of x in one mem tile block of the use-once image dqmm_q8w: 32, 64 or 128.
+X_ROWS = 128
+
+# Rows of x that the stream image dqmm_q8w_s holds in the mem tile at K = X_K: a multiple of 256.
+STREAM_ROWS = 256

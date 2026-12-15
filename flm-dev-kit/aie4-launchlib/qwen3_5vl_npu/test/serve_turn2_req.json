@@ -1,0 +1,1 @@
+{"model": "qwen3.5:2b", "max_tokens": 200, "messages": [{"role": "user", "content": "Name three primary colors. Be brief."}, {"role": "assistant", "content": "The three primary colors are **red**, **blue**, and **yellow**."}, {"role": "user", "content": "Which of those is the color of the sky on a clear day? One word."}]}

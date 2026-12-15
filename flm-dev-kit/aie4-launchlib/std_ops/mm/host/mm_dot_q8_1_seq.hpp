@@ -1,0 +1,109 @@
+//===- mm_dot_q8_1_seq.hpp - the sequence of mm_dot_q8_1 -*- C++ -*-===//
+//
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// mm_dot_q8_1 over L rows on up to COLS * CORES cores (iron/mm_dot_q8_1_design.py).
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "npu_utils/bind.hpp"
+#include "seq_common.hpp"
+#include "mm_dot_q8_1_params.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <format>
+#include <stdexcept>
+#include <string>
+
+namespace mm_dot_q8_1 {
+
+using npu_utils::dma_dir;
+
+struct Range {
+  int first = 0, count = 0;
+};
+
+inline Range column_rows(int L, int c) {
+  const int groups = (L + CORES - 1) / CORES;
+  const int base = groups / COLS, extra = groups % COLS;
+  const int g0 = c * base + std::min(c, extra), gn = base + (c < extra);
+  const int first = std::min(L, g0 * CORES);
+  return {first, std::min(L, (g0 + gn) * CORES) - first};
+}
+
+inline void sequence(npu_utils::npu_sequence &seq, int L, int act, Bind x, Bind w, Bind out) {
+  if (L <= 0)
+    throw std::invalid_argument(std::format("mm_dot_q8_1: L {} out of range", L));
+  if (act < ACT_NONE || act > ACT_SIGMOID)
+    throw std::invalid_argument(std::format("mm_dot_q8_1: act {} out of range", act));
+  if (4ull * L * X_ROW_WORDS > 0xffffffffull)
+    throw std::invalid_argument(std::format("mm_dot_q8_1: L {} is too large (32-bit BD byte offset)", L));
+
+  constexpr uint32_t R = X_ROW_WORDS;
+  std_ops::BdBatch batch(seq);
+  for (int c = 0; c < COLS; ++c) {
+    const uint32_t n = (uint32_t)column_rows(L, c).count;
+    for (int k = 0; n && k < CORES; ++k) {
+      const std::string name = std::format("{}_{}_{}", RTP_BUF_NAME, c, k);
+      batch.write(seq.buffer_addr(name, RTP_IDX_ROW_COUNT), (n + CORES - 1) / CORES);
+      batch.write(seq.buffer_addr(name, RTP_IDX_ACT), (uint32_t)act);
+    }
+  }
+  auto emit_x_groups = [&](npu_utils::shim_channel ch, uint32_t bd, uint32_t off, uint32_t groups) {
+    if (!groups)
+      return;
+    batch.copy(ch, bd, Dtype::word, x, off, {groups, 2, R / 72, 72}, {4 * R, R, 72, 1});
+  };
+  for (int c = 0; c < COLS; ++c) {
+    const Range rows = column_rows(L, c);
+    if (!rows.count)
+      continue;
+    const npu_utils::shim_channel x0ch{c, dma_dir::mm2s, SHIM_MM2S_X0}, x1ch{c, dma_dir::mm2s, SHIM_MM2S_X1},
+        wch{c, dma_dir::mm2s, SHIM_MM2S_W}, och{c, dma_dir::s2mm, SHIM_S2MM_OUT};
+    const uint32_t n = (uint32_t)rows.count, at = (uint32_t)rows.first * R, o_at = (uint32_t)rows.first * OUT_WORDS_ROW;
+    const uint32_t pad = (CORES - n % CORES) % CORES, g = (n + pad) / CORES;
+    batch.copy(wch, SHIM_BD_W, Dtype::bf16, w, 0, {CORES, N, K / 64, 64}, {0, K, 64, 1});
+    if (pad == 0) {
+      emit_x_groups(x0ch, SHIM_BD_X0, at, g);
+      emit_x_groups(x1ch, SHIM_BD_X1, at + 2 * R, g);
+    } else if (pad == 1) {
+      batch.copy(x0ch, SHIM_BD_X0_PAD, Dtype::word, x, at, {2, 1, R / 72, 72}, {0, 0, 72, 1});
+      emit_x_groups(x0ch, SHIM_BD_X0, at + 3 * R, g - 1);
+      emit_x_groups(x1ch, SHIM_BD_X1, at + 1 * R, g);
+    } else if (pad == 2) {
+      batch.copy(x0ch, SHIM_BD_X0_PAD, Dtype::word, x, at, {2, 1, R / 72, 72}, {0, 0, 72, 1});
+      emit_x_groups(x0ch, SHIM_BD_X0, at + 2 * R, g - 1);
+      emit_x_groups(x1ch, SHIM_BD_X1, at, g);
+    } else {
+      batch.copy(x0ch, SHIM_BD_X0_PAD, Dtype::word, x, at, {2, 1, R / 72, 72}, {0, 0, 72, 1});
+      batch.copy(x1ch, SHIM_BD_X1_PAD, Dtype::word, x, at, {2, 1, R / 72, 72}, {0, 0, 72, 1});
+      emit_x_groups(x0ch, SHIM_BD_X0, at + 1 * R, g - 1);
+      emit_x_groups(x1ch, SHIM_BD_X1, at + 3 * R, g - 1);
+    }
+    if (pad)
+      batch.copy(och, SHIM_BD_OUT_PAD, Dtype::word, out, o_at, {1, 1, pad, OUT_WORDS_ROW}, {0, 0, 0, 1});
+    batch.linear(och, SHIM_BD_OUT, Dtype::word, out, o_at, n * OUT_WORDS_ROW, true);
+  }
+  batch.emit();
+  for (int c = 0; c < COLS; ++c)
+    if (column_rows(L, c).count)
+      seq.npu_dma_wait({c, dma_dir::s2mm, SHIM_S2MM_OUT});
+}
+
+struct metadata : npu_utils::npu_metadata {
+  metadata(int L, int act, Bind x, Bind w, Bind out)
+      : npu_metadata(std::string(PKG_NAME) + "/mm_dot_q8_1", seq_gen), L(L), act(act), x(x), w(w), out(out) {
+    rerun = true;
+  }
+  int L, act;
+  Bind x, w, out;
+  static void seq_gen(npu_utils::npu_sequence &seq, void *meta) {
+    const metadata &self = npu_utils::metadata_cast<metadata>(meta);
+    sequence(seq, self.L, self.act, self.x, self.w, self.out);
+  }
+};
+
+} // namespace mm_dot_q8_1

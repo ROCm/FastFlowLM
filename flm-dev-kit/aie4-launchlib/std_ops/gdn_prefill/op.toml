@@ -1,0 +1,93 @@
+# gdn_prefill/op.toml -- active manifest for op family gdn_prefill.
+
+[op]
+name = "gdn_prefill"
+default_design = "bf16"
+default_pkg = "gdn_prefill"
+
+[designs.bf16]
+programs = ["gdn_prefill"]
+kernels = ["gdn_prefill"]
+seq = "host/gdn_prefill_seq.hpp"
+config = "config.toml"
+tests = ["test_gdn_prefill"]
+header_ops = ["gdn_decode"]
+trace_program = "gdn_prefill"
+trace_host = "trace_gdn_prefill"
+trace_toml = "trace.toml"
+[designs.bf16.asms]
+gdn_prefill = ["kernel/asm/coef_asm.s", "kernel/asm/sub_asm.s", "kernel/asm/transpose_asm.s", "kernel/asm/ingest_asm.s", "kernel/asm/mmac_rows_asm.s", "kernel/asm/yo2_asm.s"]
+[designs.bf16.io]
+in = { qkv = "bf16", ab = "bf16", ab_w = "gdn_abw" }
+out = { o = "bf16" }
+inout = { S = "gdn_state" }
+notes = "sequence(L, ab_row, qkv, ab, ab_w, S, o). ab = alpha | beta per row, pitch ab_row. From ab_w only A, dt_bias and the valid word are read."
+[[designs.bf16.combo]]
+name = "default"
+types = { qkv = "bf16", ab = "bf16", ab_w = "gdn_abw", o = "bf16", S = "gdn_state" }
+mode = ""
+program = "gdn_prefill"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+namespace = "gdn_prefill_mxint8"
+programs = ["gdn_prefill_mxint8"]
+kernels = ["gdn_prefill_mxint8"]
+seq = "host/gdn_prefill_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_gdn_prefill_mxint8"]
+test_ops = ["gdn_prefill"]
+header_ops = ["gdn_decode"]
+trace_program = "gdn_prefill_mxint8"
+trace_host = "trace_gdn_prefill_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.asms]
+gdn_prefill_mxint8 = ["kernel/asm/deq_asm.s", "kernel/asm/pieces_asm.s", "kernel/asm/coef_asm.s", "kernel/asm/yo_asm.s", "kernel/asm/sub_asm.s", "kernel/asm/transpose_asm.s", "kernel/asm/o_asm.s", "kernel/asm/ingest_asm.s", "kernel/asm/mmac_rows_asm.s", "kernel/asm/upd1_asm.s"]
+[designs.mxint8.io]
+in = { qkv = "mx33", ab = "bf16", ab_w = "gdn_abw" }
+out = { o = "mx33" }
+inout = { S = "gdn_state" }
+notes = "o has Lc rows; the rows from L up are zero."
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { qkv = "mx33", ab = "bf16", ab_w = "gdn_abw", o = "mx33", S = "gdn_state" }
+mode = ""
+program = "gdn_prefill_mxint8"
+api = "metadata"
+status = "general"
+
+[presets.gdn_prefill]
+design = "bf16"
+config = "config.toml"
+
+[presets.gdn_prefill_mxint8]
+design = "mxint8"
+config = "config.toml"
+
+[designs.q8_1]
+namespace = "gdn_prefill_q8"
+programs = ["gdn_prefill_q8"]
+kernels = ["gdn_prefill_q8"]
+seq = "host/gdn_prefill_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_gdn_prefill_q8"]
+header_ops = ["gdn_decode"]
+[designs.q8_1.asms]
+gdn_prefill_q8 = ["kernel/asm/pieces_asm.s", "kernel/asm/coef_asm.s", "kernel/asm/yo_asm.s", "kernel/asm/sub_asm.s", "kernel/asm/transpose_asm.s", "kernel/asm/ingest_asm.s", "kernel/asm/mmac_rows_asm.s", "kernel/asm/upd1_asm.s"]
+[designs.q8_1.io]
+in = { qkv = "q8_1", ab = "bf16", ab_w = "gdn_abw" }
+out = { o = "q8_1" }
+inout = { S = "gdn_state" }
+notes = "o has Lc rows (Q8_1); rows from V..Lc-1 are zero."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { qkv = "q8_1", ab = "bf16", ab_w = "gdn_abw", o = "q8_1", S = "gdn_state" }
+mode = ""
+program = "gdn_prefill_q8"
+api = "metadata"
+status = "general"
+
+[presets.gdn_prefill_q8_1]
+design = "q8_1"
+config = "config.toml"

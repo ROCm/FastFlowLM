@@ -1,0 +1,3 @@
+HEAD_DIM = 256
+Q_HEADS = 8
+KV_HEADS = 2

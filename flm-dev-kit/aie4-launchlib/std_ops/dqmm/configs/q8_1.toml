@@ -1,0 +1,16 @@
+# dqmm/configs/q8_1.toml -- the default numbers of dqmm_q8_1 (Qwen3.6-35B-A3B). The call gives K, L and N.
+
+# Padding granule of K: a core loop does an even number of Q4_K chunks of 256 k.
+K_PAD = 512
+
+# The largest K of a resident call (a multiple of K_PAD). K above X_K runs streamed-K on dqmm_q8.
+X_K = 8192
+
+# Rows of x in one mem tile block of dqmm_q8 (64 rows: all 64 fp32 accumulators stay in dma0..31/dmb0..31).
+X_ROWS = 64
+
+# Rows of x that the stream image dqmm_q8s holds in the dynamic 3-mem-tile arena at K = X_K: a multiple of 256.
+STREAM_ROWS = 512
+
+# Common-denominator INT8 scale group size for MMAC.i (64, 128, or 256). Native DRAM Q8_1 stays 288 B / 256.
+INT8_GRP = 256

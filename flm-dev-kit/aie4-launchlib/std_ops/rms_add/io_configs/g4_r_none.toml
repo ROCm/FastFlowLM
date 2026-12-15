@@ -1,0 +1,7 @@
+D = 2048
+EPS = 1e-6
+GROUPS = 4
+
+[io]
+r = "none"
+out_h = "none"

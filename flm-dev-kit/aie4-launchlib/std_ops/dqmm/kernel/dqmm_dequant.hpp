@@ -1,0 +1,137 @@
+//===- dqmm_dequant.hpp - Q4_K chunk -> bf16 W in the MMAC order -*- C++ -*-===//
+//
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// The dequant of one Q4_K chunk (N_TILE rows x K_CHUNK k) into
+// W[Q4_GROUPS][N_TILE][K_INNER] (k fastest: one MMAC matrix image a group).
+// All programs of dqmm use it (the op `dequant` has its own copy).
+//
+// Before you include this file, include the params header of the program and
+// set the alias: namespace params = <program>;
+//
+// The word loop is the hand asm leaf dq_words (kernel/asm/dq_words.s, made by gen_dq_asm.py): 6.5 cycles a word
+// (II 13 for 2 words). The two-pass C loop before it ran at 8 cycles a word (dqmm/NOTES.md).
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include <aie_api/aie.hpp>
+
+typedef bfloat16 bf16;
+
+namespace dqmm_kernel {
+using namespace params;
+
+// bf16 has an 8 bit mantissa: on [128, 256) its ulp is 1, and the bit pattern
+// 0x4300 | q is 128 + q for each nibble q. The dequant unpacks the nibbles to
+// bytes and puts 0x43 in the high byte: a uint4 -> bf16 conversion with no
+// arithmetic. The offset of each row removes the 128.
+inline constexpr uint8 Q4_BIASED_EXP_BYTE = 0x43;
+inline constexpr float NIBBLE_BIAS = 128.0f;
+
+// A picked value is v 2^-13 (a staged byte v is the bf16 v 2^-133; the
+// picker is 2^120).
+inline constexpr float PICK_SCALE = 0x1p120f;
+inline constexpr float PICK_UNSCALE = 0x1p13f;
+
+// The s | m bytes of a chunk come first: STAGE_ROWS staging rows of
+// STAGE_BYTES. For half h of the rows (rows HALF h .. HALF h + HALF - 1),
+// pick row PICK_HALF h + g gives s_g and pick row PICK_HALF h + Q4_GROUPS + g
+// gives m_g.
+inline constexpr int STAGE_BYTES = 64;
+inline constexpr int STAGE_ROWS = CHUNK_S_OFF / STAGE_BYTES;
+inline constexpr int HALF = N_TILE / 2; // rows of a half chunk
+inline constexpr int PICK_HALF = 2 * Q4_GROUPS; // s and m of each group
+static_assert(HALF == PICK_LANES, "a picked vector is the rows of a half chunk");
+static_assert(2 * PICK_HALF == PICK_LANES, "the picker has the s and m of the two halves");
+
+// The nibbles: a word is QWORD_ROWS rows of K_INNER k.
+inline constexpr int QWORD_ROWS = 4;
+inline constexpr int QWORD_BYTES = QWORD_ROWS * K_INNER / 2;
+inline constexpr int QWORDS = N_TILE / QWORD_ROWS; // words of a group
+
+/// pick[t][i] = 2^120 (i == t), else 0: PICK_LANES x PICK_LANES. The core
+/// calls it one time, before its loop.
+// Called one time: not optimized (a short loop; the optimized one is 896 B of the 16128 B of program memory).
+__attribute__((optnone, noinline)) inline void fill_pick(bf16 *restrict pick) {
+  for (int t = 0; t < PICK_LANES * PICK_LANES; t++)
+    pick[t] = bf16(0.0f);
+  for (int t = 0; t < PICK_LANES; t++)
+    pick[PICK_LANES * t + 16 * (t >> 4) + 8 * (t & 1) + 2 * ((t >> 2) & 3) + ((t >> 1) & 1)] = bf16(PICK_SCALE);
+}
+
+/// An MMAC of the staged s | m bytes against pick row t: value t (of the
+/// staged matrix) in lanes 0 .. PICK_LANES - 1, times 2^-13 (exact).
+inline __attribute__((always_inline)) aie::vector<float, PICK_LANES> picked(const bf16 *a) {
+  aie::accum<accfloat, 64> p(mac_conf(*(const v32bfloat16 *)a, undef_v64accfloat(), true));
+  return p.to_vector<float>().extract<PICK_LANES>(0);
+}
+
+/// HALF bf16 times 2^13, as fp32 (exact).
+inline __attribute__((always_inline)) aie::vector<float, HALF> times_2_13(const bf16 *p) {
+  aie::accum<accfloat, HALF> a;
+  a.from_vector(aie::load_v<HALF>(p));
+  return aie::mul(a.to_vector<float>(), PICK_UNSCALE).to_vector<float>();
+}
+
+/// For each (group, row) of the chunk: a = bf16(S s_g), c = bf16(M m_g), and
+/// the offset of the biased nibble, c - 128 a, in fp32 (exact: a and c are
+/// bf16 and 128 is a power of two). The order is [half][group][row of the half]: the order of half_rows.
+inline __attribute__((always_inline)) void chunk_scales(const uint8 *restrict qw, bf16 *restrict a_s,
+                                                        float *restrict c_s, const bf16 *restrict pick) {
+#pragma unroll
+  for (int r = 0; r < STAGE_ROWS; r++)
+    insert_staging(v64bfloat16(to_v64uint16(*(const v64uint8 *)(qw + STAGE_BYTES * r))), r);
+  staging_to_matrix_m32x64bfloat16();
+
+  const bf16 *pS = (const bf16 *)(qw + CHUNK_S_OFF);
+  const bf16 *pM = (const bf16 *)(qw + CHUNK_M_OFF);
+  const aie::vector<float, HALF> S13[2] = {times_2_13(pS), times_2_13(pS + HALF)};
+  const aie::vector<float, HALF> M13[2] = {times_2_13(pM), times_2_13(pM + HALF)};
+#pragma unroll
+  for (int g = 0; g < Q4_GROUPS; g++) {
+    aie::vector<bf16, HALF> a[2];
+    aie::vector<float, HALF> off[2];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      // s S and m M are exact in fp32 (8 x 8 bits); one rounding to bf16
+      a[h] = aie::mul(picked(pick + PICK_LANES * (PICK_HALF * h + g)), S13[h]).to_vector<bf16>();
+      aie::vector<bf16, HALF> c =
+          aie::mul(picked(pick + PICK_LANES * (PICK_HALF * h + Q4_GROUPS + g)), M13[h]).to_vector<bf16>();
+      aie::accum<accfloat, HALF> o;
+      o.from_vector(c);
+      off[h] = aie::msc(o, a[h], bf16(NIBBLE_BIAS)).to_vector<float>();
+      aie::store_v(a_s + (h * Q4_GROUPS + g) * HALF, a[h]);
+      aie::store_v(c_s + (h * Q4_GROUPS + g) * HALF, off[h]);
+    }
+  }
+}
+
+} // namespace dqmm_kernel
+
+/// The word loop: all words of the chunk (both nibble halves) -> W, w = (128 + q) a + (c - 128 a) (the same
+/// bf16 bits as the old two-pass C loop). Hand asm, kernel/asm/dq_words.s (made by gen_dq_asm.py): II 13 for
+/// 2 words.
+extern "C" void dq_scales(const uint8 *qw, bf16 *a_s_p256, float *c_s, const bf16 *pick, uint8 *spill);
+extern "C" void dq_words(bf16 *W, const uint8 *qs, const bf16 *a_s, const float *c_s);
+
+namespace dqmm_kernel {
+// dq_words.s and dq_scales.s have these sizes in their addresses and trip counts.
+static_assert(N_TILE == 64 && K_INNER == 32 && Q4_GROUPS == 8, "dq_words.s: regenerate for other sizes");
+
+/// The chunk in qw -> W[g][n][k]. scale_l1: SCALE_WORDS int32.
+__attribute__((noinline)) void dequant_chunk(bf16 *restrict W, const uint8 *restrict qw, uint8 *restrict scale_l1,
+                                             const bf16 *restrict pick) {
+  bf16 *a_s = (bf16 *)scale_l1;
+  float *c_s = (float *)(scale_l1 + Q4_GROUPS * N_TILE * sizeof(bf16));
+  dq_scales(qw, a_s + 256, c_s, pick, (uint8 *)W);
+  dq_words(W, qw + CHUNK_QS_OFF, a_s, c_s);
+}
+
+} // namespace dqmm_kernel
+
+/// pick = the picker matrix of the dequant. The core calls it one time,
+/// before its loop.
+extern "C" void make_pick(bf16 *pick) { dqmm_kernel::fill_pick(pick); }

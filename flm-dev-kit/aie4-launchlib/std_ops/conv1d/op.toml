@@ -1,0 +1,88 @@
+# conv1d/op.toml -- active manifest for op family conv1d.
+
+[op]
+name = "conv1d"
+default_design = "bf16"
+default_pkg = "conv1d"
+
+[designs.bf16]
+programs = ["conv1d"]
+kernels = ["conv1d"]
+seq = "host/conv1d_seq.hpp"
+config = "config.toml"
+tests = ["test_conv1d"]
+trace_program = "conv1d"
+trace_host = "trace_conv1d"
+trace_toml = "trace.toml"
+[designs.bf16.asms]
+conv1d = ["kernel/asm/cv_conv2.s", "kernel/asm/rcy_bf16.s"]
+[designs.bf16.io]
+in = { x = "bf16", w = "bf16", state_in = "bf16" }
+out = { y = "bf16", state_out = "bf16" }
+notes = "sequence(L, x, w, state_in, y, state_out[, valid]). Static runlists keep valid = 0; dynamic calls can pass 0 < valid < L."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", w = "bf16", state_in = "bf16", y = "bf16", state_out = "bf16" }
+mode = ""
+program = "conv1d"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+namespace = "conv1d_mxint8"
+programs = ["conv1d_mxint8"]
+kernels = ["conv1d_mxint8"]
+seq = "host/conv1d_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_conv1d_gdn_chain", "test_conv1d_mxint8"]
+test_ops = ["gdn_prefill_mxint8"]
+header_ops = ["gdn_decode"]
+trace_program = "conv1d_mxint8"
+trace_host = "trace_conv1d_mxint8"
+trace_toml = "trace_mxint8.toml"
+[designs.mxint8.asms]
+conv1d_mxint8 = ["kernel/asm/cv_conv2.s", "kernel/asm/cvt_deq_put.s", "kernel/asm/rcy_deq_put.s", "kernel/asm/rcy_put.s"]
+[designs.mxint8.io]
+in = { x = "mx33", w = "bf16", state_in = "bf16" }
+out = { y = "mx33", state_out = "bf16" }
+notes = "sequence(L, x, w, state_in, y, state_out[, valid]). Static runlists keep valid = 0; dynamic calls can pass 0 < valid < L."
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { x = "mx33", w = "bf16", state_in = "bf16", y = "mx33", state_out = "bf16" }
+mode = ""
+program = "conv1d_mxint8"
+api = "metadata"
+status = "general"
+
+[presets.conv1d]
+design = "bf16"
+config = "config.toml"
+
+[presets.conv1d_mxint8]
+design = "mxint8"
+config = "config.toml"
+
+[designs.q8_1]
+namespace = "conv1d_q8_1"
+programs = ["conv1d_q8_1"]
+kernels = ["conv1d_q8_1"]
+seq = "host/conv1d_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_conv1d_q8_1"]
+[designs.q8_1.asms]
+conv1d_q8_1 = ["kernel/asm/cv_conv2.s"]
+[designs.q8_1.io]
+in = { x = "q8_1", w = "bf16", state_in = "bf16" }
+out = { y = "q8_1", state_out = "bf16" }
+notes = "sequence(L, x, w, state_in, y, state_out[, valid]). x and y are Q8_1 (288 B / 256 values); w and state are bf16."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { x = "q8_1", w = "bf16", state_in = "bf16", y = "q8_1", state_out = "bf16" }
+mode = ""
+program = "conv1d_q8_1"
+api = "metadata"
+status = "general"
+
+[presets.conv1d_q8_1]
+design = "q8_1"
+config = "config.toml"

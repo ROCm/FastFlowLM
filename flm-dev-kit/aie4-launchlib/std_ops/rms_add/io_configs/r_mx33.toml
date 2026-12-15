@@ -1,0 +1,6 @@
+# rms_add mxint8 with r = "mx33"
+D = 2048
+EPS = 1e-6
+
+[io]
+r = "mx33"

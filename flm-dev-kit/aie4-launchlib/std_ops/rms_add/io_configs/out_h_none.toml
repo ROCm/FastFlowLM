@@ -1,0 +1,6 @@
+# rms_add with out_h = "none"
+D = 2048
+EPS = 1e-6
+
+[io]
+out_h = "none"

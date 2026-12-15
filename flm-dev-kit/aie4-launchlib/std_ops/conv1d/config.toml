@@ -1,0 +1,19 @@
+# conv1d/config.toml -- default model numbers of conv1d (Qwen3.6-35B-A3B / Qwen4 GDN).
+#
+# conv1d/iron/conv1d*_design.py reads this file. An engine can give its own
+# file: make -C conv1d [DESIGN=bf16|mxint8|q8_1] package CONFIG=PATH.
+
+# Channels of the conv (q | k | v). A multiple of 32 * 4 (bf16), 128 * 4 (mxint8),
+# or 256 * 4 (q8_1).
+D = 8192
+
+# Taps (window size) of the conv (>= 2). The state has (TAPS - 1) * DILATION rows.
+TAPS = 4
+
+# Tap spacing (dilation) in tokens (>= 1; optional, defaults to 1).
+# 1 = contiguous causal conv (GDN); 3 = dilated causal conv (Qwen4 PLE, config_d3.toml).
+DILATION = 1
+
+# Function after the conv: "silu" (y = silu(sum)) or "none" (y = sum).
+# Fixed at build time: one kernel a build. config_none.toml builds the "none" version.
+ACTIVATION = "silu"

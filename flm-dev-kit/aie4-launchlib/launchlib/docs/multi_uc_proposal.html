@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>launchlib cert: control-program design (1 job = 1 page, 6 uCs)</title>
+<style>
+  :root { --bg:#fbfbfa; --fg:#1d1f21; --mut:#6a6f75; --line:#d5d8dc;
+    --a:#2f6fb3; --a-bg:#e7f0fa; --d:#7a4fb0; --d-bg:#f1eafa; --b:#c0392b; --b-bg:#fbe9e7;
+    --g:#2e8b57; --g-bg:#e6f4ec; --y:#b7791f; --y-bg:#fdf3e1; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:20px 28px 80px; }
+  nav { position:sticky; top:0; background:#fff; border-bottom:1px solid var(--line); padding:8px 28px; z-index:5; font-size:13px; }
+  nav a { margin-right:14px; color:var(--a); text-decoration:none; }
+  h1 { font-size:25px; margin:8px 0 4px; }
+  h2 { font-size:20px; margin:36px 0 10px; padding-top:8px; border-top:2px solid var(--line); }
+  h3 { font-size:16px; margin:20px 0 8px; }
+  code, pre { font:12.5px/1.45 ui-monospace,Menlo,Consolas,monospace; }
+  code { background:#eef0f2; padding:0 4px; border-radius:3px; }
+  pre { background:#1f2329; color:#e6e6e6; padding:12px 14px; border-radius:6px; overflow-x:auto; }
+  pre .c { color:#8a929b; } pre .k { color:#7fb4ff; } pre .b { color:#ff8a80; font-weight:600; } pre .g { color:#8ee0a8; }
+  table { border-collapse:collapse; width:100%; margin:8px 0 14px; font-size:14px; background:#fff; }
+  th, td { border:1px solid var(--line); padding:6px 9px; text-align:left; vertical-align:top; }
+  th { background:#f1f3f5; }
+  .muted { color:var(--mut); }
+  .tag { display:inline-block; padding:0 7px; border-radius:10px; font-size:12px; font-weight:600; white-space:nowrap; }
+  .t-ok { background:var(--g-bg); color:var(--g); } .t-new { background:var(--a-bg); color:var(--a); }
+  .t-open { background:var(--y-bg); color:var(--y); } .t-no { background:var(--b-bg); color:var(--b); }
+  .card { background:#fff; border:1px solid var(--line); border-radius:8px; padding:12px 16px; margin:12px 0; }
+  .key { border-left:4px solid var(--a); } .warn { border-left:4px solid var(--y); } .ok { border-left:4px solid var(--g); }
+  .pipe { display:flex; flex-wrap:wrap; align-items:stretch; margin:10px 0; }
+  .st { background:#fff; border:1.5px solid var(--a); border-radius:6px; padding:8px 10px; min-width:110px; font-size:12.5px; }
+  .st b { display:block; font-size:14px; }
+  .ar { align-self:center; padding:0 6px; color:var(--mut); font-size:20px; }
+  .row { display:flex; gap:4px; align-items:stretch; flex-wrap:wrap; margin:4px 0; }
+  .bx { border:1.5px solid var(--a); background:var(--a-bg); border-radius:4px; padding:3px 7px; font-size:12px; text-align:center; }
+  .bx.data { border-color:var(--d); background:var(--d-bg); }
+  .bx.bar { border-color:var(--b); background:var(--b-bg); color:var(--b); font-weight:600; }
+  .bx.ej { border:2px dashed var(--b); background:#fff; color:var(--b); font-weight:600; }
+  .bx.idle { border-style:dashed; border-color:var(--line); background:transparent; color:var(--mut); }
+  .bundle { border:2px solid #333; border-radius:6px; padding:3px; display:flex; gap:3px; background:#fff; }
+  .page { border:2px solid #333; border-radius:6px; padding:6px; background:#fff; min-width:120px; }
+  .page > .lbl { font:600 11px ui-monospace,monospace; color:var(--mut); margin-bottom:4px; }
+  .lanes { display:grid; grid-template-columns:90px 1fr; gap:8px 10px; align-items:center; margin:10px 0; }
+  .ln { font:600 13px ui-monospace,monospace; color:var(--mut); text-align:right; }
+  ul, ol { margin:6px 0; } li { margin:3px 0; }
+</style>
+</head>
+<body>
+<nav>
+  <a href="#s-summary">0 Summary</a><a href="#flow">1 Flow</a><a href="#ir">2 IR</a><a href="#jobs">3 Job borders</a><a href="#same">4 Same page</a>
+  <a href="#multi">5 Six uCs</a><a href="#s-ucdma-load">5.3 ucdma</a><a href="#s-packets-load">5.4 packets</a>
+  <a href="#tests">6 Barrier tests</a><a href="#gof">7 Classes</a><a href="#open">8 Questions</a><a href="#next">9 Next</a>
+</nav>
+<main>
+
+<h1>launchlib cert: control-program design</h1>
+
+<section id="s-summary" data-title="0 Summary">
+<h2>0 Summary</h2>
+<p class="muted">Status: <b>built</b>; the device test passes for both transports.
+Files (under <code>launchlib/include/launch/</code>): <code>cert/{cert, ops, program, writer, verify, elf}.hpp</code>, <code>kernel/{pipeline, context, reset}.hpp</code>, <code>transport/{strategy, packets_strategy, ucdma_strategy}.hpp</code>, <code>rt/{rt, shimbd, packets}.hpp</code>.
+ISA: <code>mlir-aie/third_party/aiebu/specification/aie2ps/isa-spec.md</code>. Out of scope: PREEMPT, LOAD_PDI.</p>
+<div class="card key"><b>The design in short</b>
+<ol>
+  <li>Flow: <b>parts → Writers (one Writer per uC) → Bundles → append → Jobs → verify → asm_text → aiebu</b>.</li>
+  <li><b>Bundle</b> = the ops of one Writer call. A bundle is never split. <b>Job</b> = the bundles that fit in one page. <b>1 job = 1 page.</b></li>
+  <li>Only <code>append()</code> makes a job border: when the page is full, and only between bundles. <code>cut()</code> exists and has a test, but no part calls it.</li>
+  <li>A uC-DMA copy is one op, <code>DesSync{bds}</code>. It owns its BDs, its data and its patch. The IR has no labels.</li>
+  <li><code>verify()</code> (V1, V2, V5, V6, V7) runs on every build, before aiebu.</li>
+  <li>6 uCs. Each Writers call takes a <code>UcSplit</code> and puts each op on the uC of its tile.</li>
+  <li>The reset part is the same for both transports: all 6 uCs, barriers rb0 and rb1 (§5.2).</li>
+  <li>Load and next PM are different for each transport. §5.3 is the <b>uC-DMA (ucdma)</b> transport only. §5.4 is the <b>control-packet (packets)</b> transport only.</li>
+</ol></div>
+</section>
+
+<section id="flow" data-title="1 Flow">
+<h2>1 Flow</h2>
+<div class="pipe">
+  <div class="st"><b>Parts</b>reset / load (+ start) / next_pm / sequence</div><div class="ar">→</div>
+  <div class="st"><b>Writers</b><code>k.w</code>: uC 0..5</div><div class="ar">→</div>
+  <div class="st"><b>append</b>Jobs per uC</div><div class="ar">→</div>
+  <div class="st"><b>verify</b>V1, V2, V5..V7</div><div class="ar">→</div>
+  <div class="st"><b>asm_text</b>one block per uC</div><div class="ar">→</div>
+  <div class="st"><b>aiebu</b>ELF</div>
+</div>
+<table>
+<tr><th>Stage</th><th>Where</th><th>Out</th></tr>
+<tr><td>Parts (the recipe of the kind)</td><td><code>KernelPipeline::build_kernel</code> (kernel/pipeline.hpp). Order: <code>reset_part</code> → <code>load</code> → <code>write_next_pm</code> → <code>run_sequence</code> → <code>wait_next_pm</code></td><td>Writer calls</td></tr>
+<tr><td>Which uC</td><td><code>Writers::core_spread(UcSplit, ops)</code> (Write32, MaskWrite32, WaitTcts) and <code>Writers::ucdma_spread(UcSplit, copies)</code>. The private <code>uc_of(split, address)</code> picks the uC.</td><td>a Writer</td></tr>
+<tr><td>Bundles, jobs</td><td><code>Writer</code> (writer.hpp) calls <code>append</code> (program.hpp)</td><td><code>Program{name, jobs}</code> per uC</td></tr>
+<tr><td>Finish</td><td><code>Writers::finish()</code></td><td><code>ProgramSet{uc[6]}</code></td></tr>
+<tr><td>Verify</td><td>verify.hpp, called by <code>write_elf</code></td><td>ok, or it throws <code>"cert: V&lt;n&gt;: ..."</code></td></tr>
+<tr><td>Text, ELF</td><td>elf.hpp: <code>asm_text(ProgramSet)</code>, <code>write_elf</code> (aiebu)</td><td>one <code>.attach_to_group G</code> per uC that has a job</td></tr>
+</table>
+</section>
+
+<section id="ir" data-title="2 IR">
+<h2>2 IR (ops.hpp, program.hpp)</h2>
+<pre><span class="k">struct</span> Write32       { uint32_t addr, value; };         <span class="c">// 12 B</span>
+<span class="k">struct</span> MaskWrite32   { uint32_t addr, mask, value; };   <span class="c">// 16 B</span>
+<span class="k">struct</span> WaitTcts      { uint32_t tile, actor, count; };  <span class="c">//  8 B</span>
+<span class="k">struct</span> RemoteBarrier { uint32_t id, mask; };            <span class="c">//  8 B</span>
+<span class="k">struct</span> DesSync {                                       <span class="c">// DES_SYNC + its BDs</span>
+  <span class="k">struct</span> Bd { uint32_t dst; std::vector&lt;uint32_t&gt; words; std::optional&lt;uint32_t&gt; patch_arg; };
+  std::vector&lt;Bd&gt; bds;                                 <span class="c">// 16 B per BD + 4 B per word (+ APPLY_OFFSET_57 if patched)</span>
+};
+<span class="k">using</span>  Op = std::variant&lt;Write32, MaskWrite32, WaitTcts, DesSync, RemoteBarrier&gt;;
+
+<span class="k">struct</span> Bundle     { std::vector&lt;Op&gt; ops; };        <span class="c">// one Writer call</span>
+<span class="k">struct</span> Job        { std::vector&lt;Bundle&gt; bundles; };<span class="c">// one page</span>
+<span class="k">struct</span> Program    { std::string name; std::vector&lt;Job&gt; jobs; };
+<span class="k">struct</span> ProgramSet { std::array&lt;Program, kUcCount&gt; uc; };   <span class="c">// kUcCount = 6</span></pre>
+<table>
+<tr><th>Rule</th><th>Why</th></tr>
+<tr><td>Each op has <code>kCode</code> and <code>bytes()</code>. One size table (<code>op_size</code>).</td><td>Size, print and verify use the same numbers.</td></tr>
+<tr><td><code>DesSync</code> owns its BDs, data and patch. The printer makes the labels (<code>&lt;prefix&gt;_chn&lt;N&gt;</code>, <code>_blk&lt;N&gt;</code>). It puts APPLY_OFFSET_57 before the DES_SYNC.</td><td>A missing label, a label in another page, or a patch after the copy cannot be written.</td></tr>
+<tr><td>START_JOB, END_JOB and EOF are not ops of a Job. The printer writes them.</td><td>The IR has only real work.</td></tr>
+<tr><td>uC 0 uses the prefix <code>name</code>. uC <i>G</i> &gt; 0 uses <code>g&lt;G&gt;_name</code>.</td><td>Labels stay unique in one ELF.</td></tr>
+</table>
+</section>
+
+<section id="jobs" data-title="3 Job borders">
+<h2>3 Job borders (program.hpp)</h2>
+<pre><span class="k">void</span> append(std::vector&lt;Job&gt;&amp; jobs, Bundle b, size_t budget = job_budget());  <span class="c">// 8144 B</span>
+<span class="c">//   b.bytes() &gt; budget            -&gt; throw std::length_error</span>
+<span class="c">//   b empty                       -&gt; nothing</span>
+<span class="c">//   no job, or last job full      -&gt; new job</span>
+<span class="k">void</span> cut(std::vector&lt;Job&gt;&amp; jobs);   <span class="c">// next append starts a new job; no empty job (no part calls it)</span></pre>
+<div class="row">
+  <div class="bundle"><div class="bx">WRITE_32</div></div><div class="bundle"><div class="bx">WRITE_32</div></div>
+  <div class="bundle"><div class="bx">DES_SYNC</div><div class="bx data">6 KiB</div></div>
+  <div class="bundle"><div class="bx">DES_SYNC</div><div class="bx data">9 w, patch</div></div>
+  <div class="bundle"><div class="bx">WAIT_TCTS</div></div>
+  <div class="ar">⇒</div>
+  <div class="page"><div class="lbl">page 0</div><div class="row"><div class="bx">W</div><div class="bx">W</div><div class="bx data">6 KiB</div></div></div>
+  <div class="page"><div class="lbl">page 1 (capacity)</div><div class="row"><div class="bx data">9 w, patch</div><div class="bx">WAIT_TCTS</div></div></div>
+</div>
+<p class="muted"><code>job_budget()</code> = 8192 − header 16 − START_JOB − END_JOB − EOF − fill 16. <code>Writer::chain</code> fills each page: a copy takes the room left in the current job and goes on in the next one. A chain has at most <code>kUcdmaChainMax</code> (64) BDs. A new job is started when less than <code>kUcdmaMinFillWords</code> (64) words fit. A patched copy stays whole. These limits are library choices, not hardware limits.</p>
+<div class="card warn"><b>Assumption A1</b>: on one uC, the job of page <i>n+1</i> starts only after the job of page <i>n</i> ends. So a page border keeps the order. The ISA does not say this (Q4). All device runs agree.</div>
+</section>
+
+<section id="same" data-title="4 Same page">
+<h2>4 What must be in the same page</h2>
+<table>
+<tr><th>#</th><th>Rule (in one job)</th><th>Why</th><th>Held by</th></tr>
+<tr><td>R1a</td><td>DES op + its BDs + data</td><td>pointers are page-relative</td><td><code>DesSync</code> owns <code>Bd::words</code></td></tr>
+<tr><td>R1b</td><td>APPLY_OFFSET_57 <b>before</b> its DES op</td><td>the patch must land before the uC-DMA reads the BD. If not: a <b>silent</b> wrong address</td><td><code>Bd::patch_arg</code>; the printer puts it first</td></tr>
+<tr><td>R1c</td><td>enqueue + wait for completion</td><td>the uC-DMA reads the page until it is done</td><td>only DES_SYNC is used</td></tr>
+<tr><td>R2</td><td>ops that pass a value in r0..r7</td><td>registers are private to a job</td><td>not used</td></tr>
+</table>
+<table>
+<tr><th>#</th><th>Verifier rule</th><th>Runs</th></tr>
+<tr><td>V1</td><td>Job not empty; size ≤ <code>job_budget()</code>.</td><td>every build</td></tr>
+<tr><td>V2</td><td>DesSync: 1..8 BDs, each ≥ 1 word, ≤ 1536 words total.</td><td>every build</td></tr>
+<tr><td>V3</td><td>Printed text: each label defined once and used in one job; each APPLY_OFFSET_57 followed by its DES_SYNC in the same job.</td><td>not checked</td></tr>
+<tr><td>V4</td><td>Printed text: no r0..r7, LOCAL_BARRIER, lock, or async DES op.</td><td>not checked</td></tr>
+<tr><td>V5</td><td>Barrier id 0..6. The mask is 1..0x3f and holds its own uC. For each mask, every uC in it has the same id sequence (ids may repeat).</td><td>every build</td></tr>
+<tr><td>V6</td><td>Two uCs do not MASK_WRITE_32 one address between the same two barriers.</td><td>every build</td></tr>
+<tr><td>V7</td><td>At least one uC has a job.</td><td>every build</td></tr>
+</table>
+<p><b>X1, no deadlock.</b> ISA: "A page cannot have a barrier or lock dependency on a following page" (one uC). One uC has no LOCAL_BARRIER and no lock (V4). Across uCs, a cycle needs two uCs that meet ids in different orders. V5 forbids it.</p>
+</section>
+
+<section id="multi" data-title="5 Six uCs">
+<h2>5 Six uCs</h2>
+<p>uC <i>G</i> = 2·column + half (0..5). Half 1 is the <b>minor</b> uC of the column. Each uC has its own Writer and its own pages. The parts use only <code>Writers</code>. No part picks a uC by number.</p>
+<table>
+<tr><th>§</th><th>Part</th><th>Transport</th><th>Barriers</th></tr>
+<tr><td>5.2</td><td>reset</td><td>both (the same code)</td><td>rb0, rb1 (0x3f)</td></tr>
+<tr><td>5.3</td><td>load, next PM</td><td><b>ucdma only</b></td><td>rb2 (0x3f), rb3 (0x2b)</td></tr>
+<tr><td>5.4</td><td>load, next PM</td><td><b>packets only</b></td><td>rb2 (0x3f), rb3 (0x3f)</td></tr>
+<tr><td>—</td><td>runtime sequence (<code>rt/rt.hpp</code>)</td><td>both</td><td>none; uC 0 only</td></tr>
+</table>
+<p class="muted">Barrier ids: rb0, rb1 reset; rb2 load; rb3 next PM; rb4..rb6 free. rb7 hangs (barrier test).</p>
+</section>
+
+<section id="s-ucsplit" data-title="5.1 UcSplit">
+<h3>5.1 UcSplit (writer.hpp)</h3>
+<table>
+<tr><th><code>UcSplit</code></th><th>uCs</th><th>Tile → uC</th><th><code>uc_mask</code></th></tr>
+<tr><td><code>one</code></td><td>1</td><td>every tile → uC 0</td><td>0x1 (no barrier written)</td></tr>
+<tr><td><code>per_column</code></td><td>3</td><td>column <i>c</i> → uC 2<i>c</i> (uC 0, 2, 4), the major uC of each column</td><td>0x15</td></tr>
+<tr><td><code>per_column_minor</code></td><td>3</td><td>column <i>c</i> → uC 2<i>c</i>+1 (uC 1, 3, 5); never uC 0</td><td>0x2a</td></tr>
+<tr><td><code>all</code> (<code>kResetSplit</code>)</td><td>6</td><td>core tiles of <i>c</i> → uC 2<i>c</i>; mem and shim tiles of <i>c</i> → uC 2<i>c</i>+1</td><td>0x3f</td></tr>
+</table>
+<table>
+<tr><th>Function</th><th>Does</th></tr>
+<tr><td><code>Writers::core_spread(s, ops)</code></td><td>puts each <code>CoreOp</code> (WRITE_32, MASK_WRITE_32, WAIT_TCTS) on the uC of its tile, in order</td></tr>
+<tr><td><code>Writers::ucdma_spread(s, copies)</code></td><td>puts each copy on the uC of its tile; one <code>Writer::ucdma</code> call per uC. It throws if <code>s</code> has no uC for the tile.</td></tr>
+<tr><td><code>Writers::barrier(id, s [, extra])</code></td><td><code>REMOTE_BARRIER $rb&lt;id&gt;, mask</code> on every uC of mask = <code>uc_mask(s)</code> | <code>extra</code>. Nothing if the mask has fewer than 2 uCs.</td></tr>
+<tr><td><code>Writers::finish()</code></td><td>the <code>ProgramSet</code> (no empty job)</td></tr>
+</table>
+<p class="muted">A tile always gets the same uC under one split, so the writes of one tile stay in order without a barrier. Each <code>Writer::ucdma</code> call ends with DES_SYNC: the writes have landed before the next op (SPEC 8.2.5, p.395).</p>
+</section>
+
+<section id="s-reset" data-title="5.2 Reset part (both transports)">
+<h3>5.2 Reset part, both transports (kernel/reset.hpp <code>reset_part(k, scope, s = kResetSplit)</code>)</h3>
+<table>
+<tr><th>#</th><th>Stage</th><th>Write</th></tr>
+<tr><td>1</td><td><code>reset_cores</code></td><td>Core_Control = 2</td></tr>
+<tr><td><b>B1</b></td><td>barrier rb0</td><td>every core is in reset before any route or DMA changes</td></tr>
+<tr><td>2</td><td><code>disable_cores</code></td><td>Core_Control = 0</td></tr>
+<tr><td>3</td><td><code>reset_dma</code>, <code>clear_dma</code></td><td>DMA ctrl = 2, then 0 (no shim channels)</td></tr>
+<tr><td>4</td><td><code>reset_switches</code></td><td>each switch register: the value of <code>run</code>, or 0</td></tr>
+<tr><td>5</td><td><code>set_core_pc</code></td><td>Core_PC = 0x4000 (bank 1 only)</td></tr>
+<tr><td>6</td><td><code>enable_processor_bus</code></td><td>Core_Processor_Bus = 1</td></tr>
+<tr><td><b>B2</b></td><td>barrier rb1</td><td>every uC is done before the load</td></tr>
+</table>
+<p>Every stage is uC-DMA (<code>ucdma_spread</code>). The reset has no WRITE_32. The scope picks the registers: <code>whole_array</code> (kinds reset, cold, chain_start) or <code>used_by</code> (warm: <code>prev</code> + <code>run</code>). <code>none</code> (kind <code>rerun</code>) writes no reset part; that kind has only the sequence. ucdma only: rb1 also guards the next-PM copies of §5.3 (every core is in reset before a minor uC writes a PM bank). In packets mode (§5.4) the minor uCs write only shim BDs; the next PM goes to the other bank by control packets while the app runs.</p>
+<p class="muted">The kernel <code>reset</code> alone (no load, no sequence):</p>
+<div class="lanes">
+  <div class="ln">uC 0..5</div><div class="row"><div class="page"><div class="lbl">page 0</div><div class="row"><div class="bx">1</div><div class="bx bar">rb0</div><div class="bx">2..6</div><div class="bx bar">rb1</div></div></div><div class="bx idle">done</div></div>
+</div>
+<pre><span class="k">.attach_to_group 0</span>
+START_JOB 1
+  uC_DMA_WRITE_DES_SYNC @reset_chn0   <span class="c">; stage 1, core tiles of column 0</span>
+  <span class="b">REMOTE_BARRIER $rb0, 0x3f</span>
+  uC_DMA_WRITE_DES_SYNC @reset_chn1   <span class="c">; stages 2..6</span>
+  ...
+  <span class="b">REMOTE_BARRIER $rb1, 0x3f</span>
+END_JOB
+<span class="k">.attach_to_group 1</span>                    <span class="c">; groups 1..5 the same, labels g&lt;G&gt;_reset_...</span>
+START_JOB ...
+  uC_DMA_WRITE_DES_SYNC @g1_reset_chn0
+  <span class="b">REMOTE_BARRIER $rb0, 0x3f</span>
+  ...
+  <span class="b">REMOTE_BARRIER $rb1, 0x3f</span>
+END_JOB</pre>
+</section>
+
+<section id="s-ucdma-load" data-title="5.3 Load and next PM: ucdma transport only">
+<h3>5.3 Load and next PM: uC-DMA (ucdma) transport only (transport/ucdma_strategy.hpp)</h3>
+<div class="card warn">This section is for <code>Transport::ucdma</code> only. The control-packet transport does other work on other uCs (§5.4).</div>
+<table>
+<tr><th>Part</th><th>Split</th><th>Ops</th></tr>
+<tr><td><code>load</code></td><td><code>kLoadSplit = all</code></td><td>uC-DMA copies of each tile: PM (not for <code>warm</code>: the PM is already there), DM, BDs, locks, start queues. Then <b>rb2</b> (0x3f): every tile is in place.</td></tr>
+<tr><td>start</td><td><code>one</code> (uC 0)</td><td>WRITE_32 Core_Control = 1 for each core with a program</td></tr>
+<tr><td><code>write_next_pm</code></td><td><code>kNextPmSplit = per_column_minor</code></td><td>uC-DMA copies of the PM of the next app, into its bank</td></tr>
+<tr><td>sequence</td><td>uC 0</td><td>runs <b>at the same time</b> as the next-PM copies</td></tr>
+<tr><td><code>wait_next_pm</code></td><td>minor uCs + uC 0</td><td><b>rb3</b> (0x2b): uC 0 waits for the copies</td></tr>
+</table>
+<p>The strategy keeps no state. The ELF has no packet buffer. <code>static_assert</code>: the next-PM uCs do not include uC 0 and are inside <code>kResetSplit</code>.</p>
+<p class="muted">Kind <code>chain_start</code> or <code>warm</code> (kind <code>cold</code>: no next-PM copy and no rb3). Only the page size cuts pages (§3).</p>
+<div class="lanes">
+  <div class="ln">uC 0</div><div class="row">
+    <div class="bx">reset</div><div class="bx bar">rb0 rb1</div><div class="bx">load (core tiles, col 0)</div><div class="bx bar">rb2</div><div class="bx">start cores</div><div class="bx">sequence</div><div class="bx bar">rb3</div></div>
+  <div class="ln">uC 1, 3, 5</div><div class="row">
+    <div class="bx">reset</div><div class="bx bar">rb0 rb1</div><div class="bx">load (mem + shim)</div><div class="bx bar">rb2</div><div class="bx data">next PM copy</div><div class="bx bar">rb3</div></div>
+  <div class="ln">uC 2, 4</div><div class="row">
+    <div class="bx">reset</div><div class="bx bar">rb0 rb1</div><div class="bx">load (core tiles)</div><div class="bx bar">rb2</div><div class="bx idle">done</div></div>
+</div>
+</section>
+
+<section id="s-packets-load" data-title="5.4 Load and next PM: packets transport only">
+<h3>5.4 Load and next PM: control-packet (packets) transport only (transport/packets_strategy.hpp)</h3>
+<div class="card warn">This section is for <code>Transport::packets</code> only. No uC writes a core or mem tile. The uCs write shim BDs and push them. The shim control DMA then sends the packets from the packet buffer (kernel argument 4) to the tiles.</div>
+<p><b>Streams.</b> One stream per tile in the packet buffer (equal streams once):</p>
+<table>
+<tr><th>Batch</th><th>Tiles</th><th>Words of a stream, in order</th></tr>
+<tr><td>app (<code>load</code>)</td><td>cores with a program or init; mem tiles with init. Sorted by tile.</td><td>PM (only if <code>load_pm</code>) and DM images, BDs, locks, start queues; for a core with a program, Core_Control = 1 last.</td></tr>
+<tr><td>next PM</td><td>cores of the next app with a program</td><td>the PM images of the next app, at its bank. Sent on the routes of the app that runs now.</td></tr>
+</table>
+<p>The last packet of a stream is a write with response: the tile sends one answer word to trace S2MM 0 of the shim of its column. Shims get no stream: <code>load</code> fails if a shim has BD or lock writes.</p>
+<p><b><code>send(batch, answer_bd, rb)</code></b>, the shared step:</p>
+<table>
+<tr><th>#</th><th>Split</th><th>Ops</th></tr>
+<tr><td>1</td><td><code>per_column</code> (uC 2<i>c</i> = 0, 2, 4)</td><td>MASK_WRITE_32 on the trace S2MM 0 control of shim <i>c</i>: the token route id</td></tr>
+<tr><td>2</td><td><code>kBdSplit = per_column_minor</code> (uC 1, 3, 5, by shim column)</td><td>one <code>ucdma_spread</code>: the trace BD <code>answer_bd</code> of each column (n words = streams of that column); one control BD per stream on the shim DMAControl channel where its request route starts (ids free per column and channel); all patched with arg 4. Then all pushes (answer push asks for the token, bit 31).</td></tr>
+<tr><td>3</td><td><code>all</code></td><td>barrier <code>rb</code> (0x3f)</td></tr>
+</table>
+<table>
+<tr><th>Part</th><th>Ops</th></tr>
+<tr><td><code>load</code></td><td>clear the per-kernel state; <code>send</code>(app, BD 0, <b>rb2</b>); uC 0: WAIT_TCTS per answer column (every tile has started), then WRITE_32 of the shim start queues.</td></tr>
+<tr><td><code>write_next_pm</code></td><td><code>send</code>(next PM, BD 1, <b>rb3</b>), <b>before</b> the sequence: the packets move during the run of the app.</td></tr>
+<tr><td>sequence</td><td>uC 0</td></tr>
+<tr><td><code>wait_next_pm</code></td><td>uC 0: WAIT_TCTS per next-PM column. No barrier.</td></tr>
+</table>
+<div class="lanes">
+  <div class="ln">uC 0</div><div class="row">
+    <div class="bx">reset</div><div class="bx bar">rb0 rb1</div><div class="bx">token c0</div><div class="bx bar">rb2</div><div class="bx">WAIT_TCTS per column, shim starts</div><div class="bx">token c0</div><div class="bx bar">rb3</div><div class="bx">sequence</div><div class="bx">WAIT_TCTS per column</div></div>
+  <div class="ln">uC 2, 4</div><div class="row">
+    <div class="bx">reset</div><div class="bx bar">rb0 rb1</div><div class="bx">token c1 / c2</div><div class="bx bar">rb2</div><div class="bx">token c1 / c2</div><div class="bx bar">rb3</div><div class="bx idle">done</div></div>
+  <div class="ln">uC 1, 3, 5</div><div class="row">
+    <div class="bx">reset</div><div class="bx bar">rb0 rb1</div><div class="bx data">BDs c0 / c1 / c2</div><div class="bx bar">rb2</div><div class="bx data">BDs c0 / c1 / c2</div><div class="bx bar">rb3</div><div class="bx idle">done</div></div>
+</div>
+<p class="muted">Lanes: "BDs c<i>n</i>" = the BDs of shim <i>n</i>. Kind <code>chain_start</code> or <code>warm</code> (kind <code>cold</code>: no next PM, no rb3). State: one build (the packet buffer; BD 0, BD 1 and all kernels share its first 256 answer words); one kernel (free BD ids, next-PM columns). Open: the token of column <i>c</i> (uC 2<i>c</i>) and its answer push (uC 2<i>c</i>+1) have no order between them. The device has not shown a fault.</p>
+</section>
+
+<section id="tests" data-title="6 Barrier tests">
+<h2>6 Barrier device tests (<code>aie4-prototypes/cert_barrier_tests/</code>)</h2>
+<p><code>make</code> builds. <code>make run</code> runs all (<code>make run-t1</code>, <code>make list</code>, <code>RUNS=N</code>). uC <i>G</i> ≠ 0 sleeps 100·<i>G</i> µs, writes a marker, then meets the barrier. uC 0 reads the markers after it. A hang aborts after 5 s.</p>
+<table>
+<tr><th>Test</th><th>Setup</th><th>Result</th><th>Answers</th></tr>
+<tr><td>t0 / t0s</td><td>uC 0+2, mask 0x5</td><td><span class="tag t-ok">PASS</span></td><td>baseline; SLEEP works</td></tr>
+<tr><td>t1a / t1</td><td>6 uCs, mask 0x3f; t1 late uCs, barrier mid-job</td><td><span class="tag t-ok">PASS</span></td><td>Q1, Q2, Q3</td></tr>
+<tr><td>t2 / t2z</td><td>two barriers rb0, rb1</td><td><span class="tag t-ok">PASS</span></td><td>baseline for t3</td></tr>
+<tr><td>t3 / t3z</td><td>rb0 used twice (1000 runs for t3z)</td><td><span class="tag t-ok">PASS</span></td><td>Q6</td></tr>
+<tr><td>t4</td><td>uC 0 meets the barrier in page 2; the others in page 0</td><td><span class="tag t-ok">PASS</span></td><td>Q7</td></tr>
+</table>
+<p class="muted">Use <code>mlir-aie/install/bin/aiebu-asm</code>. <code>/opt/xilinx/xrt/bin/aiebu-asm</code> rejects SLEEP. CERT FW 1.11.0.50.</p>
+</section>
+
+<section id="gof" data-title="7 Classes">
+<h2>7 Classes</h2>
+<table>
+<tr><th>Class / function</th><th>Pattern</th><th>Job</th></tr>
+<tr><td><code>KernelPipeline::build_kernel</code></td><td>Template Method</td><td>order: reset, load (+ start), write_next_pm, sequence, wait_next_pm; one <code>Recipe</code> per kind</td></tr>
+<tr><td><code>KernelContext</code> (kernel/context.hpp)</td><td>Parameter Object</td><td>Writers, config and packages of one kernel</td></tr>
+<tr><td><code>reset_part</code>, <code>run_sequence</code></td><td>fixed steps</td><td>the same for every transport</td></tr>
+<tr><td><code>TransportStrategy</code> (<code>UcdmaStrategy</code> §5.3, <code>PacketsStrategy</code> §5.4)</td><td>Strategy</td><td><code>load</code>, <code>write_next_pm</code>, <code>wait_next_pm</code> (each takes the <code>KernelContext</code>), <code>packet_buffer</code></td></tr>
+<tr><td><code>Op</code>, <code>Bundle</code></td><td>variant + visit</td><td>typed IR; the unit that is never split</td></tr>
+<tr><td><code>Writer</code></td><td>Builder</td><td>makes bundles; calls <code>append</code></td></tr>
+<tr><td><code>Writers</code></td><td>Facade</td><td><code>core_spread</code>, <code>ucdma_spread</code>, <code>barrier</code>, <code>finish</code></td></tr>
+<tr><td><code>UcSplit</code></td><td>enum (data)</td><td>tile → uC</td></tr>
+<tr><td><code>verify</code>, <code>asm_text</code></td><td>Visitor</td><td>checks; text per uC</td></tr>
+<tr><td><code>write_elf</code></td><td>Adapter</td><td>aiebu C++ API</td></tr>
+</table>
+<p class="muted">Not used on purpose: pass manager, Abstract Factory, Singleton, Observer, page packing (1 job = 1 page makes it unneeded).</p>
+</section>
+
+<section id="open" data-title="8 Questions">
+<h2>8 Questions</h2>
+<table>
+<tr><th>#</th><th>Question</th><th>Answer</th></tr>
+<tr><td>Q1</td><td>Mask: one bit per uC or per column?</td><td><span class="tag t-ok">per uC</span> t1 (0x3f = 6 uCs)</td></tr>
+<tr><td>Q2</td><td>After the barrier, are the writes of the other uCs visible?</td><td><span class="tag t-ok">yes</span> t1</td></tr>
+<tr><td>Q3</td><td>Is a barrier legal mid-job?</td><td><span class="tag t-ok">yes</span> t1</td></tr>
+<tr><td>Q4</td><td>A1: does the job of page <i>n+1</i> wait for the job of page <i>n</i>?</td><td><span class="tag t-open">open</span> ask the CERT FW owner; the device says yes</td></tr>
+<tr><td>Q5</td><td>ISA: "only one job can call WAIT_TCTS". Several jobs do it; the device passes.</td><td><span class="tag t-open">open</span> ask the CERT FW owner</td></tr>
+<tr><td>Q6</td><td>Can a barrier id be used again?</td><td><span class="tag t-ok">yes</span> t3, t3z (limit: 7 ids live at once)</td></tr>
+<tr><td>Q7</td><td>Can uCs meet at different page numbers?</td><td><span class="tag t-ok">yes</span> t4</td></tr>
+</table>
+</section>
+
+<section id="next" data-title="9 Next">
+<h2>9 Next</h2>
+<table>
+<tr><th>Idea</th><th>Note</th></tr>
+<tr><td>Drop B1 when no route crosses a column</td><td>not done; small gain</td></tr>
+<tr><td>Spread the load over the uCs</td><td>done: ucdma on all 6 uCs (§5.3); packets BDs on the minor uCs (§5.4). WAIT_TCTS stays on uC 0, the uC that gets the TCTs.</td></tr>
+<tr><td>Order the packets token before its answer push</td><td>open (§5.4)</td></tr>
+<tr><td>Barrier rb4..rb6</td><td>free for new parts</td></tr>
+</table>
+</section>
+
+<section id="s-commands" data-title="Commands">
+<h3>Commands</h3>
+<table>
+<tr><th>What</th><th>Command</th></tr>
+<tr><td>Environment (repo root)</td><td><code>source util-scripts/setup-mlir-environment.sh; source mlir-aie/activate-env.sh; export LD_LIBRARY_PATH=/opt/xilinx/xrt/lib</code></td></tr>
+<tr><td>Host unit tests</td><td><code>make -C aie4-launchlib/launchlib test</code></td></tr>
+<tr><td>Stats (no device)</td><td>in <code>pm_runtime_load_singletile/host_test</code>: <code>make test.exe &amp;&amp; ./test.exe --package build/pkg --build-only</code> (default <code>--apps vadd,vmul,vminus</code>; or <code>--config three_apps.json</code>)</td></tr>
+<tr><td>Dump ELF</td><td>add <code>--dump-elf PREFIX</code> (both transports; the folder must exist)</td></tr>
+<tr><td>Device</td><td><code>make test</code> in <code>host_test</code></td></tr>
+<tr><td>Barrier tests</td><td><code>make run</code> in <code>cert_barrier_tests</code></td></tr>
+</table>
+</section>
+
+</main>
+</body>
+</html>
