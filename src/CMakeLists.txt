@@ -388,7 +388,7 @@ if(FLM_ENABLE_CORE)
         endif()
     endif()
 elseif(NOT FLM_USE_HRX)
-    # Without corelib, flm_util (lib/xrt, built in FastFlowLM_IRON) tells which
+    # Without corelib, flm_util (prebuilt, in lib/xrt) tells which
     # NPU generation this host has (common/npu_platform.cpp), so a default build
     # runs the aie_next engines on dev04 (flm_backend.hpp). A corelib build
     # asks corelib and does not link it.
@@ -398,7 +398,7 @@ elseif(NOT FLM_USE_HRX)
         set(_flm_util_lib "${FLM_ENGINE_LIB_DIR}/libflm_util.so")
     endif()
     if(NOT EXISTS "${_flm_util_lib}")
-        message(FATAL_ERROR "${FLM_ENGINE_LIB_DIR} has no flm_util (make install in FastFlowLM_IRON/FLM_DLL/detail/flm_util)")
+        message(FATAL_ERROR "${FLM_ENGINE_LIB_DIR} has no flm_util (the prebuilt flm_util of src/lib/xrt)")
     endif()
     target_link_libraries(flm PRIVATE flm_util)
     target_compile_definitions(flm PRIVATE FLM_NPU_UTIL=1)
