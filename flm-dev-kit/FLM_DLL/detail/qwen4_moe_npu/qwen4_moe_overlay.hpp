@@ -15,6 +15,7 @@
 #include <cassert>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -604,6 +605,16 @@ inline void sx_rearm(npu_sequence* seq, uint32_t hu, uint32_t reads) {
     }
 }
 
+// The two cores of a pair (core rows 0 | 1, 2 | 3) add a row's k halves in opposite orders, so a row's sum depends on
+// the core that computes it. Q4M_SX_IL (default on): a pair's 2 mg groups of a call interleaved, core row 2 p + e taking
+// the pair's groups of parity e -- a row's core then follows its own m8 group's parity, the same for every run that
+// starts at a multiple of 16 rows (a prefix's resumed tail as in the prompt's single pass); 0: core row r the call's
+// mg groups r mg .. (r + 1) mg - 1.
+inline bool sx_interleave() {
+    static const bool on = [] { const char* e = std::getenv("Q4M_SX_IL"); return !e || std::atoi(e) != 0; }();
+    return on;
+}
+
 /// @brief one sx product (argument 0 = y, 1 = x in the sx layout, 2 = weights); act 1: silu
 /// @param configured the op the array is set up for; updated to OP_SX
 inline void gen_sx_seq(npu_sequence* seq, int& configured, const sx_job& job, uint32_t K, int act = 0) {
@@ -628,6 +639,11 @@ inline void gen_sx_seq(npu_sequence* seq, int& configured, const sx_job& job, ui
     gen_dispatch(seq, OP_SX, (int)(geo.blocks * vpasses), switched, COLS,
                  {{RTP_SX_KS, ks}, {RTP_SX_MG, mg}, {RTP_SX_ACT, (uint32_t)act}});
 
+    // core row r's i-th m8 group of a call (from row0 / 8): interleaved 2 (r / 2) mg + 2 i + r % 2 (needs row0 / 8 even:
+    // the job's row a multiple of 16), else r mg + i
+    const bool il = sx_interleave() && job.row % 16 == 0;
+    const uint32_t g_step = il ? 2 : 1;
+    auto g_first = [&](uint32_t r) { return il ? 2 * (r / 2) * mg + r % 2 : r * mg; };
     int call = 0, outstanding = 0;
     auto wait_call = [&] {
         for (int c = 0; c < COLS; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
@@ -650,14 +666,16 @@ inline void gen_sx_seq(npu_sequence* seq, int& configured, const sx_job& job, ui
                     {d.stride[0], d.stride[1], d.stride[2], d.stride[3]}, -1, 0, false, aggressive_cache);
                 const uint32_t r = c % 4, h = c / 4;
                 seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], npu_bd_id(0 + o), it_channel_0,
-                    {0, 0, 0, (uint32_t)(job.y_off + (size_t)(row0 + 8 * mg * r) * job.y_pitch + 1024 * jj + 512 * h)},
-                    {1, 1, 8 * mg, 512}, {0, 0, job.y_pitch, 1}, -1, 0, true);
+                    {0, 0, 0, (uint32_t)(job.y_off + (size_t)(row0 + 8 * g_first(r)) * job.y_pitch + 1024 * jj + 512 * h)},
+                    il ? std::vector<uint32_t>{1, mg, 8, 512} : std::vector<uint32_t>{1, 1, 8 * mg, 512},
+                    il ? std::vector<uint32_t>{0, 16 * job.y_pitch, job.y_pitch, 1} : std::vector<uint32_t>{0, 0, job.y_pitch, 1},
+                    -1, 0, true);
             }
             // core row r's x: memtile 2 r
             for (uint32_t r = 0; r < (uint32_t)ROWS; r++)
                 seq->npu_dma_memcpy_nd(sizeof(char), 1, MM2S, IT[2 * r], npu_bd_id(2 + o), it_channel_0,
-                    {0, 0, 0, (uint32_t)(x_off + (size_t)(row0 / 8 + r * mg) * SX_CHUNK)},
-                    {1, ks, mg, SX_CHUNK}, {0, job.x_groups * SX_CHUNK, SX_CHUNK, 1}, -1, 0, false);
+                    {0, 0, 0, (uint32_t)(x_off + (size_t)(row0 / 8 + g_first(r)) * SX_CHUNK)},
+                    {1, ks, mg, SX_CHUNK}, {0, job.x_groups * SX_CHUNK, g_step * SX_CHUNK, 1}, -1, 0, false);
             if (++outstanding == 2) wait_call();
         }
     while (outstanding > 0) wait_call();

@@ -440,10 +440,21 @@ int main(int argc, char** argv) {
             {"in_proj attn Q8 2048 -> 9216 (nb 4)", p_ina, w_ina, x2048, D, D, {&ina}, 1.0f},
             {"mHC down Q8 8192 -> 256 (S 2)", p_hcd, w_hcd, x8192, HCD, HCD, {&hcd}, 1.0f / HC},
         };
+        // SX_HCDT=<tokens>: mHC down transposed, the tokens as the Q8_0 rows (all columns) and its 256 rows as x; a
+        // round of 8 units a group, G = the passes (a column's 8 units one group)
+        std::unique_ptr<qm> hcdt;
+        if (getenv("SX_HCDT")) {
+            const int NT = std::max(256, std::atoi(getenv("SX_HCDT")));
+            hcdt = std::make_unique<qm>(FMT_Q8, NT, HCD, 29);
+            overlay::dq_weights p;
+            p.fmt = FMT_Q8; p.U = NT / 16; p.S = 2; p.nc = HCD / 512; p.nb = 8; p.G = (p.U + 63) / 64;
+            p.w_ch = (size_t)p.G * p.nc * p.nb * UNIT;
+            sc.push_back({"mHC down^T Q8 8192 -> " + std::to_string(NT) + " tok", p, dense_bo(p, {hcdt.get()}, 1.0f), x8192, HCD, HCD, {hcdt.get()}, 1.0f});
+        }
         const uint32_t G8 = XROWS / 8;
         for (auto& c : sc) {
             for (const qm* q : c.parts) c.N += q->N;
-            c.pitch = c.w.S * (c.w.U + 63) / 64 * 1024;
+            c.pitch = c.w.S * ((c.w.U + 63) / 64) * 1024;
             xbs.push_back(std::make_unique<buffer<u8>>(first.create_bo_buffer<u8>(overlay::sx_x_bytes(c.K, G8))));
             overlay::sx_pack_x((const uint16_t*)c.xbo->data(), XROWS, c.ld, c.K, G8, xbs.back()->data());
             xbs.back()->sync_to_device();
@@ -626,6 +637,19 @@ int main(int argc, char** argv) {
             const double t = time_us([&] { (*big[i])(y, *c.xs, *c.wbo); }, ITERS);
             std::cout << "[sx-speed] " << std::left << std::setw(40) << c.name << " 2048 rows " << std::setw(6) << t << " us  " << std::setprecision(2)
                       << 2.0 * LMAX * c.K * c.N / t / 1e6 << " TOPS" << std::setprecision(0) << std::endl;
+        }
+        if (hcdt) {
+            // the engine's shape: 256 x rows (mHC down's rows) against the 2048 token rows
+            const sx_case& c = sc.back();
+            auto app = make_sx(c, HC_RANK);
+            const double t = time_us([&] { (*app)(y, *c.xs, *c.wbo); }, ITERS);
+            std::cout << "[sx-speed] " << std::left << std::setw(40) << c.name << " " << HC_RANK << " rows " << std::setw(6) << t << " us  "
+                      << std::setprecision(2) << 2.0 * HC_RANK * c.K * c.N / t / 1e6 << " TOPS" << std::setprecision(0) << std::endl;
+            // against mHC down as it is, over as many token rows
+            const sx_case& d = sc[6];
+            auto old = make_sx(d, c.N);
+            const double t0 = time_us([&] { (*old)(y, *d.xs, *d.wbo); }, ITERS);
+            std::cout << "[sx-speed] " << std::left << std::setw(40) << d.name << " " << c.N << " rows " << std::setw(6) << t0 << " us" << std::endl;
         }
         return 0;
     }

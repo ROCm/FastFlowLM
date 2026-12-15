@@ -29,8 +29,9 @@ public:
     npu_prefill(const npu_prefill&) = delete;
     npu_prefill& operator=(const npu_prefill&) = delete;
 
-    /// \brief the array lost the overlay's configuration (another xclbin ran): the next run switches in full
-    void begin() override;
+    /// \brief the array lost the overlay's configuration (another xclbin ran): the next run switches in full. P0: the
+    ///        pass's first row (head_pass)
+    void begin(int P0) override;
     void hc(int il, int mixer, const float* xn, int T, float* gate) override;
     u16* hc_x(int T) override;
     u8* hc_xq(int T, uint32_t& nb, uint32_t& rg) override;

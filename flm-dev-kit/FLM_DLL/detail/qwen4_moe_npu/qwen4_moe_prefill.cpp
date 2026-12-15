@@ -170,11 +170,12 @@ int sx_mask() {
 }
 
 // Q4M_HCD_T=0: mHC down as its own sx round (x = xn) at every T, instead of transposed (qwen4_moe_hct.hpp) from
-// Q4M_HCD_T_MIN tokens (default 1024; fewer: the plain round is as fast)
-bool hct_env(int T) {
+// Q4M_HCD_T_MIN tokens (default 128: 400 / 800 tokens 765 -> 738 / 1053 -> 980 ms; fewer: the plain round is as fast),
+// or a head_pass
+bool hct_env(int P0, int T) {
     static const bool on = [] { const char* e = std::getenv("Q4M_HCD_T"); return !e || std::atoi(e) != 0; }();
-    static const int min_t = [] { const char* e = std::getenv("Q4M_HCD_T_MIN"); return e ? std::atoi(e) : 1024; }();
-    return on && T >= min_t;
+    static const int min_t = [] { const char* e = std::getenv("Q4M_HCD_T_MIN"); return e ? std::atoi(e) : 128; }();
+    return on && (T >= min_t || head_pass(P0, T));
 }
 
 /// \brief u16 elements of x[rows][Din] as bfp16 A tiles
@@ -318,6 +319,7 @@ struct npu_prefill::Impl {
     npu_decode* dec = nullptr;
     npu_app_manager* am = nullptr;
     int configured = OP_NONE;
+    int P0 = 0;   // the pass's first row (begin)
     // run arguments: a dense product's x and y (xa, ya; mHC up's xb, yb), the experts' x, gate | up y and down y
     std::unique_ptr<buffer<u16>> xa, ya, xb, yb, xe, ye_gu, ye_dn;
     // the dense runs by (product, rows, the op the array comes from): one for every layer, whose weights are a run
@@ -837,7 +839,7 @@ npu_prefill::npu_prefill(npu_xclbin_manager& mgr, const std::string& xclbin, npu
 
 bool npu_prefill::ple_on(int T) const {
     static const int min_t = std::getenv("Q4M_PLE_NPU_MIN") ? std::atoi(std::getenv("Q4M_PLE_NPU_MIN")) : 256;
-    return p_->ple_w != nullptr && T >= min_t;
+    return p_->ple_w != nullptr && (T >= min_t || head_pass(p_->P0, T));
 }
 
 void npu_prefill::ple(const float* emb, int T, float* key, float* value) {
@@ -860,7 +862,10 @@ void npu_prefill::ple(const float* emb, int T, float* key, float* value) {
 
 npu_prefill::~npu_prefill() = default;
 
-void npu_prefill::begin() { p_->configured = OP_NONE; }
+void npu_prefill::begin(int P0) {
+    p_->configured = OP_NONE;
+    p_->P0 = P0;
+}
 
 namespace {
 // fewer rows: the host's attention is about as fast (Q4M_NPU_ATTN_MIN)
@@ -876,14 +881,14 @@ bool attn_presw() {
 
 void npu_prefill::attn_ahead(int T) {
     Impl& P = *p_;
-    if (!P.at || T < attn_min_t() || !attn_presw()) return;
+    if (!P.at || (T < attn_min_t() && !head_pass(P.P0, T)) || !attn_presw()) return;
     P.configured = OP_NONE;
     P.at->pre_switch();
 }
 
 bool npu_prefill::attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) {
     Impl& P = *p_;
-    if (!P.at || T < attn_min_t()) return false;
+    if (!P.at || (T < attn_min_t() && !head_pass(P.P0, T))) return false;
     P.configured = OP_NONE;   // another hw_context runs: the overlay's next run switches in full
     if (!attn_presw()) return P.at->run(qf, kc, vc, P0, T, o);
     return P.at->run(qf, kc, vc, P0, T, o, [&P] {
@@ -933,7 +938,7 @@ u16* npu_prefill::hc_x(int T) {
 
 u8* npu_prefill::hc_xt(int T) {
     Impl& P = *p_;
-    if (!P.hct_ok || !hct_env(T)) return nullptr;
+    if (!P.hct_ok || !hct_env(P.P0, T)) return nullptr;
     const size_t n = hct::bytes(T);
     // the units past T's tokens are never read back (their y columns are dropped)
     if (!P.xt || P.xt->size() < n) P.xt = std::make_unique<buffer<u8>>(P.am->create_bo_buffer<u8>(n + n / 4));

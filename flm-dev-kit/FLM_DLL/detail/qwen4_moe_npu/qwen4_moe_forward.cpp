@@ -2445,7 +2445,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         for (int st = 1; st < HC; st++) std::memcpy(res + (size_t)t * HCD + st * D, res + (size_t)t * HCD, D * sizeof(float));
     }, T > 1);
     // a long pass on the prefill backend: the residual as bf16 from here (res: the PLE block's fp32 copy)
-    const bool r16 = res16::on() && mm_ && T >= res16::min_t() && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr;
+    const bool r16 = res16::on() && mm_ && (T >= res16::min_t() || head_pass(P0, T)) && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr;
     if (r16 && s.res16.size() < (size_t)T * HCD) s.res16.resize((size_t)T * HCD);
     u16* const res16 = r16 ? s.res16.data() : nullptr;
     if (r16) res16::narrow(res16, res, T);
@@ -2454,7 +2454,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
     mm_backend* const mm = T > 1 ? (T <= 8 && vb_ ? vb_ : mm_) : nullptr;
     if (be_ && T > 1) be_->idle();
     if (vb_ && mm != vb_) vb_->idle();
-    if (mm) mm->begin();
+    if (mm) mm->begin(P0);
     // a decode pass: the PLE products on the side thread during layer 0 (1K decode: 0.73 ms per token off the host
     // path); a pass that throws waits for its side job (these or gdn_block's) before the ids go away
     // and a pass on the NPU's products too (2K prefill: ~135 ms beside layer 0; Q4M_PLE_SIDE_PF=0: inline)

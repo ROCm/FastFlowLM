@@ -23,6 +23,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -229,13 +230,22 @@ public:
 constexpr int IN_GDN = GCONV_CH + GVD + 2 * GV_H;   // 12352
 constexpr int IN_ATTN = 2 * QD + 2 * KVD;           // 9216
 
+/// \brief a pass of T tokens from row P0 resumes a prompt at a prefix head (the server ends those on multiples of 64): it
+///        takes the prefill paths gated by a row count (Q4M_PLE_NPU_MIN, Q4M_HCD_T_MIN, Q4M_NPU_ATTN_MIN, Q4M_RES16_MIN)
+///        from 16 rows, as the one pass of the whole prompt did, so its rows come out the same (Q4M_HEAD_PATHS=0: the
+///        paths' own minimums)
+inline bool head_pass(int P0, int T) {
+    static const bool on = [] { const char* e = std::getenv("Q4M_HEAD_PATHS"); return !e || std::atoi(e) != 0; }();
+    return on && P0 > 0 && P0 % 64 == 0 && T >= 16;
+}
+
 /// \brief the matrix products of a pass of T > 1 tokens (prefill) on another device: the same products as mv_backend,
 ///        rows of T tokens; the router, the combines and everything else stay with the caller
 class mm_backend {
 public:
     virtual ~mm_backend() = default;
-    /// \brief a pass starts: the device may have run something else since the last one
-    virtual void begin() {}
+    /// \brief a pass from row P0 starts: the device may have run something else since the last one
+    virtual void begin(int P0) { (void)P0; }
     /// \brief a pass on another backend follows: end anything resident on the device
     virtual void idle() {}
     /// \brief gate[T][HCD] = up . silu(down . xn[T][HCD] / HC) (mixer as in mv_backend::hc)
