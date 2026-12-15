@@ -293,10 +293,12 @@
     },
     "parakeet_tdt_npu": {
       "families": [
-        "parakeet-tdt-v2"
+        "parakeet-tdt-v2",
+        "parakeet-tdt-v3"
       ],
       "models": [
-        "parakeet-tdt-v2:0.6b"
+        "parakeet-tdt-v2:0.6b",
+        "parakeet-tdt-v3:0.6b"
       ],
       "uses": []
     },

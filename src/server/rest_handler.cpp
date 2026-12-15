@@ -1021,16 +1021,16 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
         }
         return;
     }
-    if (asr_family == "parakeet-tdt-v2") {
+    if (asr_family == "parakeet-tdt-v2" || asr_family == "parakeet-tdt-v3") {
         // Parakeet-TDT: an engine of its own beside the chat model, as Cohere Transcribe; its kernels are in the
-        // model's xclbin folder
+        // model's xclbin folder; the family sets the languages (v2 English, v3 25 European languages)
         try {
             auto [tag, info] = this->supported_models.get_model_info(ensure_tag);
             auto* device = utils::require_npu_device(npu_device_inst, power_mode);
             const std::string folder = info.value("xclbin_folder", info.at("name").get<std::string>());
             this->parakeet_asr_engine = std::make_unique<ParakeetASR>(device, this->preemption);
             this->parakeet_asr_engine->load_model(this->supported_models.get_model_path(tag),
-                                                  utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
+                                                  utils::path_join(utils::find_xclbin_path(), "xclbins", folder), asr_family);
             this->parakeet_asr_tag = tag;
         }
         catch (const std::exception& e) {
@@ -3598,7 +3598,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
 
 #ifndef FLM_NO_AUDIO
 ///@brief /v1/audio/transcriptions on an ASR engine of its own: Cohere Transcribe (-a cohere-transcribe2:...) or
-///       Parakeet-TDT (-a parakeet-tdt-v2:...), with the Whisper path's formats:
+///       Parakeet-TDT (-a parakeet-tdt-v2:... or parakeet-tdt-v3:...), with the Whisper path's formats:
 ///       json {model, text}; text; verbose_json {task, language, duration, text, segments, words, model}; srt; vtt. With
 ///       stream, the OpenAI transcription events: one transcript.text.delta per segment as each chunk (Cohere <= 35 s,
 ///       Parakeet <= 30 s) is done (with the segment's start, end and words beside the delta), then transcript.text.done
@@ -3615,7 +3615,7 @@ void RestHandler::handle_engine_transcription(Asr& engine, const std::string& ta
     const std::string language = request.value("language", "");
     const std::string answer_model = tag;
     if (!language.empty() && !engine.has_language(language)) {
-        send_response({{"error", {{"message", tag + " has no language '" + language + "' (" + Asr::languages() + ")"},
+        send_response({{"error", {{"message", tag + " has no language '" + language + "' (" + engine.languages() + ")"},
                                   {"type", "invalid_request_error"}, {"code", 400}}}});
         return;
     }
@@ -3994,7 +3994,7 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
             return;
         }
         if (this->parakeet_asr_engine) {
-            // -a parakeet-tdt-v2:...: the same, English only
+            // -a parakeet-tdt-v2:... (English) or parakeet-tdt-v3:... (25 European languages): the same
             handle_engine_transcription(*this->parakeet_asr_engine, this->parakeet_asr_tag, request, response_format, stream,
                                         send_response, send_streaming_response, cancellation_token);
             return;

@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <thread>
@@ -33,10 +34,13 @@ namespace {
 using clk = std::chrono::steady_clock;
 double since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
 
-constexpr int HD = 640, NOUT = 1030, BLANK = 1024, VOCAB = 1025, COLS = 8;
+// the resident head: NOUT rows (v2: tokens, blank, durations; v3: the "virtual" rows of tokens 0..1023, blank,
+// durations); v3 streams the head rows of tokens 1024..8191 from DDR (SH_*: 60 rowtiles per shim-fed L core)
+constexpr int HD = 640, NOUT = 1030, BLANK = 1024, VOCAB = 1025, COLS = 8, V3_VOCAB = 8193, V3_BLANK = 8192;
 constexpr uint32_t WCHUNK = 2880, TILE = 2 * WCHUNK, REC_B = 1344, OUT_B = 4288, PAY_B = 1280;
 constexpr uint32_t PRO_CH = 20, PRO_USED = 19 * WCHUNK, HUB_PRO_RECS = 39, UNITS = 40, GPAD = 64;
-constexpr uint32_t E_ROW_W = 360, E_ROWS = 1027, E_BD0 = 8;
+constexpr uint32_t E_ROW_W = 360, E_ROWS = 1027, E_ROWS_V3 = 8196, E_BD0 = 8;
+constexpr uint32_t SH_BD0 = 10, SH_BASE = 1024, SH_TILES = 60, SH_ROWS = 8 * SH_TILES, PRO_SB = 54528;
 constexpr uint32_t N_STATE_RECS = 8, STEPS_PER_BLOCK = 132, FREE_OUT_BLOCKS = 10, CAP_LAUNCH = 3 * STEPS_PER_BLOCK;
 constexpr uint32_t CT_LOCK_BASE = 0x1F000, RTP_SYNC = 6, SHIM_BD_BASE = 0x1D000, SHIM_BD_STRIDE = 0x20;
 constexpr uint32_t MT_BD_BASE = 0xA0000, MT_BD_STRIDE = 0x20, MT_OWN_WORDS = 0x80000 / 4;
@@ -52,16 +56,17 @@ constexpr size_t IN_RECS = 1 + parakeet_tdt_dec_npu::max_forced_steps + 16;
 constexpr size_t OUT_BLOCKS = parakeet_tdt_dec_npu::max_forced_steps + 1;
 
 /// the weight image (iron/dec_layout.py, dec_layout_e.py): [L2 image][hub prologue records][15 shim-fed L cores:
-/// prologue 20 chunks, D lap][E': 15 tables of 1027 rows x 1440 B]
+/// prologue 20 chunks, D lap][E': 15 tables of 1027 rows x 1440 B]; v3: [E': 8 tables (one per column) of 8196 rows x
+/// 1440 B][15 shim-fed L cores: streamed head, 60 rowtiles]
 struct layout_t {
-    bool e = false;
-    uint32_t lap = 0, res = 0, dch = 0, tbl_ch = 0, l2_chunks = 0;
+    bool e = false, v3 = false;
+    uint32_t lap = 0, res = 0, dch = 0, tbl_ch = 0, l2_chunks = 0, e_rows = 0;
     uint32_t bound[COLS + 1] = {};
-    size_t hub_pro_off = 0, cores_off = 0, core_bytes = 0, core_pro_bytes = 0, e_tables_off = 0, total = 0;
+    size_t hub_pro_off = 0, cores_off = 0, core_bytes = 0, core_pro_bytes = 0, e_tables_off = 0, heads_off = 0, total = 0;
     std::vector<int> res_idx, d_idx;
     std::map<std::string, std::pair<uint32_t, uint32_t>> stream_at;   // name -> (first chunk, chunks)
 
-    explicit layout_t(bool eprime) : e(eprime) {
+    layout_t(bool eprime, bool v3_) : e(eprime), v3(v3_) {
         lap = e ? 130 : 170;
         res = e ? 80 : 64;
         dch = lap - res;
@@ -89,10 +94,21 @@ struct layout_t {
         core_pro_bytes = PRO_CH * WCHUNK;
         core_bytes = core_pro_bytes + (size_t)dch * WCHUNK;
         e_tables_off = cores_off + 15 * core_bytes;
-        total = e_tables_off + (e ? 15 * (size_t)E_ROWS * E_ROW_W * 4 : 0);
+        e_rows = v3 ? E_ROWS_V3 : E_ROWS;
+        heads_off = e_tables_off + (e ? (v3 ? COLS : 15) * (size_t)e_rows * E_ROW_W * 4 : 0);
+        total = heads_off + (v3 ? 15 * (size_t)SH_TILES * TILE : 0);
     }
     size_t core_off(uint32_t l) const { return cores_off + (l - 1) * core_bytes; }
-    size_t e_off(uint32_t l) const { return e_tables_off + (size_t)(l - 1) * E_ROWS * E_ROW_W * 4; }
+    /// the E' table shim-fed L core l reads
+    size_t e_off(uint32_t l) const { return e_tables_off + (size_t)(v3 ? l / 2 : l - 1) * e_rows * E_ROW_W * 4; }
+    /// where L core l's 160 values of a token go: v2 row token + 2 of its table ((0,2) = l 0: (0,4)'s table, at 160);
+    /// v3 row token + 3 of its column's table, slot 0 = (c,2) (c = 0: (0,4)), slot 1 = (c,4) (c = 0: (0,2))
+    size_t e_at(int tok, int l) const {
+        if (!v3) return e_off(l ? l : 1) + ((size_t)(tok + 2) * E_ROW_W + (l ? 0 : 160)) * 4;
+        const int slot = l < 2 ? 1 - l : l % 2;
+        return e_off(l) + ((size_t)(tok + 3) * E_ROW_W + 160 * slot) * 4;
+    }
+    size_t head_off(uint32_t l) const { return heads_off + (size_t)(l - 1) * SH_TILES * TILE; }
 };
 
 /// a bf16 matrix [rows][640] (bits) of the package
@@ -122,10 +138,11 @@ void head_bias(uint8_t* out, const std::vector<float>& hb, int row0, int n) {
     std::memcpy(out, v, sizeof(v));
 }
 
-/// the decoder's tensors as the packers need them
+/// the decoder's tensors as the packers need them (head / head_b: the resident rows; v3: stream_head / stream_b = the
+/// real head rows of the tokens, 8192, and the real bias)
 struct dec_weights {
-    mat hh[2], ih[2], proj, head, emb;
-    std::vector<float> lstm_b[2], proj_b, head_b;
+    mat hh[2], ih[2], proj, head, emb, stream_head;
+    std::vector<float> lstm_b[2], proj_b, head_b, stream_b;
 };
 
 /// [layer][gate][64] fp32: the summed LSTM biases of units [UNITS l, UNITS l + UNITS)
@@ -143,7 +160,7 @@ void proj_bias(uint8_t* out, const dec_weights& W, int l) {
 }
 
 /// prologue of shim-fed L core l (kernel/dec_common.h PRO_*): own head and bias, LSTM / projector biases, the head and
-/// bias of the B core above
+/// bias of the B core above; v3: then the bias of its streamed head rows (padding rows 0)
 void prologue(uint8_t* out, const dec_weights& W, int l) {
     const int c = l / 2, r = l % 2 ? 4 : 2, k = 4 * c + r - 2, kb = k + 1;
     const bool extra = kb == 31;
@@ -153,6 +170,13 @@ void prologue(uint8_t* out, const dec_weights& W, int l) {
     proj_bias(out + 25280, W, l);
     head_region(out + 25536, W.head, 32 * kb, extra ? 5 : 4);
     head_bias(out + 54336, W.head_b, 32 * kb, extra ? 40 : 32);
+    if (!W.stream_head.p) return;
+    std::vector<float> sb(SH_ROWS, 0.f);
+    for (uint32_t i = 0; i < SH_ROWS; i++) {
+        const int tok = (int)(SH_BASE + SH_ROWS * (l - 1) + i);
+        if (tok < W.stream_head.rows) sb[i] = W.stream_b[tok];
+    }
+    std::memcpy(out + PRO_SB, sb.data(), SH_ROWS * 4);
 }
 
 /// one lap of L core l: [W_hh0 40][W_hh1 40][W_ih0 40][W_ih1 40][W_p 10] chunks (E': without W_ih0)
@@ -248,15 +272,16 @@ void pack(uint8_t* img, const layout_t& L, const dec_weights& W, int threads) {
             std::memcpy(d, chunk(l, i), WCHUNK);
             d += WCHUNK;
         }
+        if (L.v3) head_region(img + L.head_off(l), W.stream_head, (int)(SH_BASE + SH_ROWS * (l - 1)), SH_TILES);
     }
     if (!L.e) return;
-    // E'[token] = W_ih0 . emb[token] (bfp16 values, float64 sums, fp32 result); core l's table: row token + 2 holds its
-    // 4 gates x 40 units ((0,4) = l 1 also carries (0,2)'s 160 values)
+    // E'[token] = W_ih0 . emb[token] (bfp16 values, float64 sums, fp32 result): the 4 gates x 40 units of core l at
+    // L.e_at(token, l)
     std::vector<float> wq, eq;
     quant_rows(W.ih[0], wq);
     quant_rows(W.emb, eq);
 #pragma omp parallel for num_threads(threads) schedule(dynamic, 8)
-    for (int tok = 0; tok < VOCAB; tok++) {
+    for (int tok = 0; tok < W.emb.rows; tok++) {
         const float* er = eq.data() + (size_t)tok * HD;
         for (int l = 0; l < 16; l++)
             for (int g = 0; g < 4; g++)
@@ -267,8 +292,7 @@ void pack(uint8_t* img, const layout_t& L, const dec_weights& W, int threads) {
                     for (int k = 0; k < HD; k++) s += (double)er[k] * (double)wr[k];
                     const float v = (float)s;
                     const int col = g * (int)UNITS + (int)u;
-                    if (l >= 1) std::memcpy(img + L.e_off(l) + ((size_t)(tok + 2) * E_ROW_W + col) * 4, &v, 4);
-                    else std::memcpy(img + L.e_off(1) + ((size_t)(tok + 2) * E_ROW_W + 160 + col) * 4, &v, 4);
+                    std::memcpy(img + L.e_at(tok, l) + (size_t)col * 4, &v, 4);
                 }
     }
 }
@@ -317,15 +341,23 @@ void gen_launch(npu_sequence* seq, const layout_t& L, const launch_key& k) {
                                    {0, 0, 0, 1}, pkt, 0, false);
             const uint32_t lap_words = L.dch * WCHUNK / 4, lap_at = (uint32_t)((off + L.core_pro_bytes) / 4);
             if (L.e) {
+                // the hub's control packets set the d1 / d2 strides per token (v3: 3 x 2 rows, else 2 x 2)
                 const uint32_t ebd = E_BD0 + ch;
-                seq->npu_dma_memcpy_nd(4, 0, MM2S, it, (npu_bd_id)ebd, itc, {0, 0, 0, (uint32_t)(L.e_off(l) / 4)}, {1, 2, 2, E_ROW_W},
-                                       {0, E_ROW_W, E_ROW_W, 1}, pkt, 0, false, normal_cache, 15, false);
+                seq->npu_dma_memcpy_nd(4, 0, MM2S, it, (npu_bd_id)ebd, itc, {0, 0, 0, (uint32_t)(L.e_off(l) / 4)},
+                                       {1, L.v3 ? 3u : 2u, 2, E_ROW_W}, {0, E_ROW_W, E_ROW_W, 1}, pkt, 0, false, normal_cache, 15, false);
                 seq->rtp_write(it, SHIM_BD_BASE + SHIM_BD_STRIDE * ebd + 28, ((4 + ch) << 27) | (1u << 26) | (1u << 25));
             }
-            if (k.ctrl)
+            if (k.ctrl) {
                 seq->npu_dma_memcpy_nd(4, 0, MM2S, it, (npu_bd_id)(4 + ch), itc, {0, 0, 0, lap_at}, {1, 1, 1, lap_words}, {0, 0, 0, 1}, pkt,
                                        0, false, normal_cache, 15, false);
-            else if (k.K > 0)
+                if (L.v3) {
+                    // the streamed head rows: after the lap (chained), or alone (a joint step without a predictor step)
+                    const uint32_t hbd = SH_BD0 + ch;
+                    seq->rtp_write(it, SHIM_BD_BASE + SHIM_BD_STRIDE * (4 + ch) + 28, (hbd << 27) | (1u << 26) | (1u << 25));
+                    seq->npu_dma_memcpy_nd(4, 0, MM2S, it, (npu_bd_id)hbd, itc, {0, 0, 0, (uint32_t)(L.head_off(l) / 4)},
+                                           {1, 1, 1, SH_TILES * TILE / 4}, {0, 0, 0, 1}, pkt, 0, false, normal_cache, 15, false);
+                }
+            } else if (k.K > 0)
                 seq->npu_dma_memcpy_nd(4, 0, MM2S, it, (npu_bd_id)(4 + ch), itc, {0, 0, 0, lap_at}, {(uint32_t)k.K, 1, 1, lap_words},
                                        {0, 0, 0, 1}, pkt, 0, false);
         }
@@ -397,7 +429,15 @@ struct parakeet_tdt_dec_npu::Impl {
     long launch_count = 0, abort_launch = -1, stuck_launch = parakeet_tdt_test::stuck_at("dec");
     int abort_us = 0;
 
-    explicit Impl(path p_) : p(p_), L(p_ == path::e) {}
+    int vocab = VOCAB, blank = BLANK, nout = NOUT;   // real ids (v3: 8193, 8192, 8198)
+
+    Impl(path p_, bool v3) : p(p_), L(p_ == path::e, v3) {
+        if (v3) {
+            vocab = V3_VOCAB;
+            blank = V3_BLANK;
+            nout = V3_VOCAB + 5;
+        }
+    }
     bool ctrl() const { return p != path::b; }
 
     seq_t& get(const launch_key& k) {
@@ -516,10 +556,10 @@ struct parakeet_tdt_dec_npu::Impl {
         int s = s0, t = t0, prev = prev0;
         for (size_t i = first; i < steps.size(); i += 8) {
             const int32_t* q = steps.data() + i;
-            if (q[0] != s || q[4] != t || q[5] != prev || q[1] < 0 || q[1] >= VOCAB || q[2] < 0 || q[2] > 4 || t >= F)
+            if (q[0] != s || q[4] != t || q[5] != prev || q[1] < 0 || q[1] >= vocab || q[2] < 0 || q[2] > 4 || t >= F)
                 throw run_error("parakeet_tdt decoder: inconsistent step " + std::to_string(s));
-            const int d = (q[1] == BLANK && q[2] == 0) ? 1 : q[2];
-            if (q[1] != BLANK) prev = q[1];
+            const int d = (q[1] == blank && q[2] == 0) ? 1 : q[2];
+            if (q[1] != blank) prev = q[1];
             t += d;
             s++;
         }
@@ -532,7 +572,7 @@ struct parakeet_tdt_dec_npu::Impl {
     std::vector<int32_t> run_free(int F, int cap_total, bool& capped) {
         std::vector<int32_t> steps;
         const bool by_ctrl = ctrl();
-        int tt = 0, prev = BLANK, need_pred = 1, s = 0, restore = 0;
+        int tt = 0, prev = blank, need_pred = 1, s = 0, restore = 0;
         state_t st;
         for (int n = 0;; n++) {
             if (n > 4000) throw run_error("parakeet_tdt decoder: too many launches");
@@ -572,17 +612,22 @@ struct parakeet_tdt_dec_npu::Impl {
     }
 };
 
-const char* parakeet_tdt_dec_npu::xclbin_name(path p) { return p == path::e ? "dec_loop_e.xclbin" : "dec_loop.xclbin"; }
+const char* parakeet_tdt_dec_npu::xclbin_name(path p, bool v3) {
+    return v3 ? "dec_loop_v3.xclbin" : p == path::e ? "dec_loop_e.xclbin" : "dec_loop.xclbin";
+}
 const char* parakeet_tdt_dec_npu::name(path p) { return p == path::e ? "e" : p == path::a ? "a" : "b"; }
 
 parakeet_tdt_dec_npu::parakeet_tdt_dec_npu(npu_xclbin_manager* npu, const std::string& xclbin_dir, const parakeet_tdt_cpu::safetensors_file& f,
                                            const parakeet_tdt_decoder_config& cfg, path p)
-    : impl_(std::make_unique<Impl>(p)) {
+    : impl_(std::make_unique<Impl>(p, cfg.vocab == V3_VOCAB)) {
     Impl& I = *impl_;
-    if (cfg.hidden != HD || cfg.layers != 2 || cfg.vocab != VOCAB || cfg.blank != BLANK || cfg.durations != std::vector<int>{0, 1, 2, 3, 4})
-        throw std::runtime_error("parakeet_tdt_dec_npu: dec_loop is built for hidden 640, 2 layers, 1025 tokens, durations 0..4");
+    const bool v3 = I.L.v3;
+    if (cfg.hidden != HD || cfg.layers != 2 || cfg.vocab != I.vocab || cfg.blank != I.blank || cfg.durations != std::vector<int>{0, 1, 2, 3, 4})
+        throw std::runtime_error("parakeet_tdt_dec_npu: dec_loop is built for hidden 640, 2 layers, 1025 or 8193 tokens (blank last), "
+                                 "durations 0..4");
+    if (v3 && p != path::e) throw std::runtime_error("parakeet_tdt_dec_npu: the 8193-token dec_loop runs on path e only");
     if (!npu) throw std::runtime_error("parakeet_tdt_dec_npu: no NPU");
-    const std::string xclbin = (std::filesystem::path(xclbin_dir) / xclbin_name(p)).string();
+    const std::string xclbin = (std::filesystem::path(xclbin_dir) / xclbin_name(p, v3)).string();
     if (xclbin_dir.empty() || !std::filesystem::exists(xclbin)) throw std::runtime_error("no " + xclbin);
     I.threads = parakeet_tdt_cpu::threads();
     dec_weights W;
@@ -602,10 +647,25 @@ parakeet_tdt_dec_npu::parakeet_tdt_dec_npu(npu_xclbin_manager* npu, const std::s
     }
     W.proj = m("decoder.decoder_projector.weight", HD);
     W.proj_b = f.f32("decoder.decoder_projector.bias");
-    W.head = m("joint.head.weight", NOUT);
+    W.head = m("joint.head.weight", I.nout);
     W.head_b = f.f32("joint.head.bias");
-    W.emb = m("decoder.embedding.weight", VOCAB);
-    if (W.proj_b.size() != (size_t)HD || W.head_b.size() != (size_t)NOUT) throw std::runtime_error("parakeet_tdt_dec_npu: bias size");
+    W.emb = m("decoder.embedding.weight", I.vocab);
+    if (W.proj_b.size() != (size_t)HD || W.head_b.size() != (size_t)I.nout) throw std::runtime_error("parakeet_tdt_dec_npu: bias size");
+    // v3: resident rows = tokens 0..1023, then blank and the durations (the real rows 8192..8197); the rest streams
+    std::vector<uint16_t> vhead;
+    if (v3) {
+        W.stream_head = mat{W.head.p, V3_BLANK};
+        W.stream_b = W.head_b;
+        vhead.resize((size_t)NOUT * HD);
+        std::vector<float> vb(NOUT);
+        for (int v = 0; v < NOUT; v++) {
+            const int r = v < BLANK ? v : V3_BLANK + (v - BLANK);
+            std::memcpy(vhead.data() + (size_t)v * HD, W.head.p + (size_t)r * HD, HD * sizeof(uint16_t));
+            vb[v] = W.stream_b[r];
+        }
+        W.head = mat{vhead.data(), NOUT};
+        W.head_b = std::move(vb);
+    }
     I.mgr = npu->register_xclbin(xclbin);
     I.io = std::make_unique<npu_app>(I.mgr->create_app());
     I.W = I.io->create_bo_buffer<uint8_t>(I.L.total);
@@ -656,9 +716,9 @@ std::vector<parakeet_tdt_decoder::step> parakeet_tdt_dec_npu::greedy(const float
         s.t = steps[i + 4];
         s.prev = steps[i + 5];
         s.token = steps[i + 1];
-        s.duration = (s.token == BLANK && steps[i + 2] == 0) ? 1 : steps[i + 2];
+        s.duration = (s.token == I.blank && steps[i + 2] == 0) ? 1 : steps[i + 2];
         r.push_back(s);
-        I.t.tokens += s.token != BLANK;
+        I.t.tokens += s.token != I.blank;
     }
     I.t.steps = (int)r.size();
     if (capped) *capped = cap;
@@ -672,30 +732,30 @@ void parakeet_tdt_dec_npu::forced(const float* joint_enc, int frames, const std:
     I.t = {};
     const auto t0 = clk::now();
     const int S = (int)tv.size();
-    logits.assign((size_t)S * NOUT, 0.f);
+    logits.assign((size_t)S * I.nout, 0.f);
     if (S == 0) return;
     if (S > max_forced_steps || (int)tok.size() != S || frames > max_frames) throw std::logic_error("parakeet_tdt_dec_npu: forced path too long");
     for (size_t i = 0; i < (size_t)frames * HD; i++) I.enc[i] = pk::f2bf(joint_enc[i]);
     int K = 0;
-    for (int k = 0; k < S; k++) K += (k == 0 || tok[k - 1] != BLANK);
+    for (int k = 0; k < S; k++) K += (k == 0 || tok[k - 1] != I.blank);
     if (!I.ctrl() && K > 256) throw std::logic_error("parakeet_tdt_dec_npu: forced path has more than 256 predictor steps");
     for (int attempt = 0;; attempt++) {
         try {
             rec_writer w{I.in.data(), IN_RECS};
-            I.write_cfg(w, 0, FL_LOGITS | (I.ctrl() ? FL_CTRL : 0), K, frames, 0, S, BLANK, 0, 1, 0, 0, S, 10 * frames - 1, S + 1);
-            int prev = BLANK;
+            I.write_cfg(w, 0, FL_LOGITS | (I.ctrl() ? FL_CTRL : 0), K, frames, 0, S, I.blank, 0, 1, 0, 0, S, 10 * frames - 1, S + 1);
+            int prev = I.blank;
             for (int k = 0; k < S; k++) {
                 if (tv[k] < 0 || tv[k] >= frames) throw std::logic_error("parakeet_tdt_dec_npu: path frame out of range");
                 w.open(RK_STEP);
                 int32_t* h = w.hdr();
                 h[1] = k;
-                h[2] = (k == 0 || tok[k - 1] != BLANK);
+                h[2] = (k == 0 || tok[k - 1] != I.blank);
                 h[3] = tv[k];
                 h[4] = prev;
                 h[5] = tok[k];
                 std::memcpy(w.pay(), I.enc.data() + (size_t)tv[k] * HD, PAY_B);
                 w.next();
-                if (tok[k] != BLANK) prev = tok[k];
+                if (tok[k] != I.blank) prev = tok[k];
             }
             const launch_key key{0, I.ctrl() ? 1 : 0, K, (int)w.n, S + 1};
             I.launch(key, w.n);
@@ -703,7 +763,20 @@ void parakeet_tdt_dec_npu::forced(const float* joint_enc, int frames, const std:
                 const uint8_t* blk = I.out.data() + (size_t)k * OUT_B;
                 const int32_t* h = (const int32_t*)blk;
                 if (h[0] != OB_LOGITS || h[1] != k || h[5] != tv[k]) throw run_error("parakeet_tdt decoder: bad logits block " + std::to_string(k));
-                std::memcpy(logits.data() + (size_t)k * NOUT, blk + 64, NOUT * sizeof(float));
+                float* lk = logits.data() + (size_t)k * I.nout;
+                if (!I.L.v3) {
+                    std::memcpy(lk, blk + 64, NOUT * sizeof(float));
+                    continue;
+                }
+                // v3: the block holds the resident (virtual) rows; of the streamed tokens only the best one comes back,
+                // as its index (h[2]) and its order key (h[4], the float bits made monotonic: b < 0 ? b ^ 0x7FFFFFFF : b)
+                std::fill(lk, lk + I.nout, -std::numeric_limits<float>::infinity());
+                const float* vl = (const float*)(blk + 64);
+                for (int v = 0; v < NOUT; v++) lk[v < BLANK ? v : V3_BLANK + (v - BLANK)] = vl[v];
+                if (h[2] >= BLANK && h[2] < V3_BLANK) {
+                    const int32_t b = h[4] < 0 ? h[4] ^ 0x7FFFFFFF : h[4];
+                    std::memcpy(lk + h[2], &b, sizeof(float));
+                }
             }
             break;
         } catch (const run_error& e) {

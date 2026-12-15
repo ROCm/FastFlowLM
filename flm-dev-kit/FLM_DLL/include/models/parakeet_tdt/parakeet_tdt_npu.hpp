@@ -2,8 +2,8 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file parakeet_tdt_npu.hpp
-/// \brief parakeet_tdt_npu: NVIDIA Parakeet-TDT-0.6B-v2 (transformers' ParakeetForTDT), English speech to text with word
-///        times. A FastConformer encoder (24 blocks, rel_pos attention) and a TDT decoder (LSTM predictor, joint with token
+/// \brief parakeet_tdt_npu: NVIDIA Parakeet-TDT-0.6B-v2 (English) and -v3 (25 European languages) (transformers'
+///        ParakeetForTDT), speech to text with word times. A FastConformer encoder (24 blocks, rel_pos attention) and a TDT decoder (LSTM predictor, joint with token
 ///        and duration heads). Features on the host; encoder blocks on the NPU (or the host); greedy TDT loop on the NPU on Linux XRT
 ///        (or the host with PARAKEET_DECODER=host).
 ///        Weights from the package's model.safetensors (bf16 matrices, fp32 vectors), text from its tokenizer.json.
@@ -34,7 +34,7 @@ public:
 
     /// \param npu the NPU (nullptr: everything on the host)
     /// \param model_dir the package folder: model.safetensors, config.json, processor_config.json, tokenizer.json
-    /// \param xclbin_dir the folder of block_fused.xclbin, dec_loop.xclbin, dec_loop_e.xclbin
+    /// \param xclbin_dir the folder of block_fused.xclbin and dec_loop.xclbin, dec_loop_e.xclbin (v2) or dec_loop_v3.xclbin (v3)
     parakeet_tdt_npu(npu_xclbin_manager* npu, const std::string& model_dir, const std::string& xclbin_dir = {});
     ~parakeet_tdt_npu();
     parakeet_tdt_npu(const parakeet_tdt_npu&) = delete;

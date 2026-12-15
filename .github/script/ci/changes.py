@@ -844,7 +844,7 @@ ENGINES = {
     # Cohere Transcribe 2: its engine and its server frontend (src/common/cohere_asr).
     ("cohere_asr",):                         ("cohere-transcribe2",),
     # Parakeet-TDT: its engine and its server frontend (src/common/parakeet_tdt).
-    ("parakeet_tdt",):                       ("parakeet-tdt-v2",),
+    ("parakeet_tdt",):                       ("parakeet-tdt-v2", "parakeet-tdt-v3"),
     # A frontend with no engine library: its families run on oga-hipep alone.
     ("template_chat",):                      ("laguna", "nemotron-h", "step3.5"),
     # Built but registered for no catalog family.
@@ -875,7 +875,7 @@ FRONTEND_FAMILIES = {
 SUBSYSTEMS = (
     ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3", "whisper")),
     ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
-    ("parakeet_tdt frontend", r"src/(common|include)/parakeet_tdt/", ("parakeet-tdt-v2",)),
+    ("parakeet_tdt frontend", r"src/(common|include)/parakeet_tdt/", ("parakeet-tdt-v2", "parakeet-tdt-v3")),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
      ("embed-gemma",)),
     # d1's own contracts and models, d1o (d1-omni:600m) included (first match wins: before the shared decision code)
@@ -1130,7 +1130,8 @@ LABEL_SUITES = (("decision", "decision"), ("reranking", "rerank"), ("embeddings"
 # hand).
 NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding",
                           "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr",
-                          "cohere-transcribe2": "asr", "parakeet-tdt-v2": "asr", "qwen3-reranker": "rerank"}
+                          "cohere-transcribe2": "asr", "parakeet-tdt-v2": "asr", "parakeet-tdt-v3": "asr",
+                          "qwen3-reranker": "rerank"}
 
 
 # Suites whose pr tier lists no fixed model (an 8B reranker is too big for every

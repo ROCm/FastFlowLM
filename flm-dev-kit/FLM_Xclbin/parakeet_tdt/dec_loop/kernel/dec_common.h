@@ -21,14 +21,26 @@ constexpr int UNITS = 40;
 constexpr int GPAD = 64;
 constexpr int MSG_B = 1344, REC_B = 1344, OUT_B = 4288, PAY_B = 1280, OUT_PAY_B = 4224;
 constexpr int NLOGIT = 1056;
+#ifdef DEC_V3
+// v3 (8192 tokens + blank): the resident head rows are virtual: 0..1023 = tokens 0..1023, 1024 = blank, 1025..1029 =
+// durations (the host packs them so); the ids the argmax gives out are the real ones
+constexpr int BLANK = 8192, NTOK = 8193;
+#else
 constexpr int BLANK = 1024, NTOK = 1025;
+#endif
 
 // ---- the lap: 170 chunks [W_hh0 40][W_hh1 40][W_ih0 40][W_ih1 40][W_p 10]; 64 of them come from the north ring ----
 #ifdef DEC_EPRIME
 // E': W_ih0 . emb comes per token from DDR (2 chunks first in the shim lap stream); the lap has no W_ih0 part
-constexpr int LAP = 130, RES = 80, DCH = LAP - RES, E_CH = 2, PRO_CH = 20, TBL_CH = 0, TBL_ROWS = 32, TBL_ROW_B = 90,
+#ifdef DEC_V3
+// v3: 8196 E' rows need 3 dims (6 rows, the last one = the token's), 3 chunks
+constexpr int E_CHUNKS = 3;
+#else
+constexpr int E_CHUNKS = 2;
+#endif
+constexpr int LAP = 130, RES = 80, DCH = LAP - RES, E_CH = E_CHUNKS, PRO_CH = 20, TBL_CH = 0, TBL_ROWS = 32, TBL_ROW_B = 90,
               FIRST_RES = -1;
-constexpr int E_ROW_B = 1440, E_OWN = 3 * E_ROW_B - WCHUNK_B, E_02 = E_OWN + 640, E_ROW_W = E_ROW_B / 4;
+constexpr int E_ROW_B = 1440, E_OWN = (2 * E_CH - 1) * E_ROW_B - (E_CH - 1) * WCHUNK_B, E_02 = E_OWN + 640, E_ROW_W = E_ROW_B / 4;
 constexpr bool res_at(int i) { return ((i + 1) * RES) / LAP > (i * RES) / LAP; }
 #else
 constexpr int LAP = 170, RES = 64, DCH = LAP - RES, E_CH = 0, PRO_CH = 20, TBL_CH = 34, TBL_ROWS = 32, TBL_ROW_B = 90,
@@ -64,12 +76,24 @@ constexpr int WS_BYTES = HEAD_OFF + 5 * ROWTILE_B;   // 43136
 
 // ---- L core state ----
 constexpr int LB_OFF = 0, PB_OFF = 2048, G0_OFF = 2304, G1_OFF = 3328, C0_OFF = 4352, C1_OFF = 4608, HS_OFF = 4864;
+#ifdef DEC_V3
+// + the bias of the streamed head rows (SH_ROWS fp32)
+constexpr int SB_OFF = 5120, LSTATE_BYTES = 7040;
+#else
 constexpr int LSTATE_BYTES = 5120;
+#endif
 
 // ---- prologue of a shim-fed L core (bytes, 20 chunks): own head, own bias, LSTM / projector biases, the head and
 //      bias of the B core above ----
 constexpr int PRO_HEAD = 0, PRO_HEADB = 23040, PRO_LB = 23232, PRO_PB = 25280, PRO_BHEAD = 25536,
               PRO_BHEADB = 54336, PRO_BYTES = 54528;
+#ifdef DEC_V3
+// v3: + the bias of the streamed head rows. The head rows past the resident ones stream from DDR every joint step to
+// the 15 shim-fed L cores (shim BDs 10/11): core l gets tokens [SH_BASE + SH_ROWS (l - 1), + SH_ROWS), SH_TILES
+// rowtiles of 2 chunks; rows from BLANK on are padding
+constexpr int SH_BASE = 1024, SH_TILES = 60, SH_ROWS = 8 * SH_TILES, PRO_SB = PRO_BYTES, PRO_SB_END = PRO_SB + 4 * SH_ROWS;
+static_assert(PRO_SB_END <= PRO_CH * WCHUNK_B && SB_OFF + 4 * SH_ROWS <= LSTATE_BYTES, "v3 prologue / L core state");
+#endif
 // ---- the hub's records for (0,2) and itself ----
 constexpr int HP_HEAD = 0, HP_HEADB = 23040, HP_LB = 23232, HP_PB = 25280, HP_OWNHEAD = 25536, HP_OWNHEADB = 48576,
               HP_BYTES = 48768, HP_RECS = 39;

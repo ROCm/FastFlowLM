@@ -13,6 +13,9 @@
 #   Control packets (mode (a)): (0,4) MM2S0 sends id 10 -> shims 1..7 and id 11 -> shims 0..7 (TileControl).
 #   "python3 dec_loop_aie.py e" (= dec_loop_e_aie.py) = E' (dec_layout_e.py): no table in L2, (0,4) sends 4 packets
 #   per step (dims of shim BDs 8/9, then pushes 8/9, which chain to the lap BDs 4/5).
+#   "python3 dec_loop_aie.py v3" (= dec_loop_v3_aie.py) = E' for v3 (8192 tokens): the lap BDs chain to the head BDs
+#   10/11 (the streamed head rows); a joint step without a predictor step pushes 10/11 (the hub sets the values of
+#   packets C/D, two more hub arguments). Larger L core state (the streamed rows' bias).
 import os
 import sys
 
@@ -24,16 +27,17 @@ from aie.helpers.dialects.ext.scf import _for as range_
 from aie.ir import Block, InsertionPoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-E_MODE = len(sys.argv) > 1 and sys.argv[1] == "e"
+V3 = len(sys.argv) > 1 and sys.argv[1] == "v3"
+E_MODE = len(sys.argv) > 1 and sys.argv[1] in ("e", "v3")
 if E_MODE:
     import dec_layout_e as L
 else:
     import dec_layout as L
-OBJ = "_e.o" if E_MODE else ".o"
+OBJ = "_v3.o" if V3 else "_e.o" if E_MODE else ".o"
 
 COLS = 8
 WS = 43136
-LSTATE = 5120
+LSTATE = 7040 if V3 else 5120
 WCHUNK = L.WCHUNK
 MSG = 1344
 REC = 1344
@@ -109,6 +113,8 @@ def design():
             hub_args = [ws_ty, dec_ty, rec_ty, rec_ty, msg_ty, msg_ty, out_ty, ws_ty, ls_ty]
             if E_MODE:
                 hub_args += [i32(3), i32(3)]
+            if V3:
+                hub_args += [i32(2), i32(2)]
             hub = aie.external_func("hub", hub_args + [T.i32(), T.i32()])
 
             l2 = [aie.buffer(tile=MT[c], datatype=u8(L.MT_CHUNKS[c] * WCHUNK), name=f"l2_{c}") for c in range(COLS)]
@@ -153,7 +159,10 @@ def design():
                         @aie.core(t, link_with="hub" + OBJ, stack_size=4096)
                         def core_body():
                             for _ in range_(0xFFFFFFFF):
-                                if E_MODE:
+                                if V3:
+                                    hub(ws[(0, 3)], dec, rb[0], rb[1], ob[0], ob[1], qb, ws02, ls02, ctrl_e[0], ctrl_e[1],
+                                        ctrl_e[2], ctrl_e[3], 0, 3)
+                                elif E_MODE:
                                     hub(ws[(0, 3)], dec, rb[0], rb[1], ob[0], ob[1], qb, ws02, ls02, ctrl_e[0], ctrl_e[1], 0, 3)
                                 else:
                                     hub(ws[(0, 3)], dec, rb[0], rb[1], ob[0], ob[1], qb, ws02, ls02, 0, 3)

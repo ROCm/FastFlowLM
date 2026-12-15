@@ -164,7 +164,7 @@ public:
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
 #ifndef FLM_NO_AUDIO
-    /// \brief /v1/audio/transcriptions on an ASR engine of its own (-a cohere-transcribe2:..., -a parakeet-tdt-v2:...):
+    /// \brief /v1/audio/transcriptions on an ASR engine of its own (-a cohere-transcribe2:..., -a parakeet-tdt-v2/v3:...):
     ///        the same formats as Whisper's. Asr is CohereASR or ParakeetASR (the same result types and calls).
     template <class Asr>
     void handle_engine_transcription(Asr& engine, const std::string& tag, const json& request,
@@ -299,7 +299,7 @@ private:
     /// \brief the --asr model when it is Cohere Transcribe (cohere-transcribe2:...): answers every transcription
     std::unique_ptr<CohereASR> cohere_asr_engine;
     std::string cohere_asr_tag;
-    /// \brief the --asr model when it is Parakeet-TDT (parakeet-tdt-v2:...): answers every transcription
+    /// \brief the --asr model when it is Parakeet-TDT (parakeet-tdt-v2:... or parakeet-tdt-v3:...): answers every transcription
     std::unique_ptr<ParakeetASR> parakeet_asr_engine;
     std::string parakeet_asr_tag;
 #endif

@@ -5,6 +5,7 @@
 // A lap (one predictor step) is 170 chunks; the resident ones (is_res) come from the north B core's ring, the others
 // from this core's own ring. (0,2) gets both parts from L2 (own ring and the hub's S2MM1 ring) and has no prologue
 // stream (the hub writes its head and biases).
+// v3: a joint step of a shim-fed core also takes its streamed head rows (head_stream) from its own ring.
 #include "dec_common.h"
 
 AIE_PING_FLAG w_odd = false;
@@ -98,6 +99,9 @@ void prologue(ctx_t& c) {
             else if (o < PRO_BHEAD) dst = c.ls + PB_OFF + (o - PRO_PB);
             else if (o < PRO_BHEADB) dst = c.wsb + HEAD_OFF + (o - PRO_BHEAD);
             else if (o < PRO_BYTES) dst = c.wsb + HEADB_OFF + (o - PRO_BHEADB);
+#ifdef DEC_V3
+            else if (o < PRO_SB_END) dst = c.ls + SB_OFF + (o - PRO_SB);
+#endif
             if (dst) copy_bytes(dst, p + i, 64);
         }
         w_done();
@@ -161,9 +165,19 @@ void e_init(ctx_t& c, float* g0, const float* lb) {
         acq(D_NORTH, RES_GO);
         e = (const float*)(c.wsp + XI_OFF);
     } else {
+#ifdef DEC_V3
+        // the column's table row: [(c,2) 160][(c,4) 160] ((0,4) first at c = 0); only the last chunk is needed
+        for (int i = 0; i < E_CH - 1; i++) {
+            w_take(c);
+            w_done();
+        }
+        p1 = w_take(c);
+        e = (const float*)(p1 + E_OWN + (c.row4 && c.col > 0 ? 640 : 0));
+#else
         p0 = w_take(c);
         p1 = w_take(c);
         e = (const float*)(p1 + E_OWN);
+#endif
         if (c.col == 0) {
             copy_f32((float*)(c.wsp + XI_OFF), (const float*)(p1 + E_02), 4 * UNITS);
             rel(D_SOUTH, RES_GO);
@@ -172,9 +186,32 @@ void e_init(ctx_t& c, float* g0, const float* lb) {
     for (int g = 0; g < 4; g++)
         for (int u = 0; u < UNITS; u += 8)
             aie::store_v(g0 + g * GPAD + u, aie::add(aie::load_v<8>(lb + g * GPAD + u), aie::load_v<8>(e + g * UNITS + u)));
+#ifdef DEC_V3
+    if (p1) w_done();
+    (void)p0;
+#else
     if (p0) {
         w_done();
         w_done();
+    }
+#endif
+}
+#endif
+
+#ifdef DEC_V3
+/// the streamed head rows of this core (own ring, shim BD 10/11, 2 chunks a rowtile) into the best
+__attribute__((noinline)) void head_stream(ctx_t& c, const uint8* xt, best_t& b) {
+    const float* sb = (const float*)(c.ls + SB_OFF);
+    float* lg = (float*)(c.ws + LG_OFF) + 32;
+    const int row0 = SH_BASE + SH_ROWS * (c.l - 1);
+    for (int t = 0; t < SH_TILES; t++) {
+        MMUL acc = acc_init(sb + 8 * t);
+        mv_part(acc, w_take(c), xt, 0, HALF_KT);
+        w_done();
+        mv_part(acc, w_take(c), xt, HALF_KT, HALF_KT);
+        w_done();
+        aie::store_v(lg, acc_row0(acc));
+        argmax_rows(lg, 8, row0 + 8 * t, BLANK, b.key, b.idx);
     }
 }
 #endif
@@ -249,6 +286,9 @@ void joint(ctx_t& c, const uint8* msg) {
     head_logits(lg, c.ws + HEAD_OFF, (const float*)(c.ws + HEADB_OFF), xt, 4);
     best_t b;
     argmax_rows(lg, 32, 32 * c.k, NTOK, b.key, b.idx);
+#ifdef DEC_V3
+    if (!c.own_l2) head_stream(c, xt, b);
+#endif
     float* pv = vvec(c.wsp);
     if (c.row4) {
         acq(D_OWN, G_FULL);
