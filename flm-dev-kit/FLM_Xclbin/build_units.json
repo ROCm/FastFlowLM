@@ -1304,12 +1304,14 @@
         "SHARE",
         "TEXT",
         "TEXT_W16",
+        "TEXT_W16_GEGLU",
         "VISION"
       ],
       "artifacts": [
         "xclbins-dequant_mm_bfp16_acc16_512x1024_SHARE",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16",
+        "xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16_GEGLU",
         "xclbins-dequant_mm_bfp16_acc16_512x1024_VISION"
       ]
     },

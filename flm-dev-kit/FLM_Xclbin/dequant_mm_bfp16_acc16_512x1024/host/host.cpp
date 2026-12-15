@@ -8,7 +8,8 @@
 // act 0 none, 1 silu, 2 gelu, 3 GLU (Dout weight rows in slabs [up 512 | gate 512] -> Dout / 2 channels)
 // act 5: chain_test, a GLU mm into bfp16 hid and a down mm to [Dn=2560] (argument 8) reading it; argument 9 = 2:
 // the TEXT_W16 build
-// An xclbin path containing "SHARE" selects the SHARE build's sequences (gen_dequant_mm_acc16 share).
+// An xclbin path containing "SHARE" selects the SHARE build's sequences (gen_dequant_mm_acc16 share); one containing
+// "GEGLU" (the TEXT_W16_GEGLU build) checks the GLU acts with tanh GELU as the gate activation.
 // The reference multiplies the bfp16-rounded x (exactly what the cores see) by the dequantised weights in fp32,
 // so the reported error is the kernel's own: bfp16 weights and the bf16 partial sums between 256 k slices.
 #include <bits/stdc++.h>
@@ -21,6 +22,7 @@
 
 using clk = std::chrono::steady_clock;
 static bool g_share = false;
+static int g_glu_act = 1;   // the GLU gate activation of act_ref: 1 silu, 2 tanh GELU (GEGLU build)
 
 // row-block-major Q4_K chunks -> the device layout (pairs of row blocks interleaved along the column blocks)
 static void device_layout(uint8_t* dst, const uint8_t* src, uint32_t Dout, uint32_t Din) {
@@ -145,7 +147,7 @@ static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint3
         for (uint32_t n = 0; n < H; n++) {
             const uint32_t upr = 1024 * (n / 512) + n % 512;
             const float u = dot(&xf[(size_t)l * Din], &wd[(size_t)upr * Din], Din), g = dot(&xf[(size_t)l * Din], &wd[(size_t)(upr + 512) * Din], Din);
-            hr[(size_t)l * H + n] = act_ref(g, 1) * u;
+            hr[(size_t)l * H + n] = act_ref(g, g_glu_act) * u;
             const size_t off = g_share ? acc16::hid_tile_offset_share(l / 8, n / 8, H) : acc16::hid_tile_offset(l / 8, n / 8, H);
             hn[(size_t)l * H + n] = acc16::unpack_value(hb.data() + off + (l % 8) * 9, n % 8);
         }
@@ -369,6 +371,8 @@ int main(int argc, char** argv) {
     const int iters = argc > 6 ? atoi(argv[6]) : 10;
     g_share = xclbin.find("SHARE") != std::string::npos;
     if (g_share) printf("SHARE build\n");
+    g_glu_act = xclbin.find("GEGLU") != std::string::npos ? 2 : 1;
+    if (getenv("ACC16_NO_GROUP")) acc16::group_rounds = false;   // A/B: one BD set per round
     if (act == 5) return chain_test(xclbin, L, Din, Dout, argc > 8 ? atoi(argv[8]) : 2560, iters, argc > 9 && atoi(argv[9]) == 2);
     if (act == 6) return conv_test(xclbin, L, Din, Dout, argc > 7 ? atoi(argv[7]) : 4, iters);
     const int wmode = argc > 7 ? atoi(argv[7]) : 0;
@@ -458,7 +462,7 @@ int main(int argc, char** argv) {
         if (w16 && act != 3) return act_ref(dotw(l, n) + (float)bias[n], act);
         if (act != 3) return act_ref(dotw(l, n), act);
         const uint32_t up = 1024 * (n / 512) + n % 512;
-        return act_ref(dotw(l, up + 512), 1) * dotw(l, up);
+        return act_ref(dotw(l, up + 512), g_glu_act) * dotw(l, up);
     };
     double se = 0, sr = 0, dot = 0, sy = 0; float max_err = 0, max_ref = 0; size_t bad = 0, first_bad = SIZE_MAX;
 #pragma omp parallel for reduction(+ : se, sr, dot, sy, bad) reduction(max : max_err, max_ref)

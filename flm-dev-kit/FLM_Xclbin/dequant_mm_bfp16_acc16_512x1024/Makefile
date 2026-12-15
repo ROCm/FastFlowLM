@@ -19,6 +19,11 @@ endif
 ifeq ($(MODEL_TYPE),TEXT_W16)
 KERNEL_ARGS += -DACC16_WBFP=1 -DACC16_XBFP=1
 endif
+# TEXT_W16_GEGLU: TEXT_W16 with tanh GELU as the GLU gate activation (acts 3 / 5)
+ifeq ($(MODEL_TYPE),TEXT_W16_GEGLU)
+KERNEL_ARGS += -DACC16_WBFP=1 -DACC16_XBFP=1 -DACC16_GLU_GELU=1
+IRON_ARGS := TEXT_W16
+endif
 # SHARE: the text build with each Q4_K block dequantised once per column (cores split n)
 ifeq ($(MODEL_TYPE),SHARE)
 KERNEL_ARGS += -DACC16_SHARE=1
