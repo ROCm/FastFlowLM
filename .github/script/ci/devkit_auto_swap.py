@@ -7,6 +7,8 @@
                                 [--event-pr <n>] [--default-branch main] [--github-output]
                                 [--expect-action swap|merge --expect-head <sha>]
     devkit_auto_swap.py gate    --repo-root <checkout> --base <rev> --head <rev> [--github-output]
+    devkit_auto_swap.py merge-mode --repo <owner/name> [--branch main] [--github-output]
+    devkit_auto_swap.py enqueue --repo <owner/name> --pr <n> --head <sha> [--github-output]
     devkit_auto_swap.py comment --repo <owner/name> --pr <n> --bot-login <login> --title <text>
                                 [--body-file <file>]
 
@@ -16,9 +18,12 @@ swap itself is devkit_swap.py fetch, unchanged, with every check it makes
 (flm-dev-kit/AGENTS.md, "Prebuilt binaries"); this only decides whether a
 maintainer has accepted the pull request, so that fetch may run for its
 author, and when the swapped pull request may be merged. The merge is the
-bot's own (not GitHub's auto-merge, which merges at once where main
-requires no check, and stays on after later pushes): only a head that is
-a swap commit whose Build and Test run passed.
+bot's own (not GitHub's auto-merge, which stays on after later pushes and,
+while main requires no check, merges at once): only a head that is a swap
+commit whose Build and Test run passed. Once a ruleset requires main's
+merge queue (.github/ci/MERGE_QUEUE.md), the bot adds that head to the
+queue instead, and the queue merges it when Build and Test passes on the
+merge group.
 
 plan (read-only token: pull-requests: read, actions: read, contents:
 read), else action=none with the reason:
@@ -46,6 +51,21 @@ read), else action=none with the reason:
 plan writes pr, run, head and branch. With --expect-action and
 --expect-head (the swap job before it pushes, the merge job before it
 merges) it exits 1 unless it decides the same again.
+
+merge-mode (read-only token): mode=queue when a ruleset active on --branch
+has the merge_queue rule (the rules API answers with active rulesets only,
+so one in evaluate mode does not count), with the queue's merge method;
+else mode=direct. Read from the ruleset itself, not from a repository
+variable: the queue is required from the day the rule is on (P6c), weeks
+before CI_MQ_LIVE turns true (P6d), and a direct merge is refused all that
+time. A failed lookup is an error, never "direct".
+
+enqueue (the bot account's token): adds the pull request to the merge
+queue with GraphQL enqueuePullRequest and expectedHeadOid --head, so the
+queue takes exactly the swap commit the bot checked (as gh pr merge
+--match-head-commit does for a direct merge). A pull request in the queue
+already is left there (queued=already); a head other than --head, or a
+pull request that is not open, is an error.
 
 gate (on a blob:none checkout of the head): action=split when the pull
 request changes devkit_swap.SWAP_CI_PATHS against its merge base with
@@ -131,6 +151,29 @@ class Api(ds.Api):
 
     def update_comment(self, comment_id: int, body: str) -> dict:
         return self._send("PATCH", f"issues/comments/{int(comment_id)}", {"body": body})
+
+    def branch_rules(self, branch: str) -> list:
+        """The rules of every active ruleset that applies to branch."""
+        return self._paged(f"rules/branches/{urllib.request.quote(branch, safe='')}", "")
+
+    def graphql(self, query: str, variables: dict) -> dict:
+        """data of a GraphQL answer; its errors raise."""
+        req = urllib.request.Request(f"{self.base}/graphql", headers={
+            "Accept": "application/vnd.github+json", "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json", "User-Agent": "devkit-swap"}, method="POST",
+            data=json.dumps({"query": query, "variables": variables}).encode("utf-8"))
+        opener = urllib.request.build_opener(ds._NoRedirect)
+        try:
+            with opener.open(req, timeout=60) as resp:
+                answer = json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            raise ds.SwapError(f"GitHub GraphQL: HTTP {exc.code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise ds.SwapError(f"GitHub GraphQL: {exc}") from None
+        if answer.get("errors"):
+            raise ds.SwapError("GitHub GraphQL: " + "; ".join(str(e.get("message") or e)
+                                                               for e in answer["errors"] if isinstance(e, dict)))
+        return answer.get("data") or {}
 
 
 # ── plan ─────────────────────────────────────────────────────────────────────
@@ -308,6 +351,51 @@ def plan(api, repo: str, head_repo: str, branch: str, event_pr: Optional[int],
     return {**out, "action": "swap", "reason": f"run {run['id']} asks for a swap; {why}"}
 
 
+# ── merge queue ──────────────────────────────────────────────────────────────
+
+def merge_mode(api, branch: str) -> dict:
+    """mode=queue (and the queue's merge method) when an active ruleset
+    requires a merge queue on branch, else mode=direct."""
+    for rule in api.branch_rules(branch):
+        if isinstance(rule, dict) and rule.get("type") == "merge_queue":
+            method = str((rule.get("parameters") or {}).get("merge_method") or "").lower()
+            return {"mode": "queue", "queue_method": method or "?",
+                    "reason": f"a ruleset requires the merge queue on {branch}"}
+    return {"mode": "direct", "queue_method": "", "reason": f"no ruleset requires a merge queue on {branch}"}
+
+
+PULL_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { id state headRefOid isInMergeQueue mergeQueueEntry { position } }
+  }
+}"""
+ENQUEUE_MUTATION = """mutation($id: ID!, $head: GitObjectID!) {
+  enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { mergeQueueEntry { position } }
+}"""
+
+
+def enqueue(api, repo: str, number: int, head: str) -> dict:
+    """Adds the pull request at head to its base branch's merge queue:
+    queued=added, or queued=already when it is in the queue."""
+    if not ds.SHA1.match(head or ""):
+        raise ds.SwapError(f"--head {head!r} is no commit")
+    owner, name = repo.split("/", 1)
+    pull = ((api.graphql(PULL_QUERY, {"owner": owner, "name": name, "number": int(number)})
+             .get("repository") or {}).get("pullRequest"))
+    if not pull or not pull.get("id"):
+        raise ds.SwapError(f"pull request #{number} not found")
+    if pull.get("state") != "OPEN":
+        raise ds.SwapError(f"pull request #{number} is {str(pull.get('state')).lower()}, not open")
+    if pull.get("headRefOid") != head:
+        raise ds.SwapError(f"pull request #{number} is at {str(pull.get('headRefOid'))[:10]}, not {head[:10]}: "
+                           "not queued")
+    if pull.get("isInMergeQueue"):
+        return {"queued": "already", "position": str((pull.get("mergeQueueEntry") or {}).get("position") or "")}
+    entry = ((api.graphql(ENQUEUE_MUTATION, {"id": pull["id"], "head": head})
+              .get("enqueuePullRequest") or {}).get("mergeQueueEntry") or {})
+    return {"queued": "added", "position": str(entry.get("position") or "")}
+
+
 # ── gate ─────────────────────────────────────────────────────────────────────
 
 def gate(git: ds.Git, base: str, head: str) -> dict:
@@ -364,6 +452,15 @@ def main(argv: Optional[list[str]] = None, api=None) -> int:
     p.add_argument("--base", required=True)
     p.add_argument("--head", required=True)
     p.add_argument("--github-output", action="store_true")
+    p = sub.add_parser("merge-mode")
+    p.add_argument("--repo", required=True)
+    p.add_argument("--branch", default="main")
+    p.add_argument("--github-output", action="store_true")
+    p = sub.add_parser("enqueue")
+    p.add_argument("--repo", required=True)
+    p.add_argument("--pr", type=int, required=True)
+    p.add_argument("--head", required=True)
+    p.add_argument("--github-output", action="store_true")
     p = sub.add_parser("comment")
     p.add_argument("--repo", required=True)
     p.add_argument("--pr", type=int, required=True)
@@ -388,6 +485,14 @@ def main(argv: Optional[list[str]] = None, api=None) -> int:
                 print(f"::error::devkit_auto_swap plan: no longer {args.expect_action} at "
                       f"{args.expect_head[:10]}: {out.get('reason')}")
                 return 1
+            return 0
+        if args.cmd == "merge-mode":
+            if not BRANCH.match(args.branch):
+                parser.error(f"--branch {args.branch!r} is no branch name this handles")
+            write_outputs(merge_mode(api, args.branch), args.github_output)
+            return 0
+        if args.cmd == "enqueue":
+            write_outputs(enqueue(api, args.repo, args.pr, args.head), args.github_output)
             return 0
         detail = args.body_file.read_text(encoding="utf-8", errors="replace") if args.body_file else ""
         comment(api, args.pr, args.bot_login, args.title, detail)

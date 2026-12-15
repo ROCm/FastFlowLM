@@ -94,6 +94,22 @@ class FakeApi:
     def update_comment(self, comment_id, body):
         next(c for c in self.comments if c["id"] == comment_id)["body"] = body
 
+    # The merge queue: main's active rules and the GraphQL pull request.
+    rules: list = []
+    queue_pull = None
+    enqueued: list = []
+
+    def branch_rules(self, branch):
+        return self.rules
+
+    def graphql(self, query, variables):
+        if query == das.PULL_QUERY:
+            return {"repository": {"pullRequest": self.queue_pull}}
+        if query == das.ENQUEUE_MUTATION:
+            self.enqueued = self.enqueued + [(variables["id"], variables["head"])]
+            return {"enqueuePullRequest": {"mergeQueueEntry": {"position": 2}}}
+        raise AssertionError(query)
+
 
 def plan(api, **kw):
     args = {"repo": REPO, "head_repo": REPO, "branch": BRANCH, "event_pr": 7}
@@ -327,6 +343,107 @@ class Recheck(unittest.TestCase):
         api.review_list.append({"user": {"login": "maint2"}, "state": "CHANGES_REQUESTED", "commit_id": HEAD})
         self.assertEqual(self.run_main(api, "--expect-action", "swap", "--expect-head", HEAD), 1)
         self.assertEqual(self.run_main(FakeApi(), "--expect-action", "swap", "--expect-head", OLD), 1)
+
+
+QUEUE_RULE = {"type": "merge_queue", "ruleset_id": 27945553,
+              "parameters": {"merge_method": "SQUASH", "grouping_strategy": "ALLGREEN"}}
+
+
+class MergeQueue(unittest.TestCase):
+    """merge-mode reads main's rules; enqueue adds the checked head only."""
+
+    def run_main(self, api, *argv):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = das.main(list(argv), api=api)
+        return code, out.getvalue()
+
+    def test_no_queue_merges_directly(self):
+        api = FakeApi()
+        api.rules = [{"type": "pull_request", "parameters": {}}, {"type": "deletion"}]
+        self.assertEqual(das.merge_mode(api, "main")["mode"], "direct")
+        api.rules = []
+        self.assertEqual(das.merge_mode(api, "main")["mode"], "direct")
+
+    def test_a_queue_rule_queues(self):
+        api = FakeApi()
+        api.rules = [{"type": "pull_request", "parameters": {}}, QUEUE_RULE]
+        out = das.merge_mode(api, "main")
+        self.assertEqual((out["mode"], out["queue_method"]), ("queue", "squash"))
+
+    def test_merge_mode_lookup_failure_is_an_error(self):
+        api = FakeApi()
+
+        def broken(branch):
+            raise ds.SwapError("GitHub API rules/branches/main: HTTP 502")
+        api.branch_rules = broken
+        code, out = self.run_main(api, "merge-mode", "--repo", REPO)
+        self.assertEqual(code, 1)
+        self.assertNotIn("mode=direct", out)
+
+    def test_merge_mode_cli(self):
+        api = FakeApi()
+        api.rules = [QUEUE_RULE]
+        self.assertEqual(self.run_main(api, "merge-mode", "--repo", REPO), (0, "mode=queue\nqueue_method=squash\n"
+                                                                            "reason=a ruleset requires the merge "
+                                                                            "queue on main\n"))
+        import contextlib
+        import io
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.run_main(api, "merge-mode", "--repo", REPO, "--branch", "x;y")
+
+    def pull(self, **kw):
+        return {"id": "PR_node", "state": "OPEN", "headRefOid": SWAP, "isInMergeQueue": False,
+                "mergeQueueEntry": None, **kw}
+
+    def test_enqueue_with_the_expected_head(self):
+        api = FakeApi()
+        api.queue_pull = self.pull()
+        self.assertEqual(das.enqueue(api, REPO, 7, SWAP), {"queued": "added", "position": "2"})
+        self.assertEqual(api.enqueued, [("PR_node", SWAP)])
+
+    def test_already_queued_is_left_alone(self):
+        api = FakeApi()
+        api.queue_pull = self.pull(isInMergeQueue=True, mergeQueueEntry={"position": 1})
+        self.assertEqual(das.enqueue(api, REPO, 7, SWAP), {"queued": "already", "position": "1"})
+        self.assertEqual(api.enqueued, [])
+
+    def test_moved_head_closed_or_missing_is_not_queued(self):
+        for pull in (self.pull(headRefOid=HEAD), self.pull(state="MERGED"), self.pull(state="CLOSED"), None):
+            api = FakeApi()
+            api.queue_pull = pull
+            with self.assertRaises(ds.SwapError, msg=pull):
+                das.enqueue(api, REPO, 7, SWAP)
+            self.assertEqual(api.enqueued, [])
+        with self.assertRaises(ds.SwapError):
+            das.enqueue(FakeApi(), REPO, 7, "HEAD")
+
+    def test_enqueue_cli(self):
+        api = FakeApi()
+        api.queue_pull = self.pull()
+        code, out = self.run_main(api, "enqueue", "--repo", REPO, "--pr", "7", "--head", SWAP)
+        self.assertEqual((code, out), (0, "queued=added\nposition=2\n"))
+        api.queue_pull = self.pull(headRefOid=HEAD)
+        self.assertEqual(self.run_main(api, "enqueue", "--repo", REPO, "--pr", "7", "--head", SWAP)[0], 1)
+
+
+class Workflow(unittest.TestCase):
+    """devkit-auto-swap.yml merges directly or queues, as merge-mode says."""
+
+    text = (HERE.parents[1] / "workflows" / "devkit-auto-swap.yml").read_text(encoding="utf-8")
+
+    def test_merge_job_reads_the_mode_with_the_read_only_token(self):
+        step = self.text.split("- name: Merge mode", 1)[1].split("- name:", 1)[0]
+        self.assertIn("devkit_auto_swap.py merge-mode", step)
+        self.assertNotIn("APP_TOKEN", step)
+
+    def test_both_paths_keep_the_head_check(self):
+        step = self.text.split("- name: Merge\n", 1)[1].split("- name:", 1)[0]
+        self.assertIn('"${MODE}" = queue', step)
+        self.assertIn('devkit_auto_swap.py enqueue --repo "${GITHUB_REPOSITORY}" --pr "${PR}" --head "${HEAD}"', step)
+        self.assertIn('--match-head-commit "${HEAD}"', step)
 
 
 class Gate(unittest.TestCase):
