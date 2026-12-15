@@ -193,7 +193,10 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # label both pools carry lets the queue use either. Test Windows HIPEP keeps
 # the shared oga-hipep runners. Unset, the queue's jobs ask for sweep as
 # every NPU job does. Set it only after the runners are labelled: a job
-# asking for a label no runner has waits a day and fails.
+# asking for a label no runner has waits a day and fails. Label them no
+# earlier than the day the ruleset requires the queue: only a merge_group
+# run asks for the label, so until then a runner without sweep takes no job
+# at all (no dispatch here runs the queue's selection on them either).
 #
 # release.yml calls this with release: true before publishing a tag.
 on:
