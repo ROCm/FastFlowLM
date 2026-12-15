@@ -32,6 +32,18 @@ public:
     }
     Stats stats() const override { return counts; }
 
+    bool matches(Views disclosed) const {
+        if (std::ranges::count_if(disclosed, weight, &View::id) != std::ranges::count_if(views, weight, &View::id))
+            return false;
+        for (const auto& v : views) {
+            if (!weight(v.id)) continue;
+            auto it = std::ranges::find(disclosed, v.id, &View::id);
+            if (it == disclosed.end() || it->bytes != v.bytes || it->axes != v.axes || it->codec != v.codec ||
+                it->pitch != v.pitch || it->access != v.access || it->domain != v.domain) return false;
+        }
+        return true;
+    }
+
     Loan borrow(const View& v, Slice range, Binding binding, Charge cost) override {
         auto it = std::ranges::find(views, v.id, &View::id);
         if (!weight(v.id) || it == views.end()) return {Error::role};
@@ -168,11 +180,8 @@ Opened open_region(std::span<const Source> sources, Bytes limit) {
 Error audit(const Opened& a, const Opened& b, std::span<const std::byte> cache) {
     if (a.error != Error::ok || b.error != Error::ok || !a.memory || !b.memory) return Error::binding;
     if (!cache.empty() || a.memory != b.memory) return Error::alias;
-    for (const auto& v : a.views) {
-        if (!weight(v.id)) continue;
-        auto it = std::ranges::find(b.views, v.id, &View::id);
-        if (it == b.views.end() || it->bytes != v.bytes) return Error::alias;
-    }
-    return Error::ok;
+    const auto* owner = dynamic_cast<const Owner*>(a.memory.get());
+    if (!owner) return Error::binding;
+    return owner->matches(a.views) && owner->matches(b.views) ? Error::ok : Error::alias;
 }
 } // namespace flm::hybrid::storage

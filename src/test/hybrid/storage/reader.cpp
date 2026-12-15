@@ -7,18 +7,32 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <random>
 
 using namespace flm::hybrid::v1;
 using namespace flm::hybrid::storage;
 using File = std::unique_ptr<gguf_context, decltype(&gguf_free)>;
 using Context = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
 
-static void write_fixture(const char* path) {
+struct TempDir {
+    std::filesystem::path dir;
+    TempDir() {
+        std::random_device random;
+        dir = std::filesystem::temp_directory_path() / ("h1-reader-" + std::to_string(random()));
+        CHECK(std::filesystem::create_directory(dir)); // never reuse an existing directory
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+static void write_fixture(const char* path, const char* arch = "h1-fixture", bool rank4 = false) {
     auto data = fixture::tensors(2);
     File file(gguf_init_empty(), gguf_free);
     Context ctx(ggml_init({1 << 20, nullptr, true}), ggml_free);
     CHECK(file && ctx);
-    gguf_set_val_str(file.get(), "general.architecture", "h1-fixture");
+    gguf_set_val_str(file.get(), "general.architecture", arch);
     constexpr const char* names[]{"gate_inp", "gate_inp_shexp", "gate_exps", "up_exps", "down_exps",
                                   "gate_shexp", "up_shexp", "down_shexp"};
     constexpr ggml_type types[]{GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K,
@@ -26,7 +40,9 @@ static void write_fixture(const char* path) {
     size_t i = 0;
     for (Id id : {Id::router, Id::scalar, Id::gate, Id::up, Id::down, Id::shared_gate, Id::shared_up, Id::shared_down}) {
         const auto& v = fixture::get(data.views, id);
-        auto* t = ggml_new_tensor_3d(ctx.get(), types[i], v.axes.x, v.axes.y, v.axes.z);
+        auto* t = rank4 && id == Id::gate
+            ? ggml_new_tensor_4d(ctx.get(), types[i], v.axes.x, v.axes.y, 2, 2)
+            : ggml_new_tensor_3d(ctx.get(), types[i], v.axes.x, v.axes.y, v.axes.z);
         auto name = std::string("blk.8.ffn_") + names[i++] + ".weight";
         ggml_set_name(t, name.c_str());
         auto& payload = data.payloads.at(&v - data.views.data());
@@ -38,7 +54,15 @@ static void write_fixture(const char* path) {
 }
 
 int main() try {
-    constexpr auto path = "tiny-h1.gguf";
+    TempDir temp;
+    auto wrong = (temp.dir / "wrong.gguf").string();
+    write_fixture(wrong.c_str(), "not-the-fixture");
+    CHECK(inspect_gguf(wrong.c_str(), Artifact::tiny).error == Error::binding);
+    auto rank4 = (temp.dir / "rank4.gguf").string();
+    write_fixture(rank4.c_str(), "h1-fixture", true);
+    CHECK(inspect_gguf(rank4.c_str(), Artifact::tiny).error == Error::shape);
+    auto name_on_disk = (temp.dir / "tiny-h1.gguf").string();
+    const auto* path = name_on_disk.c_str();
     write_fixture(path);
     CHECK(inspect_gguf(path, Artifact::qwen4).error == Error::binding);
     CHECK(inspect_gguf(path, Artifact::qwen4, qwen4().prefix_sha256).error == Error::binding);

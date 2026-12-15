@@ -9,6 +9,11 @@
 using namespace flm::hybrid::v1;
 using namespace flm::hybrid::storage;
 
+static void unassigned(const Report& report) {
+    CHECK(!report.payload && !report.committed);
+    for (const auto& role : report.roles) CHECK(role.destination == Slice{});
+}
+
 static void roles() {
     auto m = qwen4();
     Request r;
@@ -18,17 +23,30 @@ static void roles() {
     CHECK(all.roles[2].tensor.encoding == Encoding::iq4_xs);
     CHECK(all.roles[10].tensor.encoding == Encoding::q4_k);
     CHECK(all.roles[20].tensor.encoding == Encoding::q6_k);
-    CHECK(all.full_payload == 34'579'694'080ULL);
-    CHECK(all.full_payload > (Bytes{32} << 30) && all.full_payload > (Bytes{16} << 30));
+    unassigned(all);
     CHECK(open_weights(m, r, UINT64_MAX, {}).error == Error::unsupported);
     r.intent = Intent::replay;
     for (Count layer : {0u, 32u}) {
         r.layer = layer;
         auto no = plan(m, r);
         CHECK(no.error == Error::codec && no.roles.size() == 8);
-        CHECK(no.roles[2].error == Error::codec && no.roles[5].error == Error::ok);
+        unassigned(no);
+        CHECK(no.roles[2].error == Error::codec && no.roles[3].error == Error::codec);
+        CHECK(no.roles[4].error == (layer == 32 ? Error::codec : Error::ok));
+        CHECK(no.roles[5].error == Error::ok);
     }
+    r.layer = 7;
+    auto missing = plan(m, r);
+    CHECK(missing.error == Error::unsupported && missing.roles.size() == all.roles.size());
+    CHECK(missing.roles[2].error == Error::codec && missing.roles[10].error == Error::ok);
+    unassigned(missing);
     r.layer = 8;
+    r.domain = Domain::device_private;
+    auto denied = plan(m, r);
+    CHECK(denied.error == Error::domain && denied.roles.size() == 8);
+    for (const auto& role : denied.roles) CHECK(role.error == Error::domain);
+    unassigned(denied);
+    r.domain = Domain::shareable;
     auto yes = plan(m, r);
     CHECK(yes.error == Error::ok && yes.roles.size() == 8 && yes.payload == 491'986'944);
     CHECK(yes.roles[2].pitch == 1152 && yes.roles[4].pitch == 352);
@@ -84,7 +102,8 @@ static void bytes() {
     reject([](auto& t) { t.axes.y = t.axes.z = UINT32_MAX; }, Error::bounds);
     reject([](auto& t) { t.relative = UINT64_MAX - 31; }, Error::bounds);
     reject([](auto& t) { ++t.relative; }, Error::bounds);
-    reject([](auto& t) { t.relative = 147'526'144; }, Error::binding);
+    reject([](auto& t) { t.relative = 147'526'144; }, Error::alias); // crosses layer 32's router
+    reject([](auto& t) { t.relative = Bytes{1} << 30; }, Error::binding); // aligned hole
     reject([&](auto& t) { t.relative = m.tensors[11].relative; }, Error::alias);
     Request bad;
     bad.conversion = Conversion::bf16_scale;
@@ -119,17 +138,97 @@ static void bytes() {
     auto loan = bo->borrow(gate, gate.bytes, Binding::registered);
     CHECK(loan.error == Error::ok && bo->read(loan.lease).front() == std::byte{0xa5});
     CHECK(bo->drain(loan.lease) == Error::ok && bo->release(loan.lease) == Error::ok);
+    // Exercise all eight reads on the default host path, without a GGUF dependency.
+    auto source = fixture::tensors(2);
+    auto profile = tiny();
+    profile.data_offset = 96;
+    profile.file_size += profile.data_offset;
+    auto report = plan(profile, {});
+    CHECK(report.error == Error::ok && report.roles.size() == 8);
+    size_t index = 0;
+    auto full = open_weights(profile, {}, report.committed, [&](Bytes at, auto dst) {
+        auto& role = report.roles.at(index);
+        CHECK(at == 96 + profile.tensors.at(index++).relative);
+        auto& v = fixture::get(source.views, role.id);
+        auto& payload = source.payloads.at(&v - source.views.data());
+        CHECK(dst.size() == payload.size());
+        std::ranges::copy(payload, dst.begin());
+        return true;
+    });
+    CHECK(full.error == Error::ok && index == 8 && full.views.size() == 8);
+    for (const auto& role : report.roles) {
+        auto& v = fixture::get(source.views, role.id);
+        CHECK(fixture::get(full.views, role.id).bytes == role.destination);
+        CHECK(std::ranges::equal(fixture::bytes(full, role.id), source.payloads.at(&v - source.views.data())));
+    }
     auto failed = open_weights(tiny(), {}, fixture::budget, [](Bytes, auto) { return false; });
     CHECK(failed.error == Error::failed && !failed.memory && failed.views.empty());
 }
 
+// The parent fake consumes Memory::lookup. Independently hold BO leases on those exact bytes
+// from borrow through completion, including the script's cancellation cleanup path.
+struct SharedConsumer final : fixture::Fake {
+    using Fake::Fake;
+    std::shared_ptr<MockBo> bo = std::dynamic_pointer_cast<MockBo>(memory);
+    std::vector<Bytes> tokens;
+
+    Loan borrow(const Plan& p, const Region& step, Views views) override {
+        auto job = Fake::borrow(p, step, views);
+        CHECK(bo && job.error == Error::ok && tokens.empty());
+        for (auto id : {Id::shared_gate, Id::shared_up, Id::shared_down}) {
+            const auto& v = fixture::get(views, id);
+            auto loan = bo->borrow(v, v.bytes, Binding::registered);
+            CHECK(loan.error == Error::ok);
+            auto live = bo->read(loan.lease);
+            auto actual = fixture::bytes(jobs.at(job.lease).bound, id);
+            CHECK(live.data() == actual.data() && live.size() == actual.size());
+            tokens.push_back(loan.lease);
+        }
+        return job;
+    }
+    Error complete(Ticket ticket, Wait wait) override {
+        CHECK(bo->stats().active == 3 && bo->stats().registered);
+        auto result = Fake::complete(ticket, wait);
+        if (result == Error::ok) {
+            for (auto token : tokens) CHECK(bo->drain(token) == Error::ok);
+        }
+        return result;
+    }
+    Error release(Bytes token) override {
+        auto result = Fake::release(token);
+        CHECK(result == Error::ok);
+        for (auto it = tokens.rbegin(); it != tokens.rend(); ++it) CHECK(bo->release(*it) == Error::ok);
+        tokens.clear();
+        CHECK(!bo->stats().active && !bo->stats().registered);
+        return result;
+    }
+};
+
 static void lease() {
-    fixture::conformance(open_region, fixture::fake_gpu, fixture::fake_shared, fixture::scripted);
+    MakeShared* shared = [](std::shared_ptr<Memory> m, Profile p) -> std::unique_ptr<Provider> {
+        return std::make_unique<SharedConsumer>(std::move(m), true, p);
+    };
+    fixture::conformance(open_region, fixture::fake_gpu, *shared, fixture::scripted);
     auto data = fixture::tensors(2);
     auto src = data.sources();
     auto bound = open_region(src, fixture::budget);
     auto owner = std::dynamic_pointer_cast<MockBo>(bound.memory);
     CHECK(owner && bound.error == Error::ok);
+    SharedConsumer consumer(bound.memory, true, {4, Sync::explicit_sync});
+    auto gpu = fixture::fake_gpu(bound.memory);
+    Invocation call{{1, 1, 1, 7}};
+    consumer.fault = Error::busy;
+    consumer.on_submit = [&](Op op) {
+        CHECK(op == Op::shared_raw && call.decide(Decision::cancelled));
+        CHECK(owner->stats().active == 3 && owner->stats().registered);
+        for (auto token : consumer.tokens) CHECK(owner->release(token) == Error::busy);
+    };
+    auto cancelled = fixture::scripted(recipe(data.shape, data.rows, fixture::budget), bound, {*gpu, consumer}, call);
+    CHECK(cancelled.error == Error::cancelled && !cancelled.y && consumer.waits == 1 && !consumer.live());
+    CHECK(!owner->stats().active && !owner->stats().registered);
+    for (const auto& s : src) {
+        if (s.view.access == Access::read) CHECK(std::ranges::equal(fixture::bytes(bound, s.view.id), s.payload));
+    }
     auto before = owner->stats();
     CHECK(before.owned && before.committed == before.owned + before.padding + before.private_bytes);
     CHECK(before.mapped == 0 && before.touched == fixture::footprint(data.views));
@@ -138,6 +237,10 @@ static void lease() {
     CHECK(audit(bound, bound, {}) == Error::ok);
     CHECK(audit(bound, duplicate, {}) == Error::alias); // identical content, even identical local IDs
     CHECK(audit(bound, bound, data.payloads[1]) == Error::alias);
+    auto missing = bound;
+    std::erase_if(missing.views, [](const View& v) { return v.id == Id::gate; });
+    CHECK(audit(missing, bound, {}) == Error::alias && audit(bound, missing, {}) == Error::alias);
+    CHECK(audit(missing, missing, {}) == Error::alias);
     auto broken = src;
     broken[2].view.bytes = broken[1].view.bytes;
     CHECK(open_region(broken, fixture::budget).error == Error::alias);
@@ -179,8 +282,6 @@ static void lease() {
         } else CHECK(c.error == Error::budget);
         std::weak_ptr<Memory> root = b.memory;
         b = {};
-        Invocation call{{1, 1, 1, v.bytes.generation}};
-        CHECK(call.decide(Decision::cancelled));
         CHECK(bo->release(a.lease) == Error::busy && !root.expired());
         CHECK(bo->stats().registered == live.registered && bo->read(a.lease)[2] == std::byte{0xff});
         CHECK(bo->drain(a.lease) == Error::ok && bo->release(a.lease) == Error::ok);

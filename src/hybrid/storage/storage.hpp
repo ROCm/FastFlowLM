@@ -58,11 +58,13 @@ struct Role {
 struct Report {
     Error error = Error::ok;
     std::vector<Role> roles{};
-    Bytes payload = 0, committed = 0, full_payload = 0;
+    Bytes payload = 0, committed = 0; // assigned only for an admitted replay
 };
 Report plan(const Manifest&, const Request&);
 
-// Read directly into the final allocation. A successful callback must fill the entire span.
+// Read at absolute offsets directly into the final allocation. The caller must bind the same
+// immutable, independently verified source as the manifest and fill the entire span on success.
+// Neither directory admission nor a successful read authenticates payloads. Do not retain dst.
 using ReadAt = std::function<bool(Bytes, std::span<std::byte>)>;
 struct Row { Id id; Bytes index; }; // optional one-row diagnostic, never an executable region
 Opened open_weights(const Manifest&, const Request&, Bytes limit, const ReadAt&, std::optional<Row> = {});
@@ -82,5 +84,6 @@ struct MockBo : Memory {
     virtual Error drain(Bytes lease) = 0;
     virtual Error release(Bytes lease) = 0;
 };
+// Check only disclosed weight views and retained staging bytes, not hidden driver allocations.
 Error audit(const Opened&, const Opened&, std::span<const std::byte> retained_weight_cache);
 } // namespace flm::hybrid::storage

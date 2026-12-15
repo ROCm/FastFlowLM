@@ -25,7 +25,7 @@ inline std::optional<Codec> codec(Encoding e) {
     default: return {};
     }
 }
-constexpr Bytes prefix = 32; // nonzero base for each mock allocation
+constexpr Bytes prefix = 32; // weight root only; request-local storage starts at zero
 constexpr bool fits(Bytes offset, Bytes size, Bytes limit) {
     return offset <= limit && size <= limit - offset;
 }

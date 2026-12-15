@@ -49,11 +49,13 @@ Error validate(const Manifest& m, const Tensor& expected, Role& role) {
 }
 
 Error support(const Request& r, const Role& role) {
-    auto c = codec(role.tensor.encoding);
-    if (!c) return Error::codec;
+    if (r.domain != Domain::host && r.domain != Domain::shareable) return Error::domain;
+    const auto expected = role.id >= Id::shared_gate ? Codec::q8_0 : role.id == Id::down ? Codec::q5_k :
+                          (role.id == Id::gate || role.id == Id::up) ? Codec::q4_k : Codec::f32;
+    if (codec(role.tensor.encoding) != expected) return Error::codec;
     auto check = [&](const Capabilities& reader) {
         if (reader.needs_bo && r.domain != Domain::shareable) return Error::domain;
-        return std::ranges::find(reader.codecs, *c) == reader.codecs.end() ? Error::codec : Error::ok;
+        return std::ranges::find(reader.codecs, expected) == reader.codecs.end() ? Error::codec : Error::ok;
     };
     auto e = check(role.id >= Id::shared_gate ? r.shared : r.primary);
     return e == Error::ok ? check(r.fallback) : e;
@@ -96,8 +98,6 @@ Report plan(const Manifest& m, const Request& r) {
     if (r.numeric != "h1-f32-v1" || r.scale != 1 || r.conversion != Conversion::none) return {Error::numeric};
     if (m.tensors.size() != frozen.tensors.size()) return {Error::role};
     Report out;
-    // Logical non-MTP backbone plus IQ4_NL table, not a process or device footprint.
-    if (real) out.full_payload = 23'059'436'032ULL + 11'520'258'048ULL;
     for (size_t i = 0; i < m.tensors.size(); ++i) {
         Role role{m.tensors[i], ids[i % 8]};
         role.error = validate(m, frozen.tensors[i], role);
@@ -121,14 +121,18 @@ Report plan(const Manifest& m, const Request& r) {
         }
     }
     if (r.intent == Intent::inspect) return out;
-    if (r.domain != Domain::host && r.domain != Domain::shareable) return {Error::domain};
     auto prefix_name = "blk." + std::to_string(r.layer) + ".";
-    std::erase_if(out.roles, [&](const Role& role) { return !role.tensor.name.starts_with(prefix_name); });
-    if (out.roles.size() != 8) return {Error::unsupported};
-    out.committed = prefix;
+    auto selected = [&](const Role& role) { return role.tensor.name.starts_with(prefix_name); };
+    // For a missing layer, report the available roles and their capability errors, never bindings.
+    if (std::ranges::none_of(out.roles, selected)) out.error = Error::unsupported;
+    else std::erase_if(out.roles, [&](const Role& role) { return !selected(role); });
     for (auto& role : out.roles) {
         role.error = support(r, role);
         if (out.error == Error::ok) out.error = role.error;
+    }
+    if (out.error != Error::ok) return out;
+    out.committed = prefix;
+    for (auto& role : out.roles) {
         role.destination = {1, 1, out.committed, role.size};
         // Only exact, frozen shapes reach here; all eight extents are multiples of 32.
         out.committed += role.size;

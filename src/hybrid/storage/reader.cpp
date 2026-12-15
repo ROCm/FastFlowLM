@@ -59,6 +59,7 @@ Inspection inspect_gguf(const char* path, Artifact artifact, std::string_view ve
         auto index = gguf_find_tensor(file.get(), tensor.name.c_str());
         auto* t = ggml_get_tensor(ctx.get(), tensor.name.c_str());
         if (index < 0 || !t) return {Error::role};
+        if (t->ne[3] != 1) return {Error::shape};
         auto type = encoding(t->type);
         if (!type) return {Error::codec};
         auto traits = detail::block(*type);
