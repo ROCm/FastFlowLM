@@ -751,7 +751,7 @@ class BypassTests(unittest.TestCase):
                     return runs(*a, **kw)  # the failure report's own lookups
                 raise ca.ds.SwapError("GitHub API: HTTP 502")
             setattr(api, attr, broken)
-            with mock.patch.object(ca.das.time, "sleep"):
+            with mock.patch.object(ca.time, "sleep"):
                 plan = ca.plan_alert(api, 9, "o/r")
             self.assertEqual(plan.bypass, "", attr)
             self.assertTrue(plan.issues, attr)

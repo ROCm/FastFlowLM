@@ -67,8 +67,8 @@ ruleset requires it):
     writes requeue_pr and requeue_head, and ci-alert.yml's requeue job adds
     it with the App's token (an entry the workflow's token adds starts no
     merge_group run)
-  - once main's active rules require the merge queue (read as
-    devkit_auto_swap.py merge-mode reads them): a push to main whose commit
+  - once main's active rules require the merge queue (the rules API, as
+    the auto-swap bot's merge-mode reads it): a push to main whose commit
     no merge_group run tested (nor, with a passing run, its tree) bypassed
     the queue. One issue, labelled ci-mq:bypass, names the commit, its
     author and who pushed it; each later bypass is a comment on it. Checked
@@ -97,7 +97,6 @@ from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import devkit_auto_swap as das  # noqa: E402
 import devkit_swap as ds  # noqa: E402
 
 LABEL = "ci-failure"
@@ -435,11 +434,34 @@ class Api(ds.Api):
     def compare(self, base: str, head: str) -> dict:
         return self._get(f"compare/{base}...{head}", {"per_page": 250}) or {}
 
-    # GraphQL, main's active rules and a pull request's comments, read as the
-    # auto-swap bot reads them.
-    graphql = das.Api.graphql
-    branch_rules = das.Api.branch_rules
-    issue_comments = das.Api.issue_comments
+    # As the auto-swap bot's Api has them. Not imported from it: Build and
+    # Test names this file (build-and-test.yml's comment), so what it
+    # imports or names would count as a build input (changes.py build_closure).
+    def branch_rules(self, branch: str) -> list:
+        """The rules of every active ruleset that applies to branch."""
+        return self._paged(f"rules/branches/{urllib.request.quote(branch, safe='')}", "")
+
+    def issue_comments(self, number: int) -> list:
+        return self._paged(f"issues/{int(number)}/comments", "")
+
+    def graphql(self, query: str, variables: dict) -> dict:
+        """data of a GraphQL answer; its errors raise."""
+        req = urllib.request.Request(f"{self.base}/graphql", headers={
+            "Accept": "application/vnd.github+json", "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json", "User-Agent": "ci-alert"}, method="POST",
+            data=json.dumps({"query": query, "variables": variables}).encode("utf-8"))
+        opener = urllib.request.build_opener(ds._NoRedirect)
+        try:
+            with opener.open(req, timeout=60) as resp:
+                answer = json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            raise AlertError(f"GitHub GraphQL: HTTP {exc.code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise AlertError(f"GitHub GraphQL: {exc}") from None
+        if answer.get("errors"):
+            raise AlertError("GitHub GraphQL: " + "; ".join(str(e.get("message") or e)
+                                                            for e in answer["errors"] if isinstance(e, dict)))
+        return answer.get("data") or {}
 
     def runs(self, params: dict, limit: int = 100) -> list:
         return self._paged(f"actions/workflows/{WORKFLOW}/runs", "workflow_runs", params, limit=limit)
@@ -1019,12 +1041,27 @@ def retry_head(api, state: Optional[dict], entry: int) -> tuple[str, str]:
     return head, ""
 
 
+def queue_required(api, branch: str, attempts: int = 3, wait: float = 5.0) -> bool:
+    """Whether an active ruleset requires a merge queue on branch (as
+    the auto-swap bot's merge-mode decides). The rules are read up to attempts
+    times; the last failure raises."""
+    for attempt in range(1, attempts + 1):
+        try:
+            rules = api.branch_rules(branch)
+            break
+        except (ds.SwapError, AlertError):
+            if attempt >= attempts:
+                raise
+            time.sleep(wait)
+    return any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules or [])
+
+
 def check_bypass(api, plan: Plan, run: dict, run_id: int) -> None:
     """plan.bypass for a push to main that no merge_group run tested, once
     main's active rules require the merge queue. A failed lookup is a
     note: the run's failures are still reported."""
     try:
-        if das.merge_mode(api, "main", wait=5.0)["mode"] != "queue":
+        if not queue_required(api, "main"):
             plan.notes.append(f"run {run_id}: main requires no merge queue: no bypass check")
             return
         plan.bypass = bypass_entry(api, run)
