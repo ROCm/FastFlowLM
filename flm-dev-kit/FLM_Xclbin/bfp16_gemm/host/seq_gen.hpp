@@ -11,6 +11,8 @@
 ///                       chunk instead of waiting for the whole panel.
 ///   stream  (KC > 24, or forced): the memtile is a ring of chunk slots refilled from DDR; the weights
 ///                       are read once per round. KC multiple of 4, KC R <= 256 per call.
+///   split   (stream with KC <= 36, one N block, R >= 2, GLU=1 build): the first KC - Q chunks stay in
+///                       the memtile after round 1, only the last Q (KC - 20 rounded up to 4) are read each round.
 /// DDR layouts (all bfp16ebs8, 9 B per 8 k; see pack_bfp16.hpp for the block encoding):
 ///   x  [M / 16 row blocks][KC][16 k tiles][2 row halves][8 rows][9 B]          (2304 B per block and kc)
 ///   w  [NB][8 columns][KC][lo | hi][4 jp][16 k tiles][2][8 columns][9 B] + 64 bf16 bias  (9344 B per half)
@@ -25,8 +27,10 @@
 
 namespace bfp16_gemm {
 
-// core RTP (iron/gemm_tile.py RTP_ADDR): [0] KC, [1] rounds of 256 rows (all N blocks), [2] act
+// core RTP (iron/gemm_tile.py RTP_ADDR): [0] KC, [1] rounds of 256 rows (all N blocks), [2] act. The GLU build
+// (call_t::host_y_out) has it 2 KB higher (gemm_tile.core_layout).
 static constexpr uint32_t CT_RTP_ADDR = 58112;
+static constexpr uint32_t CT_RTP_ADDR_GLU = 60160;
 
 static constexpr uint32_t X_BLOCK_WORDS = 576;    // 16 rows x 128 k
 static constexpr uint32_t W_HALF_WORDS = 2336;    // 64 columns x 128 k + 64 bf16 bias
@@ -48,6 +52,14 @@ static constexpr uint32_t MT_RING_FREE = 8, MT_RING_LO = 10, MT_RING_HI = 11;
 static constexpr uint32_t MT_CHUNK_LO[2] = {8, 9}, MT_CHUNK_HI[2] = {10, 11};
 static constexpr uint32_t MT_LO_PANEL_BD[2] = {18, 19}, MT_HI_PANEL_BD[2] = {46, 47};
 static constexpr uint32_t MAX_QUEUE_REPEAT = 256;   // start queue repeat field: 8 bits
+// split mode: resident chunks at panel 0's address, then a ring of 2 slots of SPLIT_G chunks; locks: resident chunk
+// landed (lo) / lo half sent (hi), and the stream mode's ring locks. One descriptor chain per send channel for the
+// ring part of a round; S2MM0 fills with MT_S2MM0_BD[0] (resident) and MT_S2MM0_BD[1] (ring), MM2S0 / MM2S1 send
+// round 1's resident chunks with MT_LO_BD[0] / MT_HI_BD[0] and later rounds' with MT_LO_BD[1] / MT_HI_BD[1].
+static constexpr uint32_t SPLIT_RES_MAX = 20, SPLIT_Q_MAX = 16, SPLIT_G = 2;
+static constexpr uint32_t MT_RES_LO = 12, MT_RES_HI = 13;
+static constexpr uint32_t MT_SPLIT_CHAIN[2][SPLIT_Q_MAX / SPLIT_G] = {{8, 9, 10, 11, 16, 17, 18, 19},
+                                                                      {32, 33, 34, 35, 36, 37, 38, 39}};
 // y out (MM2S2): one descriptor per core row's 16 KB row block (4 strips of 4 KB at MT_Y_ADDR 0), chained in
 // row order; it takes the row's 4 strip credits (lock 4 + r) and returns them (lock r)
 static constexpr uint32_t MT_YOUT_BD[4] = {12, 13, 14, 15}, MT_MM2S2_QUEUE = 0xA0644;
@@ -84,10 +96,16 @@ struct call_t {
     cache_flag_t x_cache = normal_cache;   //!< x is read once per N block
     bool stream = false;  //!< stream mode even if the panel fits (KC > KC_SINGLE always streams)
     bool hybrid = true;   //!< KC <= KC_DOUBLE: round 1 sends each chunk as it lands (false: after the whole panel)
+    bool split = true;    //!< stream mode with one N block, R >= 2, host_y_out: keep what fits of the panel resident
 };
 
 inline bool streams(const call_t& c) { return c.stream || c.kc > KC_SINGLE; }
 inline bool hybrids(const call_t& c) { return c.hybrid && !streams(c) && c.kc <= KC_DOUBLE; }
+/// Split mode's streamed chunks per round (0: not split mode).
+inline uint32_t split_q(const call_t& c) {
+    const uint32_t q = (c.kc - SPLIT_RES_MAX + 3) / 4 * 4;
+    return c.split && c.host_y_out && c.kc > KC_SINGLE && q <= SPLIT_Q_MAX && c.nb == 1 && c.rounds >= 2 ? q : 0;
+}
 
 inline size_t x_bytes(uint32_t m_pad, uint32_t K) { return (size_t)m_pad / 16 * (K / 128) * X_BLOCK_WORDS * 4; }
 inline size_t w_bytes(uint32_t N, uint32_t K) { return (size_t)N / 128 * (K / 128) * W_CHUNK_WORDS * 4; }
@@ -115,14 +133,17 @@ inline void gen_gemm(npu_sequence* seq, const call_t& c) {
     // ring slots divide the chunks of one N block, so a slot sequence restarted per task lands on
     // the same addresses as one carried over
     const uint32_t slots = (KC * R) % 8 == 0 ? 8 : 4;
+    const uint32_t Q = split_q(c), P = KC - Q, NQ = Q / SPLIT_G, SLOT = SPLIT_G * W_CHUNK_WORDS;
+    const bool split = Q > 0;
 
     seq->clear_cmds();
+    const uint32_t rtp = c.host_y_out ? CT_RTP_ADDR_GLU : CT_RTP_ADDR;
     for (int row = 2; row < 6; row++)
         for (uint32_t col = 0; col < COLUMNS; col++) {
             const npu_tiles t = get_tile(row, col);
-            seq->rtp_write(t, CT_RTP_ADDR, KC);
-            seq->rtp_write(t, CT_RTP_ADDR + 4, R * c.nb);
-            seq->rtp_write(t, CT_RTP_ADDR + 8, c.act);
+            seq->rtp_write(t, rtp, KC);
+            seq->rtp_write(t, rtp + 4, R * c.nb);
+            seq->rtp_write(t, rtp + 8, c.act);
         }
 
     // memtile weight path. Panel b: S2MM0 fills it once per N block, then MM2S0 (lo halves) and MM2S1
@@ -137,6 +158,10 @@ inline void gen_gemm(npu_sequence* seq, const call_t& c) {
     // chunk as it lands (MM2S0: takes "lo ready", gives "hi ready"; MM2S1 takes "hi ready"), rounds 2..R
     // send the resident panel without locks. No lock guards the refill: the host has waited for y of
     // N block j - 2, the panel's previous user, before it pushes block j.
+    // Split mode: S2MM0 fills the P resident chunks once, one by one (gives "res lo"), then Q chunks per round
+    // into the ring (stream mode's locks, 2 free slots). Round 1 sends each resident chunk as it lands (MM2S0:
+    // takes "res lo", gives "res hi"; MM2S1 takes "res hi"), later rounds send them without locks; every round
+    // ends with the ring chain. The resident chunks are only ever read once landed, the ring is lock-guarded.
     auto bd_word = [](uint32_t bd, uint32_t w) { return MT_BD_BASE + MT_BD_STRIDE * bd + 4 * w; };
     for (uint32_t col = 0; col < COLUMNS; col++) {
         const npu_tiles mt = get_tile(1, col);
@@ -150,6 +175,35 @@ inline void gen_gemm(npu_sequence* seq, const call_t& c) {
             const uint32_t bd_glu[8] = {4 * X_BLOCK_WORDS / 2, base | next, mt_dim(X_BLOCK_WORDS / 2, 1),
                                         mt_dim(4, MT_Y_STRIP_WORDS), 0, 0, 0, lock};
             for (uint32_t w = 0; w < 8; w++) seq->rtp_write(mt, bd_word(MT_YOUT_BD[r], w), glu ? bd_glu[w] : bd_bf16[w]);
+        }
+        if (split) {
+            for (uint32_t lk : {MT_RING_LO, MT_RING_HI, MT_RES_LO, MT_RES_HI})
+                seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * lk, 0);
+            seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_RING_FREE, 2);
+            const uint32_t base = MT_OWN_WORDS + MT_PANEL_ADDR[0] / 4, ring = base + P * W_CHUNK_WORDS;
+            const uint32_t itp = mt_iter(P, W_CHUNK_WORDS);
+            const uint32_t f_res[8] = {W_CHUNK_WORDS, base, 0, 0, 0, 0, itp, mt_release_word(MT_RES_LO, 1)};
+            const uint32_t f_ring[8] = {SLOT, ring, 0, 0, 0, 0, mt_iter(2, SLOT), mt_lock_word(MT_RING_FREE, 1, MT_RING_LO, 1)};
+            for (uint32_t w = 0; w < 8; w++) seq->rtp_write(mt, bd_word(MT_S2MM0_BD[0], w), f_res[w]);
+            for (uint32_t w = 0; w < 8; w++) seq->rtp_write(mt, bd_word(MT_S2MM0_BD[1], w), f_ring[w]);
+            for (uint32_t h = 0; h < 2; h++) {
+                const uint32_t* chain = MT_SPLIT_CHAIN[h];
+                const uint32_t res1[8] = {W_HALF_WORDS, base + h * W_HALF_WORDS, 0, 0, 0, 0, itp,
+                                          h ? mt_acquire_word(MT_RES_HI, 1) : mt_lock_word(MT_RES_LO, 1, MT_RES_HI, 1)};
+                const uint32_t resn[8] = {P * W_HALF_WORDS, (base + h * W_HALF_WORDS) | (1u << 19) | (chain[0] << 20),
+                                          mt_dim(584, 1), mt_dim(4, 584), mt_dim(P, W_CHUNK_WORDS), 0, 0, 1u << 31};
+                for (uint32_t w = 0; w < 8; w++) seq->rtp_write(mt, bd_word(h ? MT_HI_BD[0] : MT_LO_BD[0], w), res1[w]);
+                for (uint32_t w = 0; w < 8; w++) seq->rtp_write(mt, bd_word(h ? MT_HI_BD[1] : MT_LO_BD[1], w), resn[w]);
+                for (uint32_t i = 0; i < NQ; i++) {
+                    const uint32_t next = i + 1 < NQ ? (1u << 19) | (chain[i + 1] << 20) : 0;
+                    const uint32_t bd[8] = {SPLIT_G * W_HALF_WORDS, (ring + (i % 2) * SLOT + h * W_HALF_WORDS) | next,
+                                            mt_dim(584, 1), mt_dim(4, 584), mt_dim(SPLIT_G, W_CHUNK_WORDS), 0, 0,
+                                            h ? mt_lock_word(MT_RING_HI, 1, MT_RING_FREE, 1)
+                                              : mt_lock_word(MT_RING_LO, 1, MT_RING_HI, 1)};
+                    for (uint32_t w = 0; w < 8; w++) seq->rtp_write(mt, bd_word(chain[i], w), bd[w]);
+                }
+            }
+            continue;
         }
         if (stream) {
             seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_RING_FREE, slots);
@@ -212,6 +266,18 @@ inline void gen_gemm(npu_sequence* seq, const call_t& c) {
         const uint32_t fills = stream ? KC * R : hybrid ? KC : 1, sends = stream ? KC * R : hybrid ? KC : R;
         for (uint32_t col = 0; col < COLUMNS; col++) {
             const npu_tiles mt = get_tile(1, col);
+            if (split) {
+                seq->rtp_write(mt, MT_S2MM0_QUEUE, ((P - 1) << 16) | MT_S2MM0_BD[0]);
+                seq->rtp_write(mt, MT_S2MM0_QUEUE, ((NQ * R - 1) << 16) | MT_S2MM0_BD[1]);
+                seq->rtp_write(mt, MT_MM2S0_QUEUE, ((P - 1) << 16) | MT_LO_BD[0]);
+                seq->rtp_write(mt, MT_MM2S1_QUEUE, ((P - 1) << 16) | MT_HI_BD[0]);
+                seq->rtp_write(mt, MT_MM2S0_QUEUE, MT_SPLIT_CHAIN[0][0]);
+                seq->rtp_write(mt, MT_MM2S1_QUEUE, MT_SPLIT_CHAIN[1][0]);
+                seq->rtp_write(mt, MT_MM2S0_QUEUE, ((R - 2) << 16) | MT_LO_BD[1]);
+                seq->rtp_write(mt, MT_MM2S1_QUEUE, ((R - 2) << 16) | MT_HI_BD[1]);
+                if (c.host_y_out) seq->rtp_write(mt, MT_MM2S2_QUEUE, ((R - 1) << 16) | MT_YOUT_BD[0]);
+                continue;
+            }
             seq->rtp_write(mt, MT_S2MM0_QUEUE, ((fills - 1) << 16) | MT_S2MM0_BD[b]);
             seq->rtp_write(mt, MT_MM2S0_QUEUE, ((sends - 1) << 16) | MT_LO_BD[b]);
             seq->rtp_write(mt, MT_MM2S1_QUEUE, ((sends - 1) << 16) | MT_HI_BD[b]);
@@ -225,7 +291,11 @@ inline void gen_gemm(npu_sequence* seq, const call_t& c) {
             // weights: the column's whole panel of this N block (stream mode: once per round)
             seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[col], npu_bd_id(0 + o), it_channel_0,
                 {0, 0, 0, (uint32_t)(c.w_words + ((size_t)j * COLUMNS + col) * panel_words)},
-                {stream ? R : 1, 1, 1, panel_words}, {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
+                {stream && !split ? R : 1, 1, 1, panel_words}, {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
+            if (split)   // rounds 2 .. R: the ring chunks only
+                seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[col], npu_bd_id(3), it_channel_0,
+                    {0, 0, 0, (uint32_t)(c.w_words + (size_t)col * panel_words + P * W_CHUNK_WORDS)},
+                    {R - 1, 1, 1, Q * W_CHUNK_WORDS}, {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
             if (glu) {
                 // y: R rounds of 16 row blocks, each half (column parity) of x chunk 4 j + col / 2
                 seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(2 + o), it_channel_0,

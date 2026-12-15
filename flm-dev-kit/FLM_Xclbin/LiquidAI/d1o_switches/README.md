@@ -8,10 +8,11 @@ attention. Without the switches, each move between the two is a hardware-context
 pass). With them, the attention runs as a guest in the GEMM's context and each move costs about 0.1 ms.
 
 `make bitstream` runs `build.sh build/xclbins`, which builds:
-- `gemm.xclbin`: `bfp16_gemm` (its RTPs must all sit at 58112, the address `d1o_gemm_seq.hpp` writes; the build
+- `gemm.xclbin`: `bfp16_gemm` with `GLU=1` (its RTPs must all sit at 60160, the address `d1o_gemm_seq.hpp` writes; the build
   checks it and writes them to `rtp_addresses.txt`);
 - `attn.xclbin`: `VisionAttention/hostAttention_whoel_array` (head dim 64, 16 heads) with `ATTN_EXP2_MCORR` and
-  `ATTN_ROUND_EVEN` defined in this build's copy of the kernel source only;
+  `ATTN_ROUND_EVEN` defined and the online softmax of `d1o_softmax.h` (log2 units, a pipelined P loop), all in this
+  build's copy of the unit only (`attn_prep.py`);
 - `d1o.switches`: the `mm -> attn` and `attn -> mm` switches of those two builds, packed.
 
 Kernel builds are not byte-reproducible, so the engine's `gemm.xclbin` and `attn.xclbin` must be the ones built
