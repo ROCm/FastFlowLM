@@ -145,7 +145,7 @@ rules:
              ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
              ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
              ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json}",
-             ".github/script/ci/package_plan.py"], impact: workflow}
+             ".github/script/ci/{package_plan,reuse_main}.py"], impact: workflow}
   # No catch-all for .github/workflows/: a new workflow matches no rule
   # until it is named here or in the ci-unit rule above (one Build and Test
   # calls through uses: must be here; test_select checks the closure).
@@ -441,6 +441,18 @@ switches:
     observe_until: "2026-12-29"
     delete_by: "2027-01-12"
     note: "any whole number 1-16 (devkit_engine_shards.py MAX_SHARDS_LIMIT); unset: ENGINE_SHARDS"
+    owner: zaneni6
+  # A pull request no package is built from tests main's packages (changes
+  # build: false; build-and-test.yml "Find main's packages"); "off" builds
+  # its own, as before. activated is a placeholder: move it, observe_until
+  # and delete_by to the day this merges (+14, +28 days).
+  CI_REUSE_MAIN_PACKAGES:
+    values: ["off", "on"]
+    default: "off"
+    legacy: "off"
+    activated: "2026-12-15"
+    observe_until: "2026-12-29"
+    delete_by: "2027-01-12"
     owner: zaneni6
   CI_MQ_LIVE:
     values: ["false", "true"]
