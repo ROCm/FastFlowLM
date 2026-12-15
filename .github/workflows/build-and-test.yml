@@ -494,11 +494,12 @@ jobs:
       # The change-detection tests, including the ones that check its engine
       # table and the pr tier's model table against src/model_list.json, so a
       # model family added without them fails here, not silently later.
-      # The manifest selector's checks against every tracked path run only
-      # when the selector side (its manifest, ci_select.py, platform_hunks.py,
-      # test_select.py, its fixtures) changed, or the base is unknown
-      # (FLM_CI_SELECTOR_TESTS, test_select.py). While it runs in shadow, a
-      # change to changes.py alone is not held to the manifest.
+      # The manifest selector's checks against every tracked path run here
+      # only when the selector side (its manifest, ci_select.py,
+      # platform_hunks.py, test_select.py, its fixtures) changed
+      # (FLM_CI_SELECTOR_TESTS, test_select.py); a run with no base is quick.
+      # While it runs in shadow, a change to changes.py alone is not held to
+      # the manifest: the next step runs those checks on every run and warns.
       - name: Test change detection and the test plan
         working-directory: .github/script
         env:
@@ -519,17 +520,20 @@ jobs:
           python3 -m unittest discover -s ci -p 'test_*.py' -t ci
 
       # Shadow only: the manifest's checks against every tracked path, on
-      # every run, as a warning. Drift shows here (and in the step summary)
-      # without failing the job; at the cutover they move into the step above.
+      # every run, as a warning. A failure shows in this step's log, as an
+      # annotation and in the step summary, without failing the job; at the
+      # cutover they move into the step above.
       - name: Manifest selector drift (shadow, warns only)
         if: ${{ vars.CI_SELECTOR != 'legacy' }}
         continue-on-error: true
         working-directory: .github/script
         timeout-minutes: 10
         run: |
-          set -o pipefail
-          if ! FLM_CI_SELECTOR_TESTS=full python3 -m unittest discover -s ci -p test_select.py -t ci 2>&1 | tail -40; then
-            echo "::warning::the CI manifest (.github/ci/manifest.yml) has drifted from changes.py: see this step's log; add the rule a changes.py change needs"
+          if ! FLM_CI_SELECTOR_TESTS=full python3 -m unittest discover -s ci -p test_select.py -t ci 2>&1; then
+            msg="the CI manifest (.github/ci/manifest.yml) fails its checks against the tracked paths (drift from changes.py, the Windows path rules or derived macros): see the step \"Manifest selector drift\" log; fix the manifest or the source it names"
+            echo "::warning::${msg}"
+            echo "> [!WARNING]" >> "$GITHUB_STEP_SUMMARY"
+            echo "> ${msg}" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       # Every event, whatever it touches: no tracked file may name internal
