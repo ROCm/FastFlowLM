@@ -738,11 +738,44 @@ class BuildAndTestScope(unittest.TestCase):
             with self.subTest(new=new):
                 self.assertEqual(self.decide(BAT_TEXT.replace(old, new)).devkit_areas, changes.ALL_DEVKIT_AREAS)
 
-    def test_job_moved_into_a_devkit_job_counts(self):
-        # A step moved from test-win-hipep into devkit-engines is a dev-kit change.
-        head = BAT_TEXT.replace("    uses: ./.github/workflows/devkit-engines.yml",
-                                "    uses: ./.github/workflows/devkit-engines.yml\n    if: always()")
+    def test_step_moved_between_jobs_counts(self):
+        # A step taken out of test-win-hipep and put into changes: a dev-kit change.
+        head = BAT_TEXT.replace("      # a comment\n      - run: echo hipep\n", "      # a comment\n")
+        head = head.replace("      - run: echo changes\n", "      - run: echo changes\n      - run: echo hipep\n")
         self.assertEqual(self.decide(head).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_long_block_moved_across_a_job_boundary_counts(self):
+        # A block longer than the boundary between a dev-kit job and the next
+        # (product) job, moved across it: a line diff keeps the block equal and
+        # shows only the next job's header as changed. The view does not.
+        block = "".join(f"      - run: echo step {i}\n" for i in range(12))
+        base = ("jobs:\n  devkit-stage:\n    runs-on: ubuntu-latest\n    steps:\n" + block
+                + "  npu-gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n")
+        head = ("jobs:\n  devkit-stage:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo kept\n"
+                + "  npu-gate:\n    runs-on: ubuntu-latest\n    steps:\n" + block + "      - run: echo gate\n")
+        base = base.replace("      - run: echo step 0\n", "      - run: echo kept\n      - run: echo step 0\n")
+        self.assertEqual(self.decide(head, base).devkit_areas, changes.ALL_DEVKIT_AREAS)
+        # The same block moved within npu-gate alone is not one.
+        gate = "jobs:\n  devkit-stage:\n    runs-on: ubuntu-latest\n  npu-gate:\n    steps:\n"
+        self.assertEqual(self.decide(gate + "      - run: echo gate\n" + block,
+                                     gate + block + "      - run: echo gate\n").devkit_areas, set())
+
+    def test_alias_in_a_devkit_job_fails_closed(self):
+        anchored = BAT_TEXT.replace("      - run: echo hipep\n", "      - &step\n        run: echo hipep\n")
+        aliased = anchored.replace("      - run: echo changes\n", "      - run: echo changes\n      - *step\n")
+        # Only the anchor's job changed, but a dev-kit job reads it.
+        self.assertEqual(self.decide(aliased.replace("echo hipep", "echo hipep2"), aliased).devkit_areas,
+                         changes.ALL_DEVKIT_AREAS)
+        # A glob is no alias.
+        globbed = BAT_TEXT.replace("      - run: echo changes\n", "      - run: ls src/*.py\n")
+        self.assertEqual(self.decide(globbed.replace("echo hipep", "echo hipep2"), globbed).devkit_areas, set())
+
+    def test_unusual_job_keys_fail_closed(self):
+        for key in ("  'devkit-x':", "  devkit-x: {uses: ./x.yml}", '  "test-x":'):
+            with self.subTest(key=key):
+                text = BAT_TEXT.replace("  summary:\n", f"{key}\n    runs-on: x\n  summary:\n")
+                self.assertEqual(self.decide(text.replace("echo hipep", "echo hipep2"), text).devkit_areas,
+                                 changes.ALL_DEVKIT_AREAS)
 
     def test_new_devkit_job(self):
         head = BAT_TEXT.replace("  summary:", "  devkit-new:\n    runs-on: ubuntu-latest\n  summary:")
@@ -767,6 +800,9 @@ class BuildAndTestScope(unittest.TestCase):
         # names, so a change to what they need is dev-kit CI too. summary
         # needs every job by design.
         text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8")
+        # Its dev-kit view reads (plain job keys, no YAML alias in a dev-kit job), so
+        # a product-job edit is judged by the view, not failed closed.
+        self.assertIn("devkit-engines", changes.devkit_bat_view(text))
         owner = changes.workflow_job_of_lines(text)
         jobs = {j for j in owner if j}
         self.assertLessEqual({"changes", "devkit-engines", "devkit-xclbins", "devkit-stage", "summary"}, jobs)
