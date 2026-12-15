@@ -7,6 +7,7 @@
  *  \version 0.9.24
  */
 #include "rest_handler.hpp"
+#include "AutoModel/model_catalog_overlay.hpp"
 #include "dual_serve.hpp"
 #include "error_model.hpp"
 #include "http_guard.hpp"
@@ -1035,6 +1036,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         const auto index = slot(), peer = 1 - index;
         auto& registry = flm::frontend::FrontendRegistry::instance();
         const auto provider = registry.generation_provider(plan.family, plan.info.value("frontend_provider", std::string()));
+        const int slots = flm::catalog::model_prefix_slots(plan.info, prefix_slots);
         const long long effective_ctx = flm::context_length_for(plan.info, ctx_length);
         const std::uint64_t peak = flm::residency::calibrated_peak_mib(plan.info, plan.selection, provider, residency_settings_, ctx_length);
         const std::string incoming_group = plan.info.value("residency_group", std::string());
@@ -1070,7 +1072,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             auto engine = registry.create(plan.family, device, provider);
             engine->set_server_mode(true);
             engine->configure_parameter("img_pre_resize", img_pre_resize);
-            engine->set_prefix_limits(prefix_cache_mb, prefix_slots, prefix_min_gain, prefix_min_boundary);
+            engine->set_prefix_limits(prefix_cache_mb, slots, prefix_min_gain, prefix_min_boundary);
             const auto start = std::chrono::steady_clock::now();
             engine->load_model(path, plan.info, ctx_length, preemption, plan.selection.backend);
             report_load_time(start);
