@@ -1471,6 +1471,26 @@ class Decision:
     swap_verified: bool = False
     # The API test modules the change adds or edits (api_modules, API_TEST_MODULE).
     api_modules: list = field(default_factory=list)
+    # Why some changed product file reaches beyond the families it names
+    # (families_only); None while every one is confined to its families.
+    unconfined: Optional[str] = None
+    # The dev-kit change needs every engine's families (add_devkit_families).
+    devkit_everything: bool = False
+
+    def unconfine(self, why: str) -> None:
+        if self.unconfined is None:
+            self.unconfined = why
+
+    def families_only(self) -> bool:
+        """families_only (see the docstring): a pull request whose product
+        tests need only the touched families and required models: its
+        product files (when any runs a suite) are all confined to their
+        families, and a dev-kit change rebuilds some engines, not every one
+        (devkit-stage then names the families the staged engines serve)."""
+        product = self.run_tests and self.suites is not None
+        return (self.pull_request and self.unconfined is None and not self.devkit_everything
+                and (product or (not self.run_tests and bool(self.devkit_families)))
+                and bool(self.families or self.new_models or self.devkit_families))
     reasons: list = field(default_factory=list)
 
     def keep_swap(self, swap: str, since: "Decision") -> None:
@@ -1728,6 +1748,7 @@ class Decision:
                 "msi": str(self.msi).lower(),
                 "build": str(self.builds()).lower(),
                 "api_modules": ",".join(self.api_modules),
+                "families_only": str(self.families_only()).lower(),
                 "summary": self.summary()}
 
 
@@ -2038,6 +2059,7 @@ def add_devkit_families(d: Decision, files: list[str], code: list[str],
             everything = everything or f"{path} (linked by the dev-kit engines)"
     if everything:
         d.devkit_families = every_engine_family(engines)
+        d.devkit_everything = True
         d.reasons.append(f"{everything}: every dev-kit engine's families")
         return
     if hit and engines is not None:
@@ -2329,12 +2351,26 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
 
         # Which suites this file can affect.
         scope = None
+        test_scoped = False
         for pattern, names in TEST_SCOPES:
             m = re.match(pattern, path)
             if m:
+                test_scoped = True
                 scope = names if names is not None else (
                     {m.group(1)} if m.group(1) in SUITES else None)
                 break
+        # families_only: a file reaches only the families it names when its
+        # suites come from those families (engine or frontend code, an engine
+        # library); a test, harness or ASR file, or one no family owns, can
+        # affect any model its suites run. The catalog files are judged by
+        # their entries (add_catalog_files), oga-hipep-only code by its job.
+        if path not in (MODEL_LIST, MODEL_INFO) and not (GPU_ONLY.match(path) and not (hit and hit[1])):
+            if test_scoped:
+                d.unconfine(f"{path} changes tests or the harness")
+            elif ASR_ONLY.match(path):
+                d.unconfine(f"{path} is speech code the whole ASR set tests")
+            elif not (hit and hit[1]):
+                d.unconfine(f"{path} belongs to no model family")
         for name in sorted(scope or ()):
             new = set(SUITE_FAMILIES.get(name, ())) - d.families
             if new:
@@ -2520,6 +2556,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         decision.skip_for_swap()
     elif git and decision.devkit_stage():
         after_swap(decision, git, head_catalog, devkit_engines, args.repo)
+    if decision.pull_request and (decision.run_tests or decision.devkit_families):
+        if decision.families_only():
+            decision.reasons.append("every changed product file is confined to its model families: the pr tier "
+                                    "tests those families and the required models only (families_only), "
+                                    "not one model of every other family")
+        elif decision.unconfined or decision.devkit_everything:
+            decision.reasons.append(f"not families_only: {decision.unconfined or 'every dev-kit engine is rebuilt'}")
     for reason in decision.reasons:
         print(f"changes: {reason}")
     outputs = decision.outputs()

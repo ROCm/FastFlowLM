@@ -295,6 +295,60 @@ def decision_plan(tier="pr", families=(), **kw) -> Plan:
     return Plan(cat, tier, list(families), **kw)
 
 
+def fo_catalog() -> dict:
+    return {m.id: m for m in (
+        Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+        Model(id="gemma4-it:e2b", family="gemma4e", size=5e9),
+        Model(id="lfm3:1.7b", family="lfm3", size=1.7e9),
+        Model(id="lfm3:8b", family="lfm3", size=8e9),
+        Model(id="d3:lite", family="d3", size=0.8e9),
+        Model(id="d1-omni:600m", family="d1", size=0.6e9),
+        Model(id="d1:2b", family="d1", size=2e9),
+        Model(id="embed-gemma:300m", family="embed-gemma", size=0.3e9),
+    )}
+
+
+class FamiliesOnly(unittest.TestCase):
+    """--families-only: the pr tier tests the touched families and the
+    required models alone."""
+
+    def test_chat_only_touched(self):
+        cat = fo_catalog()
+        self.assertEqual(sorted(Plan(cat, "pr", ["lfm3"], families_only=True).chat()), ["lfm3:1.7b", "lfm3:8b"])
+        # Without it, one model of every family besides.
+        self.assertIn("qwen3:0.6b", Plan(cat, "pr", ["lfm3"]).chat())
+
+    def test_fixed_suite_lists_dropped(self):
+        cat = fo_catalog()
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                p = Plan(cat, "pr", ["lfm3"], host_os=host, families_only=True)
+                self.assertEqual(p.suite("api"), ["lfm3:1.7b"])
+                self.assertEqual(p.suite("prefix_cache"), ["lfm3:1.7b"])
+                self.assertEqual(p.suite("decision"), [])
+                self.assertEqual(p.suite("embedding"), [])
+                self.assertEqual(p.suite("serving"), [])
+
+    def test_decision_family(self):
+        p = Plan(fo_catalog(), "pr", ["d1"], host_os="linux", families_only=True)
+        self.assertEqual(sorted(p.suite("decision")), ["d1-omni:600m", "d1:2b"])
+        self.assertEqual((p.chat(), p.suite("api"), p.suite("prefix_cache")), ([], [], []))
+
+    def test_required_models_still_run(self):
+        p = Plan(fo_catalog(), "pr", [], host_os="linux", required=["qwen3:0.6b"], families_only=True)
+        self.assertEqual((p.chat(), p.suite("api"), p.suite("prefix_cache")),
+                         (["qwen3:0.6b"], ["qwen3:0.6b"], ["qwen3:0.6b"]))
+
+    def test_only_on_the_npu_pr_tier(self):
+        cat = fo_catalog()
+        for kw in ({"tier": "full"}, {"tier": "install"}, {"tier": "pr", "only_models": ["qwen3:0.6b"]}):
+            tier = kw.pop("tier")
+            with self.subTest(tier=tier, **kw):
+                self.assertFalse(Plan(cat, tier, ["lfm3"], families_only=True, **kw).families_only)
+        self.assertEqual(Plan(cat, "full", ["lfm3"], families_only=True).chat(),
+                         Plan(cat, "full", ["lfm3"]).chat())
+
+
 class Decision(unittest.TestCase):
     def test_d1_and_labelled_models_are_decision_models_not_chat(self):
         for tier in ("install", "pr", "full"):
