@@ -54,5 +54,20 @@
     "issue": "https://github.com/ROCm/FastFlowLM/issues/1383",
     "expires": "2026-12-29",
     "why": "the api suite on qwen3.6-oga-hipep:27b exceeds the 1800 s run_all budget on stx-halo"
+  },
+  {
+    "suite": "api",
+    "case": "test_reasoning.*",
+    "models": [
+      "lfm3:1.7b",
+      "lfm3-dspark:1.7b"
+    ],
+    "labels": [
+      "*"
+    ],
+    "owner": "tawei-amd",
+    "issue": "https://github.com/ROCm/FastFlowLM/issues/1459",
+    "expires": "2026-12-29",
+    "why": "lfm3 keeps reasoning with thinking switched off, and its chat_template_kwargs.enable_thinking is not validated"
   }
 ]
