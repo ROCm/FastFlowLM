@@ -141,14 +141,14 @@ Same top answer as the upstream model run in float32 with its own code, on 235 r
 
 | Requests | Answers | Same answer | Mean KL |
 |---|---:|---:|---:|
-| Text only (133 requests) | 294 | 97.96% | 0.0025 |
-| With pictures (54 requests) | 106 | 98.11% | 0.0102 |
-| With an audio clip (48 requests) | 99 | 96.97% | 0.0027 |
+| Text only (133 requests) | 294 | 98.98% | 0.0025 |
+| With pictures (54 requests) | 106 | 100.00% | 0.0066 |
+| With an audio clip (48 requests) | 99 | 97.98% | 0.0024 |
 
-Every answer that differs is a close call for the upstream model too: its top two options are at most 0.14 apart
-(within 0.05 in 8 of the 11). One of the three audio ones is a clip of digital silence. Picture questions near a tie
-can still change answer: on upstream's example picture of two cats ("How many cats are there?", one / two / three or
-more) upstream in float32 answers two (0.53) over three or more (0.36), and this package three or more (0.62) over two
+Every answer that differs (three text answers and two with an audio clip) is a close call for the upstream model
+too: its top two options are at most 0.054 apart (within 0.05 in 4 of the 5). Picture questions near a tie can still
+change answer: on upstream's example picture of two cats ("How many cats are there?", one / two / three or
+more) upstream in float32 answers two (0.53) over three or more (0.36), and this package three or more (0.58) over two
 (0.31); the difference comes from the 8-bit vision tower.
 
 Answers repeated 10 times, in any order after other requests and under clients that hang up at random, are
@@ -160,20 +160,20 @@ Each question is read in its own pass over the state, so a request costs about o
 
 | Request | Positions per question | Median latency |
 |---|---:|---:|
-| 1 question, short text | 44 | 40 ms |
-| 5 questions, short text | 107 | 90 ms |
-| 1 question | 893 | 103 ms |
-| 1 question | 1,817 | 210 ms |
-| 5 questions | 1,823 | 1.03 s |
-| 1 question | 7,295 | 1.09 s |
-| 1 question | 15,875 | 3.34 s |
-| a 640 × 426 picture, 5 questions | 280 | 163 ms |
-| a 2560 × 1704 picture (tiled), 5 questions | 1,816 | 737 ms |
-| a 4 s clip, 3 questions | 82 | 128 ms |
-| a 30 s clip, 3 questions | 403 | 195 ms |
+| 1 question, short text | 44 | 28 ms |
+| 5 questions, short text | 107 | 51 ms |
+| 1 question | 893 | 49 ms |
+| 1 question | 1,817 | 85 ms |
+| 5 questions | 1,823 | 393 ms |
+| 1 question | 7,295 | 376 ms |
+| 1 question | 15,875 | 1.19 s |
+| a 640 × 426 picture, 5 questions | 280 | 125 ms |
+| a 2560 × 1704 picture (tiled), 5 questions | 1,816 | 543 ms |
+| a 4 s clip, 3 questions | 82 | 98 ms |
+| a 30 s clip, 3 questions | 403 | 153 ms |
 
 Resident memory of the server: 0.3 GB after loading (the vision tower and the audio encoder load on their first
-request), about 1.2 GB in use.
+request), about 1.8 GB in use.
 
 ## ⚡ d1:3b on the NPU
 

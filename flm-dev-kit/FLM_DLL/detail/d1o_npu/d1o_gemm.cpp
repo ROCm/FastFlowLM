@@ -202,6 +202,8 @@ void pack_w(uint8_t* dst, const col_fn& col, const std::vector<int32_t>& perm, i
 
 /// A ranged sync is one thread flushing cache lines (~65 GB/s): the MBs of x, y and x2 around each product added up to
 /// ~17 ms of a 2K pass's lane host steps. Split into page-aligned slices over the lane's threads.
+/// The team is always the thread's full one, even for fewer slices: libgomp ends the pool threads a smaller team leaves
+/// out and starts them again for the next full one (the unpack right after), which cost a 4 s clip ~30 ms.
 template <class F>
 void sync_par(size_t bytes, F f) {
     constexpr size_t SLICE = 256 << 10, PAGE = 4096;
@@ -212,7 +214,7 @@ void sync_par(size_t bytes, F f) {
         return;
     }
     const size_t per = ((bytes + n - 1) / n + PAGE - 1) / PAGE * PAGE;
-#pragma omp parallel for num_threads(n)
+#pragma omp parallel for num_threads(simd::threads())
     for (int i = 0; i < n; ++i) {
         const size_t at = (size_t)i * per, end = std::min(bytes, at + per);
         if (at < end) f(at, end - at);
