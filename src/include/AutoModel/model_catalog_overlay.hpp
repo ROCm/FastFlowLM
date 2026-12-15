@@ -28,6 +28,14 @@ inline std::string model_kind(const nlohmann::json& info) {
     return info.value("model_kind", kGenerationModelKind);
 }
 
+/// \brief Prefix cache slots for a model: --prefix-slots when given (>= 0), else the catalog entry's optional
+///        prefix_slots (0 turns the cache off for a model whose snapshots would not fit in memory), else -1.
+inline int model_prefix_slots(const nlohmann::json& info, int requested) {
+    if (requested >= 0) return requested;
+    const auto slots = info.find("prefix_slots");
+    return slots != info.end() && slots->is_number_integer() ? slots->get<int>() : requested;
+}
+
 /// \brief Whether a catalog entry scores (query, document) pairs for /v1/rerank.
 inline bool is_rerank_model(const nlohmann::json& info) {
     return info.is_object() && model_kind(info) == kRerankModelKind;
@@ -199,6 +207,13 @@ inline void validate_catalog_entry(const nlohmann::json& entry,
     const auto kind = model_kind(entry);
     if (kind != kGenerationModelKind && kind != kEmbeddingModelKind)
         throw std::runtime_error("Unknown model_kind for '" + tag + "'");
+    // Optional limits for a model that can't hold the default on the machines it targets.
+    if (entry.contains("max_context_length") &&
+        (!entry["max_context_length"].is_number_integer() || entry["max_context_length"].get<long long>() <= 0))
+        throw std::runtime_error("max_context_length must be a positive integer: " + tag);
+    if (entry.contains("prefix_slots") &&
+        (!entry["prefix_slots"].is_number_integer() || entry["prefix_slots"].get<long long>() < 0))
+        throw std::runtime_error("prefix_slots must be an integer >= 0: " + tag);
     if (entry.contains("file_records") &&
         (!entry["file_records"].is_array() || entry["file_records"].empty()))
         throw std::runtime_error("file_records must be a non-empty array: " + tag);
