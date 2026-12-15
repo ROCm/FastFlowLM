@@ -91,6 +91,8 @@ flm serve llama3.2:1b
 
 ## 📰 In the News
 
+- 12/11/2026 🎉 **Sabi and AMD: control AI with your thoughts.** Sabi's EEG headset turns brain signals into commands for **Brain-LLM**, which runs locally on **AMD Ryzen™ AI MAX 400**, powered by FLM. Read the **[EE Times article](https://www.eetimes.com/sabi-and-amd-control-ai-with-your-thoughts/)**.
+
 - 12/04/2026 🎉 The **FLM NPU backend design is now fully open source.** The engine libraries, NPU kernels (`.xclbin`) and weight converter are all in **[`flm-dev-kit/`](./flm-dev-kit/README.md)**, with build instructions for each part.
 
 - 11/30/2026 🎉 The **Tencent Hy Translate** browser extension now runs **fully offline on the Ryzen™ AI NPU**, powered by FLM — webpage, selection and text translation with **Hy-MT2-1.8B** (4-bit), and **[Hy-MT3-1.8B](https://fastflowlm.com/docs/models/hy-mt3/)** is also supported. Install it for **[Chrome](https://chromewebstore.google.com/detail/tencent-hy-translate-a-pe/plkeongecagdacbbldjkoaijdogfkhof)** or **[Edge](https://microsoftedge.microsoft.com/addons/detail/npohaablejgdcokflkffadojdconaacm)**.
