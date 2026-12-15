@@ -44,6 +44,14 @@ Set-StrictMode -Version Latest
 # Invoke-WebRequest in Windows PowerShell 5.1 is very slow with a progress bar.
 $ProgressPreference = 'SilentlyContinue'
 
+# Any error ends the script as a GitHub annotation, which can be read without
+# the rights a log download needs. Newlines must be escaped in one.
+trap {
+    $message = "$($_.Exception.Message)".Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+    Write-Host "::error title=fetch_corelib.ps1::$message"
+    exit 1
+}
+
 $artifactoryUrl = 'https://xcoartifactory.xilinx.com/artifactory'
 $repoPath       = 'aie-ipu-prod-local/com/amd/ryzenai-corelib/sdk/windows/main'
 
