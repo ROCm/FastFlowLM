@@ -463,8 +463,9 @@ switches:
     observe_until: null
     delete_by: null
     # Not a dual path until the merge queue goes live: "false" keeps today's
-    # pull request coverage.
-    note: "dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    # pull request coverage. What "true" changes is in build-and-test.yml
+    # ("Merge queue" at the top); test_merge_queue.py holds it per event.
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (Windows XRT and HRX keep the full selection until a live Windows signal and an os-only selection exist), and a push to main a passing merge_group run tested (changes mq-tested) runs no NPU test job; a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
     owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.

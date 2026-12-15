@@ -21,10 +21,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[3]
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import ci_select  # noqa: E402
+
+REPO = HERE.parents[2]
 WORKFLOW = REPO / ".github/workflows/build-and-test.yml"
 DETECT = REPO / ".github/actions/detect-changes/action.yml"
 BASH = shutil.which("bash")
@@ -619,11 +625,25 @@ class ReservedRunners(unittest.TestCase):
         self.assertEqual(self.wf.count("vars.CI_MQ_RUNNER_LABEL"), len(LINUX_NPU) + len(WINDOWS_NPU))
 
 
+class Registry(unittest.TestCase):
+    """The manifest says what CI_MQ_LIVE does, and that CI_MQ_RUNNER_LABEL
+    is a setting, not a dual path (test_switches.py checks the rest)."""
+
+    def test_entries(self):
+        data = ci_select.Manifest.load(REPO / ci_select.MANIFEST).data
+        live = data["switches"]["CI_MQ_LIVE"]
+        self.assertEqual((live["default"], live["legacy"]), ("false", "false"))
+        for words in ("variant cases on the primary", "mq-tested", "merge_group run tests every variant",
+                      "today's coverage"):
+            self.assertIn(words, live["note"])
+        self.assertIn("CI_MQ_RUNNER_LABEL", data["variables"])
+        self.assertNotIn("CI_MQ_RUNNER_LABEL", data["switches"])
+
+
 class TempOutput:
     """A temporary $GITHUB_OUTPUT file."""
 
     def __enter__(self) -> Path:
-        import tempfile
         self.dir = tempfile.TemporaryDirectory()
         path = Path(self.dir.name) / "out"
         path.write_text("", encoding="utf-8")
