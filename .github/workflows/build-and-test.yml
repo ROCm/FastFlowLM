@@ -163,22 +163,28 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # no dev-kit engine or kernel (the swap commit's binaries are in the tree
 # and its tests test them) and runs no bench. npu-gate trusts an entry whose
 # pull request is from a branch of this repository and fails a fork's (see
-# npu-gate). summary, the required check, judges it as a pull request's
+# npu-gate). That trust ignores CI_TRUST_MODE=list on purpose: an entry has
+# passed the ruleset's review and someone with write access enqueued it,
+# which is what the list's author and triggerer checks stand for on a pull
+# request. summary, the required check, judges it as a pull request's
 # run. Each entry's run has a group of its own and is never cancelled by
 # another entry's.
 #
 # CI_MQ_LIVE (repository variable; unset is false, today's behaviour) moves
 # coverage to the queue once it is required and its exit criteria hold:
 #   pull request  the pr tier runs the variant cases on the primary
-#                 variant's jobs only (npu_test/harness.py). Windows XRT and
-#                 HRX still run the full selection: no job reads a Windows
-#                 signal yet (ci_select.py's windows output is in shadow) and
-#                 the harness cannot run the os-sensitive cases alone (core
-#                 cases are never deselected), so narrowing Windows waits
-#                 for both (until then Windows stays on the pull request).
+#                 variant's jobs only (npu_test/harness.py). Job selection
+#                 does not change: Windows XRT and HRX still run every suite
+#                 and model the change selects (no job reads a Windows
+#                 signal yet; ci_select.py's windows output is in shadow).
+#                 At case level it does: test-win-hrx, neither the primary
+#                 variant nor sensitive, runs core cases only, and
+#                 test-win-xrt (--sensitive os) runs core plus os-sensitive
+#                 cases; the queue runs their variant cases.
 #   merge_group   unchanged: every variant, as above.
 #   push to main  no NPU test job when a merge_group run of this workflow
-#                 passed on the pushed commit (changes' "Merge queue
+#                 has exactly the pushed commit as its head and its summary
+#                 job concluded success (changes' "Merge queue
 #                 provenance", mq-tested); the builds still run and keep
 #                 their packages for reuse. A push that did not come through
 #                 the queue (a bypass) runs them as before and says so in a
@@ -1068,8 +1074,10 @@ jobs:
   # approval as npu-approve is for a pull request. This check is no
   # boundary either: a merge_group run runs the entry's own workflow, which
   # such a push could change. Forks stay out of the queue until the ruleset
-  # requires approval of the last push (or a check run from main's code
-  # does it); that is a precondition of requiring the queue.
+  # requires approval of the last push (require_last_push_approval: true);
+  # until then a maintainer takes a fork's change through a branch of this
+  # repository. The ruleset's require_last_push_approval: false is safe
+  # only because of this block.
   #
   # The npu-approval environment's reviewers are a separate list, kept by
   # repository admins; it should prevent self-review and not let admins
