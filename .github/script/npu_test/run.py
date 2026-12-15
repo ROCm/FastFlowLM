@@ -236,6 +236,11 @@ def main(argv=None) -> int:
           + (f", API modules in full: {', '.join(ctx.api_modules)}" if ctx.api_modules else "")
           + (f", backend: {args.backend}" if args.backend else "")
           + (f", new models: {', '.join(required)}" if required else ""))
+    if plan.families_only and catalog and not plan.planned(names):
+        # A green run with no case is not coverage: say why it tests nothing (a
+        # family with no NPU model, e.g. an oga-hipep-only template family).
+        print(f"{args.label}: touched families only, and no NPU model in them "
+              f"({', '.join(families) or 'none'}): no suite has a model to test")
     try:
         if catalog_error:
             print(catalog_error)

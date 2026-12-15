@@ -1486,7 +1486,14 @@ class Decision:
         tests need only the touched families and required models: its
         product files (when any runs a suite) are all confined to their
         families, and a dev-kit change rebuilds some engines, not every one
-        (devkit-stage then names the families the staged engines serve)."""
+        (devkit-stage then names the families the staged engines serve).
+
+        Engine code counts as confined though flm links every engine into one
+        process: devkit_symbol_clash.py catches shared symbols, but not every
+        process-wide effect (a frontend's static registrations, NPU resources
+        one engine takes from another, Windows-only behaviour). Those surface
+        in the runs that keep the whole tier: the merge queue's and the push to
+        main's. They are the cross-family net; keep them whole."""
         product = self.run_tests and self.suites is not None
         return (self.pull_request and self.unconfined is None and not self.devkit_everything
                 and (product or (not self.run_tests and bool(self.devkit_families)))
