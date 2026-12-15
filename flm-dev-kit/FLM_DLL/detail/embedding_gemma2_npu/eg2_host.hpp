@@ -62,6 +62,25 @@ inline void st_bf(uint16_t* p, __m512 v) {
     u = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb));
     _mm256_storeu_si256((__m256i*)p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(u, 16)));
 }
+inline uint16_t f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (uint16_t)((u + 0x7FFF + ((u >> 16) & 1)) >> 16);
+}
+/// e^x of 16 lanes (x >= -87: exact 0 below is not needed here), 2^f by its degree-6 Taylor series, ~1e-7 relative
+inline __m512 exp512(__m512 x) {
+    const __m512 t = _mm512_mul_ps(_mm512_max_ps(x, _mm512_set1_ps(-87.0f)), _mm512_set1_ps(1.44269504088896341f));
+    const __m512 n = _mm512_roundscale_ps(t, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512 f = _mm512_sub_ps(t, n);
+    __m512 p = _mm512_set1_ps(1.5403530e-4f);
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(1.3333558e-3f));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(9.6181291e-3f));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(5.5504109e-2f));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(2.4022651e-1f));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(6.9314718e-1f));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(1.0f));
+    return _mm512_scalef_ps(p, n);
+}
 inline float sum_sq_f32(const float* x, int n) {
     __m512 s = _mm512_setzero_ps();
     for (int i = 0; i < n; i += 16) { const __m512 v = _mm512_loadu_ps(x + i); s = _mm512_fmadd_ps(v, v, s); }
@@ -140,6 +159,40 @@ struct rope_table {
         len = n;
     }
 };
+
+/// dst[c * dp + r] = cvt(src[r * sp + c]) for r < rows, c < cols, in 32 x 32 tiles
+template <typename Dst, typename Src, typename F>
+inline void transpose(Dst* dst, size_t dp, const Src* src, size_t sp, int rows, int cols, F cvt, int nt) {
+    const int tr = (rows + 31) / 32, tc = (cols + 31) / 32;
+    #pragma omp parallel for num_threads(nt) schedule(static)
+    for (int t = 0; t < tr * tc; t++) {
+        const int r0 = t / tc * 32, c0 = t % tc * 32, r1 = std::min(rows, r0 + 32), c1 = std::min(cols, c0 + 32);
+        for (int c = c0; c < c1; c++)
+            for (int r = r0; r < r1; r++) dst[(size_t)c * dp + r] = cvt(src[(size_t)r * sp + c]);
+    }
+}
+
+/// p [len] bf16 = the softmax of s [lo, hi) (bf16, scale 1) at lo .., zero elsewhere (len % 16 == 0); f: fp32
+/// scratch of len
+inline void softmax_row(uint16_t* p, const uint16_t* s, int lo, int hi, int len, float* f) {
+    auto ld = [&](int c, __mmask16& k) {
+        k = hi - c >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << (hi - c)) - 1);
+        return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_maskz_loadu_epi16(k, s + c)), 16));
+    };
+    __mmask16 k;
+    __m512 m = _mm512_set1_ps(-std::numeric_limits<float>::infinity());
+    for (int c = lo; c < hi; c += 16) { const __m512 v = ld(c, k); m = _mm512_mask_max_ps(m, k, m, v); }
+    const __m512 mx = _mm512_set1_ps(_mm512_reduce_max_ps(m));
+    std::fill(f, f + len, 0.0f);
+    __m512 sum = _mm512_setzero_ps();
+    for (int c = lo; c < hi; c += 16) {
+        const __m512 e = exp512(_mm512_sub_ps(ld(c, k), mx));
+        _mm512_mask_storeu_ps(f + c, k, e);
+        sum = _mm512_mask_add_ps(sum, k, sum, e);
+    }
+    const __m512 r = _mm512_set1_ps(1.0f / _mm512_reduce_add_ps(sum));
+    for (int c = 0; c < len; c += 16) st_bf(p + c, _mm512_mul_ps(_mm512_loadu_ps(f + c), r));
+}
 
 /// bidirectional attention of one sequence, scale 1, fp32: q [T][NH][dh], k / v [T][NKV][dh] (query head h reads kv
 /// head h / (NH / NKV)), keys j with |i - j| <= window (window < 0: every key); o bf16 [T][NH dh]

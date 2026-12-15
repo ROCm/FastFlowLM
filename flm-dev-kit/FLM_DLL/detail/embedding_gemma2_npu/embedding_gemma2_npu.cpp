@@ -6,9 +6,12 @@
 ///        the NPU (mm.xclbin: bfp16 weight tiles retiled at load from the package's bfp16 blocks, bfp16 x, bf16 y):
 ///        per layer q/k/v fused, o, gate/up with the tanh GELU product (act 5) into down, the per-layer gate with
 ///        tanh GELU (act 2) and the per-layer projection; once per pass the per-layer model projection (4 calls of
-///        3072 columns). The host keeps the fp32 residual and does the norms, q / k / v norm + RoPE, the attention
-///        (bidirectional; sliding layers see |i - j| <= 512), the per-layer input product, the layer scalar, the
-///        mean over the tokens and, on that mean, the 512 -> 768 projection (linear, so pooling first is exact).
+///        3072 columns). The attention (bidirectional; sliding layers see |i - j| <= 512) is two of those matmuls
+///        around a host softmax: S = Q K^T (K as the weight), then O^T = V^T P^T (V^T as x, P as the weight, so the
+///        head size fills the 512 rows of a round); sliding layers per 512-query block over its 1536-key window
+///        (EMBEDDING_GEMMA2_HOST_ATTN=1: all on the host). The host keeps the fp32 residual and does the norms,
+///        q / k / v norm + RoPE, the softmax, the per-layer input product, the layer scalar, the mean over the
+///        tokens and, on that mean, the 512 -> 768 projection (linear, so pooling first is exact).
 #include "models/embedding_gemma2/embedding_gemma2_npu.hpp"
 #include "eg2_acc16.hpp"
 #include "eg2_host.hpp"
@@ -29,8 +32,15 @@ constexpr int MAX_TOKENS = 8192;
 constexpr uint32_t D = 512, I = 2048, DP = 512, OUT = 768, PLE_CALL = 3072;
 constexpr uint32_t NH = 4, DH_S = 256, NKV_S = 2, DH_G = 512, NKV_G = 1;
 constexpr int WINDOW = 512;
+// attention: scores per call at most S_BUDGET (bf16); sliding layers SLB query blocks of 512 per call, each over
+// the 1536 keys of its window, the 2 query heads of a kv head as 1024 rows
+constexpr uint32_t S_BUDGET = 16u << 20, SLB = 4, QB_ROWS = 512, KWIN = 1536;
 
-enum mm_kind { MM_QKV_S, MM_QKV_G, MM_O_S, MM_O_G, MM_GLU, MM_DOWN, MM_PLE_GATE, MM_PLE_PROJ, MM_PLE_MODEL };
+enum mm_kind { MM_QKV_S, MM_QKV_G, MM_O_S, MM_O_G, MM_GLU, MM_DOWN, MM_PLE_GATE, MM_PLE_PROJ, MM_PLE_MODEL,
+               MM_AS_G, MM_AO_G, MM_AS_S, MM_AO_S };
+
+/// global attention: query rows (head-major, 4 Rp) per call
+uint32_t g_chunk(uint32_t Rp) { return std::min(NH * Rp, std::max(1024u, S_BUDGET / Rp / 1024 * 1024)); }
 
 } // namespace
 
@@ -62,12 +72,16 @@ struct embedding_gemma2_npu::Impl {
     size_t cap_rows = 0;
     buffer<uint8_t> xp, xo, hid;        // bfp16 x of Din 512 / of the o projection (Din up to 2048) / GEGLU channels
     buffer<bf16> y_wide, y_d;           // [rows][3072], [rows][512]
+    buffer<uint8_t> xq, wk, wp, xv;     // attention: Q as x, K as the weight, P as the weight, V^T as x
+    buffer<bf16> ys, yo;                // scores, O^T
 
     // host
     std::vector<float> X;               // residual fp32 [rows][512]
     std::vector<uint16_t> H;            // bf16 [rows][2048]: the next matmul's x before packing
     std::vector<float> Q, K, V;         // [n][heads][dh]
     std::vector<float> P;               // per-layer inputs [n][L][512]
+    std::vector<uint16_t> QB, VT;       // attention staging: Q rows, V^T rows (bf16)
+    bool host_attn = false;
 
     std::map<std::pair<int, uint32_t>, npu_app> mm_apps;
     stage_timer T;
@@ -97,6 +111,7 @@ struct embedding_gemma2_npu::Impl {
         mm_mgr = npu->register_xclbin(utils::path_join(xd ? std::string(xd) : dir, "mm.xclbin"));
         bo_maker = mm_mgr->create_app();
         if (const char* e = std::getenv("EMBEDDING_GEMMA2_NO_GROUP")) eg2_acc16::group_rounds = e[0] != '1';
+        if (const char* e = std::getenv("EMBEDDING_GEMMA2_HOST_ATTN")) host_attn = e[0] == '1';
     }
 
     void grow(size_t rows) {
@@ -109,6 +124,14 @@ struct embedding_gemma2_npu::Impl {
         hid = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::hid_bytes(c, I));
         y_wide = bo_maker.create_bo_buffer<bf16>(c * PLE_CALL);
         y_d = bo_maker.create_bo_buffer<bf16>(c * D);
+        using eg2_acc16::w16_bytes;
+        xq = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(NH * c, DH_G));
+        wk = bo_maker.create_bo_buffer<uint8_t>(std::max(w16_bytes(DH_G, (uint32_t)c), NKV_S * w16_bytes(DH_S, (uint32_t)c + 2 * WINDOW)));
+        // w16 bytes are linear in Din x Dout: the global chunks' P is at most S_BUDGET entries
+        wp = bo_maker.create_bo_buffer<uint8_t>(std::max(w16_bytes(1024, S_BUDGET / 1024), SLB * w16_bytes(KWIN, NH * QB_ROWS)));
+        xv = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(NKV_S * DH_S, (uint32_t)c + 2 * WINDOW));
+        ys = bo_maker.create_bo_buffer<bf16>(S_BUDGET);
+        yo = bo_maker.create_bo_buffer<bf16>(std::max<size_t>((size_t)DH_G * NH * c, (size_t)SLB * NKV_S * DH_S * NH * QB_ROWS));
         X.assign(c * D, 0.0f);
         H.assign(c * NH * DH_G, 0);
     }
@@ -197,6 +220,34 @@ struct embedding_gemma2_npu::Impl {
             case MM_PLE_GATE:  eg2_acc16::gen_mm(a.seq(), rows, D, DP, 0, 0, 2); break;
             case MM_PLE_PROJ:  eg2_acc16::gen_mm(a.seq(), rows, DP, D, 0, 0, 0); break;
             case MM_PLE_MODEL: eg2_acc16::gen_mm(a.seq(), rows, D, PLE_CALL, eg2_acc16::w16_col_offset(D, PLE_CALL * arg), 0, 0); break;
+            // attention, rows = Rp: global, query rows chunk `arg`; sliding, query block group `arg`
+            case MM_AS_G: case MM_AO_G: {
+                const uint32_t C = g_chunk(rows), c0 = C * arg, len = std::min(C, NH * rows - c0);
+                if (kind == MM_AS_G) eg2_acc16::gen_mm(a.seq(), len, DH_G, rows, 0, 0, 0, eg2_acc16::x_bytes(c0, DH_G));
+                else eg2_acc16::gen_mm(a.seq(), DH_G, rows, len, 0, c0, 0, 0, NH * rows);
+                break;
+            }
+            case MM_AS_S: case MM_AO_S: {
+                const uint32_t nb = rows / QB_ROWS, b0 = SLB * arg, b1 = std::min(nb, b0 + SLB);
+                uint32_t round = 0;
+                if (kind == MM_AS_S) {
+                    eg2_acc16::mm_begin(a.seq(), DH_S, 0);
+                    for (uint32_t b = b0; b < b1; b++)
+                        for (uint32_t g = 0; g < NKV_S; g++)
+                            eg2_acc16::mm_body(a.seq(), round, 2 * QB_ROWS, DH_S, KWIN,
+                                               g * eg2_acc16::w16_bytes(DH_S, rows + 2 * WINDOW) + eg2_acc16::w16_col_offset(DH_S, QB_ROWS * b),
+                                               (size_t)((b - b0) * NKV_S + g) * 2 * QB_ROWS * KWIN, 0,
+                                               eg2_acc16::x_bytes((size_t)(g * nb + b) * 2 * QB_ROWS, DH_S));
+                } else {
+                    eg2_acc16::mm_begin(a.seq(), KWIN, 0);
+                    for (uint32_t b = b0; b < b1; b++)
+                        eg2_acc16::mm_body(a.seq(), round, NKV_S * DH_S, KWIN, NH * QB_ROWS,
+                                           (b - b0) * eg2_acc16::w16_bytes(KWIN, NH * QB_ROWS), (size_t)(b - b0) * NKV_S * DH_S * NH * QB_ROWS, 0,
+                                           (size_t)QB_ROWS * b / 8 * eg2_acc16::TILE_BYTES, 0, false, rows + 2 * WINDOW);
+                }
+                eg2_acc16::mm_end(a.seq());
+                break;
+            }
         }
         return a;
     }
@@ -227,6 +278,144 @@ struct embedding_gemma2_npu::Impl {
             else for (uint32_t i = 0; i < D; i += 16) st_bf(h + i, _mm512_loadu_ps(x + i));
         }
         pack(xp, n, Rp, D, nt);
+    }
+
+    /// the attention of one layer on the NPU: Q / K / V (fp32, after norm + RoPE) -> H [n][NH dh] bf16
+    void npu_attention(bool global, uint32_t n, uint32_t Rp, int nt) {
+        using namespace eg2_acc16;
+        const uint32_t dh = global ? DH_G : DH_S, nkv = global ? NKV_G : NKV_S, DQ = NH * dh, DK = nkv * dh;
+        const uint32_t nb = Rp / QB_ROWS, qrows = NH * Rp;
+        // Q as x: global row h Rp + i; sliding row ((g nb + b) 2 + hh) 512 + q for query 512 b + q, head 2 g + hh
+        QB.resize((size_t)qrows * dh);
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int r = 0; r < (int)qrows; r++) {
+            uint32_t h, i;
+            if (global) {
+                h = r / Rp;
+                i = r % Rp;
+            } else {
+                const uint32_t q = r % QB_ROWS, hh = r / QB_ROWS % 2, b = r / (2 * QB_ROWS) % nb, g = r / (2 * QB_ROWS * nb);
+                h = 2 * g + hh;
+                i = QB_ROWS * b + q;
+            }
+            uint16_t* d = &QB[(size_t)r * dh];
+            if (i >= n) { std::fill(d, d + dh, (uint16_t)0); continue; }
+            const float* src = &Q[(size_t)i * DQ + h * dh];
+            for (uint32_t k = 0; k < dh; k += 16) st_bf(d + k, _mm512_loadu_ps(src + k));
+        }
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int g8 = 0; g8 < (int)qrows / 8; g8++) pack_group(xq.data() + x_bytes((size_t)8 * g8, dh), &QB[(size_t)8 * g8 * dh], dh, dh);
+        xq.sync_range_to_device_exact(0, x_bytes(qrows, dh));
+        T.tick("att_pack_q");
+        // K as the weight (row = key; sliding: per kv head, key j at row j + 512, zero rows around), V^T as x (row
+        // g dh + d, k = key at the same shift)
+        const uint32_t kcols = global ? Rp : Rp + 2 * WINDOW, shift = global ? 0 : WINDOW;
+        const size_t kbytes = w16_bytes(dh, kcols);
+        #pragma omp parallel num_threads(nt)
+        {
+            std::vector<uint16_t> t(dh);
+            #pragma omp for schedule(static)
+            for (int gc = 0; gc < (int)(nkv * kcols); gc++) {
+                const uint32_t g = gc / kcols, c = gc % kcols;
+                const int64_t j = (int64_t)c - shift;
+                if (j >= 0 && j < n) {
+                    const float* src = &K[(size_t)j * DK + g * dh];
+                    for (uint32_t k = 0; k < dh; k += 16) st_bf(&t[k], _mm512_loadu_ps(src + k));
+                } else {
+                    std::fill(t.begin(), t.end(), (uint16_t)0);
+                }
+                pack_w16_row(wk.data() + g * kbytes, dh, c, t.data());
+            }
+        }
+        for (uint32_t g = 0; g < nkv; g++) zero_w16_bias(wk.data() + g * kbytes, dh, kcols);
+        wk.sync_range_to_device_exact(0, nkv * kbytes);
+        T.tick("att_pack_k");
+        VT.resize((size_t)nkv * dh * kcols);
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int row = 0; row < (int)(nkv * dh); row++) {
+            uint16_t* t = &VT[(size_t)row * kcols];
+            std::fill(t, t + shift, (uint16_t)0);
+            std::fill(t + shift + n, t + kcols, (uint16_t)0);
+        }
+        transpose(&VT[shift], kcols, V.data(), DK, (int)n, (int)DK, f2bf, nt);
+        #pragma omp parallel for num_threads(nt) schedule(static)
+        for (int g8 = 0; g8 < (int)(nkv * dh / 8); g8++)
+            pack_group(xv.data() + x_bytes((size_t)8 * g8, kcols), &VT[(size_t)8 * g8 * kcols], kcols, kcols);
+        xv.sync_range_to_device_exact(0, x_bytes(nkv * dh, kcols));
+        T.tick("att_pack");
+
+        if (global) {
+            const uint32_t C = g_chunk(Rp);
+            for (uint32_t ci = 0, c0 = 0; c0 < qrows; ci++, c0 += C) {
+                const uint32_t len = std::min(C, qrows - c0);
+                mm_run(mm_app(MM_AS_G, Rp, ci), ys, xq, wk);
+                ys.sync_range_from_device_exact(0, (size_t)len * Rp * 2);
+                T.tick("att_s");
+                #pragma omp parallel num_threads(nt)
+                {
+                    std::vector<float> f(Rp);
+                    std::vector<uint16_t> pr(Rp);
+                    #pragma omp for schedule(static)
+                    for (int r = 0; r < (int)len; r++) {
+                        if ((c0 + r) % Rp >= n) std::fill(pr.begin(), pr.end(), (uint16_t)0);
+                        else softmax_row(pr.data(), u16p(ys.data()) + (size_t)r * Rp, 0, (int)n, (int)Rp, f.data());
+                        pack_w16_row(wp.data(), Rp, r, pr.data());
+                    }
+                }
+                zero_w16_bias(wp.data(), Rp, len);
+                wp.sync_range_to_device_exact(0, w16_bytes(Rp, len));
+                T.tick("att_softmax");
+                mm_run(mm_app(MM_AO_G, Rp, ci), yo, xv, wp);
+                T.tick("att_o");
+            }
+            yo.sync_range_from_device_exact(0, (size_t)DH_G * qrows * 2);
+            // O^T [d][h Rp + i] -> H [i][h 512 + d]
+            auto same = [](uint16_t v) { return v; };
+            for (uint32_t h = 0; h < NH; h++)
+                transpose(&H[h * DH_G], DQ, u16p(yo.data()) + h * Rp, qrows, (int)DH_G, (int)n, same, nt);
+            T.tick("att_unpack");
+            return;
+        }
+        const size_t pbytes = w16_bytes(KWIN, NH * QB_ROWS), ob = (size_t)NKV_S * DH_S * NH * QB_ROWS;
+        for (uint32_t gi = 0, b0 = 0; b0 < nb; gi++, b0 += SLB) {
+            const uint32_t b1 = std::min(nb, b0 + SLB);
+            mm_run(mm_app(MM_AS_S, Rp, gi), ys, xq, wk);
+            ys.sync_range_from_device_exact(0, (size_t)(b1 - b0) * NKV_S * 2 * QB_ROWS * KWIN * 2);
+            T.tick("att_s");
+            // S rows ((b - b0) 2 + g) 1024 + hh 512 + q over window keys c (key 512 b - 512 + c, valid c in [q, q + 1024])
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<float> f(KWIN);
+                std::vector<uint16_t> pr(KWIN);
+                #pragma omp for schedule(static)
+                for (int t = 0; t < (int)((b1 - b0) * NH * QB_ROWS); t++) {
+                    const uint32_t bl = t / (NH * QB_ROWS), rr = t % (NH * QB_ROWS), q = rr % QB_ROWS;
+                    const int64_t base = (int64_t)QB_ROWS * (b0 + bl) - WINDOW;   // key of window column 0
+                    if (QB_ROWS * (b0 + bl) + q >= n) {
+                        std::fill(pr.begin(), pr.end(), (uint16_t)0);
+                    } else {
+                        const int lo = (int)std::max<int64_t>(q, -base), hi = (int)std::min<int64_t>(q + 2 * WINDOW + 1, (int64_t)n - base);
+                        softmax_row(pr.data(), u16p(ys.data()) + ((size_t)bl * NH * QB_ROWS + rr) * KWIN, lo, hi, KWIN, f.data());
+                    }
+                    pack_w16_row(wp.data() + bl * pbytes, KWIN, rr, pr.data());   // rr = (2 g + hh) 512 + q: head-major
+                }
+            }
+            for (uint32_t bl = 0; bl < b1 - b0; bl++) zero_w16_bias(wp.data() + bl * pbytes, KWIN, NH * QB_ROWS);
+            wp.sync_range_to_device_exact(0, (b1 - b0) * pbytes);
+            T.tick("att_softmax");
+            mm_run(mm_app(MM_AO_S, Rp, gi), yo, xv, wp);
+            yo.sync_range_from_device_exact(0, (b1 - b0) * ob * 2);
+            T.tick("att_o");
+            // per block O^T [g 256 + d][h 512 + q] (kv head g = h / 2 the useful one) -> H [512 b + q][h 256 + d]
+            auto same = [](uint16_t v) { return v; };
+            for (uint32_t bl = 0; bl < b1 - b0 && QB_ROWS * (b0 + bl) < n; bl++) {
+                const uint32_t i0 = QB_ROWS * (b0 + bl), cnt = std::min(QB_ROWS, n - i0);
+                for (uint32_t h = 0; h < NH; h++)
+                    transpose(&H[(size_t)i0 * DQ + h * DH_S], DQ, u16p(yo.data()) + bl * ob + (size_t)(h / 2) * DH_S * NH * QB_ROWS + h * QB_ROWS,
+                              NH * QB_ROWS, (int)DH_S, (int)cnt, same, nt);
+            }
+            T.tick("att_unpack");
+        }
     }
 
     std::vector<float> run(const std::vector<int>& ids, const std::vector<eg2_embed_span>& spans,
@@ -308,8 +497,12 @@ struct embedding_gemma2_npu::Impl {
                 }
             }
             T.tick("qkv_norm_rope");
-            attention(H.data(), Q.data(), K.data(), V.data(), n, (int)NH, (int)nkv, (int)dh, Y.global ? -1 : WINDOW, nt);
-            T.tick(Y.global ? "attn_global" : "attn_sliding");
+            if (host_attn) {
+                attention(H.data(), Q.data(), K.data(), V.data(), n, (int)NH, (int)nkv, (int)dh, Y.global ? -1 : WINDOW, nt);
+                T.tick(Y.global ? "attn_global" : "attn_sliding");
+            } else {
+                npu_attention(Y.global, (uint32_t)n, Rp, nt);
+            }
             pack(xo, (uint32_t)n, Rp, DQ, nt);
             mm_run(mm_app(Y.global ? MM_O_G : MM_O_S, Rp), y_d, xo, Y.w_o);
             y_d.sync_range_from_device_exact(0, (size_t)n * D * 2);
