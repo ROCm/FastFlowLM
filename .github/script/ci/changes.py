@@ -437,6 +437,93 @@ ENGINE_BUILD_CI = re.compile(
     r"|script/ci/(devkit_symbol_clash\.py|devkit_engine_shards\.py|devkit_engine_seconds\.json"
     r"|setup_windows_deps\.ps1)$|windows-deps/)")
 
+# build-and-test.yml is DEVKIT_CI as a file, but most of it (the product
+# builds, the NPU test jobs, the bench) is not what the dev-kit jobs run: a
+# change there would build every engine, xclbin canary and converter (about
+# 2.5 runner-hours) and exercise nothing it changed, since dev-kit CI stages
+# nothing into the product jobs. So when the diff can be read, it counts as
+# dev-kit CI only if a changed line other than a comment or blank is outside
+# jobs: (the triggers, env, concurrency, permissions) or inside a job
+# DEVKIT_BAT_JOBS names: the dev-kit jobs, changes (which decides them) and
+# summary (which judges them). Each side of the diff is read against its own
+# version of the file, so a moved or renamed job counts on both sides.
+BUILD_AND_TEST = ".github/workflows/build-and-test.yml"
+DEVKIT_BAT_JOBS = re.compile(r"^(devkit-[A-Za-z0-9_-]+|changes|summary)$")
+WORKFLOW_JOB_KEY = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(#.*)?$")
+
+
+def workflow_job_of_lines(text: str) -> list:
+    """For each line of a workflow, the top-level job it is in, or None
+    before jobs: (and on the jobs: line itself)."""
+    out: list = []
+    in_jobs, job = False, None
+    for line in text.splitlines():
+        if not in_jobs and re.match(r"^jobs:\s*(#.*)?$", line):
+            in_jobs = True
+            out.append(None)
+            continue
+        if in_jobs:
+            m = WORKFLOW_JOB_KEY.match(line)
+            if m:
+                job = m.group(1)
+            elif line[:1] not in ("", " ", "#"):
+                in_jobs, job = False, None  # a top-level key after jobs:
+        out.append(job if in_jobs else None)
+    return out
+
+
+def bat_devkit_change(git) -> Optional[str]:
+    """Why a change to build-and-test.yml is dev-kit CI (the first changed
+    line that makes it so), or None when every changed line other than a
+    comment or blank is in a job the dev-kit jobs do not run. Fails closed:
+    without git or either side of the file, it is dev-kit CI."""
+    import difflib
+    base = git.show("base", BUILD_AND_TEST) if git else None
+    head = git.show("head", BUILD_AND_TEST) if git else None
+    if base is None or head is None:
+        return "the changed lines cannot be read"
+    b_lines, h_lines = base.splitlines(), head.splitlines()
+    b_jobs, h_jobs = workflow_job_of_lines(base), workflow_job_of_lines(head)
+
+    def hit(lines: list, jobs: list, lo: int, hi: int) -> Optional[str]:
+        for i in range(lo, hi):
+            text = lines[i].strip()
+            if not text or text.startswith("#"):
+                continue
+            job = jobs[i]
+            if job is None:
+                return f"line {i + 1} is outside the jobs"
+            if DEVKIT_BAT_JOBS.match(job):
+                return f"job {job} changed"
+        return None
+
+    matcher = difflib.SequenceMatcher(None, b_lines, h_lines, autojunk=False)
+    for tag, b_lo, b_hi, h_lo, h_hi in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        why = hit(b_lines, b_jobs, b_lo, b_hi) or hit(h_lines, h_jobs, h_lo, h_hi)
+        if why:
+            return why
+    return None
+
+
+def bat_jobs_changed(git) -> list:
+    """The jobs of build-and-test.yml a change touches (for the reason line)."""
+    import difflib
+    base, head = git.show("base", BUILD_AND_TEST), git.show("head", BUILD_AND_TEST)
+    b_jobs, h_jobs = workflow_job_of_lines(base), workflow_job_of_lines(head)
+    b_lines, h_lines = base.splitlines(), head.splitlines()
+    seen: list = []
+    for tag, b_lo, b_hi, h_lo, h_hi in difflib.SequenceMatcher(None, b_lines, h_lines,
+                                                              autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        for jobs, lines, lo, hi in ((b_jobs, b_lines, b_lo, b_hi), (h_jobs, h_lines, h_lo, h_hi)):
+            for i in range(lo, hi):
+                if lines[i].strip() and not lines[i].strip().startswith("#") and jobs[i] and jobs[i] not in seen:
+                    seen.append(jobs[i])
+    return seen
+
 # The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml, their
 # actions, scripts and the scripts' tests). Build and Test calls
 # devkit-bench.yml only for engine or kernel source, so a
@@ -2274,6 +2361,12 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     # select dev-kit areas; their product rules below are unchanged.
     for path in code:
         if DEVKIT_CI.match(path) and not (BUILD_ONLY.match(path) or GPU_ONLY.match(path)):
+            if path == BUILD_AND_TEST and not bat_devkit_change(git):
+                jobs = bat_jobs_changed(git)
+                d.reasons.append(f"{path}: only jobs the dev-kit jobs do not run changed"
+                                 f"{' (' + ', '.join(jobs[:4]) + ('...' if len(jobs) > 4 else '') + ')' if jobs else ''}"
+                                 ", or only comments: no dev-kit area for it")
+                continue
             new = ALL_DEVKIT_AREAS - d.devkit_areas
             d.devkit_areas |= ALL_DEVKIT_AREAS
             if new:
