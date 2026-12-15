@@ -327,17 +327,22 @@ jobs:
           fi
 
       # Whether main's merge queue is required (an active ruleset's
-      # merge_queue rule), with the workflow's read-only token: a direct
-      # merge then, as before, else the head goes into the queue.
+      # merge_queue rule), with the workflow's read-only token: the head
+      # goes into the queue then, else a direct merge, as before. When the
+      # rules cannot be read (3 tries), mode stays empty and the merge is
+      # tried directly, as before this step existed: GitHub refuses a direct
+      # merge when the queue is required (or gh adds the pull request to
+      # the queue), so a failed lookup never bypasses it.
       - name: Merge mode
         id: mode
         if: steps.verify.outcome == 'success'
         run: |
-          set -euo pipefail
+          set -uo pipefail
           if ! python3 -I trusted/.github/script/ci/devkit_auto_swap.py merge-mode --repo "${GITHUB_REPOSITORY}" \
                --branch "${DEFAULT_BRANCH}" --github-output > "${RUNNER_TEMP}/mode.log" 2>&1; then
-            cat "${RUNNER_TEMP}/mode.log" | tee -a "${RUNNER_TEMP}/auto-swap.log"
-            exit 1
+            cat "${RUNNER_TEMP}/mode.log"
+            echo "::warning::main's rules could not be read: trying a direct merge"
+            exit 0
           fi
           cat "${RUNNER_TEMP}/mode.log"
 
@@ -353,7 +358,7 @@ jobs:
 
       - name: Merge
         id: merge
-        if: steps.verify.outcome == 'success' && steps.mode.outcome == 'success'
+        if: steps.verify.outcome == 'success'
         env:
           APP_TOKEN: ${{ steps.app.outputs.token }}
           MODE: ${{ steps.mode.outputs.mode }}
@@ -402,6 +407,9 @@ jobs:
             : > "${RUNNER_TEMP}/auto-swap.log"
             [ "${QUEUED}" = already ] && how="already in the merge queue" || how="added to the merge queue"
             title="**Dev-kit auto-swap:** ${how} at swap commit ${HEAD}, which Build and Test run ${RUN} passed (${REASON}). The queue merges it (${QUEUE_METHOD}) once Build and Test passes on its merge group; if the queue removes it, CI alert says why here."
+          elif [ "${MERGED}" = success ] && [ -z "${MODE}" ]; then
+            : > "${RUNNER_TEMP}/auto-swap.log"
+            title="**Dev-kit auto-swap:** merge requested (${MERGE_METHOD}) at swap commit ${HEAD}, which Build and Test run ${RUN} passed (${REASON}). Main's rules could not be read (${RUN_URL}): if main requires the merge queue, gh added it to the queue instead."
           elif [ "${MERGED}" = success ]; then
             : > "${RUNNER_TEMP}/auto-swap.log"
             title="**Dev-kit auto-swap:** merged (${MERGE_METHOD}) at swap commit ${HEAD}, which Build and Test run ${RUN} passed (${REASON})."

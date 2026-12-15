@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -375,13 +376,30 @@ class MergeQueue(unittest.TestCase):
 
     def test_merge_mode_lookup_failure_is_an_error(self):
         api = FakeApi()
+        calls = []
 
         def broken(branch):
+            calls.append(branch)
             raise ds.SwapError("GitHub API rules/branches/main: HTTP 502")
         api.branch_rules = broken
-        code, out = self.run_main(api, "merge-mode", "--repo", REPO)
+        with mock.patch.object(das.time, "sleep") as sleep:
+            code, out = self.run_main(api, "merge-mode", "--repo", REPO)
         self.assertEqual(code, 1)
         self.assertNotIn("mode=direct", out)
+        self.assertEqual((len(calls), sleep.call_count), (3, 2))
+
+    def test_merge_mode_retries_a_failed_lookup(self):
+        api = FakeApi()
+        answers = [ds.SwapError("HTTP 502"), [QUEUE_RULE]]
+
+        def flaky(branch):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        api.branch_rules = flaky
+        with mock.patch.object(das.time, "sleep"):
+            self.assertEqual(das.merge_mode(api, "main")["mode"], "queue")
 
     def test_merge_mode_cli(self):
         api = FakeApi()
@@ -438,6 +456,22 @@ class Workflow(unittest.TestCase):
         step = self.text.split("- name: Merge mode", 1)[1].split("- name:", 1)[0]
         self.assertIn("devkit_auto_swap.py merge-mode", step)
         self.assertNotIn("APP_TOKEN", step)
+
+    def test_an_unread_mode_merges_directly(self):
+        """A failed rules lookup leaves mode empty and the merge is tried
+        directly, as before merge-mode existed (GitHub refuses it when the
+        queue is required): the merge never waits on the lookup."""
+        mode = self.text.split("- name: Merge mode", 1)[1].split("- name:", 1)[0]
+        self.assertIn("exit 0", mode)
+        self.assertNotIn("exit 1", mode)
+        self.assertNotIn("set -e", mode)
+        merge = self.text.split("- name: Merge\n", 1)[1].split("- name:", 1)[0]
+        self.assertIn("if: steps.verify.outcome == 'success'\n", merge)
+        self.assertNotIn("steps.mode.outcome", merge)
+        self.assertIn('if [ "${MODE}" = queue ]; then', merge)
+        self.assertNotIn('"${MODE}" = direct', merge)
+        report = self.text.split("- name: Report", 1)[1]
+        self.assertIn('[ -z "${MODE}" ]', report)
 
     def test_both_paths_keep_the_head_check(self):
         step = self.text.split("- name: Merge\n", 1)[1].split("- name:", 1)[0]

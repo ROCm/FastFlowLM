@@ -58,7 +58,10 @@ so one in evaluate mode does not count), with the queue's merge method;
 else mode=direct. Read from the ruleset itself, not from a repository
 variable: the queue is required from the day the rule is on (P6c), weeks
 before CI_MQ_LIVE turns true (P6d), and a direct merge is refused all that
-time. A failed lookup is an error, never "direct".
+time. The rules are read up to 3 times; a failed lookup is an error,
+never "direct" (the workflow then tries gh pr merge --match-head-commit,
+which GitHub refuses, or gh turns into adding to the queue, when the
+queue is required).
 
 enqueue (the bot account's token): adds the pull request to the merge
 queue with GraphQL enqueuePullRequest and expectedHeadOid --head, so the
@@ -88,6 +91,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -353,10 +357,19 @@ def plan(api, repo: str, head_repo: str, branch: str, event_pr: Optional[int],
 
 # ── merge queue ──────────────────────────────────────────────────────────────
 
-def merge_mode(api, branch: str) -> dict:
+def merge_mode(api, branch: str, attempts: int = 3, wait: float = 10.0) -> dict:
     """mode=queue (and the queue's merge method) when an active ruleset
-    requires a merge queue on branch, else mode=direct."""
-    for rule in api.branch_rules(branch):
+    requires a merge queue on branch, else mode=direct. The rules are read
+    up to attempts times, wait seconds apart; the last failure raises."""
+    for attempt in range(1, attempts + 1):
+        try:
+            rules = api.branch_rules(branch)
+            break
+        except ds.SwapError:
+            if attempt >= attempts:
+                raise
+            time.sleep(wait)
+    for rule in rules:
         if isinstance(rule, dict) and rule.get("type") == "merge_queue":
             method = str((rule.get("parameters") or {}).get("merge_method") or "").lower()
             return {"mode": "queue", "queue_method": method or "?",
