@@ -91,6 +91,9 @@ struct parakeet_tdt_enc_npu::Impl {
     timing t;
     long run_count = 0, abort_run = -1, stuck_run = parakeet_tdt_test::stuck_at("enc");
     int abort_us = 0;
+#if !defined(FLM_USE_HRX)
+    std::unique_ptr<xrt::run> stuck_cmd;   // the stuck run: parked with this part, not freed while the error unwinds
+#endif
 
     explicit Impl(parakeet_tdt_encoder& h) : host(h) {}
 
@@ -224,7 +227,16 @@ struct parakeet_tdt_enc_npu::Impl {
         const long id = run_count++;
         const auto t0 = clk::now();
         r.start();
+#if defined(FLM_USE_HRX)
         wait(r, t0, id);
+#else
+        try {
+            wait(r, t0, id);
+        } catch (const parakeet_tdt_npu_stuck&) {
+            stuck_cmd = std::make_unique<xrt::run>(std::move(r));
+            throw;
+        }
+#endif
         acc += since(t0);
         t.runs++;
     }
@@ -353,7 +365,11 @@ parakeet_tdt_enc_npu::parakeet_tdt_enc_npu(npu_xclbin_manager* npu, const std::s
     I.ctx_b.resize((size_t)max_frames * D);
 }
 
-parakeet_tdt_enc_npu::~parakeet_tdt_enc_npu() = default;
+parakeet_tdt_enc_npu::~parakeet_tdt_enc_npu() {
+#if !defined(FLM_USE_HRX)
+    parakeet_tdt_drop_parked_run(impl_->stuck_cmd, "encoder");
+#endif
+}
 
 const parakeet_tdt_enc_npu::timing& parakeet_tdt_enc_npu::last_timing() const { return impl_->t; }
 
