@@ -640,6 +640,86 @@ class Registry(unittest.TestCase):
         self.assertNotIn("CI_MQ_RUNNER_LABEL", data["switches"])
 
 
+# ---------------------------------------------------------------------------
+# What a release grants the workflows it calls.
+
+LEVEL = {"none": 0, "read": 1, "write": 2}
+
+
+def permissions(block: str, indent: int) -> dict | None:
+    """A permissions: map at an indent ({} for permissions: {}), or None
+    when the block has none. read-all and write-all are not used here."""
+    pad = " " * indent
+    m = re.search(rf"^{pad}permissions:[ ]?(.*)$", block, re.M)
+    if not m:
+        return None
+    inline = m.group(1).split("#", 1)[0].strip()
+    if inline:
+        if inline != "{}":
+            raise ValueError(f"permissions: {inline} is not handled")
+        return {}
+    perms = {}
+    for line in block[m.end() + 1:].split("\n"):
+        if line.strip().startswith("#"):
+            continue
+        hit = re.match(rf"^{pad}  ([\w-]+):\s*(\w+)", line)
+        if not hit:
+            break
+        perms[hit.group(1)] = hit.group(2)
+    return perms
+
+
+def jobs(workflow: str) -> dict:
+    """Each job's text, by name."""
+    body = workflow.split("\njobs:\n", 1)[1]
+    names = re.findall(r"^  ([\w-]+):\n", body, re.M)
+    return {name: job(body, name) for name in names}
+
+
+def over_grant(path: Path, grant: dict, trail: str = "") -> list:
+    """Every job in path (and in the workflows its jobs call) whose
+    permissions ask for more than grant: GitHub checks them all, skipped
+    or not, before a calling run starts."""
+    text = read(path)
+    top = permissions(text, 0)
+    found = []
+    for name, block in jobs(text).items():
+        own = permissions(block, 4)
+        asked = own if own is not None else top
+        where = f"{trail}{path.name}:{name}"
+        for scope, level in (asked or {}).items():
+            if LEVEL[level] > LEVEL[grant.get(scope, "none")]:
+                found.append(f"{where} asks for {scope}: {level}")
+        called = value(block, "uses", 4)
+        if called and called.startswith("./.github/workflows/"):
+            found += over_grant(REPO / called[2:], asked if asked is not None else grant, where + " -> ")
+    return found
+
+
+class ReleaseGrant(unittest.TestCase):
+    """release.yml calls build-and-test.yml with a grant of its own; a job
+    anywhere below it that asks for more fails every release at startup,
+    skipped or not (npu-gate's pull-requests: read did)."""
+
+    def test_nested_jobs_within_the_grant(self):
+        release = read(REPO / ".github/workflows/release.yml")
+        callers = {name: block for name, block in jobs(release).items()
+                   if (value(block, "uses", 4) or "").startswith("./.github/workflows/")}
+        self.assertIn("build-and-test", callers)
+        for name, block in callers.items():
+            with self.subTest(name):
+                grant = permissions(block, 4)
+                self.assertIsNotNone(grant)
+                self.assertEqual(over_grant(REPO / value(block, "uses", 4)[2:], grant), [])
+
+    def test_the_check_sees_an_over_ask(self):
+        build = read(WORKFLOW)
+        self.assertIn("pull-requests: read", jobs(build)["npu-gate"])
+        grant = {"contents": "read", "packages": "read", "actions": "read"}
+        self.assertIn("build-and-test.yml:npu-gate asks for pull-requests: read",
+                      over_grant(WORKFLOW, grant))
+
+
 class TempOutput:
     """A temporary $GITHUB_OUTPUT file."""
 
