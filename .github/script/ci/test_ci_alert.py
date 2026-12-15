@@ -705,6 +705,25 @@ class MergeQueueTests(unittest.TestCase):
         self.assertFalse(ca.restates_others(outcome(gate_new, "devkit-stage did not pass (failure)")))
         self.assertFalse(ca.restates_others(ca.JobOutcome("ci-checks", 3, "u", False, errors=[checks])))
 
+    def test_drop_summary_restatements(self):
+        """Every event: a red ci-checks is one alert, under ci-checks. A
+        cancelled one (not among the failed jobs) keeps summary's line as its
+        own failure, so the cause is still named."""
+        checks_line = "ci-checks did not pass (failure): the CI unit tests ... see that job"
+        summary = ca.JobOutcome("summary", 2, "u", False, errors=[checks_line])
+        ci_checks = ca.JobOutcome("ci-checks", 3, "u", False, errors=["x"])
+        self.assertEqual([j.name for j in ca.drop_summary_restatements([summary, ci_checks])], ["ci-checks"])
+        cancelled = "ci-checks did not pass (cancelled): the CI unit tests ... see that job"
+        summary = ca.JobOutcome("summary", 2, "u", False,
+                                errors=["a package failed to build or its tests failed", cancelled])
+        other = ca.JobOutcome("Test Linux XRT portable", 4, "u", False, errors=["y"])
+        kept = ca.drop_summary_restatements([summary, other])
+        self.assertEqual([j.name for j in kept], ["summary", "Test Linux XRT portable"])
+        self.assertIn("ci-checks did not pass (cancelled)", kept[0].failures[0].case)
+        # summary alone is the failure
+        alone = ca.JobOutcome("summary", 2, "u", False, errors=[checks_line])
+        self.assertEqual(ca.drop_summary_restatements([alone]), [alone])
+
     def test_summary_restating_known_failures_still_requeues(self):
         plan = ca.plan_alert(QueueApi(jobs=[JOB, SUMMARY], logs={1: NPU_LOG, 2: SUMMARY_LOG},
                                       issues=self.open_issues()), 9, "o/r")
