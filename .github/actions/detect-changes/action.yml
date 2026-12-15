@@ -41,10 +41,10 @@ outputs:
   source:
     description: >
       "true" when the models-from-source and model-extension builds and tests
-      run: on a pull request or push, when the change reaches the Gemma4e
-      engine built from src/detail, the Gemma4-open bundle or what builds or
-      loads them (changes.py source); on every other event (nightly,
-      dispatch, a tag), always.
+      run: on a pull request, push or merge queue entry, when the change
+      reaches the Gemma4e engine built from src/detail, the Gemma4-open
+      bundle or what builds or loads them (changes.py source); on every other
+      event (nightly, dispatch, a tag), always.
     value: ${{ steps.tier.outputs.source }}
   hipep:
     description: >
@@ -52,7 +52,7 @@ outputs:
       HIPEP tests one per family (changes.py hipep: the backend, GPU catalog
       entries, their families' frontends, the suites that job runs, and the
       shared code and CI on its path), and on every event other than a pull
-      request or push (nightly, dispatch, a tag). Shared NPU code that runs
+      request, push or merge queue entry (nightly, dispatch, a tag). Shared NPU code that runs
       every NPU suite does not run it.
     value: ${{ steps.tier.outputs.hipep }}
   new-models:
@@ -205,15 +205,17 @@ runs:
     # Pull requests diff their own head against their base, pushes the new tip
     # against the previous one. A pull request's github.sha is the merge with
     # the current main, which would also count whatever landed on main since
-    # the base. Everything else (nightly, dispatch, a tag) has no base and
-    # tests everything; so does a push that creates a branch, whose "before"
-    # is zeros.
+    # the base. A merge queue entry (merge_group) diffs its head (github.sha)
+    # against merge_group.base_sha, the commit it is built on (main, or the
+    # entry ahead of it): the pull request's own change. Everything else
+    # (nightly, dispatch, a tag) has no base and tests everything; so does a
+    # push that creates a branch, whose "before" is zeros.
     - name: Classify changed files
       id: changes
       shell: bash
       working-directory: ${{ github.workspace }}
       env:
-        BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+        BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
         HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         SWAP_VERIFIED: ${{ inputs.swap-verified }}
         EVENT: ${{ github.event_name }}
@@ -236,11 +238,12 @@ runs:
         if [ -z "${tier}" ]; then
           if [ "${EVENT}" = "schedule" ]; then tier=full; else tier=pr; fi
         fi
-        # The nightly and any requested tier test everything, whatever changed.
+        # The nightly and any requested tier test everything, whatever changed;
+        # a pull request, a push and a merge queue entry what their diff reaches.
         suites="${SUITES:-all}"
         source="${SOURCE:-true}"
         hipep="${HIPEP:-true}"
-        if [ "${EVENT}" != "pull_request" ] && [ "${EVENT}" != "push" ]; then
+        if [ "${EVENT}" != "pull_request" ] && [ "${EVENT}" != "push" ] && [ "${EVENT}" != "merge_group" ]; then
           suites=all
           source=true
           hipep=true
