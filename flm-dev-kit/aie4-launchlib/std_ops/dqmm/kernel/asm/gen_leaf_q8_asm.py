@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Hand-scheduled AIE4 Q8_1 -> BF16 MMAC.f leaves for dqmm_q8_1 (q8_leaf.s, q8_leaf32.s, q8_leafs.s).
 
 C ABI:

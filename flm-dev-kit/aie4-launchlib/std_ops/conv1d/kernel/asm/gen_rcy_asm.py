@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_rcy_asm.py - hand-scheduled ZOL epilogue + MX33 dequant/stream loops for conv1d and conv1d_mxint8.
 
 Generates (using only y0..y7 valid on AIE4 npu3):

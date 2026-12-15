@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """The facts of the npu9 device (AIE4 client) that are NOT in the register database.
 
 tools/gen_hw.py reads this file and the register database (registers.tsv) and writes

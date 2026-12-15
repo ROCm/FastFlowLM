@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 /// \file cpu_ref.hpp
 /// \brief The CPU side of the aie4 Qwen3.6 engine: every op the NPU runs,
 ///        with the kernels' numerics (bf16 rounding points, the dequant's own

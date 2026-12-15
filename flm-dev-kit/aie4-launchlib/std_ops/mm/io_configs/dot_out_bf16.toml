@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # mm/io_configs/dot_out_bf16.toml -- packed bf16 output for even N.
 K = 2048
 N = 4

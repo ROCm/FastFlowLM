@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """A test image (red circle and a yellow square on blue, 448 x 448) -> HF Qwen3.5 pixel rows (bf16 [gh gw][1536], merge-block order).
 
   IOUT=<out stem> [IH=320 IW=576] python -I test/make_image.py   # writes <stem>.png and <stem>.bin, prints "gh gw"

@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # dqmm — prefill's dequant matmul (Q4_K x bf16) on 12 cores, and the batched MoE's expert jobs
 
 Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../deprecated/X` here is in git history: `git show 01b1d046a^:FLM_Xclbin_AIE4/qwen3_6_moe_launch/deprecated/X`.

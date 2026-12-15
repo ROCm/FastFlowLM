@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Test of manifest() in tools/make_package.py: the manifest has the facts of the
 device and no fact of the runtime sequence.
 

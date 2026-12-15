@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Test of Rt (rt.hpp), of the manifest and of the package that it reads.
 //   parse_manifest reads the facts of a device into tile types, and rejects a tile that does
 //   not exist, a buffer or lock of a shim tile and a name that is there twice. A `route` line

@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # gdn_decode/op.toml -- active manifest for op family gdn_decode.
 
 [op]

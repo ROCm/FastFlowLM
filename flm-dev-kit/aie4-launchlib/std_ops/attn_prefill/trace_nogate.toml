@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # `make trace` settings for the no-gate config (config_nogate.toml): make trace CONFIG=config_nogate.toml
 #   TRACE_TOML=trace_nogate.toml OP_BLD=<folder>. The call has 5 tensors (q, k, v, scratch, out).
 size = 4194304              # 4 MiB

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_qn_asm.py - the q head loop of qk_norm_rope_mxint8 (step 3 of norm_rope<Q_HEADS>) as a modulo-scheduled asm leaf.
 
     extern "C" void qn_heads_asm(bf16 *x /*p0*/, const bf16 *w /*p1*/, const float *inv /*p2*/,

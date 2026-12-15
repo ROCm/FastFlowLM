@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 D = 2560
 K_MAX = 9216
 EPS = 1e-6

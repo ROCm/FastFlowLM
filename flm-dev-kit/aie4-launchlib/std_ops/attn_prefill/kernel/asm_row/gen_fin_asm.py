@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_fin_asm.py -- the gate finalize of attn_prefill_row as a modulo-scheduled asm leaf (fin_asm.s).
 
     extern "C" void attn_fin_asm(bfloat16 *g, const float *y, const float *l, int n);     p0 p1 p2, r0

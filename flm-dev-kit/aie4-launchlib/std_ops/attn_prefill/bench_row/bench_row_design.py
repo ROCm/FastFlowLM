@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 #
 # One-core bench of attn_prefill_row: q (32 KiB, step order) by DMA into L1; the K / V^T images of ND key blocks
 # streamed from a mem tile ring to core stream port 1. Out: y (4 x 16 KiB fp32), ones + l, P of the last pass.

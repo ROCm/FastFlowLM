@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Reference test of elf.hpp: write_elf must give the same bytes as the aiebu
 // library of XRT (libaiebu.a, `aiebu-asm -t aie4_config`, option disabledump)
 // for the assembly text of asm.hpp. Random programs with all ops, patches,

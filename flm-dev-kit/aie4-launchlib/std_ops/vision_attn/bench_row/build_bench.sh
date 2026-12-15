@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # usage: build_bench.sh <name> <cols> <rows> <R> <S> [config.toml]
 # A plain-XRT build of vision_attn_row (cols x rows cores, the design's own sequence for R rows, S tokens) in
 # out/<name>/: <name>.elf and bench_host.exe. Run: flock /tmp/iron_npu.lock out/<name>/bench_host.exe out/<name>/<name>.elf R S [reps]

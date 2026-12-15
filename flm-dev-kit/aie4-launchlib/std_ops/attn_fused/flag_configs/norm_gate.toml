@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # attn_fused/flag_configs/norm_gate.toml -- config.toml with HAS_QK_NORM = true, HAS_GATE = true.
 # make test_flags builds and tests each file of this folder.
 

@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # attn_fused/bf16/config_4kv.toml -- the 4 kv heads floorplan (Qwen3.5-4B: 16 q heads, 4 kv heads).
 #
 # A test config of the op, not the default: the same keys as config.toml.

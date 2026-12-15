@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // The checks of the host tests: CHECK, error_of, throws, done.
 #pragma once
 

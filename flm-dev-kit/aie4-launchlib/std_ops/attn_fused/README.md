@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # attn_fused — decode: q / k norm + rope, K / V cache write and attention in one call
 
 ```

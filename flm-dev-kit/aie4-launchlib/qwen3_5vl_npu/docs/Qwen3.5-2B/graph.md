@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # Graph: qwen3_5_2b_r2 (Qwen/Qwen3.5-2B, text + vision, aie4)
 
 > The model graph: every node, buffer and call of the engine (contract between plan, kernel and engine). Made by the workflow run qwen3_5_2b_r2, 2026-11-12; published with the engine.

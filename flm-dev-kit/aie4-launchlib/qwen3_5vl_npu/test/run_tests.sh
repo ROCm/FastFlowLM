@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # The engine's tests for one size (Linux): MODEL_DIR=<that size's folder> test/run_tests.sh 2b|4b [test ...]
 # Tests: gen_short gen_long prefill100 prefill2100 state multiturn grow image wide small load (default: all).
 # Logs in $OUT/<size>_<test>.log, one line a test in $OUT/<size>_summary.txt

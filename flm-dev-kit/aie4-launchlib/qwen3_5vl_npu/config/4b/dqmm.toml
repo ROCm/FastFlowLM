@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # config/4b/dqmm.toml -- the dqmm numbers of Qwen3.5-4B (alpha | beta runs on mm).
 # make copy builds the op dqmm with this file.
 

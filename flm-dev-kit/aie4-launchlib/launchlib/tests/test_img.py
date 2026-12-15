@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Test of the core ELF -> .img step of tools/make_package.py and of the C++ reader.
 
 A small ELF32 is built here with PT_LOAD segments that are the hard cases:

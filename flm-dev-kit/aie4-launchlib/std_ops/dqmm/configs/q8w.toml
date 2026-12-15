@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # dqmm/configs/q8w.toml -- the default numbers of design q8w (packed Q8_0 W). The keys are those of config.toml (read its notes).
 # The q8w images hold one 17408 B Q8_0 chunk where the Q4_K ones hold two 9472 B ones; the mem tile limits are those of config.toml.
 

@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 /// \file qwen3_5vl_npu.hpp
 /// \brief qwen3_5vl_npu for the aie4 NPU: the only header the application compiles
 ///        against (models/qwen3_5vl/flm/aie4/, the same path in FastFlowLM src/include

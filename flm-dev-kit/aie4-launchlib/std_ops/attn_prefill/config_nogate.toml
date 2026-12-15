@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # attn_prefill/bf16/config_nogate.toml -- config.toml with HAS_GATE = false: attention with no output gate
 # (out = softmax(q K^T / 16, causal) V; Llama-like models). Same head numbers as config.toml.
 #   make package host test CONFIG=config_nogate.toml OP_BLD=build_nogate

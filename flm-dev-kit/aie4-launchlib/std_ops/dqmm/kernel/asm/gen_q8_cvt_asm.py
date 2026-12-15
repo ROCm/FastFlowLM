@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Hand-scheduled AIE4 assembly converters for dqmm_q8_1 (all INT8_GRP in {64, 128, 256}).
 
 Generates kernel/asm/q8_cvt.s containing:

@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # std_ops — the aie4 ops (launch library)
 
 **Shared by every engine** (2026-11-16): this is the one aie4 op library.

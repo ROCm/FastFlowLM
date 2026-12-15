@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # `make trace` settings (NPU_Visualization/design/common/trace_config.py).
 # 2 core units (pair 0 of column 0) + 1 mem tile unit; one launch (iron/gdn_decode_design.py,
 # host/trace_gdn_decode.cpp).

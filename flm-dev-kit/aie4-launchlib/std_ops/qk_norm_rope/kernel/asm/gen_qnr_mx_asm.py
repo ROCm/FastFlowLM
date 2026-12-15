@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_qnr_mx_asm.py -- hand-scheduled AIE4 asm leaves of qk_norm_rope_mx (qnr_mx.s).
 
 C ABI:

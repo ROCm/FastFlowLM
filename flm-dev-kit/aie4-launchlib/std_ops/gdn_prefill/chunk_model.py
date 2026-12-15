@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """chunk_model.py -- numpy model of the chunked (WY) gated delta rule, for the MMAC evaluation in NOTES.md.
 
 One unit (S [128 k][64 v] fp32), chunks of C = 16 tokens (= one input block):

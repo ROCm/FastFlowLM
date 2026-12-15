@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # mm/bf16/config.toml -- the numbers of the op `mm` that a model can set. The model sizes (L, K, N) are not here: they are
 # arguments of each call.
 #

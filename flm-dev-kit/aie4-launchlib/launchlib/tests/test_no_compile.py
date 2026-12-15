@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Test that wrong uses of tile.hpp and rt.hpp do not compile.
 
   * tile.hpp: an aspect of one kind (a PM address, a shim DMA channel, a lock) exists only on

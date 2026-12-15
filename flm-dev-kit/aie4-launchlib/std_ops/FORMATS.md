@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 <!-- Generated file: do not edit; run tools/gen_formats.py. -->
 
 # Operand formats and designs of std_ops

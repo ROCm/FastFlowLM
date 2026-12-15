@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Check reference.py against transformers' own Qwen3.5 classes (random weights, CPU).
 
 transformers is not installed: the needed classes are exec'd from the

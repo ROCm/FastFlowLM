@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # `make trace` settings (NPU_Visualization/design/common/trace_config.py).
 # Column 0: the 3 q cores + 1 mem tile unit; one plain call of TRACE_L rows (iron/qk_norm_rope_mx_design.py).
 size = 4194304              # 4 MiB

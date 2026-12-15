@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # mvm: notes
 
 > 2026-12-07: fourth design `mxw` (MX33 W in the packed tiles of dqmm mxw, x made MX33 on the cores, MX x MX MMAC;

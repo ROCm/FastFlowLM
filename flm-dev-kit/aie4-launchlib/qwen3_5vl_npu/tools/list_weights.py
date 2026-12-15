@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Every tensor of Qwen/Qwen3.5-2B or -4B, one row each, for precision.md.
 
 Reads the safetensors headers over HTTP (range requests: 8-byte length, then

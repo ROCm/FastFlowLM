@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # rms_gated: notes
 
 > STATE 2026-11-14 (step 9 check): 1 program, `rms_gated`. `make test` 15 PASS, 0 timeouts. Final speed: L 1 10.8 us (8.0 us with `fill_idle` OFF), L 2048 439.0 us (114.6 GB/s, 108 % of model),

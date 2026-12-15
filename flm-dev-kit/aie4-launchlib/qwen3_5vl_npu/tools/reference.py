@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Numpy reference of Qwen3.5-2B / 4B (transformers qwen3_5 @ main 46b887d9), one layer of each kind.
 
 Copied from modeling_qwen3_5.py. Weights are given in HF's layout (W[out][in],

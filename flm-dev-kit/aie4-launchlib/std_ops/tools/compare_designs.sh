@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # compare_designs.sh OP COMBO: run each design of OP whose combo matches COMBO, interleaved ROUNDS times.
 Q=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 op=$1; combo=$2; ROUNDS=${ROUNDS:-1}

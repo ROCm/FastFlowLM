@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # step 3: transposer (modes 4, 5: V^T tiles bit-exact) and the causal mask lanes of the bias image (t0 = last key of token 0)
 P=${BENCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 N=r4b

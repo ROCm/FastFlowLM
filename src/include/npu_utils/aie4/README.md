@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # npu_utils (aie4)
 
 The program model of the aie4 NPU, header only (C++20, XRT): create apps,

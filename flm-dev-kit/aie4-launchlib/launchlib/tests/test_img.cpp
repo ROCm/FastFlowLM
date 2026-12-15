@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Test of the reader of the .img files (formats/image.hpp: parse_images). It needs no device.
 //
 //   test_img            the error messages of parse_images (files made here)

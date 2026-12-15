@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # Op usage: attn_decode
 
 > How the engine calls this op at Qwen3.5-2B's numbers, and how it was tested. Made by the workflow run qwen3_5_2b_r2, 2026-11-12.

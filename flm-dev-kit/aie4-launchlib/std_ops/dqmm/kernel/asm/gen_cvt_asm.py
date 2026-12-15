@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_cvt_asm.py - hand-scheduled AIE4 asm of the Q4_K -> MXINT8 W36 convert of dqmm_mxint8 (mx_cvt.s).
 
     python3 gen_cvt_asm.py [-o mx_cvt.s] [--seed S] [--tries N]

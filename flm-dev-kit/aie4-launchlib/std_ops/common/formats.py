@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Closed list of DDR operand formats and compile-time traits for std_ops.
 # tools/gen_formats.py checks each type against FORMATS and writes ../FORMATS.md.
 

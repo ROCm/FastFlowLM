@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 /// \file qwen3_5vl_spec.hpp
 /// \brief Qwen3.5-2B and -4B (config.json model_type qwen3_5_text, plus vision_config): every
 ///        model parameter, named as config.json names it, and what follows from them.

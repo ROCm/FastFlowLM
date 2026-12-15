@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 /// \file qwen3_5vl_layout.hpp
 /// \brief The engine's layouts: what the host and the ops agree on that is not
 ///        a model number (those are in qwen3_5vl_spec.hpp).

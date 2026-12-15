@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # usage: build_row.sh <name> <nd> [gen_attn_asm.py args]   builds out/<name>/<name>.elf (one core, leaves of attn_prefill_row)
 N=$1; ND=$2; shift; shift
 GEN_ARGS=("$@")   # env.sh clears the positional parameters

@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Hand asm FV leaf: fv_tile(v p0, eye p1, p p2, y p3, c p4). One d tile (64 d) of y = c * y + p V (or y = p V
 # when c == nullptr) for one 64-key block:
 #   Pass jh (0, 1):

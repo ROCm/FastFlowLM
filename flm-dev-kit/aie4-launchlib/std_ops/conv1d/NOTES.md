@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # conv1d: notes
 
 > STATE 2026-11-14 (step 9 check): 1 program, `conv1d`. `make test` 23 PASS, 0 timeouts. Final speed: L 1 12.0, L 2048 663.5, L 65536 20008 us (101 GB/s at L 2048, 95 % of model;

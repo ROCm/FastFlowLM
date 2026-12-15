@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # qk_norm_rope — q / k RMSNorm + partial rope, k and v into the KV cache
 
 ```

@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # attn_fused/op.toml -- active manifest for op family attn_fused.
 
 [op]

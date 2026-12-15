@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_dq_asm.py - hand-scheduled AIE4 asm leaf of the Q4_K -> bf16 dequant word loop of dqmm (dq_words.s).
 
     python3 gen_dq_asm.py [-o dq_words.s] [--seed S] [--tries N]

@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # Weight precision: qwen3_5_2b_r2
 
 > The precision of every checkpoint tensor (the rules the converter applies). Made by the workflow run qwen3_5_2b_r2, 2026-11-12; published with the engine.

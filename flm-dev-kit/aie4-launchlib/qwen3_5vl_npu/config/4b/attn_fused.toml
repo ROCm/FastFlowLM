@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # config/4b/attn_fused.toml -- the attn_fused numbers of Qwen3.5-4B (the kernel stage's config, tested there).
 # make copy builds the op attn_fused with this file.
 

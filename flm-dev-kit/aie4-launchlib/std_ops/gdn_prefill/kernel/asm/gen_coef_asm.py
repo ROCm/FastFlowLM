@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_coef_asm.py: gdn_coef_asm(float *g, const bf16 *onehot, const float *scr, int n), 6 cyc/row."""
 import os, subprocess, sys
 import numpy as np

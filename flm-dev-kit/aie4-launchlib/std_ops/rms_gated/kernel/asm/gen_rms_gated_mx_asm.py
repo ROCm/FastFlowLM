@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_rms_gated_mx_asm.py -- hand-scheduled AIE4 asm leaves of rms_gated_mxint8 (rms_gated_mx.s).
 
 C ABI:

@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # rms_gated — y = rmsnorm_HEAD(o) w silu(z) for each head, over L rows
 
 ```cpp

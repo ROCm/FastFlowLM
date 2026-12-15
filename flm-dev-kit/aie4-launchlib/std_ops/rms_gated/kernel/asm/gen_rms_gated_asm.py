@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_rms_gated_asm.py -- the gate loop of rms_gated as a modulo-scheduled asm leaf (rms_gated_gate.s).
 
     extern "C" void rg_gate_asm(bf16 *y, const bf16 *x, const bf16 *z, const bf16 *w, const float *s,

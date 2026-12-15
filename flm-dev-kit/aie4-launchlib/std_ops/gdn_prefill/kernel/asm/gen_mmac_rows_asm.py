@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Hand asm leaf gdn_mmac_rows_asm(vec p0, m p1, out p2): out [64][64] fp32 = sum_{b=0..3} vec[b] @ m[b]^T.
 import os, subprocess, sys, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

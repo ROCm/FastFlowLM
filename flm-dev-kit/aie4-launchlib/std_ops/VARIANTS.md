@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # VARIANTS.md: op, tag, program, image, combo
 
 This file holds the rules for op variants in `std_ops`. Goal (user, 2026-11-27): the optimization of an op is

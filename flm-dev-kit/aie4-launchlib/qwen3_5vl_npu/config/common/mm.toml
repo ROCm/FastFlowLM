@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # config/common/mm.toml -- mm (bf16 W, run-time K, N, L, bias, activation): one build for both sizes; Qwen3.6's numbers.
 # make copy builds the op mm with this file.
 

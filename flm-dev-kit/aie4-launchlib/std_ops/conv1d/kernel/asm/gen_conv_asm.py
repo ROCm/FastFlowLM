@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_conv_asm.py - hand-scheduled conv loops of conv1d (bf16 x bf16 -> fp32).
 
     struct ConvArgs { float *s0, *s1; const bf16 *w, *x0, *x1, *x2, *x3, *x4; };

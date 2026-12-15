@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # conv1d — causal depthwise conv1d + SiLU (gated DeltaNet's short conv), 12 cores
 
 `y[t][c] = act(sum_{k=0..TAPS-1} w[k][c] xs[t + k * DILATION][c])`, `act` = `ACTIVATION` in `config.toml`: `"silu"` (default) or `"none"`

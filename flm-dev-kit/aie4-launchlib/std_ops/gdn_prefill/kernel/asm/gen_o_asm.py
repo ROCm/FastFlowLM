@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Hand asm leaves for native 33-B MX33 o + state S streaming on Core MS0:
   - gdn_o_zero_asm():                   33 zero 64-B beats (528 words = 64 zero MX33 blocks) on MS0
   - gdn_o_even_asm(const float *o_lo):  rows 0..15: o_lo from [p0] + o_hi from ss[p2] -> 64 MX33 blocks on MS0 (II=2/blk)

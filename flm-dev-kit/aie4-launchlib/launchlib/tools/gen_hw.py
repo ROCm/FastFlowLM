@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Make include/launch/hw/hw_gen.hpp: the hardware facts of npu9 that the launch library uses.
 
     python3 tools/gen_hw.py [--check]

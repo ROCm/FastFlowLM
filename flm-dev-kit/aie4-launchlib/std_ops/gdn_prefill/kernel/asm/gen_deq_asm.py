@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Hand asm leaf gdn_deq_asm(qk p0, vm p1, nn r0, tq p2, vr p3, qk_k_off r1, v_step r2): the token loop of deq_block
 # (MX33 -> bf16 with the identity MX MMAC, staged by the C caller). Per token: q, k (2 FIFO restarts on lf1) and v
 # (lf0, 132 B pop; odd v half starts at +66 B and reads mxi_x2), 5 MMAC (config 777: zero acc) and 5 vst.conv.

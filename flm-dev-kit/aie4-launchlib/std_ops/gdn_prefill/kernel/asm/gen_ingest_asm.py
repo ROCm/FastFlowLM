@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Hand asm leaf gdn_ingest_norm_asm(q p0, k p1, siq p2, sik p3, kr p4, nn r0, qk_tail_bytes r1): II=13 2-stage ZOL.
 import os, subprocess, sys, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

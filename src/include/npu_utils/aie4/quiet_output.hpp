@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 /// \file quiet_output.hpp
 /// \brief Keep a noisy library call (aiebu's ELF patcher) off the console
 #pragma once

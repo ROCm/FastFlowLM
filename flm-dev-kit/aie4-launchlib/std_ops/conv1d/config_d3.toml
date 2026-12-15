@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # conv1d/config_d3.toml -- dilated causal depthwise conv1d for Qwen4-35B-A3B PLE
 # (Qwen4MoeTextPLELayer._short_conv: hc_count=4 * hidden_size=2048 = 8192,
 # ple_conv_kernel_size=4, dilation=ngram_size=3, short_conv_state_len=9, silu).

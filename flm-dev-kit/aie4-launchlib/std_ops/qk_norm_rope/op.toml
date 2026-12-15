@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # qk_norm_rope/op.toml -- active manifest for op family qk_norm_rope.
 
 [op]

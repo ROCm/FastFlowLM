@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # dqmm/configs/mxw.toml -- the default numbers of design mxw (packed MX33 W). The call gives K, L and N.
 
 # Padding granule of K: a multiple of 512.

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_attn_asm.py - hand-scheduled AIE4 asm leaves of attn_prefill_row (copied from mm_stream/kernel/asm/gen_mm_asm.py).
 
     python3 gen_attn_asm.py [-o attn_asm.s]

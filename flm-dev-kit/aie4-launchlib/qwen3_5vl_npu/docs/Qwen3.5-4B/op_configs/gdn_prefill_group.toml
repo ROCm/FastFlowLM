@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 D = 2560
 V_HEADS = 32
 QK_HEADS = 16

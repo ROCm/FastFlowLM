@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_attn_asm.py - hand-scheduled AIE4 asm leaves of vision_attn_row.
 
 A dedicated copy of attn_prefill/bench_row/gen_attn_asm.py (2026-11-11; its leaves passed their data checks on

@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 #include <aie_api/aie.hpp>
 
 using vf = aie::vector<float, 32>;

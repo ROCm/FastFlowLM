@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # run_all_tests.sh: `make -C <op> test PKG=<pkg>` for each preset package, one after another, with a summary table.
 
 Q=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

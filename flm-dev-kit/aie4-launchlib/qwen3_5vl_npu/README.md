@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # qwen3_5vl_npu for aie4 (Qwen3.5-2B and -4B, text + vision)
 
 FastFlowLM's `qwen3_5vl_npu` class (family `qwen3.5`) on the aie4 NPU:

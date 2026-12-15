@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # gdn_prefill: notes
 
 > STATE 2026-11-18 (from git, verified 2026-11-23): 1 program, `gdn_prefill`. Runtime sequence on uC 0 only (single-uC rule,

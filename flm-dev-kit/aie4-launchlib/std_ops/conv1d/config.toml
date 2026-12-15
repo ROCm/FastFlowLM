@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # conv1d/config.toml -- default model numbers of conv1d (Qwen3.6-35B-A3B / Qwen4 GDN).
 #
 # conv1d/iron/conv1d*_design.py reads this file. An engine can give its own

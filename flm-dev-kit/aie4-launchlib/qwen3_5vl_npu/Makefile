@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # qwen3_5vl_npu for aie4 (npu3), on the launch library's two PM banks. Linux and Windows.
 # One library serves Qwen3.5-2B and -4B (SIZES): qwen3_5vl_size.cpp is compiled once
 # a size, in its own namespace, against that size's op headers; the constructor picks

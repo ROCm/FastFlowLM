@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # launchlib: make one ELF of launch kernels at run time
 
 > Language: ASD-STE100 Simplified Technical English. One term has one meaning (section 0).

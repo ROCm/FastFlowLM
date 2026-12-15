@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Test of cert.hpp and verify.hpp: the page split (append),
 // the checks V1, V2, V5..V7 and the multi-group text (Writers, ProgramSet), used_ucs and fill_idle.
 

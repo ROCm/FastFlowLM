@@ -217,9 +217,6 @@ rules:
   - {paths: ["src/{common,include}/{decision,AutoDecisionModel}/**", "src/include/decision_model.hpp"],
      impact: family, families: [d3, d1]}
   - {paths: ["src/{common,include}/AutoModel/modeling_**"], impact: family, hipep: gpu-family}
-  # The aie4 npu_utils and q4nx: only the aie4 engines (aie4-launchlib) build
-  # against them, and no CI job builds those; flm itself never includes them.
-  - {paths: ["src/include/{npu_utils,q4nx}/aie4/**"], impact: outside}
   - {paths: ["src/{common,include}/models/**", "src/lib/**", "src/xclbins/**"], impact: family}
 
   # The rest of the product, written out as the fallback it is.
@@ -256,8 +253,9 @@ rules:
   - {paths: ["flm-dev-kit/FLM_Q4NX_Converter/**"], impact: devkit-area, areas: [converter]}
   - {paths: ["flm-dev-kit/FLM_Pybind/**"], impact: devkit-area, areas: [pybind]}
   - {paths: ["flm-dev-kit/aie2p-launchlib/**"], impact: devkit-area, areas: [launchlib]}
-  # aie4 needs its own toolchain and npu3 silicon; no CI job builds or runs it.
-  - {paths: ["flm-dev-kit/aie4-launchlib/**"], impact: outside}
+  # As changes.py decides a dev-kit directory it has no unit for (every area).
+  # No CI job builds aie4 itself (its own toolchain, npu3 silicon).
+  - {paths: ["flm-dev-kit/aie4-launchlib/**"], impact: devkit-area}
   # No rule for the rest of flm-dev-kit/: a new top-level directory there
   # needs one (changes.py builds every area for it).
 

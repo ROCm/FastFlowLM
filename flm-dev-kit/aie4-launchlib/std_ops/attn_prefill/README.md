@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # attn_prefill — prefill attention (causal, L rows at pos, all 12 cores)
 
 ```

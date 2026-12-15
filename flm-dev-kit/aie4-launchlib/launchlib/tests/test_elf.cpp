@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Test of elf.hpp (the programs -> assembly text -> aiebu -> ELF). It needs no device.
 //
 //   test_elf OUTDIR

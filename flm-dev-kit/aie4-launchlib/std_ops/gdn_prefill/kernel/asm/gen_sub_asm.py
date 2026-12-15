@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_sub_asm.py: writes sub_asm.s, the leaf gdn_sub_asm(float *xp, const float *g, int n) = `substitute` of
 gdn_prefill_mxint8.cc: the same vmsc.f / vmac.f of each lane in the same order (bit-exact).
 

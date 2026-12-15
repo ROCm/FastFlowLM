@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_q4k_groups_asm.py - hand-scheduled AIE4 asm for the q groups of one chunk.
 
 Writes q4k_groups.s next to this file. Rerun after a change:

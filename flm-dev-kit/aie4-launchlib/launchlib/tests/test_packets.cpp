@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Test of rt/packets.hpp: put_block, PacketStream and PacketBuf.
 //
 //   1. put_block cuts a block into packets of at most 16 words.

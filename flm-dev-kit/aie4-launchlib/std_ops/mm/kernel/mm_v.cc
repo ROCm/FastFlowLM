@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 //===----------------------------------------------------------------------===//
 // mm_v.cc -- core kernel of mm_vp and mm_vt (W-broadcast vision/large-L matmul).
 //===----------------------------------------------------------------------===//

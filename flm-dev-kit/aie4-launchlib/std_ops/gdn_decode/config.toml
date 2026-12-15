@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # gdn_decode/bf16/config.toml -- the default model numbers of gdn_decode (Qwen3.6-35B-A3B).
 #
 # gdn_decode/bf16/iron/gdn_decode_design.py reads this file. An engine can give its

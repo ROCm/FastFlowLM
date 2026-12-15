@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_mm_xr_f32_asm.py - hand-scheduled AIE4 asm of the one-tile stream-fed bf16 MMAC leaf of the GELU programs of mm_xr.
 
     python3 gen_mm_xr_f32_asm.py [-o mm_xr_tile_f32.s]    (the defaults are the numbers of the checked-in mm_xr_tile_f32.s)

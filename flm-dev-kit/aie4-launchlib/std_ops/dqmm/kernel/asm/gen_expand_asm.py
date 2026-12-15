@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_expand_asm.py - the MX33 W expand leaf of dqmm design mxw (mx_expand.s).
 
     python3 gen_expand_asm.py [-o mx_expand.s]

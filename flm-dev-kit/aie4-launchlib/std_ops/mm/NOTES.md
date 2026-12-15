@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # mm: notes
 
 > STATE 2026-11-16: 4 resident images `mm_t8 mm_h6 mm mm_glu` and 2 streamed-K images `mm_k mm_glu_k` (Makefile `PROGRAMS`;

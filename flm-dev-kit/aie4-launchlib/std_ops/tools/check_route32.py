@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Stop a build when a data flow is routed on the 32-bit stream network (4 B/cycle instead of 64).
 
   check_route32.py DESIGN.mlir ROUTED.mlir

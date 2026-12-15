@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_mm_xr_silu_asm.py - hand-scheduled AIE4 asm of the SiLU / sigmoid epilogue of mm.
 
     python3 gen_mm_xr_silu_asm.py [-o mm_xr_silu.s]

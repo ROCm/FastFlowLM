@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # config/4b/attn_prefill.toml -- the attn_prefill numbers of Qwen3.5-4B (the kernel stage's config, tested there).
 # make copy builds the op attn_prefill with this file.
 

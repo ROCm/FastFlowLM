@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # mm/config_dot.toml -- default model numbers of mm_dot (Qwen3.6-35B-A3B shared expert gate).
 K = 2048
 N = 1

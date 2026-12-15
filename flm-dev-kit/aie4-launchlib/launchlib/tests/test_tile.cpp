@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Test of tile.hpp (the tiles of the array and their address space).
 //
 // The numbers of npu9 are written here again (not taken from the table), so that a wrong number

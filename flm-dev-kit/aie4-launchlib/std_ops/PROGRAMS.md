@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # Programs of the ops (state of 2026-11-14; the counts are read from the `PROGRAMS` lines of the 15 Makefiles)
 
 This file lists the programs that are in each op now, what was moved to `deprecated/`, the judgement items (all decided), and

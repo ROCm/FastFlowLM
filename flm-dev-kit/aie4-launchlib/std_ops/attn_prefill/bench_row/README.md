@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # bench_row: one-core bench of the leaves of `attn_prefill_row`
 
 One core, one launch a process. q (64 rows x 256, step order) goes into L1 by DMA. The K / V^T images of `nd` key

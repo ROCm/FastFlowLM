@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Make the package of designs for the launch library (aie4-launchlib/launchlib).
 
     make_package.py -o PKG_DIR NAME=DESIGN_FOLDER [NAME=DESIGN_FOLDER ...]

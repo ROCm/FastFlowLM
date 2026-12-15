@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 K_HIDDEN = 1280
 K_PATCH = 1536
 K_FC2 = 4096

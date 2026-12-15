@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # vision_attn: notes
 
 > STATE 2026-11-18 (verified 2026-11-23, git + code grep): 1 program, `vision_attn_row`. Runtime sequence on uC 0 only

@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # Weights: qwen3_5_2b_r2
 
 > Every tensor of model.q4nx / vision_weight.q4nx: name, precision, shape, layout, transform (the converter's contract). Made by the workflow run qwen3_5_2b_r2, 2026-11-12; published with the engine.

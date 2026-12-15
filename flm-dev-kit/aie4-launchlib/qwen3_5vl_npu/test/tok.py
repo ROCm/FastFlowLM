@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Prompt ids for test_flm (chat template, no thinking), or ids back to text.
 
   python -I test/tok.py enc "<text>" <out.txt>    |    python -I test/tok.py dec <ids...>

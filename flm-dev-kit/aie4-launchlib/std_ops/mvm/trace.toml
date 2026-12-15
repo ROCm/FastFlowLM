@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # `make trace` settings (NPU_Visualization/design/common/trace_config.py).
 # the trace units of column 0 (its cores and its mem tile); one plain call of TRACE_M x TRACE_K (iron/mvm_design.py).
 size = 4194304              # 4 MiB

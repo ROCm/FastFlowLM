@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_yo_asm.py: gdn_yo_asm(float *xp, const bf16 *vb, const float *scr, int n), 9 cyc/token (S0_PIECES=1)."""
 import os, subprocess, sys
 import numpy as np

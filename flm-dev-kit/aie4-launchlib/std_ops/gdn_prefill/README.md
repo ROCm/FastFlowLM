@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # gdn_prefill — the gated delta rule over L tokens, 12 cores
 
 Per v head h (32) and token t, with q, k l2-normed and rounded to bf16 (q also

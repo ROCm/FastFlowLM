@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # conv1d/config_none.toml -- same numbers as config.toml, with no activation (y = conv sum).
 #
 # Test: make -C conv1d test CONFIG=$PWD/config_none.toml OP_BLD=$PWD/build/none

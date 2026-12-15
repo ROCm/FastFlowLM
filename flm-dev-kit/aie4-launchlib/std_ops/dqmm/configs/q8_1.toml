@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # dqmm/configs/q8_1.toml -- the default numbers of dqmm_q8_1 (Qwen3.6-35B-A3B). The call gives K, L and N.
 
 # Padding granule of K: a core loop does an even number of Q4_K chunks of 256 k.

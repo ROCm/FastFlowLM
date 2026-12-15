@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # qk_norm_rope/bf16/config.toml -- the default model numbers of qk_norm_rope
 # (Qwen3.6-35B-A3B).
 #

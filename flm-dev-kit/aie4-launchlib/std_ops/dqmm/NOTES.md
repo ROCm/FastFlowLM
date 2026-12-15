@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # dqmm: notes
 
 > STATE 2026-11-18 (verified 2026-11-23, git + code grep): 4 programs (`dqmm`, `dqmm_ab`, `dqmm_s`, `dqmm_k`; Makefile

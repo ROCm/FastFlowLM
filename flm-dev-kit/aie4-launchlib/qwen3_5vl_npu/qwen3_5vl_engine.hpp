@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 /// \file qwen3_5vl_engine.hpp
 /// \brief What qwen3_5vl_npu.cpp sees of one size's engine. qwen3_5vl_size.cpp is
 ///        compiled once a size (2B, 4B), each time in its own namespace against

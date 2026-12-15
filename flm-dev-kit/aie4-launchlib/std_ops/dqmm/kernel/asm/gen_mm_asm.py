@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_mm_asm.py - hand-scheduled AIE4 asm for the stream-fed bf16 MMAC panel loop of mm_stream.
 
     python3 gen_mm_asm.py [-o mm_steps.s]        (the defaults are the numbers of the checked-in mm_steps.s)

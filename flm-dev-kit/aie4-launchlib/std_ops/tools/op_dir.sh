@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 Q=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 if [ "$1" = --list ]; then
   exec python3 "$Q/tools/resolve_op.py" --list-pkgs

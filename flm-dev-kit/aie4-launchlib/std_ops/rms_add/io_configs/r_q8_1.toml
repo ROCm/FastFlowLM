@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # rms_add q8_1 with r = "q8_1"
 D = 2048
 EPS = 1e-6

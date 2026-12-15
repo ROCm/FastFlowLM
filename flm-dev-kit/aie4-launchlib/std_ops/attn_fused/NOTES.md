@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # attn_fused: notes
 
 > STATE 2026-11-19 (verified 2026-11-23, code grep + git): 1 program, `attn_fused_s` (Makefile `PROGRAMS`). Runtime

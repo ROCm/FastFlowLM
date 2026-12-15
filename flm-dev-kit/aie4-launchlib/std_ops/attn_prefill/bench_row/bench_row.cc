@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // One-core bench of attn_prefill_row: 64 q rows against cfg[0] key blocks of 64 keys (no causal mask).
 // Output: y [4 d tiles][64 rows][64] fp32 (not normalized) and l [64] fp32.
 #include <aie_api/aie.hpp>

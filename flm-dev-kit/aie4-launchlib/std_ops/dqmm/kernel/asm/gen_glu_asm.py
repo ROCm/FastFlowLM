@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_glu_asm.py - hand-scheduled AIE4 asm of GLU bf16 staging + MS0 MX33/raw stream epilogues (glu_asm.s, glus_asm.s).
 
 C ABI:

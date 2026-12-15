@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # attn_fused/bf16/config.toml -- the default model numbers of attn_fused
 # (Qwen3.6-35B-A3B).
 #

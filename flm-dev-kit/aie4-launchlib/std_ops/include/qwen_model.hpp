@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 /// \file qwen_model.hpp
 /// \brief Qwen3.6-35B-A3B (config.json model_type qwen3_5_moe): every model
 ///        parameter, named as config.json names it, and what follows from them.

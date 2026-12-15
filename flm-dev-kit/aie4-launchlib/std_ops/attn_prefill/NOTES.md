@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # attn_prefill: notes
 
 > STATE 2026-11-20 (verified 2026-11-23, git + code grep): 1 program, `attn_prefill_row`. Since 11-18 (`b3be78ff9`) the

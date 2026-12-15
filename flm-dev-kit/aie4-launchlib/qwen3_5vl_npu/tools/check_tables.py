@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Every non-skip precision.md row has a weights.md row with the same precision.
 
   python3 -I tools/check_tables.py [2B | 4B | <docs folder>]      (default 2B: docs/Qwen3.5-2B)

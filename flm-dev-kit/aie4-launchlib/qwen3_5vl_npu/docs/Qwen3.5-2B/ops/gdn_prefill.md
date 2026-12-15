@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # Op usage: gdn_prefill
 
 > 2026-11-17: superseded. The engine now runs the shared std_ops ops `gdn_decode` and `gdn_prefill` (both take 1 or 2 v heads

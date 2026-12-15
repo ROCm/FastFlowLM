@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Hand-scheduled AIE4 INT8 MMAC.i + bit-exact int23->fp32 leaves for dqmm_q8_1.
 
 Generates:

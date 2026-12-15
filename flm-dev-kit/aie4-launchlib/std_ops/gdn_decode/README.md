@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # gdn_decode — a linear-attention layer's middle for one decode token, one v head per core step, 12 cores
 
 One call replaces conv1d (L = 1), the a | b projection, the gated delta rule and the gated norm:

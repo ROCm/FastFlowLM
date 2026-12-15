@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # Set up the AIE4 toolchain (public mlir-aie main + Peano)
 
 Since 2026-12-10, `FLM_Xclbin_AIE4` builds with **publicly available tools

@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 HEAD_DIM = 256
 Q_HEADS = 8
 KV_HEADS = 2

@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # rms_add mxint8 with r = "mx33" and out_h = "none"
 D = 2048
 EPS = 1e-6

@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # launchlib/iron: the IRON side of the launch library
 
 One Python file, `launch_routes.py`. It adds the routes and shim allocations that the launch library needs. With it, a

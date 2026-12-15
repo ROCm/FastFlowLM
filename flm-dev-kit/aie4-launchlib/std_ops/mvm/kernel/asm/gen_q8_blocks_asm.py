@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_q8_blocks_asm.py - hand-scheduled AIE4 asm for the Q8_0 blocks of one chunk (mvm design q8w).
 
 Writes q8_blocks.s next to this file. Rerun after a change (after source ~/setup.sh):

@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Test of config.hpp (C++ entries and JSON). It needs no package and no device.
 //   1. a list made with the C++ calls equals the list that the JSON text makes;
 //   2. a list written as JSON and read again is the same list;

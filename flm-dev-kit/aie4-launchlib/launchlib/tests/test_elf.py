@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Read back the ELF that tests/test_elf.cpp wrote and compare it with what was put in.
 
 test_elf writes mine.elf (made by the aiebu library from our assembly text) and expect.txt (the

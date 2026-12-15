@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # mm: y = act(x W^T + b) with bf16 W, on 12 cores, run-time shapes
 
 `mm` is the matrix multiply of the AIE4 op library for bf16 weights. One op serves the LLM projections (qkv, z, out, router,

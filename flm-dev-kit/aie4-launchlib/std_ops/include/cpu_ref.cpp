@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 /// \file cpu_functions.cpp
 /// \brief CPU reference ops for the aie4 Qwen3.6 engine (test only: bench check).
 #include "cpu_ref.hpp"

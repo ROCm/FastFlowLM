@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """asmsim.py: cycle-accurate exposed-pipeline model for gdn_prefill hand asm leaves."""
 import re
 import numpy as np

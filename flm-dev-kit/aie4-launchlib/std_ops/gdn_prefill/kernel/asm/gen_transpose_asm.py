@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Hand asm leaf gdn_transpose_asm(a p0, b p1, s r0, onehot p2, n r1, d p3): n >= 1 one-hot 64x32 bf16 transposes.
 import os, subprocess, sys
 

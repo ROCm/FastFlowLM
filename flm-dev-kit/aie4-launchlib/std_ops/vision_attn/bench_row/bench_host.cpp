@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Host of a plain-XRT build of vision_attn_row (bench_row/build_bench.sh; the design's own sequence for R rows, S tokens).
 //   bench_host.exe x.elf R S [reps] [seed] [sigma] [stress]
 // One cold run (checked against fp64), then `reps` more runs (out poisoned before each; timed; the last one checked).

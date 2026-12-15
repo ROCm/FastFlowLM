@@ -1,3 +1,4 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Host of the one-core bench of attn_prefill_row. usage: host x.elf nd nb [mode] [seed] [sq]
 // nd = key blocks of the design, nb = key blocks to run (multiple of 2), mode 0 full, 1 QK + exp only, 3 scores of block 0.
 #include <xrt/experimental/xrt_elf.h>

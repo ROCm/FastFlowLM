@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Check each <op>/op.toml (and any legacy <op>/<tag>/variant.toml) and write std_ops/FORMATS.md."""
 
 import glob

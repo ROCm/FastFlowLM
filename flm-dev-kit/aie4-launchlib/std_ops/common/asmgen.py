@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """common/asmgen.py - shared framework to write hand-scheduled AIE4 (Peano) asm loops.
 
 Import from std_ops/common/asmgen.py (do not copy per op). Skill:

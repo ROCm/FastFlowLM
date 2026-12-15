@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Read the sections of a 32-bit little-endian ELF. Used by the golden tests.
 
     python3 elfsec.py FILE                list sections

@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Hand asm QK leaf: qk_half(k p0, q p1, sc p2). Raw fp32 scores of 32 keys (one key half jh) for the 8 groups:
 # sc[g * 64 + 0..31] = E[2j] + O[2j + 1]. k = the block + 32 jh rows (132 B a row; half m at + m HALF 8448 B),
 # q = MXINT8 q in the [m][g][2 units of 72 B] layout. Pass m (0, 1):

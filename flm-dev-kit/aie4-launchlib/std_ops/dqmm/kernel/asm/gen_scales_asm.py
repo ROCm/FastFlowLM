@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_scales_asm.py - hand-scheduled AIE4 asm of the convert scales of dqmm_mxint8 (mx_scales.s).
 
     python3 gen_scales_asm.py [-o mx_scales.s]

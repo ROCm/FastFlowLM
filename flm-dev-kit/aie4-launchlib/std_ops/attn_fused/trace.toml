@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # `make trace` settings (NPU_Visualization/design/common/trace_config.py).
 # The 5 cores of kv head 0 (units 0 .. 4) + 1 mem tile unit; one call at TRACE_POS (iron/attn_fused_s_design.py).
 size = 4194304              # 4 MiB

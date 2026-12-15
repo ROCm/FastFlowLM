@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_upd1_asm.py: gdn_upd1_asm(float *lo /*p0*/, float *hi /*p1*/, const bf16 *kt /*p2*/, const bf16 *gm /*p3*/, float gl /*r0*/).
 Stages gm ([64][32] bf16) into zb after setting crintmmode=#2, then updates all KB = 4 blocks (128 state rows) in place:
   [lo[b, i] | hi[b, i]] = gl * [lo[b, i] | hi[b, i]] + kt[b, i] @ gm,  b = 0..3, i = 0..31.

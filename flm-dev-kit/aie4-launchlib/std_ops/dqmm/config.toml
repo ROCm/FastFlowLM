@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # dqmm/bf16/config.toml -- the default numbers of dqmm (Qwen3.6-35B-A3B).
 #
 # The dqmm programs (dqmm/bf16/iron/dqmm_design.py, dqmm_s_design.py, dqmm_k_design.py) read this file. An engine can give its own file:

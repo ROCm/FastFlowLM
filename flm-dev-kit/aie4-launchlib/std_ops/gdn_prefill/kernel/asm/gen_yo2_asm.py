@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_yo2_asm.py: gdn_yo2_asm(float *xp /*p0*/, const float *gm /*p1*/, const bf16 *vb /*p2*/,
                                const float *scr /*p3*/, int n /*r0*/, float one /*r1*/).
 11 cyc/token ZOL for S0_PIECES = 2 (bf16 init_yo: 10 fp32 V-slot ops/token = 91% V-slot bound, zero bank conflicts).

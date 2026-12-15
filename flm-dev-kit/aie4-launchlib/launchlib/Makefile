@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # launchlib: header-only C++20 library that builds one ELF of launch kernels. See README.md.
 #
 #   make test    host tests, no device and no design needed:

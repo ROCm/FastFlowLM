@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # `make trace` settings (NPU_Visualization/design/common/trace_config.py).
 # Cores 0 and 1 of column 0 and its mem tile; one jobs call of TRACE_JOBS 64-row jobs (iron/dqmm_mx_design.py, env TRACE_*).
 size = 4194304              # 4 MiB

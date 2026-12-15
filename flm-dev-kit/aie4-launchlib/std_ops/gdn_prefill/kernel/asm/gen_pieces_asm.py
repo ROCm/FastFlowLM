@@ -1,3 +1,4 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Hand asm leaf gdn_pieces_asm(sl p0, sh p1, d p2, n r0): the k loop of make_pieces (S0_PIECES 1), n >= 3 steps.
 # Step: a = 32 fp32 of sl, b = 32 fp32 of sh; e = even lanes of a | b, o = odd lanes (4 vshuffle); bf16 e to d,
 # o to d + MAT (2 vst.conv). Modulo schedule, 4 cycles a step (the shuffle bound), zero-overhead loop of 1 step.

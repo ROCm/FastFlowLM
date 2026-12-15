@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Active resolver for std_ops single-folder op.toml manifests (with legacy variant.toml fallback)."""
 
 import argparse

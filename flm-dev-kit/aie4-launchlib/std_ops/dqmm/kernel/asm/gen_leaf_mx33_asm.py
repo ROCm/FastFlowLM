@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """Hand-scheduled AIE4 MX33 MMAC leaves for dqmm_mxint8 (mx_leaf.s, mx_leaf32.s, mx_leafs.s).
 
 C ABI:

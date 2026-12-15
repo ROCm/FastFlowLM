@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 """gen_mm_xr_gelu_asm.py - hand-scheduled 4-vec scalar-constant AIE4 asm of the GELU epilogue.
 
     python3 gen_mm_xr_gelu_asm.py [-o mm_xr_gelu.s]

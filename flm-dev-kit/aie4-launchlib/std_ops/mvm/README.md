@@ -1,3 +1,6 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+-->
 # mvm — matrix-vector product (Q4_K W: bf16; packed bf16 W: bf16w; row-major bf16 W dot: dot_bf16/dot_mxint8/dot_q8_1; Q8_0 W: q8w; MX33 W: mxw)
 
 `iron/mvm_design.py` has the floorplan and the mem tile channel rules. It

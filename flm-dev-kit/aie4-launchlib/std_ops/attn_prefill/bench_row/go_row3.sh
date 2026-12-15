@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # accumulate test: q = 0 -> all scores 0 -> all P equal: out = mean of V; the error is only the fp32 accumulate / merge
 P=${BENCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 N=r32

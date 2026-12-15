@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # nd = 32 key blocks (2048 keys): time against the block count (slope = us a block), numerics at 2048 keys
 P=${BENCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 N=${1:-r32}
