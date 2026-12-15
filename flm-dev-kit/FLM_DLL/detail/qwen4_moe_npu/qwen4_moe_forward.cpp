@@ -1024,10 +1024,11 @@ void hc_combine(float* res, const float* out, const float* inj, int T) {
 
 /// \brief res16::hc_mix with the pass's profile laps
 __attribute__((noinline)) void hc_mix16(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bool ffn,
-                                        mm_backend* mm, const float* cout, const float* cinj) {
+                                        mm_backend* mm, const float* cout, const float* cinj, int done = 0,
+                                        std::vector<float>* rinv_done = nullptr) {
     sub_prof& sp = sub(T);
     sp.start();
-    res16::hc_mix(m, res, T, x, inj, il, ffn, mm, cout, cinj, [&sp](const char* part) { sp.lap(part); });
+    res16::hc_mix(m, res, T, x, inj, il, ffn, mm, cout, cinj, [&sp](const char* part) { sp.lap(part); }, done, rinv_done);
 }
 
 /// \brief the PLE block's table rows of a pass and their key and value products, into s.ple_*: they read the ids and
@@ -1800,7 +1801,8 @@ void delta_head_chunk(const layer_weights& L, int j, float* S, const float* c, c
     }
 }
 
-void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* bk, mm_backend* mm) {
+void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* bk, mm_backend* mm,
+               const std::function<void(int)>* tail = nullptr) {
     const int P0 = (int)s.tokens.size();
     sub_prof& sp = sub(T);
     sp.start();
@@ -1871,8 +1873,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     // the delta rule, one v head per work item; yr (if not null): the gate's z of tokens [a, a + n) in the in_proj's y
     // (pitch ld). A pass of 16 tokens or more: in chunks of Q4M_GDN_CHUNK tokens (8 or 4, default 8; 0: token by token),
     // one sweep of the state per chunk
-    static const int chunk = [] { const char* e = std::getenv("Q4M_GDN_CHUNK"); return e ? std::atoi(e) : 8; }();
-    auto delta =[&](int a, int n, bool gated = false, const u16* yr = nullptr, size_t ld = 0) {
+    static const int chunk = [] { const char* e = std::getenv("Q4M_GDN_CHUNK"); return e ? std::atoi(e) : 8; }();    auto delta =[&](int a, int n, bool gated = false, const u16* yr = nullptr, size_t ld = 0) {
         auto vhead = [&](int j) {
             const size_t h = (size_t)j * GDH * GDH;
             float* S = s.ssm[il].data() + h;
@@ -2020,6 +2021,11 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         mm->wait();
         if (N >= 2) mm->out_take((N - 2) % 3, il, rn(N - 2), out + (size_t)ra[N - 2] * D);
         mm->start((N - 1) % 3, true, il, rn(N - 1));
+        if (tail && *tail) {   // out's rows [0, ra[N - 1]) are final: the caller's work on them during the last out_proj
+            sp.lap("gd_npu");
+            (*tail)(ra[N - 1]);
+            sp.lap("gd_tail");
+        }
         mm->wait();
         sp.lap("gd_npu");
         mm->out_take((N - 1) % 3, il, rn(N - 1), out + (size_t)ra[N - 1] * D);
@@ -2482,6 +2488,8 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         else hc_combine(res, out, inj.data(), T);
     };
     auto take = [&] { return std::exchange(pend, nullptr); };
+    static const bool tail_norm = !(std::getenv("Q4M_TAIL_NORM") && std::atoi(std::getenv("Q4M_TAIL_NORM")) == 0);
+    std::vector<float> tail_rinv;
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];
         if (il == PLE_LAYER) {
@@ -2512,8 +2520,14 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         tr("mix_a", il, x, D);
         tr("inj_a", il, inj.data(), HC);
         lap(host_prof::MIX_A);
+        // a GDN layer's split pass: the ffn mixer's norm sweep (with the combine) of the rows whose out is final runs
+        // during the last out_proj (Q4M_TAIL_NORM=0: off; the same values)
+        int done = 0;
+        const std::function<void(int)> tail_fn = [&](int rows) {
+            if (res16::hc_norm_ahead(L.hc_ffn, res16, T, mm, out, inj.data(), rows, tail_rinv)) done = rows;
+        };
         if (is_attn(il)) attn_block(L, il, s, x, T, out, be, mm);
-        else gdn_block(L, il, s, x, T, out, be, mm);
+        else gdn_block(L, il, s, x, T, out, be, mm, r16 && cf && tail_norm ? &tail_fn : nullptr);
         tr(is_attn(il) ? "attn" : "gdn", il, out, D);
         lap(host_prof::MIXER);
         combine();
@@ -2521,7 +2535,7 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         lap(host_prof::COMB_A);
         if (r16) {
             const float* p = take();
-            hc_mix16(L.hc_ffn, res16, T, x, inj.data(), il, true, mm, p, p ? inj.data() : nullptr);
+            hc_mix16(L.hc_ffn, res16, T, x, inj.data(), il, true, mm, p, p ? inj.data() : nullptr, p ? done : 0, &tail_rinv);
         } else {
             const float* p = take();
             hc_mix(s, L.hc_ffn, res, T, x, inj.data(), il, true, be, mm, p, p ? inj.data() : nullptr);

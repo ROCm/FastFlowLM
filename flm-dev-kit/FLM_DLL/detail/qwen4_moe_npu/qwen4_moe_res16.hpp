@@ -10,6 +10,7 @@
 #pragma once
 
 #include <functional>
+#include <vector>
 
 #include "qwen4_moe_host.hpp"
 
@@ -28,8 +29,13 @@ void widen(float* res, const u16* res16, int T);
 void combine(u16* res, const float* out, const float* inj, int T);
 /// \brief hc_mix's lean path (the backend's bfp16 or bf16 x) on the bf16 residual: x[T][D] = the mixed stream, inj[T][HC]
 ///        = the scatter logits (none for the head mixer); cout, cinj: combine(res, cout, cinj) first, row by row in the
-///        norm sweep; lap(part) after the norm sweep, the products and the mix
+///        norm sweep; lap(part) after the norm sweep, the products and the mix. done, rinv_done: tokens [0, done) swept
+///        by hc_norm_ahead() already (with the same cout and cinj), their norms in *rinv_done
 void hc_mix(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bool ffn, mm_backend* mm, const float* cout,
-            const float* cinj, const std::function<void(const char*)>& lap);
+            const float* cinj, const std::function<void(const char*)>& lap, int done = 0, std::vector<float>* rinv_done = nullptr);
+/// \brief hc_mix()'s norm sweep of tokens [0, t1) ahead of the call (t1 a multiple of 16), e.g. while the NPU makes the
+///        rest of cout. Only on the hcT path with streaming stores (Q4M_HCT_NT): false, nothing done, otherwise
+bool hc_norm_ahead(const hc_mixer& m, u16* res, int T, mm_backend* mm, const float* cout, const float* cinj, int t1,
+                   std::vector<float>& rinv);
 
 }  // namespace q4m::res16

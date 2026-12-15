@@ -79,30 +79,22 @@ void combine(u16* res, const float* out, const float* inj, int T) {
     });
 }
 
-void hc_mix(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bool ffn, mm_backend* mm, const float* cout,
-            const float* cinj, const std::function<void(const char*)>& lap) {
-    uint32_t nb = 0, rg = 16;
-    u8* const xt = mm->hc_xt(T);   // mHC down transposed: xn as its Q8_0 weights
+namespace {
+
+bool hct_nt() {
+    static const bool v = [] { const char* e = std::getenv("Q4M_HCT_NT"); return !e || std::atoi(e) != 0; }();
+    return v;
+}
+
+/// \brief hc_mix's norm sweep on the hcT path with streaming stores, units (16 tokens) [u0, u1): combine (cout), rinv
+///        and xt
+void hct_units(const hc_mixer& m, u16* res, int T, u8* xt, const float* cout, const float* cinj, float* rinv, uint32_t u0,
+               uint32_t u1) {
     const uint32_t xt_g = q4m::hct::groups(T);
-    u8* const xq = xt ? nullptr : mm->hc_xq(T, nb, rg);
-    // byte offset of token t, column col (a multiple of 8) in xq: k chunks of kc columns, each kc / 8 blocks of 8
-    auto xq_off = [nb, rg](uint32_t t, uint32_t col) {
-        const uint32_t kc = 32 * rg;
-        return (((size_t)(col / kc) * nb + t / rg) * (kc / 8) + col % kc / 8) * (rg * q4m_xbfp::XB_ROW8) + t % rg * q4m_xbfp::XB_ROW8;
-    };
-    u16* const xb = xq || xt ? nullptr : mm->hc_x(T);
-    if (!xt && !xq && !xb) throw std::logic_error("qwen4_moe: the bf16 residual needs the backend's hc x");
-    std::vector<float> rinv((size_t)T * HC);
-    const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
-    // hcT x of 16 tokens x a stream (its 8 units) made in a block on the stack, then its lines written whole with
-    // streaming stores: no read for ownership, nothing for the sync to flush (Q4M_HCT_NT=0, or T not a multiple of 16:
-    // put32() in place). The same values
-    static const bool hct_nt = [] { const char* e = std::getenv("Q4M_HCT_NT"); return !e || std::atoi(e) != 0; }();
-    if (xt && hct_nt && T % 16 == 0) {
-        constexpr int UB = D / 256;
-        constexpr size_t QB = 256 + 4096;   // a unit's scales and q (the rest is padding, left as it is)
-        par_for((int64_t)(T / 16) * HC, [&](int64_t k) {
-            const uint32_t u = (uint32_t)(k / HC), s = (uint32_t)(k % HC);
+    constexpr int UB = D / 256;
+    constexpr size_t QB = 256 + 4096;   // a unit's scales and q (the rest is padding, left as it is)
+    par_for((int64_t)(u1 - u0) * HC, [&](int64_t k) {
+            const uint32_t u = u0 + (uint32_t)(k / HC), s = (uint32_t)(k % HC);
             alignas(64) uint8_t stg[UB][QB];
             alignas(64) float row[D];
             for (uint32_t rw = 0; rw < 16; rw++) {
@@ -134,8 +126,45 @@ void hc_mix(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bo
                     _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + b), _mm512_load_si512(reinterpret_cast<const void*>(stg[cb] + b)));
             }
         });
-        _mm_sfence();
-    } else
+    _mm_sfence();
+}
+
+}  // namespace
+
+bool hc_norm_ahead(const hc_mixer& m, u16* res, int T, mm_backend* mm, const float* cout, const float* cinj, int t1,
+                   std::vector<float>& rinv) {
+    if (!hct_nt() || T % 16 || t1 % 16 || t1 <= 0 || t1 > T) return false;
+    u8* const xt = mm->hc_xt(T);
+    if (!xt) return false;
+    rinv.resize((size_t)T * HC);
+    hct_units(m, res, T, xt, cout, cinj, rinv.data(), 0, (uint32_t)t1 / 16);
+    return true;
+}
+
+void hc_mix(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bool ffn, mm_backend* mm, const float* cout,
+            const float* cinj, const std::function<void(const char*)>& lap, int done, std::vector<float>* rinv_done) {
+    uint32_t nb = 0, rg = 16;
+    u8* const xt = mm->hc_xt(T);   // mHC down transposed: xn as its Q8_0 weights
+    const uint32_t xt_g = q4m::hct::groups(T);
+    u8* const xq = xt ? nullptr : mm->hc_xq(T, nb, rg);
+    // byte offset of token t, column col (a multiple of 8) in xq: k chunks of kc columns, each kc / 8 blocks of 8
+    auto xq_off = [nb, rg](uint32_t t, uint32_t col) {
+        const uint32_t kc = 32 * rg;
+        return (((size_t)(col / kc) * nb + t / rg) * (kc / 8) + col % kc / 8) * (rg * q4m_xbfp::XB_ROW8) + t % rg * q4m_xbfp::XB_ROW8;
+    };
+    u16* const xb = xq || xt ? nullptr : mm->hc_x(T);
+    if (!xt && !xq && !xb) throw std::logic_error("qwen4_moe: the bf16 residual needs the backend's hc x");
+    std::vector<float> rinv_own;
+    if (!done || !rinv_done) done = 0;
+    if (!done) rinv_own.resize((size_t)T * HC);
+    std::vector<float>& rinv = done ? *rinv_done : rinv_own;
+    const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
+    // hcT x of 16 tokens x a stream (its 8 units) made in a block on the stack, then its lines written whole with
+    // streaming stores: no read for ownership, nothing for the sync to flush (Q4M_HCT_NT=0, or T not a multiple of 16:
+    // put32() in place). The same values. done: tokens [0, done) swept already (hc_norm_ahead())
+    if (xt && hct_nt() && T % 16 == 0)
+        hct_units(m, res, T, xt, cout, cinj, rinv.data(), (uint32_t)done / 16, (uint32_t)T / 16);
+    else
     // the combine (rounded), rms_norm() per stream and the backend's x in one sweep
     par_for((int64_t)T * HC, [&](int64_t i) {
         u16* const r = res + i * D;
