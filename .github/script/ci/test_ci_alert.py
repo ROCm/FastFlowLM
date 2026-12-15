@@ -662,6 +662,24 @@ class MergeQueueTests(unittest.TestCase):
         legacy = ca.MARKER.format(ca.sig_id("x")) + "\n\n" + ca.failure_table(fs)
         self.assertEqual(ca.issue_errors({"body": legacy}), {ca.sig_id(f.error) for f in fs})
 
+    def test_a_marker_less_issue_matches_its_cut_cell(self):
+        """An issue opened before ERROR_MARKERs: its table cell is the
+        detail cut to 200 characters, whose key differs from the full
+        detail's (#1381, #1401). The failure still counts as open on main."""
+        detail = "HttpError: HTTP 500: " + "9" * 190 + " model not found"
+        log = TS + f"  FAIL chat/answer [gpt-oss:20b] (40.7s): {detail}"
+        fs = ca.parse_log(JOB["name"], log)
+        legacy = ca.MARKER.format(ca.sig_id("chat/answer [gpt-oss:20b]")) + "\n\n" + ca.failure_table(fs)
+        self.assertNotIn(ca.sig_id(fs[0].error), ca.issue_errors({"body": legacy}))
+        plan = ca.plan_alert(QueueApi(logs={1: log}, issues=[{"number": 1381, "body": legacy}]), 9, "o/r")
+        self.assertIn("Every failure is open on main already (#1381)", plan.queue_note[1])
+        self.assertEqual(plan.requeue, (1302, PR_HEAD))
+        # With markers, only the full detail's key counts.
+        marked = legacy + ca.ERROR_MARKER.format(ca.sig_id(ca.error_key("HttpError: HTTP 404")))
+        plan = ca.plan_alert(QueueApi(logs={1: log}, issues=[{"number": 1381, "body": marked}]), 9, "o/r")
+        self.assertIn("Fix the failure", plan.queue_note[1])
+        self.assertIsNone(plan.requeue)
+
     def test_summary_restating_a_lost_runner_still_requeues(self):
         """summary's Gate and verdict fails with every failed run; beside a
         lost runner it is not this pull request's failure."""
@@ -680,6 +698,45 @@ class MergeQueueTests(unittest.TestCase):
         self.assertNotIn("| summary |", plan.queue_note[1])
         self.assertEqual(plan.requeue, (1302, PR_HEAD))
 
+    def test_summary_with_its_own_error_beside_a_lost_runner_is_the_failure(self):
+        """summary's own errors (Dev-kit checks, after Gate and verdict's
+        restatement) are not a lost runner's: no "Only runners were lost",
+        no retry, and the table names summary's own error."""
+        job = {**JOB, "runner_name": "xsjstrnuc101"}
+        own = ("src/lib or src/xclbins changed by hand (not by a verified swap commit): see the changes job's "
+               "\"Check the prebuilt binaries come from CI\" step",
+               "src/ lacks binaries the dev kit assigns or builds (npu_x.xclbin) and this run staged none: "
+               "add the dev-kit source that builds them, or drop their entries",
+               "devkit-stage did not pass (failure): the dev-kit files were not staged, so the product builds "
+               "and their NPU tests did not run")
+        for error in own:
+            with self.subTest(error[:30]):
+                log = "\n".join(TS + line for line in [
+                    "##[error]a package failed to build or its tests failed",
+                    "##[error]Process completed with exit code 1.",
+                    f"##[error]{error}",
+                    "##[error]Process completed with exit code 1.",
+                ])
+                plan = ca.plan_alert(QueueApi(jobs=[job, SUMMARY], logs={1: "", 2: log}, notes={1: LOST}),
+                                     9, "o/r")
+                body = plan.queue_note[1]
+                self.assertNotIn("Only runners were lost", body)
+                self.assertIn("Fix the failure", body)
+                self.assertIn("| summary |", body)
+                self.assertIn(error[:40], body)
+                self.assertNotIn("a package failed to build", body)
+                self.assertIsNone(plan.requeue)
+
+    def test_summary_with_only_its_own_error_keeps_its_failure(self):
+        """summary failed on its own check only (no restatement) beside a
+        lost runner: it is kept as parse_log read it."""
+        job = {**JOB, "runner_name": "r1"}
+        log = TS + "##[error]devkit-static did not pass"
+        plan = ca.plan_alert(QueueApi(jobs=[job, SUMMARY], logs={1: "", 2: log}, notes={1: LOST}), 9, "o/r")
+        self.assertIn("devkit-static did not pass", plan.queue_note[1])
+        self.assertNotIn("Only runners were lost", plan.queue_note[1])
+        self.assertIsNone(plan.requeue)
+
     def test_summary_alone_is_the_failure(self):
         """Only summary failed (its gate, say): that is the entry's failure."""
         plan = ca.plan_alert(QueueApi(jobs=[SUMMARY], logs={2: SUMMARY_LOG}), 9, "o/r")
@@ -690,6 +747,7 @@ class MergeQueueTests(unittest.TestCase):
     def test_a_head_moved_since_the_run_is_not_requeued(self):
         job = {**JOB, "runner_name": "r1"}
         for name, runs in (("pushed after the run", pr_runs(created=AFTER)),
+                           ("pushed in the run's second", pr_runs(created=queue_run()["created_at"])),
                            ("pushed back to it after the run", {PR_HEAD: pr_runs(created=BEFORE)[PR_HEAD]
                                                                 + pr_runs(created=AFTER)[PR_HEAD]}),
                            ("no pull_request run on it", {})):

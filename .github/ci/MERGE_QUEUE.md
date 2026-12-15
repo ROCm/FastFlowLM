@@ -77,8 +77,8 @@ is measured on real `merge_group` runs, from P6c on. P6b only prepares.
 |---|---|---|---|---|---|---|
 | 0 | — | The preconditions below hold, all of them | owner | none | — | — |
 | 1 | P6a | Build and Test has `merge_group:`, `summary` judges it, `npu-gate` fails every fork entry closed, the push's "Merge queue provenance" step, `CI_MQ_RUNNER_LABEL`; ci-alert handles `merge_group` (on main with this runbook) | pull request | none: no `merge_group` event exists yet | 1–2 days | revert the pull request |
-| 2 | P6b | Preparation only: pick the 5 runners, write `ruleset-p6c.json` and check the live ruleset against "before", check the preconditions, announce the day. **No label, variable or ruleset change** | owner | none | — | nothing to undo |
-| 3 | P6c | One window: label the 5 runners `ci-mq` and take `sweep` off them, set `CI_MQ_RUNNER_LABEL=ci-mq`, then one ruleset PUT: the merge queue rule, `summary` required, bypass mode `pull_request` (and `require_code_owner_review: true`, if P2 has not set it). `CI_MQ_LIVE` stays unset. Answer the questions in [Q4](#what-to-verify-during-p6c-q4) | admin | every merge goes through the queue; a failing queue run removes the entry; fork entries fail at `npu-gate`; the queue's Linux and Windows NPU jobs run on the reserved runners; pull requests and pushes to main are tested as today | 1 week of exit criteria 1–7 | PUT `ruleset-p2.json`; delete `CI_MQ_RUNNER_LABEL`; give the 5 runners `sweep` back and remove `ci-mq` |
+| 2 | P6b | Preparation only: pick the 5 runners, write `ruleset-p6c.json` and check the live ruleset against "before" (or `ruleset-p2.json`), check the preconditions, announce the day. **No label, variable or ruleset change** | owner | none | — | nothing to undo |
+| 3 | P6c | One window: label the 5 runners `ci-mq` and take `sweep` off them, set `CI_MQ_RUNNER_LABEL=ci-mq`, then one ruleset PUT: the merge queue rule, `summary` required, bypass mode `pull_request` (`require_code_owner_review` is `true` already: P2 is a precondition). `CI_MQ_LIVE` stays unset. Answer the questions in [Q4](#what-to-verify-during-p6c-q4) | admin | every merge goes through the queue; a failing queue run removes the entry; fork entries fail at `npu-gate`; the queue's Linux and Windows NPU jobs run on the reserved runners; pull requests and pushes to main are tested as today | 1 week of exit criteria 1–7 | PUT `ruleset-p2.json` (code-owner review stays on); delete `CI_MQ_RUNNER_LABEL`; give the 5 runners `sweep` back and remove `ci-mq` |
 | 4 | P6d | `CI_MQ_LIVE=true` | admin | a pull request runs the variant cases on the primary variant's jobs only (the same jobs as before; test-win-hrx runs core cases only, test-win-xrt core plus os-sensitive cases); a queue-tested push to main runs no NPU test job (`CI_MQ_LIVE` plus `mq-tested`) | 2 weeks | `CI_MQ_LIVE=false` |
 
 P6c blocks every merge from its first day. If the queue itself misbehaves,
@@ -104,18 +104,19 @@ All of these are hard: if one is missing, do not start step 3.
   1. `.github/CODEOWNERS` on main, covering `.github/**` with the CI
      owners;
   2. the ruleset's `require_code_owner_review: true` (P2; today it is
-     `false`). `ruleset-p2.json` below is that change alone; the P6c body
-     keeps it `true`.
+     `false`), set by a PUT of `ruleset-p2.json` below, that change
+     alone, before step 3. P6c does not set it: its body keeps it `true`,
+     and its rollback to `ruleset-p2.json` keeps code-owner review on.
 - P6b's preparation is done: the 5 runners are chosen and online, and
   `ruleset-p6c.json` is written from the live ruleset.
 - The environment `devkit-auto-swap` (deployment branches: main only)
   holds the App's key: ci-alert's `requeue` job uses it as the auto-swap
   bot does. A required reviewer on that environment would hold every
   retry.
-- The ruleset still matches the "before" body below (or `ruleset-p2.json`
-  once P2 is done): its `updated_at` was `2026-11-23T15:57:42.740-08:00`
-  when this was written. If it moved for another reason, read it again
-  and carry that change into the bodies.
+- The live ruleset matches `ruleset-p2.json` below (P2 is done).
+  "before" is the ruleset when this was written (`updated_at`
+  `2026-11-23T15:57:42.740-08:00`). If it moved for a reason other than
+  P2, read it again and carry that change into the bodies.
 
 ## Step 2 (P6b): prepare
 
@@ -179,8 +180,8 @@ Settings, Rules, Rulesets, `main-protection`, all in one save:
 
 1. Bypass list: Repository admin, change "Always allow" to "For pull
    requests only".
-2. Pull request rule: "Require review from Code Owners" on (if P2 has not
-   done it).
+2. Pull request rule: "Require review from Code Owners" is on (P2); leave
+   it on. If it is off, stop: P2 is a precondition.
 3. "Require merge queue", with the values in the table.
 4. "Require status checks to pass": add `summary`, source GitHub Actions.
    Leave "Require branches to be up to date before merging" and "Do not
@@ -192,12 +193,11 @@ Leave every other rule as it is.
 
 A PUT replaces the whole ruleset, so each body below carries every field
 of the live one. The API has no dry run: the check before is that the live
-ruleset still equals "before" (or `ruleset-p2.json`), the check after is a
-read-back.
+ruleset still equals `ruleset-p2.json`, the check after is a read-back.
 
 ```sh
 R=repos/ROCm/FastFlowLM/rulesets/27945553
-# Dry run: the live ruleset must still be "before" or ruleset-p2.json (rules, bypass, conditions).
+# Dry run: the live ruleset must still be ruleset-p2.json (rules, bypass, conditions).
 gh api $R --jq '{updated_at, bypass_actors, conditions, rules}'
 # P6c, then read back.
 gh api --method PUT $R --input ruleset-p6c.json
@@ -236,8 +236,8 @@ only a check from Build and Test satisfies `summary`.
 }
 ```
 
-`ruleset-p2.json` (P2, once `.github/CODEOWNERS` is on main; the rollback
-of P6c): "before" with `"require_code_owner_review": true`, nothing else
+`ruleset-p2.json` (P2, once `.github/CODEOWNERS` is on main, before step 3;
+also the rollback of P6c, so a rollback keeps code-owner review on): "before" with `"require_code_owner_review": true`, nothing else
 changed.
 
 `ruleset-p6c.json` (P6c). It keeps `"require_last_push_approval": false`,
@@ -281,7 +281,7 @@ which is safe only because `npu-gate` fails every fork entry; set it to
 ```
 
 Rollback: `gh api --method PUT $R --input ruleset-p2.json` takes effect at
-once; then undo the runners (above). If `CI_MQ_LIVE` is `true` by then,
+once and keeps code-owner review on; then undo the runners (above). If `CI_MQ_LIVE` is `true` by then,
 set it to `false` first: with no queue, no push is queue-tested and every
 push runs its NPU tests anyway, but pull requests would stay narrowed.
 Turning the queue off drops the
