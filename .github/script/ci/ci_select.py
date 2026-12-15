@@ -785,7 +785,8 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         d.reach_hipep(f"{gpu_code[0]}: oga-hipep backend, which Test Windows HIPEP tests")
     tagged = [f for f in code if "hipep" in matches[f].tags]
     if tagged:
-        d.reach_hipep(f"{tagged[0]}: on the oga-hipep path, which Test Windows HIPEP tests")
+        # changes.py HIPEP_SHARED: shared code alone gives the HIPEP smoke test (hipep_smoke)
+        d.reach_hipep(f"{tagged[0]}: on the oga-hipep path, which Test Windows HIPEP tests", full=False)
 
     changes.add_catalog_files(d, code, git, head_catalog_text, head_catalog)
     changes.drop_unlisted_families(d, head_catalog)
