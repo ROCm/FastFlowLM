@@ -454,7 +454,10 @@ class Plumbing(unittest.TestCase):
         """CI_MQ_LIVE from the repository variable, off unless it is "true"; os on
         Windows XRT, runtime on Linux HRX, the primary variant on Linux XRT and,
         for the oga-hipep backend no other job runs, on Windows HIPEP."""
-        self.assertIn("\nenv:\n  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}\n", self.workflow)
+        # Never in a merge queue entry's run, which runs the variant cases
+        # on every job (test_merge_queue.py evaluates it per event).
+        self.assertIn("\nenv:\n  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && github.event_name != 'merge_group' }}\n",
+                      self.workflow)
         # The rollback switch: on unless the variable says off; a release runs every case.
         self.assertIn("\n  FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}\n",
                       self.workflow)

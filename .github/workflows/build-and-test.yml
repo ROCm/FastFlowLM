@@ -253,10 +253,12 @@ concurrency:
 
 # Whether the merge queue is live (repository variable; unset is false). Until
 # it is, the pr tier runs the variant cases on every NPU job; after, on the
-# primary variant's only (npu_test/harness.py). An environment variable, so
-# the npu-test action, which cannot read vars, sees it. The summary job's
+# primary variant's only (npu_test/harness.py). A merge queue entry's run
+# (merge_group) is where the rest run, so there it is always false: every
+# job runs the variant cases. An environment variable, so the npu-test
+# action, which cannot read vars, sees it. The summary job's
 # merge_reports.py checks the suite time budgets (.github/ci/budgets.yml)
-# only once it is live.
+# only where it is true.
 #
 # FLM_CASE_TIERS is the case tiers' rollback switch (repository variable;
 # unset is on): "off" runs every case on the pr tier too, as before the
@@ -266,7 +268,7 @@ concurrency:
 # A release (release.yml) always runs every case: it runs the pr tier, and
 # nothing yet holds it for a green nightly that ran the full cases.
 env:
-  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}
+  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && github.event_name != 'merge_group' }}
   FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}
 
 jobs:
@@ -2382,9 +2384,13 @@ jobs:
 
   # ── Summary ──────────────────────────────────────────────────────────────
 
-  # On a gated run (pull requests), make summary the one required check: a
-  # test job skipped because npu-gate failed or npu-approve was rejected
-  # reports "skipped", which branch protection counts as passing.
+  # On a gated run (pull requests and merge queue entries), make summary the
+  # one required check: a test job skipped because npu-gate failed or
+  # npu-approve was rejected reports "skipped", which branch protection
+  # counts as passing. A merge queue entry's run is judged as a pull
+  # request's (the queue merges only on its pass). A push to main is not
+  # judged: it only reports, so the NPU test jobs it skips once CI_MQ_LIVE
+  # is true (skipped counts as passed in the verdict) cannot fail it.
   summary:
     needs:
       - changes
@@ -2488,9 +2494,12 @@ jobs:
 
       # Fails a gated run whose NPU jobs did not get to run (gate failed or
       # approval rejected) or whose packages did not pass, so the skipped test
-      # jobs cannot pass as green. Ungated runs only report the verdict.
+      # jobs cannot pass as green: a pull request, a merge queue entry and a
+      # gated dispatch. Ungated runs only report the verdict.
       - name: Gate and verdict
-        if: github.event_name == 'pull_request' || needs.npu-gate.result != 'skipped'
+        if: >-
+          github.event_name == 'pull_request' || github.event_name == 'merge_group'
+          || needs.npu-gate.result != 'skipped'
         env:
           GATE: ${{ needs.npu-gate.result }}
           APPROVE: ${{ needs.npu-approve.result }}
@@ -2501,7 +2510,10 @@ jobs:
           STAGED: ${{ needs.devkit-stage.outputs.staged }}
         run: |
           echo "npu-gate: ${GATE} (trusted: ${TRUSTED}); npu-approve: ${APPROVE}; xrt: ${XRT_OK}; hrx: ${HRX_OK}"
-          case "${GATE}" in success) ;; *) echo "::error::npu-gate did not succeed"; exit 1 ;; esac
+          case "${GATE}" in
+            success) ;;
+            *) echo "::error::npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's change to .github/)"; exit 1 ;;
+          esac
           # A missing approval fails only when some NPU job needed it: a
           # dev-kit pull request that staged nothing runs none (npu-approve
           # asks before that is known). Dev-kit checks fails a staged run
@@ -2586,11 +2598,15 @@ jobs:
       # the gate held them, which the checks above already report). The
       # dev-kit full refresh is checked the same way. A verified swap commit
       # (swap-verified) requests no build or staging, so only changes and
-      # devkit-static count for it. Other runs only show the dev-kit jobs'
-      # own results: the dev kit ships in no package, so it does not hold up
-      # a release.
+      # devkit-static count for it. A merge queue entry is checked the same
+      # way: it builds and stages no dev-kit file, so changes and
+      # devkit-static (whose catalog rules allow no pending binary there)
+      # are what count. Other runs only show the dev-kit jobs' own results:
+      # the dev kit ships in no package, so it does not hold up a release.
       - name: Dev-kit checks
-        if: ${{ !cancelled() && (github.event_name == 'pull_request' || needs.changes.outputs.devkit-full-refresh == 'true') }}
+        if: >-
+          ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group'
+          || needs.changes.outputs.devkit-full-refresh == 'true') }}
         env:
           CHANGES: ${{ needs.changes.result }}
           SWAP_VERIFIED: ${{ needs.changes.outputs.swap-verified }}
