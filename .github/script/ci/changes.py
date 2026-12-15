@@ -561,6 +561,15 @@ MSI_INPUTS = re.compile(
 # openai_usage for the usage script.
 API_TEST_MODULE = re.compile(r"^src/test/(?:openai_api_test/(test_\w+)|(openai_usage)/test_usage_contract)\.py$")
 
+
+def add_api_modules(d, files: list) -> None:
+    """d.api_modules from the changed files (ci_select.py calls it too)."""
+    d.api_modules = sorted({next(g for g in m.groups() if g)
+                            for m in map(API_TEST_MODULE.match, files) if m})
+    if d.api_modules:
+        d.reasons.append(f"API test module(s) {', '.join(d.api_modules)} changed -> the api suite "
+                         "runs every case of theirs but the manual ones")
+
 # The dev-kit engines (flm-dev-kit/FLM_DLL/detail/<engine>) and what they
 # serve: engine -> families, models, uses (the engines whose code it
 # compiles), plus the shared detail/ units. ENGINES below maps the product's
@@ -2099,11 +2108,7 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.msi = bool(msi)
         if msi:
             d.reasons.append(f"{msi[0]}: an MSI input -> a pull request smoke-tests its MSI")
-        d.api_modules = sorted({next(g for g in m.groups() if g)
-                                for m in map(API_TEST_MODULE.match, files) if m})
-        if d.api_modules:
-            d.reasons.append(f"API test module(s) {', '.join(d.api_modules)} changed -> the api suite "
-                             "runs every case of theirs but the manual ones")
+        add_api_modules(d, files)
     if files is None or "dll" not in d.devkit_areas:
         return d
     pin = [f for f in files if HRX_PIN.match(f) and not is_non_code(f)]

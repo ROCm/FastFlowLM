@@ -578,6 +578,7 @@ def decide(files: Optional[list], manifest: Manifest, git: Optional[changes.Git]
         d.msi = bool(msi)
         if msi:
             d.reasons.append(f"{msi[0]}: an MSI input -> a pull request smoke-tests its MSI")
+        changes.add_api_modules(d, files)
     if files is None or "dll" not in d.devkit_areas:
         return d
     pin = [f for f in files if "hrx-pin" in matches[f].tags and matches[f].cls != "docs"]
