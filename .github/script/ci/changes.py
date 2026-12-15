@@ -1234,6 +1234,18 @@ TEST_SCOPES = (
 )
 
 
+def gpu_suite_test(path: str) -> bool:
+    """Whether path tests a suite Test Windows HIPEP runs (TEST_SCOPES,
+    GPU_SUITES; not the model-extension tests): such a file runs the whole
+    GPU panel, not the HIPEP smoke test. ci_select.py asks it too."""
+    for pattern, names in TEST_SCOPES:
+        m = re.match(pattern, path)
+        if m:
+            scope = names if names is not None else {m.group(1)}
+            return bool(scope & GPU_SUITES) and not EXTENSION_TESTS.match(path)
+    return False
+
+
 # Catalog labels ("label") that mark a model no chat suite tests, and the suite
 # that tests it: decision models answer /v1/systemone only (the decision
 # suite), embedding models /v1/embeddings, and transcription models (Whisper,

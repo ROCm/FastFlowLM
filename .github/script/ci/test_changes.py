@@ -713,6 +713,16 @@ class HipepSmoke(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertEqual(self.out("src/server/rest_handler.cpp", event=event)["hipep_smoke"], "")
 
+    def test_gpu_suite_tests_run_the_whole_panel(self):
+        # The harness and the tests of a suite Test Windows HIPEP runs, even on its shared path.
+        for path in (".github/script/npu_test/console.py", ".github/script/npu_test/assets/test_image1.jpg",
+                     ".github/script/npu_test/suites/shutdown.py"):
+            with self.subTest(path=path):
+                self.assertTrue(changes.gpu_suite_test(path))
+                out = self.out(path)
+                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+        self.assertFalse(changes.gpu_suite_test("src/server/rest_handler.cpp"))
+
     def test_no_hipep_no_smoke(self):
         out = self.out("src/lib/xrt/lfm3_npu.dll")
         self.assertEqual((out["hipep"], out["hipep_smoke"]), ("false", ""))
