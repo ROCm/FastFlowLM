@@ -678,13 +678,26 @@ class ApiCaseSelection(unittest.TestCase):
 
     def test_the_summary_counts_manual_cases_apart(self) -> None:
         from npu_test import harness
+
+        def row(case: str, tier: str, model: str = "m:1b") -> dict:
+            return {"suite": "api", "case": case, "model": model, "tier": tier}
+
         report = {"label": "l", "tier": "full", "flm_version": "v", "suites": ["api"], "seconds": 60,
                   "counts": {"pass": 1, "fail": 0, "warn": 0, "skip": 0}, "results": [],
-                  "deselected": [{"tier": "manual"}, {"tier": "manual"}, {"tier": "full"}]}
+                  "deselected": [row("a", "manual"), row("b", "manual"), row("c", "full")]}
         self.assertIn("1 cases left to another tier and 2 manual cases no CI job runs (results.json",
                       harness.render_markdown(report))
         report["deselected"] = report["deselected"][:2]
         self.assertIn(" 2 manual cases no CI job runs (results.json", harness.render_markdown(report))
+        # deselected has a row per model; the summary counts distinct cases
+        # (a 3-model HIPEP job read "18 ... and 39 manual" for 6 + 13).
+        report["deselected"] = [row(c, t, m) for m in ("m:1b", "n:2b", "o:3b")
+                                for c, t in (("a", "manual"), ("b", "manual"), ("c", "full"))]
+        self.assertIn(" 1 cases left to another tier and 2 manual cases no CI job runs (results.json",
+                      harness.render_markdown(report))
+        # The same case name in two suites is two cases.
+        report["deselected"] = [row("c", "full"), {**row("c", "full"), "suite": "chat"}]
+        self.assertIn(" 2 cases left to another tier (results.json", harness.render_markdown(report))
 
     def test_the_nightly_measures_device_load_on_windows_xrt_and_hipep(self) -> None:
         """The #1160 guard (test_device_load.activity_belongs_to_the_serving_process)
