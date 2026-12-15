@@ -365,7 +365,11 @@ parakeet_tdt_enc_npu::parakeet_tdt_enc_npu(npu_xclbin_manager* npu, const std::s
     I.ctx_b.resize((size_t)max_frames * D);
 }
 
-parakeet_tdt_enc_npu::~parakeet_tdt_enc_npu() = default;
+parakeet_tdt_enc_npu::~parakeet_tdt_enc_npu() {
+#if !defined(FLM_USE_HRX)
+    parakeet_tdt_drop_parked_run(impl_->stuck_cmd, "encoder");
+#endif
+}
 
 const parakeet_tdt_enc_npu::timing& parakeet_tdt_enc_npu::last_timing() const { return impl_->t; }
 
