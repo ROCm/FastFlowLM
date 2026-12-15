@@ -23,7 +23,7 @@ assignment in src/ (tests excepted) is checked:
 Prints "check_sampler_defaults: error: <path>:<line>: <why>: <text>" per hit
 and exits 1 when there is one.
 
-Standard library and git only. Run by build-and-test.yml's changes job on
+Standard library and git only. Run by build-and-test.yml's ci-checks job on
 every event; its tests are test_check_sampler_defaults.py.
 """
 
