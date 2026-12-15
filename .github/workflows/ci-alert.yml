@@ -105,7 +105,6 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id || inputs.run }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run && '--dry-run' || '' }}
         run: |
-          set -o pipefail
           python3 .github/script/ci/ci_alert.py --repo "${GITHUB_REPOSITORY}" --run "${RUN_ID}" ${DRY_RUN} \
             --github-output | tee -a "${GITHUB_STEP_SUMMARY}"
 
