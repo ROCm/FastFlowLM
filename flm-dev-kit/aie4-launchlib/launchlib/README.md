@@ -20,7 +20,8 @@ launch::Result r = launch::build(list, seqs);              // r.elf, r.packets, 
 
 The host starts `r.kernel_names[i]` (`main:<name>`) with the arguments A, B and C.
 For the packets transport, argument 3 is `r.packets`.
-A full host program is `../pm_runtime_load_singletile/host_test/test.cpp`.
+Full host programs: `../include/npu_utils/npu_utils.hpp` (FLM's runtime on top of launchlib)
+and the ops' tests, `../std_ops/<op>/host/test_*.cpp`.
 
 **Requirements**
 
@@ -612,8 +613,7 @@ Example: a `warm` kernel after a `chain_start` that wrote a different app gives 
 | Where | What | Requirements |
 |---|---|---|
 | `make test` (this folder) | `gen_hw.py --check`: the hardware table is current. `test_elf_ref.cpp` (only with `libaiebu.a`): `write_elf` = aiebu, byte for byte, on random programs. `test_elf.*`: the ELF has the instances in name order, no `.dump`, and each page decodes to the ops that went in. `test_img.*`: core ELF -> `.img` and the C++ reader. `test_manifest.py`: the manifest and the route table. `test_tile.cpp`: the tile addresses. `test_rt.cpp`: `Rt` and the element size. `test_no_compile.py`: wrong uses of `tile.hpp`, `rt.hpp` and `config.hpp` do not compile. `test_packets.cpp`: `PacketStream`, `PacketBuf`. `test_config.cpp`: C++ list = JSON list, errors. | XRT (`libaiebu.a`) for `test_elf_ref` only; skipped without it |
-| `../pm_runtime_load_singletile/host_test/checks` (`make package`) | Each register of the CDO of each design has a class. Each C++ runtime sequence is equal to the control code of `aiecc`. `make_package.py` compares the core images with the elfs CDO. | The 3 designs |
-| `make test` in `host_test` | The host program makes the ELF in memory, loads it, and runs each kernel on the device. | The device |
+| `make -C ../std_ops/<op> test` | `make_package.py` builds the op's package (CDO, core images, manifest); the test makes the ELF in memory, loads it, and runs the op on the device against the CPU. | The AIE toolchain (`../MLIR_AIE_SETUP.md`) and the device |
 
 ---
 
@@ -625,8 +625,7 @@ Example: a `warm` kernel after a `chain_start` that wrote a different app gives 
 - **A check of the launch order in the ELF.** The host must keep the order.
 - **The time of each part** of the 50 &micro;s (`SAVE_TIMESTAMPS`).
 - **Debug options.** The first version had options: packets to one tile only, answer-only streams, a kernel with only the barrier.
-  These options found the two hangs of section 8. They are removed. The backup of that version is
-  `<work>/backup_pm_runtime_load_singletile_before_restructure_2026-10-21.tar.gz`.
+  These options found the two hangs of section 8. They are removed.
 
 ---
 

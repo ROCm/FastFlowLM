@@ -5,7 +5,7 @@
 //
 // The Makefile compiles this file once a size: QWEN3_5VL_SIZE (2, 4) picks the
 // spec's numbers, QWEN3_5VL_NAMESPACE (qwen3_5vl_2b, qwen3_5vl_4b) the namespace,
-// and the include path that size's op packages (pkg/common + pkg/<size>). The two
+// and the include path that size's op packages (ops/common + ops/<size>). The two
 // sizes' ops share names and namespaces: each size's engine and ops live in its
 // own namespace, so they never meet in the link.
 // The engine's modules:

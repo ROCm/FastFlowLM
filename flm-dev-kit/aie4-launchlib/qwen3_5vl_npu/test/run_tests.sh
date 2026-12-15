@@ -11,7 +11,7 @@ case $size in
 esac
 [ -n "$MODEL_DIR" ] || { echo "set MODEL_DIR to the Qwen3.5-${size^^} model folder"; exit 2; }
 T=$E/test
-OUT=${OUT:-$E/../../../build/qwen3_5vl_npu/test_logs}
+OUT=${OUT:-$E/../build/qwen3_5vl_npu/test_logs}
 mkdir -p "$OUT"
 # The three test images (448 x 448, 320 x 576, 128 x 128) as pixel rows; make_image.py needs numpy and Pillow.
 [ -f "$OUT/pixels.bin" ] || IOUT=$OUT/pixels python3 -I "$T/make_image.py" || exit 1

@@ -32,8 +32,8 @@ package and hands the op a metadata object.
                       <program>/ (mlir, aiecc), work/, test_*.exe
 <op>/<tag>/build/pkg/<pkg>/ the op's package: <program>/ (what launchlib reads: init.cdo, the
                       cores at both banks, manifest) and include/ (<op>_seq.hpp, the params
-                      headers); the engine's `make copy` takes every <op>/<tag>/build/pkg/<pkg>
-                      into its pkg/. build/pkg/ is the tests' package root: a TEST_OPS
+                      headers); the engine's `make copy` builds each op it needs in its own
+                      build folder and copies the programs into FastFlowLM. build/pkg/ is the tests' package root: a TEST_OPS
                       op there is a link to the build/pkg/<test_op> of its variant folder
 include/              what the tests share: cpu_ref (cpux, the CPU reference), qwen_model
                       (bind.hpp is in aie4-launchlib/include/npu_utils, q4k_chunk.hpp in .../q4nx)
@@ -107,10 +107,9 @@ builds each such op with that config (see the engine Makefile).
 ### Windows
 
 There is no AIE toolchain on Windows: the kernels and images are not built
-there. The programs are the engine's prebuilt packages,
-`FLM_DLL/detail/aie_next/qwen3_6_moe_npu/pkg` (`PREBUILT_PKG`, refreshed and
-committed from Linux by the engine's `make copy`); only the tests' hosts are
-built, with MSVC (`makefiles/windows.mk`). GNU make from PowerShell, as the
+there, and no package is committed. Build the packages on Linux and pass their
+root as `PREBUILT_PKG` (one folder with `<op>/<program>/` and `<op>/include/`);
+only the tests' hosts are built, with MSVC (`makefiles/windows.mk`). GNU make from PowerShell, as the
 engine DLL is built (XRT headers, `xrt_coreutil.lib` and aiebu under `C:/dev`):
 
 ```powershell

@@ -48,8 +48,12 @@ flm-dev-kit/
 │   └── host_common/         shared host-side C++ (buffer.hpp, npu_utils, aiebu headers)
 ├── FLM_Q4NX_Converter/      GGUF/safetensors → Q4NX (Python, pinned requirements.txt)
 ├── FLM_Pybind/SmolVLA/      pybind11 module for the SmolVLA policy
-└── aie2p-launchlib/         EXPERIMENTAL app switching inside one AIE2P hw_context; nothing
-                             else in the dev kit links it. Needs MLIR_AIE_DIR.
+├── aie2p-launchlib/         EXPERIMENTAL app switching inside one AIE2P hw_context; nothing
+│                            else in the dev kit links it. Needs MLIR_AIE_DIR.
+└── aie4-launchlib/          aie4 (npu3): launchlib, include/npu_utils, std_ops, qwen3_5vl_npu.
+                             Public mlir-aie + Peano wheels (MLIR_AIE_SETUP.md); no compiled
+                             file in git: `make copy` builds the ops and copies the images into
+                             ../src/xclbins/images. Output names keep flm's aie_next/dev04.
 ```
 
 The aiebu libraries are not in the dev kit: XRT builds link FastFlowLM's `../src/lib/xrt/libaiebu.a`
@@ -95,6 +99,8 @@ from anywhere else.
 | `python convert.py -i model.gguf -o out/` | `model.q4nx`; `-t {language,vision,audio}`, `-f <arch>`, `-e <safetensors>`; `--help` for the rest | minutes |
 | `cd FLM_Pybind/SmolVLA && make` / `make python` | `run.exe` / `smolvla_npu*.so`; then `python verify_smolvla.py --steps 8` | minutes |
 | `make -C aie2p-launchlib/launchlib test` | launchlib host unit tests (no NPU; needs a precompiled package, see that Makefile) | minutes |
+| `make -C aie4-launchlib/launchlib test` | aie4 launchlib host unit tests (no NPU) | minutes |
+| `make -C aie4-launchlib/qwen3_5vl_npu copy` | aie4 op packages (Linux, `~/setup.sh`) → images in `../src/xclbins/images` | tens of minutes |
 
 Kernel makefiles add `-j8` (`makefiles/common.mk`) unless `-j` is set. Test hosts find models the way
 `flm` does (`$FLM_MODEL_PATH/models/<model>`, else `~/.config/flm/models/<model>`) and reference data in
@@ -106,7 +112,8 @@ Kernel makefiles add `-j8` (`makefiles/common.mk`) unless `-j` is set. Test host
   PASSED / FAILED; others need reference data from `$FLM_REFERENCE_DIR`.
 - `FLM_DLL/detail/minicpm_{v_4_7,ocr}_npu/host_ref/run_gate.sh <model_dir> <xclbin_dir>`: the NPU build
   of the engine scored against its all-host build.
-- `aie2p-launchlib/launchlib` (`make test`) and `FLM_Pybind/SmolVLA` (`test_smolvla_*.py`).
+- `aie2p-launchlib/launchlib` and `aie4-launchlib/launchlib` (`make test`), `FLM_Pybind/SmolVLA`
+  (`test_smolvla_*.py`), and the aie4 ops (`make -C aie4-launchlib/std_ops/<op> test`, NPU).
 
 Engines and kernels are otherwise validated by running the model in `flm` and comparing outputs and
 accuracy. Do not invent a `make test` or claim tests pass.

@@ -14,6 +14,7 @@ The sources behind FastFlowLM's NPU support, for building and changing the parts
 | [`FLM_Q4NX_Converter/`](FLM_Q4NX_Converter/README.md) | the **weight converter**: GGUF (or safetensors) → `model.q4nx` |
 | `FLM_Pybind/SmolVLA/` | a Python module for the SmolVLA robot policy |
 | `aie2p-launchlib/` | an experimental library for switching apps inside one NPU context |
+| [`aie4-launchlib/`](aie4-launchlib/README.md) | aie4 (npu3): the launch library, npu_utils, the ops and the Qwen3.5-2B / 4B engine; `make copy` puts the images into FastFlowLM |
 
 A model needs three matching parts: its `model.q4nx` weights, its `.xclbin` kernels, and its engine
 library. Nothing checks that they belong together. A mismatch gives wrong output or a hang, not an
