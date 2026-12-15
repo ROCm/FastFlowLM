@@ -652,6 +652,25 @@ class ApiCaseSelection(unittest.TestCase):
             with self.subTest(tier=tier, label=label):
                 self.assertEqual(api.device_load_env(_ctx(tier=tier, label=label, plan=plan), model), env)
 
+    def test_a_pull_request_that_changes_the_device_load_module_measures_it(self) -> None:
+        """A pull request that changes test_device_load.py runs the #1160 guard
+        (every case of a changed module), so its Windows XRT and HIPEP jobs get
+        FLM_TEST_DEVICE_LOAD too; another changed module does not."""
+        plan = SimpleNamespace(model=lambda m: SimpleNamespace(
+            backend="oga-hipep" if "hipep" in m else "flm"))
+        for modules, label, model, env in (
+            (["test_device_load"], "windows-xrt", "qwen3:0.6b", {"FLM_TEST_DEVICE_LOAD": "npu"}),
+            (["test_x", "test_device_load"], "windows-hipep-npu-runners", "qwen3.8-oga-hipep:27b",
+             {"FLM_TEST_DEVICE_LOAD": "gpu"}),
+            (["test_device_load"], "linux-xrt-portable", "qwen3:0.6b", {}),
+            (["test_device_load"], "windows-hrx", "qwen3:0.6b", {}),
+            (["test_connections"], "windows-xrt", "qwen3:0.6b", {}),
+            ([], "windows-xrt", "qwen3:0.6b", {}),
+        ):
+            with self.subTest(modules=modules, label=label):
+                ctx = _ctx(tier="pr", label=label, plan=plan, api_modules=modules)
+                self.assertEqual(api.device_load_env(ctx, model), env)
+
 
 class ApiModulesPlumbing(unittest.TestCase):
     """changes.py api_modules reaches the api suite as ctx.api_modules: the

@@ -265,16 +265,21 @@ def deselect(ctx, model: str, every_case: dict[str, str] | None,
 # test_device_load.activity_belongs_to_the_serving_process (the #1160 guard)
 # needs FLM_TEST_DEVICE_LOAD naming the device the model runs on, on a
 # Windows host whose counters report per-process use: the nightly's Windows
-# XRT and Windows HIPEP jobs. It is a full case, so only the nightly gets the
-# variable; a pull request's Windows XRT job runs the case (sensitive os) to
-# a skip, as before.
+# XRT and Windows HIPEP jobs. It is a full case, so the nightly gets the
+# variable, and so does a pull request that changes test_device_load.py (it
+# runs every case of the module); any other pull request's Windows XRT job
+# runs the case (sensitive os) to a skip, as before.
 DEVICE_LOAD_LABELS = ("windows-xrt", "windows-hipep")
+DEVICE_LOAD_MODULE = "test_device_load"
 
 
 def device_load_env(ctx, model: str) -> dict[str, str]:
-    """FLM_TEST_DEVICE_LOAD for model on a nightly job that can measure it, else nothing."""
+    """FLM_TEST_DEVICE_LOAD for model on a job that can measure it and runs the
+    guard (the nightly, or a pull request that changes its module), else nothing."""
     label = getattr(ctx, "label", "") or ""
-    if getattr(ctx, "tier", None) != "full" or not label.startswith(DEVICE_LOAD_LABELS):
+    runs_it = (getattr(ctx, "tier", None) == "full"
+               or DEVICE_LOAD_MODULE in (getattr(ctx, "api_modules", None) or []))
+    if not runs_it or not label.startswith(DEVICE_LOAD_LABELS):
         return {}
     backend = getattr(ctx.plan.model(model), "backend", "") or ""
     return {"FLM_TEST_DEVICE_LOAD": "gpu" if backend in GPU_BACKENDS else "npu"}
