@@ -94,10 +94,12 @@ PR_CHAT = {
 # Whisper models: whisper-v3 (large-v3 turbo) and whisper (the original sizes,
 # whisper:medium). Same set as flm::is_whisper_family in the app.
 WHISPER_FAMILIES = {"whisper-v3", "whisper"}
-TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2", "parakeet-tdt-v2"}
-# Transcription families that know English only: the asr suite forces no other
-# language on them (it still sends every clip and checks that 'xx' is refused).
-ENGLISH_ONLY_FAMILIES = {"parakeet-tdt-v2"}
+TRANSCRIBE_FAMILIES = WHISPER_FAMILIES | {"cohere-transcribe2", "parakeet-tdt-v2", "parakeet-tdt-v3"}
+# Transcription families the asr suite tests in English only: it sends their
+# English clips, forces no other language and checks that 'xx' is refused.
+# parakeet-tdt-v2 knows English only; parakeet-tdt-v3 knows 25 European
+# languages (no ar, ja or zh), and its run is kept short.
+ENGLISH_ONLY_FAMILIES = {"parakeet-tdt-v2", "parakeet-tdt-v3"}
 
 # Reranking models: served alone and tested through /v1/rerank by the rerank suite.
 RERANK_FAMILIES = {"qwen3-reranker"}

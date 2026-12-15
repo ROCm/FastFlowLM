@@ -445,8 +445,8 @@ switches:
     owner: zaneni6
   # A pull request no package is built from tests main's packages (changes
   # build: false; build-and-test.yml "Find main's packages"); "off" builds
-  # its own, as before. activated is a placeholder: move it, observe_until
-  # and delete_by to the day this merges (+14, +28 days).
+  # its own, as before. Merged on 2026-12-15 with the variable off; turned
+  # on with the canary #1432 (passed: run 49448963274).
   CI_REUSE_MAIN_PACKAGES:
     values: ["off", "on"]
     default: "off"
@@ -463,8 +463,9 @@ switches:
     observe_until: null
     delete_by: null
     # Not a dual path until the merge queue goes live: "false" keeps today's
-    # pull request coverage.
-    note: "dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    # pull request coverage. What "true" changes is in build-and-test.yml
+    # ("Merge queue" at the top); test_merge_queue.py holds it per event.
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job; a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
     owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.
@@ -475,3 +476,4 @@ variables:
   AUTO_LABEL_LIVE: "lets the issue labeller (auto-label.yml) write labels; outside Build and Test"
   AUTO_LABEL_MODEL: "the model the issue labeller asks; a setting"
   DEVKIT_AUTO_SWAP_MERGE_METHOD: "how devkit-auto-swap.yml merges a swap commit; a setting"
+  CI_MQ_RUNNER_LABEL: "the runner label a merge queue entry's Linux and Windows NPU test jobs ask for instead of sweep (ci-mq: the reserved runners); a tuning knob, unset until those runners carry it, and they carry it (and drop sweep) no earlier than the day the queue is required: nothing else asks for ci-mq"
