@@ -1850,9 +1850,11 @@ jobs:
           backend: oga-hipep
           max-model-gb: ${{ matrix.max-model-gb }}
           api-modules: ${{ needs.changes.outputs.api-modules }}
-          # The primary variant of its backend: no other job runs oga-hipep, so
+          # Primary for the oga-hipep backend: no other job runs oga-hipep, so
           # once the merge queue is live (CI_MQ_LIVE) it still runs the variant
           # cases, among them the backend's cancel paths (test_connections).
+          # This is on the matrix, so both HIPEP machine kinds (stx-halo when
+          # it runs, and npu-runners) are primary; that is intended.
           primary-variant: "true"
 
   test-win-hrx:
