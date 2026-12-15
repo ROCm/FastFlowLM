@@ -1023,7 +1023,12 @@ void hc_combine(float* res, const float* out, const float* inj, int T) {
 }
 
 /// \brief res16::hc_mix with the pass's profile laps
-__attribute__((noinline)) void hc_mix16(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bool ffn,
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void hc_mix16(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bool ffn,
                                         mm_backend* mm, const float* cout, const float* cinj, int done = 0,
                                         std::vector<float>* rinv_done = nullptr) {
     sub_prof& sp = sub(T);
