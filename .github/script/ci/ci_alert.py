@@ -127,7 +127,7 @@ ERROR_MARKER_RE = re.compile(r"<!-- ci-alert-error:([0-9a-f]{16}) -->")
 SUMMARY_JOB = "summary"
 # What summary's "Gate and verdict" says when another job failed.
 SUMMARY_RESTATEMENT = "a package failed to build or its tests failed"
-REPO =re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 LOG_LIMIT = 32 * 1024 * 1024
 CHUNK = 1 << 20
 MAX_BODY = 60000
