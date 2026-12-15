@@ -180,8 +180,10 @@ class Signatures(unittest.TestCase):
 
 class FakeApi:
     def __init__(self, *, run, jobs, logs, notes=None, pulls=None, runs=None,
-                 runs_for_sha=None, commits=None, issues=None):
+                 runs_for_sha=None, commits=None, issues=None, run_jobs=None):
         self._run, self._jobs, self._logs = run, jobs, logs
+        # Another run's jobs (by run id), e.g. a merge_group run's summary.
+        self._run_jobs = run_jobs or {}
         self._notes, self._pulls = notes or {}, pulls or {}
         self._runs, self._runs_for_sha = runs or [], runs_for_sha or {}
         self._commits, self._issues = commits or {}, issues or []
@@ -190,7 +192,7 @@ class FakeApi:
         return self._run
 
     def jobs(self, run_id):
-        return self._jobs
+        return self._run_jobs.get(str(run_id), self._jobs)
 
     def check_annotations(self, job_id):
         return self._notes.get(job_id, [])
@@ -474,6 +476,22 @@ PR_HEAD = "c" * 40       # #1302's head
 # commit of the entry ahead, not main.
 QUEUE_BRANCH = f"gh-readonly-queue/main/pr-1302-{AHEAD}"
 QUEUE_RULE = {"type": "merge_queue", "parameters": {"merge_method": "SQUASH"}}
+# The run of a pull request's head: before the merge_group run (queue_run,
+# created 17:45) when the head is the one the queue had, after it when a
+# push moved the head since.
+BEFORE, AFTER = "2026-12-11T17:00:00Z", "2026-12-11T18:30:00Z"
+# Build and Test's summary job on a merge_group run, failed because another
+# job failed: "Gate and verdict" says so in a line ci_alert does not drop.
+SUMMARY = {"id": 2, "name": "summary", "conclusion": "failure", "html_url": "https://x/job/2"}
+SUMMARY_LOG = "\n".join(TS + line for line in [
+    "##[error]a package failed to build or its tests failed",
+    "##[error]Process completed with exit code 1.",
+])
+
+
+def pr_runs(head=PR_HEAD, created=BEFORE):
+    """runs_for_sha: the head's pull_request run of Build and Test."""
+    return {head: [{"event": "pull_request", "head_sha": head, "created_at": created}]}
 
 
 def queue_run(conclusion="failure"):
@@ -518,8 +536,9 @@ class QueueApi(RecordingApi):
         kw.setdefault("run", queue_run())
         kw.setdefault("jobs", [JOB])
         kw.setdefault("logs", {1: NPU_LOG})
+        kw.setdefault("runs_for_sha", pr_runs())
         super().__init__(**kw)
-        self.state = {"state": "OPEN", "merged": False, "isCrossRepository": False, "headRefOid": PR_HEAD,
+        self.state ={"state": "OPEN", "merged": False, "isCrossRepository": False, "headRefOid": PR_HEAD,
                       "isInMergeQueue": False, "mergeQueueEntry": None, **(state or {})}
         self.comments, self.ahead_merged = list(comments), ahead_merged
 
@@ -604,10 +623,19 @@ class MergeQueueTests(unittest.TestCase):
         self.assertIn("Add it to the queue again.", plan.queue_note[1])
         self.assertIsNone(plan.requeue)
 
+    # NPU_LOG's failures: the issue each is open under on main, and its error.
+    OPEN_ON_MAIN = (("api/test_reasoning [lfm2.5-tk:1.2b]", "raw marker '</think>' leaked"),
+                    ("chat/answer [gpt-oss:20b]", "HttpError: HTTP 500"),
+                    ("api/openai_api_test [qwen3.6-oga-hipep:27b]", "run_all.py killed: timed out"))
+
+    def open_issues(self, errors=None):
+        """Issues as issue_body() opens them: the signature's marker and the error's."""
+        return [{"number": 70 + i, "body": ca.MARKER.format(ca.sig_id(sig))
+                 + ca.ERROR_MARKER.format(ca.sig_id(ca.error_key((errors or {}).get(sig, err))))}
+                for i, (sig, err) in enumerate(self.OPEN_ON_MAIN)]
+
     def test_failures_open_on_main_are_marked(self):
-        issues = [{"number": 70 + i, "body": ca.MARKER.format(ca.sig_id(sig))}
-                  for i, sig in enumerate(["api/test_reasoning [lfm2.5-tk:1.2b]", "chat/answer [gpt-oss:20b]",
-                                           "api/openai_api_test [qwen3.6-oga-hipep:27b]"])]
+        issues = self.open_issues()
         plan = ca.plan_alert(QueueApi(issues=issues), 9, "o/r")
         self.assertIn("Every failure is open on main already (#70, #71, #72)", plan.queue_note[1])
         self.assertIn("CI alert adds it to the queue again (once for this head)", plan.queue_note[1])
@@ -615,6 +643,63 @@ class MergeQueueTests(unittest.TestCase):
         plan = ca.plan_alert(QueueApi(issues=issues[:1]), 9, "o/r")
         self.assertIn("some failures are open on main already (#70)", plan.queue_note[1])
         self.assertIsNone(plan.requeue)
+
+    def test_open_on_main_needs_the_same_error(self):
+        """The case is open on main, but with another error: this pull
+        request may have broken it, so it is its own failure."""
+        issues = self.open_issues({"chat/answer [gpt-oss:20b]": "HttpError: HTTP 404: model not found"})
+        plan = ca.plan_alert(QueueApi(issues=issues), 9, "o/r")
+        self.assertIn("some failures are open on main already (#70, #72)", plan.queue_note[1])
+        self.assertIn("Fix the failure", plan.queue_note[1])
+        self.assertIsNone(plan.requeue)
+
+    def test_issue_body_names_its_errors(self):
+        fs = ca.parse_log("Test Linux XRT portable", NPU_LOG)
+        body = ca.issue_body("chat/answer [gpt-oss:20b]", fs, ca.Context(run=run_dict()))
+        self.assertEqual(ca.issue_errors({"body": body}), {ca.sig_id(f.error) for f in fs})
+        self.assertEqual(ca.MARKER_RE.search(body).group(1), ca.sig_id("chat/answer [gpt-oss:20b]"))
+        # An issue opened before the markers: the errors of its table's details.
+        legacy = ca.MARKER.format(ca.sig_id("x")) + "\n\n" + ca.failure_table(fs)
+        self.assertEqual(ca.issue_errors({"body": legacy}), {ca.sig_id(f.error) for f in fs})
+
+    def test_summary_restating_a_lost_runner_still_requeues(self):
+        """summary's Gate and verdict fails with every failed run; beside a
+        lost runner it is not this pull request's failure."""
+        job = {**JOB, "runner_name": "xsjstrnuc101"}
+        plan = ca.plan_alert(QueueApi(jobs=[job, SUMMARY], logs={1: "", 2: SUMMARY_LOG}, notes={1: LOST}),
+                             9, "o/r")
+        body = plan.queue_note[1]
+        self.assertIn("Only runners were lost", body)
+        self.assertNotIn("summary", body)
+        self.assertEqual(plan.requeue, (1302, PR_HEAD))
+
+    def test_summary_restating_known_failures_still_requeues(self):
+        plan = ca.plan_alert(QueueApi(jobs=[JOB, SUMMARY], logs={1: NPU_LOG, 2: SUMMARY_LOG},
+                                      issues=self.open_issues()), 9, "o/r")
+        self.assertIn("Every failure is open on main already (#70, #71, #72)", plan.queue_note[1])
+        self.assertNotIn("| summary |", plan.queue_note[1])
+        self.assertEqual(plan.requeue, (1302, PR_HEAD))
+
+    def test_summary_alone_is_the_failure(self):
+        """Only summary failed (its gate, say): that is the entry's failure."""
+        plan = ca.plan_alert(QueueApi(jobs=[SUMMARY], logs={2: SUMMARY_LOG}), 9, "o/r")
+        self.assertIn("Fix the failure", plan.queue_note[1])
+        self.assertIn("| summary |", plan.queue_note[1])
+        self.assertIsNone(plan.requeue)
+
+    def test_a_head_moved_since_the_run_is_not_requeued(self):
+        job = {**JOB, "runner_name": "r1"}
+        for name, runs in (("pushed after the run", pr_runs(created=AFTER)),
+                           ("pushed back to it after the run", {PR_HEAD: pr_runs(created=BEFORE)[PR_HEAD]
+                                                                + pr_runs(created=AFTER)[PR_HEAD]}),
+                           ("no pull_request run on it", {})):
+            with self.subTest(name):
+                plan = ca.plan_alert(QueueApi(jobs=[job], logs={1: ""}, notes={1: LOST}, runs_for_sha=runs),
+                                     9, "o/r")
+                self.assertIsNone(plan.requeue)
+                self.assertIn("Add it to the queue again.", plan.queue_note[1])
+                self.assertNotIn("queue-retry", plan.queue_note[1])
+                self.assertIn("#1302 is not added to the queue again", ca.render(plan))
 
     def test_a_cascade_open_on_main_is_marked(self):
         issues = [{"number": 1405, "body": ca.MARKER.format(ca.sig_id(CASCADE))}]
@@ -639,9 +724,9 @@ class MergeQueueTests(unittest.TestCase):
         self.assertNotIn("queue-retry", plan.queue_note[1])
         self.assertIn("Add it to the queue again.", plan.queue_note[1])
         self.assertIn("went back into the queue at", ca.render(plan))
-        # A new head may be retried again.
+        # A new head the queue had may be retried again.
         api = QueueApi(state={"headRefOid": "e" * 40}, jobs=[job], logs={1: ""}, notes={1: LOST},
-                       comments=[{"body": body}])
+                       comments=[{"body": body}], runs_for_sha=pr_runs("e" * 40))
         self.assertEqual(ca.plan_alert(api, 9, "o/r").requeue, (1302, "e" * 40))
 
     def test_forks_and_closed_pull_requests_are_not_retried(self):
@@ -692,13 +777,17 @@ class MergeQueueTests(unittest.TestCase):
 
 
 class BypassTests(unittest.TestCase):
-    QUEUED = {"event": "merge_group", "head_sha": "m" * 40, "conclusion": "success",
+    # A merge_group run with the push's SHA (m...) as its head, run 31.
+    QUEUED = {"id": 31, "event": "merge_group", "head_sha": "m" * 40, "conclusion": "success",
               "head_commit": {"tree_id": "t" * 40}}
+    PASSED = [{"id": 5, "name": "summary", "conclusion": "success"},
+              {"id": 6, "name": "Test Windows XRT", "conclusion": "success"}]
 
     def api(self, **kw):
         kw.setdefault("run", push_run())
         kw.setdefault("jobs", [])
         kw.setdefault("logs", {})
+        kw.setdefault("run_jobs", {"31": self.PASSED})
         api = RecordingApi(**kw)
         api.rules = [{"type": "pull_request"}, QUEUE_RULE]
         return api

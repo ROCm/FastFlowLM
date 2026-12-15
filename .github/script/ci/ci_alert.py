@@ -60,17 +60,23 @@ ruleset requires it):
     the run, the main commit the group starts from and the pull requests
     ahead of it (compare main...<entry>: the queue commits not on main),
     and the failures, each marked when an open ci-failure issue tracks it
-    on main. No issue is opened and the run is not re-run: the failure
-    never reached main. When only runners were lost, or every failure is
-    open on main already, a pull request of this repository goes back into
-    the queue once per head (a marker in the comment): --github-output
+    on main (the same case or job with the same error key, or a cascade of
+    its suite and error). The summary job's own failure is dropped when
+    another job failed: its verdict only restates theirs. No issue is
+    opened and the run is not re-run: the failure never reached main. When
+    only runners were lost, or every failure is open on main already, a
+    pull request of this repository goes back into the queue once per
+    head (a marker in the comment), and only while its head is still the
+    one the queue had (no push since the run; retry_head): --github-output
     writes requeue_pr and requeue_head, and ci-alert.yml's requeue job adds
     it with the App's token (an entry the workflow's token adds starts no
     merge_group run)
   - once main's active rules require the merge queue (the rules API, as
-    the auto-swap bot's merge-mode reads it): a push to main whose commit
-    no merge_group run tested (nor, with a passing run, its tree) bypassed
-    the queue. One issue, labelled ci-mq:bypass, names the commit, its
+    the auto-swap bot's merge-mode reads it): a push to main that is not
+    queue-tested bypassed the queue. Queue-tested is one rule, shared with
+    Build and Test's "Merge queue provenance" step (queue_tested): a
+    merge_group run of Build and Test has exactly the push's SHA as its
+    head and its summary job concluded success. One issue, labelled ci-mq:bypass, names the commit, its
     author and who pushed it; each later bypass is a comment on it. Checked
     on the push run's first attempt, whatever it concluded; a check that
     fails is a note, and the run's failures are reported as before
@@ -112,7 +118,14 @@ WORKFLOW = "build-and-test.yml"
 SELF_WORKFLOW = "ci-alert.yml"
 MARKER = "<!-- ci-alert:{} -->"
 MARKER_RE = re.compile(r"<!-- ci-alert:([0-9a-f]{16}) -->")
-REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# Beside MARKER in an issue's body: the error key (sig_id(error_key)) of
+# each failure it was opened with, so a queue entry's failure counts as
+# open on main only when its error is the issue's too (plan_queue).
+ERROR_MARKER = "<!-- ci-alert-error:{} -->"
+ERROR_MARKER_RE = re.compile(r"<!-- ci-alert-error:([0-9a-f]{16}) -->")
+# Build and Test's required check: its job id, and its name (it has no name:).
+SUMMARY_JOB = "summary"
+REPO =re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 LOG_LIMIT = 32 * 1024 * 1024
 CHUNK = 1 << 20
 MAX_BODY = 60000
@@ -708,8 +721,28 @@ def failure_table(failures: list) -> str:
     return "\n".join(rows)
 
 
+def error_markers(failures: list) -> str:
+    """ERROR_MARKER of each distinct error key of the failures."""
+    return "".join(ERROR_MARKER.format(sig_id(e)) for e in dict.fromkeys(f.error for f in failures))
+
+
+def issue_errors(issue: dict) -> set:
+    """The error keys (as sig_id) an open ci-failure issue was opened with:
+    its ERROR_MARKERs, or, in an issue opened before they were written, the
+    error keys of the details in its failure table."""
+    body = str(issue.get("body") or "")
+    found = set(ERROR_MARKER_RE.findall(body))
+    if found:
+        return found
+    for row in body.splitlines():
+        cells = row.split("|")
+        if len(cells) == 6 and cells[1].strip() not in ("", "Job", "---"):
+            found.add(sig_id(error_key(cells[4].strip().strip("`").replace("¦", "|"))))
+    return found
+
+
 def issue_body(sig: str, failures: list, ctx: Context, extra: str = "") -> str:
-    body = (f"{MARKER.format(sig_id(sig))}\n"
+    body = (f"{MARKER.format(sig_id(sig))}{error_markers(failures)}\n"
             f"Build and Test failed on main with {code(sig, 250)}.\n\n"
             f"{describe(ctx)}{extra}\n\n{failure_table(failures)}\n\n"
             f"Opened by `.github/workflows/ci-alert.yml`. Later occurrences are added as comments. "
@@ -930,6 +963,12 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
         return plan
     base, ahead = queue_group(api, entry, head)
     jobs = outcomes(api, run_id)
+    # summary's "Gate and verdict" fails whenever another job failed (a lost
+    # runner included), and its error is never open on main (a push to main
+    # skips that step). Its verdict only restates theirs, so it counts only
+    # when nothing else failed.
+    if any(j.name != SUMMARY_JOB for j in jobs):
+        jobs = [j for j in jobs if j.name != SUMMARY_JOB]
     open_by_id = {}
     for issue in api.open_issues(LABEL):
         found = MARKER_RE.search(issue.get("body") or "")
@@ -948,9 +987,13 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
     real = [f for j in jobs if not j.infra for f in j.failures]
 
     def open_on_main(f: Failure) -> Optional[dict]:
-        """The open issue of the failure, as a case or as part of a cascade."""
-        keys = [signature(f)] + ([f"cascade: {cascade_key(f)}"] if cascade_key(f) else [])
-        return next((open_by_id[sig_id(k)] for k in keys if sig_id(k) in open_by_id), None)
+        """The open issue of the failure: one of its case (or job) with the
+        same error key, or a cascade of its suite and error."""
+        issue = open_by_id.get(sig_id(signature(f)))
+        if issue and sig_id(f.error) in issue_errors(issue):
+            return issue
+        cascade = cascade_key(f)
+        return open_by_id.get(sig_id(f"cascade: {cascade}")) if cascade else None
 
     known = []
     for f in real:
@@ -960,7 +1003,7 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
     for j in infra:
         lines.append(f"- infra: {code(j.name)} lost its runner {code(j.runner or '?')} ({j.url})")
     all_known = bool(known) and all(open_on_main(f) for f in real)
-    retry, why_not = retry_head(api, state, entry) if jobs and (not real or all_known) else ("", "")
+    retry, why_not = retry_head(api, state, entry, run) if jobs and (not real or all_known) else ("", "")
     if why_not:
         plan.notes.append(f"#{entry} is not added to the queue again: {why_not}")
     again = (" CI alert adds it to the queue again (once for this head); if it is not back in the queue "
@@ -1019,10 +1062,19 @@ def queue_group(api, entry: int, head: str) -> tuple[str, list]:
     return base, [n for n in pulls_in(compared.get("commits") or []) if n != entry]
 
 
-def retry_head(api, state: Optional[dict], entry: int) -> tuple[str, str]:
+def retry_head(api, state: Optional[dict], entry: int, run: dict) -> tuple[str, str]:
     """(head, "") when the pull request may go back into the queue at its
     head, else ("", why not): open, of this repository (a fork's goes in by
-    a maintainer's hand only), not added again for this head before."""
+    a maintainer's hand only), its head still the one the queue had, not
+    added again for this head before.
+
+    The head the queue had: a squash queue commit does not name it, so it
+    is the pull request's head when the failed run started. Every push to
+    a pull request starts a pull_request run of Build and Test on its new
+    head, so the current head is that one when its latest pull_request run
+    started before the merge_group run; one that started after it (a push
+    since, or a push back to an older head) means the head moved, and
+    nothing goes back into the queue. Anything unreadable: no retry."""
     if state is None:
         return "", "its state could not be read"
     head = str(state.get("headRefOid") or "")
@@ -1032,6 +1084,17 @@ def retry_head(api, state: Optional[dict], entry: int) -> tuple[str, str]:
         return "", "it is a fork's"
     if not ds.SHA1.match(head):
         return "", "its head is unknown"
+    try:
+        pushed = [parse_time(str(r.get("created_at") or "")) for r in api.runs_for_sha(head)
+                  if r.get("event") == "pull_request" and r.get("head_sha") == head]
+    except (ds.SwapError, AlertError) as exc:
+        return "", f"its head's runs could not be read ({exc})"
+    started = parse_time(str(run.get("created_at") or ""))
+    latest = max((t for t in pushed if t), default=None)
+    if started is None or latest is None:
+        return "", f"whether its head {head[:12]} is the one the queue had is unknown (no pull_request run on it)"
+    if latest > started:
+        return "", f"its head moved to {head[:12]} since the run: the queue tested an earlier head"
     try:
         comments = api.issue_comments(entry)
     except (ds.SwapError, AlertError) as exc:
