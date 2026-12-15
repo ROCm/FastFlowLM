@@ -121,6 +121,105 @@
                     "single-turn"
                 ],
                 "footprint": 2.1
+            },
+            "1.8b-q4km": {
+                "supported_platforms": ["dev04"],
+                "name": "Hy-MT3-1.8B-Q4_K_M",
+                "url": "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/02969629feae5b30a9c084179517a5de188f8862",
+                "file_url": "https://huggingface.co/api/models/tencent/Hy-MT3-1.8B-GGUF/tree/02969629feae5b30a9c084179517a5de188f8862",
+                "size": 1358127264,
+                "flm_min_version": "1.0.16",
+                "default_context_length": 8192,
+                "max_prefill_len": 4096,
+                "files": [
+                    "Hy-MT3-1.8B-Q4_K_M.gguf",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "config.json",
+                    "chat_template.jinja"
+                ],
+                "file_sources": {
+                    "tokenizer.json": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    },
+                    "tokenizer_config.json": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    },
+                    "config.json": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    },
+                    "chat_template.jinja": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    }
+                },
+                "model_info_key": "hy-mt3-core:1.8b-q4km",
+                "vlm": false,
+                "asr": false,
+                "details": {
+                    "family": "hunyuan",
+                    "think": false,
+                    "parameter_size": "1.8B",
+                    "quantization_level": "Q4_K_M"
+                },
+                "label": [
+                    "translation",
+                    "single-turn"
+                ],
+                "footprint": 1.6
+            },
+            "1.8b-q4g32": {
+                "supported_platforms": ["dev04"],
+                "name": "Hy-MT3-1.8B-Q4_G32",
+                "url": "https://huggingface.co/amd/Hy-MT3-1.8B-Q4_G32-GGUF/resolve/main",
+                "file_url": "https://huggingface.co/api/models/amd/Hy-MT3-1.8B-Q4_G32-GGUF/tree/main",
+                "use_hf_token": true,
+                "size": 1573591200,
+                "flm_min_version": "1.0.16",
+                "default_context_length": 8192,
+                "max_prefill_len": 4096,
+                "files": [
+                    "Hy-MT3-1.8B-Q4_G32.gguf",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "config.json",
+                    "chat_template.jinja"
+                ],
+                "file_sources": {
+                    "tokenizer.json": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    },
+                    "tokenizer_config.json": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    },
+                    "config.json": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    },
+                    "chat_template.jinja": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    }
+                },
+                "model_info_key": "hy-mt3-core:1.8b-q4g32",
+                "vlm": false,
+                "asr": false,
+                "details": {
+                    "family": "hunyuan",
+                    "think": false,
+                    "parameter_size": "1.8B",
+                    "quantization_level": "Q4_G32"
+                },
+                "label": [
+                    "translation",
+                    "single-turn"
+                ],
+                "footprint": 1.8
             }
         },
         "hy-memory": {
