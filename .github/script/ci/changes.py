@@ -266,6 +266,15 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              the pull request, whatever its tier (run_all.py --all-tiers),
              so a new or changed case runs on the pull request that adds it.
              Empty when none changed or the changed files are unknown
+  families_only
+             "true" on a pull request whose product files are all confined
+             to the model families they name (Decision.families_only): the
+             pr tier tests those families and the required models alone
+  panel      "server" or "http" on a pull request whose shared product files
+             are all server, chat-format or test-selection code (SERVER_PANEL,
+             CI_SELECTION_PANEL; HTTP_PANEL): the chat suite runs that panel
+             (npu_test plan.py PANELS), not one model of every family; empty
+             otherwise, and on every other event
   summary    one line for the job log
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
@@ -2033,6 +2042,7 @@ def add_catalog_change(d: Decision, path: str, fams: set, gpu: list,
         d.add_suites(family_suites(fams, catalog))
     if not fams and not gpu:
         d.all_suites(path)
+        d.panel_block = d.panel_block or path
     what = ", ".join(sorted(fams)) or ("no NPU family" if gpu else neither)
     if gpu:
         d.hipep = True
@@ -2589,12 +2599,14 @@ def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_cat
         if git is None or not base or not head_catalog:
             d.reasons.append(f"{MODEL_LIST} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_LIST)
+            d.panel_block = d.panel_block or MODEL_LIST
             d.reach_hipep(f"{MODEL_LIST}: its oga-hipep entries may have changed too")
         else:
             fields = catalog_fields_diff(base_text, head_catalog_text)
             if fields:
                 d.reasons.append(f"{MODEL_LIST}: {', '.join(fields)} changed, outside its model entries")
                 d.all_suites(MODEL_LIST)
+                d.panel_block = d.panel_block or MODEL_LIST  # fields every model reads
                 d.reach_hipep(f"{MODEL_LIST}: those fields serve its oga-hipep entries too")
             add_catalog_change(d, MODEL_LIST, *catalog_diff(base, head_catalog), head_catalog,
                                "no family (top-level fields only)")
@@ -2612,6 +2624,7 @@ def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_cat
         if diff is None:
             d.reasons.append(f"{MODEL_INFO} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_INFO)
+            d.panel_block = d.panel_block or MODEL_INFO
             d.reach_hipep(f"{MODEL_INFO}: its oga-hipep entries may have changed too")
         else:
             fams, gpu, ids = diff

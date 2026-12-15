@@ -315,11 +315,12 @@ class Panels(unittest.TestCase):
     def catalog(self) -> dict:
         cat = fo_catalog()
         cat["llama3.2:1b"] = Model(id="llama3.2:1b", family="llama3", size=1e9)
+        cat["qwen3.5:0.8b"] = Model(id="qwen3.5:0.8b", family="qwen3.5", size=0.8e9)
         return cat
 
     def test_server_panel(self):
         p = Plan(self.catalog(), "pr", [], panel="server")
-        self.assertEqual(p.chat(), ["qwen3:0.6b", "lfm3:1.7b", "gemma4-it:e2b"])
+        self.assertEqual(p.chat(), ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"])
         # Without it, one model of every family (llama3 among them).
         self.assertIn("llama3.2:1b", Plan(self.catalog(), "pr", []).chat())
 

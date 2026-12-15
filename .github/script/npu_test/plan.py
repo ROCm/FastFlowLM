@@ -245,15 +245,18 @@ API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 
 # A change to shared code no family owns but whose behaviour branches by the
 # model's format and kind (changes.py panel): the chat suite runs one small
-# model of each instead of one model of every family on the pr tier. server:
-# Qwen3 (Hermes JSON tool calls, <think>), LFM3 (Qwen XML tool calls, the
-# thinking switch through its template) and Gemma 4 (its own tool-call and
-# reasoning channels, pictures and audio); the other suites keep their pr
-# lists, which name the api suite's tool-calling model (gemma4-it:e2b on
-# Linux), d3:lite and embed-gemma:300m already. http: the HTTP plumbing, which
-# no model's format reaches.
+# model of each instead of one model of every family on the pr tier. The chat
+# suite sends no tools: per model it checks the content and reasoning split
+# (think on and off), the thinking switch, streaming, two turns, usage and
+# pictures. server: Qwen3 (<think>), LFM3 (the thinking switch through its
+# template, which model_reads_template_think reads), Qwen3.5 (the Qwen3_5VL
+# frontend, its template switch, a second vision model) and Gemma 4 (its
+# reasoning channel, pictures). Tool calls are the api suite's (its pr list,
+# gemma4-it:e2b on Linux, is unchanged) and the chat-tools CPU test's; d3:lite
+# and embed-gemma:300m keep their suites. http: the HTTP plumbing, which no
+# model's format reaches.
 PANELS = {
-    "server": ["qwen3:0.6b", "lfm3:1.7b", "gemma4-it:e2b"],
+    "server": ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"],
     "http": ["qwen3:0.6b"],
 }
 

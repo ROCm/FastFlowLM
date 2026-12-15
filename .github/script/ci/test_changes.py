@@ -730,6 +730,14 @@ class Panel(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertEqual(self.panel("src/server/rest_handler.cpp", event=event), "")
 
+    def test_catalog_fields_every_model_reads_keep_the_whole_tier(self):
+        base = json.dumps({"model_path": "models", "models": {}})
+        head = json.dumps({"model_path": "models2", "models": {}})
+        git = FakeGit(base={changes.MODEL_LIST: base}, head={changes.MODEL_LIST: head})
+        d = changes.decide([changes.MODEL_LIST, "src/server/rest_handler.cpp"], git, head)
+        d.pull_request = True
+        self.assertEqual(d.panel(), "")
+
     def test_nothing_shared(self):
         self.assertEqual(self.panel("src/lib/xrt/lfm3_npu.dll"), "")
         self.assertEqual(self.panel("docs/index.md"), "")
