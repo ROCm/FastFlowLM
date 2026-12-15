@@ -44,6 +44,7 @@
 #include "AutoModel/modeling_gpt_oss.hpp"
 #include "AutoModel/modeling_hy_memory.hpp"
 #include "AutoModel/modeling_inkling2.hpp"
+#include "AutoModel/modeling_lfm3.hpp"
 #include "AutoModel/modeling_minicpm5.hpp"
 #include "AutoModel/modeling_qwen4.hpp"
 #include "AutoModel/modeling_qwen3.hpp"
@@ -2010,9 +2011,21 @@ std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& ou
     return std::nullopt;
 }
 
+// The loaded models whose chat template reads chat_template_kwargs.enable_thinking: the
+// classes of the families family_reads_template_think names.
+static bool model_reads_template_think(const AutoModel* model) {
+    return dynamic_cast<const Qwen3*>(model) != nullptr || dynamic_cast<const Qwen3_5VL*>(model) != nullptr ||
+           dynamic_cast<const MiniCPM5*>(model) != nullptr || dynamic_cast<const Qwen4*>(model) != nullptr ||
+           dynamic_cast<const LFM3*>(model) != nullptr;
+}
+
+// The families whose chat template reads chat_template_kwargs.enable_thinking (the
+// model class passes it as enable_think): the nested switch is validated and applied
+// for them. LFM3 and its DSpark variant render `<think></think>` when it is false.
 bool family_reads_template_think(std::string_view family) {
     return family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
-           family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2";
+           family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2" ||
+           family == "lfm3" || family == "lfm3-dspark";
 }
 
 bool catalog_family_checks(const json& request, const nlohmann::json& info, const std::string& effort_param,
@@ -2148,10 +2161,7 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
             return fit;
         }
         std::optional<bool> nested_think;
-        if (dynamic_cast<Qwen3*>(&renderer) != nullptr ||
-            dynamic_cast<Qwen3_5VL*>(&renderer) != nullptr ||
-            dynamic_cast<MiniCPM5*>(&renderer) != nullptr ||
-            dynamic_cast<Qwen4*>(&renderer) != nullptr) {
+        if (model_reads_template_think(&renderer)) {
             if (!chat_thinking_override_from_openai(request, nested_think, err_msg)) {
                 fit.source = flm::route::ContextCheckSource::Unknown;
                 return fit;
@@ -2994,10 +3004,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_inkling = dynamic_cast<Inkling2*>(current) != nullptr;
             pre_is_gpt_oss = dynamic_cast<GPT_OSS*>(current) != nullptr;
             pre_is_hy_memory = dynamic_cast<HyMemory*>(current) != nullptr;
-            pre_reads_template_think = dynamic_cast<Qwen3*>(current) != nullptr ||
-                                       dynamic_cast<Qwen3_5VL*>(current) != nullptr ||
-                                       dynamic_cast<MiniCPM5*>(current) != nullptr ||
-                                       dynamic_cast<Qwen4*>(current) != nullptr;
+            pre_reads_template_think = model_reads_template_think(current);
         } else {
             const auto info = supported_models.get_model_info(supported_models.rectify_model_tag(model)).second;
             const std::string family = info.contains("details") && info["details"].is_object()
@@ -3129,13 +3136,10 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             return;
         }
 
-        // The Qwen spelling of think, honored by the Qwen3, Qwen3.5, MiniCPM5 and Qwen4 packages (their templates
-        // read enable_thinking); any other model keeps ignoring it. Refused here, before anything streams.
+        // The Qwen spelling of think, honored by the Qwen3, Qwen3.5, MiniCPM5, Qwen4 and LFM3 packages (their
+        // templates read enable_thinking); any other model keeps ignoring it. Refused here, before anything streams.
         std::optional<bool> nested_think;
-        if (dynamic_cast<Qwen3*>(auto_chat_engine.get()) != nullptr ||
-            dynamic_cast<Qwen3_5VL*>(auto_chat_engine.get()) != nullptr ||
-            dynamic_cast<MiniCPM5*>(auto_chat_engine.get()) != nullptr ||
-            dynamic_cast<Qwen4*>(auto_chat_engine.get()) != nullptr) {
+        if (model_reads_template_think(auto_chat_engine.get())) {
             if (!read_template_think(nested_think)) return;
             if (nested_think.has_value() && !*nested_think) {
                 constraint_request.allow_reasoning = false;
