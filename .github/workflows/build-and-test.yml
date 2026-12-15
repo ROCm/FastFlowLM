@@ -378,8 +378,9 @@ jobs:
       build: ${{ steps.detect.outputs.build }}
       reuse-run: ${{ steps.reuse.outputs.run-id }}
       reuse-sha: ${{ steps.reuse.outputs.sha }}
-      # "true" on a push to main a merge queue entry's run tested and passed
-      # (see "Merge queue provenance"); empty otherwise.
+      # "true" on a push to main that is the head of a merge queue entry's
+      # run whose summary job concluded success (see "Merge queue
+      # provenance"); empty otherwise.
       mq-tested: ${{ steps.provenance.outputs.tested }}
     steps:
       - name: Checkout code
