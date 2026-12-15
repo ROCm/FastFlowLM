@@ -42,18 +42,27 @@ never substitute a fake for a missing integration dependency.
    encoded in whole blocks); `rows`, `bounds`, `alias`, `access`, `domain`,
    `stale` protect live storage. The byte offset already points at the first
    row. Reserve pitch times **physical** rows; expose only **valid** rows.
-   `budget` limits participating spans, valid host result, simultaneous scratch and binding
-   bytes, not process RSS. The storage owner accounts for root allocation.
+   `budget` counts the spans, result, requested taps, simultaneous scratch and
+   binding bytes, not RSS. `OpenRegion` separately caps the whole allocation
+   including any guards. Distinct root IDs must denote disjoint allocations.
 2. A probe is pure. A lease is provider-local. Borrow all regions, unwind in
    reverse order on failure. A decline has no ticket; accepted work must
    drain, even after cancellation. One immutable input may have two readers.
    A ticket identifies a unique `(request, invocation, attempt, generation,
    op)`. The caller must not recycle this identity or mix owners.
 3. `complete` ends producer access, not reader synchronization. `busy` is not
-   drain. Acquire for the consumer and exact interval even on a coherent
+   drain: a blocking `Wait::drain` must retire the ticket. Acquire for the consumer and exact interval even on a coherent
    path. Hold the raw and routed leases through the join; hold Y through
    the final copy. One caller drives the invocation; cancel competes with
-   publication at one atomic decision. No retries in the test script.
+   publication at one atomic decision. A cancelled invocation may still return
+   a drain error; it cannot publish. Keep the invocation alive until the caller
+   and any cancellers finish. No retries in the test script.
+4. `Tap::branches` requests host snapshots of R, g and S. They are separately
+   acquired before release and published only with Y. Private tails may be
+   written; the oracle consumes valid rows only. The shared `conformance()`
+   in `fixtures/script.hpp` takes all four factories; an ordinary owner does
+   not need red zones. Task scheduling and speculative execution are refused
+   by the toy session, not enabled in the runtime.
 
 For a provider mismatch report the role, shape, smallest failing bytes or
 ordering, precision, owner, scratch, and the safe refusal. New semantics

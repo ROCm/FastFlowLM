@@ -70,7 +70,8 @@ Error check_view(const View& v, Spec spec, Rows rows, const Memory& memory) {
     const Bytes alignment = v.codec == Codec::f32 ? 4 : 2;
     const Bytes count = (v.id == Id::x || v.access != Access::read)
         ? rows.physical : Bytes{v.axes.y} * v.axes.z;
-    if (!width || v.pitch < width || v.pitch % alignment || b.offset % alignment ||
+    if (!width) return Error::codec;
+    if (v.pitch < width || v.pitch % alignment || b.offset % alignment ||
         b.offset > root.data.size() || b.size > root.data.size() - b.offset ||
         count > b.size / v.pitch || count * v.pitch != b.size) return Error::bounds;
     return Error::ok;
@@ -85,7 +86,7 @@ Error admit(const Plan& p, const Opened& opened, Providers providers) {
     const auto [first, valid, physical] = p.rows;
     if (!valid || valid > physical || valid > std::numeric_limits<Count>::max() - first) return Error::rows;
     if (p.numeric != "h1-f32-v1") return Error::numeric;
-    if (p.tap != Tap::none && !(p.tap == Tap::raw_shared && e)) return Error::tap;
+    if (p.tap != Tap::none && !(p.tap == Tap::branches && e)) return Error::tap;
     for (const auto& step : p.steps) if (step.writes_state) return Error::effect;
     // Equality also proves a single producer per value, no extra external use, and a
     // topological order. V1 keeps all intermediates live through the join.
@@ -107,6 +108,11 @@ Error admit(const Plan& p, const Opened& opened, Providers providers) {
     const Bytes result = Bytes{valid} * d * sizeof(float);
     if (result > remaining) return Error::budget;
     remaining -= result;
+    if (p.tap == Tap::branches) {
+        const Bytes scalar = Bytes{valid} * sizeof(float);
+        if (scalar > remaining || result > (remaining - scalar) / 2) return Error::budget;
+        remaining -= scalar + 2 * result;
+    }
     // These roles have no intentional aliases. Include pitch and private tail writes.
     for (auto i = views.begin(); i != views.end(); ++i) {
         const auto& a = i->bytes;

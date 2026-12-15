@@ -24,8 +24,8 @@ jobs:
           persist-credentials: false
       - name: Check the standalone hybrid host contract
         run: |
-          cmake -S src/test/hybrid -B build-hybrid -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
-          cmake --build build-hybrid
+          cmake -S src/test/hybrid -B build-hybrid -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-hybrid --parallel
           ctest --test-dir build-hybrid --output-on-failure --no-tests=error
 
   model-residency:

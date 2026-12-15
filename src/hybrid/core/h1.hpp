@@ -25,7 +25,7 @@ enum class Id {
     r, g, s, y
 };
 enum class Op { shared_raw, routed_and_gate, combine };
-enum class Tap { none, raw_shared, intermediate };
+enum class Tap { none, branches, intermediate };
 struct Shape { Count d, f, experts, k; }; // experts = k = 0 for dense
 struct Rows { Count first, valid, physical; }; // first is logical, never a second byte offset
 struct Region {
@@ -66,7 +66,8 @@ struct View {
 };
 using Views = std::span<const View>;
 
-// The owner keeps the allocation stable through release. Mapping is a description,
+// One ID per physical allocation; different roots must be disjoint. Generation,
+// domain and storage stay stable through release. Mapping is a description,
 // not permission to read before acquire, write immutable inputs or free the root.
 struct Mapping { Bytes generation; Domain domain; std::span<std::byte> data; };
 struct Memory {
@@ -80,6 +81,7 @@ struct Opened {
 };
 
 enum class Sync { coherent, explicit_sync };
+enum class Wait { poll, drain };
 enum class Reader { join, host };
 struct Profile { Count bucket; Sync sync; };
 struct Probe {
@@ -112,7 +114,9 @@ struct Provider {
     virtual Loan borrow(const Plan&, const Region&, Views) = 0;
     // Only declined work has no ticket. One launch per (key, op).
     virtual Submission submit(Bytes lease, Key, std::span<const Visibility> dependencies) = 0;
-    virtual Error complete(Ticket) = 0; // busy is not drain; a drained fault is failed
+    // Poll may report busy. Drain must wait out all access on an accepted ticket,
+    // returning ok or failed. Report provider faults as errors, not exceptions.
+    virtual Error complete(Ticket, Wait = Wait::drain) = 0;
     virtual Visibility acquire(Ticket, Slice, Reader) = 0;
     virtual Error release(Bytes lease) = 0; // after the last reader, even on cancellation
 };
@@ -126,6 +130,7 @@ struct Providers {
 Error admit(const Plan&, const Opened&, Providers);
 
 enum class Decision { open, cancelled, published, discarded };
+// The caller must outlive ExecuteH1 and join all cancellers before destroying this object.
 struct Invocation {
     Key key;
     std::atomic<Decision> decision{Decision::open};
@@ -134,11 +139,16 @@ struct Invocation {
         return next != Decision::open && decision.compare_exchange_strong(expected, next);
     }
 };
-struct Outcome { Error error; std::shared_ptr<const std::vector<float>> y{}; };
+using Snapshot = std::shared_ptr<const std::vector<float>>;
+struct Outcome {
+    Error error;
+    Snapshot y{};
+    Snapshot r{}, g{}, s{}; // only with Tap::branches, under the same publication decision
+};
 
 // Function types, not optional symbols to be resolved by a production binary.
 struct Source { View view; std::span<const std::byte> payload; };
-using OpenRegion = Opened(std::span<const Source> manifest, Bytes budget);
+using OpenRegion = Opened(std::span<const Source> manifest, Bytes allocation_limit);
 using MakeGpu = std::unique_ptr<Provider>(std::shared_ptr<Memory>);
 using MakeShared = std::unique_ptr<Provider>(std::shared_ptr<Memory>, Profile);
 using ExecuteH1 = Outcome(const Plan&, const Opened&, Providers, Invocation&);

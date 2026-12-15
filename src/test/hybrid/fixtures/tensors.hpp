@@ -138,14 +138,19 @@ inline void compare_weights(const std::vector<float>& weights) {
 
 // Decompose the known sparse tensors algebraically, independent of packed readers,
 // sorting, projection code and single-precision arithmetic in the stand-ins.
-inline void compare(const Tensors& data, const Opened& b, const std::vector<float>& y, bool dense) {
-    CHECK(y.size() == data.rows.valid * width);
+inline void compare(const Tensors& data, const Outcome& out, bool tapped) {
+    const bool dense = !data.shape.experts;
+    CHECK(out.y && out.y->size() == data.rows.valid * width);
+    if (tapped) {
+        CHECK(!dense && out.r && out.s && out.g);
+        CHECK(out.r->size() == out.y->size() && out.s->size() == out.y->size() && out.g->size() == data.rows.valid);
+    } else CHECK(!out.r && !out.s && !out.g);
     auto silu = [](double v) { return v / (1 + std::exp(-v)); };
     for (Count i = 0; i < data.rows.valid; ++i) {
         const double a = i % 2 ? -0.5 : 1;
         const double hidden = silu(a * (1 + 1. / 1024)) * (-2 * a);
         const double g = i % 3 == 0 ? 0.5 : i % 3 == 1 ? 1 : 0;
-        if (!dense) near(read(bytes(b, Id::g), i * 4), g, i, 0);
+        if (tapped) near(out.g->at(i), g, i, 0);
         const int sign = i % 4 == 0 ? 0 : i % 4 == 3 ? -1 : 1;
         const int e0 = sign == 0 ? 0 : sign == 1 ? 2 : 3;
         const int e1 = sign == -1 ? 0 : 1;
@@ -158,19 +163,11 @@ inline void compare(const Tensors& data, const Opened& b, const std::vector<floa
             const double r = p * expert(e0) + (1 - p) * expert(e1);
             const double s = hidden * (j == 0 ? 2 : j == 1 ? -1 : 0);
             auto index = i * width + j;
-            if (!dense) {
-                near(read(bytes(b, Id::r), index * 4), r, i, j);
-                near(read(bytes(b, Id::s), index * 4), s, i, j);
+            if (tapped) {
+                near(out.r->at(index), r, i, j);
+                near(out.s->at(index), s, i, j);
             }
-            near(y.at(index), dense ? s : r + g * s, i, j);
-        }
-    }
-    for (const auto& v : b.views) {
-        auto root = b.memory->lookup(v.bytes.root).data;
-        CHECK(root[v.bytes.offset + v.bytes.size] == std::byte{0xcd});
-        if (v.id == Id::x || v.access != Access::read) {
-            auto tail = bytes(b, v.id).subspan(v.pitch * data.rows.valid);
-            CHECK(std::ranges::all_of(tail, [](auto x) { return x == std::byte{0xff}; }));
+            near(out.y->at(index), dense ? s : r + g * s, i, j);
         }
     }
 }

@@ -1,7 +1,7 @@
 /// \file conformance.cpp
 /// \brief Exercise the fixed F32 contract, including incorrect yet numerically plausible executions.
 #include "h1.hpp"
-#include "../fixtures/script.hpp"
+#include "admission.hpp"
 
 #include <iostream>
 #include <string_view>
@@ -15,32 +15,37 @@ static void contract() {
     MakeGpu& gpu = fake_gpu;
     MakeShared& shared = fake_shared;
     ExecuteH1& run = scripted;
-    for (bool dense : {false, true}) {
-        for (auto rows : {1u, 2u, 3u, 4u, 5u, 65u, 512u}) {
-            auto data = tensors(rows, dense);
-            auto p = recipe(data.shape, data.rows, budget);
-            auto bound = open(data.sources(), budget);
-            CHECK(bound.error == Error::ok);
-            auto a = gpu(bound.memory);
-            auto b = shared(bound.memory, {4, Sync::explicit_sync});
-            Invocation request{{1, 2, 1, 7}};
-            auto out = run(p, bound, {*a, *b}, request);
-            CHECK(out.error == Error::ok && out.y && request.decision == Decision::published);
-            compare(data, bound, *out.y, dense);
-            CHECK(run(p, bound, {*a, *b}, request).error == Error::closed);
-        }
-    }
+    conformance(open, gpu, shared, run);
+    // The shared oracle may not rely on Arena's private trailing guard or read
+    // staged intermediates from the host after release.
+    OpenRegion* exact = [](std::span<const Source> manifest, Bytes limit) {
+        auto out = open_fixture(manifest, limit);
+        auto& buf = dynamic_cast<Arena&>(*out.memory).data;
+        buf.resize(buf.size() - 64);
+        return out;
+    };
+    conformance(*exact, gpu, shared, run);
+    Rig marks;
+    auto& arena = dynamic_cast<Arena&>(*marks.bound.memory);
+    auto offset = get(marks.bound.views, Id::y).bytes.offset;
+    arena.data[offset - 4] = std::byte{};
+    CHECK(!arena.intact(marks.data));
+    arena.data[offset - 4] = std::byte{0xcd};
+    bytes(marks.bound, Id::x)[0] = std::byte{1};
+    CHECK(!arena.intact(marks.data));
     auto data = tensors(2);
-    CHECK(open(data.sources(), 1).error == Error::budget);
-    CHECK(combine(1, 0.5f, 4) == 3 && combine(-1, 0.5f, -2) == -2);
-    CHECK(combine(1, 0.5f, 2) != 3);
+    auto denied = open(data.sources(), 1);
+    Rig rig;
+    CHECK(admit(rig.plan, denied, {rig.gpu, rig.other}) == Error::budget);
 }
 
 static void fusion() {
+    admission();
     Rig r;
-    r.plan.tap = Tap::raw_shared;
+    r.plan.tap = Tap::branches;
     CHECK(r.run().error == Error::ok);
     r.check_result();
+    CHECK(r.other.sync_bytes == get(r.bound.views, Id::s).bytes.size * 2);
     CHECK(r.gpu.routes == 1 && r.gpu.reductions == 1 && r.gpu.gates == 1 && r.gpu.joins == 1);
     CHECK(r.other.shared == 1 && r.gpu.shared == 0);
     CHECK(r.gpu.ids == expected_ids && r.gpu.coefficients.size() == expected_ids.size());
@@ -49,6 +54,7 @@ static void fusion() {
         Rig bad;
         change(bad.plan, bad.bound.views);
         CHECK(bad.run().error == why);
+        CHECK(bad.request.decision == Decision::discarded);
         CHECK(!bad.gpu.borrows && !bad.other.borrows && !bad.output.y);
     };
     reject([](Plan& p, auto&) { p.steps.push_back(p.steps[1]); }, Error::graph);
@@ -61,6 +67,7 @@ static void fusion() {
     reject([](Plan& p, auto&) { p.numeric = "bf16"; }, Error::numeric);
     reject([](Plan& p, auto&) { p.rows.first = UINT32_MAX; }, Error::rows);
     reject([](Plan& p, auto&) { p.rows.physical = 1; }, Error::rows);
+    reject([](Plan& p, auto&) { p.shape.k = 0; }, Error::shape);
     reject([](Plan& p, auto&) { p.shape.k = 5; }, Error::shape);
     reject([](Plan&, auto& v) { get(v, Id::router).axes.x = 4; }, Error::shape);
     reject([](Plan&, auto& v) { get(v, Id::up).id = Id::gate; }, Error::role);
@@ -79,12 +86,16 @@ static void fusion() {
     auto bound = open_fixture(padded.sources(), budget);
     auto plan = recipe(padded.shape, padded.rows, footprint(bound.views) + 65 * 1024 + 3 * 64);
     Fake a{bound.memory, false, {1, Sync::coherent}}, b{bound.memory, true, {64, Sync::explicit_sync}};
-    CHECK(admit(plan, bound, {a, b}) == Error::ok);
+    Invocation invocation{{1, 1, 1, 1}};
+    auto result = scripted(plan, bound, {a, b}, invocation);
+    compare(padded, result, false);
+    CHECK(bytes(bound, Id::s).back() == std::byte{});
+    CHECK(dynamic_cast<Arena&>(*bound.memory).intact(padded));
     --plan.budget;
     CHECK(admit(plan, bound, {a, b}) == Error::budget);
     ++plan.budget;
     get(bound.views, Id::s).bytes.offset = get(bound.views, Id::x).bytes.offset + 65 * 1024;
-    CHECK(admit(plan, bound, {a, b}) == Error::alias && !a.borrows && !b.borrows);
+    CHECK(admit(plan, bound, {a, b}) == Error::alias && !a.live() && !b.live());
     // Matching root number, epoch and bytes under a second owner are not a loan.
     Fake copy{open_fixture(r.data.sources(), budget).memory, true, {4, Sync::explicit_sync}};
     CHECK(admit(r.plan, r.bound, {r.gpu, copy}) == Error::binding && !copy.borrows);
@@ -107,6 +118,7 @@ static void check_fences() {
     CHECK(raw.probe(p, p.steps[0], views).sync == Sync::explicit_sync);
     CHECK(gpu.probe(p, p.steps[1], views).sync == Sync::coherent);
     auto a = raw.borrow(p, p.steps[0], views);
+    CHECK(raw.jobs.at(a.lease).bound.views.size() == 5);
     auto b = gpu.borrow(p, p.steps[1], views);
     auto c = gpu.borrow(p, p.steps[2], views);
     const auto key = r.request.key;
@@ -180,15 +192,26 @@ static void completion() {
     for (auto error : {Error::binding, Error::declined, Error::failed}) {
         Rig r;
         r.gpu.fault = error;
-        CHECK(r.run().error == error && !r.output.y);
+        CHECK(r.run().error == error && !r.output.y && r.request.decision == Decision::discarded);
         CHECK(!r.gpu.live() && !r.other.live());
         CHECK(r.other.submits == (error == Error::binding ? 0 : 1));
         CHECK(!r.gpu.joins && r.other.finishes == r.other.submits);
     }
-    for (auto when : {CancelAt::before, CancelAt::submitted, CancelAt::joined}) {
+    Rig busy;
+    busy.gpu.fault = Error::busy;
+    CHECK(busy.run().error == Error::ok && busy.gpu.waits == 2 && !busy.gpu.live() && !busy.other.live());
+    busy.check_result();
+    Rig cancelled;
+    cancelled.cancel(CancelAt::submitted);
+    cancelled.gpu.fault = Error::failed;
+    CHECK(cancelled.run().error == Error::failed && !cancelled.output.y);
+    CHECK(cancelled.request.decision == Decision::cancelled && !cancelled.gpu.live() && !cancelled.other.live());
+    for (auto when : {CancelAt::before, CancelAt::first, CancelAt::submitted, CancelAt::joined}) {
         Rig r;
         r.cancel(when);
-        CHECK(r.run().error == Error::cancelled && !r.output.y);
+        CHECK(r.run().error == Error::cancelled && !r.output.y && r.request.decision == Decision::cancelled);
+        if (when != CancelAt::joined) CHECK(!r.other.sync_bytes);
+        if (when == CancelAt::first) CHECK(!r.gpu.submits);
         CHECK(!r.gpu.live() && !r.other.live());
         CHECK(r.other.submits == (when == CancelAt::before ? 0 : 1));
         CHECK(r.gpu.joins == (when == CancelAt::joined ? 1 : 0));
@@ -199,32 +222,21 @@ static void completion() {
 static void modes() {
     // Only H1 has a runner. Mutable groups and draft agreement are toy controls,
     // not permissions to export state, schedule tasks or perform real verification.
-    struct State {
-        Count session, lane, branch, group, generation;
-        bool operator==(const State&) const = default;
-    };
-    std::map<Bytes, State> groups;
-    auto bind = [&](Bytes root, State who) {
-        auto [it, inserted] = groups.emplace(root, who);
-        return inserted || it->second == who ? Error::ok : Error::access;
-    };
-    const State owner{1, 2, 3, 4, 5};
-    CHECK(bind(7, owner) == Error::ok && bind(8, {2, 2, 3, 4, 5}) == Error::ok);
-    for (auto field : {&State::session, &State::lane, &State::branch, &State::group, &State::generation}) {
-        auto foreign = owner;
-        ++(foreign.*field);
-        CHECK(bind(7, foreign) == Error::access && bind(7, owner) == Error::ok);
-    }
-    enum class Mode { h1, tasks, speculation };
-    Rig r;
-    auto run = [&](Mode mode) { return mode == Mode::h1 ? r.run().error : Error::unsupported; };
-    CHECK(run(Mode::tasks) == Error::unsupported && run(Mode::speculation) == Error::unsupported);
-    CHECK(!r.gpu.borrows && !r.other.borrows && run(Mode::h1) == Error::ok);
+    Session client;
+    Rig r, peer;
+    peer.request.key.request++;
+    CHECK(client.run(r, Mode::tasks, 7) == Error::unsupported);
+    CHECK(client.run(r, Mode::speculation, 7) == Error::unsupported);
+    CHECK(!r.gpu.borrows && !r.other.borrows);
+    CHECK(client.run(r, Mode::h1, 7) == Error::ok);
+    CHECK(client.run(peer, Mode::h1, 7) == Error::access && !peer.gpu.borrows);
+    CHECK(client.run(peer, Mode::h1, 8) == Error::ok);
     float history_value = 1 + r.output.y->front();
     put(bytes(r.bound, Id::y), 0, 0);
     CHECK(1 + r.output.y->front() == history_value && history_value != 1);
     for (bool cancel : {false, true}) {
         Invocation tx{{1, 2, 1, 7}};
+        CHECK(!tx.decide(Decision::open));
         Count history = 4;
         auto commit = [&](Count draft, Count target) {
             if (draft == target && tx.decide(Decision::published)) history = draft;

@@ -10,8 +10,23 @@ namespace fixture {
 struct Arena final : Memory {
     mutable Buffer data;
     Bytes generation = 7;
+    Domain domain = Domain::shareable;
+    bool intact(const Tensors& t) const {
+        // Only this owner promises red zones. Padding within writable slices is private.
+        for (const auto& [v, payload] : t.sources()) {
+            const auto& b = v.bytes;
+            if (b.offset < 64 || b.offset > data.size() || b.size > data.size() - b.offset ||
+                data.size() - b.offset - b.size < 64) return false;
+            for (auto start : {b.offset - 64, b.offset + b.size}) {
+                for (Bytes i = 0; i < 64; ++i) if (data[start + i] != std::byte{0xcd}) return false;
+            }
+            if (v.access == Access::read && std::memcmp(data.data() + b.offset, payload.data(), b.size))
+                return false;
+        }
+        return true;
+    }
     Mapping lookup(Bytes root) const override {
-        return {generation, Domain::shareable, root == 1 ? Data(data) : Data{}};
+        return {generation, domain, root == 1 ? Data(data) : Data{}};
     }
 };
 
@@ -34,7 +49,7 @@ inline float combine(float r, float g, float s) { return r + g * s; }
 inline float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
 
 // One outstanding region per lease. Delaying complete() advances neither bytes nor fences.
-struct Fake final : Provider {
+struct Fake : Provider {
     struct Job {
         Opened bound;
         Region step;
@@ -46,6 +61,7 @@ struct Fake final : Provider {
     Profile profile;
     Error fault = Error::ok;
     Bytes sync_bytes = 0;
+    int waits = 0;
     int borrows = 0, submits = 0, finishes = 0;
     int routes = 0, reductions = 0, gates = 0, shared = 0, joins = 0;
     std::vector<Count> ids;
@@ -68,11 +84,18 @@ struct Fake final : Provider {
         if (fault == Error::binding) return {fault};
         auto need = probe(p, step, views);
         if (need.error != Error::ok) return {need.error};
-        for (auto& v : views) {
-            if (v.bytes.generation != memory->lookup(v.bytes.root).generation) return {Error::stale};
+        Job job{{Error::ok, memory, {}}, step, p.rows.valid};
+        for (const auto* ids_in_step : {&step.inputs, &step.outputs}) {
+            for (Id id : *ids_in_step) {
+                const auto& v = get(views, id);
+                const auto m = memory->lookup(v.bytes.root);
+                if (v.bytes.generation != m.generation) return {Error::stale};
+                if (v.domain != m.domain) return {Error::domain};
+                job.bound.views.push_back(v);
+            }
         }
         const auto token = static_cast<Bytes>(++borrows);
-        jobs.emplace(token, Job{{Error::ok, memory, {views.begin(), views.end()}}, step, p.rows.valid});
+        jobs.emplace(token, std::move(job));
         return {Error::ok, token};
     }
     Submission submit(Bytes lease, Key key, std::span<const Visibility> deps) override {
@@ -109,9 +132,11 @@ struct Fake final : Provider {
         for (auto& [lease, j] : jobs) if (j.submitted && j.ticket == t) return &j;
         return nullptr;
     }
-    Error complete(Ticket t) override {
+    Error complete(Ticket t, Wait wait = Wait::drain) override {
         auto* j = find(t);
         if (!j || j->done) return Error::stale;
+        if (wait == Wait::poll && fault == Error::busy) return Error::busy;
+        if (wait == Wait::drain) ++waits;
         ++finishes;
         j->done = true;
         j->failed = fault == Error::failed;
@@ -146,18 +171,25 @@ struct Fake final : Provider {
     }
 
     void compute(const Job& j) {
-        if (j.step.op == Op::shared_raw) ++shared;
+        if (j.step.op == Op::shared_raw) {
+            ++shared;
+            const auto& raw = get(j.bound.views, j.step.outputs.front());
+            auto dispatch = (j.rows + profile.bucket - 1) / profile.bucket * profile.bucket;
+            auto dst = bytes(j.bound, raw.id);
+            std::fill(dst.data() + j.rows * raw.pitch, dst.data() + dispatch * raw.pitch, std::byte{});
+        }
         if (j.step.op == Op::routed_and_gate) { ++routes; ++reductions; ++gates; }
         if (j.step.op == Op::combine) ++joins;
         auto v = [&](Id id) { return bytes(j.bound, id); };
         for (Count i = 0; i < j.rows; ++i) {
             const Bytes row = i * 1024;
             auto out = v(j.step.outputs.front());
-            std::fill_n(out.data() + row, 1024, std::byte{});
+            const Bytes dest = i * get(j.bound.views, j.step.outputs.front()).pitch;
+            std::fill_n(out.data() + dest, 1024, std::byte{});
             if (j.step.op == Op::combine) {
                 for (Count c = 0; c < width; ++c) {
                     auto pos = row + c * 4;
-                    put(out, pos, combine(read(v(Id::r), pos), read(v(Id::g), i * 4), read(v(Id::s), pos)));
+                    put(out, dest + c * 4, combine(read(v(Id::r), pos), read(v(Id::g), i * 4), read(v(Id::s), pos)));
                 }
                 continue;
             }
@@ -170,7 +202,7 @@ struct Fake final : Provider {
                 };
                 auto z = a * q8(Id::shared_gate);
                 auto h = z * sigmoid(z) * (a * q8(Id::shared_up));
-                for (Count c : {0u, 1u}) put(out, row + c * 4, h * q8(Id::shared_down, c));
+                for (Count c : {0u, 1u}) put(out, dest + c * 4, h * q8(Id::shared_down, c));
                 continue;
             }
             std::array<float, 4> scores{};
