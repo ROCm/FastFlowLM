@@ -1,6 +1,6 @@
 #!/bin/bash
 # step 3: transposer (modes 4, 5: V^T tiles bit-exact) and the causal mask lanes of the bias image (t0 = last key of token 0)
-P=<work>/r2/attn_prefill_impl/bench_row
+P=${BENCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 N=r4e
 cd $P
 [ -f $P/out/$N/$N.elf ] && g++ -O2 -std=c++20 $P/bench_row_host.cpp -o $P/bench_row_host.exe -I/opt/xilinx/xrt/include -L/opt/xilinx/xrt/lib -lxrt_coreutil -pthread || bash $P/build_row.sh $N 4 > $P/b_$N.log 2>&1 || { tail -30 $P/b_$N.log; echo BUILD FAILED; exit 1; }

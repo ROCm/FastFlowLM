@@ -60,9 +60,9 @@ Only granules and the x store: `M_PAD` (64), `K_PAD` (128), `N_PAD` (64), `X_K` 
 ## Build and test
 
 ```
-source ~/setup.sh                 # the AIE4 toolchain (util-scripts/setup-mlir-environment.sh)
+source ~/setup.sh                 # the AIE4 toolchain (../MLIR_AIE_SETUP.md)
 make -C mm/bf16 package                # build/pkg/mm/<image>/ and include/  (about 2 minutes)
-make -C mm/bf16 host                   # build/test_mm.exe, build/test_vision.exe
+make -C mm/bf16 host                   # build/test_mm.exe, build/test_mm_k.exe, ...
 make -C mm/bf16 test                   # package + host + both tests on the NPU (ARGS="..." goes to both)
 make -C mm/bf16 dataflow               # build/trace/<image>/dataflow.html (TRACE_PROGRAM=<image>); make trace is not built (NOTES.md section 6)
 ```
@@ -70,7 +70,7 @@ make -C mm/bf16 dataflow               # build/trace/<image>/dataflow.html (TRAC
 `test_mm.exe --package DIR`: each image, each y group and 2 / 3 W buffers, against the CPU, with cold call, 100 reruns, guard rows, strides and one
 mixed runlist for each image. Options are at the top of `host/test_mm.cpp` (`--shapes`, `--L`, `--cases K:N:bias:act:glu`, `--all-images 1`, `--only-image`, `--wbufs`, `--mixed 0`, `--def 0`, `--extras-L LIST`).
 `test_mm_limits.exe [--package DIR]`: the host refuses K above `X_K`, odd K, L 0, N below 256, silu without GLU, bad strides with a message (no NPU launch).
-`test_vision.exe --package DIR`: the engine's vision tower (`--tower 256x256,512x512`, `--ppm FILE`, `--iters N`).
+The vision-tower test (`test_vision`) needs the Qwen3.6 engine's tower and is not in the dev kit.
 
 ## Files
 
@@ -79,7 +79,7 @@ mixed runlist for each image. Options are at the top of `host/test_mm.cpp` (`--s
 | `iron/mm_design.py` | the array and all the numbers of the images (`PROGRAMS`, `COSTS`); `iron/<image>_design.py`: one wrapper for each image |
 | `kernel/mm.cc`, `mm_glu.cc`, `kernel/asm/` | the core kernels, the asm leaves and their generators (`gen_mm_xr*_asm.py`) |
 | `host/mm_seq.hpp` | `plan`, `metadata`, the packs, `mem_tile_writes`, `emit` (the sequence of a call) |
-| `host/test_mm.cpp`, `host/test_vision.cpp` | the tests |
+| `host/test_mm*.cpp` | the tests |
 | `NOTES.md` | what the op does, the images, run-time numbers, open items (the mixed-runlist hang) |
 
 ## Small-(K, N) dot designs (`dot_bf16`, `dot_mxint8`, `dot_q8_1`)

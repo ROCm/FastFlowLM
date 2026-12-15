@@ -71,8 +71,8 @@ of each transfer (`ShimChannel`; the `aie.shim_dma_allocation` names are not
 in the manifest).
 The link scripts and logs are in `--work DIR` (default: `work/` next to PKG_DIR).
 Peano: `--peano DIR`, else $PEANO, else $AIETOOLS_ROOT/lnx64.o/tools/peano.
-Environment: source util-scripts/setup-mlir-environment.sh and
-mlir-aie/activate-env.sh first.
+Environment: source ~/setup.sh first (../../MLIR_AIE_SETUP.md: mlir-aie
+main and Peano wheels, AIETOOLS_ROOT).
 """
 import argparse
 import os

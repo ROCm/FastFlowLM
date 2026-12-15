@@ -10,9 +10,8 @@ programs = ["mm_t8", "mm_h6", "mm", "mm_glu", "mm_w", "mm_glu_w", "mm_k", "mm_gl
 kernels = ["mm", "mm_glu", "mm_v"]
 seq = "host/mm_seq.hpp"
 config = "config.toml"
-tests = ["test_mm", "test_mm_k", "test_mm_limits", "test_vision", "test_mm_act"]
-default_config_tests = ["test_vision", "test_mm_act"]
-test_ops = ["vision_attn"]
+tests = ["test_mm", "test_mm_k", "test_mm_limits", "test_mm_act"]
+default_config_tests = ["test_mm_act"]
 trace_program = "mm"
 trace_host = "trace_mm"
 [designs.bf16.asms]

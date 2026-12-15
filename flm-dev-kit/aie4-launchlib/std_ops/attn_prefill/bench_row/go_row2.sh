@@ -1,6 +1,6 @@
 #!/bin/bash
 # nd = 32 key blocks (2048 keys): time against the block count (slope = us a block), numerics at 2048 keys
-P=<work>/r2/attn_prefill_impl/bench_row
+P=${BENCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 N=${1:-r32}
 cd $P
 [ -f $P/out/$N/$N.elf ] || bash $P/build_row.sh $N 32 > $P/b_$N.log 2>&1 || { tail -30 $P/b_$N.log; echo BUILD FAILED; exit 1; }

@@ -202,7 +202,8 @@ cached_package:
 		{ mv -T $$t $$c 2>/dev/null || rm -rf $$t; }; \
 	fi
 
-NPU_VIZ := $(realpath ${HOME_DIR}/../../NPU_Visualization)
+# trace targets need NPU_Visualization (not in the dev kit): make trace NPU_VIZ=<its folder>
+NPU_VIZ ?=
 TRACE_PROGRAM ?= $(firstword ${PROGRAMS})
 ${OP_BLD}/trace_%.exe: HOST_CXX_FLAGS += -I${NPU_VIZ}/design/targets/aie4/host
 trace trace_view: ${OP_BLD}/${TRACE_HOST_STEM}.exe

@@ -8,7 +8,8 @@ import sys
 import tomllib
 
 Q_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENGINES = os.path.normpath(os.path.join(Q_DIR, "..", "..", "FLM_DLL", "detail", "aie4"))
+# the engines next to std_ops (aie4-launchlib/<engine>/Makefile)
+ENGINES = os.path.normpath(os.path.join(Q_DIR, ".."))
 OUT = os.path.join(Q_DIR, "FORMATS.md")
 DIRS = ("in", "out", "inout")
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_]*$")

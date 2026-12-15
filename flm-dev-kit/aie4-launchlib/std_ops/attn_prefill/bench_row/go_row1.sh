@@ -1,6 +1,6 @@
 #!/bin/bash
 # first build of the leaves: scores of block 0 (mode 3), then a full pass of 2 and 4 key blocks
-P=<work>/r2/attn_prefill_impl/bench_row
+P=${BENCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 cd $P
 bash $P/build_row.sh r4 4 > $P/b_r4.log 2>&1 || { tail -30 $P/b_r4.log; echo BUILD FAILED; exit 1; }
 grep -a "attn_\|bench" $P/b_r4.log | head -20

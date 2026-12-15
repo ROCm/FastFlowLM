@@ -1,0 +1,5 @@
+# Build output only: op packages, images and engine libraries are never committed.
+build/
+qwen3_5vl_npu/pkg/
+__pycache__/
+*.pyc

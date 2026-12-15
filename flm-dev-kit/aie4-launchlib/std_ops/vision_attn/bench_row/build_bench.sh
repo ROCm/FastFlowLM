@@ -3,12 +3,12 @@
 # A plain-XRT build of vision_attn_row (cols x rows cores, the design's own sequence for R rows, S tokens) in
 # out/<name>/: <name>.elf and bench_host.exe. Run: flock /tmp/iron_npu.lock out/<name>/bench_host.exe out/<name>/<name>.elf R S [reps]
 N=$1; COLS=$2; ROWS=$3; R=$4; S=$5; CFG=$6   # env.sh clears the positional parameters
-source <work>/r2/env.sh >/dev/null 2>&1
+source "${AIE_SETUP:-$HOME/setup.sh}" >/dev/null 2>&1
 V=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 H=$(cd "$V/.." && pwd)
 CFG=${CFG:-$V/config.toml}
-LAUNCHLIB=$(realpath $H/../../aie4-launchlib/launchlib)
-AIE4_INC=$(realpath $H/../../aie4-launchlib/include)
+LAUNCHLIB=$(realpath $H/../launchlib)
+AIE4_INC=$(realpath $H/../include)
 PEANO=$AIETOOLS_ROOT/lnx64.o/tools/peano
 export PYTHONPATH=$H/common:$LAUNCHLIB/iron:$PYTHONPATH
 D=$V/bench_row/out/$N; mkdir -p $D/gen; cd $D || exit 1

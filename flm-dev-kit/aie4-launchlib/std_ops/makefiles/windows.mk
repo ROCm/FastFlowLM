@@ -4,14 +4,13 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
 # Windows has no AIE toolchain: the kernels and images are not built here. The
-# programs are the engine's committed packages (PREBUILT_PKG, one package root
-# with every op), refreshed on Linux by the engine's `make copy`. Only the
+# programs come from a Linux build (PREBUILT_PKG: one package root with every op,
+# <op>/<program>/ and <op>/include/; nothing compiled is committed). Only the
 # tests' hosts are built, with MSVC, against those packages' own headers
-# (pkg/<op>/include/: they match the images, the sources' may be newer).
+# (<op>/include/: they match the images, the sources' may be newer).
 #
 # GNU make from PowerShell after `. C:\dev\flm-devenv.ps1` (MSVC), with Git's sh
-# for the recipes, as the engine (FLM_DLL/detail/aie_next/qwen3_6_moe_npu) is
-# built. Dependencies under C:/dev: XRT's headers and xrt_coreutil.lib
+# for the recipes, as the engine (../qwen3_5vl_npu) is built. Dependencies under C:/dev: XRT's headers and xrt_coreutil.lib
 # (xrtNPUfromDLL); launchlib writes the ELF itself (no aiebu).
 
 # Git's tools last: its link and find must not shadow MSVC's link and System32's find.
@@ -21,7 +20,8 @@ export PATH := $(PATH);$(GIT_USR_BIN)
 SHELL := $(GIT_USR_BIN)/sh.exe
 
 WIN_HOME := $(realpath $(dir $(lastword $(MAKEFILE_LIST)))..)
-PREBUILT_PKG ?= $(realpath ${WIN_HOME}/../../FLM_DLL/detail/aie_next/qwen3_6_moe_npu/pkg)
+# make PREBUILT_PKG=<package root copied from Linux>
+PREBUILT_PKG ?=
 XRT_INCLUDE  ?= C:/dev/XRT/src/runtime_src/core/include
 XRT_LIB_DIR  ?= C:/dev/xrtNPUfromDLL
 # -openmp:llvm (the tests use collapse and simd) runs on libomp140, which only

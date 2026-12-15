@@ -11,7 +11,7 @@ The host checks against an fp64 reference. Results: `../NOTES.md`, "Implementati
 | `bench_row.cc` | the core: modes 0 full pass, 1 QK + exp only, 3 scores of block 0, 4 / 5 V transposer, 6 header leaf |
 | `bench_row_design.py` | the one-core design (`--nd` key blocks in the mem tile ring) |
 | `bench_row_host.cpp` | host: `host x.elf nd nb [mode] [seed] [q sigma] [t0]` (t0 = last key that token 0 sees: causal mask) |
-| `build_row.sh <name> <nd>` | builds `out/<name>/<name>.elf` (the paths point to `<work>/r2/attn_prefill_impl/bench_row`) |
+| `build_row.sh <name> <nd>` | builds `out/<name>/<name>.elf` (`P` is this folder, or `BENCH_DIR`) |
 | `go_row*.sh` | the runs of 2026-11-11 (data checks, time against the block count, numerics, transposer, mask) |
 
 The 12-core program `attn_prefill_row` is in the op now (`../kernel/attn_prefill_row.cc`, `../kernel/asm_row/`,
@@ -20,5 +20,5 @@ The 12-core program `attn_prefill_row` is in the op now (`../kernel/attn_prefill
 hardware, 2026-11-11) and no `vadd.f` merge leaf. `vision_attn` copies `attn_asm_r4d_verified.s` and `gen_attn_asm.py`
 from this folder: do not move or rename them.
 
-Run: `source <work>/r2/env.sh`, copy the folder to a work area, set `P` in the scripts, `bash build_row.sh r4 4`,
+Run: `source ~/setup.sh` (../../../MLIR_AIE_SETUP.md), copy the folder to a work area (or set `BENCH_DIR`), `bash build_row.sh r4 4`,
 then `flock /tmp/iron_npu.lock ./bench_row_host.exe out/r4/r4.elf 4 2 0`.

@@ -14,8 +14,8 @@
 #   make clean
 #
 # Needs: g++ (C++20), nlohmann-json3-dev, python3. The library needs no XRT library to write the ELF.
-# The reference test needs XRT (libaiebu.a and its headers in $(XILINX_XRT); source the environment of util-scripts/README.md).
-# The tests that need the designs are in ../pm_runtime_load_singletile/host_test/checks.
+# The reference test needs XRT (libaiebu.a and its headers in $(XILINX_XRT); source /opt/xilinx/xrt/setup.sh).
+# The tests that need designs are the ops' tests in ../std_ops (make -C ../std_ops tests).
 
 here := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 b    := $(here)/build

@@ -14,13 +14,13 @@ AIETOOLS_ROOT ?= $(error set AIETOOLS_ROOT (the aietools of AIE4, with Peano))
 XRT_DIR      ?= /opt/xilinx/xrt
 endif
 
-LAUNCHLIB    := $(realpath ${HOME_DIR}/../../aie4-launchlib/launchlib)
-AIE4_INC := $(realpath ${HOME_DIR}/../../aie4-launchlib/include)
-ENGINE_DIR   := $(realpath ${HOME_DIR}/../../FLM_DLL/detail/aie_next/qwen3_6_moe_npu)
+# aie4-launchlib/launchlib and aie4-launchlib/include (npu_utils, q4nx)
+LAUNCHLIB := $(realpath ${HOME_DIR}/../launchlib)
+AIE4_INC  := $(realpath ${HOME_DIR}/../include)
 
 include ${HOME_DIR}/makefiles/variants.mk
 
-# Host-wide NPU lock shared across std_ops and aie4 engines.
+# Host-wide NPU lock shared across std_ops and the aie4 engines.
 NPU_LOCK ?= flock /tmp/npu_hw.lock
 
 ifneq ($(OS),Windows_NT)

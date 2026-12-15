@@ -2,9 +2,9 @@
 # usage: build_row.sh <name> <nd> [gen_attn_asm.py args]   builds out/<name>/<name>.elf (one core, leaves of attn_prefill_row)
 N=$1; ND=$2; shift; shift
 GEN_ARGS=("$@")   # env.sh clears the positional parameters
-source <work>/r2/env.sh >/dev/null 2>&1
+source "${AIE_SETUP:-$HOME/setup.sh}" >/dev/null 2>&1
 set -- "${GEN_ARGS[@]}"
-P=<work>/r2/attn_prefill_impl/bench_row
+P=${BENCH_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 D=$P/out/$N; mkdir -p $D; cd $D
 PEANO=$AIETOOLS_ROOT/lnx64.o/tools/peano
 export PEANO_BIN=$PEANO/bin
