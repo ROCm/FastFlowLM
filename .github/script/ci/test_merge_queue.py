@@ -448,7 +448,7 @@ class MergeGroupRun(unittest.TestCase):
             for live in LIVE_VALUES:
                 with self.subTest(job=name, live=live):
                     self.assertTrue(runs(self.wf, name, context("merge_group", live)))
-                    # npu-gate failed (a fork's .github/ change): nothing runs.
+                    # npu-gate failed (a fork's entry): nothing runs.
                     self.assertFalse(runs(self.wf, name, context("merge_group", live, gate="failure")))
         self.assertTrue(runs(self.wf, "npu-gate", context("merge_group")))
 

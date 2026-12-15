@@ -162,8 +162,7 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # when changes.py's hipep says so. It builds its own packages (never main's),
 # no dev-kit engine or kernel (the swap commit's binaries are in the tree
 # and its tests test them) and runs no bench. npu-gate trusts an entry whose
-# pull request is from a branch of this repository; one from a fork only
-# when it changes nothing under .github/, and fails otherwise (see
+# pull request is from a branch of this repository and fails a fork's (see
 # npu-gate). summary, the required check, judges it as a pull request's
 # run. Each entry's run has a group of its own and is never cancelled by
 # another entry's.
@@ -1036,16 +1035,18 @@ jobs:
   # A merge queue entry (merge_group) is gated too. Someone with write
   # access queued it once the ruleset's review was in, so it is trusted
   # when the pull request its queue ref names is from a branch of this
-  # repository, in either mode. A fork's entry is trusted only when it
-  # changes nothing under .github/ from the commit it is built on: the
-  # ruleset keeps approvals after a push (dismiss_stale_reviews_on_push is
-  # off for the dev-kit swap App), so a fork could push .github/ changes
-  # after its approval, and those decide what runs on these runners. Such
-  # an entry fails here, closed, and so does one whose pull request or diff
-  # cannot be read: a maintainer takes the change through a branch of this
-  # repository instead. Like the rest of this gate it runs the entry's own
-  # files, so it is defense in depth; code owner review of .github/ is the
-  # boundary.
+  # repository, in either mode: only those with write access push there.
+  # A fork's entry is never trusted and fails here, closed, as does one
+  # whose pull request cannot be read: a maintainer takes the change
+  # through a branch of this repository instead. The ruleset keeps an
+  # approval after a push (dismiss_stale_reviews_on_push and
+  # require_last_push_approval are off), so a fork could push anything,
+  # .github/ or src/, after its review, and the queue has no per-run
+  # approval as npu-approve is for a pull request. This check is no
+  # boundary either: a merge_group run runs the entry's own workflow, which
+  # such a push could change. Forks stay out of the queue until the ruleset
+  # requires approval of the last push (or a check run from main's code
+  # does it); that is a precondition of requiring the queue.
   #
   # The npu-approval environment's reviewers are a separate list, kept by
   # repository admins; it should prevent self-review and not let admins
@@ -1058,7 +1059,8 @@ jobs:
                && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
     runs-on: ubuntu-latest
-    # pull-requests: read: a merge queue entry's pull request (is it a fork's).
+    # pull-requests: read: a merge queue entry's pull request (is it a
+    # fork's). release.yml grants it to this workflow for that.
     permissions:
       contents: read
       pull-requests: read
@@ -1068,16 +1070,6 @@ jobs:
       # The one list of trusted logins, for both checks below.
       NPU_TRUSTED: '["zaneni6", "michyu-amd", "tawei-amd", "alfxu-amd", "shdu-amd"]'
     steps:
-      # A merge queue entry's history, trees only: the .github/ diff of a
-      # fork's entry (below).
-      - name: Checkout code
-        if: github.event_name == 'merge_group'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          filter: blob:none
-          persist-credentials: false
-
       - name: Check whether the run is trusted
         id: trust
         env:
@@ -1085,8 +1077,6 @@ jobs:
           IS_PR: ${{ github.event_name == 'pull_request' }}
           IS_MQ: ${{ github.event_name == 'merge_group' }}
           MQ_REF: ${{ github.event.merge_group.head_ref }}
-          MQ_BASE: ${{ github.event.merge_group.base_sha }}
-          MQ_HEAD: ${{ github.event.merge_group.head_sha }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
           AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
           ACTOR: ${{ github.triggering_actor }}
@@ -1128,9 +1118,9 @@ jobs:
             # A merge queue entry, which someone with write access queued
             # after the review the ruleset requires: trusted when the pull
             # request the queue ref names is from a branch of this
-            # repository, in either mode; one from a fork only when the
-            # entry changes nothing under .github/ (see above). Anything
-            # this cannot read fails the job, and so summary.
+            # repository, in either mode; one from a fork never (see
+            # above). Anything this cannot read fails the job, and so
+            # summary.
             pr=""
             if [[ "${MQ_REF}" =~ ^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]+$ ]]; then
               pr="${BASH_REMATCH[1]}"
@@ -1144,19 +1134,11 @@ jobs:
               exit 1
             fi
             if [ "${head_repo}" != "${GITHUB_REPOSITORY}" ]; then
-              if ! drift=$(git diff --name-only --no-renames "${MQ_BASE}" "${MQ_HEAD}" -- .github); then
-                echo "::error::cannot diff the merge queue entry (${MQ_BASE}..${MQ_HEAD}) for .github/ changes: not trusted"
-                exit 1
-              fi
-              if [ -n "${drift}" ]; then
-                echo "::error::pull request #${pr} is from a fork (${head_repo:-deleted}) and changes .github/, which decides what runs on the NPU runners: the merge queue does not run it. A maintainer takes it through a branch of this repository (push its commits to a branch here, open a pull request from that branch and queue that one instead)."
-                echo "Changed under .github/:"
-                echo "${drift}"
-                exit 1
-              fi
+              echo "::error::pull request #${pr} is from a fork (${head_repo:-deleted}): the merge queue runs no fork's code on the NPU runners, as nobody approves its last push. A maintainer takes it through a branch of this repository (push its commits to a branch here, open a pull request from that branch and queue that one instead)."
+              exit 1
             fi
             trusted=true
-            echo "merge_group ${MQ_REF}: pull request #${pr} from ${head_repo:-a deleted fork}" \
+            echo "merge_group ${MQ_REF}: pull request #${pr} from ${head_repo}" \
                  "(queued by ${ACTOR}) -> trusted: ${trusted}"
           else
             # A gated dispatch (or push) has no author or fork: the one
@@ -2609,7 +2591,7 @@ jobs:
           echo "npu-gate: ${GATE} (trusted: ${TRUSTED}); npu-approve: ${APPROVE}; xrt: ${XRT_OK}; hrx: ${HRX_OK}"
           case "${GATE}" in
             success) ;;
-            *) echo "::error::npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's change to .github/)"; exit 1 ;;
+            *) echo "::error::npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's pull request)"; exit 1 ;;
           esac
           # A missing approval fails only when some NPU job needed it: a
           # dev-kit pull request that staged nothing runs none (npu-approve
