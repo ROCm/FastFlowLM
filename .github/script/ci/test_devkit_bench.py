@@ -1541,7 +1541,12 @@ class Workflows(unittest.TestCase):
         nightly = "\n".join(jobs["devkit-bench-nightly"])
         self.assertNotIn("- test-", nightly)
         self.assertIn("mode: nightly", nightly)
-        self.assertIn("      - test-win-hrx\n", "\n".join(jobs["devkit-bench"]) + "\n")
+        # A pull request's bench does not wait for the product tests either: it
+        # reads the packages, and waiting cost the whole test time (#1470).
+        pr_bench = "\n".join(jobs["devkit-bench"]) + "\n"
+        self.assertNotIn("- test-", pr_bench)
+        self.assertIn("      - devkit-stage\n", pr_bench)
+        self.assertIn("      - build-win-hrx\n", pr_bench)
         self.assertNotIn("devkit-bench-plan", workflow("devkit-bench.yml"))
         # Called and dispatched only: Build and Test's own triggers run it.
         on = "\n".join(__import__("devkit_check")._top_block(workflow("devkit-bench.yml"), "on"))
