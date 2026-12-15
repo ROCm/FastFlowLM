@@ -284,8 +284,9 @@ static bool validate_inline_image(std::string& url, ImageReader& reader, std::st
             why = "data URL media type is not an image";
             return false;
         }
-        if (tool_result && media_type != "image/png" && media_type != "image/jpeg" && media_type != "image/webp") {
-            why = "tool images must use image/png, image/jpeg or image/webp";
+        if (tool_result && media_type != "image/png" && media_type != "image/jpeg" &&
+            media_type != "image/jpg" && media_type != "image/webp") {
+            why = "tool images must use image/png, image/jpeg, image/jpg or image/webp";
             return false;
         }
         if (header.size() < 7 || header.compare(header.size() - 7, 7, ";base64") != 0) {

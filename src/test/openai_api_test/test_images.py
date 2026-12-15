@@ -54,7 +54,6 @@ def png(width: int, height: int, rgb: tuple[int, int, int] = (255, 0, 0), *, pix
 
 RED_PNG = png(64, 64)
 BLUE_PNG = png(64, 64, (0, 0, 255))
-# 64 x 64 solid red / blue, lossless WebP (ffmpeg -c:v libwebp -lossless 1)
 # Solid red 64x64 JPEG, generated once so the suite needs no image library.
 RED_JPEG = base64.b64decode(
     "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYn"
@@ -63,6 +62,7 @@ RED_JPEG = base64.b64decode(
     "FgEBAQEAAAAAAAAAAAAAAAAAAAYI/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AnQCOaRAAAAAAAAAAAAAAAAAA"
     "AAAAAAAAAAAAf//Z"
 )
+# 64 x 64 solid red / blue, lossless WebP (ffmpeg -c:v libwebp -lossless 1)
 RED_WEBP = base64.b64decode("UklGRiIAAABXRUJQVlA4TBUAAAAvP8APAAcQ9Y/+B4CE8P+9FtH/1A8A")
 BLUE_WEBP = base64.b64decode("UklGRiIAAABXRUJQVlA4TBUAAAAvP8APAAcQ0f/+B4CE8P+9FtH/1A8A")
 GIF = (b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\x00\x00\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00"
@@ -261,7 +261,8 @@ def tool_image_content_parts(api: Api) -> None:
     expect(red_blue(red, blue),
            f"tool images did not affect vision: red -> {red!r}, blue -> {blue!r}")
 
-    expect(red_blue(tool_answer(RED_JPEG, "image/jpeg"), blue), "JPEG tool pixels did not reach the model")
+    for mime in ("image/jpeg", "image/jpg"):
+        expect(red_blue(tool_answer(RED_JPEG, mime), blue), f"{mime} tool pixels did not reach the model")
 
 
 @case(tier="core", guards="#1326")
@@ -396,6 +397,8 @@ def tool_bad_image_refused(api: Api) -> None:
     expect_400(api, messages, "remote image URLs are not supported", param=field)
     messages[2]["content"] = [image_part(data_url(RED_PNG, "image/gif"))]
     expect_400(api, messages, "tool images must use", param=field)
+    messages[2]["content"] = [image_part(data_url(RED_JPEG[:64], "image/jpg"))]
+    expect_400(api, messages, "truncated or corrupt", param=field)
     messages[2]["content"] = "Camera result"
     messages[2]["images"] = [b64(RED_PNG)]
     expect_400(api, messages, "only supported in user messages", param="messages[2].images")
