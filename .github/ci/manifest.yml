@@ -139,10 +139,12 @@ rules:
              ".github/workflows/model-extension-build.yml",
              ".github/actions/{detect-changes,install-package,lin-build,npu-test,win-build}/**",
              ".github/actions/devkit-{assemble-xclbins,build-lib-lin,build-lib-win,build-xclbins}/**",
+             ".github/actions/devkit-{build-lib-assemble,build-lib-check}/**",
              ".github/actions/devkit-{overlay-package,stage-apply,xclbin-plan}/**",
              ".github/script/ci/{aie_image_hash,changes,check_sampler_defaults,devkit_assemble_xclbins}.py",
              ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
              ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
+             ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json}",
              ".github/script/ci/package_plan.py"], impact: workflow}
   # No catch-all for .github/workflows/: a new workflow matches no rule
   # until it is named here or in the ci-unit rule above (one Build and Test
@@ -319,8 +321,8 @@ also:
              ".github/actions/{detect-changes,devkit*}/**", ".github/script/ci/**"],
      unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**"], add: [devkit-ci]}
   - {paths: [".github/workflows/devkit-engines.yml", ".github/actions/devkit-build-lib-*/**",
-             ".github/script/ci/{devkit_symbol_clash.py,setup_windows_deps.ps1}", ".github/windows-deps/**"],
-     add: [engine-build-ci]}
+             ".github/script/ci/{devkit_symbol_clash.py,devkit_engine_shards.py,devkit_engine_seconds.json}",
+             ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [engine-build-ci]}
   # Product files the dev kit builds from (DEVKIT_FROM_PRODUCT). A library
   # an engines.json unit builds is the dev kit's output, not an input.
   - {paths: ["src/lib/xrt/{libaiebu.a,aiebu_static.lib}"], add: [devkit-link],
@@ -425,6 +427,20 @@ switches:
     activated: "2026-12-14"
     observe_until: "2026-12-28"
     delete_by: "2027-01-11"
+    owner: zaneni6
+  # devkit-engines.yml's most engine shards per build, overriding
+  # devkit_engine_shards.py's ENGINE_SHARDS (unset) without a pull request;
+  # "1" builds each runtime in one job, as before the shards. activated is
+  # a placeholder: move it, observe_until and delete_by to the day the
+  # shards merge (+14, +28 days).
+  CI_ENGINE_SHARDS:
+    values: [unset, "1"]
+    default: unset
+    legacy: "1"
+    activated: "2026-12-15"
+    observe_until: "2026-12-29"
+    delete_by: "2027-01-12"
+    note: "any whole number 1-16 (devkit_engine_shards.py MAX_SHARDS_LIMIT); unset: ENGINE_SHARDS"
     owner: zaneni6
   CI_MQ_LIVE:
     values: ["false", "true"]

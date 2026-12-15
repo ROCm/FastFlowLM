@@ -529,7 +529,9 @@ jobs:
   # schedule only, devkit-stage and devkit_swap.py read the pull request's
   # devkit-engines, and summary counts a skipped job as passed). Not for a
   # release: the dev kit ships in no package. packages: read pulls the
-  # build-environment container.
+  # build-environment container. Every engine (shared code, the full
+  # refresh, the nightly) builds in shards, up to CI_ENGINE_SHARDS per
+  # runtime, and is assembled into the same devkit-libs-* (devkit-engines.yml).
   devkit-engines:
     needs: changes
     if: >-

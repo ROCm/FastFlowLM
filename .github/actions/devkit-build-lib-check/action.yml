@@ -1,0 +1,93 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: Dev-kit engines (Linux checks)
+description: >
+  Checks a whole set of Linux dev-kit engine libraries (flm-dev-kit/FLM_DLL)
+  for one runtime: with hrx, that they link HRX and not XRT; with either,
+  that no two engines share a process-wide singleton. devkit-build-lib-lin
+  runs it on its own build, and devkit-build-lib-assemble on the libraries
+  of a build split into shards, which no shard holds whole. Needs the
+  repository checked out first (.github/script/ci, and src/lib/<runtime>
+  when engines is not all), readelf, nm and python3, and only contents:
+  read.
+
+inputs:
+  runtime:
+    description: xrt or hrx.
+    required: true
+  engines:
+    description: >
+      The engines the build built after the priority units (comma-separated
+      detail/ names), or "all".
+    required: false
+    default: all
+  dir:
+    description: The directory of the libraries (lib*.so).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # No library may need XRT or aiebu. A library that calls the hrx_* API
+    # must need libhrx.so; the CPU-only units (q4nx, gemm, ...) call none,
+    # so --as-needed leaves libhrx.so out of them. At least one library
+    # must call it, or this is not an HRX build.
+    - name: Check the libraries link HRX and not XRT
+      if: inputs.runtime == 'hrx'
+      shell: bash
+      working-directory: ${{ inputs.dir }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        libs=(*.so)
+        if [ ${#libs[@]} -eq 0 ]; then
+          echo "::error::No engine libraries were built."
+          exit 1
+        fi
+        rc=0
+        users=0
+        for lib in "${libs[@]}"; do
+          needed=$(readelf -d "${lib}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+          if grep -Eq '^lib(xrt_coreutil|aiebu)' <<< "${needed}"; then
+            echo "::error::${lib} needs XRT: $(tr '\n' ' ' <<< "${needed}")"
+            rc=1
+          fi
+          if nm -D --undefined-only "${lib}" | grep -Eq ' hrx_[a-z_]+'; then
+            users=$((users + 1))
+            if ! grep -q '^libhrx\.so' <<< "${needed}"; then
+              echo "::error::${lib} calls hrx_* but does not need libhrx.so"
+              rc=1
+            fi
+          fi
+        done
+        if [ "${users}" -eq 0 ]; then
+          echo "::error::No library calls the hrx_* API: not an HRX build."
+          rc=1
+        fi
+        echo "${#libs[@]} libraries, ${users} calling HRX."
+        exit "${rc}"
+
+    # flm loads every engine into one process on Linux: two engines that
+    # export the same GNU-unique symbol (inline variable, function-local
+    # static) silently share one copy. See the script's docstring. When only
+    # some engines were built, the rest are checked as the package will
+    # ship them, from src/lib/<runtime>, with the built ones over them.
+    - name: Check engines do not share process-wide singletons
+      shell: bash
+      env:
+        RUNTIME: ${{ inputs.runtime }}
+        ENGINES: ${{ inputs.engines || 'all' }}
+        LIB_DIR: ${{ inputs.dir }}
+      run: |
+        set -euo pipefail
+        dir="${LIB_DIR}"
+        if [ "${ENGINES}" != all ]; then
+          merged="${RUNNER_TEMP}/devkit-clash-libs"
+          rm -rf "${merged}"
+          mkdir -p "${merged}"
+          cp src/lib/"${RUNTIME}"/lib*.so "${merged}"/
+          cp -f "${dir}"/*.so "${merged}"/
+          dir="${merged}"
+        fi
+        python3 .github/script/ci/devkit_symbol_clash.py "${dir}"
