@@ -177,7 +177,8 @@ def scores_do_not_depend_on_the_other_documents(api: Api) -> None:
 def long_mixed_documents_score_as_they_do_alone(api: Api) -> None:
     """40 documents of mixed length, one over a 4096-token prefill chunk and one over the 8192-token
     context in one request: each scores as it does alone, bit for bit, and only the last one is cut.
-    Both long documents start with the answer to the query and score above every document without it.
+    Both long documents start with the answer to the query, score above every document without it,
+    and score above 0.5.
 
     The request fills several batched passes of different sizes; the documents sent alone then run on
     fewer rows than the passes before them; the long one takes two prefill chunks; the over-long one is
@@ -208,6 +209,10 @@ def long_mixed_documents_score_as_they_do_alone(api: Api) -> None:
            f"the long relevant document scores {together[long_at]!r}, an unrelated one {unrelated!r}")
     expect(together[over_at] > unrelated,
            f"the cut relevant document scores {together[over_at]!r}, an unrelated one {unrelated!r}")
+    # A chunk that skipped the cache sees neither the query nor the answer, and could still beat the
+    # random words: also ask for a score that says yes, as the short Beijing document has to.
+    expect(together[long_at] > 0.5, f"the long relevant document scores {together[long_at]!r}")
+    expect(together[over_at] > 0.5, f"the cut relevant document scores {together[over_at]!r}")
     tokens = []
     for i, document in enumerate(documents):
         alone = rerank(api, [document])
