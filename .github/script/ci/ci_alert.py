@@ -4,7 +4,7 @@
 """Turns a failed Build and Test run on main into issues someone will see.
 
     ci_alert.py --repo <owner/name> --run <run id> [--dry-run] [--wait <minutes>]
-                [--dispatch-ref <ref>]
+                [--dispatch-ref <ref>] [--github-output]
 
 .github/workflows/ci-alert.yml runs this from the default branch when a
 Build and Test run of main (a push or the nightly) ends in failure. Before
@@ -50,17 +50,30 @@ Cases the known-failures file (.github/script/npu_test/known_failures.json)
 lists are reported as WARN by the NPU tests, so they never reach this.
 
 The merge queue (.github/ci/MERGE_QUEUE.md; nothing here happens before a
-ruleset turns it on):
-  - a failed merge_group run (ref gh-readonly-queue/main/pr-<n>-<base>):
-    the queue removed pull request <n>. It gets a comment naming the run,
-    the pull requests ahead of it in the group and the failures, each
-    marked when an open ci-failure issue tracks it on main. No issue is
-    opened and nothing is re-run: the failure never reached main
-  - with --mq-live true (CI_MQ_LIVE): a push to main whose commit no
-    merge_group run tested (nor, with a passing run, its tree) bypassed the
-    queue. One issue, labelled ci-mq:bypass, names the commit, its author
-    and who pushed it; each later bypass is a comment on it. Checked on
-    the push run's first attempt, whatever it concluded
+ruleset requires it):
+  - a failed merge_group run (ref gh-readonly-queue/main/pr-<n>-<parent>,
+    where <parent> is the commit the entry is built on: main, or the queue
+    commit of the entry ahead of it): the queue removes pull request <n>.
+    Its state is read first (GraphQL): merged, or still in the queue with
+    another queue commit (the queue rebuilt it after an entry ahead
+    failed), and nothing is said on it. Otherwise it gets a comment naming
+    the run, the main commit the group starts from and the pull requests
+    ahead of it (compare main...<entry>: the queue commits not on main),
+    and the failures, each marked when an open ci-failure issue tracks it
+    on main. No issue is opened and the run is not re-run: the failure
+    never reached main. When only runners were lost, or every failure is
+    open on main already, a pull request of this repository goes back into
+    the queue once per head (a marker in the comment): --github-output
+    writes requeue_pr and requeue_head, and ci-alert.yml's requeue job adds
+    it with the App's token (an entry the workflow's token adds starts no
+    merge_group run)
+  - once main's active rules require the merge queue (read as
+    devkit_auto_swap.py merge-mode reads them): a push to main whose commit
+    no merge_group run tested (nor, with a passing run, its tree) bypassed
+    the queue. One issue, labelled ci-mq:bypass, names the commit, its
+    author and who pushed it; each later bypass is a comment on it. Checked
+    on the push run's first attempt, whatever it concluded; a check that
+    fails is a note, and the run's failures are reported as before
 
 Standard library only; the GitHub calls go through Api, which the tests
 replace. --dry-run reads everything and prints what it would write.
@@ -84,6 +97,7 @@ from typing import Optional
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import devkit_auto_swap as das  # noqa: E402
 import devkit_swap as ds  # noqa: E402
 
 LABEL = "ci-failure"
@@ -125,10 +139,21 @@ GENERIC_ERRORS = re.compile(r"^(Process completed with exit code \d+\.?"
                             r"|NPU tests failed; see the summary.*)$")
 INFRA_ANNOTATIONS = re.compile(r"lost communication with the server|runner has received a shutdown signal", re.I)
 PR_IN_MESSAGE = re.compile(r"\(#(\d+)\)|Merge pull request #(\d+)")
-# A merge queue entry's ref: the pull request and the commit of main its
-# group starts from (merge_group base_sha).
-QUEUE_REF = re.compile(r"^gh-readonly-queue/main/pr-(?P<pr>\d+)-(?P<base>[0-9a-f]{40})$")
+# A merge queue entry's ref: the pull request and the commit the entry is
+# built on (merge_group base_sha): main for the first entry, the queue
+# commit of the entry ahead of it for a later one. Not main's commit then.
+QUEUE_REF = re.compile(r"^gh-readonly-queue/main/pr-(?P<pr>\d+)-(?P<parent>[0-9a-f]{40})$")
 QUEUE_MARKER = "<!-- ci-alert:queue -->"
+# In the queue comment that puts a pull request back into the queue: once
+# per head.
+QUEUE_RETRY = "<!-- ci-alert:queue-retry {} -->"
+QUEUE_STATE = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state merged isCrossRepository headRefOid isInMergeQueue mergeQueueEntry { headCommit { oid } }
+    }
+  }
+}"""
 BYPASS_LABEL = ("ci-mq:bypass", "5319e7", "A push to main that did not come through the merge queue (ci-alert)")
 BYPASS_MARKER = "<!-- ci-alert:bypass -->"
 BYPASS_TITLE = "push to main bypassed the merge queue"
@@ -405,7 +430,16 @@ class Api(ds.Api):
         return self._get(f"commits/{sha}")
 
     def compare_commits(self, base: str, head: str) -> list:
-        return (self._get(f"compare/{base}...{head}", {"per_page": 250}) or {}).get("commits") or []
+        return self.compare(base, head).get("commits") or []
+
+    def compare(self, base: str, head: str) -> dict:
+        return self._get(f"compare/{base}...{head}", {"per_page": 250}) or {}
+
+    # GraphQL, main's active rules and a pull request's comments, read as the
+    # auto-swap bot reads them.
+    graphql = das.Api.graphql
+    branch_rules = das.Api.branch_rules
+    issue_comments = das.Api.issue_comments
 
     def runs(self, params: dict, limit: int = 100) -> list:
         return self._paged(f"actions/workflows/{WORKFLOW}/runs", "workflow_runs", params, limit=limit)
@@ -579,11 +613,16 @@ def stale_base(api, pull: dict, sha: str) -> tuple[Optional[bool], str]:
 
 def merged_since(api, base: str, head: str) -> list:
     """The pull request numbers in base..head, from the commit subjects."""
-    numbers = []
     try:
         commits = api.compare_commits(base, head)
     except ds.SwapError:
-        return numbers
+        return []
+    return pulls_in(commits)
+
+
+def pulls_in(commits: list) -> list:
+    """The pull request numbers the commits' subjects name, in order."""
+    numbers = []
     for c in commits:
         subject = ((c.get("commit") or {}).get("message") or "").split("\n", 1)[0]
         for m in PR_IN_MESSAGE.finditer(subject):
@@ -698,6 +737,7 @@ class Plan:
     notes: list = field(default_factory=list)
     aliases: dict = field(default_factory=dict)    # signature: older signatures of its issue
     queue_note: Optional[tuple] = None             # (pull request removed from the queue, comment)
+    requeue: Optional[tuple] = None                # (that pull request, its head): add it to the queue again
     bypass: str = ""                               # this push's entry in the bypass issue
 
 
@@ -718,27 +758,26 @@ def check_run(run: dict, repo: str) -> str:
     return ""
 
 
-def plan_alert(api, run_id: int, repo: str = "", mq_live: bool = False) -> Plan:
+def plan_alert(api, run_id: int, repo: str = "") -> Plan:
     plan = Plan()
     run = api.run(str(run_id))
-    why = check_run(run, repo or ((run.get("repository") or {}).get("full_name") or ""))
+    repo = repo or ((run.get("repository") or {}).get("full_name") or "")
+    why = check_run(run, repo)
     if why:
         plan.notes.append(f"run {run_id}: {why}: nothing to report")
         return plan
     if run.get("status") != "completed":
         plan.notes.append(f"run {run_id} is {run.get('status')}: nothing to report yet")
         return plan
-    # Whatever the push's run concluded: once the queue is live, every push
-    # to main should be a queue merge.
-    if mq_live and run.get("event") == "push" and int(run.get("run_attempt") or 1) == 1:
-        plan.bypass = bypass_entry(api, run)
-        if not plan.bypass:
-            plan.notes.append(f"run {run_id}: {str(run.get('head_sha'))[:12]} came through the merge queue")
+    # Whatever the push's run concluded: once main requires the queue, every
+    # push to main should be a queue merge.
+    if run.get("event") == "push" and int(run.get("run_attempt") or 1) == 1:
+        check_bypass(api, plan, run, run_id)
     if run.get("conclusion") != "failure":
         plan.notes.append(f"run {run_id} concluded {run.get('conclusion')}: nothing to report")
         return plan
     if run.get("event") == "merge_group":
-        return plan_queue(api, plan, run, run_id)
+        return plan_queue(api, plan, run, run_id, repo)
     jobs = outcomes(api, run_id)
     if not jobs:
         plan.notes.append(f"run {run_id} failed with no failed job (cancelled or a startup failure)")
@@ -843,19 +882,31 @@ def plan_alert(api, run_id: int, repo: str = "", mq_live: bool = False) -> Plan:
 
 # ── the merge queue ──────────────────────────────────────────────────────────
 
-def plan_queue(api, plan: Plan, run: dict, run_id: int) -> Plan:
-    """A failed merge_group run: the queue removed its entry's pull request
-    (or, while summary is no required check, merged it anyway: the comment
-    says which, from the pull request's merged_at).
-    The comment on that pull request names the group (the pull requests
-    ahead of it, from the commits between the group's base and the entry),
-    the run and its failures, each marked when an open ci-failure issue
-    already tracks it on main. Nothing is re-run (the entry's ref is gone
-    once the queue removes it) and no ci-failure issue is opened: the
-    failure never reached main."""
+def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
+    """A failed merge_group run: the queue removes its entry's pull request.
+    Nothing is said on a pull request merged since, or one the queue has
+    rebuilt (in the queue with another queue commit: an entry ahead failed
+    and this run tested a group that no longer exists). Otherwise the
+    comment names the group (the main commit it starts from and the pull
+    requests ahead of it), the run and its failures, each marked when an
+    open ci-failure issue already tracks it on main. No ci-failure issue is
+    opened and the run is not re-run (the entry's ref is gone once the
+    queue removes it): the failure never reached main. A pull request of
+    this repository whose run only lost runners, or whose every failure is
+    open on main already, goes back into the queue once per head."""
     m = QUEUE_REF.match(str(run.get("head_branch") or ""))
-    entry, base = int(m["pr"]), m["base"]
-    ahead = [n for n in merged_since(api, base, str(run.get("head_sha") or "")) if n != entry]
+    entry, head = int(m["pr"]), str(run.get("head_sha") or "")
+    state = queue_state(api, repo, entry)
+    if state is not None and state.get("merged"):
+        plan.notes.append(f"merge_group run {run_id} of #{entry} failed; #{entry} is merged since: "
+                          "nothing to say on it")
+        return plan
+    queued = str((((state or {}).get("mergeQueueEntry") or {}).get("headCommit") or {}).get("oid") or "")
+    if state is not None and state.get("isInMergeQueue") and queued != head:
+        plan.notes.append(f"merge_group run {run_id} of #{entry} failed, but #{entry} is in the queue again "
+                          f"at {queued[:12] or 'a commit not built yet'}: this run is superseded, nothing to say")
+        return plan
+    base, ahead = queue_group(api, entry, head)
     jobs = outcomes(api, run_id)
     open_by_id = {}
     for issue in api.open_issues(LABEL):
@@ -864,10 +915,13 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int) -> Plan:
             open_by_id[found.group(1)] = issue
     group = ", ".join(f"#{n}" for n in ahead)
     lines = [f"- run: {run.get('html_url')} (attempt {run.get('run_attempt', 1)})",
-             f"- merge group: main at `{base[:12]}`" + (f", then {group} ahead of it" if group else "")
-             + f", then this pull request (`{str(run.get('head_sha'))[:12]}`)"]
+             "- merge group: " + (f"main at `{base[:12]}`" if base else "main")
+             + (f", then {group} ahead of it" if group else "")
+             + f", then this pull request (`{head[:12]}`)"]
     plan.notes.append(f"merge_group run {run_id} of #{entry} failed"
                       + (f"; ahead of it: {group}" if group else ""))
+    if state is None:
+        plan.notes.append(f"#{entry}'s merge queue state could not be read: no retry")
     infra = [j for j in jobs if j.infra]
     real = [f for j in jobs if not j.infra for f in j.failures]
 
@@ -883,36 +937,102 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int) -> Plan:
             known.append(int(issue["number"]))
     for j in infra:
         lines.append(f"- infra: {code(j.name)} lost its runner {code(j.runner or '?')} ({j.url})")
+    all_known = bool(known) and all(open_on_main(f) for f in real)
+    retry, why_not = retry_head(api, state, entry) if jobs and (not real or all_known) else ("", "")
+    if why_not:
+        plan.notes.append(f"#{entry} is not added to the queue again: {why_not}")
+    again = (" CI alert adds it to the queue again (once for this head); if it is not back in the queue "
+             "soon, add it by hand." if retry else " Add it to the queue again.")
+    if retry:
+        plan.requeue = (entry, retry)
     if not jobs:
         verdict = "It failed with no failed job (cancelled or a startup failure): add it to the queue again."
     elif not real:
-        verdict = ("Only runners were lost: nothing in this pull request failed. Add it to the queue again.")
-    elif known and all(open_on_main(f) for f in real):
+        verdict = "Only runners were lost: nothing in this pull request failed." + again
+    elif all_known:
         verdict = (f"Every failure is open on main already ({', '.join(f'#{n}' for n in known)}): likely not this "
-                   f"pull request's. Add it to the queue again once main is fixed, or say so in the issue.")
+                   f"pull request's." + (again + " If it fails the same way, wait for main's fix or say so in "
+                                         "the issue." if retry else
+                                         " Add it to the queue again once main is fixed, or say so in the issue."))
     else:
         verdict = ("Fix the failure and add the pull request to the queue again"
                    + (f"; some failures are open on main already ({', '.join(f'#{n}' for n in known)})"
                       if known else "")
                    + (f". A failure caused by a pull request ahead of it in the group fails that entry's run "
                       f"first and removes it too" if group else "") + ".")
-    # While summary is no required check (the queue's observation week),
-    # the queue merges an entry whatever its run concludes.
-    try:
-        merged = bool((api.pull(entry) or {}).get("merged_at"))
-    except ds.SwapError:
-        merged = False
-    if merged:
-        intro = ("Build and Test failed on this pull request's merge queue entry. Its `summary` is no "
-                 "required check yet (the queue's observation, `.github/ci/MERGE_QUEUE.md`), so the queue "
-                 "merged it anyway.")
-        verdict = "Check whether the failure is this pull request's: it is on main now."
-    else:
-        intro = "Build and Test failed on this pull request's merge queue entry, so the queue removed it."
-    body = (f"{QUEUE_MARKER}\n{intro}\n\n" + "\n".join(lines) + f"\n\n{verdict}"
+    intro = "Build and Test failed on this pull request's merge queue entry, so the queue removed it."
+    marker = QUEUE_MARKER + (f"\n{QUEUE_RETRY.format(retry)}" if plan.requeue else "")
+    body = (f"{marker}\n{intro}\n\n" + "\n".join(lines) + f"\n\n{verdict}"
             + (f"\n\n{failure_table(real)}" if real else ""))
     plan.queue_note = (entry, body[:MAX_BODY])
     return plan
+
+
+def queue_state(api, repo: str, number: int) -> Optional[dict]:
+    """The pull request's state, merge and queue entry (QUEUE_STATE), or None
+    when it cannot be read."""
+    if "/" not in repo:
+        return None
+    owner, name = repo.split("/", 1)
+    try:
+        pull = ((api.graphql(QUEUE_STATE, {"owner": owner, "name": name, "number": int(number)})
+                 .get("repository") or {}).get("pullRequest"))
+    except (ds.SwapError, AlertError):
+        return None
+    return pull if isinstance(pull, dict) else None
+
+
+def queue_group(api, entry: int, head: str) -> tuple[str, list]:
+    """The main commit a queue entry's group starts from, and the pull
+    requests ahead of it: compare main...<the entry's queue commit>, whose
+    commits are the queue commits not on main. The ref's suffix is no help:
+    it is the commit the entry is built on, the queue commit of the entry
+    ahead when there is one. An entry ahead that merged since is on main
+    and not named (it passed)."""
+    try:
+        compared = api.compare("main", head)
+    except (ds.SwapError, AlertError):
+        return "", []
+    base = str((compared.get("merge_base_commit") or {}).get("sha") or "")
+    return base, [n for n in pulls_in(compared.get("commits") or []) if n != entry]
+
+
+def retry_head(api, state: Optional[dict], entry: int) -> tuple[str, str]:
+    """(head, "") when the pull request may go back into the queue at its
+    head, else ("", why not): open, of this repository (a fork's goes in by
+    a maintainer's hand only), not added again for this head before."""
+    if state is None:
+        return "", "its state could not be read"
+    head = str(state.get("headRefOid") or "")
+    if state.get("state") != "OPEN":
+        return "", f"it is {str(state.get('state')).lower()}"
+    if state.get("isCrossRepository"):
+        return "", "it is a fork's"
+    if not ds.SHA1.match(head):
+        return "", "its head is unknown"
+    try:
+        comments = api.issue_comments(entry)
+    except (ds.SwapError, AlertError) as exc:
+        return "", f"its comments could not be read ({exc})"
+    if any(QUEUE_RETRY.format(head) in str((c or {}).get("body") or "") for c in comments):
+        return "", f"it went back into the queue at {head[:12]} once already"
+    return head, ""
+
+
+def check_bypass(api, plan: Plan, run: dict, run_id: int) -> None:
+    """plan.bypass for a push to main that no merge_group run tested, once
+    main's active rules require the merge queue. A failed lookup is a
+    note: the run's failures are still reported."""
+    try:
+        if das.merge_mode(api, "main", wait=5.0)["mode"] != "queue":
+            plan.notes.append(f"run {run_id}: main requires no merge queue: no bypass check")
+            return
+        plan.bypass = bypass_entry(api, run)
+    except (ds.SwapError, AlertError) as exc:
+        plan.notes.append(f"run {run_id}: the bypass check failed ({exc}): check this push by hand")
+        return
+    if not plan.bypass:
+        plan.notes.append(f"run {run_id}: {str(run.get('head_sha'))[:12]} came through the merge queue")
 
 
 def bypass_entry(api, run: dict) -> str:
@@ -942,11 +1062,11 @@ def bypass_entry(api, run: dict) -> str:
 
 
 def bypass_issue_body(entry: str) -> str:
-    return (f"{BYPASS_MARKER}\nWith the merge queue live (CI_MQ_LIVE), every push to main should be a queue "
+    return (f"{BYPASS_MARKER}\nMain requires the merge queue, so every push to main should be a queue "
             f"merge. This push was not, so its tree was not tested as a merge group before it landed:\n\n"
             f"{entry}\n\nOpened by `.github/workflows/ci-alert.yml`; later bypasses are added as comments. "
-            f"See `.github/ci/MERGE_QUEUE.md` (bypass) for what to check. Close this issue once each push "
-            f"is accounted for.")[:MAX_BODY]
+            f"See `.github/ci/MERGE_QUEUE.md` (bypass) for what to check, including a Build and Test run "
+            f"of the commit in the queue's mode. Close this issue once each push is accounted for.")[:MAX_BODY]
 
 
 def pull_note_text(note: tuple, numbers: dict) -> str:
@@ -1027,6 +1147,9 @@ def render(plan: Plan) -> str:
         out.append(f"would comment on pull request #{plan.pull_note[0]}:\n{pull_note_text(plan.pull_note, {})}")
     if plan.queue_note:
         out.append(f"would comment on pull request #{plan.queue_note[0]}:\n{plan.queue_note[1]}")
+    if plan.requeue:
+        out.append(f"would add #{plan.requeue[0]} at {plan.requeue[1]} to the merge queue again "
+                   f"(ci-alert.yml's requeue job)")
     if plan.bypass:
         out.append(f"would open or comment on the issue \"{BYPASS_TITLE}\":\n{plan.bypass}")
     return "\n".join(out)
@@ -1052,9 +1175,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--wait", type=float, default=0, help="minutes to wait for the run to complete first")
     ap.add_argument("--dispatch-ref", default="", help="re-dispatch ci-alert.yml on this ref after a re-run")
-    ap.add_argument("--mq-live", default=os.environ.get("CI_MQ_LIVE", ""),
-                    help='"true" once the merge queue is live (CI_MQ_LIVE): a push to main that no merge_group '
-                         "run tested is reported as a bypass")
+    ap.add_argument("--github-output", action="store_true",
+                    help="write requeue_pr and requeue_head to $GITHUB_OUTPUT (ci-alert.yml's requeue job)")
     args = ap.parse_args(argv)
     if not REPO.match(args.repo):
         print(f"ci_alert: bad --repo {args.repo!r}", file=sys.stderr)
@@ -1067,10 +1189,13 @@ def main(argv=None) -> int:
     try:
         if args.wait:
             wait_for(api, args.run, args.wait)
-        plan = plan_alert(api, args.run, args.repo, mq_live=args.mq_live == "true")
+        plan = plan_alert(api, args.run, args.repo)
         print(render(plan))
         if not args.dry_run:
             apply(api, plan, args.run, args.dispatch_ref)
+            if plan.requeue and args.github_output and os.environ.get("GITHUB_OUTPUT"):
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                    fh.write(f"requeue_pr={int(plan.requeue[0])}\nrequeue_head={plan.requeue[1]}\n")
     except (ds.SwapError, AlertError) as exc:
         print(f"ci_alert: {exc}", file=sys.stderr)
         return 1
