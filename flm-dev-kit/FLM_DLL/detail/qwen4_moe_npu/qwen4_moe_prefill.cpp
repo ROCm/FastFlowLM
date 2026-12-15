@@ -339,12 +339,13 @@ struct npu_prefill::Impl {
         conv_ms += ms_since(t1);
     }
     /// \brief f(offset, bytes) over [0, bytes): a large range in page-aligned pieces on the pool (a sync is one serial
-    ///        cache flush in the driver; the experts' x and y are ~80 MB a layer). Q4M_PSYNC=0: one piece
+    ///        cache flush in the driver; the experts' x and y are ~80 MB a layer). Q4M_PSYNC=0: one piece;
+    ///        Q4M_PSYNC_N: the pieces (default 32, a piece per pool thread: the experts' y synced in 20 ms a pass, not 25)
     template <typename F>
     static void sync_pieces(size_t bytes, F&& f) {
         static const bool on = [] { const char* e = std::getenv("Q4M_PSYNC"); return !e || std::atoi(e) != 0; }();
         constexpr size_t MIN = (size_t)4 << 20, PAGE = 4096;
-        constexpr int PIECES = 8;
+        static const int PIECES = [] { const char* e = std::getenv("Q4M_PSYNC_N"); return e ? std::max(1, std::atoi(e)) : 32; }();
         if (!on || bytes < MIN) return f((size_t)0, bytes);
         const size_t step = (bytes / PIECES + PAGE - 1) / PAGE * PAGE;
         par_for(PIECES, [&](int i) {
