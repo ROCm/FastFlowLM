@@ -9,10 +9,15 @@
   update needs.
 
   1. Reads the version (e.g. 0.259.0) from the header.
-  2. Lists the .zip files under -RepoPath on the internal Artifactory and
-     picks the one whose path names that version.
+  2. Looks through the folder pages of the internal Artifactory under
+     $repoPath (the plain listing a browser shows) for the one .zip whose
+     path names that version: a .zip at the top, or one inside a folder
+     named after the version (up to two folders deep).
   3. Downloads it (or reuses the copy CI restored from its cache) and checks
-     its SHA-256 against Artifactory's record.
+     its SHA-256 against the X-Checksum-Sha256 header Artifactory sends.
+
+  It uses only plain downloads: the REST API (api/storage) answers 403 to
+  a machine without a login.
   4. Extracts it and checks the headers inside carry the same version, and
      that lib\ryzenai_corelib.lib and bin\ryzenai_corelib.dll are where
      src/CMakeLists.txt looks for them.
@@ -100,35 +105,77 @@ function Invoke-WithRetry([scriptblock]$action) {
     }
 }
 
+$baseUrl = "$artifactoryUrl/$repoPath/"
+
+# The entries of one Artifactory folder page. Folder names end in "/".
+function Get-FolderEntries([string]$relative) {
+    $folderUrl = "$baseUrl$relative"
+    Write-Host "list: $folderUrl"
+    $page = Invoke-WithRetry { Invoke-WebRequest -Uri $folderUrl -UseBasicParsing }
+    $links = [regex]::Matches($page.Content, 'href="([^"?#]+)"') | ForEach-Object { $_.Groups[1].Value }
+    # Skip the parent link and links that leave this folder.
+    return @($links | Where-Object { $_ -ne '../' -and $_ -notmatch '^(/|[a-z]+:)' } | Select-Object -Unique)
+}
+
+# Every .zip in a folder, looking into subfolders up to $depth levels down.
+function Find-Zips([string]$relative, [int]$depth) {
+    $zips = @()
+    foreach ($entry in Get-FolderEntries $relative) {
+        if ($entry -like '*.zip') {
+            $zips += "$relative$entry"
+            continue
+        }
+        if (-not $entry.EndsWith('/') -or $depth -le 0) { continue }
+        $zips += Find-Zips "$relative$entry" ($depth - 1)
+    }
+    return $zips
+}
+
 # The one .zip under $repoPath whose path names the version.
 function Find-Archive([string]$version) {
-    $listUrl = "$artifactoryUrl/api/storage/$repoPath" + '?list&deep=1&listFolders=0'
-    Write-Host "list: $listUrl"
-    $listing = Invoke-WithRetry { Invoke-RestMethod -Uri $listUrl }
-
     # Not part of a longer version: 0.259.0 must not match 0.259.01 or 10.259.0.
     $versionPattern = '(?<![\d.])' + [regex]::Escape($version) + '(?!\d)'
-    $candidates = @($listing.files | Where-Object { $_.uri -like '*.zip' -and $_.uri -match $versionPattern })
+
+    # Only look inside folders named after this version, not every version.
+    $candidates = @()
+    foreach ($entry in Get-FolderEntries '') {
+        if ($entry -notmatch $versionPattern) { continue }
+        if ($entry -like '*.zip') {
+            $candidates += $entry
+            continue
+        }
+        if ($entry.EndsWith('/')) {
+            $candidates += Find-Zips $entry 2
+        }
+    }
+    # A function returning nothing adds a $null above; drop those.
+    $candidates = @($candidates | Where-Object { $_ })
     if ($NameFilter) {
-        $candidates = @($candidates | Where-Object { $_.uri -match $NameFilter })
+        $candidates = @($candidates | Where-Object { $_ -match $NameFilter })
     }
 
-    if ($candidates.Count -eq 1) { return $candidates[0].uri }
-    if ($candidates.Count -eq 0) { throw "no .zip for corelib $version under $repoPath" }
-    $names = ($candidates | ForEach-Object { '  ' + $_.uri }) -join "`n"
-    throw "several .zip files for corelib $version under $repoPath; narrow it with -NameFilter:`n$names"
+    if ($candidates.Count -eq 1) { return $candidates[0] }
+    if ($candidates.Count -eq 0) { throw "no .zip for corelib $version under $baseUrl" }
+    $names = ($candidates | ForEach-Object { '  ' + $_ }) -join "`n"
+    throw "several .zip files for corelib $version under $baseUrl; narrow it with -NameFilter:`n$names"
+}
+
+# Artifactory sends a file's SHA-256 in the X-Checksum-Sha256 header.
+function Get-RemoteSha256([string]$url) {
+    $response = Invoke-WithRetry { Invoke-WebRequest -Uri $url -Method Head -UseBasicParsing }
+    $value = "$($response.Headers['X-Checksum-Sha256'])".Trim().ToLower()
+    if (-not $value) {
+        throw "Artifactory sent no X-Checksum-Sha256 header for $url"
+    }
+    return $value
 }
 
 $version = Get-PinnedVersion $header
 Write-Host "corelib_api.hpp pins ryzenai-corelib $version"
 
-$archiveUri = Find-Archive $version
-$fileInfo   = Invoke-WithRetry { Invoke-RestMethod -Uri "$artifactoryUrl/api/storage/$repoPath$archiveUri" }
-$checksums  = $fileInfo.PSObject.Properties['checksums']
-if (-not $checksums -or -not $checksums.Value.PSObject.Properties['sha256']) {
-    throw "Artifactory reports no sha256 for $archiveUri"
-}
-$sha256 = "$($checksums.Value.sha256)".ToLower()
+$archiveUri  = Find-Archive $version
+$downloadUrl = "$baseUrl$archiveUri"
+$sha256      = Get-RemoteSha256 $downloadUrl
 
 $zip = Join-Path $OutDir "ryzenai-corelib-$version.zip"
 
@@ -140,7 +187,6 @@ if ((Test-Path -LiteralPath $zip) -and
 } else {
     # Older versions' zips are not needed any more; keep the cache small.
     Get-ChildItem -LiteralPath $OutDir -File -Filter 'ryzenai-corelib-*.zip' | Remove-Item -Force
-    $downloadUrl = "$artifactoryUrl/$repoPath$archiveUri"
     Write-Host "download: $downloadUrl"
     Invoke-WithRetry { Invoke-WebRequest -Uri $downloadUrl -OutFile $zip -UseBasicParsing }
 }
