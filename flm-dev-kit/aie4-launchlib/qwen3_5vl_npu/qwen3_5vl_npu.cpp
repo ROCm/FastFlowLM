@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 // libqwen3_5vl_npu_aie_next.so for FastFlowLM: the class FLM's header declares
-// (FLM_DLL/include/models/qwen3_5vl/aie_next/qwen3_5vl_npu.hpp), the saved-state table
+// (aie4-launchlib/include/models/qwen3_5vl/aie4/qwen3_5vl_npu.hpp), the saved-state table
 // and FLM's entry point. One library serves Qwen3.5-2B and -4B: the constructor picks
 // the size whose hidden_size config.json has (qwen3_5vl_size.cpp, built once a size)
 // and every call goes to it.
@@ -224,7 +224,7 @@ extern "C" const flm_state_api *qwen3_5vl_state_api(void *engine) {
 
 // -- FLM's entry point (flm_backend.hpp's create_next_engine) ----------------------
 
-// One flm runs the aie2p engine it links, or on aie_next silicon this one, loaded
+// One flm runs the aie2p engine it links, or on aie4 silicon this one, loaded
 // at run time (dlopen lib<engine>_aie_next): the engine on the frontend's device,
 // and its own saved-state table.
 extern "C" causal_lm *flm_engine_create(const LM_Config *config, xrt::device *device, int max_length,

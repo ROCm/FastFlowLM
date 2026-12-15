@@ -4,7 +4,7 @@ Note: commit 01b1d046a (2026-11-16) removed `../deprecated/`. A path `../depreca
 
 Full (not causal) attention of one image: `out = softmax(q k^T / sqrt(HEAD_DIM)) v` for HEADS = 16 heads of
 HEAD_DIM = 72 (Qwen3.6-35B-A3B vision tower, `config.toml`). The engine calls it once per vision block
-(27 blocks; `FLM_DLL/detail/aie_next/qwen3_6_moe_npu/engine/qwen3_6_moe_vision.hpp`: one app for each (row count, key block
+(27 blocks; the Qwen3.6 engine's `qwen3_6_moe_vision.hpp`, not in the dev kit: one app for each (row count, key block
 count), the blocks share it); the op has no cap on the rows (see "Size of a call" below).
 `NOTES.md` has the numbers, the tries and the audit.
 

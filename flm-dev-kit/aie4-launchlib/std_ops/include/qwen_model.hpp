@@ -74,7 +74,7 @@ constexpr int EXPERTS = qwen3_5_spec::num_experts, TOPK = qwen3_5_spec::num_expe
 constexpr int MOE_I = qwen3_5_spec::moe_intermediate_size;
 constexpr bool is_attn_layer(int layer) { return qwen3_5_spec::is_full_attention(layer); }
 
-// -- the engine's layouts (FLM_DLL/detail/aie_next/qwen3_6_moe_npu/qwen3_6_moe_model_def.hpp) --
+// -- the engine's layouts (the Qwen3.6 engine's qwen3_6_moe_model_def.hpp, not in the dev kit) --
 #include <cstddef>
 #include <cstdint>
 constexpr int CPU_THREADS = 8;

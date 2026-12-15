@@ -15,7 +15,7 @@ K_MAX = 9216
 EPS = 1e-6
 ```
 
-Build: `AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/mvm package CONFIG=<abs>/config/mvm.toml OP_BLD=<abs>/mvm`.
+Build: `AIECC_J=4 make -C aie4-launchlib/std_ops/mvm package CONFIG=<abs>/config/mvm.toml OP_BLD=<abs>/mvm`.
 The test also needs `config/rms_add.toml` beside it (`D = 2560`, `EPS = 1e-6`): the norm test compares against rms_add.
 
 ## Call
@@ -81,8 +81,8 @@ weights are two tensors. Adjacent W and y can be one segment.
 
 ```bash
 # from the flm-dev-kit root; B is any build folder
-C=$PWD/FLM_DLL/detail/aie_next/qwen3_5vl_npu/docs/Qwen3.5-4B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests_4b
-AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/mvm test CONFIG=$C/mvm.toml OP_BLD=$B/mvm ARGS="--shapes 2560x4096,2560x9216,248320x2560 --segs 8192,4096"
+C=$PWD/aie4-launchlib/qwen3_5vl_npu/docs/Qwen3.5-4B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests_4b
+AIECC_J=4 make -C aie4-launchlib/std_ops/mvm test CONFIG=$C/mvm.toml OP_BLD=$B/mvm ARGS="--shapes 2560x4096,2560x9216,248320x2560 --segs 8192,4096"
 # or the binaries one by one (as the run tested them, 5 times each):
 P=$B/mvm/pkg   # holds mvm/ and a link rms_add -> $B/rms_add/pkg/rms_add
 $B/mvm/test_mvm.exe      --package $P --shapes 2560x4096,2560x9216,248320x2560

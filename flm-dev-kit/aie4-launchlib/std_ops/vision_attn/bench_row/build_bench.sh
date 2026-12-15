@@ -8,7 +8,7 @@ V=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 H=$(cd "$V/.." && pwd)
 CFG=${CFG:-$V/config.toml}
 LAUNCHLIB=$(realpath $H/../../aie4-launchlib/launchlib)
-AIE_NEXT_INC=$(realpath $H/../../FLM_DLL/include/aie_next)
+AIE4_INC=$(realpath $H/../../aie4-launchlib/include)
 PEANO=$AIETOOLS_ROOT/lnx64.o/tools/peano
 export PYTHONPATH=$H/common:$LAUNCHLIB/iron:$PYTHONPATH
 D=$V/bench_row/out/$N; mkdir -p $D/gen; cd $D || exit 1
@@ -23,5 +23,5 @@ aie-opt --aie-create-pathfinder-flows $N.mlir -o routed.mlir || exit 1
 if grep -nE "connect<(DMA|Core) : [0-9]+, Switch32|Switch32 : [0-9]+, (DMA|Core) :" routed.mlir; then echo "a data flow is on the 32-bit network"; exit 1; fi
 aiecc --tmpdir=project --get-full-elf --peano $PEANO --dump-intermediates -j 8 --full-elf-name=$N.elf $N.mlir || exit 1
 g++ -std=c++20 -O2 -march=native -fopenmp -Wno-attributes $V/bench_row/bench_host.cpp -o bench_host.exe -I$V/host -Igen -I$H/include \
-  -I$LAUNCHLIB/include -I$AIE_NEXT_INC -I/opt/xilinx/xrt/include /opt/xilinx/xrt/lib/libaiebu.a -L/opt/xilinx/xrt/lib -luuid -lxrt_coreutil -lm || exit 1
+  -I$LAUNCHLIB/include -I$AIE4_INC -I/opt/xilinx/xrt/include /opt/xilinx/xrt/lib/libaiebu.a -L/opt/xilinx/xrt/lib -luuid -lxrt_coreutil -lm || exit 1
 echo "built $N"

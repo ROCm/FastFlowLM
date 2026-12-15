@@ -64,8 +64,8 @@ v head h uses q, k head h (GROUP 1).
 
 ```bash
 # from the flm-dev-kit root; B is any build folder
-C=$PWD/FLM_DLL/detail/aie_next/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests; R=$B/joint_pkg   # links to both packages
-AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/gdn_decode_group host CONFIG=$C/gdn_decode_group.toml \
+C=$PWD/aie4-launchlib/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests; R=$B/joint_pkg   # links to both packages
+AIECC_J=4 make -C aie4-launchlib/std_ops/gdn_decode_group host CONFIG=$C/gdn_decode_group.toml \
   OP_BLD=$B/gdn_decode_group TEST_INCLUDES=$B/gdn_prefill_group/pkg/gdn_prefill_group/include
 $B/gdn_decode_group/test_gdn_decode_group.exe --package $R --steps 16            # random S, conv state
 $B/gdn_decode_group/test_gdn_decode_group.exe --package $R --steps 16 --zero 1   # zero start

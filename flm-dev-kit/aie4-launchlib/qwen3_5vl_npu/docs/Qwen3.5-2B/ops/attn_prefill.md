@@ -55,8 +55,8 @@ q head h uses kv head h / 4.
 
 ```bash
 # from the flm-dev-kit root; B is any build folder
-C=$PWD/FLM_DLL/detail/aie_next/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests
-AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/attn_prefill test CONFIG=$C/attn_prefill.toml OP_BLD=$B/attn_prefill \
+C=$PWD/aie4-launchlib/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests
+AIECC_J=4 make -C aie4-launchlib/std_ops/attn_prefill test CONFIG=$C/attn_prefill.toml OP_BLD=$B/attn_prefill \
   ARGS="--prefill 16@0,64@0,256@0,2048@0,256@1000,64@16384 --max-l 32768"
 ```
 

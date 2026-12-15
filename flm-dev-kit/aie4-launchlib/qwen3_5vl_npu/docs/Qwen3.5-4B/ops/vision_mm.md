@@ -73,8 +73,8 @@ npu.runlist("vision_R").add(app, {vision_weights, vision_activations});
 
 ```bash
 # from the flm-dev-kit root; B is any build folder (the 2B's build: one package serves both sizes)
-C=$PWD/FLM_DLL/detail/aie_next/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests
-AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/vision_mm package host CONFIG=$C/vision_mm.toml OP_BLD=$B/vision_mm TEST_INCLUDES=
+C=$PWD/aie4-launchlib/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests
+AIECC_J=4 make -C aie4-launchlib/std_ops/vision_mm package host CONFIG=$C/vision_mm.toml OP_BLD=$B/vision_mm TEST_INCLUDES=
 $B/vision_mm/test_vision.exe --package $B/vision_mm/pkg --mm 256,1024 --tile-k 512 \
   --cases patch:1024:1536:1024:k1536:0,qkv:3072:1024:3072:k4608:0,proj:1024:1024:1024:k4608:0,fc1:4096:1024:4096:k4608:1,fc2:1024:4096:1024:k4352:0,m_fc1:4096:4096:4096:k4352:1,m_fc2:2560:4096:2560:k4352:0
 ```

@@ -2,7 +2,7 @@
 
 > Every tensor of model.q4nx / vision_weight.q4nx: name, precision, shape, layout, transform (the converter's contract). Made by the workflow run qwen3_5_4b_r2 (derived from qwen3_5_2b_r2), 2026-11-13; published with the engine.
 
-Layout: aie_next `model.q4nx` (text) and `vision_weight.q4nx` (vision tower). Q4_K tensors are 64-row x
+Layout: aie4 `model.q4nx` (text) and `vision_weight.q4nx` (vision tower). Q4_K tensors are 64-row x
 256-k chunks of 9472 B (`FLM_Q4NX_Converter/q4nx/aie_next.py` header); rows = output dim M, cols = input dim
 K; matrix order [M/64][K/256] chunks. bf16 / fp32 tensors are row-major in the shape given.
 Precisions: `precision.md` (status approved). GGUF: `Qwen3.5-4B-Q4_K_M.gguf`
@@ -85,7 +85,7 @@ vectors bf16 [N]. The engine packs them with `vision_mm::pack_weights(shape, ...
 
 ## Transforms
 
-- **T1 chunk layout** (every Q4_K tensor): GGUF Q4_K blocks -> aie_next 64 x 256 chunks of 9472 B, two
+- **T1 chunk layout** (every Q4_K tensor): GGUF Q4_K blocks -> aie4 64 x 256 chunks of 9472 B, two
   32-row blocks a chunk, rows r and r + 32 in one byte (`aie_next.py projection()`); no re-quantization.
 - **T2 re-quantize to Q4_K**: GGUF Q5_K / Q6_K tensors (this file: every `attn_qkv` and `ssm_out` (Q5_K),
   `ffn_down` of layers 0 1 2 3 6 9 12 15 18 21 24 27 28 29 30 31 and `attn_v` of layers 3 7 11 15 27 (Q6_K);

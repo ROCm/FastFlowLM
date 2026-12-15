@@ -43,8 +43,8 @@ npu.runlist("prefill_L").add(app, {weights, activations, tables, params, cache})
 
 ```bash
 # from the flm-dev-kit root; B is any build folder
-C=$PWD/FLM_DLL/detail/aie_next/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests
-AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/rms_gated test CONFIG=$C/rms_gated.toml OP_BLD=$B/rms_gated ARGS="--L 1,16,37,256,2048"
+C=$PWD/aie4-launchlib/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests
+AIECC_J=4 make -C aie4-launchlib/std_ops/rms_gated test CONFIG=$C/rms_gated.toml OP_BLD=$B/rms_gated ARGS="--L 1,16,37,256,2048"
 ```
 
 5/5 PASS: no element more than 1 bf16 ulp from an fp64 CPU reference (about 0.1 % at 1 ulp), no NaN.

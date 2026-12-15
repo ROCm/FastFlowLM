@@ -55,8 +55,8 @@ npu.runlist("prefill_L").add(app, {weights, activations, tables, params, cache})
 
 ```bash
 # from the flm-dev-kit root; B is any build folder
-C=$PWD/FLM_DLL/detail/aie_next/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests
-AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/gdn_prefill_group test CONFIG=$C/gdn_prefill_group.toml OP_BLD=$B/gdn_prefill_group ARGS="--L 1,16,37,256,2048"
+C=$PWD/aie4-launchlib/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests
+AIECC_J=4 make -C aie4-launchlib/std_ops/gdn_prefill_group test CONFIG=$C/gdn_prefill_group.toml OP_BLD=$B/gdn_prefill_group ARGS="--L 1,16,37,256,2048"
 $B/gdn_prefill_group/test_gdn_prefill_group.exe --package $B/gdn_prefill_group/pkg --L 1,16,37,256,2048 --zero 1
 ```
 

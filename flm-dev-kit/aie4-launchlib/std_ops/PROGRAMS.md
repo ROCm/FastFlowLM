@@ -7,7 +7,7 @@ A path `deprecated/...` in this file is in git history before that commit, under
 The speed of every program: [BENCHMARK_2026-11-14.md](BENCHMARK_2026-11-14.md). The list before the cleanup (91 programs, with the speed of each) is kept as `redesign/notes_archive_2026-11-12/PROGRAMS_before_cleanup.md`.
 
 All times are us a call on the NPU (1 cold call + 100 reruns, warm median). `make test` of every op passes on the final
-code. The engine (`FLM_DLL/detail/aie_next/qwen3_6_moe_npu`) calls these programs; see its `HANDOVER.md`.
+code. The Qwen3.6 engine (`qwen3_6_moe_npu`, not in the dev kit) calls these programs.
 
 ## 1. Count
 

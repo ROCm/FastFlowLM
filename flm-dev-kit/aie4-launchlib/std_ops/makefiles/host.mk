@@ -19,8 +19,8 @@ ifeq (${HOST_HEADERS},src)
 HOST_CXX_FLAGS += -I${PREBUILT_PKG}/${OP}/include $(foreach o,${OTHER_HOST_OPS},-I${PREBUILT_PKG}/$(o)/include)
 endif
 HOST_CXX_FLAGS += -I${HOME_DIR}/include -I${HOME_DIR}/common -I${HOME_DIR}/common/host $(foreach d,${TEST_INCLUDES},-I$(d))
-HOST_CXX_FLAGS += -I${LAUNCHLIB}/include -I${AIE_NEXT_INC} -I${XRT_INCLUDE}
-HOST_CXX_FLAGS += -I${AIE_NEXT_INC}/..
+HOST_CXX_FLAGS += -I${LAUNCHLIB}/include -I${AIE4_INC} -I${XRT_INCLUDE}
+HOST_CXX_FLAGS += -I${AIE4_INC}/..
 HOST_LD_FLAGS := ${XRT_LIB_DIR}/xrt_coreutil.lib
 HOST_PKG_HDRS := $(wildcard ${PREBUILT_PKG}/${OP}/include/*) $(foreach o,${OTHER_HOST_OPS},$(wildcard ${PREBUILT_PKG}/$(o)/include/*))
 FIND := /usr/bin/find
@@ -30,7 +30,7 @@ HOST_CXX_FLAGS := -std=c++20 -O2 -march=native -Wall ${WARNING_FLAGS} -fopenmp
 HOST_CXX_FLAGS += -I${OP_DIR}/host -I${OP_DIR}/kernel $(foreach o,${OTHER_HOST_OPS},-I$(call op_dir,$(o))/host -I$(call op_dir,$(o))/kernel)
 HOST_CXX_FLAGS += -I${GEN_DIR} $(foreach o,${TEST_OPS} ${HEADER_OPS},-I$(call other_bld,$(o))/gen)
 HOST_CXX_FLAGS += -I${HOME_DIR}/include -I${HOME_DIR}/common -I${HOME_DIR}/common/host $(foreach d,${TEST_INCLUDES},-I$(d))
-HOST_CXX_FLAGS += -I${LAUNCHLIB}/include -I${AIE_NEXT_INC} -I${XRT_DIR}/include
+HOST_CXX_FLAGS += -I${LAUNCHLIB}/include -I${AIE4_INC} -I${XRT_DIR}/include
 HOST_LD_FLAGS := -L${XRT_DIR}/lib -luuid -lxrt_coreutil -lm -fopenmp
 HOST_PKG_HDRS :=
 FIND := find
@@ -39,7 +39,7 @@ endif
 HOST_HDRS := $(wildcard ${HOME_DIR}/include/*.hpp ${HOME_DIR}/common/*.hpp ${HOME_DIR}/common/host/*.hpp) ${HOST_PKG_HDRS} \
              $(wildcard ${OP_DIR}/host/*.hpp ${OP_DIR}/kernel/*.h ${OP_DIR}/kernel/*.hpp) $(foreach o,${OTHER_HOST_OPS},$(wildcard $(call op_dir,$(o))/host/*.hpp $(call op_dir,$(o))/kernel/*.h $(call op_dir,$(o))/kernel/*.hpp)) \
              $(foreach d,${TEST_INCLUDES},$(wildcard $(d)/*.hpp)) \
-             $(shell ${FIND} ${LAUNCHLIB}/include/launch ${AIE_NEXT_INC}/npu_utils ${AIE_NEXT_INC}/q4nx -name '*.hpp')
+             $(shell ${FIND} ${LAUNCHLIB}/include/launch ${AIE4_INC}/npu_utils ${AIE4_INC}/q4nx -name '*.hpp')
 
 ifeq ($(OS),Windows_NT)
 ${OP_BLD}/cpu_ref.obj: ${HOME_DIR}/include/cpu_ref.cpp ${HOME_DIR}/include/cpu_ref.hpp

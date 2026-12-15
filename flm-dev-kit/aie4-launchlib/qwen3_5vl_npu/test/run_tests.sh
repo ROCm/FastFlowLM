@@ -34,7 +34,7 @@ for t in $tests; do
   esac
   target=flm_test; [ "$t" = load ] && target=load_test
   log=$OUT/${size}_$t.log
-  timeout 900 make NPU_PLATFORM=aie_next $target SIZE=$size MODEL_DIR="$MODEL_DIR" "${args[@]}" > "$log" 2>&1
+  timeout 900 make NPU_PLATFORM=aie4 $target SIZE=$size MODEL_DIR="$MODEL_DIR" "${args[@]}" > "$log" 2>&1
   rc=$?
   verdict=$(grep -E "PASS|FAIL" "$log" | tail -1)
   echo "$(date +%H:%M:%S) $size $t rc=$rc ${verdict:-no verdict}" | tee -a "$OUT/${size}_summary.txt"

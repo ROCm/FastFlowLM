@@ -53,8 +53,8 @@ npu.runlist("prefill_L").add(text, {weights, activations, tables, params, cache}
 
 ```bash
 # from the flm-dev-kit root; B is any build folder
-C=$PWD/FLM_DLL/detail/aie_next/qwen3_5vl_npu/docs/Qwen3.5-4B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests_4b
-AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/qk_norm_rope test CONFIG=$C/qk_norm_rope.toml OP_BLD=$B/qk_norm_rope \
+C=$PWD/aie4-launchlib/qwen3_5vl_npu/docs/Qwen3.5-4B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests_4b
+AIECC_J=4 make -C aie4-launchlib/std_ops/qk_norm_rope test CONFIG=$C/qk_norm_rope.toml OP_BLD=$B/qk_norm_rope \
   ARGS="--cases 16@0,37@0,256@0,2048@0,16@1000,37@1000,256@1000,2048@1000,256@1000:-100,2048@0:-100,256@0m,37@500m --max-l 32768"
 ```
 

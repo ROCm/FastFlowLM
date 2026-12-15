@@ -5,11 +5,11 @@
 Approved 2026-11-12 (pre-approved by the request, `request.md`).
 
 Values: Q4_K, Q6_K, Q8_0, BF16, FP32, skip.
-Supported today by aie_next ops and converter (skel CLAUDE.md 3.3, op pages):
+Supported today by aie4 ops and converter (skel CLAUDE.md 3.3, op pages):
 - **Q4_K**: every LLM projection (mvm decode; q4k_dequant + gemm prefill),
   lm_head. Converter: from GGUF Q4_K blocks by rearranging. A Q5_K / Q6_K GGUF
   tensor needs re-quantizing to Q4_K: today the converter does that for
-  lm_head only, so the qwen3.5 aie_next path must re-quantize the others too
+  lm_head only, so the qwen3.5 aie4 path must re-quantize the others too
   (weights-stage work, no op work).
 - **BF16**: norms, q/k norms, ssm_norm, conv1d weight, alpha / beta
   (gdn ops read them bf16), the whole vision tower (vision_mm, host norms).
@@ -18,7 +18,7 @@ Supported today by aie_next ops and converter (skel CLAUDE.md 3.3, op pages):
 - **FP32**: A (`ssm_a`) and dt_bias: gdn ops' `pack_ab_w` takes them as f32.
 - **Q6_K**: the token embedding, used on the host only (one row per token
   dequantized on the CPU); no op reads it. Converter copies the GGUF blocks.
-- **Q8_0**: no aie_next op reads Q8_0.
+- **Q8_0**: no aie4 op reads Q8_0.
 
 ## Rules (first match wins; from request.md, then the user)
 

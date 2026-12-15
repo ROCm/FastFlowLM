@@ -1,12 +1,13 @@
-# std_ops — the Qwen3.6 engine's ops (launch library)
+# std_ops — the aie4 ops (launch library)
 
-**Shared by every engine** (2026-11-16): this is the one aie_next op library.
+**Shared by every engine** (2026-11-16): this is the one aie4 op library.
 Every engine (`qwen3_6_moe_npu`, `qwen3_5vl_npu`, new models) builds its ops
 from here with its own `config/<op>.toml` (model numbers only). A new op goes
 here only when no op covers the math (template `../skel`, `new_op.sh`).
 
-The ops of the aie_next Qwen3.6 engine (`FLM_DLL/detail/aie_next/qwen3_6_moe_npu`,
-its README has the engine and its numbers), on launchlib's two PM banks. A program switch is a `warm` kernel
+The ops were first written for the aie4 Qwen3.6 engine (`qwen3_6_moe_npu`, not in
+the dev kit). This folder has the ops the Qwen3.5 engine (`../qwen3_5vl_npu`) runs,
+on launchlib's two PM banks. A program switch is a `warm` kernel
 (~7-8 us, the next program written into the other PM bank while the current
 one runs), not a `LOAD_PDI`, so there is no dataflow image: **every program
 owns the whole array (3 columns x 4 cores, at least 2 columns)** and runs
@@ -35,7 +36,7 @@ package and hands the op a metadata object.
                       into its pkg/. build/pkg/ is the tests' package root: a TEST_OPS
                       op there is a link to the build/pkg/<test_op> of its variant folder
 include/              what the tests share: cpu_ref (cpux, the CPU reference), qwen_model
-                      (bind.hpp is in FLM_DLL/include/aie_next/npu_utils, q4k_chunk.hpp in .../q4nx)
+                      (bind.hpp is in aie4-launchlib/include/npu_utils, q4k_chunk.hpp in .../q4nx)
 common/placed.py      Numbers (the params header), Bd, Chain, dma_chains, dma_flow,
                       acquire, release, core_name, vector
 makefiles/            op.mk (Peano, the design, aiecc, make_package, the header; one aiecc
@@ -170,15 +171,15 @@ next to the tests from VS's `debug_nonredist`.
    (`include/cpu_ref.hpp`), time a runlist of repeated calls (us/call). Small
    default sizes.
 
-The engine's tensor layouts are the old engine's
-(`FLM_DLL/detail/aie_next/qwen3_6_moe_npu/qwen3_6_moe_model_def.hpp`): Q4_K
+The engine's tensor layouts are the Qwen3.6 engine's
+(`qwen3_6_moe_model_def.hpp`, not in the dev kit): Q4_K
 chunks `[panel 64 rows][K chunk 256][9472 B]`, KV cache head-major
 `[2][kv_rows][256]` bf16, DeltaNet state slab-major (`gdn_state_at`), conv
 state `[3][8192]` bf16. Keep them, so `model.q4nx` loads as it is.
 
 ## npu_utils and launchlib
 
-`npu_utils` (`FLM_DLL/include/aie_next/npu_utils`, its README) is the program
+`npu_utils` (`aie4-launchlib/include/npu_utils`, its README) is the program
 model: `create_app(metadata object)`, `runlist.add(app, {buffers})`,
 `build()`. It derives the kernels on launchlib: the first call of a runlist is
 `chain_start` (resets the array, ~36 us), every other one `warm` with `prev`
@@ -193,7 +194,7 @@ No launchlib code or tool is in this folder. The makefiles use them in place
 - the headers: `aie4-launchlib/launchlib/include`
 - the IRON routes: `iron/launch_routes.py`, `launch_plan.py`
 - the packager: `tools/make_package.py`
-- npu_utils: `FLM_DLL/include/aie_next`
+- npu_utils: `aie4-launchlib/include`
 `common/placed.py` holds only what these designs share.
 
 Measured (vadd on 2x4, 2026-10-28): ~13.6 us per call in a long runlist; a

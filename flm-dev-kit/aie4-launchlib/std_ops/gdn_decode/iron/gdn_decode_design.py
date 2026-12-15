@@ -79,7 +79,7 @@ from aie.extras.dialects.arith import constant
 from aie.helpers.dialects.scf import _for as range_
 from aie.ir import AttrBuilder
 
-# FLM_Xclbin_AIE4/std_ops/common: the numbers (and the params header), hardware constants
+# aie4-launchlib/std_ops/common: the numbers (and the params header), hardware constants
 from placed import Numbers
 from aie4_hw import CORE_LOCK_BASE
 # aie4-launchlib/launchlib/iron: the routes of the launch library (not in the trace build)

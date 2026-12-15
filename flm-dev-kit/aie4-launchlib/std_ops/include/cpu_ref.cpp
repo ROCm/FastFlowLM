@@ -1,5 +1,5 @@
 /// \file cpu_functions.cpp
-/// \brief CPU reference ops for the aie_next Qwen3.6 engine (test only: bench check).
+/// \brief CPU reference ops for the aie4 Qwen3.6 engine (test only: bench check).
 #include "cpu_ref.hpp"
 #include "qwen_model.hpp"
 #include "q4nx/q4k_chunk.hpp"

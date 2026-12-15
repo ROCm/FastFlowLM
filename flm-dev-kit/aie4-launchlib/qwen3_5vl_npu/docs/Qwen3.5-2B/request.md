@@ -5,7 +5,7 @@
 - Hugging Face repo: Qwen/Qwen3.5-2B
 - transformers arch: <arch> (folder under src/transformers/models/), version/tag: main
 - Variant / size: 2B
-- Target: aie_next only
+- Target: aie4 only
 - Scope: text + vision
 - Weights (for the weights and plan stages): qwen3.5-2b-q4-k-m.gguf
 - Model folder (the weights stage writes model.q4nx here): a local folder (`MODEL_DIR`)

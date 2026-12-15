@@ -854,7 +854,7 @@ namespace S = dqmm_mxws;
 /// Bytes of a packed MX33 W of M rows x K: M K 33 / 32 (no padding). M % 64 == 0, K % 256 == 0.
 inline size_t weight_bytes(int K, int M) { return (size_t)M * (size_t)K * 33 / 32; }
 
-/// Plain MX33 rows [M][K / 32 x 33 B] -> packed [M / 64][K / 256][kp 2][n 64][132 B] (the pack in FLM_DLL/detail/aie_next/minicpm_v_4_7_mxint8_npu/docs/MiniCPM-V-4.7-1B-MXINT8/mx33_pack.py).
+/// Plain MX33 rows [M][K / 32 x 33 B] -> packed [M / 64][K / 256][kp 2][n 64][132 B] (the pack in the MiniCPM-V-4.7 MXINT8 engine's mx33_pack.py, not in the dev kit).
 inline void pack_rows(int K, uint8_t *dst, const uint8_t *mx_rows, int M) {
   if (M % 64 || K % 256) throw std::invalid_argument(std::format("dqmm_mxw::pack_rows: M {} % 64, K {} % 256", M, K));
   const size_t row_bytes = (size_t)K / 32 * 33;

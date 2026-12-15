@@ -13,7 +13,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "models/qwen3_5vl/aie_next/qwen3_5vl_npu.hpp"
+#include "models/qwen3_5vl/aie4/qwen3_5vl_npu.hpp"
 #include "qwen3_5vl_spec.hpp"
 
 #include <xrt/xrt_device.h>
@@ -54,7 +54,7 @@ int main(int argc, char **argv) {
 
 static int run(int argc, char **argv) {
   if (argc < 3 || !std::getenv("MODEL_DIR"))
-    throw std::runtime_error("usage: MODEL_DIR=... test_load <aie2p lib> <aie_next lib>");
+    throw std::runtime_error("usage: MODEL_DIR=... test_load <aie2p lib> <aie4 lib>");
   const std::string model_dir = std::getenv("MODEL_DIR");
   if (!dlopen(argv[1], RTLD_NOW | RTLD_GLOBAL))
     std::printf("aie2p library not loaded (%s): the test still runs, without the clash\n", dlerror());

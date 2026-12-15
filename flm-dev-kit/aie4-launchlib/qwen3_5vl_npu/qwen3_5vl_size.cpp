@@ -129,7 +129,7 @@ public:
     else
       header_print("FLM", "no vision_weight.q4nx: text only");
     build();
-    header_print("FLM", "aie_next engine (" << qwen3_5vl_spec::images_name << "): weights " << std::fixed
+    header_print("FLM", "aie4 engine (" << qwen3_5vl_spec::images_name << "): weights " << std::fixed
                             << std::setprecision(1) << model->load_seconds << " s, " << model->npu->kernel_count()
                             << " kernels built in " << model->npu->build_ms() << " ms, context " << capacity
                             << ", total "

@@ -18,7 +18,7 @@
 //   --shapes: "1024x7168g" a GLU call, "3584x1024b" a bf16 y. Default: the shapes of minicpm_4_7_mx (request
 //   mx_proj_prefill) at L 1, 32, 64, 129, 257, 1024, 2048. --prog r | s: force dqmm_mxwr | dqmm_mxws (else plan()).
 //   --pack-out DIR: write rows_plain.bin / packed_plain.bin (K 512, M 128) and gate.bin / up.bin / packed_glu.bin
-//   (K 512, n_half 64) from a fixed seed, for a byte compare against FLM_DLL/detail/aie_next/minicpm_v_4_7_mxint8_npu/docs/MiniCPM-V-4.7-1B-MXINT8/mx33_pack.py;
+//   (K 512, n_half 64) from a fixed seed, for a byte compare against the MiniCPM-V-4.7 MXINT8 engine's mx33_pack.py (not in the dev kit);
 //   no NPU run.
 //
 //===----------------------------------------------------------------------===//

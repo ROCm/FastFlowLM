@@ -1,11 +1,11 @@
-# qwen3_5vl_npu for aie_next, on the launch library's two PM banks. Linux and Windows.
+# qwen3_5vl_npu for aie4, on the launch library's two PM banks. Linux and Windows.
 # One library serves Qwen3.5-2B and -4B (SIZES): qwen3_5vl_size.cpp is compiled once
 # a size, in its own namespace, against pkg/common + pkg/<size>; the constructor picks
 # the size from config.json.
 #
 #   make all        the engine .so (host C++ and XRT only; no AIE toolchain)
 #                   and each size's programs (pkg/common + pkg/<size>) ->
-#                   build/aie_next/lib/images/$(IMAGES_<size>), beside the .so
+#                   build/aie4/lib/images/$(IMAGES_<size>), beside the .so
 #                   Windows: qwen3_5vl_npu_aie_next.dll + .lib, see "Windows" below
 #   make install    all, then the .so into FastFlowLM's src/lib/xrt and each size's
 #                   programs into its src/xclbins/images/$(IMAGES_<size>)
@@ -14,7 +14,7 @@
 #   make copy       developers: rebuild the op packages of CONFIG_SETS (default: common and
 #                   every size) with the AIE toolchain, then refresh pkg/<set>/ from them;
 #                   commit pkg/ after. config/<set>/<op>.toml holds an op's numbers;
-#                   the op (FLM_Xclbin_AIE4/std_ops/<op>, the ops every engine shares)
+#                   the op (aie4-launchlib/std_ops/<op>, the ops every engine shares)
 #                   is built in $(BUILD_DIR)/ops/<set>/<op>.
 #
 # Every op is a package pkg/<set>/<op>/: its programs (<op>/<program>/) and
@@ -29,8 +29,8 @@
 # (xrtNPUfromDLL); launchlib writes the ELF itself (no aiebu). Only the library
 # targets (all, install, clean); the tests are Linux only.
 
-NPU_PLATFORM ?= aie_next
-# not the aie2p engine's name: one flm links that one and loads this one on aie_next silicon
+NPU_PLATFORM ?= aie4
+# not the aie2p engine's name: one flm links that one and loads this one on aie4 silicon
 LIB_NAME := qwen3_5vl_npu_aie_next
 SIZES := 2b 4b
 # each size's programs' folder under images/, FLM's model folder name (qwen3_5vl_spec.hpp's images_name)
@@ -43,7 +43,7 @@ SIZE_NUMBER_4b := 4
 SIZE ?= 2b
 FLM_CXX ?= g++
 # the op library every engine shares
-KERNEL_ROOT ?= $(ROOT)/../FLM_Xclbin_AIE4/std_ops
+KERNEL_ROOT ?= $(ROOT)/../aie4-launchlib/std_ops
 AIE_SETUP ?= $(HOME)/setup.sh
 FLM_REPO ?= $(ROOT)/../../FastFlowLM
 MODEL_DIR ?= $(HOME)/models/$(IMAGES_$(SIZE))
@@ -60,8 +60,8 @@ FIND := find
 endif
 
 include ../../../platform.mk
-ifneq ($(NPU_PLATFORM),aie_next)
-$(error this unit builds for aie_next only: make NPU_PLATFORM=aie_next)
+ifneq ($(NPU_PLATFORM),aie4)
+$(error this unit builds for aie4 only: make NPU_PLATFORM=aie4)
 endif
 
 ROOT := ../../..
@@ -105,8 +105,8 @@ LD_XRT := -L$(XRT_DIR)/lib -luuid -lxrt_coreutil -lm -fopenmp
 LEAK_GREP = strings -a $< | grep -iE '$(LEAK_PATTERN)'
 endif
 HDRS := $(wildcard *.hpp engine/*.hpp pkg/*/*/include/*.hpp pkg/*/*/include/*.h) \
-        $(wildcard $(ROOT)/include/models/qwen3_5vl/aie_next/*.hpp) \
-        $(shell $(FIND) $(ROOT)/../aie4-launchlib/launchlib/include/launch $(ROOT)/include/aie_next/npu_utils $(ROOT)/include/aie_next/q4nx -name "*.hpp")
+        $(wildcard $(ROOT)/include/models/qwen3_5vl/aie4/*.hpp) \
+        $(shell $(FIND) $(ROOT)/../aie4-launchlib/launchlib/include/launch $(ROOT)/include/aie4/npu_utils $(ROOT)/include/aie4/q4nx -name "*.hpp")
 
 # words that must never appear in a shipped binary (aiebu, linked in, names its own targets)
 LEAK_PATTERN := aie4|/home/|<scratch>/

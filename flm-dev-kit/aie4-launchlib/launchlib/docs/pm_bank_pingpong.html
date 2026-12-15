@@ -91,7 +91,7 @@ footer { color: var(--dim); font-size: 13px; border-top: 1px solid var(--rule); 
     <li><a href="#q3"><span>3</span>What comes from the IRON compiler</a></li>
     <li><a href="#q4"><span>4</span>Software stack and runtime sequences</a></li>
     <li><a href="#q5"><span>5</span>What changes without a new hw_context</a></li>
-    <li><a href="#q6"><span>6</span>Compared with flm-aie-next</a></li>
+    <li><a href="#q6"><span>6</span>Compared with flm-aie4</a></li>
   </ol></nav>
 </header>
 
@@ -443,10 +443,10 @@ inline void vadd_sequence(launch::Rt &rt) {
 
 <!-- ======================= Q6 ======================= -->
 <section id="q6">
-  <div class="head col"><div class="qn">Question 6</div><h2>Compared with flm-aie-next</h2></div>
-  <p class="answer col">Both build the control ELF on the host. flm-aie-next writes the whole array image again with <code>LOAD_PDI</code> at each stage. launchlib writes its own load and hides the PM, which is most of an image, behind the previous app.</p>
+  <div class="head col"><div class="qn">Question 6</div><h2>Compared with flm-aie4</h2></div>
+  <p class="answer col">Both build the control ELF on the host. flm-aie4 writes the whole array image again with <code>LOAD_PDI</code> at each stage. launchlib writes its own load and hides the PM, which is most of an image, behind the previous app.</p>
   <div class="scroll"><table>
-    <tr><th></th><th>flm-aie-next (npu_utils)</th><th>aie4-launchlib</th></tr>
+    <tr><th></th><th>flm-aie4 (npu_utils)</th><th>aie4-launchlib</th></tr>
     <tr><td>Image from aiecc</td><td>The CERT <code>.asm</code> of an <code>aie.device</code> (needs a <code>@main</code> with <code>aiex.configure</code>)</td><td>init CDO + relinked core images + manifest</td></tr>
     <tr><td>Load an app</td><td><code>LOAD_PDI</code>: PM, DM, locks, BDs, queues, routes again each time</td><td>Own load: DM, BDs, locks, queues; PM only on cold/chain_start</td></tr>
     <tr><td>PM</td><td>Written in the stage's critical path (PM is about 99% of an image)</td><td>Written into the other bank during the previous runtime sequence</td></tr>
@@ -466,5 +466,5 @@ inline void vadd_sequence(launch::Rt &rt) {
   </div>
 </section>
 
-<footer class="col">Sources: <code>launchlib/README.md</code>, <code>HANDOVER.md</code>, <code>include/launch/{kernel,transport,formats}</code>, <code>tools/make_package.py</code>, <code>iron/</code>, <code>pm_runtime_load_singletile/host_test</code>; flm-aie-next <code>docs/load_pdi.html</code>, <code>docs/elf_workflow.html</code>. Read 2026-10-28.</footer>
+<footer class="col">Sources: <code>launchlib/README.md</code>, <code>HANDOVER.md</code>, <code>include/launch/{kernel,transport,formats}</code>, <code>tools/make_package.py</code>, <code>iron/</code>, <code>pm_runtime_load_singletile/host_test</code>; flm-aie4 <code>docs/load_pdi.html</code>, <code>docs/elf_workflow.html</code>. Read 2026-10-28.</footer>
 </div>

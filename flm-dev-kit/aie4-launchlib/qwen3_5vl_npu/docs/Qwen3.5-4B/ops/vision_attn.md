@@ -56,8 +56,8 @@ npu.runlist("vision_R").add(app, {vision_activations});
 
 ```bash
 # from the flm-dev-kit root; B is any build folder (the 2B's build: one package serves both sizes)
-C=$PWD/FLM_DLL/detail/aie_next/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests
-AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/vision_attn test CONFIG=$C/vision_attn.toml OP_BLD=$B/vision_attn ARGS="--attn 24,256,1000,4096 --rope 1"
+C=$PWD/aie4-launchlib/qwen3_5vl_npu/docs/Qwen3.5-2B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests
+AIECC_J=4 make -C aie4-launchlib/std_ops/vision_attn test CONFIG=$C/vision_attn.toml OP_BLD=$B/vision_attn ARGS="--attn 24,256,1000,4096 --rope 1"
 ```
 
 5/5 PASS with `--rope 1` and 5/5 without: out rel L2 1.5e-3 - 2.4e-3 vs fp64 softmax on the CPU (up to 256 rows a head,

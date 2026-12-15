@@ -1,4 +1,4 @@
-# Graph: qwen3_5_4b_r2 (Qwen/Qwen3.5-4B, text + vision, aie_next)
+# Graph: qwen3_5_4b_r2 (Qwen/Qwen3.5-4B, text + vision, aie4)
 
 > The model graph: every node, buffer and call of the engine (contract between plan, kernel and engine). Made by the workflow run qwen3_5_4b_r2 (derived from qwen3_5_2b_r2), 2026-11-13; published with the engine.
 
@@ -284,10 +284,10 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
 - Engine class: qwen3_5vl_npu
 - Family: qwen3.5
 - Tag: qwen3.5:4b
-- Library: libqwen3_5vl_npu_aie_next.so (the base run's library; flm loads it on dev04 via flm_engine_create)
+- Library: libqwen3_5vl_npu_aie_next.so (the base run's library; flm loads it on npu3 via flm_engine_create)
 - Model folder name (model_list name): Qwen3.5-4B-dev04
 - Existing family in FastFlowLM: yes (`RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", ...)`; the base run
-  added the aie_next library argument). Public header to match: `src/include/models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp`.
+  added the aie4 library argument). Public header to match: `src/include/models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp`.
 - Sizes served by this one engine: 2B (base run) and 4B (this run), one library (request.md). The 2B must keep
   working: its op tests and `flm run qwen3.5:2b`, text and an image.
 - Per-size op packages: the std ops are the same for both sizes; the catalog ops built from a `config/<op>.toml`

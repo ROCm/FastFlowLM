@@ -1,5 +1,5 @@
 /// \file cpu_ref.hpp
-/// \brief The CPU side of the aie_next Qwen3.6 engine: every op the NPU runs,
+/// \brief The CPU side of the aie4 Qwen3.6 engine: every op the NPU runs,
 ///        with the kernels' numerics (bf16 rounding points, the dequant's own
 ///        rounding), plus the parts that stay on the CPU (router, prefill's
 ///        alpha/beta, lm_head). The NPU path is checked against these.

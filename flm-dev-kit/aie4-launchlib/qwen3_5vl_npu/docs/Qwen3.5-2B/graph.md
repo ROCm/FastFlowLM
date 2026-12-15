@@ -1,4 +1,4 @@
-# Graph: qwen3_5_2b_r2 (Qwen/Qwen3.5-2B, text + vision, aie_next)
+# Graph: qwen3_5_2b_r2 (Qwen/Qwen3.5-2B, text + vision, aie4)
 
 > The model graph: every node, buffer and call of the engine (contract between plan, kernel and engine). Made by the workflow run qwen3_5_2b_r2, 2026-11-12; published with the engine.
 
@@ -280,9 +280,9 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
 - Engine class: qwen3_5vl_npu
 - Family: qwen3.5
 - Tag: qwen3.5:2b
-- Library: libqwen3_5vl_npu_aie_next.so (flm loads it on dev04 via flm_engine_create)
+- Library: libqwen3_5vl_npu_aie_next.so (flm loads it on npu3 via flm_engine_create)
 - Model folder name (IMAGES_NAME, model_list name): Qwen3.5-2B-dev04
-- Existing family in FastFlowLM: yes (`RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", ...)`, no aie_next
+- Existing family in FastFlowLM: yes (`RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", ...)`, no aie4
   library argument yet: the integrate stage adds it). Public header to match:
   `src/include/models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp`.
 - Sizes served by this one engine: 2B only (request.md). Dims are read from config.json and checked

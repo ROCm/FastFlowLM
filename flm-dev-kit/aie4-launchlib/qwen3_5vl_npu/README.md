@@ -1,8 +1,8 @@
-# qwen3_5vl_npu for aie_next (Qwen3.5-2B and -4B, text + vision)
+# qwen3_5vl_npu for aie4 (Qwen3.5-2B and -4B, text + vision)
 
-FastFlowLM's `qwen3_5vl_npu` class (family `qwen3.5`) on the aie_next NPU:
+FastFlowLM's `qwen3_5vl_npu` class (family `qwen3.5`) on the aie4 NPU:
 `libqwen3_5vl_npu_aie_next.so` / `qwen3_5vl_npu_aie_next.dll`. flm loads it on
-aie_next silicon and calls `flm_engine_create`. One library serves two sizes:
+aie4 silicon and calls `flm_engine_create`. One library serves two sizes:
 the constructor reads config.json's `hidden_size` (2048: 2B, 2560: 4B) and
 refuses any other, or a config whose other numbers differ from that size's.
 
@@ -42,7 +42,7 @@ and namespaces. So `qwen3_5vl_size.cpp` (the engine) is compiled once a size, wi
 | mm, vision_attn | `pkg/common` | `config/common` (the same numbers for both) |
 | mvm, attn_fused, gdn_decode, qk_norm_rope, attn_prefill, conv1d, gdn_prefill, rms_gated, rms_add, dqmm | `pkg/2b`, `pkg/4b` | `config/2b`, `config/4b` |
 
-Every op comes from `FLM_Xclbin_AIE4/std_ops`, the op library every engine shares (since 2026-11-16; the
+Every op comes from `aie4-launchlib/std_ops`, the op library every engine shares (since 2026-11-16; the
 Qwen3.6 engine runs the same ops at its numbers). `gdn_decode` and `gdn_prefill` take 1 or 2 v heads a q, k head (2B: 16 / 16, 4B: 32 / 16).
 
 Each size's images folder (`images/<its name>`) gets `pkg/common` + `pkg/<size>`.
@@ -121,31 +121,31 @@ fc2 (mm), residual (host); merger LayerNorm (host), fc1 + GELU, fc2
 ## Build
 
 ```bash
-cd FLM_DLL/detail/aie_next/qwen3_5vl_npu
-make copy NPU_PLATFORM=aie_next      # developers: the op packages into pkg/ (AIE toolchain, one aiecc at a time)
+cd aie4-launchlib/qwen3_5vl_npu
+make copy NPU_PLATFORM=aie4      # developers: the op packages into pkg/ (AIE toolchain, one aiecc at a time)
                                      # Peano: llvm-aie a79123b6 (2026-11-17 packages); the e8680ff3 that
                                      # aietools-aie4-20261027 holds since 2026-11-16 miscompiles mvm_glu's SiLU
                                      # and gdn_prefill: AIE_SETUP=<a setup that sets AIETOOLS_ROOT to a tree with a79123b6>
                                      # CONFIG_SETS=4b: only pkg/4b (8 ops, 7 min)
-make -j8 NPU_PLATFORM=aie_next all   # the .so and build/aie_next/lib/images/Qwen3.5-{2B,4B}-dev04
-make NPU_PLATFORM=aie_next install FLM_REPO=<FastFlowLM>   # the .so and both images folders
+make -j8 NPU_PLATFORM=aie4 all   # the .so and build/aie4/lib/images/Qwen3.5-{2B,4B}-dev04
+make NPU_PLATFORM=aie4 install FLM_REPO=<FastFlowLM>   # the .so and both images folders
 ```
 
 Windows: the Makefile's Windows branch (MSVC, from the committed `pkg/`).
 `workflow/plugin/skills/engine-assembly/wincheck.sh` passes; the real MSVC build is untested here.
 
-## Tests and numbers (2026-11-13, model folders `qwen3_5_2b_r2-aie_next`, `qwen3_5_4b_r2-aie_next`)
+## Tests and numbers (2026-11-13, model folders `qwen3_5_2b_r2-aie4`, `qwen3_5_4b_r2-aie4`)
 
 `SIZE=2b|4b` picks the size the tests run (default 2b); MODEL_DIR must be that size's folder.
 
 ```bash
 M="SIZE=4b MODEL_DIR=<model folder>"; T=$PWD/test; B=../../../build/qwen3_5vl_npu
-make NPU_PLATFORM=aie_next flm_test $M FLM_TEST="gen --tokens 30" PROMPT_IDS=$T/short_ids.txt
-make NPU_PLATFORM=aie_next flm_test $M FLM_TEST="gen --prompt 1000 --tokens 60" PROMPT_IDS=$T/long_ids.txt
-make NPU_PLATFORM=aie_next flm_test $M FLM_TEST="prefill --prompt 100"   # also "prefill --prompt 2100", state, grow, multiturn
+make NPU_PLATFORM=aie4 flm_test $M FLM_TEST="gen --tokens 30" PROMPT_IDS=$T/short_ids.txt
+make NPU_PLATFORM=aie4 flm_test $M FLM_TEST="gen --prompt 1000 --tokens 60" PROMPT_IDS=$T/long_ids.txt
+make NPU_PLATFORM=aie4 flm_test $M FLM_TEST="prefill --prompt 100"   # also "prefill --prompt 2100", state, grow, multiturn
 IOUT=$B/pixels python3 -I test/make_image.py                             # 28 28
-make NPU_PLATFORM=aie_next flm_test $M FLM_TEST="image --tokens 40" PROMPT_IDS=$T/image_ids.txt PIXELS=$B/pixels.bin GRID="28 28"
-make NPU_PLATFORM=aie_next load_test $M PROMPT_IDS=$T/short_ids.txt   # after FastFlowLM's aie2p libqwen3_5vl_npu.so
+make NPU_PLATFORM=aie4 flm_test $M FLM_TEST="image --tokens 40" PROMPT_IDS=$T/image_ids.txt PIXELS=$B/pixels.bin GRID="28 28"
+make NPU_PLATFORM=aie4 load_test $M PROMPT_IDS=$T/short_ids.txt   # after FastFlowLM's aie2p libqwen3_5vl_npu.so
 MODEL_DIR=<model folder> python3 -I test/tok.py dec <ids>             # greedy ids -> text (pip tokenizers)
 ```
 
@@ -227,7 +227,7 @@ Everything the engine was made from lives in the repo (2B: 2026-11-12, workflow 
 | the model folder (q4nx, config, tokenizer) and its check | `FLM_Q4NX_Converter/convert.py -p aie_next -f qwen3.5-2B` (or `qwen3.5-4B`), `FLM_Q4NX_Converter/tools/qwen35_aie_next/` (its README: both sizes) |
 
 ```bash
-cd FLM_DLL/detail/aie_next/qwen3_5vl_npu
+cd aie4-launchlib/qwen3_5vl_npu
 P=../../../../FLM_Q4NX_Converter/venv/bin/python     # numpy, torch, gguf
 # modeling_qwen3_5.py of transformers 46b887d9 (once):
 curl -sLo <dir>/modeling_qwen3_5.py https://raw.githubusercontent.com/huggingface/transformers/46b887d9705c6107cec7ed3335cd63cf93f33a23/src/transformers/models/qwen3_5/modeling_qwen3_5.py

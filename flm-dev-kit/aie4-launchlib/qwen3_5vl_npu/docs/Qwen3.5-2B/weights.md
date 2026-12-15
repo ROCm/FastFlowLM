@@ -2,7 +2,7 @@
 
 > Every tensor of model.q4nx / vision_weight.q4nx: name, precision, shape, layout, transform (the converter's contract). Made by the workflow run qwen3_5_2b_r2, 2026-11-12; published with the engine.
 
-Layout: aie_next `model.q4nx` (text) and `vision_weight.q4nx` (vision tower). Q4_K tensors are 64-row x
+Layout: aie4 `model.q4nx` (text) and `vision_weight.q4nx` (vision tower). Q4_K tensors are 64-row x
 256-k chunks of 9472 B (`FLM_Q4NX_Converter/q4nx/aie_next.py` header); rows = output dim M, cols = input dim
 K; matrix order [M/64][K/256] chunks. bf16 / fp32 tensors are row-major in the shape given.
 Precisions: `precision.md` (status approved). GGUF: `qwen3.5-2b-q4-k-m.gguf`
@@ -82,13 +82,13 @@ vectors bf16 [N]. The engine packs them with `vision_mm::pack_weights(shape, ...
 
 ## Transforms
 
-- **T1 chunk layout** (every Q4_K tensor): GGUF Q4_K blocks -> aie_next 64 x 256 chunks of 9472 B, two
+- **T1 chunk layout** (every Q4_K tensor): GGUF Q4_K blocks -> aie4 64 x 256 chunks of 9472 B, two
   32-row blocks a chunk, rows r and r + 32 in one byte (`aie_next.py projection()`); no re-quantization.
 - **T2 re-quantize to Q4_K**: GGUF Q5_K / Q6_K tensors (this file: every `attn_qkv` and `ssm_out` (Q5_K), `ffn_down` of
   layers 0 1 2 5 8 11 14 17 20 21 22 23 and `attn_v` of layers 3 7 11 23 (Q6_K); the converter reads the type
   per tensor) are
   dequantized to fp32 with gguf's dequantizer and quantized with ggml's reference Q4_K quantizer (no imatrix),
-  then T1. Today the converter does this for lm_head only: extend the qwen3.5 aie_next path.
+  then T1. Today the converter does this for lm_head only: extend the qwen3.5 aie4 path.
 - **T3 Q8_0 -> BF16**: alpha / beta GGUF Q8_0 -> fp32 (d x q) -> bf16 RNE, stored transposed [2048 k][16 h]
   (`pack_ab_w` input). The catalog qwen35 path expects them unquantized: extend it.
 - **T4 GLU panels**: one tensor [12288 x 2048] of 192 panels; panel p (64 rows) = gate rows 32p..32p+31 then

@@ -53,8 +53,8 @@ q head h uses kv head h / 4.
 
 ```bash
 # from the flm-dev-kit root; B is any build folder
-C=$PWD/FLM_DLL/detail/aie_next/qwen3_5vl_npu/docs/Qwen3.5-4B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests_4b
-AIECC_J=4 make -C FLM_Xclbin_AIE4/std_ops/attn_fused test CONFIG=$C/attn_fused.toml OP_BLD=$B/attn_fused \
+C=$PWD/aie4-launchlib/qwen3_5vl_npu/docs/Qwen3.5-4B/op_configs; B=$PWD/FLM_DLL/build/qwen3_5vl_npu/op_tests_4b
+AIECC_J=4 make -C aie4-launchlib/std_ops/attn_fused test CONFIG=$C/attn_fused.toml OP_BLD=$B/attn_fused \
   ARGS="--pos 0,1,63,64,1000,4000,32896,100:-50,2000:30960 --max-l 32768"
 ```
 

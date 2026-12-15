@@ -11,12 +11,12 @@
 //   test_flm multiturn [--prompt 300 --gen 8 --tail 60]  turn 1, checkpoint, forward() tokens, turn 2 on the live
 //                                                         context, against one prefill of all of it (flm run's path)
 //   test_flm image   $PROMPT_IDS (with the image pad ids), $PIXELS (bf16 [gh gw][1536]), $GRID "gh gw": greedy ids
-// CONTEXT=N: the context (default 8192, grow 4096). MODEL_DIR: config.json and the aie_next model.q4nx.
+// CONTEXT=N: the context (default 8192, grow 4096). MODEL_DIR: config.json and the aie4 model.q4nx.
 // Numerics against the upstream model are a separate check (a CPU model of the ops, see CLAUDE.md).
 //
 //===----------------------------------------------------------------------===//
 
-#include "models/qwen3_5vl/aie_next/qwen3_5vl_npu.hpp"
+#include "models/qwen3_5vl/aie4/qwen3_5vl_npu.hpp"
 #include "qwen3_5vl_spec.hpp"
 
 #include <xrt/xrt_device.h>

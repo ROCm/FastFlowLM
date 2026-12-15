@@ -1,4 +1,4 @@
-"""The facts of the npu9 device (AIE4 client, AIE4) that are NOT in the register database.
+"""The facts of the npu9 device (AIE4 client) that are NOT in the register database.
 
 tools/gen_hw.py reads this file and the register database (registers.tsv) and writes
 include/launch/hw/hw_gen.hpp. Every number here has its source next to it; the generator
