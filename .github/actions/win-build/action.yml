@@ -67,6 +67,7 @@ runs:
       id: vs-cmake
       if: inputs.variant == 'Core'
       shell: powershell
+      working-directory: ${{ github.workspace }}
       run: .\.github\script\ci\use_vs_cmake.ps1
 
     - name: Set up build dependencies

@@ -26,6 +26,11 @@ function Stop-WithError([string]$message) {
     exit 1
 }
 
+# An unexpected error ends the script as an annotation too.
+trap {
+    Stop-WithError "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
+}
+
 # "cmake version 3.31.6-msvc6" -> 3.31.6
 function Get-CMakeVersion([string]$cmakeExe) {
     $firstLine = (& $cmakeExe --version | Select-Object -First 1)
@@ -35,7 +40,7 @@ function Get-CMakeVersion([string]$cmakeExe) {
     return [version]$Matches[1]
 }
 
-$onPath = Get-Command cmake -ErrorAction SilentlyContinue
+$onPath = Get-Command cmake -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($onPath) {
     $pathVersion = Get-CMakeVersion $onPath.Source
     Write-Host "CMake on PATH: $($onPath.Source) ($pathVersion)"
