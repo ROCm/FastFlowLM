@@ -165,6 +165,8 @@ docs_nav:
         url: "/docs/models/r2t2/"
       - label: Cohere Transcribe 2
         url: "/docs/models/cohere-transcribe2/"
+      - label: Parakeet-TDT
+        url: "/docs/models/parakeet-tdt-v2/"
       - label: Inkling
         url: "/docs/models/inkling/"
   - label: Benchmarks
@@ -227,5 +229,7 @@ docs_nav:
         url: "/docs/benchmarks/whisper_results/"
       - label: Confucius4-R2T2
         url: "/docs/benchmarks/r2t2_results/"
+      - label: Parakeet-TDT
+        url: "/docs/benchmarks/parakeet-tdt-v2_results/"
       - label: Inkling
         url: "/docs/benchmarks/inkling_results/"
