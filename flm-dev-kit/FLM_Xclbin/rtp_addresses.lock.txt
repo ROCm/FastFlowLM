@@ -1810,3 +1810,5 @@ rtp_5_7 64000
 [xclbins-parakeet_tdt_dec_loop_g1/rtp_addresses_dec_loop.txt]
 
 [xclbins-parakeet_tdt_dec_loop_g1/rtp_addresses_dec_loop_e.txt]
+
+[xclbins-parakeet_tdt_dec_loop_g1/rtp_addresses_dec_loop_v3.txt]

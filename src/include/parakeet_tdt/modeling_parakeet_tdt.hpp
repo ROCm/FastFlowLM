@@ -48,7 +48,7 @@ public:
     ~ParakeetASR();
 
     /// \param model_path the package folder (model.safetensors, config.json, processor_config.json, tokenizer.json)
-    /// \param xclbin_dir the folder of block_fused.xclbin, dec_loop.xclbin, dec_loop_e.xclbin
+    /// \param xclbin_dir the folder of block_fused.xclbin and dec_loop.xclbin, dec_loop_e.xclbin (v2) or dec_loop_v3.xclbin (v3)
     ///        (<xclbins>/<xclbin_folder>); empty: everything on the host
     /// \param family the catalog family, parakeet-tdt-v2 or parakeet-tdt-v3: the languages it accepts
     /// \throws std::runtime_error when the files are missing or the family is another

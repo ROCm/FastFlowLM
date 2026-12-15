@@ -34,7 +34,7 @@ public:
 
     /// \param npu the NPU (nullptr: everything on the host)
     /// \param model_dir the package folder: model.safetensors, config.json, processor_config.json, tokenizer.json
-    /// \param xclbin_dir the folder of block_fused.xclbin, dec_loop.xclbin, dec_loop_e.xclbin
+    /// \param xclbin_dir the folder of block_fused.xclbin and dec_loop.xclbin, dec_loop_e.xclbin (v2) or dec_loop_v3.xclbin (v3)
     parakeet_tdt_npu(npu_xclbin_manager* npu, const std::string& model_dir, const std::string& xclbin_dir = {});
     ~parakeet_tdt_npu();
     parakeet_tdt_npu(const parakeet_tdt_npu&) = delete;
