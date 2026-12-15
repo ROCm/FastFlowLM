@@ -457,5 +457,172 @@ class PlanTests(unittest.TestCase):
         self.assertNotIn("a new issue", text)
 
 
+BASE = "b" * 40
+QUEUE_BRANCH = f"gh-readonly-queue/main/pr-1302-{BASE}"
+
+
+def queue_run(conclusion="failure"):
+    """A merge_group run of #1302's entry; #1301 is ahead of it (FakeApi.compare_commits)."""
+    return {**run_dict(event="merge_group", conclusion=conclusion), "head_branch": QUEUE_BRANCH,
+            "head_sha": "q" * 40, "html_url": "https://x/runs/9"}
+
+
+def push_run(conclusion="success", attempt=1):
+    return {**run_dict(conclusion=conclusion, attempt=attempt), "actor": {"login": "admin1"},
+            "head_commit": {"message": "Bump version\n\nbody", "tree_id": "t" * 40,
+                            "author": {"name": "Some One"}}}
+
+
+class RecordingApi(FakeApi):
+    """FakeApi that keeps what apply() writes."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.written = []
+
+    def ensure_label(self, name, color, description):
+        self.written.append(("label", name))
+
+    def create_issue(self, title, body, labels):
+        self.written.append(("issue", title, body, labels))
+        return {"number": 500}
+
+    def comment(self, number, body):
+        self.written.append(("comment", number, body))
+
+    def add_labels(self, number, labels):
+        self.written.append(("labels", number, labels))
+
+
+class MergeQueueTests(unittest.TestCase):
+    def test_a_failed_entry_comments_on_its_pull_request(self):
+        plan = ca.plan_alert(FakeApi(run=queue_run(), jobs=[JOB], logs={1: NPU_LOG}), 9, "o/r")
+        self.assertEqual((plan.issues, plan.comments, plan.pull_note, plan.rerun), ([], [], None, False))
+        number, body = plan.queue_note
+        self.assertEqual(number, 1302)
+        self.assertTrue(body.startswith(ca.QUEUE_MARKER))
+        self.assertIn("https://x/runs/9", body)
+        self.assertIn(f"main at `{BASE[:12]}`, then #1301 ahead of it, then this pull request", body)
+        self.assertIn("chat/answer", body)
+        self.assertIn("removes it too", body)
+        self.assertIn("#1302 removed from the queue; ahead of it: #1301", ca.render(plan))
+
+    def test_failures_open_on_main_are_marked(self):
+        issues = [{"number": 70 + i, "body": ca.MARKER.format(ca.sig_id(sig))}
+                  for i, sig in enumerate(["api/test_reasoning [lfm2.5-tk:1.2b]", "chat/answer [gpt-oss:20b]",
+                                           "api/openai_api_test [qwen3.6-oga-hipep:27b]"])]
+        body = ca.plan_alert(FakeApi(run=queue_run(), jobs=[JOB], logs={1: NPU_LOG}, issues=issues),
+                             9, "o/r").queue_note[1]
+        self.assertIn("Every failure is open on main already (#70, #71, #72)", body)
+        body = ca.plan_alert(FakeApi(run=queue_run(), jobs=[JOB], logs={1: NPU_LOG}, issues=issues[:1]),
+                             9, "o/r").queue_note[1]
+        self.assertIn("some failures are open on main already (#70)", body)
+
+    def test_a_cascade_open_on_main_is_marked(self):
+        issues = [{"number": 1405, "body": ca.MARKER.format(ca.sig_id(CASCADE))}]
+        body = ca.plan_alert(FakeApi(run=queue_run(), jobs=[JOB], logs={1: cascade_log()}, issues=issues),
+                             9, "o/r").queue_note[1]
+        self.assertIn("some failures are open on main already (#1405)", body)
+
+    def test_lost_runners_in_the_queue_are_not_re_run(self):
+        job = {**JOB, "runner_name": "xsjstrnuc101"}
+        plan = ca.plan_alert(FakeApi(run=queue_run(), jobs=[job], logs={1: ""}, notes={1: LOST}), 9, "o/r")
+        self.assertFalse(plan.rerun)
+        self.assertEqual(plan.issues, [])
+        self.assertIn("Only runners were lost", plan.queue_note[1])
+        self.assertIn("`xsjstrnuc101`", plan.queue_note[1])
+
+    def test_passed_or_foreign_entries_report_nothing(self):
+        for run in (queue_run("success"), queue_run("cancelled"),
+                    {**queue_run(), "head_branch": "gh-readonly-queue/release/pr-1-" + BASE},
+                    {**queue_run(), "head_branch": "main"},
+                    {**queue_run(), "head_repository": {"full_name": "fork/r"}}):
+            plan = ca.plan_alert(FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}), 9, "o/r")
+            self.assertIsNone(plan.queue_note, run)
+            self.assertTrue(plan.notes)
+
+    def test_apply_comments_on_the_removed_pull_request(self):
+        api = RecordingApi(run=queue_run(), jobs=[JOB], logs={1: NPU_LOG})
+        ca.apply(api, ca.plan_alert(api, 9, "o/r"), 9)
+        self.assertEqual([(w[0], w[1]) for w in api.written], [("comment", 1302)])
+
+
+class BypassTests(unittest.TestCase):
+    QUEUED = {"event": "merge_group", "head_sha": "m" * 40, "conclusion": "success",
+              "head_commit": {"tree_id": "t" * 40}}
+
+    def test_not_live_checks_nothing(self):
+        plan = ca.plan_alert(FakeApi(run=push_run(), jobs=[], logs={}), 9, "o/r")
+        self.assertEqual(plan.bypass, "")
+        plan = ca.plan_alert(FakeApi(run=push_run(), jobs=[], logs={}), 9, "o/r", mq_live=False)
+        self.assertEqual(plan.bypass, "")
+
+    def test_a_push_no_queue_run_tested_is_a_bypass(self):
+        plan = ca.plan_alert(FakeApi(run=push_run(), jobs=[], logs={}), 9, "o/r", mq_live=True)
+        self.assertIn(f"`{'m' * 12}` `Bump version`", plan.bypass)
+        self.assertIn("author: `Some One`, pushed by `admin1`", plan.bypass)
+        self.assertIn("would open or comment on the issue \"push to main bypassed the merge queue\"",
+                      ca.render(plan))
+
+    def test_a_bypassed_pull_request_is_named(self):
+        api = FakeApi(run=push_run(), jobs=[], logs={},
+                      pulls={"m" * 40: [{"number": 1400, "title": "t", "merged_at": "x"}]})
+        self.assertIn("#1400 `t`, merged outside the queue", ca.plan_alert(api, 9, "o/r", mq_live=True).bypass)
+
+    def test_queue_merges_are_no_bypass(self):
+        for queued in (self.QUEUED, {**self.QUEUED, "head_sha": "z" * 40},
+                       {**self.QUEUED, "conclusion": "failure", "head_commit": {}}):
+            plan = ca.plan_alert(FakeApi(run=push_run(), jobs=[], logs={}, runs=[queued]), 9, "o/r", mq_live=True)
+            self.assertEqual(plan.bypass, "", queued)
+
+    def test_a_failed_queue_run_of_the_same_tree_is_no_alibi(self):
+        queued = {**self.QUEUED, "head_sha": "z" * 40, "conclusion": "failure"}
+        plan = ca.plan_alert(FakeApi(run=push_run(), jobs=[], logs={}, runs=[queued]), 9, "o/r", mq_live=True)
+        self.assertTrue(plan.bypass)
+
+    def test_a_failed_bypass_push_gets_both(self):
+        run = push_run(conclusion="failure")
+        plan = ca.plan_alert(FakeApi(run=run, jobs=[JOB], logs={1: NPU_LOG}), 9, "o/r", mq_live=True)
+        self.assertTrue(plan.bypass)
+        self.assertTrue(plan.issues)
+
+    def test_only_the_first_attempt_and_only_pushes(self):
+        plan = ca.plan_alert(FakeApi(run=push_run(attempt=2), jobs=[], logs={}), 9, "o/r", mq_live=True)
+        self.assertEqual(plan.bypass, "")
+        run = {**push_run(), "event": "schedule"}
+        self.assertEqual(ca.plan_alert(FakeApi(run=run, jobs=[], logs={}), 9, "o/r", mq_live=True).bypass, "")
+
+    def test_one_issue_then_comments(self):
+        import contextlib
+        import io
+        api = RecordingApi(run=push_run(), jobs=[], logs={})
+        with contextlib.redirect_stdout(io.StringIO()):
+            ca.apply(api, ca.plan_alert(api, 9, "o/r", mq_live=True), 9)
+        self.assertEqual([w[0] for w in api.written], ["label", "issue"])
+        _, title, body, labels = api.written[1]
+        self.assertEqual((title, labels), (ca.BYPASS_TITLE, [ca.BYPASS_LABEL[0]]))
+        self.assertTrue(body.startswith(ca.BYPASS_MARKER))
+        api = RecordingApi(run=push_run(), jobs=[], logs={},
+                           issues=[{"number": 9001, "body": f"{ca.BYPASS_MARKER}\nx"}, {"number": 3, "body": "other"}])
+        ca.apply(api, ca.plan_alert(api, 9, "o/r", mq_live=True), 9)
+        self.assertEqual([(w[0], w[1]) for w in api.written], [("label", ca.BYPASS_LABEL[0]), ("comment", 9001)])
+
+
+class WorkflowTests(unittest.TestCase):
+    """ci-alert.yml reaches the queue paths only once the queue exists."""
+
+    text = (Path(__file__).resolve().parents[2] / "workflows" / "ci-alert.yml").read_text(encoding="utf-8")
+
+    def test_bypass_waits_for_ci_mq_live(self):
+        self.assertIn("|| (vars.CI_MQ_LIVE == 'true'\n          && github.event.workflow_run.event == 'push'", self.text)
+        self.assertIn("MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}", self.text)
+        self.assertIn('--mq-live "${MQ_LIVE}"', self.text)
+
+    def test_merge_group_failures_of_main_only(self):
+        self.assertIn("&& github.event.workflow_run.event == 'merge_group'\n"
+                      "          && startsWith(github.event.workflow_run.head_branch, 'gh-readonly-queue/main/')",
+                      self.text)
+
+
 if __name__ == "__main__":
     unittest.main()
