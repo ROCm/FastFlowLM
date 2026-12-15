@@ -14,6 +14,12 @@ The package (catalog tag `parakeet-tdt-v2:0.6b`) holds transformers' `ParakeetFo
 official `.nemo`, with every matrix in bf16 and every vector in fp32 (`tools/make_package.py`): `model.safetensors`,
 `config.json`, `processor_config.json`, `tokenizer.json`, `tokenizer_config.json`, `generation_config.json`.
 
+[nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (catalog tag `parakeet-tdt-v3:0.6b`,
+CC-BY-4.0) is the same network for 25 European languages, with no language input: only the decoder's sizes differ (8192
+tokens + blank, so the joint head gives 8198 outputs; `config.json` gives the vocabulary and the blank). Its package is
+made the same way. The encoder, the chunking and the host decoder are v2's unchanged; the NPU decoder is built for v2's
+sizes, so v3's greedy loop runs on the host.
+
 ## Where it runs
 
 The host path (AVX-512, OpenMP) is the reference and the fallback. On Linux (XRT) the 24 Conformer blocks run on the

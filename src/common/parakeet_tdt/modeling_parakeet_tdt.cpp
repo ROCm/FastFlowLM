@@ -13,6 +13,7 @@
 #include "audio/audio_reader.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "utils/utils.hpp"
+#include "whisper/language_table.hpp"
 #include "models/parakeet_tdt/flm/aie2p/parakeet_tdt_npu.hpp"
 
 namespace {
@@ -21,6 +22,15 @@ std::string trim(const std::string& s) {
     const size_t a = s.find_first_not_of(ws);
     if (a == std::string::npos) return "";
     return s.substr(a, s.find_last_not_of(ws) - a + 1);
+}
+
+/// parakeet-tdt-v3's languages (the model card's list)
+const char* const v3_languages[] = {"bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it",
+                                    "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk"};
+
+std::string lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    return s;
 }
 
 /// . ? or ! at the end of a word, before any closing quotes or brackets
@@ -36,8 +46,11 @@ ParakeetASR::ParakeetASR(flm_rt::device* device, bool enable_preemption) : devic
 
 ParakeetASR::~ParakeetASR() = default;
 
-void ParakeetASR::load_model(const std::string& model_path, const std::string& xclbin_dir) {
+void ParakeetASR::load_model(const std::string& model_path, const std::string& xclbin_dir, const std::string& family) {
     namespace fs = std::filesystem;
+    if (family != "parakeet-tdt-v2" && family != "parakeet-tdt-v3")
+        throw std::runtime_error("Parakeet-TDT: unknown family " + family);
+    multilingual_ = family == "parakeet-tdt-v3";
     if (!xclbin_dir.empty()) {
         const fs::path xclbin = fs::path(xclbin_dir) / "block_fused.xclbin";
         if (!fs::exists(xclbin)) throw std::runtime_error("Parakeet-TDT: " + xclbin.string() + " not found");
@@ -53,10 +66,23 @@ void ParakeetASR::load_model(const std::string& model_path, const std::string& x
     if (decoder == "host" && !why_dec.empty() && !asked_host) header_print("FLM", "Parakeet-TDT decoder on the host: " << why_dec);
 }
 
+std::string ParakeetASR::code_of(const std::string& language) const {
+    const std::string l = lower(language);
+    if (!multilingual_) return l == "en" || l == "english" ? "en" : "";
+    for (const char* code : v3_languages)
+        if (l == code || l == lower(langmap::to_language_name("<|" + std::string(code) + "|>"))) return code;
+    return "";
+}
+
 bool ParakeetASR::has_language(const std::string& language) const {
-    std::string lower = language;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)std::tolower(c); });
-    return lower.empty() || lower == "en" || lower == "english";
+    return language.empty() || !code_of(language).empty();
+}
+
+std::string ParakeetASR::languages() const {
+    if (!multilingual_) return "English only: en or english, or none";
+    std::string codes;
+    for (const char* code : v3_languages) codes += (codes.empty() ? "" : " ") + std::string(code);
+    return codes + ", their English names, or none";
 }
 
 std::vector<ParakeetASR::segment> ParakeetASR::group_words(const std::vector<word>& in) {
@@ -91,7 +117,7 @@ ParakeetASR::result ParakeetASR::transcribe(const std::vector<uint8_t>& audio, c
     if (pcm.channels != 1) throw std::runtime_error("Parakeet-TDT: the audio reader returned " + std::to_string(pcm.channels) + " channels");
     const size_t n = pcm.num_frames;
     result r;
-    r.language = "en";
+    r.language = multilingual_ ? code_of(language) : "en";
     r.duration = (double)n / parakeet_tdt_npu::sample_rate;
     parakeet_tdt_npu::options opt;
     opt.timestamps = timed;

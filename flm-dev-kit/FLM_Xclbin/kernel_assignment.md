@@ -1099,6 +1099,15 @@ on the host unless `PARAKEET_ENCODER=npu`, and the NPU decoder uses path (b) on 
 The engine has `block_fused`'s RTP address built in (every core at 64000, the lock's
 `xclbins-parakeet_tdt_block_fused_g1` stanza); `dec_loop` has no RTP buffers.
 
+#### `parakeet-tdt-v3:0.6b` → `Parakeet-TDT-0.6B-v3-NPU2`
+
+The same engine and encoder as v2 (the encoder's shapes are v2's): `block_fused.xclbin` is the same artifact. v3's
+joint head (8198 outputs, 25 European languages) does not fit v2's `dec_loop`, so the greedy TDT loop runs on the host.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `block_fused.xclbin` | `xclbins-parakeet_tdt_block_fused_g1` | Peano |
+
 ### Whisper
 
 #### `whisper-v3:turbo` → `Whisper-V3-Turbo-NPU2`
