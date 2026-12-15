@@ -700,6 +700,17 @@ class Panel(unittest.TestCase):
             with self.subTest(files=files):
                 self.assertEqual(self.panel(*files), "server")
 
+    def test_ci_selection_code(self):
+        # The selection is checked by the unit tests; the NPU run only shows the pipeline runs.
+        for files in ((".github/script/ci/changes.py",), (".github/actions/detect-changes/action.yml",),
+                      (".github/script/ci/changes.py", "src/server/http_guard.hpp")):
+            with self.subTest(files=files):
+                self.assertEqual(self.panel(*files), "server")
+        # The plan and the harness change how each model is tested: the whole tier.
+        for extra in (".github/script/npu_test/plan.py", ".github/actions/npu-test/action.yml"):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.panel(".github/script/ci/changes.py", extra), "")
+
     def test_http_plumbing_alone(self):
         self.assertEqual(self.panel("src/server/http_guard.hpp", "src/server/error_model.hpp"), "http")
 

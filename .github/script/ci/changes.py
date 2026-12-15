@@ -2557,12 +2557,21 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
 SERVER_PANEL = re.compile(r"^src/(server/|(common|include)/chat/)")
 HTTP_PANEL = re.compile(r"^src/server/(http_guard\.hpp|http_server\.hpp|error_model\.hpp"
                         r"|openai_response_id\.hpp)$")
+# The CI code that selects the tests (this file and the action that runs it):
+# its unit tests check the selection (test_changes, test_select's replay of
+# merged pull requests); the NPU run only has to show the pipeline still runs
+# end to end, which the server panel does. The harness, the plan and the
+# suites change how each model is tested, so they keep the whole tier.
+CI_SELECTION_PANEL = re.compile(r"^\.github/(script/ci/changes\.py$|actions/detect-changes/)")
 
 
 def add_panel(d: Decision, path: str) -> None:
     """A changed product file no family owns: the panel it allows, if any
-    (SERVER_PANEL); otherwise it holds the whole tier (panel_block)."""
-    if SERVER_PANEL.match(path):
+    (SERVER_PANEL, CI_SELECTION_PANEL); otherwise it holds the whole tier
+    (panel_block)."""
+    if CI_SELECTION_PANEL.match(path):
+        d.panel_kinds.add("server")
+    elif SERVER_PANEL.match(path):
         d.panel_kinds.add("http" if HTTP_PANEL.match(path) else "server")
     else:
         d.panel_block = d.panel_block or path
