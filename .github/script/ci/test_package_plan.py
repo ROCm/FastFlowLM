@@ -67,6 +67,14 @@ class Decide(unittest.TestCase):
         # A pull request asking for the install tier does not get them.
         self.assertEqual(decide("pull_request", tier="install", deb_changed=False)["deb"], "none")
 
+    def test_merge_queue_entry_builds_the_deb_only_for_deb_inputs(self):
+        # An entry diffs merge_group.base_sha to its head, the pull
+        # request's own change, so it builds the .deb as the pull request did.
+        self.assertEqual(decide("merge_group", deb_changed=True, install_tests_var="true"),
+                         {"weekly": "false", "deb": "first", "install-tests": "false"})
+        self.assertEqual(decide("merge_group", deb_changed=False),
+                         {"weekly": "false", "deb": "none", "install-tests": "false"})
+
     def test_weekly_cron_needs_the_schedule_event(self):
         self.assertEqual(decide("push", schedule=WEEKLY)["weekly"], "false")
 
@@ -84,6 +92,8 @@ class Cli(unittest.TestCase):
                          {"weekly": "false", "deb": "none", "install-tests": "false"})
         # No changes.py answer: build it, as changes.py does when in doubt.
         self.assertEqual(self.run_cli("--event", "pull_request", "--deb-changed", "")["deb"], "first")
+        self.assertEqual(self.run_cli("--event", "merge_group", "--deb-changed", "false")["deb"], "none")
+        self.assertEqual(self.run_cli("--event", "merge_group", "--deb-changed", "")["deb"], "first")
         # Unset inputs (a push has no release or tier input) read as false.
         self.assertEqual(self.run_cli("--event", "push", "--release", "", "--tier", ""),
                          {"weekly": "false", "deb": "first", "install-tests": "false"})

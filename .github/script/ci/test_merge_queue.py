@@ -1,0 +1,760 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+"""The merge queue's wiring in Build and Test (build-and-test.yml), P6a of
+the CI refactor plan: the job and step conditions, the workflow env and the
+concurrency groups, evaluated for each event and each value of the
+repository variable CI_MQ_LIVE with a small evaluator of GitHub's expression
+language (Expr below), so a condition is tested as GitHub would read it and
+not as text.
+
+What they hold: nothing changes while CI_MQ_LIVE is unset or "false" (every
+event runs what it ran before the merge_group trigger), a merge queue entry
+(merge_group) is gated, tested on every variant and judged by summary as a
+pull request is, and an entry's run never cancels another's.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import ci_select  # noqa: E402
+
+REPO = HERE.parents[2]
+WORKFLOW = REPO / ".github/workflows/build-and-test.yml"
+DETECT = REPO / ".github/actions/detect-changes/action.yml"
+BASH = shutil.which("bash")
+
+# ---------------------------------------------------------------------------
+# GitHub's expression language, as much of it as build-and-test.yml uses:
+# literals, property paths, ! && || == != < > <= >=, parentheses and the
+# functions below. Loose equality and truthiness follow GitHub's rules:
+# strings compare case-insensitively, other mixed types as numbers (null and
+# '' are 0), and null, false, 0, '' and NaN are falsy.
+
+TOKEN = re.compile(r"\s*(?:(?P<num>\d+(?:\.\d+)?)|(?P<str>'(?:[^']|'')*')"
+                   r"|(?P<op>==|!=|<=|>=|&&|\|\||[!<>().,\[\]])|(?P<id>[A-Za-z_][\w-]*))")
+
+
+def tokens(text: str) -> list:
+    out, pos, text = [], 0, text.strip()
+    while pos < len(text):
+        m = TOKEN.match(text, pos)
+        if not m or m.end() == pos:
+            raise ValueError(f"cannot read the expression at {text[pos:pos + 30]!r}")
+        pos = m.end()
+        kind = m.lastgroup
+        value = m.group(kind)
+        if kind == "num":
+            out.append(("lit", float(value)))
+        elif kind == "str":
+            out.append(("lit", value[1:-1].replace("''", "'")))
+        elif kind == "id" and value in ("true", "false", "null"):
+            out.append(("lit", {"true": True, "false": False, "null": None}[value]))
+        else:
+            out.append((kind, value))
+    return out
+
+
+def number(v) -> float:
+    if v is None:
+        return 0.0
+    if isinstance(v, bool):
+        return 1.0 if v else 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        if not v.strip():
+            return 0.0
+        try:
+            return float(v)
+        except ValueError:
+            return math.nan
+    return math.nan
+
+
+def truthy(v) -> bool:
+    if isinstance(v, float) and math.isnan(v):
+        return False
+    return v not in (None, False, 0, "")
+
+
+def loose_eq(a, b) -> bool:
+    if isinstance(a, str) and isinstance(b, str):
+        return a.lower() == b.lower()
+    if type(a) is type(b) and not isinstance(a, (int, float)):
+        return a == b
+    return number(a) == number(b)
+
+
+def text(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float):
+        return str(int(v)) if v.is_integer() else str(v)
+    if isinstance(v, (list, dict)):
+        return json.dumps(v)
+    return str(v)
+
+
+def fmt(template: str, *args) -> str:
+    out, i = [], 0
+    while i < len(template):
+        if template.startswith("{{", i) or template.startswith("}}", i):
+            out.append(template[i])
+            i += 2
+        elif template[i] == "{":
+            end = template.index("}", i)
+            out.append(text(args[int(template[i + 1:end])]))
+            i = end + 1
+        else:
+            out.append(template[i])
+            i += 1
+    return "".join(out)
+
+
+class Expr:
+    """Parses and evaluates one expression against a context (nested dicts;
+    a missing property is null) and a job status (for success() and
+    cancelled())."""
+
+    def __init__(self, source: str):
+        source = source.strip()
+        if source.startswith("${{") and source.endswith("}}"):
+            source = source[3:-2]
+        self.toks = tokens(source)
+        self.pos = 0
+
+    def evaluate(self, ctx: dict, needs_ok: bool = True):
+        self.ctx, self.needs_ok, self.pos = ctx, needs_ok, 0
+        value = self.or_()
+        if self.pos != len(self.toks):
+            raise ValueError(f"unread tokens: {self.toks[self.pos:]}")
+        return value
+
+    def peek(self, *ops):
+        if self.pos < len(self.toks) and self.toks[self.pos][0] == "op" and self.toks[self.pos][1] in ops:
+            return self.toks[self.pos][1]
+        return None
+
+    def take(self, op):
+        if self.peek(op) is None:
+            raise ValueError(f"expected {op} at {self.toks[self.pos:self.pos + 3]}")
+        self.pos += 1
+
+    def or_(self):
+        left = self.and_()
+        while self.peek("||"):
+            self.pos += 1
+            right = self.and_()
+            left = left if truthy(left) else right
+        return left
+
+    def and_(self):
+        left = self.cmp()
+        while self.peek("&&"):
+            self.pos += 1
+            right = self.cmp()
+            left = right if truthy(left) else left
+        return left
+
+    def cmp(self):
+        left = self.unary()
+        while True:
+            op = self.peek("==", "!=", "<", ">", "<=", ">=")
+            if not op:
+                return left
+            self.pos += 1
+            right = self.unary()
+            if op == "==":
+                left = loose_eq(left, right)
+            elif op == "!=":
+                left = not loose_eq(left, right)
+            else:
+                a, b = number(left), number(right)
+                left = {"<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b}[op]
+
+    def unary(self):
+        if self.peek("!"):
+            self.pos += 1
+            return not truthy(self.unary())
+        return self.primary()
+
+    def primary(self):
+        kind, value = self.toks[self.pos]
+        self.pos += 1
+        if kind == "lit":
+            return value
+        if kind == "op" and value == "(":
+            inner = self.or_()
+            self.take(")")
+            return inner
+        if kind != "id":
+            raise ValueError(f"unexpected {value!r}")
+        if self.peek("("):
+            self.pos += 1
+            args = []
+            while not self.peek(")"):
+                args.append(self.or_())
+                if self.peek(","):
+                    self.pos += 1
+            self.take(")")
+            return self.call(value, args)
+        node = self.ctx.get(value)
+        while self.peek(".", "["):
+            if self.peek("."):
+                self.pos += 1
+                name = self.toks[self.pos][1]
+                self.pos += 1
+            else:
+                self.pos += 1
+                name = text(self.or_())
+                self.take("]")
+            node = node.get(name) if isinstance(node, dict) else None
+        return node
+
+    def call(self, name, args):
+        name = name.lower()
+        if name == "contains":
+            hay, needle = args
+            if isinstance(hay, list):
+                return any(loose_eq(x, needle) for x in hay)
+            return text(needle).lower() in text(hay).lower()
+        if name == "startswith":
+            return text(args[0]).lower().startswith(text(args[1]).lower())
+        if name == "endswith":
+            return text(args[0]).lower().endswith(text(args[1]).lower())
+        if name == "format":
+            return fmt(text(args[0]), *args[1:])
+        if name == "fromjson":
+            return json.loads(text(args[0]))
+        if name == "tojson":
+            return json.dumps(args[0])
+        if name == "always":
+            return True
+        if name == "cancelled":
+            return False
+        if name == "success":
+            return self.needs_ok
+        if name == "failure":
+            return not self.needs_ok
+        raise ValueError(f"no function {name}")
+
+
+def evaluate(source: str, ctx: dict, needs_ok: bool = True):
+    return Expr(source).evaluate(ctx, needs_ok)
+
+
+def render(template: str, ctx: dict):
+    """A value with ${{ }} in it: the expression's value when it is the whole
+    of it, else the text with each one replaced."""
+    template = template.strip()
+    whole = re.fullmatch(r"\$\{\{(.*?)\}\}", template, re.S)
+    if whole and "${{" not in whole.group(1):
+        return evaluate(whole.group(1), ctx)
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda m: text(evaluate(m.group(1), ctx)), template)
+
+
+# ---------------------------------------------------------------------------
+# The workflow's text: jobs, their conditions, steps.
+
+def read(path: Path) -> str:
+    return path.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def job(workflow: str, name: str) -> str:
+    m = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow, re.M | re.S)
+    if not m:
+        raise KeyError(name)
+    return m.group(1)
+
+
+def value(block: str, key: str, indent: int):
+    """A key's value at an indent: one line, or a folded (>-) block."""
+    pad = " " * indent
+    m = re.search(rf"^{pad}{re.escape(key)}:[ ]?(.*)$", block, re.M)
+    if not m:
+        return None
+    first = m.group(1).strip()
+    if first not in (">-", ">", "|"):
+        return first
+    lines = []
+    for line in block[m.end() + 1:].split("\n"):
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            break
+        lines.append(line.strip())
+    return " ".join(lines).strip()
+
+
+def step(block: str, name: str) -> str:
+    """A step of a job, up to the next line at the steps' indent (the next
+    step, or the comment above it)."""
+    lines = block[block.index(f"      - name: {name}\n"):].split("\n")
+    out = [lines[0]]
+    for line in lines[1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= 6:
+            break
+        out.append(line)
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# The contexts each event gives.
+
+QUEUE_REF = "refs/heads/gh-readonly-queue/main/pr-1432-" + "a" * 40
+EVENTS = {
+    "pull_request": {"ref": "refs/pull/1432/merge", "ref_type": "branch",
+                     "event": {"pull_request": {"base": {"sha": "b" * 40}, "head": {"sha": "c" * 40}}}},
+    "merge_group": {"ref": QUEUE_REF, "ref_type": "branch",
+                    "event": {"merge_group": {"base_sha": "a" * 40, "head_sha": "d" * 40,
+                                              "head_ref": QUEUE_REF}}},
+    "push": {"ref": "refs/heads/main", "ref_type": "branch", "event": {"before": "e" * 40}},
+    "push-tag": {"ref": "refs/tags/v1.0.0", "ref_type": "tag", "event": {"before": "0" * 40}},
+    "schedule": {"ref": "refs/heads/main", "ref_type": "branch", "event": {"schedule": "17 6 * * *"}},
+    "workflow_dispatch": {"ref": "refs/heads/main", "ref_type": "branch", "event": {}},
+}
+GATED = {"pull_request", "merge_group"}
+LIVE_VALUES = (None, "", "false", "true")
+SELF_HOSTED = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable",
+               "test-lin-extension-xrt", "test-lin-extension-hrx", "test-win-xrt", "test-win-hipep",
+               "test-win-hrx", "test-win-source", "test-win-extension-xrt", "test-win-extension-hrx")
+
+
+def context(event: str, live=None, outputs: dict | None = None, gate: str | None = None,
+            variables: dict | None = None) -> dict:
+    """The context a job's condition sees: the event, the variables, and
+    needs where every job before it succeeded and changes selected
+    everything (outputs overrides). gate is npu-gate's result: success
+    (trusted) on a gated event, skipped on the others."""
+    e = EVENTS[event]
+    name = "push" if event == "push-tag" else event
+    out = {"run": "true", "suites": "all", "hrx-suites": "chat", "source": "true", "hipep": "true",
+           "hipep-machines": '[{"id": "npu-runners"}]', "reuse-run": "", "install-tests": "false",
+           "devkit-areas": "", "devkit-stage": "false", "devkit-full-refresh": "false", "weekly": "false",
+           "tier": "pr", "new-models": "", "msi": "true"}
+    out.update(outputs or {})
+    gate = gate or ("success" if event in GATED else "skipped")
+    needs = {j: {"result": "success", "outputs": {}} for j in (
+        "build-lin-xrt-portable", "build-lin-hrx-portable", "build-lin-source-portable", "build-win-xrt",
+        "build-win-hrx", "build-win-source", "build-lin-extension-xrt", "build-lin-extension-hrx",
+        "build-win-extension-xrt", "build-win-extension-hrx", "build-lin-xrt-deb", "build-lin-hrx-deb")}
+    needs.update({
+        "changes": {"result": "success", "outputs": out},
+        "npu-gate": {"result": gate, "outputs": {"trusted": "true" if gate == "success" else ""}},
+        "npu-approve": {"result": "skipped", "outputs": {}},
+        "devkit-stage": {"result": "skipped", "outputs": {}},
+        "devkit-engines": {"result": "skipped", "outputs": {}},
+        "devkit-xclbins": {"result": "skipped", "outputs": {}},
+    })
+    var = dict(variables or {})
+    if live is not None:
+        var["CI_MQ_LIVE"] = live
+    return {"github": {"event_name": name, "ref": e["ref"], "ref_type": e["ref_type"], "event": e["event"],
+                       "run_id": "4242", "sha": "d" * 40, "repository": "ROCm/FastFlowLM"},
+            "vars": var, "inputs": {}, "needs": needs, "env": {}, "matrix": {"id": "npu-runners"}}
+
+
+def runs(workflow: str, name: str, ctx: dict) -> bool:
+    return truthy(evaluate(value(job(workflow, name), "if", 4), ctx))
+
+
+class Evaluator(unittest.TestCase):
+    """The evaluator itself, on GitHub's documented cases."""
+
+    def test_rules(self):
+        ctx = {"a": {"b": "X"}, "vars": {}}
+        for source, want in (("'abc' == 'ABC'", True), ("null == ''", True), ("null == 0", True),
+                             ("a.b == 'x'", True), ("a.missing == ''", True), ("vars.NONE != 'true'", True),
+                             ("!a.missing", True), ("'' || 'y'", "y"), ("'x' && 'y'", "y"),
+                             ("false && 'y'", False), ("contains('a,dll,b', ',dll,')", True),
+                             ("contains(fromJSON('[\"push\", \"schedule\"]'), 'push')", True),
+                             ("format('x{0}-{1}', 'a', 1)", "xa-1"), ("format('{{0}}')", "{0}"),
+                             ("startsWith('refs/tags/v1', 'refs/tags/')", True),
+                             ("!(true || false) || (1 == 1 && 'a' != 'b')", True),
+                             ("${{ 'q' }}", "q")):
+            with self.subTest(source=source):
+                self.assertEqual(evaluate(source, ctx), want)
+
+
+class MergeGroupRun(unittest.TestCase):
+    """merge_group: scoped to the entry's change, gated, every variant,
+    judged by summary like a pull request, never cancelled by another."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+        cls.detect = read(DETECT)
+
+    def test_the_trigger(self):
+        on = self.wf.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertRegex(on, r"(?m)^  merge_group:\n    types: \[checks_requested\]$")
+
+    def test_diff_base_is_the_entry_base(self):
+        """detect-changes and the changes job's selector steps diff
+        merge_group.base_sha to the head (github.sha, the entry's commit);
+        every other event as before."""
+        sources = re.findall(r"^\s+BASE: (\$\{\{.*\}\})$", self.detect, re.M)
+        sources += re.findall(r"^\s+BASE: (\$\{\{.*\}\})$", job(self.wf, "changes"), re.M)
+        heads = re.findall(r"^\s+HEAD: (\$\{\{.*\}\})$", self.detect, re.M)
+        heads += re.findall(r"^\s+HEAD: (\$\{\{.*\}\})$", job(self.wf, "changes"), re.M)
+        self.assertEqual(len(sources), 3)
+        self.assertEqual(len(heads), 3)
+        want = {"pull_request": "b" * 40, "merge_group": "a" * 40, "push": "e" * 40, "push-tag": "",
+                "schedule": "", "workflow_dispatch": ""}
+        for event, base in want.items():
+            ctx = context(event)
+            for source in sources:
+                with self.subTest(event=event, source=source):
+                    self.assertEqual(text(evaluate(source, ctx)), base)
+            for source in heads:
+                with self.subTest(event=event, head=source):
+                    head = "c" * 40 if event == "pull_request" else "d" * 40
+                    # On merge_group GitHub sets github.sha to the entry's
+                    # commit (merge_group.head_sha).
+                    self.assertEqual(text(evaluate(source, ctx)), head)
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_the_tier_step_scopes_an_entry_like_a_pull_request(self):
+        block = self.detect.split("    - name: Pick tier\n", 1)[1]
+        script = block.split("      run: |\n", 1)[1]
+        script = "\n".join(line[8:] for line in script.splitlines() if line.startswith(" " * 8) or not line.strip())
+        for event, want in (("pull_request", "asr"), ("push", "asr"), ("merge_group", "asr"),
+                            ("schedule", "all"), ("workflow_dispatch", "all")):
+            with self.subTest(event=event), TempOutput() as out:
+                env = dict(os.environ, REQUESTED="", EVENT=event, SHA="d" * 40, SUITES="asr", HIPEP="false",
+                           SOURCE="false", GITHUB_OUTPUT=str(out))
+                res = subprocess.run([BASH, "-e", "-c", script], env=env, capture_output=True, text=True,
+                                     check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+                self.assertEqual(values["suites"], want)
+                self.assertEqual(values["hipep"], "false" if want == "asr" else "true")
+                self.assertEqual(values["tier"], "full" if event == "schedule" else "pr")
+
+    def test_gated_and_on_every_variant(self):
+        for name in SELF_HOSTED:
+            for live in LIVE_VALUES:
+                with self.subTest(job=name, live=live):
+                    self.assertTrue(runs(self.wf, name, context("merge_group", live)))
+                    # npu-gate failed (a fork's entry): nothing runs.
+                    self.assertFalse(runs(self.wf, name, context("merge_group", live, gate="failure")))
+        self.assertTrue(runs(self.wf, "npu-gate", context("merge_group")))
+
+    def test_no_dev_kit_build_or_bench(self):
+        for name, area in (("devkit-engines-main", "dll"), ("devkit-xclbins-main", "xclbin"),
+                           ("devkit-engines", "dll"), ("devkit-xclbins", "xclbin")):
+            with self.subTest(job=name):
+                self.assertFalse(runs(self.wf, name, context("merge_group", outputs={"devkit-areas": area})))
+                if name.endswith("-main"):
+                    # A push that selects the area still builds it.
+                    self.assertTrue(runs(self.wf, name, context("push", outputs={"devkit-areas": area})))
+        for name in ("devkit-bench", "devkit-bench-nightly", "devkit-stage"):
+            with self.subTest(job=name):
+                self.assertFalse(runs(self.wf, name, context("merge_group", outputs={
+                    "devkit-bench": "true", "devkit-stage": "true"})))
+
+    def test_variant_cases_on_every_job_in_the_queue(self):
+        """The workflow env CI_MQ_LIVE, which the npu-test action passes on:
+        true only where the variable is "true" and the run is not a merge
+        queue entry's."""
+        source = re.search(r"^env:\n  CI_MQ_LIVE: (.*)$", self.wf, re.M).group(1)
+        for event in EVENTS:
+            for live in LIVE_VALUES:
+                with self.subTest(event=event, live=live):
+                    want = live == "true" and event != "merge_group"
+                    self.assertEqual(text(evaluate(source, context(event, live))), text(want))
+
+    def test_summary_judges_an_entry_like_a_pull_request(self):
+        summary = job(self.wf, "summary")
+        for name in ("Gate and verdict", "Dev-kit checks"):
+            cond = value(step(summary, name), "if", 8)
+            for event in ("pull_request", "merge_group"):
+                with self.subTest(step=name, event=event):
+                    self.assertTrue(truthy(evaluate(cond, context(event))))
+        self.assertEqual(value(summary, "if", 4), "always()")
+        # Ungated runs (a push to main) are not judged, so skipped NPU jobs
+        # cannot fail them.
+        gate = value(step(summary, "Gate and verdict"), "if", 8)
+        for event in ("push", "schedule", "workflow_dispatch", "push-tag"):
+            with self.subTest(event=event):
+                self.assertFalse(truthy(evaluate(gate, context(event))))
+
+    def test_an_entry_never_cancels_another(self):
+        top = re.search(r"^concurrency:\n  group: (.*)\n  cancel-in-progress: (.*)$", self.wf, re.M)
+        ctx = context("merge_group")
+        self.assertEqual(render(top.group(1), ctx), "build-and-test-4242")
+        for name in SELF_HOSTED:
+            body = job(self.wf, name)
+            group = value(body, "group", 6)
+            cancel = value(body, "cancel-in-progress", 6)
+            with self.subTest(job=name):
+                self.assertIn("4242", text(render(group, ctx)))
+                self.assertFalse(truthy(render(cancel, ctx)))
+
+
+class PushToMain(unittest.TestCase):
+    """CI_MQ_LIVE "true": a push to main the queue tested runs no NPU test;
+    any other push, and every other event, as before."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def test_nothing_changes_while_it_is_off(self):
+        for event in ("pull_request", "push", "push-tag", "schedule", "workflow_dispatch"):
+            for live in (None, "", "false"):
+                for tested in ("", "true"):
+                    ctx = context(event, live, outputs={"mq-tested": tested})
+                    for name in SELF_HOSTED:
+                        with self.subTest(event=event, live=live, tested=tested, job=name):
+                            self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_a_queued_push_runs_no_npu_test_once_live(self):
+        for name in SELF_HOSTED + ("install-lin-xrt-deb", "install-lin-hrx-deb", "install-win-msi"):
+            with self.subTest(job=name):
+                ctx = context("push", "true", outputs={"mq-tested": "true", "install-tests": "true"})
+                self.assertFalse(runs(self.wf, name, ctx))
+        for name in SELF_HOSTED:
+            with self.subTest(job=name, why="bypass"):
+                # Not tested by the queue (a bypass, or no answer): as before.
+                self.assertTrue(runs(self.wf, name, context("push", "true", outputs={"mq-tested": ""})))
+            for event in ("push-tag", "schedule", "workflow_dispatch", "pull_request", "merge_group"):
+                with self.subTest(job=name, event=event):
+                    ctx = context(event, "true", outputs={"mq-tested": "true"})
+                    self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_the_builds_still_run_on_a_queued_push(self):
+        ctx = context("push", "true", outputs={"mq-tested": "true"})
+        for name in ("build-lin-xrt-portable", "build-lin-hrx-portable", "build-win-xrt", "build-win-hrx"):
+            with self.subTest(job=name):
+                self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_the_provenance_output(self):
+        changes = job(self.wf, "changes")
+        self.assertIn("mq-tested: ${{ steps.provenance.outputs.tested }}", changes)
+        cond = value(step(changes, "Merge queue provenance"), "if", 8)
+        for event in EVENTS:
+            with self.subTest(event=event):
+                self.assertEqual(truthy(evaluate(cond, context(event))), event == "push")
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_the_provenance_script(self):
+        block = step(job(self.wf, "changes"), "Merge queue provenance")
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        # The one rule (shared with ci_alert.py bypass_entry): queue-tested
+        # iff a merge_group run with exactly the pushed SHA has a summary job
+        # that concluded success. The fake gh prints what each query's --jq
+        # would: the runs' ids, then per run the id of a passed summary job
+        # (empty when summary failed or is missing). None: the call fails.
+        tested, bypass, unknown = {"tested": "true"}, "bypass", "unknown"
+        for name, queue, runs, jobs, want, warns in (
+                ("no queue (today)", "false", "11", {"11": "7"}, {}, None),
+                ("rules unreadable", None, "11", {"11": "7"}, {}, unknown),
+                ("summary passed", "true", "11", {"11": "7"}, tested, None),
+                ("summary failed, run failed or passed", "true", "11", {"11": ""}, {}, bypass),
+                ("no merge_group run on the sha", "true", "", {}, {}, bypass),
+                ("runs unreadable", "true", None, {}, {}, bypass),
+                ("jobs unreadable", "true", "11", {"11": None}, {}, bypass),
+                ("an earlier run failed, a later one passed", "true", "11\n12", {"11": "", "12": "7"},
+                 tested, None)):
+            with self.subTest(name), TempOutput() as out:
+                fake = out.parent / "gh"
+                lines = ["#!/usr/bin/env bash", 'case "$2" in']
+                lines.append("  */rules/branches/main) "
+                             + ("exit 1 ;;" if queue is None else f"echo '{queue}' ;;"))
+                lines.append('  */actions/workflows/build-and-test.yml/runs\\?*event=merge_group*'
+                             'head_sha=${GITHUB_SHA}*) '
+                             + ("exit 1 ;;" if runs is None else f"printf '%s' '{runs}' ;;"))
+                for run_id, passed in jobs.items():
+                    lines.append(f"  */actions/runs/{run_id}/jobs*) "
+                                 + ("exit 1 ;;" if passed is None else f"printf '%s' '{passed}' ;;"))
+                lines += ["  *) exit 2 ;;", "esac", ""]
+                fake.write_bytes("\n".join(lines).encode())
+                fake.chmod(0o755)
+                env = dict(os.environ, GITHUB_OUTPUT=str(out), GITHUB_SHA="d" * 40,
+                           GITHUB_REPOSITORY="ROCm/FastFlowLM", GH_TOKEN="token",
+                           PATH=str(out.parent) + os.pathsep + os.environ["PATH"])
+                res = subprocess.run([BASH, "-e", "-c", script], env=env, capture_output=True, text=True,
+                                     check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+                self.assertEqual(values, want)
+                self.assertEqual("::warning title=Merge queue bypass::merge queue bypass" in res.stdout,
+                                 warns == bypass, res.stdout)
+                self.assertEqual("::warning title=Merge queue provenance::" in res.stdout, warns == unknown,
+                                 res.stdout)
+
+    def test_the_provenance_rule(self):
+        """Exact SHA, the summary job's conclusion; no whole-run status."""
+        script = step(job(self.wf, "changes"), "Merge queue provenance")
+        self.assertNotIn("status=success", script)
+        self.assertIn("head_sha=${GITHUB_SHA}", script)
+        self.assertIn('select(.head_sha == \\"${GITHUB_SHA}\\")', script)
+        self.assertIn('select(.name == "summary" and .conclusion == "success")', script)
+
+
+LINUX_NPU = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable",
+             "test-lin-extension-xrt", "test-lin-extension-hrx")
+WINDOWS_NPU = ("test-win-xrt", "test-win-hrx", "test-win-source", "test-win-extension-xrt",
+               "test-win-extension-hrx")
+
+
+def runner_labels(workflow: str, name: str, ctx: dict) -> list:
+    """A job's runs-on list, its expressions evaluated."""
+    flow = value(job(workflow, name), "runs-on", 4)
+    items = re.findall(r'"[^"]*"|[^,\[\]\s]+', flow.strip("[]"))
+    return [text(render(item.strip('"'), ctx)) for item in items]
+
+
+class ReservedRunners(unittest.TestCase):
+    """CI_MQ_RUNNER_LABEL: a merge queue entry's Linux and Windows NPU jobs
+    ask for it instead of sweep; nothing else changes, and while it is unset
+    nothing asks for a label the runners lack."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def test_labels(self):
+        for names, system in ((LINUX_NPU, "linux"), (WINDOWS_NPU, "windows")):
+            for name in names:
+                for event in EVENTS:
+                    for label in (None, "", "ci-mq"):
+                        ctx = context(event, variables={} if label is None else {"CI_MQ_RUNNER_LABEL": label})
+                        want = "ci-mq" if event == "merge_group" and label == "ci-mq" else "sweep"
+                        with self.subTest(job=name, event=event, label=label):
+                            self.assertEqual(runner_labels(self.wf, name, ctx),
+                                             ["self-hosted", system, "x64", "npu", want])
+
+    def test_the_others_keep_their_runners(self):
+        for name in ("install-lin-xrt-deb", "install-lin-hrx-deb", "install-win-msi"):
+            with self.subTest(job=name):
+                self.assertNotIn("CI_MQ_RUNNER_LABEL", value(job(self.wf, name), "runs-on", 4))
+        # HIPEP's runners come from .github/hipep-machines.json: the shared
+        # oga-hipep ones, which no reserved runner is.
+        self.assertEqual(value(job(self.wf, "test-win-hipep"), "runs-on", 4), "${{ matrix.runs-on }}")
+        self.assertEqual(self.wf.count("vars.CI_MQ_RUNNER_LABEL"), len(LINUX_NPU) + len(WINDOWS_NPU))
+
+
+class Registry(unittest.TestCase):
+    """The manifest says what CI_MQ_LIVE does, and that CI_MQ_RUNNER_LABEL
+    is a setting, not a dual path (test_switches.py checks the rest)."""
+
+    def test_entries(self):
+        data = ci_select.Manifest.load(REPO / ci_select.MANIFEST).data
+        live = data["switches"]["CI_MQ_LIVE"]
+        self.assertEqual((live["default"], live["legacy"]), ("false", "false"))
+        for words in ("variant cases on the primary", "mq-tested", "merge_group run tests every variant",
+                      "today's coverage"):
+            self.assertIn(words, live["note"])
+        self.assertIn("CI_MQ_RUNNER_LABEL", data["variables"])
+        self.assertNotIn("CI_MQ_RUNNER_LABEL", data["switches"])
+
+
+# ---------------------------------------------------------------------------
+# What a release grants the workflows it calls.
+
+LEVEL = {"none": 0, "read": 1, "write": 2}
+
+
+def permissions(block: str, indent: int) -> dict | None:
+    """A permissions: map at an indent ({} for permissions: {}), or None
+    when the block has none. read-all and write-all are not used here."""
+    pad = " " * indent
+    m = re.search(rf"^{pad}permissions:[ ]?(.*)$", block, re.M)
+    if not m:
+        return None
+    inline = m.group(1).split("#", 1)[0].strip()
+    if inline:
+        if inline != "{}":
+            raise ValueError(f"permissions: {inline} is not handled")
+        return {}
+    perms = {}
+    for line in block[m.end() + 1:].split("\n"):
+        if line.strip().startswith("#"):
+            continue
+        hit = re.match(rf"^{pad}  ([\w-]+):\s*(\w+)", line)
+        if not hit:
+            break
+        perms[hit.group(1)] = hit.group(2)
+    return perms
+
+
+def jobs(workflow: str) -> dict:
+    """Each job's text, by name."""
+    body = workflow.split("\njobs:\n", 1)[1]
+    names = re.findall(r"^  ([\w-]+):\n", body, re.M)
+    return {name: job(body, name) for name in names}
+
+
+def over_grant(path: Path, grant: dict, trail: str = "") -> list:
+    """Every job in path (and in the workflows its jobs call) whose
+    permissions ask for more than grant: GitHub checks them all, skipped
+    or not, before a calling run starts."""
+    text = read(path)
+    top = permissions(text, 0)
+    found = []
+    for name, block in jobs(text).items():
+        own = permissions(block, 4)
+        asked = own if own is not None else top
+        where = f"{trail}{path.name}:{name}"
+        for scope, level in (asked or {}).items():
+            if LEVEL[level] > LEVEL[grant.get(scope, "none")]:
+                found.append(f"{where} asks for {scope}: {level}")
+        called = value(block, "uses", 4)
+        if called and called.startswith("./.github/workflows/"):
+            found += over_grant(REPO / called[2:], asked if asked is not None else grant, where + " -> ")
+    return found
+
+
+class ReleaseGrant(unittest.TestCase):
+    """release.yml calls build-and-test.yml with a grant of its own; a job
+    anywhere below it that asks for more fails every release at startup,
+    skipped or not (npu-gate's pull-requests: read did)."""
+
+    def test_nested_jobs_within_the_grant(self):
+        release = read(REPO / ".github/workflows/release.yml")
+        callers = {name: block for name, block in jobs(release).items()
+                   if (value(block, "uses", 4) or "").startswith("./.github/workflows/")}
+        self.assertIn("build-and-test", callers)
+        for name, block in callers.items():
+            with self.subTest(name):
+                grant = permissions(block, 4)
+                self.assertIsNotNone(grant)
+                self.assertEqual(over_grant(REPO / value(block, "uses", 4)[2:], grant), [])
+
+    def test_the_check_sees_an_over_ask(self):
+        build = read(WORKFLOW)
+        self.assertIn("pull-requests: read", jobs(build)["npu-gate"])
+        grant = {"contents": "read", "packages": "read", "actions": "read"}
+        self.assertIn("build-and-test.yml:npu-gate asks for pull-requests: read",
+                      over_grant(WORKFLOW, grant))
+
+
+class TempOutput:
+    """A temporary $GITHUB_OUTPUT file."""
+
+    def __enter__(self) -> Path:
+        self.dir = tempfile.TemporaryDirectory()
+        path = Path(self.dir.name) / "out"
+        path.write_text("", encoding="utf-8")
+        return path
+
+    def __exit__(self, *exc):
+        self.dir.cleanup()
+
+
+if __name__ == "__main__":
+    unittest.main()
