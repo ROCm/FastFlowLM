@@ -335,6 +335,12 @@ jobs:
       # whose every case but the manual ones the api suite runs on the pull
       # request. None on the weekly run, which runs no product suite.
       api-modules: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.api-modules || '' }}
+      # changes.py families_only: "true" on a pull request whose changed
+      # product files reach only their own model families; the product test
+      # jobs then test those families (and the required models) alone, not
+      # the pr tier's one model of every family. Pushes, the merge queue and
+      # the nightly always get the whole tier.
+      families-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.families-only || 'false' }}
       # For the dev-kit jobs. flm-dev-kit/ paths select no product suite,
       # only the portable builds their staged files are tested in
       # (devkit-stage); see .github/script/ci/changes.py.
@@ -1556,6 +1562,7 @@ jobs:
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
+          families-only: ${{ needs.changes.outputs.families-only }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux
@@ -1621,6 +1628,7 @@ jobs:
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
+          families-only: ${{ needs.changes.outputs.families-only }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux-hrx
@@ -1957,6 +1965,7 @@ jobs:
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
+          families-only: ${{ needs.changes.outputs.families-only }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows
@@ -2152,6 +2161,7 @@ jobs:
           tier: ${{ needs.changes.outputs.tier }}
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
+          families-only: ${{ needs.changes.outputs.families-only }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows-hrx

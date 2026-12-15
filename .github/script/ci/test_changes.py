@@ -513,7 +513,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "summary"])
+                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -684,6 +684,53 @@ class Cli(unittest.TestCase):
         self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["hipep"], "true")
         # Documentation alone still runs nothing.
         self.assertFalse(changes.decide(["docs/index.md"]).runs_hipep())
+
+
+class FamiliesOnly(unittest.TestCase):
+    """families_only: a pull request whose product files reach only their
+    own families tests those alone."""
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def test_engine_code_and_libraries(self):
+        for files in (("src/lib/xrt/lfm3_npu.dll",), ("src/common/AutoModel/modeling_lfm3.cpp",),
+                      ("src/lib/xrt/lfm3_npu.dll", "src/lib/hrx/lfm3_npu.dll", "docs/index.md")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual(out["families_only"], "true")
+                self.assertIn("lfm3", families(out))
+
+    def test_only_on_pull_requests(self):
+        for event in ("push", "merge_group", "schedule", ""):
+            with self.subTest(event=event):
+                self.assertEqual(self.out("src/lib/xrt/lfm3_npu.dll", event=event)["families_only"], "false")
+
+    def test_anything_unconfined_turns_it_off(self):
+        for extra in ("src/server/server.cpp", "src/test/openai_api_test/test_usage.py",
+                      ".github/script/npu_test/harness.py", "src/xclbins/Whisper-V3-Turbo-NPU2/x.xclbin"):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.out("src/lib/xrt/lfm3_npu.dll", extra)["families_only"], "false")
+                self.assertEqual(self.out(extra)["families_only"], "false")
+
+    def test_nothing_to_test(self):
+        self.assertEqual(self.out("docs/index.md")["families_only"], "false")
+
+    def test_targeted_dev_kit_engine(self):
+        # devkit-stage tests the staged engines' families: those alone.
+        out = self.out("flm-dev-kit/FLM_DLL/detail/d1o_npu/d1o_attn.cpp")
+        self.assertEqual((out["run_tests"], out["devkit_families"], out["families_only"]), ("false", "d1", "true"))
+        out = self.out("flm-dev-kit/FLM_DLL/include/causal_lm.hpp")
+        self.assertEqual(out["families_only"], "false")
+
+    def test_shared_dev_kit_code(self):
+        # Shared engine code rebuilds every engine: their families are not "only".
+        d = changes.Decision(pull_request=True, families={"lfm3"}, suites={"chat"}, devkit_everything=True)
+        self.assertFalse(d.families_only())
+        d.devkit_everything = False
+        self.assertTrue(d.families_only())
+        d.unconfine("x")
+        self.assertFalse(d.families_only())
 
 
 BAT_TEXT = """name: Build and Test

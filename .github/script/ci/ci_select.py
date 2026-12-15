@@ -767,6 +767,14 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         suites = m.get("suites")
         if suites == "catalog":
             continue
+        # changes.py families_only: confined only when the file's suites come
+        # from its families (not tests, the harness, speech code or no family).
+        if isinstance(suites, list):
+            d.unconfine(f"{path} changes tests or the harness")
+        elif "asr-full" in m.tags:
+            d.unconfine(f"{path} is speech code the whole ASR set tests")
+        elif not (suites == "family" and hit and hit[1]):
+            d.unconfine(f"{path} belongs to no model family")
         if isinstance(suites, list):
             d.add_suites(set(suites))
         elif suites == "family" and hit and hit[1]:
