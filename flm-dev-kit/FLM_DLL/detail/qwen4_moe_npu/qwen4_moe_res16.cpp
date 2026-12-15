@@ -94,6 +94,48 @@ void hc_mix(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bo
     if (!xt && !xq && !xb) throw std::logic_error("qwen4_moe: the bf16 residual needs the backend's hc x");
     std::vector<float> rinv((size_t)T * HC);
     const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
+    // hcT x of 16 tokens x a stream (its 8 units) made in a block on the stack, then its lines written whole with
+    // streaming stores: no read for ownership, nothing for the sync to flush (Q4M_HCT_NT=0, or T not a multiple of 16:
+    // put32() in place). The same values
+    static const bool hct_nt = [] { const char* e = std::getenv("Q4M_HCT_NT"); return !e || std::atoi(e) != 0; }();
+    if (xt && hct_nt && T % 16 == 0) {
+        constexpr int UB = D / 256;
+        constexpr size_t QB = 256 + 4096;   // a unit's scales and q (the rest is padding, left as it is)
+        par_for((int64_t)(T / 16) * HC, [&](int64_t k) {
+            const uint32_t u = (uint32_t)(k / HC), s = (uint32_t)(k % HC);
+            alignas(64) uint8_t stg[UB][QB];
+            alignas(64) float row[D];
+            for (uint32_t rw = 0; rw < 16; rw++) {
+                const int64_t i = (int64_t)(16 * u + rw) * HC + s;
+                u16* const r = res + i * D;
+                if (cout) {
+                    const __m512 w = _mm512_set1_ps(2.0f * sigmoid(cinj[i]));
+                    const float* o = cout + (i / HC) * D;
+                    for (int d = 0; d < D; d += 16) {
+                        store_bf16x16(r + d, _mm512_fmadd_ps(w, _mm512_loadu_ps(o + d), load_bf16x16(r + d)));
+                        _mm512_store_ps(row + d, load_bf16x16(r + d));
+                    }
+                } else {
+                    for (int d = 0; d < D; d += 16) _mm512_store_ps(row + d, load_bf16x16(r + d));
+                }
+                const float* g = m.norm + (size_t)s * D;
+                const float rn = 1.0f / std::sqrt(dot(row, row, D) / D + EPS);
+                const __m512 inv = _mm512_set1_ps(rn);
+                rinv[i] = rn;
+                for (int d = 0; d < D; d += 32) {
+                    const __m512 v0 = _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(row + d), inv), _mm512_loadu_ps(g + d));
+                    const __m512 v1 = _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(row + d + 16), inv), _mm512_loadu_ps(g + d + 16));
+                    q4m::hct::put32_unit(stg[d / 256], rw, (uint32_t)(d % 256) / 32, v0, v1);
+                }
+            }
+            for (int cb = 0; cb < UB; cb++) {
+                uint8_t* dst = q4m::hct::unit_at(xt, xt_g, u, s * D + 256 * cb);
+                for (size_t b = 0; b < QB; b += 64)
+                    _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + b), _mm512_load_si512(reinterpret_cast<const void*>(stg[cb] + b)));
+            }
+        });
+        _mm_sfence();
+    } else
     // the combine (rounded), rms_norm() per stream and the backend's x in one sweep
     par_for((int64_t)T * HC, [&](int64_t i) {
         u16* const r = res + i * D;

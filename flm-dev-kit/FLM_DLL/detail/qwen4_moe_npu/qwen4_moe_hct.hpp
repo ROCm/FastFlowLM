@@ -75,4 +75,32 @@ inline void put32(uint8_t* base, uint32_t G, uint32_t t, uint32_t col, __m512 a,
     _mm_storel_epi64(reinterpret_cast<__m128i*>(q + 192), _mm_unpackhi_epi64(qb, qb));
 }
 
+/// \brief the unit of the round at base (G = groups(T)) holding tokens 16 u .. 16 u + 15, columns col .. col + 255
+///        (col a multiple of 256)
+inline uint8_t* unit_at(uint8_t* base, uint32_t G, uint32_t u, uint32_t col) {
+    const uint32_t kb = col / 256;
+    const uint32_t ch = u / (G * NB), g = u / NB % G, bi = u % NB, s = kb / NC, cb = kb % NC;
+    return base + (size_t)(s * (16 / S) + ch) * G * NC * NB * q4m_overlay::UNIT + ((size_t)(g * NC + cb) * NB + bi) * q4m_overlay::UNIT;
+}
+
+/// \brief put32() into a unit of its own: row (token t % 16) of unit, Q8_0 group gq (columns 32 gq .. 32 gq + 31 of its
+///        256); the same values
+inline void put32_unit(uint8_t* unit, uint32_t row, uint32_t gq, __m512 a, __m512 b) {
+    a = round_bf16(a);
+    b = round_bf16(b);
+    const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(a), _mm512_abs_ps(b)));
+    const uint16_t d = f2bf(amax / 127.0f);
+    const float df = bf2f(d), id = df > 0 ? 1.0f / df : 0.0f;
+    const __m512 iv = _mm512_set1_ps(id);
+    const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
+    const __m128i qa = _mm512_cvtepi32_epi8(_mm512_max_epi32(lo, _mm512_min_epi32(hi, _mm512_cvtps_epi32(_mm512_mul_ps(a, iv)))));
+    const __m128i qb = _mm512_cvtepi32_epi8(_mm512_max_epi32(lo, _mm512_min_epi32(hi, _mm512_cvtps_epi32(_mm512_mul_ps(b, iv)))));
+    std::memcpy(unit + 2 * (16 * gq + row), &d, 2);
+    uint8_t* q = unit + 256 + 2048 * (row / 8) + 8 * (row % 8) + 64 * (4 * gq);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(q), qa);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(q + 64), _mm_unpackhi_epi64(qa, qa));
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(q + 128), qb);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(q + 192), _mm_unpackhi_epi64(qb, qb));
+}
+
 }  // namespace q4m::hct
