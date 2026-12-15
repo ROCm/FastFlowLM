@@ -1109,7 +1109,9 @@ def retry_head(api, state: Optional[dict], entry: int, run: dict) -> tuple[str, 
     head, so the current head is that one when its latest pull_request run
     started before the merge_group run; one that started after it (a push
     since, or a push back to an older head) means the head moved, and
-    nothing goes back into the queue. Anything unreadable: no retry."""
+    nothing goes back into the queue. Run times are whole seconds, so one
+    that started in the same second counts as after it. Anything
+    unreadable: no retry."""
     if state is None:
         return "", "its state could not be read"
     head = str(state.get("headRefOid") or "")
@@ -1128,7 +1130,7 @@ def retry_head(api, state: Optional[dict], entry: int, run: dict) -> tuple[str, 
     latest = max((t for t in pushed if t), default=None)
     if started is None or latest is None:
         return "", f"whether its head {head[:12]} is the one the queue had is unknown (no pull_request run on it)"
-    if latest > started:
+    if latest >= started:
         return "", f"its head moved to {head[:12]} since the run: the queue tested an earlier head"
     try:
         comments = api.issue_comments(entry)

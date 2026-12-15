@@ -747,6 +747,7 @@ class MergeQueueTests(unittest.TestCase):
     def test_a_head_moved_since_the_run_is_not_requeued(self):
         job = {**JOB, "runner_name": "r1"}
         for name, runs in (("pushed after the run", pr_runs(created=AFTER)),
+                           ("pushed in the run's second", pr_runs(created=queue_run()["created_at"])),
                            ("pushed back to it after the run", {PR_HEAD: pr_runs(created=BEFORE)[PR_HEAD]
                                                                 + pr_runs(created=AFTER)[PR_HEAD]}),
                            ("no pull_request run on it", {})):
