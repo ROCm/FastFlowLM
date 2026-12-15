@@ -576,6 +576,49 @@ class PushToMain(unittest.TestCase):
                                  res.stdout)
 
 
+LINUX_NPU = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable",
+             "test-lin-extension-xrt", "test-lin-extension-hrx")
+WINDOWS_NPU = ("test-win-xrt", "test-win-hrx", "test-win-source", "test-win-extension-xrt",
+               "test-win-extension-hrx")
+
+
+def runner_labels(workflow: str, name: str, ctx: dict) -> list:
+    """A job's runs-on list, its expressions evaluated."""
+    flow = value(job(workflow, name), "runs-on", 4)
+    items = re.findall(r'"[^"]*"|[^,\[\]\s]+', flow.strip("[]"))
+    return [text(render(item.strip('"'), ctx)) for item in items]
+
+
+class ReservedRunners(unittest.TestCase):
+    """CI_MQ_RUNNER_LABEL: a merge queue entry's Linux and Windows NPU jobs
+    ask for it instead of sweep; nothing else changes, and while it is unset
+    nothing asks for a label the runners lack."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def test_labels(self):
+        for names, system in ((LINUX_NPU, "linux"), (WINDOWS_NPU, "windows")):
+            for name in names:
+                for event in EVENTS:
+                    for label in (None, "", "ci-mq"):
+                        ctx = context(event, variables={} if label is None else {"CI_MQ_RUNNER_LABEL": label})
+                        want = "ci-mq" if event == "merge_group" and label == "ci-mq" else "sweep"
+                        with self.subTest(job=name, event=event, label=label):
+                            self.assertEqual(runner_labels(self.wf, name, ctx),
+                                             ["self-hosted", system, "x64", "npu", want])
+
+    def test_the_others_keep_their_runners(self):
+        for name in ("install-lin-xrt-deb", "install-lin-hrx-deb", "install-win-msi"):
+            with self.subTest(job=name):
+                self.assertNotIn("CI_MQ_RUNNER_LABEL", value(job(self.wf, name), "runs-on", 4))
+        # HIPEP's runners come from .github/hipep-machines.json: the shared
+        # oga-hipep ones, which no reserved runner is.
+        self.assertEqual(value(job(self.wf, "test-win-hipep"), "runs-on", 4), "${{ matrix.runs-on }}")
+        self.assertEqual(self.wf.count("vars.CI_MQ_RUNNER_LABEL"), len(LINUX_NPU) + len(WINDOWS_NPU))
+
+
 class TempOutput:
     """A temporary $GITHUB_OUTPUT file."""
 

@@ -186,6 +186,15 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #                 warning ci_alert.py can read.
 #   anything else unchanged: the nightly, the weekly run, a dispatch, a tag
 #                 and a release.
+# CI_MQ_RUNNER_LABEL (repository variable; unset by default) is the label a
+# merge_group run's Linux and Windows NPU test jobs ask for, beside npu,
+# instead of sweep: ci-mq once the runners reserved for the queue carry it
+# and no longer carry sweep, which every other NPU job asks for (here,
+# devkit-bench.yml, smolvla-package.yml), so nothing else lands on them; a
+# label both pools carry lets the queue use either. Test Windows HIPEP keeps
+# the shared oga-hipep runners. Unset, the queue's jobs ask for sweep as
+# every NPU job does. Set it only after the runners are labelled: a job
+# asking for a label no runner has waits a day and fails.
 #
 # release.yml calls this with release: true before publishing a tag.
 on:
@@ -1425,7 +1434,9 @@ jobs:
     # npu-approve is skipped for trusted ones, so spell out what the implicit
     # success() check would require. Once CI_MQ_LIVE is "true", a push to
     # main the merge queue tested (changes mq-tested) runs no NPU test job:
-    # every self-hosted test job here says so too.
+    # every self-hosted test job here says so too. A merge queue entry's
+    # Linux and Windows NPU test jobs ask for CI_MQ_RUNNER_LABEL instead of
+    # sweep when it is set (the reserved runners; see the top).
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
@@ -1440,7 +1451,7 @@ jobs:
       && (needs.build-lin-xrt-portable.result == 'success'
           || (needs.build-lin-xrt-portable.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true') }}
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     permissions:
       contents: read
       actions: read  # main's packages (reuse-run): another run's artifacts
@@ -1518,7 +1529,7 @@ jobs:
       && (needs.build-lin-hrx-portable.result == 'success'
           || (needs.build-lin-hrx-portable.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true') }}
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     permissions:
       contents: read
       actions: read  # main's packages (reuse-run): another run's artifacts
@@ -1583,7 +1594,7 @@ jobs:
       && needs.changes.result == 'success'
       && needs.build-lin-source-portable.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1635,7 +1646,7 @@ jobs:
       && needs.build-lin-xrt-portable.result == 'success'
       && needs.build-lin-extension-xrt.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1693,7 +1704,7 @@ jobs:
       && needs.build-lin-hrx-portable.result == 'success'
       && needs.build-lin-extension-hrx.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, linux, x64, npu, sweep]
+    runs-on: [self-hosted, linux, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -1853,7 +1864,7 @@ jobs:
       && (needs.build-win-xrt.result == 'success'
           || (needs.build-win-xrt.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.suites != 'none' || needs.devkit-stage.outputs.staged == 'true') }}
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     permissions:
       contents: read
       actions: read  # main's packages (reuse-run): another run's artifacts
@@ -2049,7 +2060,7 @@ jobs:
       && (needs.build-win-hrx.result == 'success'
           || (needs.build-win-hrx.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
       && (needs.changes.outputs.hrx-suites != '' || needs.devkit-stage.outputs.staged == 'true') }}
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     permissions:
       contents: read
       actions: read  # main's packages (reuse-run): another run's artifacts
@@ -2111,7 +2122,7 @@ jobs:
       && needs.changes.result == 'success'
       && needs.build-win-source.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -2163,7 +2174,7 @@ jobs:
       && needs.build-win-xrt.result == 'success'
       && needs.build-win-extension-xrt.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own
@@ -2221,7 +2232,7 @@ jobs:
       && needs.build-win-hrx.result == 'success'
       && needs.build-win-extension-hrx.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    runs-on: [self-hosted, windows, x64, npu, "${{ github.event_name == 'merge_group' && vars.CI_MQ_RUNNER_LABEL || 'sweep' }}"]
     # A push to main tests the newest commit only: a push run that arrives
     # while an older one's NPU tests run or wait cancels them, so a burst of
     # merges takes the shared NPU runners once. Each push run tests its own

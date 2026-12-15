@@ -475,3 +475,4 @@ variables:
   AUTO_LABEL_LIVE: "lets the issue labeller (auto-label.yml) write labels; outside Build and Test"
   AUTO_LABEL_MODEL: "the model the issue labeller asks; a setting"
   DEVKIT_AUTO_SWAP_MERGE_METHOD: "how devkit-auto-swap.yml merges a swap commit; a setting"
+  CI_MQ_RUNNER_LABEL: "the runner label a merge queue entry's Linux and Windows NPU test jobs ask for instead of sweep (ci-mq: the reserved runners); a tuning knob, unset until those runners carry it"
