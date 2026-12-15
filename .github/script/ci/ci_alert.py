@@ -125,7 +125,9 @@ ERROR_MARKER = "<!-- ci-alert-error:{} -->"
 ERROR_MARKER_RE = re.compile(r"<!-- ci-alert-error:([0-9a-f]{16}) -->")
 # Build and Test's required check: its job id, and its name (it has no name:).
 SUMMARY_JOB = "summary"
-REPO =re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# What summary's "Gate and verdict" says when another job failed.
+SUMMARY_RESTATEMENT = "a package failed to build or its tests failed"
+REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 LOG_LIMIT = 32 * 1024 * 1024
 CHUNK = 1 << 20
 MAX_BODY = 60000
@@ -211,6 +213,9 @@ class JobOutcome:
     infra: bool
     runner: str = ""
     failures: list = field(default_factory=list)
+    # Every ##[error] line of its log but GENERIC_ERRORS (failures keeps
+    # only the first): what summary says beside its Gate and verdict line.
+    errors: list = field(default_factory=list)
 
 
 # ── parsing ──────────────────────────────────────────────────────────────────
@@ -545,8 +550,26 @@ def outcomes(api, run_id: int) -> list:
         infra = bool(INFRA_ANNOTATIONS.search(notes)) and not FAIL_LINE_ANY.search(text)
         failures = [] if infra else parse_log(name, text, failed_step(job))
         out.append(JobOutcome(name, int(job["id"]), job.get("html_url") or "", infra,
-                              str(job.get("runner_name") or ""), failures))
+                              str(job.get("runner_name") or ""), failures, error_lines(text)))
     return out
+
+
+def error_lines(text: str) -> list:
+    """The log's ##[error] texts, but GENERIC_ERRORS."""
+    out = []
+    for raw in text.splitlines():
+        m = ERROR_LINE.match(clean(raw))
+        if m and not GENERIC_ERRORS.match(m["text"].strip()):
+            out.append(m["text"].strip())
+    return out
+
+
+def restates_others(job: JobOutcome) -> bool:
+    """Whether the job is summary failed only by Gate and verdict's
+    restatement of other jobs' failures (SUMMARY_RESTATEMENT): no error of
+    its own (binaries changed by hand, PENDING binaries, devkit-stage)."""
+    return (job.name == SUMMARY_JOB and not job.infra and bool(job.errors)
+            and all(e == SUMMARY_RESTATEMENT for e in job.errors))
 
 
 def parse_time(value: str) -> Optional[datetime]:
@@ -965,10 +988,15 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
     jobs = outcomes(api, run_id)
     # summary's "Gate and verdict" fails whenever another job failed (a lost
     # runner included), and its error is never open on main (a push to main
-    # skips that step). Its verdict only restates theirs, so it counts only
-    # when nothing else failed.
+    # skips that step). That verdict only restates theirs, so summary counts
+    # when nothing else failed, or when it has an error of its own; then
+    # that error, not the restatement printed before it, names its failure.
     if any(j.name != SUMMARY_JOB for j in jobs):
-        jobs = [j for j in jobs if j.name != SUMMARY_JOB]
+        jobs = [j for j in jobs if not restates_others(j)]
+        for j in jobs:
+            own = [e for e in j.errors if e != SUMMARY_RESTATEMENT]
+            if j.name == SUMMARY_JOB and own and len(own) < len(j.errors):
+                j.failures = [Failure(j.name, "job", f"its own check: {normalize(own[0])}", "", own[0][:300])]
     open_by_id = {}
     for issue in api.open_issues(LABEL):
         found = MARKER_RE.search(issue.get("body") or "")
@@ -988,10 +1016,17 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
 
     def open_on_main(f: Failure) -> Optional[dict]:
         """The open issue of the failure: one of its case (or job) with the
-        same error key, or a cascade of its suite and error."""
+        same error key, or a cascade of its suite and error. An issue
+        opened before ERROR_MARKERs has only its table's cells, cut to
+        200 characters (code): the key of f's cell matches it too."""
         issue = open_by_id.get(sig_id(signature(f)))
-        if issue and sig_id(f.error) in issue_errors(issue):
-            return issue
+        if issue:
+            errors = issue_errors(issue)
+            if sig_id(f.error) in errors:
+                return issue
+            if (not ERROR_MARKER_RE.search(str(issue.get("body") or ""))
+                    and sig_id(error_key(code(f.detail).strip("`"))) in errors):
+                return issue
         cascade = cascade_key(f)
         return open_by_id.get(sig_id(f"cascade: {cascade}")) if cascade else None
 
@@ -1074,7 +1109,9 @@ def retry_head(api, state: Optional[dict], entry: int, run: dict) -> tuple[str, 
     head, so the current head is that one when its latest pull_request run
     started before the merge_group run; one that started after it (a push
     since, or a push back to an older head) means the head moved, and
-    nothing goes back into the queue. Anything unreadable: no retry."""
+    nothing goes back into the queue. Run times are whole seconds, so one
+    that started in the same second counts as after it. Anything
+    unreadable: no retry."""
     if state is None:
         return "", "its state could not be read"
     head = str(state.get("headRefOid") or "")
@@ -1093,7 +1130,7 @@ def retry_head(api, state: Optional[dict], entry: int, run: dict) -> tuple[str, 
     latest = max((t for t in pushed if t), default=None)
     if started is None or latest is None:
         return "", f"whether its head {head[:12]} is the one the queue had is unknown (no pull_request run on it)"
-    if latest > started:
+    if latest >= started:
         return "", f"its head moved to {head[:12]} since the run: the queue tested an earlier head"
     try:
         comments = api.issue_comments(entry)
