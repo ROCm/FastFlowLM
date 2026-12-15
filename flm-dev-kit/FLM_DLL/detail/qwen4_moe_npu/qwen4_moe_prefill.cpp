@@ -455,7 +455,15 @@ struct npu_prefill::Impl {
 
     buffer<u16>& ensure(std::unique_ptr<buffer<u16>>& b, size_t elems) {
         // a new buffer only changes a run's argument, never the run
-        if (!b || b->size() < elems) b = std::make_unique<buffer<u16>>(am->create_bo_buffer<u16>(elems + elems / 4));
+        if (!b || b->size() < elems) {
+#if defined(FLM_USE_HRX)
+            // HRX allocates and frees on the one stream run_worker's runs use, with no lock: the GDN loop's in_put /
+            // out_put grow a slot while the worker's pair runs (prefill failed in ~30% of runs: "semaphore already
+            // signaled", "command buffer is not in a recording state"). Only a slot's first growth waits
+            run_worker.wait();
+#endif
+            b = std::make_unique<buffer<u16>>(am->create_bo_buffer<u16>(elems + elems / 4));
+        }
         return *b;
     }
 
