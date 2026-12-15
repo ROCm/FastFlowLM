@@ -911,8 +911,9 @@ jobs:
   # trusted or npu-approve was approved by one of the npu-approval
   # environment's reviewers. Builds on hosted runners still start right away.
   # Ungated: nightly, a push to main or a tag (release.yml), and a dispatch on
-  # main (also release.yml's). Everything else is gated: pull requests, and a
-  # dispatch of this workflow or release.yml on any other branch or tag.
+  # main (also release.yml's). Everything else is gated: pull requests, merge
+  # queue entries, and a dispatch of this workflow or release.yml on any
+  # other branch or tag.
   #
   # This gate is defense in depth, not the boundary: a pull request runs this
   # file and ./.github/actions from its own merge commit, so it can edit the
@@ -965,6 +966,20 @@ jobs:
   # npu-approve results, so the re-runner is not checked (the commit is the
   # same, so no new code runs).
   #
+  # A merge queue entry (merge_group) is gated too. Someone with write
+  # access queued it once the ruleset's review was in, so it is trusted
+  # when the pull request its queue ref names is from a branch of this
+  # repository, in either mode. A fork's entry is trusted only when it
+  # changes nothing under .github/ from the commit it is built on: the
+  # ruleset keeps approvals after a push (dismiss_stale_reviews_on_push is
+  # off for the dev-kit swap App), so a fork could push .github/ changes
+  # after its approval, and those decide what runs on these runners. Such
+  # an entry fails here, closed, and so does one whose pull request or diff
+  # cannot be read: a maintainer takes the change through a branch of this
+  # repository instead. Like the rest of this gate it runs the entry's own
+  # files, so it is defense in depth; code owner review of .github/ is the
+  # boundary.
+  #
   # The npu-approval environment's reviewers are a separate list, kept by
   # repository admins; it should prevent self-review and not let admins
   # bypass it. .github/CODEOWNERS names who must review a change to .github/
@@ -976,17 +991,35 @@ jobs:
                && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
     runs-on: ubuntu-latest
+    # pull-requests: read: a merge queue entry's pull request (is it a fork's).
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       trusted: ${{ steps.trust.outputs.trusted }}
     env:
       # The one list of trusted logins, for both checks below.
       NPU_TRUSTED: '["zaneni6", "michyu-amd", "tawei-amd", "alfxu-amd", "shdu-amd"]'
     steps:
+      # A merge queue entry's history, trees only: the .github/ diff of a
+      # fork's entry (below).
+      - name: Checkout code
+        if: github.event_name == 'merge_group'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
       - name: Check whether the run is trusted
         id: trust
         env:
           MODE: ${{ vars.CI_TRUST_MODE || 'same-repo' }}
           IS_PR: ${{ github.event_name == 'pull_request' }}
+          IS_MQ: ${{ github.event_name == 'merge_group' }}
+          MQ_REF: ${{ github.event.merge_group.head_ref }}
+          MQ_BASE: ${{ github.event.merge_group.base_sha }}
+          MQ_HEAD: ${{ github.event.merge_group.head_sha }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
           AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
           ACTOR: ${{ github.triggering_actor }}
@@ -1024,6 +1057,40 @@ jobs:
             echo "Mode ${MODE}; author ${AUTHOR} (${AUTHOR_TYPE}) trusted: ${AUTHOR_TRUSTED};" \
                  "triggered by ${ACTOR}, trusted: ${ACTOR_TRUSTED}; bot: ${bot} (branch ${HEAD_REF});" \
                  "branch in this repository: ${SAME_REPO} -> trusted: ${trusted}"
+          elif [ "${IS_MQ}" = "true" ]; then
+            # A merge queue entry, which someone with write access queued
+            # after the review the ruleset requires: trusted when the pull
+            # request the queue ref names is from a branch of this
+            # repository, in either mode; one from a fork only when the
+            # entry changes nothing under .github/ (see above). Anything
+            # this cannot read fails the job, and so summary.
+            pr=""
+            if [[ "${MQ_REF}" =~ ^refs/heads/gh-readonly-queue/.+/pr-([0-9]+)-[0-9a-f]+$ ]]; then
+              pr="${BASH_REMATCH[1]}"
+            fi
+            if [ -z "${pr}" ]; then
+              echo "::error::the merge queue ref ${MQ_REF} names no pull request: not trusted"
+              exit 1
+            fi
+            if ! head_repo=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr}" --jq '.head.repo.full_name // ""'); then
+              echo "::error::cannot read pull request #${pr} to tell whether it is from a fork: not trusted"
+              exit 1
+            fi
+            if [ "${head_repo}" != "${GITHUB_REPOSITORY}" ]; then
+              if ! drift=$(git diff --name-only --no-renames "${MQ_BASE}" "${MQ_HEAD}" -- .github); then
+                echo "::error::cannot diff the merge queue entry (${MQ_BASE}..${MQ_HEAD}) for .github/ changes: not trusted"
+                exit 1
+              fi
+              if [ -n "${drift}" ]; then
+                echo "::error::pull request #${pr} is from a fork (${head_repo:-deleted}) and changes .github/, which decides what runs on the NPU runners: the merge queue does not run it. A maintainer takes it through a branch of this repository (push its commits to a branch here, open a pull request from that branch and queue that one instead)."
+                echo "Changed under .github/:"
+                echo "${drift}"
+                exit 1
+              fi
+            fi
+            trusted=true
+            echo "merge_group ${MQ_REF}: pull request #${pr} from ${head_repo:-a deleted fork}" \
+                 "(queued by ${ACTOR}) -> trusted: ${trusted}"
           else
             # A gated dispatch (or push) has no author or fork: the one
             # triggering it decides, in either mode.

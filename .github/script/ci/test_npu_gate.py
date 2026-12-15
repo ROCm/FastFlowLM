@@ -1,8 +1,9 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 """Tests for Build and Test's npu-gate (build-and-test.yml): who is trusted to
-run on the NPU runners without npu-approve. The step's own shell script is run
-with the values GitHub's expressions would give it."""
+run on the NPU runners without npu-approve, a merge queue entry included. The
+step's own shell script is run with the values GitHub's expressions would give
+it."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -48,15 +50,36 @@ def step_env_and_script(text: str, name: str) -> tuple[str, str]:
 
 # Stands in for gh: answers the collaborator permission API from $PERMS
 # ("login=permission" lines; "none" otherwise), or fails when $GH_FAILS is
-# set, and logs each login it is asked about to $GH_LOG.
+# set, and logs each login it is asked about to $GH_LOG. A pull request
+# (pulls/<n>) answers $PR_HEAD_REPO, the --jq the merge queue path asks for,
+# and logs "pr <n>".
 FAKE_GH = r"""#!/usr/bin/env bash
 [ -n "${GH_FAILS}" ] && exit 1
+case "$1 $2" in
+  "api repos/${GITHUB_REPOSITORY}/pulls/"*)
+    echo "pr ${2##*/}" >> "${GH_LOG}"
+    echo "${PR_HEAD_REPO}"
+    exit 0 ;;
+esac
 case "$1 $2" in "api repos/${GITHUB_REPOSITORY}/collaborators/"*/permission) ;; *) exit 2 ;; esac
 login=${2#repos/${GITHUB_REPOSITORY}/collaborators/}; login=${login%/permission}
 echo "${login}" >> "${GH_LOG}"
 p=$(printf '%s\n' "${PERMS}" | sed -n "s/^${login}=//p")
 echo "${p:-none}"
 """
+
+# Stands in for git: git diff --name-only <base> <head> -- .github prints
+# $DRIFT, or fails when $GIT_FAILS is set; logs its arguments to $GIT_LOG.
+FAKE_GIT = r"""#!/usr/bin/env bash
+echo "$*" >> "${GIT_LOG}"
+[ -n "${GIT_FAILS}" ] && exit 128
+[ "$1" = diff ] || exit 2
+[ -n "${DRIFT}" ] && printf '%s\n' ${DRIFT}
+exit 0
+"""
+REPOSITORY = "ROCm/FastFlowLM"
+QUEUE_REF = "refs/heads/gh-readonly-queue/main/pr-1432-d78341d3d78341d3d78341d3d78341d3d78341d3"
+BASE_SHA, HEAD_SHA = "b" * 40, "c" * 40
 
 
 def gate(event="pull_request", mode="same-repo", author=MEMBER, author_type="User",
@@ -65,34 +88,67 @@ def gate(event="pull_request", mode="same-repo", author=MEMBER, author_type="Use
     """trusted, as npu-gate's script decides it; the env values are what the
     step's expressions give (an unset CI_TRUST_MODE gives same-repo). The
     logins gh was asked about are appended to asked."""
-    _, script = step_env_and_script(workflow("build-and-test.yml"), "npu-gate")
     is_pr = event == "pull_request"
-    env = dict(os.environ, MODE=mode, IS_PR=str(is_pr).lower(),
-               AUTHOR=author if is_pr else "", AUTHOR_TYPE=author_type if is_pr else "",
-               HEAD_REF=head_ref if is_pr else "", ACTOR=actor,
-               AUTHOR_TRUSTED=str(is_pr and author in LIST).lower(),
-               ACTOR_TRUSTED=str(actor in LIST).lower(),
-               SAME_REPO=str(is_pr and same_repo).lower(),
-               GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/topic",
-               GITHUB_REPOSITORY="ROCm/FastFlowLM", GH_TOKEN="token",
-               PERMS="\n".join(f"{k}={v}" for k, v in PERMISSION.items()),
-               GH_FAILS="1" if gh_fails else "")
+    res = run_gate(MODE=mode, IS_PR=str(is_pr).lower(),
+                   AUTHOR=author if is_pr else "", AUTHOR_TYPE=author_type if is_pr else "",
+                   HEAD_REF=head_ref if is_pr else "", ACTOR=actor,
+                   AUTHOR_TRUSTED=str(is_pr and author in LIST).lower(),
+                   ACTOR_TRUSTED=str(actor in LIST).lower(),
+                   SAME_REPO=str(is_pr and same_repo).lower(),
+                   GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/topic",
+                   GH_FAILS="1" if gh_fails else "")
+    if res.code:
+        raise AssertionError(res.stderr)
+    if asked is not None:
+        asked.extend(res.gh_log)
+    return res.values["trusted"] == "true"
+
+
+@dataclass
+class GateRun:
+    code: int
+    values: dict
+    stdout: str
+    stderr: str
+    gh_log: list
+    git_log: list
+
+
+def run_gate(**env_values) -> GateRun:
+    """npu-gate's script, run with these environment values (as the step's
+    expressions give them) and the fake gh and git."""
+    _, script = step_env_and_script(workflow("build-and-test.yml"), "npu-gate")
+    env = dict(os.environ, GITHUB_REPOSITORY=REPOSITORY, GH_TOKEN="token",
+               PERMS="\n".join(f"{k}={v}" for k, v in PERMISSION.items()))
+    env.update(env_values)
     with tempfile.TemporaryDirectory() as d:
-        out, log, gh = Path(d) / "out", Path(d) / "gh.log", Path(d) / "gh"
-        out.write_text("", encoding="utf-8")
-        log.write_text("", encoding="utf-8")
-        gh.write_bytes(FAKE_GH.encode())
-        gh.chmod(0o755)
-        env["GITHUB_OUTPUT"], env["GH_LOG"] = str(out), str(log)
+        out, log, git_log = Path(d) / "out", Path(d) / "gh.log", Path(d) / "git.log"
+        for path in (out, log, git_log):
+            path.write_text("", encoding="utf-8")
+        for name, text in (("gh", FAKE_GH), ("git", FAKE_GIT)):
+            fake = Path(d) / name
+            fake.write_bytes(text.encode())
+            fake.chmod(0o755)
+        env["GITHUB_OUTPUT"], env["GH_LOG"], env["GIT_LOG"] = str(out), str(log), str(git_log)
         env["PATH"] = d + os.pathsep + env["PATH"]
         res = subprocess.run([BASH, "-e", "-c", script], env=env, capture_output=True, text=True,
                              check=False)
-        if res.returncode:
-            raise AssertionError(res.stderr)
         values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
-        if asked is not None:
-            asked.extend(log.read_text(encoding="utf-8").split())
-    return values["trusted"] == "true"
+        return GateRun(res.returncode, values, res.stdout, res.stderr,
+                       log.read_text(encoding="utf-8").split(),
+                       git_log.read_text(encoding="utf-8").splitlines())
+
+
+def queue_gate(head_repo=REPOSITORY, drift="", ref=QUEUE_REF, gh_fails=False, git_fails=False,
+               actor="github-merge-queue[bot]", mode="same-repo") -> GateRun:
+    """npu-gate on a merge queue entry whose pull request's head is in
+    head_repo ("" for a deleted fork) and whose diff changes drift (the
+    .github/ paths, space-separated)."""
+    return run_gate(MODE=mode, IS_PR="false", IS_MQ="true", MQ_REF=ref, MQ_BASE=BASE_SHA,
+                    MQ_HEAD=HEAD_SHA, ACTOR=actor, AUTHOR="", AUTHOR_TYPE="", HEAD_REF="",
+                    AUTHOR_TRUSTED="false", ACTOR_TRUSTED="false", SAME_REPO="false",
+                    GITHUB_EVENT_NAME="merge_group", GITHUB_REF=ref, PR_HEAD_REPO=head_repo,
+                    DRIFT=drift, GH_FAILS="1" if gh_fails else "", GIT_FAILS="1" if git_fails else "")
 
 
 @unittest.skipUnless(BASH, "needs bash")
@@ -186,9 +242,75 @@ class TrustTable(unittest.TestCase):
                 self.assertTrue(gate(mode=mode))
 
 
+@unittest.skipUnless(BASH, "needs bash")
+class QueueTrust(unittest.TestCase):
+    """A merge queue entry: trusted from a branch of this repository; from a
+    fork only when its diff changes nothing under .github/; anything the
+    script cannot read fails the job (closed)."""
+
+    def test_same_repo_entry_is_trusted_without_a_diff(self):
+        for mode in ("same-repo", "list"):
+            with self.subTest(mode=mode):
+                res = queue_gate(mode=mode, drift=".github/workflows/build-and-test.yml")
+                self.assertEqual((res.code, res.values), (0, {"trusted": "true"}), res.stderr)
+                self.assertEqual(res.gh_log, ["pr", "1432"])
+                self.assertEqual(res.git_log, [])
+
+    def test_fork_entry_outside_github_is_trusted(self):
+        res = queue_gate(head_repo="someone/FastFlowLM")
+        self.assertEqual((res.code, res.values), (0, {"trusted": "true"}), res.stderr)
+        self.assertEqual(res.git_log, [f"diff --name-only --no-renames {BASE_SHA} {HEAD_SHA} -- .github"])
+
+    def test_fork_entry_touching_github_fails_closed(self):
+        for head_repo in ("someone/FastFlowLM", ""):
+            with self.subTest(head_repo=head_repo):
+                res = queue_gate(head_repo=head_repo,
+                                 drift=".github/script/npu_test/harness.py .github/workflows/x.yml")
+                self.assertNotEqual(res.code, 0)
+                self.assertEqual(res.values, {})
+                self.assertIn("::error::pull request #1432 is from a fork", res.stdout)
+                self.assertIn("branch of this repository", res.stdout)
+                self.assertIn(".github/script/npu_test/harness.py", res.stdout)
+
+    def test_what_cannot_be_read_fails_closed(self):
+        for name, kwargs in (("gh fails", {"gh_fails": True}),
+                             ("git fails", {"head_repo": "someone/FastFlowLM", "git_fails": True}),
+                             ("no pull request in the ref", {"ref": "refs/heads/gh-readonly-queue/main/x"}),
+                             ("not a queue ref", {"ref": "refs/heads/main"})):
+            with self.subTest(name):
+                res = queue_gate(**kwargs)
+                self.assertNotEqual(res.code, 0)
+                self.assertEqual(res.values, {})
+                self.assertIn("::error::", res.stdout)
+
+    def test_other_events_never_take_the_queue_path(self):
+        # An unset IS_MQ (any other event) asks for no pull request.
+        asked: list = []
+        self.assertTrue(gate(asked=asked))
+        self.assertTrue(gate(event="workflow_dispatch", asked=asked))
+        self.assertNotIn("pr", asked)
+
+
 class Wiring(unittest.TestCase):
     """What the script's inputs come from: the switch, GitHub's event and the
     one list."""
+
+    def test_queue_env_and_checkout(self):
+        build = workflow("build-and-test.yml")
+        env, _ = step_env_and_script(build, "npu-gate")
+        for line in ("IS_MQ: ${{ github.event_name == 'merge_group' }}",
+                     "MQ_REF: ${{ github.event.merge_group.head_ref }}",
+                     "MQ_BASE: ${{ github.event.merge_group.base_sha }}",
+                     "MQ_HEAD: ${{ github.event.merge_group.head_sha }}"):
+            self.assertIn(line, env)
+        gate_job = job(build, "npu-gate")
+        checkout = gate_job[gate_job.index("- name: Checkout code"):gate_job.index("- name: Check whether")]
+        self.assertIn("if: github.event_name == 'merge_group'", checkout)
+        self.assertIn("fetch-depth: 0", checkout)
+        self.assertIn("persist-credentials: false", checkout)
+        self.assertIn("pull-requests: read", gate_job)
+        self.assertRegex(build.split("\non:\n", 1)[1].split("\n\n", 1)[0],
+                         r"(?m)^  merge_group:\n    types: \[checks_requested\]$")
 
     def test_step_env(self):
         env, _ = step_env_and_script(workflow("build-and-test.yml"), "npu-gate")
