@@ -2628,8 +2628,14 @@ jobs:
             ${{ needs.build-lin-extension-hrx.result }} ${{ needs.build-win-extension-hrx.result }}
             ${{ needs.test-lin-extension-hrx.result }} ${{ needs.test-win-extension-hrx.result }}
             ${{ needs.install-lin-hrx-deb.result }}
+          # The CI's own checks hold both runtimes back: release.yml signs and
+          # publishes on these outputs, not on this job's result. Unlike the
+          # jobs above, a skipped ci-checks does not pass (only a cancelled run
+          # skips it).
+          CI_CHECKS: ${{ needs.ci-checks.result }}
         run: |
           verdict() {
+            [ "${CI_CHECKS}" = success ] || { echo false; return; }
             for result in $1; do
               case "${result}" in success|skipped) ;; *) echo false; return ;; esac
             done
@@ -2637,23 +2643,9 @@ jobs:
           }
           echo "xrt=$(verdict "${XRT}")" >> "$GITHUB_OUTPUT"
           echo "hrx=$(verdict "${HRX}")" >> "$GITHUB_OUTPUT"
+          echo "ci-checks: ${CI_CHECKS}"
           echo "XRT: ${XRT} -> $(verdict "${XRT}")"
           echo "HRX: ${HRX} -> $(verdict "${HRX}")"
-
-      # The CI's own checks (ci-checks) count on every event, as they did
-      # when they ran in changes, whose failure skipped every later job:
-      # nothing passes with them red. A skipped ci-checks (it has no if:, so
-      # only a cancelled run skips it) fails too.
-      - name: CI checks
-        if: ${{ !cancelled() }}
-        env:
-          CI_CHECKS: ${{ needs.ci-checks.result }}
-        run: |
-          echo "ci-checks: ${CI_CHECKS}"
-          if [ "${CI_CHECKS}" != success ]; then
-            echo "::error::ci-checks did not pass (${CI_CHECKS}): the CI unit tests or the internal-reference or sampler-default scans failed; see that job"
-            exit 1
-          fi
 
       # Fails a gated run whose NPU jobs did not get to run (gate failed or
       # approval rejected) or whose packages did not pass, so the skipped test
@@ -2686,7 +2678,25 @@ jobs:
             echo "::error::NPU tests were not approved"; exit 1
           fi
           if [ "${XRT_OK}" != true ] || [ "${HRX_OK}" != true ]; then
-            echo "::error::a package failed to build or its tests failed"; exit 1
+            echo "::error::a package failed to build or its tests failed, or ci-checks did not pass (see the CI checks step)"; exit 1
+          fi
+
+      # The CI's own checks (ci-checks) count on every event, as they did
+      # when they ran in changes, whose failure skipped every later job:
+      # nothing passes with them red. A skipped ci-checks (it has no if:, so
+      # only a cancelled run skips it) fails too. Verdict folds them into
+      # xrt-passed and hrx-passed, which release.yml publishes on; this step
+      # names the cause. After the gate step, so that step's message shows
+      # too when both fail.
+      - name: CI checks
+        if: ${{ !cancelled() }}
+        env:
+          CI_CHECKS: ${{ needs.ci-checks.result }}
+        run: |
+          echo "ci-checks: ${CI_CHECKS}"
+          if [ "${CI_CHECKS}" != success ]; then
+            echo "::error::ci-checks did not pass (${CI_CHECKS}): the CI unit tests or the internal-reference or sampler-default scans failed; see that job"
+            exit 1
           fi
 
       # A pull request that tested main's packages (changes reuse-run, see

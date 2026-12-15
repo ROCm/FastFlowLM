@@ -70,7 +70,7 @@ class Parse(unittest.TestCase):
             "FAIL: test_ci_scripts_outside_the_closure_have_a_caller (test_changes.Cli.test_x) (path='a')",
             "Traceback (most recent call last):", "AssertionError: 'x' not found",
             "##[error]Process completed with exit code 1."])
-        fs = ca.parse_log("changes", log, "Test change detection and the test plan")
+        fs = ca.parse_log("ci-checks", log, "Test change detection and the test plan")
         self.assertEqual(fs[0].case, "Test change detection and the test plan: unit tests")
         self.assertIn("test_ci_scripts_outside_the_closure_have_a_caller", fs[0].detail)
 
@@ -81,7 +81,7 @@ class Parse(unittest.TestCase):
             "  FAIL api/test_tool_calls.x [lfm2.5-tk:1.2b] (0.0s): other",
             "FAIL: test_every_case_declares_a_tier (test_api_suite.ApiCaseTags.test_every_case_declares_a_tier)",
             "##[error]Process completed with exit code 1."])
-        fs = ca.parse_log("changes", log, "Test change detection and the test plan")
+        fs = ca.parse_log("ci-checks", log, "Test change detection and the test plan")
         self.assertEqual([(f.suite, f.case) for f in fs],
                          [("job", "Test change detection and the test plan: unit tests")])
         self.assertIn("test_every_case_declares_a_tier", fs[0].detail)
@@ -690,6 +690,20 @@ class MergeQueueTests(unittest.TestCase):
         self.assertIn("Only runners were lost", body)
         self.assertNotIn("summary", body)
         self.assertEqual(plan.requeue, (1302, PR_HEAD))
+
+    def test_summary_restatements(self):
+        """Gate and verdict's line, old and new wording, and CI checks' line
+        restate other jobs' failures; any other error is summary's own."""
+        def outcome(*errors):
+            return ca.JobOutcome("summary", 2, "u", False, errors=list(errors))
+        gate_old = "a package failed to build or its tests failed"
+        gate_new = gate_old + ", or ci-checks did not pass (see the CI checks step)"
+        checks = "ci-checks did not pass (failure): the CI unit tests or the internal-reference ... see that job"
+        for errors in ((gate_old,), (gate_new,), (checks,), (gate_new, checks)):
+            with self.subTest(errors=errors):
+                self.assertTrue(ca.restates_others(outcome(*errors)))
+        self.assertFalse(ca.restates_others(outcome(gate_new, "devkit-stage did not pass (failure)")))
+        self.assertFalse(ca.restates_others(ca.JobOutcome("ci-checks", 3, "u", False, errors=[checks])))
 
     def test_summary_restating_known_failures_still_requeues(self):
         plan = ca.plan_alert(QueueApi(jobs=[JOB, SUMMARY], logs={1: NPU_LOG, 2: SUMMARY_LOG},

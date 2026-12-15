@@ -125,8 +125,15 @@ ERROR_MARKER = "<!-- ci-alert-error:{} -->"
 ERROR_MARKER_RE = re.compile(r"<!-- ci-alert-error:([0-9a-f]{16}) -->")
 # Build and Test's required check: its job id, and its name (it has no name:).
 SUMMARY_JOB = "summary"
-# What summary's "Gate and verdict" says when another job failed.
+# What summary says when another job failed: "Gate and verdict" (its older
+# wording too, a prefix of the current one) and "CI checks", which restates
+# a red ci-checks job, alerted on its own.
 SUMMARY_RESTATEMENT = "a package failed to build or its tests failed"
+SUMMARY_RESTATEMENTS = (SUMMARY_RESTATEMENT, "ci-checks did not pass")
+
+
+def is_restatement(error: str) -> bool:
+    return error.startswith(SUMMARY_RESTATEMENTS)
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 LOG_LIMIT = 32 * 1024 * 1024
 CHUNK = 1 << 20
@@ -243,8 +250,8 @@ def normalize(text: str, keep: Optional[re.Pattern] = None) -> str:
 def npu_test_job(job: str) -> bool:
     """Whether a job runs the NPU tests (npu_test prints FAIL case lines):
     the Test ... jobs and the Install test ... jobs (tier install). Only
-    there is "FAIL <suite>/<case> [<model>]" a case: the changes job's
-    unit tests print such lines as fixtures (test_known_failures does), and
+    there is "FAIL <suite>/<case> [<model>]" a case: the CI unit tests
+    (ci-checks; the changes job before) print such lines as fixtures (test_known_failures does), and
     reading them as cases filed main's red changes job under an old NPU
     issue (four runs after #1327)."""
     return job.startswith(("Test ", "Install test "))
@@ -569,7 +576,7 @@ def restates_others(job: JobOutcome) -> bool:
     restatement of other jobs' failures (SUMMARY_RESTATEMENT): no error of
     its own (binaries changed by hand, PENDING binaries, devkit-stage)."""
     return (job.name == SUMMARY_JOB and not job.infra and bool(job.errors)
-            and all(e == SUMMARY_RESTATEMENT for e in job.errors))
+            and all(is_restatement(e) for e in job.errors))
 
 
 def parse_time(value: str) -> Optional[datetime]:
@@ -994,7 +1001,7 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
     if any(j.name != SUMMARY_JOB for j in jobs):
         jobs = [j for j in jobs if not restates_others(j)]
         for j in jobs:
-            own = [e for e in j.errors if e != SUMMARY_RESTATEMENT]
+            own = [e for e in j.errors if not is_restatement(e)]
             if j.name == SUMMARY_JOB and own and len(own) < len(j.errors):
                 j.failures = [Failure(j.name, "job", f"its own check: {normalize(own[0])}", "", own[0][:300])]
     open_by_id = {}

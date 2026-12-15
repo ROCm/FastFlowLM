@@ -426,6 +426,32 @@ class MergeGroupRun(unittest.TestCase):
                     # commit (merge_group.head_sha).
                     self.assertEqual(text(evaluate(source, ctx)), head)
 
+    def test_summary_needs_ci_checks(self):
+        summary = job(self.wf, "summary")
+        needs = summary.split("    needs:\n", 1)[1].split("    if:", 1)[0]
+        self.assertIn("      - ci-checks\n", needs)
+        self.assertIn("CI_CHECKS: ${{ needs.ci-checks.result }}", step(summary, "Verdict"))
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_verdict_holds_a_release_back_unless_ci_checks_passed(self):
+        """release.yml signs and publishes on xrt-passed and hrx-passed: a red
+        or skipped ci-checks makes both false, whatever the packages did."""
+        block = step(job(self.wf, "summary"), "Verdict")
+        script = block.split("        run: |\n", 1)[1]
+        script = "\n".join(line[10:] for line in script.splitlines() if line.startswith(" " * 10) or not line.strip())
+        for checks, xrt, want in (("success", "success skipped", ("true", "true")),
+                                  ("success", "success failure", ("false", "true")),
+                                  ("failure", "success skipped", ("false", "false")),
+                                  ("skipped", "success skipped", ("false", "false")),
+                                  ("cancelled", "success", ("false", "false"))):
+            with self.subTest(checks=checks, xrt=xrt), TempOutput() as out:
+                env = dict(os.environ, CI_CHECKS=checks, XRT=xrt, HRX="success skipped", GITHUB_OUTPUT=str(out))
+                res = subprocess.run([BASH, "-e", "-c", script], env=env, capture_output=True, text=True,
+                                     check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+                self.assertEqual((values["xrt"], values["hrx"]), want)
+
     @unittest.skipUnless(BASH, "needs bash")
     def test_the_tier_step_scopes_an_entry_like_a_pull_request(self):
         block = self.detect.split("    - name: Pick tier\n", 1)[1]
