@@ -844,7 +844,9 @@ def plan_alert(api, run_id: int, repo: str = "", mq_live: bool = False) -> Plan:
 # ── the merge queue ──────────────────────────────────────────────────────────
 
 def plan_queue(api, plan: Plan, run: dict, run_id: int) -> Plan:
-    """A failed merge_group run: the queue removed its entry's pull request.
+    """A failed merge_group run: the queue removed its entry's pull request
+    (or, while summary is no required check, merged it anyway: the comment
+    says which, from the pull request's merged_at).
     The comment on that pull request names the group (the pull requests
     ahead of it, from the commits between the group's base and the entry),
     the run and its failures, each marked when an open ci-failure issue
@@ -864,7 +866,7 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int) -> Plan:
     lines = [f"- run: {run.get('html_url')} (attempt {run.get('run_attempt', 1)})",
              f"- merge group: main at `{base[:12]}`" + (f", then {group} ahead of it" if group else "")
              + f", then this pull request (`{str(run.get('head_sha'))[:12]}`)"]
-    plan.notes.append(f"merge_group run {run_id}: #{entry} removed from the queue"
+    plan.notes.append(f"merge_group run {run_id} of #{entry} failed"
                       + (f"; ahead of it: {group}" if group else ""))
     infra = [j for j in jobs if j.infra]
     real = [f for j in jobs if not j.infra for f in j.failures]
@@ -894,8 +896,20 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int) -> Plan:
                       if known else "")
                    + (f". A failure caused by a pull request ahead of it in the group fails that entry's run "
                       f"first and removes it too" if group else "") + ".")
-    body = (f"{QUEUE_MARKER}\nBuild and Test failed on this pull request's merge queue entry, so the queue "
-            f"removed it.\n\n" + "\n".join(lines) + f"\n\n{verdict}"
+    # While summary is no required check (the queue's observation week),
+    # the queue merges an entry whatever its run concludes.
+    try:
+        merged = bool((api.pull(entry) or {}).get("merged_at"))
+    except ds.SwapError:
+        merged = False
+    if merged:
+        intro = ("Build and Test failed on this pull request's merge queue entry. Its `summary` is no "
+                 "required check yet (the queue's observation, `.github/ci/MERGE_QUEUE.md`), so the queue "
+                 "merged it anyway.")
+        verdict = "Check whether the failure is this pull request's: it is on main now."
+    else:
+        intro = "Build and Test failed on this pull request's merge queue entry, so the queue removed it."
+    body = (f"{QUEUE_MARKER}\n{intro}\n\n" + "\n".join(lines) + f"\n\n{verdict}"
             + (f"\n\n{failure_table(real)}" if real else ""))
     plan.queue_note = (entry, body[:MAX_BODY])
     return plan

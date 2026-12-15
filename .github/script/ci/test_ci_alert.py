@@ -213,6 +213,12 @@ class FakeApi:
     def open_issues(self, label):
         return self._issues
 
+    # Pull requests by number (a merge queue entry's): open unless listed.
+    merged_pulls: set = set()
+
+    def pull(self, number):
+        return {"number": number, "merged_at": "2026-12-20T10:00:00Z" if number in self.merged_pulls else None}
+
 
 def run_dict(event="push", attempt=1, conclusion="failure"):
     return {"id": 9, "event": event, "run_attempt": attempt, "conclusion": conclusion,
@@ -505,7 +511,16 @@ class MergeQueueTests(unittest.TestCase):
         self.assertIn(f"main at `{BASE[:12]}`, then #1301 ahead of it, then this pull request", body)
         self.assertIn("chat/answer", body)
         self.assertIn("removes it too", body)
-        self.assertIn("#1302 removed from the queue; ahead of it: #1301", ca.render(plan))
+        self.assertIn("so the queue removed it", body)
+        self.assertIn("merge_group run 9 of #1302 failed; ahead of it: #1301", ca.render(plan))
+
+    def test_an_entry_merged_while_summary_is_not_required(self):
+        api = FakeApi(run=queue_run(), jobs=[JOB], logs={1: NPU_LOG})
+        api.merged_pulls = {1302}
+        body = ca.plan_alert(api, 9, "o/r").queue_note[1]
+        self.assertIn("so the queue merged it anyway", body)
+        self.assertNotIn("removed it", body)
+        self.assertIn("it is on main now", body)
 
     def test_failures_open_on_main_are_marked(self):
         issues = [{"number": 70 + i, "body": ca.MARKER.format(ca.sig_id(sig))}
