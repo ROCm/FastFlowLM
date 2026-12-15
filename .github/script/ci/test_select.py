@@ -15,12 +15,15 @@ Three kinds:
 
 The checks against the repository's paths (every path has a rule, every
 rule is reached, every path decides as changes.py does, the facets, Build
-and Test's CI is never outside) are skipped with FLM_CI_SELECTOR_TESTS=quick,
-which Build and Test sets when the selector side (the manifest, ci_select.py,
-platform_hunks.py, this file, the fixtures) did not change. While the
-selector runs in shadow, a pull request that only changes changes.py or adds
-a path somewhere new is not held up by the manifest: the shadow summary shows
-the difference, and the manifest catches up. At the cutover they become
+and Test's CI is never outside, the hunk golden, the Windows-inert paths,
+whole-file Windows sources have a path rule, no new derived macro) are
+skipped with FLM_CI_SELECTOR_TESTS=quick, which Build and Test sets when the
+selector side (the manifest, ci_select.py, platform_hunks.py, this file, the
+fixtures) did not change, and on a run with no base. While the selector runs
+in shadow, a pull request that only changes changes.py or adds a path
+somewhere new is not held up by the manifest: the step "Manifest selector
+drift" runs them on every run and only warns, the shadow summary shows the
+difference, and the manifest catches up. At the cutover they become
 mandatory again. FLM_CI_GOLDEN_GIT=1 adds the real-diff
 replay of both selectors' whole decision (minutes; by hand).
 """
