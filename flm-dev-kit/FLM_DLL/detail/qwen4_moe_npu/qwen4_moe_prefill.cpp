@@ -1063,6 +1063,9 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
             // each token's row converted once, then its 9-byte blocks copied into each expert's layout, a 16-row block
             // per task (Q4M_MOE_XROW=0: every row converted in place)
             static const bool xrow = [] { const char* e = std::getenv("Q4M_MOE_XROW"); return !e || std::atoi(e) != 0; }();
+            // with xrow: each 16-row x 512-k block of the layout made in L1, then streamed past the caches (the sync then
+            // has little to flush; Q4M_GATHER_NT=0: written in place)
+            static const bool nt_env = [] { const char* e = std::getenv("Q4M_GATHER_NT"); return !e || std::atoi(e) != 0; }();
             constexpr uint32_t RB = D / 8 * xq::XB_ROW8;   // bytes of a token's row
             if (xrow) {
                 P.xrow.resize((size_t)T * RB);
@@ -1078,10 +1081,31 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
             for (int e = 0; e < NE; e++)
                 for (int b = row0[e] / 16; b < row0[e + 1] / 16; b++) blk_e[b] = e;
             u8* const base = reinterpret_cast<u8*>(xe.data());
+            const bool nt = nt_env && xrow && reinterpret_cast<uintptr_t>(base) % 64 == 0;
             par_for(RE / 16, [&](int b) {
                 const int e = blk_e[b];
                 const uint32_t NB = (uint32_t)(row0[e + 1] - row0[e]) / 16;
                 u8* const lay = base + (size_t)row0[e] / 16 * (D / 512) * xq::XB_BLOCK;
+                if (nt) {
+                    static_assert(xq::XB_BLOCK % 64 == 0, "a block streams in whole lines");
+                    alignas(64) u8 stg[xq::XB_BLOCK];
+                    const uint32_t bb = (uint32_t)(b - row0[e] / 16);
+                    for (uint32_t ch = 0; ch < (uint32_t)D / 512; ch++) {
+                        for (uint32_t r = 0; r < 16; r++) {
+                            const int t = tok[16 * b + r];
+                            const u8* s = t < 0 ? nullptr : P.xrow.data() + (size_t)t * RB + ch * 64 * xq::XB_ROW8;
+                            for (uint32_t k8 = 0; k8 < 64; k8++) {
+                                u8* d = stg + k8 * xq::XB_K8 + r * xq::XB_ROW8;
+                                if (s) std::memcpy(d, s + k8 * xq::XB_ROW8, xq::XB_ROW8);
+                                else std::memset(d, 0, xq::XB_ROW8);
+                            }
+                        }
+                        u8* const dst = lay + ((size_t)ch * NB + bb) * xq::XB_BLOCK;
+                        for (uint32_t o = 0; o < xq::XB_BLOCK; o += 64)
+                            _mm512_stream_si512(reinterpret_cast<__m512i*>(dst + o), _mm512_load_si512(stg + o));
+                    }
+                    return;
+                }
                 for (int g = 16 * b; g < 16 * b + 16; g++) {
                     const uint32_t r = (uint32_t)(g - row0[e]);
                     if (tok[g] < 0) {
@@ -1098,6 +1122,7 @@ void npu_prefill::moe(int il, const float* xin, int T, const int* top, const flo
                         xq::put16_f32(_mm512_loadu_ps(s + c), lay + xq::off(NB, r, c), lay + xq::off(NB, r, c + 8));
                 }
             });
+            if (nt) _mm_sfence();
             P.conv_ms += ms_since(tg);
             P.sync_to(xe, xq_elems(RE, D));
             return;
