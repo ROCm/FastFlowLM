@@ -53,7 +53,8 @@ runs:
           echo "::error::engines must be detail/ directory names separated by commas, or all."
           exit 1
         fi
-        if ! printf '%s' "${SHARD}" | grep -Eq '^([1-9][0-9]?)?$'; then
+        # Not printf | grep: an empty value gives grep no line, so it fails.
+        if [[ ! "${SHARD}" =~ ^([1-9][0-9]?)?$ ]]; then
           echo "::error::shard must be empty or a shard number."
           exit 1
         fi
