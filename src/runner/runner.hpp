@@ -16,10 +16,10 @@
 #include "cli_wide.hpp"
 #include "program_args.hpp"
 #include "image/image_reader.hpp"
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
 #include "whisper/modeling_whisper.hpp"
-#include "AutoEmbeddingModel/all_embedding_model.hpp"
 #endif
+#include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include <codecvt>
 #include <vector>
 
@@ -55,16 +55,17 @@ class Runner {
         bool asr;
         std::string asr_tag;
         bool asr_supported;
+        bool timestamps;
         bool embed;
         model_list supported_models;
         ModelDownloader& downloader;
         flm_rt::device* npu_device_inst;
         std::string power_mode;
         flm::frontend::FrontendPtr auto_chat_engine;
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
         std::unique_ptr<Whisper> whisper_engine;
-        std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
 #endif
+        std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
         int generate_limit;
         int ctx_length;
         std::string system_prompt;

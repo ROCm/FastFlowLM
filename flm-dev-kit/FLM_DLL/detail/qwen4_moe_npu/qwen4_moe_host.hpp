@@ -27,6 +27,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "nlohmann/json.hpp"
@@ -104,6 +105,8 @@ struct qmat {
 
 /// \brief y[T][ldy] (w.N columns) = x[T][w.K] W^T on the host pool (the drafter's matrices share the format)
 void qmm_host(const qmat& w, const float* x, int T, float* y, int ldy);
+/// \brief out[r] = std::max_element's index in row r of l[rows][n] (the first of equal maxima), on the host pool
+void argmax_rows(const float* l, int rows, int n, int* out);
 
 // ---- weights (pointers into the mapped file)
 /// \brief one hyper-connection mixer (hc_attn, hc_ffn, hc_head)
@@ -241,14 +244,47 @@ public:
     ///        padding rows are the backend's), then hc_bf16 returns the gate as bf16 [T][HCD], valid until the next product
     virtual u16* hc_x(int T) { (void)T; return nullptr; }
     virtual const u16* hc_bf16(int il, int mixer, int T) { (void)il; (void)mixer; (void)T; return nullptr; }
+    /// \brief hc_x as the device's bfp16 A tiles (qwen4_moe_xbfp.hpp, nb 16-row blocks per k tile): the caller packs
+    ///        xn's rows there instead (nullptr: no such path), then hc_bf16 as above
+    virtual u8* hc_xq(int T, uint32_t& nb) { (void)T; (void)nb; return nullptr; }
+    /// \brief hc in place on the device's own x and y (the same products and roundings as hc()): hc_begin() readies the
+    ///        down product's headers (false: no such path) and tells where the caller writes x[t][col] as bf16 and
+    ///        flushes it; hc_run() then runs both products and tells where gate[t][row] is in the y units (fp32, rows of
+    ///        16), valid until the next product; the caller flushes a token's y lines before reading them
+    struct hc_xmap { u8* base = nullptr; size_t split_bytes = 0; int split_cols = 0, x_off = 0, tok = 0; };
+    struct hc_ymap { const u8* base = nullptr; size_t ch_bytes = 0; int ch = 0, G = 0, nb = 0, tok = 0, y_unit = 0; };
+    virtual bool hc_begin(int il, int mixer, int T, hc_xmap& xm) { (void)il; (void)mixer; (void)T; (void)xm; return false; }
+    virtual void hc_run(int il, int mixer, int T, hc_ymap& ym) { (void)il; (void)mixer; (void)T; (void)ym; }
     /// \brief in_proj's y as bf16 rows of pitch ld, valid until the next product (nullptr: no such path)
     virtual const u16* in_proj_bf16(int il, const float* x, int T, size_t& ld) { (void)il; (void)x; (void)T; (void)ld; return nullptr; }
     /// \brief y[T][IN_GDN or IN_ATTN] = in_proj . x[T][D]
     virtual void in_proj(int il, const float* x, int T, float* y) = 0;
     /// \brief out[T][D] = out_proj . o[T][GVD or QD]
     virtual void out_proj(int il, const float* o, int T, float* out) = 0;
+    /// \brief in_proj / out_proj in steps, so that the caller's host work on one part of a pass overlaps the device's run
+    ///        of another: put x (T rows) into slot s (0 or 1), start its run (on the backend's own thread, one at a time),
+    ///        wait, take y (in: bf16 rows of pitch ld, valid until slot s is put again; out: out[T][D]). false: no such path
+    virtual bool steps() const { return false; }
+    virtual void in_put(int s, int il, const float* x, int T) { (void)s; (void)il; (void)x; (void)T; }
+    virtual void out_put(int s, int il, const float* o, int T) { (void)s; (void)il; (void)o; (void)T; }
+    virtual void start(int s, bool out, int il, int T) { (void)s; (void)out; (void)il; (void)T; }
+    virtual void wait() {}
+    virtual const u16* in_take(int s, int il, int T, size_t& ld) { (void)s; (void)il; (void)T; (void)ld; return nullptr; }
+    virtual void out_take(int s, int il, int T, float* out) { (void)s; (void)il; (void)T; (void)out; }
     /// \brief out[T][D] = sum_k topw[t][k] experts top[t][k] (x[t]) + sgate[t] shared(x[t]); top, topw: [T][TOPK]
     virtual void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) = 0;
+    /// \brief optional: start moe()'s first device step (the shared expert), so that the caller's routing overlaps it;
+    ///        the next call must be moe() of the same il, x and T
+    virtual void moe_begin(int il, const float* x, int T) { (void)il; (void)x; (void)T; }
+    /// \brief lm_head of head[T][D] shared with the host: lm_begin() starts the device's part (false: no such path) and
+    ///        tells the row ranges [first, second) the host computes meanwhile; lm_end() waits and puts the device's rows
+    ///        into logits[T][VOCAB]
+    virtual bool lm_begin(const float* head, int T, std::vector<std::pair<int, int>>& host_rows) { (void)head; (void)T; (void)host_rows; return false; }
+    virtual void lm_end(int T, float* logits) { (void)T; (void)logits; }
+    /// \brief in_proj (out: out_proj) shared with the host the same way: host_rows of y[T][IN_GDN or IN_ATTN] (out:
+    ///        [T][D]; the stacked matrices' rows) by the host meanwhile; proj_end() puts the device's rows into y
+    virtual bool proj_begin(bool out, int il, const float* x, int T, std::vector<std::pair<int, int>>& host_rows) { (void)out; (void)il; (void)x; (void)T; (void)host_rows; return false; }
+    virtual void proj_end(bool out, int il, int T, float* y) { (void)out; (void)il; (void)T; (void)y; }
 };
 
 /// \brief a pass's inputs beside the token ids (model::run / forward)

@@ -364,6 +364,7 @@ protected:
 	int prefix_cache_mb_arg_ = -1;   // --prefix-cache-mb, -1 = default
 	int prefix_slots_arg_ = -1;      // --prefix-slots, -1 = default, 0 = off
 	int prefix_min_gain_arg_ = -1;   // --prefix-min-gain, -1 = default (128), 0 = no minimum
+	bool seeded_request_ = false;    // set by set_seed(), cleared by restore_request_settings()
 
 	/// \brief hand the loaded engine and the state table its library exports to the cache (call at the end of load_model)
 	/// \param api the library's `<engine>_state_api(engine)`, nullptr if the engine cannot save its context
@@ -552,6 +553,33 @@ public:
 	/// \return the max length
 	unsigned int get_max_length() const { return MAX_L; }
 
+	/// \brief Effective decode token ceiling (MAX_L, or lower backend-enforced limit)
+	uint32_t get_decode_cap() const { return this->decode_cap(); }
+
+	/// \brief Whether the loaded backend rejects prompt + requested output > decode_cap with HTTP 400
+	/// \note Mirrors AutoModel::_shared_validate_capacity(); backends with max_decode_length() == 0 cap decode at MAX_L.
+	bool enforces_output_budget() const {
+		return backend_ && backend_->max_decode_length() > 0;
+	}
+
+	/// \brief Generation-prefix tokens trimmed from the rendered prompt before prefill
+	virtual size_t prompt_trim_tokens(bool continue_final_message) const {
+		(void)continue_final_message;
+		return 0;
+	}
+
+	/// \brief Extra tokens generate() runs ahead of prefill total_tokens inside MAX_L
+	virtual size_t generate_engine_lead(bool continue_final_message) const {
+		(void)continue_final_message;
+		return 0;
+	}
+
+	/// \brief Whether a text-only encoded prompt passes this frontend's token admission rules
+	virtual bool validate_text_prompt_tokens(const std::vector<int>& tokens) const {
+		(void)tokens;
+		return true;
+	}
+
 	/// \brief Show the model info
 	/// \return the model info
 	virtual std::string show_model_info();
@@ -626,7 +654,12 @@ public:
 
 	/// \brief Restart sampling from a seed, with an empty penalty window
 	/// \param seed the seed
+	/// \note Marks the request as seeded (see seeded_request()) until the next restore_request_settings().
 	void set_seed(uint64_t seed);
+
+	/// \brief Whether the current request set a seed
+	/// \note Speculative engines then decide when to speculate from the tokens alone, so the same seed gives the same text.
+	bool seeded_request() const { return this->seeded_request_; }
 
 	/// \brief Start the ttft timer
 	/// \return the ttft timer

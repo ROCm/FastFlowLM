@@ -36,6 +36,8 @@ inline ModelLoadPlan resolve_model_load(const std::string& model_tag, model_list
     auto [new_model_tag, model_info] = available_models.get_model_info(model_tag);
     if (is_embedding_model(model_info))
         throw std::invalid_argument("Model '" + new_model_tag + "' is an embedding model; use 'flm serve' for embeddings");
+    if (flm::catalog::is_rerank_model(model_info))
+        throw std::invalid_argument("Model '" + new_model_tag + "' is a reranking model; use 'flm serve' and POST /v1/rerank");
     std::string family = model_info["details"]["family"];
 
     auto& registry = flm::frontend::FrontendRegistry::instance();
@@ -43,7 +45,7 @@ inline ModelLoadPlan resolve_model_load(const std::string& model_tag, model_list
         // These built-in non-generation families use the CLI fallback. Any
         // other unregistered family remains an error so a missing extension
         // cannot silently select another model.
-        if (family == "whisper-v3" || family == "d3") {
+        if (flm::is_whisper_family(family) || family == "d3" || family == "d1") {
             header_print_r("ERROR", "Unsupported model family or non-llm: "
                                         << family);
             auto fallback = available_models.get_model_info("llama3.2:1b");

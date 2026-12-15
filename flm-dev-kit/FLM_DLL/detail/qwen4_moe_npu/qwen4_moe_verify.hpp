@@ -31,9 +31,16 @@ public:
     npu_verify8& operator=(const npu_verify8&) = delete;
 
     void hc(int il, int mixer, const float* xn, int T, float* gate) override;
+    bool hc_begin(int il, int mixer, int T, hc_xmap& xm) override;
+    void hc_run(int il, int mixer, int T, hc_ymap& ym) override;
     void in_proj(int il, const float* x, int T, float* y) override;
     void out_proj(int il, const float* o, int T, float* out) override;
     void moe(int il, const float* x, int T, const int* top, const float* topw, const float* sgate, float* out) override;
+    void moe_begin(int il, const float* x, int T) override;
+    bool lm_begin(const float* head, int T, std::vector<std::pair<int, int>>& host_rows) override;
+    void lm_end(int T, float* logits) override;
+    bool proj_begin(bool out, int il, const float* x, int T, std::vector<std::pair<int, int>>& host_rows) override;
+    void proj_end(bool out, int il, int T, float* y) override;
     /// \brief end the resident run (before any other run on the NPU: a decode token, a prefill pass)
     void idle() override;
 

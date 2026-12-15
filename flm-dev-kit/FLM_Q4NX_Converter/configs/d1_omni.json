@@ -1,0 +1,9 @@
+{
+    "q4nx_config": {
+        "row_block_size": 32,
+        "col_block_size": 256,
+        "parallel_size": 32,
+        "keep_block_in_2D": true
+    },
+    "default_tensor_type": "BF16"
+}

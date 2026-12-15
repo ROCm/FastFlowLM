@@ -490,6 +490,11 @@ void inkling2_npu::load_weights(Q4NX& q4nx) {
     std::exception_ptr err;
     std::thread([d, &err] {
         try {
+            if (const char* kv_env = std::getenv("INKLING2_KV_FMT"); kv_env && kv_env[0]) {
+                if (std::strcmp(kv_env, "int8") == 0) d->model.set_kv_fmt(kv_fmt::int8);
+                else if (std::strcmp(kv_env, "q84") == 0 || std::strcmp(kv_env, "q8k_q4v") == 0) d->model.set_kv_fmt(kv_fmt::q8k_q4v);
+                else if (std::strcmp(kv_env, "bf16_paged") == 0) d->model.set_kv_fmt(kv_fmt::bf16, true);
+            }
             d->model.load(utils::path_join(d->config.model_path, "model.q4nx"));
             d->model.set_max_length(d->MAX_L);
             // the image tower: vision_weight.q4nx beside model.q4nx (INKLING2_VISION=0 leaves it out)
@@ -502,7 +507,10 @@ void inkling2_npu::load_weights(Q4NX& q4nx) {
             // the prompt matmuls and attention on the NPU; INKLING2_NPU_PREFILL=0 keeps them on the host,
             // INKLING2_NPU_MIN_T sets the shortest prompt step that goes to the NPU
             const char* on = std::getenv("INKLING2_NPU_PREFILL");
-            if (on && std::strcmp(on, "0") == 0) return;
+            if (on && std::strcmp(on, "0") == 0) {
+                d->load_drafter();
+                return;
+            }
             d->prefill = std::make_unique<inkling2_prefill>(
                 d->npu, utils::path_join(d->config.exec_path, "xclbins", d->config.model_name, "mm_rtm2_glu.xclbin"));
             if (const char* t = std::getenv("INKLING2_NPU_MIN_T")) d->prefill->min_T = std::max(1, std::atoi(t));
@@ -536,17 +544,20 @@ void inkling2_npu::Impl::verify_block(const int* ids, float* logits) {
     this->v8_active = false;
     if (this->verify_npu(ids, logits)) return;
 #endif
-    // the host model runs the block (the fused decode keeps no per-layer states to tap or to snapshot)
+    // Batched host verification: one T=VERIFY_ROWS pass records per-token conv snapshots
+    // and computes all VERIFY_ROWS logit rows in a single pass.
     this->sync_host();
     const size_t cf = this->model.conv_floats();
     this->verify_conv.resize(cf * (VERIFY_ROWS + 1));
     this->verify_base = this->model.position();
-    for (int i = 0; i < VERIFY_ROWS; i++) {
-        this->model.save_conv(this->verify_conv.data() + cf * i);
-        this->model.run(ids + i, 1, logits + (size_t)i * VOCAB_PAD);
-        for (int c = VOCAB; c < VOCAB_PAD; c++) logits[(size_t)i * VOCAB_PAD + c] = -1e30f;
+    this->model.run_verify(ids, VERIFY_ROWS, logits, this->verify_conv.data());
+    // Expand rows in-place from stride VOCAB to stride VOCAB_PAD (reverse order avoids overlap).
+    for (int i = VERIFY_ROWS - 1; i >= 0; --i) {
+        float* dst = logits + (size_t)i * VOCAB_PAD;
+        const float* src = logits + (size_t)i * VOCAB;
+        if (dst != src) std::memmove(dst, src, (size_t)VOCAB * sizeof(float));
+        for (int c = VOCAB; c < VOCAB_PAD; ++c) dst[c] = -1e30f;
     }
-    this->model.save_conv(this->verify_conv.data() + cf * VERIFY_ROWS);
 }
 
 void inkling2_npu::Impl::rollback_block(int keep) {
@@ -595,16 +606,15 @@ void inkling2_npu::Impl::load_drafter() {
     auto warn = [](const std::string& why) {
         header_print_r("WARNING", "inkling2: the DFlash2 drafter is not loaded (" + why + "): decoding one token at a time");
     };
-#if defined(FLM_USE_HRX)
-    warn("decode runs on the host with HRX");
-#else
+    const bool allow_host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
     static_assert(dflash2::D == D && dflash2::NTAP == NTAP && dflash2::BLOCK == VERIFY_ROWS, "drafter / target shapes");
     const std::string wfile = utils::path_join(dir, "dflash_weight.q4nx");
     const std::string vfile = utils::path_join(dir, "draft_vocab.txt");
-    const std::string xb = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "dflash2.xclbin");
-    if (!this->fused) return warn("the decode is not on the NPU");
+    std::string xb = utils::path_join(this->config.exec_path, "xclbins", this->config.model_name, "dflash2.xclbin");
+    if (const char* e = std::getenv("FLM_DFLASH_XCLBIN"); e && e[0]) xb = e;
+    if (!allow_host_verify && !this->fused) return warn("the decode is not on the NPU");
     if (!std::filesystem::exists(wfile)) return warn("no " + wfile);
-    if (!std::filesystem::exists(xb)) return warn("no " + xb);
+    if (!this->npu || !std::filesystem::exists(xb)) return warn("no " + xb);
     size_t head_rows = 0;
     try {
         int mask_id = 200056;
@@ -626,24 +636,11 @@ void inkling2_npu::Impl::load_drafter() {
                 if (id >= 0 && id < VOCAB) ids.push_back(id);
             std::sort(ids.begin(), ids.end());
             ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+            while (ids.size() % 32 != 0) ids.pop_back();
         }
         if (!ids.empty()) {
-            // the pruned head's rows of the target's Q8_0 lm_head ([N/32][K/256] blocks: 32 x 8 bf16 scales, 32 x 256 int8)
-            const auto& q = this->model.w().lm_head;
-            auto row = [&q](int id, float* dst) {
-                const int r = id % 32;
-                for (int cb = 0; cb < q.col_blocks(); cb++) {
-                    const uint8_t* b = q.block(id / 32, cb);
-                    const uint16_t* sc = (const uint16_t*)b;
-                    const int8_t* qs = (const int8_t*)(b + 512);
-                    for (int c = 0; c < 256; c++) {
-                        const uint32_t u = (uint32_t)sc[(c / 32) * 32 + r] << 16;
-                        float s;
-                        std::memcpy(&s, &u, 4);
-                        dst[256 * cb + c] = s * (float)qs[c * 32 + r];
-                    }
-                }
-            };
+            const weights* w = &this->model.w();
+            auto row = [w](int id, float* dst) { decode_lm_head_row(*w, id, dst); };
             dr->set_vocab(ids, row, true);
             head_rows = ids.size();
         } else {
@@ -664,18 +661,21 @@ void inkling2_npu::Impl::load_drafter() {
         this->df_mm.reset();
         return warn(e.what());
     }
-    // the verify (built now rather than at the first request: it prints its kernel caps at load)
-    if (!this->v8_tried) this->make_v8();
-    if (!this->v8) {
-        this->df.reset();
-        this->df_mm.reset();
-        return warn("the verify of 8 tokens is not on the NPU");
+#if !defined(FLM_USE_HRX)
+    if (!allow_host_verify) {
+        // the verify (built now rather than at the first request: it prints its kernel caps at load)
+        if (!this->v8_tried) this->make_v8();
+        if (!this->v8) {
+            this->df.reset();
+            this->df_mm.reset();
+            return warn("the verify of 8 tokens is not on the NPU");
+        }
     }
+#endif
     // the drafter reads the target's hidden states at four layer visits of the latest 2048 positions
     this->taps.resize(2048);
     this->model.set_tap_sink(&this->taps);
     header_print("FLM", "DFlash2 drafter loaded from " << dir << " (" << head_rows << "-token draft head, " << xb << ")");
-#endif
 }
 
 void inkling2_npu::Impl::forget_drafter_context(int L) {
@@ -684,29 +684,34 @@ void inkling2_npu::Impl::forget_drafter_context(int L) {
 }
 
 void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vector<int>& out) {
-#if defined(FLM_USE_HRX)
-    (void)last_token;
-    (void)max_draft;
-    (void)out;
-    this->sc.declines++;
-#else
     using clk = std::chrono::steady_clock;
     auto us = [](clk::time_point a, clk::time_point b) {
         return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(b - a).count();
     };
     constexpr int R = VERIFY_ROWS;
     const int k = std::min(max_draft, R - 1);
+    const bool host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
+#if !defined(FLM_USE_HRX)
     const int pos = this->on_device ? this->fused->position() : this->model.position();
+#else
+    const int pos = this->model.position();
+#endif
     // a verify writes R rows: the block must fit below MAX_L
     if (!this->df || this->df_broken || k <= 0 || pos <= 0 || pos + R > this->MAX_L || last_token < 0 || last_token >= VOCAB) {
         this->sc.declines++;
         return;
     }
-    if (!this->v8_tried) this->make_v8();
-    if (!this->v8 || !this->fused) {
-        this->sc.declines++;
-        return;
+#if !defined(FLM_USE_HRX)
+    if (!host_verify) {
+        if (!this->v8_tried) this->make_v8();
+        if (!this->v8 || !this->fused) {
+            this->sc.declines++;
+            return;
+        }
     }
+#else
+    (void)host_verify;
+#endif
     const auto t0 = clk::now();
     int blk[R];
     int ext_rows = 0;
@@ -807,7 +812,6 @@ void inkling2_npu::Impl::speculate_cycle(int last_token, int max_draft, std::vec
         this->sc.cycle_us += us(t0, t4);
     }
     this->spec_prime_pending = false;
-#endif
 }
 
 std::string inkling2_npu::Impl::spec_stats_line() const {
@@ -854,7 +858,8 @@ std::string inkling2_npu::Impl::spec_timing_block() const {
 
 bool inkling2_npu::supports_speculation() const {
     const Impl* d = this->_impl;
-    return d->df != nullptr && !d->df_broken && d->fused != nullptr;
+    const bool host_verify = std::getenv("INKLING2_DFLASH_HOST_VERIFY") != nullptr;
+    return d->df != nullptr && !d->df_broken && (d->fused != nullptr || host_verify);
 }
 
 std::vector<int> inkling2_npu::speculate(int last_token, int max_draft) {

@@ -13,12 +13,18 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 namespace {
 /// FLM_DFLASH=0 turns speculation off (the tag then behaves like the plain model)
 bool dflash_env_enabled() {
     const char* v = std::getenv("FLM_DFLASH");
     return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+}
+
+bool is_mtp_assistant_package(const std::string& draft_dir) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(std::filesystem::path(draft_dir) / "mtp_weight.q4nx", ec);
 }
 }
 
@@ -43,11 +49,14 @@ void Gemma4e_DFlash::load_model(std::string model_path, json model_info, int def
         return;
     }
     if (!dflash_env_enabled()) {
-        header_print("FLM", "DFlash speculation disabled by FLM_DFLASH=0");
+        header_print("FLM", "Speculative decoding disabled by FLM_DFLASH=0");
         return;
     }
-    if (engine->load_draft(this->draft_model_path)) {
-        header_print("FLM", "DFlash draft loaded from " << this->draft_model_path);
+    const bool is_mtp = is_mtp_assistant_package(this->draft_model_path);
+    const bool ok = is_mtp ? engine->load_mtp_assistant(this->draft_model_path)
+                           : engine->load_draft(this->draft_model_path);
+    if (ok) {
+        header_print("FLM", (is_mtp ? "MTP assistant loaded from " : "DFlash draft loaded from ") << this->draft_model_path);
     } else {
         header_print("WARNING", "Gemma4e_DFlash: the draft package could not be loaded, decoding without speculation");
     }
@@ -64,10 +73,14 @@ std::string Gemma4e::_speculative_loop(Engine* engine, chat_meta_info_t& meta_in
     // draft_ready() is asked per cycle below: the engine's adaptive guard (it turns speculation off while it cannot win and re-probes
     // later) and the headroom check change from cycle to cycle, so only the static conditions are fixed for the whole turn.
     const bool spec_enabled = engine != nullptr && dflash_env_enabled() && engine->supports_speculation();
+    // A seeded request must give the same text every time: the engine's guard then decides from the tokens, not from timings.
+    if (engine != nullptr) engine->set_deterministic_guard(this->seeded_request());
     const int SPEC_MAX_DRAFT = 7;
     const int vocab = engine != nullptr ? engine->vocab_size() : 0;
     if (spec_enabled) {
-        header_print("FLM", "Speculative decoding enabled (DFlash draft).");
+        header_print("FLM", (is_mtp_assistant_package(this->draft_model_path)
+                                 ? "Speculative decoding enabled (MTP assistant)."
+                                 : "Speculative decoding enabled (DFlash draft)."));
     }
 
     int last_sampled_token = this->last_token;
@@ -281,11 +294,14 @@ void Gemma4e_DFlash_Flash::load_model(std::string model_path, json model_info, i
         return;
     }
     if (!dflash_env_enabled()) {
-        header_print("FLM", "DFlash speculation disabled by FLM_DFLASH=0");
+        header_print("FLM", "Speculative decoding disabled by FLM_DFLASH=0");
         return;
     }
-    if (engine->load_draft(this->draft_model_path)) {
-        header_print("FLM", "DFlash draft loaded from " << this->draft_model_path);
+    const bool is_mtp = is_mtp_assistant_package(this->draft_model_path);
+    const bool ok = is_mtp ? engine->load_mtp_assistant(this->draft_model_path)
+                           : engine->load_draft(this->draft_model_path);
+    if (ok) {
+        header_print("FLM", (is_mtp ? "MTP assistant loaded from " : "DFlash draft loaded from ") << this->draft_model_path);
     } else {
         header_print("WARNING", "Gemma4e_DFlash_Flash: the draft package could not be loaded, decoding without speculation");
     }

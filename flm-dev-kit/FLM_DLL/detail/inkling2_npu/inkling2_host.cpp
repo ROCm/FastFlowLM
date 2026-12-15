@@ -598,12 +598,22 @@ void dense_mm(float* y, const W* w, int N, int K, const float* x, int T) {
 struct model::state {
     int max_len = 0;
     int pos = 0;
-    // K and V per slot, bf16 [rows][KVD]: global slots max_len rows, SWA slots a ring of SWA_RING
+    kv_fmt kv_format = kv_fmt::bf16;
+    bool paged_global = false;
+    // K and V per slot, bf16 [rows][KVD]: SWA slots a ring of SWA_RING; global slots when !paged_global
     std::vector<std::vector<u16>> k, v;
+    // Lazy paged head-major global KV slots (8 slots), used when paged_global == true
+    paged_global_slot gkv[model::NGLOBAL];
     // the last NCONV - 1 convolution inputs per slot, [NSLOT][NCONV - 1][CONV_CH], oldest first
     std::vector<float> conv;
 
-    int rows(int slot) const { return is_global(slot_layer(slot)) ? max_len : SWA_RING; }
+    static int global_index(int slot) {
+        int idx = 0;
+        for (int s = 0; s < slot; s++)
+            if (is_global(slot_layer(s))) idx++;
+        return idx;
+    }
+    int rows(int slot) const { return is_global(slot_layer(slot)) ? (paged_global ? 0 : max_len) : SWA_RING; }
     size_t row(int slot, int p) const { return (size_t)(is_global(slot_layer(slot)) ? p : p % SWA_RING) * KVD; }
     float* conv_state(int slot) { return conv.data() + (size_t)slot * (NCONV - 1) * CONV_CH; }
     mm_offload* offload = nullptr;   // the prompt matmuls elsewhere (not owned)
@@ -783,6 +793,11 @@ act control(const float* cur, const float* msg, const loop_ctrl& c, int T) {
     return out;
 }
 
+// Optional per-token conv snapshot recorder for batched host speculative verification
+thread_local float* tl_conv_snap_base = nullptr;
+thread_local size_t tl_conv_snap_stride = 0;
+thread_local const float* tl_conv_origin = nullptr;
+
 /// \brief causal short convolution with a residual, in place on x [T][C]
 /// \param w     [C][NCONV], tap NCONV - 1 = this token
 /// \param dyn   [T][NKV * NCONV] input-dependent taps per head of DH channels (lag 0 = this token), or null
@@ -807,6 +822,9 @@ void convolve(float* x, int T, int C, const float* w, const float* dyn, float* s
     }
     const __m512 inv = _mm512_set1_ps(1.0f / std::sqrt((float)((dyn ? 2 : 1) * NCONV + 1)));
     // in place, 16 channels per task in token order: the 3 inputs before t ride along in registers
+    float* const snap_base = tl_conv_snap_base;
+    const size_t snap_stride = tl_conv_snap_stride;
+    const ptrdiff_t snap_off = (snap_base && tl_conv_origin) ? (state - tl_conv_origin) : -1;
     #pragma omp parallel for schedule(static)
     for (int c = 0; c < C; c += 16) {
         __m512 wk[NCONV];
@@ -832,6 +850,12 @@ void convolve(float* x, int T, int C, const float* w, const float* dyn, float* s
             p0 = p1;
             p1 = p2;
             p2 = p3;
+            if (snap_off >= 0) {
+                float* dst = snap_base + (size_t)(t + 1) * snap_stride + snap_off;
+                _mm512_storeu_ps(dst + c, p0);
+                _mm512_storeu_ps(dst + CONV_CH + c, p1);
+                _mm512_storeu_ps(dst + 2 * CONV_CH + c, p2);
+            }
         }
         _mm512_storeu_ps(state + c, p0);
         _mm512_storeu_ps(state + CONV_CH + c, p1);
@@ -1314,11 +1338,27 @@ act layer(const layer_weights& L, int il, int ip, int slot, model::state& s, int
             }
             signal(O_KV);
         };
-        const bool npu_attention = s.offload && s.offload->attention(il, q0, n, Q.data(), R.data(), sinks.data(), L.rel_bias,
-                                                                     Kc, Vc, ring, global ? 0 : SWA, K.data(), V.data(),
-                                                                     Gt.data(), npu_in ? &pv[4] : nullptr, O.data(), kv_write);
+        const bool npu_attention = !(global && s.paged_global) && s.offload &&
+                                   s.offload->attention(il, q0, n, Q.data(), R.data(), sinks.data(), L.rel_bias,
+                                                        Kc, Vc, ring, global ? 0 : SWA, K.data(), V.data(),
+                                                        Gt.data(), npu_in ? &pv[4] : nullptr, O.data(), kv_write);
         if (npu_attention) {
             lap(P_X_ATTNPU);
+        } else if (global && s.paged_global) {
+            paged_global_slot& gslot = s.gkv[model::state::global_index(slot)];
+            gslot.ensure_rows(q0 + n);
+            #pragma omp parallel for schedule(static) if (n >= 4)
+            for (int t = 0; t < n; t++) {
+                gslot.write_row_f32(q0 + t, K.data() + (size_t)t * KVD, V.data() + (size_t)t * KVD);
+            }
+            attention_paged_global(O.data(), Q.data(), R.data(), sinks.data(), L.rel_bias, gslot, q0, n);
+            signal(O_KV);
+            #pragma omp parallel for schedule(static)
+            for (int t = 0; t < n; t++) {
+                float* g = Gt.data() + (size_t)t * QD;
+                if (npu_in) bf16_to_f32(g, pv[4].row(t), QD);
+                for (int c = 0; c < QD; c++) O[(size_t)t * QD + c] *= sigmoid(g[c]);
+            }
         } else {
             for (int u0 = 0, sub = global ? n : SUB; u0 < n; u0 += sub) {
                 const int m = std::min(sub, n - u0);
@@ -1585,6 +1625,19 @@ void lm_head_raw(const weights& w, const float* x, int T, float* logits) {
     for (int t = 0; t < T; t++) std::memcpy(logits + (size_t)t * VOCAB, full.data() + (size_t)t * VOCAB_PAD, VOCAB * sizeof(float));
 }
 
+void decode_lm_head_row(const weights& w, int id, float* dst) {
+    const auto& q = w.lm_head;
+    const int r = id % 32;
+    for (int cb = 0; cb < q.col_blocks(); cb++) {
+        const uint8_t* b = q.block(id / 32, cb);
+        const uint16_t* sc = reinterpret_cast<const uint16_t*>(b);
+        const int8_t* qs = reinterpret_cast<const int8_t*>(b + 512);
+        for (int c = 0; c < 256; c++) {
+            dst[256 * cb + c] = bf2f(sc[(c / 32) * 32 + r]) * (float)qs[c * 32 + r];
+        }
+    }
+}
+
 void embed_token(const weights& w, int id, float* out) {
     float e[D];
     bf16_to_f32(e, w.embed + (size_t)id * D, D);
@@ -1661,6 +1714,31 @@ void model::load(const std::string& path) {
     }
 }
 
+void model::set_kv_fmt(kv_fmt fmt, bool paged) {
+    state& s = *s_;
+    s.kv_format = fmt;
+    s.paged_global = paged || (fmt != kv_fmt::bf16);
+    for (int j = 0; j < NGLOBAL; j++) s.gkv[j].reset(fmt);
+    if (s.max_len > 0) set_max_length(s.max_len);
+}
+
+kv_fmt model::get_kv_fmt() const { return s_->kv_format; }
+
+size_t model::global_kv_bytes() const {
+    const state& s = *s_;
+    size_t tot = 0;
+    if (s.paged_global) {
+        for (int j = 0; j < NGLOBAL; j++) tot += s.gkv[j].bytes();
+    } else {
+        for (int slot = 0; slot < NSLOT; slot++) {
+            if (is_global(slot_layer(slot))) {
+                tot += (s.k[slot].size() + s.v[slot].size()) * sizeof(u16);
+            }
+        }
+    }
+    return tot;
+}
+
 void model::set_max_length(int max_len) {
     state& s = *s_;
     const bool keep = !s.k.empty() && s.pos <= max_len;
@@ -1670,12 +1748,17 @@ void model::set_max_length(int max_len) {
         s.v.assign(NSLOT, {});
         s.conv.assign((size_t)NSLOT * (NCONV - 1) * CONV_CH, 0.0f);
     }
-    // SWA rings keep their size; global slots grow or shrink, the used rows stay
+    // SWA rings keep their size; global slots grow/shrink (or stay lazy-paged when paged_global == true)
     for (int slot = 0; slot < NSLOT; slot++) {
         s.k[slot].resize((size_t)s.rows(slot) * KVD, 0);
         s.v[slot].resize((size_t)s.rows(slot) * KVD, 0);
         s.k[slot].shrink_to_fit();
         s.v[slot].shrink_to_fit();
+    }
+    if (s.paged_global) {
+        for (int j = 0; j < NGLOBAL; j++) {
+            if (!keep || s.gkv[j].fmt != s.kv_format) s.gkv[j].reset(s.kv_format);
+        }
     }
     if (!keep) reset();
 }
@@ -1683,6 +1766,9 @@ void model::set_max_length(int max_len) {
 void model::reset() {
     s_->pos = 0;
     std::fill(s_->conv.begin(), s_->conv.end(), 0.0f);
+    if (s_->paged_global) {
+        for (int j = 0; j < NGLOBAL; j++) s_->gkv[j].reset(s_->kv_format);
+    }
 }
 
 void model::set_position(int pos) { s_->pos = pos; }
@@ -1742,12 +1828,21 @@ int global_slot(int j) {
 }  // namespace
 
 void model::read_rows(int j, int from, int n, u16* k, u16* v) const {
+    if (s_->paged_global) {
+        for (int i = 0; i < n; i++) s_->gkv[j].read_row_bf16(from + i, k + (size_t)i * KVD, v + (size_t)i * KVD);
+        return;
+    }
     const int slot = global_slot(j);
     memcpy(k, s_->k[slot].data() + (size_t)from * KVD, (size_t)n * KVD * sizeof(u16));
     memcpy(v, s_->v[slot].data() + (size_t)from * KVD, (size_t)n * KVD * sizeof(u16));
 }
 
 void model::write_rows(int j, int from, int n, const u16* k, const u16* v) {
+    if (s_->paged_global) {
+        s_->gkv[j].ensure_rows(from + n);
+        for (int i = 0; i < n; i++) s_->gkv[j].write_row_bf16(from + i, k + (size_t)i * KVD, v + (size_t)i * KVD);
+        return;
+    }
     const int slot = global_slot(j);
     memcpy(s_->k[slot].data() + (size_t)from * KVD, k, (size_t)n * KVD * sizeof(u16));
     memcpy(s_->v[slot].data() + (size_t)from * KVD, v, (size_t)n * KVD * sizeof(u16));
@@ -1758,10 +1853,24 @@ void model::slot_conv(int slot, float* dst) const {
 }
 
 void model::slot_row(int slot, int pos, bool v, u16* dst) const {
+    if (s_->paged_global && is_global(slot_layer(slot))) {
+        const int j = model::state::global_index(slot);
+        s_->gkv[j].read_row_bf16(pos, v ? nullptr : dst, v ? dst : nullptr);
+        return;
+    }
     memcpy(dst, (v ? s_->v : s_->k)[slot].data() + s_->row(slot, pos), KVD * sizeof(u16));
 }
 
 void model::set_slot_row(int slot, int pos, bool v, const u16* src) {
+    if (s_->paged_global && is_global(slot_layer(slot))) {
+        const int j = model::state::global_index(slot);
+        s_->gkv[j].ensure_rows(pos + 1);
+        u16 ktmp[KVD], vtmp[KVD];
+        s_->gkv[j].read_row_bf16(pos, ktmp, vtmp);
+        memcpy(v ? vtmp : ktmp, src, KVD * sizeof(u16));
+        s_->gkv[j].write_row_bf16(pos, ktmp, vtmp);
+        return;
+    }
     memcpy((v ? s_->v : s_->k)[slot].data() + s_->row(slot, pos), src, KVD * sizeof(u16));
 }
 
@@ -1805,12 +1914,36 @@ void model::run(const int* ids, int n, float* logits, const u16* image_rows, int
     release_helper();
 }
 
-void model::step(const int* ids, int T, float* logits, const u16* image_rows, int image_id) {
+void model::run_verify(const int* ids, int T, float* logits_all, float* conv_snaps) {
+    if (s_->pos + T > s_->max_len)
+        throw std::runtime_error("inkling2: " + std::to_string(s_->pos + T) + " tokens exceed the context length " +
+                                 std::to_string(s_->max_len));
+    if (conv_snaps) save_conv(conv_snaps);
+    step(ids, T, nullptr, nullptr, -1, logits_all, conv_snaps);
+}
+
+void model::step(const int* ids, int T, float* logits, const u16* image_rows, int image_id,
+                 float* logits_all, float* conv_snaps) {
     use_core_threads();
     const weights& w = *w_;
     state& s = *s_;
     const int p0 = s.pos;
     if (T > 1) act_pool_next_step();
+
+    struct conv_snap_guard {
+        conv_snap_guard(float* snaps, const std::vector<float>& conv) {
+            if (snaps) {
+                tl_conv_snap_base = snaps;
+                tl_conv_snap_stride = conv.size();
+                tl_conv_origin = conv.data();
+            }
+        }
+        ~conv_snap_guard() {
+            tl_conv_snap_base = nullptr;
+            tl_conv_snap_stride = 0;
+            tl_conv_origin = nullptr;
+        }
+    } snap_guard(conv_snaps, s.conv);
 
     act cur = make_act((size_t)T * D);
     // the image rows enter as they are; the k-th placeholder of the step takes the k-th row
@@ -1879,15 +2012,27 @@ void model::step(const int* ids, int T, float* logits, const u16* image_rows, in
     }
     for (int il = CORE1; il < NL; il++) cur = layer(w.layer[il], il, il, il, s, p0, T, cur, blocks, nullptr);
     s.pos += T;
-    if (taps) {
+    act xa;
+    if (taps || logits_all) {
         // visit 48: the final mix and norm of every position
-        act xa = mix(blocks, cur, w.final_query, 1, T);
+        xa = mix(blocks, cur, w.final_query, 1, T);
         for (int t = 0; t < T; t++) {
             float* r = xa->data() + (size_t)t * D;
             rms_norm(r, r, w.norm, D);
-            memcpy(taps->row(p0 + t) + (size_t)(NTAP - 1) * D, r, D * sizeof(float));
+            if (taps) memcpy(taps->row(p0 + t) + (size_t)(NTAP - 1) * D, r, D * sizeof(float));
         }
-        taps->end(s.pos);
+        if (taps) taps->end(s.pos);
+    }
+
+    if (logits_all) {
+        auto tp = std::chrono::steady_clock::now();
+        lm_head_raw(w, xa->data(), T, logits_all);
+        #pragma omp parallel for schedule(static)
+        for (int64_t i = 0; i < (int64_t)T * VOCAB; i++) {
+            logits_all[i] = SOFTCAP * std::tanh(logits_all[i] / SOFTCAP);
+        }
+        prof_lap(tp, P_LMHEAD);
+        return;
     }
 
     if (!logits) return;

@@ -26,7 +26,8 @@ lfm3_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX
         if (const char* e = std::getenv("LFM3_PREFILL")) mode = e;
         if (const char* e = std::getenv("LFM3_PREFILL_MIN")) npu_prefill_min = std::atoi(e);
         if (mode != "host") {
-            const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+            const char* xdir = std::getenv("LFM3_XCLBIN_DIR");
+            const std::string dir = (xdir && xdir[0]) ? std::string(xdir) : utils::path_join(config.exec_path, "xclbins", config.model_name);
             bool present = true;
             for (const char* f : {"mm.xclbin", "dequant.xclbin", "attn.xclbin"})
                 present = present && std::filesystem::exists(utils::path_join(dir, f));
@@ -119,12 +120,21 @@ void lfm3_npu::Impl::load_weights(Q4NX& q4nx) {
             lfm3_load_bf16(q4nx, w.q_norm, n + "self_attn.q_norm.weight", desc.DH);
             lfm3_load_bf16(q4nx, w.k_norm, n + "self_attn.k_norm.weight", desc.DH);
             lfm3_load_bf16(q4nx, w.gate_proj, n + "self_attn.gate_proj.weight", (size_t)desc.num_heads * D);
+            w.gate_proj_f32.resize((size_t)desc.num_heads * D);
+            {
+                const uint16_t* gw = u16p(w.gate_proj.data());
+                for (size_t gi = 0; gi < w.gate_proj_f32.size(); gi++) w.gate_proj_f32[gi] = bf2f(gw[gi]);
+            }
         } else {
             lfm3_load_into(q4nx, proj + desc.slot0_off(), cap, n + "conv.in_proj.weight", 3 * D, D);
             lfm3_load_into(q4nx, proj + desc.slot1_off(), cap - desc.slot1_off(), n + "conv.out_proj.weight", D, D);
             w.conv_in = lfm3_view(w.proj, desc.slot0_off(), 3 * D, D);
             w.conv_out = lfm3_view(w.proj, desc.slot1_off(), D, D);
             lfm3_load_bf16(q4nx, w.conv_taps, n + "conv.conv.weight", (size_t)D * desc.conv_kernel);
+            w.conv_taps_kd.resize((size_t)desc.conv_kernel * D);
+            const uint16_t* src_t = u16p(w.conv_taps.data());
+            for (uint32_t tk = 0; tk < desc.conv_kernel; tk++)
+                for (int td = 0; td < D; td++) w.conv_taps_kd[(size_t)tk * D + td] = src_t[(size_t)td * desc.conv_kernel + tk];
         }
         this->sync_proj(w.proj);
     }
@@ -168,20 +178,35 @@ void lfm3_npu::Impl::conv_core(int layer, const lfm3_layer_weights& w, const uin
     const int H = K - 1;
     std::vector<uint16_t> all((size_t)(H + n) * D);
     std::memcpy(all.data(), u16p(hist.data()), (size_t)H * D * sizeof(uint16_t));
+    #pragma omp parallel for num_threads(host_threads()) schedule(static) if(n >= 16)
     for (int t = 0; t < n; t++) {
         const uint16_t* row = &bcx[(size_t)t * 3 * D];
         uint16_t* dst = &all[(size_t)(H + t) * D];
-        for (int d = 0; d < D; d++) dst[d] = f2bf(bf2f(row[d]) * bf2f(row[2 * D + d]));   // B * x
+        int d = 0;
+        for (; d + 16 <= D; d += 16)
+            f32_to_bf16_16(dst + d, _mm512_mul_ps(bf16_to_f32_16(row + d), bf16_to_f32_16(row + 2 * D + d)));
+        for (; d < D; d++) dst[d] = f2bf(bf2f(row[d]) * bf2f(row[2 * D + d]));
     }
-    const uint16_t* taps = u16p(w.conv_taps.data());            // [D][K]
-    #pragma omp parallel for num_threads(host_threads()) schedule(static)
+    const uint16_t* taps_kd = w.conv_taps_kd.data();             // [K][D] contiguous in d
+    #pragma omp parallel for num_threads(host_threads()) schedule(static) if(n >= 8)
     for (int t = 0; t < n; t++) {
-        const uint16_t* row = &bcx[(size_t)t * 3 * D];
-        for (int d = 0; d < D; d++) {
+        const uint16_t* c_row = &bcx[(size_t)t * 3 * D + D];
+        uint16_t* y_row = &y[(size_t)t * D];
+        int d = 0;
+        for (; d + 16 <= D; d += 16) {
+            __m512 acc = _mm512_mul_ps(bf16_to_f32_16(taps_kd + d), bf16_to_f32_16(&all[(size_t)t * D + d]));
+            for (int k = 1; k < K; k++) {
+                acc = _mm512_fmadd_ps(bf16_to_f32_16(taps_kd + (size_t)k * D + d),
+                                      bf16_to_f32_16(&all[(size_t)(t + k) * D + d]), acc);
+            }
+            __m512 conv_bf = round_bf16_f32_16(acc);
+            f32_to_bf16_16(y_row + d, _mm512_mul_ps(bf16_to_f32_16(c_row + d), conv_bf));
+        }
+        for (; d < D; d++) {
             float acc = 0.0f;
-            for (int k = 0; k < K; k++) acc += bf2f(taps[(size_t)d * K + k]) * bf2f(all[(size_t)(t + k) * D + d]);
-            const uint16_t conv = f2bf(acc);                      // the conv output is bf16
-            y[(size_t)t * D + d] = f2bf(bf2f(row[D + d]) * bf2f(conv));   // C * conv
+            for (int k = 0; k < K; k++) acc += bf2f(taps_kd[(size_t)k * D + d]) * bf2f(all[(size_t)(t + k) * D + d]);
+            const uint16_t conv = f2bf(acc);
+            y_row[d] = f2bf(bf2f(c_row[d]) * bf2f(conv));
         }
     }
     // the next call's history is the last K-1 rows of `all`
@@ -234,35 +259,46 @@ void lfm3_npu::Impl::attn_host_core(int layer, const lfm3_layer_weights& w, cons
     #pragma omp parallel num_threads(host_threads())
     {
         std::vector<float> scores(pos0 + n), qf(DH), acc(DH);
-        #pragma omp for schedule(dynamic, 4) collapse(2)
-        for (int t = 0; t < n; t++) {
-            for (int hd = 0; hd < nh; hd++) {
-                const int pos = pos0 + t;
-                // window: key j is visible when pos - j < sliding_window
-                const int lo = sliding ? std::max(0, pos - (int)desc.sliding_window + 1) : 0;
-                const int kh = hd / rep;
-                const uint16_t* qh = &q[(size_t)t * DQ + (size_t)hd * DH];
-                for (int d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
-                float mx = -INFINITY;
-                for (int j = lo; j <= pos; j++) {
-                    const uint16_t* kj = kv + desc.kv_index(false, kh, j, 0, ML);
-                    float sc = 0.0f;
-                    for (int d = 0; d < DH; d++) sc += qf[d] * bf2f(kj[d]);
-                    sc *= scale;
-                    scores[j - lo] = sc;
-                    mx = std::max(mx, sc);
+        const int total = n * nh;
+        #pragma omp for schedule(dynamic, 4)
+        for (int idx = 0; idx < total; idx++) {
+            const int t = idx / nh;
+            const int hd = idx % nh;
+            const int pos = pos0 + t;
+            // window: key j is visible when pos - j < sliding_window
+            const int lo = sliding ? std::max(0, pos - (int)desc.sliding_window + 1) : 0;
+            const int kh = hd / rep;
+            const uint16_t* qh = &q[(size_t)t * DQ + (size_t)hd * DH];
+            for (int d = 0; d < DH; d += 16) _mm512_storeu_ps(&qf[d], bf16_to_f32_16(qh + d));
+            float mx = -INFINITY;
+            for (int j = lo; j <= pos; j++) {
+                const uint16_t* kj = kv + desc.kv_index(false, kh, j, 0, ML);
+                __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+                for (int d = 0; d < DH; d += 32) {
+                    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(&qf[d]), bf16_to_f32_16(kj + d), s0);
+                    s1 = _mm512_fmadd_ps(_mm512_loadu_ps(&qf[d + 16]), bf16_to_f32_16(kj + d + 16), s1);
                 }
-                float sum = 0.0f;
-                for (int j = lo; j <= pos; j++) { scores[j - lo] = std::exp(scores[j - lo] - mx); sum += scores[j - lo]; }
-                for (int d = 0; d < DH; d++) acc[d] = 0.0f;
-                for (int j = lo; j <= pos; j++) {
-                    const float p = bf2f(f2bf(scores[j - lo] / sum));       // probabilities are cast to bf16
-                    const uint16_t* vj = kv + desc.kv_index(true, kh, j, 0, ML);
-                    for (int d = 0; d < DH; d++) acc[d] += p * bf2f(vj[d]);
-                }
-                const float g = bf2f(gate[(size_t)t * nh + hd]);
-                for (int d = 0; d < DH; d++) o[(size_t)t * DQ + (size_t)hd * DH + d] = f2bf(bf2f(f2bf(acc[d])) * g);
+                const float sc = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1)) * scale;
+                scores[j - lo] = sc;
+                mx = std::max(mx, sc);
             }
+            float sum = 0.0f;
+            for (int j = lo; j <= pos; j++) { scores[j - lo] = std::exp(scores[j - lo] - mx); sum += scores[j - lo]; }
+            const float inv_sum = 1.0f / sum;
+            for (int d = 0; d < DH; d += 16) _mm512_storeu_ps(&acc[d], _mm512_setzero_ps());
+            for (int j = lo; j <= pos; j++) {
+                const float p = bf2f(f2bf(scores[j - lo] * inv_sum));       // probabilities are cast to bf16
+                const __m512 vp = _mm512_set1_ps(p);
+                const uint16_t* vj = kv + desc.kv_index(true, kh, j, 0, ML);
+                for (int d = 0; d < DH; d += 16) {
+                    __m512 a = _mm512_loadu_ps(&acc[d]);
+                    _mm512_storeu_ps(&acc[d], _mm512_fmadd_ps(vp, bf16_to_f32_16(vj + d), a));
+                }
+            }
+            const __m512 vg = _mm512_set1_ps(bf2f(gate[(size_t)t * nh + hd]));
+            uint16_t* oh = &o[(size_t)t * DQ + (size_t)hd * DH];
+            for (int d = 0; d < DH; d += 16)
+                f32_to_bf16_16(oh + d, _mm512_mul_ps(round_bf16_f32_16(_mm512_loadu_ps(&acc[d])), vg));
         }
     }
 }
@@ -295,59 +331,60 @@ void lfm3_npu::Impl::attn_host_core_emu(int layer, const lfm3_layer_weights& w, 
     #pragma omp parallel num_threads(host_threads())
     {
         std::vector<float> scores(pos0 + n), qf(DH), kf(DH), acc(DH), pv;
-        #pragma omp for schedule(dynamic, 4) collapse(2)
-        for (int t = 0; t < n; t++) {
-            for (int hd = 0; hd < nh; hd++) {
-                const int pos = pos0 + t;
-                const int lo = sliding ? std::max(0, pos - (int)desc.sliding_window + 1) : 0;
-                const int cnt = pos - lo + 1;
-                const int kh = hd / rep;
-                const uint16_t* qh = &q[(size_t)t * DQ + (size_t)hd * DH];
-                for (int d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
-                if (emu & 2) for (int d = 0; d < DH; d += 8) bfp_block(&qf[d], 8);
-                float mx = -INFINITY;
-                for (int j = lo; j <= pos; j++) {
-                    const uint16_t* kj = kv + desc.kv_index(false, kh, j, 0, ML);
-                    for (int d = 0; d < DH; d++) kf[d] = bf2f(kj[d]);
-                    if (emu & 2) for (int d = 0; d < DH; d += 8) bfp_block(&kf[d], 8);
-                    float sc = 0.0f;
-                    for (int d = 0; d < DH; d++) sc += qf[d] * kf[d];
-                    if (emu & 1) { sc = bf2f(f2bf(sc)); sc = bf2f(f2bf(sc * scale_b)); } else sc *= scale;
-                    scores[j - lo] = sc;
-                    mx = std::max(mx, sc);
-                }
-                float sum = 0.0f;
-                for (int j = 0; j < cnt; j++) {
-                    float e = std::exp(scores[j] - mx);
-                    if (emu & 4) e = bf2f(f2bf(e));
-                    scores[j] = e; sum += e;
-                }
-                for (int d = 0; d < DH; d++) acc[d] = 0.0f;
-                if (emu & 8) {
-                    // P and V in blocks of 8 tokens: shared exponent per block of 8 tokens (P per row, V per column)
-                    for (int j0 = 0; j0 < cnt; j0 += 8) {
-                        const int m8 = std::min(8, cnt - j0);
-                        float pb[8], vb[8];
-                        for (int i = 0; i < m8; i++) pb[i] = (emu & 4) ? scores[j0 + i] : scores[j0 + i];
-                        bfp_block(pb, m8);
-                        for (int d = 0; d < DH; d++) {
-                            for (int i = 0; i < m8; i++) vb[i] = bf2f(kv[desc.kv_index(true, kh, lo + j0 + i, d, ML)]);
-                            bfp_block(vb, m8);
-                            float a = 0; for (int i = 0; i < m8; i++) a += pb[i] * vb[i];
-                            acc[d] += a;
-                        }
-                    }
-                } else {
-                    for (int j = 0; j < cnt; j++) {
-                        const uint16_t* vj = kv + desc.kv_index(true, kh, lo + j, 0, ML);
-                        for (int d = 0; d < DH; d++) acc[d] += scores[j] * bf2f(vj[d]);
-                    }
-                }
-                float inv = 1.0f / sum;
-                if (emu & 16) inv = bf2f(f2bf(inv));
-                const float g = bf2f(gate[(size_t)t * nh + hd]);
-                for (int d = 0; d < DH; d++) o[(size_t)t * DQ + (size_t)hd * DH + d] = f2bf(bf2f(f2bf(acc[d] * inv)) * g);
+        const int total = n * nh;
+        #pragma omp for schedule(dynamic, 4)
+        for (int idx = 0; idx < total; idx++) {
+            const int t = idx / nh;
+            const int hd = idx % nh;
+            const int pos = pos0 + t;
+            const int lo = sliding ? std::max(0, pos - (int)desc.sliding_window + 1) : 0;
+            const int cnt = pos - lo + 1;
+            const int kh = hd / rep;
+            const uint16_t* qh = &q[(size_t)t * DQ + (size_t)hd * DH];
+            for (int d = 0; d < DH; d++) qf[d] = bf2f(qh[d]);
+            if (emu & 2) for (int d = 0; d < DH; d += 8) bfp_block(&qf[d], 8);
+            float mx = -INFINITY;
+            for (int j = lo; j <= pos; j++) {
+                const uint16_t* kj = kv + desc.kv_index(false, kh, j, 0, ML);
+                for (int d = 0; d < DH; d++) kf[d] = bf2f(kj[d]);
+                if (emu & 2) for (int d = 0; d < DH; d += 8) bfp_block(&kf[d], 8);
+                float sc = 0.0f;
+                for (int d = 0; d < DH; d++) sc += qf[d] * kf[d];
+                if (emu & 1) { sc = bf2f(f2bf(sc)); sc = bf2f(f2bf(sc * scale_b)); } else sc *= scale;
+                scores[j - lo] = sc;
+                mx = std::max(mx, sc);
             }
+            float sum = 0.0f;
+            for (int j = 0; j < cnt; j++) {
+                float e = std::exp(scores[j] - mx);
+                if (emu & 4) e = bf2f(f2bf(e));
+                scores[j] = e; sum += e;
+            }
+            for (int d = 0; d < DH; d++) acc[d] = 0.0f;
+            if (emu & 8) {
+                // P and V in blocks of 8 tokens: shared exponent per block of 8 tokens (P per row, V per column)
+                for (int j0 = 0; j0 < cnt; j0 += 8) {
+                    const int m8 = std::min(8, cnt - j0);
+                    float pb[8], vb[8];
+                    for (int i = 0; i < m8; i++) pb[i] = (emu & 4) ? scores[j0 + i] : scores[j0 + i];
+                    bfp_block(pb, m8);
+                    for (int d = 0; d < DH; d++) {
+                        for (int i = 0; i < m8; i++) vb[i] = bf2f(kv[desc.kv_index(true, kh, lo + j0 + i, d, ML)]);
+                        bfp_block(vb, m8);
+                        float a = 0; for (int i = 0; i < m8; i++) a += pb[i] * vb[i];
+                        acc[d] += a;
+                    }
+                }
+            } else {
+                for (int j = 0; j < cnt; j++) {
+                    const uint16_t* vj = kv + desc.kv_index(true, kh, lo + j, 0, ML);
+                    for (int d = 0; d < DH; d++) acc[d] += scores[j] * bf2f(vj[d]);
+                }
+            }
+            float inv = 1.0f / sum;
+            if (emu & 16) inv = bf2f(f2bf(inv));
+            const float g = bf2f(gate[(size_t)t * nh + hd]);
+            for (int d = 0; d < DH; d++) o[(size_t)t * DQ + (size_t)hd * DH + d] = f2bf(bf2f(f2bf(acc[d] * inv)) * g);
         }
     }
 }
@@ -696,4 +733,5 @@ int lfm3_npu::read_state(hybrid_engine_state& state, int kv_from) { return this-
 int lfm3_npu::write_state(const hybrid_engine_state& state) { return this->_impl->write_state(state); }
 int lfm3_npu::write_state_kv(const hybrid_engine_state& state) { return this->_impl->write_state_kv(state); }
 extern "C" const flm_state_api* lfm3_npu_state_api(void* engine) { return hybrid_state_api<lfm3_npu>(engine); }
+
 lfm3_npu::~lfm3_npu() { delete this->_impl; }

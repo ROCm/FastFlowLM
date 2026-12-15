@@ -555,11 +555,74 @@ def validate(value: Any, schema: Any, where: str = "value", root: Any = None) ->
 
 Case = Callable[[Api], None]
 
+# Where CI runs a case. The npu_test api suite picks tiers with --tier:
+# core runs on every package a pull request tests; variant on one of them
+# once the merge queue tests the rest (on every one until then); full only
+# on the nightly. manual is for a case that needs an environment no CI job
+# provides (a server flag, a second model, an environment variable naming
+# the server's setup): CI never runs it, and reports it as left out, so
+# nothing reads as covered that is not. Its docstring says, on a line that
+# starts "Manual:", what it needs. A case without a tier is full, and the CI
+# unit tests (.github/script/ci/test_api_suite.py) fail until it names one.
+TIERS = ("core", "variant", "full", "manual")
+# The tiers some CI job runs: every one but manual.
+CI_TIERS = ("core", "variant", "full")
+# What the case depends on: the model, only its family's template, or
+# neither (once: one model per job would do; recorded, not yet acted on).
+SCOPES = ("model", "family", "once")
+# What else can break it: os for code that differs between Windows and
+# Linux (sockets, files, encoding, process exit), runtime for XRT vs HRX.
+# --sensitive picks these cases whatever their tier, so a Windows job
+# always runs the os ones.
+SENSITIVE = ("os", "runtime")
 
-def case(func: Case) -> Case:
-    """Mark a test function; its docstring's first line is its description."""
-    func.is_case = True  # type: ignore[attr-defined]
-    return func
+
+def case(func: Case | None = None, *, tier: str | None = None, scope: str = "model",
+         sensitive: tuple[str, ...] = (), os_reviewed: str = "", guards: str = ""):
+    """Mark a test function; its docstring's first line is its description.
+
+    ``@case`` alone or ``@case(tier=..., ...)``. ``sensitive`` lists what
+    besides the model the case depends on (SENSITIVE); a case that uses
+    sockets, files, processes or non-ASCII text without being sensitive says
+    why in ``os_reviewed``. ``guards`` names the change or issue whose
+    regression the case would catch. A ``tier="manual"`` case's docstring
+    has a line starting ``Manual:`` that says what it needs.
+    """
+    if tier is not None and tier not in TIERS:
+        raise ValueError(f"tier {tier!r} is not one of {TIERS}")
+    if scope not in SCOPES:
+        raise ValueError(f"scope {scope!r} is not one of {SCOPES}")
+    if isinstance(sensitive, str):
+        sensitive = (sensitive,)
+    for tag in sensitive:
+        if tag not in SENSITIVE:
+            raise ValueError(f"sensitive {tag!r} is not one of {SENSITIVE}")
+
+    def mark(f: Case) -> Case:
+        f.is_case = True  # type: ignore[attr-defined]
+        f.tier = tier or "full"  # type: ignore[attr-defined]
+        f.tier_declared = tier is not None  # type: ignore[attr-defined]
+        f.scope = scope  # type: ignore[attr-defined]
+        f.sensitive = tuple(sensitive)  # type: ignore[attr-defined]
+        f.os_reviewed = os_reviewed  # type: ignore[attr-defined]
+        f.guards = guards  # type: ignore[attr-defined]
+        return f
+
+    return mark(func) if func is not None else mark
+
+
+def selected(func: Case, tiers: list[str] | None = None, sensitive: list[str] | None = None) -> bool:
+    """Whether --tier / --sensitive pick the case: its tier is one of tiers,
+    or it is sensitive to one of sensitive. With neither, every case runs.
+    A manual case runs only when tiers name manual or nothing is picked:
+    --sensitive, which a CI job passes, does not run one."""
+    if tiers is None and sensitive is None:
+        return True
+    tier = getattr(func, "tier", "full")
+    in_tier = tiers is not None and tier in tiers
+    if tier == "manual":
+        return in_tier
+    return in_tier or bool(set(sensitive or ()) & set(getattr(func, "sensitive", ())))
 
 
 def collect(module_globals: dict[str, Any]) -> list[Case]:
@@ -579,13 +642,33 @@ class Tally:
         self.skipped += other.skipped
 
 
-def run_cases(cases: list[Case], api: Api, *, only: str | None = None, verbose: bool = False) -> Tally:
-    """Run cases and print one line per case."""
+def case_name(func: Case) -> str:
+    """module.function, as the result lines print it."""
+    module = os.path.splitext(os.path.basename(func.__globals__.get("__file__", func.__module__)))[0]
+    return f"{module}.{func.__name__}"
+
+
+def named(name: str, only: str | list[str] | None) -> bool:
+    """Whether -k (only: one text, or several from repeated -k) picks the
+    case of this name: no -k picks every case, else a name containing one."""
+    if not only:
+        return True
+    return any(text in name for text in ([only] if isinstance(only, str) else only))
+
+
+def run_cases(cases: list[Case], api: Api, *, only: str | list[str] | None = None, verbose: bool = False,
+              tiers: list[str] | None = None, sensitive: list[str] | None = None) -> Tally:
+    """Run cases and print one line per case.
+
+    Cases -k (only), --tier (tiers) and --sensitive leave out print nothing:
+    the npu_test api suite records every line as a case.
+    """
     tally = Tally()
     for func in cases:
-        module = os.path.splitext(os.path.basename(func.__globals__.get("__file__", func.__module__)))[0]
-        name = f"{module}.{func.__name__}"
-        if only and only not in name:
+        name = case_name(func)
+        if not named(name, only):
+            continue
+        if not selected(func, tiers, sensitive):
             continue
         start = time.monotonic()
         api.unended_reasoning = None
@@ -616,9 +699,22 @@ def run_cases(cases: list[Case], api: Api, *, only: str | None = None, verbose: 
     return tally
 
 
-def parse_args(description: str) -> argparse.Namespace:
+def _choices(allowed: tuple[str, ...]) -> Callable[[str], list[str]]:
+    """An argparse type for a comma-separated subset of allowed."""
+    def parse(text: str) -> list[str]:
+        values = [v.strip() for v in text.split(",") if v.strip()]
+        bad = [v for v in values if v not in allowed]
+        if bad:
+            raise argparse.ArgumentTypeError(f"{', '.join(bad)}: not one of {', '.join(allowed)}")
+        return values
+    return parse
+
+
+def parse_args(description: str, *, modules: tuple[str, ...] = ()) -> argparse.Namespace:
+    """The command line every test script takes; modules, if given, adds
+    run_all.py's --modules choosing among them."""
     parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("model", help="model tag currently loaded by the FastFlowLM server")
+    parser.add_argument("model", nargs="?", help="model tag currently loaded by the FastFlowLM server")
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="server base URL (default: %(default)s)")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
                         help="per-request timeout in seconds (default: %(default)s)")
@@ -628,9 +724,46 @@ def parse_args(description: str) -> argparse.Namespace:
     parser.add_argument("--reasoning-budget", type=int, default=DEFAULT_REASONING_BUDGET,
                         help="with --always-thinks, tokens added to every answer budget for the reasoning "
                              "that comes first (default: %(default)s)")
-    parser.add_argument("-k", dest="only", help="run only cases whose name contains this text")
+    parser.add_argument("-k", dest="only", action="append",
+                        help="run only cases whose name contains this text; repeat it for "
+                             "the cases matching any of several")
+    parser.add_argument("--tier", dest="tiers", type=_choices(TIERS),
+                        help=f"run only cases of these comma-separated tiers ({', '.join(TIERS)}), "
+                             "plus any --sensitive picks (default: every case)")
+    parser.add_argument("--sensitive", type=_choices(SENSITIVE),
+                        help=f"also run every case sensitive to one of these ({', '.join(SENSITIVE)}), "
+                             "whatever its tier; alone, run only those")
+    if modules:
+        parser.add_argument("--modules", type=_choices(modules),
+                            help="run only these comma-separated modules (default: all)")
+        parser.add_argument("--all-tiers", type=_choices(modules), default=[],
+                            help=f"run every case of these comma-separated modules whose tier is "
+                                 f"one of {', '.join(CI_TIERS)}, whatever --tier and --sensitive "
+                                 f"pick (CI: the modules a pull request changes)")
+    parser.add_argument("--list", action="store_true",
+                        help="print the cases the other options pick, with their tags, and run none")
     parser.add_argument("-v", "--verbose", action="store_true", help="print tracebacks of failures")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.model is None and not args.list:
+        parser.error("the model is required unless --list is given")
+    return args
+
+
+def list_cases(cases: list[Case], *, only: str | list[str] | None = None, tiers: list[str] | None = None,
+               sensitive: list[str] | None = None) -> int:
+    """--list: one line per picked case, name then its tags; prints the
+    count last and returns it."""
+    count = 0
+    for func in cases:
+        name = case_name(func)
+        if not named(name, only) or not selected(func, tiers, sensitive):
+            continue
+        tags = [f"tier={func.tier}", f"scope={func.scope}"]  # type: ignore[attr-defined]
+        if func.sensitive:  # type: ignore[attr-defined]
+            tags.append("sensitive=" + ",".join(func.sensitive))  # type: ignore[attr-defined]
+        print(f"{name} {' '.join(tags)}")
+        count += 1
+    return count
 
 
 def make_api(args: argparse.Namespace) -> Api:
@@ -646,5 +779,9 @@ def summarize(tally: Tally) -> int:
 def main(cases: list[Case], description: str) -> None:
     """Entry point for running one test module on its own."""
     args = parse_args(description)
+    if args.list:
+        print(f"{list_cases(cases, only=args.only, tiers=args.tiers, sensitive=args.sensitive)} cases")
+        sys.exit(0)
     api = make_api(args)
-    sys.exit(summarize(run_cases(cases, api, only=args.only, verbose=args.verbose)))
+    sys.exit(summarize(run_cases(cases, api, only=args.only, verbose=args.verbose,
+                                 tiers=args.tiers, sensitive=args.sensitive)))

@@ -5,6 +5,7 @@
 /// \note The OGA C API is a fake defined here: it records every call and
 ///       answers GetLogits with values that describe the generator's own
 ///       token sequence, so a test can tell which state the logits came from.
+#include "AutoModel/batch_backend.hpp"
 #include "oga/oga_api.hpp"
 #include "oga/oga_engine.hpp"
 #include "oga/oga_hipep_backend.hpp"
@@ -25,6 +26,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -39,11 +41,19 @@ struct OgaConfig {};
 struct OgaModel {};
 struct OgaGeneratorParams {
     double max_length = 0;
+    /// \brief the batch_size search option, when it was set
+    std::optional<double> batch_size;
+    /// \brief the do_sample search option, when it was set
+    std::optional<bool> do_sample;
 };
 struct OgaGenerator {
     /// \brief the tokens the model state has seen, which the logits describe
     std::vector<std::int32_t> tokens;
     double max_length = 0;
+    /// \brief a generator made with batch_size: the tokens each of its rows has seen
+    std::vector<std::vector<std::int32_t>> rows;
+    /// \brief what OgaGenerator_SetLogits gave it, for the next OgaGenerator_GenerateNextToken
+    std::optional<std::vector<float>> set_logits;
     /// \brief the length of the last OgaGenerator_SnapshotState
     std::optional<std::size_t> snapshot;
     /// \brief true after OgaGenerator_RewindTo until new tokens are appended
@@ -81,10 +91,14 @@ struct FakeOga {
     /// \brief what one OgaGenerator_SetInputs call was given
     struct Inputs {
         std::vector<std::int32_t> ids;
+        /// \brief the shape of input_ids: [rows, tokens of a row]
+        std::vector<std::int64_t> ids_shape;
         std::vector<std::int64_t> pixel_shape;
         std::vector<std::uint16_t> pixels;
         std::vector<std::int64_t> grids;
         std::vector<std::int64_t> image_tokens;
+        /// \brief target_sizes, which a MiniCPM-V prompt has in place of image_grid_thw
+        std::vector<std::int32_t> sizes;
     };
 
     int generators_created = 0;
@@ -92,6 +106,11 @@ struct FakeOga {
     int results_destroyed = 0;
     int get_logits_calls = 0;
     double last_max_length = 0;
+    /// \brief the batch_size and do_sample of the last generator made, when its params set them
+    std::optional<double> last_batch_size;
+    std::optional<bool> last_do_sample;
+    /// \brief the token each row was given by each OgaGenerator_GenerateNextToken call
+    std::vector<std::vector<std::int32_t>> generated;
     std::vector<std::vector<std::int32_t>> appends;
     std::optional<std::string> fail_next_append;
     std::vector<Inputs> set_inputs;
@@ -202,8 +221,18 @@ OgaResult* OGA_API_CALL FakeCreateGeneratorParams(const OgaModel*, OgaGeneratorP
     return nullptr;
 }
 OgaResult* OGA_API_CALL FakeSetSearchNumber(OgaGeneratorParams* params, const char* name, double value) {
+    if (std::string(name) == "batch_size") {
+        if (value < 1) return Error("batch_size below 1");
+        params->batch_size = value;
+        return nullptr;
+    }
     if (std::string(name) != "max_length") return Error("unexpected search option");
     params->max_length = value;
+    return nullptr;
+}
+OgaResult* OGA_API_CALL FakeSetSearchBool(OgaGeneratorParams* params, const char* name, bool value) {
+    if (std::string(name) != "do_sample") return Error("unexpected search option");
+    params->do_sample = value;
     return nullptr;
 }
 void OGA_API_CALL FakeDestroyGeneratorParams(OgaGeneratorParams* params) { delete params; }
@@ -212,7 +241,10 @@ OgaResult* OGA_API_CALL FakeCreateGenerator(const OgaModel*, const OgaGeneratorP
     ++g_fake.generators_created;
     ++g_fake.generators_live;
     g_fake.last_max_length = params->max_length;
+    g_fake.last_batch_size = params->batch_size;
+    g_fake.last_do_sample = params->do_sample;
     *out = new OgaGenerator{{}, params->max_length};
+    if (params->batch_size) (*out)->rows.resize(static_cast<std::size_t>(*params->batch_size));
     return nullptr;
 }
 void OGA_API_CALL FakeDestroyGenerator(OgaGenerator* generator) {
@@ -227,6 +259,15 @@ OgaResult* OGA_API_CALL FakeAppendTokens(OgaGenerator* generator, const std::int
         return Error(text);
     }
     g_fake.appends.emplace_back(ids, ids + count);
+    if (!generator->rows.empty()) {
+        // a batch: as many tokens for each row, one row after the other
+        if (count % generator->rows.size()) return Error("the tokens do not divide over the batch");
+        const std::size_t length = count / generator->rows.size();
+        for (std::size_t row = 0; row < generator->rows.size(); ++row)
+            generator->rows[row].insert(generator->rows[row].end(), ids + row * length, ids + (row + 1) * length);
+        return generator->rows.front().size() > static_cast<std::size_t>(generator->max_length)
+                   ? Error("past max_length") : nullptr;
+    }
     if (generator->runs == 0) generator->first_run_len = count;
     generator->last_run_len = count;
     ++generator->runs;
@@ -242,6 +283,20 @@ OgaResult* OGA_API_CALL FakeGetLogits(OgaGenerator* generator, OgaTensor** out) 
         return Error("live GetLogits called after rewind without appending tokens");
     auto* tensor = new OgaTensor;
     tensor->type = g_fake.logits_type;
+    if (!generator->rows.empty()) {
+        // a batch: [rows, 1, vocab], each row's logits describing that row's own tokens
+        tensor->shape = {static_cast<std::int64_t>(generator->rows.size()), 1, g_fake.logits_width};
+        std::vector<float> values;
+        for (const auto& row : generator->rows) {
+            auto of_row = SequenceLogits(row);
+            of_row.resize(static_cast<std::size_t>(g_fake.logits_width), 0.0f);
+            values.insert(values.end(), of_row.begin(), of_row.end());
+        }
+        tensor->data.resize(values.size() * sizeof(float));
+        std::memcpy(tensor->data.data(), values.data(), tensor->data.size());
+        *out = tensor;
+        return nullptr;
+    }
     const std::int64_t rows = g_fake.logits_rows ? g_fake.logits_rows : 1;
     tensor->shape = g_fake.logits_rows ? std::vector<std::int64_t>{1, rows, g_fake.logits_width}
                                        : std::vector<std::int64_t>{1, g_fake.logits_width};
@@ -339,10 +394,27 @@ OgaResult* OGA_API_CALL FakeSetInputs(OgaGenerator* generator, const OgaNamedTen
         if (!t.count(name)) return Error(std::string("no ") + name);
     const OgaTensor& ids = t.at("input_ids");
     const OgaTensor& pixels = t.at("pixel_values");
-    if (ids.type != OgaElementType_int32 || ids.shape.size() != 2 || ids.shape[0] != 1)
-        return Error("input_ids is not int32 [1, n]");
+    // a generator made with batch_size takes that many rows, any other one
+    const auto rows = static_cast<std::int64_t>(std::max<std::size_t>(generator->rows.size(), 1));
+    if (ids.type != OgaElementType_int32 || ids.shape.size() != 2 || ids.shape[0] != rows)
+        return Error("input_ids is not int32 [" + std::to_string(rows) + ", n]");
     FakeOga::Inputs inputs;
-    if (!t.count("image_grid_thw") && !t.count("num_image_tokens")) {
+    inputs.ids_shape = ids.shape;
+    if (t.count("target_sizes")) {
+        // a MiniCPM-V prompt: the patches of every image side by side, and one count of image tokens
+        if (t.count("image_grid_thw")) return Error("image_grid_thw next to target_sizes");
+        if (!t.count("num_image_tokens")) return Error("no num_image_tokens");
+        const OgaTensor& sizes = t.at("target_sizes");
+        const OgaTensor& counts = t.at("num_image_tokens");
+        if (pixels.type != OgaElementType_float16 || pixels.shape.size() != 4 || pixels.shape[0] != 1)
+            return Error("pixel_values is not float16 [1, channels, patch, width]");
+        if (sizes.type != OgaElementType_int32 || sizes.shape.size() != 2 || sizes.shape[1] != 2)
+            return Error("target_sizes is not int32 [images, 2]");
+        if (counts.type != OgaElementType_int64 || counts.shape != std::vector<std::int64_t>{1})
+            return Error("num_image_tokens is not int64 [1]");
+        inputs.sizes = Values<std::int32_t>(sizes);
+        inputs.image_tokens = Values<std::int64_t>(counts);
+    } else if (!t.count("image_grid_thw") && !t.count("num_image_tokens")) {
         // a text prompt's batch of one image without pixels
         if (pixels.type != OgaElementType_float16 || pixels.shape != std::vector<std::int64_t>{1, 0, 0})
             return Error("pixel_values is not float16 [1, 0, 0]");
@@ -363,11 +435,47 @@ OgaResult* OGA_API_CALL FakeSetInputs(OgaGenerator* generator, const OgaNamedTen
     inputs.ids = Values<std::int32_t>(ids);
     inputs.pixel_shape = pixels.shape;
     inputs.pixels = Values<std::uint16_t>(pixels);
+    if (!generator->rows.empty()) {
+        const auto length = static_cast<std::size_t>(ids.shape[1]);
+        for (std::size_t row = 0; row < generator->rows.size(); ++row)
+            generator->rows[row].assign(inputs.ids.begin() + row * length, inputs.ids.begin() + (row + 1) * length);
+        g_fake.set_inputs.push_back(std::move(inputs));
+        return length > static_cast<std::size_t>(generator->max_length) ? Error("past max_length") : nullptr;
+    }
     generator->tokens = inputs.ids;
     generator->rewound = false;
     g_fake.set_inputs.push_back(std::move(inputs));
     if (generator->tokens.size() > static_cast<std::size_t>(generator->max_length))
         return Error("past max_length");
+    return nullptr;
+}
+/// \note As OGA: the tensor replaces the logits the next token is chosen from, and must have their shape.
+OgaResult* OGA_API_CALL FakeSetLogits(OgaGenerator* generator, OgaTensor* tensor) {
+    const std::vector<std::int64_t> shape{static_cast<std::int64_t>(generator->rows.size()), 1, g_fake.logits_width};
+    if (generator->rows.empty() || tensor->type != OgaElementType_float32 || tensor->shape != shape)
+        return Error("SetLogits is not given float32 logits of the shape GetLogits returns");
+    generator->set_logits = Values<float>(*tensor);
+    return nullptr;
+}
+/// \note As OGA with do_sample off: each row goes on with the largest of its logits, those of
+///       OgaGenerator_SetLogits when it was called since the last token.
+OgaResult* OGA_API_CALL FakeGenerateNextToken(OgaGenerator* generator) {
+    if (generator->rows.empty()) return Error("GenerateNextToken on a generator without batch_size");
+    if (generator->rows.front().size() >= static_cast<std::size_t>(generator->max_length))
+        return Error("past max_length");
+    const auto width = static_cast<std::size_t>(g_fake.logits_width);
+    std::vector<std::int32_t> step;
+    for (std::size_t row = 0; row < generator->rows.size(); ++row) {
+        std::vector<float> logits = generator->set_logits
+            ? std::vector<float>(generator->set_logits->begin() + row * width,
+                                 generator->set_logits->begin() + (row + 1) * width)
+            : SequenceLogits(generator->rows[row]);
+        const auto token = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        generator->rows[row].push_back(token);
+        step.push_back(token);
+    }
+    generator->set_logits.reset();
+    g_fake.generated.push_back(std::move(step));
     return nullptr;
 }
 OgaResult* OGA_API_CALL FakeSnapshotState(OgaGenerator* generator) {
@@ -465,6 +573,9 @@ std::map<std::string, void*> FakeSymbols() {
         {"OgaGenerator_SetInputs", reinterpret_cast<void*>(&FakeSetInputs)},
         {"OgaGenerator_SnapshotState", reinterpret_cast<void*>(&FakeSnapshotState)},
         {"OgaGenerator_RewindTo", reinterpret_cast<void*>(&FakeRewindTo)},
+        {"OgaGeneratorParamsSetSearchBool", reinterpret_cast<void*>(&FakeSetSearchBool)},
+        {"OgaGenerator_GenerateNextToken", reinterpret_cast<void*>(&FakeGenerateNextToken)},
+        {"OgaGenerator_SetLogits", reinterpret_cast<void*>(&FakeSetLogits)},
         {"OgaLoadImagesFromBuffers", reinterpret_cast<void*>(&FakeLoadImages)},
         {"OgaDestroyImages", reinterpret_cast<void*>(&FakeDestroyImages)},
         {"OgaCreateMultiModalProcessor", reinterpret_cast<void*>(&FakeCreateProcessor)},
@@ -493,10 +604,12 @@ std::shared_ptr<const flm::oga::OgaApi> FakeApiIn(std::filesystem::path bin) {
 std::unique_ptr<flm::oga::OgaEngine> ConstructOn(std::shared_ptr<const flm::oga::OgaApi> api,
                                                  std::uint32_t max_length = 32,
                                                  std::uint32_t context_limit = 64,
-                                                 std::optional<flm::oga::OgaVisionConfig> vision = std::nullopt) {
+                                                 std::optional<flm::oga::OgaVisionConfig> vision = std::nullopt,
+                                                 bool batch = false) {
     flm::oga::OgaApi::Owned<OgaModel> model(new OgaModel, {&FakeDestroyModel});
     return std::make_unique<flm::oga::OgaEngine>(std::move(api), std::move(model), "Test", kVocab,
-                                                 context_limit, max_length, std::move(vision));
+                                                 context_limit, max_length, std::move(vision), false,
+                                                 flm::oga::OgaSlotLimits{}, batch);
 }
 
 /// \brief a fresh fake and an engine over an OGA of `version`
@@ -1473,6 +1586,374 @@ void TestAnInvalidVisionConfigurationIsRefused() {
     config = VisionConfig();
     config.patch_values = 0;
     RequireThrows<std::invalid_argument>([&] { ConstructOn(FakeApi(), 32, 64, config); });
+}
+
+// ---- the packed layout of a MiniCPM-V package --------------------------------
+
+constexpr std::int64_t kPackedPatch = 2;
+constexpr std::int64_t kPackedChannels = 2;
+constexpr std::int64_t kPackedPatchValues = kPackedChannels * kPackedPatch * kPackedPatch;
+
+/// \brief 2x2 patches to an image token, patches of 2 channels of 2x2 pixels, and no vision start token
+flm::oga::OgaVisionConfig PackedConfig() {
+    flm::oga::OgaVisionConfig config;
+    config.layout = flm::oga::OgaVisionLayout::kPackedPatches;
+    config.image_token_id = kImageToken;
+    config.spatial_merge_size = 2;
+    config.patch_size = kPackedPatch;
+    config.patch_values = kPackedPatchValues;
+    return config;
+}
+
+/// \note Built for batches, as the backend of a family registered with BackendFeature::kChatBatch builds it.
+std::unique_ptr<flm::oga::OgaEngine> MakePackedEngine(flm::oga::FileVersion version = {0, 19, 0, 0}) {
+    g_fake = FakeOga{};
+    return ConstructOn(FakeApi(FakeSymbols(), {"test", {}, version}), 64, 128, PackedConfig(), /*batch=*/true);
+}
+
+/// \brief a view of `h` x `w` patches whose values count up from `first`: patch, then channel, row and column
+flm::oga::OgaImage PackedView(std::int64_t h, std::int64_t w, std::uint16_t first) {
+    flm::oga::OgaImage view;
+    view.grid_h = h;
+    view.grid_w = w;
+    view.pixels.resize(static_cast<std::size_t>(h * w * kPackedPatchValues));
+    std::iota(view.pixels.begin(), view.pixels.end(), first);
+    return view;
+}
+
+/// \brief the pixel_values of `views`: [1, channels, patch, patches * patch], one patch after the other along the width
+std::vector<std::uint16_t> PackedPixelsOf(const std::vector<flm::oga::OgaImage>& views) {
+    std::int64_t patches = 0;
+    for (const auto& view : views) patches += view.grid_h * view.grid_w;
+    const std::int64_t width = patches * kPackedPatch;
+    std::vector<std::uint16_t> packed(static_cast<std::size_t>(kPackedChannels * kPackedPatch * width));
+    std::int64_t patch = 0;
+    for (const auto& view : views)
+        for (std::int64_t p = 0; p < view.grid_h * view.grid_w; ++p, ++patch)
+            for (std::int64_t c = 0; c < kPackedChannels; ++c)
+                for (std::int64_t y = 0; y < kPackedPatch; ++y)
+                    for (std::int64_t x = 0; x < kPackedPatch; ++x)
+                        packed[static_cast<std::size_t>((c * kPackedPatch + y) * width + patch * kPackedPatch + x)] =
+                            view.pixels[static_cast<std::size_t>(((p * kPackedChannels + c) * kPackedPatch + y) *
+                                                                     kPackedPatch + x)];
+    return packed;
+}
+
+/// \brief `count` image tokens
+std::vector<int> ImageRun(std::size_t count) { return std::vector<int>(count, kImageToken); }
+
+void TestAPackedPromptPutsThePatchesOfEveryViewSideBySide() {
+    auto engine = MakePackedEngine();
+    const auto whole = PackedView(4, 4, 100);
+    const auto slice = PackedView(2, 4, 1000);
+    flm::oga::OgaVisionInput vision{{whole, slice}};
+    // a run of image tokens per view, the first one where the prompt starts: no token marks them
+    std::vector<int> prompt = Concat(Concat(ImageRun(4), {1}), Concat(ImageRun(2), {2}));
+    RequireRan(engine->prefill(prompt, &vision), prompt);
+    TEST_REQUIRE(g_fake.set_inputs.size() == 1);
+    const auto& run = g_fake.set_inputs[0];
+    TEST_REQUIRE(run.ids == prompt);
+    TEST_REQUIRE(run.pixel_shape == (std::vector<std::int64_t>{1, kPackedChannels, kPackedPatch, 24 * kPackedPatch}));
+    TEST_REQUIRE(run.pixels == PackedPixelsOf({whole, slice}));
+    // the first patch's first row, then the second patch's
+    TEST_REQUIRE((std::vector<std::uint16_t>(run.pixels.begin(), run.pixels.begin() + 4) ==
+                  std::vector<std::uint16_t>{100, 101, 108, 109}));
+    TEST_REQUIRE(run.sizes == (std::vector<std::int32_t>{4, 4, 2, 4}));
+    // one total, not one count per view
+    TEST_REQUIRE(run.image_tokens == (std::vector<std::int64_t>{6}));
+    TEST_REQUIRE(run.grids.empty());
+    TEST_REQUIRE(g_fake.appends.empty());
+
+    // what follows the views continues the same generator
+    RequireRan(engine->forward(3), Concat(prompt, {3}));
+    TEST_REQUIRE(g_fake.appends == (std::vector<Tokens>{{3}}));
+    TEST_REQUIRE(g_fake.generators_created == 1);
+    TEST_REQUIRE(engine->replayed_tokens() == 0);
+}
+
+void TestANewPackedViewReplaysTheHistoryWithEveryView() {
+    auto engine = MakePackedEngine();
+    const auto first = PackedView(4, 4, 100);
+    const auto second = PackedView(2, 2, 1000);
+    flm::oga::OgaVisionInput one{{first}};
+    flm::oga::OgaVisionInput two{{second}};
+    std::vector<int> turn1 = Concat({1}, Concat(ImageRun(4), {2}));
+    engine->prefill(turn1, &one);
+    engine->checkpoint();
+    engine->forward(3);
+    // OGA takes pictures only in a generator's first call, so the rewind is not taken
+    engine->restore();
+    std::vector<int> turn2 = Concat({4}, Concat(ImageRun(1), {5}));
+    const auto all = Concat(turn1, turn2);
+    RequireRan(engine->prefill(turn2, &two), all);
+    TEST_REQUIRE(g_fake.rewinds.empty());
+    TEST_REQUIRE(g_fake.set_inputs.size() == 2);
+    const auto& replay = g_fake.set_inputs.back();
+    TEST_REQUIRE(replay.ids == all);
+    TEST_REQUIRE(replay.sizes == (std::vector<std::int32_t>{4, 4, 2, 2}));
+    TEST_REQUIRE(replay.image_tokens == (std::vector<std::int64_t>{5}));
+    TEST_REQUIRE(replay.pixels == PackedPixelsOf({first, second}));
+    TEST_REQUIRE(g_fake.generators_live == 1);
+
+    // a text turn after the checkpoint rewinds to it, views and all
+    engine->checkpoint();
+    engine->forward(6);
+    engine->restore();
+    std::vector<int> turn3{7};
+    RequireRan(engine->prefill(turn3), Concat(all, turn3));
+    TEST_REQUIRE(g_fake.rewinds == (std::vector<std::size_t>{all.size()}));
+    TEST_REQUIRE(g_fake.set_inputs.size() == 2);
+}
+
+void TestPackedRunsAndViewsMustAgree() {
+    auto engine = MakePackedEngine();
+    const auto view = PackedView(4, 4, 100);
+    flm::oga::OgaVisionInput one{{view}};
+    const std::vector<int> prompt = Concat({1}, Concat(ImageRun(4), {2}));
+    const auto fails = [&](std::vector<int> ids, flm::oga::OgaVisionInput* vision) {
+        return RequireThrows<std::invalid_argument>([&] { engine->prefill(ids, vision); });
+    };
+    RequireContains(fails(prompt, nullptr), "more runs of image tokens than its 0 image(s)");
+    RequireContains(fails({1, 2}, &one), "has 0 runs of image tokens for 1 image(s)");
+    RequireContains(fails(Concat({1}, Concat(ImageRun(2), {2})), &one),
+                    "image 1 has 4 image tokens, but its run in the prompt has 2");
+    // two views in one run: the tokens that close a view and open the next are missing
+    flm::oga::OgaVisionInput pair{{view, view}};
+    RequireContains(fails(Concat({1}, Concat(ImageRun(8), {2})), &pair),
+                    "image 1 has 4 image tokens, but its run in the prompt has 8");
+    flm::oga::OgaVisionInput odd{{PackedView(3, 4, 100)}};
+    RequireContains(fails(prompt, &odd), "image 1 has an invalid grid");
+    // target_sizes has no place for frames
+    flm::oga::OgaVisionInput frames{{view}};
+    frames.images[0].grid_t = 2;
+    frames.images[0].pixels.resize(frames.images[0].pixels.size() * 2);
+    RequireContains(fails(prompt, &frames), "image 1 has an invalid grid");
+    flm::oga::OgaVisionInput thin{{view}};
+    thin.images[0].pixels.pop_back();
+    RequireContains(fails(prompt, &thin), "image 1 has 127 pixel values, not 128");
+    TEST_REQUIRE(g_fake.generators_created == 0);
+    TEST_REQUIRE(engine->get_current_context_length() == 0);
+}
+
+void TestAnInvalidPackedVisionConfigurationIsRefused() {
+    g_fake = FakeOga{};
+    const auto refused = [](const flm::oga::OgaVisionConfig& config) {
+        RequireContains(RequireThrows<std::invalid_argument>([&] { ConstructOn(FakeApi(), 32, 64, config); }),
+                        "vision configuration is invalid");
+    };
+    // no vision start token is fine: OGA finds the views by their image tokens
+    TEST_REQUIRE(ConstructOn(FakeApi(), 32, 64, PackedConfig()) != nullptr);
+    auto config = PackedConfig();
+    config.image_token_id = -1;
+    refused(config);
+    config = PackedConfig();
+    config.spatial_merge_size = 0;
+    refused(config);
+    config = PackedConfig();
+    config.patch_size = 0;
+    refused(config);
+    // a patch row must hold whole channels of patch_size x patch_size pixels
+    config = PackedConfig();
+    config.patch_values = kPackedPatchValues + 1;
+    refused(config);
+}
+
+// ---- a batch: prompts of one length as the rows of one generator ---------------
+
+/// \brief what a pick was shown: the fake's logits of a row are [count, last, sum, 0, ...] of that row's tokens
+struct Shown {
+    std::size_t row;
+    float count, last, sum;
+    bool operator==(const Shown&) const = default;
+};
+
+void TestABatchRunsEveryRowToItsOwnEnd() {
+    auto engine = MakePackedEngine();
+    TEST_REQUIRE(engine->batch_limit() == 8);
+    // a conversation the engine holds, which the batch must leave alone
+    std::vector<int> held{1, 2, 3};
+    engine->prefill(held);
+    TEST_REQUIRE(g_fake.generators_live == 1);
+
+    const auto first = PackedView(4, 4, 100);
+    const auto second = PackedView(4, 4, 1000);
+    flm::oga::OgaVisionInput one{{first}};
+    flm::oga::OgaVisionInput two{{second}};
+    const std::vector<int> a = Concat({1}, Concat(ImageRun(4), {2}));
+    const std::vector<int> b = Concat({3}, Concat(ImageRun(4), {5}));
+    // row 0 goes on with 10, then 11, and ends when it is asked a third time; row 1 goes on with 12 and ends
+    std::vector<Shown> shown;
+    std::map<std::size_t, std::vector<int>> script{{0, {10, 11}}, {1, {12}}};
+    std::map<std::size_t, std::size_t> asked;
+    const auto times = engine->RunBatch({{a, &one}, {b, &two}},
+        [&](std::size_t row, const float* logits, std::size_t count) -> std::optional<int> {
+            TEST_REQUIRE(count == kVocab);
+            shown.push_back({row, logits[0], logits[1], logits[2]});
+            const std::size_t at = asked[row]++;
+            return at < script[row].size() ? std::optional<int>(script[row][at]) : std::nullopt;
+        });
+
+    // one generator of two rows that does not sample, given both prompts and their views in one call
+    TEST_REQUIRE(g_fake.last_batch_size == 2.0);
+    TEST_REQUIRE(g_fake.last_do_sample == false);
+    TEST_REQUIRE(g_fake.last_max_length == 64);
+    TEST_REQUIRE(g_fake.set_inputs.size() == 1);
+    const auto& run = g_fake.set_inputs[0];
+    TEST_REQUIRE(run.ids_shape == (std::vector<std::int64_t>{2, 6}));
+    TEST_REQUIRE(run.ids == Concat(a, b));
+    TEST_REQUIRE(run.pixel_shape == (std::vector<std::int64_t>{1, kPackedChannels, kPackedPatch, 32 * kPackedPatch}));
+    TEST_REQUIRE(run.pixels == PackedPixelsOf({first, second}));
+    TEST_REQUIRE(run.sizes == (std::vector<std::int32_t>{4, 4, 4, 4}));
+    TEST_REQUIRE(run.image_tokens == (std::vector<std::int64_t>{8}));
+
+    // Each row is shown the logits of its own tokens. A row that ended is asked no more, and runs on
+    // with its last token while another row goes on.
+    const float sum_a = 1 + 4 * kImageToken + 2, sum_b = 3 + 4 * kImageToken + 5;
+    TEST_REQUIRE(shown == (std::vector<Shown>{{0, 6, 2, sum_a},
+                                              {1, 6, 5, sum_b},
+                                              {0, 7, 10, sum_a + 10},
+                                              {1, 7, 12, sum_b + 12},
+                                              {0, 8, 11, sum_a + 21}}));
+    TEST_REQUIRE(g_fake.generated == (std::vector<Tokens>{{10, 12}, {11, 12}}));
+    TEST_REQUIRE(times.steps == 2);
+
+    // the batch's generator is gone, and the conversation goes on in its own
+    TEST_REQUIRE(g_fake.generators_live == 1);
+    TEST_REQUIRE(g_fake.generators_created == 2);
+    TEST_REQUIRE(engine->get_current_context_length() == 3);
+    RequireRan(engine->forward(4), {1, 2, 3, 4});
+    TEST_REQUIRE(g_fake.generators_created == 2);
+}
+
+void TestABatchOfTextRowsRunsWithoutViews() {
+    auto engine = MakePackedEngine();
+    std::vector<std::vector<int>> replies(3);
+    // the last token of the row, one higher each time, until it reaches 8
+    const flm::oga::OgaBatchPick count_up = [&](std::size_t row, const float* logits, std::size_t) -> std::optional<int> {
+        const int next = static_cast<int>(logits[1]) + 1;
+        if (next > 8) return std::nullopt;
+        replies[row].push_back(next);
+        return next;
+    };
+    const std::vector<flm::oga::OgaBatchRow> rows{{{1, 2}, nullptr}, {{3, 4}, nullptr}, {{5, 6}, nullptr}};
+    engine->RunBatch(rows, count_up);
+    // as a conversation of text: tokens, which OGA splits over the rows, and no image batch
+    TEST_REQUIRE(g_fake.set_inputs.empty());
+    TEST_REQUIRE(g_fake.appends == (std::vector<Tokens>{{1, 2, 3, 4, 5, 6}}));
+    TEST_REQUIRE(g_fake.last_batch_size == 3.0);
+    TEST_REQUIRE(replies == (std::vector<std::vector<int>>{{3, 4, 5, 6, 7, 8}, {5, 6, 7, 8}, {7, 8}}));
+    // the rows that ended ran on with their last token for as long as row 0 went on
+    TEST_REQUIRE(g_fake.generated.size() == 6);
+    TEST_REQUIRE(g_fake.generated.back() == (Tokens{8, 8, 8}));
+    TEST_REQUIRE(g_fake.generators_live == 0);
+
+    // a package whose text carries an image batch without pixels gives it to a batch too
+    g_fake = FakeOga{};
+    flm::oga::OgaApi::Owned<OgaModel> model(new OgaModel, {&FakeDestroyModel});
+    flm::oga::OgaEngine with_empty(FakeApi(FakeSymbols(), {"test", {}, {0, 19, 0, 0}}), std::move(model), "Test",
+                                   kVocab, 128, 64, PackedConfig(), /*empty_image_batch=*/true,
+                                   flm::oga::OgaSlotLimits{}, /*batch=*/true);
+    replies.assign(3, {});
+    with_empty.RunBatch(rows, count_up);
+    TEST_REQUIRE(g_fake.appends.empty());
+    TEST_REQUIRE(g_fake.set_inputs.size() == 1);
+    TEST_REQUIRE(g_fake.set_inputs[0].ids_shape == (std::vector<std::int64_t>{3, 2}));
+    TEST_REQUIRE(g_fake.set_inputs[0].pixel_shape == (std::vector<std::int64_t>{1, 0, 0}));
+    TEST_REQUIRE(replies == (std::vector<std::vector<int>>{{3, 4, 5, 6, 7, 8}, {5, 6, 7, 8}, {7, 8}}));
+}
+
+void TestBatchRowsMustBePromptsOfOneLength() {
+    auto engine = MakePackedEngine();
+    const auto view = PackedView(4, 4, 100);
+    flm::oga::OgaVisionInput one{{view}};
+    const flm::oga::OgaBatchPick never = [](std::size_t, const float*, std::size_t) -> std::optional<int> {
+        throw std::logic_error("a refused batch asks for no token");
+    };
+    const auto refused = [&](const std::vector<flm::oga::OgaBatchRow>& rows) {
+        return RequireThrows<std::invalid_argument>([&] { engine->RunBatch(rows, never); });
+    };
+    RequireContains(refused({{{1, 2, 3}, nullptr}, {{1, 2}, nullptr}}),
+                    "batch rows must be prompts of one length, not of 3 and 2 tokens");
+    RequireContains(refused({}), "runs a batch of 1 to 8 rows, not 0");
+    RequireContains(refused(std::vector<flm::oga::OgaBatchRow>(9, {{1, 2}, nullptr})), "runs a batch of 1 to 8 rows, not 9");
+    RequireContains(refused({{{}, nullptr}}), "contains no token IDs");
+    // every row's runs of image tokens and its own views must agree
+    const std::vector<int> prompt = Concat({1}, Concat(ImageRun(4), {2}));
+    RequireContains(refused({{prompt, &one}, {prompt, nullptr}}), "more runs of image tokens than its 0 image(s)");
+    const auto out_of_range = [&](const std::vector<flm::oga::OgaBatchRow>& rows) {
+        return RequireThrows<std::out_of_range>([&] { engine->RunBatch(rows, never); });
+    };
+    RequireContains(out_of_range({{{1, 2}, nullptr}, {{1, static_cast<int>(kVocab)}, nullptr}}),
+                    "is outside the vocabulary of 64");
+    RequireContains(out_of_range({{std::vector<int>(65, 1), nullptr}}), "exceeds configured context capacity");
+    TEST_REQUIRE(g_fake.generators_created == 0);
+}
+
+void TestABatchStopsAtTheMaximumLength() {
+    auto engine = MakePackedEngine();
+    int asked = 0;
+    // 62 tokens of prompt, and a row that never ends: positions 62 and 63 are run, the next is past max_length 64
+    RequireContains(RequireThrows<std::out_of_range>([&] {
+                        engine->RunBatch({{std::vector<int>(62, 1), nullptr}},
+                                         [&](std::size_t, const float*, std::size_t) -> std::optional<int> {
+                                             ++asked;
+                                             return 7;
+                                         });
+                    }),
+                    "exceeds configured context capacity");
+    TEST_REQUIRE(asked == 3);
+    TEST_REQUIRE(g_fake.generated.size() == 2);
+    // a token outside the vocabulary is the pick's error, and it too leaves no generator behind
+    RequireContains(RequireThrows<std::out_of_range>([&] {
+                        engine->RunBatch({{{1, 2}, nullptr}},
+                                         [](std::size_t, const float*, std::size_t) -> std::optional<int> {
+                                             return static_cast<int>(kVocab);
+                                         });
+                    }),
+                    "is outside the vocabulary of 64");
+    TEST_REQUIRE(g_fake.generators_live == 0);
+}
+
+void TestOnlyAnEngineBuiltForBatchesOnAnOgaWithTheBatchCallsRunsABatch() {
+    const flm::oga::OgaBatchPick end = [](std::size_t, const float*, std::size_t) { return std::optional<int>(); };
+    const auto batch_oga = [] { return FakeApi(FakeSymbols(), {"test", {}, {0, 19, 0, 0}}); };
+    const auto refuses = [&](flm::oga::OgaEngine& engine) {
+        TEST_REQUIRE(engine.batch_limit() == 0);
+        RequireContains(RequireThrows<std::runtime_error>([&] { engine.RunBatch({{{1, 2}, nullptr}}, end); }),
+                        "does not run a batch");
+        TEST_REQUIRE(g_fake.generators_created == 0);
+    };
+    // an OGA without one of the three calls a batch needs
+    for (const char* missing : {"OgaGeneratorParamsSetSearchBool", "OgaGenerator_GenerateNextToken", "OgaGenerator_SetLogits"}) {
+        g_fake = FakeOga{};
+        auto symbols = FakeSymbols();
+        symbols.erase(missing);
+        refuses(*ConstructOn(FakeApi(symbols, {"test", {}, {0, 19, 0, 0}}), 64, 128, PackedConfig(), /*batch=*/true));
+    }
+    // An engine that was not built for batches runs none, whatever its package and its OGA: the
+    // engine of every family that is not registered for them.
+    g_fake = FakeOga{};
+    refuses(*ConstructOn(batch_oga(), 64, 128));
+    refuses(*ConstructOn(batch_oga(), 64, 128, VisionConfig()));
+    refuses(*ConstructOn(batch_oga(), 64, 128, PackedConfig()));
+    // Built for them: a package of text runs rows, and one whose images go as patch rows does not,
+    // as only the packed inputs are shaped for several rows.
+    TEST_REQUIRE(ConstructOn(batch_oga(), 64, 128, std::nullopt, /*batch=*/true)->batch_limit() == 8);
+    refuses(*ConstructOn(batch_oga(), 64, 128, VisionConfig(), /*batch=*/true));
+
+    // the rows share the slots' budget: 64 positions of 1 byte each are a row
+    g_fake = FakeOga{};
+    const auto limit_with = [](std::uint64_t budget) {
+        flm::oga::OgaApi::Owned<OgaModel> model(new OgaModel, {&FakeDestroyModel});
+        flm::oga::OgaSlotLimits limits;
+        limits.budget_bytes = budget;
+        limits.bytes_per_position = 1;
+        return flm::oga::OgaEngine(FakeApi(FakeSymbols(), {"test", {}, {0, 19, 0, 0}}), std::move(model), "Test",
+                                   kVocab, 128, 64, PackedConfig(), false, limits, /*batch=*/true).batch_limit();
+    };
+    TEST_REQUIRE(limit_with(0) == 1);
+    TEST_REQUIRE(limit_with(3 * 64 + 63) == 3);
+    TEST_REQUIRE(limit_with(64 * 64) == 8);
 }
 
 void TestFloatToHalfRoundsToNearestEven() {
@@ -2769,6 +3250,143 @@ void TestTheBackendRunsTheTextOfAnotherTypesVisionPackage() {
     TEST_REQUIRE(g_fake.appends.back() == (Tokens{1, 2}));
 }
 
+/// \brief a phi3v package as OGA's builder writes one for MiniCPM-V, with the upstream config.json beside it
+/// \note A patch is 2 channels of 2x2 pixels, as PackedView makes them.
+struct MiniCpmPackageDir : PackageDir {
+    /// \param downsample_mode config.json's downsample_mode, nullptr for none
+    explicit MiniCpmPackageDir(const char* downsample_mode = "16x")
+        : PackageDir(kVocab, "<|im_end|>",
+                     R"(,"image_token_id":40,"vision":{"filename":"vision_encoder/model.onnx",)"
+                     R"("config_filename":"image_processor.json"})",
+                     "phi3v") {
+        config._json_config["model_type"] = "minicpmv4_7";
+        if (downsample_mode) config._json_config["downsample_mode"] = downsample_mode;
+        config._json_config["vision_config"] = {{"patch_size", kPackedPatch}, {"num_channels", kPackedChannels}};
+    }
+};
+
+void TestTheBackendRunsAMiniCpmPackagesViews() {
+    auto api = flm::oga::OgaApi::GetOrCreateWith([] { return FakeApi(); });
+    {
+        // 16x: one image token for 4x4 patches
+        g_fake = FakeOga{};
+        MiniCpmPackageDir package;
+        auto backend = flm::oga::hipep_factory()(package.Context(64));
+        const auto whole = PackedView(4, 8, 100);
+        const auto slice = PackedView(4, 4, 1000);
+        flm::oga::OgaVisionInput vision{{whole, slice}};
+        // as the placeholder has them: no vision start token, and the views apart
+        std::vector<int> prompt = Concat(Concat({1}, ImageRun(2)), Concat({2}, Concat(ImageRun(1), {3})));
+        backend->engine().prefill(prompt, &vision);
+        TEST_REQUIRE(g_fake.set_inputs.size() == 1);
+        const auto& run = g_fake.set_inputs[0];
+        TEST_REQUIRE(run.ids == prompt);
+        TEST_REQUIRE(run.pixel_shape ==
+                     (std::vector<std::int64_t>{1, kPackedChannels, kPackedPatch, 48 * kPackedPatch}));
+        TEST_REQUIRE(run.pixels == PackedPixelsOf({whole, slice}));
+        TEST_REQUIRE(run.sizes == (std::vector<std::int32_t>{4, 8, 4, 4}));
+        TEST_REQUIRE(run.image_tokens == (std::vector<std::int64_t>{3}));
+        // text alone runs as tokens, without an image batch
+        backend->engine().clear_context();
+        std::vector<int> text{1, 2};
+        backend->engine().prefill(text);
+        TEST_REQUIRE(g_fake.set_inputs.size() == 1);
+        TEST_REQUIRE(g_fake.appends.back() == (Tokens{1, 2}));
+    }
+    {
+        // 4x: one image token for 2x2 patches
+        g_fake = FakeOga{};
+        MiniCpmPackageDir package("4x");
+        auto backend = flm::oga::hipep_factory()(package.Context(64));
+        const auto view = PackedView(2, 4, 100);
+        flm::oga::OgaVisionInput vision{{view}};
+        std::vector<int> prompt = Concat({1}, Concat(ImageRun(2), {2}));
+        backend->engine().prefill(prompt, &vision);
+        TEST_REQUIRE(g_fake.set_inputs.size() == 1);
+        TEST_REQUIRE(g_fake.set_inputs[0].sizes == (std::vector<std::int32_t>{2, 4}));
+        TEST_REQUIRE(g_fake.set_inputs[0].image_tokens == (std::vector<std::int64_t>{2}));
+    }
+}
+
+void TestAMiniCpmPackageMustStateItsImageGeometry() {
+    g_fake = FakeOga{};
+    auto api = flm::oga::OgaApi::GetOrCreateWith([] { return FakeApi(); });
+    const auto factory = flm::oga::hipep_factory();
+    const auto refused = [&](const PackageDir& package) {
+        return RequireThrows<std::runtime_error>([&] { factory(package.Context(64)); });
+    };
+    MiniCpmPackageDir no_mode(nullptr);
+    RequireContains(refused(no_mode), "config.json must state downsample_mode (16x or 4x) and vision_config.patch_size");
+    MiniCpmPackageDir other_mode("8x");
+    RequireContains(refused(other_mode), "config.json must state downsample_mode");
+    MiniCpmPackageDir no_patch;
+    no_patch.config._json_config["vision_config"].erase("patch_size");
+    RequireContains(refused(no_patch), "config.json must state downsample_mode");
+    PackageDir no_token(kVocab, "<|im_end|>", R"(,"vision":{"filename":"vision_encoder/model.onnx"})", "phi3v");
+    no_token.config._json_config["model_type"] = "minicpmv4_7";
+    no_token.config._json_config["downsample_mode"] = "16x";
+    RequireContains(refused(no_token), "has a vision model but does not state image_token_id");
+}
+
+void TestOnlyABackendRegisteredForBatchesHasTheBatchInterface() {
+    using flm::backend::BackendFeature;
+    // a backend states no feature unless its registration names one
+    TEST_REQUIRE(!flm::backend::BackendTraits{}.features.has(BackendFeature::kChatBatch));
+    TEST_REQUIRE(!flm::oga::hipep_traits().features.has(BackendFeature::kChatBatch));
+    TEST_REQUIRE(flm::oga::hipep_traits(BackendFeature::kChatBatch).features.has(BackendFeature::kChatBatch));
+
+    g_fake = FakeOga{};
+    auto api = flm::oga::OgaApi::GetOrCreateWith(
+        [] { return FakeApi(FakeSymbols(), {"test", {}, {0, 19, 0, 0}}); });
+    MiniCpmPackageDir package;
+    // Registered without the feature, the same package on the same OGA gets a backend with no
+    // batch interface: a frontend finds nothing to run a batch with.
+    auto plain = flm::oga::hipep_factory()(package.Context(64));
+    TEST_REQUIRE(dynamic_cast<flm::backend::BatchBackend*>(plain.get()) == nullptr);
+    plain.reset();
+
+    // the traits of the registration, as BackendRegistry::create gives them to the factory
+    auto registered = package.Context(64);
+    registered.traits = flm::oga::hipep_traits(BackendFeature::kChatBatch);
+    auto backend = flm::oga::hipep_factory()(registered);
+    auto* batch = dynamic_cast<flm::backend::BatchBackend*>(backend.get());
+    TEST_REQUIRE(batch != nullptr);
+    TEST_REQUIRE(batch->batch_rows() >= 1);
+    // one row of text, which goes on with 9 and ends when it is asked again
+    int asked = 0;
+    batch->run_batch({{{1, 2}, nullptr}}, [&](std::size_t row, const float*, std::size_t count) -> std::optional<int> {
+        TEST_REQUIRE(row == 0);
+        TEST_REQUIRE(count == kVocab);
+        return asked++ ? std::optional<int>() : std::optional<int>(9);
+    });
+    TEST_REQUIRE(asked == 2);
+    TEST_REQUIRE(g_fake.last_batch_size == 1.0);
+    TEST_REQUIRE(g_fake.generated == (std::vector<Tokens>{{9}}));
+    // the batch's generator is gone, and the backend is the one conversation's as before
+    TEST_REQUIRE(g_fake.generators_live == 0);
+    std::vector<int> text{1, 2};
+    backend->engine().prefill(text);
+    TEST_REQUIRE(g_fake.generators_live == 1);
+}
+
+void TestAnotherPhi3vPackageRunsText() {
+    g_fake = FakeOga{};
+    auto api = flm::oga::OgaApi::GetOrCreateWith([] { return FakeApi(); });
+    // phi3v is OGA's type for any vision, embedding and decoder pipeline: config.json names the model
+    MiniCpmPackageDir package;
+    package.config._json_config["model_type"] = "phi3_v";
+    auto backend = flm::oga::hipep_factory()(package.Context(64));
+    const auto view = PackedView(4, 4, 100);
+    flm::oga::OgaVisionInput vision{{view}};
+    std::vector<int> prompt = Concat({1}, Concat(ImageRun(1), {2}));
+    RequireContains(RequireThrows<std::invalid_argument>([&] { backend->engine().prefill(prompt, &vision); }),
+                    "does not run a vision payload");
+    std::vector<int> text{1, 2};
+    backend->engine().prefill(text);
+    TEST_REQUIRE(g_fake.set_inputs.empty());
+    TEST_REQUIRE(g_fake.appends.back() == (Tokens{1, 2}));
+}
+
 void TestAGemma3PackageGivesItsTextAnEmptyImageBatch() {
     g_fake = FakeOga{};
     auto api = flm::oga::OgaApi::GetOrCreateWith([] { return FakeApi(); });
@@ -3238,6 +3856,15 @@ int main(int argc, char** argv) {
     RUN(TestSetContextLengthKeepsWholeImagesOnly);
     RUN(TestAPackageWithoutVisionTakesNoImages);
     RUN(TestAnInvalidVisionConfigurationIsRefused);
+    RUN(TestAPackedPromptPutsThePatchesOfEveryViewSideBySide);
+    RUN(TestANewPackedViewReplaysTheHistoryWithEveryView);
+    RUN(TestPackedRunsAndViewsMustAgree);
+    RUN(TestAnInvalidPackedVisionConfigurationIsRefused);
+    RUN(TestABatchRunsEveryRowToItsOwnEnd);
+    RUN(TestABatchOfTextRowsRunsWithoutViews);
+    RUN(TestBatchRowsMustBePromptsOfOneLength);
+    RUN(TestABatchStopsAtTheMaximumLength);
+    RUN(TestOnlyAnEngineBuiltForBatchesOnAnOgaWithTheBatchCallsRunsABatch);
     RUN(TestFloatToHalfRoundsToNearestEven);
     RUN(TestAFreshApiAfterFullReleaseWorksAgain);
     RUN(TestTheEpLibraryIsRegisteredUnderTheNameOgaLooksUp);
@@ -3301,6 +3928,10 @@ int main(int argc, char** argv) {
     RUN(TestTheBackendRejectsWhatThePackageCannotRun);
     RUN(TestTheBackendRunsThePackagesImages);
     RUN(TestTheBackendRunsTheTextOfAnotherTypesVisionPackage);
+    RUN(TestTheBackendRunsAMiniCpmPackagesViews);
+    RUN(TestAMiniCpmPackageMustStateItsImageGeometry);
+    RUN(TestAnotherPhi3vPackageRunsText);
+    RUN(TestOnlyABackendRegisteredForBatchesHasTheBatchInterface);
     RUN(TestAGemma3PackageGivesItsTextAnEmptyImageBatch);
     RUN(TestABackendOnOga019KeepsItsStateOnRestore);
     RUN(TestTheBackendSaysHowToGetHipep);

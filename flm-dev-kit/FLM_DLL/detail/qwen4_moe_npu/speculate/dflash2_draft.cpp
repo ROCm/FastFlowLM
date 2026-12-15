@@ -37,6 +37,28 @@ constexpr int CAP = 4096;   // context ring (positions): window + room for the b
 // The Q4_K matrices and the dynamic conv kernels run on the target's host pool instead (q4m::qmm_host, par_for): 8
 // rows of the drafter's Q4_K, 28 -> 8 ms per draft.
 constexpr int OMP_T = 8;
+// The remaining loops (bf16 matrices, attention heads, selector) run on the target's host pool too (Q4M_DRAFT_POOL=0:
+// OpenMP teams of OMP_T). libgomp's team keeps spinning after each region and starves the pool's threads of the qmm
+// that follows (draft 19.7 -> ~12.5 ms). Every item is computed alone, so the results do not depend on the split.
+inline bool draft_pool() {
+    static const bool on = [] {
+        const char* e = std::getenv("Q4M_DRAFT_POOL");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+/// \brief f(i, part) for i in [0, n): static parts on the pool, or an OpenMP team of OMP_T (part = thread)
+template <typename F>
+void draft_for(int n, F&& f) {
+    if (draft_pool()) {
+        q4m::pool().run(n, [&](int64_t b, int64_t e, int p) {
+            for (int64_t i = b; i < e; i++) f((int)i, p);
+        });
+        return;
+    }
+#pragma omp parallel for num_threads(OMP_T) schedule(static)
+    for (int i = 0; i < n; i++) f(i, omp_get_thread_num());
+}
 
 inline float bf2f(u16 v) {
     const uint32_t u = (uint32_t)v << 16;
@@ -107,15 +129,12 @@ struct bmat {
 /// \brief Y[T][ldy] (N columns) = X[T][K] W^T; Q4_K on the target's host matmul (its block format, its pool)
 void mm(const bmat& w, const float* X, int T, float* Y, int ldy) {
     if (w.q4k) return q4m::qmm_host({q4m::qfmt::q4k, w.N, w.K, w.data}, X, T, Y, ldy);
-#pragma omp parallel num_threads(OMP_T)
-    {
-        std::vector<float> row(w.K);
-#pragma omp for schedule(static)
-        for (int n = 0; n < w.N; n++) {
-            w.dequant_row(n, row.data());
-            for (int t = 0; t < T; t++) Y[(size_t)t * ldy + n] = dot(row.data(), X + (size_t)t * w.K, w.K);
-        }
-    }
+    thread_local std::vector<float> row;
+    draft_for(w.N, [&](int n, int) {
+        row.resize(w.K);
+        w.dequant_row(n, row.data());
+        for (int t = 0; t < T; t++) Y[(size_t)t * ldy + n] = dot(row.data(), X + (size_t)t * w.K, w.K);
+    });
 }
 
 struct layer {
@@ -347,13 +366,12 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
             for (int hh = 0; hh < KVH; hh++) rms(kt + hh * HD, kt + hh * HD, L.k_norm.data(), HD);
             s.rope(kt, KVH, a + t);
         }
-        for (int t = 0; t < T; t++) {
+        auto head = [&](int t, int hh, std::vector<float>& sc) {
             const int qpos = a + t;
             const int first = std::max(s.base, qpos - WIN + 1);   // visible ctx keys: [first, a)
             const int nctx = std::max(0, a - first);
             const int nblk = t + 1;   // causal within the block (the draft's is_causal)
-#pragma omp parallel for num_threads(OMP_T) schedule(static) firstprivate(sc)
-            for (int hh = 0; hh < H; hh++) {
+            {
                 const int kv = hh / (H / KVH);
                 sc.assign((size_t)nctx + T, -1e30f);
                 const float* qh = &q[(size_t)t * QD + hh * HD];
@@ -376,6 +394,18 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
                     const float w = sc[nctx + j] / sum;
                     for (int c = 0; c < HD; c++) oh[c] += w * vv[c];
                 }
+            }
+        };
+        if (draft_pool()) {
+            // all rows' heads in one job (8 OpenMP regions otherwise)
+            draft_for(T * H, [&](int i, int) {
+                thread_local std::vector<float> sct;
+                head(i / H, i % H, sct);
+            });
+        } else {
+            for (int t = 0; t < T; t++) {
+#pragma omp parallel for num_threads(OMP_T) schedule(static) firstprivate(sc)
+                for (int hh = 0; hh < H; hh++) head(t, hh, sc);
             }
         }
         add(s.ph.attn, t_attn);
@@ -420,11 +450,10 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
 
     // ---- candidate selector: raw target logits of rows 1..7, top 16, then the predecessor x successor correction
     std::vector<float> proj((size_t)T * RANK);   // row 0 (the anchor) is not drafted
-#pragma omp parallel for num_threads(OMP_T) schedule(static)
-    for (int i = 0; i < NDRAFT * RANK; i++) {
+    draft_for(NDRAFT * RANK, [&](int i, int) {
         const int t = 1 + i / RANK, r = i % RANK;
         proj[(size_t)t * RANK + r] = dot(&s.hn[(size_t)t * D], &s.sel_proj[(size_t)r * D], D);
-    }
+    });
     const int NV = VOCAB;
     std::vector<float> logits((size_t)NDRAFT * NV);
     const auto t_lm = now();
@@ -433,8 +462,8 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
     // top 16 of every row (rows in parallel; the minimum is tracked, so a scan step is one compare)
     int cid[NDRAFT][TOPK];
     float cval[NDRAFT][TOPK];
-#pragma omp parallel for num_threads(OMP_T) schedule(static, 1)
-    for (int j = 1; j < T; j++) {
+    draft_for(T - 1, [&](int j1, int) {
+        const int j = j1 + 1;
         const float* lg = &logits[(size_t)(j - 1) * NV];
         int* ids = cid[j - 1];
         float* vals = cval[j - 1];
@@ -450,7 +479,7 @@ void drafter::draft(int a, int anchor, const float* anchor_emb, const float* mas
                 mnv = vals[mn];
             }
         }
-    }
+    });
     int prev = anchor;
     for (int j = 1; j < T; j++) {
         const int* ids = cid[j - 1];

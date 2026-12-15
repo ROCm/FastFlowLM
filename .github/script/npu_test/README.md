@@ -30,6 +30,7 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--required-models a,b` | Models a change adds (with `--backend`, adds, republishes or moves onto it): tested on every tier (even past `--models`), downloaded whatever their size, and a failure if the package does not list them or they do not download |
 | `--required-pull-budget MINUTES` | Time for downloading the `--required-models`, all together (default 420) |
 | `--asr-full` | The whole ASR evaluation set on the pr tier |
+| `--api-modules a,b` | API test modules a change adds or edits (`changes.py` `api_modules`): on the pr tier the `api` suite runs every case of theirs but the `manual` ones, whatever its tier, and of the `run_all.py` modules that import from them |
 | `--asr-expected-key KEY` | Check WER against this row of `assets/asr_eval/expected.json` |
 | `--pull-budget MINUTES` | Time for downloading missing models, all together (default 30 on `install`/`pr`, else no limit; 0 for no limit) |
 | `--output-dir DIR` | Where `results.json`, `summary.md` and the server logs go |
@@ -112,13 +113,18 @@ calls included, run on the GPU too.
 
 On a pull request, `.github/script/ci/changes.py` also picks the suites: only
 those the changed files can affect (an ASR-only change runs `asr`, a d3-only
-change `decision`, an engine change `chat` and `prefix_cache`), or all of them
+change `decision`, a chat engine change `chat`, `prefix_cache` and `api`, the
+last with one model of each family it touches), or all of them
 when any changed file is shared code. The HRX packages never run `api` or
 `serving`, which test server logic the backend does not touch. Test Windows
-HIPEP runs when every suite does, or when the change reaches an oga-hipep
-model: the oga-hipep backend or its catalog entries, the frontend of a family
-with an oga-hipep entry (qwen3.5, qwen2, gemma3, gemma4e, gemma4-12b, gpt-oss,
-laguna, nemotron-h, step3.5 today, read from the catalog), the `chat`, `api` and `shutdown` tests. A change only to
+HIPEP runs when the change reaches an oga-hipep model: the oga-hipep backend
+or its catalog entries, the frontend of a family with an oga-hipep entry
+(qwen3.5, qwen2, gemma3, gemma4e, gemma4-12b, gpt-oss, laguna, nemotron-h,
+step3.5 today, read from the catalog), the `chat`, `api` and `shutdown` tests,
+or the shared code and CI on its path (`HIPEP_SHARED` in `changes.py`: the
+server, the command line, `flm pull`, the AutoModel dispatch, chat templates,
+the Windows build, this harness). Shared NPU code that runs every NPU suite
+does not run it on its own. A change only to
 the backend, its entries or the `shutdown` tests touches no NPU family and
 runs no NPU test job.
 
@@ -220,7 +226,8 @@ the enabled ones, or to `none`; unset, the enabled ones run. While only
 | `prefix_cache` | Multi-slot KV cache (`--prefix-slots 2`): a hit when a conversation returns, LRU eviction, cached and cold replies agree |
 | `api` | `src/test/openai_api_test` (tools, logprobs, response_format, reasoning, sampling, continue_final_message, errors) and `src/test/openai_usage` |
 | `embedding` | Single and batch vectors, similarity ordering, determinism |
-| `decision` | d3 goldens against the upstream model, answer types, errors, the turbo/ultra prefix features |
+| `rerank` | Each reranking model served alone: `src/test/openai_api_test/test_rerank.py` (reply shape, `top_n`, `return_documents`, route aliases, scores independent of the other documents, relevance order, HTTP 400s). A pull request runs it only when it touches or adds a reranking family, or changes the suite or its test script |
+| `decision` | d3 goldens against the upstream model, answer types, errors, the turbo/ultra prefix features; on d1 (and any model the catalog labels `decision`) the contract checks any decision model passes: answer types, errors (no goldens yet) |
 | `asr` | Whisper WER/CER on the FLEURS set (`assets/asr_eval`), response formats, segments, language, prompt; chat-model transcription (Gemma 4, Nemotron 3.5) |
 | `shutdown` | GPU backend runs on Windows only: Ctrl+C ends `flm serve` with its model loaded, and `/bye` and Ctrl+C end `flm run` at its prompt, each within 30 s, with flm in a console of its own as a person runs it (a process that had loaded hip-ep used to hang on its way out, unkillable) |
 

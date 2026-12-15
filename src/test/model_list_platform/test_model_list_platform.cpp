@@ -1043,11 +1043,16 @@ void test_every_shipped_entry_has_a_capability_record() {
                 TEST_REQUIRE(words == std::vector<std::string>{"embedding"});
                 continue;
             }
-            if (kind == "whisper-v3" || kind == "r2t2" || kind == "cohere-transcribe2") {
+            if (flm::catalog::is_rerank_model(entry)) {
+                TEST_REQUIRE(record.rerank && !record.completion);
+                TEST_REQUIRE(words == std::vector<std::string>{"rerank"});
+                continue;
+            }
+            if (flm::is_transcription_only_family(kind)) {
                 TEST_REQUIRE(record.audio && !record.completion && !record.tools);
                 continue;
             }
-            if (kind == "d3") {
+            if (kind == "d3" || kind == "d1") {
                 TEST_REQUIRE(words.empty());
                 continue;
             }

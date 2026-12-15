@@ -41,8 +41,12 @@ class ModelArch(IntEnum):
     INKLING2_DFLASH2 = auto()
     MINICPM5_MOE = auto()
     MINICPM_V_1B_BF16 = auto()
+    MINICPM_V_1B_Q80 = auto()
     QWEN4_A3B = auto()
     LFM3_DSPARK = auto()
+    D1_OMNI = auto()
+    D1_LFM2 = auto()
+    GEMMA4_MTP = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -87,6 +91,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.MINICPM_V_35B_A3B: ["minicpm-v-4.7-35b-a3b", "minicpm-v-35b-a3b"],
     # Same GGUF as the 1B (BF16, not quantized): only reached with -f minicpm-v-4.7-1b-bf16, and must precede the 1B entry.
     ModelArch.MINICPM_V_1B_BF16: ["minicpm-v-4.7-1b-bf16", "minicpm-v-1b-bf16"],
+    # Same BF16 GGUF, Q8_0 language weights: only reached with -f minicpm-v-4.7-1b-q80, and must precede the 1B entry.
+    ModelArch.MINICPM_V_1B_Q80: ["minicpm-v-4.7-1b-q80", "minicpm-v-1b-q80"],
     ModelArch.MINICPM_V_1B: ["minicpm-v-4.7-1b", "minicpm-v-1b", "minicpm-v"],
     # DFlash speculative-decoding draft (general.architecture = "dflash" in the llama.cpp GGUF).
     ModelArch.DFLASH: ["dflash"],
@@ -97,11 +103,17 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.INKLING2_DFLASH2: [],
     # Read from the HF safetensors by convert_lfm3_dspark.py.
     ModelArch.LFM3_DSPARK: [],
+    # Read from the HF safetensors by convert_d1_omni.py.
+    ModelArch.D1_OMNI: [],
+    # Read from the HF safetensors and the d1-3B GGUFs by convert_d1_lfm2.py.
+    ModelArch.D1_LFM2: [],
     # MiniCPM5-15B-A2.5B reports general.architecture = "minicpm5_moe".
     ModelArch.MINICPM5_MOE: ["minicpm5_moe", "minicpm5"],
     # Qwen4-35B-A3B reports general.architecture = "qwen4exp"; its mmproj ("clip", no basename) is
     # matched by general.name. No bare "qwen4" alias: -f matching is by prefix.
     ModelArch.QWEN4_A3B: ["qwen4exp", "qwen4-35b-a3b", "qwen4_35b_a3b"],
+    # Read from the HF safetensors by convert_gemma4_mtp.py, never detected from a GGUF.
+    ModelArch.GEMMA4_MTP: [],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -129,6 +141,7 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.HUNYUAN_DENSE: "hunyuan_dense.json",
     ModelArch.MINICPM_V_1B: "minicpm_v_1b.json",
     ModelArch.MINICPM_V_1B_BF16: "minicpm_v_1b_bf16.json",
+    ModelArch.MINICPM_V_1B_Q80: "minicpm_v_1b_q80.json",
     ModelArch.MINICPM_OCR_1B: "minicpm_ocr_1b.json",
     ModelArch.HY_MEMORY_30B_A3B: "hy_mem_30b_a3b.json",
     ModelArch.MINICPM_V_35B_A3B: "minicpm_v_35b_a3b.json",
@@ -138,6 +151,9 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.INKLING2_LOOP: "inkling2_loop.json",
     ModelArch.INKLING2_DFLASH2: "inkling2_dflash2.json",
     ModelArch.LFM3_DSPARK: "lfm3_dspark.json",
+    ModelArch.D1_OMNI: "d1_omni.json",
+    ModelArch.D1_LFM2: "d1_lfm2.json",
     ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
     ModelArch.QWEN4_A3B: "qwen4_a3b.json",
+    ModelArch.GEMMA4_MTP: "gemma4_mtp.json",
 }

@@ -23,7 +23,7 @@ using corelib::UniqueModelSession;
 using corelib::UniqueModelSnapshot;
 
 struct CorelibModel::Impl {
-    Impl(ModelSpec model_spec, const std::filesystem::path& file,
+    Impl(ModelSpec model_spec, const std::vector<std::filesystem::path>& files,
          std::shared_ptr<CorelibRuntime> owner, std::uint32_t maximum, KvCache layout)
         : spec(std::move(model_spec)),
           runtime(std::move(owner)),
@@ -33,20 +33,29 @@ struct CorelibModel::Impl {
         if (spec.rewind != Rewind::kSeek && spec.continuation != Continuation::kAnywhere)
             throw std::invalid_argument(spec.display_name +
                                         ": a model that cannot seek has to take a pass anywhere");
-        if (file.empty()) throw std::invalid_argument(spec.display_name + " weights path is empty");
+        if (files.empty() || std::any_of(files.begin(), files.end(),
+                                         [](const auto& file) { return file.empty(); }))
+            throw std::invalid_argument(spec.display_name + " weights path is empty");
         if (!runtime || !api) throw std::invalid_argument("corelib runtime is null");
         if (!maximum || maximum > spec.context_limit)
             throw std::invalid_argument(spec.display_name + " maximum length must be in 1.." +
                                         std::to_string(spec.context_limit));
 
         std::cout << "[FLM] Loading " << spec.display_name << " from "
-                  << file.filename().string() << std::endl;
+                  << files.front().filename().string() << std::endl;
         auto lease = runtime->AcquireExecution();
-        const auto path = file.string();
+        std::vector<std::string> paths;
+        paths.reserve(files.size());
+        for (const auto& file : files) paths.push_back(file.string());
+        std::vector<const char*> c_paths;
+        c_paths.reserve(paths.size());
+        for (const auto& path : paths) c_paths.push_back(path.c_str());
         void* raw = nullptr;
-        api->Check(api->functions().create_model_from_path(spec.corelib_name.c_str(),
-                                                           path.c_str(), &raw),
-                   "ryzenai_corelib_create_model_from_path");
+        // NULL options: the defaults (no npu_verify)
+        api->Check(api->functions().create_model_from_paths(spec.corelib_name.c_str(),
+                                                            c_paths.data(), c_paths.size(),
+                                                            nullptr, &raw),
+                   "ryzenai_corelib_create_model_from_paths");
         model = UniqueModel(api, raw);
         Recreate(maximum);
     }
@@ -355,7 +364,7 @@ private:
     }
 };
 
-CorelibModel::CorelibModel(ModelSpec spec, std::filesystem::path weights,
+CorelibModel::CorelibModel(ModelSpec spec, std::vector<std::filesystem::path> weights,
                            std::shared_ptr<corelib::CorelibRuntime> runtime,
                            std::uint32_t max_length, KvCache kv_cache)
     : impl_(std::make_unique<Impl>(std::move(spec), weights, std::move(runtime), max_length,

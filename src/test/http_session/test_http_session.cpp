@@ -5,6 +5,7 @@
 #include <chrono>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <streambuf>
@@ -215,6 +216,129 @@ void queued_handoff() {
         require((granted || queued) && raced.status().active == 1 && !raced.status().queued,
                 "admit raced the handoff and stranded or overtook a request");
     }
+}
+
+// FLM_MINICPM_V_BATCH: shared leases join while the device is theirs, wait behind an older waiter, stop at the
+// limit, and an exclusive turn never runs beside one.
+void shared_leases() {
+    using Coordinator = AcceleratorRequestCoordinator;
+    using Target = Coordinator::Target;
+    int keys[10]{};
+    std::vector<Coordinator::Task> scheduled;
+    std::vector<std::pair<int, bool>> ran;  // id, shared
+    Coordinator coordinator([&](Coordinator::Task task) { scheduled.push_back(std::move(task)); }, 10);
+    coordinator.set_shared_limit(3);
+    const auto shared_npu = [] { return std::optional<Target>(Target::npu); };
+    const auto exclusive = [] { return Target::exclusive; };
+    const auto share = [&](int id) {
+        return coordinator.admit_shared(&keys[id], shared_npu, exclusive,
+                                        [&, id](Target, bool, bool shared) { ran.emplace_back(id, shared); });
+    };
+
+    require(share(0) == Coordinator::Admission::run_now && share(1) == Coordinator::Admission::run_now,
+            "a shared lease did not open or let another join");
+    require(coordinator.status().active == 2, "two shared holders not counted");
+    require(coordinator.admit(&keys[2], exclusive, [&](Target, bool) { ran.emplace_back(2, false); }) ==
+                Coordinator::Admission::queued, "an exclusive turn ran beside a shared lease");
+    require(share(3) == Coordinator::Admission::queued, "a shared request overtook an older exclusive waiter");
+    coordinator.complete_shared(Target::npu);
+    require(scheduled.empty(), "the device was handed on while a shared holder remained");
+    coordinator.complete_shared(Target::npu);
+    require(scheduled.size() == 1, "the last shared holder did not hand the device to the exclusive waiter");
+    scheduled[0]();
+    require(ran.back() == std::pair<int, bool>(2, false), "the exclusive waiter did not run");
+    coordinator.complete(Target::exclusive);
+    require(scheduled.size() == 2, "the shared waiter was not handed the device");
+    scheduled[1]();
+    require(ran.back() == std::pair<int, bool>(3, true), "the shared waiter did not run shared");
+
+    require(share(4) == Coordinator::Admission::run_now && share(5) == Coordinator::Admission::run_now,
+            "joins up to the limit refused");
+    require(share(6) == Coordinator::Admission::queued, "the shared limit was ignored");
+    coordinator.complete_shared(Target::npu);
+    require(scheduled.size() == 3 && coordinator.status().active == 3, "a freed shared place was not handed on");
+    scheduled[2]();
+    require(ran.back() == std::pair<int, bool>(6, true), "the waiter for a shared place did not run shared");
+    for (int i = 0; i < 3; ++i) coordinator.complete_shared(Target::npu);
+    require(!coordinator.status().active && !coordinator.status().queued, "the shared lease did not release");
+
+    // no shared device: the request is an ordinary admit()
+    require(coordinator.admit_shared(&keys[7], [] { return std::optional<Target>(); }, exclusive,
+                                     [&](Target target, bool, bool shared) {
+                                         require(target == Target::exclusive && !shared, "fallback was not exclusive");
+                                     }) == Coordinator::Admission::run_now, "fallback admit refused");
+    coordinator.complete(Target::exclusive);
+
+    // threads: shared and exclusive requests at random; an exclusive turn never overlaps a shared one
+    std::mutex handoff_mutex;
+    std::vector<Coordinator::Task> handed;
+    Coordinator raced([&](Coordinator::Task task) {
+        std::lock_guard lock(handoff_mutex);
+        handed.push_back(std::move(task));
+    }, 100000);
+    raced.set_shared_limit(4);
+    std::atomic<int> in_shared{0}, in_exclusive{0}, overlaps{0}, finished{0}, refused{0};
+    std::mutex done_mutex;
+    std::vector<std::pair<Target, bool>> to_complete;
+    const auto body = [&](Target target, bool shared) {
+        if (shared) ++in_shared; else ++in_exclusive;
+        if (in_exclusive > 1 || (in_exclusive > 0 && in_shared > 0) || in_shared > 4) ++overlaps;
+        std::this_thread::yield();
+        if (shared) --in_shared; else --in_exclusive;
+        ++finished;
+        if (shared) raced.complete_shared(target); else raced.complete(target);
+    };
+    constexpr int kThreads = 6, kEach = 300;
+    std::vector<std::thread> threads;
+    std::vector<int> raced_keys(kThreads * kEach);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < kEach; ++i) {
+                const bool want_shared = (i + t) % 4 != 0;
+                const auto admission = raced.admit_shared(&raced_keys[t * kEach + i],
+                    [want_shared] { return want_shared ? std::optional<Target>(Target::npu) : std::nullopt; }, exclusive,
+                    [&](Target target, bool deferred, bool shared) { if (!deferred) body(target, shared); else {
+                        std::lock_guard lock(done_mutex); to_complete.emplace_back(target, shared); } });
+                if (admission == Coordinator::Admission::queue_full) ++refused;
+                // run what was handed off, on this thread
+                for (;;) {
+                    std::vector<std::pair<Target, bool>> work;
+                    {
+                        std::lock_guard lock(handoff_mutex);
+                        auto tasks = std::move(handed);
+                        handed.clear();
+                        for (auto& task : tasks) task();  // records into to_complete
+                    }
+                    {
+                        std::lock_guard lock(done_mutex);
+                        work.swap(to_complete);
+                    }
+                    if (work.empty()) break;
+                    for (auto& [target, shared] : work) body(target, shared);
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    for (;;) {
+        std::vector<std::pair<Target, bool>> work;
+        {
+            std::lock_guard lock(handoff_mutex);
+            auto tasks = std::move(handed);
+            handed.clear();
+            for (auto& task : tasks) task();
+        }
+        {
+            std::lock_guard lock(done_mutex);
+            work.swap(to_complete);
+        }
+        if (work.empty()) break;
+        for (auto& [target, shared] : work) body(target, shared);
+    }
+    require(refused == 0, "queue full in the race test");
+    require(overlaps == 0, "an exclusive turn overlapped a shared lease, or the limit was passed");
+    require(finished == kThreads * kEach, "a request was stranded");
+    require(!raced.status().active && !raced.status().queued, "the raced coordinator did not drain");
 }
 
 void stop_during_rejection_drain() {
@@ -879,16 +1003,54 @@ void async_decision_does_not_block_control() {
     server.release_decision_turn();
 }
 
+// The server parses a request body once, before the route runs: the route takes that parse
+// (take_request_body) instead of making its own, a malformed body still reaches the route that
+// wants JSON as a 400, and a route that takes any body still sees it whole.
+void body_parsed_once() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(1);
+    server.register_handler("POST", "/v1/completions", [](const auto& request, auto reply, auto, auto session, auto) {
+        const bool server_parsed = session->chat_request.parsed;
+        json body = take_request_body(request, session);
+        reply(json{{"model", body.at("model")},
+                   {"server_parsed", server_parsed},
+                   {"handed_over", session->chat_request.body.is_null()}});
+    });
+    server.register_handler("POST", "/echo", [](const auto& request, auto reply, auto, auto, auto) {
+        reply(request.body());
+    });
+    server.start();
+    net::io_context io;
+    const auto post = [&](const char* path, const char* content_type, const std::string& body, int expected) {
+        auto peer = connect(io, server);
+        send(peer, std::string("POST ") + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" +
+                       "Content-Type: " + content_type + "\r\nContent-Length: " +
+                       std::to_string(body.size()) + "\r\n\r\n" + body);
+        return response(peer, expected).body();
+    };
+
+    const json taken = json::parse(post("/v1/completions", "application/json", R"({"model": "m"})", 200));
+    require(taken.at("model") == "m", "the route did not get the body the server parsed");
+    require(taken.at("server_parsed") == true, "the server did not parse the body before the route");
+    require(taken.at("handed_over") == true, "the parsed body was copied, not handed to the route");
+
+    post("/v1/completions", "application/json", "{\"model\"", 400);  // malformed: the route's 400
+    require(post("/echo", "text/plain", "not json", 200) == "not json", "a raw body did not reach its route");
+    server.stop();
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
+             {"body_parsed_once", body_parsed_once},
              {"route_header_isolation", route_header_isolation},
              {"async_decision_does_not_block_control", async_decision_does_not_block_control},
              {"close_matrix", close_matrix},
              {"idle_between_requests", idle_between_requests},
              {"close_right_after_reply", close_right_after_reply},
              {"queued_handoff", queued_handoff},
+             {"shared_leases", shared_leases},
              {"request_deadlines", request_deadlines},
              {"stop_during_rejection_drain", stop_during_rejection_drain},
              {"streaming_handoff", [] { streaming_handoff(false); }},

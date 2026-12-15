@@ -68,6 +68,21 @@ jobs:
           cmake --build build-d3-contract -j"$(nproc)"
           ctest --test-dir build-d3-contract --output-on-failure
 
+  # d1 System One contract (src/common/decision/d1_*): Python str/re and parsing.py semantics, and
+  # the package's prompts, sequences, slots, refusals and answers. CPU only, no NPU.
+  d1-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the d1 contract tests
+        run: |
+          cmake -S src/test/d1_contract -B build-d1-contract -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-d1-contract -j"$(nproc)"
+          ctest --test-dir build-d1-contract --output-on-failure
+
   # continue_final_message (src/common/chat): where the prompt is cut on the template shapes the
   # models ship, and how the output parser reads the continued text. CPU only, no NPU.
   chat-continue:
@@ -377,6 +392,22 @@ jobs:
           cmake --build build-local-model-oga -j"$(nproc)"
           ctest --test-dir build-local-model-oga --output-on-failure
 
+  # Linux hip-ep installer: the usage lock that makes `flm uninstall hipep` refuse while a running flm has the
+  # runtime loaded, lock release when that process dies, concurrent uninstalls, and what an uninstall leaves
+  # behind. The OGA libraries are empty files and the download is a stub: no GPU, no network.
+  oga-hipep-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the Linux hip-ep installer test
+        run: |
+          cmake -S src/test/oga_hipep_linux -B build-oga-hipep-linux -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-oga-hipep-linux -j"$(nproc)"
+          ctest --test-dir build-oga-hipep-linux --output-on-failure
+
   # --think / --tools on the command line: the on/off parser, and parse_options refusing a flag without --model-dir.
   # Needs Boost program_options. The headers and library live under .ci-cache, same as the other
   # caches in this repo (actions/cache, pinned), so a hit does not apt-get install them again.
@@ -493,6 +524,21 @@ jobs:
           cmake -S src/test/sampler -B build-sampler -DCMAKE_BUILD_TYPE=Release
           cmake --build build-sampler -j"$(nproc)"
           ctest --test-dir build-sampler --output-on-failure
+
+  # Whisper's per-window fallback rules (src/include/whisper/window_record.hpp): compression ratio, the sparse-segment
+  # trigger, the fallback and no-speech decisions, and the verbose_json window lookup. CPU only.
+  whisper-window:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the Whisper window tests
+        run: |
+          cmake -S src/test/whisper_window -B build-whisper-window -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-whisper-window -j"$(nproc)"
+          ctest --test-dir build-whisper-window --output-on-failure
 
   # image_raw (src/include/image/raw_rgb8.hpp): request parsing, the --allow-raw-path file read (confined to the
   # directory, also against a link swapped in mid-request), and the request log that keeps frame data out

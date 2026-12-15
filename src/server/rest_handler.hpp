@@ -13,12 +13,14 @@
 #include <mutex>
 
 #include "AutoModel/all_models.hpp"
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
 #include "whisper/modeling_whisper.hpp"
 #include "cohere_asr/modeling_cohere_asr.hpp"
+#include "parakeet_tdt/modeling_parakeet_tdt.hpp"
 #endif
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "AutoDecisionModel/auto_decision_model.hpp"
+class Qwen3_Reranker;
 #include "model_list.hpp"
 #include "chat/chat_parser.hpp"
 #include "chat/chat_stream.hpp"
@@ -38,6 +40,7 @@ using json = nlohmann::ordered_json;
 
 // Forward declaration
 struct CancellationToken;
+namespace minicpm_v_q80_batch { class batcher; }
 class chat_sink;
 
 ///@brief Stream callback type for sending streaming responses
@@ -68,6 +71,10 @@ public:
                           std::function<void(const json&)> send_response,
                           EmbeddingPolicy policy,
                           std::function<bool()> cancelled = [] { return false; });
+
+    void handle_rerank(const json& request,
+                       std::function<void(const json&)> send_response,
+                       std::function<bool()> cancelled = [] { return false; });
     
 
     void handle_models(const json& request,
@@ -130,6 +137,11 @@ public:
                              std::shared_ptr<CancellationToken> cancellation_token = nullptr);
     /// Called under admission, outside an exclusive turn. Inspects published records only.
     Target warm_chat_target(const json& request);
+    /// \brief FLM_MINICPM_V_BATCH: slots asked for (>= 2 turns the batch path on)
+    static int minicpm_v_batch_slots();
+    /// \brief FLM_MINICPM_V_BATCH: the device a chat may share with other batched chats, or none (it then takes an
+    ///        exclusive turn as today). Called under admission like warm_chat_target; inspects published records only.
+    std::optional<Target> batch_lease_target(const json& request);
     void handle_openai_chat_completion(json request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
@@ -139,7 +151,8 @@ public:
                                       bool preflighted = false,
                                       const std::string& preflight_effort_param = "",
                                       const std::string& routed_rule = "",
-                                      std::function<void(const std::string&)> set_route_header = nullptr);
+                                      std::function<void(const std::string&)> set_route_header = nullptr,
+                                      bool batched = false);
     void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
                                    StreamResponseCallback send_streaming_response,
                                    std::shared_ptr<CancellationToken> cancellation_token);
@@ -150,9 +163,12 @@ public:
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
-    /// \brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...): the same formats as Whisper's
-    void handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
+#ifndef FLM_NO_AUDIO
+    /// \brief /v1/audio/transcriptions on an ASR engine of its own (-a cohere-transcribe2:..., -a parakeet-tdt-v2:...):
+    ///        the same formats as Whisper's. Asr is CohereASR or ParakeetASR (the same result types and calls).
+    template <class Asr>
+    void handle_engine_transcription(Asr& engine, const std::string& tag, const json& request,
+                                     const std::string& response_format, bool stream,
                                      std::function<void(const json&)> send_response,
                                      StreamResponseCallback send_streaming_response,
                                      std::shared_ptr<CancellationToken> cancellation_token);
@@ -175,7 +191,14 @@ private:
         std::mutex mutex; // the private tokenizer and template have mutable working storage
         std::unique_ptr<AutoModel> renderer;
         std::unique_ptr<Tokenizer> tokenizer;
-        bool default_think;
+        bool default_think = false;
+        bool public_diagnostics = false;
+        bool positional_tool_results = false;
+        bool active_tool_reasoning = false;
+        std::string backend_id;
+        long long max_length = 0;
+        long long decode_cap = 0;
+        bool enforces_output_budget = false;
     };
     struct ChatModel {
         flm::frontend::FrontendPtr engine;
@@ -190,6 +213,9 @@ private:
         PromptCache prompt_cache;
         /// \brief this slot's prompt renderer and tokenizer for /tokenize, /detokenize and /apply-template; null when unsupported
         std::shared_ptr<DiagnosticFrontend> diagnostic;
+        /// \brief FLM_MINICPM_V_BATCH: made by the first batched request; declared last so it goes before the engine
+        std::mutex batch_mutex;
+        std::shared_ptr<minicpm_v_q80_batch::batcher> batch;
     };
     ChatModel* ensure_model_loaded(const std::string& model_tag,
                              const std::string& request_backend = "", std::string* refusal = nullptr,
@@ -200,12 +226,17 @@ private:
     std::optional<json> generation_model_error(const std::string& model_tag);
     std::optional<json> chat_model_error(const std::string& model_tag);
     nlohmann::json build_auto_model_inventory_row();
-    void collect_device_state(flm::route::DeviceState& device_state,
-                              std::shared_ptr<DiagnosticFrontend>* diagnostic_out = nullptr);
+    void collect_device_state(flm::route::DeviceState& device_state);
     void collect_route_snapshot(const std::string& request_backend,
                                 std::vector<flm::route::Candidate>& candidates,
                                 flm::route::DeviceState& device_state,
-                                std::shared_ptr<DiagnosticFrontend>* diagnostic_out = nullptr);
+                                std::vector<std::shared_ptr<DiagnosticFrontend>>* diagnostics_out = nullptr);
+    flm::route::CandidateContextFit evaluate_candidate_context_fit(
+        const std::shared_ptr<DiagnosticFrontend>& diag,
+        const json& request,
+        const json& effective_tools,
+        bool continue_final,
+        const flm::route::RequestSignals& signals) const;
     struct AutoRouteOutcome {
         std::optional<json> error_json;
         flm::route::RequestSignals signals;
@@ -218,11 +249,13 @@ private:
     /// Evaluates auto routing; invokes `on_complete(outcome, is_async)` either synchronously
     /// (returning false) or on turn_workers_ after an exclusive d3 turn (returning true).
     bool evaluate_auto_route(const json& request, const json& effective_tools,
+                             bool continue_final,
                              const std::string& effort_param,
                              const std::shared_ptr<CancellationToken>& cancellation_token,
                              std::function<void(AutoRouteOutcome, bool)> on_complete);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
+    void ensure_rerank_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
     void configure_chat_engine_parameters(AutoModel& engine, const json& request, bool signed_penalties,
                                           std::optional<bool> nested_think = std::nullopt,
@@ -233,7 +266,20 @@ private:
                        const std::string& effort_param = "reasoning_effort", int thinking_budget = 0,
                        bool use_source_paths = false, Target target = Target::exclusive,
                        bool allow_pull = true, bool report_canonical_tag = false,
-                       const std::function<void()>& on_before_begin = nullptr);
+                       const std::function<void()>& on_before_begin = nullptr, bool batched = false);
+    /// \brief Run the conversations of a Chat Completions request's `batch_messages` together and send
+    ///        one chat.completion with a choice for each
+    /// \note An exclusive turn: warm_chat_target() never gives a batch a device of its own.
+    void run_chat_batch(const json& request, std::function<void(const json&)> send_response,
+                        std::shared_ptr<CancellationToken> cancellation_token,
+                        const std::string& effort_param = "reasoning_effort");
+    /// \brief The backend a model would be loaded on, when that backend was registered without `feature`
+    /// \note Read from the catalog and the backend registry (BackendTraits::features): nothing is loaded
+    ///       and nothing is unloaded, so a request for a feature the backend lacks leaves the server as it was.
+    /// \return nothing when the backend states the feature, or when the tag cannot be resolved, which
+    ///         loading the model reports
+    std::optional<std::string> backend_lacking(const std::string& model_tag, const std::string& request_backend,
+                                               flm::backend::BackendFeature feature);
 
 
     flm_rt::device* npu_device_inst;
@@ -242,22 +288,31 @@ private:
     std::size_t last_chat = 0;
     int max_loaded_models = 1;
     std::unique_ptr<AutoDecisionModel> decision_engine;
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     std::unique_ptr<Whisper> whisper_engine;
 #endif
     /// \brief the --asr model when it is an r2t2 (Qwen3-ASR) one: a second engine beside the chat model, used only for transcription
     flm::frontend::FrontendPtr asr_sidecar_engine;
     std::string asr_sidecar_tag;
     int asr_sidecar_prefill_chunk = -1;
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     /// \brief the --asr model when it is Cohere Transcribe (cohere-transcribe2:...): answers every transcription
     std::unique_ptr<CohereASR> cohere_asr_engine;
     std::string cohere_asr_tag;
+    /// \brief the --asr model when it is Parakeet-TDT (parakeet-tdt-v2:...): answers every transcription
+    std::unique_ptr<ParakeetASR> parakeet_asr_engine;
+    std::string parakeet_asr_tag;
 #endif
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
     std::string current_embedding_tag;
     std::mutex embedding_mutex;
     bool embeddings_enabled = false;
+    /// \brief the served reranking model (flm serve <rerank tag>); rerank_engine views rerank_frontend
+    flm::frontend::FrontendPtr rerank_frontend;
+    Qwen3_Reranker* rerank_engine = nullptr;
+    std::string current_rerank_tag;
+    std::mutex rerank_mutex;
+    bool reranking_enabled = false;
     model_list& supported_models;
     ModelDownloader& downloader;
     std::mutex model_info_mutex;

@@ -12,6 +12,13 @@ HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE}
 IRON_ARGS := ${MODEL_TYPE}
 
+# GLU=1: act 2 (SwiGLU to bfp16) on the cores, y out programmed by the host sequence (call_t::host_y_out)
+GLU ?= 0
+ifeq ($(GLU),1)
+KERNEL_ARGS += -DGEMM_GLU=1
+IRON_ARGS += --glu
+endif
+
 ITERATION ?= 1
 
 # Kernel makefile

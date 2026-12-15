@@ -12,6 +12,8 @@
 ///        MoE:       softmax over 256 experts, top 8 renormalized, SiLU-GLU; shared expert * sigmoid(gate . x)
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <limits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -29,6 +31,7 @@
 #include "qwen4_moe_host.hpp"
 #include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_q4nx_file.hpp"
+#include "qwen4_moe_xbfp.hpp"
 
 namespace q4m {
 
@@ -231,6 +234,77 @@ void mm_tile(float* y, int ldy, const float* tile, int K, const float* x, int ld
     }
 }
 
+/// \brief mm_tile() of one row block with the weights decoded in registers, not through the tile (a few tokens: the
+///        tile's store and reload cost more than the products): the same values, summed in the same order
+template <int NT, bool Q4K>
+void mm_direct(float* y, int ldy, const qmat& w, int rb, const float* x, int ldx) {
+    __m512 acc[NT][2];
+    for (int i = 0; i < NT; i++) acc[i][0] = acc[i][1] = _mm512_setzero_ps();
+    for (int cb = 0; cb < w.col_blocks(); cb++) {
+        const u8* blk = w.block(rb, cb);
+        const float* xb = x + (size_t)cb * QCOLS;
+        __m512 sc[2], mn[2];
+        __m512 S0, S1, M0, M1;
+        if constexpr (Q4K) {
+            const u16* S = reinterpret_cast<const u16*>(blk + 4608);
+            const u16* M = reinterpret_cast<const u16*>(blk + 4672);
+            S0 = load_bf16x16(S), S1 = load_bf16x16(S + 16), M0 = load_bf16x16(M), M1 = load_bf16x16(M + 16);
+        }
+        for (int g = 0; g < 8; g++) {
+            if constexpr (Q4K) {
+                const __m128i* sp = reinterpret_cast<const __m128i*>(blk + g * 32);
+                const __m128i* mp = reinterpret_cast<const __m128i*>(blk + 256 + g * 32);
+                sc[0] = _mm512_mul_ps(S0, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(sp))));
+                sc[1] = _mm512_mul_ps(S1, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(sp + 1))));
+                mn[0] = _mm512_mul_ps(M0, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(mp))));
+                mn[1] = _mm512_mul_ps(M1, _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128(mp + 1))));
+            } else {
+                const u16* d = reinterpret_cast<const u16*>(blk);
+                sc[0] = load_bf16x16(d + g * 32);
+                sc[1] = load_bf16x16(d + g * 32 + 16);
+            }
+            for (int c = g * 32; c < g * 32 + 32; c++) {
+                __m512 w0, w1;
+                if constexpr (Q4K) {
+                    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 512 + c * 16));
+                    const __m128i lo = _mm_and_si128(b, _mm_set1_epi8(0x0F));
+                    const __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), _mm_set1_epi8(0x0F));
+                    w0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi))), sc[0], mn[0]);
+                    w1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo, hi))), sc[1], mn[1]);
+                } else {
+                    const __m128i* p = reinterpret_cast<const __m128i*>(blk + 512 + c * 32);
+                    w0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(p))), sc[0]);
+                    w1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(p + 1))), sc[1]);
+                }
+                for (int i = 0; i < NT; i++) {
+                    const __m512 xv = _mm512_set1_ps(xb[(size_t)i * ldx + c]);
+                    acc[i][0] = _mm512_fmadd_ps(xv, w0, acc[i][0]);
+                    acc[i][1] = _mm512_fmadd_ps(xv, w1, acc[i][1]);
+                }
+            }
+        }
+    }
+    for (int i = 0; i < NT; i++) {
+        _mm512_storeu_ps(y + (size_t)i * ldy, acc[i][0]);
+        _mm512_storeu_ps(y + (size_t)i * ldy + 16, acc[i][1]);
+    }
+}
+
+template <bool Q4K>
+void mm_direct_t(float* y, int ldy, const qmat& w, int rb, const float* x, int ldx, int T) {
+    switch (T) {
+        case 8: mm_direct<8, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 7: mm_direct<7, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 6: mm_direct<6, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 5: mm_direct<5, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 4: mm_direct<4, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 3: mm_direct<3, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 2: mm_direct<2, Q4K>(y, ldy, w, rb, x, ldx); break;
+        case 1: mm_direct<1, Q4K>(y, ldy, w, rb, x, ldx); break;
+        default: break;
+    }
+}
+
 /// \brief one matmul of a batch: y[T][w.N] (row stride ldy) = x[T][w.K] (row stride ldx) W^T
 struct mm_job {
     qmat w;
@@ -291,10 +365,17 @@ void qmm(const std::vector<mm_job>& jobs_in) {
         for (int rb = 0; rb < jobs[j].w.row_blocks(); rb++) work.emplace_back(j, rb);
     }
     if (work.empty()) return;
+    // Q4M_QMM_DIRECT=0: every job through the tile
+    static const bool direct = [] { const char* e = std::getenv("Q4M_QMM_DIRECT"); return !e || std::atoi(e) != 0; }();
     par_dynamic((int64_t)work.size(), [&](int64_t i, int) {
-        float* const tile = qmm_tile(kmax);
         const mm_job& jb = jobs[work[i].first];
         const int rb = work[i].second;
+        if (direct && jb.T <= 8) {
+            if (jb.w.fmt == qfmt::q4k) mm_direct_t<true>(jb.y + (size_t)rb * QROWS, jb.ldy, jb.w, rb, jb.x, jb.ldx, jb.T);
+            else mm_direct_t<false>(jb.y + (size_t)rb * QROWS, jb.ldy, jb.w, rb, jb.x, jb.ldx, jb.T);
+            return;
+        }
+        float* const tile = qmm_tile(kmax);
         for (int cb = 0; cb < jb.w.col_blocks(); cb++) decode_block(tile + (size_t)cb * QCOLS * QROWS, jb.w.block(rb, cb), jb.w.fmt);
         mm_tile(jb.y + (size_t)rb * QROWS, jb.ldy, tile, jb.w.K, jb.x, jb.ldx, jb.T);
     });
@@ -727,38 +808,89 @@ bool in_proj_unpacked(mm_backend* mm, int il, const float* x, int T, std::initia
     return true;
 }
 
+/// \brief y[T][n] = mm's in_proj (out: out_proj) of x[T][the parts' K] (the stacked parts), its host_rows on the host
+///        meanwhile when mm shares it
+void proj_mm(mm_backend* mm, bool out, int il, const float* x, int T, float* y, int n, std::initializer_list<qmat> parts) {
+    std::vector<std::pair<int, int>> hr;
+    if (!mm->proj_begin(out, il, x, T, hr)) {
+        if (out) mm->out_proj(il, x, T, y);
+        else mm->in_proj(il, x, T, y);
+        return;
+    }
+    std::vector<mm_job> jobs;
+    for (const auto& [r0, r1] : hr) {
+        int off = 0;
+        for (const qmat& w : parts) {
+            const int a = std::max(r0, off), b = std::min(r1, off + w.N);
+            if (a < b) jobs.push_back({w.rows((a - off) / QROWS, b - a), x, w.K, T, y + a, n});
+            off += w.N;
+        }
+    }
+    qmm(jobs);
+    mm->proj_end(out, il, T, y);
+}
+
 /// \brief a hyper-connection mixer over T tokens: x[T][D] = the mixed stream, inj[T][HC] = the scatter logits
 ///        (none for the head mixer); be (single token only) or mm (a pass of T): the backend for its two products
-void hc_mix(state& st, const hc_mixer& m, const float* res, int T, float* x, float* inj, int il = -1, bool ffn = false,
-            mv_backend* be = nullptr, mm_backend* mm = nullptr) {
+void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* inj, int il = -1, bool ffn = false,
+            mv_backend* be = nullptr, mm_backend* mm = nullptr, const float* cout = nullptr, const float* cinj = nullptr) {
     sub_prof& sp = sub(T);
     sp.start();
     float* const xn = st.buf(state::SC_XN, (size_t)T * HCD);
     float* const gate = st.buf(state::SC_GATE, (size_t)T * HCD);
-    u16* const xb = mm ? mm->hc_x(T) : nullptr;   // the backend's bf16 x: no fp32 copies of x or the gate
+    // the backend's x as bfp16 A tiles (xq, nb 16-row blocks per k tile), else as bf16 (xb): no fp32 copies of x or the gate
+    uint32_t nb = 0;
+    u8* const xq = mm ? mm->hc_xq(T, nb) : nullptr;
+    u16* const xb = mm && !xq ? mm->hc_x(T) : nullptr;
     static const bool tracing = std::getenv("Q4M_TRACE") != nullptr;
     // with the backend's bf16 x and gate, the mix reads res again (scaled by rinv) instead of an fp32 copy: a pass of
     // 2K tokens is memory bound here
-    const bool lean = xb && !npu_checking() && !tracing;
+    const bool lean = (xb || xq) && !npu_checking() && !tracing;
     std::vector<float> rinv(lean ? (size_t)T * HC : 0);
+    const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
+    // the backend's products in place (mm_backend::hc_begin): x as bf16 straight into its headers, the gate read from its y
+    mm_backend::hc_xmap xm;
+    mm_backend::hc_ymap ym;
+    const bool fused = mm && !xb && !xq && !npu_checking() && !tracing && mm->hc_begin(bl, mx, T, xm);
     // rms_norm() per stream, and the backend's bf16 copy in the same sweep
+    // cout, cinj: hc_combine(res, cout, cinj) first, row by row in the same sweep
     par_for((int64_t)T * HC, [&](int64_t i) {
+        if (cout) {
+            const float w = 2.0f * sigmoid(cinj[i]);
+            float* r = res + i * D;
+            const float* o = cout + (i / HC) * D;
+            for (int d = 0; d < D; d++) r[d] += w * o[d];
+        }
         const float* xr = res + i * D;
         const float* g = m.norm + (size_t)(i % HC) * D;
         const float r = 1.0f / std::sqrt(dot(xr, xr, D) / D + EPS);
         const __m512 inv = _mm512_set1_ps(r);
         if (lean) rinv[i] = r;
+        const uint32_t qt = (uint32_t)(i / HC), qc = (uint32_t)(i % HC) * D;   // xq: token, first column
         for (int d = 0; d < D; d += 16) {
             const __m512 v = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xr + d), inv), _mm512_loadu_ps(g + d));
             if (!lean) _mm512_storeu_ps(xn + i * D + d, v);
             if (xb) store_bf16x16(xb + i * D + d, v);
+            if (xq) q4m_xbfp::put16_f32(v, xq + q4m_xbfp::off(nb, qt, qc + d), xq + q4m_xbfp::off(nb, qt, qc + d + 8));
+            if (fused) {
+                // column col of token t: split col / split_cols, its 64-column chunk row of 128 bytes (this part's alone)
+                const int t = (int)(i / HC), col = (int)(i % HC) * D + d, cs = col % xm.split_cols;
+                u8* p = xm.base + (size_t)(col / xm.split_cols) * xm.split_bytes + xm.x_off
+                        + (((size_t)(cs / 64) * xm.tok + t) * 64 + cs % 64) * sizeof(u16);
+                store_bf16x16(reinterpret_cast<u16*>(p), v);
+                if (cs % 64 == 48) {
+                    _mm_clflush(p - 96);
+                    _mm_clflush(p - 32);
+                }
+            }
         }
+        if (fused) _mm_mfence();
     }, T > 1);
     sp.lap("hc_norm");
-    const int bl = il < 0 ? NL : il, mx = il < 0 ? 2 : (int)ffn;
     const u16* g16 = nullptr;
-    if (be) be->hc(bl, mx, xn, gate);
-    else if (xb) g16 = mm->hc_bf16(bl, mx, T);
+    if (fused) mm->hc_run(bl, mx, T, ym);
+    else if (be) be->hc(bl, mx, xn, gate);
+    else if (xb || xq) g16 = mm->hc_bf16(bl, mx, T);
     else if (mm) mm->hc(bl, mx, xn, T, gate);
     if (g16 && !lean) {
         par_for((int64_t)T * HCD, [&](int64_t i) { gate[i] = bf2f(g16[i]); }, T > 1);
@@ -790,7 +922,60 @@ void hc_mix(state& st, const hc_mixer& m, const float* res, int T, float* x, flo
                 for (int s = 0; s < HC; s++) inj[t * HC + s] = dot(m.inject + (size_t)s * HCD, xt, HCD) / HC;
         }, T > 1);
     };
-    if (lean) {
+    // a short pass (Q4M_MIX_SPLIT=0: off): a part per token and inject row k, which sums inj[t][k] over every (s, d) in
+    // the order below and writes quarter k of x[t]
+    static const bool msplit = !(std::getenv("Q4M_MIX_SPLIT") && std::atoi(std::getenv("Q4M_MIX_SPLIT")) == 0);
+    if (fused) {
+        // mix() with gate[t][r .. r + 16) from y unit u = r / 16: channel u / (G nb), group, block
+        const int upc = ym.G * ym.nb;
+        const size_t yrow = (size_t)ym.y_unit * sizeof(float);
+        par_for(T, [&](int t) {
+            for (int c = 0; c < ym.ch; c++)
+                for (int g = 0; g < ym.G; g++) {
+                    const u8* r = ym.base + c * ym.ch_bytes + (size_t)(ym.tok * g + t) * yrow;
+                    for (size_t k = 0; k < yrow; k += 64) _mm_clflush(r + k);
+                }
+            _mm_mfence();
+            auto gp = [&](int r) {
+                const int u = r / 16, c = u / upc, g = u % upc / ym.nb, bb = u % ym.nb;
+                return reinterpret_cast<const float*>(ym.base + c * ym.ch_bytes + (size_t)(ym.tok * g + t) * yrow) + 16 * bb;
+            };
+            const float* xt = xn + (size_t)t * HCD;
+            float* o = x + (size_t)t * D;
+            for (int d = 0; d < D; d += 16) {
+                __m512 acc = _mm512_setzero_ps();
+                for (int s = 0; s < HC; s++)
+                    acc = _mm512_fmadd_ps(_mm512_loadu_ps(xt + s * D + d), sigmoid16(_mm512_loadu_ps(gp(s * D + d))), acc);
+                _mm512_storeu_ps(o + d, _mm512_mul_ps(acc, _mm512_set1_ps(1.0f / HC)));
+            }
+            if (inj)
+                for (int s = 0; s < HC; s++) inj[t * HC + s] = dot(m.inject + (size_t)s * HCD, xt, HCD) / HC;
+        }, T > 1);
+    } else if (lean && msplit && T > 1 && T < 64) {
+        static_assert(D % (16 * HC) == 0, "quarters of 16-float vectors");
+        par_for((int64_t)T * HC, [&](int64_t p) {
+            const int t = (int)(p / HC), k = (int)(p % HC), q0 = k * (D / HC), q1 = q0 + D / HC;
+            const float* rt = res + (size_t)t * HCD;
+            const u16* gt = g16 + (size_t)t * HCD;
+            float* o = x + (size_t)t * D;
+            __m512 ia = _mm512_setzero_ps();
+            for (int s = 0; s < HC; s++) {
+                const __m512 inv = _mm512_set1_ps(rinv[(size_t)t * HC + s]);
+                const float* nw = m.norm + (size_t)s * D;
+                const int d0 = inj ? 0 : q0, d1 = inj ? D : q1;
+                for (int d = d0; d < d1; d += 16) {
+                    const __m512 xv = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(rt + s * D + d), inv), _mm512_loadu_ps(nw + d));
+                    if (d >= q0 && d < q1) {
+                        const __m512 prev = s ? _mm512_loadu_ps(o + d) : _mm512_setzero_ps();
+                        _mm512_storeu_ps(o + d, _mm512_fmadd_ps(xv, sigmoid16(load_bf16x16(gt + s * D + d)), prev));
+                    }
+                    if (inj) ia = _mm512_fmadd_ps(_mm512_loadu_ps(m.inject + (size_t)k * HCD + s * D + d), xv, ia);
+                }
+            }
+            for (int d = q0; d < q1; d += 16) _mm512_storeu_ps(o + d, _mm512_mul_ps(_mm512_loadu_ps(o + d), _mm512_set1_ps(1.0f / HC)));
+            if (inj) inj[t * HC + k] = _mm512_reduce_add_ps(ia) / HC;
+        });
+    } else if (lean) {
         // the same operations as rms_norm() and mix(); stream by stream, so the inject dots sum in dot()'s order
         par_for(T, [&](int t) {
             const float* rt = res + (size_t)t * HCD;
@@ -1230,7 +1415,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         // q | gate, k, v written
     } else if (be || mm) {
         float* const y = s.buf(state::SC_Y, (size_t)T * IN_ATTN);
-        decode_mm("in_proj", il, [&](float* p) { be ? be->in_proj(il, x, p) : mm->in_proj(il, x, T, p); },
+        decode_mm("in_proj", il, [&](float* p) { be ? be->in_proj(il, x, p) : proj_mm(mm, false, il, x, T, p, IN_ATTN, {L.q, L.k, L.v}); },
                   {{L.q, x, 0}, {L.k, x, 2 * QD}, {L.v, x, 2 * QD + KVD}}, y, IN_ATTN, T);
         unpack_rows(qf, y, T, IN_ATTN, 0, 2 * QD);
         unpack_rows(kk, y, T, IN_ATTN, 2 * QD, KVD);
@@ -1406,7 +1591,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     sp.lap("at_core");
     trace("attn_o", il, o, QD, T);
     if (be || mm)
-        decode_mm("out_proj", il, [&](float* p) { be ? be->out_proj(il, o, p) : mm->out_proj(il, o, T, p); },
+        decode_mm("out_proj", il, [&](float* p) { be ? be->out_proj(il, o, p) : proj_mm(mm, true, il, o, T, p, D, {L.o}); },
                   {{L.o, o, 0}}, out, D, T);
     else qmm1(L.o, o, T, out);
     sp.lap("at_out");
@@ -1501,12 +1686,166 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             volatile float sink = _mm512_reduce_add_ps(a);
             (void)sink;
         });
+    // short conv over the raw q, k, v (taps 0 .. 2 read positions P - 3 .. P - 1, tap 3 this one), then silu
+    constexpr int CH = GCONV_CH;
+    float* const c = s.buf(state::SC_C, (size_t)T * CH);
+    float* const ring = s.conv[il].data();
+    float* const o = s.buf(state::SC_O, (size_t)T * GVD);
+    // the host steps of tokens [a, a + n) of the pass, each token's alone but the delta rule's (whose state carries
+    // from one range to the next, the same operations as one range)
+    auto conv = [&](int a, int n) {
+        par_for(n, [&](int i) {
+            const int t = a + i, P = P0 + t;
+            float* ct = c + (size_t)t * CH;
+            const float* xt = qkv + (size_t)t * CH;
+            const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
+            for (int ch = 0; ch < CH; ch++) ct[ch] = bf2f(w3[ch]) * xt[ch];
+            for (int j = 1; j < GCONV; j++) {
+                const int pj = P - j;
+                if (pj < 0) break;
+                const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
+                const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
+                for (int ch = 0; ch < CH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
+            }
+        }, n > 1);
+    };
+    // silu, then the L2 norm of every q and k head: x / sqrt(sum x^2 + eps)
+    auto silu_l2 = [&](int a, int n) {
+        par_for(n, [&](int i) {
+            float* ct = c + (size_t)(a + i) * CH;
+            for (int ch = 0; ch < CH; ch++) ct[ch] = silu(ct[ch]);
+            for (int h = 0; h < 2 * GK_H; h++) {
+                float* v = ct + h * GDH;
+                const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
+                for (int d = 0; d < GDH; d++) v[d] *= inv;
+            }
+        }, n > 1);
+    };
+    // rms(o) * ssm_norm * sigmoid(z)
+    auto gate_one = [&](int64_t i) {
+        float* ot = o + i * GDH;
+        const float* zt = z + i * GDH;
+        rms_norm(ot, ot, L.ssm_norm, GDH);
+        for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(zt[d]);
+    };
+    // the delta rule, one v head per work item
+    auto delta = [&](int a, int n, bool gated = false) {
+        auto vhead = [&](int j) {
+            const size_t h = (size_t)j * GDH * GDH;
+            float* S = s.ssm[il].data() + h;
+            if (s.spec.on) {   // the state stays: the head works on the pass's copy
+                float* Sp = s.spec.ssm[il].data() + h;
+                std::memcpy(Sp, S, (size_t)GDH * GDH * sizeof(float));
+                S = Sp;
+            }
+            delta_head(L, j, S, c + (size_t)a * CH, al.data() + (size_t)a * GV_H, be.data() + (size_t)a * GV_H, n, o + (size_t)a * GVD);
+            if (gated)
+                for (int t = a; t < a + n; t++) gate_one((int64_t)t * GV_H + j);
+        };
+        if (T > 1) par_for(GV_H, vhead);
+        else {
+            #pragma omp parallel for schedule(static) num_threads(DECODE_THREADS)
+            for (int j = 0; j < GV_H; j++) vhead(j);
+        }
+    };
+    auto gate = [&](int a, int n) { par_for((int64_t)n * GV_H, [&](int64_t k) { gate_one((int64_t)a * GV_H + k); }, n > 1); };
+    // a short pass (Q4M_GDN_FUSE=0: off): conv, silu and the L2 norms in one round of token x 128-channel blocks (a block
+    // is a q or k head, or a quarter v head), the gate inside each v head's delta rule; the same operations per element
+    static const bool fuse = !(std::getenv("Q4M_GDN_FUSE") && std::atoi(std::getenv("Q4M_GDN_FUSE")) == 0);
+    auto conv_silu_l2 = [&](int n) {
+        constexpr int NB = CH / GDH;
+        static_assert(CH % GDH == 0, "128-channel blocks");
+        par_for((int64_t)n * NB, [&](int64_t k) {
+            const int t = (int)(k / NB), b = (int)(k % NB), P = P0 + t, c0 = b * GDH;
+            float* ct = c + (size_t)t * CH;
+            const float* xt = qkv + (size_t)t * CH;
+            const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
+            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = bf2f(w3[ch]) * xt[ch];
+            for (int j = 1; j < GCONV; j++) {
+                const int pj = P - j;
+                if (pj < 0) break;
+                const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
+                const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
+                for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
+            }
+            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = silu(ct[ch]);
+            if (b < 2 * GK_H) {
+                float* v = ct + c0;
+                const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
+                for (int d = 0; d < GDH; d++) v[d] *= inv;
+            }
+        });
+    };
+    auto unpack = [&](const u16* y, size_t ld, int a, int n) {
+        par_for(n, [&](int i) {
+            const int t = a + i;
+            const u16* yt = y + (size_t)i * ld;
+            for (int k = 0; k < CH; k++) qkv[(size_t)t * CH + k] = bf2f(yt[k]);
+            for (int k = 0; k < GVD; k++) z[(size_t)t * GVD + k] = bf2f(yt[CH + k]);
+            for (int k = 0; k < GV_H; k++) al[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + k]);
+            for (int k = 0; k < GV_H; k++) be[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + GV_H + k]);
+        }, n > 1);
+    };
+    // a prefill pass in two halves: the NPU's in_proj / out_proj of one half overlaps the host steps of the other
+    // (Q4M_GDN_SPLIT=0: one range; the same operations either way, so the same results)
+    static const bool split_off = std::getenv("Q4M_GDN_SPLIT") && std::atoi(std::getenv("Q4M_GDN_SPLIT")) == 0;
+    if (!split_off && mm && mm->steps() && T >= 256 && !s.spec.on && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr) {
+        if (touching) s.side.wait();   // s.side takes one job at a time
+        const int TA = T / 2 / 64 * 64, TB = T - TA;
+        struct waiter {
+            mm_backend* m;
+            ~waiter() {
+                try { m->wait(); } catch (...) {}
+            }
+        } guard{mm};
+        size_t ld = 0;
+        mm->in_put(0, il, x, TA);
+        mm->in_put(1, il, x + (size_t)TA * D, TB);
+        mm->start(0, false, il, TA);
+        mm->wait();
+        mm->start(1, false, il, TB);
+        const u16* ya = mm->in_take(0, il, TA, ld);   // (ld is set by the call: not an argument beside it)
+        unpack(ya, ld, 0, TA);
+        sp.lap("gd_in");
+        conv(0, TA);
+        sp.lap("gd_conv");
+        silu_l2(0, TA);
+        sp.lap("gd_silu_l2");
+        delta(0, TA);
+        sp.lap("gd_delta");
+        gate(0, TA);
+        sp.lap("gd_gate");
+        mm->out_put(0, il, o, TA);
+        mm->wait();
+        const u16* yb = mm->in_take(1, il, TB, ld);
+        unpack(yb, ld, TA, TB);
+        sp.lap("gd_in");
+        mm->start(0, true, il, TA);
+        conv(TA, TB);
+        sp.lap("gd_conv");
+        silu_l2(TA, TB);
+        sp.lap("gd_silu_l2");
+        delta(TA, TB);
+        sp.lap("gd_delta");
+        gate(TA, TB);
+        sp.lap("gd_gate");
+        mm->out_put(1, il, o + (size_t)TA * GVD, TB);
+        mm->wait();
+        mm->out_take(0, il, TA, out);
+        mm->start(1, true, il, TB);
+        mm->wait();
+        mm->out_take(1, il, TB, out + (size_t)TA * D);
+        for (int t = std::max(0, T - (GCONV - 1)); t < T; t++)
+            std::memcpy(ring + (size_t)((P0 + t) % (GCONV - 1)) * CH, qkv + (size_t)t * CH, CH * sizeof(float));
+        sp.lap("gd_out");
+        return;
+    }
     if (in_proj_unpacked(mm, il, x, T,
                          {{qkv, 0, GCONV_CH}, {z, GCONV_CH, GVD}, {al.data(), GCONV_CH + GVD, GV_H}, {be.data(), GCONV_CH + GVD + GV_H, GV_H}})) {
         // q k v, z, alpha, beta written
     } else if (bk || mm) {
         float* const y = s.buf(state::SC_Y, (size_t)T * IN_GDN);
-        decode_mm("in_proj", il, [&](float* p) { bk ? bk->in_proj(il, x, p) : mm->in_proj(il, x, T, p); },
+        decode_mm("in_proj", il, [&](float* p) { bk ? bk->in_proj(il, x, p) : proj_mm(mm, false, il, x, T, p, IN_GDN, {L.qkv, L.z, L.alpha, L.beta}); },
                   {{L.qkv, x, 0}, {L.z, x, GCONV_CH}, {L.alpha, x, GCONV_CH + GVD}, {L.beta, x, GCONV_CH + GVD + GV_H}}, y, IN_GDN, T);
         unpack_rows(qkv, y, T, IN_GDN, 0, GCONV_CH);
         unpack_rows(z, y, T, IN_GDN, GCONV_CH, GVD);
@@ -1521,24 +1860,9 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     if (touching) s.side.wait();
     sp.lap("gd_in");
 
-    // short conv over the raw q, k, v (taps 0 .. 2 read positions P - 3 .. P - 1, tap 3 this one), then silu
-    constexpr int CH = GCONV_CH;
-    float* const c = s.buf(state::SC_C, (size_t)T * CH);
-    float* const ring = s.conv[il].data();
-    par_for(T, [&](int t) {
-        const int P = P0 + t;
-        float* ct = c + (size_t)t * CH;
-        const float* xt = qkv + (size_t)t * CH;
-        const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
-        for (int ch = 0; ch < CH; ch++) ct[ch] = bf2f(w3[ch]) * xt[ch];
-        for (int j = 1; j < GCONV; j++) {
-            const int pj = P - j;
-            if (pj < 0) break;
-            const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
-            const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
-            for (int ch = 0; ch < CH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
-        }
-    }, T > 1);
+    const bool fused = fuse && T > 1 && std::getenv("Q4M_TRACE") == nullptr;
+    if (fused) conv_silu_l2(T);
+    else conv(0, T);
     // the ring: the raw q, k, v of the last GCONV - 1 positions (read above, so written after; a speculative pass's
     // by spec_commit)
     if (s.spec.on) s.spec.qkv[il].assign(qkv, qkv + (size_t)T * CH);
@@ -1547,16 +1871,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     trace("qkv", il, qkv, CH, T);
     trace("conv_raw", il, c, CH, T);
     sp.lap("gd_conv");
-    // silu, then the L2 norm of every q and k head: x / sqrt(sum x^2 + eps)
-    par_for(T, [&](int t) {
-        float* ct = c + (size_t)t * CH;
-        for (int ch = 0; ch < CH; ch++) ct[ch] = silu(ct[ch]);
-        for (int h = 0; h < 2 * GK_H; h++) {
-            float* v = ct + h * GDH;
-            const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
-            for (int d = 0; d < GDH; d++) v[d] *= inv;
-        }
-    }, T > 1);
+    if (!fused) silu_l2(0, T);
     trace("conv", il, c, CH, T);
     if (s.spec.on) {
         s.spec.c[il].assign(c, c + (size_t)T * CH);
@@ -1565,36 +1880,13 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         s.spec.ssm[il].resize(s.ssm[il].size());
     }
     sp.lap("gd_silu_l2");
-
-    // the delta rule, one v head per work item
-    float* const o = s.buf(state::SC_O, (size_t)T * GVD);
-    auto vhead = [&](int j) {
-        const size_t h = (size_t)j * GDH * GDH;
-        float* S = s.ssm[il].data() + h;
-        if (s.spec.on) {   // the state stays: the head works on the pass's copy
-            float* Sp = s.spec.ssm[il].data() + h;
-            std::memcpy(Sp, S, (size_t)GDH * GDH * sizeof(float));
-            S = Sp;
-        }
-        delta_head(L, j, S, c, al.data(), be.data(), T, o);
-    };
-    if (T > 1) par_for(GV_H, vhead);
-    else {
-        #pragma omp parallel for schedule(static) num_threads(DECODE_THREADS)
-        for (int j = 0; j < GV_H; j++) vhead(j);
-    }
+    delta(0, T, fused);
     trace("delta", il, o, GVD, T);
     sp.lap("gd_delta");
-    // rms(o) * ssm_norm * sigmoid(z), then the output projection
-    par_for((int64_t)T * GV_H, [&](int64_t i) {
-        float* ot = o + i * GDH;
-        const float* zt = z + i * GDH;
-        rms_norm(ot, ot, L.ssm_norm, GDH);
-        for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(zt[d]);
-    }, T > 1);
+    if (!fused) gate(0, T);
     sp.lap("gd_gate");
     if (bk || mm)
-        decode_mm("out_proj", il, [&](float* p) { bk ? bk->out_proj(il, o, p) : mm->out_proj(il, o, T, p); },
+        decode_mm("out_proj", il, [&](float* p) { bk ? bk->out_proj(il, o, p) : proj_mm(mm, true, il, o, T, p, D, {L.ssm_out}); },
                   {{L.ssm_out, o, 0}}, out, D, T);
     else qmm1(L.ssm_out, o, T, out);
     sp.lap("gd_out");
@@ -1602,18 +1894,49 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
 
 /// \brief the router: top[t][k] = the top 8 experts of token t, topw their renormalized softmax weights
 void route(const layer_weights& L, const float* x, int T, int* top, float* topw) {
-    // logits[t][e] = sum_d x[t][d] router[d][e]
+    // logits[t][e] = sum_d x[t][d] router[d][e]. A pass of many tokens: RB tokens x 64 experts at a time, every router
+    // row read and widened once for the RB tokens (the same sums, d in order; Q4M_ROUTE_BLK=0: token by token)
+    constexpr int RB = 4, EB = 4;   // tokens, 16-expert vectors
+    static const bool blk = [] { const char* e = std::getenv("Q4M_ROUTE_BLK"); return !e || std::atoi(e) != 0; }();
+    std::vector<float> lgs(blk && T >= 2 * RB ? (size_t)T * NE : 0);
+    // parts: a block of RB tokens x a block of EB vectors (Q4M_ROUTE_SPLIT=0: a part per token block, every expert)
+    static const bool split = [] { const char* e = std::getenv("Q4M_ROUTE_SPLIT"); return !e || std::atoi(e) != 0; }();
+    constexpr int NEB = NE / 16 / EB;
+    if (!lgs.empty())
+        par_for((T + RB - 1) / RB * (split ? NEB : 1), [&](int p) {
+            const int b = split ? p / NEB : p, t0 = b * RB, nt = std::min(RB, T - t0);
+            const int e_lo = split ? p % NEB * EB : 0, e_hi = split ? e_lo + EB : NE / 16;
+            for (int e0 = e_lo; e0 < e_hi; e0 += EB) {
+                __m512 acc[RB][EB];
+                for (int i = 0; i < RB; i++)
+                    for (int e = 0; e < EB; e++) acc[i][e] = _mm512_setzero_ps();
+                for (int d = 0; d < D; d++) {
+                    const u16* r = L.router + (size_t)d * NE + e0 * 16;
+                    __m512 rv[EB];
+                    for (int e = 0; e < EB; e++) rv[e] = load_bf16x16(r + e * 16);
+                    for (int i = 0; i < RB; i++) {
+                        const __m512 xv = _mm512_set1_ps(x[(size_t)(t0 + std::min(i, nt - 1)) * D + d]);
+                        for (int e = 0; e < EB; e++) acc[i][e] = _mm512_fmadd_ps(xv, rv[e], acc[i][e]);
+                    }
+                }
+                for (int i = 0; i < nt; i++)
+                    for (int e = 0; e < EB; e++) _mm512_storeu_ps(&lgs[(size_t)(t0 + i) * NE + (e0 + e) * 16], acc[i][e]);
+            }
+        });
     par_for(T, [&](int t) {
-        __m512 acc[NE / 16];
-        for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_setzero_ps();
-        const float* xt = x + (size_t)t * D;
-        for (int d = 0; d < D; d++) {
-            const __m512 xv = _mm512_set1_ps(xt[d]);
-            const u16* r = L.router + (size_t)d * NE;
-            for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_fmadd_ps(xv, load_bf16x16(r + e * 16), acc[e]);
-        }
         float lg[NE];
-        for (int e = 0; e < NE / 16; e++) _mm512_storeu_ps(lg + e * 16, acc[e]);
+        if (!lgs.empty()) std::memcpy(lg, &lgs[(size_t)t * NE], sizeof(lg));
+        else {
+            __m512 acc[NE / 16];
+            for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_setzero_ps();
+            const float* xt = x + (size_t)t * D;
+            for (int d = 0; d < D; d++) {
+                const __m512 xv = _mm512_set1_ps(xt[d]);
+                const u16* r = L.router + (size_t)d * NE;
+                for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_fmadd_ps(xv, load_bf16x16(r + e * 16), acc[e]);
+            }
+            for (int e = 0; e < NE / 16; e++) _mm512_storeu_ps(lg + e * 16, acc[e]);
+        }
         float mx = lg[0];
         for (int e = 1; e < NE; e++) mx = std::max(mx, lg[e]);
         float p[NE], sum = 0.0f;
@@ -1661,6 +1984,7 @@ void moe_block(const layer_weights& L, int il, const float* x, int T, float* out
     sp.start();
     std::vector<int> top((size_t)T * TOPK);
     std::vector<float> topw((size_t)T * TOPK);
+    if (mm) mm->moe_begin(il, x, T);   // the shared expert runs while the host routes
     route(L, x, T, top.data(), topw.data());
     sp.lap("moe_route");
     if (T == 8 && std::getenv("Q4M_ROUTE_STATS")) {  // distinct experts of an 8-token pass, per layer
@@ -1799,6 +2123,37 @@ struct host_prof {
 
 void qmm_host(const qmat& w, const float* x, int T, float* y, int ldy) { qmm({{w, x, w.K, T, y, ldy}}); }
 
+void argmax_rows(const float* l, int rows, int n, int* out) {
+    // P parts per row: each part's maximum and its first index, then the parts in order (a later part wins only above)
+    constexpr int P = 4;
+    const int part = (n / P + 15) & ~15;
+    std::vector<float> pm((size_t)rows * P);
+    std::vector<int> pi((size_t)rows * P);
+    par_dynamic((int64_t)rows * P, [&](int64_t i, int) {
+        const float* r = l + (size_t)(i / P) * n;
+        const int b = (int)(i % P) * part, e = std::min(n, b + part);
+        float m = std::numeric_limits<float>::lowest();
+        int j = b;
+        __m512 mv = _mm512_set1_ps(m);
+        for (; j + 16 <= e; j += 16) mv = _mm512_max_ps(mv, _mm512_loadu_ps(r + j));
+        m = _mm512_reduce_max_ps(mv);
+        for (; j < e; j++) m = std::max(m, r[j]);
+        int at = b;
+        for (j = b; j + 16 <= e; j += 16)
+            if (const __mmask16 k = _mm512_cmp_ps_mask(_mm512_loadu_ps(r + j), _mm512_set1_ps(m), _CMP_EQ_OQ)) { at = j + std::countr_zero((unsigned)k); break; }
+        if (j + 16 > e)
+            for (at = j; at < e && r[at] != m; at++) {}
+        pm[i] = b < e ? m : std::numeric_limits<float>::lowest();
+        pi[i] = b < e ? at : n;
+    });
+    for (int t = 0; t < rows; t++) {
+        int best = t * P;
+        for (int p = 1; p < P; p++)
+            if (pm[(size_t)t * P + p] > pm[best]) best = t * P + p;
+        out[t] = pi[best];
+    }
+}
+
 void model::spec_begin() { s_->spec.armed = true; }
 
 void model::spec_commit(int keep) {
@@ -1896,8 +2251,10 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
     if (mm) mm->begin();
     // a decode pass: the PLE products on the side thread during layer 0 (1K decode: 0.73 ms per token off the host
     // path); a pass that throws waits for its side job (these or gdn_block's) before the ids go away
+    // and a pass on the NPU's products too (2K prefill: ~135 ms beside layer 0; Q4M_PLE_SIDE_PF=0: inline)
     static const bool side_off = std::getenv("Q4M_PLE_SIDE") && std::atoi(std::getenv("Q4M_PLE_SIDE")) == 0;
-    const bool posted = be && PLE_LAYER > 0 && !side_off;
+    static const bool side_pf_off = std::getenv("Q4M_PLE_SIDE_PF") && std::atoi(std::getenv("Q4M_PLE_SIDE_PF")) == 0;
+    const bool posted = (be || (mm && !side_pf_off)) && PLE_LAYER > 0 && !side_off;
     struct side_guard {
         state* s;
         ~side_guard() {
@@ -1919,14 +2276,28 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         }
     } scratch_guard{any_host_moe};
     if (posted) s.side.post([&] { ple_products(w.layer[PLE_LAYER], *ple_, s, ids, T); });
+    // a pass of several tokens (Q4M_COMB_FUSE=0: off): each hc_combine runs inside the next mixer's norm sweep (pend:
+    // the output it adds, with inj's weights)
+    static const bool comb_fuse = !(std::getenv("Q4M_COMB_FUSE") && std::atoi(std::getenv("Q4M_COMB_FUSE")) == 0);
+    const bool cf = comb_fuse && T > 1 && std::getenv("Q4M_TRACE") == nullptr;
+    const float* pend = nullptr;
+    auto combine = [&] {
+        if (cf) pend = out;
+        else hc_combine(res, out, inj.data(), T);
+    };
+    auto take = [&] { return std::exchange(pend, nullptr); };
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];
         if (il == PLE_LAYER) {
+            if (const float* p = take()) hc_combine(res, p, inj.data(), T);
             ple_block(L, *ple_, s, ids, T, res, posted);
             tr("ple", il, res, HCD);
             lap(host_prof::PLE);
         }
-        hc_mix(s, L.hc_attn, res, T, x, inj.data(), il, false, be, mm);
+        {
+            const float* p = take();
+            hc_mix(s, L.hc_attn, res, T, x, inj.data(), il, false, be, mm, p, p ? inj.data() : nullptr);
+        }
         // DFlash2 taps: the hidden state of layer TAP_LAYERS[k] is the next layer's learned attention mix of the 4 streams
         // (the mean of the streams loses about 30% of the acceptance length)
         if (tap_)
@@ -1941,20 +2312,26 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         else gdn_block(L, il, s, x, T, out, be, mm);
         tr(is_attn(il) ? "attn" : "gdn", il, out, D);
         lap(host_prof::MIXER);
-        hc_combine(res, out, inj.data(), T);
+        combine();
         tr("res_a", il, res, HCD);
         lap(host_prof::COMB_A);
-        hc_mix(s, L.hc_ffn, res, T, x, inj.data(), il, true, be, mm);
+        {
+            const float* p = take();
+            hc_mix(s, L.hc_ffn, res, T, x, inj.data(), il, true, be, mm, p, p ? inj.data() : nullptr);
+        }
         tr("mix_f", il, x, D);
         lap(host_prof::MIX_F);
         moe_block(L, il, x, T, out, be, mm, imatrix_.get(), collect_im);
         tr("moe", il, out, D);
         lap(host_prof::MOE);
-        hc_combine(res, out, inj.data(), T);
+        combine();
         tr("res", il, res, HCD);
         lap(host_prof::COMB_F);
     }
-    hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm);
+    {
+        const float* p = take();
+        hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm, p, p ? inj.data() : nullptr);
+    }
     // the verify's last product: end its resident run, as a decode token does (a run left polling through the host's
     // draft and the server's work between cycles outlived the driver's wait on Windows)
     if (vb_ && mm == vb_) vb_->idle();
@@ -1968,6 +2345,15 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
 void model::lm_head(const float* head, int T, float* logits) const {
     if (be_ && T == 1) {
         decode_mm("lm_head", NL, [&](float* y) { be_->lm_head(head, y); }, {{w_->lm_head, head, 0}}, logits, VOCAB);
+        return;
+    }
+    // a verify's or a draft's rows: the device's part (a prefix of each of its channels' rows) beside the host's
+    std::vector<std::pair<int, int>> hr;
+    if (vb_ && T <= 8 && vb_->lm_begin(head, T, hr)) {
+        std::vector<mm_job> jobs;
+        for (const auto& [r0, r1] : hr) jobs.push_back({w_->lm_head.rows(r0 / QROWS, r1 - r0), head, D, T, logits + r0, VOCAB});
+        qmm(jobs);
+        vb_->lm_end(T, logits);
         return;
     }
     qmm1(w_->lm_head, head, T, logits);

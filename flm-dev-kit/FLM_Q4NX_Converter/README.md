@@ -165,6 +165,27 @@ python convert.py -i Qwen3.5-9B-Uncensored-HauhauCS-Aggressive-Q4_K_M.gguf -o un
 
 Here, **`-f qwen3.5-9B`** tells the converter to use the Qwen 3.5 9B architecture, since the GGUF metadata from the community model may not be detected correctly.
 
+## Whisper (HF safetensors, no GGUF)
+
+Whisper packages are built straight from the Hugging Face checkpoint by `package_whisper.py`; `convert.py` is not used.
+
+```bash
+python package_whisper.py --hf <whisper-hf-folder> --out <Name>-NPU2 --flm-version <x.y.z>
+```
+
+It writes `model.q4nx`, `config.json`, `tokenizer.json` and `tokenizer_config.json`. In `model.q4nx` every
+`nn.Linear` weight of the encoder and decoder layers, plus `lm_head.weight` (quantized from the tied token
+embedding), is a Q4_1 block of 32 rows x 128 columns (bf16 scales and mins per 32 inputs, two 16-row nibble
+planes, 2560 bytes, the `_pack_q4nx` layout with `parallel_size` 16). Everything else stays bf16 under its HF
+name. `embed_tokens` is zero-padded to a multiple of 32 rows and the encoder positions to 1536 rows. All
+dimensions come from `config.json`.
+
+- `--quant minmax` (default): ggml Q4_1, min/max per 32 weights, scale and min rounded to fp16 and then bf16.
+- `--quant refined`: `q4nx/q41_npu.py` `quantize_q41` (bf16 scale/min chosen first, least-squares refit).
+- `--tables q41`: round `embed_tokens` and both `embed_positions` through Q4_1 as well. With `--quant minmax`
+  this rebuilds the published `Whisper-V3-Turbo-NPU2` `model.q4nx` byte for byte from `openai/whisper-large-v3-turbo`.
+  The default `--tables bf16` keeps them in plain bf16.
+
 
 ## Step-by-Step Converting and Registering Custom FLM Models
 
@@ -816,6 +837,22 @@ end (HF -> llama.cpp `convert_hf_to_gguf.py` -> `llama-quantize` -> `convert.py`
 Notes: a GGUF that carries an MTP block (`nextn_predict_layers` > 0) has it dropped by the Qwen3.5/3.6 converters
 (only the Qwen3.8 converter keeps it, under `model.mtp.*`).  The Qwen3.5/3.6 vision output is written as `model.q4nx`;
 convert it into its own folder (the engine reads it as `vision_weight.q4nx`).
+
+## MiniCPM-V-4.7-1B Q8_0 (`-f minicpm-v-4.7-1b-q80`)
+
+```bash
+python convert.py -i MiniCPM-V-4.7-1B-BF16.gguf -o out/ -f minicpm-v-4.7-1b-q80   # BF16 GGUF, no llama-quantize
+```
+
+- Source: the same BF16 GGUF as `-f minicpm-v-4.7-1b-bf16`. `MiniCPM_V_1B_Q80` (`q4nx/models/minicpm_v_q80.py`) lets
+  the bf16 converter build every tensor, then quantizes the ones `configs/minicpm_v_1b_q80.json` marks `Q8_0`: every
+  language Linear (q incl. gate, k, v, o, z, qkv, ssm_out, up, gate, down) and `lm_head` (zero-padded to 248,320 rows).
+  The embedding, norms, ssm_a/dt/conv1d and ssm_alpha/beta (+ `.bf16` twins) are byte-identical to the bf16 package.
+- Quantizer (not gguf-py `quantize`): per 32 weights `d = bf16(amax / 127)` first, then `q = round_half_even(w / d)`
+  clamped to +-127; an all-zero group is d = 0, q = 0. The int8 values are computed against the stored bf16 scale.
+- Layout: I8 `[rows/32, cols/256, 8704]`, one `q80_block_t` per 32 x 256 chunk: 256 bf16 scales `scales[g*32 + r]`,
+  then 8,192 int8 `qs[c*32 + r]` (column major). The lm_head uses the same blocks.
+- `-f minicpm-v-4.7-1b-q80` is the only way in: auto-detection still maps this GGUF to the Q4 `MINICPM_V_1B`.
 
 ## Known Issues
 - The converter outputs either Q4_0 or Q4_1 quantization format based on the setting in config files for each model. Input GGUF files can use other quantization formats — the converter will dequantize and re-quantize automatically, though this may introduce additional quantization error.

@@ -1,12 +1,13 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-"""Fail the build unless the dq op's memtile configuration is what the host's re-arm assumes.
+"""Fail the build unless the dq / dqx ops' memtile configuration is what the host's re-arm assumes.
 
 rtm_rearm (host/overlay_host.hpp) rewrites the lengths of the memtile x / y
 descriptors for a dispatch of m rows per core row and the GLU, then puts them
 back to m = 128; it does so by descriptor id, lock id and channel. This checks
-those ids and values in the generated op table (the dq op as the switch loads it).
+those ids and values in the generated op table (each op as the switch loads it).
+dqx differs only in its x lengths (bfp16 A tiles: 9 bytes per 8 k instead of 16).
 
     python3 check_memtile_bds.py host/op_configs.hpp
 """
@@ -14,8 +15,10 @@ import re
 import sys
 
 M = 128
-# descriptor ids -> word 0 (length) at m = 128
-LENGTHS = [((0, 1), M * 256), ((2, 3, 4, 5), M * 128), ((6, 7, 8, 9, 24, 25, 26, 27), M * 32), ((28, 29), M * 128)]
+# op -> descriptor ids -> word 0 (length) at m = 128
+Y_LENGTHS = [((6, 7, 8, 9, 24, 25, 26, 27), M * 32), ((28, 29), M * 128)]
+LENGTHS = {"dq": [((0, 1), M * 256), ((2, 3, 4, 5), M * 128)] + Y_LENGTHS,
+           "dqx": [((0, 1), M * 144), ((2, 3, 4, 5), M * 72)] + Y_LENGTHS}
 Y_S2MM, Y_MM2S = (6, 7, 8, 9, 24, 25, 26, 27), (28, 29)
 # channel start queue register -> start descriptor
 STARTS = {0xA0604: 0, 0xA060C: 24, 0xA0614: 6, 0xA061C: 26, 0xA0624: 8, 0xA0634: 2, 0xA063C: 28}
@@ -23,9 +26,8 @@ STARTS = {0xA0604: 0, 0xA060C: 24, 0xA0614: 6, 0xA061C: 26, 0xA0624: 8, 0xA0634:
 LOCKS = {0: 2, 1: 0, 2: 0, 3: 0, 4: 0, 5: 4, 6: 4, 7: 0, 8: 0}
 
 
-def main(path):
-    src = open(path).read()
-    start = src.index("inline const op_config op_dq")
+def check(src, op):
+    start = src.index(f"inline const op_config op_{op} ")
     end = src.find("inline const op_config", start + 1)
     dq = src[start:end if end >= 0 else len(src)]
     bds, locks, starts = {}, {}, {}
@@ -45,7 +47,7 @@ def main(path):
     if len(cols) != 8:
         errors.append(f"memtile columns {cols}, want 8")
     for col in cols:
-        for ids, want in LENGTHS:
+        for ids, want in LENGTHS[op]:
             for b in ids:
                 d = bds.get((col, b))
                 if d is None or d[0] != want:
@@ -65,11 +67,16 @@ def main(path):
             if locks.get((col, lk)) != v:
                 errors.append(f"col {col} lock {lk}: {locks.get((col, lk))}, want {v}")
     for e in errors:
-        print("check_memtile_bds:", e)
+        print(f"check_memtile_bds: {op}:", e)
     if errors:
         return 1
-    print(f"check_memtile_bds: {len(cols)} memtiles: descriptors, channel starts and locks as rtm_rearm assumes")
+    print(f"check_memtile_bds: {op}: {len(cols)} memtiles: descriptors, channel starts and locks as rtm_rearm assumes")
     return 0
+
+
+def main(path):
+    src = open(path).read()
+    return max(check(src, op) for op in LENGTHS)
 
 
 if __name__ == "__main__":

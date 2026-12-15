@@ -372,8 +372,8 @@ int qwen4_moe_npu::Impl::sync_drafter(int pos) {
 bool qwen4_moe_npu::Impl::guard_allows() const {
     const spec_guard_t& g = this->guard;
     if (g.off) return true;
-    // A cycle that commits n tokens pays off when n * t_plain > t_cycle: a plain step is about 67 ms and a cycle about
-    // 176 ms (draft 18, verify 155, commit 3), so the break-even is GUARD_BREAK_EVEN tokens per cycle. The costs are fixed,
+    // A cycle that commits n tokens pays off when n * t_plain > t_cycle: a plain step is about 68 ms and a cycle about
+    // 127 ms, so the break-even is GUARD_BREAK_EVEN tokens per cycle. The costs are fixed,
     // not measured, so the guard's choices (and with them greedy text: the verify rows round differently from a plain
     // step) depend on the tokens alone, never on timing. The running mean of the tokens per cycle (reset per prompt,
     // optimistic start) decides, 5% below break-even tolerated since a cycle's count is very noisy (1..8). Every 48
@@ -411,6 +411,12 @@ void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
         this->df->draft(pos, last_token, this->df_anchor_emb.data(), this->df_mask_emb.data(),
                         [&m](const float* hn, int T, float* lg) { m.lm_head(hn, T, lg); }, blk + 1);
         t2 = clk::now();
+    } catch (const npu_error& e) {
+        // the draft's lm_head shares the verify's device run: as a verify that failed
+        this->df_broken = true;
+        this->drop_backends(e.what());
+        this->sc.declines++;
+        return;
     } catch (const std::exception& e) {
         // the target is untouched; a drafter that failed is not used again
         header_print_r("WARNING", std::string("qwen4_moe: the DFlash2 drafter failed (") + e.what() + "): decoding one token at a time");
@@ -440,7 +446,15 @@ void qwen4_moe_npu::Impl::speculate_cycle(int last_token, int max_draft, std::ve
     }
     const auto t3 = clk::now();
     // row j's token (argmax, or the chooser's) against draft j + 1: the agreeing prefix plus the first differing token
-    auto argmax = [](const float* l) { return (int)(std::max_element(l, l + VOCAB) - l); };
+    // Q4M_ARGMAX_PAR=0: each row's argmax on this thread, when its turn comes
+    static const bool am_par = !std::getenv("Q4M_ARGMAX_PAR") || std::atoi(std::getenv("Q4M_ARGMAX_PAR")) != 0;
+    int am[BLOCK];
+    std::fill_n(am, BLOCK, -1);
+    if (am_par && !this->spec_chooser) q4m::argmax_rows(this->spec_logits.data(), k + 1, VOCAB, am);
+    auto argmax = [&am, this](const float* l) {
+        const int j = (int)((l - this->spec_logits.data()) / VOCAB);
+        return am[j] >= 0 ? am[j] : (int)(std::max_element(l, l + VOCAB) - l);
+    };
     auto is_stop = [this](int t) {
         return std::find(this->stop_tokens.begin(), this->stop_tokens.end(), t) != this->stop_tokens.end();
     };

@@ -116,8 +116,16 @@ endif()
 # found and loaded when such a model is first loaded.
 option(FLM_ENABLE_OGA_HIPEP
        "Add the oga-hipep backend: OGA models on the GPU through an installed hip-ep" OFF)
-if(FLM_ENABLE_OGA_HIPEP AND (NOT WIN32 OR FLM_USE_HRX))
-    message(FATAL_ERROR "FLM_ENABLE_OGA_HIPEP is supported only on Windows XRT builds (FLM_USE_HRX=OFF)")
+if(FLM_ENABLE_OGA_HIPEP AND FLM_USE_HRX)
+    message(FATAL_ERROR "FLM_ENABLE_OGA_HIPEP is supported only on XRT builds (FLM_USE_HRX=OFF), on Windows and Linux")
+endif()
+
+# OFF = text-only build: no audio decoders (opus/ogg/vorbis, dr_libs), no FFT (pocketfft), no Whisper,
+# Qwen3-ASR, Cohere Transcribe or Parakeet-TDT engine and no run-time FFmpeg loading. Text and image models keep
+# working; Gemma 4 and Qwen3.5-Omni lose only their audio input. The sources see FLM_NO_AUDIO.
+option(FLM_ENABLE_AUDIO "Build audio input: audio decoders, Whisper, Qwen3-ASR, Cohere Transcribe and Parakeet-TDT, audio for Gemma 4 / Qwen3.5-Omni" ON)
+if(NOT FLM_ENABLE_AUDIO)
+    message(STATUS "FLM audio: OFF (text-only build)")
 endif()
 
 if(FLM_USE_HRX)
@@ -232,7 +240,9 @@ add_subdirectory(${CMAKE_SOURCE_DIR}/../third_party/tokenizers-cpp
 # JPEG/PNG decoding for ImageReader: static libjpeg-turbo + vendored lodepng.
 include(${CMAKE_SOURCE_DIR}/cmake/FlmImageCodecs.cmake)
 # Audio decoding for AudioReader: static libopus/libogg/libvorbis + vendored dr_libs.
-include(${CMAKE_SOURCE_DIR}/cmake/FlmAudioCodecs.cmake)
+if(FLM_ENABLE_AUDIO)
+    include(${CMAKE_SOURCE_DIR}/cmake/FlmAudioCodecs.cmake)
+endif()
 
 # ———————————————————————————————————————————————
 # xgrammar: the grammar engine behind constrained decoding (tool_choice,
@@ -248,36 +258,24 @@ file(GLOB SOURCES "src/*.cpp" "runner/*.cpp" "common/*.cpp" "common/*/*.cpp" "se
 file(GLOB HEADERS "include/*.hpp" "runner/*.hpp" "common/*.hpp" "common/*/*.hpp" "server/*.hpp" "pull/*.hpp")
 list(FILTER SOURCES EXCLUDE REGEX ".*/common/core/.*\\.cpp$")
 list(FILTER SOURCES EXCLUDE REGEX ".*/common/oga/.*\\.cpp$")
+list(FILTER SOURCES EXCLUDE REGEX ".*/common/AutoModel/audio_input_disabled\\.cpp$")
+if(NOT FLM_ENABLE_AUDIO)
+    list(FILTER SOURCES EXCLUDE REGEX ".*/common/(audio|audio_process_utils|whisper|cohere_asr|parakeet_tdt)/.*\\.cpp$")
+    list(FILTER SOURCES EXCLUDE REGEX ".*/common/AutoModel/modeling_[a-z0-9_]*_audio\\.cpp$")
+    list(FILTER SOURCES EXCLUDE REGEX ".*/common/AutoModel/modeling_qwen3_asr[a-z_]*\\.cpp$")
+    list(APPEND SOURCES "${CMAKE_SOURCE_DIR}/common/AutoModel/audio_input_disabled.cpp")
+endif()
 
 # Model sources live two levels deeper than the globs above reach. Only the core
 # half exists as loose sources; it is built separately, below.
 
-# Exclude files that depend on missing libraries for Linux
 if(NOT WIN32)
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_gemma3\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_gemma3_image\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_gemma3_text\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_gpt_oss\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_lfm2\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_phi4\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_qwen2\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_qwen3\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_qwen3vl\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_qwen3vl_image\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_whisper\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_whisper_audio\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*modeling_gemma_embedding\\.cpp$")
-    # list(FILTER SOURCES EXCLUDE REGEX ".*auto_embedding_model\\.cpp$")
-
     set_source_files_properties(
         ${CMAKE_SOURCE_DIR}/common/image_process_utils/imageprocAVX512.cpp
         ${CMAKE_SOURCE_DIR}/common/audio_process_utils/audioprocAVX512.cpp
         PROPERTIES
         COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mavx512vl;-mavx512bw;-mfma"
     )
-
-    # Define a macro to indicate limited model support on Linux
-    # add_compile_definitions(FASTFLOWLM_LINUX_LIMITED_MODELS=1)
 else()
     # Windows cl and clang-cl need the ISA named on these files, and clang-cl
     # ignores the GCC -m flags.
@@ -293,6 +291,9 @@ endif()
 add_executable(flm ${SOURCES} ${HEADERS})
 if(WIN32)
     target_link_libraries(flm PRIVATE pdh)
+endif()
+if(NOT FLM_ENABLE_AUDIO)
+    target_compile_definitions(flm PRIVATE FLM_NO_AUDIO=1)
 endif()
 
 if(FLM_ENABLE_CORE)
@@ -344,14 +345,22 @@ if(FLM_ENABLE_CORE)
 endif()
 
 if(FLM_ENABLE_OGA_HIPEP)
+    # Each installer file compiles only on its own platform (Windows: oga_runtime_install.cpp,
+    # Linux: oga_runtime_install_linux.cpp), so both are listed here.
     target_sources(flm PRIVATE
         "${CMAKE_SOURCE_DIR}/common/oga/oga_api.cpp"
         "${CMAKE_SOURCE_DIR}/common/oga/oga_runtime_install.cpp"
+        "${CMAKE_SOURCE_DIR}/common/oga/oga_runtime_install_linux.cpp"
         "${CMAKE_SOURCE_DIR}/common/oga/oga_engine.cpp"
         "${CMAKE_SOURCE_DIR}/common/oga/oga_hipep_backend.cpp")
     target_compile_definitions(flm PRIVATE FLM_ENABLE_OGA_HIPEP=1)
-    # version.lib: the hip-ep package is checked by onnxruntime-genai.dll's file version.
-    target_link_libraries(flm PRIVATE version)
+    if(WIN32)
+        # version.lib: the hip-ep package is checked by onnxruntime-genai.dll's file version.
+        target_link_libraries(flm PRIVATE version)
+    else()
+        # dlopen/dlsym load the hip-ep package's shared libraries.
+        target_link_libraries(flm PRIVATE ${CMAKE_DL_LIBS})
+    endif()
 endif()
 
 # ———————————————————————————————————————————————
@@ -603,6 +612,7 @@ set(FLM_ENGINE_LINK_LIBS
     qwen2_npu
     qwen2vl_npu
     qwen3_npu
+    qwen3_rerank_npu
     qwen3vl_npu
 )
 
@@ -614,11 +624,13 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     minicpm_ocr_npu
     minicpm_v_4_7_moe_npu
     minicpm_v_4_7_bf16_npu
+    minicpm_v_4_7_q80_npu
     qwen3_5_omni_npu
     qwen3_6_moe_npu
     qwen3_8mtp_npu
     qwen3_asr_npu
     cohere_asr_npu
+    parakeet_tdt_npu
     gemma_npu
     gemma_text_npu
     gemma4e_npu
@@ -642,7 +654,12 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     inkling2_npu
     minicpm5_moe_npu
     qwen4_moe_npu
+    d1o_npu
 )
+
+if(NOT FLM_ENABLE_AUDIO)
+    list(REMOVE_ITEM FLM_ENGINE_LINK_LIBS qwen3_asr_npu whisper_npu cohere_asr_npu parakeet_tdt_npu)
+endif()
 
 # The d3 decision engine (--decision d3:lite). Linked where its library is vendored; elsewhere
 # (a Windows build before d3_npu.dll ships) AutoDecisionModel compiles without the engine and
@@ -683,7 +700,12 @@ endif()
 # dependency); ON by default (the engine runs videos). A machine without the FFmpeg libraries keeps the
 # frame-list input and answers encoded videos with a clear 422; -DFLM_VIDEO_FFMPEG=OFF leaves the decoder out.
 option(FLM_VIDEO_FFMPEG "Load FFmpeg (libavformat/libavcodec/libswscale) at run time to decode video inputs" ON)
-if(FLM_VIDEO_FFMPEG)
+set(_flm_video_ffmpeg ${FLM_VIDEO_FFMPEG})
+if(NOT FLM_ENABLE_AUDIO AND _flm_video_ffmpeg)
+    message(STATUS "FLM_VIDEO_FFMPEG: OFF in a text-only build (FLM_ENABLE_AUDIO=OFF)")
+    set(_flm_video_ffmpeg OFF)
+endif()
+if(_flm_video_ffmpeg)
     target_link_libraries(flm PRIVATE ${CMAKE_DL_LIBS})
     # AutoDecisionModel installs the video loader (plain questions about videos in the state; D3_VIDEO=0 turns it off)
     target_compile_definitions(flm PRIVATE FLM_D3_VIDEO=1)
@@ -694,7 +716,8 @@ endif()
 # Link your custom libraries (these may still be DLLs if no static versions available)
 target_link_libraries(flm PRIVATE flm_xgrammar)
 
-if(FLM_ENABLE_OGA_HIPEP)
+if(FLM_ENABLE_OGA_HIPEP AND WIN32)
+    # MSVC-only delay-load of the engine DLLs. Linux loads hip-ep at run time with dlopen.
     # Prebuilt engines export STL data that cannot be delay-loaded. Resolve it
     # from the MSVC runtime before searching those import libraries.
     target_link_libraries(flm PRIVATE "$<IF:$<CONFIG:Debug>,msvcprtd,msvcprt>" delayimp)
@@ -826,7 +849,10 @@ endif()
 target_link_libraries(flm PRIVATE
     tokenizers_cpp
 )
-target_link_libraries(flm PRIVATE flm_image_codecs flm_audio_codecs)
+target_link_libraries(flm PRIVATE flm_image_codecs)
+if(FLM_ENABLE_AUDIO)
+    target_link_libraries(flm PRIVATE flm_audio_codecs)
+endif()
 
 if(WIN32)
     target_link_libraries(flm PRIVATE
@@ -901,6 +927,9 @@ else()
     endif()
 
     file(GLOB so_libs "${FLM_ENGINE_LIB_DIR}/*.so*")
+    if(NOT FLM_ENABLE_AUDIO)
+        list(FILTER so_libs EXCLUDE REGEX "/lib(whisper_npu|qwen3_asr_npu|cohere_asr_npu|parakeet_tdt_npu)\\.so[^/]*$")
+    endif()
     # Installed from the glob unless a source build supersedes one of them. The
     # name still has to reach _flm_engine_names below, so filter a copy.
     set(_flm_prebuilt_libs ${so_libs})
@@ -1191,4 +1220,9 @@ install(FILES
 
 # xclbins, which are loaded by shared libraries need to be in location
 # relative to the executable, so we install them relative to the binary.
-install(DIRECTORY xclbins DESTINATION "${FLM_SHARE_DESTINATION}")
+set(_flm_xclbin_excludes "")
+if(NOT FLM_ENABLE_AUDIO)
+    set(_flm_xclbin_excludes PATTERN "Whisper-*" EXCLUDE PATTERN "Confucius4-R2T2-*" EXCLUDE
+        PATTERN "Cohere-Transcribe-*" EXCLUDE PATTERN "Parakeet-TDT-*" EXCLUDE)
+endif()
+install(DIRECTORY xclbins DESTINATION "${FLM_SHARE_DESTINATION}" ${_flm_xclbin_excludes})

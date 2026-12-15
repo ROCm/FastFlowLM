@@ -7,6 +7,7 @@
 
 
 #include "AutoModel/modeling_gemma4e.hpp"
+#include "build_features.hpp"
 #include "chat/chat_gemma4_tools.hpp"
 #include "chat/tool_images.hpp"
 #include "metrices.hpp"
@@ -460,7 +461,8 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     }
     if (audios && !this->accepts_audio) {
         throw ModelRequestError(400, false,
-            "the loaded model does not accept audio input: its catalog entry does not set \"asr\"",
+            flm::kBuildHasAudio ? "the loaded model does not accept audio input: its catalog entry does not set \"asr\""
+                                : flm::kNoAudioMessage,
             "invalid_request_error");
     }
 #if defined(FLM_ENABLE_OGA_HIPEP)

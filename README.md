@@ -6,6 +6,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/NPU-Optimized-red" />
+  <a href="https://rocm.github.io/hip-ep/docs/benchmarks/"><img src="https://img.shields.io/badge/GPU-hip--ep%20benchmarks-red" alt="GPU models and performance on hip-ep" /></a>
 </p>
 
 ## ⚡ FastFlowLM (FLM) — Unlock Ryzen™ AI
@@ -14,12 +15,16 @@
 
 FastFlowLM runs LLMs with **Vision**, **Audio**, **Embedding**, and **MoE** support on AMD Ryzen™ AI, on both the **NPU** and the **iGPU** for full SoC support. Setup takes minutes.
 
+The iGPU path (`oga-hipep`) runs on Windows and on Linux with glibc 2.43 and the libstdc++ of GCC 15 or newer (Ubuntu 26.04 or later); on Linux it needs `libamdhip64-7` and `libhipblaslt1` (or another ROCm that provides `libhipblaslt.so.1`), which the XRT `.deb` recommends.
+
+
 - 🔋 **No discrete GPU needed.** Over 10× more power-efficient than GPU-first stacks, and faster.
 - 🧠 **Long context.** Up to 256k tokens.
 - 🪶 **Tiny and quick to install.** A 17 MB runtime that installs in about 20 seconds.
 - 💻 **Familiar to use.** One command to run a model, built for NPUs from the first line of code.
 - 📦 **Dedicated to Ryzen™ AI.** The only out-of-box runtime built exclusively for Ryzen™ AI, with both NPU and iGPU support.
 - 🔓 **Open NPU backend.** The FLM NPU backend design is now fully open source: engines, NPU kernels and the weight converter are in [`flm-dev-kit/`](./flm-dev-kit/README.md).
+- 📊 **GPU models and performance.** hip-ep is the GPU (iGPU) side of FLM. Check supported GPU models and measured speeds in [`hip-ep-benchmarks`](https://rocm.github.io/hip-ep/docs/benchmarks/).
 
 Your Ryzen™ AI silicon is ready to work. FastFlowLM puts all of it to use.
 
@@ -29,7 +34,7 @@ Your Ryzen™ AI silicon is ready to work. FastFlowLM puts all of it to use.
 
 ## 🔗 Quick Links
 
-  🔽 **[Download](https://github.com/ROCm/FastFlowLM/releases/latest/download/flm-setup.msi)** | 📊 **[Benchmarks](https://fastflowlm.com/docs/benchmarks/)** | 📦 **[Model List](https://fastflowlm.com/docs/models/)**  
+  🔽 **[Download](https://github.com/ROCm/FastFlowLM/releases/latest/download/flm-setup.msi)** | 📊 **[Benchmarks](https://fastflowlm.com/docs/benchmarks/)** | 📦 **[Model List](https://fastflowlm.com/docs/models/)** | 🖥️ **[GPU Benchmarks (hip-ep)](https://rocm.github.io/hip-ep/docs/benchmarks/)**  
 
   🐧 **[Linux Getting Started Guide](./docs/linux-getting-started.md)**
 

@@ -7,17 +7,20 @@
 
 
 #include "AutoModel/modeling_minicpm_v.hpp"
+#include "AutoModel/backend_contract.hpp"
 #include "models/minicpm_v_4_7/flm/aie2p/minicpm_v_4_7_npu.hpp"
 
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 
 
 /************              MiniCPM_V family            **************/
-MiniCPM_V::MiniCPM_V(flm_rt::device* npu_device_inst) : AutoModel(npu_device_inst, "MiniCPM_V") {}
+MiniCPM_V::MiniCPM_V(flm_rt::device* npu_device_inst) : BatchChatModel(npu_device_inst, "MiniCPM_V") {}
 
 void MiniCPM_V::load_model(std::string model_path, json model_info, int default_context_length, bool enable_preemption, const std::string& backend) {
     this->_shared_load_backend(model_path, model_info, default_context_length, enable_preemption, backend);
+    this->_load_vision_geometry();
     this->setup_tokenizer(model_path);
     this->sampler.reset();
 
@@ -40,7 +43,12 @@ void MiniCPM_V::load_model(std::string model_path, json model_info, int default_
     for (size_t i = 0; i < PROFILER_TYPE_NUM; i++) {
         this->profiler_list[i].reset();
     }
-    this->_prefix_attach(this->lm_engine, minicpm_v_4_7_state_api(this->lm_engine), 248056); // 248056 = <|image_pad|>
+    // The OGA engine has no NPU prefix-slot table. Not calling the export also keeps the NPU
+    // engine DLL unloaded, so a host without the NPU driver can run OGA.
+    const flm_state_api* state = this->backend_id() == flm::backend::kOgaHipepBackendId
+                                     ? nullptr
+                                     : minicpm_v_4_7_state_api(this->lm_engine);
+    this->_prefix_attach(this->lm_engine, state, 248056); // 248056 = <|image_pad|>
 }
 
 void MiniCPM_V::setup_tokenizer(std::string model_path) {
@@ -65,11 +73,8 @@ void MiniCPM_V::fail_inference() {
         : "Inference failed; the current conversation was cleared");
 }
 
-bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled) {
-    this->_shared_guard_poisoned();
+bool MiniCPM_V::render_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, rendered_prompt& out) {
     constexpr int image_pad = 248056;
-    // preprocess
-    this->profiler_list[TKOEN_ENCODE_TIME].start();
     std::string templated_text;
     if (input.messages.empty() && input.prompt.empty()) {
         header_print("WARNING", "No messages or prompt provided");
@@ -82,17 +87,33 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
         input.audio_payload_types.clear();
     }
 
+    const bool oga = this->backend_id() == flm::backend::kOgaHipepBackendId;
     // is_vlm is set from config.json's vision_model_weight; without it the engine
     // has no vision tower, so images are dropped here rather than failing there.
-    const bool vlm = this->lm_config && this->lm_config->get<bool>("is_vlm", false);
+    // An OGA package has no such key: its vision model runs when the package
+    // states the preprocessing (_load_vision_geometry).
+    const bool vlm = oga ? this->vision_geometry_.valid()
+                         : this->lm_config && this->lm_config->get<bool>("is_vlm", false);
 
-    // One layout per picture, in prompt order; the payload holds their VIEWS.
-    minicpm_v_image_payload_t image_payload;
+    // One layout per picture, in prompt order; the payload holds their VIEWS:
+    // image_payload for the NPU engine, oga_vision for the OGA one.
+    minicpm_v_image_payload_t& image_payload = out.image_payload;
     image_payload.num_images = 0;
-    std::vector<image_layout> layouts;
+    flm::oga::OgaVisionInput& oga_vision = out.oga_vision;
+    std::vector<image_layout>& layouts = out.layouts;
+    // Without a shared budget, a prompt of many large pictures would be preprocessed whole
+    // before the context check refuses it. On OGA, refuse once the pictures alone pass the context.
+    size_t picture_tokens = 0;
     auto add_chw = [&](image_data_t& chw, int max_slice_nums = 0) {
-        layouts.push_back(this->preprocess_image(chw, image_payload, max_slice_nums));
+        layouts.push_back(this->preprocess_image(chw, image_payload, oga ? &oga_vision : nullptr, max_slice_nums));
         image_reader_.recycle(chw);
+        picture_tokens += (size_t)layouts.back().tokens;
+        if (const size_t cap = this->decode_cap(); oga && picture_tokens >= cap) {
+            throw ModelRequestError(400, false,
+                "Request exceeds the " + std::to_string(cap) + "-token limit of backend '" + this->backend_id() +
+                "': the first " + std::to_string(layouts.size()) + " image(s) alone have " +
+                std::to_string(picture_tokens) + " image tokens");
+        }
         return true;
     };
     auto add_image = [&](const std::string& source, bool base64) {
@@ -173,16 +194,22 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
 
     // Expand each picture's single <|image_pad|> to the processor's placeholder.
     std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
-    std::vector<int> tokens;
+    std::vector<int>& tokens = out.tokens;
     // Each picture's whole placeholder, <image_id> through its last </slice> / </image>: the
     // prompt cache must not split it, and the first prefill chunk must hold it whole.
-    std::vector<prompt_media_t> media;
+    std::vector<prompt_media_t>& media = out.media;
     // Content of each VIEW of the pictures, over the full payload: the slot cache keys on these, and each
     // picture's media hash folds its views so a swapped image of the same geometry is not reused.
-    std::vector<uint64_t> image_hashes;
-    if (!layouts.empty()) {
-        auto* eng = reinterpret_cast<minicpm_v_4_7_npu*>(this->lm_engine);
-        image_hashes = prefix_image_hashes(image_payload, eng->MINICPM_V_PATCH_SIZE, eng->MINICPM_V_TEMPORAL_PATCH_SIZE);
+    std::vector<uint64_t>& image_hashes = out.image_hashes;
+    if (oga) {
+        // as prefix_image_hashes: the view's grid, then its pixels
+        for (const flm::oga::OgaImage& view : oga_vision.images) {
+            const uint64_t seed = 0xcbf29ce484222325ull ^ ((uint64_t)view.grid_h << 32 | (uint64_t)view.grid_w);
+            image_hashes.push_back(prefix_hash_bytes(view.pixels.data(), view.pixels.size() * sizeof(view.pixels[0]), seed));
+        }
+    }
+    else if (!layouts.empty()) {
+        image_hashes = prefix_image_hashes(image_payload, this->vision_geometry_.patch_size, this->vision_geometry_.temporal_patch_size);
     }
     {
         size_t first_view = 0;
@@ -220,6 +247,29 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
             meta_info.error_message = "The prompt has " + std::to_string(picture) + " <|image_pad|> for " + std::to_string(layouts.size()) + " images";
             return false;
         }
+    }
+    return true;
+}
+
+bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::function<bool()> is_cancelled) {
+    this->_shared_guard_poisoned();
+    // preprocess
+    this->profiler_list[TKOEN_ENCODE_TIME].start();
+    rendered_prompt rendered;
+    if (!this->render_prompt(meta_info, input, rendered)) {
+        return false;
+    }
+    const bool oga = this->backend_id() == flm::backend::kOgaHipepBackendId;
+    std::vector<int>& tokens = rendered.tokens;
+    std::vector<prompt_media_t>& media = rendered.media;
+    std::vector<uint64_t>& image_hashes = rendered.image_hashes;
+    std::vector<image_layout>& layouts = rendered.layouts;
+    minicpm_v_image_payload_t& image_payload = rendered.image_payload;
+    flm::oga::OgaVisionInput& oga_vision = rendered.oga_vision;
+
+    if (oga) {
+        // Checked here, before the generation prompt's think tokens are cut from the prefill.
+        this->_shared_validate_capacity(tokens.size(), input.requested_max_new_tokens);
     }
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
@@ -271,7 +321,10 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
             drop_views += (size_t)layouts[i].views;
             drop_values += layouts[i].values;
         }
-        if (drop_pictures > 0) {
+        if (drop_pictures > 0 && oga) {
+            oga_vision.images.erase(oga_vision.images.begin(), oga_vision.images.begin() + drop_views);
+        }
+        else if (drop_pictures > 0) {
             image_payload.images.erase(image_payload.images.begin(), image_payload.images.begin() + drop_views);
             image_payload._data__processed.erase(image_payload._data__processed.begin(),
                                                  image_payload._data__processed.begin() + drop_values);
@@ -284,13 +337,15 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
     // which the canvas m-rope positions too -- not just up to the last pad row.
     // The media spans end there, so media_end is that length past the skip.
     const int first_len_run = (int)plan.media_end;
-    const bool has_images = !image_payload.images.empty();
+    const bool has_images = oga ? !oga_vision.images.empty() : !image_payload.images.empty();
+    void* const payload = !has_images ? nullptr
+                        : oga ? static_cast<void*>(&oga_vision) : static_cast<void*>(&image_payload);
 
-    // The engine prefills this whole span in one go, and the buffer it allocates for it is about 123.5 KB per token,
+    // The NPU engine prefills this whole span in one go, and the buffer it allocates for it is about 123.5 KB per token,
     // which no longer fits a 32-bit size at 2^31 / 123540 = 17382 tokens (measured: 17221 runs, 17.5k fails in
     // xrt::ext::bo, poisoning the request). Refuse it up front, before anything reaches the NPU.
     constexpr int kMaxImagePrefillTokens = 17300;
-    if (has_images && first_len_run > kMaxImagePrefillTokens) {
+    if (!oga && has_images && first_len_run > kMaxImagePrefillTokens) {
         this->_shared_after_inference_failure(false);
         throw ModelRequestError(400, true,
             "The pictures take " + std::to_string(first_len_run) + " prompt tokens; at most " +
@@ -300,14 +355,23 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
 
     // FLM_MINICPM_V_DUMP=<dir>: the payload and the prompt exactly as the engine
     // gets them, for scoring the preprocessing against the HF processor
-    // (pixels.bf16 raw, views.txt "h w" per view, tokens.txt one id per line).
+    // (pixels.bf16 raw, or pixels.f16 on OGA, views.txt "h w" per view, tokens.txt one id per line).
     if (const char* dump = std::getenv("FLM_MINICPM_V_DUMP"); dump && *dump) {
         const std::string dir(dump);
-        std::ofstream(dir + "/pixels.bf16", std::ios::binary)
-            .write(reinterpret_cast<const char*>(image_payload._data__processed.data()),
-                   image_payload._data__processed.size() * sizeof(bf16));
         std::ofstream vf(dir + "/views.txt");
-        for (const auto& v : image_payload.images) vf << v.grid_h << " " << v.grid_w << "\n";
+        if (oga) {
+            std::ofstream pf(dir + "/pixels.f16", std::ios::binary);
+            for (const auto& v : oga_vision.images) {
+                pf.write(reinterpret_cast<const char*>(v.pixels.data()), v.pixels.size() * sizeof(v.pixels[0]));
+                vf << v.grid_h << " " << v.grid_w << "\n";
+            }
+        }
+        else {
+            std::ofstream(dir + "/pixels.bf16", std::ios::binary)
+                .write(reinterpret_cast<const char*>(image_payload._data__processed.data()),
+                       image_payload._data__processed.size() * sizeof(bf16));
+            for (const auto& v : image_payload.images) vf << v.grid_h << " " << v.grid_w << "\n";
+        }
         std::ofstream tf(dir + "/tokens.txt");
         for (int t : tokens) tf << t << "\n";
         header_print("FLM", "dumped the image payload and prompt to " << dir);
@@ -316,7 +380,7 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
     if (slot_mode) {
         try {
             return this->_prefix_insert(this->prefix_cache_, meta_info, tokens, full_tokens, image_hashes, match_len, "<|im_start|>user",
-                                        has_images ? static_cast<void*>(&image_payload) : nullptr, first_len_run, is_cancelled,
+                                        payload, first_len_run, is_cancelled,
                                         input.requested_max_new_tokens);
         } catch (const ModelRequestError&) {
             throw;
@@ -327,7 +391,7 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
 
     bool success = false;
     try {
-        success = this->_shared_insert(meta_info, tokens, is_cancelled, has_images ? &image_payload : nullptr,
+        success = this->_shared_insert(meta_info, tokens, is_cancelled, payload,
                                        has_images ? first_len_run : 0, input.requested_max_new_tokens);
     } catch (const ModelRequestError&) {
         throw;
@@ -384,6 +448,8 @@ std::string MiniCPM_V::decode(chat_meta_info_t& meta_info, int length_limit, std
         if (this->enable_think) this->_force_token(meta_info, think_prefix[i]);
         this->token_history.push_back(think_prefix[i]);
         if (i > 0) this->profiler_list[DECODING_TIME].start();
+        // only the last one's logits are sampled
+        if (i + 1 < think_prefix.size() && this->backend_) this->backend_->skip_next_logits();
         y = this->lm_engine->forward(think_prefix[i]);
         if (i > 0) this->profiler_list[DECODING_TIME].stop(1);
         this->total_tokens++;
@@ -458,6 +524,32 @@ std::string MiniCPM_V::decode(chat_meta_info_t& meta_info, int length_limit, std
         this->print_raw_output(result);
     }
     return result;
+}
+
+bool MiniCPM_V::render_batch_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, batch_prompt& out) {
+    // The pictures stay with the conversation until its batch has run.
+    auto rendered = std::make_shared<rendered_prompt>();
+    if (!this->render_prompt(meta_info, input, *rendered)) {
+        return false;
+    }
+    out.tokens = std::move(rendered->tokens);
+    out.pictures = rendered->layouts.size();
+    // the pictures as insert() gives them to the engine
+    const bool oga = this->backend_id() == flm::backend::kOgaHipepBackendId;
+    const bool has_images = oga ? !rendered->oga_vision.images.empty() : !rendered->image_payload.images.empty();
+    out.payload = !has_images ? nullptr
+                : oga ? static_cast<void*>(&rendered->oga_vision) : static_cast<void*>(&rendered->image_payload);
+    out.payload_owner = std::move(rendered);
+    // The generation prompt ends in "<think>\n" (2 tokens) or, with thinking off, "<think>\n\n</think>\n\n" (4). insert()
+    // holds them back for the next turn's prompt cache; a batch keeps nothing for a next turn and prefills them.
+    out.held_back = this->enable_think ? 2 : 4;
+    if (this->enable_think && out.tokens.size() >= 2) {
+        // Echo the opening tag so the output parser enters reasoning mode.
+        for (size_t i = out.tokens.size() - 2; i < out.tokens.size(); i++) {
+            out.reply_start += this->tokenizer->run_time_decoder(out.tokens[i]);
+        }
+    }
+    return true;
 }
 
 std::string MiniCPM_V::generate_with_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& input, int length_limit, std::ostream& os) {

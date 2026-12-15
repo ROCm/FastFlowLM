@@ -202,14 +202,15 @@ struct round_t {
 };
 
 /// \brief the round of the stacked matrices (rows N, all K columns) at byte w_off: nb and G minimize the streamed
-///        units plus one per group (a group's y and x pass), ties to the larger nb; force_nb > 0: that nb
-round_t plan(int N, int K, size_t w_off, int force_nb = 0) {
+///        units plus one per group (a group's y and x pass), ties to the larger nb; force_nb > 0: that nb; force_S > 0:
+///        at least that many splits
+round_t plan(int N, int K, size_t w_off, int force_nb = 0, int force_S = 0) {
     if (N % 32 || K % 256) throw std::runtime_error("qwen4_moe npu: a dense product of " + std::to_string(N) + " x " + std::to_string(K));
     round_t r;
     r.K = K;
     r.U = N / 16;
     const int cols = K / 256;
-    r.S = (cols + 15) / 16;
+    r.S = std::max((cols + 15) / 16, force_S);
     while (cols % r.S || CH % r.S) r.S++;
     r.nc = cols / r.S;
     const int per = (r.U + r.cps() - 1) / r.cps();
@@ -221,7 +222,7 @@ round_t plan(int N, int K, size_t w_off, int force_nb = 0) {
     r.xu = (X_OFF + r.nc * 512 + UNIT - 1) / UNIT;
     r.w_off = w_off;
     r.w_ch = (size_t)r.G * r.nc * r.nb * UNIT;
-    if (r.S * r.xu * UNIT > (int)R_HDR) throw std::runtime_error("qwen4_moe npu: dense headers overflow");
+    if (!force_S && r.S * r.xu * UNIT > (int)R_HDR) throw std::runtime_error("qwen4_moe npu: dense headers overflow");
     return r;
 }
 
@@ -1087,7 +1088,7 @@ size_t npu_decode::weight_bytes() const { return p_->weight_bytes; }
 
 npu_decode::dense_units npu_decode::units(product p) const {
     const Impl& P = *p_;
-    const round_t* const r[] = {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a};
+    const round_t* const r[] = {&P.hcd_a, &P.hcu_a, &P.hcd_f, &P.hcu_f, &P.shgu, &P.shd, &P.out, &P.in_g, &P.in_a, &P.lmr};
     const round_t& q = *r[p];
     dense_units u;
     u.base = q.w_off;
@@ -1100,7 +1101,26 @@ npu_decode::dense_units npu_decode::units(product p) const {
     return u;
 }
 
-buffer<u8>& npu_decode::dense_buffer(int il) { return il == NL ? *p_->head : *p_->lbo.at(il); }
+npu_decode::dense_units npu_decode::hc_down_split(int S) const {
+    const round_t q = plan(HC_RANK, HCD, 0, 0, S);
+    dense_units u;
+    u.base = 0;
+    u.w_ch = q.w_ch;
+    u.U = q.U;
+    u.S = q.S;
+    u.nc = q.nc;
+    u.nb = q.nb;
+    u.G = q.G;
+    return u;
+}
+
+void npu_decode::pack_hc_down(int S, int il, int mixer, uint8_t* dst) const {
+    const weights& w = *p_->w;
+    const qmat& q = il == NL ? w.hc_head.down : mixer == 1 ? w.layer[il].hc_ffn.down : w.layer[il].hc_attn.down;
+    pack(plan(HC_RANK, HCD, 0, 0, S), {q}, dst, 1.0f / HC);
+}
+
+buffer<u8>& npu_decode::dense_buffer(int il) { return il == NL + 1 ? *p_->lm : il == NL ? *p_->head : *p_->lbo.at(il); }
 buffer<u8>& npu_decode::experts_gate_up(int il) {
     auto& p = p_->gu.at(il);
     if (!p) throw std::runtime_error("qwen4_moe npu: layer " + std::to_string(il) + " routed gate/up experts run on host");

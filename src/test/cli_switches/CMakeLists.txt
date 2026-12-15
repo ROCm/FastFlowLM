@@ -1,4 +1,5 @@
-# CLI switch tests: --think and --tools (on/off, and refused without --model-dir). Builds parse_options from
+# CLI switch tests: --think and --tools (on/off, and refused without --model-dir), --auto-model, --timestamps and
+# its segment lines (runner/segment_printer.hpp, header only). Builds parse_options from
 # utils/vm_args.hpp, which needs Boost program_options. Windows: point BOOST_ROOT at the Boost tree (C:/dev/boost_1_88_0,
 # libraries in stage/lib). Linux: install libboost-program-options-dev.
 cmake_minimum_required(VERSION 3.22)

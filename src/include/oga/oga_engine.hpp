@@ -8,8 +8,10 @@
 #include "oga/oga_api.hpp"
 #include "oga/oga_vision.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,16 +20,31 @@
 
 namespace flm::oga {
 
+/// \brief the tensors a generator's first call gives a package's vision model
+enum class OgaVisionLayout {
+    /// \brief Qwen3.5: pixel_values [patches, patch_values], image_grid_thw [images, 3] and
+    ///        num_image_tokens [images]
+    kPatchRows,
+    /// \brief MiniCPM-V (NaViT): pixel_values [1, channels, patch, patches * patch] with the
+    ///        patches of every image side by side, target_sizes [images, 2] and
+    ///        num_image_tokens [1]
+    kPackedPatches,
+};
+
 /// \brief how a package's prompts carry images
 struct OgaVisionConfig {
     /// \brief the token an image's run is made of, one per merged patch
     int image_token_id = -1;
-    /// \brief the token before each run, which is how OGA finds the images
+    /// \brief kPatchRows: the token before each run, which is how OGA finds the images
+    /// \note A kPackedPatches package has none: OGA puts the features where the image tokens are.
     int vision_start_token_id = -1;
     /// \brief patches merged into one image token, along each side
     std::int64_t spatial_merge_size = 0;
-    /// \brief values in one patch row of pixel_values
+    /// \brief values in one patch row of an OgaImage: channels * temporal patch * patch * patch
     std::int64_t patch_values = 0;
+    OgaVisionLayout layout = OgaVisionLayout::kPatchRows;
+    /// \brief kPackedPatches: the side of a patch, in pixels
+    std::int64_t patch_size = 0;
 };
 
 /// \brief how many generators an engine keeps, one per conversation, and the memory they may take
@@ -42,6 +59,31 @@ struct OgaSlotLimits {
 
 /// \brief how many generators of `max_length` positions fit `limits`: always at least one
 std::size_t SlotsWithin(const OgaSlotLimits& limits, std::uint32_t max_length);
+
+/// \brief one conversation of a batch
+struct OgaBatchRow {
+    /// \brief its whole prompt
+    std::vector<int> ids;
+    /// \brief the images of the runs of image tokens in `ids`, or null when it has none
+    const OgaVisionInput* vision = nullptr;
+};
+
+/// \brief chooses the token a row of a batch goes on with
+/// \param row its index in the batch
+/// \param logits the logits after the row's last token, valid during the call
+/// \param count how many there are: the model's vocabulary
+/// \return the token, or nothing to end the row, which is then asked no more
+using OgaBatchPick = std::function<std::optional<int>(std::size_t row, const float* logits, std::size_t count)>;
+
+/// \brief what a batch took
+struct OgaBatchTimes {
+    /// \brief the prompts: the vision model and the prefill of every row
+    std::chrono::nanoseconds prefill{0};
+    /// \brief everything after the prompts, the picks included
+    std::chrono::nanoseconds decode{0};
+    /// \brief how many times the model ran after the prompts
+    std::size_t steps = 0;
+};
 
 /// \brief convert `count` float32 values to bfloat16 with the same rounding and
 ///        special-value rules as `bf16(float)` (RNE, subnormals flushed to signed
@@ -69,11 +111,14 @@ public:
     ///        pixels: OGA shapes the empty image features of a text prompt by the image batch,
     ///        and with none it drops the batch dimension that a 3-D image_features input needs
     /// \param slots how many generators to keep (SlotsWithin at the current max_length)
+    /// \param batch whether RunBatch may run: stated by whoever builds the engine, for a package
+    ///        a batch was run with. An engine built without it runs one conversation per
+    ///        generator and nothing else, whatever the package looks like.
     OgaEngine(std::shared_ptr<const OgaApi> api, OgaApi::Owned<OgaModel> model,
               std::string display_name, std::uint32_t vocab_size,
               std::uint32_t context_limit, std::uint32_t max_length,
               std::optional<OgaVisionConfig> vision = std::nullopt, bool empty_image_batch = false,
-              OgaSlotLimits slots = {});
+              OgaSlotLimits slots = {}, bool batch = false);
     ~OgaEngine() override;
 
     std::uint32_t max_length() const { return max_length_; }
@@ -118,6 +163,23 @@ public:
     ///        tokens in `ids`, or null when it has none. A staged image prompt
     ///        ignores this and consumes the processor inputs instead.
     buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr) override;
+    /// \brief the most rows RunBatch takes; 0 when the engine runs no batch
+    /// \note It runs none unless it was built for batches (the constructor's `batch`), this OGA
+    ///       has the three calls a batch needs, and the package's images, when it has a vision
+    ///       model, go in the kPackedPatches layout: the only image inputs that are shaped for
+    ///       several rows. Every row holds a generator's memory, so the slot budget bounds the
+    ///       rows too.
+    std::size_t batch_limit() const noexcept;
+    /// \brief Run prompts of one length as the rows of one generator, each to its end.
+    /// \note The generator lasts for the call: it takes no slot and leaves the conversations
+    ///       the engine holds as they are. OGA gives a batch its tokens once, so the rows go
+    ///       on by OGA's own search, which is handed logits that leave it the token `pick`
+    ///       chose. A batch keeps its size: a row that ended runs on with its last token
+    ///       until every row has ended.
+    /// \throws std::invalid_argument when the rows differ in length, or a row's images do
+    ///         not match its runs of image tokens
+    /// \throws std::out_of_range when a row would pass max_length
+    OgaBatchTimes RunBatch(const std::vector<OgaBatchRow>& rows, const OgaBatchPick& pick);
     void set_context_length(int length) override;
     void load_weights(Q4NX&) override;
     void update_max_length(std::uint32_t max_length) override;
@@ -228,15 +290,22 @@ private:
     buffer<bf16> EnsureLogits(Live& run, bool cache_logits);
     /// \brief the active slot
     Live& Active() { return slots_[*active_]; }
-    OgaApi::Owned<OgaGenerator> NewGenerator(std::uint32_t max_length) const;
+    /// \param rows 0: a generator of one conversation, as the package's search options have
+    ///        it; otherwise a batch of that many rows, which picks the top token
+    OgaApi::Owned<OgaGenerator> NewGenerator(std::uint32_t max_length, std::size_t rows = 0) const;
     void AppendTokens(OgaGenerator* generator, const int* ids, std::size_t count) const;
     /// \brief give the empty generator of `run` the text `ids`, starting with a run of the
     ///        first token alone once a first run has given all-zero logits (split_first_run_)
     void AppendFirst(Live& run, const std::vector<int>& ids, bool skip_logits);
-    /// \brief give an empty generator `ids` and `images` in one call
+    /// \brief give an empty generator `ids` and `images` in one call, in the package's layout
+    /// \param rows the prompts `ids` holds one after the other, each ids.size() / rows long;
+    ///        `images` are theirs in the same order
     /// \note No images: the batch of one image without pixels (empty_image_batch)
     void SetInputs(OgaGenerator* generator, const std::vector<int>& ids,
-                   const std::vector<const OgaImage*>& images) const;
+                   const std::vector<const OgaImage*>& images, std::size_t rows = 1) const;
+    /// \brief pixel_values of the kPackedPatches layout: every patch of `images`, in order,
+    ///        as `patch_size` columns of one image that is one patch high
+    OgaApi::Owned<OgaTensor> PackedPixels(const std::vector<const OgaImage*>& images) const;
     /// \brief a tensor that OGA owns, with `bytes` of `data` copied in when given
     OgaApi::Owned<OgaTensor> NewTensor(const std::vector<std::int64_t>& shape,
                                        OgaElementType type, const void* data,
@@ -254,6 +323,8 @@ private:
     std::uint32_t max_length_;
     std::optional<OgaVisionConfig> vision_;
     bool empty_image_batch_ = false;
+    /// \brief whether the engine was built to run batches (batch_limit)
+    bool batch_ = false;
     bool rewinds_ = false;
     /// \brief whether a new generator runs a prompt's first token on its own
     /// \note Set once a first run gives all-zero logits, as Laguna 2.1's does on OGA 0.19 with

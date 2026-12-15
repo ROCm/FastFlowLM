@@ -10,8 +10,8 @@
 using namespace lfm3_cpu;
 
 /// \file lfm3_decode_npu.cpp
-/// NPU decode of the LFM3 engine. The decode layer xclbin (FLM_Xclbin/LiquidAI/lfm3_npu_bin) runs a whole layer for one
-/// token. Conv layers run on it; attention layers still run on the host until their kernels land.
+/// NPU decode of the LFM3 engine. The decode layer xclbin (FLM_Xclbin/LiquidAI/lfm3_npu_bin) runs a whole layer
+/// (conv or attention) for one token.
 
 void lfm3_npu::Impl::init_decode() {
     if (!npu) return;
@@ -19,7 +19,10 @@ void lfm3_npu::Impl::init_decode() {
     std::string mode = "full";
     if (const char* e = std::getenv("LFM3_DECODE")) mode = e;
     if (mode == "host") return;
-    const std::string path = utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin");
+    const char* xdir = std::getenv("LFM3_XCLBIN_DIR");
+    const std::string dir = (xdir && xdir[0]) ? std::string(xdir) : utils::path_join(config.exec_path, "xclbins", config.model_name);
+
+    const std::string path = utils::path_join(dir, "layer.xclbin");
     if (!std::filesystem::exists(path)) {
         header_print("FLM", "lfm3: no layer.xclbin in " + path + ", decoding on the host");
         return;
@@ -37,6 +40,22 @@ void lfm3_npu::Impl::init_decode() {
     decode_verify = std::getenv("LFM3_DECODE_VERIFY") != nullptr;
 
     const uint32_t D = desc.D, vp = dseq->vocab_padded;
+    const uint32_t R = desc.conv_kernel - 1;
+    // Pre-build all R cyclic conv sequences once: gen_conv_layer_seq depends only on (L - 1) % R.
+    conv_apps.clear();
+    if (decode_conv) {
+        conv_apps.reserve(R);
+        for (uint32_t p = 0; p < R; p++) {
+            conv_apps.push_back(layer_mgr->create_app());
+            dseq->gen_conv_layer_seq(conv_apps[p].seq(), p + 1);
+            conv_apps[p].update_ctrl_seq();
+        }
+    }
+    d_x_host.resize(D);
+    d_rope_tab.resize(2 * (size_t)desc.DH);
+    d_cs.resize(desc.DH / 2);
+    d_sn.resize(desc.DH / 2);
+
     d_x = conv_app.create_bo_buffer<bf16>(D);
     d_logits = lm_app.create_bo_buffer<bf16>(vp);
     d_final_norm = lm_app.create_bo_buffer<bf16>((size_t)D * lfm3_npu_sequence::NORMS_PER_LAYER);
@@ -76,7 +95,7 @@ void lfm3_npu::Impl::build_decode_weights() {
     d_ring.assign(L, buffer<bf16>());
     d_rope.assign(L, buffer<bf16>());
     d_gate_w.assign(L, std::vector<float>());
-    if (D % 16) throw std::runtime_error("lfm3_npu: hidden size must be a multiple of 16");
+    if (D % 32) throw std::runtime_error("lfm3_npu: hidden size must be a multiple of 32");
     d_gate_h.assign(D, 0.0f);
     for (uint32_t li = 0; li < L; li++) {
         const lfm3_layer_weights& w = layers[li];
@@ -111,6 +130,16 @@ void lfm3_npu::Impl::build_decode_weights() {
             d_ring[li] = conv_app.create_bo_buffer<bf16>((size_t)(K - 1) * D);
             d_ring[li].memset((bf16)0.0f);
             d_ring[li].sync_to_device();
+        }
+    }
+    const uint32_t R = K - 1;
+    conv_runs.assign(L, {});
+    if (decode_conv && conv_apps.size() == R) {
+        for (uint32_t li = 0; li < L; li++) {
+            if (layers[li].is_attn()) continue;
+            conv_runs[li].reserve(R);
+            for (uint32_t p = 0; p < R; p++)
+                conv_runs[li].push_back(conv_apps[p].create_run(d_x, layers[li].proj, d_rms[li], d_taps[li], d_ring[li]));
         }
     }
     std::memset(d_final_norm.data(), 0, d_final_norm.size() * sizeof(bf16));
@@ -187,11 +216,9 @@ void lfm3_npu::Impl::kv_to_dev() {
     if (any) kv_sync_report("host->device", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
-/// Instruction sequences of a token: they depend on the context length only (never on the layer), so one conv sequence and
-/// one sequence per attention window kind serve all layers of a token.
+/// Instruction sequences of a token: conv sequences are pre-built for all R = K-1 ring positions, so only the
+/// attention sequences (full / sliding) are updated per token.
 void lfm3_npu::Impl::gen_decode_seqs(uint32_t L) {
-    dseq->gen_conv_layer_seq(conv_app.seq(), L);
-    conv_app.update_ctrl_seq();
     if (decode_attn) {
         bool need_full = false, need_swa = false;
         for (uint32_t li = 0; li < desc.num_hidden_layers; li++) {
@@ -208,15 +235,17 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
     if (!weights_loaded) throw std::runtime_error("lfm3_npu: weights are not loaded");
     if ((uint32_t)(ctx + 1) > MAX_L) throw std::runtime_error("lfm3_npu: context would exceed MAX_L (" + std::to_string(MAX_L) + ")");
     if (id < 0 || (uint32_t)id >= desc.vocab_size) throw std::runtime_error("lfm3_npu: token id out of range");
+
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     static const bool trace = std::getenv("LFM3_DECODE_TRACE") != nullptr;
     static const bool verify_all = std::getenv("LFM3_VERIFY_ALL") != nullptr;   // print every layer, not only the first tokens
     const int D = desc.D;
-    std::vector<uint16_t> x(D), h(D), mix(D), ref(D);
+    std::vector<uint16_t>& x = d_x_host;
+    std::vector<uint16_t> h, mix, ref;
+    if (decode_verify || !decode_conv || !decode_attn || !attn_npu_full || !attn_npu_swa) { h.resize(D); mix.resize(D); ref.resize(D); }
     std::memcpy(x.data(), u16p(embedding.w.data()) + (size_t)id * D, (size_t)D * sizeof(uint16_t));
-    std::vector<uint16_t> rope_tab_store(2 * (size_t)desc.DH);
-    uint16_t* rope_tab[2] = {rope_tab_store.data(), rope_tab_store.data() + desc.DH};               // cos|sin of this position per attention kind (full, sliding), filled on first use
+    uint16_t* rope_tab[2] = {d_rope_tab.data(), d_rope_tab.data() + desc.DH};               // cos|sin of this position per attention kind (full, sliding), filled on first use
     bool rope_valid[2] = {false, false};
     // x lives in two places: the host vector and d_x. host_valid / dev_valid say which copy is current.
     bool host_valid = true, dev_valid = false;
@@ -227,6 +256,7 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
     if (decode_conv && conv_state == conv_where::host) conv_host_to_ring();
     if (!decode_conv) ensure_conv_host();
     const uint32_t L = (uint32_t)ctx + 1;
+    const uint32_t conv_p = (L - 1) % (desc.conv_kernel - 1);
     if (seq_gen_L != (int)L) {
         const auto tg0 = clk::now();
         gen_decode_seqs(L);
@@ -250,7 +280,8 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
             }
             need_dev();
             if (trace) std::fprintf(stderr, "decode trace: conv layer %u pos %d start\n", li, ctx);
-            conv_app(d_x, layers[li].proj, d_rms[li], d_taps[li], d_ring[li]);
+            conv_runs[li][conv_p].start();
+            flm::npu::wait_for_completion(conv_runs[li][conv_p], "lfm3 conv layer");
             if (trace) std::fprintf(stderr, "decode trace: conv layer %u done\n", li);
             host_valid = false;
             if (decode_verify) {
@@ -283,25 +314,36 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
             uint16_t gates[16];
             {
                 float* hf = d_gate_h.data();
-                float ss = 0.0f;
-                for (int i = 0; i < D; i++) { const float v = bf2f(x[i]); ss += v * v; }
-                const float r = 1.0f / std::sqrt(ss / (float)D + desc.eps);
+                __m512 ss0 = _mm512_setzero_ps(), ss1 = _mm512_setzero_ps();
+                for (int i = 0; i < D; i += 32) {
+                    __m512 v0 = bf16_to_f32_16(x.data() + i);
+                    __m512 v1 = bf16_to_f32_16(x.data() + i + 16);
+                    ss0 = _mm512_fmadd_ps(v0, v0, ss0);
+                    ss1 = _mm512_fmadd_ps(v1, v1, ss1);
+                }
+                const __m512 vr = _mm512_set1_ps(1.0f / std::sqrt(_mm512_reduce_add_ps(_mm512_add_ps(ss0, ss1)) / (float)D + desc.eps));
                 const uint16_t* nw = u16p(w.operator_norm.data());
-                for (int i = 0; i < D; i++) hf[i] = bf2f(f2bf(bf2f(nw[i]) * bf2f(f2bf(bf2f(x[i]) * r))));   // bf16 RMSNorm, as rms_norm_vec
+                for (int i = 0; i < D; i += 16) {
+                    __m512 n0 = round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(x.data() + i), vr));
+                    _mm512_storeu_ps(hf + i, round_bf16_f32_16(_mm512_mul_ps(bf16_to_f32_16(nw + i), n0)));
+                }
                 const float* gw = d_gate_w[li].data();
                 for (uint32_t hd = 0; hd < desc.num_heads; hd++) {
-                    __m512 a = _mm512_setzero_ps();
-                    for (int k = 0; k < D; k += 16) a = _mm512_fmadd_ps(_mm512_loadu_ps(gw + (size_t)hd * D + k), _mm512_loadu_ps(hf + k), a);
-                    gates[hd] = f2bf(sigmoidf(bf2f(f2bf(_mm512_reduce_add_ps(a)))));
+                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+                    const float* gwh = gw + (size_t)hd * D;
+                    for (int k = 0; k < D; k += 32) {
+                        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(gwh + k), _mm512_loadu_ps(hf + k), a0);
+                        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(gwh + k + 16), _mm512_loadu_ps(hf + k + 16), a1);
+                    }
+                    gates[hd] = f2bf(sigmoidf(bf2f(f2bf(_mm512_reduce_add_ps(_mm512_add_ps(a0, a1))))));
                 }
             }
             // cos/sin of this position, once per kind and token (rope tables are the same for every layer of a kind)
             {
                 const int kidx = w.kind == lfm3_block_kind::sliding_attention ? 1 : 0;
                 if (!rope_valid[kidx]) {
-                    std::vector<float> cs(DH / 2), sn(DH / 2);
-                    desc.rope_cos_sin(w.kind, ctx, cs.data(), sn.data());
-                    for (uint32_t i = 0; i < DH / 2; i++) { rope_tab[kidx][i] = f2bf(cs[i]); rope_tab[kidx][DH / 2 + i] = f2bf(sn[i]); }
+                    desc.rope_cos_sin(w.kind, ctx, d_cs.data(), d_sn.data());
+                    for (uint32_t i = 0; i < DH / 2; i++) { rope_tab[kidx][i] = f2bf(d_cs[i]); rope_tab[kidx][DH / 2 + i] = f2bf(d_sn[i]); }
                     rope_valid[kidx] = true;
                 }
                 uint16_t* rp = u16p(d_rope[li].data());
@@ -359,22 +401,23 @@ buffer<bf16> lfm3_npu::Impl::decode_token(int id) {
         }
     }
 
-    // lm_head on the NPU; while it runs, build the sequences of the next token (they only depend on the context length)
+    // lm_head on the NPU; update_ctrl_seq() after lm_head avoids HRX driver/DMA contention that stalls lm_head
+    // (LFM3_SEQ_OVERLAP=1 restores the overlapped order for bisecting).
     const auto t1 = clk::now();
     need_dev();
-    static const bool no_overlap = std::getenv("LFM3_NO_OVERLAP") != nullptr;       // bisect: generate the next sequences after the lm_head
+    static const bool seq_overlap = std::getenv("LFM3_SEQ_OVERLAP") != nullptr;
     lm_run.start();
     ctx += 1;
     if (capture_taps) spec->tap_length = ctx;
     note_context();
     decode_stats_tokens++;
-    if (no_overlap) flm::npu::wait_for_completion(lm_run, "lfm3 lm_head");
+    if (!seq_overlap) flm::npu::wait_for_completion(lm_run, "lfm3 lm_head");
     if ((uint32_t)(ctx + 1) <= MAX_L) {
         const auto tg0 = clk::now();
         gen_decode_seqs((uint32_t)ctx + 1);
         prof_seqgen += ms(tg0, clk::now());
     }
-    if (!no_overlap) flm::npu::wait_for_completion(lm_run, "lfm3 lm_head");
+    if (seq_overlap) flm::npu::wait_for_completion(lm_run, "lfm3 lm_head");
     d_logits.sync_from_device();
     buffer<bf16> logits(desc.vocab_size);
     std::memcpy(logits.data(), d_logits.data(), (size_t)desc.vocab_size * sizeof(bf16));

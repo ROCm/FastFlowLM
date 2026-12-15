@@ -43,11 +43,46 @@ inline constexpr const char* kCoreFamilySuffix = "-core";
 /// \brief Model-family suffix selecting an OGA package run through hip-ep
 inline constexpr const char* kOgaHipepFamilySuffix = "-oga-hipep";
 
+/// \brief Something a request can ask for that only some backends run
+/// \note A backend states its features where it is registered for a family
+///       (BackendTraits::features), so whether a request can be served is known from
+///       the catalog and the registry alone: before the model is loaded, and before
+///       another model is unloaded for it. A backend states none unless it names
+///       them, so a new feature leaves every backend that does not know of it as it
+///       was.
+enum class BackendFeature : std::uint32_t {
+    /// \brief Independent conversations run together as the rows of one batch
+    ///        (`batch_messages` of Chat Completions)
+    /// \note The backend implements flm::backend::BatchBackend and the family's
+    ///       frontend derives from BatchChatModel.
+    kChatBatch = 1u << 0,
+};
+
+/// \brief a set of BackendFeature, empty unless features are named
+struct BackendFeatures {
+    std::uint32_t bits = 0;
+
+    constexpr BackendFeatures() = default;
+    constexpr BackendFeatures(BackendFeature feature)
+        : bits(static_cast<std::uint32_t>(feature)) {}
+
+    constexpr bool has(BackendFeature feature) const {
+        return (bits & static_cast<std::uint32_t>(feature)) != 0;
+    }
+    constexpr BackendFeatures operator|(BackendFeatures other) const {
+        BackendFeatures both;
+        both.bits = bits | other.bits;
+        return both;
+    }
+};
+
 struct BackendTraits {
     bool needs_npu_xclbin = true;
     bool supports_preemption = true;
     std::uint32_t max_context_length = 0;
     bool needs_npu_device = true;
+    /// \brief what this backend runs for this family beyond one conversation at a time
+    BackendFeatures features;
 };
 
 inline constexpr const char* kNoNpuDevice = "No NPU device available";

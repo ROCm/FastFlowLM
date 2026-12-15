@@ -151,19 +151,19 @@ def expect_seen(api: Api, red_url: str, blue_url: str) -> None:
 # ---------------------------------------------------------------- accepted
 
 
-@case
+@case(tier="variant")
 def webp_data_url(api: Api) -> None:
     """A WebP data URL reaches the model (only png/jpeg prefixes used to be recognised)."""
     expect_seen(api, data_url(RED_WEBP, "image/webp"), data_url(BLUE_WEBP, "image/webp"))
 
 
-@case
+@case(tier="variant")
 def media_type_any_case(api: Api) -> None:
     """Media types are case-insensitive: data:image/PNG reaches the model."""
     expect_seen(api, data_url(RED_PNG, "image/PNG"), data_url(BLUE_PNG, "IMAGE/png"))
 
 
-@case
+@case(tier="variant")
 def bare_base64(api: Api) -> None:
     """Bare base64 without a data: prefix is still accepted."""
     expect_seen(api, b64(RED_WEBP), b64(BLUE_WEBP))
@@ -172,43 +172,43 @@ def bare_base64(api: Api) -> None:
 # ---------------------------------------------------------------- refused
 
 
-@case
+@case(tier="variant")
 def unsupported_formats(api: Api) -> None:
     """GIF, BMP and TIFF are refused by name."""
     for data, media_type, name in ((GIF, "image/gif", "GIF"), (BMP, "image/bmp", "BMP"), (TIFF, "image/tiff", "TIFF")):
         expect_400(api, ask(image_part(data_url(data, media_type))), f"unsupported image format {name}")
 
 
-@case
+@case(tier="variant")
 def truncated_png(api: Api) -> None:
     """A PNG cut short."""
     expect_400(api, ask(image_part(data_url(RED_PNG[: len(RED_PNG) // 2]))), "truncated or corrupt")
 
 
-@case
+@case(tier="variant")
 def not_an_image(api: Api) -> None:
     """Bytes that are no image at all."""
     junk = bytes((i * 151 + 7) % 256 for i in range(2048))
     expect_400(api, ask(image_part(data_url(junk))), "not a PNG, JPEG or WebP image")
 
 
-@case
+@case(tier="variant")
 def over_pixel_limit(api: Api) -> None:
     """An image larger than the pixel limit is refused from its header, before any decoding."""
     expect_400(api, ask(image_part(data_url(png(20000, 20000, pixels=False)))), "over the limit")
 
 
-@case
+@case(tier="variant")
 def empty_url(api: Api) -> None:
     expect_400(api, ask(image_part("")), "is empty")
 
 
-@case
+@case(tier="variant")
 def not_base64(api: Api) -> None:
     expect_400(api, ask(image_part("data:image/png;base64,!!!not*base64###")), "not valid base64")
 
 
-@case
+@case(tier="variant")
 def remote_url(api: Api) -> None:
     """http(s) URLs are not fetched."""
     expect_400(api, ask(image_part("https://example.com/cat.png")), "remote image URLs are not supported",
@@ -217,7 +217,7 @@ def remote_url(api: Api) -> None:
                param="messages[0].content[1].image_url.url")
 
 
-@case
+@case(tier="variant")
 def malformed_parts(api: Api) -> None:
     """image_url without url, image_url as a string, a non-image or non-base64 data URL."""
     expect_400(api, ask({"type": "image_url", "image_url": {}}), "'image_url.url' is missing")
@@ -226,7 +226,7 @@ def malformed_parts(api: Api) -> None:
     expect_400(api, ask(image_part("data:image/png,abc")), "must be base64-encoded")
 
 
-@case
+@case(tier="variant")
 def image_outside_user_message(api: Api) -> None:
     """Images in a system or assistant message."""
     system = [{"role": "system", "content": [{"type": "text", "text": "Be brief."}, image_part(data_url(RED_PNG))]},
@@ -238,7 +238,7 @@ def image_outside_user_message(api: Api) -> None:
     expect_400(api, assistant, "images are only supported in user or tool messages")
 
 
-@case
+@case(tier="variant", guards="#1326")
 def tool_image_content_parts(api: Api) -> None:
     """A tool image must affect vision after a matched assistant tool call."""
     if api.model not in TOOL_IMAGE_MODELS:
@@ -264,7 +264,7 @@ def tool_image_content_parts(api: Api) -> None:
     expect(red_blue(tool_answer(RED_JPEG, "image/jpeg"), blue), "JPEG tool pixels did not reach the model")
 
 
-@case
+@case(tier="core", guards="#1326")
 def tool_image_wrong_call_id(api: Api) -> None:
     messages = [{"role": "assistant", "content": None, "tool_calls": [{"id": "A", "type": "function",
                  "function": {"name": "camera", "arguments": "{}"}}]},
@@ -272,7 +272,7 @@ def tool_image_wrong_call_id(api: Api) -> None:
     expect_400(api, messages, "preceding assistant turn", param="messages[1].tool_call_id")
 
 
-@case
+@case(tier="variant", guards="#1326")
 def tool_image_layout(api: Api) -> None:
     """Gemma names the trailing text field; Qwen can render text between images."""
     if api.model not in TOOL_IMAGE_MODELS:
@@ -311,7 +311,7 @@ def bound_camera_turn(api: Api, swap: bool, reverse: bool) -> None:
     check_turn(history + [msg, {"role": "user", "content": "Repeat only the LEFT and RIGHT colors in that order."}], colors)
 
 
-@case
+@case(tier="variant", guards="#1326")
 def tool_image_binding_and_replay(api: Api) -> None:
     """Two invocations of the same function: change arrival order, then change only pixels."""
     if api.model not in TOOL_IMAGE_MODELS:
@@ -320,7 +320,7 @@ def tool_image_binding_and_replay(api: Api) -> None:
         bound_camera_turn(api, swap, reverse)
 
 
-@case
+@case(tier="variant", guards="#1326")
 def gemma_tool_image_from_audio_caller(api: Api) -> None:
     """Rebuilding an audio-bearing caller must not detach the following tool result."""
     if api.model != "gemma4-it:e2b":
@@ -349,7 +349,7 @@ def gemma_tool_image_from_audio_caller(api: Api) -> None:
     expect(red_blue(red, blue), f"audio-bearing caller lost its tool images: {red!r}, {blue!r}")
 
 
-@case
+@case(tier="variant", guards="#1326")
 def tool_image_generated_call(api: Api) -> None:
     if api.model not in TOOL_IMAGE_MODELS:
         raise flm_api.Skip("requires a tool-image model package")
@@ -367,7 +367,7 @@ def tool_image_generated_call(api: Api) -> None:
         expect(color_word(text, "blue") and not color_word(text, "red"), f"incorrect generated-call replay: {text}")
 
 
-@case
+@case(tier="core", guards="#1326")
 def tool_image_unverified_refused(api: Api) -> None:
     """An unverified VLM rejects a valid tool image before inference."""
     if api.model in TOOL_IMAGE_MODELS:
@@ -383,7 +383,7 @@ def tool_image_unverified_refused(api: Api) -> None:
                param="messages[2].content[0].image_url")
 
 
-@case
+@case(tier="core", guards="#1326")
 def tool_bad_image_refused(api: Api) -> None:
     """A valid tool call does not hide an invalid tool image, including in SSE."""
     messages = [
@@ -401,7 +401,7 @@ def tool_bad_image_refused(api: Api) -> None:
     expect_400(api, messages, "only supported in user messages", param="messages[2].images")
 
 
-@case
+@case(tier="core", guards="#1326")
 def responses_bad_tool_image_refused(api: Api) -> None:
     """Responses errors identify the original function output field."""
     endpoint = api.url.removesuffix("/chat/completions") + "/responses"
@@ -426,7 +426,7 @@ def responses_bad_tool_image_refused(api: Api) -> None:
            f"Responses SSE tool image error path: HTTP {streamed.status} {streamed.error}")
 
 
-@case
+@case(tier="variant", guards="#1326")
 def responses_function_output_image(api: Api) -> None:
     """Responses input_image in function_call_output must change the answer."""
     if api.model not in TOOL_IMAGE_MODELS:
@@ -453,7 +453,7 @@ def responses_function_output_image(api: Api) -> None:
            f"Responses tool images did not affect vision: red -> {red!r}, blue -> {blue!r}")
 
 
-@case
+@case(tier="variant", guards="#1326")
 def anthropic_tool_result_image(api: Api) -> None:
     """Anthropic tool_result image blocks must survive conversion into tool vision input."""
     if api.model not in TOOL_IMAGE_MODELS:
@@ -502,41 +502,45 @@ def anthropic_tool_result_image(api: Api) -> None:
            f"Anthropic unsupported image media type: HTTP {reply.status} {reply.body}")
 
 
-@case
+@case(tier="variant")
 def one_bad_image_refuses_the_request(api: Api) -> None:
     """A good image next to a bad one: the whole request is refused, naming the bad part."""
     expect_400(api, ask(image_part(data_url(RED_PNG)), image_part(data_url(GIF, "image/gif"))), "content[2]")
 
 
-@case
+@case(tier="variant")
 def request_indices_before_user_merge(api: Api) -> None:
     """Adjacent user turns merge for the template, not for error attribution."""
     messages = ask(image_part(data_url(RED_PNG))) + ask({"type": "image_url", "image_url": {}})
     expect_400(api, messages, "'image_url.url' is missing", param="messages[1].content[1].image_url.url")
 
 
-@case
+@case(tier="variant")
 def media_validation_precedes_model_load(api: Api) -> None:
     """The invalid backend would fail model loading, but must not mask the image error."""
     expect_400(api, ask({"type": "image_url", "image_url": {}}), "'image_url.url' is missing",
                param="messages[0].content[1].image_url.url", backend="wp07-test-nonexistent-backend")
 
 
-@case
+@case(tier="full")
 def invalid_template_kwargs_still_precede_media(api: Api) -> None:
-    """Pre-load media checks do not replace the known Qwen request option error."""
+    """Pre-load media checks do not replace the known Qwen request option error.
+
+    It checks qwen3.5:4b and skips on any other model. The nightly's api plan
+    does not test that model, but a pull request that adds it runs every case.
+    """
     if api.model != "qwen3.5:4b":
         raise flm_api.Skip("Qwen3.5 template-kwargs ordering control")
     expect_400(api, ask({"type": "image_url", "image_url": {}}), "chat_template_kwargs must be an object",
                param="chat_template_kwargs", chat_template_kwargs="yes")
 
 
-@case
+@case(tier="variant")
 def malformed_known_text(api: Api) -> None:
     expect_400(api, ask({"type": "text", "text": 42}), "must be a string", param="messages[0].content[1].text")
 
 
-@case
+@case(tier="variant")
 def malformed_audio_fields(api: Api) -> None:
     prefix = "messages[0].content[1].input_audio"
     expect_400(api, ask({"type": "input_audio", "input_audio": "wav"}), "must be an object", param=prefix)
@@ -549,7 +553,7 @@ def malformed_audio_fields(api: Api) -> None:
         expect_400(api, ask({"type": "input_audio", "input_audio": {"data": data}}), why, param=prefix + ".data")
 
 
-@case
+@case(tier="variant")
 def legacy_inline_paths(api: Api) -> None:
     expect_400(api, [{"role": "user", "content": QUESTION, "images": [""]}], "the image data is empty",
                param="messages[0].images[0]")
@@ -559,7 +563,7 @@ def legacy_inline_paths(api: Api) -> None:
                param="messages[0].images")
 
 
-@case
+@case(tier="variant")
 def legacy_empty_media_is_unset(api: Api) -> None:
     """Explicit null or empty legacy images/audios keys are treated as absent."""
     api.ok(api.body([{"role": "user", "content": "Say hi.", "images": None, "audios": []}], max_tokens=4))
@@ -572,7 +576,7 @@ def legacy_empty_media_is_unset(api: Api) -> None:
     expect(resp.status == 200, f"HTTP {resp.status}: {resp.error_message()}")
 
 
-@case
+@case(tier="variant")
 def legacy_inline_image_precedence(api: Api) -> None:
     """Legacy inline images still reach the model, but a typed image wins over a legacy image."""
     require_vision(api)
@@ -583,7 +587,7 @@ def legacy_inline_image_precedence(api: Api) -> None:
     expect("blue" in result and "red" not in result, f"the typed image did not take precedence: {result!r}")
 
 
-@case
+@case(tier="variant")
 def serves_after_refusals(api: Api) -> None:
     """The refusals leave the server serving."""
     api.ok(api.body([{"role": "user", "content": "Say hi."}], max_tokens=4))

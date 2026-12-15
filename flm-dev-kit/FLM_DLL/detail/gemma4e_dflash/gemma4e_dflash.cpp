@@ -1183,8 +1183,10 @@ int gemma4e_dflash::get_current_context_length(){
 
 // ---- DFlash speculative decoding: forwards to Impl (implemented in gemma4e_dflash_spec.cpp) ----
 bool gemma4e_dflash::load_draft(const std::string& d){ return this->_impl->load_draft(d); }
+bool gemma4e_dflash::load_mtp_assistant(const std::string& d){ return this->_impl->load_mtp_assistant(d); }
 bool gemma4e_dflash::draft_ready() const { return this->_impl->draft_ready(); }
 void gemma4e_dflash::set_stop_tokens(const std::vector<int>& ids){ this->_impl->set_stop_tokens(ids); }
+void gemma4e_dflash::set_deterministic_guard(bool on){ this->_impl->set_deterministic_guard(on); }
 int gemma4e_dflash::dflash_draft(int last_token, int* drafts){ return this->_impl->dflash_draft(last_token, drafts); }
 const bf16* gemma4e_dflash::dflash_verify(int last_token, const int* drafts, int n){ return this->_impl->dflash_verify(last_token, drafts, n); }
 void gemma4e_dflash::dflash_commit(int n_keep){ this->_impl->dflash_commit(n_keep); }

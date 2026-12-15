@@ -22,7 +22,10 @@
 #include "protocol_responses.hpp"
 #include "anthropic_request.hpp"
 #include "protocol_anthropic.hpp"
+#ifndef FLM_NO_AUDIO
 #include "audio/audio_decoder.hpp"
+#endif
+#include "build_features.hpp"
 #include "image/image_reader.hpp"
 #include "image/raw_rgb8.hpp"
 #include "base64.hpp"
@@ -31,11 +34,13 @@
 #include "chat/chat_gemma4_tools.hpp"
 #include "chat/positional_tool_results.hpp"
 #include "utils/log_privacy.hpp"
+#include "utils/flm_profile.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include "AutoModel/context_length.hpp"
+#include "AutoModel/chat_batch.hpp"
 #include "AutoModel/modeling_gpt_oss.hpp"
 #include "AutoModel/modeling_hy_memory.hpp"
 #include "AutoModel/modeling_inkling2.hpp"
@@ -44,10 +49,16 @@
 #include "AutoModel/modeling_qwen3.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
 #include "AutoModel/modeling_minicpm_v_bf16.hpp"
+#include "AutoModel/modeling_minicpm_v_q80.hpp"
+#include "AutoModel/minicpm_v_q80_batch.hpp"
+#ifndef FLM_NO_AUDIO
 #include "AutoModel/modeling_qwen3_asr.hpp"
+#endif
 #include "AutoModel/modeling_qwen3_5vl.hpp"
+#ifndef FLM_NO_AUDIO
 #include "whisper/transcript_format.hpp"
 #include "whisper/language_table.hpp"
+#endif
 #include <sstream>
 #include <iostream>
 #include <thread>
@@ -304,6 +315,11 @@ static bool validate_inline_image(std::string& url, ImageReader& reader, std::st
 /// @note Runs during pre-load validation, so each inline clip in the conversation history is base64-decoded
 ///       and probed on every turn before the model is loaded.
 static bool validate_inline_audio(const std::string& data, std::string& why) {
+#ifdef FLM_NO_AUDIO
+    (void)data;
+    why = flm::kNoAudioMessage;
+    return false;
+#else
     if (data.empty()) {
         why = "the audio data is empty";
         return false;
@@ -321,6 +337,7 @@ static bool validate_inline_audio(const std::string& data, std::string& why) {
         return false;
     }
     return audio::probe_audio_file(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), why);
+#endif
 }
 
 /// @brief Check inline Chat media before loading/configuring a model or merging adjacent turns.
@@ -655,14 +672,18 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         is_embedding_model(supported_models.get_model_info(default_model_tag).second);
     embeddings_enabled = args.embed || embedding_only;
     if (embedding_only) ensure_embed_model_loaded(default_model_tag);
+    const bool rerank_only = supported_models.is_model_supported(default_model_tag) &&
+        flm::catalog::is_rerank_model(supported_models.get_model_info(default_model_tag).second);
+    reranking_enabled = rerank_only;
+    if (rerank_only) ensure_rerank_model_loaded(default_model_tag);
     // Initialize chat bot with default model
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     if (this->asr) {
         ensure_asr_model_loaded(args.asr_tag);
     }
 #else
     if (this->asr) {
-        header_print("Error", "ASR models are not supported in this build");
+        header_print("Error", flm::kNoAudioMessage);
     }
 #endif
     if (args.embed && !embedding_only) {
@@ -679,7 +700,7 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
         header_print("WARNING", "--auto-model is enabled without --decision; automatic routing will use rules-only mode.");
     }
 
-    if (default_model_tag != "model-faker" && !embedding_only) {
+    if (default_model_tag != "model-faker" && !embedding_only && !rerank_only) {
         if (!supported_models.is_model_supported(default_model_tag)) {
             header_print("Warning", "Default model tag '" << default_model_tag << "' is not supported. Falling back to 'llama3.2:1b'.");
             this->default_model_tag = "llama3.2:1b";
@@ -855,18 +876,31 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
                 if (d == "gpu") record->parallel_target = Target::gpu;
             }
         }
-        // A private renderer and tokenizer let /tokenize, /detokenize and /apply-template
-        // inspect this slot's prompts without touching its engine. It lives and dies with the slot.
-        try {
-            if (auto renderer = record->engine->make_prompt_renderer()) {
-                auto view = std::make_shared<DiagnosticFrontend>();
-                view->default_think = renderer->thinking_enabled();
-                view->renderer = std::move(renderer);
-                view->tokenizer = std::make_unique<Tokenizer>(path);
-                record->diagnostic = std::move(view);
+        // A private renderer and tokenizer let /tokenize, /detokenize, /apply-template,
+        // and per-candidate context-fit checks inspect this slot's prompts without touching
+        // its live engine. It lives and dies with the slot.
+        // Build it only when public diagnostics (Qwen3) or --auto-model need it so default
+        // NPU loads do not parse and retain a second tokenizer.json.
+        const bool public_diagnostics = dynamic_cast<Qwen3*>(record->engine.get()) != nullptr;
+        if (public_diagnostics || auto_model_enabled) {
+            try {
+                if (auto renderer = record->engine->make_prompt_renderer()) {
+                    auto view = std::make_shared<DiagnosticFrontend>();
+                    view->default_think = renderer->thinking_enabled();
+                    view->public_diagnostics = public_diagnostics;
+                    view->positional_tool_results = record->positional_tool_results;
+                    view->active_tool_reasoning = record->active_tool_reasoning;
+                    view->backend_id = id;
+                    view->max_length = static_cast<long long>(record->engine->get_max_length());
+                    view->decode_cap = static_cast<long long>(record->engine->get_decode_cap());
+                    view->enforces_output_budget = record->engine->enforces_output_budget();
+                    view->renderer = std::move(renderer);
+                    view->tokenizer = std::make_unique<Tokenizer>(path);
+                    record->diagnostic = std::move(view);
+                }
+            } catch (const std::exception&) {
+                header_print("WARNING", "Prompt diagnostics unavailable for this model");
             }
-        } catch (const std::exception&) {
-            header_print("WARNING", "Prompt diagnostics unavailable for this model");
         }
         std::lock_guard lock(model_info_mutex);
         last_chat = index;
@@ -888,9 +922,21 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
 std::optional<json> RestHandler::generation_model_error(const std::string& model_tag) {
     if (model_tag == "model-faker") return std::nullopt;
     const auto tag = supported_models.rectify_model_tag(model_tag);
+#ifdef FLM_NO_AUDIO
+    if (supported_models.is_audio_model_left_out(tag)) {
+        return json{{"error", {{"message", "Model '" + tag + "' is a speech-to-text model: " + flm::kNoAudioMessage},
+                               {"type", "invalid_request_error"},
+                               {"param", "model"}, {"code", 400}}}};
+    }
+#endif
     if (!supported_models.is_model_supported(tag)) return UnknownModelResponse(model_tag);
     if (is_embedding_model(supported_models.get_model_info(tag).second)) {
         return json{{"error", {{"message", "Model '" + tag + "' is an embedding model, not a generation model."},
+                               {"type", "invalid_request_error"},
+                               {"param", "model"}, {"code", 400}}}};
+    }
+    if (flm::catalog::is_rerank_model(supported_models.get_model_info(tag).second)) {
+        return json{{"error", {{"message", "Model '" + tag + "' is a reranking model, not a generation model; use POST /v1/rerank."},
                                {"type", "invalid_request_error"},
                                {"param", "model"}, {"code", 400}}}};
     }
@@ -910,9 +956,9 @@ std::optional<json> RestHandler::chat_model_error(const std::string& model_tag) 
             ? info["details"].value("family", std::string()) : std::string();
         if (flm::route::allows_direct_chat_model(caps.completion, family)) return std::nullopt;
         std::string message;
-        if (family == "d3") {
+        if (family == "d3" || family == "d1") {
             message = "Model '" + tag + "' is a decision model, not a chat model; use POST /v1/systemone.";
-        } else if (family == "whisper-v3" || family == "cohere-transcribe2") {
+        } else if (flm::is_whisper_family(family) || flm::is_engine_asr_family(family)) {
             message = "Model '" + tag + "' is a transcription model, not a chat model; use POST /v1/audio/transcriptions.";
         } else {
             message = "Model '" + tag + "' does not support chat completions.";
@@ -976,7 +1022,7 @@ std::vector<std::string> validate_auto_model_config(const model_list& models, co
 ///@brief Ensure the asr model is loaded
 ///@param model_tag the model tag
 void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
+#ifndef FLM_NO_AUDIO
     std::string ensure_tag = model_tag;
     const std::string asr_family = this->supported_models.get_model_info(ensure_tag).second
         .value("details", json::object()).value("family", std::string());
@@ -1004,6 +1050,24 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
             this->cohere_asr_engine->load_model(this->supported_models.get_model_path(tag),
                                                 utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
             this->cohere_asr_tag = tag;
+        }
+        catch (const std::exception& e) {
+            header_print("ERROR", "Failed to load ASR model: " + std::string(e.what()));
+            exit(EXIT_FAILURE);
+        }
+        return;
+    }
+    if (asr_family == "parakeet-tdt-v2") {
+        // Parakeet-TDT: an engine of its own beside the chat model, as Cohere Transcribe; its kernels are in the
+        // model's xclbin folder
+        try {
+            auto [tag, info] = this->supported_models.get_model_info(ensure_tag);
+            auto* device = utils::require_npu_device(npu_device_inst, power_mode);
+            const std::string folder = info.value("xclbin_folder", info.at("name").get<std::string>());
+            this->parakeet_asr_engine = std::make_unique<ParakeetASR>(device, this->preemption);
+            this->parakeet_asr_engine->load_model(this->supported_models.get_model_path(tag),
+                                                  utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
+            this->parakeet_asr_tag = tag;
         }
         catch (const std::exception& e) {
             header_print("ERROR", "Failed to load ASR model: " + std::string(e.what()));
@@ -1042,7 +1106,8 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
         exit(EXIT_FAILURE);
     }
 #else
-    throw std::runtime_error("ASR models are not supported in this build");
+    (void)model_tag;
+    throw std::runtime_error(flm::kNoAudioMessage);
 #endif
 }
 
@@ -1088,8 +1153,9 @@ void RestHandler::handle_systemone_models(std::function<void(const json&)> send_
         // what upstream d3_server's /v1/models states: the input limit, the modalities and the image budget
         json entry = {{"id", this->decision_engine->model_tag()}, {"object", "model"}, {"api", "systemone"},
                       {"max_input_tokens", this->decision_engine->max_input_tokens()},
-                      {"modalities", this->decision_engine->modalities()},
-                      {"image_max_pixels", flm::d3::IMAGE_MAX_PIXELS}};
+                      {"modalities", this->decision_engine->modalities()}};
+        if (this->decision_engine->reads_d3_requests()) entry["image_max_pixels"] = flm::d3::IMAGE_MAX_PIXELS;
+        else entry["question_types"] = this->decision_engine->question_types();   // d1: its own schema
         if (const auto video = this->decision_engine->video_limits(); !video.is_null()) entry["video"] = video;
         if (this->decision_engine->composed_requests()) {
             // d3:turbo: what its runtime declares (decision_config.json systemone) and this build answers
@@ -1110,7 +1176,7 @@ void RestHandler::handle_systemone(const std::string& raw_body,
     json reply;
     if (!this->decision_engine) {
         reply["__http_status"] = 404;
-        reply["__http_body"] = {{"detail", "no decision model is loaded; start the server with --decision d3:edge, d3:lite, d3:nano, d3:mini, d3:flash, d3:turbo or d3:ultra"}};
+        reply["__http_body"] = {{"detail", "no decision model is loaded; start the server with --decision d3:edge, d3:lite, d3:nano, d3:mini, d3:flash, d3:turbo, d3:ultra, d1-omni:2b, d1-omni:600m, d1:2b or d1:3b"}};
         send_response(reply);
         return;
     }
@@ -1382,6 +1448,14 @@ void RestHandler::handle_chat(const json& request,
             return;
         }
         nlohmann::ordered_json messages = request.at("messages");
+#ifdef FLM_NO_AUDIO
+        for (const auto& message : messages) {
+            if (message.is_object() && has_value(message, "audios") && !message.at("audios").empty()) {
+                send_response(OllamaErrorResponse(flm::error_model::make_error(400, flm::kNoAudioMessage, "messages")));
+                return;
+            }
+        }
+#endif
         bool stream = request.value("stream", false);
         std::string model = request.value("model", current_chat_tag());
         const std::string request_backend = request.value("backend", std::string());
@@ -1534,11 +1608,13 @@ void RestHandler::handle_version(const json& request,
     std::string version = __FLM_VERSION__;
     
     json response = {{"version", version}};
+#ifdef FLM_NO_AUDIO
+    response["audio"] = false;
+#endif
     send_response(response);
 }
 
-void RestHandler::collect_device_state(flm::route::DeviceState& device_state,
-                                       std::shared_ptr<DiagnosticFrontend>* diagnostic_out) {
+void RestHandler::collect_device_state(flm::route::DeviceState& device_state) {
     device_state = flm::route::DeviceState{};
     {
         std::lock_guard lock(model_info_mutex);
@@ -1549,9 +1625,6 @@ void RestHandler::collect_device_state(flm::route::DeviceState& device_state,
             if (dev == "npu") device_state.warm_npu_tag = rec->tag;
             else if (dev == "gpu") device_state.warm_gpu_tag = rec->tag;
             if (i == last_chat) device_state.default_tag = rec->tag;
-            if (diagnostic_out && !*diagnostic_out && rec->diagnostic) {
-                *diagnostic_out = rec->diagnostic;
-            }
         }
     }
     if (route_hooks_.busy_state) {
@@ -1565,15 +1638,17 @@ void RestHandler::collect_device_state(flm::route::DeviceState& device_state,
 void RestHandler::collect_route_snapshot(const std::string& request_backend,
                                          std::vector<flm::route::Candidate>& candidates,
                                          flm::route::DeviceState& device_state,
-                                         std::shared_ptr<DiagnosticFrontend>* diagnostic_out) {
+                                         std::vector<std::shared_ptr<DiagnosticFrontend>>* diagnostics_out) {
     candidates.clear();
-    collect_device_state(device_state, diagnostic_out);
+    if (diagnostics_out) diagnostics_out->clear();
+    collect_device_state(device_state);
 
     struct ResidentSnap {
         std::string tag;
         std::string backend;
         std::string provider;
         bool is_default = false;
+        std::shared_ptr<DiagnosticFrontend> diagnostic;
     };
     std::vector<ResidentSnap> residents;
     {
@@ -1581,7 +1656,8 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         for (std::size_t i = 0; i < chat_models.size(); ++i) {
             const auto& rec = chat_models[i];
             if (!rec) continue;
-            residents.push_back({rec->tag, rec->selection.backend, rec->selection.provider, i == last_chat});
+            residents.push_back({rec->tag, rec->selection.backend, rec->selection.provider,
+                                 i == last_chat, rec->diagnostic});
         }
     }
 
@@ -1641,13 +1717,16 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         c.context_length = caps.context_length;
         c.installed = true;
 
+        std::shared_ptr<DiagnosticFrontend> matched_diag;
         for (const auto& r : residents) {
             if (r.tag == c.tag && r.backend == c.backend && r.provider == c.provider) {
                 c.warm = true;
                 if (r.is_default) c.is_default = true;
+                if (!matched_diag) matched_diag = r.diagnostic;
             }
         }
         candidates.push_back(std::move(c));
+        if (diagnostics_out) diagnostics_out->push_back(std::move(matched_diag));
     }
 }
 
@@ -1868,6 +1947,8 @@ RestHandler::Target RestHandler::warm_chat_target(const json& request) {
     if (max_loaded_models != 2 || model == request.end() || !model->is_string() || *model == "model-faker" ||
         (requested_backend != request.end() && !requested_backend->is_null() && !requested_backend->is_string()))
         return Target::exclusive;
+    // run_chat_batch takes its model through ensure_model_loaded, which is for an exclusive turn
+    if (has_value(request, "batch_messages")) return Target::exclusive;
     const auto tag = supported_models.rectify_model_tag(model->get_ref<const std::string&>());
     // The coordinator excludes publication/eviction while classifying. Inspect only
     // immutable record fields, so health/inventory need not wait for catalog resolution.
@@ -1884,6 +1965,38 @@ RestHandler::Target RestHandler::warm_chat_target(const json& request) {
             return record->parallel_target;
     }
     return Target::exclusive;
+}
+
+int RestHandler::minicpm_v_batch_slots() {
+    return minicpm_v_q80_batch::requested_slots();
+}
+
+std::optional<RestHandler::Target> RestHandler::batch_lease_target(const json& request) {
+    if (minicpm_v_batch_slots() < 2 || !request.is_object()) return std::nullopt;
+    const auto model = request.find("model");
+    if (model == request.end() || !model->is_string() || *model == "model-faker") return std::nullopt;
+    // what the batch path does not do: such a request takes an exclusive turn, as today
+    static const char* const serial_only[] = {
+        "tools", "tool_choice", "parallel_tool_calls", "response_format", "logprobs", "top_logprobs", "ignore_eos",
+        "min_tokens", "continue_final_message", "n", "backend", "prefix", "add_generation_prompt",
+    };
+    for (const char* key : serial_only) {
+        const auto it = request.find(key);
+        if (it != request.end() && !it->is_null()) return std::nullopt;
+    }
+    const auto messages = request.find("messages");
+    if (messages == request.end() || !messages->is_array() || messages->empty() || !messages->back().is_object() ||
+        messages->back().value("role", std::string()) != "user") {
+        return std::nullopt;
+    }
+    const auto tag = supported_models.rectify_model_tag(model->get_ref<const std::string&>());
+    // as warm_chat_target: the coordinator excludes publication/eviction while classifying
+    for (const auto& record : chat_models) {
+        if (!record || record->tag != tag || record->parallel_target != Target::npu) continue;
+        if (dynamic_cast<MiniCPM_V_Q80*>(record->engine.get()) == nullptr) continue;
+        return Target::npu;
+    }
+    return std::nullopt;
 }
 
 static bool resolve_chat_reasoning_effort(const json& request, bool is_inkling, bool is_gpt_oss,
@@ -1945,6 +2058,11 @@ std::optional<chat_error> preflight_openai_chat(json& request, ChatPreflight& ou
     return std::nullopt;
 }
 
+bool family_reads_template_think(std::string_view family) {
+    return family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
+           family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2";
+}
+
 bool catalog_family_checks(const json& request, const nlohmann::json& info, const std::string& effort_param,
                            std::string& error_message, std::string& error_param) {
     const std::string family = info.contains("details") && info["details"].is_object()
@@ -1958,10 +2076,7 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
         error_param = effort_param;
         return false;
     }
-    const auto reasoning = request.find("reasoning");
-    const bool has_reasoning_budget = reasoning != request.end() && reasoning->is_object() &&
-                                      has_value(*reasoning, "max_tokens");
-    if (has_reasoning_budget && family == "qwen3.5") {
+    if (family_reads_template_think(family) && has_value(request, "chat_template_kwargs")) {
         std::optional<bool> override_think;
         if (!chat_thinking_override_from_openai(request, override_think, error_message)) {
             error_param = request.at("chat_template_kwargs").is_object()
@@ -1971,10 +2086,188 @@ bool catalog_family_checks(const json& request, const nlohmann::json& info, cons
     }
     return true;
 }
+
+bool prepare_chat_messages_for_model(
+    AutoModel& model, const json& validated_messages, const json& original_messages,
+    bool positional_tool_results, bool active_tool_reasoning, bool continue_final,
+    const raw_rgb8_limits_t& raw_limits, bool use_source_paths,
+    json& out_messages, std::vector<std::shared_ptr<const raw_rgb8_batch_t>>* raw_rgb8_out,
+    std::string& error_message, std::string& error_param) {
+    error_message.clear();
+    error_param.clear();
+    std::vector<size_t> original_indices;
+    try {
+        out_messages = flm::chat::normalize_messages(
+            validated_messages, model.message_roles(),
+            (positional_tool_results || active_tool_reasoning) ? &original_indices : nullptr);
+    } catch (const flm::chat::message_error& e) {
+        error_message = e.what();
+        return false;
+    }
+    const bool takes_raw = dynamic_cast<MiniCPM_V*>(&model) != nullptr ||
+                           dynamic_cast<MiniCPM_V_BF16*>(&model) != nullptr ||
+                           dynamic_cast<MiniCPM_V_Q80*>(&model) != nullptr;
+    std::string raw_error;
+    flm_prof::scope prof_normalize("rest.normalize_raw");
+    out_messages = normalize_template(out_messages, (takes_raw && raw_rgb8_out) ? raw_rgb8_out : nullptr,
+                                      &raw_error, raw_limits, use_source_paths);
+    if (!raw_error.empty()) {
+        error_message = std::move(raw_error);
+        return false;
+    }
+    if (out_messages.empty()) {
+        error_message = "'messages' must contain at least one non-empty message";
+        error_param = "messages";
+        return false;
+    }
+    if (active_tool_reasoning) {
+        flm::chat::apply_active_tool_reasoning(out_messages, original_messages, original_indices);
+    }
+    if (positional_tool_results) {
+        if (auto error = flm::chat::order_parallel_tool_results(out_messages, original_indices)) {
+            error_message = error->message;
+            error_param = error->param;
+            return false;
+        }
+    }
+    if (continue_final) {
+        std::string cont_err = continue_final_message_error(out_messages);
+        if (!cont_err.empty()) {
+            error_message = std::move(cont_err);
+            return false;
+        }
+    }
+    return true;
+}
+
+json candidate_evaluation_to_json(const flm::route::CandidateEvaluation& ev) {
+    json row = {
+        {"id", ev.tag},
+        {"device", ev.device},
+        {"backend", ev.backend},
+        {"parameter_size", ev.parameter_size},
+        {"context_length", ev.context_length},
+        {"warm", ev.warm},
+        {"eligible", ev.eligible},
+        {"context_check", flm::route::context_check_source_to_string(ev.context_source)},
+    };
+    if (ev.context_source == flm::route::ContextCheckSource::Exact) {
+        if (ev.prompt_tokens.has_value()) row["prompt_tokens"] = *ev.prompt_tokens;
+        if (ev.max_output_tokens.has_value()) row["max_output_tokens"] = *ev.max_output_tokens;
+    }
+    if (!ev.rejected_reason.empty()) row["rejected_reason"] = ev.rejected_reason;
+    return row;
+}
 }  // namespace
 
+flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
+    const std::shared_ptr<DiagnosticFrontend>& diag,
+    const json& request,
+    const json& effective_tools,
+    bool continue_final,
+    const flm::route::RequestSignals& signals) const {
+    flm::route::CandidateContextFit fit;
+    if (diag) fit.enforces_output_budget = diag->enforces_output_budget;
+    if (signals.has_image || signals.has_audio) {
+        fit.source = flm::route::ContextCheckSource::Estimated;
+        fit.prompt_tokens = signals.estimated_prompt_tokens;
+        return fit;
+    }
+    if (!diag || !diag->renderer || !diag->tokenizer || diag->max_length <= 0) {
+        fit.source = flm::route::ContextCheckSource::Estimated;
+        fit.prompt_tokens = signals.estimated_prompt_tokens;
+        return fit;
+    }
+    try {
+        std::lock_guard lock(diag->mutex);
+        auto& renderer = *diag->renderer;
+        if (continue_final && (renderer.single_turn || !renderer.supports_continue_final_message())) {
+            fit.source = flm::route::ContextCheckSource::Unknown;
+            return fit;
+        }
+        renderer.configure_parameter("enable_think", diag->default_think);
+        const bool is_inkling = dynamic_cast<Inkling2*>(&renderer) != nullptr;
+        const bool is_gpt_oss = dynamic_cast<GPT_OSS*>(&renderer) != nullptr;
+        const bool is_hy_memory = dynamic_cast<HyMemory*>(&renderer) != nullptr;
+        std::optional<std::string> resolved_effort;
+        std::string err_msg;
+        if (!resolve_chat_reasoning_effort(request, is_inkling, is_gpt_oss, is_hy_memory, resolved_effort, err_msg)) {
+            fit.source = flm::route::ContextCheckSource::Unknown;
+            return fit;
+        }
+        std::optional<bool> nested_think;
+        if (dynamic_cast<Qwen3*>(&renderer) != nullptr ||
+            dynamic_cast<Qwen3_5VL*>(&renderer) != nullptr ||
+            dynamic_cast<MiniCPM5*>(&renderer) != nullptr ||
+            dynamic_cast<Qwen4*>(&renderer) != nullptr) {
+            if (!chat_thinking_override_from_openai(request, nested_think, err_msg)) {
+                fit.source = flm::route::ContextCheckSource::Unknown;
+                return fit;
+            }
+        }
+        if (has_value(request, "think") && request.at("think").is_boolean()) {
+            renderer.configure_parameter("enable_think", request.at("think").get<bool>());
+        }
+        if (resolved_effort.has_value()) {
+            renderer.configure_parameter("reasoning_effort", *resolved_effort);
+        } else if (has_value(request, "reasoning_effort") && request.at("reasoning_effort").is_string()) {
+            renderer.configure_parameter("reasoning_effort", request.at("reasoning_effort").get<std::string>());
+        }
+        if (nested_think.has_value()) {
+            renderer.configure_parameter("enable_think", *nested_think);
+        }
+
+        // Apply the same media-field cleanup as run_chat_turn (drops null/empty legacy images/audios keys).
+        // Defer client-side 400 validation errors to run_chat_turn instead of turning them into 404.
+        json validated_messages = request.at("messages");
+        if (validate_chat_media(validated_messages, /*use_source_paths=*/false).has_value()) {
+            fit.source = flm::route::ContextCheckSource::Unknown;
+            return fit;
+        }
+
+        json normalized_messages;
+        std::string norm_err, norm_param;
+        if (!prepare_chat_messages_for_model(renderer, validated_messages, request.at("messages"),
+                                             diag->positional_tool_results, diag->active_tool_reasoning,
+                                             continue_final, this->raw_rgb8_limits, /*use_source_paths=*/false,
+                                             normalized_messages, nullptr, norm_err, norm_param)) {
+            fit.source = flm::route::ContextCheckSource::Unknown;
+            return fit;
+        }
+
+        const std::string rendered = renderer.apply_chat_template(normalized_messages, effective_tools, continue_final);
+        const std::vector<int> tokens = diag->tokenizer->encode(rendered);
+        if (!renderer.validate_text_prompt_tokens(tokens)) {
+            fit.source = flm::route::ContextCheckSource::Unknown;
+            fit.rejection_deficit = "prompt_incompatible";
+            return fit;
+        }
+        const long long rendered_tokens = static_cast<long long>(tokens.size());
+        const long long engine_lead = static_cast<long long>(renderer.generate_engine_lead(continue_final));
+        const bool is_oga = (diag->backend_id == flm::backend::kOgaHipepBackendId);
+        flm::route::ContextCapacityInput cap_in;
+        cap_in.rendered_tokens = rendered_tokens;
+        cap_in.trim_tokens = static_cast<long long>(renderer.prompt_trim_tokens(continue_final));
+        cap_in.engine_lead = engine_lead;
+        cap_in.max_length = diag->max_length;
+        cap_in.decode_cap = diag->decode_cap;
+        cap_in.cap_uses_rendered_tokens = is_oga;
+        cap_in.first_token_from_prefill = (!diag->enforces_output_budget && engine_lead == 0);
+        const long long offered = flm::route::offered_output_tokens(cap_in);
+
+        fit.source = flm::route::ContextCheckSource::Exact;
+        fit.prompt_tokens = rendered_tokens;
+        fit.max_output_tokens = offered;
+        return fit;
+    } catch (const std::exception&) {
+        fit.source = flm::route::ContextCheckSource::Unknown;
+        return fit;
+    }
+}
+
 bool RestHandler::evaluate_auto_route(
-    const json& request, const json& effective_tools, const std::string& effort_param,
+    const json& request, const json& effective_tools, bool continue_final,
+    const std::string& effort_param,
     const std::shared_ptr<CancellationToken>& cancellation_token,
     std::function<void(AutoRouteOutcome, bool)> on_complete) {
     AutoRouteOutcome out;
@@ -1983,46 +2276,60 @@ bool RestHandler::evaluate_auto_route(
     out.signals = flm::route::extract_request_signals(request, !effective_tools.empty());
 
     std::vector<flm::route::Candidate> candidates;
-    std::shared_ptr<DiagnosticFrontend> host_diag;
-    collect_route_snapshot(request_backend, candidates, out.device_state, &host_diag);
+    std::vector<std::shared_ptr<DiagnosticFrontend>> candidate_diags;
+    collect_route_snapshot(request_backend, candidates, out.device_state, &candidate_diags);
 
-    if (host_diag && !out.signals.has_image && !out.signals.has_audio) {
-        try {
-            std::lock_guard lock(host_diag->mutex);
-            std::string all_text;
-            for (const auto& m : request.at("messages")) {
-                if (!m.is_object()) continue;
-                const auto c = m.find("content");
-                if (c != m.end() && c->is_string()) all_text += c->get_ref<const std::string&>();
-                else if (c != m.end() && c->is_array()) {
-                    for (const auto& p : *c) {
-                        if (p.is_object() && p.value("type", "") == "text" && p.contains("text") && p["text"].is_string())
-                            all_text += p["text"].get_ref<const std::string&>();
+    // Preserve baseline request-wide complexity estimate when a public-diagnostic resident (Qwen3) is warm,
+    // without advertising it as exact or substituting it for per-candidate capacity checks.
+    if (!out.signals.has_image && !out.signals.has_audio) {
+        std::shared_ptr<DiagnosticFrontend> complexity_diag;
+        for (const auto& d : candidate_diags) {
+            if (d && d->public_diagnostics && d->tokenizer) {
+                complexity_diag = d;
+                break;
+            }
+        }
+        if (complexity_diag) {
+            try {
+                std::lock_guard lock(complexity_diag->mutex);
+                std::string all_text;
+                for (const auto& m : request.at("messages")) {
+                    if (!m.is_object()) continue;
+                    const auto c = m.find("content");
+                    if (c != m.end() && c->is_string()) all_text += c->get_ref<const std::string&>();
+                    else if (c != m.end() && c->is_array()) {
+                        for (const auto& p : *c) {
+                            if (p.is_object() && p.value("type", "") == "text" && p.contains("text") && p["text"].is_string())
+                                all_text += p["text"].get_ref<const std::string&>();
+                        }
                     }
                 }
+                if (!effective_tools.empty()) all_text += effective_tools.dump();
+                if (!all_text.empty()) {
+                    out.signals.estimated_prompt_tokens =
+                        static_cast<long long>(complexity_diag->tokenizer->encode(all_text).size()) +
+                        static_cast<long long>(request.at("messages").size() * 4);
+                    out.signals.prompt_tokens_exact = false;
+                }
+            } catch (const std::exception&) {
+                // Keep bounded heuristic estimate when resident tokenizer fails.
             }
-            if (!effective_tools.empty()) all_text += effective_tools.dump();
-            if (!all_text.empty()) {
-                out.signals.estimated_prompt_tokens =
-                    static_cast<long long>(host_diag->tokenizer->encode(all_text).size()) +
-                    static_cast<long long>(request.at("messages").size() * 4);
-                // Keep prompt_tokens_exact=false: resident tokenizer counts raw text, not each candidate's rendered template.
-                out.signals.prompt_tokens_exact = false;
-            }
-        } catch (const std::exception&) {
-            // Keep bounded heuristic estimate when resident tokenizer fails.
         }
     }
 
-    // Validate catalog-determinable reasoning compatibility before calling d3 or loading.
-    if (has_value(request, "reasoning_effort") || has_value(request, "reasoning")) {
+    // Validate catalog-determinable reasoning and chat_template_kwargs compatibility before calling d3 or loading.
+    if (has_value(request, "reasoning_effort") || has_value(request, "reasoning") ||
+        has_value(request, "chat_template_kwargs")) {
         std::vector<flm::route::Candidate> compatible;
+        std::vector<std::shared_ptr<DiagnosticFrontend>> compatible_diags;
         std::string last_err, last_param;
-        for (const auto& c : candidates) {
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            const auto& c = candidates[i];
             const auto info = supported_models.get_model_info(c.tag).second;
             std::string err_msg, err_param;
             if (catalog_family_checks(request, info, effort_param, err_msg, err_param)) {
                 compatible.push_back(c);
+                compatible_diags.push_back(i < candidate_diags.size() ? candidate_diags[i] : nullptr);
             } else {
                 last_err = std::move(err_msg);
                 last_param = std::move(err_param);
@@ -2045,6 +2352,13 @@ bool RestHandler::evaluate_auto_route(
             }
         }
         candidates = std::move(compatible);
+        candidate_diags = std::move(compatible_diags);
+    }
+
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const auto diag = (i < candidate_diags.size()) ? candidate_diags[i] : nullptr;
+        candidates[i].context_fit = evaluate_candidate_context_fit(
+            diag, request, effective_tools, continue_final, out.signals);
     }
 
     std::vector<flm::route::Candidate> eligible;
@@ -2077,6 +2391,11 @@ bool RestHandler::evaluate_auto_route(
     }
     if (!this->decision_engine) {
         out.decision_fallback_reason = "no_decision_model";
+        return finish_sync(std::move(out));
+    }
+    if (!this->decision_engine->reads_d3_requests()) {
+        // the route asks d3 questions; a d1 checkpoint reads another schema
+        out.decision_fallback_reason = "decision_model_not_d3";
         return finish_sync(std::move(out));
     }
     if (cancellation_token && cancellation_token->cancelled()) {
@@ -2195,7 +2514,7 @@ bool RestHandler::prepare_auto_chat_route(
     preflighted = true;
 
     return evaluate_auto_route(
-        body, preflight.tools, preflight.effort_param, cancellation_token,
+        body, preflight.tools, preflight.continue_final, preflight.effort_param, cancellation_token,
         [&body, &auto_routed, &routed_rule, done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
             if (outcome.error_json) {
                 done(std::move(outcome.error_json), is_async);
@@ -2295,7 +2614,9 @@ void RestHandler::handle_openai_route(const json& raw_request,
             }
             flm::route::DeviceState dev;
             collect_device_state(dev);
-            const auto signals = flm::route::extract_request_signals(request, !preflight.tools.empty());
+            auto signals = flm::route::extract_request_signals(request, !preflight.tools.empty());
+            // Keep named/default preview eligibility on baseline prompt-only estimated semantics (WP-57 scope is `model: "auto"`).
+            signals.requested_output_tokens.reset();
             const auto caps = model_list::capabilities_of(info, ctx_length);
             const std::string device = std::string(flm::backend::device_for_backend(sel.backend));
             const std::string family = info.contains("details") && info["details"].is_object()
@@ -2373,7 +2694,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
 
         // Keep the outer send_response valid in case evaluate_auto_route throws synchronously before invoking the callback.
         evaluate_auto_route(
-            request, preflight.tools, preflight.effort_param, cancellation_token,
+            request, preflight.tools, preflight.continue_final, preflight.effort_param, cancellation_token,
             [send_response, decision_tag,
              build_device_state_json = std::move(build_device_state_json)](AutoRouteOutcome outcome, bool) {
                 if (outcome.error_json) {
@@ -2383,17 +2704,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
 
                 json cands_json = json::array();
                 for (const auto& ev : outcome.result.evaluations) {
-                    json row = {
-                        {"id", ev.tag},
-                        {"device", ev.device},
-                        {"backend", ev.backend},
-                        {"parameter_size", ev.parameter_size},
-                        {"context_length", ev.context_length},
-                        {"warm", ev.warm},
-                        {"eligible", ev.eligible},
-                    };
-                    if (!ev.rejected_reason.empty()) row["rejected_reason"] = ev.rejected_reason;
-                    cands_json.push_back(std::move(row));
+                    cands_json.push_back(candidate_evaluation_to_json(ev));
                 }
                 json decision_json = nullptr;
                 if (outcome.decision.has_value()) {
@@ -2443,10 +2754,24 @@ void RestHandler::handle_openai_chat_completion(json request,
                                                bool auto_routed, bool preflighted,
                                                const std::string& preflight_effort_param,
                                                const std::string& routed_rule,
-                                               std::function<void(const std::string&)> set_route_header) {
+                                               std::function<void(const std::string&)> set_route_header,
+                                               bool batched) {
     openai_chat_sink sink(send_response, send_streaming_response, stream_include_usage(request));
     std::string effort_param = preflight_effort_param.empty() ? std::string("reasoning_effort") : preflight_effort_param;
-    if (!preflighted) {
+    const bool batch = has_value(request, "batch_messages");
+    if (batch && !preflighted) {
+        // Its conversations are in `batch_messages`, so the preflight, which wants `messages`, is not for it:
+        // the checks of the preflight that apply to a batch are these two, run_chat_batch does the rest.
+        std::string error;
+        if (!normalize_chat_reasoning(request, effort_param, error)) {
+            sink.on_error({400, "invalid_request_error", error, effort_param, std::nullopt});
+            return;
+        }
+        if (auto invalid = flm::openai::validate_generation_params(request, /*chat=*/true)) {
+            send_response(*invalid);
+            return;
+        }
+    } else if (!preflighted) {
         ChatPreflight preflight;
         if (auto err = preflight_openai_chat(request, preflight)) {
             sink.on_error(*err);
@@ -2475,8 +2800,13 @@ void RestHandler::handle_openai_chat_completion(json request,
     if (auto_routed && !routed_rule.empty() && set_route_header) {
         on_before_begin = [cb = std::move(set_route_header), rule = routed_rule] { cb(rule); };
     }
+    if (batch) {
+        run_chat_batch(request, send_response, cancellation_token, effort_param);
+        return;
+    }
+    flm_prof::point("rest.chat_begin");
     run_chat_turn(request, sink, cancellation_token, /*discard_failed_stream_tail=*/true, effort_param, 0, false,
-                  target, /*allow_pull=*/!auto_routed, /*report_canonical_tag=*/auto_routed, on_before_begin);
+                  target, /*allow_pull=*/!auto_routed, /*report_canonical_tag=*/auto_routed, on_before_begin, batched);
 }
 
 /// \brief Validate and resolve `reasoning_effort` for a Chat Completions request.
@@ -2542,7 +2872,7 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
     }
     if (canonical && !resident) return make_error(409, "The requested model is not resident", "model");
     if (!resident) return make_error(503, "No chat model is ready");
-    if (!host) return make_error(501, "Prompt diagnostics are not supported for this frontend", "model");
+    if (!host || !host->public_diagnostics) return make_error(501, "Prompt diagnostics are not supported for this frontend", "model");
     std::lock_guard lock(host->mutex);
     if (path != "/apply-template") return flm::prompt_tokens(path, request, *host->tokenizer);
 
@@ -2664,7 +2994,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                                 bool discard_failed_stream_tail, const std::string& effort_param,
                                 int thinking_budget, bool use_source_paths, Target target,
                                 bool allow_pull, bool report_canonical_tag,
-                                const std::function<void()>& on_before_begin) {
+                                const std::function<void()>& on_before_begin, bool batched) {
     failed_turn_closes sink(protocol_sink, cancellation_token);
     auto bad_request = [&sink](const std::string& message, const std::string& param = std::string()) {
         sink.on_error({400, "invalid_request_error", message, param, std::nullopt});
@@ -2730,8 +3060,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             pre_is_inkling = (family == "inkling-2" || family == "inkling-2-dflash2");
             pre_is_gpt_oss = (family == "gpt-oss");
             pre_is_hy_memory = (family == "hy-memory");
-            pre_reads_template_think = (family == "qwen3" || family == "qwen3.5" || family == "qwen3.5-dflash2" ||
-                                        family == "minicpm5" || family == "qwen4" || family == "qwen4-dflash2");
+            pre_reads_template_think = family_reads_template_think(family);
             if (thinking_budget > 0) {
                 bool supported = false;
                 if (family == "qwen3") {
@@ -2912,46 +3241,63 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             }
         }
 
+        // FLM_MINICPM_V_BATCH: this request shares the model with other batched ones. Everything it does with the
+        // model up to handing its job over happens under the batch's host lock; the NPU thread does the rest.
+        std::shared_ptr<minicpm_v_q80_batch::batcher> batch;
+        std::unique_lock<std::mutex> batch_host_lock;
+        std::shared_ptr<minicpm_v_q80_batch::job> batch_job;
+        struct batch_job_wait {
+            std::shared_ptr<minicpm_v_q80_batch::job>& job;
+            // the shared lease ends when this handler returns: never before the NPU thread is done with the job
+            ~batch_job_wait() {
+                if (!job) return;
+                job->abandoned.store(true);
+                std::unique_lock<std::mutex> lock(job->mutex);
+                job->cv.wait(lock, [this] { return job->done; });
+            }
+        } batch_job_waiter{batch_job};
+        if (batched) {
+            auto* model_q80 = dynamic_cast<MiniCPM_V_Q80*>(auto_chat_engine.get());
+            if (model_q80 == nullptr) {
+                sink.on_error({500, "server_error", "The batch path needs the MiniCPM-V-4.7 Q8_0 model", "", std::nullopt});
+                return;
+            }
+            {
+                std::lock_guard lock(chat->batch_mutex);
+                if (!chat->batch) {
+                    chat->batch = std::make_shared<minicpm_v_q80_batch::batcher>(
+                        *model_q80, minicpm_v_batch_slots(), [chat] { chat->prompt_cache.reset(); });
+                }
+                batch = chat->batch;
+            }
+            batch_host_lock = batch->lock_host();
+        }
+        // the serial path's clears; a batched request never touches the engine, the NPU thread clears its slot
+        auto drop_context = [&] {
+            if (batched) return;
+            auto_chat_engine->clear_context();
+            chat->prompt_cache.reset();
+        };
+        auto drop_prompt_cache = [&] {
+            if (!batched) chat->prompt_cache.reset();
+        };
+        auto context_length = [&] {
+            if (batched) return batch_job ? batch_job->context_tokens : 0;
+            return auto_chat_engine->get_current_context_length();
+        };
+
         configure_chat_engine_parameters(*auto_chat_engine, request, /*signed_penalties=*/true, nested_think, resolved_effort);
         apply_sampling_request(*auto_chat_engine, request);
 
-        std::vector<size_t> original_indices;
-        try {
-            current_messages = flm::chat::normalize_messages(current_messages, auto_chat_engine->message_roles(),
-                                                              (chat->positional_tool_results || chat->active_tool_reasoning) ? &original_indices : nullptr);
-        } catch (const flm::chat::message_error& e) {
-            bad_request(e.what());
-            return;
-        }
         std::vector<std::shared_ptr<const raw_rgb8_batch_t>> raw_rgb8;
         {
-            // raw RGB8 frames only go to MiniCPM-V; any other model gets a clear 400 rather than a dropped image
-            const bool takes_raw = dynamic_cast<MiniCPM_V*>(auto_chat_engine.get()) != nullptr ||
-                                   dynamic_cast<MiniCPM_V_BF16*>(auto_chat_engine.get()) != nullptr;
-            std::string raw_error;
-            current_messages = normalize_template(current_messages, takes_raw ? &raw_rgb8 : nullptr, &raw_error, this->raw_rgb8_limits, use_source_paths);
-            if (!raw_error.empty()) {
-                bad_request(raw_error);
-                return;
-            }
-        }
-        if (current_messages.empty()) {
-            bad_request("'messages' must contain at least one non-empty message", "messages");
-            return;
-        }
-        if (chat->active_tool_reasoning) {
-            flm::chat::apply_active_tool_reasoning(current_messages, request.at("messages"), original_indices);
-        }
-        if (chat->positional_tool_results) {
-            if (auto error = flm::chat::order_parallel_tool_results(current_messages, original_indices)) {
-                bad_request(error->message, error->param);
-                return;
-            }
-        }
-        if (continue_final) {
-            request_error = continue_final_message_error(current_messages);
-            if (!request_error.empty()) {
-                bad_request(request_error);
+            const json validated_messages = std::move(current_messages);
+            std::string norm_err, norm_param;
+            if (!prepare_chat_messages_for_model(*auto_chat_engine, validated_messages, request.at("messages"),
+                                                 chat->positional_tool_results, chat->active_tool_reasoning,
+                                                 continue_final, this->raw_rgb8_limits, use_source_paths,
+                                                 current_messages, &raw_rgb8, norm_err, norm_param)) {
+                bad_request(norm_err, norm_param);
                 return;
             }
         }
@@ -2974,7 +3320,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 return;
             }
         }
-        else {
+        else if (!batched) {
             // A model switch needs no case of its own: ensure_model_loaded
             // resets the cache whenever it replaces the engine, so the first
             // request on a new engine is a miss.
@@ -3033,6 +3379,10 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             bad_request(e.what());
             return;
         }
+        if (batched && meta_info.constraint) {
+            sink.on_error({500, "server_error", "The batch path cannot apply a decoding constraint", "", std::nullopt});
+            return;
+        }
         // tool markup is only a tool call when the request offered tools
         chat_parse_options parse_options;
         parse_options.tools = &tools;
@@ -3069,7 +3419,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             end.decoding_duration = meta_info.decoding_duration;
             if (generated || stream) {
                 // a turn cancelled before it began reports its usage only on a stream
-                end.context_tokens = auto_chat_engine->get_current_context_length();
+                end.context_tokens = context_length();
                 end.context_capacity = auto_chat_engine->get_max_length();
             }
             end.prefix_cache = meta_info.prefix_cache.valid ? &meta_info.prefix_cache : nullptr;
@@ -3081,6 +3431,65 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 last_chat = *pending_last_chat;
             }
         }
+        // insert() and generate(), or the batch's: prepare under the host lock, then the NPU thread runs the job
+        auto do_insert = [&]() -> bool {
+            if (!batched) {
+                return auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token->cancelled(); });
+            }
+            auto job = std::make_shared<minicpm_v_q80_batch::job>();
+            {
+                std::unique_lock<std::mutex> host = std::move(batch_host_lock);
+                if (!static_cast<MiniCPM_V_Q80*>(auto_chat_engine.get())->batch_prepare(meta_info, uniformed_input, *job)) {
+                    return false;
+                }
+            }
+            job->length_limit = length_limit;
+            minicpm_v_q80_batch::job* raw_job = job.get();
+            job->is_cancelled = [cancellation_token, raw_job] {
+                return cancellation_token->cancelled() || raw_job->abandoned.load();
+            };
+            batch_job = job;
+            batch->submit(job);
+            if (job->wait_admitted()) {
+                meta_info.prefill_duration = job->prefill_ns;
+                return true;
+            }
+            std::lock_guard lock(job->mutex);
+            if (job->reason == CANCEL_DETECTED) {
+                meta_info.stop_reason = CANCEL_DETECTED;
+                return false;
+            }
+            if (job->error_session_cleared) {
+                throw ModelRequestError(job->error_code, true, job->error_message);
+            }
+            meta_info.stop_reason = ERROR_DETECTED;
+            meta_info.error_message = job->error_message;
+            meta_info.error_code = job->error_code;
+            return false;
+        };
+        auto do_generate = [&](std::ostream& os) -> std::string {
+            if (!batched) {
+                return auto_chat_engine->generate(meta_info, length_limit, os, [&] { return cancellation_token->cancelled(); });
+            }
+            std::string result, text;
+            std::vector<int> ids;
+            while (batch_job->take(ids)) {
+                for (int id : ids) {
+                    if (!batch->text(id, text)) continue;
+                    os << text << std::flush;
+                    result += text;
+                }
+                ids.clear();
+            }
+            std::lock_guard lock(batch_job->mutex);
+            if (batch_job->error_code != 0) {
+                throw ModelRequestError(batch_job->error_code, batch_job->error_session_cleared, batch_job->error_message);
+            }
+            meta_info.stop_reason = batch_job->reason;
+            meta_info.generated_tokens = batch_job->generated_tokens;
+            meta_info.decoding_duration = batch_job->decode_ns;
+            return result;
+        };
         const std::string& reply_model = report_canonical_tag ? chat->tag : model;
         if (stream){
             if (on_before_begin) on_before_begin();
@@ -3092,33 +3501,29 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
 
             header_print("FLM", "Start prefill...");
             try {
-                bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token->cancelled(); });
+                bool success = do_insert();
                 if (!success) {
                     if (meta_info.stop_reason == CANCEL_DETECTED || cancellation_token->cancelled()) {
                         meta_info.stop_reason = CANCEL_DETECTED;
                         header_print("❌ ", "Prefill Cancelled!");
                         sink.on_end(turn_end(ostream.finish(), false));
-                        auto_chat_engine->clear_context();
-                        chat->prompt_cache.reset();
+                        drop_context();
                         return;
                     }
 
                     sink.on_error(prefill_failed_error(meta_info));
-                    auto_chat_engine->clear_context();
-                    chat->prompt_cache.reset();
+                    drop_context();
                     return;
                 }
             } catch (const ModelRequestError& error) {
                 sink.on_error(model_error(error));
                 if (error.session_cleared()) {
-                    auto_chat_engine->clear_context();
-                    chat->prompt_cache.reset();
+                    drop_context();
                 }
                 return;
             } catch (const std::exception& e) {
                 sink.on_error(engine_exception_error(e));
-                auto_chat_engine->clear_context();
-                chat->prompt_cache.reset();
+                drop_context();
                 return;
             }
             chat_turn_start start;
@@ -3149,7 +3554,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 sink.on_start(start);
                 header_print("FLM", "Start generating...");
                 generating = true;
-                auto_chat_engine->generate(meta_info, length_limit, ostream, [&] { return cancellation_token->cancelled(); });
+                do_generate(ostream);
                 generating = false;
                 if (trace_decode) {
                     std::fprintf(stderr, "\nflm.test_decode_end model=%s tokens=%d cancelled=%d\n", chat->tag.c_str(),
@@ -3157,17 +3562,16 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 }
             } catch (const ModelRequestError& error) {
                 sink.on_error(model_error(error));
-                if (error.session_cleared()) chat->prompt_cache.reset();
+                if (error.session_cleared()) drop_prompt_cache();
                 return;
             } catch (const std::exception& e) {
-                auto_chat_engine->clear_context();
-                chat->prompt_cache.reset();
+                drop_context();
                 sink.on_error(engine_exception_error(e));
                 return;
             }
             if (meta_info.stop_reason == CANCEL_DETECTED) {
                 header_print("❌ ", "Generation Cancelled!");
-                chat->prompt_cache.reset();
+                drop_prompt_cache();
             }
 
             try {
@@ -3182,7 +3586,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
                 header_print("ERROR", std::string("Finishing the stream failed: ") + e.what());
                 sink.on_error(engine_exception_error(e));
             }
-            log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
+            log_request_summary(meta_info, context_length(), auto_chat_engine->get_max_length());
         }
         else {
             if (on_before_begin) on_before_begin();
@@ -3196,34 +3600,33 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             std::ostream& out = lstream ? static_cast<std::ostream&>(*lstream) : nstream;
             std::string response_text;
             header_print("FLM", "Start prefill...");
+            flm_prof::point("rest.pre_insert");
+            const auto prof_insert_start = flm_prof::now();
             try {
-                bool success = auto_chat_engine->insert(meta_info, uniformed_input, [&] { return cancellation_token->cancelled(); });
+                bool success = do_insert();
+                flm_prof::since("rest.insert", prof_insert_start);
                 if (!success) {
                     if (meta_info.stop_reason == CANCEL_DETECTED || cancellation_token->cancelled()) {
                         meta_info.stop_reason = CANCEL_DETECTED;
                         header_print("❌ ", "Prefill Cancelled!");
                         const chat_msg no_message;  // end.message points at it
                         sink.on_end(turn_end(no_message, false));
-                        auto_chat_engine->clear_context();
-                        chat->prompt_cache.reset();
+                        drop_context();
                         return;
                     }
                     sink.on_error(prefill_failed_error(meta_info));
-                    auto_chat_engine->clear_context();
-                    chat->prompt_cache.reset();
+                    drop_context();
                     return;
                 }
             } catch (const ModelRequestError& error) {
                 sink.on_error(model_error(error));
                 if (error.session_cleared()) {
-                    auto_chat_engine->clear_context();
-                    chat->prompt_cache.reset();
+                    drop_context();
                 }
                 return;
             } catch (const std::exception& e) {
                 sink.on_error(engine_exception_error(e));
-                auto_chat_engine->clear_context();
-                chat->prompt_cache.reset();
+                drop_context();
                 return;
             }
             chat_turn_start start;
@@ -3234,23 +3637,24 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             }
             sink.on_start(start);
             header_print("FLM", "Start generating...");
+            const auto prof_generate_start = flm_prof::now();
             try {
-                response_text = auto_chat_engine->generate(meta_info, length_limit, out, [&] { return cancellation_token->cancelled(); });
+                response_text = do_generate(out);
                 out.flush();
+                flm_prof::since("rest.generate", prof_generate_start);
             } catch (const ModelRequestError& error) {
                 sink.on_error(model_error(error));
                 if (error.session_cleared()) {
-                    auto_chat_engine->clear_context();
-                    chat->prompt_cache.reset();
+                    drop_context();
                 }
                 return;
             } catch (const std::exception& e) {
                 sink.on_error(engine_exception_error(e));
-                auto_chat_engine->clear_context();
-                chat->prompt_cache.reset();
+                drop_context();
                 return;
             }
             // A character the generation stopped partway through can never be finished
+            const auto prof_finish_start = flm_prof::now();
             response_text = sanitize_utf8(response_text);
             chat_msg message = chat_parse(spec, output_prefill() + response_text, false, parse_options);
             for (chat_tool_call& call : message.tool_calls) {
@@ -3259,10 +3663,11 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             const chat_turn_end end = turn_end(message, true);
             if (meta_info.stop_reason == CANCEL_DETECTED) {
                 header_print("❌ ", "Generation Cancelled!");
-                chat->prompt_cache.reset();
+                drop_prompt_cache();
             }
-            log_request_summary(meta_info, auto_chat_engine->get_current_context_length(), auto_chat_engine->get_max_length());
+            log_request_summary(meta_info, context_length(), auto_chat_engine->get_max_length());
             sink.on_end(end);
+            flm_prof::since("rest.finish", prof_finish_start, "tokens=" + std::to_string(meta_info.generated_tokens));
         }
 
     } catch (const std::exception& e) {
@@ -3270,21 +3675,26 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
     }
 }
 
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
-///@brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...), with the Whisper path's formats:
+#ifndef FLM_NO_AUDIO
+///@brief /v1/audio/transcriptions on an ASR engine of its own: Cohere Transcribe (-a cohere-transcribe2:...) or
+///       Parakeet-TDT (-a parakeet-tdt-v2:...), with the Whisper path's formats:
 ///       json {model, text}; text; verbose_json {task, language, duration, text, segments, words, model}; srt; vtt. With
-///       stream, the OpenAI transcription events: one transcript.text.delta per segment as each chunk (<= 35 s) is done
-///       (with the segment's start, end and words beside the delta), then transcript.text.done and `data: [DONE]`. Segments are cut from the word times at pauses (CohereASR::group_words), or are the chunks when
-///       the request needs no times (json, text).
-void RestHandler::handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
+///       stream, the OpenAI transcription events: one transcript.text.delta per segment as each chunk (Cohere <= 35 s,
+///       Parakeet <= 30 s) is done (with the segment's start, end and words beside the delta), then transcript.text.done
+///       and `data: [DONE]`. Segments are cut from the word times (Asr::group_words), or are the chunks when the request
+///       needs no times (json, text).
+///@param engine CohereASR or ParakeetASR
+///@param tag the model that ran (the answer's model), not the name the request asked for
+template <class Asr>
+void RestHandler::handle_engine_transcription(Asr& engine, const std::string& tag, const json& request,
+                                              const std::string& response_format, bool stream,
                                               std::function<void(const json&)> send_response,
                                               StreamResponseCallback send_streaming_response,
                                               std::shared_ptr<CancellationToken> cancellation_token) {
     const std::string language = request.value("language", "");
-    const std::string answer_model = this->cohere_asr_tag;  // the model that ran, not the name the request asked for
-    if (!language.empty() && !this->cohere_asr_engine->has_language(language)) {
-        send_response({{"error", {{"message", this->cohere_asr_tag + " has no language '" + language +
-                                              "' (ar de el en es fr it ja ko nl pl pt vi zh; none to detect it)"},
+    const std::string answer_model = tag;
+    if (!language.empty() && !engine.has_language(language)) {
+        send_response({{"error", {{"message", tag + " has no language '" + language + "' (" + Asr::languages() + ")"},
                                   {"type", "invalid_request_error"}, {"code", 400}}}});
         return;
     }
@@ -3292,17 +3702,17 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
     const std::vector<uint8_t> audio(file_content.begin(), file_content.end());
     const bool timed = stream || response_format == "verbose_json" || response_format == "srt" || response_format == "vtt";
     auto cancelled = [&cancellation_token] { return cancellation_token && cancellation_token->cancelled(); };
-    auto words_json = [](const std::vector<CohereASR::word>& words) {
+    auto words_json = [](const std::vector<typename Asr::word>& words) {
         json a = json::array();
         for (const auto& w : words) a.push_back({{"word", w.text}, {"start", w.start}, {"end", w.end}});
         return a;
     };
     const bool log_transcript = flm::log_privacy::raw_output_enabled();
-    header_print("FLM", "Transforming audio to text (" << this->cohere_asr_tag << (stream ? ", streaming" : "") << ")...");
-    CohereASR::result r;
+    header_print("FLM", "Transforming audio to text (" << tag << (stream ? ", streaming" : "") << ")...");
+    typename Asr::result r;
     int seg_id = 0;
     try {
-        r = this->cohere_asr_engine->transcribe(audio, language, timed, [&](const CohereASR::segment& s) {
+        r = engine.transcribe(audio, language, timed, [&](const typename Asr::segment& s) {
             if (log_transcript) std::cout << "[" << s.start << " - " << s.end << "] " << s.text << std::endl;
             if (!stream) return;
             // the delta carries the separator the full text puts between segments (none for Chinese and Japanese)
@@ -3311,7 +3721,7 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
             if (!s.words.empty()) event["words"] = words_json(s.words);
             send_streaming_response(json("data: " + event.dump() + "\n\n"), false);
         }, cancelled);
-    } catch (const CohereASR::undecodable_audio& e) {
+    } catch (const typename Asr::undecodable_audio& e) {
         // nothing was streamed yet: the audio and the language are checked before the first chunk
         send_response({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}, {"code", 415}}}});
         return;
@@ -3362,6 +3772,260 @@ void RestHandler::handle_cohere_transcription(const json& request, const std::st
 }
 #endif
 
+std::optional<std::string> RestHandler::backend_lacking(const std::string& model_tag, const std::string& request_backend,
+                                                        flm::backend::BackendFeature feature) {
+    if (model_tag == "model-faker") return std::nullopt; // the model that is loaded: nothing to resolve
+    try {
+        // as ensure_model_loaded resolves it
+        const auto plan = resolve_model_load(supported_models.rectify_model_tag(model_tag), supported_models,
+                                             request_backend.empty() ? backend : request_backend);
+        const auto traits = flm::backend::BackendRegistry::instance().traits(plan.family, plan.selection.backend,
+                                                                             plan.selection.provider);
+        if (!traits.features.has(feature)) return plan.selection.backend;
+    } catch (const std::exception&) {
+        // a tag or a backend that does not resolve is ensure_model_loaded's to report
+    }
+    return std::nullopt;
+}
+
+///@brief Run the conversations of a request's `batch_messages` together
+///@note An FLM extension of Chat Completions. `batch_messages` is an array of `messages` arrays, each a
+///      conversation of its own: none sees another, nor the conversation the server holds, which a batch
+///      leaves as it is. The request's other fields apply to every conversation. The reply is one
+///      chat.completion whose choice i answers conversation i and carries that conversation's `usage`.
+///      Which conversations run as one batch is the model's to decide (BatchChatModel::generate_batch).
+///@note A backend feature (BackendFeature::kChatBatch): a model whose backend was registered without it
+///      is refused with HTTP 400 before it is loaded, so such a request loads and unloads nothing.
+///      Not streamed, and without tools, response_format, logprobs, continue_final_message, ignore_eos
+///      or min_tokens: the request is refused when it asks for one.
+///@param request the request, in the Chat Completions shape but for `batch_messages`
+///@param send_response sends the one body of the response
+///@param cancellation_token set when the client goes away
+void RestHandler::run_chat_batch(const json& request, std::function<void(const json&)> send_response,
+                                 std::shared_ptr<CancellationToken> cancellation_token,
+                                 const std::string& effort_param) {
+    auto fail = [&send_response](const chat_error& error) { send_response(openai_error_json(error)); };
+    auto bad_request = [&fail](const std::string& message, const std::string& param = std::string()) {
+        fail({400, "invalid_request_error", message, param, std::nullopt});
+    };
+    try {
+        const json& batch = request.at("batch_messages");
+        if (!batch.is_array() || batch.empty()) {
+            bad_request("'batch_messages' must be a non-empty array of 'messages' arrays", "batch_messages");
+            return;
+        }
+        // where conversation i is in the request, for an error about it
+        auto at = [](size_t i) { return "batch_messages[" + std::to_string(i) + "]"; };
+        for (size_t i = 0; i < batch.size(); i++) {
+            if (!batch[i].is_array() || batch[i].empty()) {
+                bad_request("'" + at(i) + "' must be a non-empty array of messages", "batch_messages");
+                return;
+            }
+        }
+        // a field counts as asked for unless it is false, 0 or an empty array, which ask for nothing
+        auto asked = [&request](const char* key) {
+            if (!has_value(request, key)) return false;
+            const json& v = request.at(key);
+            return !(v.is_boolean() && !v.get<bool>()) && !(v.is_number() && v.get<double>() == 0) &&
+                   !(v.is_array() && v.empty());
+        };
+        for (const char* key : {"messages", "stream", "tools", "tool_choice", "response_format", "logprobs",
+                                "continue_final_message", "ignore_eos", "min_tokens"}) {
+            if (asked(key)) {
+                bad_request(std::string("'") + key + "' cannot be combined with 'batch_messages'", key);
+                return;
+            }
+        }
+        std::string model = value_or(request, "model", current_chat_tag());
+        const std::string request_backend = value_or(request, "backend", std::string());
+        const auto budget = output_budget(request);
+        const int length_limit = budget.value_or(4096);
+        if (auto error = generation_model_error(model)) {
+            const auto& body = error->at("error");
+            fail({body.at("code").get<int>(), body.at("type").get<std::string>(),
+                  body.at("message").get<std::string>(), body.value("param", std::string()), std::nullopt});
+            return;
+        }
+        if (model == "model-faker" && !chat_models[last_chat]) {
+            fail(model_load_failed_error(model, {}));
+            return;
+        }
+        auto unsupported = [&](const std::string& backend_id) {
+            bad_request("'batch_messages' is not supported by " + model + " on backend '" + backend_id + "'", "batch_messages");
+        };
+        // Before the model is loaded: a backend without batches is not touched by a request for one.
+        if (const auto lacking = backend_lacking(model, request_backend, flm::backend::BackendFeature::kChatBatch)) {
+            unsupported(*lacking);
+            return;
+        }
+        std::vector<json> conversations(batch.begin(), batch.end());
+        for (size_t i = 0; i < conversations.size(); i++) {
+            if (auto error = validate_chat_media(conversations[i])) {
+                // the check names a part from `messages` on: put it in its conversation
+                error->message = at(i) + ": " + error->message;
+                if (error->param.starts_with("messages")) error->param = at(i) + error->param.substr(8);
+                fail(*error);
+                return;
+            }
+        }
+
+        auto load_start_time = time_utils::now();
+        std::string refusal;
+        auto* chat = ensure_model_loaded(model, request_backend, &refusal);
+        if (!chat) {
+            fail(model_load_failed_error(model, refusal));
+            return;
+        }
+        auto& auto_chat_engine = chat->engine;
+        auto load_end_time = time_utils::now();
+        // Before the request's settings reach the model: a model that runs no batch is left as it was. The backend
+        // states the feature, but what is installed may still lack it (an OGA without the calls a batch needs).
+        auto* const batch_engine = dynamic_cast<BatchChatModel*>(auto_chat_engine.get());
+        if (!batch_engine || batch_engine->batch_rows() == 0) {
+            unsupported(auto_chat_engine->backend_id());
+            return;
+        }
+        std::optional<std::string> resolved_effort;
+        std::string effort_error;
+        if (!resolve_chat_reasoning_effort(request, false, false, false, resolved_effort, effort_error)) {
+            bad_request(effort_error, effort_param);
+            return;
+        }
+        configure_chat_engine_parameters(*auto_chat_engine, request, /*signed_penalties=*/true, std::nullopt, resolved_effort);
+        apply_sampling_request(*auto_chat_engine, request);
+
+        // raw RGB8 frames only go to MiniCPM-V; any other model gets a clear 400 rather than a dropped image
+        const bool takes_raw = dynamic_cast<MiniCPM_V*>(auto_chat_engine.get()) != nullptr;
+        std::vector<chat_batch_turn_t> turns(conversations.size());
+        // --max-raw-frames and --max-raw-mb are what one request may carry: here, all its conversations
+        size_t raw_frames = 0;
+        size_t raw_bytes = 0;
+        for (size_t i = 0; i < conversations.size(); i++) {
+            json messages;
+            try {
+                messages = flm::chat::normalize_messages(conversations[i], auto_chat_engine->message_roles(), nullptr);
+            } catch (const flm::chat::message_error& e) {
+                bad_request(at(i) + ": " + e.what());
+                return;
+            }
+            std::vector<std::shared_ptr<const raw_rgb8_batch_t>> raw_rgb8;
+            std::string raw_error;
+            messages = normalize_template(messages, takes_raw ? &raw_rgb8 : nullptr, &raw_error, this->raw_rgb8_limits);
+            if (!raw_error.empty()) {
+                bad_request(at(i) + ": " + raw_error);
+                return;
+            }
+            if (messages.empty()) {
+                bad_request("'" + at(i) + "' must contain at least one non-empty message", "batch_messages");
+                return;
+            }
+            for (const auto& frames : raw_rgb8) {
+                raw_frames += (size_t)frames->frames;
+                raw_bytes += frames->data.size();
+            }
+            if (raw_frames > this->raw_rgb8_limits.max_frames || raw_bytes > this->raw_rgb8_limits.max_bytes) {
+                bad_request(at(i) + ": the conversations up to this one carry more than " +
+                            std::to_string(this->raw_rgb8_limits.max_frames) + " frames or " +
+                            std::to_string(this->raw_rgb8_limits.max_bytes) + " bytes of raw frames in one request",
+                            "batch_messages");
+                return;
+            }
+            turns[i].input.messages = std::move(messages);
+            turns[i].input.raw_rgb8 = std::move(raw_rgb8);
+            turns[i].input.requested_max_new_tokens = budget;
+            turns[i].meta_info.load_duration = (uint64_t)time_utils::duration_ns(load_start_time, load_end_time).first;
+            turns[i].meta_info.max_prefill_len = chat->prefill_chunk;
+        }
+        conversations.clear();
+
+        header_print("FLM", "Start a batch of " << turns.size() << " conversation(s)...");
+        const auto batch_start_time = time_utils::now();
+        try {
+            batch_engine->generate_batch(turns, length_limit, [&] { return cancellation_token->cancelled(); });
+        } catch (const ModelRequestError& error) {
+            fail(model_error(error));
+            if (error.session_cleared()) {
+                auto_chat_engine->clear_context();
+                chat->prompt_cache.reset();
+            }
+            return;
+        } catch (const std::exception& e) {
+            fail(engine_exception_error(e));
+            auto_chat_engine->clear_context();
+            chat->prompt_cache.reset();
+            return;
+        }
+        const double batch_s = static_cast<double>(time_utils::duration_ns(batch_start_time, time_utils::now()).first) / 1e9;
+
+        const chat_format_spec& spec = auto_chat_engine->get_chat_format();
+        const json no_tools = json::array();
+        chat_parse_options parse_options;
+        parse_options.tools = &no_tools;
+        parse_options.parse_tool_calls = false;
+        json choices = json::array();
+        long long prompt_tokens = 0;
+        long long generated_tokens = 0;
+        for (size_t i = 0; i < turns.size(); i++) {
+            const chat_meta_info_t& meta = turns[i].meta_info;
+            if (meta.stop_reason == CANCEL_DETECTED) {
+                // the client went away: nobody is left to read a body
+                header_print("❌ ", "Batch Cancelled!");
+                send_response(json());
+                return;
+            }
+            // A character the generation stopped partway through can never be finished
+            const chat_msg parsed = chat_parse(spec, chat_format_prefill(spec, meta.prompt_tail, false, false) +
+                                                         sanitize_utf8(turns[i].text), false, parse_options);
+            json message;
+            message["role"] = "assistant";
+            if (!parsed.reasoning.empty()) {
+                message["reasoning_content"] = parsed.reasoning;
+            }
+            message["content"] = parsed.content;
+            choices.push_back({
+                {"index", i},
+                {"message", message},
+                {"logprobs", nullptr},
+                {"finish_reason", openai_finish_reason(chat_finish_from(meta.stop_reason))},
+                {"usage", {
+                    {"prompt_tokens", meta.prompt_tokens},
+                    {"completion_tokens", meta.generated_tokens},
+                    {"total_tokens", meta.prompt_tokens + meta.generated_tokens},
+                    // of the batch the conversation ran in: its prompts are prefilled together
+                    {"prefill_duration_ttft", static_cast<double>(meta.prefill_duration) / 1'000'000'000},
+                    // from there to this conversation's last token
+                    {"decoding_duration", static_cast<double>(meta.decoding_duration) / 1'000'000'000},
+                }}
+            });
+            prompt_tokens += meta.prompt_tokens;
+            generated_tokens += meta.generated_tokens;
+        }
+        std::ostringstream summary;
+        summary << std::fixed << std::setprecision(3) << "Batch done: " << turns.size() << " conversation(s), prompt "
+                << prompt_tokens << " tokens, generated " << generated_tokens << " tokens in " << batch_s << " s";
+        header_print("FLM", summary.str());
+        send_response(json{
+            {"id", flm::openai::random_id("chatcmpl-", 24)},
+            {"object", "chat.completion"},
+            {"created", static_cast<long long>(std::time(nullptr))},
+            {"model", model},
+            {"choices", choices},
+            {"usage", {
+                {"prompt_tokens", prompt_tokens},
+                {"prompt_tokens_details", {{"cached_tokens", 0}}},
+                {"completion_tokens", generated_tokens},
+                {"total_tokens", prompt_tokens + generated_tokens},
+                {"load_duration", static_cast<double>(turns.front().meta_info.load_duration) / 1'000'000'000},
+                // rendering the prompts, the vision model and every batch the conversations ran in
+                {"batch_duration", batch_s},
+            }},
+            {"service_tier", "default"}
+        });
+    } catch (const std::exception& e) {
+        fail(exception_error(e));
+    }
+}
+
 ///@brief Handle the openai audio transcriptions request
 ///@param request the request
 ///@param send_response the send response
@@ -3370,6 +4034,12 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                                         std::function<void(const json&)> send_response,
                                         StreamResponseCallback send_streaming_response,
                                         std::shared_ptr<CancellationToken> cancellation_token) {
+#ifdef FLM_NO_AUDIO
+    (void)request;
+    (void)send_streaming_response;
+    (void)cancellation_token;
+    send_response(flm::error_model::make_error(400, flm::kNoAudioMessage));
+#else
     try {
         if (!request.contains("file") || !request["file"].is_string()) {
             send_response({{"error", {{"message", "the request has no audio file (multipart field \"file\")"}, {"type", "invalid_request_error"}, {"code", 400}}}});
@@ -3396,13 +4066,18 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         }
         // Segments need the timestamps; json and text are the same transcript without them.
         const bool timed = response_format == "verbose_json" || response_format == "srt" || response_format == "vtt";
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
         if (this->cohere_asr_engine) {
             // -a cohere-transcribe2:...: it answers every transcription, whatever the model name
-            handle_cohere_transcription(request, response_format, stream, send_response, send_streaming_response, cancellation_token);
+            handle_engine_transcription(*this->cohere_asr_engine, this->cohere_asr_tag, request, response_format, stream,
+                                        send_response, send_streaming_response, cancellation_token);
             return;
         }
-#endif
+        if (this->parakeet_asr_engine) {
+            // -a parakeet-tdt-v2:...: the same, English only
+            handle_engine_transcription(*this->parakeet_asr_engine, this->parakeet_asr_tag, request, response_format, stream,
+                                        send_response, send_streaming_response, cancellation_token);
+            return;
+        }
         // A model that transcribes by itself (r2t2) answers when it is the one asked for; any other model name is served by
         // the Whisper sidecar (--asr 1), as before.
         Qwen3_ASR* self_asr = nullptr;
@@ -3459,7 +4134,6 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                                                      language_name, duration, [&] { return cancellation_token->cancelled(); });
                 transcript_log << std::endl;
             } else {
-#ifndef FASTFLOWLM_LINUX_LIMITED_MODELS
             this->whisper_engine->load_audio(audio_raw);
             header_print("FLM", "Transforming audio to text...");
             transcript_log << "Audio content: " << std::flush;
@@ -3468,9 +4142,15 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
             language_name = audio_result.second;
             duration = this->whisper_engine->audio_duration();
             transcript_log << std::endl;
-#else
-            throw std::runtime_error("ASR models are not supported in this build");
-#endif
+            int redone = 0, silent = 0, steps = 0, first_steps = 0;
+            for (const whisper_window::Record& window : this->whisper_engine->last_windows()) {
+                redone += window.attempts > 1;
+                silent += window.skipped;
+                steps += window.decoder_steps;
+                first_steps += window.first_attempt_steps;
+            }
+            header_print("FLM", "Whisper windows: " << this->whisper_engine->last_windows().size() << ", redone: " << redone
+                         << ", silent: " << silent << ", decoder steps: " << steps << " (first attempts: " << first_steps << ")");
             }
 
             if (response_format == "json") {
@@ -3491,23 +4171,24 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
                     response = transcript::to_vtt(segments);
                 }
                 else {
-                    // Whisper's decoder keeps no per-segment statistics: tokens,
-                    // avg_logprob, compression_ratio and no_speech_prob are
-                    // placeholders that no client filter drops a segment on.
+                    // As openai-whisper, a segment carries the numbers of the window it was decoded in.
+                    // r2t2 keeps no such numbers: zeros there, which no client filter drops a segment on.
                     json segments_json = json::array();
                     std::string text;
                     for (const transcript::Segment& segment : segments) {
+                        const whisper_window::Record* window =
+                            self_asr ? nullptr : whisper_window::window_at(this->whisper_engine->last_windows(), segment.start);
                         segments_json.push_back({
                             {"id", (int)segments_json.size()},
-                            {"seek", 0},
+                            {"seek", window ? (int)std::lround(window->start * 100) : 0},
                             {"start", segment.start},
                             {"end", segment.end},
                             {"text", segment.text},
-                            {"tokens", json::array()},
-                            {"temperature", 0.0},
-                            {"avg_logprob", 0.0},
-                            {"compression_ratio", 0.0},
-                            {"no_speech_prob", 0.0}
+                            {"tokens", window ? whisper_window::segment_tokens(*window, segment.start) : std::vector<int>()},
+                            {"temperature", window ? std::round(window->temperature * 10.0) / 10.0 : 0.0},
+                            {"avg_logprob", window ? (double)window->avg_logprob : 0.0},
+                            {"compression_ratio", window ? (double)window->compression_ratio : 0.0},
+                            {"no_speech_prob", window ? (double)window->no_speech_prob : 0.0}
                         });
                         text += segment.text;
                     }
@@ -3531,9 +4212,14 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
         send_response(response);
         //this->whisper_engine->clear_context();
     }
+    catch (const Whisper::undecodable_audio& e) {
+        // as the Cohere path: 415 with the decoder's reason
+        send_response({{"error", {{"message", e.what()}, {"type", "invalid_request_error"}, {"code", 415}}}});
+    }
     catch (const std::exception& e) {
         send_response(ExceptionResponse(e));
     }
+#endif
 }
 
 ///@brief Handle the openai completion request

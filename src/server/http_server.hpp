@@ -135,9 +135,21 @@ public:
     void set_chat_classifier(std::function<AcceleratorRequestCoordinator::Target(const json&)> classify) {
         classify_chat_ = std::move(classify);
     }
+    /// \brief FLM_MINICPM_V_BATCH: chats that may share the NPU with each other (a batch) get a shared lease and run
+    ///        on their own pool of `threads`, which holds `slots` requests at once; the rest keep exclusive turns
+    void set_chat_batch(std::function<std::optional<AcceleratorRequestCoordinator::Target>(const json&)> classify,
+                        unsigned threads) {
+        batch_chat_ = std::move(classify);
+        batch_workers_ = std::make_unique<net::thread_pool>(threads);
+        npu_request_coordinator_.set_shared_limit(threads);
+    }
     struct ChatRequestState {
+        /// The request's JSON body. The server parses a JSON body once, before the route runs,
+        /// and the route takes it from here with take_request_body().
         json body;
+        bool parsed = false;  ///< `body` holds this request's body, ready for the route to take
         AcceleratorRequestCoordinator::Target target = AcceleratorRequestCoordinator::Target::exclusive;
+        bool batched = false;  ///< holds a shared lease (set_chat_batch)
         bool auto_routed = false;
         bool preflighted = false;
         std::string routed_rule;
@@ -200,6 +212,7 @@ private:
     std::unique_ptr<net::thread_pool> workers_;
     // Synchronous inference must not occupy the workers that admit or reject new requests.
     net::thread_pool turn_workers_{2};
+    std::unique_ptr<net::thread_pool> batch_workers_;
     ///@brief acceptor
     tcp::acceptor acceptor;
     ///@brief routes
@@ -231,6 +244,7 @@ private:
     std::vector<std::thread> io_threads_;
     AcceleratorRequestCoordinator npu_request_coordinator_;
     std::function<AcceleratorRequestCoordinator::Target(const json&)> classify_chat_;
+    std::function<std::optional<AcceleratorRequestCoordinator::Target>(const json&)> batch_chat_;
     ChatPrepare prepare_chat_;
     // Friend declaration for HttpSession to access private members
     friend class HttpSession;
@@ -313,3 +327,16 @@ private:
     unsigned requests_ = 0;  // read on this connection; strand-only, stable while a handler runs
     int pending_ = 0;        // the current request's reply and handler still running; strand-only
 };
+
+/// \brief The request's JSON body, taken from the parse the server already made.
+/// \note A big body (a chat request carrying an image is megabytes) is parsed once and moved, never
+///       copied or parsed again. Parses `req` itself when nothing pre-parsed it: a body that is not
+///       application/json, or a route reached without a session, as in the unit tests.
+inline json take_request_body(const http::request<http::string_body>& req,
+                              const std::shared_ptr<HttpSession>& session) {
+    if (session && session->chat_request.parsed) {
+        session->chat_request.parsed = false;
+        return std::move(session->chat_request.body);
+    }
+    return json::parse(req.body());
+}
