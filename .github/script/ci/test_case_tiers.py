@@ -338,6 +338,17 @@ class Selection(unittest.TestCase):
             self.assertEqual(self.run_case(ctx, "full"), "deselected")
         self.assertEqual(self.run_case(self.ctx(), "full", sensitive=("os",)), "deselected")
 
+    def test_a_changed_case_runs_whatever_its_tier(self):
+        """case.gate(changed=True): the suite says the change touches what
+        the case runs (api's rules-only auto server), as for an added model."""
+        ctx = self.ctx(mq_live=True)
+        for tier in ("variant", "full"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with ctx.case("s", tier, "m", tier=tier) as case:
+                    case.gate(changed=True)
+            self.assertEqual((ctx.results[-1].case, ctx.results[-1].status), (tier, harness.PASS))
+        self.assertEqual(self.run_case(ctx, "variant"), "deselected")
+
     def test_a_suite_asked_for_in_full(self):
         ctx = self.ctx(mq_live=True)
         ctx.full_suites.add("s")

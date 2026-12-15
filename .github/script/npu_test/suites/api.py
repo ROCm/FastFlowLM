@@ -327,6 +327,14 @@ def run(ctx) -> None:
     test_auto_model_rules_only(ctx, models[0], auto_model_test)
 
 
+def auto_model_changed(ctx, auto_model_test: Path) -> bool:
+    """Whether the change touches test_auto_model.py, or a module it imports
+    from (ctx.api_modules, with_importers): then the rules-only auto server
+    runs whatever its tier, as every case of a changed module does."""
+    modules = list(getattr(ctx, "api_modules", None) or [])
+    return bool(modules) and auto_model_test.stem in with_importers(auto_model_test.parent, modules)
+
+
 def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
     """Runs the auto row, validation ordering and routed JSON/SSE/header
     contracts (AUTO_MODEL_CASES) on one rules-only --auto-model server.
@@ -343,7 +351,7 @@ def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
                 *always_thinks, *(arg for name in AUTO_MODEL_CASES for arg in ("-k", name))]
         with ctx.case(NAME, "auto_model_rules_only", model, server, tier="variant",
                       os_reviewed="runs test_auto_model.py; routing is host logic") as case:
-            case.gate()
+            case.gate(changed=auto_model_changed(ctx, auto_model_test))
             parser = RunAllParser(ctx, model, server, case_prefix=AUTO_MODEL_CASE_PREFIX)
             out = run_script(ctx, auto_model_test, args, model, AUTO_MODEL_TIMEOUT,
                              on_line=parser.feed, extra_env=AUTO_MODEL_ENV)

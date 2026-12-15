@@ -34,7 +34,9 @@ check of the server that one model per job covers, which runs once per job
 once the merge queue is live. The tier gates nothing on the install and
 full tiers, whose own selection (plan.py, the suites' install checks) is
 unchanged. A model the change adds (--required-models) runs every case,
-whatever its tier: its own pull request is where it is tested in full.
+whatever its tier: its own pull request is where it is tested in full. So
+does a case whose suite says the change touches what it runs
+(case.gate(changed=True)).
 --case-tiers off (the repository variable FLM_CASE_TIERS, the rollback
 switch) turns the selection off, and every tier runs every case its suites
 reach, as before tiers. A case other than core calls case.gate() first,
@@ -180,13 +182,16 @@ class Case:
         self.status = PASS
         self._started = 0.0
 
-    def gate(self) -> None:
+    def gate(self, changed: bool = False) -> None:
         """Ends the case, unrecorded, when this run does not select it.
 
         The first statement of every case that is not core: a with block
-        cannot skip its own body, so the case leaves it this way.
+        cannot skip its own body, so the case leaves it this way. changed:
+        the change touches what the case runs (the api suite's rules-only
+        auto server when test_auto_model.py changes), which selects it
+        whatever its tier, as a model the change adds does.
         """
-        if not self.ctx.selects(self.tier, self.suite, self.sensitive, self.model):
+        if not changed and not self.ctx.selects(self.tier, self.suite, self.sensitive, self.model):
             raise NotSelected(f"{self.tier} tier")
         if self.scope == "once" and self.ctx.once_only() and not self.ctx.added(self.model):
             key = (self.suite, self.name)

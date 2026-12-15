@@ -30,7 +30,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from npu_test.harness import FAIL, PASS  # noqa: E402
+from npu_test.harness import FAIL, PASS, NotSelected  # noqa: E402
 from npu_test.suites import api  # noqa: E402
 
 
@@ -45,7 +45,7 @@ class _FakeCase:
     def __exit__(self, *exc) -> bool:
         return False
 
-    def gate(self) -> None:
+    def gate(self, changed: bool = False) -> None:
         """Every case is selected here (harness.Case.gate)."""
 
 
@@ -279,6 +279,56 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
                 auto_model.write_text(body, encoding="utf-8")
                 with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(AssertionError):
                     api.test_auto_model_rules_only(self.ctx, "qwen3:0.6b", auto_model)
+
+    def test_a_changed_auto_model_module_runs_the_rules_only_server_whatever_the_tier(self) -> None:
+        """The rules-only auto server case is variant, so a non-primary job
+        skips it once the merge queue is live; a pull request that changes
+        test_auto_model.py, or a module it imports from, runs it anyway."""
+        auto_model = API_TESTS / "test_auto_model.py"
+        for modules, changed in (
+            (["test_auto_model"], True),
+            (["test_connections", "test_auto_model"], True),
+            # test_auto_model imports test_http_safety's helpers.
+            (["test_http_safety"], True),
+            (["test_connections"], False),
+            (["openai_usage"], False),
+            ([], False),
+        ):
+            with self.subTest(modules=modules):
+                self.assertEqual(api.auto_model_changed(_ctx(api_modules=modules), auto_model), changed)
+        self.assertFalse(api.auto_model_changed(_ctx(), auto_model))
+
+        # What the case passes to its gate.
+        fake_auto_model = self.root / "src" / "test" / "openai_api_test" / "test_auto_model.py"
+        fake_auto_model.parent.mkdir(parents=True)
+        fake_auto_model.write_text("print('0 passed, 0 failed, 0 skipped')\n", encoding="utf-8")
+
+        @contextmanager
+        def fake_server(name: str, args: list[str] | None = None,
+                        env: dict[str, str] | None = None):
+            log_path = self.out_dir / f"server-{name}.log"
+            log_path.write_text("", encoding="utf-8")
+            yield _FakeServer(log_path, env=env, args=args)
+
+        gated: list[bool] = []
+
+        class _GatedCase(_FakeCase):
+            def gate(self, changed: bool = False) -> None:
+                # As a non-primary job's gate once the merge queue is live.
+                gated.append(changed)
+                if not changed:
+                    raise NotSelected("variant tier")
+
+        self.ctx.plan = SimpleNamespace(model=lambda m: SimpleNamespace(always_thinks=False))
+        self.ctx.server = fake_server
+        self.ctx.case = lambda *a, **kw: _GatedCase()
+        for modules, changed in ((["test_auto_model"], True), (["test_connections"], False)):
+            with self.subTest(gate=modules):
+                self.ctx.api_modules = modules
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaises(AssertionError if changed else NotSelected):
+                    api.test_auto_model_rules_only(self.ctx, "qwen3:0.6b", fake_auto_model)
+                self.assertEqual(gated[-1], changed)
 
 
 # What a job that runs every case asks run_all.py for: every case but the manual ones.
