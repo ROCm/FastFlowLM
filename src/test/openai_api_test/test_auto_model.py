@@ -687,9 +687,13 @@ def pinned_named_promotion_vs_routed_deferred(api: Api) -> None:
            f"eligible named pinned chat did not restore parent promotion to {gpu_tag}: got {health_model(api)}")
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def candidate_context_fit_tool_history(api: Api) -> None:
-    """WP-57: per-candidate exact context check for Qwen3.5 text/tool histories without mutating residency."""
+    """WP-57: per-candidate exact context check for Qwen3.5 text/tool histories without mutating residency.
+
+    Manual: needs a server started with --auto-model and a live engine, FLM_TEST_AUTO_MODEL=on,
+    and a warm qwen3.5 resident.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_NO_ENGINE") == "1" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
         raise Skip("requires FLM_TEST_AUTO_MODEL=on with live engine")
     residents = ps_models(api)

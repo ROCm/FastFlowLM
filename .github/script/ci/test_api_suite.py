@@ -599,7 +599,7 @@ class ApiCaseSelection(unittest.TestCase):
         every = api.list_cases(run_all, [])
         self.assertGreater(len(every), 200)
         manual = {n for n, t in every.items() if t == "manual"}
-        self.assertEqual(len(manual), 13)
+        self.assertEqual(len(manual), 14)
         for ctx, left_out in (
             # The nightly leaves out the manual cases only.
             (_ctx(tier="full", deselected=[]), manual),
@@ -764,6 +764,8 @@ class ApiCaseTags(unittest.TestCase):
             "test_auto_model.pinned_named_promotion_vs_routed_deferred",
             "test_auto_model.disjoint_capabilities_return_404",
             "test_auto_model.q3_warm_r2t2_default_and_transcription",
+            # #1327's, which needs a warm qwen3.5 resident on an auto-model server.
+            "test_auto_model.candidate_context_fit_tool_history",
         })
 
     def test_run_all_runs_every_case_module_but_the_manual_ones(self) -> None:
