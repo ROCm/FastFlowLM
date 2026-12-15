@@ -1645,7 +1645,8 @@ class Decision:
         product package is built from, and that runs neither the
         models-from-source builds nor a .deb, MSI or dev-kit staging of its
         own (each implies a build input, and is kept here in case a rule
-        changes): its packages would be main's, byte for byte, so its test
+        changes): its packages would be built from the same inputs as main's
+        (only the version string, from git describe, names main's commit), so its test
         jobs may test main's instead (build-and-test.yml reuse). Unknown or
         no changed files, and every other event, build."""
         return not (self.pull_request and self.binary == [] and not self.source_build

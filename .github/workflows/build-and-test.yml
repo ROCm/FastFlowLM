@@ -432,7 +432,7 @@ jobs:
       # A pull request whose changed files no product package is built from
       # (changes.py build "false": the npu_test harness and suites, docs, CI
       # no build uses, ...) tests the packages a main run built, when one
-      # stands in for its own byte for byte (reuse_main.py: a push or
+      # was built from the same inputs as its own (reuse_main.py: a push or
       # nightly run of this repository on main, whose four build jobs
       # succeeded and whose artifacts last a day more, at a commit since
       # which nothing a package is built from changed, the pull request
