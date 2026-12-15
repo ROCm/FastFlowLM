@@ -168,6 +168,25 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # run. Each entry's run has a group of its own and is never cancelled by
 # another entry's.
 #
+# CI_MQ_LIVE (repository variable; unset is false, today's behaviour) moves
+# coverage to the queue once it is required and its exit criteria hold:
+#   pull request  the pr tier runs the variant cases on the primary
+#                 variant's jobs only (npu_test/harness.py). Windows XRT and
+#                 HRX still run the full selection: no job reads a Windows
+#                 signal yet (ci_select.py's windows output is in shadow) and
+#                 the harness cannot run the os-sensitive cases alone (core
+#                 cases are never deselected), so narrowing Windows waits
+#                 for both (until then Windows stays on the pull request).
+#   merge_group   unchanged: every variant, as above.
+#   push to main  no NPU test job when a merge_group run of this workflow
+#                 passed on the pushed commit (changes' "Merge queue
+#                 provenance", mq-tested); the builds still run and keep
+#                 their packages for reuse. A push that did not come through
+#                 the queue (a bypass) runs them as before and says so in a
+#                 warning ci_alert.py can read.
+#   anything else unchanged: the nightly, the weekly run, a dispatch, a tag
+#                 and a release.
+#
 # release.yml calls this with release: true before publishing a tag.
 on:
   push:
@@ -341,6 +360,9 @@ jobs:
       build: ${{ steps.detect.outputs.build }}
       reuse-run: ${{ steps.reuse.outputs.run-id }}
       reuse-sha: ${{ steps.reuse.outputs.sha }}
+      # "true" on a push to main a merge queue entry's run tested and passed
+      # (see "Merge queue provenance"); empty otherwise.
+      mq-tested: ${{ steps.provenance.outputs.tested }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -490,6 +512,39 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/script/ci/reuse_main.py --repository "${GITHUB_REPOSITORY}" --head HEAD --github-output
+
+      # A push to main that came through the merge queue: main requires a
+      # queue (its branch rules) and a merge_group run of this workflow
+      # passed on the pushed commit (main moves to the commit the queue
+      # tested). Then tested is "true", and with CI_MQ_LIVE "true" the NPU
+      # test jobs skip the push (see "Merge queue" at the top): the entry's
+      # run tested this exact tree. A push the queue requires but did not
+      # test (a bypass, or a main that does not move to the tested commit)
+      # warns with the words "merge queue bypass", for ci_alert.py, and
+      # tests as before; so does any answer the API does not give. While
+      # main requires no queue (today) this only logs.
+      - name: Merge queue provenance
+        id: provenance
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          queue=$(gh api "repos/${GITHUB_REPOSITORY}/rules/branches/main" --jq 'any(.[]; .type == "merge_queue")') || queue=unknown
+          if [ "${queue}" != true ]; then
+            echo "main requires no merge queue (${queue}): this push is tested as before"
+            exit 0
+          fi
+          passed=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build-and-test.yml/runs?event=merge_group&head_sha=${GITHUB_SHA}&status=success&per_page=1" --jq .total_count) || passed=unknown
+          case "${passed}" in
+            ''|0|*[!0-9]*)
+              echo "::warning title=Merge queue bypass::merge queue bypass: ${GITHUB_SHA} reached main without a passing merge_group run of this workflow (runs found: ${passed:-none}); this push runs the NPU tests"
+              ;;
+            *)
+              echo "tested=true" >> "$GITHUB_OUTPUT"
+              echo "A merge_group run passed on ${GITHUB_SHA}: the merge queue tested this push"
+              ;;
+          esac
 
       # One Test Windows HIPEP job per kind of GPU machine, each with the tier
       # it runs and the changed models it tests. A standby kind (the STX
@@ -1368,12 +1423,16 @@ jobs:
     # dispatch on main; otherwise npu-gate must have succeeded and found the
     # run trusted, or npu-approve must have been approved (see npu-gate).
     # npu-approve is skipped for trusted ones, so spell out what the implicit
-    # success() check would require.
+    # success() check would require. Once CI_MQ_LIVE is "true", a push to
+    # main the merge queue tested (changes mq-tested) runs no NPU test job:
+    # every self-hosted test job here says so too.
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1449,7 +1508,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1513,7 +1574,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1562,7 +1625,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1618,7 +1683,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1684,7 +1751,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1727,7 +1796,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1772,7 +1843,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1867,7 +1940,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -1964,7 +2039,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -2025,7 +2102,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -2074,7 +2153,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -2130,7 +2211,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
@@ -2186,7 +2269,9 @@ jobs:
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+               && ((github.ref == 'refs/heads/main'
+                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                   || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))

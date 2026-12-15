@@ -293,9 +293,15 @@ def value(block: str, key: str, indent: int):
 
 
 def step(block: str, name: str) -> str:
-    start = block.index(f"      - name: {name}\n")
-    end = block.find("\n      - ", start + 1)
-    return block[start:end if end > 0 else len(block)]
+    """A step of a job, up to the next line at the steps' indent (the next
+    step, or the comment above it)."""
+    lines = block[block.index(f"      - name: {name}\n"):].split("\n")
+    out = [lines[0]]
+    for line in lines[1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= 6:
+            break
+        out.append(line)
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -490,6 +496,84 @@ class MergeGroupRun(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertIn("4242", text(render(group, ctx)))
                 self.assertFalse(truthy(render(cancel, ctx)))
+
+
+class PushToMain(unittest.TestCase):
+    """CI_MQ_LIVE "true": a push to main the queue tested runs no NPU test;
+    any other push, and every other event, as before."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def test_nothing_changes_while_it_is_off(self):
+        for event in ("pull_request", "push", "push-tag", "schedule", "workflow_dispatch"):
+            for live in (None, "", "false"):
+                for tested in ("", "true"):
+                    ctx = context(event, live, outputs={"mq-tested": tested})
+                    for name in SELF_HOSTED:
+                        with self.subTest(event=event, live=live, tested=tested, job=name):
+                            self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_a_queued_push_runs_no_npu_test_once_live(self):
+        for name in SELF_HOSTED + ("install-lin-xrt-deb", "install-lin-hrx-deb", "install-win-msi"):
+            with self.subTest(job=name):
+                ctx = context("push", "true", outputs={"mq-tested": "true", "install-tests": "true"})
+                self.assertFalse(runs(self.wf, name, ctx))
+        for name in SELF_HOSTED:
+            with self.subTest(job=name, why="bypass"):
+                # Not tested by the queue (a bypass, or no answer): as before.
+                self.assertTrue(runs(self.wf, name, context("push", "true", outputs={"mq-tested": ""})))
+            for event in ("push-tag", "schedule", "workflow_dispatch", "pull_request", "merge_group"):
+                with self.subTest(job=name, event=event):
+                    ctx = context(event, "true", outputs={"mq-tested": "true"})
+                    self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_the_builds_still_run_on_a_queued_push(self):
+        ctx = context("push", "true", outputs={"mq-tested": "true"})
+        for name in ("build-lin-xrt-portable", "build-lin-hrx-portable", "build-win-xrt", "build-win-hrx"):
+            with self.subTest(job=name):
+                self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_the_provenance_output(self):
+        changes = job(self.wf, "changes")
+        self.assertIn("mq-tested: ${{ steps.provenance.outputs.tested }}", changes)
+        cond = value(step(changes, "Merge queue provenance"), "if", 8)
+        for event in EVENTS:
+            with self.subTest(event=event):
+                self.assertEqual(truthy(evaluate(cond, context(event))), event == "push")
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_the_provenance_script(self):
+        block = step(job(self.wf, "changes"), "Merge queue provenance")
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        for name, queue, passed, want, warns in (
+                ("no queue (today)", "false", "1", {}, False),
+                ("rules unreadable", "", "1", {}, False),
+                ("queued and passed", "true", "1", {"tested": "true"}, False),
+                ("bypass", "true", "0", {}, True),
+                ("runs unreadable", "true", "", {}, True)):
+            with self.subTest(name), TempOutput() as out:
+                fake = out.parent / "gh"
+                fake.write_bytes((
+                    "#!/usr/bin/env bash\n"
+                    'case "$2" in\n'
+                    f'  */rules/branches/main) [ -n "{queue}" ] || exit 1; echo "{queue}" ;;\n'
+                    f'  */runs\\?*event=merge_group*head_sha=${{GITHUB_SHA}}*status=success*)'
+                    f' [ -n "{passed}" ] || exit 1; echo "{passed}" ;;\n'
+                    "  *) exit 2 ;;\n"
+                    "esac\n").encode())
+                fake.chmod(0o755)
+                env = dict(os.environ, GITHUB_OUTPUT=str(out), GITHUB_SHA="d" * 40,
+                           GITHUB_REPOSITORY="ROCm/FastFlowLM", GH_TOKEN="token",
+                           PATH=str(out.parent) + os.pathsep + os.environ["PATH"])
+                res = subprocess.run([BASH, "-e", "-c", script], env=env, capture_output=True, text=True,
+                                     check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+                self.assertEqual(values, want)
+                self.assertEqual("::warning title=Merge queue bypass::merge queue bypass" in res.stdout, warns,
+                                 res.stdout)
 
 
 class TempOutput:
