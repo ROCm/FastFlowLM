@@ -270,6 +270,21 @@ class PlanTests(unittest.TestCase):
         self.assertFalse(plan.rerun)
         self.assertTrue(plan.issues)
 
+    def test_a_red_ci_checks_on_a_push_is_one_issue(self):
+        """A push whose ci-checks failed: summary's CI checks line restates it,
+        so the run files ci-checks' issue alone, not a second one for summary."""
+        ci_checks = {"id": 3, "name": "ci-checks", "conclusion": "failure", "html_url": "https://x/job/3"}
+        summary = {"id": 2, "name": "summary", "conclusion": "failure", "html_url": "https://x/job/2"}
+        logs = {3: "\n".join(TS + l for l in ["FAIL: test_x (test_changes.Cli.test_x)",
+                                              "##[error]Process completed with exit code 1."]),
+                2: "\n".join(TS + l for l in ["##[error]ci-checks did not pass (failure): the CI unit tests "
+                                              "or the internal-reference or sampler-default scans failed; see that job",
+                                              "##[error]Process completed with exit code 1."])}
+        plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[ci_checks, summary], logs=logs), 9, "o/r")
+        sigs = [s for s, _, _, _ in plan.issues]
+        self.assertEqual(len(sigs), 1, sigs)
+        self.assertIn("ci-checks", sigs[0])
+
     def test_a_cascade_is_one_issue(self):
         plan = ca.plan_alert(FakeApi(run=run_dict(), jobs=[JOB], logs={1: cascade_log()}), 9, "o/r")
         sigs = sorted(s for s, _, _, _ in plan.issues)

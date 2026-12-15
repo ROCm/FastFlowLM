@@ -142,7 +142,7 @@ def is_restatement(error: str, failed: frozenset = frozenset({"ci-checks"})) -> 
     return error.startswith(SUMMARY_RESTATEMENTS)
 
 
-REPO =re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 LOG_LIMIT = 32 * 1024 * 1024
 CHUNK = 1 << 20
 MAX_BODY = 60000
