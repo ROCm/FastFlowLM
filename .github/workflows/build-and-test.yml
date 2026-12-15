@@ -209,9 +209,14 @@ on:
   push:
     branches:
       - main
+  # ready_for_review: a draft pull request runs no NPU job (npu-gate npu), so
+  # marking it ready starts the run that does. No `labeled`: any label would
+  # start a run that cancels the one in progress; the run-npu label is read
+  # when a run starts (push, or Re-run all jobs).
   pull_request:
     branches:
       - main
+    types: [opened, synchronize, reopened, ready_for_review]
   # The merge queue (see "Merge queue" above): GitHub starts a run for each
   # entry once the main ruleset requires the queue; until then this event
   # never fires.
@@ -1140,6 +1145,12 @@ jobs:
       pull-requests: read
     outputs:
       trusted: ${{ steps.trust.outputs.trusted }}
+      # "false" on a draft pull request without the run-npu label: its builds
+      # and CPU checks run, no NPU job does (nor npu-approve), so trying a
+      # change costs no NPU runner. Marking it ready for review (an event of
+      # this workflow) runs them; so does the label, read when a run starts
+      # (push, or Re-run all jobs). "true" otherwise.
+      npu: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'run-npu')) }}
     env:
       # The one list of trusted logins, for both checks below.
       NPU_TRUSTED: '["zaneni6", "michyu-amd", "tawei-amd", "alfxu-amd", "shdu-amd"]'
@@ -1236,7 +1247,7 @@ jobs:
   npu-approve:
     needs: [changes, npu-gate]
     if: >-
-      needs.npu-gate.outputs.trusted != 'true'
+      needs.npu-gate.outputs.trusted != 'true' && needs.npu-gate.outputs.npu != 'false'
       && ((needs.changes.outputs.run == 'true'
            && (needs.changes.outputs.suites != 'none'
                || needs.changes.outputs.hrx-suites != ''
@@ -1503,7 +1514,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && (needs.build-lin-xrt-portable.result == 'success'
           || (needs.build-lin-xrt-portable.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
@@ -1582,7 +1594,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && (needs.build-lin-hrx-portable.result == 'success'
           || (needs.build-lin-hrx-portable.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
@@ -1649,7 +1662,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-lin-source-portable.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
@@ -1700,7 +1714,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-lin-xrt-portable.result == 'success'
       && needs.build-lin-extension-xrt.result == 'success'
@@ -1758,7 +1773,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-lin-hrx-portable.result == 'success'
       && needs.build-lin-extension-hrx.result == 'success'
@@ -1826,7 +1842,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-lin-xrt-deb.result == 'success'
       && needs.changes.outputs.install-tests == 'true' }}
@@ -1871,7 +1888,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-lin-hrx-deb.result == 'success'
       && needs.changes.outputs.install-tests == 'true' }}
@@ -1918,7 +1936,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && (needs.build-win-xrt.result == 'success'
           || (needs.build-win-xrt.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
@@ -2016,7 +2035,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && (needs.build-win-xrt.result == 'success'
           || (needs.build-win-xrt.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
@@ -2115,7 +2135,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && (needs.build-win-hrx.result == 'success'
           || (needs.build-win-hrx.result == 'skipped' && needs.changes.outputs.reuse-run != ''))
@@ -2179,7 +2200,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-win-source.result == 'success'
       && (needs.changes.outputs.source == 'true') }}
@@ -2230,7 +2252,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-win-xrt.result == 'success'
       && needs.build-win-extension-xrt.result == 'success'
@@ -2288,7 +2311,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-win-hrx.result == 'success'
       && needs.build-win-extension-hrx.result == 'success'
@@ -2346,7 +2370,8 @@ jobs:
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && needs.build-win-xrt.result == 'success'
       && needs.changes.outputs.run == 'true'
@@ -2474,7 +2499,8 @@ jobs:
       ${{ github.event_name != 'schedule' && !cancelled() && !inputs.release
       && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
           || (needs.npu-gate.result == 'success'
-              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')))
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
       && (needs.changes.outputs.devkit-full-refresh == 'true'
           || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench == 'true'
@@ -2673,8 +2699,15 @@ jobs:
           HRX_OK: ${{ steps.verdict.outputs.hrx }}
           RUN: ${{ needs.changes.outputs.run }}
           STAGED: ${{ needs.devkit-stage.outputs.staged }}
+          NPU: ${{ needs.npu-gate.outputs.npu }}
         run: |
-          echo "npu-gate: ${GATE} (trusted: ${TRUSTED}); npu-approve: ${APPROVE}; xrt: ${XRT_OK}; hrx: ${HRX_OK}"
+          echo "npu-gate: ${GATE} (trusted: ${TRUSTED}, npu: ${NPU}); npu-approve: ${APPROVE}; xrt: ${XRT_OK}; hrx: ${HRX_OK}"
+          if [ "${NPU}" = false ]; then
+            msg="draft pull request: no NPU test ran (builds and CPU checks did). Mark it ready for review, or add the run-npu label and re-run all jobs, to run them."
+            echo "::notice::${msg}"
+            echo "> [!NOTE]" >> "$GITHUB_STEP_SUMMARY"
+            echo "> ${msg}" >> "$GITHUB_STEP_SUMMARY"
+          fi
           case "${GATE}" in
             success) ;;
             *) echo "::error::npu-gate did not succeed (on a merge queue entry its log says why, e.g. a fork's pull request)"; exit 1 ;;
@@ -2684,7 +2717,7 @@ jobs:
           # asks before that is known). Dev-kit checks fails a staged run
           # whose test jobs the gate held.
           if [ "${TRUSTED}" != true ] && [ "${APPROVE}" != success ] && [ "${APPROVE}" != skipped ] \
-             && { [ "${RUN}" = true ] || [ "${STAGED}" = true ]; }; then
+             && [ "${NPU}" != false ] && { [ "${RUN}" = true ] || [ "${STAGED}" = true ]; }; then
             echo "::error::NPU tests were not approved"; exit 1
           fi
           if [ "${XRT_OK}" != true ] || [ "${HRX_OK}" != true ]; then
@@ -2726,7 +2759,7 @@ jobs:
           REUSE_RUN: ${{ needs.changes.outputs.reuse-run }}
           REUSE_SHA: ${{ needs.changes.outputs.reuse-sha }}
           SWITCH: ${{ vars.CI_REUSE_MAIN_PACKAGES }}
-          GATE_OPEN: ${{ needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success' }}
+          GATE_OPEN: ${{ (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success') && needs.npu-gate.outputs.npu != 'false' }}
           XRT_TESTS: ${{ needs.changes.outputs.suites != 'none' }}
           HRX_TESTS: ${{ needs.changes.outputs.hrx-suites != '' }}
           HIPEP_TESTS: ${{ needs.changes.outputs.hipep == 'true' && needs.changes.outputs.hipep-machines != '[]' }}
@@ -2803,6 +2836,8 @@ jobs:
             ${{ (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')
             || needs.changes.outputs.devkit-full-refresh == 'true' }}
           STAGED: ${{ needs.devkit-stage.outputs.staged }}
+          # a draft pull request (npu-gate npu false) runs no NPU job, staged or not
+          NPU: ${{ needs.npu-gate.outputs.npu }}
           DEVKIT_BENCH: ${{ needs.devkit-bench.result }}
           DEVKIT_BENCH_GATE: ${{ needs.devkit-bench.outputs.hard-gate }}
           STAGED_TESTS: >-
@@ -2830,7 +2865,7 @@ jobs:
           if [ -n "${PENDING}" ] && [ "${DEVKIT_STAGE}" != success ]; then
             echo "::error::src/ lacks binaries the dev kit assigns or builds (${PENDING}) and this run staged none: add the dev-kit source that builds them, or drop their entries"; rc=1
           fi
-          if [ "${STAGED}" = true ]; then
+          if [ "${STAGED}" = true ] && [ "${NPU}" != false ]; then
             for entry in ${STAGED_TESTS}; do
               job="${entry%%=*}"; result="${entry#*=}"
               case "${result}" in

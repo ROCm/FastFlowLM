@@ -783,5 +783,62 @@ class TempOutput:
         self.dir.cleanup()
 
 
+class DraftPullRequests(unittest.TestCase):
+    """A draft pull request runs its builds and CPU checks but no NPU job,
+    unless it has the run-npu label; marking it ready runs them."""
+
+    NPU_JOBS = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable",
+                "test-lin-extension-xrt", "test-lin-extension-hrx", "install-lin-xrt-deb",
+                "install-lin-hrx-deb", "test-win-xrt", "test-win-hipep", "test-win-hrx", "test-win-source",
+                "test-win-extension-xrt", "test-win-extension-hrx", "install-win-msi", "devkit-bench")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def test_the_triggers(self):
+        pr = self.wf.split("\n  pull_request:\n", 1)[1].split("\n  merge_group:", 1)[0]
+        types = re.search(r"(?m)^    types: \[(.*)\]$", pr).group(1).split(", ")
+        self.assertEqual(types, ["opened", "synchronize", "reopened", "ready_for_review"])
+        # no labeled: any label would start a run that cancels the one in progress
+
+    def test_every_self_hosted_job_is_in_the_list(self):
+        names = re.findall(r"(?m)^  ([a-z0-9-]+):\n", self.wf)
+        hosted = {n for n in names if re.search(r"runs-on:.*(self-hosted|matrix\.runs-on)", job(self.wf, n))}
+        self.assertLessEqual(hosted, set(self.NPU_JOBS))
+
+    def test_no_npu_job_runs_for_a_draft(self):
+        for name in self.NPU_JOBS:
+            with self.subTest(job=name):
+                ctx = context("pull_request", outputs={"install-tests": "true", "devkit-stage": "true"})
+                ctx["needs"]["devkit-stage"] = {"result": "success", "outputs": {"staged": "true"}}
+                ctx["needs"]["npu-gate"]["outputs"]["npu"] = "false"
+                self.assertFalse(runs(self.wf, name, ctx))
+        # npu-approve does not ask for a draft either
+        ctx = context("pull_request", gate="success")
+        ctx["needs"]["npu-gate"]["outputs"] = {"trusted": "false", "npu": "false"}
+        self.assertFalse(runs(self.wf, "npu-approve", ctx))
+        ctx["needs"]["npu-gate"]["outputs"]["npu"] = "true"
+        self.assertTrue(runs(self.wf, "npu-approve", ctx))
+
+    def test_a_ready_pull_request_runs_them(self):
+        ctx = context("pull_request")
+        ctx["needs"]["npu-gate"]["outputs"]["npu"] = "true"
+        for name in ("test-lin-xrt-portable", "test-win-xrt", "test-lin-hrx-portable", "test-win-hrx"):
+            with self.subTest(job=name):
+                self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_the_npu_output(self):
+        gate = job(self.wf, "npu-gate")
+        self.assertIn("npu: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft "
+                      "&& !contains(github.event.pull_request.labels.*.name, 'run-npu')) }}", gate)
+
+    def test_summary_does_not_count_a_drafts_skipped_npu_jobs(self):
+        summary = job(self.wf, "summary")
+        self.assertIn('&& [ "${NPU}" != false ] && { [ "${RUN}" = true ]', step(summary, "Gate and verdict"))
+        self.assertIn("&& needs.npu-gate.outputs.npu != 'false' }}", step(summary, "Main's packages"))
+        self.assertIn('if [ "${STAGED}" = true ] && [ "${NPU}" != false ]; then', step(summary, "Dev-kit checks"))
+
+
 if __name__ == "__main__":
     unittest.main()
