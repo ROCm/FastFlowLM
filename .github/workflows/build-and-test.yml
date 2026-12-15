@@ -331,6 +331,25 @@ jobs:
           tier: ${{ inputs.tier }}
           swap-verified: ${{ steps.swap.outputs.swap-verified }}
 
+      # The manifest selector in shadow (.github/ci/manifest.yml, read by
+      # ci_select.py): the same outputs from the manifest's path rules, for
+      # the same diff as detect-changes. It writes to the step summary the
+      # outputs where it and changes.py differ, the rule each changed file
+      # took and its Windows overlay. No step reads its answer, and it never
+      # fails the job. vars.CI_SELECTOR=legacy turns it off (a D7 switch:
+      # .github/ci/manifest.yml switches: has its dates).
+      - name: Manifest selector (shadow)
+        if: vars.CI_SELECTOR != 'legacy'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SWAP_VERIFIED: ${{ steps.swap.outputs.swap-verified }}
+        run: >-
+          python3 .github/script/ci/ci_select.py --base "${BASE}" --head "${HEAD}"
+          --swap-verified "${SWAP_VERIFIED}" --compare --report "${GITHUB_STEP_SUMMARY}" || true
+
       # Which .debs build and whether the install tests run: the weekly run
       # (github.event.schedule is its cron), a release and a dispatch with
       # tier install build every distribution's; a pull request builds
@@ -421,9 +440,25 @@ jobs:
       # The change-detection tests, including the ones that check its engine
       # table and the pr tier's model table against src/model_list.json, so a
       # model family added without them fails here, not silently later.
+      # The manifest selector's checks against every tracked path run only
+      # when the selector side (its manifest, ci_select.py, platform_hunks.py,
+      # test_select.py, its fixtures) changed, or the base is unknown
+      # (FLM_CI_SELECTOR_TESTS, test_select.py). While it runs in shadow, a
+      # change to changes.py alone is not held to the manifest.
       - name: Test change detection and the test plan
         working-directory: .github/script
-        run: python3 -m unittest discover -s ci -p 'test_*.py' -t ci
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+          HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        run: |
+          FLM_CI_SELECTOR_TESTS=full
+          if [ -n "${BASE//0/}" ] && git diff --quiet "${BASE}...${HEAD}" -- ../ci/manifest.yml \
+              ci/ci_select.py ci/platform_hunks.py ci/test_select.py ci/fixtures; then
+            FLM_CI_SELECTOR_TESTS=quick
+          fi
+          echo "FLM_CI_SELECTOR_TESTS=${FLM_CI_SELECTOR_TESTS}"
+          export FLM_CI_SELECTOR_TESTS
+          python3 -m unittest discover -s ci -p 'test_*.py' -t ci
 
       # Every event, whatever it touches: no tracked file may name internal
       # repositories, tickets, personal paths or NPU crash details.
@@ -494,7 +529,9 @@ jobs:
   # schedule only, devkit-stage and devkit_swap.py read the pull request's
   # devkit-engines, and summary counts a skipped job as passed). Not for a
   # release: the dev kit ships in no package. packages: read pulls the
-  # build-environment container.
+  # build-environment container. Every engine (shared code, the full
+  # refresh, the nightly) builds in shards, up to CI_ENGINE_SHARDS per
+  # runtime, and is assembled into the same devkit-libs-* (devkit-engines.yml).
   devkit-engines:
     needs: changes
     if: >-

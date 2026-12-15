@@ -178,14 +178,26 @@ def normalize(text: str, keep: Optional[re.Pattern] = None) -> str:
     return re.sub(r"\s+", " ", "".join(out)).strip()[:160]
 
 
+def npu_test_job(job: str) -> bool:
+    """Whether a job runs the NPU tests (npu_test prints FAIL case lines):
+    the Test ... jobs and the Install test ... jobs (tier install). Only
+    there is "FAIL <suite>/<case> [<model>]" a case: the changes job's
+    unit tests print such lines as fixtures (test_known_failures does), and
+    reading them as cases filed main's red changes job under an old NPU
+    issue (four runs after #1327)."""
+    return job.startswith(("Test ", "Install test "))
+
+
 def parse_log(job: str, text: str, step: str = "") -> list:
-    """The job's failures: its FAIL case lines; else one failure named by
-    the failed step and the most specific error line the log has."""
+    """The job's failures: its FAIL case lines (NPU test jobs only); else
+    one failure named by the failed step and the most specific error line
+    the log has."""
     cases, unit, compiler, errors, tail = [], [], [], [], []
     last_exception = ""
+    npu = npu_test_job(job)
     for raw in text.splitlines():
         line = clean(raw)
-        m = FAIL_LINE.match(line)
+        m = FAIL_LINE.match(line) if npu else None
         if m:
             detail = (m["detail"] or "").strip()
             cases.append(Failure(job, m["suite"], m["case"].strip(), m["model"] or "",

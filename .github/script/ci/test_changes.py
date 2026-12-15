@@ -424,8 +424,11 @@ class Cli(unittest.TestCase):
         """Every src/test path a workflow or action other than cpu-tests.yml
         names stays in NPU_TEST_INPUTS, so its change still runs its suite."""
         root = changes.REPO_ROOT
+        # The CI manifest names src/test paths as rules for them, not as
+        # paths a job reads.
         files = [p for p in (root / ".github").rglob("*") if p.suffix in (".yml", ".yaml", ".ps1", ".sh")
-                 and p.name != "cpu-tests.yml" and p.name != "oga_hipep_tests.ps1"]
+                 and p.name != "cpu-tests.yml" and p.name != "oga_hipep_tests.ps1"
+                 and p != root / ".github" / "ci" / "manifest.yml"]
         for p in files:
             for m in re.finditer(r"src[/\\]test[/\\]([\w./\\-]+)", p.read_text(encoding="utf-8", errors="replace")):
                 path = "src/test/" + m.group(1).replace("\\", "/").rstrip("/.") + "/"
@@ -916,6 +919,7 @@ class Decide(unittest.TestCase):
         self.assertEqual(changes.model_suites({"details": {"family": "d1"}}), {"decision"})
         self.assertEqual(changes.model_suites({"label": ["embeddings"], "details": {"family": "e"}}),
                          {"embedding"})
+        self.assertEqual(changes.model_suites({"label": ["reranking"], "details": {"family": "r"}}), {"rerank"})
         self.assertEqual(changes.model_suites({"label": ["audio", "transcription"], "asr": True,
                                                "details": {"family": "t"}}), {"asr"})
         # A chat model with audio added to a family whose other entries are
@@ -1653,6 +1657,13 @@ class DevKitEngineBuild(unittest.TestCase):
                        ".github/workflows/devkit-engines.yml"),
                       ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
                        ".github/script/ci/devkit_symbol_clash.py"),
+                      # The shard planner, its timings and the actions that assemble and check the shards.
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
+                       ".github/script/ci/devkit_engine_shards.py"),
+                      ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
+                       ".github/script/ci/devkit_engine_seconds.json"),
+                      (".github/actions/devkit-build-lib-assemble/action.yml",),
+                      (".github/actions/devkit-build-lib-check/action.yml",),
                       # The Windows dependencies every Windows engine builds against.
                       ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp",
                        ".github/script/ci/setup_windows_deps.ps1"),

@@ -72,6 +72,57 @@
                 "footprint": 1.4
             }
         },
+        "hy-mt3-core": {
+            "1.8b": {
+                "supported_platforms": ["dev04"],
+                "name": "Hy-MT3-1.8B",
+                "url": "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/02969629feae5b30a9c084179517a5de188f8862",
+                "file_url": "https://huggingface.co/api/models/tencent/Hy-MT3-1.8B-GGUF/tree/02969629feae5b30a9c084179517a5de188f8862",
+                "size": 1918223552,
+                "flm_min_version": "1.0.16",
+                "default_context_length": 8192,
+                "max_prefill_len": 4096,
+                "files": [
+                    "Hy-MT3-1.8B-Q8_0.gguf",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "config.json",
+                    "chat_template.jinja"
+                ],
+                "file_sources": {
+                    "tokenizer.json": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    },
+                    "tokenizer_config.json": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    },
+                    "config.json": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    },
+                    "chat_template.jinja": {
+                        "url": "https://huggingface.co/tencent/Hy-MT3-1.8B",
+                        "revision": "3e6f986e50bc409f31168973183bf653b236174d"
+                    }
+                },
+                "model_info_key": "hy-mt3-core:1.8b",
+                "vlm": false,
+                "asr": false,
+                "details": {
+                    "family": "hunyuan",
+                    "think": false,
+                    "parameter_size": "1.8B",
+                    "quantization_level": "Q8_0"
+                },
+                "label": [
+                    "translation",
+                    "single-turn"
+                ],
+                "footprint": 2.1
+            }
+        },
         "hy-memory": {
             "30b-a3b": {
                 "supported_platforms": ["aie2p"],
@@ -993,7 +1044,7 @@
                 "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B-NPU2/resolve/main",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/MiniCPM-V-4.7-1B-NPU2",
-                "size": 1000000000,
+                "size": 2223999154,
                 "flm_min_version": "1.0.13",
                 "files": [
                     "config.json",
@@ -1031,7 +1082,7 @@
                 "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B-BF16-NPU2/resolve/main",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B-BF16-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/MiniCPM-V-4.7-1B-BF16-NPU2",
-                "size": 1000000000,
+                "size": 3169257019,
                 "flm_min_version": "1.0.15",
                 "modified_at": "2026-12-02T00:00:00Z",
                 "files": [
@@ -1070,7 +1121,7 @@
                 "url": "https://huggingface.co/FastFlowLM/MiniCPM-V-4.7-1B-Q80-NPU2/resolve/main",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/MiniCPM-V-4.7-1B-Q80-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/MiniCPM-V-4.7-1B-Q80-NPU2",
-                "size": 1000000000,
+                "size": 2464908211,
                 "flm_min_version": "1.0.16",
                 "modified_at": "2026-12-04T00:00:00Z",
                 "files": [
@@ -1097,7 +1148,7 @@
                     "reasoning",
                     "tool-calling"
                 ],
-                "footprint": 5.1
+                "footprint": 7.8
             }
         },
 
@@ -2164,7 +2215,7 @@
                 "url": "https://huggingface.co/FastFlowLM/Whisper-Medium-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Whisper-Medium-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Whisper-Medium-NPU2",
-                "size": 800000000,
+                "size": 594994227,
                 "flm_min_version": "1.0.16",
                 "files": [
                     "config.json",

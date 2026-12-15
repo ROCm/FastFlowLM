@@ -44,7 +44,7 @@ class Parse(unittest.TestCase):
         self.assertIn("</think>", fs[0].detail)
 
     def test_ansi_and_timestamps(self):
-        fs = ca.parse_log("j", TS + "\x1b[31m  FAIL chat/answer [m:1b] (1.0s): x\x1b[0m")
+        fs = ca.parse_log("Test Linux XRT portable", TS + "\x1b[31m  FAIL chat/answer [m:1b] (1.0s): x\x1b[0m")
         self.assertEqual((fs[0].suite, fs[0].case, fs[0].model), ("chat", "answer", "m:1b"))
 
     def test_first_specific_error_without_cases(self):
@@ -59,7 +59,7 @@ class Parse(unittest.TestCase):
         self.assertIn("could not be read", fs[0].detail)
 
     def test_case_with_spaces(self):
-        fs = ca.parse_log("j", TS + "  FAIL setup/new model [foo:1b] (0.0s): not listed")
+        fs = ca.parse_log("Test Linux XRT portable", TS + "  FAIL setup/new model [foo:1b] (0.0s): not listed")
         self.assertEqual((fs[0].suite, fs[0].case, fs[0].model), ("setup", "new model", "foo:1b"))
 
     def test_unittest_failures(self):
@@ -70,6 +70,22 @@ class Parse(unittest.TestCase):
         fs = ca.parse_log("changes", log, "Test change detection and the test plan")
         self.assertEqual(fs[0].case, "Test change detection and the test plan: unit tests")
         self.assertIn("test_ci_scripts_outside_the_closure_have_a_caller", fs[0].detail)
+
+    def test_unit_test_fixtures_are_not_npu_cases(self):
+        """The changes job's unit tests print harness lines as fixtures
+        (test_known_failures does): only an NPU test job's are cases."""
+        log = "\n".join(TS + l for l in [
+            "  FAIL api/test_tool_calls.x [lfm2.5-tk:1.2b] (0.0s): other",
+            "FAIL: test_every_case_declares_a_tier (test_api_suite.ApiCaseTags.test_every_case_declares_a_tier)",
+            "##[error]Process completed with exit code 1."])
+        fs = ca.parse_log("changes", log, "Test change detection and the test plan")
+        self.assertEqual([(f.suite, f.case) for f in fs],
+                         [("job", "Test change detection and the test plan: unit tests")])
+        self.assertIn("test_every_case_declares_a_tier", fs[0].detail)
+        self.assertEqual([(f.suite, f.model) for f in ca.parse_log("Test Windows XRT", log)],
+                         [("api", "lfm2.5-tk:1.2b")])
+        self.assertEqual([(f.suite, f.model) for f in ca.parse_log("Install test Linux XRT .deb", log)],
+                         [("api", "lfm2.5-tk:1.2b")])
 
     def test_compiler_error(self):
         fs = ca.parse_log("Build", TS + "src/a.cpp(12): error C2065: 'x': undeclared identifier", "Build")
@@ -139,7 +155,8 @@ class Signatures(unittest.TestCase):
                     f"http://127.0.0.1:46753/v1/chat/completions/{'p' * 80}: "
                     f'{{"error":{{"message":"Failed to load {model} model: Failed to allocate hrx::ext::bo: '
                     f'hrx::ext::bo: hrx_buffer_allocate failed","type":"server_error"}}}}')
-        fs = ca.parse_log("j", "\n".join([line("a:1b"), line("qwen3.6-moe-very-long-model-name:35b-a3b")]))
+        fs = ca.parse_log("Test Linux XRT portable",
+                          "\n".join([line("a:1b"), line("qwen3.6-moe-very-long-model-name:35b-a3b")]))
         self.assertEqual(len(fs[1].detail), 300)
         self.assertEqual(fs[0].error, fs[1].error)
         self.assertEqual(fs[0].error, "Failed to load <model> model: Failed to allocate hrx::ext::bo: "

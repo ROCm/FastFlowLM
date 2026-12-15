@@ -48,6 +48,7 @@
 #endif
 #if defined(FLM_ENABLE_CORE)
 #include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
+#include "models/hunyuan/core/dev04/hunyuan_core_backend.hpp"
 #include "models/lfm2/core/dev04/lfm2_core_backend.hpp"
 #include "models/llama/core/dev04/llama_core_backend.hpp"
 #include "models/phi4/core/dev04/phi4_core_backend.hpp"
@@ -156,6 +157,9 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("lfm2", flm::backend::kCoreBackendId,
                               flm::lfm2::core_factory(),
                               flm::lfm2::core_traits());
+    registry.register_backend("hunyuan", flm::backend::kCoreBackendId,
+                              flm::hunyuan::core_factory(),
+                              flm::hunyuan::core_traits());
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
     registry.register_backend("qwen3.5", flm::backend::kOgaHipepBackendId,
