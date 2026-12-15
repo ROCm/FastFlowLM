@@ -32,8 +32,11 @@ trap {
 }
 
 # "cmake version 3.31.6-msvc6" -> 3.31.6
+# Read all of cmake's output first: "| Select-Object -First 1" would stop
+# cmake early, leaving a non-zero $LASTEXITCODE that fails the step.
 function Get-CMakeVersion([string]$cmakeExe) {
-    $firstLine = (& $cmakeExe --version | Select-Object -First 1)
+    $output = @(& $cmakeExe --version)
+    $firstLine = $output[0]
     if ($firstLine -notmatch '(\d+\.\d+\.\d+)') {
         return $null
     }
@@ -81,3 +84,5 @@ if ($env:GITHUB_PATH) {
     $utf8 = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$ninjaDir`n$cmakeBin`n", $utf8)
 }
+# The runner ends the step with the last program's exit code; say it is done.
+exit 0

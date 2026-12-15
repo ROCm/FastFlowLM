@@ -190,3 +190,5 @@ if ($env:GITHUB_OUTPUT) {
         "version=$version`nroot=$root`n",
         (New-Object System.Text.UTF8Encoding($false)))
 }
+# The runner ends the step with the last program's exit code; say it is done.
+exit 0
