@@ -31,6 +31,12 @@ static inline __attribute__((always_inline)) aie::vector<bf16, 64> _splat8(aie::
     return aie::transpose(aie::concat(v32, v32), 8, 8);
 }
 
+// _splat8 of v2 = [v v] (the 8 values stored twice): the 64 lane copy is register moves, then one transpose
+static inline __attribute__((always_inline)) aie::vector<bf16, 64> _splat8_rep2(aie::vector<bf16, 16> v2) {
+    aie::vector<bf16, 32> v32 = aie::concat(v2, v2);
+    return aie::transpose(aie::concat(v32, v32), 8, 8);
+}
+
 // lane g * 8 + r = v[r]
 static inline __attribute__((always_inline)) aie::vector<bf16, 64> _rep8(aie::vector<bf16, 8> v) {
     aie::vector<bf16, 16> v16 = aie::concat(v, v);
@@ -48,14 +54,18 @@ static inline __attribute__((always_inline)) aie::vector<bf16, 64> _rep8(aie::ve
 ///     qs          [H 2][par 2][kt 32][r 8][k 8] nibbles, low first, at 512 (column 8 kt + k)
 ///     S, M   bf16 [hp 4][r 8]               at 4608, 4672 (M stored negated)
 ///
-/// and w = S s_g q + M m_g.  Core H owns rows 16 H .. 16 H + 15; per k block kt, zipping the par 0 and par 1
-/// [r][k] tiles in groups of 8 gives rows 2 r + par in order, already n major: lo = rows +0..7, hi = +8..15.
+/// and w = S s_g q + M m_g.  Core H owns rows 16 H .. 16 H + 15.  Per k block kt the par 0 [r][k] tile is the
+/// lo B tile and the par 1 tile the hi one, as they are (no row interleave: shuffle slot ops are what bind this
+/// loop), so the lo tile carries rows 2 r and the hi tile rows 2 r + 1; q4_unzip_pair puts the y columns back.
+/// Building with Q4_ROW_ZIP zips the two tiles in groups of 8 instead (lo = rows +0..7, hi = +8..15, y in
+/// order): the same products, bit for bit.
 ///
-/// Output: region[kt * 2 + (0: rows +0..7, 1: rows +8..15)], each 8 n x 8 k, n major (the operand layout of
-/// mac_8x8_8x8T). Every weight is rounded once, fp32 -> bfp16; the caller sets the rounding mode.
+/// Output: region[kt * 2 + (0: lo, 1: hi)], each 8 n x 8 k, n major (the operand layout of mac_8x8_8x8T). Every
+/// weight is rounded once, fp32 -> bfp16; the caller sets the rounding mode.
 ///
-/// @param scr  64-byte aligned scratch, 512 bytes (the row ordered per-group scales and mins)
-static inline void _Q4_K_bfp16_q4m(bfp16ebs8* w_region, const uint8* qw, int H, bf16* scr) {
+/// @param scr  64-byte aligned scratch, 1 KB (the per-group scales and mins of the lo / hi rows)
+static inline void _Q4_K_bfp16_q4m(bfp16ebs8* __restrict w_region, const uint8* __restrict qw, int H,
+                                   bf16* __restrict scr) {
     static constexpr int LANES = 64;
     const uint8* sc = qw + 128 * H;               // hp = 2 H: par 0, then par 1 64 bytes on
     const uint8* mn = qw + 256 + 128 * H;
@@ -64,37 +74,47 @@ static inline void _Q4_K_bfp16_q4m(bfp16ebs8* w_region, const uint8* qw, int H, 
     const uint8* q0 = qw + 512 + 2048 * H;
     const uint8* q1 = q0 + 1024;
 
-    // effective scale / min per [g][r] of each parity, rounded to bf16 (the MAC operand), then zipped to the row
-    // order [g][n 16] (n = 2 r + par) in scr: scales at 0, mins at 128
+    // effective scale / min per [g][r] of each parity, rounded to bf16 (the MAC operand), stored per group as
+    // [lo lo hi hi] (each 8 values twice, so a splat is one load + transpose): scales at 0, mins at 256
     auto eff = [](const uint8* v, const bf16* s8) {
         aie::accum<accfloat, LANES> t;
         t.from_vector(aie::to_float(aie::load_v<LANES>(v), 0));
         return aie::mul(t.template to_vector<bf16>(), _rep8(aie::load_v<8>(s8))).template to_vector<bf16>();
     };
-    {
-        auto z = aie::interleave_zip(eff(sc, S), eff(sc + 64, S + 8), 1);
-        aie::store_v(scr, z.first);
-        aie::store_v(scr + 64, z.second);
-        z = aie::interleave_zip(eff(mn, M), eff(mn + 64, M + 8), 1);
-        aie::store_v(scr + 128, z.first);
-        aie::store_v(scr + 192, z.second);
+#ifdef Q4_ROW_ZIP
+    constexpr int PZ = 1;                         // lo / hi = rows +0..7 / +8..15
+#else
+    constexpr int PZ = 8;                         // lo / hi = par 0 / par 1
+#endif
+    for (int i = 0; i < 2; i++) {
+        const uint8* v = i ? mn : sc;
+        const bf16* s8 = i ? M : S;
+        auto z = aie::interleave_zip(eff(v, s8), eff(v + 64, s8 + 8), PZ);
+        auto r = aie::interleave_zip(z.first, z.first, 8);
+        aie::store_v(scr + 256 * i, r.first);
+        aie::store_v(scr + 256 * i + 64, r.second);
+        r = aie::interleave_zip(z.second, z.second, 8);
+        aie::store_v(scr + 256 * i + 128, r.first);
+        aie::store_v(scr + 256 * i + 192, r.second);
     }
 
     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> w_out(w_region);
     const aie::vector<uint8, LANES> bias_bytes = aie::broadcast<uint8, LANES>(Q4_BIASED_EXP_BYTE);
 
+    // one software pipelined loop over the groups (the k loops unrolled inside)
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(8, 8)
     for (int g = 0; g < 8; g++) {
-        const aie::vector<bf16, LANES> s_lo = _splat8(aie::load_v<8>(scr + 16 * g));
-        const aie::vector<bf16, LANES> s_hi = _splat8(aie::load_v<8>(scr + 16 * g + 8));
+        const aie::vector<bf16, LANES> s_lo = _splat8_rep2(aie::load_v<16>(scr + 32 * g));
+        const aie::vector<bf16, LANES> s_hi = _splat8_rep2(aie::load_v<16>(scr + 32 * g + 16));
         // the MAC operand is 128 + q: base = M m - 128 S s (both bf16 exact, 128 a power of two: exact)
         aie::accum<accfloat, LANES> b_lo, b_hi;
-        b_lo.from_vector(_splat8(aie::load_v<8>(scr + 128 + 16 * g)));
-        b_hi.from_vector(_splat8(aie::load_v<8>(scr + 128 + 16 * g + 8)));
+        b_lo.from_vector(_splat8_rep2(aie::load_v<16>(scr + 256 + 32 * g)));
+        b_hi.from_vector(_splat8_rep2(aie::load_v<16>(scr + 256 + 32 * g + 16)));
         b_lo = aie::msc(b_lo, s_lo, bfloat16(NIBBLE_BIAS));
         b_hi = aie::msc(b_hi, s_hi, bfloat16(NIBBLE_BIAS));
 
-        AIE_PREPARE_FOR_PIPELINING
-        AIE_LOOP_RANGE(2, 2)
+#pragma clang loop unroll(full)
         for (int j = 0; j < 2; j++) {
             // two k blocks per 64 byte load of each parity
             const int kt = 4 * g + 2 * j;
@@ -102,12 +122,32 @@ static inline void _Q4_K_bfp16_q4m(bfp16ebs8* w_region, const uint8* qw, int H, 
             aie::vector<uint8, 128> u1 = aie::unpack(aie::vector_cast<uint4>(aie::load_v<64>(q1 + 32 * kt)));
 #pragma clang loop unroll(full)
             for (int e = 0; e < 2; e++) {
+#ifdef Q4_ROW_ZIP
                 auto t = aie::interleave_zip(u0.template extract<64>(e), u1.template extract<64>(e), 8);
                 w_out << ::to_v64bfp16ebs8(aie::mac(b_lo, _q4_biased_bf16(t.first, bias_bytes), s_lo));
                 w_out << ::to_v64bfp16ebs8(aie::mac(b_hi, _q4_biased_bf16(t.second, bias_bytes), s_hi));
+#else
+                w_out << ::to_v64bfp16ebs8(aie::mac(b_lo, _q4_biased_bf16(u0.template extract<64>(e), bias_bytes), s_lo));
+                w_out << ::to_v64bfp16ebs8(aie::mac(b_hi, _q4_biased_bf16(u1.template extract<64>(e), bias_bytes), s_hi));
+#endif
             }
         }
     }
+}
+
+#ifdef Q4_ROW_ZIP
+static constexpr bool Q4_Y_UNZIP = false;
+#else
+static constexpr bool Q4_Y_UNZIP = true;
+#endif
+/// @brief Put back the columns of one core's two n8 output tiles [2][8 m][8 n] (bf16, in place) of a Q4_K
+///        product: tile 0 holds the rows 2 r, tile 1 the rows 2 r + 1 (r = 0..7).
+static inline __attribute__((always_inline)) void q4_unzip_pair(bf16* __restrict p) {
+    const aie::vector<bf16, 64> a = aie::load_v<64>(p), b = aie::load_v<64>(p + 64);
+    const auto lo = aie::interleave_zip(aie::filter_even(a, 4), aie::filter_even(b, 4), 1);
+    const auto hi = aie::interleave_zip(aie::filter_odd(a, 4), aie::filter_odd(b, 4), 1);
+    aie::store_v(p, aie::concat(lo.first, lo.second));
+    aie::store_v(p + 64, aie::concat(hi.first, hi.second));
 }
 
 /// @brief Dequantize one Q8_0 unit (16 rows x 256 columns, the decode kernel's order, q8_to_npu) into bfp16 tiles.
