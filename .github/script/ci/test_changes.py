@@ -513,7 +513,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "summary"])
+                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -684,6 +684,194 @@ class Cli(unittest.TestCase):
         self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["hipep"], "true")
         # Documentation alone still runs nothing.
         self.assertFalse(changes.decide(["docs/index.md"]).runs_hipep())
+
+
+class FamiliesOnly(unittest.TestCase):
+    """families_only: a pull request whose product files reach only their
+    own families tests those alone."""
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def test_engine_code_and_libraries(self):
+        for files in (("src/lib/xrt/lfm3_npu.dll",), ("src/common/AutoModel/modeling_lfm3.cpp",),
+                      ("src/lib/xrt/lfm3_npu.dll", "src/lib/hrx/lfm3_npu.dll", "docs/index.md")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual(out["families_only"], "true")
+                self.assertIn("lfm3", families(out))
+
+    def test_only_on_pull_requests(self):
+        for event in ("push", "merge_group", "schedule", ""):
+            with self.subTest(event=event):
+                self.assertEqual(self.out("src/lib/xrt/lfm3_npu.dll", event=event)["families_only"], "false")
+
+    def test_anything_unconfined_turns_it_off(self):
+        for extra in ("src/server/server.cpp", "src/test/openai_api_test/test_usage.py",
+                      ".github/script/npu_test/harness.py", "src/xclbins/Whisper-V3-Turbo-NPU2/x.xclbin"):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.out("src/lib/xrt/lfm3_npu.dll", extra)["families_only"], "false")
+                self.assertEqual(self.out(extra)["families_only"], "false")
+
+    def test_nothing_to_test(self):
+        self.assertEqual(self.out("docs/index.md")["families_only"], "false")
+
+    def test_targeted_dev_kit_engine(self):
+        # devkit-stage tests the staged engines' families: those alone.
+        out = self.out("flm-dev-kit/FLM_DLL/detail/d1o_npu/d1o_attn.cpp")
+        self.assertEqual((out["run_tests"], out["devkit_families"], out["families_only"]), ("false", "d1", "true"))
+        out = self.out("flm-dev-kit/FLM_DLL/include/causal_lm.hpp")
+        self.assertEqual(out["families_only"], "false")
+
+    def test_shared_dev_kit_code(self):
+        # Shared engine code rebuilds every engine: their families are not "only".
+        d = changes.Decision(pull_request=True, families={"lfm3"}, suites={"chat"}, devkit_everything=True)
+        self.assertFalse(d.families_only())
+        d.devkit_everything = False
+        self.assertTrue(d.families_only())
+        d.unconfine("x")
+        self.assertFalse(d.families_only())
+
+
+BAT_TEXT = """name: Build and Test
+on:
+  pull_request:
+env:
+  A: 1
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo changes
+  devkit-engines:
+    uses: ./.github/workflows/devkit-engines.yml
+  test-win-hipep:
+    runs-on: windows
+    steps:
+      # a comment
+      - run: echo hipep
+  summary:
+    runs-on: ubuntu-latest
+"""
+
+
+class BuildAndTestScope(unittest.TestCase):
+    """build-and-test.yml is dev-kit CI only where the dev-kit jobs run."""
+
+    def decide(self, head: str, base: str = BAT_TEXT):
+        git = FakeGit(base={changes.BUILD_AND_TEST: base}, head={changes.BUILD_AND_TEST: head})
+        return changes.decide([changes.BUILD_AND_TEST], git)
+
+    def test_product_job_only(self):
+        d = self.decide(BAT_TEXT.replace("echo hipep", "echo hipep --bench"))
+        self.assertEqual(d.devkit_areas, set())
+        self.assertTrue(any("no dev-kit area" in r and "test-win-hipep" in r for r in d.reasons))
+
+    def test_comments_only(self):
+        d = self.decide(BAT_TEXT.replace("# a comment", "# another comment\n      # and more"))
+        self.assertEqual(d.devkit_areas, set())
+        d = self.decide(BAT_TEXT.replace("env:", "# header comment\nenv:"))
+        self.assertEqual(d.devkit_areas, set())
+
+    def test_devkit_jobs_changes_and_summary(self):
+        for old, new in (("devkit-engines.yml", "devkit-engines.yml\n    with: {engines: all}"),
+                         ("echo changes", "echo changes2"),
+                         ("  summary:\n    runs-on: ubuntu-latest", "  summary:\n    runs-on: ubuntu-24.04")):
+            with self.subTest(new=new):
+                self.assertEqual(self.decide(BAT_TEXT.replace(old, new)).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_outside_jobs(self):
+        for old, new in (("  A: 1", "  A: 2"), ("  pull_request:", "  pull_request:\n  merge_group:")):
+            with self.subTest(new=new):
+                self.assertEqual(self.decide(BAT_TEXT.replace(old, new)).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_step_moved_between_jobs_counts(self):
+        # A step taken out of test-win-hipep and put into changes: a dev-kit change.
+        head = BAT_TEXT.replace("      # a comment\n      - run: echo hipep\n", "      # a comment\n")
+        head = head.replace("      - run: echo changes\n", "      - run: echo changes\n      - run: echo hipep\n")
+        self.assertEqual(self.decide(head).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_long_block_moved_across_a_job_boundary_counts(self):
+        # A block longer than the boundary between a dev-kit job and the next
+        # (product) job, moved across it: a line diff keeps the block equal and
+        # shows only the next job's header as changed. The view does not.
+        block = "".join(f"      - run: echo step {i}\n" for i in range(12))
+        base = ("jobs:\n  devkit-stage:\n    runs-on: ubuntu-latest\n    steps:\n" + block
+                + "  npu-gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n")
+        head = ("jobs:\n  devkit-stage:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo kept\n"
+                + "  npu-gate:\n    runs-on: ubuntu-latest\n    steps:\n" + block + "      - run: echo gate\n")
+        base = base.replace("      - run: echo step 0\n", "      - run: echo kept\n      - run: echo step 0\n")
+        self.assertEqual(self.decide(head, base).devkit_areas, changes.ALL_DEVKIT_AREAS)
+        # The same block moved within npu-gate alone is not one.
+        gate = "jobs:\n  devkit-stage:\n    runs-on: ubuntu-latest\n  npu-gate:\n    steps:\n"
+        self.assertEqual(self.decide(gate + "      - run: echo gate\n" + block,
+                                     gate + block + "      - run: echo gate\n").devkit_areas, set())
+
+    def test_alias_in_a_devkit_job_fails_closed(self):
+        anchored = BAT_TEXT.replace("      - run: echo hipep\n", "      - &step\n        run: echo hipep\n")
+        aliased = anchored.replace("      - run: echo changes\n", "      - run: echo changes\n      - *step\n")
+        # Only the anchor's job changed, but a dev-kit job reads it.
+        self.assertEqual(self.decide(aliased.replace("echo hipep", "echo hipep2"), aliased).devkit_areas,
+                         changes.ALL_DEVKIT_AREAS)
+        # A glob is no alias.
+        globbed = BAT_TEXT.replace("      - run: echo changes\n", "      - run: ls src/*.py\n")
+        self.assertEqual(self.decide(globbed.replace("echo hipep", "echo hipep2"), globbed).devkit_areas, set())
+
+    def test_unusual_job_keys_fail_closed(self):
+        for key in ("  'devkit-x':", "  devkit-x: {uses: ./x.yml}", '  "test-x":'):
+            with self.subTest(key=key):
+                text = BAT_TEXT.replace("  summary:\n", f"{key}\n    runs-on: x\n  summary:\n")
+                self.assertEqual(self.decide(text.replace("echo hipep", "echo hipep2"), text).devkit_areas,
+                                 changes.ALL_DEVKIT_AREAS)
+
+    def test_new_devkit_job(self):
+        head = BAT_TEXT.replace("  summary:", "  devkit-new:\n    runs-on: ubuntu-latest\n  summary:")
+        self.assertEqual(self.decide(head).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_unreadable_fails_closed(self):
+        self.assertEqual(changes.decide([changes.BUILD_AND_TEST]).devkit_areas, changes.ALL_DEVKIT_AREAS)
+        git = FakeGit(base={}, head={changes.BUILD_AND_TEST: BAT_TEXT})
+        self.assertEqual(changes.decide([changes.BUILD_AND_TEST], git).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_job_of_lines(self):
+        jobs = changes.workflow_job_of_lines(BAT_TEXT)
+        lines = BAT_TEXT.splitlines()
+        self.assertIsNone(jobs[lines.index("  A: 1")])
+        self.assertIsNone(jobs[lines.index("jobs:")])
+        self.assertEqual(jobs[lines.index("      - run: echo hipep")], "test-win-hipep")
+        self.assertEqual(jobs[lines.index("  summary:")], "summary")
+
+    def test_real_workflow_names_the_devkit_jobs(self):
+        # The jobs a dev-kit CI change runs (every dev-kit job but the bench,
+        # which a CI change does not select) need only jobs DEVKIT_BAT_JOBS
+        # names, so a change to what they need is dev-kit CI too. summary
+        # needs every job by design.
+        text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8")
+        # Its dev-kit view reads (plain job keys, no YAML alias in a dev-kit job), so
+        # a product-job edit is judged by the view, not failed closed.
+        self.assertIn("devkit-engines", changes.devkit_bat_view(text))
+        owner = changes.workflow_job_of_lines(text)
+        jobs = {j for j in owner if j}
+        self.assertLessEqual({"changes", "devkit-engines", "devkit-xclbins", "devkit-stage", "summary"}, jobs)
+        dev = {j for j in jobs if changes.DEVKIT_BAT_JOBS.match(j)}
+        needs: dict = {}
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            m = re.match(r"^    needs:(.*)$", line)
+            if not (m and owner[i]):
+                continue
+            names = re.findall(r"[A-Za-z0-9_-]+", m.group(1))
+            j = i + 1
+            while not names and j < len(lines) and re.match(r"^      - ", lines[j]):
+                names.append(lines[j].split("- ", 1)[1].strip())
+                j += 1
+            needs[owner[i]] = set(names)
+        self.assertTrue(needs.get("summary"), "summary's needs were not read")
+        for job in sorted(dev - {"summary"}):
+            if job.startswith("devkit-bench"):
+                continue
+            with self.subTest(job=job):
+                self.assertLessEqual(needs.get(job, set()) & jobs, dev, f"{job} needs a job outside DEVKIT_BAT_JOBS")
 
 
 class Decide(unittest.TestCase):

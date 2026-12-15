@@ -225,18 +225,18 @@ def think_switch_is_per_request(api: Api) -> None:
 def reads_nested_switch(api: Api) -> bool:
     """Whether this model is declared to read chat_template_kwargs.enable_thinking.
 
-    FLM_TEST_NESTED_THINKING=on or off declares it; unset, the Qwen3, Qwen3.5, MiniCPM5 and Qwen4 packages are
-    taken to read it.
+    FLM_TEST_NESTED_THINKING=on or off declares it; unset, the Qwen3, Qwen3.5, MiniCPM5, Qwen4 and LFM3 packages
+    are taken to read it (the server's family_reads_template_think).
     """
     declared = os.environ.get("FLM_TEST_NESTED_THINKING", "").lower()
     if declared in ("on", "off"):
         return declared == "on"
     family = loaded_family(api)
     if family is not None:
-        return family in ("qwen3", "qwen3.5", "minicpm5", "qwen4", "qwen4-dflash2")
+        return family in ("qwen3", "qwen3.5", "minicpm5", "qwen4", "qwen4-dflash2", "lfm3", "lfm3-dspark")
     model = api.model.lower()
     return (model.startswith(("qwen3:", "qwen3-core:", "qwen4:", "qwen4-dflash2:")) or "qwen3.5" in model
-            or "minicpm5" in model)
+            or "minicpm5" in model or model.startswith(("lfm3:", "lfm3-dspark:")))
 
 
 _families: dict[str, str | None] = {}

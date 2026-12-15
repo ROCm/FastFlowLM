@@ -7,9 +7,9 @@ relevance_score, document?}], usage}`` out, results sorted by score. Checked her
 ``top_n``, ``return_documents``, documents given as objects, the order and index of results, the
 aliases ``/rerank``, ``/v1/reranking`` and ``/api/rerank``, scores that do not depend on the
 other documents of a request or on their order (bit for bit), also for about 40 documents of
-mixed length with one longer than a prefill chunk and one cut to the context, a relevant document
-scoring above an unrelated one, HTTP 400 for malformed requests, and HTTP 400 for chat on the
-reranking model.
+mixed length with one longer than a prefill chunk and one cut to the context (both relevant, and
+both scoring above every unrelated document), a relevant document scoring above an unrelated one,
+HTTP 400 for malformed requests, and HTTP 400 for chat on the reranking model.
 
 Every case skips when the served model is not listed with the ``rerank`` capability.
 
@@ -51,7 +51,9 @@ WORDS = (
     "people family crowd council court office law tax trade route canal wheel engine lamp window roof"
 ).split()
 # In words; every word is at least one token. Over 4096 tokens is more than one prefill chunk of the
-# catalog's max_prefill_len, over 8192 more than the default context, so the document is cut.
+# catalog's max_prefill_len, over 8192 more than the default context, so the document is cut. Both
+# limits come from the qwen3-reranker:8b entry in src/model_list.json (max_prefill_len,
+# default_context_length); if they grow, these sizes must grow too.
 MIXED_DOCUMENTS = 40
 LONG_WORDS = 4400
 OVER_LONG_WORDS = 9000
@@ -175,23 +177,37 @@ def scores_do_not_depend_on_the_other_documents(api: Api) -> None:
 def long_mixed_documents_score_as_they_do_alone(api: Api) -> None:
     """40 documents of mixed length, one over a 4096-token prefill chunk and one over the 8192-token
     context in one request: each scores as it does alone, bit for bit, and only the last one is cut.
+    Both long documents start with the answer to the query and score above every document without it.
 
     The request fills several batched passes of different sizes; the documents sent alone then run on
     fewer rows than the passes before them; the long one takes two prefill chunks; the over-long one is
     cut to the context and, like the long one, does not fit a batched pass, so it is scored on its own.
+    The answer sits in the first prefill chunk (and survives the cut, which keeps the start), so a long
+    document only scores high if the later chunks read the first chunk's cached keys and values right.
     """
     rng = random.Random(1413)
     documents = []
     for i in range(MIXED_DOCUMENTS):
         words = round(math.exp(rng.uniform(math.log(8), math.log(700))))
         documents.append(varied_text(1000 + i, words))
+    gravity_at = 5
+    documents.insert(gravity_at, GRAVITY)
     long_at = 13
-    documents.insert(long_at, varied_text(2000, LONG_WORDS))
+    documents.insert(long_at, BEIJING + " " + varied_text(2000, LONG_WORDS))
     over_at = 27
-    documents.insert(over_at, varied_text(3000, OVER_LONG_WORDS))
+    documents.insert(over_at, BEIJING + " " + varied_text(3000, OVER_LONG_WORDS))
 
     body = rerank(api, documents)
+    expect(len(body["results"]) == len(documents),
+           f"{len(body['results'])} results for {len(documents)} documents")
     together = scores(body)
+    # Random words already score above GRAVITY, so a long document that lost its answer could too:
+    # compare with the best document without the answer (GRAVITY included) instead.
+    unrelated = max(score for i, score in together.items() if i not in (long_at, over_at))
+    expect(together[long_at] > unrelated,
+           f"the long relevant document scores {together[long_at]!r}, an unrelated one {unrelated!r}")
+    expect(together[over_at] > unrelated,
+           f"the cut relevant document scores {together[over_at]!r}, an unrelated one {unrelated!r}")
     tokens = []
     for i, document in enumerate(documents):
         alone = rerank(api, [document])

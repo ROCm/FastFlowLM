@@ -198,6 +198,15 @@ outputs:
       script): the api suite runs every case of theirs but the manual ones
       on the pull request, whatever its tier. Empty when none changed.
     value: ${{ steps.changes.outputs.api_modules }}
+  families-only:
+    description: >
+      "true" on a pull request whose every changed product file is confined
+      to the model families it names (an engine library, engine or frontend
+      code, catalog entries; changes.py families_only): the pr tier tests
+      those families and the required models only, not one model of every
+      other family nor the api suite's fixed models. "false" otherwise, and
+      on every other event, which keep the whole pr tier.
+    value: ${{ steps.changes.outputs.families_only }}
 
 runs:
   using: composite
