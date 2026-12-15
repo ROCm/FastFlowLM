@@ -6,8 +6,10 @@ top_n?, return_documents?, instruction?}`` in, ``{model, object: "list", results
 relevance_score, document?}], usage}`` out, results sorted by score. Checked here: the shape,
 ``top_n``, ``return_documents``, documents given as objects, the order and index of results, the
 aliases ``/rerank``, ``/v1/reranking`` and ``/api/rerank``, scores that do not depend on the
-other documents of a request or on their order (bit for bit), a relevant document scoring above
-an unrelated one, HTTP 400 for malformed requests, and HTTP 400 for chat on the reranking model.
+other documents of a request or on their order (bit for bit), also for about 40 documents of
+mixed length with one longer than a prefill chunk and one cut to the context, a relevant document
+scoring above an unrelated one, HTTP 400 for malformed requests, and HTTP 400 for chat on the
+reranking model.
 
 Every case skips when the served model is not listed with the ``rerank`` capability.
 
@@ -19,6 +21,8 @@ Usage::
 from __future__ import annotations
 
 import json
+import math
+import random
 import urllib.error
 import urllib.request
 from typing import Any
@@ -34,6 +38,23 @@ GRAVITY = ("Gravity is a force that attracts two bodies towards each other. It g
            "objects and is responsible for the movement of planets around the sun.")
 WALL = "The Great Wall of China is a series of fortifications built across the historical northern borders."
 DOCUMENTS = [GRAVITY, BEIJING, WALL]
+
+# Made-up text for the long cases: sentences of random words, a different text for every seed.
+WORDS = (
+    "the a of to in and on with from by for at near under over across city river mountain valley harbour "
+    "market bridge road wall gate tower palace temple garden museum library school station village farm "
+    "forest desert lake island coast north south east west old new large small busy quiet ancient modern "
+    "capital province region country empire dynasty king queen emperor merchant farmer soldier teacher "
+    "traveller builds carries opens closes trades writes reads paints guards crosses grows sells visits "
+    "remembers silk tea rice salt iron copper paper ink stone brick timber grain horse boat train map letter "
+    "song festival winter summer spring autumn morning evening century year season story history record "
+    "people family crowd council court office law tax trade route canal wheel engine lamp window roof"
+).split()
+# In words; every word is at least one token. Over 4096 tokens is more than one prefill chunk of the
+# catalog's max_prefill_len, over 8192 more than the default context, so the document is cut.
+MIXED_DOCUMENTS = 40
+LONG_WORDS = 4400
+OVER_LONG_WORDS = 9000
 
 
 def base(api: Api) -> str:
@@ -71,6 +92,19 @@ def rerank(api: Api, documents: list[Any], path: str = "/v1/rerank", **fields: A
 
 def scores(body: dict[str, Any]) -> dict[int, float]:
     return {r["index"]: r["relevance_score"] for r in body["results"]}
+
+
+def varied_text(seed: int, words: int) -> str:
+    """Exactly `words` words of sentences of 6-18 random WORDS; never one sentence repeated."""
+    rng = random.Random(seed)
+    sentences = []
+    left = words
+    while left > 0:
+        length = min(left, rng.randint(6, 18))
+        sentence = " ".join(rng.choice(WORDS) for _ in range(length))
+        sentences.append(sentence.capitalize() + ".")
+        left -= length
+    return " ".join(sentences)
 
 
 @case(tier="core")
@@ -135,6 +169,44 @@ def scores_do_not_depend_on_the_other_documents(api: Api) -> None:
     for i, document in enumerate(DOCUMENTS):
         alone = scores(rerank(api, [document]))[0]
         expect(alone == together[i], f"document {i}: alone {alone!r}, in the request {together[i]!r}")
+
+
+@case(tier="core")
+def long_mixed_documents_score_as_they_do_alone(api: Api) -> None:
+    """40 documents of mixed length, one over a 4096-token prefill chunk and one over the 8192-token
+    context in one request: each scores as it does alone, bit for bit, and only the last one is cut.
+
+    The request fills several batched passes of different sizes; the documents sent alone then run on
+    fewer rows than the passes before them; the long one takes two prefill chunks; the over-long one is
+    cut to the context and, like the long one, does not fit a batched pass, so it is scored on its own.
+    """
+    rng = random.Random(1413)
+    documents = []
+    for i in range(MIXED_DOCUMENTS):
+        words = round(math.exp(rng.uniform(math.log(8), math.log(700))))
+        documents.append(varied_text(1000 + i, words))
+    long_at = 13
+    documents.insert(long_at, varied_text(2000, LONG_WORDS))
+    over_at = 27
+    documents.insert(over_at, varied_text(3000, OVER_LONG_WORDS))
+
+    body = rerank(api, documents)
+    together = scores(body)
+    tokens = []
+    for i, document in enumerate(documents):
+        alone = rerank(api, [document])
+        expect(scores(alone)[0] == together[i],
+               f"document {i}: alone {scores(alone)[0]!r}, in the request {together[i]!r}")
+        tokens.append(alone["usage"]["prompt_tokens"])
+
+    expect(body["usage"]["prompt_tokens"] == sum(tokens),
+           f"prompt_tokens {body['usage']['prompt_tokens']} in the request, {sum(tokens)} summed alone")
+    expect(tokens[long_at] > 4096, f"the long document takes {tokens[long_at]} tokens, not over one chunk")
+    expect(tokens[over_at] < OVER_LONG_WORDS,
+           f"the over-long document of {OVER_LONG_WORDS} words takes {tokens[over_at]} tokens: not cut")
+    # A cut prompt fills the whole context, so a shorter prompt was not cut.
+    expect(tokens[long_at] < tokens[over_at],
+           f"the long document was cut too: {tokens[long_at]} tokens, the cut one {tokens[over_at]}")
 
 
 @case(tier="core")

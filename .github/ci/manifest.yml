@@ -318,6 +318,8 @@ also:
   - {paths: ["src/server/{rest_handler,server,server_routes}.cpp"], add: [asr-lines]}
   # The CI that decides and runs the dev-kit jobs: every dev-kit area
   # (DEVKIT_CI); the part of it that builds the engines (ENGINE_BUILD_CI).
+  # build-and-test.yml only when its dev-kit view changed (ci_select.py
+  # calls changes.bat_devkit_change; a path rule cannot say which job).
   - {paths: [".github/workflows/build-and-test.yml", ".github/workflows/devkit-*.yml",
              ".github/actions/{detect-changes,devkit*}/**", ".github/script/ci/**"],
      unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**"], add: [devkit-ci]}

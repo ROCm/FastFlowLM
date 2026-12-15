@@ -718,6 +718,10 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     for path in code:
         m = matches[path]
         if "devkit-ci" in m.tags and not (m.get("build_only") or m.get("gpu")):
+            # changes.py's line rule for build-and-test.yml (bat_devkit_change).
+            if path == changes.BUILD_AND_TEST and not changes.bat_devkit_change(git):
+                d.reasons.append(f"{path}: only jobs the dev-kit jobs do not run changed: no dev-kit area for it")
+                continue
             new = set(DEVKIT_AREAS) - d.devkit_areas
             d.devkit_areas |= set(DEVKIT_AREAS)
             if new:

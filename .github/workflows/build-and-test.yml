@@ -389,11 +389,24 @@ jobs:
       # provenance"); empty otherwise.
       mq-tested: ${{ steps.provenance.outputs.tested }}
     steps:
+      # The whole history (commits and trees only: blob:none), which the
+      # merge base, the swap commit search and the base side of the diff
+      # need; fetching it takes seconds. The work tree leaves out the
+      # prebuilt binaries (src/lib, src/xclbins: about 1 GB of the 1.2 GB,
+      # most of the checkout's minute): no step here reads them from disk.
+      # devkit_swap.py hashes the ones a change touches through git cat-file,
+      # which fetches just those. The checks that read the whole tree run in
+      # ci-checks, beside this job.
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/src/lib/
+            !/src/xclbins/
 
       # A swap commit (devkit_swap.py fetch) at the head of a pull request:
       # its parent's Build and Test run built and NPU-tested exactly these
@@ -609,6 +622,29 @@ jobs:
           python3 .github/script/ci/hipep_machines.py --tier "${TIER}" --changed-models "${CHANGED}" \
             --families "${FAMILIES}" --models "${MODELS}" --only "${ONLY}" --github-output
 
+  # The CI's own checks: its unit tests (change detection, the test plan,
+  # the dev-kit and swap scripts, which also check src/model_list.json and
+  # the dev-kit JSON), the manifest drift while it is in shadow, the
+  # internal-reference and sampler-default scans. They decide nothing the
+  # other jobs read, so they run beside changes instead of in it, and the
+  # builds and NPU tests start without waiting for them (about three
+  # minutes). They still count: summary fails the run when this job did not
+  # pass, on every event, so a pull request, a merge queue entry and a
+  # release cannot pass with them red. The whole work tree: the unit tests
+  # read the repository as it is.
+  ci-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
       # Every npu_test run imports every suite, but a change to the shutdown
       # suite or console.py runs Test Windows HIPEP alone. A Windows-only
       # import there would break the Linux NPU jobs unseen until a change that
@@ -681,7 +717,7 @@ jobs:
   # (devkit) and for a change to what src/ ships or to the dev-kit JSON
   # (devkit-catalog: src/model_list.json, src/xclbins/, src/lib/), which
   # start no dev-kit build. Standard-library Python on a hosted runner; its
-  # unit tests run in changes. A release runs it too (its changes job sees
+  # unit tests run in ci-checks. A release runs it too (its changes job sees
   # every file as changed), deliberately: it checks the very catalog being
   # released, in about a minute, but only summary's Dev-kit checks, which
   # runs on pull requests, acts on its result, so it holds no release up.
@@ -2515,6 +2551,7 @@ jobs:
   summary:
     needs:
       - changes
+      - ci-checks
       - devkit-static
       - devkit-engines
       - devkit-xclbins
@@ -2601,8 +2638,14 @@ jobs:
             ${{ needs.build-lin-extension-hrx.result }} ${{ needs.build-win-extension-hrx.result }}
             ${{ needs.test-lin-extension-hrx.result }} ${{ needs.test-win-extension-hrx.result }}
             ${{ needs.install-lin-hrx-deb.result }}
+          # The CI's own checks hold both runtimes back: release.yml signs and
+          # publishes on these outputs, not on this job's result. Unlike the
+          # jobs above, a skipped ci-checks does not pass (only a cancelled run
+          # skips it).
+          CI_CHECKS: ${{ needs.ci-checks.result }}
         run: |
           verdict() {
+            [ "${CI_CHECKS}" = success ] || { echo false; return; }
             for result in $1; do
               case "${result}" in success|skipped) ;; *) echo false; return ;; esac
             done
@@ -2610,6 +2653,7 @@ jobs:
           }
           echo "xrt=$(verdict "${XRT}")" >> "$GITHUB_OUTPUT"
           echo "hrx=$(verdict "${HRX}")" >> "$GITHUB_OUTPUT"
+          echo "ci-checks: ${CI_CHECKS}"
           echo "XRT: ${XRT} -> $(verdict "${XRT}")"
           echo "HRX: ${HRX} -> $(verdict "${HRX}")"
 
@@ -2644,7 +2688,25 @@ jobs:
             echo "::error::NPU tests were not approved"; exit 1
           fi
           if [ "${XRT_OK}" != true ] || [ "${HRX_OK}" != true ]; then
-            echo "::error::a package failed to build or its tests failed"; exit 1
+            echo "::error::a package failed to build or its tests failed, or ci-checks did not pass (see the CI checks step)"; exit 1
+          fi
+
+      # The CI's own checks (ci-checks) count on every event, as they did
+      # when they ran in changes, whose failure skipped every later job:
+      # nothing passes with them red. A skipped ci-checks (it has no if:, so
+      # only a cancelled run skips it) fails too. Verdict folds them into
+      # xrt-passed and hrx-passed, which release.yml publishes on; this step
+      # names the cause. After the gate step, so that step's message shows
+      # too when both fail.
+      - name: CI checks
+        if: ${{ !cancelled() }}
+        env:
+          CI_CHECKS: ${{ needs.ci-checks.result }}
+        run: |
+          echo "ci-checks: ${CI_CHECKS}"
+          if [ "${CI_CHECKS}" != success ]; then
+            echo "::error::ci-checks did not pass (${CI_CHECKS}): the CI unit tests or the internal-reference or sampler-default scans failed; see that job"
+            exit 1
           fi
 
       # A pull request that tested main's packages (changes reuse-run, see

@@ -419,7 +419,8 @@ DEVKIT_ONLY = (
 # The CI that decides and runs the dev-kit jobs: a change to it runs every
 # dev-kit area, so it is exercised before it merges, but stages nothing into
 # the product builds (devkit_families, devkit_stage). DEVKIT_ONLY's workflow
-# is not part of it.
+# is not part of it. build-and-test.yml counts only when its dev-kit view
+# changed (bat_devkit_change, below).
 DEVKIT_CI = re.compile(
     r"^\.github/(workflows/(build-and-test|devkit-(?!bench)[^/]+)\.yml$"
     r"|actions/(detect-changes|devkit(?!-bench)[^/]*)/|script/ci/)")
@@ -437,11 +438,119 @@ ENGINE_BUILD_CI = re.compile(
     r"|script/ci/(devkit_symbol_clash\.py|devkit_engine_shards\.py|devkit_engine_seconds\.json"
     r"|setup_windows_deps\.ps1)$|windows-deps/)")
 
+# build-and-test.yml is DEVKIT_CI as a file, but most of it (the product
+# builds, the NPU test jobs, the bench) is not what the dev-kit jobs run: a
+# change there would build every engine, xclbin canary and converter (about
+# 2.5 runner-hours) and exercise nothing it changed, since dev-kit CI stages
+# nothing into the product jobs. So when both sides can be read, it counts as
+# dev-kit CI only when its dev-kit view (devkit_bat_view) differs between
+# them: the lines outside jobs: (the triggers, env, concurrency, permissions)
+# and, job by job, the lines of the jobs DEVKIT_BAT_JOBS names (the dev-kit
+# jobs, changes, which decides them, and summary, which judges them), each
+# without comment or blank lines. Comparing views job by job, not aligning
+# the two files line by line, also counts a block moved into or out of a
+# dev-kit job however long it is. It fails closed (dev-kit CI) when a job key
+# is not a plain `  name:` line, or when a dev-kit job uses a YAML alias,
+# whose anchor may sit in another job.
+BUILD_AND_TEST = ".github/workflows/build-and-test.yml"
+DEVKIT_BAT_JOBS = re.compile(r"^(devkit-[A-Za-z0-9_-]+|changes|summary)$")
+WORKFLOW_JOB_KEY = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(#.*)?$")
+# A YAML alias (`- *name`, `key: *name`, `[*name]`), not a glob such as src/*.py.
+YAML_ALIAS = re.compile(r"(?:^|[\s\[{,:-])\*[A-Za-z0-9_-]+")
+
+
+class UnknownWorkflowShape(ValueError):
+    pass
+
+
+def workflow_job_of_lines(text: str) -> list:
+    """For each line of a workflow, the top-level job it is in, or None
+    before jobs: (and on the jobs: line itself). UnknownWorkflowShape when a
+    line at a job key's indent under jobs: is neither a plain key nor a
+    comment (a quoted or flow-style key), which would put its lines in the
+    job above."""
+    out: list = []
+    in_jobs, job = False, None
+    for line in text.splitlines():
+        if not in_jobs and re.match(r"^jobs:\s*(#.*)?$", line):
+            in_jobs = True
+            out.append(None)
+            continue
+        if in_jobs:
+            m = WORKFLOW_JOB_KEY.match(line)
+            if m:
+                job = m.group(1)
+            elif line[:1] not in ("", " ", "#"):
+                in_jobs, job = False, None  # a top-level key after jobs:
+            elif line.startswith("  ") and not line.startswith("   ") and not line.strip().startswith("#"):
+                raise UnknownWorkflowShape(f"job key {line.strip()[:40]!r} is not a plain `  name:` line")
+        out.append(job if in_jobs else None)
+    return out
+
+
+def devkit_bat_view(text: str) -> dict:
+    """build-and-test.yml as the dev-kit jobs see it: None -> the lines
+    outside jobs:, and each DEVKIT_BAT_JOBS job -> its lines, every one
+    rstripped, comment and blank lines left out. A `#` line inside a `run: |`
+    block counts as a comment too; in the dev-kit jobs and summary those are
+    all shell comments. UnknownWorkflowShape as workflow_job_of_lines, and
+    when a dev-kit job uses a YAML alias."""
+    view: dict = {}
+    for line, job in zip(text.splitlines(), workflow_job_of_lines(text)):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if job is not None and not DEVKIT_BAT_JOBS.match(job):
+            continue
+        if job is not None and YAML_ALIAS.search(line):
+            raise UnknownWorkflowShape(f"job {job} uses a YAML alias, whose anchor may be in another job")
+        view.setdefault(job, []).append(line.rstrip())
+    return view
+
+
+def bat_devkit_change(git) -> Optional[str]:
+    """Why a change to build-and-test.yml is dev-kit CI, or None when its
+    dev-kit view (devkit_bat_view) is the same on both sides. Fails closed:
+    without git or either side of the file, or with a workflow whose jobs
+    cannot be told apart, it is dev-kit CI."""
+    base = git.show("base", BUILD_AND_TEST) if git else None
+    head = git.show("head", BUILD_AND_TEST) if git else None
+    if base is None or head is None:
+        return "the changed lines cannot be read"
+    try:
+        b_view, h_view = devkit_bat_view(base), devkit_bat_view(head)
+    except UnknownWorkflowShape as e:
+        return str(e)
+    if b_view.get(None) != h_view.get(None):
+        return "a line outside the jobs changed"
+    for job in sorted(k for k in set(b_view) | set(h_view) if k is not None):
+        if b_view.get(job) != h_view.get(job):
+            return f"job {job} changed"
+    return None
+
+
+def bat_jobs_changed(git) -> list:
+    """The jobs of build-and-test.yml a change touches (for the reason line)."""
+    import difflib
+    base, head = git.show("base", BUILD_AND_TEST), git.show("head", BUILD_AND_TEST)
+    b_jobs, h_jobs = workflow_job_of_lines(base), workflow_job_of_lines(head)
+    b_lines, h_lines = base.splitlines(), head.splitlines()
+    seen: list = []
+    for tag, b_lo, b_hi, h_lo, h_hi in difflib.SequenceMatcher(None, b_lines, h_lines,
+                                                              autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        for jobs, lines, lo, hi in ((b_jobs, b_lines, b_lo, b_hi), (h_jobs, h_lines, h_lo, h_hi)):
+            for i in range(lo, hi):
+                if lines[i].strip() and not lines[i].strip().startswith("#") and jobs[i] and jobs[i] not in seen:
+                    seen.append(jobs[i])
+    return seen
+
 # The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml, their
 # actions, scripts and the scripts' tests). Build and Test calls
 # devkit-bench.yml only for engine or kernel source, so a
 # change to the bench CI alone selects nothing there: no product suite, no
-# dev-kit area and no bench. Its unit tests still run in the changes job;
+# dev-kit area and no bench. Its unit tests still run in the ci-checks job;
 # the rest is exercised by dispatching devkit-bench.yml on the branch
 # against a Build and Test run. build-and-test.yml itself, which calls it,
 # is DEVKIT_CI.
@@ -451,7 +560,7 @@ BENCH_CI = re.compile(
 
 
 # Files no job of a pull request's Build and Test run builds, packages or
-# reads, beyond the changes job's own checks (the CI unit tests,
+# reads, beyond the ci-checks job's checks (the CI unit tests,
 # check_internal_refs.py), which run on every event, and the summary job's
 # merge_reports.py, which runs on every run whatever changed (an NPU suite
 # only feeds it reports; test_merge_reports.py tests it on reports the
@@ -1213,7 +1322,7 @@ def ci_closure(repo: Path, starts: tuple, gone: frozenset = frozenset()) -> Opti
     if not all((gh / "workflows" / s).is_file() for s in starts):
         return None
     ci = gh / "script" / "ci"
-    # The CI unit tests (test_*) run in the changes job on every event and
+    # The CI unit tests (test_*) run in the ci-checks job on every event and
     # call no other script: they are neither followed nor collected.
     names = {p.name for p in ci.iterdir() if p.is_file()} if ci.is_dir() else set()
     names = {n for n in names | set(gone) if not n.startswith("test_")}
@@ -2303,6 +2412,12 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     # select dev-kit areas; their product rules below are unchanged.
     for path in code:
         if DEVKIT_CI.match(path) and not (BUILD_ONLY.match(path) or GPU_ONLY.match(path)):
+            if path == BUILD_AND_TEST and not bat_devkit_change(git):
+                jobs = bat_jobs_changed(git)
+                d.reasons.append(f"{path}: only jobs the dev-kit jobs do not run changed"
+                                 f"{' (' + ', '.join(jobs[:4]) + ('...' if len(jobs) > 4 else '') + ')' if jobs else ''}"
+                                 ", or only comments: no dev-kit area for it")
+                continue
             new = ALL_DEVKIT_AREAS - d.devkit_areas
             d.devkit_areas |= ALL_DEVKIT_AREAS
             if new:
