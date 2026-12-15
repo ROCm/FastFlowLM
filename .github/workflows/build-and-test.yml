@@ -526,15 +526,21 @@ jobs:
         run: python3 .github/script/ci/reuse_main.py --repository "${GITHUB_REPOSITORY}" --head HEAD --github-output
 
       # A push to main that came through the merge queue: main requires a
-      # queue (its branch rules) and a merge_group run of this workflow
-      # passed on the pushed commit (main moves to the commit the queue
+      # queue (its branch rules) and the push is queue-tested. The one rule
+      # for that, shared with ci_alert.py's bypass check: a push SHA is
+      # queue-tested iff a merge_group run of this workflow has exactly
+      # that head SHA and its summary job (the required check) concluded
+      # success. Not the whole run's conclusion (a job summary does not
+      # judge can fail while the entry merges), not a run with the same
+      # tree, and not any conclusion (main moves to the commit the queue
       # tested). Then tested is "true", and with CI_MQ_LIVE "true" the NPU
       # test jobs skip the push (see "Merge queue" at the top): the entry's
       # run tested this exact tree. A push the queue requires but did not
       # test (a bypass, or a main that does not move to the tested commit)
       # warns with the words "merge queue bypass", for ci_alert.py, and
-      # tests as before; so does any answer the API does not give. While
-      # main requires no queue (today) this only logs.
+      # tests as before; so does any answer the API does not give. Main's
+      # rules unreadable warns too and tests as before. While main requires
+      # no queue (today) this only logs.
       - name: Merge queue provenance
         id: provenance
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -543,20 +549,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           queue=$(gh api "repos/${GITHUB_REPOSITORY}/rules/branches/main" --jq 'any(.[]; .type == "merge_queue")') || queue=unknown
+          if [ "${queue}" = unknown ]; then
+            echo "::warning title=Merge queue provenance::cannot read main's branch rules (queue=unknown): whether the merge queue tested ${GITHUB_SHA} is not known, so this push runs the NPU tests"
+            exit 0
+          fi
           if [ "${queue}" != true ]; then
             echo "main requires no merge queue (${queue}): this push is tested as before"
             exit 0
           fi
-          passed=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build-and-test.yml/runs?event=merge_group&head_sha=${GITHUB_SHA}&status=success&per_page=1" --jq .total_count) || passed=unknown
-          case "${passed}" in
-            ''|0|*[!0-9]*)
-              echo "::warning title=Merge queue bypass::merge queue bypass: ${GITHUB_SHA} reached main without a passing merge_group run of this workflow (runs found: ${passed:-none}); this push runs the NPU tests"
-              ;;
-            *)
-              echo "tested=true" >> "$GITHUB_OUTPUT"
-              echo "A merge_group run passed on ${GITHUB_SHA}: the merge queue tested this push"
-              ;;
-          esac
+          found=none
+          if runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build-and-test.yml/runs?event=merge_group&head_sha=${GITHUB_SHA}&per_page=100" \
+              --jq ".workflow_runs[] | select(.head_sha == \"${GITHUB_SHA}\") | .id"); then
+            for id in ${runs}; do
+              if ! ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs?filter=latest&per_page=100" --paginate \
+                  --jq '.jobs[] | select(.name == "summary" and .conclusion == "success") | .id'); then
+                found="run ${id}: jobs unreadable"
+                continue
+              fi
+              if [ -n "${ok}" ]; then
+                echo "tested=true" >> "$GITHUB_OUTPUT"
+                echo "merge_group run ${id} on ${GITHUB_SHA}: its summary passed, the merge queue tested this push"
+                exit 0
+              fi
+              found="run ${id}: summary did not pass"
+            done
+          else
+            found=unreadable
+          fi
+          echo "::warning title=Merge queue bypass::merge queue bypass: ${GITHUB_SHA} reached main without a merge_group run of this workflow on it whose summary passed (${found}); this push runs the NPU tests"
 
       # One Test Windows HIPEP job per kind of GPU machine, each with the tier
       # it runs and the changed models it tests. A standby kind (the STX

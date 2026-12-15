@@ -553,22 +553,35 @@ class PushToMain(unittest.TestCase):
     def test_the_provenance_script(self):
         block = step(job(self.wf, "changes"), "Merge queue provenance")
         script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
-        for name, queue, passed, want, warns in (
-                ("no queue (today)", "false", "1", {}, False),
-                ("rules unreadable", "", "1", {}, False),
-                ("queued and passed", "true", "1", {"tested": "true"}, False),
-                ("bypass", "true", "0", {}, True),
-                ("runs unreadable", "true", "", {}, True)):
+        # The one rule (shared with ci_alert.py bypass_entry): queue-tested
+        # iff a merge_group run with exactly the pushed SHA has a summary job
+        # that concluded success. The fake gh prints what each query's --jq
+        # would: the runs' ids, then per run the id of a passed summary job
+        # (empty when summary failed or is missing). None: the call fails.
+        tested, bypass, unknown = {"tested": "true"}, "bypass", "unknown"
+        for name, queue, runs, jobs, want, warns in (
+                ("no queue (today)", "false", "11", {"11": "7"}, {}, None),
+                ("rules unreadable", None, "11", {"11": "7"}, {}, unknown),
+                ("summary passed", "true", "11", {"11": "7"}, tested, None),
+                ("summary failed, run failed or passed", "true", "11", {"11": ""}, {}, bypass),
+                ("no merge_group run on the sha", "true", "", {}, {}, bypass),
+                ("runs unreadable", "true", None, {}, {}, bypass),
+                ("jobs unreadable", "true", "11", {"11": None}, {}, bypass),
+                ("an earlier run failed, a later one passed", "true", "11\n12", {"11": "", "12": "7"},
+                 tested, None)):
             with self.subTest(name), TempOutput() as out:
                 fake = out.parent / "gh"
-                fake.write_bytes((
-                    "#!/usr/bin/env bash\n"
-                    'case "$2" in\n'
-                    f'  */rules/branches/main) [ -n "{queue}" ] || exit 1; echo "{queue}" ;;\n'
-                    f'  */runs\\?*event=merge_group*head_sha=${{GITHUB_SHA}}*status=success*)'
-                    f' [ -n "{passed}" ] || exit 1; echo "{passed}" ;;\n'
-                    "  *) exit 2 ;;\n"
-                    "esac\n").encode())
+                lines = ["#!/usr/bin/env bash", 'case "$2" in']
+                lines.append("  */rules/branches/main) "
+                             + ("exit 1 ;;" if queue is None else f"echo '{queue}' ;;"))
+                lines.append('  */actions/workflows/build-and-test.yml/runs\\?*event=merge_group*'
+                             'head_sha=${GITHUB_SHA}*) '
+                             + ("exit 1 ;;" if runs is None else f"printf '%s' '{runs}' ;;"))
+                for run_id, passed in jobs.items():
+                    lines.append(f"  */actions/runs/{run_id}/jobs*) "
+                                 + ("exit 1 ;;" if passed is None else f"printf '%s' '{passed}' ;;"))
+                lines += ["  *) exit 2 ;;", "esac", ""]
+                fake.write_bytes("\n".join(lines).encode())
                 fake.chmod(0o755)
                 env = dict(os.environ, GITHUB_OUTPUT=str(out), GITHUB_SHA="d" * 40,
                            GITHUB_REPOSITORY="ROCm/FastFlowLM", GH_TOKEN="token",
@@ -578,8 +591,18 @@ class PushToMain(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
                 self.assertEqual(values, want)
-                self.assertEqual("::warning title=Merge queue bypass::merge queue bypass" in res.stdout, warns,
+                self.assertEqual("::warning title=Merge queue bypass::merge queue bypass" in res.stdout,
+                                 warns == bypass, res.stdout)
+                self.assertEqual("::warning title=Merge queue provenance::" in res.stdout, warns == unknown,
                                  res.stdout)
+
+    def test_the_provenance_rule(self):
+        """Exact SHA, the summary job's conclusion; no whole-run status."""
+        script = step(job(self.wf, "changes"), "Merge queue provenance")
+        self.assertNotIn("status=success", script)
+        self.assertIn("head_sha=${GITHUB_SHA}", script)
+        self.assertIn('select(.head_sha == \\"${GITHUB_SHA}\\")', script)
+        self.assertIn('select(.name == "summary" and .conclusion == "success")', script)
 
 
 LINUX_NPU = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable",
