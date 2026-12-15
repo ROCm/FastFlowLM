@@ -441,6 +441,7 @@ class ManifestData(unittest.TestCase):
         for entry in entries:
             self.assertEqual(set(entry), {"case", "models", "variants", "owner", "issue", "expires"})
 
+    @slow
     def test_windows_inert(self):
         m = self.s.manifest
         for path in ("docs/setup.ps1", "src/inno/flm.iss", "src/Makefile", "src/test/phi4_core/run.ps1",
@@ -454,6 +455,7 @@ class ManifestData(unittest.TestCase):
                 for rx, _ in m.windows_paths:
                     self.assertFalse(rx.match(f), f"{f} is both inert and a Windows path")
 
+    @slow
     def test_whole_file_windows_sources_have_path_rules(self):
         # E8: a source that is (nearly) all Windows-only code changes Windows
         # above or below its guard too, which no hunk shows: it needs a path
@@ -474,6 +476,7 @@ class ManifestData(unittest.TestCase):
         self.assertEqual(missing, [], f"(nearly) all Windows-only code: add these to overlays.windows.paths "
                                       f"of {SHADOW}")
 
+    @slow
     def test_no_new_derived_macros(self):
         # E10: a macro #defined only in Windows code and tested later counts
         # as Windows. None exists today; a new one should be looked at.

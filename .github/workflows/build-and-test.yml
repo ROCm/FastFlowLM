@@ -450,15 +450,33 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
           HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        # While the selector runs in shadow, a run with no base (the nightly,
+        # a dispatch) is quick too: drift from a changes.py-only pull request
+        # must not stop the nightly before its NPU suites. The next step
+        # reports it instead.
         run: |
-          FLM_CI_SELECTOR_TESTS=full
-          if [ -n "${BASE//0/}" ] && git diff --quiet "${BASE}...${HEAD}" -- ../ci/manifest.yml \
+          FLM_CI_SELECTOR_TESTS=quick
+          if [ -n "${BASE//0/}" ] && ! git diff --quiet "${BASE}...${HEAD}" -- ../ci/manifest.yml \
               ci/ci_select.py ci/platform_hunks.py ci/test_select.py ci/fixtures; then
-            FLM_CI_SELECTOR_TESTS=quick
+            FLM_CI_SELECTOR_TESTS=full
           fi
           echo "FLM_CI_SELECTOR_TESTS=${FLM_CI_SELECTOR_TESTS}"
           export FLM_CI_SELECTOR_TESTS
           python3 -m unittest discover -s ci -p 'test_*.py' -t ci
+
+      # Shadow only: the manifest's checks against every tracked path, on
+      # every run, as a warning. Drift shows here (and in the step summary)
+      # without failing the job; at the cutover they move into the step above.
+      - name: Manifest selector drift (shadow, warns only)
+        if: ${{ vars.CI_SELECTOR != 'legacy' }}
+        continue-on-error: true
+        working-directory: .github/script
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          if ! FLM_CI_SELECTOR_TESTS=full python3 -m unittest discover -s ci -p test_select.py -t ci 2>&1 | tail -40; then
+            echo "::warning::the CI manifest (.github/ci/manifest.yml) has drifted from changes.py: see this step's log; add the rule a changes.py change needs"
+          fi
 
       # Every event, whatever it touches: no tracked file may name internal
       # repositories, tickets, personal paths or NPU crash details.

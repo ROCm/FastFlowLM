@@ -278,7 +278,9 @@ SWAP_TRAILER = "Devkit-Swap-Run"
 
 # The path tables below also live in .github/ci/manifest.yml, which
 # ci_select.py runs in shadow until it replaces them: change a rule here and
-# there together (test_select.py fails when the two decide a path apart).
+# there together. While in shadow, a difference fails a pull request only when
+# it changes the selector side; otherwise the changes job's "Manifest selector
+# drift" step warns (test_select.py decides a path both ways).
 
 # Files that are never built, packaged or read by a test. A change made only
 # of these skips the NPU tests. LICENSE_*.txt and THIRD_PARTY_NOTICES.txt are
