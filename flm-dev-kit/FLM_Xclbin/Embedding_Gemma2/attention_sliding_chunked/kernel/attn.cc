@@ -190,10 +190,9 @@ extern "C" {
                 // V^T piece j: dh blocks 2 j, 2 j + 1 on port a, dh / 16 + 2 j, dh / 16 + 2 j + 1 on port b
                 for (int j = 0; j < 8; j++){
                     bf16 *v0 = take_a();
-                    _attn_pv_pair(y, (const bfp16ebs8*)s, (const bfp16ebs8*)v0, 2 * j);
-                    _lock_release(a_prod_lock);
                     bf16 *v1 = take_b();
-                    _attn_pv_pair(y, (const bfp16ebs8*)s, (const bfp16ebs8*)v1, dh / 16 + 2 * j);
+                    _attn_pv_quad(y, (const bfp16ebs8*)s, (const bfp16ebs8*)v0, (const bfp16ebs8*)v1, 2 * j);
+                    _lock_release(a_prod_lock);
                     _lock_release(b_prod_lock);
                 }
                 for (int h = 0; h < halves; h++){

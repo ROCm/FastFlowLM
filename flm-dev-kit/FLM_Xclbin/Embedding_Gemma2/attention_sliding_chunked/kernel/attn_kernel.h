@@ -196,10 +196,13 @@ void softmax_p_l(bfp16ebs8 *out, const bf16 *s, const bf16 *new_m, float *l, con
 // y += P V for one piece of V^T: dh blocks jj, jj + 1 of all 128 keys of the block, laid out [key tile 0..7][V00 V01 V10
 // V11][72 B] (V00: dh block jj, keys 0-7 of the tile; V01: dh block jj, keys 8-15; V10 / V11: dh block jj + 1). Per tile
 // each half does 8 MMULs; the four y tiles of a half stay in the accumulators over the 8 key tiles,
-// so y is loaded and stored once per block instead of once per key tile.
+// so y is loaded and stored once per block instead of once per key tile. Inlined into _attn_pv_quad with both halves
+// unrolled, so one half's y stores and the next half's y loads overlap instead of paying a loop / call boundary each.
+inline __attribute__((always_inline))
 void _attn_pv_pair(float *__restrict y, const bfp16ebs8 *__restrict pb, const bfp16ebs8 *__restrict v, int jj) {
     using ACC = aie::accum<accfloat, 64>;
     constexpr unsigned size_C = 64;
+#pragma clang loop unroll(full)
     for (int hh = 0; hh < halves; hh++){
         float *__restrict pY1 = y + hh * lq * dh + jj * size_C;
         float *__restrict pY2 = pY1 + (dh / 8) * size_C;
@@ -236,6 +239,13 @@ void _attn_pv_pair(float *__restrict y, const bfp16ebs8 *__restrict pb, const bf
         aie::store_v(pY2, Y10.template to_vector<float>());
         aie::store_v(pY2 + size_C, Y11.template to_vector<float>());
     }
+}
+
+// both V^T pieces of a step: v0 (port a) holds dh blocks jj, jj + 1, v1 (port b) dh / 16 + jj, dh / 16 + jj + 1
+void _attn_pv_quad(float *__restrict y, const bfp16ebs8 *__restrict pb, const bfp16ebs8 *__restrict v0,
+                   const bfp16ebs8 *__restrict v1, int jj) {
+    _attn_pv_pair(y, pb, v0, jj);
+    _attn_pv_pair(y, pb, v1, dh / 16 + jj);
 }
 
 // one 2304-byte piece, 64 bytes at a time

@@ -25,6 +25,10 @@ Kv head i streams from shim 4 i + 3 through memtile 4 i + 3 to columns 4 i .. 4 
 - port a: the q of head 2 i (8 cores x 4 pieces), then the first dh half of every K tile and V^T slot of the round's blocks;
 - port b: the same for head 2 i + 1 and the second dh halves.
 
+Each memtile gathers the o of 4 cores into one 128-row buffer. Each core has its own lock pair for its 32-row region, so
+the 4 cores drain in parallel. Draining one after another would hold the last core, and so the shared kv stream, ~8 us per
+round.
+
 ## Arguments
 
 All inputs are bfp16 (an exponent byte and 8 int8 mantissas per 8 values). Each row of 256 is 288 bytes:
