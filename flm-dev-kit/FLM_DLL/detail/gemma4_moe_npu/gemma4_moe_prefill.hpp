@@ -19,6 +19,7 @@
 ///       a few runs (_moe_batched). GEMMA4_MOE_MM_HOST=1 puts them back on the host.
 #pragma once
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -119,8 +120,10 @@ private:
     ///        host's gather / weighted sum of the other groups
     /// \note moe_sum must be zero on entry; each token adds its experts in task order,
     ///       as the per-expert path does
+    /// \param npu_free called before the first run, after the first gathers: waits for
+    ///        what still runs on the NPU (the dense MLP)
     void _moe_batched(int layer, int L, const std::vector<gemma4_moe_cpu::expert_task>& tasks,
-                      gemma4_moe_layer_buffers& buf);
+                      gemma4_moe_layer_buffers& buf, const std::function<void()>& npu_free);
     /// \brief groups a layer's experts are split into, pipelined against each other
     ///        (GEMMA4_MOE_BATCH_GROUPS)
     int batch_groups = std::max(1, std::getenv("GEMMA4_MOE_BATCH_GROUPS") ? std::atoi(std::getenv("GEMMA4_MOE_BATCH_GROUPS")) : 2);

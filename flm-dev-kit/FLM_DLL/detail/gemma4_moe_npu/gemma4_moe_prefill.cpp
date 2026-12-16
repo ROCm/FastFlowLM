@@ -5,6 +5,7 @@
 /// \brief Batched prefill of Gemma 4 MoE, see gemma4_moe_prefill.hpp
 #include <cassert>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <iostream>
 #include "gemma4_moe_prefill.hpp"
@@ -47,8 +48,9 @@ double cosine(const bf16* a, size_t lda, const bf16* b, size_t ldb, size_t rows,
 }
 
 /// the batched experts' buffer sets, as overlay batch_buffer() indices: x (and the
-/// down output) 3, the GLU output 2
-enum { X_SET = 0, H_SET = 3, SETS = 5 };
+/// down output) 3, the GLU output 2. Not the staging buffers (0, 1): the first groups
+/// are gathered while the dense MLP still runs in those.
+enum { X_SET = 2, H_SET = 5, SETS = 7 };
 }  // namespace
 
 // =============================================================================
@@ -490,17 +492,22 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
     std::vector<expert_task> tasks = route(logits.data(), *buf.expert_scale, L, E, desc.top_k_experts);
     std::fill(moe_sum.begin(), moe_sum.begin() + (size_t)L * D, 0.0f);
     lap(stage_us[S_ROUTER], t);
-    if (dense.valid()) {
-        dense.get();
-        lap(stage_us[S_MM_DENSE], t);   // what the router did not hide
-    }
-    rms_norm(dense_n.data(), D, s_proj, desc.D_PAD, norms + 4 * (size_t)D, L, D, eps);
-    lap(stage_us[S_NORM], t);
+    // the dense MLP's end, its output normed into dense_n
+    auto dense_done = [&] {
+        t = host_clock::now();
+        if (dense.valid()) {
+            dense.get();
+            lap(stage_us[S_MM_DENSE], t);   // what the router and the first gathers did not hide
+        }
+        rms_norm(dense_n.data(), D, s_proj, desc.D_PAD, norms + 4 * (size_t)D, L, D, eps);
+        lap(stage_us[S_NORM], t);
+    };
 
     if (mm_on_npu && !mm_check) {
-        _moe_batched(layer, L, tasks, buf);   // times its own stages
+        _moe_batched(layer, L, tasks, buf, dense_done);   // times its own stages
         t = host_clock::now();
     } else {
+        dense_done();
         // each expert on its own tokens, gathered into a dense block, then scattered back
         // with its weight into the fp32 sum
         std::vector<bf16> xe, he, ye;
@@ -548,7 +555,7 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
 }
 
 void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vector<expert_task>& tasks,
-                                              gemma4_moe_layer_buffers& buf) {
+                                              gemma4_moe_layer_buffers& buf, const std::function<void()>& npu_free) {
     using overlay_t = gemma4_moe_prefill_overlay;
     const int D = desc.D, W = desc.expert_size;
     // a routed expert's down has D rows; the overlay runs it with D rounded up to 512
@@ -649,7 +656,7 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
     std::vector<std::promise<void>> prepared(2 * G);
     std::vector<std::shared_future<void>> ready;
     for (std::promise<void>& p : prepared) ready.push_back(p.get_future().share());
-    const int first_op = overlay->current_op();
+    const int first_op = overlay_t::after(overlay_t::OP_DQ);   // the dense MLP's runs
     std::future<void> writer = std::async(std::launch::async, [&] {
         for (size_t k = 0; k < order.size(); k++) {
             const int id = order[k];
@@ -771,9 +778,12 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
         t = host_clock::now();
     };
 
+    // the first two gathers while the dense MLP is still on the NPU
     gather(0);
-    launch(0, hs[0], xs[0]);
     if (G > 1) gather(1);
+    npu_free();
+    t = host_clock::now();
+    launch(0, hs[0], xs[0]);
     wait_npu();
     check(0, true);
     for (int g = 0; g < G; g++) {
