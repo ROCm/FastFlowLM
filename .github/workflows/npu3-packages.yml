@@ -202,6 +202,8 @@ jobs:
         with:
           variant: Core
           corelib-archive: .ci-cache/corelib/ryzenai-corelib-${{ needs.corelib-sdk.outputs.version }}.zip
+          # main never builds Core, so save its compiler cache here.
+          save-cache: "true"
 
       # The checks: ryzenai_corelib.dll beside flm.exe, and flm.exe imports it.
       - name: Prepare package files

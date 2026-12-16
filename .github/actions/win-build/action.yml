@@ -19,6 +19,13 @@ inputs:
       Artifactory on a runner inside the network.
     required: false
     default: ''
+  save-cache:
+    description: >
+      'true' saves the compiler cache from any branch. By default only main
+      saves, so pull requests don't push main's caches out. A variant that
+      main never builds (Core) needs this, or its cache is always empty.
+    required: false
+    default: 'false'
 
 outputs:
   build-dir:
@@ -107,7 +114,7 @@ runs:
 
     # One cache per variant, keyed on the commit, so each save is new and a
     # restore takes the newest. Only main saves (see "Save compiler cache"),
-    # for the reason given in lin-build.
+    # for the reason given in lin-build, unless the caller sets save-cache.
     - name: Restore compiler cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -226,7 +233,7 @@ runs:
         [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "build-dir=$buildDir`n")
 
     - name: Save compiler cache
-      if: github.ref == 'refs/heads/main' && steps.build.outcome == 'success'
+      if: (github.ref == 'refs/heads/main' || inputs.save-cache == 'true') && steps.build.outcome == 'success'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .ci-cache/sccache
