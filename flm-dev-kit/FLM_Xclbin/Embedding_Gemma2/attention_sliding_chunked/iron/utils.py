@@ -1,14 +1,15 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
 
 from dataclasses import dataclass
 from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+try:
+    from aie.helpers.dialects.ext.scf import _for as range_
+except ImportError:
+    from aie.helpers.dialects.scf import _for as range_
 from aie.dialects import memref
 from typing import Dict, Any, List, Optional
 from aie.extras import types as T
@@ -23,6 +24,20 @@ class tile_with_location:
 class dma_port:
     tile: tile_with_location
     channel: int
+
+import inspect
+# The mlir-aie API moved between the CI toolchain and newer ones; the design builds with both.
+# newer: link_with lives on external_func and dma_bd takes sizes/strides/transfer_len;
+# CI:    link_with lives on the core and dma_bd takes dimensions/len.
+NEW_LINK_API = "link_with" in inspect.signature(aie.external_func.__init__).parameters
+NEW_DMA_BD_API = "transfer_len" in inspect.signature(aie.dma_bd).parameters
+
+
+def core_link_kwargs(obj_name: str):
+    """kwargs for @aie.core that link the kernel object (empty on the newer API, where the
+    external_func declaration carries it)."""
+    return {} if NEW_LINK_API else {"link_with": obj_name}
+
 
 class mlir_context:
     def __init__(self):
@@ -53,7 +68,10 @@ class mlir_context:
         return new_buffer
 
     def func(self, name: str, inputs: List[Any]):
-        this_func = aie.external_func(name, inputs)
+        if NEW_LINK_API:
+            this_func = aie.external_func(name, inputs, link_with=f"{name}.o")
+        else:
+            this_func = aie.external_func(name, inputs)
         self.funcs[name] = this_func
         if not hasattr(self, name):
             setattr(self, name, this_func)
@@ -143,3 +161,18 @@ def lock_acquire(lock: Any, value: int):
 
 def lock_release(lock: Any, value: int):
     aie.use_lock(lock, aie.LockAction.Release, value = value)
+
+
+def dma_bd_compat(buffer, offset=None, len=None, dimensions=None):
+    """aie.dma_bd(buffer, offset=, len=, dimensions=[(size, stride), ...]) on either API."""
+    if not NEW_DMA_BD_API:
+        kw = {}
+        if offset is not None: kw["offset"] = offset
+        if len is not None: kw["len"] = len
+        if dimensions: kw["dimensions"] = dimensions
+        return aie.dma_bd(buffer, **kw)
+    kw = {}
+    if dimensions:
+        kw["sizes"] = [d[0] for d in dimensions]
+        kw["strides"] = [d[1] for d in dimensions]
+    return aie.dma_bd(buffer, offset=offset, transfer_len=len, **kw)

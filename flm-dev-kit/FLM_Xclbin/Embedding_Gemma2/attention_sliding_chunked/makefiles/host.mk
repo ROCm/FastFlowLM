@@ -24,6 +24,7 @@ CXX := g++-13
 CXX_FLAGS := -std=c++20 -fPIC -Wall
 CXX_FLAGS += -DUSE_AVX2=1
 CXX_FLAGS += -mavx2 -march=native -mfma -ffast-math
+CXX_FLAGS += -fopenmp
 CXX_FLAGS += -Ihost
 CXX_FLAGS += -I$(HOST_COMMON_DIR)
 CXX_FLAGS += -I/opt/xilinx/xrt/include
@@ -32,6 +33,7 @@ CXX_FLAGS += -MMD -MP
 LDFLAGS += -L/opt/xilinx/xrt/lib
 LDFLAGS += -L$(HOST_COMMON_DIR)
 LDFLAGS += -lxrt_coreutil $(HOST_COMMON_DIR)/../../../src/lib/xrt/libaiebu.a
+LDFLAGS += -fopenmp
 LDFLAGS += -lboost_program_options -lboost_filesystem
 
 # Find all source files in host/ directory (including subdirectories)

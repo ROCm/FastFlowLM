@@ -9,7 +9,7 @@ guest in the matmul's context.
 
 `make bitstream` builds `build/xclbins/eg2.switches` and `eg2_switches_base.xclbin`. `build.sh` builds:
 - `mm`: `dequant_mm_bfp16_acc16_512x1024` with `MODEL_TYPE=TEXT_W16_GEGLU`;
-- `attn`: `Embedding_Gemma2/attention_sliding_bidir`.
+- `attn`: `Embedding_Gemma2/attention_sliding_chunked`.
 
 The engine (`FLM_DLL/detail/embedding_gemma2_npu/eg2_launch.hpp`) loads `eg2.switches` from the model's xclbin folder:
 - `mm.xclbin` must be the same matmul build;

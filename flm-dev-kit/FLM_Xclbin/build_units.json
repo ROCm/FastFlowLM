@@ -73,10 +73,10 @@
         "xclbins-Embedding_Gemma_mv"
       ]
     },
-    "Embedding_Gemma2/attention_sliding_bidir": {
+    "Embedding_Gemma2/attention_sliding_chunked": {
       "model_types": [],
       "artifacts": [
-        "xclbins-Embedding_Gemma2_attention_sliding_bidir"
+        "xclbins-Embedding_Gemma2_attention_sliding_chunked"
       ]
     },
     "Embedding_Gemma2/eg2_switches": {

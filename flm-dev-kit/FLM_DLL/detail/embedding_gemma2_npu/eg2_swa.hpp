@@ -4,34 +4,91 @@
 #pragma once
 /// \file eg2_swa.hpp
 /// \brief host side of the embedding_gemma2 sliding-layer attention (FLM_Xclbin/Embedding_Gemma2/
-///        attention_sliding_bidir: the engine's copy of its host/seq_gen.hpp, keep in sync): fused bidirectional
+///        attention_sliding_chunked: the engine's copy of its host/seq_gen.hpp, keep in sync): fused bidirectional
 ///        sliding-window attention, 4 query heads over 2 kv heads of 256, query q sees keys k with |k - q| <= window
-///        and k < L_valid; 4 CUs of 8 cores, one query head each, 128 queries per round.
+///        and k < L_valid; a query head is a column pair (8 cores x 32 rows = 256 query rows per round), kv head i
+///        streams from shim 4 i + 3 to columns 4 i .. 4 i + 3.
 ///          arg 0: o  bf16 [L_padded][4 DH]
-///          arg 1: q  bf16 [L_padded][4 DH]
-///          arg 2: kv bf16 K [L_padded][2 DH], then V [L_padded][2 DH]
-///        Rows L_valid .. L_padded of q / kv must be zero: the matmuls run as bfp16 (8 values per shared exponent),
-///        so other values there would swamp the real keys of the block they share.
+///          arg 1: q  bfp16 tiles [head][L_padded / 16][DH / 8][2][72]
+///          arg 2: kv bfp16 tiles K [kv head][L_padded / 16][DH / 8][2][72], then V^T [kv head][L_padded / 128][36,864 B]
+///        (row_bytes = 288 per row of 256). Rows L_valid .. L_padded must be zero (encode_qk / encode_vt of 0).
+#include <immintrin.h>
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include "typedef.hpp"
 #include "npu_utils/npu_instr_utils.hpp"
 
 namespace eg2_swa {
 
-static constexpr int DH = 256, HEADS = 4, NKV = 2;
+static constexpr int DH = 256, HEADS = 4, NKV = 2, ROWS_PER_ROUND = 256;
+static constexpr size_t ROW_BYTES = DH * 9 / 8;
 
-// RTP addresses (build/xclbins/rtp_addresses.txt of the unit; the same on every core row)
-static constexpr uint32_t L_VALID_ADDR = 61568, Q_CHUNKS_ADDR = 11904, WINDOW_ADDR = 61600;
+// RTP addresses (build/<MODEL_TYPE>/xclbins/rtp_addresses.txt of the unit; the same on every core row)
+static constexpr uint32_t L_VALID_ADDR = 64256, Q_CHUNKS_ADDR = 64288, WINDOW_ADDR = 64320;
 
-inline int padded(int L) { return (L + 127) / 128 * 128; }
+inline int padded(int L) { return (L + ROWS_PER_ROUND - 1) / ROWS_PER_ROUND * ROWS_PER_ROUND; }
 
-inline void gen_seq_bidir(npu_sequence* seq, const int L_valid, const int L_padded, const int window) {
+inline size_t q_bytes(int L_padded) { return (size_t)HEADS * L_padded * ROW_BYTES; }
+inline size_t kv_bytes(int L_padded) { return (size_t)2 * NKV * L_padded * ROW_BYTES; }
+
+/// 16 floats -> two bfp16 blocks (values 0..7 into b0, 8..15 into b1): the largest exponent byte e of the 8, then
+/// round-to-nearest int8 mantissas of v 2^(133 - e), saturated (truncation would floor every value, a bias that does
+/// not average out over a window of keys)
+inline void enc16(uint8_t* b0, uint8_t* b1, __m512 v) {
+    __m512i e = _mm512_and_si512(_mm512_srli_epi32(_mm512_castps_si512(v), 23), _mm512_set1_epi32(0xFF));
+    e = _mm512_max_epu32(e, _mm512_shuffle_epi32(e, (_MM_PERM_ENUM)0xB1));
+    e = _mm512_max_epu32(e, _mm512_shuffle_epi32(e, (_MM_PERM_ENUM)0x4E));
+    e = _mm512_max_epu32(e, _mm512_shuffle_i32x4(e, e, 0xB1));
+    e = _mm512_max_epu32(e, _mm512_set1_epi32(6));   // all-zero blocks: any exponent, keep the scale finite
+    const __m512 scale = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_sub_epi32(_mm512_set1_epi32(260), e), 23));
+    alignas(16) uint8_t q[16], x[16];
+    _mm_store_si128((__m128i*)q, _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v, scale))));
+    _mm_store_si128((__m128i*)x, _mm512_cvtepi32_epi8(e));
+    b0[0] = x[0];
+    std::memcpy(b0 + 1, q, 8);
+    b1[0] = x[8];
+    std::memcpy(b1 + 1, q + 8, 8);
+}
+
+/// one row r (DH floats, nullptr: zero) of a q / K head whose tiles start at base
+inline void encode_qk(uint8_t* base, int r, const float* f) {
+    uint8_t* p = base + (size_t)(r / 16) * (DH / 8) * 144 + (r % 16) / 8 * 72 + (r % 8) * 9;
+    for (int kb = 0; kb < DH / 8; kb += 2)
+        enc16(p + kb * 144, p + kb * 144 + 144, f ? _mm512_loadu_ps(f + kb * 8) : _mm512_setzero_ps());
+}
+
+/// V^T of keys t0 .. t0 + 7 (t0 % 8 == 0) of one kv head whose tiles start at base: v(j) the DH floats of key t0 + j
+/// (nullptr: zero); chunk-major per 128-key block, 8 chunks of 4 dh blocks, [pair][key tile][V00 V01 V10 V11]
+template <typename F>
+inline void encode_vt(uint8_t* base, int t0, F v) {
+    alignas(64) float c[16][8];   // 2 dh columns x 8 keys
+    const float* rows[8];
+    for (int j = 0; j < 8; j++) rows[j] = v(j);
+    const size_t tb = (size_t)(t0 / 128) * 512 + (size_t)((t0 % 128) / 16) * 4 + (t0 % 16) / 8;
+    for (int d0 = 0; d0 < DH; d0 += 16) {
+        for (int j = 0; j < 8; j++)
+            for (int i = 0; i < 16; i++) c[i][j] = rows[j] ? rows[j][d0 + i] : 0.0f;
+        for (int i = 0; i < 16; i += 2) {
+            const int d = d0 + i, db = d / 8;
+            uint8_t* p = base + (tb + (size_t)(db / 4) * 64 + (size_t)((db % 4) / 2) * 32 + (size_t)(db % 2) * 2) * 72 + (d % 8) * 9;
+            enc16(p, p + 9, _mm512_load_ps(&c[i][0]));
+        }
+    }
+}
+
+/// tiles of q head h / K of kv head h / V^T of kv head h
+inline uint8_t* q_head(uint8_t* q, int L_padded, int h) { return q + (size_t)h * L_padded * ROW_BYTES; }
+inline uint8_t* k_head(uint8_t* kv, int L_padded, int h) { return kv + (size_t)h * L_padded * ROW_BYTES; }
+inline uint8_t* vt_head(uint8_t* kv, int L_padded, int h) { return kv + (size_t)(NKV + h) * L_padded * ROW_BYTES; }
+
+inline void gen_seq(npu_sequence* seq, const int L_valid, const int L_padded, const int window) {
     static constexpr npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
-    constexpr int num_cu = 4, lc = 16, data_per_round = lc * 8;
-    assert(L_padded % data_per_round == 0 && L_valid > 0 && L_valid <= L_padded);
-    const int Q_chunks = L_padded / data_per_round;
+    constexpr int rows_per_memtile = ROWS_PER_ROUND / 2;
+    constexpr uint32_t row_bytes = (uint32_t)ROW_BYTES;
+    assert(L_padded % ROWS_PER_ROUND == 0 && L_valid > 0 && L_valid <= L_padded);
+    const int Q_chunks = L_padded / ROWS_PER_ROUND;
     seq->clear_cmds();
     for (int row = 2; row < 6; row++)
         for (int col = 0; col < 8; col++) {
@@ -40,41 +97,39 @@ inline void gen_seq_bidir(npu_sequence* seq, const int L_valid, const int L_padd
             seq->rtp_write(tile, Q_CHUNKS_ADDR, Q_chunks);
             seq->rtp_write(tile, WINDOW_ADDR, window);
         }
-    const size_t v_base = (size_t)L_padded * NKV * DH;
     for (int round = 0; round < Q_chunks; round++) {
-        const int q0 = round * data_per_round;
-        // the kernel streams the same key range
+        const int q0 = round * ROWS_PER_ROUND;
+        // the kernel takes the same key range
         const int kv_begin = q0 - window > 0 ? ((q0 - window) & ~127) : 0;
-        const int kv_end = std::min(L_padded, (q0 + data_per_round + window + 127) & ~127);
+        const int kv_end = std::min(L_padded, (q0 + ROWS_PER_ROUND + window + 127) & ~127);
         const uint32_t kv_length = (uint32_t)(kv_end - kv_begin);
         const int bd_offset = (round % 2) * 8;
-        for (int cu = 0; cu < num_cu; cu++) {
+        for (int cu = 0; cu < HEADS; cu++) {
             for (int col = 0; col < 2; col++) {
-                const size_t y_offset = cu * DH + (size_t)(q0 + col * lc * 4) * DH * HEADS;
+                const size_t y_offset = cu * DH + (size_t)(q0 + col * rows_per_memtile) * DH * HEADS;
                 seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[cu][col], (npu_bd_id)(bd_offset + 0), it_channel_0,
-                                       {0, 0, 0, (uint32_t)y_offset}, {1, 1, (uint32_t)4 * lc, (uint32_t)DH},
+                                       {0, 0, 0, (uint32_t)y_offset}, {1, 1, (uint32_t)rows_per_memtile, (uint32_t)DH},
                                        {0, 0, (uint32_t)DH * HEADS, 1}, -1, 0, true);
             }
-            const size_t q_offset = cu * DH + (size_t)q0 * DH * HEADS;
-            for (int ch = 0; ch < 2; ch++)
-                seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 1 + ch), ch ? it_channel_1 : it_channel_0,
-                                       {0, 0, 0, (uint32_t)(q_offset + (size_t)ch * lc * 4 * DH * HEADS)},
-                                       {1, 1, (uint32_t)lc * 4, (uint32_t)DH}, {0, 0, (uint32_t)DH * HEADS, 1}, -1, 0, false);
+            const uint32_t qb = (uint32_t)(((size_t)cu * L_padded + q0) * row_bytes);
+            for (int half = 0; half < 2; half++)
+                seq->npu_dma_memcpy_nd(1, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 1 + half), half ? it_channel_1 : it_channel_0,
+                                       {0, 0, 0, qb + half * (uint32_t)rows_per_memtile * row_bytes},
+                                       {1, 1, (uint32_t)rows_per_memtile * row_bytes / 512, 512}, {0, 0, 512, 1}, -1, 0, false);
         }
-        // kv head i feeds the 2 CUs of query heads 2 i and 2 i + 1
-        for (int i = 0; i < NKV; i++) {
-            const size_t k_offset = i * DH + (size_t)kv_begin * DH * NKV;
-            for (int ch = 0; ch < 2; ch++)
-                seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[i * 2 + 1][1], (npu_bd_id)(bd_offset + 3 + ch), ch ? it_channel_1 : it_channel_0,
-                                       {0, 0, 0, (uint32_t)(k_offset + (ch ? v_base : 0))},
-                                       {1, kv_length / 128, 128, (uint32_t)DH}, {0, (uint32_t)128 * DH * NKV, (uint32_t)DH * NKV, 1},
-                                       -1, 0, false);
-        }
+        // kv head i: K then V^T, 128 keys a block, through shim 4 i + 3
+        for (int kvh = 0; kvh < NKV; kvh++)
+            for (int part = 0; part < 2; part++) {
+                const uint32_t kvb = (uint32_t)(((size_t)(part * NKV + kvh) * L_padded + kv_begin) * row_bytes);
+                seq->npu_dma_memcpy_nd(1, 2, MM2S, IT[kvh * 2 + 1][1], (npu_bd_id)(bd_offset + 3 + part), part ? it_channel_1 : it_channel_0,
+                                       {0, 0, 0, kvb}, {1, kv_length / 128, 128 * row_bytes / 512, 512},
+                                       {0, 128 * row_bytes, 512, 1}, -1, 0, false);
+            }
         if (round > 0)
-            for (int cu = 0; cu < num_cu; cu++)
+            for (int cu = 0; cu < HEADS; cu++)
                 for (int col = 0; col < 2; col++) seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
     }
-    for (int cu = 0; cu < num_cu; cu++)
+    for (int cu = 0; cu < HEADS; cu++)
         for (int col = 0; col < 2; col++) seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
     seq->cmds2seq();
 }

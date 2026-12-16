@@ -1,4 +1,5 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
 
 import numpy as np
 import sys
@@ -8,10 +9,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
-import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+try:
+    from aie.helpers.dialects.ext.scf import _for as range_
+except ImportError:
+    from aie.helpers.dialects.scf import _for as range_
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -26,9 +27,10 @@ def flow_arch():
     lq = 16
     lk = 16 
     lk_mt = 128
-    lq_mt = 64
+    lq_mt = 128  # q rows per memtile S2MM half: a round is 256 rows per q head
 
     lq_ct = 32
+    row_bfp = d * 9 // 16  # one row of d values as bfp16 (9 bytes per 8), in bf16 units
 
     q_dtype = np.dtype[bfloat16]
     k_dtype = np.dtype[bfloat16]
@@ -42,17 +44,18 @@ def flow_arch():
             IT, MT, CT = generate_tile_map(total_rows + 2, total_cols)
 
             mctx = mlir_context()
-            q_ty = mctx.data_ty('q_ty', (lq_ct, d), q_dtype)
-            in_ty = mctx.data_ty('in_ty', (lk, d), k_dtype) 
-            q_mem_ty = mctx.data_ty('q_mem_ty', (lq_mt * 2, d), q_dtype)
-            in_mem_ty = mctx.data_ty('in_mem_ty', (lk_mt * 2, d), k_dtype)
+            q_ty = mctx.data_ty('q_ty', (lq_ct * row_bfp,), q_dtype)
+            in_ty = mctx.data_ty('in_ty', (lk * row_bfp,), k_dtype)
+            q_mem_ty = mctx.data_ty('q_mem_ty', (lq_mt * 2 * row_bfp,), q_dtype)
+            in_mem_ty = mctx.data_ty('in_mem_ty', (lk_mt * 2 * row_bfp,), k_dtype)
 
 
             o_ty = mctx.data_ty('o_ty', (64, ), o_dtype)
-            o_mem_ty = mctx.data_ty('o_mem_ty', (lq * 4, d), o_dtype)
-            s_ty = mctx.data_ty('s_ty', (lq, lk_mt), v_dtype)
-            m_ty = mctx.data_ty('m_ty', (lq, lk), v_dtype)
-            y_ty = mctx.data_ty('y_ty', (lq, d), y_dtype)
+            o_mem_ty = mctx.data_ty('o_mem_ty', (lq_ct * 4, d), o_dtype)
+            s_ty = mctx.data_ty('s_ty', (lq_ct, lk_mt), v_dtype)
+            m_ty = mctx.data_ty('m_ty', (lq_ct, lk), v_dtype)
+            y_ty = mctx.data_ty('y_ty', (lq_ct, d), y_dtype)
+            junk_ty = mctx.data_ty('junk_ty', (128,), np.dtype[np.int32])
             L_ty = mctx.data_ty('L_ty', (8,), np.dtype[np.int32])
 
             mctx.parameter('lq', lq)
@@ -61,6 +64,7 @@ def flow_arch():
             mctx.parameter('lq_mt', lq_mt)
             mctx.parameter('lq_ct', lq_ct)
             mctx.parameter('d', d)
+            mctx.parameter('row_bfp', row_bfp)
             mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, y_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
 
             for j in range(total_cols):
@@ -96,16 +100,14 @@ def flow_arch():
                     connect_dma(MT[j * 2], attn_core[i][j * 2], i, 0)
                     connect_dma(MT[j * 2], attn_core[i][j * 2 + 1], i, 0)
 
-            # sharing k and v between 2 CUs
-            # k_in & v_in
+            # k_in & v_in: kv head j (shim 4 j + 3 -> memtile 4 j + 3) feeds columns 4 j .. 4 j + 3, the CUs of q heads 2 j
+            # and 2 j + 1
             for j in range(2):
                 connect_dma(IT[4 * j + 3], MT[4 * j + 3], 0, 0)
                 connect_dma(IT[4 * j + 3], MT[4 * j + 3], 1, 1)
-                for i in range(total_rows):
-                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j], 0, 1)
-                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 1], 0, 1)
-                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 2], 0, 1)
-                    connect_dma(MT[4 * j + 3], attn_core[i][4 * j + 3], 0, 1)
+                for c in range(4 * j, 4 * j + 4):
+                    for i in range(total_rows):
+                        connect_dma(MT[4 * j + 3], attn_core[i][c], 0, 1)
     
             # o_out
             for j in range(4):

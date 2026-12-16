@@ -86,7 +86,8 @@ struct embedding_gemma2_npu::Impl {
     buffer<bf16> y_wide, y_d;           // [rows][3072], [rows][512]
     buffer<uint8_t> xq, wk, wp, xv;     // attention: Q as x, K as the weight, P as the weight, V^T as x
     buffer<bf16> ys, yo;                // scores, O^T
-    buffer<bf16> aq, akv, ao;           // sliding attention: Q, K then V, O (eg2_swa layouts)
+    buffer<uint8_t> aq, akv;            // sliding attention: q, K then V^T bfp16 tiles (eg2_swa layouts)
+    buffer<bf16> ao;                    // and its o
 
     // host
     std::vector<float> X;               // residual fp32 [rows][512]
@@ -167,8 +168,8 @@ struct embedding_gemma2_npu::Impl {
         ys = bo_maker.create_bo_buffer<bf16>(S_BUDGET);
         yo = bo_maker.create_bo_buffer<bf16>(std::max<size_t>((size_t)DH_G * NH * c, (size_t)SLB * NKV_S * DH_S * NH * QB_ROWS));
         if (swa_mgr) {
-            aq = swa_bo_maker.create_bo_buffer<bf16>(c * NH * DH_S);
-            akv = swa_bo_maker.create_bo_buffer<bf16>(2 * c * NKV_S * DH_S);
+            aq = swa_bo_maker.create_bo_buffer<uint8_t>(eg2_swa::q_bytes((int)c));
+            akv = swa_bo_maker.create_bo_buffer<uint8_t>(eg2_swa::kv_bytes((int)c));
             ao = swa_bo_maker.create_bo_buffer<bf16>(c * NH * DH_S);
         }
         X.assign(c * D, 0.0f);
@@ -385,21 +386,18 @@ struct embedding_gemma2_npu::Impl {
         dst.sync_range_to_device_exact(0, eg2_acc16::x_bytes(Rp, Din));
     }
 
-    /// sliding layer, fused attention: aq / akv (rows 0 .. n written by the caller) -> ao
+    /// sliding layer, fused attention: aq / akv (rows 0 .. padded(n), zero from n, written by the caller) -> ao
     void swa_attention(uint32_t n) {
         const uint32_t Lp = (uint32_t)eg2_swa::padded((int)n);
-        const size_t qrow = NH * DH_S, krow = NKV_S * DH_S;
-        std::fill(u16p(aq.data()) + n * qrow, u16p(aq.data()) + Lp * qrow, (uint16_t)0);
-        std::fill(u16p(akv.data()) + n * krow, u16p(akv.data()) + Lp * krow, (uint16_t)0);
-        std::fill(u16p(akv.data()) + (Lp + n) * krow, u16p(akv.data()) + 2 * Lp * krow, (uint16_t)0);
-        aq.sync_range_to_device_exact(0, Lp * qrow * 2);
-        akv.sync_range_to_device_exact(0, 2 * Lp * krow * 2);
+        const size_t qrow = NH * DH_S;
+        aq.sync_range_to_device_exact(0, eg2_swa::q_bytes((int)Lp));
+        akv.sync_range_to_device_exact(0, eg2_swa::kv_bytes((int)Lp));
         T.tick("att_pack");
         auto it = swa_apps.find(n);
         if (it == swa_apps.end()) {
             if (swa_apps.size() >= 32) swa_apps.clear();
             it = swa_apps.emplace(n, swa_mgr->create_app()).first;
-            eg2_swa::gen_seq_bidir(it->second.seq(), (int)n, (int)Lp, WINDOW);
+            eg2_swa::gen_seq(it->second.seq(), (int)n, (int)Lp, WINDOW);
         }
 #if !defined(FLM_USE_HRX)
         if (ll.ready) {   // cold_mm, mm_then_attn, the attention, attn_then_mm: one submission
@@ -635,27 +633,39 @@ struct embedding_gemma2_npu::Impl {
             const rope_table& rt = Y.global ? rope_g : rope_s;
             const bool swa = !Y.global && swa_mgr && !host_attn;
             if (swa) {
-                // bf16 straight into the fused attention's q / kv
-                const uint32_t Lp = (uint32_t)eg2_swa::padded(n);
+                // bfp16 tiles straight into the fused attention's q / kv, 8 rows (a V^T block) a task; rows n .. Lp zero
+                const int Lp = eg2_swa::padded(n);
+                uint8_t* qb = aq.data();
+                uint8_t* kvb = akv.data();
                 #pragma omp parallel num_threads(nt)
                 {
-                    std::vector<float> f(dh);
-                    auto put = [&](uint16_t* d) { for (uint32_t k = 0; k < dh; k += 16) st_bf(d + k, _mm512_loadu_ps(&f[k])); };
+                    std::vector<float> f(dh), v((size_t)8 * DK);
                     #pragma omp for schedule(static)
-                    for (int r = 0; r < n; r++) {
-                        const uint16_t* y = u16p(y_wide.data()) + (size_t)r * W;
-                        const float* cs = &rt.cs[(size_t)r * dh / 2];
-                        const float* sn = &rt.sn[(size_t)r * dh / 2];
-                        for (uint32_t h = 0; h < NH; h++) {
-                            norm_rope_head(f.data(), y + h * dh, Y.q_norm.data(), cs, sn, (int)dh, eps);
-                            put(u16p(aq.data()) + (size_t)r * DQ + h * dh);
+                    for (int g = 0; g < Lp / 8; g++) {
+                        for (int j = 0; j < 8; j++) {
+                            const int r = g * 8 + j;
+                            if (r >= n) {
+                                for (uint32_t h = 0; h < NH; h++) eg2_swa::encode_qk(eg2_swa::q_head(qb, Lp, h), r, nullptr);
+                                for (uint32_t h = 0; h < nkv; h++) eg2_swa::encode_qk(eg2_swa::k_head(kvb, Lp, h), r, nullptr);
+                                continue;
+                            }
+                            const uint16_t* y = u16p(y_wide.data()) + (size_t)r * W;
+                            const float* cs = &rt.cs[(size_t)r * dh / 2];
+                            const float* sn = &rt.sn[(size_t)r * dh / 2];
+                            for (uint32_t h = 0; h < NH; h++) {
+                                norm_rope_head(f.data(), y + h * dh, Y.q_norm.data(), cs, sn, (int)dh, eps);
+                                eg2_swa::encode_qk(eg2_swa::q_head(qb, Lp, h), r, f.data());
+                            }
+                            for (uint32_t h = 0; h < nkv; h++) {
+                                norm_rope_head(f.data(), y + DQ + h * dh, Y.k_norm.data(), cs, sn, (int)dh, eps);
+                                eg2_swa::encode_qk(eg2_swa::k_head(kvb, Lp, h), r, f.data());
+                                norm_rope_head(&v[(size_t)j * DK + h * dh], y + DQ + DK + h * dh, nullptr, nullptr, nullptr, (int)dh, eps);
+                            }
                         }
-                        for (uint32_t h = 0; h < nkv; h++) {
-                            norm_rope_head(f.data(), y + DQ + h * dh, Y.k_norm.data(), cs, sn, (int)dh, eps);
-                            put(u16p(akv.data()) + (size_t)r * DK + h * dh);
-                            norm_rope_head(f.data(), y + DQ + DK + h * dh, nullptr, nullptr, nullptr, (int)dh, eps);
-                            put(u16p(akv.data()) + ((size_t)Lp + r) * DK + h * dh);
-                        }
+                        for (uint32_t h = 0; h < nkv; h++)
+                            eg2_swa::encode_vt(eg2_swa::vt_head(kvb, Lp, h), g * 8, [&](int j) -> const float* {
+                                return g * 8 + j < n ? &v[(size_t)j * DK + h * dh] : nullptr;
+                            });
                     }
                 }
             } else {

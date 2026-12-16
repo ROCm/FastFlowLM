@@ -4,7 +4,7 @@
 #
 # The control-packet switches of the embedding_gemma2 pass (see
 # ../../../FLM_DLL/detail/embedding_gemma2_npu/eg2_launch.hpp): the acc16 matmul (dequant_mm_bfp16_acc16_512x1024,
-# MODEL_TYPE TEXT_W16_GEGLU) and the bidirectional sliding-window attention (Embedding_Gemma2/attention_sliding_bidir)
+# MODEL_TYPE TEXT_W16_GEGLU) and the bidirectional sliding-window attention (Embedding_Gemma2/attention_sliding_chunked)
 # built as aie2p-launchlib packages, and from them the warm switches mm -> attn and attn -> mm, packed into one file,
 # eg2.switches.
 #
@@ -45,7 +45,7 @@ rm -rf "$WORK" && mkdir -p "$WORK"
 build_one mm $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" MODEL_TYPE=TEXT_W16_GEGLU TEXT_W16
 # the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
 python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"
-build_one attn Embedding_Gemma2/attention_sliding_bidir attn_sliding_bidir_aie.py "" ""
+build_one attn Embedding_Gemma2/attention_sliding_chunked attn_aie.py "" ""
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" attn="$WORK/attn"
 

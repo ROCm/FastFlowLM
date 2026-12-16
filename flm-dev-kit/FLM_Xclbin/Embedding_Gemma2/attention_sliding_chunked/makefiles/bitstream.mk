@@ -35,6 +35,8 @@ ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	mkdir -p build/$(MODEL_TYPE)/xclbins
 	cp ${@} build/$(MODEL_TYPE)/xclbins/
+	@# the RTPs' addresses are assigned by the build: the engine (FLM_DLL/detail/embedding_gemma2_npu/eg2_swa.hpp) hard-codes them
+	cat ${@D}/*/input_with_addresses.mlir | grep -E "(L_begin|L_chunks|window_size)_attn_core_" | grep "aie.buffer" | grep -o 'address = [0-9]*\|sym_name = "[A-Za-z0-9_]*"' | paste - - | awk '{print $$6, $$3}' | sed 's/"//g' | sort | tee build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt
 
 ${BITSTREAM_O_DIR}/from_iron/%.txt: ${MLIR_O_DIR}/%.mlir
 	mkdir -p ${@D}
