@@ -86,6 +86,12 @@ struct gemma4_moe_npu::Impl{
     /// @brief Prefill in chunks through all layers at once (gemma4_moe_prefill.hpp)
     buffer<bf16> _prefill_batched(std::vector<int>& ids, void* payload = nullptr);
     std::unique_ptr<gemma4_moe_prefill_context> prefill_ctx;
+    /// @brief prefill_ctx, made on first use
+    gemma4_moe_prefill_context& _prefill_context();
+    /// @brief at load: sets up the batched prefill for a full chunk and runs a short one,
+    ///        so the first prompt does not pay the first use of every layer's buffers on
+    ///        the prefill xclbins (GEMMA4_MOE_PREWARM=0: skipped)
+    void _prewarm();
     /// @brief the batched prefill's matmuls (prefill_overlay.xclbin)
     std::unique_ptr<gemma4_moe_prefill_overlay> prefill_overlay;
     /// @brief the batched prefill's attention (attn_sliding.xclbin, attn_global.xclbin)

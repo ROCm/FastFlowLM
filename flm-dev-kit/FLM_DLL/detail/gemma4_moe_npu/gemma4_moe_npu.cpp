@@ -220,6 +220,39 @@ buffer<bf16> gemma4_moe_npu::Impl::prefill(std::vector<int>& ids, void* payload)
 /// @brief Prefill in chunks of up to GEMMA4_MOE_PREFILL_CHUNK (2048) tokens, each through
 ///        all layers at once; the K/V rows land in the decode caches.
 /// @return the logits of the last token
+namespace {
+/// tokens per forward() of the batched prefill (GEMMA4_MOE_PREFILL_CHUNK)
+int prefill_chunk(){
+    static const int chunk = [] {
+        const char* env = std::getenv("GEMMA4_MOE_PREFILL_CHUNK");
+        const int v = env ? std::atoi(env) : 0;
+        return v > 0 ? v : 2048;
+    }();
+    return chunk;
+}
+}  // namespace
+
+gemma4_moe_prefill_context& gemma4_moe_npu::Impl::_prefill_context(){
+    if (!this->prefill_ctx){
+        this->prefill_ctx = std::make_unique<gemma4_moe_prefill_context>(desc);
+        this->prefill_ctx->set_overlay(this->prefill_overlay.get());
+        this->prefill_ctx->set_attention(this->prefill_attention.get());
+    }
+    return *this->prefill_ctx;
+}
+
+void gemma4_moe_npu::Impl::_prewarm(){
+    const char* env = std::getenv("GEMMA4_MOE_PREWARM");
+    if ((env && std::atoi(env) == 0) || std::getenv("GEMMA4_MOE_PREFILL_MV")) return;
+    this->_prefill_context().prewarm(std::min<int>(prefill_chunk(), (int)this->MAX_L));
+    // a short prompt through every layer: each layer's first run on the prefill
+    // xclbins costs more than the next ones (~0.7 s over a 2K prompt); the caller
+    // clears the context it leaves
+    std::vector<int> ids(std::min<int>(64, (int)this->MAX_L));
+    for (size_t i = 0; i < ids.size(); i++) ids[i] = 1000 + (int)i * 37;
+    this->_prefill_batched(ids);
+}
+
 buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void* payload){
     (void)payload;
     const int L_in = (int)ids.size();
@@ -233,17 +266,8 @@ buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void*
                                  + std::to_string(this->current_context_length)
                                  + " exceeds the maximum context length of " + std::to_string(this->MAX_L));
     }
-    static const int chunk = [] {
-        const char* env = std::getenv("GEMMA4_MOE_PREFILL_CHUNK");
-        const int v = env ? std::atoi(env) : 0;
-        return v > 0 ? v : 2048;
-    }();
-
-    if (!this->prefill_ctx){
-        this->prefill_ctx = std::make_unique<gemma4_moe_prefill_context>(desc);
-        this->prefill_ctx->set_overlay(this->prefill_overlay.get());
-        this->prefill_ctx->set_attention(this->prefill_attention.get());
-    }
+    const int chunk = prefill_chunk();
+    gemma4_moe_prefill_context& ctx = this->_prefill_context();
     // decode ran on the layer xclbin since the last prefill: the overlay configures the array again
     this->prefill_overlay->invalidate();
     std::vector<gemma4_moe_layer_buffers> layers(num_hidden_layers);
@@ -266,7 +290,7 @@ buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void*
                 dst[d] = bf16((float)e[d] * embed_scale);
             }
         }
-        this->prefill_ctx->forward(xs.data(), Lc, pos, layers, (uint32_t)this->MAX_L);
+        ctx.forward(xs.data(), Lc, pos, layers, (uint32_t)this->MAX_L);
         pos += Lc;
     }
 
@@ -495,6 +519,7 @@ void gemma4_moe_npu::Impl::load_weights(Q4NX& q4nx){
     DEBUG_BLOCK(1,
     header_print("info", "Finished loading all layer weights");
     )
+    this->_prewarm();
     this->clear_context();
 }
 

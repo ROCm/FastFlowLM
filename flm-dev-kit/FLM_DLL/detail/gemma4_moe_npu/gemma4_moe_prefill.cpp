@@ -129,6 +129,32 @@ void gemma4_moe_prefill_context::_reserve(int L) {
     moe_sum.resize((size_t)L * D);
 }
 
+void gemma4_moe_prefill_context::prewarm(int L) {
+    _reserve(L);
+    prefill_pool();
+    if (!overlay || mm_forced_host) return;
+    using overlay_t = gemma4_moe_prefill_overlay;
+    // staging 0 / 1 (_stage): the largest row each one takes
+    const int stage_rows = std::max(overlay_t::dq_rows(L), gemma4_moe_prefill_attention::attn_rows(L));
+    size_t row0 = desc.D_PAD, row1 = std::max<size_t>(desc.D_PAD, desc.dense_size);
+    for (int t = 0; t < gemma4_moe_total_layer_types; t++) {
+        const gemma4_moe_layer_type_t type = (gemma4_moe_layer_type_t)t;
+        row0 = std::max<size_t>(row0, desc.q_dim(type));
+        row1 = std::max<size_t>(row1, desc.q_dim(type) + desc.k_dim(type) + desc.v_proj_dim(type));
+    }
+    overlay->staging(0, (size_t)stage_rows * row0);
+    overlay->staging(1, (size_t)stage_rows * row1);
+    // the batched experts (_moe_batched): about L * top_k rows over every expert, each
+    // job's rows padded to dq_rows, in batch_groups groups (one may run over by a job)
+    const int G = std::max(1, batch_groups);
+    const int per_expert = (L * (int)desc.top_k_experts + (int)desc.num_experts - 1) / (int)desc.num_experts;
+    const size_t total = (size_t)overlay_t::dq_rows(L) + (size_t)desc.num_experts * overlay_t::dq_rows(per_expert);
+    const size_t rows = (total + G - 1) / G + overlay_t::dq_rows(L);
+    for (int g = 0; g < std::min(G, 3); g++) overlay->batch_buffer(X_SET + g, rows * overlay_t::padded_rows(desc.D));
+    for (int g = 0; g < std::min(G, 2); g++) overlay->batch_buffer(H_SET + g, rows * desc.expert_size);
+    overlay->batch_slots(2 * (G + 1));
+}
+
 void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<gemma4_moe_layer_buffers>& layers,
                                          uint32_t MAX_L, const int* blk) {
     _reserve(L);

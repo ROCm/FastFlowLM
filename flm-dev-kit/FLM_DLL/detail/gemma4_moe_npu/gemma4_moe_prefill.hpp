@@ -55,6 +55,12 @@ public:
     /// \param blk nullptr, or the image block of each row (-1: text), see gemma4_moe_cpu::attention
     void forward(bf16* x, int L, int pos0, std::vector<gemma4_moe_layer_buffers>& layers, uint32_t MAX_L,
                  const int* blk = nullptr);
+    /// \brief at load: what the first forward() of up to L tokens would otherwise set up
+    ///        itself (scratch, the host pool's threads, the overlay's staging and batch
+    ///        buffers and slots), so that the first prompt runs as fast as the next ones
+    /// \note Each layer's buffers also cost more on their first run on the prefill
+    ///       xclbins; a short forward() at load (gemma4_moe_npu) pays that part.
+    void prewarm(int L);
 
     // ---- where each weight is in a layer's proj buffer (gemma4_moe_desc::load_layer_weights) ----
     gemma4_moe_cpu::q4k_matrix qkv(int layer, const buffer<u8>& proj) const;      // [q | k (| v)]
