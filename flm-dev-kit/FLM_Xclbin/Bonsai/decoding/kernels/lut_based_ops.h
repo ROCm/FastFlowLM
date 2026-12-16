@@ -502,8 +502,14 @@ __attribute__((always_inline)) v16bfloat16 getActivationBf16(v16bfloat16 vInput)
   
     aie::linear_approx<bfloat16, lut_type> lin_aprox(test_lut, step_bits, bias, shift_offset);
   
-    aie::vector<bfloat16, 16> output = lin_aprox.compute(input).to_vector<bfloat16>();
-  
+    // the segment index is a bf16 -> int conversion: keep it floor, as the table expects; the
+    // final bf16 narrowing then follows the caller's mode
+    const aie::rounding_mode caller_rounding = aie::get_rounding();
+    aie::set_rounding(aie::rounding_mode::floor);
+    aie::accum<accfloat, 16> approx = lin_aprox.compute(input);
+    aie::set_rounding(caller_rounding);
+    aie::vector<bfloat16, 16> output = approx.to_vector<bfloat16>();
+
     return (v16bfloat16)output;
 }
 

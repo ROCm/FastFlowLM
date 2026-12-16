@@ -5,6 +5,14 @@
 #include "aie_array_layout.h"
 #include "lut_based_ops.h"
 
+/// fp32 -> bf16 conversions on this core round to nearest even (the hardware default is floor, a
+/// bias that adds up over the layers). ELEM_FLOOR=glu keeps the old way.
+inline void set_glu_rounding() {
+#ifndef DECODE_GLU_ROUND_FLOOR
+    aie::set_rounding(aie::rounding_mode::conv_even);
+#endif
+}
+
 template<int L>
 void pseduo_glu(bf16 * y, const bf16 * x) {
     bf16* gate_ptr = const_cast<bf16*>(x) + (L / 2);
@@ -38,6 +46,7 @@ void glu(
     const bf16 * x_pong
 )
 {
+    set_glu_rounding();
     _lock_acquire(x_cons_lock);
     _lock_acquire(y_prod_lock);
 

@@ -56,6 +56,23 @@ ifeq (${ATTN_ROUND},floor)
 KERNEL_ARGS += -DDECODE_ATTN_ROUND_FLOOR
 BUILD_NAME := ${BUILD_NAME}_attnfloor
 endif
+# Same for the glu, rope and rms_residual cores (round to nearest even by default). ELEM_FLOOR
+# lists the cores that keep floor, e.g. ELEM_FLOOR="glu rope rms" = the old behaviour.
+ELEM_FLOOR ?=
+ifneq ($(filter glu,${ELEM_FLOOR}),)
+KERNEL_ARGS += -DDECODE_GLU_ROUND_FLOOR
+endif
+ifneq ($(filter rope,${ELEM_FLOOR}),)
+KERNEL_ARGS += -DDECODE_ROPE_ROUND_FLOOR
+endif
+ifneq ($(filter rms,${ELEM_FLOOR}),)
+KERNEL_ARGS += -DDECODE_RMS_ROUND_FLOOR
+endif
+ifneq ($(strip ${ELEM_FLOOR}),)
+elem_floor_empty :=
+elem_floor_space := ${elem_floor_empty} ${elem_floor_empty}
+BUILD_NAME := ${BUILD_NAME}_floor_$(subst ${elem_floor_space},_,$(strip ${ELEM_FLOOR}))
+endif
 # Timing only: PROBE=x3 runs the weight math three times per block (outputs wrong).
 ifeq (${PROBE},x3)
 KERNEL_ARGS += -DDECODE_PROBE_REPEAT=3

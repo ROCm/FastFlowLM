@@ -4,6 +4,14 @@
 #include "aie_kernel_utils.h"
 #include "typedef.hpp"
 
+/// fp32 -> bf16 conversions on this core round to nearest even (the hardware default is floor, a
+/// bias that adds up over the layers). ELEM_FLOOR=rope keeps the old way.
+inline void set_rope_rounding() {
+#ifndef DECODE_ROPE_ROUND_FLOOR
+    aie::set_rounding(aie::rounding_mode::conv_even);
+#endif
+}
+
 #ifdef HAS_QK_NORM
 ///@brief pseduo rms norm: y = x * w
 ///@param y: output
@@ -167,6 +175,7 @@ void rope(
     constexpr int v_cons_lock = 7;
     constexpr int rope_prod_lock = 8;
     constexpr int rope_cons_lock = 9;
+    set_rope_rounding();
     _lock_acquire(qkv_cons_lock);
     _lock_acquire(rope_cons_lock);
     _lock_acquire(k_prod_lock, 2);
