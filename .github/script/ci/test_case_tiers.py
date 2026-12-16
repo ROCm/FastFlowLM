@@ -465,7 +465,8 @@ class Plumbing(unittest.TestCase):
         def with_block(label: str) -> str:
             start = self.workflow.index(f"          label: {label}\n")
             return self.workflow[start:self.workflow.index("\n\n", start)]
-        self.assertIn("sensitive: os", with_block("windows-xrt"))
+        # Test Windows XRT's label is its part's; both parts keep the os-sensitive cases.
+        self.assertIn("sensitive: os", with_block("${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}"))
         self.assertIn("sensitive: runtime", with_block("linux-hrx-portable"))
         self.assertIn('primary-variant: "true"', with_block("linux-xrt-portable"))
         self.assertIn('primary-variant: "true"', with_block("windows-hipep-${{ matrix.id }}"))
