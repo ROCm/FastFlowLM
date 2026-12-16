@@ -43,7 +43,7 @@ endif
 endif
 # K/V format of the attention cores: bfp16 (host-packed bfp16 chunks + the newest chunk
 # bf16) or bf16 (plain bf16 K/V, the reference build for the bit-identical check).
-KV ?= bf16
+KV ?= bfp16
 export KV
 ifeq (${KV},bf16)
 KERNEL_ARGS += -DDECODE_KV_BF16

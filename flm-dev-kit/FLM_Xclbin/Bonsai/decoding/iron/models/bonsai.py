@@ -28,7 +28,7 @@ def _bonsai_8b_args(quant_type, col_block = 256):
 
 def _kv_bfp16():
     # Makefile KV=bf16 (kernels: DECODE_KV_BF16) is the plain bf16 K/V reference build
-    return os.environ.get("KV", "bf16") != "bf16"
+    return os.environ.get("KV", "bfp16") != "bf16"
 
 
 class bonsai_8b_config(ModelConfig, model_arch=ModelArch.BONSAI_8B):

@@ -6,7 +6,7 @@
 ///
 /// BONSAI_8B is the 1-bit build, BONSAI_8B_Q4K the same shape on the Q4_K path
 /// (timing baseline only). 8 KV heads: ATTN_IMPL_2x4x1, two KV heads per CU.
-/// K/V: host-packed bfp16 chunks + the newest chunk bf16 (Makefile KV=bfp16), or plain bf16
+/// K/V: host-packed bfp16 chunks + the newest chunk bf16 (default, Makefile KV=bfp16), or plain bf16
 /// with DECODE_KV_BF16 (Makefile KV=bf16, the reference build).
 #ifndef __BONSAI_8B_H__
 #define __BONSAI_8B_H__
