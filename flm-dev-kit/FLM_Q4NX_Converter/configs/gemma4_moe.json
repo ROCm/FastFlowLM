@@ -5,6 +5,10 @@
         "parallel_size": 32,
         "keep_block_in_2D": true
     },
+    "vision_config": {
+        "vision_MM_K": 256,
+        "vision_MM_N": 64
+    },
     "default_tensor_type": "Q4_K",
     "name_map": {
         "embedding": {
@@ -133,6 +137,97 @@
             "gguf_name": "output.weight",
             "q4nx_name": "lm_head.weight",
             "default_tensor_type": "Q8_0"
+        },
+
+        "vision_input_proj_weight": {
+            "gguf_name": "mm.input_projection.weight",
+            "q4nx_name": "model.vision.embedding_projection.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_position_embd_weight": {
+            "gguf_name": "v.position_embd.weight",
+            "q4nx_name": "model.vision.patch_embedder.position_embedding_table",
+            "default_tensor_type": "BF16"
+        },
+        "vision_patch_embd_weight": {
+            "gguf_name": "v.patch_embd.weight",
+            "q4nx_name": "model.vision.patch_embd.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_std_bias": {
+            "gguf_name": "v.std_bias",
+            "q4nx_name": "model.vision.std_bias",
+            "default_tensor_type": "BF16"
+        },
+        "vision_std_scale": {
+            "gguf_name": "v.std_scale",
+            "q4nx_name": "model.vision.std_scale",
+            "default_tensor_type": "BF16"
+        },
+        "vision_ln1": {
+            "gguf_name": "v.blk.{bid}.ln1.weight",
+            "q4nx_name": "model.vision.{bid}.norm1.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_attn_q_proj_weight": {
+            "gguf_name": "v.blk.{bid}.attn_q.weight",
+            "q4nx_name": "model.vision.{bid}.vision_attn.q_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_attn_q_norm_weight": {
+            "gguf_name": "v.blk.{bid}.attn_q_norm.weight",
+            "q4nx_name": "model.vision.{bid}.vision_attn.q_norm.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_attn_k_proj_weight": {
+            "gguf_name": "v.blk.{bid}.attn_k.weight",
+            "q4nx_name": "model.vision.{bid}.vision_attn.k_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_attn_k_norm_weight": {
+            "gguf_name": "v.blk.{bid}.attn_k_norm.weight",
+            "q4nx_name": "model.vision.{bid}.vision_attn.k_norm.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_attn_v_proj_weight": {
+            "gguf_name": "v.blk.{bid}.attn_v.weight",
+            "q4nx_name": "model.vision.{bid}.vision_attn.v_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_attn_out_weight": {
+            "gguf_name": "v.blk.{bid}.attn_out.weight",
+            "q4nx_name": "model.vision.{bid}.vision_attn.out_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_attn_post_norm_weight": {
+            "gguf_name": "v.blk.{bid}.attn_post_norm.weight",
+            "q4nx_name": "model.vision.{bid}.post_attn_norm.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_ln2": {
+            "gguf_name": "v.blk.{bid}.ln2.weight",
+            "q4nx_name": "model.vision.{bid}.norm2.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_ffn_gate_weight": {
+            "gguf_name": "v.blk.{bid}.ffn_gate.weight",
+            "q4nx_name": "model.vision.{bid}.ffn.gate_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_ffn_up_weight": {
+            "gguf_name": "v.blk.{bid}.ffn_up.weight",
+            "q4nx_name": "model.vision.{bid}.ffn.up_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_ffn_down_weight": {
+            "gguf_name": "v.blk.{bid}.ffn_down.weight",
+            "q4nx_name": "model.vision.{bid}.ffn.down_proj.weight",
+            "default_tensor_type": "BF16"
+        },
+        "vision_ffn_post_norm_weight": {
+            "gguf_name": "v.blk.{bid}.ffn_post_norm.weight",
+            "q4nx_name": "model.vision.{bid}.ffn_post_norm.weight",
+            "default_tensor_type": "BF16"
         }
     }
 }

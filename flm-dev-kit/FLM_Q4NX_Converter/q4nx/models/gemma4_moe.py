@@ -226,10 +226,59 @@ class Gemma4MoE(__Q4NX_Converter, model_arch=ModelArch.GEMMA4_MOE):
             meta["imatrix"] = "none"
         self.q4nx_metadata = meta
 
+    # Vision linears are the B matrix of the vision_mm kernel: (N, K) -> vision_mm_weight_rearrange.
+    VISION_LINEARS = ("q_proj.weight", "k_proj.weight", "v_proj.weight", "out_proj.weight",
+                      "gate_proj.weight", "up_proj.weight", "down_proj.weight")
+
+    def _convert_vision(self, q4nx_path: str):
+        """mmproj GGUF -> vision_weight.q4nx, laid out like gemma4.py's E2B/E4B tower.
+
+        The 26B tower differs from E2B/E4B in size (27 x 1152, 16 heads of 72), in its
+        standardization (v.std_bias / v.std_scale, applied by the engine after the pooler) and in
+        having no clippable-linear clamps.  Every tensor is stored BF16; the F32 ones (norms,
+        patch / position embeddings, std_*) hold the checkpoint's bf16 values, which is checked.
+        """
+        self._check_vision_source_is_bf16()
+        self.q4nx_tensors = {}
+        for gguf_tensor in self.gguf_tensors.values():
+            if gguf_tensor.name not in self.forward_name_map:
+                if gguf_tensor.name.startswith(("v.", "mm.")):
+                    raise ValueError(f"{gguf_tensor.name} has no name mapping in configs/gemma4_moe.json")
+                continue
+            name = self.forward_name_map[gguf_tensor.name]
+            if gguf_tensor.tensor_type == GGMLQuantizationType.BF16:
+                w = torch.from_numpy(gguf_tensor.data.copy()).view(torch.bfloat16)
+                w = w.reshape(self._np_shape(gguf_tensor)).contiguous()
+            elif gguf_tensor.tensor_type == GGMLQuantizationType.F32:
+                w = self._to_bf16_exact(gguf_tensor)
+            else:
+                raise ValueError(f"{gguf_tensor.name} is {gguf_tensor.tensor_type.name}; the vision "
+                                 f"tower must come from the BF16 mmproj")
+            print(f"Processing tensor: {gguf_tensor.name} {gguf_tensor.tensor_type.name} "
+                  f"{tuple(w.shape)} -> {name}")
+
+            if name == "model.vision.patch_embedder.position_embedding_table":
+                # [2, positions, D]: one table per axis, each the B matrix of a one-hot matmul
+                assert w.ndim == 3 and w.shape[0] == 2, w.shape
+                w = torch.stack([self.vision_mm_weight_rearrange(w[i].T.contiguous()) for i in range(2)])
+            elif name == "model.vision.patch_embd.weight":
+                # GGUF [D, C, P, P] (llama.cpp permuted it) -> [D, P * P * C], the patch order the engine builds
+                assert w.ndim == 4, w.shape
+                w = self.vision_mm_weight_rearrange(w.permute(0, 2, 3, 1).reshape(w.shape[0], -1).contiguous())
+            elif name == "model.vision.embedding_projection.weight" or name.endswith(self.VISION_LINEARS):
+                w = self.vision_mm_weight_rearrange(w)
+            self.q4nx_tensors[name] = w.contiguous()
+
+        missing = [n for g, n in self.forward_name_map.items()
+                   if g.startswith(("v.", "mm.")) and n not in self.q4nx_tensors]
+        if missing:
+            raise RuntimeError(f"{len(missing)} vision tensors missing from the GGUF, e.g. {missing[:5]}")
+        self._export_q4nx_tensors(q4nx_path, "vision_weight.q4nx")
+
     def convert(self, q4nx_path: str, weights_type: str = 'language'):
+        if weights_type == 'vision':
+            return self._convert_vision(q4nx_path)
         if weights_type != 'language':
-            # The 26B image tower (27 x 1152, std_bias / std_scale, no clippable-linear
-            # clamps) does not fit the E2B/E4B vision path of gemma4.py yet.
             raise ValueError(f"Unsupported weights_type: {weights_type} for gemma4_moe")
         if self._has_lm_head():
             raise ValueError("gemma4_moe GGUF has an output.weight; this converter expects the tied head")
