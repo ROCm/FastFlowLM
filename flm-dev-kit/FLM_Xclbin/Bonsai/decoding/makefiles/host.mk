@@ -9,7 +9,7 @@ FLM_DLL_DIR := ../../../FLM_DLL
 CXX := g++-13
 CXX_FLAGS := -std=c++20 -fPIC -Wall -O3 -fopenmp
 CXX_FLAGS += -mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -march=native
-CXX_FLAGS += -I$(FLM_DLL_DIR)/include -Ihost
+CXX_FLAGS += -I$(FLM_DLL_DIR)/include -I$(FLM_DLL_DIR)/detail/hunyuan_npu -Ihost
 CXX_FLAGS += -I/opt/xilinx/xrt/include
 CXX_FLAGS += -MMD -MP -DDEBUG_LEVEL=0 -DVERBOSE=0
 
@@ -22,7 +22,7 @@ HOST_OBJECTS := build/host/bench_decode.o
 $(HOST_C_TARGET): $(HOST_OBJECTS)
 	$(CXX) $(CXX_FLAGS) $^ -o $@ $(LDFLAGS)
 
-build/host/bench_decode.o: host/bench_decode.cpp host/probe_sequence.hpp
+build/host/bench_decode.o: host/bench_decode.cpp host/probe_sequence.hpp host/layer_check.hpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXX_FLAGS) -c $< -o $@
 

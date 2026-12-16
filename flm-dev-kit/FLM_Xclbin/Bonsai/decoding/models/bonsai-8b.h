@@ -2,25 +2,26 @@
 // Portions of this file consist of AI-generated content.
 
 ///@file bonsai-8b.h
-///@brief Bonsai-8B (Qwen3-8B shape, 1-bit Q1_0 weights), S2 probe shape
+///@brief Bonsai-8B (Qwen3-8B shape, 1-bit Q1_0 weights)
 ///
 /// BONSAI_8B is the 1-bit build, BONSAI_8B_Q4K the same shape on the Q4_K path
-/// (timing baseline only). Both use 4 KV heads instead of the model's 8: the
-/// copied attention cores only run ATTN_IMPL_1x8x1 (one KV head per CU).
+/// (timing baseline only). 8 KV heads: ATTN_IMPL_2x4x1, two KV heads per CU.
+/// K/V: host-packed bfp16 chunks + the newest chunk bf16 (Makefile KV=bfp16), or plain bf16
+/// with DECODE_KV_BF16 (Makefile KV=bf16, the reference build).
 #ifndef __BONSAI_8B_H__
 #define __BONSAI_8B_H__
 
 #if MODEL_TYPE == BONSAI_8B || MODEL_TYPE == BONSAI_8B_Q4K
 constexpr int   MODEL_DIM         = 4096;
 constexpr int   NUM_ATTN_HEADS    = 32;
-constexpr int   NUM_KV_HEADS      = 4;
+constexpr int   NUM_KV_HEADS      = 8;
 constexpr int   INTERMEDIATE_SIZE = 12288;
 constexpr int   GLU_SLICE         = 1024;
 constexpr int   DH                = 128;
-constexpr int   VOCAB_SIZE        = 151936;
+constexpr int   VOCAB_SIZE        = 151669;
 constexpr float ATTN_SCALE        = 0.08838834764831843f;
 
-#define ATTN_IMPL ATTN_IMPL_1x8x1
+#define ATTN_IMPL ATTN_IMPL_2x4x1
 #define A_FUNC    A_SILU
 #define HAS_QK_NORM
 

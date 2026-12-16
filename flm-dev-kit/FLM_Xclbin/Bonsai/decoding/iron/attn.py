@@ -28,6 +28,15 @@ def bfp16_chunk_bytes(keys: int, dh: int) -> int:
     return keys * dh // 8 * 9
 
 
+def kv_bfp16(model_config: ModelConfig) -> bool:
+    """False: plain bf16 K/V (Makefile KV=bf16, the reference build)"""
+    return getattr(model_config, "kv_bfp16", True)
+
+
+def kv_heads_per_cu(model_config: ModelConfig) -> int:
+    return max(1, model_config.num_kv_heads // 4)
+
+
 class qk_tile(AIE_CT_IP):
     dtype = np.dtype[bfloat16]
 
@@ -40,16 +49,23 @@ class qk_tile(AIE_CT_IP):
         self.lc = model_config.lq
 
         self.attn_q_ty = np.ndarray[(self.DQ_PADDED // 4,), self.dtype]
-        # finished chunks arrive as host-packed bfp16 K tiles; the newest chunk (bf16) is read
-        # from the P·V tile's tail buffer above
-        self.attn_k_ty = np.ndarray[(bfp16_chunk_bytes(self.lc, model_config.DH) // 2,), self.dtype]
-        comment_print(f"attn_q_ty shape: ({self.DQ_PADDED // 4},), attn_k_ty shape: {(bfp16_chunk_bytes(self.lc, model_config.DH) // 2,)}")
+        self.kv_bfp16 = kv_bfp16(model_config)
+        if self.kv_bfp16:
+            # finished chunks arrive as host-packed bfp16 K tiles (all KV heads of the CU); the
+            # newest chunk (bf16) is read from the P·V tile's tail buffer above
+            self.attn_k_ty = np.ndarray[(kv_heads_per_cu(model_config) * bfp16_chunk_bytes(self.lc, model_config.DH) // 2,), self.dtype]
+        else:
+            self.attn_k_ty = np.ndarray[(self.lc, self.DK // 4), self.dtype]
+        comment_print(f"attn_q_ty shape: ({self.DQ_PADDED // 4},), attn_k_ty: {self.attn_k_ty}")
         self.attn_s_ty = s_ty
         self.L_ty = ctx.data_tys["L_ty"]
 
         self.tail_buffer = shared_tail_buffer
-        self.attn_tail_ty = np.ndarray[(2 * self.lc, model_config.DV // 4), self.dtype]
-        self.attn_qk = ctx.func("attn_qk", [self.attn_q_ty, self.attn_q_ty, self.attn_k_ty, self.attn_k_ty, self.attn_tail_ty, self.attn_s_ty, self.attn_s_ty, self.L_ty])
+        if self.kv_bfp16:
+            self.attn_tail_ty = np.ndarray[(2 * self.lc, model_config.DV // 4), self.dtype]
+            self.attn_qk = ctx.func("attn_qk", [self.attn_q_ty, self.attn_q_ty, self.attn_k_ty, self.attn_k_ty, self.attn_tail_ty, self.attn_s_ty, self.attn_s_ty, self.L_ty])
+        else:
+            self.attn_qk = ctx.func("attn_qk", [self.attn_q_ty, self.attn_q_ty, self.attn_k_ty, self.attn_k_ty, self.attn_s_ty, self.attn_s_ty, self.L_ty])
 
         self.k_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_0_{self.ct_row}_{self.ct_col}")
         self.k_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_k_ty, name = f"k_1_{self.ct_row}_{self.ct_col}")
@@ -75,7 +91,10 @@ class qk_tile(AIE_CT_IP):
         @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
-                self.attn_qk(self.q_buffer_0, self.q_buffer_1, self.k_buffer_0, self.k_buffer_1, self.tail_buffer, self.s_buffer_0, self.s_buffer_1, self.L_buffer)
+                if self.kv_bfp16:
+                    self.attn_qk(self.q_buffer_0, self.q_buffer_1, self.k_buffer_0, self.k_buffer_1, self.tail_buffer, self.s_buffer_0, self.s_buffer_1, self.L_buffer)
+                else:
+                    self.attn_qk(self.q_buffer_0, self.q_buffer_1, self.k_buffer_0, self.k_buffer_1, self.s_buffer_0, self.s_buffer_1, self.L_buffer)
 
             
         @aie.mem(self.ct)
@@ -131,23 +150,30 @@ class kv_tile(AIE_CT_IP):
         self.DV = model_config.DV
         self.lc = model_config.lk
 
-        # finished chunks arrive as host-packed bfp16 V^T tiles, the newest chunk as bf16
-        self.v_bfp16_elems = bfp16_chunk_bytes(self.lc, self.DH) // 2
-        self.attn_v_ty = np.ndarray[(self.v_bfp16_elems,), self.dtype]
-        self.attn_vt_ty = np.ndarray[(2 * self.lc, self.DV // 4), self.dtype]   # [K tail][V tail]
+        self.kv_bfp16 = kv_bfp16(model_config)
+        if self.kv_bfp16:
+            # finished chunks arrive as host-packed bfp16 V^T tiles, the newest chunk as bf16
+            self.v_bfp16_elems = kv_heads_per_cu(model_config) * bfp16_chunk_bytes(self.lc, self.DH) // 2
+            self.attn_v_ty = np.ndarray[(self.v_bfp16_elems,), self.dtype]
+            self.attn_vt_ty = np.ndarray[(2 * self.lc, self.DV // 4), self.dtype]   # [K tail][V tail]
+        else:
+            self.attn_v_ty = np.ndarray[(self.lc, self.DV // 4), self.dtype]
         self.attn_o_ty = np.ndarray[(self.DH * self.NQ_PER_CU, ), self.dtype]
-        comment_print(f"attn_v_ty shape: ({self.v_bfp16_elems},), attn_vt_ty shape: ({self.lc}, {self.DV // 4}), attn_o_ty shape: {(self.DH * self.NQ_PER_CU, )}")
+        comment_print(f"attn_v_ty: {self.attn_v_ty}, attn_o_ty shape: {(self.DH * self.NQ_PER_CU, )}")
         self.attn_s_ty = s_ty
         self.L_ty = ctx.data_tys["L_ty"]
         self.s_ty = s_ty
-        self.attn_kv = ctx.func("attn_kv", [self.attn_s_ty, self.attn_s_ty, self.attn_v_ty, self.attn_v_ty, self.attn_vt_ty, self.attn_o_ty, self.attn_o_ty, self.L_ty])
+        if self.kv_bfp16:
+            self.attn_kv = ctx.func("attn_kv", [self.attn_s_ty, self.attn_s_ty, self.attn_v_ty, self.attn_v_ty, self.attn_vt_ty, self.attn_o_ty, self.attn_o_ty, self.L_ty])
+        else:
+            self.attn_kv = ctx.func("attn_kv", [self.attn_s_ty, self.attn_s_ty, self.attn_v_ty, self.attn_v_ty, self.attn_o_ty, self.attn_o_ty, self.L_ty])
 
         self.L_buffer = ctx.buffer(f"RTP_L_attn_kv_core_{self.ct_row}_{self.ct_col}", self.located_tile, self.L_ty, use_write_rtp = True)
         self.s_buffer_0 = ctx.buffer(f"s_shared_buffer_0_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
         self.s_buffer_1 = ctx.buffer(f"s_shared_buffer_1_{self.ct_row + 1}_{self.ct_col}", tile = self.located_tile, dtype = self.s_ty)
         self.v_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_0_{self.ct_row}_{self.ct_col}")
         self.v_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_v_ty, name = f"v_1_{self.ct_row}_{self.ct_col}")
-        self.vt_buffer = ctx.buffer(tile = self.located_tile, dtype = self.attn_vt_ty, name = f"v_tail_{self.ct_row}_{self.ct_col}")
+        self.vt_buffer = ctx.buffer(tile = self.located_tile, dtype = self.attn_vt_ty, name = f"v_tail_{self.ct_row}_{self.ct_col}") if self.kv_bfp16 else None
 
         self.o_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.attn_o_ty, name = f"o_0_{self.ct_row}_{self.ct_col}")
         self.o_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.attn_o_ty, name = f"o_1_{self.ct_row}_{self.ct_col}")
@@ -158,8 +184,9 @@ class kv_tile(AIE_CT_IP):
         self.v_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
         self.s_proj_lock = aie.lock(self.ct, lock_id = 4, init = 2)
         self.s_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
-        self.vt_prod_lock = aie.lock(self.ct, lock_id = 6, init = 2)   # both cores free it
-        self.vt_cons_lock = aie.lock(self.ct, lock_id = 7, init = 0)
+        if self.kv_bfp16:
+            self.vt_prod_lock = aie.lock(self.ct, lock_id = 6, init = 2)   # both cores free it
+            self.vt_cons_lock = aie.lock(self.ct, lock_id = 7, init = 0)
 
         self.__call__()
     
@@ -167,7 +194,10 @@ class kv_tile(AIE_CT_IP):
         @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
-                self.attn_kv(self.s_buffer_0, self.s_buffer_1, self.v_buffer_0, self.v_buffer_1, self.vt_buffer, self.o_buffer_0, self.o_buffer_1, self.L_buffer)
+                if self.kv_bfp16:
+                    self.attn_kv(self.s_buffer_0, self.s_buffer_1, self.v_buffer_0, self.v_buffer_1, self.vt_buffer, self.o_buffer_0, self.o_buffer_1, self.L_buffer)
+                else:
+                    self.attn_kv(self.s_buffer_0, self.s_buffer_1, self.v_buffer_0, self.v_buffer_1, self.o_buffer_0, self.o_buffer_1, self.L_buffer)
 
         @aie.mem(self.ct)
         def mem_body(block):
@@ -200,17 +230,21 @@ class kv_tile(AIE_CT_IP):
                 aie.use_lock(self.o_prod_lock, aie.LockAction.Release, value = 1)
                 aie.next_bd(block[4])
                 
-            with block[6]:
-                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[7], chain=block[8])
+            if self.kv_bfp16:
+                with block[6]:
+                    s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[7], chain=block[8])
 
-            with block[7]:
-                aie.use_lock(self.vt_prod_lock, aie.LockAction.AcquireGreaterEqual, value = 2)
-                aie.dma_bd(self.vt_buffer)
-                aie.use_lock(self.vt_cons_lock, aie.LockAction.Release, value = 2)
-                aie.next_bd(block[7])
+                with block[7]:
+                    aie.use_lock(self.vt_prod_lock, aie.LockAction.AcquireGreaterEqual, value = 2)
+                    aie.dma_bd(self.vt_buffer)
+                    aie.use_lock(self.vt_cons_lock, aie.LockAction.Release, value = 2)
+                    aie.next_bd(block[7])
 
-            with block[8]:
-                aie.EndOp()
+                with block[8]:
+                    aie.EndOp()
+            else:
+                with block[6]:
+                    aie.EndOp()
     
     @property
     def V_in(self):
@@ -278,9 +312,14 @@ class attn_memtile(AIE_MT_IP):
         self.DH = model_config.DH
         self.lc = model_config.lk
 
+        self.kv_bfp16 = kv_bfp16(model_config)
         self.v_head_elems = bfp16_chunk_bytes(self.lc, self.DH) // 2
-        self.k_mem_ty = np.ndarray[(self.KV_HEAD_PER_COLUMN * self.v_head_elems,), np.dtype[bfloat16]]
-        self.v_mem_ty = np.ndarray[(self.KV_HEAD_PER_COLUMN * self.v_head_elems,), np.dtype[bfloat16]]
+        if self.kv_bfp16:
+            self.k_mem_ty = np.ndarray[(self.KV_HEAD_PER_COLUMN * self.v_head_elems,), np.dtype[bfloat16]]
+            self.v_mem_ty = np.ndarray[(self.KV_HEAD_PER_COLUMN * self.v_head_elems,), np.dtype[bfloat16]]
+        else:
+            self.k_mem_ty = np.ndarray[(self.lc, self.KV_HEAD_PER_COLUMN * self.DH), np.dtype[bfloat16]]
+            self.v_mem_ty = np.ndarray[(self.lc, self.KV_HEAD_PER_COLUMN * self.DH), np.dtype[bfloat16]]
         self.vt_mem_ty = np.ndarray[(2 * self.lc, self.KV_HEAD_PER_COLUMN * self.DH), np.dtype[bfloat16]]   # [K tail][V tail]
         comment_print(f"Initializing attn_memtile at ({self.mt_row}, {self.mt_col}) with lc: {self.lc}, d: { self.KV_HEAD_PER_COLUMN * self.DH }")
 
@@ -288,7 +327,7 @@ class attn_memtile(AIE_MT_IP):
         self.k_buffer_1 = aie.buffer(self.mt, self.k_mem_ty, name = f"k_mem_buffer_1_{self.mt_row}_{self.mt_col}")
         self.v_buffer_0 = aie.buffer(self.mt, self.v_mem_ty, name = f"v_mem_buffer_0_{self.mt_row}_{self.mt_col}")
         self.v_buffer_1 = aie.buffer(self.mt, self.v_mem_ty, name = f"v_mem_buffer_1_{self.mt_row}_{self.mt_col}")
-        self.vt_buffer = aie.buffer(self.mt, self.vt_mem_ty, name = f"v_tail_mem_buffer_{self.mt_row}_{self.mt_col}")
+        self.vt_buffer = aie.buffer(self.mt, self.vt_mem_ty, name = f"v_tail_mem_buffer_{self.mt_row}_{self.mt_col}") if self.kv_bfp16 else None
 
         self.k_prod_lock    = aie.lock(self.mt, lock_id = 0, init = 2)
         self.k_p0_cons_lock = aie.lock(self.mt, lock_id = 1, init = 0)
@@ -296,15 +335,18 @@ class attn_memtile(AIE_MT_IP):
         self.v_prod_lock    = aie.lock(self.mt, lock_id = 3, init = 2)
         self.v_p0_cons_lock = aie.lock(self.mt, lock_id = 4, init = 0)
         self.v_p1_cons_lock = aie.lock(self.mt, lock_id = 5, init = 0)
-        self.vt_prod_lock    = aie.lock(self.mt, lock_id = 6, init = 1)
-        self.vt_p0_cons_lock = aie.lock(self.mt, lock_id = 7, init = 0)
-        self.vt_p1_cons_lock = aie.lock(self.mt, lock_id = 8, init = 0)
-        # a BD that acquires must also release: these link each output's K-tail BD to its V-tail BD
-        self.vt_k0_done_lock = aie.lock(self.mt, lock_id = 9, init = 0)
-        self.vt_k1_done_lock = aie.lock(self.mt, lock_id = 10, init = 0)
+        if self.kv_bfp16:
+            self.vt_prod_lock    = aie.lock(self.mt, lock_id = 6, init = 1)
+            self.vt_p0_cons_lock = aie.lock(self.mt, lock_id = 7, init = 0)
+            self.vt_p1_cons_lock = aie.lock(self.mt, lock_id = 8, init = 0)
+            # a BD that acquires must also release: these link each output's K-tail BD to its V-tail BD
+            self.vt_k0_done_lock = aie.lock(self.mt, lock_id = 9, init = 0)
+            self.vt_k1_done_lock = aie.lock(self.mt, lock_id = 10, init = 0)
 
-        self.k_cu_offset = self.v_head_elems
-        self.k_len_per_cu = self.v_head_elems
+        # bfp16: each CU takes its KV heads' packed chunks as one linear piece
+        self.k_cu_offset = kv_heads_per_cu(model_config) * self.v_head_elems
+        self.k_len_per_cu = kv_heads_per_cu(model_config) * self.v_head_elems
+        self.k_dims = None
 
         self.kt_mem_row_size = self.KV_HEAD_PER_COLUMN * self.DH
         self.kt_cu_offset = self.kt_mem_row_size // 2
@@ -313,8 +355,9 @@ class attn_memtile(AIE_MT_IP):
         self.kt_len_per_cu = self.kt_cu_offset * self.lc
         self.vt_base = self.lc * self.kt_mem_row_size
 
-        self.v_cu_offset = self.v_head_elems
-        self.v_len_per_cu = self.v_head_elems
+        self.v_cu_offset = kv_heads_per_cu(model_config) * self.v_head_elems
+        self.v_len_per_cu = kv_heads_per_cu(model_config) * self.v_head_elems
+        self.v_dims = None
 
         self.vt_mem_row_size = self.KV_HEAD_PER_COLUMN * self.DH
         self.vt_cu_offset = self.vt_mem_row_size // 2
@@ -322,7 +365,22 @@ class attn_memtile(AIE_MT_IP):
         self.vt_order = [(2, self.lc // 2 * self.vt_mem_row_size), (self.vt_cu_offset // 8, 8), (8, self.vt_mem_row_size), (8, 1)]
         comment_print(f"\tattn_memtile vt_order: {self.vt_order}")
         self.vt_len_per_cu = self.vt_cu_offset * self.lc
+
+        if not self.kv_bfp16:
+            # bf16: every chunk takes the tail's reordering on the main path
+            self.k_cu_offset = self.kt_cu_offset
+            self.k_len_per_cu = self.kt_len_per_cu
+            self.k_dims = self.kt_order
+            self.v_cu_offset = self.vt_cu_offset
+            self.v_len_per_cu = self.vt_len_per_cu
+            self.v_dims = self.vt_order
         self.__call__()
+
+    def _bd(self, buffer, offset, length, dims):
+        if dims is None:
+            aie.dma_bd(buffer, offset = offset, len = length)
+        else:
+            aie.dma_bd(buffer, offset = offset, len = length, dimensions = dims)
 
     def __call__(self):
         @aie.memtile_dma(self.mt)
@@ -346,13 +404,13 @@ class attn_memtile(AIE_MT_IP):
 
             with block[4]:
                 aie.use_lock(self.k_p0_cons_lock, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.k_buffer_0, offset = 0, len = self.k_len_per_cu)
+                self._bd(self.k_buffer_0, 0, self.k_len_per_cu, self.k_dims)
                 aie.use_lock(self.k_p1_cons_lock, aie.LockAction.Release, value=1)
                 aie.next_bd(block[5])
 
             with block[5]:
                 aie.use_lock(self.k_p0_cons_lock, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.k_buffer_1, offset = 0, len = self.k_len_per_cu)
+                self._bd(self.k_buffer_1, 0, self.k_len_per_cu, self.k_dims)
                 aie.use_lock(self.k_p1_cons_lock, aie.LockAction.Release, value=1)
                 aie.next_bd(block[4])
 
@@ -361,13 +419,13 @@ class attn_memtile(AIE_MT_IP):
 
             with block[7]:
                 aie.use_lock(self.k_p1_cons_lock, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.k_buffer_0, offset = self.k_cu_offset, len = self.k_len_per_cu)
+                self._bd(self.k_buffer_0, self.k_cu_offset, self.k_len_per_cu, self.k_dims)
                 aie.use_lock(self.k_prod_lock, aie.LockAction.Release, value=1)
                 aie.next_bd(block[8])
 
             with block[8]:
                 aie.use_lock(self.k_p1_cons_lock, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.k_buffer_1, offset = self.k_cu_offset, len = self.k_len_per_cu)
+                self._bd(self.k_buffer_1, self.k_cu_offset, self.k_len_per_cu, self.k_dims)
                 aie.use_lock(self.k_prod_lock, aie.LockAction.Release, value=1)
                 aie.next_bd(block[7])
 
@@ -391,13 +449,13 @@ class attn_memtile(AIE_MT_IP):
 
             with block[13]:
                 aie.use_lock(self.v_p0_cons_lock, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.v_buffer_0, offset = 0, len = self.v_len_per_cu)
+                self._bd(self.v_buffer_0, 0, self.v_len_per_cu, self.v_dims)
                 aie.use_lock(self.v_p1_cons_lock, aie.LockAction.Release, value = 1)
                 aie.next_bd(block[14])
 
             with block[14]:
                 aie.use_lock(self.v_p0_cons_lock, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.v_buffer_1, offset = 0, len = self.v_len_per_cu)
+                self._bd(self.v_buffer_1, 0, self.v_len_per_cu, self.v_dims)
                 aie.use_lock(self.v_p1_cons_lock, aie.LockAction.Release, value = 1)
                 aie.next_bd(block[13])
 
@@ -406,16 +464,20 @@ class attn_memtile(AIE_MT_IP):
             
             with block[16]:
                 aie.use_lock(self.v_p1_cons_lock, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.v_buffer_0, offset = self.v_cu_offset, len = self.v_len_per_cu)
+                self._bd(self.v_buffer_0, self.v_cu_offset, self.v_len_per_cu, self.v_dims)
                 aie.use_lock(self.v_prod_lock, aie.LockAction.Release, value = 1)
                 aie.next_bd(block[17])
 
             with block[17]:
                 aie.use_lock(self.v_p1_cons_lock, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.v_buffer_1, offset = self.v_cu_offset, len = self.v_len_per_cu)
+                self._bd(self.v_buffer_1, self.v_cu_offset, self.v_len_per_cu, self.v_dims)
                 aie.use_lock(self.v_prod_lock, aie.LockAction.Release, value = 1)
                 aie.next_bd(block[16])
             
+            if not self.kv_bfp16:
+                with block[18]:
+                    aie.EndOp()
+                return
             with block[18]:
                 s6 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2, dest=block[19], chain=block[20])
 
@@ -535,9 +597,10 @@ class attn_column:
         connect_port(self.memtile.K_out_1, self.attn_cus[1].K_in)
         connect_port(self.memtile.V_out_0, self.attn_cus[0].V_in)
         connect_port(self.memtile.V_out_1, self.attn_cus[1].V_in)
-        connect_port(self.tail_port, self.memtile.VT_in)
-        connect_port(self.memtile.VT_out_0, self.attn_cus[0].VT_in)
-        connect_port(self.memtile.VT_out_1, self.attn_cus[1].VT_in)
+        if self.memtile.kv_bfp16:
+            connect_port(self.tail_port, self.memtile.VT_in)
+            connect_port(self.memtile.VT_out_0, self.attn_cus[0].VT_in)
+            connect_port(self.memtile.VT_out_1, self.attn_cus[1].VT_in)
     
     @property
     def Q_in_0(self):

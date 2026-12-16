@@ -85,7 +85,7 @@ def flow_arch(model_type: str = "LLAMA_3B"):
             # size, diff xclbins/rtp_addresses.txt against a chess build for every
             # MODEL_TYPE.
             ATTN_QK_STACK = 1024
-            ATTN_KV_STACK = 1024 if ENABLE_CHESSCC else 4096
+            ATTN_KV_STACK = 1024 if ENABLE_CHESSCC else 6144
 
             attn_column_left = attn_column(
                 attn_qk_tile = [CT[0][3], CT[2][3]],

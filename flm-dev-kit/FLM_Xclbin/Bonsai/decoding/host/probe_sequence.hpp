@@ -2,7 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file probe_sequence.hpp
-/// \brief Decode sequences for this folder's layer.xclbin at the Bonsai-8B probe shape.
+/// \brief Decode sequences for this folder's layer.xclbin at the Bonsai-8B shape.
 /// \note  Trimmed copy of FLM_DLL/detail/hunyuan_npu/hunyuan_npu_sequence.cpp (same floorplan,
 ///        same bfp16 KV path) with the weight block size as a parameter, so the bench can run
 ///        the 1-bit (1152 B) and the Q4_K (4736 B) builds without an engine. Test code only.
@@ -19,9 +19,9 @@ struct probe_shape {
     uint32_t D = 4096;
     uint32_t DH = 128;
     uint32_t num_heads = 32;
-    uint32_t num_kv_heads = 4;
+    uint32_t num_kv_heads = 8;
     uint32_t intermediate = 12288;
-    uint32_t vocab = 151936;
+    uint32_t vocab = 151669;
     uint32_t vocab_padded = 155648;
     uint32_t DQ() const { return num_heads * DH; }
     uint32_t DK() const { return num_kv_heads * DH; }
@@ -77,6 +77,7 @@ struct probe_sequence {
     size_t block_bytes = 0;     // one weight buffer of the layers: 32 rows x wk columns
     size_t lm_block_bytes = 0;  // one buffer of the lm_head stream, 32 rows x wk columns
     uint32_t wk = 256;          // columns per weight buffer (256 x Q1_XW for the 1-bit build)
+    bool kv_bf16 = false;       // KV=bf16 build: every chunk read as bf16 rows, no bfp16 copy
 
     // byte offsets inside one layer's weight BO: up/gate slab, down, k, v, q, o
     size_t off_upgate = 0, off_down = 0, off_k = 0, off_v = 0, off_q = 0, off_o = 0, proj_bytes = 0;
@@ -115,7 +116,7 @@ struct probe_sequence {
         K47_offset = kv_cache_size / 4;
         V03_offset = kv_cache_size / 2;
         V47_offset = 3 * kv_cache_size / 4;
-        const size_t vb_block = (size_t)(MAX_L / L_CHUNK) * 2 * v_bfp16_head_chunk_bytes() / 2;
+        const size_t vb_block = (size_t)(MAX_L / L_CHUNK) * (s.num_kv_heads / 2) * v_bfp16_head_chunk_bytes() / 2;
         Kb03_offset = kv_cache_size;
         Kb47_offset = kv_cache_size + vb_block;
         Vb03_offset = kv_cache_size + 2 * vb_block;
@@ -194,6 +195,18 @@ struct probe_sequence {
 
     void move_kv_cache(npu_sequence* seq, uint32_t L) {
         const uint32_t row = s.DH * (s.num_kv_heads / 2);
+        if (kv_bf16) {
+            const uint32_t rows = (L + L_CHUNK - 1) / L_CHUNK * L_CHUNK;
+            const size_t k_src[2] = {K03_offset, K47_offset};
+            const size_t v_src[2] = {V03_offset, V47_offset};
+            for (int col = 0; col < 2; col++) {
+                seq->npu_dma_memcpy_nd(2, kv_cache_arg_idx, MM2S, attn_tiles[col], bd_0, it_channel_0,
+                    {0, 0, 0, (uint32_t)k_src[col]}, {1, 1, 1, rows * row}, {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
+                seq->npu_dma_memcpy_nd(2, kv_cache_arg_idx, MM2S, attn_tiles[col], bd_1, it_channel_1,
+                    {0, 0, 0, (uint32_t)v_src[col]}, {1, 1, 1, rows * row}, {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
+            }
+            return;
+        }
         const uint32_t n_bfp16 = v_bfp16_chunks(L);
         const size_t kb_src[2] = {Kb03_offset, Kb47_offset};
         const size_t vb_src[2] = {Vb03_offset, Vb47_offset};

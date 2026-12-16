@@ -30,6 +30,57 @@ constexpr int vt_cons_lock = 7;
 
 extern "C"{
 
+#ifdef DECODE_KV_BF16
+
+/// plain bf16 V (Makefile KV=bf16): the reference build for the bfp16 path below
+void attn_kv(
+    bf16 *__restrict s_ping,
+    bf16 *__restrict s_pong,
+    bf16 *__restrict v_ping,
+    bf16 *__restrict v_pong,
+    bf16 *__restrict o_ping,
+    bf16 *__restrict o_pong,
+    int* L
+)
+{
+    alignas(aie::vector_decl_align) static y_acc_dtype y[8 * DH] = {};
+    alignas(aie::vector_decl_align) static bf16 y_bf16[8 * DH] = {};
+    alignas(aie::vector_decl_align) static float l[16] = {};
+    const aie::vector<float, 16> zero = aie::broadcast<float, 16>(0);
+
+    AIE_PERSIST_ZERO static bool is_svc_ping = false;
+    AIE_PERSIST_ZERO static bool is_lo_ping = false;
+    zero_vectorized<y_acc_dtype, 8*DH>(y);
+    aie::store_v(l, zero);
+    _down_lock_acquire(l_cons_lock);
+    AIE_LOCK_LOOP_CTR i = L[0];
+    do {
+        _down_lock_acquire(s_cons_lock);
+        _lock_acquire(v_cons_lock);
+        is_svc_ping = !is_svc_ping;
+        bf16 *s = is_svc_ping ? s_ping : s_pong;
+        bf16 *v = is_svc_ping ? v_ping : v_pong;
+        float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
+#if !defined(DECODE_STUB_ATTN) && !defined(DECODE_STUB_KV) && !defined(DECODE_STUB_L)
+        calculate_l(s, c, l);
+#endif
+#if !defined(DECODE_STUB_ATTN) && !defined(DECODE_STUB_KV) && !defined(DECODE_STUB_FV)
+        attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v, y, c);
+#endif
+        _down_lock_release(s_prod_lock);
+        _lock_release(v_prod_lock);
+        i -= 16;
+    } while (i > 0);
+    passThrough_aie<y_acc_dtype, bf16, 8*DH>(y, y_bf16);
+    is_lo_ping = !is_lo_ping;
+    bf16 *o = is_lo_ping ? o_ping : o_pong;
+    _lock_acquire(o_prod_lock);
+    scale_div_aie<8 * DH>(y_bf16, o, l);
+    _lock_release(o_cons_lock);
+}
+
+#else
+
 void attn_kv(
     bf16 *__restrict s_ping,
     bf16 *__restrict s_pong,
@@ -83,7 +134,7 @@ void attn_kv(
         calculate_l(s, c, l);
 #endif
 #if !defined(DECODE_STUB_ATTN) && !defined(DECODE_STUB_KV) && !defined(DECODE_STUB_FV)
-        attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v_tail + 16 * DH, y, c);   // tail = [K][V]
+        attn_fv<DH / 8, GQA_R, GQA_S, GQA_T>(s, v_tail + 16 * DH * KV_HEADS_PER_CU, y, c);   // tail = [K][V]
 #endif
         _down_lock_release(s_prod_lock);
         _lock_release(vt_prod_lock);
@@ -95,6 +146,19 @@ void attn_kv(
     scale_div_aie<8 * DH>(y_bf16, o, l);
     _lock_release(o_cons_lock);
 }
+
+#endif
+}
+
+/// true unless every real head's correction factor is exactly 1.0f (its row max did not
+/// move). Only the first Q_HEADS_PER_CU rows: in 1x8x1 the padding rows are never updated by
+/// the Q·K core and never emitted. Compared as bits, there is no scalar FPU. See
+/// "Decode attention" in ../README.md.
+inline bool needs_rescale(const float *__restrict c) {
+    const uint32_t *bits = (const uint32_t *)c;
+    uint32_t diff = 0;
+    for (int i = 0; i < Q_HEADS_PER_CU; i++) diff |= bits[i] ^ 0x3F800000u;
+    return diff != 0;
 }
 
 
@@ -193,12 +257,24 @@ void calculate_l(bf16 *__restrict pS, float *__restrict c, float *__restrict l) 
     // aie::store_v(l, l_out.template to_vector<float>());
 }
 
+template <unsigned colQ, unsigned r, unsigned s, unsigned t, bool RESCALE>
+void attn_fv_impl(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c);
+
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
 void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c) {
+    if (needs_rescale(c)) {
+        attn_fv_impl<colQ, r, s, t, true>(pS, pV, pY, c);
+    } else {
+        attn_fv_impl<colQ, r, s, t, false>(pS, pV, pY, c);
+    }
+}
+
+/// P·V for the CU's two KV heads on bf16 V^T tiles [key half][head][DH / 8][8 keys][8 dh]: rows
+/// 0-3 of y take head 0's product, rows 4-7 head 1's.
+template <unsigned colQ, unsigned r, unsigned s, unsigned t, bool RESCALE>
+void attn_fv_impl(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c) {
 
     using MMUL = aie::mmul<r, s, t, bf16, bf16, accfloat>;
-
-    
 
     y_acc_dtype *__restrict pY1 = pY;
     bf16 *__restrict pS1 = pS;
@@ -244,8 +320,13 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
 
         aie::accum<accfloat, MMUL::size_C> ACC_Y00;
         aie::accum<accfloat, MMUL::size_C> ACC_Y01;
-        ACC_Y00 = aie::mul(CORRECT, acc_Y00);
-        ACC_Y01 = aie::mul(CORRECT, acc_Y01);
+        if constexpr (RESCALE) {
+            ACC_Y00 = aie::mul(CORRECT, acc_Y00);
+            ACC_Y01 = aie::mul(CORRECT, acc_Y01);
+        } else {
+            ACC_Y00.from_vector(acc_Y00);
+            ACC_Y01.from_vector(acc_Y01);
+        }
         
         MMUL Y00(ACC_Y00);
         MMUL Y01(ACC_Y01);
@@ -307,8 +388,13 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
 
         aie::accum<accfloat, MMUL::size_C> ACC_Y02;
         aie::accum<accfloat, MMUL::size_C> ACC_Y03;
-        ACC_Y02 = aie::mul(CORRECT, acc_Y02);
-        ACC_Y03 = aie::mul(CORRECT, acc_Y03);
+        if constexpr (RESCALE) {
+            ACC_Y02 = aie::mul(CORRECT, acc_Y02);
+            ACC_Y03 = aie::mul(CORRECT, acc_Y03);
+        } else {
+            ACC_Y02.from_vector(acc_Y02);
+            ACC_Y03.from_vector(acc_Y03);
+        }
     
         
         MMUL Y02(ACC_Y02);
@@ -360,6 +446,102 @@ void attn_fv(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict p
         pY1 += MMUL::size_C;
     }
     
+}
+
+template <unsigned colQ, bool RESCALE>
+void attn_fv_bfp16_impl(bf16 *__restrict pS, const uint8_t *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c);
+
+template <unsigned colQ>
+void attn_fv_bfp16(bf16 *__restrict pS, const uint8_t *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c) {
+    if (needs_rescale(c)) {
+        attn_fv_bfp16_impl<colQ, true>(pS, pV, pY, c);
+    } else {
+        attn_fv_bfp16_impl<colQ, false>(pS, pV, pY, c);
+    }
+}
+
+/// attn_fv_impl on host-packed bfp16 V^T chunks of the CU's two KV heads:
+/// [head][DH / 8][2 key blocks][72 B]. Native mac_8x8_8x8T_conf, same results as the emulated
+/// bf16 mmul; two dh blocks of both heads per step (4 accumulators).
+template <unsigned colQ, bool RESCALE>
+void attn_fv_bfp16_impl(bf16 *__restrict pS, const uint8_t *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c) {
+    static_assert(KV_HEADS_PER_CU == 2, "the bfp16 2x4x1 branch is written for 2 KV heads per CU");
+    using ACC = aie::accum<accfloat, 64>;
+    constexpr int HEAD_CHUNK_BYTES = 16 * DH / 8 * 9;
+
+    y_acc_dtype *__restrict pY1 = pY;
+    bf16 *__restrict pS1 = pS;
+
+    aie::vector<bf16, 64> S_up = aie::load_v<64>(pS1);
+    pS1 += 64;
+    aie::vector<bf16, 64> S_down = aie::load_v<64>(pS1);
+
+    aie::vector<bf16, 32> S10 = aie::filter_even(S_up, 8);
+    aie::vector<bf16, 32> S11 = aie::filter_odd(S_up, 8);
+    aie::vector<bf16, 32> S20 = aie::filter_even(S_down, 8);
+    aie::vector<bf16, 32> S21 = aie::filter_odd(S_down, 8);
+
+    aie::vector<bf16, 64> S0 = aie::concat(S10, S20);
+    aie::vector<bf16, 64> S1 = aie::concat(S11, S21);
+    const v64bfp16ebs8 P0 = ::to_v64bfp16ebs8(ACC(S0));
+    const v64bfp16ebs8 P1 = ::to_v64bfp16ebs8(ACC(S1));
+
+    aie::vector<y_acc_dtype, 8> c0 = aie::broadcast<float, 8>(c[0]);
+    aie::vector<y_acc_dtype, 8> c1 = aie::broadcast<float, 8>(c[1]);
+    aie::vector<y_acc_dtype, 8> c2 = aie::broadcast<float, 8>(c[2]);
+    aie::vector<y_acc_dtype, 8> c3 = aie::broadcast<float, 8>(c[3]);
+    aie::vector<y_acc_dtype, 8> c4 = aie::broadcast<float, 8>(c[4]);
+    aie::vector<y_acc_dtype, 8> c5 = aie::broadcast<float, 8>(c[5]);
+    aie::vector<y_acc_dtype, 8> c6 = aie::broadcast<float, 8>(c[6]);
+    aie::vector<y_acc_dtype, 8> c7 = aie::broadcast<float, 8>(c[7]);
+    aie::vector<y_acc_dtype, 64> CORRECT = aie::concat(c0, c1, c2, c3, c4, c5, c6, c7);
+
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> va_in((const bfp16ebs8 *)pV);
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> vb_in((const bfp16ebs8 *)(pV + HEAD_CHUNK_BYTES));
+
+    AIE_PREPARE_FOR_PIPELINING AIE_LOOP_RANGE(8)
+    for (unsigned j = 0; j < colQ; j += 2) {
+        aie::block_vector<bfp16ebs8, 64> Va00 = va_in.pop();
+        aie::block_vector<bfp16ebs8, 64> Va10 = va_in.pop();
+        aie::block_vector<bfp16ebs8, 64> Va01 = va_in.pop();
+        aie::block_vector<bfp16ebs8, 64> Va11 = va_in.pop();
+        aie::block_vector<bfp16ebs8, 64> Vb00 = vb_in.pop();
+        aie::block_vector<bfp16ebs8, 64> Vb10 = vb_in.pop();
+        aie::block_vector<bfp16ebs8, 64> Vb01 = vb_in.pop();
+        aie::block_vector<bfp16ebs8, 64> Vb11 = vb_in.pop();
+
+        aie::vector<y_acc_dtype, 64> acc_y0 = aie::load_v<64>(pY1);
+        aie::vector<y_acc_dtype, 64> acc_y1 = aie::load_v<64>(pY1 + 64);
+
+        ACC Ya0, Ya1;
+        if constexpr (RESCALE) {
+            Ya0 = aie::mul(CORRECT, acc_y0);
+            Ya1 = aie::mul(CORRECT, acc_y1);
+        } else {
+            Ya0.from_vector(acc_y0);
+            Ya1.from_vector(acc_y1);
+        }
+        ACC Yb0 = Ya0;
+        ACC Yb1 = Ya1;
+
+        Ya0 = ::mac_8x8_8x8T_conf(P0, Va00, Ya0, 0, 0, 0);
+        Ya1 = ::mac_8x8_8x8T_conf(P0, Va01, Ya1, 0, 0, 0);
+        Yb0 = ::mac_8x8_8x8T_conf(P0, Vb00, Yb0, 0, 0, 0);
+        Yb1 = ::mac_8x8_8x8T_conf(P0, Vb01, Yb1, 0, 0, 0);
+        Ya0 = ::mac_8x8_8x8T_conf(P1, Va10, Ya0, 0, 0, 0);
+        Ya1 = ::mac_8x8_8x8T_conf(P1, Va11, Ya1, 0, 0, 0);
+        Yb0 = ::mac_8x8_8x8T_conf(P1, Vb10, Yb0, 0, 0, 0);
+        Yb1 = ::mac_8x8_8x8T_conf(P1, Vb11, Yb1, 0, 0, 0);
+
+        auto Y = aie::concat(aie::filter_even(Ya0.template to_vector<y_acc_dtype>(), 32),
+                             aie::filter_odd(Yb0.template to_vector<y_acc_dtype>(), 32));
+        aie::store_v(pY1, Y);
+        pY1 += 64;
+        Y = aie::concat(aie::filter_even(Ya1.template to_vector<y_acc_dtype>(), 32),
+                        aie::filter_odd(Yb1.template to_vector<y_acc_dtype>(), 32));
+        aie::store_v(pY1, Y);
+        pY1 += 64;
+    }
 }
 
 template <unsigned N>
@@ -646,18 +828,6 @@ void calculate_l(bf16 *__restrict pS, float *__restrict c, float *__restrict l) 
     aie::store_v(l, l_out.template to_vector<float>());
 }
 
-typedef float y_acc_dtype;
-
-/// true unless every real head's correction factor is exactly 1.0f (its row max did not
-/// move). Only the first Q_HEADS_PER_CU rows: the padding rows are never updated by the
-/// Q·K core and never emitted. Compared as bits, there is no scalar FPU. See
-/// "Decode attention" in ../README.md.
-inline bool needs_rescale(const float *__restrict c) {
-    const uint32_t *bits = (const uint32_t *)c;
-    uint32_t diff = 0;
-    for (int i = 0; i < Q_HEADS_PER_CU; i++) diff |= bits[i] ^ 0x3F800000u;
-    return diff != 0;
-}
 
 template <unsigned colQ, unsigned r, unsigned s, unsigned t, bool RESCALE>
 void attn_fv_impl(bf16 *__restrict pS, bf16 *__restrict pV, y_acc_dtype *__restrict pY, float *__restrict c);

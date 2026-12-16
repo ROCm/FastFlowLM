@@ -41,6 +41,14 @@ ifneq (${Q1_XW},1)
 BUILD_NAME := ${BUILD_NAME}_xw${Q1_XW}
 endif
 endif
+# K/V format of the attention cores: bfp16 (host-packed bfp16 chunks + the newest chunk
+# bf16) or bf16 (plain bf16 K/V, the reference build for the bit-identical check).
+KV ?= bf16
+export KV
+ifeq (${KV},bf16)
+KERNEL_ARGS += -DDECODE_KV_BF16
+BUILD_NAME := ${BUILD_NAME}_kvbf16
+endif
 # Timing only: PROBE=x3 runs the weight math three times per block (outputs wrong).
 ifeq (${PROBE},x3)
 KERNEL_ARGS += -DDECODE_PROBE_REPEAT=3

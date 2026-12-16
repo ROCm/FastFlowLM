@@ -7,8 +7,13 @@
 
 
 inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& out, aie::mask<16>& mask, bool& is_first);
+#ifdef DECODE_KV_BF16
+template <unsigned colQ, unsigned r, unsigned s, unsigned t>
+void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bf16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first);
+#else
 template <unsigned colQ>
 void _attn_qk(bf16 *__restrict pQ, const uint8_t *__restrict pK, bf16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first);
+#endif
 
 
 
@@ -24,7 +29,62 @@ constexpr int tail_prod_lock = 6;   // on the P·V tile above
 constexpr int tail_cons_lock = 7;
 
 constexpr int CHUNK_KEYS = 16;
-constexpr int K_CHUNK_BYTES = CHUNK_KEYS * DH / 8 * 9;   // one head, bfp16
+
+#ifdef DECODE_KV_BF16
+
+extern "C"{
+
+/// plain bf16 K (Makefile KV=bf16): the reference build for the bfp16 path below
+void attn_qk(
+    bf16 *__restrict q_ping,
+    bf16 *__restrict q_pong,
+    bf16 *__restrict k_ping,
+    bf16 *__restrict k_pong,
+    bf16 *__restrict s_ping,
+    bf16 *__restrict s_pong,
+    int* L
+)
+{
+    AIE_PERSIST_ZERO static bool is_ql_ping = false;
+    AIE_PERSIST_ZERO static bool is_ksc_ping = false;
+    alignas(aie::vector_decl_align) static  bf16 m[16] = {};
+    alignas(aie::vector_decl_align) AIE_PERSIST_ZERO static float c_local[8] = {};
+    aie::vector<bf16, 16> neg_inf = aie::broadcast<bf16, 16>(-0x1.FEp127f);
+    aie::vector<int, 16> idx;
+    for (int _i = 0; _i < 16; _i++) idx[_i] = _i + 1;
+
+    _lock_acquire(q_cons_lock);
+    is_ql_ping = !is_ql_ping;
+    bf16 *q = is_ql_ping ? q_ping : q_pong;
+    aie::store_v(m, neg_inf);
+    _lock_release(l_cons_lock);
+    AIE_LOCK_LOOP_CTR i = L[0];
+    do {
+        _lock_acquire(k_cons_lock);
+        _lock_acquire(s_prod_lock);
+        is_ksc_ping = !is_ksc_ping;
+        bf16 *k = is_ksc_ping ? k_ping : k_pong;
+        bf16 *s = is_ksc_ping ? s_ping : s_pong;
+        float *c = (float *)(s + Q_HEADS_PADDED_PER_CU * 16);
+        bool is_first = (i == L[0]);
+        aie::mask<16> mask = aie::le(idx, (i < CHUNK_KEYS) ? i : CHUNK_KEYS);
+#if !defined(DECODE_STUB_ATTN) && !defined(DECODE_STUB_QK)
+        _attn_qk<DH / 8, GQA_R, GQA_S, GQA_T>(q, k, s, m, c_local, mask, is_first);
+#endif
+        aie::vector<float, 8> c_vec = aie::load_v<8>(c_local);
+        aie::store_v(c, c_vec);
+        _lock_release(k_prod_lock);
+        _lock_release(s_cons_lock);
+        i -= CHUNK_KEYS;
+    } while (i > 0);
+    _lock_release(q_prod_lock);
+}
+
+}
+
+#else
+
+constexpr int K_CHUNK_BYTES = KV_HEADS_PER_CU * CHUNK_KEYS * DH / 8 * 9;   // the CU's heads, bfp16
 
 /// one 16-key chunk: S = Q K^T into s, running max / correction into m / c_local
 __attribute__((noinline)) static void qk_chunk(bf16 *__restrict q, const uint8_t *__restrict k, bf16 *__restrict s,
@@ -43,7 +103,7 @@ __attribute__((noinline)) static void qk_chunk(bf16 *__restrict q, const uint8_t
 /// host writes: the same conversion the emulated bf16 mmul does on every call
 __attribute__((noinline)) static void pack_k_tail(const bf16 *__restrict k, uint8_t *__restrict packed) {
     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out((bfp16ebs8 *)packed);
-    for (int t = 0; t < CHUNK_KEYS * DH / 64; t++) {
+    for (int t = 0; t < KV_HEADS_PER_CU * CHUNK_KEYS * DH / 64; t++) {
         aie::accum<accfloat, 64> tile(aie::load_v<64>(k + t * 64));
         out << tile.template to_vector<bfp16ebs8>();
     }
@@ -115,6 +175,8 @@ void attn_qk(
 
 }
 
+#endif
+
 
 inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& out, aie::mask<16>& mask, bool& is_first){
     aie::vector<bf16, 16> masked_vm = aie::select((bf16)(-0x1.FEp127f), out, mask);
@@ -146,7 +208,60 @@ inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& ou
     return Vec;
 }
 
-#if ATTN_IMPL == ATTN_IMPL_2x4x1
+#if ATTN_IMPL == ATTN_IMPL_2x4x1 && !defined(DECODE_KV_BF16)
+
+/// S = Q K^T for one chunk of the CU's two KV heads, K as packed bfp16 tiles
+/// [head][DH / 8][2 key blocks][72 B]. Q rows 0-3 belong to head 0, rows 4-7 to head 1: each
+/// head's product keeps its half of the rows, as the bf16 branch below does. Native
+/// mac_8x8_8x8T_conf, same results as the emulated aie::mmul<8,8,8,bf16> on bf16 K.
+template <unsigned colQ, int G>
+inline void _attn_qk_head(bf16 *__restrict pQ, const uint8_t *__restrict pK,
+                          bfloat16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first) {
+    using ACC = aie::accum<accfloat, 64>;
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> k_in((const bfp16ebs8 *)pK);
+
+    bf16 *__restrict pQ1 = pQ;
+    ACC C00 = aie::zeros<accfloat, 64>();
+    ACC C01 = aie::zeros<accfloat, 64>();
+
+    AIE_PREPARE_FOR_PIPELINING AIE_LOOP_RANGE(8)
+    for (unsigned i = 0; i < colQ; ++i) {
+        aie::vector<bf16, 64> A0 = aie::load_v<64>(pQ1);
+        pQ1 += 64;
+        const v64bfp16ebs8 A0b = ::to_v64bfp16ebs8(ACC(A0));
+        aie::block_vector<bfp16ebs8, 64> B0 = k_in.pop();
+        aie::block_vector<bfp16ebs8, 64> B1 = k_in.pop();
+        C00 = ::mac_8x8_8x8T_conf(A0b, B0, C00, 0, 0, 0);
+        C01 = ::mac_8x8_8x8T_conf(A0b, B1, C01, 0, 0, 0);
+    }
+    auto mout0 = aie::interleave_zip(C00.template to_vector<bf16>(), C01.template to_vector<bf16>(), 8);
+    aie::vector<bf16, 64> rows = (G == 0) ? mout0.first : mout0.second;
+    aie::vector<bf16, 64> scaled = aie::mul(rows, (bf16)ATTN_SCALE).template to_vector<bf16>(0);
+
+    aie::vector<bf16, 16> out[4];
+    out[0] = scaled.extract<16>(0);
+    out[1] = scaled.extract<16>(1);
+    out[2] = scaled.extract<16>(2);
+    out[3] = scaled.extract<16>(3);
+
+    bfloat16 *__restrict pY1 = pY;
+    for (int h = 0; h < Q_HEADS_PER_GROUP; h++) {
+        aie::vector<bf16, 16> vec = update(m + 4 * G + h, c + 4 * G + h, out[h], mask, is_first);
+        aie::store_v(pY1, vec);
+        pY1 += 16;
+    }
+}
+
+template <unsigned colQ>
+void _attn_qk(bf16 *__restrict pQ, const uint8_t *__restrict pK, bfloat16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first) {
+    static_assert(KV_HEADS_PER_CU == 2 && Q_HEADS_PER_GROUP == 4 && ATTN_GROUPS_PADDING == 0,
+                  "the bfp16 2x4x1 branch is written for 2 KV heads x 4 Q heads per CU");
+    constexpr int HEAD_CHUNK_BYTES = 16 * DH / 8 * 9;
+    _attn_qk_head<colQ, 0>(pQ, pK, pY, m, c, mask, is_first);
+    _attn_qk_head<colQ, 1>(pQ, pK + HEAD_CHUNK_BYTES, pY + 4 * 16, m, c, mask, is_first);
+}
+
+#elif ATTN_IMPL == ATTN_IMPL_2x4x1
 
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
 void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY, bf16 *__restrict m, float *__restrict c, aie::mask<16>& mask, bool& is_first) {
@@ -346,6 +461,8 @@ void _attn_qk(bf16 *__restrict pQ, bf16 *__restrict pK, bfloat16 *__restrict pY,
 }
 
 
+#elif ATTN_IMPL == ATTN_IMPL_1x8x1 && defined(DECODE_KV_BF16)
+#error "KV=bf16 is only written for ATTN_IMPL_2x4x1"
 #elif ATTN_IMPL == ATTN_IMPL_1x8x1
 
 /// S = Q K^T for one chunk with K as packed bfp16 tiles [DH / 8][2 key blocks][72 B]: native

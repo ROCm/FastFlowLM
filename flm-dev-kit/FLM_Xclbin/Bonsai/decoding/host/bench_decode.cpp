@@ -2,15 +2,17 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file bench_decode.cpp
-/// \brief NPU-only decode timing at the Bonsai-8B probe shape, plus the Q1_0 accuracy check
+/// \brief NPU-only decode timing at the Bonsai-8B shape, plus the accuracy checks
 /// \note  Random weights, zero KV cache (timing does not depend on values). --quant picks the
-///        block size of the build (q1: 1152 B, q4k: 4736 B with a Q8_0 half-pair lm_head).
-///        --check-q1 needs a PROBE=rawx build: lm_head logits = W x with W random 1-bit,
-///        compared with an fp64 reference in bf16 ulps.
+///        block size of the build (q1: 1152 B, q4k: 4736 B with a Q8_0 half-pair lm_head), --kv
+///        its K/V format (bf16 for a KV=bf16 build). --check-q1 needs a PROBE=rawx build: lm_head
+///        logits = W x with W random 1-bit, compared with an fp64 reference in bf16 ulps.
+///        --check-layer: one layer against a CPU reference at every --ctx (host/layer_check.hpp).
 
 #include "typedef.hpp"
 #include "buffer.hpp"
 #include "probe_sequence.hpp"
+#include "layer_check.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "utils/vm_args.hpp"
 
@@ -276,6 +278,12 @@ int main(int argc, char** argv) {
     opts.add_options()("median", "Report the median run instead of the best");
     opts.add_options()("check-q1", arg_utils::po::value<int>()->default_value(0), "Q1 accuracy check with N x vectors (PROBE=rawx build)");
     opts.add_options()("seed", arg_utils::po::value<uint32_t>()->default_value(1234u), "Random seed");
+    opts.add_options()("kv", arg_utils::po::value<std::string>()->default_value("bfp16"), "bfp16 or bf16 (must match the build's KV)");
+    opts.add_options()("check-layer", "One layer against the CPU reference at every --ctx (q1 builds)");
+    opts.add_options()("share-kv", "Timing: one K/V cache BO for all layers (long contexts; same DDR traffic)");
+    opts.add_options()("trials", arg_utils::po::value<int>()->default_value(1), "--check-layer: random layers");
+    opts.add_options()("dump", arg_utils::po::value<std::string>()->default_value(""), "--check-layer: write the NPU outputs here");
+    opts.add_options()("qk-w", arg_utils::po::value<double>()->default_value(2.0), "--check-layer: q/k norm weight size (softmax sharpness)");
     opts.add_options()("help,h", "Show this help");
     arg_utils::po::store(arg_utils::po::parse_command_line(argc, argv, opts), vm);
     if (vm.count("help")) {
@@ -298,10 +306,17 @@ int main(int argc, char** argv) {
     probe_sequence seq;
     const int xw = q1 ? vm["xw"].as<int>() : 1;
     seq.init(shape, rtp, q1 ? 1152 * xw : 4736, q1 ? 1152 * xw : 2 * 4736, 256 * xw, kv_rows);
+    seq.kv_bf16 = vm["kv"].as<std::string>() == "bf16";
 
     flm_rt::device device(0);
     npu_xclbin_manager npu(npu_device::device_npu2, &device, false);
     npu_app_manager* mgr = npu.register_xclbin(xclbin);
+
+    if (vm.count("check-layer")) {
+        layer_check::run(seq, mgr, npu, contexts, vm["seed"].as<uint32_t>(), vm["trials"].as<int>(),
+                         vm["dump"].as<std::string>(), vm["qk-w"].as<double>());
+        return 0;
+    }
 
     const int n_check = vm["check-q1"].as<int>();
     if (n_check > 0) {
@@ -341,8 +356,12 @@ int main(int argc, char** argv) {
         for (uint32_t j = 0; j < 3 * shape.DH; j++) {
             rope[i][j] = bf16(j < shape.DH / 2 || j >= shape.DH ? 1.0f : 0.0f);
         }
-        kv[i] = npu.create_bo_buffer<bf16>(seq.kv_buffer_size);
-        kv[i].memset(bf16(0.0f));
+        if (i == 0 || !vm.count("share-kv")) {
+            kv[i] = npu.create_bo_buffer<bf16>(seq.kv_buffer_size);
+            kv[i].memset(bf16(0.0f));
+        } else {
+            kv[i] = kv[0];
+        }
         proj[i].sync_to_device();
         rms[i].sync_to_device();
         rope[i].sync_to_device();
@@ -389,7 +408,7 @@ int main(int argc, char** argv) {
         const double fused_ms = time_runlist(fused, reps);
 
         const size_t rows_read = (size_t)(L + 1 + 15) / 16 * 16;
-        const size_t bfp_rows = (size_t)probe_sequence::v_bfp16_chunks(L + 1) * 16;
+        const size_t bfp_rows = seq.kv_bf16 ? 0 : (size_t)probe_sequence::v_bfp16_chunks(L + 1) * 16;
         const double kv_bytes = bfp_rows * 2.0 * shape.DK() * 9 / 8 + (rows_read - bfp_rows) * 2.0 * shape.DK() * 2;
         const double kv_mb = kv_bytes * layers / 1e6;
         std::cout << std::setw(8) << L << std::setw(12) << std::setprecision(3) << ms << std::setw(12)
