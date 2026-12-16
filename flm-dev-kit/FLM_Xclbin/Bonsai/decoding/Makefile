@@ -49,6 +49,13 @@ ifeq (${KV},bf16)
 KERNEL_ARGS += -DDECODE_KV_BF16
 BUILD_NAME := ${BUILD_NAME}_kvbf16
 endif
+# Rounding of the attention cores' conversions: even (round to nearest even, the default) or
+# floor (the hardware default, the old behaviour; for comparison only).
+ATTN_ROUND ?= even
+ifeq (${ATTN_ROUND},floor)
+KERNEL_ARGS += -DDECODE_ATTN_ROUND_FLOOR
+BUILD_NAME := ${BUILD_NAME}_attnfloor
+endif
 # Timing only: PROBE=x3 runs the weight math three times per block (outputs wrong).
 ifeq (${PROBE},x3)
 KERNEL_ARGS += -DDECODE_PROBE_REPEAT=3

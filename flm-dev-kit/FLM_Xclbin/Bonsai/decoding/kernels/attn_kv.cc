@@ -5,6 +5,14 @@
 #include "aie_kernel_utils.h"
 #include "aie_array_layout.h"
 
+/// every fp32/bf16 -> bf16/bfp16 conversion on this core rounds to nearest even (the hardware
+/// default is floor, a bias that grows with the key count). ATTN_ROUND=floor keeps the old way.
+inline void set_attn_rounding() {
+#ifndef DECODE_ATTN_ROUND_FLOOR
+    aie::set_rounding(aie::rounding_mode::conv_even);
+#endif
+}
+
 typedef float y_acc_dtype;
 void calculate_l(bf16 *__restrict pS, float *__restrict c, float *__restrict l);
 template <unsigned colQ, unsigned r, unsigned s, unsigned t>
@@ -43,6 +51,7 @@ void attn_kv(
     int* L
 )
 {
+    set_attn_rounding();
     alignas(aie::vector_decl_align) static y_acc_dtype y[8 * DH] = {};
     alignas(aie::vector_decl_align) static bf16 y_bf16[8 * DH] = {};
     alignas(aie::vector_decl_align) static float l[16] = {};
@@ -92,6 +101,7 @@ void attn_kv(
     int* L
 )
 {
+    set_attn_rounding();
     alignas(aie::vector_decl_align) static y_acc_dtype y[8 * DH] = {};
     alignas(aie::vector_decl_align) static bf16 y_bf16[8 * DH] = {};
     alignas(aie::vector_decl_align) static float l[16] = {};

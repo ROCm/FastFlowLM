@@ -473,8 +473,12 @@ __attribute__((always_inline)) v16accfloat getExpBf16(v16bfloat16 x) {
     aie::vector<int16, 32> input0 = v32int16(bfloat16_to_int(input_bf16, 8));
     aie::vector<int16, 16> input = aie::filter_even(input0);
 
+    // parallel_lookup takes its index with a shift that follows the rounding mode: it must floor
+    const aie::rounding_mode caller_rounding = aie::get_rounding();
+    aie::set_rounding(aie::rounding_mode::floor);
     I_val_vec = lookup_i.fetch(input.cast_to<uint16>());
     F_val_vec = lookup_f.fetch(input.cast_to<uint16>());
+    aie::set_rounding(caller_rounding);
     exp_val = aie::mul(I_val_vec, F_val_vec);
     return v16accfloat(exp_val);
 }
