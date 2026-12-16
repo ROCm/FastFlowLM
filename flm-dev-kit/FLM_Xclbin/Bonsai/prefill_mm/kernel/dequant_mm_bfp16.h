@@ -32,7 +32,7 @@ static constexpr int W_SCL_OFFSET = 2 * W_REGION_BYTES;
 static constexpr int X_GROUP_BYTES = 16 * 2 * W_TILE_BYTES;  // one 128 k chunk of an m16 group
 
 #ifndef Q1_SCALE_MACS
-#define Q1_SCALE_MACS 5
+#define Q1_SCALE_MACS 3
 #endif
 
 // y += t * d for one 8 m x 8 n tile: t = a 128 k sum (fp32) split into three bf16 limbs, d = hi + lo exact (per n

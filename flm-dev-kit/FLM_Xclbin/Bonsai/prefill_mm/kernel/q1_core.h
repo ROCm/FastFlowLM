@@ -56,7 +56,7 @@ static inline __attribute__((always_inline)) aie::vector<int16, 64> q1_repeat8(c
 /// @param scl       this core's scale table for the block (Q1_SCL_PAIR_ELEMS bf16)
 /// @param qw        the block
 /// @param row       first row this core owns (0 or 16)
-static inline void _Q1_bfp16(bfp16ebs8 *w_region, bf16 *scl, const uint8 *qw, int row) {
+static inline void _Q1_bfp16(bfp16ebs8 *__restrict w_region, bf16 *__restrict scl, const uint8 *__restrict qw, int row) {
     const int16 *sc = (const int16 *)qw + row;
     for (int nb = 0; nb < 2; nb++)
         for (int g = 0; g < 2; g++) {
