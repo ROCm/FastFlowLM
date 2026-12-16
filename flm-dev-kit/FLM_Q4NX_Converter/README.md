@@ -186,6 +186,16 @@ dimensions come from `config.json`.
   this rebuilds the published `Whisper-V3-Turbo-NPU2` `model.q4nx` byte for byte from `openai/whisper-large-v3-turbo`.
   The default `--tables bf16` keeps them in plain bf16.
 
+## Qwen3-ASR: GPTQ fit for the NPU Q4_1 copies
+
+`-t npu_q41 --q41-calib H.safetensors` fits each Q4_1 group of `npu_q41.q4nx` with GPTQ (error feedback weighted by
+`H = E[x^T x]` at each matrix input) instead of round-to-nearest; same file layout and kernels. `H` comes from
+`qwen3_asr_q41_calib.py` (needs `qwen-asr` 0.0.6, which pins `transformers` 4.57.6): `fetch --out CAL` takes 7 FLEURS
+dev clips per language (6 for calibration, 1 held out), `collect --clips CAL --model <Qwen/Qwen3-ASR-1.7B> --part K
+--parts 6 --out CAL/parts/part_K.safetensors` runs one sixth of them through the HF model (bf16, CPU, 8 threads,
+greedy, language forced; about 5 minutes a part), and `merge --clips CAL --parts 6 --out CAL/H.safetensors` averages
+the parts. Keep 6 parts and 8 threads to get the same `H`.
+
 
 ## Step-by-Step Converting and Registering Custom FLM Models
 
