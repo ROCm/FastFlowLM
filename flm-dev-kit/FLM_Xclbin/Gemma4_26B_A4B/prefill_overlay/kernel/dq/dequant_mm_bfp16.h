@@ -29,6 +29,9 @@ static constexpr int W_REGION_BYTES = 32 * 2 * W_TILE_BYTES; // one n pair, all 
 
 static constexpr int XC_BYTES = 16 * 2 * W_TILE_BYTES; // one x chunk (16 rows x 128 k) as bfp16 A tiles
 static constexpr int XC2_BYTES = 2 * XC_BYTES;         // both chunks of a 256 k slice
+static constexpr int DQ_ACT_XB = 0x100;                // RTP act bit: x arrives as bfp16 A tiles
+static constexpr int DQ_RTP_XB_PAR = 8;                // K_div_k[8] (RTP word 12): XB buffer parity
+static constexpr int XB_Y_SHIFT = (2 * XC2_BYTES - 8192) / 4;   // y_acc floats under the second XB buffer
 
 // bf16 x chunk -> bfp16 A tiles, [k8][A0, A1], converted once and then used by all four 2x2 blocks
 static inline __attribute__((always_inline)) void
