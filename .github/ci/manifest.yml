@@ -114,6 +114,7 @@ rules:
              ".github/script/ci/merge_reports.py", ".github/script/ci/ci_alert.py",
              ".github/script/ci/auto_label.py", ".github/script/ci/devkit_auto_swap.py",
              ".github/script/ci/sign_files.py", ".github/script/ci/oga_hipep_tests.ps1",
+             ".github/script/ci/fetch_corelib.sh",
              ".github/ci/budgets.yml", ".github/script/npu_test/known_failures.json",
              ".github/actions/{sign-dlls,sign-msi}/**",
              ".github/workflows/{smolvla-package,cpu-tests,pr-security-scan,weekly-security-scan,auto-label,npu3-packages}.yml",
@@ -148,7 +149,7 @@ rules:
              ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
              ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
              ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json}",
-             ".github/script/ci/{package_plan,reuse_main}.py", ".github/script/ci/fetch_corelib.{ps1,sh}"], impact: workflow}
+             ".github/script/ci/{package_plan,reuse_main}.py", ".github/script/ci/fetch_corelib.ps1"], impact: workflow}
   # No catch-all for .github/workflows/: a new workflow matches no rule
   # until it is named here or in the ci-unit rule above (one Build and Test
   # calls through uses: must be here; test_select checks the closure).
