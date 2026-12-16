@@ -8,14 +8,14 @@ name: Windows Core Build
 # version src/include/core/corelib_api.hpp pins, comes from the internal
 # Artifactory, which only the self-hosted runners reach. So the work is split:
 #
-#   fetch-corelib  self-hosted runner, about a minute: download the SDK zip
-#                  (fetch_corelib.ps1 -DownloadOnly) and hand it on as a
-#                  short-lived artifact.
+#   fetch-corelib  the medusa self-hosted runner, about a minute: download
+#                  the SDK zip (fetch_corelib.ps1 -DownloadOnly) and hand it
+#                  on as a short-lived artifact.
 #   build          GitHub-hosted runner, like win-build.yml's builds: unpack
 #                  that zip, build and package.
 #
-# The self-hosted runners are the shared NPU test machines (every Windows one
-# has an NPU), so they are held only for the download.
+# The download runs on the runner labelled medusa (XSJMEDUSAP-36), not on the
+# shared NPU test machines (sweep), so it never waits behind the NPU tests.
 #
 # Standalone on purpose: no other workflow calls it, so it changes nothing in
 # the existing builds and tests. Dispatch it, or push the
@@ -38,7 +38,9 @@ concurrency:
 jobs:
   fetch-corelib:
     name: fetch corelib
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    # The one Windows runner inside the network that is not an NPU test
+    # machine (no sweep label).
+    runs-on: [self-hosted, windows, x64, medusa]
     timeout-minutes: 15
     outputs:
       version: ${{ steps.fetch.outputs.version }}
