@@ -150,6 +150,9 @@
       <Component Id="Comp_gemma_embedding.dll" Guid="*">
         <File Id="File_gemma_embedding.dll" Source="$(SourceDir)\gemma_embedding.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_embedding_gemma2_npu.dll" Guid="*">
+        <File Id="File_embedding_gemma2_npu.dll" Source="$(SourceDir)\embedding_gemma2_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_d3_npu.dll" Guid="*">
         <File Id="File_d3_npu.dll" Source="$(SourceDir)\d3_npu.dll" KeyPath="yes" />
       </Component>

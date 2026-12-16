@@ -73,6 +73,18 @@
         "xclbins-Embedding_Gemma_mv"
       ]
     },
+    "Embedding_Gemma2/attention_sliding_bidir": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Embedding_Gemma2_attention_sliding_bidir"
+      ]
+    },
+    "Embedding_Gemma2/eg2_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Embedding_Gemma2_eg2_switches"
+      ]
+    },
     "GPTOSS/gpt_dequant_mxfp4_npu_bin": {
       "model_types": [],
       "artifacts": [

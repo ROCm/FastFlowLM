@@ -464,6 +464,11 @@ class Cli(unittest.TestCase):
             "src/detail/gemm/gemm.cpp": {"gemma4e", "gemma4e-flash"},
             "src/xclbins/Gemma3-4B-NPU2/a.xclbin": {"gemma3"},
             "src/common/AutoEmbeddingModel/modeling_gemma_embedding.cpp": {"embed-gemma"},
+            "src/common/AutoEmbeddingModel/modeling_embedding_gemma2.cpp": {"embed-gemma2"},
+            "src/include/AutoEmbeddingModel/modeling_embedding_gemma2.hpp": {"embed-gemma2"},
+            "src/common/AutoEmbeddingModel/auto_embedding_model.cpp": {"embed-gemma", "embed-gemma2"},
+            "src/lib/xrt/libembedding_gemma2_npu.so": {"embed-gemma2"},
+            "src/include/models/embedding_gemma2/flm/aie2p/embedding_gemma2_npu.hpp": {"embed-gemma2"},
             "src/common/decision/py_json.cpp": {"d3", "d1"},
             "src/common/decision/d1_contract.cpp": {"d1"},
             "src/common/AutoDecisionModel/d1_decision_model.cpp": {"d1"},
@@ -1074,7 +1079,8 @@ class Decide(unittest.TestCase):
         chat, prefix_cache and api, and asr too when one has audio."""
         real = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
         for fams, want in (({"d1"}, {"decision"}), ({"d3"}, {"decision"}),
-                           ({"embed-gemma"}, {"embedding"}), ({"whisper-v3"}, {"asr"}),
+                           ({"embed-gemma"}, {"embedding"}), ({"embed-gemma2"}, {"embedding"}),
+                           ({"whisper-v3"}, {"asr"}),
                            ({"r2t2"}, {"asr"}), ({"cohere-transcribe2"}, {"asr"}),
                            ({"qwen3"}, {"chat", "prefix_cache", "api"}),
                            ({"gemma4e"}, {"chat", "prefix_cache", "api", "asr"})):

@@ -6,6 +6,7 @@
 /// \note This is a source file for the Gemma_Embedding class
 
 #include "AutoEmbeddingModel/modeling_gemma_embedding.hpp"
+#include "models/gemma_embedding/flm/aie2p/gemma_embedding.hpp"
 #include <cmath>
 
 Gemma_Embedding::Gemma_Embedding(flm_rt::device* npu_device_inst) : AutoEmbeddingModel(npu_device_inst, "embed-gemma:300m") {
@@ -14,7 +15,9 @@ Gemma_Embedding::Gemma_Embedding(flm_rt::device* npu_device_inst) : AutoEmbeddin
 Gemma_Embedding::~Gemma_Embedding() = default;
 
 void Gemma_Embedding::load_model(std::string model_path, json model_info, bool enable_preemption) {
-    this->_shared_load_model(model_path, model_info, enable_preemption);
+    this->_shared_load_model(model_path, model_info, enable_preemption, [](LM_Config& config, npu_xclbin_manager* npu) {
+        return std::make_unique<gemma_embedding>(config, npu);
+    });
 }
 
 EmbeddingResult Gemma_Embedding::embed(const json& request, std::function<bool()> cancelled, EmbeddingPolicy policy) {
