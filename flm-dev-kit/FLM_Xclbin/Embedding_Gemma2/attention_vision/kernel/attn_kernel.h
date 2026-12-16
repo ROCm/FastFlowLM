@@ -108,8 +108,8 @@ __attribute__((noinline)) void move_max(bf16 *__restrict nm, const uint8_t *__re
 // (move_max) and its row tile starts over: the K piece is still in local memory, so the redo only costs time, and m only
 // moves up, so it ends. The bar keeps P <= 2^32: P is bfp16 with per-block exponents and l / y accumulate in fp32.
 template <bool TAIL>
-void qk_exp(uint8_t *__restrict p, bf16 *__restrict nm, float *__restrict y, float *__restrict l, const uint8_t *__restrict q,
-            const uint8_t *__restrict k, int lim) {
+__attribute__((noinline)) void qk_exp_redo(uint8_t *__restrict p, bf16 *__restrict nm, float *__restrict y, float *__restrict l,
+                                           const uint8_t *__restrict q, const uint8_t *__restrict k, int lim) {
     const aie::vector<bf16, 64> bar = aie::broadcast<bf16, 64>((bf16)4294967296.0f);
     AIE_LOOP_NO_PIPELINE
     for (int g = 0; g < row_tiles * 2; g++) {
@@ -136,9 +136,37 @@ void qk_exp(uint8_t *__restrict p, bf16 *__restrict nm, float *__restrict y, flo
     }
 }
 
-// y += P V of one 64-key block: V^T [dh pair 4][key tile 8][2][72] (a tile row: 8 keys of one dh column). One row tile
-// of P, held in registers, against 4 dh tiles at a time, 2 from each of two streams.
-void pv_block(float *__restrict y, const uint8_t *__restrict p, const uint8_t *__restrict v) {
+// Fast path: the block's groups straight through with the m they start with, the max of every P kept on the side. Returns
+// true when some P passed 2^lazy_max_step: the caller then runs the block again with qk_exp_redo. Row tiles are independent
+// and the redo starts from the same m, so it leaves every row tile as if it had run alone.
+template <bool TAIL>
+bool qk_exp(uint8_t *__restrict p, const bf16 *__restrict nm, const uint8_t *__restrict q, const uint8_t *__restrict k, int lim) {
+    aie::vector<bf16, 64> top = aie::zeros<bf16, 64>();
+    for (int g = 0; g < row_tiles * 2; g++) {
+        const int r = g >> 1, kq = g & 1;
+        ACC C0, C1, C2, C3;
+        group_x<TAIL>(C0, C1, C2, C3, q, k, nm, r, kq, lim);
+        const aie::vector<bf16, 64> E0 = aie::exp2<bf16>(C0.template to_vector<float>());
+        const aie::vector<bf16, 64> E1 = aie::exp2<bf16>(C1.template to_vector<float>());
+        const aie::vector<bf16, 64> E2 = aie::exp2<bf16>(C2.template to_vector<float>());
+        const aie::vector<bf16, 64> E3 = aie::exp2<bf16>(C3.template to_vector<float>());
+        top = aie::max(top, aie::max(aie::max(E0, E1), aie::max(E2, E3)));
+        aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out((bfp16ebs8*)(p + g * 4 * bfp16_tile_bytes));
+        out << ACC(E0).template to_vector<bfp16ebs8>();
+        out << ACC(E1).template to_vector<bfp16ebs8>();
+        out << ACC(E2).template to_vector<bfp16ebs8>();
+        out << ACC(E3).template to_vector<bfp16ebs8>();
+    }
+    return !aie::gt(top, aie::broadcast<bf16, 64>((bf16)4294967296.0f)).empty();
+}
+
+// y += P V of NB 64-key blocks (1 or 2): V^T [dh pair 4][key tile 8][2][72] (a tile row: 8 keys of one dh column). One
+// row tile of P, held in registers, against 4 dh tiles at a time, 2 from each of two streams; the second block's P and
+// V^T go into the same accumulators after the first's, so y passes through local memory once for both, and each y
+// value gets the same fp32 additions in the same order as one block at a time.
+template <int NB>
+void pv_block(float *__restrict y, const uint8_t *__restrict p0, const uint8_t *__restrict v0, const uint8_t *__restrict p1,
+              const uint8_t *__restrict v1) {
     AIE_LOOP_NO_PIPELINE
     for (int g = 0; g < row_tiles * 2; g++) {
         const int r = g >> 1, dq = g & 1;
@@ -148,18 +176,23 @@ void pv_block(float *__restrict y, const uint8_t *__restrict p, const uint8_t *_
         Y1.from_vector(aie::load_v<64>(pY + 64));
         Y2.from_vector(aie::load_v<64>(pY + 128));
         Y3.from_vector(aie::load_v<64>(pY + 192));
-        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sP((const bfp16ebs8*)(p + r * 8 * bfp16_tile_bytes));
-        BFP P[key_tiles];
         AIE_LOOP_UNROLL_FULL
-        for (int t = 0; t < key_tiles; t++) P[t] = sP.pop();
-        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sA((const bfp16ebs8*)(v + (2 * dq) * 16 * bfp16_tile_bytes));
-        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sB((const bfp16ebs8*)(v + (2 * dq + 1) * 16 * bfp16_tile_bytes));
-        AIE_LOOP_UNROLL_FULL
-        for (int t = 0; t < key_tiles; t++) {
-            Y0 = mac_8x8_8x8T(P[t], sA.pop(), Y0);
-            Y1 = mac_8x8_8x8T(P[t], sA.pop(), Y1);
-            Y2 = mac_8x8_8x8T(P[t], sB.pop(), Y2);
-            Y3 = mac_8x8_8x8T(P[t], sB.pop(), Y3);
+        for (int nb = 0; nb < NB; nb++) {
+            const uint8_t *__restrict p = nb ? p1 : p0;
+            const uint8_t *__restrict v = nb ? v1 : v0;
+            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sP((const bfp16ebs8*)(p + r * 8 * bfp16_tile_bytes));
+            BFP P[key_tiles];
+            AIE_LOOP_UNROLL_FULL
+            for (int t = 0; t < key_tiles; t++) P[t] = sP.pop();
+            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sA((const bfp16ebs8*)(v + (2 * dq) * 16 * bfp16_tile_bytes));
+            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sB((const bfp16ebs8*)(v + (2 * dq + 1) * 16 * bfp16_tile_bytes));
+            AIE_LOOP_UNROLL_FULL
+            for (int t = 0; t < key_tiles; t++) {
+                Y0 = mac_8x8_8x8T(P[t], sA.pop(), Y0);
+                Y1 = mac_8x8_8x8T(P[t], sA.pop(), Y1);
+                Y2 = mac_8x8_8x8T(P[t], sB.pop(), Y2);
+                Y3 = mac_8x8_8x8T(P[t], sB.pop(), Y3);
+            }
         }
         aie::store_v(pY, Y0.template to_vector<float>());
         aie::store_v(pY + 64, Y1.template to_vector<float>());

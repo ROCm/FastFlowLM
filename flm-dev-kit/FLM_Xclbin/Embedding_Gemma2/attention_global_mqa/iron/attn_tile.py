@@ -13,6 +13,7 @@ try:
 except ImportError:
     from aie.helpers.dialects.scf import _for as range_
 from typing import List
+from aie.ir import StringAttr
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release, dma_bd_compat, core_link_kwargs
 
 STACK_SIZE = 3 * 1024
@@ -23,9 +24,13 @@ def _ct_buffers(tile: tile_with_location, mctx: mlir_context):
     types = {"q": mctx.q_ty, "a_0": mctx.piece_ty, "a_1": mctx.piece_ty, "b_0": mctx.piece_ty, "b_1": mctx.piece_ty,
              "o_0": mctx.o_ty, "o_1": mctx.o_ty, "s": mctx.s_ty, "p": mctx.p_ty, "m": mctx.m_ty, "y": mctx.y_ty,
              "acc": mctx.acc_ty}
+    addr = mctx.core_addr
+    # the pinned layout needs the basic sequential allocator (the bank-aware one re-places a second pinned buffer in a bank)
+    tile_op = ct.owner if hasattr(ct, "owner") else ct.operation
+    tile_op.attributes["allocation_scheme"] = StringAttr.get("basic-sequential")
     for n in ("L_begin", "L_chunks"):
-        mctx.buffer(f"{n}_attn_core_{ct_row}_{ct_col}", tile, mctx.L_ty, use_write_rtp = True)
-    return {n: aie.buffer(tile = ct, datatype = ty, name = f"{n}_{ct_row}_{ct_col}") for n, ty in types.items()}
+        mctx.buffer(f"{n}_attn_core_{ct_row}_{ct_col}", tile, mctx.L_ty, use_write_rtp = True, address = addr[n])
+    return {n: aie.buffer(tile = ct, datatype = ty, name = f"{n}_{ct_row}_{ct_col}", address = addr[n]) for n, ty in types.items()}
 
 
 # A row pair of a column (tile rows 2 / 3 or 4 / 5): each tile receives every other K and V^T piece (lower tile: the

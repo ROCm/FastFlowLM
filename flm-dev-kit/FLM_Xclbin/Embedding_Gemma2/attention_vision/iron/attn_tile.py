@@ -13,6 +13,7 @@ try:
 except ImportError:
     from aie.helpers.dialects.scf import _for as range_
 from typing import List
+from aie.ir import StringAttr
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release, dma_bd_compat, core_link_kwargs
 
 def attn_cttile(tile: tile_with_location, mctx: mlir_context):
@@ -23,18 +24,24 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
 
     attn = mctx.attn
     rtp_buffer = mctx.buffers[f"rtp_attn_core_{ct_row}_{ct_col}"]
+    addr = mctx.core_addr
+    # the pinned layout needs the basic sequential allocator (the bank-aware one re-places a second pinned buffer in a bank)
+    if addr:
+        tile_op = ct.owner if hasattr(ct, "owner") else ct.operation
+        tile_op.attributes["allocation_scheme"] = StringAttr.get("basic-sequential")
 
-    q_buffer = aie.buffer(tile = ct, datatype = mctx.q_ty, name = f"q_{ct_row}_{ct_col}")
-    a_buffer_0 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"a_0_{ct_row}_{ct_col}")
-    a_buffer_1 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"a_1_{ct_row}_{ct_col}")
-    b_buffer_0 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"b_0_{ct_row}_{ct_col}")
-    b_buffer_1 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"b_1_{ct_row}_{ct_col}")
-    o_buffer_0 = aie.buffer(tile = ct, datatype = mctx.o_ty, name = f"o_0_{ct_row}_{ct_col}")
-    o_buffer_1 = aie.buffer(tile = ct, datatype = mctx.o_ty, name = f"o_1_{ct_row}_{ct_col}")
-    p_buffer = aie.buffer(tile = ct, datatype = mctx.p_ty, name = f"p_{ct_row}_{ct_col}")
-    m_buffer = aie.buffer(tile = ct, datatype = mctx.m_ty, name = f"m_{ct_row}_{ct_col}")
-    y_buffer = aie.buffer(tile = ct, datatype = mctx.y_ty, name = f"y_{ct_row}_{ct_col}")
-    l_buffer = aie.buffer(tile = ct, datatype = mctx.l_ty, name = f"l_{ct_row}_{ct_col}")
+    q_buffer = aie.buffer(tile = ct, datatype = mctx.q_ty, name = f"q_{ct_row}_{ct_col}", address = addr.get("q"))
+    a_buffer_0 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"a_0_{ct_row}_{ct_col}", address = addr.get("a_0"))
+    a_buffer_1 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"a_1_{ct_row}_{ct_col}", address = addr.get("a_1"))
+    b_buffer_0 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"b_0_{ct_row}_{ct_col}", address = addr.get("b_0"))
+    b_buffer_1 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"b_1_{ct_row}_{ct_col}", address = addr.get("b_1"))
+    o_buffer_0 = aie.buffer(tile = ct, datatype = mctx.o_ty, name = f"o_0_{ct_row}_{ct_col}", address = addr.get("o_0"))
+    o_buffer_1 = aie.buffer(tile = ct, datatype = mctx.o_ty, name = f"o_1_{ct_row}_{ct_col}", address = addr.get("o_1"))
+    p_buffer = aie.buffer(tile = ct, datatype = mctx.p_ty, name = f"p_{ct_row}_{ct_col}", address = addr.get("p"))
+    p2_buffer = aie.buffer(tile = ct, datatype = mctx.p_ty, name = f"p2_{ct_row}_{ct_col}", address = addr.get("p2"))
+    m_buffer = aie.buffer(tile = ct, datatype = mctx.m_ty, name = f"m_{ct_row}_{ct_col}", address = addr.get("m"))
+    y_buffer = aie.buffer(tile = ct, datatype = mctx.y_ty, name = f"y_{ct_row}_{ct_col}", address = addr.get("y"))
+    l_buffer = aie.buffer(tile = ct, datatype = mctx.l_ty, name = f"l_{ct_row}_{ct_col}", address = addr.get("l"))
 
     a_prod_lock = aie.lock(ct, lock_id = 0, init = 2)
     a_cons_lock = aie.lock(ct, lock_id = 1, init = 0)
@@ -46,7 +53,7 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     @aie.core(ct, **core_link_kwargs("attn.o"), stack_size = 1024*2)
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            attn(o_buffer_0, o_buffer_1, q_buffer, a_buffer_0, a_buffer_1, b_buffer_0, b_buffer_1, p_buffer, m_buffer,
+            attn(o_buffer_0, o_buffer_1, q_buffer, a_buffer_0, a_buffer_1, b_buffer_0, b_buffer_1, p_buffer, p2_buffer, m_buffer,
                  y_buffer, l_buffer, rtp_buffer, ct_row - 2, ct_col)
 
     @aie.mem(ct)

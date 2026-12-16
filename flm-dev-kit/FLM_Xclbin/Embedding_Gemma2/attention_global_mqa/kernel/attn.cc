@@ -72,6 +72,14 @@ extern "C" {
         const aie::vector<float, lq> one = aie::broadcast<float, lq>(1.0f);
 #endif
 
+        // per lane r * 8 + z of an 8 x 8 S tile: z (the mask's key offset)
+        alignas(aie::vector_decl_align) int16 lanes[64];
+        for (int r = 0; r < 8; r++){
+            for (int z = 0; z < 8; z++){
+                lanes[r * 8 + z] = z;
+            }
+        }
+
         // this core's place among the 32 cores its streams are shared with
         const int member = col * 4 + row;
         const bool lower = (row & 1) == 0;
@@ -116,45 +124,37 @@ extern "C" {
                 partner_release(b_prod_lock);
             }
         };
-        // one K piece i (key tile i / 4, dh quarter i % 4) of the block at key k_block; the last piece of a tile masks it
-        auto qk_step = [&](int i, const bf16 *k, int k_block, int L_valid) {
-            const int kt = i / k_pieces, pc = i % k_pieces;
-            bf16 *pS = s + kt * lq * lk;
-            _attn_qk_piece(acc, pS, (const bfp16ebs8*)((const uint8_t*)q + pc * piece_bytes), (const bfp16ebs8*)k,
-                           pc == 0, pc == k_pieces - 1);
-            if (pc == k_pieces - 1){
-                apply_mask_and_get_max(pS, m, k_block + kt * lk, L_valid);
-            }
+        // the two K pieces of a step (lower tile's, upper tile's): dh quarters 2 h, 2 h + 1 of key tile kt of the block at
+        // key k_block; the second pair of a tile (h 1) masks it and folds it into the running max
+        auto qk_step = [&](int pi, int k_block, int L_valid) {
+            const int kt = pi / k_pieces, h = (pi % k_pieces) / 2;
+            _attn_qk_pair(acc, s + kt * lq * lk, m, lanes, (const bfp16ebs8*)((const uint8_t*)q + 2 * h * piece_bytes),
+                          (const bfp16ebs8*)a_even, (const bfp16ebs8*)a_odd, h == 1, k_block + kt * lk, L_valid);
         };
-        auto pv_step = [&](int j, const bf16 *v) {
-            _attn_pv_pair(y, (const bfp16ebs8*)p, (const bfp16ebs8*)v, j);
+        // the two V^T pieces of a step: dh pairs pi (lower tile's) and pi + 1 (upper tile's)
+        auto pv_step = [&](int pi) {
+            _attn_pv_two(y, (const bfp16ebs8*)p, (const bfp16ebs8*)b_even, (const bfp16ebs8*)b_odd, pi);
         };
         // the block's running max seeds m (per lane)
         auto start_block = [&]() {
-            for (int j = 0; j < lq; j++){
-                aie::store_v(m + j * lk, aie::broadcast<bf16, lk>(prev_m_local[j]));
-            }
+            aie::store_v(m, rows8(prev_m_local));
+            aie::store_v(m + 64, rows8(prev_m_local + 8));
         };
         // after the block's S: new max, P (into p as bfp16), l, and y rescaled to the new max
         auto finish_block = [&](bool first) {
-            for (int j = 0; j < lq; j++){
-                new_m_local[j] = (bf16)aie::reduce_max(aie::load_v<lk>(m + j * lk));
-            }
+            aie::store_v(new_m_local, row_max(m));
             {
                 aie::vector<bf16, lq> prev_m = aie::load_v<lq>(prev_m_local);
                 aie::vector<bf16, lq> new_m = aie::load_v<lq>(new_m_local);
                 aie::vector<bf16, lq> limit = aie::add(prev_m, lazy_max_step);
                 aie::store_v(new_m_local, aie::select(prev_m, new_m, aie::gt(new_m, limit)));
             }
-            apply_softmax(s, new_m_local);
             // y only needs rescaling when a row's running max moved (never in the first block)
             const bool rescale = calculate_c(c, prev_m_local, new_m_local) && !first;
-            reorder_s(s);
-            calculate_l(l, c, s);
+            softmax_p_l((bfp16ebs8*)p, s, new_m_local, l, c);
             if (rescale){
                 calculate_y(y, c);
             }
-            convert_p_bfp16((bfp16ebs8*)p, s);
             aie::store_v(prev_m_local, aie::load_v<lq>(new_m_local));
         };
 
@@ -191,8 +191,7 @@ extern "C" {
             start_block();
             for (int pi = 0; pi < 8 * k_pieces; pi += 2){
                 take(true, false);
-                qk_step(pi, a_even, 0, L_valid);
-                qk_step(pi + 1, a_odd, 0, L_valid);
+                qk_step(pi, 0, L_valid);
                 give(true, false);
             }
             finish_block(true);
@@ -200,18 +199,15 @@ extern "C" {
                 start_block();
                 for (int pi = 0; pi < v_pieces; pi += 2){
                     take(true, true);
-                    qk_step(pi, a_even, blk * lk_block, L_valid);
-                    pv_step(pi, b_even);
-                    qk_step(pi + 1, a_odd, blk * lk_block, L_valid);
-                    pv_step(pi + 1, b_odd);
+                    qk_step(pi, blk * lk_block, L_valid);
+                    pv_step(pi);
                     give(true, true);
                 }
                 finish_block(false);
             }
             for (int pi = 0; pi < v_pieces; pi += 2){
                 take(false, true);
-                pv_step(pi, b_even);
-                pv_step(pi + 1, b_odd);
+                pv_step(pi);
                 give(false, true);
             }
 

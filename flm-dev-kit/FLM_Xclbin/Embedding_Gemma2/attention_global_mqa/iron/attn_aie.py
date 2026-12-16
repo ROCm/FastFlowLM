@@ -32,6 +32,24 @@ def flow_arch():
     mem_piece_bytes = 8 * piece_bytes   # one memtile buffer: a 16-key K tile x 2 (128 keys x 128 dh), or 8 V^T pieces
     mem_slots = 2
 
+    # core buffer addresses: the data memory is 8 banks of 8 KB, and a bank serves one access a cycle. The DMA-written K
+    # slots (a_0 a_1, bank 0) and V^T slots (b_0 b_1, bank 7) keep away from q and s (banks 1-2) and y (banks 3-6), so the
+    # core's QK and P V reads do not meet the DMA writes or each other in a bank. The stack takes the first 3 KB; the
+    # RTPs stay at 62464 / 62496 (bank 7), where the host writes them. Each segment is (first byte, end limit, buffers).
+    bank = 8192
+    sizes = dict(q = lq_ct * d * 9 // 8, a_0 = piece_bytes, a_1 = piece_bytes, b_0 = piece_bytes, b_1 = piece_bytes,
+                 o_0 = 128, o_1 = 128, s = lq_ct * lk_block * 2, p = piece_bytes, m = lq_ct * lk * 2, y = lq_ct * d * 4,
+                 acc = lq * lk * 4, L_begin = 32, L_chunks = 32)
+    plan = [(3072, bank, ["a_0", "a_1", "o_0", "o_1"]), (bank, 3 * bank, ["q", "s", "p", "m"]), (3 * bank, 7 * bank, ["y"]),
+            (7 * bank, 62464, ["b_0", "b_1"]), (62464, 62496, ["L_begin"]), (62496, 62528, ["L_chunks"]),
+            (62592, 8 * bank, ["acc"])]
+    core_addr = {}
+    for a, end, names in plan:
+        for nm in names:
+            core_addr[nm] = a
+            a += sizes[nm]
+        assert a <= end, f"core buffers overflow segment {names}"
+
     bf16_dtype = np.dtype[bfloat16]
     y_dtype = np.dtype[np.float32]
 
@@ -41,6 +59,7 @@ def flow_arch():
             IT, MT, CT = generate_tile_map(total_rows + 2, total_cols)
 
             mctx = mlir_context()
+            mctx.core_addr = core_addr
             q_ty = mctx.data_ty('q_ty', (lq_ct * d * 9 // 8 // 2,), bf16_dtype)
             piece_ty = mctx.data_ty('piece_ty', (piece_bytes // 2,), bf16_dtype)
             mem_piece_ty = mctx.data_ty('mem_piece_ty', (mem_piece_bytes // 2,), bf16_dtype)

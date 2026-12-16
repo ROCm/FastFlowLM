@@ -24,7 +24,8 @@ constexpr int o_cons_lock = 5;
 
 // Port a (DMA S2MM 0) carries, per round, the q of the group's members 0-7 and then K, one 64-key block a piece; port b
 // (S2MM 1) the q of members 8-15 and then V^T. Each block takes its K piece (x, P = exp2 x) and then its V^T piece (P V); the
-// ping-pong buffers let both ports run up to two blocks ahead.
+// ping-pong buffers let both ports run up to two blocks ahead. Blocks go in pairs: both K pieces (P into p and p2), then
+// both V^T pieces in one pass over y.
 extern "C" {
     void attn(
         bf16 *__restrict o_ping,
@@ -35,6 +36,7 @@ extern "C" {
         bf16 *__restrict b_ping,
         bf16 *__restrict b_pong,
         bf16 *__restrict p,
+        bf16 *__restrict p2,
         bf16 *__restrict m,
         float *__restrict y,
         float *__restrict l,
@@ -64,6 +66,8 @@ extern "C" {
             is_b_ping = !is_b_ping;
             return (uint8_t *)(is_b_ping ? b_ping : b_pong);
         };
+        uint8_t *const pa = (uint8_t *)p;
+        uint8_t *const pb = (uint8_t *)p2;
 
         // RTPs: rtp[0] = L_valid (real keys; K / V rows past it are zero padding), rtp[1] = 64-key blocks, rtp[2] = this
         // core's rounds
@@ -92,24 +96,56 @@ extern "C" {
             const int L_valid = rtp[0];
             const int blocks = rtp[1];
 
-            for (int blk = 0; blk < blocks; blk++){
-                const uint8_t *k = take_a();
-                const uint8_t *qc = (const uint8_t *)q;
+            const uint8_t *qc = (const uint8_t *)q;
+            // P of block blk into pp with the fast path; true when it needs the redo. The seed sets m from the first group
+            // of each row tile; y and l are still 0, nothing to rescale.
+            auto qk = [&](uint8_t *pp, const uint8_t *k, int blk) -> bool {
                 const int lim = L_valid - blk * kblk;
-                // the seed sets m from the first group of each row tile; y and l are still 0, nothing to rescale
                 if (lim < kblk) {
                     if (blk == 0)
                         for (int r = 0; r < row_tiles; r++) move_max<true>(m, qc, k, r, 0, lim, true);
-                    qk_exp<true>((uint8_t *)p, m, y, l, qc, k, lim);
-                } else {
-                    if (blk == 0)
-                        for (int r = 0; r < row_tiles; r++) move_max<false>(m, qc, k, r, 0, lim, true);
-                    qk_exp<false>((uint8_t *)p, m, y, l, qc, k, lim);
+                    return qk_exp<true>(pp, m, qc, k, lim);
+                }
+                if (blk == 0)
+                    for (int r = 0; r < row_tiles; r++) move_max<false>(m, qc, k, r, 0, lim, true);
+                return qk_exp<false>(pp, m, qc, k, lim);
+            };
+            // the redo moves m and rescales y and l: every earlier block's P V must be in y by then
+            auto redo = [&](uint8_t *pp, const uint8_t *k, int blk) {
+                const int lim = L_valid - blk * kblk;
+                if (lim < kblk) qk_exp_redo<true>(pp, m, y, l, qc, k, lim);
+                else qk_exp_redo<false>(pp, m, y, l, qc, k, lim);
+            };
+            auto pv = [&](const uint8_t *pp) {
+                const uint8_t *v = take_b();
+                pv_block<1>(y, pp, v, pp, v);
+                _lock_release(b_prod_lock);
+            };
+
+            for (int blk = 0; blk < blocks; blk += 2){
+                const uint8_t *k = take_a();
+                if (qk(pa, k, blk)) [[unlikely]] redo(pa, k, blk);
+                _lock_release(a_prod_lock);
+                l_block(l, pa);
+                if (blk + 1 == blocks) {
+                    pv(pa);
+                    break;
+                }
+                k = take_a();
+                if (qk(pb, k, blk + 1)) [[unlikely]] {
+                    pv(pa);
+                    redo(pb, k, blk + 1);
+                    _lock_release(a_prod_lock);
+                    l_block(l, pb);
+                    pv(pb);
+                    continue;
                 }
                 _lock_release(a_prod_lock);
-                l_block(l, (const uint8_t *)p);
-                const uint8_t *v = take_b();
-                pv_block(y, (const uint8_t *)p, v);
+                l_block(l, pb);
+                const uint8_t *v0 = take_b();
+                const uint8_t *v1 = take_b();
+                pv_block<2>(y, pa, v0, pb, v1);
+                _lock_release(b_prod_lock);
                 _lock_release(b_prod_lock);
             }
 

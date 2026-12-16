@@ -20,6 +20,10 @@ Each core works through all keys in blocks of 64, in groups of 8 query rows x 32
   l, and starts over, so y is rarely rescaled;
 - `l += P 1` and `y += P V`, from the same bfp16 P.
 
+Blocks go in pairs: the P of both K pieces (into two P buffers), then both V^T pieces in one pass over y, with the same
+fp32 additions in the same order as one block at a time. The core buffers sit at fixed addresses (`iron/attn_aie.py`),
+so the kernel's reads and writes stay out of the banks the DMA is filling with the next pieces.
+
 The cores of a group share shim 4 g + 3 and its memtile, which broadcasts:
 - channel 0 (core port a): the item's q of members 0-7, then K;
 - channel 1 (core port b): the q of members 8-15, then V^T.

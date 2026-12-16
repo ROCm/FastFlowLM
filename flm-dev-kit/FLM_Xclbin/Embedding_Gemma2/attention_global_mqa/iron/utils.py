@@ -57,8 +57,9 @@ class mlir_context:
             raise ValueError(f"Data type {name} already exists")
         return d_ty
 
-    def buffer(self, name: str, tile: tile_with_location, dtype: Any, use_write_rtp: bool = False):
-        new_buffer = aie.buffer(tile.tile, dtype, name = name, use_write_rtp = use_write_rtp)
+    def buffer(self, name: str, tile: tile_with_location, dtype: Any, use_write_rtp: bool = False, address: int = None):
+        kw = {} if address is None else {"address": address}
+        new_buffer = aie.buffer(tile.tile, dtype, name = name, use_write_rtp = use_write_rtp, **kw)
         self.buffers[name] = new_buffer
         if not hasattr(self, name):
             setattr(self, name, new_buffer)
