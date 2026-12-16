@@ -40,15 +40,22 @@ constexpr int lk_block = 128;
 // bfp16 tiles: 8 x 8 values, each row one block of an exponent byte + 8 mantissas
 constexpr int bfp16_tile_bytes = 72;
 constexpr int q_bfp_bytes = (lq / 8) * (dh / 8) * bfp16_tile_bytes;
-constexpr int kv_bfp_bytes = (lk / 8) * (dh / 8) * bfp16_tile_bytes;
+
+// both input ports move pieces of 2304 bytes: one dh half (128) of a 16-key K tile, or 16 dh of a 128-key V^T block
+// (port a the first dh half, port b the second); before them, the q of one head (8 cores x 4 pieces) per port
+constexpr int piece_bytes = 2304;
+constexpr int q_pieces = halves * q_bfp_bytes / piece_bytes;
+constexpr int q_pieces_per_port = 8 * q_pieces;
+static_assert(q_pieces * piece_bytes == halves * q_bfp_bytes, "a core's q must be whole pieces");
 
 constexpr bf16 exp_scale = (bf16)1.4426950408889634f;
 constexpr bf16 neg_exp_scale = (bf16)-1.4426950408889634f;
 
-// The running max only moves when a block's max is this far above it, so exp(s - m) <= e^32: P is converted to bfp16
-// with per-block exponents and l / y accumulate in fp32, so the headroom is free. With the model's scale of 1 the scores
-// span tens of units, and a small step would rescale y on most blocks.
-constexpr bf16 lazy_max_step = (bf16)32.0f;
+// The running max only moves when a block's max is this far above it, so exp(s - m) <= e^64: P is converted to bfp16
+// with per-block exponents and l / y accumulate in fp32 (l, y <= ~1100 keys x e^64 x |v|, far below fp32's e^88), so the
+// headroom is free. With the model's scale of 1 the scores span tens of units, and a small step would rescale y on most
+// blocks; each rescale stalls the 16 cores sharing the kv broadcast.
+constexpr bf16 lazy_max_step = (bf16)64.0f;
 
 // Peano's CDO loader does not zero .bss, so a zero-initialized static that must
 // carry its value across kernel invocations has to be forced into .data. chess's

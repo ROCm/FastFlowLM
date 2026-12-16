@@ -215,46 +215,47 @@ void calculate_l(float* l, float*__restrict c, bf16*__restrict pS) {
     aie::store_v(l, l_out.template to_vector<float>());
 }
 
+// y = c y per row. c is a bf16 exp2 result, so it is exact in bf16, and y = hi + lo (two bf16) to 2^-16: two bf16 products
+// per element instead of an fp32 x fp32 multiply (which aie2p emulates with many).
 void calculate_y(float* y, float* c) {
-    // calculate y
-    for (int i = 0; i < lq / 8; i++)
-    chess_prepare_for_pipelining chess_loop_range(2, ) {
-        aie::vector<float, 8> c0 = aie::broadcast<float, 8>(c[i * 8]);
-        aie::vector<float, 8> c1 = aie::broadcast<float, 8>(c[i * 8 + 1]);
-        aie::vector<float, 8> c2 = aie::broadcast<float, 8>(c[i * 8 + 2]);
-        aie::vector<float, 8> c3 = aie::broadcast<float, 8>(c[i * 8 + 3]);  
-        aie::vector<float, 8> c4 = aie::broadcast<float, 8>(c[i * 8 + 4]);  
-        aie::vector<float, 8> c5 = aie::broadcast<float, 8>(c[i * 8 + 5]);  
-        aie::vector<float, 8> c6 = aie::broadcast<float, 8>(c[i * 8 + 6]);  
-        aie::vector<float, 8> c7 = aie::broadcast<float, 8>(c[i * 8 + 7]);  
-        aie::vector<float, 64> CORRECT = aie::concat(c0, c1, c2, c3, c4, c5, c6, c7);
-
+    const aie::vector<bf16, 64> one = aie::broadcast<bf16, 64>((bf16)1.0f);
+    for (int i = 0; i < lq / 8; i++){
+        aie::vector<bf16, 64> C = aie::concat(aie::broadcast<bf16, 8>((bf16)c[i * 8]), aie::broadcast<bf16, 8>((bf16)c[i * 8 + 1]),
+                                              aie::broadcast<bf16, 8>((bf16)c[i * 8 + 2]), aie::broadcast<bf16, 8>((bf16)c[i * 8 + 3]),
+                                              aie::broadcast<bf16, 8>((bf16)c[i * 8 + 4]), aie::broadcast<bf16, 8>((bf16)c[i * 8 + 5]),
+                                              aie::broadcast<bf16, 8>((bf16)c[i * 8 + 6]), aie::broadcast<bf16, 8>((bf16)c[i * 8 + 7]));
         float* pY = y + i * 8 * dh;
-        for (unsigned j = 0; j < dh / 8; j += 1){
-            aie::vector<float, 64> Y = aie::load_v<64>(pY);
-            aie::accum<accfloat, 64> ACC_Y = aie::mul(CORRECT, Y);
-            aie::store_v(pY, ACC_Y.template to_vector<float>());
+        for (unsigned j = 0; j < dh / 8; j += 1)
+        chess_prepare_for_pipelining chess_loop_range(dh / 8, dh / 8) {
+            aie::accum<accfloat, 64> Y;
+            Y.from_vector(aie::load_v<64>(pY));
+            aie::vector<bf16, 64> hi = Y.template to_vector<bf16>();
+            aie::vector<bf16, 64> lo = aie::msc(Y, hi, one).template to_vector<bf16>();
+            aie::accum<accfloat, 64> R = aie::mac(aie::mul(hi, C), lo, C);
+            aie::store_v(pY, R.template to_vector<float>());
             pY += 64;
         }
     }
 }
 
 // Q (16 rows) and K (16 keys) arrive as bfp16 tiles [dh/8][2][72 B]: a tile is 8 rows (keys) x 8 dh, each row one
-// block. Same math as aie::mmul<8, 8, 8, bf16, bf16> built with AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16, minus its
-// conversions.
-void _attn_qk_bfp16(bf16 *__restrict pS, const bfp16ebs8 *__restrict pQ, const bfp16ebs8 *__restrict pK) {
+// block. K comes as its two dh halves, one per input port. Same math as aie::mmul<8, 8, 8, bf16, bf16> built with
+// AIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16, minus its conversions.
+void _attn_qk_bfp16(bf16 *__restrict pS, const bfp16ebs8 *__restrict pQ, const bfp16ebs8 *__restrict pK0,
+                    const bfp16ebs8 *__restrict pK1) {
     using ACC = aie::accum<accfloat, 64>;
     aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sQ(pQ);
-    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sK(pK);
 
     ACC C00(aie::zeros<bf16, 64>());
     ACC C01(aie::zeros<bf16, 64>());
     ACC C10(aie::zeros<bf16, 64>());
     ACC C11(aie::zeros<bf16, 64>());
 
+    for (int part = 0; part < 2; part++){
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sK(part ? pK1 : pK0);
     // two k steps per iteration: Peano emits 8 MMULs in 10 bundles this way (4 in 8 for one step)
-    for (unsigned i = 0; i < dh / 8; i += 2)
-    chess_prepare_for_pipelining chess_loop_range(dh / 16, dh / 16) {
+    for (unsigned i = 0; i < dh / 16; i += 2)
+    chess_prepare_for_pipelining chess_loop_range(dh / 32, dh / 32) {
         aie::block_vector<bfp16ebs8, 64> Q0a = sQ.pop();
         aie::block_vector<bfp16ebs8, 64> Q1a = sQ.pop();
         aie::block_vector<bfp16ebs8, 64> K0a = sK.pop();
@@ -272,6 +273,7 @@ void _attn_qk_bfp16(bf16 *__restrict pS, const bfp16ebs8 *__restrict pQ, const b
         C01 = mac_8x8_8x8T(Q0b, K1b, C01);
         C10 = mac_8x8_8x8T(Q1b, K0b, C10);
         C11 = mac_8x8_8x8T(Q1b, K1b, C11);
+    }
     }
     auto mout0 = aie::interleave_zip(C00.template to_vector<bf16>(), C01.template to_vector<bf16>(), 8);
     auto mout1 = aie::interleave_zip(C10.template to_vector<bf16>(), C11.template to_vector<bf16>(), 8);
@@ -349,50 +351,54 @@ void convert_p_bfp16(bf16 *__restrict s) {
     }
 }
 
-// y += P V for one chunk of V^T: dh blocks [4 c, 4 c + 4) of all 128 keys of the block, laid out [pair of dh blocks 0..1]
-// [key tile 0..7][V00 V01 V10 V11][72 B] (V00: dh block j, keys 0-7 of the tile; V01: dh block j, keys 8-15; V10 / V11: dh
-// block j + 1). Per tile the 8 MMULs are the ones _attn_fv_bfp16 did; the four y tiles of a (half, pair) stay in the
-// accumulators over the 8 key tiles, so y is loaded and stored once per block instead of once per key tile.
-void _attn_pv_chunk(float *__restrict y, const bfp16ebs8 *__restrict pb, const bfp16ebs8 *__restrict v, int c) {
+// y += P V for one piece of V^T: dh blocks jj, jj + 1 of all 128 keys of the block, laid out [key tile 0..7][V00 V01 V10
+// V11][72 B] (V00: dh block jj, keys 0-7 of the tile; V01: dh block jj, keys 8-15; V10 / V11: dh block jj + 1). Per tile
+// the 8 MMULs are the ones _attn_fv_bfp16 did; the four y tiles of a half stay in the accumulators over the 8 key tiles,
+// so y is loaded and stored once per block instead of once per key tile.
+void _attn_pv_pair(float *__restrict y, const bfp16ebs8 *__restrict pb, const bfp16ebs8 *__restrict v, int jj) {
     using ACC = aie::accum<accfloat, 64>;
     constexpr unsigned size_C = 64;
-    for (int dp = 0; dp < 2; dp++){
-        const unsigned jj = c * 4 + dp * 2;
-        for (int hh = 0; hh < halves; hh++){
-            float *__restrict pY1 = y + hh * lq * dh + jj * size_C;
-            float *__restrict pY2 = pY1 + (dh / 8) * size_C;
-            ACC Y00(aie::load_v<size_C>(pY1));
-            ACC Y01(aie::load_v<size_C>(pY1 + size_C));
-            ACC Y10(aie::load_v<size_C>(pY2));
-            ACC Y11(aie::load_v<size_C>(pY2 + size_C));
-            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sV((const bfp16ebs8*)((const uint8_t*)v + dp * 2304));
-            aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sP((const bfp16ebs8*)((const uint8_t*)pb + hh * 2304));
-            for (int kt = 0; kt < 8; kt++)
-            chess_prepare_for_pipelining chess_loop_range(8, 8) {
-                aie::block_vector<bfp16ebs8, 64> V00 = sV.pop();
-                aie::block_vector<bfp16ebs8, 64> V01 = sV.pop();
-                aie::block_vector<bfp16ebs8, 64> V10 = sV.pop();
-                aie::block_vector<bfp16ebs8, 64> V11 = sV.pop();
-                aie::block_vector<bfp16ebs8, 64> P0 = sP.pop();
-                aie::block_vector<bfp16ebs8, 64> P1 = sP.pop();
-                aie::block_vector<bfp16ebs8, 64> P2 = sP.pop();
-                aie::block_vector<bfp16ebs8, 64> P3 = sP.pop();
+    for (int hh = 0; hh < halves; hh++){
+        float *__restrict pY1 = y + hh * lq * dh + jj * size_C;
+        float *__restrict pY2 = pY1 + (dh / 8) * size_C;
+        ACC Y00(aie::load_v<size_C>(pY1));
+        ACC Y01(aie::load_v<size_C>(pY1 + size_C));
+        ACC Y10(aie::load_v<size_C>(pY2));
+        ACC Y11(aie::load_v<size_C>(pY2 + size_C));
+        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sV(v);
+        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sP((const bfp16ebs8*)((const uint8_t*)pb + hh * 2304));
+        for (int kt = 0; kt < 8; kt++)
+        chess_prepare_for_pipelining chess_loop_range(8, 8) {
+            aie::block_vector<bfp16ebs8, 64> V00 = sV.pop();
+            aie::block_vector<bfp16ebs8, 64> V01 = sV.pop();
+            aie::block_vector<bfp16ebs8, 64> V10 = sV.pop();
+            aie::block_vector<bfp16ebs8, 64> V11 = sV.pop();
+            aie::block_vector<bfp16ebs8, 64> P0 = sP.pop();
+            aie::block_vector<bfp16ebs8, 64> P1 = sP.pop();
+            aie::block_vector<bfp16ebs8, 64> P2 = sP.pop();
+            aie::block_vector<bfp16ebs8, 64> P3 = sP.pop();
 
-                Y00 = mac_8x8_8x8T(P0, V00, Y00);
-                Y01 = mac_8x8_8x8T(P0, V10, Y01);
-                Y10 = mac_8x8_8x8T(P2, V00, Y10);
-                Y11 = mac_8x8_8x8T(P2, V10, Y11);
+            Y00 = mac_8x8_8x8T(P0, V00, Y00);
+            Y01 = mac_8x8_8x8T(P0, V10, Y01);
+            Y10 = mac_8x8_8x8T(P2, V00, Y10);
+            Y11 = mac_8x8_8x8T(P2, V10, Y11);
 
-                Y00 = mac_8x8_8x8T(P1, V01, Y00);
-                Y01 = mac_8x8_8x8T(P1, V11, Y01);
-                Y10 = mac_8x8_8x8T(P3, V01, Y10);
-                Y11 = mac_8x8_8x8T(P3, V11, Y11);
-            }
-            aie::store_v(pY1, Y00.template to_vector<float>());
-            aie::store_v(pY1 + size_C, Y01.template to_vector<float>());
-            aie::store_v(pY2, Y10.template to_vector<float>());
-            aie::store_v(pY2 + size_C, Y11.template to_vector<float>());
+            Y00 = mac_8x8_8x8T(P1, V01, Y00);
+            Y01 = mac_8x8_8x8T(P1, V11, Y01);
+            Y10 = mac_8x8_8x8T(P3, V01, Y10);
+            Y11 = mac_8x8_8x8T(P3, V11, Y11);
         }
+        aie::store_v(pY1, Y00.template to_vector<float>());
+        aie::store_v(pY1 + size_C, Y01.template to_vector<float>());
+        aie::store_v(pY2, Y10.template to_vector<float>());
+        aie::store_v(pY2 + size_C, Y11.template to_vector<float>());
+    }
+}
+
+// one 2304-byte piece, 64 bytes at a time
+void copy_piece(uint8_t *__restrict dst, const uint8_t *__restrict src) {
+    for (int i = 0; i < piece_bytes / 64; i++){
+        aie::store_v(dst + i * 64, aie::load_v<64>(src + i * 64));
     }
 }
 

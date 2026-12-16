@@ -770,8 +770,8 @@ struct embedding_gemma2_npu::Impl {
                             for (int j = 0; j < 8; j++) {
                                 const int r = g * 8 + j;
                                 if (r >= n) {
-                                    for (uint32_t h = 0; h < NH; h++) eg2_swa::encode_qk(eg2_swa::q_head(qb, Lp, h), r, nullptr);
-                                    for (uint32_t h = 0; h < nkv; h++) eg2_swa::encode_qk(eg2_swa::k_head(kvb, Lp, h), r, nullptr);
+                                    for (uint32_t h = 0; h < NH; h++) eg2_swa::encode_q(eg2_swa::q_head(qb, Lp, h), r, nullptr);
+                                    for (uint32_t h = 0; h < nkv; h++) eg2_swa::encode_k(eg2_swa::kv_head(kvb, Lp, h), r, nullptr);
                                     continue;
                                 }
                                 const uint16_t* y = u16p(y_wide.data()) + (size_t)r * W;
@@ -779,16 +779,16 @@ struct embedding_gemma2_npu::Impl {
                                 const float* sn = &rt.sn[(size_t)r * dh / 2];
                                 for (uint32_t h = 0; h < NH; h++) {
                                     norm_rope_head(f.data(), y + h * dh, Y->q_norm.data(), cs, sn, (int)dh, eps);
-                                    eg2_swa::encode_qk(eg2_swa::q_head(qb, Lp, h), r, f.data());
+                                    eg2_swa::encode_q(eg2_swa::q_head(qb, Lp, h), r, f.data());
                                 }
                                 for (uint32_t h = 0; h < nkv; h++) {
                                     norm_rope_head(f.data(), y + DQ + h * dh, Y->k_norm.data(), cs, sn, (int)dh, eps);
-                                    eg2_swa::encode_qk(eg2_swa::k_head(kvb, Lp, h), r, f.data());
+                                    eg2_swa::encode_k(eg2_swa::kv_head(kvb, Lp, h), r, f.data());
                                     norm_rope_head(&v[(size_t)j * DK + h * dh], y + DQ + DK + h * dh, nullptr, nullptr, nullptr, (int)dh, eps);
                                 }
                             }
                             for (uint32_t h = 0; h < nkv; h++)
-                                eg2_swa::encode_vt(eg2_swa::vt_head(kvb, Lp, h), g * 8, [&](int j) -> const float* {
+                                eg2_swa::encode_vt(eg2_swa::kv_head(kvb, Lp, h), g * 8, [&](int j) -> const float* {
                                     return g * 8 + j < n ? &v[(size_t)j * DK + h * dh] : nullptr;
                                 });
                         }

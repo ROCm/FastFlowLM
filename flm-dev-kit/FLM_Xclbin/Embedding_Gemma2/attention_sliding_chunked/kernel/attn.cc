@@ -14,33 +14,38 @@ struct KernelRneScope {
     inline __attribute__((always_inline)) ~KernelRneScope() { aie::set_rounding(saved); }
 };
 #define KERNEL_RNE_SCOPE KernelRneScope _kernel_rne_scope;
-    
 
-constexpr int q_prod_lock = 0;
-constexpr int q_cons_lock = 1;
-constexpr int in_prod_lock = 2;
-constexpr int in_cons_lock = 3;
+constexpr int a_prod_lock = 0;
+constexpr int a_cons_lock = 1;
+constexpr int b_prod_lock = 2;
+constexpr int b_cons_lock = 3;
 constexpr int o_prod_lock = 4;
 constexpr int o_cons_lock = 5;
 
+// Port a (DMA S2MM 0) carries, per round, the q of the even head of the core's column group (8 cores x 4 pieces) and then
+// the first dh half of every K tile and V^T block; port b the q of the odd head and the second dh halves. Every step takes
+// one piece from each port, so both stream at once.
 extern "C" {
     void attn(
         bf16 *__restrict o_ping,
         bf16 *__restrict o_pong,
         bf16 *__restrict q,
-        bf16 *__restrict in_ping,
-        bf16 *__restrict in_pong,
+        bf16 *__restrict a_ping,
+        bf16 *__restrict a_pong,
+        bf16 *__restrict b_ping,
+        bf16 *__restrict b_pong,
         bf16 * s,
         bf16 * m,
         float * y,
         int * L_begin_buffer,
         int * L_chunks_buffer,
         int * window_size_buffer,
-        const int row, 
+        const int row,
         const int col
     ){
         KERNEL_RNE_SCOPE
-        static bool is_in_ping AIE_PERSIST_ZERO = false;
+        static bool is_a_ping AIE_PERSIST_ZERO = false;
+        static bool is_b_ping AIE_PERSIST_ZERO = false;
         static bool is_o_ping AIE_PERSIST_ZERO = false;
 
         // each core takes 32 query rows as two 16-row halves h (own s, m, y, running max and sums)
@@ -60,6 +65,23 @@ extern "C" {
         const aie::vector<float, lq> one = aie::broadcast<float, lq>(1.0f);
 #endif
 
+        // q head col / 2; the two heads of columns 4 g .. 4 g + 3 share the ports (the even head's q on port a). The core's
+        // rows are slot 2 row + (col & 1) of its head's 8 x 32 rows of the round.
+        const int slot = 2 * row + (col & 1);
+        const int q_port_b = (col >> 1) & 1;
+        const int q_first = slot * q_pieces;
+
+        auto take_a = [&]() -> bf16 * {
+            _lock_acquire(a_cons_lock);
+            is_a_ping = !is_a_ping;
+            return is_a_ping ? a_ping : a_pong;
+        };
+        auto take_b = [&]() -> bf16 * {
+            _lock_acquire(b_cons_lock);
+            is_b_ping = !is_b_ping;
+            return is_b_ping ? b_ping : b_pong;
+        };
+
         // RTPs: L_begin_buffer[0] = L_valid (real rows; q / K / V rows past it are zero padding), L_chunks_buffer[0] = rounds of
         // rows_per_round query rows, window_size_buffer[0] = W (query q sees keys k with |k - q| <= W and k < L_valid)
         int i = 0;
@@ -74,7 +96,23 @@ extern "C" {
             }
             zero_vectorized<float, halves * lq * dh>(y);
 
-            _lock_acquire(q_cons_lock);
+            // q: each port carries its head's 8 cores x 4 pieces, in slot order; keep this core's 4
+            for (int pi = 0; pi < q_pieces_per_port; pi++){
+                const bool mine = pi - q_first >= 0 && pi - q_first < q_pieces;
+                bf16 *qa = take_a();
+                if (mine && !q_port_b){
+                    copy_piece((uint8_t*)q + (pi - q_first) * piece_bytes, (const uint8_t*)qa);
+                }
+                _lock_release(a_prod_lock);
+                bf16 *qb = take_b();
+                if (mine && q_port_b){
+                    copy_piece((uint8_t*)q + (pi - q_first) * piece_bytes, (const uint8_t*)qb);
+                }
+                _lock_release(b_prod_lock);
+            }
+
+            // the RTPs are read only once data has arrived: the host writes them before it streams, but the core may start
+            // (and would see stale values) before then
             const int L_valid = L_begin_buffer[0];
             const int L_padded = L_chunks_buffer[0] * rows_per_round;
             const int window_size = window_size_buffer[0];
@@ -85,7 +123,7 @@ extern "C" {
             int kv_end = (pointer_block_q + rows_per_round + window_size + 127) & ~127;
             kv_end = kv_end < L_padded ? kv_end : L_padded;
             for (int h = 0; h < halves; h++){
-                pointer_block_inner_q[h] = pointer_block_q + row * 2 * rows_per_core + col * rows_per_core + h * lq;
+                pointer_block_inner_q[h] = pointer_block_q + slot * rows_per_core + h * lq;
             }
             // keys any of this core's rows can see
             const int core_k_lo = pointer_block_inner_q[0] - window_size;
@@ -96,11 +134,12 @@ extern "C" {
             for (int block_idx = 0; block_idx < kv_blocks; block_idx++){
                 const int block_k = pointer_block_k + block_idx * lk_block;
                 if (block_k + lk_block - 1 < core_k_lo || block_k > core_k_hi){
-                    // no key of the block is visible to this core: take its K tiles and V chunks without computing
+                    // no key of the block is visible to this core: take its K and V^T pieces without computing
                     for (int j = 0; j < 16; j++){
-                        _lock_acquire(in_cons_lock);
-                        is_in_ping = !is_in_ping;
-                        _lock_release(in_prod_lock);
+                        take_a();
+                        _lock_release(a_prod_lock);
+                        take_b();
+                        _lock_release(b_prod_lock);
                     }
                     continue;
                 }
@@ -110,15 +149,17 @@ extern "C" {
                         aie::store_v(m + h * lq * lk + j * lk, m_vec);
                     }
                 }
+                // K tile j: dh 0 .. 127 on port a, 128 .. 255 on port b
                 for (int j = 0; j < 8; j++){
                     const int k_cur = block_k + j * lk;
-                    _lock_acquire(in_cons_lock);
-                    is_in_ping = !is_in_ping;
-                    bf16 *k = is_in_ping ? in_ping : in_pong;
+                    bf16 *k0 = take_a();
+                    bf16 *k1 = take_b();
                     for (int h = 0; h < halves; h++){
-                        _attn_qk_bfp16(s + h * lq * lk_block + j * lq * lk, (const bfp16ebs8*)((const uint8_t*)q + h * q_bfp_bytes), (const bfp16ebs8*)k);
+                        _attn_qk_bfp16(s + h * lq * lk_block + j * lq * lk, (const bfp16ebs8*)((const uint8_t*)q + h * q_bfp_bytes),
+                                       (const bfp16ebs8*)k0, (const bfp16ebs8*)k1);
                     }
-                    _lock_release(in_prod_lock);
+                    _lock_release(a_prod_lock);
+                    _lock_release(b_prod_lock);
                     for (int h = 0; h < halves; h++){
                         apply_mask_and_get_max(s + h * lq * lk_block + j * lq * lk, m + h * lq * lk, pointer_block_inner_q[h], window_size, k_cur, L_valid);
                     }
@@ -145,19 +186,20 @@ extern "C" {
                     }
                 }
                 convert_p_bfp16(s);
+                // V^T piece j: dh blocks 2 j, 2 j + 1 on port a, dh / 16 + 2 j, dh / 16 + 2 j + 1 on port b
                 for (int j = 0; j < 8; j++){
-                    _lock_acquire(in_cons_lock);
-                    is_in_ping = !is_in_ping;
-                    bf16 *v = is_in_ping ? in_ping : in_pong;
-                    _attn_pv_chunk(y, (const bfp16ebs8*)s, (const bfp16ebs8*)v, j);
-                    _lock_release(in_prod_lock);
+                    bf16 *v0 = take_a();
+                    _attn_pv_pair(y, (const bfp16ebs8*)s, (const bfp16ebs8*)v0, 2 * j);
+                    _lock_release(a_prod_lock);
+                    bf16 *v1 = take_b();
+                    _attn_pv_pair(y, (const bfp16ebs8*)s, (const bfp16ebs8*)v1, dh / 16 + 2 * j);
+                    _lock_release(b_prod_lock);
                 }
                 for (int h = 0; h < halves; h++){
                     aie::store_v(prev_m_local[h], aie::load_v<lq>(new_m_local[h]));
                 }
                 first = false;
             }
-            _lock_release(q_prod_lock);
             for (int h = 0; h < halves; h++){
                 aie::vector<float, lq> l_vec = aie::inv(aie::load_v<lq>(l[h]));
                 aie::accum<accfloat, lq> l_acc;

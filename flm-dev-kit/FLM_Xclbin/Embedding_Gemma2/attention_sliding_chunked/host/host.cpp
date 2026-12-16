@@ -72,8 +72,9 @@ static void bfp16_fake_quant(bf16* v, size_t stride) {
 
 // The kernel's inputs (all tiles 8 x 8, 72 bytes, rows of 16 = 2 tiles stacked):
 //   q    [head][L/16][dh/8][2][72]      a tile row = 8 dh of one query row
-//   K    [kv head][MAX_L/16][dh/8][2][72]  a tile row = 8 dh of one key
-//   V^T  [kv head][MAX_L/16][dh/8][2][72]  a tile row = 8 keys of one dh column
+//   kv   [kv head][MAX_L/128][16 slots][4608]
+//        slot j < 8:   K of keys 16 j .. 16 j + 15, [dh/8][2][72], a tile row = 8 dh of one key
+//        slot 8 + j:   V^T dh blocks 2 j, 2 j + 1 | 16 + 2 j, 17 + 2 j, a tile row = 8 keys of one dh column
 static void gen_mha_bfp16_layout(uint8_t* q_out, uint8_t* kv_out, const bf16* q, const bf16* kv, int L, int MAX_L, size_t kv_cache_size) {
     const int DQ = Heads * DH;
     const int DKV = KV_heads * DH;
@@ -84,21 +85,27 @@ static void gen_mha_bfp16_layout(uint8_t* q_out, uint8_t* kv_out, const bf16* q,
             for (int kb = 0; kb < DH / 8; kb++)
                 bfp16_block(q_out + (size_t)h * L * row_bytes + (((size_t)(r / 16) * (DH / 8) + kb) * 2 + (r % 16) / 8) * 72 + (r % 8) * 9,
                             q + (size_t)r * DQ + h * DH + kb * 8, 1);
+    // kv: per kv head and 128-key block, 16 slots of 4608 B (seq_gen.hpp): slots 0 .. 7 the K tiles, slot 8 + j V^T dh blocks
+    // 2 j, 2 j + 1 then 16 + 2 j, 17 + 2 j (each half [key tile][V00 V01 V10 V11], see attn_kernel.h)
     const bf16* v = kv + kv_cache_size / 2;
-    uint8_t* v_out = kv_out + (size_t)KV_heads * MAX_L * row_bytes;
+    const size_t block_bytes = 128 * 2 * row_bytes;
     #pragma omp parallel for collapse(2)
     for (int h = 0; h < KV_heads; h++)
         for (int t = 0; t < MAX_L; t++)
             for (int kb = 0; kb < DH / 8; kb++)
-                bfp16_block(kv_out + (size_t)h * MAX_L * row_bytes + (((size_t)(t / 16) * (DH / 8) + kb) * 2 + (t % 16) / 8) * 72 + (t % 8) * 9,
+                bfp16_block(kv_out + (size_t)h * MAX_L * 2 * row_bytes + (size_t)(t / 128) * block_bytes + (size_t)((t % 128) / 16) * 4608
+                                + (kb * 2 + (t % 16) / 8) * 72 + (t % 8) * 9,
                             kv + (size_t)t * DKV + h * DH + kb * 8, 1);
     #pragma omp parallel for collapse(2)
     for (int h = 0; h < KV_heads; h++)
         for (int t = 0; t < MAX_L; t += 8)
-            for (int d = 0; d < DH; d++)
-                // chunk-major: per 128-key block, 8 chunks of 4 dh blocks, [pair][key tile][V00 V01 V10 V11] (see attn_kernel.h)
-                bfp16_block(v_out + (size_t)h * MAX_L * row_bytes + ((size_t)(t / 128) * 512 + (size_t)((d / 8) / 4) * 64 + (size_t)(((d / 8) % 4) / 2) * 32 + (size_t)((t % 128) / 16) * 4 + (size_t)((d / 8) % 2) * 2 + (t % 16) / 8) * 72 + (d % 8) * 9,
+            for (int d = 0; d < DH; d++) {
+                const int db = d / 8, piece = db / 2;
+                const int inner = ((t % 128) / 16) * 4 + (db % 2) * 2 + (t % 16) / 8;
+                bfp16_block(kv_out + (size_t)h * MAX_L * 2 * row_bytes + (size_t)(t / 128) * block_bytes + (size_t)(8 + piece % 8) * 4608
+                                + (piece / 8) * 2304 + inner * 72 + (d % 8) * 9,
                             v + (size_t)t * DKV + h * DH + d, DKV);
+            }
 }
 
 // fp32 attention for one query row of one head; keys max(0, pos - W) .. min(L_valid - 1, pos + W).
