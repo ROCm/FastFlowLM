@@ -102,9 +102,12 @@ struct eg2_launch {
     std::vector<std::string> names = {"cold_mm", "mm_then_attn", "attn_then_mm"};
     /// @brief prefix of the instance's environment switches: <env>_NO_SWITCH, <env>_SWITCH_DIR
     std::string env = "EMBEDDING_GEMMA2";
+    /// @brief switches loaded when the file has them (an older file without them still loads; see has())
+    std::vector<std::string> optional;
 
     eg2_launch() = default;
-    eg2_launch(std::vector<std::string> n, std::string e) : names(std::move(n)), env(std::move(e)) {}
+    eg2_launch(std::vector<std::string> n, std::string e, std::vector<std::string> o = {})
+        : names(std::move(n)), env(std::move(e)), optional(std::move(o)) {}
 
 #if !defined(FLM_USE_HRX)
     struct Sw {
@@ -131,7 +134,8 @@ struct eg2_launch {
     /// @brief one switch: aiebu ELF of the instruction stream, an ext kernel in the mm context, the packet BO
     void _add(const std::string& name, int arg, const char* txn, size_t txn_size, const char* pkt, size_t pkt_size,
               xrt::device* dev, xrt::hw_context* ctx, const std::string& kernel_name) {
-        if (std::find(names.begin(), names.end(), name) == names.end()) return;
+        if (std::find(names.begin(), names.end(), name) == names.end() &&
+            std::find(optional.begin(), optional.end(), name) == optional.end()) return;
         void* elf_buf = nullptr;
         const int elf_size = aiebu_assembler_get_elf(aiebu_assembler_buffer_type_blob_instr_transaction, txn, txn_size,
                                                      nullptr, 0, &elf_buf, nullptr, 0, "", "", nullptr, 0);
@@ -202,6 +206,9 @@ struct eg2_launch {
         }
         _finish(path);
     }
+
+    /// @brief whether the switches are on and the file had switch `name` (required or optional)
+    bool has(const std::string& name) const { return ready && sw.count(name) != 0; }
 
     /// @brief one switch as a run, not started
     xrt::run make_run(const std::string& name) {

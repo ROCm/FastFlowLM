@@ -46,12 +46,13 @@ build_one mm $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" MODEL_
 # the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
 python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"
 build_one attn Embedding_Gemma2/attention_sliding_chunked attn_aie.py "" ""
+build_one gattn Embedding_Gemma2/attention_global_mqa attn_aie.py "" ""
 
-python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" attn="$WORK/attn"
+python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" attn="$WORK/attn" gattn="$WORK/gattn"
 
 # The switch generator needs no NPU and no XRT. Only the switches the engine takes (eg2_launch.hpp names).
 ${CXX:-g++} -std=c++20 -O2 -Wall -I "$LL/include" -I "$X/../FLM_DLL/include" "$HERE/switch_files.cpp" -o "$WORK/switch_files"
-"$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps mm,attn --pairs mm:attn,attn:mm --file eg2.switches
+"$WORK/switch_files" --package "$WORK/pkg" --out "$OUT" --apps mm,attn,gattn --pairs mm:attn,attn:mm,mm:gattn,gattn:mm --file eg2.switches
 
 # The base xclbin the switches were built against (the engine's mm context is this unit's xclbin).
 cp "$WORK/mm/mm.xclbin" "$OUT/eg2_switches_base.xclbin"

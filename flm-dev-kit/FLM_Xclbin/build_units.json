@@ -73,6 +73,12 @@
         "xclbins-Embedding_Gemma_mv"
       ]
     },
+    "Embedding_Gemma2/attention_global_mqa": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Embedding_Gemma2_attention_global_mqa"
+      ]
+    },
     "Embedding_Gemma2/attention_sliding_chunked": {
       "model_types": [],
       "artifacts": [

@@ -17,6 +17,7 @@
 #include "models/embedding_gemma2/embedding_gemma2_npu.hpp"
 #include "eg2_acc16.hpp"
 #include "eg2_audio.hpp"
+#include "eg2_global.hpp"
 #include "eg2_host.hpp"
 #include "eg2_launch.hpp"
 #include "eg2_swa.hpp"
@@ -66,7 +67,9 @@ struct embedding_gemma2_npu::Impl {
     npu_app bo_maker;
     npu_app_manager* swa_mgr = nullptr;  // sliding attention (nullptr: the matmul path; mm_mgr: a guest)
     npu_app swa_bo_maker;
-    eg2_launch ll{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "EMBEDDING_GEMMA2"};
+    eg2_launch ll{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "EMBEDDING_GEMMA2", {"mm_then_gattn", "gattn_then_mm"}};
+    npu_app_manager* gattn_mgr = nullptr; // global attention (nullptr: the matmul path; mm_mgr: a guest)
+    npu_app gattn_bo_maker;
 
     struct layer {
         bool global = false;
@@ -89,6 +92,8 @@ struct embedding_gemma2_npu::Impl {
     buffer<bf16> ys, yo;                // scores, O^T
     buffer<uint8_t> aq, akv;            // sliding attention: q, K then V^T bfp16 tiles (eg2_swa layouts)
     buffer<bf16> ao;                    // and its o
+    buffer<uint8_t> gq, gkv;            // global attention: q, K then V^T bfp16 tiles (eg2_global layouts)
+    buffer<bf16> go;                    // and its o
 
     // host
     std::vector<float> X;               // residual fp32 [rows][512]
@@ -104,6 +109,7 @@ struct embedding_gemma2_npu::Impl {
     std::map<std::tuple<int, uint32_t, uint32_t>, npu_app> chunk_apps;   // (kind, first row, rows)
     uint32_t chunk_rows = 1024;         // the layers' pipeline chunk (a multiple of 512; 0: the whole pass)
     std::map<uint32_t, npu_app> swa_apps;   // by the real rows
+    std::map<uint32_t, npu_app> gattn_apps; // by the real rows
     stage_timer T;
 
     // the media towers (the gemma4-it e4b kernels): built when the package names their weights
@@ -150,6 +156,18 @@ struct embedding_gemma2_npu::Impl {
             }
             swa_bo_maker = swa_mgr->create_app();
         }
+        const char* gm = std::getenv("EMBEDDING_GEMMA2_GLOBAL_MM");
+        if (!(gm && gm[0] == '1')) {
+            // the fused global attention: a guest in mm's context when eg2.switches has its switches, else its own
+            // context (attn_global.xclbin), else (no xclbin) the matmul path
+            const std::string gx = utils::path_join(d, "attn_global.xclbin");
+#if !defined(FLM_USE_HRX)
+            if (swa_mgr == mm_mgr && ll.has("mm_then_gattn") && ll.has("gattn_then_mm")) gattn_mgr = mm_mgr;
+            else
+#endif
+            if (std::filesystem::exists(gx)) gattn_mgr = npu->register_xclbin(gx);
+            if (gattn_mgr) gattn_bo_maker = gattn_mgr->create_app();
+        }
         if (const char* e = std::getenv("EMBEDDING_GEMMA2_NO_GROUP")) eg2_acc16::group_rounds = e[0] != '1';
         if (const char* e = std::getenv("EMBEDDING_GEMMA2_HOST_ATTN")) host_attn = e[0] == '1';
         if (const char* e = std::getenv("EMBEDDING_GEMMA2_CHUNK")) chunk_rows = (uint32_t)std::atoi(e) / 512 * 512;
@@ -177,6 +195,11 @@ struct embedding_gemma2_npu::Impl {
             aq = swa_bo_maker.create_bo_buffer<uint8_t>(eg2_swa::q_bytes((int)c));
             akv = swa_bo_maker.create_bo_buffer<uint8_t>(eg2_swa::kv_bytes((int)c));
             ao = swa_bo_maker.create_bo_buffer<bf16>(c * NH * DH_S);
+        }
+        if (gattn_mgr) {
+            gq = gattn_bo_maker.create_bo_buffer<uint8_t>(eg2_global::q_bytes((int)c));
+            gkv = gattn_bo_maker.create_bo_buffer<uint8_t>(eg2_global::kv_bytes((int)c));
+            go = gattn_bo_maker.create_bo_buffer<bf16>(c * NH * DH_G);
         }
         X.assign(c * D, 0.0f);
         H.assign(c * NH * DH_G, 0);
@@ -435,6 +458,35 @@ struct embedding_gemma2_npu::Impl {
         }
         ao.sync_range_from_device_exact(0, n * qrow * 2);
         T.tick("att_swa");
+    }
+
+    /// global layer, fused attention: gq / gkv (rows 0 .. padded(n), zero from n, written by the caller) -> go
+    void global_attention(uint32_t n) {
+        const int Lp = eg2_global::padded((int)n);
+        gq.sync_range_to_device_exact(0, eg2_global::q_bytes(Lp));
+        gkv.sync_range_to_device_exact(0, eg2_global::kv_bytes(Lp));
+        T.tick("att_pack");
+        auto it = gattn_apps.find(n);
+        if (it == gattn_apps.end()) {
+            if (gattn_apps.size() >= 32) gattn_apps.clear();
+            it = gattn_apps.emplace(n, gattn_mgr->create_app()).first;
+            eg2_global::gen_seq(it->second.seq(), (int)n, Lp);
+        }
+#if !defined(FLM_USE_HRX)
+        if (gattn_mgr == mm_mgr) {   // cold_mm, mm_then_gattn, the attention, gattn_then_mm: one submission
+            std::vector<eg2_launch::hop> hops(1);
+            hops[0].to = "mm_then_gattn";
+            hops[0].runs.push_back(it->second.create_run(go, gq, gkv));
+            ll.window(mm_mgr, hops, "gattn_then_mm");
+        } else
+#endif
+        {
+            auto run = it->second.create_run(go, gq, gkv);
+            run.start();
+            flm::npu::wait_for_completion(run, "embedding_gemma2 global attention");
+        }
+        go.sync_range_from_device_exact(0, (size_t)n * NH * DH_G * 2);
+        T.tick("att_global");
     }
 
     /// H = bf16(w * norm(X)) (w nullptr: X as it is) of the real rows r0 .. re, then the x of Din 512 of rows
@@ -697,8 +749,9 @@ struct embedding_gemma2_npu::Impl {
             const uint32_t DQ = NH * dh, DK = nkv * dh, W = DQ + 2 * DK;
             const rope_table& rt = Y->global ? rope_g : rope_s;
             const bool swa = !Y->global && swa_mgr && !host_attn;
-            const int Lp = eg2_swa::padded(n);
-            if (!swa) {
+            const bool gl = Y->global && gattn_mgr && !host_attn;
+            const int Lp = gl ? eg2_global::padded(n) : eg2_swa::padded(n);
+            if (!swa && !gl) {
                 Q.resize((size_t)n * DQ);
                 K.resize((size_t)n * DK);
                 V.resize((size_t)n * DK);
@@ -740,6 +793,38 @@ struct embedding_gemma2_npu::Impl {
                                 });
                         }
                     }
+                } else if (gl) {
+                    // the same for the global attention's q / K / V^T (one kv head)
+                    uint8_t* qb = gq.data();
+                    uint8_t* kvb = gkv.data();
+                    #pragma omp parallel num_threads(nt)
+                    {
+                        std::vector<float> f(dh), v((size_t)8 * DK);
+                        #pragma omp for schedule(static)
+                        for (int g = (int)r0 / 8; g < (int)std::min<uint32_t>(r1, (uint32_t)Lp) / 8; g++) {
+                            for (int j = 0; j < 8; j++) {
+                                const int r = g * 8 + j;
+                                if (r >= n) {
+                                    for (uint32_t h = 0; h < NH; h++) eg2_global::encode_q(qb, r, (int)h, nullptr);
+                                    eg2_global::encode_k(kvb, r, nullptr);
+                                    continue;
+                                }
+                                const uint16_t* y = u16p(y_wide.data()) + (size_t)r * W;
+                                const float* cs = &rt.cs[(size_t)r * dh / 2];
+                                const float* sn = &rt.sn[(size_t)r * dh / 2];
+                                for (uint32_t h = 0; h < NH; h++) {
+                                    norm_rope_head(f.data(), y + h * dh, Y->q_norm.data(), cs, sn, (int)dh, eps);
+                                    eg2_global::encode_q(qb, r, (int)h, f.data());
+                                }
+                                norm_rope_head(f.data(), y + DQ, Y->k_norm.data(), cs, sn, (int)dh, eps);
+                                eg2_global::encode_k(kvb, r, f.data());
+                                norm_rope_head(&v[(size_t)j * DK], y + DQ + DK, nullptr, nullptr, nullptr, (int)dh, eps);
+                            }
+                            eg2_global::encode_vt(kvb, Lp, g * 8, [&](int j) -> const float* {
+                                return g * 8 + j < n ? &v[(size_t)j * DK] : nullptr;
+                            });
+                        }
+                    }
                 } else {
                     #pragma omp parallel for num_threads(nt) schedule(static)
                     for (int r = (int)r0; r < (int)re; r++) {
@@ -758,6 +843,8 @@ struct embedding_gemma2_npu::Impl {
             T.tick("qkv_norm_rope");
             if (swa) {
                 swa_attention((uint32_t)n);
+            } else if (gl) {
+                global_attention((uint32_t)n);
             } else if (host_attn) {
                 attention(H.data(), Q.data(), K.data(), V.data(), n, (int)NH, (int)nkv, (int)dh, Y->global ? -1 : WINDOW, nt);
                 T.tick(Y->global ? "attn_global" : "attn_sliding");
@@ -767,7 +854,7 @@ struct embedding_gemma2_npu::Impl {
 
             // o, then the MLP, then the per-layer input: gelu(h W_gate^T) * ple[:, l] -> W_proj (its norm and the
             // layer scalar in the next layer's first stage)
-            const uint16_t* att = swa ? u16p(ao.data()) : nullptr;
+            const uint16_t* att = swa ? u16p(ao.data()) : gl ? u16p(go.data()) : nullptr;
             stage([&](uint32_t r0, uint32_t re, uint32_t r1) { pack(xo, r0, re, r1, DQ, nt, att); },
                   [&](size_t c) { launch(c, Y->global ? MM_O_G : MM_O_S, y_d, xo, Y->w_o); });
             T.tick("o");
