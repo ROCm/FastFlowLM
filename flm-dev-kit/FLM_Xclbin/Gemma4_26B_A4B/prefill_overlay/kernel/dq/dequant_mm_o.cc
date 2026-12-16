@@ -46,7 +46,8 @@ extern "C" {
                     is_qw_ping = !is_qw_ping;
                     uint8* qw_using = is_qw_ping ? qw_ping : qw_pong;
                     uint8* w_slice = p == 0 ? w_s0 : w_s1;
-                    _Q4_K_bfp16_relaid((bfp16ebs8*)(w_slice + 1 * W_REGION_BYTES), qw_using, 16);
+                    static_assert(Q4_META_BYTES <= XC2_BYTES);
+                    _Q4_K_bfp16_relaid((bfp16ebs8*)(w_slice + 1 * W_REGION_BYTES), qw_using, 16, (bf16*)xc);
                     _down_lock_release(qw_prod_lock, 1);
                 }
 
