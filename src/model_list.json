@@ -1028,10 +1028,10 @@
                 "supported_platforms": ["aie2p", "npu3"],
                 "platform_sources": {
                     "npu3": {
-                        "name": "Qwen3.5-2B-dev04",
-                        "model_info_key": "qwen3.5:2b-dev04",
-                        "url": "https://huggingface.co/FastFlowLM/Qwen3.5-2B-NPU2/resolve/aie_next",
-                        "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-2B-NPU2/tree/aie_next",
+                        "name": "Qwen3.5-2B-NPU3",
+                        "model_info_key": "qwen3.5:2b-npu3",
+                        "url": "https://huggingface.co/FastFlowLM/Qwen3.5-2B-NPU3/resolve/main",
+                        "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-2B-NPU3/tree/main",
                         "ms_url": null,
                         "size": 2185330196
                     }
@@ -1073,10 +1073,10 @@
                 "supported_platforms": ["aie2p", "npu3"],
                 "platform_sources": {
                     "npu3": {
-                        "name": "Qwen3.5-4B-dev04",
-                        "model_info_key": "qwen3.5:4b-dev04",
-                        "url": "https://huggingface.co/FastFlowLM/Qwen3.5-4B-NPU2/resolve/aie_next",
-                        "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-4B-NPU2/tree/aie_next",
+                        "name": "Qwen3.5-4B-NPU3",
+                        "model_info_key": "qwen3.5:4b-npu3",
+                        "url": "https://huggingface.co/FastFlowLM/Qwen3.5-4B-NPU3/resolve/main",
+                        "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-4B-NPU3/tree/main",
                         "ms_url": null,
                         "size": 3641842643
                     }
@@ -1386,10 +1386,10 @@
                 "supported_platforms": ["aie2p", "npu3"],
                 "platform_sources": {
                     "npu3": {
-                        "name": "Qwen3.6-35B-A3B-dev04",
-                        "model_info_key": "qwen3.6-moe:35b-a3b-dev04",
-                        "url": "https://huggingface.co/FastFlowLM/Qwen3.6-35B-A3B-NPU2/resolve/aie_next",
-                        "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.6-35B-A3B-NPU2/tree/aie_next",
+                        "name": "Qwen3.6-35B-A3B-NPU3",
+                        "model_info_key": "qwen3.6-moe:35b-a3b-npu3",
+                        "url": "https://huggingface.co/FastFlowLM/Qwen3.6-35B-A3B-NPU3/resolve/main",
+                        "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.6-35B-A3B-NPU3/tree/main",
                         "ms_url": null,
                         "size": 21780000000
                     }

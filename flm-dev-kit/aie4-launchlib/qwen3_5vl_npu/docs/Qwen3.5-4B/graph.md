@@ -288,7 +288,7 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
 - Family: qwen3.5
 - Tag: qwen3.5:4b
 - Library: libqwen3_5vl_npu_aie4.so (the base run's library; flm loads it on npu3 via flm_engine_create)
-- Model folder name (model_list name): Qwen3.5-4B-dev04
+- Model folder name (model_list name): Qwen3.5-4B-NPU3; images name: Qwen3.5-4B-dev04
 - Existing family in FastFlowLM: yes (`RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", ...)`; the base run
   added the aie4 library argument). Public header to match: `src/include/models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp`.
 - Sizes served by this one engine: 2B (base run) and 4B (this run), one library (request.md). The 2B must keep
@@ -307,7 +307,7 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
   `chat_template.jinja`; `model.q4nx` (text) and `vision_weight.q4nx` (vision tower). Folder:
   a local folder (`MODEL_DIR`) (request.md).
 - model_list (npu3): `qwen3.5.4b` gets `"npu3"` in supported_platforms and a `platform_sources.npu3`
-  entry (name Qwen3.5-4B-dev04, model_info_key `qwen3.5:4b-dev04`), `vlm: true` as the 2B's.
+  entry (name Qwen3.5-4B-NPU3, model_info_key `qwen3.5:4b-npu3`), `vlm: true` as the 2B's.
   FLM: default_context_length 32768, max_prefill_len 4096 (as the 2B).
 
 ## 13. Decisions (co-design)

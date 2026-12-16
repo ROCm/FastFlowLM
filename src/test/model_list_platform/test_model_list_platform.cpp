@@ -259,16 +259,16 @@ void test_npu3_offers_only_ported_flm_families() {
 
     // npu3 weights are their own revision, in their own folder; aie2p keeps its own
     const auto next_info = next.get_model_info("qwen3.5:4b").second;
-    TEST_REQUIRE(next_info.at("name") == "Qwen3.5-4B-dev04");
-    TEST_REQUIRE(next_info.at("model_info_key") == "qwen3.5:4b-dev04");
+    TEST_REQUIRE(next_info.at("name") == "Qwen3.5-4B-NPU3");
+    TEST_REQUIRE(next_info.at("model_info_key") == "qwen3.5:4b-npu3");
     TEST_REQUIRE(!next_info.contains("platform_sources"));
     const auto stock_info = open_catalog("aie2p", {"flm"}).get_model_info("qwen3.5:4b").second;
     TEST_REQUIRE(stock_info.at("name") == "Qwen3.5-4B-NPU2");
     TEST_REQUIRE(!stock_info.contains("platform_sources"));
     const auto moe_info = next.get_model_info("qwen3.6-moe:35b-a3b").second;
-    TEST_REQUIRE(moe_info.at("name") == "Qwen3.6-35B-A3B-dev04");
-    TEST_REQUIRE(moe_info.at("model_info_key") == "qwen3.6-moe:35b-a3b-dev04");
-    TEST_REQUIRE(moe_info.at("url").get<std::string>().find("/resolve/aie_next") != std::string::npos);
+    TEST_REQUIRE(moe_info.at("name") == "Qwen3.6-35B-A3B-NPU3");
+    TEST_REQUIRE(moe_info.at("model_info_key") == "qwen3.6-moe:35b-a3b-npu3");
+    TEST_REQUIRE(moe_info.at("url").get<std::string>().find("Qwen3.6-35B-A3B-NPU3/resolve/main") != std::string::npos);
     TEST_REQUIRE(!moe_info.contains("ms_url"));
     TEST_REQUIRE(!moe_info.contains("platform_sources"));
     const auto stock_moe_info = open_catalog("aie2p", {"flm"}).get_model_info("qwen3.6-moe:35b-a3b").second;

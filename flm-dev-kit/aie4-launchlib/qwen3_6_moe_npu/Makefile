@@ -33,7 +33,8 @@
 # xrt_coreutil.lib (xrtNPUfromDLL). launchlib writes the ELF itself (no aiebu).
 
 # FastFlowLM's names for this engine (flm looks for these). The images name keeps
-# -dev04 for now: it equals model_list's npu3 "name" (and engine_ops.hpp's kImagesName).
+# -dev04 for now: it equals engine_ops.hpp's kImagesName (model_list's npu3 "name",
+# the model folder, is Qwen3.6-35B-A3B-NPU3).
 LIB_NAME := qwen3_6_moe_npu_aie4
 IMAGES := Qwen3.6-35B-A3B-dev04
 

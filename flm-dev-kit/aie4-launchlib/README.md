@@ -41,14 +41,16 @@ FastFlowLM's `src/include`, at the same path (`npu_utils/aie4/`, `q4nx/aie4/`,
 ## Names
 
 aie4 is the NPU generation, npu3 its device name in mlir-aie (`AIEDevice.npu3`) and
-flm's platform id. The images folders keep their `-dev04` names for now: they equal
-`src/model_list.json`'s npu3 names, and the engines have them built in (`IMAGES_<size>` in
-`qwen3_5vl_npu/Makefile`, `kImagesName` in `qwen3_6_moe_npu/engine_ops.hpp`). flm finds what it loads by these names:
+flm's platform id. The images folders keep their `-dev04` names for now: the engines have
+them built in (`IMAGES_<size>` in `qwen3_5vl_npu/Makefile`, `kImagesName` in
+`qwen3_6_moe_npu/engine_ops.hpp`). The model folders (`src/model_list.json`'s npu3 `name`)
+are named after their Hugging Face repos instead. flm finds what it loads by these names:
 
 | What | Name flm uses |
 |---|---|
 | engine libraries | `qwen3_5vl_npu_aie4.dll` / `libqwen3_5vl_npu_aie4.so`, `qwen3_6_moe_npu_aie4.dll` / `libqwen3_6_moe_npu_aie4.so` (in `src/lib/xrt/`) |
 | images folders | `src/xclbins/images/Qwen3.5-2B-dev04/`, `Qwen3.5-4B-dev04/`, `Qwen3.6-35B-A3B-dev04/` |
+| model folders | `Qwen3.5-2B-NPU3`, `Qwen3.5-4B-NPU3`, `Qwen3.6-35B-A3B-NPU3` (the FastFlowLM/<name> Hugging Face repos) |
 | model_list platform | `npu3` |
 
 ## 1. Set up the toolchain (Linux)
