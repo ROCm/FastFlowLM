@@ -44,6 +44,12 @@ gemma4_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, g
 
     this->sequence = std::make_unique<gemma4_moe_npu_sequence>(desc, MAX_L);
 
+    // the image encoder registers its three xclbins when the vision weights are there
+    is_vlm = config.get<bool>("is_vlm", false);
+    if (is_vlm){
+        image_encoder = std::make_unique<gemma4_moe_vision::Gemma4Moe_ImageEncoder>(this->config, npu);
+    }
+
     layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
     this->global_layer = layer_app_manager->create_app();
     this->swa_layer = layer_app_manager->create_app();
@@ -251,8 +257,48 @@ void gemma4_moe_npu::Impl::_prewarm(){
     this->_prefill_batched(ids);
 }
 
+std::vector<bf16> gemma4_moe_npu::Impl::_encode_images(const std::vector<int>& ids, void* payload){
+    if (payload == nullptr) return {};
+    const gemma4e_multi_modal_payload_t* mm = static_cast<const gemma4e_multi_modal_payload_t*>(payload);
+    if (mm->audio_payload.num_audios > 0){
+        throw std::runtime_error("gemma4_moe: audio input is not supported by this model");
+    }
+    const gemma4e_image_payload_t& img = mm->image_payload;
+    if (img.num_images == 0) return {};
+    if (!is_vlm || !image_encoder){
+        throw std::runtime_error("gemma4_moe: the prompt has images but the vision model is not loaded");
+    }
+    if (img.num_soft_tokens_per_image.size() < img.num_images){
+        throw std::runtime_error("gemma4_moe: image payload has fewer soft token counts than images");
+    }
+    size_t want = 0;
+    for (unsigned i = 0; i < img.num_images; i++) want += img.num_soft_tokens_per_image[i];
+    const size_t have = (size_t)std::count(ids.begin(), ids.end(), image_token_id);
+    if (have != want){
+        throw std::runtime_error("gemma4_moe: " + std::to_string(have) + " image tokens in the prompt for "
+                                 + std::to_string(want) + " image soft tokens");
+    }
+    if (image_encoder->out_dim() != D){
+        throw std::runtime_error("gemma4_moe: vision output size " + std::to_string(image_encoder->out_dim())
+                                 + " != hidden size " + std::to_string(D));
+    }
+    std::vector<bf16> rows = image_encoder->encode(img);
+    // FLM_GEMMA4_MOE_VISION_DUMP=<file>: write the encoder output (bf16 [tokens][D]) and its timing (tools)
+    static const char* dump = std::getenv("FLM_GEMMA4_MOE_VISION_DUMP");
+    if (dump != nullptr && dump[0] != '\0'){
+        FILE* f = std::fopen(dump, "wb");
+        if (f != nullptr){
+            std::fwrite(rows.data(), sizeof(bf16), rows.size(), f);
+            std::fclose(f);
+        }
+        const gemma4_moe_vision::encode_times& t = image_encoder->last_times();
+        std::fprintf(stderr, "vision_ms,%.1f,tokens,%zu,prep,%.1f,patch,%.1f,layers,%.1f,npu_wait,%.1f,pool_proj,%.1f\n",
+                     t.total, want, t.prep, t.patch, t.layers, t.npu_wait, t.pool_proj);
+    }
+    return rows;
+}
+
 buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void* payload){
-    (void)payload;
     const int L_in = (int)ids.size();
     const int* tokens = ids.data();
     if (L_in == 0){
@@ -265,6 +311,10 @@ buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void*
                                  + " exceeds the maximum context length of " + std::to_string(this->MAX_L));
     }
     const int chunk = prefill_chunk();
+    // the image soft tokens' rows in prompt order, encoded before the prefill xclbins take the array
+    const std::vector<bf16> image_rows = this->_encode_images(ids, payload);
+    const bf16* image_row = image_rows.data();
+    int image_block = -1;  // block of the current image run (bidirectional within it on the sliding layers)
     gemma4_moe_prefill_context& ctx = this->_prefill_context();
     // decode ran on the layer xclbin since the last prefill: the overlay configures the array again
     this->prefill_overlay->invalidate();
@@ -278,18 +328,47 @@ buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void*
     std::vector<bf16> xs;
     int pos = this->current_context_length;
 
-    for (int c0 = 0; c0 < L_in; c0 += chunk){
-        const int Lc = std::min(chunk, L_in - c0);
+    std::vector<int> blk;
+    for (int c0 = 0; c0 < L_in; ){
+        int Lc = std::min(chunk, L_in - c0);
+        if (!image_rows.empty()){
+            // an image block never spans two chunks: end the chunk before a cut run of image
+            // tokens, or (a run longer than the chunk) extend the chunk to the end of the run
+            int end = c0 + Lc;
+            if (end < L_in && tokens[end] == image_token_id && tokens[end - 1] == image_token_id){
+                int s = end;
+                while (s > c0 && tokens[s - 1] == image_token_id) s--;
+                if (s > c0){
+                    end = s;
+                } else {
+                    while (end < L_in && tokens[end] == image_token_id) end++;
+                }
+            }
+            Lc = end - c0;
+        }
         xs.resize((size_t)Lc * D);
+        blk.assign(Lc, -1);
+        bool has_image = false;
         for (int i = 0; i < Lc; i++){
-            vdtype e = this->embedding->forward(tokens[c0 + i]);
+            const int t = tokens[c0 + i];
             bf16* dst = xs.data() + (size_t)i * D;
+            if (!image_rows.empty() && t == image_token_id){
+                // image soft tokens enter unscaled (masked_scatter of the vision embeddings)
+                if (c0 + i == 0 || tokens[c0 + i - 1] != image_token_id) image_block++;
+                memcpy(dst, image_row, (size_t)D * sizeof(bf16));
+                image_row += D;
+                blk[i] = image_block;
+                has_image = true;
+                continue;
+            }
+            vdtype e = this->embedding->forward(t);
             for (int d = 0; d < D; d++){
                 dst[d] = bf16((float)e[d] * embed_scale);
             }
         }
-        ctx.forward(xs.data(), Lc, pos, layers, (uint32_t)this->MAX_L);
+        ctx.forward(xs.data(), Lc, pos, layers, (uint32_t)this->MAX_L, has_image ? blk.data() : nullptr);
         pos += Lc;
+        c0 += Lc;
     }
 
     // the last token's hidden state into x for the lm head; x[D, D_PAD) stays zero
@@ -311,7 +390,12 @@ buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void*
 /// @param ids the prompt tokens to append to the current context
 /// @return the logits of the last token
 buffer<bf16> gemma4_moe_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void* payload){
-    (void)payload;
+    if (payload != nullptr){
+        const gemma4e_multi_modal_payload_t* mm = static_cast<const gemma4e_multi_modal_payload_t*>(payload);
+        if (mm->image_payload.num_images > 0 || mm->audio_payload.num_audios > 0){
+            throw std::runtime_error("gemma4_moe: GEMMA4_MOE_PREFILL_MV does not take images");
+        }
+    }
     const int L_in = (int)ids.size();
     const int* tokens = ids.data();
 
@@ -517,6 +601,10 @@ void gemma4_moe_npu::Impl::load_weights(Q4NX& q4nx){
     DEBUG_BLOCK(1,
     header_print("info", "Finished loading all layer weights");
     )
+    if (is_vlm){
+        SafeTensors vision_weights(config.get<std::string>("vision_model_weight", ""));
+        this->image_encoder->init_weights(vision_weights);
+    }
     this->_prewarm();
     this->clear_context();
 }
