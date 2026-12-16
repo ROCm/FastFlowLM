@@ -47,12 +47,15 @@ class ModelArch(IntEnum):
     D1_OMNI = auto()
     D1_LFM2 = auto()
     GEMMA4_MTP = auto()
+    QWEN3_TTS = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
     # Confucius4-R2T2 (Qwen3-ASR): Youdao's GGUF reports architecture qwen3vl and a meaningless general.name, so select it
     # with -f qwen3-asr. It must stay ahead of the "qwen3" entries: -f matching is by prefix.
     ModelArch.QWEN3_ASR: ["qwen3-asr", "qwen3asr", "confucius4-r2t2", "r2t2"],
+    # Qwen3-TTS: a GGUF made with load_safetensor_to_gguf.py (HF names); select it with -f qwen3-tts. Also ahead of "qwen3".
+    ModelArch.QWEN3_TTS: ["qwen3-tts", "qwen3tts", "qwen3_tts"],
     # Qwen3.8 reports general.architecture = "qwen35", so it is recognised by
     # general.basename ("Qwen3.8") instead -- keep it ahead of the "qwen3" entry,
     # which "qwen3.8" also prefix-matches.
@@ -156,4 +159,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
     ModelArch.QWEN4_A3B: "qwen4_a3b.json",
     ModelArch.GEMMA4_MTP: "gemma4_mtp.json",
+    ModelArch.QWEN3_TTS: "qwen3_tts.json",
 }

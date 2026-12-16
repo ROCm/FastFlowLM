@@ -196,6 +196,25 @@ dev clips per language (6 for calibration, 1 held out), `collect --clips CAL --m
 greedy, language forced; about 5 minutes a part), and `merge --clips CAL --parts 6 --out CAL/H.safetensors` averages
 the parts. Keep 6 parts and 8 threads to get the same `H`.
 
+## Qwen3-TTS-12Hz-1.7B (`-f qwen3-tts`, CustomVoice and Base)
+
+There is no llama.cpp GGUF step: copy the HF `model.safetensors` into a GGUF with `load_safetensor_to_gguf.py` (HF names,
+BF16 bytes unchanged), then convert twice:
+
+```shell
+python load_safetensor_to_gguf.py $SRC/model.safetensors tts-BF16.gguf --arch qwen3_tts
+python convert.py -f qwen3-tts -t language -i tts-BF16.gguf -o $PKG    # model.q4nx
+python convert.py -f qwen3-tts -t npu_q41  -i tts-BF16.gguf -o $PKG    # npu_q41.q4nx
+```
+
+The talker uses the R2T2 mixed decode build: `npu_q41.q4nx` holds its q / k / o / gate / up in Q4_1 (`q4nx/q41_npu.py`,
+`--q41-calib` works as for Qwen3-ASR), `model.q4nx` holds v / down and the codec head (`lm_head.weight`) in Q8_0. The code
+predictor (layers and its 15 heads) is Q8_0; norms, embedding tables and Base's `speaker_encoder.*` stay BF16. Two folds,
+in float64 and rounded once to bf16: `model.text_embedding.weight` is the text table with `text_projection` applied, and
+`code_predictor.input_embedding.<g>.weight` is the table of code group g (0 = `model.codec_embedding`) with
+`small_to_mtp_projection` applied. Every tensor of the source must be used, or the conversion stops. The codec decoder
+(`speech_tokenizer/`) is not converted.
+
 
 ## Step-by-Step Converting and Registering Custom FLM Models
 

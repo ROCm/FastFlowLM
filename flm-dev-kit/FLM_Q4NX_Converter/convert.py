@@ -74,7 +74,7 @@ def main():
                         help='Qwen4-35B-A3B only: the Q8_0 GGUF holding the n-gram embedding table. It is not copied; '
                              'model.q4nx records its file name, row size and data offset for the engine to mmap.')
     parser.add_argument('--q41-calib', dest='q41_calib', default=None, metavar='CALIB_SAFETENSORS',
-                        help='-t npu_q41 only (Qwen3-ASR / R2T2): fit the Q4_1 copies with GPTQ against these calibration '
+                        help='-t npu_q41 only (Qwen3-ASR / R2T2, Qwen3-TTS talker): fit the Q4_1 copies with GPTQ against these calibration '
                              'statistics (mean x^T x at each matrix input) instead of round-to-nearest. Same file layout and '
                              'kernel; without it the output is unchanged.')
 
