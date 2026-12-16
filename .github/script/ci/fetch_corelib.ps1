@@ -188,6 +188,20 @@ function Find-Archive([string]$version) {
     throw "no .zip named after corelib $version in any run folder under $baseUrl. The newest, $($runFolders[0]), holds:`n$layout"
 }
 
+# A file's SHA-256, lower-case hex. .NET rather than Get-FileHash: on some
+# runners Windows PowerShell 5.1 cannot load the module that defines
+# Get-FileHash ("not recognized as the name of a cmdlet").
+function Get-Sha256([string]$path) {
+    $stream = [System.IO.File]::OpenRead($path)
+    $hasher = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return (-join ($hasher.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }))
+    } finally {
+        $hasher.Dispose()
+        $stream.Dispose()
+    }
+}
+
 # Artifactory sends a file's SHA-256 in the X-Checksum-Sha256 header.
 function Get-RemoteSha256([string]$url) {
     $response = Invoke-WithRetry { Invoke-WebRequest -Uri $url -Method Head -UseBasicParsing }
@@ -208,7 +222,7 @@ function Save-Archive([string]$version) {
     # A zip already here from an earlier run is reused when it matches
     # Artifactory's checksum, which is what a download is checked against too.
     $reuse = (Test-Path -LiteralPath $zip) -and
-        ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower() -eq $sha256)
+        ((Get-Sha256 $zip) -eq $sha256)
     if ($reuse) {
         Write-Host "reuse: $zip (sha256 matches Artifactory)"
     } else {
@@ -218,7 +232,7 @@ function Save-Archive([string]$version) {
         Invoke-WithRetry { Invoke-WebRequest -Uri $downloadUrl -OutFile $zip -UseBasicParsing }
     }
 
-    $actualSha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+    $actualSha = Get-Sha256 $zip
     if ($actualSha -ne $sha256) {
         throw "zip sha256 mismatch: Artifactory says $sha256, got $actualSha"
     }

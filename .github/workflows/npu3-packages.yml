@@ -171,7 +171,11 @@ jobs:
           foreach ($part in $parts.Keys) {
             $file = Join-Path $download "$part.tar.gz"
             Invoke-WebRequest -UseBasicParsing -Uri "$env:RUST_DIST/$part-$env:RUST_VERSION-x86_64-pc-windows-msvc.tar.gz" -OutFile $file
-            $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+            # .NET, not Get-FileHash: Windows PowerShell 5.1 on one npu3
+            # runner cannot load the module that defines it.
+            $stream = [System.IO.File]::OpenRead($file)
+            try { $hash = -join ([System.Security.Cryptography.SHA256]::Create().ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) }
+            finally { $stream.Dispose() }
             if ($hash -ne $parts[$part]) { throw "$part is $hash, expected $($parts[$part])" }
             # <package>/<component>/{bin,lib,...}: the components merge into one root.
             & "$env:SystemRoot\System32\tar.exe" -xzf $file -C $root --strip-components=2
