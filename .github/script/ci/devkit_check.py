@@ -1167,6 +1167,13 @@ def check_swap_wiring(repo: Path, errors: list) -> int:
         if len(lines) != 1 or "'hrx'" not in lines[0] or "'xrt'" not in lines[0]:
             errors.append(f"{workflow}: its devkit-stage-apply step must name the artifact {prefix}-<xrt|hrx> "
                           f"(devkit_stage.py stage_artifact), choosing 'xrt' or 'hrx' by the variant")
+        if os_name == "windows":
+            # The MSI (XRT only) stages the same files as the XRT package it wraps.
+            msi = re.search(r"^  msi:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", text, re.M | re.S)
+            want = devkit_stage.stage_artifact("windows", "xrt")
+            if not msi or not re.search(rf"^\s*artifact:[ \t]*{re.escape(want)}[ \t]*$", msi.group(1), re.M):
+                errors.append(f"{workflow}: the msi job's devkit-stage-apply step must name the artifact {want} "
+                              f"(devkit_stage.py stage_artifact): the MSI ships the XRT package's staged files")
     changes_job = "\n".join(jobs.get("changes", []))
     for sub in ("verify", "check"):
         if f"devkit_swap.py {sub}" not in changes_job:

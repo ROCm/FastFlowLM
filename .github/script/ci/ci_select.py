@@ -769,12 +769,16 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             continue
         # changes.py families_only: confined only when the file's suites come
         # from its families (not tests, the harness, speech code or no family).
+        # changes.py panel: a file no family owns allows a panel or holds the whole tier.
         if isinstance(suites, list):
             d.unconfine(f"{path} changes tests or the harness")
+            d.panel_block = d.panel_block or path
         elif "asr-full" in m.tags:
             d.unconfine(f"{path} is speech code the whole ASR set tests")
+            d.panel_block = d.panel_block or path
         elif not (suites == "family" and hit and hit[1]):
             d.unconfine(f"{path} belongs to no model family")
+            changes.add_panel(d, path)
         if isinstance(suites, list):
             d.add_suites(set(suites))
         elif suites == "family" and hit and hit[1]:
@@ -785,7 +789,12 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         d.reach_hipep(f"{gpu_code[0]}: oga-hipep backend, which Test Windows HIPEP tests")
     tagged = [f for f in code if "hipep" in matches[f].tags]
     if tagged:
-        d.reach_hipep(f"{tagged[0]}: on the oga-hipep path, which Test Windows HIPEP tests")
+        # The tag also marks the harness and the GPU suites' tests, which run the
+        # whole GPU panel; only changes.py's HIPEP_SHARED code alone gives the
+        # smoke test (hipep_smoke).
+        d.reach_hipep(f"{tagged[0]}: on the oga-hipep path, which Test Windows HIPEP tests",
+                      full=any(not changes.HIPEP_SHARED.match(f) or changes.gpu_suite_test(f)
+                               or changes.HIPEP_PANEL_CODE.match(f) for f in tagged))
 
     changes.add_catalog_files(d, code, git, head_catalog_text, head_catalog)
     changes.drop_unlisted_families(d, head_catalog)

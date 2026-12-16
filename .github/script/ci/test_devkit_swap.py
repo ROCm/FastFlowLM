@@ -1174,18 +1174,21 @@ class Wiring(unittest.TestCase):
         for rel in (dc.BUILD_WORKFLOW, dc.STAGE_APPLY_ACTION, dc.LIN_BUILD_WORKFLOW, dc.WIN_BUILD_WORKFLOW):
             texts[rel] = (dc.REPO_ROOT / rel).read_text(encoding="utf-8")
             (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
-        cases = {
-            dc.BUILD_WORKFLOW: ("name: devkit-stage-win-hrx\n", "name: devkit-stage-windows-hrx\n",
-                                "must upload the staged files as devkit-stage-win-hrx"),
-            dc.STAGE_APPLY_ACTION: ("devkit-stage-lin-hrx)", "devkit-stage-linux-hrx)",
-                                    "must map devkit-stage-lin-hrx"),
-            dc.LIN_BUILD_WORKFLOW: ("artifact: devkit-stage-lin-${{", "artifact: devkit-stage-linux-${{",
-                                    "must name the artifact devkit-stage-lin-<xrt|hrx>"),
-            dc.WIN_BUILD_WORKFLOW: ("&& 'hrx' || 'xrt' }}", "&& 'HRX' || 'xrt' }}",
-                                    "must name the artifact devkit-stage-win-<xrt|hrx>"),
-        }
-        for broken, (old, new, needle) in cases.items():
-            with self.subTest(file=broken):
+        cases = [
+            (dc.BUILD_WORKFLOW, "name: devkit-stage-win-hrx\n", "name: devkit-stage-windows-hrx\n",
+             "must upload the staged files as devkit-stage-win-hrx"),
+            (dc.STAGE_APPLY_ACTION, "devkit-stage-lin-hrx)", "devkit-stage-linux-hrx)",
+             "must map devkit-stage-lin-hrx"),
+            (dc.LIN_BUILD_WORKFLOW, "artifact: devkit-stage-lin-${{", "artifact: devkit-stage-linux-${{",
+             "must name the artifact devkit-stage-lin-<xrt|hrx>"),
+            (dc.WIN_BUILD_WORKFLOW, "&& 'hrx' || 'xrt' }}", "&& 'HRX' || 'xrt' }}",
+             "must name the artifact devkit-stage-win-<xrt|hrx>"),
+            # The MSI stages the XRT files by their literal name.
+            (dc.WIN_BUILD_WORKFLOW, "artifact: devkit-stage-win-xrt\n", "artifact: devkit-stage-windows-xrt\n",
+             "the msi job's devkit-stage-apply step must name the artifact devkit-stage-win-xrt"),
+        ]
+        for broken, old, new, needle in cases:
+            with self.subTest(file=broken, old=old):
                 for rel, text in texts.items():
                     if rel == broken:
                         self.assertIn(old, text)

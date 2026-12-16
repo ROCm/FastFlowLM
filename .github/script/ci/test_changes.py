@@ -518,7 +518,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "summary"])
+                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -689,6 +689,124 @@ class Cli(unittest.TestCase):
         self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["hipep"], "true")
         # Documentation alone still runs nothing.
         self.assertFalse(changes.decide(["docs/index.md"]).runs_hipep())
+
+
+class Panel(unittest.TestCase):
+    """panel: shared server or chat-format code alone runs a panel of models in
+    chat, not one model of every family."""
+
+    def panel(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)["panel"]
+
+    def test_server_and_chat_format_code(self):
+        for files in (("src/server/rest_handler.cpp",), ("src/common/chat/chat_format.cpp",),
+                      ("src/include/chat/chat_format.hpp", "src/server/server_routes.cpp"),
+                      ("src/server/rest_handler.cpp", "src/server/http_guard.hpp")):
+            with self.subTest(files=files):
+                self.assertEqual(self.panel(*files), "server")
+
+    def test_ci_selection_code(self):
+        # The selection is checked by the unit tests; the NPU run only shows the pipeline runs.
+        for files in ((".github/script/ci/changes.py",), (".github/actions/detect-changes/action.yml",),
+                      (".github/script/ci/changes.py", "src/server/http_guard.hpp")):
+            with self.subTest(files=files):
+                self.assertEqual(self.panel(*files), "server")
+        # The plan and the harness change how each model is tested: the whole tier.
+        for extra in (".github/script/npu_test/plan.py", ".github/actions/npu-test/action.yml"):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.panel(".github/script/ci/changes.py", extra), "")
+
+    def test_http_plumbing_alone(self):
+        self.assertEqual(self.panel("src/server/http_guard.hpp", "src/server/error_model.hpp"), "http")
+
+    def test_beside_a_family_file(self):
+        out = cli("--files", "src/server/rest_handler.cpp", "src/common/AutoModel/modeling_lfm3.cpp",
+                  "--event", "pull_request")
+        self.assertEqual((out["panel"], "lfm3" in families(out)), ("server", True))
+
+    def test_other_shared_code_keeps_the_whole_tier(self):
+        for extra in ("src/common/AutoModel/automodel.cpp", ".github/script/npu_test/harness.py",
+                      "src/test/openai_api_test/test_usage.py", "src/server/multipart.cpp"):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.panel("src/server/rest_handler.cpp", extra), "")
+
+    def test_only_on_pull_requests(self):
+        for event in ("push", "merge_group", "schedule", ""):
+            with self.subTest(event=event):
+                self.assertEqual(self.panel("src/server/rest_handler.cpp", event=event), "")
+
+    def test_catalog_fields_every_model_reads_keep_the_whole_tier(self):
+        base = json.dumps({"model_path": "models", "models": {}})
+        head = json.dumps({"model_path": "models2", "models": {}})
+        git = FakeGit(base={changes.MODEL_LIST: base}, head={changes.MODEL_LIST: head})
+        d = changes.decide([changes.MODEL_LIST, "src/server/rest_handler.cpp"], git, head)
+        d.pull_request = True
+        self.assertEqual(d.panel(), "")
+
+    def test_nothing_shared(self):
+        self.assertEqual(self.panel("src/lib/xrt/lfm3_npu.dll"), "")
+        self.assertEqual(self.panel("docs/index.md"), "")
+
+
+class HipepSmoke(unittest.TestCase):
+    """hipep_smoke: shared code on the oga-hipep path alone runs one small model
+    on Test Windows HIPEP; the backend, a GPU family's frontend and its catalog
+    entries run the whole GPU panel."""
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def test_shared_code_alone_is_a_smoke_test(self):
+        for files in (("src/server/rest_handler.cpp",), ("src/include/prefix_slot_cache.hpp",),
+                      ("src/server/rest_handler.cpp", "src/common/chat/chat_format.cpp")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", changes.HIPEP_SMOKE_MODEL))
+
+    def test_gpu_code_runs_the_whole_panel(self):
+        for extra in ("src/common/oga/oga_backend.cpp", "src/common/AutoModel/modeling_qwen3_5vl.cpp"):
+            with self.subTest(extra=extra):
+                for files in ((extra,), ("src/server/rest_handler.cpp", extra)):
+                    out = self.out(*files)
+                    self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+
+    def test_only_on_pull_requests(self):
+        for event in ("push", "merge_group", "schedule", ""):
+            with self.subTest(event=event):
+                self.assertEqual(self.out("src/server/rest_handler.cpp", event=event)["hipep_smoke"], "")
+
+    def test_gpu_suite_tests_run_the_whole_panel(self):
+        # The harness and the tests of a suite Test Windows HIPEP runs, even on its shared path.
+        for path in (".github/script/npu_test/console.py", ".github/script/npu_test/assets/test_image1.jpg",
+                     ".github/script/npu_test/suites/shutdown.py"):
+            with self.subTest(path=path):
+                self.assertTrue(changes.gpu_suite_test(path))
+                out = self.out(path)
+                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+        self.assertFalse(changes.gpu_suite_test("src/server/rest_handler.cpp"))
+
+    def test_the_code_that_picks_the_panel_runs_it(self):
+        # A pull request that changes the GPU panel (plan.py) or the backend registry tests that panel.
+        for path in (".github/script/npu_test/plan.py", "src/common/AutoModel/builtin_backends.cpp"):
+            with self.subTest(path=path):
+                out = self.out(path)
+                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+        # The rest of the harness runs in the smoke test itself.
+        self.assertEqual(self.out(".github/script/npu_test/harness.py")["hipep_smoke"], changes.HIPEP_SMOKE_MODEL)
+
+    def test_rerank_endpoint_tests_the_reranker(self):
+        out = self.out("src/server/rerank_handler.cpp")
+        self.assertEqual((families(out), out["suites"]), ({"qwen3-reranker"}, "rerank"))
+
+    def test_no_hipep_no_smoke(self):
+        out = self.out("src/lib/xrt/lfm3_npu.dll")
+        self.assertEqual((out["hipep"], out["hipep_smoke"]), ("false", ""))
+
+    def test_the_model_is_a_small_oga_hipep_entry(self):
+        cat = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        entry = cat[changes.HIPEP_SMOKE_MODEL]
+        self.assertTrue(changes.runs_on_gpu(changes.HIPEP_SMOKE_MODEL, entry))
+        self.assertLess(entry.get("size", 0), 8e9)
 
 
 class FamiliesOnly(unittest.TestCase):

@@ -17,6 +17,7 @@
 # Generated from Build and Test run 44643363368 (be628bbe), which built all 184 builds.
 # Left out: 6 artifacts that run built but no kernel_assignment.json model uses (Gemma4_12B_QAT_causal/sliding_attention_decoding, Gemma4_attention_decoding, Qwen3_6_attention_decoding, generic_decoding_layer_HUNYUAN_DENSE_1_8B, generic_decoding_layer_QWEN3_ASR_1_7B).
 # The parakeet_tdt stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
+# So does the Qwen4_vision_switches stanza (Qwen4/vision_switches/build.sh also fails a build whose GEMM RTPs are not all at 60160).
 # The Embedding_Gemma2_attention_global_mqa, Embedding_Gemma2_attention_sliding_chunked and Embedding_Gemma2_attention_vision stanzas come from a local build with the pinned toolchain; the pull request's devkit-xclbins check confirms them.
 
 [xclbins-Embedding_Gemma2_attention_global_mqa/rtp_addresses.txt]
@@ -1381,6 +1382,40 @@ RTP_L_attn_qk_core_2_4 57344
 RTP_L_attn_qk_core_2_5 57344
 RTP_L_attn_qk_core_4_4 57344
 RTP_L_attn_qk_core_4_5 57344
+
+[xclbins-Qwen4_vision_switches/rtp_addresses.txt]
+rtp_2_0 60160
+rtp_2_1 60160
+rtp_2_2 60160
+rtp_2_3 60160
+rtp_2_4 60160
+rtp_2_5 60160
+rtp_2_6 60160
+rtp_2_7 60160
+rtp_3_0 60160
+rtp_3_1 60160
+rtp_3_2 60160
+rtp_3_3 60160
+rtp_3_4 60160
+rtp_3_5 60160
+rtp_3_6 60160
+rtp_3_7 60160
+rtp_4_0 60160
+rtp_4_1 60160
+rtp_4_2 60160
+rtp_4_3 60160
+rtp_4_4 60160
+rtp_4_5 60160
+rtp_4_6 60160
+rtp_4_7 60160
+rtp_5_0 60160
+rtp_5_1 60160
+rtp_5_2 60160
+rtp_5_3 60160
+rtp_5_4 60160
+rtp_5_5 60160
+rtp_5_6 60160
+rtp_5_7 60160
 
 [xclbins-bfp16_gemm/rtp_addresses.txt]
 rtp_2_0 58112
