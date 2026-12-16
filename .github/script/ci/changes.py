@@ -1036,6 +1036,15 @@ GPU_ONLY_SUITES = {"shutdown"}
 # headers, audio, video, the decision and embedding models, the Linux builds,
 # the dev kit, the CI scripts the unit tests cover) does not reach the GPU,
 # so it no longer runs HIPEP just because it runs every NPU suite.
+#
+# On a pull request that reaches HIPEP through this shared code alone, the
+# job is a smoke test (hipep_smoke): one small model, HIPEP_SMOKE_MODEL, in
+# chat and shutdown, which shows the package still loads hip-ep, serves a
+# chat and ends. That code does not branch by GPU model, and the large
+# models' load alone takes most of the job's ~20 min. The backend, a GPU
+# family's frontend, its suites' tests and its catalog entries still run the
+# whole GPU panel, and so do pushes, the merge queue and the nightly.
+HIPEP_SMOKE_MODEL = "gemma3-oga-hipep:4b"
 HIPEP_SHARED = re.compile(
     r"^(src/server/"
     r"|src/src/"
@@ -1223,6 +1232,18 @@ TEST_SCOPES = (
     (r"src/test/model_extension_(gemma4e|consumer)/"
      r"|src/schemas/|src/cmake/FastFlowLMModelExtension[^/]*\.cmake(\.in)?$", {"chat"}),
 )
+
+
+def gpu_suite_test(path: str) -> bool:
+    """Whether path tests a suite Test Windows HIPEP runs (TEST_SCOPES,
+    GPU_SUITES; not the model-extension tests): such a file runs the whole
+    GPU panel, not the HIPEP smoke test. ci_select.py asks it too."""
+    for pattern, names in TEST_SCOPES:
+        m = re.match(pattern, path)
+        if m:
+            scope = names if names is not None else {m.group(1)}
+            return bool(scope & GPU_SUITES) and not EXTENSION_TESTS.match(path)
+    return False
 
 
 # Catalog labels ("label") that mark a model no chat suite tests, and the suite
@@ -1531,6 +1552,11 @@ class Decision:
     # The oga-hipep entries with weights no runner has yet (new_downloads'
     # GPU half, and entries moved onto the GPU).
     gpu_models: set = field(default_factory=set)
+    # Test Windows HIPEP was reached by something other than shared code on
+    # its path (HIPEP_SHARED): the oga-hipep backend or a frontend of a GPU
+    # family, its suites' tests, oga-hipep catalog entries, an unknown diff.
+    # Without it, a pull request runs the HIPEP smoke test (hipep_smoke).
+    hipep_full: bool = False
     # The families of the oga-hipep entries edited without new weights:
     # Test Windows HIPEP tests one model of each (hipep_families).
     gpu_edit_families: set = field(default_factory=set)
@@ -1679,9 +1705,18 @@ class Decision:
         if suites:
             self.add_suites(suites)
 
-    def reach_hipep(self, reason: str) -> None:
+    def reach_hipep(self, reason: str, full: bool = True) -> None:
         self.hipep = True
+        self.hipep_full = self.hipep_full or full
         self.reasons.append(reason)
+
+    def hipep_smoke(self) -> str:
+        """hipep_smoke (see the docstring): the one small model Test Windows
+        HIPEP runs (chat and shutdown) on a pull request that reached it only
+        through shared code on its path, or empty for the whole GPU panel."""
+        if self.pull_request and self.runs_hipep() and not self.hipep_full and not self.gpu_models:
+            return HIPEP_SMOKE_MODEL
+        return ""
 
     def runs_hipep(self) -> bool:
         # Not every suite running: that is any shared NPU code too.
@@ -1847,6 +1882,7 @@ class Decision:
                 "source": str(self.run_tests and self.source_build).lower(),
                 "new_models": ",".join(self.new_models),
                 "hipep_models": ",".join(sorted(self.gpu_models)),
+                "hipep_smoke": self.hipep_smoke(),
                 "hipep_families": ",".join(sorted(self.families | self.gpu_edit_families)),
                 "devkit": str(bool(self.devkit_areas)).lower(),
                 "devkit_catalog": str(self.devkit_catalog).lower(),
@@ -2019,6 +2055,7 @@ def add_catalog_change(d: Decision, path: str, fams: set, gpu: list,
     what = ", ".join(sorted(fams)) or ("no NPU family" if gpu else neither)
     if gpu:
         d.hipep = True
+        d.hipep_full = True
         edited = [mid for mid in gpu if mid in catalog and runs_on_gpu(mid, catalog[mid])]
         d.gpu_edit_families |= {family_of(catalog[mid]) for mid in edited} - {""}
         # An entry with no family has no family model to stand for it.
@@ -2287,6 +2324,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.asr_full = True
         d.source_build = True
         d.hipep = True
+        d.hipep_full = True
         d.devkit_catalog = True
         d.devkit_areas = set(ALL_DEVKIT_AREAS)
         d.source_areas = set(ALL_DEVKIT_AREAS)
@@ -2302,6 +2340,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         # bench only when engine or kernel source changed.
         d.source_build = True
         d.hipep = True
+        d.hipep_full = True
         d.reasons.append("no changed files: running the tests anyway; no dev-kit benches")
         return d
 
@@ -2518,7 +2557,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     if shared_gpu:
         more = f" and {len(shared_gpu) - 1} more" if len(shared_gpu) > 1 else ""
         d.reach_hipep(f"{shared_gpu[0]}{more}: shared code or CI on the oga-hipep path (HIPEP_SHARED), "
-                      "which Test Windows HIPEP tests")
+                      "which Test Windows HIPEP tests", full=False)
 
     add_catalog_files(d, code, git, head_catalog_text, head_catalog)
     drop_unlisted_families(d, head_catalog)

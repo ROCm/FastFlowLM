@@ -513,7 +513,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "summary"])
+                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -684,6 +684,54 @@ class Cli(unittest.TestCase):
         self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["hipep"], "true")
         # Documentation alone still runs nothing.
         self.assertFalse(changes.decide(["docs/index.md"]).runs_hipep())
+
+
+class HipepSmoke(unittest.TestCase):
+    """hipep_smoke: shared code on the oga-hipep path alone runs one small model
+    on Test Windows HIPEP; the backend, a GPU family's frontend and its catalog
+    entries run the whole GPU panel."""
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def test_shared_code_alone_is_a_smoke_test(self):
+        for files in (("src/server/rest_handler.cpp",), ("src/include/prefix_slot_cache.hpp",),
+                      ("src/server/rest_handler.cpp", "src/common/chat/chat_format.cpp")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", changes.HIPEP_SMOKE_MODEL))
+
+    def test_gpu_code_runs_the_whole_panel(self):
+        for extra in ("src/common/oga/oga_backend.cpp", "src/common/AutoModel/modeling_qwen3_5vl.cpp"):
+            with self.subTest(extra=extra):
+                for files in ((extra,), ("src/server/rest_handler.cpp", extra)):
+                    out = self.out(*files)
+                    self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+
+    def test_only_on_pull_requests(self):
+        for event in ("push", "merge_group", "schedule", ""):
+            with self.subTest(event=event):
+                self.assertEqual(self.out("src/server/rest_handler.cpp", event=event)["hipep_smoke"], "")
+
+    def test_gpu_suite_tests_run_the_whole_panel(self):
+        # The harness and the tests of a suite Test Windows HIPEP runs, even on its shared path.
+        for path in (".github/script/npu_test/console.py", ".github/script/npu_test/assets/test_image1.jpg",
+                     ".github/script/npu_test/suites/shutdown.py"):
+            with self.subTest(path=path):
+                self.assertTrue(changes.gpu_suite_test(path))
+                out = self.out(path)
+                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+        self.assertFalse(changes.gpu_suite_test("src/server/rest_handler.cpp"))
+
+    def test_no_hipep_no_smoke(self):
+        out = self.out("src/lib/xrt/lfm3_npu.dll")
+        self.assertEqual((out["hipep"], out["hipep_smoke"]), ("false", ""))
+
+    def test_the_model_is_a_small_oga_hipep_entry(self):
+        cat = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        entry = cat[changes.HIPEP_SMOKE_MODEL]
+        self.assertTrue(changes.runs_on_gpu(changes.HIPEP_SMOKE_MODEL, entry))
+        self.assertLess(entry.get("size", 0), 8e9)
 
 
 class FamiliesOnly(unittest.TestCase):

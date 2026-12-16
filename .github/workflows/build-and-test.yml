@@ -346,6 +346,10 @@ jobs:
       # the pr tier's one model of every family. Pushes, the merge queue and
       # the nightly always get the whole tier.
       families-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.families-only || 'false' }}
+      # changes.py hipep_smoke: the one small model Test Windows HIPEP runs
+      # (chat, shutdown) when only shared code on its path reached it, on a
+      # pull request; empty for the whole GPU panel.
+      hipep-smoke: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.hipep-smoke || '' }}
       # For the dev-kit jobs. flm-dev-kit/ paths select no product suite,
       # only the portable builds their staged files are tested in
       # (devkit-stage); see .github/script/ci/changes.py.
@@ -622,7 +626,8 @@ jobs:
           TIER: ${{ steps.detect.outputs.tier }}
           CHANGED: ${{ steps.detect.outputs.hipep-models }}
           FAMILIES: ${{ steps.detect.outputs.hipep-families }}
-          MODELS: ${{ inputs.models }}
+          # the smoke test's one model sizes the machines and minutes as a --models run would
+          MODELS: ${{ steps.detect.outputs.hipep-smoke || inputs.models }}
         run: |
           python3 .github/script/ci/hipep_machines.py --tier "${TIER}" --changed-models "${CHANGED}" \
             --families "${FAMILIES}" --models "${MODELS}" --only "${ONLY}" --github-output
@@ -2131,9 +2136,10 @@ jobs:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: windows-hipep-${{ matrix.id }}
           tier: ${{ matrix.tier }}
-          suites: chat,api,shutdown
+          # The smoke test (changes hipep-smoke): its one small model, chat and shutdown.
+          suites: ${{ needs.changes.outputs.hipep-smoke != '' && 'chat,shutdown' || 'chat,api,shutdown' }}
           families: ${{ needs.changes.outputs.hipep-families }}
-          models: ${{ inputs.models }}
+          models: ${{ needs.changes.outputs.hipep-smoke || inputs.models }}
           required-models: ${{ matrix.changed-models }}
           backend: oga-hipep
           max-model-gb: ${{ matrix.max-model-gb }}
