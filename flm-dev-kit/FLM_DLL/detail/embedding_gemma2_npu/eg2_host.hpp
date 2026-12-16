@@ -20,6 +20,10 @@
 #include <vector>
 #include <immintrin.h>
 #include <omp.h>
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
 #include "typedef.hpp"
 #include "buffer.hpp"
 #include "tensor_utils/safe_tensors.hpp"
@@ -51,6 +55,77 @@ inline int host_threads() {
     }();
     return nt;
 }
+
+/// for one pass, the host stages' worker thread i on physical core i (both of its hardware threads), then back to
+/// the caller's affinity. Left to the scheduler, two of them often share a core while another core idles: the
+/// 2048-token text pass is 3.5 ms faster pinned. The calling thread stays free: a thread it creates (a larger
+/// team's) takes its affinity. Linux only; EMBEDDING_GEMMA2_PIN=0 turns it off.
+class pin_threads {
+#if defined(__linux__)
+    cpu_set_t saved_;
+    int nt_ = 0;
+
+    /// the online CPUs of each physical core, the cores by their first CPU (read once)
+    static const std::vector<cpu_set_t>& topology() {
+        static const std::vector<cpu_set_t> t = [] {
+            std::vector<std::pair<long, cpu_set_t>> by_core;   // (package << 20 | core id, its CPUs)
+            for (int c = 0; c < CPU_SETSIZE; c++) {
+                long id[2] = {-1, -1};
+                const char* names[2] = {"physical_package_id", "core_id"};
+                for (int k = 0; k < 2; k++) {
+                    const std::string p = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/" + names[k];
+                    if (FILE* f = std::fopen(p.c_str(), "r")) {
+                        if (std::fscanf(f, "%ld", &id[k]) != 1) id[k] = -1;
+                        std::fclose(f);
+                    }
+                }
+                if (id[0] < 0 || id[1] < 0) continue;
+                const long key = id[0] << 20 | id[1];
+                auto it = std::find_if(by_core.begin(), by_core.end(), [&](const auto& e) { return e.first == key; });
+                if (it == by_core.end()) {
+                    by_core.emplace_back(key, cpu_set_t{});
+                    CPU_ZERO(&by_core.back().second);
+                    it = by_core.end() - 1;
+                }
+                CPU_SET(c, &it->second);
+            }
+            std::vector<cpu_set_t> out;
+            for (auto& e : by_core) out.push_back(e.second);
+            return out;
+        }();
+        return t;
+    }
+
+public:
+    explicit pin_threads(int nt) {
+        static const bool on = [] {
+            const char* e = std::getenv("EMBEDDING_GEMMA2_PIN");
+            return !e || e[0] != '0';
+        }();
+        if (!on || nt < 2 || pthread_getaffinity_np(pthread_self(), sizeof(saved_), &saved_) != 0) return;
+        std::vector<cpu_set_t> cs;   // the cores the caller may run on
+        for (const cpu_set_t& c : topology()) {
+            cpu_set_t m;
+            CPU_AND(&m, &c, &saved_);
+            if (CPU_COUNT(&m)) cs.push_back(m);
+        }
+        if (cs.size() < 2) return;
+        nt_ = nt;
+        #pragma omp parallel num_threads(nt)
+        if (const int i = omp_get_thread_num()) pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cs[i % cs.size()]);
+    }
+    ~pin_threads() {
+        if (!nt_) return;
+        #pragma omp parallel num_threads(nt_)
+        if (omp_get_thread_num()) pthread_setaffinity_np(pthread_self(), sizeof(saved_), &saved_);
+    }
+#else
+public:
+    explicit pin_threads(int) {}
+#endif
+    pin_threads(const pin_threads&) = delete;
+    pin_threads& operator=(const pin_threads&) = delete;
+};
 
 // ---- AVX-512 row helpers ----
 inline __m512 ld_bf(const uint16_t* p) {

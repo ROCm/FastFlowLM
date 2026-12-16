@@ -313,6 +313,7 @@ struct embedding_gemma2_npu::Impl {
         size_t rows = 0;
         for (unsigned int n : p.num_soft_tokens_per_image) rows += n;
         eg2_array_lock array(vision->attn_guest());   // the attention's windows (eg2_launch.hpp)
+        pin_threads pin(host_threads());
         ll.begin_pass();
         const std::vector<bf16> y = vision->encode(p);   // the images' soft tokens back to back, then padding
         if (y.size() < rows * D) throw std::runtime_error("embedding_gemma2: vision tower output size");
@@ -327,6 +328,7 @@ struct embedding_gemma2_npu::Impl {
         if (p.mel_spectrograms.size() != p.num_audios || p.mel_spectrogram_frames_per_audio.size() != p.num_audios ||
             p.mel_spectrogram_bins_per_audio.size() != p.num_audios || p.num_soft_tokens_per_audio.size() != p.num_audios)
             throw std::runtime_error("embedding_gemma2: audio payload sizes");
+        pin_threads pin(host_threads());
         const std::vector<bf16> y = audio->encode(p);
         size_t rows = 0;
         for (unsigned int n : p.num_soft_tokens_per_audio) rows += n;
@@ -725,6 +727,7 @@ struct embedding_gemma2_npu::Impl {
                 throw std::invalid_argument("embedding_gemma2: embedding rows out of range");
         // warm switches need the array to themselves from the first layer to the last (eg2_launch.hpp)
         eg2_array_lock array(ll.ready);
+        pin_threads pin(host_threads());
         ll.begin_pass();
         T.start();
         const uint32_t Rp = ((uint32_t)n + 511) / 512 * 512;
