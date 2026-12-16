@@ -183,7 +183,7 @@ struct embedding_gemma2_npu::Impl {
         xp = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(c, D));
         xo = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(c, NH * DH_G));
         hid = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(c, I));
-        y_wide = bo_maker.create_bo_buffer<bf16>(c * PLE_CALL);
+        y_wide = bo_maker.create_bo_buffer<bf16>(eg2_acc16::x_bytes(c, PLE_CALL));   // two bfp16 y of PLE_CALL
         y_d = bo_maker.create_bo_buffer<bf16>(eg2_acc16::x_bytes(c, D) / 2);
         y_g = bo_maker.create_bo_buffer<bf16>(c * DP);
         using eg2_acc16::w16_bytes;
@@ -352,7 +352,9 @@ struct embedding_gemma2_npu::Impl {
         if (it != mm_apps.end()) return it->second;
         npu_app& a = mm_apps.emplace(std::make_pair(key, rows), mm_mgr->create_app()).first->second;
         switch (kind) {
-            case MM_PLE_MODEL: eg2_acc16::gen_mm(a.seq(), rows, D, PLE_CALL, eg2_acc16::w16_col_offset(D, PLE_CALL * arg), 0, 0); break;
+            // per-layer inputs, columns PLE_CALL (arg % 32) ..: y as bfp16 x (act 6) into half arg / 32 of y_wide
+            case MM_PLE_MODEL: eg2_acc16::gen_mm(a.seq(), rows, D, PLE_CALL, eg2_acc16::w16_col_offset(D, PLE_CALL * (arg % 32)),
+                                                 arg / 32 * eg2_acc16::x_bytes(rows, PLE_CALL) / 2, 6); break;
             // attention, rows = Rp: global, query rows chunk `arg`; sliding, query block group `arg`
             case MM_AS_G: case MM_AO_G: {
                 const uint32_t C = g_chunk(rows), c0 = C * arg, len = std::min(C, NH * rows - c0);
@@ -750,19 +752,36 @@ struct embedding_gemma2_npu::Impl {
         keep();
         T.tick("embed");
 
-        // per-layer inputs: norm(reshape(x W_ple^T / sqrt(512), [L][512]))
+        // per-layer inputs: norm(reshape(x W_ple^T / sqrt(512), [L][512])); call c writes its y into half c % 2 of
+        // y_wide, so the host normalises call c while the NPU runs call c + 1
         norm_pack(0, (uint32_t)n, Rp, nullptr, nt);
         P.resize((size_t)n * L * DP);
         const float ple_scale = 1.0f / std::sqrt((float)D);
-        for (uint32_t c = 0; c < L * DP / PLE_CALL; c++) {
-            mm_run(mm_app(MM_PLE_MODEL, Rp, c), y_wide, xp, w_ple);
-            y_wide.sync_range_from_device_exact(0, (size_t)n * PLE_CALL * 2);
-            const uint32_t per = PLE_CALL / DP;
-            #pragma omp parallel for num_threads(nt) schedule(guided)
-            for (int r = 0; r < n; r++)
-                for (uint32_t j = 0; j < per; j++)
-                    norm_bf_to_bf(&P[((size_t)(c * per + j) * n + r) * DP], u16p(y_wide.data()) + (size_t)r * PLE_CALL + j * DP,
-                                  ple_scale, ple_norm.data(), DP, eps);
+        const uint32_t ple_calls = L * DP / PLE_CALL, per = PLE_CALL / DP;
+        const size_t ple_half = eg2_acc16::x_bytes(Rp, PLE_CALL);
+        auto ple_run = [&](uint32_t c) {
+            npu_run r = mm_app(MM_PLE_MODEL, Rp, c + 32 * (c % 2)).create_run(y_wide, xp, w_ple);
+            r.start();
+            return r;
+        };
+        npu_run ple = ple_run(0);
+        for (uint32_t c = 0; c < ple_calls; c++) {
+            flm::npu::wait_for_completion(ple, "embedding_gemma2 matmul");
+            if (c + 1 < ple_calls) ple = ple_run(c + 1);
+            y_wide.sync_range_from_device_exact(c % 2 * ple_half, eg2_acc16::x_bytes((size_t)(n + 7) / 8 * 8, PLE_CALL));
+            const uint8_t* y = u8p(y_wide.data()) + c % 2 * ple_half;
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<uint16_t> yt((size_t)8 * PLE_CALL);
+                #pragma omp for schedule(guided)
+                for (int g = 0; g < (n + 7) / 8; g++) {
+                    eg2_acc16::unpack_group(yt.data(), PLE_CALL, y + eg2_acc16::x_bytes((size_t)8 * g, PLE_CALL), PLE_CALL);
+                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++)
+                        for (uint32_t j = 0; j < per; j++)
+                            norm_bf_to_bf(&P[((size_t)(c * per + j) * n + r) * DP], &yt[(size_t)(r - 8 * g) * PLE_CALL + j * DP],
+                                          ple_scale, ple_norm.data(), DP, eps);
+                }
+            }
         }
         T.tick("ple_model");
 
