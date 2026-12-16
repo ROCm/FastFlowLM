@@ -1050,13 +1050,16 @@ GPU_ONLY_SUITES = {"shutdown"}
 # so it no longer runs HIPEP just because it runs every NPU suite.
 #
 # On a pull request that reaches HIPEP through this shared code alone, the
-# job is a smoke test (hipep_smoke): one small model, HIPEP_SMOKE_MODEL, in
-# chat and shutdown, which shows the package still loads hip-ep, serves a
-# chat and ends. That code does not branch by GPU model, and the large
-# models' load alone takes most of the job's ~20 min. The backend, a GPU
-# family's frontend, its suites' tests and its catalog entries still run the
-# whole GPU panel, and so do pushes, the merge queue and the nightly.
-HIPEP_SMOKE_MODEL = "gemma3-oga-hipep:4b"
+# job is a smoke test (hipep_smoke): its suites (chat, api, shutdown) on one
+# small model, HIPEP_SMOKE_MODEL, instead of the GPU panel's large ones. That
+# code does not branch by GPU model, and the panel's time is its models' api
+# runs. MiniCPM-V 4.7 1B (3.2 GB, cached on the npu-runners) has tools,
+# reasoning, the thinking switch and pictures, so it also reaches the oga
+# branches of the shared code (the server's, builtin_backends' chat batch),
+# about 5 min. The backend, a GPU family's frontend, its suites' tests, its
+# catalog entries and the code that picks the panel (HIPEP_PANEL_CODE) still
+# run the whole GPU panel, and so do pushes, the merge queue and the nightly.
+HIPEP_SMOKE_MODEL = "minicpm-v-4.7-oga-hipep:1b"
 # Shared code on that path that decides the GPU panel itself: the plan that
 # picks its models (npu_test plan.py: PR_GPU, BACKEND_SUITES) and the backend
 # registry (builtin_backends.cpp). A change there runs the whole panel, so

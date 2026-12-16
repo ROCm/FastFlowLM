@@ -351,8 +351,8 @@ jobs:
       # chat suite then runs that panel (npu_test plan.py PANELS).
       panel: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.panel || '' }}
       # changes.py hipep_smoke: the one small model Test Windows HIPEP runs
-      # (chat, shutdown) when only shared code on its path reached it, on a
-      # pull request; empty for the whole GPU panel.
+      # its suites on when only shared code on its path reached it, on a pull
+      # request; empty for the whole GPU panel.
       hipep-smoke: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.hipep-smoke || '' }}
       # For the dev-kit jobs. flm-dev-kit/ paths select no product suite,
       # only the portable builds their staged files are tested in
@@ -2143,8 +2143,8 @@ jobs:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: windows-hipep-${{ matrix.id }}
           tier: ${{ matrix.tier }}
-          # The smoke test (changes hipep-smoke): its one small model, chat and shutdown.
-          suites: ${{ needs.changes.outputs.hipep-smoke != '' && 'chat,shutdown' || 'chat,api,shutdown' }}
+          # The smoke test (changes hipep-smoke) runs the same suites on its one small model.
+          suites: chat,api,shutdown
           families: ${{ needs.changes.outputs.hipep-families }}
           models: ${{ needs.changes.outputs.hipep-smoke || inputs.models }}
           required-models: ${{ matrix.changed-models }}
