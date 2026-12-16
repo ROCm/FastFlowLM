@@ -13,6 +13,13 @@
 #include "typedef.hpp"
 #include "npu_utils/npu_utils.hpp"
 
+// MSVC's /openmp is OpenMP 2.0, which has no simd directive (C7660); GCC and clang keep the hint.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define Q4M_VA2_SIMD
+#else
+#define Q4M_VA2_SIMD _Pragma("omp simd")
+#endif
+
 namespace q4m_va2 {
 
 // RTP addresses of vision_attn2.xclbin (FLM_Xclbin/rtp_addresses.lock.txt)
@@ -175,7 +182,7 @@ inline void rope_pack_qk(const uint16_t* row, const float* c, const float* s, in
     const uint16_t* k16 = row + D;
     for (int h = 0; h < heads; h++){
         const int o = h * dh;
-        #pragma omp simd
+        Q4M_VA2_SIMD
         for (int d = 0; d < dh / 2; d++){
             float qa, qb, ka, kb;
             uint32_t u;
@@ -251,7 +258,7 @@ inline void rope_pack(const bf16* qkv, size_t stride, const float* cos, const fl
                     const float* s = sin + (size_t)r * dh;
                     for (int h = 0; h < heads; h++){
                         const int o = h * dh;
-                        #pragma omp simd
+                        Q4M_VA2_SIMD
                         for (int d = 0; d < dh / 2; d++){
                             float qa, qb, ka, kb;
                             uint32_t u;
