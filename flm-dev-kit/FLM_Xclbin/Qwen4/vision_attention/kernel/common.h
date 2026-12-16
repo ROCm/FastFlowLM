@@ -46,13 +46,7 @@ constexpr bf16 exp_scale = (bf16)1.4426950408889634f;
 constexpr bf16 neg_exp_scale = (bf16)-1.4426950408889634f;
 
 // The running max only moves when a block's max is this far above it, so exp(s - m) <= e^5.5 (< 2^8).
-#if defined(VA_MSUB)
 constexpr bf16 lazy_max_step = (bf16)7.9375f;   // 5.5 / ln 2: scores are in base 2
-#elif defined(VA_LAZY)
-constexpr bf16 lazy_max_step = (bf16)VA_LAZY;
-#else
-constexpr bf16 lazy_max_step = (bf16)5.5f;
-#endif
 
 // Peano's CDO loader does not zero .bss, so a zero-initialized static that must
 // carry its value across kernel invocations has to be forced into .data. chess's

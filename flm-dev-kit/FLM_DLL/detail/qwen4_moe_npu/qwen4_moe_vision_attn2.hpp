@@ -166,6 +166,62 @@ static inline size_t v_block(int kvb, int h, int t, int d){
     return ((size_t)h * kvb + blk) * block_bytes + block_bytes / 2 + tile * 72 + (d % 8) * 9;
 }
 
+// rope_pack's q and k of row r of an image (Lq_pad = lq_pad(L), kvb = kv_blocks(L)): row [Q | K] bf16, c / s its 72
+// cos / sin values
+inline void rope_pack_qk(const uint16_t* row, const float* c, const float* s, int r, int Lq_pad, int kvb, float q_scale,
+                         uint8_t* q_out, uint8_t* kv_out){
+    alignas(64) float qf[D], kf[D];
+    const uint16_t* q16 = row;
+    const uint16_t* k16 = row + D;
+    for (int h = 0; h < heads; h++){
+        const int o = h * dh;
+        #pragma omp simd
+        for (int d = 0; d < dh / 2; d++){
+            float qa, qb, ka, kb;
+            uint32_t u;
+            u = (uint32_t)q16[o + d] << 16; memcpy(&qa, &u, 4);
+            u = (uint32_t)q16[o + d + dh / 2] << 16; memcpy(&qb, &u, 4);
+            u = (uint32_t)k16[o + d] << 16; memcpy(&ka, &u, 4);
+            u = (uint32_t)k16[o + d + dh / 2] << 16; memcpy(&kb, &u, 4);
+            qf[o + d] = (qa * c[d] - qb * s[d]) * q_scale;
+            qf[o + d + dh / 2] = (qb * c[d + dh / 2] + qa * s[d + dh / 2]) * q_scale;
+            kf[o + d] = ka * c[d] - kb * s[d];
+            kf[o + d + dh / 2] = kb * c[d + dh / 2] + ka * s[d + dh / 2];
+        }
+    }
+    for (int i = 0; i < D; i += 16){
+        const int b0 = i / 8, b1 = b0 + 1;
+        pack_row2(_mm512_load_ps(qf + i), q_out + q_block(Lq_pad, b0 / dh_blocks, r, b0 % dh_blocks),
+                  q_out + q_block(Lq_pad, b1 / dh_blocks, r, b1 % dh_blocks));
+        pack_row2(_mm512_load_ps(kf + i), kv_out + k_block(kvb, b0 / dh_blocks, r, b0 % dh_blocks),
+                  kv_out + k_block(kvb, b1 / dh_blocks, r, b1 % dh_blocks));
+    }
+}
+
+// rope_pack's V^T of an image's rows [r0, r0 + rn) (r0 a multiple of 8, rn <= 8): v its rows' V (bf16, row stride
+// `stride` elements, from row 0 of the image)
+inline void pack_v_group(const bf16* v, size_t stride, int r0, int rn, int kvb, uint8_t* kv_out){
+    alignas(64) int32_t ex[16];
+    alignas(16) uint8_t mb[8][16];
+    for (int i = 0; i < D; i += 16){
+        __m512i bits[8], e[8];
+        __m512i m = _mm512_setzero_si512();
+        for (int j = 0; j < 8; j++){
+            bits[j] = j < rn ? _mm512_castps_si512(load_bf16(v + (size_t)(r0 + j) * stride + i)) : _mm512_setzero_si512();
+            e[j] = exponents(bits[j]);
+            m = _mm512_max_epi32(m, e[j]);
+        }
+        for (int j = 0; j < 8; j++) _mm_store_si128((__m128i*)mb[j], mantissas(bits[j], e[j], m));
+        _mm512_store_si512(ex, m);
+        for (int l = 0; l < 16; l++){
+            const int d = i + l;
+            uint8_t* dst = kv_out + v_block(kvb, d / dh, r0, d % dh);
+            dst[0] = (uint8_t)ex[l];
+            for (int j = 0; j < 8; j++) dst[1 + j] = mb[j][l];
+        }
+    }
+}
+
 // One image of L rows: qkv rows [Q | K | V] (bf16, row stride `stride` elements, K at D, V at 2 D), cos / sin [L][72]
 // (fp32; nullptr: no rope). q = rope(q) * q_scale, k = rope(k), all packed into q_out / kv_out. Rows past L are not
 // written: the caller zeroes both buffers once.

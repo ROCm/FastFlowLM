@@ -10,6 +10,10 @@
 #include "vision/conv3dPatchEmbedding.hpp"
 #include "qwen4_moe_rot_pos_emb.hpp"
 #include "vision/norm.hpp"
+#include "qwen4_moe_vision_gemm.hpp"
+#include "qwen4_moe_vision_launch.hpp"
+#include <memory>
+#include <array>
 
 class Qwen4_MOEVLImageEncoder{
 
@@ -83,6 +87,32 @@ class Qwen4_MOEVLImageEncoder{
         std::vector<npu_app> va2_apps;
         buffer<uint8_t> va2_q;
         buffer<uint8_t> va2_kv;
+
+        // vision_gemm.xclbin (qwen4_moe_vision_gemm.hpp): the block's four products in bfp16, the layer norms packed with A,
+        // the residual kept in fp32. Needs va2; off with Q4M_VIS_VG=0 or when the package lacks the xclbin.
+        std::unique_ptr<q4m_vgemm> vg;
+        npu_app_manager* vg_mgr = nullptr;
+        // q4m_vis.switches (FLM_Xclbin/Qwen4/vision_switches, built with this vision_gemm.xclbin and vision_attn2.xclbin):
+        // with vg, the attention runs in the GEMM's hardware context (qwen4_moe_vision_launch.hpp)
+        q4m_vis_launch ll{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "Q4M_VIS"};
+#if !defined(FLM_USE_HRX)
+        std::unique_ptr<xrt::runlist> va2_rl;   // the attention window of every layer: its runs keep their arguments
+#endif
+        // fc2 in parts along K (Q4M_VIS_FC2_SPLIT, default 2): each part's weights stay resident in a call
+        struct vg_layer { int qkv, o, fc1; std::vector<int> fc2; };
+        std::vector<vg_layer> vg_layers;
+        std::vector<float> vg_hidden;
+        // encode_vg: the whole tower on vg (patch embed, blocks, merger); K is the hidden size D, not its padding
+        std::vector<std::vector<bf16>> encode_vg(void* image_payload_ptr);
+        int vg_embed = -1, vg_mfc1 = -1, vg_mfc2 = -1;
+        // what depends only on the images' grids, kept from the last encode with the same grids
+        struct vg_image { int L, start; size_t q_off, kv_off; };
+        std::vector<std::array<int, 2>> vg_grids;
+        std::vector<vg_image> vg_images;
+        std::vector<int32_t> vg_row_img;   // image of each row
+        std::vector<float> vg_pos, vg_cos, vg_sin;
+        std::vector<bf16> vg_v;            // V of every row, for its transposed packing
+        buffer<bf16> vg_att;               // the attention output, rows of Padded_QWEN4_MOE_VISION_HIDDEN_SIZE
 
         // define the necessary bitstream no
         npu_app flash_attention_app;

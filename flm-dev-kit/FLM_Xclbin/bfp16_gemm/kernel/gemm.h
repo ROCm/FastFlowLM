@@ -4,12 +4,16 @@
 // bfp16 GEMM core: 64 rows x 128 columns of one round, k in chunks of 128 (see iron/gemm_aie.py).
 // Include with GEMM_EVEN 1 (the pair's lower core, holds the lo weight halves) or 0 (upper core, hi halves).
 // GEMM_GLU 1 (make GLU=1) adds acts 2 and 3; that build's design leaves y out to the host sequence (iron/gemm_tile.py).
+// GEMM_GELU_X 1 (make GLU=1 GELUX=1) adds act 4, GELU to bfp16 in the next product's x layout.
 #pragma once
 #include "aie_kernel_utils.h"
 #include "lut_based_ops.h"
 
 #ifndef GEMM_GLU
 #define GEMM_GLU 0
+#endif
+#ifndef GEMM_GELU_X
+#define GEMM_GELU_X 0
 #endif
 
 using MMUL = aie::mmul<8, 8, 8, bfp16ebs8, bfp16ebs8, accauto>;
@@ -312,8 +316,8 @@ static inline __attribute__((always_inline)) aie::vector<bfloat16, L> silu_exp2(
     return aie::mul(g, sig).template to_vector<bfloat16>();
 }
 
-// act 2 / 3 output of one strip before it moves into the strip (see strip_epilogue_glu)
-alignas(32) static uint8 glu_out[1152];
+// act 2 / 3 output of one strip before it moves into the strip (see strip_epilogue_glu); act 4: a whole x chunk
+alignas(32) static uint8 glu_out[GEMM_GELU_X ? 2304 : 1152];
 
 // act 2, SwiGLU feeding the next product: the chunk's lo half holds 64 gate columns and its hi half the up columns of
 // the same 64 hidden channels. silu(gate) * up of the strip's 16 rows x 64 channels leaves in bfp16 as half of the next
@@ -354,6 +358,69 @@ static __attribute__((noinline)) void strip_epilogue_glu(float *acc) {
     uint8 *out = (uint8 *)acc;
     for (int u = 0; u < 36; u++) aie::store_v(out + 512 * (u % 8) + 32 * (u / 8), aie::load_v<32>(glu_out + 32 * u));
 }
+
+#if GEMM_GELU_X
+// Constants of gelu_exp2: glu_kf / glu_kb's (the same indices for exp2_bf16 and the Newton step), then
+// kf [6] [7] +/- a, kb [8] [9] +/- b, with a + b x^2 = (z / x) log2(e), z = 2 sqrt(2 / pi) (x + 0.044715 x^3)
+alignas(32) static const float gelu_kf[8] = {12582912.0f, 0.703448057f, 1.0004431f, -0.808081031f, 0.989899099f, 1.0f,
+                                             2.30220819f, -2.30220819f};
+alignas(32) static const bfloat16 gelu_kb[10] = {0.23828125f, -1.4453125f, 1.4453125f, 0.00261746f, -0.00261746f,
+                                                 0.322265625f, 1.0f, 0.0f, 0.102943197f, -0.102943197f};
+static const float *volatile gelu_kf_p = gelu_kf;
+static const bfloat16 *volatile gelu_kb_p = gelu_kb;
+
+// GELU (tanh form) = x sigmoid(z), z = 2 sqrt(2 / pi) (x + 0.044715 x^3): sigmoid as silu_exp2's, from
+// e = 2^(-|z| log2(e)) = 2^(x c), c = -/+ (a + b x^2) for x >= 0 / x < 0 (both signs from the constants: no bf16
+// negate in the backend). getGeluBf16_nonLUT's 0.5 x (1 + tanh) cancels for x < 0, as silu's does.
+// The product x sigmoid stays in fp32 accumulators, for the bfp16 conversion (as act 2's).
+template <unsigned L>
+static inline __attribute__((always_inline)) aie::accum<accfloat, L> gelu_exp2(aie::vector<bfloat16, L> x,
+                                                                               const float *kf, const bfloat16 *kb) {
+    using vbf = aie::vector<bfloat16, L>;
+    using vacc = aie::accum<accfloat, L>;
+    const vbf one = aie::broadcast<bfloat16, L>(kb[6]);
+    const auto neg = aie::lt(x, aie::broadcast<bfloat16, L>(kb[7]));
+    const vbf x2 = aie::mul(x, x).template to_vector<bfloat16>();
+    vacc acc;
+    acc.from_vector(aie::broadcast<float, L>(kf[6]));
+    const vbf cp = aie::mac(acc, x2, aie::broadcast<bfloat16, L>(kb[8])).template to_vector<bfloat16>();
+    acc.from_vector(aie::broadcast<float, L>(kf[7]));
+    const vbf cn = aie::mac(acc, x2, aie::broadcast<bfloat16, L>(kb[9])).template to_vector<bfloat16>();
+    const vbf e = exp2_bf16<L>(aie::mul(x, aie::select(cn, cp, neg)).template to_vector<float>(), kf, kb);
+    acc.from_vector(aie::broadcast<float, L>(kf[3]));
+    vbf r = aie::mac(acc, e, aie::broadcast<bfloat16, L>(kb[5])).template to_vector<bfloat16>();
+    acc.from_vector(aie::broadcast<float, L>(kf[4]));
+    r = aie::mac(acc, r, e).template to_vector<bfloat16>();
+    acc.from_vector(aie::broadcast<float, L>(kf[5]));
+    const vbf d = aie::msc(aie::msc(acc, r, one), e, r).template to_vector<bfloat16>();   // 1 - r - e r
+    acc.from_vector(r);
+    r = aie::mac(acc, r, d).template to_vector<bfloat16>();
+    const vbf sig = aie::mul(aie::select(one, e, neg), r).template to_vector<bfloat16>();
+    return aie::mul(x, sig);
+}
+
+// act 4 (make GELUX=1), GELU feeding the next product: the strip's 16 rows x 128 columns leave as one whole bfp16 x
+// chunk of the next product, [16 k tiles][2 row halves][8 rows][9 B] = 2304 B, k tile m = columns 8 m .. (block m / 2,
+// tile m % 2), moved into the strip as strip_epilogue_glu's half chunk. Out of line, as that one.
+static __attribute__((noinline)) void strip_epilogue_gelu(float *acc) {
+    bfloat16 *yb = (bfloat16 *)acc;
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> so((bfp16ebs8 *)glu_out);
+    AIE_LOOP_NO_UNROLL
+    for (int m = 0; m < 16; m++) {
+        const int t = 256 * (m >> 1) + 64 * (m & 1);
+        const float *kf0 = gelu_kf_p;
+        const bfloat16 *kb0 = gelu_kb_p;
+        const float *kf1 = gelu_kf_p;
+        const bfloat16 *kb1 = gelu_kb_p;
+        const aie::accum<accfloat, 64> g0 = gelu_exp2<64>(aie::load_v<64>(yb + t), kf0, kb0);
+        const aie::accum<accfloat, 64> g1 = gelu_exp2<64>(aie::load_v<64>(yb + t + 128), kf1, kb1);
+        so << ::to_v64bfp16ebs8(g0);
+        so << ::to_v64bfp16ebs8(g1);
+    }
+    uint8 *out = (uint8 *)acc;
+    for (int u = 0; u < 72; u++) aie::store_v(out + 512 * (u % 8) + 32 * (u / 8), aie::load_v<32>(glu_out + 32 * u));
+}
+#endif   // GEMM_GELU_X
 #endif   // GEMM_GLU
 
 // weight buffer b of both halves: the lo half lives in the even core, the hi half in the odd core
@@ -417,6 +484,10 @@ static inline void gemm_body(float *acc, uint8 *x0, uint8 *x1, uint8 *w_lo0, uin
                         strip_epilogue_glu<true>(a);
                     else if (act == 3)
                         strip_epilogue_glu<false>(a);
+#if GEMM_GELU_X
+                    else if (act == 4)
+                        strip_epilogue_gelu(a);
+#endif
                     else
                         strip_epilogue_b((bfloat16 *)a, act);
 #else
