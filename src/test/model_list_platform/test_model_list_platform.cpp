@@ -269,7 +269,8 @@ void test_npu3_offers_only_ported_flm_families() {
     TEST_REQUIRE(moe_info.at("name") == "Qwen3.6-35B-A3B-NPU3");
     TEST_REQUIRE(moe_info.at("model_info_key") == "qwen3.6-moe:35b-a3b-npu3");
     TEST_REQUIRE(moe_info.at("url").get<std::string>().find("Qwen3.6-35B-A3B-NPU3/resolve/main") != std::string::npos);
-    TEST_REQUIRE(!moe_info.contains("ms_url"));
+    // Its own ModelScope mirror too, like the aie2p entry's.
+    TEST_REQUIRE(moe_info.at("ms_url") == "https://modelscope.cn/models/amd/Qwen3.6-35B-A3B-NPU3");
     TEST_REQUIRE(!moe_info.contains("platform_sources"));
     const auto stock_moe_info = open_catalog("aie2p", {"flm"}).get_model_info("qwen3.6-moe:35b-a3b").second;
     TEST_REQUIRE(stock_moe_info.at("name") == "Qwen3.6-35B-A3B-NPU2");

@@ -1032,7 +1032,7 @@
                         "model_info_key": "qwen3.5:2b-npu3",
                         "url": "https://huggingface.co/FastFlowLM/Qwen3.5-2B-NPU3/resolve/main",
                         "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-2B-NPU3/tree/main",
-                        "ms_url": null,
+                        "ms_url": "https://modelscope.cn/models/amd/Qwen3.5-2B-NPU3",
                         "size": 2185330196
                     }
                 },
@@ -1077,7 +1077,7 @@
                         "model_info_key": "qwen3.5:4b-npu3",
                         "url": "https://huggingface.co/FastFlowLM/Qwen3.5-4B-NPU3/resolve/main",
                         "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.5-4B-NPU3/tree/main",
-                        "ms_url": null,
+                        "ms_url": "https://modelscope.cn/models/amd/Qwen3.5-4B-NPU3",
                         "size": 3641842643
                     }
                 },
@@ -1390,7 +1390,7 @@
                         "model_info_key": "qwen3.6-moe:35b-a3b-npu3",
                         "url": "https://huggingface.co/FastFlowLM/Qwen3.6-35B-A3B-NPU3/resolve/main",
                         "file_url": "https://huggingface.co/api/models/FastFlowLM/Qwen3.6-35B-A3B-NPU3/tree/main",
-                        "ms_url": null,
+                        "ms_url": "https://modelscope.cn/models/amd/Qwen3.6-35B-A3B-NPU3",
                         "size": 21780000000
                     }
                 },
