@@ -249,18 +249,19 @@ SUITE_MODELS = {
 # names its models (--models) keeps the full pr list.
 API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 
-# A change to shared code no family owns but whose behaviour branches by the
-# model's format and kind (changes.py panel): the chat suite runs one small
-# model of each instead of one model of every family on the pr tier. The chat
-# suite sends no tools: per model it checks the content and reasoning split
-# (think on and off), the thinking switch, streaming, two turns, usage and
-# pictures. server: Qwen3 (<think>), LFM3 (the thinking switch through its
-# template, which model_reads_template_think reads), Qwen3.5 (the Qwen3_5VL
-# frontend, its template switch, a second vision model) and Gemma 4 (its
-# reasoning channel, pictures). Tool calls are the api suite's (its pr list,
-# gemma4-it:e2b on Linux, is unchanged) and the chat-tools CPU test's; d3:lite
-# and embed-gemma:300m keep their suites. http: the HTTP plumbing, which no
-# model's format reaches.
+# A pull request whose change reaches beyond the families it names (changes.py
+# panel: shared code, the NPU runtime, the harness, every dev-kit engine): the
+# chat suite runs one small model of each output format and kind instead of
+# one model of every family on the pr tier; the merge queue runs the whole
+# tier. The chat suite sends no tools: per model it checks the content and
+# reasoning split (think on and off), the thinking switch, streaming, two
+# turns, usage and pictures. server: Qwen3 (<think>), LFM3 (the thinking
+# switch through its template, which model_reads_template_think reads),
+# Qwen3.5 (the Qwen3_5VL frontend, its template switch, a second vision
+# model) and Gemma 4 (its reasoning channel, pictures). Tool calls are the
+# api suite's (its pr list, gemma4-it:e2b on Linux, is unchanged) and the
+# chat-tools CPU test's; d3:lite and embed-gemma:300m keep their suites.
+# http: the HTTP plumbing, which no model's format reaches.
 PANELS = {
     "server": ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"],
     "http": ["qwen3:0.6b"],

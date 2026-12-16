@@ -95,6 +95,12 @@ inputs:
       ones on the pr tier, whatever its tier, besides the tiered selection.
     required: false
     default: ""
+  part:
+    description: >
+      "chat" or "rest": run that part of the suites (npu_test run.py --part),
+      beside a job that runs the other. Empty runs them all.
+    required: false
+    default: ""
   panel:
     description: >
       "server" or "http": on the pr tier, the chat suite runs that panel's
@@ -211,6 +217,7 @@ runs:
         FAMILIES_ONLY: ${{ inputs.families-only }}
         ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
         PANEL: ${{ inputs.panel }}
+        PART: ${{ inputs.part }}
       run: |
         export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
         args=(--flm-bin "${FLM_BIN}" --label "${LABEL}" --tier "${TIER}" --suites "${SUITES}"
@@ -229,6 +236,7 @@ runs:
         [ "${FAMILIES_ONLY}" = "true" ] && args+=(--families-only)
         [ -n "${ONE_MODEL_FAMILIES}" ] && args+=(--one-model-families "${ONE_MODEL_FAMILIES}")
         [ -n "${PANEL}" ] && args+=(--panel "${PANEL}")
+        [ -n "${PART}" ] && args+=(--part "${PART}")
         run=(python3)
         if [ "${CLEAN_ENV}" = "true" ]; then
           keep=()
@@ -276,6 +284,7 @@ runs:
         FAMILIES_ONLY: ${{ inputs.families-only }}
         ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
         PANEL: ${{ inputs.panel }}
+        PART: ${{ inputs.part }}
       run: |
         if (-not $env:FLM_MODEL_PATH) {
           $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
@@ -305,6 +314,7 @@ runs:
         if ($env:FAMILIES_ONLY -eq 'true') { $cmdArgs += '--families-only' }
         if ($env:ONE_MODEL_FAMILIES) { $cmdArgs += "--one-model-families=$env:ONE_MODEL_FAMILIES" }
         if ($env:PANEL) { $cmdArgs += "--panel=$env:PANEL" }
+        if ($env:PART) { $cmdArgs += "--part=$env:PART" }
         if ($env:CLEAN_ENV -eq 'true') {
           $keep = @('Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'OS',
                     'TEMP', 'TMP', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'HOMEDRIVE', 'HOMEPATH',
