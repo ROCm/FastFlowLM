@@ -1,6 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 import numpy as np
+import os
 import sys
 
 from ml_dtypes import bfloat16
@@ -17,6 +18,9 @@ from aie.dialects import memref
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
 from utils import dma_port, connect_port
 from dequant_mm_tile import dequant_mm_memtile, dequant_mm_tile
+
+SPLIT = os.environ.get("Q1_SPLIT", "0") == "1"
+
 
 def flow_arch():
     dev = aie.AIEDevice.npu2
@@ -48,7 +52,10 @@ def flow_arch():
 
             mctx = mlir_context()
             # x arrives as bfp16 tiles packed by the host in consumption order (9 bytes per 8 values)
-            x_ty = mctx.data_ty('x_ty', (m_slice * k_slice * 9 // 8 // 4,), np.dtype[np.uint32])  # one m16 group, 256 k
+            if SPLIT:  # one 128 k chunk of an m16 group: frees the room the doubled weight tiles need
+                x_ty = mctx.data_ty('x_ty', (m_slice * k_slice // 2 * 9 // 8 // 4,), np.dtype[np.uint32])
+            else:
+                x_ty = mctx.data_ty('x_ty', (m_slice * k_slice * 9 // 8 // 4,), np.dtype[np.uint32])  # one m16 group, 256 k
             x_mem_ty = mctx.data_ty('x_mem_ty', (m * k * 9 // 8 // 4,), np.dtype[np.uint32])
             qw_ty = mctx.data_ty('qw_ty', (qw_size, 1), qw_dtype)
             # one n slice of a k slice: bfp16 +-1 tiles of both n pairs (9216 B), then their scale tables (2048 B)
@@ -69,8 +76,15 @@ def flow_arch():
             mctx.parameter('qw_size', qw_size)
             mctx.parameter('qw_mem_size', qw_mem_size)
 
-            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.y_acc_ty, mctx.t_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
-            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.y_acc_ty, mctx.t_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
+            if SPLIT:
+                # A / B weight pieces of 4608 B (kernel/q1_split.h): 3 + 1 per core of a pair
+                mctx.data_ty('w3_ty', (3 * 4608,), np.dtype[np.uint8])
+                mctx.data_ty('w1_ty', (4608,), np.dtype[np.uint8])
+                for f in ("dequant_mm_e", "dequant_mm_o"):
+                    mctx.func(f, [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w3_ty, mctx.w1_ty, mctx.w3_ty, mctx.w1_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
+            else:
+                mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.y_acc_ty, mctx.t_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
+                mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.y_acc_ty, mctx.t_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
 
             mm_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
             K_div_k_buffers = []

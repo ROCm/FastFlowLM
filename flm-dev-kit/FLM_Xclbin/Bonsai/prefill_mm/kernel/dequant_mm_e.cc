@@ -2,6 +2,9 @@
 // Portions of this file consist of AI-generated content.
 
 #include "dequant_mm_bfp16.h"
+#if Q1_SPLIT
+#include "q1_split.h"
+#endif
 #include "diag_ts.h"
 
 extern "C" {
@@ -13,10 +16,18 @@ extern "C" {
         uint8 * x_pong,
         uint8 * qw_ping,
         uint8 * qw_pong,
+#if Q1_SPLIT
+        uint8 * w_e3,
+        uint8 * w_e1,
+        uint8 * w_o3,
+        uint8 * w_o1,
+        float * y_acc,
+#else
         uint8 * w_s0,
         uint8 * w_s1,
         float * y_acc,
         float * t_buf,
+#endif
         int * K_div_k,
         int * rtp_activate
     ) {
@@ -50,9 +61,15 @@ extern "C" {
                     TS();
                     is_qw_ping = !is_qw_ping;
                     uint8* qw_using = is_qw_ping ? qw_ping : qw_pong;
+#if Q1_SPLIT
+#ifndef DIAG_NO_DEQ
+                    _Q1_split((bfp16ebs8*)(w_e3 + 2 * p * W_PIECE_BYTES), (bfp16ebs8*)(p ? w_e1 : w_e3 + W_PIECE_BYTES), qw_using, 0);
+#endif
+#else
                     uint8* w_slice = p == 0 ? w_s0 : w_s1;
 #ifndef DIAG_NO_DEQ
                     _Q1_bfp16((bfp16ebs8*)(w_slice + 0 * W_REGION_BYTES), (bf16*)(w_slice + W_SCL_OFFSET) + 0 * Q1_SCL_PAIR_ELEMS, qw_using, 0);
+#endif
 #endif
                     TS();
                     _lock_release(qw_prod_lock, 1);
@@ -67,6 +84,21 @@ extern "C" {
                     int mr = ((volatile int *)K_div_k)[1];
                     m_div_m_slice = ((unsigned)(mr - 1) < (unsigned)(NPU_M_TILE / m_slice)) ? mr : NPU_M_TILE / m_slice;
                 }
+#if Q1_SPLIT
+                for (int i = 0; i < m_div_m_slice; i++){
+                    // the two 128 k chunks of this m16 group arrive in turn (ping = chunk 0, pong = chunk 1)
+                    for (int g = 0; g < 2; g++){
+                        _lock_acquire(x_cons_lock);
+                        is_x_ping = !is_x_ping;
+                        const uint8 *x = is_x_ping ? x_ping : x_pong;
+#ifndef DIAG_NO_MAC
+                        if (k == 0 && j == 0 && g == 0) mm_split<true>(y_acc + i * m_slice * NPU_N_TILE, x, g, w_e3, w_e1, w_o3, w_o1);
+                        else mm_split<false>(y_acc + i * m_slice * NPU_N_TILE, x, g, w_e3, w_e1, w_o3, w_o1);
+#endif
+                        _lock_release(x_prod_lock);
+                    }
+                }
+#else
                 for (int i = 0; i < m_div_m_slice; i++){
                     // both 128 k chunks of this m16 group arrive as host-packed bfp16 tiles in one DMA buffer
                     _lock_acquire(x_cons_lock);
@@ -80,6 +112,7 @@ extern "C" {
                     _lock_release(x_prod_lock);
                     TS();
                 }
+#endif
                 // Barrier B: neither core reads the w slices any more.
                 _up_lock_release(sync_lock, 1);
                 _lock_acquire(sync_lock, 1);
