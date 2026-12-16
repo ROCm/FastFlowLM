@@ -619,6 +619,7 @@
       "kernels": {
         "layer.xclbin": "xclbins-Gemma4_26B_A4B_moe_decoding",
         "lm_head.xclbin": "xclbins-Gemma4_26B_A4B_lm_head_npu_bin",
+        "prefill_overlay.xclbin": "xclbins-Gemma4_26B_A4B_prefill_overlay",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM",
         "vision_mm_high_precision.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION"

@@ -95,7 +95,7 @@ struct gemma4_moe_npu::Impl{
     void _prewarm();
     /// @brief the batched prefill's matmuls (prefill_overlay.xclbin)
     std::unique_ptr<gemma4_moe_prefill_overlay> prefill_overlay;
-    /// @brief the batched prefill's attention (attn_sliding.xclbin, attn_global.xclbin)
+    /// @brief the batched prefill's attention (prefill_overlay.xclbin, both layer kinds)
     std::unique_ptr<gemma4_moe_prefill_attention> prefill_attention;
 
     /// @brief config is_vlm: the image encoder is built and vision_model_weight loaded

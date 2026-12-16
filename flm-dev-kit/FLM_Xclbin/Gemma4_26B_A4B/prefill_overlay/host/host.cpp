@@ -14,13 +14,17 @@
 //      scored against fp64 beside plain dispatch + host GLU (the engine's fallback); one
 //      GELU case has gates out to |gate| ~ 50.
 //   2. switches dq <-> attn in both directions (dq at reduced m and GLU next to a switch):
-//      dq bit for bit as above, attention (--attn-l rows, causal, as many keys) against
-//      the CPU reference (cos >= 0.999) and its first run
+//      dq bit for bit as above, attention (Gemma 4 sliding: 16 q / 8 kv heads, dh 256,
+//      window --window, scale 1; --attn-l query rows from kv row --attn-begin, q inside
+//      q|k|v rows as the engine has it) against the CPU reference (cos >= 0.998) and its
+//      first run
 //   3. soak: --soak dispatches per shape, row counts and shapes in random order, each
 //      bit for bit against its first run
 //   4. speed: overlay vs standalone per shape
+//   --global: attention is Gemma 4's global layers instead (16 q / 2 kv heads, dh 512,
+//   causal: the window covers every kv row)
 //
-//   run.exe [--iters N] [--soak N] [--attn-l L]
+//   run.exe [--iters N] [--soak N] [--attn-l L] [--attn-begin B] [--window W] [--global] [--attn-only]
 
 #include <bits/stdc++.h>
 #include <boost/program_options.hpp>
@@ -183,13 +187,22 @@ int main(int argc, char** argv) {
     po::options_description desc("Allowed options");
     desc.add_options()("iters,i", po::value<int>()->default_value(20), "timing iterations")
         ("soak", po::value<int>()->default_value(400), "soak dispatches per shape")
-        ("attn-l", po::value<int>()->default_value(512), "attention query rows = keys (multiple of 128)");
+        ("attn-l", po::value<int>()->default_value(512), "attention query rows (multiple of 128)")
+        ("attn-begin", po::value<int>()->default_value(0), "kv row of the first query row")
+        ("window", po::value<int>()->default_value(1024), "sliding window (multiple of 128)")
+        ("global", "global attention (dh 512, 16 q / 2 kv heads, causal) instead of sliding")
+        ("attn-only", "only the attention checks (after one dq run) and its speed");
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
     po::notify(vm);
     const int ITERS = vm["iters"].as<int>();
     const int SOAK = vm["soak"].as<int>();
     const int AL = vm["attn-l"].as<int>();
+    const int AB = vm["attn-begin"].as<int>();
+    const int WINDOW = vm["window"].as<int>();
+    const bool ATTN_ONLY = vm.count("attn-only") > 0;
+    const bool GLOBAL = vm.count("global") > 0;
+    const int OP_AT = GLOBAL ? overlay::OP_ATTN_G : overlay::OP_ATTN;
 
     xrt::device device(0);
     npu_xclbin_manager mgr(device_npu2, &device, false);
@@ -223,39 +236,44 @@ int main(int argc, char** argv) {
     }
     // x is [LMAX][Din] for every shape: the first LMAX * Din values of x_host
 
-    // ---- attention data (32 q / 4 kv heads, dh 128, decode KV layout) ------------------
-    if (AL % 128 != 0 || AL <= 0) { std::cout << "--attn-l must be a positive multiple of 128" << std::endl; return 1; }
-    const int MAX_L = std::max(1024, AL), HEADS = 32, KV_HEADS = 4, DH = 128, PER_COL = 2;
-    const int DQ = HEADS * DH, DK = KV_HEADS * DH;
-    const int KV_CACHE_SIZE = MAX_L * 2 * DK;
-    buffer<bf16> q_host((size_t)AL * DQ), k_host((size_t)AL * DK), v_host((size_t)AL * DK);
+    // ---- attention data (Gemma 4 sliding: 16 q / 8 kv heads, dh 256; global: 2 kv heads, dh 512) --
+    // q sits in q|k|v rows (row pitch Q_STRIDE), o rows are DQ wide; kv = [KV_ROWS][DK] K,
+    // then as many V rows, query row r at kv row AB + r
+    if (AL % 128 != 0 || AL <= 0 || AB < 0 || WINDOW % 128 != 0 || WINDOW <= 0) {
+        std::cout << "--attn-l / --window must be positive multiples of 128, --attn-begin >= 0" << std::endl;
+        return 1;
+    }
+    const int HEADS = 16, KV_HEADS = GLOBAL ? 2 : 8, DH = GLOBAL ? 512 : 256;
+    const int DQ = HEADS * DH, DK = KV_HEADS * DH, Q_STRIDE = DQ + 2 * DK;
+    const int KV_ROWS = AB + AL + 128;          // the kernel reads up to AB + AL + 127
+    // global: the engine passes its cache rows as the window, which covers every key
+    const int AT_WINDOW = GLOBAL ? (KV_ROWS + 127) / 128 * 128 : WINDOW;
+    const int KV_USED = AB + AL;
+    buffer<bf16> q_host((size_t)AL * DQ), k_host((size_t)KV_USED * DK), v_host((size_t)KV_USED * DK);
     {
+        // q, k ~ N(0, 0.3^2): scores ~ N(0, 1.5^2) with no 1/sqrt(dh) (Gemma's q / k norms)
         std::mt19937 rng(32);
-        std::normal_distribution<float> dist(0.0f, 1.0f);
-        for (size_t i = 0; i < q_host.size(); i++) q_host[i] = (bf16)dist(rng);
-        for (size_t i = 0; i < k_host.size(); i++) k_host[i] = (bf16)dist(rng);
-        for (size_t i = 0; i < v_host.size(); i++) v_host[i] = (bf16)dist(rng);
+        std::normal_distribution<float> qk(0.0f, 0.3f), vd(0.0f, 1.0f);
+        for (size_t i = 0; i < q_host.size(); i++) q_host[i] = (bf16)qk(rng);
+        for (size_t i = 0; i < k_host.size(); i++) k_host[i] = (bf16)qk(rng);
+        for (size_t i = 0; i < v_host.size(); i++) v_host[i] = (bf16)vd(rng);
     }
-    buffer<bf16> kv_host(KV_CACHE_SIZE);
-    for (int i = 0; i < KV_CACHE_SIZE; i++) kv_host[i] = (bf16)((i & 1) ? 64.0f : -64.0f);   // finite junk past L
-    for (int j = 0; j < AL; j++) {
-        for (int h = 0; h < KV_HEADS; h++) {
-            const size_t row = (size_t)j * PER_COL * DH + (size_t)(h % PER_COL) * DH;
-            const size_t kb = (size_t)(h / PER_COL) * MAX_L * PER_COL * DH;           // [K col0][K col1]
-            const size_t vb = (size_t)(2 + h / PER_COL) * MAX_L * PER_COL * DH;       // [V col0][V col1]
-            memcpy(kv_host.data() + kb + row, k_host.data() + (size_t)j * DK + h * DH, DH * sizeof(bf16));
-            memcpy(kv_host.data() + vb + row, v_host.data() + (size_t)j * DK + h * DH, DH * sizeof(bf16));
-        }
-    }
+    buffer<bf16> kv_host((size_t)2 * KV_ROWS * DK);
+    for (size_t i = 0; i < kv_host.size(); i++) kv_host[i] = (bf16)((i & 1) ? 64.0f : -64.0f);   // finite junk past KV_USED
+    memcpy(kv_host.data(), k_host.data(), (size_t)KV_USED * DK * sizeof(bf16));
+    memcpy(kv_host.data() + (size_t)KV_ROWS * DK, v_host.data(), (size_t)KV_USED * DK * sizeof(bf16));
+    buffer<bf16> q_rows((size_t)AL * Q_STRIDE);
+    for (size_t i = 0; i < q_rows.size(); i++) q_rows[i] = (bf16)99.0f;        // k|v part of the rows: never read
+    for (int r = 0; r < AL; r++) memcpy(q_rows.data() + (size_t)r * Q_STRIDE, q_host.data() + (size_t)r * DQ, DQ * sizeof(bf16));
     buffer<bf16> o_cpu((size_t)AL * DQ);
     {
         attn_ref_config cfg;
         cfg.dh = DH;
         cfg.n_q_heads = HEADS;
         cfg.n_kv_heads = KV_HEADS;
-        cfg.window_size = MAX_L;
-        cfg.scale = 1.0f / std::sqrt((float)DH);
-        attn_cpu_ref(o_cpu, q_host, k_host, v_host, AL, 0, cfg);
+        cfg.window_size = AT_WINDOW;
+        cfg.scale = 1.0f;
+        attn_cpu_ref(o_cpu, q_host, k_host, v_host, AL, AB, cfg);
     }
 
     bool pass = true;
@@ -265,7 +283,7 @@ int main(int argc, char** argv) {
     //      switch after another xclbin ran ------------------------------------------------
     std::vector<std::vector<bf16>> ref(cases.size());
     std::vector<double> t_std(cases.size(), 0.0);
-    if (have_std) {
+    if (have_std && !ATTN_ONLY) {
         npu_app std0 = std_mgr->create_app();
         buffer<bf16> s_x = std0.create_bo_buffer<bf16>((size_t)LMAX * DIN_MAX);
         buffer<bf16> s_y = std0.create_bo_buffer<bf16>((size_t)LMAX * DY_MAX);
@@ -304,9 +322,9 @@ int main(int argc, char** argv) {
         o_w.back().sync_to_device();
     }
     buffer<bf16> o_o = first.create_bo_buffer<bf16>((size_t)AL * DQ);
-    buffer<bf16> o_q = first.create_bo_buffer<bf16>((size_t)AL * DQ);
-    buffer<bf16> o_kv = first.create_bo_buffer<bf16>(KV_CACHE_SIZE);
-    o_q.copy_from(q_host.data(), q_host.size());
+    buffer<bf16> o_q = first.create_bo_buffer<bf16>((size_t)AL * Q_STRIDE);
+    buffer<bf16> o_kv = first.create_bo_buffer<bf16>(kv_host.size());
+    o_q.copy_from(q_rows.data(), q_rows.size());
     o_kv.copy_from(kv_host.data(), kv_host.size());
     o_q.sync_to_device();
     o_kv.sync_to_device();
@@ -320,7 +338,12 @@ int main(int argc, char** argv) {
     };
     auto make_attn = [&](int from) {
         auto app = std::make_unique<npu_app>(ovl_mgr->create_app());
-        overlay::gen_attn_run(app->seq(), from, 0, AL, MAX_L, MAX_L, 16, DH, HEADS, KV_HEADS, PER_COL, KV_CACHE_SIZE);
+        if (GLOBAL)
+            overlay::gen_attn_g_run(app->seq(), from, AB, AL, AT_WINDOW, Q_STRIDE, DQ, DK, (size_t)KV_ROWS * DK, HEADS,
+                                    KV_HEADS, DH);
+        else
+            overlay::gen_attn_run(app->seq(), from, AB, AL, AT_WINDOW, Q_STRIDE, DQ, DK, (size_t)KV_ROWS * DK, HEADS,
+                                  KV_HEADS, DH);
         return app;
     };
     // run a dq app; bit for bit against the standalone on `rows` rows, nothing past `covered` written
@@ -352,11 +375,63 @@ int main(int argc, char** argv) {
         error_metrics m = get_error_metrics(g, c);
         if (attn_first.empty()) attn_first.assign(o_o.data(), o_o.data() + g.size());
         const size_t diff = rows_differing(o_o.data(), attn_first.data(), AL, DQ);
-        const bool ok = st == ERT_CMD_STATE_COMPLETED && m.CosineSimilarity >= 0.999f && diff == 0;
+        // 0.998: with every row over a full 1024-key window of random v, the bf16
+        // probabilities alone leave the cosine at ~0.999 (rows over fewer keys: 0.9995)
+        const bool ok = st == ERT_CMD_STATE_COMPLETED && m.CosineSimilarity >= 0.998f && diff == 0;
+        // the worst (row, head) by cosine: a masking error shows as a few far-off ones
+        double worst = 2.0;
+        int worst_r = -1, worst_h = -1;
+        for (int r = 0; r < AL; r++)
+            for (int h = 0; h < HEADS; h++) {
+                double gc = 0, gg = 0, cc = 0;
+                for (int e = 0; e < DH; e++) {
+                    const double a = (float)g[(size_t)r * DQ + h * DH + e], b = (float)c[(size_t)r * DQ + h * DH + e];
+                    gc += a * b; gg += a * a; cc += b * b;
+                }
+                const double cs = gc / std::sqrt(gg * cc + 1e-30);
+                if (cs < worst) { worst = cs; worst_r = r; worst_h = h; }
+            }
         std::cout << "[check] " << std::left << std::setw(44) << label << " cos vs CPU " << std::setprecision(6)
-                  << m.CosineSimilarity << ", rows != first run " << diff << (ok ? "  OK" : "  FAIL") << std::endl;
+                  << m.CosineSimilarity << " (worst row " << worst_r << " head " << worst_h << ": " << worst
+                  << "), rows != first run " << diff << (ok ? "  OK" : "  FAIL") << std::endl;
         return ok;
     };
+
+    // ---- --attn-only: a dq run (full switch), then attention after a switch and without ----
+    if (ATTN_ONLY) {
+        const ert_cmd_state st = first(o_y, o_x, o_w[0]);
+        pass &= st == ERT_CMD_STATE_COMPLETED;
+        o_y.sync_from_device();
+        const std::vector<bf16> y_first(o_y.data(), o_y.data() + (size_t)LMAX * cases[0]->Dy);
+        auto at_sw = make_attn(overlay::OP_DQ), at_ns = make_attn(OP_AT), at_full = make_attn(-1);
+        auto dq_sw = make_dq(OP_AT, 3, 264);
+        auto dq0_sw = make_dq(OP_AT, 0, LMAX);
+        pass &= run_at(*at_sw, "attn (switch from dq)");
+        pass &= run_at(*at_ns, "attn (no switch)");
+        pass &= run_at(*at_ns, "attn (no switch, again)");
+        {
+            // back to dq after attention: bit for bit what the fresh full switch computed
+            std::fill(o_y.data(), o_y.data() + (size_t)LMAX * cases[0]->Dy, SENTINEL);
+            o_y.sync_to_device();
+            const ert_cmd_state s2 = (*dq0_sw)(o_y, o_x, o_w[0]);
+            o_y.sync_from_device();
+            const size_t bad = rows_differing(o_y.data(), y_first.data(), LMAX, cases[0]->Dy);
+            const bool ok = s2 == ERT_CMD_STATE_COMPLETED && bad == 0;
+            std::cout << "[check] dq (switch from attn) rows != first dq run " << bad << (ok ? "  OK" : "  FAIL") << std::endl;
+            pass &= ok;
+        }
+        pass &= run_at(*at_sw, "attn (switch from dq, again)");
+        pass &= run_at(*at_full, "attn (full switch)");
+        std::cout << "[check] " << (pass ? "PASSED" : "FAILED") << std::endl;
+        if (!pass) return 1;
+        std::cout << std::setprecision(0);
+        const double t_at = time_us([&] { (*at_ns)(o_o, o_q, o_kv); }, ITERS);
+        const double t_dq = time_us([&] { (*dq_sw)(o_y, o_x, o_w[3]); (*at_sw)(o_o, o_q, o_kv); }, ITERS);
+        std::cout << "[speed] attention L " << AL << " from kv row " << AB << ", window " << AT_WINDOW << ": " << t_at
+                  << " us per run (16 heads" << (GLOBAL ? ", global" : "") << "); dq GLU 264 rows + switch + attention + switch: "
+                  << t_dq << " us" << std::endl;
+        return 0;
+    }
 
     // ---- 1. shapes x row counts, bit for bit; fp64 error ------------------------------
     // apps[ci][ri]: built for an array configured for dq (they run back to back)
@@ -429,10 +504,10 @@ int main(int argc, char** argv) {
     // ---- 2. switches dq <-> attn ---------------------------------------------------------
     {
         auto at_sw = make_attn(overlay::OP_DQ);
-        auto at_ns = make_attn(overlay::OP_ATTN);
-        auto glu_from_attn = make_dq(overlay::OP_ATTN, 3, 264);     // GLU, m 80, right after attention
-        auto kvqg_from_attn = make_dq(overlay::OP_ATTN, 0, 520);    // m 48
-        auto down_from_attn = make_dq(overlay::OP_ATTN, 2, LMAX);   // m 128
+        auto at_ns = make_attn(OP_AT);
+        auto glu_from_attn = make_dq(OP_AT, 3, 264);     // GLU, m 80, right after attention
+        auto kvqg_from_attn = make_dq(OP_AT, 0, 520);    // m 48
+        auto down_from_attn = make_dq(OP_AT, 2, LMAX);   // m 128
         auto o_full = make_dq(-1, 1, 1032);                          // full switch, from attention
         pass &= run_at(*at_sw, "attn (switch from dq GLU)");        // the array is on dq, last run: GLU
         pass &= run_at(*at_ns, "attn (no switch)");
@@ -486,8 +561,8 @@ int main(int argc, char** argv) {
     }
     {
         // the array is on dq after the timings above; dq GLU 264 rows <-> attention
-        auto at_sw = make_attn(overlay::OP_DQ), at_ns = make_attn(overlay::OP_ATTN);
-        auto dq_sw = make_dq(overlay::OP_ATTN, 3, 264);
+        auto at_sw = make_attn(overlay::OP_DQ), at_ns = make_attn(OP_AT);
+        auto dq_sw = make_dq(OP_AT, 3, 264);
         npu_app& dq_ns = *apps[3][3];
         const double t_dq = time_us([&] { dq_ns(o_y, o_x, o_w[3]); }, ITERS);
         (*at_sw)(o_o, o_q, o_kv);

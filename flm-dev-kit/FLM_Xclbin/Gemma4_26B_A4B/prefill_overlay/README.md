@@ -16,8 +16,9 @@ ops in one xclbin; a switch costs **~0.1 ms**.
 | dequant_mm 2048 rows, 4096 -> 2048 (o) | 2302 us | 2196 us |
 | dequant_mm 2048 rows, 512 -> 2048 (expert down) | 487 us | 487 us |
 | dequant_mm 2048 rows, 2048 -> 1024 + GLU (expert up\|gate) | 719 us | 674 us |
-| attention, L 512, 32 q / 4 kv heads | — | 792 us |
-| attention, L 2048 | — | 6.7 ms |
+| attention, L 512, 32 q / 4 kv heads (MiniCPM5, dh 128) | — | 792 us |
+| attention, Gemma 4 sliding, L 2048, 16 q / 8 kv heads, dh 256 | ~9.4 ms (separate xclbin, in the engine) | ~5 ms |
+| attention, Gemma 4 global, L 2048, 16 q / 2 kv heads, dh 512 | ~35 ms (separate xclbin, in the engine) | 22.3 ms |
 | switch dq <-> attention | ~2 ms (context switch) | 116 us |
 
 **dequant_mm** is the kernel of `../../dequant_mm_bfp16_rtm2_glu_512x512x512`:
@@ -40,12 +41,28 @@ rows; `glu_gather_dma` gathers each core pair's [up | gate] blocks from there
 with the shim DMA, no repacking. Both copies round with `conv_even`, so the
 overlay's output is bit for bit the standalone's.
 
-**attention** is the Hy-Memory prefill attention kernel (online softmax, dh 128,
-GQA, KV cache in the decode layout) on all 32 cores: 4 CUs of 2 columns, one q
-head each per round (8 heads per round). A CU's q comes from its even column's
+**attention** is the prefill attention kernel of Gemma 4's sliding layers
+(online softmax, dh 256, 16 q / 8 kv heads, window 1024, scale 1: q and k are
+RMS-normed) on all 32 cores: 4 CUs of 2 columns, one q head each per round
+(4 heads per round). q is read in place from the q|k|v rows of the projection
+(row pitch `q_stride`), K / V from the engine's unrolled window buffer
+(`kv_row` pitch, V from `v_base`); the run starts at kv row `L_begin`, and the
+kernel masks keys outside (q - window, q]. A CU's q comes from its even column's
 shim and mem tile; the two CUs of a half of the array (columns 0-3, 4-7) share
 one KV head, streamed from shim 3 / 7 through mem tile 3 / 7 to all 16 cores of
 the half (GQA needs an even number of q heads per KV head).
+
+**attention (global)** (op `attn_g`) is the same kernel at dh 512 (the head dim
+is a runtime argument, so one core program serves both) for Gemma 4's global
+layers (16 q / 2 kv heads, causal over the whole prompt; K = V there, the
+engine writes the one tensor to both halves of its kv buffer). A dh-512 core
+needs its 16 x 512 fp32 accumulator (32 KB) beside q, K / V ping-pong and the
+scores, which does not fit one arena: only the 16 even-row cores work, each
+keeping its accumulator in the idle north neighbour's arena. Columns 0-3 take
+one q head, 4-7 the next (both share a KV head), 32 q rows per column per
+round, 128 per round; q and o go through each column's shim and mem tile, and
+ONE KV stream (K from shim 3, V from shim 2, through mem tile 3) is broadcast
+to all 16 cores. A layer is heads / 2 calls. The stream runs at ~12.5 GB/s.
 
 ## How it works
 
@@ -57,7 +74,7 @@ rest into the array when the op changes.
 * **base xclbin** (`iron/overlay_aie.py base`): per core an *arena* (one buffer
   both ops lay their buffers into, `iron/layout.py`), an RTP block and an op
   lock; per mem tile an arena; the core programs. No routes, no DMA chains.
-* **op variants** (`overlay_aie.py dq | attn`): base + that op's original locks,
+* **op variants** (`overlay_aie.py dq | attn | attn_g`): base + that op's original locks,
   chains and routes (`iron/dq_tiles.py`, `iron/attn_tiles.py`). Never run:
   `aiecc --aie-generate-txn` dumps their load-time configuration as register
   writes, `tools/extract_txn2.py` turns it into `host/op_configs.hpp`.
@@ -77,7 +94,7 @@ rest into the array when the op changes.
 
 A run of an op = [switch if needed] + [dq: re-arm for m / GLU] + RTP blocks +
 op lock = 1 on the op's cores + the op's usual shim DMAs + [dq: re-arm back to
-m = 128] (`gen_dq_run`, `gen_attn_run`).
+m = 128] (`gen_dq_run`, `gen_attn_run`, `gen_attn_g_run`).
 
 ## Rules for the caller
 
@@ -102,7 +119,9 @@ export PEANO_INSTALL_DIR=/path/to/llvm-aie-22.0.0.2026090201/llvm-aie   # the pi
 source ../../setup.sh   # FLM_Xclbin/setup.sh
 make            # kernels, base xclbin, both txn dumps, op table (+ check), run.exe
 ./run.exe       # --iters N (timing), --soak N (dispatches per shape),
-                # --attn-l L (attention rows = keys, default 512; e.g. 8192)
+                # --attn-l L (attention query rows, default 512), --attn-begin B
+                # (kv row of the first query), --window W, --attn-only,
+                # --global (the attn_g op: dh 512, 2 kv heads, window = all)
 ```
 
 `run.exe` needs `../../dequant_mm_bfp16_rtm2_glu_512x512x512` built (`make
@@ -114,15 +133,21 @@ bitstream` there): it is the bit-exact dequant_mm reference. It checks
    against an fp64 reference (rel-rms ~1.6-1.9%, GLU ~3.0-3.2%; plain + host GLU
    is printed beside it, ~2.7-2.8%);
 2. switches dq <-> attention both ways, next to reduced m and GLU runs;
-   attention against the CPU (cos >= 0.999) and its own first run;
+   attention against the CPU (cos >= 0.998: bf16 P.V over up to 1024 random
+   keys) and its own first run;
 3. a soak: 400 dispatches per shape, shapes and row counts shuffled;
 4. speed, and the switch cost.
 
-Result 2026-12-03: PASSED, soak 2000 / 2000; attention cos 0.99945 (L 512),
-0.99941 (2048), 0.99960 (8192).
+Result 2026-12-15 (Gemma 4 sliding attention, dh 256): PASSED, soak 500 / 500
+at --attn-l 2048; attention cos 0.99960 (L 256), 0.99941 (L 2048), 0.99899
+(L 512 from kv row 1024, full window).
+Global (attn_g, dh 512, --global --attn-only): cos 0.99954 (L 256, 852 us),
+0.99935 (L 2048, 22.3 ms), 0.99914 (L 512 from kv row 1000, 6.95 ms); the same
+rows after a partial and a full switch, and dq bit-exact after switching back.
+The sliding op with the runtime head dim: 4.90 ms at L 2048 (4.94 before).
 
-The engine (`FLM_DLL/detail/minicpm5_moe_npu`) keeps a copy of the op table:
-copy `host/op_configs.hpp` to its `minicpm5_moe_overlay_configs.hpp` after a
+The engine (`FLM_DLL/detail/gemma4_moe_npu`) keeps a copy of the op table:
+copy `host/op_configs.hpp` to its `gemma4_moe_overlay_configs.hpp` after a
 rebuild. Its `RTP_*` constants must match `iron/layout.py`.
 
 ## Peano

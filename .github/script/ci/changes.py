@@ -975,8 +975,10 @@ CORE_FAMILIES = {
 
 # Frontend sources that hold more than their engine's frontend:
 # modeling_gemma4e_dflash.cpp also implements Gemma4e_DFlash_Flash, and both
-# run its _speculative_loop.
+# run its _speculative_loop. modeling_gemma4e[_image|_audio] is the base of
+# every Gemma4e wrapper, Gemma4_Moe (gemma4-moe, its own engine) included.
 FRONTEND_FAMILIES = {
+    "gemma4e": ("gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash", "gemma4-moe"),
     "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
     "qwen3_reranker": ("qwen3-reranker",),
 }

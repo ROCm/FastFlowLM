@@ -1,17 +1,19 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-"""Prefill attention (Hy_mem_30BA3B/attention_prefill) DMA chains and locks, on arenas.
+"""Prefill attention DMA chains and locks, on arenas: Gemma 4's sliding layers
+(head dim 256, 16 q heads, 8 kv heads, window 1024).
 
-Same chains, locks and dimensions as the original attn_tile.py; every buffer is
-now (arena, offset) from layout.py. Only built into the "attn" variant.
+The chains of the Hy-Memory overlay's attention (Hy_mem_30BA3B/attention_prefill)
+with d = 256; every buffer is (arena, offset) from layout.py. Only built into the
+"attn" variant.
 """
 import aie.dialects.aie as aie
 
 from utils import lock_acquire, lock_release
-from layout import CT_AT, MT_AT_EVEN, MT_AT_ODD, elems
+from layout import CT_AT, CT_AG, MT_AT_EVEN, MT_AT_ODD, MT_AG, elems
 
-d = 128           # head dim
+d = 256           # head dim
 lq = 16
 lk = 16
 lk_mt = 128
@@ -198,4 +200,131 @@ def attn_memtile_odd(arena, tile):
                 aie.next_bd(block[8 - i])
         _o_in_chains(block, 9, arena, M, o_prod, o_cons, 24, ids)
         with block[24]:
+            aie.EndOp()
+
+
+# ---- global attention (attn_g): Gemma 4's global layers, head dim 512 -----------------
+# Even core rows only (16 cores); y in the north core's arena (kernel/dispatch.h).
+# Column c works on q rows 32 (c % 4) .. + 31 of the round (core row 0 the first 16,
+# core row 2 the next 16); columns 0-3 one q head, 4-7 the next. One K / V stream
+# (memtile 3) goes to all 16 cores: both heads of a run share their kv head.
+dg = 512
+lq_g_mt = 32       # q rows per column and round
+kv_half = 64       # K / V rows per memtile buffer (half a 128-row block)
+
+DQ_MT_BDS = set(range(0, 4)) | set(range(6, 12)) | set(range(24, 32))   # dequant_mm's memtile BDs
+CT_G_BDS = [6, 7, 13, 14, 15]                                             # free of dq (0..5) and attn (8..12)
+
+
+class BdPool:
+    """Memtile BD ids for attn_g: first the ids no other op uses on this column,
+    then attn's (a BD two ops use is rewritten at every switch to either; dequant_mm's
+    never, so its switches stay as cheap as before)."""
+
+    def __init__(self, col):
+        first = MT_EVEN_BD_FIRST if col % 2 == 0 else MT_ODD_BD_FIRST
+        n_even, n_odd = (10, 12) if col % 2 == 0 else (8, 8)
+        attn = set(range(first["even"], first["even"] + n_even)) | set(range(first["odd"], first["odd"] + n_odd))
+        self.free = {}
+        for parity, ids in ((0, range(0, 24)), (1, range(24, 48))):
+            ids = [i for i in ids if i not in DQ_MT_BDS]
+            self.free[parity] = [i for i in ids if i not in attn] + [i for i in ids if i in attn]
+
+    def take(self, channel):
+        return self.free[channel % 2].pop(0)
+
+
+def attn_g_core(arena, tile):
+    """S2MM 0: q (16 x 512), S2MM 1: K / V tiles, MM2S 0: o pieces (as attn_core)"""
+    q_prod = aie.lock(tile, lock_id=0, init=1)
+    q_cons = aie.lock(tile, lock_id=1, init=0)
+    in_prod = aie.lock(tile, lock_id=2, init=2)
+    in_cons = aie.lock(tile, lock_id=3, init=0)
+    o_prod = aie.lock(tile, lock_id=4, init=2)
+    o_cons = aie.lock(tile, lock_id=5, init=0)
+    A = CT_AG
+    ids = iter(CT_G_BDS)
+
+    @aie.mem(tile)
+    def body(block):
+        aie.dma_start(aie.DMAChannelDir.S2MM, 0, dest=block[1], chain=block[2])
+        with block[1]:
+            lock_acquire(q_prod, 1)
+            bd(arena, A["q"], lq * dg, bd_id=next(ids))
+            lock_release(q_cons, 1)
+            aie.next_bd(block[1])
+        with block[2]:
+            aie.dma_start(aie.DMAChannelDir.S2MM, 1, dest=block[3], chain=block[5])
+        for i, buf in enumerate(("in0", "in1")):
+            with block[3 + i]:
+                lock_acquire(in_prod, 1)
+                bd(arena, A[buf], lk * dg, bd_id=next(ids))
+                lock_release(in_cons, 1)
+                aie.next_bd(block[4 - i])
+        with block[5]:
+            aie.dma_start(aie.DMAChannelDir.MM2S, 0, dest=block[6], chain=block[8])
+        for i, buf in enumerate(("o0", "o1")):
+            with block[6 + i]:
+                lock_acquire(o_cons, 1)
+                bd(arena, A[buf], 64, bd_id=next(ids))
+                lock_release(o_prod, 1)
+                aie.next_bd(block[7 - i])
+        with block[8]:
+            aie.EndOp()
+
+
+def attn_g_memtile(arena, tile, col, has_kv):
+    """q in (S2MM 0) -> core rows 0 / 2 (MM2S 0 / 1); o from core rows 0 / 2 (S2MM 2 / 3)
+    -> shim (MM2S 5). has_kv: K in (S2MM 4), V in (S2MM 5) -> all 16 cores (MM2S 2),
+    per 128-row block K rows 0-63, 64-127, then V rows 0-63, 64-127 (the kernel's order)."""
+    M = MT_AG
+    d = dg
+    ids = BdPool(col)
+    q_prod = aie.lock(tile, lock_id=0, init=2)
+    q_cons = [aie.lock(tile, lock_id=1, init=0), aie.lock(tile, lock_id=2, init=0)]
+    o_prod = [aie.lock(tile, lock_id=3, init=2), aie.lock(tile, lock_id=4, init=0)]
+    o_cons = aie.lock(tile, lock_id=5, init=0)
+    q_dims = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)]
+    o_dims = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)]
+    kv_dims = [(kv_half // lk, lk * d), (lk, 8), (d // 8, lk * 8), (8, 1)]
+    S2MM, MM2S = aie.DMAChannelDir.S2MM, aie.DMAChannelDir.MM2S
+    # (direction, channel, [(byte offset, length, dims, acquire, release)] in loop order)
+    chans = [
+        (S2MM, 0, [(M[b], lq_g_mt * d, None, q_prod, q_cons[0]) for b in ("q0", "q1")]),
+        (MM2S, 0, [(M[b], lq * d, q_dims, q_cons[0], q_cons[1]) for b in ("q0", "q1")]),
+        (MM2S, 1, [(M[b] + 2 * lq * d, lq * d, q_dims, q_cons[1], q_prod) for b in ("q0", "q1")]),
+        (S2MM, 2, [(M[b], lq * d, o_dims, o_prod[0], o_prod[1]) for b in ("o0", "o1")]),
+        (S2MM, 3, [(M[b] + 2 * lq * d, lq * d, o_dims, o_prod[1], o_cons) for b in ("o0", "o1")]),
+        (MM2S, 5, [(M[b], lq_g_mt * d, None, o_cons, o_prod[0]) for b in ("o0", "o1")]),
+    ]
+    if has_kv:
+        k_prod = aie.lock(tile, lock_id=6, init=2)
+        k_cons = aie.lock(tile, lock_id=7, init=0)
+        v_prod = aie.lock(tile, lock_id=8, init=2)
+        v_cons = aie.lock(tile, lock_id=9, init=0)
+        chans += [
+            (S2MM, 4, [(M[b], kv_half * d, kv_dims, k_prod, k_cons) for b in ("k0", "k1")]),
+            (S2MM, 5, [(M[b], kv_half * d, kv_dims, v_prod, v_cons) for b in ("v0", "v1")]),
+            (MM2S, 2, [(M["k0"], kv_half * d, None, k_cons, k_prod), (M["k1"], kv_half * d, None, k_cons, k_prod),
+                       (M["v0"], kv_half * d, None, v_cons, v_prod), (M["v1"], kv_half * d, None, v_cons, v_prod)]),
+        ]
+
+    @aie.memtile_dma(tile)
+    def body(block):
+        pos = 0          # the block that starts the next channel (0: the entry block)
+        for direction, channel, bufs in chans:
+            first, nxt = pos + 1, pos + 1 + len(bufs)
+            if pos == 0:
+                aie.dma_start(direction, channel, dest=block[first], chain=block[nxt])
+            else:
+                with block[pos]:
+                    aie.dma_start(direction, channel, dest=block[first], chain=block[nxt])
+            for i, (off, length, dims, acq, rel) in enumerate(bufs):
+                with block[first + i]:
+                    lock_acquire(acq, 1)
+                    bd(arena, off, length, dims, bd_id=ids.take(channel))
+                    lock_release(rel, 1)
+                    aie.next_bd(block[first + (i + 1) % len(bufs)])
+            pos = nxt
+        with block[pos]:
             aie.EndOp()
