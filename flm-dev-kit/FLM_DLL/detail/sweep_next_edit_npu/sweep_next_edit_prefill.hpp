@@ -9,6 +9,7 @@
 #include "npu_utils/npu_utils.hpp"
 #include "sweep_next_edit_model_def.hpp"
 #include "sweep_next_edit_mm_bfp16.hpp"
+#include "sweep_next_edit_launch.hpp"
 #include "utils/avx512_util.hpp"
 
 // #define SWEEP_NEXT_EDIT_PREFILL_PROFILE
@@ -285,6 +286,11 @@ struct sweep_next_edit_prefill_context {
     npu_app_manager* mha_app_manager;
     mm_t mm;
     npu_app mha_engine;
+    sne_launch ll;
+#if !defined(FLM_USE_HRX)
+    std::vector<std::unique_ptr<xrt::runlist>> attn_rl;
+    std::vector<const void*> attn_rl_kv;
+#endif
 
     std::vector<buffer<u8>> w;
     std::vector<std::vector<f32>> bq;
@@ -293,6 +299,7 @@ struct sweep_next_edit_prefill_context {
     static constexpr int L_MIN = 256;
     static constexpr int GROUP_ROUNDS = 3;
     static constexpr double ATTN_CPU_MAX_WORK = 6.0e5;
+    static constexpr double ATTN_CPU_MAX_WORK_SWITCH = 4.0e4;
 
     uint32_t MAX_L = 0;
     size_t K03_offset = 0;
@@ -326,7 +333,14 @@ struct sweep_next_edit_prefill_context {
         uint32_t MAX_L
     ) : desc(model_desc), npu(npu), MAX_L(MAX_L) {
         this->mm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm_bfp16.xclbin"));
-        this->mha_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "attn.xclbin"));
+        // runlists need preemption off
+        if (!npu->is_preemption_enabled()
+            && this->ll.ensure(this->mm_app_manager, utils::path_join(config.exec_path, "xclbins", config.model_name, "sne_prefill.switches"))) {
+            header_print("sne prefill", "attention shares the GEMM hardware context (control-packet switches)");
+            this->mha_app_manager = this->mm_app_manager;
+        } else {
+            this->mha_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "attn.xclbin"));
+        }
         this->mm.init(npu, this->mm_app_manager, desc->D, desc->DQ, desc->DK, desc->DV, desc->intermediate_size);
         this->mha_engine = this->mha_app_manager->create_app();
         if (desc->DH != (uint32_t)sne_mha::HEAD_DIM || desc->num_heads != 3 * desc->num_kv_heads) {
@@ -335,6 +349,10 @@ struct sweep_next_edit_prefill_context {
         this->w.resize(desc->num_hidden_layers);
         this->bq.resize(desc->num_hidden_layers);
         this->bv.resize(desc->num_hidden_layers);
+#if !defined(FLM_USE_HRX)
+        this->attn_rl.resize(desc->num_hidden_layers);
+        this->attn_rl_kv.assign(desc->num_hidden_layers, nullptr);
+#endif
     }
 
     uint32_t get_chunk_size() { return sne_mha::CHUNK; }
@@ -406,6 +424,7 @@ struct sweep_next_edit_prefill_context {
             this->q = this->mha_engine.create_bo_buffer<bf16>((size_t)rows * DQ);
             this->attn_out = this->mha_engine.create_bo_buffer<bf16>((size_t)rows * DQ);
             mm.reserve_x(rows);
+            this->_drop_attn_runlists();
         }
         this->q.memset(bf16(0.0f));
         this->q.sync_to_device();
@@ -415,6 +434,7 @@ struct sweep_next_edit_prefill_context {
                 s.L_begin_chunked, s.L_end_chunked, this->MAX_L, false, -1);
             this->L_begin_chunked_old = s.L_begin_chunked;
             this->L_end_chunked_old = s.L_end_chunked;
+            this->_drop_attn_runlists();
         }
 
         const uint32_t half = desc->DH / 2;
@@ -697,7 +717,41 @@ struct sweep_next_edit_prefill_context {
     /// @brief host attention when L_in * (keys per query, on average) is at most this
     bool _attn_on_cpu(const sweep_next_edit_prefill_shape& s) const {
         const double work = (double)s.L_in * ((double)s.L_begin + 0.5 * s.L_in);
-        return work <= ATTN_CPU_MAX_WORK;
+        return work <= (this->ll.ready ? ATTN_CPU_MAX_WORK_SWITCH : ATTN_CPU_MAX_WORK);
+    }
+
+    /// @brief True when this pass runs the attention on the switches (sweep_next_edit_launch.hpp): the caller then
+    ///        holds the array lock from the first layer to the last.
+    bool needs_array_lock(const sweep_next_edit_prefill_shape& s) {
+        return this->ll.ready && !this->_attn_on_cpu(s);
+    }
+
+    void _drop_attn_runlists() {
+#if !defined(FLM_USE_HRX)
+        for (auto& rl : this->attn_rl) rl.reset();
+        std::fill(this->attn_rl_kv.begin(), this->attn_rl_kv.end(), nullptr);
+#endif
+    }
+
+    /// @brief The NPU attention of one layer: with the switches one runlist (cold_mm, mm_then_attn, attention,
+    ///        attn_then_mm) in the GEMM's context, kept per layer until the sequence or a buffer changes.
+    void _attn_npu(int layer_idx, buffer<bf16>& kv_cache) {
+#if !defined(FLM_USE_HRX)
+        if (this->ll.ready) {
+            std::unique_ptr<xrt::runlist>& rl = this->attn_rl[layer_idx];
+            if (!rl || this->attn_rl_kv[layer_idx] != kv_cache.data()) {
+                std::vector<sne_launch::hop> hops(1);
+                hops[0].to = "mm_then_attn";
+                hops[0].runs.push_back(this->mha_engine.create_run(this->attn_out, this->q, kv_cache));
+                rl = std::make_unique<xrt::runlist>(this->ll.build(this->mm_app_manager, hops, "attn_then_mm"));
+                this->attn_rl_kv[layer_idx] = kv_cache.data();
+            }
+            rl->execute();
+            rl->wait();
+            return;
+        }
+#endif
+        this->mha_engine(this->attn_out, this->q, kv_cache);
     }
 
     /// @brief Runs one decoder layer over the new tokens, in place on the residual.
@@ -734,7 +788,7 @@ struct sweep_next_edit_prefill_context {
         if (this->_attn_on_cpu(s)) {
             this->_attn_cpu(s, kv_cache);
         } else {
-            this->mha_engine(this->attn_out, this->q, kv_cache);
+            this->_attn_npu(layer_idx, kv_cache);
             sne_npu::sync_from_device_range(this->attn_out, (size_t)s.L_offset * DQ, (size_t)s.L_in * DQ);
         }
         PREFILL_PROF_TICK("mha");

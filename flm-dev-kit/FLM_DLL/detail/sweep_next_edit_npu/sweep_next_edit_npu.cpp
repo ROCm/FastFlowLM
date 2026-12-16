@@ -203,6 +203,8 @@ buffer<bf16> sweep_next_edit_npu::Impl::_prefill_with_mm(std::vector<int> &ids)
         this->embedding->forward(ids[i], row);
     }
     this->pctx->begin(shape);
+    // warm switches need the array to themselves from the first layer to the last (sweep_next_edit_launch.hpp)
+    sne_array_lock array(this->pctx->needs_array_lock(shape));
 
     for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++)
     {

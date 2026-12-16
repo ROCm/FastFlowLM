@@ -96,8 +96,8 @@ directories:
 	mkdir -p $(BIN_DIR)
 	mkdir -p $(LIB_DIR)
 
-$(TARGET): $(SOURCES)
-	$(CXX) $(LIB_FLAGS) -o $@ $^ $(LDFLAGS)
+$(TARGET): $(SOURCES) $(HEADERS)
+	$(CXX) $(LIB_FLAGS) -o $@ $(SOURCES) $(LDFLAGS)
 
 
 clean:

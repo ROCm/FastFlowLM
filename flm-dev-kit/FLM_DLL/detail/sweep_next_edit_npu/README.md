@@ -73,7 +73,7 @@ per token (`_prefill_with_mv`).
 
 | Step | Where |
 | --- | --- |
-| q/k/v, o, up/gate, down projections | `mm_bfp16.xclbin` (kernel unit `FLM_Xclbin/MiniCPM_V_BF16/bfp16_mm`) |
+| q/k/v, o, up/gate, down projections | `mm_bfp16.xclbin` (`MiniCPM_V_BF16/bfp16_mm`, built by `FLM_Xclbin/Sweep_Next_Edit/prefill_switches`) |
 | attention | `attn.xclbin` (`generic_prefill_attention`, DH 128, 3 q heads per kv head), or the host for small batches |
 | RMS norms, biases, RoPE, SiLU, residual (fp32) | host |
 
@@ -87,5 +87,11 @@ per token (`_prefill_with_mv`).
 - `sne_mha::gen_mha_seq_d128_q3` is a copy of `detail/mha`'s `_gen_mha_seq_d128_q3`, which is written for
   24 q / 8 kv heads (the fourth compute unit starts at q head 18, kv head 6). Here those are 3 * heads / 4 and
   heads / 4. It expects the K03 | K47 | V03 | V47 cache planes.
-- Host attention is used when `L_in * (L_begin + L_in / 2) <= ATTN_CPU_MAX_WORK`: it saves the two xclbin
-  switches per layer, which cost more than the attention itself for short batches.
+- The attention runs in the GEMM's hardware context (`sweep_next_edit_launch.hpp`, a copy of
+  `qwen4_moe_vision_launch.hpp`): per layer one runlist of `cold_mm`, `mm_then_attn`, the attention and
+  `attn_then_mm`, the control-packet switches from `sne_prefill.switches` (about 0.4 ms in all, instead of two
+  context switches of about 2.4 ms). The runlists are kept per layer until the sequence or a buffer changes; the
+  pass holds the system-wide array lock. `SNE_PREFILL_NO_SWITCH=1`, preemption, HRX or a missing file fall back
+  to a second context for `attn.xclbin`.
+- Host attention is used when `L_in * (L_begin + L_in / 2)` is at most `ATTN_CPU_MAX_WORK_SWITCH` (with the
+  switches) or `ATTN_CPU_MAX_WORK` (two contexts): below that the NPU attention plus its switches costs more.
