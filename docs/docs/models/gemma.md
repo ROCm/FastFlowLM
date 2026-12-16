@@ -198,7 +198,7 @@ flm run gemma4-it:26b-a4b
 
 📝 **Note:**
 
-- **Memory:** ~18.2 GB download (16.9 GB text weights, 1.3 GB vision); TODO loaded GB (peak RSS); needs a system with 64 GB of RAM or more (TODO verify on a 32 GB box).
+- **Memory:** ~18.2 GB download (16.9 GB text weights, 1.3 GB vision); about 20 GB resident at a 32K context, up to about 23 GB when `flm serve` keeps its prefix cache. A system with 64 GB of RAM or more is recommended; 32 GB systems are untested.
 - **Requires FastFlowLM v1.0.17 or later.**
 - This model takes text and images; unlike the E2B / E4B / 12B models it has no audio input.
 - In server mode, see the [OpenAI API multimodal example](https://fastflowlm.com/docs/instructions/server/openapi/#%EF%B8%8F-example-multi-modal-input).

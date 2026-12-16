@@ -59,3 +59,37 @@ AMD Ryzen™ AI 7 350 (Kraken Point) with 32 GB DRAM; performance is comparable 
 | **Gemma 4 12B**   | XDNA2    | 3.4|
 
 > This test uses a short prompt: “Describe this image.”
+
+---
+
+### **Test System 2:** 
+
+AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is comparable to other Strix Halo and Strix Point systems.
+
+> **Note:** Gemma 4 26B-A4B results are based on FastFlowLM v1.0.17.
+
+---
+
+### 🚀 Decoding Speed (TPS, or Tokens per Second, starting @ different context lengths)
+
+| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| **Gemma 4 26B-A4B**  | XDNA2    | 17.6 | 17.4 | 17.2 | 16.8 | 15.8 | 14.3 |
+
+---
+
+### 🚀 Prefill Speed (TPS, or Tokens per Second, with different prompt lengths)
+
+| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
+| **Gemma 4 26B-A4B**   | XDNA2    | 1269 | 1631 | 1621 | 1562 | 1439 | 1243 |
+
+---
+
+### 🚀 Prefill TTFT with Image (Seconds)
+
+| **Model**        | **HW**       | **Image** |
+|------------------|--------------------|--------:|
+| **Gemma 4 26B-A4B**   | XDNA2    | 1.36 |
+
+> This test uses a short prompt: “Describe this image.”
