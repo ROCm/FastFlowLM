@@ -173,12 +173,13 @@ int main(int argc, char** argv) {
             buffer<bf16> y = app.create_bo_buffer<bf16>((size_t)geo.covered * Dy);
             memcpy(qw.data(), wpack.data(), wbytes);
             qw.sync_to_device();
-            // x: N(0, 1), every 64th channel x 16; rows past `rows` are zero
+            // x: N(0, 1), every 64th channel x X_OUTLIER (default 16); rows past `rows` are zero
+            const float outlier = getenv("X_OUTLIER") ? (float)atof(getenv("X_OUTLIER")) : 16.f;
             std::vector<uint16_t> x((size_t)geo.covered * sh.Din, 0);
             std::normal_distribution<float> xd(0.f, 1.f);
             for (size_t r = 0; r < rows; r++)
                 for (size_t k = 0; k < sh.Din; k++) {
-                    const float v = xd(rng) * (k % 64 == 7 ? 16.f : 1.f);
+                    const float v = xd(rng) * (k % 64 == 7 ? outlier : 1.f);
                     x[r * sh.Din + k] = double_to_bf16_bits(v);
                 }
             pack_x::pack(xp.data(), x.data(), geo.covered, sh.Din, sh.Din, geo.m);
