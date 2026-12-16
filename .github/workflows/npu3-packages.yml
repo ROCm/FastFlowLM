@@ -15,12 +15,18 @@ name: npu3 packages
 #                 devkit-aie4-<lin|win>-xrt (engines and images under src/).
 #   lin-package   lin-build.yml, XRT-portable with the aie4 engines: the
 #                 Linux tar.gz (artifact "portable").
-#   win-package   The Windows XRT package on the npu3 runner (artifact
-#                 npu3-fastflowlm-windows-<sha>): what win-build.yml's XRT
-#                 build makes, without its writes outside the job (the
+#   win-package   The Windows packages on the npu3 runner, what win-build.yml's
+#                 XRT build makes, without its writes outside the job (the
 #                 C:\dev cache, sccache, a system Rust). The runner is shared.
-#   contents      Lists both packages and checks each has every engine and
-#                 its images.
+#                   XRT   npu3-fastflowlm-windows-<sha>
+#                   Core  npu3-core-fastflowlm-windows-<sha>: flm built with
+#                         FLM_ENABLE_CORE against the ryzenai-corelib SDK that
+#                         src/include/core/corelib_api.hpp pins, which
+#                         fetch_corelib.ps1 downloads from the internal
+#                         Artifactory (the npu3 runner is inside the network),
+#                         with ryzenai_corelib.dll and its per-model DLLs.
+#   contents      Lists the three packages and checks each has every engine
+#                 and its images, and that the Core one is a corelib build.
 #
 # Engines: the ops matrix in devkit-aie4.yml; every job here takes whatever
 # engines it built.
@@ -42,6 +48,7 @@ on:
       - .github/workflows/lin-build.yml
       - .github/actions/lin-build/**
       - .github/script/ci/setup_windows_deps.ps1
+      - .github/script/ci/fetch_corelib.ps1
       - .github/script/ci/check_no_copyleft_libs.sh
       - .github/windows-deps/**
   workflow_dispatch:
@@ -82,12 +89,23 @@ jobs:
       devkit-aie4: true
 
   win-package:
-    name: Windows XRT package
+    name: Windows ${{ matrix.variant }} package
     needs: aie4
     runs-on: [self-hosted, Windows, npu3]
     timeout-minutes: 90
     permissions:
       contents: read
+    strategy:
+      # Each package ships on its own; one failing must not cancel the other.
+      fail-fast: false
+      matrix:
+        include:
+          - variant: XRT
+            artifact: npu3-fastflowlm-windows
+            build-dir: build
+          - variant: Core
+            artifact: npu3-core-fastflowlm-windows
+            build-dir: build-core
     env:
       # MSBuild leaves no worker nodes running after the job.
       MSBUILDDISABLENODEREUSE: "1"
@@ -142,6 +160,14 @@ jobs:
         shell: powershell
         run: .github\script\ci\setup_windows_deps.ps1 -Root (Join-Path $env:RUNNER_TEMP "win-deps")
 
+      # The SDK under RUNNER_TEMP: download, check its SHA-256 and version,
+      # unpack. Its root goes to CMake.
+      - name: Fetch ryzenai-corelib
+        id: corelib
+        if: matrix.variant == 'Core'
+        shell: powershell
+        run: .\.github\script\ci\fetch_corelib.ps1 -OutDir (Join-Path $env:RUNNER_TEMP "corelib")
+
       # src/lib/xrt/<engine>_aie4.dll and .lib, src/xclbins/images/.
       - name: Add the aie4 engines
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -179,32 +205,52 @@ jobs:
         with:
           arch: x64
 
-      # win-build's XRT build (preset windows-ninja, OGA hip-ep on), without
-      # a compiler cache. src/CMakeLists.txt takes Boost from C:/dev: the CL
-      # and LINK variables put the RUNNER_TEMP copy first, and XRT_INCLUDE_DIR
-      # / XRT_LIB_DIR point at it.
+      # win-build's XRT and Core builds (preset windows-ninja; XRT with OGA
+      # hip-ep, Core with FLM_ENABLE_CORE), without a compiler cache.
+      # src/CMakeLists.txt takes Boost from C:/dev: the CL and LINK variables
+      # put the RUNNER_TEMP copy first, and XRT_INCLUDE_DIR / XRT_LIB_DIR
+      # (and corelib's Boost headers) point at it.
       - name: Build
         shell: powershell
         working-directory: src
+        env:
+          VARIANT: ${{ matrix.variant }}
+          BUILD_DIR: ${{ matrix.build-dir }}
+          CORELIB_ROOT: ${{ steps.corelib.outputs.root }}
         run: |
           $ErrorActionPreference = "Stop"
           $deps = (Join-Path $env:RUNNER_TEMP "win-deps").Replace('\', '/')
           $env:CL = "/I$deps/boost_1_88_0"
           $env:LINK = "/LIBPATH:$deps/boost_1_88_0/stage/lib"
-          cmake --preset windows-ninja -DFLM_ENABLE_OGA_HIPEP=ON `
-            "-DXRT_INCLUDE_DIR=$deps/XRT/src/runtime_src/core/include" `
-            "-DXRT_LIB_DIR=$deps/xrtNPUfromDLL"
+          $options = @(
+            "-DXRT_INCLUDE_DIR=$deps/XRT/src/runtime_src/core/include",
+            "-DXRT_LIB_DIR=$deps/xrtNPUfromDLL")
+          if ($env:VARIANT -eq 'Core') {
+            if (-not $env:CORELIB_ROOT) { throw 'fetch_corelib.ps1 did not report the corelib SDK root' }
+            $options += @("-DFLM_ENABLE_CORE=ON",
+                          "-DRYZENAI_CORELIB_ROOT=$($env:CORELIB_ROOT.Replace('\', '/'))",
+                          "-DFLM_CORELIB_BOOST_INCLUDE_DIR=$deps/boost_1_88_0")
+          } else {
+            $options += "-DFLM_ENABLE_OGA_HIPEP=ON"
+          }
+          cmake --preset windows-ninja -B $env:BUILD_DIR @options
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build --parallel
+          cmake --build $env:BUILD_DIR --parallel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # win-build.yml's "Prepare package files", XRT variant.
+      # win-build.yml's "Prepare package files", XRT variant. Core adds what
+      # the build put beside flm.exe: ryzenai_corelib.dll and its per-model
+      # DLLs (corelib loads those only from its own folder), and checks
+      # flm.exe imports ryzenai_corelib.dll.
       - name: Prepare package files
         shell: powershell
         working-directory: src
+        env:
+          VARIANT: ${{ matrix.variant }}
+          BUILD_DIR: ${{ matrix.build-dir }}
         run: |
           $ErrorActionPreference = "Stop"
-          $build = Join-Path $env:GITHUB_WORKSPACE "src\build"
+          $build = Join-Path $env:GITHUB_WORKSPACE "src\$env:BUILD_DIR"
           $dist = "dist"
           if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
           New-Item -ItemType Directory -Force $dist | Out-Null
@@ -219,11 +265,18 @@ jobs:
           Copy-Item -Path ..\THIRD_PARTY_NOTICES.txt -Destination $dist\ -Force
           Copy-Item -Path .\lib\xrt\*.dll -Destination $dist\ -Force
           Copy-Item -Path .\lib\*.dll -Destination $dist\ -Force
+          $imports = dumpbin /nologo /dependents $dist\flm.exe | Out-String
+          if ($env:VARIANT -eq 'Core') {
+            Copy-Item -Path $build\*.dll -Destination $dist\ -Force
+            if (-not (Test-Path $dist\ryzenai_corelib.dll)) { throw "no ryzenai_corelib.dll beside flm.exe in $build" }
+            if ($imports -notmatch 'ryzenai_corelib\.dll') { throw "flm.exe does not import ryzenai_corelib.dll" }
+            Get-ChildItem $dist -Filter "ryzenai_corelib*.dll" | Format-Table Name, Length -AutoSize | Out-String | Write-Host
+          }
 
       - name: Upload the package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: npu3-fastflowlm-windows-${{ github.sha }}
+          name: ${{ matrix.artifact }}-${{ github.sha }}
           path: src/dist/
           retention-days: 7
           if-no-files-found: error
@@ -252,11 +305,17 @@ jobs:
           name: portable
           path: linux
 
-      - name: Download the Windows package
+      - name: Download the Windows XRT package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: npu3-fastflowlm-windows-${{ github.sha }}
           path: windows
+
+      - name: Download the Windows Core package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npu3-core-fastflowlm-windows-${{ github.sha }}
+          path: windows-core
 
       # The engine names: devkit-aie4-ops-<engine> holds <engine>/ops/...
       - name: Download the op headers
@@ -274,45 +333,63 @@ jobs:
           merge-multiple: true
           path: images
 
-      # Every engine's library and every image folder in both packages: on
+      # Every engine's library and every image folder in every package: on
       # Linux lib/lib<engine>_aie4.so and images/<folder>/, on Windows
       # <engine>_aie4.dll beside flm.exe and xclbins/images/<folder>/, with
-      # as many files as the run built.
+      # as many files as the run built. The Core package also has
+      # ryzenai_corelib.dll and its per-model DLLs, and its flm.exe imports
+      # ryzenai_corelib.dll; the XRT one's does not.
       - name: List the packages
         run: |
           set -euo pipefail
           tarball=$(ls linux/*.tar.gz)
           tar tzf "${tarball}" | grep -v '/$' | sort > linux.txt
-          (cd windows && find . -type f | sed 's|^\./||' | sort) > windows.txt
+          for win in windows windows-core; do
+            (cd "${win}" && find . -type f | sed 's|^\./||' | sort) > "${win}.txt"
+          done
+          imports() { objdump -p "$1/flm.exe" | sed -n 's/^\s*DLL Name: //p'; }
           status=0
           {
             echo "### npu3 packages"
             echo
-            echo "| | Linux \`${tarball##*/}\` | Windows |"
-            echo "|---|---|---|"
+            echo "| | Linux \`${tarball##*/}\` | Windows XRT | Windows Core |"
+            echo "|---|---|---|---|"
             for ops in ops/*/; do
               engine=$(basename "${ops}")
               lin=$(grep -E "(^|/)lib${engine}_aie4\.so$" linux.txt || true)
               win=$(grep -E "(^|/)${engine}_aie4\.dll$" windows.txt || true)
-              echo "| ${engine} | ${lin:-MISSING} | ${win:-MISSING} |"
-              if [ -z "${lin}" ] || [ -z "${win}" ]; then status=1; fi
+              core=$(grep -E "(^|/)${engine}_aie4\.dll$" windows-core.txt || true)
+              echo "| ${engine} | ${lin:-MISSING} | ${win:-MISSING} | ${core:-MISSING} |"
+              if [ -z "${lin}" ] || [ -z "${win}" ] || [ -z "${core}" ]; then status=1; fi
             done
             for folder in images/xclbins/images/*/; do
               name=$(basename "${folder}")
               built=$(find "${folder}" -type f | wc -l)
               lin=$(grep -c "^images/${name}/" linux.txt || true)
               win=$(grep -c "^xclbins/images/${name}/" windows.txt || true)
-              echo "| images/${name} (${built} files built) | ${lin} files | ${win} files |"
-              if [ "${lin}" -ne "${built}" ] || [ "${win}" -ne "${built}" ]; then status=1; fi
+              core=$(grep -c "^xclbins/images/${name}/" windows-core.txt || true)
+              echo "| images/${name} (${built} files built) | ${lin} files | ${win} files | ${core} files |"
+              if [ "${lin}" -ne "${built}" ] || [ "${win}" -ne "${built}" ] || [ "${core}" -ne "${built}" ]; then status=1; fi
             done
+            corelib=$(grep -cx 'ryzenai_corelib\.dll' windows-core.txt || true)
+            models=$(grep -cE '^ryzenai_corelib_model_.+\.dll$' windows-core.txt || true)
+            xrt_corelib=$(grep -c '^ryzenai_corelib' windows.txt || true)
+            echo "| ryzenai_corelib.dll / per-model DLLs | - | ${xrt_corelib} | ${corelib} / ${models} |"
+            if [ "${corelib}" -ne 1 ] || [ "${models}" -eq 0 ] || [ "${xrt_corelib}" -ne 0 ]; then status=1; fi
+            win_import=$(imports windows | grep -ci '^ryzenai_corelib\.dll$' || true)
+            core_import=$(imports windows-core | grep -ci '^ryzenai_corelib\.dll$' || true)
+            echo "| flm.exe imports ryzenai_corelib.dll | - | ${win_import} | ${core_import} |"
+            if [ "${win_import}" -ne 0 ] || [ "${core_import}" -ne 1 ]; then status=1; fi
           } > summary.md
           cat summary.md | tee -a "${GITHUB_STEP_SUMMARY}"
           echo "--- Linux package (without xclbins and images)"
           grep -vE '^(xclbins|images)/' linux.txt
-          echo "--- Windows package (without xclbins)"
-          grep -v '^xclbins/' windows.txt
+          for win in windows windows-core; do
+            echo "--- ${win} package (without xclbins)"
+            grep -v '^xclbins/' "${win}.txt"
+          done
           echo "--- aie4 images (Linux)"
           grep '^images/' linux.txt
-          echo "--- aie4 images (Windows)"
+          echo "--- aie4 images (Windows XRT)"
           grep '^xclbins/images/' windows.txt
           exit "${status}"
