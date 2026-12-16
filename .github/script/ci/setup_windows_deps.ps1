@@ -102,8 +102,11 @@ if (-not (Test-Path $BoostLib)) {
 
     Write-Host "Building Boost.ProgramOptions"
     $build = Join-Path $Scratch "boost-po-build"
+    # Forward slashes: CMake reads a backslash path under C:\Users (a -Root
+    # in RUNNER_TEMP) as the invalid escape \U.
+    $BoostRootCMake = $BoostDir.Replace('\', '/')
     Invoke-Native "boost_program_options configure" {
-        cmake -S (Join-Path $DepsDir "boost_program_options") -B $build "-DBOOST_ROOT=$BoostDir"
+        cmake -S (Join-Path $DepsDir "boost_program_options") -B $build "-DBOOST_ROOT=$BoostRootCMake"
     }
     Invoke-Native "boost_program_options build" {
         cmake --build $build --config Release --parallel
