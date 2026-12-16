@@ -68,6 +68,24 @@ host constants too.
 
 ## Prefill
 
-Prefill runs the decode layer one token at a time (`_prefill_with_mv`): correct, but about 26 ms per prompt
-token. The matrix-matrix prefill (`_prefill_with_mm`, `sweep_next_edit_prefill.hpp`) is still the qwen3 code
-and is compiled only with `SNE_PREFILL_NPU`; it is not adapted to Q8_0, the biases or the K shift yet.
+Prompts of 16 tokens or more go through `sweep_next_edit_prefill.hpp`; shorter ones run the decode layer once
+per token (`_prefill_with_mv`).
+
+| Step | Where |
+| --- | --- |
+| q/k/v, o, up/gate, down projections | `mm_bfp16.xclbin` (kernel unit `FLM_Xclbin/MiniCPM_V_BF16/bfp16_mm`) |
+| attention | `attn.xclbin` (`generic_prefill_attention`, DH 128, 3 q heads per kv head), or the host for small batches |
+| RMS norms, biases, RoPE, SiLU, residual (fp32) | host |
+
+- Weights: at load, every layer's Q8_0 tensors are turned into bf16 (`sne_q80`) and packed into the kernel's
+  bfp16 layout (`sne_mm::pack_w`, about 62 MB per layer). Output rows are padded to 1024 with zero rows.
+- The kernel's Y row pitch is at most 8192, so up|gate (2 x 9216 rows, 512-row slabs of up then gate, as in
+  the decode layout) is split into three calls of 6144 rows.
+- The new tokens run in groups of `GROUP_ROUNDS` x 256 rows; the host packs or post-processes one group while
+  the NPU runs the next group's gemm.
+- K cache rows follow the decode rule: RoPE(k + bk) - bk (see "The K bias").
+- `sne_mha::gen_mha_seq_d128_q3` is a copy of `detail/mha`'s `_gen_mha_seq_d128_q3`, which is written for
+  24 q / 8 kv heads (the fourth compute unit starts at q head 18, kv head 6). Here those are 3 * heads / 4 and
+  heads / 4. It expects the K03 | K47 | V03 | V47 cache planes.
+- Host attention is used when `L_in * (L_begin + L_in / 2) <= ATTN_CPU_MAX_WORK`: it saves the two xclbin
+  switches per layer, which cost more than the attention itself for short batches.

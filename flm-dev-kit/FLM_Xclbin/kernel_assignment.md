@@ -358,7 +358,9 @@ use. `—` means CI has no build target for that kernel yet; FastFlowLM ships a 
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
+| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_3` | Peano |
 | `layer.xclbin` | `xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B` | Peano |
+| `mm_bfp16.xclbin` | `xclbins-MiniCPM_V_BF16_bfp16_mm` | Peano |
 
 ### Gemma
 

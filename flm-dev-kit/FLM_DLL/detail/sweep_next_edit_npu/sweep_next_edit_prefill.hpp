@@ -1,23 +1,16 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
 
 #ifndef __SWEEP_NEXT_EDIT_PREFILL_HPP__
 #define __SWEEP_NEXT_EDIT_PREFILL_HPP__
-#include "modules/gemm.hpp"
-#include "modules/dequant.hpp"
-#include "modules/mha.hpp"
-#include "tensor_2d.hpp"
+#include <cmath>
+#include <cstring>
+#include <vector>
+#include "npu_utils/npu_utils.hpp"
 #include "sweep_next_edit_model_def.hpp"
-#include "sweep_next_edit_cpu_functions.hpp"
+#include "sweep_next_edit_mm_bfp16.hpp"
+#include "utils/avx512_util.hpp"
 
-// ---------------------------------------------------------------------------
-// Prefill profiling.
-// Enable by compiling with -DSWEEP_NEXT_EDIT_PREFILL_PROFILE (all code below compiles to
-// nothing otherwise, so it is zero-cost when disabled).
-//
-//   PREFILL_PROF_INIT();               // once at the start of a function
-//   ... work ...
-//   PREFILL_PROF_TICK("dequant");      // prints time since the previous tick
-// ---------------------------------------------------------------------------
 // #define SWEEP_NEXT_EDIT_PREFILL_PROFILE
 #ifdef SWEEP_NEXT_EDIT_PREFILL_PROFILE
 #define PREFILL_PROF_INIT() time_utils::time_point __prof_t = time_utils::now()
@@ -35,412 +28,295 @@
 #define PREFILL_PROF_TICK(name) do {} while (0)
 #endif
 
+/// The prefill attention sequence for attn.xclbin (FLM_Xclbin generic_prefill_attention, DH 128, 3 q heads per kv head).
+/// A copy of detail/mha MHA::Impl::_gen_mha_seq_d128_q3, which is written for 24 q / 8 kv heads: there the fourth
+/// compute unit starts at q head 18 and kv head 6. Here those are 3 * Heads / 4 and Heads / 4.
+namespace sne_mha {
+
+static constexpr uint32_t L_BEGIN_ADDR = 15360;
+static constexpr uint32_t L_END_ADDR = 25088;
+static constexpr uint32_t WINDOW_SIZE_ADDR = 36992;
+static constexpr int CT_CHUNK = 16;
+static constexpr int CHUNK = CT_CHUNK * 8;
+static constexpr int HEAD_DIM = 128;
+
+inline void gen_mha_seq_d128_q3(npu_sequence* seq, const int num_kv_heads, const uint32_t L_begin, const uint32_t L_end, const uint32_t MAX_L, const bool is_sliding_window, const int WINDOW_SIZE){
+    static constexpr npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
+    // some renames for brief
+    const int lc = CT_CHUNK; // length per CT, renamed for clarity
+    const int Heads = num_kv_heads * 3;
+    const int DH = HEAD_DIM;
+    const int Num_of_d_in_KV_cache = num_kv_heads / 2;
+    //
+    const uint32_t KV_CACHE_SIZE = MAX_L * DH * num_kv_heads * 2;
+    const int cu3_first_head = 3 * Heads / 4;
+    const int cu3_first_kv_head = Heads / 4;
+    if (Heads % 12 != 0 || L_begin >= L_end || L_begin % CHUNK != 0 || L_end % CHUNK != 0 || is_sliding_window){
+        throw std::runtime_error("sweep_next_edit_npu: mha parameter check failed");
+    }
+    seq->clear_cmds();
+
+    int using_window_size = is_sliding_window ? WINDOW_SIZE : (L_end);
+    for (int row = 2; row < 6; row++){
+        for (int col = 0; col < 8; col++){
+            npu_tiles tile = get_tile(row, col);
+            seq->rtp_write(tile, L_BEGIN_ADDR, L_begin);
+            seq->rtp_write(tile, L_END_ADDR, L_end);
+            seq->rtp_write(tile, WINDOW_SIZE_ADDR, using_window_size);
+        }
+    }
+    // each CU has 8 CTs and works on 1 head.
+    int all_data_size = L_end - L_begin;
+    // each round, each CU works on 1 head and lc * 8 of l, total_cols / 2 is corresponding to the number of CUs
+    const int data_per_round = lc * 8;
+    // zero padding the last round if necessary
+    const int down_rounds = (all_data_size + data_per_round - 1) / data_per_round;
+    for (int head = 0; head < Heads / 4; head++){
+        for (int round = 0; round < down_rounds; round++){
+            int Lq_current = L_begin + round * data_per_round;
+            int kv_begin = ((Lq_current - using_window_size) > 0) ? (Lq_current - using_window_size) : 0;
+            int kv_length = Lq_current - kv_begin + data_per_round;
+            LOG_VERBOSE(1, "Round " << round << " Lq_current " << Lq_current << " kv_begin " << kv_begin << " kv_length " << kv_length << std::endl);
+
+            int bd_offset = (round % 2) * 8;
+            LOG_VERBOSE(1, "bd_offset: " << bd_offset << std::endl);
+
+            // cu 0, 1, 2
+            for (int cu = 0; cu < 3; cu++){
+                int head_offset = head * 3 + cu;
+                LOG_VERBOSE(1, "head_offset: " << head_offset << std::endl);
+                for (int col = 0; col < 2; col++){
+                    // receive y
+                    size_t y_offset = head_offset * DH + round * data_per_round * DH * Heads + col * lc * 4 * DH * Heads;
+                    seq->npu_dma_memcpy_nd(
+                        2, 0,
+                        S2MM, IT[cu][col],
+                        (npu_bd_id)(bd_offset + 0), it_channel_0,
+                        {0, 0, 0, (uint32_t)y_offset},
+                        {1, 1, (uint32_t)4 * lc, (uint32_t)(DH)},
+                        {0, 0, (uint32_t)DH * Heads, 1},
+                        -1, 0, true
+                    );
+                }
+                // send q
+                size_t q_offset = head_offset * DH + round * data_per_round * DH * Heads;
+                seq->npu_dma_memcpy_nd(
+                    2, 1,
+                    MM2S, IT[cu][0],
+                    (npu_bd_id)(bd_offset + 1), it_channel_0,
+                    {0, 0, 0, (uint32_t)q_offset},
+                    {1, 1, (uint32_t)lc * 4, (uint32_t)(DH)},
+                    {0, 0, (uint32_t)DH * Heads, 1},
+                    -1, 0, false
+                );
+                seq->npu_dma_memcpy_nd(
+                    2, 1,
+                    MM2S, IT[cu][0],
+                    (npu_bd_id)(bd_offset + 2), it_channel_1,
+                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)},
+                    {1, 1, (uint32_t)lc * 4, (uint32_t)(DH)},
+                    {0, 0, (uint32_t)DH * Heads, 1},
+                    -1, 0, false
+                );
+            } // cu
+            int kv_chunk_offset = head / Num_of_d_in_KV_cache;
+            int kv_head_offset = head % Num_of_d_in_KV_cache;
+            LOG_VERBOSE(1, "kv_chunk_offset: " << kv_chunk_offset << " kv_head_offset: " << kv_head_offset << std::endl);
+            // send k
+            size_t k_offset = kv_chunk_offset * MAX_L * Num_of_d_in_KV_cache * DH + kv_head_offset * DH + kv_begin * DH * Num_of_d_in_KV_cache;
+            seq->npu_dma_memcpy_nd(
+                2, 2,
+                MM2S, IT[0][1],
+                (npu_bd_id)(bd_offset + 3), it_channel_0,
+                {0, 0, 0, (uint32_t)k_offset},
+                {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)(DH)},
+                {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1},
+                -1, 0, false
+            );
+            // send v
+            size_t v_offset = kv_chunk_offset * MAX_L * Num_of_d_in_KV_cache * DH + kv_head_offset * DH + kv_begin * DH * Num_of_d_in_KV_cache + KV_CACHE_SIZE / 2;
+            seq->npu_dma_memcpy_nd(
+                2, 2,
+                MM2S, IT[0][1],
+                (npu_bd_id)(bd_offset + 4), it_channel_1,
+                {0, 0, 0, (uint32_t)v_offset},
+                {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)(DH)},
+                {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1},
+                -1, 0, false
+            );
+            // cu 3
+            int head_offset = head + cu3_first_head;
+            LOG_VERBOSE(1, "head_offset: " << head_offset << std::endl);
+            for (int col = 0; col < 2; col++){
+                // receive y
+                size_t y_offset = head_offset * DH + round * data_per_round * DH * Heads + col * lc * 4 * DH * Heads;
+                seq->npu_dma_memcpy_nd(
+                    2, 0,
+                    S2MM, IT[3][col],
+                    (npu_bd_id)(bd_offset + 0), it_channel_0,
+                    {0, 0, 0, (uint32_t)y_offset},
+                    {1, 1, (uint32_t)4 * lc, (uint32_t)(DH)},
+                    {0, 0, (uint32_t)DH * Heads, 1},
+                    -1, 0, true
+                );
+            }
+            // send q
+            size_t q_offset = head_offset * DH + round * data_per_round * DH * Heads;
+            seq->npu_dma_memcpy_nd(
+                2, 1,
+                MM2S, IT[3][0],
+                (npu_bd_id)(bd_offset + 1), it_channel_0,
+                {0, 0, 0, (uint32_t)q_offset},
+                {1, 1, (uint32_t)lc * 4, (uint32_t)(DH)},
+                {0, 0, (uint32_t)DH * Heads, 1},
+                -1, 0, false
+            );
+            seq->npu_dma_memcpy_nd(
+                2, 1,
+                MM2S, IT[3][0],
+                (npu_bd_id)(bd_offset + 2), it_channel_1,
+                {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)},
+                {1, 1, (uint32_t)lc * 4, (uint32_t)(DH)},
+                {0, 0, (uint32_t)DH * Heads, 1},
+                -1, 0, false
+            );
+            kv_head_offset = (head / 3 + cu3_first_kv_head) % Num_of_d_in_KV_cache;
+            kv_chunk_offset = (head / 3 + cu3_first_kv_head) / Num_of_d_in_KV_cache;
+            LOG_VERBOSE(1, "kv_chunk_offset: " << kv_chunk_offset << " kv_head_offset: " << kv_head_offset << std::endl);
+            // send k
+            k_offset = kv_chunk_offset * MAX_L * Num_of_d_in_KV_cache * DH + kv_head_offset * DH + kv_begin * DH * Num_of_d_in_KV_cache;
+            seq->npu_dma_memcpy_nd(
+                2, 2,
+                MM2S, IT[3][1],
+                (npu_bd_id)(bd_offset + 3), it_channel_0,
+                {0, 0, 0, (uint32_t)k_offset},
+                {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)(DH)},
+                {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1},
+                -1, 0, false
+            );
+            // send v
+            v_offset = kv_chunk_offset * MAX_L * Num_of_d_in_KV_cache * DH + kv_head_offset * DH + kv_begin * DH * Num_of_d_in_KV_cache + KV_CACHE_SIZE / 2;
+            seq->npu_dma_memcpy_nd(
+                2, 2,
+                MM2S, IT[3][1],
+                (npu_bd_id)(bd_offset + 4), it_channel_1,
+                {0, 0, 0, (uint32_t)v_offset},
+                {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)(DH)},
+                {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1},
+                -1, 0, false
+            );
+            if (round > 0){
+                for (int cu = 0; cu < 4; cu++){
+                    for (int col = 0; col < 2; col++){
+                        seq->npu_dma_wait(
+                            IT[cu][col],
+                            S2MM,
+                            it_channel_0
+                        );
+                    } // col
+                } // cu
+            }// round > 0
+        }// round
+        for (int cu = 0; cu < 4; cu++){
+            for (int col = 0; col < 2; col++){
+                seq->npu_dma_wait(
+                    IT[cu][col],
+                    S2MM,
+                    it_channel_0
+                );
+            } // col
+        } // cu
+    } // head
+    seq->cmds2seq();
+}
+
+}  // namespace sne_mha
+
+inline bf16 sne_bf16_rne(f32 f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        u |= 0x00400000u;
+    } else {
+        u += 0x7FFFu + ((u >> 16) & 1u);
+    }
+    const uint16_t h = (uint16_t)(u >> 16);
+    bf16 b;
+    std::memcpy(static_cast<void*>(&b), &h, 2);
+    return b;
+}
+
+inline void sne_store_bf16x16_rne(uint16_t* dst, __m512 v) {
+    const __m512i u = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), _mm512_set1_epi32(1));
+    const __m512i rounded = _mm512_add_epi32(u, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb));
+    _mm256_store_si256(reinterpret_cast<__m256i*>(dst), _mm512_cvtepi32_epi16(_mm512_srli_epi32(rounded, 16)));
+}
+
+inline __m512 sne_load_bf16x16(const bf16* src) {
+    return bf16o_fp32_512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src)));
+}
+
 /// @brief Row geometry of one prefill call.
 ///
-/// The attention kernel consumes whole chunks, so the batch is padded in front
-/// (L_offset rows belonging to already-cached tokens) and at the back (up to
-/// L_padded rows), and every gemm runs over the full L_padded rows.
+/// The gemms run over the L_in new tokens only. The attention kernel works in
+/// whole chunks, so its q / output rows start L_offset rows before the first
+/// new token and run to L_end_chunked.
 struct sweep_next_edit_prefill_shape {
     int L_in = 0;             ///< tokens handed to this call
     int L_begin = 0;          ///< context length before this call
-    int L_offset = 0;         ///< rows of chunk padding in front of the first new token
-    int L_padded = 0;         ///< rows every gemm runs over
+    int L_offset = 0;         ///< attention rows in front of the first new token
+    int L_padded = 0;         ///< attention rows
     int L_begin_chunked = 0;  ///< chunk-aligned start fed to the mha kernel
     int L_end_chunked = 0;    ///< chunk-aligned end fed to the mha kernel
 };
 
-/// @brief Buffers shared by every block of a prefill layer.
-struct sweep_next_edit_common_buffers {
-    buffer<bf16> x;         ///< device: rms-normed activations, block input
-    buffer<bf16> o;         ///< device: block output (attn o_proj, then mlp down_proj)
-    buffer<bf16> residual;  ///< host: the running residual stream
-
-    tensor_2d<bf16> x_2d;
-    tensor_2d<bf16> residual_2d;
-
-    sweep_next_edit_common_buffers() {}
-};
-
-/// @brief Dequantizes one layer's q4_1 weights into the bf16 buffers the prefill
-///        gemms consume.
+/// @brief One prefill pass over the model, one layer at a time.
 ///
-/// The five matrices are launched together and waited on separately so the
-/// caller can overlap the host-side rms norm with the last one.
-struct sweep_next_edit_dequant_prefill_context {
+/// Projections: bfp16 gemms on mm_bfp16.xclbin with weights packed once at load.
+/// Attention: attn.xclbin over the layer's kv cache. Norms, biases, RoPE and
+/// SiLU run on the host in fp32; the residual stream stays fp32.
+struct sweep_next_edit_prefill_context {
+    using mm_t = sweep_next_edit_mm_bfp16;
+
     sweep_next_edit_desc* desc;
-    Dequant* seq_gen;
-    bool use_runlist;
-
-    npu_app dequant_qkv;
-    npu_app dequant_o;
-    npu_app dequant_gate;
-    npu_app dequant_up;
-    npu_app dequant_down;
-    flm_rt::runlist dequant_all;
-    flm_rt::run pending_run;
-
-    buffer<bf16> qkv_weights;
-    buffer<bf16> o_weights;
-    buffer<bf16> gate_weights;
-    buffer<bf16> up_weights;
-    buffer<bf16> down_weights;
-
-    sweep_next_edit_dequant_prefill_context(
-        sweep_next_edit_desc* desc,
-        Dequant* seq_gen,
-        npu_app_manager* dequant_app_manager,
-        bool use_runlist
-    ) : desc(desc), seq_gen(seq_gen), use_runlist(use_runlist)
-    {
-        this->dequant_qkv = dequant_app_manager->create_app();
-        this->dequant_o = dequant_app_manager->create_app();
-        this->dequant_gate = dequant_app_manager->create_app();
-        this->dequant_up = dequant_app_manager->create_app();
-        this->dequant_down = dequant_app_manager->create_app();
-        if (use_runlist) {
-            this->dequant_all = dequant_app_manager->create_runlist();
-        }
-
-        const uint32_t D = desc->D;
-        const uint32_t DQ = desc->DQ;
-        const uint32_t QKV = desc->get_qkv_out_dim();
-        const uint32_t I = desc->intermediate_size;
-
-        this->qkv_weights  = this->dequant_qkv.create_bo_buffer<bf16>((size_t)D * QKV);
-        this->o_weights    = this->dequant_o.create_bo_buffer<bf16>((size_t)DQ * D);
-        this->gate_weights = this->dequant_gate.create_bo_buffer<bf16>((size_t)D * I);
-        this->up_weights   = this->dequant_gate.create_bo_buffer<bf16>((size_t)D * I);
-        this->down_weights = this->dequant_down.create_bo_buffer<bf16>((size_t)I * D);
-
-        // up and gate share one band and are told apart by the mode argument
-        seq_gen->generate_dequant_q4_1_seq(this->dequant_qkv.seq(), D, QKV, desc->get_qkv_offset(), 0);
-        seq_gen->generate_dequant_q4_1_seq(this->dequant_o.seq(), DQ, D, desc->get_attn_o_offset(), 0);
-        seq_gen->generate_dequant_q4_1_seq(this->dequant_gate.seq(), D, I, desc->get_upgate_offset(), 2);
-        seq_gen->generate_dequant_q4_1_seq(this->dequant_up.seq(), D, I, desc->get_upgate_offset(), 1);
-        seq_gen->generate_dequant_q4_1_seq(this->dequant_down.seq(), I, D, desc->get_down_offset(), 0);
-    }
-
-    /// @brief Launches all five dequants; the last one is still in flight on return.
-    void start(buffer<u8>& proj_weights) {
-        auto qkv_run  = this->dequant_qkv.create_run(this->qkv_weights, proj_weights);
-        auto o_run    = this->dequant_o.create_run(this->o_weights, proj_weights);
-        auto gate_run = this->dequant_gate.create_run(this->gate_weights, proj_weights);
-        auto up_run   = this->dequant_up.create_run(this->up_weights, proj_weights);
-        auto down_run = this->dequant_down.create_run(this->down_weights, proj_weights);
-
-        if (use_runlist) {
-            this->dequant_all.reset();
-            this->dequant_all.add(qkv_run);
-            this->dequant_all.add(o_run);
-            this->dequant_all.add(gate_run);
-            this->dequant_all.add(up_run);
-            this->dequant_all.add(down_run);
-            this->dequant_all.execute();
-        }
-        else {
-            // preemption is enabled: the runlist is unavailable, so the first
-            // four are serialized and only the last one overlaps the caller.
-            qkv_run.start();
-            flm::npu::wait_for_completion(qkv_run, "qkv_run");
-            o_run.start();
-            flm::npu::wait_for_completion(o_run, "o_run");
-            gate_run.start();
-            flm::npu::wait_for_completion(gate_run, "gate_run");
-            up_run.start();
-            flm::npu::wait_for_completion(up_run, "up_run");
-            down_run.start();
-            this->pending_run = down_run;
-        }
-    }
-
-    void wait() {
-        if (use_runlist) {
-            flm::npu::wait_for_completion(this->dequant_all, "dequant_all");
-        }
-        else {
-            flm::npu::wait_for_completion(this->pending_run, "pending_run");
-        }
-    }
-};
-
-/// @brief Attention half of one prefill layer: q/k/v projections, per-head norm
-///        plus rope, kv cache fill, mha, output projection.
-struct sweep_next_edit_attn_block_prefill_context {
-    sweep_next_edit_desc* desc;
-    Gemm* gemm_seq_gen;
-    MHA* mha_seq_gen;
-    sweep_next_edit_common_buffers* common_bufs;
-
-    int L_padded_old = -1;
-    int L_begin_chunked_old = -1;
-    int L_end_chunked_old = -1;
-    uint32_t MAX_L = 0;
-
-    npu_app q_proj;
-    npu_app k_proj;
-    npu_app v_proj;
-    npu_app o_proj;
+    npu_xclbin_manager* npu;
+    npu_app_manager* mm_app_manager;
+    npu_app_manager* mha_app_manager;
+    mm_t mm;
     npu_app mha_engine;
 
-    buffer<bf16> q;
-    buffer<bf16> k;
-    buffer<bf16> v;
-    buffer<bf16> attn_out;
+    std::vector<buffer<u8>> w;
+    std::vector<std::vector<f32>> bq;
+    std::vector<std::vector<f32>> bv;
 
-    tensor_2d<bf16> q_2d;
-    tensor_2d<bf16> k_2d;
+    static constexpr int L_MIN = 256;
+    static constexpr int GROUP_ROUNDS = 3;
+    static constexpr double ATTN_CPU_MAX_WORK = 6.0e5;
 
-    /// @brief where the four quarter-cache bands start inside a layer's kv cache
+    uint32_t MAX_L = 0;
     size_t K03_offset = 0;
     size_t K47_offset = 0;
     size_t V03_offset = 0;
     size_t V47_offset = 0;
+    int L_begin_chunked_old = -1;
+    int L_end_chunked_old = -1;
+    int rows_cap = 0;
 
-    sweep_next_edit_attn_block_prefill_context(
-        sweep_next_edit_desc* desc,
-        Gemm* gemm_seq_gen,
-        MHA* mha_seq_gen,
-        sweep_next_edit_common_buffers* common_bufs,
-        npu_app_manager* gemm_app_manager,
-        npu_app_manager* mha_app_manager
-    ) : desc(desc), gemm_seq_gen(gemm_seq_gen), mha_seq_gen(mha_seq_gen), common_bufs(common_bufs)
-    {
-        this->q_proj = gemm_app_manager->create_app();
-        this->k_proj = gemm_app_manager->create_app();
-        this->v_proj = gemm_app_manager->create_app();
-        this->o_proj = gemm_app_manager->create_app();
-        this->mha_engine = mha_app_manager->create_app();
-    }
+    std::vector<f32> residual;
+    std::vector<bf16> x;
+    std::vector<f32> rope_cos;
+    std::vector<f32> rope_sin;
+    std::vector<f32> rms_inv;
+    std::vector<f32> k_f32;
+    std::vector<f32> v_f32;
 
-    void set_kv_layout(size_t K03, size_t K47, size_t V03, size_t V47) {
-        this->K03_offset = K03;
-        this->K47_offset = K47;
-        this->V03_offset = V03;
-        this->V47_offset = V47;
-        // the mha sequence bakes in the cache layout, so force a regeneration
-        this->L_begin_chunked_old = -1;
-    }
-
-    void set_max_length(uint32_t MAX_L) {
-        this->MAX_L = MAX_L;
-        this->L_begin_chunked_old = -1;
-    }
-
-    /// @brief Regenerates the sequences and grows the scratch buffers for a shape.
-    void setup(const sweep_next_edit_prefill_shape& s) {
-        const uint32_t D = desc->D;
-        const uint32_t DQ = desc->DQ;
-        const uint32_t DK = desc->DK;
-        const uint32_t DV = desc->DV;
-        const bool has_bias = false;
-        const uint32_t bias_offset = 0;
-
-        if (L_padded_old != s.L_padded) {
-            // element offsets into the dequantized band; o has its own buffer.
-            // The band is laid out K | V | Q (see sweep_next_edit_desc::build).
-            gemm_seq_gen->generate_seq(this->k_proj.seq(), s.L_padded, D, DK, 0,
-                has_bias, Gemm::NO_Activation, bias_offset);
-            gemm_seq_gen->generate_seq(this->v_proj.seq(), s.L_padded, D, DV, D * DK,
-                has_bias, Gemm::NO_Activation, bias_offset);
-            gemm_seq_gen->generate_seq(this->q_proj.seq(), s.L_padded, D, DQ, D * (DK + DV),
-                has_bias, Gemm::NO_Activation, bias_offset);
-            gemm_seq_gen->generate_seq(this->o_proj.seq(), s.L_padded, DQ, D, 0,
-                has_bias, Gemm::NO_Activation, bias_offset);
-            this->q = this->q_proj.create_bo_buffer<bf16>((size_t)s.L_padded * DQ);
-            this->k = this->k_proj.create_bo_buffer<bf16>((size_t)s.L_padded * DK);
-            this->v = this->v_proj.create_bo_buffer<bf16>((size_t)s.L_padded * DV);
-            this->attn_out = this->mha_engine.create_bo_buffer<bf16>((size_t)s.L_padded * DQ);
-        }
-        if (L_begin_chunked_old != s.L_begin_chunked || L_end_chunked_old != s.L_end_chunked) {
-            mha_seq_gen->generate_mha_sequence(this->mha_engine.seq(), s.L_begin_chunked, s.L_end_chunked, this->MAX_L, false);
-        }
-        this->q_2d.assign(this->q, DQ, s.L_offset);
-        this->k_2d.assign(this->k, DK, s.L_offset);
-
-        L_padded_old = s.L_padded;
-        L_begin_chunked_old = s.L_begin_chunked;
-        L_end_chunked_old = s.L_end_chunked;
-    }
-
-    /// @brief Runs the attention block; the result lands in common_bufs->o.
-    /// @param rope_rms_w rows of the rope/q_norm/k_norm buffer: [1] is q_norm, [2] is k_norm.
-    buffer<bf16> forward(
-        const sweep_next_edit_prefill_shape& s,
-        buffer<bf16>& qkv_weights,
-        buffer<bf16>& o_weights,
-        tensor_2d<bf16>& rope_rms_w,
-        buffer<bf16>& kv_cache
-    ) {
-        PREFILL_PROF_INIT();
-        this->q_proj(this->q, common_bufs->x, qkv_weights);
-        this->q.sync_from_device();
-        for (int ll = 0; ll < s.L_in; ll++) {
-            sweep_next_edit_cpu_func::_rope_rms(this->q_2d[ll], ll + s.L_begin, rope_rms_w[1],
-                desc->DH, desc->inv_freq, desc->rms_eps);
-        }
-        this->q.sync_to_device();
-
-        auto run_k = this->k_proj.create_run(this->k, common_bufs->x, qkv_weights);
-        run_k.start();
-        flm::npu::wait_for_completion(run_k, "run_k");
-        this->k.sync_from_device();
-
-        auto run_v = this->v_proj.create_run(this->v, common_bufs->x, qkv_weights);
-        run_v.start();
-        for (int ll = 0; ll < s.L_in; ll++) {
-            sweep_next_edit_cpu_func::_rope_rms(this->k_2d[ll], ll + s.L_begin, rope_rms_w[2],
-                desc->DH, desc->inv_freq, desc->rms_eps);
-        }
-        this->k.sync_to_device();
-        flm::npu::wait_for_completion(run_v, "run_v");
-        this->q.sync_to_device();
-        this->v.sync_from_device();
-        PREFILL_PROF_TICK("attn:qkv_proj");
-
-        this->fill_kv_cache(kv_cache, s);
-        kv_cache.sync_to_device();
-        PREFILL_PROF_TICK("attn:fill_kv_cache");
-
-        this->mha_engine(this->attn_out, this->q, kv_cache);
-        this->attn_out.sync_from_device();
-        PREFILL_PROF_TICK("attn:mha");
-
-        this->o_proj(common_bufs->o, this->attn_out, o_weights);
-        common_bufs->o.sync_from_device();
-        PREFILL_PROF_TICK("attn:o_proj");
-
-        return common_bufs->o;
-    }
-
-    /// @brief Scatters the freshly projected k/v rows into the layer's kv cache.
-    void fill_kv_cache(buffer<bf16>& kv_cache, const sweep_next_edit_prefill_shape& s) {
-        const uint32_t DK = desc->DK;
-        const uint32_t DV = desc->DV;
-        // the cache splits each row into two half-rows, one per core pair
-        tensor_2d<bf16> k_half(this->k, DK / 2, s.L_offset * 2);
-        tensor_2d<bf16> v_half(this->v, DV / 2, s.L_offset * 2);
-
-        kv_cache.sync_from_device();
-
-        bf16* k_03_ptr = kv_cache.data() + this->K03_offset + (size_t)s.L_begin * DK / 2;
-        bf16* k_47_ptr = kv_cache.data() + this->K47_offset + (size_t)s.L_begin * DK / 2;
-        bf16* v_03_ptr = kv_cache.data() + this->V03_offset + (size_t)s.L_begin * DV / 2;
-        bf16* v_47_ptr = kv_cache.data() + this->V47_offset + (size_t)s.L_begin * DV / 2;
-
-        for (int l = 0; l < s.L_in; l++) {
-            memcpy(k_03_ptr, k_half[2 * l].data(), DK / 2 * sizeof(bf16));
-            memcpy(k_47_ptr, k_half[2 * l + 1].data(), DK / 2 * sizeof(bf16));
-            memcpy(v_03_ptr, v_half[2 * l].data(), DV / 2 * sizeof(bf16));
-            memcpy(v_47_ptr, v_half[2 * l + 1].data(), DV / 2 * sizeof(bf16));
-
-            k_03_ptr += DK / 2;
-            k_47_ptr += DK / 2;
-            v_03_ptr += DV / 2;
-            v_47_ptr += DV / 2;
-        }
-    }
-};
-
-/// @brief Feed-forward half of one prefill layer: SiLU-gate, up, glu, down.
-struct sweep_next_edit_mlp_prefill_context {
-    sweep_next_edit_desc* desc;
-    Gemm* gemm_seq_gen;
-    sweep_next_edit_common_buffers* common_bufs;
-
-    int L_padded_old = -1;
-
-    npu_app gate_proj;
-    npu_app up_proj;
-    npu_app down_proj;
-
-    buffer<bf16> gate;
-    buffer<bf16> up;
-    buffer<bf16> hid;
-
-    sweep_next_edit_mlp_prefill_context(
-        sweep_next_edit_desc* desc,
-        Gemm* gemm_seq_gen,
-        sweep_next_edit_common_buffers* common_bufs,
-        npu_app_manager* gemm_app_manager
-    ) : desc(desc), gemm_seq_gen(gemm_seq_gen), common_bufs(common_bufs)
-    {
-        this->gate_proj = gemm_app_manager->create_app();
-        this->up_proj = gemm_app_manager->create_app();
-        this->down_proj = gemm_app_manager->create_app();
-    }
-
-    void setup(const sweep_next_edit_prefill_shape& s) {
-        const uint32_t D = desc->D;
-        const uint32_t I = desc->intermediate_size;
-        const bool has_bias = false;
-        const uint32_t bias_offset = 0;
-
-        if (L_padded_old != s.L_padded) {
-            // each matrix has its own dequantized buffer, hence weight offset 0
-            gemm_seq_gen->generate_seq(this->gate_proj.seq(), s.L_padded, D, I, 0,
-                has_bias, Gemm::SiLU, bias_offset);
-            gemm_seq_gen->generate_seq(this->up_proj.seq(), s.L_padded, D, I, 0,
-                has_bias, Gemm::NO_Activation, bias_offset);
-            gemm_seq_gen->generate_seq(this->down_proj.seq(), s.L_padded, I, D, 0,
-                has_bias, Gemm::NO_Activation, bias_offset);
-            L_padded_old = s.L_padded;
-            this->gate = this->gate_proj.create_bo_buffer<bf16>((size_t)s.L_padded * I);
-            this->up = this->up_proj.create_bo_buffer<bf16>((size_t)s.L_padded * I);
-            this->hid = this->down_proj.create_bo_buffer<bf16>((size_t)s.L_padded * I);
-        }
-    }
-
-    /// @brief Runs the mlp block; the result lands in common_bufs->o.
-    buffer<bf16> forward(buffer<bf16>& gate_weights, buffer<bf16>& up_weights, buffer<bf16>& down_weights) {
-        PREFILL_PROF_INIT();
-        this->gate_proj(this->gate, common_bufs->x, gate_weights);
-        this->gate.sync_from_device();
-
-        this->up_proj(this->up, common_bufs->x, up_weights);
-        this->up.sync_from_device();
-        PREFILL_PROF_TICK("mlp:gate+up_proj");
-
-        sweep_next_edit_cpu_func::_elementwise_mul(this->hid, this->up, this->gate);
-        this->hid.sync_to_device();
-
-        // this round trip looks redundant but dropping it corrupts the weights
-        // the down gemm reads; carried over verbatim from the pre-refactor code
-        common_bufs->o.sync_from_device();
-        common_bufs->o.sync_to_device();
-
-        this->down_proj(common_bufs->o, this->hid, down_weights);
-        common_bufs->o.sync_from_device();
-        PREFILL_PROF_TICK("mlp:down_proj");
-
-        return common_bufs->o;
-    }
-};
-
-/// @brief One prefill pass over the model, one layer at a time.
-///
-/// Owns the xclbins, the sequence generators and every scratch buffer the
-/// prefill path needs; the model only hands it weights and a kv cache.
-struct sweep_next_edit_prefill_context {
-    sweep_next_edit_desc* desc;
-    sweep_next_edit_common_buffers common_bufs;
-
-    std::unique_ptr<Gemm> gemm_seq_gen;
-    std::unique_ptr<Dequant> dequant_seq_gen;
-    std::unique_ptr<MHA> mha_seq_gen;
-
-    std::unique_ptr<sweep_next_edit_dequant_prefill_context> dequant_block;
-    std::unique_ptr<sweep_next_edit_attn_block_prefill_context> attn_block;
-    std::unique_ptr<sweep_next_edit_mlp_prefill_context> mlp;
-
-    // for xclbins
-    npu_app_manager* gemm_app_manager;
-    npu_app_manager* dequant_app_manager;
-    npu_app_manager* mha_app_manager;
-
-    /// @brief the mha kernel refuses batches shorter than this
-    static constexpr int L_MIN = 256;
-
-    int L_padded_old = -1;
+    buffer<bf16> y_qkv;
+    buffer<bf16> y_o;
+    buffer<bf16> y_down;
+    buffer<bf16> y_ug[4];
+    buffer<bf16> q;
+    buffer<bf16> attn_out;
 
     sweep_next_edit_prefill_context() {}
     sweep_next_edit_prefill_context(
@@ -448,135 +324,445 @@ struct sweep_next_edit_prefill_context {
         sweep_next_edit_desc* model_desc,
         LM_Config& config,
         uint32_t MAX_L
-    ) : desc(model_desc) {
-        this->gemm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm.xclbin"));
-        this->dequant_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "dequant.xclbin"));
+    ) : desc(model_desc), npu(npu), MAX_L(MAX_L) {
+        this->mm_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "mm_bfp16.xclbin"));
         this->mha_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "attn.xclbin"));
-
-        this->gemm_seq_gen = std::make_unique<Gemm>(config);
-        this->dequant_seq_gen = std::make_unique<Dequant>(config);
-        this->mha_seq_gen = std::make_unique<MHA>(desc->mha_type, sweep_next_edit_desc::mha_kv_heads);
-
-        this->dequant_block = std::make_unique<sweep_next_edit_dequant_prefill_context>(
-            desc,
-            dequant_seq_gen.get(),
-            dequant_app_manager,
-            !npu->is_preemption_enabled()
-        );
-
-        this->attn_block = std::make_unique<sweep_next_edit_attn_block_prefill_context>(
-            desc,
-            gemm_seq_gen.get(),
-            mha_seq_gen.get(),
-            &common_bufs,
-            gemm_app_manager,
-            mha_app_manager
-        );
-
-        this->mlp = std::make_unique<sweep_next_edit_mlp_prefill_context>(
-            desc,
-            gemm_seq_gen.get(),
-            &common_bufs,
-            gemm_app_manager
-        );
-
-        this->attn_block->set_max_length(MAX_L);
+        this->mm.init(npu, this->mm_app_manager, desc->D, desc->DQ, desc->DK, desc->DV, desc->intermediate_size);
+        this->mha_engine = this->mha_app_manager->create_app();
+        if (desc->DH != (uint32_t)sne_mha::HEAD_DIM || desc->num_heads != 3 * desc->num_kv_heads) {
+            throw std::runtime_error("sweep_next_edit_npu: the prefill attention kernel needs DH 128 and 3 q heads per kv head");
+        }
+        this->w.resize(desc->num_hidden_layers);
+        this->bq.resize(desc->num_hidden_layers);
+        this->bv.resize(desc->num_hidden_layers);
     }
 
-    /// @brief chunk size the mha kernel works in; the decode path needs it too.
-    uint32_t get_chunk_size() { return this->mha_seq_gen->get_chunk_size(); }
+    uint32_t get_chunk_size() { return sne_mha::CHUNK; }
 
-    void set_max_length(uint32_t MAX_L) { this->attn_block->set_max_length(MAX_L); }
+    void set_max_length(uint32_t MAX_L) {
+        this->MAX_L = MAX_L;
+        this->L_begin_chunked_old = -1;
+    }
+
     void set_kv_layout(size_t K03, size_t K47, size_t V03, size_t V47) {
-        this->attn_block->set_kv_layout(K03, K47, V03, V47);
+        const size_t plane = (size_t)this->MAX_L * desc->DK / 2;
+        if (K03 != 0 || K47 != plane || V03 != 2 * plane || V47 != 3 * plane) {
+            throw std::runtime_error("sweep_next_edit_npu: the prefill attention sequence expects the K03 | K47 | V03 | V47 cache layout");
+        }
+        this->K03_offset = K03;
+        this->K47_offset = K47;
+        this->V03_offset = V03;
+        this->V47_offset = V47;
+        this->L_begin_chunked_old = -1;
     }
 
-    /// @brief Computes the row geometry of a prefill call and readies every block.
-    /// @param L_in     number of tokens to prefill
-    /// @param L_begin  context length already in the kv cache
+    /// @brief packs one layer's projections and keeps its q / v biases
+    /// @param rope_rms_weights the decode rope buffer, already loaded: bq and bv sit behind the per-token part
+    void load_layer(int layer_idx, Q4NX& q4nx, buffer<bf16>& rope_rms_weights) {
+        sweep_next_edit_layer_weight_def& wd = *desc->weight_desc[layer_idx];
+        this->w[layer_idx] = npu->create_bo_buffer<u8>(mm.layer_bytes);
+        mm.pack_layer(wd, layer_idx, q4nx, this->w[layer_idx]);
+        const u8* rope_base = reinterpret_cast<const u8*>(rope_rms_weights.data());
+        const bf16* q_bias = reinterpret_cast<const bf16*>(rope_base + wd.attn_q_bias.offset);
+        const bf16* v_bias = reinterpret_cast<const bf16*>(rope_base + wd.attn_v_bias.offset);
+        this->bq[layer_idx].assign(desc->DQ, 0.0f);
+        this->bv[layer_idx].assign(desc->DV, 0.0f);
+        for (uint32_t i = 0; i < desc->DQ; i++) this->bq[layer_idx][i] = (f32)q_bias[i];
+        for (uint32_t i = 0; i < desc->DV; i++) this->bv[layer_idx][i] = (f32)v_bias[i];
+    }
+
+    /// @brief one small gemm right after load: the first run on mm_bfp16.xclbin pays a one-time ~120 ms
+    void warm_up() {
+        this->setup(L_MIN, 0);
+        mm.pack_x(mm_t::X_IN, this->x.data(), desc->D, 0, 1, desc->D);
+        mm.run(mm_t::QKV, this->w[0], this->y_qkv, 0, 1);
+    }
+
+    /// @brief Computes the row geometry of a prefill call and readies the buffers.
     sweep_next_edit_prefill_shape setup(int L_in, int L_begin) {
         sweep_next_edit_prefill_shape s;
         s.L_in = L_in;
         s.L_begin = L_begin;
-
-        uint32_t L_chunk = this->mha_seq_gen->get_chunk_size();
-        s.L_begin_chunked = (L_begin / L_chunk) * L_chunk;
+        const int chunk = sne_mha::CHUNK;
+        s.L_begin_chunked = (L_begin / chunk) * chunk;
         s.L_offset = L_begin - s.L_begin_chunked;
         s.L_end_chunked = s.L_begin_chunked + (L_in + s.L_offset + L_MIN - 1) / L_MIN * L_MIN;
         s.L_padded = s.L_end_chunked - s.L_begin_chunked;
 
-        if (L_padded_old != s.L_padded) {
-            common_bufs.x = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
-            common_bufs.o = this->gemm_app_manager->create_bo_buffer<bf16>((size_t)s.L_padded * desc->D);
-            common_bufs.residual = buffer<bf16>((size_t)s.L_padded * desc->D);
-            L_padded_old = s.L_padded;
+        const uint32_t D = desc->D;
+        const uint32_t DQ = desc->DQ;
+        const int rows = std::max(s.L_padded, (int)mm_t::rounds_of(L_in) * 256);
+        if (rows > this->rows_cap) {
+            this->rows_cap = rows;
+            this->residual.assign((size_t)rows * D, 0.0f);
+            this->x.assign((size_t)rows * D, bf16(0.0f));
+            this->rms_inv.assign(rows, 0.0f);
+            this->y_qkv = npu->create_bo_buffer<bf16>((size_t)rows * mm.proj[mm_t::QKV].N);
+            this->y_o = npu->create_bo_buffer<bf16>((size_t)rows * mm.proj[mm_t::O].N);
+            this->y_down = npu->create_bo_buffer<bf16>((size_t)rows * mm.proj[mm_t::DOWN].N);
+            for (uint32_t u = 0; u < mm.ug_parts; u++) {
+                this->y_ug[u] = npu->create_bo_buffer<bf16>((size_t)rows * mm.proj[mm_t::UG0 + u].N);
+            }
+            this->q = this->mha_engine.create_bo_buffer<bf16>((size_t)rows * DQ);
+            this->attn_out = this->mha_engine.create_bo_buffer<bf16>((size_t)rows * DQ);
+            mm.reserve_x(rows);
         }
-        // rows outside [L_offset, L_offset + L_in) are padding; they still take
-        // part in every gemm, so leave no stale values in them.
-        common_bufs.residual.memset((bf16)0.0f);
+        this->q.memset(bf16(0.0f));
+        this->q.sync_to_device();
 
-        common_bufs.x_2d.assign(common_bufs.x, desc->D, s.L_offset);
-        common_bufs.residual_2d.assign(common_bufs.residual, desc->D, s.L_offset);
+        if (this->L_begin_chunked_old != s.L_begin_chunked || this->L_end_chunked_old != s.L_end_chunked) {
+            sne_mha::gen_mha_seq_d128_q3(this->mha_engine.seq(), (int)desc->num_kv_heads,
+                s.L_begin_chunked, s.L_end_chunked, this->MAX_L, false, -1);
+            this->L_begin_chunked_old = s.L_begin_chunked;
+            this->L_end_chunked_old = s.L_end_chunked;
+        }
 
-        this->attn_block->setup(s);
-        this->mlp->setup(s);
-
+        const uint32_t half = desc->DH / 2;
+        this->rope_cos.resize((size_t)L_in * half);
+        this->rope_sin.resize((size_t)L_in * half);
+        for (int t = 0; t < L_in; t++) {
+            for (uint32_t i = 0; i < half; i++) {
+                const double angle = (double)desc->inv_freq[i] * (double)(L_begin + t);
+                this->rope_cos[(size_t)t * half + i] = (f32)std::cos(angle);
+                this->rope_sin[(size_t)t * half + i] = (f32)std::sin(angle);
+            }
+        }
         return s;
     }
 
-    /// @brief Row `i` of the residual stream, where the embeddings are written.
-    buffer<bf16>& residual_row(int i) { return common_bufs.residual_2d[i]; }
+    /// @brief bf16 row t, where the embedding of new token t is written before begin()
+    buffer<bf16> embed_row(int t) { return buffer<bf16>(this->x.data() + (size_t)t * desc->D, desc->D); }
 
-    /// @brief Runs one decoder layer over the whole batch, in place on the residual.
-    buffer<bf16> forward(
+    /// @brief the embeddings become the fp32 residual stream
+    void begin(const sweep_next_edit_prefill_shape& s) {
+        const size_t n = (size_t)s.L_in * desc->D;
+        for (size_t i = 0; i < n; i++) this->residual[i] = (f32)this->x[i];
+    }
+
+    /// @brief the last token's hidden state, bf16, for the lm head (which applies the final norm)
+    buffer<bf16> last_hidden(const sweep_next_edit_prefill_shape& s) {
+        const uint32_t D = desc->D;
+        bf16* dst = this->x.data();
+        const f32* src = this->residual.data() + (size_t)(s.L_in - 1) * D;
+        for (uint32_t i = 0; i < D; i++) dst[i] = sne_bf16_rne(src[i]);
+        return buffer<bf16>(dst, D);
+    }
+
+    /// @brief rows [r0, r0 + n) of the new tokens; r0 % 256 == 0 so a group is whole gemm rounds
+    struct rows_t {
+        int r0 = 0;
+        int n = 0;
+    };
+
+    /// @brief splits the new tokens into groups of about GROUP_ROUNDS gemm rounds: the host works on one group
+    ///        while the NPU runs the next group's gemm
+    std::vector<rows_t> _groups(int L_in) const {
+        const int group_rounds = GROUP_ROUNDS;
+        const int T = (int)mm_t::rounds_of(L_in);
+        const int G = (T + group_rounds - 1) / group_rounds;
+        std::vector<rows_t> g;
+        int round = 0;
+        for (int i = 0; i < G; i++) {
+            const int rounds = T / G + (i < T % G ? 1 : 0);
+            const int r0 = round * 256;
+            const int r1 = std::min(L_in, (round + rounds) * 256);
+            g.push_back({r0, r1 - r0});
+            round += rounds;
+        }
+        return g;
+    }
+
+    /// @brief rms_norm(residual) * weight for rows g, packed straight into X slot `slot`
+    void _rms_pack(rows_t g, const bf16* weight, mm_t::xslot_t slot) {
+        const uint32_t D = desc->D;
+        const f32 eps = desc->rms_eps;
+        #pragma omp parallel for num_threads(sne_host_threads()) schedule(static)
+        for (int t = g.r0; t < g.r0 + g.n; t++) {
+            const f32* r = this->residual.data() + (size_t)t * D;
+            __m512 acc = _mm512_setzero_ps();
+            for (uint32_t i = 0; i < D; i += 16) {
+                const __m512 v = _mm512_loadu_ps(r + i);
+                acc = _mm512_fmadd_ps(v, v, acc);
+            }
+            this->rms_inv[t] = 1.0f / std::sqrt(_mm512_reduce_add_ps(acc) / (f32)D + eps);
+        }
+        const f32* res = this->residual.data();
+        const f32* inv = this->rms_inv.data();
+        mm.pack_x_with(slot, g.r0, g.n, D, [res, inv, weight, D](int t, uint32_t k, uint16_t* out) {
+            const __m512 v = _mm512_loadu_ps(res + (size_t)t * D + k);
+            const __m512 w = sne_load_bf16x16(weight + k);
+            sne_store_bf16x16_rne(out, _mm512_mul_ps(_mm512_mul_ps(v, _mm512_set1_ps(inv[t])), w));
+            return (const uint16_t*)out;
+        });
+    }
+
+    /// @brief residual rows g += the first D columns of y (row pitch ldy)
+    void _add_rows(rows_t g, buffer<bf16>& y, uint32_t ldy) {
+        const uint32_t D = desc->D;
+        sne_npu::sync_from_device_range(y, (size_t)g.r0 * ldy, (size_t)g.n * ldy);
+        #pragma omp parallel for num_threads(sne_host_threads()) schedule(static)
+        for (int t = g.r0; t < g.r0 + g.n; t++) {
+            f32* r = this->residual.data() + (size_t)t * D;
+            const bf16* src = y.data() + (size_t)t * ldy;
+            for (uint32_t i = 0; i < D; i += 16) {
+                _mm512_storeu_ps(r + i, _mm512_add_ps(_mm512_loadu_ps(r + i), sne_load_bf16x16(src + i)));
+            }
+        }
+    }
+
+    /// @brief for rows g: q = RoPE(q + bq) into the attention rows; K = RoPE(k + bk) - bk and V = v + bv into the
+    ///        kv cache (the same rule as the decode layer, see README "K bias")
+    void _qkv_to_cache(int layer_idx, const sweep_next_edit_prefill_shape& s, rows_t g, buffer<bf16>& kv_cache) {
+        const uint32_t DH = desc->DH;
+        const uint32_t half = DH / 2;
+        const uint32_t DQ = desc->DQ;
+        const uint32_t DK = desc->DK;
+        const uint32_t DV = desc->DV;
+        const uint32_t ldy = mm.proj[mm_t::QKV].N;
+        const f32* bqv = this->bq[layer_idx].data();
+        const f32* bkv = desc->k_bias[layer_idx].data();
+        const f32* bvv = this->bv[layer_idx].data();
+        sne_npu::sync_from_device_range(this->y_qkv, (size_t)g.r0 * ldy, (size_t)g.n * ldy);
+        bf16* cache = kv_cache.data();
+        #pragma omp parallel for num_threads(sne_host_threads()) schedule(static)
+        for (int t = g.r0; t < g.r0 + g.n; t++) {
+            const bf16* yrow = this->y_qkv.data() + (size_t)t * ldy;
+            const f32* c = this->rope_cos.data() + (size_t)t * half;
+            const f32* sn = this->rope_sin.data() + (size_t)t * half;
+            bf16* qrow = this->q.data() + (size_t)(s.L_offset + t) * DQ;
+            for (uint32_t h = 0; h < DQ / DH; h++) {
+                const bf16* a = yrow + h * DH;
+                const f32* ba = bqv + h * DH;
+                for (uint32_t i = 0; i < half; i++) {
+                    const f32 l = (f32)a[i] + ba[i];
+                    const f32 r = (f32)a[i + half] + ba[i + half];
+                    qrow[h * DH + i] = sne_bf16_rne(l * c[i] - r * sn[i]);
+                    qrow[h * DH + i + half] = sne_bf16_rne(l * sn[i] + r * c[i]);
+                }
+            }
+            const size_t pos = (size_t)(s.L_begin + t);
+            bf16* k_lo = cache + this->K03_offset + pos * (DK / 2);
+            bf16* k_hi = cache + this->K47_offset + pos * (DK / 2);
+            bf16* v_lo = cache + this->V03_offset + pos * (DV / 2);
+            bf16* v_hi = cache + this->V47_offset + pos * (DV / 2);
+            const bf16* krow = yrow + DQ;
+            for (uint32_t h = 0; h < DK / DH; h++) {
+                bf16* dst = (h < DK / DH / 2 ? k_lo : k_hi) + (h % (DK / DH / 2)) * DH;
+                const bf16* a = krow + h * DH;
+                const f32* ba = bkv + h * DH;
+                for (uint32_t i = 0; i < half; i++) {
+                    const f32 l = (f32)a[i] + ba[i];
+                    const f32 r = (f32)a[i + half] + ba[i + half];
+                    dst[i] = sne_bf16_rne(l * c[i] - r * sn[i] - ba[i]);
+                    dst[i + half] = sne_bf16_rne(l * sn[i] + r * c[i] - ba[i + half]);
+                }
+            }
+            const bf16* vrow = yrow + DQ + DK;
+            for (uint32_t i = 0; i < DV; i++) {
+                bf16* dst = i < DV / 2 ? v_lo + i : v_hi + (i - DV / 2);
+                *dst = sne_bf16_rne((f32)vrow[i] + bvv[i]);
+            }
+        }
+        const size_t first = (size_t)(s.L_begin + g.r0);
+        const size_t n = (size_t)g.n;
+        sne_npu::sync_to_device_range(kv_cache, this->K03_offset + first * (DK / 2), n * (DK / 2));
+        sne_npu::sync_to_device_range(kv_cache, this->K47_offset + first * (DK / 2), n * (DK / 2));
+        sne_npu::sync_to_device_range(kv_cache, this->V03_offset + first * (DV / 2), n * (DV / 2));
+        sne_npu::sync_to_device_range(kv_cache, this->V47_offset + first * (DV / 2), n * (DV / 2));
+        sne_npu::sync_to_device_range(this->q, (size_t)(s.L_offset + g.r0) * DQ, n * DQ);
+    }
+
+    /// @brief rows g: hid = SiLU(gate) * up from the up|gate parts (512-row slabs: up, then gate), packed straight into X_HID
+    void _glu_pack(rows_t g) {
+        const uint32_t I = desc->intermediate_size;
+        const uint32_t part_n = mm.proj[mm_t::UG0].N;
+        const uint32_t part_k = part_n / 2;
+        const uint32_t slab = mm_t::SLAB;
+        for (uint32_t u = 0; u < mm.ug_parts; u++) {
+            sne_npu::sync_from_device_range(this->y_ug[u], (size_t)g.r0 * part_n, (size_t)g.n * part_n);
+        }
+        const bf16* parts[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (uint32_t u = 0; u < mm.ug_parts; u++) parts[u] = this->y_ug[u].data();
+        mm.pack_x_with(mm_t::X_HID, g.r0, g.n, I, [&parts, part_n, part_k, slab](int t, uint32_t k, uint16_t* out) {
+            const uint32_t u = k / part_k;
+            const uint32_t kk = k % part_k;
+            const bf16* up = parts[u] + (size_t)t * part_n + 2 * slab * (kk / slab) + kk % slab;
+            const __m512 g = sne_load_bf16x16(up + slab);
+            const __m512 e = _mm512_exp_ps_corrected(_mm512_sub_ps(_mm512_setzero_ps(), g));
+            const __m512 silu = _mm512_div_ps(g, _mm512_add_ps(_mm512_set1_ps(1.0f), e));
+            sne_store_bf16x16_rne(out, _mm512_mul_ps(silu, sne_load_bf16x16(up)));
+            return (const uint16_t*)out;
+        });
+    }
+
+    /// @brief attention on the host for small batches: skips the two xclbin switches of the NPU attention.
+    ///        fp32, causal, 3 q heads per kv head; output rows as the NPU kernel writes them.
+    void _attn_cpu(const sweep_next_edit_prefill_shape& s, buffer<bf16>& kv_cache) {
+        const int DH = (int)desc->DH;
+        const int DQ = (int)desc->DQ;
+        const int DK = (int)desc->DK;
+        const int n_kv = (int)desc->num_kv_heads;
+        const int per_plane = n_kv / 2;
+        const int L_total = s.L_begin + s.L_in;
+        const f32 scale = 1.0f / std::sqrt((f32)DH);
+        if (s.L_begin > 0) {
+            const size_t n = (size_t)s.L_begin * (DK / 2);
+            sne_npu::sync_from_device_range(kv_cache, this->K03_offset, n);
+            sne_npu::sync_from_device_range(kv_cache, this->K47_offset, n);
+            sne_npu::sync_from_device_range(kv_cache, this->V03_offset, n);
+            sne_npu::sync_from_device_range(kv_cache, this->V47_offset, n);
+        }
+        this->k_f32.resize((size_t)L_total * DK);
+        this->v_f32.resize((size_t)L_total * DK);
+        const bf16* cache = kv_cache.data();
+        f32* kf = this->k_f32.data();
+        f32* vf = this->v_f32.data();
+        #pragma omp parallel for num_threads(sne_host_threads()) schedule(static)
+        for (int j = 0; j < L_total; j++) {
+            for (int kh = 0; kh < n_kv; kh++) {
+                const size_t in_row = (size_t)j * (DK / 2) + (size_t)(kh % per_plane) * DH;
+                const bf16* ks = cache + (kh < per_plane ? this->K03_offset : this->K47_offset) + in_row;
+                const bf16* vs = cache + (kh < per_plane ? this->V03_offset : this->V47_offset) + in_row;
+                f32* kd = kf + ((size_t)kh * L_total + j) * DH;
+                f32* vd = vf + ((size_t)kh * L_total + j) * DH;
+                for (int i = 0; i < DH; i += 16) {
+                    _mm512_storeu_ps(kd + i, sne_load_bf16x16(ks + i));
+                    _mm512_storeu_ps(vd + i, sne_load_bf16x16(vs + i));
+                }
+            }
+        }
+        const int items = n_kv * s.L_in;
+        #pragma omp parallel num_threads(sne_host_threads())
+        {
+            std::vector<f32> sc((size_t)3 * L_total);
+            #pragma omp for schedule(dynamic, 4)
+            for (int idx = items - 1; idx >= 0; idx--) {
+                const int kh = idx % n_kv;
+                const int t = idx / n_kv;
+                const int P = s.L_begin + t + 1;
+                const bf16* qrow = this->q.data() + (size_t)(s.L_offset + t) * DQ + (size_t)3 * kh * DH;
+                const f32* kbase = kf + (size_t)kh * L_total * DH;
+                const f32* vbase = vf + (size_t)kh * L_total * DH;
+                __m512 qv[3][8];
+                for (int h = 0; h < 3; h++) {
+                    for (int i = 0; i < 8; i++) qv[h][i] = sne_load_bf16x16(qrow + h * DH + 16 * i);
+                }
+                for (int j = 0; j < P; j++) {
+                    const f32* kr = kbase + (size_t)j * DH;
+                    __m512 a0 = _mm512_setzero_ps();
+                    __m512 a1 = _mm512_setzero_ps();
+                    __m512 a2 = _mm512_setzero_ps();
+                    for (int i = 0; i < 8; i++) {
+                        const __m512 kv = _mm512_loadu_ps(kr + 16 * i);
+                        a0 = _mm512_fmadd_ps(qv[0][i], kv, a0);
+                        a1 = _mm512_fmadd_ps(qv[1][i], kv, a1);
+                        a2 = _mm512_fmadd_ps(qv[2][i], kv, a2);
+                    }
+                    sc[j] = _mm512_reduce_add_ps(a0) * scale;
+                    sc[(size_t)L_total + j] = _mm512_reduce_add_ps(a1) * scale;
+                    sc[(size_t)2 * L_total + j] = _mm512_reduce_add_ps(a2) * scale;
+                }
+                for (int h = 0; h < 3; h++) {
+                    f32* sh = sc.data() + (size_t)h * L_total;
+                    f32 mx = sh[0];
+                    for (int j = 1; j < P; j++) mx = std::max(mx, sh[j]);
+                    const __m512 mxv = _mm512_set1_ps(mx);
+                    __m512 sumv = _mm512_setzero_ps();
+                    for (int j = 0; j < P; j += 16) {
+                        const __mmask16 m = P - j >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << (P - j)) - 1);
+                        const __m512 e = _mm512_exp_ps_corrected(_mm512_sub_ps(_mm512_maskz_loadu_ps(m, sh + j), mxv));
+                        _mm512_mask_storeu_ps(sh + j, m, e);
+                        sumv = _mm512_add_ps(sumv, _mm512_maskz_mov_ps(m, e));
+                    }
+                    const f32 inv = 1.0f / _mm512_reduce_add_ps(sumv);
+                    __m512 o[8];
+                    for (int i = 0; i < 8; i++) o[i] = _mm512_setzero_ps();
+                    for (int j = 0; j < P; j++) {
+                        const __m512 pj = _mm512_set1_ps(sh[j]);
+                        const f32* vr = vbase + (size_t)j * DH;
+                        for (int i = 0; i < 8; i++) o[i] = _mm512_fmadd_ps(pj, _mm512_loadu_ps(vr + 16 * i), o[i]);
+                    }
+                    bf16* out = this->attn_out.data() + (size_t)(s.L_offset + t) * DQ + (size_t)(3 * kh + h) * DH;
+                    const __m512 invv = _mm512_set1_ps(inv);
+                    alignas(64) uint16_t tmp[16];
+                    for (int i = 0; i < 8; i++) {
+                        sne_store_bf16x16_rne(tmp, _mm512_mul_ps(o[i], invv));
+                        std::memcpy(static_cast<void*>(out + 16 * i), tmp, sizeof(tmp));
+                    }
+                }
+            }
+        }
+    }
+
+    /// @brief host attention when L_in * (keys per query, on average) is at most this
+    bool _attn_on_cpu(const sweep_next_edit_prefill_shape& s) const {
+        const double work = (double)s.L_in * ((double)s.L_begin + 0.5 * s.L_in);
+        return work <= ATTN_CPU_MAX_WORK;
+    }
+
+    /// @brief Runs one decoder layer over the new tokens, in place on the residual.
+    ///
+    /// Each gemm runs per row group, and the host step that feeds or follows it works on another group meanwhile.
+    void forward(
         int layer_idx,
         const sweep_next_edit_prefill_shape& s,
-        buffer<u8>& proj_weights,
         buffer<bf16>& rms_weights,
-        buffer<bf16>& rope_rms_weights,
         buffer<bf16>& kv_cache
     ) {
         PREFILL_PROF_INIT();
-        tensor_2d<bf16> rms_w(rms_weights, desc->D);
-        tensor_2d<bf16> rope_rms_w(rope_rms_weights, desc->DH);
+        sweep_next_edit_layer_weight_def& wd = *desc->weight_desc[layer_idx];
+        const u8* rms_base = reinterpret_cast<const u8*>(rms_weights.data());
+        const bf16* w_in = reinterpret_cast<const bf16*>(rms_base + wd.input_layer_norm.offset);
+        const bf16* w_post = reinterpret_cast<const bf16*>(rms_base + wd.post_attntion_norm.offset);
+        buffer<u8>& wl = this->w[layer_idx];
+        const uint32_t DQ = desc->DQ;
+        const std::vector<rows_t> groups = this->_groups(s.L_in);
+        const size_t G = groups.size();
+        std::vector<mm_t::pending_t> pend(G);
+        std::vector<std::vector<mm_t::pending_t>> pend_ug(G);
 
-        // step 1: dequantize this layer's weights, overlapping the input norm
-        this->dequant_block->start(proj_weights);
-        for (int i = 0; i < s.L_in; i++) {
-            sweep_next_edit_cpu_func::_rms_norm(common_bufs.x_2d[i], common_bufs.residual_2d[i], rms_w[0], desc->rms_eps);
+        for (size_t i = 0; i < G; i++) {
+            this->_rms_pack(groups[i], w_in, mm_t::X_IN);
+            pend[i] = mm.start(mm_t::QKV, wl, this->y_qkv, groups[i].r0, groups[i].n);
         }
-        common_bufs.x.sync_to_device();
-        this->dequant_block->wait();
-        PREFILL_PROF_TICK("layer:dequant+input_rms_norm");
-
-        // step 2: attention
-        auto attn_out = this->attn_block->forward(
-            s,
-            this->dequant_block->qkv_weights,
-            this->dequant_block->o_weights,
-            rope_rms_w,
-            kv_cache
-        );
-        sweep_next_edit_cpu_func::_residual_add(common_bufs.residual, attn_out, common_bufs.residual);
-        PREFILL_PROF_TICK("layer:attn_block_total");
-
-        // step 3: post-attention norm
-        for (int i = 0; i < s.L_in; i++) {
-            sweep_next_edit_cpu_func::_rms_norm(common_bufs.x_2d[i], common_bufs.residual_2d[i], rms_w[1], desc->rms_eps);
+        for (size_t i = 0; i < G; i++) {
+            mm.wait(pend[i]);
+            this->_qkv_to_cache(layer_idx, s, groups[i], kv_cache);
         }
-        common_bufs.x.sync_to_device();
-        PREFILL_PROF_TICK("layer:post_attn_rms_norm");
+        PREFILL_PROF_TICK("rms+qkv+rope");
 
-        // step 4: mlp
-        auto mlp_out = this->mlp->forward(
-            this->dequant_block->gate_weights,
-            this->dequant_block->up_weights,
-            this->dequant_block->down_weights
-        );
-        sweep_next_edit_cpu_func::_residual_add(common_bufs.residual, mlp_out, common_bufs.residual);
-        PREFILL_PROF_TICK("layer:mlp_block_total");
-
-        return common_bufs.residual;
+        if (this->_attn_on_cpu(s)) {
+            this->_attn_cpu(s, kv_cache);
+        } else {
+            this->mha_engine(this->attn_out, this->q, kv_cache);
+            sne_npu::sync_from_device_range(this->attn_out, (size_t)s.L_offset * DQ, (size_t)s.L_in * DQ);
+        }
+        PREFILL_PROF_TICK("mha");
+        const bf16* attn_rows = this->attn_out.data() + (size_t)s.L_offset * DQ;
+        for (size_t i = 0; i < G; i++) {
+            mm.pack_x(mm_t::X_ATT, attn_rows, DQ, groups[i].r0, groups[i].n, DQ);
+            pend[i] = mm.start(mm_t::O, wl, this->y_o, groups[i].r0, groups[i].n);
+        }
+        for (size_t i = 0; i < G; i++) {
+            mm.wait(pend[i]);
+            this->_add_rows(groups[i], this->y_o, mm.proj[mm_t::O].N);
+            this->_rms_pack(groups[i], w_post, mm_t::X_MLP);
+            for (uint32_t u = 0; u < mm.ug_parts; u++) {
+                pend_ug[i].push_back(mm.start((mm_t::proj_t)(mm_t::UG0 + u), wl, this->y_ug[u], groups[i].r0, groups[i].n));
+            }
+        }
+        PREFILL_PROF_TICK("o+post_rms");
+        for (size_t i = 0; i < G; i++) {
+            for (auto& p : pend_ug[i]) mm.wait(p);
+            this->_glu_pack(groups[i]);
+            pend[i] = mm.start(mm_t::DOWN, wl, this->y_down, groups[i].r0, groups[i].n);
+        }
+        PREFILL_PROF_TICK("upgate+glu");
+        for (size_t i = 0; i < G; i++) {
+            mm.wait(pend[i]);
+            this->_add_rows(groups[i], this->y_down, mm.proj[mm_t::DOWN].N);
+        }
+        PREFILL_PROF_TICK("down");
     }
 };
 

@@ -82,8 +82,6 @@ endif
 
 
 SOURCES = $(wildcard *.cpp)
-SOURCES += $(wildcard ../dequant/*.cpp)
-SOURCES += $(wildcard ../gemm/*.cpp)
 SOURCES += $(wildcard ../lm_head/*.cpp)
 HEADERS = $(wildcard *.hpp)
 HEADERS += $(wildcard ../include/*.hpp)

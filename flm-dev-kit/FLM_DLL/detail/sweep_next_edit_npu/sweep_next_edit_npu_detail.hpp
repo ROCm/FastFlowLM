@@ -5,14 +5,14 @@
 #define __SWEEP_NEXT_EDIT_NPU_DETAIL_HPP__
 #include "models/sweep_next_edit/sweep_next_edit_npu.hpp"
 #include "sweep_next_edit_model_def.hpp"
-#ifdef SNE_PREFILL_NPU
 #include "sweep_next_edit_prefill.hpp"
-#endif
 #include "utils/kv_rows_state.hpp"
 
 struct sweep_next_edit_npu::Impl{
 
     static constexpr int LC = 16;
+    /// @brief shorter prompts go through the decode layer one token at a time
+    static constexpr int MM_PREFILL_MIN_TOKENS = 16;
     /// @brief  initialize the sweep_next_edit_npu
     /// @param config
     /// @param npu_instance
@@ -59,10 +59,8 @@ struct sweep_next_edit_npu::Impl{
 
     /// @brief model dimensions, weight descriptors and weight loading
     sweep_next_edit_desc desc;
-#ifdef SNE_PREFILL_NPU
-    /// @brief everything the mm-based prefill path needs
+    /// @brief everything the batched prefill path needs
     std::unique_ptr<sweep_next_edit_prefill_context> pctx;
-#endif
 
     void _set_rope_rms_weights(int idx);
 
@@ -92,7 +90,6 @@ struct sweep_next_edit_npu::Impl{
 
     flm_rt::runlist layers_run;
     flm_rt::run lm_head_run;
-    flm_rt::runlist dequant_all;
     int current_context_length;
     /// @brief highest context length reached since the K/V rows past it were last zero (see kv_rows_zero)
     size_t dirty_rows = 0;

@@ -32,9 +32,7 @@ sweep_next_edit_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instan
     }
     this->lm_head = layer_app_manager->create_app();
 
-#ifdef SNE_PREFILL_NPU
     this->pctx = std::make_unique<sweep_next_edit_prefill_context>(npu, &this->desc, this->config, this->MAX_L);
-#endif
 
     // allocate all buffers
     rms_weights.resize(desc.num_hidden_layers);
@@ -62,9 +60,7 @@ sweep_next_edit_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instan
     this->K47_offset = sequence->get_k47_offset();
     this->V03_offset = sequence->get_v03_offset();
     this->V47_offset = sequence->get_v47_offset();
-#ifdef SNE_PREFILL_NPU
     this->pctx->set_kv_layout(K03_offset, K47_offset, V03_offset, V47_offset);
-#endif
 
     this->set_context_length(0);
     this->embedding = std::make_unique<Embedding>(desc.vocab_size, desc.D);
@@ -83,7 +79,9 @@ void sweep_next_edit_npu::Impl::load_weights(Q4NX &q4nx)
             this->proj_weights[layer_idx],
             this->rms_weights[layer_idx],
             this->rope_rms_weights[layer_idx]);
+        this->pctx->load_layer(layer_idx, q4nx, this->rope_rms_weights[layer_idx]);
     }
+    this->pctx->warm_up();
     this->clear_context();
 }
 
@@ -145,11 +143,11 @@ buffer<bf16> sweep_next_edit_npu::Impl::forward(int ids)
 
 buffer<bf16> sweep_next_edit_npu::Impl::prefill(std::vector<int> &ids, void *payload)
 {
-#ifdef SNE_PREFILL_NPU
+    if (ids.size() < (size_t)MM_PREFILL_MIN_TOKENS)
+    {
+        return this->_prefill_with_mv(ids);
+    }
     return this->_prefill_with_mm(ids);
-#else
-    return this->_prefill_with_mv(ids);
-#endif
 }
 
 buffer<bf16> sweep_next_edit_npu::Impl::_prefill_with_mv(std::vector<int> &ids)
@@ -180,34 +178,42 @@ buffer<bf16> sweep_next_edit_npu::Impl::_prefill_with_mv(std::vector<int> &ids)
     this->logits.sync_from_device();
     return this->logits_valid;
 }
-#ifdef SNE_PREFILL_NPU
 buffer<bf16> sweep_next_edit_npu::Impl::_prefill_with_mm(std::vector<int> &ids)
 {
-    int L_effective = ids.size();
+    const int L_effective = ids.size();
+    const int chunk = (int)this->pctx->get_chunk_size();
+    const int L_min = sweep_next_edit_prefill_context::L_MIN;
+    const int L_begin_chunked = this->current_context_length / chunk * chunk;
+    const int L_offset = this->current_context_length - L_begin_chunked;
+    const uint32_t L_end_needed = (uint32_t)(L_begin_chunked + (L_effective + L_offset + L_min - 1) / L_min * L_min);
+    if (L_end_needed > this->MAX_L)
+    {
+        uint32_t grown = this->MAX_L;
+        while (grown < L_end_needed)
+        {
+            grown *= 2;
+        }
+        this->update_max_length(grown);
+    }
     sweep_next_edit_prefill_shape shape = this->pctx->setup(L_effective, this->current_context_length);
 
-    // embedding straight into the residual stream
     for (int i = 0; i < L_effective; i++)
     {
-        this->embedding->forward(ids[i], this->pctx->residual_row(i));
+        buffer<bf16> row = this->pctx->embed_row(i);
+        this->embedding->forward(ids[i], row);
     }
+    this->pctx->begin(shape);
 
     for (uint32_t layer_idx = 0; layer_idx < desc.num_hidden_layers; layer_idx++)
     {
-        this->pctx->forward(layer_idx, shape,
-            this->proj_weights[layer_idx],
-            this->rms_weights[layer_idx],
-            this->rope_rms_weights[layer_idx],
-            this->kv_caches[layer_idx]);
+        this->pctx->forward(layer_idx, shape, this->rms_weights[layer_idx], this->kv_caches[layer_idx]);
     }
 
-    buffer<bf16> predict = this->pctx->residual_row(L_effective - 1);
+    buffer<bf16> predict = this->pctx->last_hidden(shape);
     get_logits(predict);
     this->set_context_length(this->current_context_length + L_effective);
     return this->logits_valid;
 }
-
-#endif
 
 buffer<bf16> sweep_next_edit_npu::Impl::get_k_cache(int layer_idx, int idx)
 {
@@ -334,11 +340,9 @@ void sweep_next_edit_npu::Impl::update_max_length(uint32_t MAX_L)
     this->K47_offset = this->sequence->get_k47_offset();
     this->V03_offset = this->sequence->get_v03_offset();
     this->V47_offset = this->sequence->get_v47_offset();
-#ifdef SNE_PREFILL_NPU
     // both the cache layout and MAX_L are baked into the cached mha sequence
     this->pctx->set_max_length(MAX_L);
     this->pctx->set_kv_layout(K03_offset, K47_offset, V03_offset, V47_offset);
-#endif
     for (uint32_t i = 0; i < desc.num_hidden_layers; i++)
     {
         this->kv_caches[i].sync_from_device();
