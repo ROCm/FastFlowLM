@@ -132,4 +132,33 @@ inline void pack_vt(uint8_t* out, const bf16* v, int kv_heads, int DH, int MAX_L
     }
 }
 
+// The decode cache's bfp16 copy (FLM_DLL/detail/bonsai_npu, _update_bfp16_layer), with RNE: kv heads in two columns of
+// kv_heads / 2, per column [MAX_L / 16 chunks][head][2304 B]; out = [K col 0][K col 1][V col 0][V col 1]. A K tile pair is
+// the prefill K layout; a V^T chunk is [DH / 8 dh blocks][2 key blocks][72 B], blocks of 8 keys.
+inline void pack_kv_decode(uint8_t* out, const bf16* k, const bf16* v, int kv_heads, int DH, int MAX_L, bool rne) {
+    const int hpc = kv_heads / 2;
+    const size_t chunk_bytes = (size_t)hpc * DH * 18;
+    const size_t col_bytes = (size_t)(MAX_L / 16) * chunk_bytes;
+    const size_t stride = (size_t)kv_heads * DH;
+    #pragma omp parallel for
+    for (int h = 0; h < kv_heads; h++) {
+        for (int t = 0; t < MAX_L; t++) {
+            const size_t tile = (h / hpc) * col_bytes + (size_t)(t / 16) * chunk_bytes + (size_t)(h % hpc) * DH * 18;
+            const bf16* src = k + (size_t)t * stride + (size_t)h * DH;
+            for (int kb = 0; kb < DH / 8; kb++) {
+                float x[8];
+                for (int i = 0; i < 8; i++) x[i] = (float)src[kb * 8 + i];
+                encode_block(out + tile + row_block_offset(t % 16, kb, DH), x, rne);
+            }
+            if (t % 8 == 0) {
+                for (int d = 0; d < DH; d++) {
+                    float y[8];
+                    for (int i = 0; i < 8; i++) y[i] = (float)v[(size_t)(t + i) * stride + (size_t)h * DH + d];
+                    encode_block(out + 2 * col_bytes + tile + ((size_t)(d / 8) * 2 + (t % 16) / 8) * 72 + (d % 8) * 9, y, rne);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace prefill_attn_pack

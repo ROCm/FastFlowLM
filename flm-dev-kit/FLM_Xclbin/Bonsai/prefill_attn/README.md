@@ -18,6 +18,9 @@ Causal prefill attention for 32 q heads / 8 kv heads of 128 (GQA 4:1), native bf
   rescale of y / l only when a row's max moved, y and l in fp32. Output bf16 `[rows][32 * 128]`.
 * `iron/attn_tile.py`: the K / V mem tile keeps separate locks for the K half and the V half of each buffer.
 * Query rows: a multiple of 256 per call; any start row `-B` (keys before it are read from the same K / V buffers).
+* `--kv-layout decode`: K / V are read straight from the decode cache's bfp16 copy (`FLM_DLL/detail/bonsai_npu`: two
+  columns of 4 kv heads, `[16-key chunk][head][2304 B]`) with strided shim BDs (`gen_mha_engine_seq(..., decode_kv)`);
+  same output as the kernel's own layout. That copy must be packed round-to-nearest-even (`pack_kv_decode`).
 
 ## Build / test
 

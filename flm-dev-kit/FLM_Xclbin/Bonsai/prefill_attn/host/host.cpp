@@ -101,6 +101,7 @@ int main(int argc, char **argv) {
     desc.add_options()("dump", po::value<std::string>()->default_value(""), "write the NPU output (bf16 [L][32 * 128]) to this file");
     desc.add_options()("per-head", po::value<int>()->default_value(0), "1: print a line per head");
     desc.add_options()("rtp-mlir", po::value<std::string>()->default_value(""), "read the RTP addresses from this build's input_with_addresses.mlir");
+    desc.add_options()("kv-layout", po::value<std::string>()->default_value("prefill"), "prefill (K / V^T buffers of this kernel) or decode (the decode cache's bfp16 copy, strided reads)");
     desc.add_options()("hash-reps", po::value<int>()->default_value(0), "N more calls, output cleared before each; count distinct output hashes");
     arg_utils::parse_options(argc, argv, desc, vm);
 
@@ -140,7 +141,8 @@ int main(int argc, char **argv) {
     npu_xclbin_manager xclbin_mgr(npu_device::device_npu2, &npu_device, false);
     npu_app_manager* attn_mgr = xclbin_mgr.register_xclbin(vm["xclbin"].as<std::string>());
     npu_app app = attn_mgr->create_app();
-    gen_mha_engine_seq(app.seq(), L_begin, L, MAX_L, Heads, KV_heads, DH);
+    const bool decode_kv = vm["kv-layout"].as<std::string>() == "decode";
+    gen_mha_engine_seq(app.seq(), L_begin, L, MAX_L, Heads, KV_heads, DH, decode_kv);
 
     buffer<bf16> o = app.create_bo_buffer<bf16>((size_t)L * DQ);
     buffer<bf16> q((size_t)L * DQ);
@@ -163,8 +165,12 @@ int main(int argc, char **argv) {
     const float q_scale = (float)(1.4426950408889634 / std::sqrt((double)DH));
     const auto t_pack0 = std::chrono::steady_clock::now();
     prefill_attn_pack::pack_q(qb.data(), q.data(), L, Heads, DH, q_scale, rne);
-    prefill_attn_pack::pack_k(kvb.data(), kv.data(), KV_heads, DH, MAX_L, 0, MAX_L, rne);
-    prefill_attn_pack::pack_vt(kvb.data() + (size_t)KV_heads * MAX_L * DH * 9 / 8, kv.data() + kv_cache_size / 2, KV_heads, DH, MAX_L, 0, MAX_L, rne);
+    if (decode_kv) {
+        prefill_attn_pack::pack_kv_decode(kvb.data(), kv.data(), kv.data() + kv_cache_size / 2, KV_heads, DH, MAX_L, rne);
+    } else {
+        prefill_attn_pack::pack_k(kvb.data(), kv.data(), KV_heads, DH, MAX_L, 0, MAX_L, rne);
+        prefill_attn_pack::pack_vt(kvb.data() + (size_t)KV_heads * MAX_L * DH * 9 / 8, kv.data() + kv_cache_size / 2, KV_heads, DH, MAX_L, 0, MAX_L, rne);
+    }
     const auto t_pack1 = std::chrono::steady_clock::now();
     qb.sync_to_device();
     kvb.sync_to_device();

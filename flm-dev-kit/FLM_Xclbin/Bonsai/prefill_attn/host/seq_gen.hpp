@@ -21,7 +21,8 @@ void gen_mha_engine_seq(
     const int MAX_L,
     const int Heads,
     const int KV_heads,
-    const int DH
+    const int DH,
+    const bool decode_kv = false
 ){
     const uint32_t row_bytes = DH * 9 / 8;
     npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
@@ -80,7 +81,42 @@ void gen_mha_engine_seq(
                 }
             }
 
-            for (int part = 0; part < 2; part++) {
+            if (decode_kv) {
+                // K / V straight from the decode cache's bfp16 copy (FLM_DLL/detail/bonsai_npu): per column of 4 kv
+                // heads [16-key chunk][head][2304 B], K columns then V columns. K: one 2304 B tile pair per chunk.
+                // V^T: per 128-key block, for each dh chunk c the 288 B piece c of each of the 8 key chunks. A BD
+                // repeats at most 63 times, so V goes in BDs of at most 32 blocks (bd_offset + 4 .. 7: 16K keys).
+                const uint32_t heads_per_col = KV_heads / 2;
+                const uint32_t chunk_stride = heads_per_col * 2304;
+                const uint32_t col_bytes = (uint32_t)(MAX_L / 16) * chunk_stride;
+                const uint32_t head_bytes = (head / heads_per_col) * col_bytes + (head % heads_per_col) * 2304 + (kv_begin / 16) * chunk_stride;
+                const uint32_t n16 = kv_length / 16;
+                assert(n16 <= 1024);
+                seq->npu_dma_memcpy_nd(
+                    1, 2,
+                    MM2S, IT[1][1],
+                    (npu_bd_id)(bd_offset + 3), it_channel_0,
+                    {0, 0, 0, head_bytes},
+                    {1, 1, n16, 2304},
+                    {0, 0, chunk_stride, 1},
+                    -1, 0, false
+                );
+                const uint32_t n_blocks = kv_length / 128;
+                assert(n_blocks <= 4 * 32);
+                for (uint32_t b0 = 0, piece = 0; b0 < n_blocks; b0 += 32, piece++) {
+                    const uint32_t nb = std::min<uint32_t>(32, n_blocks - b0);
+                    seq->npu_dma_memcpy_nd(
+                        1, 2,
+                        MM2S, IT[1][1],
+                        (npu_bd_id)(bd_offset + 4 + piece), it_channel_1,
+                        {0, 0, 0, 2 * col_bytes + head_bytes + b0 * 8 * chunk_stride},
+                        {nb, 8, 8, 288},
+                        {8 * chunk_stride, 288, chunk_stride, 1},
+                        -1, 0, false
+                    );
+                }
+            }
+            for (int part = 0; part < 2 && !decode_kv; part++) {
                 const uint32_t kv_bytes = ((part * KV_heads + head) * MAX_L + kv_begin) * row_bytes;
                 seq->npu_dma_memcpy_nd(
                     1, 2,
