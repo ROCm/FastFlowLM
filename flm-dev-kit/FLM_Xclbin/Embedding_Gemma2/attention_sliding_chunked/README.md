@@ -25,17 +25,18 @@ Kv head i streams from shim 4 i + 3 through memtile 4 i + 3 to columns 4 i .. 4 
 - port a: the q of head 2 i (8 cores x 4 pieces), then the first dh half of every K tile and V^T slot of the round's blocks;
 - port b: the same for head 2 i + 1 and the second dh halves.
 
-Each memtile gathers the o of 4 cores into one 128-row buffer. Each core has its own lock pair for its 32-row region, so
+A core writes o as bfp16 8 x 8 tiles (round to nearest), already in the order the o projection reads its x, so the engine
+feeds it to the o projection without a host pack. Each memtile gathers the o of 4 cores into one 128-row buffer. Each core has its own lock pair for its 32-row region, so
 the 4 cores drain in parallel. Draining one after another would hold the last core, and so the shared kv stream, ~8 us per
 round.
 
 ## Arguments
 
-All inputs are bfp16 (an exponent byte and 8 int8 mantissas per 8 values). Each row of 256 is 288 bytes:
+All buffers are bfp16 (an exponent byte and 8 int8 mantissas per 8 values). Each row of 256 is 288 bytes:
 
 | arg | buffer | layout |
 |---|---|---|
-| 0 | o | bf16 `[L_padded][4 * 256]` |
+| 0 | o | bfp16, the o projection's x: `[L_padded / 8][4 * 256 / 8][8 rows][9 B]` |
 | 1 | q | `[head][L_padded / 16][32][2][72]`: a tile row is 8 dh values of one query row |
 | 2 | kv | `[kv head][L_padded / 128][16][4608 B]`: slots 0 .. 7 the K tiles `[32][2][72]` of the block's 16-key groups, slot 8 + j V^T dh blocks 2 j, 2 j + 1 then 16 + 2 j, 17 + 2 j (see `gen_mha_bfp16_layout` in `host/host.cpp`) |
 

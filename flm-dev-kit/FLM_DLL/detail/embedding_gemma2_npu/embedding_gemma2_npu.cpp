@@ -93,7 +93,7 @@ struct embedding_gemma2_npu::Impl {
     buffer<uint8_t> xq, wk, wp, xv;     // attention: Q as x, K as the weight, P as the weight, V^T as x
     buffer<bf16> ys, yo;                // scores, O^T
     buffer<uint8_t> aq, akv;            // sliding attention: q, K then V^T bfp16 tiles (eg2_swa layouts)
-    buffer<bf16> ao;                    // and its o
+    buffer<uint8_t> ao;                 // and its o as the o projection's x, when it has its own context (else it writes xo)
     buffer<uint8_t> gq, gkv;            // global attention: q, K then V^T bfp16 tiles (eg2_global layouts)
     buffer<bf16> go;                    // and its o
 
@@ -197,7 +197,7 @@ struct embedding_gemma2_npu::Impl {
         if (swa_mgr) {
             aq = swa_bo_maker.create_bo_buffer<uint8_t>(eg2_swa::q_bytes((int)c));
             akv = swa_bo_maker.create_bo_buffer<uint8_t>(eg2_swa::kv_bytes((int)c));
-            ao = swa_bo_maker.create_bo_buffer<bf16>(c * NH * DH_S);
+            if (swa_mgr != mm_mgr) ao = swa_bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(c, NH * DH_S));
         }
         if (gattn_mgr) {
             gq = gattn_bo_maker.create_bo_buffer<uint8_t>(eg2_global::q_bytes((int)c));
@@ -448,10 +448,11 @@ struct embedding_gemma2_npu::Impl {
         dst.sync_range_to_device_exact(eg2_acc16::x_bytes(r0, Din), eg2_acc16::x_bytes(r1 - r0, Din));
     }
 
-    /// sliding layer, fused attention: aq / akv (rows 0 .. padded(n), zero from n, written by the caller) -> ao
+    /// sliding layer, fused attention: aq / akv (rows 0 .. padded(n), zero from n, written by the caller) -> xo, the o
+    /// projection's x (rows from n hold the attention of the zero q rows: the o projection's rows past n are unused)
     void swa_attention(uint32_t n) {
         const uint32_t Lp = (uint32_t)eg2_swa::padded((int)n);
-        const size_t qrow = NH * DH_S;
+        buffer<uint8_t>& o = swa_mgr == mm_mgr ? xo : ao;
         aq.sync_range_to_device_exact(0, eg2_swa::q_bytes((int)Lp));
         akv.sync_range_to_device_exact(0, eg2_swa::kv_bytes((int)Lp));
         T.tick("att_pack");
@@ -465,16 +466,21 @@ struct embedding_gemma2_npu::Impl {
         if (ll.ready) {   // cold_mm, mm_then_attn, the attention, attn_then_mm: one submission
             std::vector<eg2_launch::hop> hops(1);
             hops[0].to = "mm_then_attn";
-            hops[0].runs.push_back(it->second.create_run(ao, aq, akv));
+            hops[0].runs.push_back(it->second.create_run(o, aq, akv));
             ll.window(mm_mgr, hops, "attn_then_mm");
         } else
 #endif
         {
-            auto run = it->second.create_run(ao, aq, akv);
+            auto run = it->second.create_run(o, aq, akv);
             run.start();
             flm::npu::wait_for_completion(run, "embedding_gemma2 sliding attention");
         }
-        ao.sync_range_from_device_exact(0, n * qrow * 2);
+        if (swa_mgr != mm_mgr) {   // its own context: through the host
+            const size_t b = eg2_acc16::x_bytes(Lp, NH * DH_S);
+            ao.sync_range_from_device_exact(0, b);
+            std::memcpy(xo.data(), ao.data(), b);
+            xo.sync_range_to_device_exact(0, b);
+        }
         T.tick("att_swa");
     }
 
@@ -949,8 +955,8 @@ struct embedding_gemma2_npu::Impl {
 
             // o, then the MLP, then the per-layer input: gelu(h W_gate^T) * ple[:, l] -> W_proj (its norm and the
             // layer scalar in the next layer's first stage)
-            const uint16_t* att = swa ? u16p(ao.data()) : gl ? u16p(go.data()) : nullptr;
-            stage([&](uint32_t r0, uint32_t re, uint32_t r1) { pack(xo, r0, re, r1, DQ, nt, att); },
+            // (the sliding attention wrote xo)
+            stage([&](uint32_t r0, uint32_t re, uint32_t r1) { if (!swa) pack(xo, r0, re, r1, DQ, nt, gl ? u16p(go.data()) : nullptr); },
                   [&](size_t c) { launch(c, Y->global ? MM_O_G : MM_O_S, y_d, xo, Y->w_o); });
             T.tick("o");
             stage([&](uint32_t r0, uint32_t re, uint32_t r1) {

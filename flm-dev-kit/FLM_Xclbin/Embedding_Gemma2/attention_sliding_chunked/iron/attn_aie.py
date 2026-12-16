@@ -44,8 +44,10 @@ def flow_arch():
             piece_ty = mctx.data_ty('piece_ty', (piece_bytes // 2,), bf16_dtype)
             mem_piece_ty = mctx.data_ty('mem_piece_ty', (mem_piece_bytes // 2,), bf16_dtype)
 
+            # o leaves a core one bfp16 8 x 8 tile (72 B) at a time; the buffer stays 128 B so the core layout (and the
+            # RTP addresses) do not move
             o_ty = mctx.data_ty('o_ty', (64, ), bf16_dtype)
-            o_mem_ty = mctx.data_ty('o_mem_ty', (lq_ct * 4, d), bf16_dtype)
+            o_mem_ty = mctx.data_ty('o_mem_ty', (lq_ct * 4 * d * 9 // 8 // 2,), bf16_dtype)
             s_ty = mctx.data_ty('s_ty', (lq_ct, lk_block), bf16_dtype)
             m_ty = mctx.data_ty('m_ty', (lq_ct, lk), bf16_dtype)
             y_ty = mctx.data_ty('y_ty', (lq_ct, d), y_dtype)

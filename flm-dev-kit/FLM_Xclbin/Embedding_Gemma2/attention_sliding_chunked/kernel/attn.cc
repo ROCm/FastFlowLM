@@ -212,7 +212,7 @@ extern "C" {
                         _lock_acquire(o_prod_lock);
                         is_o_ping = !is_o_ping;
                         bf16 *o = is_o_ping ? o_ping : o_pong;
-                        scale_div_aie(o, l_bf16[h] + o_row * 8, y + h * lq * dh + o_row * 8 * dh + o_col * 64);
+                        scale_div_bfp16((bfp16ebs8*)o, l_bf16[h] + o_row * 8, y + h * lq * dh + o_row * 8 * dh + o_col * 64);
                         _lock_release(o_cons_lock);
                     }
                 }

@@ -9,7 +9,7 @@
 ///        and k < L_valid; a query head is a column pair (8 cores x 32 rows = 256 query rows per round), kv head i
 ///        streams q heads 2 i, 2 i + 1 and its K and V^T from shim 4 i + 3 to columns 4 i .. 4 i + 3, over two ports
 ///        (one dh half each).
-///          arg 0: o  bf16 [L_padded][4 DH]
+///          arg 0: o  the o projection's bfp16 x: [L_padded / 8][4 DH / 8][8 rows][9 B]
 ///          arg 1: q  bfp16 tiles [head][L_padded / 16][DH / 8][2][72]
 ///          arg 2: kv [kv head][L_padded / 128][16 slots of 4608 B]: slots 0 .. 7 the K tiles [DH / 8][2][72] of the
 ///             block's 16-key groups, slot 8 + j V^T dh blocks 2 j, 2 j + 1 then 16 + 2 j, 17 + 2 j
@@ -26,6 +26,7 @@ namespace eg2_swa {
 
 static constexpr int DH = 256, HEADS = 4, NKV = 2, ROWS_PER_ROUND = 256;
 static constexpr size_t ROW_BYTES = DH * 9 / 8;
+static constexpr size_t GROUP_BYTES = (size_t)HEADS * DH * 9;   // 8 rows of o
 static constexpr size_t SLOT_BYTES = 16 * ROW_BYTES, HALF_BYTES = SLOT_BYTES / 2, BLOCK_BYTES = 128 * 2 * ROW_BYTES;
 
 // RTP addresses (build/<MODEL_TYPE>/xclbins/rtp_addresses.txt of the unit; the same on every core row)
@@ -133,10 +134,11 @@ inline void gen_seq(npu_sequence* seq, const int L_valid, const int L_padded, co
         const int bd_offset = (round % 2) * 8;
         for (int cu = 0; cu < HEADS; cu++)
             for (int col = 0; col < 2; col++) {
-                const size_t y_offset = cu * DH + (size_t)(q0 + col * rows_per_memtile) * DH * HEADS;
-                seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[cu][col], (npu_bd_id)(bd_offset + 0), it_channel_0,
-                                       {0, 0, 0, (uint32_t)y_offset}, {1, 1, (uint32_t)rows_per_memtile, (uint32_t)DH},
-                                       {0, 0, (uint32_t)DH * HEADS, 1}, -1, 0, true);
+                // head cu's DH * 9 bytes of each 8-row group
+                const size_t o_offset = (size_t)(q0 + col * rows_per_memtile) / 8 * GROUP_BYTES + (size_t)cu * DH * 9;
+                seq->npu_dma_memcpy_nd(1, 0, S2MM, IT[cu][col], (npu_bd_id)(bd_offset + 0), it_channel_0,
+                                       {0, 0, 0, (uint32_t)o_offset}, {1, 1, (uint32_t)rows_per_memtile / 8, (uint32_t)DH * 9},
+                                       {0, 0, (uint32_t)GROUP_BYTES, 1}, -1, 0, true);
             }
         // kv head j, port h: q of head 2 j + h (256 rows), then dh half h of each slot of the blocks [kv_begin, kv_end)
         for (int kvh = 0; kvh < NKV; kvh++)

@@ -22,12 +22,13 @@ inline int sliding_padded(int L) { return (L + rows_per_round - 1) / rows_per_ro
 // q is bfp16 tiles (288 bytes per row of 256) [head][L_padded / 16][4608 B]. kv is [kv head][L_padded / 128][16 x 4608 B]:
 // slots 0 .. 7 the K tiles of the block's 16-key groups, slot 8 + j V^T dh blocks 2 j, 2 j + 1 then 16 + 2 j, 17 + 2 j
 // (gen_mha_bfp16_layout in host.cpp). A port takes one 2304-byte half of every slot. Rows L_valid .. L_padded are zero.
-// o is bf16 [L_padded][Heads DH].
+// o is the o projection's bfp16 x (rows of Heads DH): [L_padded / 8][Heads DH / 8][8 rows][9 B].
 inline void gen_sliding_seq(npu_sequence* seq, const int L_valid, const int L_padded, const int window, const int Heads,
                             const int KV_heads, const int DH) {
     const uint32_t row_bytes = DH * 9 / 8;
     const uint32_t half_bytes = 8 * row_bytes;            // one port's half of a 16-key slot
     const uint32_t block_bytes = 128 * 2 * row_bytes;     // K and V^T of 128 keys
+    const uint32_t group_bytes = (uint32_t)Heads * DH * 9;   // 8 rows of o
     npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
     assert(Heads == 4 && KV_heads == 2);
     assert(L_padded % rows_per_round == 0 && L_valid > 0 && L_valid <= L_padded);
@@ -54,14 +55,15 @@ inline void gen_sliding_seq(npu_sequence* seq, const int L_valid, const int L_pa
         const int bd_offset = (round % 2) * 8;
         for (int cu = 0; cu < 4; cu++){
             for (int col = 0; col < 2; col++){
-                const size_t y_offset = cu * DH + (size_t)(q0 + col * rows_per_memtile) * DH * Heads;
+                // head cu's DH * 9 bytes of each 8-row group
+                const size_t o_offset = (size_t)(q0 + col * rows_per_memtile) / 8 * group_bytes + (size_t)cu * DH * 9;
                 seq->npu_dma_memcpy_nd(
-                    2, 0,
+                    1, 0,
                     S2MM, IT[cu][col],
                     (npu_bd_id)(bd_offset + 0), it_channel_0,
-                    {0, 0, 0, (uint32_t)y_offset},
-                    {1, 1, (uint32_t)rows_per_memtile, (uint32_t)(DH)},
-                    {0, 0, (uint32_t)DH * Heads, 1},
+                    {0, 0, 0, (uint32_t)o_offset},
+                    {1, 1, (uint32_t)rows_per_memtile / 8, (uint32_t)DH * 9},
+                    {0, 0, group_bytes, 1},
                     -1, 0, true
                 );
             }

@@ -161,7 +161,9 @@ int main(int argc, char **argv) {
     npu_app app = attn_mgr->create_app();
     gen_sliding_seq(app.seq(), L, MAX_L, W, Heads, KV_heads, DH);
 
-    buffer<bf16> o = app.create_bo_buffer<bf16>((size_t)MAX_L * DQ);
+    // o: bfp16 [MAX_L / 8][DQ / 8][8 rows][9 B] (the o projection's x), decoded into ob after the run
+    buffer<uint8_t> ox = app.create_bo_buffer<uint8_t>((size_t)MAX_L * DQ * 9 / 8);
+    buffer<bf16> o((size_t)MAX_L * DQ);
     buffer<bf16> q((size_t)MAX_L * DQ);
     buffer<bf16> kv(kv_cache_size);
     {
@@ -172,15 +174,15 @@ int main(int argc, char **argv) {
         for (size_t i = 0; i < q.size(); i++) q[i] = bf16((int)(i / DQ) < L && !zq ? dist(rng) : 0.0f);
         for (size_t i = 0; i < kv.size(); i++) kv[i] = bf16((int)((i % (kv_cache_size / 2)) / DKV) < L ? dist(rng) : 0.0f);
     }
-    o.memset(bf16(0.0f));
-    o.sync_to_device();
+    ox.memset(0);
+    ox.sync_to_device();
 
     buffer<uint8_t> qb = app.create_bo_buffer<uint8_t>((size_t)MAX_L * Heads * DH * 9 / 8);
     buffer<uint8_t> kvb = app.create_bo_buffer<uint8_t>((size_t)2 * KV_heads * MAX_L * DH * 9 / 8);
     gen_mha_bfp16_layout(qb.data(), kvb.data(), q.data(), kv.data(), MAX_L, MAX_L, kv_cache_size);
     qb.sync_to_device();
     kvb.sync_to_device();
-    auto call = [&]() { app(o, qb, kvb); };
+    auto call = [&]() { app(ox, qb, kvb); };
 
     call();
     double total_us = 0.0;
@@ -193,8 +195,13 @@ int main(int argc, char **argv) {
         total_us += us;
         call_times << " " << (int)us;
     }
-    o.sync_from_device();
+    ox.sync_from_device();
     header_print("attn", "call times (us):" << call_times.str());
+    for (int r = 0; r < MAX_L; r++)
+        for (int c = 0; c < DQ; c++) {
+            const uint8_t* blk = ox.data() + (size_t)r / 8 * DQ * 9 + (size_t)c / 8 * 72 + r % 8 * 9;
+            o[(size_t)r * DQ + c] = bf16(blk[0] ? std::ldexp((float)(int8_t)blk[1 + c % 8], (int)blk[0] - 133) : 0.0f);
+        }
 
     std::vector<int> rows = {0, 1, 15, 16, 127, 128, 255, 256, 511, 512, 513, L / 2, L - 2, L - 1};
     rows.erase(std::remove_if(rows.begin(), rows.end(), [&](int r) { return r < 0 || r >= L; }), rows.end());

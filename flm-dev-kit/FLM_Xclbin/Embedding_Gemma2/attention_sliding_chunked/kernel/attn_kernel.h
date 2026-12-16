@@ -276,4 +276,18 @@ void scale_div_aie(bf16* o, bf16 *l, float *y) {
     aie::accum<accfloat, vec_factor> AL00 = aie::mul(Y00_acc.template to_vector<bf16>(), LL00);
     aie::store_v(o, AL00.template to_vector<bf16>());
 }
+
+// scale_div_aie, then the bf16 tile as one bfp16 tile (72 B: a block of 8 dh values per row), as the host packs x for
+// the o projection
+void scale_div_bfp16(bfp16ebs8 *o, bf16 *l, float *y) {
+    using ACC = aie::accum<accfloat, 64>;
+    const auto LL = aie::concat(aie::broadcast<bf16, 8>(l[0]), aie::broadcast<bf16, 8>(l[1]), aie::broadcast<bf16, 8>(l[2]),
+                                aie::broadcast<bf16, 8>(l[3]), aie::broadcast<bf16, 8>(l[4]), aie::broadcast<bf16, 8>(l[5]),
+                                aie::broadcast<bf16, 8>(l[6]), aie::broadcast<bf16, 8>(l[7]));
+    ACC Y;
+    Y.from_vector(aie::load_v<64>(y));
+    const ACC AL = aie::mul(Y.template to_vector<bf16>(), LL);
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> po(o);
+    po << ACC(AL.template to_vector<bf16>()).template to_vector<bfp16ebs8>();
+}
 #endif

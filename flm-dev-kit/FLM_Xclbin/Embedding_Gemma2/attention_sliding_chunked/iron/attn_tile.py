@@ -86,13 +86,13 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
 
         with block[7]:
             lock_acquire(o_cons_lock, 1)
-            dma_bd_compat(o_buffer_0)
+            dma_bd_compat(o_buffer_0, offset = 0, len = 36)
             lock_release(o_prod_lock, 1)
             aie.next_bd(block[8])
 
         with block[8]:
             lock_acquire(o_cons_lock, 1)
-            dma_bd_compat(o_buffer_1)
+            dma_bd_compat(o_buffer_1, offset = 0, len = 36)
             lock_release(o_prod_lock, 1)
             aie.next_bd(block[7])
 
@@ -100,6 +100,7 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
             aie.EndOp()
 
 # Every memtile gathers the o of 4 cores (S2MM 2-5, 32 rows each) into 128 rows x 256 and sends them to its shim (MM2S 5).
+# The cores send bfp16 tiles in the o projection's x order ([8-row group][dh block][72 B]), so a region is a plain copy.
 # Memtiles 3 and 7 also relay the two input streams of their kv head: S2MM 0 -> MM2S 0 (port a), S2MM 1 -> MM2S 1 (port b).
 def attn_memtile(tile: tile_with_location, mctx: mlir_context, has_input: bool):
     mt = tile.tile
@@ -123,7 +124,7 @@ def attn_memtile(tile: tile_with_location, mctx: mlir_context, has_input: bool):
             cons = aie.lock(mt, lock_id = 9 + 2 * r, init = 0)
             rings.append((bufs, prod, cons))
 
-    o_dims = [(lq_ct // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)]
+    o_region = lq_ct * d * 9 // 8 // 2   # one core's 32 rows, in bf16 elements of the buffer
 
     @aie.memtile_dma(mt)
     def memtile_dma_body(block):
@@ -132,10 +133,10 @@ def attn_memtile(tile: tile_with_location, mctx: mlir_context, has_input: bool):
             steps.append((DMAChannelDir.S2MM, r, [(prod, cons, b, None, None, None) for b in bufs]))
             steps.append((DMAChannelDir.MM2S, r, [(cons, prod, b, None, None, None) for b in bufs]))
         for c in range(4):
-            steps.append((DMAChannelDir.S2MM, 2 + c, [(o_free[c], o_full[c], o_buffers[k], c * lq_ct * d, lq_ct * d, o_dims)
+            steps.append((DMAChannelDir.S2MM, 2 + c, [(o_free[c], o_full[c], o_buffers[k], c * o_region, o_region, None)
                                                        for k in range(2)]))
         # the 4 regions of a buffer are contiguous, so sending them in order is the same stream as the whole buffer
-        steps.append((DMAChannelDir.MM2S, 5, [(o_full[c], o_free[c], o_buffers[k], c * lq_ct * d, lq_ct * d, None)
+        steps.append((DMAChannelDir.MM2S, 5, [(o_full[c], o_free[c], o_buffers[k], c * o_region, o_region, None)
                                               for k in range(2) for c in range(4)]))
 
         # each channel is a ring of BDs (acquire -> transfer -> release); the next channel starts in its chain block
