@@ -922,10 +922,10 @@ Reasoning effort and the image-resize options (`-r`) work as on `qwen4:35b-a3b`.
 | Memory the NPU pins | 22.2 GB | 4.0 GB |
 | Routed experts | Q4_K on the NPU | 2–3-bit (IQ) on the CPU, paged from disk |
 | Download | 45.0 GB | 38.4 GB |
-| Prefill, 2K prompt (tokens/s) | 735 | 353 |
-| Decode (tokens/s) | 15.0 | 14.6 |
+| Prefill, 2K prompt (tokens/s) | 1180 | 414 |
+| Decode (tokens/s) | 14.8 | 15.1 |
 
-Ryzen AI MAX+ PRO 395, Linux, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it is faster on long prompts and closer to the BF16 model. Pick the low-memory package when the 22 GB that the full package pins is more than your machine can spare.
+Ryzen AI MAX+ PRO 395, Linux, FLM v1.0.17, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it is faster on long prompts and closer to the BF16 model. Pick the low-memory package when the 22 GB that the full package pins is more than your machine can spare.
 
 📝 **Note**
 
