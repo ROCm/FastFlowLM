@@ -43,6 +43,7 @@
 #include <vector>
 #include "npu_utils/npu_utils.hpp"
 #include "gemma4_moe_npu_def.hpp"
+#include "gemma4_moe_seq_writer.hpp"
 
 class gemma4_moe_prefill_overlay {
 public:
@@ -250,6 +251,9 @@ private:
         std::vector<dq_job> jobs;
         int Din = 0, Dout = 0;
         bool glu = false;
+#if !defined(FLM_USE_HRX)
+        std::unique_ptr<dq_seq_writer> words;   // its sequence and ELF text (prepare_batch)
+#endif
     };
     std::vector<std::unique_ptr<batch_slot>> slots;
     std::mutex prepare_mutex;   // one prepare_batch at a time

@@ -23,6 +23,7 @@
 #include "gemma4_moe_prefill_ops.hpp"
 #include "weight_desc.hpp"
 #if !defined(FLM_USE_HRX)
+#include <algorithm>
 #include "launch/txn/elf.hpp"
 #endif
 
@@ -64,7 +65,8 @@ void copy_rows(bf16* dst, size_t ldd, const bf16* src, size_t lds, int L, size_t
     gemma4_moe_cpu::for_rows(0, L, [&](int l) { memcpy(dst + (size_t)l * ldd, src + (size_t)l * lds, bytes); });
 }
 
-void write_reg(npu_sequence* seq, uint32_t row, uint32_t col, uint32_t offset, uint32_t value) {
+template <typename Seq>   // npu_sequence or dq_seq_writer
+void write_reg(Seq* seq, uint32_t row, uint32_t col, uint32_t offset, uint32_t value) {
     seq->rtp_write(get_tile(row, col), offset, value);   // a plain register write
 }
 
@@ -90,7 +92,8 @@ uint32_t value_in(const std::vector<reg_write>& regs, const reg_key& key) {
     return 0;
 }
 
-size_t write_bd(npu_sequence* seq, const reg_block& b) {
+template <typename Seq>   // npu_sequence or dq_seq_writer
+size_t write_bd(Seq* seq, const reg_block& b) {
     for (size_t i = 0; i < b.words.size(); i++) write_reg(seq, b.row, b.col, b.offset + 4 * (uint32_t)i, b.words[i]);
     return b.words.size();
 }
@@ -98,7 +101,8 @@ size_t write_bd(npu_sequence* seq, const reg_block& b) {
 /// \brief configure the array for op `to`, coming from op `from` (OP_NONE: unknown,
 ///        so everything is written): stop the DMA channels, then write the op's
 ///        stream switches, BDs and lock values, then start its chains
-void gen_switch(npu_sequence* seq, int to, int from) {
+template <typename Seq>   // npu_sequence or dq_seq_writer
+void gen_switch(Seq* seq, int to, int from) {
     static const std::vector<reg_key> sw_regs = union_of([](const op_config& c) -> const auto& { return c.sw; });
     static const std::vector<reg_key> lock_regs = union_of([](const op_config& c) -> const auto& { return c.locks; });
     const op_config& cfg = config_of(to);
@@ -145,7 +149,8 @@ void gen_switch(npu_sequence* seq, int to, int from) {
 }
 
 /// \brief each core's RTP block for one run of `op`, then let the cores go
-void gen_dispatch(npu_sequence* seq, int op, int calls, bool switched, int cols,
+template <typename Seq>   // npu_sequence or dq_seq_writer
+void gen_dispatch(Seq* seq, int op, int calls, bool switched, int cols,
                   std::initializer_list<std::pair<int, uint32_t>> extra) {
     for (int r = 0; r < ROWS; r++) {
         for (int c = 0; c < cols; c++) {
@@ -187,7 +192,8 @@ constexpr uint32_t MT_Y_MM2S_D0_PLAIN = 32u << 17,       MT_Y_MM2S_D0_GLU = 16u 
 ///        back to what the switch loads). Reset the channels, put their locks back
 ///        (writing the maximum first grants an acquire still pending), rewrite the
 ///        lengths, start the chains again. One x slab is m rows x 256 columns.
-void rtm_rearm(npu_sequence* seq, uint32_t m, uint32_t ymode) {
+template <typename Seq>   // npu_sequence or dq_seq_writer
+void rtm_rearm(Seq* seq, uint32_t m, uint32_t ymode) {
     auto bd_word = [](uint32_t bd, uint32_t word) { return MT_BD_BASE + MT_BD_STRIDE * bd + 4 * word; };
     const bool glu = ymode == RTM_Y_GLU;
     for (uint32_t col = 0; col < (uint32_t)DQ_COLS; col++) {
@@ -224,7 +230,8 @@ void rtm_rearm(npu_sequence* seq, uint32_t m, uint32_t ymode) {
 
 /// \brief every dq core's rows per core row (between two jobs of one run: the cores
 ///        are parked on the next job's first weights, and read it once they are in)
-void set_core_m(npu_sequence* seq, uint32_t m) {
+template <typename Seq>   // npu_sequence or dq_seq_writer
+void set_core_m(Seq* seq, uint32_t m) {
     for (int r = 0; r < ROWS; r++)
         for (int c = 0; c < DQ_COLS; c++) write_reg(seq, r + 2, c, RTP_ADDR + 4 * RTP_DQ_M, m / 16);
 }
@@ -235,7 +242,8 @@ void set_core_m(npu_sequence* seq, uint32_t m) {
 ///        block cb at (rb / 2) 2 bpr + 2 cb + rb % 2). A Q4_K block (1184 words) is
 ///        longer than a DMA wrap (1024), so each moves as two halves; the column
 ///        blocks are the iteration.
-void glu_gather_dma(npu_sequence* seq, npu_tiles tile, npu_bd_id bd, size_t up, size_t gate, uint32_t Din) {
+template <typename Seq>   // npu_sequence or dq_seq_writer
+void glu_gather_dma(Seq* seq, npu_tiles tile, npu_bd_id bd, size_t up, size_t gate, uint32_t Din) {
     const size_t bb = get_quantization_byte_size((size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE, flm_q4k);
     const uint32_t bpr = Din / QXNX_COL_BLOCK_SIZE;
     assert(bpr < 64 && bb % 8 == 0 && gate > up);
@@ -275,7 +283,8 @@ overlay_t::dq_geometry pick_geometry(uint32_t rows) {
 ///       far apart, so 64 output rows come from one stream (see w_chunk below).
 /// \param glu the fused GLU (act 4): y = gelu_tanh(gate) * up, Dy = Dout / 2; W's up and
 ///        gate rows interleave in pieces of each job's glu_piece rows
-void gen_dq_seq(npu_sequence* seq, int from, const std::vector<overlay_t::dq_job>& jobs,
+template <typename Seq>   // npu_sequence or dq_seq_writer
+void gen_dq_seq(Seq* seq, int from, const std::vector<overlay_t::dq_job>& jobs,
                 uint32_t Din, uint32_t Dout, bool glu) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     static constexpr uint32_t desired_k = 256;   // kernel/dq/common.hpp NPU_K_TILE
@@ -753,9 +762,13 @@ void gemma4_moe_prefill_overlay::batch_slots(int n) {
         auto s = std::make_unique<batch_slot>();
         s->app = mgr->create_app();
 #if !defined(FLM_USE_HRX)
-        // a batch's sequence changes every call: build its kernel with the direct ELF
-        // writer, several times faster than aiebu (the other runs are built once)
-        s->app.set_elf_writer([](const uint32_t* w, size_t n) {
+        // a batch's sequence changes every call: the slot's writer puts it down with
+        // its ELF text (the other runs are built once); the ELF of any other words
+        // from launch::txn::to_elf, several times faster than aiebu
+        s->words = std::make_unique<dq_seq_writer>(s->app.seq()->device_gen);
+        s->app.set_elf_writer([sp = s.get()](const uint32_t* w, size_t n) {
+            const dq_seq_writer& d = *sp->words;
+            if (n == d.txn.size() && std::equal(w, w + n, d.txn.begin())) return launch::txn::elf_of(d.elf);
             return launch::txn::to_elf(std::vector<uint32_t>(w, w + n));
         });
 #endif
@@ -787,7 +800,12 @@ void gemma4_moe_prefill_overlay::prepare_batch(int slot, const std::vector<dq_jo
     // sequence is written for each call into the slot's reused app: the app rebuilds
     // its kernel when the sequence changes.
     stopwatch sw;
+#if defined(FLM_USE_HRX)
     gen_dq_seq(s.app.seq(), from, jobs, (uint32_t)Din, (uint32_t)Dout, glu);
+#else
+    gen_dq_seq(s.words.get(), from, jobs, (uint32_t)Din, (uint32_t)Dout, glu);
+    s.app.seq()->from_vector(s.words->txn);
+#endif
     sw.lap(seq_us);
     s.app.update_ctrl_seq();
     sw.lap(elf_us);
