@@ -18,6 +18,7 @@
 #include "cpu_q4_k.hpp"
 #include "util.hpp"
 #include "weights_desc.hpp"
+#include "pack_x.hpp"
 using clk = std::chrono::steady_clock;
 static double us(clk::time_point a, clk::time_point b){ return std::chrono::duration<double, std::micro>(b - a).count(); }
 
@@ -47,21 +48,23 @@ int main(int argc, char** argv){
             npu_app app = mm->create_app();
             gen_dequant_mm_512(app.seq(), L, s.Din, s.Dout, 0, 0, s.act);
             buffer<u8> qw = app.create_bo_buffer<u8>(wbytes);
-            buffer<bf16> x = app.create_bo_buffer<bf16>((size_t)L * s.Din);
+            buffer<bf16> x((size_t)L * s.Din);
+            buffer<u8> xp = app.create_bo_buffer<u8>(pack_x::bytes(L, s.Din));
             buffer<bf16> y = app.create_bo_buffer<bf16>((size_t)L * s.Dout);
             reorder_cpy(qw.data(), wp, s.Din, 2); qw.sync_to_device();
             std::normal_distribution<float> xd(0.f, 1.f);
             for (size_t i = 0; i < x.size(); i++) x[i] = bf16(xd(rng));
-            x.sync_to_device(); y.memset(bf16(0.f)); y.sync_to_device();
-            for (int i = 0; i < 5; i++) app(y, x, qw);
+            pack_x::pack(xp.data(), (const uint16_t*)x.data(), L, s.Din, s.Din, 128);
+            xp.sync_to_device(); y.memset(bf16(0.f)); y.sync_to_device();
+            for (int i = 0; i < 5; i++) app(y, xp, qw);
             if (const char* so = getenv("SOAK")) {
                 int reps = atoi(so); y.sync_from_device();
                 std::vector<bf16> first(y.data(), y.data() + (size_t)L * s.Dout); size_t bad = 0;
-                for (int r = 0; r < reps; r++) { app(y, x, qw); if (r % 5 == 0) { y.sync_from_device(); if (memcmp(first.data(), y.data(), first.size() * sizeof(bf16))) bad++; } }
+                for (int r = 0; r < reps; r++) { app(y, xp, qw); if (r % 5 == 0) { y.sync_from_device(); if (memcmp(first.data(), y.data(), first.size() * sizeof(bf16))) bad++; } }
                 printf("# soak %s L=%d reps=%d mismatching_checks=%zu\n", s.name, L, reps, bad);
             }
             std::vector<double> t;
-            for (int i = 0; i < N; i++){ auto a = clk::now(); app(y, x, qw); auto b = clk::now(); t.push_back(us(a, b)); }
+            for (int i = 0; i < N; i++){ auto a = clk::now(); app(y, xp, qw); auto b = clk::now(); t.push_back(us(a, b)); }
             std::sort(t.begin(), t.end());
             double med = t[t.size()/2], mn = t.front();
             if (const char* dp = getenv("DUMP_PREFIX")) {

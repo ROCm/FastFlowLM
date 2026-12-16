@@ -43,7 +43,7 @@ def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx
     K_div_k_buffer_e = mctx.buffers[f"K_div_k_{ct_e_row}_{ct_e_col}"]
     rtp_activate_e = mctx.buffers[f"rtp_act_{ct_e_row}_{ct_e_col}"]
 
-    w_buffer_s1, x_buffer_o_0, x_buffer_o_1, y_buffer_o_0, y_buffer_o_1, y_acc_buffer_o, xc_buffer_e, xc_buffer_o = \
+    w_buffer_s1, x_buffer_o_0, x_buffer_o_1, y_buffer_o_0, y_buffer_o_1, y_acc_buffer_o = \
         _pinned_odd_buffers(mctx, ct_o, ct_o_row, ct_o_col, w_ty, x_ty, y_ty, y_acc_ty)
     K_div_k_buffer_o = mctx.buffers[f"K_div_k_{ct_o_row}_{ct_o_col}"]
     rtp_activate_o = mctx.buffers[f"rtp_act_{ct_o_row}_{ct_o_col}"]
@@ -67,7 +67,7 @@ def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx
     @aie.core(ct_e, stack_size = 1024 * 2, **core_link_kwargs("dequant_mm_e.o"))
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            dequant_mm_e(y_buffer_e_0, y_buffer_e_1, x_buffer_e_0, x_buffer_e_1, qw_buffer_0, qw_buffer_1, w_buffer_s0, w_buffer_s1, xc_buffer_e, y_acc_buffer_e, K_div_k_buffer_e, rtp_activate_e)
+            dequant_mm_e(y_buffer_e_0, y_buffer_e_1, x_buffer_e_0, x_buffer_e_1, qw_buffer_0, qw_buffer_1, w_buffer_s0, w_buffer_s1, y_acc_buffer_e, K_div_k_buffer_e, rtp_activate_e)
     
     @aie.mem(ct_e)
     def mem_body(block):
@@ -75,13 +75,13 @@ def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx
 
         with block[1]:
             lock_acquire(x_prod_lock, 1)
-            dma_bd_compat(x_buffer_e_0, offset = 0, len = m_slice * 128, dimensions = [(m_slice, 8), (128 // 8, m_slice * 8), (8, 1)])
+            dma_bd_compat(x_buffer_e_0)
             lock_release(x_cons_lock, 1)
             aie.next_bd(block[2])
         
         with block[2]:
             lock_acquire(x_prod_lock, 1)
-            dma_bd_compat(x_buffer_e_1, offset = 0, len = m_slice * 128, dimensions = [(m_slice, 8), (128 // 8, m_slice * 8), (8, 1)])
+            dma_bd_compat(x_buffer_e_1)
             lock_release(x_cons_lock, 1)
             aie.next_bd(block[1])
         
@@ -121,7 +121,7 @@ def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx
     @aie.core(ct_o, stack_size = 1024 * 2, **core_link_kwargs("dequant_mm_o.o"))
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            dequant_mm_o(y_buffer_o_0, y_buffer_o_1, x_buffer_o_0, x_buffer_o_1, qw_buffer_0, qw_buffer_1, w_buffer_s0, w_buffer_s1, xc_buffer_o, y_acc_buffer_o, K_div_k_buffer_o, rtp_activate_o)
+            dequant_mm_o(y_buffer_o_0, y_buffer_o_1, x_buffer_o_0, x_buffer_o_1, qw_buffer_0, qw_buffer_1, w_buffer_s0, w_buffer_s1, y_acc_buffer_o, K_div_k_buffer_o, rtp_activate_o)
     
     @aie.mem(ct_o)
     def mem_body(block):
@@ -129,13 +129,13 @@ def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx
 
         with block[1]:
             lock_acquire(x_prod_lock_o, 1)
-            dma_bd_compat(x_buffer_o_0, offset = 0, len = m_slice * 128, dimensions = [(m_slice, 8), (128 // 8, m_slice * 8), (8, 1)])
+            dma_bd_compat(x_buffer_o_0)
             lock_release(x_cons_lock_o, 1)
             aie.next_bd(block[2])
         
         with block[2]:
             lock_acquire(x_prod_lock_o, 1)
-            dma_bd_compat(x_buffer_o_1, offset = 0, len = m_slice * 128, dimensions = [(m_slice, 8), (128 // 8, m_slice * 8), (8, 1)])
+            dma_bd_compat(x_buffer_o_1)
             lock_release(x_cons_lock_o, 1)
             aie.next_bd(block[1])
         
@@ -172,6 +172,8 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context):
     n = mctx.n
     k_slice = mctx.k_slice
     qw_size = mctx.qw_size
+    # one k slice (256) of all m rows, in 32-bit words: the host packs x as [k slice][m16 group][128 k chunk][tiles]
+    x_half = m * k * 9 // 8 // 4 // 2
 
     x_buffer_0 = aie.buffer(tile = mt, datatype = x_mem_ty, name = f"x_0_{mt_row}_{mt_col}")
     x_buffer_1 = aie.buffer(tile = mt, datatype = x_mem_ty, name = f"x_1_{mt_row}_{mt_col}")
@@ -219,25 +221,25 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context):
         # the cores, so every x chunk is consumed once
         with block[4]:
             lock_acquire(x_cons_lock_0, 1)
-            dma_bd_compat(x_buffer_0, offset = 0, len = m * k // 2, dimensions = [(m // 16, 16 * k), (2, 128), (16, k), (128, 1)])
+            dma_bd_compat(x_buffer_0, offset = 0, len = x_half)
             lock_release(x_cons_lock_1, 1)
             aie.next_bd(block[5])
 
         with block[5]:
             lock_acquire(x_cons_lock_1, 1)
-            dma_bd_compat(x_buffer_0, offset = k // 2, len = m * k // 2, dimensions = [(m // 16, 16 * k), (2, 128), (16, k), (128, 1)])
+            dma_bd_compat(x_buffer_0, offset = x_half, len = x_half)
             lock_release(x_prod_lock, 1)
             aie.next_bd(block[6])
 
         with block[6]:
             lock_acquire(x_cons_lock_0, 1)
-            dma_bd_compat(x_buffer_1, offset = 0, len = m * k // 2, dimensions = [(m // 16, 16 * k), (2, 128), (16, k), (128, 1)])
+            dma_bd_compat(x_buffer_1, offset = 0, len = x_half)
             lock_release(x_cons_lock_1, 1)
             aie.next_bd(block[7])
 
         with block[7]:
             lock_acquire(x_cons_lock_1, 1)
-            dma_bd_compat(x_buffer_1, offset = k // 2, len = m * k // 2, dimensions = [(m // 16, 16 * k), (2, 128), (16, k), (128, 1)])
+            dma_bd_compat(x_buffer_1, offset = x_half, len = x_half)
             lock_release(x_prod_lock, 1)
             aie.next_bd(block[4])
 
@@ -350,6 +352,11 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context):
             aie.EndOp()
 
 
+# core-local RTP addresses (K_div_k, rtp_act) the host writes; check_rtp.py and host/seq_gen.hpp hold the same values
+RTP_EVEN = (54528, 54592)
+RTP_ODD = (53248, 53312)
+
+
 def _pin_rtp(mctx, row, col, kdiv, act):
     i32 = IntegerType.get_signless(32)
     for name, address in (("K_div_k", kdiv), ("rtp_act", act)):
@@ -357,36 +364,31 @@ def _pin_rtp(mctx, row, col, kdiv, act):
 
 
 def _pinned_even_buffers(mctx, ct, row, col, x_ty, qw_ty, y_ty, y_acc_ty, w_ty):
-    """Even tile of a pair: x ping/pong, the two qw buffers the pair shares, y, y_acc,
-    and n slice 0 of the shared bfp16 w tiles.  K_div_k / rtp_act stay at the
-    addresses FLM_DLL writes (54784 / 54848); the 2 KB stack is the core's stack_size."""
+    """Even tile of a pair: x ping/pong (bfp16, one m16 group each), the two qw buffers the pair shares, y,
+    y_acc, and n slice 0 of the shared bfp16 w tiles.  The 2 KB stack is the core's stack_size."""
     def pinned(ty, name, address):
         return aie.buffer(tile = ct, datatype = ty, name = f"{name}_{row}_{col}", address = address)
-    x_0 = pinned(x_ty, "x_0", 2048)
-    x_1 = pinned(x_ty, "x_1", 6144)
-    y_acc = pinned(y_acc_ty, "y_acc", 10240)          # 32 KB -> 43008
-    qw_0 = pinned(qw_ty, "w_0", 43008)                # 4736 B each -> 52480
-    qw_1 = pinned(qw_ty, "w_1", 47744)
-    y_0 = pinned(y_ty, "y_0", 52480)                  # 512 B each -> 53504
-    y_1 = pinned(y_ty, "y_1", 52992)
-    _pin_rtp(mctx, row, col, 54784, 54848)
-    w_s0 = pinned(w_ty, "ws0", 54912)                 # 9216 B -> 64128
+    x_0 = pinned(x_ty, "x_0", 2048)                   # 4608 B each -> 11264
+    x_1 = pinned(x_ty, "x_1", 6656)
+    y_acc = pinned(y_acc_ty, "y_acc", 11264)          # 32 KB -> 44032
+    qw_0 = pinned(qw_ty, "w_0", 44032)                # 4736 B each -> 53504
+    qw_1 = pinned(qw_ty, "w_1", 48768)
+    y_0 = pinned(y_ty, "y_0", 53504)                  # 512 B each -> 54528
+    y_1 = pinned(y_ty, "y_1", 54016)
+    _pin_rtp(mctx, row, col, RTP_EVEN[0], RTP_EVEN[1])   # -> 54656
+    w_s0 = pinned(w_ty, "ws0", 54656)                 # 9216 B -> 63872
     return x_0, x_1, qw_0, qw_1, y_0, y_1, y_acc, w_s0
 
 
 def _pinned_odd_buffers(mctx, ct_o, ct_o_row, ct_o_col, w_ty, x_ty, y_ty, y_acc_ty):
-    """Odd tile: x, y_acc, n slice 1 of the shared bfp16 w tiles, and the converted x chunks of
-    both cores of the pair (the even tile is full).  RTPs stay where FLM_DLL writes them; the y
-    buffers sit behind them."""
+    """Odd tile: x, y_acc, n slice 1 of the shared bfp16 w tiles, RTPs, y."""
     def pinned(ty, name, address):
         return aie.buffer(tile = ct_o, datatype = ty, name = f"{name}_{ct_o_row}_{ct_o_col}", address = address)
     x_0 = pinned(x_ty, "x_0", 2048)
-    x_1 = pinned(x_ty, "x_1", 6144)
-    y_acc = pinned(y_acc_ty, "y_acc", 10240)          # -> 43008
-    w = pinned(w_ty, "ws1", 43008)                    # 9216 B -> 52224
-    xc_e = pinned(mctx.xc_ty, "xce", 52224)           # 4608 B -> 56832
-    xc_o = pinned(mctx.xc_ty, "xco", 56832)           # -> 61440
-    _pin_rtp(mctx, ct_o_row, ct_o_col, 61696, 61760)
-    y_0 = pinned(y_ty, "y_0", 61824)
-    y_1 = pinned(y_ty, "y_1", 62336)
-    return w, x_0, x_1, y_0, y_1, y_acc, xc_e, xc_o
+    x_1 = pinned(x_ty, "x_1", 6656)
+    y_acc = pinned(y_acc_ty, "y_acc", 11264)          # -> 44032
+    w = pinned(w_ty, "ws1", 44032)                    # 9216 B -> 53248
+    _pin_rtp(mctx, ct_o_row, ct_o_col, RTP_ODD[0], RTP_ODD[1])   # -> 53376
+    y_0 = pinned(y_ty, "y_0", 53376)
+    y_1 = pinned(y_ty, "y_1", 53888)                  # -> 54400
+    return w, x_0, x_1, y_0, y_1, y_acc

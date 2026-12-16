@@ -46,9 +46,9 @@ def flow_arch():
             IT, MT, CT = generate_tile_map(4 + 2, 8)
 
             mctx = mlir_context()
-            x_ty = mctx.data_ty('x_ty', (m_slice, 128), x_dtype)
-            x_mem_ty = mctx.data_ty('x_mem_ty', (m, k), x_dtype)
-            xc_ty = mctx.data_ty('xc_ty', (4608,), np.dtype[np.uint8])  # both bfp16 x chunks of a 256 k slice
+            # x arrives as bfp16 tiles packed by the host in consumption order (9 bytes per 8 values)
+            x_ty = mctx.data_ty('x_ty', (m_slice * k_slice * 9 // 8 // 4,), np.dtype[np.uint32])  # one m16 group, 256 k
+            x_mem_ty = mctx.data_ty('x_mem_ty', (m * k * 9 // 8 // 4,), np.dtype[np.uint32])
             qw_ty = mctx.data_ty('qw_ty', (qw_size, 1), qw_dtype)
             w_ty = mctx.data_ty('w_ty', (9216,), np.dtype[np.uint8])  # one n slice of a k slice, bfp16 tiles (see mm_k3_common.h)
             qw_mem_ty = mctx.data_ty('qw_mem_ty', (qw_mem_size, 1), qw_dtype)
@@ -66,8 +66,8 @@ def flow_arch():
             mctx.parameter('qw_size', qw_size)
             mctx.parameter('qw_mem_size', qw_mem_size)
 
-            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.xc_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
-            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.xc_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
+            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
+            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
 
             mm_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
             K_div_k_buffers = []

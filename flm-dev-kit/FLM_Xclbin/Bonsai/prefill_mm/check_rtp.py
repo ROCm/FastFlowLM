@@ -3,7 +3,7 @@
 # Portions of this file consist of AI-generated content.
 
 """Post-build check: FLM_DLL writes K_div_k / rtp_act at fixed core data memory addresses
-(54784 / 54848 on the even rows 2 and 4, 61696 / 61760 on the odd rows 3 and 5).  The
+(54528 / 54592 on the even rows 2 and 4, 53248 / 53312 on the odd rows 3 and 5; host/seq_gen.hpp).  The
 design pins its buffers so they cannot move; this verifies the built ELFs say so.
 
 usage: check_rtp.py <aiecc project dir or its parent>
@@ -12,7 +12,7 @@ the legacy input_with_addresses.mlir grep when a toolchain keeps no ELFs around.
 """
 import glob, os, re, subprocess, sys
 
-EXPECTED = {2: (54784, 54848), 4: (54784, 54848), 3: (61696, 61760), 5: (61696, 61760)}
+EXPECTED = {2: (54528, 54592), 4: (54528, 54592), 3: (53248, 53312), 5: (53248, 53312)}
 
 
 def nm_tool():

@@ -22,28 +22,10 @@ AIE_PING_FLAG is_x_ping = false;
 
 // y_acc layout: [m16 group][m8 row (2)][n8 tile (8)][64]; n slice s owns n8 tiles 4s..4s+3.
 // A w slice buffer is two "n pairs" of 4608 B: region[pair][kt (32)][2 n blocks] of 72 B tiles.
-// X chunk layout (DMA re-tiled): [k8 (16)][row (16)][k % 8], i.e. x + 128 k holds the A0 (rows 0-7)
-// and A1 (rows 8-15) 8x8 tiles of k block k.
+// x of one m16 group (host-packed bfp16): [k8 (32)][A0 (rows 0-7), A1 (rows 8-15)] tiles of 72 B, both 128 k chunks.
 static constexpr int W_TILE_BYTES = 72;
 static constexpr int W_REGION_BYTES = 32 * 2 * W_TILE_BYTES; // one n pair, all 32 k blocks of a 256 k slice
 
-static constexpr int XC_BYTES = 16 * 2 * W_TILE_BYTES; // one x chunk (16 rows x 128 k) as bfp16 A tiles
-static constexpr int XC2_BYTES = 2 * XC_BYTES;         // both chunks of a 256 k slice
-
-// bf16 x chunk -> bfp16 A tiles, [k8][A0, A1], converted once and then used by all four 2x2 blocks
-static inline __attribute__((always_inline)) void
-convert_x_chunk(const bf16 *__restrict px, uint8 *__restrict xc) {
-    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo((bfp16ebs8 *)xc);
-    AIE_PREPARE_FOR_PIPELINING
-    AIE_LOOP_RANGE(16, 16)
-    for (int k = 0; k < 16; k++) {
-        auto a0 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(px)));
-        auto a1 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(px + 64)));
-        px += 128;
-        xo << a0;
-        xo << a1;
-    }
-}
 
 // 2 m8 x 2 n8 blocks over all 32 k blocks of the 256 k slice (both x chunks converted), both operands
 // bfp16: one accumulator load/store per 128 MMULs instead of per 64

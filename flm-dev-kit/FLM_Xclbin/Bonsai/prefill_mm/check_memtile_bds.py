@@ -23,8 +23,8 @@ M = 128
 BD_BASE, BD_STRIDE = 0xA0000, 0x20
 # (BD ids, word-0 value for m = 128, name); word 0 scales linearly with m
 LEN_TABLE = [
-    ((0, 1), M * 256, "x s2mm"),
-    ((2, 3, 4, 5), M * 128, "x mm2s (one k half)"),
+    ((0, 1), M * 144, "x s2mm (bfp16)"),
+    ((2, 3, 4, 5), M * 72, "x mm2s (one k half, bfp16)"),
     ((6, 7, 8, 9, 24, 25, 26, 27), M * 32, "y s2mm (one core's rows)"),
     ((28, 29), M * 128, "y mm2s (4 cores' rows)"),
 ]

@@ -16,10 +16,13 @@
 // values -- after a bitstream rebuild here, re-read them from
 //   build/bitstream/from_iron/dequant_mm.mlir.prj/input_with_addresses.mlir
 // (grep for K_div_k_2_7 / rtp_act_2_7 and K_div_k_3_0 / rtp_act_3_0).
-static constexpr uint32_t CT_rtp_address_even_row  = 54784;
-static constexpr uint32_t act_rtp_address_even_row = 54848;
-static constexpr uint32_t CT_rtp_address_odd_row   = 61696;
-static constexpr uint32_t act_rtp_address_odd_row  = 61760;
+static constexpr uint32_t CT_rtp_address_even_row  = 54528;
+static constexpr uint32_t act_rtp_address_even_row = 54592;
+static constexpr uint32_t CT_rtp_address_odd_row   = 53248;
+static constexpr uint32_t act_rtp_address_odd_row  = 53312;
+
+// x is bfp16 packed by the host (pack_x.hpp): 9 bytes per 8 values, one region of m rows per core row and round
+inline size_t x_bfp16_bytes(size_t rows, size_t Din){ return rows * Din / 8 * 9; }
 
 
 // ---------------------------------------------------------------------------------------------
@@ -92,8 +95,8 @@ inline void rtm_rearm(npu_sequence* seq, uint32_t m, uint32_t ymode = RTM_Y_PLAI
         if (has_x) for (uint32_t i = 0; i < 5; i++){ seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_X_LOCKS[i], 63); seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_X_LOCKS[i], MT_LOCK_INIT[i]); }
         for (uint32_t i = 0; i < 4; i++){ seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], 63); seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], MT_Y_LOCK_INIT[i]); }
         if (has_x){
-            for (uint32_t bd : MT_X_S2MM) seq->rtp_write(mt, bd_word(bd, 0), m * 256);
-            for (uint32_t bd : MT_X_MM2S) seq->rtp_write(mt, bd_word(bd, 0), m * 128);
+            for (uint32_t bd : MT_X_S2MM) seq->rtp_write(mt, bd_word(bd, 0), m * 144);
+            for (uint32_t bd : MT_X_MM2S) seq->rtp_write(mt, bd_word(bd, 0), m * 72);
         }
         const bool glu = ymode == RTM_Y_GLU;
         for (uint32_t bd : MT_Y_S2MM) {
@@ -193,7 +196,6 @@ void gen_dequant_mm_rtm(npu_sequence* seq, const uint32_t rows, const uint32_t D
             int is_pong = round % 2;
             int bd_offset = is_pong * 8;
             uint32_t y_offset = (row_base + i * m * 4) * Dy + j * pass_cols;
-            uint32_t x_offset = (row_base + i * m * 4) * Din;
             int w_offset = get_quantization_byte_size((size_t)j * desired_n * Din * columns, flm_q4k) + weight_offset;
 
             npu_bd_id y_bd_0 = npu_bd_id(0 + bd_offset);
@@ -223,9 +225,9 @@ void gen_dequant_mm_rtm(npu_sequence* seq, const uint32_t rows, const uint32_t D
                     {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
                 // send x
                 seq->npu_dma_memcpy_nd(
-                    2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
-                    {0, 0, 0, x_offset + col * m * Din},
-                    {1, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
+                    sizeof(char), 1, MM2S, IT[2 * col], x_bd, it_channel_0,
+                    {0, 0, 0, (uint32_t)x_bfp16_bytes((size_t)row_base + i * m * 4 + col * m, Din)},
+                    {1, 1, 1, (uint32_t)x_bfp16_bytes(m, Din)}, {0, 0, 0, 1}, -1, 0, false);
             }
             if (round > 0){
                 for (int r = 0; r < 4; r++){
@@ -294,7 +296,6 @@ void gen_dequant_mm_512(npu_sequence* seq, const uint32_t L, const uint32_t Din,
             int is_pong = round % 2;
             int bd_offset = is_pong * 8;
             uint32_t y_offset = i * desired_m * 4 * Dout + j * desired_n * columns;
-            uint32_t x_offset = i * desired_m * 4 * Din;
             int w_offset = get_quantization_byte_size((size_t)j * desired_n * Din * columns, flm_q4k) + weight_offset;
 
             npu_bd_id y_bd_0 = npu_bd_id(0 + bd_offset);
@@ -348,14 +349,9 @@ void gen_dequant_mm_512(npu_sequence* seq, const uint32_t L, const uint32_t Din,
                 );
                 // send x
                 seq->npu_dma_memcpy_nd(
-                    2, 1,
-                    MM2S, IT[2 * col],
-                    x_bd, it_channel_0,
-                    {0, 0, 0, x_offset + col * desired_m * Din},
-                    {1, (uint32_t)K_div_k, desired_m, desired_k},
-                    {0, desired_k, Din, 1},
-                    -1, 0, false
-                );
+                    sizeof(char), 1, MM2S, IT[2 * col], x_bd, it_channel_0,
+                    {0, 0, 0, (uint32_t)x_bfp16_bytes((size_t)i * desired_m * 4 + col * desired_m, Din)},
+                    {1, 1, 1, (uint32_t)x_bfp16_bytes(desired_m, Din)}, {0, 0, 0, 1}, -1, 0, false);
             }
             if (round > 0){
                 for (int r = 0; r < 4; r++){
