@@ -76,26 +76,34 @@ extern "C" {
                     row, half, 256);
             }
         }
-#if DQ_EVEN
         else if (op == OP_ATTN_G) {
-            // global layers (dh 512): only the even core rows work; y (16 x 512 fp32)
-            // lives in the idle north core's arena. Query rows of a core: 32 * (col % 4)
-            // + 16 * (row / 2) within the round's 128 (the kernel's col * 16 + row * 32).
+            // global layers (dh 512) on core pairs: the even core Q K^T + softmax, the
+            // north (odd) one P V + o, through two s slots in the even core's arena.
+            // Query rows of a pair: 32 * (col % 4) + 16 * (row / 2) within the round's 128
+            // (the kernel's col * 16 + row * 32).
             if (switched) {
                 at::is_in_ping = false;
                 at::is_o_ping = false;
+                at::is_s_ping = false;
             }
             for (int c = 0; c < calls; c++) {
-                at::attn(
-                    at_byte<bfloat16>(arena, CT_AG_O0), at_byte<bfloat16>(arena, CT_AG_O1),
+#if DQ_EVEN
+                at::attn_g_qk(
                     at_byte<bfloat16>(arena, CT_AG_Q), at_byte<uint8>(arena, CT_AG_QB),
                     at_byte<uint8>(arena, CT_AG_IN0), at_byte<uint8>(arena, CT_AG_IN1),
-                    at_byte<bfloat16>(arena, CT_AG_S), at_byte<bfloat16>(arena, CT_AG_M),
-                    at_byte<float>(other, CT_AG_Y_NORTH),
+                    at_byte<bfloat16>(arena, CT_AG_S0), at_byte<bfloat16>(arena, CT_AG_S1),
+                    at_byte<bfloat16>(arena, CT_AG_EXT), at_byte<bfloat16>(arena, CT_AG_M),
                     rtp_i + RTP_AT_L_BEGIN, rtp_i + RTP_AT_L_CHUNKS, rtp_i + RTP_AT_WINDOW,
-                    col & 3, row >> 1, 512);
+                    col & 3, row >> 1);
+#else
+                at::attn_g_pv(
+                    at_byte<bfloat16>(arena, CT_AGO_O0), at_byte<bfloat16>(arena, CT_AGO_O1),
+                    at_byte<uint8>(arena, CT_AGO_IN0), at_byte<uint8>(arena, CT_AGO_IN1),
+                    at_byte<bfloat16>(other, CT_AG_S0), at_byte<bfloat16>(other, CT_AG_S1),
+                    at_byte<bfloat16>(other, CT_AG_EXT), at_byte<float>(arena, CT_AGO_Y),
+                    rtp_i + RTP_AT_L_BEGIN, rtp_i + RTP_AT_L_CHUNKS, rtp_i + RTP_AT_WINDOW);
+#endif
             }
         }
-#endif
     }
 }

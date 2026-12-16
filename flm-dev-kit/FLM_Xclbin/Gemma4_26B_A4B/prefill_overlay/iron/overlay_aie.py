@@ -11,9 +11,9 @@
     variant attn : base + sliding attention (dh 256): the locks, chains and routes of
                    ../../Hy_mem_30BA3B/prefill_overlay's attention, repeated on columns
                    4..7 (4 CUs, a K / V stream per half)
-    variant attn_g : base + global attention (dh 512) on the even core rows: q / o per
-                   column through its own shim and memtile, one K / V stream (memtile 3)
-                   to all 16 cores
+    variant attn_g : base + global attention (dh 512) on core pairs (even: Q K^T +
+                   softmax, odd: P V): q / o per column through its own shim and
+                   memtile, K (to the even cores) and V (to the odd ones) from memtile 3
 
 The dq / attn variants are never run. aiecc --aie-generate-txn dumps their
 load-time configuration, tools/extract_txn2.py turns it into host/op_configs.hpp,
@@ -35,7 +35,7 @@ from aie.helpers.dialects.ext.scf import _for as range_
 from utils import generate_tile_map, connect_dma
 from layout import CT_ARENA_BYTES, MT_ARENA_BYTES, RTP_WORDS, OP_LOCK, STACK
 from dq_tiles import dq_core_pair, dq_memtile
-from attn_tiles import attn_core, attn_memtile_even, attn_memtile_odd, attn_g_core, attn_g_memtile
+from attn_tiles import attn_core, attn_memtile_even, attn_memtile_odd, attn_g_core, attn_g_core_odd, attn_g_memtile
 
 COLS = 8
 ROWS = 4
@@ -153,22 +153,25 @@ def flow_arch(variant):
                 for c in range(COLS):
                     for r in (0, 2):
                         attn_g_core(ct_arena[r][c], CT[r][c].tile)
+                        attn_g_core_odd(ct_arena[r + 1][c], CT[r + 1][c].tile)
                     attn_g_memtile(mt_arena[c], MT[c].tile, c, c == KV_COL)
                 for c in range(COLS):
                     # q: shim c -> mem c -> core rows 0 (first 16 rows) and 2 (next 16)
                     connect_dma(IT[c], MT[c], 0, 0)
                     connect_dma(MT[c], CT[0][c], 0, 0)
                     connect_dma(MT[c], CT[2][c], 1, 0)
-                    # o: core rows 0, 2 -> mem c -> shim c
-                    connect_dma(CT[0][c], MT[c], 0, 2)
-                    connect_dma(CT[2][c], MT[c], 0, 3)
+                    # o: core rows 1, 3 (the pairs' odd cores) -> mem c -> shim c
+                    connect_dma(CT[1][c], MT[c], 0, 2)
+                    connect_dma(CT[3][c], MT[c], 0, 3)
                     connect_dma(MT[c], IT[c], 5, 0)
-                # K from shim 3, V from shim 2 (their second MM2S channels) -> mem 3 -> all 16 cores
+                # K from shim 3, V from shim 2 (their second MM2S channels) -> mem 3 -> K to the
+                # 16 even cores, V to the 16 odd cores
                 connect_dma(IT[KV_COL], MT[KV_COL], 1, 4)
                 connect_dma(IT[KV_COL - 1], MT[KV_COL], 1, 5)
                 for c in range(COLS):
                     for r in (0, 2):
                         connect_dma(MT[KV_COL], CT[r][c], 2, 1)
+                        connect_dma(MT[KV_COL], CT[r + 1][c], 3, 1)
             else:
                 raise ValueError(variant)
 

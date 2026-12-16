@@ -20,8 +20,8 @@ overlay keeps all of them in one xclbin; a switch costs **~0.11 ms**.
 | dequant_mm 2304 -> 3072 (dense down) | 1866 us | 467 us | 322 us |
 | dequant_mm 2816 -> 1536 + GELU GLU (expert up\|gate) | 1281 us | 340 us | 250 us |
 | dequant_mm 768 -> 3072 (expert down) | 705 us | 241 us | 201 us |
-| attention, sliding: 16 q / 8 kv heads, dh 256, window 1024 | 4916 us | | |
-| attention, global: 16 q / 2 kv heads, dh 512, causal | 22049 us | | |
+| attention, sliding: 16 q / 8 kv heads, dh 256, window 1024 | 3430 us | | |
+| attention, global: 16 q / 2 kv heads, dh 512, causal | 8750 us | | |
 | switch dq <-> attention | 113 us (vs ~2 ms context switch) | | |
 
 (`run.exe --iters 10 --attn-l 2048`, 2026-12-16; Dout is padded to whole 512s:
@@ -54,9 +54,11 @@ Its features:
 (online softmax, dh 256, 16 q / 8 kv heads, window 1024, scale 1: q and k are
 RMS-normed) on all 32 cores: 4 CUs of 2 columns, one q head each per round
 (4 heads per round). q is read in place from the q|k|v rows of the projection
-(row pitch `q_stride`), K / V from the engine's unrolled window buffer
-(`kv_row` pitch, V from `v_base`); the run starts at kv row `L_begin`, and the
-kernel masks keys outside (q - window, q]. A CU's q comes from its even column's
+(row pitch `q_stride`); K / V come as bfp16 tiles of 16 keys (8 values per
+shared exponent, `host/kv_bfp16.hpp`; the engine packs them on the host), K
+tiles key-major, V tiles transposed for P V. The run starts at kv row
+`L_begin` (rounded down to a whole tile), and the kernel masks keys outside
+(q - window, q]. A CU's q comes from its even column's
 shim and mem tile; the two CUs of a half of the array (columns 0-3, 4-7) share
 one KV head, streamed from shim 3 / 7 through mem tile 3 / 7 to all 16 cores of
 the half (GQA needs an even number of q heads per KV head).
@@ -66,12 +68,18 @@ is a runtime argument, so one core program serves both) for Gemma 4's global
 layers (16 q / 2 kv heads, causal over the whole prompt; K = V there, the
 engine writes the one tensor to both halves of its kv buffer). A dh-512 core
 needs its 16 x 512 fp32 accumulator (32 KB) beside q, K / V ping-pong and the
-scores, which does not fit one arena: only the 16 even-row cores work, each
-keeping its accumulator in the idle north neighbour's arena. Columns 0-3 take
-one q head, 4-7 the next (both share a KV head), 32 q rows per column per
-round, 128 per round; q and o go through each column's shim and mem tile, and
-ONE KV stream (K from shim 3, V from shim 2, through mem tile 3) is broadcast
-to all 16 cores. A layer is heads / 2 calls. The stream runs at ~12.5 GB/s.
+scores, which does not fit one arena, so the cores work in (south, north)
+pairs that split each kv block: the even-row core runs Q K^T and the online
+softmax and leaves the 16 x 128 probabilities (bf16, ping-pong slots guarded by
+two locks of its tile) and the rescale factors in its arena; the odd-row core
+above reads them through the shared memory, rescales its accumulator and adds
+P V, and sends o. Columns 0-3 take one q head, 4-7 the next (both share a KV
+head), 32 q rows per column per round, 128 per round; q goes through each
+column's shim and mem tile to the even cores, o from the odd cores back the
+same way, and two KV streams through mem tile 3 (K from shim 3 to the 16 even
+cores, V from shim 2 to the 16 odd cores) halve the bytes per core stream.
+A layer is heads / 2 calls. The pair does the same arithmetic as one core, so
+the result is the same bit for bit.
 
 ## How it works
 
@@ -150,8 +158,8 @@ reference for the Din % 512 shapes. It checks
 4. speed, and the switch cost.
 
 Result 2026-12-16: PASSED (`--soak 50 --attn-l 2048`); sliding attention cos
-0.99941 at L 2048. Global (`--global --attn-only --attn-l 2048`): cos 0.99935,
-22.0 ms, the same rows after a partial and a full switch, and dq bit for bit
+0.99941 at L 2048, 3.43 ms. Global (`--global --attn-only --attn-l 2048`): cos
+0.99935, 8.75 ms (core pairs; 14.6 ms on the even cores alone), the same rows after a partial and a full switch, and dq bit for bit
 after switching back. Earlier runs (2026-12-15): soak 500 / 500; sliding cos
 0.99960 (L 256), 0.99899 (L 512 from kv row 1024, full window); global 0.99954
 (L 256, 852 us), 0.99914 (L 512 from kv row 1000, 6.95 ms).

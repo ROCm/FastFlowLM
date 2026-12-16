@@ -11,7 +11,7 @@ with d = 256; every buffer is (arena, offset) from layout.py. Only built into th
 import aie.dialects.aie as aie
 
 from utils import lock_acquire, lock_release
-from layout import CT_AT, CT_AG, MT_AT_EVEN, MT_AT_ODD, MT_AG, elems, bfp
+from layout import CT_AT, CT_AG, CT_AGO, MT_AT_EVEN, MT_AT_ODD, MT_AG, elems, bfp
 
 d = 256           # head dim
 lq = 16
@@ -206,10 +206,11 @@ def attn_memtile_odd(arena, tile):
 
 
 # ---- global attention (attn_g): Gemma 4's global layers, head dim 512 -----------------
-# Even core rows only (16 cores); y in the north core's arena (kernel/dispatch.h).
-# Column c works on q rows 32 (c % 4) .. + 31 of the round (core row 0 the first 16,
-# core row 2 the next 16); columns 0-3 one q head, 4-7 the next. One K / V stream
-# (memtile 3) goes to all 16 cores: both heads of a run share their kv head.
+# A core pair per 16 query rows: the even core (core rows 0, 2) Q K^T + softmax, the
+# north (odd) core P V + o (kernel/attn/attn.cc attn_g_qk / attn_g_pv).
+# Column c works on q rows 32 (c % 4) .. + 31 of the round (core pair 0 the first 16,
+# pair 1 the next 16); columns 0-3 one q head, 4-7 the next. Memtile 3 streams K to
+# the 16 even cores and V to the 16 odd ones: both heads of a run share their kv head.
 dg = 512
 lq_g_mt = 32       # q rows per column and round
 kv_half = 64       # K / V rows per memtile buffer (half a 128-row block)
@@ -217,6 +218,7 @@ kv_tile_g = bfp(lk * dg) // 2     # one bfp16 16-key K or V tile, bf16 units
 
 DQ_MT_BDS = set(range(0, 4)) | set(range(6, 12)) | set(range(24, 32))   # dequant_mm's memtile BDs
 CT_G_BDS = [6, 7, 13, 14, 15]                                             # free of dq (0..5) and attn (8..12)
+AG_S_PROD, AG_S_CONS = 6, 7    # even core: free / filled s slots (the kernel's g_s_*_lock)
 
 
 class BdPool:
@@ -238,13 +240,13 @@ class BdPool:
 
 
 def attn_g_core(arena, tile):
-    """S2MM 0: q (16 x 512), S2MM 1: K / V tiles, MM2S 0: o pieces (as attn_core)"""
+    """even core: S2MM 0 q (16 x 512), S2MM 1 K tiles; the s slot locks (no DMA)"""
     q_prod = aie.lock(tile, lock_id=0, init=1)
     q_cons = aie.lock(tile, lock_id=1, init=0)
     in_prod = aie.lock(tile, lock_id=2, init=2)
     in_cons = aie.lock(tile, lock_id=3, init=0)
-    o_prod = aie.lock(tile, lock_id=4, init=2)
-    o_cons = aie.lock(tile, lock_id=5, init=0)
+    aie.lock(tile, lock_id=AG_S_PROD, init=2)
+    aie.lock(tile, lock_id=AG_S_CONS, init=0)
     A = CT_AG
     ids = iter(CT_G_BDS)
 
@@ -265,21 +267,43 @@ def attn_g_core(arena, tile):
                 lock_release(in_cons, 1)
                 aie.next_bd(block[4 - i])
         with block[5]:
-            aie.dma_start(aie.DMAChannelDir.MM2S, 0, dest=block[6], chain=block[8])
+            aie.EndOp()
+
+
+def attn_g_core_odd(arena, tile):
+    """odd core: S2MM 1 V tiles, MM2S 0 o pieces (8 x 8)"""
+    in_prod = aie.lock(tile, lock_id=2, init=2)
+    in_cons = aie.lock(tile, lock_id=3, init=0)
+    o_prod = aie.lock(tile, lock_id=4, init=2)
+    o_cons = aie.lock(tile, lock_id=5, init=0)
+    A = CT_AGO
+    ids = iter(CT_G_BDS)
+
+    @aie.mem(tile)
+    def body(block):
+        aie.dma_start(aie.DMAChannelDir.S2MM, 1, dest=block[1], chain=block[3])
+        for i, buf in enumerate(("in0", "in1")):
+            with block[1 + i]:
+                lock_acquire(in_prod, 1)
+                bd(arena, A[buf], kv_tile_g, bd_id=next(ids))
+                lock_release(in_cons, 1)
+                aie.next_bd(block[2 - i])
+        with block[3]:
+            aie.dma_start(aie.DMAChannelDir.MM2S, 0, dest=block[4], chain=block[6])
         for i, buf in enumerate(("o0", "o1")):
-            with block[6 + i]:
+            with block[4 + i]:
                 lock_acquire(o_cons, 1)
                 bd(arena, A[buf], 64, bd_id=next(ids))
                 lock_release(o_prod, 1)
-                aie.next_bd(block[7 - i])
-        with block[8]:
+                aie.next_bd(block[5 - i])
+        with block[6]:
             aie.EndOp()
 
 
 def attn_g_memtile(arena, tile, col, has_kv):
-    """q in (S2MM 0) -> core rows 0 / 2 (MM2S 0 / 1); o from core rows 0 / 2 (S2MM 2 / 3)
-    -> shim (MM2S 5). has_kv: K in (S2MM 4), V in (S2MM 5) -> all 16 cores (MM2S 2),
-    per 128-row block K rows 0-63, 64-127, then V rows 0-63, 64-127 (the kernel's order)."""
+    """q in (S2MM 0) -> core rows 0 / 2 (MM2S 0 / 1); o from core rows 1 / 3 (S2MM 2 / 3)
+    -> shim (MM2S 5). has_kv: K in (S2MM 4) -> the 16 even cores (MM2S 2), V in (S2MM 5)
+    -> the 16 odd cores (MM2S 3), 64-row halves of each 128-row block."""
     M = MT_AG
     d = dg
     ids = BdPool(col)
@@ -308,8 +332,8 @@ def attn_g_memtile(arena, tile, col, has_kv):
         chans += [
             (S2MM, 4, [(M[b], kv_len, None, k_prod, k_cons) for b in ("k0", "k1")]),
             (S2MM, 5, [(M[b], kv_len, None, v_prod, v_cons) for b in ("v0", "v1")]),
-            (MM2S, 2, [(M["k0"], kv_len, None, k_cons, k_prod), (M["k1"], kv_len, None, k_cons, k_prod),
-                       (M["v0"], kv_len, None, v_cons, v_prod), (M["v1"], kv_len, None, v_cons, v_prod)]),
+            (MM2S, 2, [(M[b], kv_len, None, k_cons, k_prod) for b in ("k0", "k1")]),
+            (MM2S, 3, [(M[b], kv_len, None, v_cons, v_prod) for b in ("v0", "v1")]),
         ]
 
     @aie.memtile_dma(tile)

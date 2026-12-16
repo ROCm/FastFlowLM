@@ -90,13 +90,15 @@ static inline aie::vector<bf16, 8> _row_max_pairs(const bf16*__restrict pM) {
 
 // Row-wise max of the whole lq x lk block.  Four independent reduction trees
 // instead of lq serial aie::reduce_max calls.
-static inline aie::vector<bf16, lq> _block_row_max(const bf16*__restrict pM) {
+// (out of line, as calculate_c / calculate_l / convert_q: once per block, and both the
+// sliding kernel and the global pair's even core call them -- program memory)
+__attribute__((noinline)) static aie::vector<bf16, lq> _block_row_max(const bf16*__restrict pM) {
     aie::vector<bf16, 32> p = aie::concat(_row_max_pairs(pM),       _row_max_pairs(pM + 64),
                                           _row_max_pairs(pM + 128), _row_max_pairs(pM + 192));
     return aie::max(aie::filter_even(p, 1), aie::filter_odd(p, 1));
 }
 
-void calculate_c(bf16* c, bf16* prev_m_local, bf16* new_m_local) {
+__attribute__((noinline)) void calculate_c(bf16* c, bf16* prev_m_local, bf16* new_m_local) {
     // correct = exp(m_left - max), all lq rows in one pass
     aie::vector<bf16, lq> prev_m_vec = aie::load_v<lq>(prev_m_local);
     aie::vector<bf16, lq> new_m_vec = aie::load_v<lq>(new_m_local);
@@ -105,7 +107,7 @@ void calculate_c(bf16* c, bf16* prev_m_local, bf16* new_m_local) {
     aie::store_v(c, aie::exp2<bf16>(correct_acc.template to_vector<float>()));
 }
 
-void calculate_l(bf16* l, bf16*__restrict c, bf16*__restrict pS) {
+__attribute__((noinline)) void calculate_l(bf16* l, bf16*__restrict c, bf16*__restrict pS) {
     // calculate l
     using MMUL = aie::mmul<8, 8, 8, bf16, bf16, accauto>;
 
@@ -195,7 +197,7 @@ void calculate_y(float* y, bf16* c, const int dh) {
 // numbers the bf16 MAC (emulated with bfp16) got before, at 9 / 16 of the bytes on the stream.
 
 // this core's 16 queries (bf16 tiles [q8 0, 1][d8]) -> bfp16 tiles [d8][q8 0, 1], once per q block
-static inline void convert_q(uint8 *__restrict pQb, const bf16 *__restrict pQ, const int dh) {
+__attribute__((noinline)) static void convert_q(uint8 *__restrict pQb, const bf16 *__restrict pQ, const int dh) {
     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> qo((bfp16ebs8 *)pQb);
     ATTN_MIN_ITERS(32)
     for (int i = 0; i < dh / 8; i++) {
