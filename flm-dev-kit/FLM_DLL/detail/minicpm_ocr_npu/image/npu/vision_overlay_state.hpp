@@ -34,6 +34,15 @@ struct overlay_state {
         _read_run_list("FLM_MINICPM_OCR_VISION_IDLE_BEFORE", idle_before_);
     }
 
+    /// The op the array is known to be set up for after a completed run of `op`: `op`, or
+    /// OP_NONE under HRX, which may load the overlay's context again between two runs of one
+    /// encode and so wipe the host-written setup. There every run switches fully (issue #1500).
+#if defined(FLM_USE_HRX)
+    static constexpr int after(int) { return vision_overlay::OP_NONE; }
+#else
+    static constexpr int after(int op) { return op; }
+#endif
+
     /// `first` is the run with its usual prefix. If it does not complete, the driver ended it and
     /// reset the array, so the host-written setup is gone: forget it and run `again` (the same op
     /// from a full switch). Right after a timeout the driver may still be restarting the context
