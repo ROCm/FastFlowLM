@@ -1806,11 +1806,11 @@ class DevKitFamilies(unittest.TestCase):
 
     def test_engines_that_use_another_add_their_families(self):
         # d3_npu compiles qwen3_5vl_npu's vision sources; gemma4e_flash,
-        # gemma4e_dflash and gemma4e_dflash_flash include gemma4e's headers.
+        # gemma4e_dflash, gemma4e_dflash_flash and gemma4_moe_npu include gemma4e's headers.
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp")),
                          {"qwen3.5", "qwen3.5-dflash2", "d3"})
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp")),
-                         {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"})
+                         {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash", "gemma4-moe"})
         # A user does not pull in what it uses.
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp")), {"d3"})
 
@@ -1914,7 +1914,7 @@ class DevKitEngineBuild(unittest.TestCase):
             # d3_npu compiles qwen3_5vl_npu's vision sources.
             "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp": {"qwen3_5vl_npu", "d3_npu"},
             "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp":
-                {"gemma4e_npu", "gemma4e_flash", "gemma4e_dflash", "gemma4e_dflash_flash"},
+                {"gemma4e_npu", "gemma4e_flash", "gemma4e_dflash", "gemma4e_dflash_flash", "gemma4_moe_npu"},
             # A user does not pull in what it uses.
             "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp": {"d3_npu"},
         }
