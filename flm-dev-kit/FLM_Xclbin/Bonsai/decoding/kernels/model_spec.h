@@ -119,9 +119,10 @@ typedef struct {
 ///@brief Q1_0 block: one sign bit per weight, one fp16 scale per 128 weights of a row.
 ///
 /// w = +d (bit 1) or -d (bit 0). Scales first, group major: scales[g * ROW_BLOCK + r]
-/// is the fp16 bit pattern of row r, columns 128 g .. 128 g + 127. Then one uint32 per
-/// column: bit r of bits[k] is the sign of row r, column k. 1.125 bits per weight,
-/// 1152 bytes for a 32x256 block. Layout notes: Plans/bonsai_8b/tasks/S2/notes.md.
+/// is the fp16 bit pattern of row r, columns 128 g .. 128 g + 127. Then 256 uint32 sign
+/// words: bits[p * 8 + g * 4 + q] (quad p 0..31, group g 0..1, octet q 0..3), bit 4 i + j
+/// is the sign of row 8 q + i, column 128 g + 4 p + j. 1.125 bits per weight, 1152 bytes
+/// for a 32x256 block. Layout notes: Plans/bonsai_8b/tasks/S2/notes.md section 1.
 typedef struct {
     uint16 scales[Q4NX_ROW_BLOCK_SIZE * Q4NX_COL_BLOCK_SIZE / 128];
     uint32 bits[Q4NX_COL_BLOCK_SIZE];

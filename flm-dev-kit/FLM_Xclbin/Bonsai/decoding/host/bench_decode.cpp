@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -156,7 +157,8 @@ static uint16_t random_x(std::mt19937& rng) {
 }
 
 template <typename MGR>
-static void check_q1(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, uint32_t seed, int trials) {
+static void check_q1(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, uint32_t seed, int trials,
+                     const std::string& dump_path, uint32_t zero_from) {
     const probe_shape& s = seq.s;
     const size_t row_blocks = s.vocab_padded / 32;
     const size_t col_blocks = s.D / 256;
@@ -175,6 +177,7 @@ static void check_q1(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, uin
             for (int g = 0; g < 2; g++) {
                 for (int r = 0; r < 32; r++) {
                     scales[g][r] = random_scale(rng);
+                    if (rb * 32 + r >= zero_from) scales[g][r] = 0;
                     dscale[(rb * 32 + r) * (s.D / 128) + cb * 2 + g] = fp16_to_double(scales[g][r]);
                 }
             }
@@ -204,6 +207,8 @@ static void check_q1(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, uin
     std::vector<double> ulp_err;
     ulp_err.reserve((size_t)trials * s.vocab_padded);
     double max_real_ulp = 0.0;
+    std::ofstream dump;
+    if (!dump_path.empty()) dump.open(dump_path, std::ios::binary);
     for (int t = 0; t < trials; t++) {
         std::vector<double> xd(s.D);
         for (uint32_t k = 0; k < s.D; k++) {
@@ -219,6 +224,7 @@ static void check_q1(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, uin
         rl.execute();
         rl.wait();
         logits.sync_from_device();
+        if (dump.is_open()) dump.write(reinterpret_cast<const char*>(logits.data()), (std::streamsize)s.vocab_padded * 2);
 
         #pragma omp parallel for
         for (int64_t r = 0; r < (int64_t)s.vocab_padded; r++) {
@@ -282,7 +288,8 @@ int main(int argc, char** argv) {
     opts.add_options()("check-layer", "One layer against the CPU reference at every --ctx (q1 builds)");
     opts.add_options()("share-kv", "Timing: one K/V cache BO for all layers (long contexts; same DDR traffic)");
     opts.add_options()("trials", arg_utils::po::value<int>()->default_value(1), "--check-layer: random layers");
-    opts.add_options()("dump", arg_utils::po::value<std::string>()->default_value(""), "--check-layer: write the NPU outputs here");
+    opts.add_options()("dump", arg_utils::po::value<std::string>()->default_value(""), "--check-layer / --check-q1: write the NPU outputs here");
+    opts.add_options()("zero-from", arg_utils::po::value<uint32_t>()->default_value(0xffffffffu), "--check-q1: scale 0 for rows >= N (pad rows)");
     opts.add_options()("qk-w", arg_utils::po::value<double>()->default_value(2.0), "--check-layer: q/k norm weight size (softmax sharpness)");
     opts.add_options()("help,h", "Show this help");
     arg_utils::po::store(arg_utils::po::parse_command_line(argc, argv, opts), vm);
@@ -320,7 +327,8 @@ int main(int argc, char** argv) {
 
     const int n_check = vm["check-q1"].as<int>();
     if (n_check > 0) {
-        check_q1(seq, mgr, npu, vm["seed"].as<uint32_t>(), n_check);
+        check_q1(seq, mgr, npu, vm["seed"].as<uint32_t>(), n_check, vm["dump"].as<std::string>(),
+                 vm["zero-from"].as<uint32_t>());
         return 0;
     }
 

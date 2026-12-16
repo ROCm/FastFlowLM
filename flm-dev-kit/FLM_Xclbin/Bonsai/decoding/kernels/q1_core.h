@@ -36,7 +36,7 @@ inline void _QMM_finalize(float * c, const qmm_accum_t & acc) {
     aie::store_v(c, acc.c.template to_vector<float>());
 }
 
-/// fp16 bit patterns of 32 rows -> d = hi + lo, both exact in bf16
+/// fp16 bit patterns of 32 rows -> d = hi + lo, both exact in bf16; exponent field 0 (zero, subnormal) -> 0
 inline void q1_scale_parts(const uint16 * s, aie::vector<bf16, Q1_ROWS> & hi, aie::vector<bf16, Q1_ROWS> & lo) {
     aie::vector<int16, Q1_ROWS> h = aie::load_v<Q1_ROWS>((const int16 *)s);
     aie::vector<int16, Q1_ROWS> sign = aie::bit_and((int16)-32768, h);
@@ -48,11 +48,13 @@ inline void q1_scale_parts(const uint16 * s, aie::vector<bf16, Q1_ROWS> & hi, ai
     aie::vector<int16, Q1_ROWS> base_bits = aie::bit_or(sign, aie::add(e7, (int16)(109 << 7)));
     aie::vector<int16, Q1_ROWS> a_bits    = aie::bit_or(base_bits, m3);
 
-    hi = hi_bits.template cast_to<bf16>();
+    aie::vector<int16, Q1_ROWS> keep = aie::neg(aie::min(e7, (int16)1));
+
+    hi = aie::bit_and(hi_bits, keep).template cast_to<bf16>();
     aie::accum<accfloat, Q1_ROWS> r;
     r.from_vector(a_bits.template cast_to<bf16>());
     r = aie::msc(r, base_bits.template cast_to<bf16>(), bf16_limb::ones<Q1_ROWS>());
-    lo = r.template to_vector<bf16>();
+    lo = aie::bit_and(r.template to_vector<bf16>().template cast_to<int16>(), keep).template cast_to<bf16>();
 }
 
 /// lane 4 i + j of lo / hi is row 8 q + i (q = 0..1 / 2..3), column phase j -> one sum per row, in row order
@@ -106,10 +108,10 @@ void _QMM_x_bf16(
     const aie::vector<bf16, Q1_ROWS> one  = aie::broadcast<bf16, Q1_ROWS>((bf16)1.0f);
     const aie::vector<bf16, Q1_ROWS> mone = aie::broadcast<bf16, Q1_ROWS>((bf16)-1.0f);
 
-    // aL / aH: rows 0-15 / 16-31 of columns 0-127, bL / bH: the same for 128-255
-    aie::accum<accfloat, 2 * Q1_ROWS> aL, aH, bL, bH;
-    aL.from_vector(aie::zeros<bf16, 2 * Q1_ROWS>());
-    aH = aL; bL = aL; bH = aL;
+    // acc[q]: lanes 0-31 = group a (columns 0-127) rows 8q..8q+7, lanes 32-63 = group b, same rows
+    aie::accum<accfloat, 2 * Q1_ROWS> acc0, acc1, acc2, acc3;
+    acc0.from_vector(aie::zeros<bf16, 2 * Q1_ROWS>());
+    acc1 = acc0; acc2 = acc0; acc3 = acc0;
 
     const v2int32 * pxa = (const v2int32 *)x;
     const v2int32 * pxb = (const v2int32 *)(x + Q1_GROUP);
@@ -119,23 +121,32 @@ void _QMM_x_bf16(
     AIE_LOOP_RANGE(Q1_QUADS, Q1_QUADS)
     for (int p = 0; p < Q1_QUADS; p++) {
         aie::vector<bf16, Q1_ROWS> xa =
-            aie::vector<int32, 16>(::broadcast_to_v16int32(*pxa)).template cast_to<bf16>();
+            aie::vector<int32, 16>(::shuffle_v2s32(*pxa, T64_4x2)).template cast_to<bf16>();
         aie::vector<bf16, Q1_ROWS> xb =
-            aie::vector<int32, 16>(::broadcast_to_v16int32(*pxb)).template cast_to<bf16>();
+            aie::vector<int32, 16>(::shuffle_v2s32(*pxb, T64_4x2)).template cast_to<bf16>();
         pxa++;
         pxb++;
-        aie::vector<bf16, 2 * Q1_ROWS> xa2 = aie::concat(xa, xa);
-        aie::vector<bf16, 2 * Q1_ROWS> xb2 = aie::concat(xb, xb);
-        aL = aie::mac(aL, aie::concat(aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[0])),
-                                      aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[1]))), xa2);
-        aH = aie::mac(aH, aie::concat(aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[2])),
-                                      aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[3]))), xa2);
-        bL = aie::mac(bL, aie::concat(aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[4])),
-                                      aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[5]))), xb2);
-        bH = aie::mac(bH, aie::concat(aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[6])),
-                                      aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[7]))), xb2);
+        aie::vector<bf16, 2 * Q1_ROWS> xab = aie::concat(xa, xb);
+        acc0 = aie::mac(acc0, aie::concat(aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[0])),
+                                          aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[4]))), xab);
+        acc1 = aie::mac(acc1, aie::concat(aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[1])),
+                                          aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[5]))), xab);
+        acc2 = aie::mac(acc2, aie::concat(aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[2])),
+                                          aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[6]))), xab);
+        acc3 = aie::mac(acc3, aie::concat(aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[3])),
+                                          aie::select(mone, one, aie::mask<Q1_ROWS>::from_uint32(pb[7]))), xab);
         pb += 8;
     }
+
+    aie::vector<float, 2 * Q1_ROWS> v0 = acc0.template to_vector<float>();
+    aie::vector<float, 2 * Q1_ROWS> v1 = acc1.template to_vector<float>();
+    aie::vector<float, 2 * Q1_ROWS> v2 = acc2.template to_vector<float>();
+    aie::vector<float, 2 * Q1_ROWS> v3 = acc3.template to_vector<float>();
+    aie::accum<accfloat, 2 * Q1_ROWS> aL, aH, bL, bH;
+    aL.from_vector(aie::concat(v0.template extract<Q1_ROWS>(0), v1.template extract<Q1_ROWS>(0)));
+    aH.from_vector(aie::concat(v2.template extract<Q1_ROWS>(0), v3.template extract<Q1_ROWS>(0)));
+    bL.from_vector(aie::concat(v0.template extract<Q1_ROWS>(1), v1.template extract<Q1_ROWS>(1)));
+    bH.from_vector(aie::concat(v2.template extract<Q1_ROWS>(1), v3.template extract<Q1_ROWS>(1)));
 
     aie::accum<accfloat, Q1_ROWS> c = acc.c;
     c = q1_scale_mac(c, q1_fold(aL, aH), w->scales);

@@ -39,4 +39,5 @@ make host                                      # bench_decode.exe
 
 `--xw` must match the `Q1_XW` the xclbin was built with, `--kv` its `KV`. `--check-layer` runs one
 layer with random 1-bit weights and a random K/V cache against a CPU reference
-(`host/layer_check.hpp`); `--dump` writes the NPU outputs for a byte compare of two builds.
+(`host/layer_check.hpp`); `--dump` (also with `--check-q1`) writes the NPU outputs for a byte compare
+of two builds. `--check-q1 N --zero-from 151669` gives the lm_head pad rows scale 0 (their logits must be 0).
