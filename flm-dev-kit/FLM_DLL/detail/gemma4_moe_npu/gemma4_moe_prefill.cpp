@@ -225,6 +225,18 @@ void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<g
         if (b.size()) b.sync_to_device();
         stage_dirty[i] = 0;
     }
+    // the NPU attention's buffers for this chunk, made while no run is in flight (see reserve_global)
+    for (int layer = 0; mm_on_npu && attn_npu && !attn_forced_host && layer < (int)desc.num_hidden_layers; layer++) {
+        const gemma4_moe_layer_type_t type = desc.layer_type(layer);
+        const int DH = desc.head_dim(type);
+        if (desc.is_global_layer_idx(layer)) {
+            if (gemma4_moe_prefill_attention::global_fits(pos0, L, (int)desc.get_kv_rows(type, MAX_L)))
+                attn_npu->reserve_global(pos0, L, desc.num_kv_heads, DH);
+        } else if (gemma4_moe_prefill_attention::sliding_fits(desc.num_attention_heads, desc.swa_num_kv_heads, DH,
+                                                              desc.sliding_window)) {
+            attn_npu->reserve_sliding(desc.sliding_window, L, desc.swa_num_kv_heads, DH);
+        }
+    }
     const host_clock::time_point t0 = host_clock::now();
 
     for (uint32_t layer = 0; layer < desc.num_hidden_layers; layer++) {
@@ -1253,6 +1265,11 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
             need[X_SET + g % 3] = std::max(need[X_SET + g % 3], rows * DY);
             need[H_SET + g % 2] = std::max(need[H_SET + g % 2], rows * W);
         }
+        // past what _reserve made (routing skewed more than it allows for): only once the
+        // dense MLP's runs are done (a buffer made while a run is in flight, see reserve_global)
+        bool grow = false;
+        for (int i = 0; i < SETS; i++) grow |= need[i] > overlay->batch_buffer(i, 0).size();
+        if (grow) npu_free();
         for (int i = 0; i < SETS; i++)
             if (need[i]) overlay->batch_buffer(i, need[i]);
         for (int g = 0; g < G; g++) {

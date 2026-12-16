@@ -60,6 +60,11 @@ public:
     ///        the host) packed, in whole tiles
     /// \return the rows packed: run_global's pack_from
     int pack_global(const bf16* cache_k, const bf16* cache_v, int pos0, int L, int kv_heads, int DH, int rows);
+    /// \brief the packed rows run_global of this pos0 / L reads, grown now
+    /// \note Before the chunk's first run: pack_global goes while a q|k|v run is in flight,
+    ///       and on HRX a buffer made then is ordered behind that run on the one stream (a
+    ///       failed one leaves the stream unusable).
+    void reserve_global(int pos0, int L, int kv_heads, int DH);
 
     // ---- sliding layers ----
     /// \brief the unrolled window, at least `sliding_window + attn_rows(L) + 128` rows of
@@ -67,6 +72,8 @@ public:
     ///        the host (start_sliding packs what the run reads)
     /// \note Grown only: its row count stays put between calls.
     void reserve_window(int sliding_window, int L, int kv_row);
+    /// \brief reserve_window and the packed tiles of it, grown now (as reserve_global)
+    void reserve_sliding(int sliding_window, int L, int kv_heads, int DH);
     bf16* window_k() { return swa_kv.data(); }
     bf16* window_v() { return swa_kv.data() + (size_t)swa_rows * swa_row; }
     int window_rows() const { return swa_rows; }
@@ -117,6 +124,9 @@ private:
         size_t v_base = 0;   // bf16 units
     };
     packed_kv swa_packed, global_packed;
+    /// \brief p grown to at least min_rows key rows per head of kv_heads x DH
+    /// \return a new buffer (nothing packed in it)
+    bool _grow(packed_kv& p, int min_rows, int kv_heads, int DH);
     /// \brief rows [row_begin, rows) of k / v (row pitch kv_heads * DH, rows >= valid as zero)
     ///         into p (grown to at least min_rows key rows per head: then all from row 0) and
     ///         flushed; row_begin rounds down to a whole tile

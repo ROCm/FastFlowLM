@@ -16,10 +16,12 @@
 #include <cstring>
 #include <immintrin.h>
 #include <iostream>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 #include "gemma4_moe_prefill_overlay.hpp"
 #include "gemma4_moe_prefill_ops.hpp"
@@ -51,6 +53,50 @@ constexpr int RTP_AT_L_BEGIN = 8, RTP_AT_L_CHUNKS = 9, RTP_AT_WINDOW = 10;
 constexpr uint32_t OP_LOCK_REG = 0x1F000 + 16 * 15;    // core lock 15 value register
 constexpr uint32_t DMA_CTRL_RESET = 0x2;               // bit 1 of a DMA channel control register
 constexpr int ROWS = 4, DQ_COLS = 8, ATTN_COLS = 8;
+
+/// \brief run.wait(), keeping the host's flush marks made while the run was in flight
+/// \note On HRX a sync_to_device() only marks the buffer (host_dirty); the next run that binds it
+///       flushes it. run::wait() then clears that mark on every buffer the run binds, also one the
+///       host set after the run was recorded: the rows it wrote meanwhile for the next run (q roped in
+///       place, the next attention part's K/V tiles, o's bfp16 x) would never be flushed, and the
+///       next run would read memory the host cache had not written back. A mark present at the wait
+///       is one set since the record (which flushed and cleared the run's marks), so it is put back.
+ert_cmd_state wait_keeping_host_marks(flm_rt::run& run) {
+#if defined(FLM_USE_HRX)
+    std::vector<std::pair<hrx_buffer_t, hrx::BufCoh>> kept;
+    {
+        std::lock_guard<std::mutex> lk(hrx::buf_coh_mu());
+        auto& coh = hrx::buf_coh();
+        for (const hrx_buffer_ref_t& b : run.binds_) {
+            const auto it = b.buffer ? coh.find(b.buffer) : coh.end();
+            if (it != coh.end() && it->second.host_dirty) kept.emplace_back(b.buffer, it->second);
+        }
+    }
+    const ert_cmd_state state = run.wait();
+    if (!kept.empty()) {
+        std::lock_guard<std::mutex> lk(hrx::buf_coh_mu());
+        auto& coh = hrx::buf_coh();
+        for (const auto& [buffer, marks] : kept) {   // merged with a mark another thread made since
+            hrx::BufCoh& c = coh[buffer];
+            if (!c.host_dirty) {
+                c.host_dirty = true;
+                c.host_all = marks.host_all;
+                c.host_ranges = marks.host_ranges;
+            } else if (!c.host_all) {
+                if (marks.host_all) {
+                    c.host_all = true;
+                    c.host_ranges.clear();
+                } else {
+                    for (const auto& r : marks.host_ranges) hrx::coh_add_range(c.host_ranges, r.first, r.second);
+                }
+            }
+        }
+    }
+    return state;
+#else
+    return run.wait();
+#endif
+}
 
 /// \brief lap(acc): adds the time since the last lap (or reset) to acc
 struct stopwatch {
@@ -966,7 +1012,7 @@ flm_rt::run gemma4_moe_prefill_overlay::start_dq_xb(buffer<bf16>& y, buffer<bf16
 
 void gemma4_moe_prefill_overlay::wait_dq_rows(flm_rt::run& run) {
     dq_pending& p = dq_rows_run;
-    run_again_on_failure("dequant_mm rows", run.wait(), configured, [&]() {
+    run_again_on_failure("dequant_mm rows", wait_keeping_host_marks(run), configured, [&]() {
         dq_key key = p.key;
         key.from = configured;   // from a full switch now
         return _dq_app(key, p.L).run_for_state(*p.y, *p.x, *p.w);
@@ -1174,7 +1220,7 @@ flm_rt::run gemma4_moe_prefill_overlay::start_attention(buffer<bf16>& o, buffer<
 
 void gemma4_moe_prefill_overlay::wait_attention(flm_rt::run& run, buffer<bf16>& o, buffer<bf16>& q,
                                                 buffer<bf16>& kv, const attn_shape& a) {
-    run_again_on_failure("attention", run.wait(), configured, [&]() {
+    run_again_on_failure("attention", wait_keeping_host_marks(run), configured, [&]() {
         return _attn_app(a, configured).run_for_state(o, q, kv);   // from a full switch now
     });
     configured = after(attn_op(a.DH));

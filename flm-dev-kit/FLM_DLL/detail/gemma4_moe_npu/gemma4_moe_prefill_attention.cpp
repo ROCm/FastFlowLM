@@ -12,19 +12,22 @@
 #include "gemma4_moe_prefill_attention.hpp"
 #include "gemma4_moe_kv_bfp16.hpp"
 
+bool gemma4_moe_prefill_attention::_grow(packed_kv& p, int min_rows, int kv_heads, int DH) {
+    min_rows = (min_rows + 15) / 16 * 16;
+    if (p.kv_rows >= min_rows && p.kv_heads == kv_heads && p.DH == DH) return false;
+    p.kv_rows = std::max(min_rows, p.kv_heads == kv_heads && p.DH == DH ? p.kv_rows : 0);
+    p.kv_heads = kv_heads;
+    p.DH = DH;
+    p.v_base = gemma4_moe_kv_bfp16::bytes((size_t)kv_heads * p.kv_rows, DH) / sizeof(bf16);
+    p.buf = overlay->create_buffer(2 * p.v_base);
+    return true;
+}
+
 void gemma4_moe_prefill_attention::_pack(packed_kv& p, int min_rows, const bf16* k, const bf16* v, int kv_heads,
                                          int DH, int row_begin, int rows, int valid) {
     namespace kvb = gemma4_moe_kv_bfp16;
     const auto t0 = std::chrono::steady_clock::now();
-    min_rows = (min_rows + 15) / 16 * 16;
-    if (p.kv_rows < min_rows || p.kv_heads != kv_heads || p.DH != DH) {
-        p.kv_rows = std::max(min_rows, p.kv_heads == kv_heads && p.DH == DH ? p.kv_rows : 0);
-        p.kv_heads = kv_heads;
-        p.DH = DH;
-        p.v_base = kvb::bytes((size_t)kv_heads * p.kv_rows, DH) / sizeof(bf16);
-        p.buf = overlay->create_buffer(2 * p.v_base);
-        row_begin = 0;   // a new buffer: all of it
-    }
+    if (_grow(p, min_rows, kv_heads, DH)) row_begin = 0;   // a new buffer: all of it
     row_begin = row_begin / 16 * 16;
     const size_t v_bytes = p.v_base * sizeof(bf16);
     uint8_t* dst = reinterpret_cast<uint8_t*>(p.buf.data());
@@ -73,12 +76,21 @@ int gemma4_moe_prefill_attention::pack_global(const bf16* cache_k, const bf16* c
     return rows;
 }
 
+void gemma4_moe_prefill_attention::reserve_global(int pos0, int L, int kv_heads, int DH) {
+    _grow(global_packed, (pos0 + attn_rows(L) + ROUND - 1) / ROUND * ROUND, kv_heads, DH);   // run_global's read end
+}
+
 void gemma4_moe_prefill_attention::reserve_window(int sliding_window, int L, int kv_row) {
     const int rows = sliding_window + attn_rows(L) + ROUND;
     if (rows <= swa_rows && kv_row == swa_row) return;
     swa_rows = std::max(rows, kv_row == swa_row ? swa_rows : 0);
     swa_row = kv_row;
     swa_kv = overlay->create_buffer((size_t)2 * swa_rows * swa_row);
+}
+
+void gemma4_moe_prefill_attention::reserve_sliding(int sliding_window, int L, int kv_heads, int DH) {
+    reserve_window(sliding_window, L, kv_heads * DH);
+    _grow(swa_packed, swa_rows, kv_heads, DH);
 }
 
 flm_rt::run gemma4_moe_prefill_attention::start_sliding(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride,
