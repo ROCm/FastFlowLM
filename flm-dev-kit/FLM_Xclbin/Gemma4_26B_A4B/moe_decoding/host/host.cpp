@@ -32,9 +32,9 @@ struct check_t {
     std::vector<error_metrics> vs_q4k;
 };
 
-// LM_Config::from_pretrained wants an FLM config.json (it asserts addr_qk /
-// addr_kv). Hy's folder has the HF config.json, and the RTP addresses come from
-// the build's rtp_addresses.txt, so fill in only the fields this test uses.
+// The model folder has the HF config.json (the text model in "text_config");
+// the RTP addresses come from the build's rtp_addresses.txt, so fill in only the
+// fields this test and decoding_layer use.
 static LM_Config load_hf_config(const std::string& dir) {
     std::ifstream file(dir + "/config.json");
     if (!file.is_open()) {
@@ -44,13 +44,18 @@ static LM_Config load_hf_config(const std::string& dir) {
     LM_Config cfg;
     cfg.model_path = dir;
     cfg.model_name = dir;
-    cfg._json_config = nlohmann::json::parse(file);
+    nlohmann::json full = nlohmann::json::parse(file);
+    cfg._json_config = full.contains("text_config") ? full["text_config"] : full;
     JSON_GET(cfg.model_type, cfg._json_config, "model_type", "", std::string);
     JSON_GET(cfg.head_dim, cfg._json_config, "head_dim", 0, u32);
     JSON_GET(cfg.hidden_size, cfg._json_config, "hidden_size", 0, u32);
     JSON_GET(cfg.num_attention_heads, cfg._json_config, "num_attention_heads", 0, u32);
     JSON_GET(cfg.num_key_value_heads, cfg._json_config, "num_key_value_heads", 0, u32);
     JSON_GET(cfg.num_hidden_layers, cfg._json_config, "num_hidden_layers", 0, u32);
+    JSON_GET(cfg.global_head_dim, cfg._json_config, "global_head_dim", 0, u32);
+    JSON_GET(cfg.num_global_key_value_heads, cfg._json_config, "num_global_key_value_heads", 0, u32);
+    JSON_GET(cfg.sliding_window, cfg._json_config, "sliding_window", 0, u32);
+    assert(cfg.global_head_dim > 0 && cfg.num_global_key_value_heads > 0);
     assert(cfg.head_dim > 0 && cfg.hidden_size > 0 && cfg.num_attention_heads > 0);
     assert(cfg.num_key_value_heads > 0 && cfg.num_hidden_layers > 0);
     return cfg;
@@ -93,21 +98,20 @@ int main(int argc, char** argv) {
     arg_utils::po::options_description desc("Allowed options");
     arg_utils::po::variables_map vm;
     arg_utils::add_default_options(desc);
-    desc.add_options()("model,m", arg_utils::po::value<std::string>()->default_value("HY_MEMORY_30B_A3B"), "Model type");
+    desc.add_options()("model,m", arg_utils::po::value<std::string>()->default_value("GEMMA4_26B_A4B"), "Model type");
     desc.add_options()("len,l", arg_utils::po::value<int>()->default_value(100), "Number of tokens to decode");
-    desc.add_options()("layer,L", arg_utils::po::value<int>()->default_value(1), "Layer to test (a sparse layer, 1..47)");
-    desc.add_options()("ctx", arg_utils::po::value<int>()->default_value(131072), "KV cache length (a multiple of 16; 131072 = 128K)");
-    desc.add_options()("attn_tap", arg_utils::po::bool_switch()->default_value(false), "Also check the attention output; needs an ATTN_TAP=1 build");
-    desc.add_options()("xclbin", arg_utils::po::value<std::string>()->default_value(""), "Use this layer.xclbin instead of the default build (e.g. a DEBUG_TAP build)");
+    desc.add_options()("layer,L", arg_utils::po::value<int>()->default_value(0), "Layer to test (0..29; 5, 11, .. are global)");
+    desc.add_options()("ctx", arg_utils::po::value<int>()->default_value(4096), "KV cache length (a multiple of 16)");
+    desc.add_options()("model_dir", arg_utils::po::value<std::string>()->default_value(""), "Folder with config.json and model.q4nx (default: the flm model folder)");
+    desc.add_options()("xclbin", arg_utils::po::value<std::string>()->default_value(""), "Use this layer.xclbin instead of the default build");
     desc.add_options()("bench", arg_utils::po::value<int>()->default_value(0), "After the check, time the NPU only: this many rounds of 480 back-to-back calls");
     desc.add_options()("bench_ctx", arg_utils::po::value<int>()->default_value(8), "Context length for --bench (must be below --ctx)");
     desc.add_options()("per_step", arg_utils::po::bool_switch()->default_value(false), "Also print every token's cos / rel L2");
     desc.add_options()("alt_layer", arg_utils::po::value<int>()->default_value(-1), "Also run this layer, taking turns with -L on the same NPU context (each has its own weight buffer)");
-    desc.add_options()("kv_fill", arg_utils::po::value<int>()->default_value(0), "Long-context check: fill KV rows 0..N-1 with the Q4_K reference's K/V rows (repeated) and decode at positions N..; no reference checks, use --dump and recompute the layer offline");
     desc.add_options()("dump", arg_utils::po::value<std::string>()->default_value(""), "Write the layer outputs and the new K/V rows to <prefix>.out.bin / .k.bin / .v.bin (raw bf16)");
 
     const char* env_ref = std::getenv("FLM_REFERENCE_DIR");
-    desc.add_options()("ref_dir", arg_utils::po::value<std::string>()->default_value(env_ref ? env_ref : ""), "Directory with hy_mem_30a3b_reference.safetensors and hy_mem_layer_q4k_layer_<N>.safetensors (default: $FLM_REFERENCE_DIR; not shipped)");
+    desc.add_options()("ref_dir", arg_utils::po::value<std::string>()->default_value(env_ref ? env_ref : ""), "Directory with gemma4_26b_a4b_reference.safetensors and gemma4_26b_a4b_layer_q4k_layer_<N>.safetensors (default: $FLM_REFERENCE_DIR; not shipped)");
 
     arg_utils::parse_options(argc, argv, desc, vm);
 
@@ -121,18 +125,21 @@ int main(int argc, char** argv) {
     int max_len = vm["len"].as<int>();
     int layer_idx = vm["layer"].as<int>();
     int context_length = vm["ctx"].as<int>();
-    bool attn_tap = vm["attn_tap"].as<bool>();
 
     model_list::model_t model = model_list::get_model_type(model_type);
-    LM_Config lm_config = load_hf_config(model_list::get_config_path(model));
+    if (model == model_list::UNKNOWN_MODEL) {
+        header_print("error", "Unknown model " << model_type);
+        return 1;
+    }
+    const std::string model_dir = vm["model_dir"].as<std::string>().empty()
+        ? model_list::get_model_dir(model) : vm["model_dir"].as<std::string>();
+    LM_Config lm_config = load_hf_config(model_dir);
     int D = lm_config.hidden_size;
-    int DQ = lm_config.num_attention_heads * lm_config.head_dim;
-    int DH = lm_config.head_dim;
 
     lm_config.layer_xclbin_name = vm["xclbin"].as<std::string>().empty()
-        ? model_list::get_layer_xclbin_path(model, attn_tap) : vm["xclbin"].as<std::string>();
+        ? model_list::get_layer_xclbin_path(model) : vm["xclbin"].as<std::string>();
 
-    std::unique_ptr<Q4NX> q4nx_model = std::make_unique<Q4NX>(model_list::get_q4nx_path(model));
+    std::unique_ptr<Q4NX> q4nx_model = std::make_unique<Q4NX>(model_dir);
 
     // ---- references ----
     std::string reference_path = model_list::get_reference_path(model, ref_dir);
@@ -143,13 +150,15 @@ int main(int argc, char** argv) {
     references->load_weights(ids, "input.input_ids");
     buffer<bf16> ref_embed;
     references->load_weights(ref_embed, "embeddings");
-    float embed_cos = 0.0f;   // model.q4nx embeddings vs the reference's: should be 1
+    float embed_cos = 0.0f;   // model.q4nx embeddings * sqrt(D) vs the reference's: should be 1
     {
         buffer<bf16> embed;
         q4nx_model->load_weights(embed, "model.embed_tokens.weight");
         buffer<bf16> embeddings(ref_embed.size());
         for (size_t i = 0; i < ids.size(); i++) {
-            memcpy(embeddings.data() + i * D, embed.data() + (size_t)ids[i] * D, D * sizeof(bf16));
+            for (int d = 0; d < D; d++) {
+                embeddings[i * D + d] = bf16((float)embed[(size_t)ids[i] * D + d] * std::sqrt((float)D));
+            }
         }
         embed_cos = get_error_metrics(embeddings, ref_embed).CosineSimilarity;
     }
@@ -158,16 +167,6 @@ int main(int argc, char** argv) {
     xrt::device npu_inst = xrt::device(0);
     npu_xclbin_manager xclbin_mgr(npu_device::device_npu2, &npu_inst, false);
     npu_app_manager* layer_app_mgr = xclbin_mgr.register_xclbin(lm_config.layer_xclbin_name);
-
-    // RoPE frequencies in fp32, as transformers does: theta^(-2i / DH).
-    // (The reference file stores inv_freq as bf16, which is too coarse:
-    // ~0.4 rad of angle error by token 100.)
-    const double theta = model_list::get_rope_theta(model);
-    const int rope_dim = int(DH * model_list::get_rope_partial_factor(model));
-    buffer<float> rope_freqs(rope_dim / 2);
-    for (int i = 0; i < rope_dim / 2; i++) {
-        rope_freqs[i] = (float)(1.0 / std::pow(theta, (2.0 * i) / rope_dim));
-    }
 
     // One tested layer: its decoding_layer (own weight buffer and KV cache, same
     // NPU context as the others), its reference input / outputs, and its results.
@@ -180,14 +179,13 @@ int main(int argc, char** argv) {
         float total_ms = 0.0f;
     };
     const uint32_t steps = std::min<uint32_t>(max_len, ids.size());
-    const int kv_fill = vm["kv_fill"].as<int>();
     const std::string dump_prefix = vm["dump"].as<std::string>();
-    if ((kv_fill > 0 || !dump_prefix.empty()) && vm["alt_layer"].as<int>() >= 0) {
-        header_print("error", "--kv_fill / --dump test one layer: drop --alt_layer");
+    if (!dump_prefix.empty() && vm["alt_layer"].as<int>() >= 0) {
+        header_print("error", "--dump tests one layer: drop --alt_layer");
         return 1;
     }
-    if (kv_fill > 0 && kv_fill + (int)steps > context_length) {
-        header_print("error", "--kv_fill " << kv_fill << " + " << steps << " tokens is more than --ctx " << context_length);
+    if ((int)steps > context_length) {
+        header_print("error", steps << " tokens is more than --ctx " << context_length);
         return 1;
     }
     std::vector<int> layer_ids = {layer_idx};
@@ -210,41 +208,26 @@ int main(int argc, char** argv) {
             header_print("warning", "No Q4_K reference at " << q4k_reference_path
                 << " (generate it with the Q4_K layer reference script); comparing with the bf16 one only");
         }
-        // layer output = residual + shared expert + routed experts
+        run.layer = std::make_unique<decoding_layer>(model, lm_config, layer_app_mgr, run.idx, context_length);
+        // layer output; the new K row (k_norm + RoPE) and V row (v_norm) of the
+        // KV cache against the Q4_K reference only
         run.checks.push_back({"output (layer output)", "output", D});
-        if (attn_tap) {
-            run.checks.push_back({"attention_out (before o_proj)", "attention_out", DQ});
+        if (q4k_references) {
+            run.checks.push_back({"K row", "k_rope", run.layer->DK});
+            run.checks.push_back({"V row", "v_proj", run.layer->DK});
         }
         for (auto& c : run.checks) {
-            references->load_weights(c.ref_bf16, layer_prefix + c.ref_key);
+            if (c.ref_key == "output") {
+                references->load_weights(c.ref_bf16, layer_prefix + c.ref_key);
+            }
             if (q4k_references) {
                 q4k_references->load_weights(c.ref_q4k, c.ref_key);
             }
         }
 
-        run.layer = std::make_unique<decoding_layer>(model, lm_config, layer_app_mgr, context_length, attn_tap);
-        run.layer->load_weights(*q4nx_model, run.idx);
-        run.layer->set_rope_frequency(rope_freqs);
+        run.layer->load_weights(*q4nx_model);
         run.layer->set_context_length(0);
 
-        // Long-context check (--kv_fill N): the first N cache rows hold the Q4_K
-        // reference's K/V rows, repeated, and the tokens decode at positions N.. .
-        // The reference rows assume positions 0.., so there is nothing to check here;
-        // An offline reference recomputes the layer from --dump.
-        if (kv_fill > 0) {
-            if (!q4k_references) {
-                header_print("error", "--kv_fill needs the Q4_K reference " << q4k_reference_path);
-                return 1;
-            }
-            const int DK = lm_config.num_key_value_heads * lm_config.head_dim;
-            buffer<bf16> k_rows, v_rows;
-            q4k_references->load_weights(k_rows, "k_rope");
-            q4k_references->load_weights(v_rows, "v_proj");
-            run.layer->fill_kv(k_rows.data(), v_rows.data(), (int)(k_rows.size() / DK), kv_fill);
-            run.layer->set_context_length(kv_fill);
-            run.checks.clear();
-            header_print("info", "KV rows 0.." << kv_fill - 1 << " filled with the Q4_K reference's K/V rows (repeated)");
-        }
     }
 
     // ---- decode ----
@@ -270,13 +253,12 @@ int main(int argc, char** argv) {
             time_utils::time_point start = time_utils::now();
             buffer<bf16> out = layer(token_in);
             run.completed += layer.last_call_completed;
-            layer.report_debug_tap();
             time_utils::time_point end = time_utils::now();
             // in microseconds: duration_ms counts whole milliseconds, too coarse for ~1-2 ms calls
             run.total_ms += std::chrono::duration_cast<std::chrono::microseconds>(end - start).count() / 1000.0f;
             if (dump_out.is_open()) {
-                buffer<bf16> k_row = layer.get_k_cache(kv_fill + i);
-                buffer<bf16> v_row = layer.get_v_cache(kv_fill + i);
+                buffer<bf16> k_row = layer.get_k_cache(i);
+                buffer<bf16> v_row = layer.get_v_cache(i);
                 dump_out.write(reinterpret_cast<const char*>(out.data()), D * sizeof(bf16));
                 dump_k.write(reinterpret_cast<const char*>(k_row.data()), k_row.size() * sizeof(bf16));
                 dump_v.write(reinterpret_cast<const char*>(v_row.data()), v_row.size() * sizeof(bf16));
@@ -284,14 +266,19 @@ int main(int argc, char** argv) {
 
             for (auto& c : run.checks) {
                 buffer<bf16> got(c.width);
-                if (c.ref_key == "attention_out") {
-                    got = layer.get_attn_tap();
+                if (c.ref_key == "k_rope") {
+                    got = layer.get_k_cache(i);
+                }
+                else if (c.ref_key == "v_proj") {
+                    got = layer.get_v_cache(i);
                 }
                 else {
                     memcpy(got.data(), out.data(), D * sizeof(bf16));
                 }
-                buffer<bf16> ref_row(c.ref_bf16.data() + (size_t)i * c.width, c.width);
-                c.vs_bf16.push_back(get_error_metrics(got, ref_row));
+                if (c.ref_bf16.size() > 0) {
+                    buffer<bf16> ref_row(c.ref_bf16.data() + (size_t)i * c.width, c.width);
+                    c.vs_bf16.push_back(get_error_metrics(got, ref_row));
+                }
                 if (c.ref_q4k.size() > 0) {
                     buffer<bf16> q4k_row(c.ref_q4k.data() + (size_t)i * c.width, c.width);
                     c.vs_q4k.push_back(get_error_metrics(got, q4k_row));
@@ -308,6 +295,7 @@ int main(int argc, char** argv) {
             for (uint32_t i = 0; i < steps; i++) {
                 std::cout << "\tLayer " << run.idx << " step " << i;
                 for (const auto& c : run.checks) {
+                    if (c.vs_q4k.empty() && c.vs_bf16.empty()) continue;
                     const error_metrics& e = c.vs_q4k.empty() ? c.vs_bf16[i] : c.vs_q4k[i];
                     std::cout << "  " << c.ref_key << " cos " << std::fixed << std::setprecision(5) << e.CosineSimilarity
                               << " L2 " << e.RelativeL2;
@@ -330,7 +318,7 @@ int main(int argc, char** argv) {
     }
 
     // NPU-only timing (first layer). The per-token latency above includes the host
-    // syncing every buffer (the 245 MB weight buffer too) each call; bench() runs
+    // syncing the input / output each call; bench() runs
     // `calls` calls in one runlist with no syncs, at context length 8. 480 calls per
     // round, as the timer counts whole ms (0.002 ms per call resolution). Best round reported.
     const int bench_rounds = vm["bench"].as<int>();

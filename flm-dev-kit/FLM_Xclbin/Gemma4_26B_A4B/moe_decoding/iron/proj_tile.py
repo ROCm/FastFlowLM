@@ -601,7 +601,10 @@ class proj_assemble_weight_x(AIE_MT_IP):
         comment_print(f"proj_assemble_col m: {self.m}")
         comment_print(f"proj_assemble_col w_block_size: {self.w_block_size}")
 
-        self.x_chunk_ty = np.ndarray[(model_config.x_slice_size * 2,), np.dtype[bfloat16]]
+        # one x slice per BD: D = 2816 is 5.5 chunks of 512, so a 2-slice BD
+        # would hold back the last slice of every odd number of D-long x sends
+        # (9 dense up/gate rounds) and deadlock the dense MLP
+        self.x_chunk_ty = np.ndarray[(model_config.x_slice_size,), np.dtype[bfloat16]]
         self.m_full_ty = np.ndarray[(16 * self.m + 2,), np.dtype[bfloat16]]
         self.y_buffer_0 = ctx.buffer(tile = self.located_tile, dtype = self.m_full_ty, name = f"y_buffer_0_{self.mt_row}_{self.mt_col}")
         self.y_buffer_1 = ctx.buffer(tile = self.located_tile, dtype = self.m_full_ty, name = f"y_buffer_1_{self.mt_row}_{self.mt_col}")

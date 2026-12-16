@@ -7,7 +7,26 @@
 #include "nonLinearFunction.h"
 #include "zero.h"
 
-// y = gelu_tanh(gate) * up (A_FUNC = A_GELU, see lut_based_ops.h)
+// gelu_tanh(x) = 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))), with the
+// hardware tanh. Not the activation LUT (getActivationBf16): its table covers
+// only [-4, 4), the index wraps outside it (Gemma 4's gates reach +-50), and
+// even inside it the lanes read segments 2 off (even lanes -2, odd +2).
+template<int N>
+aie::vector<bf16, N> gelu_tanh_bf16(aie::vector<bf16, N> x) {
+    constexpr float c0 = 0.7978845608f;            // sqrt(2 / pi)
+    constexpr float c1 = 0.7978845608f * 0.044715f;
+    aie::accum<accfloat, N> x_acc;
+    x_acc.from_vector(x);
+    aie::vector<float, N> xf = x_acc.template to_vector<float>();
+    aie::vector<float, N> x2 = aie::mul(xf, xf).template to_vector<float>();
+    aie::vector<float, N> inner = aie::add(aie::mul(x2, c1).template to_vector<float>(), aie::broadcast<float, N>(c0));
+    aie::vector<bf16, N> t = aie::tanh<bf16>(aie::mul(xf, inner).template to_vector<float>());
+    aie::vector<bf16, N> one_plus_t = aie::add(t, aie::broadcast<bf16, N>(1.0f));
+    aie::vector<bf16, N> half_x = aie::mul(x, (bf16)0.5f).template to_vector<bf16>();
+    return aie::mul(half_x, one_plus_t).template to_vector<bf16>();
+}
+
+// y = gelu_tanh(gate) * up
 template<int L>
 void pseduo_glu(bf16 * y_ptr, bf16 * gate_ptr, bf16 * hid_ptr) {
 
@@ -19,7 +38,7 @@ void pseduo_glu(bf16 * y_ptr, bf16 * gate_ptr, bf16 * hid_ptr) {
     for (int i = 0; i < L ; i += vec_Size) {
         aie::vector<bf16, vec_Size> gate_vec = aie::load_v<vec_Size>(gate_ptr + i);
         aie::vector<bf16, vec_Size> hid_vec = aie::load_v<vec_Size>(hid_ptr + i);
-        gate_vec = getActivationBf16(gate_vec);
+        gate_vec = gelu_tanh_bf16<vec_Size>(gate_vec);
         aie::vector<bf16, vec_Size> y_vec = aie::mul(gate_vec, hid_vec);
         aie::store_v(y_ptr + i, y_vec);
     }
@@ -195,10 +214,9 @@ void process_glu(
     bf16* y_it,    
     const bf16* glu_slice_in_buffer_ping,
     const bf16* glu_slice_in_buffer_pong
-
 ){
 
-    
+
     // the dense MLP: [up 256 | gate 256] per slice (the host orders the rows this way)
     static_assert((2 * DENSE_SIZE) % GLU_SLICE == 0, "GLU_SLICE must divide 2 * DENSE_SIZE");
     constexpr int chunks = 2 * DENSE_SIZE / GLU_SLICE; // number of chunks in one GLU, each chunk is GLU_SLICE in size

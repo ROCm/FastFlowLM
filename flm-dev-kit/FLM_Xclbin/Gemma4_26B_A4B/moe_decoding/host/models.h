@@ -17,31 +17,21 @@ namespace model_list {
     }
 
     enum model_t {
-        HY_MEMORY_30B_A3B,
+        GEMMA4_26B_A4B,
         UNKNOWN_MODEL
     };
 
     inline model_t get_model_type(const std::string& model_name) {
-        if (model_name == "HY_MEMORY_30B_A3B") return HY_MEMORY_30B_A3B;
+        if (model_name == "GEMMA4_26B_A4B") return GEMMA4_26B_A4B;
         else return UNKNOWN_MODEL;
     }
 
-    /// \brief folder with the HF config.json
-    inline std::string get_config_path(model_t model) {
+    /// \brief folder with the HF config.json (text_config inside) and model.q4nx
+    inline std::string get_model_dir(model_t model) {
         static const std::string base_path = flm_models_dir() + "/";
         switch (model) {
-            case HY_MEMORY_30B_A3B:
-                return base_path + "Hy-Memory-30B-A3B";
-            default:
-                return "UNKNOWN_MODEL";
-        }
-    }
-
-    /// \brief folder with model.q4nx
-    inline std::string get_q4nx_path(model_t model) {
-        switch (model) {
-            case HY_MEMORY_30B_A3B:
-                return get_config_path(model) + "/q4nx";
+            case GEMMA4_26B_A4B:
+                return base_path + "Gemma4-26B-A4B-IT-NPU2";
             default:
                 return "UNKNOWN_MODEL";
         }
@@ -50,72 +40,67 @@ namespace model_list {
     /// \brief per-layer activations (bf16 reference, generated outside the dev kit), in ref_dir
     inline std::string get_reference_path(model_t model, const std::string& ref_dir) {
         switch (model) {
-            case HY_MEMORY_30B_A3B:
-                return ref_dir + "/hy_mem_30a3b_reference.safetensors";
+            case GEMMA4_26B_A4B:
+                return ref_dir + "/gemma4_26b_a4b_reference.safetensors";
             default:
                 return "UNKNOWN_MODEL";
         }
     }
 
-    /// \brief the same layers recomputed with the Q4_K weights from model.q4nx, attention
-    ///        and MoE (generated outside the dev kit), one file per layer, in ref_dir
+    /// \brief the same layers recomputed with the Q4_K weights from model.q4nx
+    ///        (generated outside the dev kit), one file per layer, in ref_dir
     inline std::string get_q4k_reference_path(model_t model, int layer_idx, const std::string& ref_dir) {
         switch (model) {
-            case HY_MEMORY_30B_A3B:
-                return ref_dir + "/hy_mem_layer_q4k_layer_" + std::to_string(layer_idx) + ".safetensors";
+            case GEMMA4_26B_A4B:
+                return ref_dir + "/gemma4_26b_a4b_layer_q4k_layer_" + std::to_string(layer_idx) + ".safetensors";
             default:
                 return "UNKNOWN_MODEL";
         }
     }
 
     /// \brief must match BUILD_DIR in the Makefile
-    inline std::string get_layer_xclbin_path(model_t model, bool attn_tap) {
-        static const std::string base_path = "build/";
-        static const std::string layer_suffix = "/xclbins/layer.xclbin";
-        const std::string tap_suffix = attn_tap ? "_attn_tap" : "";
+    inline std::string get_layer_xclbin_path(model_t model) {
         switch (model) {
-            case HY_MEMORY_30B_A3B:
-                return base_path + "HY_MEMORY_30B_A3B" + tap_suffix + layer_suffix;
-
+            case GEMMA4_26B_A4B:
+                return "build/GEMMA4_26B_A4B/xclbins/layer.xclbin";
             default:
                 return "UNKNOWN_MODEL";
         }
     }
 
-    inline bool has_qk_norm(model_t model) {
-        switch (model) {
-            case HY_MEMORY_30B_A3B:
-                return true;
-
-            default:
-                return false;
-        }
+    /// \brief every 6th layer (5, 11, ..., 29) is global, the rest sliding
+    inline bool is_sliding_layer(model_t model, int layer_idx) {
+        return layer_idx % 6 != 5;
     }
 
-    /// \brief share of head_dim that RoPE rotates
-    inline f32 get_rope_partial_factor(model_t model) {
-        return 1.0f;
+    /// \brief sliding layers attend to this many tokens (themselves included)
+    inline int get_sliding_window(model_t model) {
+        return 1024;
     }
 
-    inline f32 get_rope_scaling(model_t model) {
-        return 1.0f;
+    /// \brief rotated share of the global head dim (the rest of the table is cos 1, sin 0)
+    inline f32 get_global_rope_partial_factor(model_t model) {
+        return 0.25f;
     }
 
-    /// \brief config.json keeps it under rope_parameters, which LM_Config does not read
-    inline double get_rope_theta(model_t model) {
-        switch (model) {
-            case HY_MEMORY_30B_A3B:
-                return 11158840.0;
-            default:
-                return 10000.0;
-        }
+    inline double get_rope_theta(model_t model, bool sliding) {
+        return sliding ? 10000.0 : 1000000.0;
     }
 
-    /// \brief expert width, must match INTERMEDIATE_SIZE in the model header.
-    ///        Hy's experts are expert_hidden_dim = 768 wide; config.json's
-    ///        moe_intermediate_size (1536) is not what the weights use.
+    /// \brief expert width as the kernels see it (704 rows padded to 768),
+    ///        INTERMEDIATE_SIZE in the model header
     inline int get_moe_intermediate_size(model_t model) {
         return 768;
+    }
+
+    /// \brief dense MLP width as the kernels see it (2112 padded to 2304), DENSE_SIZE
+    inline int get_dense_size(model_t model) {
+        return 2304;
+    }
+
+    /// \brief proj rows of a D-wide output, padded to whole proj rounds (MODEL_DIM_PAD)
+    inline int get_model_dim_pad(model_t model) {
+        return 3072;
     }
 
 } // namespace model_list
