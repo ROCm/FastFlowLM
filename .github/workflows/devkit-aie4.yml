@@ -82,6 +82,9 @@ jobs:
     env:
       ENGINE_DIR: flm-dev-kit/aie4-launchlib/${{ matrix.engine }}
       OPS_DIR: flm-dev-kit/aie4-launchlib/build/${{ matrix.engine }}/ops
+      # The op generators are Python under std_ops/; no __pycache__ there,
+      # which would change the files the cache key hashes.
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -98,16 +101,24 @@ jobs:
       - name: Check the aie4 headers in src/include
         run: make -C "${ENGINE_DIR}" check_headers
 
-      # The op packages, by every input `make ops` reads: the ops, the launch
-      # library, the shared headers, the engine's op configs and Makefile,
-      # this workflow (the toolchain pin). Not on a cold build.
+      # The op packages are cached by every input `make ops` reads: the ops,
+      # the launch library, the shared headers, the engine's op configs and
+      # Makefile, this workflow (the toolchain pin). The key is worked out
+      # once, before anything is built, and both the restore and the save
+      # use it: hashing again after the build saw the files the build left
+      # in the source folders, so no save was ever found again.
+      - name: Work out the op cache key
+        id: ops-key
+        run: echo "key=aie4-ops-${{ matrix.engine }}-${{ hashFiles('flm-dev-kit/aie4-launchlib/std_ops/**', 'flm-dev-kit/aie4-launchlib/launchlib/**', 'flm-dev-kit/aie4-launchlib/include/**', format('flm-dev-kit/aie4-launchlib/{0}/config/**', matrix.engine), format('flm-dev-kit/aie4-launchlib/{0}/Makefile', matrix.engine), '.github/workflows/devkit-aie4.yml') }}" >> "$GITHUB_OUTPUT"
+
+      # Not on a cold build.
       - name: Restore the op packages
         id: cache
         if: ${{ !inputs.cold }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.OPS_DIR }}
-          key: aie4-ops-${{ matrix.engine }}-${{ hashFiles('flm-dev-kit/aie4-launchlib/std_ops/**', 'flm-dev-kit/aie4-launchlib/launchlib/**', 'flm-dev-kit/aie4-launchlib/include/**', format('flm-dev-kit/aie4-launchlib/{0}/config/**', matrix.engine), format('flm-dev-kit/aie4-launchlib/{0}/Makefile', matrix.engine), '.github/workflows/devkit-aie4.yml') }}
+          key: ${{ steps.ops-key.outputs.key }}
 
       # One venv with both wheels, the aietools-shaped folder of links the
       # std_ops Makefiles read, and the setup script the engine Makefile
@@ -148,7 +159,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.OPS_DIR }}
-          key: aie4-ops-${{ matrix.engine }}-${{ hashFiles('flm-dev-kit/aie4-launchlib/std_ops/**', 'flm-dev-kit/aie4-launchlib/launchlib/**', 'flm-dev-kit/aie4-launchlib/include/**', format('flm-dev-kit/aie4-launchlib/{0}/config/**', matrix.engine), format('flm-dev-kit/aie4-launchlib/{0}/Makefile', matrix.engine), '.github/workflows/devkit-aie4.yml') }}
+          key: ${{ steps.ops-key.outputs.key }}
 
       # The programs, without the headers, in the folders flm looks for
       # (the Makefile's IMAGES or IMAGES_<size>), at their paths under src/. The
