@@ -187,8 +187,39 @@ static int chain_test(const std::string& xclbin, uint32_t L, uint32_t Din, uint3
         printf("pipe %u x 512: med %.1f min %.1f us   whole up+down: med %.1f min %.1f us   y %s\n", C,
                tp[tp.size() / 2], tp.front(), tw[tw.size() / 2], tw.front(), same ? "identical" : "DIFFERS");
     }
-    printf("%s\n", pass ? "PASSED" : "FAILED");
-    return pass ? 0 : 1;
+    bool fused_same = true;
+    if (getenv("CHAIN_FUSE")) {
+        // the GLU and the down projection in one sequence (mm_next between): y must equal the two runs'
+        npu_app f = mm->create_app();
+        uint32_t round = 0;
+        acc16::mm_begin(f.seq(), Din, 5);
+        acc16::mm_body(f.seq(), round, L, Din, Dout, 0, 0, 5, 0, 0, 0, {3, 1, 2});
+        acc16::mm_next(f.seq(), round, H, 0);
+        acc16::mm_body(f.seq(), round, L, H, Dn, 0, 0, 0, 0, 0, 0, {0, 3, 4});
+        acc16::mm_end(f.seq());
+        std::vector<bf16> ywhole(yb.data(), yb.data() + yb.size());
+        yb.memset(bf16(-777.f)); yb.sync_to_device();
+        memset(hb.data(), 0xA5, hb.size()); hb.sync_to_device();
+        st = f(yb, xb, wb, hb, w2b);
+        if (st != ERT_CMD_STATE_COMPLETED) { printf("fused run state %d: FAILED\n", (int)st); suspect("acc16 fused GLU+down did not complete"); return 1; }
+        yb.sync_from_device();
+        fused_same = memcmp(ywhole.data(), yb.data(), ywhole.size() * sizeof(bf16)) == 0;
+        std::vector<double> tf, ts;
+        for (int i = 0; i < std::max(iters, 1); i++) {
+            auto a = clk::now();
+            f(yb, xb, wb, hb, w2b);
+            auto b = clk::now();
+            up(hb, xb, wb); down(yb, hb, w2b);
+            auto c = clk::now();
+            tf.push_back(std::chrono::duration<double, std::micro>(b - a).count());
+            ts.push_back(std::chrono::duration<double, std::micro>(c - b).count());
+        }
+        std::sort(tf.begin(), tf.end()); std::sort(ts.begin(), ts.end());
+        printf("fused GLU+down: min %.1f us   two runs: min %.1f us   y %s\n", tf.front(), ts.front(),
+               fused_same ? "identical" : "DIFFERS");
+    }
+    printf("%s\n", pass && fused_same ? "PASSED" : "FAILED");
+    return pass && fused_same ? 0 : 1;
 }
 
 int main(int argc, char** argv) {

@@ -158,9 +158,13 @@ inline uint32_t mt_dim(uint32_t wrap, uint32_t stride) { return (wrap << 17) | (
 // and the rows of two row blocks (x of core columns 4-7 from the odd memtiles); an odd last row block runs on
 // both halves (the same values written twice).
 // mm_begin / mm_body ... / mm_end: several matmuls of one Din and act in one sequence (the rounds keep alternating
-// their BD sets across the bodies); gen_mm is one of them.
-inline void mm_begin(npu_sequence* seq, const uint32_t Din, const int act) {
-    seq->clear_cmds();
+// their BD sets across the bodies); gen_mm is one of them. mm_next between two bodies changes Din / act: it waits for
+// the outputs of the bodies so far (every core has read the old RTPs: K_div_k once the first weights of a round are
+// in, act after its last k slice), then writes the new ones before the next body's weights go out. The bodies' y, x
+// and w are run arguments (mm_args, of the 5 the kernel takes), so a body can read what an earlier one wrote.
+struct mm_args { uint32_t y = 0, x = 1, w = 2; };
+
+inline void mm_params(npu_sequence* seq, const uint32_t Din, const int act) {
     for (int row = 2; row < 6; row++)
         for (uint32_t col = 0; col < 8; col++) {
             seq->rtp_write(get_tile(row, col), K_DIV_K_ADDR, Din / K_SLICE);
@@ -180,6 +184,19 @@ inline void mm_begin(npu_sequence* seq, const uint32_t Din, const int act) {
     }
 }
 
+inline void mm_begin(npu_sequence* seq, const uint32_t Din, const int act) {
+    seq->clear_cmds();
+    mm_params(seq, Din, act);
+}
+
+inline void mm_next(npu_sequence* seq, uint32_t& round, const uint32_t Din, const int act) {
+    static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    if (round > 0)
+        for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    round = 0;   // every BD is free again: the next body waits for no earlier round
+    mm_params(seq, Din, act);
+}
+
 inline void mm_end(npu_sequence* seq) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
@@ -188,7 +205,7 @@ inline void mm_end(npu_sequence* seq) {
 
 inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, const uint32_t Din, const uint32_t Dout,
                     const size_t w_offset, const size_t y_offset, const int act, const size_t x_offset = 0,
-                    uint32_t y_pitch = 0, const uint32_t x_din = 0) {
+                    uint32_t y_pitch = 0, const uint32_t x_din = 0, const mm_args a = {}) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     const bool glu = act == 3 || act == 5, half = Dout % ROUND_N == 512;
     assert(rows % ROUND_M == 0 && Din % K_SLICE == 0 && act >= 0 && act <= 5);
@@ -215,18 +232,18 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
             const uint32_t rm = c < 4 ? rm_lo : rm_hi;
             const uint32_t p = pair(c), group = glu ? 8 * (p / 16) + p % 16 : p / 2;
             const uint32_t w_word = (uint32_t)(w_offset / 4) + group * slices * slice_words;
-            seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[c], w_bd, it_channel_1,
+            seq->npu_dma_memcpy_nd(4, a.w, MM2S, IT[c], w_bd, it_channel_1,
                 {0, 0, 0, w_word}, {reps, slices, 16, slice_words / 16}, {8 * slices * slice_words, slice_words, slice_words / 16, 1},
                 -1, 0, false, aggressive_cache);
             if (act == 5) {
                 // the 16 m8 groups of rows 128 (4 rm + c % 4) .., 32 tiles each from channel col(c) / 2; a repeat
                 // is 512 channels on
                 const uint32_t y_word = (uint32_t)(y_offset / 2) + (64 * rm + 16 * (c % 4)) * h_row8_words + col(c) / 16 * (TILE_BYTES / 4);
-                seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y_bd, it_channel_0,
+                seq->npu_dma_memcpy_nd(4, a.y, S2MM, IT[c], y_bd, it_channel_0,
                     {0, 0, 0, y_word}, {reps, 1, 16, 32 * TILE_BYTES / 4}, {64 * TILE_BYTES / 4, 0, h_row8_words, 1}, -1, 0, true);
             } else {
                 const uint32_t y_elem = (uint32_t)y_offset + (ROUND_M * rm + 128 * (c % 4)) * y_pitch + col(c);
-                seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], y_bd, it_channel_0,
+                seq->npu_dma_memcpy_nd(2, a.y, S2MM, IT[c], y_bd, it_channel_0,
                     {0, 0, 0, y_elem}, {reps, 1, 128, 512}, {ROUND_N, 0, y_pitch, 1}, -1, 0, true);
             }
         }
@@ -234,7 +251,7 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
             // core row i / 2 from shim i (even: its columns 0-3, odd: 4-7): 16 row groups of 8 x [k slice][group][32 tiles]
             const uint32_t rm = i % 2 ? rm_hi : rm_lo;
             const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 16 * (i / 2)) * x_row8_words;
-            seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[i], x_bd, it_channel_0,
+            seq->npu_dma_memcpy_nd(4, a.x, MM2S, IT[i], x_bd, it_channel_0,
                 {0, 0, 0, x_word}, {reps, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
         }
         // the previous round's output is complete before its BD ids come round again

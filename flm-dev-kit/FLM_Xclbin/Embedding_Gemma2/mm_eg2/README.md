@@ -45,3 +45,5 @@ make host
 The bitstream rule runs both checks. `run.exe` checks the result against a CPU reference that uses the same
 bfp16-rounded x. Act 5 runs the GeGLU into a bfp16 hid and a down projection (to `Dn`) that reads it. Set
 `ACC16_NO_GROUP=1` to emit one BD set per round (the A/B baseline for grouped rounds).
+Set `CHAIN_FUSE=1` on the chain to also run the GeGLU and the down projection as one sequence (`mm_next` between the
+two bodies, the engine's `MM_MLP` submission); its y must be identical to the two runs'.

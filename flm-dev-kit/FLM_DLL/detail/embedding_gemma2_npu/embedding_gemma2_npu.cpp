@@ -47,7 +47,7 @@ constexpr int WINDOW = 512;
 // the 1536 keys of its window, the 2 query heads of a kv head as 1024 rows
 constexpr uint32_t S_BUDGET = 16u << 20, SLB = 4, QB_ROWS = 512, KWIN = 1536;
 
-enum mm_kind { MM_QKV_S, MM_QKV_G, MM_O_S, MM_O_G, MM_GLU, MM_DOWN, MM_PLE_GATE, MM_PLE_PROJ, MM_PLE_MODEL,
+enum mm_kind { MM_QKV_S, MM_QKV_G, MM_O_S, MM_O_G, MM_MLP, MM_PLE_GATE, MM_PLE_PROJ, MM_PLE_MODEL,
                MM_AS_G, MM_AO_G, MM_AS_S, MM_AO_S };
 
 /// global attention: query rows (head-major, 4 Rp) per call
@@ -394,8 +394,16 @@ struct embedding_gemma2_npu::Impl {
             case MM_QKV_G:    gen_mm(a.seq(), rows, D, WG, 0, (size_t)r0 * WG, 0, x_bytes(r0, D)); break;
             case MM_O_S:      gen_mm(a.seq(), rows, NH * DH_S, D, 0, (size_t)r0 * D, 0, x_bytes(r0, NH * DH_S)); break;
             case MM_O_G:      gen_mm(a.seq(), rows, NH * DH_G, D, 0, (size_t)r0 * D, 0, x_bytes(r0, NH * DH_G)); break;
-            case MM_GLU:      gen_mm(a.seq(), rows, D, 2 * I, 0, x_bytes(r0, I) / 2, 5, x_bytes(r0, D)); break;
-            case MM_DOWN:     gen_mm(a.seq(), rows, I, D, 0, (size_t)r0 * D, 0, x_bytes(r0, I)); break;
+            case MM_MLP: {
+                // the GEGLU into the hidden channels (arg 3), then the down projection (weights arg 4) reading them
+                uint32_t round = 0;
+                mm_begin(a.seq(), D, 5);
+                mm_body(a.seq(), round, rows, D, 2 * I, 0, x_bytes(r0, I) / 2, 5, x_bytes(r0, D), 0, 0, {3, 1, 2});
+                mm_next(a.seq(), round, I, 0);
+                mm_body(a.seq(), round, rows, I, D, 0, (size_t)r0 * D, 0, x_bytes(r0, I), 0, 0, {0, 3, 4});
+                mm_end(a.seq());
+                break;
+            }
             case MM_PLE_GATE: gen_mm(a.seq(), rows, D, DP, 0, (size_t)r0 * DP, 2, x_bytes(r0, D)); break;
             case MM_PLE_PROJ: gen_mm(a.seq(), rows, DP, D, 0, (size_t)r0 * D, 0, x_bytes(r0, DP)); break;
             default: throw std::logic_error("embedding_gemma2: not a chunked linear");
@@ -750,8 +758,8 @@ struct embedding_gemma2_npu::Impl {
         std::vector<std::pair<uint32_t, uint32_t>> chunks;   // (first row, rows)
         for (uint32_t r0 = 0; r0 < Rp; r0 += R) chunks.emplace_back(r0, std::min(R, Rp - r0));
         std::vector<std::vector<npu_run>> busy(chunks.size());
-        auto launch = [&](size_t c, int kind, auto& y, auto& x, auto& w) {
-            busy[c].push_back(chunk_app(kind, chunks[c].first, chunks[c].second).create_run(y, x, w));
+        auto launch = [&](size_t c, int kind, auto&... args) {
+            busy[c].push_back(chunk_app(kind, chunks[c].first, chunks[c].second).create_run(args...));
             busy[c].back().start();
         };
         // per chunk: its matmuls done, then host(first row, end of the real rows, end of the rows), then npu(chunk)
@@ -910,8 +918,7 @@ struct embedding_gemma2_npu::Impl {
                 y_d.sync_range_from_device_exact((size_t)r0 * D * 2, (size_t)(re - r0) * D * 2);
                 fused_pack(r0, re, r1, u16p(y_d.data()), Y->post_attn_norm.data(), 1.0f, Y->pre_ff_norm.data(), nt);
             }, [&](size_t c) {
-                launch(c, MM_GLU, hid, xp, Y->w_glu);
-                launch(c, MM_DOWN, y_d, hid, Y->w_down);
+                launch(c, MM_MLP, y_d, xp, Y->w_glu, hid, Y->w_down);
             });
             T.tick("mlp");
             stage([&](uint32_t r0, uint32_t re, uint32_t r1) {
