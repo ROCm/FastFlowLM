@@ -7,6 +7,32 @@
 #include <string_view>
 
 namespace flm::residency {
+struct SettingsEligibility {
+    int max_loaded_models = 1;
+    bool builtin_frontend = false;
+    bool builtin_backend = false;
+    bool has_device = false;
+    long long effective_ctx = 0;
+    long long default_ctx = 0;
+    int prefix_slots = -1;
+    int prefix_cache_mb = -1;
+    int prefix_min_gain = -1;
+    int prefill_chunk_len_arg = -1;
+};
+
+constexpr bool settings_calibrated(const SettingsEligibility& s) {
+    return s.max_loaded_models == 2 && s.builtin_frontend && s.builtin_backend && s.has_device &&
+           s.effective_ctx > 0 && s.default_ctx > 0 && s.effective_ctx <= s.default_ctx &&
+           s.prefix_slots == -1 && s.prefix_cache_mb == -1 && s.prefix_min_gain == -1 &&
+           s.prefill_chunk_len_arg == -1;
+}
+
+// Keep co-residency restricted to verified pairs: empty group matches WP-42 Qwen3.5 pairs;
+// named groups (e.g. "gemma3") prevent unverified cross-family combinations.
+constexpr bool peers_compatible(std::string_view incoming_group, std::string_view peer_group) {
+    return (incoming_group.empty() && peer_group.empty()) || incoming_group == peer_group;
+}
+
 constexpr std::size_t slot_for(int limit, std::string_view device) {
     return limit == 2 && device == "gpu" ? 1 : 0;
 }

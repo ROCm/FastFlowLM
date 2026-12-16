@@ -243,6 +243,23 @@ SUITE_MODELS = {
 # names its models (--models) keeps the full pr list.
 API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 
+# A change to shared code no family owns but whose behaviour branches by the
+# model's format and kind (changes.py panel): the chat suite runs one small
+# model of each instead of one model of every family on the pr tier. The chat
+# suite sends no tools: per model it checks the content and reasoning split
+# (think on and off), the thinking switch, streaming, two turns, usage and
+# pictures. server: Qwen3 (<think>), LFM3 (the thinking switch through its
+# template, which model_reads_template_think reads), Qwen3.5 (the Qwen3_5VL
+# frontend, its template switch, a second vision model) and Gemma 4 (its
+# reasoning channel, pictures). Tool calls are the api suite's (its pr list,
+# gemma4-it:e2b on Linux, is unchanged) and the chat-tools CPU test's; d3:lite
+# and embed-gemma:300m keep their suites. http: the HTTP plumbing, which no
+# model's format reaches.
+PANELS = {
+    "server": ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"],
+    "http": ["qwen3:0.6b"],
+}
+
 # On the pr tier the api suite also tests, on both OSes, one model of each chat
 # family the change touches (--families): the family's PR_CHAT pick, else its
 # smallest NPU model, so a change to a family's frontend or engine meets the
@@ -332,7 +349,7 @@ class Plan:
     def __init__(self, catalog: dict[str, Model], tier: str, families: list[str],
                  only_models: list[str] | None = None, backend: str = "",
                  required: list[str] | None = None, host_os: str = "",
-                 families_only: bool = False):
+                 families_only: bool = False, panel: str = ""):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
@@ -356,6 +373,11 @@ class Plan:
         # lists) would see anything the change did. Not with --models, a GPU
         # backend or another tier.
         self.families_only = families_only and tier == "pr" and not backend and not only_models
+        # --panel (changes.py panel, pull requests only): the chat suite's panel
+        # (PANELS) stands in for one model of every family on the NPU pr tier.
+        if panel and panel not in PANELS:
+            raise ValueError(f"unknown panel {panel!r}")
+        self.panel = panel if tier == "pr" and not backend and not only_models else ""
         # Models no suite tests: ones the run could not pull (Context.pull), or
         # larger than the runner holds (--max-model-gb).
         self.unavailable: set[str] = set()
@@ -444,9 +466,10 @@ class Plan:
         chat_models = [m for m in self.catalog.values() if is_chat(m)]
         if self.tier == "full":
             return self._known(m.id for m in chat_models)
-        picked = []
-        # One model per family, unless the change reaches only its own.
-        every = () if self.families_only else sorted({m.family for m in chat_models})
+        # One model per family, unless the change reaches only its own, or a
+        # panel of one model per format stands in for them.
+        picked = list(PANELS[self.panel]) if self.panel and not self.families_only else []
+        every = () if self.families_only or self.panel else sorted({m.family for m in chat_models})
         for family in every:
             if family in PR_CHAT:
                 if PR_CHAT[family]:

@@ -5,6 +5,7 @@ change-detection tests: both tables must follow src/model_list.json."""
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -13,8 +14,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import changes  # noqa: E402
-from npu_test.plan import (ENGLISH_ONLY_FAMILIES, NON_CHAT_FAMILIES, PR_CHAT, TRANSCRIBE_FAMILIES,  # noqa: E402
-                            WHISPER_FAMILIES, Model, Plan)
+from npu_test.plan import (ENGLISH_ONLY_FAMILIES, NON_CHAT_FAMILIES, PANELS, PR_CHAT,  # noqa: E402
+                            TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
 from npu_test.suites import serving  # noqa: E402
 
 
@@ -306,6 +307,48 @@ def fo_catalog() -> dict:
         Model(id="d1:2b", family="d1", size=2e9),
         Model(id="embed-gemma:300m", family="embed-gemma", size=0.3e9),
     )}
+
+
+class Panels(unittest.TestCase):
+    """--panel: the chat suite's panel stands in for one model of every family."""
+
+    def catalog(self) -> dict:
+        cat = fo_catalog()
+        cat["llama3.2:1b"] = Model(id="llama3.2:1b", family="llama3", size=1e9)
+        cat["qwen3.5:0.8b"] = Model(id="qwen3.5:0.8b", family="qwen3.5", size=0.8e9)
+        return cat
+
+    def test_server_panel(self):
+        p = Plan(self.catalog(), "pr", [], panel="server")
+        self.assertEqual(p.chat(), ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"])
+        # Without it, one model of every family (llama3 among them).
+        self.assertIn("llama3.2:1b", Plan(self.catalog(), "pr", []).chat())
+
+    def test_http_panel_and_touched_families(self):
+        self.assertEqual(Plan(self.catalog(), "pr", [], panel="http").chat(), ["qwen3:0.6b"])
+        self.assertEqual(sorted(Plan(self.catalog(), "pr", ["lfm3"], panel="http").chat()),
+                         ["lfm3:1.7b", "lfm3:8b", "qwen3:0.6b"])
+
+    def test_other_suites_keep_their_pr_lists(self):
+        p = Plan(self.catalog(), "pr", [], host_os="linux", panel="server")
+        self.assertEqual(p.suite("api"), ["gemma4-it:e2b"])
+        self.assertEqual(p.suite("decision"), Plan(self.catalog(), "pr", []).suite("decision"))
+
+    def test_only_on_the_npu_pr_tier(self):
+        cat = self.catalog()
+        self.assertEqual(Plan(cat, "full", [], panel="server").chat(), Plan(cat, "full", []).chat())
+        self.assertEqual(Plan(cat, "pr", [], panel="server", only_models=["llama3.2:1b"]).chat(), ["llama3.2:1b"])
+        with self.assertRaises(ValueError):
+            Plan(cat, "pr", [], panel="nope")
+
+    def test_the_panels_are_in_the_catalog(self):
+        """Every panel model is a chat model of the real catalog, so a panel never silently runs nothing."""
+        cat = json.loads((Path(__file__).resolve().parents[3] / "src" / "model_list.json").read_text(encoding="utf-8"))
+        ids = {f"{name}:{tag}" for name, tags in cat["models"].items() for tag in tags}
+        for name, models in PANELS.items():
+            for model in models:
+                with self.subTest(panel=name, model=model):
+                    self.assertIn(model, ids)
 
 
 class FamiliesOnly(unittest.TestCase):
