@@ -10,6 +10,9 @@
 ///       GELU MLP and a routed MoE of 128 experts, top 8, all on the NPU: the router
 ///       core picks the experts and starts their weight streams itself.
 #pragma once
+#include <utility>
+#include <vector>
+#include "typedef.hpp"
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
@@ -33,6 +36,33 @@ inline bool gemma4_moe_is_swa_layer(gemma4_moe_layer_type_t layer) {
 inline bool gemma4_moe_is_global_layer(gemma4_moe_layer_type_t layer) {
     return (layer & GEMMA4_MOE_IS_GLOBAL_MASK) != 0;
 }
+
+/// \brief the images of one prefill, laid out as gemma4e_image_payload_t (the gemma4e image
+///        preprocessing fills it unchanged)
+typedef struct {
+    std::vector<std::pair<int, int>> image_patch__element_per_patch; // [num_images][num_patches, values per patch]
+    std::vector<uint32_t> valid_patch_size_per_image;               // [num_images] unpadded patches per image
+    std::vector<std::vector<bf16>> pixel_values;                    // [num_images][num_patches * ps * ps * 3] (channel innermost), rescaled to [0, 1]
+    std::vector<std::vector<int>> image_grid_pairs_per_image;       // [num_images][num_patches][x, y], (-1, -1) = padding
+    std::vector<unsigned int> num_soft_tokens_per_image;            // [num_images] image tokens in the prompt
+    unsigned int num_images;
+} gemma4_moe_image_payload_t;
+
+/// \brief audio is not supported by this model: the layout of gemma4e_audio_payload_t, num_audios must be 0
+struct gemma4_moe_audio_payload_t {
+    std::vector<std::vector<bf16>> mel_spectrograms;
+    std::vector<int> mel_spectrogram_frames_per_audio;
+    std::vector<int> mel_spectrogram_bins_per_audio;
+    unsigned int num_audios = 0;
+    std::vector<unsigned int> num_soft_tokens_per_audio;
+};
+
+/// \brief prefill(ids, payload) takes a pointer to this; ids carry num_soft_tokens_per_image[i]
+///        image tokens (258880) per image, in order, between <boi> and <eoi>
+typedef struct {
+    gemma4_moe_image_payload_t image_payload;
+    gemma4_moe_audio_payload_t audio_payload;
+} gemma4_moe_multi_modal_payload_t;
 
 class gemma4_moe_npu : public causal_lm{
 public:
@@ -88,6 +118,52 @@ public:
     int read_state(hybrid_engine_state& state, int kv_from);
     int write_state(const hybrid_engine_state& state);
     int write_state_kv(const hybrid_engine_state& state);
+
+    // ---- image preprocessing parameters (config.json vision_config), named as gemma4e_npu's so the
+    // gemma4e frontend preprocessing reads them unchanged; set by the constructor when is_vlm
+    unsigned int GEMMA4E_VISION_MAX_POSITION_EMBEDDINGS = 0;
+    unsigned int GEMMA4E_VISION_NUM_HIDDEN_LAYERS = 0;
+    unsigned int GEMMA4E_VISION_NUM_ATTENTION_HEADS = 0;
+    unsigned int GEMMA4E_VISION_HIDDEN_SIZE = 0;
+    unsigned int GEMMA4E_VISION_INTERMEDIATE_SIZE = 0;
+    unsigned int GEMMA4E_VISION_HEAD_DIM = 0;
+    unsigned int GEMMA4E_VISION_PATCH_SIZE = 0;
+    float GEMMA4E_ROPE_THETA = 0.0f;
+    unsigned int GEMMA4E_POOLING_KERNEL_SIZE = 0;
+    unsigned int GEMMA4E_POSITION_EMBEDDING_SIZE = 0;
+    unsigned int GEMMA4E_VISION_IMAGE_OUTPUT_SIZE = 0;
+    float GEMMA4E_VISION_RESCALE_FACTOR = 0.0f;
+    float GEMMA4E_VISION_IMAGE_MEAN = 0.0f;
+    float GEMMA4E_VISION_IMAGE_STD = 0.0f;
+    bool GEMMA4E_VISION_STANDARDIZE = false;     // std_bias / std_scale after the pooler
+    bool GEMMA4E_VISION_CLIPPED_LINEARS = false; // input / output clamps around the linears
+
+    // no audio tower: these stay 0 (they exist so the gemma4e config reader compiles for this engine)
+    int Gemma4E_Audio_resample_rate = 0;
+    unsigned int Gemma4E_Audio_conv2d_kernel_size = 0;
+    unsigned int Gemma4E_Audio_conv2d_Stride = 0;
+    unsigned int Gemma4e_Audio_conv2d_Padding = 0;
+
+    /// \brief read the vision_config keys above from config
+    inline void load_vision_preprocess_parameters(LM_Config& config){
+        const nlohmann::json& vc = config.sub("vision_config");
+        GEMMA4E_VISION_MAX_POSITION_EMBEDDINGS = vc.value("GEMMA4E_VISION_MAX_POSITION_EMBEDDINGS", 0u);
+        GEMMA4E_VISION_NUM_HIDDEN_LAYERS   = vc.value("GEMMA4E_VISION_NUM_HIDDEN_LAYERS", 0u);
+        GEMMA4E_VISION_NUM_ATTENTION_HEADS = vc.value("GEMMA4E_VISION_NUM_ATTENTION_HEADS", 0u);
+        GEMMA4E_VISION_HIDDEN_SIZE         = vc.value("GEMMA4E_VISION_HIDDEN_SIZE", 0u);
+        GEMMA4E_VISION_INTERMEDIATE_SIZE   = vc.value("GEMMA4E_VISION_INTERMEDIATE_SIZE", 0u);
+        GEMMA4E_VISION_HEAD_DIM            = vc.value("GEMMA4E_VISION_HEAD_DIM", 0u);
+        GEMMA4E_VISION_PATCH_SIZE          = vc.value("GEMMA4E_VISION_PATCH_SIZE", 0u);
+        GEMMA4E_ROPE_THETA                 = vc.value("GEMMA4E_ROPE_THETA", 100.0f);
+        GEMMA4E_POOLING_KERNEL_SIZE        = vc.value("GEMMA4E_POOLING_KERNEL_SIZE", 0u);
+        GEMMA4E_POSITION_EMBEDDING_SIZE    = vc.value("GEMMA4E_POSITION_EMBEDDING_SIZE", 0u);
+        GEMMA4E_VISION_IMAGE_OUTPUT_SIZE   = vc.value("GEMMA4E_VISION_IMAGE_OUTPUT_SIZE", 0u);
+        GEMMA4E_VISION_RESCALE_FACTOR      = vc.value("GEMMA4E_VISION_RESCALE_FACTOR", 1.0f / 255.0f);
+        GEMMA4E_VISION_IMAGE_MEAN          = vc.value("GEMMA4E_VISION_IMAGE_MEAN", 0.0f);
+        GEMMA4E_VISION_IMAGE_STD           = vc.value("GEMMA4E_VISION_IMAGE_STD", 1.0f);
+        GEMMA4E_VISION_STANDARDIZE         = vc.value("GEMMA4E_VISION_STANDARDIZE", true);
+        GEMMA4E_VISION_CLIPPED_LINEARS     = vc.value("GEMMA4E_VISION_CLIPPED_LINEARS", false);
+    }
 
 private:
     struct Impl;

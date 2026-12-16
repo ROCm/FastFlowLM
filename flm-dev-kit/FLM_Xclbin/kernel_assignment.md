@@ -573,11 +573,16 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 
 Gemma-4-26B-A4B-it (engine `gemma4_moe_npu`): 30 layers, 128 experts top-8 beside a dense GELU MLP, Q4_K weights.
 `layer.xclbin` holds one app per layer kind (sliding / global) and the runlist that decodes all 30 layers in one call.
+The image encoder (27 layers, hidden 1152, head dim 72) reuses the Gemma4 E4B vision matmuls and the Qwen3.6-35B-A3B
+vision attention (the same head dim).
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `layer.xclbin` | `xclbins-Gemma4_26B_A4B_moe_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_26B_A4B_lm_head_npu_bin` | Peano |
+| `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
+| `vision_mm_high_precision.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH` | Peano |
+| `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION` | Peano |
 
 ### MedGemma
 
