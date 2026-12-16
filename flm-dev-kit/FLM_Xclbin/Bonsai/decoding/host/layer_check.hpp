@@ -197,6 +197,23 @@ inline double rel_l2(const std::vector<double>& got, const std::vector<double>& 
     return std::sqrt(dd / rr);
 }
 
+/// mean (got - ref) and mean |got - ref|, in bf16 ulps of ref: a rounding bias has mean ~ -mean |.|
+inline std::pair<double, double> ulp_bias(const std::vector<double>& got, const std::vector<double>& ref) {
+    double sum = 0, sum_abs = 0;
+    size_t n = 0;
+    for (size_t i = 0; i < got.size(); i++) {
+        if (ref[i] == 0.0) continue;
+        int e;
+        std::frexp(ref[i], &e);
+        const double ulp = std::ldexp(1.0, e - 8);
+        const double d = (got[i] - ref[i]) / ulp;
+        sum += d;
+        sum_abs += std::fabs(d);
+        n++;
+    }
+    return {sum / n, sum_abs / n};
+}
+
 inline std::vector<double> minus(const std::vector<double>& a, const std::vector<double>& b) {
     std::vector<double> y(a.size());
     for (size_t i = 0; i < a.size(); i++) y[i] = a[i] - b[i];
@@ -452,6 +469,12 @@ void run(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, const std::vect
                       << std::sqrt(std::inner_product(ao_ref.begin(), ao_ref.end(), ao_ref.begin(), 0.0) /
                                    std::inner_product(dn_npu.begin(), dn_npu.end(), dn_npu.begin(), 0.0))
                       << std::endl;
+            const auto bo = ulp_bias(out_npu, out_ref);
+            const auto bk = ulp_bias(k_npu, kr);
+            std::cout << std::setprecision(4) << "trial " << t << " ctx " << std::setw(5) << ctx
+                      << "  ulps vs ref (mean / mean abs): out " << bo.first << " / " << bo.second
+                      << "  new K " << bk.first << " / " << bk.second << " | out relL2 "
+                      << std::setprecision(6) << rel_l2(out_npu, out_ref) << std::endl;
             if (dump.is_open()) {
                 dump.write((const char*)out_bits.data(), out_bits.size() * 2);
                 dump.write((const char*)knew.data(), knew.size() * 2);
