@@ -20,7 +20,7 @@
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"
 #include "tensor_utils/safe_tensors.hpp"
-#include "models/gemma4_moe/gemma4_moe_npu.hpp"
+#include "models/gemma4e/gemma4e_npu.hpp"  // gemma4e_image_payload_t: the frontend fills it
 
 namespace gemma4_moe_vision {
 
@@ -33,8 +33,8 @@ struct encode_times {
 class Gemma4Moe_ImageEncoder {
 public:
     /// \brief registers the three vision xclbins and creates the apps (no weights yet)
-    /// \param parent the engine, whose GEMMA4E_VISION_* members are already loaded
-    Gemma4Moe_ImageEncoder(const LM_Config& config, npu_xclbin_manager* npu, const gemma4_moe_npu* parent);
+    /// \param config the package config; its vision_config holds the GEMMA4E_VISION_* keys
+    Gemma4Moe_ImageEncoder(const LM_Config& config, npu_xclbin_manager* npu);
     ~Gemma4Moe_ImageEncoder();
 
     /// \brief load vision_weight.q4nx into BOs (synced once) and untile the position table
@@ -42,7 +42,7 @@ public:
 
     /// \brief encode every image of the payload
     /// \return sum(num_soft_tokens_per_image) rows of out_dim() bf16, image by image
-    std::vector<bf16> encode(const gemma4_moe_image_payload_t& payload);
+    std::vector<bf16> encode(const gemma4e_image_payload_t& payload);
 
     int out_dim() const { return OUT; }
     const encode_times& last_times() const { return times_; }
@@ -55,7 +55,7 @@ private:
     LM_Config config;
     npu_xclbin_manager* npu;
 
-    // dimensions (from the engine's vision_config members)
+    // dimensions (from config.json vision_config)
     int H, Hp, I, Ip, DH, NH, NL, PS, PATCH_DIM, PATCH_PAD, POOL, POS, OUT;
     float theta;
     bool standardize;

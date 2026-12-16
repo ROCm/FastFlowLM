@@ -113,28 +113,27 @@ std::vector<bf16> load_host(SafeTensors& st, const std::string& name, size_t ele
 }
 }  // namespace
 
-Gemma4Moe_ImageEncoder::Gemma4Moe_ImageEncoder(const LM_Config& config, npu_xclbin_manager* npu,
-                                               const gemma4_moe_npu* parent)
+Gemma4Moe_ImageEncoder::Gemma4Moe_ImageEncoder(const LM_Config& config, npu_xclbin_manager* npu)
     : config(config), npu(npu) {
-    H = (int)parent->GEMMA4E_VISION_HIDDEN_SIZE;
-    I = (int)parent->GEMMA4E_VISION_INTERMEDIATE_SIZE;
-    DH = (int)parent->GEMMA4E_VISION_HEAD_DIM;
-    NH = (int)parent->GEMMA4E_VISION_NUM_ATTENTION_HEADS;
-    NL = (int)parent->GEMMA4E_VISION_NUM_HIDDEN_LAYERS;
-    PS = (int)parent->GEMMA4E_VISION_PATCH_SIZE;
-    POOL = (int)parent->GEMMA4E_POOLING_KERNEL_SIZE;
-    POS = (int)parent->GEMMA4E_POSITION_EMBEDDING_SIZE;
-    OUT = (int)parent->GEMMA4E_VISION_IMAGE_OUTPUT_SIZE;
-    theta = parent->GEMMA4E_ROPE_THETA;
-    standardize = parent->GEMMA4E_VISION_STANDARDIZE;
+    const nlohmann::json& vc = config.sub("vision_config");
+    H = (int)vc.value("GEMMA4E_VISION_HIDDEN_SIZE", 0u);
+    I = (int)vc.value("GEMMA4E_VISION_INTERMEDIATE_SIZE", 0u);
+    DH = (int)vc.value("GEMMA4E_VISION_HEAD_DIM", 0u);
+    NH = (int)vc.value("GEMMA4E_VISION_NUM_ATTENTION_HEADS", 0u);
+    NL = (int)vc.value("GEMMA4E_VISION_NUM_HIDDEN_LAYERS", 0u);
+    PS = (int)vc.value("GEMMA4E_VISION_PATCH_SIZE", 0u);
+    POOL = (int)vc.value("GEMMA4E_POOLING_KERNEL_SIZE", 0u);
+    POS = (int)vc.value("GEMMA4E_POSITION_EMBEDDING_SIZE", 0u);
+    OUT = (int)vc.value("GEMMA4E_VISION_IMAGE_OUTPUT_SIZE", 0u);
+    theta = vc.value("GEMMA4E_ROPE_THETA", 100.0f);
+    standardize = vc.value("GEMMA4E_VISION_STANDARDIZE", true);
     if (H <= 0 || I <= 0 || DH <= 0 || NH <= 0 || NL <= 0 || PS <= 0 || POOL <= 0 || POS <= 0 || OUT <= 0
         || NH * DH != H || DH > 256 || DH % 4 != 0) {
         throw std::runtime_error("gemma4_moe vision_config: missing or inconsistent GEMMA4E_VISION_* keys");
     }
-    if (parent->GEMMA4E_VISION_CLIPPED_LINEARS) {
+    if (vc.value("GEMMA4E_VISION_CLIPPED_LINEARS", false)) {
         throw std::runtime_error("gemma4_moe vision: clipped linears are not supported");
     }
-    const nlohmann::json& vc = config.sub("vision_config");
     tile_M = vc.value("VISION_MM_TILE_M", 128u);
     tile_K = vc.value("VISION_MM_TILE_K", 256u);
     tile_N = vc.value("VISION_MM_TILE_N", 64u);
@@ -355,7 +354,7 @@ void Gemma4Moe_ImageEncoder::_layer(int l, int seq_len, int seq_pad, const float
     debug_dump("layer_" + std::to_string(l), hidden.data(), seq_len, H, Hp);
 }
 
-std::vector<bf16> Gemma4Moe_ImageEncoder::encode(const gemma4_moe_image_payload_t& p) {
+std::vector<bf16> Gemma4Moe_ImageEncoder::encode(const gemma4e_image_payload_t& p) {
     times_ = encode_times();
     const auto t_start = clk::now();
     const int n_img = (int)p.num_images;

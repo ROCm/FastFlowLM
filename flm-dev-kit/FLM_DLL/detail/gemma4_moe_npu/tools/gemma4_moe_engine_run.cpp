@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 #include "models/gemma4_moe/gemma4_moe_npu.hpp"
+#include "models/gemma4e/gemma4e_npu.hpp"  // gemma4e_multi_modal_payload_t
 #include "npu_utils/npu_utils.hpp"
 
 static double ms_since(std::chrono::steady_clock::time_point t) {
@@ -74,14 +75,14 @@ int main(int argc, char** argv) {
     //   u32 magic 'G4MP', u32 num_images, then per image u32 num_patches, u32 values_per_patch,
     //   u32 valid_patches, u32 soft_tokens, bf16 pixels[num_patches * values_per_patch],
     //   i32 grid[num_patches][2]
-    gemma4_moe_multi_modal_payload_t payload{};
+    gemma4e_multi_modal_payload_t payload{};
     if (!image_payload_file.empty()) {
         cfg._json_config["vision_model_weight"] = (std::filesystem::path(pkg) / "vision_weight.q4nx").string();
         std::ifstream pf(image_payload_file, std::ios::binary);
         uint32_t hdr[2] = {0, 0};
         pf.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
         if (!pf || hdr[0] != 0x504d3447u) { std::fprintf(stderr, "bad image payload %s\n", image_payload_file.c_str()); return 2; }
-        gemma4_moe_image_payload_t& ip = payload.image_payload;
+        gemma4e_image_payload_t& ip = payload.image_payload;
         ip.num_images = hdr[1];
         for (uint32_t i = 0; i < hdr[1]; i++) {
             uint32_t h[4];

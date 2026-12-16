@@ -44,12 +44,10 @@ gemma4_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, g
 
     this->sequence = std::make_unique<gemma4_moe_npu_sequence>(desc, MAX_L);
 
-    // the vision_config members are read either way (the frontend image preprocessing reads
-    // them); the image encoder registers its three xclbins when the vision weights are there
-    parent_ptr->load_vision_preprocess_parameters(this->config);
+    // the image encoder registers its three xclbins when the vision weights are there
     is_vlm = config.get<bool>("is_vlm", false);
     if (is_vlm){
-        image_encoder = std::make_unique<gemma4_moe_vision::Gemma4Moe_ImageEncoder>(this->config, npu, parent_ptr);
+        image_encoder = std::make_unique<gemma4_moe_vision::Gemma4Moe_ImageEncoder>(this->config, npu);
     }
 
     layer_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "layer.xclbin"));
@@ -261,11 +259,11 @@ void gemma4_moe_npu::Impl::_prewarm(){
 
 std::vector<bf16> gemma4_moe_npu::Impl::_encode_images(const std::vector<int>& ids, void* payload){
     if (payload == nullptr) return {};
-    const gemma4_moe_multi_modal_payload_t* mm = static_cast<const gemma4_moe_multi_modal_payload_t*>(payload);
+    const gemma4e_multi_modal_payload_t* mm = static_cast<const gemma4e_multi_modal_payload_t*>(payload);
     if (mm->audio_payload.num_audios > 0){
         throw std::runtime_error("gemma4_moe: audio input is not supported by this model");
     }
-    const gemma4_moe_image_payload_t& img = mm->image_payload;
+    const gemma4e_image_payload_t& img = mm->image_payload;
     if (img.num_images == 0) return {};
     if (!is_vlm || !image_encoder){
         throw std::runtime_error("gemma4_moe: the prompt has images but the vision model is not loaded");
@@ -393,7 +391,7 @@ buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void*
 /// @return the logits of the last token
 buffer<bf16> gemma4_moe_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void* payload){
     if (payload != nullptr){
-        const gemma4_moe_multi_modal_payload_t* mm = static_cast<const gemma4_moe_multi_modal_payload_t*>(payload);
+        const gemma4e_multi_modal_payload_t* mm = static_cast<const gemma4e_multi_modal_payload_t*>(payload);
         if (mm->image_payload.num_images > 0 || mm->audio_payload.num_audios > 0){
             throw std::runtime_error("gemma4_moe: GEMMA4_MOE_PREFILL_MV does not take images");
         }

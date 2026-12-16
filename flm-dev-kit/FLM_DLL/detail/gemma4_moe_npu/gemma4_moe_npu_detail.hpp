@@ -101,7 +101,7 @@ struct gemma4_moe_npu::Impl{
     /// @brief config is_vlm: the image encoder is built and vision_model_weight loaded
     bool is_vlm = false;
     std::unique_ptr<gemma4_moe_vision::Gemma4Moe_ImageEncoder> image_encoder;
-    /// @brief encode the images of a prefill payload (gemma4_moe_multi_modal_payload_t)
+    /// @brief encode the images of a prefill payload (gemma4e_multi_modal_payload_t, as the gemma4e frontend fills it)
     /// @return one D row per image soft token of ids, in order; empty without images
     /// @throws if the payload has images but ids do not hold exactly their soft tokens
     std::vector<bf16> _encode_images(const std::vector<int>& ids, void* payload);
