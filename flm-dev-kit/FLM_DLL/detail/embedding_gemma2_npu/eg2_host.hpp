@@ -28,6 +28,7 @@ namespace eg2_host {
 
 inline uint16_t* u16p(bf16* p) { return reinterpret_cast<uint16_t*>(p); }
 inline const uint16_t* u16p(const bf16* p) { return reinterpret_cast<const uint16_t*>(p); }
+inline const uint8_t* u8p(const bf16* p) { return reinterpret_cast<const uint8_t*>(p); }   // act 6 y: bfp16 x bytes
 
 inline float bf2f(uint16_t b) {
     const uint32_t u = (uint32_t)b << 16;

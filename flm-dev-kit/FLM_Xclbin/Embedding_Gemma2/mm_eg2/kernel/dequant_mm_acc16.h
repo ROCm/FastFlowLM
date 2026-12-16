@@ -242,6 +242,30 @@ static __attribute__((noinline)) void glu_bfp_inplace(bf16 *__restrict y, uint8 
     }
 }
 
+// act 6, plain y in bfp16: the 16 n8 tiles (128 channels) of every m8 group leave as 16 bfp16 x tiles (1152 B, the
+// [r 8][k 8] tiles mm reads). Unit m (16 B) of the 1152 B goes to tile m % 9, row m / 9 as in act 5, so the memtile
+// join lays them out as 8 rows x 144 B. In place: tiles 8-15 go to s, then tiles 0-7 to the bytes of tiles 9-13
+// (read already), then the 72 units move to their places (all below byte 1152). s = 576 B scratch (16 B aligned).
+static __attribute__((noinline)) void bfp_inplace(bf16 *__restrict y, uint8 *__restrict s) {
+    constexpr int V = 64, HALF = 8 * TILE_BYTES;
+    for (int g = 0; g < 4; g++) {
+        bf16 *u = y + g * Y_ROW_GROUP;
+        uint8 *yb = (uint8 *)u;
+        {
+            aie::block_vector_output_buffer_stream<bfp16ebs8, 64> so((bfp16ebs8 *)s);
+            for (int t = 8; t < 16; t++) so << ::to_v64bfp16ebs8(aie::accum<accfloat, V>(aie::load_v<V>(u + t * V)));
+        }
+        {
+            aie::block_vector_output_buffer_stream<bfp16ebs8, 64> so((bfp16ebs8 *)(yb + 2 * HALF));
+            for (int t = 0; t < 8; t++) so << ::to_v64bfp16ebs8(aie::accum<accfloat, V>(aie::load_v<V>(u + t * V)));
+        }
+#pragma clang loop unroll(full)
+        for (int m = 0; m < 36; m++) aie::store_v(yb + 128 * (m % 9) + 16 * (m / 9), aie::load_v<16>(yb + 2 * HALF + 16 * m));
+#pragma clang loop unroll(full)
+        for (int m = 36; m < 72; m++) aie::store_v(yb + 128 * (m % 9) + 16 * (m / 9), aie::load_v<16>(s + 16 * (m - 36)));
+    }
+}
+
 // silu over one output chunk, two vectors per iteration (both loaded before either is stored: ~2x fewer bundles)
 static __attribute__((noinline)) void silu_inplace(bf16 *__restrict y) {
     constexpr int V = 64;
@@ -269,11 +293,13 @@ static __attribute__((noinline)) void gelu_s_inplace(bf16 *__restrict y) {
     }
 }
 
-// scratch: 576 B for act 5 (only the text build, which passes its dequantisation table: free after the k loop)
+// scratch: 576 B for acts 5 / 6 (only the text builds, which pass a table that is free after the k loop)
 static inline __attribute__((always_inline)) void act_inplace(bf16 *__restrict y, int act, uint8 *scratch = nullptr) {
     constexpr int V = 64;
     if (act == 5) {
         glu_bfp_inplace(y, scratch);
+    } else if (act == 6) {
+        bfp_inplace(y, scratch);
     } else if (act == 1) {
         silu_inplace(y);
     } else if (act == 2) {

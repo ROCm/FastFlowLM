@@ -306,23 +306,36 @@ int main(int argc, char** argv) {
         const uint32_t up = 1024 * (n / 512) + n % 512;
         return act_ref(dotw(l, up + 512), GLU_ACT) * dotw(l, up);
     };
+    // act 6: y is the bfp16 x of Dout channels (x_bytes(L, Dout) at the start of yb)
+    auto yv = [&](size_t l, uint32_t n) {
+        return act == 6 ? acc16::x_value((const uint8_t*)yb.data(), Dout, l, n) : (float)yb[l * Dout + col(n)];
+    };
     double se = 0, sr = 0, dot = 0, sy = 0; float max_err = 0, max_ref = 0; size_t bad = 0, first_bad = SIZE_MAX;
 #pragma omp parallel for reduction(+ : se, sr, dot, sy, bad) reduction(max : max_err, max_ref)
     for (uint32_t l = 0; l < L; l++)
         for (uint32_t n = 0; n < Nc; n++) {
-            const float r = ref(l, n), y = (float)yb[(size_t)l * Dout + col(n)];
+            const float r = ref(l, n), y = yv(l, n);
             if (!std::isfinite(y)) { bad++; continue; }
             se += (double)(y - r) * (y - r); sr += (double)r * r; dot += (double)y * r; sy += (double)y * y;
             max_err = std::max(max_err, std::fabs(y - r)); max_ref = std::max(max_ref, std::fabs(r));
         }
-    for (size_t i = 0; i < (size_t)L * Dout && first_bad == SIZE_MAX; i++)
-        if ((float)yb[i] == (float)bf16(-777.f)) first_bad = i;
+    if (act == 6) {   // a block exponent byte still of the -777 fill (0x42 / 0xC4: far below / above any real y)
+        const uint8_t* yq = (const uint8_t*)yb.data();
+        for (size_t i = 0; i < acc16::x_bytes(L, Dout) && first_bad == SIZE_MAX; i += 9)
+            if (yq[i] == 0x42 || yq[i] == 0xC4) {
+                const size_t t = i / acc16::TILE_BYTES;   // [L / 8][Dout / 8] tiles
+                first_bad = (t / (Dout / 8) * 8 + i % acc16::TILE_BYTES / 9) * Dout + t % (Dout / 8) * 8;
+            }
+    } else {
+        for (size_t i = 0; i < (size_t)L * Dout && first_bad == SIZE_MAX; i++)
+            if ((float)yb[i] == (float)bf16(-777.f)) first_bad = i;
+    }
     const double rel = std::sqrt(se / sr), cos = dot / std::sqrt(sr * sy);
     printf("rel_l2 %.5f  cos %.7f  max_err %.4f (max |ref| %.3f)  nonfinite %zu\n", rel, cos, max_err, max_ref, bad);
     if (first_bad != SIZE_MAX) printf("unwritten output at row %zu col %zu\n", first_bad / Dout, first_bad % Dout);
     for (int i = 0; i < 4; i++) {
         const size_t l = i * (L / 4) + 3, n = i * (Nc / 4) + 5;
-        printf("  y[%zu][%zu] npu %.4f ref %.4f\n", l, n, (float)yb[l * Dout + col(n)], ref(l, n));
+        printf("  y[%zu][%zu] npu %.4f ref %.4f\n", l, n, yv(l, n), ref(l, n));
     }
     const bool pass = bad == 0 && first_bad == SIZE_MAX && rel < 0.03;
 

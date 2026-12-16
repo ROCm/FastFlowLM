@@ -21,6 +21,9 @@ ways:
 - **Compact act 5**: the GeGLU hidden channels leave as bfp16 x in the plain x layout (`x_bytes(rows, Dout / 2)`,
   72 B per 8 rows x 8 channels), so the down projection reads them as an ordinary x. The kernel stores each m8
   group's 576 B as 4 rows x 144 B that the memtile BD gathers.
+- **act 6 (bfp16 y)**: a plain (act 0) y leaves as bfp16 x of Dout channels at byte `2 * y_offset`, so the host
+  reads 576 B per row for D = 512 instead of 1024 and decodes it exactly (`eg2_acc16::unpack_group`). The S2MM of
+  each m8 group's 64 tiles is two runs of 32 (a shim BD wrap is at most 1023 words).
 - **Tall rounds** (`iron/dequant_mm_aie.py`, `split_x`): core columns 4-7 take their x from the odd memtiles, so the
   two halves of the array can work on different 512-row blocks. A matmul whose Dout is an odd multiple of 512
   (the model's D = 512 projections) runs its last 512 columns as rounds of two row blocks on all 32 cores, instead of
