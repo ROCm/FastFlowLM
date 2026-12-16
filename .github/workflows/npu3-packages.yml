@@ -1,0 +1,68 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: npu3 packages
+
+# Work in progress: a first look at the npu3 Windows runner.
+
+on:
+  push:
+    branches: [flm-dev-kit-aie4-launchlib]
+    paths:
+      - .github/workflows/npu3-packages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ${{ fromJSON(vars.NPU3_WINDOWS_RUNNER) }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # Read only: prints what the runner has, changes nothing.
+      - name: Probe the runner
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          function Show($what, [scriptblock]$cmd) {
+            Write-Host "--- $what"
+            try { & $cmd 2>&1 | ForEach-Object { Write-Host "  $_" } } catch { Write-Host "  (error) $_" }
+          }
+          Show "OS" { [Environment]::OSVersion.VersionString; (Get-CimInstance Win32_OperatingSystem).Caption }
+          Show "PowerShell" { $PSVersionTable.PSVersion.ToString(); (Get-Command pwsh -ErrorAction SilentlyContinue).Source }
+          Show "CPU / RAM" { [Environment]::ProcessorCount; [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1) }
+          Show "Admin" { ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
+          Show "Disks" { Get-PSDrive -PSProvider FileSystem | ForEach-Object { "$($_.Name): free $([math]::Round($_.Free / 1GB, 1)) GB" } }
+          Show "Workspace / temp / tool cache" { $env:GITHUB_WORKSPACE; $env:RUNNER_TEMP; $env:RUNNER_TOOL_CACHE }
+          Show "Proxy" { "HTTP_PROXY=$env:HTTP_PROXY"; "HTTPS_PROXY=$env:HTTPS_PROXY"; "NO_PROXY=$env:NO_PROXY"; netsh winhttp show proxy }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          Show "Visual Studio" { & $vswhere -all -products * -format text | Select-String -Pattern "installationPath|installationVersion|displayName" }
+          Show "VC tools" { & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }
+          Show "MSVC versions" { $vs = & $vswhere -latest -products * -property installationPath; Get-ChildItem (Join-Path $vs "VC\Tools\MSVC") -Name }
+          Show "VS bundled cmake/ninja" { $vs = & $vswhere -latest -products * -property installationPath; Get-ChildItem (Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake") -Recurse -Include cmake.exe, ninja.exe -ErrorAction SilentlyContinue | ForEach-Object FullName }
+          Show "Windows SDKs" { Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Name }
+          foreach ($tool in "git", "cmake", "ninja", "python", "python3", "py", "cl", "rustc", "cargo", "rustup", "7z", "sccache", "curl", "tar", "gh", "wix", "xrt-smi") {
+            Show "where $tool" { (Get-Command $tool -All -ErrorAction SilentlyContinue).Source }
+          }
+          Show "git" { git --version }
+          Show "cmake" { cmake --version | Select-Object -First 1 }
+          Show "python" { python --version; python -c "import sys; print(sys.executable)" }
+          Show "rustc" { rustc --version; cargo --version }
+          Show "C:\dev" { Get-ChildItem C:\dev -Name }
+          Show "C:\dev parts" {
+            foreach ($p in "C:\dev\boost_1_88_0\boost\version.hpp",
+                           "C:\dev\boost_1_88_0\stage\lib\libboost_program_options-vc143-mt-x64-1_88.lib",
+                           "C:\dev\XRT\src\runtime_src\core\include\xrt\detail\version.h",
+                           "C:\dev\xrtNPUfromDLL\xrt_coreutil.lib") { "$p : $(Test-Path $p)" }
+          }
+          Show "XRT driver" { Get-ChildItem C:\Windows\System32\AMD -Name -ErrorAction SilentlyContinue | Select-Object -First 30 }
+          Show "xrt_coreutil.dll" { Get-ChildItem C:\Windows\System32 -Filter "xrt_coreutil*.dll" -Name }
+          Show "~/.cargo ~/.rustup" { Test-Path (Join-Path $env:USERPROFILE ".cargo"); Test-Path (Join-Path $env:USERPROFILE ".rustup") }
+          Show "Reach github.com" { (Invoke-WebRequest -UseBasicParsing -Method Head https://github.com -TimeoutSec 20).StatusCode }
+          Show "Reach static.rust-lang.org" { (Invoke-WebRequest -UseBasicParsing -Method Head https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe -TimeoutSec 20).StatusCode }
+          Show "Reach index.crates.io" { (Invoke-WebRequest -UseBasicParsing https://index.crates.io/config.json -TimeoutSec 20).StatusCode }
+          Show "Reach boost release" { (Invoke-WebRequest -UseBasicParsing -Method Head https://github.com/boostorg/boost/releases/download/boost-1.88.0/boost-1.88.0-b2-nodocs.7z -TimeoutSec 20).StatusCode }
+          Show "Running build processes" { Get-Process sccache, cl, link, cmake, ninja, cargo -ErrorAction SilentlyContinue | Select-Object Name, Id }

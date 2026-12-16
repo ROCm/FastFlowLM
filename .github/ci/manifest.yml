@@ -116,7 +116,7 @@ rules:
              ".github/script/ci/sign_files.py", ".github/script/ci/oga_hipep_tests.ps1",
              ".github/ci/budgets.yml", ".github/script/npu_test/known_failures.json",
              ".github/actions/{sign-dlls,sign-msi}/**",
-             ".github/workflows/{smolvla-package,cpu-tests,pr-security-scan,weekly-security-scan,auto-label}.yml",
+             ".github/workflows/{smolvla-package,cpu-tests,pr-security-scan,weekly-security-scan,auto-label,npu3-packages}.yml",
              ".github/workflows/{build-container,release,signing-test,ci-alert,devkit-auto-swap,devkit-swap-review}.yml",
              ".github/actionlint.yaml", ".github/dependabot.yml", ".github/scan_tools_configs/**"],
      impact: ci-unit}
