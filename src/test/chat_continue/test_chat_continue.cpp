@@ -231,6 +231,21 @@ void test_prefill() {
     chat_format_spec qwen = chat_format_make(chat_format_kind::HERMES_JSON, true);
     CHECK_EQ(chat_format_prefill(qwen, "assistant\n<think>\n\n</think>\n\nThe answer is:", true), "");
     CHECK_EQ(chat_format_prefill(qwen, "assistant\n<think>\n\n</think>\n\n<think>\nLet me", true), "<think>");
+
+    // thinking off: the template closed an empty block at the very end of the prompt
+    const chat_format_spec lfm3 = chat_format_make(chat_format_kind::QWEN_XML, true);
+    CHECK(chat_format_reasoning_closed(lfm3, "<|im_start|>assistant\n<think></think>"));
+    CHECK(chat_format_reasoning_closed(qwen, "<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    // thinking on: the block is open
+    CHECK(!chat_format_reasoning_closed(lfm3, "<|im_start|>assistant\n<think>"));
+    // a closed block earlier in the history, then a header that opens nothing: the model may reason
+    CHECK(!chat_format_reasoning_closed(qwen, "<think>x</think>Paris<|im_end|>\n<|im_start|>assistant\n"));
+    // a block with reasoning in it is not the empty thinking-off one
+    CHECK(!chat_format_reasoning_closed(qwen, "<think>Let me see</think>"));
+    // no reasoning block in the format, or a model that always reasons: never
+    CHECK(!chat_format_reasoning_closed(chat_format_make(chat_format_kind::HERMES_JSON, false),
+                                        "assistant\n<think></think>"));
+    CHECK(!chat_format_reasoning_closed(r1, "<think></think>"));
 }
 
 void test_parse() {

@@ -58,7 +58,7 @@ def flow_arch(glu=False):
 
             for j in range(total_cols):
                 for i in range(total_rows // 2):
-                    gemm_pair(CT[2 * i][j], CT[2 * i + 1][j], mctx)
+                    gemm_pair(CT[2 * i][j], CT[2 * i + 1][j], mctx, glu)
                 gemm_memtile(MT[j], mctx, host_y_out=glu)
 
             for j in range(total_cols):

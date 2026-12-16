@@ -360,6 +360,17 @@ void test_plan_heads() {
     CHECK(!h.save_boundary && !h.save_history);
     h = gain0.plan_heads(prompt, turns, 600, true);
     CHECK(!h.save_boundary && h.save_history);
+    // head_align 64: the heads end on the multiple of 64 at or before the user turns, then min_boundary applies
+    fake_engine e64;
+    PrefixSlotCache al64 = make(e64, 100000, 8);
+    al64.head_align = 64;
+    al64.set_last_prompt(cat(seq(1, 2000), seq(6000, 100)));
+    h = al64.plan_heads(prompt, turns, 0, true);
+    CHECK(h.boundary == 576 && h.history == 1984 && h.save_boundary && h.save_history);
+    h = al64.plan_heads(prompt, {530, 2000}, 0, true);
+    CHECK(h.boundary == 512 && h.save_boundary);
+    h = al64.plan_heads(prompt, {511, 2000}, 0, true);
+    CHECK(h.boundary == 0 && h.history == 1984 && !h.save_boundary);
 }
 
 void test_head_not_kept_not_split() {

@@ -89,6 +89,10 @@ public:
     int image_token_id = -1;
     /// \brief a shared head shorter than this is not worth a slot: re-processing it is cheap
     size_t min_boundary = 512;
+    /// \brief the shared heads (boundary, history) start a multiple of this many tokens in: set by a model whose prefill
+    ///        computes a row the same way only when its pass starts on such a row (qwen4: 64), so a prompt resumed from a
+    ///        head gives the same output as the prompt prefilled in one pass
+    size_t head_align = 1;
     /// \brief an end snapshot must add at least this many tokens over a saved slot that covers its prompt (--prefix-min-gain)
     /// \note Larger: fewer snapshots saved and evicted, but a resume may re-read up to this many tokens more. Measured on 6
     ///       interleaved agents, 16 slots: 64 -> 128 -> 256 -> 512 costs +0.6% / +1.9% / +7% turn time over 64 and saves 18% /

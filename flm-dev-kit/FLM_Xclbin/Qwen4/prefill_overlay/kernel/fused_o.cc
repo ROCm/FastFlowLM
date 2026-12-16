@@ -10,6 +10,7 @@
 
 namespace dq {
 #include "dequant_mm_o.cc"
+#include "sx.h"
 }
 
 #define DQ_EVEN 0

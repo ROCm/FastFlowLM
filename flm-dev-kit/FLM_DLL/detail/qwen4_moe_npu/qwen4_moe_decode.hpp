@@ -60,6 +60,11 @@ public:
     dense_units hc_down_split(int S) const;
     /// \brief layer il's mixer (0 attn, 1 ffn; il == NL: the head's) down weights as hc_down_split(S) at dst
     void pack_hc_down(int S, int il, int mixer, uint8_t* dst) const;
+    /// \brief a round of q (Q8_0, N x K) with nb units per group, base 0, and its weights at dst (the prefill's own
+    ///        matrices); dst null: the plan only
+    static dense_units pack_dense(const qmat& q, int nb, uint8_t* dst);
+    /// \brief bytes of a pack_dense round
+    static size_t dense_bytes(const dense_units& u);
     /// \brief layer il's dense weights (il == NL: the head mixer's, at HCD_A and HCU_A; NL + 1: lm_head's, at LM)
     buffer<uint8_t>& dense_buffer(int il);
     /// \brief layer il's routed experts: expert e's gate | up units at e expert_gate_up_bytes(), [h 2][g 8][cb 8][gate,

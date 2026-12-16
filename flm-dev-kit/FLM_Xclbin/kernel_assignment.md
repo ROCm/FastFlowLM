@@ -691,16 +691,27 @@ Qwen4-35B-A3B (MoE, 40 layers: 3 gated delta net to 1 gated attention, four hype
 n-gram embedding table). One decode xclbin serves every layer and the Q8_0 lm_head: the Q8_0 matrices and
 the 256-expert top-8 Q4_K MoE with its shared expert run as GEMV rounds beside the stream-mixing glue.
 Batched prefill has its own overlay: a bfp16 dequant_mm for Q8_0 and Q4_K weights with a run-time row
-count and a fused GLU, reading the decode weight buffers. The vision tower is Qwen3.6's, with its kernels.
+count and a fused GLU, reading the decode weight buffers. The vision tower (Qwen3.6's) runs its projections
+and MLP on `vision_gemm.xclbin` (`bfp16_gemm`, GLU and GELU builds) and its attention on `vision_attn2.xclbin`
+(`Qwen4/vision_attention`: 16 heads of 72, bidirectional, all 32 cores on one head); both come from
+`Qwen4/vision_switches`, which also packs `q4m_vis.switches`, the control-packet switches that run the attention
+in the GEMM's hardware context (see `Qwen4/vision_switches/README.md`). Without them the engine falls back to
+`vision_mm.xclbin` and `vision_attn.xclbin` (`Q4M_VIS_VG=0`, `Q4M_VIS_VA2=0`).
 Speculative decoding (`qwen4-dflash2:35b-a3b`, which uses this folder) adds `verify.xclbin`: the matmuls of
 a block of 8 tokens (Q8_0 and Q4_K, the routed experts of the 8 rows at once), on the decode's buffers.
+A prefill's dense attention (the tokens before the first sparse selection, 256 or more) runs on Qwen3.5's
+chunked bfp16 gated-attention kernel (dh 256, 16 query heads over 2 kv heads); the gate stays on the host.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
+| `attn_bfp16c.xclbin` | `xclbins-Qwen3_5_gated_attention_prefill_chunked` | Peano |
 | `decode.xclbin` | `xclbins-Qwen4_decode_layer` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Qwen4_prefill_overlay` | Peano |
+| `q4m_vis.switches` | `xclbins-Qwen4_vision_switches` | Peano |
 | `verify.xclbin` | `xclbins-Qwen4_verify_layer` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION` | Peano |
+| `vision_attn2.xclbin` | `xclbins-Qwen4_vision_switches` | Peano |
+| `vision_gemm.xclbin` | `xclbins-Qwen4_vision_switches` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_6_35B-VISION-MM` | Peano |
 
 ### MiniCPM-V
@@ -1098,6 +1109,20 @@ on the host unless `PARAKEET_ENCODER=npu`, and the NPU decoder uses path (b) on 
 
 The engine has `block_fused`'s RTP address built in (every core at 64000, the lock's
 `xclbins-parakeet_tdt_block_fused_g1` stanza); `dec_loop` has no RTP buffers.
+
+#### `parakeet-tdt-v3:0.6b` → `Parakeet-TDT-0.6B-v3-NPU2`
+
+The same engine and encoder as v2 (the encoder's shapes are v2's): `block_fused.xclbin` is the same artifact. v3's
+joint head (8198 outputs, 25 European languages) does not fit v2's resident head, so on Linux XRT the greedy TDT loop
+runs on `dec_loop_v3.xclbin` (path E' only): tokens 0..1023, the blank and the durations stay resident as in v2, and
+the rows of tokens 1024..8191 are streamed from DDR to 15 of the cores every step. It is built by the same
+`parakeet_tdt/dec_loop` unit as v2's two xclbins. `PARAKEET_DECODER=host` keeps the loop on the host; on HRX and
+Windows it runs on the host.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `block_fused.xclbin` | `xclbins-parakeet_tdt_block_fused_g1` | Peano |
+| `dec_loop_v3.xclbin` | `xclbins-parakeet_tdt_dec_loop_g1` | Peano |
 
 ### Whisper
 

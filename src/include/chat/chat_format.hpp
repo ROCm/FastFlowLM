@@ -103,3 +103,13 @@ size_t chat_format_tool_end(const chat_format_spec& spec, const std::string& tex
 ///         template already opened the reasoning block
 std::string chat_format_prefill(const chat_format_spec& spec, const std::string& prompt_tail, bool continuing = false,
                                 bool tool_calls = false);
+
+/// \brief Whether the prompt ends with a reasoning block the template opened and
+///        closed empty, as thinking-off templates do ("<think></think>"): the turn
+///        is meant to have no reasoning, and a model that opens another block anyway
+///        must be kept from it
+/// \param spec the model's output syntax; false when it has no reasoning block or
+///        the model always reasons
+/// \param prompt_tail the end of the prompt as the model sees it (whitespace around
+///        and between the two markers allowed)
+bool chat_format_reasoning_closed(const chat_format_spec& spec, const std::string& prompt_tail);

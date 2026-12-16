@@ -454,7 +454,10 @@ class Plumbing(unittest.TestCase):
         """CI_MQ_LIVE from the repository variable, off unless it is "true"; os on
         Windows XRT, runtime on Linux HRX, the primary variant on Linux XRT and,
         for the oga-hipep backend no other job runs, on Windows HIPEP."""
-        self.assertIn("\nenv:\n  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}\n", self.workflow)
+        # Never in a merge queue entry's run, which runs the variant cases
+        # on every job (test_merge_queue.py evaluates it per event).
+        self.assertIn("\nenv:\n  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && github.event_name != 'merge_group' }}\n",
+                      self.workflow)
         # The rollback switch: on unless the variable says off; a release runs every case.
         self.assertIn("\n  FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}\n",
                       self.workflow)
@@ -462,9 +465,12 @@ class Plumbing(unittest.TestCase):
         def with_block(label: str) -> str:
             start = self.workflow.index(f"          label: {label}\n")
             return self.workflow[start:self.workflow.index("\n\n", start)]
-        self.assertIn("sensitive: os", with_block("windows-xrt"))
-        self.assertIn("sensitive: runtime", with_block("linux-hrx-portable"))
-        self.assertIn('primary-variant: "true"', with_block("linux-xrt-portable"))
+        # Each portable test job's label is its part's; both parts keep its sensitivities.
+        self.assertIn("sensitive: os", with_block("${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}"))
+        self.assertIn("sensitive: runtime",
+                      with_block("${{ matrix.part == 'chat' && 'linux-hrx-portable-chat' || 'linux-hrx-portable' }}"))
+        self.assertIn('primary-variant: "true"',
+                      with_block("${{ matrix.part == 'chat' && 'linux-xrt-portable-chat' || 'linux-xrt-portable' }}"))
         self.assertIn('primary-variant: "true"', with_block("windows-hipep-${{ matrix.id }}"))
         self.assertEqual(self.workflow.count("primary-variant:"), 2)
 

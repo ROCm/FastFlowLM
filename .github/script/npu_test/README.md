@@ -134,6 +134,32 @@ every package then runs only those, and one whose catalog lacks them runs
 nothing. Add `-f fresh-hip-ep=true` to have Test Windows HIPEP install hip-ep
 from scratch, instead of reusing the runner's copy.
 
+## HIPEP bench
+
+On the `full` tier (the nightly) Test Windows HIPEP then benches the models it
+tested: `bench.py` runs `flm bench <model>` for each, smallest first, with
+flm's defaults (1k to 32k tokens of context, two iterations). It is not a
+suite and fails no job: a model that fails or times out is a warning. The
+numbers go to the job summary and to the `hipep-bench-windows-hipep-<id>`
+artifact, kept 90 days: `results.json` (the machine, flm's version, each
+model's status and rows), `bench.csv` (every model's rows in one table),
+`summary.md`, flm's own CSV files (`csv/`) and each run's output (`logs/`).
+The step has 165 minutes for all the models (`--budget-minutes`; those it
+leaves are skipped, with a warning) and 45 for one (`--timeout-minutes`), and
+the job 180 more than without it (`hipep_machines.py`'s `BENCH_MINUTES`).
+
+The same command gives the same files on another machine or OS, e.g. a Linux
+HIPEP box, to compare with the nightly's. From `.github/script`, with
+`$FLM_MODEL_PATH` naming the models (nothing is downloaded: a model not on the
+machine is skipped):
+
+```bash
+python3 -m npu_test.bench --flm-bin /path/to/flm --label linux-hipep-my-machine
+python3 -m npu_test.bench --flm-bin flm --label dev --models qwen3.5-oga-hipep:9b --ctx-len 8192
+```
+
+Results go to `hipep-bench-results/` (`--output-dir`), which git ignores.
+
 ## HIPEP machines
 
 Test Windows HIPEP runs one job per kind of machine listed in
