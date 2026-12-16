@@ -174,14 +174,31 @@ void _attn_pv_block(float *__restrict y, const bfp16ebs8 *__restrict pb, const b
         {
             float *__restrict pY1 = y + hh * lq * dh + dp * 2 * size_C;
             float *__restrict pY2 = pY1 + dhb * size_C;
-            ACC Y00(aie::load_v<size_C>(pY1));
-            ACC Y01(aie::load_v<size_C>(pY1 + size_C));
-            ACC Y10(aie::load_v<size_C>(pY2));
-            ACC Y11(aie::load_v<size_C>(pY2 + size_C));
+            // the block's products start from zero and y is added at the end: no y tile is live across the macs, and
+            // the loop software-pipelines (it does not with y loaded into the accumulators first)
             aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sV((const bfp16ebs8*)((const uint8_t*)v + dp * pair_bytes));
             aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sP((const bfp16ebs8*)p_h);
+            ACC Y00, Y01, Y10, Y11;
+            {
+                aie::block_vector<bfp16ebs8, 64> V00 = sV.pop();
+                aie::block_vector<bfp16ebs8, 64> V01 = sV.pop();
+                aie::block_vector<bfp16ebs8, 64> V10 = sV.pop();
+                aie::block_vector<bfp16ebs8, 64> V11 = sV.pop();
+                aie::block_vector<bfp16ebs8, 64> P0 = sP.pop();
+                aie::block_vector<bfp16ebs8, 64> P1 = sP.pop();
+                aie::block_vector<bfp16ebs8, 64> P2 = sP.pop();
+                aie::block_vector<bfp16ebs8, 64> P3 = sP.pop();
+                Y00 = mul_8x8_8x8T(P0, V00);
+                Y01 = mul_8x8_8x8T(P0, V10);
+                Y10 = mul_8x8_8x8T(P2, V00);
+                Y11 = mul_8x8_8x8T(P2, V10);
+                Y00 = mac_8x8_8x8T(P1, V01, Y00);
+                Y01 = mac_8x8_8x8T(P1, V11, Y01);
+                Y10 = mac_8x8_8x8T(P3, V01, Y10);
+                Y11 = mac_8x8_8x8T(P3, V11, Y11);
+            }
 #pragma clang loop unroll(full)
-            for (int kt = 0; kt < nkt; kt++){
+            for (int kt = 1; kt < nkt; kt++){
                 aie::block_vector<bfp16ebs8, 64> V00 = sV.pop();
                 aie::block_vector<bfp16ebs8, 64> V01 = sV.pop();
                 aie::block_vector<bfp16ebs8, 64> V10 = sV.pop();
@@ -201,6 +218,10 @@ void _attn_pv_block(float *__restrict y, const bfp16ebs8 *__restrict pb, const b
                 Y10 = mac_8x8_8x8T(P3, V01, Y10);
                 Y11 = mac_8x8_8x8T(P3, V11, Y11);
             }
+            Y00 = aie::add(Y00, aie::load_v<size_C>(pY1));
+            Y01 = aie::add(Y01, aie::load_v<size_C>(pY1 + size_C));
+            Y10 = aie::add(Y10, aie::load_v<size_C>(pY2));
+            Y11 = aie::add(Y11, aie::load_v<size_C>(pY2 + size_C));
             aie::store_v(pY1, Y00.template to_vector<float>());
             aie::store_v(pY1 + size_C, Y01.template to_vector<float>());
             aie::store_v(pY2, Y10.template to_vector<float>());
@@ -214,12 +235,23 @@ void _attn_pv_block(float *__restrict y, const bfp16ebs8 *__restrict pb, const b
             // the odd last dh block
             float *__restrict pY1 = y + hh * lq * dh + (dhb - 1) * size_C;
             float *__restrict pY2 = pY1 + dhb * size_C;
-            ACC Y00(aie::load_v<size_C>(pY1));
-            ACC Y10(aie::load_v<size_C>(pY2));
             aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sV((const bfp16ebs8*)((const uint8_t*)v + (dhb / 2) * pair_bytes));
             aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sP((const bfp16ebs8*)p_h);
+            ACC Y00, Y10;
+            {
+                aie::block_vector<bfp16ebs8, 64> V00 = sV.pop();
+                aie::block_vector<bfp16ebs8, 64> V01 = sV.pop();
+                aie::block_vector<bfp16ebs8, 64> P0 = sP.pop();
+                aie::block_vector<bfp16ebs8, 64> P1 = sP.pop();
+                aie::block_vector<bfp16ebs8, 64> P2 = sP.pop();
+                aie::block_vector<bfp16ebs8, 64> P3 = sP.pop();
+                Y00 = mul_8x8_8x8T(P0, V00);
+                Y10 = mul_8x8_8x8T(P2, V00);
+                Y00 = mac_8x8_8x8T(P1, V01, Y00);
+                Y10 = mac_8x8_8x8T(P3, V01, Y10);
+            }
 #pragma clang loop unroll(full)
-            for (int kt = 0; kt < nkt; kt++){
+            for (int kt = 1; kt < nkt; kt++){
                 aie::block_vector<bfp16ebs8, 64> V00 = sV.pop();
                 aie::block_vector<bfp16ebs8, 64> V01 = sV.pop();
                 aie::block_vector<bfp16ebs8, 64> P0 = sP.pop();
@@ -231,6 +263,8 @@ void _attn_pv_block(float *__restrict y, const bfp16ebs8 *__restrict pb, const b
                 Y00 = mac_8x8_8x8T(P1, V01, Y00);
                 Y10 = mac_8x8_8x8T(P3, V01, Y10);
             }
+            Y00 = aie::add(Y00, aie::load_v<size_C>(pY1));
+            Y10 = aie::add(Y10, aie::load_v<size_C>(pY2));
             aie::store_v(pY1, Y00.template to_vector<float>());
             aie::store_v(pY2, Y10.template to_vector<float>());
         }

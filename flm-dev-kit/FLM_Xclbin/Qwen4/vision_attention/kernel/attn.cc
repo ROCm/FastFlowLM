@@ -16,7 +16,9 @@ struct KernelRneScope {
 #define KERNEL_RNE_SCOPE KernelRneScope _kernel_rne_scope;
 
 // VA_PROF (profiling builds only; output is wrong): bit 0 skips QK, 1 the max / rescale step, 2 exp, 3 PV
+#ifndef VA_PROF
 #define VA_PROF 0
+#endif
 
 constexpr int q_prod_lock = 0;
 constexpr int q_cons_lock = 1;
@@ -91,7 +93,7 @@ extern "C" {
                 // mrep holds -m (base 2). s and mx are relative to it, so the max moves only where a row's block max
                 // passes lazy_max_step; block 0 always sets -m to minus its block max. A move shifts -m, the block's
                 // scores and (after block 0) l and y; the shift is taken from the stored bf16 values, so it is exact.
-                if (block_idx == 0 || max_moves(mx)){
+                if (!(VA_PROF & 2) && (block_idx == 0 || max_moves(mx))){
                     const aie::vector<bf16, 64> one = aie::broadcast<bf16, 64>((bf16)1.0f);
                     for (int g = 0; g < row_groups; g++){
                         const aie::vector<bf16, 64> prev = aie::load_v<64>(mrep + g * 64);
