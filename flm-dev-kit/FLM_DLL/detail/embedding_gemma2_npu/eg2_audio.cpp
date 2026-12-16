@@ -167,6 +167,13 @@ void EG2_AudioTower::init_weights(SafeTensors &q4nx){
         return pack_w16(mm_bo, Din, Dout, [&](uint32_t r, uint16_t* t) { tiled_row(t, w.data(), Din, r, tk, tn); return true; });
     };
 
+    // the relative position embedding: the rows the relative keys are projected from
+    std::vector<bf16> position_embedding(13 * cfg.Gemma4E_Audio_HIDDEN_SIZE);
+    generate_gemma4_audio_rotary_pos_emb(cfg.Gemma4E_Audio_HIDDEN_SIZE, cfg.Gemma4E_Audio_attention_chunk_size,
+                                         cfg.Gemma4E_Audio_attention_context_left, cfg.Gemma4E_Audio_attention_context_right,
+                                         position_embedding);
+    num_positions = (int)(position_embedding.size() / H);
+
     for(int layer_id =0; layer_id < cfg.Gemma4E_Audio_num_attention_layers; layer_id ++){
         layer_w& L = layers[layer_id];
         const std::string p = "model.audio." + std::to_string(layer_id) + ".";
@@ -203,7 +210,13 @@ void EG2_AudioTower::init_weights(SafeTensors &q4nx){
             }
         }
 
-        q4nx.load_weights(L.k_rel, p + "attn_k_proj.rel_weight");
+        {
+            buffer<bf16> k_rel;
+            q4nx.load_weights(k_rel, p + "attn_k_proj.rel_weight");
+            if (k_rel.size() != (size_t)H * H) throw std::runtime_error("embedding_gemma2: audio relative key weight of unexpected size");
+            L.rel_keys.assign((size_t)num_positions * H, bf16(0));
+            simd_gemm_abt_bf16(position_embedding.data(), k_rel.data(), L.rel_keys.data(), num_positions, H, H, H, H, H);
+        }
         q4nx.load_weights(L.attn_post_norm, p + "attn_post_norm.weight");
         q4nx.load_weights(L.attn_pre_norm, p + "attn_pre_norm.weight");
         q4nx.load_weights(L.conv_dw, p + "conv_dw.weight");
@@ -436,14 +449,6 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
     S.ss_out.sync_from_device();
     prof.tick("ss_proj");
 
-    std::vector<bf16> position_embedding(13 *cfg.Gemma4E_Audio_HIDDEN_SIZE );
-    generate_gemma4_audio_rotary_pos_emb(
-        cfg.Gemma4E_Audio_HIDDEN_SIZE,
-        cfg.Gemma4E_Audio_attention_chunk_size,
-        cfg.Gemma4E_Audio_attention_context_left,
-        cfg.Gemma4E_Audio_attention_context_right,
-        position_embedding
-    );
 
     std::vector<std::vector<int>> audio_sliding_window_attention_mask(audio_payload.num_audios);
     for(int i = 0; i < audio_payload.num_audios; i++){
@@ -581,7 +586,6 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
         mx.sync_range_to_device_exact(0, x_bytes(Rp, H));
     }
     const float k_scale = (float)bf16(this->Gemma4E_Audio_k_scale);
-    const int num_positions = (int)(position_embedding.size() / H);
     for(int layer_id = 0; layer_id < NL; layer_id++){
         layer_w& L = layers[layer_id];
         ffn(layer_id, 0);
@@ -617,30 +621,11 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
         }
         prof.tick("host");
 
-        compute_audio_self_attention(
-            qb.data(),
-            kb.data(),
-            vb.data(),
-            L.k_rel.data(),
-            position_embedding.data(),
-            block_attention_mask_per_audio,
-            num_blocks_per_audio,
-            context_size_per_audio,
-            seq_len_per_audio,
-            start_seq_len_index_per_audio,
-            ob.data(),
-            NA,
-            cfg.Gemma4E_Audio_attention_chunk_size,
-            cfg.Gemma4E_Audio_attention_context_left,
-            cfg.Gemma4E_Audio_attention_context_right,
-            cfg.Gemma4E_Audio_num_attention_heads,
-            DH,
-            (int)H,
-            (int)H,
-            num_positions,
-            cfg.Gemma4E_Audio_attention_softcap,
-            -1e9f   // invalid_logits_value
-        );
+        audio_attention(qb.data(), kb.data(), vb.data(), L.rel_keys.data(), block_attention_mask_per_audio, num_blocks_per_audio,
+                        seq_len_per_audio, start_seq_len_index_per_audio, ob.data(), cfg.Gemma4E_Audio_attention_chunk_size,
+                        cfg.Gemma4E_Audio_attention_context_left, cfg.Gemma4E_Audio_attention_context_right,
+                        cfg.Gemma4E_Audio_num_attention_heads, DH, (int)H, num_positions, cfg.Gemma4E_Audio_attention_softcap,
+                        -1e9f, nt);
         prof.tick("attn_cpu");
 
         // o: x = clip(attention); then h = h + attn_post_norm(clip(o)) and the conv's pw1 x = clip(conv_norm(h))

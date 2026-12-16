@@ -92,8 +92,10 @@ class EG2_AudioTower{
             buffer<bf16> ffn_norm[2], ffn_post_norm[2];                // the post norms times residual_weight
             buffer<bf16> attn_pre_norm, attn_post_norm, conv_norm, norm_conv, norm2;
             buffer<bf16> per_dim_scale;                                 // softplus(per_dim_scale) times q_scale
-            buffer<bf16> conv_dw, k_rel;
+            buffer<bf16> conv_dw;
+            std::vector<bf16> rel_keys;                                 // [num_positions][H]: position embedding x k_rel^T
         };
+        int num_positions = 0;
         std::vector<layer_w> layers;
         npu_app_manager* mm;
         npu_app mm_bo;
