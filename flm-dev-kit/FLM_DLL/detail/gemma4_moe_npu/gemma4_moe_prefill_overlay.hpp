@@ -131,7 +131,7 @@ public:
     ///        DQ_XB_Y (a GLU run): y leaves in the same layout (Dout / 2 wide), the
     ///        x of a DQ_XB_X run of the same jobs
     enum : unsigned { DQ_XB_ROWS = 1, DQ_XB_X = 3, DQ_XB_Y = 5 };
-    static constexpr uint32_t XB_M_MAX = 112;
+    static constexpr uint32_t XB_M_MAX = 128;   // the plain geometry since the XB buffers moved off y_acc
     /// \brief one row of bf16 x to bfp16ebs8, the core's own rounding bit for bit:
     ///        [Din / 8][exponent, 8 int8 mantissas], Din % 32 == 0 (AVX-512)
     static void to_bfp16(uint8_t* out, const bf16* x, int Din);

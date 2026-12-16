@@ -67,8 +67,9 @@ build/base/overlay.xclbin: build/mlir/base.mlir ${KERNEL_OBJS}
 	cp ${KERNEL_OBJS} ${@D}
 	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-cdo --aie-generate-xclbin \
 		--xclbin-name=${@F} ../mlir/base.mlir > aiecc.log 2>&1
+# 3 KB of the 4 KB stack: dequant_mm's first XB x buffer takes its top 1 KB (XB_X_BELOW)
 ifneq ($(ENABLE_CHESSCC),1)
-	@python3 tools/check_stack.py ${PEANO_INSTALL_DIR}/bin/llvm-objdump 4096 build/base/base.mlir.prj/*.elf
+	@python3 tools/check_stack.py ${PEANO_INSTALL_DIR}/bin/llvm-objdump 3072 build/base/base.mlir.prj/*.elf
 endif
 build/base/base.mlir.prj/input_with_addresses.mlir: build/base/overlay.xclbin
 

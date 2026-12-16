@@ -292,12 +292,14 @@ void set_core_m(Seq* seq, uint32_t m) {
 
 // ---- XB: x as bfp16 A tiles, converted on the host (overlay_t::to_xb) -------------
 // The core reads a 4608 B group (16 rows x 256 k, convert_x_chunk's output) in place
-// from its DMA buffer: its x S2MM chain then fills two 4608 B buffers from x0 instead
-// of the switch's two bf16 slabs. The parity of the buffer a call starts on goes from
+// from its DMA buffer: its x S2MM chain then fills two 4608 B buffers from XB_X_BELOW
+// bytes under x0 (the top of the core's stack, which the dq call chain stays below) to
+// y_acc instead of the switch's two bf16 slabs. The parity of the buffer a call starts on goes from
 // call to call in RTP word 12 (zeroed with each dispatch).
 constexpr uint32_t DQ_ACT_XB = 0x100;                  // RTP act bit
 constexpr int RTP_DQ_XB_PAR = 12;
 constexpr uint32_t XB_GROUP_BYTES = 4608;
+constexpr uint32_t XB_X_BELOW = 2 * XB_GROUP_BYTES - 8192;   // dequant_mm_bfp16.h
 constexpr uint32_t CORE_X_BD[2] = {0x1D000, 0x1D020}, CORE_X_CTRL = 0x1DE00;
 constexpr uint32_t CORE_X_LOCK_PROD = 0x1F000, CORE_X_LOCK_CONS = 0x1F010, CORE_X_LOCK_INIT = 2;
 
@@ -314,7 +316,9 @@ void xb_core_x(Seq* seq, bool xb) {
             const npu_tiles t = get_tile(row, col);
             seq->rtp_write(t, CORE_X_CTRL, DMA_CTRL_RESET);
             seq->rtp_write(t, CORE_X_CTRL, 0);
-            const uint32_t base = dq_bd_words(col, row, CORE_X_BD[0])[0] >> 14;
+            const uint32_t x0 = dq_bd_words(col, row, CORE_X_BD[0])[0] >> 14;
+            if (x0 < XB_X_BELOW / 4) throw std::logic_error("gemma4_moe_prefill_overlay: dq core x0 below the XB buffers");
+            const uint32_t base = x0 - XB_X_BELOW / 4;
             for (uint32_t i = 0; i < 2; i++) {
                 std::vector<uint32_t> w = dq_bd_words(col, row, CORE_X_BD[i]);
                 if (xb) {
@@ -380,7 +384,7 @@ void glu_gather_dma(Seq* seq, npu_tiles tile, npu_bd_id bd, size_t up, size_t ga
 ///        with: the fewest blocks of at most 512 rows, m as small as covers them. A re-arm
 ///        costs ~50 us (~20 us in a batched run: its writer merges the BD writes), so
 ///        below ~128 rows saved the plain m = 128 blocks are faster.
-/// \param xb the XB geometry (XB_M_MAX: the second XB buffer overlaps y_acc's start)
+/// \param xb the XB geometry (XB_M_MAX)
 overlay_t::dq_geometry pick_geometry(uint32_t rows, bool xb = false) {
     assert(rows > 0);
     const uint32_t m_max = xb ? overlay_t::XB_M_MAX : 128, rows_max = 4 * m_max;

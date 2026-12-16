@@ -32,7 +32,9 @@ static constexpr int XC2_BYTES = 2 * XC_BYTES;         // both chunks of a 256 k
 static constexpr int DQ_ACT_XB = 0x100;                // RTP act bit: x arrives as bfp16 A tiles
 static constexpr int DQ_ACT_YB = 0x200;                // RTP act bit: the GLU output leaves as bfp16 A tiles
 static constexpr int DQ_RTP_XB_PAR = 8;                // K_div_k[8] (RTP word 12): XB buffer parity
-static constexpr int XB_Y_SHIFT = (2 * XC2_BYTES - 8192) / 4;   // y_acc floats under the second XB buffer
+// XB buffers: 2 x 4608 B from XB_X_BELOW bytes under x0 (the top of the stack, which a call chain through
+// dequant_mm never reaches: tools/check_stack.py) to the start of y_acc (x0 + 8192)
+static constexpr int XB_X_BELOW = 2 * XC2_BYTES - 8192;
 
 // bf16 x chunk -> bfp16 A tiles, [k8][A0, A1], converted once and then used by all four 2x2 blocks
 static inline __attribute__((always_inline)) void
@@ -93,46 +95,6 @@ mm_aie_bfp16(float *__restrict y_group, const uint8 *__restrict xc, const uint8 
     }
 }
 
-void silu_aie(bf16 *__restrict x, bf16 *__restrict o, int D){
-
-    bf16 *x_it = x;
-
-    constexpr int vector_size = 64;
-
-    aie::vector<bf16, vector_size> x_vec;
-    aie::vector<bf16, vector_size> o_vec;
-
-    const int F = D / vector_size;
-
-    for (int i = 0; i < F; i++){
-        x_vec = aie::load_v<vector_size>(x_it);
-        o_vec = getSiluBf16_nonLUT<vector_size>(x_vec);
-        aie::store_v(o, o_vec);
-        x_it += vector_size;
-        o += vector_size;
-    }
-}
-
-void gelu_aie(bf16 *__restrict x, bf16 *__restrict o, int D){
-
-    bf16 *x_it = x;
-
-    constexpr int vector_size = 64;
-
-    aie::vector<bf16, vector_size> x_vec;
-    aie::vector<bf16, vector_size> o_vec;
-
-    const int F = D / vector_size;
-
-    for (int i = 0; i < F; i++){
-        x_vec = aie::load_v<vector_size>(x_it);
-        o_vec = getGeluBf16_nonLUT<vector_size>(x_vec);
-        aie::store_v(o, o_vec);
-        x_it += vector_size;
-        o += vector_size;
-    }
-}
-
 // GLU epilogue (rtp_activate == 3, 4): the two n slices of a core hold the up channels (slice 0, n8 tiles 0-3)
 // and the matching gate channels (slice 1, n8 tiles 4-7) of the same 32 hidden channels, so one m8 row group of
 // y_acc ([8 n8 tiles][64]) yields one 256-element output chunk on 4 tiles: silu(gate) * up (act 3) or
@@ -147,9 +109,9 @@ void gelu_aie(bf16 *__restrict x, bf16 *__restrict o, int D){
 // |gate| ~ 50, so the exponent is clamped at -126 before exp2 (e underflows to 0 either way).
 // XB (act bit 0x200): each output tile (8 rows x 8 channels) leaves as one bfp16 A tile (72 B, one 9 B block per
 // row), the conversion convert_x_chunk makes of the same bf16 values: 288 B per chunk.
-template <bool GELU, bool XB = false>
+template <bool GELU>
 static inline __attribute__((always_inline)) void
-glu_chunk_aie(const float *__restrict acc, bf16 *__restrict out) {
+glu_chunk_aie(const float *__restrict acc, bf16 *__restrict out, bool xb = false) {
     constexpr int V = 64;
     aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo((bfp16ebs8 *)out);
     using vbf = aie::vector<bf16, V>;
@@ -204,8 +166,20 @@ glu_chunk_aie(const float *__restrict acc, bf16 *__restrict out) {
         const vbf sig = aie::mul(num, r).template to_vector<bf16>();
         const vbf ug = aie::mul(up, gate).template to_vector<bf16>();
         const vbf o = aie::mul(ug, sig).template to_vector<bf16>();
-        if constexpr (XB) xo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(o));
+        if (xb) xo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(o));
         else aie::store_v(out + t * V, o);
+    }
+}
+
+// The GLU epilogue of a call, glu_rt chunks from yb, out of line: its constants stay off dequant_mm's frame
+template <bool GELU>
+static __attribute__((noinline)) void glu_out(const float *__restrict yb, bf16 *y_ping, bf16 *y_pong, int glu_rt, bool xb) {
+    bool is_y_ping = false;
+    for (int i = 0; i < glu_rt; i++){
+        _lock_acquire(y_prod_lock);
+        is_y_ping = !is_y_ping;
+        glu_chunk_aie<GELU>(yb + i * (8 * 64), is_y_ping ? y_ping : y_pong, xb);
+        _lock_release(y_cons_lock);
     }
 }
 

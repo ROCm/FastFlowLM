@@ -39,10 +39,9 @@ extern "C" {
         int k_div_k_slice = NPU_K_TILE / k_slice;
 
         // XB (act bit 8): x arrives as bfp16 A tiles already, one m16 group (both 128 k chunks, the
-        // layout convert_x_chunk writes) per DMA buffer, read in place; the second buffer overlaps
-        // the first XB_Y_SHIFT floats of y_acc, which moves up by as much (m <= 112)
+        // layout convert_x_chunk writes) per DMA buffer, read in place: two buffers from XB_X_BELOW
+        // bytes under x0 (the stack's top) up to y_acc, so m goes to 128
         bool xb = false;
-        float *yb = y_acc;
         int k = 0;
         do {
             for (int j = 0; j < k_div_k_slice; j++){
@@ -64,7 +63,6 @@ extern "C" {
                     int mr = ((volatile int *)K_div_k)[1];
                     m_div_m_slice = ((unsigned)(mr - 1) < (unsigned)(NPU_M_TILE / m_slice)) ? mr : NPU_M_TILE / m_slice;
                     xb = (((volatile int *)rtp_activate)[0] & DQ_ACT_XB) != 0;
-                    yb = xb ? y_acc + XB_Y_SHIFT : y_acc;
                     // XB: a call takes K_div_k * m / 16 buffers, odd for odd m / 16: the parity
                     // goes on from the dispatch's previous call (RTP, zeroed with every dispatch)
                     if (xb && k == 0 && j == 0) is_x_ping = (((volatile int *)K_div_k)[DQ_RTP_XB_PAR] & 1) != 0;
@@ -74,7 +72,7 @@ extern "C" {
                     if (xb) {
                         _lock_acquire(x_cons_lock);
                         is_x_ping = !is_x_ping;
-                        xa = (const uint8 *)x_ping + (is_x_ping ? 0 : XC2_BYTES);
+                        xa = (const uint8 *)x_ping - XB_X_BELOW + (is_x_ping ? 0 : XC2_BYTES);
                     } else {
                         for (int v = 0; v < 2; v++){
                             _lock_acquire(x_cons_lock);
@@ -84,8 +82,8 @@ extern "C" {
                             _lock_release(x_prod_lock);
                         }
                     }
-                    if (k == 0 && j == 0) mm_aie_bfp16<true>(yb + i * m_slice * NPU_N_TILE, xa, w_s0, w_s1);
-                    else mm_aie_bfp16<false>(yb + i * m_slice * NPU_N_TILE, xa, w_s0, w_s1);
+                    if (k == 0 && j == 0) mm_aie_bfp16<true>(y_acc + i * m_slice * NPU_N_TILE, xa, w_s0, w_s1);
+                    else mm_aie_bfp16<false>(y_acc + i * m_slice * NPU_N_TILE, xa, w_s0, w_s1);
                     if (xb) _lock_release(x_prod_lock);
                 }
                 // Barrier B: neither core reads the w slices any more.
@@ -102,17 +100,8 @@ extern "C" {
             // every narrowing below rounds to nearest even (the design's default, floor, biases a chain of six
             // roundings by about -1%); the mode is put back for the next dispatch's x conversion / y narrowing
             const aie::rounding_mode old_rnd = aie::swap_rounding(aie::rounding_mode::conv_even);
-            for (int i = 0; i < glu_rt; i++){
-                _lock_acquire(y_prod_lock);
-                is_y_ping = !is_y_ping;
-                bf16 *y = is_y_ping ? y_ping : y_pong;
-                if (use_activation == 4) {
-                    if (rtp_activate[0] & DQ_ACT_YB) glu_chunk_aie<true, true>(yb + i * (8 * 64), y);
-                    else glu_chunk_aie<true>(yb + i * (8 * 64), y);
-                }
-                else glu_chunk_aie<false>(yb + i * (8 * 64), y);
-                _lock_release(y_cons_lock);
-            }
+            if (use_activation == 4) glu_out<true>(y_acc, y_ping, y_pong, glu_rt, (rtp_activate[0] & DQ_ACT_YB) != 0);
+            else glu_out<false>(y_acc, y_ping, y_pong, glu_rt, false);
             aie::set_rounding(old_rnd);
             aie::set_rounding(kernel_rnd);
             return;
@@ -122,14 +111,8 @@ extern "C" {
             _lock_acquire(y_prod_lock);
             is_y_ping = !is_y_ping;
             bf16 *y = is_y_ping ? y_ping : y_pong;
-            
-            passThrough_aie<float, bf16>(yb + i * y_slice, y);
-            if (use_activation == 1){
-                silu_aie(y, y, y_slice);
-            }
-            else if (use_activation == 2){
-                gelu_aie(y, y, y_slice);
-            }
+
+            passThrough_aie<float, bf16>(y_acc + i * y_slice, y);   // act 0: plain y (1 / 2, elementwise silu / gelu, are gone)
             _lock_release(y_cons_lock);
         }
         aie::set_rounding(kernel_rnd);

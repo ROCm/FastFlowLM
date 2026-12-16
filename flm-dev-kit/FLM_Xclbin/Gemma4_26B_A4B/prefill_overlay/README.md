@@ -179,7 +179,8 @@ attention kernel's earlier overlays:
 * the ping/pong flags use `AIE_PING_FLAG` (in `.data`, volatile: Peano does not
   treat a lock acquire as a barrier for a flag it can prove).
 * `tools/check_stack.py` checks the deepest call chain of both kernels against
-  the 4 KB stack (every build).
+  3 KB of the 4 KB stack (every build): dequant_mm's first XB x buffer is the
+  stack's top 1 KB.
 
 ## Not done yet
 
