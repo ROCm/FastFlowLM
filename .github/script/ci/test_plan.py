@@ -309,6 +309,18 @@ def fo_catalog() -> dict:
     )}
 
 
+class Parts(unittest.TestCase):
+    """run.py --part: Test Windows XRT runs chat in one job, the rest in another."""
+
+    def test_part_suites(self):
+        from npu_test.run import part_suites
+        names = ["chat", "serving", "api", "decision", "asr"]
+        self.assertEqual(part_suites(names, "chat"), ["chat"])
+        self.assertEqual(part_suites(names, "rest"), ["serving", "api", "decision", "asr"])
+        self.assertEqual(part_suites(names, ""), names)
+        self.assertEqual(part_suites(["api"], "chat"), [])
+
+
 class Panels(unittest.TestCase):
     """--panel: the chat suite's panel stands in for one model of every family."""
 

@@ -354,7 +354,8 @@ jobs:
       panel: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.panel || '' }}
       # changes.py hipep_smoke: the one small model Test Windows HIPEP runs
       # its suites on when only shared code on its path reached it, on a pull
-      # request; empty for the whole GPU panel.
+      # request or a merge queue entry; empty for the whole GPU panel (pushes
+      # to main and the nightly).
       hipep-smoke: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.hipep-smoke || '' }}
       # For the dev-kit jobs. flm-dev-kit/ paths select no product suite,
       # only the portable builds their staged files are tested in
@@ -1959,8 +1960,20 @@ jobs:
 
   # ── Windows tests ────────────────────────────────────────────────────────
 
+  # Two jobs, one per part of the suites (npu_test run.py --part), on two
+  # runners at once: chat alone took about half of the job's ~21 min (650 s
+  # of chat, 330 s of api, 192 s of asr on a queue run), so the job was the
+  # run's longest. rest keeps the job's name and label (devkit_swap.py,
+  # ci_alert.py and the reports know it as Test Windows XRT, windows-xrt);
+  # chat is Test Windows XRT (chat), windows-xrt-chat (still a windows-xrt
+  # label for the os-sensitive cases). A part with nothing selected skips its
+  # steps. needs.test-win-xrt.result is the two parts' together.
   test-win-xrt:
-    name: Test Windows XRT
+    name: Test Windows XRT${{ matrix.part == 'chat' && ' (chat)' || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [chat, rest]
     needs: [changes, devkit-stage, build-win-xrt, npu-gate, npu-approve]
     # Self-hosted: gated as test-lin-xrt-portable (see npu-gate).
     if: >-
@@ -1990,14 +2003,24 @@ jobs:
     # release calls this workflow on a push of the tag), pull requests and
     # every other event keep a group of their own and always finish.
     concurrency:
-      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npu-test-push-test-win-xrt' || format('npu-test-{0}-test-win-xrt', github.run_id) }}
+      group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('npu-test-push-test-win-xrt-{0}', matrix.part) || format('npu-test-{0}-test-win-xrt-{1}', github.run_id, matrix.part) }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    env:
+      # Whether this part has a suite to run: chat when chat is selected
+      # ("all" or listed), rest when anything but chat alone is.
+      PART_RUNS: >-
+        ${{ matrix.part == 'chat'
+        && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) == 'all'
+            || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,'))
+        || matrix.part == 'rest'
+        && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat' }}
     steps:
       - *checkout-tests
       # From the main run changes picked (reuse-run, which needs actions: read),
       # or this run's own build.
       - name: Download package
+        if: env.PART_RUNS == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: fastflowlm-windows-${{ needs.changes.outputs.reuse-sha || github.sha }}
@@ -2005,16 +2028,19 @@ jobs:
           run-id: ${{ needs.changes.outputs.reuse-run || github.run_id }}
           github-token: ${{ needs.changes.outputs.reuse-run != '' && github.token || '' }}
       - name: Prepare package
+        if: env.PART_RUNS == 'true'
         id: package
         uses: ./.github/actions/install-package
         with:
           kind: portable
           path: package
       - name: Test
+        if: env.PART_RUNS == 'true'
         uses: ./.github/actions/npu-test
         with:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
-          label: windows-xrt
+          label: ${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}
+          part: ${{ matrix.part }}
           sensitive: os
           required-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required || needs.changes.outputs.new-models }}
           tier: ${{ needs.changes.outputs.tier }}
@@ -2570,7 +2596,7 @@ jobs:
   # pull, a timeout, the GitHub API) only warns there, and devkit_swap.py
   # fetch does not count it either. summary, the required check, waits for
   # the benches, so a bench pull request's check takes as long as its
-  # benches (three at a time, up to 150 minutes each).
+  # benches (all at once, up to 150 minutes each).
   # devkit-bench-comment.yml posts the results on the pull request.
   # actions: read: devkit-bench.yml reads artifacts of this run.
   devkit-bench:
@@ -2585,6 +2611,12 @@ jobs:
       - build-win-xrt
       - build-win-hrx
       - devkit-stage
+    # DISABLED (2026-12-16): no dev-kit bench runs from Build and Test, on
+    # pull requests or nightly (devkit-bench-nightly), while when and how to
+    # bench is redesigned. Remove the `&& false` at the end of the condition
+    # (and of devkit-bench-nightly's) to turn them back on. devkit-bench.yml
+    # can still be dispatched on its own. summary counts the skipped benches
+    # as passed.
     if: >-
       ${{ github.event_name != 'schedule' && !cancelled() && !inputs.release
       && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
@@ -2594,7 +2626,8 @@ jobs:
       && needs.changes.result == 'success'
       && (needs.changes.outputs.devkit-full-refresh == 'true'
           || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-bench == 'true'
-              && (needs.devkit-stage.outputs.staged == 'true' || needs.changes.outputs.devkit-stage != 'true'))) }}
+              && (needs.devkit-stage.outputs.staged == 'true' || needs.changes.outputs.devkit-stage != 'true')))
+      && false }}
     permissions:
       contents: read
       actions: read
@@ -2637,7 +2670,8 @@ jobs:
       - build-lin-hrx-portable
       - build-win-xrt
       - build-win-hrx
-    if: ${{ github.event_name == 'schedule' && !cancelled() && !inputs.release && needs.changes.result == 'success' && needs.changes.outputs.weekly != 'true' }}
+    # DISABLED (2026-12-16), with devkit-bench above: remove the `&& false`.
+    if: ${{ github.event_name == 'schedule' && !cancelled() && !inputs.release && needs.changes.result == 'success' && needs.changes.outputs.weekly != 'true' && false }}
     permissions:
       contents: read
       actions: read

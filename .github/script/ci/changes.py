@@ -1049,8 +1049,8 @@ GPU_ONLY_SUITES = {"shutdown"}
 # the dev kit, the CI scripts the unit tests cover) does not reach the GPU,
 # so it no longer runs HIPEP just because it runs every NPU suite.
 #
-# On a pull request that reaches HIPEP through this shared code alone, the
-# job is a smoke test (hipep_smoke): its suites (chat, api, shutdown) on one
+# On a pull request or a merge queue entry that reaches HIPEP through this
+# shared code alone, the job is a smoke test (hipep_smoke): its suites (chat, api, shutdown) on one
 # small model, HIPEP_SMOKE_MODEL, instead of the GPU panel's large ones. That
 # code does not branch by GPU model, and the panel's time is its models' api
 # runs. MiniCPM-V 4.7 1B (3.2 GB, cached on the npu-runners) has tools,
@@ -1619,6 +1619,9 @@ class Decision:
     # The run is a pull request's (--event pull_request): only it may reuse
     # main's packages (build).
     pull_request: bool = False
+    # The run is a merge queue entry's (--event merge_group): like a pull
+    # request, it gets the HIPEP smoke test (hipep_smoke).
+    merge_group: bool = False
     # A file the dev-kit catalog check reads changed (DEVKIT_CATALOG).
     devkit_catalog: bool = False
     # Only shipped kernels (SHIPPED_KERNEL) selected the xclbin area.
@@ -1749,9 +1752,13 @@ class Decision:
 
     def hipep_smoke(self) -> str:
         """hipep_smoke (see the docstring): the one small model Test Windows
-        HIPEP runs (chat and shutdown) on a pull request that reached it only
-        through shared code on its path, or empty for the whole GPU panel."""
-        if self.pull_request and self.runs_hipep() and not self.hipep_full and not self.gpu_models:
+        HIPEP runs its suites on, for a pull request or a merge queue entry
+        that reached it only through shared code on its path, or empty for the
+        whole GPU panel. Pushes to main and the nightly run the whole panel:
+        the GPU's large models are the nightly's to test, on the machines
+        that hold them, not every queue entry's."""
+        if ((self.pull_request or self.merge_group) and self.runs_hipep() and not self.hipep_full
+                and not self.gpu_models):
             return HIPEP_SMOKE_MODEL
         return ""
 
@@ -2790,6 +2797,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"::error::{exc}")
         return 1
     decision.pull_request = args.event == "pull_request"
+    decision.merge_group = args.event == "merge_group"
     if args.swap_verified == "true":
         decision.skip_for_swap()
     elif git and decision.devkit_stage():

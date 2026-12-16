@@ -765,8 +765,13 @@ class HipepSmoke(unittest.TestCase):
                     out = self.out(*files)
                     self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
 
-    def test_only_on_pull_requests(self):
-        for event in ("push", "merge_group", "schedule", ""):
+    def test_pull_requests_and_the_merge_queue(self):
+        # The queue gets the smoke test too; pushes to main and the nightly run the whole GPU panel.
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                self.assertEqual(self.out("src/server/rest_handler.cpp", event=event)["hipep_smoke"],
+                                 changes.HIPEP_SMOKE_MODEL)
+        for event in ("push", "schedule", ""):
             with self.subTest(event=event):
                 self.assertEqual(self.out("src/server/rest_handler.cpp", event=event)["hipep_smoke"], "")
 

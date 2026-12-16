@@ -757,7 +757,10 @@ class ApiModulesPlumbing(unittest.TestCase):
             start = workflow.index(f"          label: {label}\n")
             return workflow[start:workflow.index("\n\n", start)]
         # Every job whose suites can include api; the HRX packages' hrx-suites never do.
-        for label in ("linux-xrt-portable", "windows-xrt", "windows-hipep-${{ matrix.id }}"):
+        # Test Windows XRT's label is its part's (the api suite runs in the rest part).
+        for label in ("linux-xrt-portable",
+                      "${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}",
+                      "windows-hipep-${{ matrix.id }}"):
             with self.subTest(label=label):
                 self.assertIn("api-modules: ${{ needs.changes.outputs.api-modules }}", with_block(label))
         self.assertEqual(workflow.count("api-modules: ${{ needs.changes.outputs.api-modules }}"), 3)

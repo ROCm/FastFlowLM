@@ -51,6 +51,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--tier", choices=TIERS, default="pr")
     parser.add_argument("--suites", default="all",
                         help=f"Comma-separated subset of: {', '.join(ORDER)} (default: all).")
+    parser.add_argument("--part", choices=("", *PARTS), default="",
+                        help="Run one part of --suites, beside a job that runs the other: chat "
+                             "(the chat suite alone) or rest (every suite but chat).")
     parser.add_argument("--families", default="",
                         help="Comma-separated model families the change touches; "
                              "the pr tier tests every model in them, or with --backend "
@@ -150,7 +153,22 @@ def pull_budget(args: argparse.Namespace) -> float | None:
     return minutes * 60 if minutes > 0 else None
 
 
-def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str]) -> None:
+# --part: a job that runs one part of the selected suites beside another job
+# that runs the other (Test Windows XRT, whose chat suite alone takes about
+# half its time). chat: the chat suite; rest: every suite but chat.
+PARTS = {"chat": {"chat"}, "rest": None}
+
+
+def part_suites(names: list[str], part: str) -> list[str]:
+    """The suites of names this part runs (all of them without a part)."""
+    if part == "chat":
+        return [n for n in names if n in PARTS["chat"]]
+    if part == "rest":
+        return [n for n in names if n not in PARTS["chat"]]
+    return list(names)
+
+
+def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str], part: str = "") -> None:
     """Records why a model the change adds would go untested in this run.
 
     One the package does not list is a failure: the change added it to the
@@ -170,6 +188,9 @@ def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str]
         elif not plan.backend_serves(model):
             ctx.record(Result("setup", "new model", SKIP, model,
                               "another backend runs it; its own job tests it"))
+        elif model not in planned and part:
+            ctx.record(Result("setup", "new model", SKIP, model,
+                              f"this job runs the {part} part of the suites; the other part tests it"))
         elif model not in planned:
             ctx.record(Result("setup", "new model", WARN, model,
                               f"no suite this job runs ({', '.join(names)}) tests it"))
@@ -195,6 +216,7 @@ def main(argv=None) -> int:
     if unknown:
         print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(ORDER)}")
         return 2
+    names = part_suites(names, args.part)
 
     version = subprocess.run([args.flm_bin, "version"], capture_output=True, text=True)
     print(version.stdout.strip() or version.stderr.strip())
@@ -273,7 +295,7 @@ def main(argv=None) -> int:
             # pins and files have not changed since, is not pulled again;
             # except a required one: the change adds or republishes it, perhaps in
             # a way the pins do not cover (a raised flm_min_version).
-            check_required(ctx, plan, names, too_big)
+            check_required(ctx, plan, names, too_big, args.part)
             missing = plan.missing(names, everything=bool(args.backend))
             cache = ModelCache.open(args.flm_bin) if args.backend else None
             verified = {}

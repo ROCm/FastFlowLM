@@ -1125,7 +1125,9 @@ def check_swap_wiring(repo: Path, errors: list) -> int:
             errors.append(f"{BUILD_WORKFLOW}: the {devkit_swap.STAGE_JOB} job must upload "
                           f".../manifest-{os_name}-{runtime}/{devkit_swap.MANIFEST_FILE} as {artifact}, the "
                           f"artifact {where} reads (MANIFEST_ARTIFACT, MANIFEST_FILE)")
-        found = [lines for lines in jobs.values() if f"    name: {name}" in lines]
+        # A job split into parts (a matrix) names itself with an expression after the name.
+        found = [lines for lines in jobs.values()
+                 if any(l == f"    name: {name}" or l.startswith(f"    name: {name}${{{{") for l in lines)]
         if len(found) != 1:
             errors.append(f"{BUILD_WORKFLOW}: {where} TEST_JOBS expects exactly one job named \"{name}\" "
                           f"(the product test job of {os_name} {runtime})")

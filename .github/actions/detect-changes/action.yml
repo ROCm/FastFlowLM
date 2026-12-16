@@ -217,9 +217,10 @@ outputs:
   hipep-smoke:
     description: >
       The one small oga-hipep model Test Windows HIPEP runs its suites on
-      (instead of the GPU panel) on a pull request that reached it only
-      through shared code on its path (changes.py hipep_smoke); empty for the
-      whole GPU panel, and on every other event.
+      (instead of the GPU panel) on a pull request or a merge queue entry
+      that reached it only through shared code on its path (changes.py
+      hipep_smoke); empty for the whole GPU panel, and on every other event
+      (pushes to main and the nightly test the whole panel).
     value: ${{ steps.changes.outputs.hipep_smoke }}
 
 runs:

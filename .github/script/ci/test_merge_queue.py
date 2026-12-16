@@ -783,6 +783,36 @@ class TempOutput:
         self.dir.cleanup()
 
 
+class WindowsXrtParts(unittest.TestCase):
+    """Test Windows XRT runs as two jobs: chat, and the rest of the suites."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def test_the_matrix_and_names(self):
+        block = job(self.wf, "test-win-xrt")
+        self.assertIn("      matrix:\n        part: [chat, rest]\n", block)
+        self.assertIn("    name: Test Windows XRT${{ matrix.part == 'chat' && ' (chat)' || '' }}\n", block)
+        self.assertIn("label: ${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}", block)
+        self.assertIn("part: ${{ matrix.part }}", block)
+        # Each part keeps a concurrency group of its own.
+        self.assertIn("format('npu-test-{0}-test-win-xrt-{1}', github.run_id, matrix.part)", block)
+
+    def test_a_part_runs_only_what_is_selected(self):
+        source = job(self.wf, "test-win-xrt").split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+        source = " ".join(l.strip() for l in source.splitlines())
+        for suites, want in (("all", {"chat": True, "rest": True}),
+                             ("chat", {"chat": True, "rest": False}),
+                             ("api", {"chat": False, "rest": True}),
+                             ("chat,api", {"chat": True, "rest": True})):
+            for part, expected in want.items():
+                with self.subTest(suites=suites, part=part):
+                    ctx = context("pull_request", outputs={"suites": suites})
+                    ctx["matrix"] = {"part": part}
+                    self.assertEqual(text(evaluate(source.strip()[3:-2], ctx)), str(expected).lower())
+
+
 class DraftPullRequests(unittest.TestCase):
     """A draft pull request runs its builds and CPU checks but no NPU job,
     unless it has the run-npu label; marking it ready runs them."""

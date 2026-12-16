@@ -152,6 +152,13 @@ TEST_JOBS = {
     ("windows", "xrt"): "Test Windows XRT",
     ("windows", "hrx"): "Test Windows HRX",
 }
+# The other parts of a product test job split into parts (build-and-test.yml
+# runs Test Windows XRT's chat suite as its own job): they test the same
+# package, so the staged files count as tested only when they pass too. A run
+# from before the split has no such job; its absence does not count.
+TEST_JOB_PARTS = {
+    ("windows", "xrt"): ("Test Windows XRT (chat)",),
+}
 MANIFEST_ARTIFACT = "devkit-stage-manifest-{os}-{runtime}"
 MANIFEST_FILE = "manifest.json"
 MANIFEST_SCHEMA = 2
@@ -711,7 +718,13 @@ def check_jobs(jobs: list) -> tuple[list[str], dict]:
     if stage is None or stage.get("conclusion") != "success":
         why.append(f"its {STAGE_JOB} job did not run or pass "
                    f"({stage.get('conclusion') if stage else 'not found'}): it staged nothing to swap")
-    tests = {key: (by_name.get(name) or {}).get("conclusion") or "not run" for key, name in TEST_JOBS.items()}
+    tests = {}
+    for key, name in TEST_JOBS.items():
+        result = (by_name.get(name) or {}).get("conclusion") or "not run"
+        for part in TEST_JOB_PARTS.get(key, ()):
+            if result == "success" and part in by_name:
+                result = by_name[part].get("conclusion") or "not run"
+        tests[key] = result
     return why, tests
 
 

@@ -884,6 +884,7 @@ class Inputs:
     repo: Path
     swap_verified: bool
     pull_request: bool = False
+    merge_group: bool = False
 
 
 def gather(args) -> Inputs:
@@ -908,12 +909,14 @@ def gather(args) -> Inputs:
             engines_text = None
     engines = changes.DevkitEngines.parse(engines_text)
     return Inputs(files, git, head_catalog, engines, changes.engine_library_files(engines, args.repo),
-                  args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request")
+                  args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request",
+                  getattr(args, "event", "") == "merge_group")
 
 
 def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
     """changes.main's event and swap handling, then the outputs."""
     decision.pull_request = inp.pull_request
+    decision.merge_group = inp.merge_group
     if inp.swap_verified:
         decision.skip_for_swap()
     elif inp.git and decision.devkit_stage():

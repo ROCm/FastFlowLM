@@ -1165,6 +1165,18 @@ class Wiring(unittest.TestCase):
         self.assertEqual(dc.check_swap_wiring(dc.REPO_ROOT, errors), 4)
         self.assertEqual(errors, [])
 
+    def test_a_split_test_job_counts_every_part(self):
+        # Test Windows XRT runs its chat suite as its own job: both must pass.
+        base = [summary_job(False), {"name": ds.STAGE_JOB, "conclusion": "success"}]
+        base += [{"name": n, "conclusion": "success"} for n in ds.TEST_JOBS.values()]
+        _, tests = ds.check_jobs(base + [{"name": "Test Windows XRT (chat)", "conclusion": "success"}])
+        self.assertEqual(tests[("windows", "xrt")], "success")
+        _, tests = ds.check_jobs(base + [{"name": "Test Windows XRT (chat)", "conclusion": "failure"}])
+        self.assertEqual(tests[("windows", "xrt")], "failure")
+        # A run from before the split has no chat part.
+        _, tests = ds.check_jobs(base)
+        self.assertEqual(tests[("windows", "xrt")], "success")
+
     def test_stage_artifact_names(self):
         # The staged files' artifact: uploaded by devkit-stage, mapped by
         # devkit-stage-apply, named by the build workflows.

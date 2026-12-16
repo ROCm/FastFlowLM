@@ -47,8 +47,8 @@ name: Dev-kit Bench
 #             by SHA-256, handed on as an artifact. Off by default: TODO
 #             enable once DocVQA's terms (beyond its Hugging Face card's
 #             Apache-2.0) are cleared; nothing of it is committed here.
-#   bench     one NPU job per runtime and model, three at a time (four
-#             nightly), on the sweep runners: the package (overlaid nightly
+#   bench     one NPU job per runtime and model, all at once (as many as
+#             there are free sweep runners): the package (overlaid nightly
 #             and on a dispatch), `flm pull` (verifies the model's files
 #             against the catalog's hashes), perf of that package alone,
 #             GSM8K (first 50 questions) and DocVQA for vision models.
@@ -457,9 +457,11 @@ jobs:
     # A model's perf A/B, pull and GSM8K; the acc benches stop asking at
     # their time budget, so results are uploaded before this.
     timeout-minutes: ${{ inputs.mode == 'nightly' && 240 || 150 }}
+    # No max-parallel: every model's job starts as soon as a sweep runner is
+    # free, so a bench takes its longest model, not a third of the models in
+    # turn; the runners themselves bound how many run at once.
     strategy:
       fail-fast: false
-      max-parallel: ${{ (inputs.mode == 'nightly' || inputs.mode == 'refresh') && 4 || 3 }}
       matrix:
         include: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     steps:
