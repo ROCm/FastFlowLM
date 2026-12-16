@@ -266,6 +266,15 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              the pull request, whatever its tier (run_all.py --all-tiers),
              so a new or changed case runs on the pull request that adds it.
              Empty when none changed or the changed files are unknown
+  families_only
+             "true" on a pull request whose product files are all confined
+             to the model families they name (Decision.families_only): the
+             pr tier tests those families and the required models alone
+  panel      "server" or "http" on a pull request whose shared product files
+             are all server, chat-format or test-selection code (SERVER_PANEL,
+             CI_SELECTION_PANEL; HTTP_PANEL): the chat suite runs that panel
+             (npu_test plan.py PANELS), not one model of every family; empty
+             otherwise, and on every other event
   summary    one line for the job log
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
@@ -1611,10 +1620,26 @@ class Decision:
     unconfined: Optional[str] = None
     # The dev-kit change needs every engine's families (add_devkit_families).
     devkit_everything: bool = False
+    # panel (see the docstring): the panels the changed shared files allow
+    # ("server", "http"), and the first changed file that allows none.
+    panel_kinds: set = field(default_factory=set)
+    panel_block: Optional[str] = None
 
     def unconfine(self, why: str) -> None:
         if self.unconfined is None:
             self.unconfined = why
+
+    def panel(self) -> str:
+        """panel (see the docstring): on a pull request whose shared product
+        files are all server or chat-format code (SERVER_PANEL; HTTP_PANEL
+        for the HTTP plumbing alone), the chat suite runs that panel's models
+        (npu_test plan.py PANELS) instead of one model of every family; the
+        touched families' models still run. Empty otherwise, and on every
+        other event, which keep the whole tier."""
+        if not (self.pull_request and self.run_tests and self.panel_kinds) or self.panel_block \
+                or self.devkit_everything:
+            return ""
+        return "http" if self.panel_kinds == {"http"} else "server"
 
     def families_only(self) -> bool:
         """families_only (see the docstring): a pull request whose product
@@ -1901,6 +1926,7 @@ class Decision:
                 "build": str(self.builds()).lower(),
                 "api_modules": ",".join(self.api_modules),
                 "families_only": str(self.families_only()).lower(),
+                "panel": self.panel(),
                 "summary": self.summary()}
 
 
@@ -2052,6 +2078,7 @@ def add_catalog_change(d: Decision, path: str, fams: set, gpu: list,
         d.add_suites(family_suites(fams, catalog))
     if not fams and not gpu:
         d.all_suites(path)
+        d.panel_block = d.panel_block or path
     what = ", ".join(sorted(fams)) or ("no NPU family" if gpu else neither)
     if gpu:
         d.hipep = True
@@ -2528,10 +2555,13 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         if path not in (MODEL_LIST, MODEL_INFO) and not (GPU_ONLY.match(path) and not (hit and hit[1])):
             if test_scoped:
                 d.unconfine(f"{path} changes tests or the harness")
+                d.panel_block = d.panel_block or path
             elif ASR_ONLY.match(path):
                 d.unconfine(f"{path} is speech code the whole ASR set tests")
+                d.panel_block = d.panel_block or path
             elif not (hit and hit[1]):
                 d.unconfine(f"{path} belongs to no model family")
+                add_panel(d, path)
         for name in sorted(scope or ()):
             new = set(SUITE_FAMILIES.get(name, ())) - d.families
             if new:
@@ -2565,6 +2595,37 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     return d
 
 
+# Shared code no family owns whose models are a panel (panel): the server
+# (src/server/) and the chat formats every model's output is parsed by
+# (src/{common,include}/chat/). It branches by format and by kind of model, so
+# the panel holds one small model of each (npu_test plan.py PANELS), not the
+# pr tier's one model of every family. HTTP_PANEL: the HTTP plumbing alone,
+# which no model's format reaches, so one model. The rest of the shared code
+# (the AutoModel glue, the engines' shared units, the harness) keeps the whole
+# tier.
+SERVER_PANEL = re.compile(r"^src/(server/|(common|include)/chat/)")
+HTTP_PANEL = re.compile(r"^src/server/(http_guard\.hpp|http_server\.hpp|error_model\.hpp"
+                        r"|openai_response_id\.hpp)$")
+# The CI code that selects the tests (this file and the action that runs it):
+# its unit tests check the selection (test_changes, test_select's replay of
+# merged pull requests); the NPU run only has to show the pipeline still runs
+# end to end, which the server panel does. The harness, the plan and the
+# suites change how each model is tested, so they keep the whole tier.
+CI_SELECTION_PANEL = re.compile(r"^\.github/(script/ci/changes\.py$|actions/detect-changes/)")
+
+
+def add_panel(d: Decision, path: str) -> None:
+    """A changed product file no family owns: the panel it allows, if any
+    (SERVER_PANEL, CI_SELECTION_PANEL); otherwise it holds the whole tier
+    (panel_block)."""
+    if CI_SELECTION_PANEL.match(path):
+        d.panel_kinds.add("server")
+    elif SERVER_PANEL.match(path):
+        d.panel_kinds.add("http" if HTTP_PANEL.match(path) else "server")
+    else:
+        d.panel_block = d.panel_block or path
+
+
 def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_catalog_text: Optional[str],
                       head_catalog: dict[str, dict]) -> None:
     """What a change to the catalog files among the changed product files
@@ -2577,12 +2638,14 @@ def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_cat
         if git is None or not base or not head_catalog:
             d.reasons.append(f"{MODEL_LIST} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_LIST)
+            d.panel_block = d.panel_block or MODEL_LIST
             d.reach_hipep(f"{MODEL_LIST}: its oga-hipep entries may have changed too")
         else:
             fields = catalog_fields_diff(base_text, head_catalog_text)
             if fields:
                 d.reasons.append(f"{MODEL_LIST}: {', '.join(fields)} changed, outside its model entries")
                 d.all_suites(MODEL_LIST)
+                d.panel_block = d.panel_block or MODEL_LIST  # fields every model reads
                 d.reach_hipep(f"{MODEL_LIST}: those fields serve its oga-hipep entries too")
             add_catalog_change(d, MODEL_LIST, *catalog_diff(base, head_catalog), head_catalog,
                                "no family (top-level fields only)")
@@ -2600,6 +2663,7 @@ def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_cat
         if diff is None:
             d.reasons.append(f"{MODEL_INFO} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_INFO)
+            d.panel_block = d.panel_block or MODEL_INFO
             d.reach_hipep(f"{MODEL_INFO}: its oga-hipep entries may have changed too")
         else:
             fams, gpu, ids = diff

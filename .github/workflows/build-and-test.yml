@@ -346,6 +346,10 @@ jobs:
       # the pr tier's one model of every family. Pushes, the merge queue and
       # the nightly always get the whole tier.
       families-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.families-only || 'false' }}
+      # changes.py panel: "server" or "http" on a pull request whose shared
+      # files are server or chat-format code alone; the product test jobs'
+      # chat suite then runs that panel (npu_test plan.py PANELS).
+      panel: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.panel || '' }}
       # changes.py hipep_smoke: the one small model Test Windows HIPEP runs
       # (chat, shutdown) when only shared code on its path reached it, on a
       # pull request; empty for the whole GPU panel.
@@ -1603,6 +1607,7 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
+          panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux
@@ -1670,6 +1675,7 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
+          panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: linux-hrx
@@ -2013,6 +2019,7 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
+          panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows
@@ -2212,6 +2219,7 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
+          panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
           asr-expected-key: windows-hrx

@@ -86,6 +86,12 @@ inputs:
       ones on the pr tier, whatever its tier, besides the tiered selection.
     required: false
     default: ""
+  panel:
+    description: >
+      "server" or "http": on the pr tier, the chat suite runs that panel's
+      models instead of one model of every family (detect-changes panel).
+    required: false
+    default: ""
   families-only:
     description: >
       "true": on the pr tier, test the touched families (families) and the
@@ -194,6 +200,7 @@ runs:
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
         API_MODULES: ${{ inputs.api-modules }}
         FAMILIES_ONLY: ${{ inputs.families-only }}
+        PANEL: ${{ inputs.panel }}
       run: |
         export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
         args=(--flm-bin "${FLM_BIN}" --label "${LABEL}" --tier "${TIER}" --suites "${SUITES}"
@@ -210,6 +217,7 @@ runs:
         [ "${CASE_TIERS}" = "off" ] && args+=(--case-tiers off)
         [ -n "${API_MODULES}" ] && args+=(--api-modules "${API_MODULES}")
         [ "${FAMILIES_ONLY}" = "true" ] && args+=(--families-only)
+        [ -n "${PANEL}" ] && args+=(--panel "${PANEL}")
         run=(python3)
         if [ "${CLEAN_ENV}" = "true" ]; then
           keep=()
@@ -255,6 +263,7 @@ runs:
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
         API_MODULES: ${{ inputs.api-modules }}
         FAMILIES_ONLY: ${{ inputs.families-only }}
+        PANEL: ${{ inputs.panel }}
       run: |
         if (-not $env:FLM_MODEL_PATH) {
           $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
@@ -282,6 +291,7 @@ runs:
         if ($env:CASE_TIERS -eq 'off') { $cmdArgs += '--case-tiers=off' }
         if ($env:API_MODULES) { $cmdArgs += "--api-modules=$env:API_MODULES" }
         if ($env:FAMILIES_ONLY -eq 'true') { $cmdArgs += '--families-only' }
+        if ($env:PANEL) { $cmdArgs += "--panel=$env:PANEL" }
         if ($env:CLEAN_ENV -eq 'true') {
           $keep = @('Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'OS',
                     'TEMP', 'TMP', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'HOMEDRIVE', 'HOMEPATH',

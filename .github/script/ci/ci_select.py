@@ -769,12 +769,16 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             continue
         # changes.py families_only: confined only when the file's suites come
         # from its families (not tests, the harness, speech code or no family).
+        # changes.py panel: a file no family owns allows a panel or holds the whole tier.
         if isinstance(suites, list):
             d.unconfine(f"{path} changes tests or the harness")
+            d.panel_block = d.panel_block or path
         elif "asr-full" in m.tags:
             d.unconfine(f"{path} is speech code the whole ASR set tests")
+            d.panel_block = d.panel_block or path
         elif not (suites == "family" and hit and hit[1]):
             d.unconfine(f"{path} belongs to no model family")
+            changes.add_panel(d, path)
         if isinstance(suites, list):
             d.add_suites(set(suites))
         elif suites == "family" and hit and hit[1]:
