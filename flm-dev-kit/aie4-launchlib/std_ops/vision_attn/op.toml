@@ -16,6 +16,12 @@ tests = ["test_vision_attn_row", "test_vision_attn_fused"]
 trace_program = "vision_attn_row"
 trace_host = "trace_vision_attn"
 trace_toml = "trace.toml"
+# each program's kernels: a config whose [instance] programs lists only some
+# programs compiles only theirs (vision_attn_row alone serves HEAD_DIM 64)
+[designs.bf16.program_kernels]
+vision_attn_row = ["vision_attn_row"]
+vision_attn_fused = ["vision_attn_fused_ck", "vision_attn_fused_cv", "vision_attn_fused_cn"]
+vision_attn_ovlp = ["vision_attn_ovlp_pack", "vision_attn_ovlp_cn"]
 [designs.bf16.io]
 in = { q = "vattn_q", kv = "vattn_kv", qkv = "bf16", param = "int32" }
 out = { out = "bf16" }

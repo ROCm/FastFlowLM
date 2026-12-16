@@ -116,6 +116,12 @@ def eval_mk(op_dir: str, pkg_arg: str, design_arg: str, config_arg: str, sep: st
             sys.exit(f"{cfg_path}: program {p!r} is not in design {design!r} programs {d['programs']}")
 
     kernels = d.get("kernels", progs)
+    # An instance that builds only some programs compiles only their kernels
+    # (the design's program_kernels names each program's kernels).
+    program_kernels = d.get("program_kernels", {})
+    if inst_cfg.get("programs") and program_kernels:
+        needed = {k for p in progs for k in program_kernels.get(p, kernels)}
+        kernels = [k for k in kernels if k in needed]
     seq_hdr = d.get("seq", f"host/{pkg}_seq.hpp")
     tests = d.get("tests", [])
     def_cfg_tests = d.get("default_config_tests", [])

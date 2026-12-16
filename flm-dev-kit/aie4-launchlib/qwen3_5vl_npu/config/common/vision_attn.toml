@@ -4,3 +4,8 @@
 
 HEADS = 16
 HEAD_DIM = 64
+
+# The engine calls vision_attn_row only. The fused and ovlp programs need
+# HEAD_DIM 65..96, so this build leaves them out.
+[instance]
+programs = ["vision_attn_row"]
