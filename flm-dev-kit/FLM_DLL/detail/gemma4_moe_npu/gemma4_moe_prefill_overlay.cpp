@@ -10,9 +10,11 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -185,18 +187,34 @@ constexpr uint32_t MT_X_LOCKS[] = {0, 1, 2, 3, 4}, MT_X_LOCK_INIT[] = {2, 0, 0, 
 constexpr uint32_t MT_Y_LOCKS[] = {5, 6, 7, 8},    MT_Y_LOCK_INIT[] = {4, 4, 0, 0};
 // GLU: a core sends 32 columns per row instead of 64 (y S2MM D2 wrap 8 -> 4 tiles,
 // y MM2S D0 wrap 32 -> 16 words, lengths halve)
-enum rtm_y_mode : uint32_t { RTM_Y_PLAIN = 0, RTM_Y_GLU = 1, RTM_Y_RESTORE = 2 };
+// RTM_Y_GLU_XB: the GLU output as bfp16 A tiles (DQ_ACT_YB): a core sends m / 8 chunks of 4
+// tiles x 72 B (8 rows x 8 channels each), which its region keeps as [m / 16 groups][4 tiles]
+// [2 m8 halves][72 B]; the MM2S reads a group's 4 regions in turn: [32 channels = 4 regions x
+// 4 tiles = 16 k8][16 rows][9 B], half of an XB 16-row tile (xb_y_dma). RTM_Y_RESTORE_XB puts
+// back every dimension word too.
+enum rtm_y_mode : uint32_t { RTM_Y_PLAIN = 0, RTM_Y_GLU = 1, RTM_Y_RESTORE = 2, RTM_Y_GLU_XB = 3, RTM_Y_RESTORE_XB = 4 };
 constexpr uint32_t MT_Y_S2MM_D2_PLAIN = (8u << 17) | 3u, MT_Y_S2MM_D2_GLU = (4u << 17) | 3u;   // word 4
 constexpr uint32_t MT_Y_MM2S_D0_PLAIN = 32u << 17,       MT_Y_MM2S_D0_GLU = 16u << 17;          // word 2
+constexpr uint32_t MT_Y_S2MM_XB[4] = {18u << 17, (4u << 17) | 35u, (2u << 17) | 17u, 143u};   // words 2-5
+constexpr uint32_t DQ_ACT_YB = 0x200;   // RTP act bit (dequant_mm_bfp16.h)
+
+// XB (x as bfp16 A tiles, see xb_x_dma): the memtile x BDs move m / 16 groups of 4608 B
+// per k slice as they come (no re-tiling: dims off); RTM_X_BF16 puts the switch's back
+enum rtm_x_mode : uint32_t { RTM_X_KEEP = 0, RTM_X_XB = 1, RTM_X_BF16 = 2 };
+const std::vector<uint32_t>& dq_bd_words(uint32_t col, uint32_t row, uint32_t offset) {
+    for (const reg_block& b : op_dq.bds)
+        if (b.row == row && b.col == col && b.offset == offset) return b.words;
+    throw std::logic_error("gemma4_moe_prefill_overlay: no dq BD there");
+}
 
 /// \brief put the memtile x / y paths on m rows per core row (m = 128, RTM_Y_RESTORE:
 ///        back to what the switch loads). Reset the channels, put their locks back
 ///        (writing the maximum first grants an acquire still pending), rewrite the
 ///        lengths, start the chains again. One x slab is m rows x 256 columns.
 template <typename Seq>   // npu_sequence or dq_seq_writer
-void rtm_rearm(Seq* seq, uint32_t m, uint32_t ymode) {
+void rtm_rearm(Seq* seq, uint32_t m, uint32_t ymode, uint32_t xmode = RTM_X_KEEP) {
     auto bd_word = [](uint32_t bd, uint32_t word) { return MT_BD_BASE + MT_BD_STRIDE * bd + 4 * word; };
-    const bool glu = ymode == RTM_Y_GLU;
+    const bool glu = ymode == RTM_Y_GLU, yxb = ymode == RTM_Y_GLU_XB;
     for (uint32_t col = 0; col < (uint32_t)DQ_COLS; col++) {
         const npu_tiles mt = get_tile(1, col);
         const bool has_x = (col % 2) == 0;     // the x of core row r enters through memtile 2r
@@ -211,18 +229,53 @@ void rtm_rearm(Seq* seq, uint32_t m, uint32_t ymode) {
             seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], 63);
             seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], MT_Y_LOCK_INIT[i]);
         }
-        if (has_x) {
-            for (uint32_t bd : MT_X_S2MM) seq->rtp_write(mt, bd_word(bd, 0), m * 128);
-            for (uint32_t bd : MT_X_MM2S) seq->rtp_write(mt, bd_word(bd, 0), m * 128);
+        // the BDs: the switch's words but those the mode sets (any other mode's are put back).
+        // A writer that merges writes gets whole BDs, in BD order: a few BlockWrites per
+        // memtile; another the words that may differ (mask) only.
+        auto bd = [&](uint32_t id) {
+            const std::vector<uint32_t>& sw = dq_bd_words(col, 1, bd_word(id, 0));
+            assert(sw.size() == 8);
+            std::array<uint32_t, 8> w;
+            std::copy(sw.begin(), sw.end(), w.begin());
+            return w;
+        };
+        auto put = [&](uint32_t id, const std::array<uint32_t, 8>& w, uint32_t mask) {
+            if constexpr (requires { Seq::merges_writes; }) mask = 0xFF;
+            for (uint32_t k = 0; k < 8; k++)
+                if (mask >> k & 1) seq->rtp_write(mt, bd_word(id, k), w[k]);
+        };
+        if (has_x)
+            for (uint32_t id : {MT_X_S2MM[0], MT_X_S2MM[1], MT_X_MM2S[0], MT_X_MM2S[1]}) {
+                std::array<uint32_t, 8> w = bd(id);   // RTM_X_KEEP: bf16 x, as RTM_X_BF16
+                w[0] = xmode == RTM_X_XB ? m * 72 : m * 128;
+                if (xmode == RTM_X_XB) w[2] = w[3] = w[4] = w[5] = 0;
+                put(id, w, xmode == RTM_X_KEEP ? 0x01 : 0xFF);
+            }
+        for (uint32_t id : MT_Y_S2MM) {
+            std::array<uint32_t, 8> w = bd(id);
+            if (yxb) {
+                w[0] = m * 9;
+                for (uint32_t k = 2; k <= 5; k++) w[k] = MT_Y_S2MM_XB[k - 2];
+            } else if (ymode == RTM_Y_RESTORE_XB) {
+                w[0] = m * 32;
+            } else {
+                w[0] = glu ? m * 16 : m * 32;
+                if (ymode != RTM_Y_PLAIN) w[4] = glu ? MT_Y_S2MM_D2_GLU : MT_Y_S2MM_D2_PLAIN;
+            }
+            put(id, w, yxb || ymode == RTM_Y_RESTORE_XB ? 0x3D : ymode != RTM_Y_PLAIN ? 0x11 : 0x01);
         }
-        for (uint32_t bd : MT_Y_S2MM) {
-            seq->rtp_write(mt, bd_word(bd, 0), glu ? m * 16 : m * 32);
-            if (ymode != RTM_Y_PLAIN) seq->rtp_write(mt, bd_word(bd, 4), glu ? MT_Y_S2MM_D2_GLU : MT_Y_S2MM_D2_PLAIN);
-        }
-        for (uint32_t bd : MT_Y_MM2S) {
-            seq->rtp_write(mt, bd_word(bd, 0), glu ? m * 64 : m * 128);
-            if (ymode != RTM_Y_PLAIN) seq->rtp_write(mt, bd_word(bd, 2), glu ? MT_Y_MM2S_D0_GLU : MT_Y_MM2S_D0_PLAIN);
-            seq->rtp_write(mt, bd_word(bd, 4), (m << 17) | 0x1F);
+        for (uint32_t id : MT_Y_MM2S) {
+            std::array<uint32_t, 8> w = bd(id);
+            if (yxb) {
+                w[0] = m * 36;
+                w[2] = 144u << 17;
+                w[4] = ((m / 16) << 17) | 143u;
+            } else {
+                w[0] = glu ? m * 64 : m * 128;
+                if (glu || ymode == RTM_Y_RESTORE) w[2] = glu ? MT_Y_MM2S_D0_GLU : MT_Y_MM2S_D0_PLAIN;
+                w[4] = (m << 17) | 0x1F;
+            }
+            put(id, w, ymode != RTM_Y_PLAIN ? 0x15 : 0x11);
         }
         if (has_x) for (auto& c : MT_X_CH) { seq->rtp_write(mt, c.ctrl, 0); seq->rtp_write(mt, c.ctrl + 4, c.start_bd); }
         for (auto& c : MT_Y_CH) { seq->rtp_write(mt, c.ctrl, 0); seq->rtp_write(mt, c.ctrl + 4, c.start_bd); }
@@ -235,6 +288,75 @@ template <typename Seq>   // npu_sequence or dq_seq_writer
 void set_core_m(Seq* seq, uint32_t m) {
     for (int r = 0; r < ROWS; r++)
         for (int c = 0; c < DQ_COLS; c++) write_reg(seq, r + 2, c, RTP_ADDR + 4 * RTP_DQ_M, m / 16);
+}
+
+// ---- XB: x as bfp16 A tiles, converted on the host (overlay_t::to_xb) -------------
+// The core reads a 4608 B group (16 rows x 256 k, convert_x_chunk's output) in place
+// from its DMA buffer: its x S2MM chain then fills two 4608 B buffers from x0 instead
+// of the switch's two bf16 slabs. The parity of the buffer a call starts on goes from
+// call to call in RTP word 12 (zeroed with each dispatch).
+constexpr uint32_t DQ_ACT_XB = 0x100;                  // RTP act bit
+constexpr int RTP_DQ_XB_PAR = 12;
+constexpr uint32_t XB_GROUP_BYTES = 4608;
+constexpr uint32_t CORE_X_BD[2] = {0x1D000, 0x1D020}, CORE_X_CTRL = 0x1DE00;
+constexpr uint32_t CORE_X_LOCK_PROD = 0x1F000, CORE_X_LOCK_CONS = 0x1F010, CORE_X_LOCK_INIT = 2;
+
+/// \brief every dq core's x chain on the XB buffers (xb) or back to the switch's; only
+///        while the cores are parked between runs (the channel idle)
+template <typename Seq>   // npu_sequence or dq_seq_writer
+void xb_core_x(Seq* seq, bool xb) {
+    for (uint32_t col = 0; col < (uint32_t)DQ_COLS; col++)
+        for (uint32_t row = 2; row < 2 + (uint32_t)ROWS; row++) {
+            const chain_start* st = nullptr;
+            for (const chain_start& c : op_dq.starts)
+                if (c.row == row && c.col == col && c.ctrl_offset == CORE_X_CTRL) st = &c;
+            if (!st) throw std::logic_error("gemma4_moe_prefill_overlay: no dq core x chain");
+            const npu_tiles t = get_tile(row, col);
+            seq->rtp_write(t, CORE_X_CTRL, DMA_CTRL_RESET);
+            seq->rtp_write(t, CORE_X_CTRL, 0);
+            const uint32_t base = dq_bd_words(col, row, CORE_X_BD[0])[0] >> 14;
+            for (uint32_t i = 0; i < 2; i++) {
+                std::vector<uint32_t> w = dq_bd_words(col, row, CORE_X_BD[i]);
+                if (xb) {
+                    w[0] = ((base + i * XB_GROUP_BYTES / 4) << 14) | (XB_GROUP_BYTES / 4);
+                    w[2] = w[3] = 0;
+                }
+                for (uint32_t k = 0; k < 4; k++) seq->rtp_write(t, CORE_X_BD[i] + 4 * k, w[k]);
+            }
+            seq->rtp_write(t, CORE_X_LOCK_PROD, CORE_X_LOCK_INIT);
+            seq->rtp_write(t, CORE_X_LOCK_CONS, 0);
+            seq->rtp_write(t, st->queue_offset, st->queue_value);
+            seq->rtp_write(t, CORE_X_CTRL, st->ctrl_value);
+        }
+}
+
+/// \brief every dq core's y chain (MM2S0: a BD pair from its start BD, the switch's 128
+///        words each) on 72 words (yxb: a GLU chunk as 4 bfp16 tiles) or back; only while
+///        the cores are parked between runs (the channel idle, both y buffers free)
+constexpr uint32_t CORE_Y_CTRL = 0x1DE10, CORE_Y_LOCK_PROD = 0x1F040, CORE_Y_LOCK_CONS = 0x1F050, CORE_Y_LOCK_INIT = 2;
+constexpr uint32_t CORE_BD_BASE = 0x1D000, CORE_BD_STRIDE = 0x20;
+template <typename Seq>   // npu_sequence or dq_seq_writer
+void xb_core_y(Seq* seq, bool yxb) {
+    for (uint32_t col = 0; col < (uint32_t)DQ_COLS; col++)
+        for (uint32_t row = 2; row < 2 + (uint32_t)ROWS; row++) {
+            const chain_start* st = nullptr;
+            for (const chain_start& c : op_dq.starts)
+                if (c.row == row && c.col == col && c.ctrl_offset == CORE_Y_CTRL) st = &c;
+            if (!st) throw std::logic_error("gemma4_moe_prefill_overlay: no dq core y chain");
+            const npu_tiles t = get_tile(row, col);
+            seq->rtp_write(t, CORE_Y_CTRL, DMA_CTRL_RESET);
+            seq->rtp_write(t, CORE_Y_CTRL, 0);
+            const uint32_t first = st->queue_value & 0xF;
+            for (uint32_t bd : {first, first + 1}) {
+                const uint32_t w0 = dq_bd_words(col, row, CORE_BD_BASE + CORE_BD_STRIDE * bd)[0];
+                if ((w0 & 0x3FFF) != 128) throw std::logic_error("gemma4_moe_prefill_overlay: dq core y BD not as expected");
+                seq->rtp_write(t, CORE_BD_BASE + CORE_BD_STRIDE * bd, yxb ? (w0 & ~0x3FFFu) | 72u : w0);
+            }
+            seq->rtp_write(t, CORE_Y_LOCK_PROD, CORE_Y_LOCK_INIT);
+            seq->rtp_write(t, CORE_Y_LOCK_CONS, 0);
+            seq->rtp_write(t, st->queue_offset, st->queue_value);
+            seq->rtp_write(t, CORE_Y_CTRL, st->ctrl_value);
+        }
 }
 
 /// \brief shim DMA of one core pair's GLU weights: [up block | gate block] per column
@@ -256,14 +378,17 @@ void glu_gather_dma(Seq* seq, npu_tiles tile, npu_bd_id bd, size_t up, size_t ga
 
 /// \brief the rows per core row (m) and 4 x m row blocks a dequant_mm of `rows` rows runs
 ///        with: the fewest blocks of at most 512 rows, m as small as covers them. A re-arm
-///        costs ~50 us, so below ~128 rows saved the plain m = 128 blocks are faster.
-overlay_t::dq_geometry pick_geometry(uint32_t rows) {
+///        costs ~50 us (~20 us in a batched run: its writer merges the BD writes), so
+///        below ~128 rows saved the plain m = 128 blocks are faster.
+/// \param xb the XB geometry (XB_M_MAX: the second XB buffer overlaps y_acc's start)
+overlay_t::dq_geometry pick_geometry(uint32_t rows, bool xb = false) {
     assert(rows > 0);
+    const uint32_t m_max = xb ? overlay_t::XB_M_MAX : 128, rows_max = 4 * m_max;
     overlay_t::dq_geometry g;
-    g.blocks = (rows + 511) / 512;
+    g.blocks = (rows + rows_max - 1) / rows_max;
     g.m = 16 * ((rows + g.blocks * 64 - 1) / (g.blocks * 64));
     g.covered = g.blocks * 4 * g.m;
-    if (g.blocks * 512 - g.covered < 128) { g.m = 128; g.covered = g.blocks * 512; }
+    if (g.blocks * rows_max - g.covered < m_max) { g.m = m_max; g.covered = g.blocks * rows_max; }
     return g;
 }
 
@@ -284,9 +409,11 @@ overlay_t::dq_geometry pick_geometry(uint32_t rows) {
 ///       far apart, so 64 output rows come from one stream (see w_chunk below).
 /// \param glu the fused GLU (act 4): y = gelu_tanh(gate) * up, Dy = Dout / 2; W's up and
 ///        gate rows interleave in pieces of each job's glu_piece rows
+/// \param xb DQ_XB_ROWS: pick_geometry's XB geometry; DQ_XB_X: also x in the XB layout
+///        (overlay_t::to_xb), each job's rows at byte row * Din * 9 / 8 of the x buffer
 template <typename Seq>   // npu_sequence or dq_seq_writer
 void gen_dq_seq(Seq* seq, int from, const std::vector<overlay_t::dq_job>& jobs,
-                uint32_t Din, uint32_t Dout, bool glu) {
+                uint32_t Din, uint32_t Dout, bool glu, unsigned xb = 0) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     static constexpr uint32_t desired_k = 256;   // kernel/dq/common.hpp NPU_K_TILE
     static constexpr uint32_t desired_n = 64;
@@ -304,7 +431,7 @@ void gen_dq_seq(Seq* seq, int from, const std::vector<overlay_t::dq_job>& jobs,
     int calls = 0;
     for (size_t k = 0; k < jobs.size(); k++) {
         order[k] = (int)k;
-        geo[k] = pick_geometry((uint32_t)jobs[k].rows);
+        geo[k] = pick_geometry((uint32_t)jobs[k].rows, xb != 0);
         calls += (int)geo[k].blocks * N_div_n;
     }
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return geo[a].m > geo[b].m; });
@@ -312,11 +439,35 @@ void gen_dq_seq(Seq* seq, int from, const std::vector<overlay_t::dq_job>& jobs,
     seq->clear_cmds();
     const bool switched = from != overlay_t::OP_DQ;
     if (switched) gen_switch(seq, overlay_t::OP_DQ, from);
+    const bool xb_x = (xb & overlay_t::DQ_XB_X) == overlay_t::DQ_XB_X;
+    const bool xb_y = glu && (xb & overlay_t::DQ_XB_Y) == overlay_t::DQ_XB_Y;
+    assert(!xb_y || Dy % (2 * half_cols) == 0);   // a round's channels: one k slice of y
+    const uint32_t xmode = xb_x ? RTM_X_XB : RTM_X_KEEP, glu_mode = xb_y ? RTM_Y_GLU_XB : RTM_Y_GLU;
     uint32_t cur_m = geo[order[0]].m;
-    if (glu) rtm_rearm(seq, cur_m, RTM_Y_GLU); else if (cur_m != 128) rtm_rearm(seq, cur_m, RTM_Y_PLAIN);
+    if (xb_x) xb_core_x(seq, true);
+    if (xb_y) xb_core_y(seq, true);
+    if (glu) rtm_rearm(seq, cur_m, glu_mode, xmode);
+    else if (cur_m != 128 || xb_x) rtm_rearm(seq, cur_m, RTM_Y_PLAIN, xmode);
     // every core computes one m x 64 tile per round
-    gen_dispatch(seq, overlay_t::OP_DQ, calls, switched, DQ_COLS,
-                 {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_M, cur_m / 16}, {RTP_DQ_ACT, glu ? DQ_ACT_GELU_GLU : 0u}});
+    if (xb_x)
+        gen_dispatch(seq, overlay_t::OP_DQ, calls, switched, DQ_COLS,
+                     {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_M, cur_m / 16},
+                      {RTP_DQ_ACT, (glu ? DQ_ACT_GELU_GLU : 0u) | DQ_ACT_XB | (xb_y ? DQ_ACT_YB : 0u)}, {RTP_DQ_XB_PAR, 0}});
+    else
+        gen_dispatch(seq, overlay_t::OP_DQ, calls, switched, DQ_COLS,
+                     {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_M, cur_m / 16},
+                      {RTP_DQ_ACT, (glu ? DQ_ACT_GELU_GLU : 0u) | (xb_y ? DQ_ACT_YB : 0u)}});
+    // XB x of core row `col` of block i of a job (its rows from x_row): per round the
+    // row tiles' k slices; a job's XB rows go [K / 256 k slices][covered / 16 tiles][4608 B]
+    auto xb_x_dma = [&](npu_tiles tile, npu_bd_id bd, const overlay_t::dq_job& job, const overlay_t::dq_geometry& g,
+                        uint32_t i, uint32_t col, uint32_t rounds) {
+        const uint32_t half = XB_GROUP_BYTES / 4;                 // 2-byte elements of half a group
+        const uint64_t base = (uint64_t)job.row * Din * 9 / 16;    // the job's first element
+        const uint32_t tile0 = (i * 4 * g.m + col * g.m) / 16;
+        assert((uint64_t)g.covered * 72 < (1u << 20));             // the k slice stride in words
+        seq->npu_dma_memcpy_nd(2, 1, MM2S, tile, bd, it_channel_0, {0, 0, 0, (uint32_t)(base + (uint64_t)tile0 * 2 * half)},
+            {rounds, (uint32_t)K_div_k, g.m / 8, half}, {0, g.covered * 144, half, 1}, -1, 0, false);
+    };
 
     auto w_bytes = [](size_t elems) { return get_quantization_byte_size(elems, flm_q4k); };
     const size_t chunk_bytes = w_bytes((size_t)desired_n * Din);   // the 64 rows of one array column
@@ -343,7 +494,7 @@ void gen_dq_seq(Seq* seq, int from, const std::vector<overlay_t::dq_job>& jobs,
         if (m != cur_m) {
             while (outstanding > 0) wait_round();
             set_core_m(seq, m);
-            rtm_rearm(seq, m, glu ? RTM_Y_GLU : RTM_Y_PLAIN);
+            rtm_rearm(seq, m, glu ? glu_mode : RTM_Y_PLAIN, xmode);
             cur_m = m;
         }
         const size_t w_offset = job.w_offset, channel_bytes = job.channel_bytes;
@@ -435,7 +586,8 @@ void gen_dq_seq(Seq* seq, int from, const std::vector<overlay_t::dq_job>& jobs,
                             {0, 0, 0, (uint32_t)(y_offset + col * m * Dy + (cc >= 4 ? half_cols : 0))},
                             {(uint32_t)N_div_n, 1, m, half_cols}, {pass_cols, 0, Dy, 1}, -1, 0, true);
                     }
-                    seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], npu_bd_id(bd_offset + 3), it_channel_0,
+                    if (xb_x) xb_x_dma(IT[2 * col], npu_bd_id(bd_offset + 3), job, geo[k], i, col, (uint32_t)N_div_n);
+                    else seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], npu_bd_id(bd_offset + 3), it_channel_0,
                         {0, 0, 0, x_offset + col * m * Din},
                         {(uint32_t)N_div_n, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
                 }
@@ -465,13 +617,26 @@ void gen_dq_seq(Seq* seq, int from, const std::vector<overlay_t::dq_job>& jobs,
                             {0, 0, 0, (uint32_t)w_chunk(j, col + 4)}, {1, 1, 1, (uint32_t)chunk_bytes},
                             {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
                     }
-                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col], y_bd_0, it_channel_0,
-                        {0, 0, 0, (uint32_t)(y_offset + col * m * Dy)},
-                        {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
-                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col + 4], y_bd_1, it_channel_0,
-                        {0, 0, 0, (uint32_t)(y_offset + col * m * Dy + half_cols)},
-                        {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
-                    seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
+                    if (xb_y) {
+                        // XB y: round j is k slice j of the down's x; half h of each 16-row
+                        // tile (k8 16 h .. 16 h + 15) from shim IT[col + 4 h]
+                        const uint32_t half = XB_GROUP_BYTES / 4;
+                        const uint64_t at = (uint64_t)job.row * Dy * 9 / 16 + (uint64_t)j * geo[k].covered * 144 +
+                                            (uint64_t)(i * 4 * m + col * m) / 16 * 2 * half;
+                        seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col], y_bd_0, it_channel_0, {0, 0, 0, (uint32_t)at},
+                            {1, 1, m / 16, half}, {0, 0, 2 * half, 1}, -1, 0, true);
+                        seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col + 4], y_bd_1, it_channel_0, {0, 0, 0, (uint32_t)(at + half)},
+                            {1, 1, m / 16, half}, {0, 0, 2 * half, 1}, -1, 0, true);
+                    } else {
+                        seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col], y_bd_0, it_channel_0,
+                            {0, 0, 0, (uint32_t)(y_offset + col * m * Dy)},
+                            {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
+                        seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col + 4], y_bd_1, it_channel_0,
+                            {0, 0, 0, (uint32_t)(y_offset + col * m * Dy + half_cols)},
+                            {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
+                    }
+                    if (xb_x) xb_x_dma(IT[2 * col], x_bd, job, geo[k], i, col, 1);
+                    else seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
                         {0, 0, 0, x_offset + col * m * Din},
                         {1, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
                 }
@@ -481,7 +646,11 @@ void gen_dq_seq(Seq* seq, int from, const std::vector<overlay_t::dq_job>& jobs,
     }
     while (outstanding > 0) wait_round();
     // leave the switch's configuration behind (the cores get m with every run)
-    if (glu) rtm_rearm(seq, 128, RTM_Y_RESTORE); else if (cur_m != 128) rtm_rearm(seq, 128, RTM_Y_PLAIN);
+    if (xb_x) xb_core_x(seq, false);
+    if (xb_y) xb_core_y(seq, false);
+    const uint32_t xback = xb_x ? RTM_X_BF16 : RTM_X_KEEP;
+    if (glu) rtm_rearm(seq, 128, xb_y ? RTM_Y_RESTORE_XB : RTM_Y_RESTORE, xback);
+    else if (cur_m != 128 || xb_x) rtm_rearm(seq, 128, RTM_Y_PLAIN, xback);
     seq->cmds2seq();
 }
 
@@ -817,24 +986,91 @@ void gemma4_moe_prefill_overlay::batch_slots(int n) {
     }
 }
 
-int gemma4_moe_prefill_overlay::dq_rows(int rows) { return (int)pick_geometry((uint32_t)rows).covered; }
+int gemma4_moe_prefill_overlay::dq_rows(int rows, bool xb) { return (int)pick_geometry((uint32_t)rows, xb).covered; }
+
+void gemma4_moe_prefill_overlay::to_bfp16(uint8_t* out, const bf16* x, int Din) {
+    // 32 values (4 blocks of 8, one per 128-bit lane) at a time, in 16-bit lanes:
+    // E = the block's largest exponent, q = RNE(sig >> (E - e + 1)) with sig the
+    // 8-bit significand (0 for a zero / denormal); a positive element at E whose
+    // significand is 0xFF would round to 128: then E + 1 for its whole block
+    assert(Din % 32 == 0);
+    const __m512i ff = _mm512_set1_epi16(0xFF), one = _mm512_set1_epi16(1), nine = _mm512_set1_epi16(9);
+    const __m512i hidden = _mm512_set1_epi16(0x80), top = _mm512_set1_epi16(0x7F);
+    auto block_max = [](__m512i v) {   // max over each 128-bit lane's 8 words
+        v = _mm512_max_epu16(v, _mm512_shuffle_epi32(v, (_MM_PERM_ENUM)0x4E));
+        v = _mm512_max_epu16(v, _mm512_shuffle_epi32(v, (_MM_PERM_ENUM)0xB1));
+        return _mm512_max_epu16(v, _mm512_shufflehi_epi16(_mm512_shufflelo_epi16(v, 0xB1), 0xB1));
+    };
+    for (int k = 0; k < Din; k += 32, out += 36) {
+        const __m512i b = _mm512_loadu_si512(x + k);
+        const __m512i e = _mm512_and_si512(_mm512_srli_epi16(b, 7), ff);
+        const __mmask32 nz = _mm512_test_epi16_mask(e, e);
+        const __m512i sig = _mm512_maskz_mov_epi16(nz, _mm512_or_si512(_mm512_and_si512(b, top), hidden));
+        __m512i E = block_max(e);
+        // the round-up to 128: sign 0, exponent E (non-zero), significand 0x7F
+        const __mmask32 up = _mm512_mask_cmpeq_epi16_mask(nz & _mm512_cmpeq_epi16_mask(e, E),
+                                                          _mm512_and_si512(b, _mm512_set1_epi16((short)0x807F)), top);
+        E = _mm512_add_epi16(E, block_max(_mm512_maskz_mov_epi16(up, one)));
+        const __m512i s = _mm512_min_epu16(_mm512_add_epi16(_mm512_sub_epi16(E, e), one), nine);
+        // (sig + 2^(s-1) - 1 + ((sig >> s) & 1)) >> s
+        const __m512i odd = _mm512_and_si512(_mm512_srlv_epi16(sig, s), one);
+        const __m512i half = _mm512_sub_epi16(_mm512_sllv_epi16(one, _mm512_sub_epi16(s, one)), one);
+        __m512i q = _mm512_srlv_epi16(_mm512_add_epi16(_mm512_add_epi16(sig, half), odd), s);
+        q = _mm512_mask_sub_epi16(q, _mm512_movepi16_mask(b), _mm512_setzero_si512(), q);
+        alignas(32) int8_t qb[32];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(qb), _mm512_cvtepi16_epi8(q));
+        alignas(64) uint16_t Eb[32];
+        _mm512_store_si512(Eb, E);
+        for (int g = 0; g < 4; g++) {
+            out[9 * g] = (uint8_t)Eb[8 * g];
+            memcpy(out + 9 * g + 1, qb + 8 * g, 8);
+        }
+    }
+}
+
+void gemma4_moe_prefill_overlay::xb_tile(uint8_t* out, const uint8_t* const rows[16], int ks) {
+    alignas(64) uint8_t t[XB_GROUP_BYTES];
+    for (int r = 0; r < 16; r++) {
+        if (!rows[r]) {
+            for (int k8 = 0; k8 < 32; k8++) memset(t + k8 * 144 + r * 9, 0, 9);
+            continue;
+        }
+        const uint8_t* src = rows[r] + (size_t)ks * 288;
+        for (int k8 = 0; k8 < 32; k8++) memcpy(t + k8 * 144 + r * 9, src + k8 * 9, 9);
+    }
+    assert(reinterpret_cast<uintptr_t>(out) % 64 == 0);
+    for (uint32_t i = 0; i < XB_GROUP_BYTES / 64; i++)
+        _mm512_stream_si512(reinterpret_cast<__m512i*>(out) + i, _mm512_load_si512(reinterpret_cast<const __m512i*>(t) + i));
+}
+
+void gemma4_moe_prefill_overlay::from_xb(bf16* out, const uint8_t* xb, int covered, int Din, int rows) {
+    for (int r = 0; r < rows; r++)
+        for (int k8 = 0; k8 < Din / 8; k8++) {
+            // [k slice][16-row tile][k8 of the slice][row of the tile][E, 8 q]: q 2^(E - 133)
+            const uint8_t* b = xb + (size_t)(k8 / 32) * covered * 288 + (size_t)(r / 16) * XB_GROUP_BYTES +
+                               (size_t)(k8 % 32) * 144 + (size_t)(r % 16) * 9;
+            const float scale = std::ldexp(1.0f, (int)b[0] - 133);
+            for (int i = 0; i < 8; i++) out[(size_t)r * Din + 8 * k8 + i] = bf16((float)(int8_t)b[1 + i] * scale);
+        }
+}
 
 void gemma4_moe_prefill_overlay::prepare_batch(int slot, const std::vector<dq_job>& jobs, int Din, int Dout, int from,
-                                               bool glu) {
+                                               bool glu, unsigned xb) {
     if (!fits(Din, Dout)) throw std::runtime_error(shape_error("dequant_mm batch", Din, Dout));
     // a run made again (run_batch) writes its slot on the NPU thread, maybe while the
     // writer thread writes another
     std::lock_guard<std::mutex> lock(prepare_mutex);
     batch_slot& s = *slots.at(slot);
     size_t rows = 0;
-    for (const dq_job& job : jobs) rows = std::max(rows, (size_t)job.row + dq_rows(job.rows));
-    s.x_elems = rows * Din;
-    s.y_elems = rows * (glu ? Dout / 2 : Dout);
+    for (const dq_job& job : jobs) rows = std::max(rows, (size_t)job.row + dq_rows(job.rows, xb != 0));
+    s.x_elems = (xb & DQ_XB_X) == DQ_XB_X ? rows * Din * 9 / 16 : rows * Din;
+    s.y_elems = glu && (xb & DQ_XB_Y) == DQ_XB_Y ? rows * Dout / 2 * 9 / 16 : rows * (glu ? Dout / 2 : Dout);
     s.from = from;
     if (&s.jobs != &jobs) s.jobs = jobs;
     s.Din = Din;
     s.Dout = Dout;
     s.glu = glu;
+    s.xb = xb;
     if (jobs.empty()) return;
 
     // A batch's jobs (experts, their token counts) change with every prompt, so its
@@ -842,9 +1078,9 @@ void gemma4_moe_prefill_overlay::prepare_batch(int slot, const std::vector<dq_jo
     // its kernel when the sequence changes.
     stopwatch sw;
 #if defined(FLM_USE_HRX)
-    gen_dq_seq(s.app.seq(), from, jobs, (uint32_t)Din, (uint32_t)Dout, glu);
+    gen_dq_seq(s.app.seq(), from, jobs, (uint32_t)Din, (uint32_t)Dout, glu, xb);
 #else
-    gen_dq_seq(s.words.get(), from, jobs, (uint32_t)Din, (uint32_t)Dout, glu);
+    gen_dq_seq(s.words.get(), from, jobs, (uint32_t)Din, (uint32_t)Dout, glu, xb);
     s.app.seq()->from_vector(s.words->txn);
 #endif
     sw.lap(seq_us);
@@ -866,14 +1102,14 @@ void gemma4_moe_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<bf1
     sw.lap(sync_us);
     const auto t_run = std::chrono::steady_clock::now();
     run_again_on_failure("dequant_mm batch", s.app.run_for_state(y, x, weights), configured, [&]() {
-        prepare_batch(slot, s.jobs, s.Din, s.Dout, configured, s.glu);   // from a full switch now
+        prepare_batch(slot, s.jobs, s.Din, s.Dout, configured, s.glu, s.xb);   // from a full switch now
         return s.app.run_for_state(y, x, weights);
     });
     configured = after(OP_DQ);
     if (record_timeline) {
         int blocks = 0, rows = 0;
         for (const dq_job& job : s.jobs) {
-            const dq_geometry g = pick_geometry((uint32_t)job.rows);
+            const dq_geometry g = pick_geometry((uint32_t)job.rows, s.xb != 0);
             blocks += (int)g.blocks;
             rows += (int)g.covered;
         }

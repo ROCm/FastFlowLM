@@ -119,8 +119,29 @@ public:
     struct dq_geometry {
         uint32_t blocks, m, covered;   // covered = blocks * 4 * m >= rows
     };
-    /// \brief rows a dequant_mm of `rows` rows computes (and its x / y must span)
-    static int dq_rows(int rows);
+    /// \brief rows a dequant_mm of `rows` rows computes (and its x / y must span);
+    ///        xb: in a batch run with DQ_XB_ROWS
+    static int dq_rows(int rows, bool xb = false);
+
+    // ---- XB: a batch run's x as bfp16 A tiles (bfp16ebs8, made on the host) ----------
+    /// \brief prepare_batch's xb: DQ_XB_ROWS the XB geometry (m <= XB_M_MAX), DQ_XB_X x in
+    ///        the XB layout (implies the geometry). A job's x rows, row .. row + covered,
+    ///        are then at byte row * Din * 9 / 8 of x: [Din / 256 k slices][covered / 16
+    ///        row tiles][32 k8][16 rows][exponent, 8 int8 mantissas] (xb_tile).
+    ///        DQ_XB_Y (a GLU run): y leaves in the same layout (Dout / 2 wide), the
+    ///        x of a DQ_XB_X run of the same jobs
+    enum : unsigned { DQ_XB_ROWS = 1, DQ_XB_X = 3, DQ_XB_Y = 5 };
+    static constexpr uint32_t XB_M_MAX = 112;
+    /// \brief one row of bf16 x to bfp16ebs8, the core's own rounding bit for bit:
+    ///        [Din / 8][exponent, 8 int8 mantissas], Din % 32 == 0 (AVX-512)
+    static void to_bfp16(uint8_t* out, const bf16* x, int Din);
+    /// \brief the XB group of 16 rows and k slice ks: rows[r] each one row's to_bfp16
+    ///        output (nullptr: a zero row), into out (4608 bytes, 64-byte aligned;
+    ///        streaming stores)
+    static void xb_tile(uint8_t* out, const uint8_t* const rows[16], int ks);
+    /// \brief rows 0 .. rows - 1 of a job's XB rows (at xb, covered rows, Din wide) back to
+    ///        bf16 rows (exact: a bfp16 value is a bf16)
+    static void from_xb(bf16* out, const uint8_t* xb, int covered, int Din, int rows);
     /// \brief staging buffer `index` of the batched runs, grown to at least `elems`
     ///        and kept (0 and 1 are also dequant_mm's own x / y staging)
     /// \note A new buffer is flushed once (its zero fill), so one that only the NPU
@@ -144,7 +165,8 @@ public:
     ///        or after(OP_DQ) after another batch run)
     /// \note Every output row depends on its own input row only, so a row's result
     ///       is the same as in a dequant_mm of that matrix alone.
-    void prepare_batch(int slot, const std::vector<dq_job>& jobs, int Din, int Dout, int from, bool glu = false);
+    void prepare_batch(int slot, const std::vector<dq_job>& jobs, int Din, int Dout, int from, bool glu = false,
+                       unsigned xb = 0);
     /// \param sync which of x (to the device, before) and y (back, after) the run
     ///        syncs; the caller syncs the others itself, or the host never touches them
     enum : unsigned { SYNC_NONE = 0, SYNC_X = 1, SYNC_Y = 2, SYNC_XY = 3 };
@@ -279,6 +301,7 @@ private:
         std::vector<dq_job> jobs;
         int Din = 0, Dout = 0;
         bool glu = false;
+        unsigned xb = 0;
 #if !defined(FLM_USE_HRX)
         std::unique_ptr<dq_seq_writer> words;   // its sequence and ELF text (prepare_batch)
 #endif

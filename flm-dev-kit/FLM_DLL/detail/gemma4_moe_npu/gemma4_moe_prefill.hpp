@@ -124,6 +124,7 @@ private:
     int capacity = 0;
     std::vector<bf16> xn, qkv_out, k_new, v_new, attn_out, proj_out, fused, hid;
     std::vector<float> dense_n, logits, moe_sum;
+    std::vector<uint8_t> xn_xb;   // the batched experts' xn rows as bfp16 (overlay to_bfp16)
     std::vector<float> rope_cos[2], rope_sin[2];   // this forward()'s rope_table, [0] sliding, [1] global
     void _reserve(int L);
 

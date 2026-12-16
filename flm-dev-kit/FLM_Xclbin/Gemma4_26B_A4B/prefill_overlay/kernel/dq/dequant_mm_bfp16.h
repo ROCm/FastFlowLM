@@ -29,6 +29,10 @@ static constexpr int W_REGION_BYTES = 32 * 2 * W_TILE_BYTES; // one n pair, all 
 
 static constexpr int XC_BYTES = 16 * 2 * W_TILE_BYTES; // one x chunk (16 rows x 128 k) as bfp16 A tiles
 static constexpr int XC2_BYTES = 2 * XC_BYTES;         // both chunks of a 256 k slice
+static constexpr int DQ_ACT_XB = 0x100;                // RTP act bit: x arrives as bfp16 A tiles
+static constexpr int DQ_ACT_YB = 0x200;                // RTP act bit: the GLU output leaves as bfp16 A tiles
+static constexpr int DQ_RTP_XB_PAR = 8;                // K_div_k[8] (RTP word 12): XB buffer parity
+static constexpr int XB_Y_SHIFT = (2 * XC2_BYTES - 8192) / 4;   // y_acc floats under the second XB buffer
 
 // bf16 x chunk -> bfp16 A tiles, [k8][A0, A1], converted once and then used by all four 2x2 blocks
 static inline __attribute__((always_inline)) void
@@ -141,10 +145,13 @@ void gelu_aie(bf16 *__restrict x, bf16 *__restrict o, int D){
 // GELU: -|z| log2(e) = -|gate| (c1 + c2 gate^2), c1 = sqrt(8 / pi) log2(e), c2 = 0.044715 c1, with gate^2, c2 and
 // the polynomial each split into bf16 hi + lo so the exponent is fp32-exact like silu's. Gemma4 gates reach
 // |gate| ~ 50, so the exponent is clamped at -126 before exp2 (e underflows to 0 either way).
-template <bool GELU>
+// XB (act bit 0x200): each output tile (8 rows x 8 channels) leaves as one bfp16 A tile (72 B, one 9 B block per
+// row), the conversion convert_x_chunk makes of the same bf16 values: 288 B per chunk.
+template <bool GELU, bool XB = false>
 static inline __attribute__((always_inline)) void
 glu_chunk_aie(const float *__restrict acc, bf16 *__restrict out) {
     constexpr int V = 64;
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> xo((bfp16ebs8 *)out);
     using vbf = aie::vector<bf16, V>;
     using vacc = aie::accum<accfloat, V>;
     const vbf zero = aie::zeros<bf16, V>();
@@ -196,7 +203,9 @@ glu_chunk_aie(const float *__restrict acc, bf16 *__restrict out) {
         const vbf num = aie::select(one, e, neg);
         const vbf sig = aie::mul(num, r).template to_vector<bf16>();
         const vbf ug = aie::mul(up, gate).template to_vector<bf16>();
-        aie::store_v(out + t * V, aie::mul(ug, sig).template to_vector<bf16>());
+        const vbf o = aie::mul(ug, sig).template to_vector<bf16>();
+        if constexpr (XB) xo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(o));
+        else aie::store_v(out + t * V, o);
     }
 }
 
