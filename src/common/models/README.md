@@ -365,7 +365,7 @@ Points that are easy to get wrong:
   once its family has an aie4 engine (built with
   `-DFLM_NPU_PLATFORM=aie4`, from `lib/<runtime>/aie4/`); every `-core`
   entry is `["npu3"]`. So a family can have two implementations on npu3, e.g.
-  `qwen3.6-moe` (FastFlowLM kernels) and `qwen3.6-moe-core` (corelib). An
+  `qwen3.5` (FastFlowLM kernels) and `qwen3.5-core` (corelib). An
   `-oga-hipep` entry runs on the GPU, so it names no generation and omits the key.
 - Separate families mean **separate tags**, so no `model_info_key` redirect is
   needed: `model_info.json` keys the corelib records under `<family>-core:<size>`
