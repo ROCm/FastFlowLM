@@ -270,11 +270,14 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              "true" on a pull request whose product files are all confined
              to the model families they name (Decision.families_only): the
              pr tier tests those families and the required models alone
-  panel      "server" or "http" on a pull request whose shared product files
-             are all server, chat-format or test-selection code (SERVER_PANEL,
-             CI_SELECTION_PANEL; HTTP_PANEL): the chat suite runs that panel
-             (npu_test plan.py PANELS), not one model of every family; empty
-             otherwise, and on every other event
+  panel      "server" on a pull request whose change reaches beyond the
+             families it names (code no family owns, the tests and harness,
+             speech code, every dev-kit engine), "http" when that is the HTTP
+             plumbing alone (HTTP_PANEL): every product test job's chat suite
+             runs that panel (npu_test plan.py PANELS), not one model of every
+             family (Decision.panel). Empty when the change is confined to its
+             families (families_only) or its reach is not known file by file
+             (tier_block), and on every other event, which keep the whole tier
   summary    one line for the job log
 
 When in doubt it tests more: an all-zero or missing base (a new branch), or a
@@ -1049,16 +1052,19 @@ GPU_ONLY_SUITES = {"shutdown"}
 # the dev kit, the CI scripts the unit tests cover) does not reach the GPU,
 # so it no longer runs HIPEP just because it runs every NPU suite.
 #
-# On a pull request that reaches HIPEP through this shared code alone, the
-# job is a smoke test (hipep_smoke): its suites (chat, api, shutdown) on one
-# small model, HIPEP_SMOKE_MODEL, instead of the GPU panel's large ones. That
-# code does not branch by GPU model, and the panel's time is its models' api
-# runs. MiniCPM-V 4.7 1B (3.2 GB, cached on the npu-runners) has tools,
-# reasoning, the thinking switch and pictures, so it also reaches the oga
-# branches of the shared code (the server's, builtin_backends' chat batch),
-# about 5 min. The backend, a GPU family's frontend, its suites' tests, its
-# catalog entries and the code that picks the panel (HIPEP_PANEL_CODE) still
-# run the whole GPU panel, and so do pushes, the merge queue and the nightly.
+# On a pull request or a merge queue entry that reaches HIPEP through this
+# shared code alone, the job is a smoke test (hipep_smoke): its suites
+# (chat, api, shutdown) on one small model, HIPEP_SMOKE_MODEL, instead of the
+# GPU panel's large ones. That code does not branch by GPU model, and the
+# panel's time is its models' api runs. MiniCPM-V 4.7 1B (3.2 GB, cached on
+# the npu-runners) has tools, reasoning, the thinking switch and pictures, so
+# it also reaches the oga branches of the shared code (the server's,
+# builtin_backends' chat batch), about 5 min. The backend, a GPU family's
+# frontend, its suites' tests, its catalog entries and the code that picks
+# the panel (HIPEP_PANEL_CODE) still run the whole GPU panel, on the pull
+# request and in the queue; so do pushes to main and the nightly, whatever
+# changed. Once CI_MQ_LIVE is "true", a push the queue tested runs no NPU job,
+# so the nightly is then the only run of the whole panel for this shared code.
 HIPEP_SMOKE_MODEL = "minicpm-v-4.7-oga-hipep:1b"
 # Shared code on that path that decides the GPU panel itself: the plan that
 # picks its models (npu_test plan.py: PR_GPU, BACKEND_SUITES) and the backend
@@ -1619,6 +1625,9 @@ class Decision:
     # The run is a pull request's (--event pull_request): only it may reuse
     # main's packages (build).
     pull_request: bool = False
+    # The run is a merge queue entry's (--event merge_group): like a pull
+    # request, it gets the HIPEP smoke test (hipep_smoke).
+    merge_group: bool = False
     # A file the dev-kit catalog check reads changed (DEVKIT_CATALOG).
     devkit_catalog: bool = False
     # Only shipped kernels (SHIPPED_KERNEL) selected the xclbin area.
@@ -1632,26 +1641,39 @@ class Decision:
     unconfined: Optional[str] = None
     # The dev-kit change needs every engine's families (add_devkit_families).
     devkit_everything: bool = False
-    # panel (see the docstring): the panels the changed shared files allow
-    # ("server", "http"), and the first changed file that allows none.
+    # panel (see the docstring): the kinds of shared code the changed files
+    # are ("http" for the HTTP plumbing, "server" for anything else no family
+    # owns; add_panel), and the first changed file whose reach is not known
+    # file by file, which keeps the whole tier: a catalog change that cannot
+    # be compared, or that every model reads, or that names no family; a
+    # dev-kit file no engine list places (devkit_wide).
     panel_kinds: set = field(default_factory=set)
-    panel_block: Optional[str] = None
+    tier_block: Optional[str] = None
 
     def unconfine(self, why: str) -> None:
         if self.unconfined is None:
             self.unconfined = why
 
     def panel(self) -> str:
-        """panel (see the docstring): on a pull request whose shared product
-        files are all server or chat-format code (SERVER_PANEL; HTTP_PANEL
-        for the HTTP plumbing alone), the chat suite runs that panel's models
-        (npu_test plan.py PANELS) instead of one model of every family; the
-        touched families' models still run. Empty otherwise, and on every
-        other event, which keep the whole tier."""
-        if not (self.pull_request and self.run_tests and self.panel_kinds) or self.panel_block \
-                or self.devkit_everything:
+        """panel (see the docstring): on a pull request whose change reaches
+        beyond the families it names, every product test job's chat suite
+        runs a panel of small models (npu_test plan.py PANELS) instead of one
+        model of every family; the touched families' and the required models
+        still run, and the other suites keep their lists. "http" for the HTTP
+        plumbing alone (HTTP_PANEL); "server" for anything else: code no
+        family owns (the server, the chat formats, the NPU runtime, the
+        AutoModel glue), the tests and harness, speech code, or every dev-kit
+        engine rebuilt from shared code. A fault that shows on other models
+        only is the merge queue's to find: it runs the whole tier (after a
+        dev-kit swap, every swapped engine's families in full) before main
+        has the change. Empty when the change is confined to its families
+        (families_only), when its reach is not known file by file
+        (tier_block; the changed files unknown), and on every other event,
+        which keep the whole tier."""
+        if not (self.pull_request and (self.run_tests or self.devkit_families)) or self.tier_block \
+                or not (self.panel_kinds or self.devkit_everything):
             return ""
-        return "http" if self.panel_kinds == {"http"} else "server"
+        return "http" if self.panel_kinds == {"http"} and not self.devkit_everything else "server"
 
     def families_only(self) -> bool:
         """families_only (see the docstring): a pull request whose product
@@ -1749,9 +1771,13 @@ class Decision:
 
     def hipep_smoke(self) -> str:
         """hipep_smoke (see the docstring): the one small model Test Windows
-        HIPEP runs (chat and shutdown) on a pull request that reached it only
-        through shared code on its path, or empty for the whole GPU panel."""
-        if self.pull_request and self.runs_hipep() and not self.hipep_full and not self.gpu_models:
+        HIPEP runs its suites on, for a pull request or a merge queue entry
+        that reached it only through shared code on its path, or empty for the
+        whole GPU panel. Pushes to main and the nightly run the whole panel:
+        the GPU's large models are the nightly's to test, on the machines
+        that hold them, not every queue entry's."""
+        if ((self.pull_request or self.merge_group) and self.runs_hipep() and not self.hipep_full
+                and not self.gpu_models):
             return HIPEP_SMOKE_MODEL
         return ""
 
@@ -2090,7 +2116,7 @@ def add_catalog_change(d: Decision, path: str, fams: set, gpu: list,
         d.add_suites(family_suites(fams, catalog))
     if not fams and not gpu:
         d.all_suites(path)
-        d.panel_block = d.panel_block or path
+        d.tier_block = d.tier_block or path
     what = ", ".join(sorted(fams)) or ("no NPU family" if gpu else neither)
     if gpu:
         d.hipep = True
@@ -2217,12 +2243,13 @@ def devkit_from_product(path: str, engine_libs: frozenset) -> Optional[set]:
     return next((areas for rx, areas in DEVKIT_FROM_PRODUCT if rx.match(path)), None)
 
 
-def add_devkit_families(d: Decision, files: list[str], code: list[str],
-                        engines: Optional[DevkitEngines], git: Optional[Git],
-                        engine_libs: frozenset = frozenset()) -> None:
-    """d.devkit_families for the changed dev-kit files and the product files
-    that select the dll area (see devkit_families in the docstring)."""
-    everything = None  # the first path that needs every engine's families
+def devkit_wide(files: list[str], engines: Optional[DevkitEngines], git: Optional[Git]) -> tuple:
+    """The engines the changed dev-kit files touch: (the first file that
+    needs every engine's families, or None; the first of those whose reach
+    is not known, or None: engines.json unreadable or not comparable with
+    the base, a file in no dev-kit area, rather than shared code every
+    engine builds; the engines the others touch). ci_select.py calls it too."""
+    everything = unknown = None
     hit: set = set()
     for path in files:
         if not path.startswith(DEVKIT_DLL) or is_non_code(path) or DEVKIT_DLL_NO_BUILD.match(path):
@@ -2230,12 +2257,14 @@ def add_devkit_families(d: Decision, files: list[str], code: list[str],
         if path == DEVKIT_ENGINES:
             changed = devkit_engines_diff(git, engines)
             if changed is None:
-                everything = everything or f"{path} (cannot compare it with the base)"
+                unknown = unknown or f"{path} (cannot compare it with the base)"
+                everything = everything or unknown
             else:
                 hit |= changed
             continue
         if engines is None:
-            everything = everything or f"{path} ({DEVKIT_ENGINES} unreadable)"
+            unknown = unknown or f"{path} ({DEVKIT_ENGINES} unreadable)"
+            everything = everything or unknown
             continue
         owners = engines.engines_of(path)
         if owners is None:
@@ -2244,7 +2273,20 @@ def add_devkit_families(d: Decision, files: list[str], code: list[str],
             hit |= owners
     for path in files:
         if path.startswith(DEVKIT_ROOT) and not is_non_code(path) and devkit_area(path) is None:
-            everything = everything or f"{path} (in no dev-kit area)"
+            unknown = unknown or f"{path} (in no dev-kit area)"
+            everything = everything or unknown
+    return everything, unknown, hit
+
+
+def add_devkit_families(d: Decision, files: list[str], code: list[str],
+                        engines: Optional[DevkitEngines], git: Optional[Git],
+                        engine_libs: frozenset = frozenset()) -> None:
+    """d.devkit_families for the changed dev-kit files and the product files
+    that select the dll area (see devkit_families in the docstring)."""
+    # The first path that needs every engine's families; one whose reach is
+    # not known keeps the whole tier (tier_block).
+    everything, unknown, hit = devkit_wide(files, engines, git)
+    d.tier_block = d.tier_block or unknown
     for path in code:
         # The dev-kit CI rebuilds the engines (every area) but stages none.
         if not DEVKIT_CI.match(path) and "dll" in (devkit_from_product(path, engine_libs) or ()):
@@ -2562,15 +2604,16 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         # families_only: a file reaches only the families it names when its
         # suites come from those families (engine or frontend code, an engine
         # library); a test, harness or ASR file, or one no family owns, can
-        # affect any model its suites run. The catalog files are judged by
-        # their entries (add_catalog_files), oga-hipep-only code by its job.
+        # affect any model its suites run, and runs a panel on a pull request
+        # (add_panel). The catalog files are judged by their entries
+        # (add_catalog_files), oga-hipep-only code by its job.
         if path not in (MODEL_LIST, MODEL_INFO) and not (GPU_ONLY.match(path) and not (hit and hit[1])):
             if test_scoped:
                 d.unconfine(f"{path} changes tests or the harness")
-                d.panel_block = d.panel_block or path
+                add_panel(d, path)
             elif ASR_ONLY.match(path):
                 d.unconfine(f"{path} is speech code the whole ASR set tests")
-                d.panel_block = d.panel_block or path
+                add_panel(d, path)
             elif not (hit and hit[1]):
                 d.unconfine(f"{path} belongs to no model family")
                 add_panel(d, path)
@@ -2608,35 +2651,29 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     return d
 
 
-# Shared code no family owns whose models are a panel (panel): the server
-# (src/server/) and the chat formats every model's output is parsed by
-# (src/{common,include}/chat/). It branches by format and by kind of model, so
-# the panel holds one small model of each (npu_test plan.py PANELS), not the
-# pr tier's one model of every family. HTTP_PANEL: the HTTP plumbing alone,
-# which no model's format reaches, so one model. The rest of the shared code
-# (the AutoModel glue, the engines' shared units, the harness) keeps the whole
-# tier.
-SERVER_PANEL = re.compile(r"^src/(server/|(common|include)/chat/)")
+# On a pull request, a change that reaches beyond the families it names runs
+# a panel of small models in every product test job's chat suite (panel,
+# npu_test plan.py PANELS), not the pr tier's one model of every family:
+# code no family owns (the server, the chat formats every model's output is
+# parsed by, the NPU runtime, the AutoModel glue, the engines' shared
+# units), the tests and harness, speech code. The server panel holds one
+# small model of each output format and kind of model; HTTP_PANEL, the HTTP
+# plumbing alone, which no model's format reaches, runs one (http). What
+# only other models would show (a family's template, a large model's
+# buffers) is the merge queue's to find: it runs the whole tier before main
+# has the change, as pushes to main and the nightly do. The dev-kit engines
+# a change rebuilds all of (the HRX pin, a library the engines link, shared
+# engine code) are staged all the same; devkit_stage.py loads no extra model
+# for them when the jobs run a panel (--panel).
 HTTP_PANEL = re.compile(r"^src/server/(http_guard\.hpp|http_server\.hpp|error_model\.hpp"
                         r"|openai_response_id\.hpp)$")
-# The CI code that selects the tests (this file and the action that runs it):
-# its unit tests check the selection (test_changes, test_select's replay of
-# merged pull requests); the NPU run only has to show the pipeline still runs
-# end to end, which the server panel does. The harness, the plan and the
-# suites change how each model is tested, so they keep the whole tier.
-CI_SELECTION_PANEL = re.compile(r"^\.github/(script/ci/changes\.py$|actions/detect-changes/)")
 
 
 def add_panel(d: Decision, path: str) -> None:
-    """A changed product file no family owns: the panel it allows, if any
-    (SERVER_PANEL, CI_SELECTION_PANEL); otherwise it holds the whole tier
-    (panel_block)."""
-    if CI_SELECTION_PANEL.match(path):
-        d.panel_kinds.add("server")
-    elif SERVER_PANEL.match(path):
-        d.panel_kinds.add("http" if HTTP_PANEL.match(path) else "server")
-    else:
-        d.panel_block = d.panel_block or path
+    """A changed file that reaches beyond the families it names (code no
+    family owns, the tests and harness, speech code): the panel it runs,
+    http for the HTTP plumbing (HTTP_PANEL), server for anything else."""
+    d.panel_kinds.add("http" if HTTP_PANEL.match(path) else "server")
 
 
 def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_catalog_text: Optional[str],
@@ -2651,14 +2688,14 @@ def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_cat
         if git is None or not base or not head_catalog:
             d.reasons.append(f"{MODEL_LIST} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_LIST)
-            d.panel_block = d.panel_block or MODEL_LIST
+            d.tier_block = d.tier_block or MODEL_LIST
             d.reach_hipep(f"{MODEL_LIST}: its oga-hipep entries may have changed too")
         else:
             fields = catalog_fields_diff(base_text, head_catalog_text)
             if fields:
                 d.reasons.append(f"{MODEL_LIST}: {', '.join(fields)} changed, outside its model entries")
                 d.all_suites(MODEL_LIST)
-                d.panel_block = d.panel_block or MODEL_LIST  # fields every model reads
+                d.tier_block = d.tier_block or MODEL_LIST  # fields every model reads
                 d.reach_hipep(f"{MODEL_LIST}: those fields serve its oga-hipep entries too")
             add_catalog_change(d, MODEL_LIST, *catalog_diff(base, head_catalog), head_catalog,
                                "no family (top-level fields only)")
@@ -2676,7 +2713,7 @@ def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_cat
         if diff is None:
             d.reasons.append(f"{MODEL_INFO} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_INFO)
-            d.panel_block = d.panel_block or MODEL_INFO
+            d.tier_block = d.tier_block or MODEL_INFO
             d.reach_hipep(f"{MODEL_INFO}: its oga-hipep entries may have changed too")
         else:
             fams, gpu, ids = diff
@@ -2790,6 +2827,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"::error::{exc}")
         return 1
     decision.pull_request = args.event == "pull_request"
+    decision.merge_group = args.event == "merge_group"
     if args.swap_verified == "true":
         decision.skip_for_swap()
     elif git and decision.devkit_stage():
@@ -2801,6 +2839,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                                     "not one model of every other family")
         elif decision.unconfined or decision.devkit_everything:
             decision.reasons.append(f"not families_only: {decision.unconfined or 'every dev-kit engine is rebuilt'}")
+        if decision.panel():
+            decision.reasons.append(f"every product test job's chat suite runs the {decision.panel()} panel (panel), "
+                                    "not one model of every family; the merge queue runs the whole tier")
+        elif decision.tier_block:
+            decision.reasons.append(f"{decision.tier_block}: its reach is not known file by file, so the whole "
+                                    "tier runs (no panel)")
     for reason in decision.reasons:
         print(f"changes: {reason}")
     outputs = decision.outputs()

@@ -703,6 +703,9 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     linked = next((f for f in code if "dll" in matches[f].link_areas and "devkit-ci" not in matches[f].tags), None)
     if linked is not None:
         d.devkit_families = changes.every_engine_family(devkit_engines)
+        d.devkit_everything = True
+        # A dev-kit file whose reach is not known keeps the whole tier (changes.py tier_block).
+        d.tier_block = d.tier_block or changes.devkit_wide(files, devkit_engines, git)[1]
         d.reasons.append(f"{linked} (linked by the dev-kit engines): every dev-kit engine's families")
     else:
         changes.add_devkit_families(d, files, [], devkit_engines, git, engine_libs)
@@ -769,13 +772,13 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             continue
         # changes.py families_only: confined only when the file's suites come
         # from its families (not tests, the harness, speech code or no family).
-        # changes.py panel: a file no family owns allows a panel or holds the whole tier.
+        # changes.py panel: such a file runs a panel on a pull request.
         if isinstance(suites, list):
             d.unconfine(f"{path} changes tests or the harness")
-            d.panel_block = d.panel_block or path
+            changes.add_panel(d, path)
         elif "asr-full" in m.tags:
             d.unconfine(f"{path} is speech code the whole ASR set tests")
-            d.panel_block = d.panel_block or path
+            changes.add_panel(d, path)
         elif not (suites == "family" and hit and hit[1]):
             d.unconfine(f"{path} belongs to no model family")
             changes.add_panel(d, path)
@@ -884,6 +887,7 @@ class Inputs:
     repo: Path
     swap_verified: bool
     pull_request: bool = False
+    merge_group: bool = False
 
 
 def gather(args) -> Inputs:
@@ -908,12 +912,14 @@ def gather(args) -> Inputs:
             engines_text = None
     engines = changes.DevkitEngines.parse(engines_text)
     return Inputs(files, git, head_catalog, engines, changes.engine_library_files(engines, args.repo),
-                  args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request")
+                  args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request",
+                  getattr(args, "event", "") == "merge_group")
 
 
 def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
     """changes.main's event and swap handling, then the outputs."""
     decision.pull_request = inp.pull_request
+    decision.merge_group = inp.merge_group
     if inp.swap_verified:
         decision.skip_for_swap()
     elif inp.git and decision.devkit_stage():
