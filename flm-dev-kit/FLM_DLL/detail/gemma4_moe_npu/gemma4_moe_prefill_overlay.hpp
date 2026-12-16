@@ -115,8 +115,10 @@ public:
     /// \brief prepare_batch's xb: DQ_XB_ROWS the XB geometry (m <= XB_M_MAX), DQ_XB_X x in
     ///        the XB layout (implies the geometry). A job's x rows, row .. row + covered,
     ///        are then at byte row * Din * 9 / 8 of x: [Din / 256 k slices][covered / 16
-    ///        row tiles][32 k8][16 rows][exponent, 8 int8 mantissas] (xb_tile)
-    enum : unsigned { DQ_XB_ROWS = 1, DQ_XB_X = 3 };
+    ///        row tiles][32 k8][16 rows][exponent, 8 int8 mantissas] (xb_tile).
+    ///        DQ_XB_Y (a GLU run): y leaves in the same layout (Dout / 2 wide), the
+    ///        x of a DQ_XB_X run of the same jobs
+    enum : unsigned { DQ_XB_ROWS = 1, DQ_XB_X = 3, DQ_XB_Y = 5 };
     static constexpr uint32_t XB_M_MAX = 112;
     /// \brief one row of bf16 x to bfp16ebs8, the core's own rounding bit for bit:
     ///        [Din / 8][exponent, 8 int8 mantissas], Din % 32 == 0 (AVX-512)
@@ -125,6 +127,9 @@ public:
     ///        output (nullptr: a zero row), into out (4608 bytes, 64-byte aligned;
     ///        streaming stores)
     static void xb_tile(uint8_t* out, const uint8_t* const rows[16], int ks);
+    /// \brief rows 0 .. rows - 1 of a job's XB rows (at xb, covered rows, Din wide) back to
+    ///        bf16 rows (exact: a bfp16 value is a bf16)
+    static void from_xb(bf16* out, const uint8_t* xb, int covered, int Din, int rows);
     /// \brief staging buffer `index` of the batched runs, grown to at least `elems`
     ///        and kept (0 and 1 are also dequant_mm's own x / y staging)
     /// \note A new buffer is flushed once (its zero fill), so one that only the NPU

@@ -106,7 +106,10 @@ extern "C" {
                 _lock_acquire(y_prod_lock);
                 is_y_ping = !is_y_ping;
                 bf16 *y = is_y_ping ? y_ping : y_pong;
-                if (use_activation == 4) glu_chunk_aie<true>(yb + i * (8 * 64), y);
+                if (use_activation == 4) {
+                    if (rtp_activate[0] & DQ_ACT_YB) glu_chunk_aie<true, true>(yb + i * (8 * 64), y);
+                    else glu_chunk_aie<true>(yb + i * (8 * 64), y);
+                }
                 else glu_chunk_aie<false>(yb + i * (8 * 64), y);
                 _lock_release(y_cons_lock);
             }

@@ -33,6 +33,9 @@ const bool npu_timeline = std::getenv("GEMMA4_MOE_NPU_TIMELINE") != nullptr;
 // GEMMA4_MOE_XB=0: the batched experts' up_gate x as bf16 (the core converts it), not
 // converted to bfp16 by the host (gemma4_moe_prefill_overlay::DQ_XB_X)
 const bool expert_xb = !std::getenv("GEMMA4_MOE_XB") || std::atoi(std::getenv("GEMMA4_MOE_XB")) != 0;
+// GEMMA4_MOE_XBY=0 (with XB): the up_gate's GLU output as bf16, which the down's cores
+// convert, not as the down's bfp16 x straight from the up_gate's (DQ_XB_Y)
+const bool expert_xby = expert_xb && (!std::getenv("GEMMA4_MOE_XBY") || std::atoi(std::getenv("GEMMA4_MOE_XBY")) != 0);
 using host_clock = std::chrono::steady_clock;
 
 /// \brief adds the time since `t` to `acc` and moves `t` on
@@ -843,10 +846,11 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
                 const group_t& gr = groups[id / 2];
                 if (id % 2 == 0) {
                     overlay->prepare_batch(id, gr.ug, D, 2 * W, id == 0 ? first_op : overlay_t::after(overlay_t::OP_DQ),
-                                           true, expert_xb ? overlay_t::DQ_XB_X : 0u);
+                                           true, expert_xby ? overlay_t::DQ_XB_X | overlay_t::DQ_XB_Y
+                                                 : expert_xb ? overlay_t::DQ_XB_X : 0u);
                 } else {
                     overlay->prepare_batch(id, gr.dn, W, DY, overlay_t::after(overlay_t::OP_DQ), false,
-                                           expert_xb ? overlay_t::DQ_XB_ROWS : 0u);
+                                           expert_xby ? overlay_t::DQ_XB_X : expert_xb ? overlay_t::DQ_XB_ROWS : 0u);
                 }
                 prepared[id].set_value();
             } catch (...) {
@@ -980,12 +984,20 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
         for (buffer<bf16>* b : {xs[g], hs[g]})   // the runs leave them unsynced
             b->sync_from_device();
         double dot = 0, na = 0, nb = 0;
-        std::vector<bf16> ref, f, xg;
+        std::vector<bf16> ref, f, xg, hg;
         for (int j = gr.j0; j < gr.j1; j++) {
             const job_t& job = jobs[j];
             const size_t n = job.n;
             const bf16* got;
             size_t cols, ld;
+            // XBY: hs[g] holds the job's hidden rows as the down's bfp16 x
+            const bf16* hrows = hs[g]->data() + (size_t)job.row * W;
+            if (expert_xby) {
+                hg.resize(n * W);
+                overlay_t::from_xb(hg.data(), reinterpret_cast<const uint8_t*>(hs[g]->data()) + (size_t)job.row * W * 9 / 8,
+                                   overlay_t::dq_rows(job.n, true), W, job.n);
+                hrows = hg.data();
+            }
             if (up) {
                 f.resize(n * 2 * W);
                 if (expert_xb) {   // xs[g] holds bfp16 rows: the bf16 ones from xn
@@ -997,10 +1009,10 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
                 ref.resize(n * W);
                 gelu_glu(ref.data(), f.data(), job.n, W, piece);
                 cols = ld = W;
-                got = hs[g]->data() + (size_t)job.row * W;
+                got = hrows;
             } else {
                 ref.resize(n * D);
-                dequant_mm(ref.data(), job.dn, hs[g]->data() + (size_t)job.row * W, job.n);
+                dequant_mm(ref.data(), job.dn, hrows, job.n);
                 cols = D;
                 ld = DY;
                 got = xs[g]->data() + (size_t)job.row * DY;
