@@ -780,6 +780,19 @@ class HipepSmoke(unittest.TestCase):
                 self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
         self.assertFalse(changes.gpu_suite_test("src/server/rest_handler.cpp"))
 
+    def test_the_code_that_picks_the_panel_runs_it(self):
+        # A pull request that changes the GPU panel (plan.py) or the backend registry tests that panel.
+        for path in (".github/script/npu_test/plan.py", "src/common/AutoModel/builtin_backends.cpp"):
+            with self.subTest(path=path):
+                out = self.out(path)
+                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+        # The rest of the harness runs in the smoke test itself.
+        self.assertEqual(self.out(".github/script/npu_test/harness.py")["hipep_smoke"], changes.HIPEP_SMOKE_MODEL)
+
+    def test_rerank_endpoint_tests_the_reranker(self):
+        out = self.out("src/server/rerank_handler.cpp")
+        self.assertEqual((families(out), out["suites"]), ({"qwen3-reranker"}, "rerank"))
+
     def test_no_hipep_no_smoke(self):
         out = self.out("src/lib/xrt/lfm3_npu.dll")
         self.assertEqual((out["hipep"], out["hipep_smoke"]), ("false", ""))

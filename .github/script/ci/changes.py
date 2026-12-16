@@ -1008,6 +1008,9 @@ SUBSYSTEMS = (
     # An oga-hipep header that the qwen3.5 and minicpm-v-4.7 frontends include in every package.
     ("header the qwen3.5 and minicpm-v-4.7 frontends include", r"src/include/oga/oga_vision\.hpp$",
      ("qwen3.5", "minicpm-v-4.7")),
+    # /v1/rerank dispatches to Qwen3_Reranker alone; with no family it ran the
+    # rerank suite on nothing (its pr list is empty).
+    ("rerank endpoint", r"src/server/rerank_handler\.cpp$", ("qwen3-reranker",)),
 )
 
 # The oga-hipep backend, in the Windows XRT package only, runs on the GPU the
@@ -1047,13 +1050,22 @@ GPU_ONLY_SUITES = {"shutdown"}
 # so it no longer runs HIPEP just because it runs every NPU suite.
 #
 # On a pull request that reaches HIPEP through this shared code alone, the
-# job is a smoke test (hipep_smoke): one small model, HIPEP_SMOKE_MODEL, in
-# chat and shutdown, which shows the package still loads hip-ep, serves a
-# chat and ends. That code does not branch by GPU model, and the large
-# models' load alone takes most of the job's ~20 min. The backend, a GPU
-# family's frontend, its suites' tests and its catalog entries still run the
-# whole GPU panel, and so do pushes, the merge queue and the nightly.
-HIPEP_SMOKE_MODEL = "gemma3-oga-hipep:4b"
+# job is a smoke test (hipep_smoke): its suites (chat, api, shutdown) on one
+# small model, HIPEP_SMOKE_MODEL, instead of the GPU panel's large ones. That
+# code does not branch by GPU model, and the panel's time is its models' api
+# runs. MiniCPM-V 4.7 1B (3.2 GB, cached on the npu-runners) has tools,
+# reasoning, the thinking switch and pictures, so it also reaches the oga
+# branches of the shared code (the server's, builtin_backends' chat batch),
+# about 5 min. The backend, a GPU family's frontend, its suites' tests, its
+# catalog entries and the code that picks the panel (HIPEP_PANEL_CODE) still
+# run the whole GPU panel, and so do pushes, the merge queue and the nightly.
+HIPEP_SMOKE_MODEL = "minicpm-v-4.7-oga-hipep:1b"
+# Shared code on that path that decides the GPU panel itself: the plan that
+# picks its models (npu_test plan.py: PR_GPU, BACKEND_SUITES) and the backend
+# registry (builtin_backends.cpp). A change there runs the whole panel, so
+# the pull request that changes the panel tests it. The rest of the harness
+# (harness.py, run.py, the npu-test action) runs in the smoke test too.
+HIPEP_PANEL_CODE = re.compile(r"^(\.github/script/npu_test/plan\.py|src/common/AutoModel/builtin_backends\.cpp)$")
 HIPEP_SHARED = re.compile(
     r"^(src/server/"
     r"|src/src/"
@@ -2587,7 +2599,8 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     if shared_gpu:
         more = f" and {len(shared_gpu) - 1} more" if len(shared_gpu) > 1 else ""
         d.reach_hipep(f"{shared_gpu[0]}{more}: shared code or CI on the oga-hipep path (HIPEP_SHARED), "
-                      "which Test Windows HIPEP tests", full=False)
+                      "which Test Windows HIPEP tests",
+                      full=any(HIPEP_PANEL_CODE.match(f) for f in shared_gpu))
 
     add_catalog_files(d, code, git, head_catalog_text, head_catalog)
     drop_unlisted_families(d, head_catalog)
