@@ -121,10 +121,12 @@ void _Q4_K_bfp16_relaid(
         auto blks = aie::interleave_unzip(q_bytes.template extract<LANES>(0),
                                           q_bytes.template extract<LANES>(1),
                                           MM_BLK);
-        return std::make_pair(_q4_biased_bf16(blks.first,  bias_bytes),
-                              _q4_biased_bf16(blks.second, bias_bytes));
+        return std::make_pair(_q4_biased_bf16(aie::transpose(blks.first, MM_BLK, MM_BLK),  bias_bytes),
+                              _q4_biased_bf16(aie::transpose(blks.second, MM_BLK, MM_BLK), bias_bytes));
     };
 
+    AIE_PREPARE_FOR_PIPELINING
+    AIE_LOOP_RANGE(GROUPS_PER_ROW, GROUPS_PER_ROW)
     for (int sub_chunk = 0; sub_chunk < GROUPS_PER_ROW; sub_chunk++) {
         // group g = 4 h + a sits at [h][t][a], and this core's t is fixed, so
         // h = g / 4 steps by (2 halves x 4 x CORE_ROWS) and a = g % 4 by CORE_ROWS
@@ -150,7 +152,9 @@ void _Q4_K_bfp16_relaid(
         auto splat_rows = [](aie::vector<bf16, CORE_ROWS> v) {
             aie::vector<bf16, 2 * CORE_ROWS> v32 = aie::concat(v, v);
             aie::vector<bf16, LANES> v64 = aie::concat(v32, v32);
-            return aie::interleave_unzip(v64, v64, MM_BLK);
+            auto p = aie::interleave_unzip(v64, v64, MM_BLK);
+            // n-major tiles: lane 8 n + k carries row n
+            return std::make_pair(aie::transpose(p.first, MM_BLK, MM_BLK), aie::transpose(p.second, MM_BLK, MM_BLK));
         };
         auto scale_vec = splat_rows(a_scales);
 
@@ -171,25 +175,26 @@ void _Q4_K_bfp16_relaid(
                         const aie::vector<bf16, LANES>& scale) {
             // w = S' s'_j (128 + q) + (M' m'_j - 128 S' s'_j), to bf16, transposed, to bfp16
             aie::vector<bf16, LANES> w = aie::mac(base, q, scale).template to_vector<bf16>();
-            w_out << ::to_v64bfp16ebs8(aie::accum<accfloat, LANES>(aie::transpose(w, 8, 8)));
+            w_out << ::to_v64bfp16ebs8(aie::accum<accfloat, LANES>(w));
         };
 
-        AIE_PREPARE_FOR_PIPELINING
-        AIE_LOOP_RANGE( CHUNKS_PER_GROUP, CHUNKS_PER_GROUP )
-        for (int chunk = 0; chunk < CHUNKS_PER_GROUP; chunk++) {
-            // columns 0..7 (k block 2 chunk), then 8..15 (k block 2 chunk + 1);
-            // per k block the low n block, then the high one
-            auto qa = load_tile_pair();
-            auto qb = load_tile_pair();
-            emit(base_lo, qa.first,  scale_lo);
-            emit(base_hi, qa.second, scale_hi);
-            emit(base_lo, qb.first,  scale_lo);
-            emit(base_hi, qb.second, scale_hi);
-
-            // step over the partner core's chunk of the same 16 columns
-            // (a uint4* unit is two nibbles, so one unit is one byte)
-            it_quant += CHUNK_BYTES;
-        }
+        // both chunks of the group, unrolled: columns 0..7 / 8..15 of each chunk, per k block
+        // the low n block, then the high one; after each chunk step over the partner core's
+        // chunk of the same 16 columns (a uint4* unit is two nibbles, so one unit is one byte)
+        auto qa = load_tile_pair();
+        auto qb = load_tile_pair();
+        it_quant += CHUNK_BYTES;
+        auto qc = load_tile_pair();
+        auto qd = load_tile_pair();
+        it_quant += CHUNK_BYTES;
+        emit(base_lo, qa.first,  scale_lo);
+        emit(base_hi, qa.second, scale_hi);
+        emit(base_lo, qb.first,  scale_lo);
+        emit(base_hi, qb.second, scale_hi);
+        emit(base_lo, qc.first,  scale_lo);
+        emit(base_hi, qc.second, scale_hi);
+        emit(base_lo, qd.first,  scale_lo);
+        emit(base_hi, qd.second, scale_hi);
     } // end of sub_chunk
 }
 
