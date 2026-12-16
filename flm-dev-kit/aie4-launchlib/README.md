@@ -20,9 +20,14 @@ npu_utils program model on top of it, the ops, and the Qwen3.5-2B / 4B engine.
 
 The git history of these files came with them: `git log -- flm-dev-kit/aie4-launchlib`.
 
-**Nothing compiled is in git.** The op packages, the images and the engine library are
-build output (`build/`, ignored). `make copy` makes the images and puts them into this
-FastFlowLM checkout.
+**Nothing compiled is in git, here or in FastFlowLM.** The op packages, the images and
+the engine library are build output (`build/`, ignored). `make copy` makes the images and
+puts them into this FastFlowLM checkout, and `make install` the engine library; git ignores
+both there too (`.gitignore`). The packages get theirs from CI: Build and Test's
+`devkit-aie4` job (`.github/workflows/devkit-aie4.yml`) builds the ops with the pinned
+public toolchain, then the engine for Linux and Windows, and every XRT package build copies
+them into `src/` before CMake runs. So a change here ships with the next package, with no
+swap commit.
 
 **FastFlowLM carries the same headers.** Every file under `include/` is also in
 FastFlowLM's `src/include`, at the same path (`npu_utils/aie4/`, `q4nx/aie4/`,
@@ -34,9 +39,9 @@ FastFlowLM's `src/include`, at the same path (`npu_utils/aie4/`, `q4nx/aie4/`,
 ## Names
 
 aie4 is the NPU generation, npu3 its device name in mlir-aie (`AIEDevice.npu3`) and
-flm's platform id. The images folders keep their `-dev04` names for now: the prebuilt
-engines in `src/lib/xrt/` look for them, so they change when those engines are rebuilt.
-flm finds what it loads by these names:
+flm's platform id. The images folders keep their `-dev04` names for now: they equal
+`src/model_list.json`'s npu3 names, and the engine has them built in (`IMAGES_<size>` in
+`qwen3_5vl_npu/Makefile`). flm finds what it loads by these names:
 
 | What | Name flm uses |
 |---|---|

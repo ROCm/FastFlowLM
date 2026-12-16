@@ -1971,12 +1971,15 @@ class Prebuilts(unittest.TestCase):
 
     def test_every_prebuilt_in_the_tree_is_mapped(self):
         """Every src/xclbins folder is some catalog entry's, and every engine
-        library in src/lib/{xrt,hrx} is in ENGINES, bar the shared units."""
+        library in src/lib/{xrt,hrx} is in ENGINES, bar the shared units.
+        The npu3 (aie4) engine and its images (src/lib/xrt/*_aie4.*,
+        src/xclbins/images/) are never committed: only a local build puts
+        them there (changes.AIE4)."""
         cat = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
         folders = changes.xclbin_folders(cat)
         xclbins = changes.REPO_ROOT / "src/xclbins"
         if xclbins.is_dir():
-            for d in sorted(p.name for p in xclbins.iterdir() if p.is_dir()):
+            for d in sorted(p.name for p in xclbins.iterdir() if p.is_dir() and p.name != "images"):
                 self.assertTrue(folders.get(d), f"src/xclbins/{d} is no catalog entry's folder")
         shared = {"q4_npu_eXpress", "gemm", "mha", "dequant", "lm_head", "aiebu", "aiebu_static"}
         for runtime in ("xrt", "hrx"):
@@ -1986,6 +1989,8 @@ class Prebuilts(unittest.TestCase):
             for f in sorted(p.name for p in lib.iterdir() if p.is_file()):
                 why, fams = changes.engine_families(f"src/lib/{runtime}/{f}", {})
                 stem = re.sub(r"^lib|\.(so|dll|lib|a)$", "", f)
+                if stem.endswith("_aie4"):
+                    continue
                 if stem in shared:
                     self.assertEqual(fams, (), f)
                 elif stem.removesuffix("_npu") != "qwen3_5_omni":

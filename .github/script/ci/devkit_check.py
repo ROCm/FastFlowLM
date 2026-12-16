@@ -61,7 +61,10 @@ Checks, each failure printed as "devkit_check: error: ..." (exit 1):
                 file in src/lib/{xrt,hrx} is lib<name>.so, <name>.dll or
                 <name>.lib of a library an engine or shared directory builds
                 (its Makefile TARGET and CMakeLists.txt add_library, which
-                must agree), and each such library ships all three in both.
+                must agree), and each such library ships all three in both;
+                an aie4 engine (aie4-launchlib/<dir>/Makefile LIB_NAME) is
+                never committed: CI builds it into the XRT packages, so a
+                local build of one is owned but none is required.
                 CATALOG_ALLOW excuses named files and alias tags, each with
                 its reason; an entry that excuses nothing is an error.
                 Pending swap: with --pending-ok (Build and Test's
@@ -534,15 +537,14 @@ CATALOG_ALLOW = {
         "the prebuilt AIE assembler the dev-kit engines and kernel hosts link, no engine library",
     "src/lib/xrt/aiebu_static.lib":
         "the prebuilt AIE assembler (Windows) the dev-kit engines link, no engine library",
-    # aie4 (npu3) engines: built by flm-dev-kit/aie4-launchlib, not FLM_DLL.
-    "src/lib/xrt/qwen3_5vl_npu_aie4.dll":
-        "the aie4 engine flm-dev-kit/aie4-launchlib/qwen3_5vl_npu builds (its Makefile/CMakeLists.txt)",
-    "src/lib/xrt/qwen3_5vl_npu_aie4.lib":
-        "the aie4 engine flm-dev-kit/aie4-launchlib/qwen3_5vl_npu builds (its Makefile/CMakeLists.txt)",
-    "src/lib/xrt/libqwen3_5vl_npu_aie4.so":
-        "the aie4 engine flm-dev-kit/aie4-launchlib/qwen3_5vl_npu builds (its Makefile/CMakeLists.txt)",
 }
 
+# The npu3 (aie4) engines: each flm-dev-kit/aie4-launchlib/<dir>/Makefile's
+# LIB_NAME. CI builds them into every XRT package (devkit-aie4.yml) and they
+# are never committed (.gitignore), so src/lib/xrt holds one only after a
+# local `make install`: rule 7 owns such a file, and never requires one.
+AIE4 = "flm-dev-kit/aie4-launchlib"
+AIE4_LIB_NAME = re.compile(r"^\s*LIB_NAME\s*[:?]?=\s*([A-Za-z0-9_]+)\s*$")
 MK_TARGET = re.compile(r"^\s*TARGET\s*[:?]?=\s*\$\((?:LIB_DIR|BUILD_DIR)\)/(?:lib)?([A-Za-z0-9_]+)\.(?:so|dll)\s*$")
 CMAKE_LIBRARY = re.compile(r"\badd_library\s*\(\s*([A-Za-z0-9_]+)\s+SHARED\b")
 
@@ -608,6 +610,21 @@ def unit_library(dll: Path, unit: str, errors: list) -> Optional[str]:
                       f"different libraries ({', '.join(sorted(names))}): make them build one")
         return None
     return next(iter(names), None)
+
+
+def aie4_libraries(repo: Path) -> dict[str, str]:
+    """aie4 engine library -> its flm-dev-kit/aie4-launchlib dir (AIE4_LIB_NAME)."""
+    out: dict[str, str] = {}
+    for makefile in sorted((repo / AIE4).glob("*/Makefile")):
+        try:
+            lines = makefile.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            m = AIE4_LIB_NAME.match(line.split("#", 1)[0])
+            if m:
+                out[m.group(1)] = makefile.parent.name
+    return out
 
 
 def shipped_names(lib: str) -> tuple[str, ...]:
@@ -725,6 +742,8 @@ def check_catalog(repo: Path, catalog: dict, assignment: dict, engines: dict,
         if lib:
             libs[lib] = d
     owned = {f: lib for lib in libs for f in shipped_names(lib)}
+    # a local build of an aie4 engine (AIE4): owned, never required
+    owned.update({f: lib for lib in aie4_libraries(repo) for f in shipped_names(lib)})
     count = 0
     for rt in SHIPPED_RUNTIMES:
         lib_dir = repo / "src" / "lib" / rt

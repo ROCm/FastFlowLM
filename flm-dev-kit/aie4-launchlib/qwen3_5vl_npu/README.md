@@ -125,7 +125,9 @@ fc2 (mm), residual (host); merger LayerNorm (host), fc1 + GELU, fc2
 
 The toolchain (Linux only): `../MLIR_AIE_SETUP.md` (public mlir-aie `main` + Peano
 wheels, `~/setup.sh`). Nothing compiled is in git: `make copy` makes the op packages
-in `../build/qwen3_5vl_npu/ops/` and copies the programs into FastFlowLM.
+in `../build/qwen3_5vl_npu/ops/` and copies the programs into FastFlowLM (where git
+ignores them). The packages get the library and the images from CI, built from this
+folder by Build and Test's `devkit-aie4` job (`.github/workflows/devkit-aie4.yml`).
 
 Linux:
 

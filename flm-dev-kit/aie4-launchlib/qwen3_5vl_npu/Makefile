@@ -19,7 +19,9 @@
 #   make flm_test   Linux: test/test_flm (the library as FLM drives it), FLM_TEST="gen|prefill|state|grow|multiturn|image"
 #   make load_test  Linux: test/test_load (loaded as flm loads it, after the aie2p library)
 #
-# Nothing compiled is committed: the op packages and images live in build/ only.
+# Nothing compiled is committed, here or in FastFlowLM (its .gitignore): the packages
+# get the library and images from CI (.github/workflows/devkit-aie4.yml, which runs
+# `make ops`, `make images` and `make all` / CMakeLists.txt).
 # An op package is its programs (<op>/<program>/) and include/ (<op>_seq.hpp and the
 # generated <program>_params.hpp). A header that does not match its programs hangs the
 # NPU or returns NaN, so the engine is always built against the headers of the same
@@ -34,7 +36,7 @@
 # xrt_coreutil.lib (xrtNPUfromDLL). launchlib writes the ELF itself (no aiebu).
 
 # FastFlowLM's names for this engine (flm looks for these). The images names keep
-# -dev04 until the other prebuilt engines move too: they equal model_list's "name".
+# -dev04 for now: they equal model_list's npu3 "name".
 LIB_NAME := qwen3_5vl_npu_aie4
 IMAGES_2b := Qwen3.5-2B-dev04
 IMAGES_4b := Qwen3.5-4B-dev04
@@ -108,12 +110,17 @@ else
 OBJ := o
 TARGET := $(BUILD_DIR)/lib$(LIB_NAME).so
 FINAL_TARGET := $(FINAL_LIB_DIR)/lib$(LIB_NAME).so
-XRT_DIR ?= /opt/xilinx/xrt
-# libq4_npu_eXpress.so: FLM_DLL's q4nx unit (make -C ../../FLM_DLL/detail/q4nx)
+# FLM_MARCH (the AVX-512 set every FLM engine builds with, never -march=native,
+# so a library built on a CI runner runs on any Ryzen AI host) and XRT_ROOT
+# (/opt/xilinx/xrt, else the distribution's /usr)
+include $(FLM_DLL)/flags.mk
+XRT_DIR ?= $(XRT_ROOT)
+# libq4_npu_eXpress.so: FLM_DLL's q4nx unit (make -C ../../FLM_DLL/detail/q4nx),
+# or the one FastFlowLM ships (Q4NX_LIB_DIR=<FastFlowLM>/src/lib/xrt)
 Q4NX_LIB_DIR ?= $(FLM_DLL)/build/lib
 
 CXX := $(FLM_CXX)
-CXX_FLAGS := -std=c++20 -fPIC -O2 -march=native -fopenmp -Wall -Wno-deprecated-declarations
+CXX_FLAGS := -std=c++20 -fPIC -O2 $(FLM_MARCH) -fopenmp -Wall -Wno-deprecated-declarations
 CXX_FLAGS += -I$(XRT_DIR)/include $(ENGINE_INC)
 CXX_FLAGS += -ffile-prefix-map=$(FLM_REPO)/=
 COMPILE = $(CXX) $(CXX_FLAGS) -c -o $@

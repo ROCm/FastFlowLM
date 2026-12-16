@@ -357,6 +357,7 @@ def context(event: str, live=None, outputs: dict | None = None, gate: str | None
         "devkit-stage": {"result": "skipped", "outputs": {}},
         "devkit-engines": {"result": "skipped", "outputs": {}},
         "devkit-xclbins": {"result": "skipped", "outputs": {}},
+        "devkit-aie4": {"result": "success", "outputs": {}},
     })
     var = dict(variables or {})
     if live is not None:

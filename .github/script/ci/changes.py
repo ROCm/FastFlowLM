@@ -333,6 +333,11 @@ DEVKIT_AREAS = (
 
 ALL_DEVKIT_AREAS = frozenset(area for area, _ in DEVKIT_AREAS)
 
+# The npu3 (aie4) engine's sources: in flm-dev-kit/, but in no dev-kit area.
+# No dev-kit job builds them: every XRT package build does (devkit-aie4.yml),
+# so they are product files, BUILD_ONLY.
+AIE4 = "flm-dev-kit/aie4-launchlib/"
+
 # Areas that build from another area's files, beyond the one their prefix
 # selects: dev-kit path pattern -> the extra areas it selects.
 DEVKIT_ALSO = (
@@ -626,8 +631,12 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
 # copies) have install tests of their own, on the weekly run and a release
 # when FLM_INSTALL_TESTS is set, and every MSI a run builds gets the hosted
 # MSI smoke test (msi_smoke.py); the licence texts ship beside the binary.
+# The npu3 (aie4) engine too (AIE4): every XRT package builds it from
+# flm-dev-kit/aie4-launchlib (devkit-aie4.yml), and no runner has npu3.
 BUILD_ONLY = re.compile(
     r"^(debian/"
+    r"|flm-dev-kit/aie4-launchlib/"
+    r"|\.github/workflows/devkit-aie4\.yml$"
     r"|src/wix/"
     r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
     r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
@@ -2167,7 +2176,8 @@ def add_devkit_families(d: Decision, files: list[str], code: list[str],
         else:
             hit |= owners
     for path in files:
-        if path.startswith(DEVKIT_ROOT) and not is_non_code(path) and devkit_area(path) is None:
+        if (path.startswith(DEVKIT_ROOT) and not path.startswith(AIE4) and not is_non_code(path)
+                and devkit_area(path) is None):
             everything = everything or f"{path} (in no dev-kit area)"
     for path in code:
         # The dev-kit CI rebuilds the engines (every area) but stages none.
@@ -2361,7 +2371,8 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.reasons.append(f"{no_bitstream[0]}{f' and {len(no_bitstream) - 1} more' if len(no_bitstream) > 1 else ''}"
                          ": kernel host program or route viewer, which no bitstream build reads "
                          "(XCLBIN_NO_BITSTREAM): no dev-kit area; devkit-static only")
-    devkit = [f for f in files if (f.startswith(DEVKIT_ROOT) or devkit_only_areas(f) is not None)
+    devkit = [f for f in files if ((f.startswith(DEVKIT_ROOT) and not f.startswith(AIE4))
+                                   or devkit_only_areas(f) is not None)
               and not is_non_code(f) and f not in no_bitstream]
     for path in devkit:
         only = devkit_only_areas(path)

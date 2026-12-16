@@ -34,6 +34,13 @@ on:
           the checkout before building, so the package is built from them.
         type: boolean
         default: false
+      devkit-aie4:
+        description: >
+          Copy this run's npu3 (aie4) engine and images (artifact
+          devkit-aie4-lin-xrt, devkit-aie4.yml) into src/ before building
+          the XRT and Source variants. Without it they ship no aie4 engine.
+        type: boolean
+        default: false
       deb-distros:
         description: >
           "all" builds the .debs for every distribution they ship for;
@@ -176,6 +183,17 @@ jobs:
         uses: ./.github/actions/devkit-stage-apply
         with:
           artifact: devkit-stage-lin-${{ startsWith(matrix.variant, 'HRX-') && 'hrx' || 'xrt' }}
+
+      # The npu3 (aie4) engine and its images, built by this run from
+      # flm-dev-kit/aie4-launchlib (devkit-aie4.yml) and never committed:
+      # src/lib/xrt/libqwen3_5vl_npu_aie4.so and src/xclbins/images/, which
+      # CMake installs. XRT only.
+      - name: Add the aie4 engine
+        if: inputs.devkit-aie4 && !startsWith(matrix.variant, 'HRX-')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devkit-aie4-lin-xrt
+          path: src
 
       - name: Build
         id: build

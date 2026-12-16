@@ -1,7 +1,0 @@
-# config/2b/dqmm.toml -- the dqmm numbers of Qwen3.5-2B (alpha | beta runs on mm).
-# make copy builds the op dqmm with this file.
-
-K_PAD = 512
-X_K = 4096
-X_ROWS = 128
-STREAM_ROWS = 256

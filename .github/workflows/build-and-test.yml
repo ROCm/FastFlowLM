@@ -1254,16 +1254,37 @@ jobs:
           echo "NPU tests approved for ${GITHUB_EVENT_NAME} on ${GITHUB_REF}
           (pull request author ${PR_AUTHOR:-none}), run triggered by ${ACTOR}."
 
+  # ── npu3 (aie4) engine ───────────────────────────────────────────────────
+  # The npu3 engine and images every XRT package ships, built from
+  # flm-dev-kit/aie4-launchlib by this run (devkit-aie4.yml): the ops on
+  # Linux with the public AIE toolchain (cached by their sources), then the
+  # engine for Linux and Windows. Never committed, so never swapped: no
+  # aie4 file is in src/. It runs whenever an XRT package is built (the
+  # union of their conditions, without reuse-run: the .debs build then
+  # too), and the XRT builds wait for it and need it to pass. packages:
+  # read pulls the build-environment container.
+  devkit-aie4:
+    needs: changes
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success'
+      && (needs.changes.outputs.run == 'true'
+          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')) }}
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/devkit-aie4.yml
+
   # ── Linux builds ─────────────────────────────────────────────────────────
 
   build-lin-xrt-portable:
     name: Linux XRT portable
-    needs: [changes, devkit-stage]
+    needs: [changes, devkit-stage, devkit-aie4]
     # Also for a dev-kit-only change that stages files (devkit-stage). Waits
     # for devkit-stage, which runs only then; skipped, it holds nothing up.
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
+      && needs.devkit-aie4.result == 'success'
       && (needs.changes.outputs.run == 'true'
           || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
       && needs.changes.outputs.reuse-run == '' }}
@@ -1274,6 +1295,7 @@ jobs:
     with:
       variants: XRT-portable
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
+      devkit-aie4: true
 
   build-lin-hrx-portable:
     name: Linux HRX portable
@@ -1302,10 +1324,11 @@ jobs:
   # would ship after the swap.
   build-lin-source-portable:
     name: Linux models-from-source portable
-    needs: [changes, devkit-stage]
+    needs: [changes, devkit-stage, devkit-aie4]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
+      && needs.devkit-aie4.result == 'success'
       && needs.changes.outputs.run == 'true' && needs.changes.outputs.source == 'true' && !inputs.release }}
     permissions:
       contents: read
@@ -1314,6 +1337,7 @@ jobs:
     with:
       variants: Source-portable
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
+      devkit-aie4: true
 
   # The .debs: for every distribution on the weekly run, a release and a
   # dispatch with tier install; for Ubuntu 24.04 on pushes, the nightly and
@@ -1322,10 +1346,11 @@ jobs:
   # distribution's (deb-distros).
   build-lin-xrt-deb:
     name: Linux XRT .deb
-    needs: [changes, devkit-stage]
+    needs: [changes, devkit-stage, devkit-aie4]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
+      && needs.devkit-aie4.result == 'success'
       && needs.changes.outputs.run == 'true' && needs.changes.outputs.deb != 'none' }}
     permissions:
       contents: read
@@ -1335,6 +1360,7 @@ jobs:
       variants: XRT-deb
       deb-distros: ${{ needs.changes.outputs.deb }}
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
+      devkit-aie4: true
 
   build-lin-hrx-deb:
     name: Linux HRX .deb
@@ -1356,11 +1382,12 @@ jobs:
 
   build-win-xrt:
     name: Windows XRT
-    needs: [changes, devkit-stage]
+    needs: [changes, devkit-stage, devkit-aie4]
     # Also for a dev-kit-only change that stages files (as Linux XRT portable).
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
+      && needs.devkit-aie4.result == 'success'
       && (needs.changes.outputs.run == 'true'
           || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
       && needs.changes.outputs.reuse-run == '' }}
@@ -1370,6 +1397,7 @@ jobs:
       # Not when built only for a dev-kit-only change: nothing installs it then.
       msi: ${{ needs.changes.outputs.run == 'true' }}
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
+      devkit-aie4: true
 
   build-win-hrx:
     name: Windows HRX
@@ -1389,16 +1417,18 @@ jobs:
 
   build-win-source:
     name: Windows models-from-source
-    needs: [changes, devkit-stage]
+    needs: [changes, devkit-stage, devkit-aie4]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
       && (needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')
+      && needs.devkit-aie4.result == 'success'
       && needs.changes.outputs.run == 'true' && needs.changes.outputs.source == 'true' && !inputs.release }}
     uses: ./.github/workflows/win-build.yml
     with:
       variants: Source
       msi: false
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
+      devkit-aie4: true
 
   # ── Model extensions ─────────────────────────────────────────────────────
   # The Gemma4-open bundles build against the SDK in their package once it
@@ -2585,6 +2615,7 @@ jobs:
       - install-win-msi
       - msi-smoke
       - devkit-stage
+      - devkit-aie4
       - devkit-bench
       - devkit-bench-nightly
     if: always()
@@ -2623,6 +2654,7 @@ jobs:
         id: verdict
         env:
           XRT: >-
+            ${{ needs.devkit-aie4.result }}
             ${{ needs.build-lin-xrt-portable.result }} ${{ needs.build-lin-xrt-deb.result }}
             ${{ needs.build-win-xrt.result }}
             ${{ needs.test-lin-xrt-portable.result }} ${{ needs.test-win-xrt.result }}

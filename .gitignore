@@ -10,3 +10,11 @@ _site
 
 # CI compiler and download caches (actions/cache restores them here)
 .ci-cache/
+
+# The npu3 (aie4) engine and images: CI builds them from flm-dev-kit/aie4-launchlib
+# into every XRT package (devkit-aie4.yml); `make install` there puts a local
+# build here. Never committed.
+src/lib/xrt/*_aie4.dll
+src/lib/xrt/*_aie4.lib
+src/lib/xrt/lib*_aie4.so
+src/xclbins/images/

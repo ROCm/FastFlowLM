@@ -126,10 +126,13 @@ rules:
              "src/{home_install.sh,update_qwen35.sh,WinSetup.ps1,CMakeSettings.json}", "src/inno/{flm.iss,terms.txt}"],
      impact: outside}
 
-  # Package and installer inputs no test observes (changes.py BUILD_ONLY).
+  # Package and installer inputs no test observes (changes.py BUILD_ONLY),
+  # and the npu3 (aie4) engine every XRT package builds (changes.py AIE4,
+  # devkit-aie4.yml): no runner has npu3.
   - {paths: ["debian/**", "src/wix/**", "src/inno/{get_files.bat,logo.ico,terms.rtf}",
              "{LICENSE_BINARY,LICENSE_RUNTIME,THIRD_PARTY_NOTICES}.txt", ".github/actions/{win-msi,remove-package}/**",
-             ".github/script/ci/{check_no_copyleft_libs.sh,msi_smoke.py}"], impact: packaging}
+             ".github/script/ci/{check_no_copyleft_libs.sh,msi_smoke.py}",
+             "flm-dev-kit/aie4-launchlib/**", ".github/workflows/devkit-aie4.yml"], impact: packaging}
 
   # CI that Build and Test runs (what changes.py's build_and_test_closure
   # finds today, written out).
@@ -256,9 +259,6 @@ rules:
   - {paths: ["flm-dev-kit/FLM_Q4NX_Converter/**"], impact: devkit-area, areas: [converter]}
   - {paths: ["flm-dev-kit/FLM_Pybind/**"], impact: devkit-area, areas: [pybind]}
   - {paths: ["flm-dev-kit/aie2p-launchlib/**"], impact: devkit-area, areas: [launchlib]}
-  # As changes.py decides a dev-kit directory it has no unit for (every area).
-  # No CI job builds aie4 itself (its own toolchain, npu3 silicon).
-  - {paths: ["flm-dev-kit/aie4-launchlib/**"], impact: devkit-area}
   # No rule for the rest of flm-dev-kit/: a new top-level directory there
   # needs one (changes.py builds every area for it).
 

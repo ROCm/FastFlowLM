@@ -1,0 +1,268 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: Dev-kit aie4 engines
+
+# Builds what the XRT packages ship for npu3 (aie4) from
+# flm-dev-kit/aie4-launchlib, on GitHub-hosted runners. Nothing of it is
+# committed: no aie4 library or image is in src/, and every package gets the
+# ones its own run built, from the same commit.
+#
+#   ops      Linux. The public mlir-aie and Peano wheels (pinned below, as
+#            aie4-launchlib/MLIR_AIE_SETUP.md), then `make ops` of
+#            qwen3_5vl_npu: its op packages (programs and their headers).
+#            Uploads devkit-aie4-ops (the headers, for the engine builds)
+#            and devkit-aie4-images (each size's programs, the folders flm
+#            looks for). The ops are cached by their sources and the
+#            toolchain pin: a run whose aie4 sources did not change installs
+#            no toolchain and compiles nothing.
+#   lin-xrt  libqwen3_5vl_npu_aie4.so (the Makefile), in the
+#            build-environment container the Linux packages build in.
+#            Uploads devkit-aie4-lin-xrt.
+#   win-xrt  qwen3_5vl_npu_aie4.dll and .lib (CMakeLists.txt) against the
+#            C:\dev XRT the Windows engines use. Uploads devkit-aie4-win-xrt.
+#
+# devkit-aie4-<lin|win>-xrt hold the files at their paths under src/
+# (lib/xrt/<library>, xclbins/images/<folder>/...): lin-build.yml and
+# win-build.yml download one into src/ before CMake runs (input
+# devkit-aie4). The headers and the images always come from the same
+# `make ops`: a header that does not match its programs hangs the NPU.
+#
+# Build and Test (build-and-test.yml) calls this whenever it builds an XRT
+# package; the XRT builds wait for it. HRX packages have no aie4 engine.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # The tested toolchain (aie4-launchlib/MLIR_AIE_SETUP.md, section 2): the
+  # nightly mlir-aie wheel of main at d3a1786 and the Peano that commit pins.
+  # cp312: the Python of ubuntu-24.04. The nightly releases keep only recent
+  # wheels: when these are gone, move the pin (and test it) as that file says.
+  MLIR_AIE_WHEEL: mlir_aie-1.5.1.dev17+gd3a1786-cp312-cp312-manylinux_2_35_x86_64.whl
+  MLIR_AIE_URL: https://github.com/Xilinx/mlir-aie/releases/download/latest-wheels-5/mlir_aie-1.5.1.dev17%2Bgd3a1786-cp312-cp312-manylinux_2_35_x86_64.whl
+  MLIR_AIE_SHA256: 2a8fd6ce6232e95c51328566c05a6f8aaf8aba6389b333074c398874acee8f5c
+  LLVM_AIE_WHEEL: llvm_aie-22.0.0.2026120701+1ebbbcbd-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+  LLVM_AIE_URL: https://github.com/Xilinx/llvm-aie/releases/download/nightly/llvm_aie-22.0.0.2026120701%2B1ebbbcbd-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+  LLVM_AIE_SHA256: 859255d7a0ebeda6322d87986bbe08407f58a515adf330adc6530df21bbdfe8f
+  # The engine's folder, and where `make ops` puts the op packages (its OPS_BUILD).
+  ENGINE_DIR: flm-dev-kit/aie4-launchlib/qwen3_5vl_npu
+  OPS_DIR: flm-dev-kit/aie4-launchlib/build/qwen3_5vl_npu/ops
+
+jobs:
+  ops:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            flm-dev-kit/aie4-launchlib
+            flm-dev-kit/FLM_DLL
+            src/include
+
+      # FastFlowLM carries a copy of the aie4 headers in src/include: they
+      # must equal flm-dev-kit's (tools/sync_include.py).
+      - name: Check the aie4 headers in src/include
+        run: make -C "${ENGINE_DIR}" check_headers
+
+      # The op packages, by every input `make ops` reads: the ops, the launch
+      # library, the shared headers, the engine's op configs and Makefile,
+      # this workflow (the toolchain pin).
+      - name: Restore the op packages
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.OPS_DIR }}
+          key: aie4-ops-${{ hashFiles('flm-dev-kit/aie4-launchlib/std_ops/**', 'flm-dev-kit/aie4-launchlib/launchlib/**', 'flm-dev-kit/aie4-launchlib/include/**', 'flm-dev-kit/aie4-launchlib/qwen3_5vl_npu/config/**', 'flm-dev-kit/aie4-launchlib/qwen3_5vl_npu/Makefile', '.github/workflows/devkit-aie4.yml') }}
+
+      # One venv with both wheels, the aietools-shaped folder of links the
+      # std_ops Makefiles read, and the setup script the engine Makefile
+      # sources (MLIR_AIE_SETUP.md, sections 3 and 4). No XRT: nothing runs.
+      - name: Install the AIE toolchain
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tools="${RUNNER_TEMP}/aie4-toolchain"
+          mkdir -p "${tools}/wheels"
+          curl -fsSL --retry 3 -o "${tools}/wheels/${MLIR_AIE_WHEEL}" "${MLIR_AIE_URL}"
+          curl -fsSL --retry 3 -o "${tools}/wheels/${LLVM_AIE_WHEEL}" "${LLVM_AIE_URL}"
+          printf '%s  %s\n' "${MLIR_AIE_SHA256}" "${tools}/wheels/${MLIR_AIE_WHEEL}" \
+                            "${LLVM_AIE_SHA256}" "${tools}/wheels/${LLVM_AIE_WHEEL}" | sha256sum -c -
+          python3 -m venv "${tools}/venv"
+          "${tools}/venv/bin/pip" install --quiet "${tools}/wheels/${MLIR_AIE_WHEEL}" "${tools}/wheels/${LLVM_AIE_WHEEL}"
+          site=$("${tools}/venv/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+          mkdir -p "${tools}/aietools/lnx64.o/tools"
+          ln -sfn "${site}/llvm-aie" "${tools}/aietools/lnx64.o/tools/peano"
+          ln -sfn "${site}/mlir_aie/include" "${tools}/aietools/include"
+          cat > "${tools}/setup.sh" <<EOF
+          source "${tools}/venv/bin/activate"
+          export AIETOOLS_ROOT="${tools}/aietools"
+          EOF
+          source "${tools}/setup.sh"
+          aiecc --version
+          "${AIETOOLS_ROOT}/lnx64.o/tools/peano/bin/clang++" --version | head -1
+
+      # 4 compile threads a package: the runner has 4 cores.
+      - name: Build the op packages
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          AIECC_J: "4"
+        run: make -C "${ENGINE_DIR}" ops AIE_SETUP="${RUNNER_TEMP}/aie4-toolchain/setup.sh"
+
+      # Each size's programs, without the headers, in the folders flm looks
+      # for (the Makefile's IMAGES_<size>), at their paths under src/.
+      - name: Lay out the images
+        run: |
+          set -euo pipefail
+          touch "${OPS_DIR}/.stamp"
+          make -C "${ENGINE_DIR}" images FLM_IMAGES="${RUNNER_TEMP}/aie4-images/xclbins/images"
+          find "${RUNNER_TEMP}/aie4-images" -type f | wc -l
+
+      - name: Upload the op headers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: devkit-aie4-ops
+          path: ${{ env.OPS_DIR }}/*/*/pkg/*/include/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload the images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: devkit-aie4-images
+          path: ${{ runner.temp }}/aie4-images/
+          retention-days: 7
+          if-no-files-found: error
+
+  lin-xrt:
+    needs: ops
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    # Steps in a container default to sh (dash), which has no pipefail.
+    defaults:
+      run:
+        shell: bash
+    container:
+      # The image lin-build.yml builds the Ubuntu 24.04 packages in.
+      image: ghcr.io/rocm/fastflowlm/build-environment:ubuntu24.04
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      # The image's default user is unprivileged; the workspace mounts need root.
+      options: --user root
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the op headers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devkit-aie4-ops
+          path: ${{ env.OPS_DIR }}
+
+      # g++-13 and the distribution's XRT (/usr), as the FLM_DLL engines
+      # (devkit-build-lib-lin). Linked against the libq4_npu_eXpress.so the
+      # package ships beside it. The upload drops the hidden .stamp that says
+      # the ops are built.
+      - name: Build the engine
+        env:
+          XRT_ROOT: /usr
+        run: |
+          set -euo pipefail
+          g++-13 --version | head -1
+          touch "${OPS_DIR}/.stamp"
+          make -C "${ENGINE_DIR}" all -j4 FLM_CXX=g++-13 Q4NX_LIB_DIR="${GITHUB_WORKSPACE}/src/lib/xrt"
+          out="${RUNNER_TEMP}/aie4-lin"
+          mkdir -p "${out}/lib/xrt"
+          cp flm-dev-kit/aie4-launchlib/build/lib/libqwen3_5vl_npu_aie4.so "${out}/lib/xrt/"
+          readelf -d "${out}/lib/xrt/libqwen3_5vl_npu_aie4.so" | grep -E 'NEEDED|RUNPATH|RPATH'
+
+      - name: Download the images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devkit-aie4-images
+          path: ${{ runner.temp }}/aie4-lin
+
+      - name: Upload the Linux files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: devkit-aie4-lin-xrt
+          path: ${{ runner.temp }}/aie4-lin/
+          retention-days: 7
+          if-no-files-found: error
+
+  win-xrt:
+    needs: ops
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The C:\dev layout (XRT headers, xrt_coreutil.lib) and its cache, as
+      # devkit-build-lib-win restores them.
+      - name: Restore build dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: C:\dev
+          key: windows-deps-${{ hashFiles('.github/script/ci/setup_windows_deps.ps1', '.github/windows-deps/**') }}
+
+      - name: Set up build dependencies
+        shell: powershell
+        run: .github\script\ci\setup_windows_deps.ps1
+
+      - name: Download the op headers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devkit-aie4-ops
+          path: ${{ env.OPS_DIR }}
+
+      # CMakeLists.txt reads the op headers from OPS_DIR (its QWEN3_5VL_OPS_DIR
+      # default) and writes the library to aie4-launchlib/build/lib.
+      - name: Build the engine
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $build = Join-Path $env:RUNNER_TEMP "aie4-msvc"
+          cmake -S $env:ENGINE_DIR -B $build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP "aie4-win\lib\xrt"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          foreach ($ext in "dll", "lib") {
+            Copy-Item "flm-dev-kit\aie4-launchlib\build\lib\qwen3_5vl_npu_aie4.$ext" $out
+          }
+          Get-ChildItem $out
+
+      - name: Download the images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devkit-aie4-images
+          path: ${{ runner.temp }}/aie4-win
+
+      - name: Upload the Windows files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: devkit-aie4-win-xrt
+          path: ${{ runner.temp }}/aie4-win/
+          retention-days: 7
+          if-no-files-found: error

@@ -1272,7 +1272,8 @@ class Wiring(unittest.TestCase):
         self.assertIn("assemble", xclbins)
         for job in ("build-lin-xrt-portable", "build-lin-hrx-deb", "build-win-xrt", "build-win-source"):
             with self.subTest(job=job):
-                self.assertIn("    needs: [changes, devkit-stage]", jobs[job])
+                # the XRT builds also wait for the npu3 engine (devkit-aie4)
+                self.assertRegex(jobs[job], r"    needs: \[changes, devkit-stage(, devkit-aie4)?\]\n")
                 self.assertIn("(needs.devkit-stage.result == 'success' || needs.devkit-stage.result == 'skipped')",
                               jobs[job])
                 self.assertIn("devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}", jobs[job])

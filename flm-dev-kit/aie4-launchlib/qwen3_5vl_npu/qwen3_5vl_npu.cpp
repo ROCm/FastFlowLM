@@ -94,6 +94,7 @@ std::string find_package(const char *images_name) {
 struct qwen3_5vl_npu::Impl {
   std::unique_ptr<qwen3_5vl_engine> engine; // the size config.json names
   std::unique_ptr<qwen3_5vl_saved_state> checkpoint;
+  std::string weights_path; // <model folder>/model.q4nx, the file Q4NX opens
 };
 
 // -- the FLM-facing class ----------------------------------------------------------
@@ -112,13 +113,14 @@ qwen3_5vl_npu::qwen3_5vl_npu(LM_Config config, xrt::device *device, int MAX_L) {
   if ((int)QWEN3_5_PATCH_SIZE != qwen3_5vl_spec::vision::patch_size ||
       (int)QWEN3_5_MERGE_SIZE != qwen3_5vl_spec::vision::spatial_merge_size)
     header_print("WARNING", "config.json vision_config has no QWEN3_5_* preprocessing keys: images will not work");
-  _impl = new Impl{std::move(engine), nullptr};
+  _impl = new Impl{std::move(engine), nullptr, config.model_path + "/model.q4nx"};
 }
 
 qwen3_5vl_npu::~qwen3_5vl_npu() { delete _impl; }
 
-void qwen3_5vl_npu::load_weights(Q4NX &q4nx) {
-  _impl->engine->load_weights(q4nx.path(), find_package(_impl->engine->images_name()));
+// FastFlowLM's Q4NX has no path(): the weights come from the model folder config.json named
+void qwen3_5vl_npu::load_weights(Q4NX &) {
+  _impl->engine->load_weights(_impl->weights_path, find_package(_impl->engine->images_name()));
 }
 
 buffer<bf16> qwen3_5vl_npu::forward(int token) { return _impl->engine->forward(token); }

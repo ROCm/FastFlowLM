@@ -175,7 +175,9 @@ libraries (`.so`, `.dll`, `.lib`) and kernels (`<folder>/<slot>.xclbin`) that `f
 updated only by a pull request that changes dev-kit source, and the bytes committed are exactly the
 bytes its Build and Test run built, staged into its product builds and NPU-tested. Kernel builds are
 not byte-reproducible, so nothing is rebuilt afterwards: the tested files themselves are committed,
-as a *swap commit*.
+as a *swap commit*. The npu3 (aie4) engine and images are the exception: they are never committed
+(`../.gitignore`), and every XRT package build gets the ones its own run built from
+`aie4-launchlib/` (`devkit-aie4`, `.github/workflows/devkit-aie4.yml`), so they need no swap.
 1. Change the dev-kit source and push. Do not touch `../src/lib/` or `../src/xclbins/`.
 2. Build and Test builds the engines and kernels the change touches (`devkit-engines`,
    `devkit-xclbins`), stages them into the product builds (`devkit-stage`, which records every
