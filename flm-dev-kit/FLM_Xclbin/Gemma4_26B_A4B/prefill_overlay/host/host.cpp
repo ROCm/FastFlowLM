@@ -53,8 +53,8 @@ static double time_us(F&& f, int iters) {
 
 /// @brief every 32 x 256 block into the decode kernel's order, in place
 /// @note Mirrors q4k_relayout_for_mmul in
-///       FLM_DLL/detail/minicpm5_moe_npu/minicpm5_moe_model_def.cpp, which lays out
-///       MiniCPM5's weights. The overlay's dequant_mm reads this order
+///       FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_def.hpp, which lays out
+///       Gemma4-26B-A4B's weights. The overlay's dequant_mm reads this order
 ///       (kernel/dq/q4_core.h), the standalone the plain one.
 static void relayout_for_mmul(u8* data, size_t bytes) {
     constexpr size_t BLOCK = 4736, SCALES = 0, QS = 512;
@@ -76,11 +76,11 @@ static void relayout_for_mmul(u8* data, size_t bytes) {
     }
 }
 
-/// @brief one MiniCPM5 dequant_mm shape: random q4_k weights, the standalone's and
+/// @brief one dequant_mm shape: random q4_k weights, the standalone's and
 ///        the overlay's copies of them, and the dequantized weights for fp64 references.
 ///        GLU shapes (act 3) are one expert's up|gate: canonical rows [up 512 | gate 512]
 ///        (glu_repack's slab); the engine keeps them as [up piece | gate piece] repeated
-///        (interleave_up_gate in minicpm5_moe_model_def.cpp), the same 32-row blocks moved.
+///        (interleave_rows in gemma4_moe_npu_def.hpp), the same 32-row blocks moved.
 static bool is_glu(int act) { return act == overlay::DQ_ACT_GLU || act == overlay::DQ_ACT_GELU_GLU; }
 
 /// gate activation of the GLU acts (gelu_pytorch_tanh for act 4)
@@ -478,7 +478,7 @@ int main(int argc, char** argv) {
         bool ok = e < (c.glu() ? 0.035 : 0.025);
         if (c.glu()) {
             // the engine's fallback: plain dispatch on the same weights, host GLU (silu
-            // rounded to bf16, then * up: minicpm5_moe_cpu_functions.hpp silu_glu_row; gelu alike)
+            // / gelu rounded to bf16, then * up: gemma4_moe_cpu_functions.hpp gelu_glu)
             npu_app plain = ovl_mgr->create_app();
             int from = overlay::OP_DQ;
             overlay::gen_dq_run(plain.seq(), from, LMAX, c.Din, c.Dout, 0, 0, 0);

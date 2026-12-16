@@ -1,15 +1,16 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-"""MiniCPM5 prefill overlay: bfp16 dequant_mm and attention in ONE xclbin, no context switch.
+"""Gemma4-26B-A4B prefill overlay: bfp16 dequant_mm and attention in ONE xclbin, no context switch.
 
     variant base : arenas, RTP blocks, op locks and the core programs (both
                    kernels + a dispatcher). No routes, no DMA chains. This is
                    the xclbin that runs.
     variant dq   : base + dequant_mm_bfp16_rtm2_glu_512x512x512's locks, chains
                    and routes (q4_k weights in the relaid order, see kernel/dq/q4_core.h)
-    variant attn : base + the Hy-Memory overlay's attention locks, chains and routes,
-                   repeated on columns 4..7 (4 CUs, a K / V stream per half)
+    variant attn : base + sliding attention (dh 256): the locks, chains and routes of
+                   ../../Hy_mem_30BA3B/prefill_overlay's attention, repeated on columns
+                   4..7 (4 CUs, a K / V stream per half)
     variant attn_g : base + global attention (dh 512) on the even core rows: q / o per
                    column through its own shim and memtile, one K / V stream (memtile 3)
                    to all 16 cores
@@ -18,7 +19,7 @@ The dq / attn variants are never run. aiecc --aie-generate-txn dumps their
 load-time configuration, tools/extract_txn2.py turns it into host/op_configs.hpp,
 and the host writes one op's configuration into the base xclbin when the op
 changes (stream switches, BDs, lock values, chain starts -- see
-../switch_proto2 for the mechanism and its measurements).
+host/overlay_host.hpp and ../README.md).
 
     python3 overlay_aie.py base | dq | attn | attn_g
 """

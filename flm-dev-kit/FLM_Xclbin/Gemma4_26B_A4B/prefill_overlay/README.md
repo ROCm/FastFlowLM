@@ -3,43 +3,52 @@
   Portions of this file consist of AI-generated content.
 -->
 
-# prefill_overlay — MiniCPM5 dequant_mm (bfp16) and attention in one xclbin
+# prefill_overlay — Gemma4-26B-A4B dequant_mm (bfp16) and attention in one xclbin
 
-MiniCPM5-15B-A2.5B prefill alternates dequant_mm (k|v|q|gate, o, the routed and
-shared experts) and attention in every layer. Between two separate xclbins
-each change of op is a hardware context switch, ~2 ms. This overlay keeps both
-ops in one xclbin; a switch costs **~0.1 ms**.
+Gemma4-26B-A4B prefill alternates dequant_mm (q|k|v, o, the dense MLP, the
+routed experts) and attention (sliding or global) in every layer. Between two
+separate xclbins each change of op is a hardware context switch, ~2 ms. This
+overlay keeps all of them in one xclbin; a switch costs **~0.11 ms**.
 
-| (Strix Halo, NPU2, Peano) | standalone xclbins | overlay |
-|---|---|---|
-| dequant_mm 2048 rows, 2048 -> 8704 (k\|v\|q\|gate) | 4846 us | 4771 us |
-| dequant_mm 2048 rows, 4096 -> 2048 (o) | 2302 us | 2196 us |
-| dequant_mm 2048 rows, 512 -> 2048 (expert down) | 487 us | 487 us |
-| dequant_mm 2048 rows, 2048 -> 1024 + GLU (expert up\|gate) | 719 us | 674 us |
-| attention, L 512, 32 q / 4 kv heads (MiniCPM5, dh 128) | — | 792 us |
-| attention, Gemma 4 sliding, L 2048, 16 q / 8 kv heads, dh 256 | ~9.4 ms (separate xclbin, in the engine) | ~5 ms |
-| attention, Gemma 4 global, L 2048, 16 q / 2 kv heads, dh 512 | ~35 ms (separate xclbin, in the engine) | 22.3 ms |
-| switch dq <-> attention | ~2 ms (context switch) | 116 us |
+| (Strix Halo, NPU2, Peano) | 2048 rows | 264 rows | 128 rows |
+|---|---|---|---|
+| dequant_mm 2816 -> 8192 (sliding q\|k\|v) | 5871 us (16.1 TOPS) | 1174 us | 718 us |
+| dequant_mm 2816 -> 9216 (global q\|k) | 6583 us (16.1 TOPS) | 1272 us | 784 us |
+| dequant_mm 4096 -> 3072 (sliding o) | 3597 us (standalone 3394 us) | 697 us | 452 us |
+| dequant_mm 8192 -> 3072 (global o) | 7190 us (standalone 6572 us) | 1286 us | 803 us |
+| dequant_mm 2816 -> 4608 + GELU GLU (dense up\|gate) | 3564 us | 749 us | 488 us |
+| dequant_mm 2304 -> 3072 (dense down) | 1866 us | 467 us | 322 us |
+| dequant_mm 2816 -> 1536 + GELU GLU (expert up\|gate) | 1281 us | 340 us | 250 us |
+| dequant_mm 768 -> 3072 (expert down) | 705 us | 241 us | 201 us |
+| attention, sliding: 16 q / 8 kv heads, dh 256, window 1024 | 4916 us | | |
+| attention, global: 16 q / 2 kv heads, dh 512, causal | 22049 us | | |
+| switch dq <-> attention | 113 us (vs ~2 ms context switch) | | |
+
+(`run.exe --iters 10 --attn-l 2048`, 2026-12-16; Dout is padded to whole 512s:
+the hidden size 2816 is computed as 3072.)
 
 **dequant_mm** is the kernel of `../../dequant_mm_bfp16_rtm2_glu_512x512x512`:
 Q4_K weights dequantized to bfp16 inside the matmul, activations in bfp16,
-128 x 512 x 64 tiles, 32 cores. Two of its features:
+128 x 512 x 64 tiles, 32 cores. This copy steps through K one Q4_K block (256)
+at a time, so it takes Gemma's Din 2816 / 2304 / 768 (Din % 256, Dout % 512).
+Its features:
 
 * **runtime m**: a dispatch of `rows` tokens runs `rtm_pick_geometry(rows)`
   rounds of 4 x m rows (m 16 .. 128), so a routed expert with 40 tokens does not
   pay for 512. The host re-arms the mem tiles' x / y descriptors for m before the
   run and puts them back to m = 128 after it (`rtm_rearm`); the cores get m in
   their RTP block.
-* **fused GLU** (act 3): a core pair takes 32 up rows and the matching 32 gate
-  rows and writes `silu(gate) * up`, Dout / 2 columns.
-
-The overlay's copy differs in one thing: it reads the weight blocks in the order
-the decode kernels keep them (`relaid`, `kernel/dq/q4_core.h`), so the engine
-needs no second copy of the weights for prefill. For the GLU the decode keeps
-up and gate interleaved in pieces of 64 (routed experts) or 256 (shared expert)
-rows; `glu_gather_dma` gathers each core pair's [up | gate] blocks from there
-with the shim DMA, no repacking. Both copies round with `conv_even`, so the
-overlay's output is bit for bit the standalone's.
+* **fused GLU**: a core pair takes 32 up rows and the matching 32 gate rows and
+  writes `act(gate) * up`, Dout / 2 columns. act 4 is Gemma's GELU (tanh
+  approximation), act 3 SiLU.
+* **relaid weights**: it reads the weight blocks in the order the decode kernels
+  keep them (`relaid`, `kernel/dq/q4_core.h`), so the engine needs no second copy
+  of the weights for prefill. For the GLU the decode keeps up and gate
+  interleaved in pieces of 64 (routed experts) or 256 (dense MLP) rows;
+  `glu_gather_dma` gathers each core pair's [up | gate] blocks from there with
+  the shim DMA, no repacking. Rounding is `conv_even`, as in the standalone, so
+  on the shapes both take (Din % 512, no GLU) the output is bit for bit the
+  standalone's.
 
 **attention** is the prefill attention kernel of Gemma 4's sliding layers
 (online softmax, dh 256, 16 q / 8 kv heads, window 1024, scale 1: q and k are
@@ -124,27 +133,28 @@ make            # kernels, base xclbin, both txn dumps, op table (+ check), run.
                 # --global (the attn_g op: dh 512, 2 kv heads, window = all)
 ```
 
-`run.exe` needs `../../dequant_mm_bfp16_rtm2_glu_512x512x512` built (`make
-bitstream` there): it is the bit-exact dequant_mm reference. It checks
+`run.exe` compiles against `../../dequant_mm_bfp16_rtm2_glu_512x512x512/host`;
+with that kernel built (`make bitstream` there) it is also the bit-exact
+reference for the Din % 512 shapes. It checks
 
-1. MiniCPM5's five dequant_mm shapes (k|v|q|gate, o, expert down, routed and
-   shared up|gate with the fused GLU) at 64 .. 2048 rows, bit for bit against
-   the standalone at m = 128, nothing written past the covered rows; and each
-   against an fp64 reference (rel-rms ~1.6-1.9%, GLU ~3.0-3.2%; plain + host GLU
-   is printed beside it, ~2.7-2.8%);
+1. the eight dequant_mm shapes of the table, a GELU GLU with gates out to |50|
+   and a SiLU GLU, at 64 .. 2048 rows: every row count bit for bit against the
+   overlay's own m = 128 run (and the standalone where it takes the shape),
+   nothing written past the covered rows; and each against an fp64 reference
+   (rel-rms 1.8-2.0%, GLU 2.7-2.9%; plain + host GLU, the engine's fallback, is
+   printed beside it and is no closer);
 2. switches dq <-> attention both ways, next to reduced m and GLU runs;
    attention against the CPU (cos >= 0.998: bf16 P.V over up to 1024 random
    keys) and its own first run;
 3. a soak: 400 dispatches per shape, shapes and row counts shuffled;
 4. speed, and the switch cost.
 
-Result 2026-12-15 (Gemma 4 sliding attention, dh 256): PASSED, soak 500 / 500
-at --attn-l 2048; attention cos 0.99960 (L 256), 0.99941 (L 2048), 0.99899
-(L 512 from kv row 1024, full window).
-Global (attn_g, dh 512, --global --attn-only): cos 0.99954 (L 256, 852 us),
-0.99935 (L 2048, 22.3 ms), 0.99914 (L 512 from kv row 1000, 6.95 ms); the same
-rows after a partial and a full switch, and dq bit-exact after switching back.
-The sliding op with the runtime head dim: 4.90 ms at L 2048 (4.94 before).
+Result 2026-12-16: PASSED (`--soak 50 --attn-l 2048`); sliding attention cos
+0.99941 at L 2048. Global (`--global --attn-only --attn-l 2048`): cos 0.99935,
+22.0 ms, the same rows after a partial and a full switch, and dq bit for bit
+after switching back. Earlier runs (2026-12-15): soak 500 / 500; sliding cos
+0.99960 (L 256), 0.99899 (L 512 from kv row 1024, full window); global 0.99954
+(L 256, 852 us), 0.99914 (L 512 from kv row 1000, 6.95 ms).
 
 The engine (`FLM_DLL/detail/gemma4_moe_npu`) keeps a copy of the op table:
 copy `host/op_configs.hpp` to its `gemma4_moe_overlay_configs.hpp` after a

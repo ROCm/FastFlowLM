@@ -36,8 +36,8 @@ static inline __attribute__((always_inline)) aie::vector<bf16, N> _q4_biased_bf1
 ///     w = S' s'_j q  +  M' m'_j
 ///
 /// The prefill reads the decode weight buffers in place (no second copy), and
-/// the MiniCPM5 engine relays every projection block for its decode kernel
-/// (`q4k_relayout_for_mmul`, FLM_DLL/detail/minicpm5_moe_npu/minicpm5_moe_model_def.cpp):
+/// the engine relays every projection block for its decode kernel
+/// (`q4k_relayout_for_mmul`, FLM_DLL/detail/gemma4_moe_npu/gemma4_moe_npu_def.hpp):
 ///
 ///     qs      [k step 16][t 2][16 columns][CORE_ROWS / 2 bytes]  column = 16 k + c
 ///     scales  [h 2][t 2][a 4][CORE_ROWS]                          group  = 4 h + a
