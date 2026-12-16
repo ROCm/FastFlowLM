@@ -68,7 +68,7 @@ jobs:
     uses: ./.github/workflows/devkit-aie4.yml
     with:
       cold: ${{ inputs.cold || contains(github.event.head_commit.message, '[npu3 cold]') }}
-      windows-runner: ${{ vars.NPU3_WINDOWS_RUNNER }}
+      windows-runner: '["self-hosted", "Windows", "npu3"]'
 
   lin-package:
     name: Linux XRT portable
@@ -84,7 +84,7 @@ jobs:
   win-package:
     name: Windows XRT package
     needs: aie4
-    runs-on: ${{ fromJSON(vars.NPU3_WINDOWS_RUNNER) }}
+    runs-on: [self-hosted, Windows, npu3]
     timeout-minutes: 90
     permissions:
       contents: read
