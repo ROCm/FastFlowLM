@@ -4,23 +4,28 @@
 name: Dev-kit aie4 engines
 
 # Builds what the XRT packages ship for npu3 (aie4) from
-# flm-dev-kit/aie4-launchlib, on GitHub-hosted runners. Nothing of it is
-# committed: no aie4 library or image is in src/, and every package gets the
-# ones its own run built, from the same commit.
+# flm-dev-kit/aie4-launchlib. Nothing of it is committed: no aie4 library or
+# image is in src/, and every package gets the ones its own run built, from
+# the same commit.
 #
-#   ops      Linux. The public mlir-aie and Peano wheels (pinned below, as
-#            aie4-launchlib/MLIR_AIE_SETUP.md), then `make ops` of
-#            qwen3_5vl_npu: its op packages (programs and their headers).
-#            Uploads devkit-aie4-ops (the headers, for the engine builds)
-#            and devkit-aie4-images (each size's programs, the folders flm
-#            looks for). The ops are cached by their sources and the
-#            toolchain pin: a run whose aie4 sources did not change installs
-#            no toolchain and compiles nothing.
-#   lin-xrt  libqwen3_5vl_npu_aie4.so (the Makefile), in the
+#   ops      Linux, once per engine (the matrix below: adding an engine is
+#            one entry there). The public mlir-aie and Peano wheels (pinned
+#            below, as aie4-launchlib/MLIR_AIE_SETUP.md), then the engine's
+#            `make ops`: its op packages (programs and their headers).
+#            Uploads devkit-aie4-ops-<engine> (the headers, for the engine
+#            builds) and devkit-aie4-images-<engine> (each size's programs,
+#            the folders flm looks for). The ops are cached by their sources
+#            and the toolchain pin: a run whose aie4 sources did not change
+#            installs no toolchain and compiles nothing, unless it asks for
+#            a cold build (input cold).
+#   lin-xrt  lib<engine>_aie4.so of every engine (its Makefile), in the
 #            build-environment container the Linux packages build in.
 #            Uploads devkit-aie4-lin-xrt.
-#   win-xrt  qwen3_5vl_npu_aie4.dll and .lib (CMakeLists.txt) against the
-#            C:\dev XRT the Windows engines use. Uploads devkit-aie4-win-xrt.
+#   win-xrt  <engine>_aie4.dll and .lib of every engine (its CMakeLists.txt)
+#            against the XRT headers and import library that
+#            setup_windows_deps.ps1 lays out under RUNNER_TEMP. A
+#            GitHub-hosted runner, or the one input windows-runner names.
+#            Uploads devkit-aie4-win-xrt.
 #
 # devkit-aie4-<lin|win>-xrt hold the files at their paths under src/
 # (lib/xrt/<library>, xclbins/images/<folder>/...): lin-build.yml and
@@ -30,9 +35,28 @@ name: Dev-kit aie4 engines
 #
 # Build and Test (build-and-test.yml) calls this whenever it builds an XRT
 # package; the XRT builds wait for it. HRX packages have no aie4 engine.
+# npu3 packages (npu3-packages.yml) calls it with the Windows build on the
+# npu3 runner.
 
 on:
   workflow_call:
+    inputs:
+      cold:
+        description: >
+          Compile every op package from source: skip the restore of the
+          cached ones (a cold build still saves them for later runs).
+        type: boolean
+        default: false
+      windows:
+        description: Build the Windows libraries (job win-xrt).
+        type: boolean
+        default: true
+      windows-runner:
+        description: >
+          The runs-on labels of win-xrt, as JSON (a repository variable).
+          Empty: the GitHub-hosted windows-2025-vs2026.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -48,16 +72,26 @@ env:
   LLVM_AIE_WHEEL: llvm_aie-22.0.0.2026120701+1ebbbcbd-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
   LLVM_AIE_URL: https://github.com/Xilinx/llvm-aie/releases/download/nightly/llvm_aie-22.0.0.2026120701%2B1ebbbcbd-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
   LLVM_AIE_SHA256: 859255d7a0ebeda6322d87986bbe08407f58a515adf330adc6530df21bbdfe8f
-  # The engine's folder, and where `make ops` puts the op packages (its OPS_BUILD).
-  ENGINE_DIR: flm-dev-kit/aie4-launchlib/qwen3_5vl_npu
-  OPS_DIR: flm-dev-kit/aie4-launchlib/build/qwen3_5vl_npu/ops
+  # Where the engines live; each one's `make ops` puts its op packages in
+  # build/<engine>/ops (its OPS_BUILD).
+  AIE4_ROOT: flm-dev-kit/aie4-launchlib
 
 jobs:
   ops:
+    name: ops (${{ matrix.engine }})
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
       contents: read
+    strategy:
+      matrix:
+        # The aie4 engines the packages ship: a folder of aie4-launchlib with
+        # the Makefile targets ops, images, all and check_headers, and a
+        # CMakeLists.txt that builds <engine>_aie4.dll.
+        engine: [qwen3_5vl_npu]
+    env:
+      ENGINE_DIR: flm-dev-kit/aie4-launchlib/${{ matrix.engine }}
+      OPS_DIR: flm-dev-kit/aie4-launchlib/build/${{ matrix.engine }}/ops
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,13 +110,14 @@ jobs:
 
       # The op packages, by every input `make ops` reads: the ops, the launch
       # library, the shared headers, the engine's op configs and Makefile,
-      # this workflow (the toolchain pin).
+      # this workflow (the toolchain pin). Not on a cold build.
       - name: Restore the op packages
         id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !inputs.cold }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.OPS_DIR }}
-          key: aie4-ops-${{ hashFiles('flm-dev-kit/aie4-launchlib/std_ops/**', 'flm-dev-kit/aie4-launchlib/launchlib/**', 'flm-dev-kit/aie4-launchlib/include/**', 'flm-dev-kit/aie4-launchlib/qwen3_5vl_npu/config/**', 'flm-dev-kit/aie4-launchlib/qwen3_5vl_npu/Makefile', '.github/workflows/devkit-aie4.yml') }}
+          key: aie4-ops-${{ matrix.engine }}-${{ hashFiles('flm-dev-kit/aie4-launchlib/std_ops/**', 'flm-dev-kit/aie4-launchlib/launchlib/**', 'flm-dev-kit/aie4-launchlib/include/**', format('flm-dev-kit/aie4-launchlib/{0}/config/**', matrix.engine), format('flm-dev-kit/aie4-launchlib/{0}/Makefile', matrix.engine), '.github/workflows/devkit-aie4.yml') }}
 
       # One venv with both wheels, the aietools-shaped folder of links the
       # std_ops Makefiles read, and the setup script the engine Makefile
@@ -103,10 +138,10 @@ jobs:
           mkdir -p "${tools}/aietools/lnx64.o/tools"
           ln -sfn "${site}/llvm-aie" "${tools}/aietools/lnx64.o/tools/peano"
           ln -sfn "${site}/mlir_aie/include" "${tools}/aietools/include"
-          cat > "${tools}/setup.sh" <<EOF
+          cat > "${tools}/setup.sh" <<SETUP
           source "${tools}/venv/bin/activate"
           export AIETOOLS_ROOT="${tools}/aietools"
-          EOF
+          SETUP
           source "${tools}/setup.sh"
           aiecc --version
           "${AIETOOLS_ROOT}/lnx64.o/tools/peano/bin/clang++" --version | head -1
@@ -118,19 +153,34 @@ jobs:
           AIECC_J: "4"
         run: make -C "${ENGINE_DIR}" ops AIE_SETUP="${RUNNER_TEMP}/aie4-toolchain/setup.sh"
 
+      - name: Save the op packages
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.OPS_DIR }}
+          key: aie4-ops-${{ matrix.engine }}-${{ hashFiles('flm-dev-kit/aie4-launchlib/std_ops/**', 'flm-dev-kit/aie4-launchlib/launchlib/**', 'flm-dev-kit/aie4-launchlib/include/**', format('flm-dev-kit/aie4-launchlib/{0}/config/**', matrix.engine), format('flm-dev-kit/aie4-launchlib/{0}/Makefile', matrix.engine), '.github/workflows/devkit-aie4.yml') }}
+
       # Each size's programs, without the headers, in the folders flm looks
-      # for (the Makefile's IMAGES_<size>), at their paths under src/.
+      # for (the Makefile's IMAGES_<size>), at their paths under src/. The
+      # summary says whether this run compiled them or took them from the
+      # cache.
       - name: Lay out the images
+        env:
+          ENGINE: ${{ matrix.engine }}
+          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
           touch "${OPS_DIR}/.stamp"
           make -C "${ENGINE_DIR}" images FLM_IMAGES="${RUNNER_TEMP}/aie4-images/xclbins/images"
-          find "${RUNNER_TEMP}/aie4-images" -type f | wc -l
+          count=$(find "${RUNNER_TEMP}/aie4-images" -type f | wc -l)
+          from="compiled by this run"
+          if [ "${CACHE_HIT}" = true ]; then from="restored from the cache"; fi
+          echo "${ENGINE}: ${count} image files, ${from}" | tee -a "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload the op headers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: devkit-aie4-ops
+          name: devkit-aie4-ops-${{ matrix.engine }}
           path: ${{ env.OPS_DIR }}/*/*/pkg/*/include/
           retention-days: 7
           if-no-files-found: error
@@ -138,7 +188,7 @@ jobs:
       - name: Upload the images
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: devkit-aie4-images
+          name: devkit-aie4-images-${{ matrix.engine }}
           path: ${{ runner.temp }}/aie4-images/
           retention-days: 7
           if-no-files-found: error
@@ -168,33 +218,41 @@ jobs:
         with:
           persist-credentials: false
 
+      # One folder per engine: aie4-ops/devkit-aie4-ops-<engine>.
       - name: Download the op headers
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: devkit-aie4-ops
-          path: ${{ env.OPS_DIR }}
+          pattern: devkit-aie4-ops-*
+          path: ${{ runner.temp }}/aie4-ops
 
       # g++-13 and the distribution's XRT (/usr), as the FLM_DLL engines
       # (devkit-build-lib-lin). Linked against the libq4_npu_eXpress.so the
-      # package ships beside it. The upload drops the hidden .stamp that says
-      # the ops are built.
-      - name: Build the engine
+      # package ships beside it. Each engine's headers go to its OPS_BUILD;
+      # the upload dropped the hidden .stamp that says the ops are built.
+      - name: Build the engines
         env:
           XRT_ROOT: /usr
         run: |
           set -euo pipefail
           g++-13 --version | head -1
-          touch "${OPS_DIR}/.stamp"
-          make -C "${ENGINE_DIR}" all -j4 FLM_CXX=g++-13 Q4NX_LIB_DIR="${GITHUB_WORKSPACE}/src/lib/xrt"
-          out="${RUNNER_TEMP}/aie4-lin"
-          mkdir -p "${out}/lib/xrt"
-          cp flm-dev-kit/aie4-launchlib/build/lib/libqwen3_5vl_npu_aie4.so "${out}/lib/xrt/"
-          readelf -d "${out}/lib/xrt/libqwen3_5vl_npu_aie4.so" | grep -E 'NEEDED|RUNPATH|RPATH'
+          out="${RUNNER_TEMP}/aie4-lin/lib/xrt"
+          mkdir -p "${out}"
+          for ops in "${RUNNER_TEMP}"/aie4-ops/devkit-aie4-ops-*; do
+            engine="${ops##*/devkit-aie4-ops-}"
+            mkdir -p "${AIE4_ROOT}/build/${engine}"
+            mv "${ops}" "${AIE4_ROOT}/build/${engine}/ops"
+            touch "${AIE4_ROOT}/build/${engine}/ops/.stamp"
+            make -C "${AIE4_ROOT}/${engine}" all -j4 FLM_CXX=g++-13 Q4NX_LIB_DIR="${GITHUB_WORKSPACE}/src/lib/xrt"
+            cp "${AIE4_ROOT}/build/lib/lib${engine}_aie4.so" "${out}/"
+            readelf -d "${out}/lib${engine}_aie4.so" | grep -E 'NEEDED|RUNPATH|RPATH'
+          done
+          ls -l "${out}"
 
       - name: Download the images
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: devkit-aie4-images
+          pattern: devkit-aie4-images-*
+          merge-multiple: true
           path: ${{ runner.temp }}/aie4-lin
 
       - name: Upload the Linux files
@@ -207,56 +265,71 @@ jobs:
 
   win-xrt:
     needs: ops
-    runs-on: windows-2025-vs2026
-    timeout-minutes: 30
+    if: inputs.windows
+    runs-on: ${{ inputs.windows-runner != '' && fromJSON(inputs.windows-runner) || 'windows-2025-vs2026' }}
+    timeout-minutes: 45
     permissions:
       contents: read
+    env:
+      # The runner may be a shared self-hosted one: MSBuild leaves no worker
+      # nodes running after the job.
+      MSBUILDDISABLENODEREUSE: "1"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # The C:\dev layout (XRT headers, xrt_coreutil.lib) and its cache, as
-      # devkit-build-lib-win restores them.
+      # The C:\dev layout (XRT headers, xrt_coreutil.lib) of
+      # setup_windows_deps.ps1, under RUNNER_TEMP instead of C:\dev: the job
+      # writes nothing outside its own folders.
       - name: Restore build dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: C:\dev
+          path: ${{ runner.temp }}\win-deps
           key: windows-deps-${{ hashFiles('.github/script/ci/setup_windows_deps.ps1', '.github/windows-deps/**') }}
 
       - name: Set up build dependencies
         shell: powershell
-        run: .github\script\ci\setup_windows_deps.ps1
+        run: .github\script\ci\setup_windows_deps.ps1 -Root (Join-Path $env:RUNNER_TEMP "win-deps")
 
+      # One folder per engine: aie4-ops\devkit-aie4-ops-<engine>.
       - name: Download the op headers
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: devkit-aie4-ops
-          path: ${{ env.OPS_DIR }}
+          pattern: devkit-aie4-ops-*
+          path: ${{ runner.temp }}/aie4-ops
 
-      # CMakeLists.txt reads the op headers from OPS_DIR (its QWEN3_5VL_OPS_DIR
-      # default) and writes the library to aie4-launchlib/build/lib.
-      - name: Build the engine
+      # Each engine's CMakeLists.txt reads its op headers from its OPS_BUILD
+      # (build\<engine>\ops) and writes the library to aie4-launchlib\build\lib.
+      - name: Build the engines
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          $build = Join-Path $env:RUNNER_TEMP "aie4-msvc"
-          cmake -S $env:ENGINE_DIR -B $build -A x64
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build $build --config Release --parallel
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $deps = Join-Path $env:RUNNER_TEMP "win-deps"
           $out = Join-Path $env:RUNNER_TEMP "aie4-win\lib\xrt"
           New-Item -ItemType Directory -Force $out | Out-Null
-          foreach ($ext in "dll", "lib") {
-            Copy-Item "flm-dev-kit\aie4-launchlib\build\lib\qwen3_5vl_npu_aie4.$ext" $out
+          foreach ($ops in Get-ChildItem (Join-Path $env:RUNNER_TEMP "aie4-ops") -Directory) {
+            $engine = $ops.Name -replace '^devkit-aie4-ops-', ''
+            $opsDir = Join-Path $env:AIE4_ROOT "build\$engine\ops"
+            New-Item -ItemType Directory -Force (Split-Path $opsDir) | Out-Null
+            Move-Item $ops.FullName $opsDir
+            $build = Join-Path $env:RUNNER_TEMP "aie4-msvc\$engine"
+            cmake -S (Join-Path $env:AIE4_ROOT $engine) -B $build -A x64 "-DFLM_WIN_DEPS_ROOT=$deps"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cmake --build $build --config Release --parallel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($ext in "dll", "lib") {
+              Copy-Item (Join-Path $env:AIE4_ROOT "build\lib\${engine}_aie4.$ext") $out
+            }
           }
           Get-ChildItem $out
 
       - name: Download the images
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: devkit-aie4-images
+          pattern: devkit-aie4-images-*
+          merge-multiple: true
           path: ${{ runner.temp }}/aie4-win
 
       - name: Upload the Windows files

@@ -245,9 +245,15 @@ jobs:
             readelf -n "${staged_engine}" | grep -A1 'Build ID'
           fi
 
+          # The npu3 (aie4) images (devkit-aie4): CMake installs them at the
+          # root of the portable tree, in images/.
+          aie4_images=()
+          if [ -d "${package_root}/images" ]; then aie4_images=(images/); fi
+
           # Symlinks are preserved.
           tar czf "${GITHUB_WORKSPACE}/${tarball}" \
             -C "${package_root}" \
+            "${aie4_images[@]}" \
             flm \
             flm-real \
             lib/ \
