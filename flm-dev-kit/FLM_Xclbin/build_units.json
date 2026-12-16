@@ -85,6 +85,12 @@
         "xclbins-Embedding_Gemma2_attention_sliding_chunked"
       ]
     },
+    "Embedding_Gemma2/attention_vision": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Embedding_Gemma2_attention_vision"
+      ]
+    },
     "Embedding_Gemma2/eg2_switches": {
       "model_types": [],
       "artifacts": [

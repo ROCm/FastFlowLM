@@ -6,8 +6,7 @@
 # ../../../FLM_DLL/detail/embedding_gemma2_npu/eg2_launch.hpp): the acc16 matmul (Embedding_Gemma2/mm_eg2,
 # MODEL_TYPE TEXT_W16_GEGLU) and the bidirectional sliding-window attention (Embedding_Gemma2/attention_sliding_chunked)
 # built as aie2p-launchlib packages, with the global attention (Embedding_Gemma2/attention_global_mqa) and the vision
-# tower's attention (VisionAttention/hostAttention_whoel_array, MODEL_TYPE GEMMA4_E4B-VISION-ATTENTION), and from them
-# the warm switches between mm and each attention, packed into one file, eg2.switches.
+# tower's attention (Embedding_Gemma2/attention_vision), and from them the warm switches between mm and each attention, packed into one file, eg2.switches.
 #
 #   build.sh <out dir>        out/: eg2.switches, eg2_switches_base.xclbin (the mm build's xclbin)
 #
@@ -42,25 +41,6 @@ build_one() {
     for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
 }
 
-# build_vattn: the vision attention unit's MODEL_TYPE GEMMA4_E4B-VISION-ATTENTION build (its Makefile's IRON_ARGS);
-# the unit shares VisionAttention/makefiles and VisionAttention/kernel, and only the kernel it links is compiled
-build_vattn() {
-    local unit=$WORK/src_vattn out=$WORK/vattn k=attention/attention_8_8_8/attention_32_512_32_32_mm_8_8_8_DH_64_LOW_PRECISION
-    echo "== vattn ($X/VisionAttention/hostAttention_whoel_array) GEMMA4_E4B-VISION-ATTENTION"
-    mkdir -p "$unit" "$out"
-    (cd "$X/VisionAttention" && tar cf - --exclude=build --exclude='*.exe' --exclude='*.log' makefiles kernel hostAttention_whoel_array) |
-        (cd "$unit" && tar xf -)
-    # the unit's kernel rule is ${HOME_DIR}/build/kernel/%.o with HOME_DIR = <the unit's real path>/..
-    local host=$(cd "$unit/hostAttention_whoel_array" && pwd -P)
-    (cd "$host" && make "$host/../build/kernel/$k.o" MODEL_TYPE=GEMMA4_E4B-VISION-ATTENTION)
-    python3 "$unit/hostAttention_whoel_array/iron/attention_bf16_aie.py" npu2 8 8 8 64 32 512 32 32 16 4096 4096 8 4 2 1 1 \
-        > "$out/design.mlir"
-    cp "$unit/build/kernel/$k.o" "$out/"
-    (cd "$out" && aiecc.py $FLAGS --aie-generate-xclbin --xclbin-name=vattn.xclbin \
-        --aie-generate-txn --txn-name=vattn_txn.mlir design.mlir)
-    for f in "$out"/design.mlir.prj/main_core_*.elf; do ln -sf "$(basename "$f")" "$out/design.mlir.prj/${f##*/main_}"; done
-}
-
 rm -rf "$WORK" && mkdir -p "$WORK"
 build_one mm $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" MODEL_TYPE=TEXT_W16_GEGLU TEXT_W16
 # the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
@@ -68,7 +48,7 @@ python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"
 python3 "$X/$MM_UNIT/check_y_out.py" "$WORK/mm"
 build_one attn Embedding_Gemma2/attention_sliding_chunked attn_aie.py "" ""
 build_one gattn Embedding_Gemma2/attention_global_mqa attn_aie.py "" ""
-build_vattn
+build_one vattn Embedding_Gemma2/attention_vision attn_aie.py "" "" final 64
 
 python3 "$LL/tools/make_package.py" -o "$WORK/pkg" mm="$WORK/mm" attn="$WORK/attn" gattn="$WORK/gattn" \
     vattn="$WORK/vattn"

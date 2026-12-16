@@ -11,8 +11,8 @@ switch of about 2 ms (two per layer). With them, the attentions run as guests in
 - `mm`: `Embedding_Gemma2/mm_eg2` with `MODEL_TYPE=TEXT_W16_GEGLU`;
 - `attn`: `Embedding_Gemma2/attention_sliding_chunked`;
 - `gattn`: `Embedding_Gemma2/attention_global_mqa`;
-- `vattn`: the vision tower's attention, `VisionAttention/hostAttention_whoel_array` with
-  `MODEL_TYPE=GEMMA4_E4B-VISION-ATTENTION` (unchanged; the same build as the package's `vision_attn.xclbin`).
+- `vattn`: the vision tower's attention, `Embedding_Gemma2/attention_vision` (the same build as the package's
+  `vision_attn.xclbin`).
 
 The switches are `cold_mm`, `mm_then_attn`, `attn_then_mm`, `mm_then_gattn`, `gattn_then_mm`, `mm_then_vattn` and
 `vattn_then_mm`.

@@ -15,6 +15,7 @@
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "models/embedding_gemma2/embedding_gemma2_npu.hpp"
 #include "eg2_tower_config.hpp"
+#include "eg2_vattn.hpp"
 
 struct eg2_launch;
 
@@ -56,16 +57,6 @@ class EG2_VisionTower{
         uint32_t MM_ROW_SIZE = 4;
         uint32_t MM_COL_SIZE = 8;
 
-        // parameter for vision attention kernel
-        uint32_t vision_num_of_columns = 8;
-        uint32_t vision_num_of_rows = 4;
-        uint32_t vision_CU_mode = 2;
-        uint32_t vision_LQ_per_CT = 32;
-        uint32_t vision_LK_per_CT = 512;
-        uint32_t vision_LQ_internal=32;
-        uint32_t vision_LK_internal=32;
-        uint32_t vision_L_padded_requirement_for_attention = 512;  // padding for L_seq in vision attention
-        uint32_t vision_S_padded_requirement_for_attention = vision_LK_per_CT; // padding for S_seq in vision attention
 
         bool ENABLE_QKV_REORDER = false;
         // for MM runtime sequence
@@ -80,7 +71,13 @@ class EG2_VisionTower{
         npu_app_manager* proj;
         npu_app_manager* proj_high_precision;
 
-        npu_app flash_attention_app;
+        // The attention (eg2_vattn.hpp): one app per image (its own sequence), the images' operands at their bases in
+        // shared buffers. Rows past an image's L_valid stay zero while the lengths do not change.
+        std::vector<npu_app> vattn_apps;
+        std::vector<eg2_vattn::shape> vattn_shapes;
+        std::vector<eg2_vattn::bases> vattn_bases;
+        buffer<uint8_t> vattn_q, vattn_kv;
+        buffer<bf16> vattn_o;
         npu_app patch_embedder_posisiton_embedding_dim_0_app;
         npu_app patch_embedder_posisiton_embedding_dim_1_app;
         npu_app patch_embedding_app;
@@ -99,7 +96,7 @@ class EG2_VisionTower{
         buffer<uint8_t> mx, my, mhid;                             // x (Din H), y (act 6, Dout QKV_N), GEGLU channels
         npu_app& mm_app(int kind, uint32_t rows);
         int pre_seq_built_ = -1;                // padded sequence length the patch / position embedding sequences were built for
-        std::vector<int> attn_seq_built_;       // per image lengths the attention sequence was built for
+        std::vector<int> attn_seq_built_;       // per image lengths the attention sequences and operands were built for
         int final_proj_seq_built_ = -1;         // padded token count the final projection sequence was built for
 
         // The weights
