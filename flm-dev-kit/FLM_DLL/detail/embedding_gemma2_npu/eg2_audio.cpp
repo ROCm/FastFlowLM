@@ -68,9 +68,9 @@ EG2_AudioTower::EG2_AudioTower(LM_Config config, npu_xclbin_manager *npu_instanc
     if (Padded_GEMMA4E_Audio_HIDDEN_SIZE != H || H % eg2_acc16::ROUND_N || I % eg2_acc16::ROUND_N)
         throw std::runtime_error("embedding_gemma2: audio shapes the matmul does not take");
 
-    OUT = cfg.Gemma4E_Audio_Multimodal_Output_SIZE;
-    LANG = cfg.Gemma4E_Audio_language_projection_output_size;
-    if (Padded_Gemma4E_Audio_Multimodal_Output_SIZE != OUT || OUT % eg2_acc16::K_SLICE || OUT % 512 || LANG % 512 || OUT > 3 * H)
+    OUT_DIM = cfg.Gemma4E_Audio_Multimodal_Output_SIZE;
+    LANG_DIM = cfg.Gemma4E_Audio_language_projection_output_size;
+    if (Padded_Gemma4E_Audio_Multimodal_Output_SIZE != OUT_DIM || OUT_DIM % eg2_acc16::K_SLICE || OUT_DIM % 512 || LANG_DIM % 512 || OUT_DIM > 3 * H)
         throw std::runtime_error("embedding_gemma2: audio output shapes the matmul does not take");
     this->mm_bo = this->mm->create_app();
 
@@ -89,10 +89,10 @@ npu_app& EG2_AudioTower::mm_app(int kind, uint32_t r0, uint32_t rows) {
         case MM_QKV: gen_mm(a.seq(), rows, H, 3 * H, 0, yo, 6, xo); break;
         case MM_HH:  gen_mm(a.seq(), rows, H, H, 0, yo, 6, xo); break;
         case MM_PW1: gen_mm(a.seq(), rows, H, 2 * H, 0, yo, 6, xo); break;
-        // bf16 y [rows][Dout] in the chunk's region of my; embed_audio's x (Din OUT) in mhid
+        // bf16 y [rows][Dout] in the chunk's region of my; embed_audio's x (Din OUT_DIM) in mhid
         case MM_SS:  gen_mm(a.seq(), rows, H, H, 0, yo, 0, xo); break;
-        case MM_PRE: gen_mm(a.seq(), rows, H, OUT, 0, yo, 0, xo); break;
-        case MM_LANG: gen_mm(a.seq(), rows, OUT, LANG, 0, yo, 0, x_bytes(r0, OUT)); break;
+        case MM_PRE: gen_mm(a.seq(), rows, H, OUT_DIM, 0, yo, 0, xo); break;
+        case MM_LANG: gen_mm(a.seq(), rows, OUT_DIM, LANG_DIM, 0, yo, 0, x_bytes(r0, OUT_DIM)); break;
         default: {
             // up, its output clip, SiLU and down's input clip into the hidden channels (arg 3), then down (weights
             // arg 4) reading them
@@ -131,16 +131,16 @@ void EG2_AudioTower::init_weights(SafeTensors &q4nx){
     };
 
     w_ss = pack("model.audio.encode_input_projection.weight", H, H);
-    w_pre = pack("model.audio.pre_encoder.weight", H, OUT);
-    w_lang = pack("model.audio.embedding_projection.weight", OUT, LANG);
+    w_pre = pack("model.audio.pre_encoder.weight", H, OUT_DIM);
+    w_lang = pack("model.audio.embedding_projection.weight", OUT_DIM, LANG_DIM);
     {   // pre_encode's bias: the core adds the biases of its k half region of slice 0 (both halves: one per core of
         // the pair) to y as it starts
         buffer<bf16> b;
         q4nx.load_weights(b, "model.audio.pre_encoder.bias");
-        if (b.size() != OUT) throw std::runtime_error("embedding_gemma2: audio pre_encoder bias of unexpected size");
+        if (b.size() != OUT_DIM) throw std::runtime_error("embedding_gemma2: audio pre_encoder bias of unexpected size");
         using eg2_acc16::W16_HALF_BYTES;
         const uint32_t slices = H / eg2_acc16::K_SLICE;
-        for (uint32_t p = 0; p < OUT / 128; p++)
+        for (uint32_t p = 0; p < OUT_DIM / 128; p++)
             for (uint32_t kh = 0; kh < 2; kh++)
                 memcpy(w_pre.data() + ((size_t)p * slices * 2 + kh) * W16_HALF_BYTES + W16_HALF_BYTES - 128 * sizeof(bf16),
                        b.data() + 128 * p, 128 * sizeof(bf16));
@@ -483,7 +483,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
     // An FFN's tail over a chunk (f: the first or second of layer l): h = h + post_norm(clip(down)); after the second,
     // h = norm2(h); then the next product's x: the attention's (q / k / v input clip of attn_pre_norm(h)) after the
     // first, the next layer's first FFN's after the second (pre_encode's, h, after the last)
-    auto ffn_tail = [&](int l, int f, uint32_t r0, uint32_t re, int g0, int g1) {
+    auto ffn_tail = [&, nt](int l, int f, uint32_t r0, uint32_t re, int g0, int g1) {
         layer_w& L = layers[l];
         const auto y = y_of(r0, re, H);
         const clip cd = L.c_down[f];
@@ -554,7 +554,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
     {
         const uint16_t* w = u16p(layers[0].ffn_norm[0].data());
         const clip cu = layers[0].c_up[0];
-        stage("ss_proj", [&](uint32_t r0, uint32_t re, int g0, int g1) {
+        stage("ss_proj", [&, nt](uint32_t r0, uint32_t re, int g0, int g1) {
             const auto y = y_bf(r0, re, H);
             #pragma omp parallel num_threads(nt)
             {
@@ -579,7 +579,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
 
         // q, k, v decoded per real row (clipped, q times the per-dim scale, k times k_scale); the attention of the
         // chunk's rows; o's x = clip(attention)
-        stage("qkv_attn", [&](uint32_t r0, uint32_t re, int g0, int g1) {
+        stage("qkv_attn", [&, nt](uint32_t r0, uint32_t re, int g0, int g1) {
             const auto y = y_of(r0, re, 3 * H);
             const uint16_t* pds = u16p(L.per_dim_scale.data());
             uint16_t* q = u16p(qb.data());
@@ -626,7 +626,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
         }, [&](size_t c) { launch(c, MM_HH, my, mx, L.o); });
 
         // h = h + attn_post_norm(clip(o)); the conv's pw1 x = clip(conv_norm(h))
-        stage("o", [&](uint32_t r0, uint32_t re, int g0, int g1) {
+        stage("o", [&, nt](uint32_t r0, uint32_t re, int g0, int g1) {
             const auto y = y_of(r0, re, H);
             const uint16_t* wo = u16p(L.attn_post_norm.data());
             const uint16_t* wc = u16p(L.conv_norm.data());
@@ -652,7 +652,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
 
         // the conv module: pw1's GLU into the conv's input, the depthwise conv of the chunk's rows per clip, then
         // pw2's x = clip(silu(norm_conv(conv)))
-        stage("pw1_conv", [&](uint32_t r0, uint32_t re, int g0, int g1) {
+        stage("pw1_conv", [&, nt](uint32_t r0, uint32_t re, int g0, int g1) {
             const auto y = y_of(r0, re, 2 * H);
             uint16_t* ci = u16p(conv_in.data());
             const __m512 lo = _mm512_set1_ps(L.c_pw1.out_lo), hi = _mm512_set1_ps(L.c_pw1.out_hi);
@@ -704,7 +704,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
         }, [&](size_t c) { launch(c, MM_HH, my, mx, L.pw2); });
 
         // h = h + clip(pw2); the second FFN's x = clip(ffn_norm_1(h))
-        stage("pw2", [&](uint32_t r0, uint32_t re, int g0, int g1) {
+        stage("pw2", [&, nt](uint32_t r0, uint32_t re, int g0, int g1) {
             const auto y = y_of(r0, re, H);
             const uint16_t* wf = u16p(L.ffn_norm[1].data());
             #pragma omp parallel num_threads(nt)
@@ -737,31 +737,31 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
               });
     }
 
-    // pre_encode's rms norm (no scale) into embed_audio's x (Din OUT, in mhid); then
+    // pre_encode's rms norm (no scale) into embed_audio's x (Din OUT_DIM, in mhid); then
     // embed_audio's y, the rows from n zero
-    std::vector<bf16> output((size_t)Rp * LANG, bf16(0));
-    stage("pre_encode", [&](uint32_t r0, uint32_t re, int g0, int g1) {
-        const auto y = y_bf(r0, re, OUT);
+    std::vector<bf16> output((size_t)Rp * LANG_DIM, bf16(0));
+    stage("pre_encode", [&, nt](uint32_t r0, uint32_t re, int g0, int g1) {
+        const auto y = y_bf(r0, re, OUT_DIM);
         #pragma omp parallel num_threads(nt)
         {
-            std::vector<uint16_t> t((size_t)8 * OUT, 0);
+            std::vector<uint16_t> t((size_t)8 * OUT_DIM, 0);
             #pragma omp for schedule(static)
             for (int g = g0; g < g1; g++) {
                 for (int r = 8 * g; r < 8 * g + 8; r++) {
-                    uint16_t* tr = &t[(size_t)(r - 8 * g) * OUT];
-                    if (r >= n) { std::memset(tr, 0, (size_t)OUT * 2); continue; }
+                    uint16_t* tr = &t[(size_t)(r - 8 * g) * OUT_DIM];
+                    if (r >= n) { std::memset(tr, 0, (size_t)OUT_DIM * 2); continue; }
                     const uint16_t* yr = y(r);
-                    const __m512 s = _mm512_set1_ps(rms_scale(yr, OUT));
-                    for (uint32_t i = 0; i < OUT; i += 16) st_hu(tr + i, _mm512_mul_ps(ld_bf(yr + i), s));
+                    const __m512 s = _mm512_set1_ps(rms_scale(yr, OUT_DIM));
+                    for (uint32_t i = 0; i < OUT_DIM; i += 16) st_hu(tr + i, _mm512_mul_ps(ld_bf(yr + i), s));
                 }
-                eg2_acc16::pack_group(mhid.data() + x_bytes(8 * g, OUT), t.data(), OUT, OUT);
+                eg2_acc16::pack_group(mhid.data() + x_bytes(8 * g, OUT_DIM), t.data(), OUT_DIM, OUT_DIM);
             }
         }
-        mhid.sync_range_to_device_exact(x_bytes(r0, OUT), x_bytes((re + 7) / 8 * 8 - r0, OUT));
+        mhid.sync_range_to_device_exact(x_bytes(r0, OUT_DIM), x_bytes((re + 7) / 8 * 8 - r0, OUT_DIM));
     }, [&](size_t c) { launch(c, MM_LANG, my, mhid, w_lang); });
     stage("embed", [&](uint32_t r0, uint32_t re, int, int) {
-        const auto y = y_bf(r0, re, LANG);
-        for (uint32_t r = r0; r < re; r++) std::memcpy(static_cast<void*>(&output[(size_t)r * LANG]), y((int)r), (size_t)LANG * 2);
+        const auto y = y_bf(r0, re, LANG_DIM);
+        for (uint32_t r = r0; r < re; r++) std::memcpy(static_cast<void*>(&output[(size_t)r * LANG_DIM]), y((int)r), (size_t)LANG_DIM * 2);
     }, [](size_t) {});
     prof.print(audio_payload.num_audios, seq_len);
     this->last_seq_len_per_audio = seq_len_per_audio;

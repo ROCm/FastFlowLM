@@ -855,7 +855,7 @@ struct embedding_gemma2_npu::Impl {
                 K.resize((size_t)n * DK);
                 V.resize((size_t)n * DK);
             }
-            stage([&](uint32_t r0, uint32_t re, uint32_t r1) {
+            stage([&, nt](uint32_t r0, uint32_t re, uint32_t r1) {
                 sync_y(y_wide, r0, re, W);
                 const uint8_t* yq = u8p(y_wide.data());
                 if (swa) {

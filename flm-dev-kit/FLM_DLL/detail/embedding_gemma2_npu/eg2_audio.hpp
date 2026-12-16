@@ -70,7 +70,7 @@ class EG2_AudioTower{
         // 3 H (their input clip ranges are equal), o and conv pw2 of H, conv pw1 of 2 H, and each FFN's up (act 7: its
         // output clip, SiLU and down's input clip in the core) chained with down in one submission. The other clips,
         // the norms and the residuals are the host passes between the products, over groups of 8 rows. The subsample
-        // projection (H), pre_encode (OUT, with its bias) and embed_audio (OUT -> LANG, x in mhid) write bf16 y
+        // projection (H), pre_encode (OUT_DIM, with its bias) and embed_audio (OUT_DIM -> LANG_DIM, x in mhid) write bf16 y
         // (act 0).
         enum { MM_QKV, MM_HH, MM_PW1, MM_SS, MM_PRE, MM_LANG, MM_FFN };   // MM_FFN + 2 layer + ffn: the clip ranges are in the sequence
         struct clip { float in_lo, in_hi, out_lo, out_hi; };
@@ -105,7 +105,7 @@ class EG2_AudioTower{
 
         // the subsample projection, pre_encode (its bias in the tiles) and embed_audio as w16 tiles
         buffer<uint8_t> w_ss, w_pre, w_lang;
-        uint32_t OUT = 0, LANG = 0;
+        uint32_t OUT_DIM = 0, LANG_DIM = 0;
 };
 
 } // namespace eg2_tower

@@ -528,7 +528,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         // the tail of layer l - 1 (h = h + post_ffn_norm(down)), the head of layer l (x = norm1(h), then q, k, v)
         const uint16_t* wf = layer_idx > 0 ? eg2_host::u16p(post_ffn_norm_weight[layer_idx - 1].data()) : nullptr;
         const uint16_t* w1 = layer_idx < L ? eg2_host::u16p(layer_norm_1_weight[layer_idx].data()) : nullptr;
-        stage([&](uint32_t r0, uint32_t r1) {
+        stage([&, nt](uint32_t r0, uint32_t r1) {
             // the first layer writes the chunk's groups from seq_len8 too (zero x rows), which then stay zero
             const uint32_t re = wf ? r1 : std::min(r0 + R, Rp);
             if (wf) sync_y(my, OUT_N, r0, r1);
@@ -565,7 +565,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
             uint16_t* vb = vbuf.data();
             const uint16_t* cs = eg2_host::u16p(cos_emb.data());
             const uint16_t* sn = eg2_host::u16p(sin_emb.data());
-            stage([&](uint32_t r0, uint32_t r1) {
+            stage([&, nt](uint32_t r0, uint32_t r1) {
                 sync_y(mq, QKV_N, r0, r1);
                 #pragma omp parallel num_threads(nt)
                 {
@@ -644,7 +644,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
 
         // o [head][rows][64] per image -> the o product's x
         const uint16_t* ob = eg2_host::u16p(vattn_o.data());
-        stage([&](uint32_t r0, uint32_t r1) {
+        stage([&, nt](uint32_t r0, uint32_t r1) {
             #pragma omp parallel num_threads(nt)
             {
                 std::vector<uint16_t> t((size_t)8 * H);
@@ -666,7 +666,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         // h = h + post_o_norm(o); x = norm2(h); the GEGLU (tanh GELU of gate times up) and down in one submission
         const uint16_t* wo = eg2_host::u16p(post_o_norm_weight[layer_idx].data());
         const uint16_t* w2 = eg2_host::u16p(layer_norm_2_weight[layer_idx].data());
-        stage([&](uint32_t r0, uint32_t r1) {
+        stage([&, nt](uint32_t r0, uint32_t r1) {
             sync_y(my, OUT_N, r0, r1);
             #pragma omp parallel num_threads(nt)
             {
