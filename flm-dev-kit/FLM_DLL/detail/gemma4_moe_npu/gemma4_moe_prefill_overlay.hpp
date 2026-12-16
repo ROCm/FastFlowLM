@@ -92,6 +92,18 @@ public:
     ///        DQ_Y_UNREAD: the host reads none of y's rows before a later run's output sync
     ///        covers them (y only feeds another run): no invalidate after the run
     enum : unsigned { DQ_X_CLEAN = 1, DQ_Y_CLEAN = 2, DQ_Y_UNREAD = 4 };
+    /// \brief dequant_mm of rows row0 .. row0 + L - 1 of the staging buffers in place (x
+    ///        one of them at pitch Din, y the other at pitch Dout; no GLU / w_rows),
+    ///        started: wait_dq_rows() on it before any other overlay run. A projection can
+    ///        so go in parts while the host works on the rows of an earlier one.
+    /// \note No BO sync of x's or y's rows: the caller flushed x's, has no dirty line over
+    ///       y's, and sees the y rows it reads from the device itself. The run computes
+    ///       dq_rows(L) rows from row0 (x and y must span them): x's rows from x_rows on
+    ///       are zeroed and flushed here, the ones below must be finite; y's rows past
+    ///       row0 + L are written too.
+    flm_rt::run start_dq_rows(buffer<bf16>& y, buffer<bf16>& x, int row0, int L, int x_rows, buffer<u8>& weights,
+                              size_t w_offset, int Din, int Dout);
+    void wait_dq_rows(flm_rt::run& run);
 
     /// \brief one matrix of a batched run: rows row .. row + rows - 1 of the batch's
     ///        x / y buffers times the Q4_K matrix at w_offset (channel_bytes, glu_piece
@@ -213,17 +225,30 @@ private:
     npu_app buf_owner;    // the app the buffers below were created with
 
     // dequant_mm: one run per (rows computed, shape, weight offset, op the array comes
-    // from). The weight buffer is a call argument, so all layers share one run.
+    // from, first row). The weight buffer is a call argument, so all layers share one run.
     struct dq_key {
         int L_pad, Din, Dout, from;
         size_t w_offset, channel_bytes;
         int glu_piece, w_rows;
+        int row0;
         bool operator<(const dq_key& o) const {
-            return std::tie(L_pad, Din, Dout, from, w_offset, channel_bytes, glu_piece, w_rows)
-                 < std::tie(o.L_pad, o.Din, o.Dout, o.from, o.w_offset, o.channel_bytes, o.glu_piece, o.w_rows);
+            return std::tie(L_pad, Din, Dout, from, w_offset, channel_bytes, glu_piece, w_rows, row0)
+                 < std::tie(o.L_pad, o.Din, o.Dout, o.from, o.w_offset, o.channel_bytes, o.glu_piece, o.w_rows,
+                            o.row0);
         }
     };
     std::map<dq_key, npu_app> dq_runs;
+    /// \brief the run of a key (made on its first use), of L rows from key.row0
+    npu_app& _dq_app(const dq_key& key, int L);
+    // the start_dq_rows run in flight: what wait_dq_rows makes again if it did not complete
+    struct dq_pending {
+        dq_key key;
+        int L;
+        buffer<bf16>* y;
+        buffer<bf16>* x;
+        buffer<u8>* w;
+        std::chrono::steady_clock::time_point t0;
+    } dq_rows_run;
     /// Past this many cached runs the cache is dropped and rebuilt. Each entry is an
     /// npu_app (an XRT run plus its instruction buffer).
     static constexpr size_t MAX_DQ_RUNS = 2048;

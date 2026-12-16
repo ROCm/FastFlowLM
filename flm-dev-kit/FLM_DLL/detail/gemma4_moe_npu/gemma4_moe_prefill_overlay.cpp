@@ -719,16 +719,8 @@ void gemma4_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffe
 
     // the switch (if any) is part of the run, so the op the array comes from is part of the key
     auto run = [&]() {
-        const dq_key key{L_pad, Din, Dout, configured, w_offset, channel_bytes, glu_piece, w_rows};
-        auto it = dq_runs.find(key);
-        if (it == dq_runs.end()) {
-            if (dq_runs.size() >= MAX_DQ_RUNS) dq_runs.clear();
-            npu_app app = mgr->create_app();
-            dq_job job{0, L, w_offset, channel_bytes, glu_piece, w_rows};
-            gen_dq_seq(app.seq(), configured, {job}, (uint32_t)Din, (uint32_t)Dout, glu);
-            it = dq_runs.emplace(key, std::move(app)).first;
-        }
-        return it->second.run_for_state(by, bx, weights);
+        const dq_key key{L_pad, Din, Dout, configured, w_offset, channel_bytes, glu_piece, w_rows, 0};
+        return _dq_app(key, L).run_for_state(by, bx, weights);
     };
     sw.reset();
     const auto t_run = std::chrono::steady_clock::now();
@@ -742,6 +734,52 @@ void gemma4_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffe
     sw.lap(sync_us);
     if (!ys) copy_rows(y, (size_t)y_cols, by.data(), (size_t)Dy, L, y_cols * sizeof(bf16));
     sw.lap(copy_us);
+}
+
+npu_app& gemma4_moe_prefill_overlay::_dq_app(const dq_key& key, int L) {
+    auto it = dq_runs.find(key);
+    if (it == dq_runs.end()) {
+        if (dq_runs.size() >= MAX_DQ_RUNS) dq_runs.clear();
+        npu_app app = mgr->create_app();
+        dq_job job{key.row0, L, key.w_offset, key.channel_bytes, key.glu_piece, key.w_rows};
+        gen_dq_seq(app.seq(), key.from, {job}, (uint32_t)key.Din, (uint32_t)key.Dout, key.glu_piece > 0);
+        it = dq_runs.emplace(key, std::move(app)).first;
+    }
+    return it->second;
+}
+
+flm_rt::run gemma4_moe_prefill_overlay::start_dq_rows(buffer<bf16>& y, buffer<bf16>& x, int row0, int L, int x_rows,
+                                                      buffer<u8>& weights, size_t w_offset, int Din, int Dout) {
+    if (!fits(Din, Dout)) throw std::runtime_error(shape_error("dequant_mm rows", Din, Dout));
+    const int L_pad = dq_rows(L);
+    const size_t end = (size_t)row0 + L_pad;
+    if (L <= 0 || row0 < 0 || &x == &y || !((&x == &mm_x || &x == &mm_y) && (&y == &mm_x || &y == &mm_y))
+        || x.size() < end * Din || y.size() < end * Dout) {
+        throw std::runtime_error("[gemma4_moe] dequant_mm rows: not two staging buffers spanning the rows");
+    }
+    // x rows the run computes past the data: zero (their outputs are dropped)
+    const size_t z0 = (size_t)std::max(row0, x_rows);
+    if (z0 < end) {
+        std::fill(x.data() + z0 * Din, x.data() + end * Din, (bf16)0.0f);
+        x.sync_range_to_device_exact(z0 * Din * sizeof(bf16), (end - z0) * Din * sizeof(bf16));
+    }
+    dq_rows_run = dq_pending{dq_key{L_pad, Din, Dout, configured, w_offset, 0, 0, 0, row0}, L, &y, &x, &weights,
+                             std::chrono::steady_clock::now()};
+    flm_rt::run run = _dq_app(dq_rows_run.key, L).create_run(y, x, weights);
+    run.start();
+    configured = after(OP_DQ);
+    return run;
+}
+
+void gemma4_moe_prefill_overlay::wait_dq_rows(flm_rt::run& run) {
+    dq_pending& p = dq_rows_run;
+    run_again_on_failure("dequant_mm rows", run.wait(), configured, [&]() {
+        dq_key key = p.key;
+        key.from = configured;   // from a full switch now
+        return _dq_app(key, p.L).run_for_state(*p.y, *p.x, *p.w);
+    });
+    configured = after(OP_DQ);
+    record(p.t0, 0, p.key.Din, p.key.Dout);
 }
 
 bf16* gemma4_moe_prefill_overlay::staging(int index, size_t elems) {

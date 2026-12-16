@@ -136,8 +136,20 @@ private:
     ///        in the global layer's cache, or in the sliding layer's unrolled window (row
     ///        0 = position win_begin), whose rows then go into the ring too
     /// \param rope norms and ropes q|k|v rows [r0, r1) (it calls it for every row first)
+    /// \param split, qkv_rest 0, or q|k|v rows split .. L - 1 still computed by the run
+    ///        *qkv_rest (_qkv_in_parts): the rows before split readied while it runs
     void _attention_npu(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows, int win_begin,
-                        int q_stride, const std::function<void(int, int)>& rope);
+                        int q_stride, const std::function<void(int, int)>& rope, int split = 0,
+                        flm_rt::run* qkv_rest = nullptr);
+    /// \brief the first part's rows of a q|k|v projection run in two parts for the NPU
+    ///        attention (GEMMA4_MOE_QKV_PARTS): a sliding layer's first attention part, half
+    ///        a global layer's rows; 0: one run
+    int _qkv_split(const gemma4_moe_cpu::q4k_matrix& w, int L, bool global);
+    /// \brief y = x W^T, staging 1 = staging 0 W^T in place, in two runs: rows 0 .. split - 1
+    ///        waited on, the rest started (returned: wait_dq_rows on it). y is not
+    ///        invalidated (as DQ_Y_UNREAD).
+    flm_rt::run _qkv_in_parts(bf16* y, const gemma4_moe_cpu::q4k_matrix& w, const bf16* x, int L, int split,
+                              gemma4_moe_layer_buffers& buf);
     /// \param next the next layer's buffers (nullptr: the last layer): its input norm is
     ///        written with the residual (on the overlay)
     void _ffn(int layer, bf16* x, int L, gemma4_moe_layer_buffers& buf, const gemma4_moe_layer_buffers* next);

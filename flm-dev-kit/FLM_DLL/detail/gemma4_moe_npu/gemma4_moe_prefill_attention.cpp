@@ -41,12 +41,12 @@ void gemma4_moe_prefill_attention::_pack(packed_kv& p, int min_rows, const bf16*
 
 void gemma4_moe_prefill_attention::run_global(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride,
                                               const bf16* cache_k, const bf16* cache_v, int cache_rows, int pos0,
-                                              int L, int heads, int kv_heads, int DH) {
+                                              int L, int heads, int kv_heads, int DH, int pack_from) {
     if (!global_fits(pos0, L, cache_rows)) throw std::runtime_error("gemma4_moe global prefill attention: cache too short");
     // the run reads rows up to the end of its last round's 128-row block: all of them
     // packed again each call (the cache's earlier rows may have changed since)
     const int read_end = (pos0 + attn_rows(L) + ROUND - 1) / ROUND * ROUND;
-    _pack(global_packed, read_end, cache_k, cache_v, kv_heads, DH, 0, read_end, pos0 + L);
+    _pack(global_packed, read_end, cache_k, cache_v, kv_heads, DH, pack_from, read_end, pos0 + L);
     gemma4_moe_prefill_overlay::attn_shape a;
     a.L_begin = pos0;
     a.L = L;
@@ -65,6 +65,14 @@ void gemma4_moe_prefill_attention::run_global(buffer<bf16>& o, int o_stride, buf
     overlay->wait_attention(run, o, q, global_packed.buf, a);
 }
 
+int gemma4_moe_prefill_attention::pack_global(const bf16* cache_k, const bf16* cache_v, int pos0, int L,
+                                              int kv_heads, int DH, int rows) {
+    const int read_end = (pos0 + attn_rows(L) + ROUND - 1) / ROUND * ROUND;   // as run_global
+    rows = std::min(rows, read_end) / 16 * 16;
+    _pack(global_packed, read_end, cache_k, cache_v, kv_heads, DH, 0, rows, pos0 + L);
+    return rows;
+}
+
 void gemma4_moe_prefill_attention::reserve_window(int sliding_window, int L, int kv_row) {
     const int rows = sliding_window + attn_rows(L) + ROUND;
     if (rows <= swa_rows && kv_row == swa_row) return;
@@ -79,9 +87,7 @@ flm_rt::run gemma4_moe_prefill_attention::start_sliding(buffer<bf16>& o, int o_s
     if (window_read_end(L_begin, L) > swa_rows || kv_heads * DH != swa_row) {
         throw std::runtime_error("gemma4_moe sliding prefill attention: window buffer too small");
     }
-    // the rows the run reads, in whole tiles (swa_rows is a multiple of 128)
-    const int read_end = (window_read_end(L_begin, L) + 15) / 16 * 16;
-    _pack(swa_packed, swa_rows, window_k(), window_v(), kv_heads, DH, pack_from, read_end, L_begin + L);
+    pack_sliding(L_begin, L, kv_heads, DH, pack_from);
     gemma4_moe_prefill_overlay::attn_shape a;
     a.L_begin = L_begin;
     a.L = L;
@@ -99,6 +105,16 @@ flm_rt::run gemma4_moe_prefill_attention::start_sliding(buffer<bf16>& o, int o_s
     sliding_o = &o;
     sliding_q = &q;
     return overlay->start_attention(o, q, swa_packed.buf, a);
+}
+
+int gemma4_moe_prefill_attention::pack_sliding(int L_begin, int L, int kv_heads, int DH, int pack_from) {
+    if (window_read_end(L_begin, L) > swa_rows || kv_heads * DH != swa_row) {
+        throw std::runtime_error("gemma4_moe sliding prefill attention: window buffer too small");
+    }
+    // the rows the run reads, in whole tiles (swa_rows is a multiple of 128)
+    const int read_end = (window_read_end(L_begin, L) + 15) / 16 * 16;
+    _pack(swa_packed, swa_rows, window_k(), window_v(), kv_heads, DH, pack_from, read_end, L_begin + L);
+    return read_end;
 }
 
 void gemma4_moe_prefill_attention::wait_sliding(flm_rt::run& run) {

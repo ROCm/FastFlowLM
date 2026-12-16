@@ -52,8 +52,14 @@ public:
     /// \param q     [attn_rows(L)][q_stride], q head h at column h * DH (flushed)
     /// \param cache_k, cache_v the layer's decode cache rows [cache_rows][kv_heads * DH] on the
     ///              host (rows 0 .. pos0 + L - 1 current there; the run reads them packed)
+    /// \param pack_from the rows before it are packed already (pack_global of this call)
     void run_global(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride, const bf16* cache_k,
-                    const bf16* cache_v, int cache_rows, int pos0, int L, int heads, int kv_heads, int DH);
+                    const bf16* cache_v, int cache_rows, int pos0, int L, int heads, int kv_heads, int DH,
+                    int pack_from = 0);
+    /// \brief ahead of run_global of the same pos0 / L: cache rows 0 .. rows - 1 (current on
+    ///        the host) packed, in whole tiles
+    /// \return the rows packed: run_global's pack_from
+    int pack_global(const bf16* cache_k, const bf16* cache_v, int pos0, int L, int kv_heads, int DH, int rows);
 
     // ---- sliding layers ----
     /// \brief the unrolled window, at least `sliding_window + attn_rows(L) + 128` rows of
@@ -84,6 +90,10 @@ public:
     flm_rt::run start_sliding(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride, int L_begin, int L,
                               int heads, int kv_heads, int DH, int window, int row0 = 0, int pack_from = 0,
                               flm_rt::run* prev = nullptr);
+    /// \brief what start_sliding of the same L_begin / L packs (window rows pack_from up to
+    ///        the run's read end, those from L_begin + L on as zero), ahead of it
+    /// \return the run's read end: start_sliding's pack_from to pack nothing again
+    int pack_sliding(int L_begin, int L, int kv_heads, int DH, int pack_from);
     void wait_sliding(flm_rt::run& run);
 
     double pack_us = 0.0;   ///< packing K / V and flushing them, both kinds of layer (the caller resets it)

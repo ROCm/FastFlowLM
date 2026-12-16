@@ -31,6 +31,10 @@ const bool attn_check = std::getenv("GEMMA4_MOE_ATTN_CHECK") != nullptr;
 // query rows, the host readying a part while the NPU runs the one before (1: one run)
 const int sliding_parts =
     std::max(1, std::getenv("GEMMA4_MOE_SWA_PARTS") ? std::atoi(std::getenv("GEMMA4_MOE_SWA_PARTS")) : 2);
+// GEMMA4_MOE_QKV_PARTS=<1|2>: with the attention on the NPU, a layer's q|k|v projection in
+// two runs, the host readying the first part's rows while the NPU computes the second (1: one run)
+const int qkv_parts =
+    std::max(1, std::getenv("GEMMA4_MOE_QKV_PARTS") ? std::atoi(std::getenv("GEMMA4_MOE_QKV_PARTS")) : 2);
 // GEMMA4_MOE_NPU_TIMELINE=1: with GEMMA4_MOE_TIME_PREFILL, the NPU's busy time and its
 // idle gaps by the runs around them; the batched experts' rows (real / computed)
 const bool npu_timeline = std::getenv("GEMMA4_MOE_NPU_TIMELINE") != nullptr;
@@ -277,6 +281,46 @@ void gemma4_moe_prefill_context::_overlay_mm(bf16* y, const bf16* x, int L, gemm
     if (!(flags & overlay_t::DQ_Y_CLEAN)) _flushed(yi, L_pad * Dy);
 }
 
+int gemma4_moe_prefill_context::_qkv_split(const q4k_matrix& w, int L, bool global) {
+    using overlay_t = gemma4_moe_prefill_overlay;
+    const int round = gemma4_moe_prefill_attention::ROUND;
+    if (qkv_parts < 2 || !mm_on_npu || mm_check || overlay_t::padded_rows(w.N) != w.N || !overlay_t::fits(w.K, w.N))
+        return 0;
+    // the end of _attention_npu's first sliding part (half the rows if one part)
+    const int parts = global ? 2 : std::max(2, sliding_parts);
+    const int split = (int)(L / parts) / round * round;
+    if (split < round || split >= L) return 0;
+    // both runs' rows inside the staging buffers
+    const size_t end = (size_t)std::max(overlay_t::dq_rows(split), split + overlay_t::dq_rows(L - split));
+    if (overlay->batch_buffer(0, 0).size() < end * w.K || overlay->batch_buffer(1, 0).size() < end * w.N) return 0;
+    return split;
+}
+
+flm_rt::run gemma4_moe_prefill_context::_qkv_in_parts(bf16* y, const q4k_matrix& w, const bf16* x, int L, int split,
+                                                      gemma4_moe_layer_buffers& buf) {
+    using overlay_t = gemma4_moe_prefill_overlay;
+    buffer<bf16>& bx = overlay->batch_buffer(0, 0);
+    buffer<bf16>& by = overlay->batch_buffer(1, 0);
+    if (x != bx.data() || y != by.data()) throw std::logic_error("gemma4_moe: q|k|v in parts off the staging buffers");
+    // the syncs a dequant_mm makes, once for both runs: x's rows flushed, the host's
+    // lines over y's written back (before the NPU writes there)
+    const size_t x_elems = (size_t)L * w.K;
+    const size_t y_elems = (size_t)std::max(overlay_t::dq_rows(split), split + overlay_t::dq_rows(L - split)) * w.N;
+    if (stage_dirty[0]) {
+        sync_parallel(bx, true, 0, x_elems * sizeof(bf16),
+                      [&] { bx.sync_range_to_device_exact(0, x_elems * sizeof(bf16)); });
+        _flushed(0, x_elems);
+    }
+    if (stage_dirty[1]) {
+        sync_parallel(by, true, 0, y_elems * sizeof(bf16), [&] { by.sync_to_device(y_elems); });
+        _flushed(1, y_elems);
+    }
+    const size_t w_off = _w_offset(w, buf);
+    flm_rt::run first = overlay->start_dq_rows(by, bx, 0, split, L, *buf.proj, w_off, w.K, w.N);
+    overlay->wait_dq_rows(first);
+    return overlay->start_dq_rows(by, bx, split, L - split, L, *buf.proj, w_off, w.K, w.N);
+}
+
 void gemma4_moe_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int L, gemma4_moe_layer_buffers& buf,
                                      unsigned flags) {
     using overlay_t = gemma4_moe_prefill_overlay;
@@ -367,8 +411,15 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
                                   : gemma4_moe_prefill_attention::sliding_fits(H, KVH, DH, window));
 
     // q|k|v; for the NPU attention, which sees its rows part by part (_attention_npu), no
-    // invalidate of them all here
-    _mm(s_qkv, w_qkv, s_xn, L, buf, npu_attn ? gemma4_moe_prefill_overlay::DQ_Y_UNREAD : 0u);
+    // invalidate of them all here, and (GEMMA4_MOE_QKV_PARTS) in two runs: the second
+    // still on the NPU while _attention_npu readies the first one's rows
+    const int qkv_split = npu_attn ? _qkv_split(w_qkv, L, global) : 0;
+    flm_rt::run qkv_rest;
+    if (qkv_split) {
+        qkv_rest = _qkv_in_parts(s_qkv, w_qkv, s_xn, L, qkv_split, buf);
+    } else {
+        _mm(s_qkv, w_qkv, s_xn, L, buf, npu_attn ? gemma4_moe_prefill_overlay::DQ_Y_UNREAD : 0u);
+    }
     lap(stage_us[S_MM_ATTN], t);
 
     // where q/k norm + RoPE put this chunk's K / V: on the NPU straight into what the
@@ -402,7 +453,7 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     };
     _host_wrote(s_qkv, (size_t)L * w_qkv.N);
     if (npu_attn) {   // it norms and ropes the rows as it needs them
-        _attention_npu(layer, L, pos0, buf, rows, win_begin, w_qkv.N, rope);
+        _attention_npu(layer, L, pos0, buf, rows, win_begin, w_qkv.N, rope, qkv_split, &qkv_rest);
         lap(stage_us[S_ATTN], t);
     } else {
         rope(0, L);
@@ -495,7 +546,8 @@ void gemma4_moe_prefill_context::_attention_host(int layer, int L, int pos0, gem
 }
 
 void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows,
-                                                int win_begin, int q_stride, const std::function<void(int, int)>& rope) {
+                                                int win_begin, int q_stride, const std::function<void(int, int)>& rope,
+                                                int split, flm_rt::run* qkv_rest) {
     const gemma4_moe_layer_type_t type = desc.layer_type(layer);
     const bool global = desc.is_global_layer_idx(layer);
     const int DH = desc.head_dim(type);
@@ -520,7 +572,24 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
     bf16* const wk = global ? ck : attn_npu->window_k();
     bf16* const wv = global ? cv : attn_npu->window_v();
     if (global) {
-        ready(0, L);
+        int packed = 0;
+        if (split) {
+            // the cache rows before pos0 first (they may have come from the NPU), then the
+            // first part's rows readied and packed while the NPU computes the rest
+            if (pos0 > 0) {
+                const size_t bytes = (size_t)pos0 * row_bytes;
+                for (const size_t off : {(size_t)0, (size_t)rows * row_bytes}) {
+                    sync_parallel(*buf.kv_cache, false, off, bytes,
+                                  [&] { buf.kv_cache->sync_range_from_device_exact(off, bytes); });
+                }
+            }
+            ready(0, split);
+            packed = attn_npu->pack_global(ck, cv, pos0, L, KVH, DH, pos0 + split);
+            overlay->wait_dq_rows(*qkv_rest);
+            ready(split, L);
+        } else {
+            ready(0, L);
+        }
         _flushed(1, (size_t)L * q_stride);
         // this chunk's rows are already in the cache
         for (const size_t off : {(size_t)pos0 * row_bytes, ((size_t)rows + pos0) * row_bytes}) {
@@ -529,14 +598,14 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
         }
         const host_clock::time_point t_run = host_clock::now();
         // an overlay run: the o projection after it needs no full switch
-        if (pos0 > 0) {   // the rows before pos0 may have come from the NPU: see them first
+        if (pos0 > 0 && !split) {   // the rows before pos0 may have come from the NPU: see them first
             const size_t bytes = (size_t)pos0 * row_bytes;
             for (const size_t off : {(size_t)0, (size_t)rows * row_bytes}) {
                 sync_parallel(*buf.kv_cache, false, off, bytes,
                               [&] { buf.kv_cache->sync_range_from_device_exact(off, bytes); });
             }
         }
-        attn_npu->run_global(b_o, q_dim, b_q, q_stride, ck, cv, rows, pos0, L, H, KVH, DH);
+        attn_npu->run_global(b_o, q_dim, b_q, q_stride, ck, cv, rows, pos0, L, H, KVH, DH, packed);
         attn_global_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_run).count();
     } else {
         // the window: the ring's positions win_begin .. pos0 - 1 in order, then this chunk's
@@ -549,6 +618,15 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
         // (rope, q flush, start_sliding's packing of its K / V; the rows past its last key
         // as zero: nothing an earlier call left there can reach the result) while the NPU
         // runs the part before
+        // With q|k|v in two runs, the rows of the first (= the first part's) readied and
+        // packed while the NPU computes the rest.
+        int readied = 0, packed = 0;
+        if (split) {
+            ready(0, split);
+            packed = attn_npu->pack_sliding(L_begin, split, KVH, DH, 0);
+            overlay->wait_dq_rows(*qkv_rest);
+            readied = split;
+        }
         const host_clock::time_point t_run = host_clock::now();
         const int round = gemma4_moe_prefill_attention::ROUND;
         flm_rt::run run;
@@ -556,9 +634,12 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
             const int r1 = p + 1 >= sliding_parts ? L
                                                   : std::min(L, (int)((int64_t)L * (p + 1) / sliding_parts) / round * round);
             if (r1 <= r0) continue;
-            ready(r0, r1);
+            if (r1 > readied) ready(std::max(r0, readied), r1);
+            // the window rows packed already: an earlier part's, or the readied rows'
+            // (all the part reads if it is just them)
+            const int pack_from = r0 ? L_begin + r0 : !split ? 0 : r1 == split ? packed : L_begin + split;
             run = attn_npu->start_sliding(b_o, q_dim, b_q, q_stride, L_begin + r0, r1 - r0, H, KVH, DH, window, r0,
-                                          r0 ? L_begin + r0 : 0, r0 ? &run : nullptr);
+                                          pack_from, r0 ? &run : nullptr);
             r0 = r1;
         }
         _flushed(1, (size_t)L * q_stride);
