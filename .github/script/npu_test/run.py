@@ -85,10 +85,16 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="Comma-separated API test modules the change adds or edits "
                              "(changes.py api_modules): on the pr tier the api suite runs "
                              "every case of theirs but the manual ones, whatever its tier.")
+    parser.add_argument("--one-model-families", default="",
+                        help="Comma-separated families the change touches through their frontend "
+                             "alone (changes.py one_model_families): the pr tier tests one model of "
+                             "each (PR_CHAT's pick, else the smallest), not every one; a family also "
+                             "in --families is tested in full.")
     parser.add_argument("--families-only", action="store_true",
-                        help="On the pr tier, test the touched families (--families) and the "
-                             "required models alone: not one model of every family, nor the "
-                             "api suite's fixed models (changes.py families_only).")
+                        help="On the pr tier, test the touched families (--families, "
+                             "--one-model-families) and the required models alone: not one model "
+                             "of every family, nor the api suite's fixed models (changes.py "
+                             "families_only).")
     parser.add_argument("--panel", choices=("", "server", "http"), default="",
                         help="On the pr tier, the chat suite runs this panel's models (plan.py PANELS) "
                              "instead of one model of every family (changes.py panel).")
@@ -210,11 +216,12 @@ def main(argv=None) -> int:
     except Exception as exc:
         catalog, catalog_error = {}, f"`flm list --json` failed: {type(exc).__name__}: {exc}"
     families = [f.strip() for f in args.families.split(",") if f.strip()]
+    one_model = [f.strip() for f in args.one_model_families.split(",") if f.strip()]
     only = [m.strip() for m in args.models.split(",") if m.strip()] or None
     required = [m.strip() for m in args.required_models.split(",") if m.strip()]
     plan = Plan(catalog, args.tier, families, only_models=only, backend=args.backend,
                 required=required, host_os="windows" if os.name == "nt" else "linux",
-                families_only=args.families_only, panel=args.panel)
+                families_only=args.families_only, panel=args.panel, one_model_families=one_model)
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,
@@ -231,6 +238,8 @@ def main(argv=None) -> int:
     print(f"{args.label}: {args.tier} tier, {len(catalog)} catalog models, "
           f"suites: {', '.join(names)}" + (f", touched families: {', '.join(families)}"
                                            if families else "")
+          + (f", one model of: {', '.join(sorted(plan.one_model_families))}"
+             if plan.one_model_families else "")
           + (f", sensitive: {', '.join(args.sensitive)}" if args.sensitive else "")
           + (", merge queue live" if args.mq_live == "true" else "")
           + (", touched families only" if plan.families_only else "")
@@ -244,7 +253,7 @@ def main(argv=None) -> int:
         # A green run with no case is not coverage: say why it tests nothing (a
         # family with no NPU model, e.g. an oga-hipep-only template family).
         print(f"{args.label}: touched families only, and no NPU model in them "
-              f"({', '.join(families) or 'none'}): no suite has a model to test")
+              f"({', '.join(sorted(plan.touched_families)) or 'none'}): no suite has a model to test")
     try:
         if catalog_error:
             print(catalog_error)

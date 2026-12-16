@@ -22,8 +22,19 @@ outputs:
     description: '"true" unless only documentation or flm-dev-kit/ files changed.'
     value: ${{ steps.changes.outputs.run_tests }}
   families:
-    description: Comma-separated model families the change touches.
+    description: >
+      Comma-separated model families the change touches: the pr tier tests
+      every model in them. A pull request names the families it reaches
+      through their frontend alone in one-model-families instead.
     value: ${{ steps.changes.outputs.families }}
+  one-model-families:
+    description: >
+      Comma-separated families a pull request reaches through their frontend
+      alone (src/{common,include}/AutoModel/modeling_*; changes.py
+      one_model_families), not through their engine, catalog entries or a
+      new model: the pr tier tests one model of each, not every model. Empty
+      on every other event, which names them in families.
+    value: ${{ steps.changes.outputs.one_model_families }}
   asr-full:
     description: '"true" when the ASR code changed, so the whole ASR set runs.'
     value: ${{ steps.changes.outputs.asr_full }}
@@ -70,8 +81,9 @@ outputs:
   hipep-families:
     description: >
       Comma-separated families Test Windows HIPEP treats as touched: families,
-      and those of the oga-hipep entries the change edits without new weights,
-      which it tests one model of instead of each edited entry.
+      one-model-families, and those of the oga-hipep entries the change edits
+      without new weights, which it tests one model of instead of each edited
+      entry. It tests one model of every family it treats as touched.
     value: ${{ steps.changes.outputs.hipep_families }}
   devkit:
     description: >

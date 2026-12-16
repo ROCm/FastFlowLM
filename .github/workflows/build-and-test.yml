@@ -326,6 +326,11 @@ jobs:
     outputs:
       run: ${{ steps.detect.outputs.run }}
       families: ${{ steps.detect.outputs.families }}
+      # changes.py one_model_families: the families a pull request reaches
+      # through their frontend alone (modeling_*); the product test jobs test
+      # one model of each (npu_test plan.py), not every model as for
+      # families. Every other event names them in families.
+      one-model-families: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.one-model-families || '' }}
       asr-full: ${{ steps.detect.outputs.asr-full }}
       # The weekly run tests no product suite (see the top): its packages
       # get the install tests alone.
@@ -1609,6 +1614,7 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
+          one-model-families: ${{ needs.changes.outputs.one-model-families }}
           panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
@@ -1677,6 +1683,7 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
+          one-model-families: ${{ needs.changes.outputs.one-model-families }}
           panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
@@ -2021,6 +2028,7 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
+          one-model-families: ${{ needs.changes.outputs.one-model-families }}
           panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
@@ -2272,6 +2280,7 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
+          one-model-families: ${{ needs.changes.outputs.one-model-families }}
           panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}

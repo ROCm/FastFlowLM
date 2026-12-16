@@ -21,7 +21,16 @@ inputs:
     required: false
     default: all
   families:
-    description: Comma-separated model families the change touches.
+    description: >
+      Comma-separated model families the change touches: the pr tier tests
+      every model in them.
+    required: false
+    default: ""
+  one-model-families:
+    description: >
+      Comma-separated families the change touches through their frontend
+      alone (detect-changes one-model-families): the pr tier tests one model
+      of each, not every model; a family also in families is tested in full.
     required: false
     default: ""
   models:
@@ -200,6 +209,7 @@ runs:
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
         API_MODULES: ${{ inputs.api-modules }}
         FAMILIES_ONLY: ${{ inputs.families-only }}
+        ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
         PANEL: ${{ inputs.panel }}
       run: |
         export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
@@ -217,6 +227,7 @@ runs:
         [ "${CASE_TIERS}" = "off" ] && args+=(--case-tiers off)
         [ -n "${API_MODULES}" ] && args+=(--api-modules "${API_MODULES}")
         [ "${FAMILIES_ONLY}" = "true" ] && args+=(--families-only)
+        [ -n "${ONE_MODEL_FAMILIES}" ] && args+=(--one-model-families "${ONE_MODEL_FAMILIES}")
         [ -n "${PANEL}" ] && args+=(--panel "${PANEL}")
         run=(python3)
         if [ "${CLEAN_ENV}" = "true" ]; then
@@ -263,6 +274,7 @@ runs:
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
         API_MODULES: ${{ inputs.api-modules }}
         FAMILIES_ONLY: ${{ inputs.families-only }}
+        ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
         PANEL: ${{ inputs.panel }}
       run: |
         if (-not $env:FLM_MODEL_PATH) {
@@ -291,6 +303,7 @@ runs:
         if ($env:CASE_TIERS -eq 'off') { $cmdArgs += '--case-tiers=off' }
         if ($env:API_MODULES) { $cmdArgs += "--api-modules=$env:API_MODULES" }
         if ($env:FAMILIES_ONLY -eq 'true') { $cmdArgs += '--families-only' }
+        if ($env:ONE_MODEL_FAMILIES) { $cmdArgs += "--one-model-families=$env:ONE_MODEL_FAMILIES" }
         if ($env:PANEL) { $cmdArgs += "--panel=$env:PANEL" }
         if ($env:CLEAN_ENV -eq 'true') {
           $keep = @('Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'OS',

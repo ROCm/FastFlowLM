@@ -30,6 +30,10 @@ def families(out: dict[str, str]) -> set[str]:
     return set(filter(None, out["families"].split(",")))
 
 
+def one_model(out: dict[str, str]) -> set[str]:
+    return set(filter(None, out["one_model_families"].split(",")))
+
+
 class FakeGit:
     """Stands in for changes.Git: fixed file contents and changed lines."""
 
@@ -513,7 +517,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
+                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -717,7 +721,7 @@ class Panel(unittest.TestCase):
     def test_beside_a_family_file(self):
         out = cli("--files", "src/server/rest_handler.cpp", "src/common/AutoModel/modeling_lfm3.cpp",
                   "--event", "pull_request")
-        self.assertEqual((out["panel"], "lfm3" in families(out)), ("server", True))
+        self.assertEqual((out["panel"], "lfm3" in one_model(out)), ("server", True))
 
     def test_other_shared_code_keeps_the_whole_tier(self):
         for extra in ("src/common/AutoModel/automodel.cpp", ".github/script/npu_test/harness.py",
@@ -817,7 +821,8 @@ class FamiliesOnly(unittest.TestCase):
             with self.subTest(files=files):
                 out = self.out(*files)
                 self.assertEqual(out["families_only"], "true")
-                self.assertIn("lfm3", families(out))
+                # The frontend's family is one model (one_model_families), the engine's every model.
+                self.assertIn("lfm3", families(out) | one_model(out))
 
     def test_only_on_pull_requests(self):
         for event in ("push", "merge_group", "schedule", ""):
@@ -848,6 +853,96 @@ class FamiliesOnly(unittest.TestCase):
         d.devkit_everything = False
         self.assertTrue(d.families_only())
         d.unconfine("x")
+        self.assertFalse(d.families_only())
+
+
+class OneModelFamilies(unittest.TestCase):
+    """one_model_families: a pull request that reaches a family through its
+    frontend alone tests one model of it; its engine, its catalog entries or
+    a new model test every model (families), and win when both reach it."""
+
+    GEMMA4E = {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"}
+    LFM3 = {"lfm3", "lfm3-dspark", "d1"}
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def test_a_frontend_alone_is_one_model_of_each_family(self):
+        for files, expected in ((("src/common/AutoModel/modeling_gemma4e.cpp",), self.GEMMA4E),
+                                (("src/include/AutoModel/modeling_gemma4e.hpp",
+                                  "src/common/AutoModel/modeling_gemma4e_image.cpp"), self.GEMMA4E),
+                                (("src/common/AutoModel/modeling_gemma4e_audio.cpp",), self.GEMMA4E),
+                                (("src/common/AutoModel/modeling_gemma4e_dflash.cpp",),
+                                 {"gemma4e-dflash", "gemma4e-dflash-flash"}),
+                                (("src/common/AutoModel/modeling_lfm3.cpp",), self.LFM3)):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((families(out), one_model(out)), (set(), expected))
+                # Test Windows HIPEP still treats them as touched (one model of each, as always).
+                self.assertEqual(set(out["hipep_families"].split(",")), expected)
+                self.assertIn("one model each (frontend only): " + ", ".join(sorted(expected)), out["summary"])
+        # Confined to its families, so families_only too; beside shared code, still one model each.
+        self.assertEqual(self.out("src/common/AutoModel/modeling_lfm3.cpp")["families_only"], "true")
+        out = self.out("src/common/AutoModel/modeling_lfm3.cpp", "src/common/AutoModel/automodel.cpp")
+        self.assertEqual((out["families_only"], families(out), one_model(out)), ("false", set(), self.LFM3))
+
+    def test_engine_code_keeps_every_model(self):
+        for files, expected in ((("src/lib/xrt/lfm3_npu.dll",), self.LFM3),
+                                (("src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp",), self.GEMMA4E),
+                                (("src/lib/hrx/gemma4e_dflash.dll",), {"gemma4e-dflash"}),
+                                (("src/xclbins/Gemma3-4B-NPU2/a.xclbin",), {"gemma3"}),
+                                (("src/detail/gemm/gemm.cpp",), {"gemma4e", "gemma4e-flash"}),
+                                # The modeling_* frontends only: a subsystem's own frontend counts as its engine.
+                                (("src/common/parakeet_tdt/x.cpp",), {"parakeet-tdt-v2", "parakeet-tdt-v3"})):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((families(out), one_model(out)), (expected, set()))
+
+    def test_the_engine_wins_where_both_reach(self):
+        for files in (("src/common/AutoModel/modeling_lfm3.cpp", "src/lib/xrt/lfm3_npu.dll"),
+                      ("src/lib/xrt/lfm3_npu.dll", "src/common/AutoModel/modeling_lfm3.cpp")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((families(out), one_model(out)), (self.LFM3, set()))
+        # Only the families both reach: the gemma4e frontend beside the gemma4e-dflash engine.
+        out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", "src/lib/hrx/gemma4e_dflash.dll")
+        self.assertEqual((families(out), one_model(out)), ({"gemma4e-dflash"}, self.GEMMA4E - {"gemma4e-dflash"}))
+        self.assertEqual(set(out["hipep_families"].split(",")), self.GEMMA4E)
+
+    def test_catalog_entries_and_new_models_win_where_both_reach(self):
+        # #1495's shape: a frontend beside catalog entries (an edit, a new model).
+        base = json.loads(catalog(lfm3__a=("LFM3", "lfm3"), dspark__a=("DSPARK", "lfm3-dspark"),
+                                  d1__a=("D1", "d1")))
+        head = json.loads(json.dumps(base))
+        head["models"]["lfm3"]["a"]["default_context_length"] = 8192
+        head["models"]["d1"]["b"] = {"name": "D1-B", "details": {"family": "d1"}}
+        b, h = json.dumps(base), json.dumps(head)
+        git = FakeGit(base={changes.MODEL_LIST: b}, head={changes.MODEL_LIST: h})
+        d = changes.decide([changes.MODEL_LIST, "src/common/AutoModel/modeling_lfm3.cpp"], git, h)
+        d.pull_request = True
+        out = d.outputs()
+        self.assertEqual((families(out), one_model(out), out["new_models"]),
+                         ({"lfm3", "d1"}, {"lfm3-dspark"}, "d1:b"))
+
+    def test_only_on_pull_requests(self):
+        # A push, a merge queue entry: every model, as before (the net for a frontend that branches by model).
+        for event in ("push", "merge_group", "schedule", ""):
+            with self.subTest(event=event):
+                out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", event=event)
+                self.assertEqual((families(out), one_model(out)), (self.GEMMA4E, set()))
+                self.assertNotIn("one model each", out["summary"])
+
+    def test_a_family_the_head_catalog_lacks_is_dropped(self):
+        d = changes.decide(["src/common/AutoModel/modeling_lfm3.cpp"], None, catalog(lfm3__a=("LFM3", "lfm3")))
+        d.pull_request = True
+        self.assertEqual((d.outputs()["families"], d.outputs()["one_model_families"]), ("", "lfm3"))
+
+    def test_a_verified_swap_names_none(self):
+        d = changes.decide(["src/common/AutoModel/modeling_lfm3.cpp"])
+        d.pull_request = True
+        d.skip_for_swap()
+        out = d.outputs()
+        self.assertEqual((out["families"], out["one_model_families"], out["hipep_families"]), ("", "", ""))
         self.assertFalse(d.families_only())
 
 

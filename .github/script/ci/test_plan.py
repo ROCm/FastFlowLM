@@ -392,6 +392,88 @@ class FamiliesOnly(unittest.TestCase):
                          Plan(cat, "full", ["lfm3"]).chat())
 
 
+def gemma_catalog() -> dict:
+    return {m.id: m for m in (
+        Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+        Model(id="gemma4-it:e2b", family="gemma4e", size=2e9, asr=True),
+        Model(id="gemma4-it:e4b", family="gemma4e", size=4e9, asr=True),
+        Model(id="nemotron3.5-bolt:e4b", family="gemma4e", size=4e9, asr=True),
+        Model(id="gemma4-it-oga-hipep:26b-a4b", family="gemma4e", size=16e9, backend="oga-hipep"),
+        Model(id="gemma4-mtp:e4b", family="gemma4e-dflash", size=0.16e9, asr=True, base="gemma4-it:e4b"),
+        Model(id="nemotron3.5-bolt-dflash:e4b", family="gemma4e-dflash", size=0.27e9, asr=True,
+              base="nemotron3.5-bolt:e4b"),
+        Model(id="lfm3:1.7b", family="lfm3", size=1.7e9),
+        Model(id="lfm3:8b", family="lfm3", size=8e9),
+        Model(id="d1-omni:600m", family="d1", size=0.9e9, labels=["decision"]),
+        Model(id="d1:2b", family="d1", size=2.4e9, labels=["decision"]),
+    )}
+
+
+class OneModelFamilies(unittest.TestCase):
+    """--one-model-families: a family the change touches through its frontend
+    alone gets one model (PR_CHAT's pick, else its smallest) in each suite its
+    models run; a --families family still gets every model, and wins."""
+
+    def test_chat_tests_one_model_of_each(self):
+        cat = gemma_catalog()
+        p = Plan(cat, "pr", [], one_model_families=["gemma4e", "gemma4e-dflash", "lfm3"], families_only=True)
+        # PR_CHAT's pick (gemma4e), else the smallest NPU model: a family PR_CHAT
+        # maps to None (gemma4e-dflash) still gets one, never the GPU entry.
+        self.assertEqual(sorted(p.chat()), ["gemma4-it:e2b", "gemma4-mtp:e4b", "lfm3:1.7b"])
+        self.assertEqual(p.touched_families, {"gemma4e", "gemma4e-dflash", "lfm3"})
+        # Touched in full: every NPU model of each.
+        p = Plan(cat, "pr", ["gemma4e", "gemma4e-dflash", "lfm3"], families_only=True)
+        self.assertEqual(sorted(p.chat()), ["gemma4-it:e2b", "gemma4-it:e4b", "gemma4-mtp:e4b", "lfm3:1.7b",
+                                            "lfm3:8b", "nemotron3.5-bolt-dflash:e4b", "nemotron3.5-bolt:e4b"])
+
+    def test_families_win(self):
+        p = Plan(gemma_catalog(), "pr", ["lfm3"], one_model_families=["lfm3", "gemma4e"], families_only=True)
+        self.assertEqual(p.one_model_families, {"gemma4e"})
+        self.assertEqual(sorted(p.chat()), ["gemma4-it:e2b", "lfm3:1.7b", "lfm3:8b"])
+
+    def test_beside_the_whole_tier(self):
+        # Not families_only: the pr tier's one model of every family stays, and a
+        # one-model family adds its own pick where the tier has none for it.
+        cat = gemma_catalog()
+        chat = Plan(cat, "pr", [], one_model_families=["gemma4e", "gemma4e-dflash"]).chat()
+        self.assertIn("gemma4-mtp:e4b", chat)
+        for model in ("gemma4-it:e4b", "nemotron3.5-bolt:e4b", "nemotron3.5-bolt-dflash:e4b"):
+            self.assertNotIn(model, chat)
+        self.assertIn("nemotron3.5-bolt-dflash:e4b", Plan(cat, "pr", ["gemma4e-dflash"]).chat())
+
+    def test_every_suite_gets_one(self):
+        cat = gemma_catalog()
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                p = Plan(cat, "pr", [], host_os=host, families_only=True,
+                         one_model_families=["gemma4e", "gemma4e-dflash", "d1"])
+                # api and prefix_cache: one model of each chat family, the draft family's too.
+                self.assertEqual(sorted(p.suite("api")), ["gemma4-it:e2b", "gemma4-mtp:e4b"])
+                self.assertEqual(sorted(p.suite("prefix_cache")), ["gemma4-it:e2b", "gemma4-mtp:e4b"])
+                # asr_chat: one model with audio of each; decision: the family's smallest.
+                self.assertEqual(sorted(p.suite("asr_chat")), ["gemma4-it:e2b", "gemma4-mtp:e4b"])
+                self.assertEqual(p.suite("decision"), ["d1-omni:600m"])
+        # Touched in full, the draft family still runs every model through api.
+        p = Plan(cat, "pr", ["gemma4e-dflash"], host_os="linux", families_only=True)
+        self.assertEqual(sorted(p.suite("api")), ["gemma4-mtp:e4b", "nemotron3.5-bolt-dflash:e4b"])
+
+    def test_a_gpu_run_counts_them_as_touched(self):
+        cat = {m.id: m for m in (
+            Model(id="qwen3.8-oga-hipep:27b", family="qwen3.5", size=17e9, backend="oga-hipep"),
+            Model(id="gemma3-oga-hipep:4b", family="gemma3", size=4e9, backend="oga-hipep"),
+            Model(id="gemma3-oga-hipep:27b", family="gemma3", size=20e9, backend="oga-hipep"),
+        )}
+        self.assertEqual(Plan(cat, "pr", [], backend="oga-hipep", one_model_families=["gemma3"]).chat(),
+                         ["gemma3-oga-hipep:4b", "qwen3.8-oga-hipep:27b"])
+
+    def test_other_tiers_unchanged(self):
+        cat = gemma_catalog()
+        for tier in ("install", "full"):
+            with self.subTest(tier=tier):
+                self.assertEqual(Plan(cat, tier, [], one_model_families=["lfm3"]).chat(),
+                                 Plan(cat, tier, []).chat())
+
+
 class Decision(unittest.TestCase):
     def test_d1_and_labelled_models_are_decision_models_not_chat(self):
         for tier in ("install", "pr", "full"):
