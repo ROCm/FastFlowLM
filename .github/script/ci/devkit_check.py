@@ -534,13 +534,6 @@ CATALOG_ALLOW = {
         "the prebuilt AIE assembler the dev-kit engines and kernel hosts link, no engine library",
     "src/lib/xrt/aiebu_static.lib":
         "the prebuilt AIE assembler (Windows) the dev-kit engines link, no engine library",
-    # flm_util tells which NPU generation the host has (utils/npu_platform.hpp).
-    "src/lib/xrt/flm_util.dll":
-        "the prebuilt NPU platform probe flm links (utils/npu_platform.hpp), no engine library",
-    "src/lib/xrt/flm_util.lib":
-        "the prebuilt NPU platform probe flm links (utils/npu_platform.hpp), no engine library",
-    "src/lib/xrt/libflm_util.so":
-        "the prebuilt NPU platform probe flm links (utils/npu_platform.hpp), no engine library",
     # aie4 (npu3) engines: built by flm-dev-kit/aie4-launchlib, not FLM_DLL.
     "src/lib/xrt/qwen3_5vl_npu_aie4.dll":
         "the aie4 engine flm-dev-kit/aie4-launchlib/qwen3_5vl_npu builds (its Makefile/CMakeLists.txt)",
@@ -548,26 +541,6 @@ CATALOG_ALLOW = {
         "the aie4 engine flm-dev-kit/aie4-launchlib/qwen3_5vl_npu builds (its Makefile/CMakeLists.txt)",
     "src/lib/xrt/libqwen3_5vl_npu_aie4.so":
         "the aie4 engine flm-dev-kit/aie4-launchlib/qwen3_5vl_npu builds (its Makefile/CMakeLists.txt)",
-    "src/lib/xrt/qwen3_6_moe_npu_aie4.dll":
-        "a prebuilt aie4 engine; its sources are not in flm-dev-kit/aie4-launchlib yet",
-    "src/lib/xrt/qwen3_6_moe_npu_aie4.lib":
-        "a prebuilt aie4 engine; its sources are not in flm-dev-kit/aie4-launchlib yet",
-    "src/lib/xrt/libqwen3_6_moe_npu_aie4.so":
-        "a prebuilt aie4 engine; its sources are not in flm-dev-kit/aie4-launchlib yet",
-    "src/lib/xrt/qwen3_6_pruned_npu3_aie4.dll":
-        "a prebuilt aie4 engine; its sources are not in flm-dev-kit/aie4-launchlib yet",
-    "src/lib/xrt/qwen3_6_pruned_npu3_aie4.lib":
-        "a prebuilt aie4 engine; its sources are not in flm-dev-kit/aie4-launchlib yet",
-    "src/lib/xrt/libqwen3_6_pruned_npu3_aie4.so":
-        "a prebuilt aie4 engine; its sources are not in flm-dev-kit/aie4-launchlib yet",
-    "src/lib/xrt/libqwen3_6_moe_mxint8_npu_aie4.so":
-        "a prebuilt aie4 engine; its sources are not in flm-dev-kit/aie4-launchlib yet",
-    "src/lib/xrt/libminicpm_v_4_7_npu_aie4.so":
-        "a prebuilt aie4 engine; its sources are not in flm-dev-kit/aie4-launchlib yet",
-    "src/lib/xrt/libminicpm_v_4_7_q8_npu_aie4.so":
-        "a prebuilt aie4 engine; its sources are not in flm-dev-kit/aie4-launchlib yet",
-    "src/lib/xrt/libminicpm_v_4_7_mxint8_npu_aie4.so":
-        "a prebuilt aie4 engine; its sources are not in flm-dev-kit/aie4-launchlib yet",
 }
 
 MK_TARGET = re.compile(r"^\s*TARGET\s*[:?]?=\s*\$\((?:LIB_DIR|BUILD_DIR)\)/(?:lib)?([A-Za-z0-9_]+)\.(?:so|dll)\s*$")

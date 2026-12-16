@@ -1,5 +1,0 @@
-D = 1024
-EPS = 1e-6
-
-[io]
-out_h = "none"

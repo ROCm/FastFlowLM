@@ -33,7 +33,7 @@ constexpr std::string_view platform_id(npu_platform platform) {
 }
 
 /// \brief a catalog id with the old name of npu3 ("dev04") read as "npu3"
-/// \note The prebuilt flm_util and catalogs written before the rename say "dev04".
+/// \note Catalogs and overlays written before the rename say "dev04".
 constexpr std::string_view canonical_platform_id(std::string_view text) {
     return text == "dev04" ? platform_id(npu_platform::npu3) : text;
 }
@@ -61,12 +61,20 @@ constexpr npu_platform platform_from_corelib_arch(std::string_view arch) {
 /// \return the generation of the NPU in this host
 /// \note A build that links corelib asks corelib, which reads the device
 ///       itself: FastFlowLM keeps no table of devices. An XRT build
-///       without corelib asks flm_util (lib/xrt) instead. A build with
+///       without corelib reads the XRT device name instead
+///       (platform_from_device_name). A build with
 ///       neither, or whose answer names no generation, answers
 ///       default_npu_platform(): npu3 for an aie4 build, whose flm
 ///       engines and corelib's models are offered side by side, else aie2p.
 ///       Asked once per process.
 npu_platform get_device();
+
+/// \brief the generation an XRT device name stands for
+/// \param name xrt::info::device::name of the NPU
+/// \return npu3 when one word of the name is npu3's (kept only as its
+///         hash, since npu3 is not announced), aie2p for a Strix or
+///         Krackan name, nullopt for any other name
+std::optional<npu_platform> platform_from_device_name(std::string_view name);
 
 /// \brief parse a catalog platform id
 /// \param text the id, e.g. "npu3"

@@ -1,5 +1,0 @@
-D = 2048
-INTER = 512
-EXPERTS = 192
-TOP_K = 8
-EPS = 1e-06

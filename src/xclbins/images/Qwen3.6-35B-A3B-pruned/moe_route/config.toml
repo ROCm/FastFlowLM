@@ -1,3 +1,0 @@
-EXPERTS = 192
-TOP_K = 8
-ROUTER_X = "bf16"

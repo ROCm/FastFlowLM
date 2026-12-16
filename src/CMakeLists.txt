@@ -388,20 +388,11 @@ if(FLM_ENABLE_CORE)
         endif()
     endif()
 elseif(NOT FLM_USE_HRX)
-    # Without corelib, flm_util (prebuilt, in lib/xrt) tells which
-    # NPU generation this host has (common/npu_platform.cpp), so a default build
-    # runs the aie4 engines on npu3 (flm_backend.hpp). A corelib build
-    # asks corelib and does not link it.
-    if(WIN32)
-        set(_flm_util_lib "${FLM_ENGINE_LIB_DIR}/flm_util.lib")
-    else()
-        set(_flm_util_lib "${FLM_ENGINE_LIB_DIR}/libflm_util.so")
-    endif()
-    if(NOT EXISTS "${_flm_util_lib}")
-        message(FATAL_ERROR "${FLM_ENGINE_LIB_DIR} has no flm_util (the prebuilt flm_util of src/lib/xrt)")
-    endif()
-    target_link_libraries(flm PRIVATE flm_util)
-    target_compile_definitions(flm PRIVATE FLM_NPU_UTIL=1)
+    # Without corelib, flm reads the XRT device name to tell which NPU
+    # generation this host has (common/npu_platform.cpp), so a default build
+    # runs the aie4 engines on npu3 (flm_backend.hpp). A corelib build asks
+    # corelib instead.
+    target_compile_definitions(flm PRIVATE FLM_NPU_XRT_DETECT=1)
 endif()
 
 if(FLM_ENABLE_OGA_HIPEP)

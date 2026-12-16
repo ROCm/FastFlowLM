@@ -36,7 +36,7 @@ struct NextEngine {
 };
 
 /// \brief whether this machine runs the aie4 engine library `library`
-/// \param library e.g. "qwen3_6_moe_npu_aie4"; nullptr for a family without one
+/// \param library e.g. "qwen3_5vl_npu_aie4"; nullptr for a family without one
 /// \note utils::get_device(), the platform the catalog picked the weights for.
 bool runs_next_engine(const char* library);
 
@@ -70,7 +70,7 @@ public:
             throw std::runtime_error("flm backend needs an LM_Config");
         }
         // The library first: in an aie4 build the linked engine of a
-        // shared class (qwen3_6_moe_npu) is one family's, not every family's.
+        // shared class (qwen3_5vl_npu) is one family's, not every family's.
         const bool next = runs_next_engine(next_library);
         if (kTakesDevice<Engine> || next) {
             if (!context.device) {

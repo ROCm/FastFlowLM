@@ -226,49 +226,40 @@ void test_npu3_offers_only_ported_flm_families() {
     // A build with only the FastFlowLM kernels, on npu3 silicon. Every
     // aie2p-only entry is pruned by the generation and the -core entries by
     // the kernels they would need; what is left is the FastFlowLM families
-    // that have an aie4 engine.
+    // that have an aie4 engine built from flm-dev-kit: Qwen3.5 2B and 4B.
     auto next = open_catalog("npu3", {"flm"});
-    const auto ported = [](const std::string& tag) {
-        return tag.rfind("qwen3.6-moe", 0) == 0;
-    };
-    // the family alias ("qwen3.6-moe") is a tag too
+    const auto ported = [](const std::string& tag) { return tag == "qwen3.5" || tag.rfind("qwen3.5:", 0) == 0; };
+    // the family alias ("qwen3.5") is a tag too
     for (const auto& tag : next.all_tags) {
         TEST_REQUIRE(ported(tag));
     }
-    TEST_REQUIRE(next.is_model_supported("qwen3.6-moe:35b-a3b"));
-    TEST_REQUIRE(!next.is_model_supported("qwen3.5:4b"));
-    TEST_REQUIRE(!next.is_model_supported("qwen3.5:2b"));
+    TEST_REQUIRE(next.is_model_supported("qwen3.5:2b"));
+    TEST_REQUIRE(next.is_model_supported("qwen3.5:4b"));
+    TEST_REQUIRE(!next.is_model_supported("qwen3.5:9b"));
+    TEST_REQUIRE(!next.is_model_supported("qwen3.6-moe:35b-a3b"));
+    TEST_REQUIRE(!next.is_model_supported("minicpm-v-4.7:1b"));
     TEST_REQUIRE(!next.is_model_supported(kPhiTag));
     TEST_REQUIRE(!next.is_model_supported(kCoreTag));
-    TEST_REQUIRE(!next.is_model_supported("qwen3.6-moe-core:35b-a3b"));
+    TEST_REQUIRE(!next.is_model_supported("qwen3.5-core:4b"));
     TEST_REQUIRE(!next.is_model_supported("llama3.2:1b"));
     // Asking anyway falls back to a model that is offered, as on any
     // non-empty catalog, never to the pruned one.
     TEST_REQUIRE(ported(next.get_model_info(kPhiTag).first));
 
     // npu3 weights are their own revision, in their own folder; aie2p keeps its own
-    const auto next_info = next.get_model_info("qwen3.6-moe:35b-a3b").second;
-    TEST_REQUIRE(next_info.at("name") == "Qwen3.6-35B-A3B-dev04");
-    TEST_REQUIRE(next_info.at("model_info_key") == "qwen3.6-moe:35b-a3b-dev04");
-    TEST_REQUIRE(next_info.at("url").get<std::string>().find("/resolve/aie_next") != std::string::npos);
-    TEST_REQUIRE(!next_info.contains("ms_url"));
+    const auto next_info = next.get_model_info("qwen3.5:4b").second;
+    TEST_REQUIRE(next_info.at("name") == "Qwen3.5-4B-dev04");
+    TEST_REQUIRE(next_info.at("model_info_key") == "qwen3.5:4b-dev04");
     TEST_REQUIRE(!next_info.contains("platform_sources"));
-    const auto stock_info = open_catalog("aie2p", {"flm"}).get_model_info("qwen3.6-moe:35b-a3b").second;
-    TEST_REQUIRE(stock_info.at("name") == "Qwen3.6-35B-A3B-NPU2");
-    TEST_REQUIRE(stock_info.contains("ms_url"));
+    const auto stock_info = open_catalog("aie2p", {"flm"}).get_model_info("qwen3.5:4b").second;
+    TEST_REQUIRE(stock_info.at("name") == "Qwen3.5-4B-NPU2");
     TEST_REQUIRE(!stock_info.contains("platform_sources"));
 
-    // the MXINT8 engine runs the same npu3 weights, from the same folder
-    const auto mx_info = next.get_model_info("qwen3.6-moe-mxint8:35b-a3b").second;
-    TEST_REQUIRE(mx_info.at("name") == next_info.at("name"));
-    TEST_REQUIRE(mx_info.at("model_info_key") == next_info.at("model_info_key"));
-    TEST_REQUIRE(!open_catalog("aie2p", {"flm"}).is_model_supported("qwen3.6-moe-mxint8:35b-a3b"));
-
-    // With corelib linked too, npu3 has two qwen3.6-moe implementations: the
+    // With corelib linked too, npu3 has two Qwen3.5 implementations: the
     // FastFlowLM one and the corelib one, each under its own tag.
     auto both = open_core();
-    TEST_REQUIRE(both.get_model_info("qwen3.6-moe:35b-a3b").second.at("backend") == "flm");
-    TEST_REQUIRE(both.get_model_info("qwen3.6-moe-core:35b-a3b").second.at("backend") == "core");
+    TEST_REQUIRE(both.get_model_info("qwen3.5:4b").second.at("backend") == "flm");
+    TEST_REQUIRE(both.get_model_info("qwen3.5-core:4b").second.at("backend") == "core");
 }
 
 void test_the_tag_name_decides_the_backend() {
@@ -413,7 +404,7 @@ void test_an_entry_is_pruned_by_the_silicon_it_names() {
     TEST_REQUIRE(npu3.is_model_supported("legacy:1b"));
     TEST_REQUIRE(npu3.get_model_info("legacy:1b").second.at("name") == "Legacy-npu3");
     TEST_REQUIRE(!aie2p.is_model_supported("legacy:1b"));
-    // the prebuilt flm_util still names npu3 "dev04"
+    // catalogs written before the rename name npu3 "dev04"
     model_list legacy_id(list_path, exe_dir, "dev04", {"flm"});
     TEST_REQUIRE(legacy_id.is_model_supported("next:1b"));
 
@@ -993,7 +984,7 @@ void test_provider_inventory_preserves_all_implicit_builtin_models() {
 void test_platform_helpers() {
     TEST_REQUIRE(utils::parse_platform("aie2p") == utils::npu_platform::aie2p);
     TEST_REQUIRE(utils::parse_platform("npu3") == utils::npu_platform::npu3);
-    // npu3's name before the rename (the prebuilt flm_util, older catalogs)
+    // npu3's name before the rename (older catalogs and overlays)
     TEST_REQUIRE(utils::parse_platform("dev04") == utils::npu_platform::npu3);
     TEST_REQUIRE(utils::canonical_platform_id("dev04") == "npu3");
     TEST_REQUIRE(utils::canonical_platform_id("aie2p") == "aie2p");
@@ -1002,6 +993,16 @@ void test_platform_helpers() {
     TEST_REQUIRE(utils::parse_platform(utils::platform_id(utils::npu_platform::npu3)) ==
                  utils::npu_platform::npu3);
     TEST_REQUIRE(utils::default_npu_platform() == utils::npu_platform::aie2p);
+
+    // an XRT build without corelib reads the device name: Strix and Krackan
+    // names are aie2p, an unknown name (or none) names no generation
+    TEST_REQUIRE(utils::platform_from_device_name("NPU Strix") == utils::npu_platform::aie2p);
+    TEST_REQUIRE(utils::platform_from_device_name("NPU Strix Halo") == utils::npu_platform::aie2p);
+    TEST_REQUIRE(utils::platform_from_device_name("NPU Krackan") == utils::npu_platform::aie2p);
+    TEST_REQUIRE(!utils::platform_from_device_name("").has_value());
+    TEST_REQUIRE(!utils::platform_from_device_name("NPU Phoenix").has_value());
+    // only npu3's own word counts, not its ids in FastFlowLM
+    TEST_REQUIRE(!utils::platform_from_device_name("npu3 aie4 dev04").has_value());
 
     // corelib names the NPU; only its npu_aiem is npu3, and anything else,
     // no NPU included, is the default.

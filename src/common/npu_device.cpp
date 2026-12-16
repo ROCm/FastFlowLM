@@ -12,8 +12,9 @@
 
 #if defined(_WIN32) && defined(FLM_ENABLE_OGA_HIPEP)
 #include <delayimp.h>
+#include "utils/xrt_imports.hpp"
 
-static HRESULT load_xrt_imports() {
+HRESULT load_xrt_imports() {
     __try {
         return __HrLoadAllImportsForDll("xrt_coreutil.dll");
     } __except (GetExceptionCode() == VcppException(ERROR_SEVERITY_ERROR, ERROR_MOD_NOT_FOUND) ||
