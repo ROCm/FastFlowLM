@@ -51,8 +51,8 @@ EG2_VisionTower::EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_insta
     this->proj_high_precision = npu->register_xclbin(utils::path_join(xclbin_dir, "vision_mm_high_precision.xclbin"));
 
     this->vattn_apps.push_back(guest ? mm->create_app() : this->fla->create_app());
-    this->patch_embedder_posisiton_embedding_dim_0_app = this->proj->create_app();//this->proj->create_app(); //TODO: this might not needeD?
-    this->patch_embedder_posisiton_embedding_dim_1_app = this->proj->create_app();//this->proj->create_app();
+    this->patch_embedder_posisiton_embedding_dim_0_app = this->proj->create_app();
+    this->patch_embedder_posisiton_embedding_dim_1_app = this->proj->create_app();
     this->patch_embedding_app                          = this->proj_high_precision->create_app();//this->proj->create_app();
     this->vision_to_language_input_projection_app = this->proj->create_app();
 
@@ -425,7 +425,6 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
     memset(hidden_state.data(), 0, hidden_state.size() * sizeof(bf16));
 
     // now, we sum the two dim
-    //TODO: use avx512 for it later
 
     {
 
@@ -688,27 +687,6 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         prof.tick("mlp");
     }
 
-    // //TODO: FIXME: DEBUG
-    // {
-
-    //     buffer<bf16> ref__hidden_states_after_ffn_residual;
-    //     reference_tensor.load_weights(
-    //         ref__hidden_states_after_ffn_residual,
-    //         "Gemma4VisionEncoderLayer_" + std::to_string(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS-1) + "_final_hidden_states"
-    //     );
-    //     for(int i = 0, ref_offset=0; i < image_payload.num_images; i++){
-    //         memcpy(
-    //             hidden_state.data() + start_seq_len_index_per_image[i]*Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-    //             ref__hidden_states_after_ffn_residual.data() + ref_offset,
-    //             seq_len_per_image[i] * cfg.GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16)
-    //         );
-    //         ref_offset+= image_payload.image_patch__element_per_patch[i].first*cfg.GEMMA4E_VISION_HIDDEN_SIZE; // use unpadded ref stride
-    //     }
-
-    // }
-
-    // // debug, print all the content in seq_len_per_image
-
     prof.tick("host");
     // the vision pooler stage
     std::vector<int> k_per_image;
@@ -815,7 +793,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
 
         if (kNoVisionCache || this->final_proj_seq_built_ != (int)padded_vision_output_token_size) {
     generate_mm_sequence<bf16, bf16>(*this->vision_to_language_input_projection_app.seq(),
-        padded_vision_output_token_size, Padded_GEMMA4E_VISION_HIDDEN_SIZE,cfg.GEMMA4E_VISION_IMAGE_OUTPUT_SIZE,  //TODO: FIXME:
+        padded_vision_output_token_size, Padded_GEMMA4E_VISION_HIDDEN_SIZE,cfg.GEMMA4E_VISION_IMAGE_OUTPUT_SIZE,
         MM_tile_M,MM_tile_K,MM_tile_N,
         8,8,8,
         rtp_address, rtp_sync_lock_id,
@@ -836,7 +814,6 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
     prof.tick("pool_proj");
     prof.print(image_payload.num_images, seq_len);
 
-    ///TODO: consider change the output type interface
     std::vector<bf16> final_res(padded_vision_output_token_size *cfg.GEMMA4E_VISION_IMAGE_OUTPUT_SIZE );
     memcpy(
         final_res.data(),

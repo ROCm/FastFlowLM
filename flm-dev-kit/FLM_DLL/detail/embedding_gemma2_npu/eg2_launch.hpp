@@ -9,7 +9,7 @@
 ///        The switches are built offline by aie2p-launchlib (flm-dev-kit/FLM_Xclbin/Embedding_Gemma2/eg2_switches)
 ///        from the kernels' own configuration: per switch K its instruction stream (K.txn) and control packets
 ///        (K.pkt); XRT argument 3 + packet_arg takes the packet buffer. They ship as ONE file,
-///        xclbins/<model>/eg2.switches:
+///        eg2.switches in the model's xclbin folder:
 ///            "EG2SW1\n", then per switch a line "K <packet_arg> <txn bytes> <pkt bytes>\n", a line "END\n",
 ///            then the blobs in that order (K.txn, K.pkt, next switch, ...).
 ///        A directory of the loose files (K.txn, K.pkt, switches.txt) loads too (rig).
