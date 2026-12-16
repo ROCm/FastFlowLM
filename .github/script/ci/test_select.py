@@ -629,6 +629,8 @@ class Rules(unittest.TestCase):
                 self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh"])
         self.assertEqual(ours["devkit_runtimes"], "hrx")
+        legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
+        self.assertNotEqual(ours["devkit_runtimes"], "hrx")
 
     def test_frontend_families(self):
         # changes.add_family_hit decides for both: a frontend's families are one model each on a
@@ -641,8 +643,6 @@ class Rules(unittest.TestCase):
                 legacy, ours = both(files)
                 self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
                 self.assertEqual((ours["families"], ours["one_model_families"]), (full, one))
-        legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
-        self.assertNotEqual(ours["devkit_runtimes"], "hrx")
 
     def test_after_swap_uses_the_manifest(self):
         # A push after a swap commit: the files since it are decided by the
