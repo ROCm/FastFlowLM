@@ -13,8 +13,9 @@ name: Dev-kit aie4 engines
 #            below, as aie4-launchlib/MLIR_AIE_SETUP.md), then the engine's
 #            `make ops`: its op packages (programs and their headers).
 #            Uploads devkit-aie4-ops-<engine> (the headers, for the engine
-#            builds) and devkit-aie4-images-<engine> (each size's programs,
-#            the folders flm looks for). The ops are cached by their sources
+#            builds, at <engine>/ops/... so the artifacts merge into
+#            aie4-launchlib/build) and devkit-aie4-images-<engine> (the
+#            programs, in the folders flm looks for). The ops are cached by their sources
 #            and the toolchain pin: a run whose aie4 sources did not change
 #            installs no toolchain and compiles nothing, unless it asks for
 #            a cold build (input cold).
@@ -87,8 +88,9 @@ jobs:
       matrix:
         # The aie4 engines the packages ship: a folder of aie4-launchlib with
         # the Makefile targets ops, images, all and check_headers, and a
-        # CMakeLists.txt that builds <engine>_aie4.dll.
-        engine: [qwen3_5vl_npu]
+        # CMakeLists.txt that builds <engine>_aie4.dll. The other jobs take
+        # every engine built here.
+        engine: [qwen3_5vl_npu, qwen3_6_moe_npu]
     env:
       ENGINE_DIR: flm-dev-kit/aie4-launchlib/${{ matrix.engine }}
       OPS_DIR: flm-dev-kit/aie4-launchlib/build/${{ matrix.engine }}/ops
@@ -160,8 +162,8 @@ jobs:
           path: ${{ env.OPS_DIR }}
           key: aie4-ops-${{ matrix.engine }}-${{ hashFiles('flm-dev-kit/aie4-launchlib/std_ops/**', 'flm-dev-kit/aie4-launchlib/launchlib/**', 'flm-dev-kit/aie4-launchlib/include/**', format('flm-dev-kit/aie4-launchlib/{0}/config/**', matrix.engine), format('flm-dev-kit/aie4-launchlib/{0}/Makefile', matrix.engine), '.github/workflows/devkit-aie4.yml') }}
 
-      # Each size's programs, without the headers, in the folders flm looks
-      # for (the Makefile's IMAGES_<size>), at their paths under src/. The
+      # The programs, without the headers, in the folders flm looks for
+      # (the Makefile's IMAGES or IMAGES_<size>), at their paths under src/. The
       # summary says whether this run compiled them or took them from the
       # cache.
       - name: Lay out the images
@@ -181,7 +183,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: devkit-aie4-ops-${{ matrix.engine }}
-          path: ${{ env.OPS_DIR }}/*/*/pkg/*/include/
+          path: ${{ env.AIE4_ROOT }}/build/*/ops/**/pkg/*/include/
           retention-days: 7
           if-no-files-found: error
 
@@ -218,17 +220,18 @@ jobs:
         with:
           persist-credentials: false
 
-      # One folder per engine: aie4-ops/devkit-aie4-ops-<engine>.
+      # Each engine's headers in its OPS_BUILD, build/<engine>/ops.
       - name: Download the op headers
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: devkit-aie4-ops-*
-          path: ${{ runner.temp }}/aie4-ops
+          merge-multiple: true
+          path: ${{ env.AIE4_ROOT }}/build
 
       # g++-13 and the distribution's XRT (/usr), as the FLM_DLL engines
       # (devkit-build-lib-lin). Linked against the libq4_npu_eXpress.so the
-      # package ships beside it. Each engine's headers go to its OPS_BUILD;
-      # the upload dropped the hidden .stamp that says the ops are built.
+      # package ships beside it. The upload dropped the hidden .stamp that
+      # says the ops are built.
       - name: Build the engines
         env:
           XRT_ROOT: /usr
@@ -237,14 +240,14 @@ jobs:
           g++-13 --version | head -1
           out="${RUNNER_TEMP}/aie4-lin/lib/xrt"
           mkdir -p "${out}"
-          for ops in "${RUNNER_TEMP}"/aie4-ops/devkit-aie4-ops-*; do
-            engine="${ops##*/devkit-aie4-ops-}"
-            mkdir -p "${AIE4_ROOT}/build/${engine}"
-            mv "${ops}" "${AIE4_ROOT}/build/${engine}/ops"
-            touch "${AIE4_ROOT}/build/${engine}/ops/.stamp"
+          for ops in "${AIE4_ROOT}"/build/*/ops; do
+            engine=$(basename "$(dirname "${ops}")")
+            echo "::group::${engine}"
+            touch "${ops}/.stamp"
             make -C "${AIE4_ROOT}/${engine}" all -j4 FLM_CXX=g++-13 Q4NX_LIB_DIR="${GITHUB_WORKSPACE}/src/lib/xrt"
             cp "${AIE4_ROOT}/build/lib/lib${engine}_aie4.so" "${out}/"
             readelf -d "${out}/lib${engine}_aie4.so" | grep -E 'NEEDED|RUNPATH|RPATH'
+            echo "::endgroup::"
           done
           ls -l "${out}"
 
@@ -293,15 +296,16 @@ jobs:
         shell: powershell
         run: .github\script\ci\setup_windows_deps.ps1 -Root (Join-Path $env:RUNNER_TEMP "win-deps")
 
-      # One folder per engine: aie4-ops\devkit-aie4-ops-<engine>.
+      # Each engine's headers in its OPS_BUILD, build\<engine>\ops.
       - name: Download the op headers
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: devkit-aie4-ops-*
-          path: ${{ runner.temp }}/aie4-ops
+          merge-multiple: true
+          path: ${{ env.AIE4_ROOT }}/build
 
       # Each engine's CMakeLists.txt reads its op headers from its OPS_BUILD
-      # (build\<engine>\ops) and writes the library to aie4-launchlib\build\lib.
+      # (its default) and writes the library to aie4-launchlib\build\lib.
       - name: Build the engines
         shell: powershell
         run: |
@@ -309,11 +313,9 @@ jobs:
           $deps = (Join-Path $env:RUNNER_TEMP "win-deps").Replace('\', '/')
           $out = Join-Path $env:RUNNER_TEMP "aie4-win\lib\xrt"
           New-Item -ItemType Directory -Force $out | Out-Null
-          foreach ($ops in Get-ChildItem (Join-Path $env:RUNNER_TEMP "aie4-ops") -Directory) {
-            $engine = $ops.Name -replace '^devkit-aie4-ops-', ''
-            $opsDir = Join-Path $env:AIE4_ROOT "build\$engine\ops"
-            New-Item -ItemType Directory -Force (Split-Path $opsDir) | Out-Null
-            Move-Item $ops.FullName $opsDir
+          foreach ($ops in Get-Item (Join-Path $env:AIE4_ROOT "build\*\ops")) {
+            $engine = $ops.Parent.Name
+            Write-Host "::group::$engine"
             $build = Join-Path $env:RUNNER_TEMP "aie4-msvc\$engine"
             cmake -S (Join-Path $env:AIE4_ROOT $engine) -B $build -A x64 "-DFLM_WIN_DEPS_ROOT=$deps"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -322,6 +324,7 @@ jobs:
             foreach ($ext in "dll", "lib") {
               Copy-Item (Join-Path $env:AIE4_ROOT "build\lib\${engine}_aie4.$ext") $out
             }
+            Write-Host "::endgroup::"
           }
           Get-ChildItem $out
 

@@ -258,21 +258,31 @@ jobs:
           name: npu3-fastflowlm-windows-${{ github.sha }}
           path: windows
 
-      # Only for the engine names: one artifact per engine.
+      # The engine names: devkit-aie4-ops-<engine> holds <engine>/ops/...
       - name: Download the op headers
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: devkit-aie4-ops-*
+          merge-multiple: true
           path: ops
 
-      # Every engine's library and images in both packages: on Linux
-      # lib/lib<engine>_aie4.so and images/, on Windows
-      # <engine>_aie4.dll beside flm.exe and xclbins/images/.
+      # The image folders: xclbins/images/<folder>.
+      - name: Download the images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: devkit-aie4-images-*
+          merge-multiple: true
+          path: images
+
+      # Every engine's library and every image folder in both packages: on
+      # Linux lib/lib<engine>_aie4.so and images/<folder>/, on Windows
+      # <engine>_aie4.dll beside flm.exe and xclbins/images/<folder>/, with
+      # as many files as the run built.
       - name: List the packages
         run: |
           set -euo pipefail
           tarball=$(ls linux/*.tar.gz)
-          tar tzf "${tarball}" | sort > linux.txt
+          tar tzf "${tarball}" | grep -v '/$' | sort > linux.txt
           (cd windows && find . -type f | sed 's|^\./||' | sort) > windows.txt
           status=0
           {
@@ -280,22 +290,23 @@ jobs:
             echo
             echo "| | Linux \`${tarball##*/}\` | Windows |"
             echo "|---|---|---|"
-            for ops in ops/devkit-aie4-ops-*; do
-              engine="${ops##*/devkit-aie4-ops-}"
+            for ops in ops/*/; do
+              engine=$(basename "${ops}")
               lin=$(grep -E "(^|/)lib${engine}_aie4\.so$" linux.txt || true)
               win=$(grep -E "(^|/)${engine}_aie4\.dll$" windows.txt || true)
               echo "| ${engine} | ${lin:-MISSING} | ${win:-MISSING} |"
               if [ -z "${lin}" ] || [ -z "${win}" ]; then status=1; fi
             done
-            lin_images=$(grep -cE '^images/.' linux.txt || true)
-            win_images=$(grep -c '^xclbins/images/.' windows.txt || true)
-            echo "| image files | ${lin_images} | ${win_images} |"
-            echo
-            echo "Image folders (Linux): $(grep -oE '^images/[^/]+/' linux.txt | sort -u | tr '\n' ' ')"
-            echo
-            echo "Image folders (Windows): $(grep -oE '^xclbins/images/[^/]+/' windows.txt | sort -u | tr '\n' ' ')"
-          } | tee -a "${GITHUB_STEP_SUMMARY}"
-          if [ "${lin_images}" -eq 0 ] || [ "${win_images}" -eq 0 ]; then status=1; fi
+            for folder in images/xclbins/images/*/; do
+              name=$(basename "${folder}")
+              built=$(find "${folder}" -type f | wc -l)
+              lin=$(grep -c "^images/${name}/" linux.txt || true)
+              win=$(grep -c "^xclbins/images/${name}/" windows.txt || true)
+              echo "| images/${name} (${built} files built) | ${lin} files | ${win} files |"
+              if [ "${lin}" -ne "${built}" ] || [ "${win}" -ne "${built}" ]; then status=1; fi
+            done
+          } > summary.md
+          cat summary.md | tee -a "${GITHUB_STEP_SUMMARY}"
           echo "--- Linux package (without xclbins and images)"
           grep -vE '^(xclbins|images)/' linux.txt
           echo "--- Windows package (without xclbins)"
