@@ -17,6 +17,9 @@
 #include "vision/norm.hpp"
 #include "npu_sequences/mmRuntimeSequence.hpp"
 #include "qwen4_moe_vision_seq.hpp"
+#include "qwen4_moe_vision_attn2.hpp"
+#include <cstring>
+#include <filesystem>
 
 // #define DEBUG_PRINT_ENCODE_TIME_DETAIL 1
 // #define DEBUG_PRINT_ENCODE_ERROR_METRICS 1
@@ -76,10 +79,17 @@ Qwen4_MOEVLImageEncoder::Qwen4_MOEVLImageEncoder(LM_Config config, npu_xclbin_ma
 
     #endif
 
-    this->fla = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_attn.xclbin"));
+    {
+        const std::string va2_xclbin = utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_attn2.xclbin");
+        const char* va2_env = std::getenv("Q4M_VIS_VA2");
+        this->va2 = !(va2_env && std::strcmp(va2_env, "0") == 0) && std::filesystem::exists(va2_xclbin)
+            && _QWEN4_MOE_VISION_HIDDEN_SIZE == (unsigned)q4m_va2::D && QWEN4_MOE_VISION_NUM_HEADS == (unsigned)q4m_va2::heads;
+        if (this->va2) this->fla2 = npu->register_xclbin(va2_xclbin);
+    }
+    if (!this->va2) this->fla = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_attn.xclbin"));
     this->proj = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "vision_mm.xclbin"));
 
-    this->flash_attention_app = this->fla->create_app();
+    if (!this->va2) this->flash_attention_app = this->fla->create_app();
     this->qkv_projection_app = this->proj->create_app();
     this->o_projection_app = this->proj->create_app();
     this->mlp_fc1_app = this->proj->create_app();
@@ -259,9 +269,27 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         image_grid_thw.push_back({1, img.grid_h, img.grid_w});
     }
 
-    int seq_len_padded = round_up_to_multiple(seq_len_of_last_image, vision_L_padded_requirement_for_attention) - seq_len_of_last_image;
+    int seq_len_padded = round_up_to_multiple(seq_len_of_last_image, va2 ? 1 : (int)vision_L_padded_requirement_for_attention) - seq_len_of_last_image;
     seq_len_padded += seq_len;
     seq_len_padded = round_up_to_multiple(seq_len_padded, seq_len_pad_requirement_for_MM);
+
+    // va2: image i's queries are rows [start, start + L) of the attention output; its call also writes the padding rows
+    // up to start + lq_pad(L), which the next image's call overwrites (calls run in image order).
+    struct va2_image { int L; int start; size_t q_off; size_t kv_off; };
+    std::vector<va2_image> va2_images;
+    size_t attn_rows = seq_len_padded;
+    if (va2){
+        int start = 0;
+        size_t q_off = 0, kv_off = 0;
+        for (auto& img : image_payload->images){
+            const int L = img.grid_h * img.grid_w;
+            va2_images.push_back({L, start, q_off, kv_off});
+            attn_rows = std::max(attn_rows, (size_t)(start + q4m_va2::lq_pad(L)));
+            start += L;
+            q_off += q4m_va2::q_bytes(L);
+            kv_off += q4m_va2::kv_bytes(L);
+        }
+    }
 
     int merger_seq_len = (seq_len*_QWEN4_MOE_VISION_HIDDEN_SIZE) / (_QWEN4_MOE_MERGER_HIDDEN_SIZE); //NOTE: use the unpadded version for calculation
     int merger_seq_len_padded = round_up_to_multiple(merger_seq_len, seq_len_pad_requirement_for_MM);
@@ -347,7 +375,14 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
                 false,0
         );
 
-        gen_mha_vision_attention(
+        if (va2){
+            while (va2_apps.size() < va2_images.size()) va2_apps.push_back(this->fla2->create_app());
+            for (size_t i = 0; i < va2_images.size(); i++){
+                const va2_image& im = va2_images[i];
+                q4m_va2::gen_seq(va2_apps[i].seq(), im.L, (size_t)im.start, im.q_off, im.kv_off, Padded_QWEN4_MOE_VISION_HIDDEN_SIZE);
+            }
+        }
+        else gen_mha_vision_attention(
             this->flash_attention_app.seq(),
             image_grid_thw,
             vision_L_padded_requirement_for_attention,
@@ -369,7 +404,15 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         // initialize the remainig buffer
         mm_qkv_input = qkv_projection_app.create_bo_buffer<bf16>((size_t)seq_len_padded * Padded_QWEN4_MOE_VISION_HIDDEN_SIZE);
         mm_qkv_output_mha_input = qkv_projection_app.create_bo_buffer<bf16>((size_t)seq_len_padded*Padded_QWEN4_MOE_VISION_HIDDEN_SIZE*3);
-        mha_qkv_output_mm_o_input = o_projection_app.create_bo_buffer<bf16>((size_t)seq_len_padded * Padded_QWEN4_MOE_VISION_HIDDEN_SIZE);
+        mha_qkv_output_mm_o_input = o_projection_app.create_bo_buffer<bf16>(attn_rows * Padded_QWEN4_MOE_VISION_HIDDEN_SIZE);
+        if (va2){
+            const va2_image& last = va2_images.back();
+            va2_q = va2_apps[0].create_bo_buffer<uint8_t>(last.q_off + q4m_va2::q_bytes(last.L));
+            va2_kv = va2_apps[0].create_bo_buffer<uint8_t>(last.kv_off + q4m_va2::kv_bytes(last.L));
+            // rope_pack writes only the rows of real tokens: the padding stays zero
+            memset(va2_q.data(), 0, va2_q.size());
+            memset(va2_kv.data(), 0, va2_kv.size());
+        }
         mm_o_output_fc1_proj_input = o_projection_app.create_bo_buffer<bf16>((size_t)seq_len_padded * Padded_QWEN4_MOE_VISION_HIDDEN_SIZE);
         mm_fc1_output_fc2_input = mlp_fc1_app.create_bo_buffer<bf16>((size_t)seq_len_padded * Padded_QWEN4_MOE_VISION_MLP_INTERMEDIATE_SIZE);
         mm_fc2_output = mlp_fc2_app.create_bo_buffer<bf16>((size_t)seq_len_padded * Padded_QWEN4_MOE_VISION_HIDDEN_SIZE);
@@ -690,6 +733,20 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         //         QWEN4_MOE_VISION_NUM_HEADS
         //     );
         // }else{
+        if (va2){
+            // rope, the softmax scale (exp2 domain) and bfp16 packing of q / K / V^T in one pass
+            const float q_scale = 1.4426950408889634f / std::sqrt((float)q4m_va2::dh);
+            for (const va2_image& im : va2_images){
+                q4m_va2::rope_pack(
+                    mm_qkv_output_mha_input.data() + (size_t)im.start * 3 * Padded_QWEN4_MOE_VISION_HIDDEN_SIZE,
+                    3 * Padded_QWEN4_MOE_VISION_HIDDEN_SIZE,
+                    cos_emb.data() + (size_t)im.start * q4m_va2::dh, sin_emb.data() + (size_t)im.start * q4m_va2::dh,
+                    im.L, q_scale,
+                    va2_q.data() + im.q_off, va2_kv.data() + im.kv_off
+                );
+            }
+        }
+        else
             apply_rotary_pos_emb_vision_inplace(
                 mm_qkv_output_mha_input.data(),
                 cos_emb.data(),
@@ -742,10 +799,17 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         // now mha
         vp.tick(vis_prof::ROPE);
         auto time_start_mha = std::chrono::high_resolution_clock::now();
-        mm_qkv_output_mha_input.sync_to_device();
-        mha_qkv_output_mm_o_input.sync_to_device();
-        flash_attention_app(mha_qkv_output_mm_o_input, mm_qkv_output_mha_input);
-        mha_qkv_output_mm_o_input.sync_from_device();
+        if (va2){
+            va2_q.sync_to_device();
+            va2_kv.sync_to_device();
+            // the host never reads the attention output: it goes straight to the o projection, no syncs
+            for (size_t i = 0; i < va2_images.size(); i++) va2_apps[i](mha_qkv_output_mm_o_input, va2_q, va2_kv);        }
+        else {
+            mm_qkv_output_mha_input.sync_to_device();
+            mha_qkv_output_mm_o_input.sync_to_device();
+            flash_attention_app(mha_qkv_output_mm_o_input, mm_qkv_output_mha_input);
+            mha_qkv_output_mm_o_input.sync_from_device();
+        }
         vp.tick(vis_prof::MHA);
 
         DEBUG_BLOCK(1,
@@ -780,7 +844,7 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
 
         // now the o projection
         auto time_start_o_projection = std::chrono::high_resolution_clock::now();
-        mha_qkv_output_mm_o_input.sync_to_device();
+        if (!va2) mha_qkv_output_mm_o_input.sync_to_device();
         o_proj_weight[layer_idx].sync_to_device();
         vp.tick(vis_prof::O_W);
         o_projection_app( mha_qkv_output_mm_o_input,  o_proj_weight[layer_idx], mm_o_output_fc1_proj_input   );
@@ -1030,9 +1094,9 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
     final_res.push_back(final_deepstack_hidden_vector);
     vp.tick(vis_prof::MERGER);
     vp.print(seq_len);
-    if (vp.on) printf("[q4m vis] dims layers %u embed %u heads %u head_dim %u inter %u pad %d\n",
+    if (vp.on) printf("[q4m vis] dims layers %u embed %u heads %u head_dim %u inter %u pad %d va2 %d\n",
         QWEN4_MOE_VISION_NUM_LAYERS, QWEN4_MOE_VISION_EMBED_DIM, QWEN4_MOE_VISION_NUM_HEADS,
-        QWEN4_MOE_VISION_HEAD_DIM, _QWEN4_MOE_VISION_MLP_INTERMEDIATE_SIZE, seq_len_padded);
+        QWEN4_MOE_VISION_HEAD_DIM, _QWEN4_MOE_VISION_MLP_INTERMEDIATE_SIZE, seq_len_padded, (int)va2);
     #ifdef DEBUG_PRINT_ENCODE_ERROR_METRICS
         // compare with the reference
         buffer<bf16> deepstack_output_ptr_ref;

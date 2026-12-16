@@ -76,6 +76,14 @@ class Qwen4_MOEVLImageEncoder{
         npu_app_manager* fla;
         npu_app_manager* proj;
 
+        // vision_attn2.xclbin (qwen4_moe_vision_attn2.hpp): bfp16 attention, rope + packing on the host; one app per
+        // image since its RTPs carry the image length. Off with Q4M_VIS_VA2=0 or when the package lacks the xclbin.
+        bool va2 = false;
+        npu_app_manager* fla2 = nullptr;
+        std::vector<npu_app> va2_apps;
+        buffer<uint8_t> va2_q;
+        buffer<uint8_t> va2_kv;
+
         // define the necessary bitstream no
         npu_app flash_attention_app;
         npu_app qkv_projection_app;
