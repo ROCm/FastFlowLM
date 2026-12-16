@@ -36,7 +36,8 @@
 //                                               so the old app's bits would stay
 //   4  DMA channel Ctrl: 0                      reset bit off, and the bits the old
 //                                               app set on a channel run does not
-//                                               use (the load writes run's)
+//                                               use (the load writes run's; lean:
+//                                               run's value here, below)
 //   5  core-tile locks: 63, then 0              the lock drain, below
 //
 // The lock drain. A core stopped in step 1 while it waits in a lock acquire
@@ -96,6 +97,7 @@ struct ResetTargets {
   RouteMap routes;                                ///< switch registers to write, with their values
   std::set<Tile> muxes;                           ///< shim tiles whose mux and demux go to 0
   std::set<uint32_t> drain;                       ///< array addresses of the core-tile locks to drain
+  bool lean = false;                              ///< CtrlPktOptions::lean_reset (write_reset)
 };
 
 /// The Ctrl register of the channel a chain-start write (Start_Queue or Ctrl)
@@ -206,19 +208,41 @@ inline ResetTargets reset_targets(ResetScope scope, const KernelContext &k, cons
 }
 
 /// The writes of the reset part, in the order of the table above.
+///
+/// Lean (`CtrlPktOptions::lean_reset`): steps 1 and 2 as plain writes (Core_
+/// Control has only the reset and enable bits; step 4 writes the whole Ctrl
+/// anyway), and step 4 writes run's Ctrl value where run sets one: its reset
+/// bit is off as in 0, and the channel stays idle until the load's Start_Queue
+/// push. The load then skips that write (`ctrl_by_reset`).
 inline void write_reset(KernelContext &k, const ResetTargets &t) {
   for (const Tile &c : t.cores)
-    core_hold(k.ops, c);
+    if (t.lean)
+      k.ops.push_back(txn::Write32{c.addr(hw::kCoreControl), hw::kCoreReset});
+    else
+      core_hold(k.ops, c);
   for (uint32_t ctrl : t.channels)
-    k.ops.push_back(txn::MaskWrite32{ctrl, hw::kDmaReset, hw::kDmaReset});
+    if (t.lean)
+      k.ops.push_back(txn::Write32{ctrl, hw::kDmaReset});
+    else
+      k.ops.push_back(txn::MaskWrite32{ctrl, hw::kDmaReset, hw::kDmaReset});
   for (const auto &[tile, values] : t.routes)
     write_runs(k.ops, tile, values);
   for (const Tile &s : t.muxes) {
     k.ops.push_back(txn::Write32{s.addr(hw::kShimMux), 0});
     k.ops.push_back(txn::Write32{s.addr(hw::kShimDemux), 0});
   }
-  for (uint32_t ctrl : t.channels)
-    k.ops.push_back(txn::Write32{ctrl, 0});
+  std::map<uint32_t, uint32_t> run_ctrl;
+  if (t.lean && k.run)
+    for (const auto &[tile, init] : k.run->tiles)
+      for (const txn::Op &op : init.starts)
+        if (const auto *w = std::get_if<txn::Write32>(&op); w && t.channels.count(w->addr))
+          run_ctrl[w->addr] = w->value;
+  for (uint32_t ctrl : t.channels) {
+    const auto it = run_ctrl.find(ctrl);
+    k.ops.push_back(txn::Write32{ctrl, it == run_ctrl.end() ? 0u : it->second});
+    if (it != run_ctrl.end())
+      k.ctrl_by_reset.insert(ctrl);
+  }
   for (uint32_t value : {hw::kLockMax, 0u})
     for (uint32_t lock : t.drain)
       k.ops.push_back(txn::Write32{lock, value});

@@ -51,6 +51,7 @@ int main(int argc, char **argv) {
       }
     }
     launch::ConfigList list{package, launch::Transport::ctrlpkt, cfg};
+    list.ctrlpkt.lean_reset = true; // ~18 us less per switch, 2 switches per attention layer
     const auto none = [](launch::Rt &) {};
     launch::SequenceMap seqs;
     for (auto &a : apps) seqs[a] = none;
