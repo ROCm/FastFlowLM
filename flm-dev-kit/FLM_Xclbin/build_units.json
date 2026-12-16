@@ -347,6 +347,12 @@
         "xclbins-Gemma4_12B_QAT_sliding_attention_decoding"
       ]
     },
+    "Gemma4_26B_A4B/decode_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Gemma4_26B_A4B_decode_switches"
+      ]
+    },
     "Gemma4_26B_A4B/lm_head_npu_bin": {
       "model_types": [],
       "artifacts": [

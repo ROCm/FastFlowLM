@@ -573,9 +573,12 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 
 Gemma-4-26B-A4B-it (engine `gemma4_moe_npu`): 30 layers, 128 experts top-8 beside a dense GELU MLP, Q4_K weights.
 `layer.xclbin` holds one app per layer kind (sliding / global) and the runlist that decodes all 30 layers in one call.
+`gemma4_moe_decode.switches` lets lm_head run in the layer hardware context (see
+`Gemma4_26B_A4B/decode_switches/README.md`); `GEMMA4_MOE_DECODE_NO_SWITCH=1` turns it off.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
+| `gemma4_moe_decode.switches` | `xclbins-Gemma4_26B_A4B_decode_switches` | Peano |
 | `layer.xclbin` | `xclbins-Gemma4_26B_A4B_moe_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_26B_A4B_lm_head_npu_bin` | Peano |
 

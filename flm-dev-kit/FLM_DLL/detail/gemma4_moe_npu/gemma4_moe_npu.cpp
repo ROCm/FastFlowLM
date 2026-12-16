@@ -58,7 +58,17 @@ gemma4_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, g
         rtp_seq->cmds2seq();
     }
 
-    lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
+    // with gemma4_moe_decode.switches (built against layer.xclbin and lm_head.xclbin, see gemma4_moe_launch.hpp)
+    // lm_head runs in the layer context: two warm switches per token instead of two context switches. Runlists
+    // need preemption off; GEMMA4_MOE_DECODE_NO_SWITCH=1 keeps lm_head in its own context.
+    if (!npu->is_preemption_enabled() &&
+        dll.ensure(layer_app_manager, utils::path_join(config.exec_path, "xclbins", config.model_name, "gemma4_moe_decode.switches"))){
+        header_print("gemma4_moe", "decode lm_head shares the layer hardware context (control-packet switches)");
+        lm_head_app_manager = layer_app_manager;
+    }
+    else{
+        lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
+    }
     this->lm_head = lm_head_app_manager->create_app();
 
     this->prefill_overlay = std::make_unique<gemma4_moe_prefill_overlay>(
@@ -193,16 +203,47 @@ buffer<bf16> gemma4_moe_npu::Impl::forward(int ids){
     utils::print_matrix(valid_x, D);
     )
 
-    this->lm_head_run.start();
+    this->_lm_head_start();
     this->set_context_length(this->current_context_length + 1);
-    flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
+    this->_lm_head_wait();
     this->logits.sync_from_device();
 
-    // keep the layer xclbin resident while the caller samples
+    this->_keep_layer_resident();
+    return this->logits_valid;
+}
+
+void gemma4_moe_npu::Impl::_lm_head_start(){
+#if !defined(FLM_USE_HRX)
+    if (dll.ready){
+        // lm_head's arguments never change: the window is built once and executed every token
+        if (!this->lm_head_window){
+            std::vector<gemma4_moe_launch::hop> hops(1);
+            hops[0].to = "layer_then_lm";
+            hops[0].runs.push_back(this->lm_head.create_run(this->logits, this->lm_head_weights, this->x));
+            this->lm_head_window = dll.build(layer_app_manager, hops, "lm_then_layer");
+        }
+        this->lm_head_window.execute();
+        return;
+    }
+#endif
+    this->lm_head_run.start();
+}
+
+void gemma4_moe_npu::Impl::_lm_head_wait(){
+#if !defined(FLM_USE_HRX)
+    if (dll.ready){
+        flm::npu::wait_for_completion(this->lm_head_window, "lm_head_window");
+        return;
+    }
+#endif
+    flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
+}
+
+void gemma4_moe_npu::Impl::_keep_layer_resident(){
+    if (dll.ready) return;   // the window ended in the layer
     this->pre_load_run = this->layer_pre_load.create_run();
     this->pre_load_run.start();
     is_preload_launched = true;
-    return this->logits_valid;
 }
 
 buffer<bf16> gemma4_moe_npu::Impl::prefill(std::vector<int>& ids, void* payload){
@@ -298,14 +339,12 @@ buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void*
     memcpy(this->x.data(), xs.data() + (xs.size() - D), D * sizeof(bf16));
     memset(this->x.data() + D, 0, (D_PAD - D) * sizeof(bf16));
     this->x.sync_to_device();
-    this->lm_head_run.start();
+    this->_lm_head_start();
     this->set_context_length(pos);
-    flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
+    this->_lm_head_wait();
     this->logits.sync_from_device();
 
-    this->pre_load_run = this->layer_pre_load.create_run();
-    this->pre_load_run.start();
-    is_preload_launched = true;
+    this->_keep_layer_resident();
     return this->logits_valid;
 }
 
@@ -341,14 +380,12 @@ buffer<bf16> gemma4_moe_npu::Impl::_prefill_with_mv(std::vector<int>& ids, void*
         }
     }
 
-    this->lm_head_run.start();
+    this->_lm_head_start();
     this->set_context_length(this->current_context_length + 1);
-    flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
+    this->_lm_head_wait();
     this->logits.sync_from_device();
 
-    this->pre_load_run = this->layer_pre_load.create_run();
-    this->pre_load_run.start();
-    is_preload_launched = true;
+    this->_keep_layer_resident();
     return this->logits_valid;
 }
 
@@ -604,10 +641,14 @@ gemma4_moe_npu::gemma4_moe_npu(LM_Config config, npu_xclbin_manager *npu_instanc
 }
 
 buffer<bf16> gemma4_moe_npu::forward(int ids){
+    // the lm_head window is a warm switch (gemma4_moe_launch.hpp): the array to this process for the token
+    gemma4_moe_array_lock array(this->_impl->dll.ready);
     return this->_impl->forward(ids);
 }
 
 buffer<bf16> gemma4_moe_npu::prefill(std::vector<int>& ids, void* payload){
+    // a prefill ends in the lm_head window too
+    gemma4_moe_array_lock array(this->_impl->dll.ready);
     try {
         return this->_impl->prefill(ids, payload);
     }
