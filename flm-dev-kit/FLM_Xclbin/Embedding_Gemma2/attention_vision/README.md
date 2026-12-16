@@ -25,6 +25,8 @@ The cores of a group share shim 4 g + 3 and its memtile, which broadcasts:
 - channel 1 (core port b): the q of members 8-15, then V^T.
 
 Every core receives every q piece of its port and keeps its own. Memtile 4 g + j returns o of members 4 j .. 4 j + 3.
+Each of those cores has its own lock pair for its lq-row region of the memtile's o buffer, so the 4 cores drain in
+parallel. Draining one after another would hold the last core, and so the group's shared streams, every round.
 
 ## Arguments
 

@@ -111,7 +111,9 @@ def attn_memtile(tile: tile_with_location, mctx: mlir_context, has_input: bool):
     slots = mctx.mem_slots
 
     o_buffers = [aie.buffer(tile = mt, datatype = mctx.o_mem_ty, name = f"o_{k}_{mt_row}_{mt_col}") for k in range(2)]
-    o_locks = [aie.lock(mt, lock_id = k, init = 2 if k == 0 else 0) for k in range(5)]
+    # per core c: o_free[c] / o_full[c] guard its lq-row region of each buffer, so the 4 cores drain in parallel
+    o_free = [aie.lock(mt, lock_id = c, init = 2) for c in range(4)]
+    o_full = [aie.lock(mt, lock_id = 4 + c, init = 0) for c in range(4)]
 
     rings = []
     if has_input:
@@ -130,9 +132,11 @@ def attn_memtile(tile: tile_with_location, mctx: mlir_context, has_input: bool):
             steps.append((DMAChannelDir.S2MM, r, [(prod, cons, b, None, None, None) for b in bufs]))
             steps.append((DMAChannelDir.MM2S, r, [(cons, prod, b, None, None, None) for b in bufs]))
         for c in range(4):
-            steps.append((DMAChannelDir.S2MM, 2 + c, [(o_locks[c], o_locks[c + 1], o_buffers[k], c * lq * d, lq * d, o_dims)
+            steps.append((DMAChannelDir.S2MM, 2 + c, [(o_free[c], o_full[c], o_buffers[k], c * lq * d, lq * d, o_dims)
                                                        for k in range(2)]))
-        steps.append((DMAChannelDir.MM2S, 5, [(o_locks[4], o_locks[0], o_buffers[k], None, None, None) for k in range(2)]))
+        # the 4 regions of a buffer are contiguous, so sending them in order is the same stream as the whole buffer
+        steps.append((DMAChannelDir.MM2S, 5, [(o_full[c], o_free[c], o_buffers[k], c * lq * d, lq * d, None)
+                                              for k in range(2) for c in range(4)]))
 
         # each channel is a ring of BDs (acquire -> transfer -> release); the next channel starts in its chain block
         first = 1

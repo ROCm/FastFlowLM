@@ -30,6 +30,8 @@ set feeds all 32 cores, so every K and V^T byte crosses DDR once per round:
 - channel 1 (core port b): dh quarter 2 / 3 of the q, then V^T.
 
 Core 4 c + r (column c, row r) keeps q step 4 c + r. Memtile m returns o of positions (m % 2) 64 .. + 63 of head m / 2.
+Each of its 4 cores has its own lock pair for its 16-row region of the memtile's o buffer, so the 4 cores drain in
+parallel. Draining one after another would hold the last core, and so the shared kv stream, every round.
 
 ## Arguments
 
