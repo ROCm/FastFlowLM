@@ -169,6 +169,8 @@ docs_nav:
         url: "/docs/models/parakeet-tdt-v2/"
       - label: Qwen3-Reranker
         url: "/docs/models/qwen3-reranker/"
+      - label: EmbeddingGemma 2
+        url: "/docs/models/embeddinggemma2/"
       - label: Inkling
         url: "/docs/models/inkling/"
   - label: Benchmarks

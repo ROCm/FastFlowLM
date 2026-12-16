@@ -36,6 +36,7 @@ sections:
         - "GPT-OSS (MoE)"
         - "LFM2 / LFM3 (Liquid AI; DSpark speculative decoding)"
         - "EmbeddingGemma (RAG)"
+        - "EmbeddingGemma 2 (RAG; text, image and audio)"
         - "Qwen3-Reranker (RAG reranking)"
         - "Whisper (Audio: large-v3-turbo, medium)"
         - "Confucius4-R2T2 (Speech recognition)"
