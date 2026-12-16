@@ -204,7 +204,8 @@ inline std::vector<double> minus(const std::vector<double>& a, const std::vector
 
 template <typename MGR>
 void run(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, const std::vector<int>& contexts, uint32_t seed,
-         int trials, const std::string& dump_path, double qk_w = 2.0, bool lm_first = false) {
+         int trials, const std::string& dump_path, double qk_w = 2.0, bool lm_first = false,
+         bool attn_probe = false) {
     const probe_shape& s = seq.s;
     assert(seq.wk == 256 && seq.block_bytes == 1152);
     const uint32_t D = s.D, DH = s.DH, I = s.intermediate;
@@ -250,6 +251,12 @@ void run(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, const std::vect
         down.make(D, I, rng64, rng, 0.01, 0.03);
         qkv.make(2 * NKV * DH + NH * DH, D, rng64, rng, 0.01, 0.03);   // rows: K, V, Q
         o.make(D, NH * DH, rng64, rng, 0.01, 0.03);
+        if (attn_probe) {
+            // FFN off (scale 0 gives exact 0), o-proj near 1: out - x is o-proj(attention) only
+            std::fill(upgate.d16.begin(), upgate.d16.end(), 0);
+            std::fill(down.d16.begin(), down.d16.end(), 0);
+            o.make(D, NH * DH, rng64, rng, 0.5, 1.5);
+        }
         upgate.pack(wbuf.data() + seq.off_upgate);
         down.pack(wbuf.data() + seq.off_down);
         qkv.pack(wbuf.data() + seq.off_k);   // off_k, off_v, off_q are back to back
@@ -278,7 +285,7 @@ void run(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, const std::vect
         std::vector<double> x(D);
         std::vector<uint16_t> xb(D);
         for (uint32_t i = 0; i < D; i++) {
-            xb[i] = bf16_rne_bits(nd(rng));
+            xb[i] = bf16_rne_bits(nd(rng) * (attn_probe ? 1.0 / 64 : 1.0));
             x[i] = bf16_value(xb[i]);
         }
 
