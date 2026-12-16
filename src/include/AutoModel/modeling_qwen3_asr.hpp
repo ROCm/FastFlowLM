@@ -1,5 +1,6 @@
 /// \file modeling_qwen3_asr.hpp
-/// \brief Qwen3_ASR class: Confucius4-R2T2 (NetEase Youdao), Qwen3-ASR-1.7B with streaming training
+/// \brief Qwen3_ASR class: Confucius4-R2T2 (NetEase Youdao, Qwen3-ASR-1.7B with streaming training, family r2t2) and
+///        Qwen3-ASR-1.7B itself (family qwen3-asr, whole files only)
 /// \note Speech in, text out. The engine (qwen3_asr_npu) encodes the audio on the host, prefills the prompt on the
 ///       host and decodes on the NPU; this class owns audio loading, the log-mel front end, the prompt and the output
 ///       parsing. Prompt: <|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|>{pads}<|audio_end|>
@@ -67,6 +68,9 @@ private:
     static constexpr int NUM_MEL_BINS = 128;
 
     std::string forced_language;                 ///< "" = let the model detect it
+    /// \brief r2t2: trained for streaming (its text may end in a "|" marker; transcribe_streaming works). qwen3-asr (the base
+    ///        model): whole files only, no "|" cut, and qwen_asr's repetition fix on every piece, as its reference does
+    bool streaming_trained_ = true;
 
     // ---- audio (modeling_qwen3_asr_audio.cpp) ----
     AudioReader audio_reader_;
@@ -125,5 +129,9 @@ private:
 };
 
 /// \brief Split the model's answer "language X<asr_text>text" into the language and the text.
+/// \param cut_at_bar end the text at the first "|" (r2t2's marker; "|" is plain text for qwen3-asr)
 /// \return false if there was no "<asr_text>" marker (then `text` is the whole answer and `language` is empty)
-bool qwen3_asr_split_answer(const std::string& answer, std::string& language, std::string& text);
+bool qwen3_asr_split_answer(const std::string& answer, std::string& language, std::string& text, bool cut_at_bar = true);
+
+/// \brief qwen_asr detect_and_fix_repetitions (threshold 20): a long run of one character or of a short pattern cut to one copy
+std::string qwen3_asr_fix_repetitions(const std::string& text);

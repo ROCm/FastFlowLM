@@ -991,7 +991,7 @@ void RestHandler::ensure_asr_model_loaded(const std::string& model_tag) {
     std::string ensure_tag = model_tag;
     const std::string asr_family = this->supported_models.get_model_info(ensure_tag).second
         .value("details", json::object()).value("family", std::string());
-    const bool sidecar_r2t2 = asr_family == "r2t2";
+    const bool sidecar_r2t2 = flm::is_qwen3_asr_family(asr_family);
     switch (downloader.is_model_downloaded(ensure_tag, false, /*fast_check=*/true)) {
         case ModelDownloader::ModelStatus::Ready:
             break;
@@ -4013,7 +4013,7 @@ void RestHandler::handle_openai_audio_transcriptions(const json& request,
             if (max_loaded_models == 2) asr_chunk = asr_sidecar_prefill_chunk;
         } else if (!model.empty() && supported_models.is_model_supported(supported_models.rectify_model_tag(model))) {
             auto [asr_tag, asr_info] = this->supported_models.get_model_info(model);
-            if (asr_info.contains("details") && asr_info["details"].value("family", "") == "r2t2") {
+            if (asr_info.contains("details") && flm::is_qwen3_asr_family(asr_info["details"].value("family", ""))) {
                 std::string refusal;
                 auto* chat = ensure_model_loaded(model, "", &refusal);
                 if (!chat) throw std::runtime_error(refusal.empty() ? "failed to load " + model : refusal);

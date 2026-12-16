@@ -18,10 +18,15 @@ inline bool is_engine_asr_family(std::string_view family) {
     return family == "cohere-transcribe2" || family == "parakeet-tdt-v2" || family == "parakeet-tdt-v3";
 }
 
-/// \brief whether the catalog lists a family as speech-to-text only: Whisper, r2t2 (Qwen3-ASR),
+/// \brief whether a family runs on the Qwen3-ASR engine and frontend (Qwen3_ASR): r2t2 (Confucius4-R2T2) and qwen3-asr
+inline bool is_qwen3_asr_family(std::string_view family) {
+    return family == "r2t2" || family == "qwen3-asr";
+}
+
+/// \brief whether the catalog lists a family as speech-to-text only: Whisper, r2t2 and qwen3-asr (Qwen3-ASR),
 ///        cohere-transcribe2, parakeet-tdt-v2 and parakeet-tdt-v3
 inline bool is_transcription_only_family(std::string_view family) {
-    return is_whisper_family(family) || family == "r2t2" || is_engine_asr_family(family);
+    return is_whisper_family(family) || is_qwen3_asr_family(family) || is_engine_asr_family(family);
 }
 
 }  // namespace flm

@@ -792,7 +792,7 @@ static int run_flm(int argc, char* argv[]) {
                 return 1;
             }
             const std::string asr_family = family_of(parsed_args.asr_tag);
-            const bool serve_only = asr_family == "r2t2" || flm::is_engine_asr_family(asr_family);
+            const bool serve_only = flm::is_qwen3_asr_family(asr_family) || flm::is_engine_asr_family(asr_family);
             if (!flm::is_whisper_family(asr_family) && !(serve_only && parsed_args.command == "serve")) {
                 header_print("ERROR", parsed_args.asr_tag << " is not an ASR model" << (serve_only ? " for `flm run`; use `flm serve`" : "") << "; use e.g. -a whisper-v3:turbo");
                 return 1;

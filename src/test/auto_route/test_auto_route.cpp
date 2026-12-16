@@ -578,6 +578,7 @@ void test_r2t2_direct_chat_and_auto_exclusion() {
     // Direct/default Chat gate allows completion models and R2T2, rejecting d3/Whisper/other non-chat.
     CHECK(allows_direct_chat_model(true, "qwen3.5"));
     CHECK(allows_direct_chat_model(false, "r2t2"));
+    CHECK(allows_direct_chat_model(false, "qwen3-asr"));
     CHECK(!allows_direct_chat_model(false, "d3"));
     CHECK(!allows_direct_chat_model(false, "d1"));
     CHECK(!allows_direct_chat_model(false, "whisper-v3"));

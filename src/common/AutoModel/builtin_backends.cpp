@@ -108,6 +108,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
 #ifndef FLM_NO_AUDIO
     RegisterFlm<qwen3_asr_npu>(registry, "r2t2");
+    RegisterFlm<qwen3_asr_npu>(registry, "qwen3-asr");   // the same engine and kernels: Qwen3-ASR-1.7B, of which r2t2 is a fine-tune
 #endif
     RegisterFlm<gemma_npu>(registry, "gemma3");
     RegisterFlm<gemma_text_npu>(registry, "gemma3-text");
