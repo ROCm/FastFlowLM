@@ -169,6 +169,7 @@ void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<g
     prefill_pool();   // its threads start now, not in the first layer's timings
     std::fill(std::begin(stage_us), std::end(stage_us), 0.0);
     attn_sliding_us = attn_global_us = moe_sync_us = 0.0;
+    if (attn_npu) attn_npu->pack_us = 0.0;
     for (int g = 0; g < 2; g++) rope_cos[g].clear(), rope_sin[g].clear();   // made by the first layer of each type
     if (overlay) {
         overlay->seq_us = overlay->elf_us = overlay->run_us = 0.0;
@@ -205,7 +206,8 @@ void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<g
             std::cout << "    " << names[s] << ": " << stage_us[s] / 1000.0 << " ms" << std::endl;
         }
         std::cout << "    (of the attention: sliding runs " << attn_sliding_us / 1000.0 << " ms, global runs "
-                  << attn_global_us / 1000.0 << " ms)" << std::endl;
+                  << attn_global_us / 1000.0 << " ms, of them packing K / V "
+                  << (attn_npu ? attn_npu->pack_us : 0.0) / 1000.0 << " ms)" << std::endl;
         std::cout << "    (of the batched gather / weighted sum: BO syncs " << moe_sync_us / 1000.0 << " ms)" << std::endl;
         if (overlay) {
             std::cout << "    (of the experts: writing batched runs " << overlay->seq_us / 1000.0 << " ms, their ELF "
@@ -484,7 +486,6 @@ void gemma4_moe_prefill_context::_attention_host(int layer, int L, int pos0, gem
 
 void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows,
                                                 int win_begin, int q_stride) {
-    using attn_t = gemma4_moe_prefill_attention;
     const gemma4_moe_layer_type_t type = desc.layer_type(layer);
     const bool global = desc.is_global_layer_idx(layer);
     const int DH = desc.head_dim(type);
@@ -512,7 +513,14 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
         }
         const host_clock::time_point t_run = host_clock::now();
         // an overlay run: the o projection after it needs no full switch
-        attn_npu->run_global(b_o, q_dim, b_q, q_stride, *buf.kv_cache, rows, pos0, L, H, KVH, DH);
+        if (pos0 > 0) {   // the rows before pos0 may have come from the NPU: see them first
+            const size_t bytes = (size_t)pos0 * row_bytes;
+            for (const size_t off : {(size_t)0, (size_t)rows * row_bytes}) {
+                sync_parallel(*buf.kv_cache, false, off, bytes,
+                              [&] { buf.kv_cache->sync_range_from_device_exact(off, bytes); });
+            }
+        }
+        attn_npu->run_global(b_o, q_dim, b_q, q_stride, ck, cv, rows, pos0, L, H, KVH, DH);
         attn_global_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_run).count();
     } else {
         // the window: the ring's positions win_begin .. pos0 - 1 in order, then this chunk's
@@ -521,19 +529,8 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
             memcpy(wk + (size_t)(p - win_begin) * k_dim, ck + (size_t)(p % rows) * k_dim, row_bytes);
             memcpy(wv + (size_t)(p - win_begin) * k_dim, cv + (size_t)(p % rows) * k_dim, row_bytes);
         });
-        // the rows read past the last key are masked, but zeroed: nothing an earlier
-        // call left there can reach the result
-        const int win_len = L_begin + L;
-        const int read_end = std::min(attn_npu->window_rows(), attn_t::window_read_end(L_begin, L));
-        if (read_end > win_len) {
-            memset(wk + (size_t)win_len * k_dim, 0, (size_t)(read_end - win_len) * row_bytes);
-            memset(wv + (size_t)win_len * k_dim, 0, (size_t)(read_end - win_len) * row_bytes);
-        }
-        const size_t v_offset = (size_t)attn_npu->window_rows() * row_bytes;
-        for (const size_t off : {(size_t)0, v_offset}) {
-            sync_parallel(attn_npu->window(), true, off, (size_t)read_end * row_bytes,
-                          [&] { attn_npu->window().sync_range_to_device_exact(off, (size_t)read_end * row_bytes); });
-        }
+        // start_sliding packs the window (the rows past the last key as zero: nothing an
+        // earlier call left there can reach the result)
         const host_clock::time_point t_run = host_clock::now();
         flm_rt::run run = attn_npu->start_sliding(b_o, q_dim, b_q, q_stride, L_begin, L, H, KVH, DH, window);
 

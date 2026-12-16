@@ -237,15 +237,15 @@ int main(int argc, char** argv) {
     // x is [LMAX][Din] for every shape: the first LMAX * Din values of x_host
 
     // ---- attention data (Gemma 4 sliding: 16 q / 8 kv heads, dh 256; global: 2 kv heads, dh 512) --
-    // q sits in q|k|v rows (row pitch Q_STRIDE), o rows are DQ wide; kv = [KV_ROWS][DK] K,
-    // then as many V rows, query row r at kv row AB + r
+    // q sits in q|k|v rows (row pitch Q_STRIDE), o rows are DQ wide; kv = K then V as bfp16
+    // tiles of 16 keys, head-major (kv_bfp16.hpp), KV_ROWS per head; query row r at kv row AB + r
     if (AL % 128 != 0 || AL <= 0 || AB < 0 || WINDOW % 128 != 0 || WINDOW <= 0) {
         std::cout << "--attn-l / --window must be positive multiples of 128, --attn-begin >= 0" << std::endl;
         return 1;
     }
     const int HEADS = 16, KV_HEADS = GLOBAL ? 2 : 8, DH = GLOBAL ? 512 : 256;
     const int DQ = HEADS * DH, DK = KV_HEADS * DH, Q_STRIDE = DQ + 2 * DK;
-    const int KV_ROWS = AB + AL + 128;          // the kernel reads up to AB + AL + 127
+    const int KV_ROWS = (AB + AL + 128 + 15) / 16 * 16;   // the kernel reads up to AB + AL + 127
     // global: the engine passes its cache rows as the window, which covers every key
     const int AT_WINDOW = GLOBAL ? (KV_ROWS + 127) / 128 * 128 : WINDOW;
     const int KV_USED = AB + AL;
@@ -258,10 +258,24 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < k_host.size(); i++) k_host[i] = (bf16)qk(rng);
         for (size_t i = 0; i < v_host.size(); i++) v_host[i] = (bf16)vd(rng);
     }
-    buffer<bf16> kv_host((size_t)2 * KV_ROWS * DK);
-    for (size_t i = 0; i < kv_host.size(); i++) kv_host[i] = (bf16)((i & 1) ? 64.0f : -64.0f);   // finite junk past KV_USED
-    memcpy(kv_host.data(), k_host.data(), (size_t)KV_USED * DK * sizeof(bf16));
-    memcpy(kv_host.data() + (size_t)KV_ROWS * DK, v_host.data(), (size_t)KV_USED * DK * sizeof(bf16));
+    const size_t KV_HALF = kv_bfp16_bytes(KV_ROWS, DH) * KV_HEADS / sizeof(bf16);   // bf16 units of K (or V)
+    buffer<bf16> kv_host(2 * KV_HALF);
+    {
+        uint8_t* kv8 = (uint8_t*)kv_host.data();
+        std::vector<float> kt(16 * DH), vt(16 * DH);
+        for (int h = 0; h < KV_HEADS; h++)
+            for (int t = 0; t < KV_ROWS; t += 16) {
+                for (int r = 0; r < 16; r++)
+                    for (int c = 0; c < DH; c++) {
+                        const size_t i = (size_t)(t + r) * DK + h * DH + c;
+                        const bool used = t + r < KV_USED;   // finite junk past KV_USED
+                        kt[r * DH + c] = used ? (float)k_host[i] : ((c & 1) ? 64.0f : -64.0f);
+                        vt[r * DH + c] = used ? (float)v_host[i] : ((c & 1) ? -64.0f : 64.0f);
+                    }
+                uint8_t* tile = kv8 + kv_bfp16_bytes((size_t)h * KV_ROWS + t, DH);
+                kv_pack_tile(tile, tile + KV_HALF * sizeof(bf16), kt.data(), vt.data(), DH, DH);
+            }
+    }
     buffer<bf16> q_rows((size_t)AL * Q_STRIDE);
     for (size_t i = 0; i < q_rows.size(); i++) q_rows[i] = (bf16)99.0f;        // k|v part of the rows: never read
     for (int r = 0; r < AL; r++) memcpy(q_rows.data() + (size_t)r * Q_STRIDE, q_host.data() + (size_t)r * DQ, DQ * sizeof(bf16));
@@ -339,10 +353,10 @@ int main(int argc, char** argv) {
     auto make_attn = [&](int from) {
         auto app = std::make_unique<npu_app>(ovl_mgr->create_app());
         if (GLOBAL)
-            overlay::gen_attn_g_run(app->seq(), from, AB, AL, AT_WINDOW, Q_STRIDE, DQ, DK, (size_t)KV_ROWS * DK, HEADS,
+            overlay::gen_attn_g_run(app->seq(), from, AB, AL, AT_WINDOW, Q_STRIDE, DQ, KV_ROWS, KV_HALF, HEADS,
                                     KV_HEADS, DH);
         else
-            overlay::gen_attn_run(app->seq(), from, AB, AL, AT_WINDOW, Q_STRIDE, DQ, DK, (size_t)KV_ROWS * DK, HEADS,
+            overlay::gen_attn_run(app->seq(), from, AB, AL, AT_WINDOW, Q_STRIDE, DQ, KV_ROWS, KV_HALF, HEADS,
                                   KV_HEADS, DH);
         return app;
     };

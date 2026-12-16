@@ -175,8 +175,9 @@ public:
         int L_begin = 0, L = 0;
         int q_stride = 0;    ///< q's row pitch in elements (q head h at column h * DH)
         int o_stride = 0;    ///< o's row pitch
-        int kv_row = 0;      ///< the kv buffer's row pitch: [rows][kv_row] K, then V
-        size_t v_base = 0;   ///< V's first element in the kv buffer
+        int kv_rows = 0;     ///< key rows per kv head in the kv buffer (a multiple of 16): K as
+                             ///< bfp16 tiles of 16 keys, head-major (gemma4_moe_kv_bfp16.hpp)
+        size_t v_base = 0;   ///< V's tiles from this bf16 element of the kv buffer
         int heads = 0, kv_heads = 0, DH = 0, window = 0;
     };
     /// \brief the shapes the overlay's attention ops take, window a multiple of 128:
@@ -228,11 +229,11 @@ private:
     // attention: one run per (shape, op the array comes from); a prompt's chunks differ
     // only in L_begin / L
     struct attn_key {
-        int L_begin, q_rows, q_stride, o_stride, kv_row, heads, kv_heads, DH, window, from;
+        int L_begin, q_rows, q_stride, o_stride, kv_rows, heads, kv_heads, DH, window, from;
         size_t v_base;
         bool operator<(const attn_key& o) const {
-            return std::tie(L_begin, q_rows, q_stride, o_stride, kv_row, heads, kv_heads, DH, window, from, v_base)
-                 < std::tie(o.L_begin, o.q_rows, o.q_stride, o.o_stride, o.kv_row, o.heads, o.kv_heads, o.DH,
+            return std::tie(L_begin, q_rows, q_stride, o_stride, kv_rows, heads, kv_heads, DH, window, from, v_base)
+                 < std::tie(o.L_begin, o.q_rows, o.q_stride, o.o_stride, o.kv_rows, o.heads, o.kv_heads, o.DH,
                             o.window, o.from, o.v_base);
         }
     };

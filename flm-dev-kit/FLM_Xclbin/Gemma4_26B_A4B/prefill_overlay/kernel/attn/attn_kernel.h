@@ -189,81 +189,70 @@ void calculate_y(float* y, bf16* c, const int dh) {
     }
 }
 
-// colB = dh / 8 (runtime, even)
-template <typename T_in, typename T_out, unsigned rowA, unsigned colA, unsigned r, unsigned s, unsigned t>
-void _attn_fv(T_out *__restrict pY, T_in *__restrict pS, T_in *__restrict pV, const unsigned colB) {
-    using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
+// K and V arrive as host-packed bfp16 tiles of 16 keys (72-byte 8 x 8 tiles: 8 blocks of a
+// shared exponent byte and 8 int8 mantissas, one block per row), the operands the native
+// bfp16 MAC takes: mac_8x8_8x8T(A, B) = A B^T with A and B both row-major 8 x 8. The same
+// numbers the bf16 MAC (emulated with bfp16) got before, at 9 / 16 of the bytes on the stream.
 
-    // load S and reorder s from 16 x 16 to 8 x 8 x 4
-    aie::vector<T_in, 64> S0 = aie::load_v<64>(pS);
-    aie::vector<T_in, 64> S1 = aie::load_v<64>(pS + 64);
-    aie::vector<T_in, 64> S2 = aie::load_v<64>(pS + 128);
-    aie::vector<T_in, 64> S3 = aie::load_v<64>(pS + 192);
-
-    T_out *__restrict pY1 = pY;
-    T_out *__restrict pY2 = pY + colB * MMUL::size_C;
-
-    ATTN_MIN_ITERS(16)
-    for (unsigned j = 0; j < colB; j += 2)
-    {
-        T_in *__restrict pV1 = pV + j * MMUL::size_B * colA;
-        T_in *__restrict pV2 = pV + (j + 1) * MMUL::size_B * colA;
-
-        aie::vector<T_in, MMUL::size_B> V0 = aie::load_v<MMUL::size_B>(pV1);
-        pV1 += MMUL::size_B;
-        aie::vector<T_in, MMUL::size_B> V1 = aie::load_v<MMUL::size_B>(pV2);
-        pV2 += MMUL::size_B;
-
-        aie::vector<T_out, MMUL::size_C> acc_Y00 = aie::load_v<MMUL::size_C>(pY1);
-        aie::vector<T_out, MMUL::size_C> acc_Y01 = aie::load_v<MMUL::size_C>(pY1 + MMUL::size_C);
-        aie::vector<T_out, MMUL::size_C> acc_Y10 = aie::load_v<MMUL::size_C>(pY2);
-        aie::vector<T_out, MMUL::size_C> acc_Y11 = aie::load_v<MMUL::size_C>(pY2 + MMUL::size_C);
-
-        MMUL Y00(acc_Y00);
-        MMUL Y01(acc_Y01);
-        MMUL Y10(acc_Y10);
-        MMUL Y11(acc_Y11);
-
-        Y00.mac(S0, V0);
-        Y01.mac(S0, V1);
-        Y10.mac(S2, V0);
-        Y11.mac(S2, V1);
-
-        V0 = aie::load_v<MMUL::size_B>(pV1);
-        pV1 += MMUL::size_B;
-        V1 = aie::load_v<MMUL::size_B>(pV2);
-        pV2 += MMUL::size_B;
-
-        Y00.mac(S1, V0);
-        Y01.mac(S1, V1);
-        Y10.mac(S3, V0);
-        Y11.mac(S3, V1);
-
-        aie::store_v(pY1, Y00.template to_vector<T_out>());
-        pY1 += MMUL::size_C;
-        aie::store_v(pY1, Y01.template to_vector<T_out>());
-        pY1 += MMUL::size_C;
-        aie::store_v(pY2, Y10.template to_vector<T_out>());
-        pY2 += MMUL::size_C;
-        aie::store_v(pY2, Y11.template to_vector<T_out>());
-        pY2 += MMUL::size_C;
+// this core's 16 queries (bf16 tiles [q8 0, 1][d8]) -> bfp16 tiles [d8][q8 0, 1], once per q block
+static inline void convert_q(uint8 *__restrict pQb, const bf16 *__restrict pQ, const int dh) {
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> qo((bfp16ebs8 *)pQb);
+    ATTN_MIN_ITERS(32)
+    for (int i = 0; i < dh / 8; i++) {
+        qo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pQ + i * 64)));
+        qo << ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pQ + (dh / 8 + i) * 64)));
     }
 }
 
-// colA = dh / 8 (runtime, >= 2)
-template <typename T_in, typename T_out, unsigned rowA, unsigned colB, unsigned r, unsigned s, unsigned t>
-void _attn_qk(T_out *__restrict pS, T_in *__restrict pQ, T_in *__restrict pK, const unsigned colA,
-              T_out *__restrict pM, int l_base, int q_base, int k_base) {
-    using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
+// Y (16 q x dh, fp32 8 x 8 tiles [q8 0, 1][d8]) += P V; pS the reordered 8 x 8 tiles of P
+// [q8][k8], pV one 16-key V tile, bfp16 V^T tiles [d8 pair][k8 0, 1][d8 of the pair] (one block per d)
+static inline void _attn_fv(float *__restrict pY, const bf16 *__restrict pS, const uint8 *__restrict pV, const int dh) {
+    const auto S0 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS)));
+    const auto S1 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS + 64)));
+    const auto S2 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS + 128)));
+    const auto S3 = ::to_v64bfp16ebs8(aie::accum<accfloat, 64>(aie::load_v<64>(pS + 192)));
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> vs((const bfp16ebs8 *)pV);
+    float *__restrict pY1 = pY;
+    float *__restrict pY2 = pY + (dh / 8) * 64;
+    ATTN_MIN_ITERS(16)
+    for (int j = 0; j < dh / 8; j += 2)
+    chess_prepare_for_pipelining {
+        const auto v00 = vs.pop();   // d8 j, keys 0-7
+        const auto v10 = vs.pop();   // d8 j + 1, keys 0-7
+        const auto v01 = vs.pop();   // d8 j, keys 8-15
+        const auto v11 = vs.pop();   // d8 j + 1, keys 8-15
+        aie::accum<accfloat, 64> y00(aie::load_v<64>(pY1)), y01(aie::load_v<64>(pY1 + 64));
+        aie::accum<accfloat, 64> y10(aie::load_v<64>(pY2)), y11(aie::load_v<64>(pY2 + 64));
+        y00 = mac_8x8_8x8T(S0, v00, y00);
+        y01 = mac_8x8_8x8T(S0, v10, y01);
+        y10 = mac_8x8_8x8T(S2, v00, y10);
+        y11 = mac_8x8_8x8T(S2, v10, y11);
+        y00 = mac_8x8_8x8T(S1, v01, y00);
+        y01 = mac_8x8_8x8T(S1, v11, y01);
+        y10 = mac_8x8_8x8T(S3, v01, y10);
+        y11 = mac_8x8_8x8T(S3, v11, y11);
+        aie::store_v(pY1, y00.template to_vector<float>());
+        aie::store_v(pY1 + 64, y01.template to_vector<float>());
+        aie::store_v(pY2, y10.template to_vector<float>());
+        aie::store_v(pY2 + 64, y11.template to_vector<float>());
+        pY1 += 128;
+        pY2 += 128;
+    }
+}
 
+// S (16 q x 16 k, 4-row groups of 16 keys) = Q K^T, masked and folded into the running max M;
+// pQ this core's queries as bfp16 [d8][q8 0, 1] (convert_q), pK one 16-key K tile, bfp16
+// [d8][k8 0, 1] (K rows: one block per key)
+static inline void _attn_qk(bf16 *__restrict pS, const uint8 *__restrict pQ, const uint8 *__restrict pK, const int dh,
+                            bf16 *__restrict pM, int l_base, int q_base, int k_base) {
     // keep S[i][j] iff lo < (j - i) <= hi; (j - i) spans [-15, 15] over the tile
     int hi = q_base - k_base;
     int lo = l_base - k_base;
     if (hi < -15 || lo >= 15) {
-        // no key in this block is visible to any query: skip the mmul entirely.
+        // no key in this tile is visible to any query: skip the mmul entirely.
         // -inf (not zero) so the later exp2(s - m) still turns these into zeros.
-        const aie::vector<T_out, 64> neg_inf = aie::broadcast<T_out, 64>((T_out)(-0x1.FEp127f));
-        for (unsigned g = 0; g < rowA * colB; g++)
+        const aie::vector<bf16, 64> neg_inf = aie::broadcast<bf16, 64>((bf16)(-0x1.FEp127f));
+        for (unsigned g = 0; g < 4; g++)
             aie::store_v(pS + g * 64, neg_inf);
         return;
     }
@@ -271,80 +260,29 @@ void _attn_qk(T_out *__restrict pS, T_in *__restrict pQ, T_in *__restrict pK, co
     lo = lo < -64 ? -64 : lo;
     const aie::vector<int16, 64> D = aie::load_v<64>(d_offset);
 
-    for (unsigned z = 0; z < rowA; z += 2){
-        T_out *__restrict pS1 = pS + (z * colB + 0) * MMUL::size_C;
-        T_out *__restrict pS2 = pS + ((z + 1) * colB + 0) * MMUL::size_C;
-
-        for (unsigned j = 0; j < colB; j += 2){
-            const T_in *__restrict pQ1 = pQ + (z * colA + 0) * MMUL::size_A;
-            const T_in *__restrict pQ2 = pQ + ((z + 1) * colA + 0) * MMUL::size_A;
-            const T_in *__restrict pK1 = pK + (0 * colB + j) * MMUL::size_B;
-            const T_in *__restrict pK2 = pK + (0 * colB + (j + 1)) * MMUL::size_B;
-
-            aie::vector<T_in, MMUL::size_A> Q0 = aie::load_v<MMUL::size_A>(pQ1);
-            pQ1 += MMUL::size_A;
-            aie::vector<T_in, MMUL::size_A> Q1 = aie::load_v<MMUL::size_A>(pQ2);
-            pQ2 += MMUL::size_A;
-            aie::vector<T_in, MMUL::size_B> K00 = aie::load_v<MMUL::size_B>(pK1);
-            aie::vector<T_in, MMUL::size_B> K0 = aie::transpose(K00, 8, 8);
-            pK1 += MMUL::size_B * colB;
-            aie::vector<T_in, MMUL::size_B> K01 = aie::load_v<MMUL::size_B>(pK2);
-            aie::vector<T_in, MMUL::size_B> K1 = aie::transpose(K01, 8, 8);
-            pK2 += MMUL::size_B * colB;
-
-            aie::vector<T_out, MMUL::size_C> acc_C00 = aie::zeros<T_out, MMUL::size_C>(); 
-            aie::vector<T_out, MMUL::size_C> acc_C01 = aie::zeros<T_out, MMUL::size_C>();
-            aie::vector<T_out, MMUL::size_C> acc_C10 = aie::zeros<T_out, MMUL::size_C>();
-            aie::vector<T_out, MMUL::size_C> acc_C11 = aie::zeros<T_out, MMUL::size_C>();
-
-            MMUL C00(acc_C00);
-            MMUL C01(acc_C01);
-            MMUL C10(acc_C10);
-            MMUL C11(acc_C11);
-
-            C00.mac(Q0, K0);
-            C01.mac(Q0, K1);
-            C10.mac(Q1, K0);
-            C11.mac(Q1, K1);
-
-            ATTN_MIN_ITERS(31)
-            for (unsigned i = 1; i < colA; ++i){
-                Q0 = aie::load_v<MMUL::size_A>(pQ1);
-                pQ1 += MMUL::size_A;
-                Q1 = aie::load_v<MMUL::size_A>(pQ2);
-                pQ2 += MMUL::size_A;
-                K00 = aie::load_v<MMUL::size_B>(pK1);
-                K0 = aie::transpose(K00, 8, 8);
-                pK1 += MMUL::size_B * colB;
-                K01 = aie::load_v<MMUL::size_B>(pK2);
-                K1 = aie::transpose(K01, 8, 8);
-                pK2 += MMUL::size_B * colB;
-
-                C00.mac(Q0, K0);
-                C01.mac(Q0, K1);
-                C10.mac(Q1, K0);
-                C11.mac(Q1, K1);
-            }
-            auto mout0 = aie::interleave_zip(C00.template to_vector<T_out>(), C01.template to_vector<T_out>(), 8);
-            auto mout1 = aie::interleave_zip(C10.template to_vector<T_out>(), C11.template to_vector<T_out>(), 8);
-
-            // scale 1.0 (common.h): the scores go to the mask as they are
-            const aie::vector<T_out, 64> mout2 = mout0.first;
-            const aie::vector<T_out, 64> mout3 = mout0.second;
-            const aie::vector<T_out, 64> mout4 = mout1.first;
-            const aie::vector<T_out, 64> mout5 = mout1.second;
-
-            const int g0 = z * 2;
-            _qk_mask_max<T_out>(pS1, pM + (g0 + 0) * 64, D, mout2, hi + 4 * (g0 + 0), lo + 4 * (g0 + 0));
-            pS1 += MMUL::size_C;
-            _qk_mask_max<T_out>(pS1, pM + (g0 + 1) * 64, D, mout3, hi + 4 * (g0 + 1), lo + 4 * (g0 + 1));
-            pS1 += MMUL::size_C;
-            _qk_mask_max<T_out>(pS2, pM + (g0 + 2) * 64, D, mout4, hi + 4 * (g0 + 2), lo + 4 * (g0 + 2));
-            pS2 += MMUL::size_C;
-            _qk_mask_max<T_out>(pS2, pM + (g0 + 3) * 64, D, mout5, hi + 4 * (g0 + 3), lo + 4 * (g0 + 3));
-            pS2 += MMUL::size_C;
-        }
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> qs((const bfp16ebs8 *)pQ);
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ks((const bfp16ebs8 *)pK);
+    aie::accum<accfloat, 64> c00 = aie::zeros<accfloat, 64>(), c01 = aie::zeros<accfloat, 64>();
+    aie::accum<accfloat, 64> c10 = aie::zeros<accfloat, 64>(), c11 = aie::zeros<accfloat, 64>();
+    ATTN_MIN_ITERS(32)
+    for (int i = 0; i < dh / 8; i++)
+    chess_prepare_for_pipelining {
+        const auto a0 = qs.pop();
+        const auto a1 = qs.pop();
+        const auto b0 = ks.pop();
+        const auto b1 = ks.pop();
+        c00 = mac_8x8_8x8T(a0, b0, c00);
+        c01 = mac_8x8_8x8T(a0, b1, c01);
+        c10 = mac_8x8_8x8T(a1, b0, c10);
+        c11 = mac_8x8_8x8T(a1, b1, c11);
     }
+    // scale 1.0 (common.h): the scores go to the mask as they are
+    auto mout0 = aie::interleave_zip(c00.template to_vector<bf16>(), c01.template to_vector<bf16>(), 8);
+    auto mout1 = aie::interleave_zip(c10.template to_vector<bf16>(), c11.template to_vector<bf16>(), 8);
+    _qk_mask_max<bf16>(pS,       pM,       D, mout0.first,  hi,      lo);
+    _qk_mask_max<bf16>(pS + 64,  pM + 64,  D, mout0.second, hi + 4,  lo + 4);
+    _qk_mask_max<bf16>(pS + 128, pM + 128, D, mout1.first,  hi + 8,  lo + 8);
+    _qk_mask_max<bf16>(pS + 192, pM + 192, D, mout1.second, hi + 12, lo + 12);
 }
 
 void scale_div_aie(bf16* o, bf16 *l, float *y) {

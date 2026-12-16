@@ -68,8 +68,8 @@ extern "C" {
             for (int c = 0; c < calls; c++) {
                 at::attn(
                     at_byte<bfloat16>(arena, CT_AT_O0), at_byte<bfloat16>(arena, CT_AT_O1),
-                    at_byte<bfloat16>(arena, CT_AT_Q + half * at::lq * 256 * 2),
-                    at_byte<bfloat16>(arena, CT_AT_IN0), at_byte<bfloat16>(arena, CT_AT_IN1),
+                    at_byte<bfloat16>(arena, CT_AT_Q + half * at::lq * 256 * 2), at_byte<uint8>(arena, CT_AT_QB),
+                    at_byte<uint8>(arena, CT_AT_IN0), at_byte<uint8>(arena, CT_AT_IN1),
                     at_byte<bfloat16>(arena, CT_AT_S), at_byte<bfloat16>(arena, CT_AT_M),
                     at_byte<float>(arena, CT_AT_Y),
                     rtp_i + RTP_AT_L_BEGIN, rtp_i + RTP_AT_L_CHUNKS, rtp_i + RTP_AT_WINDOW,
@@ -88,8 +88,8 @@ extern "C" {
             for (int c = 0; c < calls; c++) {
                 at::attn(
                     at_byte<bfloat16>(arena, CT_AG_O0), at_byte<bfloat16>(arena, CT_AG_O1),
-                    at_byte<bfloat16>(arena, CT_AG_Q),
-                    at_byte<bfloat16>(arena, CT_AG_IN0), at_byte<bfloat16>(arena, CT_AG_IN1),
+                    at_byte<bfloat16>(arena, CT_AG_Q), at_byte<uint8>(arena, CT_AG_QB),
+                    at_byte<uint8>(arena, CT_AG_IN0), at_byte<uint8>(arena, CT_AG_IN1),
                     at_byte<bfloat16>(arena, CT_AG_S), at_byte<bfloat16>(arena, CT_AG_M),
                     at_byte<float>(other, CT_AG_Y_NORTH),
                     rtp_i + RTP_AT_L_BEGIN, rtp_i + RTP_AT_L_CHUNKS, rtp_i + RTP_AT_WINDOW,

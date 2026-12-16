@@ -16,11 +16,13 @@
 ///       passed relative to it (both mask terms are differences, so the shift cancels).
 ///
 ///       Global (16 q heads, 2 kv heads, DH 512): the 16 even-row cores, two q heads of
-///       one kv head per call, one kv stream broadcast to all; it reads the decode cache
-///       [rows][K] then [rows][V] as it is, with a window as tall as the cache (plain
-///       causal).
+///       one kv head per call, one kv stream broadcast to all; it reads the decode cache's
+///       rows, with a window as tall as the cache (plain causal).
 ///
-///       Both run in the overlay's hw context, next to the layer's matmuls.
+///       Both read K and V as bfp16 tiles of 16 keys (gemma4_moe_kv_bfp16.hpp), packed
+///       here on the host from the bf16 rows before each run: about half the bytes of
+///       bf16 through the one kv stream that bounds both ops. Both run in the overlay's
+///       hw context, next to the layer's matmuls.
 #pragma once
 #include <cstdint>
 #include "npu_utils/npu_utils.hpp"
@@ -48,20 +50,20 @@ public:
     ///        own position, on the overlay, waited on
     /// \param o     [attn_rows(L)][o_stride], q head h at column h * DH
     /// \param q     [attn_rows(L)][q_stride], q head h at column h * DH (flushed)
-    /// \param cache the layer's decode cache: [cache_rows][kv_heads * DH] K, then V
-    ///              (rows 0 .. pos0 + L - 1 flushed)
-    void run_global(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride, buffer<bf16>& cache,
-                    int cache_rows, int pos0, int L, int heads, int kv_heads, int DH);
+    /// \param cache_k, cache_v the layer's decode cache rows [cache_rows][kv_heads * DH] on the
+    ///              host (rows 0 .. pos0 + L - 1 current there; the run reads them packed)
+    void run_global(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride, const bf16* cache_k,
+                    const bf16* cache_v, int cache_rows, int pos0, int L, int heads, int kv_heads, int DH);
 
     // ---- sliding layers ----
     /// \brief the unrolled window, at least `sliding_window + attn_rows(L) + 128` rows of
-    ///        kv_row (the most a chunk of L rows reads), K rows then as many V rows
+    ///        kv_row (the most a chunk of L rows reads), K rows then as many V rows, bf16 on
+    ///        the host (start_sliding packs what the run reads)
     /// \note Grown only: its row count stays put between calls.
     void reserve_window(int sliding_window, int L, int kv_row);
     bf16* window_k() { return swa_kv.data(); }
     bf16* window_v() { return swa_kv.data() + (size_t)swa_rows * swa_row; }
     int window_rows() const { return swa_rows; }
-    buffer<bf16>& window() { return swa_kv; }
     /// \brief rows past which a run of L query rows from window row L_begin reads nothing
     static int window_read_end(int L_begin, int L) { return L_begin + attn_rows(L) + ROUND - 1; }
     /// \brief can the overlay run this sliding layer's attention?
@@ -69,11 +71,14 @@ public:
         return DH == 256 && gemma4_moe_prefill_overlay::attn_fits(heads, kv_heads, DH, window);
     }
     /// \brief starts the attention of window rows L_begin .. L_begin + L - 1 on the
-    ///        overlay (o and q as in run_global, the window flushed up to
-    ///        window_read_end); wait_sliding() on it before any other overlay run
+    ///        overlay (o and q as in run_global; window rows 0 .. L_begin + L - 1 written,
+    ///        the rows past them read as zero); wait_sliding() on it before any other
+    ///        overlay run
     flm_rt::run start_sliding(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride, int L_begin, int L,
                               int heads, int kv_heads, int DH, int window);
     void wait_sliding(flm_rt::run& run);
+
+    double pack_us = 0.0;   ///< packing K / V and flushing them, both kinds of layer (the caller resets it)
 
 private:
     gemma4_moe_prefill_overlay* overlay;
@@ -81,6 +86,16 @@ private:
     gemma4_moe_prefill_overlay::attn_shape sliding_shape;
     buffer<bf16>* sliding_o = nullptr;
     buffer<bf16>* sliding_q = nullptr;
-    buffer<bf16> swa_kv;
+    buffer<bf16> swa_kv;                 // the bf16 window (host only)
     int swa_rows = 0, swa_row = 0;
+    // what the runs read: bfp16 K then V tiles, kv_rows key rows per head (grown only)
+    struct packed_kv {
+        buffer<bf16> buf;
+        int kv_rows = 0, kv_heads = 0, DH = 0;
+        size_t v_base = 0;   // bf16 units
+    };
+    packed_kv swa_packed, global_packed;
+    /// \brief rows [0, rows) of k / v (row pitch kv_heads * DH, rows >= valid as zero) into p
+    ///         (grown to at least min_rows key rows per head) and flushed
+    void _pack(packed_kv& p, int min_rows, const bf16* k, const bf16* v, int kv_heads, int DH, int rows, int valid);
 };

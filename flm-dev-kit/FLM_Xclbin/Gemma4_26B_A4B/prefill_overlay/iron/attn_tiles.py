@@ -11,7 +11,7 @@ with d = 256; every buffer is (arena, offset) from layout.py. Only built into th
 import aie.dialects.aie as aie
 
 from utils import lock_acquire, lock_release
-from layout import CT_AT, CT_AG, MT_AT_EVEN, MT_AT_ODD, MT_AG, elems
+from layout import CT_AT, CT_AG, MT_AT_EVEN, MT_AT_ODD, MT_AG, elems, bfp
 
 d = 256           # head dim
 lq = 16
@@ -19,6 +19,8 @@ lk = 16
 lk_mt = 128
 lq_mt = 64
 lq_ct = 32
+# K and V arrive host-packed as bfp16 tiles of 16 keys (bf16 units below: bfp(values) // 2)
+kv_tile = bfp(lk * d) // 2
 
 
 def bd(arena, off_bytes, length, dims=None, bd_id=None):
@@ -71,7 +73,7 @@ def attn_core(arena, tile):
         for i, buf in enumerate(("in0", "in1")):
             with block[3 + i]:
                 lock_acquire(in_prod, 1)
-                bd(arena, A[buf], lk * d, bd_id=next(ids))
+                bd(arena, A[buf], kv_tile, bd_id=next(ids))
                 lock_release(in_cons, 1)
                 aie.next_bd(block[4 - i])
         with block[5]:
@@ -164,13 +166,13 @@ def attn_memtile_even(arena, tile):
 
 
 def attn_memtile_odd(arena, tile):
-    """k / v in (S2MM 0, 1) -> broadcast to the cores (MM2S 0); o back from 4 cores"""
+    """k / v in (S2MM 0, 1; 8 bfp16 16-key tiles each) -> broadcast to the cores (MM2S 0); o back from 4 cores"""
     M = MT_AT_ODD
     in_prod = aie.lock(tile, lock_id=0, init=4)
     in_cons = aie.lock(tile, lock_id=1, init=0)
     o_prod = [aie.lock(tile, lock_id=2, init=2)] + [aie.lock(tile, lock_id=i, init=0) for i in (3, 4, 5)]
     o_cons = aie.lock(tile, lock_id=6, init=0)
-    in_dims = [(lk_mt // lk, lk * d), (lk, 8), (d // 8, lk * 8), (8, 1)]
+    blk = lk_mt // lk * kv_tile       # one 128-key block of K (or V), bf16 units
     ids = BdIds(MT_ODD_BD_FIRST["even"], MT_ODD_BD_FIRST["odd"])
 
     @aie.memtile_dma(tile)
@@ -179,7 +181,7 @@ def attn_memtile_odd(arena, tile):
         for i, buf in enumerate(("in0", "in1")):
             with block[1 + i]:
                 lock_acquire(in_prod, 1)
-                bd(arena, M[buf], lk_mt * d, in_dims, bd_id=ids.take(0))
+                bd(arena, M[buf], blk, bd_id=ids.take(0))
                 lock_release(in_cons, 1)
                 aie.next_bd(block[2 - i])
         with block[3]:
@@ -187,7 +189,7 @@ def attn_memtile_odd(arena, tile):
         for i, buf in enumerate(("in0", "in1")):
             with block[4 + i]:
                 lock_acquire(in_prod, 1)
-                bd(arena, M[buf] + 2 * lk_mt * d, lk_mt * d, in_dims, bd_id=ids.take(1))
+                bd(arena, M[buf] + 2 * blk, blk, bd_id=ids.take(1))
                 lock_release(in_cons, 1)
                 aie.next_bd(block[5 - i])
         with block[6]:
@@ -195,7 +197,7 @@ def attn_memtile_odd(arena, tile):
         for i, buf in enumerate(("in0", "in1")):
             with block[7 + i]:
                 lock_acquire(in_cons, 2)
-                bd(arena, M[buf], 2 * lk_mt * d, [(2 * lk_mt // lk, lk * d), (lk, d), (d, 1)], bd_id=ids.take(0))
+                bd(arena, M[buf], 2 * blk, bd_id=ids.take(0))
                 lock_release(in_prod, 2)
                 aie.next_bd(block[8 - i])
         _o_in_chains(block, 9, arena, M, o_prod, o_cons, 24, ids)
@@ -211,6 +213,7 @@ def attn_memtile_odd(arena, tile):
 dg = 512
 lq_g_mt = 32       # q rows per column and round
 kv_half = 64       # K / V rows per memtile buffer (half a 128-row block)
+kv_tile_g = bfp(lk * dg) // 2     # one bfp16 16-key K or V tile, bf16 units
 
 DQ_MT_BDS = set(range(0, 4)) | set(range(6, 12)) | set(range(24, 32))   # dequant_mm's memtile BDs
 CT_G_BDS = [6, 7, 13, 14, 15]                                             # free of dq (0..5) and attn (8..12)
@@ -258,7 +261,7 @@ def attn_g_core(arena, tile):
         for i, buf in enumerate(("in0", "in1")):
             with block[3 + i]:
                 lock_acquire(in_prod, 1)
-                bd(arena, A[buf], lk * dg, bd_id=next(ids))
+                bd(arena, A[buf], kv_tile_g, bd_id=next(ids))
                 lock_release(in_cons, 1)
                 aie.next_bd(block[4 - i])
         with block[5]:
@@ -286,7 +289,7 @@ def attn_g_memtile(arena, tile, col, has_kv):
     o_cons = aie.lock(tile, lock_id=5, init=0)
     q_dims = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)]
     o_dims = [(lq // 8, 8 * d), (d // 8, 8), (8, d), (8, 1)]
-    kv_dims = [(kv_half // lk, lk * d), (lk, 8), (d // 8, lk * 8), (8, 1)]
+    kv_len = kv_half // lk * kv_tile_g     # 4 bfp16 16-key tiles, as packed by the host
     S2MM, MM2S = aie.DMAChannelDir.S2MM, aie.DMAChannelDir.MM2S
     # (direction, channel, [(byte offset, length, dims, acquire, release)] in loop order)
     chans = [
@@ -303,10 +306,10 @@ def attn_g_memtile(arena, tile, col, has_kv):
         v_prod = aie.lock(tile, lock_id=8, init=2)
         v_cons = aie.lock(tile, lock_id=9, init=0)
         chans += [
-            (S2MM, 4, [(M[b], kv_half * d, kv_dims, k_prod, k_cons) for b in ("k0", "k1")]),
-            (S2MM, 5, [(M[b], kv_half * d, kv_dims, v_prod, v_cons) for b in ("v0", "v1")]),
-            (MM2S, 2, [(M["k0"], kv_half * d, None, k_cons, k_prod), (M["k1"], kv_half * d, None, k_cons, k_prod),
-                       (M["v0"], kv_half * d, None, v_cons, v_prod), (M["v1"], kv_half * d, None, v_cons, v_prod)]),
+            (S2MM, 4, [(M[b], kv_len, None, k_prod, k_cons) for b in ("k0", "k1")]),
+            (S2MM, 5, [(M[b], kv_len, None, v_prod, v_cons) for b in ("v0", "v1")]),
+            (MM2S, 2, [(M["k0"], kv_len, None, k_cons, k_prod), (M["k1"], kv_len, None, k_cons, k_prod),
+                       (M["v0"], kv_len, None, v_cons, v_prod), (M["v1"], kv_len, None, v_cons, v_prod)]),
         ]
 
     @aie.memtile_dma(tile)

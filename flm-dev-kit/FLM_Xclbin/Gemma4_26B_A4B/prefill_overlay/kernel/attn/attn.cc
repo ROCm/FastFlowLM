@@ -3,7 +3,7 @@
 #include <aie_api/aie.hpp>
 #include "common.h"
 #include <math.h>
-#include "attn_kernel.h"    
+#include "attn_kernel.h"
 
 constexpr int q_prod_lock = 0;
 constexpr int q_cons_lock = 1;
@@ -22,8 +22,9 @@ extern "C" {
         bf16 *__restrict o_ping,
         bf16 *__restrict o_pong,
         bf16 *__restrict q,
-        bf16 *__restrict in_ping,
-        bf16 *__restrict in_pong,
+        uint8 *__restrict qb,     // this core's q rows as bfp16 (convert_q)
+        uint8 *__restrict in_ping,
+        uint8 *__restrict in_pong,
         bf16 * s,
         bf16 * m,
         float * y,
@@ -65,6 +66,9 @@ extern "C" {
             zero_vectorized_n<float>(y, lq * dh);
 
             _lock_acquire(q_cons_lock);
+            // q as bfp16 once per block; the q buffer is free for the next block right away
+            convert_q(qb, q, dh);
+            _lock_release(q_prod_lock);
             // apply softmax
             // determine lq
             pointer_block_q = L_begin_buffer[0] + i * 128;
@@ -72,7 +76,9 @@ extern "C" {
             // determine lk
             int window_size = window_size_buffer[0];
             pointer_block_k = pointer_block_q - window_size;
-            pointer_block_k = pointer_block_k > 0 ? pointer_block_k : 0;
+            // from a whole tile of 16 keys (K / V come in bfp16 tiles); the keys before
+            // the window are masked
+            pointer_block_k = pointer_block_k > 0 ? pointer_block_k & ~15 : 0;
             // determine llk
             pointer_block_inner_k = pointer_block_inner_q - window_size;
             pointer_block_inner_k = pointer_block_inner_k > -16 ? pointer_block_inner_k : -16;
@@ -89,10 +95,9 @@ extern "C" {
                     pointer_block_inner_k_current = pointer_block_k + block_location * 16;
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
-                    bf16 *k = is_in_ping ? in_ping : in_pong;
-                    _attn_qk<bf16, bf16, lq/8, lk/8, 8, 8, 8>(s + j * lq * lk, q, k, dh / 8,
-                                                              m, pointer_block_inner_k, pointer_block_inner_q,
-                                                              pointer_block_inner_k_current);
+                    const uint8 *k = is_in_ping ? in_ping : in_pong;
+                    _attn_qk(s + j * lq * lk, qb, k, dh, m, pointer_block_inner_k, pointer_block_inner_q,
+                             pointer_block_inner_k_current);
                     _lock_release(in_prod_lock);
                 }
                 aie::store_v(new_m_local, aie::max(_block_row_max(m),
@@ -104,14 +109,13 @@ extern "C" {
                 for (int j = 0; j < 8; j++){
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
-                    bf16 *v = is_in_ping ? in_ping : in_pong;
-                    _attn_fv<bf16, float, lq/8, lk/8, 8, 8, 8>(y, s + j * lq * lk, v, dh / 8);
+                    const uint8 *v = is_in_ping ? in_ping : in_pong;
+                    _attn_fv(y, s + j * lq * lk, v, dh);
                     _lock_release(in_prod_lock);
                 }
                 aie::vector<bf16, lq> prev_m_local_vec = aie::load_v<lq>(new_m_local);
                 aie::store_v(prev_m_local, prev_m_local_vec);
             }
-            _lock_release(q_prod_lock);
             aie::vector<bf16, lq> l_vec = aie::load_v<lq>(l);
             l_vec = aie::inv(l_vec);
             aie::store_v(l, l_vec);
