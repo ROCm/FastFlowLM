@@ -43,6 +43,13 @@ void Qwen4::load_model(std::string model_path, json model_info, int default_cont
     if (auto* engine = dynamic_cast<qwen4_moe_npu*>(this->lm_engine)) engine->set_stop_tokens(this->eos_token_ids);
     // the core engine keeps no prefix slots: the slot state API is the NPU2 engine's
     const bool core = this->backend_id() == flm::backend::kCoreBackendId;
+    // the NPU2 prefill computes a row the same way only in a pass that starts on a multiple of 64 rows (its GDN
+    // chunks and attention tiles), so the shared heads end on one: a resumed prompt gives what one pass gives
+    // (Q4M_HEAD_ALIGN: another multiple, 1: the heads where the user turns start)
+    if (!core) {
+        const char* e = std::getenv("Q4M_HEAD_ALIGN");
+        this->prefix_cache_.head_align = e ? static_cast<size_t>(std::max(1, std::atoi(e))) : 64;
+    }
     _prefix_attach(lm_engine, core ? nullptr : qwen4_moe_state_api(lm_engine), qwen4_moe_npu::image_token_id);
 }
 

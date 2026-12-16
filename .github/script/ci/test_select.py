@@ -65,7 +65,12 @@ KNOWN_DIFFERENCES = {
 # Tracked paths that may decide differently alone, and why: a rule added to
 # the manifest on purpose (changes.py is frozen), shown in the shadow
 # summary until the cutover. Each must still differ.
-PATH_DIFFERENCES: dict = {}
+PATH_DIFFERENCES: dict = {
+    ".github/script/npu_test/bench.py":
+        "the oga-hipep bench, which Test Windows HIPEP runs on the full tier only: no job of a pull request "
+        "runs it, so the manifest gives it the CI unit tests alone (ci/test_hipep_bench.py); changes.py, "
+        "frozen, takes it for the npu_test harness and runs every suite and Test Windows HIPEP",
+}
 
 SHADOW = ("the CI manifest .github/ci/manifest.yml (read by ci_select.py, which runs in shadow beside "
           "changes.py until the cutover; it fails closed, so every path needs a rule)")
@@ -194,6 +199,7 @@ class Coverage(unittest.TestCase):
             ".github/workflows/cpu-tests.yml": "ci-unit",
             ".github/script/npu_test/known_failures.json": "ci-unit",
             ".github/script/npu_test/harness.py": "harness",
+            ".github/script/npu_test/bench.py": "ci-unit",       # run on the full tier only
             ".github/script/npu_test/suites/shutdown.py": "suite",
             "src/server/server.cpp": "server",
             "src/model_list.json": "catalog",

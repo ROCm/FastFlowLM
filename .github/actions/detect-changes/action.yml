@@ -207,6 +207,20 @@ outputs:
       other family nor the api suite's fixed models. "false" otherwise, and
       on every other event, which keep the whole pr tier.
     value: ${{ steps.changes.outputs.families_only }}
+  panel:
+    description: >
+      "server" or "http" on a pull request whose shared product files are all
+      server or chat-format code (changes.py panel): the chat suite runs that
+      panel's models (npu_test plan.py PANELS) instead of one model of every
+      family. Empty otherwise, and on every other event.
+    value: ${{ steps.changes.outputs.panel }}
+  hipep-smoke:
+    description: >
+      The one small oga-hipep model Test Windows HIPEP runs its suites on
+      (instead of the GPU panel) on a pull request that reached it only
+      through shared code on its path (changes.py hipep_smoke); empty for the
+      whole GPU panel, and on every other event.
+    value: ${{ steps.changes.outputs.hipep_smoke }}
 
 runs:
   using: composite

@@ -8,6 +8,13 @@ behaviour while it is unset or `false`. Until `CI_MQ_LIVE` is `true`, a
 pull request keeps today's coverage (the variant cases on every variant), and so
 does every push to main, queue-tested or not.
 
+**Current state (2026-12-15):**
+- **The queue is on.** P2 and P6c are done: ruleset 27945553 has the merge queue rule, `summary` is required, and the bypass mode is `pull_request`.
+- **No runner is reserved.** The 5 runners went back to `sweep` the same day, `ci-mq` was taken off them and `CI_MQ_RUNNER_LABEL` is unset, so the queue's NPU jobs ask for `sweep` like everything else.
+  - Why: the queue ran a few entries a day while the reserved machines, about a third of the NPU pool, sat idle and pull requests waited.
+  - Step 3's runner part below is how to reserve them again if the queue's wait grows, for example once `CI_MQ_LIVE` moves the variant cases into it (see [Metrics to watch](#metrics-to-watch)).
+- **`CI_MQ_LIVE` is unset.**
+
 What already follows the queue by itself, once the rule is on:
 
 - `devkit-auto-swap.yml` reads main's active rules (`devkit_auto_swap.py

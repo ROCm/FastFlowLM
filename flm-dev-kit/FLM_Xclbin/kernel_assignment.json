@@ -365,6 +365,7 @@
     "qwen4:35b-a3b": {
       "folder": "Qwen4-35B-A3B-NPU2",
       "kernels": {
+        "attn_bfp16c.xclbin": "xclbins-Qwen3_5_gated_attention_prefill_chunked",
         "decode.xclbin": "xclbins-Qwen4_decode_layer",
         "prefill_overlay.xclbin": "xclbins-Qwen4_prefill_overlay",
         "verify.xclbin": "xclbins-Qwen4_verify_layer",

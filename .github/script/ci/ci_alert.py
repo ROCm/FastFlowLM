@@ -132,8 +132,16 @@ SUMMARY_RESTATEMENT = "a package failed to build or its tests failed"
 SUMMARY_RESTATEMENTS = (SUMMARY_RESTATEMENT, "ci-checks did not pass")
 
 
-def is_restatement(error: str) -> bool:
+def is_restatement(error: str, failed: frozenset = frozenset({"ci-checks"})) -> bool:
+    """Whether summary's error only restates another job's failure. The CI
+    checks line names ci-checks, so it restates only when ci-checks is among
+    the failed jobs (failed); cancelled (its time limit), ci-checks is not,
+    and the line is then summary's own word for it."""
+    if error.startswith("ci-checks did not pass"):
+        return "ci-checks" in failed
     return error.startswith(SUMMARY_RESTATEMENTS)
+
+
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 LOG_LIMIT = 32 * 1024 * 1024
 CHUNK = 1 << 20
@@ -571,12 +579,29 @@ def error_lines(text: str) -> list:
     return out
 
 
-def restates_others(job: JobOutcome) -> bool:
-    """Whether the job is summary failed only by Gate and verdict's
-    restatement of other jobs' failures (SUMMARY_RESTATEMENT): no error of
-    its own (binaries changed by hand, PENDING binaries, devkit-stage)."""
+def restates_others(job: JobOutcome, failed: frozenset = frozenset({"ci-checks"})) -> bool:
+    """Whether the job is summary failed only by its restatement of other
+    jobs' failures (is_restatement; failed: the failed jobs' names): no error
+    of its own (binaries changed by hand, PENDING binaries, devkit-stage)."""
     return (job.name == SUMMARY_JOB and not job.infra and bool(job.errors)
-            and all(is_restatement(e) for e in job.errors))
+            and all(is_restatement(e, failed) for e in job.errors))
+
+
+def drop_summary_restatements(jobs: list) -> list:
+    """The failed jobs to report. summary fails whenever another job failed
+    (its Gate and verdict and CI checks steps say so), so it counts when
+    nothing else failed, or when it has an error of its own; then that
+    error, not the restatement printed before it, names its failure. Used on
+    every event: a push or the nightly runs CI checks too."""
+    if not any(j.name != SUMMARY_JOB for j in jobs):
+        return jobs
+    failed = frozenset(j.name for j in jobs)
+    kept = [j for j in jobs if not restates_others(j, failed)]
+    for j in kept:
+        own = [e for e in j.errors if not is_restatement(e, failed)]
+        if j.name == SUMMARY_JOB and own and len(own) < len(j.errors):
+            j.failures = [Failure(j.name, "job", f"its own check: {normalize(own[0])}", "", own[0][:300])]
+    return kept
 
 
 def parse_time(value: str) -> Optional[datetime]:
@@ -863,7 +888,7 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
         return plan
     if run.get("event") == "merge_group":
         return plan_queue(api, plan, run, run_id, repo)
-    jobs = outcomes(api, run_id)
+    jobs = drop_summary_restatements(outcomes(api, run_id))
     if not jobs:
         plan.notes.append(f"run {run_id} failed with no failed job (cancelled or a startup failure)")
         return plan
@@ -992,18 +1017,7 @@ def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
                           f"at {queued[:12] or 'a commit not built yet'}: this run is superseded, nothing to say")
         return plan
     base, ahead = queue_group(api, entry, head)
-    jobs = outcomes(api, run_id)
-    # summary's "Gate and verdict" fails whenever another job failed (a lost
-    # runner included), and its error is never open on main (a push to main
-    # skips that step). That verdict only restates theirs, so summary counts
-    # when nothing else failed, or when it has an error of its own; then
-    # that error, not the restatement printed before it, names its failure.
-    if any(j.name != SUMMARY_JOB for j in jobs):
-        jobs = [j for j in jobs if not restates_others(j)]
-        for j in jobs:
-            own = [e for e in j.errors if not is_restatement(e)]
-            if j.name == SUMMARY_JOB and own and len(own) < len(j.errors):
-                j.failures = [Failure(j.name, "job", f"its own check: {normalize(own[0])}", "", own[0][:300])]
+    jobs = drop_summary_restatements(outcomes(api, run_id))
     open_by_id = {}
     for issue in api.open_issues(LABEL):
         found = MARKER_RE.search(issue.get("body") or "")

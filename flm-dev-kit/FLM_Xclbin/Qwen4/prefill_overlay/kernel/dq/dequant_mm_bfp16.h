@@ -265,17 +265,18 @@ static inline __attribute__((always_inline)) void pair_sync() {
 // XB (the dqx op): x arrives already as bfp16 A tiles (host/xbfp.hpp), one 2304 B chunk per DMA buffer in a ring
 // of XB_RING at x_ping; an m16 group holds both its chunks while it multiplies, the third buffer fills meanwhile.
 // A call's chunk count is no multiple of 3, so the ring position lives on in *ring (reset at a switch).
-template <bool EVEN, bool XB = false>
-static inline void dequant_mm_body(bf16 *y_ping, bf16 *y_pong, bf16 *x_ping, bf16 *x_pong,
+// XB is a run-time flag (one out-of-line body for both ops: the core's program memory also holds sx).
+template <bool EVEN>
+static __attribute__((noinline)) void dequant_mm_body(bf16 *y_ping, bf16 *y_pong, bf16 *x_ping, bf16 *x_pong,
                                    uint8 *qw0, uint8 *qw1, uint8 *w_s0, uint8 *w_s1, uint8 *xc,
-                                   float *y_acc, int *K_div_k, int *rtp_activate, int *ring = nullptr) {
+                                   float *y_acc, int *K_div_k, int *rtp_activate, int *ring, bool XB) {
     // Rows per core row (K_div_k[1], in 16 row groups) and the weight format (K_div_k[3]) are read once the first
     // weights of the call have arrived. Every conversion of this call rounds to nearest even (the design's default
     // mode, floor, biases each of them downwards); the mode is put back before the call returns.
     const aie::rounding_mode kernel_rnd = aie::swap_rounding(aie::rounding_mode::conv_even);
     constexpr int region = EVEN ? 0 : W_REGION_BYTES;
     constexpr int H = EVEN ? 0 : 1;
-    alignas(64) bf16 scr[256];
+    alignas(64) bf16 scr[512];
     int m_div_m_slice = NPU_M_TILE / m_slice;
     // ping/pong parity: every call toggles each flag an even number of times, so it is `false` at every call start
     bool is_x_ping = false, is_y_ping = false;
@@ -312,7 +313,7 @@ static inline void dequant_mm_body(bf16 *y_ping, bf16 *y_pong, bf16 *x_ping, bf1
                 int mr = ((volatile int *)K_div_k)[1];
                 m_div_m_slice = ((unsigned)(mr - 1) < (unsigned)(NPU_M_TILE / m_slice)) ? mr : NPU_M_TILE / m_slice;
             }
-            if constexpr (XB) {
+            if (XB) {
                 int xi = *ring;
                 for (int i = 0; i < m_div_m_slice; i++){
                     _lock_acquire(x_cons_lock, 2);
@@ -353,6 +354,8 @@ static inline void dequant_mm_body(bf16 *y_ping, bf16 *y_pong, bf16 *x_ping, bf1
             is_y_ping = !is_y_ping;
             bf16 *y = is_y_ping ? y_ping : y_pong;
             glu_chunk_aie(y_acc + i * (8 * 64), y);
+            // GLU is per channel: gate and up carry the same column order, so the output is put back afterwards
+            if (Q4_Y_UNZIP && fmt != DQ_FMT_Q8) { q4_unzip_pair(y); q4_unzip_pair(y + 128); }
             _lock_release(y_cons_lock);
         }
         aie::set_rounding(kernel_rnd);
@@ -364,6 +367,8 @@ static inline void dequant_mm_body(bf16 *y_ping, bf16 *y_pong, bf16 *x_ping, bf1
         is_y_ping = !is_y_ping;
         bf16 *y = is_y_ping ? y_ping : y_pong;
         passThrough_aie<float, bf16>(y_acc + i * y_slice, y);
+        // a y chunk is 4 n8 tiles = 2 core tile pairs (Q4_K: see _Q4_K_bfp16_q4m)
+        if (Q4_Y_UNZIP && fmt != DQ_FMT_Q8) { q4_unzip_pair(y); q4_unzip_pair(y + 128); }
         if (use_activation == 1){
             silu_aie(y, y, y_slice);
         }

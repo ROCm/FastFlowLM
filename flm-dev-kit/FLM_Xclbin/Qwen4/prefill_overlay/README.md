@@ -60,6 +60,40 @@ switch. Same weights, y, routes for w and y, and rules as dq.
   1217-1229 ms
 * a switch between dq and dqx (or any full switch) costs about 260 us
 
+### sx: the dense Q8_0 products at 128 n per column
+
+dq and dqx stream every core's x on its own, so the dense products are bound by
+the x stream (one shim stream per core row, ~43% of the MACs at best). The `sx`
+op (`kernel/sx.h`, `iron/sx_tiles.py`) shares the work the other way: a core
+computes 8 m8 groups x 128 n with its accumulator in bf16, an array column takes
+8 units (128 n) per pass, and each unit is streamed once per column and read by
+both cores of a pair. x is the host's bfp16 tiles in the sx layout
+(`[K / 256][groups8][kt 32][r 8][9 B]`, `sx_pack_x`).
+
+* a call is 4 core rows x 8 mg rows x 1024 n; `sx_pick_geometry(rows)` picks the
+  row blocks and mg (`sx_rows(rows)` rows computed); a pass whose units fit the
+  mem tile keeps them there for all row blocks (`sx_rearm`)
+* Q8_0 units in place as in dq (nb dividing 8); mHC down (2 splits of K / 2) runs
+  as twice the passes, each split's partial y at its own 1024 columns: the caller
+  adds the two
+* y_acc in bf16: the numbers are dq's up to the order of the sums (fp64 rel-rms
+  0.89-0.96%, the same as dq), not bit for bit
+* sx and dq / dqx write disjoint stream-switch ports: `gen_switch` first clears
+  the ports any other op sets (`stale_ports`), so a switch leaves no stale
+  circuit
+
+| 2048 rows, sx | time | |
+|---|---|---|
+| in_proj GDN, Q8_0 2048 -> 12352 | 4787 us | 21.6 TOPS |
+| in_proj attention, Q8_0 2048 -> 9216 | 3282 us | 23.6 TOPS |
+| out, Q8_0 4096 -> 2048 | 1438 us | 23.9 TOPS |
+| mHC up, Q8_0 256 -> 8192 | 1071 us | 8.0 TOPS |
+| mHC down, Q8_0 8192 -> 256 | 1603 us | 5.4 TOPS |
+
+mHC down alone is slower on sx than on dq, but in a layer it sits between mHC
+products that run on sx: on sx it saves the switches, and the layer's mHC time is
+the same either way.
+
 ### Where the weights are
 
 An array column computes one *group* per pass: 64 output rows, or 32 GLU
@@ -87,8 +121,8 @@ the same way.
 * **base xclbin** (`iron/overlay_aie.py base`): per core an *arena*
   (`iron/layout.py`), an RTP block and an op lock; per mem tile an arena; the core
   programs. No routes, no DMA chains.
-* **op variants** (`overlay_aie.py dq`, `dqx`): base + the op's locks, chains and routes
-  (`iron/dq_tiles.py`). Never run: `aiecc --aie-generate-txn` dumps its load-time
+* **op variants** (`overlay_aie.py dq`, `dqx`, `sx`): base + the op's locks, chains and routes
+  (`iron/dq_tiles.py`, `iron/sx_tiles.py`). Never run: `aiecc --aie-generate-txn` dumps its load-time
   configuration as register writes, `tools/extract_txn2.py` turns it into
   `host/op_configs.hpp`. `tools/check_memtile_bds.py` checks that the mem tile
   descriptor ids, lengths, channel starts and lock values are the ones
@@ -119,10 +153,13 @@ source ../../setup.sh   # FLM_Xclbin/setup.sh
 make            # kernels, base xclbin, txn dump, op table (+ checks), run.exe
 ./run.exe       # --iters N (timing), --soak N (dispatches per case), --quick (checks only)
 ./run.exe --xbfp   # the same with dqx, after checking every case bit for bit against dq
+./run.exe --sx     # the sx op on the dense products: fp64 error, row counts, speed
 ```
 
 `DQ_SWTIME=1` also times an op switch; `DQ_SWEEP=1` the experts' time per
-expert against their row count.
+expert against their row count. With `--sx`, `SX_SWTIME=1` times the switches
+to and from sx and `SX_MIX=1` alternates sx with dq / dqx runs, every result
+checked bit for bit against runs after a full switch.
 
 `run.exe` packs random q4nx weights the way the decode engine does and checks
 
@@ -135,7 +172,8 @@ expert against their row count.
 4. speed, and one layer's experts at 2048 tokens.
 
 Result 2026-12-04: PASSED, soak 1800 / 1800. 2026-12-10 `--xbfp`: all nine
-products at 2048 and 200 rows dqx == dq bit for bit.
+products at 2048 and 200 rows dqx == dq bit for bit. 2026-12-13 `--sx`: PASSED,
+fp64 rel-rms 0.89-0.95 %, soak 200 / 200.
 
 ## Peano
 
