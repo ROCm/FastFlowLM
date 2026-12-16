@@ -31,11 +31,13 @@ name: npu3 packages
 #   contents      Lists the three packages and checks each has every engine
 #                 and its images, and that the Core one is a corelib build.
 #   test-win-xrt  Self-hosted, on the npu3 machine: unzips the Windows XRT
-#                 package (no corelib) and runs npu_test's bench suite. flm
-#                 lists only the models its NPU runs, so on npu3 that is
-#                 every npu3 chat model (full tier). One `flm bench` each;
-#                 the numbers go to the job summary and the
-#                 npu-test-<label> artifact. A bench never fails the job.
+#                 package (no corelib) and runs npu_test's bench and
+#                 accuracy suites. flm lists only the models its NPU runs,
+#                 so on npu3 that is every npu3 chat model (full tier). One
+#                 `flm bench` each, then GSM8K (first 50 questions, the
+#                 Dev-kit Bench's run_acc.py) each; the numbers go to the
+#                 job summary and the npu-test-<label> artifact. Neither
+#                 fails the job.
 #                 The matrix holds one machine per entry, so this job can
 #                 later move into build-and-test.yml's test-win-xrt.
 #
@@ -65,6 +67,7 @@ on:
       - .github/script/ci/fetch_corelib.sh
       - .github/script/ci/check_no_copyleft_libs.sh
       - .github/script/npu_test/**
+      - .github/script/devkit-bench/**
       - .github/actions/npu-test/**
       - .github/actions/install-package/**
       - .github/windows-deps/**
@@ -405,16 +408,17 @@ jobs:
           kind: portable
           path: package
 
-      # Pulls the models this machine lacks first. Each model gets 90
-      # minutes; bench-ctx-caps holds a model to the context this machine's
-      # memory allows (none: flm's own, up to 32k).
-      - name: Bench
+      # Pulls the models this machine lacks first. Each model's flm bench
+      # gets 90 minutes, its GSM8K run 50 (then 30 more to end).
+      # bench-ctx-caps holds a model to the context this machine's memory
+      # allows, for both (none: flm's own).
+      - name: Bench and accuracy
         uses: ./.github/actions/npu-test
         with:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: ${{ matrix.label }}
           tier: full
-          suites: bench
+          suites: bench,accuracy
           sensitive: os
           bench-timeout-minutes: "90"
           bench-ctx-caps: ${{ matrix.bench-ctx-caps }}

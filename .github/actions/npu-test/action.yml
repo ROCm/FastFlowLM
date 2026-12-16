@@ -115,9 +115,9 @@ inputs:
     default: ""
   bench-ctx-caps:
     description: >
-      The bench suite: per-model caps on -c, "model=tokens,...", for a
-      machine whose memory holds a model only at short contexts. Empty for
-      none.
+      The bench and accuracy suites: per-model caps on -c (flm bench's, and
+      flm serve's for accuracy), "model=tokens,...", for a machine whose
+      memory holds a model only at short contexts. Empty for none.
     required: false
     default: ""
   harness-dir:

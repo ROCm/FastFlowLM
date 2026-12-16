@@ -514,7 +514,7 @@ class Plan:
         """Every model the named suites will load, in order, without repeats."""
         ids: list[str] = []
         for name in suites:
-            if name in ("chat", "bench"):
+            if name in ("chat", "bench", "accuracy"):
                 ids += self.chat()
             elif name == "asr":
                 ids += self.suite("whisper") + self.suite("asr_chat")

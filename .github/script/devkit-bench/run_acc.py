@@ -6,7 +6,7 @@
 
     run_acc.py --bench gsm8k|docvqa --flm-bin <flm> --model <tag>
                --out-dir <dir> [--n 50] [--data eval.jsonl]
-               [--max-unanswered 5] [--time-budget-s 0]
+               [--max-unanswered 5] [--time-budget-s 0] [--ctx-len 0]
 
 Starts `flm serve <tag> -r 0` on a free port with npu_test's FlmServer (the
 harness the NPU tests use: waits for /v1/version, stops it with SIGINT then
@@ -17,7 +17,9 @@ hard gate (no predictions, or more than --max-unanswered unanswered); a run
 with no predictions (flm serve did not start) gets an unusable summary.json
 here so report.py's hard gate sees it. The
 server's log stays in <out-dir>. FLM_XCLBIN_PATH is the flm binary's own
-directory, so it reads the overlaid package's xclbins/ tree.
+directory, so it reads the overlaid package's xclbins/ tree. --ctx-len
+adds `-c <tokens>` to flm serve, for a machine whose memory holds the model
+only at short contexts.
 
 Exit 0 when the run is usable, 1 otherwise (scoring and the report happen
 either way). Standard library only.
@@ -67,6 +69,9 @@ def main(argv=None) -> int:
     ap.add_argument("--time-budget-s", type=float, default=0.0)
     ap.add_argument("--ready-timeout", type=float, default=900.0,
                     help="seconds for flm serve to load the model and answer")
+    ap.add_argument("--ctx-len", type=int, default=0,
+                    help="flm serve -c, for a machine whose memory holds the model only at "
+                         "short contexts (0: flm's own)")
     args = ap.parse_args(argv)
     if args.bench == "docvqa" and not args.data:
         ap.error("--data is required for docvqa")
@@ -77,7 +82,10 @@ def main(argv=None) -> int:
     run_script, score_script = (str(HERE / s) for s in BENCHES[args.bench])
     os.environ["FLM_XCLBIN_PATH"] = str(Path(args.flm_bin).resolve().parent)
 
-    server = FlmServer(args.flm_bin, name=args.bench, log_dir=out, args=[args.model, "-r", "0"],
+    serve_args = [args.model, "-r", "0"]
+    if args.ctx_len > 0:
+        serve_args += ["-c", str(args.ctx_len)]
+    server = FlmServer(args.flm_bin, name=args.bench, log_dir=out, args=serve_args,
                        ready_timeout=args.ready_timeout)
     run_rc = 0
     try:

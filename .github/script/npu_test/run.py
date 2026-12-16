@@ -16,6 +16,7 @@ import sys
 import time
 
 from .bench import TIMEOUT_MIN as BENCH_TIMEOUT_MIN, parse_ctx_caps
+from .suites.accuracy import BUDGET_MIN as ACCURACY_BUDGET_MIN, N as ACCURACY_N
 from .harness import FAIL, PASS, SENSITIVITIES, SKIP, WARN, Context, Result, configure_stdout
 from .model_cache import ModelCache
 from .plan import GPU_BACKENDS, TIERS, Plan, load_catalog
@@ -136,9 +137,17 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="The bench suite: flm bench -c, the longest context to bench "
                              "(default: 0, flm's own).")
     parser.add_argument("--bench-ctx-caps", type=ctx_caps, default={}, metavar="MODEL=TOKENS,...",
-                        help="The bench suite: per-model caps on -c, for a machine whose "
-                             "memory holds a model only at short contexts, e.g. "
-                             "qwen3.6-moe:35b-a3b=4096 (default: none).")
+                        help="The bench and accuracy suites: per-model caps on -c (flm "
+                             "bench's, flm serve's), for a machine whose memory holds a "
+                             "model only at short contexts, e.g. qwen3.6-moe:35b-a3b=4096 "
+                             "(default: none).")
+    parser.add_argument("--accuracy-n", type=int, default=ACCURACY_N, metavar="QUESTIONS",
+                        help="The accuracy suite: the first this many GSM8K questions "
+                             f"(default: {ACCURACY_N}, as the Dev-kit Bench).")
+    parser.add_argument("--accuracy-budget-minutes", type=float, default=ACCURACY_BUDGET_MIN,
+                        metavar="MINUTES",
+                        help="The accuracy suite: per model, ask no new question after this "
+                             f"(default: {ACCURACY_BUDGET_MIN:g}).")
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser.parse_args(argv)
 
@@ -152,12 +161,13 @@ def ctx_caps(value: str) -> dict[str, int]:
 
 def suite_names(value: str) -> tuple[list[str], list[str]]:
     """The suites --suites names, in run order, and the unknown names.
-    "all" is ORDER; an opt-in suite (bench) runs after the others."""
+    "all" is ORDER; an opt-in suite (bench, accuracy) runs after the others."""
     if value == "all":
         return list(ORDER), []
     names = [s.strip() for s in value.split(",") if s.strip()]
     unknown = [n for n in names if n not in SUITES]
-    ordered = [n for n in names if n not in OPT_IN] + [n for n in names if n in OPT_IN]
+    # The opt-in ones in OPT_IN's order: bench, then accuracy.
+    ordered = [n for n in names if n not in OPT_IN] + [n for n in OPT_IN if n in names]
     return ordered, unknown
 
 
@@ -258,6 +268,8 @@ def main(argv=None) -> int:
     ctx.bench_timeout_minutes = args.bench_timeout_minutes
     ctx.bench_ctx_len = args.bench_ctx_len
     ctx.bench_ctx_caps = args.bench_ctx_caps
+    ctx.accuracy_n = args.accuracy_n
+    ctx.accuracy_budget_minutes = args.accuracy_budget_minutes
     ctx.version = version.stdout.strip().split()[-1] if version.stdout.strip() else "unknown"
 
     print(f"{args.label}: {args.tier} tier, {len(catalog)} catalog models, "

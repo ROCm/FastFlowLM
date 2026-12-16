@@ -36,7 +36,9 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--output-dir DIR` | Where `results.json`, `summary.md` and the server logs go |
 | `--bench-timeout-minutes MINUTES` | The `bench` suite: time for one model's `flm bench` (default 45) |
 | `--bench-ctx-len TOKENS` | The `bench` suite: `flm bench -c` for every model (default 0, flm's own) |
-| `--bench-ctx-caps MODEL=TOKENS,...` | The `bench` suite: a lower `-c` for some models, for a machine whose memory holds them only at short contexts |
+| `--bench-ctx-caps MODEL=TOKENS,...` | The `bench` and `accuracy` suites: a lower `-c` for some models (`flm bench`'s, and `flm serve`'s for accuracy), for a machine whose memory holds them only at short contexts |
+| `--accuracy-n QUESTIONS` | The `accuracy` suite: the first this many GSM8K questions (default 50, as the Dev-kit Bench) |
+| `--accuracy-budget-minutes MINUTES` | The `accuracy` suite: per model, ask no new question after this (default 50) |
 
 Models live in `$FLM_MODEL_PATH`. Before any suite, the run pulls the models
 it will use that `flm list --json` reports as not installed (`flm pull`, one
@@ -234,6 +236,7 @@ the enabled ones, or to `none`; unset, the enabled ones run. While only
 | `asr` | Whisper WER/CER on the FLEURS set (`assets/asr_eval`), response formats, segments, language, prompt; chat-model transcription (Gemma 4, Nemotron 3.5) |
 | `shutdown` | GPU backend runs on Windows only: Ctrl+C ends `flm serve` with its model loaded, and `/bye` and Ctrl+C end `flm run` at its prompt, each within 30 s, with flm in a console of its own as a person runs it (a process that had loaded hip-ep used to hang on its way out, unkillable) |
 | `bench` | Opt-in: only when `--suites` names it, never on `all`, and after every other suite. `flm bench` of each chat model the tier picks (every one on `full`), smallest first, with `bench.py`'s `bench_one`. One case per model: pass with its rows, or a warning if it failed or timed out. It never fails the run; a timeout stops the rest. Writes `bench.csv`, `csv/` and `logs/` to the output directory, and its tables below `summary.md` |
+| `accuracy` | Opt-in, like `bench`, and run after it. GSM8K (the first 50 questions, greedy) of the same chat models, smallest first. Each model is one run of the Dev-kit Bench's `devkit-bench/run_acc.py`, with the same data, prompt, scoring and gate; the suite reads its `summary.json`. One case per model: pass when the run is usable, a warning if it is not or did not end. It never fails the run; a run that does not end is killed and stops the rest. Writes `accuracy/<model>/` and `accuracy/<model>.log`, and a score table below `summary.md` |
 
 ## Layout
 
