@@ -219,6 +219,9 @@ The shipped talker uses the GPTQ fit: `qwen3_tts_q41_calib.py --clips CAL --mode
 (needs `qwen-tts` 0.1.1; CAL = `qwen3_asr_q41_calib.py fetch` output, its 10 TTS languages; about 25 minutes, 8 threads),
 then `-t npu_q41 --q41-calib H`. Each model gets its own `H`.
 
+The other package files: `qwen3_tts_small_files.py --src $SRC --out $PKG --flm-version <v>` (config.json with the talker
+fields at the top level, tokenizer.json saved as qwen-tts loads it, `speech_tokenizer/` and the rest copied unchanged).
+
 
 ## Step-by-Step Converting and Registering Custom FLM Models
 
