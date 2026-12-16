@@ -74,7 +74,7 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is compa
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Gemma 4 26B-A4B**  | XDNA2    | 17.6 | 17.4 | 17.2 | 16.8 | 15.8 | 14.3 |
+| **Gemma 4 26B-A4B**  | XDNA2    | 17.6 | 17.4 | 17.2 | 16.6 | 15.8 | 14.2 |
 
 ---
 
@@ -82,7 +82,7 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is compa
 
 | **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
 |------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Gemma 4 26B-A4B**   | XDNA2    | 1269 | 1631 | 1621 | 1562 | 1439 | 1243 |
+| **Gemma 4 26B-A4B**   | XDNA2    | 1201 | 1537 | 1533 | 1479 | 1367 | 1189 |
 
 ---
 
@@ -90,7 +90,7 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is compa
 
 | **Model**        | **HW**       | **Image** |
 |------------------|--------------------|--------:|
-| **Gemma 4 26B-A4B**   | XDNA2    | 1.34 |
+| **Gemma 4 26B-A4B**   | XDNA2    | 1.35 |
 
 > This test uses a short prompt: “Describe this image.”
 
