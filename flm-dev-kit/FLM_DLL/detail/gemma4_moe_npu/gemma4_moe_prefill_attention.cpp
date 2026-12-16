@@ -87,7 +87,18 @@ flm_rt::run gemma4_moe_prefill_attention::start_sliding(buffer<bf16>& o, int o_s
     if (window_read_end(L_begin, L) > swa_rows || kv_heads * DH != swa_row) {
         throw std::runtime_error("gemma4_moe sliding prefill attention: window buffer too small");
     }
-    pack_sliding(L_begin, L, kv_heads, DH, pack_from);
+    if (prev) {
+        // the tiles the run in flight reads only after it is done (see the note in the header)
+        const int read_end = (window_read_end(L_begin, L) + 15) / 16 * 16;
+        const int held = std::clamp((window_read_end(sliding_shape.L_begin, sliding_shape.L) + 15) / 16 * 16,
+                                    pack_from / 16 * 16, read_end);
+        _pack(swa_packed, swa_rows, window_k(), window_v(), kv_heads, DH, held, read_end, L_begin + L);
+        wait_sliding(*prev);
+        prev = nullptr;
+        _pack(swa_packed, swa_rows, window_k(), window_v(), kv_heads, DH, pack_from, held, L_begin + L);
+    } else {
+        pack_sliding(L_begin, L, kv_heads, DH, pack_from);
+    }
     gemma4_moe_prefill_overlay::attn_shape a;
     a.L_begin = L_begin;
     a.L = L;

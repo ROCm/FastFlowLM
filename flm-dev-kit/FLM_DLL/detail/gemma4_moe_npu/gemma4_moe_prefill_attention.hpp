@@ -82,11 +82,15 @@ public:
     ///        on it before any other overlay run
     /// \note A layer's query rows can go in parts, one run each: the host readies a part
     ///       (its q, K and V) while the NPU runs the one before. A run reads the window's
-    ///       rows past its last query row as zero; the next part packs over them while
-    ///       the run is in flight, which changes nothing: they are masked for all its queries.
+    ///       rows past its last query row as zero. The next part packs the tiles the run
+    ///       does not read while it is in flight, and those it reads only after it: a V
+    ///       block's 8 keys share an exponent, so a tile with the run's last keys and the
+    ///       next part's first ones packs the run's keys differently once the next ones are
+    ///       in it (the result would depend on when the NPU read the tile).
     /// \param pack_from the window rows before it are packed already, by the start_sliding
     ///        of an earlier part of the same layer
-    /// \param prev     the earlier part's run if still in flight: waited on after the packing
+    /// \param prev     the earlier part's run if still in flight: waited on before the
+    ///        packing of the tiles it reads
     flm_rt::run start_sliding(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride, int L_begin, int L,
                               int heads, int kv_heads, int DH, int window, int row0 = 0, int pack_from = 0,
                               flm_rt::run* prev = nullptr);
