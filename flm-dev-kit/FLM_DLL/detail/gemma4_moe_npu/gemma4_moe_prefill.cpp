@@ -494,15 +494,18 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
     buffer<bf16>& b_q = overlay->batch_buffer(1, 0);   // staging 1
 
     // q|k|v were normed and roped on the host (q's rows past L are computed and dropped)
-    b_q.sync_range_to_device_exact(0, (size_t)L * q_stride * sizeof(bf16));
+    const size_t q_bytes = (size_t)L * q_stride * sizeof(bf16);
+    sync_parallel(b_q, true, 0, q_bytes, [&] { b_q.sync_range_to_device_exact(0, q_bytes); });
     _flushed(1, (size_t)L * q_stride);
     const int L_begin = pos0 - win_begin;   // position of the first query row in the kv rows read
     bf16* const wk = global ? ck : attn_npu->window_k();
     bf16* const wv = global ? cv : attn_npu->window_v();
     if (global) {
         // this chunk's rows are already in the cache
-        buf.kv_cache->sync_range_to_device_exact((size_t)pos0 * row_bytes, (size_t)L * row_bytes);
-        buf.kv_cache->sync_range_to_device_exact(((size_t)rows + pos0) * row_bytes, (size_t)L * row_bytes);
+        for (const size_t off : {(size_t)pos0 * row_bytes, ((size_t)rows + pos0) * row_bytes}) {
+            sync_parallel(*buf.kv_cache, true, off, (size_t)L * row_bytes,
+                          [&] { buf.kv_cache->sync_range_to_device_exact(off, (size_t)L * row_bytes); });
+        }
         const host_clock::time_point t_run = host_clock::now();
         // an overlay run: the o projection after it needs no full switch
         attn_npu->run_global(b_o, q_dim, b_q, q_stride, *buf.kv_cache, rows, pos0, L, H, KVH, DH);
@@ -523,8 +526,10 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
             memset(wv + (size_t)win_len * k_dim, 0, (size_t)(read_end - win_len) * row_bytes);
         }
         const size_t v_offset = (size_t)attn_npu->window_rows() * row_bytes;
-        attn_npu->window().sync_range_to_device_exact(0, (size_t)read_end * row_bytes);
-        attn_npu->window().sync_range_to_device_exact(v_offset, (size_t)read_end * row_bytes);
+        for (const size_t off : {(size_t)0, v_offset}) {
+            sync_parallel(attn_npu->window(), true, off, (size_t)read_end * row_bytes,
+                          [&] { attn_npu->window().sync_range_to_device_exact(off, (size_t)read_end * row_bytes); });
+        }
         const host_clock::time_point t_run = host_clock::now();
         flm_rt::run run = attn_npu->start_sliding(b_o, q_dim, b_q, q_stride, L_begin, L, H, KVH, DH, window);
 
@@ -870,7 +875,8 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
             _mm_sfence();
         });
         const host_clock::time_point t_sync = host_clock::now();
-        xs[g]->sync_to_device((size_t)gr.rows * D);
+        const size_t x_elems = (size_t)gr.rows * D;
+        sync_parallel(*xs[g], true, 0, x_elems * sizeof(bf16), [&] { xs[g]->sync_to_device(x_elems); });
         moe_sync_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_sync).count();
         lap(stage_us[S_GATHER], t);
     };
@@ -880,7 +886,8 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
         const bool last = g == G - 1;
         const group_t& gr = groups[g];
         const host_clock::time_point t_sync = host_clock::now();
-        xs[g]->sync_from_device((size_t)gr.rows * DY);
+        const size_t y_elems = (size_t)gr.rows * DY;
+        sync_parallel(*xs[g], false, 0, y_elems * sizeof(bf16), [&] { xs[g]->sync_from_device(y_elems); });
         moe_sync_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_sync).count();
         const bf16* yd = xs[g]->data();
         for_rows(0, L, [&](int l) {

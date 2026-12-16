@@ -73,21 +73,22 @@ public:
     /// \note One job at a time: callers on other threads wait; f must not call run().
     template <typename F>
     void run(int64_t n, F&& f) {
-        using Fn = std::remove_reference_t<F>;
         if (n <= 0) return;
         if (T == 1 || n == 1) {
             f((int64_t)0, n, 0);
             return;
         }
         std::lock_guard<std::mutex> lock(busy);
-        job_fn = [](void* ctx, int64_t b, int64_t e, int p) { (*static_cast<Fn*>(ctx))(b, e, p); };
-        job_ctx = (void*)std::addressof(f);
-        job_n = n;
-        pending.store(T - 1, std::memory_order_relaxed);
-        gen.fetch_add(1, std::memory_order_release);
-        gen.notify_all();
-        _part(0);
-        for (int left; (left = pending.load(std::memory_order_acquire)) != 0;) pending.wait(left, std::memory_order_acquire);
+        _run_locked(n, f);
+    }
+
+    /// \brief run(), unless another thread's job has the pool: then nothing (false)
+    template <typename F>
+    bool try_run(int64_t n, F&& f) {
+        std::unique_lock<std::mutex> lock(busy, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        if (n > 0) _run_locked(n, f);
+        return true;
     }
 
     /// \brief f(i) for i in [0, n), handed out `chunk` at a time to whichever thread
@@ -102,6 +103,18 @@ public:
     }
 
 private:
+    template <typename F>
+    void _run_locked(int64_t n, F& f) {
+        using Fn = std::remove_reference_t<F>;
+        job_fn = [](void* ctx, int64_t b, int64_t e, int p) { (*static_cast<Fn*>(ctx))(b, e, p); };
+        job_ctx = (void*)std::addressof(f);
+        job_n = n;
+        pending.store(T - 1, std::memory_order_relaxed);
+        gen.fetch_add(1, std::memory_order_release);
+        gen.notify_all();
+        _part(0);
+        for (int left; (left = pending.load(std::memory_order_acquire)) != 0;) pending.wait(left, std::memory_order_acquire);
+    }
     void _part(int p) const {
         const int64_t b = job_n * p / T, e = job_n * (p + 1) / T;
         if (b < e) job_fn(job_ctx, b, e, p);
@@ -142,6 +155,38 @@ inline void for_rows(int begin, int end, F&& f) {
     prefill_pool().run((int64_t)end - begin, [&](int64_t i0, int64_t i1, int) {
         for (int64_t i = i0; i < i1; i++) f(begin + (int)i);
     });
+}
+
+/// \brief b's bytes [offset, offset + bytes) to the device (to_device) or from it, as
+///        page-aligned parts on the prefill pool; `one` is the plain single call
+/// \note The NPU is not cache coherent: on XRT a sync is the driver's loop over the
+///       range's cache lines, on the calling thread, ~0.5 ms for a 2K prompt's q|k|v
+///       between two NPU runs. Parts of one buffer can sync side by side (the driver
+///       locks the buffer only to pin it). If another thread has the pool (the dense
+///       MLP's runs go on while the router uses it), the single call instead of a wait.
+///       HRX keeps the single call: its flush is a record the dispatch acts on.
+template <typename Buf, typename One>
+inline void sync_parallel(Buf& b, bool to_device, size_t offset, size_t bytes, One&& one) {
+#if !defined(FLM_USE_HRX)
+    constexpr size_t PART_MIN = (size_t)1 << 20, PAGE = 4096;
+    const int64_t parts = std::min<int64_t>(prefill_pool().threads(), (int64_t)(bytes / PART_MIN));
+    if (parts > 1) {
+        auto edge = [&](int64_t p) {
+            return p == 0 ? offset : p == parts ? offset + bytes : (offset + (size_t)(bytes * p / parts)) & ~(PAGE - 1);
+        };
+        const bool done = prefill_pool().try_run(parts, [&](int64_t p0, int64_t p1, int) {
+            for (int64_t p = p0; p < p1; p++) {
+                const size_t lo = edge(p), hi = edge(p + 1);
+                if (to_device) b.sync_range_to_device_exact(lo, hi - lo);
+                else b.sync_range_from_device_exact(lo, hi - lo);
+            }
+        });
+        if (done) return;
+    }
+#else
+    (void)b; (void)to_device; (void)offset; (void)bytes;
+#endif
+    one();
 }
 
 // =============================================================================

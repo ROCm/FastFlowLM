@@ -692,14 +692,17 @@ void gemma4_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffe
     std::fill(bx.data() + (size_t)L * Din, bx.data() + (size_t)L_pad * Din, (bf16)0.0f);
     sw.lap(copy_us);
     if (!(xs && (flags & DQ_X_CLEAN))) {
-        bx.sync_to_device((size_t)L_pad * Din);   // not the whole allocation: it is
-                                                  // sized for the largest call
+        // not the whole allocation: it is sized for the largest call
+        const size_t n = (size_t)L_pad * Din;
+        gemma4_moe_cpu::sync_parallel(bx, true, 0, n * sizeof(bf16), [&] { bx.sync_to_device(n); });
     } else if (L_pad > L) {
         bx.sync_range_to_device_exact((size_t)L * Din * sizeof(bf16), (size_t)(L_pad - L) * Din * sizeof(bf16));
     }
     // the host may have written y's buffer since (in place, or as another call's x):
     // write those lines back now, or the sync after the run writes them over the output
-    if (!(ys && (flags & DQ_Y_CLEAN))) by.sync_to_device((size_t)L_pad * Dy);
+    const size_t y_elems = (size_t)L_pad * Dy;
+    if (!(ys && (flags & DQ_Y_CLEAN)))
+        gemma4_moe_cpu::sync_parallel(by, true, 0, y_elems * sizeof(bf16), [&] { by.sync_to_device(y_elems); });
     sw.lap(sync_us);
 
     // the switch (if any) is part of the run, so the op the array comes from is part of the key
@@ -722,7 +725,8 @@ void gemma4_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffe
     configured = after(OP_DQ);
     sw.lap(mm_us);
 
-    if (!(ys && (flags & DQ_Y_UNREAD))) by.sync_from_device((size_t)L_pad * Dy);
+    if (!(ys && (flags & DQ_Y_UNREAD)))
+        gemma4_moe_cpu::sync_parallel(by, false, 0, y_elems * sizeof(bf16), [&] { by.sync_from_device(y_elems); });
     sw.lap(sync_us);
     if (!ys) copy_rows(y, (size_t)y_cols, by.data(), (size_t)Dy, L, y_cols * sizeof(bf16));
     sw.lap(copy_us);
@@ -798,7 +802,8 @@ void gemma4_moe_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<bf1
     }
     assert(x.size() >= s.x_elems && y.size() >= s.y_elems);
     stopwatch sw;
-    if (sync & SYNC_X) x.sync_to_device(s.x_elems);
+    if (sync & SYNC_X)
+        gemma4_moe_cpu::sync_parallel(x, true, 0, s.x_elems * sizeof(bf16), [&] { x.sync_to_device(s.x_elems); });
     sw.lap(sync_us);
     const auto t_run = std::chrono::steady_clock::now();
     run_again_on_failure("dequant_mm batch", s.app.run_for_state(y, x, weights), configured, [&]() {
@@ -816,7 +821,8 @@ void gemma4_moe_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<bf1
         record(t_run, 1, s.Din, s.Dout, blocks, rows, (int)s.jobs.size());
     }
     sw.lap(run_us);
-    if (sync & SYNC_Y) y.sync_from_device(s.y_elems);
+    if (sync & SYNC_Y)
+        gemma4_moe_cpu::sync_parallel(y, false, 0, s.y_elems * sizeof(bf16), [&] { y.sync_from_device(s.y_elems); });
     sw.lap(sync_us);
 }
 
