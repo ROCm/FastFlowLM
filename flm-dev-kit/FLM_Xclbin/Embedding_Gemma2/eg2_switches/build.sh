@@ -45,6 +45,7 @@ rm -rf "$WORK" && mkdir -p "$WORK"
 build_one mm $MM_UNIT dequant_mm_aie.py "--alloc-scheme=basic-sequential" MODEL_TYPE=TEXT_W16_GEGLU TEXT_W16
 # the engine writes the acc16 matmul's RTPs at fixed addresses (the unit's own bitstream rule checks the same)
 python3 "$X/$MM_UNIT/check_rtp.py" "$WORK/mm"
+python3 "$X/$MM_UNIT/check_y_out.py" "$WORK/mm"
 build_one attn Embedding_Gemma2/attention_sliding_chunked attn_aie.py "" ""
 build_one gattn Embedding_Gemma2/attention_global_mqa attn_aie.py "" ""
 

@@ -59,7 +59,8 @@ def flow_arch(model_type):
             # Q4_K: one k slice of the column's 4 blocks; vision: one k slice of both k halves (w + bias each)
             qw_slice_words = 2 * w_bytes // 4 if vision else 4 * qw_block_bytes // 4
             mctx.data_ty('qw_mem_ty', (qw_slice_words,), np.dtype[np.uint32])
-            mctx.data_ty('y_mem_ty', (256, 256) if share else (m_core, 4 * n_core), np.dtype[bfloat16])
+            # the y join of 4 cores: 64 m x 512 n, each core's 128 m in two halves over the ping / pong pair
+            mctx.data_ty('y_mem_ty', (256, 256) if share else (m_core // 2, 4 * n_core), np.dtype[bfloat16])
             K_div_k_ty = mctx.data_ty('K_div_k_ty', (16,), np.dtype[np.int32])
 
             mctx.parameter('m_core', m_core)

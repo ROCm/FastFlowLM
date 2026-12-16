@@ -224,15 +224,23 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
     qw_slice = mctx.qw_slice_words
     qw_block = qw_slice // 4
 
-    y_buffers = [aie.buffer(tile = mt, datatype = mctx.y_mem_ty, name = f"y_{b}_{mt_row}_{mt_col}") for b in range(2)]
-    qw_buffers = [aie.buffer(tile = mt, datatype = mctx.qw_mem_ty, name = f"qw_{b}_{mt_row}_{mt_col}") for b in range(2)]
+    # pinned: the host programs the y out BDs (host/seq_gen.hpp MT_Y_ADDR); y_0 0, y_1 64 KB, then qw and x
+    y_bytes = 2 * (256 * 256 if mctx.share else (m_core // 2) * y_mem_n)
+    qw_addr = 2 * y_bytes
+    x_addr = qw_addr + 2 * 4 * qw_slice
+
+    def mt_buffer(ty, name, b, address):
+        return aie.buffer(tile = mt, datatype = ty, name = f"{name}_{b}_{mt_row}_{mt_col}", address = address)
+
+    y_buffers = [mt_buffer(mctx.y_mem_ty, "y", b, b * y_bytes) for b in range(2)]
+    qw_buffers = [mt_buffer(mctx.qw_mem_ty, "qw", b, qw_addr + b * 4 * qw_slice) for b in range(2)]
     if has_x:
-        x_buffers = [aie.buffer(tile = mt, datatype = mctx.x_mem_ty, name = f"x_{b}_{mt_row}_{mt_col}") for b in range(2)]
+        x_buffers = [mt_buffer(mctx.x_mem_ty, "x", b, x_addr + b * 4 * mctx.x_slice_words) for b in range(2)]
         x_prod_lock = aie.lock(mt, lock_id = 0, init = 2)
         x_cons_lock = aie.lock(mt, lock_id = 1, init = 0)
 
     # y join: each core's S2MM channel takes one of the 4 producer credits of a buffer and adds one consumer
-    # credit; the output DMA waits for all 4 and gives the 4 back
+    # credit; the output DMA (BDs 46 / 47 on MM2S 1, written by the host per mm) waits for all 4 and gives the 4 back
     y_prod = [aie.lock(mt, lock_id = 5, init = 4), aie.lock(mt, lock_id = 6, init = 4)]
     y_cons = [aie.lock(mt, lock_id = 7, init = 0), aie.lock(mt, lock_id = 8, init = 0)]
     # one k slice of the column's 4 Q4_K blocks; the even and the odd core rows each take one credit
@@ -284,10 +292,10 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
         # SHARE: 256 m x 256 n, core c = 2 jj + h (column jj of the pair, n half h of the column) has
         # 256 m x 64 n at n 128 jj + 64 h
         if mctx.share:
-            ym, yn, cm, cn = 256, 256, 256, 64
+            yn, cm, cn = 256, 256, 64
             y_off = lambda c: 128 * (c // 2) + 64 * (c % 2)
         else:
-            ym, yn, cm, cn = m_core, y_mem_n, m_core, n_core
+            yn, cm, cn = y_mem_n, m_core // 2, n_core
             y_off = lambda c: c * n_core
 
         def y_in(c, b):
@@ -298,16 +306,8 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
                 lock_release(y_cons[b], 1)
             return f
 
-        def y_out(b):
-            def f():
-                lock_acquire(y_cons[b], 4)
-                dma_bd_compat(y_buffers[b], offset = 0, len = ym * yn)
-                lock_release(y_prod[b], 4)
-            return f
-
         for c in range(4):
             channels.append((aie.DMAChannelDir.S2MM, 1 + c, [y_in(c, 0), y_in(c, 1)]))
-        channels.append((aie.DMAChannelDir.MM2S, 1, [y_out(0), y_out(1)]))
 
         def qw_in(b):
             def f():

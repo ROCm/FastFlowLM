@@ -37,6 +37,8 @@ ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	@# the host writes K_div_k / rtp_act at fixed addresses; the pinned layout must not move them.
 	@python3 ${HOME_DIR}/check_rtp.py ${@D}
+	@# the host writes the memtile y out BDs; the design must leave them and keep the y buffers / locks in place.
+	@python3 ${HOME_DIR}/check_y_out.py ${@D}
 	mkdir -p build/$(MODEL_TYPE)/xclbins
 	cp ${@} build/$(MODEL_TYPE)/xclbins/
 

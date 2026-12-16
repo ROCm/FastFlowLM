@@ -180,7 +180,7 @@ struct embedding_gemma2_npu::Impl {
         cap_rows = c;
         xp = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(c, D));
         xo = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(c, NH * DH_G));
-        hid = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::hid_bytes(c, I));
+        hid = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(c, I));
         y_wide = bo_maker.create_bo_buffer<bf16>(c * PLE_CALL);
         y_d = bo_maker.create_bo_buffer<bf16>(c * D);
         using eg2_acc16::w16_bytes;
@@ -371,7 +371,7 @@ struct embedding_gemma2_npu::Impl {
                     for (uint32_t b = b0; b < b1; b++)
                         eg2_acc16::mm_body(a.seq(), round, NKV_S * DH_S, KWIN, NH * QB_ROWS,
                                            (b - b0) * eg2_acc16::w16_bytes(KWIN, NH * QB_ROWS), (size_t)(b - b0) * NKV_S * DH_S * NH * QB_ROWS, 0,
-                                           (size_t)QB_ROWS * b / 8 * eg2_acc16::TILE_BYTES, 0, false, rows + 2 * WINDOW);
+                                           (size_t)QB_ROWS * b / 8 * eg2_acc16::TILE_BYTES, 0, rows + 2 * WINDOW);
                 }
                 eg2_acc16::mm_end(a.seq());
                 break;
@@ -394,8 +394,8 @@ struct embedding_gemma2_npu::Impl {
             case MM_QKV_G:    gen_mm(a.seq(), rows, D, WG, 0, (size_t)r0 * WG, 0, x_bytes(r0, D)); break;
             case MM_O_S:      gen_mm(a.seq(), rows, NH * DH_S, D, 0, (size_t)r0 * D, 0, x_bytes(r0, NH * DH_S)); break;
             case MM_O_G:      gen_mm(a.seq(), rows, NH * DH_G, D, 0, (size_t)r0 * D, 0, x_bytes(r0, NH * DH_G)); break;
-            case MM_GLU:      gen_mm(a.seq(), rows, D, 2 * I, 0, hid_bytes(r0, I) / 2, 5, x_bytes(r0, D)); break;
-            case MM_DOWN:     gen_mm(a.seq(), rows, I, D, 0, (size_t)r0 * D, 0, hid_bytes(r0, I), 0, true); break;
+            case MM_GLU:      gen_mm(a.seq(), rows, D, 2 * I, 0, x_bytes(r0, I) / 2, 5, x_bytes(r0, D)); break;
+            case MM_DOWN:     gen_mm(a.seq(), rows, I, D, 0, (size_t)r0 * D, 0, x_bytes(r0, I)); break;
             case MM_PLE_GATE: gen_mm(a.seq(), rows, D, DP, 0, (size_t)r0 * DP, 2, x_bytes(r0, D)); break;
             case MM_PLE_PROJ: gen_mm(a.seq(), rows, DP, D, 0, (size_t)r0 * D, 0, x_bytes(r0, DP)); break;
             default: throw std::logic_error("embedding_gemma2: not a chunked linear");

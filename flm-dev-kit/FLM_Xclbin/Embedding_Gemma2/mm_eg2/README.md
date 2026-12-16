@@ -11,8 +11,16 @@ It is a fork of `dequant_mm_bfp16_acc16_512x1024` built only as `MODEL_TYPE=TEXT
 - bfp16 x from DDR;
 - bf16 partial sums between 256-k slices.
 
-The kernel sources are those of the shared unit. The fork differs in three ways:
+The kernel sources started as those of the shared unit (`kernel/` is the fork's own copy). The fork differs in these
+ways:
 - **GeGLU** (`-DACC16_GLU_GELU=1`): the GLU acts (3 and 5) gate with tanh GELU instead of silu.
+- **Host-programmed y out** (`iron/dequant_mm_tile.py`, `host/seq_gen.hpp` `mm_begin` / `mm_body`): each memtile
+  joins its 4 cores' y in two pinned 64-row buffers (`y_0` at 0, `y_1` at 64 KB). The design gives the out channel
+  (MM2S 1) no descriptors. Every matmul writes BDs 46 / 47 and pushes their start queue once per round. A bf16 y
+  goes out row by row; act 5 picks the compact bfp16 tiles out of the buffers.
+- **Compact act 5**: the GeGLU hidden channels leave as bfp16 x in the plain x layout (`x_bytes(rows, Dout / 2)`,
+  72 B per 8 rows x 8 channels), so the down projection reads them as an ordinary x. The kernel stores each m8
+  group's 576 B as 4 rows x 144 B that the memtile BD gathers.
 - **Tall rounds** (`iron/dequant_mm_aie.py`, `split_x`): core columns 4-7 take their x from the odd memtiles, so the
   two halves of the array can work on different 512-row blocks. A matmul whose Dout is an odd multiple of 512
   (the model's D = 512 projections) runs its last 512 columns as rounds of two row blocks on all 32 cores, instead of
@@ -26,11 +34,14 @@ the two in sync.
 ## Build and test
 
 ```
-make MODEL_TYPE=TEXT_W16_GEGLU bitstream   # build/TEXT_W16_GEGLU/xclbins/dequant_mm.xclbin
-python3 check_rtp.py build/TEXT_W16_GEGLU  # the RTPs sit at the addresses the host sequence writes
+make MODEL_TYPE=TEXT_W16_GEGLU bitstream      # build/TEXT_W16_GEGLU/xclbins/dequant_mm.xclbin
+python3 check_rtp.py build/TEXT_W16_GEGLU     # the RTPs sit at the addresses the host sequence writes
+python3 check_y_out.py build/TEXT_W16_GEGLU   # BDs 46 / 47, the y buffers and locks are where the host expects
 make host
-./run.exe build/TEXT_W16_GEGLU/xclbins/dequant_mm.xclbin <L> <Din> <Dout> <act> <iters> 2   # 2: the w16 weights
+./run.exe build/TEXT_W16_GEGLU/xclbins/dequant_mm.xclbin <L> <Din> <Dout> <act> <iters>
+./run.exe build/TEXT_W16_GEGLU/xclbins/dequant_mm.xclbin <L> <Din> <Dout> 5 <iters> _ <Dn>   # GeGLU -> down chain
 ```
 
-`run.exe` checks the result against a CPU reference that uses the same bfp16-rounded x. Set `ACC16_NO_GROUP=1` to
-emit one BD set per round (the A/B baseline for grouped rounds).
+The bitstream rule runs both checks. `run.exe` checks the result against a CPU reference that uses the same
+bfp16-rounded x. Act 5 runs the GeGLU into a bfp16 hid and a down projection (to `Dn`) that reads it. Set
+`ACC16_NO_GROUP=1` to emit one BD set per round (the A/B baseline for grouped rounds).

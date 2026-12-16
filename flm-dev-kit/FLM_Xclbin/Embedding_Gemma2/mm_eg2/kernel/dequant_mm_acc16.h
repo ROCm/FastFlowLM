@@ -213,9 +213,10 @@ static __attribute__((noinline)) void glu_inplace(bf16 *__restrict y) {
 }
 
 // act 5, GLU feeding a following mm: as glu_inplace, but the 64 hidden channels of every m8 group leave as the 8
-// bfp16 x tiles (72 B, [r 8][k 8]) that mm reads. The memtile sends row t of n8 tile n of a group (16 B) to byte
-// 256 t + 16 n of the group's 2 KB in DDR, so unit m (16 B) of the 576 B goes to tile m % 16, row m / 16 and the
-// tiles arrive contiguous at the start of each 2 KB. s = 576 B scratch (16 B aligned).
+// bfp16 x tiles (72 B, [r 8][k 8]) that mm reads. Unit m (16 B) of the 576 B goes to tile m % 9, row m / 9: the
+// memtile join puts row t of n8 tile n of a group at row t, byte 16 n of the core's 256 B, so the 576 B lie as 4
+// rows x 144 B, which the host's act 5 out BD (host/seq_gen.hpp) sends on as the core's 64 hidden channels of
+// the m8 group in the x layout. s = 576 B scratch (16 B aligned).
 static __attribute__((noinline)) void glu_bfp_inplace(bf16 *__restrict y, uint8 *__restrict s) {
     constexpr int V = 64;
     for (int g = 0; g < 4; g++) {
@@ -237,7 +238,7 @@ static __attribute__((noinline)) void glu_bfp_inplace(bf16 *__restrict y, uint8 
         }
         uint8 *yb = (uint8 *)u;
 #pragma clang loop unroll(full)
-        for (int m = 0; m < 36; m++) aie::store_v(yb + 128 * (m % 16) + 16 * (m / 16), aie::load_v<16>(s + 16 * m));
+        for (int m = 0; m < 36; m++) aie::store_v(yb + 128 * (m % 9) + 16 * (m / 9), aie::load_v<16>(s + 16 * m));
     }
 }
 

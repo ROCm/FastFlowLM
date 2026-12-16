@@ -24,7 +24,7 @@ CXX := g++-13
 CXX_FLAGS := -std=c++20 -fPIC -Wall -O2
 CXX_FLAGS += -DUSE_AVX2=1
 CXX_FLAGS += -mavx2 -march=native -mfma -ffast-math
-# the CPU golden reference (cpu_q4_k.hpp) is a full fp32 matmul; thread it
+# the CPU golden reference is a full fp32 matmul; thread it
 CXX_FLAGS += -fopenmp
 CXX_FLAGS += -Ihost
 CXX_FLAGS += -I$(HOST_COMMON_DIR)
