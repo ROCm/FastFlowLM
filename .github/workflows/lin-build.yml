@@ -48,6 +48,13 @@ on:
           runners run).
         type: string
         default: all
+      artifact-name:
+        description: >
+          Name the one package this call builds this instead of its usual
+          artifact name. Only with a single variant (and, for a .deb, a
+          single distribution). Empty keeps the usual name.
+        type: string
+        default: ''
     outputs:
       deb_distros:
         description: How many distributions each .deb variant is built for.
@@ -76,6 +83,7 @@ jobs:
           VARIANTS: ${{ inputs.variants || 'all' }}
           SHA: ${{ github.sha }}
           DEB_DISTROS: ${{ inputs.deb-distros || 'all' }}
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
           # The portable tarballs a push to main or a scheduled run builds
           # are kept 14 days, not 7: a pull request that changes no build
           # input tests them instead of building its own (build-and-test.yml
@@ -142,6 +150,15 @@ jobs:
           if [ "${include}" = '[]' ]; then
             echo "::error::No Linux build variant given."
             exit 1
+          fi
+
+          # A caller-given name replaces the usual one; it names one package.
+          if [ -n "${ARTIFACT_NAME}" ]; then
+            if [ "$(jq length <<< "${include}")" != 1 ]; then
+              echo "::error::artifact-name needs exactly one package to build."
+              exit 1
+            fi
+            include=$(jq -c --arg a "${ARTIFACT_NAME}" '.[0].artifact = $a' <<< "${include}")
           fi
 
           jq . <<< "${include}"
