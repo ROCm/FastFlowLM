@@ -21,10 +21,13 @@ constexpr int b_prod_lock = 2;
 constexpr int b_cons_lock = 3;
 constexpr int o_prod_lock = 4;
 constexpr int o_cons_lock = 5;
+constexpr int sync_lock = 6;
 
-// Port a (DMA S2MM 0) carries, per round, the q pieces of the group's cores 0-7 and then K; port b (S2MM 1) the q pieces
-// of cores 8-15 and then V^T. The loop takes K pieces of block n + 1 and V^T pieces of block n in turn, so both ports
-// stream at once.
+// The two cores of a row pair work in step: every step takes one piece from each port of both tiles (port a: q, then
+// K; port b: q, then V^T; the lower tile holds the even pieces). Each piece carries 2 credits, one per core, and the
+// pair barrier after taking them keeps either core from taking the partner's credit of the next piece. Per round:
+// 32 q steps (step m: the 4 q pieces of core m = 4 col + row, ports a / a' / b / b' = dh quarters 0-3), then the K
+// pieces of block n + 1 with the V^T pieces of block n, so all 4 streams run at once.
 extern "C" {
     void attn(
         bf16 *__restrict o_ping,
@@ -34,6 +37,10 @@ extern "C" {
         bf16 *__restrict a_pong,
         bf16 *__restrict b_ping,
         bf16 *__restrict b_pong,
+        bf16 *__restrict pa_ping,
+        bf16 *__restrict pa_pong,
+        bf16 *__restrict pb_ping,
+        bf16 *__restrict pb_pong,
         bf16 * s,
         bf16 * p,
         bf16 * m,
@@ -65,37 +72,62 @@ extern "C" {
         const aie::vector<float, lq> one = aie::broadcast<float, lq>(1.0f);
 #endif
 
-        // this core's place among the 16 cores its ports are shared with (columns 4 g .. 4 g + 3)
-        const int member = (col & 3) * 4 + row;
-        const int q_port_b = member >= 8;
-        const int q_first = (member & 7) * k_pieces;
+        // this core's place among the 32 cores its streams are shared with
+        const int member = col * 4 + row;
+        const bool lower = (row & 1) == 0;
 
-        auto take_a = [&]() -> bf16 * {
-            _lock_acquire(a_cons_lock);
-            is_a_ping = !is_a_ping;
-            return is_a_ping ? a_ping : a_pong;
+        auto partner_acquire = [&](int id) {
+            if (lower) _up_lock_acquire(id);
+            else _down_lock_acquire(id);
         };
-        auto take_b = [&]() -> bf16 * {
-            _lock_acquire(b_cons_lock);
-            is_b_ping = !is_b_ping;
-            return is_b_ping ? b_ping : b_pong;
+        auto partner_release = [&](int id) {
+            if (lower) _up_lock_release(id);
+            else _down_lock_release(id);
+        };
+        // one step: this step's piece of each used port in both tiles (even = the lower tile's)
+        const bf16 *a_even, *a_odd, *b_even, *b_odd;
+        auto take = [&](bool ta, bool tb) {
+            if (ta){
+                _lock_acquire(a_cons_lock);
+                partner_acquire(a_cons_lock);
+                is_a_ping = !is_a_ping;
+                const bf16 *own = is_a_ping ? a_ping : a_pong, *par = is_a_ping ? pa_ping : pa_pong;
+                a_even = lower ? own : par;
+                a_odd = lower ? par : own;
+            }
+            if (tb){
+                _lock_acquire(b_cons_lock);
+                partner_acquire(b_cons_lock);
+                is_b_ping = !is_b_ping;
+                const bf16 *own = is_b_ping ? b_ping : b_pong, *par = is_b_ping ? pb_ping : pb_pong;
+                b_even = lower ? own : par;
+                b_odd = lower ? par : own;
+            }
+            partner_release(sync_lock);
+            _lock_acquire(sync_lock);
+        };
+        auto give = [&](bool ta, bool tb) {
+            if (ta){
+                _lock_release(a_prod_lock);
+                partner_release(a_prod_lock);
+            }
+            if (tb){
+                _lock_release(b_prod_lock);
+                partner_release(b_prod_lock);
+            }
         };
         // one K piece i (key tile i / 4, dh quarter i % 4) of the block at key k_block; the last piece of a tile masks it
-        auto qk_step = [&](int i, int k_block, int L_valid) {
+        auto qk_step = [&](int i, const bf16 *k, int k_block, int L_valid) {
             const int kt = i / k_pieces, pc = i % k_pieces;
-            bf16 *k = take_a();
             bf16 *pS = s + kt * lq * lk;
             _attn_qk_piece(acc, pS, (const bfp16ebs8*)((const uint8_t*)q + pc * piece_bytes), (const bfp16ebs8*)k,
                            pc == 0, pc == k_pieces - 1);
-            _lock_release(a_prod_lock);
             if (pc == k_pieces - 1){
                 apply_mask_and_get_max(pS, m, k_block + kt * lk, L_valid);
             }
         };
-        auto pv_step = [&](int j) {
-            bf16 *v = take_b();
+        auto pv_step = [&](int j, const bf16 *v) {
             _attn_pv_pair(y, (const bfp16ebs8*)p, (const bfp16ebs8*)v, j);
-            _lock_release(b_prod_lock);
         };
         // the block's running max seeds m (per lane)
         auto start_block = [&]() {
@@ -137,18 +169,16 @@ extern "C" {
             zero_vectorized<float, lq>(l);
             zero_vectorized<float, lq * dh>(y);
 
-            // q: both ports carry 8 cores' 4 pieces each, in member order
-            for (int pi = 0; pi < q_pieces_per_port; pi++){
-                bf16 *qa = take_a();
-                if (!q_port_b && pi - q_first >= 0 && pi - q_first < k_pieces){
-                    copy_piece((uint8_t*)q + (pi - q_first) * piece_bytes, (const uint8_t*)qa);
+            // q: step m carries the 4 dh quarters of core m's rows
+            for (int mi = 0; mi < group_cores; mi++){
+                take(true, true);
+                if (mi == member){
+                    copy_piece((uint8_t*)q, (const uint8_t*)a_even);
+                    copy_piece((uint8_t*)q + piece_bytes, (const uint8_t*)a_odd);
+                    copy_piece((uint8_t*)q + 2 * piece_bytes, (const uint8_t*)b_even);
+                    copy_piece((uint8_t*)q + 3 * piece_bytes, (const uint8_t*)b_odd);
                 }
-                _lock_release(a_prod_lock);
-                bf16 *qb = take_b();
-                if (q_port_b && pi - q_first >= 0 && pi - q_first < k_pieces){
-                    copy_piece((uint8_t*)q + (pi - q_first) * piece_bytes, (const uint8_t*)qb);
-                }
-                _lock_release(b_prod_lock);
+                give(true, true);
             }
 
             // the RTPs are read only once data has arrived: the host writes them before it streams, but the core may start
@@ -157,22 +187,32 @@ extern "C" {
             const int L_padded = L_chunks_buffer[0] * rows_per_round;
             const int kv_blocks = L_padded / lk_block;
 
-            // block 0: S alone; then S of block n with P V of block n - 1, piece by piece; then P V of the last block
+            // block 0: S alone; then S of block n with P V of block n - 1, two pieces a step; then P V of the last block
             start_block();
-            for (int pi = 0; pi < 8 * k_pieces; pi++){
-                qk_step(pi, 0, L_valid);
+            for (int pi = 0; pi < 8 * k_pieces; pi += 2){
+                take(true, false);
+                qk_step(pi, a_even, 0, L_valid);
+                qk_step(pi + 1, a_odd, 0, L_valid);
+                give(true, false);
             }
             finish_block(true);
             for (int blk = 1; blk < kv_blocks; blk++){
                 start_block();
-                for (int pi = 0; pi < v_pieces; pi++){
-                    qk_step(pi, blk * lk_block, L_valid);
-                    pv_step(pi);
+                for (int pi = 0; pi < v_pieces; pi += 2){
+                    take(true, true);
+                    qk_step(pi, a_even, blk * lk_block, L_valid);
+                    pv_step(pi, b_even);
+                    qk_step(pi + 1, a_odd, blk * lk_block, L_valid);
+                    pv_step(pi + 1, b_odd);
+                    give(true, true);
                 }
                 finish_block(false);
             }
-            for (int pi = 0; pi < v_pieces; pi++){
-                pv_step(pi);
+            for (int pi = 0; pi < v_pieces; pi += 2){
+                take(false, true);
+                pv_step(pi, b_even);
+                pv_step(pi + 1, b_odd);
+                give(false, true);
             }
 
             {

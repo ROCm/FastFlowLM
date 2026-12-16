@@ -15,6 +15,23 @@ inline void _lock_release(int lock_id){
     release(lock_id + 48, 1);
 }
 
+// locks of the tile above (north) and below (south)
+inline void _up_lock_acquire(int lock_id){
+    acquire_greater_equal(lock_id + 32, 1);
+}
+
+inline void _up_lock_release(int lock_id){
+    release(lock_id + 32, 1);
+}
+
+inline void _down_lock_acquire(int lock_id){
+    acquire_greater_equal(lock_id, 1);
+}
+
+inline void _down_lock_release(int lock_id){
+    release(lock_id, 1);
+}
+
 template <typename T, int M>
 void zero_vectorized(T *__restrict c) {
     constexpr int r = 16; // one 256 bit store unit
@@ -36,11 +53,12 @@ constexpr int rows_per_round = 128;
 constexpr int lk_block = 128;
 
 // every stream moves pieces of 2304 bytes: a quarter of a q / K tile row group (16 rows x 128 dh), or one dh pair of a
-// 128-key V^T block (16 dh x 128 keys)
+// 128-key V^T block (16 dh x 128 keys). The two tiles of a row pair each receive every other K and V^T piece (the lower
+// tile the even ones) and both cores read both.
 constexpr int piece_bytes = 2304;
 constexpr int k_pieces = dh / 128;          // pieces per 16-key K tile
 constexpr int v_pieces = dh / 16;           // pieces per 128-key V^T block
-constexpr int q_pieces_per_port = 8 * k_pieces;   // each port carries the q of 8 of the group's 16 cores
+constexpr int group_cores = 32;            // cores sharing the 4 streams; q step m carries core m's rows
 static_assert(k_pieces * 8 == v_pieces, "K and V^T pieces of a block must pair up");
 
 // no score scale: the model's attention scale is 1 (q_norm / k_norm stand in for 1 / sqrt(dh))

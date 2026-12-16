@@ -20,12 +20,16 @@ Each core works through all keys in blocks of 128:
   rescaled;
 - `y += P V`; the next block's S and this block's P V alternate piece by piece, so both input ports stream at once.
 
-The cores of columns 4 g .. 4 g + 3 (16 cores) share shim 4 g + 3 and its memtile, which broadcasts:
-- channel 0 (core port a): the round's q of 8 of the cores, then K;
-- channel 1 (core port b): the q of the other 8, then V^T.
+Data moves in 2304-byte pieces: a quarter of a core's q rows (128 dh), a quarter of a 16-key K tile, or one dh pair of
+a 128-key V^T block. The two cores of a row pair (tile rows 2 / 3 and 4 / 5 of a column) read each other's input
+buffers: the lower tile receives the even pieces and the upper tile the odd ones, and both cores use both. One stream
+set feeds all 32 cores, so every K and V^T byte crosses DDR once per round:
+- shim / memtile 3 broadcasts the even pieces to the 16 lower tiles, shim / memtile 4 the odd pieces to the 16 upper
+  tiles;
+- channel 0 (core port a): dh quarter 0 / 1 of the round's q of all 32 cores, then K;
+- channel 1 (core port b): dh quarter 2 / 3 of the q, then V^T.
 
-Every core receives every q piece of its port and keeps its own. Memtile m returns o of positions (m % 2) 64 .. + 63
-of head m / 2.
+Core 4 c + r (column c, row r) keeps q step 4 c + r. Memtile m returns o of positions (m % 2) 64 .. + 63 of head m / 2.
 
 ## Arguments
 
@@ -34,7 +38,7 @@ All inputs are bfp16 (an exponent byte and 8 int8 mantissas per 8 values). Each 
 | arg | buffer | layout |
 |---|---|---|
 | 0 | o | bf16 `[L_padded][4 * 512]` |
-| 1 | q | `[round][group 2][port 2][core 8][64][2][72]`: a core's 16 rows, a tile row is 8 dh values of one query row |
+| 1 | q | `[round][core 32][64][2][72]`: a core's 16 rows, a tile row is 8 dh values of one query row |
 | 2 | kv | K as `[L_padded / 16][64][2][72]`, then V^T as `[L_padded / 128][dh 32][key tile 8][4][72]` |
 
 `gen_global_layout` in `host/host.cpp` writes these layouts. L_padded is a multiple of 128. Rows L_valid .. L_padded

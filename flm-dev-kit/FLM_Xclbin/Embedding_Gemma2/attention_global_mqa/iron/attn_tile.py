@@ -15,7 +15,28 @@ except ImportError:
 from typing import List
 from utils import mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release, dma_bd_compat, core_link_kwargs
 
-def attn_cttile(tile: tile_with_location, mctx: mlir_context):
+STACK_SIZE = 3 * 1024
+
+
+def _ct_buffers(tile: tile_with_location, mctx: mlir_context):
+    ct, ct_row, ct_col = tile.tile, tile.row, tile.col
+    types = {"q": mctx.q_ty, "a_0": mctx.piece_ty, "a_1": mctx.piece_ty, "b_0": mctx.piece_ty, "b_1": mctx.piece_ty,
+             "o_0": mctx.o_ty, "o_1": mctx.o_ty, "s": mctx.s_ty, "p": mctx.p_ty, "m": mctx.m_ty, "y": mctx.y_ty,
+             "acc": mctx.acc_ty}
+    for n in ("L_begin", "L_chunks"):
+        mctx.buffer(f"{n}_attn_core_{ct_row}_{ct_col}", tile, mctx.L_ty, use_write_rtp = True)
+    return {n: aie.buffer(tile = ct, datatype = ty, name = f"{n}_{ct_row}_{ct_col}") for n, ty in types.items()}
+
+
+# A row pair of a column (tile rows 2 / 3 or 4 / 5): each tile receives every other K and V^T piece (lower tile: the
+# even pieces) and both cores read both tiles' buffers, so every piece carries 2 credits, one per core.
+def attn_pair(tile_lo: tile_with_location, tile_hi: tile_with_location, mctx: mlir_context):
+    bufs = [_ct_buffers(t, mctx) for t in (tile_lo, tile_hi)]
+    for k, tile in enumerate((tile_lo, tile_hi)):
+        attn_cttile(tile, mctx, bufs[k], bufs[1 - k])
+
+
+def attn_cttile(tile: tile_with_location, mctx: mlir_context, own, partner):
 
     ct = tile.tile
     ct_row = tile.row
@@ -25,61 +46,57 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
     L_begin_buffer = mctx.buffers[f"L_begin_attn_core_{ct_row}_{ct_col}"]
     L_chunks_buffer = mctx.buffers[f"L_chunks_attn_core_{ct_row}_{ct_col}"]
 
-    q_buffer = aie.buffer(tile = ct, datatype = mctx.q_ty, name = f"q_{ct_row}_{ct_col}")
-    a_buffer_0 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"a_0_{ct_row}_{ct_col}")
-    a_buffer_1 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"a_1_{ct_row}_{ct_col}")
-    b_buffer_0 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"b_0_{ct_row}_{ct_col}")
-    b_buffer_1 = aie.buffer(tile = ct, datatype = mctx.piece_ty, name = f"b_1_{ct_row}_{ct_col}")
-    o_buffer_0 = aie.buffer(tile = ct, datatype = mctx.o_ty, name = f"o_0_{ct_row}_{ct_col}")
-    o_buffer_1 = aie.buffer(tile = ct, datatype = mctx.o_ty, name = f"o_1_{ct_row}_{ct_col}")
-    s_buffer = aie.buffer(tile = ct, datatype = mctx.s_ty, name = f"s_{ct_row}_{ct_col}")
-    p_buffer = aie.buffer(tile = ct, datatype = mctx.p_ty, name = f"p_{ct_row}_{ct_col}")
-    m_buffer = aie.buffer(tile = ct, datatype = mctx.m_ty, name = f"m_{ct_row}_{ct_col}")
-    y_buffer = aie.buffer(tile = ct, datatype = mctx.y_ty, name = f"y_{ct_row}_{ct_col}")
-    acc_buffer = aie.buffer(tile = ct, datatype = mctx.acc_ty, name = f"acc_{ct_row}_{ct_col}")
+    q_buffer = own["q"]
+    a_buffer_0, a_buffer_1, b_buffer_0, b_buffer_1 = own["a_0"], own["a_1"], own["b_0"], own["b_1"]
+    o_buffer_0, o_buffer_1 = own["o_0"], own["o_1"]
+    s_buffer, p_buffer, m_buffer, y_buffer, acc_buffer = own["s"], own["p"], own["m"], own["y"], own["acc"]
 
-    a_prod_lock = aie.lock(ct, lock_id = 0, init = 2)
+    # 2 slots x 2 credits; the DMA takes and gives 2 per piece
+    a_prod_lock = aie.lock(ct, lock_id = 0, init = 4)
     a_cons_lock = aie.lock(ct, lock_id = 1, init = 0)
-    b_prod_lock = aie.lock(ct, lock_id = 2, init = 2)
+    b_prod_lock = aie.lock(ct, lock_id = 2, init = 4)
     b_cons_lock = aie.lock(ct, lock_id = 3, init = 0)
     o_prod_lock = aie.lock(ct, lock_id = 4, init = 2)
     o_cons_lock = aie.lock(ct, lock_id = 5, init = 0)
+    # pair barrier, released by the partner core
+    aie.lock(ct, lock_id = 6, init = 0)
 
-    @aie.core(ct, **core_link_kwargs("attn.o"), stack_size = 1024*3)
+    @aie.core(ct, **core_link_kwargs("attn.o"), stack_size = STACK_SIZE)
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            attn(o_buffer_0, o_buffer_1, q_buffer, a_buffer_0, a_buffer_1, b_buffer_0, b_buffer_1, s_buffer, p_buffer, m_buffer,
-                 y_buffer, acc_buffer, L_begin_buffer, L_chunks_buffer, ct_row - 2, ct_col)
+            attn(o_buffer_0, o_buffer_1, q_buffer, a_buffer_0, a_buffer_1, b_buffer_0, b_buffer_1, partner["a_0"], partner["a_1"],
+                 partner["b_0"], partner["b_1"], s_buffer, p_buffer, m_buffer, y_buffer, acc_buffer, L_begin_buffer,
+                 L_chunks_buffer, ct_row - 2, ct_col)
 
     @aie.mem(ct)
     def mem_body(block):
         s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
 
         with block[1]:
-            lock_acquire(a_prod_lock, 1)
+            lock_acquire(a_prod_lock, 2)
             dma_bd_compat(a_buffer_0)
-            lock_release(a_cons_lock, 1)
+            lock_release(a_cons_lock, 2)
             aie.next_bd(block[2])
 
         with block[2]:
-            lock_acquire(a_prod_lock, 1)
+            lock_acquire(a_prod_lock, 2)
             dma_bd_compat(a_buffer_1)
-            lock_release(a_cons_lock, 1)
+            lock_release(a_cons_lock, 2)
             aie.next_bd(block[1])
 
         with block[3]:
             s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
 
         with block[4]:
-            lock_acquire(b_prod_lock, 1)
+            lock_acquire(b_prod_lock, 2)
             dma_bd_compat(b_buffer_0)
-            lock_release(b_cons_lock, 1)
+            lock_release(b_cons_lock, 2)
             aie.next_bd(block[5])
 
         with block[5]:
-            lock_acquire(b_prod_lock, 1)
+            lock_acquire(b_prod_lock, 2)
             dma_bd_compat(b_buffer_1)
-            lock_release(b_cons_lock, 1)
+            lock_release(b_cons_lock, 2)
             aie.next_bd(block[4])
 
         with block[6]:
@@ -101,7 +118,8 @@ def attn_cttile(tile: tile_with_location, mctx: mlir_context):
             aie.EndOp()
 
 # Every memtile gathers the o of 4 cores (S2MM 2-5, 16 rows each) into 64 rows x 512 and sends them to its shim (MM2S 5).
-# Memtiles 3 and 7 also relay the two input streams of their group: S2MM 0 -> MM2S 0 (port a), S2MM 1 -> MM2S 1 (port b).
+# Memtiles 3 and 4 also relay the two input streams of their half of the cores: S2MM 0 -> MM2S 0 (port a), S2MM 1 -> MM2S 1
+# (port b).
 def attn_memtile(tile: tile_with_location, mctx: mlir_context, has_input: bool):
     mt = tile.tile
     mt_row = tile.row

@@ -7,8 +7,10 @@
 #include "npu_utils/npu_utils.hpp"
 
 // embedding_gemma2 global layers: bidirectional attention over all L_valid keys, 4 q heads sharing one kv head of 512.
-// A round is 128 positions x 4 heads, 16 query rows per core. Group g (columns 4 g .. 4 g + 3) streams from shim 4 g + 3:
-// channel 0 carries the round's q for 8 of its cores and then all of K, channel 1 the q of the other 8 and then all of V^T.
+// A round is 128 positions x 4 heads, 16 query rows per core. All 32 cores share one stream set: shim 3 feeds the lower
+// tiles of the row pairs (even pieces), shim 4 the upper tiles (odd pieces). Per round, channel 0 of shim 3 / 4 carries
+// dh quarter 0 / 1 of the q of the 32 cores (core 4 col + row in order) and then the even / odd K pieces; channel 1 dh
+// quarter 2 / 3 of q and then the even / odd V^T pieces.
 // Memtile m returns o for positions (m % 2) x 64 .. + 63 of head m / 2.
 // The engine keeps a copy of this (FLM_DLL/detail/embedding_gemma2_npu/eg2_global.hpp); keep the two in sync.
 // RTP addresses: after a rebuild, re-read them from build/<MODEL_TYPE>/xclbins/rtp_addresses.txt
@@ -21,12 +23,13 @@ static constexpr int rows_per_round = 128;
 static constexpr int DH = 512;
 static constexpr int Heads = 4;
 static constexpr uint32_t row_bytes = DH * 9 / 8;                          // one row of 512 as bfp16
-static constexpr uint32_t q_port_bytes = 8 * 16 * row_bytes;               // 8 cores x 16 rows, per port and round
+static constexpr uint32_t piece_bytes = 2304;
+static constexpr uint32_t q_round_bytes = 32 * 16 * row_bytes;             // 32 cores x 16 rows, per round
 
 inline int padded(int L) { return (L + rows_per_round - 1) / rows_per_round * rows_per_round; }
 
 // arg 0: o bf16 [L_padded][Heads x DH]
-// arg 1: q bfp16 [round][group 2][port 2][q_port_bytes] (layout in gen_global_layout, host.cpp)
+// arg 1: q bfp16 [round][core 32][dh quarter 4][piece_bytes] (layout in gen_global_layout, host.cpp)
 // arg 2: K bfp16 [L_padded / 16][DH / 8][2][72], then V^T [L_padded / 128][DH / 16][8][4][72]
 // Rows L_valid .. L_padded of q, K and V are zero.
 inline void gen_global_seq(npu_sequence* seq, const int L_valid, const int L_padded) {
@@ -60,26 +63,27 @@ inline void gen_global_seq(npu_sequence* seq, const int L_valid, const int L_pad
                 -1, 0, true
             );
         }
-        for (int g = 0; g < 2; g++){
+        for (int odd = 0; odd < 2; odd++){
+            const npu_tiles shim = IT[3 + odd];
             for (int port = 0; port < 2; port++){
-                const uint32_t q_offset = (uint32_t)(((size_t)round * 2 + g) * 2 + port) * q_port_bytes;
+                const uint32_t q_offset = (uint32_t)round * q_round_bytes + (2 * port + odd) * piece_bytes;
                 seq->npu_dma_memcpy_nd(
                     1, 1,
-                    MM2S, IT[4 * g + 3],
+                    MM2S, shim,
                     (npu_bd_id)(bd_offset + 1 + 2 * port), port == 0 ? it_channel_0 : it_channel_1,
                     {0, 0, 0, q_offset},
-                    {1, 1, q_port_bytes / 512, 512},
-                    {0, 0, 512, 1},
+                    {1, 1, 32, piece_bytes},
+                    {0, 0, 4 * piece_bytes, 1},
                     -1, 0, false
                 );
-                // port 0: K, port 1: V^T, 128 keys a block
+                // port 0: K, port 1: V^T; every other piece of each 128-key block
                 seq->npu_dma_memcpy_nd(
                     1, 2,
-                    MM2S, IT[4 * g + 3],
+                    MM2S, shim,
                     (npu_bd_id)(bd_offset + 2 + 2 * port), port == 0 ? it_channel_0 : it_channel_1,
-                    {0, 0, 0, port * kv_bytes},
-                    {1, (uint32_t)L_padded / 128, blk_bytes / 512, 512},
-                    {0, blk_bytes, 512, 1},
+                    {0, 0, 0, port * kv_bytes + odd * piece_bytes},
+                    {1, (uint32_t)L_padded / 128, blk_bytes / piece_bytes / 2, piece_bytes},
+                    {0, blk_bytes, 2 * piece_bytes, 1},
                     -1, 0, false
                 );
             }

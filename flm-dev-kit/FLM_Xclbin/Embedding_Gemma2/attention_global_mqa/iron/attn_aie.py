@@ -12,11 +12,13 @@ import aie.dialects.aiex as aiex
 from aie.dialects import memref
 
 from utils import connect_dma, generate_tile_map, mlir_context
-from attn_tile import attn_cttile, attn_memtile
+from attn_tile import attn_pair, attn_memtile
 
 # embedding_gemma2 global layers: bidirectional attention, 4 q heads sharing one kv head of 512 (MQA). A core takes 16 query
-# rows of one head per round (a round is 128 positions x 4 heads). The 16 cores of columns 4 g .. 4 g + 3 share the two input
-# streams of memtile 4 g + 3: port a (core S2MM 0) carries q then K, port b (S2MM 1) q then V^T, both in 2304-byte pieces.
+# rows of one head per round (a round is 128 positions x 4 heads). The cores of a row pair (tile rows 2 / 3, 4 / 5) read
+# each other's input buffers. One K / V^T stream feeds all 32 cores: memtile 3 broadcasts to the 16 lower tiles port a
+# (core S2MM 0: q, then the even K pieces) and port b (S2MM 1: q, then the even V^T pieces), memtile 4 the odd pieces to
+# the 16 upper tiles, all in 2304-byte pieces.
 def flow_arch():
     dev = aie.AIEDevice.npu2
     total_cols = 8
@@ -55,31 +57,27 @@ def flow_arch():
             mctx.parameter('lq_ct', lq_ct)
             mctx.parameter('d', d)
             mctx.parameter('mem_slots', mem_slots)
-            mctx.func("attn", [o_ty, o_ty, q_ty, piece_ty, piece_ty, piece_ty, piece_ty, s_ty, p_ty, m_ty, y_ty, acc_ty, L_ty, L_ty,
-                               T.i32(), T.i32()])
+            mctx.func("attn", [o_ty, o_ty, q_ty, piece_ty, piece_ty, piece_ty, piece_ty, piece_ty, piece_ty, piece_ty, piece_ty,
+                               s_ty, p_ty, m_ty, y_ty, acc_ty, L_ty, L_ty, T.i32(), T.i32()])
 
             attn_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
 
-            for i in range(total_rows):
-                for j in range(total_cols):
-                    mctx.buffer(f"L_begin_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True)
-                    mctx.buffer(f"L_chunks_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True)
+            for j in range(total_cols):
+                for i in (0, 2):
+                    attn_pair(attn_core[i][j], attn_core[i + 1][j], mctx)
 
             for j in range(total_cols):
-                for i in range(total_rows):
-                    attn_cttile(attn_core[i][j], mctx)
+                attn_memtile(MT[j], mctx, has_input = j in (3, 4))
 
-            for j in range(total_cols):
-                attn_memtile(MT[j], mctx, has_input = (j % 4 == 3))
-
-            # group g: shim 4 g + 3 -> memtile 4 g + 3 -> the 16 cores of columns 4 g .. 4 g + 3, one stream per port
-            for g in range(2):
-                connect_dma(IT[4 * g + 3], MT[4 * g + 3], 0, 0)
-                connect_dma(IT[4 * g + 3], MT[4 * g + 3], 1, 1)
-                for c in range(4 * g, 4 * g + 4):
-                    for i in range(total_rows):
-                        connect_dma(MT[4 * g + 3], attn_core[i][c], 0, 0)
-                        connect_dma(MT[4 * g + 3], attn_core[i][c], 1, 1)
+            # shim / memtile 3 -> the 16 lower tiles (even pieces), shim / memtile 4 -> the 16 upper tiles (odd pieces), one
+            # stream per port
+            for m, rows in ((3, (0, 2)), (4, (1, 3))):
+                connect_dma(IT[m], MT[m], 0, 0)
+                connect_dma(IT[m], MT[m], 1, 1)
+                for c in range(total_cols):
+                    for i in rows:
+                        connect_dma(MT[m], attn_core[i][c], 0, 0)
+                        connect_dma(MT[m], attn_core[i][c], 1, 1)
 
             # o_out: memtile 2 j takes rows 0 and 1 of columns 2 j, 2 j + 1 (64 positions of head j), memtile 2 j + 1 rows 2, 3
             for j in range(4):

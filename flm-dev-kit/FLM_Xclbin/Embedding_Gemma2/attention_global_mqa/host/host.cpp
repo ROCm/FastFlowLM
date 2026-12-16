@@ -70,12 +70,12 @@ static void bfp16_fake_quant(bf16* v, size_t stride) {
 }
 
 // The kernel's inputs (all tiles 8 x 8, 72 bytes):
-//   q    [round][group][port][core 8][dh/8][2][72]   a core's 16 rows of one head, a tile row = 8 dh of one query row
+//   q    [round][core 32][dh/8][2][72]              a core's 16 rows of one head, a tile row = 8 dh of one query row
 //   K    [L/16][dh/8][2][72]                          a tile row = 8 dh of one key
 //   V^T  [L/128][dh/16][key tile 8][4][72]            a tile row = 8 keys of one dh column, [V00 V01 V10 V11] per
 //                                                     dh pair and key tile (see _attn_pv_pair)
 // q row (pos, head) goes to the core (row r, column c) with c = 2 head + c', where pos % 128 = (2 (r % 2) + c') 16 +
-// (r / 2) 64 + i; that core is number (c % 4) 4 + r of group c / 4, on port number / 8.
+// (r / 2) 64 + i; that core is number 4 c + r.
 static void gen_global_layout(uint8_t* q_out, uint8_t* kv_out, const bf16* q, const bf16* k, const bf16* v, int L_padded) {
     const int DQ = Heads * DH;
     #pragma omp parallel for collapse(2)
@@ -83,8 +83,7 @@ static void gen_global_layout(uint8_t* q_out, uint8_t* kv_out, const bf16* q, co
         for (int h = 0; h < Heads; h++) {
             const int off = pos % rows_per_round, rem = off % 64;
             const int c = 2 * h + (rem / 16) % 2, r = (off / 64) * 2 + rem / 32;
-            const int member = (c % 4) * 4 + r;
-            uint8_t* base = q_out + (size_t)(pos / rows_per_round * 2 + c / 4) * 2 * q_port_bytes + (size_t)member * 16 * row_bytes;
+            uint8_t* base = q_out + (size_t)(pos / rows_per_round) * q_round_bytes + (size_t)(4 * c + r) * 16 * row_bytes;
             const int i = off % 16;
             for (int kb = 0; kb < DH / 8; kb++)
                 bfp16_block(base + (size_t)(kb * 2 + i / 8) * 72 + (i % 8) * 9, q + (size_t)pos * DQ + h * DH + kb * 8, 1);
