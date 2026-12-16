@@ -156,6 +156,7 @@ inkling2_fused::inkling2_fused(npu_xclbin_manager* npu, const std::string& xclbi
     for (const char* e : {"INKLING2_HOST_CTRL", "INKLING2_CTRL_CHECK"})
         if (getenv(e) && atoi(getenv(e))) this->dev_ctrl = false;
     if ((int)this->src.size() != NL) throw std::runtime_error("inkling2 fused: need every layer's weights");
+    // an overlay built with NO_DEV_CTRL (no device loop controllers) needs INKLING2_HOST_CTRL=1
     this->mgr = npu->register_xclbin(xclbin);
     if (const char* e = getenv("INKLING2_FUSED_PIPE")) this->pipe = atoi(e) != 0;
     for (auto& a : this->apps) {
@@ -223,8 +224,14 @@ inkling2_fused::inkling2_fused(npu_xclbin_manager* npu, const std::string& xclbi
         if ((il > 0 && !L.attn_query) || !L.ffn_query || (il >= CORE0 && il < CORE1 && !L.msg_query))
             throw std::runtime_error("inkling2 fused: layer " + std::to_string(il) + " without a mix query");
     }
+    this->HDRT = up(at);                            // per-layer expert headers
+    at = up(this->HDRT + (size_t)NL * X_OFF);
     this->io = npu->create_bo_buffer<uint8_t>(at);
     memset(this->io.data(), 0, at);
+    for (int il = 0; il < NL; il++) {
+        int* h = (int*)(this->io.data() + this->HDRT + (size_t)il * X_OFF);
+        h[0] = OP_EXPERT; h[1] = this->src[il].gu_fmt; h[2] = this->src[il].dn_fmt;
+    }
     this->pp1.nx = 1;
     this->pp3.nx = 3;
     plan_proj(this->pp1, this->H1);
@@ -719,6 +726,69 @@ bool inkling2_fused::run_app(int j, int stages) {
 
 // the token's 48 applications, up to `chain` applications per run: pass-0 applications whole, a loop application's MoE
 // with the following steps; with host controllers runs end where they need the A / F mixes' outputs
+
+// debug (INKLING2_DEC_EXP_CHECK=n, with INKLING2_FUSED_CHAIN=1): after application j's MoE, the device's
+// expert outputs (EY) against the host's expert_rows on the same x and ids; first n tokens. Prints cosine per expert.
+static void dec_exp_check(const uint8_t* io, size_t E_HDR, size_t TY, size_t EY, const inkling2_host::layer_weights& L, int j, int il) {
+    static int tokens = -1, napp = 0;
+    // all layers (each app compared against the host)
+    static const int lim = getenv("INKLING2_DEC_EXP_CHECK") ? atoi(getenv("INKLING2_DEC_EXP_CHECK")) : 0;
+    if (!lim) return;
+    if (j == 0) { tokens++; napp = 0; }
+    if (tokens >= lim) return;
+    const u16* xb = (const u16*)(io + E_HDR + 128);
+    const float* ty = (const float*)(io + TY);
+    const float* ey = (const float*)(io + EY);
+    int ids[8], count[8];
+    std::vector<float> X((size_t)8 * D), Z((size_t)8 * D);
+    for (int e = 0; e < 8; e++) {
+        std::memcpy(&ids[e], ty + e, 4);
+        count[e] = 1;
+        for (int c = 0; c < D; c++) X[(size_t)e * D + c] = bf2f(xb[c]);
+    }
+    for (int e = 0; e < 8; e++) if (ids[e] < 0 || ids[e] >= 128) { fprintf(stderr, "[expchk] app %d layer %d: bad id %d\n", j, il, ids[e]); return; }
+    inkling2_host::expert_rows(L, 8, ids, count, X.data(), Z.data());
+    if (const char* dp = getenv("INKLING2_DEC_DUMP")) {   // local debug: x (bf16), ids + weights, EY, host z
+        auto w = [&](const char* nm, const void* p, size_t n) {
+            FILE* f = fopen((std::string(dp) + "/app" + std::to_string(j) + "_" + nm + ".bin").c_str(), "wb");
+            if (f) { fwrite(p, 1, n, f); fclose(f); }
+        };
+        w("x", xb, (size_t)D * 2); w("ty", ty, 16 * 4); w("ey", ey, (size_t)16 * 12 * 96 * 4); w("z", Z.data(), Z.size() * 4);
+    }
+    fprintf(stderr, "[expchk] tok %d app %2d layer %2d gu %d dn %d:", tokens, j, il, 0, 0);
+    for (int e = 0; e < 8; e++) {
+        double dd = 0, hh = 0, dh = 0;
+        for (int r = 0; r < 2; r++)
+            for (int g = 0; g < 12; g++)
+                for (int i = 0; i < 96; i++) {
+                    const double dv = ey[((size_t)(e + 8 * r) * 12 + g) * 96 + i];
+                    const double hv = Z[(size_t)e * D + (12 * r + g) * 96 + i];
+                    dd += dv * dv; hh += hv * hv; dh += dv * hv;
+                }
+        fprintf(stderr, " e%d %.3f(%.2g/%.2g)", ids[e], dh / std::sqrt(dd * hh + 1e-30), std::sqrt(dd), std::sqrt(hh));
+        if (e == 0)   // per half and group, expert slot 0: cosine
+            for (int r = 0; r < 2; r++) {
+                fprintf(stderr, "\n   half %d:", r);
+                for (int g = 0; g < 12; g++) {
+                    double a = 0, b = 0, c = 0;
+                    for (int i = 0; i < 96; i++) {
+                        const double dv = ey[((size_t)(8 * r) * 12 + g) * 96 + i], hv = Z[(12 * r + g) * 96 + i];
+                        a += dv * dv; b += hv * hv; c += dv * hv;
+                    }
+                    fprintf(stderr, " %.2f", c / std::sqrt(a * b + 1e-30));
+                }
+                // rows within group 0: which of the 96 match (|d - h| < 10% of |h| + small)
+                fprintf(stderr, " | g0 rows ok:");
+                for (int i = 0; i < 96; i++) {
+                    const double dv = ey[((size_t)(8 * r) * 12) * 96 + i], hv = Z[(12 * r) * 96 + i];
+                    fprintf(stderr, "%c", std::fabs(dv - hv) < 0.1 * std::fabs(hv) + 0.02 ? '1' : '.');
+                }
+            }
+    }
+    fprintf(stderr, " w0 %.3f\n", ty[8]);
+    napp++;
+}
+
 bool inkling2_fused::run_token() {
     if (this->dev_ctrl && this->chain >= NAPP && this->pipe) return run_token_pipe();
     this->next_run.reset();
@@ -731,10 +801,10 @@ bool inkling2_fused::run_token() {
         seq->clear_cmds();
         this->t_build = std::chrono::steady_clock::now();
     };
-    auto flush = [&]() {
+    auto flush = [&](bool lm = false) {
         if (!pending) return true;
         pending = 0;
-        return submit(last);
+        return submit(last, lm);
     };
     auto add = [&](int j, int st, bool count) {
         start();
@@ -763,8 +833,13 @@ bool inkling2_fused::run_token() {
             add(j, ST_MOE, true);
         }
         if (pending >= this->chain && !flush()) return false;
+        if (!pending) dec_exp_check(this->io.data(), this->E_HDR, this->TY, this->EY, this->w.layer[I.il], j, I.il);
     }
+#if !defined(FLM_USE_HRX)
+    return flush(this->lmh != nullptr && this->lm_want);   // local: the lm_head with the last run (as the pipe path's window)
+#else
     return flush();
+#endif
 }
 
 // one run per token: start this position's run (created during the previous run if it was for this position), then
@@ -1027,6 +1102,9 @@ void inkling2_fused::add_steps(int j, int stages) {
                 seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(b), chn(b & 1), {0, 0, 0, 0}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1}, -1, 0, false, normal_cache, 15, false);
         seq->npu_maskwrite(HUB, 0x32038, 1, 1);
         seq->rtp_write(HUB, HUB_ARGS + 4 * 4, 0);
+        // bytes per expert half when 2-bit (0: Q4_K): 162 / 90 units of two tiles
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 0, Ls.gu_fmt ? (uint32_t)(162 * UNIT) : 0u);
+        seq->rtp_write(HUB, HUB_ARGS + 4 * 1, Ls.dn_fmt ? (uint32_t)(90 * UNIT) : 0u);
         seq->rtp_write(HUB, HUB_ARGS + 4 * 11, (uint32_t)gu_a);
         seq->rtp_write(HUB, HUB_ARGS + 4 * 12, (uint32_t)(gu_a >> 32));
         seq->rtp_write(HUB, HUB_ARGS + 4 * 13, (uint32_t)dn_a);
@@ -1048,7 +1126,9 @@ void inkling2_fused::add_steps(int j, int stages) {
         for (int c = 0; c < 16; c++) {
             const int col = c % 8, r = c / 8;
             seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[col], npu_bd_id(8 + r), chn(r), {0, 0, 0, (uint32_t)((this->EY + (size_t)c * 12 * YU * 4) / 4)}, {1, 1, 1, (uint32_t)(12 * YU)}, {0, 0, 0, 1});
-            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)this->E_HDR}, {1, 1, 1, (uint32_t)UNIT}, {0, 0, 0, 1});
+            // this layer's header (formats), then x
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(2 * r), chn(r), {0, 0, 0, (uint32_t)(this->HDRT + (size_t)I.il * X_OFF)}, {1, 1, 1, (uint32_t)X_OFF}, {0, 0, 0, 1});
+            seq->npu_dma_memcpy_nd(1, 0, MM2S, IT[col], npu_bd_id(4 + r), chn(r), {0, 0, 0, (uint32_t)(this->E_HDR + X_OFF)}, {1, 1, 1, (uint32_t)(UNIT - X_OFF)}, {0, 0, 0, 1});
         }
         seq->npu_dma_wait(IT[0], S2MM, it_channel_1);
         for (int c = 0; c < 16; c++) seq->npu_dma_wait(IT[c % 8], S2MM, chn(c / 8));
@@ -1064,7 +1144,7 @@ void inkling2_fused::add_steps(int j, int stages) {
 }
 
 // run the steps added since the sequence was cleared; then the io host copy (all of it, or the ranges the host reads)
-bool inkling2_fused::submit(int stages) {
+bool inkling2_fused::submit(int stages, bool lm) {
     npu_sequence* seq = this->app().seq();
     const auto t0 = this->t_build;
     seq->cmds2seq();
@@ -1072,8 +1152,8 @@ bool inkling2_fused::submit(int stages) {
     xrt::run run = this->app().create_run(this->io, this->wt, this->gl[0], this->gl[1], this->cw);
     this->t_create += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
 #if !defined(FLM_USE_HRX)
-    if (this->lmh_state) {
-        if (!wait_window(start_window(run, false))) return false;
+    if (lm || this->lmh_state) {   // local: lm (the token's last run, host controllers): its lm_head in the same window
+        if (!wait_window(start_window(run, lm))) return false;
     } else
 #endif
     {
