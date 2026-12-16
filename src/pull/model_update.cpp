@@ -1,0 +1,675 @@
+/*!
+ * Copyright (c) 2026 Advanced Micro Devices, Inc.
+ * \file model_update.cpp
+ * \brief Compare an installed oga-hipep model with the newest revision of its Hugging
+ *        Face repo, and move to it.
+ */
+#include "model_update.hpp"
+#include "AutoModel/backend_contract.hpp"
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cstdio>
+#include <fstream>
+#include <set>
+#include <stdexcept>
+#include <system_error>
+
+namespace flm::model_update {
+namespace {
+
+constexpr std::string_view kHub = "https://huggingface.co/";
+constexpr const char* kTrackedBranch = "main";
+constexpr const char* kRecordSchema = "flm-model-revision/v1";
+constexpr std::uint64_t kSpaceMargin = 64ULL * 1024 * 1024;
+
+std::string lower(std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return text;
+}
+
+bool is_commit(const std::string& ref) {
+    return ref.size() == 40 && std::all_of(ref.begin(), ref.end(), [](unsigned char ch) {
+        return std::isxdigit(ch) != 0;
+    });
+}
+
+std::string percent_encode(std::string_view text) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string encoded;
+    for (const unsigned char ch : text) {
+        if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+            encoded.push_back(static_cast<char>(ch));
+        } else {
+            encoded.push_back('%');
+            encoded.push_back(kHex[ch >> 4]);
+            encoded.push_back(kHex[ch & 0x0f]);
+        }
+    }
+    return encoded;
+}
+
+/// \brief files a repo carries for people rather than for loading the model
+bool is_documentation(const std::string& path) {
+    const std::string name = lower(path);
+    return name == ".gitattributes" || (name.size() > 3 && name.compare(name.size() - 3, 3, ".md") == 0);
+}
+
+/// \brief whether a repo path names a file inside the model folder that is not one of flm's own
+bool is_model_path(const std::string& path) {
+    if (path.empty() || path.find_first_of("\\:") != std::string::npos) return false;
+    const std::filesystem::path relative(path);
+    if (relative.has_root_path() || relative.has_root_name()) return false;
+    for (const auto& part : relative) {
+        if (part == ".." || part == ".") return false;
+    }
+    const std::string first = relative.begin()->string();
+    return first != kStagingFolder && first != kRecordFile;
+}
+
+std::vector<std::string> entry_files(const nlohmann::json& entry) {
+    std::vector<std::string> files;
+    const auto listed = entry.find("files");
+    if (listed == entry.end() || !listed->is_array()) return files;
+    for (const auto& file : *listed) {
+        if (file.is_string()) files.push_back(file.get<std::string>());
+    }
+    return files;
+}
+
+std::string string_at(const nlohmann::json& object, const char* key) {
+    const auto value = object.find(key);
+    return value != object.end() && value->is_string() ? value->get<std::string>() : std::string();
+}
+
+/// \brief the entry's file_sources: the files it takes from other repos at fixed commits
+nlohmann::json file_sources_of(const nlohmann::json& object) {
+    const auto sources = object.find("file_sources");
+    return sources != object.end() && sources->is_object() ? *sources : nlohmann::json::object();
+}
+
+std::optional<Revision> fetch_revision(const Fetch& fetch, const std::string& repo, const std::string& ref,
+                                       bool use_hf_token, std::string& error) {
+    const auto response = fetch(revision_api_url(repo, ref), use_hf_token);
+    if (response.status != 200) {
+        if (response.status == 0) {
+            error = response.error.empty() ? "no answer from Hugging Face" : response.error;
+            return std::nullopt;
+        }
+        error = "HTTP " + std::to_string(response.status);
+        const auto body = nlohmann::json::parse(response.body, nullptr, /*allow_exceptions=*/false);
+        if (body.is_object()) {
+            if (const auto text = string_at(body, "error"); !text.empty()) error += ": " + text;
+        }
+        if (response.status == 401 || response.status == 403 || response.status == 404) {
+            error += use_hf_token ? " (HF_TOKEN must be a token that can read " + repo + ")"
+                                  : " (a private repo needs \"use_hf_token\": true in its catalog entry)";
+        }
+        return std::nullopt;
+    }
+    try {
+        return parse_revision(response.body);
+    } catch (const std::exception& e) {
+        error = e.what();
+        return std::nullopt;
+    }
+}
+
+std::string short_commit(const std::string& sha) { return sha.substr(0, 8); }
+
+std::string format_size(std::uint64_t bytes) {
+    char text[32];
+    const double value = static_cast<double>(bytes);
+    if (bytes >= (1ull << 30)) std::snprintf(text, sizeof text, "%.2f GB", value / (1ull << 30));
+    else if (bytes >= (1ull << 20)) std::snprintf(text, sizeof text, "%.1f MB", value / (1ull << 20));
+    else std::snprintf(text, sizeof text, "%.1f KB", value / 1024);
+    return text;
+}
+
+/// \brief the paths themselves when there are few, else how many
+std::string name_files(const std::vector<std::string>& files) {
+    if (files.size() > 4) return std::to_string(files.size()) + " files";
+    std::string joined;
+    for (const auto& file : files) joined += (joined.empty() ? "" : ", ") + file;
+    return joined;
+}
+
+/// \brief "changes a, adds b, removes c (1.2 GB)"
+std::string difference(const Check& check) {
+    std::string what;
+    for (const auto& [verb, files] : {std::pair{"changes ", &check.changed}, std::pair{"adds ", &check.added},
+                                      std::pair{"removes ", &check.removed}}) {
+        if (files->empty()) continue;
+        what += (what.empty() ? "" : ", ") + std::string(verb) + name_files(*files);
+    }
+    if (check.download_bytes) what += " (" + format_size(check.download_bytes) + ")";
+    return what;
+}
+
+/// \brief "amd/Repo 478cbec3 (2026-12-16)"
+std::string remote_name(const Check& check) {
+    std::string name = check.source.repo + " " + short_commit(check.remote.sha);
+    if (check.remote.last_modified.size() >= 10) name += " (" + check.remote.last_modified.substr(0, 10) + ")";
+    return name;
+}
+
+bool file_is(const std::filesystem::path& path, const FileInfo& file, const Tools& tools) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error) || error) return false;
+    if (std::filesystem::file_size(path, error) != file.size || error) return false;
+    return file.sha256.empty() ? lower(tools.blob_oid(path)) == file.oid : lower(tools.sha256(path)) == file.sha256;
+}
+
+bool has_size(const std::filesystem::path& path, std::uint64_t size) {
+    std::error_code error;
+    return std::filesystem::is_regular_file(path, error) && !error &&
+           std::filesystem::file_size(path, error) == size && !error;
+}
+
+std::string read_text(const std::filesystem::path& path) {
+    std::ifstream stream(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+}
+
+}  // namespace
+
+std::optional<HfSource> hf_source(const nlohmann::json& entry) {
+    const auto url_field = entry.find("url");
+    if (url_field == entry.end() || !url_field->is_string()) return std::nullopt;
+    std::string_view rest = url_field->get_ref<const std::string&>();
+    if (rest.substr(0, kHub.size()) != kHub) return std::nullopt;
+    rest.remove_prefix(kHub.size());
+    rest = rest.substr(0, rest.find('?'));
+
+    std::vector<std::string> parts;
+    while (!rest.empty()) {
+        const auto slash = rest.find('/');
+        if (const auto part = rest.substr(0, slash); !part.empty()) parts.emplace_back(part);
+        if (slash == std::string_view::npos) break;
+        rest.remove_prefix(slash + 1);
+    }
+    HfSource source;
+    if (parts.size() == 2) {
+        source.ref = kTrackedBranch;
+    } else if (parts.size() == 4 && parts[2] == "resolve") {
+        source.ref = parts[3];
+    } else {
+        return std::nullopt;
+    }
+    source.repo = parts[0] + "/" + parts[1];
+    source.pinned = is_commit(source.ref);
+    if (source.pinned) source.ref = lower(source.ref);
+    return source;
+}
+
+bool tracks_updates(const nlohmann::json& entry) {
+    if (!entry.is_object() || string_at(entry, flm::backend::kBackendKey) != flm::backend::kOgaHipepBackendId) {
+        return false;
+    }
+    const auto local = entry.find("local");
+    if (local != entry.end() && local->is_boolean() && local->get<bool>()) return false;
+    if (entry.contains("base_model") || entry.contains("preferred_source")) return false;
+    return hf_source(entry).has_value();
+}
+
+std::string revision_api_url(const std::string& repo, const std::string& ref) {
+    return std::string(kHub) + "api/models/" + repo + "/revision/" + percent_encode(ref) + "?blobs=true";
+}
+
+std::string file_url(const std::string& repo, const std::string& revision, const std::string& path) {
+    std::string url = std::string(kHub) + repo + "/resolve/" + percent_encode(revision);
+    std::string_view rest = path;
+    while (true) {
+        const auto slash = rest.find('/');
+        url += "/" + percent_encode(rest.substr(0, slash));
+        if (slash == std::string_view::npos) break;
+        rest.remove_prefix(slash + 1);
+    }
+    return url + "?download=true";
+}
+
+bool same_contents(const FileInfo& a, const FileInfo& b) {
+    if (!a.oid.empty() && !b.oid.empty()) return a.oid == b.oid;
+    return !a.sha256.empty() && a.sha256 == b.sha256 && a.size == b.size;
+}
+
+Listing listing_of(const nlohmann::json& records) {
+    Listing listing;
+    if (!records.is_array()) return listing;
+    for (const auto& record : records) {
+        if (!record.is_object()) continue;
+        const std::string path = string_at(record, "path");
+        const auto type = record.find("type");
+        if (!is_model_path(path) || (type != record.end() && *type != "file")) continue;
+        FileInfo file;
+        if (const auto size = record.find("size"); size != record.end() && size->is_number_unsigned()) {
+            file.size = size->get<std::uint64_t>();
+        }
+        file.oid = lower(string_at(record, "oid"));
+        file.sha256 = lower(string_at(record, "sha256"));
+        if (const auto lfs = record.find("lfs"); file.sha256.empty() && lfs != record.end() && lfs->is_object()) {
+            file.sha256 = lower(string_at(*lfs, "oid"));
+        }
+        listing.emplace(path, std::move(file));
+    }
+    return listing;
+}
+
+nlohmann::json records_of(const Listing& listing) {
+    nlohmann::json records = nlohmann::json::array();
+    for (const auto& [path, file] : listing) {
+        nlohmann::json record = {{"path", path}, {"size", file.size}};
+        if (!file.oid.empty()) record["oid"] = file.oid;
+        if (!file.sha256.empty()) record["lfs"] = {{"oid", file.sha256}, {"size", file.size}};
+        records.push_back(std::move(record));
+    }
+    return records;
+}
+
+Revision parse_revision(const std::string& body) {
+    const auto json = nlohmann::json::parse(body, nullptr, /*allow_exceptions=*/false);
+    if (json.is_discarded()) throw std::runtime_error("Hugging Face did not answer with JSON");
+    if (!json.is_object() || !is_commit(string_at(json, "sha")) || !json.contains("siblings") ||
+        !json.at("siblings").is_array()) {
+        throw std::runtime_error("Hugging Face answered without a revision and its files");
+    }
+    Revision revision;
+    revision.sha = lower(string_at(json, "sha"));
+    revision.last_modified = string_at(json, "lastModified");
+    for (const auto& sibling : json.at("siblings")) {
+        if (!sibling.is_object()) continue;
+        const std::string path = string_at(sibling, "rfilename");
+        if (!is_model_path(path)) continue;
+        FileInfo file;
+        file.oid = lower(string_at(sibling, "blobId"));
+        if (const auto size = sibling.find("size"); size != sibling.end() && size->is_number_unsigned()) {
+            file.size = size->get<std::uint64_t>();
+        }
+        if (const auto lfs = sibling.find("lfs"); lfs != sibling.end() && lfs->is_object()) {
+            file.sha256 = lower(string_at(*lfs, "sha256"));
+        }
+        // Without a hash a download cannot be verified, so such a file cannot be installed.
+        if (file.oid.empty() && file.sha256.empty()) {
+            throw std::runtime_error("Hugging Face listed " + path + " without a hash");
+        }
+        revision.files.emplace(path, std::move(file));
+    }
+    return revision;
+}
+
+std::optional<Record> read_record(const std::filesystem::path& model_dir) {
+    std::ifstream stream(model_dir / kRecordFile, std::ios::binary);
+    if (!stream.is_open()) return std::nullopt;
+    const auto json = nlohmann::json::parse(stream, nullptr, /*allow_exceptions=*/false);
+    if (!json.is_object() || string_at(json, "schema") != kRecordSchema) return std::nullopt;
+    Record record;
+    record.repo = string_at(json, "repo");
+    record.revision = lower(string_at(json, "revision"));
+    record.catalog_revision = string_at(json, "catalog_revision");
+    record.files = entry_files(json);
+    record.listing = listing_of(json.value("records", nlohmann::json::array()));
+    record.file_sources = file_sources_of(json);
+    if (record.repo.empty() || !is_commit(record.revision) || record.files.empty()) return std::nullopt;
+    for (const auto& file : record.files) {
+        if (!record.listing.count(file)) return std::nullopt;
+    }
+    return record;
+}
+
+void write_record(const std::filesystem::path& model_dir, const Record& record) {
+    const nlohmann::json json = {
+        {"schema", kRecordSchema},
+        {"repo", record.repo},
+        {"revision", record.revision},
+        {"catalog_revision", record.catalog_revision},
+        {"files", record.files},
+        {"file_sources", record.file_sources.is_object() ? record.file_sources : nlohmann::json::object()},
+        {"records", records_of(record.listing)},
+    };
+    const std::filesystem::path path = model_dir / kRecordFile;
+    const std::filesystem::path part = model_dir / (std::string(kRecordFile) + ".part");
+    {
+        std::ofstream stream(part, std::ios::binary | std::ios::trunc);
+        stream << json.dump(2) << '\n';
+        stream.flush();
+        if (!stream.good()) throw std::runtime_error("could not write " + part.string());
+    }
+    std::error_code error;
+    std::filesystem::rename(part, path, error);
+    if (error) throw std::runtime_error("could not write " + path.string() + ": " + error.message());
+}
+
+bool overrides_catalog(const Record& record, const nlohmann::json& entry) {
+    const auto source = hf_source(entry);
+    if (!source || record.repo != source->repo || record.catalog_revision != source->ref) return false;
+    // The files other repos supply were verified against the commits the catalog named then.
+    if (record.file_sources != file_sources_of(entry)) return false;
+    const auto required = entry_files(entry);
+    return std::all_of(required.begin(), required.end(), [&](const std::string& file) {
+        return std::find(record.files.begin(), record.files.end(), file) != record.files.end();
+    });
+}
+
+nlohmann::json with_record(nlohmann::json entry, const Record& record) {
+    entry["url"] = std::string(kHub) + record.repo + "/resolve/" + record.revision;
+    entry["files"] = record.files;
+    entry["file_records"] = records_of(record.listing);
+    return entry;
+}
+
+std::optional<Version> parse_version(std::string_view text) {
+    Version version;
+    for (auto* component : {&version.major, &version.minor, &version.patch}) {
+        const auto dot = text.find('.');
+        const auto part = text.substr(0, dot);
+        const bool last = component == &version.patch;
+        if (part.empty() || last != (dot == std::string_view::npos)) return std::nullopt;
+        const auto [end, error] = std::from_chars(part.data(), part.data() + part.size(), *component);
+        if (error != std::errc{} || end != part.data() + part.size()) return std::nullopt;
+        if (!last) text.remove_prefix(dot + 1);
+    }
+    return version;
+}
+
+std::string version_text(Version version) {
+    return std::to_string(version.major) + "." + std::to_string(version.minor) + "." +
+           std::to_string(version.patch);
+}
+
+std::optional<Version> hipep_minimum(const std::string& body) {
+    // The same reading as the oga-hipep backend's at load (ReadHipEpMinimum).
+    const auto json = nlohmann::json::parse(body, nullptr, /*allow_exceptions=*/false);
+    if (!json.is_object()) throw std::runtime_error("it is not a JSON object");
+    const auto schema = json.find("schema_version");
+    if (schema == json.end() || !schema->is_number_integer() || *schema != 1) {
+        throw std::runtime_error("expected schema_version 1");
+    }
+    const auto runtimes = json.find("runtimes");
+    if (runtimes == json.end() || !runtimes->is_object()) throw std::runtime_error("expected a runtimes object");
+    const auto hipep = runtimes->find("hip-ep");
+    if (hipep == runtimes->end()) return std::nullopt;
+    const auto version = hipep->is_object() ? parse_version(string_at(*hipep, "min_version")) : std::nullopt;
+    if (!version) throw std::runtime_error("hip-ep min_version must be a major.minor.patch string");
+    return version;
+}
+
+Check check(const std::string& tag, const nlohmann::json& entry, const nlohmann::json& catalog_records,
+            const std::filesystem::path& model_dir, std::optional<Version> hipep, const Fetch& fetch) {
+    Check out;
+    out.tag = tag;
+    out.hipep = hipep;
+    const auto source = hf_source(entry);
+    if (!source) {
+        out.note = "its files do not come from a Hugging Face repo";
+        return out;
+    }
+    out.source = *source;
+    const auto token = entry.find("use_hf_token");
+    out.use_hf_token = token != entry.end() && token->is_boolean() && token->get<bool>();
+
+    // What is installed: the record's revision, or else the one the catalog names.
+    Listing installed;
+    const std::vector<std::string> required = entry_files(entry);
+    if (const auto record = read_record(model_dir); record && record->repo == source->repo) {
+        out.recorded = true;
+        out.installed_revision = record->revision;
+        out.installed_files = record->files;
+        installed = record->listing;
+    } else {
+        if (source->pinned) out.installed_revision = source->ref;
+        out.installed_files = required;
+        installed = listing_of(catalog_records);
+    }
+    // The files another repo supplies at a fixed commit are not this repo's to change.
+    out.file_sources = file_sources_of(entry);
+    for (const auto& path : out.installed_files) {
+        if (!out.file_sources.contains(path)) continue;
+        const auto known = installed.find(path);
+        if (known == installed.end()) {
+            out.note = "nothing says which " + path + " is installed";
+            return out;
+        }
+        out.foreign.emplace(path, known->second);
+    }
+
+    std::string error;
+    auto head = fetch_revision(fetch, source->repo, source->pinned ? kTrackedBranch : source->ref,
+                               out.use_hf_token, error);
+    if (!head) {
+        out.note = error;
+        return out;
+    }
+    out.remote = std::move(*head);
+    out.status = Status::UpToDate;
+    if (out.remote.sha == out.installed_revision) return out;
+
+    const std::set<std::string> on_disk(out.installed_files.begin(), out.installed_files.end());
+    for (const auto& [path, file] : out.remote.files) {
+        if (is_documentation(path) || out.file_sources.contains(path)) continue;
+        const auto known = installed.find(path);
+        const bool is_installed = on_disk.count(path) != 0;
+        if (known != installed.end()) {
+            // A file the installed revision has too and that was left out when it was
+            // installed is one FastFlowLM does not load: it stays out, changed or not.
+            if (!is_installed || same_contents(known->second, file)) continue;
+        }
+        (is_installed ? out.changed : out.added).push_back(path);
+        out.download_bytes += file.size;
+    }
+    std::vector<std::string> lost;
+    for (const auto& path : out.installed_files) {
+        if (out.remote.files.count(path) || out.foreign.count(path)) continue;
+        const bool needed = std::find(required.begin(), required.end(), path) != required.end();
+        (needed ? lost : out.removed).push_back(path);
+    }
+    if (out.changed.empty() && out.added.empty() && out.removed.empty() && lost.empty()) return out;
+
+    const std::string newer = "newer files on Hugging Face (" + remote_name(out) + ") ";
+    if (!lost.empty()) {
+        out.note = newer + "have no " + name_files(lost) + ", which this FastFlowLM loads";
+        return out;
+    }
+    if (out.remote.files.count(kRuntimeCompatibilityFile)) {
+        const auto response =
+            fetch(file_url(source->repo, out.remote.sha, kRuntimeCompatibilityFile), out.use_hf_token);
+        if (response.status != 200) {
+            out.status = Status::Unknown;
+            out.note = std::string("could not read ") + kRuntimeCompatibilityFile + " of " + remote_name(out) + ": " +
+                       (response.status ? "HTTP " + std::to_string(response.status)
+                                        : response.error.empty() ? "no answer from Hugging Face" : response.error);
+            return out;
+        }
+        try {
+            out.required_hipep = hipep_minimum(response.body);
+        } catch (const std::exception& e) {
+            out.note = newer + "cannot be loaded: " + kRuntimeCompatibilityFile + ": " + e.what();
+            return out;
+        }
+        if (out.required_hipep && (!hipep || *hipep < *out.required_hipep)) {
+            out.note = newer + "need hip-ep " + version_text(*out.required_hipep) + " or later; this FastFlowLM " +
+                       (hipep ? "runs hip-ep " + version_text(*hipep) : "has no hip-ep runtime");
+            return out;
+        }
+    }
+    out.status = Status::UpdateAvailable;
+    return out;
+}
+
+const char* status_name(Status status) {
+    switch (status) {
+        case Status::UpToDate: return "up_to_date";
+        case Status::UpdateAvailable: return "update_available";
+        case Status::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+nlohmann::json to_json(const Check& check) {
+    const auto or_null = [](const std::string& text) {
+        return text.empty() ? nlohmann::json(nullptr) : nlohmann::json(text);
+    };
+    const auto version = [](const std::optional<Version>& value) {
+        return value ? nlohmann::json(version_text(*value)) : nlohmann::json(nullptr);
+    };
+    nlohmann::json out = {
+        {"status", status_name(check.status)},
+        {"note", or_null(check.note)},
+        {"repo", or_null(check.source.repo)},
+        {"installed_revision", or_null(check.installed_revision)},
+        {"recorded", check.recorded},
+        {"remote_revision", or_null(check.remote.sha)},
+        {"last_modified", or_null(check.remote.last_modified)},
+        {"changed", check.changed},
+        {"added", check.added},
+        {"removed", check.removed},
+        {"download_bytes", check.download_bytes},
+        {"required_hipep", version(check.required_hipep)},
+        {"hipep", version(check.hipep)},
+    };
+    if (check.status == Status::UpdateAvailable) out["command"] = "flm pull " + check.tag + " --update";
+    return out;
+}
+
+std::string describe(const Check& check, bool with_command) {
+    switch (check.status) {
+        case Status::UpToDate:
+            if (!check.note.empty()) return "up to date: " + check.note;
+            return "up to date (" + check.source.repo + " " +
+                   short_commit(check.installed_revision.empty() ? check.remote.sha : check.installed_revision) + ")";
+        case Status::UpdateAvailable: {
+            std::string text = "update available: " + remote_name(check) + " " + difference(check);
+            if (check.required_hipep) text += ", for hip-ep " + version_text(*check.required_hipep) + " or later";
+            return with_command ? text + "; run `flm pull " + check.tag + " --update`" : text;
+        }
+        case Status::Unknown:
+            return "not checked: " + check.note;
+    }
+    return {};
+}
+
+Applied apply(const Check& check, const std::filesystem::path& model_dir, bool force, const Tools& tools) {
+    Applied applied;
+    if (check.status != Status::UpdateAvailable) {
+        applied.error = "there is no update to apply";
+        return applied;
+    }
+    const Listing& head = check.remote.files;
+    const auto log = [&](const std::string& text) {
+        if (tools.log) tools.log(text);
+    };
+
+    // The files the model has afterwards, and the ones of them to fetch.
+    std::set<std::string> target;
+    for (const auto& path : check.installed_files) {
+        if (head.count(path) && !check.foreign.count(path)) target.insert(path);
+    }
+    target.insert(check.changed.begin(), check.changed.end());
+    target.insert(check.added.begin(), check.added.end());
+    std::set<std::string> wanted = target;
+    if (!force) {
+        std::set<std::string> differs(check.changed.begin(), check.changed.end());
+        differs.insert(check.added.begin(), check.added.end());
+        // Without a record nothing says what was installed, so the files that stay are hashed once.
+        if (!check.recorded) {
+            log("Verifying the installed files against " + check.source.repo + " " + short_commit(check.remote.sha) + "...");
+        }
+        // A file an interrupted update already put in place is not fetched again.
+        std::erase_if(wanted, [&](const std::string& path) {
+            if (check.recorded && !differs.count(path)) return true;
+            return file_is(model_dir / path, head.at(path), tools);
+        });
+    }
+
+    // Staged files of another revision are of no use.
+    const std::filesystem::path stage = model_dir / kStagingFolder;
+    const std::filesystem::path staged_files = stage / "files";
+    std::error_code error;
+    if (std::filesystem::exists(stage, error) && read_text(stage / "revision") != check.remote.sha) {
+        std::filesystem::remove_all(stage, error);
+    }
+    std::filesystem::create_directories(staged_files, error);
+    {
+        std::ofstream marker(stage / "revision", std::ios::binary | std::ios::trunc);
+        marker << check.remote.sha;
+        if (error || !marker.good()) {
+            applied.error = "could not create " + stage.string();
+            return applied;
+        }
+    }
+
+    nlohmann::json downloads = nlohmann::json::array();
+    std::uint64_t bytes = 0;
+    for (const auto& path : wanted) {
+        const FileInfo& file = head.at(path);
+        // A file under its own name there was downloaded and verified by an earlier run.
+        if (has_size(staged_files / path, file.size)) continue;
+        const bool lfs = !file.sha256.empty();
+        downloads.push_back({
+            {"file", path},
+            {"size", static_cast<float>(file.size) / 1024 / 1024},
+            {"expected_size", file.size},
+            {"url", file_url(check.source.repo, check.remote.sha, path)},
+            {"localpath", (staged_files / path).string()},
+            {"oid", lfs ? file.sha256 : file.oid},
+            {"is_lfs", lfs},
+            {"hash_algorithm", lfs ? "sha256" : "git_blob_sha1"},
+            {"use_hf_token", check.use_hf_token},
+        });
+        bytes += file.size;
+    }
+    if (tools.free_space && bytes) {
+        const std::uintmax_t available = tools.free_space(model_dir);
+        if (bytes + kSpaceMargin > available) {
+            applied.error = "the update needs " + format_size(bytes + kSpaceMargin) + " free in " + model_dir.string() +
+                            " beside the installed files, and " + format_size(available) + " is free";
+            return applied;
+        }
+    }
+    log("Updating to " + remote_name(check) + ": " + std::to_string(wanted.size()) + " file(s), " +
+        format_size(bytes) + " to download");
+    if (!downloads.empty() && (!tools.download || !tools.download(downloads))) {
+        applied.error = "the download failed, so the installed files are as they were; run the command again to resume";
+        return applied;
+    }
+
+    // Largest first: the weights are the files a running flm holds open, so a model in
+    // use is refused before any file was replaced.
+    std::vector<std::string> order(wanted.begin(), wanted.end());
+    std::stable_sort(order.begin(), order.end(), [&](const std::string& a, const std::string& b) {
+        return head.at(a).size > head.at(b).size;
+    });
+    for (const auto& path : order) {
+        const std::filesystem::path destination = model_dir / path;
+        std::filesystem::create_directories(destination.parent_path(), error);
+        std::filesystem::rename(staged_files / path, destination, error);
+        if (error) {
+            applied.error = "could not replace " + destination.string() + ": " + error.message() +
+                            " (if a running flm uses the model, stop it; then run the command again)";
+            return applied;
+        }
+        applied.fetched.push_back(path);
+    }
+    for (const auto& path : check.removed) std::filesystem::remove(model_dir / path, error);
+
+    // The record: this revision's files, and the ones another repo supplies as they were.
+    std::set<std::string> files = target;
+    Listing listing = head;
+    for (const auto& [path, file] : check.foreign) {
+        files.insert(path);
+        listing[path] = file;
+    }
+    try {
+        write_record(model_dir, {check.source.repo, check.remote.sha, check.source.ref,
+                                 std::vector<std::string>(files.begin(), files.end()), std::move(listing),
+                                 check.file_sources});
+    } catch (const std::exception& e) {
+        applied.error = e.what();
+        return applied;
+    }
+    std::filesystem::remove_all(stage, error);
+    applied.ok = true;
+    return applied;
+}
+
+}  // namespace flm::model_update

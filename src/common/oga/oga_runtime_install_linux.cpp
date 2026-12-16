@@ -739,6 +739,11 @@ HipEpUsageLock AcquireHipEpUsageLock(const std::filesystem::path& package_bin) {
     return AcquireHipEpUsageLockForTest(package_bin, {});
 }
 
+std::string BuiltInHipEpVersion() {
+    const HipEpRuntimeRelease& release = BuiltInRelease();
+    return release.minimum_ep_version ? VersionText(*release.minimum_ep_version) : release.version;
+}
+
 Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<FileVersion> model_minimum) {
     return EnsureWith(environment, ResolveHooks({}), model_minimum);
 }

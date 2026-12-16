@@ -64,6 +64,15 @@ std::string huggingface_token();
 // or for a non-HTTP URL, a transfer that succeeds.
 bool url_accessible(const std::string& url, bool use_hf_token = false);
 
+struct HttpResponse {
+    long status = 0;    // 0 when no HTTP answer came
+    std::string body;
+    std::string error;  // why the transfer failed, when status is 0
+};
+
+// GET url into memory, following redirects; any HTTP status is returned, not only 2xx.
+HttpResponse http_get(const std::string& url, bool use_hf_token = false);
+
 // Download multiple files with progress tracking
 bool download_multiple_files(const nlohmann::json downloads,
                            std::function<void(size_t, size_t)> progress_cb = nullptr);

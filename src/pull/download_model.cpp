@@ -279,6 +279,38 @@ bool url_accessible(const std::string& url, bool use_hf_token) {
     return result == CURLE_OK && (status == 0 || (status >= 200 && status < 400));
 }
 
+HttpResponse http_get(const std::string& url, bool use_hf_token) {
+    HttpResponse response;
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        response.error = "Failed to initialize CURL";
+        return response;
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_data_to_string);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    apply_tls(curl, tls_settings());
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "FastFlowLM/1.0");
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_slist* headers = use_hf_token ? apply_huggingface_auth(curl, url) : nullptr;
+
+    const CURLcode result = curl_easy_perform(curl);
+    if (result == CURLE_OK) {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response.status);
+    } else {
+        response.error = curl_easy_strerror(result);
+        if (is_tls_error(static_cast<int>(result))) {
+            static std::once_flag hinted;
+            std::call_once(hinted, [] { std::cerr << tls_failure_hint() << std::endl; });
+        }
+    }
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return response;
+}
+
 // A model file can be tens of GB, which a slow link takes hours to fetch: a
 // transfer fails when it stalls (below kStallBytesPerSecond for kStallSeconds),
 // never for taking long. A total CURLOPT_TIMEOUT cut a steady 2.5 MB/s

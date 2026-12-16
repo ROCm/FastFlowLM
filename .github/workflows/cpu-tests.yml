@@ -377,6 +377,23 @@ jobs:
           cmake --build build-model-config-tolerance -j"$(nproc)"
           ctest --test-dir build-model-config-tolerance --output-on-failure
 
+  # oga-hipep model updates (`flm list --check-updates`, `flm pull <tag> --update`): newer files of a model's
+  # Hugging Face repo are offered only when they differ from the installed ones and their runtime_compatibility.json
+  # asks for no newer hip-ep than this FastFlowLM runs; only the differing files are fetched, staged, then swapped
+  # in. The Hub and the downloads are fakes. CPU only.
+  model-update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the model update test
+        run: |
+          cmake -S src/test/model_update -B build-model-update -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-model-update -j"$(nproc)"
+          ctest --test-dir build-model-update --output-on-failure
+
   # Local OGA model folders (--model-dir/--family): the catalog entry built from an OGA package folder, its tag, the
   # refusal messages, and model_list taking the entry. CPU only; the real-package check is opt-in by env.
   local-model-oga:

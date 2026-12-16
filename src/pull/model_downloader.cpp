@@ -240,7 +240,7 @@ ModelDownloader::ModelStatus ModelDownloader::is_model_downloaded(const std::str
 
 /// \brief Readiness of one tag's own folder (never looks through base_model)
 ModelDownloader::ModelStatus ModelDownloader::own_model_status(const std::string& model_tag, bool sub_process_mode, bool fast_check) {
-    const auto [new_model_tag, model_info] = supported_models.get_model_info(model_tag);
+    const auto [new_model_tag, model_info] = installed_info(model_tag);
     const bool strict_integrity = uses_pinned_upstream_integrity(model_info);
     auto missing_files = get_missing_files(new_model_tag);
     bool is_config_file_missing = std::find(missing_files.begin(), missing_files.end(), "config.json") != missing_files.end();
@@ -270,7 +270,7 @@ ModelDownloader::ModelStatus ModelDownloader::own_model_status(const std::string
 /// \param model_tag the model tag
 /// \return true if the model is compatible, false otherwise
 ModelDownloader::ModelStatus ModelDownloader::check_model_compatibility(const std::string& model_tag, bool sub_process_mode) {
-    auto [new_model_tag, model_info] = supported_models.get_model_info(model_tag);
+    auto [new_model_tag, model_info] = installed_info(model_tag);
     std::string flm_min_version = model_info["flm_min_version"];
     // The pinned Microsoft frontend config is upstream-native and intentionally
     // has no FLM version. Its catalog contract supplies the compatibility floor.
@@ -366,7 +366,7 @@ std::string ModelDownloader::preview_pull(const std::string& model_tag, bool use
     const auto preview_package = [&](const std::string& tag, bool force) {
         SourceChoiceReset reset{supported_models, tag};
         choose_pull_source(tag, use_modelscope, force, /*offline=*/true);
-        const auto [resolved, info] = supported_models.get_model_info(tag);
+        const auto [resolved, info] = installed_info(tag);
         const auto path = supported_models.get_model_path(resolved);
         const auto status = own_model_status(resolved, /*sub_process_mode=*/true, /*fast_check=*/true);
         plan << resolved << ":\n";
@@ -411,7 +411,7 @@ std::string ModelDownloader::preview_pull(const std::string& model_tag, bool use
 }
 
 bool ModelDownloader::pull_own_model(const std::string& model_tag, bool use_modelscope, bool force_redownload) {
-    if (const auto [local_tag, local_info] = supported_models.get_model_info(model_tag);
+    if (const auto [local_tag, local_info] = installed_info(model_tag);
         is_local_model(local_info)) {
         header_print("ERROR", local_tag + " is a model folder (--model-dir); it is never downloaded. "
                               "Missing files must be added to " + local_info.at("name").get<std::string>());
@@ -423,7 +423,7 @@ bool ModelDownloader::pull_own_model(const std::string& model_tag, bool use_mode
         choose_pull_source(model_tag, use_modelscope, force_redownload);
 
         // Get model info
-        auto [new_model_tag, model_info] = supported_models.get_model_info(model_tag);
+        auto [new_model_tag, model_info] = installed_info(model_tag);
         std::string model_name = model_info["name"];
         std::string model_server = use_modelscope ? "ModelScope" : "HuggingFace";
         if (use_modelscope && model_info.contains("file_sources")) {
@@ -440,6 +440,7 @@ bool ModelDownloader::pull_own_model(const std::string& model_tag, bool use_mode
             case ModelStatus::Ready:
                 if (!force_redownload) {
                     header_print("FLM", "Model already downloaded. Use --force to re-download.");
+                    record_catalog_revision(new_model_tag);
                     return true;
                 }
                 break;
@@ -515,6 +516,7 @@ bool ModelDownloader::pull_own_model(const std::string& model_tag, bool use_mode
                  verify_and_clean_files(new_model_tag, use_modelscope));
             if (verified) {
                 header_print("FLM", "All files verified successfully.");
+                record_catalog_revision(new_model_tag);
             } else {
                 header_print("WARNING", "Some files are missing or failed verification after download.");
             }
@@ -586,7 +588,7 @@ std::vector<std::string> ModelDownloader::get_missing_files(const std::string& m
     std::vector<std::string> missing_files;
 
     try {
-        auto [new_model_tag, model_info] = supported_models.get_model_info(model_tag);
+        auto [new_model_tag, model_info] = installed_info(model_tag);
         std::string model_name = model_info["name"];
         std::string model_path = supported_models.get_model_path(new_model_tag);
         std::vector<std::string> model_files = model_info["files"];
@@ -615,7 +617,7 @@ std::vector<std::string> ModelDownloader::get_present_files(const std::string& m
     std::vector<std::string> present_files;
     
     try {
-        auto [new_model_tag, model_info] = supported_models.get_model_info(model_tag);
+        auto [new_model_tag, model_info] = installed_info(model_tag);
         std::string model_name = model_info["name"];
         std::string model_path = supported_models.get_model_path(new_model_tag);
         std::vector<std::string> model_files = model_info["files"];
@@ -674,7 +676,7 @@ std::pair<nlohmann::json, float> ModelDownloader::build_download_list(
     nlohmann::json downloads = nlohmann::json::array();
     float sum_file_size = 0;
 
-    auto [new_model_tag, model_info] = supported_models.get_model_info(model_tag);
+    auto [new_model_tag, model_info] = installed_info(model_tag);
     const std::vector<std::string> model_files = model_info.at("files");
     const std::string model_path = supported_models.get_model_path(new_model_tag);
     std::filesystem::create_directories(model_path);
@@ -713,7 +715,7 @@ bool ModelDownloader::remove_model(const std::string& model_tag, bool sub_proces
         // Check if model exists in supported models by trying to get its info
         nlohmann::json model_info;
         try {
-            model_info = supported_models.get_model_info(model_tag).second;
+            model_info = installed_info(model_tag).second;
         } catch (const std::exception& e) {
             header_print("ERROR", "Model not found: " + model_tag);
             model_not_found(model_tag);
@@ -771,6 +773,8 @@ bool ModelDownloader::remove_model(const std::string& model_tag, bool sub_proces
             }
             std::filesystem::remove_all(path);
         }
+        // and what an interrupted `flm pull --update` left staged
+        std::filesystem::remove_all(std::filesystem::path(model_path) / flm::model_update::kStagingFolder);
         
         // Remove the model directory itself
         if (std::filesystem::remove(model_path)) {
@@ -802,6 +806,115 @@ bool ModelDownloader::check_model(const std::string& model_tag, bool use_modelsc
     return check_own_model(model_tag, use_modelscope, sub_process_mode);
 }
 
+/// \brief The catalog entry as the files on disk are
+/// \note Only an oga-hipep model has a record, and only a pull writes one, so every
+///       other entry is the catalog's.
+std::pair<std::string, nlohmann::json> ModelDownloader::installed_info(const std::string& model_tag) {
+    auto resolved = supported_models.get_model_info(model_tag);
+    if (!flm::model_update::tracks_updates(resolved.second)) return resolved;
+    const auto record = flm::model_update::read_record(supported_models.get_model_path(resolved.first));
+    if (record && flm::model_update::overrides_catalog(*record, resolved.second)) {
+        resolved.second = flm::model_update::with_record(std::move(resolved.second), *record);
+    }
+    return resolved;
+}
+
+/// \brief Record that the files on disk are the revision the catalog names
+/// \note Called once a pull has verified them against the catalog's hashes. A record of
+///       another revision is replaced: either its repo is no longer the entry's, or a
+///       FastFlowLM release pinned another commit and this pull just installed it.
+void ModelDownloader::record_catalog_revision(const std::string& model_tag) {
+    namespace update = flm::model_update;
+    try {
+        const auto [tag, entry] = supported_models.get_model_info(model_tag);
+        if (!update::tracks_updates(entry)) return;
+        const auto source = update::hf_source(entry);
+        if (!source || !source->pinned) return;  // a branch names no revision to record
+        const std::filesystem::path model_dir = supported_models.get_model_path(tag);
+        const std::vector<std::string> files = entry.at("files");
+        if (const auto old = update::read_record(model_dir)) {
+            if (update::overrides_catalog(*old, entry)) return;
+            // Files only the replaced revision had are not the catalog's.
+            for (const auto& file : old->files) {
+                if (std::find(files.begin(), files.end(), file) != files.end()) continue;
+                std::error_code ignored;
+                std::filesystem::remove(model_dir / file, ignored);
+            }
+        }
+        update::write_record(model_dir, {source->repo, source->ref, source->ref, files,
+                                         update::listing_of(load_model_file_records(entry, tag)),
+                                         entry.value("file_sources", nlohmann::json::object())});
+    } catch (const std::exception& e) {
+        header_print("WARNING", "Could not record the installed revision of " + model_tag + ": " + e.what());
+    }
+}
+
+flm::model_update::Check ModelDownloader::check_update(const std::string& model_tag,
+                                                       const flm::model_update::Fetch& fetch) {
+    const auto [tag, entry] = supported_models.get_model_info(model_tag);
+    return flm::model_update::check(tag, entry, load_model_file_records(entry, tag),
+                                    supported_models.get_model_path(tag), hipep_runtime, fetch);
+}
+
+bool ModelDownloader::update_model(const std::string& model_tag, bool force_redownload,
+                                   const flm::model_update::Fetch& fetch) {
+    namespace update = flm::model_update;
+    try {
+        const auto [tag, entry] = supported_models.get_model_info(model_tag);
+        if (!update::tracks_updates(entry)) {
+            header_print("ERROR", tag + " is not an oga-hipep model from a Hugging Face repo, and --update follows "
+                                        "the newer files of those only. Use `flm pull " + tag + "`.");
+            return false;
+        }
+        switch (own_model_status(tag, /*sub_process_mode=*/true, /*fast_check=*/true)) {
+            case ModelStatus::Ready:
+                break;
+            case ModelStatus::Incompatible:
+                header_print("ERROR", "Model is incompatible with this version of FastFlowLM: " + tag);
+                return false;
+            case ModelStatus::Missing:
+            case ModelStatus::Outdated:
+                header_print("FLM", tag + " is not installed: pulling the revision this FastFlowLM uses first.");
+                if (!pull_own_model(tag, false, false)) return false;
+                break;
+        }
+
+        const update::Check check = check_update(tag, fetch);
+        header_print("FLM", tag + ": " + update::describe(check, /*with_command=*/false));
+        if (check.status == update::Status::Unknown) return false;
+        if (check.status == update::Status::UpToDate) return true;
+
+        update::Tools tools;
+        tools.download = [this](const nlohmann::json& downloads) {
+            return download_utils::download_multiple_files(downloads, get_progress_callback());
+        };
+        tools.sha256 = [](const std::filesystem::path& path) {
+            return download_utils::calculate_file_sha256(path.string());
+        };
+        tools.blob_oid = [](const std::filesystem::path& path) {
+            return download_utils::calculate_git_blob_oid(path.string());
+        };
+        tools.log = [](const std::string& text) { header_print("FLM", text); };
+        tools.free_space = [](const std::filesystem::path& path) {
+            std::error_code error;
+            const auto space = std::filesystem::space(path, error);
+            return error ? std::numeric_limits<std::uintmax_t>::max() : space.available;
+        };
+        const update::Applied applied =
+            update::apply(check, supported_models.get_model_path(tag), force_redownload, tools);
+        if (!applied.ok) {
+            header_print("ERROR", "Update of " + tag + " failed: " + applied.error);
+            return false;
+        }
+        header_print("FLM", tag + " is now " + check.source.repo + " " + check.remote.sha.substr(0, 8) + " (" +
+                                std::to_string(applied.fetched.size()) + " file(s) replaced or added).");
+        return true;
+    } catch (const std::exception& e) {
+        header_print("ERROR", "Exception during update: " + std::string(e.what()));
+        return false;
+    }
+}
+
 /// \brief Tags that need this one as their base_model and have files on disk
 std::vector<std::string> ModelDownloader::installed_dependants(const std::string& model_tag) {
     std::vector<std::string> out;
@@ -813,7 +926,7 @@ std::vector<std::string> ModelDownloader::installed_dependants(const std::string
 }
 
 bool ModelDownloader::check_own_model(const std::string& model_tag, bool use_modelscope, bool sub_process_mode) {
-    auto [new_model_tag, model_info] = supported_models.get_model_info(model_tag);
+    auto [new_model_tag, model_info] = installed_info(model_tag);
     if (use_modelscope && model_info.contains("file_sources")) {
         try {
             resolve_file_source(
@@ -859,7 +972,7 @@ bool ModelDownloader::check_own_model(const std::string& model_tag, bool use_mod
 bool ModelDownloader::verify_and_clean_files(const std::string& model_tag, bool use_modelscope, bool sub_process_mode) {
     bool any_error = false;
     try {
-        auto [new_model_tag, model_info] = supported_models.get_model_info(model_tag);
+        auto [new_model_tag, model_info] = installed_info(model_tag);
         if (is_local_model(model_info)) {
             // This pass deletes the files that fail their hash; there is no hash to fail here.
             header_print("ERROR", new_model_tag + " is a model folder (--model-dir); its files are never verified or deleted");

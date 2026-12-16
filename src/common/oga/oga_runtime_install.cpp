@@ -674,6 +674,11 @@ Package EnsureHipEpPackageForTest(const PackageEnvironment& environment, const H
     }
 }
 
+std::string BuiltInHipEpVersion() {
+    const HipEpRuntimeRelease& release = BuiltInRelease();
+    return release.minimum_ep_version ? VersionText(*release.minimum_ep_version) : release.version;
+}
+
 Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<FileVersion> model_minimum) {
     // Warn once per process about the obsolete environment variable.
     static std::atomic<bool> warned{false};

@@ -96,6 +96,25 @@ flm pull llama3.2:3b --force
 > `flm pull` downloads the base package first (from the same source, `--modelscope` included), `flm list` marks such a tag
 > "(requires ...)", and it is ready only when both packages are.
 
+#### ⬆️ Update an `-oga-hipep` Model
+
+Each `-oga-hipep` model is a Hugging Face repo that can get newer files between FastFlowLM releases. A plain `flm pull`
+installs the revision this FastFlowLM was released with, and `flm run` / `flm serve` never change an installed model.
+To move an installed model to the newest files of its repo:
+
+```shell
+flm pull qwen3.5-oga-hipep:9b --update
+```
+
+- Only the files that differ are downloaded (`--force` downloads all of them). They are verified in a `.flm-update`
+  folder inside the model folder and replace the installed files once all of them are there, so an interrupted update
+  leaves the model as it was and the same command resumes it. It needs free disk space for the files it downloads.
+- Newer files are used only if this FastFlowLM can run them: when the repo has a `runtime_compatibility.json`, its
+  hip-ep `min_version` must not be above the hip-ep version this FastFlowLM runs. Otherwise the model counts as up to date.
+- The installed revision is recorded in `.flm-model-revision.json` in the model folder; later pulls and checks verify
+  the files against it. A FastFlowLM release that names another revision of the repo is followed by the next `flm pull`.
+- Stop any `flm run` / `flm serve` that uses the model first. `flm list --check-updates` shows whether there is an update.
+
 #### 📁 Default Model Storage Location
 
 | Platform | Default Path |
@@ -173,6 +192,25 @@ flm list --filter installed --quiet
 # Only models not yet installed
 flm list --filter not-installed --quiet
 ```
+
+Check installed `-oga-hipep` models for newer files on Hugging Face (asks Hugging Face, downloads nothing):
+
+```shell
+# Every installed -oga-hipep model
+flm list --check-updates
+
+# One model
+flm list --check-updates qwen3.5-oga-hipep:9b
+```
+
+| Icon | Meaning |
+|------|---------|
+| ✅ | Up to date: the repo has nothing newer, or its newer files need a newer hip-ep than this FastFlowLM runs (the line says so) |
+| ⬆️ | Update available: run `flm pull <model_tag> --update` |
+| ❔ | Not checked: Hugging Face could not be reached, or the repo needs a token |
+
+With `--json` each model has an `update` object (`status`: `up_to_date`, `update_available` or `unknown`, plus the
+installed and remote revisions and the changed, added and removed files).
 
 ---
 

@@ -54,10 +54,12 @@ struct program_args_t {
 
     // for list command
     std::string list_filter = "all";
+    bool check_updates = false; // --check-updates: compare installed oga-hipep models with their Hugging Face repos
 
     // for pull command
     bool force_redownload = false;
     bool dry_run = false;
+    bool update = false; // --update: move an oga-hipep model to the newest files of its Hugging Face repo
     
     // for download related command
     bool modelscope = false;
