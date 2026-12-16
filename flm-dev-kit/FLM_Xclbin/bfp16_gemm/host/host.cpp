@@ -104,7 +104,7 @@ static void encode_block_f32(uint8_t* out, const float* v) {
 static float decode_lane(const uint8_t* blk, int i) { return std::ldexp((float)(int8_t)blk[1 + i], (int)blk[0] - 133); }
 
 int main(int argc, char** argv) {
-    uint32_t M, K, N, act, glu, iters, seed, xcache, reuse, stream, hybrid;
+    uint32_t M, K, N, act, glu, iters, seed, xcache, reuse, stream, hybrid, ytile, ydual;
     std::string xclbin;
     po::options_description desc("bfp16 GEMM test");
     desc.add_options()("help,h", "help")
@@ -115,6 +115,8 @@ int main(int argc, char** argv) {
         ("N", po::value<uint32_t>(&N)->default_value(1024), "output columns, multiple of 1024")
         ("act", po::value<uint32_t>(&act)->default_value(0), "0 none, 1 GELU, 2 SwiGLU to bfp16 (needs --glu 1)")
         ("glu", po::value<uint32_t>(&glu)->default_value(0), "1: the xclbin is the GLU=1 build (host-programmed y out)")
+        ("ytile", po::value<uint32_t>(&ytile)->default_value(0), "act 0 / 1: 1 writes y tiled per column (call_t::y_tiled)")
+        ("ydual", po::value<uint32_t>(&ydual)->default_value(0), "GLU=1 build: 1 sends y on two memtile / shim channels")
         ("iters", po::value<uint32_t>(&iters)->default_value(1), "timed calls")
         ("seed", po::value<uint32_t>(&seed)->default_value(0), "rng seed")
         ("xcache", po::value<uint32_t>(&xcache)->default_value(1), "x read cache hint: 0 no, 1 normal, 2 aggressive")
@@ -129,6 +131,8 @@ int main(int argc, char** argv) {
     call.stream = stream != 0;
     call.hybrid = hybrid != 0;
     call.host_y_out = glu != 0;
+    call.y_tiled = ytile != 0;
+    call.y_dual = ydual != 0;
     const bool gx = act == 4, to_x = act == 2 || gx;   // act 2 / 4: y is the bfp16 x of a next product
     const uint32_t H = gx ? N : N / 2;   // its K
     if (to_x) call.ldx = H / 128 * bfp16_gemm::X_BLOCK_WORDS;
@@ -290,7 +294,7 @@ int main(int argc, char** argv) {
         for (uint32_t n = 0; n < N; n++) {
             float ref = bf16r(dot(r, n) + bf16_to_f32(bias[n]));
             if (act == 1) ref = gelu_bf16(ref);
-            const uint16_t gb = by.data()[(size_t)r * N + n];
+            const uint16_t gb = by.data()[ytile ? ((size_t)(n / 128) * m_pad + r) * 128 + n % 128 : (size_t)r * N + n];
             if ((gb & 0x7FFF) > 0x7F80) { nan++; continue; }   // bit test: -ffast-math drops isnan
             const float got = bf16_to_f32(gb);
             const double e = std::fabs((double)got - ref);

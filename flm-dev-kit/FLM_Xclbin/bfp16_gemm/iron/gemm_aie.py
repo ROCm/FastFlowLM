@@ -72,6 +72,8 @@ def flow_arch(glu=False):
                 for i in range(total_rows):
                     connect_dma(CT[i][j], MT[j], 0, 1 + i)
                 connect_dma(MT[j], IT[j], 2, 0)
+                if glu:   # second y path for the host's y_dual calls (seq_gen.hpp); unused otherwise
+                    connect_dma(MT[j], IT[j], 3, 1)
 
             # x: one shim per core row, broadcast along the row
             for i in range(total_rows):
