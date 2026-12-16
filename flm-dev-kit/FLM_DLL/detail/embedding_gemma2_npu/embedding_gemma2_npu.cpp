@@ -68,7 +68,8 @@ struct embedding_gemma2_npu::Impl {
     npu_app bo_maker;
     npu_app_manager* swa_mgr = nullptr;  // sliding attention (nullptr: the matmul path; mm_mgr: a guest)
     npu_app swa_bo_maker;
-    eg2_launch ll{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "EMBEDDING_GEMMA2", {"mm_then_gattn", "gattn_then_mm"}};
+    eg2_launch ll{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "EMBEDDING_GEMMA2",
+                  {"mm_then_gattn", "gattn_then_mm", "mm_then_vattn", "vattn_then_mm"}};
     npu_app_manager* gattn_mgr = nullptr; // global attention (nullptr: the matmul path; mm_mgr: a guest)
     npu_app gattn_bo_maker;
 
@@ -290,7 +291,7 @@ struct embedding_gemma2_npu::Impl {
         tower_cfg = eg2_tower::eg2_tower_cfg::from(config);
         if (!vp.empty()) {
             if (!std::filesystem::exists(vp)) throw std::runtime_error("embedding_gemma2: missing vision weights " + vp);
-            vision = std::make_unique<eg2_tower::EG2_VisionTower>(config, npu, tower_cfg, xclbin_dir, mm_mgr);
+            vision = std::make_unique<eg2_tower::EG2_VisionTower>(config, npu, tower_cfg, xclbin_dir, mm_mgr, &ll);
             SafeTensors st(vp);
             vision->init_weights(st);
         }
@@ -311,6 +312,7 @@ struct embedding_gemma2_npu::Impl {
             throw std::runtime_error("embedding_gemma2: image payload sizes");
         size_t rows = 0;
         for (unsigned int n : p.num_soft_tokens_per_image) rows += n;
+        eg2_array_lock array(vision->attn_guest());   // the attention's windows (eg2_launch.hpp)
         const std::vector<bf16> y = vision->encode(p);   // the images' soft tokens back to back, then padding
         if (y.size() < rows * D) throw std::runtime_error("embedding_gemma2: vision tower output size");
         std::vector<float> out(rows * D);

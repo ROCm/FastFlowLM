@@ -20,6 +20,7 @@
 #include "eg2_vision_attn_seq.hpp"
 #include "eg2_host.hpp"
 #include "eg2_acc16.hpp"
+#include "eg2_launch.hpp"
 
 namespace eg2_tower {
 
@@ -28,8 +29,8 @@ EG2_VisionTower::~EG2_VisionTower()
 }
 
 EG2_VisionTower::EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_instance, const eg2_tower_cfg& cfg, const std::string& xclbin_dir,
-                                 npu_app_manager* mm)
-    : config(config), npu(npu_instance), cfg(cfg), mm(mm)
+                                 npu_app_manager* mm, eg2_launch* ll)
+    : config(config), npu(npu_instance), cfg(cfg), ll(ll), mm(mm)
 {
     MM_tile_M = cfg.MM_tile_M;
     MM_tile_K = cfg.MM_tile_K;
@@ -41,11 +42,15 @@ EG2_VisionTower::EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_insta
     Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE = round_up_to_multiple(cfg.GEMMA4E_VISION_INTERMEDIATE_SIZE, MM_tile_K);
     Padded_GEMMA4E_VISION_OUT_HIDDEN_SIZE = round_up_to_multiple(cfg.GEMMA4E_VISION_IMAGE_OUTPUT_SIZE, MM_tile_K);
 
-    this->fla = npu->register_xclbin(utils::path_join(xclbin_dir, "vision_attn.xclbin"));
+#if !defined(FLM_USE_HRX)
+    guest = mm && ll && ll->has("mm_then_vattn") && ll->has("vattn_then_mm");
+#endif
+    if (guest) header_print("embedding_gemma2", "vision attention shares the mm hardware context (control-packet switches)");
+    else this->fla = npu->register_xclbin(utils::path_join(xclbin_dir, "vision_attn.xclbin"));
     this->proj = npu->register_xclbin(utils::path_join(xclbin_dir, "vision_mm.xclbin"));
     this->proj_high_precision = npu->register_xclbin(utils::path_join(xclbin_dir, "vision_mm_high_precision.xclbin"));
 
-    this->flash_attention_app = this->fla->create_app();
+    this->flash_attention_app = guest ? mm->create_app() : this->fla->create_app();
     this->patch_embedder_posisiton_embedding_dim_0_app = this->proj->create_app();//this->proj->create_app(); //TODO: this might not needeD?
     this->patch_embedder_posisiton_embedding_dim_1_app = this->proj->create_app();//this->proj->create_app();
     this->patch_embedding_app                          = this->proj_high_precision->create_app();//this->proj->create_app();
@@ -578,6 +583,15 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         v_projection_output.sync_to_device();
         prof.tick("host");
 
+#if !defined(FLM_USE_HRX)
+        if (guest) {   // cold_mm, mm_then_vattn, the attention, vattn_then_mm: one submission
+            std::vector<eg2_launch::hop> hops(1);
+            hops[0].to = "mm_then_vattn";
+            hops[0].runs.push_back(this->flash_attention_app.create_run(
+                attention_output, q_projection_output, k_projection_output, v_projection_output));
+            ll->window(mm, hops, "vattn_then_mm");
+        } else
+#endif
         FLM_OVERRIDE(vision_attn_core, this->flash_attention_app(
             attention_output, q_projection_output, k_projection_output, v_projection_output
         ));

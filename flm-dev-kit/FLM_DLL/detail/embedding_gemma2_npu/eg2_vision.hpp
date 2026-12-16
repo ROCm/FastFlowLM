@@ -16,6 +16,8 @@
 #include "models/embedding_gemma2/embedding_gemma2_npu.hpp"
 #include "eg2_tower_config.hpp"
 
+struct eg2_launch;
+
 namespace eg2_tower {
 
 class EG2_VisionTower{
@@ -24,9 +26,14 @@ class EG2_VisionTower{
 
         ~EG2_VisionTower();
         void init_weights(SafeTensors &q4nx);
-        /// mm: the text engine's matmul context (mm.xclbin), which runs the layers' linears
+        /// mm: the text engine's matmul context (mm.xclbin), which runs the layers' linears; ll: its control-packet
+        /// switches, with which the attention (switches mm_then_vattn, vattn_then_mm) is a guest in mm's context, else
+        /// (nullptr, or no such switches) the attention keeps its own (vision_attn.xclbin)
         EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_instance, const eg2_tower_cfg& cfg, const std::string& xclbin_dir,
-                        npu_app_manager* mm);
+                        npu_app_manager* mm, eg2_launch* ll = nullptr);
+
+        /// whether the attention runs in mm's context (the caller holds the array lock around encode(), eg2_launch.hpp)
+        bool attn_guest() const { return guest; }
 
         /// \return [round_up(sum soft tokens, 512)][512] bf16; the first sum(num_soft_tokens_per_image) rows are the images'
         std::vector<bf16> encode(const eg2_image_payload_t& image_payload);
@@ -67,7 +74,9 @@ class EG2_VisionTower{
         bool ENABLE_AXI4 = true;
         bool IS_B_ROW_MAJOR = false;
 
-        npu_app_manager* fla;
+        npu_app_manager* fla = nullptr;
+        eg2_launch* ll = nullptr;
+        bool guest = false;
         npu_app_manager* proj;
         npu_app_manager* proj_high_precision;
 
