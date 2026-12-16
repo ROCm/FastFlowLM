@@ -7643,7 +7643,7 @@
             "path": "draft_vocab.txt"
         }
     ],
-    "qwen3.6-moe:35b-a3b-dev04": [
+    "qwen3.6-moe:35b-a3b-npu3": [
         {
             "type": "file",
             "oid": "f6a7527cede01bc2f044b1799ac812c33fca468b",
@@ -7705,7 +7705,7 @@
             "path": "vision_weight.q4nx"
         }
     ],
-    "qwen3.5:2b-dev04": [
+    "qwen3.5:2b-npu3": [
         {
             "type": "file",
             "oid": "45ef1dd503212998639ffa79508ca2bb88a66406",
@@ -7767,7 +7767,7 @@
             "path": "vision_weight.q4nx"
         }
     ],
-    "qwen3.5:4b-dev04": [
+    "qwen3.5:4b-npu3": [
         {
             "type": "file",
             "oid": "45ef1dd503212998639ffa79508ca2bb88a66406",

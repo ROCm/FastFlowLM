@@ -32,7 +32,7 @@
 #define QWEN_ROUTER_BF16 1
 
 namespace eng_cfg {
-// FLM's images folder of this engine (the Makefile's IMAGES): model_list's npu3 "name"
+// FLM's images folder of this engine (the Makefile's IMAGES)
 inline constexpr const char *kImagesName = "Qwen3.6-35B-A3B-dev04";
 inline constexpr const char *kPackageEnv = "QWEN3_6_MOE_NPU_PACKAGE";
 inline constexpr bool kMxPrefill = false;

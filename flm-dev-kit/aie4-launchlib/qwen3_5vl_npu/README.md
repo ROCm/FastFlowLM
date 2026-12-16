@@ -19,7 +19,8 @@ refuses any other, or a config whose other numbers differ from that size's.
 | full attention q / kv heads (head 256) | 8 / 2 | 16 / 4 |
 | linear attention qk / v heads (128) | 16 / 16 | 16 / 32 (v head h uses qk head h / 2) |
 | vision merger out | 2048 | 2560 |
-| FLM folder / images name | Qwen3.5-2B-dev04 | Qwen3.5-4B-dev04 |
+| FLM model folder | Qwen3.5-2B-NPU3 | Qwen3.5-4B-NPU3 |
+| images name | Qwen3.5-2B-dev04 | Qwen3.5-4B-dev04 |
 
 Both:
 - vocab 248320, RMSNorm eps 1e-6, norms stored as 1 + w (the converter's).
@@ -156,7 +157,7 @@ Both write `qwen3_5vl_npu_aie4.dll` + `.lib`. The images come from the Linux `ma
 The library and images have the names flm looks for (`qwen3_5vl_npu_aie4`,
 `Qwen3.5-{2B,4B}-dev04`): the variables at the top of the Makefile and `qwen3_5vl_spec.hpp`'s
 `images_name`. The images names keep `-dev04` until every prebuilt engine is rebuilt with
-new ones (they must equal FastFlowLM's model_list `name`).
+new ones (FastFlowLM's model_list `name`, the model folder, is `Qwen3.5-{2B,4B}-NPU3`).
 
 ## Tests and numbers (2026-11-13, model folders `qwen3_5_2b_r2-aie4`, `qwen3_5_4b_r2-aie4`)
 

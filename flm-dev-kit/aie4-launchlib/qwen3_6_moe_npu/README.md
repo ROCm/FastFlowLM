@@ -21,7 +21,8 @@ of which about 3B run for each token.
 | MoE (every layer) | 256 experts, top 8, expert width 512, plus one shared expert with a sigmoid gate |
 | vocab | 248320 |
 | vision | 27 ViT blocks (1152, 16 heads of 72, MLP 4304), 2 x 2 patch merger to D |
-| FLM folder / images name | Qwen3.6-35B-A3B-dev04 |
+| FLM model folder | Qwen3.6-35B-A3B-NPU3 |
+| images name | Qwen3.6-35B-A3B-dev04 |
 
 The weights are one file, `model.q4nx`, in the model folder. The engine reads it
 itself (FastFlowLM's `Q4NX` object is not used).
