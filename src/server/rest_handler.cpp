@@ -3885,6 +3885,15 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
                 fail(*error);
                 return;
             }
+            // Tool-result images are bound to their calls and gated per package only on the Chat path
+            // (run_chat_turn); a batch is rendered as given, so it refuses them like before #1326.
+            const auto tool_images = flm::chat::tool_image_request(conversations[i]);
+            if (!tool_images.image.empty()) {
+                fail({400, "invalid_request_error",
+                      at(i) + ": tool images are not supported in 'batch_messages'",
+                      at(i) + tool_images.image.substr(8), std::nullopt});
+                return;
+            }
         }
 
         auto load_start_time = time_utils::now();
