@@ -60,7 +60,9 @@
       "models": [
         "gemma4-it:26b-a4b"
       ],
-      "uses": []
+      "uses": [
+        "gemma4e_npu"
+      ]
     },
     "gemma4e_dflash": {
       "families": [

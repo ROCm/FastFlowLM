@@ -14,7 +14,7 @@
 #include "router_block.hpp"
 
 void get_SHM_bd_virtual_address(
-    // TODO: improve this, right now assume the lock is being added +48 already
+    // the lock ids passed in already carry the +48 offset
     uint32_t * SHIM_BD_VIRTUAL_ptr,
     uint32_t * control_packet_out_buf, uint32_t* control_packet_in_buf,
     const uint32_t control_packet_out_prod_lock_id, const uint32_t control_packet_out_con_lock_id,
@@ -64,7 +64,7 @@ void get_SHM_bd_virtual_address(
 template<bool issue_token>
 void retrieveData(
 
-    // TODO: improve this, right now assume the lock is being added +48 already
+    // the lock ids passed in already carry the +48 offset
     uint32_t * control_packet_out_buf, uint32_t* control_packet_in_buf,
     const uint32_t control_packet_out_prod_lock_id, const uint32_t control_packet_out_con_lock_id,
     const uint32_t control_packet_in_prod_lock_id, const uint32_t control_packet_in_con_lock_id,
@@ -98,7 +98,7 @@ void retrieveData(
 }
 
 extern "C" {
-    //TODO: have this from function parameter
+    // fixed here, not passed in
     // this is from glu (CT above it)
     constexpr int x_in_prod_lock = 6;
     constexpr int x_in_con_lock = 7;

@@ -733,6 +733,62 @@
             "path": "tokenizer_config.json"
         }
     ],
+    "gemma4-it:26b-a4b": [
+        {
+            "type": "file",
+            "oid": "4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd",
+            "size": 18683,
+            "path": "chat_template.jinja"
+        },
+        {
+            "type": "file",
+            "oid": "185f2080171a10d9d30a176a74b8fd448ab609ac",
+            "size": 4332,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "5585db7ff1e5d1e9a5056b2c848afeacff10e5c3",
+            "size": 16869599128,
+            "lfs": {
+                "oid": "a698f0ee5b5ee59c4ec26974522d8b25ea4e462fcee85df7847942bd63be4aea",
+                "size": 16869599128,
+                "pointerSize": 136
+            },
+            "xetHash": "ace0576618821cbe3c59f0c17d5dfb800ecf2edc7a0a9609b208745a918d14fa",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "1ff9f3e3439a939b971f9919e821bf87e835a503",
+            "size": 32169626,
+            "lfs": {
+                "oid": "cc8d3a0ce36466ccc1278bf987df5f71db1719b9ca6b4118264f45cb627bfe0f",
+                "size": 32169626,
+                "pointerSize": 133
+            },
+            "xetHash": "c62336ad134cad6f154d84eb0e5a5fa9ca17cd665ef3ba5ac4fd02b1486760b4",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "07a6461db638085f21bc15106d248afc826950eb",
+            "size": 3151,
+            "path": "tokenizer_config.json"
+        },
+        {
+            "type": "file",
+            "oid": "c170cbac609031edf3db0af465b06baf79959819",
+            "size": 1318230072,
+            "lfs": {
+                "oid": "93cd168ba50872169d7de3f1718d2580700b7300e4741aa30cd126983ae1a4d6",
+                "size": 1318230072,
+                "pointerSize": 135
+            },
+            "xetHash": "23c0ae080a8ec2ef82a05221ceab4e4d49c11247bfb4890620e98bc5be27ade0",
+            "path": "vision_weight.q4nx"
+        }
+    ],
     "qwen3.5:0.8b": [
         {
             "type": "file",

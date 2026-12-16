@@ -10,7 +10,7 @@
 ///        The switches are built offline by aie2p-launchlib (flm-dev-kit/FLM_Xclbin/Gemma4_26B_A4B/decode_switches)
 ///        from the kernels' own configuration: per switch K its instruction stream (K.txn) and control packets
 ///        (K.pkt); XRT argument 3 + packet_arg takes the packet buffer. They ship as ONE file,
-///        xclbins/<model>/gemma4_moe_decode.switches, in the format of Qwen3_5/prefill_switches/switch_files.cpp:
+///        xclbins/Gemma4-26B-A4B-IT-NPU2/gemma4_moe_decode.switches, in the format of Qwen3_5/prefill_switches/switch_files.cpp:
 ///            "Q35SW1\n", then per switch a line "K <packet_arg> <txn bytes> <pkt bytes>\n", a line
 ///            "END\n", then the blobs in that order (K.txn, K.pkt, next switch, ...).
 ///        A directory of the loose files (K.txn, K.pkt, switches.txt) loads too (rig).

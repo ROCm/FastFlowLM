@@ -106,7 +106,7 @@ inline uint32_t source_core_id_gen(uint32_t source_col, uint32_t source_row){
 // Generate packet flow header
 uint32_t packet_flow_gen(uint32_t packet_type, uint32_t stream_id, uint32_t source_core_id =get_coreid()){
 
-    //TODO: put a check on the packet_type? core=0, memtile=1, shimtile=2???
+    // packet_type: core 0, memtile 1, shim tile 2 (not checked)
     uint32_t packet_header = (source_core_id << 16) | (packet_type<<12) | (stream_id);
 
     bool odd_parity  = (even_parity(packet_header)) ;

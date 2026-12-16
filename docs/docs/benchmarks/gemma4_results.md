@@ -93,3 +93,6 @@ AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is compa
 | **Gemma 4 26B-A4B**   | XDNA2    | 1.36 |
 
 > This test uses a short prompt: “Describe this image.”
+
+> - `gemma4-it:26b-a4b`: decoding and prefill `flm bench gemma4-it:26b-a4b -c 32768 --bench-iterations 3`, mean of 3 runs; peak memory 19.8 GB. Image: 280 image tokens, prefix cache off, streamed time to the first token.
+> - Accuracy against the BF16 model (teacher-forced, 3,591 positions over 8 task families: chat, reasoning, code, tool calls, long documents, images, multi-turn): top-1 token match 96.0%, mean KL divergence 0.0444.

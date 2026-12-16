@@ -672,7 +672,7 @@ void decoding_layer::_move_kv_cache(npu_sequence* seq, const int L){
 /// expert's address and pushes the BDs onto the queues.
 void decoding_layer::setup_expert_q4k(npu_sequence* seq, int col, int bd_id){
     const uint32_t channel_bytes = (uint32_t)(expert_bytes / 2);
-    //TODO: sync with the kernel through share hpp
+    // must match the kernel's packet ids (not shared through a header)
     constexpr uint32_t SHIM_6_CONTROL_RES_PKT = 30;
     for (int ch = 0; ch < 2; ch++) {
         seq->npu_dma_memcpy_nd(

@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <aie_api/aie.hpp>
-#include "aie_kernel_utils.h" //TODO: a better method?
+#include "aie_kernel_utils.h"
 template<int m>
 
 void copy_float_to_bf16(bfloat16 * y, const float * y_acc) {

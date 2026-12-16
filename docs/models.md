@@ -10,7 +10,7 @@ sections:
     body: |
       FastFlowLM curates the most requested families and publishes tuned manifests under `flm pull <model>`.
       We validate every build on Ryzen™ AI laptops and provide matching cards—see them [here](/docs/models/).
-      The catalog already covers models spanning Qwen4 (35B-A3B MoE, Vision, low-memory package with CPU experts, DFlash 2 speculative decoding), Qwen3.8 (27B, MTP and DFlash 2 speculative decoding), Qwen3.6 (MoE), Qwen3.5 (Vision), Gemma4 (omni), Nemotron Bolt (DFlash speculative decoding), Qwen3, GPT-OSS-20B (MoE), DeepSeek-R1, Whisper
+      The catalog already covers models spanning Qwen4 (35B-A3B MoE, Vision, low-memory package with CPU experts, DFlash 2 speculative decoding), Qwen3.8 (27B, MTP and DFlash 2 speculative decoding), Qwen3.6 (MoE), Qwen3.5 (Vision), Gemma4 (omni, 26B-A4B MoE), Nemotron Bolt (DFlash speculative decoding), Qwen3, GPT-OSS-20B (MoE), DeepSeek-R1, Whisper
       (Audio: large-v3-turbo and medium), Parakeet-TDT (Speech recognition: English in v2, 25 European languages in v3), Hy-MT2, Hy-MT3 (Translation), MiniCPM-V 4.7 (Vision, 1B in Q4_K, Q8_0 with batched serving and BF16, and 35B-A3B MoE), MiniCPM-OCR (documents), MiniCPM5 (15B-A2.5B MoE, tool use), MedGemma (Medical), Qwen3-Reranker (8B, ranks documents for a query), Inkling-2 (Vision, 26B-A3B MoE, DFlash 2 speculative decoding), Decision 3.0 (d3-edge, d3-lite, d3-nano, d3-mini, d3-flash, d3-turbo, d3-ultra, the System One
       decision model of vLLM Semantic Router), Decision d1 (d1 and d1-omni, Liquid AI's decision models for text, pictures and audio), and other leading open families.
     ctas:
@@ -26,7 +26,7 @@ sections:
         - "Qwen4 (Vision and MoE; low-memory package)"
         - "Qwen3.8 (Vision, MTP and DFlash 2 speculative decoding)"
         - "Qwen3.6 (Vision and MoE)"
-        - "Gemma 4 (omni)"
+        - "Gemma 4 (omni, incl. 26B-A4B MoE)"
         - "Nemotron Bolt (NVIDIA, tool use; DFlash speculative decoding)"
         - "Qwen3.5 (Vision)"
         - "Qwen 3 (Vision)"
