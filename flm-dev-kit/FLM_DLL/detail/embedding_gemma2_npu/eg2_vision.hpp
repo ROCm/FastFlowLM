@@ -109,7 +109,6 @@ class EG2_VisionTower{
         buffer<bf16> vision_to_language_input_projection_weight; // project into language hidden space,
 
         std::vector<bf16> hidden_state;
-        std::vector<bf16> residual_buffer;
         std::vector<buffer<bf16>> q_norm_weight;
         std::vector<buffer<bf16>> k_norm_weight;
         std::vector<buffer<bf16>> post_o_norm_weight;

@@ -227,6 +227,56 @@ npu_app& EG2_VisionTower::mm_app(int kind, uint32_t rows) {
     return a;
 }
 
+// 16 floats -> bf16 as the tower ops store them (store_m512_to_bfloat16_rne: + 0x7FFF, ties away from zero)
+static inline void st_hu(uint16_t* p, __m512 v) {
+    const __m512i u = _mm512_add_epi32(_mm512_castps_si512(v), _mm512_set1_epi32(0x7FFF));
+    _mm256_storeu_si256((__m256i*)p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(u, 16)));
+}
+
+// 1 / sqrt(mean(x^2) + 1e-6) of n bf16 (n % 32 == 0), summed as simd_rms_norm sums (two accumulators)
+static inline float rms_scale(const uint16_t* x, uint32_t n) {
+    using namespace eg2_host;
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    for (uint32_t i = 0; i < n; i += 32) {
+        const __m512 v0 = ld_bf(x + i), v1 = ld_bf(x + i + 16);
+        a0 = _mm512_fmadd_ps(v0, v0, a0);
+        a1 = _mm512_fmadd_ps(v1, v1, a1);
+    }
+    return 1.0f / std::sqrt(_mm512_reduce_add_ps(_mm512_add_ps(a0, a1)) * (1.0f / (float)n) + 1e-6f);
+}
+
+// y = bf16(x rms_scale(x) w) (y may be x)
+static inline void rms_bf(uint16_t* y, const uint16_t* x, const uint16_t* w, uint32_t n) {
+    using namespace eg2_host;
+    const __m512 r = _mm512_set1_ps(rms_scale(x, n));
+    for (uint32_t i = 0; i < n; i += 16) st_hu(y + i, _mm512_mul_ps(_mm512_mul_ps(ld_bf(x + i), r), ld_bf(w + i)));
+}
+
+// x = bf16(x + y)
+static inline void add_bf(uint16_t* x, const uint16_t* y, uint32_t n) {
+    using namespace eg2_host;
+    for (uint32_t i = 0; i < n; i += 16) st_hu(x + i, _mm512_add_ps(ld_bf(x + i), ld_bf(y + i)));
+}
+
+// one head of 64 in place: rmsnorm (weight w, nullptr: none) rounded to bf16, then with the row's cos / sin ([64],
+// nullptr: none) the 2-D rope: channels 0 .. 31 rotate pairs (i, i + 16) by cos / sin 0 .. 15, channels 32 .. 63 pairs
+// (32 + i, 48 + i) by cos / sin 32 .. 47 (apply_multidimensional_rope)
+static inline void head64(uint16_t* x, const uint16_t* w, const uint16_t* cs, const uint16_t* sn) {
+    using namespace eg2_host;
+    if (w) {
+        rms_bf(x, x, w, 64);
+    } else {
+        const __m512 r = _mm512_set1_ps(rms_scale(x, 64));
+        for (int i = 0; i < 64; i += 16) st_hu(x + i, _mm512_mul_ps(ld_bf(x + i), r));
+    }
+    if (!cs) return;
+    for (int i = 0; i < 64; i += 32) {
+        const __m512 c = ld_bf(cs + i), s = ld_bf(sn + i), lo = ld_bf(x + i), hi = ld_bf(x + i + 16);
+        st_hu(x + i, _mm512_fmsub_ps(lo, c, _mm512_mul_ps(hi, s)));
+        st_hu(x + i + 16, _mm512_fmadd_ps(hi, c, _mm512_mul_ps(lo, s)));
+    }
+}
+
 // the x of Din of rows 0 .. rows: the real rows 0 .. n of src (pitch Din), the rest zero
 static void pack_x(buffer<uint8_t>& dst, const bf16* src, uint32_t n, uint32_t rows, uint32_t Din) {
     #pragma omp parallel num_threads(8)
@@ -336,8 +386,6 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
     buffer<bf16> attention_output = this->flash_attention_app.create_bo_buffer<bf16>(
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
-    std::vector<bf16> o_projection_output((size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE);
-    std::vector<bf16> down_output((size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE);
 
     //     // memset the buffer to zero
 
@@ -521,63 +569,68 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         run.start();
         flm::npu::wait_for_completion(run, "embedding_gemma2 vision matmul");
     };
-    residual_buffer.resize((size_t)seq_len_padded * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
-    memset(residual_buffer.data(), 0, residual_buffer.size() * sizeof(bf16));
-    //TODO: FIXME:
+    // The layers. hidden_state is the residual stream (bf16); the host work between the products is one parallel pass
+    // per product over groups of 8 rows (one bfp16 x / y group), rounding to bf16 where the per-op reference rounds.
+    const uint32_t NHD = cfg.GEMMA4E_VISION_NUM_ATTENTION_HEADS, DH = cfg.GEMMA4E_VISION_HEAD_DIM;
+    if (DH != 64 || NHD * DH != H || (uint32_t)cfg.GEMMA4E_VISION_HIDDEN_SIZE != H)
+        throw std::logic_error("embedding_gemma2: vision heads are not 64 wide");
+    const int G = (int)Rp / 8, G8 = (int)seq_len8 / 8, n = seq_len;
+    const int nt = eg2_host::host_threads();
+    uint16_t* hs = eg2_host::u16p(hidden_state.data());
+    // group g of the next product's x from t ([8][H]; its rows from n are zeroed)
+    auto pack = [&](int g, uint16_t* t) {
+        for (int r = std::max(8 * g, n); r < 8 * g + 8; r++) std::memset(t + (size_t)(r - 8 * g) * H, 0, (size_t)H * 2);
+        eg2_acc16::pack_group(mx.data() + eg2_acc16::x_bytes(8 * g, H), t, H, H);
+    };
+    // the first layer's x, norm1 of the embeddings, in every group: the groups from G8 then stay zero (the attention
+    // output's x zeroes them too), so later layers write only the groups below G8
+    {
+        const uint16_t* w1 = eg2_host::u16p(layer_norm_1_weight[0].data());
+        #pragma omp parallel num_threads(nt)
+        {
+            std::vector<uint16_t> t((size_t)8 * H);
+            #pragma omp for schedule(static)
+            for (int g = 0; g < G; g++) {
+                for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) rms_bf(&t[(size_t)(r - 8 * g) * H], hs + (size_t)r * H, w1, H);
+                pack(g, t.data());
+            }
+        }
+        mx.sync_range_to_device_exact(0, eg2_acc16::x_bytes(Rp, H));
+    }
     for(int layer_idx = 0; layer_idx < cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS; layer_idx++){
-        memcpy(residual_buffer.data(), hidden_state.data(), (size_t)seq_len* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
-
-        // first, comparew with f"Gemma4VisionEncoderLayer_{layer_idx}_initial_hidden_states"]
-
-        // do the first RMS norm on hidden_states
-
-        simd_rms_norm(
-            hidden_state.data(),
-            this->layer_norm_1_weight[layer_idx].data(),
-            hidden_state.data(),
-            seq_len, cfg.GEMMA4E_VISION_HIDDEN_SIZE,
-            seq_len_padded, this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-        // q, k, v: one product, decoded into the attention's bf16 inputs (rows from seq_len: zero x, zero y)
-        pack_x(mx, hidden_state.data(), seq_len, Rp, H);
+        // q, k, v: one product, decoded into the attention's bf16 inputs (rows from seq_len: zero x, zero y), then per
+        // head of each real row: q and k norm and the 2-D rope, v norm
         prof.tick("host");
         mm_run(qkv_app, my, mx, w_qkv[layer_idx]);
         prof.tick("npu_qkv");
         my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(Rp, QKV_N));
-        unpack_y(q_projection_output.data(), my, Rp, QKV_N, 0, H);
-        unpack_y(k_projection_output.data(), my, Rp, QKV_N, H, H);
-        unpack_y(v_projection_output.data(), my, Rp, QKV_N, 2 * H, H);
-
-            // apply norm for q, and k
-            simd_rms_norm(
-                q_projection_output.data(),
-                this->q_norm_weight[layer_idx].data(),
-                q_projection_output.data(),
-                (size_t)seq_len    * (cfg.GEMMA4E_VISION_HIDDEN_SIZE / cfg.GEMMA4E_VISION_HEAD_DIM),cfg.GEMMA4E_VISION_HEAD_DIM,
-                (size_t)seq_len    * (cfg.GEMMA4E_VISION_HIDDEN_SIZE / cfg.GEMMA4E_VISION_HEAD_DIM),cfg.GEMMA4E_VISION_HEAD_DIM
-            );
-            apply_multidimensional_rope(
-                q_projection_output.data(), cos_emb.data(), sin_emb.data(),
-                seq_len, cfg.GEMMA4E_VISION_NUM_ATTENTION_HEADS, cfg.GEMMA4E_VISION_HEAD_DIM);
-            simd_rms_norm(
-                k_projection_output.data(),
-                this->k_norm_weight[layer_idx].data(),
-                k_projection_output.data(),
-                (size_t)seq_len    * (cfg.GEMMA4E_VISION_HIDDEN_SIZE / cfg.GEMMA4E_VISION_HEAD_DIM),cfg.GEMMA4E_VISION_HEAD_DIM,
-                (size_t)seq_len    * (cfg.GEMMA4E_VISION_HIDDEN_SIZE / cfg.GEMMA4E_VISION_HEAD_DIM),cfg.GEMMA4E_VISION_HEAD_DIM
-            );
-
-            apply_multidimensional_rope(
-                k_projection_output.data(), cos_emb.data(), sin_emb.data(),
-                seq_len, cfg.GEMMA4E_VISION_NUM_ATTENTION_HEADS, cfg.GEMMA4E_VISION_HEAD_DIM);
-
-        // apply norm for v
-        simd_rms_norm(
-            v_projection_output.data(),
-            v_projection_output.data(),
-            (size_t)seq_len    * (cfg.GEMMA4E_VISION_HIDDEN_SIZE / cfg.GEMMA4E_VISION_HEAD_DIM),cfg.GEMMA4E_VISION_HEAD_DIM,
-            (size_t)seq_len    * (cfg.GEMMA4E_VISION_HIDDEN_SIZE / cfg.GEMMA4E_VISION_HEAD_DIM),cfg.GEMMA4E_VISION_HEAD_DIM
-        );
+        {
+            const uint16_t* qw = eg2_host::u16p(q_norm_weight[layer_idx].data());
+            const uint16_t* kw = eg2_host::u16p(k_norm_weight[layer_idx].data());
+            uint16_t* qb = eg2_host::u16p(q_projection_output.data());
+            uint16_t* kb = eg2_host::u16p(k_projection_output.data());
+            uint16_t* vb = eg2_host::u16p(v_projection_output.data());
+            const uint16_t* cs = eg2_host::u16p(cos_emb.data());
+            const uint16_t* sn = eg2_host::u16p(sin_emb.data());
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int g = 0; g < G; g++) {
+                const uint8_t* y = my.data() + eg2_acc16::x_bytes(8 * g, QKV_N);
+                const size_t o = (size_t)8 * g * H;
+                eg2_acc16::unpack_group(qb + o, H, y, H);
+                eg2_acc16::unpack_group(kb + o, H, y + (size_t)H * 9, H);
+                eg2_acc16::unpack_group(vb + o, H, y + (size_t)2 * H * 9, H);
+                for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                    const uint16_t* c = cs + (size_t)r * DH;
+                    const uint16_t* s = sn + (size_t)r * DH;
+                    for (uint32_t h = 0; h < NHD; h++) {
+                        const size_t e = (size_t)r * H + h * DH;
+                        head64(qb + e, qw, c, s);
+                        head64(kb + e, kw, c, s);
+                        head64(vb + e, nullptr, nullptr, nullptr);
+                    }
+                }
+            }
+        }
         q_projection_output.sync_to_device();
         k_projection_output.sync_to_device();
         v_projection_output.sync_to_device();
@@ -602,62 +655,58 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         prof.tick("host");
         mm_run(o_app, my, mx, w_o[layer_idx]);
         prof.tick("npu_o");
-        my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(Rp, OUT_N));
-        unpack_y(o_projection_output.data(), my, seq_len8, OUT_N, 0, H);
-
-        simd_rms_norm(
-            o_projection_output.data(),
-            this->post_o_norm_weight[layer_idx].data(),
-            o_projection_output.data(),
-            seq_len, cfg.GEMMA4E_VISION_HIDDEN_SIZE,
-            seq_len_padded, this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-
-        simd_add(
-            o_projection_output.data(),
-            residual_buffer.data(),
-            hidden_state.data(),
-            (size_t)seq_len * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-
-        // copy to residual buffer
-        memcpy(residual_buffer.data(), hidden_state.data(), (size_t)seq_len* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
-
-        simd_rms_norm(
-            hidden_state.data(),
-            this->layer_norm_2_weight[layer_idx].data(),
-            hidden_state.data(),
-            seq_len, cfg.GEMMA4E_VISION_HIDDEN_SIZE,
-            seq_len_padded, this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-
-        // the GEGLU (tanh GELU of gate times up) and down in one submission
-        pack_x(mx, hidden_state.data(), seq_len, Rp, H);
-        prof.tick("host");
+        my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(seq_len8, OUT_N));
+        // h = h + post_o_norm(o); x = norm2(h)
         {
+            const uint16_t* wo = eg2_host::u16p(post_o_norm_weight[layer_idx].data());
+            const uint16_t* w2 = eg2_host::u16p(layer_norm_2_weight[layer_idx].data());
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<uint16_t> t((size_t)8 * H);
+                #pragma omp for schedule(static)
+                for (int g = 0; g < G8; g++) {
+                    eg2_acc16::unpack_group(t.data(), H, my.data() + eg2_acc16::x_bytes(8 * g, OUT_N), H);
+                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                        uint16_t* tr = &t[(size_t)(r - 8 * g) * H];
+                        rms_bf(tr, tr, wo, H);
+                        add_bf(hs + (size_t)r * H, tr, H);
+                        rms_bf(tr, hs + (size_t)r * H, w2, H);
+                    }
+                    pack(g, t.data());
+                }
+            }
+            mx.sync_range_to_device_exact(0, eg2_acc16::x_bytes(seq_len8, H));
+        }
+        prof.tick("host");
+        {   // the GEGLU (tanh GELU of gate times up) and down in one submission
             auto run = mlp_app.create_run(my, mx, w_glu[layer_idx], mhid, w_down[layer_idx]);
             run.start();
             flm::npu::wait_for_completion(run, "embedding_gemma2 vision mlp");
         }
         prof.tick("npu_mlp");
-        my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(Rp, OUT_N));
-        unpack_y(down_output.data(), my, seq_len8, OUT_N, 0, H);
-
-        simd_rms_norm(
-            down_output.data(),
-            this->post_ffn_norm_weight[layer_idx].data(),
-            hidden_state.data(),
-            seq_len, cfg.GEMMA4E_VISION_HIDDEN_SIZE,
-            seq_len_padded, this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-
-        simd_add(
-            hidden_state.data(),
-            residual_buffer.data(),
-            hidden_state.data(),
-            (size_t)seq_len * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-
+        my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(seq_len8, OUT_N));
+        // h = h + post_ffn_norm(down); the next layer's x = norm1(h)
+        {
+            const bool last = layer_idx + 1 == cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS;
+            const uint16_t* wf = eg2_host::u16p(post_ffn_norm_weight[layer_idx].data());
+            const uint16_t* w1 = last ? nullptr : eg2_host::u16p(layer_norm_1_weight[layer_idx + 1].data());
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<uint16_t> t((size_t)8 * H);
+                #pragma omp for schedule(static)
+                for (int g = 0; g < G8; g++) {
+                    eg2_acc16::unpack_group(t.data(), H, my.data() + eg2_acc16::x_bytes(8 * g, OUT_N), H);
+                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                        uint16_t* tr = &t[(size_t)(r - 8 * g) * H];
+                        rms_bf(tr, tr, wf, H);
+                        add_bf(hs + (size_t)r * H, tr, H);
+                        if (w1) rms_bf(tr, hs + (size_t)r * H, w1, H);
+                    }
+                    if (w1) pack(g, t.data());
+                }
+            }
+            if (!last) mx.sync_range_to_device_exact(0, eg2_acc16::x_bytes(seq_len8, H));
+        }
     }
 
     // //TODO: FIXME: DEBUG
