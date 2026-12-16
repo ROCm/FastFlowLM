@@ -197,6 +197,8 @@ rules:
 
   # The server and the command line.
   - {paths: ["src/server/multipart.{cpp,hpp}"], impact: asr}
+  # The rerank endpoint dispatches to the Qwen3 reranker alone (changes.py SUBSYSTEMS).
+  - {paths: ["src/server/rerank_handler.cpp"], impact: family, families: [qwen3-reranker]}
   - {paths: ["src/server/**", "src/src/**", "src/runner/**", "src/pull/**"], impact: server}
 
   # Speech-only code (changes.py ASR_ONLY): the whole ASR set.

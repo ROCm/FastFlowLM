@@ -793,7 +793,8 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
         # whole GPU panel; only changes.py's HIPEP_SHARED code alone gives the
         # smoke test (hipep_smoke).
         d.reach_hipep(f"{tagged[0]}: on the oga-hipep path, which Test Windows HIPEP tests",
-                      full=any(not changes.HIPEP_SHARED.match(f) or changes.gpu_suite_test(f) for f in tagged))
+                      full=any(not changes.HIPEP_SHARED.match(f) or changes.gpu_suite_test(f)
+                               or changes.HIPEP_PANEL_CODE.match(f) for f in tagged))
 
     changes.add_catalog_files(d, code, git, head_catalog_text, head_catalog)
     changes.drop_unlisted_families(d, head_catalog)
