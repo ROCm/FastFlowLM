@@ -88,10 +88,11 @@ per token (`_prefill_with_mv`).
   24 q / 8 kv heads (the fourth compute unit starts at q head 18, kv head 6). Here those are 3 * heads / 4 and
   heads / 4. It expects the K03 | K47 | V03 | V47 cache planes.
 - The attention runs in the GEMM's hardware context (`sweep_next_edit_launch.hpp`, a copy of
-  `qwen4_moe_vision_launch.hpp`): per layer one runlist of `cold_mm`, `mm_then_attn`, the attention and
-  `attn_then_mm`, the control-packet switches from `sne_prefill.switches` (about 0.4 ms in all, instead of two
-  context switches of about 2.4 ms). The runlists are kept per layer until the sequence or a buffer changes; the
-  pass holds the system-wide array lock. `SNE_PREFILL_NO_SWITCH=1`, preemption, HRX or a missing file fall back
+  `qwen4_moe_vision_launch.hpp`): per layer one runlist of `mm_then_attn`, the attention and `attn_then_mm`, the
+  control-packet switches from `sne_prefill.switches` (about 0.25 ms in all, instead of two context switches of
+  about 2.4 ms). Only layer 0's runlist starts with `cold_mm` (the array reset to the GEMM's own state): the pass
+  holds the system-wide array lock and only GEMM runs of this context come between two windows. The runlists are
+  kept per layer until the sequence or a buffer changes. `SNE_PREFILL_NO_SWITCH=1`, preemption, HRX or a missing file fall back
   to a second context for `attn.xclbin`.
 - Host attention is used when `L_in * (L_begin + L_in / 2)` is at most `ATTN_CPU_MAX_WORK_SWITCH` (with the
   switches) or `ATTN_CPU_MAX_WORK` (two contexts): below that the NPU attention plus its switches costs more.

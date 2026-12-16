@@ -733,8 +733,9 @@ struct sweep_next_edit_prefill_context {
 #endif
     }
 
-    /// @brief The NPU attention of one layer: with the switches one runlist (cold_mm, mm_then_attn, attention,
-    ///        attn_then_mm) in the GEMM's context, kept per layer until the sequence or a buffer changes.
+    /// @brief The NPU attention of one layer: with the switches one runlist (cold_mm on layer 0 only,
+    ///        mm_then_attn, attention, attn_then_mm) in the GEMM's context, kept per layer until the sequence or a
+    ///        buffer changes.
     void _attn_npu(int layer_idx, buffer<bf16>& kv_cache) {
 #if !defined(FLM_USE_HRX)
         if (this->ll.ready) {
@@ -743,7 +744,9 @@ struct sweep_next_edit_prefill_context {
                 std::vector<sne_launch::hop> hops(1);
                 hops[0].to = "mm_then_attn";
                 hops[0].runs.push_back(this->mha_engine.create_run(this->attn_out, this->q, kv_cache));
-                rl = std::make_unique<xrt::runlist>(this->ll.build(this->mm_app_manager, hops, "attn_then_mm"));
+                // a pass runs the attention on every layer or on none, so layer 0 opens the pass's windows
+                const bool cold = layer_idx == 0;
+                rl = std::make_unique<xrt::runlist>(this->ll.build(this->mm_app_manager, hops, "attn_then_mm", cold));
                 this->attn_rl_kv[layer_idx] = kv_cache.data();
             }
             rl->execute();

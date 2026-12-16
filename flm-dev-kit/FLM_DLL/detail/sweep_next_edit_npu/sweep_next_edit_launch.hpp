@@ -231,11 +231,13 @@ struct sne_launch {
         return rl;
     }
 
-    /// @brief the window's runlist, not started; one whose runs keep their arguments can be executed again
+    /// @brief the window's runlist, not started; one whose runs keep their arguments can be executed again.
+    ///        cold = false leaves out cold_mm: only for a window that follows another window of the same locked
+    ///        pass, with nothing but mm runs of this context in between
     template <class Mgr>
-    xrt::runlist build(Mgr* mgr, std::vector<hop>& hops, const char* back) {
+    xrt::runlist build(Mgr* mgr, std::vector<hop>& hops, const char* back, bool cold = true) {
         xrt::runlist rl = mgr->create_runlist();
-        rl.add(make_run(names[0]));
+        if (cold) rl.add(make_run(names[0]));
         for (hop& h : hops) {
             rl.add(make_run(h.to));
             for (xrt::run& r : h.runs) rl.add(r);
