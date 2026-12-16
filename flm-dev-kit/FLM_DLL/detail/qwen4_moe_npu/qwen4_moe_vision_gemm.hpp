@@ -182,6 +182,8 @@ private:
         std::vector<uint16_t> conv_c;
         buffer<u8> ht;    // run_fused transposed: the hidden as w2's w (only the NPU writes it; its biases stay zero)
         uint32_t ht_nb = 0;   // the N blocks of ht's layout (another layout puts hidden where its biases are: zeroed again)
+        buffer<u8> at;    // run transposed: A as the w (its biases stay zero)
+        uint32_t at_nb = 0, at_kc = 0;   // at's layout
     };
     struct weight_t {
         buffer<u8> w;

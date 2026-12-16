@@ -61,10 +61,16 @@ inline void permute2(const float* x, const float* y, const int32_t* perm, int K,
 /// rows and the k past K are 0. lo (optional): the same for the rest of A, scaled by LO_SCALE. perm: A's channel order (empty: as
 /// is). tmp: 32 K floats per thread. A task packs a 16-row block: its bytes are written by one thread, a whole kc at a time.
 /// dup (an exact weight's): chunk kc < dup is also written at kc + dup. Blocks skip_rb (>= 0) are left as they are; rows
-/// zero_r (>= 0, of [0, rows)) are packed as zero rows, A not read (pack_pair writes them later).
+/// zero_r (>= 0, of [0, rows)) are packed as zero rows, A not read (pack_pair writes them later). wt: hi in the w layout
+/// instead, A's rows as its columns (block (rb, kc) where make_xt reads it from; the biases are not written)
 void pack_x(uint8_t* hi, uint8_t* lo, const q4m_vgemm::rows_fn& A, int K, const std::vector<int32_t>& perm, int r0, int rows, int KC,
-            float* tmp, int dup, std::array<int, 2> skip_rb = {-1, -1}, std::array<int, 2> zero_r = {-1, -1}) {
+            float* tmp, int dup, std::array<int, 2> skip_rb = {-1, -1}, std::array<int, 2> zero_r = {-1, -1}, bool wt = false) {
     constexpr size_t BLOCK = seqg::X_BLOCK_WORDS * 4;
+    auto at_of = [KC, wt](int rb, int kc) -> size_t {
+        if (!wt) return ((size_t)rb * KC + kc) * BLOCK;
+        const size_t half = ((((size_t)rb / 64 * seqg::COLUMNS + rb / 8 % 8) * KC + kc) * 2 + rb / 4 % 2) * seqg::W_HALF_WORDS;
+        return (half + (size_t)(rb % 4) * seqg::X_BLOCK_WORDS) * 4;
+    };
 #pragma omp parallel for num_threads(simd::threads()) schedule(dynamic)
     for (int rb = 0; rb < (rows + 15) / 16; rb++) {
         if (rb == skip_rb[0] || rb == skip_rb[1]) continue;
@@ -106,7 +112,7 @@ void pack_x(uint8_t* hi, uint8_t* lo, const q4m_vgemm::rows_fn& A, int K, const 
                         simd::encode_pair<false>(bh + at, v);
                 }
             }
-            simd::stream_copy(hi + ((size_t)rb * KC + kc) * BLOCK, bh, BLOCK);
+            simd::stream_copy(hi + at_of(rb, kc), bh, BLOCK);
             if (lo) simd::stream_copy(lo + ((size_t)rb * KC + kc) * BLOCK, bl, BLOCK);
             if (dup && kc < dup) {
                 simd::stream_copy(hi + ((size_t)rb * KC + kc + dup) * BLOCK, bh, BLOCK);
@@ -156,6 +162,26 @@ size_t pack_pair(uint8_t* hi, uint8_t* lo, const q4m_vgemm::rows_fn& A, int K, c
         }
     }
     return at0;
+}
+
+/// C[token][ch] += y[ch][token] + bias[ch] (a transposed product: y rows the w.N channels, ldy tokens each), tokens [0, rows)
+/// of C (row pitch ldc): 16 x 16 tiles through a transpose
+void add_t(const uint16_t* y, size_t ldy, int N, const float* bias, int rows, float* C, int ldc) {
+#pragma omp parallel for num_threads(simd::threads())
+    for (int t0 = 0; t0 < rows; t0 += 16) {
+        alignas(64) float tile[16][16];
+        const __m512i idx = _mm512_setr_epi32(0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240);
+        const int nt = std::min(16, rows - t0);
+        for (int c0 = 0; c0 < N; c0 += 16) {
+            for (int i = 0; i < 16; i++) _mm512_store_ps(tile[i], simd::load_bf16(y + (size_t)(c0 + i) * ldy + t0));
+            const __m512 b = _mm512_loadu_ps(bias + c0);
+            for (int j = 0; j < nt; j++) {
+                float* out = C + (size_t)(t0 + j) * ldc + c0;
+                const __m512 v = _mm512_i32gather_ps(idx, &tile[0][j], 4);
+                _mm512_storeu_ps(out, _mm512_add_ps(_mm512_add_ps(v, b), _mm512_loadu_ps(out)));
+            }
+        }
+    }
 }
 
 /// packed column n -> its weight row (nullptr: a padding column) and bias. The row: bf16 [K], or for pack_w<true> already
@@ -564,6 +590,51 @@ void q4m_vgemm::run(const rows_fn& A, int M, std::initializer_list<out_t> outs, 
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
     swap_y(io);
+    // one epi::add output transposed, y^T = W A^T: W (its rows in rounds of 256) the resident x, A's rows (tokens) streamed as
+    // the w, when that pads less than A in rounds by W in 1024-column blocks (Q4MV_O_T=0: never)
+    static const bool o_t = [] {
+        const char* e = std::getenv("Q4MV_O_T");
+        return !(e && e[0] == '0');
+    }();
+    if (o_t && parts == 1 && calls == 1 && outs.size() == 1 && outs.begin()->e == epi::add && late[0] < 0 && late[1] < 0 && late_from < 0 &&
+        !w0.dup && w0.perm.empty() && KC <= seqg::KC_SINGLE) {
+        weight_t& w = *weights_[outs.begin()->weight];
+        const int rows16 = (M + 15) / 16 * 16;
+        const uint32_t rt = (w.N + 255) / 256, nbt = (rows16 + 1023) / 1024;
+        const size_t ldy = (size_t)nbt * 1024, ye = (size_t)rt * 256 * ldy;
+        if (ldy <= 8192 && ye * 10 < (size_t)(rows16 + 255) / 256 * 256 * w.n_pad * 9) {
+            const size_t wt_bytes = (size_t)nbt * seqg::COLUMNS * KC * seqg::W_CHUNK_WORDS * 4;
+            grow(io, 0, ye, w.K);
+            {
+                std::unique_lock<std::mutex> lock2(mu_, std::defer_lock);
+                if (lane_) lock2.lock();
+                if (!w.xt.size()) make_xt(w);
+                if (io.at.size() < wt_bytes || io.at_nb != nbt || io.at_kc != KC) {   // (another layout: biases where blocks were)
+                    if (io.at.size() < wt_bytes) io.at = io_app_.create_bo_buffer<u8>(wt_bytes);
+                    std::memset(io.at.data(), 0, io.at.size());
+                    io.at.sync_to_device();
+                    io.at_nb = nbt;
+                    io.at_kc = KC;
+                }
+            }
+            const auto t0 = clk::now();
+            pack_x(io.at.data(), nullptr, A, w.K, w.perm, 0, M, KC, io.tmp.data(), 0, {-1, -1}, {-1, -1}, true);
+            io.pending = {};
+            to_dev(io.at, wt_bytes);
+            free_y2(io);
+            out_y(io, ye * sizeof(u16));
+            const auto t1 = clk::now();
+            call(shape_t{rt, KC, nbt, 0, 0, 0, 0, 0, 0}, io.y, w.xt, io.at);
+            const auto t2 = clk::now();
+            from_y(io, ye * sizeof(u16));
+            const out_t& o = *outs.begin();
+            add_t(io.y.data(), ldy, w.N, w.bias.data(), M, o.C, o.ldc);
+            if (prof)
+                std::fprintf(stderr, "[q4m_vgemm] T M %d K %d N %d R %d nb %u: pack %.2f npu %.2f add %.2f ms\n", M, w.K, w.N, (int)rt, nbt,
+                             ms(t1 - t0), ms(t2 - t1), ms(clk::now() - t2));
+            return;
+        }
+    }
     for (int m0 = 0; m0 < M; m0 += per) {
         const int rows = std::min(per, M - m0), rows16 = (rows + 15) / 16 * 16, R = (parts * rows16 + 255) / 256;
         const size_t xb = seqg::x_bytes(rows16, w0.k_pad), xr = seqg::x_bytes(R * 256, w0.k_pad);
@@ -977,23 +1048,7 @@ void q4m_vgemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>&
                 call(shape_t{rt, kct, nbt, 0, 0, 0, 0, 0, p * part_words}, io.y, dp.xt, io.ht);
                 const auto t5 = clk::now();
                 from_y(io, ye * sizeof(u16));
-                // C[token][ch] += y[ch][token] + bias[ch]: 16 x 16 tiles through a transpose
-                const uint16_t* y = io.y.data();
-#pragma omp parallel for num_threads(simd::threads())
-                for (int t0 = 0; t0 < rows; t0 += 16) {
-                    alignas(64) float tile[16][16];
-                    const __m512i idx = _mm512_setr_epi32(0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240);
-                    const int nt = std::min(16, rows - t0);
-                    for (int c0 = 0; c0 < dp.N; c0 += 16) {
-                        for (int i = 0; i < 16; i++) _mm512_store_ps(tile[i], simd::load_bf16(y + (size_t)(c0 + i) * ldy + t0));
-                        const __m512 b = _mm512_loadu_ps(dp.bias.data() + c0);
-                        for (int j = 0; j < nt; j++) {
-                            float* out = C + (size_t)(m0 + t0 + j) * ldc + c0;
-                            const __m512 v = _mm512_i32gather_ps(idx, &tile[0][j], 4);
-                            _mm512_storeu_ps(out, _mm512_add_ps(_mm512_add_ps(v, b), _mm512_loadu_ps(out)));
-                        }
-                    }
-                }
+                add_t(io.y.data(), ldy, dp.N, dp.bias.data(), rows, C + (size_t)m0 * ldc, ldc);
                 npu += ms(t5 - t4);
                 host += ms(clk::now() - t5);
                 if (prof) std::fprintf(stderr, "[q4m_vgemm] fc2 T part %d: npu %.2f ms\n", p, ms(t5 - t4));
