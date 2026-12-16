@@ -34,6 +34,7 @@
 ///       GEMMA4_MOE_FAKE_FAIL_AT=<n>[,<n>...] makes the n-th run (0-based) of the
 ///       process report a failure, to test that path.
 #pragma once
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -76,10 +77,20 @@ public:
     /// \param w_rows 0, or the rows W really has when Dout is rounded up to the
     ///        overlay's 512 (a routed expert's down: D = 2816 rows run as 3072); the
     ///        extra outputs read earlier rows of W again and are dropped
+    /// \param flags which BO syncs of an x / y in a staging buffer (in place) are not
+    ///        needed (DQ_*); ignored for an x / y copied through one
     /// \note L is padded up to dq_rows(L) with zero rows, whose outputs are dropped.
     ///       fits(Din, Dout) must hold.
     void dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights, size_t w_offset, int Din, int Dout,
-                    size_t channel_bytes = 0, int glu_piece = 0, int w_rows = 0);
+                    size_t channel_bytes = 0, int glu_piece = 0, int w_rows = 0, unsigned flags = 0);
+    /// \brief dequant_mm flags, each a promise of the caller about a staging buffer:
+    ///        DQ_X_CLEAN: the host wrote none of x's L rows since they were last flushed
+    ///        (the NPU wrote them): no flush (the padding rows still are);
+    ///        DQ_Y_CLEAN: the host wrote none of y's dq_rows(L) rows since they were last
+    ///        flushed: no write-back before the run;
+    ///        DQ_Y_UNREAD: the host reads none of y's rows before a later run's output sync
+    ///        covers them (y only feeds another run): no invalidate after the run
+    enum : unsigned { DQ_X_CLEAN = 1, DQ_Y_CLEAN = 2, DQ_Y_UNREAD = 4 };
 
     /// \brief one matrix of a batched run: rows row .. row + rows - 1 of the batch's
     ///        x / y buffers times the Q4_K matrix at w_offset (channel_bytes, glu_piece
@@ -135,6 +146,22 @@ public:
     /// \brief dequant_mm's time, summed: BO syncs, host copies in / out of the BOs,
     ///        the runs (not the batched ones)
     double sync_us = 0.0, copy_us = 0.0, mm_us = 0.0;
+    /// \brief GEMMA4_MOE_NPU_TIMELINE=1: every run's span on the host clock (submit ..
+    ///        its wait returned), for the prefill's NPU-idle report
+    struct npu_span {
+        std::chrono::steady_clock::time_point t0, t1;
+        int kind, Din, Dout;   // kind: 0 dequant_mm, 1 batch, 2 attention
+        int blocks = 0, rows = 0, jobs = 0;   // batch: 4 x m row blocks, rows computed, matrices
+    };
+    bool record_timeline = false;
+    std::vector<npu_span> timeline;
+    std::mutex timeline_mutex;
+    void record(std::chrono::steady_clock::time_point t0, int kind, int Din, int Dout, int blocks = 0, int rows = 0,
+                int jobs = 0) {
+        if (!record_timeline) return;
+        std::lock_guard<std::mutex> lock(timeline_mutex);
+        timeline.push_back({t0, std::chrono::steady_clock::now(), kind, Din, Dout, blocks, rows, jobs});
+    }
 
     // ---- attention: Gemma 4's sliding and global layers -----------------------------
     /// \brief one attention run: o = attention of q rows 0 .. L - 1, query row r
@@ -226,4 +253,5 @@ private:
     };
     std::vector<std::unique_ptr<batch_slot>> slots;
     std::mutex prepare_mutex;   // one prepare_batch at a time
+    std::chrono::steady_clock::time_point attn_t0;   // the attention run's start (timeline)
 };

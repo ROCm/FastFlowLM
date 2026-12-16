@@ -663,7 +663,8 @@ void gemma4_moe_prefill_overlay::_ensure_mm_buffers(size_t x_elems, size_t y_ele
 }
 
 void gemma4_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights, size_t w_offset,
-                                            int Din, int Dout, size_t channel_bytes, int glu_piece, int w_rows) {
+                                            int Din, int Dout, size_t channel_bytes, int glu_piece, int w_rows,
+                                            unsigned flags) {
     if (L <= 0) return;
     if (!fits(Din, Dout)) throw std::runtime_error(shape_error("dequant_mm", Din, Dout));
     const bool glu = glu_piece > 0;
@@ -690,11 +691,15 @@ void gemma4_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffe
     if (!xs) copy_rows(bx.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
     std::fill(bx.data() + (size_t)L * Din, bx.data() + (size_t)L_pad * Din, (bf16)0.0f);
     sw.lap(copy_us);
-    bx.sync_to_device((size_t)L_pad * Din);     // not the whole allocation: it is
-                                                // sized for the largest call
+    if (!(xs && (flags & DQ_X_CLEAN))) {
+        bx.sync_to_device((size_t)L_pad * Din);   // not the whole allocation: it is
+                                                  // sized for the largest call
+    } else if (L_pad > L) {
+        bx.sync_range_to_device_exact((size_t)L * Din * sizeof(bf16), (size_t)(L_pad - L) * Din * sizeof(bf16));
+    }
     // the host may have written y's buffer since (in place, or as another call's x):
     // write those lines back now, or the sync after the run writes them over the output
-    by.sync_to_device((size_t)L_pad * Dy);
+    if (!(ys && (flags & DQ_Y_CLEAN))) by.sync_to_device((size_t)L_pad * Dy);
     sw.lap(sync_us);
 
     // the switch (if any) is part of the run, so the op the array comes from is part of the key
@@ -711,11 +716,13 @@ void gemma4_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffe
         return it->second.run_for_state(by, bx, weights);
     };
     sw.reset();
+    const auto t_run = std::chrono::steady_clock::now();
     run_again_on_failure("dequant_mm", run(), configured, run);
+    record(t_run, 0, Din, Dout);
     configured = after(OP_DQ);
     sw.lap(mm_us);
 
-    by.sync_from_device((size_t)L_pad * Dy);
+    if (!(ys && (flags & DQ_Y_UNREAD))) by.sync_from_device((size_t)L_pad * Dy);
     sw.lap(sync_us);
     if (!ys) copy_rows(y, (size_t)y_cols, by.data(), (size_t)Dy, L, y_cols * sizeof(bf16));
     sw.lap(copy_us);
@@ -793,11 +800,21 @@ void gemma4_moe_prefill_overlay::run_batch(int slot, buffer<bf16>& y, buffer<bf1
     stopwatch sw;
     if (sync & SYNC_X) x.sync_to_device(s.x_elems);
     sw.lap(sync_us);
+    const auto t_run = std::chrono::steady_clock::now();
     run_again_on_failure("dequant_mm batch", s.app.run_for_state(y, x, weights), configured, [&]() {
         prepare_batch(slot, s.jobs, s.Din, s.Dout, configured, s.glu);   // from a full switch now
         return s.app.run_for_state(y, x, weights);
     });
     configured = after(OP_DQ);
+    if (record_timeline) {
+        int blocks = 0, rows = 0;
+        for (const dq_job& job : s.jobs) {
+            const dq_geometry g = pick_geometry((uint32_t)job.rows);
+            blocks += (int)g.blocks;
+            rows += (int)g.covered;
+        }
+        record(t_run, 1, s.Din, s.Dout, blocks, rows, (int)s.jobs.size());
+    }
     sw.lap(run_us);
     if (sync & SYNC_Y) y.sync_from_device(s.y_elems);
     sw.lap(sync_us);
@@ -824,6 +841,7 @@ npu_app& gemma4_moe_prefill_overlay::_attn_app(const attn_shape& a, int from) {
 flm_rt::run gemma4_moe_prefill_overlay::start_attention(buffer<bf16>& o, buffer<bf16>& q, buffer<bf16>& kv,
                                                         const attn_shape& a) {
     flm_rt::run run = _attn_app(a, configured).create_run(o, q, kv);
+    attn_t0 = std::chrono::steady_clock::now();
     run.start();
     configured = after(attn_op(a.DH));
     return run;
@@ -835,4 +853,5 @@ void gemma4_moe_prefill_overlay::wait_attention(flm_rt::run& run, buffer<bf16>& 
         return _attn_app(a, configured).run_for_state(o, q, kv);   // from a full switch now
     });
     configured = after(attn_op(a.DH));
+    record(attn_t0, 2, a.DH, a.L);
 }

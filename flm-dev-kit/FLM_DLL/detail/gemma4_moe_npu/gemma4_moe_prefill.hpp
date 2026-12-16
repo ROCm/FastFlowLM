@@ -19,6 +19,7 @@
 ///       a few runs (_moe_batched). GEMMA4_MOE_MM_HOST=1 puts them back on the host.
 #pragma once
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -82,12 +83,34 @@ private:
     ///       byte offset: the decode and prefill kernels take the same block order.
     ///       A W whose rows are not a multiple of 512 (a routed expert's down) runs
     ///       with Dout rounded up; the extra outputs are dropped.
-    void _mm(bf16* y, const gemma4_moe_cpu::q4k_matrix& w, const bf16* x, int L, gemma4_moe_layer_buffers& buf);
+    /// \param flags overlay_t::DQ_Y_UNREAD, if the host never reads y; the other syncs
+    ///        are dropped by stage_dirty
+    void _mm(bf16* y, const gemma4_moe_cpu::q4k_matrix& w, const bf16* x, int L, gemma4_moe_layer_buffers& buf,
+             unsigned flags = 0);
     /// \brief hid[L][w.N / 2] = gelu_tanh(gate) * up of x W^T, W's up and gate rows
     ///        interleaved in pieces of `piece` rows: on the overlay the GLU is fused into
     ///        the run, on the host through `fused`
     void _mm_glu(bf16* hid, const gemma4_moe_cpu::q4k_matrix& w, const bf16* x, int L, int piece,
-                 gemma4_moe_layer_buffers& buf);
+                 gemma4_moe_layer_buffers& buf, unsigned flags = 0);
+    /// \brief the overlay call of _mm / _mm_glu, its x / y syncs picked by stage_dirty
+    void _overlay_mm(bf16* y, const bf16* x, int L, gemma4_moe_layer_buffers& buf, const gemma4_moe_cpu::q4k_matrix& w,
+                     int Dout, int Dy, int piece, int w_rows, unsigned flags);
+    /// \brief lines of overlay staging buffer 0 / 1 the host wrote and nothing flushed
+    ///        since: all inside its first stage_dirty[i] elements (SIZE_MAX: unknown).
+    ///        A dequant_mm skips the flush of an x / the write-back of a y in a clean one.
+    size_t stage_dirty[2] = {SIZE_MAX, SIZE_MAX};
+    /// \brief 0 / 1 if p is in that staging buffer (offset into it in *at), else -1
+    int _stage_index(const bf16* p, size_t* at = nullptr);
+    /// \brief the host wrote elems elements at p (nothing if p is no staging buffer)
+    void _host_wrote(const bf16* p, size_t elems);
+    /// \brief a flush of staging buffer i's first elems elements
+    void _flushed(int i, size_t elems) {
+        if (i >= 0 && elems >= stage_dirty[i]) stage_dirty[i] = 0;
+    }
+    /// \brief the norms the previous block already wrote: the attention block's input
+    ///        norm (into its s_xn, by _ffn), the FFN's two input norms (into its s_xn and
+    ///        xn, by _attention_block)
+    bool attn_input_normed = false, ffn_input_normed = false;
     /// \brief scratch for a matmul's x or y: overlay staging buffer `index` (0 / 1)
     ///        with room for dq_rows(L) rows of `row` (and the NPU attention's
     ///        attn_rows(L)) when the matmuls run on the NPU (then they need no copies),
@@ -114,7 +137,9 @@ private:
     ///        0 = position win_begin), whose rows then go into the ring too
     void _attention_npu(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows, int win_begin,
                         int q_stride);
-    void _ffn(int layer, bf16* x, int L, gemma4_moe_layer_buffers& buf);
+    /// \param next the next layer's buffers (nullptr: the last layer): its input norm is
+    ///        written with the residual (on the overlay)
+    void _ffn(int layer, bf16* x, int L, gemma4_moe_layer_buffers& buf, const gemma4_moe_layer_buffers* next);
     /// \brief moe_sum += every routed expert, a group of experts in one overlay run per
     ///        projection (the GLU fused into the up_gate run), pipelined against the
     ///        host's gather / weighted sum of the other groups
@@ -122,16 +147,31 @@ private:
     ///       as the per-expert path does
     /// \param npu_free called before the first run, after the first gathers: waits for
     ///        what still runs on the NPU (the dense MLP)
+    /// \param first_running called while the first run is on the NPU
+    /// \param row_done called for each row once its sum is complete (in the last weighted
+    ///        sum, on the host pool)
     void _moe_batched(int layer, int L, const std::vector<gemma4_moe_cpu::expert_task>& tasks,
-                      gemma4_moe_layer_buffers& buf, const std::function<void()>& npu_free);
+                      gemma4_moe_layer_buffers& buf, const std::function<void()>& npu_free,
+                      const std::function<void()>& first_running, const std::function<void(int)>& row_done);
+    /// \brief GEMMA4_MOE_NPU_TIMELINE: the NPU's busy / idle time since t0, by run
+    void _timeline_report(std::chrono::steady_clock::time_point t0);
     /// \brief groups a layer's experts are split into, pipelined against each other
     ///        (GEMMA4_MOE_BATCH_GROUPS)
     int batch_groups = std::max(1, std::getenv("GEMMA4_MOE_BATCH_GROUPS") ? std::atoi(std::getenv("GEMMA4_MOE_BATCH_GROUPS")) : 2);
+    /// \brief the last group's share of the rows in % (GEMMA4_MOE_BATCH_LAST, default
+    ///        100 / (groups + 1), e.g. 33 of 2): its weighted sum is the one the NPU waits
+    ///        for, so it is smaller than the others
+    int _batch_last_pct() const {
+        const char* e = std::getenv("GEMMA4_MOE_BATCH_LAST");
+        const int pct = e ? std::atoi(e) : 100 / (std::max(1, batch_groups) + 1);
+        return std::min(100, std::max(1, pct));
+    }
 
     // GEMMA4_MOE_TIME_PREFILL=1: time per stage, summed over a forward() and printed at its end
     enum stage_t { S_NORM, S_MM_ATTN, S_MM_O, S_ROPE_KV, S_ATTN, S_MM_DENSE, S_ROUTER, S_MM_EXPERT, S_GLU_ADD,
                    S_GATHER, S_SCATTER, S_COUNT };
     double stage_us[S_COUNT] = {};
     double attn_sliding_us = 0.0, attn_global_us = 0.0;   // of S_ATTN: start to end of the NPU runs
+    long long moe_rows_real = 0, moe_rows_run = 0;          // batched experts' rows (timeline report)
     double moe_sync_us = 0.0;                              // of S_GATHER + S_SCATTER: the BO syncs
 };
