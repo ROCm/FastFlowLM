@@ -9,6 +9,8 @@
 // Q1_SPLIT build: +-d = A + B, A = d with its last bf16 mantissa bit cleared (7-bit bfp16), B = that bit alone
 // (+-2^(e-7) or 0). Needs every scale to be a bf16 number. Both tiles are exact, so the per-128 scale pass is gone.
 // One w piece = one n slice, one n pair, one 128 k group: [k8 (16)][A nb0, A nb1, B nb0, B nb1] tiles of 72 B.
+// Q1_W7 (prefill only): one tile per k block, lane value +-r(d), r = d rounded to 7 significant bits (to nearest,
+// ties to even); a piece uses its first half: [k8 (16)][R nb0, R nb1]. Same pieces, buffers and host interface.
 // A core pair keeps 8 pieces: pair p's pieces i = 2 s + g at w3_p + 4608 i (i < 3) and w1_p (i = 3).
 static constexpr int W_PIECE_BYTES = 16 * 4 * W_TILE_BYTES;
 #ifndef Q1_SPLIT_UNROLL
@@ -33,6 +35,9 @@ q1_split_parts(const int16 *sc_g, int row, aie::vector<bf16, 64> &a0, aie::vecto
     aie::vector<bf16, 32> hi, lo;
     q1_scale_parts<32>(aie::load_v<32>(sc_g), hi, lo);
     aie::vector<int16, 32> h = hi.template cast_to<int16>();
+#if Q1_W7
+    h = aie::bit_and((int16)~1, aie::add(h, aie::downshift(aie::bit_and((int16)2, h), 1)));
+#endif
     aie::vector<int16, 32> odd = aie::neg(aie::bit_and((int16)1, h));
     aie::vector<int16, 32> a = aie::bit_and((int16)~1, h);
     aie::vector<int16, 32> b = aie::bit_and(aie::sub(aie::bit_and((int16)0xFF80, h), (int16)(7 << 7)), odd);
@@ -72,8 +77,10 @@ static inline void _Q1_split(bfp16ebs8 *__restrict piece0, bfp16ebs8 *__restrict
             aie::vector<bf16, 64> s1 = aie::concat(z1.first, z1.second);
             w_out << ::to_v64bfp16ebs8(aie::mul(s0, a0));
             w_out << ::to_v64bfp16ebs8(aie::mul(s1, a1));
+#if !Q1_W7
             w_out << ::to_v64bfp16ebs8(aie::mul(s0, b0));
             w_out << ::to_v64bfp16ebs8(aie::mul(s1, b1));
+#endif
         }
     }
 }
@@ -106,6 +113,12 @@ mm_chunk_split(float *y_base, const uint8 *__restrict x, const uint8 *w00, const
                 auto a1 = xs.pop();
                 auto p0 = ws.pop();
                 auto p1 = ws.pop();
+#if Q1_W7
+                c00 = mac_8x8_8x8T(a0, p0, c00);
+                c01 = mac_8x8_8x8T(a0, p1, c01);
+                c10 = mac_8x8_8x8T(a1, p0, c10);
+                c11 = mac_8x8_8x8T(a1, p1, c11);
+#else
                 auto r0 = ws.pop();
                 auto r1 = ws.pop();
                 c00 = mac_8x8_8x8T(a0, p0, c00);
@@ -116,6 +129,7 @@ mm_chunk_split(float *y_base, const uint8 *__restrict x, const uint8 *w00, const
                 c01 = mac_8x8_8x8T(a0, r1, c01);
                 c10 = mac_8x8_8x8T(a1, r0, c10);
                 c11 = mac_8x8_8x8T(a1, r1, c11);
+#endif
             }
         }
         aie::store_v(y_out,          c00.template to_vector<float>());

@@ -7,6 +7,7 @@
 //        DUMP_PREFIX=<path>  write every output to <path>_<shape>_L<rows>.bin (bitwise comparison of two builds)
 //        SOAK=<n>            n extra runs per case, outputs compared with the first
 //        DIAG_N=1            fraction of wrong outputs by n % 64 and by 16-row block (finds layout bugs)
+//        R7_REF=1            also (c): the bfp16 x with every scale rounded to 7 significant bits (the Q1_W7 build)
 // Weights are random signs and scales packed in the model's layout; x is bf16 with a few large channels.
 // References in fp64 on sampled rows: (a) the x the NPU sees (bfp16, pack_x), (b) the bf16 x.
 #include <bits/stdc++.h>
@@ -85,8 +86,16 @@ static void pack_weights(uint8_t* dst, const Q1Weights& w) {
         }
 }
 
+// d rounded to 7 significant bits, to nearest, ties to even (fenv default mode)
+static double round7(double d) {
+    if (d == 0) return d;
+    int e;
+    const double m = std::frexp(d, &e);
+    return std::ldexp(std::nearbyint(m * 128), e - 7);
+}
+
 // fp64 y[n] for one x row
-static void ref_row(double* y, const double* x, const Q1Weights& w) {
+static void ref_row(double* y, const double* x, const Q1Weights& w, bool r7 = false) {
     const uint32_t G = w.Din / 128;
     #pragma omp parallel for schedule(static)
     for (uint32_t n = 0; n < w.Dout; n++) {
@@ -95,7 +104,8 @@ static void ref_row(double* y, const double* x, const Q1Weights& w) {
         for (uint32_t g = 0; g < G; g++) {
             double part = 0;
             for (int k = 0; k < 128; k++) part += s[128 * g + k] * x[128 * g + k];
-            acc += part * half_to_double(w.d[(size_t)n * G + g]);
+            const double d = half_to_double(w.d[(size_t)n * G + g]);
+            acc += part * (r7 ? round7(d) : d);
         }
         y[n] = acc;
     }
@@ -217,7 +227,8 @@ int main(int argc, char** argv) {
             std::vector<uint32_t> sample;
             for (uint32_t i = 0; i < 48; i++) sample.push_back((uint32_t)((uint64_t)i * rows / 48));
             sample.push_back(rows - 1);
-            Stats sa, sb;
+            const bool r7 = getenv("R7_REF") && atoi(getenv("R7_REF"));
+            Stats sa, sb, sc;
             std::vector<double> xa(sh.Din), xb(sh.Din), ya(sh.Dout), yb(sh.Dout);
             for (uint32_t l : sample) {
                 uint8_t blk[9];
@@ -226,13 +237,13 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < 8; i++) xa[k + i] = pack_x::block_value(blk, i);
                 }
                 for (uint32_t k = 0; k < sh.Din; k++) xb[k] = bf16_bits_to_double(x[(size_t)l * sh.Din + k]);
-                for (int pass = 0; pass < 2; pass++) {
-                    const std::vector<double>& xr = pass ? xb : xa;
-                    std::vector<double>& yr = pass ? yb : ya;
-                    Stats& st = pass ? sb : sa;
-                    ref_row(yr.data(), xr.data(), ws[0]);
+                for (int pass = 0; pass < (r7 ? 3 : 2); pass++) {
+                    const std::vector<double>& xr = pass == 1 ? xb : xa;
+                    std::vector<double>& yr = pass == 1 ? yb : ya;
+                    Stats& st = pass == 2 ? sc : pass ? sb : sa;
+                    ref_row(yr.data(), xr.data(), ws[0], pass == 2);
                     if (glu) {
-                        ref_row(yr.data() + Dy, xr.data(), ws[1]);
+                        ref_row(yr.data() + Dy, xr.data(), ws[1], pass == 2);
                         for (uint32_t n = 0; n < Dy; n++) {
                             const double u = yr[n], g = yr[Dy + n];
                             yr[n] = u * g / (1.0 + std::exp(-g));
@@ -262,6 +273,7 @@ int main(int argc, char** argv) {
             printf("%s,%u,%u,%u,%.2f,%.1f,%.1f,%.2f", sh.name, rows, geo.covered, geo.m, gf, med, mn, med > 0 ? gf / med * 1e3 : 0.0);
             sa.print("(a)bfp16x");
             sb.print("(b)bf16x");
+            if (r7) sc.print("(c)bfp16x_r7");
             printf("\n");
             fflush(stdout);
         }

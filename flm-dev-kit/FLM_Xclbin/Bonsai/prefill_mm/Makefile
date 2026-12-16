@@ -14,6 +14,12 @@ IRON_ARGS := ${MODEL_TYPE}
 
 # Q1_SPLIT=1 (default): exact two-tile weight split (kernel/q1_split.h); needs every scale to be a bf16 number.
 # Q1_SPLIT=0: the scale-pass build. Switch in a clean tree (make clean_all): the build stamps do not see the flag.
+# Q1_W7=1: the split build with one tile per block, scales rounded to 7 significant bits (prefill only).
+Q1_W7 ?= 0
+ifeq ($(Q1_W7),1)
+override Q1_SPLIT := 1
+KERNEL_ARGS += -DQ1_W7=1
+endif
 Q1_SPLIT ?= 1
 ifeq ($(Q1_SPLIT),1)
 KERNEL_ARGS += -DQ1_SPLIT=1
