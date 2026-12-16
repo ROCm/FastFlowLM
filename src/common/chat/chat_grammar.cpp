@@ -96,10 +96,14 @@ json grammar_content(const std::string& ebnf) {
 /// \note As EBNF string literals. The separator between two parts of a call is at
 ///       most one whitespace character (see qwen_xml_arguments), so these are all of
 ///       its spellings; the parser ends a value, a function and a block the same way.
+///       The next parameter is "<parameter" without its "=": a model that wants a
+///       parameter the schema does not allow, such as a second city when one call may
+///       hold one, otherwise writes "<parameter>city>Tokyo" into the value instead
+///       (minicpm-ocr:1.0, until max_tokens). Indented XML still passes.
 std::string qwen_xml_value_ends() {
     std::string out;
     for (const char* ws : {"", "\\n", " ", "\\t", "\\r"}) {
-        for (const auto& [close, next] : {std::pair{"</parameter>", "<parameter="}, std::pair{"</parameter>", "</function>"},
+        for (const auto& [close, next] : {std::pair{"</parameter>", "<parameter"}, std::pair{"</parameter>", "</function>"},
                                           std::pair{"</function>", "</tool_call>"}, std::pair{"</function>", "<function="}}) {
             out += std::string(out.empty() ? "" : ", ") + "\"" + close + ws + next + "\"";
         }
