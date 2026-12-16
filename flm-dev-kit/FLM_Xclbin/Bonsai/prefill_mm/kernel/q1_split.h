@@ -11,24 +11,38 @@
 // One w piece = one n slice, one n pair, one 128 k group: [k8 (16)][A nb0, A nb1, B nb0, B nb1] tiles of 72 B.
 // A core pair keeps 8 pieces: pair p's pieces i = 2 s + g at w3_p + 4608 i (i < 3) and w1_p (i = 3).
 static constexpr int W_PIECE_BYTES = 16 * 4 * W_TILE_BYTES;
+#ifndef Q1_SPLIT_UNROLL
+#define Q1_SPLIT_UNROLL 4   // k blocks per loop step of the mmul (4: the loop software-pipelines; 16 overflows the stack)
+#endif
 
-// 8 int16 -> 64 lanes, lane 8 n + k = s[n] (the n lanes of an 8 n x 8 k mmul B tile)
-static inline __attribute__((always_inline)) aie::vector<int16, 64> q1_spread8(const int16 *s) {
-    aie::vector<int16, 64> r = aie::broadcast<int16, 64>(s[0]);
-    for (int n = 1; n < 8; n++)
-        r = aie::select(r, aie::broadcast<int16, 64>(s[n]), aie::mask<64>::from_uint64(0xFFull << (8 * n)));
-    return r;
+// v = 16 values, each twice (lanes 2 i, 2 i + 1 = s[i]) -> lane 8 n + k = s[n] (n0) and s[8 + n] (n1): the n lanes of
+// the two 8 n x 8 k mmul B tiles of a 16-row pair
+static inline __attribute__((always_inline)) void
+q1_spread16(aie::vector<int16, 32> v, aie::vector<int16, 64> &n0, aie::vector<int16, 64> &n1) {
+    auto z = aie::interleave_zip(v, v, 1);
+    auto z0 = aie::interleave_zip(z.first, z.first, 1);
+    auto z1 = aie::interleave_zip(z.second, z.second, 1);
+    n0 = aie::concat(z0.first, z0.second);
+    n1 = aie::concat(z1.first, z1.second);
 }
 
+// the 32 fp16 scales of one 128 k group -> A and B bf16 lane vectors of this core's 16 rows (row 0 or 16)
 static inline __attribute__((always_inline)) void
-q1_split_parts(const int16 *s, aie::vector<bf16, 64> &a, aie::vector<bf16, 64> &b) {
-    aie::vector<bf16, 64> hi, lo;
-    q1_scale_parts<64>(q1_spread8(s), hi, lo);
-    aie::vector<int16, 64> h = hi.template cast_to<int16>();
-    aie::vector<int16, 64> odd = aie::neg(aie::bit_and((int16)1, h));
-    aie::vector<int16, 64> b_bits = aie::sub(aie::bit_and((int16)0xFF80, h), (int16)(7 << 7));
-    a = aie::bit_and((int16)~1, h).template cast_to<bf16>();
-    b = aie::bit_and(b_bits, odd).template cast_to<bf16>();
+q1_split_parts(const int16 *sc_g, int row, aie::vector<bf16, 64> &a0, aie::vector<bf16, 64> &b0,
+               aie::vector<bf16, 64> &a1, aie::vector<bf16, 64> &b1) {
+    aie::vector<bf16, 32> hi, lo;
+    q1_scale_parts<32>(aie::load_v<32>(sc_g), hi, lo);
+    aie::vector<int16, 32> h = hi.template cast_to<int16>();
+    aie::vector<int16, 32> odd = aie::neg(aie::bit_and((int16)1, h));
+    aie::vector<int16, 32> a = aie::bit_and((int16)~1, h);
+    aie::vector<int16, 32> b = aie::bit_and(aie::sub(aie::bit_and((int16)0xFF80, h), (int16)(7 << 7)), odd);
+    auto za = aie::interleave_zip(a, a, 1);
+    auto zb = aie::interleave_zip(b, b, 1);
+    aie::vector<int16, 64> x0, x1, y0, y1;
+    q1_spread16(row ? za.second : za.first, x0, x1);
+    q1_spread16(row ? zb.second : zb.first, y0, y1);
+    a0 = x0.template cast_to<bf16>(); a1 = x1.template cast_to<bf16>();
+    b0 = y0.template cast_to<bf16>(); b1 = y1.template cast_to<bf16>();
 }
 
 /// @brief One core's half of a 1-bit block -> the A / B bfp16 tiles of its n pair, both 128 k groups.
@@ -36,14 +50,13 @@ q1_split_parts(const int16 *s, aie::vector<bf16, 64> &a, aie::vector<bf16, 64> &
 /// @param qw              the block; @param row first row this core owns (0 or 16)
 static inline void _Q1_split(bfp16ebs8 *__restrict piece0, bfp16ebs8 *__restrict piece1, const uint8 *__restrict qw,
                              int row) {
-    const int16 *sc = (const int16 *)qw + row;
+    const int16 *sc = (const int16 *)qw;
     const aie::vector<bf16, 32> one  = aie::broadcast<bf16, 32>((bf16)1.0f);
     const aie::vector<bf16, 32> mone = aie::broadcast<bf16, 32>((bf16)-1.0f);
     const uint32 *bits = (const uint32 *)(qw + Q1_SCALE_BYTES) + row / 8;
     for (int g = 0; g < 2; g++) {
         aie::vector<bf16, 64> a0, b0, a1, b1;
-        q1_split_parts(sc + 32 * g, a0, b0);
-        q1_split_parts(sc + 32 * g + 8, a1, b1);
+        q1_split_parts(sc + 32 * g, row, a0, b0, a1, b1);
         aie::block_vector_output_buffer_stream<bfp16ebs8, 64> w_out(g == 0 ? piece0 : piece1);
         const uint32 *pb = bits + 4 * g;
         AIE_PREPARE_FOR_PIPELINING
@@ -66,29 +79,24 @@ static inline void _Q1_split(bfp16ebs8 *__restrict piece0, bfp16ebs8 *__restrict
 }
 
 // one 128 k x chunk of an m16 group against both n slices: 4 blocks (s, p) of 2 m8 x 2 n8, each over 16 k blocks of
-// A and B tiles, added straight into y_acc. ZERO: the first chunk of a call starts from 0.
-template <bool ZERO>
+// A and B tiles, added straight into y_acc (zeroed at the start of the call by q1_zero_y).
+// The odd core takes the pairs in the order p1, p0 (SWAP), so the two cores never read the same piece at once.
+template <bool SWAP>
 static inline __attribute__((always_inline)) void
-mm_chunk_split(const float *__restrict y_in, float *__restrict y_out, const uint8 *__restrict x,
-               const uint8 *w00, const uint8 *w01, const uint8 *w10, const uint8 *w11) {
-    for (int q = 0; q < 4; q++) {                     // q = 2 s + p; n8 tiles 4 s + 2 p + nb
+mm_chunk_split(float *y_base, const uint8 *__restrict x, const uint8 *w00, const uint8 *w01, const uint8 *w10, const uint8 *w11) {
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; r++) {
+        const int q = SWAP ? r ^ 1 : r;               // q = 2 s + p; n8 tiles 4 s + 2 p + nb = 2 q + nb
         const uint8 *wp = q == 0 ? w00 : q == 1 ? w01 : q == 2 ? w10 : w11;
+        const float *__restrict y_in = y_base + 2 * 64 * q;
+        float *__restrict y_out = y_base + 2 * 64 * q;
         aie::accum<accfloat, 64> c00, c01, c10, c11;
-        if constexpr (ZERO) {
-            c00 = aie::zeros<accfloat, 64>(); c01 = aie::zeros<accfloat, 64>();
-            c10 = aie::zeros<accfloat, 64>(); c11 = aie::zeros<accfloat, 64>();
-        } else {
-            c00.from_vector(aie::load_v<64>(y_in));
-            c01.from_vector(aie::load_v<64>(y_in + 64));
-            c10.from_vector(aie::load_v<64>(y_in + 8 * 64));
-            c11.from_vector(aie::load_v<64>(y_in + 9 * 64));
-        }
-        y_in += 2 * 64;
+        c00.from_vector(aie::load_v<64>(y_in));
+        c01.from_vector(aie::load_v<64>(y_in + 64));
+        c10.from_vector(aie::load_v<64>(y_in + 8 * 64));
+        c11.from_vector(aie::load_v<64>(y_in + 9 * 64));
         aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8 *)x);
         aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8 *)wp);
-#ifndef Q1_SPLIT_UNROLL
-#define Q1_SPLIT_UNROLL 4
-#endif
         AIE_PREPARE_FOR_PIPELINING
         AIE_LOOP_RANGE(16 / Q1_SPLIT_UNROLL, 16 / Q1_SPLIT_UNROLL)
         for (int k = 0; k < 16 / Q1_SPLIT_UNROLL; k++) {
@@ -114,16 +122,24 @@ mm_chunk_split(const float *__restrict y_in, float *__restrict y_out, const uint
         aie::store_v(y_out + 64,     c01.template to_vector<float>());
         aie::store_v(y_out + 8 * 64, c10.template to_vector<float>());
         aie::store_v(y_out + 9 * 64, c11.template to_vector<float>());
-        y_out += 2 * 64;
     }
 }
 
 // the pieces of chunk g: (s 0, p 0/1) = w3 + 4608 g, (s 1, p 0/1) = g ? w1 : w3 + 9216
-template <bool ZERO>
+template <bool SWAP>
 static inline __attribute__((always_inline)) void
 mm_split(float *__restrict y_group, const uint8 *__restrict x, int g, const uint8 *w_e3, const uint8 *w_e1,
          const uint8 *w_o3, const uint8 *w_o1) {
     const uint8 *s0p0 = w_e3 + g * W_PIECE_BYTES, *s0p1 = w_o3 + g * W_PIECE_BYTES;
     const uint8 *s1p0 = g ? w_e1 : w_e3 + 2 * W_PIECE_BYTES, *s1p1 = g ? w_o1 : w_o3 + 2 * W_PIECE_BYTES;
-    mm_chunk_split<ZERO>(y_group, y_group, x, s0p0, s0p1, s1p0, s1p1);
+    mm_chunk_split<SWAP>(y_group, x, s0p0, s0p1, s1p0, s1p1);
+}
+
+static inline void q1_zero_y(float *__restrict y) {
+    const aie::vector<float, 64> z = aie::zeros<float, 64>();
+    AIE_LOOP_RANGE(NPU_M_TILE * NPU_N_TILE / 64, NPU_M_TILE * NPU_N_TILE / 64)
+    for (int i = 0; i < NPU_M_TILE * NPU_N_TILE / 64; i++) {
+        aie::store_v(y, z);
+        y += 64;
+    }
 }

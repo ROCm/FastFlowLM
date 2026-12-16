@@ -53,6 +53,9 @@ extern "C" {
         TSG();
         int k_div_k_slice = NPU_K_TILE / k_slice;
 
+#if Q1_SPLIT
+        q1_zero_y(y_acc);
+#endif
         int k = 0;
         do {
             for (int j = 0; j < k_div_k_slice; j++){
@@ -92,8 +95,7 @@ extern "C" {
                         is_x_ping = !is_x_ping;
                         const uint8 *x = is_x_ping ? x_ping : x_pong;
 #ifndef DIAG_NO_MAC
-                        if (k == 0 && j == 0 && g == 0) mm_split<true>(y_acc + i * m_slice * NPU_N_TILE, x, g, w_e3, w_e1, w_o3, w_o1);
-                        else mm_split<false>(y_acc + i * m_slice * NPU_N_TILE, x, g, w_e3, w_e1, w_o3, w_o1);
+                        mm_split<true>(y_acc + i * m_slice * NPU_N_TILE, x, g, w_e3, w_e1, w_o3, w_o1);
 #endif
                         _lock_release(x_prod_lock);
                     }
