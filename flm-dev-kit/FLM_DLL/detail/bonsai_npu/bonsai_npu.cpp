@@ -2,12 +2,12 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file bonsai_npu.cpp
-/// \brief engine for Bonsai-8B (1-bit Qwen3-8B): NPU decode, host prefill
+/// \brief engine for Bonsai-8B (1-bit Qwen3-8B): NPU decode and NPU prefill
 /// \note  The decode loop is hunyuan_npu's: 36 layer runs (+ the lm_head) in one runlist, two slots
 ///        so the next token's sequences are built while this token is on the array, bfp16 copy of
-///        the finished KV chunks. The prefill runs the same graph on the host (bonsai_host.hpp) and
-///        leaves the KV cache in the array's layout. BONSAI_HOST=1 runs decode and lm_head on the
-///        host too (the reference path; no xclbin is loaded).
+///        the finished KV chunks. The prefill (bonsai_npu_prefill.cpp) leaves the KV cache in the
+///        array's layout; BONSAI_PREFILL=host runs it on the host (bonsai_host.hpp). BONSAI_HOST=1 runs
+///        everything on the host (the reference path; no xclbin is loaded).
 #include <omp.h>
 #include <chrono>
 #include <cstdlib>
@@ -31,6 +31,19 @@ bonsai_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int M
     desc.build(config);
     this->MAX_L = (uint32_t)MAX_L;
     this->on_npu = !bonsai_env_flag("BONSAI_HOST", false);
+    {
+        const char* v = std::getenv("BONSAI_PREFILL");
+        this->prefill_on_npu = !(v && std::string(v) == "host");
+        const char* a = std::getenv("BONSAI_PREFILL_ATTN");
+        this->prefill_attn_host = a && std::string(a) == "host";
+        const char* p = std::getenv("BONSAI_PREFILL_PIECE");
+        if (p) this->prefill_piece = std::atoi(p);
+        if (this->prefill_piece < 512 || this->prefill_piece % 512) {
+            throw std::runtime_error("bonsai_npu: BONSAI_PREFILL_PIECE must be a positive multiple of 512");
+        }
+        this->profile = bonsai_env_flag("BONSAI_PROFILE", false);
+        this->pf_check = bonsai_env_flag("BONSAI_PF_CHECK", false);
+    }
     this->sequence = std::make_unique<bonsai_npu_sequence>(desc, bonsai_npu_sequence::kv_cache_rows(this->MAX_L));
     this->host = std::make_unique<bonsai_host_graph>(&desc, sequence.get());
 
@@ -144,7 +157,7 @@ void bonsai_npu::Impl::_check_scales() {
     bad = bonsai::count_bad_block_scales(lm_head_weights.data(), desc.vocab_size_padded, desc.D, desc.vocab_size, first);
     if (bad) fail("lm_head.weight (row)", bad, first);
     scale_check_ms = us_since(t0) / 1000.0;
-    DEBUG_BLOCK(1, std::cout << "bonsai_npu: scale check " << scale_check_ms << " ms" << std::endl;)
+    if (profile) std::fprintf(stderr, "[bonsai] scale check %.1f ms\n", scale_check_ms);
 }
 
 void bonsai_npu::Impl::embed(int id, bf16* out) {
@@ -289,6 +302,10 @@ buffer<bf16> bonsai_npu::Impl::prefill(std::vector<int>& ids) {
                                  + std::to_string(current_context_length) + " already cached + "
                                  + std::to_string(ids.size()) + " requested exceeds it");
     }
+    return _prefill_uses_npu() ? _prefill_npu(ids) : _prefill_host(ids);
+}
+
+buffer<bf16> bonsai_npu::Impl::_prefill_host(std::vector<int>& ids) {
     const size_t total = ids.size();
     std::vector<bf16> hidden;
     for (size_t start = 0; start < total; start += BONSAI_PREFILL_PIECE) {

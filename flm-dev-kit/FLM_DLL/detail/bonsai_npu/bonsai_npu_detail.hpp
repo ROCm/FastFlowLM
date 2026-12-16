@@ -11,6 +11,7 @@
 #include "bonsai_npu_sequence.hpp"
 #include "bonsai_bfp16.hpp"
 #include "bonsai_host.hpp"
+#include "bonsai_prefill.hpp"
 
 struct bonsai_npu::Impl {
     LM_Config config;
@@ -23,6 +24,19 @@ struct bonsai_npu::Impl {
     int current_context_length = 0;
     /// @brief decode and lm_head on the array; false with BONSAI_HOST=1 (no xclbin is loaded)
     bool on_npu = true;
+    /// @brief BONSAI_PREFILL=host runs the prefill on the host (the reference); default: on the array
+    bool prefill_on_npu = true;
+    /// @brief BONSAI_PREFILL_OVERLAY=0 runs the matmul and the attention as two xclbins (context switches)
+    bool prefill_overlay = false;
+    /// @brief BONSAI_PREFILL_ATTN=host keeps the prefill attention on the host (debug; also past 16K keys)
+    bool prefill_attn_host = false;
+    /// @brief rows per NPU prefill piece (BONSAI_PREFILL_PIECE, a multiple of 512)
+    int prefill_piece = 2048;
+    /// @brief BONSAI_PROFILE=1: print the prefill stage times of every call
+    bool profile = false;
+    /// @brief BONSAI_PF_CHECK=1: each prefill stage against a host reference from the same inputs (slow)
+    bool pf_check = false;
+    std::unique_ptr<bonsai_prefill_state> pf;
 
     bool is_checkpoint_valid = false;
     int checkpoint_context_length = 0;
@@ -76,6 +90,12 @@ struct bonsai_npu::Impl {
     buffer<bf16> _forward_npu(int ids, bool need_logits);
     buffer<bf16> _forward_host(int ids, bool need_logits);
     buffer<bf16> prefill(std::vector<int>& ids);
+    buffer<bf16> _prefill_host(std::vector<int>& ids);
+    buffer<bf16> _prefill_npu(std::vector<int>& ids);
+    bool _prefill_uses_npu() const;
+    void _pf_setup();
+    void _pf_build(int L, int L0);
+    void _pf_piece(int L, int L0);
     buffer<bf16> get_logits(const bf16* hidden);
 
     void embed(int id, bf16* out);

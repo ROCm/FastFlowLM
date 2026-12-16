@@ -10,6 +10,7 @@
 #include <immintrin.h>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include "buffer.hpp"
 #include "typedef.hpp"
 
@@ -151,6 +152,61 @@ inline void _bfp16_rne_vt_tile_group(uint8_t* group_tiles, const bf16* rows, int
                 for (int r = 0; r < 8; r++) {
                     tile[r * 9 + 1 + k] = q8[r];
                 }
+            }
+        }
+    }
+}
+
+/// _bfp16_rne_tile_group from fp32 rows (the prefill q, scaled in fp32 before its one rounding):
+/// 16 rows x Din -> [Din / 8][2 row blocks][72 B]. Same rule as the bf16 packer and as
+/// FLM_Xclbin/Bonsai/prefill_attn/host/pack.hpp (rne): each value's 24-bit mantissa is shifted right
+/// by 17 + (block exponent - its exponent), capped at 31, ties to even; a positive value that
+/// reaches 128 moves its block to the next exponent. Subnormal inputs read as 0. Din % 16 == 0.
+inline void _bfp16_rne_tile_group_f32(uint8_t* group_tiles, const float* rows, int Din, int row_stride) {
+    const __m512i exp_mask = _mm512_set1_epi32(0xFF);
+    const __m512i mant_mask = _mm512_set1_epi32(0x7FFFFF);
+    const __m512i implicit_one = _mm512_set1_epi32(0x800000);
+    const __m512i one = _mm512_set1_epi32(1);
+    const __m512i base_shift = _mm512_set1_epi32(17);
+    const __m512i max_shift = _mm512_set1_epi32(31);
+    const __m512i top = _mm512_set1_epi32(128);
+    const __m512i zero = _mm512_setzero_si512();
+    auto block_max = [](__m512i v) {
+        v = _mm512_max_epu32(v, _mm512_shuffle_epi32(v, _MM_PERM_BADC));
+        v = _mm512_max_epu32(v, _mm512_shuffle_epi32(v, _MM_PERM_CDAB));
+        return _mm512_max_epu32(v, _mm512_shuffle_i32x4(v, v, _MM_SHUFFLE(2, 3, 0, 1)));
+    };
+    auto round_shift = [&](__m512i mag, __m512i d) {
+        const __m512i sh = _mm512_min_epu32(_mm512_add_epi32(d, base_shift), max_shift);
+        const __m512i half_minus_one = _mm512_sub_epi32(_mm512_sllv_epi32(one, _mm512_sub_epi32(sh, one)), one);
+        const __m512i odd = _mm512_and_si512(_mm512_srlv_epi32(mag, sh), one);
+        return _mm512_srlv_epi32(_mm512_add_epi32(_mm512_add_epi32(mag, half_minus_one), odd), sh);
+    };
+    for (int r = 0; r < 16; r++) {
+        for (int kb = 0; kb < Din / 8; kb += 2) {
+            const __m512i bits = _mm512_castps_si512(_mm512_loadu_ps(rows + (size_t)r * row_stride + kb * 8));
+            const __m512i exp = _mm512_and_si512(_mm512_srli_epi32(bits, 23), exp_mask);
+            const __mmask16 normal = _mm512_cmpneq_epi32_mask(exp, zero);
+            const __mmask16 negative = _mm512_movepi32_mask(bits);
+            const __m512i mag = _mm512_maskz_mov_epi32(normal, _mm512_or_si512(_mm512_and_si512(bits, mant_mask), implicit_one));
+            __m512i max_exp = block_max(exp);
+            const __m512i d = _mm512_sub_epi32(max_exp, exp);
+            __m512i q = round_shift(mag, d);
+            const __mmask16 overflow = _mm512_mask_cmpge_epu32_mask(~negative, q, top);
+            if (overflow) {
+                const __m512i bump = block_max(_mm512_maskz_mov_epi32(overflow, one));
+                max_exp = _mm512_add_epi32(max_exp, bump);
+                q = round_shift(mag, _mm512_add_epi32(d, bump));
+            }
+            const __m512i mantissa = _mm512_mask_sub_epi32(q, negative, zero, q);
+            alignas(16) uint8_t q8[16];
+            alignas(64) uint32_t e32[16];
+            _mm_store_si128((__m128i*)q8, _mm512_cvtepi32_epi8(mantissa));
+            _mm512_store_si512((void*)e32, max_exp);
+            for (int b = 0; b < 2; b++) {
+                uint8_t* blk = group_tiles + (size_t)(kb + b) * 144 + (r / 8) * 72 + (r % 8) * 9;
+                blk[0] = (uint8_t)e32[8 * b];
+                std::memcpy(blk + 1, q8 + 8 * b, 8);
             }
         }
     }
