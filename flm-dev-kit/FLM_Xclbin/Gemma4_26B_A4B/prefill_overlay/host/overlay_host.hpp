@@ -7,7 +7,8 @@
 // A run of an op = [switch, if another op was configured] + per-core RTP block
 // + "go" (op lock = 1) + the op's usual shim DMAs. gen_dq_run / gen_attn_run
 // copy gen_dequant_mm_rtm (dequant_mm_bfp16_rtm2_glu_512x512x512/host/seq_gen.hpp)
-// and gen_seq_1_4 (../attention_prefill/host/seq_gen.hpp); only their RTP part changed.
+// and the Gemma 4 sliding attention sequence (FLM_DLL gemma4_moe_prefill_attention.cpp);
+// only their RTP part changed.
 #pragma once
 #include <set>
 #include <tuple>
@@ -355,77 +356,76 @@ inline void gen_dq_run(npu_sequence* seq, int& configured, const uint32_t rows, 
     seq->cmds2seq();
 }
 
-/// @brief one attention run (Hy: dh 128, GQA, KV cache in the decode layout
-///        [K col0][K col1][V col0][V col1]). Buffers: arg 0 = o, 1 = q, 2 = kv cache.
+/// @brief one attention run of Gemma 4's sliding layers (dh 256, two q heads per kv head):
+///        o = attention of q rows L_begin .. L_begin + q_rows - 1 over kv rows, key `pos`
+///        of query `q` kept iff q - window < pos <= q (positions = kv buffer rows).
+///        Buffers: arg 0 = o, 1 = q, 2 = kv ([kv rows][kv_row] K, V from element v_base).
+///        The sequence of the engine's 12B sliding xclbin (gemma4_moe_prefill_attention.cpp
+///        gen_sliding): 4 CUs of 2 columns, q in halves over the first shim's two channels,
+///        each pair of CUs' kv head from the pair's last shim (columns 3, 7).
+/// @param q_rows a multiple of 128; the kernel reads kv rows up to
+///        L_begin + q_rows + 127 (rounded down to 128), which must exist (masked, finite)
 /// @param configured the op the array is set up for; updated to OP_ATTN
-inline void gen_attn_run(npu_sequence* seq, int& configured, const uint32_t L_begin, const uint32_t L_wanted,
-                         const int MAX_L, const int WINDOW_SIZE, const int lc, const int DH, const int Heads,
-                         const int KV_Heads, const int Num_of_d_in_KV_cache, const int KV_CACHE_SIZE,
-                         bool is_sliding_window = false) {
-    // 4 CUs of 2 columns; CUs 2h, 2h + 1 (columns 4h .. 4h + 3) share one K / V
-    // stream from shim 4h + 3, so their two heads must share a KV head
-    npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
-    assert(L_wanted % (lc * 8) == 0);
-    const int q_per_kv = Heads / KV_Heads;
-    const int using_window_size = is_sliding_window ? WINDOW_SIZE : MAX_L;
-    const int Q_chunks = L_wanted / (lc * 8);
-    const int num_cu = 4;
-    assert(Heads % num_cu == 0 && q_per_kv % 2 == 0);
+inline void gen_attn_run(npu_sequence* seq, int& configured, const uint32_t L_begin, const uint32_t q_rows,
+                         const uint32_t window, const uint32_t q_stride, const uint32_t o_stride,
+                         const uint32_t kv_row, const size_t v_base, const uint32_t heads, const uint32_t kv_heads,
+                         const uint32_t dh) {
+    static constexpr npu_tiles IT[4][2] = {{IT0, IT1}, {IT2, IT3}, {IT4, IT5}, {IT6, IT7}};
+    static constexpr uint32_t lc = 16, num_cu = 4, cols = 2, gqa = 2, kv_block = 128;
+    static constexpr uint32_t rows_per_round = lc * 8;
+    assert(heads % num_cu == 0 && kv_heads * gqa == heads && window % kv_block == 0 && q_rows % rows_per_round == 0);
+    const uint32_t chunks = q_rows / rows_per_round;
 
     seq->clear_cmds();
     const bool switched = configured != OP_ATTN;
     if (switched) gen_switch(seq, OP_ATTN, configured);
     configured = OP_ATTN;
     // one attn() call per head round
-    gen_dispatch(seq, OP_ATTN, Heads / num_cu, switched, ATTN_COLS,
-                 {{RTP_AT_L_BEGIN, L_begin}, {RTP_AT_L_CHUNKS, (uint32_t)Q_chunks},
-                  {RTP_AT_WINDOW, (uint32_t)using_window_size}});
+    gen_dispatch(seq, OP_ATTN, heads / num_cu, switched, ATTN_COLS,
+                 {{RTP_AT_L_BEGIN, L_begin}, {RTP_AT_L_CHUNKS, chunks}, {RTP_AT_WINDOW, window}});
 
-    const int data_per_round = lc * 8;
-    for (int head = 0; head < Heads / num_cu; head++) {
-        for (int round = 0; round < Q_chunks; round++) {
-            int Lq_current = L_begin + round * data_per_round;
-            int kv_begin = ((Lq_current - using_window_size) > 0) ? (Lq_current - using_window_size) : 0;
-            int kv_end = (Lq_current + 2 * data_per_round - 1) / data_per_round * data_per_round;
-            int kv_length = kv_end - kv_begin;
-            int bd_offset = (round % 2) * 8;
-            for (int cu = 0; cu < num_cu; cu++) {
-                int head_offset = head * num_cu + cu;
-                for (int col = 0; col < 2; col++) {
-                    size_t y_offset = head_offset * DH + (round * data_per_round + col * lc * 4) * DH * Heads;
-                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[cu][col], (npu_bd_id)(bd_offset + 0), it_channel_0,
-                        {0, 0, 0, (uint32_t)y_offset}, {1, 1, (uint32_t)4 * lc, (uint32_t)DH},
-                        {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, true);
+    for (uint32_t head = 0; head < heads / num_cu; head++) {
+        for (uint32_t round = 0; round < chunks; round++) {
+            const uint32_t Lq = L_begin + round * rows_per_round;
+            const uint32_t kv_begin = Lq > window ? Lq - window : 0;
+            // the kernel's own block count: from kv_begin past the round's last query row
+            const uint32_t kv_iters = (Lq + 2 * rows_per_round - 1 - kv_begin) / kv_block;
+            const uint32_t bd = (round % 2) * 8;   // double-buffered descriptors
+
+            for (uint32_t cu = 0; cu < num_cu; cu++) {
+                const uint32_t h = head * num_cu + cu;
+                for (uint32_t col = 0; col < cols; col++) {
+                    const uint32_t o_off = h * dh + (round * rows_per_round + col * lc * 4) * o_stride;
+                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[cu][col], (npu_bd_id)(bd + 0), it_channel_0,
+                                           {0, 0, 0, o_off}, {1, 1, 4 * lc, dh}, {0, 0, o_stride, 1}, -1, 0, true);
                 }
-                size_t q_offset = head_offset * DH + round * data_per_round * DH * Heads;
-                seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 1), it_channel_0,
-                    {0, 0, 0, (uint32_t)q_offset}, {1, 1, (uint32_t)lc * 4, (uint32_t)DH},
-                    {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, false);
-                seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd_offset + 2), it_channel_1,
-                    {0, 0, 0, (uint32_t)(q_offset + (size_t)lc * 4 * DH * Heads)}, {1, 1, (uint32_t)lc * 4, (uint32_t)DH},
-                    {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, false);
+                const uint32_t q_off = h * dh + round * rows_per_round * q_stride;
+                const npu_it_channel q_chan[2] = {it_channel_0, it_channel_1};
+                for (uint32_t part = 0; part < 2; part++) {
+                    seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[cu][0], (npu_bd_id)(bd + 1 + part), q_chan[part],
+                                           {0, 0, 0, q_off + part * lc * 4 * q_stride}, {1, 1, 4 * lc, dh},
+                                           {0, 0, q_stride, 1}, -1, 0, false);
+                }
             }
-            for (int half = 0; half < num_cu / 2; half++) {
-                int kv_head_offset = (head * num_cu + 2 * half) / q_per_kv;
-                int kv_chunk_offset = kv_head_offset / Num_of_d_in_KV_cache;
-                int kv_head_offset_in_chunk = kv_head_offset % Num_of_d_in_KV_cache;
-                size_t k_offset = (size_t)kv_chunk_offset * MAX_L * DH * Num_of_d_in_KV_cache
-                                  + (size_t)kv_head_offset_in_chunk * DH + (size_t)kv_begin * DH * Num_of_d_in_KV_cache;
-                seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[2 * half + 1][1], (npu_bd_id)(bd_offset + 3), it_channel_0,
-                    {0, 0, 0, (uint32_t)k_offset}, {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)DH},
-                    {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1}, -1, 0, false);
-                size_t v_offset = k_offset + KV_CACHE_SIZE / 2;
-                seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[2 * half + 1][1], (npu_bd_id)(bd_offset + 4), it_channel_1,
-                    {0, 0, 0, (uint32_t)v_offset}, {1, (uint32_t)kv_length / 128, (uint32_t)128, (uint32_t)DH},
-                    {0, (uint32_t)128 * DH * Num_of_d_in_KV_cache, (uint32_t)DH * Num_of_d_in_KV_cache, 1}, -1, 0, false);
+            // CUs 2i and 2i + 1 carry q heads head * 4 + 2i, + 2i + 1: kv head head * 2 + i
+            for (uint32_t i = 0; i < num_cu / gqa; i++) {
+                const uint32_t kv_head = head * (num_cu / gqa) + i;
+                const uint32_t k_off = kv_head * dh + kv_begin * kv_row;
+                seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[i * 2 + 1][1], (npu_bd_id)(bd + 3), it_channel_0,
+                                       {0, 0, 0, k_off}, {1, kv_iters, kv_block, dh},
+                                       {0, kv_block * kv_row, kv_row, 1}, -1, 0, false);
+                seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[i * 2 + 1][1], (npu_bd_id)(bd + 4), it_channel_1,
+                                       {0, 0, 0, (uint32_t)(k_off + v_base)}, {1, kv_iters, kv_block, dh},
+                                       {0, kv_block * kv_row, kv_row, 1}, -1, 0, false);
             }
+            // drain the previous round while this one is in flight
             if (round > 0) {
-                for (int cu = 0; cu < num_cu; cu++)
-                    for (int col = 0; col < 2; col++) seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
+                for (uint32_t cu = 0; cu < num_cu; cu++)
+                    for (uint32_t col = 0; col < cols; col++) seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
             }
         }
-        for (int cu = 0; cu < num_cu; cu++)
-            for (int col = 0; col < 2; col++) seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
+        for (uint32_t cu = 0; cu < num_cu; cu++)
+            for (uint32_t col = 0; col < cols; col++) seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
     }
     seq->cmds2seq();
 }

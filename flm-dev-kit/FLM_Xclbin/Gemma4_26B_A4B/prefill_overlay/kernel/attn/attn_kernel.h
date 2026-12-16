@@ -169,7 +169,7 @@ void calculate_y(float* y, bf16* c) {
         // so a second independent copy fills the latency slots
         float* pY = y + i * 8 * dh;
         for (unsigned j = 0; j < dh / 16; j += 1)
-        chess_prepare_for_pipelining chess_loop_range(8, 8) {
+        chess_prepare_for_pipelining chess_loop_range(dh / 16, dh / 16) {
             aie::accum<accfloat, 64> A_acc, B_acc;
             A_acc.from_vector(aie::load_v<64>(pY));
             B_acc.from_vector(aie::load_v<64>(pY + 64));
@@ -323,10 +323,11 @@ void _attn_qk(T_out *__restrict pS, T_in *__restrict pQ, T_in *__restrict pK,
             auto mout0 = aie::interleave_zip(C00.template to_vector<T_out>(), C01.template to_vector<T_out>(), 8);
             auto mout1 = aie::interleave_zip(C10.template to_vector<T_out>(), C11.template to_vector<T_out>(), 8);
 
-            auto mout2 = aie::mul(mout0.first, (T_out)scale).template to_vector<T_out>(0);
-            auto mout3 = aie::mul(mout0.second, (T_out)scale).template to_vector<T_out>(0);
-            auto mout4 = aie::mul(mout1.first, (T_out)scale).template to_vector<T_out>(0);
-            auto mout5 = aie::mul(mout1.second, (T_out)scale).template to_vector<T_out>(0);
+            // scale 1.0 (common.h): the scores go to the mask as they are
+            const aie::vector<T_out, 64> mout2 = mout0.first;
+            const aie::vector<T_out, 64> mout3 = mout0.second;
+            const aie::vector<T_out, 64> mout4 = mout1.first;
+            const aie::vector<T_out, 64> mout5 = mout1.second;
 
             const int g0 = z * 2;
             _qk_mask_max<T_out>(pS1, pM + (g0 + 0) * 64, D, mout2, hi + 4 * (g0 + 0), lo + 4 * (g0 + 0));

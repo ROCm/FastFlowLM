@@ -1,17 +1,19 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-"""Prefill attention (Hy_mem_30BA3B/attention_prefill) DMA chains and locks, on arenas.
+"""Prefill attention DMA chains and locks, on arenas: Gemma 4's sliding layers
+(head dim 256, 16 q heads, 8 kv heads, window 1024).
 
-Same chains, locks and dimensions as the original attn_tile.py; every buffer is
-now (arena, offset) from layout.py. Only built into the "attn" variant.
+The chains of the Hy-Memory overlay's attention (Hy_mem_30BA3B/attention_prefill)
+with d = 256; every buffer is (arena, offset) from layout.py. Only built into the
+"attn" variant.
 """
 import aie.dialects.aie as aie
 
 from utils import lock_acquire, lock_release
 from layout import CT_AT, MT_AT_EVEN, MT_AT_ODD, elems
 
-d = 128           # head dim
+d = 256           # head dim
 lq = 16
 lk = 16
 lk_mt = 128

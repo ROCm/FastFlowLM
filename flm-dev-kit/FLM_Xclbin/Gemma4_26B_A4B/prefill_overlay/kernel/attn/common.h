@@ -66,9 +66,9 @@ void passThrough_aie(T_in *restrict in, T_out *restrict out) {
 
 constexpr int lq = 16;
 constexpr int lk = 16;
-constexpr int dh = 128;
-
-const float scale = 0.08838834764831843f;
+// Gemma 4's sliding layers: head dim 256, q and k RMS-normed, so no 1/sqrt(dh)
+// scale on q.k (scale 1.0: _attn_qk applies none)
+constexpr int dh = 256;
 
 constexpr bf16 exp_scale = (bf16)1.4426950408889634f;
 

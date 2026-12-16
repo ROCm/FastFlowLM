@@ -10,7 +10,10 @@ right after the 4 KB stack; the RTP block follows the arena.
 dequant_mm is the bfp16 runtime-m design (../../dequant_mm_bfp16_rtm2_glu_512x512x512),
 packed tighter than its standalone addresses (no RTPs in the middle), same order
 and so the same bank split: x first, then y_acc, the q4_k blocks, y and the bfp16
-w slice. Attention keeps the addresses of the Hy-Memory overlay it comes from.
+w slice. Attention (Gemma 4's sliding layers, dh 256) puts each buffer the
+inner loops read together into its own 8 KB bank (address = offset + STACK):
+s in bank 0 (with the stack), in0 1, q 2-3, in1 4, y 5-6, m / o 7, so the QK
+tiles read q and k, the PV tiles s, v and y from different banks.
 
     python3 layout.py > overlay_layout.h      # the same numbers for the core code
 """
@@ -22,14 +25,15 @@ STACK = 4096          # bytes; attention used 3 KB, dequant_mm 2 KB
 CT_DQ_E = dict(x0=0, x1=4096, y_acc=8192, qw0=40960, qw1=45696, y0=50432, y1=50944, ws=51456)
 # dequant_mm odd core (rows 3, 5): w slice 1 and the converted x chunks of both cores
 CT_DQ_O = dict(x0=0, x1=4096, y_acc=8192, ws=40960, xce=50176, xco=54784, y0=59392, y1=59904)
-# attention (every core)
-CT_AT = dict(q=0, s=8192, y=12288, m=20480, in0=28672, o0=32768, in1=45056, o1=49152)
+# attention (every core): q 32 x 256 bf16, in0 / in1 16 x 256 bf16 (a K or V tile),
+# y 16 x 256 fp32, s 16 x 128 bf16, m 256 bf16, o0 / o1 one 8 x 8 bf16 piece
+CT_AT = dict(s=0, in0=4096, q=12288, in1=28672, y=36864, m=53248, o0=53760, o1=53888)
 CT_ARENA_BYTES = 60672
 
 # ---- mem tile arena (byte offsets) ---------------------------------------------
 MT_DQ = dict(x0=0, x1=131072, y0=262144, y1=327680, qw0=393216, qw1=397952)
-MT_AT_EVEN = dict(q0=0, q1=65536, o0=131072, o1=196608)      # q in, o out
-MT_AT_ODD = dict(in0=0, in1=65536, o0=131072, o1=196608)     # k / v in, o out
+MT_AT_EVEN = dict(q0=0, q1=65536, o0=131072, o1=163840)      # q in (128 x 256), o out (64 x 256)
+MT_AT_ODD = dict(in0=0, in1=131072, o0=262144, o1=294912)    # [k | v] in (2 x 128 x 256), o out
 MT_ARENA_BYTES = 402688
 
 # ---- per-core RTP block (int32 indices), right after the arena ------------------
@@ -53,6 +57,17 @@ def check():
     for d in (CT_DQ_E, CT_DQ_O, CT_AT, MT_DQ):
         assert all(v % 64 == 0 for v in d.values()), d
     assert RTP["dq_m"] == RTP["dq_k_div_k"] + 1
+    # attention buffers (bytes) must not overlap and must fit their arenas
+    at_sizes = (
+        (CT_AT, dict(q=32 * 256 * 2, s=16 * 128 * 2, y=16 * 256 * 4, m=256 * 2, in0=16 * 256 * 2,
+                     in1=16 * 256 * 2, o0=128, o1=128), CT_ARENA_BYTES),
+        (MT_AT_EVEN, dict(q0=128 * 256 * 2, q1=128 * 256 * 2, o0=64 * 256 * 2, o1=64 * 256 * 2), MT_ARENA_BYTES),
+        (MT_AT_ODD, dict(in0=2 * 128 * 256 * 2, in1=2 * 128 * 256 * 2, o0=64 * 256 * 2, o1=64 * 256 * 2),
+         MT_ARENA_BYTES),
+    )
+    for offs, sizes, limit in at_sizes:
+        spans = sorted((offs[k], offs[k] + sizes[k]) for k in offs)
+        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:])) and spans[-1][1] <= limit, offs
 
 
 def header():
