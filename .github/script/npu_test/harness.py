@@ -292,6 +292,8 @@ class Context:
         self.verbose = verbose
         self.model_extensions = list(model_extensions or [])
         self.results: list[Result] = []
+        # Markdown a suite adds below the summary (the bench suite's tables).
+        self.notes: list[str] = []
         self.servers: list[FlmServer] = []
         self.known = KnownFailures.load()
         self.version = "unknown"
@@ -486,7 +488,10 @@ class Context:
         }
         path = self.out_dir / "results.json"
         path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-        (self.out_dir / "summary.md").write_text(render_markdown(report), encoding="utf-8")
+        text = render_markdown(report)
+        if self.notes:
+            text += "\n" + "\n".join(self.notes)
+        (self.out_dir / "summary.md").write_text(text, encoding="utf-8")
         return path
 
 

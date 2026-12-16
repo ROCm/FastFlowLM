@@ -34,6 +34,9 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--asr-expected-key KEY` | Check WER against this row of `assets/asr_eval/expected.json` |
 | `--pull-budget MINUTES` | Time for downloading missing models, all together (default 30 on `install`/`pr`, else no limit; 0 for no limit) |
 | `--output-dir DIR` | Where `results.json`, `summary.md` and the server logs go |
+| `--bench-timeout-minutes MINUTES` | The `bench` suite: time for one model's `flm bench` (default 45) |
+| `--bench-ctx-len TOKENS` | The `bench` suite: `flm bench -c` for every model (default 0, flm's own) |
+| `--bench-ctx-caps MODEL=TOKENS,...` | The `bench` suite: a lower `-c` for some models, for a machine whose memory holds them only at short contexts |
 
 Models live in `$FLM_MODEL_PATH`. Before any suite, the run pulls the models
 it will use that `flm list --json` reports as not installed (`flm pull`, one
@@ -230,6 +233,7 @@ the enabled ones, or to `none`; unset, the enabled ones run. While only
 | `decision` | d3 goldens against the upstream model, answer types, errors, the turbo/ultra prefix features; on d1 (and any model the catalog labels `decision`) the contract checks any decision model passes: answer types, errors (no goldens yet) |
 | `asr` | Whisper WER/CER on the FLEURS set (`assets/asr_eval`), response formats, segments, language, prompt; chat-model transcription (Gemma 4, Nemotron 3.5) |
 | `shutdown` | GPU backend runs on Windows only: Ctrl+C ends `flm serve` with its model loaded, and `/bye` and Ctrl+C end `flm run` at its prompt, each within 30 s, with flm in a console of its own as a person runs it (a process that had loaded hip-ep used to hang on its way out, unkillable) |
+| `bench` | Opt-in: only when `--suites` names it, never on `all`, and after every other suite. `flm bench` of each chat model the tier picks (every one on `full`), smallest first, with `bench.py`'s `bench_one`. One case per model: pass with its rows, or a warning if it failed or timed out. It never fails the run; a timeout stops the rest. Writes `bench.csv`, `csv/` and `logs/` to the output directory, and its tables below `summary.md` |
 
 ## Layout
 

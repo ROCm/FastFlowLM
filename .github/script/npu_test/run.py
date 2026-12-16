@@ -15,10 +15,11 @@ import subprocess
 import sys
 import time
 
+from .bench import TIMEOUT_MIN as BENCH_TIMEOUT_MIN, parse_ctx_caps
 from .harness import FAIL, PASS, SENSITIVITIES, SKIP, WARN, Context, Result, configure_stdout
 from .model_cache import ModelCache
 from .plan import GPU_BACKENDS, TIERS, Plan, load_catalog
-from .suites import SUITES, ORDER
+from .suites import OPT_IN, SUITES, ORDER
 
 # Per model. A GPU backend's models are large (qwen3.5-oga-hipep:9b is 7.5 GB)
 # and new to most runners, some of which download at a few MB/s.
@@ -50,7 +51,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "e.g. linux-xrt-portable.")
     parser.add_argument("--tier", choices=TIERS, default="pr")
     parser.add_argument("--suites", default="all",
-                        help=f"Comma-separated subset of: {', '.join(ORDER)} (default: all).")
+                        help=f"Comma-separated subset of: {', '.join(ORDER)} (default: all); "
+                             f"or opt-in, never in all, run last: {', '.join(OPT_IN)}.")
     parser.add_argument("--families", default="",
                         help="Comma-separated model families the change touches; "
                              "the pr tier tests every model in them, or with --backend "
@@ -126,8 +128,37 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=None,
                         help="Port for the servers this run starts (default: a free port "
                              "for each server).")
+    parser.add_argument("--bench-timeout-minutes", type=float, default=BENCH_TIMEOUT_MIN,
+                        metavar="MINUTES",
+                        help="The bench suite: time for one model's `flm bench` "
+                             f"(default: {BENCH_TIMEOUT_MIN:g}).")
+    parser.add_argument("--bench-ctx-len", type=int, default=0, metavar="TOKENS",
+                        help="The bench suite: flm bench -c, the longest context to bench "
+                             "(default: 0, flm's own).")
+    parser.add_argument("--bench-ctx-caps", type=ctx_caps, default={}, metavar="MODEL=TOKENS,...",
+                        help="The bench suite: per-model caps on -c, for a machine whose "
+                             "memory holds a model only at short contexts, e.g. "
+                             "qwen3.6-moe:35b-a3b=4096 (default: none).")
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser.parse_args(argv)
+
+
+def ctx_caps(value: str) -> dict[str, int]:
+    try:
+        return parse_ctx_caps(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def suite_names(value: str) -> tuple[list[str], list[str]]:
+    """The suites --suites names, in run order, and the unknown names.
+    "all" is ORDER; an opt-in suite (bench) runs after the others."""
+    if value == "all":
+        return list(ORDER), []
+    names = [s.strip() for s in value.split(",") if s.strip()]
+    unknown = [n for n in names if n not in SUITES]
+    ordered = [n for n in names if n not in OPT_IN] + [n for n in names if n in OPT_IN]
+    return ordered, unknown
 
 
 def sensitivities(value: str) -> tuple:
@@ -187,10 +218,9 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     started = time.monotonic()
 
-    names = ORDER if args.suites == "all" else [s.strip() for s in args.suites.split(",") if s.strip()]
-    unknown = [n for n in names if n not in SUITES]
+    names, unknown = suite_names(args.suites)
     if unknown:
-        print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(ORDER)}")
+        print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(ORDER + OPT_IN)}")
         return 2
 
     version = subprocess.run([args.flm_bin, "version"], capture_output=True, text=True)
@@ -224,6 +254,11 @@ def main(argv=None) -> int:
         ctx.full_suites.add("asr")
     ctx.asr_expected_key = args.asr_expected_key
     ctx.api_modules = [m.strip() for m in args.api_modules.split(",") if m.strip()]
+    # The bench suite's options, and the version its summary names.
+    ctx.bench_timeout_minutes = args.bench_timeout_minutes
+    ctx.bench_ctx_len = args.bench_ctx_len
+    ctx.bench_ctx_caps = args.bench_ctx_caps
+    ctx.version = version.stdout.strip().split()[-1] if version.stdout.strip() else "unknown"
 
     print(f"{args.label}: {args.tier} tier, {len(catalog)} catalog models, "
           f"suites: {', '.join(names)}" + (f", touched families: {', '.join(families)}"

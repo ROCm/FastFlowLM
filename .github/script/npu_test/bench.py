@@ -1,4 +1,4 @@
-"""Benches every model of a GPU backend with `flm bench` and keeps the results.
+"""Benches every chat model of a backend with `flm bench` and keeps the results.
 
     python -m npu_test.bench --flm-bin path/to/flm --label windows-hipep-stx-halo \
         --output-dir hipep-bench-results/windows-hipep-stx-halo
@@ -10,7 +10,10 @@ the numbers of every oga-hipep model on that machine, and the same command on
 another machine or OS (a Linux HIPEP box) writes the same files to compare.
 
 The models are the backend's chat models in `flm list --json --filter all`
-(--models narrows them), smallest first. One larger than --max-model-gb, or
+(--models narrows them), smallest first. --backend "" benches the NPU's chat
+models instead; --tier picks them as npu_test's tier does (default: full,
+every one). npu_test's opt-in bench suite (suites/bench.py) runs the same
+bench_one per model, after its other suites. One larger than --max-model-gb, or
 not on this machine, is skipped: nothing is downloaded here, the test run
 before it pulls them. Each model is one `flm bench <model>`, with flm's
 defaults unless --ctx-len or --iterations is given, so the numbers are those
@@ -57,7 +60,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .harness import configure_stdout
-from .plan import GPU_BACKENDS, Model, Plan, load_catalog
+from .plan import GPU_BACKENDS, TIERS, Model, Plan, load_catalog
 
 OK, FAILED, TIMEOUT, SKIPPED = "ok", "failed", "timeout", "skipped"
 
@@ -93,8 +96,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--label", required=True,
                         help="Names the machine and package in the results, "
                              "e.g. windows-hipep-stx-halo.")
-    parser.add_argument("--backend", choices=sorted(GPU_BACKENDS), default="oga-hipep",
-                        help="The GPU backend whose models to bench (default: oga-hipep).")
+    parser.add_argument("--backend", choices=["", *sorted(GPU_BACKENDS)], default="oga-hipep",
+                        help='The GPU backend whose models to bench, or "" for the NPU '
+                             "(default: oga-hipep).")
+    parser.add_argument("--tier", choices=TIERS, default="full",
+                        help="Picks the models as npu_test's tier does (default: full, "
+                             "every chat model).")
     parser.add_argument("--models", default="",
                         help="Comma-separated model ids; benches only these.")
     parser.add_argument("--max-model-gb", type=float, default=0.0, metavar="GB",
@@ -114,16 +121,21 @@ def parse_args(argv=None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def kind(backend: str) -> str:
+    """What the bench is called in its summary and warnings."""
+    return "HIPEP" if backend == "oga-hipep" else (backend or "NPU")
+
+
 def safe_name(model: str) -> str:
     return "".join(c if c.isalnum() or c in "._-" else "_" for c in model)
 
 
 def select(catalog: dict[str, Model], backend: str, only: list[str] | None = None,
-           max_model_gb: float = 0.0) -> tuple[list[str], dict[str, str]]:
+           max_model_gb: float = 0.0, tier: str = "full") -> tuple[list[str], dict[str, str]]:
     """The models to bench, smallest first, and why each of the others is
-    skipped. The full tier's chat models of the backend, as npu_test tests
-    them, so the bench covers the models the nightly's suites do."""
-    plan = Plan(catalog, "full", [], only_models=only or None, backend=backend)
+    skipped. The tier's chat models of the backend ("" for the NPU), as
+    npu_test tests them, so the bench covers the models the suites do."""
+    plan = Plan(catalog, tier, [], only_models=only or None, backend=backend)
     bench, skipped = [], {}
     for model_id in sorted(plan.chat(), key=lambda m: (catalog[m].size, m)):
         model = catalog[model_id]
@@ -136,6 +148,30 @@ def select(catalog: dict[str, Model], backend: str, only: list[str] | None = Non
         else:
             bench.append(model_id)
     return bench, skipped
+
+
+def parse_ctx_caps(value: str) -> dict[str, int]:
+    """Per-model context caps, "model=tokens,model=tokens", as a dict. For a
+    machine whose memory holds a model only at short contexts."""
+    caps = {}
+    for pair in value.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        model_id, _, tokens = pair.rpartition("=")
+        if not model_id.strip() or not tokens.strip().isdigit() or int(tokens) <= 0:
+            raise ValueError(f"not model=tokens: {pair!r}")
+        caps[model_id.strip()] = int(tokens)
+    return caps
+
+
+def capped_ctx_len(model: str, ctx_len: int, caps: dict[str, int]) -> int:
+    """The -c to bench a model with: ctx_len (0: flm's own), lowered to the
+    model's cap if it has one."""
+    cap = caps.get(model, 0)
+    if cap <= 0:
+        return ctx_len
+    return min(ctx_len, cap) if ctx_len > 0 else cap
 
 
 def command(flm_bin: str, model: str, ctx_len: int = 0, iterations: int = 0) -> list[str]:
@@ -319,8 +355,8 @@ def summary(report: dict) -> str:
     how += (", flm's default iterations" if not params["iterations"]
             else f", {params['iterations']} iterations")
     host = report["machine"]
-    lines = [f"### HIPEP bench: {report['label']}", "",
-             f"`flm bench` of the {report['backend']} models ({how}): {len(benched)} of "
+    lines = [f"### {kind(report['backend'])} bench: {report['label']}", "",
+             f"`flm bench` of the {report['backend'] or 'NPU'} models ({how}): {len(benched)} of "
              f"{len(entries)} benched in {report['seconds'] / 60:.0f} min. flm "
              f"{report['flm_version']}, {host.get('cpu') or 'unknown CPU'}, {host['platform']}. "
              f"Averages; the deviation, minimum and maximum are in the artifact's `bench.csv`.", ""]
@@ -345,15 +381,20 @@ def summary(report: dict) -> str:
     return "\n".join(lines)
 
 
-def write(report: dict, raw: dict[str, list[dict[str, str]]], header: list[str], out: Path) -> None:
-    """The three files, whole each time (the run writes them after every model)."""
-    (out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+def write_csv(raw: dict[str, list[dict[str, str]]], header: list[str], out: Path) -> None:
+    """bench.csv: every model's rows, flm's columns behind a "model" column."""
     with open(out / "bench.csv", "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=["model", *header], restval="", extrasaction="ignore")
         writer.writeheader()
         for model_id, rows in raw.items():
             for row in rows:
                 writer.writerow({"model": model_id, **row})
+
+
+def write(report: dict, raw: dict[str, list[dict[str, str]]], header: list[str], out: Path) -> None:
+    """The three files, whole each time (the run writes them after every model)."""
+    (out / "results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    write_csv(raw, header, out)
     (out / "summary.md").write_text(summary(report), encoding="utf-8")
 
 
@@ -376,10 +417,11 @@ def main(argv=None) -> int:
     try:
         catalog = load_catalog(flm_bin)
     except Exception as exc:
-        print(f"::warning::HIPEP bench: `flm list --json` failed: {type(exc).__name__}: {exc}")
+        print(f"::warning::{kind(args.backend)} bench: `flm list --json` failed: "
+              f"{type(exc).__name__}: {exc}")
         return 1
     only = [m.strip() for m in args.models.split(",") if m.strip()]
-    models, skipped = select(catalog, args.backend, only, args.max_model_gb)
+    models, skipped = select(catalog, args.backend, only, args.max_model_gb, args.tier)
 
     out = Path(args.output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -409,7 +451,7 @@ def main(argv=None) -> int:
                                  "detail": why, "seconds": 0.0, "rows": []})
         print(f"  [bench] {model_id}: skipped, {why}", flush=True)
 
-    print(f"{args.label}: bench of {len(models)} {args.backend} model(s)"
+    print(f"{args.label}: bench of {len(models)} {args.backend or 'NPU'} model(s)"
           + (f", {len(skipped)} skipped" if skipped else ""), flush=True)
     for model_id, why in skipped.items():
         skip(model_id, why)
@@ -449,12 +491,12 @@ def main(argv=None) -> int:
 
     for entry in report["models"]:
         if entry["status"] != OK or entry["detail"]:
-            print(f"::warning::HIPEP bench: {entry['model']}: {entry['status']}"
+            print(f"::warning::{kind(args.backend)} bench: {entry['model']}: {entry['status']}"
                   + (f", {entry['detail']}" if entry["detail"] else ""))
     done = sum(1 for e in report["models"] if e["status"] == OK)
     print(f"\nBench results: {out} ({done} of {len(report['models'])} models benched)")
     if not report["models"]:
-        print(f"no {args.backend} model to bench")
+        print(f"no {args.backend or 'NPU'} model to bench")
         return 0
     bad = [e for e in report["models"] if e["status"] in (FAILED, TIMEOUT)]
     return 1 if bad or not done else 0

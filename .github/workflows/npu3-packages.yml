@@ -30,6 +30,14 @@ name: npu3 packages
 #                 (artifact fastflowlm_win_rai_<sha>).
 #   contents      Lists the three packages and checks each has every engine
 #                 and its images, and that the Core one is a corelib build.
+#   test-win-xrt  Self-hosted, on the npu3 machine: unzips the Windows XRT
+#                 package (no corelib) and runs npu_test's bench suite. flm
+#                 lists only the models its NPU runs, so on npu3 that is
+#                 every npu3 chat model (full tier). One `flm bench` each;
+#                 the numbers go to the job summary and the
+#                 npu-test-<label> artifact. A bench never fails the job.
+#                 The matrix holds one machine per entry, so this job can
+#                 later move into build-and-test.yml's test-win-xrt.
 #
 # Engines: the ops matrix in devkit-aie4.yml; every job here takes whatever
 # engines it built.
@@ -56,6 +64,9 @@ on:
       - .github/script/ci/fetch_corelib.ps1
       - .github/script/ci/fetch_corelib.sh
       - .github/script/ci/check_no_copyleft_libs.sh
+      - .github/script/npu_test/**
+      - .github/actions/npu-test/**
+      - .github/actions/install-package/**
       - .github/windows-deps/**
   workflow_dispatch:
     inputs:
@@ -330,3 +341,78 @@ jobs:
           echo "--- aie4 images (Windows XRT)"
           grep '^xclbins/images/' windows.txt
           exit "${status}"
+
+  # The Windows XRT package (no corelib) on each NPU machine: npu_test's
+  # bench suite, `flm bench` of every chat model flm lists there. No
+  # machine-specific code: flm finds its NPU and lists only the models that
+  # run on it, so the same steps serve npu2 (aie2p) and npu3.
+  test-win-xrt:
+    name: ${{ matrix.name }}
+    needs: win-package
+    runs-on: ${{ fromJSON(matrix.runs-on) }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - machine: npu3
+            name: Test Windows XRT npu3
+            label: windows-xrt-npu3
+            runs-on: '["self-hosted","Windows","npu3"]'
+            # 32 GB of RAM: the 35B model fits only up to a 4k context.
+            bench-ctx-caps: "qwen3.6-moe:35b-a3b=4096"
+          # Merged into build-and-test.yml's test-win-xrt, the npu2 (aie2p)
+          # entry keeps that job's name, label and runners:
+          # - machine: npu2
+          #   name: Test Windows XRT
+          #   label: windows-xrt
+          #   runs-on: '["self-hosted","windows","x64","npu","sweep"]'
+    # Per run and machine. Never cancelled: the workflow's own group already
+    # makes a newer run wait.
+    concurrency:
+      group: npu-test-${{ github.run_id }}-test-win-xrt-${{ matrix.machine }}
+      cancel-in-progress: false
+    steps:
+      # As build-and-test.yml's checkout-tests.
+      - name: Checkout test scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Self-hosted runners outlive the job: leave no token in .git/config
+          # for the pull request's code to find. Nothing here fetches again.
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            .github/script
+            src/test/openai_api_test
+            src/test/openai_usage
+            src/test/d3_video/fixtures
+          filter: blob:none
+
+      - name: Download package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fastflowlm_win_${{ github.sha }}
+          path: package
+
+      - name: Prepare package
+        id: package
+        uses: ./.github/actions/install-package
+        with:
+          kind: portable
+          path: package
+
+      # Pulls the models this machine lacks first. Each model gets 90
+      # minutes; bench-ctx-caps holds a model to the context this machine's
+      # memory allows (none: flm's own, up to 32k).
+      - name: Bench
+        uses: ./.github/actions/npu-test
+        with:
+          flm-bin: ${{ steps.package.outputs.flm-bin }}
+          label: ${{ matrix.label }}
+          tier: full
+          suites: bench
+          sensitive: os
+          bench-timeout-minutes: "90"
+          bench-ctx-caps: ${{ matrix.bench-ctx-caps }}
