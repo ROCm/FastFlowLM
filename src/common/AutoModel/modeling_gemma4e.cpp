@@ -768,14 +768,16 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
 
     // Prefix slots, text-only prompts. A prompt that carries pictures or audio, or a text turn whose history still holds their
     // soft tokens (the payload is gone by then), takes the in-place path below. The generation prompt ("<|turn>model\n") is how
-    // the next turn renders this reply's header: the whole prompt is saved (trim 0).
+    // the next turn renders this reply's header: the whole prompt is saved (trim 0), unless the template closes the prompt
+    // with an empty thought channel, which a subclass leaves to generate() (_prompt_tail_trim).
     const bool modal_tokens = std::any_of(tokens.begin(), tokens.end(), [this](int t) {
         return t == image_token_id || t == audio_token_id || t == boi_token_id || t == boa_token_id;
     });
+    const size_t tail_trim = this->_prompt_tail_trim(meta_info, tokens);
     if (image_payload.num_images == 0 && audio_payload.num_audios == 0 && !modal_tokens
-        && this->_prefix_slot_mode(meta_info, tokens.size(), 0)) {
+        && this->_prefix_slot_mode(meta_info, tokens.size(), tail_trim)) {
         checkpoint_his.clear();
-        return this->_prefix_text_insert(meta_info, tokens, 0, "<|turn>user", is_cancelled);
+        return this->_prefix_text_insert(meta_info, tokens, tail_trim, "<|turn>user", is_cancelled);
     }
     this->_prefix_legacy_path();
 
@@ -792,6 +794,10 @@ bool Gemma4e::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
         restore_idx = this->lm_engine->restore();
         this->total_tokens = restore_idx;
         this->_restore_history(); // restore the token history to be consistent with the restored KV cache, which is crucial for correct functioning of _shared_insert's prefix-matching logic
+    }
+    // the in-place path leaves the same tail to generate() as the slot path, so both run the same tokens the same way
+    if (tail_trim > 0 && tail_trim < tokens.size()) {
+        tokens.resize(tokens.size() - tail_trim);
     }
 
     // The payload carries every image and audio of the prompt, earlier turns included. _shared_insert skips what the engine
