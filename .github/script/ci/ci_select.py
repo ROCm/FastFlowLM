@@ -23,11 +23,12 @@ oga-hipep path, the dev-kit link inputs).
 
 The semantic parts are changes.py's, imported rather than copied: the
 catalog diff (families, new weights, oga-hipep entries), the engine and
-frontend family lookup, the dev-kit engine families and bench selection
-(devkit_bench_select.py), the headers the from-source build includes, the
-audio wording of shared server lines, the swap-commit rules. Until the
-cutover the two must agree; test_select.py replays the last 100 merged pull
-requests through both.
+frontend family lookup (and changes.add_family_hit, which keeps a frontend's
+families to one model each on a pull request), the dev-kit engine families
+and bench selection (devkit_bench_select.py), the headers the from-source
+build includes, the audio wording of shared server lines, the swap-commit
+rules. Until the cutover the two must agree; test_select.py replays the last
+100 merged pull requests through both.
 
 windows: true when the change touches code only a Windows package compiles
 (the manifest's overlays.windows: its pure-Windows paths, and with a diff
@@ -761,10 +762,9 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             if hit is None:
                 continue
         if hit and hit[1]:
-            new = set(hit[1]) - d.families
-            if new:
-                d.families |= new
-                d.reasons.append(f"{path}: {hit[0]} -> {', '.join(sorted(new))}")
+            # A frontend's families are one model each on a pull request
+            # (changes.FRONTEND, one_model_families), anything else's in full.
+            changes.add_family_hit(d, path, hit)
             if m.get("hipep") == "gpu-family" and (gpu_fams is None or gpu_fams & set(hit[1])):
                 d.reach_hipep(f"{path}: {hit[0]} also runs oga-hipep models")
         suites = m.get("suites")

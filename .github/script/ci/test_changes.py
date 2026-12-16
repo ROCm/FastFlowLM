@@ -30,6 +30,10 @@ def families(out: dict[str, str]) -> set[str]:
     return set(filter(None, out["families"].split(",")))
 
 
+def one_model(out: dict[str, str]) -> set[str]:
+    return set(filter(None, out["one_model_families"].split(",")))
+
+
 class FakeGit:
     """Stands in for changes.Git: fixed file contents and changed lines."""
 
@@ -451,8 +455,9 @@ class Cli(unittest.TestCase):
     def test_engine_paths(self):
         cases = {
             "src/include/AutoModel/modeling_lfm2.hpp": {"lfm2", "lfm2.5-tk"},
-            # d1 runs on the lfm3 engine; the frontend file selects it with the engine, as qwen3vl-flash above.
-            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark", "d1"},
+            # d1 runs on the lfm3 engine library, but not through its frontend (FRONTEND_FAMILIES):
+            # it loads through AutoDecisionModel/d1_decision_model.cpp and d1_npu, never LFM3.
+            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark"},
             "src/lib/hrx/liblfm3_npu.so": {"lfm3", "lfm3-dspark", "d1"},
             "src/common/AutoModel/modeling_qwen3vl_image.cpp": {"qwen3vl", "qwen3vl-flash"},
             # One file, two frontends: Gemma4e_DFlash and Gemma4e_DFlash_Flash.
@@ -513,7 +518,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
+                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -739,10 +744,13 @@ class Panel(unittest.TestCase):
         self.assertEqual(self.panel("src/server/http_guard.hpp", "src/server/error_model.hpp"), "http")
 
     def test_beside_a_family_file(self):
-        # The touched families still run in full beside the panel.
+        # The touched family still runs beside the panel: one model when only
+        # its frontend changed (one_model_families), every model for its engine.
         for extra in ("src/server/rest_handler.cpp", "src/common/AutoModel/automodel.cpp"):
             with self.subTest(extra=extra):
                 out = self.out(extra, "src/common/AutoModel/modeling_lfm3.cpp")
+                self.assertEqual((out["panel"], "lfm3" in one_model(out)), ("server", True))
+                out = self.out(extra, "src/lib/xrt/lfm3_npu.dll")
                 self.assertEqual((out["panel"], "lfm3" in families(out)), ("server", True))
 
     def test_only_on_pull_requests(self):
@@ -859,7 +867,8 @@ class FamiliesOnly(unittest.TestCase):
             with self.subTest(files=files):
                 out = self.out(*files)
                 self.assertEqual(out["families_only"], "true")
-                self.assertIn("lfm3", families(out))
+                # The frontend's family is one model (one_model_families), the engine's every model.
+                self.assertIn("lfm3", families(out) | one_model(out))
 
     def test_only_on_pull_requests(self):
         for event in ("push", "merge_group", "schedule", ""):
@@ -890,6 +899,123 @@ class FamiliesOnly(unittest.TestCase):
         d.devkit_everything = False
         self.assertTrue(d.families_only())
         d.unconfine("x")
+        self.assertFalse(d.families_only())
+
+
+class OneModelFamilies(unittest.TestCase):
+    """one_model_families: a pull request that reaches a family through its
+    frontend alone tests one model of it; its engine, its catalog entries or
+    a new model test every model (families), and win when both reach it. The
+    draft families whose frontend serves two kinds of drafter stay in full."""
+
+    GEMMA4E = {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"}
+    # Gemma4e_DFlash(_Flash): an MTP assistant or a DFlash draft, by package (TWO_DRAFTER_FAMILIES).
+    DRAFT = {"gemma4e-dflash", "gemma4e-dflash-flash"}
+    # The lfm3 frontend serves lfm3 and lfm3-dspark; the lfm3 engine library d1 too.
+    LFM3 = {"lfm3", "lfm3-dspark"}
+    LFM3_ENGINE = LFM3 | {"d1"}
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def test_a_frontend_alone_is_one_model_of_each_family(self):
+        gemma = self.GEMMA4E - self.DRAFT
+        for files, full, one in ((("src/common/AutoModel/modeling_gemma4e.cpp",), self.DRAFT, gemma),
+                                 (("src/include/AutoModel/modeling_gemma4e.hpp",
+                                   "src/common/AutoModel/modeling_gemma4e_image.cpp"), self.DRAFT, gemma),
+                                 (("src/common/AutoModel/modeling_gemma4e_audio.cpp",), self.DRAFT, gemma),
+                                 (("src/common/AutoModel/modeling_lfm3.cpp",), set(), self.LFM3)):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((families(out), one_model(out)), (full, one))
+                # Test Windows HIPEP still treats them all as touched (one model of each, as always).
+                self.assertEqual(set(out["hipep_families"].split(",")), full | one)
+                self.assertIn("one model each (frontend only): " + ", ".join(sorted(one)), out["summary"])
+        # Confined to its families, so families_only too; beside shared code, still one model each.
+        self.assertEqual(self.out("src/common/AutoModel/modeling_lfm3.cpp")["families_only"], "true")
+        out = self.out("src/common/AutoModel/modeling_lfm3.cpp", "src/common/AutoModel/automodel.cpp")
+        self.assertEqual((out["families_only"], families(out), one_model(out)), ("false", set(), self.LFM3))
+
+    def test_draft_families_stay_in_full(self):
+        # One frontend serves both an MTP assistant and a DFlash draft, and each family has a
+        # model of each kind: one model would test one drafter, so every model (MTP and DFlash) runs.
+        self.assertEqual(changes.TWO_DRAFTER_FAMILIES, self.DRAFT)
+        for files in (("src/common/AutoModel/modeling_gemma4e.cpp",),
+                      ("src/common/AutoModel/modeling_gemma4e_dflash.cpp",),
+                      ("src/include/AutoModel/modeling_gemma4e.hpp", "src/common/AutoModel/automodel.cpp")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual(families(out), self.DRAFT)
+                self.assertEqual(one_model(out) & self.DRAFT, set())
+                self.assertIn("families in full: gemma4e-dflash, gemma4e-dflash-flash", out["summary"])
+        out = self.out("src/common/AutoModel/modeling_gemma4e_dflash.cpp")
+        self.assertEqual((one_model(out), out["families_only"]), (set(), "true"))
+
+    def test_the_lfm3_frontend_is_not_d1s(self):
+        # d1 runs on the lfm3 engine library but loads through AutoDecisionModel and d1_npu,
+        # never LFM3: a change to the frontend alone tests no d1 model and no decision suite.
+        out = self.out("src/common/AutoModel/modeling_lfm3.cpp")
+        self.assertEqual((families(out), one_model(out)), (set(), self.LFM3))
+        self.assertNotIn("decision", out["suites"].split(","))
+        self.assertEqual(families(self.out("src/lib/xrt/lfm3_npu.dll")), self.LFM3_ENGINE)
+
+    def test_engine_code_keeps_every_model(self):
+        for files, expected in ((("src/lib/xrt/lfm3_npu.dll",), self.LFM3_ENGINE),
+                                (("src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp",), self.GEMMA4E),
+                                (("src/lib/hrx/gemma4e_dflash.dll",), {"gemma4e-dflash"}),
+                                (("src/xclbins/Gemma3-4B-NPU2/a.xclbin",), {"gemma3"}),
+                                (("src/detail/gemm/gemm.cpp",), {"gemma4e", "gemma4e-flash"}),
+                                # The modeling_* frontends only: a subsystem's own frontend counts as its engine.
+                                (("src/common/parakeet_tdt/x.cpp",), {"parakeet-tdt-v2", "parakeet-tdt-v3"})):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((families(out), one_model(out)), (expected, set()))
+
+    def test_the_engine_wins_where_both_reach(self):
+        for files in (("src/common/AutoModel/modeling_lfm3.cpp", "src/lib/xrt/lfm3_npu.dll"),
+                      ("src/lib/xrt/lfm3_npu.dll", "src/common/AutoModel/modeling_lfm3.cpp")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((families(out), one_model(out)), (self.LFM3_ENGINE, set()))
+        # Only the families both reach: the gemma4e frontend beside the gemma4e-flash engine.
+        out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", "src/lib/hrx/gemma4e_flash.dll")
+        self.assertEqual((families(out), one_model(out)), (self.DRAFT | {"gemma4e-flash"}, {"gemma4e"}))
+        self.assertEqual(set(out["hipep_families"].split(",")), self.GEMMA4E)
+
+    def test_catalog_entries_and_new_models_win_where_both_reach(self):
+        # #1495's shape: a frontend beside catalog entries (an edit, a new model).
+        base = json.loads(catalog(lfm3__a=("LFM3", "lfm3"), dspark__a=("DSPARK", "lfm3-dspark"),
+                                  d1__a=("D1", "d1")))
+        head = json.loads(json.dumps(base))
+        head["models"]["lfm3"]["a"]["default_context_length"] = 8192
+        head["models"]["d1"]["b"] = {"name": "D1-B", "details": {"family": "d1"}}
+        b, h = json.dumps(base), json.dumps(head)
+        git = FakeGit(base={changes.MODEL_LIST: b}, head={changes.MODEL_LIST: h})
+        d = changes.decide([changes.MODEL_LIST, "src/common/AutoModel/modeling_lfm3.cpp"], git, h)
+        d.pull_request = True
+        out = d.outputs()
+        self.assertEqual((families(out), one_model(out), out["new_models"]),
+                         ({"lfm3", "d1"}, {"lfm3-dspark"}, "d1:b"))
+
+    def test_only_on_pull_requests(self):
+        # A push, a merge queue entry: every model, as before (the net for a frontend that branches by model).
+        for event in ("push", "merge_group", "schedule", ""):
+            with self.subTest(event=event):
+                out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", event=event)
+                self.assertEqual((families(out), one_model(out)), (self.GEMMA4E, set()))
+                self.assertNotIn("one model each", out["summary"])
+
+    def test_a_family_the_head_catalog_lacks_is_dropped(self):
+        d = changes.decide(["src/common/AutoModel/modeling_lfm3.cpp"], None, catalog(lfm3__a=("LFM3", "lfm3")))
+        d.pull_request = True
+        self.assertEqual((d.outputs()["families"], d.outputs()["one_model_families"]), ("", "lfm3"))
+
+    def test_a_verified_swap_names_none(self):
+        d = changes.decide(["src/common/AutoModel/modeling_lfm3.cpp"])
+        d.pull_request = True
+        d.skip_for_swap()
+        out = d.outputs()
+        self.assertEqual((out["families"], out["one_model_families"], out["hipep_families"]), ("", "", ""))
         self.assertFalse(d.families_only())
 
 
