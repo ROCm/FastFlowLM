@@ -4,6 +4,7 @@
 from ..model_converter import __Q4NX_Converter
 from ..constants import ModelArch
 from gguf import GGUFReader, dequantize, GGMLQuantizationType
+import numpy as np
 import torch
 
 
@@ -61,8 +62,22 @@ class Qwen3ASR(__Q4NX_Converter, model_arch=ModelArch.QWEN3_ASR):
             self.q4nx_tensors[name] = pack_q41(d, m, q)
             print(f"[INFO] {name}: Q4_1 for the NPU, {tuple(w.shape)}")
 
+    def _drop_stored_tied_head(self):
+        # Qwen/Qwen3-ASR-1.7B stores thinker.lm_head.weight as a copy of the embedding (tie_word_embeddings true)
+        out = self.gguf_tensors.get("output.weight")
+        if out is None:
+            return
+        embd = self.gguf_tensors["token_embd.weight"]
+        same = (out.tensor_type == embd.tensor_type and out.shape == embd.shape
+                and np.array_equal(np.asarray(out.data), np.asarray(embd.data)))
+        if not same:
+            raise ValueError("Qwen3-ASR is expected to have a tied embedding: output.weight differs from token_embd.weight")
+        print("[INFO] output.weight is bit-identical to token_embd.weight (stored tied head): dropped")
+        del self.gguf_tensors["output.weight"]
+
     def _convert_language(self):
         embd = self.gguf_tensors["token_embd.weight"]
+        self._drop_stored_tied_head()
         if self._has_lm_head():
             raise ValueError("Qwen3-ASR is expected to have a tied embedding (no output.weight)")
         # lm_head = the embedding table in the decoder's weight type
