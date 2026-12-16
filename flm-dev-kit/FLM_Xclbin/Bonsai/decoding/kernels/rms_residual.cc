@@ -165,8 +165,12 @@ static void rms_lm_head(
 
     constexpr int vocab_size_per_round = VOCAB_SIZE_PADDED / MODEL_DIM;
     constexpr int y_repeats_per_round = MODEL_DIM / M_PER_ROUND;
+    // x is the same every round: queue round i + 1's x sends before collecting round i (Gemma3 lm_head fix)
+    _lock_release(y_cons_lock, y_repeats_per_round);
     for (int i = 0; i < vocab_size_per_round; i++) {
-        _lock_release(y_cons_lock, y_repeats_per_round);
+        if (i + 1 < vocab_size_per_round) {
+            _lock_release(y_cons_lock, y_repeats_per_round);
+        }
         _lock_acquire(lm_head_out_prod_lock, 1);
         _lock_acquire(x_cons_lock);
 

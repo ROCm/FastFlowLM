@@ -204,7 +204,7 @@ inline std::vector<double> minus(const std::vector<double>& a, const std::vector
 
 template <typename MGR>
 void run(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, const std::vector<int>& contexts, uint32_t seed,
-         int trials, const std::string& dump_path, double qk_w = 2.0) {
+         int trials, const std::string& dump_path, double qk_w = 2.0, bool lm_first = false) {
     const probe_shape& s = seq.s;
     assert(seq.wk == 256 && seq.block_bytes == 1152);
     const uint32_t D = s.D, DH = s.DH, I = s.intermediate;
@@ -221,6 +221,22 @@ void run(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, const std::vect
     buffer<bf16> rmsw = npu.create_bo_buffer<bf16>(2 * D);
     buffer<bf16> ropew = npu.create_bo_buffer<bf16>(3 * DH);
     buffer<bf16> kv = npu.create_bo_buffer<bf16>(seq.kv_buffer_size);
+
+    // --lm-first: an lm_head run (zero weights) before every layer run, as after the previous token
+    npu_app lm_head_app = mgr->create_app();
+    buffer<bf16> lm_x = npu.create_bo_buffer<bf16>(D);
+    buffer<u8> lm_w = npu.create_bo_buffer<u8>(lm_first ? seq.lm_head_bytes() : 64);
+    buffer<bf16> lm_rms = npu.create_bo_buffer<bf16>(D);
+    buffer<bf16> lm_logits = npu.create_bo_buffer<bf16>(s.vocab_padded);
+    if (lm_first) {
+        lm_x.memset(bf16(1.0f));
+        lm_rms.memset(bf16(1.0f));
+        lm_w.memset(0);
+        lm_x.sync_to_device();
+        lm_rms.sync_to_device();
+        lm_w.sync_to_device();
+        seq.gen_lm_head_seq(lm_head_app.seq());
+    }
 
     for (int t = 0; t < trials; t++) {
         std::mt19937 rng(seed + 1000u * t);
@@ -323,6 +339,7 @@ void run(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, const std::vect
             seq.gen_layer_rtp_seq(rtp_app.seq(), L);
             seq.gen_layer_seq(layer_app.seq(), L);
             auto rl = mgr->create_runlist();
+            if (lm_first) rl.add(lm_head_app.create_run(lm_logits, lm_w, lm_x, lm_rms));
             rl.add(rtp_app.create_run());
             rl.add(layer_app.create_run(xbuf, wbuf, rmsw, ropew, kv));
             rl.execute();

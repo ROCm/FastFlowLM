@@ -41,3 +41,4 @@ make host                                      # bench_decode.exe
 layer with random 1-bit weights and a random K/V cache against a CPU reference
 (`host/layer_check.hpp`); `--dump` (also with `--check-q1`) writes the NPU outputs for a byte compare
 of two builds. `--check-q1 N --zero-from 151669` gives the lm_head pad rows scale 0 (their logits must be 0).
+`--check-layer --lm-first` puts an lm_head run before every layer run (lock state after a token).

@@ -289,6 +289,7 @@ int main(int argc, char** argv) {
     opts.add_options()("share-kv", "Timing: one K/V cache BO for all layers (long contexts; same DDR traffic)");
     opts.add_options()("trials", arg_utils::po::value<int>()->default_value(1), "--check-layer: random layers");
     opts.add_options()("dump", arg_utils::po::value<std::string>()->default_value(""), "--check-layer / --check-q1: write the NPU outputs here");
+    opts.add_options()("lm-first", "--check-layer: run an lm_head before every layer run");
     opts.add_options()("zero-from", arg_utils::po::value<uint32_t>()->default_value(0xffffffffu), "--check-q1: scale 0 for rows >= N (pad rows)");
     opts.add_options()("qk-w", arg_utils::po::value<double>()->default_value(2.0), "--check-layer: q/k norm weight size (softmax sharpness)");
     opts.add_options()("help,h", "Show this help");
@@ -321,7 +322,7 @@ int main(int argc, char** argv) {
 
     if (vm.count("check-layer")) {
         layer_check::run(seq, mgr, npu, contexts, vm["seed"].as<uint32_t>(), vm["trials"].as<int>(),
-                         vm["dump"].as<std::string>(), vm["qk-w"].as<double>());
+                         vm["dump"].as<std::string>(), vm["qk-w"].as<double>(), vm.count("lm-first") > 0);
         return 0;
     }
 
