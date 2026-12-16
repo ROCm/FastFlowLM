@@ -18,6 +18,7 @@
 ///       GLUs fused into their up_gate runs, the routed experts of a layer batched into
 ///       a few runs (_moe_batched). GEMMA4_MOE_MM_HOST=1 puts them back on the host.
 #pragma once
+#include <chrono>
 #include <memory>
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "gemma4_moe_prefill_ops.hpp"
 #include "gemma4_moe_cpu_functions.hpp"
 #include "gemma4_moe_prefill_overlay.hpp"
+#include "gemma4_moe_prefill_attention.hpp"
 
 /// \brief the decode buffers of one layer, which the prefill reads (weights) and
 ///        writes (KV cache) in place
@@ -43,6 +45,8 @@ public:
 
     /// \brief the prefill overlay the dequant_mm calls run on (nullptr: all on the host)
     void set_overlay(gemma4_moe_prefill_overlay* ovl) { overlay = ovl; }
+    /// \brief the NPU attention (nullptr: on the host); used only with the overlay
+    void set_attention(gemma4_moe_prefill_attention* a) { attn_npu = a; }
 
     /// \brief L tokens at positions pos0 .. pos0 + L - 1 through every layer
     /// \param x in: the embeddings [L][D]; out: the last layer's output [L][D]
@@ -63,6 +67,7 @@ public:
 private:
     gemma4_moe_desc& desc;
     gemma4_moe_prefill_overlay* overlay = nullptr;
+    gemma4_moe_prefill_attention* attn_npu = nullptr;
     bool mm_on_npu = false;     // this forward()'s dequant_mm calls run on the overlay
 
     /// \brief y[L][w.N] = x[L][w.K] W^T, on the overlay when it can take it
@@ -77,8 +82,9 @@ private:
     void _mm_glu(bf16* hid, const gemma4_moe_cpu::q4k_matrix& w, const bf16* x, int L, int piece,
                  gemma4_moe_layer_buffers& buf);
     /// \brief scratch for a matmul's x or y: overlay staging buffer `index` (0 / 1)
-    ///        with room for dq_rows(L) rows of `row` when the matmuls run on the NPU
-    ///        (then they need no copies), else `host`
+    ///        with room for dq_rows(L) rows of `row` (and the NPU attention's
+    ///        attn_rows(L)) when the matmuls run on the NPU (then they need no copies),
+    ///        else `host`
     /// \note Fetch it again in each block: the batched experts may grow the buffers.
     bf16* _stage(int index, std::vector<bf16>& host, size_t row, int L);
     /// \brief where a weight view starts in the layer's projection buffer
@@ -91,6 +97,15 @@ private:
     void _reserve(int L);
 
     void _attention_block(int layer, bf16* x, int L, int pos0, gemma4_moe_layer_buffers& buf, uint32_t MAX_L, const int* blk);
+    /// \brief s_attn = attention of the chunk's q (s_qkv, row stride q_stride) on the
+    ///        host, k_new / v_new then stored into the decode cache
+    void _attention_host(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows, const int* blk,
+                         int q_stride, bf16* s_attn, const bf16* s_qkv, std::chrono::steady_clock::time_point& t);
+    /// \brief staging 0 = attention of staging 1's q on the NPU: the chunk's K / V already
+    ///        in the global layer's cache, or in the sliding layer's unrolled window (row
+    ///        0 = position win_begin), whose rows then go into the ring too
+    void _attention_npu(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows, int win_begin,
+                        int q_stride);
     void _ffn(int layer, bf16* x, int L, gemma4_moe_layer_buffers& buf);
     /// \brief moe_sum += every routed expert, a group of experts in one overlay run per
     ///        projection (the GLU fused into the up_gate run), pipelined against the

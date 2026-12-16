@@ -88,6 +88,8 @@ struct gemma4_moe_npu::Impl{
     std::unique_ptr<gemma4_moe_prefill_context> prefill_ctx;
     /// @brief the batched prefill's matmuls (prefill_overlay.xclbin)
     std::unique_ptr<gemma4_moe_prefill_overlay> prefill_overlay;
+    /// @brief the batched prefill's attention (attn_sliding.xclbin, attn_global.xclbin)
+    std::unique_ptr<gemma4_moe_prefill_attention> prefill_attention;
 
     void set_context_length(int L);
     void load_weights(Q4NX& q4nx);
