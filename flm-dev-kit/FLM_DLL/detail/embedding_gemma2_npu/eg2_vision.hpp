@@ -3,10 +3,14 @@
 
 /// \file eg2_vision.hpp
 /// \brief embedding_gemma2_npu: the Gemma-4 vision tower (16 layers, hidden 768), its pooler and embed_vision
-///        (768 -> 512). Ported from the gemma4e engine; the linears run on the NPU, the rest on the host.
+///        (768 -> 512). Ported from the gemma4e engine; the layers' linears run on the text engine's matmul (bfp16
+///        weights and x, eg2_acc16.hpp), attention / patch embedding / pooling projection on their own xclbins, the
+///        norms and rope on the host.
 #pragma once
 #include "typedef.hpp"
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "models/embedding_gemma2/embedding_gemma2_npu.hpp"
@@ -20,7 +24,9 @@ class EG2_VisionTower{
 
         ~EG2_VisionTower();
         void init_weights(SafeTensors &q4nx);
-        EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_instance, const eg2_tower_cfg& cfg, const std::string& xclbin_dir);
+        /// mm: the text engine's matmul context (mm.xclbin), which runs the layers' linears
+        EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_instance, const eg2_tower_cfg& cfg, const std::string& xclbin_dir,
+                        npu_app_manager* mm);
 
         /// \return [round_up(sum soft tokens, 512)][512] bf16; the first sum(num_soft_tokens_per_image) rows are the images'
         std::vector<bf16> encode(const eg2_image_payload_t& image_payload);
@@ -61,9 +67,6 @@ class EG2_VisionTower{
         bool ENABLE_AXI4 = true;
         bool IS_B_ROW_MAJOR = false;
 
-        // false when the package has no clip ranges (use_clipped_linears false): no input clamp, no output clamp
-        bool use_clips = false;
-
         npu_app_manager* fla;
         npu_app_manager* proj;
         npu_app_manager* proj_high_precision;
@@ -72,38 +75,29 @@ class EG2_VisionTower{
         npu_app patch_embedder_posisiton_embedding_dim_0_app;
         npu_app patch_embedder_posisiton_embedding_dim_1_app;
         npu_app patch_embedding_app;
-        npu_app q_proj_app;
-        npu_app k_proj_app;
-        npu_app v_proj_app;
-        npu_app o_proj_app;
-        npu_app gate_proj_app;
-        npu_app up_proj_app;
-        npu_app down_proj_app;
-
         npu_app vision_to_language_input_projection_app;
 
-        // One app per layer and projection, so the command sequence a layer's projection needs (its output clamp range is the
-        // only per-layer difference) is built once per padded sequence length and reused by every later image of that size.
-        // Index: 0 q, 1 k, 2 v, 3 o, 4 gate, 5 up, 6 down.
-        std::vector<npu_app> q_proj_apps, k_proj_apps, v_proj_apps, o_proj_apps, gate_proj_apps, up_proj_apps, down_proj_apps;
+        // The layers' linears (no biases, no clip ranges) on the matmul: qkv as one product of Dout QKV_N (q, k, v at
+        // columns 0, H, 2 H), o and down of Dout OUT_N (H real columns), the GEGLU into the I hidden channels chained with
+        // down in one submission, all with y as bfp16 x (act 6) that the host decodes into bf16.
+        enum { MM_QKV, MM_O, MM_MLP };
+        npu_app_manager* mm;
+        npu_app mm_bo;
+        uint32_t H = 0, I = 0, QKV_N = 0, OUT_N = 0;
+        std::vector<buffer<uint8_t>> w_qkv, w_o, w_glu, w_down;   // per layer, w16 tiles
+        std::map<std::pair<int, uint32_t>, npu_app> mm_apps;      // (kind, rows)
+        uint32_t mm_rows = 0;                                     // rows the operands below hold
+        buffer<uint8_t> mx, my, mhid;                             // x (Din H), y (act 6, Dout QKV_N), GEGLU channels
+        npu_app& mm_app(int kind, uint32_t rows);
         int pre_seq_built_ = -1;                // padded sequence length the patch / position embedding sequences were built for
         std::vector<int> attn_seq_built_;       // per image lengths the attention sequence was built for
         int final_proj_seq_built_ = -1;         // padded token count the final projection sequence was built for
-        std::vector<int> proj_seq_len_built[7];   // the padded sequence length each layer's sequence was last built for (-1: never)
 
         // The weights
 
         buffer<bf16> patch_embedder_position_embedding_table;
         buffer<bf16> patch_embd_weight;
         buffer<bf16> vision_to_language_input_projection_weight; // project into language hidden space,
-
-        std::vector<buffer<bf16>> q_proj_weight;
-        std::vector<buffer<bf16>> k_proj_weight;
-        std::vector<buffer<bf16>> v_proj_weight;
-        std::vector<buffer<bf16>> o_proj_weight;
-        std::vector<buffer<bf16>> gate_proj_weight;
-        std::vector<buffer<bf16>> up_proj_weight;
-        std::vector<buffer<bf16>> down_proj_weight;
 
         std::vector<bf16> hidden_state;
         std::vector<bf16> residual_buffer;
@@ -113,36 +107,6 @@ class EG2_VisionTower{
         std::vector<buffer<bf16>> post_ffn_norm_weight;
         std::vector<buffer<bf16>> layer_norm_1_weight;
         std::vector<buffer<bf16>> layer_norm_2_weight;
-
-        std::vector<bf16> input_q_max;
-        std::vector<bf16> input_q_min;
-        std::vector<bf16> input_k_max;
-        std::vector<bf16> input_k_min;
-        std::vector<bf16> input_v_max;
-        std::vector<bf16> input_v_min;
-        std::vector<bf16> input_o_max;
-        std::vector<bf16> input_o_min;
-        std::vector<bf16> input_gate_max;
-        std::vector<bf16> input_gate_min;
-        std::vector<bf16> input_up_max;
-        std::vector<bf16> input_up_min;
-        std::vector<bf16> input_down_max;
-        std::vector<bf16> input_down_min;
-
-        std::vector<bf16> output_q_max;
-        std::vector<bf16> output_q_min;
-        std::vector<bf16> output_k_max;
-        std::vector<bf16> output_k_min;
-        std::vector<bf16> output_v_max;
-        std::vector<bf16> output_v_min;
-        std::vector<bf16> output_o_max;
-        std::vector<bf16> output_o_min;
-        std::vector<bf16> output_gate_max;
-        std::vector<bf16> output_gate_min;
-        std::vector<bf16> output_up_max;
-        std::vector<bf16> output_up_min;
-        std::vector<bf16> output_down_max;
-        std::vector<bf16> output_down_min;
 
         inline int round_up_to_multiple (int x, int multiple)
         {

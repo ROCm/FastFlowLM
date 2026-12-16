@@ -290,7 +290,7 @@ struct embedding_gemma2_npu::Impl {
         tower_cfg = eg2_tower::eg2_tower_cfg::from(config);
         if (!vp.empty()) {
             if (!std::filesystem::exists(vp)) throw std::runtime_error("embedding_gemma2: missing vision weights " + vp);
-            vision = std::make_unique<eg2_tower::EG2_VisionTower>(config, npu, tower_cfg, xclbin_dir);
+            vision = std::make_unique<eg2_tower::EG2_VisionTower>(config, npu, tower_cfg, xclbin_dir, mm_mgr);
             SafeTensors st(vp);
             vision->init_weights(st);
         }

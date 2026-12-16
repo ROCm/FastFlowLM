@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 #include <algorithm>
 #include "utils/debug_utils.hpp"
@@ -18,6 +19,7 @@
 #include "eg2_rot_pos_emb.hpp"
 #include "eg2_vision_attn_seq.hpp"
 #include "eg2_host.hpp"
+#include "eg2_acc16.hpp"
 
 namespace eg2_tower {
 
@@ -25,8 +27,9 @@ EG2_VisionTower::~EG2_VisionTower()
 {
 }
 
-EG2_VisionTower::EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_instance, const eg2_tower_cfg& cfg, const std::string& xclbin_dir)
-    : config(config), npu(npu_instance), cfg(cfg)
+EG2_VisionTower::EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_instance, const eg2_tower_cfg& cfg, const std::string& xclbin_dir,
+                                 npu_app_manager* mm)
+    : config(config), npu(npu_instance), cfg(cfg), mm(mm)
 {
     MM_tile_M = cfg.MM_tile_M;
     MM_tile_K = cfg.MM_tile_K;
@@ -46,38 +49,24 @@ EG2_VisionTower::EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_insta
     this->patch_embedder_posisiton_embedding_dim_0_app = this->proj->create_app();//this->proj->create_app(); //TODO: this might not needeD?
     this->patch_embedder_posisiton_embedding_dim_1_app = this->proj->create_app();//this->proj->create_app();
     this->patch_embedding_app                          = this->proj_high_precision->create_app();//this->proj->create_app();
-    this->q_proj_app = this->proj->create_app();
-    this->k_proj_app = this->proj->create_app();
-    this->v_proj_app = this->proj->create_app();
-    this->o_proj_app = this->proj->create_app();
-    this->gate_proj_app = this->proj->create_app();
-    this->up_proj_app = this->proj->create_app();
-    this->down_proj_app = this->proj->create_app();
-
     this->vision_to_language_input_projection_app = this->proj->create_app();
 
-    for (int layer = 0; layer < cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS; layer++){
-        this->q_proj_apps.push_back(this->proj->create_app());
-        this->k_proj_apps.push_back(this->proj->create_app());
-        this->v_proj_apps.push_back(this->proj->create_app());
-        this->o_proj_apps.push_back(this->proj->create_app());
-        this->gate_proj_apps.push_back(this->proj->create_app());
-        this->up_proj_apps.push_back(this->proj->create_app());
-        this->down_proj_apps.push_back(this->proj->create_app());
-    }
-    for (int op = 0; op < 7; op++){
-        this->proj_seq_len_built[op].assign(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS, -1);
-    }
+    // the matmul's shapes: Din a multiple of 256, Dout of 512 (1024 for the GEGLU), y of the padded columns
+    auto pad512 = [](uint32_t n) { return (n + 511) / 512 * 512; };
+    H = cfg.GEMMA4E_VISION_HIDDEN_SIZE;
+    I = cfg.GEMMA4E_VISION_INTERMEDIATE_SIZE;
+    QKV_N = pad512(3 * H);
+    OUT_N = pad512(H);
+    if (H % eg2_acc16::K_SLICE || I % eg2_acc16::ROUND_N || 3 * H % 16)
+        throw std::runtime_error("embedding_gemma2: vision shapes the matmul does not take");
+    this->mm_bo = this->mm->create_app();
 
     // // attempting to read the info that vision model needs from config.sub("vision_config")
 
-    q_proj_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
-    k_proj_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
-    v_proj_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
-    o_proj_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
-    gate_proj_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
-    up_proj_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
-    down_proj_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
+    w_qkv.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
+    w_o.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
+    w_glu.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
+    w_down.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
     q_norm_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
     k_norm_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
     post_o_norm_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
@@ -85,8 +74,32 @@ EG2_VisionTower::EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_insta
     layer_norm_1_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
     layer_norm_2_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
 }
+// row n of a package linear of Din (the converter's [N / tile_N][Din / tile_K][tile_N x tile_K] blocks) -> Din bf16
+static void tiled_row(uint16_t* dst, const bf16* w, uint32_t Din, uint32_t n, uint32_t tile_K, uint32_t tile_N) {
+    for (uint32_t kb = 0; kb < Din / tile_K; kb++)
+        memcpy(dst + (size_t)tile_K * kb, w + (((size_t)n / tile_N * (Din / tile_K) + kb) * tile_N + n % tile_N) * tile_K,
+               tile_K * sizeof(uint16_t));
+}
+
+// a w16 weight of Din x Dout: row r from src(r, dst) (false: a zero row)
+template <typename S>
+static buffer<uint8_t> pack_w16(npu_app& bo, uint32_t Din, uint32_t Dout, S&& src) {
+    buffer<uint8_t> w = bo.create_bo_buffer<uint8_t>(eg2_acc16::w16_bytes(Din, Dout));
+    memset(w.data(), 0, w.size());
+    #pragma omp parallel num_threads(8)
+    {
+        std::vector<uint16_t> t(Din);
+        #pragma omp for schedule(static)
+        for (int r = 0; r < (int)Dout; r++)
+            if (src((uint32_t)r, t.data())) eg2_acc16::pack_w16_row(w.data(), Din, (uint32_t)r, t.data());
+    }
+    w.sync_to_device();
+    return w;
+}
+
 void EG2_VisionTower::init_weights(SafeTensors &q4nx){
-    this->use_clips = q4nx.has_tensor("model.vision.0.vision_attn.q_input_min");
+    if (q4nx.has_tensor("model.vision.0.vision_attn.q_input_min"))
+        throw std::runtime_error("embedding_gemma2: vision linears with clip ranges are not supported");
 
     {
 
@@ -117,49 +130,39 @@ void EG2_VisionTower::init_weights(SafeTensors &q4nx){
 
     for(int layer_id=0; layer_id < cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS; layer_id++){
 
-        this->q_proj_weight[layer_id] = this->q_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-        q4nx.load_weights(this->q_proj_weight[layer_id],
-          "model.vision."+std::to_string(layer_id)+".vision_attn.q_proj.weight"
-        );
-
-        this->k_proj_weight[layer_id] = this->k_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-        q4nx.load_weights(this->k_proj_weight[layer_id],
-          "model.vision."+std::to_string(layer_id)+".vision_attn.k_proj.weight"
-        );
-        this->v_proj_weight[layer_id] = this->v_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-        q4nx.load_weights(this->v_proj_weight[layer_id],
-          "model.vision."+std::to_string(layer_id)+".vision_attn.v_proj.weight"
-        );
-        this->o_proj_weight[layer_id] = this->o_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-        q4nx.load_weights(this->o_proj_weight[layer_id],
-          "model.vision."+std::to_string(layer_id)+".vision_attn.out_proj.weight"
-        );
-        this->gate_proj_weight[layer_id] = this->gate_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE
-        );
-        q4nx.load_weights(this->gate_proj_weight[layer_id],
-          "model.vision."+std::to_string(layer_id)+".ffn.gate_proj.weight"
-        );
-        this->up_proj_weight[layer_id] = this->up_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_VISION_HIDDEN_SIZE*Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE
-        );
-        q4nx.load_weights(this->up_proj_weight[layer_id],
-          "model.vision."+std::to_string(layer_id)+".ffn.up_proj.weight"
-        );
-        this->down_proj_weight[layer_id] = this->down_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE*Padded_GEMMA4E_VISION_HIDDEN_SIZE
-        );
-        q4nx.load_weights(this->down_proj_weight[layer_id],
-          "model.vision."+std::to_string(layer_id)+".ffn.down_proj.weight"
-        );
+        {
+            const std::string p = "model.vision." + std::to_string(layer_id) + ".";
+            buffer<bf16> q, k, v, o, gate, up, down;
+            q4nx.load_weights(q, p + "vision_attn.q_proj.weight");
+            q4nx.load_weights(k, p + "vision_attn.k_proj.weight");
+            q4nx.load_weights(v, p + "vision_attn.v_proj.weight");
+            q4nx.load_weights(o, p + "vision_attn.out_proj.weight");
+            q4nx.load_weights(gate, p + "ffn.gate_proj.weight");
+            q4nx.load_weights(up, p + "ffn.up_proj.weight");
+            q4nx.load_weights(down, p + "ffn.down_proj.weight");
+            const uint32_t tk = MM_tile_K, tn = MM_tile_N;
+            const bf16* qkv[3] = {q.data(), k.data(), v.data()};
+            w_qkv[layer_id] = pack_w16(mm_bo, H, QKV_N, [&](uint32_t r, uint16_t* t) {
+                if (r >= 3 * H) return false;
+                tiled_row(t, qkv[r / H], H, r % H, tk, tn);
+                return true;
+            });
+            w_o[layer_id] = pack_w16(mm_bo, H, OUT_N, [&](uint32_t r, uint16_t* t) {
+                if (r >= H) return false;
+                tiled_row(t, o.data(), H, r, tk, tn);
+                return true;
+            });
+            w_glu[layer_id] = pack_w16(mm_bo, H, 2 * I, [&](uint32_t r, uint16_t* t) {
+                const auto [is_gate, ch] = eg2_acc16::glu_row(r);
+                tiled_row(t, is_gate ? gate.data() : up.data(), H, ch, tk, tn);
+                return true;
+            });
+            w_down[layer_id] = pack_w16(mm_bo, I, OUT_N, [&](uint32_t r, uint16_t* t) {
+                if (r >= H) return false;
+                tiled_row(t, down.data(), I, r, tk, tn);
+                return true;
+            });
+        }
 
         // load all norm weights
         q4nx.load_weights(
@@ -187,31 +190,6 @@ void EG2_VisionTower::init_weights(SafeTensors &q4nx){
             "model.vision."+std::to_string(layer_id)+".norm2.weight"
         );
 
-        // the clip ranges of the clipped linears, when the package has them (gemma4-it e4b); embeddinggemma-2's vision
-        // tower has use_clipped_linears false and ships none, so its linears run unclamped
-        if (this->use_clips) {
-            const std::string p = "model.vision." + std::to_string(layer_id) + ".";
-            auto scalar = [&](const std::string& name, std::vector<bf16>& dst) {
-                buffer<bf16> v;
-                q4nx.load_weights(v, p + name);
-                assert(v.size() == 1);
-                dst.push_back(v[0]);
-            };
-            scalar("vision_attn.q_input_min", this->input_q_min);   scalar("vision_attn.q_input_max", this->input_q_max);
-            scalar("vision_attn.q_output_min", this->output_q_min); scalar("vision_attn.q_output_max", this->output_q_max);
-            scalar("vision_attn.k_input_min", this->input_k_min);   scalar("vision_attn.k_input_max", this->input_k_max);
-            scalar("vision_attn.k_output_min", this->output_k_min); scalar("vision_attn.k_output_max", this->output_k_max);
-            scalar("vision_attn.v_input_min", this->input_v_min);   scalar("vision_attn.v_input_max", this->input_v_max);
-            scalar("vision_attn.v_output_min", this->output_v_min); scalar("vision_attn.v_output_max", this->output_v_max);
-            scalar("attn_out_input_min", this->input_o_min);        scalar("attn_out_input_max", this->input_o_max);
-            scalar("attn_out_output_min", this->output_o_min);      scalar("attn_out_output_max", this->output_o_max);
-            scalar("ffn.gate_input_min", this->input_gate_min);     scalar("ffn.gate_input_max", this->input_gate_max);
-            scalar("ffn.gate_output_min", this->output_gate_min);   scalar("ffn.gate_output_max", this->output_gate_max);
-            scalar("ffn.up_input_min", this->input_up_min);         scalar("ffn.up_input_max", this->input_up_max);
-            scalar("ffn.up_output_min", this->output_up_min);       scalar("ffn.up_output_max", this->output_up_max);
-            scalar("ffn.down_input_min", this->input_down_min);     scalar("ffn.down_input_max", this->input_down_max);
-            scalar("ffn.down_output_min", this->output_down_min);   scalar("ffn.down_output_max", this->output_down_max);
-        }
     }
 
     DEBUG_BLOCK(1,
@@ -219,18 +197,56 @@ void EG2_VisionTower::init_weights(SafeTensors &q4nx){
     );
 }
 
-// Clip ranges of the clipped linears. Without them (use_clipped_linears false) the inputs are copied unchanged and the
-// NPU output clamp is disabled, with the same wide range the unclamped products of this file pass.
-static float clip_out_min(const std::vector<bf16>& v, int layer) { return v.empty() ? -10000.0f : (float)v[layer]; }
-static float clip_out_max(const std::vector<bf16>& v, int layer) { return v.empty() ? 1000000.0f : (float)v[layer]; }
-static void clamp_or_copy(bool use_clips, const bf16* in, bf16* out, const std::vector<bf16>& lo, const std::vector<bf16>& hi,
-                          int layer, size_t n) {
-    if (use_clips) simd_clamp(in, out, lo[layer], hi[layer], n);
-    else memcpy(out, in, n * sizeof(bf16));
-}
-
 // FLM_EG2_NO_VISION_CACHE=1 rebuilds every command sequence for every image (the behaviour before the per-layer apps)
 static const bool kNoVisionCache = []{ const char* e = std::getenv("FLM_EG2_NO_VISION_CACHE"); return e && e[0] == '1'; }();
+
+npu_app& EG2_VisionTower::mm_app(int kind, uint32_t rows) {
+    using namespace eg2_acc16;
+    auto it = mm_apps.find({kind, rows});
+    if (it != mm_apps.end()) return it->second;
+    npu_app& a = mm_apps.emplace(std::make_pair(kind, rows), mm->create_app()).first->second;
+    switch (kind) {
+        case MM_QKV: gen_mm(a.seq(), rows, H, QKV_N, 0, 0, 6); break;
+        case MM_O:   gen_mm(a.seq(), rows, H, OUT_N, 0, 0, 6); break;
+        case MM_MLP: {
+            // the GEGLU into the hidden channels (arg 3), then down (weights arg 4) reading them
+            uint32_t round = 0;
+            mm_begin(a.seq(), H, 5);
+            mm_body(a.seq(), round, rows, H, 2 * I, 0, 0, 5, 0, 0, 0, {3, 1, 2});
+            mm_next(a.seq(), round, I, 6);
+            mm_body(a.seq(), round, rows, I, OUT_N, 0, 0, 6, 0, 0, 0, {0, 3, 4});
+            mm_end(a.seq());
+            break;
+        }
+    }
+    return a;
+}
+
+// the x of Din of rows 0 .. rows: the real rows 0 .. n of src (pitch Din), the rest zero
+static void pack_x(buffer<uint8_t>& dst, const bf16* src, uint32_t n, uint32_t rows, uint32_t Din) {
+    #pragma omp parallel num_threads(8)
+    {
+        std::vector<uint16_t> t;
+        #pragma omp for schedule(static)
+        for (int g = 0; g < (int)rows / 8; g++) {
+            const uint16_t* r = (const uint16_t*)src + (size_t)8 * g * Din;
+            if (8 * (uint32_t)g + 8 > n) {
+                t.assign((size_t)8 * Din, 0);
+                if (8 * (uint32_t)g < n) std::copy(r, r + (size_t)(n - 8 * g) * Din, t.begin());
+                r = t.data();
+            }
+            eg2_acc16::pack_group(dst.data() + eg2_acc16::x_bytes(8 * g, Din), r, Din, Din);
+        }
+    }
+    dst.sync_range_to_device_exact(0, eg2_acc16::x_bytes(rows, Din));
+}
+
+// channels c0 .. c0 + n of rows 0 .. rows of an act 6 y of Dout -> bf16 dst, pitch n (rows % 8 == 0)
+static void unpack_y(bf16* dst, const buffer<uint8_t>& y, uint32_t rows, uint32_t Dout, uint32_t c0, uint32_t n) {
+    #pragma omp parallel for num_threads(8) schedule(static)
+    for (int g = 0; g < (int)rows / 8; g++)
+        eg2_acc16::unpack_group((uint16_t*)dst + (size_t)8 * g * n, n, y.data() + eg2_acc16::x_bytes(8 * g, Dout) + (size_t)c0 * 9, n);
+}
 
 // The position embedding is a one-hot matrix product on the NPU: an x and a y one-hot row per token against the position table. A
 // token's result depends only on its own table rows, so each of the table's rows is pushed through the same NPU path once (batches of
@@ -302,49 +318,21 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
 
-    buffer<bf16> q_projection_input= q_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> q_projection_output = this->flash_attention_app.create_bo_buffer<bf16>(
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
-    buffer<bf16> k_projection_input = k_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> k_projection_output = this->flash_attention_app.create_bo_buffer<bf16>(
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
-    buffer<bf16> v_projection_input = v_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-
-    buffer<bf16> q_projection_output= q_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-    buffer<bf16> k_projection_output = k_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-    buffer<bf16> v_projection_output = v_proj_app.create_bo_buffer<bf16>(
+    buffer<bf16> v_projection_output = this->flash_attention_app.create_bo_buffer<bf16>(
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
 
     buffer<bf16> attention_output = this->flash_attention_app.create_bo_buffer<bf16>(
         (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
     );
-    buffer<bf16> o_projection_output = o_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-
-    buffer<bf16> gate_input = gate_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-    buffer<bf16> up_input = up_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
-
-    buffer<bf16> gate_output = gate_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE
-    );
-    buffer<bf16> up_output = up_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE
-    );
-    buffer<bf16> down_output = down_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
-    );
+    std::vector<bf16> o_projection_output((size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE);
+    std::vector<bf16> down_output((size_t)seq_len_padded * this->Padded_GEMMA4E_VISION_HIDDEN_SIZE);
 
     //     // memset the buffer to zero
 
@@ -510,6 +498,24 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
     );
 
     prof.tick("pos_rope");
+
+    // the matmul's operands and sequences for Rp rows (seq_len_padded is a multiple of 512)
+    const uint32_t Rp = (uint32_t)seq_len_padded, seq_len8 = (uint32_t)round_up_to_multiple(seq_len, 8);
+    if (Rp % eg2_acc16::ROUND_M) throw std::logic_error("embedding_gemma2: vision rows not a multiple of 512");
+    if (mm_rows < Rp) {
+        mx = mm_bo.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(Rp, H));
+        my = mm_bo.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(Rp, QKV_N));
+        mhid = mm_bo.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(Rp, I));
+        mm_rows = Rp;
+    }
+    npu_app& qkv_app = mm_app(MM_QKV, Rp);
+    npu_app& o_app = mm_app(MM_O, Rp);
+    npu_app& mlp_app = mm_app(MM_MLP, Rp);
+    auto mm_run = [](npu_app& a, auto& y, auto& x, auto& w) {
+        auto run = a.create_run(y, x, w);
+        run.start();
+        flm::npu::wait_for_completion(run, "embedding_gemma2 vision matmul");
+    };
     residual_buffer.resize((size_t)seq_len_padded * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
     memset(residual_buffer.data(), 0, residual_buffer.size() * sizeof(bf16));
     //TODO: FIXME:
@@ -527,103 +533,16 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
             seq_len, cfg.GEMMA4E_VISION_HIDDEN_SIZE,
             seq_len_padded, this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
         );
-        // compare with "Gemma4VisionEncoderLayer_{layer_idx}_initial_hidden_states" in the reference for the result
-
-        if (kNoVisionCache || this->proj_seq_len_built[0][layer_idx] != (int)seq_len_padded) {
-            generate_mm_sequence<bf16, bf16>(*this->q_proj_apps[layer_idx].seq(),
-                seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false, 0,
-                use_clips ? 1 : 0, clip_out_min(this->output_q_min, layer_idx), clip_out_max(this->output_q_max, layer_idx), // clamp output to quantization range for q_proj
-                ENABLE_QKV_REORDER, cfg.GEMMA4E_VISION_HEAD_DIM
-            );
-        this->proj_seq_len_built[0][layer_idx] = (int)seq_len_padded; }
-
-            clamp_or_copy(use_clips, hidden_state.data(), q_projection_input.data(), this->input_q_min, this->input_q_max, layer_idx,
-                          (size_t)seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
-            memset(q_projection_input.data() + seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE, 0, (size_t)(seq_len_padded - seq_len)* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
-            q_projection_input.sync_to_device();
-
-        auto q_proj_run = FLM_OVERRIDE(vision_q_proj, this->q_proj_apps[layer_idx].create_run(
-            q_projection_input, q_proj_weight[layer_idx], q_projection_output
-        ), layer_idx);
-
-        q_projection_input.sync_to_device();
+        // q, k, v: one product, decoded into the attention's bf16 inputs (rows from seq_len: zero x, zero y)
+        pack_x(mx, hidden_state.data(), seq_len, Rp, H);
         prof.tick("host");
-        this->q_proj_weight[layer_idx].sync_to_device();
-        prof.tick("wsync");
-        q_proj_run.start();
+        mm_run(qkv_app, my, mx, w_qkv[layer_idx]);
+        prof.tick("npu_qkv");
+        my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(Rp, QKV_N));
+        unpack_y(q_projection_output.data(), my, Rp, QKV_N, 0, H);
+        unpack_y(k_projection_output.data(), my, Rp, QKV_N, H, H);
+        unpack_y(v_projection_output.data(), my, Rp, QKV_N, 2 * H, H);
 
-        if (kNoVisionCache || this->proj_seq_len_built[1][layer_idx] != (int)seq_len_padded) {
-            generate_mm_sequence<bf16, bf16>(*this->k_proj_apps[layer_idx].seq(),
-                seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false, 0,
-                use_clips ? 1 : 0, clip_out_min(this->output_k_min, layer_idx), clip_out_max(this->output_k_max, layer_idx), // clamp output to quantization range for k_proj
-                ENABLE_QKV_REORDER, cfg.GEMMA4E_VISION_HEAD_DIM
-            );
-        this->proj_seq_len_built[1][layer_idx] = (int)seq_len_padded; }
-            clamp_or_copy(use_clips, hidden_state.data(), k_projection_input.data(), this->input_k_min, this->input_k_max, layer_idx,
-                          (size_t)seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
-            memset(k_projection_input.data() + seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE, 0, (size_t)(seq_len_padded - seq_len)* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
-            k_projection_input.sync_to_device();
-
-        flm::npu::wait_for_completion(q_proj_run, "Gemma4 vision Q projection");
-        q_projection_output.sync_from_device();
-
-        k_projection_input.sync_to_device();
-        prof.tick("host");
-        this->k_proj_weight[layer_idx].sync_to_device();
-        prof.tick("wsync");
-        auto k_proj_run = FLM_OVERRIDE(vision_k_proj, this->k_proj_apps[layer_idx].create_run(
-            k_projection_input, k_proj_weight[layer_idx], k_projection_output
-        ), layer_idx);
-        k_proj_run.start();
-
-        if (kNoVisionCache || this->proj_seq_len_built[2][layer_idx] != (int)seq_len_padded) {
-            generate_mm_sequence<bf16, bf16>(*this->v_proj_apps[layer_idx].seq(),
-                seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false, 0,
-                use_clips ? 1 : 0, clip_out_min(this->output_v_min, layer_idx), clip_out_max(this->output_v_max, layer_idx), // clamp output to quantization range for v_proj
-                ENABLE_QKV_REORDER, cfg.GEMMA4E_VISION_HEAD_DIM
-            );
-        this->proj_seq_len_built[2][layer_idx] = (int)seq_len_padded; }
-            clamp_or_copy(use_clips, hidden_state.data(), v_projection_input.data(), this->input_v_min, this->input_v_max, layer_idx,
-                          (size_t)seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
-            memset(v_projection_input.data() + seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE, 0, (size_t)(seq_len_padded - seq_len)* Padded_GEMMA4E_VISION_HIDDEN_SIZE * sizeof(bf16));
-            v_projection_input.sync_to_device();
-
-        flm::npu::wait_for_completion(k_proj_run, "Gemma4 vision K projection");
-        prof.tick("npu_qk");
-        k_projection_output.sync_from_device();
-
-        v_projection_input.sync_to_device();
-        prof.tick("host");
-        this->v_proj_weight[layer_idx].sync_to_device();
-        prof.tick("wsync");
-        auto v_proj_run = FLM_OVERRIDE(vision_v_proj, this->v_proj_apps[layer_idx].create_run(
-            v_projection_input, v_proj_weight[layer_idx], v_projection_output
-        ), layer_idx);
-        v_proj_run.start();
             // apply norm for q, and k
             simd_rms_norm(
                 q_projection_output.data(),
@@ -635,7 +554,6 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
             apply_multidimensional_rope(
                 q_projection_output.data(), cos_emb.data(), sin_emb.data(),
                 seq_len, cfg.GEMMA4E_VISION_NUM_ATTENTION_HEADS, cfg.GEMMA4E_VISION_HEAD_DIM);
-            q_projection_output.sync_to_device();
             simd_rms_norm(
                 k_projection_output.data(),
                 this->k_norm_weight[layer_idx].data(),
@@ -647,11 +565,6 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
             apply_multidimensional_rope(
                 k_projection_output.data(), cos_emb.data(), sin_emb.data(),
                 seq_len, cfg.GEMMA4E_VISION_NUM_ATTENTION_HEADS, cfg.GEMMA4E_VISION_HEAD_DIM);
-            k_projection_output.sync_to_device();
-
-        flm::npu::wait_for_completion(v_proj_run, "Gemma4 vision V projection");
-        prof.tick("npu_v");
-        v_projection_output.sync_from_device();
 
         // apply norm for v
         simd_rms_norm(
@@ -660,48 +573,23 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
             (size_t)seq_len    * (cfg.GEMMA4E_VISION_HIDDEN_SIZE / cfg.GEMMA4E_VISION_HEAD_DIM),cfg.GEMMA4E_VISION_HEAD_DIM,
             (size_t)seq_len    * (cfg.GEMMA4E_VISION_HIDDEN_SIZE / cfg.GEMMA4E_VISION_HEAD_DIM),cfg.GEMMA4E_VISION_HEAD_DIM
         );
-        v_projection_output.sync_to_device();
-
-        auto attention_run = FLM_OVERRIDE(vision_attn_core, this->flash_attention_app.create_run(
-            attention_output, q_projection_output, k_projection_output, v_projection_output
-        ));
         q_projection_output.sync_to_device();
         k_projection_output.sync_to_device();
         v_projection_output.sync_to_device();
-        attention_run.start();
+        prof.tick("host");
 
-        if (kNoVisionCache || this->proj_seq_len_built[3][layer_idx] != (int)seq_len_padded) {
-            generate_mm_sequence<bf16, bf16>(*this->o_proj_apps[layer_idx].seq(),
-                seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_HIDDEN_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false, 0,
-                use_clips ? 1 : 0, clip_out_min(this->output_o_min, layer_idx), clip_out_max(this->output_o_max, layer_idx), // clamp output to quantization range for v_proj
-                ENABLE_QKV_REORDER, cfg.GEMMA4E_VISION_HEAD_DIM
-            );
-        this->proj_seq_len_built[3][layer_idx] = (int)seq_len_padded; }
-
-        flm::npu::wait_for_completion(attention_run, "Gemma4 vision attention");
+        FLM_OVERRIDE(vision_attn_core, this->flash_attention_app(
+            attention_output, q_projection_output, k_projection_output, v_projection_output
+        ));
         prof.tick("npu_attn");
         attention_output.sync_from_device();
 
-        if (use_clips) {
-            simd_clamp(attention_output.data(), attention_output.data(), this->input_o_min[layer_idx], this->input_o_max[layer_idx],
-                       (size_t)seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
-        }
-
-        attention_output.sync_to_device();
+        pack_x(mx, attention_output.data(), seq_len, Rp, H);
         prof.tick("host");
-        this->o_proj_weight[layer_idx].sync_to_device();
-        prof.tick("wsync");
-        FLM_OVERRIDE(vision_o_proj, this->o_proj_apps[layer_idx](attention_output, this->o_proj_weight[layer_idx], o_projection_output ), layer_idx);
-        o_projection_output.sync_from_device();
+        mm_run(o_app, my, mx, w_o[layer_idx]);
         prof.tick("npu_o");
+        my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(Rp, OUT_N));
+        unpack_y(o_projection_output.data(), my, seq_len8, OUT_N, 0, H);
 
         simd_rms_norm(
             o_projection_output.data(),
@@ -710,8 +598,6 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
             seq_len, cfg.GEMMA4E_VISION_HIDDEN_SIZE,
             seq_len_padded, this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
         );
-
-        o_projection_output.sync_to_device();
 
         simd_add(
             o_projection_output.data(),
@@ -731,106 +617,17 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
             seq_len_padded, this->Padded_GEMMA4E_VISION_HIDDEN_SIZE
         );
 
-            clamp_or_copy(use_clips, hidden_state.data(), gate_input.data(), this->input_gate_min, this->input_gate_max, layer_idx,
-                          (size_t)seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
-            gate_input.sync_to_device();
-
-        if (kNoVisionCache || this->proj_seq_len_built[4][layer_idx] != (int)seq_len_padded) {
-            generate_mm_sequence<bf16, bf16>(*this->gate_proj_apps[layer_idx].seq(),
-                seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false, 1, // gelu for gate
-                use_clips ? 1 : 0, clip_out_min(this->output_gate_min, layer_idx), clip_out_max(this->output_gate_max, layer_idx), // clamp output to quantization range for v_proj
-                ENABLE_QKV_REORDER, cfg.GEMMA4E_VISION_HEAD_DIM
-            );
-        this->proj_seq_len_built[4][layer_idx] = (int)seq_len_padded; }
-
-        gate_input.sync_to_device();
+        // the GEGLU (tanh GELU of gate times up) and down in one submission
+        pack_x(mx, hidden_state.data(), seq_len, Rp, H);
         prof.tick("host");
-        this->gate_proj_weight[layer_idx].sync_to_device();
-        prof.tick("wsync");
-        auto gate_proj_run = FLM_OVERRIDE(vision_gate_proj, this->gate_proj_apps[layer_idx].create_run(
-            gate_input, gate_proj_weight[layer_idx], gate_output
-        ), layer_idx);
-        gate_proj_run.start();
-
-            clamp_or_copy(use_clips, hidden_state.data(), up_input.data(), this->input_up_min, this->input_up_max, layer_idx,
-                          (size_t)seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
-            up_input.sync_to_device();
-        if (kNoVisionCache || this->proj_seq_len_built[5][layer_idx] != (int)seq_len_padded) {
-            generate_mm_sequence<bf16, bf16>(*this->up_proj_apps[layer_idx].seq(),
-                seq_len_padded, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false,  0,
-                use_clips ? 1 : 0, clip_out_min(this->output_up_min, layer_idx), clip_out_max(this->output_up_max, layer_idx), // clamp output to quantization range for v_proj
-                ENABLE_QKV_REORDER, cfg.GEMMA4E_VISION_HEAD_DIM
-            );
-        this->proj_seq_len_built[5][layer_idx] = (int)seq_len_padded; }
-
-        flm::npu::wait_for_completion(gate_proj_run, "Gemma4 vision gate projection");
-        prof.tick("npu_gate");
-        gate_output.sync_from_device();
-
-        up_input.sync_to_device();
-        prof.tick("host");
-        this->up_proj_weight[layer_idx].sync_to_device();
-        prof.tick("wsync");
-        auto up_proj_run = FLM_OVERRIDE(vision_up_proj, this->up_proj_apps[layer_idx].create_run(
-            up_input, up_proj_weight[layer_idx], up_output
-        ), layer_idx);
-        up_proj_run.start();
-
-        if (kNoVisionCache || this->proj_seq_len_built[6][layer_idx] != (int)seq_len_padded) {
-            generate_mm_sequence<bf16, bf16>(*this->down_proj_apps[layer_idx].seq(),
-                seq_len_padded, Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE, Padded_GEMMA4E_VISION_HIDDEN_SIZE  ,
-                MM_tile_M,MM_tile_K,MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false, 0,
-                use_clips ? 1 : 0, clip_out_min(this->output_down_min, layer_idx), clip_out_max(this->output_down_max, layer_idx), // clamp output to quantization range for v_proj
-                ENABLE_QKV_REORDER, cfg.GEMMA4E_VISION_HEAD_DIM
-            );
-        this->proj_seq_len_built[6][layer_idx] = (int)seq_len_padded; }
-
-        flm::npu::wait_for_completion(up_proj_run, "Gemma4 vision up projection");
-        prof.tick("npu_up");
-        up_output.sync_from_device();
-
-        simd_mul(
-            gate_output.data(),
-            up_output.data(),
-            gate_output.data(), // write back to gate_output buffer to save memory
-            (size_t)seq_len * Padded_GEMMA4E_VISION_MLP_INTERMEDIATE_SIZE
-        );
-
-        if (use_clips) {
-            simd_clamp(gate_output.data(), gate_output.data(), this->input_down_min[layer_idx], this->input_down_max[layer_idx],
-                       (size_t)seq_len * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
+        {
+            auto run = mlp_app.create_run(my, mx, w_glu[layer_idx], mhid, w_down[layer_idx]);
+            run.start();
+            flm::npu::wait_for_completion(run, "embedding_gemma2 vision mlp");
         }
-
-        gate_output.sync_to_device();
-        prof.tick("host");
-        this->down_proj_weight[layer_idx].sync_to_device();
-        prof.tick("wsync");
-        FLM_OVERRIDE(vision_down_proj, this->down_proj_apps[layer_idx](gate_output, this->down_proj_weight[layer_idx], down_output), layer_idx);
-        down_output.sync_from_device();
-        prof.tick("npu_down");
+        prof.tick("npu_mlp");
+        my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(Rp, OUT_N));
+        unpack_y(down_output.data(), my, seq_len8, OUT_N, 0, H);
 
         simd_rms_norm(
             down_output.data(),
