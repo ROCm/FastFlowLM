@@ -59,6 +59,10 @@ def flow_arch(model_type):
             # Q4_K: one k slice of the column's 4 blocks; vision: one k slice of both k halves (w + bias each)
             qw_slice_words = 2 * w_bytes // 4 if vision else 4 * qw_block_bytes // 4
             mctx.data_ty('qw_mem_ty', (qw_slice_words,), np.dtype[np.uint32])
+            # TEXT_W16: the weights stay in the memtile as a ring of w_slots k slices (host/seq_gen.hpp MT_W_SLOTS),
+            # enough to hold all the weights of a column for this model's projections
+            w_slots = 8
+            mctx.data_ty('w_res_ty', (w_slots * qw_slice_words,), np.dtype[np.uint32])
             # the y join of 4 cores: 64 m x 512 n, each core's 128 m in two halves over the ping / pong pair
             mctx.data_ty('y_mem_ty', (256, 256) if share else (m_core // 2, 4 * n_core), np.dtype[bfloat16])
             K_div_k_ty = mctx.data_ty('K_div_k_ty', (16,), np.dtype[np.int32])
@@ -74,6 +78,8 @@ def flow_arch(model_type):
             mctx.parameter('share', share)
             mctx.parameter('x_bf16', x_bf16)
             mctx.parameter('w_bytes', w_bytes)
+            mctx.parameter('w_host', split_x)
+            mctx.parameter('w_slots', w_slots)
 
             # dequant scale / min tables of one group (ping-pong pair), [8][64] bf16
             mctx.data_ty('tab_ty', (8 * 64,), np.dtype[bfloat16])

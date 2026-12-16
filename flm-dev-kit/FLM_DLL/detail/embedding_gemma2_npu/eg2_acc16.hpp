@@ -20,6 +20,7 @@
 #include <cstring>
 #include <immintrin.h>
 #include <utility>
+#include <vector>
 #include "typedef.hpp"
 #include "npu_utils/npu_instr_utils.hpp"
 
@@ -161,6 +162,22 @@ inline uint32_t mt_lock_word(uint32_t acq_id, int acq_ge, uint32_t rel_id, int r
            ((uint32_t)(-acq_ge & 0x7F) << 8) | (MT_OWN_LOCK + acq_id);
 }
 inline uint32_t mt_dim(uint32_t wrap, uint32_t stride) { return (wrap << 17) | (stride - 1); }
+inline uint32_t mt_iter(uint32_t wrap, uint32_t stride) { return ((wrap - 1) << 17) | (stride - 1); }
+
+// ---- memtile weights (S2MM 5 in, MM2S 2 / 3 out: the sequence writes their BDs too) ----
+// Each memtile keeps a ring of MT_W_SLOTS k slices (one slice: the 2 k halves of a core column's 128 rows; the even
+// core rows take half 0, the odd half 1) at MT_W_ADDR. Lock free (one credit a slot) -> e -> o: the load BD takes
+// a free slot and gives it to e, the even rows' BD reads half 0 and passes it to o, the odd rows' BD reads half 1
+// and frees the slot. The three BDs step one slot per run (iteration). A body runs in one of two modes:
+//   ring: every round loads its weights from DDR again (one load, e and o run per k slice);
+//   resident: the weights of all its rounds fit the ring (<= MT_W_SLOTS slices), so they load once and the later
+//   rounds read them again through two lock-free BDs (MT_WE_BD[1] / MT_WO_BD[1]). A body starts after the bodies
+//   before it in the sequence are done, so nothing loads over weights that are still to be read.
+static constexpr uint32_t MT_W_SLOTS = 8, MT_W_ADDR = 131072;           // iron/dequant_mm_aie.py w_slots
+static constexpr uint32_t MT_W_FREE = 10, MT_W_E = 11, MT_W_O = 12;
+static constexpr uint32_t MT_WLOAD_BD = 45, MT_WE_BD[2] = {22, 23}, MT_WO_BD[2] = {43, 44};
+static constexpr uint32_t MT_S2MM5_QUEUE = 0xA062C, MT_MM2S2_QUEUE = 0xA0644, MT_MM2S3_QUEUE = 0xA064C;
+static constexpr uint32_t MT_BD_VALID = 1u << 31;
 
 /// rows a multiple of 512, Din of 256, Dout (weight rows) of 1024, or of 512 (alone or >= 1536) when not GEGLU;
 /// offsets in bytes (w, x) / elements (y); y_pitch = y row pitch in elements (0: Dout)
@@ -196,6 +213,18 @@ inline void mm_params(npu_sequence* seq, const uint32_t Din, const int act) {
             for (uint32_t w = 0; w < 8; w++)
                 seq->rtp_write(get_tile(1, col), MT_BD_BASE + MT_BD_STRIDE * MT_YOUT_BD[b] + 4 * w, bd[w]);
     }
+    // the ring's load / e / o BDs: one slice (half) a run, the next slot on the next run
+    const uint32_t slice_words = 2 * W16_HALF_BYTES / 4, half_words = slice_words / 2;
+    const uint32_t w_base = MT_OWN_WORDS + MT_W_ADDR / 4, iter = mt_iter(MT_W_SLOTS, slice_words);
+    const std::array<std::pair<uint32_t, std::array<uint32_t, 8>>, 3> ring = {{
+        {MT_WLOAD_BD, {slice_words, w_base, 0, 0, 0, 0, iter, mt_lock_word(MT_W_FREE, 1, MT_W_E, 1)}},
+        {MT_WE_BD[0], {half_words, w_base, 0, 0, 0, 0, iter, mt_lock_word(MT_W_E, 1, MT_W_O, 1)}},
+        {MT_WO_BD[0], {half_words, w_base + half_words, 0, 0, 0, 0, iter, mt_lock_word(MT_W_O, 1, MT_W_FREE, 1)}},
+    }};
+    for (const auto& [id, bd] : ring)
+        for (uint32_t col = 0; col < 8; col++)
+            for (uint32_t w = 0; w < 8; w++)
+                seq->rtp_write(get_tile(1, col), MT_BD_BASE + MT_BD_STRIDE * id + 4 * w, bd[w]);
 }
 
 inline void mm_begin(npu_sequence* seq, const uint32_t Din, const int act) {
@@ -211,10 +240,57 @@ inline void mm_next(npu_sequence* seq, uint32_t& round, const uint32_t Din, cons
     mm_params(seq, Din, act);
 }
 
+// `seq` with every run of single register writes to consecutive addresses of one block (a memtile's BDs, a shim BD
+// or a core's data memory) turned into one block write: the same registers, values and order. The NPU spends about
+// 55 ns per instruction, so each memtile BD written this way costs one instruction instead of 8. Runs shorter than
+// 3 words stay single writes (HRX rejects shorter block writes).
+inline void merge_writes(npu_sequence* seq) {
+    static constexpr size_t WRITE_WORDS = 6, MIN_RUN = 3;
+    // the block a register belongs to (tile bits included), or 0 if writes to it stay single
+    auto block = [](uint32_t a) -> uint32_t {
+        const uint32_t off = a & 0xFFFFF, tile = a & ~0xFFFFFu, row = (a >> 20) & 0x1F;
+        if (off >= MT_BD_BASE && off < MT_BD_BASE + 48 * MT_BD_STRIDE) return tile | MT_BD_BASE | 1;   // all 48 BDs
+        if (off >= 0x1D000 && off < 0x1D200) return tile | (off & ~0x1Fu) | 1;
+        if (row >= 2 && off < 0x10000) return tile | 2;   // core data memory (RTPs)
+        return 0;
+    };
+    auto [w, n] = seq->dump();
+    std::vector<uint32_t> out(w, w + 4);
+    out.reserve(n);
+    uint32_t count = 0;
+    size_t i = 4;
+    while (i < n) {
+        const uint32_t op = w[i];
+        if (op != XAIE_IO_WRITE) {
+            const size_t len = op == XAIE_IO_BLOCKWRITE ? w[i + 3] / 4 : op == XAIE_IO_MASKWRITE ? 7 : op == XAIE_IO_PREEMPT ? 1 : w[i + 1] / 4;
+            out.insert(out.end(), w + i, w + i + len);
+            i += len;
+            count++;
+            continue;
+        }
+        const uint32_t b = block(w[i + 2]);
+        size_t j = i + WRITE_WORDS;
+        while (b && j < n && w[j] == XAIE_IO_WRITE && w[j + 2] == w[j - WRITE_WORDS + 2] + 4 && block(w[j + 2]) == b) j += WRITE_WORDS;
+        const size_t run = (j - i) / WRITE_WORDS;
+        if (run < MIN_RUN) {
+            out.insert(out.end(), w + i, w + j);
+            count += (uint32_t)run;
+        } else {
+            out.insert(out.end(), {XAIE_IO_BLOCKWRITE, 0, w[i + 2], (uint32_t)(4 + run) * 4});
+            for (size_t k = i; k < j; k += WRITE_WORDS) out.push_back(w[k + 4]);
+            count++;
+        }
+        i = j;
+    }
+    out[2] = count;
+    out[3] = (uint32_t)out.size() * 4;
+    seq->from_vector(out);
+}
+
 inline void mm_end(npu_sequence* seq) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
-    seq->cmds2seq();
+    merge_writes(seq);
 }
 
 inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, const uint32_t Din, const uint32_t Dout,
@@ -230,6 +306,10 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
     assert(w_offset % 4 == 0 && x_offset % 4 == 0 && y_offset % 2 == 0);
     const uint32_t slices = Din / K_SLICE;
     const uint32_t slice_words = 2 * W16_HALF_BYTES / 4;   // 9344 = 16 x 584
+    // the bodies before this one are done (an earlier body's resident weights may still be read)
+    if (round > 0)
+        for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    round = 0;
     const uint32_t x_row8_words = (x_din ? x_din : Din) / 8 * TILE_BYTES / 4;
     const uint32_t h_row8_words = Dout / 2 / 8 * TILE_BYTES / 4;   // act 5: one m8 group of the output x
 
@@ -237,18 +317,34 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
     // memtile c (rows 128 (c % 4) .. of row block rm_lo for c < 4, rm_hi above, 512 columns from `col(c)`);
     // reps > 1 (grouped): the n rounds of one row block in one BD set (x repeats; weights and y step one round per
     // repeat)
+    bool resident = false;
+    uint32_t emits = 0;
     auto emit = [&](uint32_t rm_lo, uint32_t rm_hi, auto pair, auto col, uint32_t reps = 1) {
         const uint32_t bd_offset = (round % 2) * 8;
         const npu_bd_id y_bd = npu_bd_id(0 + bd_offset), x_bd = npu_bd_id(1 + bd_offset), w_bd = npu_bd_id(2 + bd_offset);
-        assert(reps <= MAX_QUEUE_REPEAT);
+        const bool load = !resident || emits == 0;
+        assert(reps <= MAX_QUEUE_REPEAT && reps * slices <= MAX_QUEUE_REPEAT);
         for (uint32_t c = 0; c < 8; c++) seq->rtp_write(get_tile(1, c), MT_MM2S1_QUEUE, ((reps - 1) << 16) | MT_YOUT_BD[0]);
+        // the weights: loaded (one slot per k slice of each repeat) or read again from the ring
+        for (uint32_t c = 0; c < 8; c++) {
+            if (load) {
+                const uint32_t runs = (reps * slices - 1) << 16;
+                seq->rtp_write(get_tile(1, c), MT_S2MM5_QUEUE, runs | MT_WLOAD_BD);
+                seq->rtp_write(get_tile(1, c), MT_MM2S2_QUEUE, runs | MT_WE_BD[0]);
+                seq->rtp_write(get_tile(1, c), MT_MM2S3_QUEUE, runs | MT_WO_BD[0]);
+            } else {
+                seq->rtp_write(get_tile(1, c), MT_MM2S2_QUEUE, MT_WE_BD[1]);
+                seq->rtp_write(get_tile(1, c), MT_MM2S3_QUEUE, MT_WO_BD[1]);
+            }
+        }
         for (uint32_t c = 0; c < 8; c++) {
             const uint32_t rm = c < 4 ? rm_lo : rm_hi;
             const uint32_t p = pair(c), group = glu ? 8 * (p / 16) + p % 16 : p / 2;
             const uint32_t w_word = (uint32_t)(w_offset / 4) + group * slices * slice_words;
-            seq->npu_dma_memcpy_nd(4, a.w, MM2S, IT[c], w_bd, it_channel_1,
-                {0, 0, 0, w_word}, {reps, slices, 16, slice_words / 16}, {8 * slices * slice_words, slice_words, slice_words / 16, 1},
-                -1, 0, false, aggressive_cache);
+            if (load)
+                seq->npu_dma_memcpy_nd(4, a.w, MM2S, IT[c], w_bd, it_channel_1,
+                    {0, 0, 0, w_word}, {reps, slices, 16, slice_words / 16}, {8 * slices * slice_words, slice_words, slice_words / 16, 1},
+                    -1, 0, false, aggressive_cache);
             if (act == 5) {
                 // the 16 m8 groups of rows 128 (4 rm + c % 4) .., 32 tiles each from channel col(c) / 2; a repeat
                 // is 512 channels on
@@ -272,12 +368,31 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
         if (round > 0)
             for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
         round++;
+        emits++;
     };
 
     const uint32_t rounds_m = rows / ROUND_M, rounds_n = Dout / ROUND_N;
     const uint32_t col0 = half ? 512 : 0, pair0 = half ? 8 : 0;
-    // the weights' repeat stride is a 20-bit BD step
-    const bool grouped = group_rounds && rounds_n > 1 && rounds_n < 64 && 8ull * slices * slice_words < (1u << 20);
+    // the weights' repeat stride is a 20-bit BD step; the k slices of a round set are one memtile queue push
+    const bool grouped = group_rounds && rounds_n > 1 && rounds_n < 64 && 8ull * slices * slice_words < (1u << 20) &&
+                         rounds_n * slices <= MAX_QUEUE_REPEAT;
+    // resident: only tall rounds or only grouped rounds, whose weights fit the ring, and more than one round
+    if (half && rounds_n == 0)
+        resident = slices <= MT_W_SLOTS && rounds_m > 2;
+    else if (!half && grouped)
+        resident = rounds_n * slices <= MT_W_SLOTS && rounds_m > 1;
+    if (resident) {
+        // the later rounds' e / o BDs: half h of every slice in the ring, lock-free
+        const uint32_t chunks = half ? slices : rounds_n * slices, half_words = slice_words / 2;
+        const uint32_t w_base = MT_OWN_WORDS + MT_W_ADDR / 4;
+        for (uint32_t h = 0; h < 2; h++) {
+            const std::array<uint32_t, 8> bd = {chunks * half_words, w_base + h * half_words, mt_dim(half_words / 8, 1),
+                                                mt_dim(8, half_words / 8), mt_dim(chunks, slice_words), 0, 0, MT_BD_VALID};
+            for (uint32_t c = 0; c < 8; c++)
+                for (uint32_t w = 0; w < 8; w++)
+                    seq->rtp_write(get_tile(1, c), MT_BD_BASE + MT_BD_STRIDE * (h ? MT_WO_BD[1] : MT_WE_BD[1]) + 4 * w, bd[w]);
+        }
+    }
     if (half)
         for (uint32_t rm = 0; rm < rounds_m; rm += 2)
             emit(rm, std::min(rm + 1, rounds_m - 1), [](uint32_t c) { return 2 * (c % 4); }, [](uint32_t) { return 0u; });

@@ -27,6 +27,17 @@ ways:
   half the array idling.
 - **Grouped rounds** (`host/seq_gen.hpp`, `group_rounds`): the n rounds of one row block share one set of BDs
   (repeat count), so a short-k matmul needs fewer shim commands.
+- **Memtile weight ring** (`iron/dequant_mm_tile.py` `w_host`, `host/seq_gen.hpp` `MT_W_*`): each memtile keeps 8
+  weight slices (one 256-k slice of its core column's 128 rows, 37376 B each) in a pinned ring at 128 KB, and the x
+  buffers move above it. The design gives the weight channels (S2MM 5 in, MM2S 2 / 3 out) no descriptors. The
+  sequence writes three BDs (load, even-row half, odd-row half) that step one slot per run and hand each slot on
+  through locks 10 (free, 8 credits) -> 11 -> 12. A matmul whose rounds all reuse the same <= 8 slices (tall rounds,
+  or grouped rounds of a short k) loads them from DDR once; its later rounds read the ring again through two
+  lock-free BDs (23 / 44). This saves the 3 re-reads of the weights of a 2048-row qkv. Other matmuls reload every
+  round through the ring.
+- **Merged register writes** (`merge_writes`): every run of single writes to consecutive registers (a memtile BD,
+  the RTPs) goes out as one block write. Each instruction costs the NPU about 55 ns, so a call's ~400 BD words
+  shrink to ~60 instructions.
 
 `host/seq_gen.hpp` is the reference for the engine's copy, `FLM_DLL/detail/embedding_gemma2_npu/eg2_acc16.hpp`. Keep
 the two in sync.
@@ -36,7 +47,7 @@ the two in sync.
 ```
 make MODEL_TYPE=TEXT_W16_GEGLU bitstream      # build/TEXT_W16_GEGLU/xclbins/dequant_mm.xclbin
 python3 check_rtp.py build/TEXT_W16_GEGLU     # the RTPs sit at the addresses the host sequence writes
-python3 check_y_out.py build/TEXT_W16_GEGLU   # BDs 46 / 47, the y buffers and locks are where the host expects
+python3 check_y_out.py build/TEXT_W16_GEGLU   # y out and weight ring BDs, buffers and locks are where the host expects
 make host
 ./run.exe build/TEXT_W16_GEGLU/xclbins/dequant_mm.xclbin <L> <Din> <Dout> <act> <iters>
 ./run.exe build/TEXT_W16_GEGLU/xclbins/dequant_mm.xclbin <L> <Din> <Dout> 5 <iters> _ <Dn>   # GeGLU -> down chain

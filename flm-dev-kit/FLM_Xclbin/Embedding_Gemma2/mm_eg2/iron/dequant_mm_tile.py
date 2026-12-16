@@ -225,15 +225,24 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
     qw_block = qw_slice // 4
 
     # pinned: the host programs the y out BDs (host/seq_gen.hpp MT_Y_ADDR); y_0 0, y_1 64 KB, then qw and x
+    # (w_host: then the weight slots, MT_W_ADDR, and x)
     y_bytes = 2 * (256 * 256 if mctx.share else (m_core // 2) * y_mem_n)
     qw_addr = 2 * y_bytes
-    x_addr = qw_addr + 2 * 4 * qw_slice
+    x_addr = qw_addr + (4 * mctx.w_slots * qw_slice if mctx.w_host else 2 * 4 * qw_slice)
 
     def mt_buffer(ty, name, b, address):
         return aie.buffer(tile = mt, datatype = ty, name = f"{name}_{b}_{mt_row}_{mt_col}", address = address)
 
     y_buffers = [mt_buffer(mctx.y_mem_ty, "y", b, b * y_bytes) for b in range(2)]
-    qw_buffers = [mt_buffer(mctx.qw_mem_ty, "qw", b, qw_addr + b * 4 * qw_slice) for b in range(2)]
+    if mctx.w_host:
+        # the weights: a ring of w_slots k slices that the host's BDs fill (S2MM 5) and read (MM2S 2 / 3), with
+        # the locks free (one credit a slot) -> e (the even core rows' half may go) -> o (the odd rows' half)
+        mt_buffer(mctx.w_res_ty, "w_res", 0, qw_addr)
+        aie.lock(mt, lock_id = 10, init = mctx.w_slots)
+        aie.lock(mt, lock_id = 11, init = 0)
+        aie.lock(mt, lock_id = 12, init = 0)
+    else:
+        qw_buffers = [mt_buffer(mctx.qw_mem_ty, "qw", b, qw_addr + b * 4 * qw_slice) for b in range(2)]
     if has_x:
         x_buffers = [mt_buffer(mctx.x_mem_ty, "x", b, x_addr + b * 4 * mctx.x_slice_words) for b in range(2)]
         x_prod_lock = aie.lock(mt, lock_id = 0, init = 2)
@@ -246,8 +255,9 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
     # one k slice of the column's 4 Q4_K blocks; the even and the odd core rows each take one credit
     # (SHARE: each of the 4 core rows one block)
     qw_readers = 4 if mctx.share else 2
-    qw_prod = [aie.lock(mt, lock_id = 10, init = qw_readers), aie.lock(mt, lock_id = 12, init = qw_readers)]
-    qw_cons = [aie.lock(mt, lock_id = 11, init = 0), aie.lock(mt, lock_id = 13, init = 0)]
+    if not mctx.w_host:
+        qw_prod = [aie.lock(mt, lock_id = 10, init = qw_readers), aie.lock(mt, lock_id = 12, init = qw_readers)]
+        qw_cons = [aie.lock(mt, lock_id = 11, init = 0), aie.lock(mt, lock_id = 13, init = 0)]
 
     # every channel runs a ping/pong pair of BDs: 3 blocks per channel (start, ping, pong), then EndOp
     @aie.memtile_dma(mt)
@@ -339,11 +349,14 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context, has_x: bool
                 lock_release(qw_prod[b], 1)
             return f
 
-        channels.append((aie.DMAChannelDir.S2MM, 5, [qw_in(0), qw_in(1)]))
-        if mctx.share:
+        if mctx.w_host:
+            pass   # S2MM 5, MM2S 2 / 3: the host's BDs (host/seq_gen.hpp mm_params)
+        elif mctx.share:
+            channels.append((aie.DMAChannelDir.S2MM, 5, [qw_in(0), qw_in(1)]))
             for s in range(4):
                 channels.append((aie.DMAChannelDir.MM2S, 2 + s, [qw_slot(s, 0), qw_slot(s, 1)]))
         else:
+            channels.append((aie.DMAChannelDir.S2MM, 5, [qw_in(0), qw_in(1)]))
             channels.append((aie.DMAChannelDir.MM2S, 2, [qw_out(0, 0), qw_out(0, 1)]))
             channels.append((aie.DMAChannelDir.MM2S, 3, [qw_out(1, 0), qw_out(1, 1)]))
 
