@@ -144,6 +144,9 @@ struct embedding_gemma2_npu::Impl {
         const char* xd = std::getenv("EMBEDDING_GEMMA2_XCLBIN_DIR");
         const std::string d = xd ? std::string(xd) : dir;
         xclbin_dir = d;
+        // a hardware context created while another process runs a pass on the switches disturbs that pass (and ours):
+        // create them under the array lock (eg2_launch.hpp)
+        eg2_array_lock array(true);
         mm_mgr = npu->register_xclbin(utils::path_join(d, "mm.xclbin"));
         bo_maker = mm_mgr->create_app();
         const char* sm = std::getenv("EMBEDDING_GEMMA2_SLIDING_MM");
@@ -291,13 +294,19 @@ struct embedding_gemma2_npu::Impl {
         tower_cfg = eg2_tower::eg2_tower_cfg::from(config);
         if (!vp.empty()) {
             if (!std::filesystem::exists(vp)) throw std::runtime_error("embedding_gemma2: missing vision weights " + vp);
-            vision = std::make_unique<eg2_tower::EG2_VisionTower>(config, npu, tower_cfg, xclbin_dir, mm_mgr, &ll);
+            {
+                eg2_array_lock array(true);   // its hardware contexts (see the constructor)
+                vision = std::make_unique<eg2_tower::EG2_VisionTower>(config, npu, tower_cfg, xclbin_dir, mm_mgr, &ll);
+            }
             SafeTensors st(vp);
             vision->init_weights(st);
         }
         if (!ap.empty()) {
             if (!std::filesystem::exists(ap)) throw std::runtime_error("embedding_gemma2: missing audio weights " + ap);
-            audio = std::make_unique<eg2_tower::EG2_AudioTower>(config, npu, tower_cfg, xclbin_dir, mm_mgr);
+            {
+                eg2_array_lock array(true);
+                audio = std::make_unique<eg2_tower::EG2_AudioTower>(config, npu, tower_cfg, xclbin_dir, mm_mgr);
+            }
             SafeTensors st(ap);
             audio->init_weights(st);
         }
@@ -312,7 +321,7 @@ struct embedding_gemma2_npu::Impl {
             throw std::runtime_error("embedding_gemma2: image payload sizes");
         size_t rows = 0;
         for (unsigned int n : p.num_soft_tokens_per_image) rows += n;
-        eg2_array_lock array(vision->attn_guest());   // the attention's windows (eg2_launch.hpp)
+        eg2_array_lock array(ll.ready || vision->attn_guest());   // the attention's windows (eg2_launch.hpp)
         pin_threads pin(host_threads());
         ll.begin_pass();
         const std::vector<bf16> y = vision->encode(p);   // the images' soft tokens back to back, then padding
@@ -328,6 +337,7 @@ struct embedding_gemma2_npu::Impl {
         if (p.mel_spectrograms.size() != p.num_audios || p.mel_spectrogram_frames_per_audio.size() != p.num_audios ||
             p.mel_spectrogram_bins_per_audio.size() != p.num_audios || p.num_soft_tokens_per_audio.size() != p.num_audios)
             throw std::runtime_error("embedding_gemma2: audio payload sizes");
+        eg2_array_lock array(ll.ready);   // no switches here, but the lock keeps other processes' context churn out
         pin_threads pin(host_threads());
         const std::vector<bf16> y = audio->encode(p);
         size_t rows = 0;

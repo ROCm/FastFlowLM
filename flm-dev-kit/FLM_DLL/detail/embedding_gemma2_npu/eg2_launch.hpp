@@ -63,16 +63,21 @@
 ///        another process's context (a second FLM server on the same NPU) takes it at any command boundary: the
 ///        device hangs for every client until the commands time out. So a pass takes a system-wide lock (flock on
 ///        a file in the temp directory, a named mutex on Windows) from its first layer to its last; every window
-///        starts from cold_mm. A lock that cannot be made leaves the pass unlocked.
+///        starts from cold_mm. A lock that cannot be made leaves the pass unlocked. Nested locks in one thread
+///        hold the outer one (a second flock on a new descriptor would wait for the first).
 class eg2_array_lock {
 #if defined(_WIN32)
     HANDLE h = nullptr;
 #else
     int fd = -1;
 #endif
+    bool held = false;
+    static int& depth() { static thread_local int d = 0; return d; }
 public:
     explicit eg2_array_lock(bool on) {
         if (!on) return;
+        held = true;
+        if (depth()++ > 0) return;
 #if defined(_WIN32)
         h = CreateMutexA(nullptr, FALSE, "Global\\flm_d3_array");
         if (h && WaitForSingleObject(h, INFINITE) == WAIT_FAILED) { CloseHandle(h); h = nullptr; }
@@ -86,6 +91,7 @@ public:
 #endif
     }
     ~eg2_array_lock() {
+        if (held) --depth();
 #if defined(_WIN32)
         if (h) { ReleaseMutex(h); CloseHandle(h); }
 #else
