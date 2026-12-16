@@ -482,15 +482,31 @@ void gemma4_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffe
     const int Dy = glu ? Dout / 2 : Dout;
     const int y_cols = glu ? Dy : (w_rows > 0 ? w_rows : Dout);
     const int L_pad = dq_rows(L);
-    _ensure_mm_buffers((size_t)L_pad * Din, (size_t)L_pad * Dy);
+
+    // x / y in a staging buffer already (staging()) are used in place, else copied
+    // through the other one
+    buffer<bf16>* xs = x == mm_x.data() ? &mm_x : x == mm_y.data() ? &mm_y : nullptr;
+    buffer<bf16>* ys = y == mm_x.data() ? &mm_x : y == mm_y.data() ? &mm_y : nullptr;
+    if ((xs && xs->size() < (size_t)L_pad * Din) || (ys && ys->size() < (size_t)L_pad * Dy))
+        throw std::runtime_error("[gemma4_moe] dequant_mm: a staging buffer in use is too small");
+    if (ys && y_cols != Dy) throw std::runtime_error("[gemma4_moe] dequant_mm: w_rows into a staging buffer");
+    if (!xs && !ys) _ensure_mm_buffers((size_t)L_pad * Din, (size_t)L_pad * Dy);
+    else if (!xs) staging(ys == &mm_x ? 1 : 0, (size_t)L_pad * Din);
+    else if (!ys) staging(xs == &mm_x ? 1 : 0, (size_t)L_pad * Dy);
+    buffer<bf16>& bx = xs ? *xs : (ys == &mm_x ? mm_y : mm_x);
+    buffer<bf16>& by = ys ? *ys : (&bx == &mm_x ? mm_y : mm_x);
+    if (&bx == &by) throw std::runtime_error("[gemma4_moe] dequant_mm: x and y in the same staging buffer");
 
     // the padding rows only have to be finite; their output rows are dropped
     stopwatch sw;
-    copy_rows(mm_x.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
-    std::fill(mm_x.data() + (size_t)L * Din, mm_x.data() + (size_t)L_pad * Din, (bf16)0.0f);
+    if (!xs) copy_rows(bx.data(), (size_t)Din, x, (size_t)Din, L, Din * sizeof(bf16));
+    std::fill(bx.data() + (size_t)L * Din, bx.data() + (size_t)L_pad * Din, (bf16)0.0f);
     sw.lap(copy_us);
-    mm_x.sync_to_device((size_t)L_pad * Din);     // not the whole allocation: it is
-                                                  // sized for the largest call
+    bx.sync_to_device((size_t)L_pad * Din);     // not the whole allocation: it is
+                                                // sized for the largest call
+    // the host may have written y's buffer since (in place, or as another call's x):
+    // write those lines back now, or the sync after the run writes them over the output
+    by.sync_to_device((size_t)L_pad * Dy);
     sw.lap(sync_us);
 
     // the switch (if any) is part of the run, so the op the array comes from is part of the key
@@ -504,17 +520,21 @@ void gemma4_moe_prefill_overlay::dequant_mm(bf16* y, const bf16* x, int L, buffe
             gen_dq_seq(app.seq(), configured, {job}, (uint32_t)Din, (uint32_t)Dout, glu);
             it = dq_runs.emplace(key, std::move(app)).first;
         }
-        return it->second.run_for_state(mm_y, mm_x, weights);
+        return it->second.run_for_state(by, bx, weights);
     };
     sw.reset();
     run_again_on_failure("dequant_mm", run(), configured, run);
     configured = after(OP_DQ);
     sw.lap(mm_us);
 
-    mm_y.sync_from_device((size_t)L_pad * Dy);
+    by.sync_from_device((size_t)L_pad * Dy);
     sw.lap(sync_us);
-    copy_rows(y, (size_t)y_cols, mm_y.data(), (size_t)Dy, L, y_cols * sizeof(bf16));
+    if (!ys) copy_rows(y, (size_t)y_cols, by.data(), (size_t)Dy, L, y_cols * sizeof(bf16));
     sw.lap(copy_us);
+}
+
+bf16* gemma4_moe_prefill_overlay::staging(int index, size_t elems) {
+    return batch_buffer(index == 0 ? 0 : 1, elems).data();
 }
 
 buffer<bf16>& gemma4_moe_prefill_overlay::batch_buffer(int index, size_t elems) {

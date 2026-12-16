@@ -169,6 +169,11 @@ size_t gemma4_moe_prefill_context::_w_offset(const q4k_matrix& w, const gemma4_m
     return (size_t)(w.base - buf.proj->data()) + (experts ? w.part_offset : 0);
 }
 
+bf16* gemma4_moe_prefill_context::_stage(int index, std::vector<bf16>& host, size_t row, int L) {
+    if (!mm_on_npu) return host.data();
+    return overlay->staging(index, (size_t)gemma4_moe_prefill_overlay::dq_rows(L) * row);
+}
+
 void gemma4_moe_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int L, gemma4_moe_layer_buffers& buf) {
     using overlay_t = gemma4_moe_prefill_overlay;
     const int Dout = overlay_t::padded_rows(w.N);
@@ -224,17 +229,24 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     const bf16* norms = buf.rms->data();
     host_clock::time_point t = host_clock::now();
 
-    rms_norm(xn.data(), D, x, D, norms + 0 * (size_t)D, L, D, desc.rms_norm_eps);   // input_layernorm
+    // on the NPU: normed x and the attention output in staging 0, q|k|v and o's
+    // output in staging 1
+    const q4k_matrix w_qkv = qkv(layer, *buf.proj);
+    bf16* const s_xn = _stage(0, xn, std::max(D, q_dim), L);
+    bf16* const s_qkv = _stage(1, qkv_out, std::max<size_t>(w_qkv.N, desc.D_PAD), L);
+    bf16* const s_attn = mm_on_npu ? s_xn : attn_out.data();
+    bf16* const s_proj = mm_on_npu ? s_qkv : proj_out.data();
+
+    rms_norm(s_xn, D, x, D, norms + 0 * (size_t)D, L, D, desc.rms_norm_eps);   // input_layernorm
     lap(stage_us[S_NORM], t);
 
-    const q4k_matrix w_qkv = qkv(layer, *buf.proj);
-    _mm(qkv_out.data(), w_qkv, xn.data(), L, buf);
+    _mm(s_qkv, w_qkv, s_xn, L, buf);
     lap(stage_us[S_MM_ATTN], t);
 
     // rope/rms buffer: [cos DH/2 | sin DH/2 | q_norm DH | k_norm DH]
     const bf16* q_norm = buf.rope_rms->data() + DH;
     const bf16* k_norm = q_norm + DH;
-    qkv_norm_rope(qkv_out.data(), k_new.data(), v_new.data(), L, pos0, H, KVH, DH, global,
+    qkv_norm_rope(s_qkv, k_new.data(), v_new.data(), L, pos0, H, KVH, DH, global,
                   desc.inv_freq(type), q_norm, k_norm, desc.rms_norm_eps);
     lap(stage_us[S_ROPE_KV], t);
 
@@ -250,7 +262,7 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     kv.v_new = v_new.data();
     kv.row = k_dim;
     kv.pos0 = pos0;
-    attention(attn_out.data(), qkv_out.data(), w_qkv.N, kv, L, pos0, H, KVH, DH,
+    attention(s_attn, s_qkv, w_qkv.N, kv, L, pos0, H, KVH, DH,
               global ? 0 : (int)desc.sliding_window, global ? nullptr : blk);
     lap(stage_us[S_ATTN], t);
 
@@ -270,10 +282,10 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     }
     lap(stage_us[S_ROPE_KV], t);
 
-    _mm(proj_out.data(), o(layer, *buf.proj), attn_out.data(), L, buf);
+    _mm(s_proj, o(layer, *buf.proj), s_attn, L, buf);
     lap(stage_us[S_MM_ATTN], t);
     // h1 = h + post_attention_layernorm(o), into x
-    rms_norm(xn.data(), D, proj_out.data(), desc.D_PAD, norms + 1 * (size_t)D, L, D, desc.rms_norm_eps);
+    rms_norm(xn.data(), D, s_proj, desc.D_PAD, norms + 1 * (size_t)D, L, D, desc.rms_norm_eps);
     add_rows(x, xn.data(), D, L, D);
     lap(stage_us[S_GLU_ADD], t);
 }
@@ -285,13 +297,17 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
     host_clock::time_point t = host_clock::now();
 
     // dense MLP: pre_feedforward_layernorm, then post_feedforward_layernorm_1 into dense_n
-    rms_norm(xn.data(), D, x, D, norms + 3 * (size_t)D, L, D, eps);
+    // on the NPU: normed x and down's output in staging 0, the GLU output in staging 1
+    bf16* const s_xn = _stage(0, xn, desc.D_PAD, L);
+    bf16* const s_hid = _stage(1, hid, desc.dense_size, L);
+    bf16* const s_proj = mm_on_npu ? s_xn : proj_out.data();
+    rms_norm(s_xn, D, x, D, norms + 3 * (size_t)D, L, D, eps);
     lap(stage_us[S_NORM], t);
-    _mm_glu(hid.data(), up_gate(layer, *buf.proj), xn.data(), L, gemma4_moe_desc::UP_GATE_ROWS_PER_ROUND, buf);
+    _mm_glu(s_hid, up_gate(layer, *buf.proj), s_xn, L, gemma4_moe_desc::UP_GATE_ROWS_PER_ROUND, buf);
     lap(stage_us[S_MM_DENSE], t);
-    _mm(proj_out.data(), down(layer, *buf.proj), hid.data(), L, buf);
+    _mm(s_proj, down(layer, *buf.proj), s_hid, L, buf);
     lap(stage_us[S_MM_DENSE], t);
-    rms_norm(dense_n.data(), D, proj_out.data(), desc.D_PAD, norms + 4 * (size_t)D, L, D, eps);
+    rms_norm(dense_n.data(), D, s_proj, desc.D_PAD, norms + 4 * (size_t)D, L, D, eps);
     lap(stage_us[S_NORM], t);
 
     // MoE input: pre_feedforward_layernorm_2(h1); the router weight is folded for it

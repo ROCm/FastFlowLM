@@ -100,6 +100,11 @@ public:
     ///       writes and reads never needs a sync again: no dirty host line is left
     ///       to be written back over it.
     buffer<bf16>& batch_buffer(int index, size_t elems);
+    /// \brief dequant_mm's own staging buffer `index` (0 / 1), grown to at least
+    ///        `elems`. A dequant_mm whose x and / or y is one of them (at pitch Din /
+    ///        Dy, no w_rows) uses it in place instead of copying through it; x and y
+    ///        must then be different ones. Growing either one invalidates its pointer.
+    bf16* staging(int index, size_t elems);
 
     /// \brief dequant_mm of many matrices in two steps, ONE overlay run for all of
     ///        them, so that runs can be written while others are on the NPU. Same Din /

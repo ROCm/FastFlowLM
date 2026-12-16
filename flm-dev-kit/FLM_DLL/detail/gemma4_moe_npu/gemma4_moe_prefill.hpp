@@ -76,6 +76,11 @@ private:
     ///        the run, on the host through `fused`
     void _mm_glu(bf16* hid, const gemma4_moe_cpu::q4k_matrix& w, const bf16* x, int L, int piece,
                  gemma4_moe_layer_buffers& buf);
+    /// \brief scratch for a matmul's x or y: overlay staging buffer `index` (0 / 1)
+    ///        with room for dq_rows(L) rows of `row` when the matmuls run on the NPU
+    ///        (then they need no copies), else `host`
+    /// \note Fetch it again in each block: the batched experts may grow the buffers.
+    bf16* _stage(int index, std::vector<bf16>& host, size_t row, int L);
     /// \brief where a weight view starts in the layer's projection buffer
     size_t _w_offset(const gemma4_moe_cpu::q4k_matrix& w, const gemma4_moe_layer_buffers& buf) const;
 
