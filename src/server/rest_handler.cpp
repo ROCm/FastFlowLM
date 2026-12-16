@@ -431,7 +431,11 @@ static std::optional<chat_error> validate_chat_media(json& messages, bool use_so
 
 static flm::chat::ToolImageLayout tool_image_layout(const nlohmann::json& info, const flm::backend::BackendSelection& selected) {
     using flm::chat::ToolImageLayout;
-    if (selected.backend != flm::backend::kFlmBackendId || selected.provider != flm::backend::kBuiltinProviderId)
+    const bool native = selected.backend == flm::backend::kFlmBackendId &&
+                        selected.provider == flm::backend::kBuiltinProviderId;
+    const bool qwen_oga = selected.backend == flm::backend::kOgaHipepBackendId &&
+                          info.value("details", nlohmann::json::object()).value("family", std::string()) == "qwen3.5";
+    if (!native && !qwen_oga)
         return ToolImageLayout::none;
     const auto layout = info.value("tool_image_layout", std::string());
     if (layout == "ordered") return ToolImageLayout::ordered;

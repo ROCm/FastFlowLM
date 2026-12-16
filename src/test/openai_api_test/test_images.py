@@ -115,7 +115,14 @@ def answer(api: Api, messages: list[dict[str, Any]]) -> str:
     return str(api.ok(api.body(messages, max_tokens=16))["message"].get("content") or "")
 
 
-TOOL_IMAGE_MODELS = {"qwen3vl-it:4b", "gemma4-it:e2b"}
+QWEN_OGA_TOOL_IMAGE_MODELS = {
+    "qwen3.5-oga-hipep:9b",
+    "qwen3.6-oga-hipep:27b",
+    "qwen3.6-oga-hipep:35b-a3b",
+    "qwen3.8-oga-hipep:27b",
+    "qwen4-oga-hipep:35b-a3b",
+}
+TOOL_IMAGE_MODELS = {"qwen3vl-it:4b", "gemma4-it:e2b"} | QWEN_OGA_TOOL_IMAGE_MODELS
 
 
 def color_word(text: str, color: str) -> bool:
@@ -275,7 +282,7 @@ def tool_image_wrong_call_id(api: Api) -> None:
 
 @case(tier="variant", guards="#1326")
 def tool_image_layout(api: Api) -> None:
-    """Gemma names the trailing text field; Qwen can render text between images."""
+    """Text-first packages refuse interleaving; ordered Qwen3-VL renders it."""
     if api.model not in TOOL_IMAGE_MODELS:
         raise flm_api.Skip("requires a tool-image model package")
     parts = [image_part(data_url(RED_PNG)), {"type": "text", "text": "first"}, image_part(data_url(BLUE_PNG))]
@@ -283,7 +290,7 @@ def tool_image_layout(api: Api) -> None:
                 {"role": "assistant", "content": None, "tool_calls": [{"type": "function", "id": "a",
                  "function": {"name": "camera", "arguments": "{}"}}]},
                 {"role": "tool", "tool_call_id": "a", "content": parts}]
-    if api.model == "gemma4-it:e2b":
+    if api.model == "gemma4-it:e2b" or api.model in QWEN_OGA_TOOL_IMAGE_MODELS:
         expect_400(api, messages, "before its images", param="messages[2].content[1].text")
     else:
         words = re.findall(r"\b(?:red|blue)\b", answer(api, messages).lower())
@@ -438,14 +445,15 @@ def responses_function_output_image(api: Api) -> None:
 
     def response_answer(image: bytes) -> str:
         history = [
-            {"role": "user", "content": "Read the returned image and name its dominant color."},
+            {"role": "user", "content": "What color is the returned image? Answer in one word."},
             {"type": "function_call", "name": "read_image", "call_id": "call_image_1", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "call_image_1", "output": [
                 {"type": "input_text", "text": "Image returned: "},
                 {"type": "input_image", "image_url": data_url(image)},
             ]},
         ]
-        reply = api.post({"model": api.model, "input": history, "max_output_tokens": 64}, url=endpoint)
+        reply = api.post({"model": api.model, "input": history, "max_output_tokens": 64,
+                          "temperature": 0}, url=endpoint)
         expect(reply.status == 200, f"Responses HTTP {reply.status}: {reply.body}")
         return " ".join(str(part.get("text", "")) for item in reply.body.get("output", [])
                         if isinstance(item, dict) for part in item.get("content", [])

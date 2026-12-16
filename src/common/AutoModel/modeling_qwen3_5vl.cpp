@@ -355,6 +355,7 @@ bool Qwen3_5VL::_build_tokens(chat_meta_info_t& meta_info, lm_uniform_input_t& i
             }
 
             json newContent = json::array();
+            std::vector<json> prepared_images;
             for (const auto& img : item["images"]) {
                 std::string img_str = img.get<std::string>();
 
@@ -380,20 +381,34 @@ bool Qwen3_5VL::_build_tokens(chat_meta_info_t& meta_info, lm_uniform_input_t& i
                 image_payload.num_images++;
                 total_images++;
 
-                newContent.push_back({
+                prepared_images.push_back({
                     {"type", "image"},
                     {"image", img}
                 });
             }
-            newContent.push_back({
-                {"type", "text"},
-                {"text", item["content"]}
-            });
+            if (item.value("role", "") == "tool" && item["content"].is_array()) {
+                // normalize_template keeps the original tool text/image order in content.
+                // The image payload above follows the same image order; render its placeholders
+                // at those positions so the prompt and vision encoder refer to the same result.
+                size_t image_index = 0;
+                for (const auto& part : item["content"]) {
+                    if (part.value("type", "") == "image") {
+                        if (image_index >= prepared_images.size())
+                            throw ModelRequestError(400, false, "tool image placeholders do not match the image payload");
+                        newContent.push_back(prepared_images[image_index++]);
+                    } else if (part.value("type", "") == "text") {
+                        newContent.push_back(part);
+                    }
+                }
+                if (image_index != prepared_images.size())
+                    throw ModelRequestError(400, false, "tool image placeholders do not match the image payload");
+            } else {
+                for (const auto& image : prepared_images) newContent.push_back(image);
+                newContent.push_back({{"type", "text"}, {"text", item["content"]}});
+            }
 
-            json newItem = {
-                {"role", item["role"]},
-                {"content", newContent}
-            };
+            json newItem = item;
+            newItem["content"] = std::move(newContent);
 
             qwenvl_message.push_back(newItem);
         }
