@@ -359,10 +359,13 @@ class ApiCaseSelection(unittest.TestCase):
                 self.assertEqual(sel.args()[sel.args().index("--tier") + 1], "core,variant")
 
     def test_windows_xrt_always_adds_os_cases_and_hrx_runtime_cases(self) -> None:
-        self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).sensitive, ["os"])
-        self.assertEqual(api.case_selection(_ctx(label="linux-hrx-portable")).sensitive, ["runtime"])
-        self.assertIsNone(api.case_selection(_ctx(label="linux-xrt-portable")).sensitive)
-        self.assertIsNone(api.case_selection(_ctx(label="windows-hrx")).sensitive)
+        # A portable test job's chat part (<label>-chat) selects as the job does.
+        for part in ("", "-chat"):
+            with self.subTest(part=part):
+                self.assertEqual(api.case_selection(_ctx(label=f"windows-xrt{part}")).sensitive, ["os"])
+                self.assertEqual(api.case_selection(_ctx(label=f"linux-hrx-portable{part}")).sensitive, ["runtime"])
+                self.assertIsNone(api.case_selection(_ctx(label=f"linux-xrt-portable{part}")).sensitive)
+                self.assertIsNone(api.case_selection(_ctx(label=f"windows-hrx{part}")).sensitive)
         # Not behind CI_MQ_LIVE: the os cases stay on win-xrt either way.
         with mock.patch.dict(os.environ, {"CI_MQ_LIVE": "true"}):
             sel = api.case_selection(_ctx(label="windows-xrt"))
@@ -757,8 +760,8 @@ class ApiModulesPlumbing(unittest.TestCase):
             start = workflow.index(f"          label: {label}\n")
             return workflow[start:workflow.index("\n\n", start)]
         # Every job whose suites can include api; the HRX packages' hrx-suites never do.
-        # Test Windows XRT's label is its part's (the api suite runs in the rest part).
-        for label in ("linux-xrt-portable",
+        # A portable test job's label is its part's (the api suite runs in the rest part).
+        for label in ("${{ matrix.part == 'chat' && 'linux-xrt-portable-chat' || 'linux-xrt-portable' }}",
                       "${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}",
                       "windows-hipep-${{ matrix.id }}"):
             with self.subTest(label=label):

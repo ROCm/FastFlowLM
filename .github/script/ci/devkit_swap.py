@@ -153,11 +153,15 @@ TEST_JOBS = {
     ("windows", "hrx"): "Test Windows HRX",
 }
 # The other parts of a product test job split into parts (build-and-test.yml
-# runs Test Windows XRT's chat suite as its own job): they test the same
+# runs each one's chat suite as a job of its own): they test the same
 # package, so the staged files count as tested only when they pass too. A run
 # from before the split has no such job; its absence does not count.
+# devkit_check.py checks that the workflow names these jobs too.
 TEST_JOB_PARTS = {
+    ("linux", "xrt"): ("Test Linux XRT portable (chat)",),
+    ("linux", "hrx"): ("Test Linux HRX portable (chat)",),
     ("windows", "xrt"): ("Test Windows XRT (chat)",),
+    ("windows", "hrx"): ("Test Windows HRX (chat)",),
 }
 MANIFEST_ARTIFACT = "devkit-stage-manifest-{os}-{runtime}"
 MANIFEST_FILE = "manifest.json"

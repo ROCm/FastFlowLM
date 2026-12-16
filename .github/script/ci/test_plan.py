@@ -310,7 +310,7 @@ def fo_catalog() -> dict:
 
 
 class Parts(unittest.TestCase):
-    """run.py --part: Test Windows XRT runs chat in one job, the rest in another."""
+    """run.py --part: each portable test job runs chat in one job, the rest in another."""
 
     def test_part_suites(self):
         from npu_test.run import part_suites
@@ -319,6 +319,32 @@ class Parts(unittest.TestCase):
         self.assertEqual(part_suites(names, "rest"), ["serving", "api", "decision", "asr"])
         self.assertEqual(part_suites(names, ""), names)
         self.assertEqual(part_suites(["api"], "chat"), [])
+
+    def test_a_new_model_no_part_tests_still_warns(self):
+        from types import SimpleNamespace
+        from npu_test.harness import SKIP, WARN
+        from npu_test.run import check_required
+        # big:8b is a chat model; no chat suite or embedding tests d3:huge, a decision model.
+        p = plan(required=["big:8b", "d3:huge"])
+
+        def check(part, names, selected=None):
+            results = []
+            check_required(SimpleNamespace(record=results.append), p, names, set(), part, selected)
+            return {r.model: (r.status, r.detail) for r in results}
+        selected = ["chat", "embedding"]
+        # The chat part tests big:8b; the rest part says so instead of warning.
+        self.assertEqual(check("rest", ["embedding"], selected)["big:8b"],
+                         (SKIP, "this job runs the rest part of the suites; the other part tests it"))
+        self.assertNotIn("big:8b", check("chat", ["chat"], selected))
+        # A model neither part tests warns, in each part.
+        for part, names in (("rest", ["embedding"]), ("chat", ["chat"])):
+            with self.subTest(part=part):
+                self.assertEqual(check(part, names, selected)["d3:huge"],
+                                 (WARN, "no suite of either part (chat, embedding) tests it"))
+        # Without a part, as before.
+        self.assertEqual(check("", ["embedding"]),
+                         {"big:8b": (WARN, "no suite this job runs (embedding) tests it"),
+                          "d3:huge": (WARN, "no suite this job runs (embedding) tests it")})
 
 
 class Panels(unittest.TestCase):

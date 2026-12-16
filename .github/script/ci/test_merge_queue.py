@@ -783,34 +783,67 @@ class TempOutput:
         self.dir.cleanup()
 
 
-class WindowsXrtParts(unittest.TestCase):
-    """Test Windows XRT runs as two jobs: chat, and the rest of the suites."""
+class TestJobParts(unittest.TestCase):
+    """Each portable test job runs as two jobs: chat, and the rest of the
+    suites; the HRX ones on the HRX suites."""
+
+    # job id -> (name, label, the changes output its suites come from)
+    JOBS = {"test-lin-xrt-portable": ("Test Linux XRT portable", "linux-xrt-portable", "suites"),
+            "test-win-xrt": ("Test Windows XRT", "windows-xrt", "suites"),
+            "test-lin-hrx-portable": ("Test Linux HRX portable", "linux-hrx-portable", "hrx-suites"),
+            "test-win-hrx": ("Test Windows HRX", "windows-hrx", "hrx-suites")}
 
     @classmethod
     def setUpClass(cls):
         cls.wf = read(WORKFLOW)
 
     def test_the_matrix_and_names(self):
-        block = job(self.wf, "test-win-xrt")
-        self.assertIn("      matrix:\n        part: [chat, rest]\n", block)
-        self.assertIn("    name: Test Windows XRT${{ matrix.part == 'chat' && ' (chat)' || '' }}\n", block)
-        self.assertIn("label: ${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}", block)
-        self.assertIn("part: ${{ matrix.part }}", block)
-        # Each part keeps a concurrency group of its own.
-        self.assertIn("format('npu-test-{0}-test-win-xrt-{1}', github.run_id, matrix.part)", block)
+        for jid, (name, label, _) in self.JOBS.items():
+            with self.subTest(job=jid):
+                block = job(self.wf, jid)
+                self.assertIn("      matrix:\n        part: [chat, rest]\n", block)
+                self.assertIn(f"    name: {name}${{{{ matrix.part == 'chat' && ' (chat)' || '' }}}}\n", block)
+                self.assertIn(f"label: ${{{{ matrix.part == 'chat' && '{label}-chat' || '{label}' }}}}", block)
+                self.assertIn("part: ${{ matrix.part }}", block)
+                # Each part keeps a concurrency group of its own, on a push too.
+                self.assertIn(f"format('npu-test-{{0}}-{jid}-{{1}}', github.run_id, matrix.part)", block)
+                self.assertIn(f"format('npu-test-push-{jid}-{{0}}', matrix.part)", block)
+                # A part with nothing selected skips every step but the checkout.
+                self.assertEqual(block.count("        if: env.PART_RUNS == 'true'\n"), 3)
+
+    def test_the_panel(self):
+        # Every job runs changes.py's panel.
+        for jid in self.JOBS:
+            with self.subTest(job=jid):
+                self.assertIn("          panel: ${{ needs.changes.outputs.panel }}\n", job(self.wf, jid))
+        self.assertNotIn("hrx-panel", self.wf)
+        # devkit-stage tops up no engine when the jobs run a panel.
+        stage = job(self.wf, "devkit-stage")
+        self.assertIn("          PANEL: ${{ needs.changes.outputs.panel }}\n", stage)
+        self.assertIn('--panel "${PANEL}"', stage)
 
     def test_a_part_runs_only_what_is_selected(self):
-        source = job(self.wf, "test-win-xrt").split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
-        source = " ".join(l.strip() for l in source.splitlines())
-        for suites, want in (("all", {"chat": True, "rest": True}),
-                             ("chat", {"chat": True, "rest": False}),
-                             ("api", {"chat": False, "rest": True}),
-                             ("chat,api", {"chat": True, "rest": True})):
-            for part, expected in want.items():
-                with self.subTest(suites=suites, part=part):
-                    ctx = context("pull_request", outputs={"suites": suites})
-                    ctx["matrix"] = {"part": part}
-                    self.assertEqual(text(evaluate(source.strip()[3:-2], ctx)), str(expected).lower())
+        cases = (("all", {"chat": True, "rest": True}),
+                 ("chat", {"chat": True, "rest": False}),
+                 ("api", {"chat": False, "rest": True}),
+                 ("chat,api", {"chat": True, "rest": True}),
+                 ("chat,prefix_cache,embedding,rerank,decision,asr", {"chat": True, "rest": True}),
+                 ("asr", {"chat": False, "rest": True}))
+        for jid, (_, _, output) in self.JOBS.items():
+            source = job(self.wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+            source = " ".join(l.strip() for l in source.splitlines())
+            for suites, want in cases:
+                for part, expected in want.items():
+                    for staged in (False, True):
+                        with self.subTest(job=jid, suites=suites, part=part, staged=staged):
+                            # devkit-stage's selection when it staged files, the product's otherwise.
+                            outputs = {output: "none" if staged else suites}
+                            ctx = context("pull_request", outputs=outputs)
+                            if staged:
+                                ctx["needs"]["devkit-stage"] = {"result": "success",
+                                                                "outputs": {"staged": "true", output: suites}}
+                            ctx["matrix"] = {"part": part}
+                            self.assertEqual(text(evaluate(source.strip()[3:-2], ctx)), str(expected).lower())
 
 
 class DraftPullRequests(unittest.TestCase):

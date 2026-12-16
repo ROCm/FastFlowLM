@@ -459,7 +459,9 @@ jobs:
     timeout-minutes: ${{ inputs.mode == 'nightly' && 240 || 150 }}
     # No max-parallel: every model's job starts as soon as a sweep runner is
     # free, so a bench takes its longest model, not a third of the models in
-    # turn; the runners themselves bound how many run at once.
+    # turn; the runners themselves bound how many run at once. A dispatch
+    # can take every sweep runner while it lasts: bound it again before
+    # Build and Test runs the benches again (its devkit-bench is off).
     strategy:
       fail-fast: false
       matrix:

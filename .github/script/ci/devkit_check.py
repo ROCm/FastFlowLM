@@ -1131,6 +1131,20 @@ def check_swap_wiring(repo: Path, errors: list) -> int:
         if len(found) != 1:
             errors.append(f"{BUILD_WORKFLOW}: {where} TEST_JOBS expects exactly one job named \"{name}\" "
                           f"(the product test job of {os_name} {runtime})")
+            continue
+        # Each of its TEST_JOB_PARTS, "<name> (<part>)": a matrix.part value
+        # whose name expression appends " (<part>)". A part the job no longer
+        # makes would leave its failures out of the swap's test result.
+        name_line = next(l for l in found[0] if l.startswith(f"    name: {name}"))
+        listed = next((m.group(1) for l in found[0]
+                       for m in [re.match(r"^        part: \[(.*)\]\s*$", l)] if m), "")
+        parts = {p.strip() for p in listed.split(",") if p.strip()}
+        for part_name in devkit_swap.TEST_JOB_PARTS.get((os_name, runtime), ()):
+            m = re.fullmatch(rf"{re.escape(name)} \(([\w-]+)\)", part_name)
+            if not m or m.group(1) not in parts or f"'{part_name[len(name):]}'" not in name_line:
+                errors.append(f"{BUILD_WORKFLOW}: {where} TEST_JOB_PARTS expects the job named \"{name}\" "
+                              f"to run a part named \"{part_name}\" (a matrix part whose name adds "
+                              f"\"{part_name[len(name):]}\")")
     summary = jobs.get(devkit_swap.SUMMARY_JOB, [])
     step = next((i for i, l in enumerate(summary) if l.strip() == f"- name: {devkit_swap.PENDING_STEP}"), None)
     body = "\n".join(summary[step:step + 30]) if step is not None else ""

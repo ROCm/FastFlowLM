@@ -1166,16 +1166,48 @@ class Wiring(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_a_split_test_job_counts_every_part(self):
-        # Test Windows XRT runs its chat suite as its own job: both must pass.
+        # Each product test job runs its chat suite as a job of its own: both must pass.
+        self.assertEqual(set(ds.TEST_JOB_PARTS), set(ds.TEST_JOBS))
         base = [summary_job(False), {"name": ds.STAGE_JOB, "conclusion": "success"}]
         base += [{"name": n, "conclusion": "success"} for n in ds.TEST_JOBS.values()]
-        _, tests = ds.check_jobs(base + [{"name": "Test Windows XRT (chat)", "conclusion": "success"}])
-        self.assertEqual(tests[("windows", "xrt")], "success")
-        _, tests = ds.check_jobs(base + [{"name": "Test Windows XRT (chat)", "conclusion": "failure"}])
-        self.assertEqual(tests[("windows", "xrt")], "failure")
-        # A run from before the split has no chat part.
-        _, tests = ds.check_jobs(base)
-        self.assertEqual(tests[("windows", "xrt")], "success")
+        for key, name in ds.TEST_JOBS.items():
+            with self.subTest(job=name):
+                chat = f"{name} (chat)"
+                self.assertEqual(ds.TEST_JOB_PARTS[key], (chat,))
+                _, tests = ds.check_jobs(base + [{"name": chat, "conclusion": "success"}])
+                self.assertEqual(tests[key], "success")
+                _, tests = ds.check_jobs(base + [{"name": chat, "conclusion": "failure"}])
+                self.assertEqual(tests[key], "failure")
+                self.assertEqual({k for k, v in tests.items() if v != "success"}, {key})
+                # A run from before the split has no chat part.
+                _, tests = ds.check_jobs(base)
+                self.assertEqual(tests[key], "success")
+
+    def test_the_workflow_makes_every_part(self):
+        # devkit_check.py: the job TEST_JOBS names makes each of its TEST_JOB_PARTS.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(rmtree, tmp)
+        rel = dc.BUILD_WORKFLOW
+        (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+        text = (dc.REPO_ROOT / rel).read_text(encoding="utf-8")
+        name = "    name: Test Linux HRX portable${{ matrix.part == 'chat' && ' (chat)' || '' }}\n"
+        matrix = "      matrix:\n        part: [chat, rest]\n"
+        job = text.split("\n  test-lin-hrx-portable:\n", 1)[1].split("\n  test-", 1)[0]
+        self.assertIn(name, job)
+        self.assertIn(matrix, job)
+        for old, new in ((name, name.replace("' (chat)'", "' [chat]'")),
+                         (matrix, matrix.replace("[chat, rest]", "[talk, rest]"))):
+            with self.subTest(new=new):
+                (tmp / rel).write_text(text.replace(job, job.replace(old, new)), encoding="utf-8")
+                errors: list = []
+                dc.check_swap_wiring(tmp, errors)
+                self.assertEqual(errors, [f'{rel}: devkit_swap.py TEST_JOB_PARTS expects the job named '
+                                          '"Test Linux HRX portable" to run a part named "Test Linux HRX portable '
+                                          '(chat)" (a matrix part whose name adds " (chat)")'])
+        (tmp / rel).write_text(text, encoding="utf-8")
+        errors = []
+        dc.check_swap_wiring(tmp, errors)
+        self.assertEqual(errors, [])
 
     def test_stage_artifact_names(self):
         # The staged files' artifact: uploaded by devkit-stage, mapped by
@@ -1217,7 +1249,7 @@ class Wiring(unittest.TestCase):
         (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
         text = (dc.REPO_ROOT / rel).read_text(encoding="utf-8")
         text = text.replace("name: devkit-stage-manifest-windows-hrx", "name: stage-manifest-windows-hrx")
-        text = text.replace("    name: Test Windows HRX\n", "    name: Test Win HRX\n")
+        text = text.replace("    name: Test Windows HRX${{", "    name: Test Win HRX${{")
         text = text.replace(f"- name: {ds.PENDING_STEP}", "- name: Swap pending")
         text = text.replace("devkit_swap.py check", "devkit_swap.py chek")
         (tmp / rel).write_text(text, encoding="utf-8")
