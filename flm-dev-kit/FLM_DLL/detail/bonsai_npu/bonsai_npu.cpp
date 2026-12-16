@@ -41,6 +41,7 @@ bonsai_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int M
         if (this->prefill_piece < 512 || this->prefill_piece % 512) {
             throw std::runtime_error("bonsai_npu: BONSAI_PREFILL_PIECE must be a positive multiple of 512");
         }
+        this->prefill_overlay = bonsai_env_flag("BONSAI_PREFILL_OVERLAY", true);
         this->profile = bonsai_env_flag("BONSAI_PROFILE", false);
         this->pf_check = bonsai_env_flag("BONSAI_PF_CHECK", false);
     }

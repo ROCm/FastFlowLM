@@ -3,7 +3,8 @@
 
 /// \file bonsai_prefill.hpp
 /// \brief NPU prefill of the Bonsai-8B engine: the 1-bit matmul (FLM_Xclbin/Bonsai/prefill_mm) and the
-///        attention (FLM_Xclbin/Bonsai/prefill_attn, reading K/V from the decode cache's bfp16 copy).
+///        attention (FLM_Xclbin/Bonsai/prefill_attn, reading K/V from the decode cache's bfp16 copy), both
+///        in one xclbin by default (FLM_Xclbin/Bonsai/prefill_overlay, bonsai_pf_overlay.hpp), else as two.
 ///        The host does the norms, q/k norm + YaRN RoPE, the K/V rows, the residual adds and the bfp16
 ///        packing of every array input (round to nearest even, as the cores convert).
 #ifndef __BONSAI_PREFILL_HPP__
@@ -15,6 +16,7 @@
 #include "npu_utils/npu_utils.hpp"
 #include "bonsai_model_def.hpp"
 #include "bonsai_prefill_seq.hpp"
+#include "bonsai_pf_overlay.hpp"
 #include "bonsai_bfp16.hpp"
 
 namespace bonsai_pf_pack {
@@ -81,18 +83,32 @@ struct bonsai_prefill_profile {
     }
 };
 
-/// @brief the array side of the NPU prefill: apps, their sequences and the BOs they read and write
-struct bonsai_prefill_state {
+/// @brief the apps of one prefill xclbin set and the shape their sequences were built for
+struct bonsai_pf_apps {
     enum mm_kind { MM_QKV = 0, MM_O, MM_UPGATE, MM_DOWN, MM_KINDS };
 
-    npu_app_manager* mm_mgr = nullptr;
-    npu_app_manager* attn_mgr = nullptr;
+    bool ready = false;
     std::array<npu_app, MM_KINDS> mm;
     /// @brief rows the matmul sequences were built for
     int mm_rows = -1;
     npu_app attn;
     int attn_begin = -1;
     int attn_rows = -1;
+};
+
+/// @brief the array side of the NPU prefill: apps, their sequences and the BOs they read and write
+struct bonsai_prefill_state {
+    using mm_kind = bonsai_pf_apps::mm_kind;
+    static constexpr int ATTN = bonsai_pf_apps::MM_KINDS;
+
+    /// @brief prefill_overlay.xclbin (the default) and the two separate xclbins (BONSAI_PREFILL_OVERLAY=0,
+    ///        or after an overlay run failed: then for the rest of the process)
+    bonsai_pf_apps ovl;
+    bonsai_pf_apps plain;
+    bool ovl_failed = false;
+    npu_app_manager* ovl_mgr = nullptr;
+    /// @brief BONSAI_PROFILE: the overlay's run and switch costs were measured once
+    bool ovl_probed = false;
 
     /// @brief piece capacity in rows (a multiple of 512)
     int cap = 0;

@@ -6,9 +6,11 @@
 ///        YaRN RoPE (host) -> K/V rows into the decode cache and its bfp16 chunks -> attention
 ///        (prefill_attn) -> o -> residual + RMSNorm -> gate+up SwiGLU -> down -> residual. A prompt runs
 ///        in pieces of at most `piece` rows; a piece after a prefix starts its attention at that row.
+///        The matmul and the attention run from prefill_overlay.xclbin by default (bonsai_pf_overlay.hpp).
 #include <omp.h>
 #include <chrono>
 #include <cstdlib>
+#include <thread>
 #include "bonsai_npu_detail.hpp"
 
 namespace {
@@ -34,6 +36,12 @@ float inv_rms_row(const bf16* x, int n, float eps) {
         ss = _mm512_fmadd_ps(v, v, ss);
     }
     return 1.0f / std::sqrt(_mm512_reduce_add_ps(ss) / (float)n + eps);
+}
+
+/// @brief 1 / rms of rows [0, L) (a named function: MSVC rejects some omp loops inside lambdas)
+void inv_rms_rows(float* out, const bf16* x, int L, int n, float eps) {
+    #pragma omp parallel for schedule(static)
+    for (int l = 0; l < L; l++) out[l] = inv_rms_row(x + (size_t)l * n, n, eps);
 }
 
 /// @brief columns [0, n) of bonsai_cpu::rms_norm_row with a given 1 / rms
@@ -76,12 +84,6 @@ bool bonsai_npu::Impl::_prefill_uses_npu() const {
 void bonsai_npu::Impl::_pf_setup() {
     if (pf) return;
     pf = std::make_unique<bonsai_prefill_state>();
-    const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
-    pf->mm_mgr = npu->register_xclbin(utils::path_join(dir, "prefill_mm.xclbin"));
-    pf->attn_mgr = npu->register_xclbin(utils::path_join(dir, "prefill_attn.xclbin"));
-    for (auto& app : pf->mm) app = pf->mm_mgr->create_app();
-    pf->attn = pf->attn_mgr->create_app();
-
     const int cap = prefill_piece;
     pf->cap = cap;
     const size_t widest = std::max({(size_t)desc.intermediate_size, (size_t)(desc.DK + desc.DV + desc.DQ), (size_t)desc.D});
@@ -96,24 +98,85 @@ void bonsai_npu::Impl::_pf_setup() {
     pf->inv_rms.resize(cap);
 }
 
-/// @note sequences depend on the row count (all matmuls) and on the start row (attention)
-void bonsai_npu::Impl::_pf_build(int L, int L0) {
+/// @brief register prefill_overlay.xclbin, or prefill_mm.xclbin + prefill_attn.xclbin, on first use
+void bonsai_npu::Impl::_pf_open(bool overlay) {
+    bonsai_pf_apps& a = overlay ? pf->ovl : pf->plain;
+    if (a.ready) return;
+    const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
+    npu_app_manager* mm_mgr = npu->register_xclbin(utils::path_join(dir, overlay ? "prefill_overlay.xclbin" : "prefill_mm.xclbin"));
+    npu_app_manager* attn_mgr = overlay ? mm_mgr : npu->register_xclbin(utils::path_join(dir, "prefill_attn.xclbin"));
+    for (auto& app : a.mm) app = mm_mgr->create_app();
+    a.attn = attn_mgr->create_app();
+    if (overlay) pf->ovl_mgr = mm_mgr;
+    a.ready = true;
+}
+
+/// @brief BONSAI_PROFILE, once: the time of an overlay run that only writes one word, and of one that
+///        only switches to the attention and back (the switch cost of one attention run)
+void bonsai_npu::Impl::_pf_probe_overlay() {
+    namespace ovl = bonsai_pf_overlay;
+    pf->ovl_probed = true;
+    npu_app empty = pf->ovl_mgr->create_app();
+    npu_app pair = pf->ovl_mgr->create_app();
+    empty.seq()->clear_cmds();
+    empty.seq()->rtp_write(get_tile(2, 0), ovl::WORDS_ADDR + 8, 0);
+    pair.seq()->clear_cmds();
+    ovl::gen_switch(*pair.seq(), ovl::OP_ATTN);
+    ovl::gen_switch(*pair.seq(), ovl::OP_MM);
+    const int n = 50;
+    double us[2] = {0.0, 0.0};
+    npu_app* apps[2] = {&empty, &pair};
+    for (int k = 0; k < 2; k++) {
+        for (int r = 0; r < n + 1; r++) {
+            const auto t = clk::now();
+            if (apps[k]->run_for_state(pf->y, pf->x_tiles, proj_weights[0]) != ERT_CMD_STATE_COMPLETED) {
+                throw std::runtime_error("bonsai_npu: overlay probe run failed");
+            }
+            if (r > 0) us[k] += us_since(t);
+        }
+    }
+    std::fprintf(stderr, "[bonsai prefill overlay] probe: one-word run %.1f us, switch to the attention and back %.1f us "
+                 "(%zu instruction words)\n", us[0] / n, us[1] / n, pair.seq()->size() / sizeof(uint32_t));
+}
+
+/// @note sequences depend on the row count (all matmuls) and on the start row (attention). On the overlay a
+///       matmul run is [dispatcher words + go lock] + its sequence, and an attention run is [switch to the
+///       attention + words + go] + its sequence + [switch back]: every run leaves the array as the xclbin loads.
+void bonsai_npu::Impl::_pf_build(bonsai_pf_apps& a, bool overlay, int L, int L0) {
     using namespace bonsai_pf;
+    namespace ovl = bonsai_pf_overlay;
     const bonsai::bonsai_desc& d = desc;
-    if (pf->mm_rows != L) {
+    if (a.mm_rows != L) {
         const uint32_t QKV = d.DK + d.DV + d.DQ;
-        gen_dequant_mm_rtm(pf->mm[bonsai_prefill_state::MM_QKV].seq(), L, d.D, QKV, d.off_k, 0, 0);
-        gen_dequant_mm_rtm(pf->mm[bonsai_prefill_state::MM_O].seq(), L, d.DQ, d.D, d.off_o, 0, 0);
-        gen_dequant_mm_rtm(pf->mm[bonsai_prefill_state::MM_UPGATE].seq(), L, d.D, 2 * d.intermediate_size, d.off_upgate, 0, 3, 0,
+        const uint32_t dout[bonsai_pf_apps::MM_KINDS] = {QKV, d.D, 2 * d.intermediate_size, d.D};
+        gen_dequant_mm_rtm(a.mm[bonsai_pf_apps::MM_QKV].seq(), L, d.D, QKV, d.off_k, 0, 0);
+        gen_dequant_mm_rtm(a.mm[bonsai_pf_apps::MM_O].seq(), L, d.DQ, d.D, d.off_o, 0, 0);
+        gen_dequant_mm_rtm(a.mm[bonsai_pf_apps::MM_UPGATE].seq(), L, d.D, 2 * d.intermediate_size, d.off_upgate, 0, 3, 0,
                            bonsai::bonsai_desc::UP_GATE_SLAB);
-        gen_dequant_mm_rtm(pf->mm[bonsai_prefill_state::MM_DOWN].seq(), L, d.intermediate_size, d.D, d.off_down, 0, 0);
-        pf->mm_rows = L;
+        gen_dequant_mm_rtm(a.mm[bonsai_pf_apps::MM_DOWN].seq(), L, d.intermediate_size, d.D, d.off_down, 0, 0);
+        for (int k = 0; overlay && k < bonsai_pf_apps::MM_KINDS; k++) {
+            const uint32_t calls = rtm_pick_geometry(L).blocks * (dout[k] / 512);
+            npu_sequence go(device_npu2);
+            go.clear_cmds();
+            ovl::gen_go(go, ovl::OP_MM, calls);
+            ovl::join(*a.mm[k].seq(), &go, nullptr);
+        }
+        a.mm_rows = L;
     }
     const int Lp = round_up(L, ATTN_ROW_GRAIN);
-    if (pf->attn_begin != L0 || pf->attn_rows != Lp) {
-        gen_mha_engine_seq(pf->attn.seq(), L0, Lp, (int)sequence->MAX_L, d.num_heads, d.num_kv_heads, d.DH, true);
-        pf->attn_begin = L0;
-        pf->attn_rows = Lp;
+    if (a.attn_begin != L0 || a.attn_rows != Lp) {
+        gen_mha_engine_seq(a.attn.seq(), L0, Lp, (int)sequence->MAX_L, d.num_heads, d.num_kv_heads, d.DH, true);
+        if (overlay) {
+            npu_sequence pre(device_npu2), post(device_npu2);
+            pre.clear_cmds();
+            post.clear_cmds();
+            ovl::gen_switch(pre, ovl::OP_ATTN);
+            ovl::gen_go(pre, ovl::OP_ATTN, d.num_heads / 4);
+            ovl::gen_switch(post, ovl::OP_MM);
+            ovl::join(*a.attn.seq(), &pre, &post);
+        }
+        a.attn_begin = L0;
+        a.attn_rows = Lp;
     }
 }
 
@@ -125,6 +188,13 @@ buffer<bf16> bonsai_npu::Impl::_prefill_npu(std::vector<int>& ids) {
     for (size_t start = 0; start < total; start += (size_t)pf->cap) {
         const int L = (int)std::min(total - start, (size_t)pf->cap);
         auto t = clk::now();
+        for (int l = 0; l < L; l++) {
+            const int id = ids[start + l];
+            if (id < 0 || (uint32_t)id >= desc.vocab_size) {
+                throw std::runtime_error("bonsai_npu: token id " + std::to_string(id) + " is out of range");
+            }
+        }
+        #pragma omp parallel for schedule(static)
         for (int l = 0; l < L; l++) embed(ids[start + l], pf->hidden.data() + (size_t)l * desc.D);
         prof.us[bonsai_prefill_profile::EMBED] += us_since(t);
         _pf_piece(L, current_context_length);
@@ -136,8 +206,9 @@ buffer<bf16> bonsai_npu::Impl::_prefill_npu(std::vector<int>& ids) {
     buffer<bf16> out = get_logits(pf->hidden.data() + (size_t)last_row * desc.D);
     prof.us[bonsai_prefill_profile::LM_HEAD] += us_since(t);
     if (profile) {
-        prof.print(prefill_overlay ? "overlay" : "plain");
+        prof.print(prefill_overlay && !pf->ovl_failed ? "overlay" : "plain");
         prof.reset();
+        if (prefill_overlay && !pf->ovl_failed && !pf->ovl_probed) _pf_probe_overlay();
     }
     return out;
 }
@@ -145,6 +216,7 @@ buffer<bf16> bonsai_npu::Impl::_prefill_npu(std::vector<int>& ids) {
 void bonsai_npu::Impl::_pf_piece(int L, int L0) {
     using P = bonsai_prefill_profile;
     using S = bonsai_prefill_state;
+    using A = bonsai_pf_apps;
     const bonsai::bonsai_desc& d = desc;
     bonsai_prefill_profile& prof = pf->prof;
     const int D = (int)d.D;
@@ -159,7 +231,9 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
     if ((size_t)L0 + Lp > sequence->MAX_L) {
         throw std::runtime_error("bonsai_npu: prefill rows past the KV cache");
     }
-    _pf_build(L, L0);
+    bool use_ovl = prefill_overlay && !pf->ovl_failed;
+    _pf_open(use_ovl);
+    _pf_build(use_ovl ? pf->ovl : pf->plain, use_ovl, L, L0);
 
     bf16* hidden = pf->hidden.data();
     bf16* y = pf->y.data();
@@ -173,11 +247,36 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
         t = now;
     };
     static const int repeat = std::getenv("BONSAI_PF_REPEAT") ? std::atoi(std::getenv("BONSAI_PF_REPEAT")) : 1;
+    static const int gap_ms = std::getenv("BONSAI_PF_TEST_GAP_MS") ? std::atoi(std::getenv("BONSAI_PF_TEST_GAP_MS")) : 0;
+    static const int gap_layer = std::getenv("BONSAI_PF_TEST_GAP_LAYER") ? std::atoi(std::getenv("BONSAI_PF_TEST_GAP_LAYER")) : 1;
+    auto test_gap = [&](uint32_t layer) {
+        if (gap_ms > 0 && (int)layer == gap_layer) std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
+    };
     // a BO the host read and the array rewrites: flush its first lines before the run, or line 0 may stay stale
     // after the next invalidate (memory note npu-bo-dirty-cache-lines, third trap)
-    auto run = [&](npu_app& app, auto& out, auto&&... args) {
+    // an overlay run that does not complete hands this and every later prefill run to the two separate
+    // xclbins (the run's inputs are still intact, and the array state of the overlay is unknown)
+    auto run = [&](int kind, auto& out, auto&&... args) {
         bonsai_bfp16::flush_bytes(out, 0, std::min<size_t>(4096, out.size() * sizeof(out[0])));
         for (int k = 0; k < repeat; k++) {
+            if (use_ovl) {
+                npu_app& app = kind == S::ATTN ? pf->ovl.attn : pf->ovl.mm[kind];
+                std::string why;
+                try {
+                    const ert_cmd_state st = app.run_for_state(out, args...);
+                    if (st == ERT_CMD_STATE_COMPLETED) continue;
+                    why = "state " + std::to_string((int)st);
+                } catch (const std::exception& e) {
+                    why = e.what();
+                }
+                std::fprintf(stderr, "[bonsai] prefill overlay run failed (%s): using the separate prefill xclbins from now on\n",
+                             why.c_str());
+                pf->ovl_failed = true;
+                use_ovl = false;
+                _pf_open(false);
+                _pf_build(pf->plain, false, L, L0);
+            }
+            npu_app& app = kind == S::ATTN ? pf->plain.attn : pf->plain.mm[kind];
             const ert_cmd_state st = app.run_for_state(out, args...);
             if (st != ERT_CMD_STATE_COMPLETED) {
                 throw std::runtime_error("bonsai_npu: prefill run ended with state " + std::to_string((int)st));
@@ -185,8 +284,7 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
         }
     };
     auto norm_pack = [&](const bf16* w) {
-        #pragma omp parallel for schedule(static)
-        for (int l = 0; l < L; l++) pf->inv_rms[l] = inv_rms_row(hidden + (size_t)l * D, D, eps);
+        inv_rms_rows(pf->inv_rms.data(), hidden, L, D, eps);
         pack_x_tiles(pf->x_tiles.data(), covered, m, D, L, [&](int r, int c0, bf16* out) {
             norm_cols(out, hidden + (size_t)r * D + c0, w + c0, pf->inv_rms[r], X_CHUNK);
         });
@@ -200,6 +298,7 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
     };
     auto sync_y = [&](size_t elems) { bonsai_bfp16::invalidate_bytes(pf->y, 0, elems * sizeof(bf16)); };
 
+    #pragma omp parallel for schedule(static)
     for (int l = 0; l < L; l++) {
         bf16* cs = pf->rope_tab.data() + (size_t)l * DH;
         d.rope_row(L0 + l, cs, cs + DH / 2);
@@ -221,7 +320,8 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
 
         norm_pack(rms);
         tick(P::NORM_PACK);
-        run(pf->mm[S::MM_QKV], pf->y, pf->x_tiles, proj_weights[i]);
+        test_gap(i);
+        run(A::MM_QKV, pf->y, pf->x_tiles, proj_weights[i]);
         tick(P::MM_QKV);
         sync_y((size_t)L * QKV);
         tick(P::Y_SYNC);
@@ -290,7 +390,8 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
             }
             bonsai_bfp16::flush_bytes(pf->q_tiles, 0, (size_t)d.num_heads * Lp / 16 * X_CHUNK_BYTES);
             tick(P::Q_PACK);
-            run(pf->attn, pf->o, pf->q_tiles, bound_arg{&cache, sequence->Kb03_offset * sizeof(bf16)});
+            test_gap(i - 1);
+            run(S::ATTN, pf->o, pf->q_tiles, bound_arg{&cache, sequence->Kb03_offset * sizeof(bf16)});
             tick(P::ATTN);
             bonsai_bfp16::invalidate_bytes(pf->o, 0, (size_t)L * d.DQ * sizeof(bf16));
             tick(P::Y_SYNC);
@@ -330,7 +431,7 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
         const bf16* o_rows = attn_npu ? pf->o.data() : pf->o_host.data();
         pack_rows(o_rows, (int)d.DQ);
         tick(P::O_PACK);
-        run(pf->mm[S::MM_O], pf->y, pf->x_tiles, proj_weights[i]);
+        run(A::MM_O, pf->y, pf->x_tiles, proj_weights[i]);
         tick(P::MM_O);
         sync_y((size_t)L * D);
         tick(P::Y_SYNC);
@@ -345,7 +446,7 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
 
         norm_pack(rms + D);
         tick(P::NORM_PACK);
-        run(pf->mm[S::MM_UPGATE], pf->y, pf->x_tiles, proj_weights[i]);
+        run(A::MM_UPGATE, pf->y, pf->x_tiles, proj_weights[i]);
         tick(P::MM_UPGATE);
         sync_y((size_t)L * I);
         tick(P::Y_SYNC);
@@ -365,7 +466,7 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
             h_check.assign(y, y + (size_t)L * I);
             t = clk::now();
         }
-        run(pf->mm[S::MM_DOWN], pf->y, pf->x_tiles, proj_weights[i]);
+        run(A::MM_DOWN, pf->y, pf->x_tiles, proj_weights[i]);
         tick(P::MM_DOWN);
         sync_y((size_t)L * D);
         tick(P::Y_SYNC);

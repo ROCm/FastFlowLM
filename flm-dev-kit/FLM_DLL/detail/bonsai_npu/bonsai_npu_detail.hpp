@@ -26,8 +26,9 @@ struct bonsai_npu::Impl {
     bool on_npu = true;
     /// @brief BONSAI_PREFILL=host runs the prefill on the host (the reference); default: on the array
     bool prefill_on_npu = true;
-    /// @brief BONSAI_PREFILL_OVERLAY=0 runs the matmul and the attention as two xclbins (context switches)
-    bool prefill_overlay = false;
+    /// @brief the matmul and the attention in one xclbin (prefill_overlay.xclbin); BONSAI_PREFILL_OVERLAY=0 runs
+    ///        them as two xclbins (context switches)
+    bool prefill_overlay = true;
     /// @brief BONSAI_PREFILL_ATTN=host keeps the prefill attention on the host (debug; also past 16K keys)
     bool prefill_attn_host = false;
     /// @brief rows per NPU prefill piece (BONSAI_PREFILL_PIECE, a multiple of 512)
@@ -94,7 +95,9 @@ struct bonsai_npu::Impl {
     buffer<bf16> _prefill_npu(std::vector<int>& ids);
     bool _prefill_uses_npu() const;
     void _pf_setup();
-    void _pf_build(int L, int L0);
+    void _pf_open(bool overlay);
+    void _pf_probe_overlay();
+    void _pf_build(bonsai_pf_apps& a, bool overlay, int L, int L0);
     void _pf_piece(int L, int L0);
     buffer<bf16> get_logits(const bf16* hidden);
 

@@ -8,16 +8,21 @@ Engine for Bonsai-8B: the Qwen3-8B shape with every linear weight, the embedding
   sequences are built while this token is on the array (as `hunyuan_npu`). KV is kept in bf16 plus
   a bfp16 copy of every finished 16-key chunk, which is what the decode attention reads.
 - **Prefill** runs on the NPU (`bonsai_npu_prefill.cpp`) in pieces of 2048 tokens: the 1-bit matmul
-  `prefill_mm.xclbin` (`FLM_Xclbin/Bonsai/prefill_mm`) and the attention `prefill_attn.xclbin`
-  (`FLM_Xclbin/Bonsai/prefill_attn`), which reads K/V straight from the decode cache's bfp16 copy. The
-  host does the norms, q/k norm + YaRN RoPE, the residual adds and packs every array input as bfp16
-  (round to nearest even). The last token's logits come from the decode lm_head.
+  (`FLM_Xclbin/Bonsai/prefill_mm`) and the attention (`FLM_Xclbin/Bonsai/prefill_attn`), which reads K/V
+  straight from the decode cache's bfp16 copy. By default both run from `prefill_overlay.xclbin`
+  (`FLM_Xclbin/Bonsai/prefill_overlay`): the host switches the array between them with register writes, and
+  every run leaves the array as the xclbin loads. `BONSAI_PREFILL_OVERLAY=0` runs `prefill_mm.xclbin` and
+  `prefill_attn.xclbin` instead (same output, byte for byte); so does the rest of the process after an overlay
+  run fails. The host does the norms, q/k norm + YaRN RoPE, the residual adds and packs every array input
+  as bfp16 (round to nearest even). The last token's logits come from the decode lm_head.
 - Every Q1_0 scale must be a bf16 number (the prefill matmul's default build); load refuses others.
 - Environment: `BONSAI_HOST=1` runs everything on the host (no xclbin is loaded); `BONSAI_PREFILL=host`
   only the prefill (`bonsai_host.hpp`, pieces of 512); `BONSAI_PREFILL_ATTN=host` only the prefill
   attention (also used past 16K keys, where the attention's K/V descriptors end);
   `BONSAI_PREFILL_PIECE` (multiple of 512); `BONSAI_PROFILE=1` prints the prefill stage times;
-  `BONSAI_PF_CHECK=1` checks every prefill stage against a host reference (slow).
+  `BONSAI_PF_CHECK=1` checks every prefill stage against a host reference (slow). Tests only:
+  `BONSAI_PF_REPEAT=N` runs every prefill run N times; `BONSAI_PF_TEST_GAP_MS=ms` sleeps before the qkv run of
+  layer `BONSAI_PF_TEST_GAP_LAYER` (default 1) and before the attention of the next layer.
 
 Files
 
@@ -30,6 +35,7 @@ Files
 | `bonsai_bfp16.hpp` | bfp16 packing of the finished KV chunks and of the prefill q |
 | `bonsai_prefill.hpp`, `bonsai_npu_prefill.cpp` | NPU prefill: buffers, x tile packing, the layer loop, profile |
 | `bonsai_prefill_seq.hpp` | prefill_mm / prefill_attn run sequences (generated, see its header) |
+| `bonsai_pf_overlay*.hpp` | overlay switch, dispatcher words and tables (copied by `make engine` in `FLM_Xclbin/Bonsai/prefill_overlay`) |
 | `bonsai_npu.cpp` | the engine |
 
 Package: `model.q4nx` from FLM_Q4NX_Converter (`-f bonsai-8b`): linears and lm_head in 32 x 256
