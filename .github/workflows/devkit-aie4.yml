@@ -135,13 +135,15 @@ jobs:
           echo "key=aie4-ops-${ENGINE}-v${OPS_CACHE_VERSION}-${toolchain}-${SOURCES_HASH}" >> "$GITHUB_OUTPUT"
 
       # The newest run that stored op packages under this key. Not on a cold
-      # build.
+      # build. Only from main or this run's own branch: these images ship, so
+      # another branch must not be able to supply them.
       - name: Find the stored op packages
         id: find-ops
         if: ${{ !inputs.cold }}
         uses: ./.github/actions/find-artifact
         with:
           name: ${{ steps.ops-key.outputs.key }}
+          branches: main ${{ github.head_ref || github.ref_name }}
 
       # A failed download builds them instead (the next steps check its
       # outcome), from an empty folder.
