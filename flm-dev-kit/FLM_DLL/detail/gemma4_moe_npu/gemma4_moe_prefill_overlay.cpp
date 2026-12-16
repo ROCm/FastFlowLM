@@ -69,16 +69,16 @@ void write_reg(npu_sequence* seq, uint32_t row, uint32_t col, uint32_t offset, u
 }
 
 const op_config& config_of(int op) {
-    return op == overlay_t::OP_DQ ? op_dq : op_attn;
+    return op == overlay_t::OP_DQ ? op_dq : op == overlay_t::OP_ATTN ? op_attn : op_attn_g;
 }
 
 using reg_key = std::tuple<uint32_t, uint32_t, uint32_t>;
 
-/// \brief (col, row, offset) of every register of one kind that either op writes
+/// \brief (col, row, offset) of every register of one kind that any op writes
 template <typename Get>
 std::vector<reg_key> union_of(Get get) {
     std::set<reg_key> all;
-    for (const op_config* cfg : {&op_dq, &op_attn})
+    for (const op_config* cfg : {&op_dq, &op_attn, &op_attn_g})
         for (const reg_write& w : get(*cfg)) all.insert({w.col, w.row, w.offset});
     return {all.begin(), all.end()};
 }
@@ -114,7 +114,7 @@ void gen_switch(npu_sequence* seq, int to, int from) {
     } else {
         for (const chain_start& s : config_of(from).starts) reset(s.row, s.col, s.ctrl_offset);
     }
-    // 2. routes: the op's value, 0 (port off) where only the other op routes;
+    // 2. routes: the op's value, 0 (port off) where only other ops route;
     //    after a known op only the registers whose value differs
     for (const reg_key& key : sw_regs) {
         const uint32_t v = value_in(cfg.sw, key);
@@ -123,9 +123,9 @@ void gen_switch(npu_sequence* seq, int to, int from) {
     }
     for (const mask_write& m : cfg.mux) seq->npu_maskwrite(get_tile(m.row, m.col), m.offset, m.value, m.mask);
     // 3. BDs only one op uses stay loaded once written (full switch); the few
-    //    both ops use are this op's again after every switch
+    //    more than one op uses are this op's again after every switch
     if (full) {
-        for (const op_config* c : {&op_dq, &op_attn})
+        for (const op_config* c : {&op_dq, &op_attn, &op_attn_g})
             for (const reg_block& b : c->bds)
                 if (!b.shared) write_bd(seq, b);
     }
@@ -543,6 +543,61 @@ void gen_attn_seq(npu_sequence* seq, int from, const overlay_t::attn_shape& a) {
     seq->cmds2seq();
 }
 
+/// \brief one global attention run (gen_attn_g_run of the overlay's host/overlay_host.hpp):
+///        the 16 even-row cores, columns 0-3 on q head 2p and 4-7 on 2p + 1 (one kv head),
+///        32 q rows per column per round of 128; a column's q and o through its own shim
+///        (channel 0), the one kv stream broadcast to all 16 (K from shim 3, V from
+///        shim 2, channel 1). Buffers: arg 0 = o, 1 = q, 2 = kv.
+void gen_attn_g_seq(npu_sequence* seq, int from, const overlay_t::attn_shape& a) {
+    static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    static constexpr uint32_t lc = 16, rows_per_round = lc * 8, col_rows = 32, kv_block = 128;
+    const uint32_t L_begin = a.L_begin, window = a.window, q_stride = a.q_stride, o_stride = a.o_stride;
+    const uint32_t kv_row = a.kv_row, heads = a.heads, dh = a.DH, gqa = a.heads / a.kv_heads;
+    const uint32_t q_rows = (a.L + rows_per_round - 1) / rows_per_round * rows_per_round;
+    const uint32_t chunks = q_rows / rows_per_round;
+    assert(overlay_t::attn_fits(a.heads, a.kv_heads, a.DH, a.window) && dh == 512);
+
+    seq->clear_cmds();
+    const bool switched = from != overlay_t::OP_ATTN_G;
+    if (switched) gen_switch(seq, overlay_t::OP_ATTN_G, from);
+    // one attn() call per pair of q heads (the odd-row cores return at once)
+    gen_dispatch(seq, overlay_t::OP_ATTN_G, heads / 2, switched, ATTN_COLS,
+                 {{RTP_AT_L_BEGIN, L_begin}, {RTP_AT_L_CHUNKS, chunks}, {RTP_AT_WINDOW, window}});
+
+    for (uint32_t pair = 0; pair < heads / 2; pair++) {
+        const uint32_t kv_head = 2 * pair / gqa;
+        for (uint32_t round = 0; round < chunks; round++) {
+            const uint32_t Lq = L_begin + round * rows_per_round;
+            const uint32_t kv_begin = Lq > window ? Lq - window : 0;
+            // the kernel's own block count: from kv_begin past the round's last query row
+            const uint32_t kv_iters = (Lq + 2 * rows_per_round - 1 - kv_begin) / kv_block;
+            const uint32_t bd = (round % 2) * 8;   // double-buffered descriptors
+            for (uint32_t c = 0; c < 8; c++) {
+                const uint32_t h = 2 * pair + c / 4;
+                const uint32_t row = round * rows_per_round + col_rows * (c % 4);
+                seq->npu_dma_memcpy_nd(sizeof(bf16), 0, S2MM, IT[c], (npu_bd_id)(bd + 0), it_channel_0,
+                                       {0, 0, 0, h * dh + row * o_stride}, {1, 1, col_rows, dh},
+                                       {0, 0, o_stride, 1}, -1, 0, true);
+                seq->npu_dma_memcpy_nd(sizeof(bf16), 1, MM2S, IT[c], (npu_bd_id)(bd + 1), it_channel_0,
+                                       {0, 0, 0, h * dh + row * q_stride}, {1, 1, col_rows, dh},
+                                       {0, 0, q_stride, 1}, -1, 0, false);
+            }
+            const uint32_t k_off = kv_head * dh + kv_begin * kv_row;
+            seq->npu_dma_memcpy_nd(sizeof(bf16), 2, MM2S, IT3, (npu_bd_id)(bd + 3), it_channel_1,
+                                   {0, 0, 0, k_off}, {1, kv_iters, kv_block, dh},
+                                   {0, kv_block * kv_row, kv_row, 1}, -1, 0, false);
+            seq->npu_dma_memcpy_nd(sizeof(bf16), 2, MM2S, IT2, (npu_bd_id)(bd + 4), it_channel_1,
+                                   {0, 0, 0, (uint32_t)(k_off + a.v_base)}, {1, kv_iters, kv_block, dh},
+                                   {0, kv_block * kv_row, kv_row, 1}, -1, 0, false);
+            // drain the previous round while this one is in flight
+            if (round > 0)
+                for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+        }
+        for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+    }
+    seq->cmds2seq();
+}
+
 // GEMMA4_MOE_FAKE_FAIL_AT=<n>[,<n>...]: the n-th overlay run of the process (0-based) reports a failure
 bool fake_fail() {
     static const std::set<long> at = [] {
@@ -759,7 +814,8 @@ npu_app& gemma4_moe_prefill_overlay::_attn_app(const attn_shape& a, int from) {
     if (it == attn_runs.end()) {
         if (attn_runs.size() >= MAX_ATTN_RUNS) attn_runs.clear();
         npu_app app = mgr->create_app();
-        gen_attn_seq(app.seq(), from, a);
+        if (attn_op(a.DH) == OP_ATTN_G) gen_attn_g_seq(app.seq(), from, a);
+        else gen_attn_seq(app.seq(), from, a);
         it = attn_runs.emplace(key, std::move(app)).first;
     }
     return it->second;
@@ -769,7 +825,7 @@ flm_rt::run gemma4_moe_prefill_overlay::start_attention(buffer<bf16>& o, buffer<
                                                         const attn_shape& a) {
     flm_rt::run run = _attn_app(a, configured).create_run(o, q, kv);
     run.start();
-    configured = after(OP_ATTN);
+    configured = after(attn_op(a.DH));
     return run;
 }
 
@@ -778,5 +834,5 @@ void gemma4_moe_prefill_overlay::wait_attention(flm_rt::run& run, buffer<bf16>& 
     run_again_on_failure("attention", run.wait(), configured, [&]() {
         return _attn_app(a, configured).run_for_state(o, q, kv);   // from a full switch now
     });
-    configured = after(OP_ATTN);
+    configured = after(attn_op(a.DH));
 }

@@ -403,10 +403,9 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
         buf.kv_cache->sync_range_to_device_exact((size_t)pos0 * row_bytes, (size_t)L * row_bytes);
         buf.kv_cache->sync_range_to_device_exact(((size_t)rows + pos0) * row_bytes, (size_t)L * row_bytes);
         const host_clock::time_point t_run = host_clock::now();
+        // an overlay run: the o projection after it needs no full switch
         attn_npu->run_global(b_o, q_dim, b_q, q_stride, *buf.kv_cache, rows, pos0, L, H, KVH, DH);
         attn_global_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_run).count();
-        // another xclbin ran: the overlay's next run configures the array again
-        overlay->invalidate();
     } else {
         // the window: the ring's positions win_begin .. pos0 - 1 in order, then this chunk's
         if (pos0 > 0) buf.kv_cache->sync_from_device();

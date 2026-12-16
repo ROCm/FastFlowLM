@@ -2,14 +2,15 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file gemma4_moe_prefill_overlay.hpp
-/// \brief The prefill overlay of Gemma 4 MoE: dequant_mm and the sliding layers'
-///        attention in one xclbin (FLM_Xclbin/Gemma4_26B_A4B/prefill_overlay, its README
-///        has the design).
+/// \brief The prefill overlay of Gemma 4 MoE: dequant_mm and the attention of both
+///        layer kinds in one xclbin (FLM_Xclbin/Gemma4_26B_A4B/prefill_overlay, its
+///        README has the design).
 ///        dequant_mm is the bfp16 one: Q4_K weights dequantized to bfp16 in the core,
 ///        bf16 activations, K in tiles of 256, 4 x m rows per block with m picked per
 ///        call (dq_rows), and an optional fused GLU (y = gelu_tanh(gate) * up) on the
-///        output. The attention is the sliding-window flash attention (dh 256), so a
-///        sliding layer's qkv -> attention -> o runs stay in this one xclbin.
+///        output. The attention is one flash attention kernel as two ops: the sliding
+///        layers' (dh 256, window 1024) and the global layers' (dh 512, 2 kv heads,
+///        causal), so every layer's qkv -> attention -> o runs stay in this one xclbin.
 /// \note An xclbin fixes its stream routes, DMA BDs and lock values at load time,
 ///       and the ops need different ones. So the overlay xclbin holds only what
 ///       they share (core programs, memory arenas), and the host writes the
@@ -45,7 +46,7 @@
 class gemma4_moe_prefill_overlay {
 public:
     /// \brief ops of the overlay (iron/layout.py OPS); NONE = configuration unknown
-    enum op_t { OP_NONE = 0, OP_DQ = 1, OP_ATTN = 2 };
+    enum op_t { OP_NONE = 0, OP_DQ = 1, OP_ATTN = 2, OP_ATTN_G = 3 };
 
     gemma4_moe_prefill_overlay(npu_xclbin_manager* npu, const std::string& xclbin);
 
@@ -135,8 +136,8 @@ public:
     ///        the runs (not the batched ones)
     double sync_us = 0.0, copy_us = 0.0, mm_us = 0.0;
 
-    // ---- attention: Gemma 4's sliding layers ----------------------------------------
-    /// \brief one sliding attention run: o = attention of q rows 0 .. L - 1, query row r
+    // ---- attention: Gemma 4's sliding and global layers -----------------------------
+    /// \brief one attention run: o = attention of q rows 0 .. L - 1, query row r
     ///        at kv row L_begin + r, key `pos` of query `p` kept iff p - window < pos <= p
     ///        (both in kv rows), no 1/sqrt(DH) scale (q and k are normed)
     /// \note The kernel computes attn_rows(L) = L rounded up to 128 query rows: q and o
@@ -150,12 +151,17 @@ public:
         size_t v_base = 0;   ///< V's first element in the kv buffer
         int heads = 0, kv_heads = 0, DH = 0, window = 0;
     };
-    /// \brief the shapes the overlay's attention op takes: DH 256, two q heads per kv
-    ///        head, heads a multiple of 4, window a multiple of 128
+    /// \brief the shapes the overlay's attention ops take, window a multiple of 128:
+    ///        OP_ATTN DH 256, two q heads per kv head, heads a multiple of 4;
+    ///        OP_ATTN_G DH 512, an even number of q heads per kv head
     static bool attn_fits(int heads, int kv_heads, int DH, int window) {
-        return DH == 256 && heads == 2 * kv_heads && heads % 4 == 0 && window > 0 && window % 128 == 0;
+        if (window <= 0 || window % 128 != 0 || kv_heads <= 0) return false;
+        if (DH == 256) return heads == 2 * kv_heads && heads % 4 == 0;
+        return DH == 512 && heads % kv_heads == 0 && (heads / kv_heads) % 2 == 0;
     }
-    /// \brief starts a sliding attention run (o, q, kv flushed as far as it reads);
+    /// \brief the op that runs an attention of head dim DH
+    static int attn_op(int DH) { return DH == 512 ? OP_ATTN_G : OP_ATTN; }
+    /// \brief starts an attention run (o, q, kv flushed as far as it reads);
     ///        wait_attention() on it before any other overlay run
     flm_rt::run start_attention(buffer<bf16>& o, buffer<bf16>& q, buffer<bf16>& kv, const attn_shape& a);
     /// \brief waits on it; a run that did not complete is made again from a full switch
