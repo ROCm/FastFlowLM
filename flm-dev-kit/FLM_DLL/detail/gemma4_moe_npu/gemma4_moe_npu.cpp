@@ -64,7 +64,7 @@ gemma4_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, g
     this->prefill_overlay = std::make_unique<gemma4_moe_prefill_overlay>(
         npu, utils::path_join(config.exec_path, "xclbins", config.model_name, "prefill_overlay.xclbin"));
     this->prefill_attention = std::make_unique<gemma4_moe_prefill_attention>(
-        npu, utils::path_join(config.exec_path, "xclbins", config.model_name, "attn_sliding.xclbin"),
+        npu, this->prefill_overlay.get(),
         utils::path_join(config.exec_path, "xclbins", config.model_name, "attn_global.xclbin"));
 
     proj_weights.resize(num_hidden_layers);

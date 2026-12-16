@@ -94,7 +94,8 @@ struct gemma4_moe_npu::Impl{
     void _prewarm();
     /// @brief the batched prefill's matmuls (prefill_overlay.xclbin)
     std::unique_ptr<gemma4_moe_prefill_overlay> prefill_overlay;
-    /// @brief the batched prefill's attention (attn_sliding.xclbin, attn_global.xclbin)
+    /// @brief the batched prefill's attention (sliding layers: prefill_overlay.xclbin,
+    ///        global layers: attn_global.xclbin)
     std::unique_ptr<gemma4_moe_prefill_attention> prefill_attention;
 
     void set_context_length(int L);

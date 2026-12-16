@@ -2,10 +2,11 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file gemma4_moe_prefill_attention.hpp
-/// \brief Prefill attention of Gemma 4 MoE on the NPU: the flash attention xclbins of
-///        Gemma 4 12B (FLM_Xclbin/Gemma4_12B_QAT/attention_DH_256_prefill for the sliding
-///        layers, attention_DH_512_prefill for the global ones), which take any q / o
-///        row pitch, kv row pitch and GQA grouping through their control sequences.
+/// \brief Prefill attention of Gemma 4 MoE on the NPU. Sliding layers: the prefill
+///        overlay's attention op (gemma4_moe_prefill_overlay::start_attention). Global
+///        layers: the flash attention xclbin of Gemma 4 12B
+///        (FLM_Xclbin/Gemma4_12B_QAT/attention_DH_512_prefill), which takes any q / o row
+///        pitch, kv row pitch and GQA grouping through its control sequence.
 /// \note Both kernels apply no 1/sqrt(d) scale (Gemma 4's q and k are normed, scale 1.0)
 ///       and mask key `pos` of query `q` unless q - window < pos <= q, both counted in
 ///       the rows of the kv buffer they read. A run covers rounds of 128 query rows:
@@ -15,23 +16,25 @@
 ///       per kv head. It cannot read the decode ring (position % rows is not monotonic),
 ///       so it reads an unrolled window: row 0 is position win_begin, and positions are
 ///       passed relative to it (both mask terms are differences, so the shift cancels).
+///       It runs in the overlay's hw context, next to the layer's matmuls.
 ///
 ///       Global (16 q heads, 2 kv heads, DH 512): two units of four columns, one kv stream
 ///       broadcast to both; it reads the decode cache [rows][K] then [rows][V] as it is,
 ///       with a window as tall as the cache (plain causal).
 ///
-///       Each xclbin is its own hw context: after a run the prefill overlay must be
-///       invalidated (gemma4_moe_prefill_overlay::invalidate).
+///       The global xclbin is its own hw context: after a run_global the prefill
+///       overlay must be invalidated (gemma4_moe_prefill_overlay::invalidate).
 #pragma once
 #include <cstdint>
 #include <string>
 #include <tuple>
 #include "npu_utils/npu_utils.hpp"
 #include "gemma4_moe_npu_def.hpp"
+#include "gemma4_moe_prefill_overlay.hpp"
 
 class gemma4_moe_prefill_attention {
 public:
-    gemma4_moe_prefill_attention(npu_xclbin_manager* npu, const std::string& sliding_xclbin,
+    gemma4_moe_prefill_attention(npu_xclbin_manager* npu, gemma4_moe_prefill_overlay* overlay,
                                  const std::string& global_xclbin);
 
     static constexpr int ROUND = 128;   ///< query rows per round, kv rows per block
@@ -64,11 +67,16 @@ public:
     buffer<bf16>& window() { return swa_kv; }
     /// \brief rows past which a run of L query rows from window row L_begin reads nothing
     static int window_read_end(int L_begin, int L) { return L_begin + attn_rows(L) + ROUND - 1; }
-    /// \brief starts the attention of window rows L_begin .. L_begin + L - 1 (o and q as
-    ///        in run_global, the window flushed up to window_read_end); wait() on it
+    /// \brief can the overlay run this sliding layer's attention?
+    static bool sliding_fits(int heads, int kv_heads, int DH, int window) {
+        return gemma4_moe_prefill_overlay::attn_fits(heads, kv_heads, DH, window);
+    }
+    /// \brief starts the attention of window rows L_begin .. L_begin + L - 1 on the
+    ///        overlay (o and q as in run_global, the window flushed up to
+    ///        window_read_end); wait_sliding() on it before any other overlay run
     flm_rt::run start_sliding(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride, int L_begin, int L,
                               int heads, int kv_heads, int DH, int window);
-    static void wait(flm_rt::run& run);
+    void wait_sliding(flm_rt::run& run);
 
 private:
     // what a sequence was written for: a new one only when any of it changes
@@ -82,8 +90,13 @@ private:
                             o.kv_heads, o.DH, o.v_base);
         }
     };
-    npu_app sliding_app, global_app;
-    seq_key sliding_seq, global_seq;
+    gemma4_moe_prefill_overlay* overlay;
+    npu_app global_app;
+    seq_key global_seq;
+    // the sliding run in flight: what wait_sliding makes again if it did not complete
+    gemma4_moe_prefill_overlay::attn_shape sliding_shape;
+    buffer<bf16>* sliding_o = nullptr;
+    buffer<bf16>* sliding_q = nullptr;
     buffer<bf16> swa_kv;
     int swa_rows = 0, swa_row = 0;
 };

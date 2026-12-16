@@ -294,7 +294,8 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     bool image_rows = false;
     for (int l = 0; blk && !global && l < L && !image_rows; l++) image_rows = blk[l] >= 0;
     const bool npu_attn = mm_on_npu && attn_npu && !attn_forced_host && !image_rows
-                       && (!global || gemma4_moe_prefill_attention::global_fits(pos0, L, rows));
+                       && (global ? gemma4_moe_prefill_attention::global_fits(pos0, L, rows)
+                                  : gemma4_moe_prefill_attention::sliding_fits(H, KVH, DH, window));
 
     // where q/k norm + RoPE put this chunk's K / V: on the NPU straight into what the
     // attention reads (a global layer's cache rows, a sliding layer's unrolled window,
@@ -404,6 +405,8 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
         const host_clock::time_point t_run = host_clock::now();
         attn_npu->run_global(b_o, q_dim, b_q, q_stride, *buf.kv_cache, rows, pos0, L, H, KVH, DH);
         attn_global_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_run).count();
+        // another xclbin ran: the overlay's next run configures the array again
+        overlay->invalidate();
     } else {
         // the window: the ring's positions win_begin .. pos0 - 1 in order, then this chunk's
         if (pos0 > 0) buf.kv_cache->sync_from_device();
@@ -433,11 +436,9 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
             memcpy(cv + slot * k_dim, wv + (size_t)(L_begin + l) * k_dim, row_bytes);
         });
         buf.kv_cache->sync_to_device();
-        attn_t::wait(run);
+        attn_npu->wait_sliding(run);   // an overlay run: the o projection after it needs no full switch
         attn_sliding_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_run).count();
     }
-    // another xclbin ran: the overlay's next run configures the array again
-    overlay->invalidate();
 
     // GEMMA4_MOE_ATTN_CHECK=1: the same attention on the host, over the kv rows the NPU read
     if (attn_check) {

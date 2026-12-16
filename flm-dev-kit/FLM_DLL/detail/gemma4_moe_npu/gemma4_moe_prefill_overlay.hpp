@@ -2,12 +2,14 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file gemma4_moe_prefill_overlay.hpp
-/// \brief The prefill overlay of Gemma 4 MoE: dequant_mm (and attention) in one xclbin
-///        (FLM_Xclbin/Gemma4_26B_A4B/prefill_overlay, its README has the design).
+/// \brief The prefill overlay of Gemma 4 MoE: dequant_mm and the sliding layers'
+///        attention in one xclbin (FLM_Xclbin/Gemma4_26B_A4B/prefill_overlay, its README
+///        has the design).
 ///        dequant_mm is the bfp16 one: Q4_K weights dequantized to bfp16 in the core,
 ///        bf16 activations, K in tiles of 256, 4 x m rows per block with m picked per
 ///        call (dq_rows), and an optional fused GLU (y = gelu_tanh(gate) * up) on the
-///        output.
+///        output. The attention is the sliding-window flash attention (dh 256), so a
+///        sliding layer's qkv -> attention -> o runs stay in this one xclbin.
 /// \note An xclbin fixes its stream routes, DMA BDs and lock values at load time,
 ///       and the ops need different ones. So the overlay xclbin holds only what
 ///       they share (core programs, memory arenas), and the host writes the
@@ -133,6 +135,34 @@ public:
     ///        the runs (not the batched ones)
     double sync_us = 0.0, copy_us = 0.0, mm_us = 0.0;
 
+    // ---- attention: Gemma 4's sliding layers ----------------------------------------
+    /// \brief one sliding attention run: o = attention of q rows 0 .. L - 1, query row r
+    ///        at kv row L_begin + r, key `pos` of query `p` kept iff p - window < pos <= p
+    ///        (both in kv rows), no 1/sqrt(DH) scale (q and k are normed)
+    /// \note The kernel computes attn_rows(L) = L rounded up to 128 query rows: q and o
+    ///       must span them (the extra rows' outputs are dropped), and it reads kv rows up
+    ///       to L_begin + attn_rows(L) + 127, which must exist (masked; finite).
+    struct attn_shape {
+        int L_begin = 0, L = 0;
+        int q_stride = 0;    ///< q's row pitch in elements (q head h at column h * DH)
+        int o_stride = 0;    ///< o's row pitch
+        int kv_row = 0;      ///< the kv buffer's row pitch: [rows][kv_row] K, then V
+        size_t v_base = 0;   ///< V's first element in the kv buffer
+        int heads = 0, kv_heads = 0, DH = 0, window = 0;
+    };
+    /// \brief the shapes the overlay's attention op takes: DH 256, two q heads per kv
+    ///        head, heads a multiple of 4, window a multiple of 128
+    static bool attn_fits(int heads, int kv_heads, int DH, int window) {
+        return DH == 256 && heads == 2 * kv_heads && heads % 4 == 0 && window > 0 && window % 128 == 0;
+    }
+    /// \brief starts a sliding attention run (o, q, kv flushed as far as it reads);
+    ///        wait_attention() on it before any other overlay run
+    flm_rt::run start_attention(buffer<bf16>& o, buffer<bf16>& q, buffer<bf16>& kv, const attn_shape& a);
+    /// \brief waits on it; a run that did not complete is made again from a full switch
+    void wait_attention(flm_rt::run& run, buffer<bf16>& o, buffer<bf16>& q, buffer<bf16>& kv, const attn_shape& a);
+    /// \brief a device buffer of the overlay's (the attention's kv window)
+    buffer<bf16> create_buffer(size_t elems) { return buf_owner.create_bo_buffer<bf16>(elems); }
+
     /// \brief can dequant_mm take this shape? (the host version takes any)
     static bool fits(int Din, int Dout) { return Din % 256 == 0 && Dout % 512 == 0; }
     /// \brief Dout the overlay runs a matrix of `rows` rows with
@@ -161,6 +191,20 @@ private:
     /// Past this many cached runs the cache is dropped and rebuilt. Each entry is an
     /// npu_app (an XRT run plus its instruction buffer).
     static constexpr size_t MAX_DQ_RUNS = 2048;
+    // attention: one run per (shape, op the array comes from); a prompt's chunks differ
+    // only in L_begin / L
+    struct attn_key {
+        int L_begin, q_rows, q_stride, o_stride, kv_row, heads, kv_heads, DH, window, from;
+        size_t v_base;
+        bool operator<(const attn_key& o) const {
+            return std::tie(L_begin, q_rows, q_stride, o_stride, kv_row, heads, kv_heads, DH, window, from, v_base)
+                 < std::tie(o.L_begin, o.q_rows, o.q_stride, o.o_stride, o.kv_row, o.heads, o.kv_heads, o.DH,
+                            o.window, o.from, o.v_base);
+        }
+    };
+    std::map<attn_key, npu_app> attn_runs;
+    static constexpr size_t MAX_ATTN_RUNS = 256;
+    npu_app& _attn_app(const attn_shape& a, int from);
     buffer<bf16> mm_x;    // [dq_rows(L)][Din] staging, grown as needed
     buffer<bf16> mm_y;    // [dq_rows(L)][Dout]
     std::vector<std::unique_ptr<buffer<bf16>>> batch_extra;   // batch_buffer(2 ..)
