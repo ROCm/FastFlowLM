@@ -15,9 +15,16 @@ AIEOPT_DIR ?= $(shell realpath $(dir $(shell which aie-opt))/..)
 PEANOWRAP2P_FLAGS = -O2 -std=c++20 --target=aie2p-none-unknown-elf -Wno-parentheses -Wno-attributes \
 	-Wno-macro-redefined -DNDEBUG -DAIE_API_EMULATE_BFLOAT16_MMUL_WITH_BFP16 -I ${AIEOPT_DIR}/include
 AIECC_FLAGS := --no-compile-host --no-xchesscc --no-xbridge --alloc-scheme=basic-sequential
-# the matmul build (../prefill_mm, same default): its IRON script reads it from the environment
+# the matmul build flags (../prefill_mm, same defaults): its IRON script reads Q1_SPLIT from the environment
+ifeq ($(Q1_SPLIT),0)
+Q1_W7 ?= 0
+endif
+Q1_W7 ?= 1
+ifeq ($(Q1_W7),1)
+override Q1_SPLIT := 1
+endif
 Q1_SPLIT ?= 1
-export Q1_SPLIT
+export Q1_SPLIT Q1_W7
 
 MM_DIR := ${HOME_DIR}/../prefill_mm
 ATTN_DIR := ${HOME_DIR}/../prefill_attn
@@ -55,10 +62,10 @@ ${LAYOUT} ${LAYOUT_H} host/overlay_layout.hpp: tools/gen_layout.py ${MM_ADDR} ${
 
 # fused_e.o: matmul even core (rows 2, 4) + attention; fused_o.o: odd core (rows 3, 5) + attention
 build/kernel/fused_e.o: ${KERNEL_SRCS} ${LAYOUT_H}
-	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} -DNPU2 -DQ1_SPLIT=${Q1_SPLIT} -DOVL_EVEN=1 -I. \
+	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} -DNPU2 -DQ1_SPLIT=${Q1_SPLIT} -DQ1_W7=${Q1_W7} -DOVL_EVEN=1 -I. \
 		-c ${HOME_DIR}/kernel/fused.cc -o fused_e.o
 build/kernel/fused_o.o: ${KERNEL_SRCS} ${LAYOUT_H}
-	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} -DNPU2 -DQ1_SPLIT=${Q1_SPLIT} -DOVL_EVEN=0 -I. \
+	cd ${@D} && ${PEANO_INSTALL_DIR}/bin/clang++ ${PEANOWRAP2P_FLAGS} -DNPU2 -DQ1_SPLIT=${Q1_SPLIT} -DQ1_W7=${Q1_W7} -DOVL_EVEN=0 -I. \
 		-c ${HOME_DIR}/kernel/fused.cc -o fused_o.o
 
 build/mlir/base.mlir: iron/overlay_aie.py ${LAYOUT} $(wildcard ${MM_DIR}/iron/*.py)

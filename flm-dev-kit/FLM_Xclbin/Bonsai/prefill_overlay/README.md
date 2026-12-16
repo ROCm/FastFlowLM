@@ -22,7 +22,7 @@ make bitstream  # build/xclbins/prefill_overlay.xclbin + check_engine (what CI b
 
 **After any change in `../prefill_mm` or `../prefill_attn`, rebuild them, `make clean_all && make && make
 engine`, and rebuild the engine**: the switch tables and the memory map come from their builds.
-`Q1_SPLIT` follows `../prefill_mm` (default 1).
+`Q1_W7` and `Q1_SPLIT` follow `../prefill_mm` (default `Q1_W7=1`); use the same flags in both folders.
 
 ## How it works
 
@@ -57,7 +57,7 @@ engine`, and rebuild the engine**: the switch tables and the memory map come fro
 * `tools/check_stack.py`: the deepest call chain of each op (call graph, `jl` edges) within that op's own
   stack: matmul 4096 B, attention 6144 B. The base design declares the matmul's 4 KB stack; the attention
   path goes past it into `x_0`, which no run uses while the attention runs.
-* Program memory per core (both kernels): must stay under 16384 B (now ~16.3 KB, little room left).
+* Program memory per core (both kernels): must stay under 16384 B (now ~15.4 KB with the default `Q1_W7=1`, ~16.3 KB with `Q1_W7=0`).
 * `check_engine`: the engine's copies of the tables equal this build's.
 
 ## Limits
