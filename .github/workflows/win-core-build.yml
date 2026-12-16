@@ -1,0 +1,134 @@
+name: Windows Core Build
+
+# Builds flm.exe against ryzenai-corelib (FLM_ENABLE_CORE) and uploads it with
+# the DLLs it loads as core-fastflowlm-windows-<sha>. Nothing else: no
+# xclbins, model lists or installer.
+#
+# corelib is not built here. The SDK corelib's own CI published, at the
+# version src/include/core/corelib_api.hpp pins, comes from the internal
+# Artifactory, which only the self-hosted runners reach. So the work is split:
+#
+#   fetch-corelib  the medusa self-hosted runner, about a minute: download
+#                  the SDK zip (fetch_corelib.ps1 -DownloadOnly) and hand it
+#                  on as a short-lived artifact.
+#   build          GitHub-hosted runner, like win-build.yml's builds: unpack
+#                  that zip, build and package.
+#
+# The download runs on the runner labelled medusa (XSJMEDUSAP-36), not on the
+# shared NPU test machines (sweep), so it never waits behind the NPU tests.
+#
+# Standalone on purpose: no other workflow calls it, so it changes nothing in
+# the existing builds and tests. Dispatch it, or push the
+# ci/windows-core-build branch (dispatch only works once this file is on
+# main).
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/windows-core-build
+
+permissions:
+  contents: read
+
+# A newer run on the same ref replaces an older one.
+concurrency:
+  group: win-core-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fetch-corelib:
+    name: fetch corelib
+    # The one Windows runner inside the network that is not an NPU test
+    # machine (no sweep label).
+    runs-on: [self-hosted, windows, x64, medusa]
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.fetch.outputs.version }}
+    steps:
+      # Only the script and the header that pins the version. Self-hosted
+      # runners outlive the job: leave no token in .git/config.
+      - name: Checkout the pin and the fetch script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/script/ci
+            src/include/core
+
+      - name: Download pinned ryzenai-corelib
+        id: fetch
+        shell: powershell
+        run: .\.github\script\ci\fetch_corelib.ps1 -DownloadOnly
+
+      - name: Upload corelib SDK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corelib-sdk-windows
+          path: ${{ steps.fetch.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 1
+          # A re-run uploads it again.
+          overwrite: true
+
+  build:
+    name: build (Core)
+    needs: fetch-corelib
+    # The same runner as win-build.yml's builds.
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download corelib SDK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: corelib-sdk-windows
+          path: .ci-cache/corelib
+
+      - name: Build
+        id: build
+        uses: ./.github/actions/win-build
+        with:
+          variant: Core
+          corelib-archive: .ci-cache/corelib/ryzenai-corelib-${{ needs.fetch-corelib.outputs.version }}.zip
+
+      # flm.exe and the DLLs it loads: the runtime DLLs of the XRT package,
+      # then what the build put beside flm.exe, which includes
+      # ryzenai_corelib.dll and its per-model DLLs.
+      - name: Prepare package files
+        shell: powershell
+        working-directory: src
+        env:
+          BUILD_DIR: ${{ steps.build.outputs.build-dir }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $build = Join-Path $env:GITHUB_WORKSPACE $env:BUILD_DIR
+          $dist = "dist"
+
+          if (Test-Path $dist) {
+            Remove-Item $dist -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force $dist | Out-Null
+
+          Copy-Item -Path $build\flm.exe -Destination $dist\ -Force
+          Copy-Item -Path .\lib\xrt\*.dll -Destination $dist\ -Force
+          Copy-Item -Path .\lib\*.dll -Destination $dist\ -Force
+          Copy-Item -Path $build\*.dll -Destination $dist\ -Force
+
+          # CMake only warns when it finds no corelib DLLs to copy.
+          if (-not (Test-Path $dist\ryzenai_corelib.dll)) {
+            throw "ryzenai_corelib.dll is not beside flm.exe in $build."
+          }
+          Get-ChildItem $dist | Format-Table Name, Length -AutoSize
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core-fastflowlm-windows-${{ github.sha }}
+          path: src/dist/
+          if-no-files-found: error

@@ -11,6 +11,14 @@
 include_guard(GLOBAL)
 include(ExternalProject)
 
+# DOWNLOAD_EXTRACT_TIMESTAMP is new in CMake 3.24. Older CMake (3.22 is the
+# minimum src/CMakeLists.txt accepts) reads it as part of URL_HASH and stops
+# with "URL_HASH ... must be ALGO=value", so pass it only where it exists.
+set(_flm_extract_timestamp "")
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+    set(_flm_extract_timestamp DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+endif()
+
 set(_flm_audio_prefix ${CMAKE_BINARY_DIR}/audio-codecs)
 if(MSVC)
     set(_flm_lib_prefix "")
@@ -43,7 +51,7 @@ function(_flm_audio_project name urls sha256 byproduct)
     ExternalProject_Add(flm_${name}
         URL ${urls}
         URL_HASH SHA256=${sha256}
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        ${_flm_extract_timestamp}
         EXCLUDE_FROM_ALL TRUE
         PREFIX ${_work}
         DOWNLOAD_DIR ${_work}/dl
