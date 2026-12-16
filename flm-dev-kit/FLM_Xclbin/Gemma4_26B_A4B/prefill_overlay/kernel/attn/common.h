@@ -6,6 +6,15 @@
 #include <aie_api/aie.hpp>
 typedef bfloat16 bf16;
 
+// Runtime trip counts: tell Peano's pipeliner the minimum (dh >= 256), so the loops
+// keep the schedule they had with compile-time bounds.
+#if defined(__chess__)
+#define ATTN_MIN_ITERS(n)
+#else
+#define ATTN_PRAGMA(x) _Pragma(#x)
+#define ATTN_MIN_ITERS(n) ATTN_PRAGMA(clang loop min_iteration_count(n))
+#endif
+
 inline void _lock_acquire(int lock_id){
     acquire_greater_equal(lock_id + 48, 1);
 }
@@ -51,6 +60,17 @@ void zero_vectorized(T *__restrict c) {
 
 
 
+// runtime length, a multiple of 16
+template <typename T>
+void zero_vectorized_n(T *__restrict c, int n) {
+    constexpr int r = 16;
+    const aie::vector<T, r> zeros = aie::zeros<T, r>();
+    ATTN_MIN_ITERS(16)
+    for (int i = 0; i < n; i += r) {
+        aie::store_v(c + i, zeros);
+    }
+}
+
 template <typename T_in, typename T_out>
 void passThrough_aie(T_in *restrict in, T_out *restrict out) {
     event0();
@@ -66,9 +86,10 @@ void passThrough_aie(T_in *restrict in, T_out *restrict out) {
 
 constexpr int lq = 16;
 constexpr int lk = 16;
-// Gemma 4's sliding layers: head dim 256, q and k RMS-normed, so no 1/sqrt(dh)
-// scale on q.k (scale 1.0: _attn_qk applies none)
-constexpr int dh = 256;
+// Gemma 4: q and k RMS-normed, so no 1/sqrt(dh) scale on q.k (scale 1.0: _attn_qk
+// applies none). The head dim is a runtime argument of attn(): 256 on the sliding
+// layers, 512 on the global ones (a multiple of 32).
+constexpr int dh_max = 512;
 
 constexpr bf16 exp_scale = (bf16)1.4426950408889634f;
 

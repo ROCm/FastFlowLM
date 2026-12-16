@@ -2,7 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 // Host side of the prefill overlay: switch the array between ops, and the
-// instruction sequences of the two ops.
+// instruction sequences of the ops (dequant_mm, sliding attention, global attention).
 //
 // A run of an op = [switch, if another op was configured] + per-core RTP block
 // + "go" (op lock = 1) + the op's usual shim DMAs. gen_dq_run / gen_attn_run
@@ -26,7 +26,7 @@ constexpr int RTP_DQ_K_DIV_K = 4, RTP_DQ_M = 5, RTP_DQ_ACT = 6;
 constexpr int DQ_ACT_GLU = 3;            // y = silu(gate) * up of the core's two n slices
 constexpr int DQ_ACT_GELU_GLU = 4;       // y = gelu_tanh(gate) * up, same layout as DQ_ACT_GLU
 constexpr int RTP_AT_L_BEGIN = 8, RTP_AT_L_CHUNKS = 9, RTP_AT_WINDOW = 10;
-constexpr int OP_DQ = 1, OP_ATTN = 2;
+constexpr int OP_DQ = 1, OP_ATTN = 2, OP_ATTN_G = 3;
 constexpr uint32_t OP_LOCK_REG = 0x1F000 + 16 * 15;   // core lock 15 value register
 constexpr uint32_t DMA_CTRL_RESET = 0x2;              // bit 1 of a DMA channel control register
 constexpr int ROWS = 4, COLS = 8, ATTN_COLS = 8;
@@ -36,16 +36,18 @@ inline void write_reg(npu_sequence* seq, uint32_t row, uint32_t col, uint32_t of
 }
 
 inline const op_config& config_of(int op) {
-    return op == OP_DQ ? op_dq : op_attn;
+    return op == OP_DQ ? op_dq : op == OP_ATTN ? op_attn : op_attn_g;
 }
+
+inline bool is_op(int op) { return op == OP_DQ || op == OP_ATTN || op == OP_ATTN_G; }
 
 using reg_key = std::tuple<uint32_t, uint32_t, uint32_t>;
 
-/// @brief (col, row, offset) of every register of one kind that either op writes
+/// @brief (col, row, offset) of every register of one kind that any op writes
 template <typename Get>
 inline std::vector<reg_key> union_of(Get get) {
     std::set<reg_key> all;
-    for (const op_config* cfg : {&op_dq, &op_attn})
+    for (const op_config* cfg : {&op_dq, &op_attn, &op_attn_g})
         for (const reg_write& w : get(*cfg)) all.insert({w.col, w.row, w.offset});
     return {all.begin(), all.end()};
 }
@@ -71,11 +73,11 @@ inline size_t gen_switch(npu_sequence* seq, int to, int from) {
     static const std::vector<reg_key> sw_regs = union_of([](const op_config& c) -> const auto& { return c.sw; });
     static const std::vector<reg_key> lock_regs = union_of([](const op_config& c) -> const auto& { return c.locks; });
     const op_config& cfg = config_of(to);
-    const bool full = from != OP_DQ && from != OP_ATTN;
+    const bool full = !is_op(from);
     size_t writes = 0;
 
     // 1. reset the channels the old op runs on: its chains loop forever,
-    //    waiting on a lock (the other op's channels are idle already)
+    //    waiting on a lock (the other ops' channels are idle already)
     auto reset = [&](uint32_t row, uint32_t col, uint32_t offset) {
         seq->npu_maskwrite(get_tile(row, col), offset, DMA_CTRL_RESET, DMA_CTRL_RESET);
         seq->npu_maskwrite(get_tile(row, col), offset, 0, DMA_CTRL_RESET);
@@ -99,9 +101,9 @@ inline size_t gen_switch(npu_sequence* seq, int to, int from) {
         writes++;
     }
     // 3. BDs: those only one op uses stay loaded once written (full switch);
-    //    those both ops use are this op's again after every switch
+    //    those two ops use are this op's again after every switch to it
     if (full) {
-        for (const op_config* c : {&op_dq, &op_attn})
+        for (const op_config* c : {&op_dq, &op_attn, &op_attn_g})
             for (const reg_block& b : c->bds)
                 if (!b.shared) writes += write_bd(seq, b);
     }
@@ -426,6 +428,66 @@ inline void gen_attn_run(npu_sequence* seq, int& configured, const uint32_t L_be
         }
         for (uint32_t cu = 0; cu < num_cu; cu++)
             for (uint32_t col = 0; col < cols; col++) seq->npu_dma_wait(IT[cu][col], S2MM, it_channel_0);
+    }
+    seq->cmds2seq();
+}
+
+/// @brief one attention run of Gemma 4's global layers (dh 512, two q heads of the same
+///        kv head per run): o = attention of q rows L_begin .. L_begin + q_rows - 1 over kv
+///        rows, key `pos` of query `q` kept iff q - window < pos <= q (window >= the kv rows:
+///        plain causal). Buffers and q_rows as gen_attn_run.
+///        Every column c carries q rows 32 (c % 4) .. + 31 of a 128-row round through its
+///        own shim (MM2S 0 / S2MM 0) for q head 2 p + c / 4; K comes from shim 3, V from
+///        shim 2 (MM2S 1), one stream for all 16 cores (iron/attn_tiles.py attn_g_*).
+/// @param configured the op the array is set up for; updated to OP_ATTN_G
+inline void gen_attn_g_run(npu_sequence* seq, int& configured, const uint32_t L_begin, const uint32_t q_rows,
+                           const uint32_t window, const uint32_t q_stride, const uint32_t o_stride,
+                           const uint32_t kv_row, const size_t v_base, const uint32_t heads, const uint32_t kv_heads,
+                           const uint32_t dh) {
+    static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
+    static constexpr uint32_t lc = 16, rows_per_round = lc * 8, col_rows = 32, kv_block = 128;
+    const uint32_t gqa = heads / kv_heads;
+    assert(dh == 512 && heads % 2 == 0 && heads % kv_heads == 0 && gqa % 2 == 0);
+    assert(window % kv_block == 0 && q_rows % rows_per_round == 0);
+    const uint32_t chunks = q_rows / rows_per_round;
+
+    seq->clear_cmds();
+    const bool switched = configured != OP_ATTN_G;
+    if (switched) gen_switch(seq, OP_ATTN_G, configured);
+    configured = OP_ATTN_G;
+    // one attn() call per pair of heads
+    gen_dispatch(seq, OP_ATTN_G, heads / 2, switched, COLS,
+                 {{RTP_AT_L_BEGIN, L_begin}, {RTP_AT_L_CHUNKS, chunks}, {RTP_AT_WINDOW, window}});
+
+    for (uint32_t pair = 0; pair < heads / 2; pair++) {
+        const uint32_t kv_head = 2 * pair / gqa;
+        for (uint32_t round = 0; round < chunks; round++) {
+            const uint32_t Lq = L_begin + round * rows_per_round;
+            const uint32_t kv_begin = Lq > window ? Lq - window : 0;
+            const uint32_t kv_iters = (Lq + 2 * rows_per_round - 1 - kv_begin) / kv_block;
+            const uint32_t bd = (round % 2) * 8;   // double-buffered descriptors
+            for (uint32_t c = 0; c < (uint32_t)COLS; c++) {
+                const uint32_t h = 2 * pair + c / 4;
+                const uint32_t row = round * rows_per_round + col_rows * (c % 4);
+                seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], (npu_bd_id)(bd + 0), it_channel_0,
+                                       {0, 0, 0, h * dh + row * o_stride}, {1, 1, col_rows, dh},
+                                       {0, 0, o_stride, 1}, -1, 0, true);
+                seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[c], (npu_bd_id)(bd + 1), it_channel_0,
+                                       {0, 0, 0, h * dh + row * q_stride}, {1, 1, col_rows, dh},
+                                       {0, 0, q_stride, 1}, -1, 0, false);
+            }
+            const uint32_t k_off = kv_head * dh + kv_begin * kv_row;
+            seq->npu_dma_memcpy_nd(2, 2, MM2S, IT3, (npu_bd_id)(bd + 3), it_channel_1,
+                                   {0, 0, 0, k_off}, {1, kv_iters, kv_block, dh},
+                                   {0, kv_block * kv_row, kv_row, 1}, -1, 0, false);
+            seq->npu_dma_memcpy_nd(2, 2, MM2S, IT2, (npu_bd_id)(bd + 4), it_channel_1,
+                                   {0, 0, 0, (uint32_t)(k_off + v_base)}, {1, kv_iters, kv_block, dh},
+                                   {0, kv_block * kv_row, kv_row, 1}, -1, 0, false);
+            // drain the previous round while this one is in flight
+            if (round > 0)
+                for (uint32_t c = 0; c < (uint32_t)COLS; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
+        }
+        for (uint32_t c = 0; c < (uint32_t)COLS; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
     }
     seq->cmds2seq();
 }
