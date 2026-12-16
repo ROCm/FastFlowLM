@@ -102,7 +102,7 @@ directories:
 	mkdir -p $(LIB_DIR)
 
 $(TARGET): $(SOURCES) $(HEADERS)
-	$(CXX) $(LIB_FLAGS) -o $@ $^ $(LDFLAGS)
+	$(CXX) $(LIB_FLAGS) -o $@ $(SOURCES) $(LDFLAGS)
 
 # Host harness (tools/eg2_engine_run.cpp): one request vs its reference embedding / residuals, or a request server.
 harness: all

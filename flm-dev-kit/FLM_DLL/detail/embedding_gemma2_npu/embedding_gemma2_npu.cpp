@@ -6,15 +6,19 @@
 ///        the NPU (mm.xclbin: bfp16 weight tiles retiled at load from the package's bfp16 blocks, bfp16 x, bf16 y):
 ///        per layer q/k/v fused, o, gate/up with the tanh GELU product (act 5) into down, the per-layer gate with
 ///        tanh GELU (act 2) and the per-layer projection; once per pass the per-layer model projection (4 calls of
-///        3072 columns). The attention (bidirectional; sliding layers see |i - j| <= 512) is two of those matmuls
-///        around a host softmax: S = Q K^T (K as the weight), then O^T = V^T P^T (V^T as x, P as the weight, so the
-///        head size fills the 512 rows of a round); sliding layers per 512-query block over its 1536-key window
-///        (EMBEDDING_GEMMA2_HOST_ATTN=1: all on the host). The host keeps the fp32 residual and does the norms,
+///        3072 columns). The attention is bidirectional: sliding layers (|i - j| <= 512) run the fused attention
+///        (attn_sliding.xclbin) on bf16 Q / K / V, as a guest in mm's hardware context on the control-packet
+///        switches of eg2.switches (eg2_launch.hpp), else in its own context; global layers two of those matmuls around a host softmax: S = Q K^T
+///        (K as the weight), then O^T = V^T P^T (V^T as x, P as the weight, so the head size fills the 512 rows of a
+///        round). EMBEDDING_GEMMA2_SLIDING_MM=1: sliding layers the same way per 512-query block over its 1536-key
+///        window; EMBEDDING_GEMMA2_HOST_ATTN=1: all on the host. The host keeps the fp32 residual and does the norms,
 ///        q / k / v norm + RoPE, the softmax, the per-layer input product, the layer scalar, the mean over the
 ///        tokens and, on that mean, the 512 -> 768 projection (linear, so pooling first is exact).
 #include "models/embedding_gemma2/embedding_gemma2_npu.hpp"
 #include "eg2_acc16.hpp"
 #include "eg2_host.hpp"
+#include "eg2_launch.hpp"
+#include "eg2_swa.hpp"
 #include "utils/utils.hpp"
 #include <algorithm>
 #include <cmath>
@@ -54,6 +58,9 @@ struct embedding_gemma2_npu::Impl {
 
     npu_app_manager* mm_mgr = nullptr;
     npu_app bo_maker;
+    npu_app_manager* swa_mgr = nullptr;  // sliding attention (nullptr: the matmul path; mm_mgr: a guest)
+    npu_app swa_bo_maker;
+    eg2_launch ll{{"cold_mm", "mm_then_attn", "attn_then_mm"}, "EMBEDDING_GEMMA2"};
 
     struct layer {
         bool global = false;
@@ -74,6 +81,7 @@ struct embedding_gemma2_npu::Impl {
     buffer<bf16> y_wide, y_d;           // [rows][3072], [rows][512]
     buffer<uint8_t> xq, wk, wp, xv;     // attention: Q as x, K as the weight, P as the weight, V^T as x
     buffer<bf16> ys, yo;                // scores, O^T
+    buffer<bf16> aq, akv, ao;           // sliding attention: Q, K then V, O (eg2_swa layouts)
 
     // host
     std::vector<float> X;               // residual fp32 [rows][512]
@@ -84,6 +92,7 @@ struct embedding_gemma2_npu::Impl {
     bool host_attn = false;
 
     std::map<std::pair<int, uint32_t>, npu_app> mm_apps;
+    std::map<uint32_t, npu_app> swa_apps;   // by the real rows
     stage_timer T;
 
     Impl(LM_Config c, npu_xclbin_manager* n) : config(c), npu(n) {
@@ -108,8 +117,21 @@ struct embedding_gemma2_npu::Impl {
 
         const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
         const char* xd = std::getenv("EMBEDDING_GEMMA2_XCLBIN_DIR");
-        mm_mgr = npu->register_xclbin(utils::path_join(xd ? std::string(xd) : dir, "mm.xclbin"));
+        const std::string d = xd ? std::string(xd) : dir;
+        mm_mgr = npu->register_xclbin(utils::path_join(d, "mm.xclbin"));
         bo_maker = mm_mgr->create_app();
+        const char* sm = std::getenv("EMBEDDING_GEMMA2_SLIDING_MM");
+        if (!(sm && sm[0] == '1')) {
+            // eg2.switches (FLM_Xclbin/Embedding_Gemma2/eg2_switches, built against this mm.xclbin): the sliding
+            // attention runs in mm's context; runlists need preemption off
+            if (!npu->is_preemption_enabled() && ll.ensure(mm_mgr, utils::path_join(d, "eg2.switches"))) {
+                header_print("embedding_gemma2", "sliding attention shares the mm hardware context (control-packet switches)");
+                swa_mgr = mm_mgr;
+            } else {
+                swa_mgr = npu->register_xclbin(utils::path_join(d, "attn_sliding.xclbin"));
+            }
+            swa_bo_maker = swa_mgr->create_app();
+        }
         if (const char* e = std::getenv("EMBEDDING_GEMMA2_NO_GROUP")) eg2_acc16::group_rounds = e[0] != '1';
         if (const char* e = std::getenv("EMBEDDING_GEMMA2_HOST_ATTN")) host_attn = e[0] == '1';
     }
@@ -132,6 +154,11 @@ struct embedding_gemma2_npu::Impl {
         xv = bo_maker.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(NKV_S * DH_S, (uint32_t)c + 2 * WINDOW));
         ys = bo_maker.create_bo_buffer<bf16>(S_BUDGET);
         yo = bo_maker.create_bo_buffer<bf16>(std::max<size_t>((size_t)DH_G * NH * c, (size_t)SLB * NKV_S * DH_S * NH * QB_ROWS));
+        if (swa_mgr) {
+            aq = swa_bo_maker.create_bo_buffer<bf16>(c * NH * DH_S);
+            akv = swa_bo_maker.create_bo_buffer<bf16>(2 * c * NKV_S * DH_S);
+            ao = swa_bo_maker.create_bo_buffer<bf16>(c * NH * DH_S);
+        }
         X.assign(c * D, 0.0f);
         H.assign(c * NH * DH_G, 0);
     }
@@ -259,13 +286,57 @@ struct embedding_gemma2_npu::Impl {
         flm::npu::wait_for_completion(run, "embedding_gemma2 matmul");
     }
 
-    /// x of Din (rows of H, pitch Din; rows n .. Rp zeroed here) into dst
-    void pack(buffer<uint8_t>& dst, uint32_t n, uint32_t Rp, uint32_t Din, int nt) {
-        std::fill(H.begin() + (size_t)n * Din, H.begin() + (size_t)Rp * Din, (uint16_t)0);
-        #pragma omp parallel for num_threads(nt) schedule(static)
-        for (int g = 0; g < (int)Rp / 8; g++)
-            eg2_acc16::pack_group(dst.data() + eg2_acc16::x_bytes(8 * g, Din), &H[(size_t)8 * g * Din], Din, Din);
+    /// x of Din (the n real rows of src, default H, pitch Din; rows n .. Rp as zeros) into dst
+    void pack(buffer<uint8_t>& dst, uint32_t n, uint32_t Rp, uint32_t Din, int nt, const uint16_t* src = nullptr) {
+        if (!src) src = H.data();
+        #pragma omp parallel num_threads(nt)
+        {
+            std::vector<uint16_t> t;
+            #pragma omp for schedule(static)
+            for (int g = 0; g < (int)Rp / 8; g++) {
+                const uint16_t* s = src + (size_t)8 * g * Din;
+                if (8 * (uint32_t)g + 8 > n) {   // the group with the last real rows, or a padding one
+                    t.assign((size_t)8 * Din, 0);
+                    if (8 * (uint32_t)g < n) std::copy(s, s + (size_t)(n - 8 * g) * Din, t.begin());
+                    s = t.data();
+                }
+                eg2_acc16::pack_group(dst.data() + eg2_acc16::x_bytes(8 * g, Din), s, Din, Din);
+            }
+        }
         dst.sync_range_to_device_exact(0, eg2_acc16::x_bytes(Rp, Din));
+    }
+
+    /// sliding layer, fused attention: aq / akv (rows 0 .. n written by the caller) -> ao
+    void swa_attention(uint32_t n) {
+        const uint32_t Lp = (uint32_t)eg2_swa::padded((int)n);
+        const size_t qrow = NH * DH_S, krow = NKV_S * DH_S;
+        std::fill(u16p(aq.data()) + n * qrow, u16p(aq.data()) + Lp * qrow, (uint16_t)0);
+        std::fill(u16p(akv.data()) + n * krow, u16p(akv.data()) + Lp * krow, (uint16_t)0);
+        std::fill(u16p(akv.data()) + (Lp + n) * krow, u16p(akv.data()) + 2 * Lp * krow, (uint16_t)0);
+        aq.sync_range_to_device_exact(0, Lp * qrow * 2);
+        akv.sync_range_to_device_exact(0, 2 * Lp * krow * 2);
+        T.tick("att_pack");
+        auto it = swa_apps.find(n);
+        if (it == swa_apps.end()) {
+            if (swa_apps.size() >= 32) swa_apps.clear();
+            it = swa_apps.emplace(n, swa_mgr->create_app()).first;
+            eg2_swa::gen_seq_bidir(it->second.seq(), (int)n, (int)Lp, WINDOW);
+        }
+#if !defined(FLM_USE_HRX)
+        if (ll.ready) {   // cold_mm, mm_then_attn, the attention, attn_then_mm: one submission
+            std::vector<eg2_launch::hop> hops(1);
+            hops[0].to = "mm_then_attn";
+            hops[0].runs.push_back(it->second.create_run(ao, aq, akv));
+            ll.window(mm_mgr, hops, "attn_then_mm");
+        } else
+#endif
+        {
+            auto run = it->second.create_run(ao, aq, akv);
+            run.start();
+            flm::npu::wait_for_completion(run, "embedding_gemma2 sliding attention");
+        }
+        ao.sync_range_from_device_exact(0, n * qrow * 2);
+        T.tick("att_swa");
     }
 
     /// H = bf16(w * norm(X)) (w nullptr: X as it is) of the n real rows, then the x of Din 512 into xp
@@ -428,6 +499,8 @@ struct embedding_gemma2_npu::Impl {
         for (const eg2_embed_span& e : spans)
             if (!e.data || e.pos < 0 || e.rows < 0 || e.pos + e.rows > n)
                 throw std::invalid_argument("embedding_gemma2: embedding rows out of range");
+        // warm switches need the array to themselves from the first layer to the last (eg2_launch.hpp)
+        eg2_array_lock array(ll.ready);
         T.start();
         const uint32_t Rp = ((uint32_t)n + 511) / 512 * 512;
         grow(Rp);
@@ -480,30 +553,59 @@ struct embedding_gemma2_npu::Impl {
             mm_run(mm_app(Y.global ? MM_QKV_G : MM_QKV_S, Rp), y_wide, xp, Y.w_qkv);
             y_wide.sync_range_from_device_exact(0, (size_t)n * W * 2);
             T.tick("mm_qkv");
-            Q.resize((size_t)n * DQ);
-            K.resize((size_t)n * DK);
-            V.resize((size_t)n * DK);
             const rope_table& rt = Y.global ? rope_g : rope_s;
-            #pragma omp parallel for num_threads(nt) schedule(static)
-            for (int r = 0; r < n; r++) {
-                const uint16_t* y = u16p(y_wide.data()) + (size_t)r * W;
-                const float* cs = &rt.cs[(size_t)r * dh / 2];
-                const float* sn = &rt.sn[(size_t)r * dh / 2];
-                for (uint32_t h = 0; h < NH; h++)
-                    norm_rope_head(&Q[(size_t)r * DQ + h * dh], y + h * dh, Y.q_norm.data(), cs, sn, (int)dh, eps);
-                for (uint32_t h = 0; h < nkv; h++) {
-                    norm_rope_head(&K[(size_t)r * DK + h * dh], y + DQ + h * dh, Y.k_norm.data(), cs, sn, (int)dh, eps);
-                    norm_rope_head(&V[(size_t)r * DK + h * dh], y + DQ + DK + h * dh, nullptr, nullptr, nullptr, (int)dh, eps);
+            const bool swa = !Y.global && swa_mgr && !host_attn;
+            if (swa) {
+                // bf16 straight into the fused attention's q / kv
+                const uint32_t Lp = (uint32_t)eg2_swa::padded(n);
+                #pragma omp parallel num_threads(nt)
+                {
+                    std::vector<float> f(dh);
+                    auto put = [&](uint16_t* d) { for (uint32_t k = 0; k < dh; k += 16) st_bf(d + k, _mm512_loadu_ps(&f[k])); };
+                    #pragma omp for schedule(static)
+                    for (int r = 0; r < n; r++) {
+                        const uint16_t* y = u16p(y_wide.data()) + (size_t)r * W;
+                        const float* cs = &rt.cs[(size_t)r * dh / 2];
+                        const float* sn = &rt.sn[(size_t)r * dh / 2];
+                        for (uint32_t h = 0; h < NH; h++) {
+                            norm_rope_head(f.data(), y + h * dh, Y.q_norm.data(), cs, sn, (int)dh, eps);
+                            put(u16p(aq.data()) + (size_t)r * DQ + h * dh);
+                        }
+                        for (uint32_t h = 0; h < nkv; h++) {
+                            norm_rope_head(f.data(), y + DQ + h * dh, Y.k_norm.data(), cs, sn, (int)dh, eps);
+                            put(u16p(akv.data()) + (size_t)r * DK + h * dh);
+                            norm_rope_head(f.data(), y + DQ + DK + h * dh, nullptr, nullptr, nullptr, (int)dh, eps);
+                            put(u16p(akv.data()) + ((size_t)Lp + r) * DK + h * dh);
+                        }
+                    }
+                }
+            } else {
+                Q.resize((size_t)n * DQ);
+                K.resize((size_t)n * DK);
+                V.resize((size_t)n * DK);
+                #pragma omp parallel for num_threads(nt) schedule(static)
+                for (int r = 0; r < n; r++) {
+                    const uint16_t* y = u16p(y_wide.data()) + (size_t)r * W;
+                    const float* cs = &rt.cs[(size_t)r * dh / 2];
+                    const float* sn = &rt.sn[(size_t)r * dh / 2];
+                    for (uint32_t h = 0; h < NH; h++)
+                        norm_rope_head(&Q[(size_t)r * DQ + h * dh], y + h * dh, Y.q_norm.data(), cs, sn, (int)dh, eps);
+                    for (uint32_t h = 0; h < nkv; h++) {
+                        norm_rope_head(&K[(size_t)r * DK + h * dh], y + DQ + h * dh, Y.k_norm.data(), cs, sn, (int)dh, eps);
+                        norm_rope_head(&V[(size_t)r * DK + h * dh], y + DQ + DK + h * dh, nullptr, nullptr, nullptr, (int)dh, eps);
+                    }
                 }
             }
             T.tick("qkv_norm_rope");
-            if (host_attn) {
+            if (swa) {
+                swa_attention((uint32_t)n);
+            } else if (host_attn) {
                 attention(H.data(), Q.data(), K.data(), V.data(), n, (int)NH, (int)nkv, (int)dh, Y.global ? -1 : WINDOW, nt);
                 T.tick(Y.global ? "attn_global" : "attn_sliding");
             } else {
                 npu_attention(Y.global, (uint32_t)n, Rp, nt);
             }
-            pack(xo, (uint32_t)n, Rp, DQ, nt);
+            pack(xo, (uint32_t)n, Rp, DQ, nt, swa ? u16p(ao.data()) : nullptr);
             mm_run(mm_app(Y.global ? MM_O_G : MM_O_S, Rp), y_d, xo, Y.w_o);
             y_d.sync_range_from_device_exact(0, (size_t)n * D * 2);
             T.tick("mm_o");
