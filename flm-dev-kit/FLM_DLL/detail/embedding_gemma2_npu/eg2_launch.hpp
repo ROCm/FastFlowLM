@@ -20,7 +20,7 @@
 ///        default when the model's xclbin folder has eg2.switches; EMBEDDING_GEMMA2_NO_SWITCH=1 turns it off,
 ///        EMBEDDING_GEMMA2_SWITCH_DIR=<dir> loads a directory instead. Without it attn_sliding.xclbin keeps its own
 ///        context.
-///        (A copy of lfm3_npu/eg2_launch.hpp under its own names: engines do not share inline headers.)
+///        (A copy of lfm3_npu/d1_launch.hpp under its own names: engines do not share inline headers.)
 
 #include <algorithm>
 #include <cstdint>

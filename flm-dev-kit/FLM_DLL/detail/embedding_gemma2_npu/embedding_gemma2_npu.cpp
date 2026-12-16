@@ -38,7 +38,7 @@ using namespace eg2_host;
 namespace {
 
 constexpr int MAX_TOKENS = 8192;
-constexpr uint32_t D = 512, I = 2048, DP = 512, OUT = 768, PLE_CALL = 3072;
+constexpr uint32_t D = 512, I = 2048, DP = 512, OUT_DIM = 768, PLE_CALL = 3072;
 constexpr uint32_t NH = 4, DH_S = 256, NKV_S = 2, DH_G = 512, NKV_G = 1;
 constexpr int WINDOW = 512;
 // attention: scores per call at most S_BUDGET (bf16); sliding layers SLB query blocks of 512 per call, each over
@@ -113,7 +113,7 @@ struct embedding_gemma2_npu::Impl {
         if (cfg_get<uint32_t>(tc, "hidden_size", 0) != D || cfg_get<uint32_t>(tc, "intermediate_size", 0) != I ||
             cfg_get<uint32_t>(tc, "num_attention_heads", 0) != NH || cfg_get<uint32_t>(tc, "num_key_value_heads", 0) != NKV_S ||
             cfg_get<uint32_t>(tc, "head_dim", 0) != DH_S || cfg_get<uint32_t>(tc, "hidden_size_per_layer_input", 0) != DP ||
-            cfg_get<uint32_t>(tc, "embedding_dim", 0) != OUT || cfg_get<int>(tc, "sliding_window", 0) != WINDOW ||
+            cfg_get<uint32_t>(tc, "embedding_dim", 0) != OUT_DIM || cfg_get<int>(tc, "sliding_window", 0) != WINDOW ||
             L * DP % PLE_CALL != 0)
             throw std::runtime_error("embedding_gemma2: unsupported shape");
         const nlohmann::json& types = tc.at("layer_types");
@@ -196,9 +196,9 @@ struct embedding_gemma2_npu::Impl {
             buffer<uint8_t> w;
             load_bfp16(q4nx, w, "model.ple.per_layer_model_projection.weight", (size_t)L * DP, D);
             retile(w_ple, D, L * DP, rows_of(w, D));
-            load_bfp16(q4nx, w, "model.embedding_projection.weight", OUT, D);
-            w_out.resize((size_t)OUT * D);
-            for (uint32_t r = 0; r < OUT; r++)
+            load_bfp16(q4nx, w, "model.embedding_projection.weight", OUT_DIM, D);
+            w_out.resize((size_t)OUT_DIM * D);
+            for (uint32_t r = 0; r < OUT_DIM; r++)
                 for (uint32_t k = 0; k < D; k++)
                     w_out[(size_t)r * D + k] = eg2_acc16::block_value(w.data() + ((size_t)r * D + k) / 8 * 9, k % 8);
         }
@@ -743,9 +743,9 @@ struct embedding_gemma2_npu::Impl {
             for (uint32_t i = 0; i < D; i++) mean[i] += (double)(x[i] * rs * final_norm[i]);
         }
         for (uint32_t i = 0; i < D; i++) t[i] = (float)(mean[i] / n);
-        std::vector<float> out(OUT);
+        std::vector<float> out(OUT_DIM);
         double ss = 0;
-        for (uint32_t o = 0; o < OUT; o++) {
+        for (uint32_t o = 0; o < OUT_DIM; o++) {
             out[o] = dot_f32(&w_out[(size_t)o * D], t.data(), D);
             ss += (double)out[o] * out[o];
         }
@@ -786,4 +786,4 @@ bool embedding_gemma2_npu::has_vision() const { return _impl->vision != nullptr;
 
 bool embedding_gemma2_npu::has_audio() const { return _impl->audio != nullptr; }
 
-int embedding_gemma2_npu::embedding_dim() const { return (int)OUT; }
+int embedding_gemma2_npu::embedding_dim() const { return (int)OUT_DIM; }

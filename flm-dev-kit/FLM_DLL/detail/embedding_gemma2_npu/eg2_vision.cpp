@@ -17,6 +17,7 @@
 #include "eg2_mm_sequence.hpp"
 #include "eg2_rot_pos_emb.hpp"
 #include "eg2_vision_attn_seq.hpp"
+#include "eg2_host.hpp"
 
 namespace eg2_tower {
 
@@ -265,6 +266,7 @@ void EG2_VisionTower::build_position_table(int seq_len_padded){
 
 std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_payload)
 {
+    eg2_host::stage_timer prof;   // EMBEDDING_GEMMA2_PROFILE=1: per-stage ms of this image batch
     // sanity checkst
     for(int i = 0; i < image_payload.num_images; i++){
         assert( image_payload.image_patch__element_per_patch[i].second  == cfg.GEMMA4E_VISION_HIDDEN_SIZE);
@@ -450,6 +452,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
     patch_embd_weight.sync_to_device();
     FLM_OVERRIDE(vision_patch_embed, patch_embedding_app(patch_emb_input,patch_embd_weight, patch_emb_output  ));
     patch_emb_output.sync_from_device();
+    prof.tick("patch");
 
     {
         // now the _position_embeddings
@@ -506,6 +509,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         sin_emb
     );
 
+    prof.tick("pos_rope");
     residual_buffer.resize((size_t)seq_len_padded * Padded_GEMMA4E_VISION_HIDDEN_SIZE);
     memset(residual_buffer.data(), 0, residual_buffer.size() * sizeof(bf16));
     //TODO: FIXME:
@@ -551,7 +555,9 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         ), layer_idx);
 
         q_projection_input.sync_to_device();
+        prof.tick("host");
         this->q_proj_weight[layer_idx].sync_to_device();
+        prof.tick("wsync");
         q_proj_run.start();
 
         if (kNoVisionCache || this->proj_seq_len_built[1][layer_idx] != (int)seq_len_padded) {
@@ -578,7 +584,9 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         q_projection_output.sync_from_device();
 
         k_projection_input.sync_to_device();
+        prof.tick("host");
         this->k_proj_weight[layer_idx].sync_to_device();
+        prof.tick("wsync");
         auto k_proj_run = FLM_OVERRIDE(vision_k_proj, this->k_proj_apps[layer_idx].create_run(
             k_projection_input, k_proj_weight[layer_idx], k_projection_output
         ), layer_idx);
@@ -605,10 +613,13 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
             v_projection_input.sync_to_device();
 
         flm::npu::wait_for_completion(k_proj_run, "Gemma4 vision K projection");
+        prof.tick("npu_qk");
         k_projection_output.sync_from_device();
 
         v_projection_input.sync_to_device();
+        prof.tick("host");
         this->v_proj_weight[layer_idx].sync_to_device();
+        prof.tick("wsync");
         auto v_proj_run = FLM_OVERRIDE(vision_v_proj, this->v_proj_apps[layer_idx].create_run(
             v_projection_input, v_proj_weight[layer_idx], v_projection_output
         ), layer_idx);
@@ -639,6 +650,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
             k_projection_output.sync_to_device();
 
         flm::npu::wait_for_completion(v_proj_run, "Gemma4 vision V projection");
+        prof.tick("npu_v");
         v_projection_output.sync_from_device();
 
         // apply norm for v
@@ -675,6 +687,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         this->proj_seq_len_built[3][layer_idx] = (int)seq_len_padded; }
 
         flm::npu::wait_for_completion(attention_run, "Gemma4 vision attention");
+        prof.tick("npu_attn");
         attention_output.sync_from_device();
 
         if (use_clips) {
@@ -683,9 +696,12 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         }
 
         attention_output.sync_to_device();
+        prof.tick("host");
         this->o_proj_weight[layer_idx].sync_to_device();
+        prof.tick("wsync");
         FLM_OVERRIDE(vision_o_proj, this->o_proj_apps[layer_idx](attention_output, this->o_proj_weight[layer_idx], o_projection_output ), layer_idx);
         o_projection_output.sync_from_device();
+        prof.tick("npu_o");
 
         simd_rms_norm(
             o_projection_output.data(),
@@ -736,7 +752,9 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         this->proj_seq_len_built[4][layer_idx] = (int)seq_len_padded; }
 
         gate_input.sync_to_device();
+        prof.tick("host");
         this->gate_proj_weight[layer_idx].sync_to_device();
+        prof.tick("wsync");
         auto gate_proj_run = FLM_OVERRIDE(vision_gate_proj, this->gate_proj_apps[layer_idx].create_run(
             gate_input, gate_proj_weight[layer_idx], gate_output
         ), layer_idx);
@@ -762,10 +780,13 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         this->proj_seq_len_built[5][layer_idx] = (int)seq_len_padded; }
 
         flm::npu::wait_for_completion(gate_proj_run, "Gemma4 vision gate projection");
+        prof.tick("npu_gate");
         gate_output.sync_from_device();
 
         up_input.sync_to_device();
+        prof.tick("host");
         this->up_proj_weight[layer_idx].sync_to_device();
+        prof.tick("wsync");
         auto up_proj_run = FLM_OVERRIDE(vision_up_proj, this->up_proj_apps[layer_idx].create_run(
             up_input, up_proj_weight[layer_idx], up_output
         ), layer_idx);
@@ -788,6 +809,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         this->proj_seq_len_built[6][layer_idx] = (int)seq_len_padded; }
 
         flm::npu::wait_for_completion(up_proj_run, "Gemma4 vision up projection");
+        prof.tick("npu_up");
         up_output.sync_from_device();
 
         simd_mul(
@@ -803,9 +825,12 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         }
 
         gate_output.sync_to_device();
+        prof.tick("host");
         this->down_proj_weight[layer_idx].sync_to_device();
+        prof.tick("wsync");
         FLM_OVERRIDE(vision_down_proj, this->down_proj_apps[layer_idx](gate_output, this->down_proj_weight[layer_idx], down_output), layer_idx);
         down_output.sync_from_device();
+        prof.tick("npu_down");
 
         simd_rms_norm(
             down_output.data(),
@@ -845,6 +870,7 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
 
     // // debug, print all the content in seq_len_per_image
 
+    prof.tick("host");
     // the vision pooler stage
     std::vector<int> k_per_image;
     std::vector<int> k_squared_per_image;
@@ -968,6 +994,8 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
     this->vision_to_language_input_projection_weight.sync_to_device();
     FLM_OVERRIDE(vision_to_language_proj, this->vision_to_language_input_projection_app(language_embed_input, this->vision_to_language_input_projection_weight, language_embed_output));
     language_embed_output.sync_from_device();
+    prof.tick("pool_proj");
+    prof.print(image_payload.num_images, seq_len);
 
     ///TODO: consider change the output type interface
     std::vector<bf16> final_res(padded_vision_output_token_size *cfg.GEMMA4E_VISION_IMAGE_OUTPUT_SIZE );

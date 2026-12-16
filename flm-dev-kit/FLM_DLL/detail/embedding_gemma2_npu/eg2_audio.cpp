@@ -26,17 +26,18 @@
 
 #include "eg2_audio_attention.hpp"
 #include "eg2_conv1d_seq.hpp"
+#include "eg2_host.hpp"
 #include "utils/utils.hpp"
 #include <numbers>
 
 namespace eg2_tower {
 // #define DEBUG_PRINT_ENCODE_ERROR_METRICS 1
 
-// The conv module's 5-tap depthwise convolution runs on the NPU (audio_conv1d.xclbin) by default. FLM_EG2_CPU_CONV1D=1 runs it on the CPU
-// instead (plain fp32 accumulation, 54-62 ms less time to first token per clip from two fewer NPU program switches per layer, transcripts within
-// noise of the NPU kernel's); audio_conv1d.xclbin's hardware context is then not registered.
+// The conv module's 5-tap depthwise convolution runs on the CPU (plain fp32 accumulation) by default: on the NPU (audio_conv1d.xclbin) every
+// layer pays two program switches, 82 -> 22 ms per 30 s clip for the conv modules, tower output cosine unchanged (0.99898 vs 0.99887 against
+// the reference). FLM_EG2_NPU_CONV1D=1 runs it on the NPU; otherwise audio_conv1d.xclbin's hardware context is not registered.
 static bool use_npu_conv1d() {
-    static const bool v = []{ const char* e = std::getenv("FLM_EG2_CPU_CONV1D"); return !(e && e[0] == '1'); }();
+    static const bool v = []{ const char* e = std::getenv("FLM_EG2_NPU_CONV1D"); return e && e[0] == '1'; }();
     return v;
 }
 
@@ -213,7 +214,7 @@ generate_mm_sequence<bf16, bf16>(
 
     // compare with error metrics
 
-    // conv1d: a depthwise causal convolution with 5 taps, on the NPU kernel unless FLM_EG2_CPU_CONV1D=1 (see use_npu_conv1d).
+    // conv1d: a depthwise causal convolution with 5 taps, on the CPU unless FLM_EG2_NPU_CONV1D=1 (see use_npu_conv1d).
     const bool npu_conv1d = use_npu_conv1d();
     for(int i = 0, seq_len_offset = 0; i < num_audios; i++){
 
@@ -866,6 +867,7 @@ void EG2_AudioTower::init_weights(SafeTensors &q4nx){
 }
 
 std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payload){
+    eg2_host::stage_timer prof;   // EMBEDDING_GEMMA2_PROFILE=1: per-stage ms of this audio batch
 
     /*
     // compare the weights
@@ -934,6 +936,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
 
         */
 
+    prof.tick("ss_c0");
     // now, perform the reorder with layernorm
     // Python reference does: act(norm(hidden_states.permute(0,2,3,1)).permute(0,3,1,2))
     // Instead of permuting NCHW→NHWC, norming, permuting back, we apply LayerNorm
@@ -960,6 +963,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
         audio_bin_after_conv, cfg.Gemma4e_Audio_conv2d_Padding,
         cfg.Gemma4E_Audio_conv2d_kernel_size, cfg.Gemma4E_Audio_conv2d_Stride
     );
+    prof.tick("ss_conv0");
     std::vector<int> audio_frames_after_conv2d_1( audio_payload.num_audios);
     std::vector<std::vector<bf16>> subSample_conv_layer_1_res( audio_payload.num_audios);
     {
@@ -1019,6 +1023,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
     // the reorder output to audio_embedding_projection_input, which is [num_audio, seq_len_per_audio, Padded_Gemma4E_Audio_Multimodal_Output_SIZE  ]
     // NOTE: Padded_Gemma4E_Audio_Multimodal_Output_SIZE>= audio_bin_after_conv_1*cfg.Gemma4E_Audio_subsampling_conv_channels_1 == Gemma4E_Audio_HIDDEN_SIZE
 
+    prof.tick("ss_conv1");
     std::vector<int> seq_len_per_audio(audio_payload.num_audios);
     std::vector<int> start_seq_len_index_per_audio(audio_payload.num_audios);
     int seq_len = 0;
@@ -1044,6 +1049,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
     assert(cfg.Gemma4E_Audio_subsampling_conv_channels_0/4 * cfg.Gemma4E_Audio_subsampling_conv_channels_1 ==
     cfg.Gemma4E_Audio_HIDDEN_SIZE);
 
+    prof.tick("ss_misc");
     buffer<bf16> audio_embedding_projection_input = this->sub_sampleConvProjection_app.create_bo_buffer<bf16>(
         (size_t)seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE
     );
@@ -1230,6 +1236,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
     );
     audio_to_language_project_output.sync_to_device();
     assert(cfg.Gemma4E_Audio_language_projection_output_size % MM_tile_N == 0);
+    prof.tick("ss_bo_alloc");
 
     {
         generate_mm_sequence<bf16, bf16>(
@@ -1302,10 +1309,12 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
     std::cout << "Padded_GEMMA4E_Audio_HIDDEN_SIZE : " << this->Padded_GEMMA4E_Audio_HIDDEN_SIZE << std::endl;
     )
 
+    prof.tick("ss_reorder");
     audio_embedding_projection_input.sync_to_device();
     this->audio_embedding_projection_weight.sync_to_device();
     FLM_OVERRIDE(audio_sub_sample_proj, sub_sampleConvProjection_app( audio_embedding_projection_input, audio_embedding_projection_weight, audio_embedding_projection_output));
     audio_embedding_projection_output.sync_from_device();
+    prof.tick("ss_proj");
 
     std::vector<bf16> position_embedding(13 *cfg.Gemma4E_Audio_HIDDEN_SIZE );
     generate_gemma4_audio_rotary_pos_emb(
@@ -1343,6 +1352,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
         );
     }
 
+    prof.tick("subsample");
     hidden_state.resize((size_t)seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, 0.0f);
     residual.resize((size_t)seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, 0.0f);
 
@@ -1362,6 +1372,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
             audio_ffn_down_output_min[layer_id], audio_ffn_down_output_max[layer_id]
 
         );
+        prof.tick("ffn1");
 
         memcpy(residual.data(), hidden_state.data(), (size_t)seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
 
@@ -1524,6 +1535,7 @@ generate_mm_sequence<bf16, bf16>(
         });
         flm::npu::wait_for_completion(v_proj_run, "Gemma4 audio V projection");
         v_proj_output.sync_from_device();
+        prof.tick("qkv");
 
         // now, compare q, k, v with
 
@@ -1556,6 +1568,7 @@ generate_mm_sequence<bf16, bf16>(
             cfg.Gemma4E_Audio_attention_softcap,
             -1e9f   // invalid_logits_value
         );
+        prof.tick("attn_cpu");
 
         // o_proj
         simd_clamp(
@@ -1568,6 +1581,7 @@ generate_mm_sequence<bf16, bf16>(
         this->audio_attn_o_weight[layer_id].sync_to_device();
         FLM_OVERRIDE(audio_o_proj, o_proj_app_cur(o_output_proj_input, this->audio_attn_o_weight[layer_id], o_output_proj_output), layer_id);
         o_output_proj_output.sync_from_device();
+        prof.tick("o");
 
         simd_rms_norm(
             o_output_proj_output.data(),
@@ -1597,6 +1611,7 @@ generate_mm_sequence<bf16, bf16>(
             this->audio_conv_pw2_output_min[layer_id], this->audio_conv_pw2_output_max[layer_id],
             (int)audio_payload.num_audios
         );
+        prof.tick("conv");
 
         ffn_layer(
 
@@ -1612,6 +1627,7 @@ generate_mm_sequence<bf16, bf16>(
             audio_ffn_down_1_output_min[layer_id], audio_ffn_down_1_output_max[layer_id]
 
         );
+        prof.tick("ffn2");
 
         simd_rms_norm(
             hidden_state.data(), norm2_weight[layer_id].data(), hidden_state.data(),
@@ -1620,6 +1636,7 @@ generate_mm_sequence<bf16, bf16>(
         );
     }
 
+    prof.tick("host");
     memcpy(audio_pre_encode_input.data(), hidden_state.data(),
         (size_t)seq_len* this->Padded_GEMMA4E_Audio_HIDDEN_SIZE* sizeof(bf16)
     );
@@ -1642,6 +1659,8 @@ generate_mm_sequence<bf16, bf16>(
     FLM_OVERRIDE(audio_to_language_proj, audio_to_language_proj_app(audio_to_language_project_input, this->audio_to_language_projection_weight, audio_to_language_project_output));
     audio_to_language_project_output.sync_from_device();
 
+    prof.tick("out_proj");
+    prof.print(audio_payload.num_audios, seq_len);
     this->last_seq_len_per_audio = seq_len_per_audio;
     this->last_start_per_audio = start_seq_len_index_per_audio;
     std::vector<bf16> output(audio_to_language_project_output.size());
