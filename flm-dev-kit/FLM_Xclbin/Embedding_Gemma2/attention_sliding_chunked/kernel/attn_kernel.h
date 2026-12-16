@@ -123,11 +123,12 @@ void _attn_qk_bfp16(bf16 *__restrict pS, const bfp16ebs8 *__restrict pQ, const b
     ACC C10(aie::zeros<bf16, 64>());
     ACC C11(aie::zeros<bf16, 64>());
 
+#pragma clang loop unroll(full)
     for (int part = 0; part < 2; part++){
     aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sK(part ? pK1 : pK0);
-    // two k steps per iteration: Peano emits 8 MMULs in 10 bundles this way (4 in 8 for one step)
-    for (unsigned i = 0; i < dh / 16; i += 2)
-    chess_prepare_for_pipelining chess_loop_range(dh / 32, dh / 32) {
+    // straight-line code: the short pipelined loop spent ~40% of the call in its prologue / epilogue
+#pragma clang loop unroll(full)
+    for (unsigned i = 0; i < dh / 16; i += 2) {
         aie::block_vector<bfp16ebs8, 64> Q0a = sQ.pop();
         aie::block_vector<bfp16ebs8, 64> Q1a = sQ.pop();
         aie::block_vector<bfp16ebs8, 64> K0a = sK.pop();
@@ -208,6 +209,7 @@ void _attn_pv_pair(float *__restrict y, const bfp16ebs8 *__restrict pb, const bf
         ACC Y11(aie::load_v<size_C>(pY2 + size_C));
         aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sV(v);
         aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sP((const bfp16ebs8*)((const uint8_t*)pb + hh * 2304));
+#pragma clang loop unroll_count(2)
         for (int kt = 0; kt < 8; kt++)
         chess_prepare_for_pipelining chess_loop_range(8, 8) {
             aie::block_vector<bfp16ebs8, 64> V00 = sV.pop();
