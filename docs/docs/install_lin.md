@@ -250,7 +250,7 @@ What the text-only build leaves out:
 - the speech-to-text models Whisper (`whisper-v3:turbo`, `whisper:medium`), Qwen3-ASR (`r2t2`), Cohere Transcribe (`cohere-transcribe2:nano`) and Parakeet-TDT (`parakeet-tdt-v2:0.6b`, `parakeet-tdt-v3:0.6b`): their code, their engine libraries (`libwhisper_npu.so`, `libqwen3_asr_npu.so`, `libcohere_asr_npu.so`, `libparakeet_tdt_npu.so`) and their NPU kernels are not installed
 - loading FFmpeg at run time for video input (`FLM_VIDEO_FFMPEG` is forced `OFF`): flm never opens libavformat or libavcodec
 
-What still works: every text model, image input, embeddings, and the d3 decision models (frame lists; encoded videos are refused). Gemma 4 and Nemotron 3.5 Bolt keep text and image input and lose only audio input.
+What still works: every text model, image input, embeddings, and the d3 decision models (frame lists; encoded videos are refused). Gemma 4, Nemotron 3.5 Bolt and EmbeddingGemma 2 (`embed-gemma2:740m`) keep text and image input and lose only audio input.
 
 How a text-only build answers audio requests:
 

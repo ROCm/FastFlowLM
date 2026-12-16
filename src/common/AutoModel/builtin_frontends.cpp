@@ -37,6 +37,7 @@
 #include "AutoModel/modeling_template_chat.hpp"
 
 #include "AutoEmbeddingModel/modeling_gemma_embedding.hpp"
+#include "AutoEmbeddingModel/modeling_embedding_gemma2.hpp"
 
 #include "device_runtime.hpp"
 
@@ -70,6 +71,9 @@ FrontendPtr own_frontend(std::unique_ptr<AutoModel> frontend) {
 void register_builtin_frontends(FrontendRegistry& registry) {
     registry.register_embedding("embed-gemma", [](void* device) {
         return std::make_unique<Gemma_Embedding>(static_cast<flm_rt::device*>(device));
+    });
+    registry.register_embedding("embed-gemma2", [](void* device) {
+        return std::make_unique<EmbeddingGemma2>(static_cast<flm_rt::device*>(device));
     });
     Register<Llama3>(registry, "llama3");
     Register<DeepSeek_r1_8b>(registry, "deepseek-r1");

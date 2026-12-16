@@ -45,7 +45,8 @@
 //                  {"kind": "rerun", "app": "vadd", "name": "again", "sequence": "vadd_big"} ] }
 // "transport": "ctrlpkt" (the default when the key is missing) or "txn"; with
 // ctrlpkt an optional
-//   "ctrlpkt": {"memtile_data": false, "starts_by_packet": true, "check": true, "rewrite_lanes": true}
+//   "ctrlpkt": {"memtile_data": false, "starts_by_packet": true, "check": true, "rewrite_lanes": true,
+//               "lean_reset": false}
 //
 //===----------------------------------------------------------------------===//
 
@@ -87,6 +88,11 @@ struct CtrlPktOptions {
   /// the lane's mux bit), not only those prev left at other values: a lane
   /// another hw_context's switch took away then cannot hang the kernel.
   bool rewrite_lanes = true;
+  /// The reset part writes fewer and cheaper TXN ops (reset.hpp write_reset):
+  /// plain writes for the core hold and the DMA reset bit, and run's Ctrl
+  /// values instead of 0, which the load then skips (~18 us less command
+  /// processor time per warm switch of an 8-column floorplan).
+  bool lean_reset = false;
 };
 
 struct WarmOptions {
@@ -236,12 +242,14 @@ inline ConfigList config_from_json(const std::string &text) {
   if (root.contains("ctrlpkt")) {
     const json &o = root["ctrlpkt"];
     for (const auto &[key, value] : o.items())
-      if (key != "memtile_data" && key != "starts_by_packet" && key != "check" && key != "rewrite_lanes")
+      if (key != "memtile_data" && key != "starts_by_packet" && key != "check" && key != "rewrite_lanes" &&
+          key != "lean_reset")
         throw std::invalid_argument("ctrlpkt has no '" + key + "'");
     out.ctrlpkt.memtile_data = o.value("memtile_data", false);
     out.ctrlpkt.starts_by_packet = o.value("starts_by_packet", true);
     out.ctrlpkt.check = o.value("check", true);
     out.ctrlpkt.rewrite_lanes = o.value("rewrite_lanes", true);
+    out.ctrlpkt.lean_reset = o.value("lean_reset", false);
   }
   for (const json &e : root.at("configs")) {
     const std::string kind = e.at("kind").get<std::string>();
@@ -282,7 +290,8 @@ inline std::string config_to_json(const ConfigList &list) {
     root["ctrlpkt"] = {{"memtile_data", list.ctrlpkt.memtile_data},
                        {"starts_by_packet", list.ctrlpkt.starts_by_packet},
                        {"check", list.ctrlpkt.check},
-                       {"rewrite_lanes", list.ctrlpkt.rewrite_lanes}};
+                       {"rewrite_lanes", list.ctrlpkt.rewrite_lanes},
+                       {"lean_reset", list.ctrlpkt.lean_reset}};
   for (const Config &c : list.configs) {
     json e = {{"kind", kind_name(c.kind())}, {"name", c.name}};
     if (!c.app().empty())

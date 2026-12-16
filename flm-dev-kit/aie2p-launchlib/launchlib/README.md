@@ -295,6 +295,11 @@ free); `Session` passes it, other hosts use `xrt/packets.hpp`. Reset and rerun k
   - `CtrlPktOptions::rewrite_lanes` (default on): warm and program-only kernels write every lane register,
     so a lane another hw_context's switch took away gives wrong data (as with txn), not a hang. Off saves
     ~23 ops per column; then the lane must still be in the array.
+  - `CtrlPktOptions::lean_reset` (default off): reset 1 and 2 as plain writes (`Core_Control` has only the
+    reset and enable bits; reset 4 writes the whole Ctrl), and reset 4 writes run's Ctrl value instead of 0
+    where run sets one (the reset bit is off either way, and the channel stays idle until its Start_Queue
+    push), which the load then skips. ~18 us less command-processor time per warm switch of an 8-column
+    floorplan (~330 ops); the same end state, which the check compares.
 - Words the runtime sequence writes too (an RTP lock) go by TXN after the chains: a packet still in flight
   could land after the sequence's write.
 - A column without a lane, or without enough free shim BDs, loads by TXN writes; so does every column of a
