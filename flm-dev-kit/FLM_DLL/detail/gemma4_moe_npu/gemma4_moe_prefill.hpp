@@ -114,26 +114,42 @@ private:
     /// \brief a dense projection's x in the XB layout (overlay DQ_XB_X), made by the host
     ///        norm that makes x (GEMMA4_MOE_DENSE_XB): the q|k|v's (xbq: the previous
     ///        layer's finish_row) and the dense up_gate's (xbf: _attention_block's FFN
-    ///        input norm), in overlay batch buffer `index`. L rows in one job, or in two
-    ///        from `split` (the q|k|v in parts: its runs' rows); the jobs' padding rows zero.
+    ///        input norm), in overlay batch buffer `index`. L rows in up to three jobs (a
+    ///        projection in parts: its runs' rows); the jobs' padding rows zero.
     struct xb_input {
         int index = 0;
-        int L = 0, split = 0, D = 0;
-        bool ready = false;   // made for the next run
+        int L = 0, D = 0;
+        int jobs = 1, start[4] = {0, 0, 0, 0};   // job j: rows start[j] .. start[j + 1] - 1 (start[jobs] = L)
+        bool ready = false;                       // made for the next run
         buffer<bf16>* b = nullptr;
+        int split() const { return jobs > 1 ? start[1] : 0; }
+        int job(int l) const {
+            int j = 0;
+            while (j + 1 < jobs && l >= start[j + 1]) j++;
+            return j;
+        }
     };
     xb_input xbq, xbf;
+    /// \brief o's x (the attention output) as bfp16 (GEMMA4_MOE_DENSE_XB bit 4), the rows
+    ///        converted so far
+    xb_input xbo;
+    int xbo_done = 0;
     /// \brief XB x for a projection of w (K, N) over L rows: the overlay takes it
     bool _dense_xb(const gemma4_moe_cpu::q4k_matrix& w) const;
     /// \brief the q|k|v split of `layer` the XB rows are laid out for (_attention_block's
     ///        first run's rows), 0: one job
     int _qkv_xb_split(int layer, int L) const;
-    /// \brief in's layout for L rows of D (split: two jobs), its buffer grown; padding rows zeroed
-    void _xb_begin(xb_input& in, int L, int D, int split);
+    /// \brief in's layout for L rows of D (jobs from 0, split and split2 if inside), its buffer
+    ///        grown; padding rows zeroed
+    void _xb_begin(xb_input& in, int L, int D, int split, int split2 = 0);
+    /// \brief the XB layout's jobs from 0, s1 and s2 (0: none) fit the staging rows of L
+    static bool _xb_jobs_fit(int L, int s1, int s2);
     /// \brief row l (D bf16; nullptr: zero) to bfp16 into its place in in's layout
     static void _xb_row(const xb_input& in, int l, const bf16* row);
     /// \brief rows r0 .. r1 - 1 of in flushed (16-row tiles; r1 == L: through the padding)
     void _xb_sync(const xb_input& in, int r0, int r1);
+    /// \brief rows r0 .. r1 - 1 of b (row pitch `pitch`, written by the NPU) seen, into in, flushed
+    void _xb_from(const xb_input& in, buffer<bf16>& b, int pitch, int r0, int r1);
     /// \brief the run (started) of in's job of rows row0 .. row0 + L - 1, y into staging 1 (pitch w.N, glu: w.N / 2)
     flm_rt::run _xb_start(const xb_input& in, int row0, int L, const gemma4_moe_cpu::q4k_matrix& w,
                           gemma4_moe_layer_buffers& buf, int piece);
