@@ -7,10 +7,16 @@
 # Modified by Alfred
 
 include makefiles/common.mk
-MODEL_TYPE ?= final
+MODEL_TYPE ?= bonsai
 HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
-KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE}
+# EXP2=native: the native (approximate) exp2 instead of the polynomial, in build/<MODEL_TYPE>_exp2native
+EXP2 ?= accurate
+ifeq ($(EXP2),native)
+override MODEL_TYPE := $(MODEL_TYPE)_exp2native
+EXTRA_KERNEL_ARGS += -DEXP2_NATIVE
+endif
+KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} ${EXTRA_KERNEL_ARGS}
 IRON_ARGS := ${MODEL_TYPE}
 
 ITERATION ?= 1

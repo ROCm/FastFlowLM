@@ -4,15 +4,16 @@
 #pragma once
 #include "npu_utils/npu_utils.hpp"
 
-// Copy of qwen3_5vl_npu_sequence::gen_mha_engine_seq (kernels_2b path, FLM_DLL/detail/qwen3_5vl_npu), with the
-// engine's members turned into parameters. Keep the two in sync.
-// RTP addresses: after a rebuild, re-read them from build/<MODEL_TYPE>/bitstream/from_iron/*.prj/input_with_addresses.mlir
-static constexpr uint32_t l_begin_mha_address = 64256;
-static constexpr uint32_t l_end_mha_address = 64288;
-static constexpr uint32_t window_size_address = 64320;
+// The run sequence of attn.xclbin (from MiniCPM_V_Q80/gated_attention_prefill_chunked). One pass per kv head: its 4 q
+// heads go to the 4 column pairs, its K / V blocks are broadcast to all 32 cores. The engine copy must match this one.
+// RTP addresses (same on all 32 cores): after a rebuild, re-read them from
+// build/<MODEL_TYPE>/bitstream/from_iron/*.prj/input_with_addresses.mlir
+static constexpr uint32_t l_begin_mha_address = 8960;
+static constexpr uint32_t l_end_mha_address = 43392;
+static constexpr uint32_t window_size_address = 54912;
 
-// q, K and V^T are bfp16 tiles of 16 rows (288 bytes per row of 256): q [head][L_wanted / 16][...] from offset 0 of
-// its buffer, K [kv head][MAX_L / 16][...], then V^T [kv head][MAX_L / 16][...] (gen_mha_bfp16_layout in host.cpp).
+// q, K and V^T are bfp16 tiles (DH * 9 / 8 bytes per row): q [head][L_wanted / 16][...] from offset 0 of its buffer,
+// K [kv head][MAX_L / 16][...], then V^T [kv head][MAX_L / 128][...] (host/pack.hpp). Output: bf16 [L_wanted][Heads * DH].
 void gen_mha_engine_seq(
     npu_sequence* seq,
     const uint32_t L_begin,

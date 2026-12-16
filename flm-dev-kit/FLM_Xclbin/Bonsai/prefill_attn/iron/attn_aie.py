@@ -23,7 +23,7 @@ def flow_arch():
     dev = aie.AIEDevice.npu2
     total_cols = 8
     total_rows = 4
-    d = 256
+    d = 128
     lq = 16
     lk = 16 
     lk_mt = 128
