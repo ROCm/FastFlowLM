@@ -109,13 +109,13 @@ class EG2_AudioTower{
         // padded_requirement zero rows, then its frames) and output
         std::vector<bf16> hidden_state, qb, kb, vb, ob, conv_in, conv_out;
 
+        /// the subsample convolutions with their norms, channels last, into the projection's input rows (frames of clip i
+        /// from row start[i])
+        void subsample(const eg2_audio_payload_t& p, const std::vector<int>& start, bf16* out, int threads);
+        std::vector<float> ss_w0, ss_w1, ss_n0, ss_n1;   // conv0 [kh][kw][C0], conv1 [ic][kh][kw][C1], their norms
+
         // the weights
         buffer<bf16> audio_embedding_projection_weight;
-
-        buffer<bf16> audio_subsample_conv2d_weight_0;
-        buffer<bf16> audio_subsample_conv2d_norm_weight_0;
-        buffer<bf16> audio_subsample_conv2d_weight_1;
-        buffer<bf16> audio_subsample_conv2d_norm_weight_1;
 
         buffer<bf16> audio_pre_encode_weight;
         buffer<bf16> audio_to_language_projection_weight;

@@ -13,21 +13,6 @@
 
 namespace eg2_tower {
 
-void simd_conv2d(
-    const bf16* input,
-    const bf16* kernel,
-    bf16* output,
-    int C_in, int H_in, int W_in,
-    int C_out, int K, int stride, int padding
-);
-void scalar_conv2d(
-    const bf16* input,
-    const bf16* kernel,
-    bf16* output,
-    int C_in, int H_in, int W_in,
-    int C_out, int K, int stride, int padding
-);
-
 void simd_layernorm(
     bf16* input, // shape of [seq_len, D_padded] in row major ordr, but only D is valud
     bf16* output,
@@ -39,7 +24,6 @@ void simd_layernorm(
 );
 
 // NCHW channel-wise operations (acting across C dimension, strided by HW)
-void layernorm_relu_nchw(bf16* data, const bf16* norm_weight, int C, int HW, float eps = 1e-6f);
 void layernorm_gelu_nchw(bf16* data, const bf16* norm_weight, int C, int HW, float eps = 1e-6f);
 void rmsnorm_gelu_nchw(bf16* data, const bf16* norm_weight, int C, int HW, float eps = 1e-6f);
 

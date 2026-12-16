@@ -106,10 +106,6 @@ npu_app& EG2_AudioTower::mm_app(int kind, uint32_t rows) {
 
 void EG2_AudioTower::init_weights(SafeTensors &q4nx){
 
-    q4nx.load_weights(this->audio_subsample_conv2d_weight_0,"model.audio.subsample.conv_layer0.weight");
-    q4nx.load_weights(this->audio_subsample_conv2d_norm_weight_0,"model.audio.subsample.conv_layer0.norm.weight");
-    q4nx.load_weights(this->audio_subsample_conv2d_weight_1,"model.audio.subsample.conv_layer1.weight");
-    q4nx.load_weights(this->audio_subsample_conv2d_norm_weight_1,"model.audio.subsample.conv_layer1.norm.weight");
     {
         buffer<bf16> temp_buffer;
         q4nx.load_weights(temp_buffer, "model.audio.encode_input_projection.weight");
@@ -232,6 +228,153 @@ void EG2_AudioTower::init_weights(SafeTensors &q4nx){
         if (L.per_dim_scale.size() != (size_t)Gemma4E_Audio_attention_head_dim || L.conv_dw.size() != (size_t)cfg.Gemma4E_Audio_conv1d_kernel_size * H)
             throw std::runtime_error("embedding_gemma2: audio per-dim scale / depthwise conv of unexpected size");
     }
+
+    // the subsample convolutions as floats, channels last: conv0 [kh][kw][C0], conv1 [ic][kh][kw][C1]
+    {
+        buffer<bf16> audio_subsample_conv2d_weight_0, audio_subsample_conv2d_norm_weight_0, audio_subsample_conv2d_weight_1,
+                     audio_subsample_conv2d_norm_weight_1;
+        q4nx.load_weights(audio_subsample_conv2d_weight_0, "model.audio.subsample.conv_layer0.weight");
+        q4nx.load_weights(audio_subsample_conv2d_norm_weight_0, "model.audio.subsample.conv_layer0.norm.weight");
+        q4nx.load_weights(audio_subsample_conv2d_weight_1, "model.audio.subsample.conv_layer1.weight");
+        q4nx.load_weights(audio_subsample_conv2d_norm_weight_1, "model.audio.subsample.conv_layer1.norm.weight");
+        const int K = cfg.Gemma4E_Audio_conv2d_kernel_size;
+        const int C0 = cfg.Gemma4E_Audio_subsampling_conv_channels_0, C1 = cfg.Gemma4E_Audio_subsampling_conv_channels_1;
+        if (audio_subsample_conv2d_weight_0.size() != (size_t)C0 * K * K || audio_subsample_conv2d_weight_1.size() != (size_t)C1 * C0 * K * K ||
+            audio_subsample_conv2d_norm_weight_0.size() != (size_t)C0 || audio_subsample_conv2d_norm_weight_1.size() != (size_t)C1)
+            throw std::runtime_error("embedding_gemma2: audio subsample weights of unexpected size");
+        ss_w0.resize((size_t)K * K * C0);
+        for (int c = 0; c < C0; c++)
+            for (int k = 0; k < K * K; k++) ss_w0[(size_t)k * C0 + c] = (float)audio_subsample_conv2d_weight_0[(size_t)c * K * K + k];
+        ss_w1.resize((size_t)C0 * K * K * C1);
+        for (int oc = 0; oc < C1; oc++)
+            for (int ic = 0; ic < C0; ic++)
+                for (int k = 0; k < K * K; k++)
+                    ss_w1[((size_t)ic * K * K + k) * C1 + oc] = (float)audio_subsample_conv2d_weight_1[((size_t)oc * C0 + ic) * K * K + k];
+        ss_n0.assign(C0, 0.0f);
+        ss_n1.assign(C1, 0.0f);
+        for (int c = 0; c < C0; c++) ss_n0[c] = (float)audio_subsample_conv2d_norm_weight_0[c];
+        for (int c = 0; c < C1; c++) ss_n1[c] = (float)audio_subsample_conv2d_norm_weight_1[c];
+    }
+}
+
+namespace {
+// a float rounded to bf16: +0x7FFF (the convolutions' store), to nearest even (the bf16 conversion)
+inline __m512 round_hu(__m512 v) {
+    const __m512i b = _mm512_add_epi32(_mm512_castps_si512(v), _mm512_set1_epi32(0x7FFF));
+    return _mm512_castsi512_ps(_mm512_and_si512(b, _mm512_set1_epi32((int)0xFFFF0000u)));
+}
+inline __m512 round_ne(__m512 v) {
+    __m512i b = _mm512_castps_si512(v);
+    b = _mm512_add_epi32(b, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), _mm512_and_si512(_mm512_srli_epi32(b, 16), _mm512_set1_epi32(1))));
+    return _mm512_castsi512_ps(_mm512_and_si512(b, _mm512_set1_epi32((int)0xFFFF0000u)));
+}
+// LayerNorm (no bias) over the C channels of x, then ReLU, rounded to nearest even
+inline void layernorm_relu(float* x, const float* w, int C, float eps) {
+    __m512 s = _mm512_setzero_ps();
+    for (int c = 0; c < C; c += 16) s = _mm512_add_ps(s, _mm512_loadu_ps(x + c));
+    const float mean = _mm512_reduce_add_ps(s) / C;
+    const __m512 m = _mm512_set1_ps(mean);
+    s = _mm512_setzero_ps();
+    for (int c = 0; c < C; c += 16) {
+        const __m512 d = _mm512_sub_ps(_mm512_loadu_ps(x + c), m);
+        s = _mm512_fmadd_ps(d, d, s);
+    }
+    const __m512 inv = _mm512_set1_ps(1.0f / std::sqrt(_mm512_reduce_add_ps(s) / C + eps));
+    for (int c = 0; c < C; c += 16) {
+        const __m512 y = _mm512_mul_ps(_mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(x + c), m), inv), _mm512_loadu_ps(w + c));
+        _mm512_storeu_ps(x + c, round_ne(_mm512_max_ps(y, _mm512_setzero_ps())));
+    }
+}
+} // namespace
+
+void EG2_AudioTower::subsample(const eg2_audio_payload_t& p, const std::vector<int>& start, bf16* out, int nt) {
+    const int K = cfg.Gemma4E_Audio_conv2d_kernel_size, pad = cfg.Gemma4e_Audio_conv2d_Padding, st = cfg.Gemma4E_Audio_conv2d_Stride;
+    const int C0 = cfg.Gemma4E_Audio_subsampling_conv_channels_0, C1 = cfg.Gemma4E_Audio_subsampling_conv_channels_1;
+    const int W = p.mel_spectrogram_bins_per_audio[0];
+    auto co = [&](int x) { return (x + 2 * pad - K) / st + 1; };
+    const int W0 = co(W), W1 = co(W0);
+    if (C0 % 16 || C1 % 16 || C0 > 256 || C1 > 64 || (size_t)W1 * C1 != H)
+        throw std::runtime_error("embedding_gemma2: unsupported audio subsample shape");
+    constexpr int BAND = 4;                    // conv1 rows per task
+    constexpr int OW = 4;                      // conv1 columns per accumulator set
+    const int R0 = (BAND - 1) * st + K;        // conv0 rows a band reads
+    const int WP = W0 + 2 * pad + K;           // a conv0 row: column iw at iw + pad, zero columns around it
+    std::vector<int> task0(p.num_audios + 1, 0);
+    for (int i = 0; i < p.num_audios; i++) task0[i + 1] = task0[i] + (co(co(p.mel_spectrogram_frames_per_audio[i])) + BAND - 1) / BAND;
+    const float eps = 1e-6f;
+
+    #pragma omp parallel num_threads(nt)
+    {
+        std::vector<float> b0((size_t)R0 * WP * C0, 0.0f);   // the band's conv0 rows, normed: [row][pad + column][C0]
+        std::vector<float> y((size_t)OW * C1);
+        #pragma omp for schedule(dynamic, 1)
+        for (int t = 0; t < task0.back(); t++) {
+            const int i = (int)(std::upper_bound(task0.begin(), task0.end(), t) - task0.begin()) - 1;
+            const int T = p.mel_spectrogram_frames_per_audio[i], H0 = co(T), H1 = co(H0);
+            const bf16* mel = p.mel_spectrograms[i].data();
+            const int oh0 = (t - task0[i]) * BAND, oh1 = std::min(H1, oh0 + BAND);
+            const int r0 = oh0 * st - pad, nr = (oh1 - oh0 - 1) * st + K;
+
+            // conv0 (one input channel) and its norm, rows r0 .. r0 + nr inside the output
+            for (int r = 0; r < nr; r++) {
+                const int h0 = r0 + r;
+                if (h0 < 0 || h0 >= H0) continue;
+                for (int w = 0; w < W0; w++) {
+                    __m512 acc[16];
+                    for (int v = 0; v < C0 / 16; v++) acc[v] = _mm512_setzero_ps();
+                    for (int kh = 0; kh < K; kh++) {
+                        const int ih = h0 * st - pad + kh;
+                        if (ih < 0 || ih >= T) continue;
+                        for (int kw = 0; kw < K; kw++) {
+                            const int iw = w * st - pad + kw;
+                            const __m512 x = _mm512_set1_ps(iw >= 0 && iw < W ? (float)mel[(size_t)ih * W + iw] : 0.0f);
+                            const float* wk = &ss_w0[(size_t)(kh * K + kw) * C0];
+                            for (int v = 0; v < C0 / 16; v++) acc[v] = _mm512_fmadd_ps(x, _mm512_loadu_ps(wk + 16 * v), acc[v]);
+                        }
+                    }
+                    float* o = &b0[((size_t)r * WP + pad + w) * C0];
+                    for (int v = 0; v < C0 / 16; v++) _mm512_storeu_ps(o + 16 * v, round_hu(acc[v]));
+                    layernorm_relu(o, ss_n0.data(), C0, eps);
+                }
+            }
+
+            // conv1 and its norm, OW output columns at a time, into the projection's input rows
+            for (int oh = oh0; oh < oh1; oh++) {
+                for (int ow = 0; ow < W1; ow += OW) {
+                    const int nb = std::min(OW, W1 - ow);
+                    __m512 acc[OW][4];
+                    for (int j = 0; j < OW; j++)
+                        for (int v = 0; v < C1 / 16; v++) acc[j][v] = _mm512_setzero_ps();
+                    for (int ic = 0; ic < C0; ic++) {
+                        for (int kh = 0; kh < K; kh++) {
+                            const int h0 = oh * st - pad + kh;
+                            if (h0 < 0 || h0 >= H0) continue;
+                            const float* row = &b0[(size_t)(h0 - r0) * WP * C0 + ic];
+                            for (int kw = 0; kw < K; kw++) {
+                                const float* wk = &ss_w1[((size_t)(ic * K + kh) * K + kw) * C1];
+                                const __m512 w_0 = _mm512_loadu_ps(wk), w_1 = C1 > 16 ? _mm512_loadu_ps(wk + 16) : w_0;
+                                for (int j = 0; j < nb; j++) {
+                                    const __m512 x = _mm512_set1_ps(row[(size_t)((ow + j) * st + kw) * C0]);   // column (ow + j) st - pad + kw
+                                    acc[j][0] = _mm512_fmadd_ps(x, w_0, acc[j][0]);
+                                    if (C1 > 16) acc[j][1] = _mm512_fmadd_ps(x, w_1, acc[j][1]);
+                                    for (int v = 2; v < C1 / 16; v++) acc[j][v] = _mm512_fmadd_ps(x, _mm512_loadu_ps(wk + 16 * v), acc[j][v]);
+                                }
+                            }
+                        }
+                    }
+                    bf16* dst = out + (size_t)(start[i] + oh) * H + (size_t)ow * C1;
+                    for (int j = 0; j < nb; j++) {
+                        float* yj = &y[(size_t)j * C1];
+                        for (int v = 0; v < C1 / 16; v++) _mm512_storeu_ps(yj + 16 * v, round_hu(acc[j][v]));
+                        layernorm_relu(yj, ss_n1.data(), C1, eps);
+                        for (int v = 0; v < C1 / 16; v++)
+                            _mm256_storeu_si256((__m256i*)(dst + (size_t)j * C1 + 16 * v),
+                                                _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_castps_si512(_mm512_loadu_ps(yj + 16 * v)), 16)));
+                    }
+                }
+            }
+        }
+    }
 }
 
 std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payload){
@@ -256,194 +399,28 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
             return (h_in + 2 * padding - k) / stride + 1;
         };
 
-    std::vector<std::vector<bf16>> subSample_conv_layer_0_res( audio_payload.num_audios);
-    //does the first SubSample convlution operation
-    int audio_bin_after_conv = calc_conv2d_out(
-        initial_audio_bins, cfg.Gemma4e_Audio_conv2d_Padding,
-        cfg.Gemma4E_Audio_conv2d_kernel_size, cfg.Gemma4E_Audio_conv2d_Stride
-    );
-    std::vector<int> audio_frames_after_conv2d_0(audio_payload.num_audios);
-
-    {
-
-        for(int i = 0; i <audio_payload.num_audios; i++){
-            audio_frames_after_conv2d_0[i] = calc_conv2d_out(
-                audio_payload.mel_spectrogram_frames_per_audio[i], cfg.Gemma4e_Audio_conv2d_Padding,
-                cfg.Gemma4E_Audio_conv2d_kernel_size, cfg.Gemma4E_Audio_conv2d_Stride
-            );
-            std::vector<bf16> conv_out(
-                (size_t)cfg.Gemma4E_Audio_subsampling_conv_channels_0 * audio_frames_after_conv2d_0[i] * audio_bin_after_conv
-            );
-            simd_conv2d(
-                audio_payload.mel_spectrograms[i].data(),
-                this->audio_subsample_conv2d_weight_0.data(),
-                conv_out.data(),
-                1,
-                audio_payload.mel_spectrogram_frames_per_audio[i], audio_payload.mel_spectrogram_bins_per_audio[i],
-                cfg.Gemma4E_Audio_subsampling_conv_channels_0,
-                cfg.Gemma4E_Audio_conv2d_kernel_size,
-                cfg.Gemma4E_Audio_conv2d_Stride,
-                cfg.Gemma4e_Audio_conv2d_Padding
-
-            );
-            // scalar_conv2d(
-            //     audio_payload.mel_spectrograms[i].data(),
-            //     this->audio_subsample_conv2d_weight_0.data(),
-            //     conv_out.data(),
-            //     1,
-            //     audio_payload.mel_spectrogram_frames_per_audio[i], audio_payload.mel_spectrogram_bins_per_audio[i],
-            //     cfg.Gemma4E_Audio_subsampling_conv_channels_0,
-            //     cfg.Gemma4E_Audio_conv2d_kernel_size,
-            //     cfg.Gemma4E_Audio_conv2d_Stride,
-            //     cfg.Gemma4e_Audio_conv2d_Padding
-            // );
-            subSample_conv_layer_0_res[i] = std::move(conv_out);
-        }
-
-        /*
-
-        */
-
-    prof.tick("ss_c0");
-    // now, perform the reorder with layernorm
-    // Python reference does: act(norm(hidden_states.permute(0,2,3,1)).permute(0,3,1,2))
-    // Instead of permuting NCHW→NHWC, norming, permuting back, we apply LayerNorm
-    // directly over the channel dimension (stride = H*W) in NCHW layout, then ReLU.
-
-        for(int i = 0; i < audio_payload.num_audios; i++){
-            int H = audio_frames_after_conv2d_0[i];
-            int W = audio_bin_after_conv;
-            int HW = H * W;
-            bf16* data = subSample_conv_layer_0_res[i].data();
-
-            // LayerNorm over C channels at each (h,w), then ReLU, all in NCHW layout
-            layernorm_relu_nchw(data, this->audio_subsample_conv2d_norm_weight_0.data(),
-            cfg.Gemma4E_Audio_subsampling_conv_channels_0,HW, 1e-6f);
-        }
-
-    }
-
-    //subSample_conv_layer_0_res is [num_audio, cfg.Gemma4E_Audio_subsampling_conv_channels_0,
-    //    audio_frames_after_conv2d_0[i], audio_bin_after_conv ]
-
-    // now, the second subSample_conv_layer_1
-    int audio_bin_after_conv_1 = calc_conv2d_out(
-        audio_bin_after_conv, cfg.Gemma4e_Audio_conv2d_Padding,
-        cfg.Gemma4E_Audio_conv2d_kernel_size, cfg.Gemma4E_Audio_conv2d_Stride
-    );
-    prof.tick("ss_conv0");
-    std::vector<int> audio_frames_after_conv2d_1( audio_payload.num_audios);
-    std::vector<std::vector<bf16>> subSample_conv_layer_1_res( audio_payload.num_audios);
-    {
-
-        for(int i = 0; i < audio_payload.num_audios; i++){
-            audio_frames_after_conv2d_1[i] = calc_conv2d_out(
-                audio_frames_after_conv2d_0[i], cfg.Gemma4e_Audio_conv2d_Padding,
-                cfg.Gemma4E_Audio_conv2d_kernel_size, cfg.Gemma4E_Audio_conv2d_Stride
-            );
-
-            std::vector<bf16> conv_out(
-                (size_t)cfg.Gemma4E_Audio_subsampling_conv_channels_1 * audio_frames_after_conv2d_1[i] * audio_bin_after_conv_1
-            );
-            simd_conv2d(
-                subSample_conv_layer_0_res[i].data(),
-                this->audio_subsample_conv2d_weight_1.data(),
-                conv_out.data(),
-                cfg.Gemma4E_Audio_subsampling_conv_channels_0,
-                audio_frames_after_conv2d_0[i], audio_bin_after_conv,
-                cfg.Gemma4E_Audio_subsampling_conv_channels_1,
-                cfg.Gemma4E_Audio_conv2d_kernel_size,
-                cfg.Gemma4E_Audio_conv2d_Stride,
-                cfg.Gemma4e_Audio_conv2d_Padding
-            );
-
-            // scalar_conv2d(
-            //     subSample_conv_layer_0_res[i].data(),
-            //     this->audio_subsample_conv2d_weight_1.data(),
-            //     conv_out.data(),
-            //     cfg.Gemma4E_Audio_subsampling_conv_channels_0,
-            //     audio_frames_after_conv2d_0[i], audio_bin_after_conv,
-            //     cfg.Gemma4E_Audio_subsampling_conv_channels_1,
-            //     cfg.Gemma4E_Audio_conv2d_kernel_size,
-            //     cfg.Gemma4E_Audio_conv2d_Stride,
-            //     cfg.Gemma4e_Audio_conv2d_Padding
-            // );
-            subSample_conv_layer_1_res[i] = std::move(conv_out);
-        }
-
-        for(int i = 0; i < audio_payload.num_audios; i++){
-            int H = audio_frames_after_conv2d_1[i];
-            int W = audio_bin_after_conv_1;
-            int HW = H * W;
-            bf16* data = subSample_conv_layer_1_res[i].data();
-
-            // LayerNorm over C channels at each (h,w), then ReLU, all in NCHW layout
-            layernorm_relu_nchw(data, this->audio_subsample_conv2d_norm_weight_1.data(),
-            cfg.Gemma4E_Audio_subsampling_conv_channels_1,HW, 1e-6f);
-        }
-    }
-
-    // now, subSample_conv_layer_1_res is shape of [ num_audio, cfg.Gemma4E_Audio_subsampling_conv_channels_1, audio_frames_after_conv2d_1[i], audio_bin_after_conv_1 ]
-
-    // reorder subSample_conv_layer_1_res.permute(0, 2, 3, 1).contiguous().reshape(batch_size, seq_len, -1)
-    // aka seq_len = audio_frames_after_conv2d_1[i]
-    // the hidden_Size is   audio_bin_after_conv_1 *cfg.Gemma4E_Audio_subsampling_conv_channels_1
-    // the reorder output to audio_embedding_projection_input, which is [num_audio, seq_len_per_audio, Padded_Gemma4E_Audio_Multimodal_Output_SIZE  ]
-    // NOTE: Padded_Gemma4E_Audio_Multimodal_Output_SIZE>= audio_bin_after_conv_1*cfg.Gemma4E_Audio_subsampling_conv_channels_1 == Gemma4E_Audio_HIDDEN_SIZE
-
-    prof.tick("ss_conv1");
-    std::vector<int> seq_len_per_audio(audio_payload.num_audios);
-    std::vector<int> start_seq_len_index_per_audio(audio_payload.num_audios);
+    // frames after the two stride-2 convolutions, per clip
+    const int NA = audio_payload.num_audios, nt = eg2_host::host_threads();
+    std::vector<int> seq_len_per_audio(NA), start_seq_len_index_per_audio(NA);
     int seq_len = 0;
-    int seq_len_of_last_audio = 0;
-
-    for(int i = 0; i < audio_payload.num_audios; i++){
-        seq_len_per_audio[i] = audio_frames_after_conv2d_1[i] ;
-
+    for (int i = 0; i < NA; i++) {
+        const int f0 = calc_conv2d_out(audio_payload.mel_spectrogram_frames_per_audio[i], cfg.Gemma4e_Audio_conv2d_Padding,
+                                       cfg.Gemma4E_Audio_conv2d_kernel_size, cfg.Gemma4E_Audio_conv2d_Stride);
+        seq_len_per_audio[i] = calc_conv2d_out(f0, cfg.Gemma4e_Audio_conv2d_Padding, cfg.Gemma4E_Audio_conv2d_kernel_size,
+                                               cfg.Gemma4E_Audio_conv2d_Stride);
+        start_seq_len_index_per_audio[i] = seq_len;
         seq_len += seq_len_per_audio[i];
-        seq_len_of_last_audio = seq_len_per_audio[i];
-
-        start_seq_len_index_per_audio[i] = seq_len - seq_len_per_audio[i];
     }
-    int seq_len_padded = 0;
-
-    //TODO: FIXME: padding for conv1d
-
-    seq_len_padded = round_up_to_multiple(seq_len, seq_len_pad_requirement_for_MM);
-
-    assert(cfg.Gemma4E_Audio_Multimodal_Output_SIZE % MM_tile_K == 0);
-    assert(cfg.Gemma4E_Audio_Multimodal_Output_SIZE % MM_tile_N == 0);
-    assert(cfg.Gemma4E_Audio_HIDDEN_SIZE  == audio_bin_after_conv_1*cfg.Gemma4E_Audio_subsampling_conv_channels_1);
-    assert(cfg.Gemma4E_Audio_subsampling_conv_channels_0/4 * cfg.Gemma4E_Audio_subsampling_conv_channels_1 ==
-    cfg.Gemma4E_Audio_HIDDEN_SIZE);
-
-    prof.tick("ss_misc");
+    const int seq_len_padded = round_up_to_multiple(seq_len, seq_len_pad_requirement_for_MM);
     const int n = seq_len;
     const uint32_t Rp = (uint32_t)seq_len_padded;
     if (Rp % eg2_acc16::ROUND_M) throw std::logic_error("embedding_gemma2: audio rows not a multiple of 512");
     io_set& S = io(Rp);
     const size_t OUT = Padded_Gemma4E_Audio_Multimodal_Output_SIZE;
 
-    memset(S.ss_in.data(), 0, S.ss_in.size() * sizeof(bf16));
-
-    // reorder of subSample_conv_layer_1_res.permute(0, 2, 3, 1).contiguous().reshape(batch_size, seq_len, -1)
-    for(int i = 0; i < audio_payload.num_audios; i++){
-
-        for(int  h = 0; h < audio_frames_after_conv2d_1[i]; h++){
-            for(int w = 0; w < audio_bin_after_conv_1; w++){
-                for(int c = 0; c < cfg.Gemma4E_Audio_subsampling_conv_channels_1; c++){
-                    size_t input_index = c* audio_frames_after_conv2d_1[i]* audio_bin_after_conv_1 + h* audio_bin_after_conv_1 + w;
-
-                    size_t output_index =  start_seq_len_index_per_audio[i] * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE +  h* this->Padded_GEMMA4E_Audio_HIDDEN_SIZE\
-                        + w* cfg.Gemma4E_Audio_subsampling_conv_channels_1 + c;
-                    S.ss_in[output_index] = subSample_conv_layer_1_res[i][input_index];
-                }
-            }
-        }
-    }
-    // subSample_conv_layer_1_res is now shape of [ seq_len_per_audio[i], Padded_GEMMA4E_Audio_HIDDEN_SIZE ]
-
-    prof.tick("ss_reorder");
+    subsample(audio_payload, start_seq_len_index_per_audio, S.ss_in.data(), nt);
+    std::memset(S.ss_in.data() + (size_t)n * H, 0, (size_t)(Rp - n) * H * sizeof(bf16));
+    prof.tick("ss_conv");
     S.ss_in.sync_to_device();
     FLM_OVERRIDE(audio_sub_sample_proj, S.ss( S.ss_in, audio_embedding_projection_weight, S.ss_out));
     S.ss_out.sync_from_device();
@@ -482,7 +459,7 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
     // per product over groups of 8 rows (one bfp16 x / y group), rounding to bf16 where the per-op reference rounds
     // (a clip of a bf16 value is exact, so clips fold into the rounding before them).
     using eg2_acc16::x_bytes;
-    const int NA = audio_payload.num_audios, PAD = Gemma4E_Audio_padded_requirement_for_conv1d, DH = Gemma4E_Audio_attention_head_dim;
+    const int PAD = Gemma4E_Audio_padded_requirement_for_conv1d, DH = Gemma4E_Audio_attention_head_dim;
     const int NL = cfg.Gemma4E_Audio_num_attention_layers;
     const uint32_t n8 = (uint32_t)round_up_to_multiple(n, 8);
     const int G = (int)Rp / 8, G8 = (int)n8 / 8;
@@ -503,7 +480,6 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
         std::fill_n(audio_of.begin() + start_seq_len_index_per_audio[a], seq_len_per_audio[a], a);
     memcpy(hidden_state.data(), S.ss_out.data(), (size_t)n * H * sizeof(bf16));
 
-    const int nt = eg2_host::host_threads();
     using eg2_host::ld_bf;
     using eg2_host::u16p;
     uint16_t* hs = u16p(hidden_state.data());
