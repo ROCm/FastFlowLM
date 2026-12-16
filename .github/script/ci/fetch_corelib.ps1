@@ -10,9 +10,9 @@
 
   1. Reads the version (e.g. 0.259.0) from the header.
   2. Looks through the folder pages of the internal Artifactory under
-     $repoPath (the plain listing a browser shows) for the one .zip whose
-     path names that version: a .zip at the top, or one inside a folder
-     named after the version (up to two folders deep).
+     $repoPath (the plain listing a browser shows). It holds one folder per
+     corelib CI build, run-<number>/; the newest run that has a .zip whose
+     file name names the version is the one used.
   3. Downloads it (or reuses the copy CI restored from its cache) and checks
      its SHA-256 against the X-Checksum-Sha256 header Artifactory sends.
 
@@ -131,37 +131,47 @@ function Find-Zips([string]$relative, [int]$depth) {
     return $zips
 }
 
-# The one .zip under $repoPath whose path names the version.
+# Keeps the .zip paths whose file name names the version, minus -NameFilter misses.
+function Select-VersionZips([string[]]$paths, [string]$versionPattern) {
+    $matching = @($paths | Where-Object { $_ -and (Split-Path -Leaf $_) -match $versionPattern })
+    if ($NameFilter) {
+        $matching = @($matching | Where-Object { $_ -match $NameFilter })
+    }
+    return $matching
+}
+
+# The one .zip of the pinned version. $repoPath holds one folder per CI build,
+# run-<number>/ (plus latest/), and the version is only in the zip's file
+# name, so look through the runs from the newest down and take the newest
+# run that has a .zip of this version.
 function Find-Archive([string]$version) {
     # Not part of a longer version: 0.259.0 must not match 0.259.01 or 10.259.0.
     $versionPattern = '(?<![\d.])' + [regex]::Escape($version) + '(?!\d)'
 
-    # Only look inside folders named after this version, not every version.
-    $candidates = @()
     $topEntries = @(Get-FolderEntries '')
-    # Show the layout in the log, so a lookup that finds nothing can be fixed.
-    Write-Host "$($topEntries.Count) entries under $baseUrl, the last 40:"
-    $topEntries | Select-Object -Last 40 | ForEach-Object { Write-Host "  $_" }
-    foreach ($entry in $topEntries) {
-        if ($entry -notmatch $versionPattern) { continue }
-        if ($entry -like '*.zip') {
-            $candidates += $entry
-            continue
-        }
-        if ($entry.EndsWith('/')) {
-            $candidates += Find-Zips $entry 2
-        }
-    }
-    # A function returning nothing adds a $null above; drop those.
-    $candidates = @($candidates | Where-Object { $_ })
-    if ($NameFilter) {
-        $candidates = @($candidates | Where-Object { $_ -match $NameFilter })
+    $runFolders = @($topEntries | Where-Object { $_ -match '^run-\d+/$' } |
+        Sort-Object { [int]($_ -replace '^run-(\d+)/$', '$1') } -Descending)
+    Write-Host "$($runFolders.Count) run folders under $baseUrl, newest $(if ($runFolders) { $runFolders[0] })"
+    if ($runFolders.Count -eq 0) {
+        $layout = ($topEntries | ForEach-Object { '  ' + $_ }) -join "`n"
+        throw "no run-<number>/ folders under $baseUrl; it holds:`n$layout"
     }
 
-    if ($candidates.Count -eq 1) { return $candidates[0] }
-    if ($candidates.Count -eq 0) { throw "no .zip for corelib $version under $baseUrl" }
-    $names = ($candidates | ForEach-Object { '  ' + $_ }) -join "`n"
-    throw "several .zip files for corelib $version under $baseUrl; narrow it with -NameFilter:`n$names"
+    foreach ($run in $runFolders) {
+        $candidates = @(Select-VersionZips @(Find-Zips $run 1) $versionPattern)
+        if ($candidates.Count -eq 0) { continue }
+        if ($candidates.Count -eq 1) {
+            Write-Host "newest run with corelib ${version}: $run"
+            return $candidates[0]
+        }
+        $names = ($candidates | ForEach-Object { '  ' + $_ }) -join "`n"
+        throw "several .zip files for corelib $version in $run; narrow it with -NameFilter:`n$names"
+    }
+
+    # Nothing matched: show what the newest run holds, so the lookup can be fixed.
+    $newest = @(Get-FolderEntries $runFolders[0])
+    $layout = ($newest | ForEach-Object { '  ' + $_ }) -join "`n"
+    throw "no .zip named after corelib $version in any run folder under $baseUrl. The newest, $($runFolders[0]), holds:`n$layout"
 }
 
 # Artifactory sends a file's SHA-256 in the X-Checksum-Sha256 header.
