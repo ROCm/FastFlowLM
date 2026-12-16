@@ -1,0 +1,14 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# moe_gather/bf16/config.toml -- the default numbers of moe_gather (Qwen3.6-35B-A3B).
+#
+# moe_gather/bf16/iron/moe_gather_design.py reads this file. An engine can give its
+# own file: make -C moe_gather/bf16 package CONFIG=PATH. The file must have each key
+# below and no other key.
+
+# Hidden size: bf16 in a row of x and of the pool.
+D = 2048
+
+# The most sets (8 rows each) of one column in one call: the column's table
+# lives in the core's L1 (9 int32 a set). 3 x 352 x 8 = 8448 pool rows a call.
+SETS = 352

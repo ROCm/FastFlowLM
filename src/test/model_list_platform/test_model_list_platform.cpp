@@ -222,29 +222,40 @@ void test_a_corelib_build_offers_the_corelib_phi4() {
     TEST_REQUIRE(corelib_on_aie2p.get_model_info(kPhiTag).second.at("backend") == "flm");
 }
 
+// A tag of a family with an aie4 engine built from flm-dev-kit (the family
+// alias, e.g. "qwen3.5", is a tag too).
+static bool is_ported_npu3_tag(const std::string& tag) {
+    for (const std::string family : {"qwen3.5", "qwen3.6-moe"}) {
+        if (tag == family || tag.rfind(family + ":", 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void test_npu3_offers_only_ported_flm_families() {
     // A build with only the FastFlowLM kernels, on npu3 silicon. Every
     // aie2p-only entry is pruned by the generation and the -core entries by
     // the kernels they would need; what is left is the FastFlowLM families
-    // that have an aie4 engine built from flm-dev-kit: Qwen3.5 2B and 4B.
+    // that have an aie4 engine built from flm-dev-kit: Qwen3.5 2B and 4B,
+    // Qwen3.6-35B-A3B.
     auto next = open_catalog("npu3", {"flm"});
-    const auto ported = [](const std::string& tag) { return tag == "qwen3.5" || tag.rfind("qwen3.5:", 0) == 0; };
-    // the family alias ("qwen3.5") is a tag too
     for (const auto& tag : next.all_tags) {
-        TEST_REQUIRE(ported(tag));
+        TEST_REQUIRE(is_ported_npu3_tag(tag));
     }
     TEST_REQUIRE(next.is_model_supported("qwen3.5:2b"));
     TEST_REQUIRE(next.is_model_supported("qwen3.5:4b"));
+    TEST_REQUIRE(next.is_model_supported("qwen3.6-moe:35b-a3b"));
     TEST_REQUIRE(!next.is_model_supported("qwen3.5:9b"));
-    TEST_REQUIRE(!next.is_model_supported("qwen3.6-moe:35b-a3b"));
     TEST_REQUIRE(!next.is_model_supported("minicpm-v-4.7:1b"));
     TEST_REQUIRE(!next.is_model_supported(kPhiTag));
     TEST_REQUIRE(!next.is_model_supported(kCoreTag));
     TEST_REQUIRE(!next.is_model_supported("qwen3.5-core:4b"));
+    TEST_REQUIRE(!next.is_model_supported("qwen3.6-moe-core:35b-a3b"));
     TEST_REQUIRE(!next.is_model_supported("llama3.2:1b"));
     // Asking anyway falls back to a model that is offered, as on any
     // non-empty catalog, never to the pruned one.
-    TEST_REQUIRE(ported(next.get_model_info(kPhiTag).first));
+    TEST_REQUIRE(is_ported_npu3_tag(next.get_model_info(kPhiTag).first));
 
     // npu3 weights are their own revision, in their own folder; aie2p keeps its own
     const auto next_info = next.get_model_info("qwen3.5:4b").second;
@@ -254,12 +265,23 @@ void test_npu3_offers_only_ported_flm_families() {
     const auto stock_info = open_catalog("aie2p", {"flm"}).get_model_info("qwen3.5:4b").second;
     TEST_REQUIRE(stock_info.at("name") == "Qwen3.5-4B-NPU2");
     TEST_REQUIRE(!stock_info.contains("platform_sources"));
+    const auto moe_info = next.get_model_info("qwen3.6-moe:35b-a3b").second;
+    TEST_REQUIRE(moe_info.at("name") == "Qwen3.6-35B-A3B-dev04");
+    TEST_REQUIRE(moe_info.at("model_info_key") == "qwen3.6-moe:35b-a3b-dev04");
+    TEST_REQUIRE(moe_info.at("url").get<std::string>().find("/resolve/aie_next") != std::string::npos);
+    TEST_REQUIRE(!moe_info.contains("ms_url"));
+    TEST_REQUIRE(!moe_info.contains("platform_sources"));
+    const auto stock_moe_info = open_catalog("aie2p", {"flm"}).get_model_info("qwen3.6-moe:35b-a3b").second;
+    TEST_REQUIRE(stock_moe_info.at("name") == "Qwen3.6-35B-A3B-NPU2");
+    TEST_REQUIRE(stock_moe_info.contains("ms_url"));
 
     // With corelib linked too, npu3 has two Qwen3.5 implementations: the
     // FastFlowLM one and the corelib one, each under its own tag.
     auto both = open_core();
     TEST_REQUIRE(both.get_model_info("qwen3.5:4b").second.at("backend") == "flm");
     TEST_REQUIRE(both.get_model_info("qwen3.5-core:4b").second.at("backend") == "core");
+    TEST_REQUIRE(both.get_model_info("qwen3.6-moe:35b-a3b").second.at("backend") == "flm");
+    TEST_REQUIRE(both.get_model_info("qwen3.6-moe-core:35b-a3b").second.at("backend") == "core");
 }
 
 void test_the_tag_name_decides_the_backend() {

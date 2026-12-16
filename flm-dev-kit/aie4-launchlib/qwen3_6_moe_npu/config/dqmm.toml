@@ -1,0 +1,9 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/dqmm.toml -- the dqmm numbers of Qwen3.6-35B-A3B: prefill Q4_K projections and the MoE expert jobs.
+# make ops builds the op package dqmm (std_ops/dqmm, design bf16) with this file.
+
+K_PAD = 512
+X_K = 4096
+X_ROWS = 128
+STREAM_ROWS = 256

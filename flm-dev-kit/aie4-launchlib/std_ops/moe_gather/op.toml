@@ -1,0 +1,81 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# moe_gather/op.toml -- active manifest for op family moe_gather.
+
+[op]
+name = "moe_gather"
+default_design = "bf16"
+default_pkg = "moe_gather"
+
+[designs.bf16]
+programs = ["moe_gather"]
+kernels = ["moe_gather"]
+seq = "host/moe_gather_seq.hpp"
+config = "config.toml"
+tests = ["test_moe_gather"]
+trace_program = "moe_gather"
+trace_host = "trace_moe_gather"
+[designs.bf16.io]
+in = { x = "bf16", tab = "int32" }
+out = { pool = "bf16" }
+notes = "sequence(x, tab, pool). tab int32 [COLS][2 + SETS x 9]. pool [sets][8][D] plus a scratch set."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", tab = "int32", pool = "bf16" }
+mode = ""
+program = "moe_gather"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+namespace = "moe_gather_mxint8"
+programs = ["moe_gather_mxint8"]
+kernels = ["moe_gather"]
+seq = "host/moe_gather_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_moe_gather_mxint8"]
+trace_program = "moe_gather_mxint8"
+trace_host = "trace_moe_gather_mxint8"
+trace_toml = "trace.toml"
+[designs.mxint8.io]
+in = { x = "mx33", tab = "int32" }
+out = { pool = "mx33" }
+notes = "sequence(x, tab, pool). x and pool rows are mx33 [D / 32 * 33 B]."
+[[designs.mxint8.combo]]
+name = "mxint8_default"
+types = { x = "mx33", tab = "int32", pool = "mx33" }
+mode = ""
+program = "moe_gather_mxint8"
+api = "metadata"
+status = "general"
+
+[presets.moe_gather]
+design = "bf16"
+config = "config.toml"
+
+[presets.moe_gather_mxint8]
+design = "mxint8"
+config = "config.toml"
+
+[designs.q8_1]
+namespace = "moe_gather_q8_1"
+programs = ["moe_gather_q8_1"]
+kernels = ["moe_gather"]
+seq = "host/moe_gather_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_moe_gather_q8_1"]
+[designs.q8_1.io]
+in = { x = "q8_1", tab = "int32" }
+out = { pool = "q8_1" }
+notes = "sequence(x, tab, pool). x and pool rows are q8_1 [D / 256 * 288 B]."
+[[designs.q8_1.combo]]
+name = "q8_1_default"
+types = { x = "q8_1", tab = "int32", pool = "q8_1" }
+mode = ""
+program = "moe_gather_q8_1"
+api = "metadata"
+status = "general"
+
+[presets.moe_gather_q8_1]
+design = "q8_1"
+config = "config.toml"

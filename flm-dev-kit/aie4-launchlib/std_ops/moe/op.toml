@@ -1,0 +1,44 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# moe/op.toml -- active manifest for op family moe.
+
+[op]
+name = "moe"
+default_design = "bf16"
+default_pkg = "moe"
+
+[designs.bf16]
+programs = ["moe", "moe_norm"]
+kernels = ["moe", "moe_norm"]
+seq = "host/moe_seq.hpp"
+config = "config.toml"
+tests = ["test_moe"]
+test_ops = ["rms_add"]
+trace_program = "moe"
+trace_host = "trace_moe"
+trace_toml = "trace.toml"
+[designs.bf16.asms]
+moe = ["kernel/asm/q4k_groups.s"]
+moe_norm = ["kernel/asm/q4k_groups.s"]
+[designs.bf16.io]
+in = { x = "bf16", h = "bf16", r = "bf16", w = "bf16", router = "q4k", experts = "q4k", shared = "q4k_shared" }
+out = { out = "bf16", xh = "bf16" }
+notes = "sequence(rows, x, x_stride, router, experts, shared, out, out_stride, norm). experts: 128 gate|up + 64 down chunks each. moe_norm: in h, r, w bf16, out xh bf16 [x | h']."
+[[designs.bf16.combo]]
+name = "default"
+types = { x = "bf16", h = "-", r = "-", w = "-", router = "q4k", experts = "q4k", shared = "q4k_shared", out = "bf16", xh = "-" }
+mode = ""
+program = "moe"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "norm"
+types = { x = "-", h = "bf16", r = "bf16", w = "bf16", router = "q4k", experts = "q4k", shared = "q4k_shared", out = "bf16", xh = "bf16" }
+mode = ""
+program = "moe_norm"
+api = "norm_metadata"
+status = "general"
+
+[presets.moe]
+design = "bf16"
+config = "config.toml"

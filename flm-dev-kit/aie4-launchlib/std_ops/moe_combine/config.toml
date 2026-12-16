@@ -1,0 +1,8 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# moe_combine/bf16/config.toml -- the default model numbers of moe_combine (Qwen3.6-35B-A3B).
+
+# Hidden size: bf16 in a row.
+D = 2048
+# Experts of a token.
+TOPK = 8

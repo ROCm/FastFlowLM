@@ -1,0 +1,8 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/moe_route.toml -- the moe_route numbers of Qwen3.6-35B-A3B: prefill MoE router: top-8 of 256 experts.
+# make ops builds the op package moe_route (std_ops/moe_route, design bf16) with this file.
+
+EXPERTS = 256
+TOP_K = 8
+ROUTER_X = "bf16"

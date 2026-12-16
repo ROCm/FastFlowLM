@@ -1,0 +1,35 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# moe_route/op.toml -- active manifest for op family moe_route.
+
+[op]
+name = "moe_route"
+default_design = "bf16"
+default_pkg = "moe_route"
+
+[designs.bf16]
+programs = ["moe_route"]
+kernels = ["moe_route"]
+seq = "host/moe_route_seq.hpp"
+config = "config.toml"
+tests = ["test_moe_route"]
+trace_program = "moe_route"
+trace_host = "trace_moe_route"
+trace_toml = "trace.toml"
+[designs.bf16.asms]
+moe_route = ["kernel/asm/moe_route_level.s"]
+[designs.bf16.io]
+in = { logits = "bf16" }
+out = { out = "topk" }
+notes = "sequence(L, logits_cols, logits, out). out [L_pad] rows."
+[[designs.bf16.combo]]
+name = "default"
+types = { logits = "bf16", out = "topk" }
+mode = ""
+program = "moe_route"
+api = "metadata"
+status = "general"
+
+[presets.moe_route]
+design = "bf16"
+config = "config.toml"

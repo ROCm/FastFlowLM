@@ -1,0 +1,7 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/moe_gather.toml -- the moe_gather numbers of Qwen3.6-35B-A3B: prefill MoE: gathers the rows of each expert.
+# make ops builds the op package moe_gather (std_ops/moe_gather, design bf16) with this file.
+
+D = 2048
+SETS = 352

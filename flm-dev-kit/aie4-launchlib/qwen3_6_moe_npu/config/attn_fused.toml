@@ -1,0 +1,12 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/attn_fused.toml -- the attn_fused numbers of Qwen3.6-35B-A3B: decode attention (q/k norm, rope, cache write, attention, gate), one row.
+# make ops builds the op package attn_fused (std_ops/attn_fused, design bf16) with this file.
+
+HEAD_DIM = 256
+Q_HEADS = 16
+KV_HEADS = 2
+ROPE_DIM = 64
+EPS = 1e-6
+HAS_QK_NORM = true
+HAS_GATE = true

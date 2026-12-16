@@ -1,0 +1,16 @@
+/* Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+   Portions of this file consist of AI-generated content. */
+/* Only the engine class, its saved-state and soft-register tables and FLM's entry point leave the .so; everything else stays local. */
+{
+  global:
+    qwen3_6_moe_state_api;
+    qwen3_6_moe_register_api;
+    flm_engine_create;
+    extern "C++" {
+      qwen3_6_moe_npu::[!I]*;  /* not Impl */
+      "typeinfo for qwen3_6_moe_npu";
+      "typeinfo name for qwen3_6_moe_npu";
+      "vtable for qwen3_6_moe_npu";
+    };
+  local: *;
+};

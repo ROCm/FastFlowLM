@@ -1,0 +1,7 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# `make trace` settings (NPU_Visualization/design/common/trace_config.py).
+# Column 0: 4 cores + 1 mem tile unit; one plain call of TRACE_L rows (iron/moe_route_design.py).
+size = 4194304              # 4 MiB
+buffer_index = 2            # after the 2 tensors of the sequence (logits, out)
+trace_to_ddr_shim_col = 0   # shim column that writes the trace to DDR

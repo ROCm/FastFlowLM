@@ -1,0 +1,8 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/rms_gated.toml -- the rms_gated numbers of Qwen3.6-35B-A3B: prefill gated RMSNorm of the linear layers.
+# make ops builds the op package rms_gated (std_ops/rms_gated, design bf16) with this file.
+
+HEAD = 128
+HEADS = 32
+EPS = 1e-6

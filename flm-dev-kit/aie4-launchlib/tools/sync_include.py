@@ -8,7 +8,8 @@ also carries, at the same path under src/include:
 
     npu_utils/aie4/                 the aie4 npu_utils (apps, runlists, chains)
     q4nx/aie4/                      the aie4 weight layout
-    models/qwen3_5vl/flm/aie4/      the engine header flm compiles against
+    models/qwen3_5vl/flm/aie4/      the engine headers flm compiles against
+    models/qwen3_6_moe/flm/aie4/
 
 The dev kit is the source. This tool checks the two trees, or copies the
 dev kit's files over FastFlowLM's.
@@ -30,7 +31,7 @@ DEFAULT_FLM_REPO = KIT_ROOT.parent.parent
 
 # The aie4-only folders of src/include. A file here that the dev kit does
 # not have is reported too: nothing else should write into them.
-MIRRORED_DIRS = ("npu_utils/aie4", "q4nx/aie4", "models/qwen3_5vl/flm/aie4")
+MIRRORED_DIRS = ("npu_utils/aie4", "q4nx/aie4", "models/qwen3_5vl/flm/aie4", "models/qwen3_6_moe/flm/aie4")
 
 
 def read_text(path):

@@ -39,7 +39,11 @@
 #else
 #include "models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp"
 #endif
+#if defined(FLM_NPU_AIE4)
+#include "models/qwen3_6_moe/flm/aie4/qwen3_6_moe_npu.hpp"
+#else
 #include "models/qwen3_6_moe/flm/aie2p/qwen3_6_moe_npu.hpp"
+#endif
 #include "models/qwen3_8mtp/flm/aie2p/qwen3_8mtp_npu.hpp"
 #ifndef FLM_NO_AUDIO
 #include "models/qwen3_asr/flm/aie2p/qwen3_asr_npu.hpp"
@@ -110,7 +114,7 @@ void register_builtin_backends(BackendRegistry& registry) {
         registry.replace_backend("minicpm-v-4.7-q80", kFlmBackendId, minicpm_v_q80_fake_factory(), minicpm_v_q80_fake_traits());
     }
 #endif
-    RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe");
+    RegisterFlm<qwen3_6_moe_npu>(registry, "qwen3.6-moe", "qwen3_6_moe_npu_aie4");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-mtp");
     RegisterFlm<qwen3_8mtp_npu>(registry, "qwen3.8-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
 #ifndef FLM_NO_AUDIO

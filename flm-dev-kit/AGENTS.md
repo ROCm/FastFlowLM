@@ -50,7 +50,7 @@ flm-dev-kit/
 ├── FLM_Pybind/SmolVLA/      pybind11 module for the SmolVLA policy
 ├── aie2p-launchlib/         EXPERIMENTAL app switching inside one AIE2P hw_context; nothing
 │                            else in the dev kit links it. Needs MLIR_AIE_DIR.
-└── aie4-launchlib/          aie4 (npu3): launchlib, include/npu_utils/aie4, std_ops, qwen3_5vl_npu.
+└── aie4-launchlib/          aie4 (npu3): launchlib, include/npu_utils/aie4, std_ops, qwen3_5vl_npu, qwen3_6_moe_npu.
                              include/ is mirrored at the same paths in ../src/include
                              (tools/sync_include.py --write after an edit).
                              Public mlir-aie + Peano wheels (MLIR_AIE_SETUP.md); no compiled
@@ -103,6 +103,7 @@ from anywhere else.
 | `make -C aie2p-launchlib/launchlib test` | launchlib host unit tests (no NPU; needs a precompiled package, see that Makefile) | minutes |
 | `make -C aie4-launchlib/launchlib test` | aie4 launchlib host unit tests (no NPU) | minutes |
 | `make -C aie4-launchlib/qwen3_5vl_npu copy` | aie4 op packages (Linux, `~/setup.sh`) → images in `../src/xclbins/images` | tens of minutes |
+| `make -C aie4-launchlib/qwen3_6_moe_npu copy` | the same for the Qwen3.6-35B-A3B engine | tens of minutes |
 
 Kernel makefiles add `-j8` (`makefiles/common.mk`) unless `-j` is set. Test hosts find models the way
 `flm` does (`$FLM_MODEL_PATH/models/<model>`, else `~/.config/flm/models/<model>`) and reference data in

@@ -8,9 +8,9 @@ Every engine (`qwen3_6_moe_npu`, `qwen3_5vl_npu`, new models) builds its ops
 from here with its own `config/<op>.toml` (model numbers only). A new op goes
 here only when no op covers the math (template `../skel`, `new_op.sh`).
 
-The ops were first written for the aie4 Qwen3.6 engine (`qwen3_6_moe_npu`, not in
-the dev kit). This folder has the ops the Qwen3.5 engine (`../qwen3_5vl_npu`) runs,
-on launchlib's two PM banks. A program switch is a `warm` kernel
+The ops were first written for the aie4 Qwen3.6 engine (`../qwen3_6_moe_npu`).
+This folder has the ops the Qwen3.6 and Qwen3.5 engines (`../qwen3_6_moe_npu`,
+`../qwen3_5vl_npu`) run, on launchlib's two PM banks. A program switch is a `warm` kernel
 (~7-8 us, the next program written into the other PM bank while the current
 one runs), not a `LOAD_PDI`, so there is no dataflow image: **every program
 owns the whole array (3 columns x 4 cores, at least 2 columns)** and runs
@@ -174,7 +174,7 @@ next to the tests from VS's `debug_nonredist`.
    default sizes.
 
 The engine's tensor layouts are the Qwen3.6 engine's
-(`qwen3_6_moe_model_def.hpp`, not in the dev kit): Q4_K
+(`../qwen3_6_moe_npu/qwen_model.hpp`): Q4_K
 chunks `[panel 64 rows][K chunk 256][9472 B]`, KV cache head-major
 `[2][kv_rows][256]` bf16, DeltaNet state slab-major (`gdn_state_at`), conv
 state `[3][8192]` bf16. Keep them, so `model.q4nx` loads as it is.

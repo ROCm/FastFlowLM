@@ -1,0 +1,16 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# moe_route/bf16/config.toml -- the default model numbers of moe_route (Qwen3.6-35B-A3B).
+#
+# moe_route/bf16/iron/moe_route_design.py reads this file. An engine can give its
+# own file: make -C moe_route/bf16 package CONFIG=PATH. The file must have each key
+# below and no other key.
+
+# Experts: the router logits of a row that the op reads (bf16). A multiple of 2.
+EXPERTS = 256
+
+# Experts that the op selects for each row.
+TOP_K = 8
+
+# Router x of the engine (the op does not read it): "mx33" (dqmm_mxint8) or "bf16" (dqmm).
+ROUTER_X = "mx33"

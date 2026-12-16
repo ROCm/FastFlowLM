@@ -6,15 +6,17 @@
 # aie4-launchlib
 
 The sources behind FastFlowLM's aie4 (npu3) engines: the launch library, the
-npu_utils program model on top of it, the ops, and the Qwen3.5-2B / 4B engine.
+npu_utils program model on top of it, the ops, and the engines: Qwen3.5-2B / 4B and
+Qwen3.6-35B-A3B.
 
 | Folder | What is in it |
 |---|---|
 | [`launchlib/`](launchlib/README.md) | The launch library: header-only C++20. It builds one control ELF at run time that loads each program into one of two PM banks and starts it, so a program switch is a `warm` kernel (~7-8 us), not a full array reload. Also its IRON side (`iron/`), tools (`make_package.py`) and host unit tests. |
 | [`include/npu_utils/aie4/`](include/npu_utils/aie4/README.md) | The program model the engines use: `create_app`, runlists, `build()`. It chains the runs of a runlist on launchlib automatically (chain starts, warm calls, PM banks). |
 | `include/q4nx/aie4/` | The aie4 weight layout (`model.q4nx` reader, Q4_K chunks). |
-| [`std_ops/`](std_ops/README.md) | The ops Qwen3.5 runs (IRON designs, Peano kernels, host sequences, tests): attn_fused, attn_prefill, conv1d, dqmm, gdn_decode, gdn_prefill, mm, mvm, qk_norm_rope, rms_add, rms_gated, vision_attn. |
+| [`std_ops/`](std_ops/README.md) | The ops the engines run (IRON designs, Peano kernels, host sequences, tests): attn_fused, attn_prefill, conv1d, dqmm, gdn_decode, gdn_prefill, mm, moe, moe_combine, moe_gather, moe_route, mvm, qk_norm_rope, rms_add, rms_gated, vision_attn. |
 | [`qwen3_5vl_npu/`](qwen3_5vl_npu/README.md) | The Qwen3.5-2B and -4B engine (text + vision): one library for both sizes. |
+| [`qwen3_6_moe_npu/`](qwen3_6_moe_npu/README.md) | The Qwen3.6-35B-A3B engine (MoE, text + vision). |
 | [`MLIR_AIE_SETUP.md`](MLIR_AIE_SETUP.md) | The toolchain setup in full (versions, sha256, checks, troubleshooting). |
 | `tools/sync_include.py` | Checks or copies `include/` into FastFlowLM's `src/include` (see below). |
 
@@ -31,22 +33,22 @@ swap commit.
 
 **FastFlowLM carries the same headers.** Every file under `include/` is also in
 FastFlowLM's `src/include`, at the same path (`npu_utils/aie4/`, `q4nx/aie4/`,
-`models/qwen3_5vl/flm/aie4/`). The `aie4/` folders keep them apart from the aie2p
+`models/qwen3_5vl/flm/aie4/`, `models/qwen3_6_moe/flm/aie4/`). The `aie4/` folders keep them apart from the aie2p
 `npu_utils` of the same file names. This folder is the source: after an edit here, run
-`python tools/sync_include.py --write` (or `make headers` in `qwen3_5vl_npu/`);
+`python tools/sync_include.py --write` (or `make headers` in an engine folder);
 `python tools/sync_include.py` alone only checks and exits 1 when the two differ.
 
 ## Names
 
 aie4 is the NPU generation, npu3 its device name in mlir-aie (`AIEDevice.npu3`) and
 flm's platform id. The images folders keep their `-dev04` names for now: they equal
-`src/model_list.json`'s npu3 names, and the engine has them built in (`IMAGES_<size>` in
-`qwen3_5vl_npu/Makefile`). flm finds what it loads by these names:
+`src/model_list.json`'s npu3 names, and the engines have them built in (`IMAGES_<size>` in
+`qwen3_5vl_npu/Makefile`, `kImagesName` in `qwen3_6_moe_npu/engine_ops.hpp`). flm finds what it loads by these names:
 
 | What | Name flm uses |
 |---|---|
-| engine library | `qwen3_5vl_npu_aie4.dll` / `libqwen3_5vl_npu_aie4.so` (in `src/lib/xrt/`) |
-| images folders | `src/xclbins/images/Qwen3.5-2B-dev04/`, `Qwen3.5-4B-dev04/` |
+| engine libraries | `qwen3_5vl_npu_aie4.dll` / `libqwen3_5vl_npu_aie4.so`, `qwen3_6_moe_npu_aie4.dll` / `libqwen3_6_moe_npu_aie4.so` (in `src/lib/xrt/`) |
+| images folders | `src/xclbins/images/Qwen3.5-2B-dev04/`, `Qwen3.5-4B-dev04/`, `Qwen3.6-35B-A3B-dev04/` |
 | model_list platform | `npu3` |
 
 ## 1. Set up the toolchain (Linux)
@@ -116,6 +118,9 @@ whose flm loads the aie4 engines (`src/common/AutoModel/builtin_backends.cpp`).
 | `make headers`, `make check_headers` | copy `../include` into FastFlowLM's `src/include`, or only compare them (`copy` and `install` run `headers`) | Python 3 |
 | `make flm_test`, `make load_test` | the engine on the NPU (Linux) | a model folder (`MODEL_DIR`) |
 
+`qwen3_6_moe_npu/` has the same targets (no `load_test`, no sizes): its ops go to
+`../build/qwen3_6_moe_npu/ops`, its images to `src/xclbins/images/Qwen3.6-35B-A3B-dev04`.
+
 The op headers and the images must come from the same `make copy`: a header that does
 not match its programs hangs the NPU or gives NaN.
 
@@ -140,12 +145,13 @@ Linux into `src\xclbins\images\` (or run `make images` on Windows with the copie
 make -C launchlib test                      # launchlib host tests, no device
 make -C std_ops/mvm test PKG=mvm            # one op: build + test on the NPU
 make -C qwen3_5vl_npu flm_test SIZE=2b MODEL_DIR=<Qwen3.5-2B model folder>
+make -C qwen3_6_moe_npu flm_test MODEL_DIR=<Qwen3.6-35B-A3B model folder>
 ```
 
 ## Not here
 
 - The model folder converter for aie4 (`convert.py -p aie_next`) is not in the dev kit yet;
   get the models with `flm pull`.
-- The other aie4 engines (Qwen3.6, MiniCPM-V) and their ops (moe, window_attn, ...).
+- The other aie4 engines (MiniCPM-V, the MXINT8 and Q8 builds) and their ops (window_attn, ...).
 - The launchlib test designs (`pm_runtime_load_singletile`, `vadd_vmul_bf16`) and the trace
   viewer (NPU_Visualization; `make trace NPU_VIZ=<its folder>`).

@@ -1,0 +1,168 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# moe_combine/op.toml -- active manifest for op family moe_combine.
+
+[op]
+name = "moe_combine"
+default_design = "bf16"
+default_pkg = "moe_combine"
+
+[designs.bf16]
+programs = ["moe_combine_0", "moe_combine_1", "moe_combine_2", "moe_combine_3"]
+kernels = ["moe_combine_0", "moe_combine_1", "moe_combine_2", "moe_combine_3"]
+seq = "host/moe_combine_seq.hpp"
+config = "config.toml"
+tests = ["test_moe_combine", "test_moe_pool"]
+test_ops = ["dqmm", "moe_gather"]
+trace_program = "moe_combine_3"
+trace_host = "trace_moe_combine"
+[designs.bf16.io]
+in = { y = "bf16", start = "bf16|fp32", tab = "combine_tab", sw = "bf16_word" }
+out = { out = "bf16|fp32", scratch = "int32" }
+notes = "sequence(L, mode, y, start, tab, out, scratch[, sw]). Mode-specialized programs moe_combine_0..3: exact 1D start/out transfers, 4x MemTile y slicing, rerun = true."
+[[designs.bf16.combo]]
+name = "first"
+types = { y = "bf16", start = "bf16", tab = "combine_tab", sw = "-", out = "fp32", scratch = "int32" }
+mode = "mode=kShared"
+program = "moe_combine_1"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "first_sw"
+types = { y = "bf16", start = "bf16", tab = "combine_tab", sw = "bf16_word", out = "fp32", scratch = "int32" }
+mode = "mode=kShared|kSwDev"
+program = "moe_combine_1"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "mid"
+types = { y = "bf16", start = "fp32", tab = "combine_tab", sw = "-", out = "fp32", scratch = "int32" }
+mode = "mode=0"
+program = "moe_combine_0"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "last"
+types = { y = "bf16", start = "fp32", tab = "combine_tab", sw = "-", out = "bf16", scratch = "int32" }
+mode = "mode=kBf16"
+program = "moe_combine_2"
+api = "metadata"
+status = "general"
+[[designs.bf16.combo]]
+name = "one"
+types = { y = "bf16", start = "bf16", tab = "combine_tab", sw = "-", out = "bf16", scratch = "int32" }
+mode = "mode=kShared|kBf16"
+program = "moe_combine_3"
+api = "metadata"
+status = "general"
+
+[designs.mxint8]
+namespace = "moe_combine_mxint8"
+programs = ["moe_combine_mx_0", "moe_combine_mx_1", "moe_combine_mx_2", "moe_combine_mx_3"]
+kernels = ["moe_combine_mx_0", "moe_combine_mx_1", "moe_combine_mx_2", "moe_combine_mx_3"]
+seq = "host/moe_combine_mxint8_seq.hpp"
+config = "config.toml"
+tests = ["test_moe_combine_mxint8", "test_moe_pool_mxint8"]
+test_ops = ["dqmm_mxint8", "moe_gather_mxint8"]
+trace_program = "moe_combine_mx_3"
+trace_host = "trace_moe_combine_mxint8"
+trace_toml = "trace.toml"
+[designs.mxint8.io]
+in = { y = "mx33", start = "mx33|fp32", tab = "combine_tab", sw = "bf16_word" }
+out = { out = "bf16|fp32", scratch = "int32" }
+notes = "Mode-specialized programs moe_combine_mx_0..3: exact 1D start (mx33 2112 B or fp32 8192 B) and out (bf16 4096 B or fp32 8192 B), 4x MemTile y slicing (528 B/core), init-only identity staging, rerun = true."
+[[designs.mxint8.combo]]
+name = "mxint8_first"
+types = { y = "mx33", start = "mx33", tab = "combine_tab", sw = "-", out = "fp32", scratch = "int32" }
+mode = "mode=kShared"
+program = "moe_combine_mx_1"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_first_sw"
+types = { y = "mx33", start = "mx33", tab = "combine_tab", sw = "bf16_word", out = "fp32", scratch = "int32" }
+mode = "mode=kShared|kSwDev"
+program = "moe_combine_mx_1"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_mid"
+types = { y = "mx33", start = "fp32", tab = "combine_tab", sw = "-", out = "fp32", scratch = "int32" }
+mode = "mode=0"
+program = "moe_combine_mx_0"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_last"
+types = { y = "mx33", start = "fp32", tab = "combine_tab", sw = "-", out = "bf16", scratch = "int32" }
+mode = "mode=kBf16"
+program = "moe_combine_mx_2"
+api = "metadata"
+status = "general"
+[[designs.mxint8.combo]]
+name = "mxint8_one"
+types = { y = "mx33", start = "mx33", tab = "combine_tab", sw = "-", out = "bf16", scratch = "int32" }
+mode = "mode=kShared|kBf16"
+program = "moe_combine_mx_3"
+api = "metadata"
+status = "general"
+
+[presets.moe_combine]
+design = "bf16"
+config = "config.toml"
+
+[presets.moe_combine_mxint8]
+design = "mxint8"
+config = "config.toml"
+
+[designs.q8_1]
+namespace = "moe_combine_q8_1"
+programs = ["moe_combine_q8_0", "moe_combine_q8_1", "moe_combine_q8_2", "moe_combine_q8_3"]
+kernels = ["moe_combine_q8_0", "moe_combine_q8_1", "moe_combine_q8_2", "moe_combine_q8_3"]
+seq = "host/moe_combine_q8_1_seq.hpp"
+config = "config.toml"
+tests = ["test_moe_combine_q8_1", "test_moe_pool_q8_1"]
+test_ops = ["dqmm_q8_1", "moe_gather_q8_1"]
+[designs.q8_1.io]
+in = { y = "q8_1", start = "q8_1|fp32", tab = "combine_tab", sw = "bf16_word" }
+out = { out = "bf16|fp32", scratch = "int32" }
+notes = "Mode-specialized programs moe_combine_q8_0..3: exact 1D start (q8_1 2304 B or fp32 8192 B) and out (bf16 4096 B or fp32 8192 B), 4x MemTile y slicing (576 B/core), rerun = true."
+[[designs.q8_1.combo]]
+name = "q8_1_first"
+types = { y = "q8_1", start = "q8_1", tab = "combine_tab", sw = "-", out = "fp32", scratch = "int32" }
+mode = "mode=kShared"
+program = "moe_combine_q8_1"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_first_sw"
+types = { y = "q8_1", start = "q8_1", tab = "combine_tab", sw = "bf16_word", out = "fp32", scratch = "int32" }
+mode = "mode=kShared|kSwDev"
+program = "moe_combine_q8_1"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_mid"
+types = { y = "q8_1", start = "fp32", tab = "combine_tab", sw = "-", out = "fp32", scratch = "int32" }
+mode = "mode=0"
+program = "moe_combine_q8_0"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_last"
+types = { y = "q8_1", start = "fp32", tab = "combine_tab", sw = "-", out = "bf16", scratch = "int32" }
+mode = "mode=kBf16"
+program = "moe_combine_q8_2"
+api = "metadata"
+status = "general"
+[[designs.q8_1.combo]]
+name = "q8_1_one"
+types = { y = "q8_1", start = "q8_1", tab = "combine_tab", sw = "-", out = "bf16", scratch = "int32" }
+mode = "mode=kShared|kBf16"
+program = "moe_combine_q8_3"
+api = "metadata"
+status = "general"
+
+[presets.moe_combine_q8_1]
+design = "q8_1"
+config = "config.toml"

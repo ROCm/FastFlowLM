@@ -1,0 +1,7 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/mvm_dot.toml -- the mvm_dot numbers of Qwen3.6-35B-A3B: decode shared-expert gate dot (sw), one row.
+# make ops builds the op package mvm_dot (std_ops/mvm, design dot_bf16) with this file.
+
+K = 2048
+N = 1

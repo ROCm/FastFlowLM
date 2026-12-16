@@ -1,0 +1,8 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/mvm.toml -- the mvm numbers of Qwen3.6-35B-A3B: decode Q4_K projections and lm_head.
+# make ops builds the op package mvm (std_ops/mvm, design bf16) with this file.
+
+D = 2048
+X_K = 4096
+EPS = 1e-6

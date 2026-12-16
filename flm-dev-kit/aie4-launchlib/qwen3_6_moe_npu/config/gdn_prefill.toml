@@ -1,0 +1,12 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/gdn_prefill.toml -- the gdn_prefill numbers of Qwen3.6-35B-A3B: prefill gated DeltaNet.
+# make ops builds the op package gdn_prefill (std_ops/gdn_prefill, design bf16) with this file.
+
+D = 2048
+V_HEADS = 32
+QK_HEADS = 16
+DK = 128
+DV = 128
+L2_EPS = 1e-6
+CHUNK = 32

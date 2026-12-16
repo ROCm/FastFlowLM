@@ -1,0 +1,13 @@
+//===- moe.cc - The kernel of the moe program --------------------*- C++ -*-===//
+//
+// Copyright (C) 2026, Advanced Micro Devices, Inc.
+// Portions of this file consist of AI-generated content.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+// moe_kernel.hpp has the kernel. This file sets its numbers.
+//
+//===----------------------------------------------------------------------===//
+
+#include "moe_params.hpp"
+namespace params = moe;
+#include "moe_kernel.hpp"

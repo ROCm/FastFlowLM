@@ -1,0 +1,8 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/conv1d.toml -- the conv1d numbers of Qwen3.6-35B-A3B: prefill short convolution of the linear layers.
+# make ops builds the op package conv1d (std_ops/conv1d, design bf16) with this file.
+
+D = 8192
+TAPS = 4
+ACTIVATION = "silu"

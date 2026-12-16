@@ -1,0 +1,7 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/mm_dot.toml -- the mm_dot numbers of Qwen3.6-35B-A3B: prefill shared-expert gate dot (sw), L rows.
+# make ops builds the op package mm_dot (std_ops/mm, design dot_bf16) with this file.
+
+K = 2048
+N = 1

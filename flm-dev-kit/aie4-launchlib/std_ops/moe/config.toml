@@ -1,0 +1,23 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# moe/bf16/config.toml -- the default model numbers of moe (Qwen3.6-35B-A3B).
+#
+# moe/bf16/iron/moe_design.py reads this file. An engine can give its own file:
+# make -C moe/bf16 package CONFIG=PATH. The file must have each key below and no
+# other key.
+
+# Hidden size. A multiple of 512.
+D = 2048
+
+# Intermediate size of an expert. A multiple of 512.
+INTER = 512
+
+# Routed experts. A multiple of 32, at most 256 (the router is one round of 256
+# rows: rows past EXPERTS are zero padding, never selected).
+EXPERTS = 256
+
+# Experts that the router selects for a token.
+TOP_K = 8
+
+# Epsilon of the RMS norm of moe_norm.
+EPS = 1e-6

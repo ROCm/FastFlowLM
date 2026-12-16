@@ -1,0 +1,10 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/qk_norm_rope.toml -- the qk_norm_rope numbers of Qwen3.6-35B-A3B: prefill q/k norm and rope.
+# make ops builds the op package qk_norm_rope (std_ops/qk_norm_rope, design bf16) with this file.
+
+HEAD_DIM = 256
+Q_HEADS = 16
+KV_HEADS = 2
+ROPE_DIM = 64
+EPS = 1e-6

@@ -1,0 +1,7 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/rms_add.toml -- the rms_add numbers of Qwen3.6-35B-A3B: prefill norms (residual add + RMSNorm).
+# make ops builds the op package rms_add (std_ops/rms_add, design bf16) with this file.
+
+D = 2048
+EPS = 1e-6

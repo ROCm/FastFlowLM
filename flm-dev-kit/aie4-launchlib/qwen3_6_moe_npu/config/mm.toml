@@ -1,0 +1,10 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/mm.toml -- the mm numbers of Qwen3.6-35B-A3B: vision tower projections (bf16 W).
+# make ops builds the op package mm (std_ops/mm, design bf16) with this file.
+
+M_PAD = 64
+K_PAD = 128
+N_PAD = 64
+X_K = 4608
+X_ROWS = 512

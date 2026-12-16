@@ -1,0 +1,7 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/vision_attn.toml -- the vision_attn numbers of Qwen3.6-35B-A3B: vision tower attention (vision_attn_row).
+# make ops builds the op package vision_attn (std_ops/vision_attn, design bf16) with this file.
+
+HEADS = 16
+HEAD_DIM = 72

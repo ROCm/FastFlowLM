@@ -1,0 +1,7 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+# config/moe_combine.toml -- the moe_combine numbers of Qwen3.6-35B-A3B: prefill MoE: sums the expert rows.
+# make ops builds the op package moe_combine (std_ops/moe_combine, design bf16) with this file.
+
+D = 2048
+TOPK = 8
