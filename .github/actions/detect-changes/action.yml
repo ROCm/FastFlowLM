@@ -214,6 +214,13 @@ outputs:
       panel's models (npu_test plan.py PANELS) instead of one model of every
       family. Empty otherwise, and on every other event.
     value: ${{ steps.changes.outputs.panel }}
+  hipep-smoke:
+    description: >
+      The one small oga-hipep model Test Windows HIPEP runs (chat and
+      shutdown) on a pull request that reached it only through shared code on
+      its path (changes.py hipep_smoke); empty for the whole GPU panel, and on
+      every other event.
+    value: ${{ steps.changes.outputs.hipep_smoke }}
 
 runs:
   using: composite
