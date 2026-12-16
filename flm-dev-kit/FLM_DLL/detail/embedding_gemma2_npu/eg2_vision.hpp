@@ -10,6 +10,7 @@
 #include "typedef.hpp"
 #include <map>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include "tensor_utils/q4_npu_eXpress.hpp"
@@ -91,10 +92,13 @@ class EG2_VisionTower{
         npu_app mm_bo;
         uint32_t H = 0, I = 0, QKV_N = 0, OUT_N = 0;
         std::vector<buffer<uint8_t>> w_qkv, w_o, w_glu, w_down;   // per layer, w16 tiles
-        std::map<std::pair<int, uint32_t>, npu_app> mm_apps;      // (kind, rows)
+        std::map<std::tuple<int, uint32_t, uint32_t>, npu_app> mm_apps;   // (kind, first row, rows)
         uint32_t mm_rows = 0;                                     // rows the operands below hold
-        buffer<uint8_t> mx, my, mhid;                             // x (Din H), y (act 6, Dout QKV_N), GEGLU channels
-        npu_app& mm_app(int kind, uint32_t rows);
+        uint32_t chunk_rows = 0;                                  // the layers' pipeline chunk (a multiple of 512; 0: two
+                                                                  // chunks, the first the larger)
+        buffer<uint8_t> mx, mq, my, mhid;                         // x (Din H), y as act 6 of qkv (Dout QKV_N) and of o / down
+                                                                  // (Dout OUT_N), GEGLU channels
+        npu_app& mm_app(int kind, uint32_t r0, uint32_t rows);
         int pre_seq_built_ = -1;                // padded sequence length the patch / position embedding sequences were built for
         std::vector<int> attn_seq_built_;       // per image lengths the attention sequences and operands were built for
         int final_proj_seq_built_ = -1;         // padded token count the final projection sequence was built for

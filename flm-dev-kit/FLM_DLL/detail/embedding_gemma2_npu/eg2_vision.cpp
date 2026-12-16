@@ -65,6 +65,7 @@ EG2_VisionTower::EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_insta
     if (H % eg2_acc16::K_SLICE || I % eg2_acc16::ROUND_N || 3 * H % 16)
         throw std::runtime_error("embedding_gemma2: vision shapes the matmul does not take");
     this->mm_bo = this->mm->create_app();
+    if (const char* e = std::getenv("EMBEDDING_GEMMA2_VISION_CHUNK")) chunk_rows = (uint32_t)std::atoi(e) / 512 * 512;
 
     // // attempting to read the info that vision model needs from config.sub("vision_config")
 
@@ -182,21 +183,25 @@ void EG2_VisionTower::init_weights(SafeTensors &q4nx){
 // FLM_EG2_NO_VISION_CACHE=1 rebuilds every command sequence for every image (the behaviour before the per-layer apps)
 static const bool kNoVisionCache = []{ const char* e = std::getenv("FLM_EG2_NO_VISION_CACHE"); return e && e[0] == '1'; }();
 
-npu_app& EG2_VisionTower::mm_app(int kind, uint32_t rows) {
+// a layer's linear over rows r0 .. r0 + rows (a pipeline chunk), at the chunk's offsets in the operands (x, y and the
+// GEGLU channels are row-major in 512-row rounds, so a chunk is a contiguous part)
+npu_app& EG2_VisionTower::mm_app(int kind, uint32_t r0, uint32_t rows) {
     using namespace eg2_acc16;
-    auto it = mm_apps.find({kind, rows});
+    const auto key = std::make_tuple(kind, r0, rows);
+    auto it = mm_apps.find(key);
     if (it != mm_apps.end()) return it->second;
-    npu_app& a = mm_apps.emplace(std::make_pair(kind, rows), mm->create_app()).first->second;
+    npu_app& a = mm_apps.emplace(key, mm->create_app()).first->second;
     switch (kind) {
-        case MM_QKV: gen_mm(a.seq(), rows, H, QKV_N, 0, 0, 6); break;
-        case MM_O:   gen_mm(a.seq(), rows, H, OUT_N, 0, 0, 6); break;
+        // y as bfp16 x (act 6) at byte x_bytes(r0, Dout): y_offset counts bf16
+        case MM_QKV: gen_mm(a.seq(), rows, H, QKV_N, 0, x_bytes(r0, QKV_N) / 2, 6, x_bytes(r0, H)); break;
+        case MM_O:   gen_mm(a.seq(), rows, H, OUT_N, 0, x_bytes(r0, OUT_N) / 2, 6, x_bytes(r0, H)); break;
         case MM_MLP: {
             // the GEGLU into the hidden channels (arg 3), then down (weights arg 4) reading them
             uint32_t round = 0;
             mm_begin(a.seq(), H, 5);
-            mm_body(a.seq(), round, rows, H, 2 * I, 0, 0, 5, 0, 0, 0, {3, 1, 2});
+            mm_body(a.seq(), round, rows, H, 2 * I, 0, x_bytes(r0, I) / 2, 5, x_bytes(r0, H), 0, 0, {3, 1, 2});
             mm_next(a.seq(), round, I, 6);
-            mm_body(a.seq(), round, rows, I, OUT_N, 0, 0, 6, 0, 0, 0, {0, 3, 4});
+            mm_body(a.seq(), round, rows, I, OUT_N, 0, x_bytes(r0, OUT_N) / 2, 6, x_bytes(r0, I), 0, 0, {0, 3, 4});
             mm_end(a.seq());
             break;
         }
@@ -463,29 +468,22 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
 
     prof.tick("pos_rope");
 
-    // the matmul's operands and sequences for Rp rows (seq_len_padded is a multiple of 512)
+    // the matmul's operands for Rp rows (seq_len_padded is a multiple of 512)
     const uint32_t Rp = (uint32_t)seq_len_padded, seq_len8 = (uint32_t)round_up_to_multiple(seq_len, 8);
     if (Rp % eg2_acc16::ROUND_M) throw std::logic_error("embedding_gemma2: vision rows not a multiple of 512");
     if (mm_rows < Rp) {
         mx = mm_bo.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(Rp, H));
-        my = mm_bo.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(Rp, QKV_N));
+        mq = mm_bo.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(Rp, QKV_N));
+        my = mm_bo.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(Rp, OUT_N));
         mhid = mm_bo.create_bo_buffer<uint8_t>(eg2_acc16::x_bytes(Rp, I));
         mm_rows = Rp;
     }
-    npu_app& qkv_app = mm_app(MM_QKV, Rp);
-    npu_app& o_app = mm_app(MM_O, Rp);
-    npu_app& mlp_app = mm_app(MM_MLP, Rp);
-    auto mm_run = [](npu_app& a, auto& y, auto& x, auto& w) {
-        auto run = a.create_run(y, x, w);
-        run.start();
-        flm::npu::wait_for_completion(run, "embedding_gemma2 vision matmul");
-    };
     // The layers. hidden_state is the residual stream (bf16); the host work between the products is one parallel pass
     // per product over groups of 8 rows (one bfp16 x / y group), rounding to bf16 where the per-op reference rounds.
     const uint32_t NHD = cfg.GEMMA4E_VISION_NUM_ATTENTION_HEADS, DH = cfg.GEMMA4E_VISION_HEAD_DIM;
     if (DH != 64 || NHD * DH != H || (uint32_t)cfg.GEMMA4E_VISION_HIDDEN_SIZE != H)
         throw std::logic_error("embedding_gemma2: vision heads are not 64 wide");
-    const int G = (int)Rp / 8, G8 = (int)seq_len8 / 8, n = seq_len;
+    const int n = seq_len, L = cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS;
     std::vector<int> image_of(n);   // the image of each row
     for (size_t im = 0; im < seq_len_per_image.size(); im++)
         std::fill_n(image_of.begin() + start_seq_len_index_per_image[im], seq_len_per_image[im], (int)im);
@@ -497,88 +495,138 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         for (int r = std::max(8 * g, n); r < 8 * g + 8; r++) std::memset(t + (size_t)(r - 8 * g) * H, 0, (size_t)H * 2);
         eg2_acc16::pack_group(mx.data() + eg2_acc16::x_bytes(8 * g, H), t, H, H);
     };
-    // the first layer's x, norm1 of the embeddings, in every group: the groups from G8 then stay zero, so later layers
-    // write only the groups below G8
-    {
-        const uint16_t* w1 = eg2_host::u16p(layer_norm_1_weight[0].data());
-        #pragma omp parallel num_threads(nt)
-        {
-            std::vector<uint16_t> t((size_t)8 * H);
-            #pragma omp for schedule(static)
-            for (int g = 0; g < G; g++) {
-                for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) rms_bf(&t[(size_t)(r - 8 * g) * H], hs + (size_t)r * H, w1, H);
-                pack(g, t.data());
-            }
+    auto sync_x = [&](uint32_t r0, uint32_t r1) {
+        if (r1 > r0) mx.sync_range_to_device_exact(eg2_acc16::x_bytes(r0, H), eg2_acc16::x_bytes(r1 - r0, H));
+    };
+    auto sync_y = [&](buffer<uint8_t>& y, uint32_t Dout, uint32_t r0, uint32_t r1) {
+        if (r1 > r0) y.sync_range_from_device_exact(eg2_acc16::x_bytes(r0, Dout), eg2_acc16::x_bytes(r1 - r0, Dout));
+    };
+
+    // the layers as a host / NPU pipeline over row chunks (as the text pass): the NPU runs one chunk's linear while the
+    // host works on the rows of another; the attention, over every image, is a layer's one barrier. Chunks from
+    // seq_len8 hold no real row and are not run.
+    const uint32_t R = chunk_rows ? std::min(Rp, chunk_rows) : (Rp / 2 + 511) / 512 * 512;
+    std::vector<std::pair<uint32_t, uint32_t>> chunks;   // (first row, rows)
+    for (uint32_t r0 = 0; r0 < seq_len8; r0 += R) chunks.emplace_back(r0, std::min(R, Rp - r0));
+    using mm_run_t = decltype(mm_app(MM_QKV, 0, R).create_run(mq, mx, w_qkv[0]));
+    std::vector<std::vector<mm_run_t>> busy(chunks.size());
+    auto launch = [&](size_t c, int kind, auto&... args) {
+        busy[c].push_back(mm_app(kind, chunks[c].first, chunks[c].second).create_run(args...));
+        busy[c].back().start();
+    };
+    // per chunk: its linears done, then host(first row, end of its rows with real ones), then npu(chunk) queues its next
+    auto stage = [&](auto&& host, auto&& npu) {
+        for (size_t c = 0; c < chunks.size(); c++) {
+            for (auto& r : busy[c]) flm::npu::wait_for_completion(r, "embedding_gemma2 vision matmul");
+            busy[c].clear();
+            host(chunks[c].first, std::min(chunks[c].first + chunks[c].second, seq_len8));
+            npu(c);
         }
-        mx.sync_range_to_device_exact(0, eg2_acc16::x_bytes(Rp, H));
-    }
-    for(int layer_idx = 0; layer_idx < cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS; layer_idx++){
-        // q, k, v: one product, decoded per real row and head: q and k norm and the 2-D rope, v norm; q x log2(e) and K
-        // encoded into the attention's operands, v kept in bf16 for V^T
-        prof.tick("host");
-        mm_run(qkv_app, my, mx, w_qkv[layer_idx]);
-        prof.tick("npu_qkv");
-        my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(seq_len8, QKV_N));
+    };
+
+    for (int layer_idx = 0; layer_idx <= L; layer_idx++) {
+        // the tail of layer l - 1 (h = h + post_ffn_norm(down)), the head of layer l (x = norm1(h), then q, k, v)
+        const uint16_t* wf = layer_idx > 0 ? eg2_host::u16p(post_ffn_norm_weight[layer_idx - 1].data()) : nullptr;
+        const uint16_t* w1 = layer_idx < L ? eg2_host::u16p(layer_norm_1_weight[layer_idx].data()) : nullptr;
+        stage([&](uint32_t r0, uint32_t r1) {
+            // the first layer writes the chunk's groups from seq_len8 too (zero x rows), which then stay zero
+            const uint32_t re = wf ? r1 : std::min(r0 + R, Rp);
+            if (wf) sync_y(my, OUT_N, r0, r1);
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<uint16_t> t((size_t)8 * H);
+                #pragma omp for schedule(static)
+                for (int g = (int)r0 / 8; g < (int)re / 8; g++) {
+                    if (wf) eg2_acc16::unpack_group(t.data(), H, my.data() + eg2_acc16::x_bytes(8 * g, OUT_N), H);
+                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                        uint16_t* tr = &t[(size_t)(r - 8 * g) * H];
+                        if (wf) {
+                            rms_bf(tr, tr, wf, H);
+                            add_bf(hs + (size_t)r * H, tr, H);
+                        }
+                        if (w1) rms_bf(tr, hs + (size_t)r * H, w1, H);
+                    }
+                    if (w1) pack(g, t.data());
+                }
+            }
+            if (w1) sync_x(r0, re);
+        }, [&](size_t c) {
+            if (w1) launch(c, MM_QKV, mq, mx, w_qkv[layer_idx]);
+        });
+        if (!w1) break;
+        prof.tick("qkv");
+
+        // q, k, v decoded per real row and head: q and k norm and the 2-D rope, v norm; q x log2(e) and K encoded into
+        // the attention's operands, v kept in bf16 for V^T, whose key tiles are encoded once all their rows are
+        std::vector<int> vt_done(vattn_shapes.size(), 0);   // per image, the key tiles with V^T encoded
         {
             const uint16_t* qw = eg2_host::u16p(q_norm_weight[layer_idx].data());
             const uint16_t* kw = eg2_host::u16p(k_norm_weight[layer_idx].data());
             uint16_t* vb = vbuf.data();
             const uint16_t* cs = eg2_host::u16p(cos_emb.data());
             const uint16_t* sn = eg2_host::u16p(sin_emb.data());
-            #pragma omp parallel num_threads(nt)
-            {
-                std::vector<uint16_t> tq((size_t)8 * H), tk((size_t)8 * H);
-                #pragma omp for schedule(static)
-                for (int g = 0; g < G8; g++) {
-                    const uint8_t* y = my.data() + eg2_acc16::x_bytes(8 * g, QKV_N);
-                    eg2_acc16::unpack_group(tq.data(), H, y, H);
-                    eg2_acc16::unpack_group(tk.data(), H, y + (size_t)H * 9, H);
-                    eg2_acc16::unpack_group(vb + (size_t)8 * g * H, H, y + (size_t)2 * H * 9, H);
-                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
-                        const int im = image_of[r], t = r - start_seq_len_index_per_image[im];
-                        const eg2_vattn::shape& sh = vattn_shapes[im];
-                        uint8_t* q = vattn_q.data() + vattn_bases[im].q;
-                        uint8_t* kv = vattn_kv.data() + vattn_bases[im].kv;
-                        const uint16_t* c = cs + (size_t)r * DH;
-                        const uint16_t* s = sn + (size_t)r * DH;
-                        for (uint32_t h = 0; h < NHD; h++) {
-                            const size_t e = (size_t)(r - 8 * g) * H + h * DH;
-                            head64(&tq[e], qw, c, s);
-                            head64(&tk[e], kw, c, s);
-                            head64(vb + (size_t)r * H + h * DH, nullptr, nullptr, nullptr);
-                            eg2_vattn::encode_q(q, sh, t, (int)h, &tq[e]);
-                            eg2_vattn::encode_k(kv, sh, t, (int)h, &tk[e]);
+            stage([&](uint32_t r0, uint32_t r1) {
+                sync_y(mq, QKV_N, r0, r1);
+                #pragma omp parallel num_threads(nt)
+                {
+                    std::vector<uint16_t> tq((size_t)8 * H), tk((size_t)8 * H);
+                    #pragma omp for schedule(static)
+                    for (int g = (int)r0 / 8; g < (int)r1 / 8; g++) {
+                        const uint8_t* y = mq.data() + eg2_acc16::x_bytes(8 * g, QKV_N);
+                        eg2_acc16::unpack_group(tq.data(), H, y, H);
+                        eg2_acc16::unpack_group(tk.data(), H, y + (size_t)H * 9, H);
+                        eg2_acc16::unpack_group(vb + (size_t)8 * g * H, H, y + (size_t)2 * H * 9, H);
+                        for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                            const int im = image_of[r], t = r - start_seq_len_index_per_image[im];
+                            const eg2_vattn::shape& sh = vattn_shapes[im];
+                            uint8_t* q = vattn_q.data() + vattn_bases[im].q;
+                            uint8_t* kv = vattn_kv.data() + vattn_bases[im].kv;
+                            const uint16_t* c = cs + (size_t)r * DH;
+                            const uint16_t* s = sn + (size_t)r * DH;
+                            for (uint32_t h = 0; h < NHD; h++) {
+                                const size_t e = (size_t)(r - 8 * g) * H + h * DH;
+                                head64(&tq[e], qw, c, s);
+                                head64(&tk[e], kw, c, s);
+                                head64(vb + (size_t)r * H + h * DH, nullptr, nullptr, nullptr);
+                                eg2_vattn::encode_q(q, sh, t, (int)h, &tq[e]);
+                                eg2_vattn::encode_k(kv, sh, t, (int)h, &tk[e]);
+                            }
                         }
                     }
                 }
-            }
-            // V^T per image, head and key tile (the tiles past L_valid stay zero)
-            for (size_t im = 0; im < vattn_shapes.size(); im++) {
-                const eg2_vattn::shape& sh = vattn_shapes[im];
-                const int tiles = (sh.L_valid + 7) / 8, first = start_seq_len_index_per_image[im];
-                uint8_t* kv = vattn_kv.data() + vattn_bases[im].kv;
-                #pragma omp parallel for num_threads(nt) collapse(2) schedule(static)
-                for (int h = 0; h < (int)NHD; h++)
-                    for (int kt = 0; kt < tiles; kt++) {
-                        alignas(64) float f[8][64];
-                        const float* rows[8];
-                        for (int j = 0; j < 8; j++) {
-                            const int t = 8 * kt + j;
-                            rows[j] = nullptr;
-                            if (t >= sh.L_valid) continue;
-                            const uint16_t* x = vb + (size_t)(first + t) * H + h * DH;
-                            for (int d = 0; d < 64; d += 16)
-                                _mm512_store_ps(f[j] + d, _mm512_castsi512_ps(_mm512_slli_epi32(
-                                    _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(x + d))), 16)));
-                            rows[j] = f[j];
+                // V^T per image, head and key tile whose rows are all decoded (the tiles past L_valid stay zero)
+                const int done = std::min((int)r1, n);
+                for (size_t im = 0; im < vattn_shapes.size(); im++) {
+                    const eg2_vattn::shape& sh = vattn_shapes[im];
+                    const int first = start_seq_len_index_per_image[im], tiles = (sh.L_valid + 7) / 8;
+                    const int k0 = vt_done[im];
+                    const int k1 = first + sh.L_valid <= done ? tiles : std::clamp((done - first) / 8, k0, tiles);
+                    if (k1 <= k0) continue;
+                    vt_done[im] = k1;
+                    uint8_t* kv = vattn_kv.data() + vattn_bases[im].kv;
+                    #pragma omp parallel for num_threads(nt) collapse(2) schedule(static)
+                    for (int h = 0; h < (int)NHD; h++)
+                        for (int kt = k0; kt < k1; kt++) {
+                            alignas(64) float f[8][64];
+                            const float* rows[8];
+                            for (int j = 0; j < 8; j++) {
+                                const int t = 8 * kt + j;
+                                rows[j] = nullptr;
+                                if (t >= sh.L_valid) continue;
+                                const uint16_t* x = vb + (size_t)(first + t) * H + h * DH;
+                                for (int d = 0; d < 64; d += 16)
+                                    _mm512_store_ps(f[j] + d, _mm512_castsi512_ps(_mm512_slli_epi32(
+                                        _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(x + d))), 16)));
+                                rows[j] = f[j];
+                            }
+                            eg2_vattn::encode_vt(kv, sh, 8 * kt, h, rows);
                         }
-                        eg2_vattn::encode_vt(kv, sh, 8 * kt, h, rows);
-                    }
-            }
+                }
+            }, [](size_t) {});
         }
         vattn_q.sync_to_device();
         vattn_kv.sync_to_device();
-        prof.tick("host");
+        prof.tick("nrope");
 
 #if !defined(FLM_USE_HRX)
         if (guest) {   // cold_mm, mm_then_vattn, the attention of every image, vattn_then_mm: one submission
@@ -595,13 +643,13 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
         vattn_o.sync_from_device();
 
         // o [head][rows][64] per image -> the o product's x
-        {
-            const uint16_t* ob = eg2_host::u16p(vattn_o.data());
+        const uint16_t* ob = eg2_host::u16p(vattn_o.data());
+        stage([&](uint32_t r0, uint32_t r1) {
             #pragma omp parallel num_threads(nt)
             {
                 std::vector<uint16_t> t((size_t)8 * H);
                 #pragma omp for schedule(static)
-                for (int g = 0; g < G8; g++) {
+                for (int g = (int)r0 / 8; g < (int)r1 / 8; g++) {
                     for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
                         const int im = image_of[r];
                         const uint16_t* src = ob + vattn_bases[im].o + (size_t)(r - start_seq_len_index_per_image[im]) * DH;
@@ -611,21 +659,20 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
                     pack(g, t.data());
                 }
             }
-            mx.sync_range_to_device_exact(0, eg2_acc16::x_bytes(seq_len8, H));
-        }
-        prof.tick("host");
-        mm_run(o_app, my, mx, w_o[layer_idx]);
-        prof.tick("npu_o");
-        my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(seq_len8, OUT_N));
-        // h = h + post_o_norm(o); x = norm2(h)
-        {
-            const uint16_t* wo = eg2_host::u16p(post_o_norm_weight[layer_idx].data());
-            const uint16_t* w2 = eg2_host::u16p(layer_norm_2_weight[layer_idx].data());
+            sync_x(r0, r1);
+        }, [&](size_t c) { launch(c, MM_O, my, mx, w_o[layer_idx]); });
+        prof.tick("o");
+
+        // h = h + post_o_norm(o); x = norm2(h); the GEGLU (tanh GELU of gate times up) and down in one submission
+        const uint16_t* wo = eg2_host::u16p(post_o_norm_weight[layer_idx].data());
+        const uint16_t* w2 = eg2_host::u16p(layer_norm_2_weight[layer_idx].data());
+        stage([&](uint32_t r0, uint32_t r1) {
+            sync_y(my, OUT_N, r0, r1);
             #pragma omp parallel num_threads(nt)
             {
                 std::vector<uint16_t> t((size_t)8 * H);
                 #pragma omp for schedule(static)
-                for (int g = 0; g < G8; g++) {
+                for (int g = (int)r0 / 8; g < (int)r1 / 8; g++) {
                     eg2_acc16::unpack_group(t.data(), H, my.data() + eg2_acc16::x_bytes(8 * g, OUT_N), H);
                     for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
                         uint16_t* tr = &t[(size_t)(r - 8 * g) * H];
@@ -636,38 +683,9 @@ std::vector<bf16> EG2_VisionTower::encode(const eg2_image_payload_t& image_paylo
                     pack(g, t.data());
                 }
             }
-            mx.sync_range_to_device_exact(0, eg2_acc16::x_bytes(seq_len8, H));
-        }
-        prof.tick("host");
-        {   // the GEGLU (tanh GELU of gate times up) and down in one submission
-            auto run = mlp_app.create_run(my, mx, w_glu[layer_idx], mhid, w_down[layer_idx]);
-            run.start();
-            flm::npu::wait_for_completion(run, "embedding_gemma2 vision mlp");
-        }
-        prof.tick("npu_mlp");
-        my.sync_range_from_device_exact(0, eg2_acc16::x_bytes(seq_len8, OUT_N));
-        // h = h + post_ffn_norm(down); the next layer's x = norm1(h)
-        {
-            const bool last = layer_idx + 1 == cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS;
-            const uint16_t* wf = eg2_host::u16p(post_ffn_norm_weight[layer_idx].data());
-            const uint16_t* w1 = last ? nullptr : eg2_host::u16p(layer_norm_1_weight[layer_idx + 1].data());
-            #pragma omp parallel num_threads(nt)
-            {
-                std::vector<uint16_t> t((size_t)8 * H);
-                #pragma omp for schedule(static)
-                for (int g = 0; g < G8; g++) {
-                    eg2_acc16::unpack_group(t.data(), H, my.data() + eg2_acc16::x_bytes(8 * g, OUT_N), H);
-                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
-                        uint16_t* tr = &t[(size_t)(r - 8 * g) * H];
-                        rms_bf(tr, tr, wf, H);
-                        add_bf(hs + (size_t)r * H, tr, H);
-                        if (w1) rms_bf(tr, hs + (size_t)r * H, w1, H);
-                    }
-                    if (w1) pack(g, t.data());
-                }
-            }
-            if (!last) mx.sync_range_to_device_exact(0, eg2_acc16::x_bytes(seq_len8, H));
-        }
+            sync_x(r0, r1);
+        }, [&](size_t c) { launch(c, MM_MLP, my, mx, w_glu[layer_idx], mhid, w_down[layer_idx]); });
+        prof.tick("mlp");
     }
 
     // //TODO: FIXME: DEBUG
