@@ -44,7 +44,7 @@ public:
     /// \return sum(num_soft_tokens_per_image) rows of out_dim() bf16, image by image
     std::vector<bf16> encode(const gemma4e_image_payload_t& payload);
 
-    int out_dim() const { return OUT; }
+    int out_dim() const { return OUT_D; }
     const encode_times& last_times() const { return times_; }
 
 private:
@@ -56,7 +56,7 @@ private:
     npu_xclbin_manager* npu;
 
     // dimensions (from config.json vision_config)
-    int H, Hp, I, Ip, DH, NH, NL, PS, PATCH_DIM, PATCH_PAD, POOL, POS, OUT;
+    int H, Hp, I, Ip, DH, NH, NL, PS, PATCH_DIM, PATCH_PAD, POOL, POS, OUT_D;
     float theta;
     bool standardize;
     float eps = 1e-6f;
@@ -93,7 +93,7 @@ private:
     buffer<bf16> patch_in;              // [seq_pad][PATCH_PAD]
     buffer<bf16> patch_out, xn, q, k, v, attn_o, o_out, down_out;
     buffer<bf16> gate_out, up_out;      // [seq_pad][Ip]
-    buffer<bf16> out_in, out_out;       // [tok_pad][Hp], [tok_pad][OUT]
+    buffer<bf16> out_in, out_out;       // [tok_pad][Hp], [tok_pad][OUT_D]
     std::vector<float> hidden;  // the residual stream, fp32
     /// host-only post-norm output. Never write the NPU output BOs (o_out, down_out) on the host without a
     /// sync_to_device: the dirty cache lines would be written back over the next layer's NPU output at its

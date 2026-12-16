@@ -124,10 +124,10 @@ Gemma4Moe_ImageEncoder::Gemma4Moe_ImageEncoder(const LM_Config& config, npu_xclb
     PS = (int)vc.value("GEMMA4E_VISION_PATCH_SIZE", 0u);
     POOL = (int)vc.value("GEMMA4E_POOLING_KERNEL_SIZE", 0u);
     POS = (int)vc.value("GEMMA4E_POSITION_EMBEDDING_SIZE", 0u);
-    OUT = (int)vc.value("GEMMA4E_VISION_IMAGE_OUTPUT_SIZE", 0u);
+    OUT_D = (int)vc.value("GEMMA4E_VISION_IMAGE_OUTPUT_SIZE", 0u);
     theta = vc.value("GEMMA4E_ROPE_THETA", 100.0f);
     standardize = vc.value("GEMMA4E_VISION_STANDARDIZE", true);
-    if (H <= 0 || I <= 0 || DH <= 0 || NH <= 0 || NL <= 0 || PS <= 0 || POOL <= 0 || POS <= 0 || OUT <= 0
+    if (H <= 0 || I <= 0 || DH <= 0 || NH <= 0 || NL <= 0 || PS <= 0 || POOL <= 0 || POS <= 0 || OUT_D <= 0
         || NH * DH != H || DH > 256 || DH % 4 != 0) {
         throw std::runtime_error("gemma4_moe vision_config: missing or inconsistent GEMMA4E_VISION_* keys");
     }
@@ -138,7 +138,7 @@ Gemma4Moe_ImageEncoder::Gemma4Moe_ImageEncoder(const LM_Config& config, npu_xclb
     tile_K = vc.value("VISION_MM_TILE_K", 256u);
     tile_N = vc.value("VISION_MM_TILE_N", 64u);
     eps = vc.value("rms_norm_eps", 1e-6f);
-    if (tile_K % tile_N != 0 || OUT % (int)tile_K != 0) {
+    if (tile_K % tile_N != 0 || OUT_D % (int)tile_K != 0) {
         throw std::runtime_error("gemma4_moe vision: tile / output size mismatch");
     }
     seq_pad_mm = MM_ROW_SIZE * tile_M;
@@ -171,7 +171,7 @@ Gemma4Moe_ImageEncoder::~Gemma4Moe_ImageEncoder() {}
 void Gemma4Moe_ImageEncoder::init_weights(SafeTensors& st) {
     const std::string P = "model.vision.";
     patch_w = load_bo(st, patch_app, P + "patch_embd.weight", (size_t)Hp * PATCH_PAD);
-    out_w = load_bo(st, out_app, P + "embedding_projection.weight", (size_t)Hp * OUT);
+    out_w = load_bo(st, out_app, P + "embedding_projection.weight", (size_t)Hp * OUT_D);
     for (int l = 0; l < NL; l++) {
         const std::string L = P + std::to_string(l) + ".";
         wq[l] = load_bo(st, hh_app, L + "vision_attn.q_proj.weight", (size_t)Hp * Hp);
@@ -461,7 +461,7 @@ std::vector<bf16> Gemma4Moe_ImageEncoder::encode(const gemma4e_image_payload_t& 
     const int tok_pad = round_up(tokens, (int)seq_pad_mm);
     if (out_alloc_pad_ != tok_pad) {
         out_in = out_app.create_bo_buffer<bf16>((size_t)tok_pad * Hp);
-        out_out = out_app.create_bo_buffer<bf16>((size_t)tok_pad * OUT);
+        out_out = out_app.create_bo_buffer<bf16>((size_t)tok_pad * OUT_D);
         out_alloc_pad_ = tok_pad;
     }
     out_in.memset(bf16(0.0f));
@@ -504,14 +504,14 @@ std::vector<bf16> Gemma4Moe_ImageEncoder::encode(const gemma4e_image_payload_t& 
     simd_rms_norm(pooled.data(), out_in.data(), tokens, H, Hp, eps);
     out_in.sync_to_device();
     if (kNoVisionCache || out_built_ != tok_pad) {
-        generate_mm_sequence<bf16, bf16>(*out_app.seq(), tok_pad, Hp, OUT, tile_M, tile_K, tile_N, 8, 8, 8, rtp_address,
+        generate_mm_sequence<bf16, bf16>(*out_app.seq(), tok_pad, Hp, OUT_D, tile_M, tile_K, tile_N, 8, 8, 8, rtp_address,
                                          rtp_sync_lock_id, MM_ROW_SIZE, MM_COL_SIZE, 0, 0, 0, false, true, true, false,
                                          0, 0, -1e4f, 1e6f, false, DH);
         out_built_ = tok_pad;
     }
     out_app(out_in, out_w, out_out);
     out_out.sync_from_device();
-    std::vector<bf16> res(out_out.data(), out_out.data() + (size_t)tokens * OUT);
+    std::vector<bf16> res(out_out.data(), out_out.data() + (size_t)tokens * OUT_D);
     times_.pool_proj = ms_since(t);
     times_.total = ms_since(t_start);
     return res;
