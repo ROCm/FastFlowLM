@@ -17,11 +17,12 @@ name: npu3 packages
 #                 Linux tar.gz (artifact "portable").
 #   win-package   win-build.yml, XRT with the aie4 engines: the Windows zip
 #                 (artifact fastflowlm-windows-<sha>). GitHub-hosted.
-#   corelib-sdk   The only job on the self-hosted npu3 runner, and a small
-#                 one: it downloads the ryzenai-corelib SDK
-#                 zip that src/include/core/corelib_api.hpp pins, from the
-#                 internal Artifactory that only runners inside the network
-#                 reach (fetch_corelib.ps1 -DownloadOnly). A one-day artifact.
+#   corelib-sdk   The only self-hosted job, and a small one, on any
+#                 self-hosted runner (Windows or Linux): it downloads the
+#                 ryzenai-corelib SDK zip that src/include/core/corelib_api.hpp
+#                 pins, from the internal Artifactory that only runners inside
+#                 the network reach (fetch_corelib.ps1 -DownloadOnly, or
+#                 fetch_corelib.sh on Linux). A one-day artifact.
 #   win-core-package
 #                 GitHub-hosted: flm with FLM_ENABLE_CORE against that SDK
 #                 (the win-build action's Core variant), packaged like the
@@ -53,6 +54,7 @@ on:
       - .github/actions/win-build/**
       - .github/script/ci/setup_windows_deps.ps1
       - .github/script/ci/fetch_corelib.ps1
+      - .github/script/ci/fetch_corelib.sh
       - .github/script/ci/check_no_copyleft_libs.sh
       - .github/windows-deps/**
   workflow_dispatch:
@@ -105,16 +107,17 @@ jobs:
       devkit-aie4: true
 
   # The corelib SDK zip: the internal Artifactory is reachable only from
-  # inside the network, so this download is the one corelib step on the
-  # npu3 runner. It writes only under RUNNER_TEMP.
+  # inside the network, so this download is the one corelib step on a
+  # self-hosted runner. Any of them will do, Windows or Linux; it writes only
+  # under RUNNER_TEMP.
   corelib-sdk:
     name: Fetch ryzenai-corelib
-    runs-on: [self-hosted, Windows, npu3]
+    runs-on: [self-hosted]
     timeout-minutes: 15
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.fetch.outputs.version }}
+      version: ${{ steps.fetch-windows.outputs.version || steps.fetch-linux.outputs.version }}
     steps:
       # Only the script and the header that pins the version.
       - name: Checkout the pin and the fetch script
@@ -125,16 +128,25 @@ jobs:
             .github/script/ci
             src/include/core
 
-      - name: Download the pinned ryzenai-corelib
-        id: fetch
+      # The same download either way: fetch_corelib.sh is the Linux twin of
+      # fetch_corelib.ps1 -DownloadOnly.
+      - name: Download the pinned ryzenai-corelib (Windows)
+        id: fetch-windows
+        if: runner.os == 'Windows'
         shell: powershell
         run: .\.github\script\ci\fetch_corelib.ps1 -DownloadOnly -OutDir (Join-Path $env:RUNNER_TEMP "corelib")
+
+      - name: Download the pinned ryzenai-corelib (Linux)
+        id: fetch-linux
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./.github/script/ci/fetch_corelib.sh --out-dir "${RUNNER_TEMP}/corelib"
 
       - name: Upload the corelib SDK
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: corelib-sdk-windows
-          path: ${{ steps.fetch.outputs.archive }}
+          path: ${{ steps.fetch-windows.outputs.archive || steps.fetch-linux.outputs.archive }}
           retention-days: 1
           if-no-files-found: error
 
