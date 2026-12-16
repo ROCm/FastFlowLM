@@ -30,7 +30,7 @@ def _bonsai_8b_args(quant_type, col_block = 256):
 class bonsai_8b_config(ModelConfig, model_arch=ModelArch.BONSAI_8B):
     def __init__(self):
         # one weight buffer = Q1_XW blocks of 32 x 256 (kernels: QMM_X_PER_W)
-        xw = int(os.environ.get("Q1_XW", "4"))
+        xw = int(os.environ.get("Q1_XW", "1"))
         super().__init__(**_bonsai_8b_args(QuantType.Q1_0, 256 * xw))
 
 

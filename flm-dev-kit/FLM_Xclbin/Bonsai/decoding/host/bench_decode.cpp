@@ -36,18 +36,21 @@ static double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
+static bool g_median = false;
+
 template <typename RL>
 static double time_runlist(RL& rl, int reps) {
     rl.execute();
     rl.wait();
-    double best = 1e30;
+    std::vector<double> times;
     for (int r = 0; r < reps; r++) {
         auto t = std::chrono::steady_clock::now();
         rl.execute();
         rl.wait();
-        best = std::min(best, ms_since(t));
+        times.push_back(ms_since(t));
     }
-    return best;
+    std::sort(times.begin(), times.end());
+    return g_median ? times[times.size() / 2] : times.front();
 }
 
 static uint16_t bf16_bits(bf16 v) {
@@ -268,8 +271,9 @@ int main(int argc, char** argv) {
     opts.add_options()("quant", arg_utils::po::value<std::string>()->default_value("q1"), "q1 or q4k (must match the build)");
     opts.add_options()("layers", arg_utils::po::value<int>()->default_value(36), "Layers per token");
     opts.add_options()("ctx", arg_utils::po::value<std::string>()->default_value("8,2048"), "Context lengths");
-    opts.add_options()("xw", arg_utils::po::value<int>()->default_value(4), "q1: 32 x 256 blocks per weight buffer (Makefile Q1_XW)");
+    opts.add_options()("xw", arg_utils::po::value<int>()->default_value(1), "q1: 32 x 256 blocks per weight buffer (Makefile Q1_XW)");
     opts.add_options()("reps", arg_utils::po::value<int>()->default_value(20), "Timed runs per point (best is reported)");
+    opts.add_options()("median", "Report the median run instead of the best");
     opts.add_options()("check-q1", arg_utils::po::value<int>()->default_value(0), "Q1 accuracy check with N x vectors (PROBE=rawx build)");
     opts.add_options()("seed", arg_utils::po::value<uint32_t>()->default_value(1234u), "Random seed");
     opts.add_options()("help,h", "Show this help");
@@ -284,6 +288,7 @@ int main(int argc, char** argv) {
     const int layers = vm["layers"].as<int>();
     const std::vector<int> contexts = parse_list(vm["ctx"].as<std::string>());
     const int reps = vm["reps"].as<int>();
+    g_median = vm.count("median") > 0;
     const int longest = *std::max_element(contexts.begin(), contexts.end());
     const uint32_t kv_rows = (uint32_t)((longest + 1 + 127) / 128 * 128);
 

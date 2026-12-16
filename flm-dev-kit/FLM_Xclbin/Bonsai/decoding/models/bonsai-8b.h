@@ -35,7 +35,7 @@ constexpr int   PARALLEL_ROWS       = 32;
 #define QUANT_TYPE __Q1_0__
 // blocks per weight buffer, from the Makefile (Q1_XW); iron/models/bonsai.py reads the same
 #ifndef QMM_X_PER_W
-#define QMM_X_PER_W 4
+#define QMM_X_PER_W 1
 #endif
 #endif
 

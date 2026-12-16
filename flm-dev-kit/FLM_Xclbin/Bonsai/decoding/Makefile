@@ -33,11 +33,11 @@ ifeq (${PROBE},rawx)
 KERNEL_ARGS += -DDECODE_PROBE_RAW_LM_HEAD_X
 endif
 # Q1_0 only: 32 x 256 blocks per weight buffer (kernel QMM_X_PER_W, IRON col block 256 * Q1_XW)
-Q1_XW ?= 4
+Q1_XW ?= 1
 export Q1_XW
 ifeq (${MODEL_TYPE},BONSAI_8B)
 KERNEL_ARGS += -DQMM_X_PER_W=${Q1_XW}
-ifneq (${Q1_XW},4)
+ifneq (${Q1_XW},1)
 BUILD_NAME := ${BUILD_NAME}_xw${Q1_XW}
 endif
 endif

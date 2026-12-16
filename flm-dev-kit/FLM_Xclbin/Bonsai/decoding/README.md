@@ -20,15 +20,15 @@ make bitstream MODEL_TYPE=BONSAI_8B            # build/BONSAI_8B/xclbins/layer.x
 make bitstream MODEL_TYPE=BONSAI_8B STUB=proj  # projection math stubbed out
 make bitstream MODEL_TYPE=BONSAI_8B PROBE=rawx # lm_head mode skips the final norm (accuracy check)
 make bitstream MODEL_TYPE=BONSAI_8B PROBE=x3   # weight math run 3 times (timing only)
-make bitstream MODEL_TYPE=BONSAI_8B Q1_XW=1    # blocks per weight buffer (default 4)
+make bitstream MODEL_TYPE=BONSAI_8B Q1_XW=4    # 4 blocks per weight buffer (default 1)
 make host                                      # bench_decode.exe
 ```
 
 ## Run
 
 ```bash
-./bench_decode.exe --xclbin build/BONSAI_8B/xclbins/layer.xclbin --quant q1 --xw 4
-./bench_decode.exe --xclbin build/BONSAI_8B_probe_rawx/xclbins/layer.xclbin --quant q1 --xw 4 --check-q1 2
+./bench_decode.exe --xclbin build/BONSAI_8B/xclbins/layer.xclbin --quant q1
+./bench_decode.exe --xclbin build/BONSAI_8B_probe_rawx/xclbins/layer.xclbin --quant q1 --check-q1 2
 ./bench_decode.exe --xclbin build/BONSAI_8B_Q4K/xclbins/layer.xclbin --quant q4k
 ```
 
