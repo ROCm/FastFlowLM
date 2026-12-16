@@ -4,10 +4,18 @@ name: Windows Core Build
 # the DLLs it loads as core-fastflowlm-windows-<sha>. Nothing else: no
 # xclbins, model lists or installer.
 #
-# The corelib version is the one src/include/core/corelib_api.hpp pins;
-# .github/script/ci/fetch_corelib.ps1 downloads it from the internal
-# Artifactory, which only the self-hosted runners reach, so the build runs on
-# one of them instead of a GitHub-hosted runner like win-build.yml's.
+# corelib is not built here. The SDK corelib's own CI published, at the
+# version src/include/core/corelib_api.hpp pins, comes from the internal
+# Artifactory, which only the self-hosted runners reach. So the work is split:
+#
+#   fetch-corelib  self-hosted runner, about a minute: download the SDK zip
+#                  (fetch_corelib.ps1 -DownloadOnly) and hand it on as a
+#                  short-lived artifact.
+#   build          GitHub-hosted runner, like win-build.yml's builds: unpack
+#                  that zip, build and package.
+#
+# The self-hosted runners are the shared NPU test machines (every Windows one
+# has an NPU), so they are held only for the download.
 #
 # Standalone on purpose: no other workflow calls it, so it changes nothing in
 # the existing builds and tests. Dispatch it, or push the
@@ -22,17 +30,49 @@ on:
 permissions:
   contents: read
 
-# A newer run on the same ref replaces an older one: the self-hosted runners
-# are shared with the NPU tests.
+# A newer run on the same ref replaces an older one.
 concurrency:
   group: win-core-build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  fetch-corelib:
+    name: fetch corelib
+    runs-on: [self-hosted, windows, x64, npu, sweep]
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.fetch.outputs.version }}
+    steps:
+      # Only the script and the header that pins the version. Self-hosted
+      # runners outlive the job: leave no token in .git/config.
+      - name: Checkout the pin and the fetch script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/script/ci
+            src/include/core
+
+      - name: Download pinned ryzenai-corelib
+        id: fetch
+        shell: powershell
+        run: .\.github\script\ci\fetch_corelib.ps1 -DownloadOnly
+
+      - name: Upload corelib SDK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corelib-sdk-windows
+          path: ${{ steps.fetch.outputs.archive }}
+          if-no-files-found: error
+          retention-days: 1
+          # A re-run uploads it again.
+          overwrite: true
+
   build:
     name: build (Core)
-    # The same shared machines as the Windows NPU tests.
-    runs-on: [self-hosted, windows, x64, npu, sweep]
+    needs: fetch-corelib
+    # The same runner as win-build.yml's builds.
+    runs-on: windows-2025-vs2026
     timeout-minutes: 120
 
     steps:
@@ -42,53 +82,18 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      # The NPU test jobs check out only part of the repo (sparse-checkout)
-      # into this same folder, and the machine keeps it between jobs.
-      # actions/checkout turns sparse checkout off, but files it had left out
-      # can stay marked skip-worktree and missing (a run had no
-      # .github\windows-deps). Clear those marks, restore the files, and stop
-      # if any file of the commit is still missing.
-      - name: Restore the full checkout
-        shell: powershell
-        run: |
-          # Native commands report through exit codes, checked below.
-          $ErrorActionPreference = "Continue"
-          git sparse-checkout disable
-          git config --local --unset-all core.sparseCheckout
-          git config --local --unset-all core.sparseCheckoutCone
-
-          # git ls-files -v marks skip-worktree files with "S".
-          $skipped = @(git ls-files -v | Where-Object { $_ -cmatch '^S ' } | ForEach-Object { $_.Substring(2) })
-          Write-Host "Files marked skip-worktree: $($skipped.Count)"
-          if ($skipped.Count -gt 0) {
-            $skipped | git update-index --no-skip-worktree --stdin
-            if ($LASTEXITCODE -ne 0) { throw "git update-index failed with exit code $LASTEXITCODE" }
-          }
-
-          $missing = @(git ls-files --deleted)
-          Write-Host "Files missing from the working tree: $($missing.Count)"
-          if ($missing.Count -gt 0) {
-            git checkout HEAD -- .
-            if ($LASTEXITCODE -ne 0) { throw "git checkout failed with exit code $LASTEXITCODE" }
-          }
-
-          $stillMissing = @(git ls-files --deleted)
-          if ($stillMissing.Count -gt 0) {
-            Write-Host "::error title=Restore the full checkout::$($stillMissing.Count) files of the commit are still missing, e.g. $($stillMissing[0])"
-            exit 1
-          }
-          if (-not (Test-Path .github\windows-deps)) {
-            Write-Host "::error title=Restore the full checkout::.github\windows-deps is missing after checkout"
-            exit 1
-          }
-          Write-Host "Checkout is complete."
-          exit 0
+      - name: Download corelib SDK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: corelib-sdk-windows
+          path: .ci-cache/corelib
 
       - name: Build
         id: build
         uses: ./.github/actions/win-build
         with:
           variant: Core
+          corelib-archive: .ci-cache/corelib/ryzenai-corelib-${{ needs.fetch-corelib.outputs.version }}.zip
 
       # flm.exe and the DLLs it loads: the runtime DLLs of the XRT package,
       # then what the build put beside flm.exe, which includes

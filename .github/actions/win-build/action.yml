@@ -9,10 +9,16 @@ inputs:
     description: >
       XRT (the default build), HRX (the HRX runtime), Source (the model
       engines built from source instead of the prebuilt DLLs in lib\xrt), or
-      Core (kernels through ryzenai-corelib, FLM_ENABLE_CORE). Core
-      downloads corelib from the internal Artifactory, so it only builds on
-      a self-hosted runner.
+      Core (kernels through ryzenai-corelib, FLM_ENABLE_CORE, built against
+      the SDK zip given in corelib-archive).
     required: true
+  corelib-archive:
+    description: >
+      Core only: path to the ryzenai-corelib SDK zip, relative to the
+      workspace. fetch_corelib.ps1 -DownloadOnly fetches it from the internal
+      Artifactory on a runner inside the network.
+    required: false
+    default: ''
 
 outputs:
   build-dir:
@@ -59,19 +65,7 @@ runs:
         path: C:\dev
         key: windows-deps-${{ hashFiles('.github/script/ci/setup_windows_deps.ps1', '.github/windows-deps/**') }}
 
-    # The self-hosted runners have an old CMake (3.14) first on PATH, too old
-    # for setup_windows_deps.ps1 and src/CMakeLists.txt. Visual Studio ships
-    # its own CMake and Ninja; put those first. GitHub-hosted runners already
-    # have a recent CMake, so only Core, the self-hosted build, does this.
-    - name: Use Visual Studio's CMake
-      id: vs-cmake
-      if: inputs.variant == 'Core'
-      shell: powershell
-      working-directory: ${{ github.workspace }}
-      run: .\.github\script\ci\use_vs_cmake.ps1
-
     - name: Set up build dependencies
-      id: deps
       shell: powershell
       working-directory: ${{ github.workspace }}
       run: .github\script\ci\setup_windows_deps.ps1
@@ -81,7 +75,6 @@ runs:
     # needs the MSVC environment (cl, link, the SDK) that a developer prompt
     # sets up.
     - name: Set up MSVC environment
-      id: msvc
       uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
       with:
         arch: x64
@@ -153,25 +146,18 @@ runs:
       working-directory: ${{ github.workspace }}
       run: .\hrx-integration\fetch-hrx-release.ps1
 
-    # corelib_api.hpp's #error check is the corelib pin, as hrx-release.env
-    # is the HRX one; fetch_corelib.ps1 reuses a restored zip whose sha256
-    # still matches Artifactory's.
-    - name: Restore ryzenai-corelib
-      if: inputs.variant == 'Core'
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: .ci-cache/corelib/*.zip
-        key: corelib-windows-${{ hashFiles('src/include/core/corelib_api.hpp') }}
-
-    - name: Fetch pinned ryzenai-corelib
+    # Unpacks the SDK zip and checks it is the version corelib_api.hpp pins;
+    # the zip itself comes from the caller (see corelib-archive).
+    - name: Unpack ryzenai-corelib
       id: corelib
       if: inputs.variant == 'Core'
       shell: powershell
       working-directory: ${{ github.workspace }}
-      run: .\.github\script\ci\fetch_corelib.ps1
+      env:
+        CORELIB_ARCHIVE: ${{ inputs.corelib-archive }}
+      run: .\.github\script\ci\fetch_corelib.ps1 -ArchivePath $env:CORELIB_ARCHIVE
 
     - name: Configure CMake
-      id: configure
       shell: powershell
       working-directory: ${{ github.workspace }}/src
       env:
@@ -258,25 +244,3 @@ runs:
           throw 'hrx.dll not found under hrx-integration\.hrx-release; HRX fetch step may have failed'
         }
         [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "path=$($hrxDll.FullName)`n")
-
-    # Annotations can be read without the rights a log download needs, so a
-    # failed Core build names the step that failed in one.
-    - name: Report Core build failure
-      if: failure() && inputs.variant == 'Core'
-      shell: powershell
-      env:
-        OUTCOMES: >-
-          Use Visual Studio's CMake=${{ steps.vs-cmake.outcome }};
-          Set up build dependencies=${{ steps.deps.outcome }};
-          Set up MSVC environment=${{ steps.msvc.outcome }};
-          Fetch pinned ryzenai-corelib=${{ steps.corelib.outcome }};
-          Configure CMake=${{ steps.configure.outcome }};
-          Build=${{ steps.build.outcome }}
-      run: |
-        $failed = @($env:OUTCOMES -split ';' | ForEach-Object { $_.Trim() } |
-          Where-Object { $_ -like '*=failure' } | ForEach-Object { ($_ -split '=')[0] })
-        if ($failed.Count -eq 0) {
-          Write-Host "::error title=Windows Core build::Failed outside the named steps; see the job log."
-          exit 0
-        }
-        Write-Host "::error title=Windows Core build::Failed at: $($failed -join ', '). See that step in the job log."

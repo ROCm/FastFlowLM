@@ -6,30 +6,33 @@
   Works like hrx-integration/fetch-hrx-release.ps1, with one difference: the
   pin is not an .env file. It is the #error version check in
   src/include/core/corelib_api.hpp, so bumping that header is all a corelib
-  update needs.
+  update needs. Nothing here builds corelib; it uses the SDK corelib's own CI
+  published.
 
   1. Reads the version (e.g. 0.259.0) from the header.
   2. Looks through the folder pages of the internal Artifactory under
      $repoPath (the plain listing a browser shows). It holds one folder per
      corelib CI build, run-<number>/; the newest run that has a .zip whose
-     file name names the version is the one used.
-  3. Downloads it (or reuses the copy CI restored from its cache) and checks
-     its SHA-256 against the X-Checksum-Sha256 header Artifactory sends.
-
-  It uses only plain downloads: the REST API (api/storage) answers 403 to
-  a machine without a login.
+     file name names the version is the one used. Only plain downloads are
+     used: the REST API (api/storage) answers 403 without a login.
+  3. Downloads it and checks its SHA-256 against the X-Checksum-Sha256 header
+     Artifactory sends.
   4. Extracts it and checks the headers inside carry the same version, and
      that lib\ryzenai_corelib.lib and bin\ryzenai_corelib.dll are where
      src/CMakeLists.txt looks for them.
+
+  Artifactory is internal, so steps 2-3 only work inside the network. CI
+  splits the work: a self-hosted runner runs -DownloadOnly (steps 1-3) and
+  hands the zip on; the GitHub-hosted build runs -ArchivePath (steps 1 and 4).
+  With neither, all four steps run, e.g. on a developer machine.
 
   Configure FLM with:
 
       -DFLM_ENABLE_CORE=ON -DRYZENAI_CORELIB_ROOT=<the root printed below>
 
   When running in GitHub Actions, also writes `version=<x.y.z>` and
-  `root=<sdk root>` to $env:GITHUB_OUTPUT.
-
-  Artifactory is internal: this only works on a machine inside the network.
+  `archive=<zip path>` (-DownloadOnly) or `root=<sdk root>` (otherwise) to
+  $env:GITHUB_OUTPUT.
 
 .PARAMETER OutDir
   Where the zip is kept and extracted (defaults to <repo>\.ci-cache\corelib).
@@ -37,11 +40,19 @@
 .PARAMETER NameFilter
   A regular expression the archive path must also match. Use it if one
   version has more than one .zip.
+
+.PARAMETER DownloadOnly
+  Stop after the download (steps 1-3) and report the zip's path.
+
+.PARAMETER ArchivePath
+  Use this zip instead of downloading one (steps 1 and 4 only).
 #>
 [CmdletBinding()]
 param(
     [string]$OutDir,
-    [string]$NameFilter = ''
+    [string]$NameFilter = '',
+    [switch]$DownloadOnly,
+    [string]$ArchivePath = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,8 +60,8 @@ Set-StrictMode -Version Latest
 # Invoke-WebRequest in Windows PowerShell 5.1 is very slow with a progress bar.
 $ProgressPreference = 'SilentlyContinue'
 
-# Any error ends the script as a GitHub annotation, which can be read without
-# the rights a log download needs. Newlines must be escaped in one.
+# Any error ends the script as a GitHub annotation, so it shows on the run's
+# page. Newlines must be escaped in one.
 trap {
     $message = "$($_.Exception.Message)".Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
     Write-Host "::error title=fetch_corelib.ps1::$message"
@@ -187,71 +198,100 @@ function Get-RemoteSha256([string]$url) {
     return $value
 }
 
+# Downloads the pinned version's zip into $OutDir and returns its path.
+function Save-Archive([string]$version) {
+    $archiveUri  = Find-Archive $version
+    $downloadUrl = "$baseUrl$archiveUri"
+    $sha256      = Get-RemoteSha256 $downloadUrl
+    $zip = Join-Path $OutDir "ryzenai-corelib-$version.zip"
+
+    # A zip already here from an earlier run is reused when it matches
+    # Artifactory's checksum, which is what a download is checked against too.
+    $reuse = (Test-Path -LiteralPath $zip) -and
+        ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower() -eq $sha256)
+    if ($reuse) {
+        Write-Host "reuse: $zip (sha256 matches Artifactory)"
+    } else {
+        # Older versions' zips are not needed any more.
+        Get-ChildItem -LiteralPath $OutDir -File -Filter 'ryzenai-corelib-*.zip' | Remove-Item -Force
+        Write-Host "download: $downloadUrl"
+        Invoke-WithRetry { Invoke-WebRequest -Uri $downloadUrl -OutFile $zip -UseBasicParsing }
+    }
+
+    $actualSha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+    if ($actualSha -ne $sha256) {
+        throw "zip sha256 mismatch: Artifactory says $sha256, got $actualSha"
+    }
+    Write-Host "CORELIB_ARCHIVE=$archiveUri (sha256 $sha256)"
+    return $zip
+}
+
+# Unpacks the zip, checks it is the pinned version, and returns the SDK root.
+function Expand-Sdk([string]$zip, [string]$version) {
+    $extractDir = Join-Path $OutDir $version
+    if (Test-Path -LiteralPath $extractDir) {
+        Remove-Item -LiteralPath $extractDir -Recurse -Force
+    }
+    Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
+
+    # The SDK root holds include\ryzenai\corelib.h. The zip may wrap it in a
+    # top-level folder, so search for it.
+    $corelibHeaders = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter 'corelib.h' |
+        Where-Object { $_.Directory.Name -eq 'ryzenai' -and $_.Directory.Parent.Name -eq 'include' })
+    if ($corelibHeaders.Count -ne 1) {
+        throw "expected one include\ryzenai\corelib.h in $zip, found $($corelibHeaders.Count)"
+    }
+    $root = $corelibHeaders[0].Directory.Parent.Parent.FullName
+
+    $sdkVersion = Get-SdkVersion (Join-Path $root 'include')
+    if ($sdkVersion -ne $version) {
+        throw "the SDK's headers say $sdkVersion, corelib_api.hpp wants $version"
+    }
+
+    # src/CMakeLists.txt links lib\ryzenai_corelib.lib and copies bin\*.dll beside flm.exe.
+    foreach ($needed in @('lib\ryzenai_corelib.lib', 'bin\ryzenai_corelib.dll')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $root $needed))) {
+            throw "the SDK has no $needed (looked under $root)"
+        }
+    }
+    return $root
+}
+
+function Write-StepOutputs([string]$text) {
+    if (-not $env:GITHUB_OUTPUT) { return }
+    # Append without a BOM: Windows PowerShell 5.1's `Out-File -Encoding utf8`
+    # emits one, which would corrupt the output key name.
+    [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, $text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+if ($DownloadOnly -and $ArchivePath) {
+    throw '-DownloadOnly and -ArchivePath do not go together'
+}
+
 $version = Get-PinnedVersion $header
 Write-Host "corelib_api.hpp pins ryzenai-corelib $version"
 
-$archiveUri  = Find-Archive $version
-$downloadUrl = "$baseUrl$archiveUri"
-$sha256      = Get-RemoteSha256 $downloadUrl
-
-$zip = Join-Path $OutDir "ryzenai-corelib-$version.zip"
-
-# An archive already here (CI restores it from its cache) is reused when it
-# matches Artifactory's checksum, which is what a download is checked against too.
-if ((Test-Path -LiteralPath $zip) -and
-    (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower() -eq $sha256) {
-    Write-Host "reuse: $zip (sha256 matches Artifactory)"
-} else {
-    # Older versions' zips are not needed any more; keep the cache small.
-    Get-ChildItem -LiteralPath $OutDir -File -Filter 'ryzenai-corelib-*.zip' | Remove-Item -Force
-    Write-Host "download: $downloadUrl"
-    Invoke-WithRetry { Invoke-WebRequest -Uri $downloadUrl -OutFile $zip -UseBasicParsing }
-}
-
-$actualSha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
-if ($actualSha -ne $sha256) {
-    throw "zip sha256 mismatch: Artifactory says $sha256, got $actualSha"
-}
-
-$extractDir = Join-Path $OutDir $version
-if (Test-Path -LiteralPath $extractDir) {
-    Remove-Item -LiteralPath $extractDir -Recurse -Force
-}
-Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
-
-# The SDK root holds include\ryzenai\corelib.h. The zip may wrap it in a
-# top-level folder, so search for it.
-$corelibHeaders = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File -Filter 'corelib.h' |
-    Where-Object { $_.Directory.Name -eq 'ryzenai' -and $_.Directory.Parent.Name -eq 'include' })
-if ($corelibHeaders.Count -ne 1) {
-    throw "expected one include\ryzenai\corelib.h in $archiveUri, found $($corelibHeaders.Count)"
-}
-$root = $corelibHeaders[0].Directory.Parent.Parent.FullName
-
-$sdkVersion = Get-SdkVersion (Join-Path $root 'include')
-if ($sdkVersion -ne $version) {
-    throw "the SDK's headers say $sdkVersion, corelib_api.hpp wants $version"
-}
-
-# src/CMakeLists.txt links lib\ryzenai_corelib.lib and copies bin\*.dll beside flm.exe.
-foreach ($needed in @('lib\ryzenai_corelib.lib', 'bin\ryzenai_corelib.dll')) {
-    if (-not (Test-Path -LiteralPath (Join-Path $root $needed))) {
-        throw "the SDK has no $needed (looked under $root)"
+if ($ArchivePath) {
+    if (-not (Test-Path -LiteralPath $ArchivePath)) {
+        throw "no corelib zip at $ArchivePath"
     }
+    $zip = (Resolve-Path -LiteralPath $ArchivePath).Path
+    Write-Host "using: $zip"
+} else {
+    $zip = Save-Archive $version
 }
 
-Write-Host "CORELIB_ARCHIVE=$archiveUri"
+if ($DownloadOnly) {
+    Write-Host "CORELIB_ZIP=$zip"
+    Write-StepOutputs "version=$version`narchive=$zip`n"
+    exit 0
+}
+
+$root = Expand-Sdk $zip $version
 Write-Host "CORELIB_VERSION=$version"
 Write-Host "CORELIB_ROOT=$root"
 Write-Host ""
 Write-Host "Configure FLM with: -DFLM_ENABLE_CORE=ON -DRYZENAI_CORELIB_ROOT=`"$root`""
-if ($env:GITHUB_OUTPUT) {
-    # Append without a BOM: Windows PowerShell 5.1's `Out-File -Encoding utf8`
-    # emits one, which would corrupt the output key name.
-    [System.IO.File]::AppendAllText(
-        $env:GITHUB_OUTPUT,
-        "version=$version`nroot=$root`n",
-        (New-Object System.Text.UTF8Encoding($false)))
-}
+Write-StepOutputs "version=$version`nroot=$root`n"
 # The runner ends the step with the last program's exit code; say it is done.
 exit 0
