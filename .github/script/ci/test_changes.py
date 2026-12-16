@@ -1065,7 +1065,7 @@ class Decide(unittest.TestCase):
             with self.subTest(f=f):
                 out = cli("--files", f)
                 self.assertEqual((families(out), out["suites"], out["asr_full"]),
-                                 ({"r2t2"}, "asr", "true"))
+                                 ({"r2t2", "qwen3-asr"}, "asr", "true"))
 
     def test_family_suites_route_by_catalog_label(self):
         """Decision, embedding and transcription entries go to the suite that
@@ -1681,10 +1681,10 @@ class DevKitFamilies(unittest.TestCase):
         # The reranker's copy of the qwen3 engine serves only the reranker.
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_rerank_npu/qwen3_rerank_prefill.hpp")
         self.assertEqual(devkit_families(out), {"qwen3-reranker"})
-        # r2t2's engine (#1068): ASR only, through either spelling of its dirs.
+        # r2t2's engine (#1068), which qwen3-asr shares: ASR only, through either spelling of its dirs.
         for path in ("flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu/qwen3_asr_npu.cpp",
                      "flm-dev-kit/FLM_DLL/include/models/qwen3_asr/qwen3_asr_npu.hpp"):
-            self.assertEqual(devkit_families(cli("--files", path)), {"r2t2"}, path)
+            self.assertEqual(devkit_families(cli("--files", path)), {"r2t2", "qwen3-asr"}, path)
 
     def test_engines_that_use_another_add_their_families(self):
         # d3_npu compiles qwen3_5vl_npu's vision sources; gemma4e_flash,
@@ -2300,9 +2300,9 @@ class DevKitNoStage(unittest.TestCase):
                            (f"{DLL}detail/d3_npu/tools/x.HPP", {"d3"}),
                            (f"{DLL}detail/d3_npu/tools/x.cuh", {"d3"}),
                            (f"{DLL}detail/d3_npu/tools/CMakeLists.txt", {"d3"}),
-                           (f"{DLL}detail/qwen3_asr_npu/audio/test/x.hpp", {"r2t2"}),
-                           (f"{DLL}detail/qwen3_asr_npu/decoder/qwen3_asr_cpu_decoder.cpp", {"r2t2"}),
-                           (f"{DLL}detail/qwen3_asr_npu/audio/qwen3_asr_audio_encoder.cpp", {"r2t2"}),
+                           (f"{DLL}detail/qwen3_asr_npu/audio/test/x.hpp", {"r2t2", "qwen3-asr"}),
+                           (f"{DLL}detail/qwen3_asr_npu/decoder/qwen3_asr_cpu_decoder.cpp", {"r2t2", "qwen3-asr"}),
+                           (f"{DLL}detail/qwen3_asr_npu/audio/qwen3_asr_audio_encoder.cpp", {"r2t2", "qwen3-asr"}),
                            (f"{DLL}detail/d3_npu/d3_npu.cpp", {"d3"})):
             with self.subTest(path=path):
                 o = self.out(path)

@@ -370,10 +370,12 @@
     },
     "qwen3_asr_npu": {
       "families": [
-        "r2t2"
+        "r2t2",
+        "qwen3-asr"
       ],
       "models": [
-        "r2t2:1.7b"
+        "r2t2:1.7b",
+        "qwen3-asr:1.7b"
       ],
       "uses": []
     },

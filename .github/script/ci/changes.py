@@ -947,9 +947,9 @@ ENGINES = {
     ("gemma_embedding",):                    ("embed-gemma",),
     ("d3",):                                 ("d3",),
     ("whisper",):                            ("whisper-v3", "whisper"),
-    # r2t2 (Confucius4-R2T2) runs on the qwen3_asr engine; qwen3_asr_stream is
-    # its streaming frontend.
-    ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2",),
+    # r2t2 (Confucius4-R2T2) and qwen3-asr (Qwen3-ASR-1.7B) run on the qwen3_asr
+    # engine; qwen3_asr_stream is r2t2's streaming frontend.
+    ("qwen3_asr", "qwen3_asr_stream"):       ("r2t2", "qwen3-asr"),
     # Cohere Transcribe 2: its engine and its server frontend (src/common/cohere_asr).
     ("cohere_asr",):                         ("cohere-transcribe2",),
     # Parakeet-TDT: its engine and its server frontend (src/common/parakeet_tdt).
@@ -1238,7 +1238,7 @@ LABEL_SUITES = (("decision", "decision"), ("reranking", "rerank"), ("embeddings"
 # or a family the given catalog does not list (a removed one, or no catalog at
 # hand).
 NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding",
-                          "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr",
+                          "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr", "qwen3-asr": "asr",
                           "cohere-transcribe2": "asr", "parakeet-tdt-v2": "asr", "parakeet-tdt-v3": "asr",
                           "qwen3-reranker": "rerank"}
 
