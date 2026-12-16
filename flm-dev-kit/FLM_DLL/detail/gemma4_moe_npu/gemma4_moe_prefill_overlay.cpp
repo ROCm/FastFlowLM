@@ -377,7 +377,8 @@ void glu_gather_dma(Seq* seq, npu_tiles tile, npu_bd_id bd, size_t up, size_t ga
 
 /// \brief the rows per core row (m) and 4 x m row blocks a dequant_mm of `rows` rows runs
 ///        with: the fewest blocks of at most 512 rows, m as small as covers them. A re-arm
-///        costs ~50 us, so below ~128 rows saved the plain m = 128 blocks are faster.
+///        costs ~50 us (~20 us in a batched run: its writer merges the BD writes), so
+///        below ~128 rows saved the plain m = 128 blocks are faster.
 /// \param xb the XB geometry (XB_M_MAX: the second XB buffer overlaps y_acc's start)
 overlay_t::dq_geometry pick_geometry(uint32_t rows, bool xb = false) {
     assert(rows > 0);
