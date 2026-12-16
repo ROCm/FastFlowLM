@@ -76,6 +76,85 @@ bool decode_rgb(ImageReader& reader, const std::string& bytes, image_data_t& out
     return reader.from_rgb8(rgb.data(), h, w, out);
 }
 
+/// one axis of the processor's resize (torchvision bicubic, antialias, on uint8): per output pixel the first input
+/// pixel and kernel weights in fixed point, quantized as torchvision's uint8 path does it
+struct ResizeTaps {
+    int taps = 0, precision = 0;
+    std::vector<int> first, count;
+    std::vector<int32_t> weights;   // [out][taps]
+};
+
+ResizeTaps bicubic_taps(int in, int out) {
+    const double scale = static_cast<double>(in) / out;
+    const double support = scale >= 1.0 ? 2.0 * scale : 2.0;
+    const double inv_scale = scale >= 1.0 ? 1.0 / scale : 1.0;
+    const auto cubic = [](double x) {
+        constexpr double a = -0.5;
+        x = std::abs(x);
+        if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0;
+        if (x < 2.0) return (((x - 5.0) * x + 8.0) * x - 4.0) * a;
+        return 0.0;
+    };
+    ResizeTaps t;
+    t.taps = static_cast<int>(std::ceil(2.0 * support)) + 1;
+    t.first.resize(out);
+    t.count.resize(out);
+    std::vector<double> w(static_cast<size_t>(out) * t.taps, 0.0);
+    double w_max = 0.0;
+    for (int i = 0; i < out; i++) {
+        const double center = scale * (i + 0.5);
+        const int lo = std::max(static_cast<int>(center - support + 0.5), 0);
+        const int n = std::min(static_cast<int>(center + support + 0.5), in) - lo;
+        double* row = w.data() + static_cast<size_t>(i) * t.taps;
+        double total = 0.0;
+        for (int j = 0; j < n; j++) total += row[j] = cubic((j + lo - center + 0.5) * inv_scale);
+        for (int j = 0; j < n; j++) w_max = std::max(w_max, row[j] /= total);
+        t.first[i] = lo;
+        t.count[i] = n;
+    }
+    // the most fractional bits that keep the largest weight in int16
+    while (t.precision < 22 && static_cast<int>(0.5 + w_max * (1 << (t.precision + 1))) < (1 << 15)) t.precision++;
+    const double one = static_cast<double>(1 << t.precision);
+    t.weights.resize(w.size());
+    for (size_t k = 0; k < w.size(); k++)
+        t.weights[k] = static_cast<int32_t>(w[k] < 0.0 ? std::ceil(w[k] * one - 0.5) : std::floor(w[k] * one + 0.5));
+    return t;
+}
+
+uint8_t fixed_to_u8(int32_t sum, int precision) {
+    return static_cast<uint8_t>(std::clamp((sum + (1 << (precision - 1))) >> precision, 0, 255));
+}
+
+/// planar RGB resize, bit for bit the processor's: the horizontal pass, rounded to uint8, then the vertical pass
+std::vector<uint8_t> resize_like_processor(const uint8_t* src, int width, int height, int tw, int th) {
+    const ResizeTaps h = bicubic_taps(width, tw), v = bicubic_taps(height, th);
+    std::vector<uint8_t> mid(static_cast<size_t>(3) * height * tw), dst(static_cast<size_t>(3) * th * tw);
+    for (int r = 0; r < 3 * height; r++) {
+        const uint8_t* in = src + static_cast<size_t>(r) * width;
+        uint8_t* out = mid.data() + static_cast<size_t>(r) * tw;
+        for (int x = 0; x < tw; x++) {
+            const int32_t* w = h.weights.data() + static_cast<size_t>(x) * h.taps;
+            const uint8_t* p = in + h.first[x];
+            int32_t sum = 0;
+            for (int j = 0; j < h.count[x]; j++) sum += w[j] * p[j];
+            out[x] = fixed_to_u8(sum, h.precision);
+        }
+    }
+    std::vector<int32_t> acc(tw);
+    for (int c = 0; c < 3; c++)
+        for (int y = 0; y < th; y++) {
+            std::fill(acc.begin(), acc.end(), 0);
+            const int32_t* w = v.weights.data() + static_cast<size_t>(y) * v.taps;
+            for (int j = 0; j < v.count[y]; j++) {
+                const uint8_t* in = mid.data() + (static_cast<size_t>(c) * height + v.first[y] + j) * tw;
+                for (int x = 0; x < tw; x++) acc[x] += w[j] * in[x];
+            }
+            uint8_t* out = dst.data() + (static_cast<size_t>(c) * th + y) * tw;
+            for (int x = 0; x < tw; x++) out[x] = fixed_to_u8(acc[x], v.precision);
+        }
+    return dst;
+}
+
 /// the processor's aspect-ratio-preserving size: at most kMaxPatches patches, sides multiples of 48
 std::pair<int, int> target_size(int width, int height) {
     const double factor = std::sqrt(static_cast<double>(kMaxPatches) * kPatch * kPatch / (static_cast<double>(width) * height));
@@ -151,7 +230,7 @@ void EmbeddingGemma2::add_image(const std::string& url, eg2_image_payload_t& pay
     std::vector<uint8_t> resized;
     const uint8_t* src = reinterpret_cast<const uint8_t*>(chw.pixels.data());
     if (tw != width || th != height) {
-        resized = imgproc::resize_bicubic_antialias_rgb_planar_optimized(src, width, height, tw, th, true);
+        resized = resize_like_processor(src, width, height, tw, th);
         src = resized.data();
     }
     std::vector<float> scaled(static_cast<size_t>(tw) * th * 3);

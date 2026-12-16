@@ -11,6 +11,14 @@ set(CMAKE_BUILD_TYPE Release)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# OpenMP: the host parts of the text engine and of the media towers run multi-threaded
+find_package(OpenMP)
+if(OpenMP_CXX_FOUND)
+    message(STATUS "OpenMP found - enabling multi-threading support")
+else()
+    message(WARNING "OpenMP not found - optimized functions will run single-threaded")
+endif()
+
 # Force x64 architecture on Windows
 if(WIN32)
     set(CMAKE_GENERATOR_PLATFORM x64)
@@ -108,6 +116,14 @@ target_compile_options(embedding_gemma2_npu PUBLIC
     $<$<BOOL:${MSVC}>:/arch:AVX512 /O2 /fp:fast>
     $<$<NOT:$<BOOL:${MSVC}>>:-mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -O3>
 )
+
+if(OpenMP_CXX_FOUND)
+    target_compile_options(embedding_gemma2_npu PUBLIC
+        $<$<BOOL:${MSVC}>:/openmp>
+        $<$<NOT:$<BOOL:${MSVC}>>:-fopenmp>
+    )
+    target_link_libraries(embedding_gemma2_npu PUBLIC OpenMP::OpenMP_CXX)
+endif()
 
 # Add AVX2 specific link flags for MSVC
 if(MSVC)

@@ -16,15 +16,20 @@
 ///        tokens and, on that mean, the 512 -> 768 projection (linear, so pooling first is exact).
 #include "models/embedding_gemma2/embedding_gemma2_npu.hpp"
 #include "eg2_acc16.hpp"
+#include "eg2_audio.hpp"
 #include "eg2_host.hpp"
 #include "eg2_launch.hpp"
 #include "eg2_swa.hpp"
+#include "eg2_vision.hpp"
+#include "tensor_utils/safe_tensors.hpp"
 #include "utils/utils.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -95,6 +100,12 @@ struct embedding_gemma2_npu::Impl {
     std::map<uint32_t, npu_app> swa_apps;   // by the real rows
     stage_timer T;
 
+    // the media towers (the gemma4-it e4b kernels): built when the package names their weights
+    std::string xclbin_dir;
+    eg2_tower::eg2_tower_cfg tower_cfg;
+    std::unique_ptr<eg2_tower::EG2_VisionTower> vision;
+    std::unique_ptr<eg2_tower::EG2_AudioTower> audio;
+
     Impl(LM_Config c, npu_xclbin_manager* n) : config(c), npu(n) {
         const nlohmann::json& tc = config.sub("text_config");
         L = cfg_get<uint32_t>(tc, "num_hidden_layers", 0);
@@ -118,6 +129,7 @@ struct embedding_gemma2_npu::Impl {
         const std::string dir = utils::path_join(config.exec_path, "xclbins", config.model_name);
         const char* xd = std::getenv("EMBEDDING_GEMMA2_XCLBIN_DIR");
         const std::string d = xd ? std::string(xd) : dir;
+        xclbin_dir = d;
         mm_mgr = npu->register_xclbin(utils::path_join(d, "mm.xclbin"));
         bo_maker = mm_mgr->create_app();
         const char* sm = std::getenv("EMBEDDING_GEMMA2_SLIDING_MM");
@@ -229,6 +241,73 @@ struct embedding_gemma2_npu::Impl {
             load_bfp16(q4nx, w, p + "ple_block.per_layer_projection.weight", D, DP);
             retile(Y.w_proj, DP, D, rows_of(w, DP));
         }
+        load_towers();
+    }
+
+    /// a tower's weight file from the config key (absolute, or relative to the package), "" when not named
+    std::string tower_weight_path(const char* key) const {
+        const std::string rel = config.get<std::string>(key, "");
+        if (rel.empty()) return "";
+        if (std::filesystem::path(rel).is_absolute() || std::filesystem::exists(rel)) return rel;
+        return utils::path_join(config.model_path, rel);
+    }
+
+    void load_towers() {
+        const std::string vp = tower_weight_path("vision_model_weight"), ap = tower_weight_path("audio_model_weight");
+        if (vp.empty() && ap.empty()) return;
+        tower_cfg = eg2_tower::eg2_tower_cfg::from(config);
+        if (!vp.empty()) {
+            if (!std::filesystem::exists(vp)) throw std::runtime_error("embedding_gemma2: missing vision weights " + vp);
+            vision = std::make_unique<eg2_tower::EG2_VisionTower>(config, npu, tower_cfg, xclbin_dir);
+            SafeTensors st(vp);
+            vision->init_weights(st);
+        }
+        if (!ap.empty()) {
+            if (!std::filesystem::exists(ap)) throw std::runtime_error("embedding_gemma2: missing audio weights " + ap);
+            audio = std::make_unique<eg2_tower::EG2_AudioTower>(config, npu, tower_cfg, xclbin_dir);
+            SafeTensors st(ap);
+            audio->init_weights(st);
+        }
+    }
+
+    std::vector<float> encode_images(const eg2_image_payload_t& p) {
+        if (!vision) throw std::runtime_error("embedding_gemma2: the package has no vision tower");
+        if (p.num_images == 0) return {};
+        if (p.pixel_values.size() != p.num_images || p.valid_patch_size_per_image.size() != p.num_images ||
+            p.image_grid_pairs_per_image.size() != p.num_images || p.num_soft_tokens_per_image.size() != p.num_images ||
+            p.image_patch__element_per_patch.size() != p.num_images)
+            throw std::runtime_error("embedding_gemma2: image payload sizes");
+        size_t rows = 0;
+        for (unsigned int n : p.num_soft_tokens_per_image) rows += n;
+        const std::vector<bf16> y = vision->encode(p);   // the images' soft tokens back to back, then padding
+        if (y.size() < rows * D) throw std::runtime_error("embedding_gemma2: vision tower output size");
+        std::vector<float> out(rows * D);
+        for (size_t i = 0; i < out.size(); i++) out[i] = (float)y[i];
+        return out;
+    }
+
+    std::vector<float> encode_audios(const eg2_audio_payload_t& p) {
+        if (!audio) throw std::runtime_error("embedding_gemma2: the package has no audio tower");
+        if (p.num_audios == 0) return {};
+        if (p.mel_spectrograms.size() != p.num_audios || p.mel_spectrogram_frames_per_audio.size() != p.num_audios ||
+            p.mel_spectrogram_bins_per_audio.size() != p.num_audios || p.num_soft_tokens_per_audio.size() != p.num_audios)
+            throw std::runtime_error("embedding_gemma2: audio payload sizes");
+        const std::vector<bf16> y = audio->encode(p);
+        size_t rows = 0;
+        for (unsigned int n : p.num_soft_tokens_per_audio) rows += n;
+        std::vector<float> out(rows * D, 0.0f);
+        float* o = out.data();
+        for (unsigned int i = 0; i < p.num_audios; i++) {
+            // the clip's frames after the two stride-2 convolutions; the frontend's soft-token count is the same
+            const int have = audio->last_seq_len_per_audio.at(i), want = (int)p.num_soft_tokens_per_audio[i];
+            if (have != want)
+                std::fprintf(stderr, "embedding_gemma2: audio %u: %d tower frames for %d soft tokens\n", i, have, want);
+            const int n = std::min(have, want);
+            const size_t src = (size_t)audio->last_start_per_audio.at(i) * D;
+            for (size_t k = 0; k < (size_t)n * D; k++) o[k] = (float)y.at(src + k);
+            o += (size_t)want * D;
+        }
+        return out;
     }
 
     // ---- NPU calls ----
@@ -698,5 +777,13 @@ std::vector<float> embedding_gemma2_npu::embed_f32(const std::vector<int>& ids, 
 }
 
 int embedding_gemma2_npu::max_input_tokens() const { return MAX_TOKENS; }
+
+std::vector<float> embedding_gemma2_npu::encode_images(const eg2_image_payload_t& images) { return _impl->encode_images(images); }
+
+std::vector<float> embedding_gemma2_npu::encode_audios(const eg2_audio_payload_t& audios) { return _impl->encode_audios(audios); }
+
+bool embedding_gemma2_npu::has_vision() const { return _impl->vision != nullptr; }
+
+bool embedding_gemma2_npu::has_audio() const { return _impl->audio != nullptr; }
 
 int embedding_gemma2_npu::embedding_dim() const { return (int)OUT; }

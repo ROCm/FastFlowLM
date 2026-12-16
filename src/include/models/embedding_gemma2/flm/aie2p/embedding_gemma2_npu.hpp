@@ -26,9 +26,9 @@ struct eg2_embed_span {
 
 /// images, preprocessed as for gemma4-it (src/common/AutoModel/modeling_gemma4e_image.cpp)
 struct eg2_image_payload_t {
-    std::vector<std::pair<int, int>> image_patch__element_per_patch;   // [num_images][width, height]
+    std::vector<std::pair<int, int>> image_patch__element_per_patch;   // [num_images](max_patches padded, 768 elements per patch)
     std::vector<uint32_t> valid_patch_size_per_image;                  // [num_images], unpadded patches
-    std::vector<std::vector<bf16>> pixel_values;                       // [num_images][patches * 768]
+    std::vector<std::vector<bf16>> pixel_values;                       // [num_images][max_patches * 768]
     std::vector<std::vector<int>> image_grid_pairs_per_image;          // [num_images][patches * 2], (x, y)
     std::vector<unsigned int> num_soft_tokens_per_image;               // [num_images]
     unsigned int num_images = 0;

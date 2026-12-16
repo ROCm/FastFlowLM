@@ -11,6 +11,7 @@
 #include "../phi4_core/test_support.hpp"
 #include <cmath>
 #include <cstring>
+#include <map>
 
 namespace {
 // the stand-in tokenizer: one id per byte (byte + 10), so no text id is special; "<image>" stands for the
@@ -69,6 +70,25 @@ std::string png_uri(unsigned w, unsigned h, uint8_t r, uint8_t g, uint8_t b, uin
         rgba[i * 4 + 2] = b;
         rgba[i * 4 + 3] = a;
     }
+    unsigned char* png = nullptr;
+    size_t size = 0;
+    TEST_REQUIRE(lodepng_encode32(&png, &size, rgba.data(), w, h) == 0);
+    std::string bytes(reinterpret_cast<char*>(png), size);
+    std::free(png);
+    return "data:image/png;base64," + base64::to_base64(bytes);
+}
+
+/// an opaque PNG with fine detail in every channel, so every tap of the resize counts
+std::string pattern_png_uri(unsigned w, unsigned h) {
+    std::vector<uint8_t> rgba(size_t(w) * h * 4);
+    for (unsigned y = 0; y < h; y++)
+        for (unsigned x = 0; x < w; x++) {
+            uint8_t* p = rgba.data() + (size_t(y) * w + x) * 4;
+            p[0] = uint8_t(x * 7 + y * 3);
+            p[1] = uint8_t(x * x + y * 13);
+            p[2] = uint8_t((x ^ y) * 5);
+            p[3] = 255;
+        }
     unsigned char* png = nullptr;
     size_t size = 0;
     TEST_REQUIRE(lodepng_encode32(&png, &size, rgba.data(), w, h) == 0);
@@ -187,6 +207,35 @@ void test_media() {
         TEST_REQUIRE(count(model.last.ids, 258880) == soft);
         TEST_REQUIRE(float(model.images.pixel_values[0][0]) == 1.0f);   // transparent over white
     }
+    // the resize is the processor's bit for bit (torchvision bicubic, antialias, on uint8): the FNV-1a hash of the
+    // resized planar RGB, read back from the patches, against torchvision's, enlarged and reduced
+    std::map<uint16_t, uint8_t> level;   // bf16(k / 255) -> k
+    for (int k = 0; k < 256; k++) {
+        const bf16 v(float(k) * (1.0f / 255.0f));
+        uint16_t bits;
+        std::memcpy(&bits, &v, 2);
+        TEST_REQUIRE(level.emplace(bits, uint8_t(k)).second);
+    }
+    const std::tuple<unsigned, unsigned, uint64_t> resizes[] = {{50, 30, 0x0bd8ddc381eeb530ull},
+                                                                {1200, 700, 0x63f864f4bf3e03c6ull}};
+    for (const auto& [w, h, hash] : resizes) {
+        model.embed({{"input", {{"content", {image_part(pattern_png_uri(w, h))}}}}});
+        const auto& pv = model.images.pixel_values[0];
+        constexpr unsigned tw = 1008, th = 576, pw = tw / 16;   // both sizes resize to 1008 x 576
+        TEST_REQUIRE(model.images.valid_patch_size_per_image[0] == pw * (th / 16));
+        uint64_t fnv = 0xcbf29ce484222325ull;
+        for (unsigned c = 0; c < 3; c++)
+            for (unsigned y = 0; y < th; y++)
+                for (unsigned x = 0; x < tw; x++) {
+                    uint16_t bits;
+                    std::memcpy(&bits, &pv[size_t((y / 16) * pw + x / 16) * 768 + ((y % 16) * 16 + x % 16) * 3 + c], 2);
+                    const auto it = level.find(bits);
+                    TEST_REQUIRE(it != level.end());
+                    fnv = (fnv ^ it->second) * 0x100000001b3ull;
+                }
+        TEST_REQUIRE(fnv == hash);
+    }
+
     const std::pair<double, size_t> clips[] = {{31.0, 750}, {0.05, 1}};
     for (const auto& [seconds, soft] : clips) {
         model.embed({{"input", {{"content", {audio_part(wav_b64(seconds))}}}}});
