@@ -1451,7 +1451,13 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode_vg(void* image_pa
         return e && std::atoi(e) > 0 ? std::atoi(e) : std::max(1, q4m_vsimd::threads() / lanes);
     }();
     std::vector<int> part{0};
-    for (int k = 1; k < lanes; k++) part.push_back(std::min(seq, (int)((long)seq * k / lanes + 15) / 16 * 16));
+    // split at a multiple of 256 rows (a GEMM round) where the parts can take one each: no part pays for a partial round
+    // the whole image would not
+    for (int k = 1; k < lanes; k++) {
+        const long at = (long)seq * k / lanes;
+        const int r256 = (int)((at + 128) / 256 * 256);
+        part.push_back(r256 > part.back() && r256 < seq ? r256 : std::min(seq, (int)(at + 15) / 16 * 16));
+    }
     part.push_back(seq);
     auto in_parts = [&](const std::function<void(int m0, int n)>& f) {
         if (lanes == 1) { f(0, seq); return; }
@@ -1473,9 +1479,12 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode_vg(void* image_pa
     zero_counts();
     in_parts([&](int m0, int n) { qkv_rows(0, m0, n); });
     vp.tick(vis_prof::QKV);
+    static const bool mha_prof = std::getenv("Q4MV_GEMM_PROF") != nullptr;
     for (int l = 0; l < (int)QWEN4_MOE_VISION_NUM_LAYERS; l++) {
+        const auto m_t0 = std::chrono::steady_clock::now();
         va2_q.sync_to_device();
         va2_kv.sync_to_device();
+        const auto m_t1 = std::chrono::steady_clock::now();
 #if !defined(FLM_USE_HRX)
         if (ll.ready) {
             if (!va2_rl) {
@@ -1489,7 +1498,13 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode_vg(void* image_pa
         } else
 #endif
             for (size_t i = 0; i < vg_images.size(); i++) va2_apps[i](vg_att, va2_q, va2_kv);
+        const auto m_t2 = std::chrono::steady_clock::now();
         vg_att.sync_from_device();
+        if (mha_prof) {
+            auto ms = [](std::chrono::steady_clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+            std::fprintf(stderr, "[q4m_vgemm] mha l %d: sync in %.2f (q %zu kv %zu B) run %.2f sync out %.2f ms\n", l, ms(m_t1 - m_t0),
+                         va2_q.size(), va2_kv.size(), ms(m_t2 - m_t1), ms(std::chrono::steady_clock::now() - m_t2));
+        }
         vp.tick(vis_prof::MHA);
         const int next = l + 1 < (int)QWEN4_MOE_VISION_NUM_LAYERS ? l + 1 : -1;
         if (next >= 0) zero_counts();
