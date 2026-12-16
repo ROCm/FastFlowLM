@@ -138,7 +138,11 @@ function Find-Archive([string]$version) {
 
     # Only look inside folders named after this version, not every version.
     $candidates = @()
-    foreach ($entry in Get-FolderEntries '') {
+    $topEntries = @(Get-FolderEntries '')
+    # Show the layout in the log, so a lookup that finds nothing can be fixed.
+    Write-Host "$($topEntries.Count) entries under $baseUrl, the last 40:"
+    $topEntries | Select-Object -Last 40 | ForEach-Object { Write-Host "  $_" }
+    foreach ($entry in $topEntries) {
         if ($entry -notmatch $versionPattern) { continue }
         if ($entry -like '*.zip') {
             $candidates += $entry
