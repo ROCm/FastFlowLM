@@ -180,6 +180,8 @@ private:
         conv_t conv;
         std::vector<uint8_t> conv_bx;     // run_conv over more than one call: copies
         std::vector<uint16_t> conv_c;
+        buffer<u8> ht;    // run_fused transposed: the hidden as w2's w (only the NPU writes it; its biases stay zero)
+        uint32_t ht_nb = 0;   // the N blocks of ht's layout (another layout puts hidden where its biases are: zeroed again)
     };
     struct weight_t {
         buffer<u8> w;
@@ -188,13 +190,16 @@ private:
         int dup = 0;   // add_exact_weight: chunks [dup, 2 dup) of A repeat chunks [0, dup) (dup = K / 128)
         std::vector<int32_t> perm;   // empty: in order
         std::vector<float> bias;     // bf16 values, what the cores add (the rest of A gets it too)
+        buffer<u8> xt;               // run_fused transposed: W as the x of a product (its rows in whole rounds), made once
     };
+    /// w.xt from w.w: a 16-column sub-block of a W chunk is a 16-row x block, byte for byte
+    void make_xt(weight_t& w);
     /// the add_* functions: W bf16 rows, or (encoded) bfp16 rows
     int add(const void* W, bool encoded, int N, int K, const float* bias, const int32_t* perm, bool exact_a);
     int add_exact(const void* W, bool encoded, int N, int K, const float* bias, bool exact_a);
     int add_glu(const void* W1, const void* W3, bool encoded, int n0, int n1, int K, const int32_t* perm, bool exact_a);
-    // rounds, kc, nb, act, ldx, y_elems, x_words, xp
-    using shape_t = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, size_t, size_t, uint32_t>;
+    // rounds, kc, nb, act, ldx, y_elems, x_words, xp, w_words
+    using shape_t = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, size_t, size_t, uint32_t, size_t>;
     /// act 2 (SwiGLU into the next product's x) / 4 (GELU into it): ldx its 16-row block pitch in words, y_elems 2 x its first
     /// chunk's word offset; x_words: x's first 16-row block; xp: x's 16-row block pitch in words (0: kc chunks)
     npu_app& app_for(const shape_t& s);

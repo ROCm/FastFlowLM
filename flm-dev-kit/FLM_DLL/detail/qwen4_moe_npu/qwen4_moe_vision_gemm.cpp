@@ -354,15 +354,32 @@ int q4m_vgemm::add_glu(const void* W1, const void* W3, bool encoded, int n0, int
     return (int)weights_.size() - 1;
 }
 
+/// W as the x of a product: a 16-column block of w (one jp of a half chunk) holds the same bytes as a 16-row block of x
+/// (each 9-byte block is 8 k of one row / column), so W^T's x is w's blocks reordered. Its rows (W's columns) in whole rounds.
+void q4m_vgemm::make_xt(weight_t& w) {
+    const uint32_t KC = w.k_pad / 128, rows = (w.N + 255) / 256 * 256;
+    buffer<u8> xt = io_app_.create_bo_buffer<u8>(seqg::x_bytes(rows, w.k_pad));
+    constexpr size_t BLOCK = seqg::X_BLOCK_WORDS * 4;
+#pragma omp parallel for num_threads(simd::threads())
+    for (int rb = 0; rb < (int)rows / 16; rb++)
+        for (uint32_t kc = 0; kc < KC; kc++) {
+            const size_t half = ((((size_t)rb / 64 * seqg::COLUMNS + rb / 8 % 8) * KC + kc) * 2 + rb / 4 % 2) * seqg::W_HALF_WORDS;
+            std::memcpy(xt.data() + ((size_t)rb * KC + kc) * BLOCK, w.w.data() + (half + (size_t)(rb % 4) * seqg::X_BLOCK_WORDS) * 4, BLOCK);
+        }
+    xt.sync_to_device();
+    w.xt = std::move(xt);
+}
+
 namespace {
 template <class S>   // q4m_vgemm::shape_t
 seqg::call_t call_of(const S& s) {
-    const auto& [rounds, kc, nb, act, ldx, y_elems, x_words, xp] = s;
+    const auto& [rounds, kc, nb, act, ldx, y_elems, x_words, xp, w_words] = s;
     seqg::call_t call{rounds, kc, nb, nb * seqg::BLOCK_COLS, act};
     call.ldx = ldx;
     call.y_elems = y_elems;
     call.x_words = x_words;
     call.xp = xp;
+    call.w_words = w_words;
     return call;
 }
 }  // namespace
@@ -639,7 +656,7 @@ void q4m_vgemm::run(const rows_fn& A, int M, std::initializer_list<out_t> outs, 
             const auto t2 = clk::now();
             const size_t ye = (size_t)rows16 * w.n_pad;
             if (late_from < 0 && !pre) out_y(io, parts * ye * sizeof(u16));
-            call(shape_t{(uint32_t)R, KC, (uint32_t)(w.n_pad / 1024), 0, 0, 0, 0, 0}, io.y, io.x, w.w);
+            call(shape_t{(uint32_t)R, KC, (uint32_t)(w.n_pad / 1024), 0, 0, 0, 0, 0, 0}, io.y, io.x, w.w);
             const auto t3 = clk::now();
             from_y(io, parts * ye * sizeof(u16));
             const auto t3s = clk::now();
@@ -698,8 +715,8 @@ void q4m_vgemm::run_conv(const rows_fn& A, int M, int bu, int c, const std::func
         const auto t1 = clk::now();
         flush_out(io.bx, br);
         out_y(io, ye * sizeof(u16));
-        call_chain(shape_t{(uint32_t)R, KC, (uint32_t)(g.n_pad / 1024), 3, KC2 * seqg::X_BLOCK_WORDS, 0, 0, 0},
-                   shape_t{(uint32_t)R, KC, (uint32_t)(w.n_pad / 1024), 0, 0, 0, 0, 0}, io.y, io.x, g.w, io.bx, w.w);
+        call_chain(shape_t{(uint32_t)R, KC, (uint32_t)(g.n_pad / 1024), 3, KC2 * seqg::X_BLOCK_WORDS, 0, 0, 0, 0},
+                   shape_t{(uint32_t)R, KC, (uint32_t)(w.n_pad / 1024), 0, 0, 0, 0, 0, 0}, io.y, io.x, g.w, io.bx, w.w);
         const auto t2 = clk::now();
         if (early && per >= M) {   // the blocks of early_rows first, then early (before the bulk of bx and y)
             for (int r : early_rows)
@@ -905,8 +922,8 @@ void q4m_vgemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>&
             const auto t1 = clk::now();
             out_x2(io, xr2);
             out_y(io, (size_t)n16 * d.n_pad * sizeof(u16));
-            call_chain(shape_t{(uint32_t)R1, KC1, (uint32_t)(g[0]->n_pad / 1024), 2, KC2 * seqg::X_BLOCK_WORDS, 0, 0, 0},
-                       shape_t{(uint32_t)((n16 + 255) / 256), KC2, (uint32_t)(d.n_pad / 1024), 0, 0, 0, 0, 0},
+            call_chain(shape_t{(uint32_t)R1, KC1, (uint32_t)(g[0]->n_pad / 1024), 2, KC2 * seqg::X_BLOCK_WORDS, 0, 0, 0, 0},
+                       shape_t{(uint32_t)((n16 + 255) / 256), KC2, (uint32_t)(d.n_pad / 1024), 0, 0, 0, 0, 0, 0},
                        io.y, io.x, g[0]->w, io.x2, d.w);
             const auto t2 = clk::now();
             from_y(io, (size_t)n16 * d.n_pad * sizeof(u16));
@@ -921,17 +938,82 @@ void q4m_vgemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>&
                              (n16 + 255) / 256, host, npu);
             continue;
         }
+        // w2 transposed, y^T = W2 hidden^T: the hidden (tokens) streams as w2's w, W2 (out channels, rounds of 256) is the
+        // resident x; GELU (act 5) writes the hidden straight in that w layout, one ldx-chunk part per w2 part
+        // (Q4MV_FC2_T=0: w2 on the hidden as x)
+        static const bool fc2_t = [] {
+            const char* e = std::getenv("Q4MV_FC2_T");
+            return !(e && e[0] == '0');
+        }();
+        const uint32_t kct = ds[0]->k_pad / 128, nbt = (R1 * 256 + 1023) / 1024;
+        bool t_mode = gelu_x && fc2_t && later < 0 && nbt * 1024 <= 8192;
+        for (const weight_t* p : ds) t_mode = t_mode && p->k_pad / 128 == kct && (p->N + 255) / 256 * 256 * (size_t)nbt * 1024 <= io.y.size();
+        if (t_mode) {
+            const size_t part_words = (size_t)nbt * seqg::COLUMNS * kct * seqg::W_CHUNK_WORDS;
+            const size_t ht_bytes = (g[0]->n_pad / 128 + kct - 1) / kct * part_words * 4;
+            {
+                std::unique_lock<std::mutex> lock2(mu_, std::defer_lock);
+                if (lane_) lock2.lock();
+                for (weight_t* p : ds)
+                    if (!p->xt.size()) make_xt(*p);
+                if (io.ht.size() < ht_bytes || io.ht_nb != nbt) {
+                    if (io.ht.size() < ht_bytes) io.ht = io_app_.create_bo_buffer<u8>(ht_bytes);
+                    std::memset(io.ht.data(), 0, io.ht.size());
+                    io.ht.sync_to_device();
+                    io.ht_nb = nbt;
+                }
+            }
+            const auto t1 = clk::now();
+            if (!lane_) flush_out(io.ht, ht_bytes);
+            call(shape_t{(uint32_t)R1, KC1, (uint32_t)(g[0]->n_pad / 1024), 5, kct, 0, 0, 0, 0}, io.ht, io.x, g[0]->w);
+            npu += ms(clk::now() - t1);
+            const size_t ldy = (size_t)nbt * 1024;
+            for (int p = 0; p < xp.n; p++) {
+                weight_t& dp = *ds[p];
+                const uint32_t rt = (dp.N + 255) / 256;
+                const size_t ye = (size_t)rt * 256 * ldy;
+                const auto t4 = clk::now();
+                out_y(io, ye * sizeof(u16));
+                call(shape_t{rt, kct, nbt, 0, 0, 0, 0, 0, p * part_words}, io.y, dp.xt, io.ht);
+                const auto t5 = clk::now();
+                from_y(io, ye * sizeof(u16));
+                // C[token][ch] += y[ch][token] + bias[ch]: 16 x 16 tiles through a transpose
+                const uint16_t* y = io.y.data();
+#pragma omp parallel for num_threads(simd::threads())
+                for (int t0 = 0; t0 < rows; t0 += 16) {
+                    alignas(64) float tile[16][16];
+                    const __m512i idx = _mm512_setr_epi32(0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240);
+                    const int nt = std::min(16, rows - t0);
+                    for (int c0 = 0; c0 < dp.N; c0 += 16) {
+                        for (int i = 0; i < 16; i++) _mm512_store_ps(tile[i], simd::load_bf16(y + (size_t)(c0 + i) * ldy + t0));
+                        const __m512 b = _mm512_loadu_ps(dp.bias.data() + c0);
+                        for (int j = 0; j < nt; j++) {
+                            float* out = C + (size_t)(m0 + t0 + j) * ldc + c0;
+                            const __m512 v = _mm512_i32gather_ps(idx, &tile[0][j], 4);
+                            _mm512_storeu_ps(out, _mm512_add_ps(_mm512_add_ps(v, b), _mm512_loadu_ps(out)));
+                        }
+                    }
+                }
+                npu += ms(t5 - t4);
+                host += ms(clk::now() - t5);
+                if (prof) std::fprintf(stderr, "[q4m_vgemm] fc2 T part %d: npu %.2f ms\n", p, ms(t5 - t4));
+            }
+            if (prof)
+                std::fprintf(stderr, "[q4m_vgemm] ffn (fc2 T) M %d K %d H %d R %d/%d: host %.2f npu %.2f ms\n", rows, g[0]->K, d.K, R1,
+                             (int)nbt, host, npu);
+            continue;
+        }
         if (gelu_x) {
             const auto t1 = clk::now();
             out_x2(io, xr2);
-            call(shape_t{(uint32_t)R1, KC1, (uint32_t)(g[0]->n_pad / 1024), 4, xpg, 0, 0, 0}, io.x2, io.x, g[0]->w);
+            call(shape_t{(uint32_t)R1, KC1, (uint32_t)(g[0]->n_pad / 1024), 4, xpg, 0, 0, 0, 0}, io.x2, io.x, g[0]->w);
             npu += ms(clk::now() - t1);
         } else if (on_npu) {
             const auto t1 = clk::now();
             out_x2(io, xr2);   // (the host does not touch x2 between these calls)
             for (weight_t* w : g) {   // hidden chunk kc0 starts kc0 blocks into each 16-row block row of KC2 blocks
                 call(shape_t{(uint32_t)R1, KC1, (uint32_t)(w->n_pad / 1024), 2, KC2 * seqg::X_BLOCK_WORDS,
-                             (size_t)2 * kc0 * seqg::X_BLOCK_WORDS, 0, 0},
+                             (size_t)2 * kc0 * seqg::X_BLOCK_WORDS, 0, 0, 0},
                      io.x2, io.x, w->w);
                 kc0 += w->N / 128;
             }
@@ -941,7 +1023,7 @@ void q4m_vgemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>&
                 const auto t1 = clk::now();
                 const size_t ye = (size_t)rows16 * w->n_pad;
                 out_y(io, parts * ye * sizeof(u16));
-                call(shape_t{(uint32_t)R1, KC1, (uint32_t)(w->n_pad / 1024), 0, 0, 0, 0, 0}, io.y, io.x, w->w);
+                call(shape_t{(uint32_t)R1, KC1, (uint32_t)(w->n_pad / 1024), 0, 0, 0, 0, 0, 0}, io.y, io.x, w->w);
                 const auto t2 = clk::now();
                 from_y(io, parts * ye * sizeof(u16));
                 pack_hidden(io, io.x2.data(), *w, act, rows, ye, (int)KC2, kc0, &xp);
@@ -982,7 +1064,7 @@ void q4m_vgemm::run_fused(const rows_fn& A, int M, const std::vector<weight_t*>&
                 // (gelu_x: one x of all the hidden chunks, read at its pitch)
                 const size_t xw = gelu_x ? (size_t)r0 / 16 * xpg + (size_t)xp.kc[p] * seqg::X_BLOCK_WORDS
                                          : xp.off[p] / 4 + (size_t)r0 / 16 * kcp * seqg::X_BLOCK_WORDS;
-                call(shape_t{(uint32_t)((n16 + 255) / 256), kcp, (uint32_t)(dp.n_pad / 1024), 0, 0, 0, xw, gelu_x ? xpg : 0},
+                call(shape_t{(uint32_t)((n16 + 255) / 256), kcp, (uint32_t)(dp.n_pad / 1024), 0, 0, 0, xw, gelu_x ? xpg : 0, 0},
                      io.y, io.x2, dp.w);
                 const auto t5 = clk::now();
                 from_y(io, (size_t)n16 * dp.n_pad * sizeof(u16));

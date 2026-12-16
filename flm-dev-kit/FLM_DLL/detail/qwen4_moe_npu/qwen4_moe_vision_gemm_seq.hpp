@@ -154,7 +154,8 @@ struct call_t {
     uint32_t kc;          //!< K / 128, <= KC_SINGLE
     uint32_t nb;          //!< N blocks of 1024 columns
     uint32_t ldy;         //!< row pitch of y in elements (>= 1024 nb); unused with act 2
-    uint32_t act;         //!< 0 none, 1 GELU (tanh form), 2 SwiGLU (see below), 3 as 2 with lo * hi, 4 GELU to bfp16
+    uint32_t act;         //!< 0 none, 1 GELU (tanh form), 2 SwiGLU (see below), 3 as 2 with lo * hi, 4 GELU to bfp16,
+                          //!< 5 as 4 in the w layout (see below)
     size_t x_words = 0;   //!< first 16-row block of x
     uint32_t xp = 0;      //!< x's 16-row block pitch in words (0: KC x 576), to read chunks of a wider x
     size_t w_words = 0;   //!< first N block of w
@@ -163,6 +164,10 @@ struct call_t {
     /// channels (hi half), so N block j makes the next product's x chunks 4 j .. 4 j + 3 (512 channels), written
     /// as bfp16 into y in the x layout above; ldx is that x's 16-row block pitch in words (its KC x 576).
     /// act 4: GELU of column c, all 128 columns: N block j makes the next product's x chunks 8 j .. 8 j + 7.
+    /// act 5: the same GELU (the kernel runs act 4) written as the w of a transposed product, its columns the rows of
+    /// this call: chunk h = 8 j + c goes to part h / ldx (ldx chunks each) as its chunk h % ldx. Part p starts
+    /// p x NT x 8 x ldx x W_CHUNK_WORDS words after y_elems / 2 (NT: the call's rows in 1024-column blocks); each half's
+    /// 64 biases are left as they are (zero).
     uint32_t ldx = 0;
     cache_flag_t x_cache = normal_cache;   //!< x is read once per N block
     bool stream = false;  //!< stream mode even if the panel fits (KC > KC_SINGLE always streams)
@@ -190,10 +195,12 @@ inline void emit_gemm(npu_sequence* seq, const call_t& c, int ay, int ax, int aw
     assert(c.kc >= 1 && c.nb >= 1);
     assert(!stream || (c.kc % 4 == 0 && c.kc * c.rounds <= MAX_QUEUE_REPEAT));
     assert((uint64_t)16 * c.kc * X_BLOCK_WORDS <= (1u << 20));   // x round stride, in words
-    const bool gx = c.act == 4, glu = c.act == 2 || c.act == 3 || gx;
+    const bool wt = c.act == 5, gx = c.act == 4 || wt, glu = c.act == 2 || c.act == 3 || gx;
     const uint32_t xp = c.xp ? c.xp : c.kc * X_BLOCK_WORDS;
     assert(xp >= c.kc * X_BLOCK_WORDS && (uint64_t)16 * xp <= (1u << 20));
-    if (glu) {
+    if (wt) {
+        assert(c.ldx >= 1 && (uint64_t)c.ldx * W_CHUNK_WORDS <= (1u << 20) && c.y_elems % 2 == 0);
+    } else if (glu) {
         assert(c.ldx >= (gx ? 8 : 4) * c.nb * X_BLOCK_WORDS && c.y_elems % 2 == 0);
         assert((uint64_t)16 * c.ldx <= (1u << 20));   // y round stride, in words
     } else {
@@ -214,7 +221,7 @@ inline void emit_gemm(npu_sequence* seq, const call_t& c, int ay, int ax, int aw
             const npu_tiles t = get_tile(row, col);
             seq->rtp_write(t, CT_RTP_ADDR, KC);
             seq->rtp_write(t, CT_RTP_ADDR + 4, R * c.nb);
-            seq->rtp_write(t, CT_RTP_ADDR + 8, c.act);
+            seq->rtp_write(t, CT_RTP_ADDR + 8, wt ? 4 : c.act);
         }
 
     // memtile weight path. Panel b: S2MM0 fills it once per N block, then MM2S0 (lo halves) and MM2S1
@@ -381,7 +388,15 @@ inline void emit_gemm(npu_sequence* seq, const call_t& c, int ay, int ax, int aw
                 seq->npu_dma_memcpy_nd(4, aw, MM2S, IT[col], npu_bd_id(3), it_channel_0,
                     {0, 0, 0, (uint32_t)(c.w_words + (size_t)col * panel_words + P * W_CHUNK_WORDS)},
                     {R - 1, 1, 1, Q * W_CHUNK_WORDS}, {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
-            if (gx) {
+            if (wt) {
+                // y: 16-row block b of round t is the w's 16 columns 16 t + b of chunk h: 8-block group 2 t + b / 8 (a
+                // column's chunks), half b / 4 % 2, sub-block b % 4 (one call's 2 R groups are consecutive columns)
+                const uint32_t h = 8 * j + col, nt = (R * ROUND_ROWS + BLOCK_COLS - 1) / BLOCK_COLS;
+                const size_t part = (size_t)nt * COLUMNS * c.ldx * W_CHUNK_WORDS;
+                seq->npu_dma_memcpy_nd(4, ay, S2MM, IT[col], npu_bd_id(2 + o), it_channel_0,
+                    {0, 0, 0, (uint32_t)(c.y_elems / 2 + h / c.ldx * part + (size_t)(h % c.ldx) * W_CHUNK_WORDS)},
+                    {2 * R, 2, 4, X_BLOCK_WORDS}, {c.ldx * W_CHUNK_WORDS, W_HALF_WORDS, X_BLOCK_WORDS, 1}, -1, 0, true);
+            } else if (gx) {
                 // y: R rounds of 16 row blocks of x chunk 8 j + col
                 seq->npu_dma_memcpy_nd(4, ay, S2MM, IT[col], npu_bd_id(2 + o), it_channel_0,
                     {0, 0, 0, (uint32_t)(c.y_elems / 2 + ((size_t)8 * j + col) * X_BLOCK_WORDS)},
