@@ -215,6 +215,10 @@ in float64 and rounded once to bf16: `model.text_embedding.weight` is the text t
 `small_to_mtp_projection` applied. Every tensor of the source must be used, or the conversion stops. The codec decoder
 (`speech_tokenizer/`) is not converted.
 
+The shipped talker uses the GPTQ fit: `qwen3_tts_q41_calib.py --clips CAL --model $SRC --kind customvoice|base --out H`
+(needs `qwen-tts` 0.1.1; CAL = `qwen3_asr_q41_calib.py fetch` output, its 10 TTS languages; about 25 minutes, 8 threads),
+then `-t npu_q41 --q41-calib H`. Each model gets its own `H`.
+
 
 ## Step-by-Step Converting and Registering Custom FLM Models
 
