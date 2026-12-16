@@ -1025,6 +1025,17 @@ void test_platform_helpers() {
     TEST_REQUIRE(!utils::platform_from_device_name("NPU Phoenix").has_value());
     // only npu3's own word counts, not its ids in FastFlowLM
     TEST_REQUIRE(!utils::platform_from_device_name("npu3 aie4 dev04").has_value());
+    // Linux XRT names npu3 after its NPU number, which says no generation
+    TEST_REQUIRE(!utils::platform_from_device_name("RyzenAI-npu9").has_value());
+
+    // the PCI device id decides first: 17f0 is aie2p, 17f1 is npu3, in
+    // either spelling XRT may give; any other id leaves it to the name
+    TEST_REQUIRE(utils::platform_from_pci_device("17f1") == utils::npu_platform::npu3);
+    TEST_REQUIRE(utils::platform_from_pci_device("0x17F1") == utils::npu_platform::npu3);
+    TEST_REQUIRE(utils::platform_from_pci_device("17f0") == utils::npu_platform::aie2p);
+    TEST_REQUIRE(utils::platform_from_pci_device("0x17f0") == utils::npu_platform::aie2p);
+    TEST_REQUIRE(!utils::platform_from_pci_device("1502").has_value());
+    TEST_REQUIRE(!utils::platform_from_pci_device("").has_value());
 
     // corelib names the NPU; only its npu_aiem is npu3, and anything else,
     // no NPU included, is the default.

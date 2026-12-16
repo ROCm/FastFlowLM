@@ -48,7 +48,32 @@ bool has_npu3_word(std::string_view name) {
 }
 
 #if defined(FLM_NPU_XRT_DETECT) && !defined(FLM_ENABLE_CORE)
-/// \brief the generation of XRT device 0, read from its name
+/// \brief the string value of a "key": "value" pair in XRT's JSON text
+/// \return the value, or "" when the key is missing
+std::string json_string_field(std::string_view text, std::string_view key) {
+    const std::string quoted_key = "\"" + std::string(key) + "\"";
+    const size_t key_at = text.find(quoted_key);
+    if (key_at == std::string_view::npos) return {};
+    const size_t colon = text.find(':', key_at + quoted_key.size());
+    if (colon == std::string_view::npos) return {};
+    const size_t open_quote = text.find('"', colon + 1);
+    if (open_quote == std::string_view::npos) return {};
+    const size_t close_quote = text.find('"', open_quote + 1);
+    if (close_quote == std::string_view::npos) return {};
+    return std::string(text.substr(open_quote + 1, close_quote - open_quote - 1));
+}
+
+/// \brief the PCI device id of an XRT device ("" when XRT does not say)
+std::string pci_device_id(const xrt::device& device) {
+    try {
+        const std::string pcie_info = device.get_info<xrt::info::device::pcie_info>();
+        return json_string_field(pcie_info, "device");
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+/// \brief the generation of XRT device 0: by its PCI device id, else by its name
 npu_platform platform_from_xrt() {
 #if defined(_WIN32) && defined(FLM_ENABLE_OGA_HIPEP)
     // xrt_coreutil.dll is delay-loaded: without the driver, stay on the default
@@ -56,6 +81,8 @@ npu_platform platform_from_xrt() {
 #endif
     try {
         const xrt::device device(0);  // throws when there is no NPU
+        const std::optional<npu_platform> by_pci = platform_from_pci_device(pci_device_id(device));
+        if (by_pci) return *by_pci;
         const std::string name = device.get_info<xrt::info::device::name>();
         return platform_from_device_name(name).value_or(default_npu_platform());
     } catch (const std::exception&) {
@@ -77,6 +104,17 @@ npu_platform get_device() {
 #else
     return default_npu_platform();
 #endif
+}
+
+std::optional<npu_platform> platform_from_pci_device(std::string_view device_id) {
+    std::string id;
+    for (char letter : device_id) {
+        id += static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+    }
+    if (id.rfind("0x", 0) == 0) id.erase(0, 2);
+    if (id == "17f0") return npu_platform::aie2p;  // Strix, Strix Halo, Krackan
+    if (id == "17f1") return npu_platform::npu3;
+    return std::nullopt;
 }
 
 std::optional<npu_platform> platform_from_device_name(std::string_view name) {

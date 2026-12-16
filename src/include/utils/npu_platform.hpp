@@ -61,13 +61,20 @@ constexpr npu_platform platform_from_corelib_arch(std::string_view arch) {
 /// \return the generation of the NPU in this host
 /// \note A build that links corelib asks corelib, which reads the device
 ///       itself: FastFlowLM keeps no table of devices. An XRT build
-///       without corelib reads the XRT device name instead
+///       without corelib reads the XRT device's PCI id
+///       (platform_from_pci_device), then its name
 ///       (platform_from_device_name). A build with
 ///       neither, or whose answer names no generation, answers
 ///       default_npu_platform(): npu3 for an aie4 build, whose flm
 ///       engines and corelib's models are offered side by side, else aie2p.
 ///       Asked once per process.
 npu_platform get_device();
+
+/// \brief the generation a PCI device id stands for
+/// \param device_id the "device" of xrt::info::device::pcie_info, e.g. "17f1" or "0x17F1"
+/// \return aie2p for 17f0 (Strix, Strix Halo, Krackan), npu3 for 17f1,
+///         nullopt for any other id (the device name decides then)
+std::optional<npu_platform> platform_from_pci_device(std::string_view device_id);
 
 /// \brief the generation an XRT device name stands for
 /// \param name xrt::info::device::name of the NPU
