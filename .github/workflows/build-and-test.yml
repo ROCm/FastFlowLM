@@ -1257,12 +1257,13 @@ jobs:
   # ── npu3 (aie4) engine ───────────────────────────────────────────────────
   # The npu3 engine and images every XRT package ships, built from
   # flm-dev-kit/aie4-launchlib by this run (devkit-aie4.yml): the ops on
-  # Linux with the public AIE toolchain (cached by their sources), then the
+  # Linux with the public AIE toolchain (kept by their sources), then the
   # engine for Linux and Windows. Never committed, so never swapped: no
   # aie4 file is in src/. It runs whenever an XRT package is built (the
   # union of their conditions, without reuse-run: the .debs build then
   # too), and the XRT builds wait for it and need it to pass. packages:
-  # read pulls the build-environment container.
+  # read pulls the build-environment container; actions: read finds the op
+  # packages an earlier run stored (an artifact).
   devkit-aie4:
     needs: changes
     if: >-
@@ -1272,6 +1273,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read
     uses: ./.github/workflows/devkit-aie4.yml
 
   # ── Linux builds ─────────────────────────────────────────────────────────

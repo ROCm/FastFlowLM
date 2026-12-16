@@ -15,11 +15,15 @@ name: Dev-kit aie4 engines
 #            Uploads devkit-aie4-ops-<engine> (the headers, for the engine
 #            builds, at <engine>/ops/... so the artifacts merge into
 #            aie4-launchlib/build) and devkit-aie4-images-<engine> (the
-#            programs, in the folders flm looks for). The ops are cached by
+#            programs, in the folders flm looks for). The ops are kept by
 #            what goes into them (their sources, the engine's config/ and
 #            ops.mk, the toolchain pin): a run that changed none of these
 #            installs no toolchain and compiles nothing, unless it asks for
-#            a cold build (input cold).
+#            a cold build (input cold). They are kept as an artifact
+#            (aie4-ops-<key>, 30 days), not in the Actions cache: main's
+#            compiler caches fill its 10 GB, which pushed these out within
+#            hours. Any run of this repository's branches may supply them
+#            (the key is a content hash); never a fork's.
 #   lin-xrt  lib<engine>_aie4.so of every engine (its Makefile), in the
 #            build-environment container the Linux packages build in.
 #            Uploads devkit-aie4-lin-xrt.
@@ -43,8 +47,8 @@ on:
     inputs:
       cold:
         description: >
-          Compile every op package from source: skip the restore of the
-          cached ones (a cold build still saves them for later runs).
+          Compile every op package from source: ignore the stored ones (a
+          cold build still stores them for later runs).
         type: boolean
         default: false
 
@@ -62,7 +66,7 @@ env:
   LLVM_AIE_WHEEL: llvm_aie-22.0.0.2026120701+1ebbbcbd-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
   LLVM_AIE_URL: https://github.com/Xilinx/llvm-aie/releases/download/nightly/llvm_aie-22.0.0.2026120701%2B1ebbbcbd-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
   LLVM_AIE_SHA256: 859255d7a0ebeda6322d87986bbe08407f58a515adf330adc6530df21bbdfe8f
-  # Part of the op cache key: bump it to rebuild the op packages when
+  # Part of the op key: bump it to rebuild the op packages when
   # something outside the key changes them, such as the toolchain install
   # steps below.
   OPS_CACHE_VERSION: "1"
@@ -77,6 +81,7 @@ jobs:
     timeout-minutes: 150
     permissions:
       contents: read
+      actions: read  # the stored op packages: another run's artifact
     strategy:
       matrix:
         # The aie4 engines the packages ship: a folder of aie4-launchlib with
@@ -88,10 +93,10 @@ jobs:
       ENGINE_DIR: flm-dev-kit/aie4-launchlib/${{ matrix.engine }}
       OPS_DIR: flm-dev-kit/aie4-launchlib/build/${{ matrix.engine }}/ops
       # The op generators are Python under std_ops/; no __pycache__ there,
-      # which would change the files the cache key hashes.
+      # which would change the files the op key hashes.
       PYTHONDONTWRITEBYTECODE: "1"
       # aiecc's compile threads a package (std_ops/makefiles/op.mk): the
-      # runner has 4 cores. Part of the op cache key.
+      # runner has 4 cores. Part of the op key.
       AIECC_J: "4"
     steps:
       - name: Checkout code
@@ -109,14 +114,15 @@ jobs:
       - name: Check the aie4 headers in src/include
         run: make -C "${ENGINE_DIR}" check_headers
 
-      # The op cache key holds only what goes into the op packages:
+      # The op key holds only what goes into the op packages:
       #   - the op sources: std_ops, launchlib, include
       #   - the engine's config/ and ops.mk (which ops, and how make builds them)
       #   - the toolchain: the wheel pins, AIECC_J, OPS_CACHE_VERSION
       # Not the engine's Makefile or this file: image folder names and
       # comments change no op package. Worked out once, before the build
       # leaves files in the source folders; the restore and the save share it.
-      - name: Work out the op cache key
+      # It names the artifact the op packages are stored in.
+      - name: Work out the op key
         id: ops-key
         env:
           ENGINE: ${{ matrix.engine }}
@@ -128,20 +134,33 @@ jobs:
                       | sha256sum | cut -c1-16)
           echo "key=aie4-ops-${ENGINE}-v${OPS_CACHE_VERSION}-${toolchain}-${SOURCES_HASH}" >> "$GITHUB_OUTPUT"
 
-      # Not on a cold build.
-      - name: Restore the op packages
-        id: cache
+      # The newest run that stored op packages under this key. Not on a cold
+      # build.
+      - name: Find the stored op packages
+        id: find-ops
         if: ${{ !inputs.cold }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/find-artifact
         with:
+          name: ${{ steps.ops-key.outputs.key }}
+
+      # A failed download builds them instead (the next steps check its
+      # outcome), from an empty folder.
+      - name: Restore the op packages
+        id: restore
+        if: steps.find-ops.outputs.found == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.ops-key.outputs.key }}
           path: ${{ env.OPS_DIR }}
-          key: ${{ steps.ops-key.outputs.key }}
+          run-id: ${{ steps.find-ops.outputs.run-id }}
+          github-token: ${{ github.token }}
 
       # One venv with both wheels, the aietools-shaped folder of links the
       # std_ops Makefiles read, and the setup script the engine Makefile
       # sources (MLIR_AIE_SETUP.md, sections 3 and 4). No XRT: nothing runs.
       - name: Install the AIE toolchain
-        if: steps.cache.outputs.cache-hit != 'true'
+        if: steps.restore.outcome != 'success'
         run: |
           set -euo pipefail
           tools="${RUNNER_TEMP}/aie4-toolchain"
@@ -164,33 +183,45 @@ jobs:
           aiecc --version
           "${AIETOOLS_ROOT}/lnx64.o/tools/peano/bin/clang++" --version | head -1
 
-      # AIECC_J (the job's env): 4 compile threads a package.
+      # AIECC_J (the job's env): 4 compile threads a package. Clears what a
+      # failed download left.
       - name: Build the op packages
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: make -C "${ENGINE_DIR}" ops AIE_SETUP="${RUNNER_TEMP}/aie4-toolchain/setup.sh"
+        if: steps.restore.outcome != 'success'
+        run: |
+          rm -rf "${OPS_DIR}"
+          make -C "${ENGINE_DIR}" ops AIE_SETUP="${RUNNER_TEMP}/aie4-toolchain/setup.sh"
 
-      - name: Save the op packages
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The whole OPS_DIR, at its root (hidden files too: make's .stamp).
+      # 30 days: the key changes only with the op sources or the toolchain,
+      # so one upload serves every run until then; a quiet month costs one
+      # rebuild. About 11 MB an engine.
+      - name: Store the op packages
+        if: steps.restore.outcome != 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ${{ steps.ops-key.outputs.key }}
           path: ${{ env.OPS_DIR }}
-          key: ${{ steps.ops-key.outputs.key }}
+          retention-days: 30
+          include-hidden-files: true
+          overwrite: true
+          if-no-files-found: error
 
       # The programs, without the headers, in the folders flm looks for
       # (the Makefile's IMAGES or IMAGES_<size>), at their paths under src/. The
-      # summary says whether this run compiled them or took them from the
-      # cache.
+      # summary says whether this run compiled them or took them from an
+      # earlier run.
       - name: Lay out the images
         env:
           ENGINE: ${{ matrix.engine }}
-          CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+          RESTORED: ${{ steps.restore.outcome == 'success' }}
+          FROM_RUN: ${{ steps.find-ops.outputs.run-id }}
         run: |
           set -euo pipefail
           touch "${OPS_DIR}/.stamp"
           make -C "${ENGINE_DIR}" images FLM_IMAGES="${RUNNER_TEMP}/aie4-images/xclbins/images"
           count=$(find "${RUNNER_TEMP}/aie4-images" -type f | wc -l)
           from="compiled by this run"
-          if [ "${CACHE_HIT}" = true ]; then from="restored from the cache"; fi
+          if [ "${RESTORED}" = true ]; then from="restored from run ${FROM_RUN}"; fi
           echo "${ENGINE}: ${count} image files, ${from}" | tee -a "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload the op headers

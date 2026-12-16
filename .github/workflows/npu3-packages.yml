@@ -44,9 +44,10 @@ name: npu3 packages
 # Engines: the ops matrix in devkit-aie4.yml; every job here takes whatever
 # engines it built.
 #
-# A run compiles the images unless the cache has them for the same sources
-# and toolchain pin. A cold build: dispatch with cold, or push a commit whose
-# message has "[npu3 cold]". The aie4 job's summary says which it was.
+# A run compiles the images unless an earlier run stored them (an artifact)
+# for the same sources and toolchain pin. A cold build: dispatch with cold,
+# or push a commit whose message has "[npu3 cold]". The aie4 job's summary
+# says which it was, and from which run.
 
 on:
   push:
@@ -62,6 +63,7 @@ on:
       - .github/workflows/win-build.yml
       - .github/actions/lin-build/**
       - .github/actions/win-build/**
+      - .github/actions/find-artifact/**
       - .github/script/ci/setup_windows_deps.ps1
       - .github/script/ci/fetch_corelib.ps1
       - .github/script/ci/fetch_corelib.sh
@@ -74,7 +76,7 @@ on:
   workflow_dispatch:
     inputs:
       cold:
-        description: Compile every op image from source (ignore the cache)
+        description: Compile every op image from source (ignore the stored ones)
         type: boolean
         default: false
 
@@ -93,6 +95,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read  # devkit-aie4.yml's ops job: the stored op packages
     uses: ./.github/workflows/devkit-aie4.yml
     with:
       cold: ${{ inputs.cold || contains(github.event.head_commit.message, '[npu3 cold]') }}
@@ -178,6 +181,7 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+      actions: read  # the compiler cache: another run's artifact
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -205,8 +209,9 @@ jobs:
         with:
           variant: Core
           corelib-archive: .ci-cache/corelib/ryzenai-corelib-${{ needs.corelib-sdk.outputs.version }}.zip
-          # main never builds Core, so save its compiler cache here.
-          save-cache: "true"
+          # main never builds Core: keep its compiler cache in an artifact,
+          # out of the full Actions cache.
+          artifact-cache: "true"
 
       # The checks: ryzenai_corelib.dll beside flm.exe, and flm.exe imports it.
       - name: Prepare package files

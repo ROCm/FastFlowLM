@@ -1,0 +1,49 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: Find artifact
+description: >
+  Finds the newest artifact with an exact name that a run of this repository
+  made (never a fork's) and that has not expired, so a job can keep files
+  between runs without the Actions cache, whose 10 GB pool main's compiler
+  caches fill. Download it with actions/download-artifact and the run-id
+  output (github-token too: it is another run's). The job needs actions:
+  read. An API error counts as not found, with a warning; it never fails.
+  Bash on Linux and Windows runners alike (find_artifact.sh, which also runs
+  by hand).
+
+inputs:
+  name:
+    description: The artifact name, exactly.
+    required: true
+  branches:
+    description: >
+      Only an artifact from a run on one of these branches (separated by
+      spaces or new lines) counts. Empty: any branch of this repository.
+    required: false
+    default: ''
+
+outputs:
+  found:
+    description: '"true" when there is one, else "false".'
+    value: ${{ steps.find.outputs.found }}
+  run-id:
+    description: The run that uploaded it; empty when none.
+    value: ${{ steps.find.outputs.run-id }}
+
+runs:
+  using: composite
+  steps:
+    - name: Find the newest artifact
+      id: find
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        REPO_ID: ${{ github.repository_id }}
+        ARTIFACT_NAME: ${{ inputs.name }}
+        BRANCHES: ${{ inputs.branches }}
+      # BRANCHES unquoted on purpose: one argument per branch.
+      run: |
+        # shellcheck disable=SC2086
+        bash "${GITHUB_ACTION_PATH}/find_artifact.sh" "${REPO}" "${REPO_ID}" "${ARTIFACT_NAME}" ${BRANCHES}

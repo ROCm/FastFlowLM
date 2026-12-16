@@ -19,11 +19,15 @@ inputs:
       Artifactory on a runner inside the network.
     required: false
     default: ''
-  save-cache:
+  artifact-cache:
     description: >
-      'true' saves the compiler cache from any branch. By default only main
-      saves, so pull requests don't push main's caches out. A variant that
-      main never builds (Core) needs this, or its cache is always empty.
+      'true' keeps the compiler cache in an artifact instead of the Actions
+      cache: it restores the newest one from this branch and saves a new one
+      after every successful build (7 days). For a variant that main never
+      builds (Core): the Actions cache is full of main's caches, which push
+      a branch's out within hours. By default the Actions cache, and only
+      main saves, so pull requests don't push main's caches out. The job
+      needs actions: read.
     required: false
     default: 'false'
 
@@ -114,13 +118,35 @@ runs:
 
     # One cache per variant, keyed on the commit, so each save is new and a
     # restore takes the newest. Only main saves (see "Save compiler cache"),
-    # for the reason given in lin-build, unless the caller sets save-cache.
+    # for the reason given in lin-build. With artifact-cache, the next two
+    # steps instead.
     - name: Restore compiler cache
+      if: inputs.artifact-cache != 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .ci-cache/sccache
         key: sccache-windows-${{ inputs.variant }}-${{ github.sha }}
         restore-keys: sccache-windows-${{ inputs.variant }}-
+
+    # artifact-cache: one artifact name per variant; the newest from this
+    # branch. A failed download only means a cold build.
+    - name: Find compiler cache artifact
+      id: find-sccache
+      if: inputs.artifact-cache == 'true'
+      uses: ./.github/actions/find-artifact
+      with:
+        name: sccache-windows-${{ inputs.variant }}
+        branches: ${{ github.ref_name }}
+
+    - name: Restore compiler cache artifact
+      if: steps.find-sccache.outputs.found == 'true'
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: sccache-windows-${{ inputs.variant }}
+        path: .ci-cache/sccache
+        run-id: ${{ steps.find-sccache.outputs.run-id }}
+        github-token: ${{ github.token }}
 
     - name: Restore Cargo registry
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -233,11 +259,26 @@ runs:
         [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "build-dir=$buildDir`n")
 
     - name: Save compiler cache
-      if: (github.ref == 'refs/heads/main' || inputs.save-cache == 'true') && steps.build.outcome == 'success'
+      if: inputs.artifact-cache != 'true' && github.ref == 'refs/heads/main' && steps.build.outcome == 'success'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .ci-cache/sccache
         key: sccache-windows-${{ inputs.variant }}-${{ github.sha }}
+
+    # artifact-cache: the whole SCCACHE_DIR, at its root. 7 days: a restore
+    # takes only the newest, so an older one is never read again. No
+    # compression: sccache already compresses each entry.
+    - name: Save compiler cache artifact
+      if: inputs.artifact-cache == 'true' && steps.build.outcome == 'success'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: sccache-windows-${{ inputs.variant }}
+        path: .ci-cache/sccache
+        retention-days: 7
+        compression-level: 0
+        include-hidden-files: true
+        overwrite: true
+        if-no-files-found: warn
 
     - name: Locate HRX runtime
       id: hrx-runtime

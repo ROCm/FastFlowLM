@@ -141,7 +141,7 @@ rules:
   - {paths: [".github/windows-deps/**", ".github/script/ci/setup_windows_deps.ps1"], impact: win-deps}
   - {paths: [".github/workflows/{build-and-test,lin-build,win-build,devkit-engines,devkit-xclbins}.yml",
              ".github/workflows/model-extension-build.yml",
-             ".github/actions/{detect-changes,install-package,lin-build,npu-test,win-build}/**",
+             ".github/actions/{detect-changes,find-artifact,install-package,lin-build,npu-test,win-build}/**",
              ".github/actions/devkit-{assemble-xclbins,build-lib-lin,build-lib-win,build-xclbins}/**",
              ".github/actions/devkit-{build-lib-assemble,build-lib-check}/**",
              ".github/actions/devkit-{overlay-package,stage-apply,xclbin-plan}/**",
