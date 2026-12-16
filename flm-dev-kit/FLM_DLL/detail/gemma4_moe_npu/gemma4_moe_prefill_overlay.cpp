@@ -915,7 +915,7 @@ npu_app& gemma4_moe_prefill_overlay::_dq_app(const dq_key& key, int L) {
         if (dq_runs.size() >= MAX_DQ_RUNS) dq_runs.clear();
         npu_app app = mgr->create_app();
         dq_job job{key.row0, L, key.w_offset, key.channel_bytes, key.glu_piece, key.w_rows};
-        gen_dq_seq(app.seq(), key.from, {job}, (uint32_t)key.Din, (uint32_t)key.Dout, key.glu_piece > 0);
+        gen_dq_seq(app.seq(), key.from, {job}, (uint32_t)key.Din, (uint32_t)key.Dout, key.glu_piece > 0, key.xb);
         it = dq_runs.emplace(key, std::move(app)).first;
     }
     return it->second;
@@ -939,6 +939,26 @@ flm_rt::run gemma4_moe_prefill_overlay::start_dq_rows(buffer<bf16>& y, buffer<bf
     dq_rows_run = dq_pending{dq_key{L_pad, Din, Dout, configured, w_offset, 0, 0, 0, row0}, L, &y, &x, &weights,
                              std::chrono::steady_clock::now()};
     flm_rt::run run = _dq_app(dq_rows_run.key, L).create_run(y, x, weights);
+    run.start();
+    configured = after(OP_DQ);
+    return run;
+}
+
+flm_rt::run gemma4_moe_prefill_overlay::start_dq_xb(buffer<bf16>& y, buffer<bf16>& xb, int row0, int L,
+                                                    buffer<u8>& weights, size_t w_offset, int Din, int Dout,
+                                                    int glu_piece, bool yxb) {
+    if (!fits(Din, Dout)) throw std::runtime_error(shape_error("dequant_mm xb", Din, Dout));
+    const int L_pad = dq_rows(L, true);
+    const bool glu = glu_piece > 0;
+    yxb = yxb && glu;
+    const size_t end = (size_t)row0 + L_pad, Dy = glu ? Dout / 2 : Dout;
+    if (L <= 0 || row0 < 0 || &xb == &y || Din % 256 != 0 || (yxb && Dy % 256 != 0) || xb.size() < end * Din * 9 / 16
+        || y.size() < (yxb ? end * Dy * 9 / 16 : end * Dy))
+        throw std::runtime_error("[gemma4_moe] dequant_mm xb: buffers not spanning the rows");
+    const unsigned mode = yxb ? DQ_XB_X | DQ_XB_Y : DQ_XB_X;
+    dq_rows_run = dq_pending{dq_key{L_pad, Din, Dout, configured, w_offset, 0, glu_piece, 0, row0, mode}, L, &y, &xb,
+                             &weights, std::chrono::steady_clock::now()};
+    flm_rt::run run = _dq_app(dq_rows_run.key, L).create_run(y, xb, weights);
     run.start();
     configured = after(OP_DQ);
     return run;

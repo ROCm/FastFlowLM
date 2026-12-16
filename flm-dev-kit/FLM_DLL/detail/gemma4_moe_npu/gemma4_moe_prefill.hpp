@@ -111,6 +111,32 @@ private:
     ///        norm (into its s_xn, by _ffn), the FFN's two input norms (into its s_xn and
     ///        xn, by _attention_block)
     bool attn_input_normed = false, ffn_input_normed = false;
+    /// \brief a dense projection's x in the XB layout (overlay DQ_XB_X), made by the host
+    ///        norm that makes x (GEMMA4_MOE_DENSE_XB): the q|k|v's (xbq: the previous
+    ///        layer's finish_row) and the dense up_gate's (xbf: _attention_block's FFN
+    ///        input norm), in overlay batch buffer `index`. L rows in one job, or in two
+    ///        from `split` (the q|k|v in parts: its runs' rows); the jobs' padding rows zero.
+    struct xb_input {
+        int index = 0;
+        int L = 0, split = 0, D = 0;
+        bool ready = false;   // made for the next run
+        buffer<bf16>* b = nullptr;
+    };
+    xb_input xbq, xbf;
+    /// \brief XB x for a projection of w (K, N) over L rows: the overlay takes it
+    bool _dense_xb(const gemma4_moe_cpu::q4k_matrix& w) const;
+    /// \brief the q|k|v split of `layer` the XB rows are laid out for (_attention_block's
+    ///        first run's rows), 0: one job
+    int _qkv_xb_split(int layer, int L) const;
+    /// \brief in's layout for L rows of D (split: two jobs), its buffer grown; padding rows zeroed
+    void _xb_begin(xb_input& in, int L, int D, int split);
+    /// \brief row l (D bf16; nullptr: zero) to bfp16 into its place in in's layout
+    static void _xb_row(const xb_input& in, int l, const bf16* row);
+    /// \brief rows r0 .. r1 - 1 of in flushed (16-row tiles; r1 == L: through the padding)
+    void _xb_sync(const xb_input& in, int r0, int r1);
+    /// \brief the run (started) of in's job of rows row0 .. row0 + L - 1, y into staging 1 (pitch w.N, glu: w.N / 2)
+    flm_rt::run _xb_start(const xb_input& in, int row0, int L, const gemma4_moe_cpu::q4k_matrix& w,
+                          gemma4_moe_layer_buffers& buf, int piece);
     /// \brief scratch for a matmul's x or y: overlay staging buffer `index` (0 / 1)
     ///        with room for dq_rows(L) rows of `row` (and the NPU attention's
     ///        attn_rows(L)) when the matmuls run on the NPU (then they need no copies),

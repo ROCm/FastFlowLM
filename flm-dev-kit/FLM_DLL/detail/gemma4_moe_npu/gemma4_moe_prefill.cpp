@@ -50,6 +50,12 @@ const bool expert_xb = !std::getenv("GEMMA4_MOE_XB") || std::atoi(std::getenv("G
 // GEMMA4_MOE_XBY=0 (with XB): the up_gate's GLU output as bf16, which the down's cores
 // convert, not as the down's bfp16 x straight from the up_gate's (DQ_XB_Y)
 const bool expert_xby = expert_xb && (!std::getenv("GEMMA4_MOE_XBY") || std::atoi(std::getenv("GEMMA4_MOE_XBY")) != 0);
+// GEMMA4_MOE_DENSE_XB=<bits>: which dense projections read x as bfp16, not as bf16 the cores
+// convert (gemma4_moe_prefill_overlay::start_dq_xb): 1 the q|k|v, 2 the up_gate (both made by
+// the host norms that make x), 8 (with 2) the down, straight from the up_gate's GLU (DQ_XB_Y);
+// default 11, 0 none
+const int dense_xb_mode = std::getenv("GEMMA4_MOE_DENSE_XB") ? std::atoi(std::getenv("GEMMA4_MOE_DENSE_XB")) : 11;
+const bool dense_xb = dense_xb_mode != 0;
 using host_clock = std::chrono::steady_clock;
 
 /// \brief adds the time since `t` to `acc` and moves `t` on
@@ -74,8 +80,9 @@ double cosine(const bf16* a, size_t lda, const bf16* b, size_t ldb, size_t rows,
 
 /// the batched experts' buffer sets, as overlay batch_buffer() indices: x (and the
 /// down output) 3, the GLU output 2. Not the staging buffers (0, 1): the first groups
-/// are gathered while the dense MLP still runs in those.
-enum { X_SET = 2, H_SET = 5, SETS = 7 };
+/// are gathered while the dense MLP still runs in those. Then the XB x of the q|k|v
+/// and of the dense up_gate (xb_input).
+enum { X_SET = 2, H_SET = 5, SETS = 7, XB_QKV = 7, XB_UP = 8 };
 }  // namespace
 
 // =============================================================================
@@ -183,6 +190,9 @@ void gemma4_moe_prefill_context::prewarm(int L) {
     for (int g = 0; g < std::min(G, 3); g++) overlay->batch_buffer(X_SET + g, rows * overlay_t::padded_rows(desc.D));
     for (int g = 0; g < std::min(G, 2); g++) overlay->batch_buffer(H_SET + g, rows * desc.expert_size);
     overlay->batch_slots(2 * (G + 1));
+    if (dense_xb) {
+        for (const int i : {(int)XB_QKV, (int)XB_UP}) overlay->batch_buffer(i, (size_t)stage_rows * desc.D * 9 / 16);
+    }
 }
 
 void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<gemma4_moe_layer_buffers>& layers,
@@ -202,6 +212,9 @@ void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<g
     moe_rows_real = moe_rows_run = 0;
     mm_on_npu = overlay && !mm_forced_host;
     attn_input_normed = ffn_input_normed = false;
+    xbq.index = XB_QKV;
+    xbf.index = XB_UP;
+    xbq.ready = xbf.ready = false;
     // staging lines the host may have left dirty: flushed once, then tracked
     for (int i = 0; mm_on_npu && i < 2; i++) {
         if (stage_dirty[i] == 0) continue;
@@ -330,6 +343,83 @@ flm_rt::run gemma4_moe_prefill_context::_mm_in_parts(bf16* y, const q4k_matrix& 
     return overlay->start_dq_rows(by, bx, split, L - split, L, *buf.proj, w_off, w.K, w.N);
 }
 
+bool gemma4_moe_prefill_context::_dense_xb(const q4k_matrix& w) const {
+    using overlay_t = gemma4_moe_prefill_overlay;
+    return dense_xb && mm_on_npu && !mm_check && w.K == (int)desc.D && w.K % 256 == 0
+        && overlay_t::padded_rows(w.N) == w.N && overlay_t::fits(w.K, w.N);
+}
+
+int gemma4_moe_prefill_context::_qkv_xb_split(int layer, int L) const {
+    using overlay_t = gemma4_moe_prefill_overlay;
+    if (qkv_parts < 2) return 0;
+    // as _attention_block's qkv_first; each run's rows inside the staging buffers
+    const bool global = desc.is_global_layer_idx(layer);
+    const int round = gemma4_moe_prefill_attention::ROUND;
+    const int s = (global ? L - L / std::max(2, qkv_parts) : L / std::max(2, sliding_parts)) / round * round;
+    const int rows = std::max(overlay_t::dq_rows(L), gemma4_moe_prefill_attention::attn_rows(L));
+    if (s <= 0 || s >= L || overlay_t::dq_rows(s, true) != s || s + overlay_t::dq_rows(L - s, true) > rows) return 0;
+    return s;
+}
+
+void gemma4_moe_prefill_context::_xb_begin(xb_input& in, int L, int D, int split) {
+    using overlay_t = gemma4_moe_prefill_overlay;
+    in.L = L;
+    in.D = D;
+    in.split = split;
+    in.ready = false;
+    const int rows = std::max(overlay_t::dq_rows(L), gemma4_moe_prefill_attention::attn_rows(L));
+    in.b = &overlay->batch_buffer(in.index, (size_t)rows * D * 9 / 16);
+    const int end = split ? split + overlay_t::dq_rows(L - split, true) : overlay_t::dq_rows(L, true);
+    for (int l = L; l < end; l++) _xb_row(in, l, nullptr);   // the padding rows (flushed with the last rows)
+}
+
+void gemma4_moe_prefill_context::_xb_row(const xb_input& in, int l, const bf16* row) {
+    using overlay_t = gemma4_moe_prefill_overlay;
+    // its job's rows from r0, `covered` of them: [D / 256 k slices][covered / 16 tiles][32 k8][16 rows][9 B]
+    const int D = in.D, r0 = in.split && l >= in.split ? in.split : 0;
+    const int covered = overlay_t::dq_rows(in.split ? (r0 ? in.L - in.split : in.split) : in.L, true);
+    const int t = l - r0;
+    uint8_t* const dst = reinterpret_cast<uint8_t*>(in.b->data()) + (size_t)r0 * D * 9 / 8 + (size_t)(t / 16) * 4608
+                       + (size_t)(t % 16) * 9;
+    static thread_local std::vector<uint8_t> b;
+    b.resize((size_t)D / 8 * 9);
+    if (row) overlay_t::to_bfp16(b.data(), row, D);
+    else std::fill(b.begin(), b.end(), (uint8_t)0);
+    for (int ks = 0; ks < D / 256; ks++) {
+        uint8_t* const o = dst + (size_t)ks * covered * 288;
+        const uint8_t* const s = b.data() + (size_t)ks * 288;
+        for (int k8 = 0; k8 < 32; k8++) memcpy(o + k8 * 144, s + k8 * 9, 9);
+    }
+}
+
+void gemma4_moe_prefill_context::_xb_sync(const xb_input& in, int r0, int r1) {
+    using overlay_t = gemma4_moe_prefill_overlay;
+    const int D = in.D;
+    for (int j = 0; j < (in.split ? 2 : 1); j++) {
+        const int jr = j ? in.split : 0, n = in.split ? (j ? in.L - in.split : in.split) : in.L;
+        const int covered = overlay_t::dq_rows(n, true);
+        const int lo = std::max(r0, jr) - jr, hi = (r1 >= in.L ? jr + covered : std::min(r1, jr + covered)) - jr;
+        if (lo >= hi) continue;
+        const size_t base = (size_t)jr * D * 9 / 8;
+        if (lo == 0 && hi == covered) {   // the whole job: one range
+            const size_t bytes = (size_t)covered * D * 9 / 8;
+            sync_parallel(*in.b, true, base, bytes, [&] { in.b->sync_range_to_device_exact(base, bytes); });
+            continue;
+        }
+        const size_t t0 = lo / 16, t1 = (hi + 15) / 16;
+        for (int ks = 0; ks < D / 256; ks++) {
+            const size_t off = base + (size_t)ks * covered * 288 + t0 * 4608, bytes = (t1 - t0) * 4608;
+            sync_parallel(*in.b, true, off, bytes, [&] { in.b->sync_range_to_device_exact(off, bytes); });
+        }
+    }
+}
+
+flm_rt::run gemma4_moe_prefill_context::_xb_start(const xb_input& in, int row0, int L, const q4k_matrix& w,
+                                                  gemma4_moe_layer_buffers& buf, int piece) {
+    return overlay->start_dq_xb(overlay->batch_buffer(1, 0), *in.b, row0, L, *buf.proj, _w_offset(w, buf), w.K, w.N,
+                                piece);
+}
+
 void gemma4_moe_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int L, gemma4_moe_layer_buffers& buf,
                                      unsigned flags) {
     using overlay_t = gemma4_moe_prefill_overlay;
@@ -398,8 +488,18 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     bf16* const s_proj = mm_on_npu ? s_qkv : proj_out.data();
 
     if (!attn_input_normed) {   // else the previous layer's _ffn wrote it
-        rms_norm(s_xn, D, x, D, norms + 0 * (size_t)D, L, D, desc.rms_norm_eps);   // input_layernorm
-        _host_wrote(s_xn, (size_t)L * D);
+        // input_layernorm; for an XB x into xn, then as bfp16 (a staging line left dirty
+        // could be written back over what the NPU writes there later)
+        const bool q_xb = _dense_xb(w_qkv) && (dense_xb_mode & 1);
+        bf16* const n = q_xb ? xn.data() : s_xn;
+        rms_norm(n, D, x, D, norms + 0 * (size_t)D, L, D, desc.rms_norm_eps);
+        if (q_xb) {
+            _xb_begin(xbq, L, D, _qkv_xb_split(layer, L));
+            for_rows(0, L, [&](int l) { _xb_row(xbq, l, n + (size_t)l * D); });
+            xbq.ready = true;
+        } else {
+            _host_wrote(s_xn, (size_t)L * D);
+        }
     }
     attn_input_normed = false;
     lap(stage_us[S_NORM], t);
@@ -426,9 +526,39 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     // a global layer's first L - L / qkv_parts)
     const int round = gemma4_moe_prefill_attention::ROUND;
     const int qkv_first = global ? L - L / std::max(2, qkv_parts) : L / std::max(2, sliding_parts);
-    const int qkv_split = npu_attn && qkv_parts >= 2 ? _mm_split(w_qkv, L, qkv_first / round * round) : 0;
+    int qkv_split = npu_attn && qkv_parts >= 2 && !xbq.ready ? _mm_split(w_qkv, L, qkv_first / round * round) : 0;
     flm_rt::run qkv_rest;
-    if (qkv_split) {
+    if (xbq.ready) {
+        // x as bfp16 (xbq), in its layout's runs: two from xbq.split (the second one left
+        // running for the NPU attention) or one; y as _mm_in_parts / _mm leave it
+        using overlay_t = gemma4_moe_prefill_overlay;
+        if (xbq.L != L || xbq.D != w_qkv.K || s_qkv != overlay->batch_buffer(1, 0).data())
+            throw std::logic_error("gemma4_moe: the q|k|v's XB x not of this block");
+        xbq.ready = false;
+        buffer<bf16>& by = overlay->batch_buffer(1, 0);
+        const int s = xbq.split;
+        const size_t y_elems =
+            (size_t)(s ? s + overlay_t::dq_rows(L - s, true) : overlay_t::dq_rows(L, true)) * w_qkv.N;
+        if (stage_dirty[1]) {
+            sync_parallel(by, true, 0, y_elems * sizeof(bf16), [&] { by.sync_to_device(y_elems); });
+            _flushed(1, y_elems);
+        }
+        _xb_sync(xbq, 0, L);
+        qkv_split = npu_attn ? s : 0;
+        if (s) {
+            flm_rt::run first = _xb_start(xbq, 0, s, w_qkv, buf, 0);
+            overlay->wait_dq_rows(first);
+            qkv_rest = _xb_start(xbq, s, L - s, w_qkv, buf, 0);
+            if (!qkv_split) overlay->wait_dq_rows(qkv_rest);
+        } else {
+            flm_rt::run run = _xb_start(xbq, 0, L, w_qkv, buf, 0);
+            overlay->wait_dq_rows(run);
+        }
+        if (!npu_attn) {   // the host attention reads q|k|v (the NPU one syncs its rows itself)
+            const size_t bytes = (size_t)L * w_qkv.N * sizeof(bf16);
+            sync_parallel(by, false, 0, bytes, [&] { by.sync_range_from_device_exact(0, bytes); });
+        }
+    } else if (qkv_split) {
         qkv_rest = _mm_in_parts(s_qkv, w_qkv, s_xn, L, qkv_split, buf);
     } else {
         _mm(s_qkv, w_qkv, s_xn, L, buf, npu_attn ? gemma4_moe_prefill_overlay::DQ_Y_UNREAD : 0u);
@@ -508,6 +638,9 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     // own rms_norm)
     if (!f_xn) f_xn = _stage(0, xn, desc.D_PAD, L);
     assert(reinterpret_cast<uintptr_t>(f_xn) % 32 == 0 && (D * sizeof(bf16)) % 32 == 0);
+    // the dense up_gate's x as bfp16 (xbf) instead of f_xn
+    const bool f_xb = _dense_xb(up_gate(layer, *buf.proj)) && (dense_xb_mode & 2);
+    if (f_xb) _xb_begin(xbf, L, D, 0);
     const bf16* w_post = norms + 1 * (size_t)D;
     const bf16* w_dense = norms + 3 * (size_t)D;
     const bf16* w_moe = norms + 2 * (size_t)D;
@@ -523,8 +656,19 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
             store16(xr + d, _mm512_add_ps(load16(xr + d), load16(n)));
         }
         const __m512 r2 = _mm512_set1_ps(1.0f / std::sqrt(sum_squares(xr, D) / D + eps));
-        bf16* fo = f_xn + (size_t)l * D;
         bf16* mo = xn.data() + (size_t)l * D;
+        if (f_xb) {
+            static thread_local std::vector<bf16> fr;
+            fr.resize(D);
+            for (int d = 0; d < D; d += 16) {
+                const __m512 v = _mm512_mul_ps(load16(xr + d), r2);
+                store16(fr.data() + d, _mm512_mul_ps(v, load16(w_dense + d)));
+                store16(mo + d, _mm512_mul_ps(v, load16(w_moe + d)));
+            }
+            _xb_row(xbf, l, fr.data());
+            return;
+        }
+        bf16* fo = f_xn + (size_t)l * D;
         for (int d = 0; d < D; d += 16) {
             const __m512 v = _mm512_mul_ps(load16(xr + d), r2);
             store16_nt(fo + d, _mm512_mul_ps(v, load16(w_dense + d)));
@@ -542,16 +686,19 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
             sync_parallel(b_y, false, r0 * y_row, (r1 - r0) * y_row,
                           [&] { b_y.sync_range_from_device_exact(r0 * y_row, (r1 - r0) * y_row); });
             norm_rows(r0, r1);
-            sync_parallel(b_f, true, r0 * f_row, (r1 - r0) * f_row,
-                          [&] { b_f.sync_range_to_device_exact(r0 * f_row, (r1 - r0) * f_row); });
+            if (f_xb) _xb_sync(xbf, r0, r1);
+            else sync_parallel(b_f, true, r0 * f_row, (r1 - r0) * f_row,
+                               [&] { b_f.sync_range_to_device_exact(r0 * f_row, (r1 - r0) * f_row); });
         };
         part(0, o_split);
         overlay->wait_dq_rows(o_rest);
         part(o_split, L);
     } else {
         norm_rows(0, L);
-        _host_wrote(f_xn, (size_t)L * D);
+        if (f_xb) _xb_sync(xbf, 0, L);
+        else _host_wrote(f_xn, (size_t)L * D);
     }
+    xbf.ready = f_xb;
     ffn_input_normed = true;
     lap(stage_us[S_GLU_ADD], t);
 }
@@ -749,10 +896,43 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
         _host_wrote(s_xn, (size_t)L * D);
     }
     lap(stage_us[S_NORM], t);
+    const bool up_xb = normed && xbf.ready;   // its x as bfp16 already (_attention_block)
+    xbf.ready = false;
     auto dense_mlp = [&] {
         // the GLU output only feeds down: no sync of it
-        _mm_glu(s_hid, up_gate(layer, *buf.proj), s_xn, L, gemma4_moe_desc::UP_GATE_ROWS_PER_ROUND, buf,
-                overlay_t::DQ_Y_UNREAD);
+        if (up_xb) {
+            const q4k_matrix w = up_gate(layer, *buf.proj);
+            buffer<bf16>& by = overlay->batch_buffer(1, 0);
+            if (xbf.L != L || s_hid != by.data()) throw std::logic_error("gemma4_moe: the up_gate's XB x not of this block");
+            const size_t y_elems = (size_t)overlay_t::dq_rows(L, true) * (w.N / 2);
+            if (stage_dirty[1]) {
+                sync_parallel(by, true, 0, y_elems * sizeof(bf16), [&] { by.sync_to_device(y_elems); });
+                _flushed(1, y_elems);
+            }
+            // down's x as bfp16 too, straight from the GLU (DQ_XB_Y), its output into staging 0
+            const q4k_matrix wd = down(layer, *buf.proj);
+            buffer<bf16>& b0 = overlay->batch_buffer(0, 0);
+            const bool down_xb = (dense_xb_mode & 8) && wd.K == w.N / 2 && wd.K % 256 == 0
+                              && overlay_t::padded_rows(wd.N) == wd.N && overlay_t::fits(wd.K, wd.N) && s_proj == b0.data();
+            flm_rt::run run = overlay->start_dq_xb(by, *xbf.b, 0, L, *buf.proj, _w_offset(w, buf), w.K, w.N,
+                                                   gemma4_moe_desc::UP_GATE_ROWS_PER_ROUND, down_xb);
+            overlay->wait_dq_rows(run);
+            if (down_xb) {
+                const size_t d_elems = (size_t)overlay_t::dq_rows(L, true) * wd.N;
+                if (stage_dirty[0]) {
+                    sync_parallel(b0, true, 0, d_elems * sizeof(bf16), [&] { b0.sync_to_device(d_elems); });
+                    _flushed(0, d_elems);
+                }
+                run = overlay->start_dq_xb(b0, by, 0, L, *buf.proj, _w_offset(wd, buf), wd.K, wd.N);
+                overlay->wait_dq_rows(run);
+                const size_t bytes = (size_t)L * wd.N * sizeof(bf16);
+                sync_parallel(b0, false, 0, bytes, [&] { b0.sync_range_from_device_exact(0, bytes); });
+                return;
+            }
+        } else {
+            _mm_glu(s_hid, up_gate(layer, *buf.proj), s_xn, L, gemma4_moe_desc::UP_GATE_ROWS_PER_ROUND, buf,
+                    overlay_t::DQ_Y_UNREAD);
+        }
         _mm(s_proj, down(layer, *buf.proj), s_hid, L, buf);
     };
     // on the NPU its runs go on another thread while this one routes (the router reads
@@ -784,12 +964,15 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
     // where finish_row puts the next layer's input norm (its _attention_block's s_xn),
     // fetched once the dense MLP is done with staging 0
     bf16* next_xn = nullptr;
+    bool next_xb = false;   // ... as bfp16 (xbq) instead
     auto dense_norm = [&] {
         t = host_clock::now();
         rms_norm(dense_n.data(), D, s_proj, desc.D_PAD, norms + 4 * (size_t)D, L, D, eps);
         if (next && mm_on_npu) {
             const gemma4_moe_layer_type_t next_type = desc.layer_type(layer + 1);
             next_xn = _stage(0, xn, std::max(D, (int)desc.q_dim(next_type)), L);
+            next_xb = _dense_xb(qkv(layer + 1, *next->proj)) && (dense_xb_mode & 1);
+            if (next_xb) _xb_begin(xbq, L, D, _qkv_xb_split(layer + 1, L));
         }
         lap(stage_us[S_NORM], t);
     };
@@ -819,7 +1002,14 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
             const __m512 y = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(f + d), r), load16(w_post + d));
             store16(xr + d, _mm512_mul_ps(_mm512_add_ps(load16(xr + d), y), sc));
         }
-        if (next_xn) {
+        if (next_xb) {
+            static thread_local std::vector<bf16> nr;
+            nr.resize(D);
+            const __m512 rn = _mm512_set1_ps(1.0f / std::sqrt(sum_squares(xr, D) / D + eps));
+            for (int d = 0; d < D; d += 16)
+                store16(nr.data() + d, _mm512_mul_ps(_mm512_mul_ps(load16(xr + d), rn), load16(w_next + d)));
+            _xb_row(xbq, l, nr.data());
+        } else if (next_xn) {
             bf16* o = next_xn + (size_t)l * D;
             const __m512 rn = _mm512_set1_ps(1.0f / std::sqrt(sum_squares(xr, D) / D + eps));
             for (int d = 0; d < D; d += 16)
@@ -863,7 +1053,8 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
         lap(stage_us[S_GLU_ADD], t);
     }
     if (next_xn) {
-        _host_wrote(next_xn, (size_t)L * D);
+        if (next_xb) xbq.ready = true;
+        else _host_wrote(next_xn, (size_t)L * D);
         attn_input_normed = true;
     }
 }

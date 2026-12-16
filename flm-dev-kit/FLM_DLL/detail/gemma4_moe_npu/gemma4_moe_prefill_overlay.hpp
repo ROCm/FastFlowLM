@@ -104,6 +104,13 @@ public:
     flm_rt::run start_dq_rows(buffer<bf16>& y, buffer<bf16>& x, int row0, int L, int x_rows, buffer<u8>& weights,
                               size_t w_offset, int Din, int Dout);
     void wait_dq_rows(flm_rt::run& run);
+    /// \brief start_dq_rows with x in the XB layout (DQ_XB_X) in any buffer: the job's
+    ///        dq_rows(L) rows at byte row0 * Din * 9 / 8 of xb, all of them finite (the
+    ///        caller's: no zero fill here); y at pitch Dout (glu_piece: Dout / 2, as in
+    ///        dequant_mm) from row row0. No BO sync of xb or y; wait_dq_rows() on it.
+    /// \param yxb (glu) y in the XB layout too (DQ_XB_Y): the x of a start_dq_xb of the same rows
+    flm_rt::run start_dq_xb(buffer<bf16>& y, buffer<bf16>& xb, int row0, int L, buffer<u8>& weights,
+                            size_t w_offset, int Din, int Dout, int glu_piece = 0, bool yxb = false);
 
     /// \brief one matrix of a batched run: rows row .. row + rows - 1 of the batch's
     ///        x / y buffers times the Q4_K matrix at w_offset (channel_bytes, glu_piece
@@ -253,10 +260,11 @@ private:
         size_t w_offset, channel_bytes;
         int glu_piece, w_rows;
         int row0;
+        unsigned xb = 0;   // gen_dq_seq's
         bool operator<(const dq_key& o) const {
-            return std::tie(L_pad, Din, Dout, from, w_offset, channel_bytes, glu_piece, w_rows, row0)
+            return std::tie(L_pad, Din, Dout, from, w_offset, channel_bytes, glu_piece, w_rows, row0, xb)
                  < std::tie(o.L_pad, o.Din, o.Dout, o.from, o.w_offset, o.channel_bytes, o.glu_piece, o.w_rows,
-                            o.row0);
+                            o.row0, o.xb);
         }
     };
     std::map<dq_key, npu_app> dq_runs;
