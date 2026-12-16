@@ -3,15 +3,15 @@
 
 /// \file eg2_audio.hpp
 /// \brief embedding_gemma2_npu: the Gemma-4 audio tower (12-layer conformer, hidden 1024, output 1536) and embed_audio
-///        (1536 -> 512). Ported from the gemma4e engine; the linears and the depthwise conv run on the NPU, the rest on the host.
+///        (1536 -> 512). Ported from the gemma4e engine; the layers' linears run on the text engine's matmul (bfp16
+///        weights and x, eg2_acc16.hpp), the subsample and output projections on vision_mm(_high_precision).xclbin, the
+///        attention, the depthwise conv and the norms on the host.
 #pragma once
-#include <memory>
-#include <tuple>
 #include <map>
-#include <functional>
-#include "typedef.hpp"
 #include <string>
+#include <utility>
 #include <vector>
+#include "typedef.hpp"
 #include "tensor_utils/q4_npu_eXpress.hpp"
 #include "models/embedding_gemma2/embedding_gemma2_npu.hpp"
 #include "eg2_tower_config.hpp"
@@ -22,41 +22,9 @@ class EG2_AudioTower{
     public:
         ~EG2_AudioTower();
         void init_weights(SafeTensors &q4nx);
-        EG2_AudioTower(LM_Config config, npu_xclbin_manager *npu_instance, const eg2_tower_cfg& cfg, const std::string& xclbin_dir);
-
-        void ffn_layer(
-
-            buffer<bf16> &ffn_up_proj_input,
-            buffer<bf16> &ffn_up_proj_output_down_input,
-            buffer<bf16> &ffn_down_proj_output,
-
-            buffer<bf16> &cur_ffn_norm_weight,  // ffn_norm or ffn_norm_1
-            buffer<bf16> &cur_ffn_post_norm_weight,// ffn_post_norm_weight or ffn_post_norm_1_weight
-            buffer<bf16> &cur_ffn_up_weight, // audio_ffn_up_weight or audio_ffn_up_1_weight
-            buffer<bf16> &cur_ffn_down_weight, // audio_ffn_down_weight
-            int seq_len, int seq_len_padded,
-
-            bf16 cur_audio_ffn_up_input_min, bf16 cur_audio_ffn_up_input_max,
-            bf16 cur_audio_ffn_up_output_min, bf16 cur_audio_ffn_up_output_max,
-            bf16 cur_audio_ffn_down_input_min, bf16 cur_audio_ffn_down_input_max,
-            bf16 cur_audio_ffn_down_output_min, bf16 cur_audio_ffn_down_output_max
-
-        );
-        void conv1d_layer(
-            int layer_idx,
-            int seq_len, int seq_len_padded,
-            std::vector<int> &seq_len_per_audio, std::vector<int> &start_seq_len_index_per_audio,
-            buffer<bf16> &conv1d_start_proj_input, buffer<bf16> &conv1d_start_proj_output,
-            buffer<bf16> &conv1d_input, buffer<bf16> &conv1d_output,
-            buffer<bf16> &conv1d_end_proj_input, buffer<bf16> &conv1d_end_proj_output,
-
-            bf16 conv1d_start_input_min, bf16 conv1d_start_input_max,
-            bf16 conv1d_start_output_min, bf16 conv1d_start_output_max,
-            bf16 conv1d_end_input_min, bf16 conv1d_end_input_max,
-            bf16 conv1d_end_output_min, bf16 conv1d_end_output_max,
-
-            int num_audios
-        );
+        /// mm: the text engine's matmul context (mm.xclbin), which runs the layers' linears
+        EG2_AudioTower(LM_Config config, npu_xclbin_manager *npu_instance, const eg2_tower_cfg& cfg, const std::string& xclbin_dir,
+                       npu_app_manager* mm);
 
         /// \return [round_up(sum frames, 512)][512] bf16: clip i's rows start at last_start_per_audio[i], last_seq_len_per_audio[i] of them
         std::vector<bf16> encode(const eg2_audio_payload_t& audio_payload);
@@ -82,10 +50,7 @@ class EG2_AudioTower{
         uint32_t MM_COL_SIZE = 8;
 
         unsigned int Padded_GEMMA4E_Audio_HIDDEN_SIZE;
-        unsigned int Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE;
         unsigned int Padded_Gemma4E_Audio_Multimodal_Output_SIZE;
-        unsigned int Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE;
-        unsigned int Padded_Gemma4E_Audio_num_attention_heads;
 
         inline int round_up_to_multiple (int x, int multiple)
         {
@@ -101,36 +66,46 @@ class EG2_AudioTower{
         bool ENABLE_AXI4 = true;
         bool IS_B_ROW_MAJOR = false;
 
+        // The subsample projection, pre_encode and embed_audio (the apps below hold their weights): per padded row
+        // count, their sequences and operands
         npu_app_manager *proj;
         npu_app_manager *proj_high_precision;
-        npu_app_manager *conv1d;
-
-        npu_app conv1d_app;
-
         npu_app sub_sampleConvProjection_app;
-        npu_app q_proj_app;
-        npu_app k_proj_app;
-        npu_app k_relative_proj_app;
-        npu_app v_proj_app;
-        npu_app o_proj_app;
-
-        npu_app ffn_down_proj_app; // share for both first and second FFN in the layer
-        npu_app ffn_up_proj_app;
-        npu_app conv1d_start_proj_app;
-        npu_app conv1d_end_proj_app;
         npu_app audio_pre_encode_proj_app;
         npu_app audio_to_language_proj_app;
+        struct io_set {
+            npu_app ss, pre, lang;
+            buffer<bf16> ss_in, ss_out, pre_in, pre_out, lang_in, lang_out;
+        };
+        std::map<uint32_t, io_set> io_sets;
+        io_set& io(uint32_t rows);
 
-        // apps with a command sequence already built, by (operation, padded length, output clamp range bits); see cached_audio_app
-        std::map<std::tuple<int, int, uint32_t, uint32_t>, std::unique_ptr<npu_app>> audio_app_cache_;
-        npu_app& cached_audio_app(int op, int seq_len_padded, float out_min, float out_max, const std::function<void(npu_app&)>& generate);
+        // The layers' linears on the matmul, y as bfp16 x (act 6) that the host decodes: q, k, v as one product of Dout
+        // 3 H (their input clip ranges are equal), o and conv pw2 of H, conv pw1 of 2 H, and each FFN's up (act 7: its
+        // output clip, SiLU and down's input clip in the core) chained with down in one submission. The other clips,
+        // the norms and the residuals are the host passes between the products, over groups of 8 rows.
+        enum { MM_QKV, MM_HH, MM_PW1, MM_FFN };   // MM_FFN + 2 layer + ffn: the clip ranges are in the sequence
+        struct clip { float in_lo, in_hi, out_lo, out_hi; };
+        struct layer_w {
+            buffer<uint8_t> qkv, o, pw1, pw2, up[2], down[2];          // w16 tiles
+            clip c_q, c_k, c_v, c_o, c_pw1, c_pw2, c_up[2], c_down[2];
+            buffer<bf16> ffn_norm[2], ffn_post_norm[2];                // the post norms times residual_weight
+            buffer<bf16> attn_pre_norm, attn_post_norm, conv_norm, norm_conv, norm2;
+            buffer<bf16> per_dim_scale;                                 // softplus(per_dim_scale) times q_scale
+            buffer<bf16> conv_dw, k_rel;
+        };
+        std::vector<layer_w> layers;
+        npu_app_manager* mm;
+        npu_app mm_bo;
+        uint32_t H = 0, I = 0;
+        std::map<std::pair<int, uint32_t>, npu_app> mm_apps;      // (kind, rows)
+        npu_app& mm_app(int kind, uint32_t rows);
+        uint32_t mm_rows = 0;                                     // rows the operands below hold
+        buffer<uint8_t> mx, my, mhid;                             // x (Din H), y (act 6, Dout 3 H), FFN hidden channels
 
-        std::vector<bf16> residual;
-        std::vector<bf16> hidden_state;
-
-        std::vector<bf16> q_blocks;
-        std::vector<bf16> k_blocks;
-        std::vector<bf16> v_blocks;
+        // host operands: the residual stream, q / k / v / attention output [rows][H], the conv's input (per clip
+        // padded_requirement zero rows, then its frames) and output
+        std::vector<bf16> hidden_state, qb, kb, vb, ob, conv_in, conv_out;
 
         // the weights
         buffer<bf16> audio_embedding_projection_weight;
@@ -142,76 +117,6 @@ class EG2_AudioTower{
 
         buffer<bf16> audio_pre_encode_weight;
         buffer<bf16> audio_to_language_projection_weight;
-        // weights for each layer
-        std::vector<buffer<bf16>> audio_attn_k_weight;
-        std::vector<buffer<bf16>> audio_attn_k_rel_weight;
-        std::vector<buffer<bf16>> audio_attn_v_weight;
-        std::vector<buffer<bf16>> audio_attn_q_weight;
-        std::vector<buffer<bf16>> audio_attn_o_weight;
-        std::vector<buffer<bf16>> audio_conv1d_weight;
-
-        std::vector<buffer<bf16>> audio_conv_pw_1_weight;
-        std::vector<buffer<bf16>> audio_conv_pw_2_weight;
-
-        std::vector<buffer<bf16>> audio_ffn_down_weight;
-        std::vector<buffer<bf16>> audio_ffn_up_weight;
-        std::vector<buffer<bf16>> audio_ffn_down_1_weight;
-        std::vector<buffer<bf16>> audio_ffn_up_1_weight;
-
-        std::vector<buffer<bf16>> attn_post_norm_weight;
-        std::vector<buffer<bf16>> attn_pre_norm_weight;
-        std::vector<buffer<bf16>> conv_norm_weight;
-        std::vector<buffer<bf16>> norm_conv_weight;
-        std::vector<buffer<bf16>> ffn_norm_weight;
-        std::vector<buffer<bf16>> ffn_norm_1_weight;
-        std::vector<buffer<bf16>> ffn_post_norm_weight;
-        std::vector<buffer<bf16>> ffn_post_norm_1_weight;
-        std::vector<buffer<bf16>> norm2_weight;
-        std::vector<buffer<bf16>> per_dim_scale_with_softplus_weight;
-
-        std::vector<bf16> audio_k_input_min;
-        std::vector<bf16> audio_k_input_max;
-        std::vector<bf16> audio_v_input_min;
-        std::vector<bf16> audio_v_input_max;
-        std::vector<bf16> audio_q_input_min;
-        std::vector<bf16> audio_q_input_max;
-        std::vector<bf16> audio_o_input_min;
-        std::vector<bf16> audio_o_input_max;
-        std::vector<bf16> audio_conv_pw1_input_min;
-        std::vector<bf16> audio_conv_pw1_input_max;
-        std::vector<bf16> audio_conv_pw2_input_min;
-        std::vector<bf16> audio_conv_pw2_input_max;
-        std::vector<bf16> audio_ffn_down_input_min;
-        std::vector<bf16> audio_ffn_down_input_max;
-        std::vector<bf16> audio_ffn_up_input_min;
-        std::vector<bf16> audio_ffn_up_input_max;
-        std::vector<bf16> audio_ffn_down_1_input_min;
-        std::vector<bf16> audio_ffn_down_1_input_max;
-        std::vector<bf16> audio_ffn_up_1_input_min;
-        std::vector<bf16> audio_ffn_up_1_input_max;
-
-        std::vector<bf16> audio_k_output_min;
-        std::vector<bf16> audio_k_output_max;
-        std::vector<bf16> audio_v_output_min;
-        std::vector<bf16> audio_v_output_max;
-        std::vector<bf16> audio_q_output_min;
-        std::vector<bf16> audio_q_output_max;
-        std::vector<bf16> audio_o_output_min;
-        std::vector<bf16> audio_o_output_max;
-        std::vector<bf16> audio_conv1d_output_min;
-        std::vector<bf16> audio_conv1d_output_max;
-        std::vector<bf16> audio_conv_pw1_output_min;
-        std::vector<bf16> audio_conv_pw1_output_max;
-        std::vector<bf16> audio_conv_pw2_output_min;
-        std::vector<bf16> audio_conv_pw2_output_max;
-        std::vector<bf16> audio_ffn_down_output_min;
-        std::vector<bf16> audio_ffn_down_output_max;
-        std::vector<bf16> audio_ffn_up_output_min;
-        std::vector<bf16> audio_ffn_up_output_max;
-        std::vector<bf16> audio_ffn_down_1_output_min;
-        std::vector<bf16> audio_ffn_down_1_output_max;
-        std::vector<bf16> audio_ffn_up_1_output_min;
-        std::vector<bf16> audio_ffn_up_1_output_max;
 };
 
 } // namespace eg2_tower

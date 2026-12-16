@@ -4,18 +4,13 @@
 #include "flm_override.hpp"
 #include "eg2_audio.hpp"
 
-#include <functional>
 #include <map>
-#include <tuple>
 #include <memory>
 #include <cstring>
 #include <cstdlib>
-#include <thread>
+#include <stdexcept>
 #include <vector>
 #include <algorithm>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 #include "utils/debug_utils.hpp"
 #include "utils/error_measure.hpp"
 
@@ -25,26 +20,20 @@
 #include "eg2_rot_pos_emb.hpp"
 
 #include "eg2_audio_attention.hpp"
-#include "eg2_conv1d_seq.hpp"
+#include "eg2_avx512.hpp"
 #include "eg2_host.hpp"
+#include "eg2_acc16.hpp"
+#include "eg2_tower_mm.hpp"
 #include "utils/utils.hpp"
 #include <numbers>
 
 namespace eg2_tower {
-// #define DEBUG_PRINT_ENCODE_ERROR_METRICS 1
-
-// The conv module's 5-tap depthwise convolution runs on the CPU (plain fp32 accumulation) by default: on the NPU (audio_conv1d.xclbin) every
-// layer pays two program switches, 82 -> 22 ms per 30 s clip for the conv modules, tower output cosine unchanged (0.99898 vs 0.99887 against
-// the reference). FLM_EG2_NPU_CONV1D=1 runs it on the NPU; otherwise audio_conv1d.xclbin's hardware context is not registered.
-static bool use_npu_conv1d() {
-    static const bool v = []{ const char* e = std::getenv("FLM_EG2_NPU_CONV1D"); return e && e[0] == '1'; }();
-    return v;
-}
 
 EG2_AudioTower::~EG2_AudioTower() {}
 
-EG2_AudioTower::EG2_AudioTower(LM_Config config, npu_xclbin_manager *npu_instance, const eg2_tower_cfg& cfg, const std::string& xclbin_dir)
-    : config(config), npu(npu_instance), cfg(cfg)
+EG2_AudioTower::EG2_AudioTower(LM_Config config, npu_xclbin_manager *npu_instance, const eg2_tower_cfg& cfg, const std::string& xclbin_dir,
+                               npu_app_manager* mm)
+    : config(config), npu(npu_instance), cfg(cfg), mm(mm)
 {
     {
         MM_tile_M = cfg.MM_tile_M;
@@ -70,364 +59,49 @@ EG2_AudioTower::EG2_AudioTower(LM_Config config, npu_xclbin_manager *npu_instanc
     )
 
     Padded_GEMMA4E_Audio_HIDDEN_SIZE = round_up_to_multiple(cfg.Gemma4E_Audio_HIDDEN_SIZE, MM_tile_K);
-    Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE = round_up_to_multiple(cfg.Gemma4E_Audio_INTERMEDIATE_SIZE, MM_tile_K);
     Padded_Gemma4E_Audio_Multimodal_Output_SIZE = round_up_to_multiple(cfg.Gemma4E_Audio_Multimodal_Output_SIZE, MM_tile_K);
-    Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE = round_up_to_multiple(
-        cfg.Gemma4E_Audio_HIDDEN_SIZE*2, MM_tile_K
-    );
-    assert(Padded_GEMMA4E_Audio_HIDDEN_SIZE %Gemma4E_Audio_attention_head_dim == 0);
-    Padded_Gemma4E_Audio_num_attention_heads = Padded_GEMMA4E_Audio_HIDDEN_SIZE / Gemma4E_Audio_attention_head_dim;
-    assert(Padded_Gemma4E_Audio_num_attention_heads >= cfg.Gemma4E_Audio_num_attention_heads);
+
+    // the matmul's shapes: Din a multiple of 256, Dout of 1024
+    H = cfg.Gemma4E_Audio_HIDDEN_SIZE;
+    I = cfg.Gemma4E_Audio_INTERMEDIATE_SIZE;
+    if (Padded_GEMMA4E_Audio_HIDDEN_SIZE != H || H % eg2_acc16::ROUND_N || I % eg2_acc16::ROUND_N)
+        throw std::runtime_error("embedding_gemma2: audio shapes the matmul does not take");
 
     this->proj = npu->register_xclbin(utils::path_join(xclbin_dir, "vision_mm.xclbin"));
     this->proj_high_precision = npu->register_xclbin(utils::path_join(xclbin_dir, "vision_mm_high_precision.xclbin"));
-    if (use_npu_conv1d()) this->conv1d = npu->register_xclbin(utils::path_join(xclbin_dir, "audio_conv1d.xclbin"));
 
     this->sub_sampleConvProjection_app = this->proj_high_precision->create_app();
-    this->q_proj_app = this->proj->create_app();
-    this->k_proj_app = this->proj->create_app();
-    this->k_relative_proj_app = this->proj->create_app();
-    this->v_proj_app = this->proj->create_app();
-    this->o_proj_app = this->proj->create_app();
-    this->ffn_down_proj_app = this->proj->create_app();
-    this->ffn_up_proj_app = this->proj->create_app();
-    this->conv1d_start_proj_app = this->proj->create_app();
-    this->conv1d_end_proj_app = this->proj->create_app();
-    if (use_npu_conv1d()) this->conv1d_app = this->conv1d->create_app();
     audio_pre_encode_proj_app = this->proj->create_app();
     audio_to_language_proj_app = this->proj->create_app();
+    this->mm_bo = this->mm->create_app();
 
-    this->audio_attn_k_rel_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_attn_k_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_attn_v_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_attn_q_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_attn_o_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_conv1d_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_conv_pw_1_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_conv_pw_2_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_ffn_down_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_ffn_up_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_ffn_down_1_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->audio_ffn_up_1_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->attn_post_norm_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->attn_pre_norm_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->conv_norm_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->norm_conv_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->ffn_norm_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->ffn_norm_1_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->ffn_post_norm_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->ffn_post_norm_1_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->norm2_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
-    this->per_dim_scale_with_softplus_weight.resize(cfg.Gemma4E_Audio_num_attention_layers);
+    layers.resize(cfg.Gemma4E_Audio_num_attention_layers);
 }
 
-// One app per distinct (operation, padded length, output clamp range): its command sequence is built once and every later layer / clip with the
-// same combination reuses it. FLM_EG2_NO_AUDIO_CACHE=1 rebuilds the shared per-operation app's sequence every time (the old behaviour).
-npu_app& EG2_AudioTower::cached_audio_app(int op, int seq_len_padded, float out_min, float out_max, const std::function<void(npu_app&)>& generate){
-    static const bool cache_off = []{ const char* e = std::getenv("FLM_EG2_NO_AUDIO_CACHE"); return e && e[0] == '1'; }();
-    if (cache_off) {
-        npu_app* shared[8] = {&conv1d_start_proj_app, &conv1d_end_proj_app, &ffn_up_proj_app, &ffn_down_proj_app, &q_proj_app, &k_proj_app, &v_proj_app, &o_proj_app};
-        generate(*shared[op]);
-        return *shared[op];
-    }
-    uint32_t lo, hi; std::memcpy(&lo, &out_min, sizeof(lo)); std::memcpy(&hi, &out_max, sizeof(hi));
-    const auto key = std::make_tuple(op, seq_len_padded, lo, hi);
-    auto it = this->audio_app_cache_.find(key);
-    if (it == this->audio_app_cache_.end()) {
-        auto app = std::make_unique<npu_app>(this->proj->create_app());
-        generate(*app);
-        it = this->audio_app_cache_.emplace(key, std::move(app)).first;
-    }
-    return *it->second;
-}
-
-void EG2_AudioTower::conv1d_layer(
-
-    int layer_idx,
-    int seq_len, int seq_len_padded,
-    std::vector<int> &seq_len_per_audio, std::vector<int> &start_seq_len_index_per_audio,
-    buffer<bf16> &conv1d_start_proj_input, buffer<bf16> &conv1d_start_proj_output,
-    buffer<bf16> &conv1d_input, buffer<bf16> &conv1d_output,
-    buffer<bf16> &conv1d_end_proj_input, buffer<bf16> &conv1d_end_proj_output,
-
-    bf16 conv1d_start_input_min, bf16 conv1d_start_input_max,
-    bf16 conv1d_start_output_min, bf16 conv1d_start_output_max,
-
-    bf16 conv1d_end_input_min, bf16 conv1d_end_input_max,
-    bf16 conv1d_end_output_min, bf16 conv1d_end_output_max,
-
-    int num_audios
-){
-
-    memcpy(residual.data(), hidden_state.data(), (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
-
-    // compare the norm weigths
-
-    simd_rms_norm(
-        hidden_state.data(), this->conv_norm_weight[layer_idx].data(), conv1d_start_proj_input.data(),
-        seq_len, cfg.Gemma4E_Audio_HIDDEN_SIZE, seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE, 1e-6f
-    );
-
-    simd_clamp(
-        conv1d_start_proj_input.data(), conv1d_start_proj_input.data(),
-        conv1d_start_input_min, conv1d_start_input_max,
-        (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-        npu_app& conv1d_start_proj_app_cur = this->cached_audio_app(0, (int)seq_len_padded, (float)(conv1d_start_output_min), (float)(conv1d_start_output_max), [&](npu_app& cached_app){
-generate_mm_sequence<bf16, bf16>(
-            *cached_app.seq(),
-            seq_len_padded, this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE,
-            MM_tile_M, MM_tile_K, MM_tile_N,
-            8,8,8,
-            rtp_address, rtp_sync_lock_id,
-            MM_ROW_SIZE,MM_COL_SIZE,
-            0,0,0,
-            IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-            false, 0, //no bias, no activation
-            1,  conv1d_start_output_min, conv1d_start_output_max, // enable clamp in output
-            ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-        );
-        });
-    DEBUG_BLOCK(1,
-    std::cout << "DEBUG: Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE: " << Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE << std::endl;
-    )
-    conv1d_start_proj_input.sync_to_device();
-    audio_conv_pw_1_weight[layer_idx].sync_to_device();
-    FLM_OVERRIDE(audio_conv1d_start_proj, conv1d_start_proj_app_cur(conv1d_start_proj_input, audio_conv_pw_1_weight[layer_idx], conv1d_start_proj_output), layer_idx);
-    conv1d_start_proj_output.sync_from_device();
-
-    assert(Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE == (Padded_GEMMA4E_Audio_HIDDEN_SIZE*2) );
-
-    for(int i = 0, seq_len_offset = 0; i < num_audios; i++){
-
-        seq_len_offset += Gemma4E_Audio_padded_requirement_for_conv1d;
-        simd_glu(
-            conv1d_start_proj_output.data() + start_seq_len_index_per_audio[i] * Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE,
-            conv1d_input.data() + (seq_len_offset * Padded_GEMMA4E_Audio_HIDDEN_SIZE),
-            seq_len_per_audio[i], Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-
-        seq_len_offset += (seq_len_per_audio[i] );
-    }
-    conv1d_start_proj_output.sync_to_device();
-
-    // compare with error metrics
-
-    // conv1d: a depthwise causal convolution with 5 taps, on the CPU unless FLM_EG2_NPU_CONV1D=1 (see use_npu_conv1d).
-    const bool npu_conv1d = use_npu_conv1d();
-    for(int i = 0, seq_len_offset = 0; i < num_audios; i++){
-
-        if (npu_conv1d) conv1d_prefill(
-            this->conv1d_app.seq(),
-            seq_len_per_audio[i],
-            -1.18e30f, 3.38e30f, // no clamping,
-            seq_len_offset * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-            start_seq_len_index_per_audio[i] *Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-            Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-
-        // scalar_conv1d(
-        //     cfg.Gemma4E_Audio_conv1d_kernel_size,
-        //     cfg.Gemma4E_Audio_conv1d_stride,
-        //     conv1d_input.data() + seq_len_offset * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        //     audio_conv1d_weight[layer_idx].data(),
-        //     conv1d_output.data() + start_seq_len_index_per_audio[i] *Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        //     seq_len_per_audio[i],
-        //     Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        // );
-
-        const int conv_in_offset = seq_len_offset;
-        seq_len_offset += (Gemma4E_Audio_padded_requirement_for_conv1d + seq_len_per_audio[i]);
-
-        if (npu_conv1d) {
-        conv1d_input.sync_to_device();
-        audio_conv1d_weight[layer_idx].sync_to_device();
-        FLM_OVERRIDE(audio_conv1d, conv1d_app(conv1d_output, conv1d_input,audio_conv1d_weight[layer_idx]   ), layer_idx);
-        conv1d_output.sync_from_device();
-        } else {
-            const size_t H = Padded_GEMMA4E_Audio_HIDDEN_SIZE;
-            conv1d_depthwise(cfg.Gemma4E_Audio_conv1d_kernel_size, cfg.Gemma4E_Audio_conv1d_stride,
-                             conv1d_input.data() + (size_t)conv_in_offset * H, audio_conv1d_weight[layer_idx].data(),
-                             conv1d_output.data() + (size_t)start_seq_len_index_per_audio[i] * H, seq_len_per_audio[i], (int)H, 0);
-        }
-        {   // debug: how close is each CPU variant to the NPU kernel (FLM_CONV1D_CHECK=1)
-            static const bool check = []{ const char* e = std::getenv("FLM_CONV1D_CHECK"); return e && e[0] == '1'; }();
-            if (check && npu_conv1d) {
-                const size_t H = Padded_GEMMA4E_Audio_HIDDEN_SIZE, rows = seq_len_per_audio[i];
-                std::vector<bf16> cpu(rows * H);
-                for (int variant = 0; variant < 4; ++variant) {
-                    conv1d_depthwise(cfg.Gemma4E_Audio_conv1d_kernel_size, cfg.Gemma4E_Audio_conv1d_stride,
-                                     conv1d_input.data() + (size_t)conv_in_offset * H, audio_conv1d_weight[layer_idx].data(), cpu.data(), (int)rows, (int)H, variant);
-                    const bf16* npu_out = conv1d_output.data() + (size_t)start_seq_len_index_per_audio[i] * H;
-                    size_t bad = 0, off_by_one_ulp = 0;
-                    for (size_t e = 0; e < rows * H; ++e) {
-                        uint16_t a16, b16; std::memcpy(&a16, &cpu[e], 2); std::memcpy(&b16, &npu_out[e], 2);
-                        if (a16 != b16) { ++bad; if (std::abs((int)a16 - (int)b16) <= 1) ++off_by_one_ulp; }
-                    }
-                    if (layer_idx == 0 || layer_idx == 11) std::fprintf(stderr, "[conv1d-check] layer %d variant %d: %zu of %zu differ (%zu by one bf16 step)\n", layer_idx, variant, bad, rows * H, off_by_one_ulp);
-                }
-            }
+npu_app& EG2_AudioTower::mm_app(int kind, uint32_t rows) {
+    using namespace eg2_acc16;
+    auto it = mm_apps.find({kind, rows});
+    if (it != mm_apps.end()) return it->second;
+    npu_app& a = mm_apps.emplace(std::make_pair(kind, rows), mm->create_app()).first->second;
+    switch (kind) {
+        case MM_QKV: gen_mm(a.seq(), rows, H, 3 * H, 0, 0, 6); break;
+        case MM_HH:  gen_mm(a.seq(), rows, H, H, 0, 0, 6); break;
+        case MM_PW1: gen_mm(a.seq(), rows, H, 2 * H, 0, 0, 6); break;
+        default: {
+            // up, its output clip, SiLU and down's input clip into the hidden channels (arg 3), then down (weights
+            // arg 4) reading them
+            const int l = (kind - MM_FFN) / 2, f = (kind - MM_FFN) % 2;
+            const float b[4] = {layers[l].c_up[f].out_lo, layers[l].c_up[f].out_hi, layers[l].c_down[f].in_lo, layers[l].c_down[f].in_hi};
+            uint32_t round = 0;
+            mm_begin(a.seq(), H, 7, b);
+            mm_body(a.seq(), round, rows, H, I, 0, 0, 7, 0, 0, 0, {3, 1, 2});
+            mm_next(a.seq(), round, I, 6);
+            mm_body(a.seq(), round, rows, I, H, 0, 0, 6, 0, 0, 0, {0, 3, 4});
+            mm_end(a.seq());
+            break;
         }
     }
-
-    // utils::print_matrix<bf16>(
-    //     audio_conv1d_weight[layer_idx], Padded_GEMMA4E_Audio_HIDDEN_SIZE
-
-    // );
-
-    simd_rms_norm(
-        conv1d_output.data(), this->norm_conv_weight[layer_idx].data(), conv1d_output.data(),
-        seq_len, cfg.Gemma4E_Audio_HIDDEN_SIZE, seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE, 1e-6f
-    );
-
-    simd_silu(
-        conv1d_output.data(), conv1d_end_proj_input.data(),
-        (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    conv1d_output.sync_to_device();
-
-    simd_clamp(
-        conv1d_end_proj_input.data(), conv1d_end_proj_input.data(),
-        conv1d_end_input_min, conv1d_end_input_max,
-        (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-        npu_app& conv1d_end_proj_app_cur = this->cached_audio_app(1, (int)seq_len_padded, (float)(conv1d_end_output_min), (float)(conv1d_end_output_max), [&](npu_app& cached_app){
-generate_mm_sequence<bf16, bf16>(
-            *cached_app.seq(),
-            seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE, Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-            MM_tile_M, MM_tile_K, MM_tile_N,
-            8,8,8,
-            rtp_address, rtp_sync_lock_id,
-            MM_ROW_SIZE,MM_COL_SIZE,
-            0,0,0,
-            IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-            false, 0, //no bias, no activation
-            1,  conv1d_end_output_min,conv1d_end_output_max, // enable clamp in output
-            ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-        );
-        });
-    conv1d_end_proj_input.sync_to_device();
-    audio_conv_pw_2_weight[layer_idx].sync_to_device();
-    FLM_OVERRIDE(audio_conv1d_end_proj, conv1d_end_proj_app_cur(conv1d_end_proj_input, audio_conv_pw_2_weight[layer_idx], conv1d_end_proj_output), layer_idx);
-    conv1d_end_proj_output.sync_from_device();
-
-    simd_add(conv1d_end_proj_output.data(), residual.data(), hidden_state.data(),
-    (size_t)seq_len*Padded_GEMMA4E_Audio_HIDDEN_SIZE);
-
-}
-
-void EG2_AudioTower::ffn_layer(
-
-    buffer<bf16> &ffn_up_proj_input,
-    buffer<bf16> &ffn_up_proj_output_down_input,
-    buffer<bf16> &ffn_down_proj_output,
-
-    buffer<bf16> &cur_ffn_norm_weight,  // ffn_norm or ffn_norm_1
-    buffer<bf16> &cur_ffn_post_norm_weight,// ffn_post_norm_weight or ffn_post_norm_1_weight
-    buffer<bf16> &cur_ffn_up_weight, // audio_ffn_up_weight or audio_ffn_up_1_weight
-    buffer<bf16> &cur_ffn_down_weight, // audio_ffn_down_weight
-    int seq_len, int seq_len_padded,
-
-    bf16 cur_audio_ffn_up_input_min, bf16 cur_audio_ffn_up_input_max,
-    bf16 cur_audio_ffn_up_output_min, bf16 cur_audio_ffn_up_output_max,
-    bf16 cur_audio_ffn_down_input_min, bf16 cur_audio_ffn_down_input_max,
-    bf16 cur_audio_ffn_down_output_min, bf16 cur_audio_ffn_down_output_max
-
-){
-
-    memcpy(residual.data(), hidden_state.data(), (size_t)seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
-
-    npu_app& ffn_up_proj_app_cur = this->cached_audio_app(2, (int)seq_len_padded, (float)(cur_audio_ffn_up_output_min), (float)(cur_audio_ffn_up_output_max), [&](npu_app& cached_app){
-generate_mm_sequence<bf16, bf16>(
-        *cached_app.seq(),
-        seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE, Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE,
-        MM_tile_M, MM_tile_K, MM_tile_N,
-        8,8,8,
-        rtp_address, rtp_sync_lock_id,
-        MM_ROW_SIZE,MM_COL_SIZE,
-        0,0,0,
-        IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-        false, 2, //no bias, silu activation
-        1, cur_audio_ffn_up_output_min,cur_audio_ffn_up_output_max, // with clamp
-        ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-    );
-        });
-
-    simd_rms_norm(
-        hidden_state.data(),
-        cur_ffn_norm_weight.data(),
-        ffn_up_proj_input.data(),
-        seq_len,
-        cfg.Gemma4E_Audio_HIDDEN_SIZE,
-        seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        1e-6f
-    );
-    simd_clamp(ffn_up_proj_input.data(),
-        ffn_up_proj_input.data(),
-        cur_audio_ffn_up_input_min, cur_audio_ffn_up_input_max,
-        (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-
-    //ffn_up_proj_app_cur(ffn_up_proj_input, cur_ffn_up_weight, ffn_up_proj_output_down_input);
-    auto ffn_up_proj_run = FLM_OVERRIDE(audio_ffn_up_proj, ffn_up_proj_app_cur.create_run(
-        ffn_up_proj_input,cur_ffn_up_weight, ffn_up_proj_output_down_input
-    ));
-    ffn_up_proj_input.sync_to_device();
-    cur_ffn_up_weight.sync_to_device();
-    ffn_up_proj_run.start();
-
-        npu_app& ffn_down_proj_app_cur = this->cached_audio_app(3, (int)seq_len_padded, (float)(cur_audio_ffn_down_output_min), (float)(cur_audio_ffn_down_output_max), [&](npu_app& cached_app){
-generate_mm_sequence<bf16, bf16>(
-            *cached_app.seq(),
-            seq_len_padded, Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE, Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-            MM_tile_M, MM_tile_K, MM_tile_N,
-            8,8,8,
-            rtp_address, rtp_sync_lock_id,
-            MM_ROW_SIZE,MM_COL_SIZE,
-            0,0,0,
-            IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-            false, 0, //no bias, no activation
-            1, cur_audio_ffn_down_output_min,cur_audio_ffn_down_output_max, // with clamp
-            ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-        );
-        });
-
-    flm::npu::wait_for_completion(
-        ffn_up_proj_run, "Gemma4 audio FFN up projection");
-    ffn_up_proj_output_down_input.sync_from_device();
-
-    simd_clamp(
-        ffn_up_proj_output_down_input.data(),
-        ffn_up_proj_output_down_input.data(),
-        cur_audio_ffn_down_input_min, cur_audio_ffn_down_input_max,
-        (size_t)seq_len * Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE
-    );
-
-    ffn_up_proj_output_down_input.sync_to_device();
-    cur_ffn_down_weight.sync_to_device();
-    FLM_OVERRIDE(audio_ffn_down_proj, ffn_down_proj_app_cur(ffn_up_proj_output_down_input,cur_ffn_down_weight, ffn_down_proj_output ));
-    ffn_down_proj_output.sync_from_device();
-
-    // perform a post_layer_nrom
-    simd_rms_norm(
-        ffn_down_proj_output.data(),
-        cur_ffn_post_norm_weight.data(),
-        ffn_down_proj_output.data(),
-        seq_len,
-        cfg.Gemma4E_Audio_HIDDEN_SIZE,
-        seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        1e-6f
-    );
-
-    simd_add(
-        ffn_down_proj_output.data(), residual.data(), hidden_state.data(),
-        (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    ffn_down_proj_output.sync_to_device();
+    return a;
 }
 
 void EG2_AudioTower::init_weights(SafeTensors &q4nx){
@@ -445,15 +119,13 @@ void EG2_AudioTower::init_weights(SafeTensors &q4nx){
             temp_buffer.data(),
             temp_buffer.size() * sizeof(bf16)
         );
+        this->audio_embedding_projection_weight.sync_to_device();
     }
 
     audio_pre_encode_weight = this->audio_pre_encode_proj_app.create_bo_buffer<bf16>(
         Padded_GEMMA4E_Audio_HIDDEN_SIZE * Padded_Gemma4E_Audio_Multimodal_Output_SIZE + Padded_Gemma4E_Audio_Multimodal_Output_SIZE
 
     );
-    DEBUG_BLOCK(1,
-    std::cout <<"Padded_Gemma4E_Audio_Multimodal_Output_SIZE: " << Padded_Gemma4E_Audio_Multimodal_Output_SIZE << std::endl;
-    )
     q4nx.load_weights(
         this->audio_pre_encode_weight,
        "model.audio.pre_encoder.bias", 0 // the bias
@@ -463,6 +135,7 @@ void EG2_AudioTower::init_weights(SafeTensors &q4nx){
        "model.audio.pre_encoder.weight",
         sizeof(bf16) * Padded_Gemma4E_Audio_Multimodal_Output_SIZE // the weight
     );
+    this->audio_pre_encode_weight.sync_to_device();
 
     audio_to_language_projection_weight = this->audio_to_language_proj_app.create_bo_buffer<bf16>(
         (size_t)Padded_Gemma4E_Audio_Multimodal_Output_SIZE * cfg.Gemma4E_Audio_language_projection_output_size
@@ -474,395 +147,77 @@ void EG2_AudioTower::init_weights(SafeTensors &q4nx){
         audio_to_language_projection_weight,
         "model.audio.embedding_projection.weight"
     );
+    this->audio_to_language_projection_weight.sync_to_device();
+
+    // a linear's clip range: its 1-element input / output min / max tensors
+    auto scalar = [&](const std::string& name) {
+        buffer<bf16> b;
+        q4nx.load_weights(b, name);
+        if (b.size() != 1) throw std::runtime_error("embedding_gemma2: audio clip bound " + name + " is not a scalar");
+        return (float)b[0];
+    };
+    auto clip_of = [&](const std::string& p) {
+        return clip{scalar(p + ".input_min"), scalar(p + ".input_max"), scalar(p + ".output_min"), scalar(p + ".output_max")};
+    };
+    const uint32_t tk = MM_tile_K, tn = MM_tile_N;
+    auto pack = [&](const std::string& name, uint32_t Din, uint32_t Dout) {
+        buffer<bf16> w;
+        q4nx.load_weights(w, name);
+        if (w.size() != (size_t)Din * Dout) throw std::runtime_error("embedding_gemma2: audio weight " + name + " has an unexpected size");
+        return pack_w16(mm_bo, Din, Dout, [&](uint32_t r, uint16_t* t) { tiled_row(t, w.data(), Din, r, tk, tn); return true; });
+    };
 
     for(int layer_id =0; layer_id < cfg.Gemma4E_Audio_num_attention_layers; layer_id ++){
-
-        this->audio_attn_k_weight[layer_id] = this->k_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_HIDDEN_SIZE*Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_attn_k_weight[layer_id],
-            "model.audio." + std::to_string(layer_id)+ ".attn_k_proj.weight"
-        );
-
-        buffer<bf16> k_input_max;
-        q4nx.load_weights(k_input_max,
-            "model.audio."+std::to_string(layer_id)+ ".attn_k_proj.input_max");
-        assert(k_input_max.size() == 1);
-        this->audio_k_input_max.push_back(k_input_max[0]);
-
-        buffer<bf16> k_input_min;
-        q4nx.load_weights(k_input_min,
-            "model.audio."+std::to_string(layer_id)+ ".attn_k_proj.input_min");
-        assert(k_input_min.size() == 1);
-        this->audio_k_input_min.push_back(k_input_min[0]);
-
-        buffer<bf16> k_output_max;
-        q4nx.load_weights(k_output_max,
-            "model.audio."+std::to_string(layer_id)+ ".attn_k_proj.output_max");
-        assert(k_output_max.size() == 1);
-        this->audio_k_output_max.push_back(k_output_max[0]);
-
-        buffer<bf16> k_output_min;
-        q4nx.load_weights(k_output_min,
-            "model.audio."+std::to_string(layer_id)+ ".attn_k_proj.output_min");
-        assert(k_output_min.size() == 1);
-        this->audio_k_output_min.push_back(k_output_min[0]);
-
-        this->audio_attn_k_rel_weight[layer_id] = this->k_relative_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_HIDDEN_SIZE*Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_attn_k_rel_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".attn_k_proj.rel_weight"
-        );
-
-        this->audio_attn_o_weight[layer_id] = this->o_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_HIDDEN_SIZE*Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_attn_o_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".attn_out_proj.weight"
-        );
-
-        buffer<bf16> o_input_max;
-        q4nx.load_weights(o_input_max,
-            "model.audio."+std::to_string(layer_id)+ ".attn_out_proj.input_max");
-        assert(o_input_max.size() == 1);
-
-        buffer<bf16> o_input_min;
-        q4nx.load_weights(o_input_min,
-            "model.audio."+std::to_string(layer_id)+ ".attn_out_proj.input_min");
-        assert(o_input_min.size() == 1);
-        this->audio_o_input_min.push_back(o_input_min[0]);
-
-        this->audio_o_input_max.push_back(o_input_max[0]);
-        buffer<bf16> o_output_max;
-        q4nx.load_weights(o_output_max,
-            "model.audio."+std::to_string(layer_id)+ ".attn_out_proj.output_max");
-        assert(o_output_max.size() == 1);
-
-        this->audio_o_output_max.push_back(o_output_max[0]);
-        buffer<bf16> o_output_min;
-        q4nx.load_weights(o_output_min,
-            "model.audio."+std::to_string(layer_id)+ ".attn_out_proj.output_min");
-        assert(o_output_min.size() == 1);
-        this->audio_o_output_min.push_back(o_output_min[0]);
-
-        q4nx.load_weights(
-            this->attn_post_norm_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".attn_post_norm.weight"
-        );
-        q4nx.load_weights(
-            this->attn_pre_norm_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".attn_pre_norm.weight"
-        );
-
-        this->audio_attn_q_weight[layer_id] = this->q_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_HIDDEN_SIZE*Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_attn_q_weight[layer_id],
-            "model.audio."+ std::to_string(layer_id)+".attn_q_proj.weight"
-        );
-        buffer<bf16> q_input_max;
-        q4nx.load_weights(q_input_max,
-            "model.audio."+std::to_string(layer_id)+ ".attn_q_proj.input_max");
-        assert(q_input_max.size() == 1);
-        this->audio_q_input_max.push_back(q_input_max[0]);
-
-        buffer<bf16> q_input_min;
-        q4nx.load_weights(q_input_min,
-            "model.audio."+std::to_string(layer_id)+ ".attn_q_proj.input_min");
-        assert(q_input_min.size() == 1);
-        this->audio_q_input_min.push_back(q_input_min[0]);
-
-        buffer<bf16> q_output_max;
-        q4nx.load_weights(q_output_max,
-            "model.audio."+std::to_string(layer_id)+ ".attn_q_proj.output_max");
-        assert(q_output_max.size() == 1);
-        this->audio_q_output_max.push_back(q_output_max[0]);
-
-        buffer<bf16> q_output_min;
-        q4nx.load_weights(q_output_min,
-            "model.audio."+std::to_string(layer_id)+ ".attn_q_proj.output_min");
-        assert(q_output_min.size() == 1);
-        this->audio_q_output_min.push_back(q_output_min[0]);
-
-        this->audio_attn_v_weight[layer_id] = this->v_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_HIDDEN_SIZE*Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_attn_v_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".attn_v_proj.weight");
-        buffer<bf16> v_input_max;
-        q4nx.load_weights(v_input_max,
-            "model.audio."+std::to_string(layer_id)+ ".attn_v_proj.input_max");
-        assert(v_input_max.size() == 1);
-        this->audio_v_input_max.push_back(v_input_max[0]);
-
-        buffer<bf16> v_input_min;
-        q4nx.load_weights(v_input_min,
-            "model.audio."+std::to_string(layer_id)+ ".attn_v_proj.input_min");
-        assert(v_input_min.size() == 1);
-        this->audio_v_input_min.push_back(v_input_min[0]);
-
-        buffer<bf16> v_output_max;
-        q4nx.load_weights(v_output_max,
-            "model.audio."+std::to_string(layer_id)+ ".attn_v_proj.output_max");
-        assert(v_output_max.size() == 1);
-        this->audio_v_output_max.push_back(v_output_max[0]);
-
-        buffer<bf16> v_output_min;
-        q4nx.load_weights(v_output_min,
-            "model.audio."+std::to_string(layer_id)+ ".attn_v_proj.output_min");
-        assert(v_output_min.size() == 1);
-        this->audio_v_output_min.push_back(v_output_min[0]);
-
-        this->audio_conv1d_weight[layer_id] = this->q_proj_app.create_bo_buffer<bf16>(
-            (size_t)cfg.Gemma4E_Audio_HIDDEN_SIZE * cfg.Gemma4E_Audio_conv1d_kernel_size
-        );
-        q4nx.load_weights(
-            this->audio_conv1d_weight[layer_id],
-            "model.audio." +std::to_string(layer_id) + ".conv_dw.weight"
-        );
-
-        q4nx.load_weights(
-            this->conv_norm_weight[layer_id],
-            "model.audio."+std::to_string(layer_id) +".conv_norm.weight"
-        );
-        q4nx.load_weights(
-            this->norm_conv_weight[layer_id],
-            "model.audio."+std::to_string(layer_id) +".norm_conv.weight"
-        );
-
-        //
-        this->audio_conv_pw_1_weight[layer_id] = this->conv1d_start_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_HIDDEN_SIZE * Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_conv_pw_1_weight[layer_id],
-            "model.audio." +std::to_string(layer_id) + ".conv_pw_1.weight"
-        );
-        buffer<bf16> conv_pw_1_input_max;
-        q4nx.load_weights(conv_pw_1_input_max,
-            "model.audio."+std::to_string(layer_id)+ ".conv_pw_1.input_max");
-        assert(conv_pw_1_input_max.size() == 1);
-        this->audio_conv_pw1_input_max.push_back(conv_pw_1_input_max[0]);
-
-        buffer<bf16> conv_pw_1_input_min;
-        q4nx.load_weights(conv_pw_1_input_min,
-            "model.audio."+std::to_string(layer_id)+ ".conv_pw_1.input_min");
-        assert(conv_pw_1_input_min.size() == 1);
-        this->audio_conv_pw1_input_min.push_back(conv_pw_1_input_min[0]);
-
-        buffer<bf16> conv_pw_1_output_max;
-        q4nx.load_weights(conv_pw_1_output_max,
-            "model.audio."+std::to_string(layer_id)+ ".conv_pw_1.output_max");
-        assert(conv_pw_1_output_max.size() == 1);
-        this->audio_conv_pw1_output_max.push_back(conv_pw_1_output_max[0]);
-
-        buffer<bf16> conv_pw_1_output_min;
-        q4nx.load_weights(conv_pw_1_output_min,
-            "model.audio."+std::to_string(layer_id)+ ".conv_pw_1.output_min");
-        assert(conv_pw_1_output_min.size() == 1);
-        this->audio_conv_pw1_output_min.push_back(conv_pw_1_output_min[0]);
-
-        this->audio_conv_pw_2_weight[layer_id] = this->conv1d_end_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_HIDDEN_SIZE * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_conv_pw_2_weight[layer_id],
-            "model.audio." +std::to_string(layer_id) + ".conv_pw_2.weight"
-        );
-        buffer<bf16> conv_pw_2_input_max;
-        q4nx.load_weights(conv_pw_2_input_max,
-            "model.audio."+std::to_string(layer_id)+ ".conv_pw_2.input_max");
-        assert(conv_pw_2_input_max.size() == 1);
-        this->audio_conv_pw2_input_max.push_back(conv_pw_2_input_max[0]);
-
-        buffer<bf16> conv_pw_2_input_min;
-        q4nx.load_weights(conv_pw_2_input_min,
-            "model.audio."+std::to_string(layer_id)+ ".conv_pw_2.input_min");
-        assert(conv_pw_2_input_min.size() == 1);
-        this->audio_conv_pw2_input_min.push_back(conv_pw_2_input_min[0]);
-
-        buffer<bf16> conv_pw_2_output_max;
-        q4nx.load_weights(conv_pw_2_output_max,
-            "model.audio."+std::to_string(layer_id)+ ".conv_pw_2.output_max");
-        assert(conv_pw_2_output_max.size() == 1);
-        this->audio_conv_pw2_output_max.push_back(conv_pw_2_output_max[0]);
-
-        buffer<bf16> conv_pw_2_output_min;
-        q4nx.load_weights(conv_pw_2_output_min,
-            "model.audio."+std::to_string(layer_id)+ ".conv_pw_2.output_min");
-        assert(conv_pw_2_output_min.size() == 1);
-        this->audio_conv_pw2_output_min.push_back(conv_pw_2_output_min[0]);
-
-        this->audio_ffn_down_weight[layer_id] = this->ffn_down_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_HIDDEN_SIZE * Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_ffn_down_weight[layer_id],
-            "model.audio." +std::to_string(layer_id) + ".ffn.down_proj.weight"
-        );
-        buffer<bf16> ffn_down_input_max;
-        q4nx.load_weights(ffn_down_input_max,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.down_proj.input_max");
-        assert(ffn_down_input_max.size() == 1);
-        this->audio_ffn_down_input_max.push_back(ffn_down_input_max[0]);
-
-        buffer<bf16> ffn_down_input_min;
-        q4nx.load_weights(ffn_down_input_min,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.down_proj.input_min");
-        assert(ffn_down_input_min.size() == 1);
-        this->audio_ffn_down_input_min.push_back(ffn_down_input_min[0]);
-
-        buffer<bf16> ffn_down_output_max;
-        q4nx.load_weights(ffn_down_output_max,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.down_proj.output_max");
-        assert(ffn_down_output_max.size() == 1);
-        this->audio_ffn_down_output_max.push_back(ffn_down_output_max[0]);
-
-        buffer<bf16> ffn_down_output_min;
-        q4nx.load_weights(ffn_down_output_min,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.down_proj.output_min");
-        assert(ffn_down_output_min.size() == 1);
-        this->audio_ffn_down_output_min.push_back(ffn_down_output_min[0]);
-
-        this->audio_ffn_down_1_weight[layer_id] = this->ffn_down_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_HIDDEN_SIZE * Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_ffn_down_1_weight[layer_id],
-            "model.audio." +std::to_string(layer_id) + ".ffn.down_proj_1.weight"
-        );
-        buffer<bf16> ffn_down_1_input_max;
-        q4nx.load_weights(ffn_down_1_input_max,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.down_proj_1.input_max");
-        assert(ffn_down_1_input_max.size() == 1);
-        this->audio_ffn_down_1_input_max.push_back(ffn_down_1_input_max[0]);
-
-        buffer<bf16> ffn_down_1_input_min;
-        q4nx.load_weights(ffn_down_1_input_min,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.down_proj_1.input_min");
-        assert(ffn_down_1_input_min.size() == 1);
-        this->audio_ffn_down_1_input_min.push_back(ffn_down_1_input_min[0]);
-
-        buffer<bf16> ffn_down_1_output_max;
-        q4nx.load_weights(ffn_down_1_output_max,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.down_proj_1.output_max");
-        assert(ffn_down_1_output_max.size() == 1);
-        this->audio_ffn_down_1_output_max.push_back(ffn_down_1_output_max[0]);
-
-        buffer<bf16> ffn_down_1_output_min;
-        q4nx.load_weights(ffn_down_1_output_min,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.down_proj_1.output_min");
-        assert(ffn_down_1_output_min.size() == 1);
-        this->audio_ffn_down_1_output_min.push_back(ffn_down_1_output_min[0]);
-
-        q4nx.load_weights(
-            this->ffn_norm_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".ffn_norm.weight"
-        );
-        q4nx.load_weights(
-            this->ffn_norm_1_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".ffn_norm_1.weight"
-        );
-        q4nx.load_weights(
-            this->ffn_post_norm_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".ffn_post_norm.weight"
-        );
-        //NOTE: Optimization in multiple ffn_post_norm_weight with this.Gemma4E_Audio_residual_weight
-        for(int i = 0; i < this->ffn_post_norm_weight[layer_id].size(); i++){
-            this->ffn_post_norm_weight[layer_id][i]  = this->ffn_post_norm_weight[layer_id][i] *  this->Gemma4E_Audio_residual_weight;
+        layer_w& L = layers[layer_id];
+        const std::string p = "model.audio." + std::to_string(layer_id) + ".";
+        {   // q, k, v as one linear of Dout 3 H: their input clips must agree
+            buffer<bf16> q, k, v;
+            q4nx.load_weights(q, p + "attn_q_proj.weight");
+            q4nx.load_weights(k, p + "attn_k_proj.weight");
+            q4nx.load_weights(v, p + "attn_v_proj.weight");
+            const bf16* qkv[3] = {q.data(), k.data(), v.data()};
+            L.qkv = pack_w16(mm_bo, H, 3 * H, [&](uint32_t r, uint16_t* t) { tiled_row(t, qkv[r / H], H, r % H, tk, tn); return true; });
+        }
+        L.c_q = clip_of(p + "attn_q_proj");
+        L.c_k = clip_of(p + "attn_k_proj");
+        L.c_v = clip_of(p + "attn_v_proj");
+        if (L.c_k.in_lo != L.c_q.in_lo || L.c_k.in_hi != L.c_q.in_hi || L.c_v.in_lo != L.c_q.in_lo || L.c_v.in_hi != L.c_q.in_hi)
+            throw std::runtime_error("embedding_gemma2: audio q / k / v input clip ranges differ");
+        L.o = pack(p + "attn_out_proj.weight", H, H);
+        L.c_o = clip_of(p + "attn_out_proj");
+        L.pw1 = pack(p + "conv_pw_1.weight", H, 2 * H);
+        L.c_pw1 = clip_of(p + "conv_pw_1");
+        L.pw2 = pack(p + "conv_pw_2.weight", H, H);
+        L.c_pw2 = clip_of(p + "conv_pw_2");
+        for (int f = 0; f < 2; f++) {
+            const std::string s = f ? "_1" : "";
+            L.up[f] = pack(p + "ffn.up_proj" + s + ".weight", H, I);
+            L.c_up[f] = clip_of(p + "ffn.up_proj" + s);
+            L.down[f] = pack(p + "ffn.down_proj" + s + ".weight", I, H);
+            L.c_down[f] = clip_of(p + "ffn.down_proj" + s);
+            q4nx.load_weights(L.ffn_norm[f], p + "ffn_norm" + s + ".weight");
+            q4nx.load_weights(L.ffn_post_norm[f], p + "ffn_post_norm" + s + ".weight");
+            //NOTE: Optimization in multiple ffn_post_norm_weight with this.Gemma4E_Audio_residual_weight
+            for(size_t i = 0; i < L.ffn_post_norm[f].size(); i++){
+                L.ffn_post_norm[f][i]  = L.ffn_post_norm[f][i] *  this->Gemma4E_Audio_residual_weight;
+            }
         }
 
-        q4nx.load_weights(
-            this->ffn_post_norm_1_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".ffn_post_norm_1.weight"
-        );
-        //NOTE: Optimization in multiple ffn_post_norm_1_weight with this.Gemma4E_Audio_residual_weight
-        for(int i = 0; i < this->ffn_post_norm_1_weight[layer_id].size(); i++){
-            this->ffn_post_norm_1_weight[layer_id][i]  = this->ffn_post_norm_1_weight[layer_id][i] *  this->Gemma4E_Audio_residual_weight;
-        }
+        q4nx.load_weights(L.k_rel, p + "attn_k_proj.rel_weight");
+        q4nx.load_weights(L.attn_post_norm, p + "attn_post_norm.weight");
+        q4nx.load_weights(L.attn_pre_norm, p + "attn_pre_norm.weight");
+        q4nx.load_weights(L.conv_dw, p + "conv_dw.weight");
+        q4nx.load_weights(L.conv_norm, p + "conv_norm.weight");
+        q4nx.load_weights(L.norm_conv, p + "norm_conv.weight");
+        q4nx.load_weights(L.norm2, p + "ln2.weight");
 
-        this->audio_ffn_up_weight[layer_id] = this->ffn_up_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_ffn_up_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".ffn.up_proj.weight"
-        );
-
-        buffer<bf16> ffn_up_input_max;
-        q4nx.load_weights(ffn_up_input_max,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.up_proj.input_max");
-        assert(ffn_up_input_max.size() == 1);
-        this->audio_ffn_up_input_max.push_back(ffn_up_input_max[0]);
-
-        buffer<bf16> ffn_up_input_min;
-        q4nx.load_weights(ffn_up_input_min,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.up_proj.input_min");
-        assert(ffn_up_input_min.size() == 1);
-        this->audio_ffn_up_input_min.push_back(ffn_up_input_min[0]);
-
-        buffer<bf16> ffn_up_output_max;
-        q4nx.load_weights(ffn_up_output_max,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.up_proj.output_max");
-        assert(ffn_up_output_max.size() == 1);
-        this->audio_ffn_up_output_max.push_back(ffn_up_output_max[0]);
-
-        buffer<bf16> ffn_up_output_min;
-        q4nx.load_weights(ffn_up_output_min,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.up_proj.output_min");
-        assert(ffn_up_output_min.size() == 1);
-        this->audio_ffn_up_output_min.push_back(ffn_up_output_min[0]);
-
-        this->audio_ffn_up_1_weight[layer_id] = this->ffn_up_proj_app.create_bo_buffer<bf16>(
-            (size_t)Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-        q4nx.load_weights(
-            this->audio_ffn_up_1_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".ffn.up_proj_1.weight"
-        );
-        buffer<bf16> ffn_up_1_input_max;
-        q4nx.load_weights(ffn_up_1_input_max,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.up_proj_1.input_max");
-        assert(ffn_up_1_input_max.size() == 1);
-        this->audio_ffn_up_1_input_max.push_back(ffn_up_1_input_max[0]);
-
-        buffer<bf16> ffn_up_1_input_min;
-        q4nx.load_weights(ffn_up_1_input_min,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.up_proj_1.input_min");
-        assert(ffn_up_1_input_min.size() == 1);
-        this->audio_ffn_up_1_input_min.push_back(ffn_up_1_input_min[0]);
-
-        buffer<bf16> ffn_up_1_output_max;
-        q4nx.load_weights(ffn_up_1_output_max,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.up_proj_1.output_max");
-        assert(ffn_up_1_output_max.size() == 1);
-        this->audio_ffn_up_1_output_max.push_back(ffn_up_1_output_max[0]);
-
-        buffer<bf16> ffn_up_1_output_min;
-        q4nx.load_weights(ffn_up_1_output_min,
-            "model.audio."+std::to_string(layer_id)+ ".ffn.up_proj_1.output_min");
-        assert(ffn_up_1_output_min.size() == 1);
-        this->audio_ffn_up_1_output_min.push_back(ffn_up_1_output_min[0]);
-
-        q4nx.load_weights(
-            this->norm2_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".ln2.weight"
-        );
-
-        q4nx.load_weights(
-            this->per_dim_scale_with_softplus_weight[layer_id],
-            "model.audio."+std::to_string(layer_id)+".pre_dim_scale.weight"
-        );
+        q4nx.load_weights(L.per_dim_scale, p + "pre_dim_scale.weight");
         // Any optimization, multiple per_dim_scale with self.q_scale at load weights
-        for(int i = 0; i < this->per_dim_scale_with_softplus_weight[layer_id].size(); i++){
-            this->per_dim_scale_with_softplus_weight[layer_id][i] = this->per_dim_scale_with_softplus_weight[layer_id][i] * Gemma4E_Audio_q_scale;
+        for(size_t i = 0; i < L.per_dim_scale.size(); i++){
+            L.per_dim_scale[i] = L.per_dim_scale[i] * Gemma4E_Audio_q_scale;
         }
+        if (L.per_dim_scale.size() != (size_t)Gemma4E_Audio_attention_head_dim || L.conv_dw.size() != (size_t)cfg.Gemma4E_Audio_conv1d_kernel_size * H)
+            throw std::runtime_error("embedding_gemma2: audio per-dim scale / depthwise conv of unexpected size");
     }
 }
 
@@ -1050,241 +405,13 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
     cfg.Gemma4E_Audio_HIDDEN_SIZE);
 
     prof.tick("ss_misc");
-    buffer<bf16> audio_embedding_projection_input = this->sub_sampleConvProjection_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(audio_embedding_projection_input.data() + seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    audio_embedding_projection_input.sync_to_device();
+    const int n = seq_len;
+    const uint32_t Rp = (uint32_t)seq_len_padded;
+    if (Rp % eg2_acc16::ROUND_M) throw std::logic_error("embedding_gemma2: audio rows not a multiple of 512");
+    io_set& S = io(Rp);
+    const size_t OUT = Padded_Gemma4E_Audio_Multimodal_Output_SIZE;
 
-    buffer<bf16> audio_embedding_projection_output = this->sub_sampleConvProjection_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(audio_embedding_projection_output.data() + seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    audio_embedding_projection_output.sync_to_device();
-
-    buffer<bf16> ffn_up_proj_input = this->ffn_up_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(ffn_up_proj_input.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    ffn_up_proj_input.sync_to_device();
-
-    buffer<bf16> ffn_up_proj_output_down_input = this->ffn_up_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE
-    );
-    memset(ffn_up_proj_output_down_input.data() + seq_len * Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_MLP_INTERMEDIATE_SIZE * sizeof(bf16)
-    );
-    ffn_up_proj_output_down_input.sync_to_device();
-
-    buffer<bf16> ffn_down_proj_output = this->ffn_down_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(ffn_down_proj_output.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    ffn_down_proj_output.sync_to_device();
-
-    buffer<bf16> q_proj_input = this->q_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(q_proj_input.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    q_proj_input.sync_to_device();
-
-    buffer<bf16> q_proj_output = this->q_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(q_proj_output.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    q_proj_output.sync_to_device();
-
-    buffer<bf16> k_proj_input = this->k_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(k_proj_input.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    k_proj_input.sync_to_device();
-
-    buffer<bf16> k_proj_output = this->k_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(k_proj_output.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    k_proj_output.sync_to_device();
-
-    buffer<bf16> v_proj_input = this->v_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(v_proj_input.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    v_proj_input.sync_to_device();
-
-    buffer<bf16> v_proj_output = this->v_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(v_proj_output.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    v_proj_output.sync_to_device();
-
-    buffer<bf16> o_output_proj_input = this->o_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(o_output_proj_input.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    o_output_proj_input.sync_to_device();
-
-    buffer<bf16> o_output_proj_output = this->o_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(o_output_proj_output.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    o_output_proj_output.sync_to_device();
-
-    buffer<bf16> conv1d_start_proj_input = this->conv1d_start_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(conv1d_start_proj_input.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    conv1d_start_proj_input.sync_to_device();
-
-    buffer<bf16> conv1d_start_proj_output = this->conv1d_start_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE
-    );
-    memset(conv1d_start_proj_output.data() + seq_len * Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_Conv1d_Linear_OUTPUT_SIZE * sizeof(bf16)
-    );
-    conv1d_start_proj_output.sync_to_device();
-
-    buffer<bf16> audio_conv1d_input = this->q_proj_app.create_bo_buffer<bf16>(
-        (size_t)(seq_len_padded + audio_payload.num_audios* this->Gemma4E_Audio_padded_requirement_for_conv1d) * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-
-    );
-    memset(audio_conv1d_input.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len + audio_payload.num_audios* this->Gemma4E_Audio_padded_requirement_for_conv1d) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    audio_conv1d_input.sync_to_device();
-
-    buffer<bf16> audio_conv1d_output = this->q_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded  * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-
-    );
-    memset(audio_conv1d_output.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    audio_conv1d_output.sync_to_device();
-
-    buffer<bf16> conv1d_end_proj_input = this->conv1d_end_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(conv1d_end_proj_input.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    conv1d_end_proj_input.sync_to_device();
-
-    buffer<bf16> conv1d_end_proj_output = this->conv1d_end_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(conv1d_end_proj_output.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    conv1d_end_proj_output.sync_to_device();
-
-    buffer<bf16> audio_pre_encode_input = this->audio_pre_encode_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-    );
-    memset(audio_pre_encode_input.data() + seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16)
-    );
-    audio_pre_encode_input.sync_to_device();
-
-    buffer<bf16> audio_pre_encode_output = this->audio_pre_encode_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_Gemma4E_Audio_Multimodal_Output_SIZE
-    );
-    memset(audio_pre_encode_output.data() + seq_len * Padded_Gemma4E_Audio_Multimodal_Output_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_Gemma4E_Audio_Multimodal_Output_SIZE * sizeof(bf16)
-    );
-    audio_pre_encode_output.sync_to_device();
-
-    buffer<bf16> audio_to_language_project_input = this->audio_to_language_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * Padded_Gemma4E_Audio_Multimodal_Output_SIZE
-    );
-    memset(audio_to_language_project_input.data() + seq_len * Padded_Gemma4E_Audio_Multimodal_Output_SIZE,
-        0, (size_t)(seq_len_padded - seq_len) * Padded_Gemma4E_Audio_Multimodal_Output_SIZE * sizeof(bf16)
-    );
-    audio_to_language_project_input.sync_to_device();
-
-    buffer<bf16> audio_to_language_project_output = this->audio_to_language_proj_app.create_bo_buffer<bf16>(
-        (size_t)seq_len_padded * cfg.Gemma4E_Audio_language_projection_output_size
-    );
-    memset(audio_to_language_project_output.data() + seq_len * cfg.Gemma4E_Audio_language_projection_output_size,
-        0, (size_t)(seq_len_padded - seq_len) * cfg.Gemma4E_Audio_language_projection_output_size * sizeof(bf16)
-    );
-    audio_to_language_project_output.sync_to_device();
-    assert(cfg.Gemma4E_Audio_language_projection_output_size % MM_tile_N == 0);
-    prof.tick("ss_bo_alloc");
-
-    {
-        generate_mm_sequence<bf16, bf16>(
-            *this->sub_sampleConvProjection_app.seq(),
-            seq_len_padded, this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, this->Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-            MM_tile_M, MM_tile_K, MM_tile_N,
-            8,8,8,
-            rtp_address, rtp_sync_lock_id,
-            MM_ROW_SIZE,MM_COL_SIZE,
-            0,0,0,
-            IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-            false, 0, //no bias, no activation
-            0,  -10000.0, 1000000.0, // do not clamp on output
-            ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-        );
-
-        generate_mm_sequence<bf16, bf16>(
-            *this->audio_pre_encode_proj_app.seq(),
-            seq_len_padded, this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, this->Padded_Gemma4E_Audio_Multimodal_Output_SIZE,
-            MM_tile_M, MM_tile_K, MM_tile_N,
-            8,8,8,
-            rtp_address, rtp_sync_lock_id,
-            MM_ROW_SIZE,MM_COL_SIZE,
-            0,0,0,
-            IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-            true, 0, //no bias, no activation
-            0,  -10000.0, 1000000.0, // do not clamp on output
-            ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-        );
-        generate_mm_sequence<bf16, bf16>(
-            *this->audio_to_language_proj_app.seq(),
-            seq_len_padded, Padded_Gemma4E_Audio_Multimodal_Output_SIZE, cfg.Gemma4E_Audio_language_projection_output_size,
-            MM_tile_M, MM_tile_K, MM_tile_N,
-            8,8,8,
-            rtp_address, rtp_sync_lock_id,
-            MM_ROW_SIZE,MM_COL_SIZE,
-            0,0,0,
-            IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-            false, 0, //no bias, no activation
-            0,  -10000.0, 1000000.0, // do not clamp on output
-            ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-        );
-    }
-
-    memset(audio_embedding_projection_input.data(), 0, audio_embedding_projection_input.size() * sizeof(bf16));
+    memset(S.ss_in.data(), 0, S.ss_in.size() * sizeof(bf16));
 
     // reorder of subSample_conv_layer_1_res.permute(0, 2, 3, 1).contiguous().reshape(batch_size, seq_len, -1)
     for(int i = 0; i < audio_payload.num_audios; i++){
@@ -1296,24 +423,17 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
 
                     size_t output_index =  start_seq_len_index_per_audio[i] * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE +  h* this->Padded_GEMMA4E_Audio_HIDDEN_SIZE\
                         + w* cfg.Gemma4E_Audio_subsampling_conv_channels_1 + c;
-                    audio_embedding_projection_input[output_index] = subSample_conv_layer_1_res[i][input_index];
+                    S.ss_in[output_index] = subSample_conv_layer_1_res[i][input_index];
                 }
             }
         }
     }
     // subSample_conv_layer_1_res is now shape of [ seq_len_per_audio[i], Padded_GEMMA4E_Audio_HIDDEN_SIZE ]
 
-    // debugt
-    assert(audio_embedding_projection_weight.size() == (size_t)this->Padded_GEMMA4E_Audio_HIDDEN_SIZE* this->Padded_GEMMA4E_Audio_HIDDEN_SIZE);
-    DEBUG_BLOCK(1,
-    std::cout << "Padded_GEMMA4E_Audio_HIDDEN_SIZE : " << this->Padded_GEMMA4E_Audio_HIDDEN_SIZE << std::endl;
-    )
-
     prof.tick("ss_reorder");
-    audio_embedding_projection_input.sync_to_device();
-    this->audio_embedding_projection_weight.sync_to_device();
-    FLM_OVERRIDE(audio_sub_sample_proj, sub_sampleConvProjection_app( audio_embedding_projection_input, audio_embedding_projection_weight, audio_embedding_projection_output));
-    audio_embedding_projection_output.sync_from_device();
+    S.ss_in.sync_to_device();
+    FLM_OVERRIDE(audio_sub_sample_proj, S.ss( S.ss_in, audio_embedding_projection_weight, S.ss_out));
+    S.ss_out.sync_from_device();
     prof.tick("ss_proj");
 
     std::vector<bf16> position_embedding(13 *cfg.Gemma4E_Audio_HIDDEN_SIZE );
@@ -1353,319 +473,394 @@ std::vector<bf16> EG2_AudioTower::encode(const eg2_audio_payload_t& audio_payloa
     }
 
     prof.tick("subsample");
-    hidden_state.resize((size_t)seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, 0.0f);
-    residual.resize((size_t)seq_len_padded * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE, 0.0f);
+    // The layers. hidden_state is the residual stream (bf16); the host work between the products is one parallel pass
+    // per product over groups of 8 rows (one bfp16 x / y group), rounding to bf16 where the per-op reference rounds
+    // (a clip of a bf16 value is exact, so clips fold into the rounding before them).
+    using eg2_acc16::x_bytes;
+    const int NA = audio_payload.num_audios, PAD = Gemma4E_Audio_padded_requirement_for_conv1d, DH = Gemma4E_Audio_attention_head_dim;
+    const int NL = cfg.Gemma4E_Audio_num_attention_layers;
+    const uint32_t n8 = (uint32_t)round_up_to_multiple(n, 8);
+    const int G = (int)Rp / 8, G8 = (int)n8 / 8;
+    if (mm_rows < Rp) {
+        mx = mm_bo.create_bo_buffer<uint8_t>(x_bytes(Rp, H));
+        my = mm_bo.create_bo_buffer<uint8_t>(x_bytes(Rp, 3 * H));
+        mhid = mm_bo.create_bo_buffer<uint8_t>(x_bytes(Rp, I));
+        mm_rows = Rp;
+    }
+    for (auto* v : {&hidden_state, &qb, &kb, &vb, &ob, &conv_out})
+        if (v->size() < (size_t)Rp * H) v->resize((size_t)Rp * H);
+    if (conv_in.size() < (size_t)(Rp + NA * PAD) * H) conv_in.resize((size_t)(Rp + NA * PAD) * H);
+    // the conv's input: per clip PAD zero rows, then its frames
+    for (int a = 0; a < NA; a++)
+        memset(conv_in.data() + (size_t)(a * PAD + start_seq_len_index_per_audio[a]) * H, 0, (size_t)PAD * H * sizeof(bf16));
+    std::vector<int> audio_of(n);   // the clip of each row
+    for (int a = 0; a < NA; a++)
+        std::fill_n(audio_of.begin() + start_seq_len_index_per_audio[a], seq_len_per_audio[a], a);
+    memcpy(hidden_state.data(), S.ss_out.data(), (size_t)n * H * sizeof(bf16));
 
-    memcpy(hidden_state.data(), audio_embedding_projection_output.data(), (size_t)seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
-    for(int layer_id = 0; layer_id <cfg.Gemma4E_Audio_num_attention_layers; layer_id++){
+    const int nt = eg2_host::host_threads();
+    using eg2_host::ld_bf;
+    using eg2_host::u16p;
+    uint16_t* hs = u16p(hidden_state.data());
+    // x clipped to [lo, hi] in place (x bf16: exact)
+    auto clip_bf = [](uint16_t* x, uint32_t m, float lo, float hi) {
+        const __m512 l = _mm512_set1_ps(lo), h = _mm512_set1_ps(hi);
+        for (uint32_t i = 0; i < m; i += 16) st_hu(x + i, _mm512_min_ps(_mm512_max_ps(ld_bf(x + i), l), h));
+    };
+    // y = bf16(clip(x rms_scale(x) w, lo, hi))
+    auto rms_clip = [](uint16_t* y, const uint16_t* x, const uint16_t* w, uint32_t m, float lo, float hi) {
+        const __m512 r = _mm512_set1_ps(rms_scale(x, m)), l = _mm512_set1_ps(lo), h = _mm512_set1_ps(hi);
+        for (uint32_t i = 0; i < m; i += 16)
+            st_hu(y + i, _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(_mm512_mul_ps(ld_bf(x + i), r), ld_bf(w + i)), l), h));
+    };
+    // group g of the next product's x from t ([8][H]; its rows from n are zeroed)
+    auto pack = [&](int g, uint16_t* t) {
+        for (int r = std::max(8 * g, n); r < 8 * g + 8; r++) std::memset(t + (size_t)(r - 8 * g) * H, 0, (size_t)H * 2);
+        eg2_acc16::pack_group(mx.data() + x_bytes(8 * g, H), t, H, H);
+    };
+    auto mm_run = [](npu_app& a, auto& y, auto& x, auto& w) {
+        auto run = a.create_run(y, x, w);
+        run.start();
+        flm::npu::wait_for_completion(run, "embedding_gemma2 audio matmul");
+    };
+    // An FFN of layer l (f: the first or second), x already packed: the product, then h = h + post_norm(clip(down));
+    // after the second, h = norm2(h); then the next product's x: the attention's (q / k / v input clip of
+    // attn_pre_norm(h)) after the first, the next layer's first FFN's after the second
+    auto ffn = [&](int l, int f) {
+        layer_w& L = layers[l];
+        prof.tick("host");
+        {
+            auto run = mm_app(MM_FFN + 2 * l + f, Rp).create_run(my, mx, L.up[f], mhid, L.down[f]);
+            run.start();
+            flm::npu::wait_for_completion(run, "embedding_gemma2 audio ffn");
+        }
+        prof.tick("npu_ffn");
+        my.sync_range_from_device_exact(0, x_bytes(n8, H));
+        const clip cd = L.c_down[f];
+        const uint16_t* wp = u16p(L.ffn_post_norm[f].data());
+        const uint16_t* w2 = f ? u16p(L.norm2.data()) : nullptr;
+        const uint16_t* wn = nullptr;
+        float lo = 0, hi = 0;
+        if (!f) { wn = u16p(L.attn_pre_norm.data()); lo = L.c_q.in_lo; hi = L.c_q.in_hi; }
+        else if (l + 1 < NL) { wn = u16p(layers[l + 1].ffn_norm[0].data()); lo = layers[l + 1].c_up[0].in_lo; hi = layers[l + 1].c_up[0].in_hi; }
+        #pragma omp parallel num_threads(nt)
+        {
+            std::vector<uint16_t> t((size_t)8 * H);
+            #pragma omp for schedule(static)
+            for (int g = 0; g < G8; g++) {
+                eg2_acc16::unpack_group(t.data(), H, my.data() + x_bytes(8 * g, H), H);
+                for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                    uint16_t* tr = &t[(size_t)(r - 8 * g) * H];
+                    uint16_t* hr = hs + (size_t)r * H;
+                    clip_bf(tr, H, cd.out_lo, cd.out_hi);
+                    rms_bf(tr, tr, wp, H);
+                    add_bf(hr, tr, H);
+                    if (w2) rms_bf(hr, hr, w2, H);
+                    if (wn) rms_clip(tr, hr, wn, H, lo, hi);
+                }
+                if (wn) pack(g, t.data());
+            }
+        }
+        if (wn) mx.sync_range_to_device_exact(0, x_bytes(n8, H));
+    };
 
-        ffn_layer(
-            ffn_up_proj_input, ffn_up_proj_output_down_input, ffn_down_proj_output,
-            ffn_norm_weight[layer_id],
-            ffn_post_norm_weight[layer_id],
-            audio_ffn_up_weight[layer_id], audio_ffn_down_weight[layer_id],
-            seq_len, seq_len_padded,
+    // the first FFN's x of layer 0 in every group: the groups from G8 then stay zero, so later products write only
+    // the groups below G8
+    {
+        const uint16_t* w = u16p(layers[0].ffn_norm[0].data());
+        const clip c = layers[0].c_up[0];
+        #pragma omp parallel num_threads(nt)
+        {
+            std::vector<uint16_t> t((size_t)8 * H);
+            #pragma omp for schedule(static)
+            for (int g = 0; g < G; g++) {
+                for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) rms_clip(&t[(size_t)(r - 8 * g) * H], hs + (size_t)r * H, w, H, c.in_lo, c.in_hi);
+                pack(g, t.data());
+            }
+        }
+        mx.sync_range_to_device_exact(0, x_bytes(Rp, H));
+    }
+    const float k_scale = (float)bf16(this->Gemma4E_Audio_k_scale);
+    const int num_positions = (int)(position_embedding.size() / H);
+    for(int layer_id = 0; layer_id < NL; layer_id++){
+        layer_w& L = layers[layer_id];
+        ffn(layer_id, 0);
 
-            audio_ffn_up_input_min[layer_id], audio_ffn_up_input_max[layer_id],
-            audio_ffn_up_output_min[layer_id], audio_ffn_up_output_max[layer_id],
-            audio_ffn_down_input_min[layer_id], audio_ffn_down_input_max[layer_id],
-            audio_ffn_down_output_min[layer_id], audio_ffn_down_output_max[layer_id]
-
-        );
-        prof.tick("ffn1");
-
-        memcpy(residual.data(), hidden_state.data(), (size_t)seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
-
-        simd_rms_norm(
-            hidden_state.data(),
-            this->attn_pre_norm_weight[layer_id].data(),
-            hidden_state.data(),
-            seq_len,
-            cfg.Gemma4E_Audio_HIDDEN_SIZE,
-            seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-
-        memcpy(q_proj_input.data(), hidden_state.data(), (size_t)seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
-        simd_clamp(
-            q_proj_input.data(),
-            q_proj_input.data(),
-            audio_q_input_min[layer_id], audio_q_input_max[layer_id],
-            (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-        npu_app& q_proj_app_cur = this->cached_audio_app(4, (int)seq_len_padded, (float)(audio_q_output_min[layer_id]), (float)(audio_q_output_max[layer_id]), [&](npu_app& cached_app){
-generate_mm_sequence<bf16, bf16>(
-                *cached_app.seq(),
-                seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE, Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-                MM_tile_M, MM_tile_K, MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false, 0, //no bias, no activation
-                1,  audio_q_output_min[layer_id], audio_q_output_max[layer_id], // do not clamp on output
-                ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-            );
-        });
-        auto q_proj_run = FLM_OVERRIDE(audio_q_proj, q_proj_app_cur.create_run(
-            q_proj_input, this->audio_attn_q_weight[layer_id], q_proj_output
-        ), layer_id);
-
-        q_proj_input.sync_to_device();
-        this->audio_attn_q_weight[layer_id].sync_to_device();
-        q_proj_run.start();
-
-            // setup for K
-            npu_app& k_proj_app_cur = this->cached_audio_app(5, (int)seq_len_padded, (float)(audio_k_output_min[layer_id]), (float)(audio_k_output_max[layer_id]), [&](npu_app& cached_app){
-generate_mm_sequence<bf16, bf16>(
-                *cached_app.seq(),
-                seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE, Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-                MM_tile_M, MM_tile_K, MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false, 0, //no bias, no activation
-                1,  audio_k_output_min[layer_id], audio_k_output_max[layer_id], // do not clamp on output
-                ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-            );
-        });
-            memcpy(k_proj_input.data(), hidden_state.data(), (size_t)seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
-            simd_clamp(
-                k_proj_input.data(),
-                k_proj_input.data(),
-                audio_k_input_min[layer_id], audio_k_input_max[layer_id],
-                (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-            );
-            k_proj_input.sync_to_device();
-
-            auto k_proj_run = FLM_OVERRIDE(audio_k_proj, k_proj_app_cur.create_run(
-                k_proj_input, this->audio_attn_k_weight[layer_id], k_proj_output
-            ), layer_id);
-
-        flm::npu::wait_for_completion(
-            q_proj_run, "Gemma4 audio Q projection");
-        q_proj_output.sync_from_device();
-
-        k_proj_input.sync_to_device();
-        this->audio_attn_k_weight[layer_id].sync_to_device();
-        k_proj_run.start();
-
-            npu_app& v_proj_app_cur = this->cached_audio_app(6, (int)seq_len_padded, (float)(audio_v_output_min[layer_id]), (float)(audio_v_output_max[layer_id]), [&](npu_app& cached_app){
-generate_mm_sequence<bf16, bf16>(
-                *cached_app.seq(),
-                seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE, Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-                MM_tile_M, MM_tile_K, MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false, 0, //no bias, no activation
-                1,  audio_v_output_min[layer_id], audio_v_output_max[layer_id], // do not clamp on output
-                ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-            );
-        });
-            memcpy(v_proj_input.data(), hidden_state.data(), (size_t)seq_len * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE * sizeof(bf16));
-            simd_clamp(
-                v_proj_input.data(),
-                v_proj_input.data(),
-                audio_v_input_min[layer_id], audio_v_input_max[layer_id],
-                (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-            );
-            v_proj_input.sync_to_device();
-            auto v_proj_run = FLM_OVERRIDE(audio_v_proj, v_proj_app_cur.create_run(
-                v_proj_input, this->audio_attn_v_weight[layer_id], v_proj_output
-            ), layer_id);
-        flm::npu::wait_for_completion(
-            k_proj_run, "Gemma4 audio K projection");
-        k_proj_output.sync_from_device();
-
-        v_proj_input.sync_to_device();
-        this->audio_attn_v_weight[layer_id].sync_to_device();
-        v_proj_run.start();
-            // At this point, q, k proj_output is shape of [num_audio, seq_len_per_audio[i], Padded_GEMMA4E_Audio_HIDDEN_SIZE]
-            // But can also be viewed as [num_audio, seq_len_per_audio[i], Padded_Gemma4E_Audio_num_attention_heads, Gemma4E_Audio_attention_head_dim]
-            for(int b = 0; b < audio_payload.num_audios; b++){
-
-                for(int s= 0; s< seq_len_per_audio[b]; s++){
-
-                    for(int h_idx = 0; h_idx < cfg.Gemma4E_Audio_num_attention_heads; h_idx++){
-
-                        size_t offset =  (start_seq_len_index_per_audio[b]+s) * this->Padded_GEMMA4E_Audio_HIDDEN_SIZE \
-                             + h_idx * Gemma4E_Audio_attention_head_dim;
-                        simd_mul(
-                            q_proj_output.data() + offset,
-                            per_dim_scale_with_softplus_weight[layer_id].data(),
-                            q_proj_output.data() + offset,
-                            Gemma4E_Audio_attention_head_dim
-                        );
+        // q, k, v: one product, decoded per real row: clipped, q times the per-dim scale, k times k_scale
+        prof.tick("host");
+        mm_run(mm_app(MM_QKV, Rp), my, mx, L.qkv);
+        prof.tick("npu_qkv");
+        my.sync_range_from_device_exact(0, x_bytes(n8, 3 * H));
+        {
+            const uint16_t* pds = u16p(L.per_dim_scale.data());
+            uint16_t* q = u16p(qb.data());
+            uint16_t* k = u16p(kb.data());
+            uint16_t* v = u16p(vb.data());
+            const __m512 qlo = _mm512_set1_ps(L.c_q.out_lo), qhi = _mm512_set1_ps(L.c_q.out_hi);
+            const __m512 klo = _mm512_set1_ps(L.c_k.out_lo), khi = _mm512_set1_ps(L.c_k.out_hi), ks = _mm512_set1_ps(k_scale);
+            #pragma omp parallel for num_threads(nt) schedule(static)
+            for (int g = 0; g < G8; g++) {
+                const uint8_t* y = my.data() + x_bytes(8 * g, 3 * H);
+                eg2_acc16::unpack_group(q + (size_t)8 * g * H, H, y, H);
+                eg2_acc16::unpack_group(k + (size_t)8 * g * H, H, y + (size_t)H * 9, H);
+                eg2_acc16::unpack_group(v + (size_t)8 * g * H, H, y + (size_t)2 * H * 9, H);
+                for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                    uint16_t* qr = q + (size_t)r * H;
+                    uint16_t* kr = k + (size_t)r * H;
+                    for (uint32_t i = 0; i < H; i += 16) {
+                        st_hu(qr + i, _mm512_mul_ps(_mm512_min_ps(_mm512_max_ps(ld_bf(qr + i), qlo), qhi), ld_bf(pds + i % DH)));
+                        st_hu(kr + i, _mm512_mul_ps(_mm512_min_ps(_mm512_max_ps(ld_bf(kr + i), klo), khi), ks));
                     }
+                    clip_bf(v + (size_t)r * H, H, L.c_v.out_lo, L.c_v.out_hi);
                 }
             }
-            q_proj_output.sync_to_device();
-            simd_mul(
-                k_proj_output.data(),
-                this->Gemma4E_Audio_k_scale,
-                k_proj_output.data(),
-                (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-            );
-            k_proj_output.sync_to_device();
-
-            // setup o_projection
-            npu_app& o_proj_app_cur = this->cached_audio_app(7, (int)seq_len_padded, (float)(audio_o_output_min[layer_id]), (float)(audio_o_output_max[layer_id]), [&](npu_app& cached_app){
-generate_mm_sequence<bf16, bf16>(
-                *cached_app.seq(),
-                seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE, Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-                MM_tile_M, MM_tile_K, MM_tile_N,
-                8,8,8,
-                rtp_address, rtp_sync_lock_id,
-                MM_ROW_SIZE,MM_COL_SIZE,
-                0,0,0,
-                IS_B_ROW_MAJOR, ENABLE_AXI4, true,
-                false, 0, //no bias, no activation
-                1,  audio_o_output_min[layer_id], audio_o_output_max[layer_id], // do not clamp on output
-                ENABLE_QKV_REORDER, 0// since we don't need it anymore
-
-            );
-        });
-        flm::npu::wait_for_completion(v_proj_run, "Gemma4 audio V projection");
-        v_proj_output.sync_from_device();
-        prof.tick("qkv");
-
-        // now, compare q, k, v with
-
-        int hidden_size = cfg.Gemma4E_Audio_HIDDEN_SIZE;
-        int num_positions = (int)(position_embedding.size() / hidden_size);
-
-        memset(o_output_proj_input.data(), 0, o_output_proj_input.size() * sizeof(bf16));
+        }
+        prof.tick("host");
 
         compute_audio_self_attention(
-            q_proj_output.data(),
-            k_proj_output.data(),
-            v_proj_output.data(),
-            this->audio_attn_k_rel_weight[layer_id].data(),
+            qb.data(),
+            kb.data(),
+            vb.data(),
+            L.k_rel.data(),
             position_embedding.data(),
             block_attention_mask_per_audio,
             num_blocks_per_audio,
             context_size_per_audio,
             seq_len_per_audio,
             start_seq_len_index_per_audio,
-            o_output_proj_input.data(),
-            audio_payload.num_audios,
+            ob.data(),
+            NA,
             cfg.Gemma4E_Audio_attention_chunk_size,
             cfg.Gemma4E_Audio_attention_context_left,
             cfg.Gemma4E_Audio_attention_context_right,
             cfg.Gemma4E_Audio_num_attention_heads,
-            Gemma4E_Audio_attention_head_dim,
-            hidden_size,
-            Padded_GEMMA4E_Audio_HIDDEN_SIZE,
+            DH,
+            (int)H,
+            (int)H,
             num_positions,
             cfg.Gemma4E_Audio_attention_softcap,
             -1e9f   // invalid_logits_value
         );
         prof.tick("attn_cpu");
 
-        // o_proj
-        simd_clamp(
-            o_output_proj_input.data(),
-            o_output_proj_input.data(),
-            audio_o_input_min[layer_id], audio_o_input_max[layer_id],
-            (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-        o_output_proj_input.sync_to_device();
-        this->audio_attn_o_weight[layer_id].sync_to_device();
-        FLM_OVERRIDE(audio_o_proj, o_proj_app_cur(o_output_proj_input, this->audio_attn_o_weight[layer_id], o_output_proj_output), layer_id);
-        o_output_proj_output.sync_from_device();
-        prof.tick("o");
+        // o: x = clip(attention); then h = h + attn_post_norm(clip(o)) and the conv's pw1 x = clip(conv_norm(h))
+        {
+            const uint16_t* o = u16p(ob.data());
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<uint16_t> t((size_t)8 * H);
+                #pragma omp for schedule(static)
+                for (int g = 0; g < G8; g++) {
+                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                        uint16_t* tr = &t[(size_t)(r - 8 * g) * H];
+                        std::memcpy(tr, o + (size_t)r * H, (size_t)H * 2);
+                        clip_bf(tr, H, L.c_o.in_lo, L.c_o.in_hi);
+                    }
+                    pack(g, t.data());
+                }
+            }
+            mx.sync_range_to_device_exact(0, x_bytes(n8, H));
+        }
+        prof.tick("host");
+        mm_run(mm_app(MM_HH, Rp), my, mx, L.o);
+        prof.tick("npu_o");
+        my.sync_range_from_device_exact(0, x_bytes(n8, H));
+        {
+            const uint16_t* wo = u16p(L.attn_post_norm.data());
+            const uint16_t* wc = u16p(L.conv_norm.data());
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<uint16_t> t((size_t)8 * H);
+                #pragma omp for schedule(static)
+                for (int g = 0; g < G8; g++) {
+                    eg2_acc16::unpack_group(t.data(), H, my.data() + x_bytes(8 * g, H), H);
+                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                        uint16_t* tr = &t[(size_t)(r - 8 * g) * H];
+                        uint16_t* hr = hs + (size_t)r * H;
+                        clip_bf(tr, H, L.c_o.out_lo, L.c_o.out_hi);
+                        rms_bf(tr, tr, wo, H);
+                        add_bf(hr, tr, H);
+                        rms_clip(tr, hr, wc, H, L.c_pw1.in_lo, L.c_pw1.in_hi);
+                    }
+                    pack(g, t.data());
+                }
+            }
+            mx.sync_range_to_device_exact(0, x_bytes(n8, H));
+        }
 
-        simd_rms_norm(
-            o_output_proj_output.data(),
-            this->attn_post_norm_weight[layer_id].data(),
-            hidden_state.data(),
-            seq_len,
-            cfg.Gemma4E_Audio_HIDDEN_SIZE,
-            seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-            1e-6f
-        );
+        // the conv module: pw1 (H -> 2 H), its GLU into the conv's input, the depthwise conv per clip
+        prof.tick("host");
+        mm_run(mm_app(MM_PW1, Rp), my, mx, L.pw1);
+        prof.tick("npu_pw1");
+        my.sync_range_from_device_exact(0, x_bytes(n8, 2 * H));
+        {
+            uint16_t* ci = u16p(conv_in.data());
+            const __m512 lo = _mm512_set1_ps(L.c_pw1.out_lo), hi = _mm512_set1_ps(L.c_pw1.out_hi);
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<uint16_t> ta((size_t)8 * H), tb((size_t)8 * H);
+                #pragma omp for schedule(static)
+                for (int g = 0; g < G8; g++) {
+                    const uint8_t* y = my.data() + x_bytes(8 * g, 2 * H);
+                    eg2_acc16::unpack_group(ta.data(), H, y, H);
+                    eg2_acc16::unpack_group(tb.data(), H, y + (size_t)H * 9, H);
+                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                        const uint16_t* a = &ta[(size_t)(r - 8 * g) * H];
+                        const uint16_t* b = &tb[(size_t)(r - 8 * g) * H];
+                        uint16_t* dst = ci + (size_t)((audio_of[r] + 1) * PAD + r) * H;
+                        for (uint32_t i = 0; i < H; i += 16) {
+                            const __m512 va = _mm512_min_ps(_mm512_max_ps(ld_bf(a + i), lo), hi);
+                            const __m512 vb = _mm512_min_ps(_mm512_max_ps(ld_bf(b + i), lo), hi);
+                            st_hu(dst + i, _mm512_mul_ps(va, sigmoid_avx512(vb)));
+                        }
+                    }
+                }
+            }
+        }
+        for (int a = 0; a < NA; a++) {
+            const int s = start_seq_len_index_per_audio[a];
+            conv1d_depthwise(cfg.Gemma4E_Audio_conv1d_kernel_size, cfg.Gemma4E_Audio_conv1d_stride,
+                             conv_in.data() + (size_t)(a * PAD + s) * H, L.conv_dw.data(),
+                             conv_out.data() + (size_t)s * H, seq_len_per_audio[a], (int)H, 0);
+        }
+        prof.tick("conv_cpu");
+        // pw2's x = clip(silu(norm_conv(conv)))
+        {
+            const uint16_t* co = u16p(conv_out.data());
+            const uint16_t* wn = u16p(L.norm_conv.data());
+            const __m512 lo = _mm512_set1_ps(L.c_pw2.in_lo), hi = _mm512_set1_ps(L.c_pw2.in_hi);
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<uint16_t> t((size_t)8 * H);
+                #pragma omp for schedule(static)
+                for (int g = 0; g < G8; g++) {
+                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                        uint16_t* tr = &t[(size_t)(r - 8 * g) * H];
+                        rms_bf(tr, co + (size_t)r * H, wn, H);
+                        for (uint32_t i = 0; i < H; i += 16)
+                            st_hu(tr + i, _mm512_min_ps(_mm512_max_ps(silu_avx512(ld_bf(tr + i)), lo), hi));
+                    }
+                    pack(g, t.data());
+                }
+            }
+            mx.sync_range_to_device_exact(0, x_bytes(n8, H));
+        }
+        prof.tick("host");
+        mm_run(mm_app(MM_HH, Rp), my, mx, L.pw2);
+        prof.tick("npu_pw2");
+        my.sync_range_from_device_exact(0, x_bytes(n8, H));
+        // h = h + clip(pw2); the second FFN's x = clip(ffn_norm_1(h))
+        {
+            const uint16_t* wf = u16p(L.ffn_norm[1].data());
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<uint16_t> t((size_t)8 * H);
+                #pragma omp for schedule(static)
+                for (int g = 0; g < G8; g++) {
+                    eg2_acc16::unpack_group(t.data(), H, my.data() + x_bytes(8 * g, H), H);
+                    for (int r = 8 * g; r < std::min(8 * g + 8, n); r++) {
+                        uint16_t* tr = &t[(size_t)(r - 8 * g) * H];
+                        uint16_t* hr = hs + (size_t)r * H;
+                        clip_bf(tr, H, L.c_pw2.out_lo, L.c_pw2.out_hi);
+                        add_bf(hr, tr, H);
+                        rms_clip(tr, hr, wf, H, L.c_up[1].in_lo, L.c_up[1].in_hi);
+                    }
+                    pack(g, t.data());
+                }
+            }
+            mx.sync_range_to_device_exact(0, x_bytes(n8, H));
+        }
 
-        simd_add(hidden_state.data(), residual.data(), hidden_state.data(),
-            (size_t)seq_len * Padded_GEMMA4E_Audio_HIDDEN_SIZE
-        );
-
-        // now compare it
-        conv1d_layer(
-            layer_id,
-            seq_len, seq_len_padded,
-            seq_len_per_audio, start_seq_len_index_per_audio,
-            conv1d_start_proj_input, conv1d_start_proj_output,
-            audio_conv1d_input, audio_conv1d_output,
-            conv1d_end_proj_input, conv1d_end_proj_output,
-            this->audio_conv_pw1_input_min[layer_id], this->audio_conv_pw1_input_max[layer_id],
-            this->audio_conv_pw1_output_min[layer_id], this->audio_conv_pw1_output_max[layer_id],
-            this->audio_conv_pw2_input_min[layer_id], this->audio_conv_pw2_input_max[layer_id],
-            this->audio_conv_pw2_output_min[layer_id], this->audio_conv_pw2_output_max[layer_id],
-            (int)audio_payload.num_audios
-        );
-        prof.tick("conv");
-
-        ffn_layer(
-
-            ffn_up_proj_input, ffn_up_proj_output_down_input, ffn_down_proj_output,
-            ffn_norm_1_weight[layer_id],
-            ffn_post_norm_1_weight[layer_id],
-            audio_ffn_up_1_weight[layer_id], audio_ffn_down_1_weight[layer_id],
-            seq_len, seq_len_padded,
-
-            audio_ffn_up_1_input_min[layer_id], audio_ffn_up_1_input_max[layer_id],
-            audio_ffn_up_1_output_min[layer_id], audio_ffn_up_1_output_max[layer_id],
-            audio_ffn_down_1_input_min[layer_id], audio_ffn_down_1_input_max[layer_id],
-            audio_ffn_down_1_output_min[layer_id], audio_ffn_down_1_output_max[layer_id]
-
-        );
-        prof.tick("ffn2");
-
-        simd_rms_norm(
-            hidden_state.data(), norm2_weight[layer_id].data(), hidden_state.data(),
-            seq_len, cfg.Gemma4E_Audio_HIDDEN_SIZE, seq_len_padded, Padded_GEMMA4E_Audio_HIDDEN_SIZE,
-            1e-6f
-        );
+        ffn(layer_id, 1);
     }
 
     prof.tick("host");
-    memcpy(audio_pre_encode_input.data(), hidden_state.data(),
-        (size_t)seq_len* this->Padded_GEMMA4E_Audio_HIDDEN_SIZE* sizeof(bf16)
-    );
-
-    audio_pre_encode_input.sync_to_device();
-    this->audio_pre_encode_weight.sync_to_device();
-    FLM_OVERRIDE(audio_pre_encode_proj, audio_pre_encode_proj_app( audio_pre_encode_input, audio_pre_encode_weight, audio_pre_encode_output));
-    audio_pre_encode_output.sync_from_device();
+    memcpy(S.pre_in.data(), hidden_state.data(), (size_t)n * H * sizeof(bf16));
+    memset(S.pre_in.data() + (size_t)n * H, 0, (size_t)(Rp - n) * H * sizeof(bf16));
+    S.pre_in.sync_to_device();
+    FLM_OVERRIDE(audio_pre_encode_proj, S.pre( S.pre_in, audio_pre_encode_weight, S.pre_out));
+    S.pre_out.sync_from_device();
 
     simd_rms_norm(
-        audio_pre_encode_output.data(),
-        audio_to_language_project_input.data(),
-        seq_len, cfg.Gemma4E_Audio_Multimodal_Output_SIZE, seq_len_padded, Padded_Gemma4E_Audio_Multimodal_Output_SIZE,
+        S.pre_out.data(),
+        S.lang_in.data(),
+        seq_len, cfg.Gemma4E_Audio_Multimodal_Output_SIZE, seq_len_padded, OUT,
         1e-6f
     );
-    audio_pre_encode_output.sync_to_device();
+    memset(S.lang_in.data() + (size_t)n * OUT, 0, (size_t)(Rp - n) * OUT * sizeof(bf16));
 
-    audio_to_language_project_input.sync_to_device();
-    this->audio_to_language_projection_weight.sync_to_device();
-    FLM_OVERRIDE(audio_to_language_proj, audio_to_language_proj_app(audio_to_language_project_input, this->audio_to_language_projection_weight, audio_to_language_project_output));
-    audio_to_language_project_output.sync_from_device();
+    S.lang_in.sync_to_device();
+    FLM_OVERRIDE(audio_to_language_proj, S.lang(S.lang_in, this->audio_to_language_projection_weight, S.lang_out));
+    S.lang_out.sync_from_device();
 
     prof.tick("out_proj");
     prof.print(audio_payload.num_audios, seq_len);
     this->last_seq_len_per_audio = seq_len_per_audio;
     this->last_start_per_audio = start_seq_len_index_per_audio;
-    std::vector<bf16> output(audio_to_language_project_output.size());
-    memcpy(output.data(), audio_to_language_project_output.data(), audio_to_language_project_output.size() * sizeof(bf16));
+    std::vector<bf16> output(S.lang_out.size());
+    memcpy(output.data(), S.lang_out.data(), S.lang_out.size() * sizeof(bf16));
     return output;
+}
+
+// the projections' sequences and operands for rows padded rows
+EG2_AudioTower::io_set& EG2_AudioTower::io(uint32_t rows) {
+    auto it = io_sets.find(rows);
+    if (it != io_sets.end()) return it->second;
+    io_set& s = io_sets[rows];
+    const size_t OUT = Padded_Gemma4E_Audio_Multimodal_Output_SIZE, LANG = cfg.Gemma4E_Audio_language_projection_output_size;
+    s.ss = proj_high_precision->create_app();
+    s.pre = proj->create_app();
+    s.lang = proj->create_app();
+    s.ss_in = s.ss.create_bo_buffer<bf16>((size_t)rows * H);
+    s.ss_out = s.ss.create_bo_buffer<bf16>((size_t)rows * H);
+    s.pre_in = s.pre.create_bo_buffer<bf16>((size_t)rows * H);
+    s.pre_out = s.pre.create_bo_buffer<bf16>((size_t)rows * OUT);
+    s.lang_in = s.lang.create_bo_buffer<bf16>((size_t)rows * OUT);
+    s.lang_out = s.lang.create_bo_buffer<bf16>((size_t)rows * LANG);
+    for (auto* b : {&s.ss_in, &s.ss_out, &s.pre_in, &s.pre_out, &s.lang_in, &s.lang_out}) {
+        memset(b->data(), 0, b->size() * sizeof(bf16));
+        b->sync_to_device();
+    }
+    generate_mm_sequence<bf16, bf16>(
+        *s.ss.seq(),
+        rows, H, H,
+        MM_tile_M, MM_tile_K, MM_tile_N,
+        8,8,8,
+        rtp_address, rtp_sync_lock_id,
+        MM_ROW_SIZE,MM_COL_SIZE,
+        0,0,0,
+        IS_B_ROW_MAJOR, ENABLE_AXI4, true,
+        false, 0, //no bias, no activation
+        0,  -10000.0, 1000000.0, // do not clamp on output
+        ENABLE_QKV_REORDER, 0// since we don't need it anymore
+    );
+    generate_mm_sequence<bf16, bf16>(
+        *s.pre.seq(),
+        rows, H, OUT,
+        MM_tile_M, MM_tile_K, MM_tile_N,
+        8,8,8,
+        rtp_address, rtp_sync_lock_id,
+        MM_ROW_SIZE,MM_COL_SIZE,
+        0,0,0,
+        IS_B_ROW_MAJOR, ENABLE_AXI4, true,
+        true, 0, //bias, no activation
+        0,  -10000.0, 1000000.0, // do not clamp on output
+        ENABLE_QKV_REORDER, 0// since we don't need it anymore
+    );
+    generate_mm_sequence<bf16, bf16>(
+        *s.lang.seq(),
+        rows, OUT, LANG,
+        MM_tile_M, MM_tile_K, MM_tile_N,
+        8,8,8,
+        rtp_address, rtp_sync_lock_id,
+        MM_ROW_SIZE,MM_COL_SIZE,
+        0,0,0,
+        IS_B_ROW_MAJOR, ENABLE_AXI4, true,
+        false, 0, //no bias, no activation
+        0,  -10000.0, 1000000.0, // do not clamp on output
+        ENABLE_QKV_REORDER, 0// since we don't need it anymore
+    );
+    return s;
 }
 
 } // namespace eg2_tower

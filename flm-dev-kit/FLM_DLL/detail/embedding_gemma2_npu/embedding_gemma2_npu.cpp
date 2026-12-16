@@ -297,7 +297,7 @@ struct embedding_gemma2_npu::Impl {
         }
         if (!ap.empty()) {
             if (!std::filesystem::exists(ap)) throw std::runtime_error("embedding_gemma2: missing audio weights " + ap);
-            audio = std::make_unique<eg2_tower::EG2_AudioTower>(config, npu, tower_cfg, xclbin_dir);
+            audio = std::make_unique<eg2_tower::EG2_AudioTower>(config, npu, tower_cfg, xclbin_dir, mm_mgr);
             SafeTensors st(ap);
             audio->init_weights(st);
         }

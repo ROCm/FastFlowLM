@@ -20,6 +20,7 @@
 #include "eg2_host.hpp"
 #include "eg2_acc16.hpp"
 #include "eg2_launch.hpp"
+#include "eg2_tower_mm.hpp"
 
 namespace eg2_tower {
 
@@ -78,29 +79,6 @@ EG2_VisionTower::EG2_VisionTower(LM_Config config, npu_xclbin_manager *npu_insta
     layer_norm_1_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
     layer_norm_2_weight.resize(cfg.GEMMA4E_VISION_NUM_HIDDEN_LAYERS);
 }
-// row n of a package linear of Din (the converter's [N / tile_N][Din / tile_K][tile_N x tile_K] blocks) -> Din bf16
-static void tiled_row(uint16_t* dst, const bf16* w, uint32_t Din, uint32_t n, uint32_t tile_K, uint32_t tile_N) {
-    for (uint32_t kb = 0; kb < Din / tile_K; kb++)
-        memcpy(dst + (size_t)tile_K * kb, w + (((size_t)n / tile_N * (Din / tile_K) + kb) * tile_N + n % tile_N) * tile_K,
-               tile_K * sizeof(uint16_t));
-}
-
-// a w16 weight of Din x Dout: row r from src(r, dst) (false: a zero row)
-template <typename S>
-static buffer<uint8_t> pack_w16(npu_app& bo, uint32_t Din, uint32_t Dout, S&& src) {
-    buffer<uint8_t> w = bo.create_bo_buffer<uint8_t>(eg2_acc16::w16_bytes(Din, Dout));
-    memset(w.data(), 0, w.size());
-    #pragma omp parallel num_threads(8)
-    {
-        std::vector<uint16_t> t(Din);
-        #pragma omp for schedule(static)
-        for (int r = 0; r < (int)Dout; r++)
-            if (src((uint32_t)r, t.data())) eg2_acc16::pack_w16_row(w.data(), Din, (uint32_t)r, t.data());
-    }
-    w.sync_to_device();
-    return w;
-}
-
 void EG2_VisionTower::init_weights(SafeTensors &q4nx){
     if (q4nx.has_tensor("model.vision.0.vision_attn.q_input_min"))
         throw std::runtime_error("embedding_gemma2: vision linears with clip ranges are not supported");
@@ -224,37 +202,6 @@ npu_app& EG2_VisionTower::mm_app(int kind, uint32_t rows) {
         }
     }
     return a;
-}
-
-// 16 floats -> bf16 as the tower ops store them (store_m512_to_bfloat16_rne: + 0x7FFF, ties away from zero)
-static inline void st_hu(uint16_t* p, __m512 v) {
-    const __m512i u = _mm512_add_epi32(_mm512_castps_si512(v), _mm512_set1_epi32(0x7FFF));
-    _mm256_storeu_si256((__m256i*)p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(u, 16)));
-}
-
-// 1 / sqrt(mean(x^2) + 1e-6) of n bf16 (n % 32 == 0), summed as simd_rms_norm sums (two accumulators)
-static inline float rms_scale(const uint16_t* x, uint32_t n) {
-    using namespace eg2_host;
-    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
-    for (uint32_t i = 0; i < n; i += 32) {
-        const __m512 v0 = ld_bf(x + i), v1 = ld_bf(x + i + 16);
-        a0 = _mm512_fmadd_ps(v0, v0, a0);
-        a1 = _mm512_fmadd_ps(v1, v1, a1);
-    }
-    return 1.0f / std::sqrt(_mm512_reduce_add_ps(_mm512_add_ps(a0, a1)) * (1.0f / (float)n) + 1e-6f);
-}
-
-// y = bf16(x rms_scale(x) w) (y may be x)
-static inline void rms_bf(uint16_t* y, const uint16_t* x, const uint16_t* w, uint32_t n) {
-    using namespace eg2_host;
-    const __m512 r = _mm512_set1_ps(rms_scale(x, n));
-    for (uint32_t i = 0; i < n; i += 16) st_hu(y + i, _mm512_mul_ps(_mm512_mul_ps(ld_bf(x + i), r), ld_bf(w + i)));
-}
-
-// x = bf16(x + y)
-static inline void add_bf(uint16_t* x, const uint16_t* y, uint32_t n) {
-    using namespace eg2_host;
-    for (uint32_t i = 0; i < n; i += 16) st_hu(x + i, _mm512_add_ps(ld_bf(x + i), ld_bf(y + i)));
 }
 
 // one head of 64 in place: rmsnorm (weight w, nullptr: none) rounded to bf16, then with the row's cos / sin ([64],
