@@ -8228,5 +8228,67 @@
             "size": 9706,
             "path": "tokenizer_config.json"
         }
+    ],
+    "embed-gemma2:740m": [
+        {
+            "type": "file",
+            "oid": "07574583011222320c89215ca6814987b13a28fc",
+            "size": 4574,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "b58f942a65e7968b4ec28b501c9c101ffc3c078a",
+            "size": 422432984,
+            "lfs": {
+                "oid": "8baa27670cfce4360b25494dca473020435e554aed96308fd5a94546eac37c90",
+                "size": 422432984,
+                "pointerSize": 134
+            },
+            "xetHash": "143e5e99e3046f2364ccdbc50088de5473d636c0f2bac5251abba778156b2b9d",
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "cd6c859a69723cbede56ce2424125e3c6c1b6953",
+            "size": 335539008,
+            "lfs": {
+                "oid": "db88cba472c97aa0f15cbe0ff3e9cea21a5249351f6cbcd18cee53d2fea12bdb",
+                "size": 335539008,
+                "pointerSize": 134
+            },
+            "xetHash": "02fae24a8df2eda4faa818e7e14475cbee0c0ca88424531abbffbdf750ec238e",
+            "path": "vision_weight.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "1fa15ad6fd58215c0494a29b085804a2dbce273d",
+            "size": 611302512,
+            "lfs": {
+                "oid": "952b9dedf1935b8e41591e2b44a339da1d94ae61ef6e2031f8ff4ab25901b662",
+                "size": 611302512,
+                "pointerSize": 134
+            },
+            "xetHash": "3cf9a099dd7b6f686b09ac6a44671627e95bc43c5722364e2fae191800eb848f",
+            "path": "audio_weight.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "8562f6c9ab4b722ecf89bf869e734560e54d3b85",
+            "size": 32170510,
+            "lfs": {
+                "oid": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4",
+                "size": 32170510,
+                "pointerSize": 133
+            },
+            "xetHash": "ff29dc00bacbe2db29a89eee9cd86b61be7936ed3d1a755ff69d1b259a18a7c7",
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "a9afd12fb3ca2c418fd405320ace85ad46748d03",
+            "size": 1599,
+            "path": "tokenizer_config.json"
+        }
     ]
 }
