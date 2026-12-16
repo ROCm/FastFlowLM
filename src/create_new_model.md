@@ -306,7 +306,8 @@ Field notes:
 - `name` — **must match both** the on-disk weights folder and `xclbins/<ModelName>/`.
 - `details.family` — must match the `modelFamilyMap` key from Step 4.
 - `files` — the minimum set `flm pull` must fetch; a missing entry surfaces as a
-  tokenizer or config load failure at first run.
+  tokenizer or config load failure at first run. Each one needs a record in
+  `model_info.json` (Step 7), and only these do.
 - `vlm` / `asr` — capability flags read by the runner to enable image / audio CLI paths.
 - `tools` — the model is shown the tools a request offers. This one field is what
   `GET /v1/models` reports as the `tools` capability, and the `tool-calling` label must say the
@@ -324,16 +325,33 @@ Model resolution at runtime:
 
 ## Step 7 — Add the download manifest (needed for `flm pull`)
 
-`model_info.json` — a HuggingFace file listing keyed by the full tag
-(`"gemma4-12b:12b"`), containing one object per file with `type`, `oid`, `size`,
-`path`, and an `lfs` block for large files. Consumed by
-`pull/model_downloader.cpp` and installed by `CMakeLists.txt:878`.
+`model_info.json` — the Hugging Face tree records of the files the entry
+downloads, keyed by the full tag (`"gemma4-12b:12b"`) or by the entry's
+`model_info_key`: one object per file in the entry's `files`, with `type`, `oid`,
+`size`, `path`, and an `lfs` block for large files. `flm pull` checks each file
+it downloads against its record (`pull/model_downloader.cpp`) and reads no other
+record. `CMakeLists.txt` installs the file.
 
-You can regenerate the block from the HF tree API:
+**List exactly the files in `files`.** Leave out every other file of the
+repository: the model card `README.md`, `LICENSE`, `.gitattributes`, kernels
+(the package ships them), configs and scripts the entry does not download.
+Nothing reads those records, and they go stale whenever the repository changes
+the file. A model card edit on Hugging Face or ModelScope then needs no change
+here. The CI unit tests (`.github/script/ci/test_model_info.py`) fail on a
+record of any other file, a file in `files` without exactly one record, and a
+record set no entry uses.
+
+To generate the block, take the tree at the revision the entry's `url` pins
+(its `file_url`, recursively for files in folders) and keep the entry's files:
 
 ```bash
-curl -s https://huggingface.co/api/models/FastFlowLM/Gemma4-12B-IT-NPU2/tree/main
+entry='.models["gemma4-12b"]["12b"]'
+curl -s "$(jq -r "$entry.file_url" model_list.json)?recursive=true" \
+  | jq --argjson files "$(jq -c "$entry.files" model_list.json)" \
+       '[.[] | select(.path as $p | any($files[]; . == $p))]'
 ```
+
+For a private repository, pass your token (`-H "Authorization: Bearer $HF_TOKEN"`).
 
 Skipping this step is fine for local development (point `FLM_MODEL_PATH` at the
 weights yourself), but `flm pull <family>:<variant>` will not work without it.
@@ -482,7 +500,7 @@ flm serve gemma4-12b:12b     # then exercise /v1/chat/completions, streaming, an
 - [ ] `RegisterFlm<…>` line in `common/AutoModel/builtin_backends.cpp`
 - [ ] Engine lib added to `target_link_libraries(flm PUBLIC …)` in `CMakeLists.txt`
 - [ ] `model_list.json` entry, `details.family` matches `modelFamilyMap`
-- [ ] `model_info.json` manifest (if `flm pull` support is wanted)
+- [ ] `model_info.json` records for exactly the entry's `files` (if `flm pull` support is wanted)
 - [ ] `get_chat_template_type()` returns the correct value for REST prompt caching
 - [ ] Installer manifests updated (`inno/flm.iss`, `wix/flm.wxs`) for Windows releases
 - [ ] `test/<model>/` builds and runs; prompt-cache turn produces sane output
