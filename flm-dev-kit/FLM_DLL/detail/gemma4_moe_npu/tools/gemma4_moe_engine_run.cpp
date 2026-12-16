@@ -31,7 +31,7 @@ static double ms_since(std::chrono::steady_clock::time_point t) {
 
 int main(int argc, char** argv) {
     std::string pkg, ids_file, logits_out, xroot, teacher_file, trace_out;
-    int greedy = 0, max_length = 4096;
+    int greedy = 0, max_length = 4096, prefill_runs = 1;
     int eos_token_id = 106;   // <turn|>
     bool ckpt_test = false, state_test = false;
     for (int i = 1; i < argc; i++) {
@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
         else if (a == "--logits-out") logits_out = next();
         else if (a == "--greedy") greedy = std::stoi(next());
         else if (a == "--max-length") max_length = std::stoi(next());
+        else if (a == "--prefill-runs") prefill_runs = std::stoi(next());   // the prompt N times from an empty context (the last one is kept)
         else if (a == "--xclbin-root") xroot = next();
         else if (a == "--eos-token") eos_token_id = std::stoi(next());
         else if (a == "--teacher") teacher_file = next();
@@ -75,6 +76,12 @@ int main(int argc, char** argv) {
     engine.load_weights(q4nx);
     std::fprintf(stderr, "load_ms,%.0f\n", ms_since(t));
 
+    for (int r = 1; r < prefill_runs; r++) {
+        t = std::chrono::steady_clock::now();
+        engine.prefill(ids);
+        std::fprintf(stderr, "prefill_ms,%.0f,tokens,%zu,run,%d\n", ms_since(t), ids.size(), r);
+        engine.clear_context();
+    }
     t = std::chrono::steady_clock::now();
     buffer<bf16> logits = engine.prefill(ids);
     std::fprintf(stderr, "prefill_ms,%.0f,tokens,%zu\n", ms_since(t), ids.size());

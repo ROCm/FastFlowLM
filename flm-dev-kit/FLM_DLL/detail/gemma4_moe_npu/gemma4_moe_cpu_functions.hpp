@@ -8,6 +8,7 @@
 ///       every matmul input are bf16, as in the decode layer.
 #pragma once
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <numeric>
 #include <vector>
@@ -15,42 +16,89 @@
 
 namespace gemma4_moe_cpu {
 
-/// \brief out[l] = x[l] * rsqrt(mean(x[l]^2) + eps) (* w, if w is not null)
+/// \brief 16 lanes of bf16 or fp32 as fp32
+inline __m512 load16(const bf16* p) { return load_bfloat16_to_m512(p); }
+inline __m512 load16(const float* p) { return _mm512_loadu_ps(p); }
+/// \brief 16 fp32 lanes stored as bf16 (rounded to nearest even, as bf16(float)) or fp32
+inline void store16(bf16* p, __m512 v) {
+    const __m512i i = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(i, 16), _mm512_set1_epi32(1));
+    const __m512i r = _mm512_add_epi32(i, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), _mm512_cvtepi32_epi16(_mm512_srli_epi32(r, 16)));
+}
+inline void store16(float* p, __m512 v) { _mm512_storeu_ps(p, v); }
+
+/// \brief sum of x[d]^2 over D (a multiple of 16), fp32 lanes
+template <typename T>
+inline float sum_squares(const T* x, int D) {
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    int d = 0;
+    for (; d + 32 <= D; d += 32) {
+        const __m512 a = load16(x + d), b = load16(x + d + 16);
+        s0 = _mm512_fmadd_ps(a, a, s0);
+        s1 = _mm512_fmadd_ps(b, b, s1);
+    }
+    for (; d < D; d += 16) {
+        const __m512 a = load16(x + d);
+        s0 = _mm512_fmadd_ps(a, a, s0);
+    }
+    return _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+}
+
+/// \brief out[l] = x[l] * rsqrt(mean(x[l]^2) + eps) (* w, if w is not null); D a
+///        multiple of 16, out may be x
 /// \param ldx, ldo row strides of x and out (elements)
 template <typename TI, typename TO>
 inline void rms_norm(TO* out, size_t ldo, const TI* x, size_t ldx, const bf16* w, int L, int D, float eps) {
+    assert(D % 16 == 0);
     for_rows(0, L, [&](int l) {
         const TI* xr = x + (size_t)l * ldx;
         TO* o = out + (size_t)l * ldo;
-        double ss = 0.0;
-        for (int d = 0; d < D; d++) ss += (double)(float)xr[d] * (float)xr[d];
-        const float r = 1.0f / std::sqrt((float)(ss / D) + eps);
-        for (int d = 0; d < D; d++) {
-            const float n = (float)xr[d] * r;
-            o[d] = (TO)(w ? n * (float)w[d] : n);
+        const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(sum_squares(xr, D) / D + eps));
+        for (int d = 0; d < D; d += 16) {
+            const __m512 n = _mm512_mul_ps(load16(xr + d), r);
+            store16(o + d, w ? _mm512_mul_ps(n, load16(w + d)) : n);
         }
     });
 }
 
 /// \brief one head: rms norm (weighted when w is not null), then NEOX RoPE when cos_t
-///        is not null, into `out` (may be `h`)
+///        is not null, into `out` (may be `h`); DH a multiple of 32
 /// \note x * cos + rotate_half(x) * sin, rotate_half(x) = [-x2, x1]; cos / sin fp32 as
 ///       transformers. The pairs past the rotated part have inv_freq 0: cos 1, sin 0.
 inline void head_norm_rope(bf16* out, const bf16* h, const bf16* w, int DH, float eps,
                            const float* cos_t, const float* sin_t, float* n) {
-    double ss = 0.0;
-    for (int d = 0; d < DH; d++) ss += (double)(float)h[d] * (float)h[d];
-    const float r = 1.0f / std::sqrt((float)(ss / DH) + eps);
-    for (int d = 0; d < DH; d++) n[d] = (float)h[d] * r * (w ? (float)w[d] : 1.0f);
+    const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(sum_squares(h, DH) / DH + eps));
+    for (int d = 0; d < DH; d += 16) {
+        const __m512 v = _mm512_mul_ps(load16(h + d), r);
+        _mm512_storeu_ps(n + d, w ? _mm512_mul_ps(v, load16(w + d)) : v);
+    }
     if (!cos_t) {
-        for (int d = 0; d < DH; d++) out[d] = (bf16)n[d];
+        for (int d = 0; d < DH; d += 16) store16(out + d, _mm512_loadu_ps(n + d));
         return;
     }
     const int half = DH / 2;
-    for (int i = 0; i < half; i++) {
-        out[i] = (bf16)(n[i] * cos_t[i] - n[i + half] * sin_t[i]);
-        out[i + half] = (bf16)(n[i + half] * cos_t[i] + n[i] * sin_t[i]);
+    for (int i = 0; i < half; i += 16) {
+        const __m512 x1 = _mm512_loadu_ps(n + i), x2 = _mm512_loadu_ps(n + i + half);
+        const __m512 c = _mm512_loadu_ps(cos_t + i), sn = _mm512_loadu_ps(sin_t + i);
+        store16(out + i, _mm512_fmsub_ps(x1, c, _mm512_mul_ps(x2, sn)));
+        store16(out + i + half, _mm512_fmadd_ps(x2, c, _mm512_mul_ps(x1, sn)));
     }
+}
+
+/// \brief cos / sin of positions pos0 .. pos0 + L - 1, [L][inv_freq.size()] each
+inline void rope_table(std::vector<float>& cos_t, std::vector<float>& sin_t, const std::vector<float>& inv_freq,
+                       int L, int pos0) {
+    const int half = (int)inv_freq.size();
+    cos_t.resize((size_t)L * half);
+    sin_t.resize((size_t)L * half);
+    for_rows(0, L, [&](int l) {
+        for (int i = 0; i < half; i++) {
+            const float angle = inv_freq[i] * (float)(pos0 + l);
+            cos_t[(size_t)l * half + i] = std::cos(angle);
+            sin_t[(size_t)l * half + i] = std::sin(angle);
+        }
+    });
 }
 
 /// \brief q / k / v of one layer from the projection rows
@@ -58,31 +106,28 @@ inline void head_norm_rope(bf16* out, const bf16* h, const bf16* w, int DH, floa
 ///            layer has no v_proj (attention_k_eq_v) and takes V from k_proj's output
 /// \param q_out k_out v_out: q normed + roped (in place in qkv), K normed + roped, V
 ///        v_normed (unweighted), [L][k_dim] each
-inline void qkv_norm_rope(bf16* qkv, bf16* k_out, bf16* v_out, int L, int pos0, int num_heads, int num_kv_heads,
-                          int DH, bool k_eq_v, const std::vector<float>& inv_freq, const bf16* q_norm_w,
+/// \param cos_t sin_t the chunk's rope_table, [L][DH / 2]
+inline void qkv_norm_rope(bf16* qkv, bf16* k_out, bf16* v_out, int L, int num_heads, int num_kv_heads, int DH,
+                          bool k_eq_v, const float* cos_t, const float* sin_t, const bf16* q_norm_w,
                           const bf16* k_norm_w, float eps) {
     const int q_dim = num_heads * DH, k_dim = num_kv_heads * DH;
     const int stride = q_dim + k_dim + (k_eq_v ? 0 : k_dim);
     const int half = DH / 2;
     prefill_pool().run(L, [&](int64_t l0, int64_t l1, int) {
-        std::vector<float> cos_t(half), sin_t(half), n(DH);
+        std::vector<float> n(DH);
         for (int l = (int)l0; l < (int)l1; l++) {
-            for (int i = 0; i < half; i++) {
-                const float angle = inv_freq[i] * (float)(pos0 + l);
-                cos_t[i] = std::cos(angle);
-                sin_t[i] = std::sin(angle);
-            }
+            const float* c = cos_t + (size_t)l * half;
+            const float* sn = sin_t + (size_t)l * half;
             bf16* row = qkv + (size_t)l * stride;
             const bf16* k_raw = row + q_dim;
             const bf16* v_raw = k_eq_v ? k_raw : k_raw + k_dim;
             for (int h = 0; h < num_kv_heads; h++) {
-                head_norm_rope(k_out + (size_t)l * k_dim + h * DH, k_raw + h * DH, k_norm_w, DH, eps,
-                               cos_t.data(), sin_t.data(), n.data());
-                head_norm_rope(v_out + (size_t)l * k_dim + h * DH, v_raw + h * DH, nullptr, DH, eps,
-                               nullptr, nullptr, n.data());
+                head_norm_rope(k_out + (size_t)l * k_dim + h * DH, k_raw + h * DH, k_norm_w, DH, eps, c, sn, n.data());
+                head_norm_rope(v_out + (size_t)l * k_dim + h * DH, v_raw + h * DH, nullptr, DH, eps, nullptr, nullptr,
+                               n.data());
             }
             for (int h = 0; h < num_heads; h++) {
-                head_norm_rope(row + h * DH, row + h * DH, q_norm_w, DH, eps, cos_t.data(), sin_t.data(), n.data());
+                head_norm_rope(row + h * DH, row + h * DH, q_norm_w, DH, eps, c, sn, n.data());
             }
         }
     });
@@ -110,12 +155,12 @@ inline void gelu_glu(bf16* hid, const bf16* fused, int L, int width, int slab) {
     });
 }
 
-/// \brief x[l] += y[l] over D columns, y with row stride ldy, rounded to bf16
+/// \brief x[l] += y[l] over D columns (a multiple of 16), y with row stride ldy, rounded to bf16
 inline void add_rows(bf16* x, const bf16* y, size_t ldy, int L, int D) {
     for_rows(0, L, [&](int l) {
-        for (int d = 0; d < D; d++) {
-            x[(size_t)l * D + d] = (bf16)((float)x[(size_t)l * D + d] + (float)y[(size_t)l * ldy + d]);
-        }
+        bf16* xr = x + (size_t)l * D;
+        const bf16* yr = y + (size_t)l * ldy;
+        for (int d = 0; d < D; d += 16) store16(xr + d, _mm512_add_ps(load16(xr + d), load16(yr + d)));
     });
 }
 
@@ -127,23 +172,36 @@ inline void add_rows(bf16* x, const bf16* y, size_t ldy, int L, int D) {
 ///        expert-block major, each block input-major with its 32 experts adjacent;
 ///        experts 0..E/2 at w0, E/2..E at w1)
 inline void router_logits(float* logits, const bf16* x, const bf16* w0, const bf16* w1, int L, int D, int E) {
-    constexpr int ROW = 32, COL = 256;
-    for_rows(0, L, [&](int l) {
-        const bf16* xr = x + (size_t)l * D;
-        for (int eb = 0; eb < E; eb += ROW) {
-            const bf16* w = eb < E / 2 ? w0 : w1;
-            const int ebl = eb < E / 2 ? eb : eb - E / 2;
-            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
-            for (int db = 0; db < D; db += COL) {
-                const bf16* blk = w + ((size_t)(ebl / ROW) * (D / COL) + db / COL) * ROW * COL;
-                for (int d = 0; d < COL; d++) {
-                    const __m512 xv = _mm512_set1_ps((float)xr[db + d]);
-                    a0 = _mm512_fmadd_ps(xv, load_bfloat16_to_m512(blk + d * ROW), a0);
-                    a1 = _mm512_fmadd_ps(xv, load_bfloat16_to_m512(blk + d * ROW + 16), a1);
+    constexpr int ROW = 32, COL = 256, T = 4;   // T tokens share each weight load
+    prefill_pool().run((L + T - 1) / T, [&](int64_t g0, int64_t g1, int) {
+        std::vector<float> xf((size_t)T * D);
+        for (int l0 = (int)g0 * T; l0 < std::min(L, (int)g1 * T); l0 += T) {
+            const int nt = std::min(T, L - l0);
+            for (int t = 0; t < T; t++) {   // past the last token: a copy of it, not stored
+                const bf16* xr = x + (size_t)(l0 + std::min(t, nt - 1)) * D;
+                for (int d = 0; d < D; d += 16) _mm512_storeu_ps(xf.data() + (size_t)t * D + d, load16(xr + d));
+            }
+            for (int eb = 0; eb < E; eb += ROW) {
+                const bf16* w = eb < E / 2 ? w0 : w1;
+                const int ebl = eb < E / 2 ? eb : eb - E / 2;
+                __m512 a[T][2];
+                for (int t = 0; t < T; t++) a[t][0] = a[t][1] = _mm512_setzero_ps();
+                for (int db = 0; db < D; db += COL) {
+                    const bf16* blk = w + ((size_t)(ebl / ROW) * (D / COL) + db / COL) * ROW * COL;
+                    for (int d = 0; d < COL; d++) {
+                        const __m512 wa = load16(blk + d * ROW), wb = load16(blk + d * ROW + 16);
+                        for (int t = 0; t < T; t++) {
+                            const __m512 xv = _mm512_set1_ps(xf[(size_t)t * D + db + d]);
+                            a[t][0] = _mm512_fmadd_ps(xv, wa, a[t][0]);
+                            a[t][1] = _mm512_fmadd_ps(xv, wb, a[t][1]);
+                        }
+                    }
+                }
+                for (int t = 0; t < nt; t++) {
+                    _mm512_storeu_ps(logits + (size_t)(l0 + t) * E + eb, a[t][0]);
+                    _mm512_storeu_ps(logits + (size_t)(l0 + t) * E + eb + 16, a[t][1]);
                 }
             }
-            _mm512_storeu_ps(logits + (size_t)l * E + eb, a0);
-            _mm512_storeu_ps(logits + (size_t)l * E + eb + 16, a1);
         }
     });
 }

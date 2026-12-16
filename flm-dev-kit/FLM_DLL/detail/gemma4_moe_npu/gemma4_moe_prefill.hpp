@@ -94,6 +94,7 @@ private:
     int capacity = 0;
     std::vector<bf16> xn, qkv_out, k_new, v_new, attn_out, proj_out, fused, hid;
     std::vector<float> dense_n, logits, moe_sum;
+    std::vector<float> rope_cos[2], rope_sin[2];   // this forward()'s rope_table, [0] sliding, [1] global
     void _reserve(int L);
 
     void _attention_block(int layer, bf16* x, int L, int pos0, gemma4_moe_layer_buffers& buf, uint32_t MAX_L, const int* blk);

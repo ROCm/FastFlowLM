@@ -135,6 +135,7 @@ void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<g
     prefill_pool();   // its threads start now, not in the first layer's timings
     std::fill(std::begin(stage_us), std::end(stage_us), 0.0);
     attn_sliding_us = attn_global_us = moe_sync_us = 0.0;
+    for (int g = 0; g < 2; g++) rope_cos[g].clear(), rope_sin[g].clear();   // made by the first layer of each type
     if (overlay) {
         overlay->seq_us = overlay->elf_us = overlay->run_us = 0.0;
         overlay->sync_us = overlay->copy_us = overlay->mm_us = 0.0;
@@ -286,8 +287,11 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     // rope/rms buffer: [cos DH/2 | sin DH/2 | q_norm DH | k_norm DH]
     const bf16* q_norm = buf.rope_rms->data() + DH;
     const bf16* k_norm = q_norm + DH;
-    qkv_norm_rope(s_qkv, k_out, v_out, L, pos0, H, KVH, DH, global,
-                  desc.inv_freq(type), q_norm, k_norm, desc.rms_norm_eps);
+    std::vector<float>& cos_t = rope_cos[global];
+    std::vector<float>& sin_t = rope_sin[global];
+    if (cos_t.empty()) rope_table(cos_t, sin_t, desc.inv_freq(type), L, pos0);
+    qkv_norm_rope(s_qkv, k_out, v_out, L, H, KVH, DH, global, cos_t.data(), sin_t.data(), q_norm, k_norm,
+                  desc.rms_norm_eps);
     lap(stage_us[S_ROPE_KV], t);
 
     if (npu_attn) {
@@ -440,12 +444,19 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
     bf16* const s_proj = mm_on_npu ? s_xn : proj_out.data();
     rms_norm(s_xn, D, x, D, norms + 3 * (size_t)D, L, D, eps);
     lap(stage_us[S_NORM], t);
-    _mm_glu(s_hid, up_gate(layer, *buf.proj), s_xn, L, gemma4_moe_desc::UP_GATE_ROWS_PER_ROUND, buf);
-    lap(stage_us[S_MM_DENSE], t);
-    _mm(s_proj, down(layer, *buf.proj), s_hid, L, buf);
-    lap(stage_us[S_MM_DENSE], t);
-    rms_norm(dense_n.data(), D, s_proj, desc.D_PAD, norms + 4 * (size_t)D, L, D, eps);
-    lap(stage_us[S_NORM], t);
+    auto dense_mlp = [&] {
+        _mm_glu(s_hid, up_gate(layer, *buf.proj), s_xn, L, gemma4_moe_desc::UP_GATE_ROWS_PER_ROUND, buf);
+        _mm(s_proj, down(layer, *buf.proj), s_hid, L, buf);
+    };
+    // on the NPU its runs go on another thread while this one routes (the router reads
+    // h1, not the MLP's output; xn is not a staging buffer then)
+    std::future<void> dense;
+    if (mm_on_npu && !mm_check) {
+        dense = std::async(std::launch::async, dense_mlp);
+    } else {
+        dense_mlp();
+        lap(stage_us[S_MM_DENSE], t);
+    }
 
     // MoE input: pre_feedforward_layernorm_2(h1); the router weight is folded for it
     rms_norm(xn.data(), D, x, D, norms + 2 * (size_t)D, L, D, eps);
@@ -453,6 +464,12 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
     std::vector<expert_task> tasks = route(logits.data(), *buf.expert_scale, L, E, desc.top_k_experts);
     std::fill(moe_sum.begin(), moe_sum.begin() + (size_t)L * D, 0.0f);
     lap(stage_us[S_ROUTER], t);
+    if (dense.valid()) {
+        dense.get();
+        lap(stage_us[S_MM_DENSE], t);   // what the router did not hide
+    }
+    rms_norm(dense_n.data(), D, s_proj, desc.D_PAD, norms + 4 * (size_t)D, L, D, eps);
+    lap(stage_us[S_NORM], t);
 
     if (mm_on_npu && !mm_check) {
         _moe_batched(layer, L, tasks, buf);   // times its own stages
@@ -492,15 +509,13 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
     for_rows(0, L, [&](int l) {
         float* f = dense_n.data() + (size_t)l * D;
         const float* m = moe_sum.data() + (size_t)l * D;
-        double ss = 0.0;
-        for (int d = 0; d < D; d++) {
-            f[d] += m[d];
-            ss += (double)f[d] * f[d];
-        }
-        const float r = 1.0f / std::sqrt((float)(ss / D) + eps);
+        for (int d = 0; d < D; d += 16) _mm512_storeu_ps(f + d, _mm512_add_ps(_mm512_loadu_ps(f + d), _mm512_loadu_ps(m + d)));
+        const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(sum_squares(f, D) / D + eps));
+        const __m512 sc = _mm512_set1_ps(scalar);
         bf16* xr = x + (size_t)l * D;
-        for (int d = 0; d < D; d++) {
-            xr[d] = (bf16)(((float)xr[d] + f[d] * r * (float)w_post[d]) * scalar);
+        for (int d = 0; d < D; d += 16) {
+            const __m512 y = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(f + d), r), load16(w_post + d));
+            store16(xr + d, _mm512_mul_ps(_mm512_add_ps(load16(xr + d), y), sc));
         }
     });
     lap(stage_us[S_GLU_ADD], t);
