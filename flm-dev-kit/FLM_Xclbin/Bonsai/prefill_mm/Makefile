@@ -12,10 +12,14 @@ HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE}
 IRON_ARGS := ${MODEL_TYPE}
 
-# Q1_SPLIT=1 (default): exact two-tile weight split (kernel/q1_split.h); needs every scale to be a bf16 number.
-# Q1_SPLIT=0: the scale-pass build. Switch in a clean tree (make clean_all): the build stamps do not see the flag.
-# Q1_W7=1: the split build with one tile per block, scales rounded to 7 significant bits (prefill only).
+# Q1_W7=1 (default): the split build with one tile per block, scales rounded to 7 significant bits (prefill only).
+# Q1_W7=0: exact two-tile weight split (kernel/q1_split.h); needs every scale to be a bf16 number.
+# Q1_SPLIT=0: the scale-pass build (also turns Q1_W7 off). Switch in a clean tree (make clean_all): the build
+# stamps do not see the flags.
+ifeq ($(Q1_SPLIT),0)
 Q1_W7 ?= 0
+endif
+Q1_W7 ?= 1
 ifeq ($(Q1_W7),1)
 override Q1_SPLIT := 1
 KERNEL_ARGS += -DQ1_W7=1

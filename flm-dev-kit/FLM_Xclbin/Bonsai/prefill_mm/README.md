@@ -9,11 +9,11 @@ Copied from `dequant_mm_bfp16_rtm2_glu_512x512x512` (32 cores, runtime row count
 - Each 128-column group's sum is scaled by its fp16 `d` in fp32 (three bf16 limbs of the sum times
   `d = hi + lo`, `kernel/dequant_mm_bfp16.h`). `-DQ1_SCALE_MACS=3` drops the `lo` terms: only for
   models whose scales are all bf16 numbers (Bonsai-8B's are).
-- Default build (`Q1_SPLIT=1`): no scale pass; each `+-d` is split into two exact bfp16 tiles (7-bit and
-  1-bit mantissas, `kernel/q1_split.h`). Also bf16 scales only. Same host interface. `make bitstream
-  Q1_SPLIT=0` (in a clean tree) builds the scale-pass version described above.
-- `make bitstream Q1_W7=1` (in a clean tree): the split build with one tile per block; each `d` is rounded
-  to 7 significant bits (to nearest, ties to even), so it is not exact. Prefill only. Same host interface.
+- Default build (`Q1_W7=1`): the split build with one tile per block; each `d` is rounded to 7 significant
+  bits (to nearest, ties to even), so it is not exact. Prefill only. Same host interface.
+- `make bitstream Q1_W7=0` (in a clean tree): no scale pass; each `+-d` is split into two exact bfp16 tiles
+  (7-bit and 1-bit mantissas, `kernel/q1_split.h`). Also bf16 scales only. Same host interface. `make
+  bitstream Q1_SPLIT=0` (in a clean tree) builds the scale-pass version described above.
 
 ## Build
 
