@@ -63,16 +63,39 @@ extern "C" {
                 at::is_in_ping = false;
                 at::is_o_ping = false;
             }
+            // q holds the 32 rows of both columns of the pair; this core's 16 by column
+            const int half = col & 1;
             for (int c = 0; c < calls; c++) {
                 at::attn(
                     at_byte<bfloat16>(arena, CT_AT_O0), at_byte<bfloat16>(arena, CT_AT_O1),
-                    at_byte<bfloat16>(arena, CT_AT_Q),
+                    at_byte<bfloat16>(arena, CT_AT_Q + half * at::lq * 256 * 2),
                     at_byte<bfloat16>(arena, CT_AT_IN0), at_byte<bfloat16>(arena, CT_AT_IN1),
                     at_byte<bfloat16>(arena, CT_AT_S), at_byte<bfloat16>(arena, CT_AT_M),
                     at_byte<float>(arena, CT_AT_Y),
                     rtp_i + RTP_AT_L_BEGIN, rtp_i + RTP_AT_L_CHUNKS, rtp_i + RTP_AT_WINDOW,
-                    row, col & 1);
+                    row, half, 256);
             }
         }
+#if DQ_EVEN
+        else if (op == OP_ATTN_G) {
+            // global layers (dh 512): only the even core rows work; y (16 x 512 fp32)
+            // lives in the idle north core's arena. Query rows of a core: 32 * (col % 4)
+            // + 16 * (row / 2) within the round's 128 (the kernel's col * 16 + row * 32).
+            if (switched) {
+                at::is_in_ping = false;
+                at::is_o_ping = false;
+            }
+            for (int c = 0; c < calls; c++) {
+                at::attn(
+                    at_byte<bfloat16>(arena, CT_AG_O0), at_byte<bfloat16>(arena, CT_AG_O1),
+                    at_byte<bfloat16>(arena, CT_AG_Q),
+                    at_byte<bfloat16>(arena, CT_AG_IN0), at_byte<bfloat16>(arena, CT_AG_IN1),
+                    at_byte<bfloat16>(arena, CT_AG_S), at_byte<bfloat16>(arena, CT_AG_M),
+                    at_byte<float>(other, CT_AG_Y_NORTH),
+                    rtp_i + RTP_AT_L_BEGIN, rtp_i + RTP_AT_L_CHUNKS, rtp_i + RTP_AT_WINDOW,
+                    col & 3, row >> 1, 512);
+            }
+        }
+#endif
     }
 }

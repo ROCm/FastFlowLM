@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-# MiniCPM5 prefill overlay: bfp16 dequant_mm (runtime m, fused GLU) + attention in one xclbin (see iron/overlay_aie.py).
+# Gemma4-26B-A4B prefill overlay: bfp16 dequant_mm (runtime m, fused GLU) + attention (sliding, global) in one xclbin (see iron/overlay_aie.py).
 #
 #   make            kernel objects, base xclbin, txn dumps of both ops, op table, run.exe
 #   make bitstream  build/xclbins/overlay.xclbin
@@ -82,9 +82,10 @@ build/%/txn.mlir: build/mlir/%.mlir ${KERNEL_OBJS}
 	cp ${KERNEL_OBJS} ${@D}
 	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-txn --txn-name=txn.mlir ../mlir/$*.mlir > aiecc.log 2>&1
 
-${REGS}: tools/extract_txn2.py tools/check_memtile_bds.py build/dq/txn.mlir build/attn/txn.mlir build/base/base.mlir.prj/input_with_addresses.mlir
+${REGS}: tools/extract_txn2.py tools/check_memtile_bds.py build/dq/txn.mlir build/attn/txn.mlir build/attn_g/txn.mlir \
+		build/base/base.mlir.prj/input_with_addresses.mlir
 	python3 tools/extract_txn2.py --base build/base/base.mlir.prj/input_with_addresses.mlir \
-		--op dq=build/dq/txn.mlir --op attn=build/attn/txn.mlir -o $@.tmp
+		--op dq=build/dq/txn.mlir --op attn=build/attn/txn.mlir --op attn_g=build/attn_g/txn.mlir -o $@.tmp
 	python3 tools/check_memtile_bds.py $@.tmp
 	mv $@.tmp $@
 

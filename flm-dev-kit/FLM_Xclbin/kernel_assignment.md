@@ -573,6 +573,7 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 
 Gemma-4-26B-A4B-it (engine `gemma4_moe_npu`): 30 layers, 128 experts top-8 beside a dense GELU MLP, Q4_K weights.
 `layer.xclbin` holds one app per layer kind (sliding / global) and the runlist that decodes all 30 layers in one call.
+`prefill_overlay.xclbin` runs the whole batched prefill: dequant_mm (Q4_K -> bfp16) and both layer kinds' attention (sliding dh 256, global dh 512) as ops of one xclbin, switched in ~0.1 ms instead of a hw context switch.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|

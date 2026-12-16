@@ -10,6 +10,9 @@
                    and routes (q4_k weights in the relaid order, see kernel/dq/q4_core.h)
     variant attn : base + the Hy-Memory overlay's attention locks, chains and routes,
                    repeated on columns 4..7 (4 CUs, a K / V stream per half)
+    variant attn_g : base + global attention (dh 512) on the even core rows: q / o per
+                   column through its own shim and memtile, one K / V stream (memtile 3)
+                   to all 16 cores
 
 The dq / attn variants are never run. aiecc --aie-generate-txn dumps their
 load-time configuration, tools/extract_txn2.py turns it into host/op_configs.hpp,
@@ -17,7 +20,7 @@ and the host writes one op's configuration into the base xclbin when the op
 changes (stream switches, BDs, lock values, chain starts -- see
 ../switch_proto2 for the mechanism and its measurements).
 
-    python3 overlay_aie.py base | dq | attn
+    python3 overlay_aie.py base | dq | attn | attn_g
 """
 import sys
 import numpy as np
@@ -31,7 +34,7 @@ from aie.helpers.dialects.ext.scf import _for as range_
 from utils import generate_tile_map, connect_dma
 from layout import CT_ARENA_BYTES, MT_ARENA_BYTES, RTP_WORDS, OP_LOCK, STACK
 from dq_tiles import dq_core_pair, dq_memtile
-from attn_tiles import attn_core, attn_memtile_even, attn_memtile_odd
+from attn_tiles import attn_core, attn_memtile_even, attn_memtile_odd, attn_g_core, attn_g_memtile
 
 COLS = 8
 ROWS = 4
@@ -143,6 +146,28 @@ def flow_arch(variant):
                     connect_dma(CT[3][2 * j + 1], MT[2 * j + 1], 0, 5)
                 for c in range(ATTN_COLS):
                     connect_dma(MT[c], IT[c], 5, 0)
+
+            elif variant == "attn_g":
+                KV_COL = 3
+                for c in range(COLS):
+                    for r in (0, 2):
+                        attn_g_core(ct_arena[r][c], CT[r][c].tile)
+                    attn_g_memtile(mt_arena[c], MT[c].tile, c, c == KV_COL)
+                for c in range(COLS):
+                    # q: shim c -> mem c -> core rows 0 (first 16 rows) and 2 (next 16)
+                    connect_dma(IT[c], MT[c], 0, 0)
+                    connect_dma(MT[c], CT[0][c], 0, 0)
+                    connect_dma(MT[c], CT[2][c], 1, 0)
+                    # o: core rows 0, 2 -> mem c -> shim c
+                    connect_dma(CT[0][c], MT[c], 0, 2)
+                    connect_dma(CT[2][c], MT[c], 0, 3)
+                    connect_dma(MT[c], IT[c], 5, 0)
+                # K from shim 3, V from shim 2 (their second MM2S channels) -> mem 3 -> all 16 cores
+                connect_dma(IT[KV_COL], MT[KV_COL], 1, 4)
+                connect_dma(IT[KV_COL - 1], MT[KV_COL], 1, 5)
+                for c in range(COLS):
+                    for r in (0, 2):
+                        connect_dma(MT[KV_COL], CT[r][c], 2, 1)
             else:
                 raise ValueError(variant)
 
