@@ -3,7 +3,7 @@
 # Portions of this file consist of AI-generated content.
 #
 # The control-packet switches of the embedding_gemma2 pass (see
-# ../../../FLM_DLL/detail/embedding_gemma2_npu/eg2_launch.hpp): the acc16 matmul (dequant_mm_bfp16_acc16_512x1024,
+# ../../../FLM_DLL/detail/embedding_gemma2_npu/eg2_launch.hpp): the acc16 matmul (Embedding_Gemma2/mm_eg2,
 # MODEL_TYPE TEXT_W16_GEGLU) and the bidirectional sliding-window attention (Embedding_Gemma2/attention_sliding_chunked)
 # built as aie2p-launchlib packages, and from them the warm switches mm -> attn and attn -> mm, packed into one file,
 # eg2.switches.
@@ -21,7 +21,7 @@ LL=$(cd "$X/../aie2p-launchlib/launchlib" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 WORK=$(dirname "$OUT")/work
 FLAGS="--aie-generate-cdo --no-compile-host --no-xchesscc --no-xbridge"
-MM_UNIT=dequant_mm_bfp16_acc16_512x1024
+MM_UNIT=Embedding_Gemma2/mm_eg2
 
 # build_one APP UNIT IRON_SCRIPT EXTRA_AIECC_FLAGS MAKE_VARS [IRON_ARGS...]
 build_one() {

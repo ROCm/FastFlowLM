@@ -187,15 +187,8 @@ static inline __attribute__((always_inline)) void zero_group(bf16 *__restrict y)
     for (int i = 0; i < Y_ROW_GROUP; i += 64) aie::store_v(y + i, z);
 }
 
-// the GLU gate activation: silu, or tanh GELU in the TEXT_W16_GEGLU build (ACC16_GLU_GELU, Gemma's GeGLU)
-#if ACC16_GLU_GELU
-#define GLU_GATE getGeluBf16_nonLUT
-#else
-#define GLU_GATE getSiluBf16_nonLUT
-#endif
-
 // GLU: n8 tiles 0-7 of an m8 group hold 64 up channels, tiles 8-15 the gate channels of the same hidden channels;
-// GLU_GATE(gate) * up replaces the up tiles (as in the stock kernel's glu_chunk_aie), the gate tiles go out unchanged
+// silu(gate) * up replaces the up tiles (as in the stock kernel's glu_chunk_aie), the gate tiles go out unchanged
 // and the host skips them. Out of line so that the other activations keep their code.
 static __attribute__((noinline)) void glu_inplace(bf16 *__restrict y) {
     constexpr int V = 64;
@@ -204,8 +197,8 @@ static __attribute__((noinline)) void glu_inplace(bf16 *__restrict y) {
         for (int t = 0; t < 8 / 2; t++, u += 2 * V) {
             aie::vector<bf16, V> g0 = aie::load_v<V>(u + (0 + 8) * V), u0 = aie::load_v<V>(u + 0 * V);
             aie::vector<bf16, V> g1 = aie::load_v<V>(u + (1 + 8) * V), u1 = aie::load_v<V>(u + 1 * V);
-            aie::vector<bf16, V> r0 = aie::mul(u0, GLU_GATE<V>(g0)).template to_vector<bf16>();
-            aie::vector<bf16, V> r1 = aie::mul(u1, GLU_GATE<V>(g1)).template to_vector<bf16>();
+            aie::vector<bf16, V> r0 = aie::mul(u0, getSiluBf16_nonLUT<V>(g0)).template to_vector<bf16>();
+            aie::vector<bf16, V> r1 = aie::mul(u1, getSiluBf16_nonLUT<V>(g1)).template to_vector<bf16>();
             aie::store_v(u + 0 * V, r0);
             aie::store_v(u + 1 * V, r1);
         }
@@ -227,8 +220,8 @@ static __attribute__((noinline)) void glu_bfp_inplace(bf16 *__restrict y, uint8 
                 aie::vector<bf16, V> g1 = aie::load_v<V>(u + (t + 9) * V), u1 = aie::load_v<V>(u + (t + 1) * V);
                 aie::vector<bf16, V> g2 = aie::load_v<V>(u + (t + 10) * V), u2 = aie::load_v<V>(u + (t + 2) * V);
                 aie::vector<bf16, V> g3 = aie::load_v<V>(u + (t + 11) * V), u3 = aie::load_v<V>(u + (t + 3) * V);
-                aie::vector<bf16, V> s0 = GLU_GATE<V>(g0), s1 = GLU_GATE<V>(g1);
-                aie::vector<bf16, V> s2 = GLU_GATE<V>(g2), s3 = GLU_GATE<V>(g3);
+                aie::vector<bf16, V> s0 = getSiluBf16_nonLUT<V>(g0), s1 = getSiluBf16_nonLUT<V>(g1);
+                aie::vector<bf16, V> s2 = getSiluBf16_nonLUT<V>(g2), s3 = getSiluBf16_nonLUT<V>(g3);
                 so << ::to_v64bfp16ebs8(aie::mul(u0, s0));
                 so << ::to_v64bfp16ebs8(aie::mul(u1, s1));
                 so << ::to_v64bfp16ebs8(aie::mul(u2, s2));

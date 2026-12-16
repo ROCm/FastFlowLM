@@ -46,13 +46,30 @@ inline void enc16(uint8_t* b0, uint8_t* b1, __m512 v) {
     e = _mm512_max_epu32(e, _mm512_shuffle_i32x4(e, e, 0xB1));
     e = _mm512_max_epu32(e, _mm512_set1_epi32(6));   // all-zero blocks: any exponent, keep the scale finite
     const __m512 scale = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_sub_epi32(_mm512_set1_epi32(260), e), 23));
-    alignas(16) uint8_t q[16], x[16];
-    _mm_store_si128((__m128i*)q, _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v, scale))));
-    _mm_store_si128((__m128i*)x, _mm512_cvtepi32_epi8(e));
-    b0[0] = x[0];
-    std::memcpy(b0 + 1, q, 8);
-    b1[0] = x[8];
-    std::memcpy(b1 + 1, q + 8, 8);
+    const __m128i q = _mm512_cvtsepi32_epi8(_mm512_cvtps_epi32(_mm512_mul_ps(v, scale)));
+    b0[0] = (uint8_t)_mm512_cvtsi512_si32(e);
+    b1[0] = (uint8_t)_mm_cvtsi128_si32(_mm512_extracti32x4_epi32(e, 2));
+    _mm_storel_epi64((__m128i*)(b0 + 1), q);
+    _mm_storel_epi64((__m128i*)(b1 + 1), _mm_unpackhi_epi64(q, q));
+}
+
+/// 8 rows x 16 floats (rows[j] + d0 .., nullptr: zero) -> out[k] = column 2 k of the 8 rows, then column 2 k + 1
+inline void transpose8x16(const float* const rows[8], int d0, __m512 out[8]) {
+    __m512d r[8], lo[4], hi[4];
+    for (int j = 0; j < 8; j++) r[j] = rows[j] ? _mm512_loadu_pd((const double*)(rows[j] + d0)) : _mm512_setzero_pd();
+    for (int p = 0; p < 4; p++) {   // 64-bit column pairs (2 c, 2 c + 1) of rows 2 p, 2 p + 1
+        lo[p] = _mm512_unpacklo_pd(r[2 * p], r[2 * p + 1]);
+        hi[p] = _mm512_unpackhi_pd(r[2 * p], r[2 * p + 1]);
+    }
+    const __m512i deint = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    for (int odd = 0; odd < 2; odd++) {
+        const __m512d* t = odd ? hi : lo;
+        const __m512d a = _mm512_shuffle_f64x2(t[0], t[1], 0x44), b = _mm512_shuffle_f64x2(t[2], t[3], 0x44);
+        const __m512d c = _mm512_shuffle_f64x2(t[0], t[1], 0xEE), d = _mm512_shuffle_f64x2(t[2], t[3], 0xEE);
+        const __m512d o[4] = {_mm512_shuffle_f64x2(a, b, 0x88), _mm512_shuffle_f64x2(a, b, 0xDD),
+                              _mm512_shuffle_f64x2(c, d, 0x88), _mm512_shuffle_f64x2(c, d, 0xDD)};
+        for (int m = 0; m < 4; m++) out[2 * m + odd] = _mm512_permutexvar_ps(deint, _mm512_castpd_ps(o[m]));
+    }
 }
 
 /// one 16-row tile group at p: row r (DH floats, nullptr: zero)
@@ -74,18 +91,17 @@ inline void encode_k(uint8_t* base, int t, const float* f) {
 /// db is in slot 8 + (db / 2) % 8, half db / 16, each half [key tile][V00 V01 V10 V11]
 template <typename F>
 inline void encode_vt(uint8_t* base, int t0, F v) {
-    alignas(64) float c[16][8];   // 2 dh columns x 8 keys
+    __m512 c[8];   // dh columns 2 k, 2 k + 1 x 8 keys
     const float* rows[8];
     for (int j = 0; j < 8; j++) rows[j] = v(j);
     uint8_t* blk = base + (size_t)(t0 / 128) * BLOCK_BYTES;
     const int tk = ((t0 % 128) / 16) * 4 + (t0 % 16) / 8;
     for (int d0 = 0; d0 < DH; d0 += 16) {
-        for (int j = 0; j < 8; j++)
-            for (int i = 0; i < 16; i++) c[i][j] = rows[j] ? rows[j][d0 + i] : 0.0f;
+        transpose8x16(rows, d0, c);
         for (int i = 0; i < 16; i += 2) {
             const int d = d0 + i, db = d / 8, piece = db / 2;
             uint8_t* p = blk + (size_t)(8 + piece % 8) * SLOT_BYTES + (size_t)(piece / 8) * HALF_BYTES + (size_t)(tk + (db % 2) * 2) * 72 + (d % 8) * 9;
-            enc16(p, p + 9, _mm512_load_ps(&c[i][0]));
+            enc16(p, p + 9, c[i / 2]);
         }
     }
 }

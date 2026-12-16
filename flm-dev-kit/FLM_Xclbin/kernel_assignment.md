@@ -1161,7 +1161,7 @@ The text encoder (bidirectional attention, no LM head) runs every projection on 
 | `attn_sliding.xclbin` | `xclbins-Embedding_Gemma2_attention_sliding_chunked` | Peano |
 | `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `eg2.switches` | `xclbins-Embedding_Gemma2_eg2_switches` | Peano |
-| `mm.xclbin` | `xclbins-dequant_mm_bfp16_acc16_512x1024_TEXT_W16_GEGLU` | Peano |
+| `mm.xclbin` | `xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_GEMMA4_E4B-VISION-ATTENTION` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
 | `vision_mm_high_precision.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH` | Peano |

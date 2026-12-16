@@ -7,7 +7,7 @@ to its bidirectional attention (sliding or global) and back. Without the switche
 switch of about 2 ms (two per layer). With them, the attentions run as guests in the matmul's context.
 
 `make bitstream` builds `build/xclbins/eg2.switches` and `eg2_switches_base.xclbin`. `build.sh` builds:
-- `mm`: `dequant_mm_bfp16_acc16_512x1024` with `MODEL_TYPE=TEXT_W16_GEGLU`;
+- `mm`: `Embedding_Gemma2/mm_eg2` with `MODEL_TYPE=TEXT_W16_GEGLU`;
 - `attn`: `Embedding_Gemma2/attention_sliding_chunked`;
 - `gattn`: `Embedding_Gemma2/attention_global_mqa`.
 

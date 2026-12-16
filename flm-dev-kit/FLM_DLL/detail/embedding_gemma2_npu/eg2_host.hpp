@@ -102,12 +102,11 @@ inline void norm_f32_to_bf(uint16_t* y, const float* x, const float* w, int n, f
     for (int i = 0; i < n; i += 16)
         st_bf(y + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(x + i), r), _mm512_loadu_ps(w + i)));
 }
-/// y = w * x * rsqrt(mean(x^2) + eps), x bf16 times `scale`, fp32 out (rms of scale x)
-inline void norm_bf_to_f32(float* y, const uint16_t* x, float scale, const float* w, int n, float eps) {
+/// y = w * x * rsqrt(mean(x^2) + eps), x bf16 times `scale`, bf16 out (rms of scale x)
+inline void norm_bf_to_bf(uint16_t* y, const uint16_t* x, float scale, const float* w, int n, float eps) {
     const float ss = sum_sq_bf(x, n) * scale * scale;
     const __m512 r = _mm512_set1_ps(scale / std::sqrt(ss / (float)n + eps));
-    for (int i = 0; i < n; i += 16)
-        _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_mul_ps(ld_bf(x + i), r), _mm512_loadu_ps(w + i)));
+    for (int i = 0; i < n; i += 16) st_bf(y + i, _mm512_mul_ps(_mm512_mul_ps(ld_bf(x + i), r), _mm512_loadu_ps(w + i)));
 }
 /// x += w * y * rsqrt(mean(y^2) + eps), y bf16
 inline void add_norm_bf(float* x, const uint16_t* y, const float* w, int n, float eps) {

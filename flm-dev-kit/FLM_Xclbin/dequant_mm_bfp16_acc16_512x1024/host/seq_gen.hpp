@@ -88,10 +88,6 @@ inline size_t hid_tile_offset_share(uint32_t g8, uint32_t kt, uint32_t channels)
 // one k half of the pre-packed bf16 weights of 128 columns (VISION / TEXT_W16 builds, see acc16_pack_w16)
 static constexpr uint32_t W16_HALF_BYTES = 4 * 16 * 4 * TILE_BYTES + 128 * 2;   // 18688
 
-// TEXT_W16 rounds of one 512-row block in one set of BDs (repeat count = the n rounds), fewer shim commands for
-// short k; off: one BD set per round (the A/B baseline)
-inline bool group_rounds = true;
-
 // offsets in bytes (w, x) / elements (y); y_pitch = y row pitch in elements (0: Dout)
 //   act 0 none, 1 silu, 2 gelu: y[:, n] = act(x . w[n])
 //   act 3 GLU: weights in slabs [up 512 | gate 512]; y[:, glu_col(512 s + i)] = silu(x . gate_i) * (x . up_i) of slab s
@@ -133,9 +129,7 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
     // one round: per column c the weights of core column c (pairs `pair(c)` and + `pair_step`) and the y of
     // memtile c (rows 128 (c % 4) .., 512 columns from `col(c)`)
     uint32_t round = 0;
-    // reps > 1 (grouped): the n rounds rn 0 .. reps - 1 of row block rm in one BD set (x repeats; weights and y
-    // step one round per repeat)
-    auto emit = [&](uint32_t rm, auto pair, uint32_t pair_step, auto col, uint32_t reps = 1) {
+    auto emit = [&](uint32_t rm, auto pair, uint32_t pair_step, auto col) {
         const uint32_t bd_offset = (round % 2) * 8;
         const npu_bd_id y_bd = npu_bd_id(0 + bd_offset), x_bd = npu_bd_id(1 + bd_offset), w_bd = npu_bd_id(2 + bd_offset);
         for (uint32_t c = 0; c < 8; c++) {
@@ -146,7 +140,7 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
                 const uint32_t slice_words = 2 * W16_HALF_BYTES / 4;
                 const uint32_t w_word = (uint32_t)(w_offset / 4) + group * slices * slice_words;
                 seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[c], w_bd, it_channel_1,
-                    {0, 0, 0, w_word}, {reps, slices, 16, slice_words / 16}, {8 * slices * slice_words, slice_words, slice_words / 16, 1},
+                    {0, 0, 0, w_word}, {1, slices, 16, slice_words / 16}, {0, slice_words, slice_words / 16, 1},
                     -1, 0, false, aggressive_cache);
             } else {
                 // per k slice the 4 blocks in order (first pair: blocks 0, 1; second pair: blocks 2, 3)
@@ -176,11 +170,11 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
                 const uint32_t region = (4 * rm + c % 4) * (Dout / 512) + col(c) / 512;
                 const uint32_t y_word = (uint32_t)(y_offset / 2) + region * (HID_REGION_BYTES / 4);
                 seq->npu_dma_memcpy_nd(4, 0, S2MM, IT[c], y_bd, it_channel_0,
-                    {0, 0, 0, y_word}, {reps, 128, 4, 64}, {ROUND_N / 512 * (HID_REGION_BYTES / 4), 64, 8192, 1}, -1, 0, true);
+                    {0, 0, 0, y_word}, {1, 128, 4, 64}, {0, 64, 8192, 1}, -1, 0, true);
             } else {
                 const uint32_t y_elem = (uint32_t)y_offset + (ROUND_M * rm + 128 * (c % 4)) * y_pitch + col(c);
                 seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[c], y_bd, it_channel_0,
-                    {0, 0, 0, y_elem}, {reps, 1, 128, 512}, {ROUND_N, 0, y_pitch, 1}, -1, 0, true);
+                    {0, 0, 0, y_elem}, {1, 1, 128, 512}, {0, 0, y_pitch, 1}, -1, 0, true);
             }
         }
         for (uint32_t i = 0; i < 4; i++) {
@@ -202,7 +196,7 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
             } else {
                 const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 16 * i) * x_row8_words;
                 seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
-                    {0, 0, 0, x_word}, {reps, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
+                    {0, 0, 0, x_word}, {1, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
             }
         }
         // the previous round's output is complete before its BD ids come round again
@@ -213,17 +207,9 @@ inline void gen_dequant_mm_acc16(npu_sequence* seq, const uint32_t rows, const u
 
     const uint32_t rounds_m = rows / ROUND_M, rounds_n = Dout / ROUND_N;
     const uint32_t col0 = half ? 512 : 0, pair0 = half ? 8 : 0;
-    const bool grouped = group_rounds && w16 && !share && !x_hid && rounds_n > 1;
     for (uint32_t rm = 0; rm < rounds_m; rm++) {
         if (half)
             emit(rm, [](uint32_t c) { return 2 * (c % 4); }, 1, [](uint32_t c) { return c < 4 ? 0u : 1024u; });
-        if (grouped) {
-            if (glu)
-                emit(rm, [](uint32_t c) { return c; }, 8, [](uint32_t c) { return 512 * (c / 4); }, rounds_n);
-            else
-                emit(rm, [&](uint32_t c) { return pair0 + 2 * c; }, 1, [&](uint32_t c) { return col0 + 512 * (c / 4); }, rounds_n);
-            continue;
-        }
         for (uint32_t rn = 0; rn < rounds_n; rn++) {
             if (glu)
                 emit(rm, [&](uint32_t c) { return 16 * rn + c; }, 8, [&](uint32_t c) { return ROUND_N * rn + 512 * (c / 4); });

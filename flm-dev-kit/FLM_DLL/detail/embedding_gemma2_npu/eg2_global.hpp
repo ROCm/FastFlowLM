@@ -58,18 +58,17 @@ inline void encode_k(uint8_t* kv, int t, const float* f) {
 /// [dh pair][key tile][V00 V01 V10 V11] (V0x: dh block 2 j, V1x: 2 j + 1; Vx0: keys 0-7 of the tile, Vx1: 8-15)
 template <typename F>
 inline void encode_vt(uint8_t* kv, int L_padded, int t0, F v) {
-    alignas(64) float c[16][8];   // 16 dh columns x 8 keys
+    __m512 c[8];   // dh columns 2 k, 2 k + 1 x 8 keys
     const float* rows[8];
     for (int j = 0; j < 8; j++) rows[j] = v(j);
     uint8_t* base = kv + (size_t)L_padded * ROW_BYTES;
     const size_t tb = (size_t)(t0 / 128) * 1024 + (size_t)((t0 % 128) / 16) * 4 + (t0 % 16) / 8;
     for (int d0 = 0; d0 < DH; d0 += 16) {
-        for (int j = 0; j < 8; j++)
-            for (int i = 0; i < 16; i++) c[i][j] = rows[j] ? rows[j][d0 + i] : 0.0f;
+        eg2_swa::transpose8x16(rows, d0, c);
         for (int i = 0; i < 16; i += 2) {
             const int d = d0 + i, db = d / 8;
             uint8_t* p = base + (tb + (size_t)(db / 2) * 32 + (size_t)(db % 2) * 2) * 72 + (d % 8) * 9;
-            eg2_swa::enc16(p, p + 9, _mm512_load_ps(&c[i][0]));
+            eg2_swa::enc16(p, p + 9, c[i / 2]);
         }
     }
 }

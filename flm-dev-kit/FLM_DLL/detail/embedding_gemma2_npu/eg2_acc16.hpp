@@ -3,7 +3,7 @@
 
 #pragma once
 /// \file eg2_acc16.hpp
-/// \brief host side of the embedding_gemma2 matmul (FLM_Xclbin/dequant_mm_bfp16_acc16_512x1024, MODEL_TYPE
+/// \brief host side of the embedding_gemma2 matmul (FLM_Xclbin/Embedding_Gemma2/mm_eg2, MODEL_TYPE
 ///        TEXT_W16_GEGLU: the engine's copy of the w16 part of its host/seq_gen.hpp, keep in sync): bfp16 weight
 ///        tiles retiled once at load from the package's bfp16 blocks, the x operand in bfp16 from DDR, bf16 partial
 ///        sums between 256-k slices.
@@ -15,6 +15,7 @@
 ///        columns 128 c .., memtile j returns rows 128 (j % 4) .. x columns 512 (j / 4) ..
 #include <cassert>
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
 #include <immintrin.h>
 #include <utility>
@@ -149,9 +150,9 @@ inline std::pair<bool, uint32_t> glu_row(uint32_t r) {
 ///   act 5 GEGLU, y = the Dout / 2 hidden channels gelu_tanh(gate) * up as bfp16 x in hid_bytes(rows, Dout / 2)
 ///   x_hid: x is such an act 5 output with Din channels (at x_offset)
 ///   x_din: the Din x was packed with (0: Din): x_offset then picks a k window of it (x_bytes(0, k0) = k0 / 8 * 72)
-/// Dout % 1024 == 512 runs a leading half round: core columns c and c + 4 compute the same 512 columns; for Dout
-/// 512 both write them to columns 0 .. (the same values twice), above it c + 4 writes columns 1024 .., which the
-/// next round overwrites.
+/// Dout % 1024 == 512 runs the first 512 columns in tall rounds: core columns c and c + 4 take the same weights
+/// and the rows of two row blocks (x of core columns 4-7 from the odd memtiles); an odd last row block runs on
+/// both halves (the same values written twice).
 /// mm_begin / mm_body ... / mm_end: several matmuls of one Din and act in one sequence (the rounds keep alternating
 /// their BD sets across the bodies); gen_mm is one of them.
 inline void mm_begin(npu_sequence* seq, const uint32_t Din, const int act) {
@@ -175,7 +176,7 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     const bool glu = act == 5, half = Dout % ROUND_N == 512;
     assert(rows % ROUND_M == 0 && Din % K_SLICE == 0 && (act == 0 || act == 2 || act == 5));
-    assert(Dout % ROUND_N == 0 || (half && !glu && (Dout == 512 || Dout >= 3 * 512)));
+    assert(Dout % ROUND_N == 0 || (half && !glu));
     assert(!x_hid || Din / K_SLICE <= 64);   // the slices are the x BD's repeat count
     assert(x_din == 0 || (!x_hid && x_din >= Din && x_din % 16 == 0));
     if (y_pitch == 0) y_pitch = Dout;
@@ -186,12 +187,14 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
     const uint32_t x_row8_words = (x_din ? x_din : Din) / 8 * TILE_BYTES / 4;
 
     // one round: per column c the weights of core column c (the 128-row group of pair `pair(c)`) and the y of
-    // memtile c (rows 128 (c % 4) .., 512 columns from `col(c)`); reps > 1 (grouped): the n rounds of row block rm
-    // in one BD set (x repeats; weights and y step one round per repeat)
-    auto emit = [&](uint32_t rm, auto pair, auto col, uint32_t reps = 1) {
+    // memtile c (rows 128 (c % 4) .. of row block rm_lo for c < 4, rm_hi above, 512 columns from `col(c)`);
+    // reps > 1 (grouped): the n rounds of one row block in one BD set (x repeats; weights and y step one round per
+    // repeat)
+    auto emit = [&](uint32_t rm_lo, uint32_t rm_hi, auto pair, auto col, uint32_t reps = 1) {
         const uint32_t bd_offset = (round % 2) * 8;
         const npu_bd_id y_bd = npu_bd_id(0 + bd_offset), x_bd = npu_bd_id(1 + bd_offset), w_bd = npu_bd_id(2 + bd_offset);
         for (uint32_t c = 0; c < 8; c++) {
+            const uint32_t rm = c < 4 ? rm_lo : rm_hi;
             const uint32_t p = pair(c), group = glu ? 8 * (p / 16) + p % 16 : p / 2;
             const uint32_t w_word = (uint32_t)(w_offset / 4) + group * slices * slice_words;
             seq->npu_dma_memcpy_nd(4, 2, MM2S, IT[c], w_bd, it_channel_1,
@@ -210,16 +213,17 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
                     {0, 0, 0, y_elem}, {reps, 1, 128, 512}, {ROUND_N, 0, y_pitch, 1}, -1, 0, true);
             }
         }
-        for (uint32_t i = 0; i < 4; i++) {
-            // core row i: 16 row groups of 8 x [k slice][group][32 tiles]
+        for (uint32_t i = 0; i < 8; i++) {
+            // core row i / 2 from shim i (even: its columns 0-3, odd: 4-7): 16 row groups of 8 x [k slice][group][32 tiles]
+            const uint32_t rm = i % 2 ? rm_hi : rm_lo;
             if (x_hid) {
                 // per k slice the region of the core row's 128 rows: per group the 4 quarters' 8 tiles
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (4 * rm + i) * slices * (HID_REGION_BYTES / 4);
-                seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (4 * rm + i / 2) * slices * (HID_REGION_BYTES / 4);
+                seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[i], x_bd, it_channel_0,
                     {0, 0, 0, x_word}, {slices, 16, 4, 8 * TILE_BYTES / 4}, {HID_REGION_BYTES / 4, 512, 8192, 1});
             } else {
-                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 16 * i) * x_row8_words;
-                seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[2 * i], x_bd, it_channel_0,
+                const uint32_t x_word = (uint32_t)(x_offset / 4) + (64 * rm + 16 * (i / 2)) * x_row8_words;
+                seq->npu_dma_memcpy_nd(4, 1, MM2S, IT[i], x_bd, it_channel_0,
                     {0, 0, 0, x_word}, {reps, slices, 16, 32 * TILE_BYTES / 4}, {0, 32 * TILE_BYTES / 4, x_row8_words, 1});
             }
         }
@@ -230,24 +234,25 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
     };
 
     const uint32_t rounds_m = rows / ROUND_M, rounds_n = Dout / ROUND_N;
-    const uint32_t col0 = half ? 512 : 0, pair0 = half ? 8 : 0, dup = Dout == 512 ? 0u : 1024u;
+    const uint32_t col0 = half ? 512 : 0, pair0 = half ? 8 : 0;
     // the weights' repeat stride is a 20-bit BD step
     const bool grouped = group_rounds && !x_hid && rounds_n > 1 && rounds_n < 64 && 8ull * slices * slice_words < (1u << 20);
+    if (half)
+        for (uint32_t rm = 0; rm < rounds_m; rm += 2)
+            emit(rm, std::min(rm + 1, rounds_m - 1), [](uint32_t c) { return 2 * (c % 4); }, [](uint32_t) { return 0u; });
     for (uint32_t rm = 0; rm < rounds_m; rm++) {
-        if (half)
-            emit(rm, [](uint32_t c) { return 2 * (c % 4); }, [dup](uint32_t c) { return c < 4 ? 0u : dup; });
         if (grouped) {
             if (glu)
-                emit(rm, [](uint32_t c) { return c; }, [](uint32_t c) { return 512 * (c / 4); }, rounds_n);
+                emit(rm, rm, [](uint32_t c) { return c; }, [](uint32_t c) { return 512 * (c / 4); }, rounds_n);
             else
-                emit(rm, [&](uint32_t c) { return pair0 + 2 * c; }, [&](uint32_t c) { return col0 + 512 * (c / 4); }, rounds_n);
+                emit(rm, rm, [&](uint32_t c) { return pair0 + 2 * c; }, [&](uint32_t c) { return col0 + 512 * (c / 4); }, rounds_n);
             continue;
         }
         for (uint32_t rn = 0; rn < rounds_n; rn++) {
             if (glu)
-                emit(rm, [&](uint32_t c) { return 16 * rn + c; }, [&](uint32_t c) { return ROUND_N * rn + 512 * (c / 4); });
+                emit(rm, rm, [&](uint32_t c) { return 16 * rn + c; }, [&](uint32_t c) { return ROUND_N * rn + 512 * (c / 4); });
             else
-                emit(rm, [&](uint32_t c) { return pair0 + 16 * rn + 2 * c; },
+                emit(rm, rm, [&](uint32_t c) { return pair0 + 16 * rn + 2 * c; },
                      [&](uint32_t c) { return col0 + ROUND_N * rn + 512 * (c / 4); });
         }
     }

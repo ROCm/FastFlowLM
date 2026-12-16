@@ -99,7 +99,7 @@ struct embedding_gemma2_npu::Impl {
     std::vector<float> X;               // residual fp32 [rows][512]
     std::vector<uint16_t> H;            // bf16 [rows][2048]: the next matmul's x before packing
     std::vector<float> Q, K, V;         // [n][heads][dh]
-    std::vector<float> P;               // per-layer inputs [n][L][512]
+    std::vector<uint16_t> P;            // per-layer inputs, bf16 [L][n][512]
     std::vector<uint16_t> QB, VT;       // attention staging: Q rows, V^T rows (bf16)
     bool host_attn = false;
 
@@ -416,7 +416,7 @@ struct embedding_gemma2_npu::Impl {
         #pragma omp parallel num_threads(nt)
         {
             std::vector<uint16_t> t;
-            #pragma omp for schedule(static)
+            #pragma omp for schedule(guided)
             for (int g = (int)r0 / 8; g < (int)r1 / 8; g++) {
                 const uint16_t* s = src + (size_t)8 * g * Din;
                 if (8 * (uint32_t)g + 8 > re) {   // the group with the last real rows, or a padding one
@@ -492,7 +492,7 @@ struct embedding_gemma2_npu::Impl {
     /// H = bf16(w * norm(X)) (w nullptr: X as it is) of the real rows r0 .. re, then the x of Din 512 of rows
     /// r0 .. r1 into xp
     void norm_pack(uint32_t r0, uint32_t re, uint32_t r1, const std::vector<float>* w, int nt) {
-        #pragma omp parallel for num_threads(nt) schedule(static)
+        #pragma omp parallel for num_threads(nt) schedule(guided)
         for (int r = (int)r0; r < (int)re; r++) {
             uint16_t* h = &H[(size_t)r * D];
             const float* x = &X[(size_t)r * D];
@@ -502,6 +502,56 @@ struct embedding_gemma2_npu::Impl {
         pack(xp, r0, re, r1, D, nt);
     }
 
+    /// one pass per 8-row group, X and the x tiles staying in cache: for the real rows r0 .. re, X += w_add norm(y)
+    /// (y nullptr: none; y bf16 [row][D]) times `scale`, then the x of Din 512 of bf16(w norm(X)) (w nullptr: X as it
+    /// is) into xp; rows re .. r1 zero
+    void fused_pack(uint32_t r0, uint32_t re, uint32_t r1, const uint16_t* y, const float* w_add, float scale,
+                    const float* w, int nt) {
+        #pragma omp parallel num_threads(nt)
+        {
+            alignas(64) uint16_t t[8 * D];
+            const __m512 s = _mm512_set1_ps(scale);
+            #pragma omp for schedule(guided)
+            for (int g = (int)r0 / 8; g < (int)r1 / 8; g++) {
+                for (uint32_t j = 0; j < 8; j++) {
+                    const uint32_t r = 8 * (uint32_t)g + j;
+                    uint16_t* h = t + j * D;
+                    if (r >= re) { std::memset(h, 0, D * 2); continue; }
+                    float* x = &X[(size_t)r * D];
+                    if (y) add_norm_bf(x, y + (size_t)r * D, w_add, D, eps);
+                    if (scale != 1.0f)
+                        for (uint32_t i = 0; i < D; i += 16) _mm512_storeu_ps(x + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), s));
+                    if (w) norm_f32_to_bf(h, x, w, D, eps);
+                    else for (uint32_t i = 0; i < D; i += 16) st_bf(h + i, _mm512_loadu_ps(x + i));
+                }
+                eg2_acc16::pack_group(xp.data() + eg2_acc16::x_bytes(8 * (size_t)g, D), t, D, D);
+            }
+        }
+        xp.sync_range_to_device_exact(eg2_acc16::x_bytes(r0, D), eg2_acc16::x_bytes(r1 - r0, D));
+    }
+
+    /// the per-layer input product of layer l, gate (bf16 [row][DP]) x P, packed per 8-row group as the x of DP into
+    /// xp; rows re .. r1 zero
+    void ple_pack(uint32_t l, uint32_t n, uint32_t r0, uint32_t re, uint32_t r1, const uint16_t* gate, int nt) {
+        #pragma omp parallel num_threads(nt)
+        {
+            alignas(64) uint16_t t[8 * DP];
+            #pragma omp for schedule(guided)
+            for (int g = (int)r0 / 8; g < (int)r1 / 8; g++) {
+                for (uint32_t j = 0; j < 8; j++) {
+                    const uint32_t r = 8 * (uint32_t)g + j;
+                    uint16_t* h = t + j * DP;
+                    if (r >= re) { std::memset(h, 0, DP * 2); continue; }
+                    const uint16_t* a = gate + (size_t)r * DP;
+                    const uint16_t* p = &P[((size_t)l * n + r) * DP];
+                    for (uint32_t i = 0; i < DP; i += 16) st_bf(h + i, _mm512_mul_ps(ld_bf(a + i), ld_bf(p + i)));
+                }
+                eg2_acc16::pack_group(xp.data() + eg2_acc16::x_bytes(8 * (size_t)g, DP), t, DP, DP);
+            }
+        }
+        xp.sync_range_to_device_exact(eg2_acc16::x_bytes(r0, DP), eg2_acc16::x_bytes(r1 - r0, DP));
+    }
+
     /// the attention of one layer on the NPU: Q / K / V (fp32, after norm + RoPE) -> H [n][NH dh] bf16
     void npu_attention(bool global, uint32_t n, uint32_t Rp, int nt) {
         using namespace eg2_acc16;
@@ -509,7 +559,7 @@ struct embedding_gemma2_npu::Impl {
         const uint32_t nb = Rp / QB_ROWS, qrows = NH * Rp;
         // Q as x: global row h Rp + i; sliding row ((g nb + b) 2 + hh) 512 + q for query 512 b + q, head 2 g + hh
         QB.resize((size_t)qrows * dh);
-        #pragma omp parallel for num_threads(nt) schedule(static)
+        #pragma omp parallel for num_threads(nt) schedule(guided)
         for (int r = 0; r < (int)qrows; r++) {
             uint32_t h, i;
             if (global) {
@@ -525,7 +575,7 @@ struct embedding_gemma2_npu::Impl {
             const float* src = &Q[(size_t)i * DQ + h * dh];
             for (uint32_t k = 0; k < dh; k += 16) st_bf(d + k, _mm512_loadu_ps(src + k));
         }
-        #pragma omp parallel for num_threads(nt) schedule(static)
+        #pragma omp parallel for num_threads(nt) schedule(guided)
         for (int g8 = 0; g8 < (int)qrows / 8; g8++) pack_group(xq.data() + x_bytes((size_t)8 * g8, dh), &QB[(size_t)8 * g8 * dh], dh, dh);
         xq.sync_range_to_device_exact(0, x_bytes(qrows, dh));
         T.tick("att_pack_q");
@@ -536,7 +586,7 @@ struct embedding_gemma2_npu::Impl {
         #pragma omp parallel num_threads(nt)
         {
             std::vector<uint16_t> t(dh);
-            #pragma omp for schedule(static)
+            #pragma omp for schedule(guided)
             for (int gc = 0; gc < (int)(nkv * kcols); gc++) {
                 const uint32_t g = gc / kcols, c = gc % kcols;
                 const int64_t j = (int64_t)c - shift;
@@ -553,14 +603,14 @@ struct embedding_gemma2_npu::Impl {
         wk.sync_range_to_device_exact(0, nkv * kbytes);
         T.tick("att_pack_k");
         VT.resize((size_t)nkv * dh * kcols);
-        #pragma omp parallel for num_threads(nt) schedule(static)
+        #pragma omp parallel for num_threads(nt) schedule(guided)
         for (int row = 0; row < (int)(nkv * dh); row++) {
             uint16_t* t = &VT[(size_t)row * kcols];
             std::fill(t, t + shift, (uint16_t)0);
             std::fill(t + shift + n, t + kcols, (uint16_t)0);
         }
         transpose(&VT[shift], kcols, V.data(), DK, (int)n, (int)DK, f2bf, nt);
-        #pragma omp parallel for num_threads(nt) schedule(static)
+        #pragma omp parallel for num_threads(nt) schedule(guided)
         for (int g8 = 0; g8 < (int)(nkv * dh / 8); g8++)
             pack_group(xv.data() + x_bytes((size_t)8 * g8, kcols), &VT[(size_t)8 * g8 * kcols], kcols, kcols);
         xv.sync_range_to_device_exact(0, x_bytes(nkv * dh, kcols));
@@ -577,7 +627,7 @@ struct embedding_gemma2_npu::Impl {
                 {
                     std::vector<float> f(Rp);
                     std::vector<uint16_t> pr(Rp);
-                    #pragma omp for schedule(static)
+                    #pragma omp for schedule(guided)
                     for (int r = 0; r < (int)len; r++) {
                         if ((c0 + r) % Rp >= n) std::fill(pr.begin(), pr.end(), (uint16_t)0);
                         else softmax_row(pr.data(), u16p(ys.data()) + (size_t)r * Rp, 0, (int)n, (int)Rp, f.data());
@@ -609,7 +659,7 @@ struct embedding_gemma2_npu::Impl {
             {
                 std::vector<float> f(KWIN);
                 std::vector<uint16_t> pr(KWIN);
-                #pragma omp for schedule(static)
+                #pragma omp for schedule(guided)
                 for (int t = 0; t < (int)((b1 - b0) * NH * QB_ROWS); t++) {
                     const uint32_t bl = t / (NH * QB_ROWS), rr = t % (NH * QB_ROWS), q = rr % QB_ROWS;
                     const int64_t base = (int64_t)QB_ROWS * (b0 + bl) - WINDOW;   // key of window column 0
@@ -668,7 +718,7 @@ struct embedding_gemma2_npu::Impl {
         for (const eg2_embed_span& e : spans)
             for (int p = 0; p < e.rows; p++) media[e.pos + p] = e.data + (size_t)p * D;
         const float scale = std::sqrt((float)D);
-        #pragma omp parallel for num_threads(nt) schedule(static)
+        #pragma omp parallel for num_threads(nt) schedule(guided)
         for (int r = 0; r < n; r++) {
             float* x = &X[(size_t)r * D];
             if (media[r]) { std::memcpy(x, media[r], D * sizeof(float)); continue; }
@@ -686,11 +736,11 @@ struct embedding_gemma2_npu::Impl {
             mm_run(mm_app(MM_PLE_MODEL, Rp, c), y_wide, xp, w_ple);
             y_wide.sync_range_from_device_exact(0, (size_t)n * PLE_CALL * 2);
             const uint32_t per = PLE_CALL / DP;
-            #pragma omp parallel for num_threads(nt) schedule(static)
+            #pragma omp parallel for num_threads(nt) schedule(guided)
             for (int r = 0; r < n; r++)
                 for (uint32_t j = 0; j < per; j++)
-                    norm_bf_to_f32(&P[((size_t)r * L + c * per + j) * DP], u16p(y_wide.data()) + (size_t)r * PLE_CALL + j * DP,
-                                   ple_scale, ple_norm.data(), DP, eps);
+                    norm_bf_to_bf(&P[((size_t)(c * per + j) * n + r) * DP], u16p(y_wide.data()) + (size_t)r * PLE_CALL + j * DP,
+                                  ple_scale, ple_norm.data(), DP, eps);
         }
         T.tick("ple_model");
 
@@ -715,12 +765,6 @@ struct embedding_gemma2_npu::Impl {
                 npu(c);
             }
         };
-        auto add_norm_rows = [&](uint32_t r0, uint32_t re, const std::vector<float>& w) {
-            y_d.sync_range_from_device_exact((size_t)r0 * D * 2, (size_t)(re - r0) * D * 2);
-            #pragma omp parallel for num_threads(nt) schedule(static)
-            for (int r = (int)r0; r < (int)re; r++)
-                add_norm_bf(&X[(size_t)r * D], u16p(y_d.data()) + (size_t)r * D, w.data(), D, eps);
-        };
 
         for (uint32_t l = 0; l <= L; l++) {
             // the tail of layer l - 1 (its per-layer input added, times the layer scalar), the head of layer l (the
@@ -728,17 +772,21 @@ struct embedding_gemma2_npu::Impl {
             layer* Y = l < L ? &layers[l] : nullptr;
             const layer* Z = l > 0 ? &layers[l - 1] : nullptr;
             stage([&](uint32_t r0, uint32_t re, uint32_t r1) {
-                if (Z) {
+                if (Z && Y) {
+                    y_d.sync_range_from_device_exact((size_t)r0 * D * 2, (size_t)(re - r0) * D * 2);
+                    fused_pack(r0, re, r1, u16p(y_d.data()), Z->post_ple_norm.data(), Z->scalar, Y->in_norm.data(), nt);
+                } else if (Z) {
                     y_d.sync_range_from_device_exact((size_t)r0 * D * 2, (size_t)(re - r0) * D * 2);
                     const __m512 s = _mm512_set1_ps(Z->scalar);
-                    #pragma omp parallel for num_threads(nt) schedule(static)
+                    #pragma omp parallel for num_threads(nt) schedule(guided)
                     for (int r = (int)r0; r < (int)re; r++) {
                         float* x = &X[(size_t)r * D];
                         add_norm_bf(x, u16p(y_d.data()) + (size_t)r * D, Z->post_ple_norm.data(), D, eps);
                         for (uint32_t i = 0; i < D; i += 16) _mm512_storeu_ps(x + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), s));
                     }
+                } else {
+                    fused_pack(r0, re, r1, nullptr, nullptr, 1.0f, Y->in_norm.data(), nt);
                 }
-                if (Y) norm_pack(r0, re, r1, &Y->in_norm, nt);
             }, [&](size_t c) { if (Y) launch(c, Y->global ? MM_QKV_G : MM_QKV_S, y_wide, xp, Y->w_qkv); });
             if (Z) keep();
             if (!Y) break;
@@ -765,7 +813,7 @@ struct embedding_gemma2_npu::Impl {
                     #pragma omp parallel num_threads(nt)
                     {
                         std::vector<float> f(dh), v((size_t)8 * DK);
-                        #pragma omp for schedule(static)
+                        #pragma omp for schedule(guided)
                         for (int g = (int)r0 / 8; g < (int)std::min<uint32_t>(r1, (uint32_t)Lp) / 8; g++) {
                             for (int j = 0; j < 8; j++) {
                                 const int r = g * 8 + j;
@@ -800,7 +848,7 @@ struct embedding_gemma2_npu::Impl {
                     #pragma omp parallel num_threads(nt)
                     {
                         std::vector<float> f(dh), v((size_t)8 * DK);
-                        #pragma omp for schedule(static)
+                        #pragma omp for schedule(guided)
                         for (int g = (int)r0 / 8; g < (int)std::min<uint32_t>(r1, (uint32_t)Lp) / 8; g++) {
                             for (int j = 0; j < 8; j++) {
                                 const int r = g * 8 + j;
@@ -826,7 +874,7 @@ struct embedding_gemma2_npu::Impl {
                         }
                     }
                 } else {
-                    #pragma omp parallel for num_threads(nt) schedule(static)
+                    #pragma omp parallel for num_threads(nt) schedule(guided)
                     for (int r = (int)r0; r < (int)re; r++) {
                         const uint16_t* y = u16p(y_wide.data()) + (size_t)r * W;
                         const float* cs = &rt.cs[(size_t)r * dh / 2];
@@ -859,28 +907,21 @@ struct embedding_gemma2_npu::Impl {
                   [&](size_t c) { launch(c, Y->global ? MM_O_G : MM_O_S, y_d, xo, Y->w_o); });
             T.tick("o");
             stage([&](uint32_t r0, uint32_t re, uint32_t r1) {
-                add_norm_rows(r0, re, Y->post_attn_norm);
-                norm_pack(r0, re, r1, &Y->pre_ff_norm, nt);
+                y_d.sync_range_from_device_exact((size_t)r0 * D * 2, (size_t)(re - r0) * D * 2);
+                fused_pack(r0, re, r1, u16p(y_d.data()), Y->post_attn_norm.data(), 1.0f, Y->pre_ff_norm.data(), nt);
             }, [&](size_t c) {
                 launch(c, MM_GLU, hid, xp, Y->w_glu);
                 launch(c, MM_DOWN, y_d, hid, Y->w_down);
             });
             T.tick("mlp");
             stage([&](uint32_t r0, uint32_t re, uint32_t r1) {
-                add_norm_rows(r0, re, Y->post_ff_norm);
-                norm_pack(r0, re, r1, nullptr, nt);
+                y_d.sync_range_from_device_exact((size_t)r0 * D * 2, (size_t)(re - r0) * D * 2);
+                fused_pack(r0, re, r1, u16p(y_d.data()), Y->post_ff_norm.data(), 1.0f, nullptr, nt);
             }, [&](size_t c) { launch(c, MM_PLE_GATE, y_d, xp, Y->w_gate); });
             T.tick("ple_gate");
             stage([&](uint32_t r0, uint32_t re, uint32_t r1) {
                 y_d.sync_range_from_device_exact((size_t)r0 * DP * 2, (size_t)(re - r0) * DP * 2);
-                #pragma omp parallel for num_threads(nt) schedule(static)
-                for (int r = (int)r0; r < (int)re; r++) {
-                    const uint16_t* g = u16p(y_d.data()) + (size_t)r * DP;
-                    const float* p = &P[((size_t)r * L + l) * DP];
-                    uint16_t* h = &H[(size_t)r * DP];
-                    for (uint32_t i = 0; i < DP; i += 16) st_bf(h + i, _mm512_mul_ps(ld_bf(g + i), _mm512_loadu_ps(p + i)));
-                }
-                pack(xp, r0, re, r1, DP, nt);
+                ple_pack(l, (uint32_t)n, r0, re, r1, u16p(y_d.data()), nt);
             }, [&](size_t c) { launch(c, MM_PLE_PROJ, y_d, xp, Y->w_proj); });
             T.tick("ple_proj");
         }
