@@ -10,7 +10,9 @@
 // and the Gemma 4 sliding attention sequence (FLM_DLL gemma4_moe_prefill_attention.cpp);
 // only their RTP part changed.
 #pragma once
+#include <array>
 #include <set>
+#include <stdexcept>
 #include <tuple>
 #include "npu_utils/npu_utils.hpp"
 #include "weights_desc.hpp"        // dequant_mm_bfp16_rtm2_glu_512x512x512/host: get_quantization_byte_size
@@ -181,17 +183,34 @@ constexpr uint32_t MT_X_LOCKS[] = {0, 1, 2, 3, 4}, MT_X_LOCK_INIT[] = {2, 0, 0, 
 constexpr uint32_t MT_Y_LOCKS[] = {5, 6, 7, 8},    MT_Y_LOCK_INIT[] = {4, 4, 0, 0};
 // GLU: a core sends 32 columns per row instead of 64 (y S2MM D2 wrap 8 -> 4 tiles,
 // y MM2S D0 wrap 32 -> 16 words, lengths halve)
-enum rtm_y_mode : uint32_t { RTM_Y_PLAIN = 0, RTM_Y_GLU = 1, RTM_Y_RESTORE = 2 };
+// RTM_Y_GLU_XB: the GLU output as bfp16 A tiles (DQ_ACT_YB): a core sends m / 8 chunks of 4
+// tiles x 72 B (8 rows x 8 channels each), which its region keeps as [m / 16 groups][4 tiles]
+// [2 m8 halves][72 B]; the MM2S reads a group's 4 regions in turn: [32 channels = 4 regions x
+// 4 tiles = 16 k8][16 rows][9 B], half of an XB 16-row tile. RTM_Y_RESTORE_XB puts back every
+// dimension word too.
+enum rtm_y_mode : uint32_t { RTM_Y_PLAIN = 0, RTM_Y_GLU = 1, RTM_Y_RESTORE = 2, RTM_Y_GLU_XB = 3, RTM_Y_RESTORE_XB = 4 };
 constexpr uint32_t MT_Y_S2MM_D2_PLAIN = (8u << 17) | 3u, MT_Y_S2MM_D2_GLU = (4u << 17) | 3u;   // word 4
 constexpr uint32_t MT_Y_MM2S_D0_PLAIN = 32u << 17,       MT_Y_MM2S_D0_GLU = 16u << 17;          // word 2
+constexpr uint32_t MT_Y_S2MM_XB[4] = {18u << 17, (4u << 17) | 35u, (2u << 17) | 17u, 143u};   // words 2-5
+// XB (x as bfp16 A tiles, see gen_dq_run): the memtile x BDs move m / 16 groups of 4608 B
+// per k slice as they come (no re-tiling: dims off); RTM_X_BF16 puts the switch's back
+enum rtm_x_mode : uint32_t { RTM_X_KEEP = 0, RTM_X_XB = 1, RTM_X_BF16 = 2 };
+
+/// @brief the words the switch loads into the dq BD at (col, row, offset)
+inline const std::vector<uint32_t>& dq_bd_words(uint32_t col, uint32_t row, uint32_t offset) {
+    for (const reg_block& b : op_dq.bds)
+        if (b.row == row && b.col == col && b.offset == offset) return b.words;
+    throw std::logic_error("overlay: no dq BD there");
+}
 
 /// @brief put the memtile x / y paths on m rows per core row (m = 128, RTM_Y_RESTORE:
 ///        back to what the switch loads). Reset the channels, put their locks back
 ///        (writing the maximum first grants an acquire still pending), rewrite the
-///        lengths, start the chains again.
-inline void rtm_rearm(npu_sequence* seq, uint32_t m, uint32_t ymode = RTM_Y_PLAIN) {
+///        lengths, start the chains again. The engine's copy
+///        (FLM_DLL gemma4_moe_prefill_overlay.cpp) merges BD writes in batched runs.
+inline void rtm_rearm(npu_sequence* seq, uint32_t m, uint32_t ymode = RTM_Y_PLAIN, uint32_t xmode = RTM_X_KEEP) {
     auto bd_word = [](uint32_t bd, uint32_t word) { return MT_BD_BASE + MT_BD_STRIDE * bd + 4 * word; };
-    const bool glu = ymode == RTM_Y_GLU;
+    const bool glu = ymode == RTM_Y_GLU, yxb = ymode == RTM_Y_GLU_XB;
     for (uint32_t col = 0; col < (uint32_t)COLS; col++) {
         const npu_tiles mt = get_tile(1, col);
         const bool has_x = (col % 2) == 0;     // the x of core row r enters through memtile 2r
@@ -206,22 +225,127 @@ inline void rtm_rearm(npu_sequence* seq, uint32_t m, uint32_t ymode = RTM_Y_PLAI
             seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], 63);
             seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], MT_Y_LOCK_INIT[i]);
         }
-        if (has_x) {
-            for (uint32_t bd : MT_X_S2MM) seq->rtp_write(mt, bd_word(bd, 0), m * 128);
-            for (uint32_t bd : MT_X_MM2S) seq->rtp_write(mt, bd_word(bd, 0), m * 128);
+        // the BDs: the switch's words but those the mode sets (the words of any other mode put back)
+        auto bd = [&](uint32_t id) {
+            const std::vector<uint32_t>& sw = dq_bd_words(col, 1, bd_word(id, 0));
+            assert(sw.size() == 8);
+            std::array<uint32_t, 8> w;
+            std::copy(sw.begin(), sw.end(), w.begin());
+            return w;
+        };
+        auto put = [&](uint32_t id, const std::array<uint32_t, 8>& w, uint32_t mask) {
+            for (uint32_t k = 0; k < 8; k++)
+                if (mask >> k & 1) seq->rtp_write(mt, bd_word(id, k), w[k]);
+        };
+        if (has_x)
+            for (uint32_t id : {MT_X_S2MM[0], MT_X_S2MM[1], MT_X_MM2S[0], MT_X_MM2S[1]}) {
+                std::array<uint32_t, 8> w = bd(id);   // RTM_X_KEEP: bf16 x, as RTM_X_BF16
+                w[0] = xmode == RTM_X_XB ? m * 72 : m * 128;
+                if (xmode == RTM_X_XB) w[2] = w[3] = w[4] = w[5] = 0;
+                put(id, w, xmode == RTM_X_KEEP ? 0x01 : 0xFF);
+            }
+        for (uint32_t id : MT_Y_S2MM) {
+            std::array<uint32_t, 8> w = bd(id);
+            if (yxb) {
+                w[0] = m * 9;
+                for (uint32_t k = 2; k <= 5; k++) w[k] = MT_Y_S2MM_XB[k - 2];
+            } else if (ymode == RTM_Y_RESTORE_XB) {
+                w[0] = m * 32;
+            } else {
+                w[0] = glu ? m * 16 : m * 32;
+                if (ymode != RTM_Y_PLAIN) w[4] = glu ? MT_Y_S2MM_D2_GLU : MT_Y_S2MM_D2_PLAIN;
+            }
+            put(id, w, yxb || ymode == RTM_Y_RESTORE_XB ? 0x3D : ymode != RTM_Y_PLAIN ? 0x11 : 0x01);
         }
-        for (uint32_t bd : MT_Y_S2MM) {
-            seq->rtp_write(mt, bd_word(bd, 0), glu ? m * 16 : m * 32);
-            if (ymode != RTM_Y_PLAIN) seq->rtp_write(mt, bd_word(bd, 4), glu ? MT_Y_S2MM_D2_GLU : MT_Y_S2MM_D2_PLAIN);
-        }
-        for (uint32_t bd : MT_Y_MM2S) {
-            seq->rtp_write(mt, bd_word(bd, 0), glu ? m * 64 : m * 128);
-            if (ymode != RTM_Y_PLAIN) seq->rtp_write(mt, bd_word(bd, 2), glu ? MT_Y_MM2S_D0_GLU : MT_Y_MM2S_D0_PLAIN);
-            seq->rtp_write(mt, bd_word(bd, 4), (m << 17) | 0x1F);
+        for (uint32_t id : MT_Y_MM2S) {
+            std::array<uint32_t, 8> w = bd(id);
+            if (yxb) {
+                w[0] = m * 36;
+                w[2] = 144u << 17;
+                w[4] = ((m / 16) << 17) | 143u;
+            } else {
+                w[0] = glu ? m * 64 : m * 128;
+                if (glu || ymode == RTM_Y_RESTORE) w[2] = glu ? MT_Y_MM2S_D0_GLU : MT_Y_MM2S_D0_PLAIN;
+                w[4] = (m << 17) | 0x1F;
+            }
+            put(id, w, ymode != RTM_Y_PLAIN ? 0x15 : 0x11);
         }
         if (has_x) for (auto& c : MT_X_CH) { seq->rtp_write(mt, c.ctrl, 0); seq->rtp_write(mt, c.ctrl + 4, c.start_bd); }
         for (auto& c : MT_Y_CH) { seq->rtp_write(mt, c.ctrl, 0); seq->rtp_write(mt, c.ctrl + 4, c.start_bd); }
     }
+}
+
+// ---- XB: x as bfp16 A tiles, converted on the host (host.cpp to_xb, the engine's to_bfp16) --
+// The core reads a 4608 B group (16 rows x 256 k, convert_x_chunk's output) in place from its
+// DMA buffer: its x S2MM chain then fills two 4608 B buffers from XB_X_BELOW bytes under x0
+// (the top of the core's stack, which the dq call chain stays below) to y_acc instead of the
+// switch's two bf16 slabs. The parity of the buffer a call starts on goes from call to call in
+// RTP word 12 (zeroed with each dispatch). An XB x buffer holds [Din / 256 k slices]
+// [covered / 16 row tiles][32 k8][16 rows][exponent, 8 int8 mantissas].
+constexpr uint32_t DQ_ACT_XB = 0x100;                  // RTP act bit: x arrives as bfp16 A tiles
+constexpr uint32_t DQ_ACT_YB = 0x200;                  // RTP act bit: the GLU output leaves as bfp16 A tiles
+constexpr int RTP_DQ_XB_PAR = 12;
+constexpr uint32_t XB_GROUP_BYTES = 4608;
+constexpr uint32_t XB_X_BELOW = 2 * XB_GROUP_BYTES - 8192;   // kernel/dq/dequant_mm_bfp16.h
+constexpr uint32_t CORE_X_BD[2] = {0x1D000, 0x1D020}, CORE_X_CTRL = 0x1DE00;
+constexpr uint32_t CORE_X_LOCK_PROD = 0x1F000, CORE_X_LOCK_CONS = 0x1F010, CORE_X_LOCK_INIT = 2;
+constexpr uint32_t CORE_Y_CTRL = 0x1DE10, CORE_Y_LOCK_PROD = 0x1F040, CORE_Y_LOCK_CONS = 0x1F050, CORE_Y_LOCK_INIT = 2;
+constexpr uint32_t CORE_BD_BASE = 0x1D000, CORE_BD_STRIDE = 0x20;
+
+/// @brief every dq core's x chain on the XB buffers (xb) or back to the switch's; only
+///        while the cores are parked between runs (the channel idle)
+inline void xb_core_x(npu_sequence* seq, bool xb) {
+    for (uint32_t col = 0; col < (uint32_t)COLS; col++)
+        for (uint32_t row = 2; row < 2 + (uint32_t)ROWS; row++) {
+            const chain_start* st = nullptr;
+            for (const chain_start& c : op_dq.starts)
+                if (c.row == row && c.col == col && c.ctrl_offset == CORE_X_CTRL) st = &c;
+            if (!st) throw std::logic_error("overlay: no dq core x chain");
+            const npu_tiles t = get_tile(row, col);
+            seq->rtp_write(t, CORE_X_CTRL, DMA_CTRL_RESET);
+            seq->rtp_write(t, CORE_X_CTRL, 0);
+            const uint32_t x0 = dq_bd_words(col, row, CORE_X_BD[0])[0] >> 14;
+            if (x0 < XB_X_BELOW / 4) throw std::logic_error("overlay: dq core x0 below the XB buffers");
+            const uint32_t base = x0 - XB_X_BELOW / 4;
+            for (uint32_t i = 0; i < 2; i++) {
+                std::vector<uint32_t> w = dq_bd_words(col, row, CORE_X_BD[i]);
+                if (xb) {
+                    w[0] = ((base + i * XB_GROUP_BYTES / 4) << 14) | (XB_GROUP_BYTES / 4);
+                    w[2] = w[3] = 0;
+                }
+                for (uint32_t k = 0; k < 4; k++) seq->rtp_write(t, CORE_X_BD[i] + 4 * k, w[k]);
+            }
+            seq->rtp_write(t, CORE_X_LOCK_PROD, CORE_X_LOCK_INIT);
+            seq->rtp_write(t, CORE_X_LOCK_CONS, 0);
+            seq->rtp_write(t, st->queue_offset, st->queue_value);
+            seq->rtp_write(t, CORE_X_CTRL, st->ctrl_value);
+        }
+}
+
+/// @brief every dq core's y chain (MM2S0: a BD pair from its start BD, the switch's 128
+///        words each) on 72 words (yxb: a GLU chunk as 4 bfp16 tiles) or back; only while
+///        the cores are parked between runs (the channel idle, both y buffers free)
+inline void xb_core_y(npu_sequence* seq, bool yxb) {
+    for (uint32_t col = 0; col < (uint32_t)COLS; col++)
+        for (uint32_t row = 2; row < 2 + (uint32_t)ROWS; row++) {
+            const chain_start* st = nullptr;
+            for (const chain_start& c : op_dq.starts)
+                if (c.row == row && c.col == col && c.ctrl_offset == CORE_Y_CTRL) st = &c;
+            if (!st) throw std::logic_error("overlay: no dq core y chain");
+            const npu_tiles t = get_tile(row, col);
+            seq->rtp_write(t, CORE_Y_CTRL, DMA_CTRL_RESET);
+            seq->rtp_write(t, CORE_Y_CTRL, 0);
+            const uint32_t first = st->queue_value & 0xF;
+            for (uint32_t bd : {first, first + 1}) {
+                const uint32_t w0 = dq_bd_words(col, row, CORE_BD_BASE + CORE_BD_STRIDE * bd)[0];
+                if ((w0 & 0x3FFF) != 128) throw std::logic_error("overlay: dq core y BD not as expected");
+                seq->rtp_write(t, CORE_BD_BASE + CORE_BD_STRIDE * bd, yxb ? (w0 & ~0x3FFFu) | 72u : w0);
+            }
+            seq->rtp_write(t, CORE_Y_LOCK_PROD, CORE_Y_LOCK_INIT);
+            seq->rtp_write(t, CORE_Y_LOCK_CONS, 0);
+            seq->rtp_write(t, st->queue_offset, st->queue_value);
+            seq->rtp_write(t, CORE_Y_CTRL, st->ctrl_value);
+        }
 }
 
 /// @brief gate/up weights for the fused GLU (copy of glu_repack in the rtm2 seq_gen.hpp).
@@ -278,8 +402,12 @@ inline void glu_gather_dma(npu_sequence* seq, npu_tiles tile, npu_bd_id bd, size
 ///        Rows [rows, covered) are computed on whatever x holds there and written to y:
 ///        both must span rtm_pick_geometry(rows).covered rows.
 /// @param configured the op the array is set up for; updated to OP_DQ
+/// @param xb_x x in the XB layout (bfp16 A tiles, see above) of covered rows, from element 0
+/// @param xb_y (rtp_act 4 only) y leaves in the XB layout too (Dy wide, covered rows, from
+///        out_offset): the x of an xb_x run of the same rows
 inline void gen_dq_run(npu_sequence* seq, int& configured, const uint32_t rows, const uint32_t Din, const uint32_t Dout,
-                       const size_t weight_offset, const size_t out_offset, const int rtp_act, const uint32_t glu_piece = 0) {
+                       const size_t weight_offset, const size_t out_offset, const int rtp_act, const uint32_t glu_piece = 0,
+                       const bool xb_x = false, const bool xb_y = false) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     static constexpr uint32_t qm = QXNX_ROW_BLOCK_SIZE;
     static constexpr uint32_t desired_k = 256;   // kernel/dq/common.hpp NPU_K_TILE
@@ -295,15 +423,25 @@ inline void gen_dq_run(npu_sequence* seq, int& configured, const uint32_t rows, 
     const uint32_t Dy = glu ? Dout / 2 : Dout;                                     // row pitch of y
     const uint32_t pass_cols = glu ? desired_n * columns / 2 : desired_n * columns;  // y columns per pass
     const uint32_t half_cols = pass_cols / 2;                                        // per memtile group
+    assert(!xb_y || (rtp_act == DQ_ACT_GELU_GLU && Dy % (2 * half_cols) == 0));    // a round's channels: one k slice of y
+    const uint32_t xmode = xb_x ? RTM_X_XB : RTM_X_KEEP, glu_mode = xb_y ? RTM_Y_GLU_XB : RTM_Y_GLU;
+    const uint32_t half = XB_GROUP_BYTES / 4;                                        // 2-byte elements of half an XB group
 
     seq->clear_cmds();
     const bool switched = configured != OP_DQ;
     if (switched) gen_switch(seq, OP_DQ, configured);
     configured = OP_DQ;
-    if (glu) overlay::rtm_rearm(seq, m, RTM_Y_GLU); else if (m != 128) overlay::rtm_rearm(seq, m);
+    if (xb_x) xb_core_x(seq, true);
+    if (xb_y) xb_core_y(seq, true);
+    if (glu) overlay::rtm_rearm(seq, m, glu_mode, xmode); else if (m != 128 || xb_x) overlay::rtm_rearm(seq, m, RTM_Y_PLAIN, xmode);
     // every core computes one m x 64 tile per round
-    gen_dispatch(seq, OP_DQ, M_div_m * N_div_n, switched, COLS,
-                 {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_M, m / 16}, {RTP_DQ_ACT, (uint32_t)rtp_act}});
+    const uint32_t act = (uint32_t)rtp_act | (xb_x ? DQ_ACT_XB : 0u) | (xb_y ? DQ_ACT_YB : 0u);
+    if (xb_x)
+        gen_dispatch(seq, OP_DQ, M_div_m * N_div_n, switched, COLS,
+                     {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_M, m / 16}, {RTP_DQ_ACT, act}, {RTP_DQ_XB_PAR, 0}});
+    else
+        gen_dispatch(seq, OP_DQ, M_div_m * N_div_n, switched, COLS,
+                     {{RTP_DQ_K_DIV_K, (uint32_t)K_div_k}, {RTP_DQ_M, m / 16}, {RTP_DQ_ACT, act}});
 
     for (int i = 0; i < M_div_m; i++) {
         for (int j = 0; j < N_div_n; j++) {
@@ -332,15 +470,33 @@ inline void gen_dq_run(npu_sequence* seq, int& configured, const uint32_t rows, 
                         {1, 1, 1, (uint32_t)get_quantization_byte_size(desired_n * Din, flm_q4k)},
                         {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
                 }
-                seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col], y_bd_0, it_channel_0,
-                    {0, 0, 0, (uint32_t)(y_offset + col * m * Dy + out_offset)},
-                    {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
-                seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col + 4], y_bd_1, it_channel_0,
-                    {0, 0, 0, (uint32_t)(y_offset + col * m * Dy + half_cols + out_offset)},
-                    {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
-                seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
-                    {0, 0, 0, x_offset + col * m * Din},
-                    {1, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
+                if (xb_y) {
+                    // XB y: round j is k slice j of the next run's x; half h of each 16-row
+                    // tile (k8 16 h .. 16 h + 15) from shim IT[col + 4 h]
+                    const uint32_t at = (uint32_t)out_offset + j * g.covered * 144 + (i * 4 * m + col * m) / 16 * 2 * half;
+                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col], y_bd_0, it_channel_0, {0, 0, 0, at},
+                        {1, 1, m / 16, half}, {0, 0, 2 * half, 1}, -1, 0, true);
+                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col + 4], y_bd_1, it_channel_0, {0, 0, 0, at + half},
+                        {1, 1, m / 16, half}, {0, 0, 2 * half, 1}, -1, 0, true);
+                } else {
+                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col], y_bd_0, it_channel_0,
+                        {0, 0, 0, (uint32_t)(y_offset + col * m * Dy + out_offset)},
+                        {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
+                    seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[col + 4], y_bd_1, it_channel_0,
+                        {0, 0, 0, (uint32_t)(y_offset + col * m * Dy + half_cols + out_offset)},
+                        {1, 1, m, half_cols}, {0, 0, Dy, 1}, -1, 0, true);
+                }
+                if (xb_x) {
+                    // XB x: core row col's 16-row tiles of block i, every k slice
+                    assert((uint64_t)g.covered * 72 < (1u << 20));             // the k slice stride in words
+                    seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
+                        {0, 0, 0, (i * 4 * m + col * m) / 16 * 2 * half},
+                        {1, (uint32_t)K_div_k, m / 8, half}, {0, g.covered * 144, half, 1}, -1, 0, false);
+                } else {
+                    seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], x_bd, it_channel_0,
+                        {0, 0, 0, x_offset + col * m * Din},
+                        {1, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
+                }
             }
             if (round > 0) {
                 for (int r = 0; r < 4; r++) {
@@ -355,7 +511,11 @@ inline void gen_dq_run(npu_sequence* seq, int& configured, const uint32_t rows, 
         seq->npu_dma_wait(IT[r + 4], S2MM, it_channel_0);
     }
     // leave the switch's configuration behind (the cores get m with every run)
-    if (glu) overlay::rtm_rearm(seq, 128, RTM_Y_RESTORE); else if (m != 128) overlay::rtm_rearm(seq, 128);
+    if (xb_x) xb_core_x(seq, false);
+    if (xb_y) xb_core_y(seq, false);
+    const uint32_t xback = xb_x ? RTM_X_BF16 : RTM_X_KEEP;
+    if (glu) overlay::rtm_rearm(seq, 128, xb_y ? RTM_Y_RESTORE_XB : RTM_Y_RESTORE, xback);
+    else if (m != 128 || xb_x) overlay::rtm_rearm(seq, 128, RTM_Y_PLAIN, xback);
     seq->cmds2seq();
 }
 

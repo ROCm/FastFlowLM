@@ -46,9 +46,11 @@ Its features:
   of the weights for prefill. For the GLU the decode keeps up and gate
   interleaved in pieces of 64 (routed experts) or 256 (dense MLP) rows;
   `glu_gather_dma` gathers each core pair's [up | gate] blocks from there with
-  the shim DMA, no repacking. Rounding is `conv_even`, as in the standalone, so
-  on the shapes both take (Din % 512, no GLU) the output is bit for bit the
-  standalone's.
+  the shim DMA, no repacking. Rounding is `conv_even`, as in the standalone. The
+  dequantized weight goes from fp32 straight to bfp16 (one rounding,
+  `DQ_RT 1` in `kernel/dq/q4_core.h`); the standalone rounds it to bf16 first.
+  Built with `EXTRA_KFLAGS=-DDQ_RT=0` the overlay's output is bit for bit the
+  standalone's on the shapes both take (Din % 512, no GLU).
 
 **attention** is the prefill attention kernel of Gemma 4's sliding layers
 (online softmax, dh 256, 16 q / 8 kv heads, window 1024, scale 1: q and k are
@@ -138,27 +140,38 @@ make            # kernels, base xclbin, both txn dumps, op table (+ check), run.
 ./run.exe       # --iters N (timing), --soak N (dispatches per shape),
                 # --attn-l L (attention query rows, default 512), --attn-begin B
                 # (kv row of the first query), --window W, --attn-only,
-                # --global (the attn_g op: dh 512, 2 kv heads, window = all)
+                # --global (the attn_g op: dh 512, 2 kv heads, window = all),
+                # --std-exact (dq kernels built with -DDQ_RT=0)
 ```
 
 `run.exe` compiles against `../../dequant_mm_bfp16_rtm2_glu_512x512x512/host`;
-with that kernel built (`make bitstream` there) it is also the bit-exact
-reference for the Din % 512 shapes. It checks
+with that kernel built (`make bitstream` there) it also runs the Din % 512
+shapes (the o projections) on the standalone. It checks
 
 1. the eight dequant_mm shapes of the table, a GELU GLU with gates out to |50|
    and a SiLU GLU, at 64 .. 2048 rows: every row count bit for bit against the
-   overlay's own m = 128 run (and the standalone where it takes the shape),
-   nothing written past the covered rows; and each against an fp64 reference
-   (rel-rms 1.8-2.0%, GLU 2.7-2.9%; plain + host GLU, the engine's fallback, is
-   printed beside it and is no closer);
-2. switches dq <-> attention both ways, next to reduced m and GLU runs;
-   attention against the CPU (cos >= 0.998: bf16 P.V over up to 1024 random
-   keys) and its own first run;
-3. a soak: 400 dispatches per shape, shapes and row counts shuffled;
-4. speed, and the switch cost.
+   overlay's own m = 128 run, nothing written past the covered rows; and each
+   against an fp64 reference (rel-rms 1.8-2.0%, GLU 2.7-2.9%; plain + host GLU,
+   the engine's fallback, is printed beside it and is no closer). Where the
+   standalone takes the shape, the overlay's fp64 error must be within 2% of
+   the standalone's (it is lower: 1.926 vs 1.938%, 1.955 vs 1.969%); with
+   `--std-exact` the standalone is the bit-exact reference instead;
+   every shape and row count again with x as bfp16 A tiles converted on the
+   host (XB, the engine's `to_bfp16` layout), bit for bit the bf16 x run, and
+   the GELU GLU shapes with y leaving as bfp16 A tiles too (YB), byte for byte
+   the host conversion of the bf16 run's y;
+2. switches dq <-> attention both ways, next to reduced m, GLU, XB and YB runs
+   (in the engine's order: qkv, attention, o, dense up|gate, dense down), and
+   bf16 runs after XB / YB ones; attention against the CPU (cos >= 0.998: bf16
+   P.V over up to 1024 random keys) and its own first run;
+3. a soak: 400 dispatches per shape and x / y mode (bf16, XB, XB + YB), shapes,
+   modes and row counts shuffled;
+4. speed (bf16 and XB x), and the switch cost.
 
-Result 2026-12-16: PASSED (`--soak 50 --attn-l 2048`); sliding attention cos
-0.99941 at L 2048, 3.43 ms. Global (`--global --attn-only --attn-l 2048`): cos
+Result 2026-12-16: PASSED (`--soak 50 --attn-l 2048`, standalone present;
+`--global --soak 400`: 9200 dispatches, 0 failed); sliding attention cos
+0.99941 at L 2048, 3.43 ms. XB x at 2048 rows: o 3964 -> 2330 us, qkv 5715 ->
+4406 us, dense up|gate 3454 -> 2683 us. Global (`--global --attn-only --attn-l 2048`): cos
 0.99935, 8.75 ms (core pairs; 14.6 ms on the even cores alone), the same rows after a partial and a full switch, and dq bit for bit
 after switching back. Earlier runs (2026-12-15): soak 500 / 500; sliding cos
 0.99960 (L 256), 0.99899 (L 512 from kv row 1024, full window); global 0.99954
