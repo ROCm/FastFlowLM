@@ -509,7 +509,7 @@ struct model::state {
 
     // a pass's work buffers, not sequence state: grown to the largest pass and kept (a fresh 64 MB vector per block
     // costs its page faults every time), never cleared; every user writes what it reads
-    enum { SC_RES, SC_X, SC_OUT, SC_XN, SC_GATE, SC_Y, SC_A, SC_B, SC_C, SC_D, SC_O, SC_N };
+    enum { SC_RES, SC_X, SC_OUT, SC_XN, SC_GATE, SC_Y, SC_A, SC_B, SC_C, SC_D, SC_O, SC_NRM, SC_IQ, SC_N };
     std::vector<float> scratch[SC_N];
     // the PLE block's table rows and products of a pass (posted on side for a decode pass: they read the ids only)
     std::vector<float> ple_emb, ple_key, ple_value;
@@ -1103,7 +1103,7 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
     sp.lap(posted ? "ple_wait" : "ple_mm");
     float* const key = s.ple_key.data();
     const float* const value = s.ple_value.data();
-    std::vector<float> nrm((size_t)T * HCD);
+    float* const nrm = s.buf(state::SC_NRM, (size_t)T * HCD);
 
     // every token's gated value (over its key, in place) and its normed copy, the conv's input
     const float inv_sqrt_d = 1.0f / std::sqrt((float)D);
@@ -1112,7 +1112,7 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
         float* kt = key + (size_t)t * HCD;
         const float* rt = res + (size_t)t * HCD;
         const float* vt = value + (size_t)t * D;
-        float* nt = nrm.data() + (size_t)t * HCD;
+        float* nt = nrm + (size_t)t * HCD;
         for (int st = 0; st < HC; st++) {
             rms_norm(kt + st * D, kt + st * D, L.ple_norm_key + st * D, D);
             rms_norm(q, rt + st * D, L.ple_norm_query + st * D, D);
@@ -1129,12 +1129,12 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
         const float* h[PLE_CONV - 1];
         for (int k = 0; k < PLE_CONV - 1; k++) {
             const int pp = P - (PLE_CONV - 1 - k) * PLE_NGRAM;
-            h[k] = pp >= P0 ? nrm.data() + (size_t)(pp - P0) * HCD
+            h[k] = pp >= P0 ? nrm + (size_t)(pp - P0) * HCD
                  : pp >= 0  ? s.ple_hist.data() + (size_t)(pp % PLE_HIST) * HCD
                             : nullptr;
         }
         const float* w = L.ple_conv;
-        const float* n = nrm.data() + (size_t)t * HCD;
+        const float* n = nrm + (size_t)t * HCD;
         const float* gated = key + (size_t)t * HCD;
         float* rt = res + (size_t)t * HCD;
         for (int c = 0; c < HCD; c += 16) {
@@ -1146,9 +1146,9 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
     }, T > 1);
     // the history: the normed rows of the last PLE_HIST positions (read above, so written after; a speculative pass's
     // by spec_commit)
-    if (s.spec.on) s.spec.ple_nrm.assign(nrm.begin(), nrm.end());
+    if (s.spec.on) s.spec.ple_nrm.assign(nrm, nrm + (size_t)T * HCD);
     else for (int t = std::max(0, T - PLE_HIST); t < T; t++)
-        std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, nrm.data() + (size_t)t * HCD, HCD * sizeof(float));
+        std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, nrm + (size_t)t * HCD, HCD * sizeof(float));
     sp.lap("ple_mix");
 }
 
@@ -1536,15 +1536,15 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     // the selection of each query that sees more than IDX_TOPK complete pools
     std::vector<std::vector<int>> sel(T);
     if ((P0 + T) / IDX_POOL > IDX_TOPK) {
-        std::vector<float> iq((size_t)T * IDX_NH * IDX_DH);
-        dense_mm(iq.data(), L.idx_q, IDX_NH * IDX_DH, D, x, T);
+        float* const iq = s.buf(state::SC_IQ, (size_t)T * IDX_NH * IDX_DH);
+        dense_mm(iq, L.idx_q, IDX_NH * IDX_DH, D, x, T);
         const float scale = 1.0f / std::sqrt((float)IDX_DH);
         par_dynamic(T, [&](int64_t ti, int) {
             const int t = (int)ti;
             const int P = P0 + t;
             const int nv = (P + 1) / IDX_POOL;
             if (nv <= IDX_TOPK) return;
-            float* q = iq.data() + (size_t)t * IDX_NH * IDX_DH;
+            float* q = iq + (size_t)t * IDX_NH * IDX_DH;
             float rc[ROPE_H], rs[ROPE_H];
             rope_cs(s.pos.data() + (size_t)P * 3, rc, rs);
             for (int h = 0; h < IDX_NH; h++) {
@@ -2143,11 +2143,18 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
     // row read and widened once for the RB tokens (the same sums, d in order; Q4M_ROUTE_BLK=0: token by token)
     constexpr int RB = 4, EB = 4;   // tokens, 16-expert vectors
     static const bool blk = [] { const char* e = std::getenv("Q4M_ROUTE_BLK"); return !e || std::atoi(e) != 0; }();
-    std::vector<float> lgs(blk && T >= 2 * RB ? (size_t)T * NE : 0);
+    // the logits of a blocked pass (null: token by token), in the calling thread's buffer: grown to the largest pass
+    // and kept (a fresh 2 MB block per layer costs a heap round trip and its page faults on Windows)
+    static thread_local std::vector<float> lgs_buf;
+    float* lgs = nullptr;
+    if (blk && T >= 2 * RB) {
+        if (lgs_buf.size() < (size_t)T * NE) lgs_buf.resize((size_t)T * NE);
+        lgs = lgs_buf.data();
+    }
     // parts: a block of RB tokens x a block of EB vectors (Q4M_ROUTE_SPLIT=0: a part per token block, every expert)
     static const bool split = [] { const char* e = std::getenv("Q4M_ROUTE_SPLIT"); return !e || std::atoi(e) != 0; }();
     constexpr int NEB = NE / 16 / EB;
-    if (!lgs.empty())
+    if (lgs)
         par_for((T + RB - 1) / RB * (split ? NEB : 1), [&](int p) {
             const int b = split ? p / NEB : p, t0 = b * RB, nt = std::min(RB, T - t0);
             const int e_lo = split ? p % NEB * EB : 0, e_hi = split ? e_lo + EB : NE / 16;
@@ -2165,12 +2172,12 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
                     }
                 }
                 for (int i = 0; i < nt; i++)
-                    for (int e = 0; e < EB; e++) _mm512_storeu_ps(&lgs[(size_t)(t0 + i) * NE + (e0 + e) * 16], acc[i][e]);
+                    for (int e = 0; e < EB; e++) _mm512_storeu_ps(lgs + (size_t)(t0 + i) * NE + (e0 + e) * 16, acc[i][e]);
             }
         });
     par_for(T, [&](int t) {
         float lg[NE];
-        if (!lgs.empty()) std::memcpy(lg, &lgs[(size_t)t * NE], sizeof(lg));
+        if (lgs) std::memcpy(lg, lgs + (size_t)t * NE, sizeof(lg));
         else {
             __m512 acc[NE / 16];
             for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_setzero_ps();
