@@ -11,6 +11,7 @@ Based on the configuration, the converter supports several model architectures, 
 - Gemma 3
 - GPT-OSS
 - Hunyuan (dense, e.g. Hy-MT2-1.8B)
+- Bonsai-8B (1-bit `Q1_0` GGUF, `-f bonsai-8b`; layout in `q4nx/q1_npu.py`)
 - LFM 2
 - LLaMA
 - Phi-4

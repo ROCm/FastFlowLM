@@ -47,6 +47,7 @@ class ModelArch(IntEnum):
     D1_OMNI = auto()
     D1_LFM2 = auto()
     GEMMA4_MTP = auto()
+    BONSAI_8B = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -114,6 +115,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.QWEN4_A3B: ["qwen4exp", "qwen4-35b-a3b", "qwen4_35b_a3b"],
     # Read from the HF safetensors by convert_gemma4_mtp.py, never detected from a GGUF.
     ModelArch.GEMMA4_MTP: [],
+    # Bonsai-8B (prism-ml, 1-bit Q1_0) reports general.architecture = "qwen3": only reached with -f bonsai-8b.
+    ModelArch.BONSAI_8B: ["bonsai-8b", "bonsai_8b"],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -156,4 +159,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
     ModelArch.QWEN4_A3B: "qwen4_a3b.json",
     ModelArch.GEMMA4_MTP: "gemma4_mtp.json",
+    ModelArch.BONSAI_8B: "bonsai_8b.json",
 }
