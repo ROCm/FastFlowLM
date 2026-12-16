@@ -404,6 +404,15 @@ buffer<bf16> gemma4e_npu::Impl::prefill(std::vector<int>& ids, void* payload){
         flm::npu::wait_for_completion(
             this->pre_load_run, "Gemma4 prefill pre-load");
     }
+    // nothing of ours is in flight on the NPU here, so idle encoder weights can go; this request's own
+    // encoders count as used, so they aren't dropped only to load again
+    if (payload != nullptr){
+        auto* mm = (gemma4e_multi_modal_payload_t*)payload;
+        const auto now = std::chrono::steady_clock::now();
+        if (mm->audio_payload.num_audios > 0) this->audio_used = now;
+        if (mm->image_payload.num_images > 0) this->vision_used = now;
+    }
+    this->release_idle_encoders();
     DEBUG_BLOCK(1,
     std::cout << "DEBUG: Entering prefill, input length: " << ids.size() << std::endl;
     )
@@ -529,8 +538,6 @@ buffer<bf16> gemma4e_npu::Impl::_prefill_with_mm(std::vector<int>& ids, void* pa
 
         gemma4e_multi_modal_payload_t* multi_modal_payload_ptr = (gemma4e_multi_modal_payload_t*)payload;
 
-        // one lock for both encoders, so the reaper can't drop either while this request uses them
-        std::lock_guard<std::mutex> g(this->enc_mu);
         if(is_audio && multi_modal_payload_ptr->audio_payload.num_audios > 0){
             this->load_audio_weights();
             this->audio_used = std::chrono::steady_clock::now();
@@ -852,45 +859,37 @@ void gemma4e_npu::Impl::load_weights(Q4NX& q4nx){
     )
 
     // the encoders' weights on first use (load_vision_weights / load_audio_weights)
-    const char* eager_env = std::getenv("GEMMA4E_EAGER_ENCODERS");
-    const bool eager = eager_env && *eager_env && std::string(eager_env) != "0";
-    // GEMMA4E_ENCODER_IDLE_S: seconds unused before an encoder's weights go; 0 keeps them, anything unreadable is 60
-    const char* idle_env = std::getenv("GEMMA4E_ENCODER_IDLE_S");
+    const char* eager_env = std::getenv("FLM_GEMMA4E_EAGER_ENCODERS");
+    const bool eager = eager_env && eager_env[0] == '1';
+    // FLM_GEMMA4E_ENCODER_IDLE_S: seconds unused before an encoder's weights go; <= 0 keeps them, unreadable is 300
+    const char* idle_env = std::getenv("FLM_GEMMA4E_ENCODER_IDLE_S");
     char* idle_end = nullptr;
-    const long idle_s = idle_env ? std::strtol(idle_env, &idle_end, 10) : 60;
-    this->enc_idle = std::chrono::seconds(idle_env && (*idle_end != '\0' || idle_end == idle_env || idle_s < 0) ? 60 : idle_s);
-    {
-        std::lock_guard<std::mutex> g(this->enc_mu);
-        // a repeat load_weights starts the encoders over, so none is left on buffers from before
-        if (this->vision_loaded) { this->gemma4e_image_encoder->release_weights(); this->vision_loaded = false; }
-        if (this->audio_loaded) { this->gemma4e_audio_encoder->release_weights(); this->audio_loaded = false; }
-        if (eager) {
-            if (is_vlm) this->load_vision_weights();
-            if (is_audio) this->load_audio_weights();
-        }
-    }
-    if (!eager && (is_vlm || is_audio) && this->enc_idle.count() > 0 && !this->enc_reaper.joinable()) {
-        this->enc_reaper = std::jthread([this](std::stop_token st) { this->reap_encoders(st); });
+    const long idle_s = idle_env ? std::strtol(idle_env, &idle_end, 10) : 300;
+    const bool idle_ok = !idle_env || (idle_end != idle_env && *idle_end == '\0');
+    this->enc_idle = std::chrono::seconds(eager ? 0 : idle_ok ? std::max(idle_s, 0L) : 300);
+    // a repeat load_weights starts the encoders over, so none is left on buffers from before
+    if (this->vision_loaded) { this->gemma4e_image_encoder->release_weights(); this->vision_loaded = false; }
+    if (this->audio_loaded) { this->gemma4e_audio_encoder->release_weights(); this->audio_loaded = false; }
+    if (eager) {
+        if (is_vlm) this->load_vision_weights();
+        if (is_audio) this->load_audio_weights();
     }
 }
 
-// every 10 s, drop an encoder's weights that went unused for enc_idle
-void gemma4e_npu::Impl::reap_encoders(std::stop_token st){
-    const auto idle = this->enc_idle;
-    std::unique_lock<std::mutex> lk(this->enc_mu);
-    while (!st.stop_requested()){
-        this->enc_cv.wait_for(lk, st, std::chrono::seconds(10), [] { return false; });
-        const auto now = std::chrono::steady_clock::now();
-        if (this->vision_loaded && now - this->vision_used > idle){
-            this->gemma4e_image_encoder->release_weights();
-            this->vision_loaded = false;
-            header_print("FLM", "Vision weights unloaded (unused for " << idle.count() << " s)");
-        }
-        if (this->audio_loaded && now - this->audio_used > idle){
-            this->gemma4e_audio_encoder->release_weights();
-            this->audio_loaded = false;
-            header_print("FLM", "Audio weights unloaded (unused for " << idle.count() << " s)");
-        }
+// Runs on the inference thread at the start of prefill, after the preload run completed: the weights of an
+// encoder unused for enc_idle go there, never while the NPU may still be using them.
+void gemma4e_npu::Impl::release_idle_encoders(){
+    if (this->enc_idle.count() <= 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (this->vision_loaded && now - this->vision_used > this->enc_idle){
+        this->gemma4e_image_encoder->release_weights();
+        this->vision_loaded = false;
+        header_print("FLM", "Vision weights unloaded (unused for " << this->enc_idle.count() << " s)");
+    }
+    if (this->audio_loaded && now - this->audio_used > this->enc_idle){
+        this->gemma4e_audio_encoder->release_weights();
+        this->audio_loaded = false;
+        header_print("FLM", "Audio weights unloaded (unused for " << this->enc_idle.count() << " s)");
     }
 }
 
@@ -978,11 +977,6 @@ void gemma4e_npu::Impl::_allocate_checkpoint_buffers(){
 
 ///@brief destructor of qwen3vl_npu
 gemma4e_npu::Impl::~Impl(){
-    // stop the reaper first, so it can't release encoder weights while the rest is torn down
-    if (this->enc_reaper.joinable()){
-        this->enc_reaper.request_stop();
-        this->enc_reaper.join();
-    }
     // a preload run may still be in flight; it must complete before the
     // xrt objects it references are torn down
     if (is_preload_launched){

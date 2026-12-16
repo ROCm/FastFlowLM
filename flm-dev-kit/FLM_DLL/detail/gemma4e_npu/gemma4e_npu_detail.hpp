@@ -10,12 +10,9 @@
 #include "avx512_util.hpp"
 #include "gemma4e_audio.hpp"
 #include "embedding_q8_0.hpp"
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
-#include <condition_variable>
-#include <mutex>
-#include <stop_token>
-#include <thread>
 #include "gemma4e_prefill.hpp"
 #include "utils/kv_rows_state.hpp"
 
@@ -151,18 +148,17 @@ struct gemma4e_npu::Impl{
     bool is_checkpoint_valid;
     bool is_vlm;
     bool is_audio;
-    // The vision and audio encoders' weights load on first use, not with the model (~1 GB of BOs a text-only
-    // chat never touches), and enc_reaper drops them again after GEMMA4E_ENCODER_IDLE_S (default 60) seconds
-    // unused (0: never). GEMMA4E_EAGER_ENCODERS=1 loads them with the model and keeps them, as before.
-    // Only the weight BOs go: the encoders' xclbin apps and hardware contexts stay for the process lifetime.
+    // The vision and audio encoders' weights load on first use, not with the model (~1.3 GB of BOs a text-only
+    // chat never touches). An encoder unused for FLM_GEMMA4E_ENCODER_IDLE_S (default 300; <= 0: never) seconds
+    // drops them at the start of the next prefill, on the inference thread. FLM_GEMMA4E_EAGER_ENCODERS=1 loads
+    // them with the model and keeps them, as before. Only the weight BOs go: the encoders' xclbin apps,
+    // hardware contexts and caches stay for the process lifetime.
     bool vision_loaded = false, audio_loaded = false;
-    std::chrono::seconds enc_idle{60};
+    std::chrono::seconds enc_idle{300};
     std::chrono::steady_clock::time_point vision_used, audio_used;
-    std::mutex enc_mu;                       // held while an encoder loads, encodes or is dropped
-    std::condition_variable_any enc_cv;
-    void load_vision_weights();              // enc_mu held
-    void load_audio_weights();               // enc_mu held
-    void reap_encoders(std::stop_token st);
+    void load_vision_weights();
+    void load_audio_weights();
+    void release_idle_encoders();
     void _allocate_checkpoint_buffers();
 
     kv_row_layout kv_layout() const;
@@ -217,6 +213,4 @@ struct gemma4e_npu::Impl{
             this->rope_rms_weights[i].sync_range_to_device(pli_offset * sizeof(bf16), PLI_D * sizeof(bf16));
         }
     }
-
-    std::jthread enc_reaper;   // last member, so it is stopped and joined before the rest goes
 };
