@@ -55,3 +55,45 @@ The encoder takes about 95% of the time (161 ms of the 170 ms for 30 s). The mod
 ### 🧠 Memory
 
 About 2.2 GB resident while serving; at most about 3.3 GB while loading.
+
+---
+
+## ⚡ Parakeet-TDT 0.6B v3
+
+Accuracy and speed of `parakeet-tdt-v3:0.6b` (25 European languages), FastFlowLM v1.0.17, default NPU power mode,
+Linux (XRT). The encoder blocks and the TDT decoding loop run on the NPU, as for v2.
+
+### **Test System:**
+
+AMD Ryzen™ AI Max+ PRO 395 (Strix Halo), 128 GB DRAM, Ubuntu 24.04.
+
+### 🎯 Accuracy (relative to the original model)
+
+78 recordings (977 s, 1,955 words): FLEURS in all 25 languages, LibriSpeech test-clean and test-other, three 87 – 96 s
+recordings (FLEURS clips of one language joined: English, German, Russian) and four 1.7 – 3.6 s clips. Transcribed by
+the original model (Hugging Face Transformers, FP32, CPU, greedy) and by FLM, both in chunks of at most 30 s. Word error
+rate after Unicode (NFKC) normalisation, lower case, punctuation removed.
+
+| **Eval set** | **Recordings** | **Words** | **FP32 original WER (%)** | **FLM (NPU) WER (%)** |
+|--------------|---------------:|----------:|--------------------------:|----------------------:|
+| English (FLEURS, LibriSpeech) | 14 | 300 | 3.00 | 3.00 |
+| Romance (es, fr, it, pt, ro) | 15 | 325 | 6.46 | 5.85 |
+| Germanic (de, nl, da, sv) | 12 | 216 | 9.72 | 9.26 |
+| Slavic (bg, cs, hr, pl, ru, sk, sl, uk) | 16 | 288 | 10.07 | 10.76 |
+| Other (el, et, fi, hu, lt, lv, mt) | 14 | 251 | 17.93 | 17.93 |
+| Long recordings, 87 – 96 s | 3 | 546 | 7.33 | 7.14 |
+| Short clips, 1.7 – 3.6 s | 4 | 29 | 6.90 | 6.90 |
+| **All** | **78** | **1,955** | **8.54** | **8.44** |
+
+60 of the 78 transcripts are identical to the original model's. The NPU computes in bfp16 (block floating point) from
+the BF16 weights, with no 4-bit quantization.
+
+### 🚀 Speed
+
+| **Audio** | **Time** | **Real-time factor** |
+|-----------|---------:|---------------------:|
+| 87 – 96 s recordings (English, German, Russian; median of 3 each) | 0.51 – 0.54 s | 171 – 180× real time |
+| The 78 recordings (977 s), one request each | 6.78 s | 144× real time |
+
+The encoder takes about 80% of the time, the decoder about 15%. The decoder takes about 30 ms per 30 s of audio, v2's
+about 14 ms, because v3's larger joint network is read from memory at every step.

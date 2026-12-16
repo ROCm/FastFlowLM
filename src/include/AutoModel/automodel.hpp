@@ -102,6 +102,10 @@ struct chat_meta_info_t {
 	/// \brief Decoded tail of the prompt as fed to the model; the output parser
 	///        reads it to tell whether generation starts inside a reasoning block
 	std::string prompt_tail;
+	/// \brief The prompt ends with a reasoning block the template closed empty
+	///        (chat_format_reasoning_closed): thinking is off this turn, so the
+	///        sampler takes the block's opener out of the allowed tokens
+	bool reasoning_closed = false;
 	/// \brief How many alternatives the request wants per token; -1 when it wants no logprobs
 	int logprobs_top_n = -1;
 	/// \brief One entry per sampled token that reaches the output, in order
@@ -488,6 +492,12 @@ protected:
 	/// \brief Grammar compiler over this model's vocabulary, built on first use
 	std::unique_ptr<chat_grammar_engine> grammar_engine_;
 	std::string grammar_engine_path_;
+	/// \brief The token that opens a reasoning block (chat_format.reasoning_start), looked
+	///        up when that marker changes: -1 when it is not a single token
+	int reasoning_open_id_ = -1;
+	std::string reasoning_open_for_;
+	bool reasoning_open_known_ = false;
+	int reasoning_open_id();
 
 public:
 	//************ Shared by all models *************/

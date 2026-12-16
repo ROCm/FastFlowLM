@@ -15,12 +15,15 @@ Three kinds:
 
 The checks against the repository's paths (every path has a rule, every
 rule is reached, every path decides as changes.py does, the facets, Build
-and Test's CI is never outside) are skipped with FLM_CI_SELECTOR_TESTS=quick,
-which Build and Test sets when the selector side (the manifest, ci_select.py,
-platform_hunks.py, this file, the fixtures) did not change. While the
-selector runs in shadow, a pull request that only changes changes.py or adds
-a path somewhere new is not held up by the manifest: the shadow summary shows
-the difference, and the manifest catches up. At the cutover they become
+and Test's CI is never outside, the hunk golden, the Windows-inert paths,
+whole-file Windows sources have a path rule, no new derived macro) are
+skipped with FLM_CI_SELECTOR_TESTS=quick, which Build and Test sets when the
+selector side (the manifest, ci_select.py, platform_hunks.py, this file, the
+fixtures) did not change, and on a run with no base. While the selector runs
+in shadow, a pull request that only changes changes.py or adds a path
+somewhere new is not held up by the manifest: the step "Manifest selector
+drift" runs them on every run and only warns, the shadow summary shows the
+difference, and the manifest catches up. At the cutover they become
 mandatory again. FLM_CI_GOLDEN_GIT=1 adds the real-diff
 replay of both selectors' whole decision (minutes; by hand).
 """
@@ -62,7 +65,12 @@ KNOWN_DIFFERENCES = {
 # Tracked paths that may decide differently alone, and why: a rule added to
 # the manifest on purpose (changes.py is frozen), shown in the shadow
 # summary until the cutover. Each must still differ.
-PATH_DIFFERENCES: dict = {}
+PATH_DIFFERENCES: dict = {
+    ".github/script/npu_test/bench.py":
+        "the oga-hipep bench, which Test Windows HIPEP runs on the full tier only: no job of a pull request "
+        "runs it, so the manifest gives it the CI unit tests alone (ci/test_hipep_bench.py); changes.py, "
+        "frozen, takes it for the npu_test harness and runs every suite and Test Windows HIPEP",
+}
 
 SHADOW = ("the CI manifest .github/ci/manifest.yml (read by ci_select.py, which runs in shadow beside "
           "changes.py until the cutover; it fails closed, so every path needs a rule)")
@@ -176,6 +184,7 @@ class Coverage(unittest.TestCase):
         # What a few paths are, as the manifest's comments say.
         expect = {
             "docs/index.md": "docs",
+            ".github/ci/MERGE_QUEUE.md": "docs",                 # the merge queue runbook: no CI reads it
             ".github/script/devkit-bench/README.md": "bench-ci",
             ".github/script/ci/ci_alert.py": "ci-unit",          # #1402: only ci-alert.yml runs it
             ".github/script/ci/ci_select.py": "ci-unit",
@@ -190,6 +199,7 @@ class Coverage(unittest.TestCase):
             ".github/workflows/cpu-tests.yml": "ci-unit",
             ".github/script/npu_test/known_failures.json": "ci-unit",
             ".github/script/npu_test/harness.py": "harness",
+            ".github/script/npu_test/bench.py": "ci-unit",       # run on the full tier only
             ".github/script/npu_test/suites/shutdown.py": "suite",
             "src/server/server.cpp": "server",
             "src/model_list.json": "catalog",
@@ -621,6 +631,18 @@ class Rules(unittest.TestCase):
         self.assertEqual(ours["devkit_runtimes"], "hrx")
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
         self.assertNotEqual(ours["devkit_runtimes"], "hrx")
+
+    def test_frontend_families(self):
+        # changes.add_family_hit decides for both: a frontend's families are one model each on a
+        # pull request, bar the draft families, whose frontend serves an MTP assistant and a DFlash
+        # draft (every model, so both kinds run); the lfm3 frontend is not d1's.
+        for files, full, one in ((["src/common/AutoModel/modeling_gemma4e.cpp"],
+                                  "gemma4e-dflash,gemma4e-dflash-flash", "gemma4e,gemma4e-flash"),
+                                 (["src/common/AutoModel/modeling_lfm3.cpp"], "", "lfm3,lfm3-dspark")):
+            with self.subTest(files=files):
+                legacy, ours = both(files)
+                self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+                self.assertEqual((ours["families"], ours["one_model_families"]), (full, one))
 
     def test_after_swap_uses_the_manifest(self):
         # A push after a swap commit: the files since it are decided by the

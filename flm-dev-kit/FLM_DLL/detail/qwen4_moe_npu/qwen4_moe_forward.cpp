@@ -31,6 +31,7 @@
 #include "qwen4_moe_host.hpp"
 #include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_q4nx_file.hpp"
+#include "qwen4_moe_res16.hpp"
 #include "qwen4_moe_xbfp.hpp"
 
 namespace q4m {
@@ -493,6 +494,8 @@ struct model::state {
         }
         std::fill(ple_hist.begin(), ple_hist.end(), 0.0f);
     }
+
+    std::vector<u16> res16;   // a long pass's bf16 residual (qwen4_moe_res16.hpp), a work buffer as scratch
 };
 
 model::model() : w_(std::make_unique<weights>()), ple_(std::make_unique<ple_table>()), s_(std::make_unique<state>()) {}
@@ -839,8 +842,13 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
     float* const xn = st.buf(state::SC_XN, (size_t)T * HCD);
     float* const gate = st.buf(state::SC_GATE, (size_t)T * HCD);
     // the backend's x as bfp16 A tiles (xq, nb 16-row blocks per k tile), else as bf16 (xb): no fp32 copies of x or the gate
-    uint32_t nb = 0;
-    u8* const xq = mm ? mm->hc_xq(T, nb) : nullptr;
+    uint32_t nb = 0, rg = 16;
+    u8* const xq = mm ? mm->hc_xq(T, nb, rg) : nullptr;
+    // byte offset of token t, column col (a multiple of 8) in xq: k chunks of kc columns, each kc / 8 blocks of 8
+    auto xq_off = [nb, rg](uint32_t t, uint32_t col) {
+        const uint32_t kc = 32 * rg;
+        return (((size_t)(col / kc) * nb + t / rg) * (kc / 8) + col % kc / 8) * (rg * q4m_xbfp::XB_ROW8) + t % rg * q4m_xbfp::XB_ROW8;
+    };
     u16* const xb = mm && !xq ? mm->hc_x(T) : nullptr;
     static const bool tracing = std::getenv("Q4M_TRACE") != nullptr;
     // with the backend's bf16 x and gate, the mix reads res again (scaled by rinv) instead of an fp32 copy: a pass of
@@ -871,7 +879,7 @@ void hc_mix(state& st, const hc_mixer& m, float* res, int T, float* x, float* in
             const __m512 v = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(xr + d), inv), _mm512_loadu_ps(g + d));
             if (!lean) _mm512_storeu_ps(xn + i * D + d, v);
             if (xb) store_bf16x16(xb + i * D + d, v);
-            if (xq) q4m_xbfp::put16_f32(v, xq + q4m_xbfp::off(nb, qt, qc + d), xq + q4m_xbfp::off(nb, qt, qc + d + 8));
+            if (xq) q4m_xbfp::put16_f32(v, xq + xq_off(qt, qc + d), xq + xq_off(qt, qc + d + 8));
             if (fused) {
                 // column col of token t: split col / split_cols, its 64-column chunk row of 128 bytes (this part's alone)
                 const int t = (int)(i / HC), col = (int)(i % HC) * D + d, cs = col % xm.split_cols;
@@ -1014,9 +1022,23 @@ void hc_combine(float* res, const float* out, const float* inj, int T) {
     }, T > 1);
 }
 
+/// \brief res16::hc_mix with the pass's profile laps
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void hc_mix16(const hc_mixer& m, u16* res, int T, float* x, float* inj, int il, bool ffn,
+                                        mm_backend* mm, const float* cout, const float* cinj, int done = 0,
+                                        std::vector<float>* rinv_done = nullptr) {
+    sub_prof& sp = sub(T);
+    sp.start();
+    res16::hc_mix(m, res, T, x, inj, il, ffn, mm, cout, cinj, [&sp](const char* part) { sp.lap(part); }, done, rinv_done);
+}
+
 /// \brief the PLE block's table rows of a pass and their key and value products, into s.ple_*: they read the ids and
-///        the earlier tokens only, so a decode pass runs them on s.side while layer 0 runs
-void ple_products(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T) {
+///        the earlier tokens only, so a decode pass runs them on s.side while layer 0 runs; mm: the products on it
+void ple_products(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, mm_backend* mm = nullptr) {
     const int P0 = (int)s.tokens.size();
     s.ple_emb.resize((size_t)T * PLE_DIM);
     s.ple_key.resize((size_t)T * HCD);
@@ -1029,18 +1051,20 @@ void ple_products(const layer_weights& L, const ple_table& tab, state& s, const 
         tab.hash(ids[t], prev, rows);
         tab.gather(rows, s.ple_emb.data() + (size_t)t * PLE_DIM);
     }, T > 1);
+    if (mm) return mm->ple(s.ple_emb.data(), T, s.ple_key.data(), s.ple_value.data());
     dense_mm(s.ple_key.data(), L.ple_key, HCD, PLE_DIM, s.ple_emb.data(), T);
     dense_mm(s.ple_value.data(), L.ple_value, D, PLE_DIM, s.ple_emb.data(), T);
 }
 
 /// \brief layer PLE_LAYER's n-gram block: adds the gated table rows and their dilated conv to every stream; posted: the
 ///        products run on s.side (waited for here)
-void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, float* res, bool posted) {
+void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int* ids, int T, float* res, bool posted,
+               mm_backend* mm) {
     sub_prof& sp = sub(T);
     sp.start();
     const int P0 = (int)s.tokens.size();
     if (posted) s.side.wait();
-    else ple_products(L, tab, s, ids, T);
+    else ple_products(L, tab, s, ids, T, mm);
     sp.lap(posted ? "ple_wait" : "ple_mm");
     float* const key = s.ple_key.data();
     const float* const value = s.ple_value.data();
@@ -1424,6 +1448,8 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         qmm({{L.q, x, D, T, qf, 2 * QD}, {L.k, x, D, T, kk, KVD}, {L.v, x, D, T, vv, KVD}});
     }
     sp.lap("at_in");
+    // the device's attention to come (its first token dense, see below): it may get ready during the host's steps
+    if (mm && T > 1 && (P0 + 1) / IDX_POOL <= IDX_TOPK && !std::getenv("Q4M_ATTN_HEADS")) mm->attn_ahead(T);
     // the indexer's raw keys straight into the cache
     dense_mm(s.idx_raw[a].data() + (size_t)P0 * IDX_DH, L.idx_k, IDX_DH, D, x, T);
     sp.lap("at_idxk");
@@ -1540,7 +1566,9 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     } else if (T > 1) {
         int td = 0;
         while (td < T && sel[td].empty()) td++;
-        const int nb = (td + AB_Q - 1) / AB_Q;
+        // the dense tokens on the device when it has the attention
+        const bool dev = mm && !per_head && td > 0 && mm->attn(qf, s.kc[a].data(), s.vc[a].data(), P0, td, o);
+        const int nb = dev ? 0 : (td + AB_Q - 1) / AB_Q;
         const int64_t blocks = (int64_t)nb * NKV;
         static std::vector<std::unique_ptr<attn_scratch>> scratch(pool().threads());
         if (per_head) {
@@ -1666,7 +1694,122 @@ void delta_head(const layer_weights& L, int j, float* S, const float* c, const f
     }
 }
 
-void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* bk, mm_backend* mm) {
+/// \brief delta_head() in chunks of C tokens: one sweep of S per chunk, not per token. With S0 the state before the
+///        chunk, G_c the decay from the chunk's start to token c and R_mc = G_c / G_m (products of the decays):
+///        mem_c = G_c S0^T k_c + sum_{m<c} R_mc (k_m.k_c) d_m, d_c = (v_c - mem_c) beta_c,
+///        o_c = G_c S0^T q_c + sum_{m<=c} R_mc (k_m.q_c) d_m, S = G_{C-1} S0 + sum_m R_m,C-1 k_m d_m^T.
+///        The sweep that writes a chunk's S also forms the next chunk's S^T k and S^T q. The same values as
+///        delta_head() up to fp32 rounding (sums in another order); o not null
+template <int C>
+void delta_head_chunk(const layer_weights& L, int j, float* S, const float* c, const float* al, const float* be, int T, float* o) {
+    const float qscale = 1.0f / std::sqrt((float)GDH);
+    constexpr int NV = GDH / 16;
+    auto decay = [&](int t) { return std::exp(softplus(al[(size_t)t * GV_H + j] + L.dt_bias[j]) * L.ssm_a[j]); };
+    // the chunk's k and q * qscale (zero past the pass's end), a chunk's S^T k and S^T q
+    alignas(64) float kc[2][C][GDH], qc[2][C][GDH], SK[C][GDH], SQ[C][GDH], dm[C][GDH], W[C][GDH];
+    auto load = [&](int b, int t0) {
+        for (int m = 0; m < C; m++) {
+            const int t = t0 + m;
+            if (t < T) {
+                const float* ct = c + (size_t)t * GCONV_CH;
+                std::memcpy(kc[b][m], ct + GQKD + (j / 2) * GDH, GDH * sizeof(float));
+                const float* q = ct + (j / 2) * GDH;
+                for (int i = 0; i < GDH; i++) qc[b][m][i] = q[i] * qscale;
+            } else {
+                std::memset(kc[b][m], 0, sizeof(kc[b][m]));
+                std::memset(qc[b][m], 0, sizeof(qc[b][m]));
+            }
+        }
+    };
+    load(0, 0);
+    for (int e = 0; e < NV; e++) {
+        __m512 ak[C], aq[C];
+        for (int m = 0; m < C; m++) ak[m] = aq[m] = _mm512_setzero_ps();
+        for (int i = 0; i < GDH; i++) {
+            const __m512 sv = _mm512_loadu_ps(S + (size_t)i * GDH + e * 16);
+            for (int m = 0; m < C; m++) {
+                ak[m] = _mm512_fmadd_ps(_mm512_set1_ps(kc[0][m][i]), sv, ak[m]);
+                aq[m] = _mm512_fmadd_ps(_mm512_set1_ps(qc[0][m][i]), sv, aq[m]);
+            }
+        }
+        for (int m = 0; m < C; m++) {
+            _mm512_store_ps(SK[m] + e * 16, ak[m]);
+            _mm512_store_ps(SQ[m] + e * 16, aq[m]);
+        }
+    }
+    for (int t0 = 0, b = 0; t0 < T; t0 += C, b ^= 1) {
+        const int n = std::min(C, T - t0);
+        float g[C], G[C], R[C][C];
+        for (int m = 0; m < C; m++) g[m] = m < n ? decay(t0 + m) : 1.0f;
+        for (int m = 0; m < C; m++) G[m] = m ? G[m - 1] * g[m] : g[m];
+        for (int m = 0; m < C; m++) {
+            R[m][m] = 1.0f;
+            for (int x = m + 1; x < C; x++) R[m][x] = R[m][x - 1] * g[x];
+        }
+        // d and o of the chunk's tokens, one after the other
+        for (int x = 0; x < n; x++) {
+            const int t = t0 + x;
+            const float bt = sigmoid(be[(size_t)t * GV_H + j]);
+            const float* v = c + (size_t)t * GCONV_CH + 2 * GQKD + j * GDH;
+            __m512 mem[NV], acc[NV];
+            const __m512 gx = _mm512_set1_ps(G[x]);
+            for (int e = 0; e < NV; e++) {
+                mem[e] = _mm512_mul_ps(gx, _mm512_load_ps(SK[x] + e * 16));
+                acc[e] = _mm512_mul_ps(gx, _mm512_load_ps(SQ[x] + e * 16));
+            }
+            for (int m = 0; m < x; m++) {
+                const __m512 wk = _mm512_set1_ps(R[m][x] * dot(kc[b][m], kc[b][x], GDH));
+                const __m512 wq = _mm512_set1_ps(R[m][x] * dot(kc[b][m], qc[b][x], GDH));
+                for (int e = 0; e < NV; e++) {
+                    const __m512 dv = _mm512_load_ps(dm[m] + e * 16);
+                    mem[e] = _mm512_fmadd_ps(wk, dv, mem[e]);
+                    acc[e] = _mm512_fmadd_ps(wq, dv, acc[e]);
+                }
+            }
+            const __m512 bv = _mm512_set1_ps(bt);
+            const __m512 wq = _mm512_set1_ps(dot(kc[b][x], qc[b][x], GDH));
+            float* ot = o + (size_t)t * GVD + j * GDH;
+            for (int e = 0; e < NV; e++) {
+                const __m512 dv = _mm512_mul_ps(_mm512_sub_ps(_mm512_loadu_ps(v + e * 16), mem[e]), bv);
+                _mm512_store_ps(dm[x] + e * 16, dv);
+                _mm512_storeu_ps(ot + e * 16, _mm512_fmadd_ps(wq, dv, acc[e]));
+            }
+        }
+        for (int m = n; m < C; m++) std::memset(dm[m], 0, sizeof(dm[m]));
+        // S = G_{n-1} S + sum_m R_m,n-1 k_m d_m^T, and the next chunk's S^T k and S^T q
+        for (int m = 0; m < C; m++)
+            for (int i = 0; i < GDH; i++) W[m][i] = m < n ? R[m][n - 1] * kc[b][m][i] : 0.0f;
+        const __m512 gl = _mm512_set1_ps(G[n - 1]);
+        const bool next = t0 + C < T;
+        if (next) load(b ^ 1, t0 + C);
+        for (int e = 0; e < NV; e++) {
+            __m512 dv[C], ak[C], aq[C];
+            for (int m = 0; m < C; m++) {
+                dv[m] = _mm512_load_ps(dm[m] + e * 16);
+                ak[m] = aq[m] = _mm512_setzero_ps();
+            }
+            for (int i = 0; i < GDH; i++) {
+                float* Si = S + (size_t)i * GDH + e * 16;
+                __m512 sv = _mm512_mul_ps(gl, _mm512_loadu_ps(Si));
+                for (int m = 0; m < C; m++) sv = _mm512_fmadd_ps(_mm512_set1_ps(W[m][i]), dv[m], sv);
+                _mm512_storeu_ps(Si, sv);
+                if (next)
+                    for (int m = 0; m < C; m++) {
+                        ak[m] = _mm512_fmadd_ps(_mm512_set1_ps(kc[b ^ 1][m][i]), sv, ak[m]);
+                        aq[m] = _mm512_fmadd_ps(_mm512_set1_ps(qc[b ^ 1][m][i]), sv, aq[m]);
+                    }
+            }
+            if (next)
+                for (int m = 0; m < C; m++) {
+                    _mm512_store_ps(SK[m] + e * 16, ak[m]);
+                    _mm512_store_ps(SQ[m] + e * 16, aq[m]);
+                }
+        }
+    }
+}
+
+void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, float* out, mv_backend* bk, mm_backend* mm,
+               const std::function<void(int)>* tail = nullptr) {
     const int P0 = (int)s.tokens.size();
     sub_prof& sp = sub(T);
     sp.start();
@@ -1728,8 +1871,16 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         rms_norm(ot, ot, L.ssm_norm, GDH);
         for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(zt[d]);
     };
-    // the delta rule, one v head per work item
-    auto delta = [&](int a, int n, bool gated = false) {
+    // gate_one with z read from the in_proj's y (zt: bf16 z of the head)
+    auto gate_y = [&](int64_t i, const u16* zt) {
+        float* ot = o + i * GDH;
+        rms_norm(ot, ot, L.ssm_norm, GDH);
+        for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(bf2f(zt[d]));
+    };
+    // the delta rule, one v head per work item; yr (if not null): the gate's z of tokens [a, a + n) in the in_proj's y
+    // (pitch ld). A pass of 16 tokens or more: in chunks of Q4M_GDN_CHUNK tokens (8 or 4, default 8; 0: token by token),
+    // one sweep of the state per chunk
+    static const int chunk = [] { const char* e = std::getenv("Q4M_GDN_CHUNK"); return e ? std::atoi(e) : 8; }();    auto delta =[&](int a, int n, bool gated = false, const u16* yr = nullptr, size_t ld = 0) {
         auto vhead = [&](int j) {
             const size_t h = (size_t)j * GDH * GDH;
             float* S = s.ssm[il].data() + h;
@@ -1738,8 +1889,13 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
                 std::memcpy(Sp, S, (size_t)GDH * GDH * sizeof(float));
                 S = Sp;
             }
-            delta_head(L, j, S, c + (size_t)a * CH, al.data() + (size_t)a * GV_H, be.data() + (size_t)a * GV_H, n, o + (size_t)a * GVD);
-            if (gated)
+            const float *ca = c + (size_t)a * CH, *ala = al.data() + (size_t)a * GV_H, *bea = be.data() + (size_t)a * GV_H;
+            if (chunk == 8 && !s.spec.on && n >= 16) delta_head_chunk<8>(L, j, S, ca, ala, bea, n, o + (size_t)a * GVD);
+            else if (chunk == 4 && !s.spec.on && n >= 16) delta_head_chunk<4>(L, j, S, ca, ala, bea, n, o + (size_t)a * GVD);
+            else delta_head(L, j, S, ca, ala, bea, n, o + (size_t)a * GVD);
+            if (gated && yr)
+                for (int t = a; t < a + n; t++) gate_y((int64_t)t * GV_H + j, yr + (size_t)(t - a) * ld + CH + (size_t)j * GDH);
+            else if (gated)
                 for (int t = a; t < a + n; t++) gate_one((int64_t)t * GV_H + j);
         };
         if (T > 1) par_for(GV_H, vhead);
@@ -1752,11 +1908,11 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     // a short pass (Q4M_GDN_FUSE=0: off): conv, silu and the L2 norms in one round of token x 128-channel blocks (a block
     // is a q or k head, or a quarter v head), the gate inside each v head's delta rule; the same operations per element
     static const bool fuse = !(std::getenv("Q4M_GDN_FUSE") && std::atoi(std::getenv("Q4M_GDN_FUSE")) == 0);
-    auto conv_silu_l2 = [&](int n) {
+    auto conv_silu_l2 = [&](int a, int n) {
         constexpr int NB = CH / GDH;
         static_assert(CH % GDH == 0, "128-channel blocks");
         par_for((int64_t)n * NB, [&](int64_t k) {
-            const int t = (int)(k / NB), b = (int)(k % NB), P = P0 + t, c0 = b * GDH;
+            const int t = a + (int)(k / NB), b = (int)(k % NB), P = P0 + t, c0 = b * GDH;
             float* ct = c + (size_t)t * CH;
             const float* xt = qkv + (size_t)t * CH;
             const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
@@ -1776,22 +1932,61 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             }
         });
     };
-    auto unpack = [&](const u16* y, size_t ld, int a, int n) {
+    // conv_silu_l2 with the q, k, v of tokens [a, a + n) read from the in_proj's y (pitch ld); qkv then holds only the
+    // range's last GCONV - 1 tokens (the next range's and the ring's)
+    auto conv_silu_l2_y = [&](int a, int n, const u16* yr, size_t ld) {
+        constexpr int NB = CH / GDH;
+        par_for((int64_t)n * NB, [&](int64_t k) {
+            const int t = a + (int)(k / NB), b = (int)(k % NB), P = P0 + t, c0 = b * GDH;
+            float* ct = c + (size_t)t * CH;
+            const u16* xt = yr + (size_t)(t - a) * ld;
+            const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
+            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = bf2f(w3[ch]) * bf2f(xt[ch]);
+            for (int j = 1; j < GCONV; j++) {
+                const int pj = P - j;
+                if (pj < 0) break;
+                const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
+                if (pj - P0 >= a) {
+                    const u16* xj = yr + (size_t)(pj - P0 - a) * ld;
+                    for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] += bf2f(wj[ch]) * bf2f(xj[ch]);
+                } else {
+                    const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
+                    for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
+                }
+            }
+            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = silu(ct[ch]);
+            if (b < 2 * GK_H) {
+                float* v = ct + c0;
+                const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
+                for (int d = 0; d < GDH; d++) v[d] *= inv;
+            }
+        });
+    };
+    // direct: q, k, v of the range's last GCONV - 1 tokens only, no z (conv_silu_l2_y and gate_y read them from y)
+    auto unpack = [&](const u16* y, size_t ld, int a, int n, bool direct = false) {
         par_for(n, [&](int i) {
             const int t = a + i;
             const u16* yt = y + (size_t)i * ld;
-            for (int k = 0; k < CH; k++) qkv[(size_t)t * CH + k] = bf2f(yt[k]);
-            for (int k = 0; k < GVD; k++) z[(size_t)t * GVD + k] = bf2f(yt[CH + k]);
+            if (!direct || i >= n - (GCONV - 1))
+                for (int k = 0; k < CH; k++) qkv[(size_t)t * CH + k] = bf2f(yt[k]);
+            if (!direct)
+                for (int k = 0; k < GVD; k++) z[(size_t)t * GVD + k] = bf2f(yt[CH + k]);
             for (int k = 0; k < GV_H; k++) al[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + k]);
             for (int k = 0; k < GV_H; k++) be[(size_t)t * GV_H + k] = bf2f(yt[CH + GVD + GV_H + k]);
         }, n > 1);
     };
-    // a prefill pass in two halves: the NPU's in_proj / out_proj of one half overlaps the host steps of the other
-    // (Q4M_GDN_SPLIT=0: one range; the same operations either way, so the same results)
-    static const bool split_off = std::getenv("Q4M_GDN_SPLIT") && std::atoi(std::getenv("Q4M_GDN_SPLIT")) == 0;
-    if (!split_off && mm && mm->steps() && T >= 256 && !s.spec.on && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr) {
+    // a prefill pass in Q4M_GDN_SPLIT ranges (default 4, at most T / 128; 0: one range): the NPU's out_proj of range
+    // k - 1 and in_proj of range k + 1 (one job, slots k % 3) overlap the host steps of range k. The same host
+    // operations for any number of ranges; the NPU's out_proj rows can move by a bf16 ulp with the run's tile height
+    // (ranges of 512 rows: 128 as in one 2048-row run, the same results)
+    static const int split = [] { const char* e = std::getenv("Q4M_GDN_SPLIT"); return e ? std::atoi(e) : 4; }();
+    if (split > 1 && mm && mm->steps() && T >= 256 && !s.spec.on && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr) {
         if (touching) s.side.wait();   // s.side takes one job at a time
-        const int TA = T / 2 / 64 * 64, TB = T - TA;
+        const int N = std::min(split, T / 128);
+        std::vector<int> ra(N + 1);
+        for (int k = 0; k < N; k++) ra[k] = T * k / N / 64 * 64;
+        ra[N] = T;
+        auto rn = [&](int k) { return ra[k + 1] - ra[k]; };
         struct waiter {
             mm_backend* m;
             ~waiter() {
@@ -1799,42 +1994,48 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             }
         } guard{mm};
         size_t ld = 0;
-        mm->in_put(0, il, x, TA);
-        mm->in_put(1, il, x + (size_t)TA * D, TB);
-        mm->start(0, false, il, TA);
+        // the range's q, k, v and z read from the in_proj's y (valid until its slot is put again, after the gate), not
+        // from an fp32 copy: the same values, about 96 MB per layer less written and read (Q4M_GDN_DIRECT=0: off)
+        static const bool direct_env = !(std::getenv("Q4M_GDN_DIRECT") && std::atoi(std::getenv("Q4M_GDN_DIRECT")) == 0);
+        const bool direct = direct_env && fuse;
+        mm->in_put(0, il, x, rn(0));
+        mm->start(0, false, il, rn(0));
+        for (int k = 0; k < N; k++) {
+            const int a = ra[k], n = rn(k), sk = k % 3;
+            mm->wait();
+            sp.lap("gd_npu");
+            if (k >= 2) mm->out_take((k - 2) % 3, il, rn(k - 2), out + (size_t)ra[k - 2] * D);
+            const u16* y = mm->in_take(sk, il, n, ld);   // (ld is set by the call: not an argument beside it)
+            unpack(y, ld, a, n, direct);
+            if (k + 1 < N) mm->in_put((k + 1) % 3, il, x + (size_t)ra[k + 1] * D, rn(k + 1));
+            if (k >= 1 && k + 1 < N) mm->start_pair((k - 1) % 3, true, rn(k - 1), (k + 1) % 3, false, rn(k + 1), il);
+            else if (k >= 1) mm->start((k - 1) % 3, true, il, rn(k - 1));
+            else if (k + 1 < N) mm->start((k + 1) % 3, false, il, rn(k + 1));
+            sp.lap("gd_in");
+            if (direct) conv_silu_l2_y(a, n, y, ld);
+            else if (fuse) conv_silu_l2(a, n);
+            else {
+                conv(a, n);
+                silu_l2(a, n);
+            }
+            sp.lap("gd_conv");
+            delta(a, n, fuse, direct ? y : nullptr, ld);
+            sp.lap("gd_delta");
+            if (!fuse) gate(a, n);
+            mm->out_put(sk, il, o + (size_t)a * GVD, n);
+            sp.lap("gd_gate");
+        }
         mm->wait();
-        mm->start(1, false, il, TB);
-        const u16* ya = mm->in_take(0, il, TA, ld);   // (ld is set by the call: not an argument beside it)
-        unpack(ya, ld, 0, TA);
-        sp.lap("gd_in");
-        conv(0, TA);
-        sp.lap("gd_conv");
-        silu_l2(0, TA);
-        sp.lap("gd_silu_l2");
-        delta(0, TA);
-        sp.lap("gd_delta");
-        gate(0, TA);
-        sp.lap("gd_gate");
-        mm->out_put(0, il, o, TA);
+        if (N >= 2) mm->out_take((N - 2) % 3, il, rn(N - 2), out + (size_t)ra[N - 2] * D);
+        mm->start((N - 1) % 3, true, il, rn(N - 1));
+        if (tail && *tail) {   // out's rows [0, ra[N - 1]) are final: the caller's work on them during the last out_proj
+            sp.lap("gd_npu");
+            (*tail)(ra[N - 1]);
+            sp.lap("gd_tail");
+        }
         mm->wait();
-        const u16* yb = mm->in_take(1, il, TB, ld);
-        unpack(yb, ld, TA, TB);
-        sp.lap("gd_in");
-        mm->start(0, true, il, TA);
-        conv(TA, TB);
-        sp.lap("gd_conv");
-        silu_l2(TA, TB);
-        sp.lap("gd_silu_l2");
-        delta(TA, TB);
-        sp.lap("gd_delta");
-        gate(TA, TB);
-        sp.lap("gd_gate");
-        mm->out_put(1, il, o + (size_t)TA * GVD, TB);
-        mm->wait();
-        mm->out_take(0, il, TA, out);
-        mm->start(1, true, il, TB);
-        mm->wait();
-        mm->out_take(1, il, TB, out + (size_t)TA * D);
+        sp.lap("gd_npu");
+        mm->out_take((N - 1) % 3, il, rn(N - 1), out + (size_t)ra[N - 1] * D);
         for (int t = std::max(0, T - (GCONV - 1)); t < T; t++)
             std::memcpy(ring + (size_t)((P0 + t) % (GCONV - 1)) * CH, qkv + (size_t)t * CH, CH * sizeof(float));
         sp.lap("gd_out");
@@ -1861,7 +2062,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     sp.lap("gd_in");
 
     const bool fused = fuse && T > 1 && std::getenv("Q4M_TRACE") == nullptr;
-    if (fused) conv_silu_l2(T);
+    if (fused) conv_silu_l2(0, T);
     else conv(0, T);
     // the ring: the raw q, k, v of the last GCONV - 1 positions (read above, so written after; a speculative pass's
     // by spec_commit)
@@ -2243,18 +2444,25 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         }
         for (int st = 1; st < HC; st++) std::memcpy(res + (size_t)t * HCD + st * D, res + (size_t)t * HCD, D * sizeof(float));
     }, T > 1);
+    // a long pass on the prefill backend: the residual as bf16 from here (res: the PLE block's fp32 copy)
+    const bool r16 = res16::on() && mm_ && (T >= res16::min_t() || head_pass(P0, T)) && !npu_checking() && std::getenv("Q4M_TRACE") == nullptr;
+    if (r16 && s.res16.size() < (size_t)T * HCD) s.res16.resize((size_t)T * HCD);
+    u16* const res16 = r16 ? s.res16.data() : nullptr;
+    if (r16) res16::narrow(res16, res, T);
     auto tr = [&](const char* what, int il, const float* v, int n) { trace(what, il, v, n, T); };
     mv_backend* const be = T == 1 ? be_ : nullptr;
     mm_backend* const mm = T > 1 ? (T <= 8 && vb_ ? vb_ : mm_) : nullptr;
     if (be_ && T > 1) be_->idle();
     if (vb_ && mm != vb_) vb_->idle();
-    if (mm) mm->begin();
+    if (mm) mm->begin(P0);
     // a decode pass: the PLE products on the side thread during layer 0 (1K decode: 0.73 ms per token off the host
     // path); a pass that throws waits for its side job (these or gdn_block's) before the ids go away
     // and a pass on the NPU's products too (2K prefill: ~135 ms beside layer 0; Q4M_PLE_SIDE_PF=0: inline)
     static const bool side_off = std::getenv("Q4M_PLE_SIDE") && std::atoi(std::getenv("Q4M_PLE_SIDE")) == 0;
     static const bool side_pf_off = std::getenv("Q4M_PLE_SIDE_PF") && std::atoi(std::getenv("Q4M_PLE_SIDE_PF")) == 0;
-    const bool posted = (be || (mm && !side_pf_off)) && PLE_LAYER > 0 && !side_off;
+    // ple_mm: the products on the prefill backend, in the block (they would hold the host pool on the side)
+    mm_backend* const ple_mm = mm && mm->ple_on(T) ? mm : nullptr;
+    const bool posted = (be || (mm && !ple_mm && !side_pf_off)) && PLE_LAYER > 0 && !side_off;
     struct side_guard {
         state* s;
         ~side_guard() {
@@ -2283,18 +2491,29 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
     const float* pend = nullptr;
     auto combine = [&] {
         if (cf) pend = out;
+        else if (r16) res16::combine(res16, out, inj.data(), T);
         else hc_combine(res, out, inj.data(), T);
     };
     auto take = [&] { return std::exchange(pend, nullptr); };
+    static const bool tail_norm = !(std::getenv("Q4M_TAIL_NORM") && std::atoi(std::getenv("Q4M_TAIL_NORM")) == 0);
+    std::vector<float> tail_rinv;
     for (int il = 0; il < NL; il++) {
         const layer_weights& L = w.layer[il];
         if (il == PLE_LAYER) {
-            if (const float* p = take()) hc_combine(res, p, inj.data(), T);
-            ple_block(L, *ple_, s, ids, T, res, posted);
+            // r16: the PLE block on an fp32 copy of the residual, rounded back
+            const float* p = take();
+            if (r16 && p) res16::combine(res16, p, inj.data(), T);
+            else if (p) hc_combine(res, p, inj.data(), T);
+            if (r16) res16::widen(res, res16, T);
+            ple_block(L, *ple_, s, ids, T, res, posted, ple_mm);
+            if (r16) res16::narrow(res16, res, T);
             tr("ple", il, res, HCD);
             lap(host_prof::PLE);
         }
-        {
+        if (r16) {
+            const float* p = take();
+            hc_mix16(L.hc_attn, res16, T, x, inj.data(), il, false, mm, p, p ? inj.data() : nullptr);
+        } else {
             const float* p = take();
             hc_mix(s, L.hc_attn, res, T, x, inj.data(), il, false, be, mm, p, p ? inj.data() : nullptr);
         }
@@ -2308,14 +2527,23 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         tr("mix_a", il, x, D);
         tr("inj_a", il, inj.data(), HC);
         lap(host_prof::MIX_A);
+        // a GDN layer's split pass: the ffn mixer's norm sweep (with the combine) of the rows whose out is final runs
+        // during the last out_proj (Q4M_TAIL_NORM=0: off; the same values)
+        int done = 0;
+        const std::function<void(int)> tail_fn = [&](int rows) {
+            if (res16::hc_norm_ahead(L.hc_ffn, res16, T, mm, out, inj.data(), rows, tail_rinv)) done = rows;
+        };
         if (is_attn(il)) attn_block(L, il, s, x, T, out, be, mm);
-        else gdn_block(L, il, s, x, T, out, be, mm);
+        else gdn_block(L, il, s, x, T, out, be, mm, r16 && cf && tail_norm ? &tail_fn : nullptr);
         tr(is_attn(il) ? "attn" : "gdn", il, out, D);
         lap(host_prof::MIXER);
         combine();
         tr("res_a", il, res, HCD);
         lap(host_prof::COMB_A);
-        {
+        if (r16) {
+            const float* p = take();
+            hc_mix16(L.hc_ffn, res16, T, x, inj.data(), il, true, mm, p, p ? inj.data() : nullptr, p ? done : 0, &tail_rinv);
+        } else {
             const float* p = take();
             hc_mix(s, L.hc_ffn, res, T, x, inj.data(), il, true, be, mm, p, p ? inj.data() : nullptr);
         }
@@ -2328,7 +2556,10 @@ void model::forward(const int* ids, int T, float* head, const inputs& in, bool c
         tr("res", il, res, HCD);
         lap(host_prof::COMB_F);
     }
-    {
+    if (r16) {
+        const float* p = take();
+        hc_mix16(w.hc_head, res16, T, head, nullptr, -1, false, mm, p, p ? inj.data() : nullptr);
+    } else {
         const float* p = take();
         hc_mix(s, w.hc_head, res, T, head, nullptr, -1, false, be, mm, p, p ? inj.data() : nullptr);
     }

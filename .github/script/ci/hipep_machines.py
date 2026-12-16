@@ -80,9 +80,13 @@ TIERS = ("install", "pr", "full")
 # change's models, else 360 on the full tier and 120 below it. One that tests
 # a model with a long API run (a plan.REASONING_BUDGETS family, whose run_all.py
 # gets suites/api.py's LONG_REASONING_RUN_ALL_TIMEOUT) gets LONG_RUN_MINUTES
-# more: Step 3.5 Flash's takes about 80 minutes on the STX Halo runner.
+# more: Step 3.5 Flash's takes about 80 minutes on the STX Halo runner. One
+# on the full tier gets BENCH_MINUTES more: after its suites it benches every
+# model it tested (build-and-test.yml's "Bench" step, npu_test/bench.py, which
+# stops at 165 minutes).
 MINUTES = {"changed": 600, "full": 360, "below": 120}
 LONG_RUN_MINUTES = 120
+BENCH_MINUTES = 180
 
 
 def load(text: str) -> list[dict]:
@@ -245,6 +249,8 @@ def matrix(machines: list[dict], tier: str, changed: str = "",
         mine_list = [x.strip() for x in mine.split(",") if x.strip()]
         if sizes and long_runs(m, on, mine_list, sizes, set(families), list(models)):
             minutes += LONG_RUN_MINUTES
+        if on == "full":
+            minutes += BENCH_MINUTES
         rows.append({"id": m["id"], "runs-on": m["runs-on"], "max-model-gb": m["max-model-gb"],
                      "tier": on, "changed-models": mine, "minutes": minutes})
     return json.dumps(rows, separators=(",", ":"))

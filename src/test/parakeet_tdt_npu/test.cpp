@@ -2,9 +2,10 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file test.cpp
-/// \brief ParakeetASR (the server's -a parakeet-tdt-v2:0.6b) on one clip, three phases: plain text (json), timed
-///        (verbose_json: segments and word times), and the plain text again (it must repeat exactly). The text must be
-///        within --max_wer of the reference (lower case, punctuation dropped). Exit 0 = pass.
+/// \brief ParakeetASR (the server's -a parakeet-tdt-v2:0.6b or -a parakeet-tdt-v3:0.6b) on one clip, three phases: plain
+///        text (json), timed (verbose_json: segments and word times), and the plain text again (it must repeat exactly).
+///        The text must be within --max_wer of the reference (lower case, punctuation dropped). Then the family's
+///        languages: v2 English only, v3 25 European languages. Exit 0 = pass.
 #include <algorithm>
 #include <cctype>
 #include <fstream>
@@ -108,12 +109,13 @@ int main(int argc, char* argv[]) {
     const auto [canon, info] = models.get_model_info(tag);
     const std::string model_path = models.get_model_path(canon);
     const std::string folder = info.value("xclbin_folder", info.at("name").get<std::string>());
+    const std::string family = info.at("details").at("family").get<std::string>();
     const std::string xclbin_dir =
         vm["host"].as<bool>() ? "" : utils::path_join(utils::find_xclbin_path(), "xclbins", folder);
 
     flm_rt::device npu_device_global = flm_rt::device(0);
     ParakeetASR asr(&npu_device_global, vm["Preemption"].as<bool>());
-    asr.load_model(model_path, xclbin_dir);
+    asr.load_model(model_path, xclbin_dir, family);
     const std::vector<uint8_t> audio = read_file(audio_path);
 
     bool ok = true;
@@ -136,15 +138,26 @@ int main(int argc, char* argv[]) {
     const ParakeetASR::result again = asr.transcribe(audio, "", false);
     if (again.text != plain.text) ok = fail("the second transcript differs: " + again.text);
 
+    const bool v3 = family == "parakeet-tdt-v3";
+    const char* other = v3 ? "zh" : "de";
     bool refused = false;
     try {
-        asr.transcribe(audio, "de", false);
+        asr.transcribe(audio, other, false);
     } catch (const std::invalid_argument&) {
         refused = true;
     }
-    if (!refused) ok = fail("language 'de' was not refused");
+    if (!refused) ok = fail(std::string("language '") + other + "' was not refused");
     for (const char* name : {"en", "EN", "english", "English"})
         if (!asr.has_language(name)) ok = fail(std::string("language '") + name + "' was refused");
+    if (v3) {
+        for (const char* name : {"de", "German", "uk", "ukrainian", "MT", "Maltese"})
+            if (!asr.has_language(name)) ok = fail(std::string("language '") + name + "' was refused");
+        for (const char* name : {"ja", "ar", "xx", "Japanese"})
+            if (asr.has_language(name)) ok = fail(std::string("language '") + name + "' was accepted");
+        // v3 reports the requested language's code, none when none was asked for
+        if (!plain.language.empty() || timed.language != "en")
+            ok = fail("reported languages '" + plain.language + "', '" + timed.language + "' (want '', 'en')");
+    }
 
     std::cout << (ok ? "PASS" : "FAILED") << std::endl;
     return ok ? 0 : 1;

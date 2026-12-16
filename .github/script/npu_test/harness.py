@@ -114,7 +114,10 @@ class KnownFailures:
          "labels": ["*"], "owner": "<login>", "issue": "<url>", "expires": "YYYY-MM-DD",
          "why": "<one line>"}
     case, models and labels (the job's --label) are fnmatch patterns; models
-    and labels default to every one. A FAIL that matches an entry whose
+    and labels default to every one. A portable test job runs its chat suite
+    as a part of its own, labelled <label>-chat (build-and-test.yml): an
+    entry for that job's chat failures names <label>-chat, or <label>* for
+    both parts. A FAIL that matches an entry whose
     expires is today or later becomes a WARN that names the entry, so the
     run (the nightly above all) stays green and a new failure stands out. An
     expired entry is ignored: its failure fails the run again, and ci-alert

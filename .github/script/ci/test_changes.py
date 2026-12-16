@@ -30,6 +30,10 @@ def families(out: dict[str, str]) -> set[str]:
     return set(filter(None, out["families"].split(",")))
 
 
+def one_model(out: dict[str, str]) -> set[str]:
+    return set(filter(None, out["one_model_families"].split(",")))
+
+
 class FakeGit:
     """Stands in for changes.Git: fixed file contents and changed lines."""
 
@@ -192,7 +196,8 @@ class Cli(unittest.TestCase):
     def test_docs_only(self):
         out = cli("--files", "docs/docs/models/d3.md", "README.md", "src/README.md",
                   "assets/logo.png", "src/tb_files/panda.png", "src/iceCream.jpg",
-                  "src/home_install.sh~", ".github/ISSUE_TEMPLATE/bug.yml", "src/wix/.gitignore")
+                  "src/home_install.sh~", ".github/ISSUE_TEMPLATE/bug.yml", "src/wix/.gitignore",
+                  ".github/ci/MERGE_QUEUE.md")
         self.assertEqual(out["run_tests"], "false")
         self.assertEqual(out["families"], "")
         self.assertEqual(out["asr_full"], "false")
@@ -450,8 +455,9 @@ class Cli(unittest.TestCase):
     def test_engine_paths(self):
         cases = {
             "src/include/AutoModel/modeling_lfm2.hpp": {"lfm2", "lfm2.5-tk"},
-            # d1 runs on the lfm3 engine; the frontend file selects it with the engine, as qwen3vl-flash above.
-            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark", "d1"},
+            # d1 runs on the lfm3 engine library, but not through its frontend (FRONTEND_FAMILIES):
+            # it loads through AutoDecisionModel/d1_decision_model.cpp and d1_npu, never LFM3.
+            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark"},
             "src/lib/hrx/liblfm3_npu.so": {"lfm3", "lfm3-dspark", "d1"},
             "src/common/AutoModel/modeling_qwen3vl_image.cpp": {"qwen3vl", "qwen3vl-flash"},
             # One file, two frontends: Gemma4e_DFlash and Gemma4e_DFlash_Flash.
@@ -512,7 +518,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "summary"])
+                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -683,6 +689,475 @@ class Cli(unittest.TestCase):
         self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["hipep"], "true")
         # Documentation alone still runs nothing.
         self.assertFalse(changes.decide(["docs/index.md"]).runs_hipep())
+
+
+class Panel(unittest.TestCase):
+    """panel: on a pull request, a change that reaches beyond the families it
+    names runs a panel of small models in every product test job's chat
+    suite, not one model of every family."""
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def panel(self, *files, event="pull_request"):
+        return self.out(*files, event=event)["panel"]
+
+    def test_shared_code(self):
+        # Anything no family owns: the server, the chat formats, the AutoModel
+        # glue, the CI and the harness, the tests, speech code.
+        for files in (("src/server/rest_handler.cpp",), ("src/common/chat/chat_format.cpp",),
+                      ("src/include/chat/chat_format.hpp", "src/server/server_routes.cpp"),
+                      ("src/server/rest_handler.cpp", "src/server/http_guard.hpp"),
+                      ("src/common/AutoModel/automodel.cpp",), ("src/include/buffer.hpp",),
+                      ("src/server/rest_handler.cpp", "src/common/AutoModel/automodel.cpp"),
+                      (".github/script/ci/changes.py",), (".github/actions/detect-changes/action.yml",),
+                      (".github/script/npu_test/plan.py",), (".github/script/npu_test/harness.py",),
+                      (".github/actions/npu-test/action.yml",), ("src/test/openai_api_test/test_usage.py",),
+                      ("src/common/audio/x.cpp",), ("src/server/multipart.cpp",)):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((out["panel"], out["families_only"]), ("server", "false"))
+
+    def test_npu_runtime_code(self):
+        # XRT's and HRX's runtime layer; the dev-kit engines it rebuilds are still built and staged.
+        for files in (("hrx-integration/hrx-release.env",), ("hrx-integration/fetch-hrx-release.sh",),
+                      ("src/lib/xrt/libaiebu.a",), ("src/lib/xrt/aiebu_static.lib",),
+                      (".github/windows-deps/setup_windows_deps.ps1",), ("src/include/aiebu/aiebu.h",),
+                      ("src/include/npu_utils/npu_utils_hrx.hpp",), ("src/include/hrx_cpp/hrx_cpp.hpp",),
+                      ("src/include/device_runtime.hpp",), ("src/common/npu_device.cpp", "src/server/http_guard.hpp"),
+                      ("src/common/npu_platform.cpp",)):
+            with self.subTest(files=files):
+                self.assertEqual(self.panel(*files), "server")
+        out = self.out("hrx-integration/hrx-release.env")
+        self.assertEqual((out["devkit_stage"], out["devkit_runtimes"], out["devkit_engines"]), ("true", "hrx", "all"))
+        out = self.out("src/lib/xrt/libaiebu.a")
+        self.assertEqual((out["devkit_stage"], out["devkit_runtimes"]), ("true", "xrt,hrx"))
+
+    def test_every_dev_kit_engine(self):
+        # Shared engine code rebuilds and stages every engine; the jobs run the panel.
+        out = self.out("flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp")
+        self.assertEqual((out["run_tests"], out["devkit_stage"], out["panel"]), ("false", "true", "server"))
+        self.assertEqual(self.panel("flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp", "src/server/http_guard.hpp"),
+                         "server")
+
+    def test_http_plumbing_alone(self):
+        self.assertEqual(self.panel("src/server/http_guard.hpp", "src/server/error_model.hpp"), "http")
+
+    def test_beside_a_family_file(self):
+        # The touched family still runs beside the panel: one model when only
+        # its frontend changed (one_model_families), every model for its engine.
+        for extra in ("src/server/rest_handler.cpp", "src/common/AutoModel/automodel.cpp"):
+            with self.subTest(extra=extra):
+                out = self.out(extra, "src/common/AutoModel/modeling_lfm3.cpp")
+                self.assertEqual((out["panel"], "lfm3" in one_model(out)), ("server", True))
+                out = self.out(extra, "src/lib/xrt/lfm3_npu.dll")
+                self.assertEqual((out["panel"], "lfm3" in families(out)), ("server", True))
+
+    def test_only_on_pull_requests(self):
+        for event in ("push", "merge_group", "schedule", ""):
+            with self.subTest(event=event):
+                self.assertEqual(self.panel("src/common/AutoModel/automodel.cpp", event=event), "")
+
+    def test_a_reach_not_known_file_by_file_keeps_the_whole_tier(self):
+        # A catalog field every model reads.
+        base = json.dumps({"model_path": "models", "models": {}})
+        head = json.dumps({"model_path": "models2", "models": {}})
+        git = FakeGit(base={changes.MODEL_LIST: base}, head={changes.MODEL_LIST: head})
+        d = changes.decide([changes.MODEL_LIST, "src/server/rest_handler.cpp"], git, head)
+        d.pull_request = True
+        self.assertEqual((d.tier_block, d.panel()), (changes.MODEL_LIST, ""))
+        # A dev-kit file in no area, an engines.json that cannot be compared.
+        for path, why in (("flm-dev-kit/NEW_AREA/x.cpp", "in no dev-kit area"),
+                          (changes.DEVKIT_ENGINES, "cannot compare it with the base")):
+            with self.subTest(path=path):
+                d = changes.decide([path, "src/server/rest_handler.cpp"])
+                d.pull_request = True
+                self.assertEqual((d.tier_block, d.panel()), (f"{path} ({why})", ""))
+        # The changed files unknown, or none.
+        for files in (None, []):
+            with self.subTest(files=files):
+                d = changes.decide(files)
+                d.pull_request = True
+                self.assertEqual(d.panel(), "")
+
+    def test_confined_or_nothing_to_test(self):
+        for files in (("src/lib/xrt/lfm3_npu.dll",), ("flm-dev-kit/FLM_DLL/detail/d1o_npu/d1o_attn.cpp",)):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((out["families_only"], out["panel"]), ("true", ""))
+        self.assertEqual(self.panel("docs/index.md"), "")
+
+
+class HipepSmoke(unittest.TestCase):
+    """hipep_smoke: shared code on the oga-hipep path alone runs one small model
+    on Test Windows HIPEP; the backend, a GPU family's frontend and its catalog
+    entries run the whole GPU panel."""
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def test_shared_code_alone_is_a_smoke_test(self):
+        for files in (("src/server/rest_handler.cpp",), ("src/include/prefix_slot_cache.hpp",),
+                      ("src/server/rest_handler.cpp", "src/common/chat/chat_format.cpp")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", changes.HIPEP_SMOKE_MODEL))
+
+    def test_gpu_code_runs_the_whole_panel(self):
+        for extra in ("src/common/oga/oga_backend.cpp", "src/common/AutoModel/modeling_qwen3_5vl.cpp"):
+            with self.subTest(extra=extra):
+                for files in ((extra,), ("src/server/rest_handler.cpp", extra)):
+                    out = self.out(*files)
+                    self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+
+    def test_pull_requests_and_the_merge_queue(self):
+        # The queue gets the smoke test too; pushes to main and the nightly run the whole GPU panel.
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                self.assertEqual(self.out("src/server/rest_handler.cpp", event=event)["hipep_smoke"],
+                                 changes.HIPEP_SMOKE_MODEL)
+        for event in ("push", "schedule", ""):
+            with self.subTest(event=event):
+                self.assertEqual(self.out("src/server/rest_handler.cpp", event=event)["hipep_smoke"], "")
+
+    def test_gpu_suite_tests_run_the_whole_panel(self):
+        # The harness and the tests of a suite Test Windows HIPEP runs, even on its shared path.
+        for path in (".github/script/npu_test/console.py", ".github/script/npu_test/assets/test_image1.jpg",
+                     ".github/script/npu_test/suites/shutdown.py"):
+            with self.subTest(path=path):
+                self.assertTrue(changes.gpu_suite_test(path))
+                out = self.out(path)
+                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+        self.assertFalse(changes.gpu_suite_test("src/server/rest_handler.cpp"))
+
+    def test_the_code_that_picks_the_panel_runs_it(self):
+        # A pull request that changes the GPU panel (plan.py) or the backend registry tests that panel.
+        for path in (".github/script/npu_test/plan.py", "src/common/AutoModel/builtin_backends.cpp"):
+            with self.subTest(path=path):
+                out = self.out(path)
+                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+        # The rest of the harness runs in the smoke test itself.
+        self.assertEqual(self.out(".github/script/npu_test/harness.py")["hipep_smoke"], changes.HIPEP_SMOKE_MODEL)
+
+    def test_rerank_endpoint_tests_the_reranker(self):
+        out = self.out("src/server/rerank_handler.cpp")
+        self.assertEqual((families(out), out["suites"]), ({"qwen3-reranker"}, "rerank"))
+
+    def test_no_hipep_no_smoke(self):
+        out = self.out("src/lib/xrt/lfm3_npu.dll")
+        self.assertEqual((out["hipep"], out["hipep_smoke"]), ("false", ""))
+
+    def test_the_model_is_a_small_oga_hipep_entry(self):
+        cat = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        entry = cat[changes.HIPEP_SMOKE_MODEL]
+        self.assertTrue(changes.runs_on_gpu(changes.HIPEP_SMOKE_MODEL, entry))
+        self.assertLess(entry.get("size", 0), 8e9)
+
+
+class FamiliesOnly(unittest.TestCase):
+    """families_only: a pull request whose product files reach only their
+    own families tests those alone."""
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def test_engine_code_and_libraries(self):
+        for files in (("src/lib/xrt/lfm3_npu.dll",), ("src/common/AutoModel/modeling_lfm3.cpp",),
+                      ("src/lib/xrt/lfm3_npu.dll", "src/lib/hrx/lfm3_npu.dll", "docs/index.md")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual(out["families_only"], "true")
+                # The frontend's family is one model (one_model_families), the engine's every model.
+                self.assertIn("lfm3", families(out) | one_model(out))
+
+    def test_only_on_pull_requests(self):
+        for event in ("push", "merge_group", "schedule", ""):
+            with self.subTest(event=event):
+                self.assertEqual(self.out("src/lib/xrt/lfm3_npu.dll", event=event)["families_only"], "false")
+
+    def test_anything_unconfined_turns_it_off(self):
+        for extra in ("src/server/server.cpp", "src/test/openai_api_test/test_usage.py",
+                      ".github/script/npu_test/harness.py", "src/xclbins/Whisper-V3-Turbo-NPU2/x.xclbin"):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.out("src/lib/xrt/lfm3_npu.dll", extra)["families_only"], "false")
+                self.assertEqual(self.out(extra)["families_only"], "false")
+
+    def test_nothing_to_test(self):
+        self.assertEqual(self.out("docs/index.md")["families_only"], "false")
+
+    def test_targeted_dev_kit_engine(self):
+        # devkit-stage tests the staged engines' families: those alone.
+        out = self.out("flm-dev-kit/FLM_DLL/detail/d1o_npu/d1o_attn.cpp")
+        self.assertEqual((out["run_tests"], out["devkit_families"], out["families_only"]), ("false", "d1", "true"))
+        out = self.out("flm-dev-kit/FLM_DLL/include/causal_lm.hpp")
+        self.assertEqual(out["families_only"], "false")
+
+    def test_shared_dev_kit_code(self):
+        # Shared engine code rebuilds every engine: their families are not "only".
+        d = changes.Decision(pull_request=True, families={"lfm3"}, suites={"chat"}, devkit_everything=True)
+        self.assertFalse(d.families_only())
+        d.devkit_everything = False
+        self.assertTrue(d.families_only())
+        d.unconfine("x")
+        self.assertFalse(d.families_only())
+
+
+class OneModelFamilies(unittest.TestCase):
+    """one_model_families: a pull request that reaches a family through its
+    frontend alone tests one model of it; its engine, its catalog entries or
+    a new model test every model (families), and win when both reach it. The
+    draft families whose frontend serves two kinds of drafter stay in full."""
+
+    GEMMA4E = {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"}
+    # Gemma4e_DFlash(_Flash): an MTP assistant or a DFlash draft, by package (TWO_DRAFTER_FAMILIES).
+    DRAFT = {"gemma4e-dflash", "gemma4e-dflash-flash"}
+    # The lfm3 frontend serves lfm3 and lfm3-dspark; the lfm3 engine library d1 too.
+    LFM3 = {"lfm3", "lfm3-dspark"}
+    LFM3_ENGINE = LFM3 | {"d1"}
+
+    def out(self, *files, event="pull_request"):
+        return cli("--files", *files, "--event", event)
+
+    def test_a_frontend_alone_is_one_model_of_each_family(self):
+        gemma = self.GEMMA4E - self.DRAFT
+        for files, full, one in ((("src/common/AutoModel/modeling_gemma4e.cpp",), self.DRAFT, gemma),
+                                 (("src/include/AutoModel/modeling_gemma4e.hpp",
+                                   "src/common/AutoModel/modeling_gemma4e_image.cpp"), self.DRAFT, gemma),
+                                 (("src/common/AutoModel/modeling_gemma4e_audio.cpp",), self.DRAFT, gemma),
+                                 (("src/common/AutoModel/modeling_lfm3.cpp",), set(), self.LFM3)):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((families(out), one_model(out)), (full, one))
+                # Test Windows HIPEP still treats them all as touched (one model of each, as always).
+                self.assertEqual(set(out["hipep_families"].split(",")), full | one)
+                self.assertIn("one model each (frontend only): " + ", ".join(sorted(one)), out["summary"])
+        # Confined to its families, so families_only too; beside shared code, still one model each.
+        self.assertEqual(self.out("src/common/AutoModel/modeling_lfm3.cpp")["families_only"], "true")
+        out = self.out("src/common/AutoModel/modeling_lfm3.cpp", "src/common/AutoModel/automodel.cpp")
+        self.assertEqual((out["families_only"], families(out), one_model(out)), ("false", set(), self.LFM3))
+
+    def test_draft_families_stay_in_full(self):
+        # One frontend serves both an MTP assistant and a DFlash draft, and each family has a
+        # model of each kind: one model would test one drafter, so every model (MTP and DFlash) runs.
+        self.assertEqual(changes.TWO_DRAFTER_FAMILIES, self.DRAFT)
+        for files in (("src/common/AutoModel/modeling_gemma4e.cpp",),
+                      ("src/common/AutoModel/modeling_gemma4e_dflash.cpp",),
+                      ("src/include/AutoModel/modeling_gemma4e.hpp", "src/common/AutoModel/automodel.cpp")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual(families(out), self.DRAFT)
+                self.assertEqual(one_model(out) & self.DRAFT, set())
+                self.assertIn("families in full: gemma4e-dflash, gemma4e-dflash-flash", out["summary"])
+        out = self.out("src/common/AutoModel/modeling_gemma4e_dflash.cpp")
+        self.assertEqual((one_model(out), out["families_only"]), (set(), "true"))
+
+    def test_the_lfm3_frontend_is_not_d1s(self):
+        # d1 runs on the lfm3 engine library but loads through AutoDecisionModel and d1_npu,
+        # never LFM3: a change to the frontend alone tests no d1 model and no decision suite.
+        out = self.out("src/common/AutoModel/modeling_lfm3.cpp")
+        self.assertEqual((families(out), one_model(out)), (set(), self.LFM3))
+        self.assertNotIn("decision", out["suites"].split(","))
+        self.assertEqual(families(self.out("src/lib/xrt/lfm3_npu.dll")), self.LFM3_ENGINE)
+
+    def test_engine_code_keeps_every_model(self):
+        for files, expected in ((("src/lib/xrt/lfm3_npu.dll",), self.LFM3_ENGINE),
+                                (("src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp",), self.GEMMA4E),
+                                (("src/lib/hrx/gemma4e_dflash.dll",), {"gemma4e-dflash"}),
+                                (("src/xclbins/Gemma3-4B-NPU2/a.xclbin",), {"gemma3"}),
+                                (("src/detail/gemm/gemm.cpp",), {"gemma4e", "gemma4e-flash"}),
+                                # The modeling_* frontends only: a subsystem's own frontend counts as its engine.
+                                (("src/common/parakeet_tdt/x.cpp",), {"parakeet-tdt-v2", "parakeet-tdt-v3"})):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((families(out), one_model(out)), (expected, set()))
+
+    def test_the_engine_wins_where_both_reach(self):
+        for files in (("src/common/AutoModel/modeling_lfm3.cpp", "src/lib/xrt/lfm3_npu.dll"),
+                      ("src/lib/xrt/lfm3_npu.dll", "src/common/AutoModel/modeling_lfm3.cpp")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((families(out), one_model(out)), (self.LFM3_ENGINE, set()))
+        # Only the families both reach: the gemma4e frontend beside the gemma4e-flash engine.
+        out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", "src/lib/hrx/gemma4e_flash.dll")
+        self.assertEqual((families(out), one_model(out)), (self.DRAFT | {"gemma4e-flash"}, {"gemma4e"}))
+        self.assertEqual(set(out["hipep_families"].split(",")), self.GEMMA4E)
+
+    def test_catalog_entries_and_new_models_win_where_both_reach(self):
+        # #1495's shape: a frontend beside catalog entries (an edit, a new model).
+        base = json.loads(catalog(lfm3__a=("LFM3", "lfm3"), dspark__a=("DSPARK", "lfm3-dspark"),
+                                  d1__a=("D1", "d1")))
+        head = json.loads(json.dumps(base))
+        head["models"]["lfm3"]["a"]["default_context_length"] = 8192
+        head["models"]["d1"]["b"] = {"name": "D1-B", "details": {"family": "d1"}}
+        b, h = json.dumps(base), json.dumps(head)
+        git = FakeGit(base={changes.MODEL_LIST: b}, head={changes.MODEL_LIST: h})
+        d = changes.decide([changes.MODEL_LIST, "src/common/AutoModel/modeling_lfm3.cpp"], git, h)
+        d.pull_request = True
+        out = d.outputs()
+        self.assertEqual((families(out), one_model(out), out["new_models"]),
+                         ({"lfm3", "d1"}, {"lfm3-dspark"}, "d1:b"))
+
+    def test_only_on_pull_requests(self):
+        # A push, a merge queue entry: every model, as before (the net for a frontend that branches by model).
+        for event in ("push", "merge_group", "schedule", ""):
+            with self.subTest(event=event):
+                out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", event=event)
+                self.assertEqual((families(out), one_model(out)), (self.GEMMA4E, set()))
+                self.assertNotIn("one model each", out["summary"])
+
+    def test_a_family_the_head_catalog_lacks_is_dropped(self):
+        d = changes.decide(["src/common/AutoModel/modeling_lfm3.cpp"], None, catalog(lfm3__a=("LFM3", "lfm3")))
+        d.pull_request = True
+        self.assertEqual((d.outputs()["families"], d.outputs()["one_model_families"]), ("", "lfm3"))
+
+    def test_a_verified_swap_names_none(self):
+        d = changes.decide(["src/common/AutoModel/modeling_lfm3.cpp"])
+        d.pull_request = True
+        d.skip_for_swap()
+        out = d.outputs()
+        self.assertEqual((out["families"], out["one_model_families"], out["hipep_families"]), ("", "", ""))
+        self.assertFalse(d.families_only())
+
+
+BAT_TEXT = """name: Build and Test
+on:
+  pull_request:
+env:
+  A: 1
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo changes
+  devkit-engines:
+    uses: ./.github/workflows/devkit-engines.yml
+  test-win-hipep:
+    runs-on: windows
+    steps:
+      # a comment
+      - run: echo hipep
+  summary:
+    runs-on: ubuntu-latest
+"""
+
+
+class BuildAndTestScope(unittest.TestCase):
+    """build-and-test.yml is dev-kit CI only where the dev-kit jobs run."""
+
+    def decide(self, head: str, base: str = BAT_TEXT):
+        git = FakeGit(base={changes.BUILD_AND_TEST: base}, head={changes.BUILD_AND_TEST: head})
+        return changes.decide([changes.BUILD_AND_TEST], git)
+
+    def test_product_job_only(self):
+        d = self.decide(BAT_TEXT.replace("echo hipep", "echo hipep --bench"))
+        self.assertEqual(d.devkit_areas, set())
+        self.assertTrue(any("no dev-kit area" in r and "test-win-hipep" in r for r in d.reasons))
+
+    def test_comments_only(self):
+        d = self.decide(BAT_TEXT.replace("# a comment", "# another comment\n      # and more"))
+        self.assertEqual(d.devkit_areas, set())
+        d = self.decide(BAT_TEXT.replace("env:", "# header comment\nenv:"))
+        self.assertEqual(d.devkit_areas, set())
+
+    def test_devkit_jobs_changes_and_summary(self):
+        for old, new in (("devkit-engines.yml", "devkit-engines.yml\n    with: {engines: all}"),
+                         ("echo changes", "echo changes2"),
+                         ("  summary:\n    runs-on: ubuntu-latest", "  summary:\n    runs-on: ubuntu-24.04")):
+            with self.subTest(new=new):
+                self.assertEqual(self.decide(BAT_TEXT.replace(old, new)).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_outside_jobs(self):
+        for old, new in (("  A: 1", "  A: 2"), ("  pull_request:", "  pull_request:\n  merge_group:")):
+            with self.subTest(new=new):
+                self.assertEqual(self.decide(BAT_TEXT.replace(old, new)).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_step_moved_between_jobs_counts(self):
+        # A step taken out of test-win-hipep and put into changes: a dev-kit change.
+        head = BAT_TEXT.replace("      # a comment\n      - run: echo hipep\n", "      # a comment\n")
+        head = head.replace("      - run: echo changes\n", "      - run: echo changes\n      - run: echo hipep\n")
+        self.assertEqual(self.decide(head).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_long_block_moved_across_a_job_boundary_counts(self):
+        # A block longer than the boundary between a dev-kit job and the next
+        # (product) job, moved across it: a line diff keeps the block equal and
+        # shows only the next job's header as changed. The view does not.
+        block = "".join(f"      - run: echo step {i}\n" for i in range(12))
+        base = ("jobs:\n  devkit-stage:\n    runs-on: ubuntu-latest\n    steps:\n" + block
+                + "  npu-gate:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo gate\n")
+        head = ("jobs:\n  devkit-stage:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo kept\n"
+                + "  npu-gate:\n    runs-on: ubuntu-latest\n    steps:\n" + block + "      - run: echo gate\n")
+        base = base.replace("      - run: echo step 0\n", "      - run: echo kept\n      - run: echo step 0\n")
+        self.assertEqual(self.decide(head, base).devkit_areas, changes.ALL_DEVKIT_AREAS)
+        # The same block moved within npu-gate alone is not one.
+        gate = "jobs:\n  devkit-stage:\n    runs-on: ubuntu-latest\n  npu-gate:\n    steps:\n"
+        self.assertEqual(self.decide(gate + "      - run: echo gate\n" + block,
+                                     gate + block + "      - run: echo gate\n").devkit_areas, set())
+
+    def test_alias_in_a_devkit_job_fails_closed(self):
+        anchored = BAT_TEXT.replace("      - run: echo hipep\n", "      - &step\n        run: echo hipep\n")
+        aliased = anchored.replace("      - run: echo changes\n", "      - run: echo changes\n      - *step\n")
+        # Only the anchor's job changed, but a dev-kit job reads it.
+        self.assertEqual(self.decide(aliased.replace("echo hipep", "echo hipep2"), aliased).devkit_areas,
+                         changes.ALL_DEVKIT_AREAS)
+        # A glob is no alias.
+        globbed = BAT_TEXT.replace("      - run: echo changes\n", "      - run: ls src/*.py\n")
+        self.assertEqual(self.decide(globbed.replace("echo hipep", "echo hipep2"), globbed).devkit_areas, set())
+
+    def test_unusual_job_keys_fail_closed(self):
+        for key in ("  'devkit-x':", "  devkit-x: {uses: ./x.yml}", '  "test-x":'):
+            with self.subTest(key=key):
+                text = BAT_TEXT.replace("  summary:\n", f"{key}\n    runs-on: x\n  summary:\n")
+                self.assertEqual(self.decide(text.replace("echo hipep", "echo hipep2"), text).devkit_areas,
+                                 changes.ALL_DEVKIT_AREAS)
+
+    def test_new_devkit_job(self):
+        head = BAT_TEXT.replace("  summary:", "  devkit-new:\n    runs-on: ubuntu-latest\n  summary:")
+        self.assertEqual(self.decide(head).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_unreadable_fails_closed(self):
+        self.assertEqual(changes.decide([changes.BUILD_AND_TEST]).devkit_areas, changes.ALL_DEVKIT_AREAS)
+        git = FakeGit(base={}, head={changes.BUILD_AND_TEST: BAT_TEXT})
+        self.assertEqual(changes.decide([changes.BUILD_AND_TEST], git).devkit_areas, changes.ALL_DEVKIT_AREAS)
+
+    def test_job_of_lines(self):
+        jobs = changes.workflow_job_of_lines(BAT_TEXT)
+        lines = BAT_TEXT.splitlines()
+        self.assertIsNone(jobs[lines.index("  A: 1")])
+        self.assertIsNone(jobs[lines.index("jobs:")])
+        self.assertEqual(jobs[lines.index("      - run: echo hipep")], "test-win-hipep")
+        self.assertEqual(jobs[lines.index("  summary:")], "summary")
+
+    def test_real_workflow_names_the_devkit_jobs(self):
+        # The jobs a dev-kit CI change runs (every dev-kit job but the bench,
+        # which a CI change does not select) need only jobs DEVKIT_BAT_JOBS
+        # names, so a change to what they need is dev-kit CI too. summary
+        # needs every job by design.
+        text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8")
+        # Its dev-kit view reads (plain job keys, no YAML alias in a dev-kit job), so
+        # a product-job edit is judged by the view, not failed closed.
+        self.assertIn("devkit-engines", changes.devkit_bat_view(text))
+        owner = changes.workflow_job_of_lines(text)
+        jobs = {j for j in owner if j}
+        self.assertLessEqual({"changes", "devkit-engines", "devkit-xclbins", "devkit-stage", "summary"}, jobs)
+        dev = {j for j in jobs if changes.DEVKIT_BAT_JOBS.match(j)}
+        needs: dict = {}
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            m = re.match(r"^    needs:(.*)$", line)
+            if not (m and owner[i]):
+                continue
+            names = re.findall(r"[A-Za-z0-9_-]+", m.group(1))
+            j = i + 1
+            while not names and j < len(lines) and re.match(r"^      - ", lines[j]):
+                names.append(lines[j].split("- ", 1)[1].strip())
+                j += 1
+            needs[owner[i]] = set(names)
+        self.assertTrue(needs.get("summary"), "summary's needs were not read")
+        for job in sorted(dev - {"summary"}):
+            if job.startswith("devkit-bench"):
+                continue
+            with self.subTest(job=job):
+                self.assertLessEqual(needs.get(job, set()) & jobs, dev, f"{job} needs a job outside DEVKIT_BAT_JOBS")
 
 
 class Decide(unittest.TestCase):

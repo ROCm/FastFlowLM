@@ -314,14 +314,14 @@ On `/v1/chat/completions`, `reasoning_effort` accepts the seven OpenAI levels (`
 | `no_think` | **HTTP 400** | **HTTP 400** | `no_think` | **HTTP 400** |
 | anything else | **HTTP 400** | **HTTP 400** | **HTTP 400** | numeric string in `[0, 0.99]`, else **HTTP 400** |
 
-For the Qwen3 and Qwen3.5 models, FLM also reads the switch from the shape Qwen's model card uses, so a client written for another Qwen server works unchanged:
+For the Qwen3, Qwen3.5, Qwen4, MiniCPM5 and LFM3 models, FLM also reads the switch from the shape Qwen's model card uses, so a client written for another Qwen server works unchanged:
 
 ```python
 client.chat.completions.create(model="qwen3.5:9b", messages=msgs,
                                extra_body={"chat_template_kwargs": {"enable_thinking": False}})
 ```
 
-`chat_template_kwargs.enable_thinking` means the same as `think`. Only this one key is read; other keys in `chat_template_kwargs` are ignored. A `null` container or value counts as not sent. A value that is not `true` or `false`, a `chat_template_kwargs` that is not an object, or a request whose `think` or `reasoning_effort` says the opposite is rejected with HTTP 400 before any output. Other models ignore the field.
+`chat_template_kwargs.enable_thinking` means the same as `think`. It is the only key read, except that Qwen4 also reads its template's `chat_template_kwargs.reasoning_effort` (see the [Qwen page](https://fastflowlm.com/docs/models/qwen/)); other keys in `chat_template_kwargs` are ignored. A `null` container or value counts as not sent. A value that is not `true` or `false`, a `chat_template_kwargs` that is not an object, or a request whose `think` or `reasoning_effort` says the opposite is rejected with HTTP 400 before any output. Other models ignore the field.
 
 > ℹ️ **The setting applies to its own request.** A request that doesn't mention `think` or `reasoning_effort` gets the model's default, not what an earlier request set. This holds for the `reasoning_effort` levels of GPT-OSS, Hy-Memory and Inkling-2 too.
 
