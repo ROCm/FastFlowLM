@@ -27,6 +27,19 @@ inline void store16(bf16* p, __m512 v) {
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), _mm512_cvtepi32_epi16(_mm512_srli_epi32(r, 16)));
 }
 inline void store16(float* p, __m512 v) { _mm512_storeu_ps(p, v); }
+/// \brief store16 as a streaming store (p 32-byte aligned): for rows the NPU reads next
+///        and the host does not, so that they cost no read for ownership and their
+///        flush finds no dirty line. The writer fences (_mm_sfence) before the flush.
+inline void store16_nt(bf16* p, __m512 v) {
+    const __m512i i = _mm512_castps_si512(v);
+    const __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(i, 16), _mm512_set1_epi32(1));
+    const __m512i r = _mm512_add_epi32(i, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), lsb));
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(p), _mm512_cvtepi32_epi16(_mm512_srli_epi32(r, 16)));
+}
+template <bool NT>
+inline void store16_to(bf16* p, __m512 v) {
+    if constexpr (NT) store16_nt(p, v); else store16(p, v);
+}
 
 /// \brief sum of x[d]^2 over D (a multiple of 16), fp32 lanes
 template <typename T>
@@ -66,6 +79,8 @@ inline void rms_norm(TO* out, size_t ldo, const TI* x, size_t ldx, const bf16* w
 ///        is not null, into `out` (may be `h`); DH a multiple of 32
 /// \note x * cos + rotate_half(x) * sin, rotate_half(x) = [-x2, x1]; cos / sin fp32 as
 ///       transformers. The pairs past the rotated part have inv_freq 0: cos 1, sin 0.
+/// \tparam NT streaming stores into `out` (32-byte aligned)
+template <bool NT = false>
 inline void head_norm_rope(bf16* out, const bf16* h, const bf16* w, int DH, float eps,
                            const float* cos_t, const float* sin_t, float* n) {
     const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(sum_squares(h, DH) / DH + eps));
@@ -74,15 +89,15 @@ inline void head_norm_rope(bf16* out, const bf16* h, const bf16* w, int DH, floa
         _mm512_storeu_ps(n + d, w ? _mm512_mul_ps(v, load16(w + d)) : v);
     }
     if (!cos_t) {
-        for (int d = 0; d < DH; d += 16) store16(out + d, _mm512_loadu_ps(n + d));
+        for (int d = 0; d < DH; d += 16) store16_to<NT>(out + d, _mm512_loadu_ps(n + d));
         return;
     }
     const int half = DH / 2;
     for (int i = 0; i < half; i += 16) {
         const __m512 x1 = _mm512_loadu_ps(n + i), x2 = _mm512_loadu_ps(n + i + half);
         const __m512 c = _mm512_loadu_ps(cos_t + i), sn = _mm512_loadu_ps(sin_t + i);
-        store16(out + i, _mm512_fmsub_ps(x1, c, _mm512_mul_ps(x2, sn)));
-        store16(out + i + half, _mm512_fmadd_ps(x2, c, _mm512_mul_ps(x1, sn)));
+        store16_to<NT>(out + i, _mm512_fmsub_ps(x1, c, _mm512_mul_ps(x2, sn)));
+        store16_to<NT>(out + i + half, _mm512_fmadd_ps(x2, c, _mm512_mul_ps(x1, sn)));
     }
 }
 
@@ -107,13 +122,19 @@ inline void rope_table(std::vector<float>& cos_t, std::vector<float>& sin_t, con
 /// \param q_out k_out v_out: q normed + roped (in place in qkv), K normed + roped, V
 ///        v_normed (unweighted), [L][k_dim] each
 /// \param cos_t sin_t the chunk's rope_table, [L][DH / 2]
+/// \param stream q, K and V with streaming stores (store16_nt), when the NPU reads them
+///        next (taken only when every output row is 32-byte aligned)
 inline void qkv_norm_rope(bf16* qkv, bf16* k_out, bf16* v_out, int L, int num_heads, int num_kv_heads, int DH,
                           bool k_eq_v, const float* cos_t, const float* sin_t, const bf16* q_norm_w,
-                          const bf16* k_norm_w, float eps) {
+                          const bf16* k_norm_w, float eps, bool stream = false) {
     const int q_dim = num_heads * DH, k_dim = num_kv_heads * DH;
     const int stride = q_dim + k_dim + (k_eq_v ? 0 : k_dim);
     const int half = DH / 2;
-    prefill_pool().run(L, [&](int64_t l0, int64_t l1, int) {
+    auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 32 == 0; };
+    stream = stream && aligned(qkv) && aligned(k_out) && aligned(v_out) && (stride * sizeof(bf16)) % 32 == 0
+          && (DH * sizeof(bf16)) % 32 == 0;
+    auto rows = [&](auto nt, int64_t l0, int64_t l1) {
+        constexpr bool NT = decltype(nt)::value;
         std::vector<float> n(DH);
         for (int l = (int)l0; l < (int)l1; l++) {
             const float* c = cos_t + (size_t)l * half;
@@ -122,14 +143,18 @@ inline void qkv_norm_rope(bf16* qkv, bf16* k_out, bf16* v_out, int L, int num_he
             const bf16* k_raw = row + q_dim;
             const bf16* v_raw = k_eq_v ? k_raw : k_raw + k_dim;
             for (int h = 0; h < num_kv_heads; h++) {
-                head_norm_rope(k_out + (size_t)l * k_dim + h * DH, k_raw + h * DH, k_norm_w, DH, eps, c, sn, n.data());
-                head_norm_rope(v_out + (size_t)l * k_dim + h * DH, v_raw + h * DH, nullptr, DH, eps, nullptr, nullptr,
-                               n.data());
+                head_norm_rope<NT>(k_out + (size_t)l * k_dim + h * DH, k_raw + h * DH, k_norm_w, DH, eps, c, sn, n.data());
+                head_norm_rope<NT>(v_out + (size_t)l * k_dim + h * DH, v_raw + h * DH, nullptr, DH, eps, nullptr,
+                                   nullptr, n.data());
             }
             for (int h = 0; h < num_heads; h++) {
-                head_norm_rope(row + h * DH, row + h * DH, q_norm_w, DH, eps, c, sn, n.data());
+                head_norm_rope<NT>(row + h * DH, row + h * DH, q_norm_w, DH, eps, c, sn, n.data());
             }
         }
+        if (NT) _mm_sfence();
+    };
+    prefill_pool().run(L, [&](int64_t l0, int64_t l1, int) {
+        if (stream) rows(std::true_type{}, l0, l1); else rows(std::false_type{}, l0, l1);
     });
 }
 

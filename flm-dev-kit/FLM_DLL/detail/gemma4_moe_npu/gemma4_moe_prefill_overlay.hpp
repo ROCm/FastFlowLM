@@ -2,12 +2,15 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file gemma4_moe_prefill_overlay.hpp
-/// \brief The prefill overlay of Gemma 4 MoE: dequant_mm (and attention) in one xclbin
-///        (FLM_Xclbin/Gemma4_26B_A4B/prefill_overlay, its README has the design).
+/// \brief The prefill overlay of Gemma 4 MoE: dequant_mm and the attention of both
+///        layer kinds in one xclbin (FLM_Xclbin/Gemma4_26B_A4B/prefill_overlay, its
+///        README has the design).
 ///        dequant_mm is the bfp16 one: Q4_K weights dequantized to bfp16 in the core,
 ///        bf16 activations, K in tiles of 256, 4 x m rows per block with m picked per
 ///        call (dq_rows), and an optional fused GLU (y = gelu_tanh(gate) * up) on the
-///        output.
+///        output. The attention is one flash attention kernel as two ops: the sliding
+///        layers' (dh 256, window 1024) and the global layers' (dh 512, 2 kv heads,
+///        causal), so every layer's qkv -> attention -> o runs stay in this one xclbin.
 /// \note An xclbin fixes its stream routes, DMA BDs and lock values at load time,
 ///       and the ops need different ones. So the overlay xclbin holds only what
 ///       they share (core programs, memory arenas), and the host writes the
@@ -31,6 +34,7 @@
 ///       GEMMA4_MOE_FAKE_FAIL_AT=<n>[,<n>...] makes the n-th run (0-based) of the
 ///       process report a failure, to test that path.
 #pragma once
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -39,11 +43,12 @@
 #include <vector>
 #include "npu_utils/npu_utils.hpp"
 #include "gemma4_moe_npu_def.hpp"
+#include "gemma4_moe_seq_writer.hpp"
 
 class gemma4_moe_prefill_overlay {
 public:
     /// \brief ops of the overlay (iron/layout.py OPS); NONE = configuration unknown
-    enum op_t { OP_NONE = 0, OP_DQ = 1, OP_ATTN = 2 };
+    enum op_t { OP_NONE = 0, OP_DQ = 1, OP_ATTN = 2, OP_ATTN_G = 3 };
 
     gemma4_moe_prefill_overlay(npu_xclbin_manager* npu, const std::string& xclbin);
 
@@ -73,10 +78,20 @@ public:
     /// \param w_rows 0, or the rows W really has when Dout is rounded up to the
     ///        overlay's 512 (a routed expert's down: D = 2816 rows run as 3072); the
     ///        extra outputs read earlier rows of W again and are dropped
+    /// \param flags which BO syncs of an x / y in a staging buffer (in place) are not
+    ///        needed (DQ_*); ignored for an x / y copied through one
     /// \note L is padded up to dq_rows(L) with zero rows, whose outputs are dropped.
     ///       fits(Din, Dout) must hold.
     void dequant_mm(bf16* y, const bf16* x, int L, buffer<u8>& weights, size_t w_offset, int Din, int Dout,
-                    size_t channel_bytes = 0, int glu_piece = 0, int w_rows = 0);
+                    size_t channel_bytes = 0, int glu_piece = 0, int w_rows = 0, unsigned flags = 0);
+    /// \brief dequant_mm flags, each a promise of the caller about a staging buffer:
+    ///        DQ_X_CLEAN: the host wrote none of x's L rows since they were last flushed
+    ///        (the NPU wrote them): no flush (the padding rows still are);
+    ///        DQ_Y_CLEAN: the host wrote none of y's dq_rows(L) rows since they were last
+    ///        flushed: no write-back before the run;
+    ///        DQ_Y_UNREAD: the host reads none of y's rows before a later run's output sync
+    ///        covers them (y only feeds another run): no invalidate after the run
+    enum : unsigned { DQ_X_CLEAN = 1, DQ_Y_CLEAN = 2, DQ_Y_UNREAD = 4 };
 
     /// \brief one matrix of a batched run: rows row .. row + rows - 1 of the batch's
     ///        x / y buffers times the Q4_K matrix at w_offset (channel_bytes, glu_piece
@@ -132,6 +147,55 @@ public:
     /// \brief dequant_mm's time, summed: BO syncs, host copies in / out of the BOs,
     ///        the runs (not the batched ones)
     double sync_us = 0.0, copy_us = 0.0, mm_us = 0.0;
+    /// \brief GEMMA4_MOE_NPU_TIMELINE=1: every run's span on the host clock (submit ..
+    ///        its wait returned), for the prefill's NPU-idle report
+    struct npu_span {
+        std::chrono::steady_clock::time_point t0, t1;
+        int kind, Din, Dout;   // kind: 0 dequant_mm, 1 batch, 2 attention
+        int blocks = 0, rows = 0, jobs = 0;   // batch: 4 x m row blocks, rows computed, matrices
+    };
+    bool record_timeline = false;
+    std::vector<npu_span> timeline;
+    std::mutex timeline_mutex;
+    void record(std::chrono::steady_clock::time_point t0, int kind, int Din, int Dout, int blocks = 0, int rows = 0,
+                int jobs = 0) {
+        if (!record_timeline) return;
+        std::lock_guard<std::mutex> lock(timeline_mutex);
+        timeline.push_back({t0, std::chrono::steady_clock::now(), kind, Din, Dout, blocks, rows, jobs});
+    }
+
+    // ---- attention: Gemma 4's sliding and global layers -----------------------------
+    /// \brief one attention run: o = attention of q rows 0 .. L - 1, query row r
+    ///        at kv row L_begin + r, key `pos` of query `p` kept iff p - window < pos <= p
+    ///        (both in kv rows), no 1/sqrt(DH) scale (q and k are normed)
+    /// \note The kernel computes attn_rows(L) = L rounded up to 128 query rows: q and o
+    ///       must span them (the extra rows' outputs are dropped), and it reads kv rows up
+    ///       to L_begin + attn_rows(L) + 127, which must exist (masked; finite).
+    struct attn_shape {
+        int L_begin = 0, L = 0;
+        int q_stride = 0;    ///< q's row pitch in elements (q head h at column h * DH)
+        int o_stride = 0;    ///< o's row pitch
+        int kv_row = 0;      ///< the kv buffer's row pitch: [rows][kv_row] K, then V
+        size_t v_base = 0;   ///< V's first element in the kv buffer
+        int heads = 0, kv_heads = 0, DH = 0, window = 0;
+    };
+    /// \brief the shapes the overlay's attention ops take, window a multiple of 128:
+    ///        OP_ATTN DH 256, two q heads per kv head, heads a multiple of 4;
+    ///        OP_ATTN_G DH 512, an even number of q heads per kv head
+    static bool attn_fits(int heads, int kv_heads, int DH, int window) {
+        if (window <= 0 || window % 128 != 0 || kv_heads <= 0) return false;
+        if (DH == 256) return heads == 2 * kv_heads && heads % 4 == 0;
+        return DH == 512 && heads % kv_heads == 0 && (heads / kv_heads) % 2 == 0;
+    }
+    /// \brief the op that runs an attention of head dim DH
+    static int attn_op(int DH) { return DH == 512 ? OP_ATTN_G : OP_ATTN; }
+    /// \brief starts an attention run (o, q, kv flushed as far as it reads);
+    ///        wait_attention() on it before any other overlay run
+    flm_rt::run start_attention(buffer<bf16>& o, buffer<bf16>& q, buffer<bf16>& kv, const attn_shape& a);
+    /// \brief waits on it; a run that did not complete is made again from a full switch
+    void wait_attention(flm_rt::run& run, buffer<bf16>& o, buffer<bf16>& q, buffer<bf16>& kv, const attn_shape& a);
+    /// \brief a device buffer of the overlay's (the attention's kv window)
+    buffer<bf16> create_buffer(size_t elems) { return buf_owner.create_bo_buffer<bf16>(elems); }
 
     /// \brief can dequant_mm take this shape? (the host version takes any)
     static bool fits(int Din, int Dout) { return Din % 256 == 0 && Dout % 512 == 0; }
@@ -161,6 +225,20 @@ private:
     /// Past this many cached runs the cache is dropped and rebuilt. Each entry is an
     /// npu_app (an XRT run plus its instruction buffer).
     static constexpr size_t MAX_DQ_RUNS = 2048;
+    // attention: one run per (shape, op the array comes from); a prompt's chunks differ
+    // only in L_begin / L
+    struct attn_key {
+        int L_begin, q_rows, q_stride, o_stride, kv_row, heads, kv_heads, DH, window, from;
+        size_t v_base;
+        bool operator<(const attn_key& o) const {
+            return std::tie(L_begin, q_rows, q_stride, o_stride, kv_row, heads, kv_heads, DH, window, from, v_base)
+                 < std::tie(o.L_begin, o.q_rows, o.q_stride, o.o_stride, o.kv_row, o.heads, o.kv_heads, o.DH,
+                            o.window, o.from, o.v_base);
+        }
+    };
+    std::map<attn_key, npu_app> attn_runs;
+    static constexpr size_t MAX_ATTN_RUNS = 256;
+    npu_app& _attn_app(const attn_shape& a, int from);
     buffer<bf16> mm_x;    // [dq_rows(L)][Din] staging, grown as needed
     buffer<bf16> mm_y;    // [dq_rows(L)][Dout]
     std::vector<std::unique_ptr<buffer<bf16>>> batch_extra;   // batch_buffer(2 ..)
@@ -173,7 +251,11 @@ private:
         std::vector<dq_job> jobs;
         int Din = 0, Dout = 0;
         bool glu = false;
+#if !defined(FLM_USE_HRX)
+        std::unique_ptr<dq_seq_writer> words;   // its sequence and ELF text (prepare_batch)
+#endif
     };
     std::vector<std::unique_ptr<batch_slot>> slots;
     std::mutex prepare_mutex;   // one prepare_batch at a time
+    std::chrono::steady_clock::time_point attn_t0;   // the attention run's start (timeline)
 };

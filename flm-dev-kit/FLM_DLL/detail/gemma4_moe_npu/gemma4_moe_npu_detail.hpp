@@ -10,6 +10,7 @@
 #include "gemma4_moe_embedding_bf16_mapped.hpp"
 #include "gemma4_moe_prefill.hpp"
 #include "gemma4_moe_launch.hpp"
+#include "gemma4_moe_image.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct gemma4_moe_npu::Impl{
@@ -108,8 +109,16 @@ struct gemma4_moe_npu::Impl{
     void _prewarm();
     /// @brief the batched prefill's matmuls (prefill_overlay.xclbin)
     std::unique_ptr<gemma4_moe_prefill_overlay> prefill_overlay;
-    /// @brief the batched prefill's attention (attn_sliding.xclbin, attn_global.xclbin)
+    /// @brief the batched prefill's attention (prefill_overlay.xclbin, both layer kinds)
     std::unique_ptr<gemma4_moe_prefill_attention> prefill_attention;
+
+    /// @brief config is_vlm: the image encoder is built and vision_model_weight loaded
+    bool is_vlm = false;
+    std::unique_ptr<gemma4_moe_vision::Gemma4Moe_ImageEncoder> image_encoder;
+    /// @brief encode the images of a prefill payload (gemma4e_multi_modal_payload_t, as the gemma4e frontend fills it)
+    /// @return one D row per image soft token of ids, in order; empty without images
+    /// @throws if the payload has images but ids do not hold exactly their soft tokens
+    std::vector<bf16> _encode_images(const std::vector<int>& ids, void* payload);
 
     void set_context_length(int L);
     void load_weights(Q4NX& q4nx);

@@ -30,8 +30,9 @@ extern "C" {
         int * L_begin_buffer,
         int * L_chunks_buffer,
         int * window_size_buffer,
-        const int row, 
-        const int col
+        const int row,
+        const int col,
+        const int dh    // head dim: 256 or 512; q = this core's lq rows, y = lq x dh fp32
     ){
         // round to nearest even on every fp32 <-> bf16/bfp16 conversion (default:
         // truncate) -- fixes the cos ~0.92 @8K / ~0.49 @128K drift, see
@@ -61,7 +62,7 @@ extern "C" {
             aie::store_v(new_m_local, neg_inf);
             aie::store_v(c, one);
             zero_vectorized<bf16, lq>(l);
-            zero_vectorized<float, lq * dh>(y);
+            zero_vectorized_n<float>(y, lq * dh);
 
             _lock_acquire(q_cons_lock);
             // apply softmax
@@ -89,9 +90,9 @@ extern "C" {
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *k = is_in_ping ? in_ping : in_pong;
-                    _attn_qk<bf16, bf16, lq/8, dh/8, lk/8, 8, 8, 8>(s + j * lq * lk, q + col * lq * dh, k,
-                                                                    m, pointer_block_inner_k, pointer_block_inner_q,
-                                                                    pointer_block_inner_k_current);
+                    _attn_qk<bf16, bf16, lq/8, lk/8, 8, 8, 8>(s + j * lq * lk, q, k, dh / 8,
+                                                              m, pointer_block_inner_k, pointer_block_inner_q,
+                                                              pointer_block_inner_k_current);
                     _lock_release(in_prod_lock);
                 }
                 aie::store_v(new_m_local, aie::max(_block_row_max(m),
@@ -99,12 +100,12 @@ extern "C" {
                 apply_softmax_reorder(s, new_m_local);
                 calculate_c(c, prev_m_local, new_m_local);
                 calculate_l(l, c, s);
-                calculate_y(y, c);
+                calculate_y(y, c, dh);
                 for (int j = 0; j < 8; j++){
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *v = is_in_ping ? in_ping : in_pong;
-                    _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);
+                    _attn_fv<bf16, float, lq/8, lk/8, 8, 8, 8>(y, s + j * lq * lk, v, dh / 8);
                     _lock_release(in_prod_lock);
                 }
                 aie::vector<bf16, lq> prev_m_local_vec = aie::load_v<lq>(new_m_local);

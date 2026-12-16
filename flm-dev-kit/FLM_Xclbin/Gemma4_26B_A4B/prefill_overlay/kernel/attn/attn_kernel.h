@@ -148,7 +148,7 @@ void calculate_l(bf16* l, bf16*__restrict c, bf16*__restrict pS) {
     aie::store_v(l, l_out);
 }
 
-void calculate_y(float* y, bf16* c) {
+void calculate_y(float* y, bf16* c, const int dh) {
     // calculate y
     for (int i = 0; i < lq / 8; i++) {
         // whole 8-row group unscaled -> nothing to do
@@ -168,8 +168,9 @@ void calculate_y(float* y, bf16* c) {
         // two 8x8 blocks per iteration: the hi/lo split is a long serial chain,
         // so a second independent copy fills the latency slots
         float* pY = y + i * 8 * dh;
+        ATTN_MIN_ITERS(16)
         for (unsigned j = 0; j < dh / 16; j += 1)
-        chess_prepare_for_pipelining chess_loop_range(8, 8) {
+        chess_prepare_for_pipelining chess_loop_range(16, ) {
             aie::accum<accfloat, 64> A_acc, B_acc;
             A_acc.from_vector(aie::load_v<64>(pY));
             B_acc.from_vector(aie::load_v<64>(pY + 64));
@@ -188,8 +189,9 @@ void calculate_y(float* y, bf16* c) {
     }
 }
 
-template <typename T_in, typename T_out, unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s, unsigned t>
-void _attn_fv(T_out *__restrict pY, T_in *__restrict pS, T_in *__restrict pV) {
+// colB = dh / 8 (runtime, even)
+template <typename T_in, typename T_out, unsigned rowA, unsigned colA, unsigned r, unsigned s, unsigned t>
+void _attn_fv(T_out *__restrict pY, T_in *__restrict pS, T_in *__restrict pV, const unsigned colB) {
     using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
 
     // load S and reorder s from 16 x 16 to 8 x 8 x 4
@@ -201,6 +203,7 @@ void _attn_fv(T_out *__restrict pY, T_in *__restrict pS, T_in *__restrict pV) {
     T_out *__restrict pY1 = pY;
     T_out *__restrict pY2 = pY + colB * MMUL::size_C;
 
+    ATTN_MIN_ITERS(16)
     for (unsigned j = 0; j < colB; j += 2)
     {
         T_in *__restrict pV1 = pV + j * MMUL::size_B * colA;
@@ -247,8 +250,9 @@ void _attn_fv(T_out *__restrict pY, T_in *__restrict pS, T_in *__restrict pV) {
     }
 }
 
-template <typename T_in, typename T_out, unsigned rowA, unsigned colA, unsigned colB, unsigned r, unsigned s, unsigned t>
-void _attn_qk(T_out *__restrict pS, T_in *__restrict pQ, T_in *__restrict pK,
+// colA = dh / 8 (runtime, >= 2)
+template <typename T_in, typename T_out, unsigned rowA, unsigned colB, unsigned r, unsigned s, unsigned t>
+void _attn_qk(T_out *__restrict pS, T_in *__restrict pQ, T_in *__restrict pK, const unsigned colA,
               T_out *__restrict pM, int l_base, int q_base, int k_base) {
     using MMUL = aie::mmul<r, s, t, T_in, T_in, accauto>;
 
@@ -303,6 +307,7 @@ void _attn_qk(T_out *__restrict pS, T_in *__restrict pQ, T_in *__restrict pK,
             C10.mac(Q1, K0);
             C11.mac(Q1, K1);
 
+            ATTN_MIN_ITERS(31)
             for (unsigned i = 1; i < colA; ++i){
                 Q0 = aie::load_v<MMUL::size_A>(pQ1);
                 pQ1 += MMUL::size_A;
@@ -323,10 +328,11 @@ void _attn_qk(T_out *__restrict pS, T_in *__restrict pQ, T_in *__restrict pK,
             auto mout0 = aie::interleave_zip(C00.template to_vector<T_out>(), C01.template to_vector<T_out>(), 8);
             auto mout1 = aie::interleave_zip(C10.template to_vector<T_out>(), C11.template to_vector<T_out>(), 8);
 
-            auto mout2 = aie::mul(mout0.first, (T_out)scale).template to_vector<T_out>(0);
-            auto mout3 = aie::mul(mout0.second, (T_out)scale).template to_vector<T_out>(0);
-            auto mout4 = aie::mul(mout1.first, (T_out)scale).template to_vector<T_out>(0);
-            auto mout5 = aie::mul(mout1.second, (T_out)scale).template to_vector<T_out>(0);
+            // scale 1.0 (common.h): the scores go to the mask as they are
+            const aie::vector<T_out, 64> mout2 = mout0.first;
+            const aie::vector<T_out, 64> mout3 = mout0.second;
+            const aie::vector<T_out, 64> mout4 = mout1.first;
+            const aie::vector<T_out, 64> mout5 = mout1.second;
 
             const int g0 = z * 2;
             _qk_mask_max<T_out>(pS1, pM + (g0 + 0) * 64, D, mout2, hi + 4 * (g0 + 0), lo + 4 * (g0 + 0));
