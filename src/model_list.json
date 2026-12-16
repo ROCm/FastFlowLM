@@ -32,7 +32,7 @@
                 "label": [
                     "single-turn"
                 ],
-                "footprint": 2.0
+                "footprint": 4.0
             }
         },
         "hy-mt2-flash": {
