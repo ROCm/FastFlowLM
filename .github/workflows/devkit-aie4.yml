@@ -24,9 +24,8 @@ name: Dev-kit aie4 engines
 #            Uploads devkit-aie4-lin-xrt.
 #   win-xrt  <engine>_aie4.dll and .lib of every engine (its CMakeLists.txt)
 #            against the XRT headers and import library that
-#            setup_windows_deps.ps1 lays out under RUNNER_TEMP. A
-#            GitHub-hosted runner, or the one input windows-runner names.
-#            Uploads devkit-aie4-win-xrt.
+#            setup_windows_deps.ps1 lays out under RUNNER_TEMP, on a
+#            GitHub-hosted runner. Uploads devkit-aie4-win-xrt.
 #
 # devkit-aie4-<lin|win>-xrt hold the files at their paths under src/
 # (lib/xrt/<library>, xclbins/images/<folder>/...): lin-build.yml and
@@ -36,8 +35,7 @@ name: Dev-kit aie4 engines
 #
 # Build and Test (build-and-test.yml) calls this whenever it builds an XRT
 # package; the XRT builds wait for it. HRX packages have no aie4 engine.
-# npu3 packages (npu3-packages.yml) calls it with the Windows build on the
-# npu3 runner.
+# npu3 packages (npu3-packages.yml) calls it too, for a cold build.
 
 on:
   workflow_call:
@@ -48,16 +46,6 @@ on:
           cached ones (a cold build still saves them for later runs).
         type: boolean
         default: false
-      windows:
-        description: Build the Windows libraries (job win-xrt).
-        type: boolean
-        default: true
-      windows-runner:
-        description: >
-          The runs-on labels of win-xrt, as JSON (a repository variable).
-          Empty: the GitHub-hosted windows-2025-vs2026.
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -268,15 +256,10 @@ jobs:
 
   win-xrt:
     needs: ops
-    if: inputs.windows
-    runs-on: ${{ inputs.windows-runner != '' && fromJSON(inputs.windows-runner) || 'windows-2025-vs2026' }}
+    runs-on: windows-2025-vs2026
     timeout-minutes: 45
     permissions:
       contents: read
-    env:
-      # The runner may be a shared self-hosted one: MSBuild leaves no worker
-      # nodes running after the job.
-      MSBUILDDISABLENODEREUSE: "1"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
