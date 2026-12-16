@@ -5,7 +5,7 @@
 # library's two PM banks. Linux and Windows. The same targets as ../qwen3_5vl_npu.
 #
 #   make ops        Linux + AIE toolchain: build the op package of each config/<op>.toml
-#                   into $(OPS_BUILD) (the only target that compiles ops)
+#                   into $(OPS_BUILD) (the only target that compiles ops; in ops.mk)
 #   make images     the programs of $(OPS_BUILD) into FLM_IMAGES/$(IMAGES)
 #                   (default: FastFlowLM's src/xclbins/images)
 #   make copy       ops, then images and headers
@@ -41,7 +41,6 @@ IMAGES := Qwen3.6-35B-A3B-NPU3
 ROOT := ..
 FLM_DLL := $(ROOT)/../FLM_DLL
 FLM_REPO ?= $(abspath $(ROOT)/../..)
-KERNEL_ROOT := $(ROOT)/std_ops
 LAUNCHLIB := $(ROOT)/launchlib
 
 BUILD_DIR := $(ROOT)/build/qwen3_6_moe_npu
@@ -49,7 +48,9 @@ FINAL_LIB_DIR := $(ROOT)/build/lib
 OPS_BUILD ?= $(abspath $(BUILD_DIR))/ops
 FLM_IMAGES := $(FLM_REPO)/src/xclbins/images
 
-AIE_SETUP ?= $(HOME)/setup.sh
+# the ops target: which op packages, and how they are built
+include ops.mk
+
 FLM_CXX ?= g++
 MODEL_DIR ?= $(HOME)/models/$(IMAGES)
 FLM_TEST ?= gen
@@ -194,23 +195,7 @@ ifeq ($(OS),Windows_NT)
 	cp $(FINAL_TARGET:.dll=.lib) $(FLM_REPO)/src/lib/xrt/
 endif
 
-# The only target that compiles the ops (AIE toolchain; one op at a time). AIECC_J sets
-# aiecc's threads (std_ops/makefiles/op.mk, default 8); keep the machine at 8 compile
-# threads or fewer. config/<pkg>.toml: make -C <op> cached_package with CONFIG=that
-# file and OP_BLD=$(OPS_BUILD)/<pkg> (a package built before from the same sources,
-# config and toolchain comes from the op's cache).
-ops:
-ifeq ($(OS),Windows_NT)
-	@echo "ops: the AIE toolchain is Linux only (see ../MLIR_AIE_SETUP.md)"; exit 1
-else
-	@test -f $(AIE_SETUP) || { echo "ops: no AIE toolchain at AIE_SETUP=$(AIE_SETUP) (see ../MLIR_AIE_SETUP.md)"; exit 1; }
-	bash -c 'source $(AIE_SETUP) >/dev/null && export MAKEFLAGS= && \
-		for config in config/*.toml; do pkg=$$(basename $$config .toml); \
-			d=$$($(KERNEL_ROOT)/tools/op_dir.sh $$pkg) || exit 1; \
-			make -C $(KERNEL_ROOT)/$$d cached_package PKG=$$pkg CONFIG=$(abspath config)/$$pkg.toml OP_BLD=$(OPS_BUILD)/$$pkg || exit 1; \
-		done'
-	@touch $(OPS_STAMP)
-endif
+# ops (the only target that compiles the ops): ops.mk
 
 # headers: FastFlowLM carries the aie4 headers too, at the same paths under src/include
 headers:

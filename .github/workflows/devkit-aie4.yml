@@ -15,8 +15,9 @@ name: Dev-kit aie4 engines
 #            Uploads devkit-aie4-ops-<engine> (the headers, for the engine
 #            builds, at <engine>/ops/... so the artifacts merge into
 #            aie4-launchlib/build) and devkit-aie4-images-<engine> (the
-#            programs, in the folders flm looks for). The ops are cached by their sources
-#            and the toolchain pin: a run whose aie4 sources did not change
+#            programs, in the folders flm looks for). The ops are cached by
+#            what goes into them (their sources, the engine's config/ and
+#            ops.mk, the toolchain pin): a run that changed none of these
 #            installs no toolchain and compiles nothing, unless it asks for
 #            a cold build (input cold).
 #   lin-xrt  lib<engine>_aie4.so of every engine (its Makefile), in the
@@ -61,6 +62,10 @@ env:
   LLVM_AIE_WHEEL: llvm_aie-22.0.0.2026120701+1ebbbcbd-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
   LLVM_AIE_URL: https://github.com/Xilinx/llvm-aie/releases/download/nightly/llvm_aie-22.0.0.2026120701%2B1ebbbcbd-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
   LLVM_AIE_SHA256: 859255d7a0ebeda6322d87986bbe08407f58a515adf330adc6530df21bbdfe8f
+  # Part of the op cache key: bump it to rebuild the op packages when
+  # something outside the key changes them, such as the toolchain install
+  # steps below.
+  OPS_CACHE_VERSION: "1"
   # Where the engines live; each one's `make ops` puts its op packages in
   # build/<engine>/ops (its OPS_BUILD).
   AIE4_ROOT: flm-dev-kit/aie4-launchlib
@@ -85,6 +90,9 @@ jobs:
       # The op generators are Python under std_ops/; no __pycache__ there,
       # which would change the files the cache key hashes.
       PYTHONDONTWRITEBYTECODE: "1"
+      # aiecc's compile threads a package (std_ops/makefiles/op.mk): the
+      # runner has 4 cores. Part of the op cache key.
+      AIECC_J: "4"
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,15 +109,24 @@ jobs:
       - name: Check the aie4 headers in src/include
         run: make -C "${ENGINE_DIR}" check_headers
 
-      # The op packages are cached by every input `make ops` reads: the ops,
-      # the launch library, the shared headers, the engine's op configs and
-      # Makefile, this workflow (the toolchain pin). The key is worked out
-      # once, before anything is built, and both the restore and the save
-      # use it: hashing again after the build saw the files the build left
-      # in the source folders, so no save was ever found again.
+      # The op cache key holds only what goes into the op packages:
+      #   - the op sources: std_ops, launchlib, include
+      #   - the engine's config/ and ops.mk (which ops, and how make builds them)
+      #   - the toolchain: the wheel pins, AIECC_J, OPS_CACHE_VERSION
+      # Not the engine's Makefile or this file: image folder names and
+      # comments change no op package. Worked out once, before the build
+      # leaves files in the source folders; the restore and the save share it.
       - name: Work out the op cache key
         id: ops-key
-        run: echo "key=aie4-ops-${{ matrix.engine }}-${{ hashFiles('flm-dev-kit/aie4-launchlib/std_ops/**', 'flm-dev-kit/aie4-launchlib/launchlib/**', 'flm-dev-kit/aie4-launchlib/include/**', format('flm-dev-kit/aie4-launchlib/{0}/config/**', matrix.engine), format('flm-dev-kit/aie4-launchlib/{0}/Makefile', matrix.engine), '.github/workflows/devkit-aie4.yml') }}" >> "$GITHUB_OUTPUT"
+        env:
+          ENGINE: ${{ matrix.engine }}
+          SOURCES_HASH: ${{ hashFiles('flm-dev-kit/aie4-launchlib/std_ops/**', 'flm-dev-kit/aie4-launchlib/launchlib/**', 'flm-dev-kit/aie4-launchlib/include/**', format('flm-dev-kit/aie4-launchlib/{0}/config/**', matrix.engine), format('flm-dev-kit/aie4-launchlib/{0}/ops.mk', matrix.engine), '!**/__pycache__/**', '!**/*.pyc') }}
+        run: |
+          set -euo pipefail
+          toolchain=$(printf '%s\n' "${MLIR_AIE_WHEEL}" "${MLIR_AIE_SHA256}" \
+                                    "${LLVM_AIE_WHEEL}" "${LLVM_AIE_SHA256}" "AIECC_J=${AIECC_J}" \
+                      | sha256sum | cut -c1-16)
+          echo "key=aie4-ops-${ENGINE}-v${OPS_CACHE_VERSION}-${toolchain}-${SOURCES_HASH}" >> "$GITHUB_OUTPUT"
 
       # Not on a cold build.
       - name: Restore the op packages
@@ -147,11 +164,9 @@ jobs:
           aiecc --version
           "${AIETOOLS_ROOT}/lnx64.o/tools/peano/bin/clang++" --version | head -1
 
-      # 4 compile threads a package: the runner has 4 cores.
+      # AIECC_J (the job's env): 4 compile threads a package.
       - name: Build the op packages
         if: steps.cache.outputs.cache-hit != 'true'
-        env:
-          AIECC_J: "4"
         run: make -C "${ENGINE_DIR}" ops AIE_SETUP="${RUNNER_TEMP}/aie4-toolchain/setup.sh"
 
       - name: Save the op packages
