@@ -1,8 +1,9 @@
 """Tests for npu_test/bench.py: python3 .github/script/ci/test_hipep_bench.py
 
 Here rather than beside npu_test so the changes job runs them with the
-change-detection tests. No flm is run: the model choice, the command, and the
-files written from a bench's rows."""
+change-detection tests. No flm is run: the model choice, the command, the
+files written from a bench's rows, and one bench's verdict with a script in
+flm's place."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -58,6 +60,104 @@ class Command(unittest.TestCase):
         self.assertEqual(bench.command("flm", "m:1b"), ["flm", "bench", "m:1b"])
         self.assertEqual(bench.command("flm", "m:1b", 8192, 3),
                          ["flm", "bench", "m:1b", "-c", "8192", "--bench-iterations", "3"])
+
+
+# In flm's place: says where it runs, writes flm bench's CSV there (bar
+# "nocsv" and "hang"), then ends as its first argument says.
+FAKE_FLM = """
+import os, sys, time
+mode = sys.argv[1]
+print("[FLM]  OGA device: AMDGPU (fake)", flush=True)
+print("cwd=" + os.getcwd(), flush=True)
+if mode == "hang":
+    time.sleep(120)
+if mode != "nocsv":
+    with open("bench_m_1b_20260101_CPU.csv", "w", encoding="utf-8") as f:
+        f.write("%s\\n1,0.500000,0.01,1900.50,78.43\\n")
+if mode == "hang-after":
+    time.sleep(120)
+print("[ERROR]  something went wrong" if mode in ("crash", "nocsv") else "done", flush=True)
+sys.exit(3 if mode == "crash" else 0)
+""" % ",".join(HEADER)
+
+
+class BenchOne(unittest.TestCase):
+    """bench_one, with FAKE_FLM as the command."""
+
+    def run_one(self, mode: str, timeout: float = 60, budget_minutes: float = 0.0):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            script = Path(tmp) / "fake_flm.py"
+            script.write_text(FAKE_FLM, encoding="utf-8")
+            with mock.patch.object(bench, "command", lambda *_: [sys.executable, str(script), mode]), \
+                    mock.patch("builtins.print"):
+                entry, rows, header = bench.bench_one("flm", Model("m:1b", family="f", size=4e9), out,
+                                                      0, 0, timeout, budget_minutes)
+            log = (out / "logs" / "m_1b.log").read_text(encoding="utf-8")
+            # None when the script was killed before it said (the "hang" cases).
+            cwd = next((line[4:] for line in log.splitlines() if line.startswith("cwd=")), None)
+            work = Path(cwd) if cwd else None
+            kept = sorted(p.name for p in (out / "csv").iterdir()) if (out / "csv").is_dir() else []
+            return entry, rows, header, work, kept, out
+
+    def test_a_bench_that_ends_well(self):
+        entry, rows, header, work, kept, out = self.run_one("ok")
+        self.assertEqual((entry["status"], entry["detail"], entry["exit_code"]), (bench.OK, "", 0))
+        self.assertEqual(header, HEADER)
+        self.assertEqual(entry["rows"][0]["prefill_avg_toks_per_s"], 1900.5)
+        self.assertEqual(entry["device"], "AMDGPU (fake)")
+        # flm's CSV under its own name, kept; none of the bookkeeping in the entry.
+        self.assertEqual(kept, ["bench_m_1b_20260101_CPU.csv"])
+        self.assertEqual(entry["csv"], "csv/bench_m_1b_20260101_CPU.csv")
+        self.assertNotIn("stuck", entry)
+
+    def test_flm_runs_outside_the_output_directory(self):
+        # flm.exe opens no path of 260 characters, and its CSV's name is about
+        # 100: below a runner's workspace the long model ids went past that.
+        _, _, _, work, _, out = self.run_one("ok")
+        self.assertNotIn(out.resolve(), [work.resolve(), *work.resolve().parents])
+        self.assertTrue(work.name.startswith("flm-bench-"))
+        self.assertFalse(work.exists(), "the working directory is removed after the bench")
+
+    def test_a_csv_survives_a_crash_on_the_way_out(self):
+        entry, rows, _, _, kept, _ = self.run_one("crash")
+        self.assertEqual((entry["status"], entry["exit_code"]), (bench.OK, 3))
+        self.assertEqual(entry["detail"], "flm wrote its results, then exited with 3")
+        self.assertEqual((len(rows), kept), (1, ["bench_m_1b_20260101_CPU.csv"]))
+
+    def test_a_csv_survives_an_flm_that_does_not_end(self):
+        entry, rows, _, _, kept, _ = self.run_one("hang-after", timeout=8)
+        self.assertEqual((entry["status"], entry["exit_code"], len(rows)), (bench.OK, None, 1))
+        self.assertIn("had not ended", entry["detail"])
+        self.assertEqual(kept, ["bench_m_1b_20260101_CPU.csv"])
+
+    def test_no_csv_is_a_failure_whatever_the_exit_code(self):
+        # flm exits 0 when it cannot open its CSV.
+        entry, rows, _, _, kept, _ = self.run_one("nocsv")
+        self.assertEqual((entry["status"], rows, kept), (bench.FAILED, [], []))
+        self.assertEqual(entry["detail"], "flm bench wrote no results: [ERROR]  something went wrong")
+
+    def test_out_of_its_own_time_is_a_timeout(self):
+        entry, rows, _, _, _, _ = self.run_one("hang", timeout=1)
+        self.assertEqual((entry["status"], entry["exit_code"], rows), (bench.TIMEOUT, None, []))
+        self.assertIn("no results after", entry["detail"])
+
+    def test_out_of_the_time_for_all_models_is_a_skip(self):
+        # The budget cut it short, not the model: no timeout in the summary.
+        entry, rows, _, _, _, _ = self.run_one("hang", timeout=1, budget_minutes=165)
+        self.assertEqual((entry["status"], rows), (bench.SKIPPED, []))
+        self.assertIn("the 165 minutes for all models ran out", entry["detail"])
+
+
+class CsvName(unittest.TestCase):
+    def test_flms_name_unless_the_path_gets_too_long(self):
+        original = "bench_nemotron3.5-lightning-oga-hipep_30b-a3b_20261215_AMD_RYZEN_AI_MAX__395_w__Radeon_8060S.csv"
+        short = Path("C:/w/hipep-bench-results/windows-hipep-stx-halo/csv")
+        self.assertEqual(bench.csv_name(short, original, "nemotron3.5-lightning-oga-hipep_30b-a3b"), original)
+        deep = Path("C:/" + "d" * 170 + "/hipep-bench-results/windows-hipep-stx-halo/csv")
+        self.assertEqual(bench.csv_name(deep, original, "nemotron3.5-lightning-oga-hipep_30b-a3b"),
+                         "nemotron3.5-lightning-oga-hipep_30b-a3b.csv")
 
 
 class Files(unittest.TestCase):

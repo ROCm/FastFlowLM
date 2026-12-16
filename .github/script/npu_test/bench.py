@@ -12,9 +12,12 @@ another machine or OS (a Linux HIPEP box) writes the same files to compare.
 The models are the backend's chat models in `flm list --json --filter all`
 (--models narrows them), smallest first. One larger than --max-model-gb, or
 not on this machine, is skipped: nothing is downloaded here, the test run
-before it pulls them. Each model is one `flm bench <model>` in a directory of
-its own, with flm's defaults unless --ctx-len or --iterations is given, so the
-numbers are those of the same command run by hand.
+before it pulls them. Each model is one `flm bench <model>`, with flm's
+defaults unless --ctx-len or --iterations is given, so the numbers are those
+of the same command run by hand. It runs in a temporary directory of its own:
+flm writes its CSV into the working directory, under a name that carries the
+model and the CPU, and flm.exe opens no path longer than Windows' 260
+characters, which that name reaches below a runner's workspace.
 
 Written to --output-dir, again after every model, so a run cut short keeps
 what it measured:
@@ -26,9 +29,14 @@ what it measured:
                  "model" column
   summary.md     the averages per model and context length
   csv/           flm's own bench_<tag>_<date>_<cpu>.csv files, untouched
+                 (as <model>.csv where that name makes the path too long)
   logs/          each `flm bench` run's output
 
-Exits 1 when a model failed or timed out, or none was benched; 0 otherwise.
+A model whose CSV flm wrote is ok whatever flm did after (a non-zero exit, or
+not ending, are in its detail): the CSV is written once, after the last
+stage. One the time for all models (--budget-minutes) cut short is skipped,
+as those after it are. Exits 1 when a model failed or timed out, or none was
+benched; 0 otherwise.
 Python 3.9+ standard library only.
 """
 
@@ -43,6 +51,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,8 +66,15 @@ OK, FAILED, TIMEOUT, SKIPPED = "ok", "failed", "timeout", "skipped"
 TIMEOUT_MIN = 45.0
 # A killed flm that is still there after this is stuck in the driver.
 KILL_WAIT = 30
-# Less than this left of --budget-minutes starts no other model.
-MIN_LEFT = 120
+# Less than this left of --budget-minutes starts no other model: the models
+# run smallest first, so the ones left are the largest, and a 9B one takes
+# over two minutes.
+MIN_LEFT = 300
+# `flm version`, which loads nothing.
+VERSION_TIMEOUT = 120
+# Windows' limit on a path, its end included, for a program without long-path
+# support.
+MAX_PATH = 260
 
 CONTEXT = "context_length_k"
 # The summary's tables: title, flm bench's CSV column, number format.
@@ -157,24 +173,41 @@ def last_line(log: Path) -> str:
     return next((line.strip()[:200] for line in reversed(lines) if line.strip()), "")
 
 
+def csv_name(folder: Path, original: str, name: str) -> str:
+    """The name flm's CSV is kept under in folder: its own, or <name>.csv
+    where its own makes a path Windows does not open without long-path
+    support (the same on every OS, so the files compare by name)."""
+    return original if len(str(folder / original)) < MAX_PATH else f"{name}.csv"
+
+
 def bench_one(flm_bin: str, model: Model, out: Path, ctx_len: int, iterations: int,
-              timeout: float) -> tuple[dict, list[dict[str, str]], list[str]]:
+              timeout: float, budget_minutes: float = 0.0
+              ) -> tuple[dict, list[dict[str, str]], list[str]]:
     """One `flm bench`: the model's entry for results.json, its CSV rows as
-    flm wrote them, and the CSV's columns. entry["stuck"] is set when flm
+    flm wrote them, and the CSV's columns. budget_minutes is the time for all
+    models when that, not the model's own limit, set timeout (else 0): running
+    out of it is a skip, not a timeout. entry["stuck"] is set when flm
     outlived its kill, so nothing else can use the GPU."""
     cmd = command(flm_bin, model.id, ctx_len, iterations)
     name = safe_name(model.id)
-    # flm bench writes its CSV into the working directory, so each run has its own.
-    work = out / "work" / name
-    work.mkdir(parents=True, exist_ok=True)
     log = out / "logs" / f"{name}.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     entry = {"model": model.id, "family": model.family, "size_gb": round(model.size / 1e9, 1),
              "status": FAILED, "detail": "", "seconds": 0.0, "command": cmd,
              "log": f"logs/{log.name}"}
     print(f"\n== bench {model.id} ({entry['size_gb']:g} GB): {' '.join(cmd)}", flush=True)
+    # flm bench writes ./bench_<tag>_<date>_<cpu>.csv, about 100 characters,
+    # and flm.exe opens no path of 260 or more: below the output directory
+    # (a runner's workspace, the label, the model) the longest ids went past
+    # that, and flm then says so and still exits 0. So each run gets a
+    # directory of its own in the system's temporary one, which is short.
+    try:
+        work = Path(tempfile.mkdtemp(prefix="flm-bench-"))
+    except OSError as exc:
+        entry["detail"] = f"no working directory: {exc}"
+        return entry, [], []
     started = time.monotonic()
-    timed_out = False
+    timed_out, code = False, None
     with open(log, "wb") as stream:
         stream.write((" ".join(cmd) + "\n\n").encode("utf-8"))
         stream.flush()
@@ -183,46 +216,66 @@ def bench_one(flm_bin: str, model: Model, out: Path, ctx_len: int, iterations: i
                                     stdout=stream, stderr=subprocess.STDOUT)
         except OSError as exc:
             entry["detail"] = f"could not start flm: {exc}"
+            shutil.rmtree(work, ignore_errors=True)
             return entry, [], []
         try:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            timed_out, code = True, None
+            timed_out = True
             proc.kill()
             try:
                 proc.wait(timeout=KILL_WAIT)
             except subprocess.TimeoutExpired:
                 entry["stuck"] = True
     entry["seconds"] = round(time.monotonic() - started, 1)
+    entry["exit_code"] = code  # None: killed
     device = DEVICE.search(log.read_text(encoding="utf-8", errors="replace"))
     if device:
         entry["device"] = device.group(1).strip()
 
+    # Whatever flm did after: it writes the CSV once, after the last stage,
+    # so one that is there is whole, and a crash on the way out (hip-ep's
+    # shutdown has hung and crashed before) must not cost the numbers.
     csvs = sorted(work.glob("*.csv"), key=lambda p: p.stat().st_mtime)
-    header, rows = [], []
-    if csvs and (timed_out or code == 0):
-        kept = out / "csv" / csvs[-1].name
-        kept.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(csvs[-1], kept)
-        header, rows = read_csv(kept)
-        entry["csv"] = f"csv/{kept.name}"
+    header, rows, unkept = [], [], ""
+    if csvs:
+        try:
+            header, rows = read_csv(csvs[-1])
+        except OSError as exc:
+            unkept = f"flm's CSV could not be read ({exc})"
+    if rows:
+        # The numbers are read by now, so a copy that fails loses only the file.
+        folder = out / "csv"
+        kept = folder / csv_name(folder, csvs[-1].name, name)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(csvs[-1], kept)
+            entry["csv"] = f"csv/{kept.name}"
+        except OSError as exc:
+            unkept = f"flm's CSV was not kept ({exc})"
     if not entry.get("stuck"):
         shutil.rmtree(work, ignore_errors=True)
 
-    if rows and timed_out:
-        # The CSV is written after the last stage, so the numbers are whole.
+    if rows:
         entry["status"] = OK
-        entry["detail"] = (f"flm wrote its results but had not ended after "
-                           f"{timeout / 60:.0f} min, and was killed")
+        if timed_out:
+            entry["detail"] = (f"flm wrote its results but had not ended after "
+                               f"{timeout / 60:.0f} min, and was killed")
+        elif code != 0:
+            entry["detail"] = f"flm wrote its results, then exited with {code}"
+    elif timed_out and budget_minutes > 0:
+        entry["status"] = SKIPPED
+        entry["detail"] = (f"the {budget_minutes:g} minutes for all models ran out "
+                           f"{entry['seconds'] / 60:.0f} min into its bench")
     elif timed_out:
         entry["status"] = TIMEOUT
         entry["detail"] = f"no results after {timeout / 60:.0f} min"
     elif code != 0:
         entry["detail"] = f"flm bench exited with {code}: {last_line(log)}"
-    elif not rows:
-        entry["detail"] = f"flm bench wrote no results: {last_line(log)}"
     else:
-        entry["status"] = OK
+        entry["detail"] = f"flm bench wrote no results: {last_line(log)}"
+    if unkept:
+        entry["detail"] += ("; " if entry["detail"] else "") + unkept
     if entry.get("stuck"):
         entry["detail"] += "; flm is still there after a kill, so nothing else was benched"
     entry["rows"] = [numbers(row) for row in rows]
@@ -310,7 +363,12 @@ def main(argv=None) -> int:
     started = time.monotonic()
     # Absolute: each bench runs in a directory of its own.
     flm_bin = os.path.abspath(shutil.which(args.flm_bin) or args.flm_bin)
-    version = subprocess.run([flm_bin, "version"], capture_output=True, text=True)
+    try:
+        version = subprocess.run([flm_bin, "version"], capture_output=True, text=True,
+                                 timeout=VERSION_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"`{flm_bin} version` did not run: {type(exc).__name__}: {exc}")
+        return 1
     print(version.stdout.strip() or version.stderr.strip())
     if version.returncode != 0:
         print(f"`{flm_bin} version` failed with code {version.returncode}")
@@ -367,8 +425,11 @@ def main(argv=None) -> int:
             skip(model_id, stopped)
             continue
         timeout = args.timeout_minutes * 60
+        # The time left for all models, when that is less than one model's.
+        cut = left is not None and left < timeout
         entry, rows, columns = bench_one(flm_bin, catalog[model_id], out, args.ctx_len,
-                                         args.iterations, min(timeout, left) if left else timeout)
+                                         args.iterations, left if cut else timeout,
+                                         args.budget_minutes if cut else 0.0)
         if entry.pop("stuck", False):
             stopped = f"flm did not end after {model_id}'s bench and holds the GPU"
         report["models"].append(entry)
@@ -385,10 +446,6 @@ def main(argv=None) -> int:
               + (f" ({entry['detail']})" if entry["detail"] else ""), flush=True)
     report["seconds"] = round(time.monotonic() - started, 1)
     write(report, raw, header, out)
-    try:
-        (out / "work").rmdir()  # empty, unless a stuck flm kept its directory
-    except OSError:
-        pass
 
     for entry in report["models"]:
         if entry["status"] != OK or entry["detail"]:
