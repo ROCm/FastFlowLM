@@ -73,6 +73,68 @@ inline bf16 bf16_from_bits(uint16_t b) {
 
 inline bf16 to_bf16_rne(float f) { return bf16_from_bits(f32_to_bf16_bits(f)); }
 
+/// @brief an fp16 scale the kernels take exactly: normal (exponent 1..30) and a bf16 number (low 3
+///        mantissa bits 0; the prefill matmul's default build multiplies by d in bf16)
+inline bool scale_ok(uint16_t h) {
+    const uint32_t exp = (h >> 10) & 0x1F;
+    return exp != 0 && exp != 0x1F && (h & 0x7) == 0;
+}
+
+/// @brief scales that fail scale_ok, counted over @p count records of @p stride bytes, each
+///        starting with @p per_record fp16 scales; @p first = the first bad record, or -1
+inline size_t count_bad_scales(const u8* data, size_t count, size_t stride, size_t per_record, int64_t& first) {
+    size_t bad = 0;
+    int64_t first_bad = -1;
+    #pragma omp parallel for schedule(static) reduction(+ : bad)
+    for (int64_t r = 0; r < (int64_t)count; r++) {
+        const u8* rec = data + (size_t)r * stride;
+        size_t here = 0;
+        for (size_t i = 0; i < per_record; i++) {
+            const uint16_t h = (uint16_t)(rec[2 * i] | (rec[2 * i + 1] << 8));
+            here += scale_ok(h) ? 0 : 1;
+        }
+        if (here) {
+            #pragma omp critical(bonsai_bad_scale)
+            if (first_bad < 0 || r < first_bad) first_bad = r;
+        }
+        bad += here;
+    }
+    first = first_bad;
+    return bad;
+}
+
+/// @brief count_bad_scales over a 1-bit block tensor in DDR order (band pairs interleaved per
+///        column block), only rows < @p valid_rows (the lm_head's pad rows have scale 0)
+inline size_t count_bad_block_scales(const u8* data, size_t rows, size_t cols, size_t valid_rows, int64_t& first_row) {
+    const size_t col_blocks = cols / Q1_COLS;
+    const int64_t blocks = (int64_t)(rows / Q1_ROWS * col_blocks);
+    size_t bad = 0;
+    int64_t first_bad = -1;
+    #pragma omp parallel for schedule(static) reduction(+ : bad)
+    for (int64_t b = 0; b < blocks; b++) {
+        const size_t within = (size_t)b % (2 * col_blocks);
+        const size_t band = (size_t)b / (2 * col_blocks) * 2 + within % 2;
+        const u8* blk = data + (size_t)b * Q1_BLOCK_BYTES;
+        size_t here = 0;
+        int64_t row_here = -1;
+        for (int i = 0; i < 2 * Q1_ROWS; i++) {
+            const size_t row = band * Q1_ROWS + i % Q1_ROWS;
+            const uint16_t h = (uint16_t)(blk[2 * i] | (blk[2 * i + 1] << 8));
+            if (row < valid_rows && !scale_ok(h)) {
+                here++;
+                if (row_here < 0 || (int64_t)row < row_here) row_here = (int64_t)row;
+            }
+        }
+        if (here) {
+            #pragma omp critical(bonsai_bad_scale)
+            if (first_bad < 0 || row_here < first_bad) first_bad = row_here;
+        }
+        bad += here;
+    }
+    first_row = first_bad;
+    return bad;
+}
+
 /// @brief the model's shapes and its rope, from config.json
 struct bonsai_desc {
     /// @brief up and gate are interleaved in slabs of this many rows (the layer kernel's

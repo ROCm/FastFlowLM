@@ -113,12 +113,38 @@ void bonsai_npu::Impl::load_weights(Q4NX& q4nx) {
     }
     q4nx.load_weights(lm_head_weights, "lm_head.weight", 0);
     lm_head_weights.sync_to_device();
+    _check_scales();
 
     if (on_npu) {
         _sync_slot_norms();
         _invalidate_slots();
     }
     clear_context();
+}
+
+/// @brief refuses to run a package with a Q1_0 scale that is not a normal fp16 and bf16 number: the
+///        prefill matmul (Q1_SCALE_MACS=3) and the embedding take d as one bf16 value
+void bonsai_npu::Impl::_check_scales() {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto fail = [](const std::string& what, size_t bad, int64_t first) {
+        throw std::runtime_error("bonsai_npu: " + what + " has " + std::to_string(bad)
+                                 + " Q1_0 scales that are not normal bf16-exact fp16 numbers (first at record "
+                                 + std::to_string(first) + "); this engine needs every scale to be a bf16 number."
+                                 + " Re-convert the model with the current FLM_Q4NX_Converter.");
+    };
+    int64_t first = -1;
+    for (uint32_t i = 0; i < desc.num_hidden_layers; i++) {
+        const size_t bad = bonsai::count_bad_scales(proj_weights[i].data(), desc.proj_bytes / bonsai::Q1_BLOCK_BYTES,
+                                                    bonsai::Q1_BLOCK_BYTES, 2 * bonsai::Q1_ROWS, first);
+        if (bad) fail("layer " + std::to_string(i) + " (block)", bad, first);
+    }
+    const size_t groups = (size_t)desc.vocab_size * desc.D / bonsai::Q1_0_GROUP;
+    size_t bad = bonsai::count_bad_scales(embed_table.data(), groups, bonsai::Q1_0_GROUP_BYTES, 1, first);
+    if (bad) fail("model.embed_tokens.q1_0 (group)", bad, first);
+    bad = bonsai::count_bad_block_scales(lm_head_weights.data(), desc.vocab_size_padded, desc.D, desc.vocab_size, first);
+    if (bad) fail("lm_head.weight (row)", bad, first);
+    scale_check_ms = us_since(t0) / 1000.0;
+    DEBUG_BLOCK(1, std::cout << "bonsai_npu: scale check " << scale_check_ms << " ms" << std::endl;)
 }
 
 void bonsai_npu::Impl::embed(int id, bf16* out) {

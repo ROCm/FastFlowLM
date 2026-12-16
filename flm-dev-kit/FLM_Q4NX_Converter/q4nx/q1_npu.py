@@ -33,6 +33,18 @@ def check_normal_scales(raw: np.ndarray, name: str):
                          f"first at row {row}, group {group}: 0x{int(d_bits[row, group]):04x}")
 
 
+def check_bf16_scales(raw: np.ndarray, name: str):
+    """Every fp16 d must also be a bf16 number (low 3 mantissa bits 0): the prefill matmul's default build
+    (Q1_SCALE_MACS=3) multiplies by d as one bf16 value, so any other d would silently lose accuracy."""
+    groups = raw.reshape(raw.shape[0], -1, Q1_GROUP_BYTES)
+    d_bits = np.ascontiguousarray(groups[:, :, 0:2]).view("<u2")[..., 0]
+    bad = (d_bits & 0x7) != 0
+    if bad.any():
+        row, group = (int(v[0]) for v in np.nonzero(bad))
+        raise ValueError(f"{name}: {int(bad.sum())} Q1_0 scales are not bf16 numbers (low 3 fp16 mantissa bits "
+                         f"set), first at row {row}, group {group}: 0x{int(d_bits[row, group]):04x}")
+
+
 def q1_rows_to_blocks(raw: np.ndarray) -> np.ndarray:
     """raw: uint8 [rows, K / 128 * 18] (rows % 64 == 0, K % 256 == 0) -> uint8 [rows / 32, K / 256, 1152]."""
     rows = raw.shape[0]

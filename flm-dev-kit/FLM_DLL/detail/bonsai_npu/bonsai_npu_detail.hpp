@@ -66,6 +66,8 @@ struct bonsai_npu::Impl {
     double prof_wait_us = 0.0;
     double prof_after_us = 0.0;
     long prof_tokens = 0;
+    /// @brief time of the load-time scale check
+    double scale_check_ms = 0.0;
 
     Impl(LM_Config config, npu_xclbin_manager* npu_instance, int MAX_L);
     ~Impl();
@@ -77,6 +79,7 @@ struct bonsai_npu::Impl {
     buffer<bf16> get_logits(const bf16* hidden);
 
     void embed(int id, bf16* out);
+    void _check_scales();
     void set_context_length(int L);
     void load_weights(Q4NX& q4nx);
     void update_max_length(uint32_t MAX_L);
