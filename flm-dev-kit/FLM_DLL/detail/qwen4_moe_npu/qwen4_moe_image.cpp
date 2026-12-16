@@ -329,14 +329,6 @@ void vis_untile(const bf16* bo, int N, int K, uint16_t* w) {
     for (int n = 0; n < N; n++)
         for (int k = 0; k < K; k += vis_tk) std::memcpy(w + (size_t)n * K + k, t + vis_w_at(K, n, k), sizeof(uint16_t) * vis_tk);
 }
-// Q4M_VIS_VG_CHECK=1 (debug): y = W x + b from such a BO
-void vg_ref(const bf16* bo, int N, int K, const float* x, float* y) {
-    for (int n = 0; n < N; n++) {
-        double s = static_cast<float>(bo[n]);
-        for (int k = 0; k < K; k++) s += (double)static_cast<float>(bo[N + vis_w_at(K, n, k)]) * x[k];
-        y[n] = (float)s;
-    }
-}
 // Q4M_VIS_TRACE=1 (debug): per-layer hidden-state stats, row-major [rows][ld] of n used columns
 template <typename T>
 void vis_trace(const char* tag, int l, const T* h, int rows, int ld, int n) {
@@ -352,30 +344,6 @@ void vis_trace(const char* tag, int l, const T* h, int rows, int ld, int n) {
     auto rr = [&](int r) { double s = 0; for (int k = 0; k < n; k++) { double v = static_cast<float>(h[(size_t)r * ld + k]); s += v * v; } return std::sqrt(s / n); };
     std::printf("[q4m vis trace] %s L%d rms %.4g max %.4g maxrow %d (%.4g) rows0/mid/last %.4g %.4g %.4g\n", tag, l, std::sqrt(tot / ((double)rows * n)),
                 mx, br, std::sqrt(best / n), rr(0), rr(rows / 2), rr(rows - 1));
-}
-// Q4M_VIS_VG_CHECK=1 (debug): rel rms error of every row of (h - h0) against W x + b, x = xf(r)
-template <typename XF>
-void vg_check_rows(const char* what, const bf16* bo, int N, int K, int D, const float* h, const float* h0, int ld, int rows, XF xf) {
-    std::vector<float> err(rows);
-    #pragma omp parallel for schedule(dynamic, 16)
-    for (int r = 0; r < rows; r++) {
-        std::vector<float> x(K), y(N);
-        xf(r, x.data());
-        vg_ref(bo, N, K, x.data(), y.data());
-        double e = 0, s = 0;
-        for (int k = 0; k < D; k++) { double d = (double)h[(size_t)r * ld + k] - h0[(size_t)r * ld + k]; e += (d - y[k]) * (d - y[k]); s += (double)y[k] * y[k]; }
-        err[r] = (float)std::sqrt(e / (s + 1e-30));
-    }
-    int bad = 0, worst = 0;
-    for (int r = 0; r < rows; r++) { bad += err[r] > 0.02f; if (err[r] > err[worst]) worst = r; }
-    std::printf("[q4m vg check] %s all rows: %d rows above 2%%, worst row %d err %.4g\n", what, bad, worst, err[worst]);
-    for (int r = 0, n = 0; r < rows && n < 8; r++) if (err[r] > 0.02f) { std::printf("  bad row %d err %.4g\n", r, err[r]); n++; }
-}
-void vg_cmp(const char* what, const float* a, const float* ref, int n) {
-    double e = 0, r = 0;
-    for (int i = 0; i < n; i++) { e += (double)(a[i] - ref[i]) * (a[i] - ref[i]); r += (double)ref[i] * ref[i]; }
-    std::printf("[q4m vg check] %s rel rms err %.4g (ref rms %.4g) a[0..3] %g %g %g %g ref %g %g %g %g\n", what, std::sqrt(e / (r + 1e-30)),
-                std::sqrt(r / n), a[0], a[1], a[2], a[3], ref[0], ref[1], ref[2], ref[3]);
 }
 
 // Q4M_VIS_PROF=1: the encoder's stages summed over the layers, printed once per encode (us)
@@ -837,22 +805,6 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         vp.tick(vis_prof::QKV_W);
         qkv_projection_app( mm_qkv_input,  attn_qkv_weight[layer_idx], mm_qkv_output_mha_input   );
         mm_qkv_output_mha_input.sync_from_device();
-        // Q4M_VIS_VG_CHECK=1 (debug): the old products against y = W x + b, layer 0, three rows
-        static const bool old_check = std::getenv("Q4M_VIS_VG_CHECK") != nullptr;
-        const bool ochk = old_check && layer_idx == 0;
-        const int oH = Padded_QWEN4_MOE_VISION_HIDDEN_SIZE, oD = _QWEN4_MOE_VISION_HIDDEN_SIZE, oI = Padded_QWEN4_MOE_VISION_MLP_INTERMEDIATE_SIZE;
-        const int orow[3] = {0, seq_len / 2, seq_len - 1};
-        auto old_cmp = [&](const char* what, const bf16* bo, int N, int K, const bf16* x, int ldx, const bf16* y, int ldy, int n, bool gelu) {
-            std::vector<float> xf(K), yr(N), ya(N);
-            for (int r : orow) {
-                bf16_row_to_float(x + (size_t)r * ldx, xf.data(), K);
-                vg_ref(bo, N, K, xf.data(), yr.data());
-                if (gelu) for (float& v : yr) v = 0.5f * v * (1.f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
-                bf16_row_to_float(y + (size_t)r * ldy, ya.data(), (n + 15) / 16 * 16);
-                vg_cmp(what, ya.data(), yr.data(), n);
-            }
-        };
-        if (ochk) old_cmp("old qkv", attn_qkv_weight[0].data(), 3 * oH, oH, mm_qkv_input.data(), oH, mm_qkv_output_mha_input.data(), 3 * oH, 3 * oD, false);
         vp.tick(vis_prof::QKV);
         DEBUG_BLOCK(1,
         if (layer_idx == 0) {
@@ -1029,7 +981,6 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         vp.tick(vis_prof::O_W);
         o_projection_app( mha_qkv_output_mm_o_input,  o_proj_weight[layer_idx], mm_o_output_fc1_proj_input   );
         mm_o_output_fc1_proj_input.sync_from_device();
-        if (ochk) old_cmp("old o", o_proj_weight[0].data(), oH, oH, mha_qkv_output_mm_o_input.data(), oH, mm_o_output_fc1_proj_input.data(), oH, oD, false);
         vp.tick(vis_prof::O);
 
         DEBUG_BLOCK(1,
@@ -1163,12 +1114,6 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
         auto time_start_mlp_fc2 = std::chrono::high_resolution_clock::now();
         mlp_fc2_app( mm_fc1_output_fc2_input,  mlp_fc2_weight[layer_idx],   mm_fc2_output );
         mm_fc2_output.sync_from_device();
-        if (ochk) {
-            mm_fc1_output_fc2_input.sync_from_device();
-            old_cmp("old fc1+gelu", mlp_fc1_weight[0].data(), oI, oH, mm_o_output_fc1_proj_input.data(), oH, mm_fc1_output_fc2_input.data(), oI, oI, true);
-            old_cmp("old fc1 raw", mlp_fc1_weight[0].data(), oI, oH, mm_o_output_fc1_proj_input.data(), oH, mm_fc1_output_fc2_input.data(), oI, oI, false);
-            old_cmp("old fc2", mlp_fc2_weight[0].data(), oH, oI, mm_fc1_output_fc2_input.data(), oI, mm_fc2_output.data(), oH, oD, false);
-        }
         vp.tick(vis_prof::FC2);
 
         DEBUG_BLOCK(1,
@@ -1278,21 +1223,6 @@ std::vector<std::vector<bf16>> Qwen4_MOEVLImageEncoder::encode( void* image_payl
     merger_fc2_app( merger_fc1_output_fc2_input,  merger_fc2_weight,   merger_fc2_output );
     merger_fc2_output.sync_from_device();
 
-    if (std::getenv("Q4M_VIS_VG_CHECK")) {
-        const int MH = Padded_QWEN4_MOE_MERGER_HIDDEN_SIZE, OH = Padded_QWEN4_MOE_VISION_OUT_HIDDEN_SIZE;
-        for (int m : {0, merger_seq_len / 2}) {
-            std::vector<float> x(MH), mid(MH), y(OH), z(OH);
-            bf16_row_to_float(merger_fc1_input.data() + (size_t)m * MH, x.data(), MH);
-            vg_ref(merger_fc1_weight.data(), MH, MH, x.data(), mid.data());
-            for (float& v : mid) v = 0.5f * v * (1.f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
-            vg_ref(merger_fc2_weight.data(), OH, MH, mid.data(), y.data());
-            bf16_row_to_float(merger_fc2_output.data() + (size_t)m * OH, z.data(), OH);
-            vg_cmp("merger", z.data(), y.data(), _QWEN4_MOE_VISION_OUT_HIDDEN_SIZE);
-            std::vector<float> hs(Padded_QWEN4_MOE_VISION_HIDDEN_SIZE);
-            bf16_row_to_float(hidden_state.data() + (size_t)4 * m * Padded_QWEN4_MOE_VISION_HIDDEN_SIZE, hs.data(), Padded_QWEN4_MOE_VISION_HIDDEN_SIZE);
-            vg_cmp("final hidden (vs itself)", hs.data(), hs.data(), _QWEN4_MOE_VISION_HIDDEN_SIZE);
-        }
-    }
     memcpy(final_deepstack_hidden_vector.data(), merger_fc2_output.data(), sizeof(bf16) *merger_seq_len * Padded_QWEN4_MOE_VISION_OUT_HIDDEN_SIZE);
     final_res.push_back(final_deepstack_hidden_vector);
     vp.tick(vis_prof::MERGER);

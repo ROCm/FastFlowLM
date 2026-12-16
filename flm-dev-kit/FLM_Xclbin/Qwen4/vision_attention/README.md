@@ -3,42 +3,37 @@
   Portions of this file consist of AI-generated content.
 -->
 
-# gated_attention_prefill_chunked (MiniCPM-V 4.7 1B prefill attention)
+# Qwen4/vision_attention (qwen4:35b-a3b vision tower attention)
 
-Causal prefill attention for 8 q heads / 2 kv heads of 256 (GQA 4:1), scale 1/16, 32 query rows per core. It is
-`FLM_Xclbin/Qwen3_5/gated_attention_prefill` (lazy running max, q / K / V^T as bfp16 tiles made on the host) with a faster
-P.V and a faster q.k. **Output is bit-identical to that kernel** (same hashes, `-L 2048`: `38ee823d7414beb7`; `-L 4096 -B 12288`:
-`eefbb4d265049d85`; `-L 4096`: `1bd6a257736f936e`; `-L 4096 -B 4096`: `93839d884ebaa912`).
-Shipped as `attn_bfp16c.xclbin` of `MiniCPM-V-4.7-1B-NPU2`; the engine (`FLM_DLL/detail/minicpm_v_4_7_npu`) makes the tiles.
+Bidirectional attention of the qwen4:35b-a3b vision tower (`FLM_DLL/detail/qwen4_moe_npu`, `qwen4_moe_image.cpp`):
+16 heads of 72, every query row against keys `[0, L_valid)`, no mask beyond the padding. One head at a time runs on
+all 32 cores: each core holds 64 query rows (8 row groups of 8) and the 4 x 8 array takes 2048 rows per round; K and V^T
+stream in blocks of 64 keys through the memtiles.
 
-## What changed against the 2B kernel
+* q, K and V^T arrive as bfp16 tiles the engine makes on the host (q pre-scaled by log2(e)/sqrt(72)); layouts in `host/host.cpp`
+  and `host/seq_gen.hpp`.
+* Softmax in base 2 with a lazy running max: the max only moves where a row's block max passes it by more than 7.9375,
+  and the move is taken from the stored bf16 values, so l and y are rescaled exactly.
+* Output: bf16 `[Lq_pad][16 * 72]`, the layout the output projection takes.
 
-* **P.V keeps y in the accumulators over 8 key tiles.** The 2B kernel loaded and stored the fp32 y tiles once per 16-key tile:
-  per tile 512 vector stores, the loop was 33 bundles for 8 MMULs (store bound). Now V^T arrives chunk-major and one chunk (4608 B,
-  same size as before) is 4 dh blocks of all 128 keys of a block, so the four y tiles of a (half, pair of dh blocks) stay in
-  accumulators over the 8 key tiles: 11 bundles for 8 MMULs.
-  V^T layout per 128 keys (36,864 B): `[chunk c 0..7][pair dp 0..1][key tile kt 0..7][V00 V01 V10 V11][72 B]` where `V(j, kb)` is
-  dh block `4c + 2dp + j`, keys `8 kb .. 8 kb + 7` of the tile. The host (`update_kv_bfp16`) scatters its per-16-keys tiles into it
-  (288 B pieces); the shim BDs are unchanged (linear blocks).
-* **P is converted to bfp16 once per block, in place** at the start of `s` (`convert_p_bfp16`, 288 B written per 512 B read).
-* **q.k unrolled by two k steps**: 8 MMULs in 10 bundles (4 in 8 before). Accumulation order is unchanged, so results are bit-identical.
+The engine does not load this unit's xclbin. `Qwen4/vision_switches` builds the same design as the `attn` app of a
+launchlib package next to the vision GEMM and ships it as `vision_attn2.xclbin`. This unit builds it standalone for the
+kernel tests and CI.
 
-## Numbers (`run.exe`, us per call, 5 iterations, idle NPU)
+## Build and test
 
-| `-L` / `-B` | 2B kernel | this kernel |
-|---|---|---|
-| 4096 / 0 | 6461 | 4734 |
-| 4096 / 4096 | 17911 | 12767 |
-| 4096 / 8192 | 28966 | 20454 |
-| 4096 / 12288 | 39719 | 27679 |
-| 2048 / 0 | 1928 | 1589 |
-| 1024 / 0 | 799 | 666 |
+```
+make bitstream                                         # build/final/xclbins/attn.xclbin
+make host
+./run.exe -e -L 3680 -x build/final/xclbins/attn.xclbin   # 720p: 3680 patches
+```
 
-Ablations of the 2B kernel at `-L 4096 -B 12288`: full 39.6 ms, MMUL only (no mask / softmax) 29.6, no compute (DMA only) 19.5.
-The K/V stream (one broadcast stream, 576 B per key) is ~13.5 GB/s there, so ~19.5 ms is the floor of this mapping.
+`run.exe` checks against a CPU reference (cosine similarity) and prints the time per call. Options: `-L` tokens
+(default 3680), `-i` timed calls, `-c` query rows checked, `-s` q multiplier, `-e` the log2(e) q pre-scale this kernel needs (it scores in base 2), `-x` the xclbin.
 
-## Build / test
+The RTP addresses in `host/seq_gen.hpp` (and `qwen4_moe_vision_attn2.hpp` in the engine) come from
+`build/final/bitstream/from_iron/*.prj/input_with_addresses.mlir`; re-read them after a change to the design.
 
-Same as the 2B design (`make bitstream`, `make host`, `./run.exe -L 4096 -B 12288 -x build/final/xclbins/attn.xclbin`). The python
-carries compat shims (mlir-aie of CI and newer); a local build with the pinned Peano gives the same hashes and speed as the
-CI-built 2B xclbin. `host/host.cpp` produces the chunk-major V^T layout.
+## Numbers
+
+`-L 3680` (720p): about 3.85 ms per call (all 16 heads) on an idle NPU. Each of the 27 vision blocks runs one call.
