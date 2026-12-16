@@ -132,7 +132,9 @@ void gemma4_moe_prefill_context::_reserve(int L) {
 void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<gemma4_moe_layer_buffers>& layers,
                                          uint32_t MAX_L, const int* blk) {
     _reserve(L);
+    prefill_pool();   // its threads start now, not in the first layer's timings
     std::fill(std::begin(stage_us), std::end(stage_us), 0.0);
+    attn_sliding_us = attn_global_us = moe_sync_us = 0.0;
     if (overlay) {
         overlay->seq_us = overlay->elf_us = overlay->run_us = 0.0;
         overlay->sync_us = overlay->copy_us = overlay->mm_us = 0.0;
@@ -146,7 +148,7 @@ void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<g
     }
 
     if (time_prefill) {
-        static const char* names[S_COUNT] = {"rms norm", "dequant_mm q|k|v, o", "q/k/v norm + rope + kv store",
+        static const char* names[S_COUNT] = {"rms norm", "dequant_mm q|k|v", "dequant_mm o", "q/k/v norm + rope + kv store",
                                              "attention", "dequant_mm dense", "router",
                                              "dequant_mm experts", "glu + residual + gather",
                                              "batched experts: gather", "batched experts: weighted sum"};
@@ -156,6 +158,9 @@ void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<g
         for (int s = 0; s < S_COUNT; s++) {
             std::cout << "    " << names[s] << ": " << stage_us[s] / 1000.0 << " ms" << std::endl;
         }
+        std::cout << "    (of the attention: sliding runs " << attn_sliding_us / 1000.0 << " ms, global runs "
+                  << attn_global_us / 1000.0 << " ms)" << std::endl;
+        std::cout << "    (of the batched gather / weighted sum: BO syncs " << moe_sync_us / 1000.0 << " ms)" << std::endl;
         if (overlay) {
             std::cout << "    (of the experts: writing batched runs " << overlay->seq_us / 1000.0 << " ms, their ELF "
                       << overlay->elf_us / 1000.0 << " ms, the runs " << overlay->run_us / 1000.0 << " ms)" << std::endl;
@@ -293,7 +298,7 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     }
 
     _mm(s_proj, o(layer, *buf.proj), s_attn, L, buf);
-    lap(stage_us[S_MM_ATTN], t);
+    lap(stage_us[S_MM_O], t);
     // h1 = h + post_attention_layernorm(o), into x
     rms_norm(xn.data(), D, s_proj, desc.D_PAD, norms + 1 * (size_t)D, L, D, desc.rms_norm_eps);
     add_rows(x, xn.data(), D, L, D);
@@ -330,12 +335,11 @@ void gemma4_moe_prefill_context::_attention_host(int layer, int L, int pos0, gem
         bf16* ck = buf.kv_cache->data();
         bf16* cv = ck + (size_t)rows * k_dim;
         const int first = global ? 0 : std::max(0, L - rows);
-        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-        for (int l = first; l < L; l++) {
+        for_rows(first, L, [&](int l) {
             const size_t slot = global ? (size_t)(pos0 + l) : (size_t)((pos0 + l) % rows);
             memcpy(ck + slot * k_dim, k_new.data() + (size_t)l * k_dim, k_dim * sizeof(bf16));
             memcpy(cv + slot * k_dim, v_new.data() + (size_t)l * k_dim, k_dim * sizeof(bf16));
-        }
+        });
         buf.kv_cache->sync_to_device();
     }
     lap(stage_us[S_ROPE_KV], t);
@@ -365,15 +369,16 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
         // this chunk's rows are already in the cache
         buf.kv_cache->sync_range_to_device_exact((size_t)pos0 * row_bytes, (size_t)L * row_bytes);
         buf.kv_cache->sync_range_to_device_exact(((size_t)rows + pos0) * row_bytes, (size_t)L * row_bytes);
+        const host_clock::time_point t_run = host_clock::now();
         attn_npu->run_global(b_o, q_dim, b_q, q_stride, *buf.kv_cache, rows, pos0, L, H, KVH, DH);
+        attn_global_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_run).count();
     } else {
         // the window: the ring's positions win_begin .. pos0 - 1 in order, then this chunk's
         if (pos0 > 0) buf.kv_cache->sync_from_device();
-        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-        for (int p = win_begin; p < pos0; p++) {
+        for_rows(win_begin, pos0, [&](int p) {
             memcpy(wk + (size_t)(p - win_begin) * k_dim, ck + (size_t)(p % rows) * k_dim, row_bytes);
             memcpy(wv + (size_t)(p - win_begin) * k_dim, cv + (size_t)(p % rows) * k_dim, row_bytes);
-        }
+        });
         // the rows read past the last key are masked, but zeroed: nothing an earlier
         // call left there can reach the result
         const int win_len = L_begin + L;
@@ -385,18 +390,19 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
         const size_t v_offset = (size_t)attn_npu->window_rows() * row_bytes;
         attn_npu->window().sync_range_to_device_exact(0, (size_t)read_end * row_bytes);
         attn_npu->window().sync_range_to_device_exact(v_offset, (size_t)read_end * row_bytes);
+        const host_clock::time_point t_run = host_clock::now();
         flm_rt::run run = attn_npu->start_sliding(b_o, q_dim, b_q, q_stride, L_begin, L, H, KVH, DH, window);
 
         // while it runs: this chunk's last `rows` positions into the decode ring
         const int first = std::max(0, L - rows);
-        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-        for (int l = first; l < L; l++) {
+        for_rows(first, L, [&](int l) {
             const size_t slot = (size_t)((pos0 + l) % rows);
             memcpy(ck + slot * k_dim, wk + (size_t)(L_begin + l) * k_dim, row_bytes);
             memcpy(cv + slot * k_dim, wv + (size_t)(L_begin + l) * k_dim, row_bytes);
-        }
+        });
         buf.kv_cache->sync_to_device();
         attn_t::wait(run);
+        attn_sliding_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_run).count();
     }
     // another xclbin ran: the overlay's next run configures the array again
     overlay->invalidate();
@@ -470,12 +476,11 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
             _mm(ye.data(), expert_down(layer, task.expert, *buf.proj), he.data(), n, buf);
             lap(stage_us[S_MM_EXPERT], t);
             // a token appears once per expert, so rows never collide inside one task
-            #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-            for (int i = 0; i < n; i++) {
+            for_rows(0, n, [&](int i) {
                 float* acc = moe_sum.data() + (size_t)task.tokens[i] * D;
                 const bf16* y = ye.data() + (size_t)i * D;
                 for (int d = 0; d < D; d++) acc[d] += task.weights[i] * (float)y[d];
-            }
+            });
             lap(stage_us[S_GLU_ADD], t);
         }
     }
@@ -484,8 +489,7 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
     rms_norm(moe_sum.data(), D, moe_sum.data(), D, norms + 5 * (size_t)D, L, D, eps);
     const bf16* w_post = norms + 6 * (size_t)D;
     const float scalar = buf.layer_scalar;
-    #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-    for (int l = 0; l < L; l++) {
+    for_rows(0, L, [&](int l) {
         float* f = dense_n.data() + (size_t)l * D;
         const float* m = moe_sum.data() + (size_t)l * D;
         double ss = 0.0;
@@ -498,7 +502,7 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
         for (int d = 0; d < D; d++) {
             xr[d] = (bf16)(((float)xr[d] + f[d] * r * (float)w_post[d]) * scalar);
         }
-    }
+    });
     lap(stage_us[S_GLU_ADD], t);
 }
 
@@ -647,10 +651,8 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
         bf16* xd = xs[g]->data();
         assert(reinterpret_cast<uintptr_t>(xd) % 64 == 0);
         const int n = (int)gr.rows_of.size();
-        #pragma omp parallel num_threads(prefill_threads())
-        {
-            #pragma omp for schedule(static)
-            for (int r = 0; r < n; r++) {
+        prefill_pool().run(n, [&](int64_t r0, int64_t r1, int) {
+            for (int r = (int)r0; r < (int)r1; r++) {
                 const job_t& job = jobs[gr.rows_of[r].first];
                 const int i = gr.rows_of[r].second;
                 const int tok = tasks[job.task].tokens[i];
@@ -659,17 +661,20 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
                 for (size_t k = 0; k < D * sizeof(bf16) / 64; k++) _mm512_stream_si512(dst + k, _mm512_loadu_si512(src + k));
             }
             _mm_sfence();
-        }
+        });
+        const host_clock::time_point t_sync = host_clock::now();
         xs[g]->sync_to_device((size_t)gr.rows * D);
+        moe_sync_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_sync).count();
         lap(stage_us[S_GATHER], t);
     };
     // scatter: the token's rows of this group, weighted, in task order
     auto scatter = [&](int g) {
         const group_t& gr = groups[g];
+        const host_clock::time_point t_sync = host_clock::now();
         xs[g]->sync_from_device((size_t)gr.rows * DY);
+        moe_sync_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_sync).count();
         const bf16* yd = xs[g]->data();
-        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-        for (int l = 0; l < L; l++) {
+        for_rows(0, L, [&](int l) {
             float* acc = moe_sum.data() + (size_t)l * D;
             for (; at[l] < first[l + 1] && entry[at[l]].first < gr.j1; at[l]++) {
                 const job_t& job = jobs[entry[at[l]].first];
@@ -679,7 +684,7 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
                 for (int d = 0; d < D; d += 16)
                     _mm512_storeu_ps(acc + d, _mm512_fmadd_ps(w, load_bfloat16_to_m512(y + d), _mm512_loadu_ps(acc + d)));
             }
-        }
+        });
         lap(stage_us[S_SCATTER], t);
     };
     // GEMMA4_MOE_BATCH_CHECK=1: a finished run against the host (dequant_mm, gelu_glu)

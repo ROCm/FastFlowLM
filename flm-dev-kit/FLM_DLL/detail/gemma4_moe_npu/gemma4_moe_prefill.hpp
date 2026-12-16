@@ -119,7 +119,9 @@ private:
     int batch_groups = std::max(1, std::getenv("GEMMA4_MOE_BATCH_GROUPS") ? std::atoi(std::getenv("GEMMA4_MOE_BATCH_GROUPS")) : 2);
 
     // GEMMA4_MOE_TIME_PREFILL=1: time per stage, summed over a forward() and printed at its end
-    enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_DENSE, S_ROUTER, S_MM_EXPERT, S_GLU_ADD,
+    enum stage_t { S_NORM, S_MM_ATTN, S_MM_O, S_ROPE_KV, S_ATTN, S_MM_DENSE, S_ROUTER, S_MM_EXPERT, S_GLU_ADD,
                    S_GATHER, S_SCATTER, S_COUNT };
     double stage_us[S_COUNT] = {};
+    double attn_sliding_us = 0.0, attn_global_us = 0.0;   // of S_ATTN: start to end of the NPU runs
+    double moe_sync_us = 0.0;                              // of S_GATHER + S_SCATTER: the BO syncs
 };

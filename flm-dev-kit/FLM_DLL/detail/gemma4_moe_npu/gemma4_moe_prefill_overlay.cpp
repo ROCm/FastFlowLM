@@ -20,6 +20,7 @@
 #include <tuple>
 #include <vector>
 #include "gemma4_moe_prefill_overlay.hpp"
+#include "gemma4_moe_prefill_ops.hpp"
 #include "weight_desc.hpp"
 #if !defined(FLM_USE_HRX)
 #include "launch/txn/elf.hpp"
@@ -59,8 +60,7 @@ struct stopwatch {
 
 /// \brief L rows of `bytes` each from src (row stride lds elements) to dst (ldd)
 void copy_rows(bf16* dst, size_t ldd, const bf16* src, size_t lds, int L, size_t bytes) {
-    #pragma omp parallel for schedule(static)
-    for (int l = 0; l < L; l++) memcpy(dst + (size_t)l * ldd, src + (size_t)l * lds, bytes);
+    gemma4_moe_cpu::for_rows(0, L, [&](int l) { memcpy(dst + (size_t)l * ldd, src + (size_t)l * lds, bytes); });
 }
 
 void write_reg(npu_sequence* seq, uint32_t row, uint32_t col, uint32_t offset, uint32_t value) {

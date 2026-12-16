@@ -9,10 +9,15 @@
 ///       router, residual) are in gemma4_moe_cpu_functions.hpp.
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <type_traits>
 #include <vector>
 #include <immintrin.h>
 #ifdef _OPENMP
@@ -38,6 +43,105 @@ inline int prefill_threads() {
         return n < 1 ? 1 : n;
     }();
     return nt;
+}
+
+/// \brief threads for the host steps between NPU runs, which sleep when idle
+/// \note Not OpenMP: libgomp's default team keeps spinning for a while after each
+///       region, and here every region is followed by an NPU run: the spinning
+///       cores starve the threads that feed the NPU (the batch writer, the run
+///       thread, the driver), so the host steps around the runs slow down too
+///       (2K prefill 2867 ms with OMP_WAIT_POLICY=passive, 3571 with the default).
+///       The policy is read at process start, before this library loads, so it
+///       cannot be set from here; this pool sleeps instead.
+class host_pool {
+public:
+    explicit host_pool(int threads) : T(std::max(1, threads)) {
+        for (int t = 1; t < T; t++) workers.emplace_back([this, t] { _work(t); });
+    }
+    ~host_pool() {
+        stop.store(true);
+        gen.fetch_add(1, std::memory_order_release);
+        gen.notify_all();
+        for (std::thread& w : workers) w.join();
+    }
+    host_pool(const host_pool&) = delete;
+    host_pool& operator=(const host_pool&) = delete;
+    int threads() const { return T; }
+
+    /// \brief f(begin, end, part) over [0, n) in threads() contiguous parts (part 0
+    ///        on the caller), like an OpenMP static schedule; returns when all are done
+    /// \note One job at a time: callers on other threads wait; f must not call run().
+    template <typename F>
+    void run(int64_t n, F&& f) {
+        using Fn = std::remove_reference_t<F>;
+        if (n <= 0) return;
+        if (T == 1 || n == 1) {
+            f((int64_t)0, n, 0);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(busy);
+        job_fn = [](void* ctx, int64_t b, int64_t e, int p) { (*static_cast<Fn*>(ctx))(b, e, p); };
+        job_ctx = (void*)std::addressof(f);
+        job_n = n;
+        pending.store(T - 1, std::memory_order_relaxed);
+        gen.fetch_add(1, std::memory_order_release);
+        gen.notify_all();
+        _part(0);
+        for (int left; (left = pending.load(std::memory_order_acquire)) != 0;) pending.wait(left, std::memory_order_acquire);
+    }
+
+    /// \brief f(i) for i in [0, n), handed out `chunk` at a time to whichever thread
+    ///        is free (an OpenMP dynamic schedule)
+    template <typename F>
+    void run_dynamic(int64_t n, int64_t chunk, F&& f) {
+        std::atomic<int64_t> next{0};
+        run(T, [&](int64_t, int64_t, int part) {
+            for (int64_t b; (b = next.fetch_add(chunk, std::memory_order_relaxed)) < n;)
+                for (int64_t i = b; i < std::min(n, b + chunk); i++) f(i, part);
+        });
+    }
+
+private:
+    void _part(int p) const {
+        const int64_t b = job_n * p / T, e = job_n * (p + 1) / T;
+        if (b < e) job_fn(job_ctx, b, e, p);
+    }
+    void _work(int t) {
+        uint32_t seen = 0;
+        for (;;) {
+            gen.wait(seen, std::memory_order_acquire);
+            seen = gen.load(std::memory_order_acquire);
+            if (stop.load()) return;
+            _part(t);
+            if (pending.fetch_sub(1, std::memory_order_acq_rel) == 1) pending.notify_one();
+        }
+    }
+
+    const int T;
+    std::vector<std::thread> workers;
+    std::atomic<uint32_t> gen{0};
+    std::atomic<int> pending{0};
+    std::atomic<bool> stop{false};
+    std::mutex busy;
+    // the job of generation gen; every worker takes part, so none is read while written
+    void (*job_fn)(void*, int64_t, int64_t, int) = nullptr;
+    void* job_ctx = nullptr;
+    int64_t job_n = 0;
+};
+
+/// \brief the prefill's pool, prefill_threads() wide, made on first use
+/// \note One prefill runs at a time (the engine's lock), so one pool serves them all.
+inline host_pool& prefill_pool() {
+    static host_pool pool(prefill_threads());
+    return pool;
+}
+
+/// \brief f(i) for every i in [begin, end), on the prefill pool (static parts)
+template <typename F>
+inline void for_rows(int begin, int end, F&& f) {
+    prefill_pool().run((int64_t)end - begin, [&](int64_t i0, int64_t i1, int) {
+        for (int64_t i = i0; i < i1; i++) f(begin + (int)i);
+    });
 }
 
 // =============================================================================
@@ -185,22 +289,21 @@ inline void dequant_mm(bf16* y, const q4k_matrix& w, const bf16* x, int L) {
     assert(K % Q4K_COLS == 0 && N % Q4K_ROWS == 0);
 
     std::vector<float> xf((size_t)L * K);
-    #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-    for (int l = 0; l < L; l++) {
+    for_rows(0, L, [&](int l) {
         for (int k = 0; k < K; k += 16) {
             _mm512_storeu_ps(xf.data() + (size_t)l * K + k, load_bfloat16_to_m512(x + (size_t)l * K + k));
         }
-    }
+    });
 
-    #pragma omp parallel num_threads(prefill_threads())
-    {
+    std::atomic<int> next{0};
+    const int row_blocks = w.row_blocks();
+    prefill_pool().run(prefill_pool().threads(), [&](int64_t, int64_t, int) {
         std::vector<float> tile((size_t)Q4K_ROWS * K);
-        #pragma omp for schedule(dynamic)
-        for (int rb = 0; rb < w.row_blocks(); rb++) {
+        for (int rb; (rb = next.fetch_add(1, std::memory_order_relaxed)) < row_blocks;) {
             w.dequant_row_block(tile.data(), rb);
             mm_tile(y + (size_t)rb * Q4K_ROWS, N, tile.data(), xf.data(), L, K);
         }
-    }
+    });
 }
 
 // =============================================================================
@@ -254,12 +357,14 @@ inline void attention(bf16* out, const bf16* q, int q_stride, const kv_source& k
         first_row[l] = (blk && blk[l] >= 0 && l > 0 && blk[l - 1] == blk[l]) ? first_row[l - 1] : l;
     }
 
-    #pragma omp parallel num_threads(prefill_threads())
-    {
+    // (l, head) pairs handed out 4 at a time: the rows' windows differ in length
+    std::atomic<int> next{0};
+    const int pairs = L * num_heads;
+    prefill_pool().run(prefill_pool().threads(), [&](int64_t, int64_t, int) {
         std::vector<float> scores;
         std::vector<float> acc(DH);
-        #pragma omp for schedule(dynamic, 4)
-        for (int lh = 0; lh < L * num_heads; lh++) {
+        for (int lh0; (lh0 = next.fetch_add(4, std::memory_order_relaxed)) < pairs;)
+        for (int lh = lh0; lh < std::min(pairs, lh0 + 4); lh++) {
             const int l = lh / num_heads, h = lh % num_heads;
             const int hk = h / group;
             const int qpos = pos0 + l;
@@ -299,7 +404,7 @@ inline void attention(bf16* out, const bf16* q, int q_stride, const kv_source& k
             const float inv = 1.0f / sum;
             for (int d = 0; d < DH; d++) o[d] = (bf16)(acc[d] * inv);
         }
-    }
+    });
 }
 
 }  // namespace gemma4_moe_cpu
