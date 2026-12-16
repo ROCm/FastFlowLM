@@ -38,12 +38,12 @@ def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx
     m_slice = mctx.m_slice
     k_slice = mctx.k_slice
 
-    (x_buffer_e_0, x_buffer_e_1, qw_buffer_0, qw_buffer_1, y_buffer_e_0, y_buffer_e_1, y_acc_buffer_e, w_buffer_s0) = \
+    (x_buffer_e_0, x_buffer_e_1, qw_buffer_0, qw_buffer_1, y_buffer_e_0, y_buffer_e_1, y_acc_buffer_e, w_buffer_s0, t_buffer_e) = \
         _pinned_even_buffers(mctx, ct_e, ct_e_row, ct_e_col, x_ty, qw_ty, y_ty, y_acc_ty, w_ty)
     K_div_k_buffer_e = mctx.buffers[f"K_div_k_{ct_e_row}_{ct_e_col}"]
     rtp_activate_e = mctx.buffers[f"rtp_act_{ct_e_row}_{ct_e_col}"]
 
-    w_buffer_s1, x_buffer_o_0, x_buffer_o_1, y_buffer_o_0, y_buffer_o_1, y_acc_buffer_o = \
+    w_buffer_s1, x_buffer_o_0, x_buffer_o_1, y_buffer_o_0, y_buffer_o_1, y_acc_buffer_o, t_buffer_o = \
         _pinned_odd_buffers(mctx, ct_o, ct_o_row, ct_o_col, w_ty, x_ty, y_ty, y_acc_ty)
     K_div_k_buffer_o = mctx.buffers[f"K_div_k_{ct_o_row}_{ct_o_col}"]
     rtp_activate_o = mctx.buffers[f"rtp_act_{ct_o_row}_{ct_o_col}"]
@@ -64,10 +64,10 @@ def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx
     # after the two dequant halves and after both cores have read the tile.
     sync_lock_o = aie.lock(ct_o, lock_id = 6, init = 0)
     
-    @aie.core(ct_e, stack_size = 1024 * 2, **core_link_kwargs("dequant_mm_e.o"))
+    @aie.core(ct_e, stack_size = 1024 * 4, **core_link_kwargs("dequant_mm_e.o"))
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            dequant_mm_e(y_buffer_e_0, y_buffer_e_1, x_buffer_e_0, x_buffer_e_1, qw_buffer_0, qw_buffer_1, w_buffer_s0, w_buffer_s1, y_acc_buffer_e, K_div_k_buffer_e, rtp_activate_e)
+            dequant_mm_e(y_buffer_e_0, y_buffer_e_1, x_buffer_e_0, x_buffer_e_1, qw_buffer_0, qw_buffer_1, w_buffer_s0, w_buffer_s1, y_acc_buffer_e, t_buffer_e, K_div_k_buffer_e, rtp_activate_e)
     
     @aie.mem(ct_e)
     def mem_body(block):
@@ -118,10 +118,10 @@ def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx
         with block[9]:
             aie.EndOp()
 
-    @aie.core(ct_o, stack_size = 1024 * 2, **core_link_kwargs("dequant_mm_o.o"))
+    @aie.core(ct_o, stack_size = 1024 * 4, **core_link_kwargs("dequant_mm_o.o"))
     def core_body():
         for _ in range_(0xFFFFFFFF):
-            dequant_mm_o(y_buffer_o_0, y_buffer_o_1, x_buffer_o_0, x_buffer_o_1, qw_buffer_0, qw_buffer_1, w_buffer_s0, w_buffer_s1, y_acc_buffer_o, K_div_k_buffer_o, rtp_activate_o)
+            dequant_mm_o(y_buffer_o_0, y_buffer_o_1, x_buffer_o_0, x_buffer_o_1, qw_buffer_0, qw_buffer_1, w_buffer_s0, w_buffer_s1, y_acc_buffer_o, t_buffer_o, K_div_k_buffer_o, rtp_activate_o)
     
     @aie.mem(ct_o)
     def mem_body(block):
@@ -353,8 +353,8 @@ def dequant_mm_memtile(tile: tile_with_location, mctx: mlir_context):
 
 
 # core-local RTP addresses (K_div_k, rtp_act) the host writes; check_rtp.py and host/seq_gen.hpp hold the same values
-RTP_EVEN = (54528, 54592)
-RTP_ODD = (53248, 53312)
+RTP_EVEN = (49408, 49472)
+RTP_ODD = (57344, 57408)
 
 
 def _pin_rtp(mctx, row, col, kdiv, act):
@@ -365,30 +365,32 @@ def _pin_rtp(mctx, row, col, kdiv, act):
 
 def _pinned_even_buffers(mctx, ct, row, col, x_ty, qw_ty, y_ty, y_acc_ty, w_ty):
     """Even tile of a pair: x ping/pong (bfp16, one m16 group each), the two qw buffers the pair shares, y,
-    y_acc, and n slice 0 of the shared bfp16 w tiles.  The 2 KB stack is the core's stack_size."""
+    y_acc, n slice 0 of the shared bfp16 w tiles + scale tables, t_buf.  The 4 KB stack below them is the core's stack_size."""
     def pinned(ty, name, address):
         return aie.buffer(tile = ct, datatype = ty, name = f"{name}_{row}_{col}", address = address)
-    x_0 = pinned(x_ty, "x_0", 2048)                   # 4608 B each -> 11264
-    x_1 = pinned(x_ty, "x_1", 6656)
-    y_acc = pinned(y_acc_ty, "y_acc", 11264)          # 32 KB -> 44032
-    qw_0 = pinned(qw_ty, "w_0", 44032)                # 4736 B each -> 53504
-    qw_1 = pinned(qw_ty, "w_1", 48768)
-    y_0 = pinned(y_ty, "y_0", 53504)                  # 512 B each -> 54528
-    y_1 = pinned(y_ty, "y_1", 54016)
-    _pin_rtp(mctx, row, col, RTP_EVEN[0], RTP_EVEN[1])   # -> 54656
-    w_s0 = pinned(w_ty, "ws0", 54656)                 # 9216 B -> 63872
-    return x_0, x_1, qw_0, qw_1, y_0, y_1, y_acc, w_s0
+    x_0 = pinned(x_ty, "x_0", 4096)                   # 4608 B each -> 13312
+    x_1 = pinned(x_ty, "x_1", 8704)
+    y_acc = pinned(y_acc_ty, "y_acc", 13312)          # 32 KB -> 46080
+    qw_0 = pinned(qw_ty, "w_0", 46080)                # 1152 B each -> 48384
+    qw_1 = pinned(qw_ty, "w_1", 47232)
+    y_0 = pinned(y_ty, "y_0", 48384)                  # 512 B each -> 49408
+    y_1 = pinned(y_ty, "y_1", 48896)
+    _pin_rtp(mctx, row, col, RTP_EVEN[0], RTP_EVEN[1])   # -> 49536
+    w_s0 = pinned(w_ty, "ws0", 49536)                 # 11264 B -> 60800
+    t_buf = pinned(mctx.t_ty, "tb", 60800)            # 4096 B -> 64896
+    return x_0, x_1, qw_0, qw_1, y_0, y_1, y_acc, w_s0, t_buf
 
 
 def _pinned_odd_buffers(mctx, ct_o, ct_o_row, ct_o_col, w_ty, x_ty, y_ty, y_acc_ty):
-    """Odd tile: x, y_acc, n slice 1 of the shared bfp16 w tiles, RTPs, y."""
+    """Odd tile: x, y_acc, n slice 1 of the shared bfp16 w tiles + scale tables, RTPs, y, t_buf."""
     def pinned(ty, name, address):
         return aie.buffer(tile = ct_o, datatype = ty, name = f"{name}_{ct_o_row}_{ct_o_col}", address = address)
-    x_0 = pinned(x_ty, "x_0", 2048)
-    x_1 = pinned(x_ty, "x_1", 6656)
-    y_acc = pinned(y_acc_ty, "y_acc", 11264)          # -> 44032
-    w = pinned(w_ty, "ws1", 44032)                    # 9216 B -> 53248
-    _pin_rtp(mctx, ct_o_row, ct_o_col, RTP_ODD[0], RTP_ODD[1])   # -> 53376
-    y_0 = pinned(y_ty, "y_0", 53376)
-    y_1 = pinned(y_ty, "y_1", 53888)                  # -> 54400
-    return w, x_0, x_1, y_0, y_1, y_acc
+    x_0 = pinned(x_ty, "x_0", 4096)
+    x_1 = pinned(x_ty, "x_1", 8704)
+    y_acc = pinned(y_acc_ty, "y_acc", 13312)          # -> 46080
+    w = pinned(w_ty, "ws1", 46080)                    # 11264 B -> 57344
+    _pin_rtp(mctx, ct_o_row, ct_o_col, RTP_ODD[0], RTP_ODD[1])   # -> 57472
+    y_0 = pinned(y_ty, "y_0", 57472)
+    y_1 = pinned(y_ty, "y_1", 57984)                  # -> 58496
+    t_buf = pinned(mctx.t_ty, "tb", 58496)            # 4096 B -> 62592
+    return w, x_0, x_1, y_0, y_1, y_acc, t_buf

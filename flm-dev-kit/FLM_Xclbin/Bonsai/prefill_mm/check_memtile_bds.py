@@ -8,6 +8,7 @@ The sequence shrinks a dispatch to m rows per core row (16 <= m <= 128, multiple
 a few words of the memtile DMA buffer descriptors that the design programs for m = 128:
     word 0 (buffer length, 32-bit words)      of every x / y descriptor
     word 4 (D2 wrap = number of rows)         of the two y output descriptors
+    word 1 (base address)                     of the two x descriptors of the second k slice (m * 72 words in)
 Everything else (strides, base addresses) is left alone.  A channel parked on a descriptor it has already
 fetched does not see the rewrite, so the host sequence also resets the x / y channels of every memtile,
 puts their locks back to the initial values and pushes each channel's start descriptor again.  This
@@ -29,6 +30,8 @@ LEN_TABLE = [
     ((28, 29), M * 128, "y mm2s (4 cores' rows)"),
 ]
 Y_MM2S = (28, 29)
+# word 1 (next BD | base address) of the second-k-slice x descriptors: base + m * 72 words
+X_HI_W1 = {3: 0x480000 | 0x20000, 5: 0x280000 | 0x24800}
 Y_WRAP_WORD = 4
 GLU_S2MM_W4 = (8 << 17) | 3       # y s2mm: D2 wrap 8, step 4 words
 GLU_MM2S_W2 = 32 << 17            # y mm2s: D0 wrap 32 words
@@ -95,6 +98,11 @@ def main():
                 if d is None or d[0] != want:
                     print(f"error: memtile col {col} BD {b} ({name}): word0 = {None if d is None else hex(d[0])}, expected {hex(want)}")
                     bad += 1
+        for b, base in X_HI_W1.items():
+            d = bds.get((col, b))
+            if d is not None and d[1] != base + M * 72:
+                print(f"error: memtile col {col} BD {b} (x mm2s, second k slice): word1 = {hex(d[1])}, expected {hex(base + M * 72)}")
+                bad += 1
         # words the GLU dispatch (rtp_act 3) rewrites and restores: S2MM D2 wrap 8 (tiles of a row group), step 3;
         # MM2S D0 wrap 32 words (a core's 64 columns)
         for b in (6, 7, 8, 9, 24, 25, 26, 27):

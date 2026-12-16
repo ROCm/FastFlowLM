@@ -38,8 +38,9 @@ def flow_arch():
     y_acc_dtype = np.dtype[np.float32]
     qw_dtype = np.dtype[np.uint32]
 
-    qw_size = int(k_slice * n_slice * 4.625 // 8 // 4)
-    qw_mem_size = int(k * n * 4.625 // 8 // 4)
+    # 1-bit blocks (Bonsai Q1_0): 32 rows x 256 columns = 1152 bytes, 1.125 bits per weight
+    qw_size = k_slice * n_slice * 9 // 64 // 4
+    qw_mem_size = k * n * 9 // 64 // 4
     with mlir_mod_ctx() as ctx:
         @aie.device(dev)
         def device_body():
@@ -50,7 +51,9 @@ def flow_arch():
             x_ty = mctx.data_ty('x_ty', (m_slice * k_slice * 9 // 8 // 4,), np.dtype[np.uint32])  # one m16 group, 256 k
             x_mem_ty = mctx.data_ty('x_mem_ty', (m * k * 9 // 8 // 4,), np.dtype[np.uint32])
             qw_ty = mctx.data_ty('qw_ty', (qw_size, 1), qw_dtype)
-            w_ty = mctx.data_ty('w_ty', (9216,), np.dtype[np.uint8])  # one n slice of a k slice, bfp16 tiles (see mm_k3_common.h)
+            # one n slice of a k slice: bfp16 +-1 tiles of both n pairs (9216 B), then their scale tables (2048 B)
+            w_ty = mctx.data_ty('w_ty', (9216 + 2048,), np.dtype[np.uint8])
+            t_ty = mctx.data_ty('t_ty', (2 * 2 * 2 * 2 * 64,), np.dtype[np.float32])  # raw 128 k sums of one n slice
             qw_mem_ty = mctx.data_ty('qw_mem_ty', (qw_mem_size, 1), qw_dtype)
             y_ty = mctx.data_ty('y_ty', (y_slice,), y_dtype)
             y_acc_ty = mctx.data_ty('y_acc_ty', (m * n, ), y_acc_dtype)
@@ -66,8 +69,8 @@ def flow_arch():
             mctx.parameter('qw_size', qw_size)
             mctx.parameter('qw_mem_size', qw_mem_size)
 
-            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
-            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
+            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.y_acc_ty, mctx.t_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
+            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.w_ty, mctx.y_acc_ty, mctx.t_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
 
             mm_core = [[CT[i][j] for j in range(total_cols)] for i in range(total_rows)]
             K_div_k_buffers = []

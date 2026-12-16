@@ -20,11 +20,9 @@ include makefiles/kernel.mk
 # Bitstream makefile
 include makefiles/bitstream.mk
 
-# Host makefile
-include makefiles/host.mk
 
-.PHONY: run all kernel link bitstream host clean clean_all instructions
-all: ${XCLBIN_TARGET} ${INSTS_TARGET} ${HOST_C_TARGET}
+.PHONY: run all kernel link bitstream clean_all instructions
+all: ${XCLBIN_TARGET} ${INSTS_TARGET}
 
 clean_all:
 	-@rm -rf build 
@@ -47,16 +45,10 @@ link: ${MLIR_TARGET}
 bitstream: ${XCLBIN_TARGETS}
 
 
-host: ${HOST_C_TARGET}
 
 
-clean:
-	-@rm -rf build/host
-	-@rm -rf ${HOST_C_TARGET}
 
 
-test: $(HOST_C_TARGET)
-	export LD_LIBRARY_PATH=/opt/xilinx/xrt/lib && ./$(HOST_C_TARGET)
 
 route: ${IRON_BOTH_MLIR_TARGET}
 	mkdir -p routes

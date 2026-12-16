@@ -16,6 +16,7 @@ extern "C" {
         uint8 * w_s0,
         uint8 * w_s1,
         float * y_acc,
+        float * t_buf,
         int * K_div_k,
         int * rtp_activate
     ) {
@@ -28,7 +29,7 @@ extern "C" {
         // writes it (and rewrites the memtile BD lengths to match) while this core is already in its next
         // call, parked on the first weight tile, so it is read only once the weights of the dispatch have
         // arrived (below). Unwritten / out of range = the full block.
-        // every conversion of this call (Q4_K scale/min and weight narrowing, the weight bfp16 conversion, the
+        // every conversion of this call (the fp16 scale split, the limb splits, the weight bfp16 conversion, the
         // y narrowing) rounds to nearest even: the design's default mode, floor, biases each of them downwards.
         // The mode is put back before the call returns, as the GLU epilogue below already did for itself.
         const aie::rounding_mode kernel_rnd = aie::swap_rounding(aie::rounding_mode::conv_even);
@@ -51,7 +52,7 @@ extern "C" {
                     uint8* qw_using = is_qw_ping ? qw_ping : qw_pong;
                     uint8* w_slice = p == 0 ? w_s0 : w_s1;
 #ifndef DIAG_NO_DEQ
-                    _Q4_K_bfp16((bfp16ebs8*)(w_slice + 0 * W_REGION_BYTES), qw_using, 0);
+                    _Q1_bfp16((bfp16ebs8*)(w_slice + 0 * W_REGION_BYTES), (bf16*)(w_slice + W_SCL_OFFSET) + 0 * Q1_SCL_PAIR_ELEMS, qw_using, 0);
 #endif
                     TS();
                     _lock_release(qw_prod_lock, 1);
@@ -73,8 +74,8 @@ extern "C" {
                     is_x_ping = !is_x_ping;
                     const uint8 *x = is_x_ping ? x_ping : x_pong;
 #ifndef DIAG_NO_MAC
-                    if (k == 0 && j == 0) mm_aie_bfp16<true>(y_acc + i * m_slice * NPU_N_TILE, x, w_s0, w_s1);
-                    else mm_aie_bfp16<false>(y_acc + i * m_slice * NPU_N_TILE, x, w_s0, w_s1);
+                    if (k == 0 && j == 0) mm_aie_bfp16<true>(y_acc + i * m_slice * NPU_N_TILE, t_buf, x, w_s0, w_s1);
+                    else mm_aie_bfp16<false>(y_acc + i * m_slice * NPU_N_TILE, t_buf, x, w_s0, w_s1);
 #endif
                     _lock_release(x_prod_lock);
                     TS();
