@@ -129,10 +129,11 @@ int main(int argc, char** argv) {
     call.stream = stream != 0;
     call.hybrid = hybrid != 0;
     call.host_y_out = glu != 0;
-    const uint32_t H = N / 2;   // act 2: hidden channels = K of the next product
-    if (act == 2) call.ldx = H / 128 * bfp16_gemm::X_BLOCK_WORDS;
+    const bool gx = act == 4, to_x = act == 2 || gx;   // act 2 / 4: y is the bfp16 x of a next product
+    const uint32_t H = gx ? N : N / 2;   // its K
+    if (to_x) call.ldx = H / 128 * bfp16_gemm::X_BLOCK_WORDS;
     const bool streamed = bfp16_gemm::streams(call);
-    if (K % 128 || N % 1024 || R > bfp16_gemm::MAX_ROUNDS || act > 2 || (act == 2 && !glu) ||
+    if (K % 128 || N % 1024 || R > bfp16_gemm::MAX_ROUNDS || act == 3 || act > 4 || (to_x && !glu) ||
         (streamed && (K % 512 || call.kc * R > bfp16_gemm::MAX_QUEUE_REPEAT))) {
         std::cerr << "unsupported shape\n";
         return 2;
@@ -158,11 +159,11 @@ int main(int argc, char** argv) {
 
     buffer<u8> bx = app.create_bo_buffer<u8>(bfp16_gemm::x_bytes(m_pad, K));
     buffer<u8> bw = app.create_bo_buffer<u8>(bfp16_gemm::w_bytes(N, K));
-    buffer<u16> by = app.create_bo_buffer<u16>(act == 2 ? bfp16_gemm::x_bytes(m_pad, H) / 2 : (size_t)m_pad * N);
+    buffer<u16> by = app.create_bo_buffer<u16>(to_x ? bfp16_gemm::x_bytes(m_pad, H) / 2 : (size_t)m_pad * N);
     pack_x(bx.data(), x, M, m_pad, K);
     pack_w(bw.data(), w, bias, N, K);
-    // NaN (act 2: a 0xA5 pattern no block has): shows rows / columns never written
-    std::fill(by.data(), by.data() + by.size(), act == 2 ? (uint16_t)0xA5A5 : (uint16_t)0x7FC0);
+    // NaN (act 2 / 4: a 0xA5 pattern no block has): shows rows / columns never written
+    std::fill(by.data(), by.data() + by.size(), to_x ? (uint16_t)0xA5A5 : (uint16_t)0x7FC0);
     bx.sync_to_device();
     bw.sync_to_device();
     by.sync_to_device();
@@ -205,10 +206,11 @@ int main(int argc, char** argv) {
     const double flop = 2.0 * m_pad * N * K;
     std::printf("NPU: min %.1f us  median %.1f us  -> %.2f TFLOPS (padded rows), %.2f (real rows)\n", us[0], med,
                 flop / med * 1e-6, flop * M / m_pad / med * 1e-6);
-    if (act == 2) {
+    if (to_x) {
         // per 8 hidden channels of a row: exact silu(bf16 gate) * bf16 up (the core's inputs; its sigmoid has bf16 steps
         // and a hardware exp2, so it is not emulated bit for bit), encoded as the core does, vs the NPU's block; and
-        // both against SwiGLU of the fp32 gate / up
+        // both against SwiGLU of the fp32 gate / up. act 4: exact GELU (tanh form) of the bf16 sum, and of the fp32 one.
+        auto gelu = [](float v) { return v / (1.0f + std::exp(-1.5957691f * (v + 0.044715f * v * v * v))); };
         const uint8_t* yb = (const uint8_t*)by.data();
         const uint32_t KC2 = H / 128;
         size_t bad = 0, unwritten = 0, exact = 0;
@@ -221,7 +223,16 @@ int main(int argc, char** argv) {
             for (uint32_t h8 = 0; h8 < H / 8; h8++) {
                 float emu[8], ideal[8], gb[8], ub[8];
                 for (int i = 0; i < 8; i++) {
-                    const uint32_t h = 8 * h8 + i, ng = h / 64 * 128 + h % 64, nu = ng + 64;
+                    const uint32_t h = 8 * h8 + i;
+                    if (gx) {
+                        const float g = dot(r, h) + bf16_to_f32(bias[h]);
+                        emu[i] = gelu(bf16r(g));
+                        ideal[i] = gelu(g);
+                        gb[i] = bf16r(g);
+                        ub[i] = 1.0f;
+                        continue;
+                    }
+                    const uint32_t ng = h / 64 * 128 + h % 64, nu = ng + 64;
                     const float g = dot(r, ng) + bf16_to_f32(bias[ng]), u = dot(r, nu) + bf16_to_f32(bias[nu]);
                     emu[i] = bf16r(g) / (1.0f + std::exp(-bf16r(g))) * bf16r(u);
                     ideal[i] = g / (1.0f + std::exp(-g)) * u;
@@ -251,10 +262,10 @@ int main(int argc, char** argv) {
                     sr_x += (double)ideal[i] * ideal[i];
                     max_err = std::max(max_err, e / (std::fabs(emu[i]) + step));
                     if (e > 0.03 * std::fabs(emu[i]) + 2 * step && ++bad <= 8) {
-                        const uint32_t h = 8 * h8 + i, ng = h / 64 * 128 + h % 64;
+                        const uint32_t h = 8 * h8 + i;
 #pragma omp critical
                         std::printf("  bad y[%u][%u]: npu %.5g ref %.5g (gate %.5g up %.5g, step %.3g)\n", r, h, g, emu[i],
-                                    bf16r(dot(r, ng) + bf16_to_f32(bias[ng])), bf16r(dot(r, ng + 64) + bf16_to_f32(bias[ng + 64])), step);
+                                    gb[i], ub[i], step);
                     }
                 }
                 if (r == M - 1 && h8 == H / 8 - 1)
