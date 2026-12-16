@@ -53,6 +53,15 @@
       ],
       "uses": []
     },
+    "gemma4_moe_npu": {
+      "families": [
+        "gemma4-moe"
+      ],
+      "models": [
+        "gemma4-it:26b-a4b"
+      ],
+      "uses": []
+    },
     "gemma4e_dflash": {
       "families": [
         "gemma4e-dflash"

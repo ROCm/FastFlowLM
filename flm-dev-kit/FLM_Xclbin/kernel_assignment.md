@@ -569,6 +569,16 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `dequant_mm.xclbin` | `xclbins-Gemma4_12B_QAT_dequant_mm` | Peano |
 | `audio_image_mm.xclbin` | `xclbins-Gemma4_12B_QAT_audio_image_mm` | Peano |
 
+#### `gemma4-it:26b-a4b` → `Gemma4-26B-A4B-IT-NPU2`
+
+Gemma-4-26B-A4B-it (engine `gemma4_moe_npu`): 30 layers, 128 experts top-8 beside a dense GELU MLP, Q4_K weights.
+`layer.xclbin` holds one app per layer kind (sliding / global) and the runlist that decodes all 30 layers in one call.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `layer.xclbin` | `xclbins-Gemma4_26B_A4B_moe_decoding` | Peano |
+| `lm_head.xclbin` | `xclbins-Gemma4_26B_A4B_lm_head_npu_bin` | Peano |
+
 ### MedGemma
 
 #### `medgemma:4b` → `Medgemma-4B-NPU2`

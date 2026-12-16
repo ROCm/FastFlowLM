@@ -931,6 +931,7 @@ ENGINES = {
     ("gemma4e_dflash",):                     ("gemma4e-dflash",),
     ("gemma4e_dflash_flash",):               ("gemma4e-dflash-flash",),
     ("gemma4_12b",):                         ("gemma4-12b",),
+    ("gemma4_moe",):                         ("gemma4-moe",),
     ("hunyuan",):                            ("hunyuan",),
     ("hy_mem", "hy_memory"):                 ("hy-memory",),
     # inkling-2-dflash2 is the same engine and frontend with a draft package.
