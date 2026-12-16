@@ -104,6 +104,11 @@ struct eg2_launch {
     std::string env = "EMBEDDING_GEMMA2";
     /// @brief switches loaded when the file has them (an older file without them still loads; see has())
     std::vector<std::string> optional;
+    /// @brief a window of this pass already ran (see begin_pass())
+    bool warm = false;
+
+    /// @brief a new pass under the array lock: its first window starts with cold_mm
+    void begin_pass() { warm = false; }
 
     eg2_launch() = default;
     eg2_launch(std::vector<std::string> n, std::string e, std::vector<std::string> o = {})
@@ -221,11 +226,12 @@ struct eg2_launch {
         return r;
     }
 
-    /// @brief the array's turn as ONE submission: cold_mm, then per hop the switch into its guest and the guest's
-    ///        runs, then the switch back to mm. Warm switches rely on the array staying as the last launch left
-    ///        it; a runlist goes to the device as one chain. cold_mm first, every time: the window then starts from
-    ///        mm's own state whatever ran on the array since the last one (it sets the lanes the control packets
-    ///        rely on).
+    /// @brief the array's turn as ONE submission: cold_mm (the pass's first window only), then per hop the switch
+    ///        into its guest and the guest's runs, then the switch back to mm. Warm switches rely on the array
+    ///        staying as the last launch left it; a runlist goes to the device as one chain. cold_mm starts the
+    ///        pass's first window from mm's own state whatever ran on the array before the pass took the lock (it
+    ///        sets the lanes the control packets rely on); the later windows of the pass start from the state the
+    ///        previous one switched back to, with only mm's runs in between.
     template <class Mgr>
     void window(Mgr* mgr, std::vector<hop>& hops, const char* back) {
         submit(mgr, hops, back).wait();
@@ -243,7 +249,8 @@ struct eg2_launch {
     template <class Mgr>
     xrt::runlist build(Mgr* mgr, std::vector<hop>& hops, const char* back) {
         xrt::runlist rl = mgr->create_runlist();
-        rl.add(make_run(names[0]));
+        if (!warm) rl.add(make_run(names[0]));
+        warm = true;
         for (hop& h : hops) {
             rl.add(make_run(h.to));
             for (xrt::run& r : h.runs) rl.add(r);
