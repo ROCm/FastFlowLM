@@ -13,10 +13,12 @@
 #ifndef FLM_NO_AUDIO
 #include "audio/audio_reader.hpp"
 #include "audio_process_utils/audioproc.hpp"
+#include "audio_process_utils/audioprocAVX512.hpp"
 #endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <thread>
 
 namespace {
 
@@ -129,16 +131,31 @@ uint8_t fixed_to_u8(int32_t sum, int precision) {
 std::vector<uint8_t> resize_like_processor(const uint8_t* src, int width, int height, int tw, int th) {
     const ResizeTaps h = bicubic_taps(width, tw), v = bicubic_taps(height, th);
     std::vector<uint8_t> mid(static_cast<size_t>(3) * height * tw), dst(static_cast<size_t>(3) * th * tw);
-    for (int r = 0; r < 3 * height; r++) {
-        const uint8_t* in = src + static_cast<size_t>(r) * width;
-        uint8_t* out = mid.data() + static_cast<size_t>(r) * tw;
-        for (int x = 0; x < tw; x++) {
-            const int32_t* w = h.weights.data() + static_cast<size_t>(x) * h.taps;
-            const uint8_t* p = in + h.first[x];
-            int32_t sum = 0;
-            for (int j = 0; j < h.count[x]; j++) sum += w[j] * p[j];
-            out[x] = fixed_to_u8(sum, h.precision);
+    const auto horizontal = [&](int r0, int r1) {
+        for (int r = r0; r < r1; r++) {
+            const uint8_t* in = src + static_cast<size_t>(r) * width;
+            uint8_t* out = mid.data() + static_cast<size_t>(r) * tw;
+            for (int x = 0; x < tw; x++) {
+                const int32_t* w = h.weights.data() + static_cast<size_t>(x) * h.taps;
+                const uint8_t* p = in + h.first[x];
+                int32_t sum = 0;
+                for (int j = 0; j < h.count[x]; j++) sum += w[j] * p[j];
+                out[x] = fixed_to_u8(sum, h.precision);
+            }
         }
+    };
+    // the horizontal pass dominates for a large photo (~20 ms single-threaded at 12 MP): split its rows over threads
+    const int rows = 3 * height;
+    const int64_t work = static_cast<int64_t>(rows) * tw * h.taps;
+    const int threads = work < (int64_t(1) << 24) ? 1 :
+        static_cast<int>(std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u));
+    if (threads == 1) {
+        horizontal(0, rows);
+    } else {
+        std::vector<std::thread> pool;
+        for (int t = 1; t < threads; t++) pool.emplace_back(horizontal, rows * t / threads, rows * (t + 1) / threads);
+        horizontal(0, rows / threads);
+        for (std::thread& t : pool) t.join();
     }
     std::vector<int32_t> acc(tw);
     for (int c = 0; c < 3; c++)
@@ -174,6 +191,54 @@ std::pair<int, int> target_size(int width, int height) {
         bad("the image's aspect ratio is too extreme");
     return {tw, th};
 }
+
+#ifndef FLM_NO_AUDIO
+#if defined(__GNUC__) || defined(__clang__)
+#define EG2_AVX512 __attribute__((target("avx512f,fma")))
+#else
+#define EG2_AVX512
+#endif
+
+/// the filter bank [freq_bins][bins] by filter, and per filter the 16-bin blocks holding a nonzero weight
+struct MelBlocks {
+    std::vector<float> columns;           // [bins][freq_bins]
+    std::vector<std::vector<int>> blocks;  // per filter: the first bin of each nonzero 16-bin block
+};
+
+MelBlocks mel_blocks(const std::vector<float>& filters, int freq_bins, int bins) {
+    MelBlocks mb;
+    mb.columns.resize(static_cast<size_t>(bins) * freq_bins);
+    mb.blocks.resize(bins);
+    for (int m = 0; m < bins; m++) {
+        float* col = mb.columns.data() + static_cast<size_t>(m) * freq_bins;
+        for (int b = 0; b < freq_bins; b++) col[b] = filters[static_cast<size_t>(b) * bins + m];
+        for (int b = 0; b + 16 <= freq_bins; b += 16)
+            if (std::any_of(col + b, col + b + 16, [](float w) { return w != 0.0f; })) mb.blocks[m].push_back(b);
+    }
+    return mb;
+}
+
+/// audioproc's AVX-512 mel projection (FMA over 16-bin blocks, one lane reduction, then the scalar tail) over each
+/// filter's nonzero blocks only. The magnitudes are finite and non-negative, so a skipped block would add exact zeros:
+/// the result is bit-identical. The dense version gathers every weight and, with the frontend built without OpenMP,
+/// takes ~55 ms for a 30 s clip.
+EG2_AVX512 void mel_project_avx512(const float* magnitude, const MelBlocks& mb, float* out, int frames, int freq_bins,
+                                   int bins) {
+    const int tail = freq_bins / 16 * 16;
+    for (int f = 0; f < frames; f++) {
+        const float* spec = magnitude + static_cast<size_t>(f) * freq_bins;
+        float* dst = out + static_cast<size_t>(f) * bins;
+        for (int m = 0; m < bins; m++) {
+            const float* col = mb.columns.data() + static_cast<size_t>(m) * freq_bins;
+            __m512 sum = _mm512_setzero_ps();
+            for (int b : mb.blocks[m]) sum = _mm512_fmadd_ps(_mm512_loadu_ps(spec + b), _mm512_loadu_ps(col + b), sum);
+            float s = _mm512_reduce_add_ps(sum);
+            for (int b = tail; b < freq_bins; b++) s += spec[b] * col[b];
+            dst[m] = s;
+        }
+    }
+}
+#endif
 
 }  // namespace
 
@@ -294,7 +359,12 @@ void EmbeddingGemma2::add_audio(const std::string& data, eg2_audio_payload_t& pa
     std::vector<float> magnitude(static_cast<size_t>(num_frames) * freq_bins);
     audioproc::rfft_magnitude_batch_optimized(framed.data(), magnitude.data(), num_frames, frame_length, fft_length);
     std::vector<float> mel(static_cast<size_t>(num_frames) * bins), log_mel(mel.size());
-    audioproc::mel_spectrogram_optimized(magnitude.data(), filters.data(), mel.data(), num_frames, freq_bins, bins);
+    if (audioproc::avx512::has_avx512f()) {
+        static const MelBlocks blocks = mel_blocks(filters, freq_bins, bins);
+        mel_project_avx512(magnitude.data(), blocks, mel.data(), num_frames, freq_bins, bins);
+    } else {
+        audioproc::mel_spectrogram_optimized(magnitude.data(), filters.data(), mel.data(), num_frames, freq_bins, bins);
+    }
     audioproc::log_mel_floor_optimized(mel.data(), log_mel.data(), mel.size(), 1e-3f);
     std::vector<bf16> features(log_mel.size());
     for (size_t i = 0; i < log_mel.size(); i++) features[i] = bf16(log_mel[i]);
