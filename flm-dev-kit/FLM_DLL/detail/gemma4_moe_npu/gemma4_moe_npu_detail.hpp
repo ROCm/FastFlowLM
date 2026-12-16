@@ -9,6 +9,7 @@
 #include "gemma4_moe_npu_def.hpp"
 #include "gemma4_moe_embedding_bf16_mapped.hpp"
 #include "gemma4_moe_prefill.hpp"
+#include "gemma4_moe_launch.hpp"
 #include "gemma4_moe_image.hpp"
 #include "utils/kv_rows_state.hpp"
 
@@ -70,6 +71,19 @@ struct gemma4_moe_npu::Impl{
 
     flm_rt::runlist layers_run;
     flm_rt::run lm_head_run;
+    /// @brief decode control-packet switches (FLM_Xclbin/Gemma4_26B_A4B/decode_switches): lm_head runs as a guest
+    ///        of the layer hardware context, one window cold_layer -> layer_then_lm -> lm_head -> lm_then_layer
+    gemma4_moe_launch dll;
+#if !defined(FLM_USE_HRX)
+    xrt::runlist lm_head_window;
+#endif
+    /// @brief start lm_head on x (in its own context, or as a window in the layer context)
+    void _lm_head_start();
+    /// @brief wait for _lm_head_start's run
+    void _lm_head_wait();
+    /// @brief keep the layer xclbin resident while the caller samples (lm_head in its own context only: a
+    ///        window ends in the layer)
+    void _keep_layer_resident();
     int current_context_length;
     int checkpoint_context_length;
     bool is_checkpoint_valid;

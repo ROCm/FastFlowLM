@@ -201,28 +201,46 @@ void gemma4_moe_npu_sequence::_wait_kv_cache(npu_sequence* seq, bool is_swa){
 }
 
 void gemma4_moe_npu_sequence::_move_kv_cache(npu_sequence* seq, uint32_t L, gemma4_moe_layer_type_t type){
-    // K on channel 0, V on channel 1, whole 16-row chunks from row 0 (a sliding ring is
-    // read in row order: attention does not care about key order)
+    // Four streams, whole 16-row chunks from row 0 (a sliding ring is read in row order:
+    // attention does not care about key order). CU0 takes the first half of every row's KV
+    // heads from the layer's own attention shim, CU1 the second half from the other attention
+    // column's shim (its memtile packet ids: sliding 13 / 14, global 12 / 16); K on channel 0,
+    // V on channel 1.
     const bool is_swa = gemma4_moe_is_swa_layer(type);
     const uint32_t DK = desc.k_dim(type);
+    const uint32_t half = DK / 2;
     const uint32_t L_padded = std::min((L + L_CHUNK - 1) / L_CHUNK * L_CHUNK, _kv_rows(type));
-    const uint32_t data2move = L_padded * DK;
     const uint32_t v_offset = _kv_rows(type) * DK;
-    const int pkt_id = is_swa ? 13 : 12;
-    const npu_tiles src_tile = is_swa ? kv_out_tile_swa : kv_out_tile_global;
-    for (int kv = 0; kv < 2; kv++) {
-        seq->npu_dma_memcpy_nd(
-            sizeof(bf16),
-            kv_cache_arg_id,
-            MM2S,
-            src_tile,
-            kv == 0 ? bd_8 : bd_9,
-            kv == 0 ? it_channel_0 : it_channel_1,
-            {0, 0, 0, kv == 0 ? 0u : v_offset},
-            {1, 1, 1, data2move},
-            {0, 0, 0, 1},
-            pkt_id, 0, false, aggressive_cache
-        );
+    const npu_tiles tiles[2] = {is_swa ? kv_out_tile_swa : kv_out_tile_global, is_swa ? kv_out_tile_global : kv_out_tile_swa};
+    const int pkt_ids[2] = {is_swa ? 13 : 12, is_swa ? 14 : 16};
+    // rows per BD dimension: a BD's middle dimension wraps at 1023, its outer one is inferred
+    // from the length. Past 16K rows the rows go as a 256-row-block BD plus the rest.
+    constexpr uint32_t BIG = 256;
+    const bool split = L_padded / L_CHUNK > 1023;
+    const uint32_t parts = split ? 2 : 1;
+    const uint32_t part_rows[2] = {split ? L_padded / BIG * BIG : L_padded, split ? L_padded % BIG : 0};
+    const uint32_t part_block[2] = {split ? BIG : (uint32_t)L_CHUNK, (uint32_t)L_CHUNK};
+    for (int cu = 0; cu < 2; cu++) {
+        for (uint32_t p = 0; p < parts; p++) {
+            const uint32_t rows = part_rows[p];
+            if (rows == 0) continue;
+            const uint32_t row0 = p == 0 ? 0 : part_rows[0];
+            const uint32_t blk = part_block[p];
+            for (int kv = 0; kv < 2; kv++) {
+                seq->npu_dma_memcpy_nd(
+                    sizeof(bf16),
+                    kv_cache_arg_id,
+                    MM2S,
+                    tiles[cu],
+                    npu_bd_id((kv == 0 ? bd_8 : bd_9) + 2 * (int)p),
+                    kv == 0 ? it_channel_0 : it_channel_1,
+                    {0, 0, 0, (kv == 0 ? 0u : v_offset) + row0 * DK + (uint32_t)cu * half},
+                    {1, rows / blk, blk, half},
+                    {0, blk * DK, DK, 1},
+                    pkt_ids[cu], 0, false, aggressive_cache
+                );
+            }
+        }
     }
 }
 

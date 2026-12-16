@@ -617,6 +617,7 @@
     "gemma4-it:26b-a4b": {
       "folder": "Gemma4-26B-A4B-IT-NPU2",
       "kernels": {
+        "gemma4_moe_decode.switches": "xclbins-Gemma4_26B_A4B_decode_switches",
         "layer.xclbin": "xclbins-Gemma4_26B_A4B_moe_decoding",
         "lm_head.xclbin": "xclbins-Gemma4_26B_A4B_lm_head_npu_bin",
         "prefill_overlay.xclbin": "xclbins-Gemma4_26B_A4B_prefill_overlay",
