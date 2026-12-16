@@ -618,7 +618,8 @@
       "folder": "Gemma4-26B-A4B-IT-NPU2",
       "kernels": {
         "layer.xclbin": "xclbins-Gemma4_26B_A4B_moe_decoding",
-        "lm_head.xclbin": "xclbins-Gemma4_26B_A4B_lm_head_npu_bin"
+        "lm_head.xclbin": "xclbins-Gemma4_26B_A4B_lm_head_npu_bin",
+        "prefill_overlay.xclbin": "xclbins-Gemma4_26B_A4B_prefill_overlay"
       }
     },
     "gpt-oss:20b": {

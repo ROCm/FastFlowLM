@@ -578,6 +578,7 @@ Gemma-4-26B-A4B-it (engine `gemma4_moe_npu`): 30 layers, 128 experts top-8 besid
 |---|---|---|
 | `layer.xclbin` | `xclbins-Gemma4_26B_A4B_moe_decoding` | Peano |
 | `lm_head.xclbin` | `xclbins-Gemma4_26B_A4B_lm_head_npu_bin` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-Gemma4_26B_A4B_prefill_overlay` | Peano |
 
 ### MedGemma
 
