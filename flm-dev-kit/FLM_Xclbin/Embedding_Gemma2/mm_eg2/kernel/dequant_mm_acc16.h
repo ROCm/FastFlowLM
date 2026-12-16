@@ -293,12 +293,38 @@ static __attribute__((noinline)) void gelu_s_inplace(bf16 *__restrict y) {
     }
 }
 
-// scratch: 576 B for acts 5 / 6 (only the text builds, which pass a table that is free after the k loop)
-static inline __attribute__((always_inline)) void act_inplace(bf16 *__restrict y, int act, uint8 *scratch = nullptr) {
+// act 7's first pass (the audio tower's clipped FFN): y = clamp(silu(clamp(y, b[0], b[1])), b[2], b[3]) over one
+// output chunk, b = the bounds as bf16 (exact: the host passes bf16 values as floats)
+static __attribute__((noinline)) void clamp_silu_clamp_inplace(bf16 *__restrict y, const bf16 *__restrict b) {
+    constexpr int V = 64;
+    const aie::vector<bf16, V> lo1 = aie::broadcast<bf16, V>(b[0]), hi1 = aie::broadcast<bf16, V>(b[1]);
+    const aie::vector<bf16, V> lo2 = aie::broadcast<bf16, V>(b[2]), hi2 = aie::broadcast<bf16, V>(b[3]);
+    for (int i = 0; i < Y_CHUNK; i += 2 * V) {
+        aie::vector<bf16, V> a = aie::load_v<V>(y + i), c = aie::load_v<V>(y + i + V);
+        a = aie::min(aie::max(a, lo1), hi1);
+        c = aie::min(aie::max(c, lo1), hi1);
+        aie::vector<bf16, V> sa = getSiluBf16_nonLUT<V>(a), sc = getSiluBf16_nonLUT<V>(c);
+        aie::store_v(y + i, aie::min(aie::max(sa, lo2), hi2));
+        aie::store_v(y + i + V, aie::min(aie::max(sc, lo2), hi2));
+    }
+}
+
+// rtp_act[1 .. 4] = act 7's bounds as float bits -> bf16 b[4]
+static inline __attribute__((always_inline)) void act_bounds(bf16 *b, const int *rtp_act) {
+    for (int i = 0; i < 4; i++) b[i] = (bf16)__builtin_bit_cast(float, ((volatile int *)rtp_act)[1 + i]);
+}
+
+// scratch: 576 B for acts 5 / 6 / 7 (only the text builds, which pass a table that is free after the k loop);
+// b: act 7's bounds
+static inline __attribute__((always_inline)) void act_inplace(bf16 *__restrict y, int act, uint8 *scratch = nullptr,
+                                                              const bf16 *b = nullptr) {
     constexpr int V = 64;
     if (act == 5) {
         glu_bfp_inplace(y, scratch);
     } else if (act == 6) {
+        bfp_inplace(y, scratch);
+    } else if (act == 7) {
+        clamp_silu_clamp_inplace(y, b);
         bfp_inplace(y, scratch);
     } else if (act == 1) {
         silu_inplace(y);
@@ -394,8 +420,10 @@ mm_acc16_w16(bf16 *y_acc, uint8 *x_ping, uint8 *x_pong, bf16 *btab, uint8 *w_e, 
 
     // btab (2 KB) is free once the first k slice has written the biases: the act 5 scratch
     const int act = rtp_act[0];
+    alignas(16) bf16 b[4];
+    if (act == 7) act_bounds(b, rtp_act);
     for (int c = 0; c < M8_GROUPS / 4; c++) {
-        act_inplace(y_acc + c * Y_CHUNK, act, (uint8 *)btab);
+        act_inplace(y_acc + c * Y_CHUNK, act, (uint8 *)btab, b);
         _lock_release(y_cons_lock, 1);
     }
     aie::set_rounding(kernel_rnd);
@@ -472,8 +500,10 @@ dequant_mm_acc16(bf16 *y_acc, uint8 *x_ping, uint8 *x_pong, uint8 *qw_e, uint8 *
     } while (k < k_slices);
 
     const int act = rtp_act[0];
+    alignas(16) bf16 b[4];
+    if (act == 7) act_bounds(b, rtp_act);
     for (int c = 0; c < M8_GROUPS / 4; c++) {
-        act_inplace(y_acc + c * Y_CHUNK, act, (uint8 *)tab_a);
+        act_inplace(y_acc + c * Y_CHUNK, act, (uint8 *)tab_a, b);
         _lock_release(y_cons_lock, 1);
     }
     aie::set_rounding(kernel_rnd);

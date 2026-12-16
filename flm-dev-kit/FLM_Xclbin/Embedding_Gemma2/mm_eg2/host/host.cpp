@@ -6,6 +6,7 @@
 // act 0 none, 1 silu, 2 tanh GELU, 4 x sigmoid(1.702 x) (with a bias); 3 GLU (Dout weight rows in slabs
 // [up 512 | gate 512] -> Dout / 2 channels, tanh GELU gate)
 // act 5: chain_test, a GLU mm into bfp16 x hid and a down mm to [Dn=2560] (argument 8) reading it
+// act 6: y as bfp16 x; act 7: as act 6, of clamp(silu(clamp(y, B7[0], B7[1])), B7[2], B7[3])
 // The reference multiplies the bfp16-rounded x (exactly what the cores see) by the bfp16 weights in fp32, so the
 // reported error is the kernel's own: the bf16 partial sums between 256 k slices.
 #include <bits/stdc++.h>
@@ -17,11 +18,16 @@
 
 using clk = std::chrono::steady_clock;
 static constexpr int GLU_ACT = 2;   // the GLU gate activation of act_ref: tanh GELU
+static constexpr float B7[4] = {-2.0f, 2.5f, -0.25f, 1.5f};   // act 7's bounds: both clamps cut real values
 
 static float act_ref(float v, int act) {
     if (act == 1) return v / (1.0f + std::exp(-v));
     if (act == 2) return 0.5f * v * (1.0f + std::tanh(0.7978845608f * (v + 0.044715f * v * v * v)));
     if (act == 4) return v / (1.0f + std::exp(-1.702f * v));
+    if (act == 7) {
+        v = std::min(std::max(v, B7[0]), B7[1]);
+        return std::min(std::max(v / (1.0f + std::exp(-v)), B7[2]), B7[3]);
+    }
     return v;
 }
 
@@ -260,7 +266,7 @@ int main(int argc, char** argv) {
     npu_xclbin_manager mgr(npu_device::device_npu2, &dev, false);
     npu_app_manager* mm = mgr.register_xclbin(xclbin);
     npu_app app = mm->create_app();
-    acc16::gen_mm(app.seq(), L, Din, Dout, 0, 0, act);
+    acc16::gen_mm(app.seq(), L, Din, Dout, 0, 0, act, 0, 0, act == 7 ? B7 : nullptr);
     buffer<bf16> yb = app.create_bo_buffer<bf16>((size_t)L * Dout);
     buffer<uint8_t> xb = app.create_bo_buffer<uint8_t>(acc16::x_bytes(L, Din));
     buffer<uint8_t> wb = app.create_bo_buffer<uint8_t>(wq.size());
@@ -306,9 +312,9 @@ int main(int argc, char** argv) {
         const uint32_t up = 1024 * (n / 512) + n % 512;
         return act_ref(dotw(l, up + 512), GLU_ACT) * dotw(l, up);
     };
-    // act 6: y is the bfp16 x of Dout channels (x_bytes(L, Dout) at the start of yb)
+    // acts 6 / 7: y is the bfp16 x of Dout channels (x_bytes(L, Dout) at the start of yb)
     auto yv = [&](size_t l, uint32_t n) {
-        return act == 6 ? acc16::x_value((const uint8_t*)yb.data(), Dout, l, n) : (float)yb[l * Dout + col(n)];
+        return act >= 6 ? acc16::x_value((const uint8_t*)yb.data(), Dout, l, n) : (float)yb[l * Dout + col(n)];
     };
     double se = 0, sr = 0, dot = 0, sy = 0; float max_err = 0, max_ref = 0; size_t bad = 0, first_bad = SIZE_MAX;
 #pragma omp parallel for reduction(+ : se, sr, dot, sy, bad) reduction(max : max_err, max_ref)
@@ -319,7 +325,7 @@ int main(int argc, char** argv) {
             se += (double)(y - r) * (y - r); sr += (double)r * r; dot += (double)y * r; sy += (double)y * y;
             max_err = std::max(max_err, std::fabs(y - r)); max_ref = std::max(max_ref, std::fabs(r));
         }
-    if (act == 6) {   // a block exponent byte still of the -777 fill (0x42 / 0xC4: far below / above any real y)
+    if (act >= 6) {   // a block exponent byte still of the -777 fill (0x42 / 0xC4: far below / above any real y)
         const uint8_t* yq = (const uint8_t*)yb.data();
         for (size_t i = 0; i < acc16::x_bytes(L, Dout) && first_bad == SIZE_MAX; i += 9)
             if (yq[i] == 0x42 || yq[i] == 0xC4) {

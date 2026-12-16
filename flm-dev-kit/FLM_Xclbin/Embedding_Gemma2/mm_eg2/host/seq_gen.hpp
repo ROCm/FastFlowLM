@@ -21,7 +21,8 @@ namespace acc16 {
 
 // RTP addresses (build/TEXT_W16_GEGLU/xclbins/rtp_addresses.txt; the same on every core row)
 static constexpr uint32_t K_DIV_K_ADDR = 5376;   // Din / 256
-static constexpr uint32_t ACT_ADDR     = 5440;   // 0 none, 1 silu, 2 gelu, 3 GLU, 4 x sigmoid(1.702 x), 5 GLU -> bfp16 x, 6 none -> bfp16 x
+static constexpr uint32_t ACT_ADDR     = 5440;   // 0 none, 1 silu, 2 gelu, 3 GLU, 4 x sigmoid(1.702 x), 5 GLU -> bfp16 x, 6 none -> bfp16 x,
+                                                 // 7 clamp-silu-clamp -> bfp16 x (bounds: the 4 floats after act)
 
 static constexpr uint32_t ROUND_M = 512, ROUND_N = 1024, K_SLICE = 256;
 static constexpr uint32_t TILE_BYTES = 72;
@@ -172,6 +173,7 @@ static constexpr uint32_t MT_BD_VALID = 1u << 31;
 //   2 y_offset (y_pitch unused): the next mm reads it as plain x
 //   act 6: act 0's y as bfp16 x of y_pitch channels, x_bytes(rows, y_pitch) bytes at byte 2 y_offset (y_pitch and the
 //   column offsets multiples of 8)
+//   act 7: as act 6, of clamp(silu(clamp(y, bounds[0], bounds[1])), bounds[2], bounds[3]) (bf16 values as floats)
 //   x_din: the Din x was packed with (0: Din): x_offset then picks a k window of it (x_bytes(0, k0) = k0 / 8 * 72)
 // GLU: core column c of slab s gets the up group 16 s + c and the gate group 16 s + 8 + c (64 channels each).
 // Dout % 1024 == 512 runs the first 512 columns in tall rounds: core columns c and c + 4 take the same weights
@@ -184,11 +186,18 @@ static constexpr uint32_t MT_BD_VALID = 1u << 31;
 // and w are run arguments (mm_args, of the 5 the kernel takes), so a body can read what an earlier one wrote.
 struct mm_args { uint32_t y = 0, x = 1, w = 2; };
 
-inline void mm_params(npu_sequence* seq, const uint32_t Din, const int act) {
+inline void mm_params(npu_sequence* seq, const uint32_t Din, const int act, const float* bounds = nullptr) {
+    assert(act != 7 || bounds);
     for (int row = 2; row < 6; row++)
         for (uint32_t col = 0; col < 8; col++) {
             seq->rtp_write(get_tile(row, col), K_DIV_K_ADDR, Din / K_SLICE);
             seq->rtp_write(get_tile(row, col), ACT_ADDR, act);
+            if (act == 7)
+                for (uint32_t i = 0; i < 4; i++) {
+                    uint32_t u;
+                    std::memcpy(&u, bounds + i, 4);
+                    seq->rtp_write(get_tile(row, col), ACT_ADDR + 4 + 4 * i, u);
+                }
         }
     for (uint32_t b = 0; b < 2; b++) {
         const uint32_t base = (MT_OWN_WORDS + MT_Y_ADDR[b] / 4) | (b == 0 ? (MT_YOUT_BD[1] << 20) | (1u << 19) : 0);
@@ -217,17 +226,17 @@ inline void mm_params(npu_sequence* seq, const uint32_t Din, const int act) {
                 seq->rtp_write(get_tile(1, col), MT_BD_BASE + MT_BD_STRIDE * id + 4 * w, bd[w]);
 }
 
-inline void mm_begin(npu_sequence* seq, const uint32_t Din, const int act) {
+inline void mm_begin(npu_sequence* seq, const uint32_t Din, const int act, const float* bounds = nullptr) {
     seq->clear_cmds();
-    mm_params(seq, Din, act);
+    mm_params(seq, Din, act, bounds);
 }
 
-inline void mm_next(npu_sequence* seq, uint32_t& round, const uint32_t Din, const int act) {
+inline void mm_next(npu_sequence* seq, uint32_t& round, const uint32_t Din, const int act, const float* bounds = nullptr) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     if (round > 0)
         for (uint32_t c = 0; c < 8; c++) seq->npu_dma_wait(IT[c], S2MM, it_channel_0);
     round = 0;   // every BD is free again: the next body waits for no earlier round
-    mm_params(seq, Din, act);
+    mm_params(seq, Din, act, bounds);
 }
 
 // `seq` with every run of single register writes to consecutive addresses of one block (a memtile's BDs, a shim BD
@@ -288,11 +297,11 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
                     uint32_t y_pitch = 0, const uint32_t x_din = 0, const mm_args a = {}) {
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     const bool glu = act == 3 || act == 5, half = Dout % ROUND_N == 512;
-    assert(rows % ROUND_M == 0 && Din % K_SLICE == 0 && act >= 0 && act <= 6);
+    assert(rows % ROUND_M == 0 && Din % K_SLICE == 0 && act >= 0 && act <= 7);
     assert(Dout % ROUND_N == 0 || (half && !glu));
     assert(x_din == 0 || (x_din >= Din && x_din % 16 == 0));
     if (y_pitch == 0) y_pitch = Dout;
-    assert(y_pitch >= Dout && y_pitch % (act == 6 ? 8 : 2) == 0);
+    assert(y_pitch >= Dout && y_pitch % (act >= 6 ? 8 : 2) == 0);
     assert(w_offset % 4 == 0 && x_offset % 4 == 0 && y_offset % 2 == 0);
     const uint32_t slices = Din / K_SLICE;
     const uint32_t slice_words = 2 * W16_HALF_BYTES / 4;   // 9344 = 16 x 584
@@ -342,7 +351,7 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
                 const uint32_t y_word = (uint32_t)(y_offset / 2) + (64 * rm + 16 * (c % 4)) * h_row8_words + col(c) / 16 * (TILE_BYTES / 4);
                 seq->npu_dma_memcpy_nd(4, a.y, S2MM, IT[c], y_bd, it_channel_0,
                     {0, 0, 0, y_word}, {reps, 1, 16, 32 * TILE_BYTES / 4}, {64 * TILE_BYTES / 4, 0, h_row8_words, 1}, -1, 0, true);
-            } else if (act == 6) {
+            } else if (act >= 6) {
                 // the 16 m8 groups of rows 128 (4 rm + c % 4) .., 64 tiles each from channel col(c), as two runs of 32
                 // (a wrap is at most 1023 words); a repeat is ROUND_N channels on
                 const uint32_t y_word = (uint32_t)(y_offset / 2) + (64 * rm + 16 * (c % 4)) * y_row8_words + col(c) / 8 * (TILE_BYTES / 4);
@@ -414,9 +423,9 @@ inline void mm_body(npu_sequence* seq, uint32_t& round, const uint32_t rows, con
 
 inline void gen_mm(npu_sequence* seq, const uint32_t rows, const uint32_t Din, const uint32_t Dout,
                    const size_t w_offset, const size_t y_offset, const int act, const size_t x_offset = 0,
-                   uint32_t y_pitch = 0) {
+                   uint32_t y_pitch = 0, const float* bounds = nullptr) {
     uint32_t round = 0;
-    mm_begin(seq, Din, act);
+    mm_begin(seq, Din, act, bounds);
     mm_body(seq, round, rows, Din, Dout, w_offset, y_offset, act, x_offset, y_pitch);
     mm_end(seq);
 }
