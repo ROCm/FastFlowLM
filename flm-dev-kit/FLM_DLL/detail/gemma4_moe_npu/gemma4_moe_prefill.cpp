@@ -47,9 +47,10 @@ const bool npu_timeline = std::getenv("GEMMA4_MOE_NPU_TIMELINE") != nullptr;
 // GEMMA4_MOE_XB=0: the batched experts' up_gate x as bf16 (the core converts it), not
 // converted to bfp16 by the host (gemma4_moe_prefill_overlay::DQ_XB_X)
 const bool expert_xb = !std::getenv("GEMMA4_MOE_XB") || std::atoi(std::getenv("GEMMA4_MOE_XB")) != 0;
-// GEMMA4_MOE_XBY=0 (with XB): the up_gate's GLU output as bf16, which the down's cores
-// convert, not as the down's bfp16 x straight from the up_gate's (DQ_XB_Y)
-const bool expert_xby = expert_xb && (!std::getenv("GEMMA4_MOE_XBY") || std::atoi(std::getenv("GEMMA4_MOE_XBY")) != 0);
+// GEMMA4_MOE_XBY=1 (with XB): the down's bfp16 x straight from the up_gate's GLU (DQ_XB_Y),
+// not the GLU output as bf16 that the down's cores convert. Off by default: on Ryzen AI
+// HX 370 the down of a later group, reading it, gave run-to-run different rows (~35 ms at 2K)
+const bool expert_xby = expert_xb && std::getenv("GEMMA4_MOE_XBY") && std::atoi(std::getenv("GEMMA4_MOE_XBY")) != 0;
 // GEMMA4_MOE_DENSE_XB=<bits>: which dense projections read x as bfp16, not as bf16 the cores
 // convert (gemma4_moe_prefill_overlay::start_dq_xb): 1 the q|k|v, 2 the up_gate (both made by
 // the host norms that make x), 8 (with 2) the down, straight from the up_gate's GLU (DQ_XB_Y),
