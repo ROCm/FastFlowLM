@@ -12,13 +12,13 @@ HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE}
 IRON_ARGS := ${MODEL_TYPE}
 
-# Q1_SPLIT=1: exact two-tile weight split (kernel/q1_split.h); needs every scale to be a bf16 number.
-# Build it in a clean tree (make clean_all): the build stamps do not see the flag.
-Q1_SPLIT ?= 0
+# Q1_SPLIT=1 (default): exact two-tile weight split (kernel/q1_split.h); needs every scale to be a bf16 number.
+# Q1_SPLIT=0: the scale-pass build. Switch in a clean tree (make clean_all): the build stamps do not see the flag.
+Q1_SPLIT ?= 1
 ifeq ($(Q1_SPLIT),1)
 KERNEL_ARGS += -DQ1_SPLIT=1
-export Q1_SPLIT
 endif
+export Q1_SPLIT
 
 ITERATION ?= 1
 
