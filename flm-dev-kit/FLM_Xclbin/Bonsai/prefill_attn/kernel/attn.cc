@@ -101,14 +101,19 @@ extern "C" {
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *k = is_in_ping ? in_ping : in_pong;
+#if !defined(ABL_NO_QK) && !defined(ABL_DMA_ONLY)
                     for (int h = 0; h < halves; h++){
                         _attn_qk_bfp16(s + h * lq * lk_block + j * lq * lk, (const bfp16ebs8*)((const uint8_t*)q + h * q_bfp_bytes), (const bfp16ebs8*)k);
                     }
+#endif
                     _lock_release(in_prod_lock);
+#if !defined(ABL_NO_MASKMAX) && !defined(ABL_DMA_ONLY)
                     for (int h = 0; h < halves; h++){
                         apply_mask_and_get_max(s + h * lq * lk_block + j * lq * lk, m + h * lq * lk, pointer_block_inner_k[h], pointer_block_inner_q[h], pointer_block_inner_k_current);
                     }
+#endif
                 }
+#if !defined(ABL_DMA_ONLY)
                 for (int h = 0; h < halves; h++){
                     bf16 *s_h = s + h * lq * lk_block;
                     for (int j = 0; j < lq; j++){
@@ -121,7 +126,9 @@ extern "C" {
                         aie::vector<bf16, lq> limit = aie::add(prev_m, lazy_max_step);
                         aie::store_v(new_m_local[h], aie::select(prev_m, new_m, aie::gt(new_m, limit)));
                     }
+#if !defined(ABL_NO_SOFTMAX)
                     apply_softmax(s_h, new_m_local[h]);
+#endif
                     // y only needs rescaling when a row's running max moved (never in the first block)
                     const bool rescale = calculate_c(c[h], prev_m_local[h], new_m_local[h]) && block_idx > 0;
                     reorder_s(s_h);
@@ -131,11 +138,14 @@ extern "C" {
                     }
                 }
                 convert_p_bfp16(s);
+#endif
                 for (int j = 0; j < 8; j++){
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *v = is_in_ping ? in_ping : in_pong;
+#if !defined(ABL_NO_PV) && !defined(ABL_DMA_ONLY)
                     _attn_pv_chunk(y, (const bfp16ebs8*)s, (const bfp16ebs8*)v, j);
+#endif
                     _lock_release(in_prod_lock);
                 }
                 for (int h = 0; h < halves; h++){

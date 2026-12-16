@@ -29,5 +29,8 @@ make host                      # run.exe
 ```
 
 `run.exe` checks rows against an fp64 CPU reference (all heads): `--qk-w` makes the softmax sharper, `--round floor`
-packs like the old truncating packers, `--hash-reps N` repeats the call and counts distinct outputs. The core stack is
+packs like the old truncating packers, `--hash-reps N` repeats the call and counts distinct outputs, `--rtp-mlir
+<build>/bitstream/from_iron/*.prj/input_with_addresses.mlir` takes the RTP addresses of that build. Timing probes:
+`make bitstream MODEL_TYPE=<name> EXTRA_KERNEL_ARGS=-DABL_NO_QK` (also `ABL_NO_PV`, `ABL_NO_SOFTMAX`, `ABL_NO_MASKMAX`,
+`ABL_DMA_ONLY`) skip that part of the math (wrong output, time only). The core stack is
 6 KB (the polynomial exp2 needs more than 3 KB). After a rebuild, check the RTP addresses in `host/seq_gen.hpp`.

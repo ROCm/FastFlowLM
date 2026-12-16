@@ -10,11 +10,23 @@
 // 2^x as bf16, x in fp32 accumulators, x >= -120 (the callers clamp). n = round(x) and f = x - n come from the
 // 1.5 * 2^23 rounding trick, 2^f from a degree-3 polynomial on [-0.5, 0.5], and n is added to the exponent bits.
 // Max error 0.2 % before the bf16 rounding (the native exp2 is several % off). EXP2_NATIVE builds keep the native one.
+#ifndef EXP2_DEG
+#define EXP2_DEG 3
+#endif
+#ifndef SOFTMAX_CHAINS
+#define SOFTMAX_CHAINS 2
+#endif
 constexpr float exp2_round_magic = 12582912.0f;
+#if EXP2_DEG == 3
 constexpr bf16 exp2_c3 = (bf16)0.0551757812f;
 constexpr float exp2_c2 = 0.2426119f;
 constexpr float exp2_c1 = 0.693260252f;
 constexpr float exp2_c0 = 0.999927998f;
+#else
+constexpr bf16 exp2_c2b = (bf16)0.23828125f;
+constexpr float exp2_c1 = 0.703452647f;
+constexpr float exp2_c0 = 1.00046003f;
+#endif
 constexpr bf16 exp2_floor = (bf16)120.0f;
 
 template <unsigned N>
@@ -28,8 +40,12 @@ inline __attribute__((always_inline)) aie::vector<bf16, N> exp2_bf16(const aie::
     const aie::vector<float, N> n_float = aie::sub(ACC(shifted), magic).template to_vector<float>();
     const aie::vector<bf16, N> f = aie::sub(x, n_float).template to_vector<bf16>();
 
+#if EXP2_DEG == 3
     ACC p = aie::mac(ACC(aie::broadcast<float, N>(exp2_c2)), f, exp2_c3);
     p = aie::mac(ACC(aie::broadcast<float, N>(exp2_c1)), p.template to_vector<bf16>(), f);
+#else
+    ACC p = aie::mac(ACC(aie::broadcast<float, N>(exp2_c1)), f, exp2_c2b);
+#endif
     p = aie::mac(ACC(aie::broadcast<float, N>(exp2_c0)), p.template to_vector<bf16>(), f);
 
     aie::vector<int16, N> n = aie::filter_even(shifted.template cast_to<int16>(), 1);
@@ -54,11 +70,27 @@ void apply_softmax(
                                                      aie::broadcast<bf16, 16>(new_m_local[4 * g + 2]),
                                                      aie::broadcast<bf16, 16>(new_m_local[4 * g + 3]));
         const aie::vector<bf16, 64> lo4 = aie::sub(m4, exp2_floor);
+#if defined(EXP2_NATIVE)
         for (int b = 0; b < 8; b++){
             aie::vector<bf16, 64> s_vec = aie::max(aie::load_v<64>(p_in + b * lq * lk + g * 4 * lk), lo4);
             aie::accum<accfloat, 64> x = aie::mac(aie::mul(m4, neg_one_bf16), s_vec, one_bf16);
             aie::store_v(p_out + b * lq * lk + g * 4 * lk, exp2_bf16<64>(x));
         }
+#else
+        // SOFTMAX_CHAINS key tiles per step: independent exp2 chains the scheduler can overlap
+        for (int b = 0; b < 8; b += SOFTMAX_CHAINS){
+            aie::vector<bf16, 64> p[SOFTMAX_CHAINS];
+#pragma unroll
+            for (int k = 0; k < SOFTMAX_CHAINS; k++){
+                aie::vector<bf16, 64> s_vec = aie::max(aie::load_v<64>(p_in + (b + k) * lq * lk + g * 4 * lk), lo4);
+                p[k] = exp2_bf16<64>(aie::mac(aie::mul(m4, neg_one_bf16), s_vec, one_bf16));
+            }
+#pragma unroll
+            for (int k = 0; k < SOFTMAX_CHAINS; k++){
+                aie::store_v(p_out + (b + k) * lq * lk + g * 4 * lk, p[k]);
+            }
+        }
+#endif
     }
     return;
 #endif

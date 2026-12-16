@@ -100,6 +100,7 @@ int main(int argc, char **argv) {
     desc.add_options()("seed", po::value<int>()->default_value(0), "random seed of q / K / V");
     desc.add_options()("dump", po::value<std::string>()->default_value(""), "write the NPU output (bf16 [L][32 * 128]) to this file");
     desc.add_options()("per-head", po::value<int>()->default_value(0), "1: print a line per head");
+    desc.add_options()("rtp-mlir", po::value<std::string>()->default_value(""), "read the RTP addresses from this build's input_with_addresses.mlir");
     desc.add_options()("hash-reps", po::value<int>()->default_value(0), "N more calls, output cleared before each; count distinct output hashes");
     arg_utils::parse_options(argc, argv, desc, vm);
 
@@ -116,6 +117,24 @@ int main(int argc, char **argv) {
     const int DQ = Heads * DH;
     const int DKV = KV_heads * DH;
     const size_t kv_cache_size = (size_t)2 * MAX_L * DKV;
+
+    const std::string rtp_mlir = vm["rtp-mlir"].as<std::string>();
+    if (!rtp_mlir.empty()) {
+        std::ifstream f(rtp_mlir);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        const std::string text = ss.str();
+        auto address_of = [&](const std::string& name) -> uint32_t {
+            const size_t at = text.find("%" + name + " = aie.buffer");
+            if (at == std::string::npos) throw std::runtime_error("no " + name + " in " + rtp_mlir);
+            const size_t a = text.find("address = ", at);
+            return (uint32_t)std::stoul(text.substr(a + 10));
+        };
+        l_begin_mha_address = address_of("L_begin_attn_core_2_0");
+        l_end_mha_address = address_of("L_chunks_attn_core_2_0");
+        window_size_address = address_of("window_size_attn_core_2_0");
+    }
+    std::cout << "RTP addresses " << l_begin_mha_address << " " << l_end_mha_address << " " << window_size_address << std::endl;
 
     xrt::device npu_device = xrt::device(0);
     npu_xclbin_manager xclbin_mgr(npu_device::device_npu2, &npu_device, false);

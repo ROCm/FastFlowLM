@@ -8,9 +8,9 @@
 // heads go to the 4 column pairs, its K / V blocks are broadcast to all 32 cores. The engine copy must match this one.
 // RTP addresses (same on all 32 cores): after a rebuild, re-read them from
 // build/<MODEL_TYPE>/bitstream/from_iron/*.prj/input_with_addresses.mlir
-static constexpr uint32_t l_begin_mha_address = 8960;
-static constexpr uint32_t l_end_mha_address = 43392;
-static constexpr uint32_t window_size_address = 54912;
+static uint32_t l_begin_mha_address = 8960;
+static uint32_t l_end_mha_address = 43392;
+static uint32_t window_size_address = 54912;
 
 // q, K and V^T are bfp16 tiles (DH * 9 / 8 bytes per row): q [head][L_wanted / 16][...] from offset 0 of its buffer,
 // K [kv head][MAX_L / 16][...], then V^T [kv head][MAX_L / 128][...] (host/pack.hpp). Output: bf16 [L_wanted][Heads * DH].
