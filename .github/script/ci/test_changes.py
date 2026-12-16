@@ -1521,6 +1521,33 @@ class Decide(unittest.TestCase):
         self.assertFalse(changes.inert_model_info(None, cat))
         self.assertIsNone(changes.download_records(None, ["config.json"]))
 
+    def test_preferred_source_downloads_count(self):
+        """A preferred_source downloads its own files, from the entry's record
+        set or its own (download_views): a change to the record of a file only
+        it downloads is new weights; one to a record neither reads is inert."""
+        def rec(path, oid):
+            return {"type": "file", "oid": oid, "size": 1, "path": path}
+
+        for key in ("lfm2:1b", "lfm2:1b@amd"):
+            with self.subTest(record_set=key):
+                cat = json.loads(catalog(lfm2__1b=("LFM2", "lfm2")))
+                patch = {"files": ["config.json", "q.bin"]} | ({"model_info_key": key} if "@" in key else {})
+                cat["models"]["lfm2"]["1b"].update(files=["config.json"], preferred_source=patch)
+                cat = json.dumps(cat)
+
+                def info(q="q", card="r"):
+                    sets = {"lfm2:1b": [rec("config.json", "c")]}
+                    sets.setdefault(key, [rec("config.json", "c")]).extend([rec("q.bin", q), rec("README.md", card)])
+                    return json.dumps(sets)
+
+                def decide(head):
+                    git = FakeGit(base={changes.MODEL_LIST: cat, changes.MODEL_INFO: info()},
+                                  head={changes.MODEL_LIST: cat, changes.MODEL_INFO: head})
+                    return changes.decide([changes.MODEL_INFO], git, cat)
+
+                self.assertEqual((decide(info(q="z")).inert, decide(info(q="z")).new_models), ([], ["lfm2:1b"]))
+                self.assertEqual(decide(info(card="z")).inert, [changes.MODEL_INFO])
+
     def test_families_missing_from_catalog_are_dropped(self):
         d = changes.decide(["src/lib/hrx/libqwen3_npu.so"], None, catalog(a__b=("A", "qwen3")))
         self.assertEqual(d.families, {"qwen3"})

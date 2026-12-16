@@ -32,7 +32,8 @@ import changes  # noqa: E402
 
 # The catalogs whose entries read src/model_info.json: the product's, and the
 # Gemma4-open extension bundle's (which ships it as catalog/model-list.json;
-# its entry names a model_info_key here).
+# its entry names a model_info_key here). Any other catalog under src/ whose
+# entries name a model_info_key fails test_every_catalog_that_reads_it_is_here.
 CATALOGS = ("src/model_list.json", "src/test/model_extension_gemma4e/model-list.json")
 
 GIT_OID = re.compile(r"^[0-9a-fA-F]{40}$")
@@ -47,10 +48,7 @@ def downloads(repo: Path = REPO) -> dict[str, dict[str, list[str]]]:
         for mid, entry in changes.load_catalog((repo / rel).read_text(encoding="utf-8")).items():
             if "file_records" in entry:  # it carries its own records
                 continue
-            views = [entry]
-            if isinstance(entry.get("preferred_source"), dict):  # a merge patch with its own files and key
-                views.append({**entry, **entry["preferred_source"]})
-            for view in views:
+            for view in changes.download_views(entry):  # with its preferred_source too
                 for name in view.get("files") or []:
                     out.setdefault(view.get("model_info_key", mid), {}).setdefault(name, []).append(f"{rel} {mid}")
     return out
@@ -88,6 +86,19 @@ class ModelInfo(unittest.TestCase):
         unused = sorted(set(self.info) - set(self.need))
         self.assertFalse(unused, "record sets no catalog entry uses (by its tag or model_info_key); "
                          "remove them with their entry: " + ", ".join(unused))
+
+    def test_every_catalog_that_reads_it_is_here(self):
+        """A catalog under src/ whose entries name a model_info_key reads this
+        file's records: without it in CATALOGS, its downloads go unchecked."""
+        readers = []
+        for path in sorted((REPO / "src").rglob("*.json")):
+            rel = path.relative_to(REPO).as_posix()
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if rel not in CATALOGS and '"model_info_key"' in text and any(
+                    "model_info_key" in entry for entry in changes.load_catalog(text).values()):
+                readers.append(rel)
+        self.assertFalse(readers, "catalogs whose entries name a model_info_key, missing from CATALOGS: "
+                         + ", ".join(readers))
 
     def test_every_download_has_one_record(self):
         problems = []

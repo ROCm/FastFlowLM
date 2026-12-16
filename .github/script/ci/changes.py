@@ -2176,13 +2176,24 @@ def download_records(records, files) -> Optional[list]:
     return [r for r in records if r["path"] in names]
 
 
+def download_views(entry: dict) -> list[dict]:
+    """The ways flm pull can read a catalog entry's downloads: the entry, and
+    the entry with its preferred_source applied (a JSON merge patch with its
+    own url, files and model_info_key, which a pull tries first)."""
+    views = [entry]
+    if isinstance(entry.get("preferred_source"), dict):
+        views.append({**entry, **entry["preferred_source"]})
+    return views
+
+
 def model_info_changes(base_text: Optional[str], head_text: Optional[str],
                        catalogs: Iterable[dict[str, dict]]) -> Optional[tuple[dict, set]]:
     """(hits, unused) between two model_info.json texts: the catalog entries
     (id -> its entries in catalogs) for which a record set they use changed
-    in the records of the files they download (download_records), and the
-    changed record sets no entry uses. Keys are model ids or a catalog
-    entry's model_info_key. None when either text is not a JSON object."""
+    in the records of the files they download (download_records, in each of
+    their download_views), and the changed record sets no entry uses. Keys
+    are model ids or a catalog entry's model_info_key. None when either text
+    is not a JSON object."""
     try:
         base = json.loads(base_text) if base_text else {}
         head = json.loads(head_text) if head_text else {}
@@ -2191,18 +2202,20 @@ def model_info_changes(base_text: Optional[str], head_text: Optional[str],
     if not isinstance(base, dict) or not isinstance(head, dict):
         return None
     keys = {k for k in set(base) | set(head) if base.get(k) != head.get(k)}
+
+    def changed(key: str, files) -> bool:
+        old, new = download_records(base.get(key), files), download_records(head.get(key), files)
+        return old is None or new is None or old != new
+
     hits: dict[str, list] = {}
     used = set()
     for catalog in catalogs:
         for mid, entry in catalog.items():
-            mine = {mid, entry.get("model_info_key")} & keys
-            used |= mine
-            files = entry.get("files")
-            for key in mine:
-                old, new = download_records(base.get(key), files), download_records(head.get(key), files)
-                if old is None or new is None or old != new:
-                    hits.setdefault(mid, []).append(entry)
-                    break
+            reads = [(key, view.get("files")) for view in download_views(entry)
+                     for key in {mid, view.get("model_info_key")} & keys]
+            used |= {key for key, _ in reads}
+            if any(changed(key, files) for key, files in reads):
+                hits.setdefault(mid, []).append(entry)
     return hits, keys - used
 
 

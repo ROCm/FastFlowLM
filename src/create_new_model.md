@@ -352,6 +352,10 @@ curl -s "$(jq -r "$entry.file_url" model_list.json)?recursive=true" \
 ```
 
 For a private repository, pass your token (`-H "Authorization: Bearer $HF_TOKEN"`).
+A file the entry takes from another repository (`file_sources`: its `url` and
+`revision`) gets its record from that repository's tree at that revision
+(`https://huggingface.co/api/models/<repo>/tree/<revision>`), not from the
+entry's own: `flm pull` checks the file it downloads from there.
 
 Skipping this step is fine for local development (point `FLM_MODEL_PATH` at the
 weights yourself), but `flm pull <family>:<variant>` will not work without it.
