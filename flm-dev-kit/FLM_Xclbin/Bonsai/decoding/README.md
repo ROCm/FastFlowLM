@@ -11,6 +11,8 @@ Models: `BONSAI_8B` (Q1_0) and `BONSAI_8B_Q4K` (same shape, Q4_K weights, baseli
 Shape: 32 Q / 8 KV heads, `ATTN_IMPL_2x4x1` (two KV heads per attention CU), vocab 151,669
 (lm_head 155,648 rows). K/V: `KV=bfp16` reads finished 16-key chunks as host-packed bfp16 and
 the newest chunk as bf16; `KV=bf16` reads every chunk as bf16 (reference build, same outputs).
+The attention cores round every conversion to nearest even (`conv_even`); the host K/V packer
+(`FLM_DLL/detail/bonsai_npu/bonsai_bfp16.hpp`) rounds the same way, byte for byte.
 
 ## Build
 
@@ -24,6 +26,7 @@ make bitstream MODEL_TYPE=BONSAI_8B PROBE=rawx # lm_head mode skips the final no
 make bitstream MODEL_TYPE=BONSAI_8B PROBE=x3   # weight math run 3 times (timing only)
 make bitstream MODEL_TYPE=BONSAI_8B Q1_XW=4    # 4 blocks per weight buffer (default 1)
 make bitstream MODEL_TYPE=BONSAI_8B KV=bf16     # build/BONSAI_8B_kvbf16: plain bf16 K/V
+make bitstream MODEL_TYPE=BONSAI_8B ATTN_ROUND=floor # attention cores keep the floor default (comparison only)
 make host                                      # bench_decode.exe
 ```
 

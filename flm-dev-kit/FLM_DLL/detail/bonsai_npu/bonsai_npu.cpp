@@ -429,8 +429,8 @@ void bonsai_npu::Impl::_update_bfp16_layer(uint32_t layer_idx, int first, int ta
         const bf16* k_rows = cache.data() + k_quad[col] + (size_t)c * CHUNK_KEYS * row + (size_t)h * desc.DH;
         const bf16* v_rows = cache.data() + v_quad[col] + (size_t)c * CHUNK_KEYS * row + (size_t)h * desc.DH;
         const size_t slot = ((size_t)c * heads + h) * HEAD_CHUNK_BYTES;
-        _bfp16_tile_group(bytes + kb[col] + slot, k_rows, (int)desc.DH, (int)row);
-        _bfp16_vt_tile_group(bytes + vb[col] + slot, v_rows, (int)desc.DH, (int)row);
+        _bfp16_rne_tile_group(bytes + kb[col] + slot, k_rows, (int)desc.DH, (int)row);
+        _bfp16_rne_vt_tile_group(bytes + vb[col] + slot, v_rows, (int)desc.DH, (int)row);
     }
     for (int col = 0; col < 2; col++) {
         flush_bytes(cache, kb[col] + (size_t)first * chunk_bytes, (size_t)(target - first) * chunk_bytes);

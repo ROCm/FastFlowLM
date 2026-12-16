@@ -9,7 +9,7 @@ FLM_DLL_DIR := ../../../FLM_DLL
 CXX := g++-13
 CXX_FLAGS := -std=c++20 -fPIC -Wall -O3 -fopenmp
 CXX_FLAGS += -mavx512f -mavx512vl -mavx512bw -mavx512dq -mfma -march=native
-CXX_FLAGS += -I$(FLM_DLL_DIR)/include -I$(FLM_DLL_DIR)/detail/hunyuan_npu -Ihost
+CXX_FLAGS += -I$(FLM_DLL_DIR)/include -I$(FLM_DLL_DIR)/detail/bonsai_npu -I$(FLM_DLL_DIR)/detail/hunyuan_npu -Ihost
 CXX_FLAGS += -I/opt/xilinx/xrt/include
 CXX_FLAGS += -MMD -MP -DDEBUG_LEVEL=0 -DVERBOSE=0
 

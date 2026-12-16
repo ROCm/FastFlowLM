@@ -9,6 +9,7 @@
 #pragma once
 
 #include "probe_sequence.hpp"
+#include "bonsai_bfp16.hpp"
 #include "hunyuan_bfp16.hpp"
 #include "npu_utils/npu_utils.hpp"
 
@@ -205,7 +206,7 @@ inline std::vector<double> minus(const std::vector<double>& a, const std::vector
 template <typename MGR>
 void run(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, const std::vector<int>& contexts, uint32_t seed,
          int trials, const std::string& dump_path, double qk_w = 2.0, bool lm_first = false,
-         bool attn_probe = false) {
+         bool attn_probe = false, bool pack_rne = true) {
     const probe_shape& s = seq.s;
     assert(seq.wk == 256 && seq.block_bytes == 1152);
     const uint32_t D = s.D, DH = s.DH, I = s.intermediate;
@@ -318,8 +319,13 @@ void run(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, const std::vect
                             const size_t slot = ((size_t)c * heads + h) * hunyuan_bfp16::HEAD_CHUNK_BYTES;
                             const bf16* krows = kvp + quad[col] + (size_t)c * 16 * row + h * DH;
                             const bf16* vrows = kvp + quad[2 + col] + (size_t)c * 16 * row + h * DH;
-                            hunyuan_bfp16::_bfp16_tile_group(bytes + kb[col] * 2 + slot, krows, DH, (int)row);
-                            hunyuan_bfp16::_bfp16_vt_tile_group(bytes + vb[col] * 2 + slot, vrows, DH, (int)row);
+                            if (pack_rne) {
+                                bonsai_bfp16::_bfp16_rne_tile_group(bytes + kb[col] * 2 + slot, krows, DH, (int)row);
+                                bonsai_bfp16::_bfp16_rne_vt_tile_group(bytes + vb[col] * 2 + slot, vrows, DH, (int)row);
+                            } else {
+                                hunyuan_bfp16::_bfp16_tile_group(bytes + kb[col] * 2 + slot, krows, DH, (int)row);
+                                hunyuan_bfp16::_bfp16_vt_tile_group(bytes + vb[col] * 2 + slot, vrows, DH, (int)row);
+                            }
                         }
                     }
                 }
