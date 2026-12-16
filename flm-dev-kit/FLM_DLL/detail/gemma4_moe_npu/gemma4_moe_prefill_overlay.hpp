@@ -179,6 +179,7 @@ public:
                              ///< bfp16 tiles of 16 keys, head-major (gemma4_moe_kv_bfp16.hpp)
         size_t v_base = 0;   ///< V's tiles from this bf16 element of the kv buffer
         int heads = 0, kv_heads = 0, DH = 0, window = 0;
+        int row0 = 0;        ///< q's / o's row of query row 0 (a run over part of the rows)
     };
     /// \brief the shapes the overlay's attention ops take, window a multiple of 128:
     ///        OP_ATTN DH 256, two q heads per kv head, heads a multiple of 4;
@@ -231,10 +232,11 @@ private:
     struct attn_key {
         int L_begin, q_rows, q_stride, o_stride, kv_rows, heads, kv_heads, DH, window, from;
         size_t v_base;
+        int row0;
         bool operator<(const attn_key& o) const {
-            return std::tie(L_begin, q_rows, q_stride, o_stride, kv_rows, heads, kv_heads, DH, window, from, v_base)
+            return std::tie(L_begin, q_rows, q_stride, o_stride, kv_rows, heads, kv_heads, DH, window, from, v_base, row0)
                  < std::tie(o.L_begin, o.q_rows, o.q_stride, o.o_stride, o.kv_rows, o.heads, o.kv_heads, o.DH,
-                            o.window, o.from, o.v_base);
+                            o.window, o.from, o.v_base, o.row0);
         }
     };
     std::map<attn_key, npu_app> attn_runs;

@@ -75,15 +75,16 @@ inline void pack_tile(uint8_t* kt, uint8_t* vt, const bf16* k, const bf16* v, si
     }
 }
 
-/// \brief rows [0, rows) (a multiple of 16) of kv_heads heads into the buffer, on the prefill pool
+/// \brief rows [row_begin, rows) (multiples of 16) of kv_heads heads into the buffer, on the prefill pool
 /// \param dst     K tiles, head-major, kv_rows key rows per head; V tiles from dst + v_bytes
 /// \param k, v    [row][kv_heads * dh] bf16, row pitch ld; rows >= valid are packed as zero
 inline void pack(uint8_t* dst, size_t v_bytes, uint32_t kv_rows, const bf16* k, const bf16* v, size_t ld,
-                 int kv_heads, int dh, int rows, int valid) {
-    const int tiles = rows / 16;
+                 int kv_heads, int dh, int row_begin, int rows, int valid) {
+    const int t0 = row_begin / 16, tiles = rows / 16 - t0;
+    if (tiles <= 0) return;
     gemma4_moe_cpu::prefill_pool().run((int64_t)tiles * kv_heads, [&](int64_t i0, int64_t i1, int) {
         for (int64_t i = i0; i < i1; i++) {
-            const int h = (int)(i / tiles), t = (int)(i % tiles);
+            const int h = (int)(i / tiles), t = t0 + (int)(i % tiles);
             uint8_t* kt = dst + bytes((size_t)h * kv_rows + (size_t)t * 16, dh);
             const size_t src = (size_t)t * 16 * ld + (size_t)h * dh;
             pack_tile(kt, kt + v_bytes, k + src, v + src, ld, dh, valid - t * 16);

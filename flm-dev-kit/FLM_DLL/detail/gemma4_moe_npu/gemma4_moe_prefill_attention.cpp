@@ -13,7 +13,7 @@
 #include "gemma4_moe_kv_bfp16.hpp"
 
 void gemma4_moe_prefill_attention::_pack(packed_kv& p, int min_rows, const bf16* k, const bf16* v, int kv_heads,
-                                         int DH, int rows, int valid) {
+                                         int DH, int row_begin, int rows, int valid) {
     namespace kvb = gemma4_moe_kv_bfp16;
     const auto t0 = std::chrono::steady_clock::now();
     min_rows = (min_rows + 15) / 16 * 16;
@@ -23,14 +23,17 @@ void gemma4_moe_prefill_attention::_pack(packed_kv& p, int min_rows, const bf16*
         p.DH = DH;
         p.v_base = kvb::bytes((size_t)kv_heads * p.kv_rows, DH) / sizeof(bf16);
         p.buf = overlay->create_buffer(2 * p.v_base);
+        row_begin = 0;   // a new buffer: all of it
     }
+    row_begin = row_begin / 16 * 16;
     const size_t v_bytes = p.v_base * sizeof(bf16);
     uint8_t* dst = reinterpret_cast<uint8_t*>(p.buf.data());
-    kvb::pack(dst, v_bytes, p.kv_rows, k, v, (size_t)kv_heads * DH, kv_heads, DH, rows, valid);
-    // each head's rows 0 .. rows - 1, K and V
-    const size_t len = kvb::bytes(rows, DH);
-    for (int h = 0; h < 2 * kv_heads; h++) {
-        const size_t off = (h >= kv_heads ? v_bytes : 0) + kvb::bytes((size_t)(h % kv_heads) * p.kv_rows, DH);
+    kvb::pack(dst, v_bytes, p.kv_rows, k, v, (size_t)kv_heads * DH, kv_heads, DH, row_begin, rows, valid);
+    // each head's rows row_begin .. rows - 1, K and V
+    const size_t len = rows > row_begin ? kvb::bytes(rows - row_begin, DH) : 0;
+    for (int h = 0; h < 2 * kv_heads && len; h++) {
+        const size_t off =
+            (h >= kv_heads ? v_bytes : 0) + kvb::bytes((size_t)(h % kv_heads) * p.kv_rows + row_begin, DH);
         gemma4_moe_cpu::sync_parallel(p.buf, true, off, len, [&] { p.buf.sync_range_to_device_exact(off, len); });
     }
     pack_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
@@ -43,7 +46,7 @@ void gemma4_moe_prefill_attention::run_global(buffer<bf16>& o, int o_stride, buf
     // the run reads rows up to the end of its last round's 128-row block: all of them
     // packed again each call (the cache's earlier rows may have changed since)
     const int read_end = (pos0 + attn_rows(L) + ROUND - 1) / ROUND * ROUND;
-    _pack(global_packed, read_end, cache_k, cache_v, kv_heads, DH, read_end, pos0 + L);
+    _pack(global_packed, read_end, cache_k, cache_v, kv_heads, DH, 0, read_end, pos0 + L);
     gemma4_moe_prefill_overlay::attn_shape a;
     a.L_begin = pos0;
     a.L = L;
@@ -72,13 +75,13 @@ void gemma4_moe_prefill_attention::reserve_window(int sliding_window, int L, int
 
 flm_rt::run gemma4_moe_prefill_attention::start_sliding(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride,
                                                         int L_begin, int L, int heads, int kv_heads, int DH,
-                                                        int window) {
+                                                        int window, int row0, int pack_from, flm_rt::run* prev) {
     if (window_read_end(L_begin, L) > swa_rows || kv_heads * DH != swa_row) {
         throw std::runtime_error("gemma4_moe sliding prefill attention: window buffer too small");
     }
     // the rows the run reads, in whole tiles (swa_rows is a multiple of 128)
     const int read_end = (window_read_end(L_begin, L) + 15) / 16 * 16;
-    _pack(swa_packed, swa_rows, window_k(), window_v(), kv_heads, DH, read_end, L_begin + L);
+    _pack(swa_packed, swa_rows, window_k(), window_v(), kv_heads, DH, pack_from, read_end, L_begin + L);
     gemma4_moe_prefill_overlay::attn_shape a;
     a.L_begin = L_begin;
     a.L = L;
@@ -90,6 +93,8 @@ flm_rt::run gemma4_moe_prefill_attention::start_sliding(buffer<bf16>& o, int o_s
     a.kv_heads = kv_heads;
     a.DH = DH;
     a.window = window;
+    a.row0 = row0;
+    if (prev) wait_sliding(*prev);
     sliding_shape = a;
     sliding_o = &o;
     sliding_q = &q;

@@ -135,8 +135,9 @@ private:
     /// \brief staging 0 = attention of staging 1's q on the NPU: the chunk's K / V already
     ///        in the global layer's cache, or in the sliding layer's unrolled window (row
     ///        0 = position win_begin), whose rows then go into the ring too
+    /// \param rope norms and ropes q|k|v rows [r0, r1) (it calls it for every row first)
     void _attention_npu(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows, int win_begin,
-                        int q_stride);
+                        int q_stride, const std::function<void(int, int)>& rope);
     /// \param next the next layer's buffers (nullptr: the last layer): its input norm is
     ///        written with the residual (on the overlay)
     void _ffn(int layer, bf16* x, int L, gemma4_moe_layer_buffers& buf, const gemma4_moe_layer_buffers* next);

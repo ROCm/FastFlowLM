@@ -495,7 +495,7 @@ void gen_attn_seq(npu_sequence* seq, int from, const overlay_t::attn_shape& a) {
     static constexpr uint32_t lc = 16, num_cu = 4, cols = 2, gqa = 2, kv_block = 128;
     static constexpr uint32_t rows_per_round = lc * 8;
     const uint32_t L_begin = a.L_begin, window = a.window, q_stride = a.q_stride, o_stride = a.o_stride;
-    const uint32_t kv_rows = a.kv_rows, heads = a.heads, dh = a.DH;
+    const uint32_t kv_rows = a.kv_rows, heads = a.heads, dh = a.DH, row0 = a.row0;
     const uint32_t kr = gemma4_moe_kv_bfp16::row_units(dh);   // bf16 units per key row of a tile
     const uint32_t q_rows = (a.L + rows_per_round - 1) / rows_per_round * rows_per_round;
     const uint32_t chunks = q_rows / rows_per_round;
@@ -519,11 +519,11 @@ void gen_attn_seq(npu_sequence* seq, int from, const overlay_t::attn_shape& a) {
             for (uint32_t cu = 0; cu < num_cu; cu++) {
                 const uint32_t h = head * num_cu + cu;
                 for (uint32_t col = 0; col < cols; col++) {
-                    const uint32_t o_off = h * dh + (round * rows_per_round + col * lc * 4) * o_stride;
+                    const uint32_t o_off = h * dh + (row0 + round * rows_per_round + col * lc * 4) * o_stride;
                     seq->npu_dma_memcpy_nd(sizeof(bf16), 0, S2MM, IT[cu][col], (npu_bd_id)(bd + 0), it_channel_0,
                                            {0, 0, 0, o_off}, {1, 1, 4 * lc, dh}, {0, 0, o_stride, 1}, -1, 0, true);
                 }
-                const uint32_t q_off = h * dh + round * rows_per_round * q_stride;
+                const uint32_t q_off = h * dh + (row0 + round * rows_per_round) * q_stride;
                 const npu_it_channel q_chan[2] = {it_channel_0, it_channel_1};
                 for (uint32_t part = 0; part < 2; part++) {
                     seq->npu_dma_memcpy_nd(sizeof(bf16), 1, MM2S, IT[cu][0], (npu_bd_id)(bd + 1 + part), q_chan[part],
@@ -563,7 +563,7 @@ void gen_attn_g_seq(npu_sequence* seq, int from, const overlay_t::attn_shape& a)
     static constexpr npu_tiles IT[8] = {IT0, IT1, IT2, IT3, IT4, IT5, IT6, IT7};
     static constexpr uint32_t lc = 16, rows_per_round = lc * 8, col_rows = 32, kv_block = 128;
     const uint32_t L_begin = a.L_begin, window = a.window, q_stride = a.q_stride, o_stride = a.o_stride;
-    const uint32_t kv_rows = a.kv_rows, heads = a.heads, dh = a.DH, gqa = a.heads / a.kv_heads;
+    const uint32_t kv_rows = a.kv_rows, heads = a.heads, dh = a.DH, gqa = a.heads / a.kv_heads, row0 = a.row0;
     const uint32_t kr = gemma4_moe_kv_bfp16::row_units(dh);
     const uint32_t q_rows = (a.L + rows_per_round - 1) / rows_per_round * rows_per_round;
     const uint32_t chunks = q_rows / rows_per_round;
@@ -586,7 +586,7 @@ void gen_attn_g_seq(npu_sequence* seq, int from, const overlay_t::attn_shape& a)
             const uint32_t bd = (round % 2) * 8;   // double-buffered descriptors
             for (uint32_t c = 0; c < 8; c++) {
                 const uint32_t h = 2 * pair + c / 4;
-                const uint32_t row = round * rows_per_round + col_rows * (c % 4);
+                const uint32_t row = row0 + round * rows_per_round + col_rows * (c % 4);
                 seq->npu_dma_memcpy_nd(sizeof(bf16), 0, S2MM, IT[c], (npu_bd_id)(bd + 0), it_channel_0,
                                        {0, 0, 0, h * dh + row * o_stride}, {1, 1, col_rows, dh},
                                        {0, 0, o_stride, 1}, -1, 0, true);
@@ -853,7 +853,7 @@ npu_app& gemma4_moe_prefill_overlay::_attn_app(const attn_shape& a, int from) {
     }
     const int q_rows = (a.L + 127) / 128 * 128;
     const attn_key key{a.L_begin, q_rows, a.q_stride, a.o_stride, a.kv_rows, a.heads, a.kv_heads, a.DH, a.window,
-                       from, a.v_base};
+                       from, a.v_base, a.row0};
     auto it = attn_runs.find(key);
     if (it == attn_runs.end()) {
         if (attn_runs.size() >= MAX_ATTN_RUNS) attn_runs.clear();

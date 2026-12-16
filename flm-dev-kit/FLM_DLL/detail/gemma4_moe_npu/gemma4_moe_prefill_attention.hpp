@@ -71,11 +71,19 @@ public:
         return DH == 256 && gemma4_moe_prefill_overlay::attn_fits(heads, kv_heads, DH, window);
     }
     /// \brief starts the attention of window rows L_begin .. L_begin + L - 1 on the
-    ///        overlay (o and q as in run_global; window rows 0 .. L_begin + L - 1 written,
-    ///        the rows past them read as zero); wait_sliding() on it before any other
-    ///        overlay run
+    ///        overlay (o and q as in run_global from their row row0; window rows
+    ///        0 .. L_begin + L - 1 written, the rows past them read as zero); wait_sliding()
+    ///        on it before any other overlay run
+    /// \note A layer's query rows can go in parts, one run each: the host readies a part
+    ///       (its q, K and V) while the NPU runs the one before. A run reads the window's
+    ///       rows past its last query row as zero; the next part packs over them while
+    ///       the run is in flight, which changes nothing: they are masked for all its queries.
+    /// \param pack_from the window rows before it are packed already, by the start_sliding
+    ///        of an earlier part of the same layer
+    /// \param prev     the earlier part's run if still in flight: waited on after the packing
     flm_rt::run start_sliding(buffer<bf16>& o, int o_stride, buffer<bf16>& q, int q_stride, int L_begin, int L,
-                              int heads, int kv_heads, int DH, int window);
+                              int heads, int kv_heads, int DH, int window, int row0 = 0, int pack_from = 0,
+                              flm_rt::run* prev = nullptr);
     void wait_sliding(flm_rt::run& run);
 
     double pack_us = 0.0;   ///< packing K / V and flushing them, both kinds of layer (the caller resets it)
@@ -95,7 +103,9 @@ private:
         size_t v_base = 0;   // bf16 units
     };
     packed_kv swa_packed, global_packed;
-    /// \brief rows [0, rows) of k / v (row pitch kv_heads * DH, rows >= valid as zero) into p
-    ///         (grown to at least min_rows key rows per head) and flushed
-    void _pack(packed_kv& p, int min_rows, const bf16* k, const bf16* v, int kv_heads, int DH, int rows, int valid);
+    /// \brief rows [row_begin, rows) of k / v (row pitch kv_heads * DH, rows >= valid as zero)
+    ///         into p (grown to at least min_rows key rows per head: then all from row 0) and
+    ///         flushed; row_begin rounds down to a whole tile
+    void _pack(packed_kv& p, int min_rows, const bf16* k, const bf16* v, int kv_heads, int DH, int row_begin, int rows,
+               int valid);
 };

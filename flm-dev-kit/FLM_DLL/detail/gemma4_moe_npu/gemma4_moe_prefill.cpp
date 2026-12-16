@@ -27,6 +27,10 @@ const bool batch_check = std::getenv("GEMMA4_MOE_BATCH_CHECK") != nullptr;
 const bool attn_forced_host = std::getenv("GEMMA4_MOE_ATTN_HOST") != nullptr;
 // GEMMA4_MOE_ATTN_CHECK=1: every NPU attention also on the host, cosine printed
 const bool attn_check = std::getenv("GEMMA4_MOE_ATTN_CHECK") != nullptr;
+// GEMMA4_MOE_SWA_PARTS=<n>: a sliding layer's NPU attention in n runs over parts of the
+// query rows, the host readying a part while the NPU runs the one before (1: one run)
+const int sliding_parts =
+    std::max(1, std::getenv("GEMMA4_MOE_SWA_PARTS") ? std::atoi(std::getenv("GEMMA4_MOE_SWA_PARTS")) : 2);
 // GEMMA4_MOE_NPU_TIMELINE=1: with GEMMA4_MOE_TIME_PREFILL, the NPU's busy time and its
 // idle gaps by the runs around them; the batched experts' rows (real / computed)
 const bool npu_timeline = std::getenv("GEMMA4_MOE_NPU_TIMELINE") != nullptr;
@@ -347,9 +351,6 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     attn_input_normed = false;
     lap(stage_us[S_NORM], t);
 
-    _mm(s_qkv, w_qkv, s_xn, L, buf);
-    lap(stage_us[S_MM_ATTN], t);
-
     // the decode cache: a global layer keeps every position, a sliding one a ring
     const int rows = (int)desc.get_kv_rows(type, MAX_L);
     const int window = global ? 0 : (int)desc.sliding_window;
@@ -364,6 +365,11 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     const bool npu_attn = mm_on_npu && attn_npu && !attn_forced_host && !image_rows
                        && (global ? gemma4_moe_prefill_attention::global_fits(pos0, L, rows)
                                   : gemma4_moe_prefill_attention::sliding_fits(H, KVH, DH, window));
+
+    // q|k|v; for the NPU attention, which sees its rows part by part (_attention_npu), no
+    // invalidate of them all here
+    _mm(s_qkv, w_qkv, s_xn, L, buf, npu_attn ? gemma4_moe_prefill_overlay::DQ_Y_UNREAD : 0u);
+    lap(stage_us[S_MM_ATTN], t);
 
     // where q/k norm + RoPE put this chunk's K / V: on the NPU straight into what the
     // attention reads (a global layer's cache rows, a sliding layer's unrolled window,
@@ -388,15 +394,19 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     std::vector<float>& sin_t = rope_sin[global];
     if (cos_t.empty()) rope_table(cos_t, sin_t, desc.inv_freq(type), L, pos0);
     // on the NPU only it reads q, K and V next: streaming stores
-    qkv_norm_rope(s_qkv, k_out, v_out, L, H, KVH, DH, global, cos_t.data(), sin_t.data(), q_norm, k_norm,
-                  desc.rms_norm_eps, npu_attn);
+    const auto rope = [&](int r0, int r1) {
+        const size_t c = (size_t)r0 * (DH / 2);
+        qkv_norm_rope(s_qkv + (size_t)r0 * w_qkv.N, k_out + (size_t)r0 * k_dim, v_out + (size_t)r0 * k_dim, r1 - r0,
+                      H, KVH, DH, global, cos_t.data() + c, sin_t.data() + c, q_norm, k_norm, desc.rms_norm_eps,
+                      npu_attn);
+    };
     _host_wrote(s_qkv, (size_t)L * w_qkv.N);
-    lap(stage_us[S_ROPE_KV], t);
-
-    if (npu_attn) {
-        _attention_npu(layer, L, pos0, buf, rows, win_begin, w_qkv.N);
+    if (npu_attn) {   // it norms and ropes the rows as it needs them
+        _attention_npu(layer, L, pos0, buf, rows, win_begin, w_qkv.N, rope);
         lap(stage_us[S_ATTN], t);
     } else {
+        rope(0, L);
+        lap(stage_us[S_ROPE_KV], t);
         _attention_host(layer, L, pos0, buf, rows, blk, w_qkv.N, s_attn, s_qkv, t);
     }
 
@@ -485,7 +495,7 @@ void gemma4_moe_prefill_context::_attention_host(int layer, int L, int pos0, gem
 }
 
 void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemma4_moe_layer_buffers& buf, int rows,
-                                                int win_begin, int q_stride) {
+                                                int win_begin, int q_stride, const std::function<void(int, int)>& rope) {
     const gemma4_moe_layer_type_t type = desc.layer_type(layer);
     const bool global = desc.is_global_layer_idx(layer);
     const int DH = desc.head_dim(type);
@@ -498,14 +508,20 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
     buffer<bf16>& b_o = overlay->batch_buffer(0, 0);   // staging 0
     buffer<bf16>& b_q = overlay->batch_buffer(1, 0);   // staging 1
 
-    // q|k|v were normed and roped on the host (q's rows past L are computed and dropped)
-    const size_t q_bytes = (size_t)L * q_stride * sizeof(bf16);
-    sync_parallel(b_q, true, 0, q_bytes, [&] { b_q.sync_range_to_device_exact(0, q_bytes); });
-    _flushed(1, (size_t)L * q_stride);
+    // q|k|v of rows r0 .. r1 - 1 seen from the qkv projection (DQ_Y_UNREAD), normed and
+    // roped on the host, q flushed (q's rows past L are computed and dropped)
+    const auto ready = [&](int r0, int r1) {
+        const size_t off = (size_t)r0 * q_stride * sizeof(bf16), bytes = (size_t)(r1 - r0) * q_stride * sizeof(bf16);
+        sync_parallel(b_q, false, off, bytes, [&] { b_q.sync_range_from_device_exact(off, bytes); });
+        rope(r0, r1);
+        sync_parallel(b_q, true, off, bytes, [&] { b_q.sync_range_to_device_exact(off, bytes); });
+    };
     const int L_begin = pos0 - win_begin;   // position of the first query row in the kv rows read
     bf16* const wk = global ? ck : attn_npu->window_k();
     bf16* const wv = global ? cv : attn_npu->window_v();
     if (global) {
+        ready(0, L);
+        _flushed(1, (size_t)L * q_stride);
         // this chunk's rows are already in the cache
         for (const size_t off : {(size_t)pos0 * row_bytes, ((size_t)rows + pos0) * row_bytes}) {
             sync_parallel(*buf.kv_cache, true, off, (size_t)L * row_bytes,
@@ -529,10 +545,23 @@ void gemma4_moe_prefill_context::_attention_npu(int layer, int L, int pos0, gemm
             memcpy(wk + (size_t)(p - win_begin) * k_dim, ck + (size_t)(p % rows) * k_dim, row_bytes);
             memcpy(wv + (size_t)(p - win_begin) * k_dim, cv + (size_t)(p % rows) * k_dim, row_bytes);
         });
-        // start_sliding packs the window (the rows past the last key as zero: nothing an
-        // earlier call left there can reach the result)
+        // the query rows in parts of whole rounds, one run each: the host readies a part
+        // (rope, q flush, start_sliding's packing of its K / V; the rows past its last key
+        // as zero: nothing an earlier call left there can reach the result) while the NPU
+        // runs the part before
         const host_clock::time_point t_run = host_clock::now();
-        flm_rt::run run = attn_npu->start_sliding(b_o, q_dim, b_q, q_stride, L_begin, L, H, KVH, DH, window);
+        const int round = gemma4_moe_prefill_attention::ROUND;
+        flm_rt::run run;
+        for (int p = 0, r0 = 0; r0 < L; p++) {
+            const int r1 = p + 1 >= sliding_parts ? L
+                                                  : std::min(L, (int)((int64_t)L * (p + 1) / sliding_parts) / round * round);
+            if (r1 <= r0) continue;
+            ready(r0, r1);
+            run = attn_npu->start_sliding(b_o, q_dim, b_q, q_stride, L_begin + r0, r1 - r0, H, KVH, DH, window, r0,
+                                          r0 ? L_begin + r0 : 0, r0 ? &run : nullptr);
+            r0 = r1;
+        }
+        _flushed(1, (size_t)L * q_stride);
 
         // while it runs: this chunk's last `rows` positions into the decode ring
         const int first = std::max(0, L - rows);
