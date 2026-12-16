@@ -131,9 +131,12 @@ function Find-Zips([string]$relative, [int]$depth) {
     return $zips
 }
 
-# Keeps the .zip paths whose file name names the version, minus -NameFilter misses.
+# Keeps the .zip paths whose file name names the version, minus -NameFilter
+# misses. Each run also has a <name>.pdb.zip of debug symbols; skip it.
 function Select-VersionZips([string[]]$paths, [string]$versionPattern) {
-    $matching = @($paths | Where-Object { $_ -and (Split-Path -Leaf $_) -match $versionPattern })
+    $matching = @($paths | Where-Object {
+        $_ -and $_ -notlike '*.pdb.zip' -and (Split-Path -Leaf $_) -match $versionPattern
+    })
     if ($NameFilter) {
         $matching = @($matching | Where-Object { $_ -match $NameFilter })
     }
