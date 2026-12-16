@@ -694,9 +694,12 @@ Batched prefill has its own overlay: a bfp16 dequant_mm for Q8_0 and Q4_K weight
 count and a fused GLU, reading the decode weight buffers. The vision tower is Qwen3.6's, with its kernels.
 Speculative decoding (`qwen4-dflash2:35b-a3b`, which uses this folder) adds `verify.xclbin`: the matmuls of
 a block of 8 tokens (Q8_0 and Q4_K, the routed experts of the 8 rows at once), on the decode's buffers.
+A prefill's dense attention (the tokens before the first sparse selection, 256 or more) runs on Qwen3.5's
+chunked bfp16 gated-attention kernel (dh 256, 16 query heads over 2 kv heads); the gate stays on the host.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
+| `attn_bfp16c.xclbin` | `xclbins-Qwen3_5_gated_attention_prefill_chunked` | Peano |
 | `decode.xclbin` | `xclbins-Qwen4_decode_layer` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Qwen4_prefill_overlay` | Peano |
 | `verify.xclbin` | `xclbins-Qwen4_verify_layer` | Peano |

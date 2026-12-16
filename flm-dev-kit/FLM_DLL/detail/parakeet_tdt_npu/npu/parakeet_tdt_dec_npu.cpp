@@ -428,6 +428,9 @@ struct parakeet_tdt_dec_npu::Impl {
     timing t;
     long launch_count = 0, abort_launch = -1, stuck_launch = parakeet_tdt_test::stuck_at("dec");
     int abort_us = 0;
+#if !defined(FLM_USE_HRX)
+    seq_t stuck_seq;   // the stuck launch's app and run: out of the cache, parked with this part
+#endif
 
     int vocab = VOCAB, blank = BLANK, nout = NOUT;   // real ids (v3: 8193, 8192, 8198)
 
@@ -508,6 +511,13 @@ struct parakeet_tdt_dec_npu::Impl {
             seqs.erase(k);   // a fresh app and run for the retry
             throw;
         }
+#if !defined(FLM_USE_HRX)
+        catch (const parakeet_tdt_npu_stuck&) {
+            stuck_seq = std::move(s);
+            seqs.erase(k);
+            throw;
+        }
+#endif
         const double d = since(t0);
         if (t.launches == 0) t.first = d;
         t.launch += d;
@@ -680,7 +690,11 @@ parakeet_tdt_dec_npu::parakeet_tdt_dec_npu(npu_xclbin_manager* npu, const std::s
     I.enc.resize((size_t)max_frames * HD);
 }
 
-parakeet_tdt_dec_npu::~parakeet_tdt_dec_npu() = default;
+parakeet_tdt_dec_npu::~parakeet_tdt_dec_npu() {
+#if !defined(FLM_USE_HRX)
+    parakeet_tdt_drop_parked_run(impl_->stuck_seq.run, "decoder");
+#endif
+}
 
 parakeet_tdt_dec_npu::path parakeet_tdt_dec_npu::which() const { return impl_->p; }
 const parakeet_tdt_dec_npu::timing& parakeet_tdt_dec_npu::last_timing() const { return impl_->t; }
