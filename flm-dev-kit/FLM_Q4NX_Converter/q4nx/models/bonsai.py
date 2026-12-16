@@ -5,7 +5,8 @@
 
     python convert.py -i Bonsai-8B-Q1_0.gguf -o <out> -f bonsai-8b
 
-Nothing is re-quantized: signs and fp16 scales are copied bit for bit.
+Nothing is re-quantized: signs and fp16 scales are copied bit for bit. Every Q1_0 scale must be a normal fp16
+number (the kernel reads exponent 0 as 2^-15); any other value stops the conversion with the tensor name.
 - q/k/v/o/gate/up/down, lm_head: I8 [blocks, 1152], q4nx/q1_npu.py layout; lm_head padded to 155,648 rows.
 - token embedding: the GGUF Q1_0 rows unchanged, I8 [151,669, 576], named model.embed_tokens.q1_0.
 - norms: BF16 (the GGUF F32 values are all bf16 numbers; any that is not stops the conversion).
@@ -20,7 +21,7 @@ from gguf import GGMLQuantizationType, GGUFReader
 
 from ..constants import ModelArch, ModelArchConfigs
 from ..model_converter import __Q4NX_Converter
-from ..q1_npu import pack_q1_npu
+from ..q1_npu import check_normal_scales, pack_q1_npu
 
 
 class Bonsai8B(__Q4NX_Converter, model_arch=ModelArch.BONSAI_8B):
@@ -62,9 +63,11 @@ class Bonsai8B(__Q4NX_Converter, model_arch=ModelArch.BONSAI_8B):
             data = np.asarray(gguf_tensor.data)
             if gguf_tensor.tensor_type == GGMLQuantizationType.F32:
                 self.q4nx_tensors[q4nx_name] = self._exact_bf16(name, data)
-            elif gguf_tensor.tensor_type != GGMLQuantizationType.Q1_0:
+                continue
+            if gguf_tensor.tensor_type != GGMLQuantizationType.Q1_0:
                 raise ValueError(f"{name}: unexpected type {gguf_tensor.tensor_type.name}")
-            elif name == "token_embd.weight":
+            check_normal_scales(data, name)
+            if name == "token_embd.weight":
                 self.q4nx_tensors[q4nx_name] = torch.from_numpy(data.copy()).view(torch.int8)
             elif name == "output.weight":
                 packed = pack_q1_npu(data, padded_rows=self.lm_head_rows)

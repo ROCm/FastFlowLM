@@ -21,6 +21,18 @@ BLOCK_BYTES = 1152
 CHUNK_ROWS = 2048
 
 
+def check_normal_scales(raw: np.ndarray, name: str):
+    """Every fp16 d must be normal (exponent field 1..30): the kernel reads exponent 0 as 2^-15 and has no inf/nan path."""
+    groups = raw.reshape(raw.shape[0], -1, Q1_GROUP_BYTES)
+    d_bits = np.ascontiguousarray(groups[:, :, 0:2]).view("<u2")[..., 0]
+    exponent = (d_bits >> 10) & 0x1F
+    bad = (exponent == 0) | (exponent == 31)
+    if bad.any():
+        row, group = (int(v[0]) for v in np.nonzero(bad))
+        raise ValueError(f"{name}: {int(bad.sum())} Q1_0 scales are not normal fp16 (zero, subnormal, inf or nan), "
+                         f"first at row {row}, group {group}: 0x{int(d_bits[row, group]):04x}")
+
+
 def q1_rows_to_blocks(raw: np.ndarray) -> np.ndarray:
     """raw: uint8 [rows, K / 128 * 18] (rows % 64 == 0, K % 256 == 0) -> uint8 [rows / 32, K / 256, 1152]."""
     rows = raw.shape[0]
