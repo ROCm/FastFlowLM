@@ -385,8 +385,9 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     std::vector<float>& cos_t = rope_cos[global];
     std::vector<float>& sin_t = rope_sin[global];
     if (cos_t.empty()) rope_table(cos_t, sin_t, desc.inv_freq(type), L, pos0);
+    // on the NPU only it reads q, K and V next: streaming stores
     qkv_norm_rope(s_qkv, k_out, v_out, L, H, KVH, DH, global, cos_t.data(), sin_t.data(), q_norm, k_norm,
-                  desc.rms_norm_eps);
+                  desc.rms_norm_eps, npu_attn);
     _host_wrote(s_qkv, (size_t)L * w_qkv.N);
     lap(stage_us[S_ROPE_KV], t);
 
@@ -407,9 +408,11 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
         return;
     }
     // on the NPU in the same pass over the rows: the FFN's input norms, the dense MLP's
-    // pre_feedforward_layernorm into its staging 0 and the experts'
-    // pre_feedforward_layernorm_2 into xn (the same values as their own rms_norm)
+    // pre_feedforward_layernorm into its staging 0 (streaming stores: only the NPU reads
+    // it) and the experts' pre_feedforward_layernorm_2 into xn (the same values as their
+    // own rms_norm)
     bf16* const f_xn = _stage(0, xn, desc.D_PAD, L);
+    assert(reinterpret_cast<uintptr_t>(f_xn) % 32 == 0 && (D * sizeof(bf16)) % 32 == 0);
     const bf16* w_post = norms + 1 * (size_t)D;
     const bf16* w_dense = norms + 3 * (size_t)D;
     const bf16* w_moe = norms + 2 * (size_t)D;
@@ -428,9 +431,10 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
         bf16* mo = xn.data() + (size_t)l * D;
         for (int d = 0; d < D; d += 16) {
             const __m512 v = _mm512_mul_ps(load16(xr + d), r2);
-            store16(fo + d, _mm512_mul_ps(v, load16(w_dense + d)));
+            store16_nt(fo + d, _mm512_mul_ps(v, load16(w_dense + d)));
             store16(mo + d, _mm512_mul_ps(v, load16(w_moe + d)));
         }
+        _mm_sfence();
     });
     _host_wrote(f_xn, (size_t)L * D);
     ffn_input_normed = true;
@@ -632,19 +636,23 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
     };
 
     // h = (h1 + post_feedforward_layernorm(dense_n + post_feedforward_layernorm_2(moe))) * layer_scalar,
-    // row l once its moe_sum is complete; on the NPU also the next layer's input_layernorm
+    // row l once its expert sum m is complete; on the NPU also the next layer's
+    // input_layernorm (streaming stores: only the NPU reads it). dense_n + moe goes into
+    // the thread's own row, not back into dense_n: nothing reads it again.
     const bf16* w_moe = norms + 5 * (size_t)D;
     const bf16* w_post = norms + 6 * (size_t)D;
     const bf16* w_next = next ? next->rms->data() : nullptr;
     const float scalar = buf.layer_scalar;
-    auto finish_row = [&](int l) {
-        float* m = moe_sum.data() + (size_t)l * D;
-        float* f = dense_n.data() + (size_t)l * D;
+    auto finish_row = [&](int l, const float* m) {
+        static thread_local std::vector<float> own;
+        own.resize(D);
+        const float* dn = dense_n.data() + (size_t)l * D;
+        float* f = own.data();
         bf16* xr = x + (size_t)l * D;
         const __m512 rm = _mm512_set1_ps(1.0f / std::sqrt(sum_squares(m, D) / D + eps));
         for (int d = 0; d < D; d += 16) {
             const __m512 mn = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(m + d), rm), load16(w_moe + d));
-            _mm512_storeu_ps(f + d, _mm512_add_ps(_mm512_loadu_ps(f + d), mn));
+            _mm512_storeu_ps(f + d, _mm512_add_ps(_mm512_loadu_ps(dn + d), mn));
         }
         const __m512 r = _mm512_set1_ps(1.0f / std::sqrt(sum_squares(f, D) / D + eps));
         const __m512 sc = _mm512_set1_ps(scalar);
@@ -655,7 +663,9 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
         if (next_xn) {
             bf16* o = next_xn + (size_t)l * D;
             const __m512 rn = _mm512_set1_ps(1.0f / std::sqrt(sum_squares(xr, D) / D + eps));
-            for (int d = 0; d < D; d += 16) store16(o + d, _mm512_mul_ps(_mm512_mul_ps(load16(xr + d), rn), load16(w_next + d)));
+            for (int d = 0; d < D; d += 16)
+                store16_nt(o + d, _mm512_mul_ps(_mm512_mul_ps(load16(xr + d), rn), load16(w_next + d)));
+            _mm_sfence();
         }
     };
 
@@ -690,7 +700,7 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
             });
             lap(stage_us[S_GLU_ADD], t);
         }
-        for_rows(0, L, finish_row);
+        for_rows(0, L, [&](int l) { finish_row(l, moe_sum.data() + (size_t)l * D); });
         lap(stage_us[S_GLU_ADD], t);
     }
     if (next_xn) {
@@ -702,7 +712,7 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
 void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vector<expert_task>& tasks,
                                               gemma4_moe_layer_buffers& buf, const std::function<void()>& npu_free,
                                               const std::function<void()>& first_running,
-                                              const std::function<void(int)>& row_done) {
+                                              const std::function<void(int, const float*)>& row_done) {
     using overlay_t = gemma4_moe_prefill_overlay;
     const int D = desc.D, W = desc.expert_size;
     // a routed expert's down has D rows; the overlay runs it with D rounded up to 512
@@ -729,7 +739,7 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
         npu_free();
         first_running();
         std::fill(moe_sum.begin(), moe_sum.begin() + (size_t)L * D, 0.0f);
-        for_rows(0, L, row_done);
+        for_rows(0, L, [&](int l) { row_done(l, moe_sum.data() + (size_t)l * D); });
         return;
     }
 
@@ -881,7 +891,8 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
         lap(stage_us[S_GATHER], t);
     };
     // scatter: the token's rows of this group, weighted, in task order; the last group's
-    // completes every row (row_done)
+    // completes every row (row_done), its sums in the thread's own row (only row_done
+    // reads them: no write-back of moe_sum)
     auto scatter = [&](int g) {
         const bool last = g == G - 1;
         const group_t& gr = groups[g];
@@ -891,7 +902,11 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
         moe_sync_us += std::chrono::duration<double, std::micro>(host_clock::now() - t_sync).count();
         const bf16* yd = xs[g]->data();
         for_rows(0, L, [&](int l) {
-            float* acc = moe_sum.data() + (size_t)l * D;
+            static thread_local std::vector<float> own;
+            float* const row = moe_sum.data() + (size_t)l * D;
+            if (last) own.resize(D);
+            float* const acc = last ? own.data() : row;
+            const float* sum = row;   // the sum so far
             for (; at[l] < first[l + 1] && entry[at[l]].first < gr.j1; at[l]++) {
                 const job_t& job = jobs[entry[at[l]].first];
                 const int i = entry[at[l]].second;
@@ -901,12 +916,16 @@ void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vecto
                     for (int d = 0; d < D; d += 16) _mm512_storeu_ps(acc + d, _mm512_mul_ps(w, load_bfloat16_to_m512(y + d)));
                 } else {
                     for (int d = 0; d < D; d += 16)
-                        _mm512_storeu_ps(acc + d, _mm512_fmadd_ps(w, load_bfloat16_to_m512(y + d), _mm512_loadu_ps(acc + d)));
+                        _mm512_storeu_ps(acc + d, _mm512_fmadd_ps(w, load_bfloat16_to_m512(y + d), _mm512_loadu_ps(sum + d)));
                 }
+                sum = acc;
             }
             if (last) {
-                if (first[l] == first[l + 1]) std::fill(acc, acc + D, 0.0f);   // no expert at all
-                row_done(l);
+                if (first[l] == first[l + 1]) {   // no expert at all
+                    std::fill(acc, acc + D, 0.0f);
+                    sum = acc;
+                }
+                row_done(l, sum);
             }
         });
         lap(stage_us[S_SCATTER], t);

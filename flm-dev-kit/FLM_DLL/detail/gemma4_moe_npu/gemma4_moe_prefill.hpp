@@ -148,11 +148,12 @@ private:
     /// \param npu_free called before the first run, after the first gathers: waits for
     ///        what still runs on the NPU (the dense MLP)
     /// \param first_running called while the first run is on the NPU
-    /// \param row_done called for each row once its sum is complete (in the last weighted
-    ///        sum, on the host pool)
+    /// \param row_done row_done(l, m) for each row once its sum m (D floats) is complete
+    ///        (in the last weighted sum, on the host pool; m valid during the call)
     void _moe_batched(int layer, int L, const std::vector<gemma4_moe_cpu::expert_task>& tasks,
                       gemma4_moe_layer_buffers& buf, const std::function<void()>& npu_free,
-                      const std::function<void()>& first_running, const std::function<void(int)>& row_done);
+                      const std::function<void()>& first_running,
+                      const std::function<void(int, const float*)>& row_done);
     /// \brief GEMMA4_MOE_NPU_TIMELINE: the NPU's busy / idle time since t0, by run
     void _timeline_report(std::chrono::steady_clock::time_point t0);
     /// \brief groups a layer's experts are split into, pipelined against each other
