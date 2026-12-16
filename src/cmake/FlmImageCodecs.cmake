@@ -15,6 +15,14 @@
 include_guard(GLOBAL)
 include(ExternalProject)
 
+# DOWNLOAD_EXTRACT_TIMESTAMP is new in CMake 3.24. Older CMake (3.22 is the
+# minimum src/CMakeLists.txt accepts) reads it as part of URL_HASH and stops
+# with "URL_HASH ... must be ALGO=value", so pass it only where it exists.
+set(_flm_extract_timestamp "")
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+    set(_flm_extract_timestamp DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+endif()
+
 set(FLM_LIBJPEG_TURBO_VERSION 3.2.0)
 set(_flm_ljt_prefix ${CMAKE_BINARY_DIR}/libjpeg-turbo)
 if(MSVC)
@@ -46,7 +54,7 @@ set(_flm_ljt_work ${CMAKE_BINARY_DIR}/ljt)
 ExternalProject_Add(flm_libjpeg_turbo
     URL https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/${FLM_LIBJPEG_TURBO_VERSION}/libjpeg-turbo-${FLM_LIBJPEG_TURBO_VERSION}.tar.gz
     URL_HASH SHA256=6f30092cef9fb839779646608f4ee14ae3cbac989c47fa05e841b0841f09878e
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    ${_flm_extract_timestamp}
     EXCLUDE_FROM_ALL TRUE
     PREFIX ${_flm_ljt_work}
     DOWNLOAD_DIR ${_flm_ljt_work}/dl
@@ -100,7 +108,7 @@ set(_flm_webp_work ${CMAKE_BINARY_DIR}/wbp)
 ExternalProject_Add(flm_libwebp
     URL https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-${FLM_LIBWEBP_VERSION}.tar.gz
     URL_HASH SHA256=e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    ${_flm_extract_timestamp}
     EXCLUDE_FROM_ALL TRUE
     PREFIX ${_flm_webp_work}
     DOWNLOAD_DIR ${_flm_webp_work}/dl
