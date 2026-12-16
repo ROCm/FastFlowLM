@@ -12,11 +12,17 @@
 ///       each command's words down with the same npu_cmd structs (to_npu), so the
 ///       words are those of npu_sequence for the same calls, and the ELF text and
 ///       relocations those of launch::txn::elf_text for them.
+/// \note Register writes to consecutive registers of one block (a memtile's BDs, one
+///       core BD, a core's data memory) go down as one BlockWrite (runs of 3 words or
+///       more): the command processor takes ~70 ns per op, a BlockWrite ~60 ns plus
+///       ~4 ns per word. Same registers, values and order (GEMMA4_MOE_MERGE_WRITES=0:
+///       every write its own op).
 #pragma once
 
 #if !defined(FLM_USE_HRX)
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 #include "npu_utils/npu_utils.hpp"
 #include "launch/txn/elf.hpp"
@@ -24,6 +30,7 @@
 class dq_seq_writer {
 public:
     using dims = std::array<uint32_t, 4>;
+    static constexpr bool merges_writes = true;   ///< consecutive register writes become BlockWrites
 
     std::vector<uint32_t> txn;     ///< the instruction stream, as npu_sequence::dump() gives it
     launch::txn::ElfText elf;      ///< the same as launch::txn::elf_text(txn) gives it
@@ -37,6 +44,7 @@ public:
     }
 
     void clear_cmds() {
+        run.clear();
         txn.assign({h0, h1, 0, 0});
         elf.words.assign({h0, h1, 0, 0});
         elf.relocations.clear();
@@ -45,6 +53,7 @@ public:
 
     /// \brief the op counts and sizes into both headers
     void cmds2seq() {
+        flush();
         txn[2] = ops + patches;
         txn[3] = (uint32_t)(4 * txn.size());
         elf.words[2] = ops;
@@ -52,13 +61,21 @@ public:
     }
 
     void rtp_write(npu_tiles tile, uint32_t addr, uint32_t value) {
-        npu_write_cmd c{};
-        c.row = (tile >> 4) & 0xF;
-        c.col = tile & 0xF;
-        c.reg_addr = addr;
-        c.value = value;
-        c.could_be_push_queue = false;
-        put(c);
+        const uint32_t row = (tile >> 4) & 0xF, col = tile & 0xF;
+        const uint32_t g = merge ? block_of(row, addr) : 0;
+        if (g) {
+            const uint32_t at = (row << npu_write_cmd::bd_row_shift) | (col << npu_write_cmd::bd_col_shift) | addr;
+            const uint32_t tg = g | (at & ~0xFFFFFu);
+            if (run.empty() || tg != run_block || at != run_addr + 4 * (uint32_t)run.size()) {
+                flush();
+                run_addr = at;
+                run_block = tg;
+            }
+            run.push_back(value);
+            return;
+        }
+        flush();
+        write(row, col, addr, value);
     }
 
     void npu_maskwrite(npu_tiles tile, uint32_t addr, uint32_t value, uint32_t mask) {
@@ -87,6 +104,7 @@ public:
                            cache_flag_t cache_flag = normal_cache, int shm_control_packet_id = 15,
                            bool submit_to_queue = true, int out_of_order_id = 0) {
         assert(elem_size <= 4);
+        flush();
         const uint32_t row = (tile >> 4) & 0xF, col = tile & 0xF;
         if (channel_direction == S2MM) issue_token = true;
         if (elem_size == 1 || elem_size == 2) {   // in words
@@ -190,10 +208,54 @@ public:
 private:
     uint32_t h0 = 0, h1 = 0;
     uint32_t ops = 0, patches = 0;   // ops but the address patches; the patches
+    const bool merge = !std::getenv("GEMMA4_MOE_MERGE_WRITES") || std::atoi(std::getenv("GEMMA4_MOE_MERGE_WRITES")) != 0;
+    std::vector<uint32_t> run;       // the values of the writes not put down yet: consecutive
+    uint32_t run_addr = 0, run_block = 0;   // registers from run_addr (tile bits in), of block run_block
+
+    /// \brief the block whose registers can go down in one BlockWrite (0: none)
+    static uint32_t block_of(uint32_t row, uint32_t addr) {
+        if (row == 1 && addr >= 0xA0000 && addr < 0xA0000 + 48 * 0x20) return 1;   // a memtile's 48 BDs
+        if (row >= 2 && addr >= 0x1D000 && addr < 0x1D200) return addr & ~0x1Fu;    // one core BD
+        if (row >= 2 && addr < 0x10000) return 2;                                     // core data memory
+        return 0;
+    }
+
+    void write(uint32_t row, uint32_t col, uint32_t addr, uint32_t value) {
+        npu_write_cmd c{};
+        c.row = row;
+        c.col = col;
+        c.reg_addr = addr;
+        c.value = value;
+        c.could_be_push_queue = false;
+        put_now(c);
+    }
+
+    /// \brief the pending writes: one BlockWrite, or single writes below 3 words
+    void flush() {
+        if (run.empty()) return;
+        if (run.size() < 3) {
+            const uint32_t row = (run_addr >> npu_write_cmd::bd_row_shift) & npu_write_cmd::bd_row_mask;
+            const uint32_t col = (run_addr >> npu_write_cmd::bd_col_shift) & npu_write_cmd::bd_col_mask;
+            for (size_t k = 0; k < run.size(); k++) write(row, col, (run_addr & 0xFFFFF) + 4 * (uint32_t)k, run[k]);
+        } else {
+            const size_t at = txn.size();
+            txn.insert(txn.end(), {(uint32_t)XAIE_IO_BLOCKWRITE, 0u, run_addr, (uint32_t)(4 + run.size()) * 4});
+            txn.insert(txn.end(), run.begin(), run.end());
+            elf.words.insert(elf.words.end(), txn.begin() + (ptrdiff_t)at, txn.end());
+            ops++;
+        }
+        run.clear();
+    }
 
     /// \brief one command's words into the stream and its ELF text
     template <typename Cmd>
     void put(Cmd& c) {
+        flush();
+        put_now(c);
+    }
+
+    template <typename Cmd>
+    void put_now(Cmd& c) {
         const size_t at = txn.size();
         c.to_npu(txn);
         elf.words.insert(elf.words.end(), txn.begin() + (ptrdiff_t)at, txn.end());

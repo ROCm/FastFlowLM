@@ -228,49 +228,53 @@ void rtm_rearm(Seq* seq, uint32_t m, uint32_t ymode, uint32_t xmode = RTM_X_KEEP
             seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], 63);
             seq->rtp_write(mt, MT_LOCK_BASE + MT_LOCK_STRIDE * MT_Y_LOCKS[i], MT_Y_LOCK_INIT[i]);
         }
-        if (has_x && xmode != RTM_X_KEEP) {
-            for (uint32_t bd : {MT_X_S2MM[0], MT_X_S2MM[1], MT_X_MM2S[0], MT_X_MM2S[1]}) {
-                const std::vector<uint32_t>& w = dq_bd_words(col, 1, bd_word(bd, 0));
-                seq->rtp_write(mt, bd_word(bd, 0), xmode == RTM_X_XB ? m * 72 : m * 128);
-                for (uint32_t k = 1; k < 8; k++)
-                    seq->rtp_write(mt, bd_word(bd, k), xmode == RTM_X_XB && k >= 2 && k <= 5 ? 0 : w[k]);
+        // the BDs: the switch's words but those the mode sets (any other mode's are put back).
+        // A writer that merges writes gets whole BDs, in BD order: a few BlockWrites per
+        // memtile; another the words that may differ (mask) only.
+        auto bd = [&](uint32_t id) {
+            const std::vector<uint32_t>& sw = dq_bd_words(col, 1, bd_word(id, 0));
+            assert(sw.size() == 8);
+            std::array<uint32_t, 8> w;
+            std::copy(sw.begin(), sw.end(), w.begin());
+            return w;
+        };
+        auto put = [&](uint32_t id, const std::array<uint32_t, 8>& w, uint32_t mask) {
+            if constexpr (requires { Seq::merges_writes; }) mask = 0xFF;
+            for (uint32_t k = 0; k < 8; k++)
+                if (mask >> k & 1) seq->rtp_write(mt, bd_word(id, k), w[k]);
+        };
+        if (has_x)
+            for (uint32_t id : {MT_X_S2MM[0], MT_X_S2MM[1], MT_X_MM2S[0], MT_X_MM2S[1]}) {
+                std::array<uint32_t, 8> w = bd(id);   // RTM_X_KEEP: bf16 x, as RTM_X_BF16
+                w[0] = xmode == RTM_X_XB ? m * 72 : m * 128;
+                if (xmode == RTM_X_XB) w[2] = w[3] = w[4] = w[5] = 0;
+                put(id, w, xmode == RTM_X_KEEP ? 0x01 : 0xFF);
             }
-        } else if (has_x) {
-            for (uint32_t bd : MT_X_S2MM) seq->rtp_write(mt, bd_word(bd, 0), m * 128);
-            for (uint32_t bd : MT_X_MM2S) seq->rtp_write(mt, bd_word(bd, 0), m * 128);
+        for (uint32_t id : MT_Y_S2MM) {
+            std::array<uint32_t, 8> w = bd(id);
+            if (yxb) {
+                w[0] = m * 9;
+                for (uint32_t k = 2; k <= 5; k++) w[k] = MT_Y_S2MM_XB[k - 2];
+            } else if (ymode == RTM_Y_RESTORE_XB) {
+                w[0] = m * 32;
+            } else {
+                w[0] = glu ? m * 16 : m * 32;
+                if (ymode != RTM_Y_PLAIN) w[4] = glu ? MT_Y_S2MM_D2_GLU : MT_Y_S2MM_D2_PLAIN;
+            }
+            put(id, w, yxb || ymode == RTM_Y_RESTORE_XB ? 0x3D : ymode != RTM_Y_PLAIN ? 0x11 : 0x01);
         }
-        if (yxb) {
-            for (uint32_t bd : MT_Y_S2MM) {
-                seq->rtp_write(mt, bd_word(bd, 0), m * 9);
-                for (uint32_t k = 2; k <= 5; k++) seq->rtp_write(mt, bd_word(bd, k), MT_Y_S2MM_XB[k - 2]);
+        for (uint32_t id : MT_Y_MM2S) {
+            std::array<uint32_t, 8> w = bd(id);
+            if (yxb) {
+                w[0] = m * 36;
+                w[2] = 144u << 17;
+                w[4] = ((m / 16) << 17) | 143u;
+            } else {
+                w[0] = glu ? m * 64 : m * 128;
+                if (glu || ymode == RTM_Y_RESTORE) w[2] = glu ? MT_Y_MM2S_D0_GLU : MT_Y_MM2S_D0_PLAIN;
+                w[4] = (m << 17) | 0x1F;
             }
-            for (uint32_t bd : MT_Y_MM2S) {
-                seq->rtp_write(mt, bd_word(bd, 0), m * 36);
-                seq->rtp_write(mt, bd_word(bd, 2), 144u << 17);
-                seq->rtp_write(mt, bd_word(bd, 4), ((m / 16) << 17) | 143u);
-            }
-        } else if (ymode == RTM_Y_RESTORE_XB) {
-            for (uint32_t bd : MT_Y_S2MM) {
-                const std::vector<uint32_t>& w = dq_bd_words(col, 1, bd_word(bd, 0));
-                seq->rtp_write(mt, bd_word(bd, 0), m * 32);
-                for (uint32_t k = 2; k <= 5; k++) seq->rtp_write(mt, bd_word(bd, k), w[k]);
-            }
-            for (uint32_t bd : MT_Y_MM2S) {
-                const std::vector<uint32_t>& w = dq_bd_words(col, 1, bd_word(bd, 0));
-                seq->rtp_write(mt, bd_word(bd, 0), m * 128);
-                seq->rtp_write(mt, bd_word(bd, 2), w[2]);
-                seq->rtp_write(mt, bd_word(bd, 4), (m << 17) | 0x1F);
-            }
-        } else {
-            for (uint32_t bd : MT_Y_S2MM) {
-                seq->rtp_write(mt, bd_word(bd, 0), glu ? m * 16 : m * 32);
-                if (ymode != RTM_Y_PLAIN) seq->rtp_write(mt, bd_word(bd, 4), glu ? MT_Y_S2MM_D2_GLU : MT_Y_S2MM_D2_PLAIN);
-            }
-            for (uint32_t bd : MT_Y_MM2S) {
-                seq->rtp_write(mt, bd_word(bd, 0), glu ? m * 64 : m * 128);
-                if (ymode != RTM_Y_PLAIN) seq->rtp_write(mt, bd_word(bd, 2), glu ? MT_Y_MM2S_D0_GLU : MT_Y_MM2S_D0_PLAIN);
-                seq->rtp_write(mt, bd_word(bd, 4), (m << 17) | 0x1F);
-            }
+            put(id, w, ymode != RTM_Y_PLAIN ? 0x15 : 0x11);
         }
         if (has_x) for (auto& c : MT_X_CH) { seq->rtp_write(mt, c.ctrl, 0); seq->rtp_write(mt, c.ctrl + 4, c.start_bd); }
         for (auto& c : MT_Y_CH) { seq->rtp_write(mt, c.ctrl, 0); seq->rtp_write(mt, c.ctrl + 4, c.start_bd); }
