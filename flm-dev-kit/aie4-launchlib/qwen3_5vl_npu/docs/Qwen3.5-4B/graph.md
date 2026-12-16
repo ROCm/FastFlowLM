@@ -288,15 +288,15 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
 - Family: qwen3.5
 - Tag: qwen3.5:4b
 - Library: libqwen3_5vl_npu_aie4.so (the base run's library; flm loads it on npu3 via flm_engine_create)
-- Model folder name (model_list name): Qwen3.5-4B-NPU3; images name: Qwen3.5-4B-dev04
+- Model folder name (model_list name): Qwen3.5-4B-NPU3; images name: Qwen3.5-4B-NPU3
 - Existing family in FastFlowLM: yes (`RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", ...)`; the base run
   added the aie4 library argument). Public header to match: `src/include/models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp`.
 - Sizes served by this one engine: 2B (base run) and 4B (this run), one library (request.md). The 2B must keep
   working: its op tests and `flm run qwen3.5:2b`, text and an image.
 - Per-size op packages: the std ops are the same for both sizes; the catalog ops built from a `config/<op>.toml`
   differ (mvm D / K_MAX, attn_fused / qk_norm_rope / attn_prefill heads, gdn_* D and heads, conv1d channels,
-  rms_gated heads). The engine keeps one images folder per size (2B: `Qwen3.5-2B-dev04` as now, 4B:
-  `Qwen3.5-4B-dev04`) and picks it from config.json (`hidden_size` 2048 -> 2B, 2560 -> 4B; anything
+  rms_gated heads). The engine keeps one images folder per size (2B: `Qwen3.5-2B-NPU3` as now, 4B:
+  `Qwen3.5-4B-NPU3`) and picks it from config.json (`hidden_size` 2048 -> 2B, 2560 -> 4B; anything
   else is refused). vision_mm and vision_attn are built at the same config for both sizes (merger fc2 N is a
   run-time argument), so the 4B folder may hold a copy of the 2B's vision programs; the engine stage chooses.
 - Model folder: as the 2B's: `config.json` flat (text_config keys at the top level, `flm_version` "1.0.3",

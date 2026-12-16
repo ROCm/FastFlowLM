@@ -55,7 +55,7 @@ constexpr int merge_rows = spatial_merge_size * spatial_merge_size;             
 // -- what differs: the size this translation unit is built for ------------------------
 #if QWEN3_5VL_SIZE == 2
 /// FLM's images folder name (images/<name> holds this size's op packages); the Makefile's IMAGES_2b.
-constexpr const char *images_name = "Qwen3.5-2B-dev04";
+constexpr const char *images_name = "Qwen3.5-2B-NPU3";
 constexpr int hidden_size = 2048;
 constexpr int num_hidden_layers = 24;
 constexpr int intermediate_size = 6144; // SwiGLU MLP (gate | up -> down) of every layer
@@ -65,7 +65,7 @@ namespace vision {
 constexpr int out_hidden_size = 2048;
 }
 #elif QWEN3_5VL_SIZE == 4
-constexpr const char *images_name = "Qwen3.5-4B-dev04"; // the Makefile's IMAGES_4b
+constexpr const char *images_name = "Qwen3.5-4B-NPU3"; // the Makefile's IMAGES_4b
 constexpr int hidden_size = 2560;
 constexpr int num_hidden_layers = 32;
 constexpr int intermediate_size = 9216;

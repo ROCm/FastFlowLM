@@ -22,7 +22,7 @@ of which about 3B run for each token.
 | vocab | 248320 |
 | vision | 27 ViT blocks (1152, 16 heads of 72, MLP 4304), 2 x 2 patch merger to D |
 | FLM model folder | Qwen3.6-35B-A3B-NPU3 |
-| images name | Qwen3.6-35B-A3B-dev04 |
+| images name | Qwen3.6-35B-A3B-NPU3 |
 
 The weights are one file, `model.q4nx`, in the model folder. The engine reads it
 itself (FastFlowLM's `Q4NX` object is not used).
@@ -65,7 +65,7 @@ Linux:
 cd flm-dev-kit/aie4-launchlib/qwen3_6_moe_npu
 make ops                 # the 18 op packages into ../build/qwen3_6_moe_npu/ops (AIECC_J=8 at most)
 make -j8 all             # ../build/lib/libqwen3_6_moe_npu_aie4.so
-make copy                # images into src/xclbins/images/Qwen3.6-35B-A3B-dev04
+make copy                # images into src/xclbins/images/Qwen3.6-35B-A3B-NPU3
 make install             # the .so into src/lib/xrt (and the images again)
 ```
 

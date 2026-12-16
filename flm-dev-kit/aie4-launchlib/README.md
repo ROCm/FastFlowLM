@@ -41,15 +41,15 @@ FastFlowLM's `src/include`, at the same path (`npu_utils/aie4/`, `q4nx/aie4/`,
 ## Names
 
 aie4 is the NPU generation, npu3 its device name in mlir-aie (`AIEDevice.npu3`) and
-flm's platform id. The images folders keep their `-dev04` names for now: the engines have
-them built in (`IMAGES_<size>` in `qwen3_5vl_npu/Makefile`, `kImagesName` in
-`qwen3_6_moe_npu/engine_ops.hpp`). The model folders (`src/model_list.json`'s npu3 `name`)
-are named after their Hugging Face repos instead. flm finds what it loads by these names:
+flm's platform id. The images folders and the model folders (`src/model_list.json`'s npu3
+`name`) share one name, `<Model>-NPU3`, after the Hugging Face repos. The engines have the
+images names built in (`IMAGES_<size>` in `qwen3_5vl_npu/Makefile`, `kImagesName` in
+`qwen3_6_moe_npu/engine_ops.hpp`). flm finds what it loads by these names:
 
 | What | Name flm uses |
 |---|---|
 | engine libraries | `qwen3_5vl_npu_aie4.dll` / `libqwen3_5vl_npu_aie4.so`, `qwen3_6_moe_npu_aie4.dll` / `libqwen3_6_moe_npu_aie4.so` (in `src/lib/xrt/`) |
-| images folders | `src/xclbins/images/Qwen3.5-2B-dev04/`, `Qwen3.5-4B-dev04/`, `Qwen3.6-35B-A3B-dev04/` |
+| images folders | `src/xclbins/images/Qwen3.5-2B-NPU3/`, `Qwen3.5-4B-NPU3/`, `Qwen3.6-35B-A3B-NPU3/` |
 | model folders | `Qwen3.5-2B-NPU3`, `Qwen3.5-4B-NPU3`, `Qwen3.6-35B-A3B-NPU3` (the FastFlowLM/<name> Hugging Face repos) |
 | model_list platform | `npu3` |
 
@@ -113,7 +113,7 @@ whose flm loads the aie4 engines (`src/common/AutoModel/builtin_backends.cpp`).
 
 | Target | What it does | Needs |
 |---|---|---|
-| `make copy` | builds the op packages of every config set into `../build/qwen3_5vl_npu/ops`, then copies each size's programs into `src/xclbins/images/Qwen3.5-{2B,4B}-dev04` | Linux + toolchain |
+| `make copy` | builds the op packages of every config set into `../build/qwen3_5vl_npu/ops`, then copies each size's programs into `src/xclbins/images/Qwen3.5-{2B,4B}-NPU3` | Linux + toolchain |
 | `make all` | the engine library, `../build/lib/` | the ops folder of `make copy` |
 | `make install` | `all`, then the library into `src/lib/xrt` and the images again | the ops folder |
 | `make images` | the images only, from an existing ops folder | the ops folder |
@@ -121,7 +121,7 @@ whose flm loads the aie4 engines (`src/common/AutoModel/builtin_backends.cpp`).
 | `make flm_test`, `make load_test` | the engine on the NPU (Linux) | a model folder (`MODEL_DIR`) |
 
 `qwen3_6_moe_npu/` has the same targets (no `load_test`, no sizes): its ops go to
-`../build/qwen3_6_moe_npu/ops`, its images to `src/xclbins/images/Qwen3.6-35B-A3B-dev04`.
+`../build/qwen3_6_moe_npu/ops`, its images to `src/xclbins/images/Qwen3.6-35B-A3B-NPU3`.
 
 The op headers and the images must come from the same `make copy`: a header that does
 not match its programs hangs the NPU or gives NaN.

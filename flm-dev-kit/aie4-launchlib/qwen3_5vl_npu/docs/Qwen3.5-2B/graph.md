@@ -284,7 +284,7 @@ Host = engine C++ on the CPU (fp32 math, bf16 out), as skel 8.3 allows.
 - Family: qwen3.5
 - Tag: qwen3.5:2b
 - Library: libqwen3_5vl_npu_aie4.so (flm loads it on npu3 via flm_engine_create)
-- Model folder name (model_list name): Qwen3.5-2B-NPU3; images name (IMAGES_NAME): Qwen3.5-2B-dev04
+- Model folder name (model_list name): Qwen3.5-2B-NPU3; images name (IMAGES_NAME): Qwen3.5-2B-NPU3
 - Existing family in FastFlowLM: yes (`RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5", ...)`, no aie4
   library argument yet: the integrate stage adds it). Public header to match:
   `src/include/models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp`.

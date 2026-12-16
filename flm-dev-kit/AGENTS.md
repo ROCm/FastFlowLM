@@ -55,7 +55,7 @@ flm-dev-kit/
                              (tools/sync_include.py --write after an edit).
                              Public mlir-aie + Peano wheels (MLIR_AIE_SETUP.md); no compiled
                              file in git: `make copy` builds the ops and copies the images into
-                             ../src/xclbins/images (folder names still end in -dev04).
+                             ../src/xclbins/images (folders named <Model>-NPU3, like the model folders).
 ```
 
 The aiebu libraries are not in the dev kit: XRT builds link FastFlowLM's `../src/lib/xrt/libaiebu.a`

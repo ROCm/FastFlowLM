@@ -14,7 +14,7 @@
 //   engine/qwen3_6_moe_context.hpp  the context length, checkpoints and saved states
 // The context is rounded to a power of 2 (4k..128k) and grown keeping the K/V
 // rows. The apps' packages (the array programs) are read at run time from
-// images/Qwen3.6-35B-A3B-dev04/ in FLM's share directory, found as FLM finds its
+// images/Qwen3.6-35B-A3B-NPU3/ in FLM's share directory, found as FLM finds its
 // xclbins (next to the executable, then ../share/flm, then $FLM_XCLBIN_PATH),
 // else next to this .so; $QWEN3_6_MOE_NPU_PACKAGE overrides them all.
 //
