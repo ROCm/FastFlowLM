@@ -642,6 +642,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_dflash_flash)
 
 list(APPEND FLM_ENGINE_LINK_LIBS
     gemma4_12b_npu
+    gemma4_moe_npu
     gpt_oss_npu
     whisper_npu
     gemma_embedding
