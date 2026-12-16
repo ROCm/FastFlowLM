@@ -21,7 +21,16 @@ inputs:
     required: false
     default: all
   families:
-    description: Comma-separated model families the change touches.
+    description: >
+      Comma-separated model families the change touches: the pr tier tests
+      every model in them.
+    required: false
+    default: ""
+  one-model-families:
+    description: >
+      Comma-separated families the change touches through their frontend
+      alone (detect-changes one-model-families): the pr tier tests one model
+      of each, not every model; a family also in families is tested in full.
     required: false
     default: ""
   models:
@@ -84,6 +93,12 @@ inputs:
       Comma-separated API test modules the change adds or edits (detect-changes
       api-modules): the api suite runs every case of theirs but the manual
       ones on the pr tier, whatever its tier, besides the tiered selection.
+    required: false
+    default: ""
+  part:
+    description: >
+      "chat" or "rest": run that part of the suites (npu_test run.py --part),
+      beside a job that runs the other. Empty runs them all.
     required: false
     default: ""
   panel:
@@ -200,7 +215,9 @@ runs:
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
         API_MODULES: ${{ inputs.api-modules }}
         FAMILIES_ONLY: ${{ inputs.families-only }}
+        ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
         PANEL: ${{ inputs.panel }}
+        PART: ${{ inputs.part }}
       run: |
         export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
         args=(--flm-bin "${FLM_BIN}" --label "${LABEL}" --tier "${TIER}" --suites "${SUITES}"
@@ -217,7 +234,9 @@ runs:
         [ "${CASE_TIERS}" = "off" ] && args+=(--case-tiers off)
         [ -n "${API_MODULES}" ] && args+=(--api-modules "${API_MODULES}")
         [ "${FAMILIES_ONLY}" = "true" ] && args+=(--families-only)
+        [ -n "${ONE_MODEL_FAMILIES}" ] && args+=(--one-model-families "${ONE_MODEL_FAMILIES}")
         [ -n "${PANEL}" ] && args+=(--panel "${PANEL}")
+        [ -n "${PART}" ] && args+=(--part "${PART}")
         run=(python3)
         if [ "${CLEAN_ENV}" = "true" ]; then
           keep=()
@@ -263,7 +282,9 @@ runs:
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
         API_MODULES: ${{ inputs.api-modules }}
         FAMILIES_ONLY: ${{ inputs.families-only }}
+        ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
         PANEL: ${{ inputs.panel }}
+        PART: ${{ inputs.part }}
       run: |
         if (-not $env:FLM_MODEL_PATH) {
           $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
@@ -291,7 +312,9 @@ runs:
         if ($env:CASE_TIERS -eq 'off') { $cmdArgs += '--case-tiers=off' }
         if ($env:API_MODULES) { $cmdArgs += "--api-modules=$env:API_MODULES" }
         if ($env:FAMILIES_ONLY -eq 'true') { $cmdArgs += '--families-only' }
+        if ($env:ONE_MODEL_FAMILIES) { $cmdArgs += "--one-model-families=$env:ONE_MODEL_FAMILIES" }
         if ($env:PANEL) { $cmdArgs += "--panel=$env:PANEL" }
+        if ($env:PART) { $cmdArgs += "--part=$env:PART" }
         if ($env:CLEAN_ENV -eq 'true') {
           $keep = @('Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'OS',
                     'TEMP', 'TMP', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'HOMEDRIVE', 'HOMEPATH',

@@ -382,6 +382,28 @@ class Selection(StageCase):
         self.assertEqual(code, 0, text)
         self.assertEqual((out["required"], out["hrx-required"]), ("", "qwen3:0.6b"))
 
+    def test_jobs_that_run_a_panel_get_no_unpicked_models(self):
+        """--panel: test jobs that run a panel on this pull request
+        (changes.py panel) load the panel's models only; the merge queue
+        loads the other staged engines."""
+        unpicked = {"qwen3": None}
+        no_suite_model = {k: {"pr": []} for k in st.SUITE_MODELS}
+        for panel, required in (("server", ""), ("http", ""), ("", "qwen3:0.6b")):
+            with self.subTest(panel=panel):
+                with mock.patch.dict(st.PR_CHAT, unpicked), mock.patch.dict(st.SUITE_MODELS, no_suite_model):
+                    code, text, out = self.stage("--panel", panel)
+                self.assertEqual(code, 0, text)
+                self.assertEqual((out["required"], out["hrx-required"]), (required, required))
+                if panel:
+                    self.assertIn(f"the test jobs run the {panel} panel and load its models only: the merge "
+                                  "queue loads the other staged engines", text)
+        # The new models and the staged kernels' models stay required.
+        with mock.patch.dict(st.PR_CHAT, unpicked), mock.patch.dict(st.SUITE_MODELS, no_suite_model):
+            code, text, out = self.stage("--panel", "server", "--new-models", "qwen3:0.6b")
+        self.assertEqual((code, out["required"], out["hrx-required"]), (0, "qwen3:0.6b", "qwen3:0.6b"))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.stage("--panel", "gpu")
+
     def test_pr_tier_models(self):
         def model(family, size):
             return {"details": {"family": family}, "size": size}
