@@ -3,7 +3,9 @@
 
 /// \file gemma4_moe_prefill.cpp
 /// \brief Batched prefill of Gemma 4 MoE, see gemma4_moe_prefill.hpp
+#include <cassert>
 #include <chrono>
+#include <future>
 #include <iostream>
 #include "gemma4_moe_prefill.hpp"
 
@@ -11,6 +13,13 @@ using namespace gemma4_moe_cpu;
 
 namespace {
 const bool time_prefill = std::getenv("GEMMA4_MOE_TIME_PREFILL") != nullptr;
+// GEMMA4_MOE_MM_HOST=1: every dequant_mm on the host instead (for comparisons)
+const bool mm_forced_host = std::getenv("GEMMA4_MOE_MM_HOST") != nullptr;
+// GEMMA4_MOE_MM_CHECK=1: every NPU dequant_mm also on the host, cosine printed (the
+// routed experts then go one at a time); 2: the host's result is carried forward
+const int mm_check = std::getenv("GEMMA4_MOE_MM_CHECK") ? std::atoi(std::getenv("GEMMA4_MOE_MM_CHECK")) : 0;
+// GEMMA4_MOE_BATCH_CHECK=1: every batched expert run checked against the host, cosine printed
+const bool batch_check = std::getenv("GEMMA4_MOE_BATCH_CHECK") != nullptr;
 using host_clock = std::chrono::steady_clock;
 
 /// \brief adds the time since `t` to `acc` and moves `t` on
@@ -19,6 +28,23 @@ void lap(double& acc, host_clock::time_point& t) {
     acc += std::chrono::duration<double, std::micro>(now - t).count();
     t = now;
 }
+
+/// \brief cosine of a and b over n elements, a with row stride lda and b with ldb
+///        (cols columns per row)
+double cosine(const bf16* a, size_t lda, const bf16* b, size_t ldb, size_t rows, size_t cols) {
+    double dot = 0, na = 0, nb = 0;
+    for (size_t r = 0; r < rows; r++) {
+        for (size_t c = 0; c < cols; c++) {
+            const double x = (double)a[r * lda + c], y = (double)b[r * ldb + c];
+            dot += x * y; na += x * x; nb += y * y;
+        }
+    }
+    return (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+}
+
+/// the batched experts' buffer sets, as overlay batch_buffer() indices: x (and the
+/// down output) 3, the GLU output 2
+enum { X_SET = 0, H_SET = 3, SETS = 5 };
 }  // namespace
 
 // =============================================================================
@@ -103,6 +129,11 @@ void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<g
                                          uint32_t MAX_L, const int* blk) {
     _reserve(L);
     std::fill(std::begin(stage_us), std::end(stage_us), 0.0);
+    if (overlay) {
+        overlay->seq_us = overlay->elf_us = overlay->run_us = 0.0;
+        overlay->sync_us = overlay->copy_us = overlay->mm_us = 0.0;
+    }
+    mm_on_npu = overlay && !mm_forced_host;
     const host_clock::time_point t0 = host_clock::now();
 
     for (uint32_t layer = 0; layer < desc.num_hidden_layers; layer++) {
@@ -113,18 +144,74 @@ void gemma4_moe_prefill_context::forward(bf16* x, int L, int pos0, std::vector<g
     if (time_prefill) {
         static const char* names[S_COUNT] = {"rms norm", "dequant_mm q|k|v, o", "q/k/v norm + rope + kv store",
                                              "attention", "dequant_mm dense", "router",
-                                             "dequant_mm experts", "glu + residual + gather"};
+                                             "dequant_mm experts", "glu + residual + gather",
+                                             "batched experts: gather", "batched experts: weighted sum"};
         const double total = std::chrono::duration<double, std::micro>(host_clock::now() - t0).count();
         std::cout << "[gemma4_moe prefill] " << L << " tokens at " << pos0 << ": " << total / 1000.0 << " ms ("
-                  << total / L / 1000.0 << " ms/token)" << std::endl;
+                  << total / L / 1000.0 << " ms/token), dequant_mm on " << (mm_on_npu ? "NPU" : "host") << std::endl;
         for (int s = 0; s < S_COUNT; s++) {
             std::cout << "    " << names[s] << ": " << stage_us[s] / 1000.0 << " ms" << std::endl;
+        }
+        if (overlay) {
+            std::cout << "    (of the experts: writing batched runs " << overlay->seq_us / 1000.0 << " ms, their ELF "
+                      << overlay->elf_us / 1000.0 << " ms, the runs " << overlay->run_us / 1000.0 << " ms)" << std::endl;
+            std::cout << "    (overlay: BO syncs " << overlay->sync_us / 1000.0 << " ms, copies " << overlay->copy_us / 1000.0
+                      << " ms, dequant_mm runs " << overlay->mm_us / 1000.0 << " ms)" << std::endl;
         }
     }
 }
 
-void gemma4_moe_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int L) {
-    dequant_mm(y, w, x, L);
+/// A routed expert's blocks alternate between two channel streams; the run walks
+/// them from the same start, so only the stride goes with it (channel_bytes).
+/// part_offset picks the expert's up|gate or down part inside each stream.
+size_t gemma4_moe_prefill_context::_w_offset(const q4k_matrix& w, const gemma4_moe_layer_buffers& buf) const {
+    const bool experts = w.kind == q4k_matrix::expert_channels;
+    return (size_t)(w.base - buf.proj->data()) + (experts ? w.part_offset : 0);
+}
+
+void gemma4_moe_prefill_context::_mm(bf16* y, const q4k_matrix& w, const bf16* x, int L, gemma4_moe_layer_buffers& buf) {
+    using overlay_t = gemma4_moe_prefill_overlay;
+    const int Dout = overlay_t::padded_rows(w.N);
+    if (!mm_on_npu || !overlay_t::fits(w.K, Dout) || w.N % 128 != 0) {
+        dequant_mm(y, w, x, L);
+        return;
+    }
+    const bool experts = w.kind == q4k_matrix::expert_channels;
+    overlay->dequant_mm(y, x, L, *buf.proj, _w_offset(w, buf), w.K, Dout, experts ? w.channel_bytes : 0, 0,
+                        Dout != w.N ? w.N : 0);
+
+    // GEMMA4_MOE_MM_CHECK=1: the same product on the host, reported per shape
+    if (mm_check) {
+        std::vector<bf16> ref((size_t)L * w.N);
+        dequant_mm(ref.data(), w, x, L);
+        const double cos = cosine(y, w.N, ref.data(), w.N, L, w.N);
+        std::cout << "[gemma4_moe mm] L " << L << ", " << w.K << " -> " << w.N << ", w_offset " << _w_offset(w, buf)
+                  << ": cos " << cos << (cos > 0.99 ? "  OK" : "  BAD") << std::endl;
+        if (mm_check > 1) memcpy(y, ref.data(), ref.size() * sizeof(bf16));
+    }
+}
+
+void gemma4_moe_prefill_context::_mm_glu(bf16* h, const q4k_matrix& w, const bf16* x, int L, int piece,
+                                         gemma4_moe_layer_buffers& buf) {
+    using overlay_t = gemma4_moe_prefill_overlay;
+    const int width = w.N / 2;
+    if (!mm_on_npu || !overlay_t::fits(w.K, w.N)) {
+        dequant_mm(fused.data(), w, x, L);
+        gelu_glu(h, fused.data(), L, width, piece);
+        return;
+    }
+    const bool experts = w.kind == q4k_matrix::expert_channels;
+    overlay->dequant_mm(h, x, L, *buf.proj, _w_offset(w, buf), w.K, w.N, experts ? w.channel_bytes : 0, piece);
+
+    if (mm_check) {
+        dequant_mm(fused.data(), w, x, L);
+        std::vector<bf16> ref((size_t)L * width);
+        gelu_glu(ref.data(), fused.data(), L, width, piece);
+        const double cos = cosine(h, width, ref.data(), width, L, width);
+        std::cout << "[gemma4_moe mm] L " << L << ", " << w.K << " -> " << w.N << " + gelu glu " << piece << ", w_offset "
+                  << _w_offset(w, buf) << ": cos " << cos << (cos > 0.99 ? "  OK" : "  BAD") << std::endl;
+        if (mm_check > 1) memcpy(h, ref.data(), ref.size() * sizeof(bf16));
+    }
 }
 
 void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int pos0, gemma4_moe_layer_buffers& buf,
@@ -141,7 +228,7 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     lap(stage_us[S_NORM], t);
 
     const q4k_matrix w_qkv = qkv(layer, *buf.proj);
-    _mm(qkv_out.data(), w_qkv, xn.data(), L);
+    _mm(qkv_out.data(), w_qkv, xn.data(), L, buf);
     lap(stage_us[S_MM_ATTN], t);
 
     // rope/rms buffer: [cos DH/2 | sin DH/2 | q_norm DH | k_norm DH]
@@ -183,7 +270,7 @@ void gemma4_moe_prefill_context::_attention_block(int layer, bf16* x, int L, int
     }
     lap(stage_us[S_ROPE_KV], t);
 
-    _mm(proj_out.data(), o(layer, *buf.proj), attn_out.data(), L);
+    _mm(proj_out.data(), o(layer, *buf.proj), attn_out.data(), L, buf);
     lap(stage_us[S_MM_ATTN], t);
     // h1 = h + post_attention_layernorm(o), into x
     rms_norm(xn.data(), D, proj_out.data(), desc.D_PAD, norms + 1 * (size_t)D, L, D, desc.rms_norm_eps);
@@ -200,11 +287,9 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
     // dense MLP: pre_feedforward_layernorm, then post_feedforward_layernorm_1 into dense_n
     rms_norm(xn.data(), D, x, D, norms + 3 * (size_t)D, L, D, eps);
     lap(stage_us[S_NORM], t);
-    _mm(fused.data(), up_gate(layer, *buf.proj), xn.data(), L);
+    _mm_glu(hid.data(), up_gate(layer, *buf.proj), xn.data(), L, gemma4_moe_desc::UP_GATE_ROWS_PER_ROUND, buf);
     lap(stage_us[S_MM_DENSE], t);
-    gelu_glu(hid.data(), fused.data(), L, desc.dense_size, gemma4_moe_desc::UP_GATE_ROWS_PER_ROUND);
-    lap(stage_us[S_GLU_ADD], t);
-    _mm(proj_out.data(), down(layer, *buf.proj), hid.data(), L);
+    _mm(proj_out.data(), down(layer, *buf.proj), hid.data(), L, buf);
     lap(stage_us[S_MM_DENSE], t);
     rms_norm(dense_n.data(), D, proj_out.data(), desc.D_PAD, norms + 4 * (size_t)D, L, D, eps);
     lap(stage_us[S_NORM], t);
@@ -216,33 +301,36 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
     std::fill(moe_sum.begin(), moe_sum.begin() + (size_t)L * D, 0.0f);
     lap(stage_us[S_ROUTER], t);
 
-    // each expert on its own tokens, gathered into a dense block, then scattered back
-    // with its weight into the fp32 sum
-    std::vector<bf16> xe, fe, he, ye;
-    for (const expert_task& task : tasks) {
-        const int n = (int)task.tokens.size();
-        xe.resize((size_t)n * D);
-        fe.resize((size_t)n * 2 * W);
-        he.resize((size_t)n * W);
-        ye.resize((size_t)n * D);
-        for (int i = 0; i < n; i++) {
-            memcpy(xe.data() + (size_t)i * D, xn.data() + (size_t)task.tokens[i] * D, D * sizeof(bf16));
+    if (mm_on_npu && !mm_check) {
+        _moe_batched(layer, L, tasks, buf);   // times its own stages
+        t = host_clock::now();
+    } else {
+        // each expert on its own tokens, gathered into a dense block, then scattered back
+        // with its weight into the fp32 sum
+        std::vector<bf16> xe, he, ye;
+        for (const expert_task& task : tasks) {
+            const int n = (int)task.tokens.size();
+            xe.resize((size_t)n * D);
+            he.resize((size_t)n * W);
+            ye.resize((size_t)n * D);
+            for (int i = 0; i < n; i++) {
+                memcpy(xe.data() + (size_t)i * D, xn.data() + (size_t)task.tokens[i] * D, D * sizeof(bf16));
+            }
+            lap(stage_us[S_GLU_ADD], t);
+            _mm_glu(he.data(), expert_up_gate(layer, task.expert, *buf.proj), xe.data(), n,
+                    gemma4_moe_desc::EXPERT_ROWS_PER_ROUND, buf);
+            lap(stage_us[S_MM_EXPERT], t);
+            _mm(ye.data(), expert_down(layer, task.expert, *buf.proj), he.data(), n, buf);
+            lap(stage_us[S_MM_EXPERT], t);
+            // a token appears once per expert, so rows never collide inside one task
+            #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
+            for (int i = 0; i < n; i++) {
+                float* acc = moe_sum.data() + (size_t)task.tokens[i] * D;
+                const bf16* y = ye.data() + (size_t)i * D;
+                for (int d = 0; d < D; d++) acc[d] += task.weights[i] * (float)y[d];
+            }
+            lap(stage_us[S_GLU_ADD], t);
         }
-        lap(stage_us[S_GLU_ADD], t);
-        _mm(fe.data(), expert_up_gate(layer, task.expert, *buf.proj), xe.data(), n);
-        lap(stage_us[S_MM_EXPERT], t);
-        gelu_glu(he.data(), fe.data(), n, W, gemma4_moe_desc::EXPERT_ROWS_PER_ROUND);
-        lap(stage_us[S_GLU_ADD], t);
-        _mm(ye.data(), expert_down(layer, task.expert, *buf.proj), he.data(), n);
-        lap(stage_us[S_MM_EXPERT], t);
-        // a token appears once per expert, so rows never collide inside one task
-        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
-        for (int i = 0; i < n; i++) {
-            float* acc = moe_sum.data() + (size_t)task.tokens[i] * D;
-            const bf16* y = ye.data() + (size_t)i * D;
-            for (int d = 0; d < D; d++) acc[d] += task.weights[i] * (float)y[d];
-        }
-        lap(stage_us[S_GLU_ADD], t);
     }
 
     // h = (h1 + post_feedforward_layernorm(dense_n + post_feedforward_layernorm_2(moe))) * layer_scalar
@@ -265,4 +353,248 @@ void gemma4_moe_prefill_context::_ffn(int layer, bf16* x, int L, gemma4_moe_laye
         }
     }
     lap(stage_us[S_GLU_ADD], t);
+}
+
+void gemma4_moe_prefill_context::_moe_batched(int layer, int L, const std::vector<expert_task>& tasks,
+                                              gemma4_moe_layer_buffers& buf) {
+    using overlay_t = gemma4_moe_prefill_overlay;
+    const int D = desc.D, W = desc.expert_size;
+    // a routed expert's down has D rows; the overlay runs it with D rounded up to 512
+    // (the extra outputs read earlier rows again), so its output rows are DY apart
+    const int DY = overlay_t::padded_rows(D);
+    const int piece = gemma4_moe_desc::EXPERT_ROWS_PER_ROUND;
+    host_clock::time_point t = host_clock::now();
+
+    // One job per routed expert, in task order. Each job owns overlay_t::dq_rows(n) rows
+    // of the batch buffers; its padding rows hold whatever was there (their outputs
+    // are never read).
+    struct job_t {
+        int task;          // index into tasks
+        int n;             // its tokens
+        int row;           // first row in the batch buffers
+        q4k_matrix ug, dn;
+    };
+    std::vector<job_t> jobs;
+    for (int k = 0; k < (int)tasks.size(); k++) {
+        jobs.push_back({k, (int)tasks[k].tokens.size(), 0, expert_up_gate(layer, tasks[k].expert, *buf.proj),
+                        expert_down(layer, tasks[k].expert, *buf.proj)});
+    }
+    if (jobs.empty()) return;
+
+    // each token's rows, in task order: the order the per-expert path adds them in
+    std::vector<int> first(L + 1, 0), at(L);
+    for (const expert_task& task : tasks)
+        for (int tok : task.tokens) first[tok + 1]++;
+    for (int l = 0; l < L; l++) first[l + 1] += first[l];
+    std::vector<std::pair<int, int>> entry(first[L]);   // (job, row within the job)
+    std::copy(first.begin(), first.end() - 1, at.begin());
+    for (int j = 0; j < (int)jobs.size(); j++) {
+        const expert_task& task = tasks[jobs[j].task];
+        for (int i = 0; i < (int)task.tokens.size(); i++) entry[at[task.tokens[i]]++] = {j, i};
+    }
+    std::copy(first.begin(), first.end() - 1, at.begin());   // now each token's next entry
+    lap(stage_us[S_GATHER], t);
+
+    // Jobs go in about batch_groups groups of equal rows, consecutive in task order
+    // (so every token still adds its experts in the same order), pipelined: while
+    // the NPU runs one group's projection, the host works on another group.
+    //   NPU:  U0 U1 D0 U2 D1 .. U(G-1) D(G-2) D(G-1)     (U: up_gate + GLU, D: down)
+    //   host: during D(g) scatter(g-1), then gather(g+2)
+    // x (and the down output) has 3 buffer sets (g % 3), the GLU output 2 (g % 2):
+    // no run touches a buffer the host is using.
+    struct group_t {
+        int j0, j1, rows;
+        std::vector<std::pair<int, int>> rows_of;   // (job, row within the job) per real row
+        std::vector<overlay_t::dq_job> ug, dn;
+    };
+    std::vector<group_t> groups;
+    {
+        int total = 0;
+        for (const job_t& job : jobs) total += overlay_t::dq_rows(job.n);
+        const int target = (total + batch_groups - 1) / std::max(1, batch_groups);
+        for (int j0 = 0; j0 < (int)jobs.size();) {
+            group_t g{j0, j0, 0, {}, {}, {}};
+            while (g.j1 < (int)jobs.size() && (g.j1 == j0 || g.rows < target)) {
+                const int j = g.j1++;
+                job_t& job = jobs[j];
+                job.row = g.rows;
+                g.ug.push_back({g.rows, job.n, _w_offset(job.ug, buf), job.ug.channel_bytes, piece, 0});
+                g.dn.push_back({g.rows, job.n, _w_offset(job.dn, buf), job.dn.channel_bytes, 0, D});
+                for (int i = 0; i < job.n; i++) g.rows_of.push_back({j, i});
+                g.rows += overlay_t::dq_rows(job.n);
+            }
+            j0 = g.j1;
+            groups.push_back(std::move(g));
+        }
+    }
+    const int G = (int)groups.size();
+
+    // buffers: grown here, before any run uses them
+    std::vector<buffer<bf16>*> xs(G), hs(G);
+    {
+        size_t need[SETS] = {};
+        for (int g = 0; g < G; g++) {
+            const size_t rows = groups[g].rows;
+            need[X_SET + g % 3] = std::max(need[X_SET + g % 3], rows * DY);
+            need[H_SET + g % 2] = std::max(need[H_SET + g % 2], rows * W);
+        }
+        for (int i = 0; i < SETS; i++)
+            if (need[i]) overlay->batch_buffer(i, need[i]);
+        for (int g = 0; g < G; g++) {
+            xs[g] = &overlay->batch_buffer(X_SET + g % 3, 0);
+            hs[g] = &overlay->batch_buffer(H_SET + g % 2, 0);
+        }
+    }
+
+    // every run (U(g): slot 2g, D(g): 2g + 1) is written on one thread, in NPU order,
+    // from the start; each run waits for its own
+    overlay->batch_slots(2 * G);
+    std::vector<int> order{0};
+    for (int g = 0; g < G; g++) {
+        if (g + 1 < G) order.push_back(2 * (g + 1));
+        order.push_back(2 * g + 1);
+    }
+    std::vector<std::promise<void>> prepared(2 * G);
+    std::vector<std::shared_future<void>> ready;
+    for (std::promise<void>& p : prepared) ready.push_back(p.get_future().share());
+    const int first_op = overlay->current_op();
+    std::future<void> writer = std::async(std::launch::async, [&] {
+        for (size_t k = 0; k < order.size(); k++) {
+            const int id = order[k];
+            try {
+                const group_t& gr = groups[id / 2];
+                if (id % 2 == 0) {
+                    overlay->prepare_batch(id, gr.ug, D, 2 * W, id == 0 ? first_op : overlay_t::after(overlay_t::OP_DQ),
+                                           true);
+                } else {
+                    overlay->prepare_batch(id, gr.dn, W, DY, overlay_t::after(overlay_t::OP_DQ));
+                }
+                prepared[id].set_value();
+            } catch (...) {
+                for (; k < order.size(); k++) prepared[order[k]].set_exception(std::current_exception());
+                return;
+            }
+        }
+    });
+
+    // Syncs: x is flushed by gather and the down output invalidated by scatter, on
+    // this thread while the NPU runs another projection; the hidden rows are the
+    // NPU's alone (fused GLU), so they are never synced.
+    std::future<void> npu;   // the run in flight
+    auto launch = [&](int id, buffer<bf16>* y, buffer<bf16>* x) {
+        npu = std::async(std::launch::async, [&, id, y, x] {
+            ready[id].get();
+            overlay->run_batch(id, *y, *x, *buf.proj, overlay_t::SYNC_NONE);
+        });
+    };
+    auto wait_npu = [&] {
+        npu.get();
+        lap(stage_us[S_MM_EXPERT], t);
+    };
+
+    // gather: each real row is its token's normed input. Streaming stores: the host
+    // never reads these rows back, and the flush then finds no dirty line
+    assert((D * sizeof(bf16)) % 64 == 0);
+    auto gather = [&](int g) {
+        const group_t& gr = groups[g];
+        bf16* xd = xs[g]->data();
+        assert(reinterpret_cast<uintptr_t>(xd) % 64 == 0);
+        const int n = (int)gr.rows_of.size();
+        #pragma omp parallel num_threads(prefill_threads())
+        {
+            #pragma omp for schedule(static)
+            for (int r = 0; r < n; r++) {
+                const job_t& job = jobs[gr.rows_of[r].first];
+                const int i = gr.rows_of[r].second;
+                const int tok = tasks[job.task].tokens[i];
+                const __m512i* src = reinterpret_cast<const __m512i*>(xn.data() + (size_t)tok * D);
+                __m512i* dst = reinterpret_cast<__m512i*>(xd + (size_t)(job.row + i) * D);
+                for (size_t k = 0; k < D * sizeof(bf16) / 64; k++) _mm512_stream_si512(dst + k, _mm512_loadu_si512(src + k));
+            }
+            _mm_sfence();
+        }
+        xs[g]->sync_to_device((size_t)gr.rows * D);
+        lap(stage_us[S_GATHER], t);
+    };
+    // scatter: the token's rows of this group, weighted, in task order
+    auto scatter = [&](int g) {
+        const group_t& gr = groups[g];
+        xs[g]->sync_from_device((size_t)gr.rows * DY);
+        const bf16* yd = xs[g]->data();
+        #pragma omp parallel for num_threads(prefill_threads()) schedule(static)
+        for (int l = 0; l < L; l++) {
+            float* acc = moe_sum.data() + (size_t)l * D;
+            for (; at[l] < first[l + 1] && entry[at[l]].first < gr.j1; at[l]++) {
+                const job_t& job = jobs[entry[at[l]].first];
+                const int i = entry[at[l]].second;
+                const __m512 w = _mm512_set1_ps(tasks[job.task].weights[i]);
+                const bf16* y = yd + (size_t)(job.row + i) * DY;
+                for (int d = 0; d < D; d += 16)
+                    _mm512_storeu_ps(acc + d, _mm512_fmadd_ps(w, load_bfloat16_to_m512(y + d), _mm512_loadu_ps(acc + d)));
+            }
+        }
+        lap(stage_us[S_SCATTER], t);
+    };
+    // GEMMA4_MOE_BATCH_CHECK=1: a finished run against the host (dequant_mm, gelu_glu)
+    // on the same inputs, cosine per group; U(g) while xs[g] is still its input, D(g)
+    // while hs[g] still is
+    auto check = [&](int g, bool up) {
+        if (!batch_check) return;
+        const group_t& gr = groups[g];
+        for (buffer<bf16>* b : {xs[g], hs[g]})   // the runs leave them unsynced
+            b->sync_from_device();
+        double dot = 0, na = 0, nb = 0;
+        std::vector<bf16> ref, f;
+        for (int j = gr.j0; j < gr.j1; j++) {
+            const job_t& job = jobs[j];
+            const size_t n = job.n;
+            const bf16* got;
+            size_t cols, ld;
+            if (up) {
+                f.resize(n * 2 * W);
+                dequant_mm(f.data(), job.ug, xs[g]->data() + (size_t)job.row * D, job.n);
+                ref.resize(n * W);
+                gelu_glu(ref.data(), f.data(), job.n, W, piece);
+                cols = ld = W;
+                got = hs[g]->data() + (size_t)job.row * W;
+            } else {
+                ref.resize(n * D);
+                dequant_mm(ref.data(), job.dn, hs[g]->data() + (size_t)job.row * W, job.n);
+                cols = D;
+                ld = DY;
+                got = xs[g]->data() + (size_t)job.row * DY;
+            }
+            for (size_t r = 0; r < n; r++) {
+                for (size_t c = 0; c < cols; c++) {
+                    const double a = (double)got[r * ld + c], b = (double)ref[r * cols + c];
+                    dot += a * b; na += a * a; nb += b * b;
+                }
+            }
+        }
+        const double cos = (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+        std::cout << "[gemma4_moe batch] layer " << layer << " group " << g << (up ? " up_gate+glu" : " down") << ", "
+                  << gr.j1 - gr.j0 << " matrices, " << gr.rows << " rows: cos " << cos << (cos > 0.99 ? "  OK" : "  BAD")
+                  << std::endl;
+        t = host_clock::now();
+    };
+
+    gather(0);
+    launch(0, hs[0], xs[0]);
+    if (G > 1) gather(1);
+    wait_npu();
+    check(0, true);
+    for (int g = 0; g < G; g++) {
+        if (g + 1 < G) launch(2 * (g + 1), hs[g + 1], xs[g + 1]);
+        if (g + 1 < G) {
+            wait_npu();
+            check(g + 1, true);
+        }
+        launch(2 * g + 1, xs[g], hs[g]);   // down into the x buffer, which up_gate is done with
+        if (g >= 1) scatter(g - 1);
+        if (g + 2 < G) gather(g + 2);
+        wait_npu();
+        check(g, false);
+    }
+    scatter(G - 1);
+    writer.get();
 }

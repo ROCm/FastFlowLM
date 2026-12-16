@@ -61,6 +61,9 @@ gemma4_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager *npu_instance, g
     lm_head_app_manager = npu->register_xclbin(utils::path_join(config.exec_path, "xclbins", config.model_name, "lm_head.xclbin"));
     this->lm_head = lm_head_app_manager->create_app();
 
+    this->prefill_overlay = std::make_unique<gemma4_moe_prefill_overlay>(
+        npu, utils::path_join(config.exec_path, "xclbins", config.model_name, "prefill_overlay.xclbin"));
+
     proj_weights.resize(num_hidden_layers);
     rms_weights.resize(num_hidden_layers);
     rope_rms_weights.resize(num_hidden_layers);
@@ -235,7 +238,10 @@ buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void*
 
     if (!this->prefill_ctx){
         this->prefill_ctx = std::make_unique<gemma4_moe_prefill_context>(desc);
+        this->prefill_ctx->set_overlay(this->prefill_overlay.get());
     }
+    // decode ran on the layer xclbin since the last prefill: the overlay configures the array again
+    this->prefill_overlay->invalidate();
     std::vector<gemma4_moe_layer_buffers> layers(num_hidden_layers);
     for (int i = 0; i < num_hidden_layers; i++){
         layers[i] = {&this->proj_weights[i], &this->rms_weights[i], &this->rope_rms_weights[i],

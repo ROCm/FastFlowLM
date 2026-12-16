@@ -13,6 +13,10 @@
 ///         h = (h1 + post_ff_norm(dense + moe)) * layer_scalar
 ///       The K/V rows go into the decode cache after the layer's attention (a sliding
 ///       layer keeps a ring; see gemma4_moe_cpu::kv_source).
+///
+///       Every dequant_mm runs on the prefill overlay (gemma4_moe_prefill_overlay), the
+///       GLUs fused into their up_gate runs, the routed experts of a layer batched into
+///       a few runs (_moe_batched). GEMMA4_MOE_MM_HOST=1 puts them back on the host.
 #pragma once
 #include <memory>
 #include <string>
@@ -20,6 +24,7 @@
 #include "gemma4_moe_npu_def.hpp"
 #include "gemma4_moe_prefill_ops.hpp"
 #include "gemma4_moe_cpu_functions.hpp"
+#include "gemma4_moe_prefill_overlay.hpp"
 
 /// \brief the decode buffers of one layer, which the prefill reads (weights) and
 ///        writes (KV cache) in place
@@ -35,6 +40,9 @@ struct gemma4_moe_layer_buffers {
 class gemma4_moe_prefill_context {
 public:
     explicit gemma4_moe_prefill_context(gemma4_moe_desc& desc) : desc(desc) {}
+
+    /// \brief the prefill overlay the dequant_mm calls run on (nullptr: all on the host)
+    void set_overlay(gemma4_moe_prefill_overlay* ovl) { overlay = ovl; }
 
     /// \brief L tokens at positions pos0 .. pos0 + L - 1 through every layer
     /// \param x in: the embeddings [L][D]; out: the last layer's output [L][D]
@@ -54,8 +62,22 @@ public:
 
 private:
     gemma4_moe_desc& desc;
+    gemma4_moe_prefill_overlay* overlay = nullptr;
+    bool mm_on_npu = false;     // this forward()'s dequant_mm calls run on the overlay
 
-    void _mm(bf16* y, const gemma4_moe_cpu::q4k_matrix& w, const bf16* x, int L);
+    /// \brief y[L][w.N] = x[L][w.K] W^T, on the overlay when it can take it
+    /// \note The overlay reads the weights straight from `buf.proj` at the view's
+    ///       byte offset: the decode and prefill kernels take the same block order.
+    ///       A W whose rows are not a multiple of 512 (a routed expert's down) runs
+    ///       with Dout rounded up; the extra outputs are dropped.
+    void _mm(bf16* y, const gemma4_moe_cpu::q4k_matrix& w, const bf16* x, int L, gemma4_moe_layer_buffers& buf);
+    /// \brief hid[L][w.N / 2] = gelu_tanh(gate) * up of x W^T, W's up and gate rows
+    ///        interleaved in pieces of `piece` rows: on the overlay the GLU is fused into
+    ///        the run, on the host through `fused`
+    void _mm_glu(bf16* hid, const gemma4_moe_cpu::q4k_matrix& w, const bf16* x, int L, int piece,
+                 gemma4_moe_layer_buffers& buf);
+    /// \brief where a weight view starts in the layer's projection buffer
+    size_t _w_offset(const gemma4_moe_cpu::q4k_matrix& w, const gemma4_moe_layer_buffers& buf) const;
 
     // scratch, grown to the largest chunk seen
     int capacity = 0;
@@ -65,8 +87,19 @@ private:
 
     void _attention_block(int layer, bf16* x, int L, int pos0, gemma4_moe_layer_buffers& buf, uint32_t MAX_L, const int* blk);
     void _ffn(int layer, bf16* x, int L, gemma4_moe_layer_buffers& buf);
+    /// \brief moe_sum += every routed expert, a group of experts in one overlay run per
+    ///        projection (the GLU fused into the up_gate run), pipelined against the
+    ///        host's gather / weighted sum of the other groups
+    /// \note moe_sum must be zero on entry; each token adds its experts in task order,
+    ///       as the per-expert path does
+    void _moe_batched(int layer, int L, const std::vector<gemma4_moe_cpu::expert_task>& tasks,
+                      gemma4_moe_layer_buffers& buf);
+    /// \brief groups a layer's experts are split into, pipelined against each other
+    ///        (GEMMA4_MOE_BATCH_GROUPS)
+    int batch_groups = std::max(1, std::getenv("GEMMA4_MOE_BATCH_GROUPS") ? std::atoi(std::getenv("GEMMA4_MOE_BATCH_GROUPS")) : 2);
 
     // GEMMA4_MOE_TIME_PREFILL=1: time per stage, summed over a forward() and printed at its end
-    enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_DENSE, S_ROUTER, S_MM_EXPERT, S_GLU_ADD, S_COUNT };
+    enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_DENSE, S_ROUTER, S_MM_EXPERT, S_GLU_ADD,
+                   S_GATHER, S_SCATTER, S_COUNT };
     double stage_us[S_COUNT] = {};
 };
