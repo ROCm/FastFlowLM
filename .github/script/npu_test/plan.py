@@ -12,7 +12,9 @@ separate sweep of every model on a pull request: one model per engine family
 exercises the engine, and the families a change touches run in full. A
 change to a family's frontend alone (changes.py one_model_families) runs one
 model of it: every model goes through the same frontend code, and what tells
-them apart (weights, shapes, kernels) is the engine's and the catalog's.
+them apart (weights, shapes, kernels) is the engine's and the catalog's. The
+draft families (API_EVERY_TOUCHED_MODEL) still run in full: their frontend
+serves two kinds of drafter, and one model would test one kind.
 
 A GPU backend run (--backend) tests that backend's models instead: one per
 family on the install and pr tiers (PR_GPU; some families only when the
@@ -272,8 +274,16 @@ PANELS = {
 # is too large; gpt-oss and deepseek-r1 take the runner down in the api suite),
 # so a qwen3 engine change runs api on qwen3:0.6b only. Families here add every
 # model instead: each pairs its target with a draft of its own, and speculative
-# decoding is where that contract broke before (#1252, #1347). A change to
-# their frontend alone (--one-model-families) adds one, as in every suite.
+# decoding is where that contract broke before (#1252, #1347).
+#
+# They are also the draft families that stay in full when only their frontend
+# changed (--one-model-families moves them to --families): one frontend
+# (Gemma4e_DFlash, Gemma4e_DFlash_Flash in modeling_gemma4e_dflash.cpp) serves
+# two kinds of drafter, an MTP assistant (a package with mtp_weight.q4nx,
+# load_mtp_assistant) and a DFlash draft (load_draft), and each family has a
+# model of each kind. One model, the smallest, would be the MTP one, and a
+# break on the DFlash side would pass its own pull request. changes.py's
+# TWO_DRAFTER_FAMILIES holds the same families, so its outputs say so too.
 API_EVERY_TOUCHED_MODEL = {"gemma4e-dflash", "gemma4e-dflash-flash"}
 
 INSTALL_CHAT = ["qwen3:0.6b"]
@@ -362,12 +372,15 @@ class Plan:
             raise ValueError(f"unknown GPU backend {backend!r}")
         self.catalog = catalog
         self.tier = tier
-        self.families = set(families)
         # --one-model-families (changes.py one_model_families, pull requests
         # only): families the change touches through their frontend alone.
         # The pr tier tests one model of each (_pick) in every suite their
-        # models run, not every model; one in --families too runs in full.
-        self.one_model_families = set(one_model_families or ()) - self.families
+        # models run, not every model; one in --families too runs in full,
+        # and so does a draft family (API_EVERY_TOUCHED_MODEL), whose one
+        # frontend serves two kinds of drafter that one model cannot cover.
+        one_model = set(one_model_families or ())
+        self.families = set(families) | (one_model & API_EVERY_TOUCHED_MODEL)
+        self.one_model_families = one_model - self.families
         self.only_models = only_models
         self.backend = backend  # empty: the NPU backends
         # Models the change adds (changes.py new_models), or for a GPU backend
@@ -454,8 +467,7 @@ class Plan:
         """The pr tier's api models for the touched chat families: one per
         family (PR_CHAT's pick, else its smallest model this backend runs;
         none when PR_CHAT maps it to None), every model of an
-        API_EVERY_TOUCHED_MODEL family touched in full and one of one
-        touched through its frontend alone."""
+        API_EVERY_TOUCHED_MODEL family (always in full: see there)."""
         out = []
         for family in sorted(self.touched_families):
             members = [m for m in self.catalog.values()
@@ -463,7 +475,7 @@ class Plan:
             if not members:
                 continue
             if family in API_EVERY_TOUCHED_MODEL:
-                out += [m.id for m in members] if family in self.families else [self._pick(family, members)]
+                out += [m.id for m in members]
                 continue
             if family in PR_CHAT and PR_CHAT[family] is None:
                 # PR_CHAT leaves it out on purpose (another family's pick

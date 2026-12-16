@@ -25,8 +25,10 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              model: the pr tier tests one model of each (npu_test plan.py:
              PR_CHAT's pick, else the family's smallest, in each suite its
              models run), not every model. A family the change also reaches
-             another way is in families alone, tested in full. Empty on every
-             other event
+             another way is in families alone, tested in full, and so is a
+             draft family whose frontend serves two kinds of drafter
+             (TWO_DRAFTER_FAMILIES: one model would test one kind). Empty on
+             every other event
   asr_full   true when speech-recognition code changed, so the pr tier runs
              the whole ASR evaluation set
   suites     "all", or the comma-separated npu_test suites the change can
@@ -996,12 +998,17 @@ CORE_FAMILIES = {
     "qwen36": ("qwen3.6-moe",),
 }
 
-# Frontend sources that hold more than their engine's frontend:
-# modeling_gemma4e_dflash.cpp also implements Gemma4e_DFlash_Flash, and both
-# run its _speculative_loop.
+# Frontend sources whose families are not those of the engine of their name
+# (ENGINES): modeling_gemma4e_dflash.cpp also implements Gemma4e_DFlash_Flash,
+# and both run its _speculative_loop; modeling_qwen3_reranker is the
+# qwen3_rerank engine's; modeling_lfm3 serves lfm3 and lfm3-dspark
+# (builtin_frontends.cpp) but not d1, which the lfm3 engine library also
+# serves: d1 loads through AutoDecisionModel/d1_decision_model.cpp and d1_npu,
+# never through LFM3.
 FRONTEND_FAMILIES = {
     "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
     "qwen3_reranker": ("qwen3-reranker",),
+    "lfm3": ("lfm3", "lfm3-dspark"),
 }
 
 # A family's frontend (src/{common,include}/AutoModel/modeling_<name>.{cpp,hpp}
@@ -1015,8 +1022,22 @@ FRONTEND_FAMILIES = {
 # run the same frontend code over other weights. A frontend can still branch
 # on its model (a size, a draft package): the merge queue and the push to
 # main test every model of those families, the nightly every model, and they
-# are the net for that.
+# are the net for that, bar TWO_DRAFTER_FAMILIES, which a pull request tests
+# in full.
 FRONTEND = re.compile(r"^src/(include|common)/AutoModel/modeling_\w+\.(hpp|cpp)$")
+
+# The draft families whose one frontend serves two kinds of drafter:
+# Gemma4e_DFlash and Gemma4e_DFlash_Flash (modeling_gemma4e_dflash.cpp) load
+# an MTP assistant when the draft package holds mtp_weight.q4nx
+# (load_mtp_assistant) and a DFlash draft otherwise (load_draft), and
+# _speculative_loop runs with whichever loaded. Each family has models of both kinds (gemma4-mtp:e4b and
+# nemotron3.5-bolt-dflash:e4b), so its one smallest model would leave the
+# other drafter untested until the merge queue: a change to their frontend
+# tests every model of them (families), as their engine's does. npu_test
+# plan.py's API_EVERY_TOUCHED_MODEL holds the same families, for the same
+# reason; test_plan.py checks the two agree and that every family of the
+# catalog whose drafts come in two kinds is one of them.
+TWO_DRAFTER_FAMILIES = frozenset({"gemma4e-dflash", "gemma4e-dflash-flash"})
 
 # Subsystems outside the per-engine layout, each serving one family.
 SUBSYSTEMS = (
@@ -2210,15 +2231,19 @@ def add_family_hit(d: Decision, path: str, hit: tuple) -> None:
     """The families one changed file reaches (hit: engine_families' or a
     SUBSYSTEMS (why, families)): a frontend's (FRONTEND) go to
     d.frontend_families, one model of each on a pull request
-    (one_model_families); any other file's to d.families, every model.
-    ci_select.py calls it too, so the two selectors draw the line alike."""
+    (one_model_families), but for TWO_DRAFTER_FAMILIES; those, and any other
+    file's, to d.families, every model. ci_select.py calls it too, so the two
+    selectors draw the line alike."""
     frontend = bool(FRONTEND.match(path))
-    known = d.frontend_families if frontend else d.families
-    new = set(hit[1]) - known
-    if new:
-        known |= new
-        d.reasons.append(f"{path}: {hit[0]} -> {', '.join(sorted(new))}"
-                         + (" (frontend only: one model of each on a pull request)" if frontend else ""))
+    reached = set(hit[1])
+    one = reached - TWO_DRAFTER_FAMILIES if frontend else set()
+    for known, fams, note in (
+            (d.frontend_families, one, " (frontend only: one model of each on a pull request)"),
+            (d.families, reached - one, " (two kinds of drafter: every model)" if frontend else "")):
+        new = fams - known
+        if new:
+            known |= new
+            d.reasons.append(f"{path}: {hit[0]} -> {', '.join(sorted(new))}{note}")
 
 
 def xclbin_folders(head_catalog: dict[str, dict]) -> dict[str, set]:

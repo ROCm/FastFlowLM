@@ -455,8 +455,9 @@ class Cli(unittest.TestCase):
     def test_engine_paths(self):
         cases = {
             "src/include/AutoModel/modeling_lfm2.hpp": {"lfm2", "lfm2.5-tk"},
-            # d1 runs on the lfm3 engine; the frontend file selects it with the engine, as qwen3vl-flash above.
-            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark", "d1"},
+            # d1 runs on the lfm3 engine library, but not through its frontend (FRONTEND_FAMILIES):
+            # it loads through AutoDecisionModel/d1_decision_model.cpp and d1_npu, never LFM3.
+            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark"},
             "src/lib/hrx/liblfm3_npu.so": {"lfm3", "lfm3-dspark", "d1"},
             "src/common/AutoModel/modeling_qwen3vl_image.cpp": {"qwen3vl", "qwen3vl-flash"},
             # One file, two frontends: Gemma4e_DFlash and Gemma4e_DFlash_Flash.
@@ -859,35 +860,62 @@ class FamiliesOnly(unittest.TestCase):
 class OneModelFamilies(unittest.TestCase):
     """one_model_families: a pull request that reaches a family through its
     frontend alone tests one model of it; its engine, its catalog entries or
-    a new model test every model (families), and win when both reach it."""
+    a new model test every model (families), and win when both reach it. The
+    draft families whose frontend serves two kinds of drafter stay in full."""
 
     GEMMA4E = {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"}
-    LFM3 = {"lfm3", "lfm3-dspark", "d1"}
+    # Gemma4e_DFlash(_Flash): an MTP assistant or a DFlash draft, by package (TWO_DRAFTER_FAMILIES).
+    DRAFT = {"gemma4e-dflash", "gemma4e-dflash-flash"}
+    # The lfm3 frontend serves lfm3 and lfm3-dspark; the lfm3 engine library d1 too.
+    LFM3 = {"lfm3", "lfm3-dspark"}
+    LFM3_ENGINE = LFM3 | {"d1"}
 
     def out(self, *files, event="pull_request"):
         return cli("--files", *files, "--event", event)
 
     def test_a_frontend_alone_is_one_model_of_each_family(self):
-        for files, expected in ((("src/common/AutoModel/modeling_gemma4e.cpp",), self.GEMMA4E),
-                                (("src/include/AutoModel/modeling_gemma4e.hpp",
-                                  "src/common/AutoModel/modeling_gemma4e_image.cpp"), self.GEMMA4E),
-                                (("src/common/AutoModel/modeling_gemma4e_audio.cpp",), self.GEMMA4E),
-                                (("src/common/AutoModel/modeling_gemma4e_dflash.cpp",),
-                                 {"gemma4e-dflash", "gemma4e-dflash-flash"}),
-                                (("src/common/AutoModel/modeling_lfm3.cpp",), self.LFM3)):
+        gemma = self.GEMMA4E - self.DRAFT
+        for files, full, one in ((("src/common/AutoModel/modeling_gemma4e.cpp",), self.DRAFT, gemma),
+                                 (("src/include/AutoModel/modeling_gemma4e.hpp",
+                                   "src/common/AutoModel/modeling_gemma4e_image.cpp"), self.DRAFT, gemma),
+                                 (("src/common/AutoModel/modeling_gemma4e_audio.cpp",), self.DRAFT, gemma),
+                                 (("src/common/AutoModel/modeling_lfm3.cpp",), set(), self.LFM3)):
             with self.subTest(files=files):
                 out = self.out(*files)
-                self.assertEqual((families(out), one_model(out)), (set(), expected))
-                # Test Windows HIPEP still treats them as touched (one model of each, as always).
-                self.assertEqual(set(out["hipep_families"].split(",")), expected)
-                self.assertIn("one model each (frontend only): " + ", ".join(sorted(expected)), out["summary"])
+                self.assertEqual((families(out), one_model(out)), (full, one))
+                # Test Windows HIPEP still treats them all as touched (one model of each, as always).
+                self.assertEqual(set(out["hipep_families"].split(",")), full | one)
+                self.assertIn("one model each (frontend only): " + ", ".join(sorted(one)), out["summary"])
         # Confined to its families, so families_only too; beside shared code, still one model each.
         self.assertEqual(self.out("src/common/AutoModel/modeling_lfm3.cpp")["families_only"], "true")
         out = self.out("src/common/AutoModel/modeling_lfm3.cpp", "src/common/AutoModel/automodel.cpp")
         self.assertEqual((out["families_only"], families(out), one_model(out)), ("false", set(), self.LFM3))
 
+    def test_draft_families_stay_in_full(self):
+        # One frontend serves both an MTP assistant and a DFlash draft, and each family has a
+        # model of each kind: one model would test one drafter, so every model (MTP and DFlash) runs.
+        self.assertEqual(changes.TWO_DRAFTER_FAMILIES, self.DRAFT)
+        for files in (("src/common/AutoModel/modeling_gemma4e.cpp",),
+                      ("src/common/AutoModel/modeling_gemma4e_dflash.cpp",),
+                      ("src/include/AutoModel/modeling_gemma4e.hpp", "src/common/AutoModel/automodel.cpp")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual(families(out), self.DRAFT)
+                self.assertEqual(one_model(out) & self.DRAFT, set())
+                self.assertIn("families in full: gemma4e-dflash, gemma4e-dflash-flash", out["summary"])
+        out = self.out("src/common/AutoModel/modeling_gemma4e_dflash.cpp")
+        self.assertEqual((one_model(out), out["families_only"]), (set(), "true"))
+
+    def test_the_lfm3_frontend_is_not_d1s(self):
+        # d1 runs on the lfm3 engine library but loads through AutoDecisionModel and d1_npu,
+        # never LFM3: a change to the frontend alone tests no d1 model and no decision suite.
+        out = self.out("src/common/AutoModel/modeling_lfm3.cpp")
+        self.assertEqual((families(out), one_model(out)), (set(), self.LFM3))
+        self.assertNotIn("decision", out["suites"].split(","))
+        self.assertEqual(families(self.out("src/lib/xrt/lfm3_npu.dll")), self.LFM3_ENGINE)
+
     def test_engine_code_keeps_every_model(self):
-        for files, expected in ((("src/lib/xrt/lfm3_npu.dll",), self.LFM3),
+        for files, expected in ((("src/lib/xrt/lfm3_npu.dll",), self.LFM3_ENGINE),
                                 (("src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp",), self.GEMMA4E),
                                 (("src/lib/hrx/gemma4e_dflash.dll",), {"gemma4e-dflash"}),
                                 (("src/xclbins/Gemma3-4B-NPU2/a.xclbin",), {"gemma3"}),
@@ -903,10 +931,10 @@ class OneModelFamilies(unittest.TestCase):
                       ("src/lib/xrt/lfm3_npu.dll", "src/common/AutoModel/modeling_lfm3.cpp")):
             with self.subTest(files=files):
                 out = self.out(*files)
-                self.assertEqual((families(out), one_model(out)), (self.LFM3, set()))
-        # Only the families both reach: the gemma4e frontend beside the gemma4e-dflash engine.
-        out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", "src/lib/hrx/gemma4e_dflash.dll")
-        self.assertEqual((families(out), one_model(out)), ({"gemma4e-dflash"}, self.GEMMA4E - {"gemma4e-dflash"}))
+                self.assertEqual((families(out), one_model(out)), (self.LFM3_ENGINE, set()))
+        # Only the families both reach: the gemma4e frontend beside the gemma4e-flash engine.
+        out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", "src/lib/hrx/gemma4e_flash.dll")
+        self.assertEqual((families(out), one_model(out)), (self.DRAFT | {"gemma4e-flash"}, {"gemma4e"}))
         self.assertEqual(set(out["hipep_families"].split(",")), self.GEMMA4E)
 
     def test_catalog_entries_and_new_models_win_where_both_reach(self):

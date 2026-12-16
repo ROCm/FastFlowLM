@@ -629,6 +629,18 @@ class Rules(unittest.TestCase):
                 self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh"])
         self.assertEqual(ours["devkit_runtimes"], "hrx")
+
+    def test_frontend_families(self):
+        # changes.add_family_hit decides for both: a frontend's families are one model each on a
+        # pull request, bar the draft families, whose frontend serves an MTP assistant and a DFlash
+        # draft (every model, so both kinds run); the lfm3 frontend is not d1's.
+        for files, full, one in ((["src/common/AutoModel/modeling_gemma4e.cpp"],
+                                  "gemma4e-dflash,gemma4e-dflash-flash", "gemma4e,gemma4e-flash"),
+                                 (["src/common/AutoModel/modeling_lfm3.cpp"], "", "lfm3,lfm3-dspark")):
+            with self.subTest(files=files):
+                legacy, ours = both(files)
+                self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+                self.assertEqual((ours["families"], ours["one_model_families"]), (full, one))
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
         self.assertNotEqual(ours["devkit_runtimes"], "hrx")
 

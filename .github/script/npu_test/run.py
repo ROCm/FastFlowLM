@@ -89,7 +89,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="Comma-separated families the change touches through their frontend "
                              "alone (changes.py one_model_families): the pr tier tests one model of "
                              "each (PR_CHAT's pick, else the smallest), not every one; a family also "
-                             "in --families is tested in full.")
+                             "in --families, or a draft family (plan.py API_EVERY_TOUCHED_MODEL), "
+                             "is tested in full.")
     parser.add_argument("--families-only", action="store_true",
                         help="On the pr tier, test the touched families (--families, "
                              "--one-model-families) and the required models alone: not one model "
@@ -236,8 +237,8 @@ def main(argv=None) -> int:
     ctx.api_modules = [m.strip() for m in args.api_modules.split(",") if m.strip()]
 
     print(f"{args.label}: {args.tier} tier, {len(catalog)} catalog models, "
-          f"suites: {', '.join(names)}" + (f", touched families: {', '.join(families)}"
-                                           if families else "")
+          f"suites: {', '.join(names)}" + (f", touched families: {', '.join(sorted(plan.families))}"
+                                           if plan.families else "")
           + (f", one model of: {', '.join(sorted(plan.one_model_families))}"
              if plan.one_model_families else "")
           + (f", sensitive: {', '.join(args.sensitive)}" if args.sensitive else "")

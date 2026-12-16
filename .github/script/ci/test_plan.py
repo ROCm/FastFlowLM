@@ -14,8 +14,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import changes  # noqa: E402
-from npu_test.plan import (ENGLISH_ONLY_FAMILIES, NON_CHAT_FAMILIES, PANELS, PR_CHAT,  # noqa: E402
-                            TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
+from npu_test.plan import (API_EVERY_TOUCHED_MODEL, ENGLISH_ONLY_FAMILIES, NON_CHAT_FAMILIES,  # noqa: E402
+                            PANELS, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
 from npu_test.suites import serving  # noqa: E402
 
 
@@ -406,25 +406,31 @@ def gemma_catalog() -> dict:
         Model(id="lfm3:8b", family="lfm3", size=8e9),
         Model(id="d1-omni:600m", family="d1", size=0.9e9, labels=["decision"]),
         Model(id="d1:2b", family="d1", size=2.4e9, labels=["decision"]),
+        Model(id="gpt-oss:20b", family="gpt-oss", size=20e9),
+        Model(id="gpt-oss:120b", family="gpt-oss", size=65e9),
     )}
 
 
 class OneModelFamilies(unittest.TestCase):
     """--one-model-families: a family the change touches through its frontend
     alone gets one model (PR_CHAT's pick, else its smallest) in each suite its
-    models run; a --families family still gets every model, and wins."""
+    models run; a --families family still gets every model, and wins, and so
+    does a draft family (API_EVERY_TOUCHED_MODEL)."""
+
+    # gemma4e-dflash's two kinds of drafter: an MTP assistant and a DFlash draft.
+    BOTH_DRAFTERS = {"gemma4-mtp:e4b", "nemotron3.5-bolt-dflash:e4b"}
 
     def test_chat_tests_one_model_of_each(self):
         cat = gemma_catalog()
-        p = Plan(cat, "pr", [], one_model_families=["gemma4e", "gemma4e-dflash", "lfm3"], families_only=True)
+        p = Plan(cat, "pr", [], one_model_families=["gemma4e", "gpt-oss", "lfm3"], families_only=True)
         # PR_CHAT's pick (gemma4e), else the smallest NPU model: a family PR_CHAT
-        # maps to None (gemma4e-dflash) still gets one, never the GPU entry.
-        self.assertEqual(sorted(p.chat()), ["gemma4-it:e2b", "gemma4-mtp:e4b", "lfm3:1.7b"])
-        self.assertEqual(p.touched_families, {"gemma4e", "gemma4e-dflash", "lfm3"})
+        # maps to None (gpt-oss) still gets one, never the GPU entry.
+        self.assertEqual(sorted(p.chat()), ["gemma4-it:e2b", "gpt-oss:20b", "lfm3:1.7b"])
+        self.assertEqual(p.touched_families, {"gemma4e", "gpt-oss", "lfm3"})
         # Touched in full: every NPU model of each.
-        p = Plan(cat, "pr", ["gemma4e", "gemma4e-dflash", "lfm3"], families_only=True)
-        self.assertEqual(sorted(p.chat()), ["gemma4-it:e2b", "gemma4-it:e4b", "gemma4-mtp:e4b", "lfm3:1.7b",
-                                            "lfm3:8b", "nemotron3.5-bolt-dflash:e4b", "nemotron3.5-bolt:e4b"])
+        p = Plan(cat, "pr", ["gemma4e", "gpt-oss", "lfm3"], families_only=True)
+        self.assertEqual(sorted(p.chat()), ["gemma4-it:e2b", "gemma4-it:e4b", "gpt-oss:120b", "gpt-oss:20b",
+                                            "lfm3:1.7b", "lfm3:8b", "nemotron3.5-bolt:e4b"])
 
     def test_families_win(self):
         p = Plan(gemma_catalog(), "pr", ["lfm3"], one_model_families=["lfm3", "gemma4e"], families_only=True)
@@ -435,27 +441,43 @@ class OneModelFamilies(unittest.TestCase):
         # Not families_only: the pr tier's one model of every family stays, and a
         # one-model family adds its own pick where the tier has none for it.
         cat = gemma_catalog()
-        chat = Plan(cat, "pr", [], one_model_families=["gemma4e", "gemma4e-dflash"]).chat()
-        self.assertIn("gemma4-mtp:e4b", chat)
-        for model in ("gemma4-it:e4b", "nemotron3.5-bolt:e4b", "nemotron3.5-bolt-dflash:e4b"):
+        chat = Plan(cat, "pr", [], one_model_families=["gemma4e", "gpt-oss"]).chat()
+        self.assertIn("gpt-oss:20b", chat)
+        for model in ("gemma4-it:e4b", "nemotron3.5-bolt:e4b", "gpt-oss:120b"):
             self.assertNotIn(model, chat)
-        self.assertIn("nemotron3.5-bolt-dflash:e4b", Plan(cat, "pr", ["gemma4e-dflash"]).chat())
+        self.assertIn("gpt-oss:120b", Plan(cat, "pr", ["gpt-oss"]).chat())
 
     def test_every_suite_gets_one(self):
         cat = gemma_catalog()
         for host in ("linux", "windows"):
             with self.subTest(host=host):
                 p = Plan(cat, "pr", [], host_os=host, families_only=True,
-                         one_model_families=["gemma4e", "gemma4e-dflash", "d1"])
-                # api and prefix_cache: one model of each chat family, the draft family's too.
-                self.assertEqual(sorted(p.suite("api")), ["gemma4-it:e2b", "gemma4-mtp:e4b"])
-                self.assertEqual(sorted(p.suite("prefix_cache")), ["gemma4-it:e2b", "gemma4-mtp:e4b"])
-                # asr_chat: one model with audio of each; decision: the family's smallest.
-                self.assertEqual(sorted(p.suite("asr_chat")), ["gemma4-it:e2b", "gemma4-mtp:e4b"])
+                         one_model_families=["gemma4e", "lfm3", "d1"])
+                # api and prefix_cache: one model of each chat family.
+                self.assertEqual(sorted(p.suite("api")), ["gemma4-it:e2b", "lfm3:1.7b"])
+                self.assertEqual(sorted(p.suite("prefix_cache")), ["gemma4-it:e2b", "lfm3:1.7b"])
+                # asr_chat: one model with audio of each family that has one; decision: the family's smallest.
+                self.assertEqual(p.suite("asr_chat"), ["gemma4-it:e2b"])
                 self.assertEqual(p.suite("decision"), ["d1-omni:600m"])
-        # Touched in full, the draft family still runs every model through api.
-        p = Plan(cat, "pr", ["gemma4e-dflash"], host_os="linux", families_only=True)
-        self.assertEqual(sorted(p.suite("api")), ["gemma4-mtp:e4b", "nemotron3.5-bolt-dflash:e4b"])
+
+    def test_draft_families_stay_in_full(self):
+        # One frontend serves both kinds of drafter, and the smallest model would be the MTP one:
+        # a draft family named one-model runs every model, both an MTP and a DFlash one, in each suite.
+        cat = gemma_catalog()
+        for host in ("linux", "windows"):
+            for families_only in (True, False):
+                with self.subTest(host=host, families_only=families_only):
+                    p = Plan(cat, "pr", [], host_os=host, families_only=families_only,
+                             one_model_families=["gemma4e", "gemma4e-dflash"])
+                    self.assertEqual((p.families, p.one_model_families), ({"gemma4e-dflash"}, {"gemma4e"}))
+                    suites = {"chat": p.chat(), "api": p.suite("api"), "asr_chat": p.suite("asr_chat")}
+                    if families_only:
+                        suites["prefix_cache"] = p.suite("prefix_cache")
+                    for suite, models in suites.items():
+                        self.assertLessEqual(self.BOTH_DRAFTERS, set(models), suite)
+                    full = Plan(cat, "pr", ["gemma4e-dflash"], host_os=host, families_only=families_only,
+                                one_model_families=["gemma4e"])
+                    self.assertEqual((p.chat(), p.suite("api")), (full.chat(), full.suite("api")))
 
     def test_a_gpu_run_counts_them_as_touched(self):
         cat = {m.id: m for m in (
@@ -472,6 +494,73 @@ class OneModelFamilies(unittest.TestCase):
             with self.subTest(tier=tier):
                 self.assertEqual(Plan(cat, tier, [], one_model_families=["lfm3"]).chat(),
                                  Plan(cat, tier, []).chat())
+
+
+# The drafter a draft package's files make: modeling_gemma4e_dflash.cpp loads
+# an MTP assistant from a package with mtp_weight.q4nx (is_mtp_assistant_package)
+# and a DFlash draft otherwise.
+DRAFTER_FILES = {"mtp_weight.q4nx": "mtp", "dflash_weight.q4nx": "dflash", "dspark_weight.q4nx": "dspark"}
+
+
+def drafter(entry: dict) -> str | None:
+    files = {f for f in entry.get("files") or [] if isinstance(f, str)}
+    return next((kind for name, kind in DRAFTER_FILES.items() if name in files), None)
+
+
+def runner_catalog(cat: dict[str, dict]) -> dict[str, Model]:
+    """The catalog as an aie2p runner's `flm list --json` lists it: the fields
+    plan.load_catalog reads, entries only another NPU runs left out."""
+    out = {}
+    for mid, e in cat.items():
+        platforms = e.get("supported_platforms")
+        if platforms and not changes.RUNNER_PLATFORMS & set(platforms):
+            continue
+        out[mid] = Model(id=mid, family=changes.family_of(e), asr=bool(e.get("asr")),
+                         labels=list(e.get("label") or []), size=float(e.get("size") or 0),
+                         backend=changes.GPU_BACKEND if changes.runs_on_gpu(mid, e) else "flm",
+                         base=e.get("base_model") or "")
+    return out
+
+
+class DraftFamilies(unittest.TestCase):
+    """The real catalog through changes.py and the plan: a change to a draft
+    family's frontend alone loads both kinds of drafter on the pull request."""
+
+    def test_a_frontend_only_gemma4e_change_loads_an_mtp_and_a_dflash_model(self):
+        text = (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")
+        cat = changes.load_catalog(text)
+        models = runner_catalog(cat)
+        for files in (["src/common/AutoModel/modeling_gemma4e.cpp"],
+                      ["src/common/AutoModel/modeling_gemma4e_dflash.cpp"],
+                      # Beside shared code: the whole pr tier, not families_only.
+                      ["src/include/AutoModel/modeling_gemma4e.hpp", "src/common/AutoModel/automodel.cpp"]):
+            d = changes.decide(files, None, text)
+            d.pull_request = True
+            out = d.outputs()
+            for host in ("linux", "windows"):
+                p = Plan(models, "pr", [f for f in out["families"].split(",") if f], host_os=host,
+                         families_only=out["families_only"] == "true",
+                         one_model_families=[f for f in out["one_model_families"].split(",") if f])
+                suites = {"chat": p.chat(), "api": p.suite("api"), "asr_chat": p.suite("asr_chat")}
+                if p.families_only:
+                    suites["prefix_cache"] = p.suite("prefix_cache")
+                for suite, ids in suites.items():
+                    for family in sorted(API_EVERY_TOUCHED_MODEL):
+                        with self.subTest(files=files, host=host, suite=suite, family=family):
+                            kinds = {drafter(cat[m]) for m in ids if changes.family_of(cat[m]) == family}
+                            self.assertEqual(kinds, {"mtp", "dflash"})
+
+    def test_every_family_with_two_kinds_of_drafter_stays_in_full(self):
+        """One model of a family whose draft packages come in two kinds would
+        test one drafter: such a family must be a draft family, in plan.py
+        (API_EVERY_TOUCHED_MODEL) and changes.py (TWO_DRAFTER_FAMILIES) alike."""
+        kinds: dict = {}
+        for mid, e in real_catalog().items():
+            if drafter(e) and not changes.runs_on_gpu(mid, e):
+                kinds.setdefault(changes.family_of(e), set()).add(drafter(e))
+        mixed = {family for family, found in kinds.items() if len(found) > 1}
+        self.assertLessEqual(mixed, API_EVERY_TOUCHED_MODEL)
+        self.assertEqual(set(changes.TWO_DRAFTER_FAMILIES), API_EVERY_TOUCHED_MODEL)
 
 
 class Decision(unittest.TestCase):
