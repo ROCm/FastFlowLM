@@ -104,8 +104,11 @@ ENGLISH_ONLY_FAMILIES = {"parakeet-tdt-v2", "parakeet-tdt-v3"}
 # Reranking models: served alone and tested through /v1/rerank by the rerank suite.
 RERANK_FAMILIES = {"qwen3-reranker"}
 
+# Embedding models: tested through /v1/embeddings by the embedding suite.
+EMBEDDING_FAMILIES = {"embed-gemma", "embed-gemma2"}
+
 # Families that are not chat models; each has its own suite (r2t2: asr_chat).
-NON_CHAT_FAMILIES = {"embed-gemma", "d3", "d1", "r2t2"} | TRANSCRIBE_FAMILIES | RERANK_FAMILIES
+NON_CHAT_FAMILIES = {"d3", "d1", "r2t2"} | EMBEDDING_FAMILIES | TRANSCRIBE_FAMILIES | RERANK_FAMILIES
 
 # Catalog labels that mark a model no chat suite tests, whatever its family
 # (changes.py LABEL_SUITES routes a change by the same labels): decision
@@ -208,7 +211,7 @@ SUITE_MODELS = {
     "embedding": {
         "install": ["embed-gemma:300m"],
         "pr": ["embed-gemma:300m"],
-        "full": None,  # every embed-gemma model
+        "full": None,  # every model of EMBEDDING_FAMILIES
     },
     # An 8B package: a pull request loads it only when it touches or adds a
     # reranking family; the nightly tests them all.
@@ -381,8 +384,8 @@ class Plan:
                     out.append(model_id)
         return out
 
-    def _family(self, family: str) -> list[str]:
-        return [m.id for m in self.catalog.values() if m.family == family]
+    def _families(self, families: set[str]) -> list[str]:
+        return [m.id for m in self.catalog.values() if m.family in families]
 
     def _added(self, predicate) -> list[str]:
         """The models the change adds that predicate accepts."""
@@ -473,7 +476,7 @@ class Plan:
             listed = {
                 "asr_chat": [m.id for m in self.catalog.values()
                              if m.asr and m.family not in TRANSCRIBE_FAMILIES],
-                "embedding": self._family("embed-gemma"),
+                "embedding": self._families(EMBEDDING_FAMILIES),
                 "rerank": [m.id for m in self.catalog.values() if m.family in RERANK_FAMILIES],
                 "decision": [m.id for m in self.catalog.values() if is_decision(m)],
                 "whisper": [m.id for m in self.catalog.values() if m.family in TRANSCRIBE_FAMILIES],
@@ -483,7 +486,7 @@ class Plan:
             extra = {
                 "asr_chat": self._added(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._added(is_decision),
-                "embedding": self._added(lambda m: m.family == "embed-gemma"),
+                "embedding": self._added(lambda m: m.family in EMBEDDING_FAMILIES),
                 "rerank": self._added(lambda m: m.family in RERANK_FAMILIES),
                 "whisper": self._added(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
@@ -497,7 +500,7 @@ class Plan:
                 "prefix_cache": (self._api_touched() if self.families_only else []) + self._added(is_chat),
                 "asr_chat": self._touched(lambda m: m.asr and m.family not in TRANSCRIBE_FAMILIES),
                 "decision": self._touched(is_decision),
-                "embedding": self._touched(lambda m: m.family == "embed-gemma"),
+                "embedding": self._touched(lambda m: m.family in EMBEDDING_FAMILIES),
                 "rerank": self._touched(lambda m: m.family in RERANK_FAMILIES),
                 "whisper": self._touched(lambda m: m.family in TRANSCRIBE_FAMILIES),
             }.get(name, [])
