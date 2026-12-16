@@ -72,7 +72,8 @@ class Qwen3ASR(__Q4NX_Converter, model_arch=ModelArch.QWEN3_ASR):
         with open(path, "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()
         print(f"[INFO] Q4_1 fit: GPTQ with calibration {path} (sha256 {digest[:16]}...)")
-        self.q4nx_metadata = {"q41_fit": "gptq", "q41_calib": os.path.basename(path), "q41_calib_sha256": digest}
+        # one key: safetensors writes metadata in hash-map order, so several keys would make the file not reproducible
+        self.q4nx_metadata = {"q41_fit": f"gptq, calibration {os.path.basename(path)} sha256 {digest}"}
         return load_file(path)
 
     def _convert_npu_q41(self):
