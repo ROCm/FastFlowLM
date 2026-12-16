@@ -815,7 +815,6 @@
       "kernels": {
         "attn_global.xclbin": "xclbins-Embedding_Gemma2_attention_global_mqa",
         "attn_sliding.xclbin": "xclbins-Embedding_Gemma2_attention_sliding_chunked",
-        "audio_conv1d.xclbin": "xclbins-Gemma4_conv1d_prefill",
         "eg2.switches": "xclbins-Embedding_Gemma2_eg2_switches",
         "mm.xclbin": "xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU",
         "vision_attn.xclbin": "xclbins-Embedding_Gemma2_attention_vision",

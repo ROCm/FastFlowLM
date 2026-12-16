@@ -1153,13 +1153,12 @@ RTPs. Only the LM head has the hidden size built in, so medium has its own copy 
 
 #### `embed-gemma2:740m` → `EmbeddingGemma-2-NPU2`
 
-The text encoder (bidirectional attention, no LM head) runs every projection on `mm.xclbin`; the sliding-window layers run the fused attention of `attn_sliding.xclbin` and the global layers that of `attn_global.xclbin`, both in the same hardware context, switched by the control packets of `eg2.switches`. The vision tower's linears also run on `mm.xclbin` and its attention on `vision_attn.xclbin`, a guest of the same context. Its patch embedding and the audio encoder reuse the Gemma 4 E4B tower kernels.
+The text encoder (bidirectional attention, no LM head) runs every projection on `mm.xclbin`; the sliding-window layers run the fused attention of `attn_sliding.xclbin` and the global layers that of `attn_global.xclbin`, both in the same hardware context, switched by the control packets of `eg2.switches`. The vision tower's linears also run on `mm.xclbin` and its attention on `vision_attn.xclbin`, a guest of the same context; its patch embedding and output projection reuse the Gemma 4 E4B tower matmuls (`vision_mm*.xclbin`). The audio encoder runs all its linears on `mm.xclbin` and its attention and convolutions on the host.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
 | `attn_global.xclbin` | `xclbins-Embedding_Gemma2_attention_global_mqa` | Peano |
 | `attn_sliding.xclbin` | `xclbins-Embedding_Gemma2_attention_sliding_chunked` | Peano |
-| `audio_conv1d.xclbin` | `xclbins-Gemma4_conv1d_prefill` | Peano |
 | `eg2.switches` | `xclbins-Embedding_Gemma2_eg2_switches` | Peano |
 | `mm.xclbin` | `xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU` | Peano |
 | `vision_attn.xclbin` | `xclbins-Embedding_Gemma2_attention_vision` | Peano |

@@ -3,9 +3,8 @@
 
 /// \file eg2_audio.hpp
 /// \brief embedding_gemma2_npu: the Gemma-4 audio tower (12-layer conformer, hidden 1024, output 1536) and embed_audio
-///        (1536 -> 512). Ported from the gemma4e engine; the layers' linears run on the text engine's matmul (bfp16
-///        weights and x, eg2_acc16.hpp), the subsample and output projections on vision_mm(_high_precision).xclbin, the
-///        attention, the depthwise conv and the norms on the host.
+///        (1536 -> 512). Ported from the gemma4e engine; the linears run on the text engine's matmul (bfp16 weights and
+///        x, eg2_acc16.hpp), the subsample convolutions, the attention, the depthwise conv and the norms on the host.
 #pragma once
 #include <map>
 #include <tuple>
@@ -67,25 +66,13 @@ class EG2_AudioTower{
         bool ENABLE_AXI4 = true;
         bool IS_B_ROW_MAJOR = false;
 
-        // The subsample projection, pre_encode and embed_audio (the apps below hold their weights): per padded row
-        // count, their sequences and operands
-        npu_app_manager *proj;
-        npu_app_manager *proj_high_precision;
-        npu_app sub_sampleConvProjection_app;
-        npu_app audio_pre_encode_proj_app;
-        npu_app audio_to_language_proj_app;
-        struct io_set {
-            npu_app ss, pre, lang;
-            buffer<bf16> ss_in, ss_out, pre_in, pre_out, lang_in, lang_out;
-        };
-        std::map<uint32_t, io_set> io_sets;
-        io_set& io(uint32_t rows);
-
         // The layers' linears on the matmul, y as bfp16 x (act 6) that the host decodes: q, k, v as one product of Dout
         // 3 H (their input clip ranges are equal), o and conv pw2 of H, conv pw1 of 2 H, and each FFN's up (act 7: its
         // output clip, SiLU and down's input clip in the core) chained with down in one submission. The other clips,
-        // the norms and the residuals are the host passes between the products, over groups of 8 rows.
-        enum { MM_QKV, MM_HH, MM_PW1, MM_FFN };   // MM_FFN + 2 layer + ffn: the clip ranges are in the sequence
+        // the norms and the residuals are the host passes between the products, over groups of 8 rows. The subsample
+        // projection (H), pre_encode (OUT, with its bias) and embed_audio (OUT -> LANG, x in mhid) write bf16 y
+        // (act 0).
+        enum { MM_QKV, MM_HH, MM_PW1, MM_SS, MM_PRE, MM_LANG, MM_FFN };   // MM_FFN + 2 layer + ffn: the clip ranges are in the sequence
         struct clip { float in_lo, in_hi, out_lo, out_hi; };
         struct layer_w {
             buffer<uint8_t> qkv, o, pw1, pw2, up[2], down[2];          // w16 tiles
@@ -116,11 +103,9 @@ class EG2_AudioTower{
         void subsample(const eg2_audio_payload_t& p, const std::vector<int>& start, bf16* out, int threads);
         std::vector<float> ss_w0, ss_w1, ss_n0, ss_n1;   // conv0 [kh][kw][C0], conv1 [ic][kh][kw][C1], their norms
 
-        // the weights
-        buffer<bf16> audio_embedding_projection_weight;
-
-        buffer<bf16> audio_pre_encode_weight;
-        buffer<bf16> audio_to_language_projection_weight;
+        // the subsample projection, pre_encode (its bias in the tiles) and embed_audio as w16 tiles
+        buffer<uint8_t> w_ss, w_pre, w_lang;
+        uint32_t OUT = 0, LANG = 0;
 };
 
 } // namespace eg2_tower
