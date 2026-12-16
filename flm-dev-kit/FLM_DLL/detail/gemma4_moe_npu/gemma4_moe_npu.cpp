@@ -203,7 +203,76 @@ buffer<bf16> gemma4_moe_npu::Impl::prefill(std::vector<int>& ids, void* payload)
     // the preload run of the previous token is still resident; reassigning
     // pre_load_run on the way out would destroy it mid flight
     this->_drain_preload();
-    return this->_prefill_with_mv(ids, payload);
+    // GEMMA4_MOE_PREFILL_MV=1: replay the decode layers token by token (for comparisons)
+    static const bool prefill_with_mv = std::getenv("GEMMA4_MOE_PREFILL_MV") != nullptr;
+    if (prefill_with_mv){
+        return this->_prefill_with_mv(ids, payload);
+    }
+    return this->_prefill_batched(ids, payload);
+}
+
+/// @brief Prefill in chunks of up to GEMMA4_MOE_PREFILL_CHUNK (2048) tokens, each through
+///        all layers at once; the K/V rows land in the decode caches.
+/// @return the logits of the last token
+buffer<bf16> gemma4_moe_npu::Impl::_prefill_batched(std::vector<int>& ids, void* payload){
+    (void)payload;
+    const int L_in = (int)ids.size();
+    const int* tokens = ids.data();
+    if (L_in == 0){
+        header_print("warning", "Prefill received an empty token list, keeping the previous logits");
+        return this->logits_valid;
+    }
+    if ((uint32_t)(this->current_context_length + L_in) > (uint32_t)this->MAX_L){
+        throw std::runtime_error("Prefilling " + std::to_string(L_in) + " tokens at context length "
+                                 + std::to_string(this->current_context_length)
+                                 + " exceeds the maximum context length of " + std::to_string(this->MAX_L));
+    }
+    static const int chunk = [] {
+        const char* env = std::getenv("GEMMA4_MOE_PREFILL_CHUNK");
+        const int v = env ? std::atoi(env) : 0;
+        return v > 0 ? v : 2048;
+    }();
+
+    if (!this->prefill_ctx){
+        this->prefill_ctx = std::make_unique<gemma4_moe_prefill_context>(desc);
+    }
+    std::vector<gemma4_moe_layer_buffers> layers(num_hidden_layers);
+    for (int i = 0; i < num_hidden_layers; i++){
+        layers[i] = {&this->proj_weights[i], &this->rms_weights[i], &this->rope_rms_weights[i],
+                     &this->kv_caches[i], (float)this->layer_scalar[i], &this->expert_scale[i]};
+    }
+
+    this->embedding->prefetch(tokens, (size_t)L_in);
+    std::vector<bf16> xs;
+    int pos = this->current_context_length;
+
+    for (int c0 = 0; c0 < L_in; c0 += chunk){
+        const int Lc = std::min(chunk, L_in - c0);
+        xs.resize((size_t)Lc * D);
+        for (int i = 0; i < Lc; i++){
+            vdtype e = this->embedding->forward(tokens[c0 + i]);
+            bf16* dst = xs.data() + (size_t)i * D;
+            for (int d = 0; d < D; d++){
+                dst[d] = bf16((float)e[d] * embed_scale);
+            }
+        }
+        this->prefill_ctx->forward(xs.data(), Lc, pos, layers, (uint32_t)this->MAX_L);
+        pos += Lc;
+    }
+
+    // the last token's hidden state into x for the lm head; x[D, D_PAD) stays zero
+    memcpy(this->x.data(), xs.data() + (xs.size() - D), D * sizeof(bf16));
+    memset(this->x.data() + D, 0, (D_PAD - D) * sizeof(bf16));
+    this->x.sync_to_device();
+    this->lm_head_run.start();
+    this->set_context_length(pos);
+    flm::npu::wait_for_completion(this->lm_head_run, "lm_head_run");
+    this->logits.sync_from_device();
+
+    this->pre_load_run = this->layer_pre_load.create_run();
+    this->pre_load_run.start();
+    is_preload_launched = true;
+    return this->logits_valid;
 }
 
 /// @brief Prefill by replaying the decoding graph one token at a time.

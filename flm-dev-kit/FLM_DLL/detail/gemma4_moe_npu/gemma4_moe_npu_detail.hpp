@@ -8,6 +8,7 @@
 #include "gemma4_moe_npu_sequence.hpp"
 #include "gemma4_moe_npu_def.hpp"
 #include "gemma4_moe_embedding_bf16_mapped.hpp"
+#include "gemma4_moe_prefill.hpp"
 #include "utils/kv_rows_state.hpp"
 
 struct gemma4_moe_npu::Impl{
@@ -82,6 +83,9 @@ struct gemma4_moe_npu::Impl{
     buffer<bf16> forward(int ids);
     buffer<bf16> prefill(std::vector<int>& ids, void* payload = nullptr);
     buffer<bf16> _prefill_with_mv(std::vector<int>& ids, void* payload = nullptr);
+    /// @brief Prefill in chunks through all layers at once (gemma4_moe_prefill.hpp)
+    buffer<bf16> _prefill_batched(std::vector<int>& ids, void* payload = nullptr);
+    std::unique_ptr<gemma4_moe_prefill_context> prefill_ctx;
 
     void set_context_length(int L);
     void load_weights(Q4NX& q4nx);
