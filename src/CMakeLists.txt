@@ -631,6 +631,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     qwen3_asr_npu
     cohere_asr_npu
     parakeet_tdt_npu
+    sweep_next_edit_npu
     gemma_npu
     gemma_text_npu
     gemma4e_npu

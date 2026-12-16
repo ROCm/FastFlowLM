@@ -352,6 +352,14 @@ use. `—` means CI has no build target for that kernel yet; FastFlowLM ships a 
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_5-OMNI-VISION-MM` | Peano |
 | `window_attention.xclbin` | `xclbins-VisionAttention_hostWindowAttention_while_array_QWEN3_5-OMNI-VISION-WINDOW` | Peano |
 
+### Sweep Next-Edit
+
+#### `sweep-next-edit:1.5b` → `Sweep-Next-Edit-1.5B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `layer.xclbin` | `xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B` | Peano |
+
 ### Gemma
 
 #### `gemma3:1b` → `Gemma3-1B-NPU2`

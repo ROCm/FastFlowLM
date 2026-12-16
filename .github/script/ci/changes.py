@@ -972,6 +972,8 @@ ENGINES = {
     # d1o: d1-omni:600m's own engine (FLM_DLL/detail/d1o_npu).
     ("d1o",):                                ("d1",),
     ("nanbeige",):                           ("nanbeige",),
+    # A copy of the qwen3 engine with the QKV bias, Q8_0 weights and 4 KV heads.
+    ("sweep_next_edit",):                    ("sweep-next-edit",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
     ("d3",):                                 ("d3",),

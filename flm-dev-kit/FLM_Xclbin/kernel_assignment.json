@@ -377,6 +377,12 @@
       },
       "vlm": true
     },
+    "sweep-next-edit:1.5b": {
+      "folder": "Sweep-Next-Edit-1.5B-NPU2",
+      "kernels": {
+        "layer.xclbin": "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B"
+      }
+    },
     "gemma3:1b": {
       "folder": "Gemma3-1B-NPU2",
       "kernels": {

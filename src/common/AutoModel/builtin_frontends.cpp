@@ -34,6 +34,7 @@
 #include "AutoModel/modeling_qwen3_asr.hpp"
 #endif
 #include "AutoModel/modeling_qwen3vl.hpp"
+#include "AutoModel/modeling_sweep_next_edit.hpp"
 #include "AutoModel/modeling_template_chat.hpp"
 
 #include "AutoEmbeddingModel/modeling_gemma_embedding.hpp"
@@ -117,6 +118,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Inkling2>(registry, "inkling-2");
     Register<Inkling2>(registry, "inkling-2-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<Phi4>(registry, "phi4");
+    Register<SweepNextEdit>(registry, "sweep-next-edit");
     Register<Laguna>(registry, "laguna");
     Register<NemotronH>(registry, "nemotron-h");
     Register<Step3_5>(registry, "step3.5");
