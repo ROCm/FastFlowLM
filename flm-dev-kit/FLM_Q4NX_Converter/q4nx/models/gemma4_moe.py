@@ -17,6 +17,7 @@ import torch
 
 GGML_TYPE_Q8_0 = 8
 Q8_0_BLOCK, Q8_0_BYTES = 32, 34
+LM_HEAD_ROW_BLOCK = 16   # q8nx rows per block of the lm_head kernel (16 x 256)
 
 
 class Gemma4MoE(__Q4NX_Converter, model_arch=ModelArch.GEMMA4_MOE):
@@ -54,7 +55,7 @@ class Gemma4MoE(__Q4NX_Converter, model_arch=ModelArch.GEMMA4_MOE):
     Storage per tensor kind:
 
         token_embd                       -> BF16 (bit copy of the GGUF table)
-        lm_head [262144, 2816]           -> Q8_0 (q8nx blocks)
+        lm_head [262144, 2816]           -> Q8_0 (q8nx blocks, 16 x 256)
         projections / experts (Q4_K)     -> q4k blocks via _pack_q4k
         ffn_down, ffn_down_exps (BF16)   -> padded, ggml Q4_K, q4k blocks
         norms, q/k norms                 -> BF16 (the GGUF F32 holds bf16 values; checked)
@@ -192,7 +193,14 @@ class Gemma4MoE(__Q4NX_Converter, model_arch=ModelArch.GEMMA4_MOE):
         assert got == raw.nbytes, (got, raw.nbytes)
         del w
         d, _, qw = GGUFTensor.unpack_q8_0(raw, cols)
-        return self._pack(d, None, qw, tensor_type=GGMLQuantizationType.Q8_0)
+        # The head runs on Gemma4_26B_A4B/lm_head_npu_bin (the 12B Q8_0 head at dim 2816),
+        # whose kernel takes 16 x 256 blocks; the Q4_K layers keep this config's 32-row blocks.
+        saved = (self.row_block_size, self.parallel_size)
+        self.row_block_size, self.parallel_size = LM_HEAD_ROW_BLOCK, LM_HEAD_ROW_BLOCK
+        try:
+            return self._pack(d, None, qw, tensor_type=GGMLQuantizationType.Q8_0)
+        finally:
+            self.row_block_size, self.parallel_size = saved
 
     def _to_bf16_exact(self, gguf_tensor: GGUFTensor) -> torch.Tensor:
         """Norm vectors: the GGUF F32 holds the checkpoint's bf16 values, so BF16 is lossless -- checked."""

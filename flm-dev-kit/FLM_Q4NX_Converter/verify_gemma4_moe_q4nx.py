@@ -37,10 +37,26 @@ from gguf import GGUFReader, GGMLQuantizationType, dequantize
 from safetensors import safe_open
 
 from verify_hy_mem_q4nx import (ROWS, COLS, GROUPS, Q4K_BLOCK_BYTES, Q8_BLOCK_BYTES,
-                                decode_q4k, decode_q8, bf16_bytes_to_f32, gguf_q4k_codes, gguf_q8_codes)
+                                decode_q4k, bf16_bytes_to_f32, gguf_q4k_codes, gguf_q8_codes)
 
 QK_K, Q4K_BYTES = 256, 144
+HEAD_ROWS = 16                                         # lm_head q8nx blocks are 16 x 256
+HEAD_BLOCK_BYTES = HEAD_ROWS * GROUPS * 2 + HEAD_ROWS * COLS   # 4352
 T_Q4_K = 12
+
+
+def decode_head_q8(blob: np.ndarray):
+    """lm_head [P, U, 4352] int8 -> (weights, codes): decode_q8 with 16-row blocks (bf16 scales[8][16],
+    then int8 q[256 cols][16 rows])."""
+    P, U, _ = blob.shape
+    b = blob.reshape(P * U, HEAD_BLOCK_BYTES)
+    d = bf16_bytes_to_f32(b[:, :GROUPS * HEAD_ROWS * 2].view(np.uint8)).reshape(-1, GROUPS, HEAD_ROWS)
+    q = b[:, GROUPS * HEAD_ROWS * 2:].reshape(-1, COLS, HEAD_ROWS).transpose(0, 2, 1)
+    w = np.repeat(d.transpose(0, 2, 1), COLS // GROUPS, axis=2) * q.astype(np.float32)
+
+    def to_matrix(x):
+        return x.reshape(P, U, HEAD_ROWS, COLS).transpose(0, 2, 1, 3).reshape(P * HEAD_ROWS, U * COLS)
+    return to_matrix(w), to_matrix(q)
 
 
 # ---------------------------------------------------------------- reference requantization (make_qref.py)
@@ -155,7 +171,7 @@ def main():
         "model.embed_tokens.weight": ("BF16", (vocab, D)),
         "model.norm.weight": ("BF16", (D,)),
         "model.rope_freqs.weight": ("F32", np_shape(c["rope_freqs.weight"])),
-        "lm_head.weight": ("I8", (vocab // ROWS, D // COLS, Q8_BLOCK_BYTES)),
+        "lm_head.weight": ("I8", (vocab // HEAD_ROWS, D // COLS, HEAD_BLOCK_BYTES)),
     }
     for L in range(n_layers):
         p = f"model.layer.{L}."
@@ -320,7 +336,7 @@ def main():
         mx, num, den, codes_ok, scale_ok = 0.0, 0.0, 0.0, True, True
         for r0 in range(0, vocab, step):
             r1 = min(vocab, r0 + step)
-            w, codes = decode_q8(blob_all[r0 // ROWS:r1 // ROWS].numpy())
+            w, codes = decode_head_q8(blob_all[r0 // HEAD_ROWS:r1 // HEAD_ROWS].numpy())
             data = t.data.reshape(vocab, -1)[r0:r1]
             gcodes = gguf_q8_codes(data, D)
             codes_ok &= np.array_equal(codes.astype(np.int8), gcodes)
