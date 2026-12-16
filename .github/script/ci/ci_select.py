@@ -23,11 +23,12 @@ oga-hipep path, the dev-kit link inputs).
 
 The semantic parts are changes.py's, imported rather than copied: the
 catalog diff (families, new weights, oga-hipep entries), the engine and
-frontend family lookup, the dev-kit engine families and bench selection
-(devkit_bench_select.py), the headers the from-source build includes, the
-audio wording of shared server lines, the swap-commit rules. Until the
-cutover the two must agree; test_select.py replays the last 100 merged pull
-requests through both.
+frontend family lookup (and changes.add_family_hit, which keeps a frontend's
+families to one model each on a pull request), the dev-kit engine families
+and bench selection (devkit_bench_select.py), the headers the from-source
+build includes, the audio wording of shared server lines, the swap-commit
+rules. Until the cutover the two must agree; test_select.py replays the last
+100 merged pull requests through both.
 
 windows: true when the change touches code only a Windows package compiles
 (the manifest's overlays.windows: its pure-Windows paths, and with a diff
@@ -703,6 +704,9 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     linked = next((f for f in code if "dll" in matches[f].link_areas and "devkit-ci" not in matches[f].tags), None)
     if linked is not None:
         d.devkit_families = changes.every_engine_family(devkit_engines)
+        d.devkit_everything = True
+        # A dev-kit file whose reach is not known keeps the whole tier (changes.py tier_block).
+        d.tier_block = d.tier_block or changes.devkit_wide(files, devkit_engines, git)[1]
         d.reasons.append(f"{linked} (linked by the dev-kit engines): every dev-kit engine's families")
     else:
         changes.add_devkit_families(d, files, [], devkit_engines, git, engine_libs)
@@ -758,10 +762,9 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             if hit is None:
                 continue
         if hit and hit[1]:
-            new = set(hit[1]) - d.families
-            if new:
-                d.families |= new
-                d.reasons.append(f"{path}: {hit[0]} -> {', '.join(sorted(new))}")
+            # A frontend's families are one model each on a pull request
+            # (changes.FRONTEND, one_model_families), anything else's in full.
+            changes.add_family_hit(d, path, hit)
             if m.get("hipep") == "gpu-family" and (gpu_fams is None or gpu_fams & set(hit[1])):
                 d.reach_hipep(f"{path}: {hit[0]} also runs oga-hipep models")
         suites = m.get("suites")
@@ -769,13 +772,13 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             continue
         # changes.py families_only: confined only when the file's suites come
         # from its families (not tests, the harness, speech code or no family).
-        # changes.py panel: a file no family owns allows a panel or holds the whole tier.
+        # changes.py panel: such a file runs a panel on a pull request.
         if isinstance(suites, list):
             d.unconfine(f"{path} changes tests or the harness")
-            d.panel_block = d.panel_block or path
+            changes.add_panel(d, path)
         elif "asr-full" in m.tags:
             d.unconfine(f"{path} is speech code the whole ASR set tests")
-            d.panel_block = d.panel_block or path
+            changes.add_panel(d, path)
         elif not (suites == "family" and hit and hit[1]):
             d.unconfine(f"{path} belongs to no model family")
             changes.add_panel(d, path)
@@ -884,6 +887,7 @@ class Inputs:
     repo: Path
     swap_verified: bool
     pull_request: bool = False
+    merge_group: bool = False
 
 
 def gather(args) -> Inputs:
@@ -908,12 +912,14 @@ def gather(args) -> Inputs:
             engines_text = None
     engines = changes.DevkitEngines.parse(engines_text)
     return Inputs(files, git, head_catalog, engines, changes.engine_library_files(engines, args.repo),
-                  args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request")
+                  args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request",
+                  getattr(args, "event", "") == "merge_group")
 
 
 def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
     """changes.main's event and swap handling, then the outputs."""
     decision.pull_request = inp.pull_request
+    decision.merge_group = inp.merge_group
     if inp.swap_verified:
         decision.skip_for_swap()
     elif inp.git and decision.devkit_stage():

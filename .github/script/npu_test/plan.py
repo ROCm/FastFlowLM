@@ -3,12 +3,18 @@
 Tiers:
   install  a handful of requests, to show an installed .deb or MSI works
   pr       one model per engine family, plus every model of a family the
-           change touches (--families)
+           change touches (--families), and one model of a family a pull
+           request touches only through its frontend (--one-model-families)
   full     every model in the catalog (nightly)
 
 The chat suite covers language models family by family, so there is no
 separate sweep of every model on a pull request: one model per engine family
-exercises the engine, and the families a change touches run in full.
+exercises the engine, and the families a change touches run in full. A
+change to a family's frontend alone (changes.py one_model_families) runs one
+model of it: every model goes through the same frontend code, and what tells
+them apart (weights, shapes, kernels) is the engine's and the catalog's. The
+draft families (API_EVERY_TOUCHED_MODEL) still run in full: their frontend
+serves two kinds of drafter, and one model would test one kind.
 
 A GPU backend run (--backend) tests that backend's models instead: one per
 family on the install and pr tiers (PR_GPU; some families only when the
@@ -243,32 +249,42 @@ SUITE_MODELS = {
 # names its models (--models) keeps the full pr list.
 API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 
-# A change to shared code no family owns but whose behaviour branches by the
-# model's format and kind (changes.py panel): the chat suite runs one small
-# model of each instead of one model of every family on the pr tier. The chat
-# suite sends no tools: per model it checks the content and reasoning split
-# (think on and off), the thinking switch, streaming, two turns, usage and
-# pictures. server: Qwen3 (<think>), LFM3 (the thinking switch through its
-# template, which model_reads_template_think reads), Qwen3.5 (the Qwen3_5VL
-# frontend, its template switch, a second vision model) and Gemma 4 (its
-# reasoning channel, pictures). Tool calls are the api suite's (its pr list,
-# gemma4-it:e2b on Linux, is unchanged) and the chat-tools CPU test's; d3:lite
-# and embed-gemma:300m keep their suites. http: the HTTP plumbing, which no
-# model's format reaches.
+# A pull request whose change reaches beyond the families it names (changes.py
+# panel: shared code, the NPU runtime, the harness, every dev-kit engine): the
+# chat suite runs one small model of each output format and kind instead of
+# one model of every family on the pr tier; the merge queue runs the whole
+# tier. The chat suite sends no tools: per model it checks the content and
+# reasoning split (think on and off), the thinking switch, streaming, two
+# turns, usage and pictures. server: Qwen3 (<think>), LFM3 (the thinking
+# switch through its template, which model_reads_template_think reads),
+# Qwen3.5 (the Qwen3_5VL frontend, its template switch, a second vision
+# model) and Gemma 4 (its reasoning channel, pictures). Tool calls are the
+# api suite's (its pr list, gemma4-it:e2b on Linux, is unchanged) and the
+# chat-tools CPU test's; d3:lite and embed-gemma:300m keep their suites.
+# http: the HTTP plumbing, which no model's format reaches.
 PANELS = {
     "server": ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"],
     "http": ["qwen3:0.6b"],
 }
 
 # On the pr tier the api suite also tests, on both OSes, one model of each chat
-# family the change touches (--families): the family's PR_CHAT pick, else its
-# smallest NPU model, so a change to a family's frontend or engine meets the
-# OpenAI contract through that family. A family PR_CHAT maps to None adds
-# none (its engine is covered by another family's pick, or it is too large;
-# gpt-oss and deepseek-r1 take the runner down in the api suite), so a qwen3
-# engine change runs api on qwen3:0.6b only. Families here add every model instead:
-# each pairs its target with a draft of its own, and speculative decoding is
-# where that contract broke before (#1252, #1347).
+# family the change touches (--families, --one-model-families): the family's
+# PR_CHAT pick, else its smallest NPU model, so a change to a family's frontend
+# or engine meets the OpenAI contract through that family. A family PR_CHAT
+# maps to None adds none (its engine is covered by another family's pick, or it
+# is too large; gpt-oss and deepseek-r1 take the runner down in the api suite),
+# so a qwen3 engine change runs api on qwen3:0.6b only. Families here add every
+# model instead: each pairs its target with a draft of its own, and speculative
+# decoding is where that contract broke before (#1252, #1347).
+#
+# They are also the draft families that stay in full when only their frontend
+# changed (--one-model-families moves them to --families): one frontend
+# (Gemma4e_DFlash, Gemma4e_DFlash_Flash in modeling_gemma4e_dflash.cpp) serves
+# two kinds of drafter, an MTP assistant (a package with mtp_weight.q4nx,
+# load_mtp_assistant) and a DFlash draft (load_draft), and each family has a
+# model of each kind. One model, the smallest, would be the MTP one, and a
+# break on the DFlash side would pass its own pull request. changes.py's
+# TWO_DRAFTER_FAMILIES holds the same families, so its outputs say so too.
 API_EVERY_TOUCHED_MODEL = {"gemma4e-dflash", "gemma4e-dflash-flash"}
 
 INSTALL_CHAT = ["qwen3:0.6b"]
@@ -349,14 +365,23 @@ class Plan:
     def __init__(self, catalog: dict[str, Model], tier: str, families: list[str],
                  only_models: list[str] | None = None, backend: str = "",
                  required: list[str] | None = None, host_os: str = "",
-                 families_only: bool = False, panel: str = ""):
+                 families_only: bool = False, panel: str = "",
+                 one_model_families: list[str] | None = None):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
             raise ValueError(f"unknown GPU backend {backend!r}")
         self.catalog = catalog
         self.tier = tier
-        self.families = set(families)
+        # --one-model-families (changes.py one_model_families, pull requests
+        # only): families the change touches through their frontend alone.
+        # The pr tier tests one model of each (_pick) in every suite their
+        # models run, not every model; one in --families too runs in full,
+        # and so does a draft family (API_EVERY_TOUCHED_MODEL), whose one
+        # frontend serves two kinds of drafter that one model cannot cover.
+        one_model = set(one_model_families or ())
+        self.families = set(families) | (one_model & API_EVERY_TOUCHED_MODEL)
+        self.one_model_families = one_model - self.families
         self.only_models = only_models
         self.backend = backend  # empty: the NPU backends
         # Models the change adds (changes.py new_models), or for a GPU backend
@@ -406,22 +431,46 @@ class Plan:
     def _family(self, family: str) -> list[str]:
         return [m.id for m in self.catalog.values() if m.family == family]
 
+    @property
+    def touched_families(self) -> set[str]:
+        """Every family the change touches: in full (--families) or through
+        its frontend alone (--one-model-families)."""
+        return self.families | self.one_model_families
+
+    @staticmethod
+    def _pick(family: str, members: list[Model]) -> str:
+        """One model of a family among members: PR_CHAT's pick when it is
+        one of them, else the smallest (catalog size). A family PR_CHAT maps
+        to None gets its smallest: None only keeps it out of the one model of
+        every family, not out of a run that touches it."""
+        pick = PR_CHAT.get(family)
+        return pick if pick in {m.id for m in members} else min(members, key=lambda m: (m.size, m.id)).id
+
     def _added(self, predicate) -> list[str]:
         """The models the change adds that predicate accepts."""
         return [m for m in self.required if m in self.catalog and predicate(self.catalog[m])]
 
     def _touched(self, predicate) -> list[str]:
-        """Models of the families the change touches, and the models it adds."""
-        return [m.id for m in self.catalog.values()
-                if (m.family in self.families or m.id in self.required) and predicate(m)]
+        """Models of the families the change touches, and the models it adds,
+        that predicate accepts: every one of a --families family, one of a
+        --one-model-families family (_pick among those this backend runs, so
+        each suite that runs the family's models gets one)."""
+        out = [m.id for m in self.catalog.values()
+               if (m.family in self.families or m.id in self.required) and predicate(m)]
+        for family in sorted(self.one_model_families):
+            members = [m for m in self.catalog.values()
+                       if m.family == family and predicate(m) and self.backend_serves(m.id)]
+            if members:
+                out.append(self._pick(family, members))
+        return out
 
     def _api_touched(self) -> list[str]:
         """The pr tier's api models for the touched chat families: one per
         family (PR_CHAT's pick, else its smallest model this backend runs;
         none when PR_CHAT maps it to None), every model of an
-        API_EVERY_TOUCHED_MODEL family."""
+        API_EVERY_TOUCHED_MODEL family (always in full: see there)."""
         out = []
-        for family in sorted(self.families):
+        for family in sorted(self.touched_families):
             members = [m for m in self.catalog.values()
                        if m.family == family and is_chat(m) and self.backend_serves(m.id)]
             if not members:
@@ -435,9 +484,7 @@ class Plan:
                 # api; gpt-oss and deepseek-r1 also take the runner down there):
                 # the chat suite tests it, and api only a model the change adds.
                 continue
-            pick = PR_CHAT.get(family)
-            out.append(pick if pick in {m.id for m in members}
-                       else min(members, key=lambda m: (m.size, m.id)).id)
+            out.append(self._pick(family, members))
         return out
 
     def chat(self) -> list[str]:
@@ -453,7 +500,7 @@ class Plan:
                 return self._known(m.id for m in models)
             picked = []
             for family in sorted({m.family for m in models}):
-                if family in PR_GPU_WHEN_TOUCHED and family not in self.families:
+                if family in PR_GPU_WHEN_TOUCHED and family not in self.touched_families:
                     continue
                 members = [m for m in models if m.family == family]
                 smallest = min(members, key=lambda m: (m.size, m.id))

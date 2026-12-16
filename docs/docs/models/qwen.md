@@ -836,7 +836,7 @@ The `-r` option determines the image's height:
 - The sampling defaults follow the [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)'s thinking-mode setting: `temperature` 1.0, `top_p` 0.95, `top_k` 20. A request's own values replace them.
 - Prefill and the whole decode step's matrix work (experts, dense projections and lm_head) run on the NPU. The model needs about 25 GB of memory; a 64 GB or larger system is recommended.
 - The multi-token prediction head of the base model is not part of the package.
-- Image understanding adapts to image size. Use lower-resolution images (720p or below) unless high resolution is required (e.g. OCR on small text).
+- Image understanding adapts to image size: time to first token is about 2.1 s at 720p and 23 s at 2160p on a Ryzen AI MAX+ 395 with v1.0.17 ([benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/)). Use lower-resolution images (720p or below) unless high resolution is required (e.g. OCR on small text).
 - Video understanding is not supported yet.
 
 ---
