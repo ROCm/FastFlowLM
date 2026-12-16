@@ -7,90 +7,57 @@
 #include "common.h"
 #include <math.h>
 
-void apply_softmax(
-    bf16*__restrict pS,
-    bf16*__restrict new_m_local
-){
-    const bf16*__restrict p_in = pS;
-    bf16*__restrict p_out = pS;
-#if !defined(__chess__)
-    // Peano: a key block's 16 rows x 16 keys are 256 values in a row, so do 4 rows per 64-lane vector
-    // (same per-lane math as the 16-lane loop below).
-    for (int g = 0; g < lq / 4; g++){
-        const aie::vector<bf16, 64> m4 = aie::concat(aie::broadcast<bf16, 16>(new_m_local[4 * g]),
-                                                     aie::broadcast<bf16, 16>(new_m_local[4 * g + 1]),
-                                                     aie::broadcast<bf16, 16>(new_m_local[4 * g + 2]),
-                                                     aie::broadcast<bf16, 16>(new_m_local[4 * g + 3]));
-        for (int b = 0; b < 8; b++){
-            aie::vector<bf16, 64> s_vec = aie::load_v<64>(p_in + b * lq * lk + g * 4 * lk);
-            aie::accum<accfloat, 64> x = aie::mac(aie::mul(m4, neg_exp_scale), s_vec, exp_scale);
-            aie::store_v(p_out + b * lq * lk + g * 4 * lk, aie::exp2<bf16>(x.template to_vector<float>()));
-        }
-    }
-    return;
-#endif
-    for (int q = 0; q < lq; q++){
-        aie::accum<accfloat, 16> minus_m = aie::mul(aie::broadcast<bf16, 16>(new_m_local[q]), neg_exp_scale);
-        for (int b = 0; b < 8; b++)
-        chess_prepare_for_pipelining chess_loop_range(8, 8)
-        {
-            aie::vector<bf16, 16> s_vec = aie::load_v<16>(p_in + b * lq * lk + q * lk);
-            aie::accum<accfloat, 16> x = aie::mac(minus_m, s_vec, exp_scale);
-            aie::store_v(p_out + b * lq * lk + q * lk, aie::exp2<bf16>(x.template to_vector<float>()));
-        }
-    }
+// The S of a 16-key tile is four 8 x 8 tiles, [rows 0-7 keys 0-7][rows 0-7 keys 8-15][rows 8-15 keys 0-7][rows 8-15 keys
+// 8-15], lane r * 8 + z (as the QK MMULs leave them). The running max m of the 16 rows is two such tiles (rows 0-7, rows
+// 8-15): lane r * 8 + z holds the max of row r over the lanes z seen so far.
+
+// lane r * 8 + z = v[r]
+inline aie::vector<bf16, 64> rows8(const bf16 *v) {
+    return aie::concat(aie::broadcast<bf16, 8>(v[0]), aie::broadcast<bf16, 8>(v[1]), aie::broadcast<bf16, 8>(v[2]),
+                       aie::broadcast<bf16, 8>(v[3]), aie::broadcast<bf16, 8>(v[4]), aie::broadcast<bf16, 8>(v[5]),
+                       aie::broadcast<bf16, 8>(v[6]), aie::broadcast<bf16, 8>(v[7]));
 }
 
-// Bidirectional sliding window: query q (row i of the tile: q = inner_q + i) keeps key k (lane z of the 16-key tile at
-// k_cur: k = k_cur + z) when q - window <= k <= q + window and k < L_valid; the rest become the most negative bf16.
-// Also folds the kept scores into the running max m.
+// the max of each of the 16 rows of m
+inline aie::vector<bf16, lq> row_max(const bf16 *m) {
+    aie::vector<bf16, 64> t0 = aie::transpose(aie::load_v<64>(m), 8, 8);        // lane z * 8 + r
+    aie::vector<bf16, 64> t1 = aie::transpose(aie::load_v<64>(m + 64), 8, 8);
+    aie::vector<bf16, 32> a0 = aie::max(t0.template extract<32>(0), t0.template extract<32>(1));
+    aie::vector<bf16, 32> a1 = aie::max(t1.template extract<32>(0), t1.template extract<32>(1));
+    aie::vector<bf16, 16> b0 = aie::max(a0.template extract<16>(0), a0.template extract<16>(1));
+    aie::vector<bf16, 16> b1 = aie::max(a1.template extract<16>(0), a1.template extract<16>(1));
+    return aie::max(aie::concat(b0.template extract<8>(0), b1.template extract<8>(0)),
+                    aie::concat(b0.template extract<8>(1), b1.template extract<8>(1)));
+}
+
+// Bidirectional sliding window: query q = inner_q + row keeps key k = k_cur + key when q - window <= k <= q + window and
+// k < L_valid; the rest become the most negative bf16. Also folds the kept scores into the running max m. lanes: z - r
+// (64 values) then z (64 values) of lane r * 8 + z.
 void apply_mask_and_get_max(
     bf16*__restrict pS,
     bf16*__restrict m,
+    const int16*__restrict lanes,
     int inner_q,
     int window,
     int k_cur,
     int L_valid
 ){
     const bool fully_visible = k_cur >= inner_q + lq - 1 - window && k_cur + lk - 1 <= inner_q + window && k_cur + lk <= L_valid;
-    if (fully_visible){
-        // the 16 x 16 block and running max are 256 values in a row, 64 lanes at a time
-        for (int i = 0; i < lq * lk / 64; i++){
-            aie::vector<bf16, 64> s_vec = aie::load_v<64>(pS + i * 64);
-            aie::vector<bf16, 64> m_vec = aie::load_v<64>(m + i * 64);
-            aie::store_v(m + i * 64, aie::max(m_vec, s_vec));
+    if (!fully_visible){
+        const aie::vector<int16, 64> dzr = aie::load_v<64>(lanes);
+        const aie::vector<int16, 64> z = aie::load_v<64>(lanes + 64);
+        for (int t = 0; t < 4; t++){
+            const int rt = t >> 1, ct = t & 1;
+            // k - q = base + z - r
+            const int base = k_cur + 8 * ct - inner_q - 8 * rt;
+            aie::mask<64> keep = aie::ge(dzr, aie::broadcast<int16, 64>((int16)(-window - base))) &
+                                 aie::le(dzr, aie::broadcast<int16, 64>((int16)(window - base))) &
+                                 aie::lt(z, aie::broadcast<int16, 64>((int16)(L_valid - k_cur - 8 * ct)));
+            aie::store_v(pS + t * 64, aie::select(bf16(-0x1.FEp127f), aie::load_v<64>(pS + t * 64), keep));
         }
-        return;
     }
-    // Built on each call: Peano's loader does not initialize globals.
-    alignas(aie::vector_decl_align) int idx_array[16];
-    for (int z = 0; z < 16; z++) idx_array[z] = 15 - z;
-    aie::vector<int, 16> idx_vec = aie::load_v<16>(idx_array);
-    // row i keeps lanes z with k_cur + z > lo + i and k_cur + z <= hi + i (lo = inner_q - window - 1, hi = inner_q + window),
-    // written as k_cur + 15 - i > (lo + 15 - z) and k_cur + 15 - i <= (hi + 15 - z)
-    int lo = inner_q - window - 1;
-    lo = lo > -16 ? lo : -16;
-    aie::vector<int, lk> l_vec = aie::add(aie::broadcast<int, lk>(lo), idx_vec);
-    aie::vector<int, lk> r_vec = aie::add(aie::broadcast<int, lk>(inner_q + window), idx_vec);
-    // keys at or past L_valid (padding) are masked for every row: k_cur + z < L_valid <=> 15 - z > k_cur + 15 - L_valid
-    const bool tail = k_cur + lk > L_valid;
-    aie::mask<lk> mask_v = aie::lt(k_cur + 15 - L_valid, idx_vec);
-
-    for (int i = 0; i < lq; i++){
-        int current_idx = k_cur + 15 - i;
-        aie::mask<lk> mask_l = aie::gt(current_idx, l_vec);
-        aie::mask<lk> mask_r = aie::le(current_idx, r_vec);
-        aie::vector<bf16, lk> In_vec = aie::load_v<lk>(pS);
-        aie::vector<bf16, lk> s_vec = aie::select(bf16(-0x1.FEp127f), In_vec, mask_r);
-        s_vec = aie::select(bf16(-0x1.FEp127f), s_vec, mask_l);
-        if (tail) s_vec = aie::select(bf16(-0x1.FEp127f), s_vec, mask_v);
-
-        aie::vector<bf16, lk> m_vec = aie::load_v<lk>(m);
-        aie::store_v(pS, s_vec);
-        aie::store_v(m, aie::max(m_vec, s_vec));
-        pS += lk;
-        m += lk;
-    }
+    aie::store_v(m, aie::max(aie::load_v<64>(m), aie::max(aie::load_v<64>(pS), aie::load_v<64>(pS + 64))));
+    aie::store_v(m + 64, aie::max(aie::load_v<64>(m + 64), aie::max(aie::load_v<64>(pS + 128), aie::load_v<64>(pS + 192))));
 }
 
 // c = exp(prev_m - new_m) per row; exactly 1 where the running max was kept.
@@ -118,101 +85,6 @@ bool calculate_c(float* c, bf16* prev_m_local, bf16* new_m_local) {
     }
     return moved_rows > 0;
 #endif
-}
-
-void reorder_s(bf16*__restrict pS) {
-    for (int b = 0; b < 8; b++){
-        bf16 *pS1 = pS + b * 256;
-        aie::vector<bf16, 64> S0 = aie::load_v<64>(pS1);
-        aie::vector<bf16, 32> S00 = aie::filter_even(S0, 8);
-        aie::vector<bf16, 32> S01 = aie::filter_odd(S0, 8);
-        aie::vector<bf16, 64> S1 = aie::load_v<64>(pS1 + 64);
-        aie::vector<bf16, 32> S10 = aie::filter_even(S1, 8);
-        aie::vector<bf16, 32> S11 = aie::filter_odd(S1, 8);
-        aie::vector<bf16, 64> S2 = aie::load_v<64>(pS1 + 128);
-        aie::vector<bf16, 32> S20 = aie::filter_even(S2, 8);
-        aie::vector<bf16, 32> S21 = aie::filter_odd(S2, 8);
-        aie::vector<bf16, 64> S3 = aie::load_v<64>(pS1 + 192);
-        aie::vector<bf16, 32> S30 = aie::filter_even(S3, 8);
-        aie::vector<bf16, 32> S31 = aie::filter_odd(S3, 8);
-
-        S0 = aie::concat(S00, S10);
-        S1 = aie::concat(S01, S11);
-        S2 = aie::concat(S20, S30);
-        S3 = aie::concat(S21, S31);
-
-        aie::store_v(pS1, S0);
-        aie::store_v(pS1 + 64, S1);
-        aie::store_v(pS1 + 128, S2);
-        aie::store_v(pS1 + 192, S3);
-    }
-}
-
-void calculate_l(float* l, float*__restrict c, bf16*__restrict pS) {
-    // calculate l
-    using MMUL = aie::mmul<8, 8, 8, bf16, bf16, accauto>;
-
-    // calculte l = correct * l_left + sum(f)
-    aie::vector<bf16, 64> Ones = aie::broadcast<bf16, 64>(1.0f);
-    aie::vector<bf16, MMUL::size_C> acc_C0 = aie::zeros<bf16, MMUL::size_C>(); 
-    aie::vector<bf16, MMUL::size_C> acc_C1 = aie::zeros<bf16, MMUL::size_C>(); 
-    MMUL C0(acc_C0);
-    MMUL C1(acc_C1);
-
-#if !defined(__chess__)
-    // Peano: what the emulated mmul::mac does (A and transpose(B) to bfp16, native mac), with the constant B
-    // converted once instead of on every mac
-    using ACC = aie::accum<accfloat, 64>;
-    const auto ones_bfp = ::to_v64bfp16ebs8(ACC(aie::transpose(Ones, 8, 8)));
-    ACC acc0(acc_C0);
-    ACC acc1(acc_C1);
-    for (int b = 0; b < 8; b++){
-        bf16 *pS1 = pS + b * 256;
-        aie::vector<bf16, 64> S0 = aie::load_v<64>(pS1);
-        aie::vector<bf16, 64> S1 = aie::load_v<64>(pS1 + 64);
-        aie::vector<bf16, 64> S2 = aie::load_v<64>(pS1 + 128);
-        aie::vector<bf16, 64> S3 = aie::load_v<64>(pS1 + 192);
-
-        acc0 = ::mac_8x8_8x8T_conf(::to_v64bfp16ebs8(ACC(S0)), ones_bfp, acc0, 0, 0, 0);
-        acc1 = ::mac_8x8_8x8T_conf(::to_v64bfp16ebs8(ACC(S2)), ones_bfp, acc1, 0, 0, 0);
-
-        acc0 = ::mac_8x8_8x8T_conf(::to_v64bfp16ebs8(ACC(S1)), ones_bfp, acc0, 0, 0, 0);
-        acc1 = ::mac_8x8_8x8T_conf(::to_v64bfp16ebs8(ACC(S3)), ones_bfp, acc1, 0, 0, 0);
-    }
-    C0 = MMUL(acc0.template to_vector<float>());
-    C1 = MMUL(acc1.template to_vector<float>());
-#else
-    for (int b = 0; b < 8; b++){
-        bf16 *pS1 = pS + b * 256;
-        aie::vector<bf16, 64> S0 = aie::load_v<64>(pS1);
-        aie::vector<bf16, 64> S1 = aie::load_v<64>(pS1 + 64);
-        aie::vector<bf16, 64> S2 = aie::load_v<64>(pS1 + 128);
-        aie::vector<bf16, 64> S3 = aie::load_v<64>(pS1 + 192);
-
-        C0.mac(S0, Ones);
-        C1.mac(S2, Ones);
-
-        C0.mac(S1, Ones);
-        C1.mac(S3, Ones);
-    }
-#endif
-
-    auto sum0 = aie::filter_even(C0.template to_vector<float>(), 4);
-    auto sum00 = aie::filter_even(sum0, 2);
-    auto sum01 = aie::filter_even(sum00, 1);
-    auto sum1 = aie::filter_even(C1.template to_vector<float>(), 4);
-    auto sum10 = aie::filter_even(sum1, 2);
-    auto sum11 = aie::filter_even(sum10, 1);
-    auto sum2 = aie::concat(sum01, sum11);
-    aie::accum<accfloat, 16> sum;
-    sum.from_vector(sum2);
-
-    aie::vector<float, 16> c_float32 = aie::load_v<16>(c);
-    aie::vector<float, 16> l_float32 = aie::load_v<16>(l);
-
-    aie::accum<accfloat, 16> l_out;
-    l_out = mac_elem_16_accuracy_safe(l_float32, c_float32, sum, 0, 0, 0);
-    aie::store_v(l, l_out.template to_vector<float>());
 }
 
 // y = c y per row. c is a bf16 exp2 result, so it is exact in bf16, and y = hi + lo (two bf16) to 2^-16: two bf16 products
@@ -275,85 +147,54 @@ void _attn_qk_bfp16(bf16 *__restrict pS, const bfp16ebs8 *__restrict pQ, const b
         C11 = mac_8x8_8x8T(Q1b, K1b, C11);
     }
     }
-    auto mout0 = aie::interleave_zip(C00.template to_vector<bf16>(), C01.template to_vector<bf16>(), 8);
-    auto mout1 = aie::interleave_zip(C10.template to_vector<bf16>(), C11.template to_vector<bf16>(), 8);
-
-    aie::store_v(pS, mout0.first);
-    aie::store_v(pS + 64, mout0.second);
-    aie::store_v(pS + 128, mout1.first);
-    aie::store_v(pS + 192, mout1.second);
+    aie::store_v(pS, C00.template to_vector<bf16>());
+    aie::store_v(pS + 64, C01.template to_vector<bf16>());
+    aie::store_v(pS + 128, C10.template to_vector<bf16>());
+    aie::store_v(pS + 192, C11.template to_vector<bf16>());
 }
 
-// y += p v for one 16-key tile. p: the 16 x 16 softmax tile after reorder_s (four 8 x 8 tiles), turned into bfp16
-// here; V arrives transposed as bfp16 tiles [dh/8][2][72 B] (a tile: 8 dh x 8 keys, each dh one block of 8 keys).
-void _attn_fv_bfp16(float *__restrict pY, const bf16 *__restrict pS, const bfp16ebs8 *__restrict pV) {
+// One 16-row half of a 128-key block: P = exp(S - m) of its 8 key tiles as bfp16 blocks [key tile 0..7][P0 P1 P2 P3][72 B]
+// (P0 / P1: rows 0-7, keys 0-7 / 8-15 of the tile; P2 / P3: rows 8-15) into out, and l = c l + the row sums of that
+// bfp16 P (what P V multiplies). out may be s itself or lie before it: 288 B per tile out, 512 B per tile in.
+void softmax_p_l(bfp16ebs8 *out, const bf16 *s, const bf16 *new_m, float *l, const float *c) {
     using ACC = aie::accum<accfloat, 64>;
-    constexpr unsigned size_C = 64;
-    aie::block_vector<bfp16ebs8, 64> P0 = ACC(aie::load_v<64>(pS)).template to_vector<bfp16ebs8>();
-    aie::block_vector<bfp16ebs8, 64> P1 = ACC(aie::load_v<64>(pS + 64)).template to_vector<bfp16ebs8>();
-    aie::block_vector<bfp16ebs8, 64> P2 = ACC(aie::load_v<64>(pS + 128)).template to_vector<bfp16ebs8>();
-    aie::block_vector<bfp16ebs8, 64> P3 = ACC(aie::load_v<64>(pS + 192)).template to_vector<bfp16ebs8>();
-    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sV(pV);
-
-    float *__restrict pY1 = pY;
-    float *__restrict pY2 = pY + (dh / 8) * size_C;
-
-    for (unsigned j = 0; j < dh / 8; j += 2)
-    chess_prepare_for_pipelining chess_loop_range(dh / 16, dh / 16) {
-        aie::block_vector<bfp16ebs8, 64> V00 = sV.pop();
-        aie::block_vector<bfp16ebs8, 64> V01 = sV.pop();
-        aie::block_vector<bfp16ebs8, 64> V10 = sV.pop();
-        aie::block_vector<bfp16ebs8, 64> V11 = sV.pop();
-
-        ACC Y00(aie::load_v<size_C>(pY1));
-        ACC Y01(aie::load_v<size_C>(pY1 + size_C));
-        ACC Y10(aie::load_v<size_C>(pY2));
-        ACC Y11(aie::load_v<size_C>(pY2 + size_C));
-
-        Y00 = mac_8x8_8x8T(P0, V00, Y00);
-        Y01 = mac_8x8_8x8T(P0, V10, Y01);
-        Y10 = mac_8x8_8x8T(P2, V00, Y10);
-        Y11 = mac_8x8_8x8T(P2, V10, Y11);
-
-        Y00 = mac_8x8_8x8T(P1, V01, Y00);
-        Y01 = mac_8x8_8x8T(P1, V11, Y01);
-        Y10 = mac_8x8_8x8T(P3, V01, Y10);
-        Y11 = mac_8x8_8x8T(P3, V11, Y11);
-
-        aie::store_v(pY1, Y00.template to_vector<float>());
-        aie::store_v(pY1 + size_C, Y01.template to_vector<float>());
-        aie::store_v(pY2, Y10.template to_vector<float>());
-        aie::store_v(pY2 + size_C, Y11.template to_vector<float>());
-        pY1 += 2 * size_C;
-        pY2 += 2 * size_C;
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> po(out);
+    const ACC minus_m0 = aie::mul(rows8(new_m), neg_exp_scale);
+    const ACC minus_m1 = aie::mul(rows8(new_m + 8), neg_exp_scale);
+    const aie::block_vector<bfp16ebs8, 64> ones = ACC(aie::broadcast<bf16, 64>(1.0f)).template to_vector<bfp16ebs8>();
+    ACC acc0(aie::zeros<bf16, 64>());
+    ACC acc1(aie::zeros<bf16, 64>());
+    for (int kt = 0; kt < 8; kt++){
+        const bf16 *t = s + kt * 256;
+        aie::vector<bf16, 64> S0 = aie::load_v<64>(t);
+        aie::vector<bf16, 64> S1 = aie::load_v<64>(t + 64);
+        aie::vector<bf16, 64> S2 = aie::load_v<64>(t + 128);
+        aie::vector<bf16, 64> S3 = aie::load_v<64>(t + 192);
+        aie::block_vector<bfp16ebs8, 64> P0 = ACC(aie::exp2<bf16>(aie::mac(minus_m0, S0, exp_scale).template to_vector<float>())).template to_vector<bfp16ebs8>();
+        aie::block_vector<bfp16ebs8, 64> P1 = ACC(aie::exp2<bf16>(aie::mac(minus_m0, S1, exp_scale).template to_vector<float>())).template to_vector<bfp16ebs8>();
+        aie::block_vector<bfp16ebs8, 64> P2 = ACC(aie::exp2<bf16>(aie::mac(minus_m1, S2, exp_scale).template to_vector<float>())).template to_vector<bfp16ebs8>();
+        aie::block_vector<bfp16ebs8, 64> P3 = ACC(aie::exp2<bf16>(aie::mac(minus_m1, S3, exp_scale).template to_vector<float>())).template to_vector<bfp16ebs8>();
+        po << P0;
+        po << P1;
+        po << P2;
+        po << P3;
+        acc0 = mac_8x8_8x8T(P0, ones, acc0);
+        acc1 = mac_8x8_8x8T(P2, ones, acc1);
+        acc0 = mac_8x8_8x8T(P1, ones, acc0);
+        acc1 = mac_8x8_8x8T(P3, ones, acc1);
     }
-}
-
-
-// The softmax tiles of a whole 128-key block (both halves) as bfp16 blocks, in place at the start of s: [half][key tile
-// 0..7][P0 P1 P2 P3][72 B] (what _attn_fv_bfp16 converted tile by tile; the same conversion, once per block).
-// Writes never pass the bytes still to be read: 288 B per tile out, 512 B per tile in.
-void convert_p_bfp16(bf16 *__restrict s) {
-    using ACC = aie::accum<accfloat, 64>;
-    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out((bfp16ebs8*)s);
-    for (int hh = 0; hh < halves; hh++){
-        for (int kt = 0; kt < 8; kt++){
-            const bf16 *p = s + hh * lq * lk_block + kt * 256;
-            aie::block_vector<bfp16ebs8, 64> P0 = ACC(aie::load_v<64>(p)).template to_vector<bfp16ebs8>();
-            aie::block_vector<bfp16ebs8, 64> P1 = ACC(aie::load_v<64>(p + 64)).template to_vector<bfp16ebs8>();
-            aie::block_vector<bfp16ebs8, 64> P2 = ACC(aie::load_v<64>(p + 128)).template to_vector<bfp16ebs8>();
-            aie::block_vector<bfp16ebs8, 64> P3 = ACC(aie::load_v<64>(p + 192)).template to_vector<bfp16ebs8>();
-            out << P0;
-            out << P1;
-            out << P2;
-            out << P3;
-        }
-    }
+    // every lane of row r holds its sum: take lane r * 8
+    auto sum0 = aie::filter_even(aie::filter_even(aie::filter_even(acc0.template to_vector<float>(), 4), 2), 1);
+    auto sum1 = aie::filter_even(aie::filter_even(aie::filter_even(acc1.template to_vector<float>(), 4), 2), 1);
+    aie::accum<accfloat, 16> sum;
+    sum.from_vector(aie::concat(sum0, sum1));
+    aie::accum<accfloat, 16> l_out = mac_elem_16_accuracy_safe(aie::load_v<16>(l), aie::load_v<16>(c), sum, 0, 0, 0);
+    aie::store_v(l, l_out.template to_vector<float>());
 }
 
 // y += P V for one piece of V^T: dh blocks jj, jj + 1 of all 128 keys of the block, laid out [key tile 0..7][V00 V01 V10
 // V11][72 B] (V00: dh block jj, keys 0-7 of the tile; V01: dh block jj, keys 8-15; V10 / V11: dh block jj + 1). Per tile
-// the 8 MMULs are the ones _attn_fv_bfp16 did; the four y tiles of a half stay in the accumulators over the 8 key tiles,
+// each half does 8 MMULs; the four y tiles of a half stay in the accumulators over the 8 key tiles,
 // so y is loaded and stored once per block instead of once per key tile.
 void _attn_pv_pair(float *__restrict y, const bfp16ebs8 *__restrict pb, const bfp16ebs8 *__restrict v, int jj) {
     using ACC = aie::accum<accfloat, 64>;

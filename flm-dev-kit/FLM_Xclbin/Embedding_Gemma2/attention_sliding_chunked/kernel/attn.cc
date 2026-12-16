@@ -87,6 +87,14 @@ extern "C" {
         int i = 0;
         int L_div_l;
         int pointer_block_inner_q[halves];
+        // per lane r * 8 + z of an 8 x 8 S tile: z - r, then z (the mask's offsets)
+        alignas(aie::vector_decl_align) int16 lanes[128];
+        for (int r = 0; r < 8; r++){
+            for (int z = 0; z < 8; z++){
+                lanes[r * 8 + z] = z - r;
+                lanes[64 + r * 8 + z] = z;
+            }
+        }
         do{
             for (int h = 0; h < halves; h++){
                 aie::store_v(prev_m_local[h], neg_inf);
@@ -144,10 +152,8 @@ extern "C" {
                     continue;
                 }
                 for (int h = 0; h < halves; h++){
-                    for (int j = 0; j < lq; j++){
-                        aie::vector<bf16, lk> m_vec = aie::broadcast<bf16, lk>(prev_m_local[h][j]);
-                        aie::store_v(m + h * lq * lk + j * lk, m_vec);
-                    }
+                    aie::store_v(m + h * 128, rows8(prev_m_local[h]));
+                    aie::store_v(m + h * 128 + 64, rows8(prev_m_local[h] + 8));
                 }
                 // K tile j: dh 0 .. 127 on port a, 128 .. 255 on port b
                 for (int j = 0; j < 8; j++){
@@ -161,31 +167,26 @@ extern "C" {
                     _lock_release(a_prod_lock);
                     _lock_release(b_prod_lock);
                     for (int h = 0; h < halves; h++){
-                        apply_mask_and_get_max(s + h * lq * lk_block + j * lq * lk, m + h * lq * lk, pointer_block_inner_q[h], window_size, k_cur, L_valid);
+                        apply_mask_and_get_max(s + h * lq * lk_block + j * lq * lk, m + h * 128, lanes, pointer_block_inner_q[h], window_size,
+                                               k_cur, L_valid);
                     }
                 }
                 for (int h = 0; h < halves; h++){
-                    bf16 *s_h = s + h * lq * lk_block;
-                    for (int j = 0; j < lq; j++){
-                        aie::vector<bf16, lk> m_vec = aie::load_v<lk>(m + h * lq * lk + j * lk);
-                        new_m_local[h][j] = (bf16)aie::reduce_max(m_vec);
-                    }
+                    aie::store_v(new_m_local[h], row_max(m + h * 128));
                     {
                         aie::vector<bf16, lq> prev_m = aie::load_v<lq>(prev_m_local[h]);
                         aie::vector<bf16, lq> new_m = aie::load_v<lq>(new_m_local[h]);
                         aie::vector<bf16, lq> limit = aie::add(prev_m, lazy_max_step);
                         aie::store_v(new_m_local[h], aie::select(prev_m, new_m, aie::gt(new_m, limit)));
                     }
-                    apply_softmax(s_h, new_m_local[h]);
                     // y only needs rescaling when a row's running max moved (never in the first block computed)
                     const bool rescale = calculate_c(c[h], prev_m_local[h], new_m_local[h]) && !first;
-                    reorder_s(s_h);
-                    calculate_l(l[h], c[h], s_h);
+                    // P of half h as bfp16 at byte h x 2304 of s (half 0's S is used up by then)
+                    softmax_p_l((bfp16ebs8*)((uint8_t*)s + h * 2304), s + h * lq * lk_block, new_m_local[h], l[h], c[h]);
                     if (rescale){
                         calculate_y(y + h * lq * dh, c[h]);
                     }
                 }
-                convert_p_bfp16(s);
                 // V^T piece j: dh blocks 2 j, 2 j + 1 on port a, dh / 16 + 2 j, dh / 16 + 2 j + 1 on port b
                 for (int j = 0; j < 8; j++){
                     bf16 *v0 = take_a();
