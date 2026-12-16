@@ -17,8 +17,8 @@ name: npu3 packages
 #                 Linux tar.gz (artifact fastflowlm_linux_<sha>).
 #   win-package   win-build.yml, XRT with the aie4 engines: the Windows zip
 #                 (artifact fastflowlm_win_<sha>). GitHub-hosted.
-#   corelib-sdk   The only self-hosted job, and a small one, on any
-#                 self-hosted runner (Windows or Linux): it downloads the
+#   corelib-sdk   A small self-hosted job, on any npu3 runner (Windows or
+#                 Linux): it downloads the
 #                 ryzenai-corelib SDK zip that src/include/core/corelib_api.hpp
 #                 pins, from the internal Artifactory that only runners inside
 #                 the network reach (fetch_corelib.ps1 -DownloadOnly, or
@@ -127,11 +127,12 @@ jobs:
 
   # The corelib SDK zip: the internal Artifactory is reachable only from
   # inside the network, so this download is the one corelib step on a
-  # self-hosted runner. Any of them will do, Windows or Linux; it writes only
-  # under RUNNER_TEMP.
+  # self-hosted runner. Any npu3 machine will do (Windows or Linux; it writes
+  # only under RUNNER_TEMP). Not bare self-hosted: that also matches the
+  # signing and auto-label runners.
   corelib-sdk:
     name: Fetch ryzenai-corelib
-    runs-on: [self-hosted]
+    runs-on: [self-hosted, npu3]
     timeout-minutes: 15
     permissions:
       contents: read
