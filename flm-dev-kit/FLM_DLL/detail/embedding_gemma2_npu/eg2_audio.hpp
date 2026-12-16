@@ -8,6 +8,7 @@
 ///        attention, the depthwise conv and the norms on the host.
 #pragma once
 #include <map>
+#include <tuple>
 #include <string>
 #include <utility>
 #include <vector>
@@ -100,10 +101,11 @@ class EG2_AudioTower{
         npu_app_manager* mm;
         npu_app mm_bo;
         uint32_t H = 0, I = 0;
-        std::map<std::pair<int, uint32_t>, npu_app> mm_apps;      // (kind, rows)
-        npu_app& mm_app(int kind, uint32_t rows);
+        std::map<std::tuple<int, uint32_t, uint32_t>, npu_app> mm_apps;   // (kind, first row, rows): a pipeline chunk's
+        npu_app& mm_app(int kind, uint32_t r0, uint32_t rows);
         uint32_t mm_rows = 0;                                     // rows the operands below hold
-        buffer<uint8_t> mx, my, mhid;                             // x (Din H), y (act 6, Dout 3 H), FFN hidden channels
+        buffer<uint8_t> mx, my, mhid;                             // x (Din H); y (act 6, Dout up to 3 H: a chunk's
+                                                                  // in x_bytes(chunk rows, 3 H) of its own); FFN hidden channels
 
         // host operands: the residual stream, q / k / v / attention output [rows][H], the conv's input (per clip
         // padded_requirement zero rows, then its frames) and output

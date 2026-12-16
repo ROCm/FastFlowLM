@@ -116,16 +116,24 @@ void audio_attention(
     int num_positions,
     float softcap,
     float invalid_logits_value,
-    int threads
+    int threads,
+    int row_lo,
+    int row_hi
 ) {
     const int past = context_left - 1;
     const int cs = chunk_size + past + context_right;
     const int P = num_positions, C = chunk_size, H = hidden_size;
     const int hd_vecs = head_dim / 16;
     const float inv_softcap = 1.0f / softcap;
-    // the tasks: (clip, block, head)
-    std::vector<int> task0(block_attention_mask_per_audio.size() + 1, 0);
-    for (size_t i = 0; i < block_attention_mask_per_audio.size(); i++) task0[i + 1] = task0[i] + num_blocks_per_audio[i] * num_heads;
+    // the tasks: (clip, block, head) of the blocks with rows in [row_lo, row_hi), from block blk0[i] of clip i
+    const size_t NA = block_attention_mask_per_audio.size();
+    std::vector<int> task0(NA + 1, 0), blk0(NA, 0);
+    for (size_t i = 0; i < NA; i++) {
+        const int s = start_per_audio[i], lo = std::max(0, row_lo - s), hi = std::min(seq_len_per_audio[i], row_hi - s);
+        blk0[i] = lo / chunk_size;
+        const int nb = hi > lo ? std::min(num_blocks_per_audio[i], (hi + chunk_size - 1) / chunk_size) - blk0[i] : 0;
+        task0[i + 1] = task0[i] + std::max(0, nb) * num_heads;
+    }
     static const std::vector<bf16> zero_row(4096, bf16(0));
     if (H > (int)zero_row.size() || hd_vecs > 16 || head_dim % 16) throw std::runtime_error("audio_attention: unsupported shape");
 
@@ -135,8 +143,10 @@ void audio_attention(
         #pragma omp for schedule(dynamic, 4)
         for (int t = 0; t < task0.back(); t++) {
             const int i = (int)(std::upper_bound(task0.begin(), task0.end(), t) - task0.begin()) - 1;
-            const int blk = (t - task0[i]) / num_heads, h = (t - task0[i]) % num_heads;
-            const int n = seq_len_per_audio[i], ho = h * head_dim;
+            const int blk = blk0[i] + (t - task0[i]) / num_heads, h = (t - task0[i]) % num_heads;
+            // rows from row_hi are not there yet: they read as zeros (the rows before them attend no later row)
+            const int n = std::min(seq_len_per_audio[i], row_hi - start_per_audio[i]), ho = h * head_dim;
+            const int c_lo = std::max(0, row_lo - start_per_audio[i] - blk * C);
             const bf16* qa = q + (size_t)start_per_audio[i] * H;
             const bf16* ka = k + (size_t)start_per_audio[i] * H;
             const bf16* va = v + (size_t)start_per_audio[i] * H;
@@ -192,6 +202,7 @@ void audio_attention(
                     const bf16* v_row = row(va, blk * C + ctx - past);
                     for (int x = 0; x < hd_vecs; x++) acc[x] = _mm512_fmadd_ps(wb, load_bfloat16_to_m512(v_row + x * 16), acc[x]);
                 }
+                if (c < c_lo) continue;
                 bf16* out_ptr = output + (size_t)(start_per_audio[i] + blk * C + c) * H + ho;
                 for (int x = 0; x < hd_vecs; x++) store_m512_to_bfloat16(out_ptr + x * 16, acc[x]);
             }

@@ -31,7 +31,8 @@ void convert_mask_to_blocked(
 // q / k / v [rows][hidden_size] (rows outside a clip read as zeros) into output. rel_keys [num_positions]
 // [hidden_size] = position_embedding @ k_rel_weight^T, computed once per layer. The arithmetic of each element is
 // that of the reference blocked attention (q / k / v unfolded into zero-padded [blocks][context] copies, the
-// relative logits shifted per block).
+// relative logits shifted per block). Only the output rows in [row_lo, row_hi) (rows of q / k / v) are written; rows
+// from row_hi read as zeros (no row attends a later one, so the rows written are those of the whole call).
 void audio_attention(
     const bf16* q,
     const bf16* k,
@@ -51,7 +52,9 @@ void audio_attention(
     int num_positions,
     float softcap,
     float invalid_logits_value,
-    int threads
+    int threads,
+    int row_lo = 0,
+    int row_hi = 1 << 30
 );
 
 } // namespace eg2_tower
