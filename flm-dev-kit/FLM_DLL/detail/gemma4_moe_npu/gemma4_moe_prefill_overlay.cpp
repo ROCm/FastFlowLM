@@ -312,9 +312,13 @@ void gen_dq_seq(npu_sequence* seq, int from, const std::vector<overlay_t::dq_job
     const size_t bb = w_bytes((size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE);
     const uint32_t bpr = Din / QXNX_COL_BLOCK_SIZE;
 
-    // a round's y rows are written when the round after it has been issued: at most
-    // two rounds in flight, each BD set (round % 2) reused only once its round is out
-    int round = 0, outstanding = 0;
+    // In flight: up to ROUND_DEPTH rounds (GLU: one task per channel per round, a BD set
+    // of 3 per tile: w, y, x) or BLOCK_DEPTH blocks (plain: one block's rounds as one
+    // task per channel, a BD set of 4: up to 2 w runs, y, x). A set is reused once its
+    // y rows are in. A shim channel queues at most 4 tasks.
+    constexpr int ROUND_DEPTH = 4, BLOCK_DEPTH = 2;
+    int round = 0, outstanding = 0, blk = 0;
+    bool last_block_mode = false;
     auto wait_round = [&] {
         for (int r = 0; r < 4; r++) {
             seq->npu_dma_wait(IT[r], S2MM, it_channel_0);
@@ -368,15 +372,75 @@ void gen_dq_seq(npu_sequence* seq, int from, const std::vector<overlay_t::dq_job
             return std::make_pair(up, up + channel_bytes);
         };
 
+        // plain: a block's N_div_n rounds as one task per channel: y moves pass_cols
+        // per round, x is sent again each round (the queue's repeat), w goes in runs
+        // of chunks a constant stride apart (an expert's down: 2 runs on the columns
+        // whose last chunk wraps around). Some 20 DMA commands per round otherwise.
+        struct w_run { size_t addr, stride; uint32_t n; };
+        auto runs_of = [&](uint32_t c) {
+            std::vector<w_run> runs;
+            for (int j = 0; j < N_div_n; j++) {
+                const size_t a = w_chunk(j, c);
+                if (!runs.empty()) {
+                    w_run& r = runs.back();
+                    if (r.n == 1 && a > r.addr && (a - r.addr) / 4 < (1u << 20)) { r.stride = a - r.addr; r.n = 2; continue; }
+                    if (r.n > 1 && r.n < 63 && a == r.addr + r.stride * r.n) { r.n++; continue; }
+                }
+                runs.push_back({a, 0, 1});
+            }
+            return runs;
+        };
+        bool block_mode = !glu;
+        std::vector<w_run> runs[8];
+        if (block_mode)
+            for (uint32_t c = 0; c < columns; c++) {
+                runs[c] = runs_of(c);
+                block_mode &= runs[c].size() <= 2;
+            }
+        if (block_mode != last_block_mode) {   // the two number their BD sets differently
+            while (outstanding > 0) wait_round();
+            last_block_mode = block_mode;
+        }
+        if (block_mode) {
+            const uint32_t chunk_words = (uint32_t)(chunk_bytes / 4);
+            uint32_t d0 = std::min<uint32_t>(1023, chunk_words / 2);
+            while (chunk_words % d0) d0--;
+            const uint32_t d1 = chunk_words / d0;
+            assert(d1 >= 2 && d1 <= 1023);
+            for (uint32_t i = 0; i < geo[k].blocks; i++, round += N_div_n) {
+                const int bd_offset = (blk++ % BLOCK_DEPTH) * 4;
+                const uint32_t row = job.row + i * m * 4;
+                const uint32_t y_offset = row * Dy;
+                const uint32_t x_offset = row * Din;
+                for (uint32_t col = 0; col < 4; col++) {
+                    for (uint32_t cc : {col, col + 4}) {
+                        for (size_t r = 0; r < runs[cc].size(); r++) {
+                            const w_run& w = runs[cc][r];
+                            seq->npu_dma_memcpy_nd(sizeof(char), 2, MM2S, IT[cc], npu_bd_id(bd_offset + r), it_channel_1,
+                                {0, 0, 0, (uint32_t)w.addr}, {w.n, 1, d1, d0 * 4},
+                                {(uint32_t)w.stride, 0, d0 * 4, 1}, -1, 0, false, aggressive_cache);
+                        }
+                        seq->npu_dma_memcpy_nd(2, 0, S2MM, IT[cc], npu_bd_id(bd_offset + 2), it_channel_0,
+                            {0, 0, 0, (uint32_t)(y_offset + col * m * Dy + (cc >= 4 ? half_cols : 0))},
+                            {(uint32_t)N_div_n, 1, m, half_cols}, {pass_cols, 0, Dy, 1}, -1, 0, true);
+                    }
+                    seq->npu_dma_memcpy_nd(2, 1, MM2S, IT[2 * col], npu_bd_id(bd_offset + 3), it_channel_0,
+                        {0, 0, 0, x_offset + col * m * Din},
+                        {(uint32_t)N_div_n, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
+                }
+                if (++outstanding == BLOCK_DEPTH) wait_round();
+            }
+            continue;
+        }
         for (uint32_t i = 0; i < geo[k].blocks; i++) {
             for (int j = 0; j < N_div_n; j++, round++) {
-                const int bd_offset = (round % 2) * 8;
+                const int bd_offset = (round % ROUND_DEPTH) * 3;
                 const uint32_t row = job.row + i * m * 4;
                 const uint32_t y_offset = row * Dy + j * pass_cols;
                 const uint32_t x_offset = row * Din;
-                const npu_bd_id y_bd_0 = npu_bd_id(0 + bd_offset), y_bd_1 = npu_bd_id(3 + bd_offset);
+                const npu_bd_id y_bd_0 = npu_bd_id(0 + bd_offset), y_bd_1 = npu_bd_id(0 + bd_offset);
                 const npu_bd_id x_bd = npu_bd_id(1 + bd_offset);
-                const npu_bd_id w_bd_0 = npu_bd_id(2 + bd_offset), w_bd_1 = npu_bd_id(4 + bd_offset);
+                const npu_bd_id w_bd_0 = npu_bd_id(2 + bd_offset), w_bd_1 = npu_bd_id(2 + bd_offset);
                 for (uint32_t col = 0; col < 4; col++) {
                     if (glu) {
                         const auto a = glu_rows(columns * j + col), b = glu_rows(columns * j + col + 4);
@@ -400,7 +464,7 @@ void gen_dq_seq(npu_sequence* seq, int from, const std::vector<overlay_t::dq_job
                         {0, 0, 0, x_offset + col * m * Din},
                         {1, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
                 }
-                if (++outstanding == 2) wait_round();
+                if (++outstanding == ROUND_DEPTH) wait_round();
             }
         }
     }

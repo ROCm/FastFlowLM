@@ -474,11 +474,15 @@ int main(int argc, char** argv) {
         auto& a264 = *apps[ci][3];
         const double t_full = time_us([&] { a2048(o_y, o_x, o_w[ci]); }, ITERS);
         const double t_264 = time_us([&] { a264(o_y, o_x, o_w[ci]); }, ITERS);
+        auto& a128 = *apps[ci][1];
+        const double t_128 = time_us([&] { a128(o_y, o_x, o_w[ci]); }, ITERS);
         const double tops = 2.0 * LMAX * c.Din * c.Dout / t_full / 1e6;
         std::cout << "[speed] " << std::left << std::setw(40) << c.name << " 2048 rows: overlay " << t_full << " us ("
                   << std::setprecision(1) << tops << std::setprecision(0) << " TOPS)";
         if (t_std[ci] > 0) std::cout << ", standalone " << t_std[ci] << " us";
-        std::cout << "; 264 rows: overlay " << t_264 << " us" << std::endl;
+        std::cout << "; 264 rows: overlay " << t_264 << " us; 128 rows: " << t_128 << " us ("
+                  << std::setprecision(1) << 2.0 * 128 * c.Din * c.Dout / t_128 / 1e6 << std::setprecision(0)
+                  << " TOPS)" << std::endl;
     }
     {
         // the array is on dq after the timings above; dq GLU 264 rows <-> attention
