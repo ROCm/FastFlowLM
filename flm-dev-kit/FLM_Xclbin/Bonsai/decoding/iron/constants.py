@@ -47,6 +47,7 @@ class QuantType(IntEnum):
     Q4_1 = 0
     Q8_0 = 1
     Q4_K = 2
+    Q1_0 = 3
 
 
 # Packed bytes per weight, as (numerator, denominator).  Same numbers the
@@ -55,6 +56,7 @@ QuantBytesPerWeight: dict[QuantType, tuple[int, int]] = {
     QuantType.Q4_1: (5, 8),     # 5     bpw: 4 + 16/32 + 16/32
     QuantType.Q4_K: (37, 64),   # 4.625 bpw: 4 + 8/32 + 8/32 + 2*16/256
     QuantType.Q8_0: (17, 16),   # 8.5   bpw: 8 + 16/32
+    QuantType.Q1_0: (9, 64),    # 1.125 bpw: 1 + 16/128
 }
 
 
@@ -70,6 +72,8 @@ class ModelArch(IntEnum):
     PHI4_4B  = auto()
     NANBEIGE_3B = auto()
     HUNYUAN_DENSE_1_8B = auto()
+    BONSAI_8B = auto()
+    BONSAI_8B_Q4K = auto()
 
 ModelArchNames: dict[ModelArch, str] = {
     ModelArch.LLAMA_3_2_1B: "LLAMA_3_2_1B",
@@ -83,4 +87,6 @@ ModelArchNames: dict[ModelArch, str] = {
     ModelArch.PHI4_4B:  "PHI4_4B",
     ModelArch.NANBEIGE_3B: "NANBEIGE_3B",
     ModelArch.HUNYUAN_DENSE_1_8B: "HUNYUAN_DENSE_1_8B",
+    ModelArch.BONSAI_8B: "BONSAI_8B",
+    ModelArch.BONSAI_8B_Q4K: "BONSAI_8B_Q4K",
 }

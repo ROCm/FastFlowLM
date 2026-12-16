@@ -116,7 +116,21 @@ typedef struct {
     int8 qs[Q4NX_ROW_BLOCK_SIZE * Q4NX_COL_BLOCK_SIZE];
 } q80_block_t;
 
-#if QUANT_TYPE == __Q4_1__
+///@brief Q1_0 block: one sign bit per weight, one fp16 scale per 128 weights of a row.
+///
+/// w = +d (bit 1) or -d (bit 0). Scales first, group major: scales[g * ROW_BLOCK + r]
+/// is the fp16 bit pattern of row r, columns 128 g .. 128 g + 127. Then one uint32 per
+/// column: bit r of bits[k] is the sign of row r, column k. 1.125 bits per weight,
+/// 1152 bytes for a 32x256 block. Layout notes: Plans/bonsai_8b/tasks/S2/notes.md.
+typedef struct {
+    uint16 scales[Q4NX_ROW_BLOCK_SIZE * Q4NX_COL_BLOCK_SIZE / 128];
+    uint32 bits[Q4NX_COL_BLOCK_SIZE];
+} q10_block_t;
+
+#if QUANT_TYPE == __Q1_0__
+    #define QUANT_BLOCK q10_block_t
+    #define QUANT_HAS_MIN 0
+#elif QUANT_TYPE == __Q4_1__
     #define QUANT_BLOCK q41_block_t
     #define QUANT_HAS_MIN 1
 #elif QUANT_TYPE == __Q4_K__
@@ -127,7 +141,7 @@ typedef struct {
     /// @brief Q8_0 is symmetric, so there is no min path to accumulate.
     #define QUANT_HAS_MIN 0
 #else
-    #error "QUANT_TYPE must be one of __Q4_1__, __Q4_K__, __Q8_0__"
+    #error "QUANT_TYPE must be one of __Q1_0__, __Q4_1__, __Q4_K__, __Q8_0__"
 #endif
 
 // The DMA hands the cores exactly one packed block, so a mismatch here is a
@@ -138,9 +152,18 @@ static_assert(sizeof(q4k_block_t) == Q4NX_ROW_BLOCK_SIZE * Q4NX_COL_BLOCK_SIZE *
               "q4k_block_t must be 4.625 bits per weight");
 static_assert(sizeof(q80_block_t) == Q4NX_ROW_BLOCK_SIZE * Q4NX_COL_BLOCK_SIZE * 17 / 16,
               "q80_block_t must be 8.5 bits per weight");
+static_assert(sizeof(q10_block_t) == Q4NX_ROW_BLOCK_SIZE * Q4NX_COL_BLOCK_SIZE * 9 / 64,
+              "q10_block_t must be 1.125 bits per weight");
 
 /// @brief Packed size of one weight block in bytes, for the DMA descriptors.
 constexpr int QUANT_BLOCK_BYTES = sizeof(QUANT_BLOCK);
+
+/// @brief Blocks (= x chunks) per weight buffer. Q1_0 blocks are small (1152 B), so one
+/// buffer carries several to keep the per-buffer DMA and lock cost down; the IRON side
+/// sizes the buffer from the same number (Makefile Q1_XW).
+#ifndef QMM_X_PER_W
+#define QMM_X_PER_W 1
+#endif
 
 ///@brief Half of a Q8_0 32x256 block: 32 rows x 128 columns, for the lm_head.
 ///
@@ -156,7 +179,9 @@ typedef struct {
     int8 qs[Q4NX_ROW_BLOCK_SIZE * Q80_HALF_COLS];
 } q80_half_block_t;
 
+#if QUANT_TYPE != __Q1_0__
 static_assert(sizeof(q80_half_block_t) <= QUANT_BLOCK_BYTES,
               "a Q8_0 half block must fit one weight buffer");
+#endif
 
 #endif

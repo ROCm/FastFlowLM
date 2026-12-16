@@ -17,6 +17,7 @@ _QUANT_TYPE_MACROS: Dict[str, QuantType] = {
     "__Q4_1__": QuantType.Q4_1,
     "__Q8_0__": QuantType.Q8_0,
     "__Q4_K__": QuantType.Q4_K,
+    "__Q1_0__": QuantType.Q1_0,
 }
 
 

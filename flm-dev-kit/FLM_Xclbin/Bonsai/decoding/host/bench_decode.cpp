@@ -2,51 +2,40 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file bench_decode.cpp
-/// \brief NPU-only decode timing for Hy-MT2-1.8B on this folder's layer.xclbin
-/// \note Uses the engine's own hunyuan_desc + hunyuan_npu_sequence, so the
-///       sequences are exactly what FLM_DLL/detail/hunyuan_npu runs. See README.md.
+/// \brief NPU-only decode timing at the Bonsai-8B probe shape, plus the Q1_0 accuracy check
+/// \note  Random weights, zero KV cache (timing does not depend on values). --quant picks the
+///        block size of the build (q1: 1152 B, q4k: 4736 B with a Q8_0 half-pair lm_head).
+///        --check-q1 needs a PROBE=rawx build: lm_head logits = W x with W random 1-bit,
+///        compared with an fp64 reference in bf16 ulps.
 
-#include "hunyuan_model_def.hpp"
-#include "hunyuan_npu_sequence.hpp"
-#include "utils/avx512_util.hpp"
-#include "cpu_functions.hpp"
+#include "typedef.hpp"
+#include "buffer.hpp"
+#include "probe_sequence.hpp"
 #include "npu_utils/npu_utils.hpp"
-#include "tensor_utils/q4_npu_eXpress.hpp"
 #include "utils/vm_args.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <random>
 #include <sstream>
 
 static std::vector<int> parse_list(const std::string& text) {
     std::vector<int> values;
     std::stringstream ss(text);
     std::string item;
-    while (std::getline(ss, item, ',')) {
-        values.push_back(std::stoi(item));
-    }
+    while (std::getline(ss, item, ',')) values.push_back(std::stoi(item));
     return values;
-}
-
-static LM_Config load_config(const std::string& model_dir) {
-    LM_Config cfg;
-    cfg.model_path = model_dir;
-    cfg.model_name = std::filesystem::path(model_dir).filename().string();
-    std::ifstream f(std::filesystem::path(model_dir) / "config.json");
-    cfg._json_config = nlohmann::json::parse(f);
-    return cfg;
 }
 
 static double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-/// best (lowest) ms of `reps` executions of a runlist
 template <typename RL>
 static double time_runlist(RL& rl, int reps) {
     rl.execute();
@@ -61,297 +50,348 @@ static double time_runlist(RL& rl, int reps) {
     return best;
 }
 
-/// best ms of `reps` tokens run as the engine does today: layers, then lm_head as a second submission
-template <typename RL>
-static double time_separate(RL& layers_rl, RL& lm_head_rl, int reps) {
-    double best = 1e30;
-    for (int r = 0; r < reps; r++) {
-        auto t = std::chrono::steady_clock::now();
-        layers_rl.execute();
-        layers_rl.wait();
-        lm_head_rl.execute();
-        lm_head_rl.wait();
-        best = std::min(best, ms_since(t));
-    }
-    return best;
+static uint16_t bf16_bits(bf16 v) {
+    uint16_t b;
+    std::memcpy(&b, &v, 2);
+    return b;
 }
 
-static void fill_pseudo_random(bf16* dst, int n, float scale, uint32_t seed) {
-    for (int j = 0; j < n; j++) {
-        seed = seed * 1664525u + 1013904223u;
-        const float u = (float)(seed >> 8) / (float)(1u << 24) - 0.5f;
-        dst[j] = bf16(scale * u);
+static bf16 bf16_from_bits(uint16_t b) {
+    bf16 v;
+    std::memcpy(&v, &b, 2);
+    return v;
+}
+
+static double bf16_to_double(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+static double fp16_to_double(uint16_t h) {
+    const int e = (h >> 10) & 31;
+    const int mant = h & 1023;
+    const double sign = (h & 0x8000) ? -1.0 : 1.0;
+    if (e == 0) return sign * std::ldexp((double)mant, -24);
+    return sign * std::ldexp(1024.0 + mant, e - 25);
+}
+
+/// round-to-nearest-even of a double to bf16 bits (finite, normal range)
+static uint16_t bf16_rne(double v) {
+    if (v == 0.0) return std::signbit(v) ? 0x8000 : 0;
+    int e;
+    double f = std::frexp(std::fabs(v), &e);     // |v| = f 2^e, f in [0.5, 1)
+    double scaled = std::ldexp(f, 8);              // 8 significant bits
+    double r = std::nearbyint(scaled);             // default mode: ties to even
+    if (r == 256.0) { r = 128.0; e += 1; }
+    const uint32_t mant7 = (uint32_t)r - 128;
+    const uint32_t exp_field = (uint32_t)(e - 1 + 127);
+    return (uint16_t)((v < 0 ? 0x8000 : 0) | (exp_field << 7) | mant7);
+}
+
+/// bf16 bits -> a monotonic integer, so ulp distance = difference
+static int32_t bf16_ordered(uint16_t b) {
+    return (b & 0x8000) ? -(int32_t)(b & 0x7fff) : (int32_t)b;
+}
+
+/// one 32 x 256 block of Q1_0 in the kernel layout (kernels/model_spec.h, q10_block_t):
+/// scales[g][row] fp16, then per quad p: words g0 q0..q3, g1 q0..q3; bit 4 i + j of word q
+/// = sign of row 8 q + i, column 128 g + 4 p + j (1 = +d)
+static void pack_q1_block(uint8_t* dst, const uint16_t scales[2][32], const uint8_t signs[32][256]) {
+    std::memcpy(dst, scales, 128);
+    uint32_t* bits = (uint32_t*)(dst + 128);
+    for (int p = 0; p < 32; p++) {
+        for (int g = 0; g < 2; g++) {
+            for (int q = 0; q < 4; q++) {
+                uint32_t word = 0;
+                for (int i = 0; i < 8; i++) {
+                    for (int j = 0; j < 4; j++) {
+                        if (signs[8 * q + i][128 * g + 4 * p + j]) word |= 1u << (4 * i + j);
+                    }
+                }
+                bits[p * 8 + g * 4 + q] = word;
+            }
+        }
     }
 }
 
-/// cosine, max |a - b| and max |b| of two bf16 vectors
-static void print_match(const char* name, const bf16* a, const bf16* b, int n) {
-    double dot = 0.0, na = 0.0, nb = 0.0, max_err = 0.0, max_ref = 0.0;
-    for (int i = 0; i < n; i++) {
-        const double va = (float)a[i];
-        const double vb = (float)b[i];
-        dot += va * vb;
-        na += va * va;
-        nb += vb * vb;
-        max_err = std::max(max_err, std::abs(va - vb));
-        max_ref = std::max(max_ref, std::abs(vb));
+/// the engine's reorder_cpy_blocks with vertical_blocks = 2: row-block pairs interleaved by column
+static void reorder_pairs(uint8_t* dst, const uint8_t* src, size_t row_blocks, size_t col_blocks, size_t blk) {
+    for (size_t r = 0; r < row_blocks; r += 2) {
+        for (size_t c = 0; c < col_blocks; c++) {
+            for (size_t i = 0; i < 2; i++) {
+                std::memcpy(dst, src + ((r + i) * col_blocks + c) * blk, blk);
+                dst += blk;
+            }
+        }
     }
-    std::cout << "  " << std::setw(8) << name << " cos " << std::setprecision(6) << dot / std::sqrt(na * nb)
-              << ", max |err| " << max_err << " (max |ref| " << max_ref << ")" << std::endl;
 }
 
-/// One NPU decode layer at context 1 vs the engine's CPU functions. With one key
-/// the softmax is exactly 1, so each Q head's attention output is its KV head's V
-/// row and Q drops out: this checks the K, V, O, up/gate and down projections (all
-/// Q4_K) without a CPU attention. K is checked as the cache row (QK norm applied;
-/// the bench's RoPE table is cos 1, sin 0).
+/// random fp16 scale, log-uniform in [1.1e-4, 0.5] (the range S0 found in the model), random sign
+static uint16_t random_scale(std::mt19937& rng) {
+    std::uniform_real_distribution<double> u(std::log(1.1e-4), std::log(0.5));
+    double d = std::exp(u(rng));
+    int e;
+    double f = std::frexp(d, &e);                  // d = f 2^e
+    int mant = (int)std::nearbyint(std::ldexp(f, 11)) - 1024;
+    int ef = e - 1 + 15;
+    if (mant == 1024) { mant = 0; ef += 1; }
+    uint16_t h = (uint16_t)((ef << 10) | mant);
+    if (rng() & 1) h |= 0x8000;
+    return h;
+}
+
+/// random bf16, |x| log-uniform over 2^-8 .. 2^3, random sign and mantissa
+static uint16_t random_x(std::mt19937& rng) {
+    std::uniform_int_distribution<int> ex(127 - 8, 127 + 3);
+    uint16_t b = (uint16_t)((ex(rng) << 7) | (rng() & 0x7f));
+    if (rng() & 1) b |= 0x8000;
+    return b;
+}
+
 template <typename MGR>
-static void check_layer(hunyuan_desc& desc, hunyuan_npu_sequence& sequence, MGR* mgr, npu_app& rtp_app,
-                        npu_app& layer_app, buffer<bf16>& x, buffer<u8>& proj, buffer<bf16>& rms,
-                        buffer<bf16>& rope, buffer<bf16>& kv, int layer) {
-    const int D = (int)desc.D;
-    const int DH = (int)desc.DH;
-    const int DK = (int)desc.DK;
-    const int DQ = (int)desc.DQ;
-    const int I = (int)desc.intermediate_size;
-    const int q_per_kv = (int)(desc.num_heads / desc.num_kv_heads);
-    const float eps = desc.rms_norm_eps;
-    std::vector<bf16> saved_x(x.data(), x.data() + D);
+static void check_q1(probe_sequence& seq, MGR* mgr, npu_xclbin_manager& npu, uint32_t seed, int trials) {
+    const probe_shape& s = seq.s;
+    const size_t row_blocks = s.vocab_padded / 32;
+    const size_t col_blocks = s.D / 256;
+    const size_t blk = 1152;
+    // a weight buffer = xw consecutive 32 x 256 blocks of the same 32 rows
+    const size_t xw = seq.wk / 256;
+    std::mt19937 rng(seed);
 
-    fill_pseudo_random(x.data(), D, 0.02f, 777u + (uint32_t)layer);
-    std::vector<bf16> x_in(x.data(), x.data() + D);
-    x.sync_to_device();
-    kv.memset(bf16(0.0f));
-    kv.sync_to_device();
-
-    sequence.gen_layer_rtp_seq(rtp_app.seq(), 1);
-    sequence.gen_layer_seq(layer_app.seq(), 1);
-    auto rl = mgr->create_runlist();
-    rl.add(rtp_app.create_run());
-    rl.add(layer_app.create_run(x, proj, rms, rope, kv));
-    rl.execute();
-    rl.wait();
-    x.sync_from_device();
-    kv.sync_from_device();
-
-    const u8* w = proj.data();
-    std::vector<bf16> xn(D), k(DK), v(DK), att(DQ), o(D), h1(D), xn2(D), ug(2 * I), hid(I), dn(D), out(D);
-    cpu_func::_rms_norm(xn.data(), x_in.data(), rms.data(), D, 1, 0, 0, eps);
-    cpu_func::_dequant_mm(k.data(), w + desc.get_attn_k_offset(), xn.data(), 1, D, DK);
-    cpu_func::_dequant_mm(v.data(), w + desc.get_attn_v_offset(), xn.data(), 1, D, DK);
-    for (int h = 0; h < DK / DH; h++) {
-        cpu_func::_rms_norm(k.data() + h * DH, k.data() + h * DH, rope.data() + desc.RoPE_DIM + DH, DH, 1, 0, 0, eps);
+    std::vector<uint8_t> logical(row_blocks * col_blocks * blk);  // [row block][col block], col fastest
+    std::vector<double> dscale((size_t)s.vocab_padded * (s.D / 128));
+    std::vector<uint8_t> sign_bits((size_t)s.vocab_padded * s.D / 8);
+    for (size_t rb = 0; rb < row_blocks; rb++) {
+        for (size_t cb = 0; cb < col_blocks; cb++) {
+            uint16_t scales[2][32];
+            static uint8_t signs[32][256];
+            for (int g = 0; g < 2; g++) {
+                for (int r = 0; r < 32; r++) {
+                    scales[g][r] = random_scale(rng);
+                    dscale[(rb * 32 + r) * (s.D / 128) + cb * 2 + g] = fp16_to_double(scales[g][r]);
+                }
+            }
+            for (int r = 0; r < 32; r++) {
+                for (int c = 0; c < 256; c++) {
+                    signs[r][c] = rng() & 1;
+                    const size_t idx = (rb * 32 + r) * s.D + cb * 256 + c;
+                    if (signs[r][c]) sign_bits[idx / 8] |= (uint8_t)(1u << (idx % 8));
+                }
+            }
+            pack_q1_block(logical.data() + (rb * col_blocks + cb) * blk, scales, signs);
+        }
     }
-    for (int h = 0; h < DQ / DH; h++) {
-        std::copy(v.begin() + (size_t)(h / q_per_kv) * DH, v.begin() + (size_t)(h / q_per_kv + 1) * DH, att.begin() + (size_t)h * DH);
+
+    npu_app app = mgr->create_app();
+    buffer<u8> w = npu.create_bo_buffer<u8>(logical.size());
+    reorder_pairs(w.data(), logical.data(), row_blocks, col_blocks / xw, blk * xw);
+    w.sync_to_device();
+    buffer<bf16> x = npu.create_bo_buffer<bf16>(s.D);
+    buffer<bf16> norm = npu.create_bo_buffer<bf16>(s.D);
+    norm.memset(bf16(1.0f));
+    norm.sync_to_device();
+    buffer<bf16> logits = npu.create_bo_buffer<bf16>(s.vocab_padded);
+    seq.gen_lm_head_seq(app.seq());
+
+    std::vector<int64_t> hist(5, 0);
+    std::vector<double> ulp_err;
+    ulp_err.reserve((size_t)trials * s.vocab_padded);
+    double max_real_ulp = 0.0;
+    for (int t = 0; t < trials; t++) {
+        std::vector<double> xd(s.D);
+        for (uint32_t k = 0; k < s.D; k++) {
+            uint16_t b = random_x(rng);
+            x[k] = bf16_from_bits(b);
+            xd[k] = bf16_to_double(b);
+        }
+        x.sync_to_device();
+        logits.memset(bf16(0.0f));
+        logits.sync_to_device();
+        auto rl = mgr->create_runlist();
+        rl.add(app.create_run(logits, w, x, norm));
+        rl.execute();
+        rl.wait();
+        logits.sync_from_device();
+
+        #pragma omp parallel for
+        for (int64_t r = 0; r < (int64_t)s.vocab_padded; r++) {
+            double y = 0.0;
+            double y_abs = 0.0;
+            for (uint32_t g = 0; g < s.D / 128; g++) {
+                double part = 0.0;
+                double part_abs = 0.0;
+                for (uint32_t c = 0; c < 128; c++) {
+                    const size_t idx = (size_t)r * s.D + g * 128 + c;
+                    const bool pos = (sign_bits[idx / 8] >> (idx % 8)) & 1;
+                    part += pos ? xd[g * 128 + c] : -xd[g * 128 + c];
+                    part_abs += std::fabs(xd[g * 128 + c]);
+                }
+                y += part * dscale[(size_t)r * (s.D / 128) + g];
+                y_abs += part_abs * std::fabs(dscale[(size_t)r * (s.D / 128) + g]);
+            }
+            const uint16_t ref = bf16_rne(y);
+            const uint16_t got = bf16_bits(logits[r]);
+            const int32_t d = std::abs(bf16_ordered(got) - bf16_ordered(ref));
+            int e;
+            std::frexp(std::fabs(y), &e);
+            const double ulp = std::ldexp(1.0, e - 8);
+            const double real = std::fabs(bf16_to_double(got) - y) / ulp;
+            #pragma omp critical
+            {
+                if (d >= 2) {
+                    std::cout << "  row " << r << ": " << d << " ulp, y " << std::setprecision(6) << y << ", npu "
+                              << bf16_to_double(got) << ", sum |w x| " << y_abs << ", |err| / sum |w x| = "
+                              << std::fabs(bf16_to_double(got) - y) / y_abs << std::endl;
+                }
+                hist[std::min(d, 4)]++;
+                ulp_err.push_back(real);
+                max_real_ulp = std::max(max_real_ulp, real);
+            }
+        }
     }
-    cpu_func::_dequant_mm(o.data(), w + desc.get_attn_o_offset(), att.data(), 1, DQ, D);
-    for (int j = 0; j < D; j++) h1[j] = bf16((float)x_in[j] + (float)o[j]);
-    cpu_func::_rms_norm(xn2.data(), h1.data(), rms.data() + D, D, 1, 0, 0, eps);
-    cpu_func::_dequant_mm_upgate(ug.data(), w + desc.get_upgate_offset(), xn2.data(), 1, D, I,
-                                 hunyuan_desc::UP_GATE_OUTDIM_REORDEER);
-    cpu_func::_exp_glu(hid.data(), ug.data(), 1, I, hunyuan_desc::UP_GATE_OUTDIM_REORDEER);
-    cpu_func::_dequant_mm(dn.data(), w + desc.get_down_offset(), hid.data(), 1, I, D);
-    for (int j = 0; j < D; j++) out[j] = bf16((float)h1[j] + (float)dn[j]);
-
-    const int half = DK / 2;
-    std::vector<bf16> k_npu(DK), v_npu(DK);
-    std::copy(kv.data() + sequence.K03_offset, kv.data() + sequence.K03_offset + half, k_npu.begin());
-    std::copy(kv.data() + sequence.K47_offset, kv.data() + sequence.K47_offset + half, k_npu.begin() + half);
-    std::copy(kv.data() + sequence.V03_offset, kv.data() + sequence.V03_offset + half, v_npu.begin());
-    std::copy(kv.data() + sequence.V47_offset, kv.data() + sequence.V47_offset + half, v_npu.begin() + half);
-
-    std::cout << "layer " << layer << " check (ctx 1):" << std::endl;
-    print_match("V", v_npu.data(), v.data(), DK);
-    print_match("K", k_npu.data(), k.data(), DK);
-    print_match("x out", x.data(), out.data(), D);
-    std::vector<bf16> delta_npu(D), delta_cpu(D);
-    for (int j = 0; j < D; j++) {
-        delta_npu[j] = bf16((float)x[j] - (float)x_in[j]);
-        delta_cpu[j] = bf16((float)out[j] - (float)x_in[j]);
-    }
-    print_match("out - in", delta_npu.data(), delta_cpu.data(), D);
-
-    kv.memset(bf16(0.0f));
-    kv.sync_to_device();
-    std::copy(saved_x.begin(), saved_x.end(), x.data());
-    x.sync_to_device();
-}
-
-/// NPU lm_head (final norm + Q8_0 matvec) on a pseudo-random x vs the engine's CPU path
-template <typename RL>
-static void check_lm_head(hunyuan_desc& desc, RL& lm_head_rl, buffer<bf16>& logits, buffer<u8>& lm_head_w,
-                          buffer<bf16>& x, buffer<bf16>& final_rms) {
-    const int D = (int)desc.D;
-    const int V = (int)desc.vocab_size_padded;
-    const int vocab = (int)desc.vocab_size;
-    std::vector<bf16> saved_x(x.data(), x.data() + D);
-
-    fill_pseudo_random(x.data(), D, 4.0f, 12345u);
-    x.sync_to_device();
-    lm_head_rl.execute();
-    lm_head_rl.wait();
-    logits.sync_from_device();
-
-    std::vector<bf16> xn(D);
-    std::vector<bf16> ref(V);
-    cpu_func::_rms_norm(xn.data(), x.data(), final_rms.data(), D, 1, 0, 0, desc.rms_norm_eps);
-    cpu_func::_dequant_mm_lm_head(ref.data(), lm_head_w.data(), xn.data(), 1, D, V);
-
-    double dot = 0.0, nn = 0.0, nr = 0.0, max_err = 0.0, max_ref = 0.0;
-    int top_npu = 0, top_ref = 0;
-    for (int i = 0; i < vocab; i++) {
-        const double a = (float)logits[i];
-        const double b = (float)ref[i];
-        dot += a * b;
-        nn += a * a;
-        nr += b * b;
-        max_err = std::max(max_err, std::abs(a - b));
-        max_ref = std::max(max_ref, std::abs(b));
-        if (a > (float)logits[top_npu]) top_npu = i;
-        if (b > (float)ref[top_ref]) top_ref = i;
-    }
-    std::cout << "lm_head check: cos " << std::setprecision(6) << dot / std::sqrt(nn * nr)
-              << ", max |err| " << max_err << " (max |ref| " << max_ref << "), top-1 npu "
-              << top_npu << " cpu " << top_ref << std::endl << std::endl;
-
-    std::copy(saved_x.begin(), saved_x.end(), x.data());
-    x.sync_to_device();
+    std::sort(ulp_err.begin(), ulp_err.end());
+    const size_t n = ulp_err.size();
+    std::cout << "Q1 check: " << trials << " x vectors x " << s.vocab_padded << " rows, K = " << s.D << std::endl;
+    std::cout << "  NPU bf16 vs RNE(fp64 ref): equal " << hist[0] << ", 1 ulp " << hist[1] << ", 2 ulp "
+              << hist[2] << ", 3 ulp " << hist[3] << ", >=4 ulp " << hist[4] << std::endl;
+    std::cout << std::setprecision(4) << "  |NPU - fp64| in ulps of the result: median " << ulp_err[n / 2]
+              << ", p99 " << ulp_err[(size_t)(0.99 * n)] << ", p99.99 " << ulp_err[(size_t)(0.9999 * n)]
+              << ", max " << ulp_err[n - 1] << std::endl;
 }
 
 int main(int argc, char** argv) {
-    arg_utils::po::options_description desc_opts("Allowed options");
+    arg_utils::po::options_description opts("Allowed options");
     arg_utils::po::variables_map vm;
-    desc_opts.add_options()("model", arg_utils::po::value<std::string>()->default_value("/path/to/models/Hy-MT2-1.8B-NPU2"), "Model folder (config.json + model.q4nx)");
-    desc_opts.add_options()("xclbin", arg_utils::po::value<std::string>()->default_value("build/HUNYUAN_DENSE_1_8B/xclbins/layer.xclbin"), "layer.xclbin to time");
-    desc_opts.add_options()("ctx", arg_utils::po::value<std::string>()->default_value("8,1024,4096,16384,32768"), "Context lengths");
-    desc_opts.add_options()("reps", arg_utils::po::value<int>()->default_value(20), "Timed runs per point (best is reported)");
-    desc_opts.add_options()("check", "Also check the NPU lm_head logits against the engine's CPU reader");
-    desc_opts.add_options()("help,h", "Show this help");
-    arg_utils::po::store(arg_utils::po::parse_command_line(argc, argv, desc_opts), vm);
+    opts.add_options()("xclbin", arg_utils::po::value<std::string>()->default_value("build/BONSAI_8B/xclbins/layer.xclbin"), "layer.xclbin");
+    opts.add_options()("quant", arg_utils::po::value<std::string>()->default_value("q1"), "q1 or q4k (must match the build)");
+    opts.add_options()("layers", arg_utils::po::value<int>()->default_value(36), "Layers per token");
+    opts.add_options()("ctx", arg_utils::po::value<std::string>()->default_value("8,2048"), "Context lengths");
+    opts.add_options()("xw", arg_utils::po::value<int>()->default_value(4), "q1: 32 x 256 blocks per weight buffer (Makefile Q1_XW)");
+    opts.add_options()("reps", arg_utils::po::value<int>()->default_value(20), "Timed runs per point (best is reported)");
+    opts.add_options()("check-q1", arg_utils::po::value<int>()->default_value(0), "Q1 accuracy check with N x vectors (PROBE=rawx build)");
+    opts.add_options()("seed", arg_utils::po::value<uint32_t>()->default_value(1234u), "Random seed");
+    opts.add_options()("help,h", "Show this help");
+    arg_utils::po::store(arg_utils::po::parse_command_line(argc, argv, opts), vm);
     if (vm.count("help")) {
-        std::cout << desc_opts << std::endl;
+        std::cout << opts << std::endl;
         return 0;
     }
 
-    const std::string model_dir = vm["model"].as<std::string>();
+    const std::string xclbin = vm["xclbin"].as<std::string>();
+    const bool q1 = vm["quant"].as<std::string>() == "q1";
+    const int layers = vm["layers"].as<int>();
     const std::vector<int> contexts = parse_list(vm["ctx"].as<std::string>());
     const int reps = vm["reps"].as<int>();
     const int longest = *std::max_element(contexts.begin(), contexts.end());
     const uint32_t kv_rows = (uint32_t)((longest + 1 + 127) / 128 * 128);
 
-    LM_Config cfg = load_config(model_dir);
-    hunyuan_desc desc;
-    desc.build(cfg);
-    hunyuan_npu_sequence sequence(desc, cfg, kv_rows);
-    const int layers = (int)desc.num_hidden_layers;
+    probe_shape shape;
+    probe_rtp rtp;
+    rtp.load((std::filesystem::path(xclbin).parent_path() / "rtp_addresses.txt").string());
+    probe_sequence seq;
+    const int xw = q1 ? vm["xw"].as<int>() : 1;
+    seq.init(shape, rtp, q1 ? 1152 * xw : 4736, q1 ? 1152 * xw : 2 * 4736, 256 * xw, kv_rows);
 
     flm_rt::device device(0);
     npu_xclbin_manager npu(npu_device::device_npu2, &device, false);
-    npu_app_manager* mgr = npu.register_xclbin(vm["xclbin"].as<std::string>());
+    npu_app_manager* mgr = npu.register_xclbin(xclbin);
+
+    const int n_check = vm["check-q1"].as<int>();
+    if (n_check > 0) {
+        check_q1(seq, mgr, npu, vm["seed"].as<uint32_t>(), n_check);
+        return 0;
+    }
+
     npu_app layer_app = mgr->create_app();
     npu_app rtp_app = mgr->create_app();
     npu_app lm_head_app = mgr->create_app();
 
-    buffer<bf16> x = npu.create_bo_buffer<bf16>(desc.D);
+    std::mt19937 rng(vm["seed"].as<uint32_t>());
+    buffer<bf16> x = npu.create_bo_buffer<bf16>(shape.D);
     std::vector<buffer<u8>> proj(layers);
     std::vector<buffer<bf16>> rms(layers);
     std::vector<buffer<bf16>> rope(layers);
     std::vector<buffer<bf16>> kv(layers);
-
-    Q4NX q4nx(model_dir);
     for (int i = 0; i < layers; i++) {
-        proj[i] = npu.create_bo_buffer<u8>(desc.total_proj_weights_byte_size);
-        rms[i] = npu.create_bo_buffer<bf16>(desc.rms_weights_byte_size / sizeof(bf16));
-        rope[i] = npu.create_bo_buffer<bf16>(desc.RoPE_DIM + desc.DH * 2);
-        kv[i] = npu.create_bo_buffer<bf16>(sequence.kv_buffer_size);
-        desc.load_layer_weights(i, q4nx, proj[i], rms[i], rope[i]);
-        for (uint32_t j = 0; j < desc.RoPE_DIM; j++) {
-            rope[i][j] = bf16(j < desc.RoPE_DIM / 2 ? 1.0f : 0.0f);
+        proj[i] = npu.create_bo_buffer<u8>(seq.proj_bytes);
+        if (q1) {
+            for (size_t b = 0; b < seq.proj_bytes; b += 1152) {  // every 32 x 256 block alike
+                for (int s = 0; s < 64; s++) {
+                    uint16_t h = (uint16_t)(0x2000 | (rng() & 0x3ff));
+                    std::memcpy(proj[i].data() + b + 2 * s, &h, 2);
+                }
+                for (int w = 0; w < 256; w++) {
+                    uint32_t v = (uint32_t)rng();
+                    std::memcpy(proj[i].data() + b + 128 + 4 * w, &v, 4);
+                }
+            }
+        } else {
+            std::memset(proj[i].data(), 0x11, seq.proj_bytes);
         }
+        rms[i] = npu.create_bo_buffer<bf16>(2 * shape.D);
+        rms[i].memset(bf16(1.0f));
+        rope[i] = npu.create_bo_buffer<bf16>(3 * shape.DH);
+        for (uint32_t j = 0; j < 3 * shape.DH; j++) {
+            rope[i][j] = bf16(j < shape.DH / 2 || j >= shape.DH ? 1.0f : 0.0f);
+        }
+        kv[i] = npu.create_bo_buffer<bf16>(seq.kv_buffer_size);
         kv[i].memset(bf16(0.0f));
         proj[i].sync_to_device();
         rms[i].sync_to_device();
         rope[i].sync_to_device();
         kv[i].sync_to_device();
     }
-    for (uint32_t j = 0; j < desc.D; j++) {
-        x[j] = bf16(0.01f * (float)((j % 17) - 8));
-    }
+    for (uint32_t j = 0; j < shape.D; j++) x[j] = bf16(0.01f * (float)((j % 17) - 8));
     x.sync_to_device();
 
-    buffer<u8> lm_head_w = npu.create_bo_buffer<u8>(desc.get_lm_head_w_size());
-    memset(lm_head_w.data(), 0, lm_head_w.size());
-    {
-        buffer<u8> w;
-        q4nx.load_weights(w, desc.lm_head.name);
-        desc.reorder_cpy_lm_head(lm_head_w.data(), w);
-    }
+    buffer<u8> lm_head_w = npu.create_bo_buffer<u8>(seq.lm_head_bytes());
+    std::memset(lm_head_w.data(), 0x11, lm_head_w.size());
     lm_head_w.sync_to_device();
-    buffer<bf16> final_rms = npu.create_bo_buffer<bf16>(desc.D);
+    buffer<bf16> final_rms = npu.create_bo_buffer<bf16>(shape.D);
     final_rms.memset(bf16(1.0f));
     final_rms.sync_to_device();
-    buffer<bf16> logits = npu.create_bo_buffer<bf16>(desc.vocab_size_padded);
+    buffer<bf16> logits = npu.create_bo_buffer<bf16>(shape.vocab_padded);
 
-    const double proj_mb = desc.total_proj_weights_byte_size / 1e6;
-    const double lm_head_mb = desc.get_lm_head_w_size() / 1e6;
-    std::cout << std::endl << "weights per layer " << std::fixed << std::setprecision(2) << proj_mb
-              << " MB, lm_head " << lm_head_mb << " MB, KV " << (desc.DK + desc.DV) * 2
-              << " B per token per layer" << std::endl;
+    const double proj_mb = seq.proj_bytes / 1e6;
+    const double lm_head_mb = seq.lm_head_bytes() / 1e6;
+    std::cout << std::fixed << std::setprecision(3) << "quant " << (q1 ? "Q1_0" : "Q4_K") << ", weights per layer "
+              << proj_mb << " MB, lm_head " << lm_head_mb << " MB, layers " << layers << std::endl;
 
-    sequence.gen_lm_head_seq(lm_head_app.seq(), desc.vocab_size_padded, desc.D);
+    seq.gen_lm_head_seq(lm_head_app.seq());
     auto lm_head_rl = mgr->create_runlist();
     lm_head_rl.add(lm_head_app.create_run(logits, lm_head_w, x, final_rms));
     const double lm_head_ms = time_runlist(lm_head_rl, reps);
-    std::cout << "lm_head: " << std::setprecision(3) << lm_head_ms << " ms, "
-              << std::setprecision(1) << lm_head_mb / lm_head_ms << " GB/s" << std::endl << std::endl;
-    if (vm.count("check")) {
-        check_lm_head(desc, lm_head_rl, logits, lm_head_w, x, final_rms);
-        for (int layer : {0, layers / 2, layers - 1}) {
-            check_layer(desc, sequence, mgr, rtp_app, layer_app, x, proj[layer], rms[layer], rope[layer], kv[layer], layer);
-        }
-        std::cout << std::endl;
-    }
+    std::cout << "lm_head: " << lm_head_ms << " ms, " << std::setprecision(1) << lm_head_mb / lm_head_ms << " GB/s"
+              << std::endl;
 
-    std::cout << std::setw(8) << "context" << std::setw(12) << "32 layers"
-              << std::setw(12) << "per layer" << std::setw(12) << "KV MB" << std::setw(14) << "all bytes"
-              << std::setw(10) << "GB/s" << std::setw(14) << "token+lm_head"
-              << std::setw(12) << "separate" << std::setw(12) << "one list" << std::endl;
-    std::cout << std::setw(8) << "" << std::setw(12) << "(ms)" << std::setw(12) << "(us)" << std::setw(12) << "/token"
-              << std::setw(14) << "(MB)" << std::setw(10) << "" << std::setw(14) << "(tok/s)"
-              << std::setw(12) << "(ms)" << std::setw(12) << "(ms)" << std::endl;
-
+    std::cout << std::setw(8) << "context" << std::setw(12) << "layers ms" << std::setw(12) << "per layer"
+              << std::setw(10) << "W GB/s" << std::setw(10) << "KV MB" << std::setw(10) << "all GB/s"
+              << std::setw(14) << "one list ms" << std::setw(10) << "tok/s" << std::endl;
     for (int L : contexts) {
-        sequence.gen_layer_rtp_seq(rtp_app.seq(), L + 1);
-        sequence.gen_layer_seq(layer_app.seq(), L + 1);
+        seq.gen_layer_rtp_seq(rtp_app.seq(), L + 1);
+        seq.gen_layer_seq(layer_app.seq(), L + 1);
         auto rl = mgr->create_runlist();
         rl.add(rtp_app.create_run());
-        for (int i = 0; i < layers; i++) {
-            rl.add(layer_app.create_run(x, proj[i], rms[i], rope[i], kv[i]));
-        }
+        for (int i = 0; i < layers; i++) rl.add(layer_app.create_run(x, proj[i], rms[i], rope[i], kv[i]));
         const double ms = time_runlist(rl, reps);
 
-        auto fused_rl = mgr->create_runlist();
-        fused_rl.add(rtp_app.create_run());
-        for (int i = 0; i < layers; i++) {
-            fused_rl.add(layer_app.create_run(x, proj[i], rms[i], rope[i], kv[i]));
-        }
-        fused_rl.add(lm_head_app.create_run(logits, lm_head_w, x, final_rms));
-        const double fused_ms = time_runlist(fused_rl, reps);
-        const double separate_ms = time_separate(rl, lm_head_rl, reps);
+        auto fused = mgr->create_runlist();
+        fused.add(rtp_app.create_run());
+        for (int i = 0; i < layers; i++) fused.add(layer_app.create_run(x, proj[i], rms[i], rope[i], kv[i]));
+        fused.add(lm_head_app.create_run(logits, lm_head_w, x, final_rms));
+        const double fused_ms = time_runlist(fused, reps);
 
-        const size_t kv_rows_read = (size_t)(L + 1 + 15) / 16 * 16;
-        const size_t v_bfp16_rows = (size_t)hunyuan_npu_sequence::v_bfp16_chunks(L + 1) * 16;
-        const double kv_bytes = v_bfp16_rows * (desc.DK + desc.DV) * 9 / 8
-                              + (kv_rows_read - v_bfp16_rows) * (desc.DK + desc.DV) * sizeof(bf16);
+        const size_t rows_read = (size_t)(L + 1 + 15) / 16 * 16;
+        const size_t bfp_rows = (size_t)probe_sequence::v_bfp16_chunks(L + 1) * 16;
+        const double kv_bytes = bfp_rows * 2.0 * shape.DK() * 9 / 8 + (rows_read - bfp_rows) * 2.0 * shape.DK() * 2;
         const double kv_mb = kv_bytes * layers / 1e6;
-        const double all_mb = proj_mb * layers + kv_mb;
-        std::cout << std::setw(8) << L << std::setw(12) << std::setprecision(3) << ms
-                  << std::setw(12) << std::setprecision(1) << ms * 1000.0 / layers
-                  << std::setw(12) << kv_mb << std::setw(14) << all_mb
-                  << std::setw(10) << all_mb / ms << std::setw(14) << 1000.0 / (ms + lm_head_ms)
-                  << std::setw(12) << std::setprecision(3) << separate_ms << std::setw(12) << fused_ms << std::endl;
+        std::cout << std::setw(8) << L << std::setw(12) << std::setprecision(3) << ms << std::setw(12)
+                  << std::setprecision(1) << ms * 1000.0 / layers << std::setw(10) << proj_mb * layers / ms
+                  << std::setw(10) << kv_mb << std::setw(10) << (proj_mb * layers + kv_mb) / ms << std::setw(14)
+                  << std::setprecision(3) << fused_ms << std::setw(10) << std::setprecision(2) << 1000.0 / fused_ms
+                  << std::endl;
     }
-    std::cout << std::endl;
     return 0;
 }

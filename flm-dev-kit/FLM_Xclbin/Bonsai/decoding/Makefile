@@ -8,7 +8,7 @@
 # Modified by Alfred
 
 include makefiles/common.mk
-MODEL_TYPE ?= HUNYUAN_DENSE_1_8B
+MODEL_TYPE ?= BONSAI_8B
 
 # This directory builds with Peano by default; ENABLE_CHESSCC=1 selects chess.
 ENABLE_CHESSCC ?= 0
@@ -25,7 +25,26 @@ IRON_ARGS := ${MODEL_TYPE}
 # Timing experiment only (outputs are wrong): STUB=proj|attn|qk|kv|l|fv|all skips the core
 # math but keeps every lock and DMA. See "Hy-MT2 copy" in README.md.
 STUB ?=
-BUILD_NAME := ${MODEL_TYPE}$(if ${STUB},_stub_${STUB})
+# Probe builds. PROBE=rawx (accuracy only) makes the lm_head mode skip the final RMS norm, so the
+# logits are the plain matvec W x (host/bench_decode.cpp --check-q1).
+PROBE ?=
+BUILD_NAME := ${MODEL_TYPE}$(if ${STUB},_stub_${STUB})$(if ${PROBE},_probe_${PROBE})
+ifeq (${PROBE},rawx)
+KERNEL_ARGS += -DDECODE_PROBE_RAW_LM_HEAD_X
+endif
+# Q1_0 only: 32 x 256 blocks per weight buffer (kernel QMM_X_PER_W, IRON col block 256 * Q1_XW)
+Q1_XW ?= 4
+export Q1_XW
+ifeq (${MODEL_TYPE},BONSAI_8B)
+KERNEL_ARGS += -DQMM_X_PER_W=${Q1_XW}
+ifneq (${Q1_XW},4)
+BUILD_NAME := ${BUILD_NAME}_xw${Q1_XW}
+endif
+endif
+# Timing only: PROBE=x3 runs the weight math three times per block (outputs wrong).
+ifeq (${PROBE},x3)
+KERNEL_ARGS += -DDECODE_PROBE_REPEAT=3
+endif
 ifneq ($(filter proj all,${STUB}),)
 KERNEL_ARGS += -DDECODE_STUB_PROJ
 endif

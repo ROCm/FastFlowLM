@@ -69,6 +69,18 @@ void linear_proj_iD(
         qmm_accum_t c_accum;
         _QMM_zero(c_accum, y_acc);
         for (AIE_LOCK_LOOP_CTR j = 0; j < K / k; j++) {
+#if QMM_X_PER_W > 1
+            // one weight buffer holds QMM_X_PER_W blocks, one per x chunk
+            const int w_sub = j % QMM_X_PER_W;
+            if (w_sub == 0) {
+                is_w_ping = !is_w_ping;
+                _lock_acquire(w_cons_lock);
+            }
+            is_x_ping = !is_x_ping;
+            QUANT_BLOCK* w_using = (is_w_ping ? w_ping : w_pong) + w_sub;
+            bf16* x_using = is_x_ping ? x_ping : x_pong;
+            _lock_acquire(x_cons_lock);
+#else
             is_w_ping = !is_w_ping;
             is_x_ping = !is_x_ping;
 
@@ -76,6 +88,7 @@ void linear_proj_iD(
             bf16* x_using = is_x_ping ? x_ping : x_pong;
             _lock_acquire(w_cons_lock);
             _lock_acquire(x_cons_lock);
+#endif
             #if QUANT_HAS_MIN
             // two bf16 limbs per group, interleaved (hi, lo)
             bf16* b_col_reduce_add_ptr = b_col_reduce_add + 2 * j * (k / Q4NX_GROUP_SIZE);
@@ -104,9 +117,18 @@ void linear_proj_iD(
             bf16* b_col_reduce_add_ptr = nullptr;
             #endif
 #ifndef DECODE_STUB_PROJ
+#ifdef DECODE_PROBE_REPEAT
+            for (int rep = 0; rep < DECODE_PROBE_REPEAT; rep++)
+#endif
             _QMM_x_bf16<m, k>(c_accum, y_acc, x_using, w_using, b_col_reduce_add_ptr);
 #endif
+#if QMM_X_PER_W > 1
+            if (w_sub == QMM_X_PER_W - 1) {
+                _lock_release(w_prod_lock);
+            }
+#else
             _lock_release(w_prod_lock);
+#endif
             _lock_release(x_prod_lock);
         }
         // the whole row is done: for Q4_K this is where the scale path and the
@@ -174,6 +196,16 @@ static void proj_decoder_layer(
 }
 
 
+#if QUANT_TYPE == __Q1_0__
+///@brief The LM head projection, D -> padded vocab, same 1-bit blocks as the layers.
+static void proj_lm_head(
+    bf16 * y_ping, QUANT_BLOCK * w_ping, bf16 * x_ping,
+    bf16 * y_pong, QUANT_BLOCK * w_pong, bf16 * x_pong,
+    float* y_acc, int send_x_output
+){
+    linear_proj_iD(VOCAB_SIZE_PADDED / MVM_CORES, MODEL_DIM, x_ping, x_pong, w_ping, w_pong, y_ping, y_pong, y_acc, nullptr, send_x_output, pkt_id_to_rms_norm);
+}
+#else
 ///@brief The LM head projection, D -> padded vocab, Q8_0.
 ///
 /// Every x buffer (256 columns) comes with two weight buffers, each one Q8_0
@@ -224,6 +256,7 @@ static void proj_lm_head(
         }
     }
 }
+#endif
 
 
 extern "C" {
@@ -248,6 +281,9 @@ void proj_main(
     int send_x_output
 )
 {
+#if QUANT_TYPE == __Q1_0__
+    aie::set_rounding(aie::rounding_mode::conv_even);
+#endif
     float*    y_acc            = y_acc_buf;
     bfloat16* b_col_reduce_add = b_col_reduce_add_buf;
 

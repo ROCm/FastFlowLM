@@ -59,7 +59,7 @@ static_assert(Q4NX_ROW_BLOCK_SIZE % PARALLEL_ROWS == 0,
 // Q4_K and Q8_0 are only ever packed plain column major over the whole row span
 // (FLM_Q4NX_Converter's _pack_q4k / _pack_q8nx), and their kernels index the
 // per-group metadata assuming one full-width pass.
-#if QUANT_TYPE == __Q4_K__ || QUANT_TYPE == __Q8_0__
+#if QUANT_TYPE == __Q4_K__ || QUANT_TYPE == __Q8_0__ || QUANT_TYPE == __Q1_0__
 static_assert(PARALLEL_ROWS == Q4NX_ROW_BLOCK_SIZE,
               "Q4_K / Q8_0 require PARALLEL_ROWS == Q4NX_ROW_BLOCK_SIZE");
 #endif

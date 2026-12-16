@@ -28,7 +28,9 @@
 #define QMM_LIMB_PRECISION 0
 #endif
 
-#if QUANT_TYPE != __Q8_0__
+#if QUANT_TYPE == __Q1_0__
+#include "q1_core.h"
+#elif QUANT_TYPE != __Q8_0__
 #include "q4_core.h"
 #endif
 // always: the lm_head's Q8_0 half blocks (_Q80_half_x_bf16) live there too

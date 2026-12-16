@@ -155,7 +155,11 @@ static void rms_lm_head(
     *pkt_id_ptr = pkt_id_rms_to_proj;
     is_x_ping = !is_x_ping;
     x = is_x_ping ? x_ping : x_pong;
+#ifdef DECODE_PROBE_RAW_LM_HEAD_X
+    _copy_bf16<MODEL_DIM>(y + PKT_PAYLOAD_OFFSET, x);
+#else
     rms_norm(y + PKT_PAYLOAD_OFFSET, x, w);
+#endif
     _lock_release(x_prod_lock);
     _lock_release(w_prod_lock);
 

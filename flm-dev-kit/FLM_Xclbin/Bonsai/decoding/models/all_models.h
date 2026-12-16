@@ -24,6 +24,7 @@
 #define __Q4_1__           0
 #define __Q8_0__           1
 #define __Q4_K__           2
+#define __Q1_0__           3
 
 // A weight block is Q4NX_ROW_BLOCK_SIZE x Q4NX_COL_BLOCK_SIZE and is packed
 // column major, with each column being PARALLEL_ROWS elements long and the next
@@ -57,9 +58,11 @@
 #define PHI4_4B              7
 #define NANBEIGE_3B          8
 #define HUNYUAN_DENSE_1_8B   9
+#define BONSAI_8B            10
+#define BONSAI_8B_Q4K        11
 
 #ifndef MODEL_TYPE
-#define MODEL_TYPE HUNYUAN_DENSE_1_8B
+#define MODEL_TYPE BONSAI_8B
 #endif
 
 #include "../models/llama3.2-1b.h"
@@ -72,6 +75,7 @@
 #include "../models/phi4-4b.h"
 #include "../models/nanbeige-3b.h"
 #include "../models/hunyuan-dense-1.8b.h"
+#include "../models/bonsai-8b.h"
 
 // SELF_SEQUENCED_LM_HEAD is opt-in, per model.  Defining it (and, with it,
 // NUM_HIDDEN_LAYERS) makes proj_main.cc and rms_residual.cc run
