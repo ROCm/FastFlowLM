@@ -6,6 +6,7 @@
 /// \note This is a source file for the AutoEmbeddingModel class
 
 #include "AutoEmbeddingModel/auto_embedding_model.hpp"
+#include "models/gemma_embedding/flm/aie2p/gemma_embedding.hpp"
 
 std::string AutoEmbeddingModel::get_current_model() {
     return this->current_model;
@@ -60,7 +61,11 @@ void AutoEmbeddingModel::_shared_load_model(std::string model_path, json model_i
     this->is_model_loaded = true;
     this->tokenizer = std::make_unique<Tokenizer>(this->model_path);
 
-    this->embedding_model_impl = make_engine(*this->lm_config, this->npu.get());
+    if (make_engine) {
+        this->embedding_model_impl = make_engine(*this->lm_config, this->npu.get());
+    } else {
+        this->embedding_model_impl = std::make_unique<gemma_embedding>(*this->lm_config, this->npu.get());
+    }
 
     this->q4nx = std::make_unique<Q4NX>(this->model_path);
 
