@@ -45,14 +45,39 @@ GROUPS = {
     # finish at the start of a call before any x_in packet exists; router control
     # packets go to shim control registers, which always accept them, so they never
     # stall. IT3 channel 1 is NOT safe: it streams the 7 norm vectors to rms through
-    # the whole call, one at a time as rms uses them.
-    "x_safe": lambda xy, ch, pid: (xy, ch) in {((3, 0), 0), ((5, 4), 1)},
+    # the whole call, one at a time as rms uses them. Its sliding RoPE table (packet 21)
+    # is safe though: it goes before the norm vectors on that channel (so before rms has
+    # any x to send), into a RoPE buffer the previous layer's RoPE call has already freed.
+    "x_safe": lambda xy, ch, pid: (xy, ch) in {((3, 0), 0), ((5, 4), 1)} or (xy, ch, pid) == ((3, 0), 1, 21),
+    # the K/V cache streams, IT2 / IT4 MM2S 0 and 1 into the attention memtiles. They stall
+    # only until the attention cores take the next rows, and those cores need nothing but
+    # the K/V and their q (from RoPE; the host starts the K/V stream only after RoPE has
+    # written the new K/V row, and q no longer needs proj then): an attention core sends its
+    # O once, after its last K/V row. So a stalled K/V packet always clears without any
+    # x_in flow moving, and a stalled x_in packet (proj waiting for x) never waits on K/V.
+    "kv_stream": lambda xy, ch, pid: (xy, ch) in {((2, 0), 0), ((2, 0), 1), ((4, 0), 0), ((4, 0), 1)},
+    # flows that carry nothing while the K/V streams run: they start only after attention's
+    # O (rms's layer output to IT3, o_proj / down results to rms, up/gate results to GLU,
+    # rms <-> GLU)
+    "after_attn": lambda xy, ch, pid: (xy, ch, pid) in {((3, 2), 0, 5), ((3, 2), 0, 7), ((5, 5), 1, 11)}
+                                      or (pid in (4, 15) and GROUPS["proj_out"](xy, ch, pid)),
 }
 # x_in may share an arbiter only with x_in and x_safe. A wider proj_out-only rule was
 # not enough: in one build GLU x packets shared with MT2 -> rms (o_proj / shared-down
 # results on their way to rms) and every call hung. Anything that must move before proj
 # can use its next x closes the same loop, so other flows are forbidden by default.
-X_ONLY_WITH = ("x_in", "x_safe")
+X_ONLY_WITH = ("x_in", "x_safe", "kv_stream")
+# A K/V packet is one whole BD, all of a CU's K (or V) rows: it holds every arbiter on its
+# way until its last row is taken. So a K/V stream may share an arbiter only with flows that
+# never wait on attention while it runs; one that does closes a loop (a build where the norm
+# vectors on IT3 channel 1, which rms takes only after attention's O, shared with a sliding V
+# stream hung on every call). K/V streams of one kind (sliding: packets 13 / 14, global:
+# 12 / 16) must not share one either: K and V of one CU deadlock (its qk core stops when its
+# kv core has no V), and the two CUs' streams would take turns on one link, which halves
+# that layer's K/V bandwidth (each shim stream goes straight up into the memtile above it,
+# see kv_memtile.py). Sliding and global streams never run in the same call.
+KV_ONLY_WITH = ("x_in", "x_safe", "after_attn")
+KV_KIND = {13: "sliding", 14: "sliding", 12: "global", 16: "global"}
 FORBIDDEN_PAIRS = [("x_in", "proj_out")]
 # Reported but not failing yet: the shipping Qwen3.6 build has this sharing and
 # runs; it matters once the routed experts run (to be fixed in the MoE port).
@@ -208,6 +233,15 @@ for (xy, arb), users in sorted(arb_users.items(), key=lambda t: (t[0][0], t[0][1
     allowed |= {u for u in users if u[:2] in x_channels}
     if groups["x_in"] and users - allowed:
         problems.append(f"switch {xy} arbiter {arb} shared by x_in {sorted(groups['x_in'])} and {sorted(users - allowed)}")
+    # K/V rule: besides K/V, only KV_ONLY_WITH; never two K/V streams of one kind
+    kv = groups["kv_stream"]
+    kv_allowed = set().union(*(groups[g] for g in KV_ONLY_WITH)) | kv
+    if kv and users - kv_allowed:
+        problems.append(f"switch {xy} arbiter {arb} shared by K/V {sorted(kv)} and {sorted(users - kv_allowed)}")
+    for a in kv:
+        for b in kv:
+            if a[:2] < b[:2] and KV_KIND[a[2]] == KV_KIND[b[2]]:
+                problems.append(f"switch {xy} arbiter {arb} shared by {KV_KIND[a[2]]} K/V streams {a} and {b}")
 
 for w in warnings:
     print("check_routes: WARNING " + w)

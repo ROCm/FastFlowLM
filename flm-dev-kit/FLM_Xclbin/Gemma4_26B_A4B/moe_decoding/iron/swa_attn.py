@@ -22,6 +22,7 @@ from constants import *
 from utils import ENABLE_CHESSCC
 from utils import connect_port, mlir_context, tile_with_location, lock_acquire, lock_release
 from utils import AIE_CT_IP, AIE_MT_IP, comment_print, ShimTile
+from kv_memtile import kv_memtile
 
 class swa_qk_tile(AIE_CT_IP):
     dtype = np.dtype[bfloat16]
@@ -245,173 +246,13 @@ class swa_attn_cu:
     def O_out(self):
         return self.kv_core.O_out
 
-class swa_attn_memtile(AIE_MT_IP):
-
-    def __init__(self, tile, mctx: mlir_context, model_config: ModelConfig):
-        super().__init__(tile)
-        self.swa_num_kv_heads = model_config.swa_num_kv_heads
-        self.swa_num_kv_heads_per_round = model_config.kv_head_per_round
-        self.SWA_DH = model_config.SWA_DH
-        self.lc = model_config.lk
-
-        self.swa_k_mem_ty = np.ndarray[(self.lc, self.swa_num_kv_heads * self.SWA_DH), np.dtype[bfloat16]]
-        self.swa_v_mem_ty = np.ndarray[(self.lc, self.swa_num_kv_heads * self.SWA_DH), np.dtype[bfloat16]]
-        comment_print(f"Initializing attn_memtile at ({self.mt_row}, {self.mt_col}) with lc: {self.lc}, d: { self.swa_num_kv_heads * self.SWA_DH }")
-
-        self.swa_k_buffer_0 = aie.buffer(self.mt, self.swa_k_mem_ty, name = f"swa_k_mem_buffer_0_{self.mt_row}_{self.mt_col}")
-        self.swa_k_buffer_1 = aie.buffer(self.mt, self.swa_k_mem_ty, name = f"swa_k_mem_buffer_1_{self.mt_row}_{self.mt_col}")
-        self.swa_v_buffer_0 = aie.buffer(self.mt, self.swa_v_mem_ty, name = f"swa_v_mem_buffer_0_{self.mt_row}_{self.mt_col}")
-        self.swa_v_buffer_1 = aie.buffer(self.mt, self.swa_v_mem_ty, name = f"swa_v_mem_buffer_1_{self.mt_row}_{self.mt_col}")
-
-        self.swa_k_prod_lock = aie.lock(self.mt, lock_id = 5, init = 2)
-        self.swa_k_cons_lock_0 = aie.lock(self.mt, lock_id = 6, init = 0)
-        self.swa_k_cons_lock_1 = aie.lock(self.mt, lock_id = 7, init = 0)
-        self.swa_v_prod_lock = aie.lock(self.mt, lock_id = 8, init = 2)
-        self.swa_v_cons_lock_0 = aie.lock(self.mt, lock_id = 9, init = 0)
-        self.swa_v_cons_lock_1 = aie.lock(self.mt, lock_id = 10, init = 0)
-
-        self.swa_k_mem_row_size = self.swa_num_kv_heads * self.SWA_DH
-        self.swa_k_mem_cu_row_size = self.swa_num_kv_heads_per_round * self.SWA_DH
-        self.swa_k_order = [(self.swa_k_mem_cu_row_size // 8, 8), (self.lc, self.swa_k_mem_row_size), (8, 1)]
-        self.swa_k_offset = self.swa_k_mem_cu_row_size
-        comment_print(f"\tattn_memtile swa_k_order: {self.swa_k_order}")
-        self.swa_k_len_per_cu = self.swa_k_mem_cu_row_size * self.lc
-
-        # attn_kv.cc's 4x2x1 attn_fv walks V as [dim block][token][8 dims], the same
-        # layout K uses -- not the token-half-major order attn_kv_e2b.cc expects.
-        self.swa_v_mem_row_size = self.swa_num_kv_heads * self.SWA_DH
-        self.swa_v_mem_cu_row_size = self.swa_num_kv_heads_per_round * self.SWA_DH
-        self.swa_v_order = [(self.swa_v_mem_cu_row_size // 8, 8), (self.lc, self.swa_v_mem_row_size), (8, 1)]
-        comment_print(f"\tattn_memtile swa_v_order: {self.swa_v_order}")
-        self.swa_v_len_per_cu = self.swa_v_mem_cu_row_size * self.lc
-        self.swa_v_offset = self.swa_v_mem_cu_row_size
-        self.__call__()
-
-    def __call__(self):
-        @aie.memtile_dma(self.mt)
-        def memtile_dma_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
-
-            with block[1]:
-                aie.use_lock(self.swa_k_prod_lock, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.swa_k_buffer_0)
-                aie.use_lock(self.swa_k_cons_lock_0, aie.LockAction.Release, value=1)
-                aie.next_bd(block[2])
-
-            with block[2]:
-                aie.use_lock(self.swa_k_prod_lock, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.swa_k_buffer_1)
-                aie.use_lock(self.swa_k_cons_lock_0, aie.LockAction.Release, value=1)
-                aie.next_bd(block[1])
-
-            with block[3]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[4], chain=block[6])
-
-            with block[4]:
-                aie.use_lock(self.swa_k_cons_lock_0, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.swa_k_buffer_0, offset = 0, len = self.swa_k_len_per_cu, dimensions = self.swa_k_order)
-                aie.use_lock(self.swa_k_cons_lock_1, aie.LockAction.Release, value=1)
-                aie.next_bd(block[5])
-
-            with block[5]:
-                aie.use_lock(self.swa_k_cons_lock_0, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.swa_k_buffer_1, offset = 0, len = self.swa_k_len_per_cu, dimensions = self.swa_k_order)
-                aie.use_lock(self.swa_k_cons_lock_1, aie.LockAction.Release, value=1)
-                aie.next_bd(block[4])
-
-            with block[6]:
-                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest=block[7], chain=block[9])
-
-            with block[7]:
-                aie.use_lock(self.swa_k_cons_lock_1, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.swa_k_buffer_0, offset = self.swa_k_offset, len = self.swa_k_len_per_cu, dimensions = self.swa_k_order)
-                aie.use_lock(self.swa_k_prod_lock, aie.LockAction.Release, value=1)
-                aie.next_bd(block[8])
-
-            with block[8]:
-                aie.use_lock(self.swa_k_cons_lock_1, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.swa_k_buffer_1, offset = self.swa_k_offset, len = self.swa_k_len_per_cu, dimensions = self.swa_k_order)
-                aie.use_lock(self.swa_k_prod_lock, aie.LockAction.Release, value=1)
-                aie.next_bd(block[7])
-
-            with block[9]:
-                s3 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[10], chain=block[12])
-
-            with block[10]:
-                aie.use_lock(self.swa_v_prod_lock, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.swa_v_buffer_0)
-                aie.use_lock(self.swa_v_cons_lock_0, aie.LockAction.Release, value=1)
-                aie.next_bd(block[11])
-
-            with block[11]:
-                aie.use_lock(self.swa_v_prod_lock, aie.LockAction.AcquireGreaterEqual, value=1)
-                aie.dma_bd(self.swa_v_buffer_1)
-                aie.use_lock(self.swa_v_cons_lock_0, aie.LockAction.Release, value=1)
-                aie.next_bd(block[10])
-
-            with block[12]:
-                s4 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2, dest=block[13], chain=block[15])
-
-            with block[13]:
-                aie.use_lock(self.swa_v_cons_lock_0, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.swa_v_buffer_0, offset = 0, len = self.swa_v_len_per_cu, dimensions = self.swa_v_order)
-                aie.use_lock(self.swa_v_cons_lock_1, aie.LockAction.Release, value = 1)
-                aie.next_bd(block[14])
-
-            with block[14]:
-                aie.use_lock(self.swa_v_cons_lock_0, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.swa_v_buffer_1, offset = 0, len = self.swa_v_len_per_cu, dimensions = self.swa_v_order)
-                aie.use_lock(self.swa_v_cons_lock_1, aie.LockAction.Release, value = 1)
-                aie.next_bd(block[13])
-
-            with block[15]:
-                s5 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 3, dest=block[16], chain=block[18])
-
-            with block[16]:
-                aie.use_lock(self.swa_v_cons_lock_1, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.swa_v_buffer_0, offset = self.swa_v_offset, len = self.swa_v_len_per_cu, dimensions = self.swa_v_order)
-                aie.use_lock(self.swa_v_prod_lock, aie.LockAction.Release, value = 1)
-                aie.next_bd(block[17])
-
-            with block[17]:
-                aie.use_lock(self.swa_v_cons_lock_1, aie.LockAction.AcquireGreaterEqual, value = 1)
-                aie.dma_bd(self.swa_v_buffer_1, offset = self.swa_v_offset, len = self.swa_v_len_per_cu, dimensions = self.swa_v_order)
-                aie.use_lock(self.swa_v_prod_lock, aie.LockAction.Release, value = 1)
-                aie.next_bd(block[16])
-
-            with block[18]:
-                aie.EndOp()
-    
-    @property
-    def SWA_K_in(self):
-        return self.S2MM[0]
-    
-    @property
-    def SWA_V_in(self):
-        return self.S2MM[1]
-    
-    @property
-    def SWA_K_out0(self):
-        return self.MM2S[0]
-    
-    @property
-    def SWA_K_out1(self):
-        return self.MM2S[1]
-    
-    @property
-    def SWA_V_out0(self):
-        return self.MM2S[2]
-    
-    @property
-    def SWA_V_out1(self):
-        return self.MM2S[3]
-
 class SWA_attn_column:
     def __init__(self, 
         attn_qk_tiles: List[tile_with_location], 
         attn_kv_tiles: List[tile_with_location], 
-        memtile: tile_with_location,
+        memtiles: List[kv_memtile],
         shim_tile: ShimTile,
+        shim_tile_1: ShimTile,
         model_config: ModelConfig,
         ctx: mlir_context, 
         qk_stack_size: int, 
@@ -419,7 +260,7 @@ class SWA_attn_column:
         swa_qk_link_with: str, 
         swa_kv_link_with: str
     ):  
-        comment_print(f"Initializing attn_column at MT({memtile.row}, {memtile.col})")
+        comment_print("Initializing SWA_attn_column")
 
         self.sliding_swa_attn_cu0 = swa_attn_cu(
             attn_qk_tile = attn_qk_tiles[0],
@@ -443,16 +284,26 @@ class SWA_attn_column:
             kv_link_with = swa_kv_link_with
         )
 
-        self.memtile = swa_attn_memtile(memtile, ctx, model_config)
+        # half of the KV heads per CU; CU0's K/V from IT (into its memtile), CU1's from IT1 (into its own)
+        assert model_config.swa_num_kv_heads == 2 * model_config.kv_head_per_round, "two CUs, half of the KV heads each"
+        cu_row_size = model_config.kv_head_per_round * model_config.SWA_DH
+        self.memtiles = memtiles
+        # V token-major per KV head: the 4x2x1 kernel's elementwise S.V (attn_kv.cc)
+        self.slots = [mt.add_cu(f"swa{cu}", model_config.lk, cu_row_size, v_head = model_config.SWA_DH)
+                      for cu, mt in enumerate(memtiles)]
         self.IT = shim_tile
+        self.IT1 = shim_tile_1
 
     def route(self):
-        connect_port(self.IT.MM2S[0], self.memtile.SWA_K_in, pkt_id = 13, keep_pkt_header = False)
-        connect_port(self.IT.MM2S[1], self.memtile.SWA_V_in, pkt_id = 13, keep_pkt_header = False)
-        connect_port(self.memtile.SWA_K_out0, self.sliding_swa_attn_cu0.K_in)
-        connect_port(self.memtile.SWA_V_out0, self.sliding_swa_attn_cu0.V_in)
-        connect_port(self.memtile.SWA_K_out1, self.sliding_swa_attn_cu1.K_in)
-        connect_port(self.memtile.SWA_V_out1, self.sliding_swa_attn_cu1.V_in)
+        (m0, m1), (s0, s1) = self.memtiles, self.slots
+        connect_port(self.IT.MM2S[0], m0.K_in(s0), pkt_id = 13, keep_pkt_header = False)
+        connect_port(self.IT.MM2S[1], m0.V_in(s0), pkt_id = 13, keep_pkt_header = False)
+        connect_port(self.IT1.MM2S[0], m1.K_in(s1), pkt_id = 14, keep_pkt_header = False)
+        connect_port(self.IT1.MM2S[1], m1.V_in(s1), pkt_id = 14, keep_pkt_header = False)
+        connect_port(m0.K_out(s0), self.sliding_swa_attn_cu0.K_in)
+        connect_port(m0.V_out(s0), self.sliding_swa_attn_cu0.V_in)
+        connect_port(m1.K_out(s1), self.sliding_swa_attn_cu1.K_in)
+        connect_port(m1.V_out(s1), self.sliding_swa_attn_cu1.V_in)
     
     @property
     def SWA_Q_in0(self):

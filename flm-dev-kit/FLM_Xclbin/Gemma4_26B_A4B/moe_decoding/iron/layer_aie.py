@@ -25,6 +25,7 @@ from aux_memtile import aux_memtile
 from glu import glu_tile
 from RoPE import RoPE, SWA_RoPE
 from attn import attn_column
+from kv_memtile import kv_memtile
 from swa_attn import SWA_attn_column
 from router_tile import Router_tile
 from router_helper import router_helper
@@ -39,6 +40,10 @@ from router_helper import router_helper
 # row 2  proj   proj   attn qk (CU0)  rms          swa qk (CU0)   -              proj   proj
 # MT     gather proj   global KV      linear aux   sliding KV     aux (GLU in)   gather proj w
 # IT     w      w      KV out, in     x/norms/rope sliding KV in  router w       w      w
+#
+# Each attention layer streams its K/V on four shim channels, IT2 and IT4 MM2S 0 (K) and 1 (V):
+# one K and one V stream per CU, each into the memtile above its shim (MT2: global CU0 and
+# sliding CU1, MT4: sliding CU0 and global CU1), which feeds the CU's cores.
 
 def flow_arch(model_type: str):
     dev = aie.AIEDevice.npu2
@@ -102,12 +107,17 @@ def flow_arch(model_type: str):
             proj_stack = 4 * 1024 if ENABLE_CHESSCC else 6 * 1024
             proj_engine = q4_proj_engine(proj_cores, proj_assemble_mts, proj_shim_tiles, proj_stack, ["proj_main.o", "proj.o"], ctx, model_config)
 
+            # K/V memtiles: each takes the CUs its column's shim streams (see kv_memtile)
+            kv_mt2 = kv_memtile(MT[2])
+            kv_mt4 = kv_memtile(MT[4])
+
             # global attention: one KV head per CU
             _attn_column = attn_column(
                 attn_qk_tiles = [CT[0][2], CT[2][2]],
                 attn_kv_tiles = [CT[1][2], CT[3][2]],
-                memtile = MT[2],
+                memtiles = [kv_mt2, kv_mt4],
                 shim_tile = IT[2],
+                shim_tile_1 = IT[4],
                 model_config = model_config,
                 ctx = ctx,
                 qk_stack_size = 1024,
@@ -119,8 +129,9 @@ def flow_arch(model_type: str):
             _swa_attn_column = SWA_attn_column(
                 attn_qk_tiles = [CT[0][4], CT[2][4]],
                 attn_kv_tiles = [CT[1][4], CT[3][4]],
-                memtile = MT[4],
+                memtiles = [kv_mt4, kv_mt2],
                 shim_tile = IT[4],
+                shim_tile_1 = IT[2],
                 model_config = model_config,
                 ctx = ctx,
                 qk_stack_size = 1024,
@@ -129,6 +140,9 @@ def flow_arch(model_type: str):
                 swa_qk_link_with = model_config.swa_attn_qk_link_with,
                 swa_kv_link_with = model_config.swa_attn_kv_link_with
             )
+
+            kv_mt2.finalize()
+            kv_mt4.finalize()
 
             # Connect all DMAs, the order of connection matters.
             # Long connection has higher priority in routing.

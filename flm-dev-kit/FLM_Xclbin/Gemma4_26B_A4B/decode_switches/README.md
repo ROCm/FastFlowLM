@@ -13,7 +13,8 @@ Each decode token runs the 30 layers on `layer.xclbin` (`../moe_decoding`) and t
 twice, about 2.4-2.8 ms per switch. With aie2p-launchlib the two kernels are apps of one package and lm_head runs as
 a guest of the layer hardware context. Each token ends in one window: `layer_then_lm` → lm_head → `lm_then_layer`,
 built once and executed again every token (lm_head's arguments never change). At 2K context this takes the token
-from about 68.3 to 63.6 ms.
+from about 68.3 to 63.6 ms; with the four-stream KV cache path and the elementwise sliding S·V kernel of
+`../moe_decoding` it is about 59.7 ms.
 
 `make bitstream` builds the two kernels as their own units do (kernel objects, IRON design with the unit's
 `IRON_ARGS`, `aiecc.py` with their flags plus `--aie-generate-txn`), packs them with

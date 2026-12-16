@@ -34,6 +34,8 @@ struct gemma4_moe_npu_sequence{
 
     static constexpr npu_tiles xyr_tile = IT3;
     static constexpr npu_tiles kv_in_tile = IT2;            //!< RoPE / SWA RoPE K/V out
+    //!< K/V out: CU0's half of the KV heads from the layer's own attention column shim, CU1's half
+    //!< from the other attention column's (idle in this layer)
     static constexpr npu_tiles kv_out_tile_global = IT2;
     static constexpr npu_tiles kv_out_tile_swa = IT4;
     static constexpr npu_tiles router_w_tile = IT5;

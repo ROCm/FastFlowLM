@@ -22,6 +22,7 @@ from constants import *
 from utils import ENABLE_CHESSCC
 from utils import connect_port, mlir_context, tile_with_location, lock_acquire, lock_release
 from utils import AIE_CT_IP, AIE_MT_IP, comment_print, ShimTile
+from kv_memtile import kv_memtile
 
 class qk_tile(AIE_CT_IP):
     dtype = np.dtype[bfloat16]
@@ -252,125 +253,13 @@ class attn_cu:
     def O_out(self):
         return self.kv_core.O_out
 
-class attn_memtile(AIE_MT_IP):
-
-    def __init__(self, tile, mctx: mlir_context, model_config: ModelConfig):
-        super().__init__(tile)
-        self.num_kv_heads = model_config.num_kv_heads
-        self.num_kv_heads_per_round = model_config.global_kv_head_per_round
-        self.DH = model_config.DH
-        self.lc = model_config.lk
-
-        self.k_mem_ty = np.ndarray[(self.lc, self.num_kv_heads * self.DH), np.dtype[bfloat16]]
-        self.v_mem_ty = np.ndarray[(self.lc, self.num_kv_heads * self.DH), np.dtype[bfloat16]]
-        comment_print(f"Initializing attn_memtile at ({self.mt_row}, {self.mt_col}) with lc: {self.lc}, d: { self.num_kv_heads * self.DH }")
-
-        self.k_buffer_0 = aie.buffer(self.mt, self.k_mem_ty, name = f"k_mem_buffer_0_{self.mt_row}_{self.mt_col}")
-        self.k_buffer_1 = aie.buffer(self.mt, self.k_mem_ty, name = f"k_mem_buffer_1_{self.mt_row}_{self.mt_col}")
-        self.v_buffer_0 = aie.buffer(self.mt, self.v_mem_ty, name = f"v_mem_buffer_0_{self.mt_row}_{self.mt_col}")
-        self.v_buffer_1 = aie.buffer(self.mt, self.v_mem_ty, name = f"v_mem_buffer_1_{self.mt_row}_{self.mt_col}")
-
-        # Each CU owns one KV head (CU0 head 0, CU1 head 1): the buffers hold
-        # [lc, num_kv_heads * DH] and every head is read by its own MM2S channel.
-        # Per buffer the locks chain writer -> CU0's reader -> CU1's reader -> writer.
-        assert self.num_kv_heads == 2 and self.num_kv_heads_per_round == 1, "per-head split assumes 2 KV heads, 1 per CU"
-        self.k_prod_lock = aie.lock(self.mt, lock_id = 0, init = 2)
-        self.k_cons_a_lock = aie.lock(self.mt, lock_id = 1, init = 0)
-        self.k_cons_b_lock = aie.lock(self.mt, lock_id = 2, init = 0)
-        self.v_prod_lock = aie.lock(self.mt, lock_id = 3, init = 2)
-        self.v_cons_a_lock = aie.lock(self.mt, lock_id = 4, init = 0)
-        self.v_cons_b_lock = aie.lock(self.mt, lock_id = 5, init = 0)
-
-        self.k_mem_row_size = self.num_kv_heads * self.DH
-        self.k_mem_cu_row_size = self.num_kv_heads_per_round * self.DH
-        self.k_order = [(self.k_mem_cu_row_size // 8, 8), (self.lc, self.k_mem_row_size), (8, 1)]
-        comment_print(f"\tattn_memtile k_order: {self.k_order}")
-        self.k_len_per_cu = self.k_mem_cu_row_size * self.lc
-
-        self.v_mem_row_size = self.num_kv_heads * self.DH
-        self.v_mem_cu_row_size = self.num_kv_heads_per_round * self.DH
-        self.v_order = [(self.v_mem_cu_row_size // 8, 8), (self.lc, self.v_mem_row_size), (8, 1)]
-        comment_print(f"\tattn_memtile v_order: {self.v_order}")
-        self.v_len_per_cu = self.v_mem_cu_row_size * self.lc
-
-        self.__call__()
-
-    def __call__(self):
-        @aie.memtile_dma(self.mt)
-        def memtile_dma_body(block):
-            # (S2MM channel, buffers, prod, consA) for the writers
-            writers = [(0, [self.k_buffer_0, self.k_buffer_1], self.k_prod_lock, self.k_cons_a_lock),
-                       (1, [self.v_buffer_0, self.v_buffer_1], self.v_prod_lock, self.v_cons_a_lock)]
-            # (MM2S channel, buffers, acquire, release, head offset, len, dims) for the readers
-            readers = [(0, [self.k_buffer_0, self.k_buffer_1], self.k_cons_a_lock, self.k_cons_b_lock, 0, self.k_len_per_cu, self.k_order),
-                       (1, [self.v_buffer_0, self.v_buffer_1], self.v_cons_a_lock, self.v_cons_b_lock, 0, self.v_len_per_cu, self.v_order),
-                       (2, [self.k_buffer_0, self.k_buffer_1], self.k_cons_b_lock, self.k_prod_lock, self.DH, self.k_len_per_cu, self.k_order),
-                       (3, [self.v_buffer_0, self.v_buffer_1], self.v_cons_b_lock, self.v_prod_lock, self.DH, self.v_len_per_cu, self.v_order)]
-            # every channel uses 3 blocks: start, bd 0, bd 1; the last block ends the chain
-            n = len(writers) + len(readers)
-            end = 3 * n + 1
-            idx = 0
-            for ch, bufs, acq, rel in writers:
-                start, b0, b1 = block[3 * idx], block[3 * idx + 1], block[3 * idx + 2]
-                nxt = block[3 * idx + 3] if idx + 1 < n else block[end]
-                if idx > 0:
-                    with start:
-                        aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = ch, dest = b0, chain = nxt)
-                else:
-                    aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = ch, dest = b0, chain = nxt)
-                for k, (blk, other) in enumerate([(b0, b1), (b1, b0)]):
-                    with blk:
-                        aie.use_lock(acq, aie.LockAction.AcquireGreaterEqual, value = 1)
-                        aie.dma_bd(bufs[k])
-                        aie.use_lock(rel, aie.LockAction.Release, value = 1)
-                        aie.next_bd(other)
-                idx += 1
-            for ch, bufs, acq, rel, off, ln, dims in readers:
-                start, b0, b1 = block[3 * idx], block[3 * idx + 1], block[3 * idx + 2]
-                nxt = block[3 * idx + 3] if idx + 1 < n else block[end]
-                with start:
-                    aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = ch, dest = b0, chain = nxt)
-                for k, (blk, other) in enumerate([(b0, b1), (b1, b0)]):
-                    with blk:
-                        aie.use_lock(acq, aie.LockAction.AcquireGreaterEqual, value = 1)
-                        aie.dma_bd(bufs[k], offset = off, len = ln, dimensions = dims)
-                        aie.use_lock(rel, aie.LockAction.Release, value = 1)
-                        aie.next_bd(other)
-                idx += 1
-            with block[end]:
-                aie.EndOp()
-
-    @property
-    def K_in(self):
-        return self.S2MM[0]
-    
-    @property
-    def V_in(self):
-        return self.S2MM[1]
-    
-    # CU0 reads KV head 0, CU1 KV head 1
-    @property
-    def K0_out(self):
-        return self.MM2S[0]
-
-    @property
-    def V0_out(self):
-        return self.MM2S[1]
-
-    @property
-    def K1_out(self):
-        return self.MM2S[2]
-
-    @property
-    def V1_out(self):
-        return self.MM2S[3]
-    
 class attn_column:
     def __init__(self, 
         attn_qk_tiles: List[tile_with_location], 
         attn_kv_tiles: List[tile_with_location], 
-        memtile: tile_with_location,
+        memtiles: List[kv_memtile],
         shim_tile: ShimTile,
+        shim_tile_1: ShimTile,
         model_config: ModelConfig,
         ctx: mlir_context, 
         qk_stack_size: int, 
@@ -378,7 +267,7 @@ class attn_column:
         qk_link_with: str, 
         kv_link_with: str
     ):  
-        comment_print(f"Initializing attn_column at MT({memtile.row}, {memtile.col})")
+        comment_print("Initializing attn_column")
         self.global_attn_cu0 = attn_cu(
             attn_qk_tile = attn_qk_tiles[0],
             attn_kv_tile = attn_kv_tiles[0],
@@ -400,16 +289,23 @@ class attn_column:
             kv_link_with = kv_link_with
         )
 
-        self.memtile = attn_memtile(memtile, ctx, model_config)
+        # one KV head per CU; CU0's K/V from IT (into its memtile), CU1's from IT1 (into its own)
+        assert model_config.num_kv_heads == 2 and model_config.global_kv_head_per_round == 1, "one KV head per CU"
+        self.memtiles = memtiles
+        self.slots = [mt.add_cu(f"g{cu}", model_config.lk, model_config.DH) for cu, mt in enumerate(memtiles)]
         self.IT = shim_tile
+        self.IT1 = shim_tile_1
 
     def route(self):
-        connect_port(self.IT.MM2S[0], self.memtile.K_in, pkt_id = 12, keep_pkt_header = False)
-        connect_port(self.IT.MM2S[1], self.memtile.V_in, pkt_id = 12, keep_pkt_header = False)
-        connect_port(self.memtile.K0_out, self.global_attn_cu0.K_in)
-        connect_port(self.memtile.V0_out, self.global_attn_cu0.V_in)
-        connect_port(self.memtile.K1_out, self.global_attn_cu1.K_in)
-        connect_port(self.memtile.V1_out, self.global_attn_cu1.V_in)
+        (m0, m1), (s0, s1) = self.memtiles, self.slots
+        connect_port(self.IT.MM2S[0], m0.K_in(s0), pkt_id = 12, keep_pkt_header = False)
+        connect_port(self.IT.MM2S[1], m0.V_in(s0), pkt_id = 12, keep_pkt_header = False)
+        connect_port(self.IT1.MM2S[0], m1.K_in(s1), pkt_id = 16, keep_pkt_header = False)
+        connect_port(self.IT1.MM2S[1], m1.V_in(s1), pkt_id = 16, keep_pkt_header = False)
+        connect_port(m0.K_out(s0), self.global_attn_cu0.K_in)
+        connect_port(m0.V_out(s0), self.global_attn_cu0.V_in)
+        connect_port(m1.K_out(s1), self.global_attn_cu1.K_in)
+        connect_port(m1.V_out(s1), self.global_attn_cu1.V_in)
 
     @property
     def Q0_in(self):
