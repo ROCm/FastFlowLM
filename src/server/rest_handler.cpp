@@ -60,7 +60,10 @@
 #include "whisper/transcript_format.hpp"
 #include "whisper/language_table.hpp"
 #endif
+#include <fstream>
+#include <iterator>
 #include <sstream>
+#include <string>
 #include <iostream>
 #include <thread>
 #include <chrono>
@@ -80,6 +83,10 @@ std::uint64_t available_host_mib() {
     status.dwLength = sizeof(status);
     if (GlobalMemoryStatusEx(&status))
         return std::min(status.ullAvailPhys, status.ullAvailPageFile) >> 20;
+#elif defined(__linux__)
+    std::ifstream meminfo("/proc/meminfo");
+    const std::string text((std::istreambuf_iterator<char>(meminfo)), std::istreambuf_iterator<char>());
+    return flm::residency::mem_available_mib(text);
 #endif
     return 0; // No reliable measurement: switch instead of co-loading.
 }
