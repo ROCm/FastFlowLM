@@ -133,7 +133,7 @@ public:
     void prepare(const std::vector<int>& lengths) override {
         if (heads_ == 0) return;
         // on the overlay, a block's first dispatch follows its qkv matmul, the others this op
-        int from = state_ ? vision_overlay::OP_MM : NOT_OVERLAY;
+        int from = state_ ? overlay_state::after(vision_overlay::OP_MM) : NOT_OVERLAY;
         for (size_t i = 0; i < lengths.size();) {
             size_t j = i + 1;
             while (j < lengths.size() && lengths[j] == lengths[i]) j++;
@@ -146,7 +146,7 @@ public:
                 s.have_seq = true;
                 s.app.update_ctrl_seq();
             }
-            if (state_) from = vision_overlay::OP_ATTN;
+            if (state_) from = overlay_state::after(vision_overlay::OP_ATTN);
             i = j;
         }
     }
@@ -191,7 +191,8 @@ private:
             const std::string what = "attention L " + std::to_string(L) + " x " + std::to_string(n);
             st = state_->run_checked(what, run_as_is,
                                      [&] { return _run_from_full_switch(L_pad, L, n, head_perm); });
-            state_->current = st == ERT_CMD_STATE_COMPLETED ? vision_overlay::OP_ATTN : vision_overlay::OP_NONE;
+            state_->current = st == ERT_CMD_STATE_COMPLETED ? overlay_state::after(vision_overlay::OP_ATTN)
+                                                            : vision_overlay::OP_NONE;
         } else {
             st = run_as_is();
         }

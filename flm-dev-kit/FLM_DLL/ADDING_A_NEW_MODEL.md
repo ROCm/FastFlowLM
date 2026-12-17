@@ -452,6 +452,9 @@ packaged before `processor_config.json` existed still preprocesses correctly.
    * `include/AutoModel/all_models.hpp` — add to `SupportedModelFamily`, add
      `{"<tag>", SupportedModelFamily::<model>}`, add the `make_unique<Model>` case.
    * `src/CMakeLists.txt` and `src/test/<model>/{Makefile,CMakeLists.txt,test.cpp}`.
+   * `model_list.json` (the catalog entry) and `model_info.json` (the Hugging Face records of
+     exactly the files in the entry's `files`, none for the model card, `LICENSE` or other
+     files it does not download; `src/create_new_model.md` step 7).
 4. `FLM_DLL/model_list.json` / `model_list_linux.json` — the tag, its files and sizes.
 
 ### 4.3 Where the xclbins go

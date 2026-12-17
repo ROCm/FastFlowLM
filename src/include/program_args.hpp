@@ -44,6 +44,7 @@ struct program_args_t {
     std::string raw_path_dir;   // serve: directory image_raw may read frame files from; empty = off
     int max_raw_mb = 128;       // serve: most MiB of raw RGB8 pixels one request may carry
     int prefix_min_gain = -1;   // tokens a new end snapshot must add over a saved one covering its prompt; -1 = default (128), 0 = no minimum
+    int prefix_min_boundary = -1; // shortest shared head (system + tools) saved as a snapshot of its own; -1 = default (512), 0 = any
 
     // handling input file
     std::string input_file_name = "";

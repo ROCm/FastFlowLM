@@ -17,6 +17,7 @@ struct SettingsEligibility {
     int prefix_slots = -1;
     int prefix_cache_mb = -1;
     int prefix_min_gain = -1;
+    int prefix_min_boundary = -1;
     int prefill_chunk_len_arg = -1;
 };
 
@@ -24,6 +25,7 @@ constexpr bool settings_calibrated(const SettingsEligibility& s) {
     return s.max_loaded_models == 2 && s.builtin_frontend && s.builtin_backend && s.has_device &&
            s.effective_ctx > 0 && s.default_ctx > 0 && s.effective_ctx <= s.default_ctx &&
            s.prefix_slots == -1 && s.prefix_cache_mb == -1 && s.prefix_min_gain == -1 &&
+           s.prefix_min_boundary == -1 &&
            s.prefill_chunk_len_arg == -1;
 }
 

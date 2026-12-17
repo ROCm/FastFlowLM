@@ -263,7 +263,8 @@ public:
         if (arena_->on_overlay()) {
             overlay_state& ov = *arena_->state();
             st = ov.run_checked(tag_, run_as_is, [&] { return _run_from_full_switch(M_pad); });
-            ov.current = st == ERT_CMD_STATE_COMPLETED ? vision_overlay::OP_MM : vision_overlay::OP_NONE;
+            ov.current = st == ERT_CMD_STATE_COMPLETED ? overlay_state::after(vision_overlay::OP_MM)
+                                                       : vision_overlay::OP_NONE;
         } else {
             st = run_as_is();
         }
@@ -375,7 +376,7 @@ private:
         if (tag_ == "patch_embed") return vision_overlay::OP_NONE;
         const bool block_proj = tag_.rfind("block", 0) == 0 && tag_.size() > 5 &&
                                 tag_.compare(tag_.size() - 5, 5, ".proj") == 0;
-        return block_proj ? vision_overlay::OP_ATTN : vision_overlay::OP_MM;
+        return overlay_state::after(block_proj ? vision_overlay::OP_ATTN : vision_overlay::OP_MM);
     }
 
     variant& _variant(int from) {
