@@ -523,7 +523,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
+                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -794,55 +794,94 @@ class Panel(unittest.TestCase):
 
 
 class HipepSmoke(unittest.TestCase):
-    """hipep_smoke: shared code on the oga-hipep path alone runs one small model
-    on Test Windows HIPEP; the backend, a GPU family's frontend and its catalog
-    entries run the whole GPU panel."""
+    """hipep_smoke: a pull request, a merge queue entry and a push to main run
+    Test Windows HIPEP's smoke test: the smoke model, plus the smallest
+    oga-hipep model of each GPU family the change touches on the GPU path.
+    The whole GPU panel is the nightly's, and an unknown diff's."""
+
+    SMOKE = changes.HIPEP_SMOKE_MODEL
 
     def out(self, *files, event="pull_request"):
         return cli("--files", *files, "--event", event)
 
-    def test_shared_code_alone_is_a_smoke_test(self):
+    def smoke(self, out) -> list:
+        return [m for m in out["hipep_smoke"].split(",") if m]
+
+    def test_shared_code_is_the_smoke_model_alone(self):
+        # Standing in for shared code, the smoke model runs its core cases only.
         for files in (("src/server/rest_handler.cpp",), ("src/include/prefix_slot_cache.hpp",),
-                      ("src/server/rest_handler.cpp", "src/common/chat/chat_format.cpp")):
+                      ("src/server/rest_handler.cpp", "src/common/chat/chat_format.cpp"),
+                      ("src/common/oga/oga_backend.cpp",), ("src/common/AutoModel/builtin_backends.cpp",),
+                      (".github/script/npu_test/plan.py",), (".github/script/npu_test/harness.py",),
+                      (".github/script/npu_test/console.py",), (".github/script/npu_test/suites/shutdown.py",),
+                      (".github/script/npu_test/assets/test_image1.jpg",), ("src/test/openai_api_test/test_usage.py",)):
             with self.subTest(files=files):
                 out = self.out(*files)
-                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", changes.HIPEP_SMOKE_MODEL))
+                self.assertEqual((out["hipep"], self.smoke(out), out["hipep_core_only"], out["hipep_families"]),
+                                 ("true", [self.SMOKE], self.SMOKE, ""))
 
-    def test_gpu_code_runs_the_whole_panel(self):
-        for extra in ("src/common/oga/oga_backend.cpp", "src/common/AutoModel/modeling_qwen3_5vl.cpp"):
-            with self.subTest(extra=extra):
-                for files in ((extra,), ("src/server/rest_handler.cpp", extra)):
-                    out = self.out(*files)
-                    self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
+    def test_a_touched_gpu_family_adds_its_smallest_model(self):
+        cat = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        smallest = changes.gpu_smallest_models(cat)
+        for files, family in ((("src/common/AutoModel/modeling_qwen3_5vl.cpp",), "qwen3.5"),
+                              (("src/server/rest_handler.cpp", "src/common/AutoModel/modeling_gemma4e.cpp"), "gemma4e"),
+                              (("src/common/AutoModel/modeling_gpt_oss.cpp",), "gpt-oss")):
+            with self.subTest(files=files):
+                out = self.out(*files)
+                self.assertEqual((self.smoke(out), out["hipep_families"], out["hipep_core_only"]),
+                                 ([self.SMOKE, smallest[family]], family, self.SMOKE))
+        # The smallest is by catalog size: qwen3.5's 9B, not the panel's 27B (PR_GPU).
+        self.assertEqual(smallest["qwen3.5"], "qwen3.5-oga-hipep:9b")
+        # The smoke model's own family runs it in full (no core-only stand-in).
+        out = self.out("src/include/oga/oga_vision.hpp")
+        self.assertEqual((self.smoke(out), out["hipep_core_only"]), ([self.SMOKE, smallest["qwen3.5"]], ""))
 
-    def test_pull_requests_and_the_merge_queue(self):
-        # The queue gets the smoke test too; pushes to main and the nightly run the whole GPU panel.
-        for event in ("pull_request", "merge_group"):
+    def test_npu_code_touches_no_gpu_family(self):
+        # Engine libraries, kernels, NPU catalog entries: the oga-hipep backend loads none of them.
+        out = self.out("src/lib/xrt/gemma4e_npu.dll", "src/server/rest_handler.cpp")
+        self.assertEqual((self.smoke(out), out["hipep_families"]), ([self.SMOKE], ""))
+        self.assertIn("gemma4e", families(out))
+        # A frontend of a family with no oga-hipep entry runs no HIPEP for it.
+        out = self.out("src/common/AutoModel/modeling_lfm3.cpp")
+        self.assertEqual((out["hipep"], out["hipep_families"]), ("false", ""))
+
+    def test_on_pull_requests_the_queue_and_pushes(self):
+        for event in ("pull_request", "merge_group", "push"):
             with self.subTest(event=event):
-                self.assertEqual(self.out("src/server/rest_handler.cpp", event=event)["hipep_smoke"],
-                                 changes.HIPEP_SMOKE_MODEL)
-        for event in ("push", "schedule", ""):
+                self.assertEqual(self.out("src/common/oga/oga_backend.cpp", event=event)["hipep_smoke"], self.SMOKE)
+        # The nightly and dispatches test the whole panel.
+        for event in ("schedule", "workflow_dispatch", ""):
             with self.subTest(event=event):
-                self.assertEqual(self.out("src/server/rest_handler.cpp", event=event)["hipep_smoke"], "")
+                out = self.out("src/common/oga/oga_backend.cpp", event=event)
+                self.assertEqual((out["hipep_smoke"], out["hipep_core_only"]), ("", ""))
 
-    def test_gpu_suite_tests_run_the_whole_panel(self):
-        # The harness and the tests of a suite Test Windows HIPEP runs, even on its shared path.
-        for path in (".github/script/npu_test/console.py", ".github/script/npu_test/assets/test_image1.jpg",
-                     ".github/script/npu_test/suites/shutdown.py"):
-            with self.subTest(path=path):
-                self.assertTrue(changes.gpu_suite_test(path))
-                out = self.out(path)
-                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
-        self.assertFalse(changes.gpu_suite_test("src/server/rest_handler.cpp"))
+    def test_an_unknown_reach_runs_the_whole_panel(self):
+        for files in (None, []):
+            with self.subTest(files=files):
+                d = changes.decide(files)
+                d.pull_request = True
+                self.assertEqual((d.runs_hipep(), d.hipep_smoke()), (True, ""))
+        d = changes.decide([changes.MODEL_LIST, "src/server/rest_handler.cpp"])  # no git: cannot compare
+        d.push = True
+        self.assertEqual((d.hipep_full, d.hipep_smoke()), (True, ""))
 
-    def test_the_code_that_picks_the_panel_runs_it(self):
-        # A pull request that changes the GPU panel (plan.py) or the backend registry tests that panel.
-        for path in (".github/script/npu_test/plan.py", "src/common/AutoModel/builtin_backends.cpp"):
+    def test_new_gpu_weights_are_required_beside_the_smoke(self):
+        d = changes.decide(["src/server/rest_handler.cpp"])
+        d.pull_request, d.gpu_models = True, {"qwen3.5-oga-hipep:9b"}
+        self.assertEqual((d.hipep_smoke(), d.hipep_core_only()), (self.SMOKE, self.SMOKE))
+        d.gpu_models = {self.SMOKE}
+        self.assertEqual(d.hipep_core_only(), "")
+
+    def test_ci_that_only_selects_tests_runs_no_hipep(self):
+        for path in (".github/actions/detect-changes/action.yml", ".github/script/ci/changes.py",
+                     ".github/script/ci/ci_select.py"):
             with self.subTest(path=path):
-                out = self.out(path)
-                self.assertEqual((out["hipep"], out["hipep_smoke"]), ("true", ""))
-        # The rest of the harness runs in the smoke test itself.
-        self.assertEqual(self.out(".github/script/npu_test/harness.py")["hipep_smoke"], changes.HIPEP_SMOKE_MODEL)
+                self.assertEqual(self.out(path)["hipep"], "false")
+        # The job's own path still runs it.
+        for path in (".github/actions/npu-test/action.yml", ".github/actions/install-package/action.yml",
+                     ".github/workflows/win-build.yml"):
+            with self.subTest(path=path):
+                self.assertEqual(self.out(path)["hipep"], "true")
 
     def test_rerank_endpoint_tests_the_reranker(self):
         out = self.out("src/server/rerank_handler.cpp")
@@ -933,8 +972,10 @@ class OneModelFamilies(unittest.TestCase):
             with self.subTest(files=files):
                 out = self.out(*files)
                 self.assertEqual((families(out), one_model(out)), (full, one))
-                # Test Windows HIPEP still treats them all as touched (one model of each, as always).
-                self.assertEqual(set(out["hipep_families"].split(",")), full | one)
+                # Test Windows HIPEP treats as touched those with an oga-hipep entry (gemma4e's).
+                gpu = changes.gpu_families(changes.load_catalog(
+                    (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")))
+                self.assertEqual(set(filter(None, out["hipep_families"].split(","))), (full | one) & gpu)
                 self.assertIn("one model each (frontend only): " + ", ".join(sorted(one)), out["summary"])
         # Confined to its families, so families_only too; beside shared code, still one model each.
         self.assertEqual(self.out("src/common/AutoModel/modeling_lfm3.cpp")["families_only"], "true")
@@ -985,7 +1026,8 @@ class OneModelFamilies(unittest.TestCase):
         # Only the families both reach: the gemma4e frontend beside the gemma4e-flash engine.
         out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", "src/lib/hrx/gemma4e_flash.dll")
         self.assertEqual((families(out), one_model(out)), (self.DRAFT | {"gemma4e-flash"}, {"gemma4e"}))
-        self.assertEqual(set(out["hipep_families"].split(",")), self.GEMMA4E)
+        # Its frontend reaches gemma4e's oga-hipep entry; an NPU engine library reaches none.
+        self.assertEqual(out["hipep_families"], "gemma4e")
 
     def test_catalog_entries_and_new_models_win_where_both_reach(self):
         # #1495's shape: a frontend beside catalog entries (an edit, a new model).
@@ -1044,6 +1086,91 @@ jobs:
   summary:
     runs-on: ubuntu-latest
 """
+
+
+HIPEP_BAT = """name: Build and Test
+on:
+  pull_request:
+env:
+  A: 1
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo changes
+  build-win-xrt:
+    uses: ./.github/workflows/win-build.yml
+  test-lin-xrt-portable:
+    runs-on: linux
+    steps:
+      - &checkout-tests
+        name: Checkout test scripts
+        uses: actions/checkout@v4
+      - run: echo linux
+  test-win-hipep:
+    runs-on: windows
+    steps:
+      - *checkout-tests
+      # a comment
+      - run: echo hipep
+  summary:
+    runs-on: ubuntu-latest
+"""
+
+
+class BuildAndTestHipep(unittest.TestCase):
+    """build-and-test.yml reaches Test Windows HIPEP only where the jobs on its
+    path change (bat_hipep_change): the job, the Windows XRT build, changes."""
+
+    def hipep(self, head: str, base: str = HIPEP_BAT) -> bool:
+        git = FakeGit(base={changes.BUILD_AND_TEST: base}, head={changes.BUILD_AND_TEST: head})
+        return changes.decide([changes.BUILD_AND_TEST], git).hipep
+
+    def test_jobs_off_its_path_and_comments(self):
+        for old, new in (("echo linux", "echo linux --fast"),
+                         ("  summary:\n    runs-on: ubuntu-latest", "  summary:\n    runs-on: ubuntu-24.04"),
+                         ("      # a comment\n", "      # another comment\n")):
+            with self.subTest(new=new):
+                self.assertFalse(self.hipep(HIPEP_BAT.replace(old, new)))
+
+    def test_jobs_on_its_path(self):
+        for old, new in (("echo hipep", "echo hipep --smoke"), ("echo changes", "echo changes2"),
+                         ("win-build.yml\n", "win-build.yml\n    with: {msi: false}\n"), ("  A: 1", "  A: 2")):
+            with self.subTest(new=new):
+                self.assertTrue(self.hipep(HIPEP_BAT.replace(old, new)))
+
+    def test_the_anchored_step_it_uses(self):
+        # test-win-hipep runs the checkout step anchored in another job: a change there reaches it.
+        self.assertTrue(self.hipep(HIPEP_BAT.replace("actions/checkout@v4", "actions/checkout@v5")))
+        view = changes.hipep_bat_view(HIPEP_BAT)["test-win-hipep"]
+        self.assertIn("        uses: actions/checkout@v4", view)
+        self.assertNotIn("echo linux", "\n".join(view))
+
+    def test_fails_closed(self):
+        self.assertTrue(self.hipep(HIPEP_BAT.replace("- *checkout-tests", "- *unknown-step")))
+        self.assertTrue(changes.decide([changes.BUILD_AND_TEST]).hipep)  # no git: the lines cannot be read
+        self.assertEqual(changes.bat_hipep_change(None), "the changed lines cannot be read")
+
+    def test_every_job_it_needs_is_on_its_path(self):
+        # The jobs test-win-hipep and build-win-xrt need gate or feed it: an edit to one
+        # alone (npu-gate, npu-approve, devkit-stage) must still run it.
+        text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8").replace("\r\n", "\n")
+        for job in ("test-win-hipep", "build-win-xrt"):
+            block = text.split(f"\n  {job}:\n", 1)[1]
+            needs = re.search(r"^    needs: \[([^\]]*)\]", block, re.M).group(1)
+            with self.subTest(job=job):
+                self.assertLessEqual({n.strip() for n in needs.split(",")}, set(changes.HIPEP_BAT_JOBS))
+        for job in ("npu-gate", "npu-approve", "devkit-stage"):
+            with self.subTest(edited=job):
+                head = text.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n", 1)
+                git = FakeGit(base={changes.BUILD_AND_TEST: text}, head={changes.BUILD_AND_TEST: head})
+                self.assertEqual(changes.bat_hipep_change(git), f"job {job} changed")
+
+    def test_the_real_workflow_has_no_alias_it_cannot_resolve(self):
+        text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8")
+        view = changes.hipep_bat_view(text)
+        self.assertEqual(set(view) - {None}, set(changes.HIPEP_BAT_JOBS))
+        self.assertTrue(any("Checkout test scripts" in line for line in view["test-win-hipep"]))
 
 
 class BuildAndTestScope(unittest.TestCase):
@@ -1218,12 +1345,12 @@ class Decide(unittest.TestCase):
                 e["capabilities"] = ["tools"]
         head["models"]["qwen3.5-oga-hipep"]["122b"]["default_context_length"] = 4096
         self.assertEqual(outcome(head), (set(), "true", "", "gemma3,qwen3.5"))
-        # An NPU family changed beside them reaches the HIPEP job's families too.
+        # An NPU family changed beside them does not: the oga-hipep backend loads none of its entries.
         head["models"]["lfm2"]["1b"]["default_context_length"] = 4096
-        self.assertEqual(outcome(head), ({"lfm2"}, "true", "", "gemma3,lfm2,qwen3.5"))
+        self.assertEqual(outcome(head), ({"lfm2"}, "true", "", "gemma3,qwen3.5"))
         # New weights for one of them still make it required.
         head["models"]["qwen3.5-oga-hipep"]["122b"]["name"] = "Q35-122B_gpuep_v2"
-        self.assertEqual(outcome(head)[2:], ("qwen3.5-oga-hipep:122b", "gemma3,lfm2,qwen3.5"))
+        self.assertEqual(outcome(head)[2:], ("qwen3.5-oga-hipep:122b", "gemma3,qwen3.5"))
         # So does a raised flm_min_version, which makes flm pull again.
         head = json.loads(json.dumps(base))
         head["models"]["gemma3-oga-hipep"]["4b"]["flm_min_version"] = "9.9.9"
