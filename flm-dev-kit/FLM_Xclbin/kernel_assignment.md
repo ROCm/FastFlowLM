@@ -1039,6 +1039,20 @@ it when it is in the folder and preemption is off; `D1_NO_SWITCH=1` turns it off
 | `layer.xclbin` | `xclbins-Hy_MT2_1.8B_decoding` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Hy_MT2_1.8B_prefill_overlay` | Peano |
 
+### Bonsai
+
+#### `bonsai:8b` → `Bonsai-8B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `layer.xclbin` | `xclbins-Bonsai_decoding` | Peano |
+| `prefill_attn.xclbin` | `xclbins-Bonsai_prefill_attn` | Peano |
+| `prefill_mm.xclbin` | `xclbins-Bonsai_prefill_mm` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-Bonsai_prefill_overlay` | Peano |
+
+`prefill_overlay.xclbin` runs the prefill matmuls and attention in one hardware context; `prefill_mm.xclbin` and `prefill_attn.xclbin`
+are the fallback when the overlay cannot load (or with `BONSAI_PREFILL_OVERLAY=0`).
+
 ### Confucius4-R2T2 (Qwen3-ASR)
 
 #### `r2t2:1.7b` → `Confucius4-R2T2-NPU2`

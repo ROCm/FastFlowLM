@@ -9,6 +9,15 @@
     "vision_common"
   ],
   "engines": {
+    "bonsai_npu": {
+      "families": [
+        "bonsai"
+      ],
+      "models": [
+        "bonsai:8b"
+      ],
+      "uses": []
+    },
     "cohere_asr_npu": {
       "families": [
         "cohere-transcribe2"

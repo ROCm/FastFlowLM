@@ -1,3 +1,8 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+  Portions of this file consist of AI-generated content.
+-->
+
 # bonsai_npu
 
 Engine for Bonsai-8B: the Qwen3-8B shape with every linear weight, the embedding and the lm_head in

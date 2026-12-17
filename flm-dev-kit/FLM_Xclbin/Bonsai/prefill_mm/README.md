@@ -1,3 +1,8 @@
+<!--
+  Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+  Portions of this file consist of AI-generated content.
+-->
+
 # Bonsai prefill_mm
 
 Prefill matmul for Bonsai-8B: `y[rows][Dout] = x[rows][Din] W^T`, W in the model's 1-bit layout
