@@ -178,6 +178,23 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # run. Each entry's run has a group of its own and is never cancelled by
 # another entry's.
 #
+# A push to main the queue tested runs no NPU test job, whatever CI_MQ_LIVE
+# says: a merge_group run of this workflow has exactly the pushed commit as
+# its head and its summary job concluded success (changes' "Merge queue
+# provenance", mq-tested), so that run tested this exact tree. The one
+# exception is Test Windows HIPEP on a kind of machine the queue leaves out
+# for size (the standby STX Halo, for a gpt-oss or step3.5 model larger
+# than the shared runners hold), which the push still runs ("Pick HIPEP
+# machines", --queue-tested). The builds still run and keep their packages
+# for reuse. A push that did not come through the queue (a bypass) runs
+# them all as before and says so in a warning ci_alert.py can read.
+# CI_PUSH_RETEST (repository variable; unset is false) set to "true"
+# re-tests a queue-tested push as well, the rollback.
+# This was CI_MQ_LIVE's until 2026-12-17: of the 50 pushes to main from the
+# queue going on (12-15) to then, 21 were queue-tested and re-ran every NPU
+# test job for nothing, and the provenance agreed with an independent check
+# on all 50.
+#
 # CI_MQ_LIVE (repository variable; unset is false, today's behaviour) moves
 # coverage to the queue once it is required and its exit criteria hold:
 #   pull request  the pr tier runs the variant cases on the primary
@@ -190,13 +207,10 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #                 test-win-xrt (--sensitive os) runs core plus os-sensitive
 #                 cases; the queue runs their variant cases.
 #   merge_group   unchanged: every variant, as above.
-#   push to main  no NPU test job when a merge_group run of this workflow
-#                 has exactly the pushed commit as its head and its summary
-#                 job concluded success (changes' "Merge queue
-#                 provenance", mq-tested); the builds still run and keep
-#                 their packages for reuse. A push that did not come through
-#                 the queue (a bypass) runs them as before and says so in a
-#                 warning ci_alert.py can read.
+#   push to main  a bypass push runs its NPU test jobs with the pr tier
+#                 narrowed as a pull request's (the env is true on every
+#                 event but merge_group); a queue-tested push runs none
+#                 whatever the value (above).
 #   anything else unchanged: the nightly, the weekly run, a dispatch, a tag
 #                 and a release.
 # CI_MQ_RUNNER_LABEL (repository variable; unset by default) is the label a
@@ -590,9 +604,9 @@ jobs:
       # success. Not the whole run's conclusion (a job summary does not
       # judge can fail while the entry merges), not a run with the same
       # tree, and not any conclusion (main moves to the commit the queue
-      # tested). Then tested is "true", and with CI_MQ_LIVE "true" the NPU
-      # test jobs skip the push (see "Merge queue" at the top): the entry's
-      # run tested this exact tree. A push the queue requires but did not
+      # tested). Then tested is "true", and the NPU test jobs skip the push
+      # unless CI_PUSH_RETEST is "true" (see "Merge queue" at the top): the
+      # entry's run tested this exact tree. A push the queue requires but did not
       # test (a bypass, or a main that does not move to the tested commit)
       # warns with the words "merge queue bypass", for ci_alert.py, and
       # tests as before; so does any answer the API does not give. Main's
@@ -644,11 +658,18 @@ jobs:
       # kind runs only when no other kind runs or the change gives models new
       # weights (--merge-queue): the one Halo would hold the queue for hours
       # (its job takes about two), and the pull request's run tested there.
+      # A push to main that run tested (provenance above, CI_PUSH_RETEST not
+      # "true") runs only the kinds it left out (--queue-tested): the Halo for
+      # a model larger than the others hold, so a gpt-oss or step3.5 change
+      # is still tested on main's tree before the nightly; usually none.
       - name: Pick HIPEP machines
         id: hipep
         env:
           ONLY: ${{ vars.FLM_HIPEP_MACHINES }}
           MERGE_QUEUE: ${{ github.event_name == 'merge_group' }}
+          QUEUE_TESTED: >-
+            ${{ github.event_name == 'push' && github.ref == 'refs/heads/main'
+            && steps.provenance.outputs.tested == 'true' && vars.CI_PUSH_RETEST != 'true' }}
           TIER: ${{ steps.detect.outputs.tier }}
           CHANGED: ${{ steps.detect.outputs.hipep-models }}
           FAMILIES: ${{ steps.detect.outputs.hipep-families }}
@@ -657,6 +678,7 @@ jobs:
         run: |
           mq=()
           if [ "${MERGE_QUEUE}" = "true" ]; then mq=(--merge-queue); fi
+          if [ "${QUEUE_TESTED}" = "true" ]; then mq=(--queue-tested); fi
           python3 .github/script/ci/hipep_machines.py --tier "${TIER}" --changed-models "${CHANGED}" \
             --families "${FAMILIES}" --models "${MODELS}" --only "${ONLY}" "${mq[@]}" --github-output
 
@@ -1659,9 +1681,9 @@ jobs:
     # dispatch on main; otherwise npu-gate must have succeeded and found the
     # run trusted, or npu-approve must have been approved (see npu-gate).
     # npu-approve is skipped for trusted ones, so spell out what the implicit
-    # success() check would require. Once CI_MQ_LIVE is "true", a push to
-    # main the merge queue tested (changes mq-tested) runs no NPU test job:
-    # every self-hosted test job here says so too. A merge queue entry's
+    # success() check would require. A push to main the merge queue tested
+    # (changes mq-tested) runs no NPU test job unless CI_PUSH_RETEST is
+    # "true": every self-hosted test job here says so too. A merge queue entry's
     # Linux and Windows NPU test jobs ask for CI_MQ_RUNNER_LABEL instead of
     # sweep when it is set (the reserved runners; see the top).
     if: >-
@@ -1669,7 +1691,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -1767,7 +1789,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -1849,7 +1871,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -1901,7 +1923,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -1960,7 +1982,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -2029,7 +2051,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -2075,7 +2097,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -2130,7 +2152,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -2242,14 +2264,16 @@ jobs:
   test-win-hipep:
     name: Test Windows HIPEP (${{ matrix.id }})
     needs: [changes, build-win-xrt, npu-gate, npu-approve]
-    # Self-hosted: gated as test-lin-xrt-portable (see npu-gate).
+    # Self-hosted: gated as test-lin-xrt-portable (see npu-gate). Unlike the
+    # other NPU test jobs, a push to main the merge queue tested still gets
+    # here: changes' "Pick HIPEP machines" gives it only the kinds its
+    # merge_group run left out (--queue-tested), usually none, and an empty
+    # matrix skips the job (hipep-machines '[]', below).
     if: >-
       ${{ !cancelled()
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
-               && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
-                   || startsWith(github.ref, 'refs/tags/')))
+               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
@@ -2409,7 +2433,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -2488,7 +2512,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -2540,7 +2564,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -2599,7 +2623,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -2658,7 +2682,7 @@ jobs:
       && ((github.event_name == 'schedule'
            || (github.event_name == 'push'
                && ((github.ref == 'refs/heads/main'
-                    && (vars.CI_MQ_LIVE != 'true' || needs.changes.outputs.mq-tested != 'true'))
+                    && (vars.CI_PUSH_RETEST == 'true' || needs.changes.outputs.mq-tested != 'true'))
                    || startsWith(github.ref, 'refs/tags/')))
            || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
           || (needs.npu-gate.result == 'success'
@@ -2875,8 +2899,8 @@ jobs:
   # npu-approve was rejected reports "skipped", which branch protection
   # counts as passing. A merge queue entry's run is judged as a pull
   # request's (the queue merges only on its pass). A push to main is not
-  # judged: it only reports, so the NPU test jobs it skips once CI_MQ_LIVE
-  # is true (skipped counts as passed in the verdict) cannot fail it.
+  # judged: it only reports, so the NPU test jobs a queue-tested push skips
+  # (skipped counts as passed in the verdict) cannot fail it.
   summary:
     needs:
       - changes
