@@ -45,6 +45,14 @@ AUTO_MODEL_CASE = "routed_chat_json_sse_headers_and_named_isolation"
 # split pool, or r2t2, and are manual.
 AUTO_MODEL_CASES = ("q2_enabled_discovery_and_isolation", "validation_ordering_and_named_preview",
                     AUTO_MODEL_CASE)
+AUTO_MODEL_EMPTY_CASES = ("q2_enabled_discovery_and_isolation", "validation_ordering_and_named_preview")
+# Dedicated / single-turn catalog packages excluded from the conversational Auto pool (WP-71).
+AUTO_MODEL_EXCLUDED = frozenset({
+    "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
+    "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
+    "gemma4e-flash:e4b", "minicpm-ocr:1.0", "minicpm-v-4.7-moe:35b-a3b",
+    "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
+})
 AUTO_MODEL_CASE_PREFIX = "auto_model."
 AUTO_MODEL_ENV = {
     "FLM_TEST_AUTO_MODEL": "on",
@@ -485,11 +493,16 @@ def run(ctx) -> None:
                 ctx.not_attempted(NAME, models[i + 1:], "server could not be restarted")
                 raise
 
-    # Its routing is host logic, so one model will do: on a GPU backend run the
-    # smallest, which loads fastest, else the first.
-    anchor = (min(models, key=lambda m: (ctx.plan.model(m).size, m)) if getattr(ctx.plan, "backend", "")
-              else models[0])
-    test_auto_model_rules_only(ctx, anchor, auto_model_test)
+    # Its routing is host logic, so one conversational model will do: prefer non-excluded
+    # candidates (on a GPU backend the smallest, else the first). If every planned model is
+    # excluded from conversational Auto (e.g. a dedicated/single-turn-only family plan),
+    # verify the excluded-only empty-pool contract instead.
+    conversational = [m for m in models if not getattr(ctx.plan.model(m), "single_turn", False)
+                      and m not in AUTO_MODEL_EXCLUDED]
+    pool = conversational or models
+    anchor = (min(pool, key=lambda m: (ctx.plan.model(m).size, m)) if getattr(ctx.plan, "backend", "")
+              else pool[0])
+    test_auto_model_rules_only(ctx, anchor, auto_model_test, excluded_only=not conversational)
 
 
 def auto_model_changed(ctx, auto_model_test: Path) -> bool:
@@ -500,26 +513,32 @@ def auto_model_changed(ctx, auto_model_test: Path) -> bool:
     return bool(modules) and auto_model_test.stem in with_importers(auto_model_test.parent, modules)
 
 
-def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
+def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path, *,
+                               excluded_only: bool = False) -> None:
     """Runs the auto row, validation ordering and routed JSON/SSE/header
     contracts (AUTO_MODEL_CASES) on one rules-only --auto-model server.
 
-    Pinned to the already-planned first model via --auto-models (no --decision /
-    d3 sidecar, no new pulls), covering both NPU and GPU API plans.
+    Pinned to the already-planned anchor model via --auto-models (no --decision /
+    d3 sidecar, no new pulls), covering both NPU and GPU API plans. When the
+    entire planned model set is excluded from conversational Auto, verifies the
+    empty-pool contract (AUTO_MODEL_EMPTY_CASES, FLM_TEST_AUTO_EMPTY=1).
     """
+    cases = AUTO_MODEL_EMPTY_CASES if excluded_only else AUTO_MODEL_CASES
+    env = ({**AUTO_MODEL_ENV, "FLM_TEST_AUTO_EMPTY": "1", "FLM_TEST_NO_ENGINE": "1"}
+           if excluded_only else AUTO_MODEL_ENV)
     server_args = ["--auto-model", "--auto-models", model]
     always_thinks = ["--always-thinks"] if ctx.plan.model(model).always_thinks else []
-    expected_cases = [f"{AUTO_MODEL_CASE_PREFIX}test_auto_model.{name}" for name in AUTO_MODEL_CASES]
-    expected_summary = (len(AUTO_MODEL_CASES), 0, 0)
+    expected_cases = [f"{AUTO_MODEL_CASE_PREFIX}test_auto_model.{name}" for name in cases]
+    expected_summary = (len(cases), 0, 0)
     with ctx.server(f"{NAME}-auto-model", server_args) as server:
         args = [model, "--endpoint", server.base_url, "--timeout", str(ctx.request_timeout),
-                *always_thinks, *(arg for name in AUTO_MODEL_CASES for arg in ("-k", name))]
+                *always_thinks, *(arg for name in cases for arg in ("-k", name))]
         with ctx.case(NAME, "auto_model_rules_only", model, server, tier="variant",
                       os_reviewed="runs test_auto_model.py; routing is host logic") as case:
             case.gate(changed=auto_model_changed(ctx, auto_model_test))
             parser = RunAllParser(ctx, model, server, case_prefix=AUTO_MODEL_CASE_PREFIX)
             out = run_script(ctx, auto_model_test, args, model, AUTO_MODEL_TIMEOUT,
-                             on_line=parser.feed, extra_env=AUTO_MODEL_ENV)
+                             on_line=parser.feed, extra_env=env)
             case.data.update(out.data())
             parser.flush()
             expect(server.alive(),
@@ -529,7 +548,7 @@ def test_auto_model_rules_only(ctx, model: str, auto_model_test: Path) -> None:
             if parser.summary != expected_summary or parser.cases != expected_cases:
                 case.data["output_tail"] = out.tail()
             expect(parser.summary == expected_summary,
-                   f"expected {len(AUTO_MODEL_CASES)} passed, 0 failed, 0 skipped from "
+                   f"expected {len(cases)} passed, 0 failed, 0 skipped from "
                    f"{auto_model_test.name}, got {parser.summary}")
             expect(parser.cases == expected_cases,
                    f"expected cases {expected_cases}, ran {parser.cases}")

@@ -46,6 +46,15 @@ def auto_mode() -> str:
     return os.getenv("FLM_TEST_AUTO_MODEL", "off").strip().lower()
 
 
+def uses_capability_policy(preview: dict[str, Any]) -> bool:
+    """Whether the eligible candidates in a /v1/route preview use WP-71 capability ranking (scoped to flm/oga-hipep, not core)."""
+    elig = [c for c in (preview.get("candidates") or []) if c.get("eligible")]
+    if not elig:
+        return False
+    backends = {c.get("backend") for c in elig}
+    return "core" not in backends and bool(backends & {"flm", "oga-hipep"})
+
+
 def raw_request(api: Api, method: str, path: str, body: bytes | None = None,
                 headers: dict[str, str] | None = None) -> tuple[int, http.client.HTTPMessage, bytes]:
     u = urlsplit(api.url)
@@ -244,6 +253,7 @@ def validation_ordering_and_named_preview(api: Api) -> None:
         ({"model": "auto", "messages": user("hi"), "continue_final_message": True, "add_generation_prompt": True}, None),
         ({"model": "auto", "messages": user("hi"), "reasoning": {"effort": "bogus"}}, "reasoning.effort"),
         ({"model": "auto", "messages": user("hi"), "reasoning_effort": "totally-invalid"}, "reasoning_effort"),
+        ({"model": "auto", "messages": user("hi"), "reasoning_effort": "no_think"}, "reasoning_effort"),
     ]
     for payload, expected_param in bad_payloads:
         for path in (ROUTE, CHAT):
@@ -315,8 +325,11 @@ def preview_isolation_and_privacy(api: Api) -> None:
     expect({"model", "rule", "signals", "decision", "candidates", "device_state"} <= body.keys(), str(body))
     expect(body["signals"].get("stream") is True, str(body["signals"]))
     reasons = body.get("reasons") or []
-    expect(any(r.startswith("class:") for r in reasons), f"missing class reason: {reasons}")
-    expect(any(r.startswith("selected_tier:") for r in reasons), f"missing selected_tier reason: {reasons}")
+    if uses_capability_policy(body):
+        expect(any(r.startswith("class:") for r in reasons), f"missing class reason: {reasons}")
+        expect(any(r.startswith("selected_tier:") for r in reasons), f"missing selected_tier reason: {reasons}")
+    else:
+        expect(body["rule"] != "agent-below-target", f"out-of-scope pool emitted agent-below-target: {body}")
     d3_flag = os.getenv("FLM_TEST_AUTO_D3")
     if d3_flag == "0":
         expect(body["decision"] is None and body["rule"] in ("rules-only", "single-candidate"), str(body))
@@ -477,8 +490,9 @@ def routed_chat_json_sse_headers_and_named_isolation(api: Api) -> None:
         if mode != "off":
             expect("x-flm-route" not in exposed(hdr_n), "named/default exposed x-flm-route")
 
-    # 4. WP-71 Q1/Q2: client tag reuse stays pinned on named follow-ups (no x-flm-route, exact tag preserved),
-    #    and Agent-class auto preview/Chat surfaces agent-below-target whenever only Tier 2/3/unranked qualify.
+    # 4. WP-71 Q1/Q2: client tag reuse stays pinned on named follow-ups (no x-flm-route, exact tag preserved,
+    #    errors fail on the pinned tag rather than rerouting), and Agent-class auto preview/Chat surfaces
+    #    agent-below-target on scoped pools whenever only Tier 2/3/unranked qualify.
     followup_msgs = [
         {"role": "user", "content": "Answer with one word: what is the capital of France?"},
         {"role": "assistant", "content": "Paris"},
@@ -490,6 +504,12 @@ def routed_chat_json_sse_headers_and_named_isolation(api: Api) -> None:
     )
     expect(st_f == 200 and json.loads(raw_f).get("model") == served_tag, f"Q1 pinned follow-up failed: {st_f} {raw_f[:200]!r}")
     expect(not hdr_f.get_all("x-flm-route"), "Q1 pinned follow-up unexpectedly emitted x-flm-route")
+    # Pinned follow-up failure stays an error on the named path and never silently falls back to Auto.
+    st_fe, hdr_fe, raw_fe = raw_request(
+        api, "POST", CHAT,
+        json.dumps({"model": served_tag, "messages": followup_msgs, "reasoning_effort": "totally-invalid", "max_tokens": 4}).encode(),
+    )
+    expect(st_fe == 400 and not hdr_fe.get_all("x-flm-route"), f"Q1 pinned error fell back or emitted route header: {st_fe} {raw_fe[:200]!r}")
 
     agent_hist_msgs = [
         {"role": "user", "content": "Check status."},
@@ -502,23 +522,27 @@ def routed_chat_json_sse_headers_and_named_isolation(api: Api) -> None:
     st_ap, _, agent_prev = call(api, "POST", ROUTE, {"model": "auto", "messages": agent_hist_msgs})
     expect(st_ap == 200, f"WP-71 agent history preview failed: {st_ap} {agent_prev}")
     agent_reasons = agent_prev.get("reasons") or []
-    expect("class:agent" in agent_reasons and "agent_signal:tool_history" in agent_reasons,
-           f"agent preview missing class/signal reasons: {agent_reasons}")
-    selected_tier = next((r.split(":", 1)[1] for r in agent_reasons if r.startswith("selected_tier:")), "")
-    if selected_tier in ("tier2", "tier3", "unranked"):
-        expect(agent_prev.get("rule") == "agent-below-target" and "fallback:agent_below_target" in agent_reasons,
-               f"Q2 weak-only agent preview must report agent-below-target: {agent_prev}")
-        st_ac, hdr_ac, raw_ac = raw_request(
-            api, "POST", CHAT,
-            json.dumps({"model": "auto", "messages": agent_hist_msgs, "max_tokens": 8, "temperature": 0, "think": False}).encode(),
-        )
-        expect(st_ac == 200 and json.loads(raw_ac).get("model") == agent_prev["model"],
-               f"Q2 weak-only agent chat failed: {st_ac} {raw_ac[:200]!r}")
-        expect((hdr_ac.get_all("x-flm-route") or []) == ["agent-below-target"],
-               f"Q2 weak-only agent chat x-flm-route mismatch: {hdr_ac.get_all('x-flm-route')}")
-    elif selected_tier in ("tier0", "tier1"):
-        expect(agent_prev.get("rule") != "agent-below-target",
-               f"Tier 0/1 agent preview must not report agent-below-target: {agent_prev}")
+    if uses_capability_policy(agent_prev):
+        expect("class:agent" in agent_reasons and "agent_signal:tool_history" in agent_reasons,
+               f"agent preview missing class/signal reasons: {agent_reasons}")
+        selected_tier = next((r.split(":", 1)[1] for r in agent_reasons if r.startswith("selected_tier:")), "")
+        if selected_tier in ("tier2", "tier3", "unranked"):
+            expect(agent_prev.get("rule") == "agent-below-target" and "fallback:agent_below_target" in agent_reasons,
+                   f"Q2 weak-only agent preview must report agent-below-target: {agent_prev}")
+            st_ac, hdr_ac, raw_ac = raw_request(
+                api, "POST", CHAT,
+                json.dumps({"model": "auto", "messages": agent_hist_msgs, "max_tokens": 8, "temperature": 0, "think": False}).encode(),
+            )
+            expect(st_ac == 200 and json.loads(raw_ac).get("model") == agent_prev["model"],
+                   f"Q2 weak-only agent chat failed: {st_ac} {raw_ac[:200]!r}")
+            expect((hdr_ac.get_all("x-flm-route") or []) == ["agent-below-target"],
+                   f"Q2 weak-only agent chat x-flm-route mismatch: {hdr_ac.get_all('x-flm-route')}")
+        elif selected_tier in ("tier0", "tier1"):
+            expect(agent_prev.get("rule") != "agent-below-target",
+                   f"Tier 0/1 agent preview must not report agent-below-target: {agent_prev}")
+    else:
+        expect(agent_prev.get("rule") in ("single-candidate", "rules-only"),
+               f"out-of-scope pool unexpected agent rule: {agent_prev}")
 
 
 @case(tier="manual", os_reviewed=OS_REVIEWED)
@@ -559,14 +583,33 @@ def dual_device_busy_bypass(api: Api) -> None:
         expect(st_a == 200, f"busy auto chat failed while {busy_tag} streaming: {st_a} {raw_a[:200]!r}")
         return json.loads(raw_a), hdr_a, auto_done, long_end[0]
 
-    # Determine whether the two warm devices share the same tier + effective context (same-tier bypass)
-    # or differ in tier/context (stronger tier must not be preempted by a weaker idle peer).
+    # Read authoritative per-device tier, effective context_length, and tool eligibility from idle /v1/route
+    # BEFORE probing busy devices so expected winners are derived independently of the busy behavior under test.
     plain_auto = {"model": "auto", "messages": user("What is 2+2? Answer in one word."),
                   "max_tokens": 8, "temperature": 0, "think": False}
+    tools_auto = {"model": "auto", "messages": user("What is 2+2? Answer in one word."),
+                  "tools": WEATHER_TOOLS, "max_tokens": 8, "temperature": 0, "think": False}
     st_idle, _, prev_idle = call(api, "POST", ROUTE, plain_auto)
     expect(st_idle == 200, f"idle auto preview failed: {st_idle} {prev_idle}")
     preferred_tag = prev_idle["model"]
     other_tag = gpu_tag if preferred_tag == npu_tag else npu_tag
+
+    cand_by_id = {c["id"]: c for c in (prev_idle.get("candidates") or []) if c.get("eligible")}
+    expect(npu_tag in cand_by_id and gpu_tag in cand_by_id, f"expected both warm residents eligible: {cand_by_id}")
+
+    def tier_for_backend(backend_name: str) -> str:
+        st_b, _, prev_b = call(api, "POST", ROUTE, {**plain_auto, "backend": backend_name})
+        expect(st_b == 200, f"per-backend preview {backend_name} failed: {st_b} {prev_b}")
+        return next((r.split(":", 1)[1] for r in (prev_b.get("reasons") or []) if r.startswith("selected_tier:")), "")
+
+    if uses_capability_policy(prev_idle):
+        pref_tier = tier_for_backend(cand_by_id[preferred_tag]["backend"])
+        other_tier = tier_for_backend(cand_by_id[other_tag]["backend"])
+        expect(bool(pref_tier) and bool(other_tier), f"missing selected_tier reasons: {pref_tier!r}, {other_tier!r}")
+        expect_bypass = (pref_tier == other_tier and
+                         cand_by_id[preferred_tag].get("context_length") == cand_by_id[other_tag].get("context_length"))
+    else:
+        expect_bypass = True
 
     # 1. While the non-preferred peer is busy, Auto routes immediately to preferred_tag with measured overlap.
     reply1, hdr1, done1, end1 = probe_while_busy(other_tag, plain_auto)
@@ -574,29 +617,29 @@ def dual_device_busy_bypass(api: Api) -> None:
     expect((hdr1.get_all("x-flm-route") or []) == ["rules-only"], f"unexpected x-flm-route: {hdr1.get_all('x-flm-route')}")
     expect(done1 < end1, f"auto did not finish on {preferred_tag} before {other_tag} ended ({done1} vs {end1})")
 
-    # 2. While preferred_tag is busy, check whether other_tag is an equal-tier/equal-context peer (bypass)
-    #    or a weaker tier / smaller-window peer (must NOT preempt preferred_tag).
-    same_tier_bypass = False
-    # Run the real busy probe on preferred_tag with plain and tool requests.
+    # 2. While preferred_tag is busy, assert the independently computed winner (bypass ONLY on equal tier + context).
+    expected_busy_plain = other_tag if expect_bypass else preferred_tag
     reply2, hdr2, done2, end2 = probe_while_busy(preferred_tag, plain_auto)
-    if reply2["model"] == other_tag:
-        # Equal tier + equal context peer bypassed with measured overlap.
-        same_tier_bypass = True
+    expect(reply2["model"] == expected_busy_plain,
+           f"busy {preferred_tag} expected {expected_busy_plain} (expect_bypass={expect_bypass}), got {reply2['model']}")
+    expect((hdr2.get_all("x-flm-route") or []) == ["rules-only"], f"unexpected x-flm-route: {hdr2.get_all('x-flm-route')}")
+    if expect_bypass:
         expect(done2 < end2, f"same-tier bypass did not overlap ({done2} vs {end2})")
-    else:
-        expect(reply2["model"] == preferred_tag, f"unexpected model while {preferred_tag} busy: {reply2['model']}")
 
-    # 3. Busy preferred_tag + optional tools follows the same tier rule (no weak-tier preemption).
-    tools_auto = {"model": "auto", "messages": user("What is 2+2? Answer in one word."),
-                  "tools": WEATHER_TOOLS, "max_tokens": 8, "temperature": 0, "think": False}
-    reply_t, hdr_t, done_t, end_t = probe_while_busy(preferred_tag, tools_auto)
-    expected_tools_tag = other_tag if same_tier_bypass else preferred_tag
-    expect(reply_t["model"] == expected_tools_tag,
-           f"busy {preferred_tag} + tools expected {expected_tools_tag}, got {reply_t['model']}")
-    expect((hdr_t.get_all("x-flm-route") or []) == ["rules-only"],
-           f"busy + tools route header: {hdr_t.get_all('x-flm-route')}")
-    if same_tier_bypass:
-        expect(done_t < end_t, f"same-tier tools bypass did not overlap ({done_t} vs {end_t})")
+    # 3. Busy preferred_tag + optional tools follows the same rule, gated on actual tool eligibility of each candidate.
+    st_tp, _, prev_tools = call(api, "POST", ROUTE, tools_auto)
+    expect(st_tp == 200, f"idle tools preview failed: {st_tp} {prev_tools}")
+    tool_elig = {c["id"] for c in (prev_tools.get("candidates") or []) if c.get("eligible")}
+    if preferred_tag in tool_elig:
+        expect_tools_bypass = expect_bypass and (other_tag in tool_elig)
+        expected_tools_tag = other_tag if expect_tools_bypass else preferred_tag
+        reply_t, hdr_t, done_t, end_t = probe_while_busy(preferred_tag, tools_auto)
+        expect(reply_t["model"] == expected_tools_tag,
+               f"busy {preferred_tag} + tools expected {expected_tools_tag}, got {reply_t['model']}")
+        expect((hdr_t.get_all("x-flm-route") or []) == ["rules-only"],
+               f"busy + tools route header: {hdr_t.get_all('x-flm-route')}")
+        if expect_tools_bypass:
+            expect(done_t < end_t, f"same-tier tools bypass did not overlap ({done_t} vs {end_t})")
 
 
 @case(tier="manual", os_reviewed="the test reads its WAV fixture itself; routing is OS-neutral host code")

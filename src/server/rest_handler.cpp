@@ -1718,6 +1718,7 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         std::string backend;
         std::string provider;
         bool is_default = false;
+        long long effective_context_length = 0;
         std::shared_ptr<DiagnosticFrontend> diagnostic;
     };
     std::vector<ResidentSnap> residents;
@@ -1726,8 +1727,9 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         for (std::size_t i = 0; i < chat_models.size(); ++i) {
             const auto& rec = chat_models[i];
             if (!rec) continue;
+            const long long engine_max = rec->engine ? static_cast<long long>(rec->engine->get_max_length()) : 0;
             residents.push_back({rec->tag, rec->selection.backend, rec->selection.provider,
-                                 i == last_chat, rec->diagnostic});
+                                 i == last_chat, engine_max, rec->diagnostic});
         }
     }
 
@@ -1793,6 +1795,7 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
             if (r.tag == c.tag && r.backend == c.backend && r.provider == c.provider) {
                 c.warm = true;
                 if (r.is_default) c.is_default = true;
+                if (r.effective_context_length > 0) c.context_length = r.effective_context_length;
                 if (!matched_diag) matched_diag = r.diagnostic;
             }
         }
@@ -2346,14 +2349,14 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
 }
 
 bool RestHandler::evaluate_auto_route(
-    const json& request, const json& effective_tools, bool forced_tool_choice, bool continue_final,
+    const json& request, const json& effective_tools, bool continue_final,
     const std::string& effort_param,
     const std::shared_ptr<CancellationToken>& cancellation_token,
     std::function<void(AutoRouteOutcome, bool)> on_complete) {
     AutoRouteOutcome out;
     const flm::route::RouteSettings settings;
     const std::string request_backend = value_or(request, "backend", std::string());
-    out.signals = flm::route::extract_request_signals(request, !effective_tools.empty(), forced_tool_choice);
+    out.signals = flm::route::extract_request_signals(request, !effective_tools.empty());
 
     std::vector<flm::route::Candidate> candidates;
     std::vector<std::shared_ptr<DiagnosticFrontend>> candidate_diags;
@@ -2421,11 +2424,17 @@ bool RestHandler::evaluate_auto_route(
             return false;
         }
         if (candidates.empty() && has_value(request, "reasoning_effort")) {
+            bool allow_inkling = auto_model_allowlist.empty();
+            for (const auto& tag : auto_model_allowlist) {
+                const auto info = supported_models.get_model_info(tag).second;
+                const std::string fam = info.contains("details") && info["details"].is_object()
+                    ? info["details"].value("family", std::string()) : std::string();
+                if (fam == "inkling-2" || fam == "inkling-2-dflash2") { allow_inkling = true; break; }
+            }
             std::optional<std::string> eff;
             std::string err_msg;
-            const auto& raw_eff = request.at("reasoning_effort").get_ref<const std::string&>();
-            if (!resolve_chat_reasoning_effort(request, false, false, true, eff, err_msg) &&
-                !Inkling2::valid_effort(raw_eff)) {
+            // Hy-Memory is excluded from conversational Auto, so "no_think" is never valid here.
+            if (!resolve_chat_reasoning_effort(request, allow_inkling, false, /*is_hy_memory=*/false, eff, err_msg)) {
                 out.error_json = openai_error_json({400, "invalid_request_error", err_msg, effort_param, std::nullopt});
                 on_complete(std::move(out), false);
                 return false;
@@ -2594,11 +2603,8 @@ bool RestHandler::prepare_auto_chat_route(
     effort_param = preflight.effort_param;
     preflighted = true;
 
-    const bool forced_tool_choice =
-        preflight.constraint.tool_choice == chat_tool_choice::REQUIRED ||
-        preflight.constraint.tool_choice == chat_tool_choice::FUNCTION;
     return evaluate_auto_route(
-        body, preflight.tools, forced_tool_choice, preflight.continue_final, preflight.effort_param, cancellation_token,
+        body, preflight.tools, preflight.continue_final, preflight.effort_param, cancellation_token,
         [&body, &auto_routed, &routed_rule, done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
             if (outcome.error_json) {
                 done(std::move(outcome.error_json), is_async);
@@ -2698,10 +2704,7 @@ void RestHandler::handle_openai_route(const json& raw_request,
             }
             flm::route::DeviceState dev;
             collect_device_state(dev);
-            const bool forced_tool_choice =
-                preflight.constraint.tool_choice == chat_tool_choice::REQUIRED ||
-                preflight.constraint.tool_choice == chat_tool_choice::FUNCTION;
-            auto signals = flm::route::extract_request_signals(request, !preflight.tools.empty(), forced_tool_choice);
+            auto signals = flm::route::extract_request_signals(request, !preflight.tools.empty());
             // Keep named/default preview eligibility on baseline prompt-only estimated semantics (WP-57 scope is `model: "auto"`).
             signals.requested_output_tokens.reset();
             const auto caps = model_list::capabilities_of(info, ctx_length);
@@ -2780,11 +2783,8 @@ void RestHandler::handle_openai_route(const json& raw_request,
         }
 
         // Keep the outer send_response valid in case evaluate_auto_route throws synchronously before invoking the callback.
-        const bool forced_tool_choice =
-            preflight.constraint.tool_choice == chat_tool_choice::REQUIRED ||
-            preflight.constraint.tool_choice == chat_tool_choice::FUNCTION;
         evaluate_auto_route(
-            request, preflight.tools, forced_tool_choice, preflight.continue_final, preflight.effort_param, cancellation_token,
+            request, preflight.tools, preflight.continue_final, preflight.effort_param, cancellation_token,
             [send_response, decision_tag,
              build_device_state_json = std::move(build_device_state_json)](AutoRouteOutcome outcome, bool) {
                 if (outcome.error_json) {

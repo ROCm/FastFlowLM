@@ -253,7 +253,6 @@ private:
     /// Evaluates auto routing; invokes `on_complete(outcome, is_async)` either synchronously
     /// (returning false) or on turn_workers_ after an exclusive d3 turn (returning true).
     bool evaluate_auto_route(const json& request, const json& effective_tools,
-                             bool forced_tool_choice,
                              bool continue_final,
                              const std::string& effort_param,
                              const std::shared_ptr<CancellationToken>& cancellation_token,

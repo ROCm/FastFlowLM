@@ -109,101 +109,42 @@ bool is_candidate_idle(const Candidate& c, const DeviceState& dev) {
 // Reviewed WP-71 exact canonical tag lookup tables (scoped to native "flm" and "oga-hipep").
 // 8 Tier 0 + 18 Tier 1 + 13 Tier 2 + 30 Tier 3 + 14 Excluded = 83 baseline chat packages.
 constexpr std::array<std::string_view, 8> kTier0Tags = {
-    "qwen3.8-mtp:27b",
-    "qwen3.8-dflash2:27b",
-    "qwen4:35b-a3b",
-    "qwen4-lowmem:35b-a3b",
-    "qwen4-dflash2:35b-a3b",
-    "qwen4-oga-hipep:35b-a3b",
-    "qwen3.8-oga-hipep:27b",
+    "qwen3.8-mtp:27b", "qwen3.8-dflash2:27b", "qwen4:35b-a3b", "qwen4-lowmem:35b-a3b",
+    "qwen4-dflash2:35b-a3b", "qwen4-oga-hipep:35b-a3b", "qwen3.8-oga-hipep:27b",
     "qwen3.8-flash-next-oga-hipep:125b-a6b",
 };
 
 constexpr std::array<std::string_view, 18> kTier1Tags = {
-    "minicpm5:15b-a2.5b",
-    "inkling-2:mini",
-    "inkling-2-dflash2:mini",
-    "gemma4-it:12b",
-    "gemma4-it:26b-a4b",
-    "qwen3.5:9b",
-    "qwen3.6-moe:35b-a3b",
-    "qwen3.5-oga-hipep:9b",
-    "qwen3.5-oga-hipep:35b-a3b",
-    "qwen3.5-oga-hipep:122b-a10b",
-    "qwen3.6-oga-hipep:27b",
-    "qwen3.6-oga-hipep:35b-a3b",
-    "gemma4-it-oga-hipep:12b",
-    "gemma4-it-oga-hipep:26b-a4b",
-    "laguna2.1-oga-hipep:33b-a3b",
-    "laguna2.1-oga-hipep:118b-a8b",
-    "nemotron3.5-lightning-oga-hipep:30b-a3b",
-    "step3.5-flash-oga-hipep:196b-a11b",
+    "minicpm5:15b-a2.5b", "inkling-2:mini", "inkling-2-dflash2:mini", "gemma4-it:12b",
+    "gemma4-it:26b-a4b", "qwen3.5:9b", "qwen3.6-moe:35b-a3b", "qwen3.5-oga-hipep:9b",
+    "qwen3.5-oga-hipep:35b-a3b", "qwen3.5-oga-hipep:122b-a10b", "qwen3.6-oga-hipep:27b",
+    "qwen3.6-oga-hipep:35b-a3b", "gemma4-it-oga-hipep:12b", "gemma4-it-oga-hipep:26b-a4b",
+    "laguna2.1-oga-hipep:33b-a3b", "laguna2.1-oga-hipep:118b-a8b",
+    "nemotron3.5-lightning-oga-hipep:30b-a3b", "step3.5-flash-oga-hipep:196b-a11b",
 };
 
 constexpr std::array<std::string_view, 13> kTier2Tags = {
-    "gemma4-it:e4b",
-    "nemotron3.5-bolt:e4b",
-    "nemotron3.5-bolt-dflash:e4b",
-    "gemma4-mtp:e4b",
-    "llama3.1:8b",
-    "deepseek-r1:8b",
-    "deepseek-r1-0528:8b",
-    "qwen3:8b",
-    "gpt-oss:20b",
-    "gpt-oss-sg:20b",
-    "qwen2.5-it-oga-hipep:14b",
-    "qwen2.5-coder-it-oga-hipep:14b",
+    "gemma4-it:e4b", "nemotron3.5-bolt:e4b", "nemotron3.5-bolt-dflash:e4b", "gemma4-mtp:e4b",
+    "llama3.1:8b", "deepseek-r1:8b", "deepseek-r1-0528:8b", "qwen3:8b", "gpt-oss:20b",
+    "gpt-oss-sg:20b", "qwen2.5-it-oga-hipep:14b", "qwen2.5-coder-it-oga-hipep:14b",
     "gpt-oss-oga-hipep:120b",
 };
 
 constexpr std::array<std::string_view, 30> kTier3Tags = {
-    "nanbeige4.1:3b",
-    "qwen3vl-it:4b",
-    "gemma4-it:e2b",
-    "qwen3.5:0.8b",
-    "qwen3.5:2b",
-    "qwen3.5:4b",
-    "qwen3.5-dflash2:4b",
-    "minicpm-v-4.7:1b",
-    "minicpm-v-4.7-bf16:1b",
-    "minicpm-v-4.7-q80:1b",
-    "lfm2:1.2b",
-    "lfm2:2.6b",
-    "lfm2.5-it:1.2b",
-    "lfm3:1.7b",
-    "lfm3-dspark:1.7b",
-    "lfm2.5-tk:1.2b",
-    "phi4-mini-it:4b",
-    "gemma3:1b",
-    "gemma3:4b",
-    "llama3.2:1b",
-    "llama3.2:3b",
-    "qwen3:0.6b",
-    "qwen3:1.7b",
-    "qwen3:4b",
-    "qwen3-tk:4b",
-    "qwen3-it:4b",
-    "qwen2.5-it:3b",
-    "qwen2.5vl-it:3b",
-    "gemma3-oga-hipep:4b",
+    "nanbeige4.1:3b", "qwen3vl-it:4b", "gemma4-it:e2b", "qwen3.5:0.8b", "qwen3.5:2b",
+    "qwen3.5:4b", "qwen3.5-dflash2:4b", "minicpm-v-4.7:1b", "minicpm-v-4.7-bf16:1b",
+    "minicpm-v-4.7-q80:1b", "lfm2:1.2b", "lfm2:2.6b", "lfm2.5-it:1.2b", "lfm3:1.7b",
+    "lfm3-dspark:1.7b", "lfm2.5-tk:1.2b", "phi4-mini-it:4b", "gemma3:1b", "gemma3:4b",
+    "llama3.2:1b", "llama3.2:3b", "qwen3:0.6b", "qwen3:1.7b", "qwen3:4b", "qwen3-tk:4b",
+    "qwen3-it:4b", "qwen2.5-it:3b", "qwen2.5vl-it:3b", "gemma3-oga-hipep:4b",
     "minicpm-v-4.7-oga-hipep:1b",
 };
 
 constexpr std::array<std::string_view, 14> kExcludedTags = {
-    "hy-mt2-flash:1.8b",
-    "hy-mt3-flash:1.8b",
-    "hy-memory:30b-a3b",
-    "qwen3vl-flash:4b",
-    "nemotron3.5-bolt-dflash-flash:e4b",
-    "gemma4e-mtp-flash:e4b",
-    "gemma4e-flash:e2b",
-    "gemma4e-flash:e4b",
-    "minicpm-ocr:1.0",
-    "minicpm-v-4.7-moe:35b-a3b",
-    "lfm2-trans:2.6b",
-    "translategemma:4b",
-    "medgemma:4b",
-    "medgemma1.5:4b",
+    "hy-mt2-flash:1.8b", "hy-mt3-flash:1.8b", "hy-memory:30b-a3b", "qwen3vl-flash:4b",
+    "nemotron3.5-bolt-dflash-flash:e4b", "gemma4e-mtp-flash:e4b", "gemma4e-flash:e2b",
+    "gemma4e-flash:e4b", "minicpm-ocr:1.0", "minicpm-v-4.7-moe:35b-a3b",
+    "lfm2-trans:2.6b", "translategemma:4b", "medgemma:4b", "medgemma1.5:4b",
 };
 
 template <size_t N>
@@ -211,33 +152,20 @@ bool tag_in_list(std::string_view tag, const std::array<std::string_view, N>& li
     return std::find(list.begin(), list.end(), tag) != list.end();
 }
 
+// Keep Core/dev04 pools (including mixed core + oga-hipep) on legacy ordering so unreviewed
+// core packages are never ranked behind Tier 3 oga-hipep entries.
 bool pool_uses_capability_policy(const std::vector<Candidate>& eligible) {
-    return std::any_of(eligible.begin(), eligible.end(), [](const Candidate& c) {
-        return is_capability_ranked_backend(c.backend);
-    });
+    bool has_scoped = false;
+    for (const auto& c : eligible) {
+        if (c.backend == "core") return false;
+        if (is_capability_ranked_backend(c.backend)) has_scoped = true;
+    }
+    return has_scoped;
 }
 
 int tier_priority(CapabilityTier tier, RequestClass cls) {
-    if (cls == RequestClass::Fast) {
-        switch (tier) {
-            case CapabilityTier::Tier3: return 0;
-            case CapabilityTier::Tier2: return 1;
-            case CapabilityTier::Tier1: return 2;
-            case CapabilityTier::Tier0: return 3;
-            case CapabilityTier::Unranked: return 4;
-            case CapabilityTier::Excluded: return 5;
-        }
-    } else {
-        switch (tier) {
-            case CapabilityTier::Tier0: return 0;
-            case CapabilityTier::Tier1: return 1;
-            case CapabilityTier::Tier2: return 2;
-            case CapabilityTier::Tier3: return 3;
-            case CapabilityTier::Unranked: return 4;
-            case CapabilityTier::Excluded: return 5;
-        }
-    }
-    return 5;
+    const int t = static_cast<int>(tier);
+    return (cls == RequestClass::Fast && t <= 3) ? (3 - t) : t;
 }
 
 bool better_capability(const Candidate& a, const Candidate& b,
@@ -349,8 +277,7 @@ RequestClass classify_request(const RequestSignals& signals,
     return RequestClass::ReliableDefault;
 }
 
-RequestSignals extract_request_signals(const ojson& request, bool tools_effective,
-                                       bool forced_tool_choice) {
+RequestSignals extract_request_signals(const ojson& request, bool tools_effective) {
     RequestSignals sig;
     if (!request.is_object()) return sig;
 
@@ -362,7 +289,16 @@ RequestSignals extract_request_signals(const ojson& request, bool tools_effectiv
         sig.requires_multi_turn = continuation->get<bool>();
     }
     sig.has_tools = tools_effective;
-    sig.has_forced_tool_choice = tools_effective && forced_tool_choice;
+    if (tools_effective) {
+        if (const auto tc = request.find("tool_choice"); tc != request.end() && !tc->is_null()) {
+            if (tc->is_string() && *tc == "required") {
+                sig.has_forced_tool_choice = true;
+            } else if (tc->is_object() && tc->contains("type") && (*tc)["type"].is_string() &&
+                       (*tc)["type"] == "function") {
+                sig.has_forced_tool_choice = true;
+            }
+        }
+    }
 
     size_t text_bytes = 0;
     size_t message_count = 0;
@@ -917,22 +853,12 @@ bool decision_can_change_winner(const RequestSignals& signals, const std::vector
         return false;
     }
 
-    const DecisionAnswer outcomes[] = {
-        {Difficulty::Easy, 1.0, false, 0.0},
-        {Difficulty::Easy, 1.0, true, 1.0},
-        {Difficulty::Medium, 1.0, false, 0.0},
-        {Difficulty::Medium, 1.0, true, 1.0},
-        {Difficulty::Hard, 1.0, false, 0.0},
-        {Difficulty::Hard, 1.0, true, 1.0},
-    };
-    const Candidate* first = choose_capability_winner(
-        classify_request(signals, outcomes[0]), eligible, device_state);
-    for (size_t i = 1; i < std::size(outcomes); ++i) {
-        const Candidate* alt = choose_capability_winner(
-            classify_request(signals, outcomes[i]), eligible, device_state);
-        if (alt && first && alt->tag != first->tag) return true;
-    }
-    return false;
+    const RequestClass base_cls = classify_request(signals, std::nullopt);
+    const RequestClass fast_cls = classify_request(signals, DecisionAnswer{Difficulty::Easy, 1.0, true, 1.0});
+    if (fast_cls == base_cls) return false;
+    const Candidate* base_w = choose_capability_winner(base_cls, eligible, device_state);
+    const Candidate* fast_w = choose_capability_winner(fast_cls, eligible, device_state);
+    return base_w && fast_w && base_w->tag != fast_w->tag;
 }
 
 RouteResult select_route_from_eligible(const RequestSignals& signals,

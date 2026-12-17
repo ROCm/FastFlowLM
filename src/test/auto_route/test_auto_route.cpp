@@ -1131,20 +1131,28 @@ void test_wp71_capability_routing() {
         CHECK(capability_tier_for("minicpm5:2b", "flm") == CapabilityTier::Unranked);
     }
 
-    // Forced tool choice vs optional tools vs plain assistant history + fast mode skipping context tie-break.
+    // Forced tool choice (extracted from validated JSON) vs optional tools vs plain assistant history + fast mode skipping context tie-break.
     {
         const ojson plain_req = {{"messages", {{{"role", "user"}, {"content", "SECRET_PROMPT_42"}}}}};
-        const auto sig_forced = extract_request_signals(plain_req, /*tools_effective=*/true, /*forced_tool_choice=*/true);
-        CHECK(sig_forced.has_forced_tool_choice && !sig_forced.has_tool_history);
-        CHECK(classify_request(sig_forced, easy_bg) == RequestClass::Agent);
+        const ojson req_required = {{"messages", plain_req["messages"]}, {"tool_choice", "required"}};
+        const ojson req_named_fn = {{"messages", plain_req["messages"]},
+            {"tool_choice", {{"type", "function"}, {"function", {{"name", "lookup"}}}}}};
+        const ojson req_auto_tc = {{"messages", plain_req["messages"]}, {"tool_choice", "auto"}};
 
-        const auto sig_opt = extract_request_signals(plain_req, /*tools_effective=*/true, /*forced_tool_choice=*/false);
+        const auto sig_req = extract_request_signals(req_required, /*tools_effective=*/true);
+        const auto sig_fn = extract_request_signals(req_named_fn, /*tools_effective=*/true);
+        CHECK(sig_req.has_forced_tool_choice && !sig_req.has_tool_history);
+        CHECK(sig_fn.has_forced_tool_choice && !sig_fn.has_tool_history);
+        CHECK(classify_request(sig_req, easy_bg) == RequestClass::Agent);
+        CHECK(classify_request(sig_fn, easy_bg) == RequestClass::Agent);
+
+        const auto sig_opt = extract_request_signals(req_auto_tc, /*tools_effective=*/true);
         CHECK(!sig_opt.has_forced_tool_choice && sig_opt.has_tools);
         CHECK(classify_request(sig_opt, easy_bg) == RequestClass::ReliableDefault);
         CHECK(classify_request(sig_opt, hard) == RequestClass::Demanding);
 
-        // tool_choice=none cannot force tools even if caller passes forced_tool_choice=true.
-        CHECK(!extract_request_signals(plain_req, /*tools_effective=*/false, /*forced_tool_choice=*/true).has_forced_tool_choice);
+        // tools_effective=false (e.g. tool_choice=none) never sets has_forced_tool_choice.
+        CHECK(!extract_request_signals(req_required, /*tools_effective=*/false).has_forced_tool_choice);
 
         // Plain assistant message sets has_history (blocks fast mode) but NOT has_tool_history (not Agent).
         const ojson plain_hist = {{"messages", {
@@ -1200,6 +1208,13 @@ void test_wp71_capability_routing() {
         CHECK(r_core_hard.ok && r_core_hard.model == core_big.tag && r_core_hard.rule == "hard-largest");
         const auto r_core_easy = select_route(plain, easy_fg, {core_small, core_big}, core_dev, settings);
         CHECK(r_core_easy.ok && r_core_easy.model == core_small.tag && r_core_easy.rule == "warm-default");
+
+        // Mixed dev04 pool (core 35B + oga-hipep Tier 3 4B) also stays on legacy policy so core is not demoted.
+        auto core_35b = make_candidate("qwen4-core:35b-a3b", "npu", "35B-A3B", false, false, true, true, 32768);
+        core_35b.backend = "core";
+        const auto gpu_t3 = make_candidate("gemma3-oga-hipep:4b", "gpu", "4B", true, false, false, false, 16384);
+        const auto r_dev04 = select_route(plain, hard, {core_35b, gpu_t3}, {}, settings);
+        CHECK(r_dev04.ok && r_dev04.model == core_35b.tag && r_dev04.rule == "hard-largest");
     }
 }
 

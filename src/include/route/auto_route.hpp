@@ -301,8 +301,7 @@ RequestClass classify_request(const RequestSignals& signals,
 
 /// \brief Extract deterministic routing signals from a validated OpenAI Chat Completions body.
 /// Never counts base64 image/audio payloads as prose tokens.
-RequestSignals extract_request_signals(const ojson& request, bool tools_effective,
-                                       bool forced_tool_choice = false);
+RequestSignals extract_request_signals(const ojson& request, bool tools_effective);
 
 /// \brief Build the bounded text-only state string for d3 from this request's system/developer
 ///        text and last user message, truncated cleanly on UTF-8 codepoint boundaries.
