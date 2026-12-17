@@ -48,7 +48,7 @@ public:
     /// \brief write the filled state as bytes (state_save); false if it is empty or a part could not be written
     bool save(state_out& out) const {
         if (!filled) return false;
-        out.pod(kStreamTag).pod(static_cast<uint64_t>(fixed_bytes_)).pod(static_cast<uint64_t>(row_bytes_))
+        out.pod(stream_tag()).pod(static_cast<uint64_t>(fixed_bytes_)).pod(static_cast<uint64_t>(row_bytes_))
            .pod(context_length).pod(kv_from).pod(general_token_idx).pod(static_cast<uint64_t>(state.size()));
         for (size_t i = 0; i < state.size(); i++) out.buf(state[i]).buf(kv_k[i]).buf(kv_v[i]);
         return save_more(out) && out.ok();
@@ -58,7 +58,7 @@ public:
     ///       another model, or of the same model with other layers, does not load.
     bool load(state_in& in) {
         uint64_t layers = 0;
-        in.expect(kStreamTag).expect(static_cast<uint64_t>(fixed_bytes_)).expect(static_cast<uint64_t>(row_bytes_))
+        in.expect(stream_tag()).expect(static_cast<uint64_t>(fixed_bytes_)).expect(static_cast<uint64_t>(row_bytes_))
           .pod(context_length).pod(kv_from).pod(general_token_idx).pod(layers);
         if (!in.ok() || layers > 4096 || kv_from < 0 || context_length < kv_from) return false;
         state.assign(layers, buffer<bf16>());
@@ -78,7 +78,9 @@ protected:
 
 private:
     /// \brief first bytes of a stream of this class ("HYB" and the stream format), so another kind of state is refused
-    static constexpr uint32_t kStreamTag = 0x01425948u;
+    /// \note A function, not a static member: an ODR-used inline variable would be one object shared by every engine
+    ///       library in the process.
+    static constexpr uint32_t stream_tag() { return 0x01425948u; }
 
     size_t fixed_bytes_;
     size_t row_bytes_;
