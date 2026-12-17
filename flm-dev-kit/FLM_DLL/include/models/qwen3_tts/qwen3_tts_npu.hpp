@@ -1,0 +1,139 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+/// \file qwen3_tts_npu.hpp
+/// \brief qwen3_tts_npu: Qwen3-TTS-12Hz-1.7B (CustomVoice and Base), text to 24 kHz speech.
+///        A talker (Qwen3-1.7B shape, one 16-code frame per 80 ms), a code predictor (5 layers, codes 1..15 of a frame)
+///        and the codec decoder (codes -> waveform). This part of the engine: the package, the talker prompt for every
+///        mode, the samplers (the reference's processors) and the codec decoder on the host (fp32).
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+class qwen3_tts_npu {
+public:
+    static constexpr int sample_rate = 24000;
+    static constexpr int samples_per_frame = 1920;
+    static constexpr int code_groups = 16;
+
+    /// \param model_dir the package folder: config.json, generation_config.json, model.q4nx, speech_tokenizer/
+    explicit qwen3_tts_npu(const std::string& model_dir);
+    ~qwen3_tts_npu();
+    qwen3_tts_npu(const qwen3_tts_npu&) = delete;
+    qwen3_tts_npu& operator=(const qwen3_tts_npu&) = delete;
+
+    /// "custom_voice" or "base"
+    const std::string& model_kind() const;
+    int hidden_size() const;
+    std::vector<std::string> speakers() const;    ///< CustomVoice voices (lower case)
+    std::vector<std::string> languages() const;   ///< codec languages (lower case), plus "auto"
+
+    /// The texts the caller tokenizes (the reference's tokenizer.json, no extra special tokens) for a request.
+    static std::string assistant_text(const std::string& text);
+    static std::string instruct_text(const std::string& instruct);
+    static std::string ref_text(const std::string& ref_text);
+
+    struct request {
+        std::vector<int> text_ids;          ///< ids of assistant_text(text)
+        std::vector<int> instruct_ids;      ///< ids of instruct_text(instruct); empty = none (CustomVoice only)
+        std::string language = "auto";      ///< "auto" or one of languages()
+        std::string speaker;                ///< CustomVoice voice; empty for Base
+        std::vector<float> speaker_vector;  ///< Base: the speaker encoder's vector (hidden_size floats)
+        std::vector<int> ref_ids;           ///< Base ICL: ids of ref_text(ref transcript)
+        std::vector<int> ref_codes;         ///< Base ICL: reference codes, frames x 16
+        bool non_streaming = true;          ///< the reference wrapper: true for CustomVoice, false for Base
+    };
+
+    struct prompt {
+        int rows = 0;                ///< P
+        std::vector<float> embeds;   ///< P x hidden: the talker's prefill input
+        int trailing_rows = 0;       ///< K
+        std::vector<float> trailing; ///< K x hidden: text rows added to the frame inputs of steps 0..K-1
+        std::vector<float> pad;      ///< hidden: the text row of the steps after those
+        std::vector<int> ids;        ///< the token ids the prompt used, in order (instruct, assistant, ref)
+    };
+
+    /// Builds the talker prompt like the reference (throws std::invalid_argument on a bad request).
+    prompt build_prompt(const request& req) const;
+
+    /// The talker's input row for the next step: the 16 code rows of the frame just made plus text_row.
+    void frame_input(const int* codes16, const float* text_row, float* out) const;
+
+    struct sampling {
+        bool do_sample = true;
+        float temperature = 0.9f;
+        int top_k = 50;
+        float top_p = 1.0f;
+        float repetition_penalty = 1.0f;
+        int max_new_tokens = 0;   ///< the stream ends after this many tokens (0: no limit)
+    };
+    /// generation_config.json's talker and code-predictor (subtalker_*) settings
+    sampling talker_sampling() const;
+    sampling cp_sampling() const;
+
+    /// The reference's logits processors and sampling for one stream of tokens.
+    /// Talker: repetition penalty over the tokens drawn so far, no end of speech before 2 tokens, codes 2048..3071 off
+    /// except the end code, then temperature, top-k, top-p. Code predictor: temperature, top-k, top-p.
+    class sampler {
+    public:
+        sampler(int vocab, const sampling& s, uint64_t seed);
+        void set_end(int end_token, int min_new_tokens);
+        void set_suppress(const std::vector<int>& ids);
+        /// scores after every processor (-inf = never drawn); greedy (do_sample false) stops before the warpers
+        void process(const float* logits, float* scores) const;
+        /// the distribution process() + softmax gives
+        void probabilities(const float* logits, float* probs) const;
+        /// draws the next token (argmax when do_sample is false) and appends it to the history
+        int next(const float* logits);
+        bool ended() const { return ended_; }
+        const std::vector<int>& history() const { return history_; }
+        void reset(uint64_t seed);
+
+    private:
+        int vocab_;
+        sampling s_;
+        int end_ = -1, min_new_ = 0;
+        std::vector<uint8_t> suppressed_;
+        std::vector<int> history_;
+        uint64_t rng_[4];
+        bool ended_ = false;
+        mutable std::vector<float> scores_, probs_, sorted_, sorted_scores_;
+        mutable std::vector<int> order_;
+        double uniform();
+    };
+    sampler make_talker_sampler(uint64_t seed) const;
+    sampler make_cp_sampler(uint64_t seed) const;
+    int end_code() const;
+
+    /// Codec decoder (host, fp32). mode reference: windows of 300 frames with 25 frames of left context, as the
+    /// reference's chunked_decode; mode whole: one causal pass over the clip (what stream gives, chunk by chunk).
+    enum class codec_mode { reference, whole };
+    std::vector<float> decode(const int* codes, int frames, codec_mode mode = codec_mode::reference);
+
+    /// Streaming codec decoder: push frames as they come; each push returns frames x 1920 samples, the same samples
+    /// a whole-clip pass gives (the decoder is causal; its state carries the history).
+    class codec_stream {
+    public:
+        ~codec_stream();
+        codec_stream(codec_stream&&) noexcept;
+        void push(const int* codes, int frames, std::vector<float>& samples);
+        void reset();
+
+    private:
+        friend class qwen3_tts_npu;
+        struct state;
+        explicit codec_stream(std::unique_ptr<state> s);
+        std::unique_ptr<state> s_;
+    };
+    codec_stream make_codec_stream();
+
+    /// host threads of the codec decoder (default: half the logical CPUs; QWEN3_TTS_THREADS overrides)
+    void set_codec_threads(int n);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};

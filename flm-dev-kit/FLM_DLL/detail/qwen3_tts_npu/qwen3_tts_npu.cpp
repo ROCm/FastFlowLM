@@ -1,0 +1,340 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+#include "models/qwen3_tts/qwen3_tts_npu.hpp"
+
+#include <omp.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+
+#include "codec/qwen3_tts_codec.hpp"
+#include "mapped_safetensors.hpp"
+#include "nlohmann/json.hpp"
+
+namespace {
+
+nlohmann::json read_json(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("qwen3_tts: cannot open " + path);
+    return nlohmann::json::parse(f);
+}
+
+std::string lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+float bf16_to_float(uint16_t b) {
+    const uint32_t u = (uint32_t)b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+/// a [rows][cols] bf16 table of the package, read one row at a time
+struct bf16_table {
+    const uint16_t* data = nullptr;
+    int rows = 0, cols = 0;
+
+    void row(int r, float* out) const {
+        if (r < 0 || r >= rows) throw std::invalid_argument("qwen3_tts: row " + std::to_string(r) + " out of range");
+        const uint16_t* src = data + (size_t)r * cols;
+        for (int c = 0; c < cols; ++c) out[c] = bf16_to_float(src[c]);
+    }
+    void add_row(int r, float* out) const {
+        if (r < 0 || r >= rows) throw std::invalid_argument("qwen3_tts: row " + std::to_string(r) + " out of range");
+        const uint16_t* src = data + (size_t)r * cols;
+        for (int c = 0; c < cols; ++c) out[c] += bf16_to_float(src[c]);
+    }
+};
+
+int default_threads() {
+    if (const char* e = std::getenv("QWEN3_TTS_THREADS")) {
+        const int v = std::atoi(e);
+        if (v > 0) return v;
+    }
+    const int procs = omp_get_num_procs();
+    return procs >= 8 ? procs / 2 : procs;
+}
+
+}  // namespace
+
+struct qwen3_tts_npu::Impl {
+    nlohmann::json config, talker, generation;
+    std::string kind;
+    int hidden = 0;
+    std::unique_ptr<qwen3_tts::mapped_safetensors> package;
+    bf16_table text, codec, cp_codec[15];
+    std::unique_ptr<qwen3_tts::codec_decoder> decoder;
+
+    bf16_table table(const std::string& name) const {
+        const qwen3_tts::mapped_tensor& t = package->get(name);
+        if (t.dtype != "BF16" || t.shape.size() != 2) throw std::runtime_error("qwen3_tts: " + name + " must be a 2-D BF16 table");
+        return {(const uint16_t*)t.data, (int)t.shape[0], (int)t.shape[1]};
+    }
+    int id(const char* key) const { return config.at(key).get<int>(); }
+    int talker_id(const char* key) const { return talker.at(key).get<int>(); }
+
+    void text_rows(const int* ids, int n, float* out) const {
+        for (int i = 0; i < n; ++i) text.row(ids[i], out + (size_t)i * hidden);
+    }
+};
+
+qwen3_tts_npu::qwen3_tts_npu(const std::string& model_dir) : impl_(new Impl) {
+    Impl& m = *impl_;
+    m.config = read_json(model_dir + "/config.json");
+    m.talker = m.config.at("talker_config");
+    m.generation = read_json(model_dir + "/generation_config.json");
+    m.kind = m.config.value("tts_model_type", "");
+    if (m.kind != "custom_voice" && m.kind != "base")
+        throw std::runtime_error("qwen3_tts: tts_model_type '" + m.kind + "' is not supported");
+    m.hidden = m.talker.at("hidden_size").get<int>();
+    m.package = std::make_unique<qwen3_tts::mapped_safetensors>(model_dir + "/model.q4nx");
+    m.text = m.table("model.text_embedding.weight");
+    m.codec = m.table("model.codec_embedding.weight");
+    for (int g = 0; g < 15; ++g) m.cp_codec[g] = m.table("code_predictor.model.codec_embedding." + std::to_string(g) + ".weight");
+    if (m.text.cols != m.hidden || m.codec.cols != m.hidden) throw std::runtime_error("qwen3_tts: table width != hidden_size");
+    m.decoder = std::make_unique<qwen3_tts::codec_decoder>(model_dir + "/speech_tokenizer");
+    m.decoder->set_threads(default_threads());
+}
+
+qwen3_tts_npu::~qwen3_tts_npu() = default;
+
+const std::string& qwen3_tts_npu::model_kind() const { return impl_->kind; }
+int qwen3_tts_npu::hidden_size() const { return impl_->hidden; }
+
+std::vector<std::string> qwen3_tts_npu::speakers() const {
+    std::vector<std::string> out;
+    if (impl_->talker.contains("spk_id") && impl_->kind == "custom_voice")
+        for (auto it = impl_->talker["spk_id"].begin(); it != impl_->talker["spk_id"].end(); ++it) out.push_back(it.key());
+    return out;
+}
+
+std::vector<std::string> qwen3_tts_npu::languages() const {
+    std::vector<std::string> out{"auto"};
+    for (auto it = impl_->talker["codec_language_id"].begin(); it != impl_->talker["codec_language_id"].end(); ++it)
+        if (it.key().find("dialect") == std::string::npos) out.push_back(it.key());
+    return out;
+}
+
+std::string qwen3_tts_npu::assistant_text(const std::string& text) {
+    return "<|im_start|>assistant\n" + text + "<|im_end|>\n<|im_start|>assistant\n";
+}
+std::string qwen3_tts_npu::instruct_text(const std::string& instruct) {
+    return "<|im_start|>user\n" + instruct + "<|im_end|>\n";
+}
+std::string qwen3_tts_npu::ref_text(const std::string& ref) {
+    return "<|im_start|>assistant\n" + ref + "<|im_end|>\n";
+}
+
+qwen3_tts_npu::prompt qwen3_tts_npu::build_prompt(const request& req) const {
+    const Impl& m = *impl_;
+    const int D = m.hidden;
+    const std::vector<int>& ids = req.text_ids;
+    const int im_start = m.id("im_start_token_id"), im_end = m.id("im_end_token_id"), assistant = m.id("assistant_token_id");
+    if (ids.size() < 9 || ids[0] != im_start || ids[1] != assistant || ids[ids.size() - 5] != im_end ||
+        ids[ids.size() - 3] != im_start || ids[ids.size() - 2] != assistant || ids[ids.size() - 1] != ids[2] ||
+        ids[ids.size() - 4] != ids[2])
+        throw std::invalid_argument("qwen3_tts: text_ids must be the ids of assistant_text(text)");
+    const bool icl = !req.ref_codes.empty();
+    if (icl && (req.ref_ids.size() < 6 || req.ref_codes.size() % code_groups != 0))
+        throw std::invalid_argument("qwen3_tts: ICL needs ref_ids (ids of ref_text) and ref_codes (frames x 16)");
+    if (!req.speaker.empty() && !req.speaker_vector.empty())
+        throw std::invalid_argument("qwen3_tts: give a speaker or a speaker vector, not both");
+    if (!req.speaker_vector.empty() && (int)req.speaker_vector.size() != D)
+        throw std::invalid_argument("qwen3_tts: speaker_vector must have hidden_size values");
+
+    std::vector<float> row((size_t)D);
+    auto text_row = [&](int id) {
+        std::vector<float> r((size_t)D);
+        m.text.row(id, r.data());
+        return r;
+    };
+    const std::vector<float> bos_row = text_row(m.id("tts_bos_token_id"));
+    const std::vector<float> eos_row = text_row(m.id("tts_eos_token_id"));
+    const std::vector<float> pad_row = text_row(m.id("tts_pad_token_id"));
+
+    const std::string language = lower(req.language.empty() ? "auto" : req.language);
+    const nlohmann::json& language_ids = m.talker.at("codec_language_id");
+    int language_id = -1;
+    if (language != "auto") {
+        if (!language_ids.contains(language)) throw std::invalid_argument("qwen3_tts: unknown language '" + req.language + "'");
+        language_id = language_ids[language].get<int>();
+    }
+    const std::string speaker = lower(req.speaker);
+    if (!speaker.empty()) {
+        if (!m.talker.contains("spk_id") || !m.talker["spk_id"].contains(speaker))
+            throw std::invalid_argument("qwen3_tts: unknown speaker '" + req.speaker + "'");
+        const nlohmann::json& dialect = m.talker["spk_is_dialect"][speaker];
+        if ((language == "chinese" || language == "auto") && dialect.is_string())
+            language_id = language_ids[dialect.get<std::string>()].get<int>();
+    }
+
+    // codec side of the prompt head: think tags (+ language), the speaker, codec pad, codec bos
+    std::vector<int> tags;
+    if (language_id < 0)
+        tags = {m.talker_id("codec_nothink_id"), m.talker_id("codec_think_bos_id"), m.talker_id("codec_think_eos_id")};
+    else
+        tags = {m.talker_id("codec_think_id"), m.talker_id("codec_think_bos_id"), language_id, m.talker_id("codec_think_eos_id")};
+    std::vector<std::vector<float>> codec_rows;
+    auto codec_row = [&](int id) {
+        std::vector<float> r((size_t)D);
+        m.codec.row(id, r.data());
+        return r;
+    };
+    for (int t : tags) codec_rows.push_back(codec_row(t));
+    if (!speaker.empty()) codec_rows.push_back(codec_row(m.talker["spk_id"][speaker].get<int>()));
+    else if (!req.speaker_vector.empty()) codec_rows.push_back(req.speaker_vector);
+    codec_rows.push_back(codec_row(m.talker_id("codec_pad_id")));
+    codec_rows.push_back(codec_row(m.talker_id("codec_bos_id")));
+
+    prompt out;
+    auto append = [&](const std::vector<float>& r) { out.embeds.insert(out.embeds.end(), r.begin(), r.end()); };
+    auto sum = [&](const std::vector<float>& a, const std::vector<float>& b) {
+        std::vector<float> r((size_t)D);
+        for (int c = 0; c < D; ++c) r[(size_t)c] = a[(size_t)c] + b[(size_t)c];
+        return r;
+    };
+
+    out.ids = req.instruct_ids;
+    for (int id : req.instruct_ids) append(text_row(id));
+    out.ids.insert(out.ids.end(), ids.begin(), ids.end());
+    for (int i = 0; i < 3; ++i) append(text_row(ids[(size_t)i]));
+    const size_t head = codec_rows.size() - 1;
+    for (size_t i = 0; i < head; ++i) append(sum(i + 1 < head ? pad_row : bos_row, codec_rows[i]));
+
+    const std::vector<int> body(ids.begin() + 3, ids.end() - 5);
+    const std::vector<float>& codec_pad = codec_rows[codec_rows.size() - 2];
+    const std::vector<float>& codec_bos = codec_rows.back();
+    std::vector<float> trailing;
+    if (icl) {
+        out.ids.insert(out.ids.end(), req.ref_ids.begin(), req.ref_ids.end());
+        std::vector<int> text_ids(req.ref_ids.begin() + 3, req.ref_ids.end() - 2);
+        text_ids.insert(text_ids.end(), body.begin(), body.end());
+        std::vector<std::vector<float>> text_part;
+        for (int id : text_ids) text_part.push_back(text_row(id));
+        text_part.push_back(eos_row);
+        std::vector<std::vector<float>> codec_part{codec_bos};
+        const int frames = (int)(req.ref_codes.size() / code_groups);
+        const std::vector<float> zero((size_t)D, 0.0f);
+        for (int t = 0; t < frames; ++t) {
+            std::vector<float> r((size_t)D);
+            frame_input(req.ref_codes.data() + (size_t)t * code_groups, zero.data(), r.data());
+            codec_part.push_back(r);
+        }
+        if (req.non_streaming) {
+            for (const auto& r : text_part) append(sum(r, codec_pad));
+            for (const auto& r : codec_part) append(sum(r, pad_row));
+            trailing = pad_row;
+        } else if (text_part.size() > codec_part.size()) {
+            for (size_t i = 0; i < codec_part.size(); ++i) append(sum(text_part[i], codec_part[i]));
+            for (size_t i = codec_part.size(); i < text_part.size(); ++i)
+                trailing.insert(trailing.end(), text_part[i].begin(), text_part[i].end());
+        } else {
+            for (size_t i = 0; i < codec_part.size(); ++i)
+                append(sum(i < text_part.size() ? text_part[i] : pad_row, codec_part[i]));
+            trailing = pad_row;
+        }
+    } else if (req.non_streaming) {
+        for (int id : body) append(sum(text_row(id), codec_pad));
+        append(sum(eos_row, codec_pad));
+        append(sum(pad_row, codec_bos));
+        trailing = pad_row;
+    } else {
+        append(sum(text_row(ids[3]), codec_bos));
+        for (size_t i = 4; i + 5 < ids.size(); ++i) {
+            const std::vector<float> r = text_row(ids[i]);
+            trailing.insert(trailing.end(), r.begin(), r.end());
+        }
+        trailing.insert(trailing.end(), eos_row.begin(), eos_row.end());
+    }
+    out.rows = (int)(out.embeds.size() / (size_t)D);
+    out.trailing = std::move(trailing);
+    out.trailing_rows = (int)(out.trailing.size() / (size_t)D);
+    out.pad = pad_row;
+    return out;
+}
+
+void qwen3_tts_npu::frame_input(const int* codes16, const float* text_row, float* out) const {
+    const Impl& m = *impl_;
+    m.codec.row(codes16[0], out);
+    for (int g = 0; g < 15; ++g) m.cp_codec[g].add_row(codes16[g + 1], out);
+    for (int c = 0; c < m.hidden; ++c) out[c] += text_row[c];
+}
+
+qwen3_tts_npu::sampling qwen3_tts_npu::talker_sampling() const {
+    const nlohmann::json& g = impl_->generation;
+    sampling s;
+    s.do_sample = g.value("do_sample", true);
+    s.temperature = g.value("temperature", 0.9f);
+    s.top_k = g.value("top_k", 50);
+    s.top_p = g.value("top_p", 1.0f);
+    s.repetition_penalty = g.value("repetition_penalty", 1.05f);
+    s.max_new_tokens = g.value("max_new_tokens", 8192);
+    return s;
+}
+
+qwen3_tts_npu::sampling qwen3_tts_npu::cp_sampling() const {
+    const nlohmann::json& g = impl_->generation;
+    sampling s;
+    s.do_sample = g.value("subtalker_dosample", true);
+    s.temperature = g.value("subtalker_temperature", 0.9f);
+    s.top_k = g.value("subtalker_top_k", 50);
+    s.top_p = g.value("subtalker_top_p", 1.0f);
+    s.repetition_penalty = 1.0f;
+    s.max_new_tokens = code_groups - 1;
+    return s;
+}
+
+int qwen3_tts_npu::end_code() const { return impl_->talker_id("codec_eos_token_id"); }
+
+qwen3_tts_npu::sampler qwen3_tts_npu::make_talker_sampler(uint64_t seed) const {
+    const int vocab = impl_->talker.at("vocab_size").get<int>();
+    sampler s(vocab, talker_sampling(), seed);
+    const int end = end_code();
+    s.set_end(end, 2);
+    std::vector<int> suppress;
+    for (int i = vocab - 1024; i < vocab; ++i)
+        if (i != end) suppress.push_back(i);
+    s.set_suppress(suppress);
+    return s;
+}
+
+qwen3_tts_npu::sampler qwen3_tts_npu::make_cp_sampler(uint64_t seed) const {
+    const int vocab = impl_->talker.at("code_predictor_config").at("vocab_size").get<int>();
+    return sampler(vocab, cp_sampling(), seed);
+}
+
+std::vector<float> qwen3_tts_npu::decode(const int* codes, int frames, codec_mode mode) {
+    if (mode == codec_mode::reference) return impl_->decoder->decode_windows(codes, frames);
+    return impl_->decoder->decode_whole(codes, frames);
+}
+
+void qwen3_tts_npu::set_codec_threads(int n) { impl_->decoder->set_threads(n); }
+
+struct qwen3_tts_npu::codec_stream::state {
+    const qwen3_tts::codec_decoder* decoder = nullptr;
+    qwen3_tts::codec_decoder::stream_ptr stream;
+};
+
+qwen3_tts_npu::codec_stream::codec_stream(std::unique_ptr<state> s) : s_(std::move(s)) {}
+qwen3_tts_npu::codec_stream::codec_stream(codec_stream&&) noexcept = default;
+qwen3_tts_npu::codec_stream::~codec_stream() = default;
+
+void qwen3_tts_npu::codec_stream::push(const int* codes, int frames, std::vector<float>& samples) {
+    s_->decoder->push(*s_->stream, codes, frames, samples);
+}
+
+void qwen3_tts_npu::codec_stream::reset() { s_->decoder->reset(*s_->stream); }
+
+qwen3_tts_npu::codec_stream qwen3_tts_npu::make_codec_stream() {
+    auto s = std::make_unique<codec_stream::state>();
+    s->decoder = impl_->decoder.get();
+    s->stream = impl_->decoder->new_stream();
+    return codec_stream(std::move(s));
+}

@@ -406,6 +406,11 @@
       ],
       "uses": []
     },
+    "qwen3_tts_npu": {
+      "families": [],
+      "models": [],
+      "uses": []
+    },
     "qwen3vl_flash": {
       "families": [
         "qwen3vl-flash"
