@@ -14,6 +14,7 @@
 #include "AutoModel/model_backend.hpp"
 #include "AutoModel/model_frontend.hpp"
 #include "AutoModel/local_model_entry.hpp"
+#include "AutoModel/local_model_adaptive.hpp"
 #include "model_downloader.hpp"
 #include "update.hpp"
 #include "AutoModel/local_model_oga.hpp"

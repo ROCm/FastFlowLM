@@ -67,13 +67,14 @@ struct LocalPackageFormat {
     std::string marker;      ///< the file whose presence marks the format
     std::string backend;     ///< the backend that runs it
     std::string tag_suffix;  ///< appended to the folder's name to make the tag's model type
-    /// reads the folder; throws std::runtime_error naming what is wrong with it
+    /// reads the folder; throws std::runtime_error naming what is wrong with it.
+    /// Empty for a format this build must recognise but cannot load.
     /// \param folder the absolute model folder
     /// \param platform the NPU platform id this process runs on, "" if not known
     std::function<LocalPackageFacts(const std::filesystem::path& folder, const std::string& platform)> read;
 };
 
-/// \brief the formats this build reads, in the order their headers were loaded
+/// \brief the formats this build recognises, in the order their headers were loaded
 inline std::vector<LocalPackageFormat>& local_package_formats() {
     static std::vector<LocalPackageFormat> formats;
     return formats;
@@ -187,8 +188,17 @@ inline LocalModelEntry build_local_model_entry(const std::filesystem::path& fold
     std::vector<const LocalPackageFormat*> found;
     std::vector<std::string> known;
     for (const auto& format : local_package_formats()) {
-        known.push_back(format.marker + " (" + format.name + ")");
-        if (is_file(absolute / format.marker)) found.push_back(&format);
+        if (format.read) {
+            known.push_back(format.marker + " (" + format.name + ")");
+            if (!is_file(absolute / format.marker)) continue;
+        } else {
+            // Even a broken link or directory at a reserved marker must not
+            // silently select another package. Only absence permits fallback.
+            const auto status = fs::symlink_status(absolute / format.marker, error);
+            if (status.type() == fs::file_type::not_found) continue;
+            if (error) throw std::runtime_error("cannot inspect " + format.marker + ": " + error.message());
+        }
+        found.push_back(&format);
     }
     std::sort(known.begin(), known.end());
     if (found.size() > 1) {
@@ -203,6 +213,9 @@ inline LocalModelEntry build_local_model_entry(const std::filesystem::path& fold
                                  local_detail::join(known));
     }
     const LocalPackageFormat& format = *found.front();
+    if (!format.read) {
+        throw std::runtime_error(format.name + " (" + format.marker + ") is not supported in this build");
+    }
 
     LocalPackageFacts facts = format.read(absolute, platform);
 
