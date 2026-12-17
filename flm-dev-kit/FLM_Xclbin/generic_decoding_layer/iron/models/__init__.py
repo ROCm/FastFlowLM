@@ -8,7 +8,6 @@ from .gemma3 import gemma3_4b_config
 from .nanbeige import nanbeige_3b_config
 from .hunyuan import hunyuan_dense_1_8b_config
 from .qwen3_asr import qwen3_asr_1_7b_config, qwen3_asr_1_7b_mix_config
-from .qwen3_tts import qwen3_tts_talker_config
 
 __all__ = [
     "qwen3_0_6b_config",
@@ -21,5 +20,4 @@ __all__ = [
     "hunyuan_dense_1_8b_config",
     "qwen3_asr_1_7b_config",
     "qwen3_asr_1_7b_mix_config",
-    "qwen3_tts_talker_config",
 ]

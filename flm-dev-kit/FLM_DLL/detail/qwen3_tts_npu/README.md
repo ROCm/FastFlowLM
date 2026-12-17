@@ -16,7 +16,7 @@ the code predictor (5 layers, 1024 wide) gives codes 1..15, and the codec decode
 | package (`model.q4nx` tables, `config.json`, `generation_config.json`) | host, memory-mapped | `qwen3_tts_npu.cpp`, `mapped_safetensors.hpp` |
 | talker prompt (CustomVoice voices and instructions, dialect voices, Base x-vector and ICL clones) | host | `qwen3_tts_npu.cpp` (`build_prompt`, `frame_input`) |
 | samplers (repetition penalty, end-code rules, suppressed codes, temperature, top-k, top-p) | host | `qwen3_tts_sampler.cpp` |
-| talker decode (28 layers + codec head) | NPU, `layer.xclbin` (`generic_decoding_layer` `QWEN3_TTS_TALKER`, the mixed Q4_1 / Q8_0 layer of Qwen3-ASR with a 3072-row Q8_0 head); the final norm of the hidden row on the host | `npu/` |
+| talker decode (28 layers + codec head) | NPU, `layer.xclbin` (`qwen3_speech_decoding` `QWEN3_TTS_TALKER`, the mixed Q4_1 / Q8_0 layer of Qwen3-ASR with a 3072-row Q8_0 head); the final norm of the hidden row on the host | `npu/` |
 | talker prompt prefill | products on the NPU (`prefill.xclbin`, `dequant_mm_mix_bfp16`, reading the decode weights in place: `qwen3_asr_npu`'s `prefill/` code); attention on the NPU from ~384 rows (`r2t2.switches`, in that context); norms, RoPE, shorter attention on the host; its K/V rows then go into the decode cache | `npu/`, `../qwen3_asr_npu/prefill/` |
 | talker on the host, code predictor (5 layers, 15 heads) | host, fp32 math on the package weights (Q4_1 / Q8_0 dequantized to bf16 once at load) | `qwen3_tts_parts.hpp` (interfaces), `cpu/` |
 | frame loop (`synthesize`), teacher-forced run (`teacher_forced`) | host | `qwen3_tts_npu.cpp` |

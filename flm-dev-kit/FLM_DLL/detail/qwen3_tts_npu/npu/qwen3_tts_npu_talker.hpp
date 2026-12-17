@@ -2,7 +2,7 @@
 // Portions of this file consist of AI-generated content.
 
 /// \file qwen3_tts_npu_talker.hpp
-/// \brief The talker on the NPU: decode on layer.xclbin (generic_decoding_layer QWEN3_TTS_TALKER), the prompt's matrix
+/// \brief The talker on the NPU: decode on layer.xclbin (qwen3_speech_decoding QWEN3_TTS_TALKER), the prompt's matrix
 ///        products (and long prompts' attention) on prefill.xclbin with r2t2.switches, the prefill's norms, RoPE and short
 ///        attention on the host.
 #pragma once
