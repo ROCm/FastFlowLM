@@ -799,6 +799,8 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             d.all_suites(path, hit[0] if hit else m.rule.label(path))
     if gpu_code:
         d.reach_hipep(f"{gpu_code[0]}: oga-hipep backend, which Test Windows HIPEP tests")
+    d.gpu_backend_code = any(changes.GPU_BACKEND_CODE.match(f) for f in code)
+    d.gpu_suite_change = any(changes.gpu_suite_test(f) for f in code)
     tagged = [f for f in code if "hipep" in matches[f].tags]
     # changes.py's line rule for build-and-test.yml (bat_hipep_change): only
     # the jobs on Test Windows HIPEP's path reach it.

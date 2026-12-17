@@ -349,7 +349,8 @@ def context(event: str, live=None, outputs: dict | None = None, gate: str | None
     needs = {j: {"result": "success", "outputs": {}} for j in (
         "build-lin-xrt-portable", "build-lin-hrx-portable", "build-lin-source-portable", "build-win-xrt",
         "build-win-hrx", "build-win-source", "build-lin-extension-xrt", "build-lin-extension-hrx",
-        "build-win-extension-xrt", "build-win-extension-hrx", "build-lin-xrt-deb", "build-lin-hrx-deb")}
+        "build-win-extension-xrt", "build-win-extension-hrx", "build-lin-xrt-deb", "build-lin-hrx-deb",
+        "msi-win-xrt")}
     needs.update({
         "changes": {"result": "success", "outputs": out},
         "npu-gate": {"result": gate, "outputs": {"trusted": "true" if gate == "success" else ""}},
@@ -357,6 +358,8 @@ def context(event: str, live=None, outputs: dict | None = None, gate: str | None
         "devkit-stage": {"result": "skipped", "outputs": {}},
         "devkit-engines": {"result": "skipped", "outputs": {}},
         "devkit-xclbins": {"result": "skipped", "outputs": {}},
+        "devkit-engines-check": {"result": "skipped", "outputs": {}},
+        "devkit-xclbins-check": {"result": "skipped", "outputs": {}},
     })
     var = dict(variables or {})
     if live is not None:
@@ -481,7 +484,8 @@ class MergeGroupRun(unittest.TestCase):
 
     def test_no_dev_kit_build_or_bench(self):
         for name, area in (("devkit-engines-main", "dll"), ("devkit-xclbins-main", "xclbin"),
-                           ("devkit-engines", "dll"), ("devkit-xclbins", "xclbin")):
+                           ("devkit-engines", "dll"), ("devkit-xclbins", "xclbin"),
+                           ("devkit-engines-check", "dll"), ("devkit-xclbins-check", "xclbin")):
             with self.subTest(job=name):
                 self.assertFalse(runs(self.wf, name, context("merge_group", outputs={"devkit-areas": area})))
                 if name.endswith("-main"):
@@ -529,6 +533,93 @@ class MergeGroupRun(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertIn("4242", text(render(group, ctx)))
                 self.assertFalse(truthy(render(cancel, ctx)))
+
+
+class DevkitBuildCallers(unittest.TestCase):
+    """A pull request's dev-kit build that stages something is
+    devkit-engines' or devkit-xclbins': devkit-stage, and so every product
+    build, waits for it. One that stages nothing is the -check caller's,
+    which only summary waits for: a skipped devkit-stage still waits for its
+    needs, so the product builds would wait for a build they never read."""
+
+    CALLERS = ("devkit-engines", "devkit-engines-check", "devkit-engines-main",
+               "devkit-xclbins", "devkit-xclbins-check", "devkit-xclbins-main")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def callers(self, event, **outputs):
+        ctx = context(event, outputs=outputs)
+        return {name for name in self.CALLERS if runs(self.wf, name, ctx)}
+
+    def test_a_pull_request(self):
+        both = "xclbin,dll,converter,pybind,launchlib"
+        for outputs, want in (
+            # The dev-kit CI or shared dev-kit code alone: every area built
+            # to exercise it, nothing staged (#1520's run: product builds
+            # 10 minutes late).
+            ({"devkit-areas": both}, {"devkit-engines-check", "devkit-xclbins-check"}),
+            # An engine's own code: its families' engines staged; a kernel
+            # build beside it stages with them (changes.py cannot tell a
+            # canary kernel build from a staged one here).
+            ({"devkit-areas": both, "devkit-stage": "true", "devkit-families": "qwen3"},
+             {"devkit-engines", "devkit-xclbins"}),
+            # Kernel source alone: kernels staged, no engine (no family).
+            ({"devkit-areas": both, "devkit-stage": "true"}, {"devkit-engines-check", "devkit-xclbins"}),
+            ({"devkit-areas": "xclbin", "devkit-stage": "true"}, {"devkit-xclbins"}),
+            # Nothing staged: the -check caller whatever the families say
+            # (after a swap commit changes.py clears them too, keep_swap).
+            ({"devkit-areas": "dll", "devkit-families": "qwen3"}, {"devkit-engines-check"}),
+            ({"devkit-areas": "dll"}, {"devkit-engines-check"}),
+            ({"devkit-areas": ""}, set()),
+        ):
+            with self.subTest(outputs=outputs):
+                self.assertEqual(self.callers("pull_request", **outputs), want)
+
+    def test_the_full_refresh_and_the_other_events(self):
+        refresh = {"devkit-areas": "xclbin,dll", "devkit-full-refresh": "true"}
+        self.assertEqual(self.callers("workflow_dispatch", **refresh), {"devkit-engines", "devkit-xclbins"})
+        for event, want in (("push", {"devkit-engines-main", "devkit-xclbins-main"}),
+                            ("schedule", {"devkit-engines-main", "devkit-xclbins-main"}),
+                            ("merge_group", set())):
+            with self.subTest(event=event):
+                self.assertEqual(self.callers(event, **{"devkit-areas": "xclbin,dll"}), want)
+
+    def test_only_the_staging_callers_hold_up_the_product_builds(self):
+        self.assertEqual(value(job(self.wf, "devkit-stage"), "needs", 4),
+                         "[changes, devkit-engines, devkit-xclbins]")
+        for name in ("build-lin-xrt-portable", "build-lin-hrx-portable", "build-win-xrt", "build-win-hrx",
+                     "build-win-source"):
+            with self.subTest(job=name):
+                self.assertEqual(value(job(self.wf, name), "needs", 4), "[changes, devkit-stage]")
+        for name in ("devkit-engines-check", "devkit-xclbins-check"):
+            with self.subTest(job=name):
+                block = job(self.wf, name)
+                self.assertEqual(value(block, "needs", 4), "changes")
+                self.assertIsNone(re.search(rf"needs:.*\b{name}\b", self.wf.replace(block, "")
+                                            .replace(job(self.wf, "summary"), "")))
+        # summary waits for them and fails on them, as on the staging builds.
+        summary = job(self.wf, "summary")
+        checks = step(summary, "Dev-kit checks")
+        for name, var in (("devkit-engines-check", "DEVKIT_ENGINES_CHECK"),
+                          ("devkit-xclbins-check", "DEVKIT_XCLBINS_CHECK")):
+            with self.subTest(job=name):
+                self.assertRegex(summary, rf"\n      - {name}\n")
+                self.assertIn(f"{var}: ${{{{ needs.{name}.result }}}}", checks)
+                self.assertIn(f'case "${{{var}}}" in success|skipped) ;; *) echo "::error::{name} did not pass"; '
+                              "rc=1 ;; esac", checks)
+
+    def test_the_check_callers_build_what_the_staging_ones_would(self):
+        staging, check = job(self.wf, "devkit-engines"), job(self.wf, "devkit-engines-check")
+        self.assertIn("needs.changes.outputs.devkit-engines || 'all'", staging)
+        self.assertIn("engines: ${{ needs.changes.outputs.devkit-engines || 'all' }}", check)
+        self.assertIn("runtimes: ${{ needs.changes.outputs.devkit-runtimes || 'xrt,hrx' }}", check)
+        staging, check = job(self.wf, "devkit-xclbins"), job(self.wf, "devkit-xclbins-check")
+        for line in ("mode: changed", "base: ${{ github.event.pull_request.base.sha }}",
+                     "head: ${{ github.event.pull_request.head.sha }}"):
+            self.assertIn(line, check)
+        self.assertIn("mode: ${{ github.event_name == 'pull_request' && 'changed' || 'assigned' }}", staging)
 
 
 class PushToMain(unittest.TestCase):

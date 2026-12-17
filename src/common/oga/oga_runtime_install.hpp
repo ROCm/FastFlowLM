@@ -24,6 +24,9 @@ struct HipEpRuntimeRelease {
     std::string sha256;
     /// \brief minimum hipgpu.dll version for packages selected by automatic discovery
     std::optional<FileVersion> minimum_ep_version;
+    /// \brief minimum glibc (major.minor) for a Linux auto-install of this archive. Unset skips the
+    ///        check. Windows does not read it. HIPEP_PKG_ROOT and a package already on disk skip it too.
+    std::optional<std::string> minimum_glibc;
 };
 
 /// \brief test-only overrides for the private installer
@@ -35,6 +38,8 @@ struct HipEpInstallHooks {
     std::function<std::filesystem::space_info(const std::filesystem::path&)> space;
     std::function<void(std::string_view)> log;
     std::function<void(std::string_view)> warn;
+    /// \brief replaces gnu_get_libc_version() for the Linux auto-install check
+    std::function<std::string()> glibc_version;
     // Allow the shared downloader's 60-minute timeout plus extraction to complete.
     std::chrono::milliseconds lock_wait = std::chrono::minutes(75);
     std::chrono::milliseconds lock_poll = std::chrono::milliseconds(250);

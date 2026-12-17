@@ -421,10 +421,12 @@ protected:
 	/// \param continue_final_message render no generation prompt and stop right
 	///        after the final message's text (see chat_continue.hpp)
 	/// \param options minja's render options, for templates that need polyfills turned off
+	/// \param prepare_messages optional model adapter applied to each individual render, including prefill probes
 	/// \throws ModelRequestError 400 when the final message cannot be continued
 	///         because the template rewrote it
 	std::string _render_chat_template(minja::chat_template_inputs& inputs, bool continue_final_message,
-	                                  const minja::chat_template_options& options = minja::chat_template_options());
+	                                  const minja::chat_template_options& options = minja::chat_template_options(),
+	                                  void (*prepare_messages)(nlohmann::ordered_json&) = nullptr);
 	/// \brief The continued assistant turn of the last prompt rendered with continue_final_message:
 	///        the template's opening of the turn and the message's text
 	/// \note _begin_turn() hands it to the output parser for such a request, which renders it just before.

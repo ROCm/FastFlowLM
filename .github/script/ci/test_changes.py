@@ -207,10 +207,10 @@ class Cli(unittest.TestCase):
             self.assertEqual(cli("--files", f)["run_tests"], "true", f)
 
     def test_package_plan_only_builds_and_tests_nothing(self):
-        """Installer inputs, licence texts and package checks: the packages
+        """Installer inputs, third-party notices and package checks: the packages
         build, but no NPU suite or HIPEP runs for them."""
-        for f in ("LICENSE_BINARY.txt", "LICENSE_RUNTIME.txt", "THIRD_PARTY_NOTICES.txt", "debian/control",
-                  "debian/rules", "src/wix/flm.wxs", "src/inno/get_files.bat", "src/inno/terms.rtf",
+        for f in ("THIRD_PARTY_NOTICES.txt", "debian/control",
+                  "debian/rules", "src/wix/flm.wxs", "src/inno/get_files.bat",
                   ".github/actions/win-msi/action.yml", ".github/actions/remove-package/action.yml",
                   ".github/script/ci/check_no_copyleft_libs.sh"):
             with self.subTest(f=f):
@@ -811,14 +811,22 @@ class HipepSmoke(unittest.TestCase):
         # Standing in for shared code, the smoke model runs its core cases only.
         for files in (("src/server/rest_handler.cpp",), ("src/include/prefix_slot_cache.hpp",),
                       ("src/server/rest_handler.cpp", "src/common/chat/chat_format.cpp"),
-                      ("src/common/oga/oga_backend.cpp",), ("src/common/AutoModel/builtin_backends.cpp",),
-                      (".github/script/npu_test/plan.py",), (".github/script/npu_test/harness.py",),
-                      (".github/script/npu_test/console.py",), (".github/script/npu_test/suites/shutdown.py",),
-                      (".github/script/npu_test/assets/test_image1.jpg",), ("src/test/openai_api_test/test_usage.py",)):
+                      ("src/common/AutoModel/builtin_backends.cpp",),
+                      (".github/script/npu_test/plan.py",), (".github/script/npu_test/harness.py",)):
             with self.subTest(files=files):
                 out = self.out(*files)
                 self.assertEqual((out["hipep"], self.smoke(out), out["hipep_core_only"], out["hipep_families"]),
                                  ("true", [self.SMOKE], self.SMOKE, ""))
+
+    def test_a_change_to_its_suites_tests_runs_every_case(self):
+        # The pull request that changes a case runs it: the smoke model is not core-only.
+        for path in (".github/script/npu_test/console.py", ".github/script/npu_test/suites/shutdown.py",
+                     ".github/script/npu_test/assets/test_image1.jpg", "src/test/openai_api_test/test_usage.py"):
+            with self.subTest(path=path):
+                self.assertTrue(changes.gpu_suite_test(path))
+                out = self.out(path)
+                self.assertEqual((out["hipep"], self.smoke(out), out["hipep_core_only"]), ("true", [self.SMOKE], ""))
+        self.assertFalse(changes.gpu_suite_test("src/server/rest_handler.cpp"))
 
     def test_a_touched_gpu_family_adds_its_smallest_model(self):
         cat = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
@@ -871,6 +879,57 @@ class HipepSmoke(unittest.TestCase):
         self.assertEqual((d.hipep_smoke(), d.hipep_core_only()), (self.SMOKE, self.SMOKE))
         d.gpu_models = {self.SMOKE}
         self.assertEqual(d.hipep_core_only(), "")
+
+    def test_the_backend_itself_keeps_its_variant_cases(self):
+        # Its cancel paths (test_connections' variant cases) run on no other model.
+        out = self.out("src/common/oga/oga_engine.cpp")
+        self.assertEqual((self.smoke(out), out["hipep_core_only"]), ([self.SMOKE], ""))
+        # The machine matrix is not the backend: the smoke model stands in for it.
+        out = self.out(".github/script/ci/hipep_machines.py")
+        self.assertEqual(out["hipep_core_only"], self.SMOKE)
+
+    def test_a_size_tie_picks_the_entry_with_more_features(self):
+        # qwen2's two 14B entries weigh the same; the one with tool calling is the pick.
+        cat = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        self.assertEqual(changes.gpu_smallest_models(cat)["qwen2"], "qwen2.5-it-oga-hipep:14b")
+        tie = {"a-oga-hipep:1b": {"details": {"family": "x"}, "size": 5, "tools": True},
+               "0-oga-hipep:1b": {"details": {"family": "x"}, "size": 5},
+               "z-oga-hipep:1b": {"details": {"family": "x"}, "size": 4}}
+        self.assertEqual(changes.gpu_smallest_models(tie), {"x": "z-oga-hipep:1b"})
+        del tie["z-oga-hipep:1b"]
+        self.assertEqual(changes.gpu_smallest_models(tie), {"x": "a-oga-hipep:1b"})
+        # The reasoning label and details.think count too, where model_list.json keeps them.
+        for flag in ({"label": ["reasoning"]}, {"details": {"family": "y", "think": True}}):
+            with self.subTest(flag=flag):
+                pair = {"0-oga-hipep:1b": {"details": {"family": "y"}, "size": 5},
+                        "b-oga-hipep:1b": {"details": {"family": "y"}, "size": 5, **flag}}
+                self.assertEqual(changes.gpu_smallest_models(pair), {"y": "b-oga-hipep:1b"})
+        # Reasoning counts once, whether the label, details.think or both say so.
+        both = {"label": ["reasoning"], "details": {"family": "z", "think": True}}
+        self.assertEqual(changes.gpu_features(both), 1)
+        pair = {"0-oga-hipep:1b": {"details": {"family": "z"}, "size": 5, "tools": True, "vlm": True},
+                "b-oga-hipep:1b": {"size": 5, **both}}
+        self.assertEqual(changes.gpu_smallest_models(pair), {"z": "0-oga-hipep:1b"})
+
+    def test_the_extension_files_run_no_hipep(self):
+        # HIPEP never builds or loads the model-extension bundle: its schema and CMake
+        # package files run chat and the extension jobs, not the GPU job.
+        for path in ("src/schemas/model-extension-manifest-v1.schema.json",
+                     "src/cmake/FastFlowLMModelExtensionConfig.cmake.in",
+                     "src/test/model_extension_gemma4e/x.cpp"):
+            with self.subTest(path=path):
+                self.assertFalse(changes.gpu_suite_test(path))
+                out = self.out(path)
+                self.assertEqual((out["hipep"], out["suites"]), ("false", "chat"))
+
+    def test_a_pick_with_new_weights_is_required_not_smoked(self):
+        text = (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")
+        d = changes.decide(["src/common/AutoModel/modeling_qwen3_5vl.cpp"], None, text)
+        d.pull_request = True
+        pick = d.gpu_smallest["qwen3.5"]
+        self.assertEqual(d.hipep_smoke(), f"{self.SMOKE},{pick}")
+        d.gpu_models = {pick}
+        self.assertEqual(d.hipep_smoke(), self.SMOKE)
 
     def test_ci_that_only_selects_tests_runs_no_hipep(self):
         for path in (".github/actions/detect-changes/action.yml", ".github/script/ci/changes.py",
@@ -955,6 +1014,8 @@ class OneModelFamilies(unittest.TestCase):
     GEMMA4E = {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"}
     # Gemma4e_DFlash(_Flash): an MTP assistant or a DFlash draft, by package (TWO_DRAFTER_FAMILIES).
     DRAFT = {"gemma4e-dflash", "gemma4e-dflash-flash"}
+    # The gemma4e frontend is also Gemma4_Moe's base: it reaches gemma4-moe, the gemma4e engine does not.
+    GEMMA4E_FRONTEND = GEMMA4E | {"gemma4-moe"}
     # The lfm3 frontend serves lfm3 and lfm3-dspark; the lfm3 engine library d1 too.
     LFM3 = {"lfm3", "lfm3-dspark"}
     LFM3_ENGINE = LFM3 | {"d1"}
@@ -963,7 +1024,7 @@ class OneModelFamilies(unittest.TestCase):
         return cli("--files", *files, "--event", event)
 
     def test_a_frontend_alone_is_one_model_of_each_family(self):
-        gemma = self.GEMMA4E - self.DRAFT
+        gemma = self.GEMMA4E_FRONTEND - self.DRAFT
         for files, full, one in ((("src/common/AutoModel/modeling_gemma4e.cpp",), self.DRAFT, gemma),
                                  (("src/include/AutoModel/modeling_gemma4e.hpp",
                                    "src/common/AutoModel/modeling_gemma4e_image.cpp"), self.DRAFT, gemma),
@@ -1025,7 +1086,8 @@ class OneModelFamilies(unittest.TestCase):
                 self.assertEqual((families(out), one_model(out)), (self.LFM3_ENGINE, set()))
         # Only the families both reach: the gemma4e frontend beside the gemma4e-flash engine.
         out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", "src/lib/hrx/gemma4e_flash.dll")
-        self.assertEqual((families(out), one_model(out)), (self.DRAFT | {"gemma4e-flash"}, {"gemma4e"}))
+        self.assertEqual((families(out), one_model(out)),
+                         (self.DRAFT | {"gemma4e-flash"}, {"gemma4e", "gemma4-moe"}))
         # Its frontend reaches gemma4e's oga-hipep entry; an NPU engine library reaches none.
         self.assertEqual(out["hipep_families"], "gemma4e")
 
@@ -1049,7 +1111,7 @@ class OneModelFamilies(unittest.TestCase):
         for event in ("push", "merge_group", "schedule", ""):
             with self.subTest(event=event):
                 out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", event=event)
-                self.assertEqual((families(out), one_model(out)), (self.GEMMA4E, set()))
+                self.assertEqual((families(out), one_model(out)), (self.GEMMA4E_FRONTEND, set()))
                 self.assertNotIn("one model each", out["summary"])
 
     def test_a_family_the_head_catalog_lacks_is_dropped(self):
@@ -1150,6 +1212,21 @@ class BuildAndTestHipep(unittest.TestCase):
         self.assertTrue(self.hipep(HIPEP_BAT.replace("- *checkout-tests", "- *unknown-step")))
         self.assertTrue(changes.decide([changes.BUILD_AND_TEST]).hipep)  # no git: the lines cannot be read
         self.assertEqual(changes.bat_hipep_change(None), "the changed lines cannot be read")
+
+    def test_a_comment_inside_the_anchored_step(self):
+        # A comment line in the anchored step does not end it: a change after it still counts.
+        base = HIPEP_BAT.replace("        name: Checkout test scripts\n",
+                                 "        name: Checkout test scripts\n      # note\n")
+        self.assertTrue(self.hipep(base.replace("actions/checkout@v4", "actions/checkout@v5"), base))
+
+    def test_an_alias_takes_the_anchor_defined_last_above_it(self):
+        # YAML binds an alias to the nearest anchor of that name above it.
+        twice = HIPEP_BAT.replace("  test-win-hipep:\n", "  other:\n    steps:\n      - &checkout-tests\n"
+                                  "        uses: actions/other@v1\n  test-win-hipep:\n")
+        view = changes.hipep_bat_view(twice)["test-win-hipep"]
+        self.assertIn("        uses: actions/other@v1", view)
+        self.assertTrue(self.hipep(twice.replace("actions/other@v1", "actions/other@v2"), twice))
+        self.assertFalse(self.hipep(twice.replace("actions/checkout@v4", "actions/checkout@v5"), twice))
 
     def test_every_job_it_needs_is_on_its_path(self):
         # The jobs test-win-hipep and build-win-xrt need gate or feed it: an edit to one
@@ -2186,11 +2263,11 @@ class DevKitFamilies(unittest.TestCase):
 
     def test_engines_that_use_another_add_their_families(self):
         # d3_npu compiles qwen3_5vl_npu's vision sources; gemma4e_flash,
-        # gemma4e_dflash and gemma4e_dflash_flash include gemma4e's headers.
+        # gemma4e_dflash, gemma4e_dflash_flash and gemma4_moe_npu include gemma4e's headers.
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp")),
                          {"qwen3.5", "qwen3.5-dflash2", "d3"})
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp")),
-                         {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"})
+                         {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash", "gemma4-moe"})
         # A user does not pull in what it uses.
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp")), {"d3"})
 
@@ -2294,7 +2371,7 @@ class DevKitEngineBuild(unittest.TestCase):
             # d3_npu compiles qwen3_5vl_npu's vision sources.
             "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp": {"qwen3_5vl_npu", "d3_npu"},
             "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp":
-                {"gemma4e_npu", "gemma4e_flash", "gemma4e_dflash", "gemma4e_dflash_flash"},
+                {"gemma4e_npu", "gemma4e_flash", "gemma4e_dflash", "gemma4e_dflash_flash", "gemma4_moe_npu"},
             # A user does not pull in what it uses.
             "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp": {"d3_npu"},
         }
@@ -2953,12 +3030,12 @@ class DevKitNoStageGuards(unittest.TestCase):
     def test_only_known_units_reach_host_outside_host_mk(self):
         # make bitstream parses each unit's Makefile and its makefiles/*.mk.
         # These name host/ (or -Ihost) outside host.mk, and were checked: the
-        # Hy_*, MiniCPM5 and Qwen4 prefill_overlay regs and run.exe targets (no
+        # Hy_*, MiniCPM5, Qwen4 and Gemma4_26B_A4B prefill_overlay regs and run.exe targets (no
         # bitstream prerequisite), and vision_overlay / vision_overlay2, which XCLBIN_NO_BITSTREAM
         # leaves out.
         known = {"Hy_MT2_1.8B/prefill_overlay", "Hy_mem_30BA3B/prefill_overlay", "MiniCPM5/prefill_overlay",
                  "Qwen4/prefill_overlay", "minicpm_ocr/vision_overlay", "MiniCPM_V_Q80/vision_overlay",
-                 "MiniCPM_V_Q80/vision_overlay2", "MiniCPM_V_Q80/prefill_overlay"}
+                 "MiniCPM_V_Q80/vision_overlay2", "MiniCPM_V_Q80/prefill_overlay", "Gemma4_26B_A4B/prefill_overlay"}
         seen = set()
         for path in tracked(f"{XB}**/Makefile", f"{XB}**/*.mk"):
             unit = path[len(XB):].rsplit("/", 1)[0].removesuffix("/makefiles")
@@ -3016,7 +3093,7 @@ class DebInputs(unittest.TestCase):
     built."""
 
     def test_deb_inputs_build_the_deb(self):
-        for f in ("debian/control", "debian/rules", "debian/changelog.in", "LICENSE_BINARY.txt",
+        for f in ("debian/control", "debian/rules", "debian/changelog.in",
                   "THIRD_PARTY_NOTICES.txt", ".github/script/ci/check_no_copyleft_libs.sh",
                   ".github/workflows/lin-build.yml", ".github/actions/lin-build/action.yml",
                   "src/CMakeLists.txt", "src/CMakePresets.json", "src/cmake/FlmAudioCodecs.cmake"):
@@ -3059,8 +3136,8 @@ class MsiInputs(unittest.TestCase):
     an MSI input changed (MSI_INPUTS); every other run always does."""
 
     def test_msi_inputs_smoke_test_the_msi(self):
-        for f in ("src/wix/flm.wxs", "src/wix/get_files.bat", "src/inno/get_files.bat", "src/inno/terms.rtf",
-                  "src/inno/logo.ico", "LICENSE_BINARY.txt", "THIRD_PARTY_NOTICES.txt",
+        for f in ("src/wix/flm.wxs", "src/wix/get_files.bat", "src/inno/get_files.bat",
+                  "src/inno/logo.ico", "THIRD_PARTY_NOTICES.txt",
                   ".github/workflows/win-build.yml", ".github/actions/win-build/action.yml",
                   ".github/actions/win-msi/action.yml", ".github/actions/sign-msi/action.yml",
                   ".github/actions/remove-package/action.yml", ".github/script/ci/msi_smoke.py",
@@ -3108,7 +3185,7 @@ class Build(unittest.TestCase):
              "src/test/d3_video/test_d3_video.cpp", "src/CMakeLists.txt", "src/lib/xrt/libqwen3_npu.so",
              "src/xclbins/Qwen3-0.6B-NPU2/attn.xclbin", "src/wix/flm.wxs", "third_party/curl/x.h",
              "debian/control", "docker/aie-build.Dockerfile", "Dockerfile", "hrx-integration/hrx-release.env",
-             "LICENSE_BINARY.txt", "THIRD_PARTY_NOTICES.txt", ".gitmodules",
+             "THIRD_PARTY_NOTICES.txt", ".gitmodules",
              "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", "flm-dev-kit/README.md",
              ".github/windows-deps/boost_program_options/x.lib", ".github/workflows/build-and-test.yml",
              ".github/workflows/lin-build.yml", ".github/workflows/win-build.yml",

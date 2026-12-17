@@ -58,15 +58,20 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              a merge queue entry or a push to main (Decision.hipep_smoke):
              the smoke model, HIPEP_SMOKE_MODEL, and the smallest oga-hipep
              model of each family the change reaches on the GPU path
-             (hipep_families), comma-separated. Empty when the job does not
-             run, when the changed files are unknown (it then tests the
-             whole GPU panel), and on every other event: the nightly tests
-             the panel and the full tier
+             (hipep_families; a pick with new weights is left to the
+             required models, hipep_models), comma-separated. Empty when the job does not
+             run; when the change's reach is not known file by file (the
+             changed files unknown or none, a catalog that cannot be compared
+             or whose fields every entry reads: hipep_full), when it then
+             tests the whole GPU panel; and on every other event: the nightly
+             tests the panel and the full tier
   hipep_core_only
              the smoke model when it runs only as a stand-in for shared code
              (hipep_smoke, and no touched family's model is it): Test Windows
              HIPEP runs its core cases alone, leaving its variant cases to
-             the nightly. Empty otherwise
+             the nightly. Empty otherwise, and when the change touches the
+             oga-hipep backend's own code (GPU_BACKEND_CODE) or the tests of
+             the suites that job runs (gpu_suite_test): then every case
   source     true when the models-from-source and model-extension builds and
              their tests can see the change (SOURCE_BUILD and the src/include
              headers source_build_headers finds): the Gemma4e engine compiled
@@ -207,15 +212,23 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              source or anything else but the dev-kit CI and shipped kernels
              (which are only rebuilt to compare). Which kernels are staged
              the kernel build decides (the models whose kernel source or
-             assignment changed). The product builds then wait for the
-             dev-kit builds; the Linux and Windows, XRT and HRX portable
-             packages build even when run_tests is false (suites "none")
-             and their test jobs run the union of the product's selection
-             and the staged files' (devkit_stage.py). After a swap commit
-             (the newest commit carrying the Devkit-Swap-Run trailer), false
-             unless the files changed since it would stage something by
-             themselves (after_swap): a review fix or a merge of main then
-             tests the committed binaries instead of rebuilding them
+             assignment changed). The product builds then wait for
+             devkit-engines when devkit_families is set and for
+             devkit-xclbins (a canary or compare-only kernel build beside
+             engines that stage included: this output does not tell it
+             from a staged one). The engine build of a run with no
+             devkit_families, and every dev-kit build of a run where this
+             is false, is a -check caller's (devkit-engines-check,
+             devkit-xclbins-check), which they do not wait for. The Linux
+             and Windows, XRT and HRX portable packages build even when
+             run_tests is false (suites "none") and their test jobs run
+             the union of the product's selection and the staged files'
+             (devkit_stage.py).
+             After a swap commit (the newest commit carrying the
+             Devkit-Swap-Run trailer), false unless the files changed since
+             it would stage something by themselves (after_swap): a review
+             fix or a merge of main then tests the committed binaries
+             instead of rebuilding them
   devkit_bench
              true when the dev-kit perf and accuracy benches
              (devkit-bench.yml, which Build and Test's devkit-bench job
@@ -271,7 +284,7 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
   deb        true when a pull request's (or a merge queue entry's) run
              builds the Ubuntu 24.04 .debs:
              a changed file is a .deb input (DEB_INPUTS: debian/, the
-             licence texts the .deb ships, the package check, the Linux
+             third-party notices the .deb ships, the package check, the Linux
              build that makes it, src/CMakeLists.txt, CMakePresets.json and
              src/cmake/, whose non-portable branches only the .deb
              configures), or the changed files are unknown or none
@@ -282,7 +295,7 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
   msi        true when a pull request's run gives its MSI the hosted MSI
              smoke test (build-and-test.yml msi-smoke): a changed file is an
              MSI input (MSI_INPUTS: src/wix/, the src/inno files
-             get_files.bat copies, the licence texts, the MSI and Windows
+             get_files.bat copies, the third-party notices, the MSI and Windows
              build workflows and actions, msi_smoke.py), or the changed
              files are unknown or none. Every other run smoke-tests the MSI
              it builds whatever changed; a verified swap commit builds none
@@ -353,8 +366,8 @@ SWAP_TRAILER = "Devkit-Swap-Run"
 # drift" step warns (test_select.py decides a path both ways).
 
 # Files that are never built, packaged or read by a test. A change made only
-# of these skips the NPU tests. LICENSE_*.txt and THIRD_PARTY_NOTICES.txt are
-# not here: the packages ship them.
+# of these skips the NPU tests. THIRD_PARTY_NOTICES.txt is not here: the
+# packages ship it.
 NON_CODE = re.compile(
     r"^(docs/"
     r"|assets/"                 # README images and the like, at the repo root
@@ -611,8 +624,10 @@ STEP_ALIAS = re.compile(r"^(\s*)- \*([A-Za-z0-9_-]+)\s*(#.*)?$")
 
 
 def step_anchors(text: str) -> dict:
-    """Each `- &name` step anchor of a workflow -> the step's lines (the
-    anchor line without its `&name`, then every deeper-indented line)."""
+    """Each `- &name` step anchor of a workflow -> [(line index, the step's
+    lines)], in file order, one per definition (a name may be defined again):
+    the anchor line without its `&name`, then every line up to the next one
+    at or above its indent that is not a comment."""
     lines = text.splitlines()
     out: dict = {}
     for i, line in enumerate(lines):
@@ -622,29 +637,32 @@ def step_anchors(text: str) -> dict:
         indent = len(m.group(1))
         block = [f"{m.group(1)}-"]
         for nxt in lines[i + 1:]:
-            if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent:
+            stripped = nxt.strip()
+            if stripped and not stripped.startswith("#") and len(nxt) - len(nxt.lstrip()) <= indent:
                 break
             block.append(nxt)
-        out[m.group(2)] = block
+        out.setdefault(m.group(2), []).append((i, block))
     return out
 
 
 def hipep_bat_view(text: str) -> dict:
     """build-and-test.yml as Test Windows HIPEP sees it: None -> the lines
     outside jobs:, and each HIPEP_BAT_JOBS job -> its lines, a `- *name` step
-    alias replaced by the anchored step, every line rstripped, comment and
-    blank lines left out. UnknownWorkflowShape as workflow_job_of_lines, and
-    when one of those jobs uses any other alias or an unknown anchor."""
+    alias replaced by the step its name last anchored above it (as YAML binds
+    it), every line rstripped, comment and blank lines left out.
+    UnknownWorkflowShape as workflow_job_of_lines, and when one of those jobs
+    uses any other alias or one no anchor above it defines."""
     anchors = step_anchors(text)
     view: dict = {}
-    for line, job in zip(text.splitlines(), workflow_job_of_lines(text)):
+    for i, (line, job) in enumerate(zip(text.splitlines(), workflow_job_of_lines(text))):
         if job is not None and job not in HIPEP_BAT_JOBS:
             continue
         expanded = [line]
         if job is not None:
             alias = STEP_ALIAS.match(line)
-            if alias and alias.group(2) in anchors:
-                expanded = anchors[alias.group(2)]
+            above = [block for at, block in anchors.get(alias.group(2), ()) if at < i] if alias else []
+            if above:
+                expanded = above[-1]
             elif alias or YAML_ALIAS.search(line):
                 raise UnknownWorkflowShape(f"job {job} uses an alias this view cannot resolve")
         for each in expanded:
@@ -743,7 +761,7 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/script/npu_test/assets/(test_audio\.mp3|test_image2\.jpg)$"
     r"|\.github/script/assets/d3_goldens_flash\.jsonl$"
     r"|src/(home_install\.sh|update_qwen35\.sh|WinSetup\.ps1|CMakeSettings\.json)$"
-    r"|src/inno/(flm\.iss|terms\.txt)$"
+    r"|src/inno/flm\.iss$"
     r"|src/tests/"
     r"|src/test/(?!(" + "|".join(re.escape(d) for d in NPU_TEST_INPUTS) + r")))")
 
@@ -753,17 +771,17 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
 # MSI installers (debian/, src/wix/, the src/inno files src/wix/get_files.bat
 # copies) have install tests of their own, on the weekly run and a release
 # when FLM_INSTALL_TESTS is set, and every MSI a run builds gets the hosted
-# MSI smoke test (msi_smoke.py); the licence texts ship beside the binary.
+# MSI smoke test (msi_smoke.py); the third-party notices ship beside the binary.
 BUILD_ONLY = re.compile(
     r"^(debian/"
     r"|src/wix/"
-    r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
-    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|src/inno/(get_files\.bat|logo\.ico)$"
+    r"|THIRD_PARTY_NOTICES\.txt$"
     r"|\.github/actions/(win-msi|remove-package)/"
     r"|\.github/script/ci/(check_no_copyleft_libs\.sh|msi_smoke\.py)$)")
 
 # What a .deb is built from beyond the source every package compiles: its
-# packaging (debian/), the licence texts it ships, the check it must pass,
+# packaging (debian/), the third-party notices it ships, the check it must pass,
 # the Linux build that makes it, and the CMake files whose non-portable
 # branches (the linux-default preset, if(NOT FLM_PORTABLE_BUILD) link and
 # install rules) only the .deb configures. A pull request builds the Ubuntu
@@ -775,21 +793,21 @@ DEB_INPUTS = re.compile(
     r"|src/CMakeLists\.txt$"
     r"|src/CMakePresets\.json$"
     r"|src/cmake/"
-    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|THIRD_PARTY_NOTICES\.txt$"
     r"|\.github/script/ci/check_no_copyleft_libs\.sh$"
     r"|\.github/workflows/lin-build\.yml$"
     r"|\.github/actions/lin-build/)")
 
 # What the MSI is made from beyond the binaries every Windows package ships:
 # the WiX source, the src/inno files src/wix/get_files.bat copies, the
-# licence texts, the Windows build that packs it, the actions that build and
+# third-party notices, the Windows build that packs it, the actions that build and
 # remove it and the smoke test itself. A pull request smoke-tests its MSI on
 # a hosted runner (msi-smoke) only when one of these changed (msi); pushes,
 # the nightly, the weekly run, dispatches and a release always do.
 MSI_INPUTS = re.compile(
     r"^(src/wix/"
-    r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
-    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|src/inno/(get_files\.bat|logo\.ico)$"
+    r"|THIRD_PARTY_NOTICES\.txt$"
     r"|\.github/workflows/win-build\.yml$"
     r"|\.github/actions/(win-build|win-msi|sign-msi|remove-package)/"
     r"|\.github/script/ci/(test_)?msi_smoke\.py$)")
@@ -1059,6 +1077,7 @@ ENGINES = {
     ("gemma4e_dflash",):                     ("gemma4e-dflash",),
     ("gemma4e_dflash_flash",):               ("gemma4e-dflash-flash",),
     ("gemma4_12b",):                         ("gemma4-12b",),
+    ("gemma4_moe",):                         ("gemma4-moe",),
     ("hunyuan",):                            ("hunyuan",),
     ("hy_mem", "hy_memory"):                 ("hy-memory",),
     # inkling-2-dflash2 is the same engine and frontend with a draft package.
@@ -1107,8 +1126,10 @@ CORE_FAMILIES = {
 # qwen3_rerank engine's; modeling_lfm3 serves lfm3 and lfm3-dspark
 # (builtin_frontends.cpp) but not d1, which the lfm3 engine library also
 # serves: d1 loads through AutoDecisionModel/d1_decision_model.cpp and d1_npu,
-# never through LFM3.
+# never through LFM3. modeling_gemma4e[_image|_audio] is the base of every
+# Gemma4e wrapper, Gemma4_Moe (gemma4-moe, its own engine) included.
 FRONTEND_FAMILIES = {
+    "gemma4e": ("gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash", "gemma4-moe"),
     "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
     "qwen3_reranker": ("qwen3-reranker",),
     "lfm3": ("lfm3", "lfm3-dspark"),
@@ -1179,6 +1200,8 @@ SUBSYSTEMS = (
 # shapes that job.
 GPU_ONLY = re.compile(r"^(src/(common|include)/oga/"
                       r"|\.github/(hipep-machines\.json|script/ci/hipep_machines\.py)$)")
+# The backend's own code, not the machine matrix (GPU_ONLY's other files).
+GPU_BACKEND_CODE = re.compile(r"^src/(common|include)/oga/")
 GPU_SUFFIX = "-oga-hipep"
 # An entry's "backend" key (flm::backend::kBackendKey), when present, overrides
 # the suffix rule; GPU_BACKEND is the oga-hipep backend's id.
@@ -1217,10 +1240,15 @@ GPU_ONLY_SUITES = {"shutdown"}
 # cached on the npu-runners) has tools, reasoning, the thinking switch and
 # pictures, so it reaches the oga branches of the shared code (the server's,
 # builtin_backends' chat batch); standing in for shared code it runs its
-# core cases alone (hipep_core_only), about 3 min. The whole GPU panel
+# core cases alone (hipep_core_only), about 3 min, but every case for the
+# backend's own code (GPU_BACKEND_CODE) and its suites' tests
+# (gpu_suite_test). Of two smallest models of a family the one with more
+# features is the pick (gpu_features). The whole GPU panel
 # (npu_test plan.py PR_GPU) and the full tier are the nightly's, and a
-# change whose files are unknown (a release's tag, a new branch) still runs
-# the panel: a fault that shows on one large model only is found there.
+# change whose reach is not known file by file still runs the panel (files
+# unknown or none, as a release's tag; a catalog that cannot be compared or
+# whose fields every entry reads: hipep_full): a fault that shows on one
+# large model only is found there.
 HIPEP_SMOKE_MODEL = "minicpm-v-4.7-oga-hipep:1b"
 HIPEP_SHARED = re.compile(
     r"^(src/server/"
@@ -1243,9 +1271,11 @@ HIPEP_SHARED = re.compile(
     r"|\.github/script/ci/setup_windows_deps\.ps1$"
     r"|\.github/windows-deps/)")
 
-# The extension bundle's own sources: Test Windows HIPEP never builds or loads
-# it, so they run chat (and the extension jobs) without HIPEP.
-EXTENSION_TESTS = re.compile(r"^src/test/model_extension_(gemma4e|consumer)/")
+# The extension bundle's own sources, its manifest schema and its CMake
+# package files: Test Windows HIPEP never builds or loads the bundle, so they
+# run chat (and the extension jobs) without HIPEP.
+EXTENSION_TESTS = re.compile(r"^src/(test/model_extension_(gemma4e|consumer)/|schemas/"
+                             r"|cmake/FastFlowLMModelExtension)")
 
 # What the models-from-source and model-extension jobs (build-*-source,
 # build-*-extension-*, test-*-source, test-*-extension-*) build or load that
@@ -1409,6 +1439,18 @@ TEST_SCOPES = (
     (r"src/test/model_extension_(gemma4e|consumer)/"
      r"|src/schemas/|src/cmake/FastFlowLMModelExtension[^/]*\.cmake(\.in)?$", {"chat"}),
 )
+
+
+def gpu_suite_test(path: str) -> bool:
+    """Whether path tests a suite Test Windows HIPEP runs (TEST_SCOPES,
+    GPU_SUITES; not the model-extension tests): the smoke model then runs
+    every case (hipep_core_only). ci_select.py asks it too."""
+    for pattern, names in TEST_SCOPES:
+        m = re.match(pattern, path)
+        if m:
+            scope = names if names is not None else {m.group(1)}
+            return bool(scope & GPU_SUITES) and not EXTENSION_TESTS.match(path)
+    return False
 
 
 # Catalog labels ("label") that mark a model no chat suite tests, and the suite
@@ -1736,6 +1778,11 @@ class Decision:
     # Each family with an oga-hipep entry -> its smallest one, by catalog
     # size (gpu_smallest_models; the head catalog): what hipep_smoke adds.
     gpu_smallest: dict = field(default_factory=dict)
+    # A changed file is the oga-hipep backend's own code (GPU_BACKEND_CODE),
+    # or a test of a suite Test Windows HIPEP runs (gpu_suite_test): the
+    # smoke model then runs every case (hipep_core_only).
+    gpu_backend_code: bool = False
+    gpu_suite_change: bool = False
     # Dev-kit areas (DEVKIT_AREAS) a changed flm-dev-kit/ file needs.
     devkit_areas: set = field(default_factory=set)
     # The areas something other than the dev-kit CI or a shipped kernel
@@ -1959,15 +2006,21 @@ class Decision:
         models = [HIPEP_SMOKE_MODEL]
         for family in sorted(self.hipep_families()):
             pick = self.gpu_smallest.get(family)
-            if pick and pick not in models:
+            # A pick with new weights is required (hipep_models) on the kinds
+            # that take them, not pulled again on the shared runners.
+            if pick and pick not in models and pick not in self.gpu_models:
                 models.append(pick)
         return ",".join(models)
 
     def hipep_core_only(self) -> str:
         """hipep_core_only (see the docstring): the smoke model when it stands
-        in for shared code alone, not for a touched family (that family's
-        smallest model would be it)."""
-        if not self.hipep_smoke():
+        in for shared code alone: not for a touched family (that family's
+        smallest model would be it), a model with new weights, the
+        oga-hipep backend itself (gpu_backend_code), whose variant cases
+        (test_connections' cancel paths) run on no other model, or the
+        tests of its suites (gpu_suite_change): the pull request that
+        changes a case runs it."""
+        if not self.hipep_smoke() or self.gpu_backend_code or self.gpu_suite_change:
             return ""
         touched = {self.gpu_smallest.get(family) for family in self.hipep_families()}
         return "" if HIPEP_SMOKE_MODEL in touched | set(self.gpu_models) else HIPEP_SMOKE_MODEL
@@ -2201,20 +2254,41 @@ def gpu_families(catalog: dict[str, dict]) -> Optional[set]:
     return {family_of(e) for mid, e in catalog.items() if runs_on_gpu(mid, e)} - {""}
 
 
+# The catalog flags that turn on a frontend path the smoke test should reach:
+# of two entries of one size, the one with more of them is the family's pick
+# (gpu_smallest_models), so a tie does not drop, say, tool calling. Top-level
+# true fields (tools, positional_tool_results, vlm), the "reasoning" label,
+# and details.think, where model_list.json keeps each.
+GPU_FEATURE_KEYS = ("tools", "positional_tool_results", "vlm")
+
+
+def gpu_features(entry: dict) -> int:
+    """How many features an oga-hipep catalog entry turns on: each
+    GPU_FEATURE_KEYS flag, and reasoning once, whether the "reasoning" label
+    or details.think says so (most reasoning entries carry both)."""
+    labels = entry.get("label") if isinstance(entry.get("label"), list) else []
+    details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
+    return (sum(1 for k in GPU_FEATURE_KEYS if entry.get(k) is True)
+            + ("reasoning" in labels or details.get("think") is True))
+
+
 def gpu_smallest_models(catalog: dict[str, dict]) -> dict:
     """Each family with an oga-hipep entry -> its smallest one, by catalog
-    size (a missing size counts as 0), then id: the model hipep_smoke adds
-    for a touched family. ci_select.py calls it too."""
+    size (a missing size counts as 0), then the most features
+    (gpu_features), then id: the model hipep_smoke adds for a touched
+    family. ci_select.py calls it too."""
     best: dict = {}
     for mid, entry in (catalog or {}).items():
         family = family_of(entry)
         if not family or not runs_on_gpu(mid, entry):
             continue
         size = entry.get("size")
-        key = (float(size) if isinstance(size, (int, float)) and not isinstance(size, bool) else 0.0, mid)
+        features = gpu_features(entry)
+        key = (float(size) if isinstance(size, (int, float)) and not isinstance(size, bool) else 0.0,
+               -features, mid)
         if family not in best or key < best[family]:
             best[family] = key
-    return {family: key[1] for family, key in best.items()}
+    return {family: key[2] for family, key in best.items()}
 
 
 def gpu_path_hit(path: str, hit: tuple, gpu_fams: Optional[set]) -> set:
@@ -2966,6 +3040,8 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
     if gpu_code:
         more = f" and {len(gpu_code) - 1} more" if len(gpu_code) > 1 else ""
         d.reach_hipep(f"{gpu_code[0]}{more}: oga-hipep backend, which Test Windows HIPEP tests")
+    d.gpu_backend_code = any(GPU_BACKEND_CODE.match(f) for f in code)
+    d.gpu_suite_change = any(gpu_suite_test(f) for f in code)
     shared_gpu = [f for f in code if HIPEP_SHARED.match(f)]
     if BUILD_AND_TEST in code:
         why = bat_hipep_change(git)

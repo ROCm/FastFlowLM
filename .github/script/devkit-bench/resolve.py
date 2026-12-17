@@ -322,13 +322,22 @@ def write_plan(*, head_sha: str, package_sha: str, builds: dict, engines: str, f
     return out
 
 
+# The callers of devkit-engines.yml in a pull request's Build and Test run:
+# devkit-engines when the run stages engines, devkit-engines-check when it
+# builds them only to exercise them (build-and-test.yml). At most one runs;
+# a dispatch re-bench reads whichever did, as it read devkit-engines before
+# the two were split.
+ENGINE_CALLERS = ("devkit-engines", "devkit-engines-check")
+
+
 def engines_result(jobs: list[dict]) -> str:
-    """devkit-engines' result in a Build and Test run, from its jobs (the
-    caller job "devkit-engines" when skipped, the called workflow's
-    "devkit-engines / ..." jobs when it ran): skipped, success, or failure
-    (any of them failed, was cancelled or did not finish)."""
+    """The pull request engine build's result in a Build and Test run, from
+    its jobs (a caller job, "devkit-engines" or "devkit-engines-check", when
+    skipped, the called workflow's "<caller> / ..." jobs when it ran):
+    skipped, success, or failure (any of them failed, was cancelled or did
+    not finish)."""
     mine = [j for j in jobs if isinstance(j, dict) and isinstance(j.get("name"), str)
-            and (j["name"] == "devkit-engines" or j["name"].startswith("devkit-engines / "))]
+            and any(j["name"] == c or j["name"].startswith(f"{c} / ") for c in ENGINE_CALLERS)]
     if all(j.get("conclusion") == "skipped" for j in mine):
         return "skipped"
     if all(j.get("conclusion") in ("success", "skipped") for j in mine):
@@ -337,16 +346,17 @@ def engines_result(jobs: list[dict]) -> str:
 
 
 def engines_built(jobs: list[dict]) -> Optional[set]:
-    """The runtimes (PACKAGES keys) whose devkit-engines job ran in a Build
-    and Test run: "devkit-engines / lin-xrt", ".. / win-hrx" and so on, not
-    skipped. A runtime devkit-engines was not asked for (devkit_runtimes:
-    an HRX pin change builds no XRT engine) has its job skipped or, a
-    Windows matrix leg, none."""
+    """The runtimes (PACKAGES keys) whose engine job ran in a Build and Test
+    run: "devkit-engines / lin-xrt", ".. / win-hrx" and so on (or the same
+    under devkit-engines-check, ENGINE_CALLERS), not skipped. A runtime the
+    build was not asked for (devkit_runtimes: an HRX pin change builds no
+    XRT engine) has its job skipped or, a Windows matrix leg, none."""
     names = {j["name"]: j.get("conclusion") for j in jobs
              if isinstance(j, dict) and isinstance(j.get("name"), str)}
-    if not any(f"devkit-engines / {k}" in names for k in PACKAGES):
+    if not any(f"{c} / {k}" in names for c in ENGINE_CALLERS for k in PACKAGES):
         return None  # no per-runtime engine job listed: every runtime, as before
-    return {k for k in PACKAGES if names.get(f"devkit-engines / {k}") not in (None, "skipped")}
+    return {k for k in PACKAGES
+            if any(names.get(f"{c} / {k}") not in (None, "skipped") for c in ENGINE_CALLERS)}
 
 
 def plan_from_artifacts(index: dict, head_sha: str, engines: str, built: Optional[set] = None) -> dict:
