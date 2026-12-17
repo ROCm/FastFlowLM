@@ -173,6 +173,8 @@ docs_nav:
         url: "/docs/models/embeddinggemma2/"
       - label: Inkling
         url: "/docs/models/inkling/"
+      - label: Bonsai
+        url: "/docs/models/bonsai/"
   - label: Benchmarks
     children:
       - label: Overview
@@ -241,3 +243,5 @@ docs_nav:
         url: "/docs/benchmarks/embed-gemma2_results/"
       - label: Inkling
         url: "/docs/benchmarks/inkling_results/"
+      - label: Bonsai
+        url: "/docs/benchmarks/bonsai_results/"
