@@ -353,7 +353,8 @@ void FrontendDeleter::operator()(AutoModel* frontend) noexcept {
 }
 
 bool is_reserved_builtin_family(std::string_view family) {
-    return flm::is_whisper_family(family) || family == "embed-gemma" || family == "d3" || family == "d1";
+    return flm::is_whisper_family(family) || family == "embed-gemma" || family == "embed-gemma2" || family == "d3" ||
+           family == "d1";
 }
 
 bool builtin_frontend_requires_builtin_engine(std::string_view family) {

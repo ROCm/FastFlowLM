@@ -73,6 +73,38 @@
         "xclbins-Embedding_Gemma_mv"
       ]
     },
+    "Embedding_Gemma2/attention_global_mqa": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Embedding_Gemma2_attention_global_mqa"
+      ]
+    },
+    "Embedding_Gemma2/attention_sliding_chunked": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Embedding_Gemma2_attention_sliding_chunked"
+      ]
+    },
+    "Embedding_Gemma2/attention_vision": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Embedding_Gemma2_attention_vision"
+      ]
+    },
+    "Embedding_Gemma2/eg2_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Embedding_Gemma2_eg2_switches"
+      ]
+    },
+    "Embedding_Gemma2/mm_eg2": {
+      "model_types": [
+        "TEXT_W16_GEGLU"
+      ],
+      "artifacts": [
+        "xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU"
+      ]
+    },
     "GPTOSS/gpt_dequant_mxfp4_npu_bin": {
       "model_types": [],
       "artifacts": [
@@ -1007,6 +1039,18 @@
       "model_types": [],
       "artifacts": [
         "xclbins-Qwen4_verify_layer"
+      ]
+    },
+    "Qwen4/vision_attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_vision_attention"
+      ]
+    },
+    "Qwen4/vision_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Qwen4_vision_switches"
       ]
     },
     "SMOLVLA/expert": {

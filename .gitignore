@@ -8,6 +8,10 @@ _site
 *.csv
 .claude/
 
+# `flm bench` results of the oga-hipep models (.github/script/npu_test/bench.py);
+# CI keeps them as the hipep-bench-<label> artifact
+hipep-bench-results/
+
 # CI compiler and download caches (actions/cache restores them here)
 .ci-cache/
 

@@ -394,9 +394,10 @@ Points that are easy to get wrong:
   it found nothing, `flm run` says the tag is not found, and `flm --help` still
   works. A build that aborted here could not even tell you why.
 
-**[`model_info.json`](../../model_info.json)** — one record per file, with `size`
-and `sha256`. The downloader refuses anything it cannot match
-([`model_downloader.cpp`](../../pull/model_downloader.cpp)).
+**[`model_info.json`](../../model_info.json)** — one record per file in the
+entry's `files`, with `size` and `sha256`, and none for any other file (the
+model card, `LICENSE`): nothing reads those. The downloader refuses anything it
+cannot match ([`model_downloader.cpp`](../../pull/model_downloader.cpp)).
 
 ---
 
@@ -463,6 +464,7 @@ Check, in order:
 - [ ] `BackendTraits` is `inline` in the header
 - [ ] registered in `builtin_backends.cpp` under `#if defined(FLM_ENABLE_CORE)`
 - [ ] no `#if FLM_ENABLE_CORE` anywhere in the frontend
-- [ ] `model_list.json` and `model_info.json` agree, the corelib family is
+- [ ] `model_list.json` and `model_info.json` agree (a record for each file
+      in `files`, and no other), the corelib family is
       named `-core` and its `supported_platforms` says `npu3`
 - [ ] frozen headers: no layout or virtual changes

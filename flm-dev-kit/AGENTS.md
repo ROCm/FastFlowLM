@@ -247,8 +247,10 @@ committed only by the swap:
 1. Add the dev-kit source: the engine under `FLM_DLL/detail/<engine>/` (or the model in an existing
    engine), its kernels under `FLM_Xclbin/`, and their entries in `FLM_DLL/engines.json`,
    `FLM_Xclbin/kernel_assignment.json` and `.md`, `build_units.json` and the RTP lock as needed.
-2. Add the product side: the catalog entry in `../src/model_list.json` (and `model_info.json`), the
-   frontend, the engine's line in `FLM_ENGINE_LINK_LIBS` (`../src/CMakeLists.txt`), and the engine
+2. Add the product side: the catalog entry in `../src/model_list.json` (and its records in
+   `model_info.json`: one for each file in its `files` and none for any other file, such as the
+   model card `README.md` or `LICENSE`; `../src/create_new_model.md` step 7), the frontend, the
+   engine's line in `FLM_ENGINE_LINK_LIBS` (`../src/CMakeLists.txt`), and the engine
    table in `../.github/script/ci/changes.py`. Do not add anything under `../src/lib/` or
    `../src/xclbins/`, and do not change the NPU test harness (`../.github/script/npu_test/`) in this
    pull request: it is swap CI (above). A new family needs no `plan.py` entry (the pr tier then

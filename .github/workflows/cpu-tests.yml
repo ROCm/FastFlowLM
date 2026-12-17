@@ -579,6 +579,22 @@ jobs:
           ctest --test-dir build-raw-rgb8 --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  # EmbeddingGemma 2 requests (src/common/AutoEmbeddingModel/modeling_embedding_gemma2.cpp): task prefixes, the
+  # 8192-token limit, interleaved image and audio parts, the processor's image and audio sizes and the spans the
+  # engine receives, against a stand-in engine. CPU only, no NPU.
+  embedding-gemma2-request:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the EmbeddingGemma 2 request test
+        run: |
+          cmake -S src/test/embedding_gemma2_request -B build-eg2-request -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-eg2-request -j"$(nproc)"
+          ctest --test-dir build-eg2-request --output-on-failure
+
   # Model extensions (src/common/AutoModel/model_extension_*, model_frontend.cpp, model_backend.cpp): the
   # stable C ABI, manifest and catalog-overlay checks and registry rules, against fake extensions and stub
   # runtimes, for each NPU runtime. CPU only, no NPU.

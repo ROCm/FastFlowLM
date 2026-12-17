@@ -20,9 +20,10 @@ inputs:
       of the checkout's, relative to the workspace. Every DLL the installer
       takes from src\lib and src\lib\xrt is replaced by the package's copy,
       which must be there. release.yml passes its signed package, so the MSI
-      carries signed DLLs. Left empty, the checkout's DLLs are shipped (a pull
-      request's staged dev-kit files are not in the checkout here, kernels
-      included, so its MSI keeps the checkout's matching DLLs and kernels).
+      carries signed DLLs. Left empty, the checkout's DLLs are shipped: in a
+      pull request with staged dev-kit files, win-build.yml copies them over
+      the checkout first (devkit-stage-apply), so its MSI ships the staged
+      engines and kernels, as its portable package does.
     default: ''
 
 outputs:

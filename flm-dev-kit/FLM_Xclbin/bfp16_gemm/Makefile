@@ -20,6 +20,11 @@ KERNEL_ARGS += -DGEMM_GLU=1
 PEANO_KARGS := -mllvm -aie-postpipeliner-maxii=140
 IRON_ARGS += --glu
 endif
+# GELUX=1 (with GLU=1): act 4, GELU to bfp16 in the next product's x layout (Qwen4/vision_switches)
+GELUX ?= 0
+ifeq ($(GELUX),1)
+KERNEL_ARGS += -DGEMM_GELU_X=1
+endif
 
 ITERATION ?= 1
 
