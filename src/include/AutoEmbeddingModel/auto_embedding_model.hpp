@@ -59,7 +59,10 @@ protected:
 	std::unique_ptr<LM_Config> lm_config = nullptr;
 
 
-	void _shared_load_model(std::string model_path, json model_info, bool enable_preemption = false);
+	/// \brief builds the frontend's engine once the config and the NPU manager exist (empty: the Gemma embedding engine)
+	using EngineFactory = std::function<std::unique_ptr<embedding_model>(LM_Config&, npu_xclbin_manager*)>;
+	void _shared_load_model(std::string model_path, json model_info, bool enable_preemption = false,
+	                        const EngineFactory& make_engine = {});
 	nlohmann::json _shared_setup_tokenizer(std::string model_path);
 
 	buffer<bf16> _shared_embed(std::vector<int>& tokens);

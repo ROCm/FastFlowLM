@@ -81,6 +81,11 @@ extern "C" {
                     rtp_i + RTP_DQ_K_DIV_K, rtp_i + RTP_DQ_ACT, rtp_i + RTP_DQX_RING);
 #endif
             }
+        } else if (op == OP_SX) {
+            // the y chunk ring's DMA chain starts again at its first BD after a switch
+            if (switched) rtp_v[RTP_SX_RING] = 0;
+            for (int c = 0; c < calls; c++)
+                dq::sx::sx_body<DQ_EVEN != 0>(at_byte<uint8>(arena, 0), at_byte<uint8>(other, 0), rtp_i);
         }
     }
 }

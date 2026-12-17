@@ -359,10 +359,13 @@ class ApiCaseSelection(unittest.TestCase):
                 self.assertEqual(sel.args()[sel.args().index("--tier") + 1], "core,variant")
 
     def test_windows_xrt_always_adds_os_cases_and_hrx_runtime_cases(self) -> None:
-        self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).sensitive, ["os"])
-        self.assertEqual(api.case_selection(_ctx(label="linux-hrx-portable")).sensitive, ["runtime"])
-        self.assertIsNone(api.case_selection(_ctx(label="linux-xrt-portable")).sensitive)
-        self.assertIsNone(api.case_selection(_ctx(label="windows-hrx")).sensitive)
+        # A portable test job's chat part (<label>-chat) selects as the job does.
+        for part in ("", "-chat"):
+            with self.subTest(part=part):
+                self.assertEqual(api.case_selection(_ctx(label=f"windows-xrt{part}")).sensitive, ["os"])
+                self.assertEqual(api.case_selection(_ctx(label=f"linux-hrx-portable{part}")).sensitive, ["runtime"])
+                self.assertIsNone(api.case_selection(_ctx(label=f"linux-xrt-portable{part}")).sensitive)
+                self.assertIsNone(api.case_selection(_ctx(label=f"windows-hrx{part}")).sensitive)
         # Not behind CI_MQ_LIVE: the os cases stay on win-xrt either way.
         with mock.patch.dict(os.environ, {"CI_MQ_LIVE": "true"}):
             sel = api.case_selection(_ctx(label="windows-xrt"))
@@ -379,6 +382,42 @@ class ApiCaseSelection(unittest.TestCase):
         for value in ("false", "", "on"):
             with self.subTest(value=value), mock.patch.dict(os.environ, {"CI_MQ_LIVE": value}):
                 self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).tiers, ["core", "variant"])
+
+    def test_a_core_only_model_runs_its_core_cases(self) -> None:
+        """--core-only-models: Test Windows HIPEP's smoke model, standing in
+        for shared code, leaves its variant cases to the nightly; a touched
+        family's model in the same run keeps them."""
+        ctx = _ctx(label="windows-hipep-npu-runners", primary=True, core_only_models={"smoke:1b"})
+        self.assertEqual(api.case_selection(ctx, "smoke:1b").args(), ["--tier", "core"])
+        self.assertEqual(api.case_selection(ctx, "family:9b").tiers, ["core", "variant"])
+        # A changed API module still runs in full on it, and a required model every case.
+        ctx = _ctx(label="windows-hipep-npu-runners", primary=True, core_only_models={"smoke:1b"},
+                   api_modules=["test_errors"])
+        self.assertEqual(api.case_selection(ctx, "smoke:1b").args(), ["--tier", "core", "--all-tiers", "test_errors"])
+        ctx = _ctx(label="windows-hipep-npu-runners", core_only_models={"smoke:1b"}, added=lambda m: True)
+        self.assertIsNone(api.case_selection(ctx, "smoke:1b").tiers)
+
+    def test_a_capped_pick_runs_the_shape_and_changed_modules_only(self) -> None:
+        """A broad change's capped pick (plan.api_capped) runs only the
+        response shape module and the changed modules, and no usage script;
+        the other models of the job keep the full selection."""
+        plan = SimpleNamespace(api_capped=lambda: {"fam:1b"})
+        ctx = _ctx(label="windows-xrt", plan=plan, api_modules=["test_aux_endpoints"])
+        sel = api.case_selection(ctx, "fam:1b")
+        self.assertEqual(sel.args(), ["--tier", "core,variant", "--sensitive", "os",
+                                      "--modules", "test_response_shape,test_aux_endpoints",
+                                      "--all-tiers", "test_aux_endpoints"])
+        self.assertFalse(sel.runs_usage("core"))
+        full = api.case_selection(ctx, "qwen3:0.6b")
+        self.assertIsNone(full.only_modules)
+        self.assertNotIn("--modules", full.args())
+        self.assertTrue(full.runs_usage("core"))
+        # A changed usage module still runs the usage script on a capped pick.
+        ctx = _ctx(plan=plan, api_modules=[api.USAGE_MODULE])
+        self.assertTrue(api.case_selection(ctx, "fam:1b").runs_usage("core"))
+        # A model the change adds runs every case, capped or not.
+        ctx = _ctx(plan=plan, added=lambda m: True)
+        self.assertIsNone(api.case_selection(ctx, "fam:1b").tiers)
 
     def test_hipep_keeps_variant_cases_once_the_merge_queue_is_live(self) -> None:
         """Windows HIPEP is the only job of its backend, so it is that backend's
@@ -649,7 +688,7 @@ class ApiCaseSelection(unittest.TestCase):
         every = api.list_cases(run_all, [])
         self.assertGreater(len(every), 200)
         manual = {n for n, t in every.items() if t == "manual"}
-        self.assertEqual(len(manual), 14)
+        self.assertEqual(len(manual), 15)
         for ctx, left_out in (
             # The nightly leaves out the manual cases only.
             (_ctx(tier="full", deselected=[]), manual),
@@ -698,6 +737,35 @@ class ApiCaseSelection(unittest.TestCase):
         # The same case name in two suites is two cases.
         report["deselected"] = [row("c", "full"), {**row("c", "full"), "suite": "chat"}]
         self.assertIn(" 2 cases left to another tier (results.json", harness.render_markdown(report))
+
+    def test_a_capped_pick_reports_its_left_out_cases_as_capped(self) -> None:
+        """A broad change's capped pick lists the cases of the modules it does
+        not run with CAPPED_WHY, not their tier's, and the summary counts the
+        capped models apart from the tier deselections."""
+        from npu_test import harness
+        run_all = API_TESTS / "run_all.py"
+        every = api.list_cases(run_all, [])
+        ctx = _ctx(label="windows-xrt", deselected=[], plan=SimpleNamespace(api_capped=lambda: {"m:1b"}),
+                   api_modules=["test_aux_endpoints"])
+        sel = api.case_selection(ctx, "m:1b")
+        picked = api.list_cases(run_all, sel.args())
+        self.assertTrue(picked)
+        self.assertTrue(all(n.split(".")[0] in ("test_response_shape", "test_aux_endpoints") for n in picked))
+        run_modules = set(sel.only_modules) | set(sel.modules)
+        api.deselect(ctx, "m:1b", every, picked, run_modules)
+        for d in ctx.deselected:
+            module = d["case"].split(".")[0]
+            if d["tier"] == "manual":
+                self.assertEqual(d["why"], api.MANUAL_WHY)
+            elif module in run_modules:
+                self.assertEqual(d["why"], f"{d['tier']} tier")
+            else:
+                self.assertEqual(d["why"], api.CAPPED_WHY)
+        self.assertTrue(any(d["why"] == api.CAPPED_WHY for d in ctx.deselected))
+        report = {"label": "l", "tier": "pr", "flm_version": "v", "suites": ["api"], "seconds": 60,
+                  "counts": {"pass": 1, "fail": 0, "warn": 0, "skip": 0}, "results": [],
+                  "deselected": ctx.deselected}
+        self.assertIn("api capped on 1 models of a broad change", harness.render_markdown(report))
 
     def test_the_nightly_measures_device_load_on_windows_xrt_and_hipep(self) -> None:
         """The #1160 guard (test_device_load.activity_belongs_to_the_serving_process)
@@ -757,7 +825,10 @@ class ApiModulesPlumbing(unittest.TestCase):
             start = workflow.index(f"          label: {label}\n")
             return workflow[start:workflow.index("\n\n", start)]
         # Every job whose suites can include api; the HRX packages' hrx-suites never do.
-        for label in ("linux-xrt-portable", "windows-xrt", "windows-hipep-${{ matrix.id }}"):
+        # A portable test job's label is its part's (the api suite runs in the rest part).
+        for label in ("${{ matrix.part == 'chat' && 'linux-xrt-portable-chat' || 'linux-xrt-portable' }}",
+                      "${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}",
+                      "windows-hipep-${{ matrix.id }}"):
             with self.subTest(label=label):
                 self.assertIn("api-modules: ${{ needs.changes.outputs.api-modules }}", with_block(label))
         self.assertEqual(workflow.count("api-modules: ${{ needs.changes.outputs.api-modules }}"), 3)
@@ -846,6 +917,7 @@ class ApiCaseTags(unittest.TestCase):
             "test_auto_model.pinned_named_promotion_vs_routed_deferred",
             "test_auto_model.disjoint_capabilities_return_404",
             "test_auto_model.q3_warm_r2t2_default_and_transcription",
+            "test_auto_model.tool_image_history_routing",
             # #1327's, which needs a warm qwen3.5 resident on an auto-model server.
             "test_auto_model.candidate_context_fit_tool_history",
         })

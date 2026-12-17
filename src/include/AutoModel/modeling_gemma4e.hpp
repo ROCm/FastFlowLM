@@ -87,6 +87,7 @@ private:
     bool enable_think = false;
     bool enable_tool = false;
     // the catalog entry's "vlm" and "asr": a text-only entry's engine has no vision or audio tower
+    bool native_tool_images = false;
     bool accepts_images = false;
     bool accepts_audio = false;
     void setup_tokenizer(std::string model_path);
@@ -168,6 +169,17 @@ protected:
 
     /// \brief the saved-state table of the engine behind this wrapper (nullptr: the context cache stays off)
     virtual const flm_state_api* engine_state_api() const;
+
+    /// \brief tokens at the end of the rendered prompt that insert() leaves out and generate() feeds itself
+    /// \note  0 here: the E2B/E4B template ends the prompt with the reply's header, which is how the next turn
+    ///        renders it, so the whole prompt is prefilled and saved. A template that closes the prompt with an
+    ///        empty thought channel (thinking off) overrides this, so that a prefix snapshot of the prompt is
+    ///        also a prefix of the next turn (Gemma4_Moe, as Gemma4_12B does).
+    virtual size_t _prompt_tail_trim(const chat_meta_info_t& meta_info, const std::vector<int>& tokens) {
+        (void)meta_info;
+        (void)tokens;
+        return 0;
+    }
 
     /// \brief the DFlash speculative decode loop (sample-and-compare, D11), shared by Gemma4e_DFlash and Gemma4e_DFlash_Flash.
     /// \tparam Engine gemma4e_dflash or gemma4e_dflash_flash (same speculation API, unrelated types)

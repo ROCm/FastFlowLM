@@ -42,6 +42,7 @@ void test_speech_to_text_models_are_left_out() {
     TEST_REQUIRE(models.is_audio_model_left_out("r2t2"));
     TEST_REQUIRE(models.is_audio_model_left_out("cohere-transcribe2:nano"));
     TEST_REQUIRE(models.is_audio_model_left_out("parakeet-tdt-v2:0.6b"));
+    TEST_REQUIRE(models.is_audio_model_left_out("parakeet-tdt-v3:0.6b"));
     TEST_REQUIRE(!models.is_audio_model_left_out("llama3.2:1b"));
     TEST_REQUIRE(models.is_model_supported("llama3.2:1b"));
     TEST_REQUIRE(models.is_model_supported("embed-gemma:300m"));

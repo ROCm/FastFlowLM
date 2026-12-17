@@ -65,7 +65,12 @@ KNOWN_DIFFERENCES = {
 # Tracked paths that may decide differently alone, and why: a rule added to
 # the manifest on purpose (changes.py is frozen), shown in the shadow
 # summary until the cutover. Each must still differ.
-PATH_DIFFERENCES: dict = {}
+PATH_DIFFERENCES: dict = {
+    ".github/script/npu_test/bench.py":
+        "the oga-hipep bench, which Test Windows HIPEP runs on the full tier only: no job of a pull request "
+        "runs it, so the manifest gives it the CI unit tests alone (ci/test_hipep_bench.py); changes.py, "
+        "frozen, takes it for the npu_test harness and runs every suite and Test Windows HIPEP",
+}
 
 SHADOW = ("the CI manifest .github/ci/manifest.yml (read by ci_select.py, which runs in shadow beside "
           "changes.py until the cutover; it fails closed, so every path needs a rule)")
@@ -179,6 +184,7 @@ class Coverage(unittest.TestCase):
         # What a few paths are, as the manifest's comments say.
         expect = {
             "docs/index.md": "docs",
+            ".github/ci/MERGE_QUEUE.md": "docs",                 # the merge queue runbook: no CI reads it
             ".github/script/devkit-bench/README.md": "bench-ci",
             ".github/script/ci/ci_alert.py": "ci-unit",          # #1402: only ci-alert.yml runs it
             ".github/script/ci/ci_select.py": "ci-unit",
@@ -193,6 +199,7 @@ class Coverage(unittest.TestCase):
             ".github/workflows/cpu-tests.yml": "ci-unit",
             ".github/script/npu_test/known_failures.json": "ci-unit",
             ".github/script/npu_test/harness.py": "harness",
+            ".github/script/npu_test/bench.py": "ci-unit",       # run on the full tier only
             ".github/script/npu_test/suites/shutdown.py": "suite",
             "src/server/server.cpp": "server",
             "src/model_list.json": "catalog",
@@ -454,7 +461,7 @@ class ManifestData(unittest.TestCase):
         for path in ("docs/setup.ps1", "src/inno/flm.iss", "src/Makefile", "src/test/phi4_core/run.ps1",
                      "src/WinSetup.ps1"):
             self.assertTrue(m.windows_inert.match(path), path)
-        for path in ("src/inno/get_files.bat", "src/inno/logo.ico", "src/inno/terms.rtf"):
+        for path in ("src/inno/get_files.bat", "src/inno/logo.ico"):
             self.assertFalse(m.windows_inert.match(path), f"{path} is an MSI input")
             self.assertTrue(m.windows_path_hits([path]), path)
         for f in tracked_files():
@@ -537,6 +544,24 @@ class Rules(unittest.TestCase):
         legacy, ours = both(["docs/index.md", "src/server/server.cpp"])
         self.assertEqual(ours["run_tests"], "true")
         self.assertEqual(legacy, ours)
+
+    def test_model_info_records_no_download_reads(self):
+        """Both selectors leave out a model_info.json change only to records of
+        files no catalog entry downloads (changes.inert_model_info)."""
+        s = Shared.load()
+        info = json.loads((REPO / changes.MODEL_INFO).read_text(encoding="utf-8"))
+        key = next(iter(info))
+        head = dict(info, **{key: info[key] + [{"type": "file", "oid": "0" * 40, "size": 1, "path": "README.md"}]})
+        sides = {"base": {changes.MODEL_LIST: s.catalog, changes.MODEL_INFO: json.dumps(info)},
+                 "head": {changes.MODEL_LIST: s.catalog, changes.MODEL_INFO: json.dumps(head)}}
+        git = SimpleNamespace(merge_base=None, show=lambda side, path: sides[side].get(path),
+                              changed_lines=lambda paths: "")
+        files = [changes.MODEL_INFO, "docs/index.md"]
+        legacy = changes.decide(files, git, s.catalog, s.engines, s.libs)
+        ours = ci_select.decide(files, s.manifest, git, s.catalog, s.engines, s.libs)
+        legacy.pull_request = ours.pull_request = True
+        self.assertEqual((ours.outputs()["run_tests"], ours.outputs()["build"]), ("false", "false"))
+        self.assertEqual(legacy.outputs(), ours.outputs())
 
     def test_also_adds_whatever_the_rule(self):
         m = small_manifest('  - {paths: ["**"], impact: runtime}\n',
@@ -624,6 +649,40 @@ class Rules(unittest.TestCase):
         self.assertEqual(ours["devkit_runtimes"], "hrx")
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
         self.assertNotEqual(ours["devkit_runtimes"], "hrx")
+
+    def test_hipep_smoke(self):
+        # changes.gpu_path_hit and gpu_smallest_models decide for both: the smoke model, plus the
+        # smallest oga-hipep model of each GPU family the change reaches on the GPU path; the same
+        # on a pull request, a queue entry and a push.
+        s = Shared.load()
+        for files, touched in ((["src/server/rest_handler.cpp"], ""),
+                               (["src/common/AutoModel/modeling_qwen3_5vl.cpp"], "qwen3.5"),
+                               (["src/include/oga/oga_vision.hpp"], "minicpm-v-4.7,qwen3.5"),
+                               (["src/lib/xrt/gemma4e_npu.dll", "src/server/rest_handler.cpp"], ""),
+                               ([".github/actions/detect-changes/action.yml"], "")):
+            for event in ("pull_request", "merge_group", "push"):
+                with self.subTest(files=files, event=event):
+                    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs)
+                    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs)
+                    for d in (legacy, ours):
+                        d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
+                                                                 event == "push")
+                    legacy, ours = legacy.outputs(), ours.outputs()
+                    self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+                    self.assertEqual(ours["hipep_families"], touched)
+
+    def test_frontend_families(self):
+        # changes.add_family_hit decides for both: a frontend's families are one model each on a
+        # pull request, bar the draft families, whose frontend serves an MTP assistant and a DFlash
+        # draft (every model, so both kinds run); the lfm3 frontend is not d1's. The gemma4e
+        # frontend also reaches gemma4-moe, whose Gemma4_Moe wraps it.
+        for files, full, one in ((["src/common/AutoModel/modeling_gemma4e.cpp"],
+                                  "gemma4e-dflash,gemma4e-dflash-flash", "gemma4-moe,gemma4e,gemma4e-flash"),
+                                 (["src/common/AutoModel/modeling_lfm3.cpp"], "", "lfm3,lfm3-dspark")):
+            with self.subTest(files=files):
+                legacy, ours = both(files)
+                self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+                self.assertEqual((ours["families"], ours["one_model_families"]), (full, one))
 
     def test_after_swap_uses_the_manifest(self):
         # A push after a swap commit: the files since it are decided by the

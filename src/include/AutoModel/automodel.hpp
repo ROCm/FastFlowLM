@@ -102,6 +102,10 @@ struct chat_meta_info_t {
 	/// \brief Decoded tail of the prompt as fed to the model; the output parser
 	///        reads it to tell whether generation starts inside a reasoning block
 	std::string prompt_tail;
+	/// \brief The prompt ends with a reasoning block the template closed empty
+	///        (chat_format_reasoning_closed): thinking is off this turn, so the
+	///        sampler takes the block's opener out of the allowed tokens
+	bool reasoning_closed = false;
 	/// \brief How many alternatives the request wants per token; -1 when it wants no logprobs
 	int logprobs_top_n = -1;
 	/// \brief One entry per sampled token that reaches the output, in order
@@ -371,6 +375,7 @@ protected:
 	int prefix_cache_mb_arg_ = -1;   // --prefix-cache-mb, -1 = default
 	int prefix_slots_arg_ = -1;      // --prefix-slots, -1 = default, 0 = off
 	int prefix_min_gain_arg_ = -1;   // --prefix-min-gain, -1 = default (128), 0 = no minimum
+	int prefix_min_boundary_arg_ = -1; // --prefix-min-boundary, -1 = default (512), 0 = a head of any length
 	bool seeded_request_ = false;    // set by set_seed(), cleared by restore_request_settings()
 
 	/// \brief hand the loaded engine and the state table its library exports to the cache (call at the end of load_model)
@@ -423,10 +428,12 @@ protected:
 	/// \param continue_final_message render no generation prompt and stop right
 	///        after the final message's text (see chat_continue.hpp)
 	/// \param options minja's render options, for templates that need polyfills turned off
+	/// \param prepare_messages optional model adapter applied to each individual render, including prefill probes
 	/// \throws ModelRequestError 400 when the final message cannot be continued
 	///         because the template rewrote it
 	std::string _render_chat_template(minja::chat_template_inputs& inputs, bool continue_final_message,
-	                                  const minja::chat_template_options& options = minja::chat_template_options());
+	                                  const minja::chat_template_options& options = minja::chat_template_options(),
+	                                  void (*prepare_messages)(nlohmann::ordered_json&) = nullptr);
 	/// \brief The continued assistant turn of the last prompt rendered with continue_final_message:
 	///        the template's opening of the turn and the message's text
 	/// \note _begin_turn() hands it to the output parser for such a request, which renders it just before.
@@ -493,6 +500,12 @@ protected:
 	/// \brief Grammar compiler over this model's vocabulary, built on first use
 	std::unique_ptr<chat_grammar_engine> grammar_engine_;
 	std::string grammar_engine_path_;
+	/// \brief The token that opens a reasoning block (chat_format.reasoning_start), looked
+	///        up when that marker changes: -1 when it is not a single token
+	int reasoning_open_id_ = -1;
+	std::string reasoning_open_for_;
+	bool reasoning_open_known_ = false;
+	int reasoning_open_id();
 
 public:
 	//************ Shared by all models *************/
@@ -789,12 +802,14 @@ public:
 		return false;
 	}
 
-	/// \brief --prefix-cache-mb / --prefix-slots / --prefix-min-gain (-1 = the default, 0 slots = off); call before load_model
-	void set_prefix_limits(int cache_mb, int slots, int min_gain = -1) {
+	/// \brief --prefix-cache-mb / --prefix-slots / --prefix-min-gain / --prefix-min-boundary (-1 = the default, 0 slots = off);
+	///        call before load_model
+	void set_prefix_limits(int cache_mb, int slots, int min_gain = -1, int min_boundary = -1) {
 		this->prefix_cache_mb_arg_ = cache_mb;
 		this->prefix_slots_arg_ = slots;
 		this->prefix_min_gain_arg_ = min_gain;
-		this->prefix_cache_.configure(cache_mb, slots, min_gain);
+		this->prefix_min_boundary_arg_ = min_boundary;
+		this->prefix_cache_.configure(cache_mb, slots, min_gain, min_boundary);
 	}
 	/// \brief Whether the chat template is rendered with thinking on
 	/// \note Only models with a thinking switch override this; the rest reason or

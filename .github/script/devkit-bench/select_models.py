@@ -55,8 +55,8 @@ import changes  # noqa: E402
 from devkit_bench_select import MODEL_ID, NOT_BENCHED, benchable, npu_catalog, ordered, size_of  # noqa: E402,F401
 
 # Per runtime. A pull request benches each model on Linux XRT and HRX, a
-# per-model job each, three at a time per runtime: 4 models keep a PR's
-# benches to about two hours of six NPU runners.
+# per-model job each, all at once (devkit-bench.yml sets no max-parallel): 4
+# models keep a PR's benches to eight NPU runners at most.
 PR_CAP = 4
 # The assigned set is about 50 models, 40-odd of them benchable; GSM8K alone
 # took ~1050 runner-minutes over 49 models per runtime. 16 a night, on

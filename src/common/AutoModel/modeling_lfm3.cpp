@@ -104,7 +104,9 @@ std::string LFM3::_speculative_generate(lfm3_npu& engine, chat_meta_info_t& meta
         return token;
     };
     return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled), [&](int anchor, int budget) {
-        if (!greedy || penalties || meta_info.constraint || this->_eos_masked(meta_info, 0))
+        // thinking off (reasoning_closed) needs the sampler too: it keeps <think> out
+        if (!greedy || penalties || meta_info.constraint || this->_eos_masked(meta_info, 0) ||
+            meta_info.reasoning_closed)
             return engine.speculate(anchor, budget, stops, sample);
         auto tokens = engine.speculate(anchor, budget, stops);
         if (!tokens.empty()) {

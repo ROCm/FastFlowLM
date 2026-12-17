@@ -22,8 +22,19 @@ outputs:
     description: '"true" unless only documentation or flm-dev-kit/ files changed.'
     value: ${{ steps.changes.outputs.run_tests }}
   families:
-    description: Comma-separated model families the change touches.
+    description: >
+      Comma-separated model families the change touches: the pr tier tests
+      every model in them. A pull request names the families it reaches
+      through their frontend alone in one-model-families instead.
     value: ${{ steps.changes.outputs.families }}
+  one-model-families:
+    description: >
+      Comma-separated families a pull request reaches through their frontend
+      alone (src/{common,include}/AutoModel/modeling_*; changes.py
+      one_model_families), not through their engine, catalog entries or a
+      new model: the pr tier tests one model of each, not every model. Empty
+      on every other event, which names them in families.
+    value: ${{ steps.changes.outputs.one_model_families }}
   asr-full:
     description: '"true" when the ASR code changed, so the whole ASR set runs.'
     value: ${{ steps.changes.outputs.asr_full }}
@@ -41,19 +52,22 @@ outputs:
   source:
     description: >
       "true" when the models-from-source and model-extension builds and tests
-      run: on a pull request or push, when the change reaches the Gemma4e
-      engine built from src/detail, the Gemma4-open bundle or what builds or
-      loads them (changes.py source); on every other event (nightly,
-      dispatch, a tag), always.
+      run: on a pull request, push or merge queue entry, when the change
+      reaches the Gemma4e engine built from src/detail, the Gemma4-open
+      bundle or what builds or loads them (changes.py source); on every other
+      event (nightly, dispatch, a tag), always.
     value: ${{ steps.tier.outputs.source }}
   hipep:
     description: >
       "true" when the change reaches an oga-hipep model, which Test Windows
-      HIPEP tests one per family (changes.py hipep: the backend, GPU catalog
-      entries, their families' frontends, the suites that job runs, and the
-      shared code and CI on its path), and on every event other than a pull
-      request or push (nightly, dispatch, a tag). Shared NPU code that runs
-      every NPU suite does not run it.
+      HIPEP tests (changes.py hipep: the backend, GPU catalog entries, their
+      families' frontends, the suites that job runs and their tests, and the
+      shared code on its path, build-and-test.yml only when the jobs on that
+      path change), and on every event other than a pull request, push or
+      merge queue entry (nightly, dispatch, a tag). A pull request, a queue
+      entry and a push run its smoke test (hipep-smoke), the others the
+      whole GPU panel. Shared NPU code that runs every NPU suite, the dev kit
+      and the CI that only selects tests do not run it.
     value: ${{ steps.tier.outputs.hipep }}
   new-models:
     description: >
@@ -69,9 +83,13 @@ outputs:
     value: ${{ steps.changes.outputs.hipep_models }}
   hipep-families:
     description: >
-      Comma-separated families Test Windows HIPEP treats as touched: families,
-      and those of the oga-hipep entries the change edits without new weights,
-      which it tests one model of instead of each edited entry.
+      Comma-separated families Test Windows HIPEP treats as touched: those
+      with an oga-hipep entry whose code the change reaches on the GPU path
+      (their frontend, an oga-hipep file naming them) and those of the
+      oga-hipep entries it edits without new weights. The smoke test adds
+      the smallest oga-hipep model of each (hipep-smoke); a family reached
+      only through NPU code (an engine library or header, kernels, NPU
+      catalog entries) is not touched there.
     value: ${{ steps.changes.outputs.hipep_families }}
   devkit:
     description: >
@@ -169,16 +187,16 @@ outputs:
     value: ${{ steps.tier.outputs.short-sha }}
   deb:
     description: >
-      "true" when a .deb input changed (debian/, the licence texts, the
-      package check, the Linux build, src/CMakeLists.txt, CMakePresets.json,
+      "true" when a .deb input changed (debian/, the third-party notices,
+      the package check, the Linux build, src/CMakeLists.txt, CMakePresets.json,
       src/cmake/), or the changed files are unknown: a
-      pull request builds the Ubuntu 24.04 .debs only then
+      pull request or a merge queue entry builds the Ubuntu 24.04 .debs only then
       (.github/script/ci/package_plan.py decides for every event).
     value: ${{ steps.changes.outputs.deb }}
   msi:
     description: >
       "true" when an MSI input changed (src/wix/, the src/inno files
-      get_files.bat copies, the licence texts, the Windows build and MSI
+      get_files.bat copies, the third-party notices, the Windows build and MSI
       workflows and actions, msi_smoke.py), or the changed files are
       unknown: a pull request smoke-tests its MSI on a hosted runner only
       then (build-and-test.yml msi-smoke).
@@ -198,6 +216,43 @@ outputs:
       script): the api suite runs every case of theirs but the manual ones
       on the pull request, whatever its tier. Empty when none changed.
     value: ${{ steps.changes.outputs.api_modules }}
+  families-only:
+    description: >
+      "true" on a pull request whose every changed product file is confined
+      to the model families it names (an engine library, engine or frontend
+      code, catalog entries; changes.py families_only): the pr tier tests
+      those families and the required models only, not one model of every
+      other family nor the api suite's fixed models. "false" otherwise, and
+      on every other event, which keep the whole pr tier.
+    value: ${{ steps.changes.outputs.families_only }}
+  panel:
+    description: >
+      "server" on a pull request whose change reaches beyond the families it
+      names (code no family owns, the tests and harness, speech code, every
+      dev-kit engine), "http" when that is the HTTP plumbing alone
+      (changes.py panel): the product test jobs' chat suite runs that panel's
+      models (npu_test plan.py PANELS) instead of one model of every family.
+      Empty when the change is confined to its families or its reach is not
+      known file by file, and on every other event.
+    value: ${{ steps.changes.outputs.panel }}
+  hipep-smoke:
+    description: >
+      The oga-hipep models Test Windows HIPEP tests on a pull request, a
+      merge queue entry or a push to main (changes.py hipep_smoke): the smoke
+      model, plus the smallest oga-hipep model of each GPU family the change
+      touches (hipep-families; one with new weights is a required model
+      instead, hipep-models), comma-separated. Empty when the change's reach
+      is not known file by file and on every other event: the whole GPU panel
+      (the nightly).
+    value: ${{ steps.changes.outputs.hipep_smoke }}
+  hipep-core-only:
+    description: >
+      The smoke model when it stands in for shared code alone (changes.py
+      hipep_core_only): Test Windows HIPEP runs its core cases only, leaving
+      the variant ones to the nightly. Empty otherwise, and when the change
+      touches the oga-hipep backend's own code or the tests of the suites
+      that job runs: then every case.
+    value: ${{ steps.changes.outputs.hipep_core_only }}
 
 runs:
   using: composite
@@ -205,15 +260,17 @@ runs:
     # Pull requests diff their own head against their base, pushes the new tip
     # against the previous one. A pull request's github.sha is the merge with
     # the current main, which would also count whatever landed on main since
-    # the base. Everything else (nightly, dispatch, a tag) has no base and
-    # tests everything; so does a push that creates a branch, whose "before"
-    # is zeros.
+    # the base. A merge queue entry (merge_group) diffs its head (github.sha)
+    # against merge_group.base_sha, the commit it is built on (main, or the
+    # entry ahead of it): the pull request's own change. Everything else
+    # (nightly, dispatch, a tag) has no base and tests everything; so does a
+    # push that creates a branch, whose "before" is zeros.
     - name: Classify changed files
       id: changes
       shell: bash
       working-directory: ${{ github.workspace }}
       env:
-        BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+        BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
         HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         SWAP_VERIFIED: ${{ inputs.swap-verified }}
         EVENT: ${{ github.event_name }}
@@ -236,11 +293,12 @@ runs:
         if [ -z "${tier}" ]; then
           if [ "${EVENT}" = "schedule" ]; then tier=full; else tier=pr; fi
         fi
-        # The nightly and any requested tier test everything, whatever changed.
+        # The nightly and any requested tier test everything, whatever changed;
+        # a pull request, a push and a merge queue entry what their diff reaches.
         suites="${SUITES:-all}"
         source="${SOURCE:-true}"
         hipep="${HIPEP:-true}"
-        if [ "${EVENT}" != "pull_request" ] && [ "${EVENT}" != "push" ]; then
+        if [ "${EVENT}" != "pull_request" ] && [ "${EVENT}" != "push" ] && [ "${EVENT}" != "merge_group" ]; then
           suites=all
           source=true
           hipep=true

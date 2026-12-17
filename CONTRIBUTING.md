@@ -50,8 +50,10 @@ and the full refresh: "Prebuilt binaries" in [flm-dev-kit/AGENTS.md](flm-dev-kit
 
 **Adding a model?** Add its dev-kit source (engine under `flm-dev-kit/FLM_DLL/detail/`,
 kernels under `flm-dev-kit/FLM_Xclbin/`) with its `engines.json` and `kernel_assignment.json`
-entries, its `src/model_list.json` entry, the engine's line in `FLM_ENGINE_LINK_LIBS`
-(`src/CMakeLists.txt`) and the engine table in `.github/script/ci/changes.py`, but nothing under
+entries, its `src/model_list.json` entry and `src/model_info.json` records (one for each file in
+its `files`, none for the model card `README.md`, `LICENSE` or any other file it does not
+download), the engine's line in `FLM_ENGINE_LINK_LIBS` (`src/CMakeLists.txt`) and the engine
+table in `.github/script/ci/changes.py`, but nothing under
 `src/lib/` or `src/xclbins/` and no change to the NPU test harness (`.github/script/npu_test/`,
 which goes in a pull request of its own: a swap cannot come with it; a new family needs no entry
 there, except one that reasons even when asked not to, whose `ALWAYS_THINKS_FAMILIES` line in
@@ -72,7 +74,6 @@ driver than the binary enforces, so report the version you actually have.
 
 ## Licensing
 
-Source code is MIT ([LICENSE_RUNTIME.txt](LICENSE_RUNTIME.txt)). The NPU kernel binaries in
-`src/xclbins/` and `src/lib/hrx/` are **not** open source, but are free to use and redistribute
-unmodified — see [LICENSE_BINARY.txt](LICENSE_BINARY.txt). CI builds them from the dev kit
-(`flm-dev-kit/`), and they are committed only through the swap flow under Gotchas.
+All of FastFlowLM is MIT, including the NPU kernel binaries in `src/xclbins/` and `src/lib/hrx/`.
+CI builds them from the dev kit (`flm-dev-kit/`), and they are committed only through the swap
+flow under Gotchas.

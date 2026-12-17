@@ -243,6 +243,20 @@ struct d1o_launch {
         rl.add(make_run(back));
         return rl;
     }
+
+    /// @brief a part of a window, not started: cold_mm and the switch `to` first (to: nullptr for neither), the runs, then
+    ///        the switch `back` (nullptr: none). Parts executed in order on the context make up one window.
+    template <class Mgr>
+    xrt::runlist build_part(Mgr* mgr, const char* to, std::vector<xrt::run>& runs, const char* back) {
+        xrt::runlist rl = mgr->create_runlist();
+        if (to) {
+            rl.add(make_run(names[0]));
+            rl.add(make_run(to));
+        }
+        for (xrt::run& r : runs) rl.add(r);
+        if (back) rl.add(make_run(back));
+        return rl;
+    }
 #endif
 
     /// @brief load the switches for the mm app manager's context: <env>_SWITCH_DIR (a directory, rig), else

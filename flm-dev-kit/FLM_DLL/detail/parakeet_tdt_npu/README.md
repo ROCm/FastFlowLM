@@ -14,6 +14,15 @@ The package (catalog tag `parakeet-tdt-v2:0.6b`) holds transformers' `ParakeetFo
 official `.nemo`, with every matrix in bf16 and every vector in fp32 (`tools/make_package.py`): `model.safetensors`,
 `config.json`, `processor_config.json`, `tokenizer.json`, `tokenizer_config.json`, `generation_config.json`.
 
+[nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) (catalog tag `parakeet-tdt-v3:0.6b`,
+CC-BY-4.0) is the same network for 25 European languages, with no language input: only the decoder's sizes differ (8192
+tokens + blank, so the joint head gives 8198 outputs; `config.json` gives the vocabulary and the blank). Its package is
+made the same way. The encoder, the chunking and the host decoder are v2's unchanged. The NPU decoder runs v3 on path
+E' only, on `dec_loop_v3.xclbin`: v2's resident head with virtual rows (tokens 0..1023, the blank, the durations; the
+engine packs them at load), the head rows of tokens 1024..8191 streamed from DDR at every joint step. In forced traces
+the streamed tokens other than the best one come back as -inf. Asking for path (a) or (b) with v3 falls back to the
+host decoder (so does HRX).
+
 ## Where it runs
 
 The host path (AVX-512, OpenMP) is the reference and the fallback. On Linux (XRT) the 24 Conformer blocks run on the
@@ -158,7 +167,7 @@ make run_manifest
 # whole transcribe() of one file (wall, features, encoder, decoder):
 ./run_manifest <package> --manifest <manifest> --xclbin_dir <dir> --bench <id> --api [--bench_seconds 30] [--iters 10]
 # NPU decoder (default with --xclbin_dir; E', or PARAKEET_NPU_EPRIME=0 [+ PARAKEET_NPU_CTRL=1]); <dir with
-# block_fused.xclbin, dec_loop.xclbin, dec_loop_e.xclbin>; forced traces then come from the array as well
+# block_fused.xclbin, dec_loop.xclbin, dec_loop_e.xclbin (v3: dec_loop_v3.xclbin)>; forced traces then come from the array
 # soak options: --abort_every N --abort_us U (abort an array run of every N-th chunk), --gap_every N --gap_s S (idle),
 # --dec_abort_every N --dec_abort_us U (abort the decoder launch of every N-th chunk), --dec_reps N (warm repeats)
 ```

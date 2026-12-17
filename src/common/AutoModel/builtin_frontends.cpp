@@ -5,6 +5,7 @@
 #include "AutoModel/modeling_gemma3.hpp"
 #include "AutoModel/modeling_gemma3_text.hpp"
 #include "AutoModel/modeling_gemma4_12b.hpp"
+#include "AutoModel/modeling_gemma4_moe.hpp"
 #include "AutoModel/modeling_gemma4e.hpp"
 #include "AutoModel/modeling_gpt_oss.hpp"
 #include "AutoModel/modeling_hunyuan.hpp"
@@ -37,6 +38,7 @@
 #include "AutoModel/modeling_template_chat.hpp"
 
 #include "AutoEmbeddingModel/modeling_gemma_embedding.hpp"
+#include "AutoEmbeddingModel/modeling_embedding_gemma2.hpp"
 
 #include "device_runtime.hpp"
 
@@ -71,6 +73,9 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     registry.register_embedding("embed-gemma", [](void* device) {
         return std::make_unique<Gemma_Embedding>(static_cast<flm_rt::device*>(device));
     });
+    registry.register_embedding("embed-gemma2", [](void* device) {
+        return std::make_unique<EmbeddingGemma2>(static_cast<flm_rt::device*>(device));
+    });
     Register<Llama3>(registry, "llama3");
     Register<DeepSeek_r1_8b>(registry, "deepseek-r1");
     Register<DeepSeek_r1_0528_8b>(registry, "deepseek-r1-0528");
@@ -103,6 +108,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<Gemma4e_DFlash>(registry, "gemma4e-dflash");
     Register<Gemma4e_DFlash_Flash>(registry, "gemma4e-dflash-flash");
     Register<Gemma4_12B>(registry, "gemma4-12b");
+    Register<Gemma4_Moe>(registry, "gemma4-moe");
     Register<GPT_OSS>(registry, "gpt-oss");
     Register<LFM2>(registry, "lfm2");
     Register<LFM2_5_TK>(registry, "lfm2.5-tk");

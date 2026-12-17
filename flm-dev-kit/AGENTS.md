@@ -235,8 +235,10 @@ committed only by the swap:
 1. Add the dev-kit source: the engine under `FLM_DLL/detail/<engine>/` (or the model in an existing
    engine), its kernels under `FLM_Xclbin/`, and their entries in `FLM_DLL/engines.json`,
    `FLM_Xclbin/kernel_assignment.json` and `.md`, `build_units.json` and the RTP lock as needed.
-2. Add the product side: the catalog entry in `../src/model_list.json` (and `model_info.json`), the
-   frontend, the engine's line in `FLM_ENGINE_LINK_LIBS` (`../src/CMakeLists.txt`), and the engine
+2. Add the product side: the catalog entry in `../src/model_list.json` (and its records in
+   `model_info.json`: one for each file in its `files` and none for any other file, such as the
+   model card `README.md` or `LICENSE`; `../src/create_new_model.md` step 7), the frontend, the
+   engine's line in `FLM_ENGINE_LINK_LIBS` (`../src/CMakeLists.txt`), and the engine
    table in `../.github/script/ci/changes.py`. Do not add anything under `../src/lib/` or
    `../src/xclbins/`, and do not change the NPU test harness (`../.github/script/npu_test/`) in this
    pull request: it is swap CI (above). A new family needs no `plan.py` entry (the pr tier then
@@ -281,8 +283,8 @@ in `CATALOG_ALLOW` in `devkit_check.py`.
 - **Copyright header on every new source file**, after any shebang or coding line:
   `// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.` for
   `.cpp/.cc/.h/.hpp`; the same with `#` for `.py/.sh/.mk/Makefile/CMakeLists.txt/.cmake/.yml`;
-  inside `<!-- -->` for `.md/.html`. No year, no SPDX line: AMD code is MIT, see
-  [`../LICENSE_RUNTIME.txt`](../LICENSE_RUNTIME.txt). A copied file keeps its header. Files written
+  inside `<!-- -->` for `.md/.html`. No year, no SPDX line: AMD code is MIT. A copied
+  file keeps its header. Files written
   with an AI assistant add `Portions of this file consist of AI-generated content.` on the next line.
   - Code copied or adapted from mlir-aie/IRON: the AMD notice plus the upstream license line
     `SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception` (`MIT` for `aie_kernel_utils.h`).

@@ -31,13 +31,17 @@ jobs:
   # What build-and-test.yml's jobs ask for, and no more: a called workflow
   # gets at most what this job grants, and it builds and tests only (GHCR
   # pulls need packages: read; its devkit-bench job, which a release skips,
-  # asks for actions: read, and a nested job may not ask for more than this
-  # grants even when skipped). The publish jobs below grant their own write.
+  # asks for actions: read, and its npu-gate, which a release skips too,
+  # pull-requests: read for a merge queue entry; a nested job may not ask
+  # for more than this grants even when skipped, or the run fails before any
+  # job starts: test_merge_queue.py's ReleaseGrant holds them to it). The
+  # publish jobs below grant their own write.
   build-and-test:
     permissions:
       contents: read
       packages: read
       actions: read
+      pull-requests: read
     uses: ./.github/workflows/build-and-test.yml
     with:
       tier: pr

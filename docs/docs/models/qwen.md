@@ -836,7 +836,7 @@ The `-r` option determines the image's height:
 - The sampling defaults follow the [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)'s thinking-mode setting: `temperature` 1.0, `top_p` 0.95, `top_k` 20. A request's own values replace them.
 - Prefill and the whole decode step's matrix work (experts, dense projections and lm_head) run on the NPU. The model needs about 25 GB of memory; a 64 GB or larger system is recommended.
 - The multi-token prediction head of the base model is not part of the package.
-- Image understanding adapts to image size. Use lower-resolution images (720p or below) unless high resolution is required (e.g. OCR on small text).
+- Image understanding adapts to image size: time to first token is about 1.8 s at 720p and 19 s at 2160p on a Ryzen AI MAX+ 395 (Windows) with v1.0.17 ([benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/)). Use lower-resolution images (720p or below) unless high resolution is required (e.g. OCR on small text).
 - Video understanding is not supported yet.
 
 ---
@@ -922,10 +922,10 @@ Reasoning effort and the image-resize options (`-r`) work as on `qwen4:35b-a3b`.
 | Memory the NPU pins | 22.2 GB | 4.0 GB |
 | Routed experts | Q4_K on the NPU | 2–3-bit (IQ) on the CPU, paged from disk |
 | Download | 45.0 GB | 38.4 GB |
-| Prefill, 2K prompt (tokens/s) | 735 | 353 |
-| Decode (tokens/s) | 15.0 | 14.6 |
+| Prefill, 2K prompt (tokens/s) | 1180 | 414 |
+| Decode (tokens/s) | 14.8 | 15.1 |
 
-Ryzen AI MAX+ PRO 395, Linux, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it is faster on long prompts and closer to the BF16 model. Pick the low-memory package when the 22 GB that the full package pins is more than your machine can spare.
+Ryzen AI MAX+ PRO 395, Linux, FLM v1.0.17, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it is faster on long prompts and closer to the BF16 model. Pick the low-memory package when the 22 GB that the full package pins is more than your machine can spare.
 
 📝 **Note**
 

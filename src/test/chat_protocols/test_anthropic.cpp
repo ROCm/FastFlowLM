@@ -22,6 +22,40 @@ int test_anthropic() {
     check(msgs[0]["content"]=="guide" && msgs[1]["content"][0]["image_url"]["url"]=="data:image/png;base64,AQ==","system and image");
     check(msgs[2]["reasoning_content"]=="history" && msgs[3]["tool_call_id"]=="a" && msgs[3]["content"]=="A" &&
           msgs[4]["tool_call_id"]=="b" && msgs[4]["content"]=="B","correlated reverse-order results");
+    auto image_result=input;
+    image_result["messages"][2]["content"][1]["content"]=json::array({
+        json{{"type","text"},{"text","Image returned"}},
+        json{{"type","image"},{"source",{{"type","base64"},{"media_type","image/png"},{"data","AQ=="}}}}});
+    auto image_converted=convert(image_result);
+    const auto& tool_image=image_converted.chat["messages"][3];
+    check(tool_image["role"]=="tool" && tool_image["tool_call_id"]=="a" &&
+          tool_image["content"][0]["text"]=="Image returned" &&
+          tool_image["content"][1]["image_url"]["url"]=="data:image/png;base64,AQ==" &&
+          tool_image["content"][1]["_source_path"]=="messages[2].content[1].content[1].source.data" &&
+          image_converted.first_image=="messages[0].content[0]", "tool_result image and source path");
+    auto separated = image_result;
+    auto& blocks = separated["messages"][2]["content"][1]["content"];
+    blocks.insert(blocks.begin()+1,json{{"type","text"},{"text",""}});
+    blocks.insert(blocks.begin()+2,json{{"type","text"},{"text","caption"}});
+    const auto separated_parts = convert(separated).chat["messages"][3]["content"];
+    check(separated_parts[1]["text"]=="\n" && separated_parts[2]["text"]=="\ncaption", "image keeps adjacent text block newlines");
+    auto after_image = [&](std::initializer_list<std::string> lines) {
+        auto input = json::array({blocks.back()});
+        for (const auto& line : lines) input.push_back({{"type","text"},{"text",line}});
+        std::string first;
+        return tool_result_content(input, "content", first);
+    };
+    auto caption = after_image({"", "first", "", "second", ""});
+    std::string joined;
+    for (const auto& part : caption) if (part["type"] == "text") joined += part["text"].get<std::string>();
+    check(joined == "\nfirst\n\nsecond\n", "image does not consume blank caption lines");
+    auto layout = [&](const json& parts) {
+        return flm::chat::tool_image_request(json::array({{{"role","tool"},{"content",parts}}}), true);
+    };
+    check(layout(caption).trailing_text == "content[2].text", "report first real caption block, not an empty one");
+    check(layout(after_image({"", ""})).trailing_text.empty(), "empty caption blocks do not restrict image layout");
+    image_result["messages"][0]["content"]="What color is the returned image?";
+    check(convert(image_result).first_image=="messages[2].content[1].content[1]", "tool-only image capability path");
     check(r.chat["tool_choice"]=="required" && r.chat["parallel_tool_calls"]==false,"tool choice");
     auto rejected = [&](json bad,const char* path) {
         try { (void)convert(bad); check(false,path); }
@@ -29,6 +63,12 @@ int test_anthropic() {
     };
     auto bad=input; bad["messages"][2]["content"][0]["tool_use_id"]="absent"; rejected(bad,"tool_use_id");
     bad=input; bad["messages"][0]["content"][0]["source"]["type"]="url"; rejected(bad,"source.type");
+    bad=image_result; bad["messages"][2]["content"][1]["content"][1]["source"]["media_type"]="text/plain";
+    rejected(bad,"messages[2].content[1].content[1].source.media_type");
+    bad=image_result; bad["messages"][2]["content"][1]["content"][1]["source"]["media_type"]="image/gif";
+    rejected(bad,"messages[2].content[1].content[1].source.media_type");
+    bad=image_result; bad["messages"][2]["content"][1]["content"][1]["type"]="document";
+    rejected(bad,"messages[2].content[1].content[1].type");
     bad=input; bad["messages"][1]["content"][0]["signature"]="foreign"; rejected(bad,"messages[1].content[0]");
     bad=input; bad["thinking"]["budget_tokens"]=1024.5; rejected(bad,"thinking.budget_tokens");
     bad=input; bad["max_tokens"]=1024; rejected(bad,"thinking.budget_tokens");

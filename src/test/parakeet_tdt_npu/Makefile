@@ -8,7 +8,8 @@
 # Usage:
 #   make        - Build the test
 #   make test   - Build and run parakeet-tdt-v2:0.6b on a FLEURS clip: text, segments and word times, a repeat
-#                 (AUDIO=<file> REFERENCE="<text>" pick another clip; HOST=1 runs without the NPU)
+#                 (AUDIO=<file> REFERENCE="<text>" pick another clip; HOST=1 runs without the NPU;
+#                 MODEL_TAG=parakeet-tdt-v3:0.6b runs v3)
 #   make clean  - Remove all built files
 #
 # The audio decoders come from the main build (../../build/audio-codecs) when the system has no Opus / Vorbis headers.
@@ -18,6 +19,7 @@
 AUDIO ?=
 REFERENCE ?=
 HOST ?= 0
+MODEL_TAG ?=
 
 SOURCES += test.cpp
 SOURCES += ../../common/parakeet_tdt/modeling_parakeet_tdt.cpp
@@ -49,6 +51,9 @@ TEST_ARGS += -a $(abspath $(AUDIO))
 endif
 ifneq ($(REFERENCE),)
 TEST_ARGS += -r "$(REFERENCE)"
+endif
+ifneq ($(MODEL_TAG),)
+TEST_ARGS += -m $(MODEL_TAG)
 endif
 
 all: $(BUILD_DIR)/test_parakeet_tdt_npu

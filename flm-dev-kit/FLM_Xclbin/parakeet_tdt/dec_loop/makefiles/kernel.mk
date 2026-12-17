@@ -16,7 +16,8 @@ KERNEL_HEADERS := $(wildcard ${HOME_DIR}/kernel/*.h)
 # Build kernels
 ENABLE_CHESSCC ?= 0
 
-${KERNEL_O_DIR}/%.o: ${HOME_DIR}/kernel/%.cc ${KERNEL_HEADERS}
+# the _e/_v3 wrappers #include the base .cc: every object depends on all the sources
+${KERNEL_O_DIR}/%.o: ${HOME_DIR}/kernel/%.cc ${KERNEL_HEADERS} ${KERNEL_SRCS}
 	mkdir -p ${@D}
 ifeq ($(ENABLE_CHESSCC),1)
 	cd ${@D} && xchesscc_wrapper ${CHESSCCWRAP2P_FLAGS} -DNPU2 ${KERNEL_ARGS} ${EXTRA_KARGS} -c $< -o ${@F}

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 import urllib.request
 
 import flm_api
@@ -18,6 +19,19 @@ CALL_REVIEWED = ("sends raw requests through test_http_safety.call (http.client)
 def messages_body(api, **changes):
     return {"model": api.model, "max_tokens": 48,
             "messages": [{"role": "user", "content": "Say OK."}], **changes}
+
+
+def thinking_counts(path, offset, timeout=5.0):
+    """`Thinking tokens: used/budget` pairs the server logged after `offset`. The server's console
+    writer can print a line just after the reply it belongs to, so this waits up to `timeout`."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with Path(path).open("rb") as f:
+            f.seek(offset)
+            counts = re.findall(rb"Thinking tokens: (\d+)/(\d+)", f.read())
+        if counts or time.monotonic() > deadline:
+            return counts
+        time.sleep(0.05)
 
 
 def post(api, **changes):
@@ -139,13 +153,12 @@ def messages_pr_budget(api: Api):
         raise flm_api.Skip("set FLM_TEST_MESSAGES_SERVER_LOG to the serving process's log (set by NPU CI)")
 
     budget = 1024
-    with Path(log_name).open("rb") as log:
-        log.seek(0, os.SEEK_END)
-        reply = post(api, max_tokens=budget + 256, temperature=0, top_k=1,
-                     messages=[{"role": "user", "content": BUDGET_PROMPT}],
-                     thinking={"type": "enabled", "budget_tokens": budget})
-        expect(reply.status == 200, f"budget request returned {reply.status}: {reply.body}")
-        counts = re.findall(rb"Thinking tokens: (\d+)/(\d+)", log.read())
+    offset = Path(log_name).stat().st_size
+    reply = post(api, max_tokens=budget + 256, temperature=0, top_k=1,
+                 messages=[{"role": "user", "content": BUDGET_PROMPT}],
+                 thinking={"type": "enabled", "budget_tokens": budget})
+    expect(reply.status == 200, f"budget request returned {reply.status}: {reply.body}")
+    counts = thinking_counts(log_name, offset)
 
     expect(counts and tuple(map(int, counts[-1])) == (budget, budget),
            f"expected the request to hit its thinking budget of {budget}, got {counts}")
@@ -176,9 +189,7 @@ def messages_manual_budget(api: Api):
         answer="".join(b["text"] for b in blocks if b["type"]=="text")
         expect(reason and answer and reply.body["usage"]["output_tokens"]>n, "did not return both stages")
         if log:
-            with log.open("rb") as f:
-                f.seek(offset)
-                counts = re.findall(rb"Thinking tokens: (\d+)/(\d+)", f.read())
+            counts = thinking_counts(log, offset)
             expect(counts and tuple(map(int,counts[-1]))==(n,n), f"expected a binding {n}-token budget: {counts}")
         return reason,answer,reply.body["stop_reason"]
     low, answer, stop = run(1024)
