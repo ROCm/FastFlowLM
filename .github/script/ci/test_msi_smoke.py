@@ -212,11 +212,44 @@ class Workflow(unittest.TestCase):
         self.assertIsNotNone(m)
         job = m.group(1)
         self.assertIn("python .github/script/ci/msi_smoke.py", job)
-        self.assertIn("needs.build-win-xrt.result == 'success'", job)
+        self.assertIn("needs.msi-win-xrt.result == 'success'", job)
         self.assertIn("runs-on: windows-2025", job)
         # It counts in the verdict, so a pull request fails on it.
         self.assertIn("${{ needs.msi-smoke.result }}", text)
         self.assertRegex(text, r"\n      - msi-smoke\n")
+
+    def test_the_msi_is_a_call_of_its_own(self):
+        """build-win-xrt builds no MSI, so Test Windows XRT and Test Windows
+        HIPEP, which need build-win-xrt, do not wait for it; msi-win-xrt
+        packages the same flm.exe after it (win-build.yml msi-only), and the
+        MSI's readers and the XRT verdict take it from there."""
+        text = WORKFLOW.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+        def block(name):
+            m = re.search(rf"^  {name}:\n(.*?)(?=^  [\w-]+:\n)", text, re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(m, name)
+            return m.group(1)
+
+        self.assertIn("      msi: false\n", block("build-win-xrt"))
+        msi = block("msi-win-xrt")
+        self.assertIn("needs: [changes, devkit-stage, build-win-xrt]", msi)
+        self.assertIn("needs.build-win-xrt.result == 'success' && needs.changes.outputs.run == 'true'", msi)
+        self.assertIn("uses: ./.github/workflows/win-build.yml", msi)
+        self.assertIn("      msi-only: true\n", msi)
+        self.assertIn("devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}", msi)
+        for name in ("msi-smoke", "install-win-msi"):
+            self.assertIn("msi-win-xrt", re.search(r"needs: \[(.*?)\]", block(name)).group(1), name)
+        for name in ("test-win-xrt", "test-win-hipep", "build-win-extension-xrt"):
+            self.assertNotIn("msi-win-xrt", block(name), name)
+        self.assertIn("${{ needs.build-win-xrt.result }} ${{ needs.msi-win-xrt.result }}", text)
+        self.assertRegex(text, r"\n      - msi-win-xrt\n")
+        # win-build.yml: msi-only skips the build and leaves the msi job,
+        # which runs without it (!cancelled()) on the earlier call's zip.
+        build = (WORKFLOW.parent / "win-build.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertIn("      msi-only:\n", build)
+        self.assertRegex(build, r"  build:\n    name: build \(\$\{\{ matrix.variant \}\}\)\n    needs: plan\n"
+                                r"    if: \$\{\{ !inputs.msi-only \}\}\n")
+        self.assertIn("    if: ${{ !cancelled() && needs.plan.outputs.msi == 'true' }}", build)
 
 
 if __name__ == "__main__":
