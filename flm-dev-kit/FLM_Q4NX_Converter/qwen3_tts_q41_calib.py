@@ -1,3 +1,6 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
 """Calibration statistics for the GPTQ fit of the Qwen3-TTS talker's NPU Q4_1 copies (`convert.py -t npu_q41 --q41-calib H`).
 
     python qwen3_asr_q41_calib.py fetch --out CAL          # FLEURS dev clips + texts (the 10 TTS languages are used)
