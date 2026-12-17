@@ -1555,12 +1555,16 @@ class Decide(unittest.TestCase):
                   "src/include/models/qwen3_asr/flm/aie2p/qwen3_asr_npu.hpp",
                   "src/include/AutoModel/modeling_qwen3_asr.hpp",
                   "src/common/AutoModel/modeling_qwen3_asr_audio.cpp",
-                  "src/common/AutoModel/modeling_qwen3_asr_stream.cpp",
-                  "src/xclbins/Confucius4-R2T2-NPU2/a.xclbin"):
+                  "src/common/AutoModel/modeling_qwen3_asr_stream.cpp"):
             with self.subTest(f=f):
                 out = cli("--files", f)
                 self.assertEqual((families(out), out["suites"], out["asr_full"]),
                                  ({"r2t2", "qwen3-asr"}, "asr", "true"))
+        # each model loads its own xclbin folder
+        out = cli("--files", "src/xclbins/Confucius4-R2T2-NPU2/a.xclbin")
+        self.assertEqual((families(out), out["suites"], out["asr_full"]), ({"r2t2"}, "asr", "true"))
+        out = cli("--files", "src/xclbins/Qwen3-ASR-1.7B-NPU2/a.xclbin")
+        self.assertEqual((families(out), out["suites"]), ({"qwen3-asr"}, "asr"))
 
     def test_family_suites_route_by_catalog_label(self):
         """Decision, embedding and transcription entries go to the suite that
