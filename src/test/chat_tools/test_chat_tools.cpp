@@ -1458,6 +1458,109 @@ void test_glm_template_capabilities() {
     CHECK(step.original_caps().supports_tools);
 }
 
+// Flint 1.1's chat_template.jinja, verbatim
+const std::string FLINT_TEMPLATE = R"JINJA({%- macro flint_text(t) -%}
+{%- if t is string -%}
+{{- t | replace("\x00", "") | replace("<think>", "") | replace("</think>", "") | replace("<|begin_of_text|>", "&lt;|begin_of_text|&gt;") | replace("<|end_of_text|>", "&lt;|end_of_text|&gt;") | replace("<|system|>", "&lt;|system|&gt;") | replace("<|developer|>", "&lt;|developer|&gt;") | replace("<|user|>", "&lt;|user|&gt;") | replace("<|assistant|>", "&lt;|assistant|&gt;") | replace("<|observation|>", "&lt;|observation|&gt;") -}}
+{%- else -%}
+{{- t -}}
+{%- endif -%}
+{%- endmacro -%}
+{%- set tool_preamble -%}
+{%- if tools %}<|system|>
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{%- for tool in tools %}
+{%- set fn = tool.function if tool.function is defined else tool %}
+{{ fn | tojson(ensure_ascii=False) }}
+{%- endfor %}
+</tools>
+
+For each function call, output the function name and arguments within the following XML format:
+<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call>
+{% endif -%}
+{%- endset -%}
+{%- set ns = namespace(tools_pending=true) -%}
+{%- for m in messages -%}
+{%- if ns.tools_pending and m.role != 'system' -%}
+{{ tool_preamble }}
+{%- set ns.tools_pending = false -%}
+{%- endif -%}
+{%- if m.role == 'system' -%}
+<|system|>{{ flint_text(m.content) }}
+{%- elif m.role == 'developer' -%}
+<|developer|>{{ flint_text(m.content) }}
+{%- elif m.role == 'user' -%}
+<|user|>{{ flint_text(m.content) }}
+{%- elif m.role == 'assistant' -%}
+<|assistant|>
+{%- if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif -%}
+{%- if m.content %}{{ m.content }}{% endif -%}
+{%- if m.tool_calls -%}
+{%- for tc in m.tool_calls -%}
+{%- set fn = tc.function if tc.function is defined else tc -%}
+<tool_call>{{ fn.name }}
+{%- for k, v in fn.arguments.items() -%}
+<arg_key>{{ k }}</arg_key><arg_value>{{ v | tojson(ensure_ascii=False) if v is not string else v }}</arg_value>
+{%- endfor -%}
+</tool_call>
+{%- endfor -%}
+{%- endif -%}
+{%- elif m.role == 'tool' -%}
+<|observation|><tool_response>{{ flint_text(m.content) }}</tool_response>
+{%- endif -%}
+{%- endfor -%}
+{%- if ns.tools_pending -%}
+{{ tool_preamble }}
+{%- endif -%}
+{%- if add_generation_prompt -%}
+<|assistant|>
+{%- endif -%}
+)JINJA";
+
+void test_flint_template() {
+    std::printf("Flint's template renders string arguments as GLM XML and lists its tools after the system turns\n");
+    auto no_token = [](const std::string&) { return false; };
+    CHECK_EQ(chat_format_name(chat_format_detect(FLINT_TEMPLATE, no_token).kind), "glm_xml");
+    minja::chat_template flint(FLINT_TEMPLATE, "", "");
+    const minja::chat_template_caps& caps = flint.original_caps();
+    CHECK(caps.supports_tools);
+    CHECK(caps.supports_tool_calls);
+    CHECK(caps.requires_object_arguments);
+    CHECK(caps.supports_tool_responses);
+    minja::chat_template_inputs inputs;
+    // as an OpenAI client sends it back: the arguments are a JSON string
+    inputs.messages = json::array({
+        {{"role", "system"}, {"content", "Be brief."}},
+        {{"role", "user"}, {"content", "Weather in Paris?"}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({call("get_weather", "{\"city\": \"Paris\", \"days\": 3}")})}},
+        {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "18 C"}},
+    });
+    inputs.tools = TOOLS;
+    minja::chat_template_options opt;
+    opt.polyfill_tool_responses = false;
+    const std::string prompt = flint.apply(inputs, opt);
+    CHECK(prompt.rfind("<|system|>Be brief.<|system|>\n# Tools\n", 0) == 0);
+    CHECK(prompt.find("</tools>\n\nFor each function call") != std::string::npos);
+    CHECK(prompt.find("</tool_call>\n<|user|>Weather in Paris?<|assistant|><tool_call>get_weather"
+                      "<arg_key>city</arg_key><arg_value>Paris</arg_value>"
+                      "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call>"
+                      "<|observation|><tool_response>18 C</tool_response><|assistant|>") != std::string::npos);
+    CHECK(prompt.find("\"tool_calls\"") == std::string::npos);
+
+    // flint_text drops NULs and <think> markers from what users write and escapes the turn tokens,
+    // which takes minja's replace filter and its "\x00"
+    minja::chat_template_inputs typed;
+    typed.messages = json::array({{{"role", "user"}, {"content", std::string("a<think>b\0x00</think><|user|>c", 30)}}});
+    typed.add_generation_prompt = false;
+    CHECK_EQ(flint.apply(typed, opt), "<|user|>abx00&lt;|user|&gt;c");
+}
+
 void test_minja_template_exception() {
     std::printf("minja raise_exception throws TemplateException while other errors stay runtime_error\n");
     // Template calling raise_exception inside nested control flow must surface minja::TemplateException
@@ -2356,6 +2459,7 @@ int main() {
     test_minja_tojson_ensure_ascii();
     test_minja_call_postfix();
     test_glm_template_capabilities();
+    test_flint_template();
     test_minja_template_exception();
     test_minicpm_detection();
     test_minicpm_parse();
