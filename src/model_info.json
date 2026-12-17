@@ -6386,18 +6386,6 @@
     "qwen3-asr:1.7b": [
         {
             "type": "file",
-            "oid": "61df2d576d06d26bf1840187b19a69860a5f9a51",
-            "size": 1720,
-            "path": ".gitattributes"
-        },
-        {
-            "type": "file",
-            "oid": "3a67d43f21febda213ff36efdb60ef10019af7f3",
-            "size": 57456,
-            "path": "README.md"
-        },
-        {
-            "type": "file",
             "oid": "ef50610f9d110f6515a4c04a6d00c5de71af3576",
             "size": 635000472,
             "lfs": {
