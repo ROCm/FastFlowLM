@@ -249,7 +249,9 @@ outputs:
     description: >
       The smoke model when it stands in for shared code alone (changes.py
       hipep_core_only): Test Windows HIPEP runs its core cases only, leaving
-      the variant ones to the nightly. Empty otherwise.
+      the variant ones to the nightly. Empty otherwise, and when the change
+      touches the oga-hipep backend's own code or the tests of the suites
+      that job runs: then every case.
     value: ${{ steps.changes.outputs.hipep_core_only }}
 
 runs:

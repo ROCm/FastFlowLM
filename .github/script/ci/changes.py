@@ -2252,12 +2252,13 @@ GPU_FEATURE_KEYS = ("tools", "positional_tool_results", "vlm")
 
 
 def gpu_features(entry: dict) -> int:
-    """How many of the GPU_FEATURE_KEYS flags, the reasoning label and
-    details.think an oga-hipep catalog entry turns on."""
+    """How many features an oga-hipep catalog entry turns on: each
+    GPU_FEATURE_KEYS flag, and reasoning once, whether the "reasoning" label
+    or details.think says so (most reasoning entries carry both)."""
     labels = entry.get("label") if isinstance(entry.get("label"), list) else []
     details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
     return (sum(1 for k in GPU_FEATURE_KEYS if entry.get(k) is True)
-            + ("reasoning" in labels) + (details.get("think") is True))
+            + ("reasoning" in labels or details.get("think") is True))
 
 
 def gpu_smallest_models(catalog: dict[str, dict]) -> dict:

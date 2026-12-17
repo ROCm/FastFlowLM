@@ -904,6 +904,12 @@ class HipepSmoke(unittest.TestCase):
                 pair = {"0-oga-hipep:1b": {"details": {"family": "y"}, "size": 5},
                         "b-oga-hipep:1b": {"details": {"family": "y"}, "size": 5, **flag}}
                 self.assertEqual(changes.gpu_smallest_models(pair), {"y": "b-oga-hipep:1b"})
+        # Reasoning counts once, whether the label, details.think or both say so.
+        both = {"label": ["reasoning"], "details": {"family": "z", "think": True}}
+        self.assertEqual(changes.gpu_features(both), 1)
+        pair = {"0-oga-hipep:1b": {"details": {"family": "z"}, "size": 5, "tools": True, "vlm": True},
+                "b-oga-hipep:1b": {"size": 5, **both}}
+        self.assertEqual(changes.gpu_smallest_models(pair), {"z": "0-oga-hipep:1b"})
 
     def test_the_extension_files_run_no_hipep(self):
         # HIPEP never builds or loads the model-extension bundle: its schema and CMake
