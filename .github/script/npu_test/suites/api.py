@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 
 from ..harness import FAIL, PASS, SKIP, WARN, Result, ServerGone, expect
-from ..plan import GPU_BACKENDS
+from ..plan import API_CAPPED_MODULES, GPU_BACKENDS
 
 NAME = "api"
 DESCRIPTION = "OpenAI API and usage contract tests from src/test, per model"
@@ -95,6 +95,10 @@ USAGE_TIER_LINE = re.compile(r'^TIER = "(\w+)"', re.MULTILINE)
 LIST_LINE = re.compile(r"^(\S+) tier=(\w+) ")
 LIST_TIMEOUT = 120
 MANUAL_WHY = "manual: needs what no CI job provides (see its docstring)"
+# A capped pick of a broad change (plan.api_capped): the cases of the modules
+# it does not run, reported with this reason rather than their tier's.
+CAPPED_WHY = ("broad change: api capped to test_response_shape and the changed "
+              "modules (plan.API_BROAD_FAMILIES)")
 
 
 class CaseSelection:
@@ -103,10 +107,13 @@ class CaseSelection:
     a CI tier runs whatever the tiers."""
 
     def __init__(self, tiers: list[str] | None, sensitive: list[str] | None,
-                 modules: list[str] | None = None):
+                 modules: list[str] | None = None, only_modules: list[str] | None = None):
         self.tiers = tiers
         self.sensitive = sensitive
         self.modules = list(modules or [])
+        # A capped pick of a broad change (plan.api_capped): run_all.py runs
+        # only these modules and the changed ones, and the usage script not.
+        self.only_modules = None if only_modules is None else list(only_modules)
 
     def args(self) -> list[str]:
         """run_all.py's arguments for this selection."""
@@ -116,6 +123,8 @@ class CaseSelection:
         if self.sensitive:
             args += ["--sensitive", ",".join(self.sensitive)]
         run_all_modules = [m for m in self.modules if m != USAGE_MODULE]
+        if self.only_modules is not None:
+            args += ["--modules", ",".join(dict.fromkeys(self.only_modules + run_all_modules))]
         if run_all_modules:
             args += ["--all-tiers", ",".join(run_all_modules)]
         return args
@@ -123,6 +132,8 @@ class CaseSelection:
     def runs_usage(self, tier: str | None) -> bool:
         """Whether the usage script, whose tests are of this tier, runs."""
         tier = tier or "full"
+        if self.only_modules is not None and USAGE_MODULE not in self.modules:
+            return False
         if self.tiers is None or USAGE_MODULE in self.modules:
             return tier in CI_CASE_TIERS
         return tier in self.tiers
@@ -161,8 +172,14 @@ def case_selection(ctx, model: str = "") -> CaseSelection:
     if sensitive is None:
         sensitive = next((tags for prefix, tags in SENSITIVE_BY_LABEL.items()
                           if label.startswith(prefix)), None)
+    # A broad change caps the api picks of most touched families (plan.py
+    # API_BROAD_FAMILIES): such a model runs the response shape module and the
+    # changed ones; the full contract stays on the OS pick and the server panel.
+    plan = getattr(ctx, "plan", None)
+    capped = plan.api_capped() if model and plan is not None and hasattr(plan, "api_capped") else set()
+    only_modules = list(API_CAPPED_MODULES) if model in capped else None
     return CaseSelection(list(tiers) if tiers is not None else None,
-                         sorted(sensitive) if sensitive else None, modules)
+                         sorted(sensitive) if sensitive else None, modules, only_modules)
 
 
 def usage_tier(script: Path) -> str | None:
@@ -252,17 +269,20 @@ def run_all_modules(run_all: Path) -> set[str] | None:
 
 
 def deselect(ctx, model: str, every_case: dict[str, str] | None,
-             picked: dict[str, str] | None) -> None:
+             picked: dict[str, str] | None, run_modules: set[str] | None = None) -> None:
     """Reports the cases of run_all.py this job leaves out for model in
     ctx.deselected, as the harness does its own (Case.gate): the summary
     counts them and results.json lists them. A manual case is among them on
-    every job, the nightly too."""
+    every job, the nightly too. run_modules, for a capped pick of a broad
+    change, the modules it runs: the cases of the others say so (CAPPED_WHY)."""
     if every_case is None or picked is None:
         return
     for name, tier in every_case.items():
         if name not in picked:
-            ctx.deselected.append({"suite": NAME, "case": name, "model": model, "tier": tier,
-                                   "why": MANUAL_WHY if tier == "manual" else f"{tier} tier"})
+            why = MANUAL_WHY if tier == "manual" else f"{tier} tier"
+            if tier != "manual" and run_modules is not None and name.split(".")[0] not in run_modules:
+                why = CAPPED_WHY
+            ctx.deselected.append({"suite": NAME, "case": name, "model": model, "tier": tier, "why": why})
 
 
 # test_device_load.activity_belongs_to_the_serving_process (the #1160 guard)
@@ -421,7 +441,9 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
         # A warning rather than a silence: the report would otherwise look
         # as if this job left nothing out.
         ctx.record(Result(NAME, "case_listing", WARN, model, "; ".join(errors)))
-    deselect(ctx, model, every_case, picked)
+    run_modules = (None if selection.only_modules is None else
+                   set(selection.only_modules) | {m for m in selection.modules if m != USAGE_MODULE})
+    deselect(ctx, model, every_case, picked, run_modules)
     with ctx.case(NAME, "openai_api_test", model, server, tier="core",
                   os_reviewed="runs run_all.py as a process; its modules' cases carry "
                               "their own sensitivities") as case:
@@ -438,9 +460,10 @@ def test_model(ctx, server, model: str, run_all: Path, usage: Path) -> None:
         parser.check(out)
     tier = usage_tier(usage)
     if not selection.runs_usage(tier):
+        capped = selection.only_modules is not None and tier != "manual"
         ctx.deselected.extend(
             {"suite": NAME, "case": name, "model": model, "tier": tier or "full",
-             "why": MANUAL_WHY if tier == "manual" else f"{tier or 'full'} tier"}
+             "why": MANUAL_WHY if tier == "manual" else CAPPED_WHY if capped else f"{tier or 'full'} tier"}
             for name in USAGE_TESTS.values())
         return
     with ctx.case(NAME, "openai_usage", model, server, tier="core",

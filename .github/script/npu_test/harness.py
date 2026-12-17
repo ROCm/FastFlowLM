@@ -513,12 +513,19 @@ def render_markdown(report: dict) -> str:
         # The api suite's manual cases (src/test/openai_api_test) run in no CI
         # job: counted on their own, so they do not read as the nightly's.
         # deselected has a row per model; the counts are of distinct cases.
-        cases = {(d.get("suite"), d.get("case")): d.get("tier") for d in report["deselected"]}
+        # A broad change's capped api picks (plan.api_capped) leave out cases
+        # for that reason, not their tier: counted by model on their own.
+        capped = sorted({d.get("model") for d in report["deselected"]
+                         if str(d.get("why", "")).startswith("broad change:")})
+        rows = [d for d in report["deselected"] if not str(d.get("why", "")).startswith("broad change:")]
+        cases = {(d.get("suite"), d.get("case")): d.get("tier") for d in rows}
         manual = sum(1 for tier in cases.values() if tier == "manual")
         tiered = len(cases) - manual
         left = [f"{tiered} cases left to another tier"] if tiered else []
         if manual:
             left.append(f"{manual} manual cases no CI job runs")
+        if capped:
+            left.append(f"api capped on {len(capped)} models of a broad change")
         lines[-2] += f" {' and '.join(left)} (results.json lists them)."
     notable = [r for r in report["results"] if r["status"] in (FAIL, WARN)]
     if notable:

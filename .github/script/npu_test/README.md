@@ -122,7 +122,13 @@ On a pull request, `.github/script/ci/changes.py` also picks the suites: only
 those the changed files can affect (an ASR-only change runs `asr`, a d3-only
 change `decision`, a chat engine change `chat`, `prefix_cache` and `api`, the
 last with one model of each family it touches), or all of them
-when any changed file is shared code. The HRX packages never run `api` or
+when any changed file is shared code. A broad change, one whose `api` picks
+span more than `API_BROAD_FAMILIES` (8) touched families, keeps the whole
+`api` contract on the OS pick, the server panel, the draft families' models
+and the models it adds; every other pick runs only `test_response_shape` and
+the modules the change edits (`plan.py` `api_capped`). Otherwise such a change
+runs the contract on 30 models per XRT job, three to four hours, past the
+120-minute job and merge queue limits. The HRX packages never run `api` or
 `serving`, which test server logic the backend does not touch. Test Windows
 HIPEP runs when the change reaches an oga-hipep model: the oga-hipep backend
 or its catalog entries, the frontend of a family with an oga-hipep entry
@@ -186,7 +192,10 @@ memory dedicated to each GPU, which Windows leaves out of its own figure
   required models with 10 hours instead of 2 (their new revisions download
   within the job, 7 hours for all of them, a failure if one does not, and a
   change may add or re-pin many); when a model the run tests is larger than
-  `npu-runners` holds (gpt-oss, for a change to its family); or when
+  `npu-runners` holds (gpt-oss, for a change to its family), except in the
+  merge queue (`hipep_machines.py --merge-queue`: the pull request's run has
+  tested it there, and one Halo would hold the queue for hours; the changes
+  job's log names the models the queue leaves untested); or when
   `npu-runners` does not run (`FLM_HIPEP_MACHINES`). The changes job prints
   why it runs, or that it is not needed.
 - `npu-runners`: the shared NPU test runners (`npu`, `sweep`: STX, Krackan and

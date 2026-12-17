@@ -290,6 +290,21 @@ PANELS = {
 # TWO_DRAFTER_FAMILIES holds the same families, so its outputs say so too.
 API_EVERY_TOUCHED_MODEL = {"gemma4e-dflash", "gemma4e-dflash-flash"}
 
+# A broad change: one that touches more chat families than this through their
+# api picks (_api_touched, draft families aside), such as a shared AutoModel
+# path that edits many frontends at once (#1371: 30 picks). The whole api
+# contract on every pick takes three to four hours per XRT job, past the
+# 120-minute job and merge queue limits. Above it, the api suite keeps the
+# full pr-tier contract on the OS pick (API_PR_BY_OS), the server panel
+# (PANELS["server"]), every model of a draft family and the models the change
+# adds; every other pick runs only the response shape module and the modules
+# the change edits (api_capped, suites/api.py). The count, not changes.py,
+# decides, so a pull request, its merge queue entry and the push to main
+# follow the same rule. The nightly's full tier is unchanged.
+API_BROAD_FAMILIES = 8
+# What a capped pick still runs: the response contract every model must meet.
+API_CAPPED_MODULES = ["test_response_shape"]
+
 INSTALL_CHAT = ["qwen3:0.6b"]
 
 
@@ -489,6 +504,21 @@ class Plan:
                 continue
             out.append(self._pick(family, members))
         return out
+
+    def api_capped(self) -> set[str]:
+        """The api models that run only API_CAPPED_MODULES and the changed
+        modules: on a broad change (more than API_BROAD_FAMILIES api picks of
+        touched families, draft families aside), every pick but the OS pick,
+        the server panel, the draft families' models and the added models.
+        Empty off the NPU pr tier and for a run that names its models."""
+        if self.tier != "pr" or self.backend or self.only_models:
+            return set()
+        picks = [m for m in self._api_touched()
+                 if self.catalog[m].family not in API_EVERY_TOUCHED_MODEL]
+        if len(picks) <= API_BROAD_FAMILIES:
+            return set()
+        keep = set(API_PR_BY_OS.get(self.host_os, [])) | set(PANELS["server"]) | set(self.required)
+        return {m for m in picks if m not in keep}
 
     def chat(self) -> list[str]:
         # --models names exactly what to test, whatever the tier would pick.
