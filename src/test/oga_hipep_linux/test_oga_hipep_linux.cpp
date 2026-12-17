@@ -554,6 +554,10 @@ void TestGlibcTooOldDoesNotDownload() {
         REQUIRE(Contains(text, std::string("reports glibc '") + host + "'"));
         REQUIRE(Contains(text, "The download was not started"));
         REQUIRE(Contains(text, "HIPEP_PKG_ROOT"));
+        REQUIRE(Contains(text, "supports Ubuntu 26.04 or later"));
+        REQUIRE(Contains(text, "Ubuntu 24.04, Ubuntu 25.10 or Debian 13"));
+        // The archive is what does not load here, so the generic "unzip it yourself" advice must not appear.
+        REQUIRE(!Contains(text, "yourself"));
         REQUIRE(!downloaded);
         REQUIRE(!fs::exists(fixture.managed()));
     }
@@ -576,6 +580,18 @@ void TestGlibcNewEnoughInstalls() {
         fixture.environment(), HooksRequiring(fixture, "2.39", "2.4", &downloaded));
     REQUIRE(package.bin == fixture.managed() / "lib");
     REQUIRE(downloaded);
+}
+
+/// \brief the "unzip it yourself" advice stays for failures that unzipping can fix, such as a failed download
+void TestOtherInstallFailuresKeepTheUnzipAdvice() {
+    Fixture fixture;
+    auto hooks = HooksRequiring(fixture, "2.43", "2.43", nullptr);
+    hooks.download = [](const download_utils::DownloadRequest&, std::function<void(double)>) { return false; };
+    const std::string text = Throws<std::runtime_error>(
+        [&] { (void)flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks); });
+    REQUIRE(Contains(text, "failed to download hip-ep"));
+    REQUIRE(Contains(text, "Or unzip hipep-test.zip yourself and set HIPEP_PKG_ROOT to its root."));
+    REQUIRE(!Contains(text, "supports Ubuntu 26.04"));
 }
 
 void TestInstalledPackageSkipsTheGlibcCheck() {
@@ -626,6 +642,8 @@ void TestRealHostGlibc() {
     REQUIRE(Contains(text, "needs glibc 99.0"));
     REQUIRE(Contains(text, "reports glibc '"));
     REQUIRE(Contains(text, "The download was not started"));
+    REQUIRE(Contains(text, "supports Ubuntu 26.04 or later"));
+    REQUIRE(!Contains(text, "yourself"));
     REQUIRE(!refuse_downloaded);
     REQUIRE(!fs::exists(refuse.managed()));
     std::cout << "  host glibc check refused with: " << text << "\n";
@@ -678,6 +696,7 @@ int main() {
         {"usage lock throws when removed after flock", TestUsageLockThrowsWhenRemovedAfterFlock},
         {"glibc older than the pin does not download", TestGlibcTooOldDoesNotDownload},
         {"glibc new enough installs", TestGlibcNewEnoughInstalls},
+        {"other install failures keep the unzip advice", TestOtherInstallFailuresKeepTheUnzipAdvice},
         {"an installed package skips the glibc check", TestInstalledPackageSkipsTheGlibcCheck},
         {"HIPEP_PKG_ROOT skips the glibc check", TestHipepPkgRootSkipsTheGlibcCheck},
         {"the real host glibc is read before download", TestRealHostGlibc},

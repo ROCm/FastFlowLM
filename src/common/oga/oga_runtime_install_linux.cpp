@@ -532,15 +532,24 @@ bool GlibcSatisfies(std::string_view host, std::string_view required) {
     return host_version->second >= required_version->second;
 }
 
+/// \brief the host glibc is older than the archive needs. Its own type, so EnsureWith does not add
+///        "unzip the archive yourself": that archive will not load on this host either.
+class HostGlibcTooOld : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 /// \brief refuse the auto-install before any directory is created or any byte is downloaded
 void EnsureGlibc(const Hooks& hooks) {
     if (!hooks.release.minimum_glibc || hooks.release.minimum_glibc->empty()) return;
     const std::string host = hooks.glibc_version();
     const std::string& required = *hooks.release.minimum_glibc;
     if (GlibcSatisfies(host, required)) return;
-    throw std::runtime_error("this hip-ep package needs glibc " + required +
-                             " or newer; this host reports glibc '" + host +
-                             "'. The download was not started");
+    throw HostGlibcTooOld("this hip-ep package needs glibc " + required +
+                          " or newer; this host reports glibc '" + host +
+                          "'. The automatic install on Linux supports Ubuntu 26.04 or later. On an older system, "
+                          "such as Ubuntu 24.04, Ubuntu 25.10 or Debian 13, set HIPEP_PKG_ROOT to a hip-ep package "
+                          "built for this host. The download was not started");
 }
 
 Package InstallManagedPackage(const PackageEnvironment& environment, const Hooks& hooks,
@@ -714,6 +723,9 @@ Package EnsureWith(const PackageEnvironment& environment, const Hooks& hooks,
     if (auto package = FirstUsablePackage(search, model_minimum)) return *package;
     try {
         return InstallManagedPackage(environment, hooks, model_minimum);
+    } catch (const HostGlibcTooOld& error) {
+        throw std::runtime_error(std::string("no usable hip-ep package, and installing hip-ep ") +
+                                 hooks.release.version + " failed: " + error.what());
     } catch (const std::runtime_error& error) {
         throw std::runtime_error(std::string("no usable hip-ep package, and installing hip-ep ") +
                                  hooks.release.version + " failed: " + error.what() +
