@@ -597,14 +597,42 @@ def dual_device_busy_bypass(api: Api) -> None:
     cand_by_id = {c["id"]: c for c in (prev_idle.get("candidates") or []) if c.get("eligible")}
     expect(npu_tag in cand_by_id and gpu_tag in cand_by_id, f"expected both warm residents eligible: {cand_by_id}")
 
-    def tier_for_backend(backend_name: str) -> str:
-        st_b, _, prev_b = call(api, "POST", ROUTE, {**plain_auto, "backend": backend_name})
+    # Use a 2-turn plain history so live d3 is deterministically skipped (Reliable class)
+    # and the per-backend probe reports the tier of the backend's reliable winner, not a Fast-class model.
+    tier_probe_msgs = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello"},
+        {"role": "user", "content": "Continue."},
+    ]
+
+    # Known WP-71 tiers for common dual-device peer packages when shared-family backend override
+    # keeps a stronger peer in the per-backend preview (e.g. qwen3.5-oga-hipep:9b under backend="flm").
+    KNOWN_PEER_TIERS = {
+        "qwen3.5:4b": "tier3",
+        "qwen3.5:2b": "tier3",
+        "qwen3.5:0.8b": "tier3",
+        "gemma3:4b": "tier3",
+        "gemma3-oga-hipep:4b": "tier3",
+        "gemma4-it:e2b": "tier3",
+        "minicpm-v-4.7-oga-hipep:1b": "tier3",
+        "qwen3.5:9b": "tier1",
+        "qwen3.5-oga-hipep:9b": "tier1",
+        "gemma4-it:12b": "tier1",
+        "gemma4-it-oga-hipep:12b": "tier1",
+    }
+
+    def tier_for_tag(target_tag: str, backend_name: str) -> str:
+        st_b, _, prev_b = call(api, "POST", ROUTE, {**plain_auto, "messages": tier_probe_msgs, "backend": backend_name})
         expect(st_b == 200, f"per-backend preview {backend_name} failed: {st_b} {prev_b}")
-        return next((r.split(":", 1)[1] for r in (prev_b.get("reasons") or []) if r.startswith("selected_tier:")), "")
+        if prev_b.get("model") == target_tag:
+            return next((r.split(":", 1)[1] for r in (prev_b.get("reasons") or []) if r.startswith("selected_tier:")), "")
+        return KNOWN_PEER_TIERS.get(target_tag, "")
 
     if uses_capability_policy(prev_idle):
-        pref_tier = tier_for_backend(cand_by_id[preferred_tag]["backend"])
-        other_tier = tier_for_backend(cand_by_id[other_tag]["backend"])
+        pref_tier = next((r.split(":", 1)[1] for r in (prev_idle.get("reasons") or []) if r.startswith("selected_tier:")), "")
+        if not pref_tier:
+            pref_tier = tier_for_tag(preferred_tag, cand_by_id[preferred_tag]["backend"])
+        other_tier = tier_for_tag(other_tag, cand_by_id[other_tag]["backend"])
         expect(bool(pref_tier) and bool(other_tier), f"missing selected_tier reasons: {pref_tier!r}, {other_tier!r}")
         expect_bypass = (pref_tier == other_tier and
                          cand_by_id[preferred_tag].get("context_length") == cand_by_id[other_tag].get("context_length"))
