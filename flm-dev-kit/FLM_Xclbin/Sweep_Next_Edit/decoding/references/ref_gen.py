@@ -3,7 +3,10 @@
 
 """Reference tensors for host/host.cpp, from transformers (fp32) on the upstream GGUF.
 
-usage: python ref_gen.py <model.gguf> <prompt.txt> [--layers 0 13 27] [--max-tokens 1024] [--out FILE]
+usage: python ref_gen.py <model.gguf> <prompt.txt> [--layers 0 13 27] [--max-tokens 1024] [--hidden-pad 1024] [--out FILE]
+
+--hidden-pad: the 0.5B package is zero-padded to hidden 1024 (896 real); its residual stream carries zeros in the
+pad lanes, so the layer input / output and the LM-head input are written zero-padded to that width.
 """
 
 import argparse
@@ -29,6 +32,7 @@ def main():
     ap.add_argument("prompt")
     ap.add_argument("--layers", type=int, nargs="+", default=[0, 13, 27])
     ap.add_argument("--max-tokens", type=int, default=1024)
+    ap.add_argument("--hidden-pad", type=int, default=0)
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "SWEEP_NEXT_EDIT_1_5B_ref.safetensors"))
     args = ap.parse_args()
 
@@ -46,6 +50,10 @@ def main():
     cfg = model.config
     head_dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
     kv_heads = cfg.num_key_value_heads
+
+    def pad(x):
+        extra = max(args.hidden_pad - x.shape[-1], 0)
+        return torch.nn.functional.pad(x, (0, extra))
 
     captured = {}
 
@@ -84,14 +92,14 @@ def main():
             k = k - layers[i].self_attn.k_proj.bias.view(kv_heads, head_dim)
             k = k.repeat_interleave(KV_REPEAT, dim=1).reshape(T, -1)
             v = v.repeat_interleave(KV_REPEAT, dim=1).reshape(T, -1)
-            tensors[f"layer_{i}_input"] = captured[f"layer_{i}_input"][0].to(torch.bfloat16).contiguous()
-            tensors[f"layer_{i}_output"] = captured[f"layer_{i}_output"][0].to(torch.bfloat16).contiguous()
+            tensors[f"layer_{i}_input"] = pad(captured[f"layer_{i}_input"][0]).to(torch.bfloat16).contiguous()
+            tensors[f"layer_{i}_output"] = pad(captured[f"layer_{i}_output"][0]).to(torch.bfloat16).contiguous()
             tensors[f"layer_{i}_k_cache"] = k.to(torch.bfloat16).contiguous()
             tensors[f"layer_{i}_v_cache"] = v.to(torch.bfloat16).contiguous()
 
         head_x = captured[f"layer_{last}_output"][0, -1].to(torch.bfloat16)
         logits = model.lm_head(model.model.norm(head_x.float()))
-        tensors["lm_head_x"] = head_x.contiguous()
+        tensors["lm_head_x"] = pad(head_x).contiguous()
         tensors["lm_head_logits"] = logits.to(torch.bfloat16).contiguous()
         print("lm_head top-1:", int(logits.argmax()))
 

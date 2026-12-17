@@ -17,7 +17,7 @@ inline void rms_norm(
     const bf16 *restrict x,
     const bf16 *restrict w
 ){
-    _rms_norm<MODEL_DIM>(y, x, w, 1e-6f);
+    _rms_norm<MODEL_DIM>(y, x, w, RMS_NORM_EPS);
 }
 
 

@@ -5,9 +5,10 @@
 
 # Sweep Next-Edit decoding layer
 
-`layer.xclbin` for `sweep-next-edit:1.5b` (Qwen2 decoder, Q8_0 weights). A copy of
-`../../generic_decoding_layer` cut down to this model; the overlay, tile placement and
-the DDR layout are the generic ones (see that folder's README), with three changes.
+`layer.xclbin` for `sweep-next-edit:1.5b` (`MODEL_TYPE=SWEEP_NEXT_EDIT_1_5B`, the default) and
+`sweep-next-edit:0.5b` (`SWEEP_NEXT_EDIT_0_5B`) (Qwen2 decoder, Q8_0 weights). A copy of
+`../../generic_decoding_layer` cut down to these models; the overlay, tile placement and
+the DDR layout are the generic ones (see that folder's README), with these changes.
 
 ## What differs from generic_decoding_layer
 
@@ -33,22 +34,35 @@ the DDR layout are the generic ones (see that folder's README), with three chang
    8960 -> 9216 and the LM head to a multiple of 32 rows. `ATTN_IMPL_1x8x1` pads each
    3-head Q group to 8.
 
-RTP addresses of this build (`build/SWEEP_NEXT_EDIT_1_5B/xclbins/rtp_addresses.txt`):
-RMS 52224, proj 49664, attention QK 5120, attention KV 33536.
+4. **0.5B padding.** The converter zero-pads the 0.5B to the shapes the cores take:
+   hidden 896 -> 1024, Q heads 14 -> 16 (zero heads in slots 7 and 15), KV 2 -> 4 as above,
+   FFN 4864 -> 5120. The norm weights are scaled by sqrt(896/1024) and the RMS eps is
+   per model (`RMS_NORM_EPS` in `models/*.h`: 1e-6 for the 1.5B, 8.75e-7 = 1e-6 x 896/1024
+   for the 0.5B), so the mean over the padded 1024 lanes gives the 896-lane result.
+
+RTP addresses (`build/<MODEL_TYPE>/xclbins/rtp_addresses.txt`):
+
+| | RMS | proj | attention QK | attention KV |
+|---|---|---|---|---|
+| 1.5B | 52224 | 49664 | 5120 | 33536 |
+| 0.5B | 51200 | 49664 | 3072 | 33280 |
 
 ## Build and test
 
 ```shell
 make route      # IRON -> MLIR (make link does nothing in this Makefile)
 make bitstream  # build/SWEEP_NEXT_EDIT_1_5B/xclbins/layer.xclbin
+make bitstream MODEL_TYPE=SWEEP_NEXT_EDIT_0_5B
 make host
 
 # reference: transformers (fp32) on the upstream GGUF
 python references/ref_gen.py <sweep-next-edit-1.5b.q8_0.v2.gguf> <prompt.txt> --max-tokens 1001
+# 0.5B: --layers 0 12 23 --hidden-pad 1024 --out references/SWEEP_NEXT_EDIT_0_5B_ref.safetensors
 
 # <pkg>: the model folder (model.q4nx, config.json); config.json needs addr_qk / addr_kv
 # for host_common's LM_Config (5120 / 33536)
 ./run.exe -p <pkg> -l 0     # also -l 13, -l 27
+./run.exe -m SWEEP_NEXT_EDIT_0_5B -p <pkg> -l 0   # addr_qk / addr_kv 3072 / 33280
 ```
 
 The test runs one layer token by token over the prompt and prints PASSED / FAILED:
