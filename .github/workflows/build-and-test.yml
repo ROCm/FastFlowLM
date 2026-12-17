@@ -634,19 +634,25 @@ jobs:
       # Halo) runs below the full tier only when the others cannot test the
       # change: its new weights, or a model larger than they hold. The repository variable
       # FLM_HIPEP_MACHINES names other kinds, or "none", without a commit,
-      # e.g. while a kind's only runner is down.
+      # e.g. while a kind's only runner is down. In the merge queue a standby
+      # kind runs only when no other kind runs or the change gives models new
+      # weights (--merge-queue): the one Halo would hold the queue for hours
+      # (its job takes about two), and the pull request's run tested there.
       - name: Pick HIPEP machines
         id: hipep
         env:
           ONLY: ${{ vars.FLM_HIPEP_MACHINES }}
+          MERGE_QUEUE: ${{ github.event_name == 'merge_group' }}
           TIER: ${{ steps.detect.outputs.tier }}
           CHANGED: ${{ steps.detect.outputs.hipep-models }}
           FAMILIES: ${{ steps.detect.outputs.hipep-families }}
           # the smoke test's models size the machines and minutes as a --models run would
           MODELS: ${{ steps.detect.outputs.hipep-smoke || inputs.models }}
         run: |
+          mq=()
+          if [ "${MERGE_QUEUE}" = "true" ]; then mq=(--merge-queue); fi
           python3 .github/script/ci/hipep_machines.py --tier "${TIER}" --changed-models "${CHANGED}" \
-            --families "${FAMILIES}" --models "${MODELS}" --only "${ONLY}" --github-output
+            --families "${FAMILIES}" --models "${MODELS}" --only "${ONLY}" "${mq[@]}" --github-output
 
   # The CI's own checks: its unit tests (change detection, the test plan,
   # the dev-kit and swap scripts, which also check src/model_list.json and

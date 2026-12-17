@@ -397,6 +397,28 @@ class ApiCaseSelection(unittest.TestCase):
         ctx = _ctx(label="windows-hipep-npu-runners", core_only_models={"smoke:1b"}, added=lambda m: True)
         self.assertIsNone(api.case_selection(ctx, "smoke:1b").tiers)
 
+    def test_a_capped_pick_runs_the_shape_and_changed_modules_only(self) -> None:
+        """A broad change's capped pick (plan.api_capped) runs only the
+        response shape module and the changed modules, and no usage script;
+        the other models of the job keep the full selection."""
+        plan = SimpleNamespace(api_capped=lambda: {"fam:1b"})
+        ctx = _ctx(label="windows-xrt", plan=plan, api_modules=["test_aux_endpoints"])
+        sel = api.case_selection(ctx, "fam:1b")
+        self.assertEqual(sel.args(), ["--tier", "core,variant", "--sensitive", "os",
+                                      "--modules", "test_response_shape,test_aux_endpoints",
+                                      "--all-tiers", "test_aux_endpoints"])
+        self.assertFalse(sel.runs_usage("core"))
+        full = api.case_selection(ctx, "qwen3:0.6b")
+        self.assertIsNone(full.only_modules)
+        self.assertNotIn("--modules", full.args())
+        self.assertTrue(full.runs_usage("core"))
+        # A changed usage module still runs the usage script on a capped pick.
+        ctx = _ctx(plan=plan, api_modules=[api.USAGE_MODULE])
+        self.assertTrue(api.case_selection(ctx, "fam:1b").runs_usage("core"))
+        # A model the change adds runs every case, capped or not.
+        ctx = _ctx(plan=plan, added=lambda m: True)
+        self.assertIsNone(api.case_selection(ctx, "fam:1b").tiers)
+
     def test_hipep_keeps_variant_cases_once_the_merge_queue_is_live(self) -> None:
         """Windows HIPEP is the only job of its backend, so it is that backend's
         primary package: the variant cases it alone can run on oga-hipep (the
@@ -715,6 +737,35 @@ class ApiCaseSelection(unittest.TestCase):
         # The same case name in two suites is two cases.
         report["deselected"] = [row("c", "full"), {**row("c", "full"), "suite": "chat"}]
         self.assertIn(" 2 cases left to another tier (results.json", harness.render_markdown(report))
+
+    def test_a_capped_pick_reports_its_left_out_cases_as_capped(self) -> None:
+        """A broad change's capped pick lists the cases of the modules it does
+        not run with CAPPED_WHY, not their tier's, and the summary counts the
+        capped models apart from the tier deselections."""
+        from npu_test import harness
+        run_all = API_TESTS / "run_all.py"
+        every = api.list_cases(run_all, [])
+        ctx = _ctx(label="windows-xrt", deselected=[], plan=SimpleNamespace(api_capped=lambda: {"m:1b"}),
+                   api_modules=["test_aux_endpoints"])
+        sel = api.case_selection(ctx, "m:1b")
+        picked = api.list_cases(run_all, sel.args())
+        self.assertTrue(picked)
+        self.assertTrue(all(n.split(".")[0] in ("test_response_shape", "test_aux_endpoints") for n in picked))
+        run_modules = set(sel.only_modules) | set(sel.modules)
+        api.deselect(ctx, "m:1b", every, picked, run_modules)
+        for d in ctx.deselected:
+            module = d["case"].split(".")[0]
+            if d["tier"] == "manual":
+                self.assertEqual(d["why"], api.MANUAL_WHY)
+            elif module in run_modules:
+                self.assertEqual(d["why"], f"{d['tier']} tier")
+            else:
+                self.assertEqual(d["why"], api.CAPPED_WHY)
+        self.assertTrue(any(d["why"] == api.CAPPED_WHY for d in ctx.deselected))
+        report = {"label": "l", "tier": "pr", "flm_version": "v", "suites": ["api"], "seconds": 60,
+                  "counts": {"pass": 1, "fail": 0, "warn": 0, "skip": 0}, "results": [],
+                  "deselected": ctx.deselected}
+        self.assertIn("api capped on 1 models of a broad change", harness.render_markdown(report))
 
     def test_the_nightly_measures_device_load_on_windows_xrt_and_hipep(self) -> None:
         """The #1160 guard (test_device_load.activity_belongs_to_the_serving_process)

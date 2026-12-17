@@ -68,5 +68,19 @@
     "issue": "https://github.com/ROCm/FastFlowLM/issues/1514",
     "expires": "2027-01-15",
     "why": "the LFM2 pythonic tool grammar does not constrain objects nested in arguments, so lfm2:1.2b adds an undeclared key"
+  },
+  {
+    "suite": "api",
+    "case": "test_tool_calls.function_nested_long_bounded_pattern",
+    "models": [
+      "step3.5-flash-oga-hipep:196b-a11b"
+    ],
+    "labels": [
+      "*"
+    ],
+    "owner": "zaneni6",
+    "issue": "https://github.com/ROCm/FastFlowLM/issues/1400",
+    "expires": "2027-01-15",
+    "why": "step3.5-flash leaks a raw <function= marker into reasoning_content on the nested bounded-pattern call, intermittently on main"
   }
 ]

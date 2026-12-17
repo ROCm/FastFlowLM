@@ -283,6 +283,9 @@ def main(argv=None) -> int:
           + (f", core cases only: {', '.join(sorted(ctx.core_only_models))}" if ctx.core_only_models else "")
           + (", case tiers off" if args.case_tiers == "off" else "")
           + (f", API modules in full: {', '.join(ctx.api_modules)}" if ctx.api_modules else "")
+          + (f", broad change: api capped on {len(plan.api_capped())} picks"
+             if "api" in names and args.case_tiers != "off"
+             and os.environ.get("FLM_CASE_TIERS", "on") != "off" and plan.api_capped() else "")
           + (f", backend: {args.backend}" if args.backend else "")
           + (f", new models: {', '.join(required)}" if required else ""))
     if plan.families_only and catalog and not plan.planned(names):
