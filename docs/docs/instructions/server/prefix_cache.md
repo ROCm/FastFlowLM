@@ -170,14 +170,16 @@ When a limit is reached, FLM drops the least useful saved prompt first: older re
 The saved prompts live in the memory of the loaded model. When a request names another model, the server unloads the current one (with the default `--max-loaded-models 1`) and its saved prompts are lost, so an agent that switches between two models reads its whole system prompt again after every switch. With `--kv-spill-dir` the server writes them to a folder when it unloads the model, and reads them back when the model is loaded again:
 
 ```shell
-flm serve qwen3.5:4b --kv-spill-dir /var/tmp/flm-kv --kv-spill-max-gb 16
+flm serve qwen3:0.6b --kv-spill-dir /var/tmp/flm-kv --kv-spill-max-gb 16
 ```
 
 ```text
 [FLM]  KV spill: an unloaded model's prompt snapshots wait in /var/tmp/flm-kv (up to 16 GB)
-[FLM]  KV spill: wrote 6 prompt snapshots of qwen3.5:4b (1873 MiB) in 940 ms
-[FLM]  KV spill: read back 6 prompt snapshots of qwen3.5:4b (1873 MiB) in 610 ms
+[FLM]  KV spill: wrote 2 prompt snapshots of qwen3:0.6b (998 MiB) in 409 ms
+[FLM]  KV spill: read back 2 prompt snapshots of qwen3:0.6b (998 MiB) in 689 ms
 ```
+
+In a test with a 9,400-token system prompt and tools, switching between `qwen3:0.6b` and `qwen3.5:0.8b` on every request, the first token of each request after a switch came in 3.9 s instead of 10.2 s (`qwen3:0.6b`) and 2.3 s instead of 6.7 s (`qwen3.5:0.8b`), with the same replies.
 
 - **What is kept.** Every saved prompt of the unloaded model up to `--kv-spill-max-gb`: the shared starts (system prompt + tools) first, then the conversations, most recently used first; the ones that do not fit are left out and the log says how many. When the files of several models go over the budget, the oldest files are deleted first.
 - **Same model and settings only.** A file is read back only by the same model, from the same model files, with the same `--ctx-len` and the same FLM version. Otherwise it is ignored (the log says why) and the model starts with an empty cache, as without the option. A damaged snapshot is skipped and the others are still read back.
