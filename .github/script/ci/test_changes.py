@@ -811,14 +811,22 @@ class HipepSmoke(unittest.TestCase):
         # Standing in for shared code, the smoke model runs its core cases only.
         for files in (("src/server/rest_handler.cpp",), ("src/include/prefix_slot_cache.hpp",),
                       ("src/server/rest_handler.cpp", "src/common/chat/chat_format.cpp"),
-                      ("src/common/oga/oga_backend.cpp",), ("src/common/AutoModel/builtin_backends.cpp",),
-                      (".github/script/npu_test/plan.py",), (".github/script/npu_test/harness.py",),
-                      (".github/script/npu_test/console.py",), (".github/script/npu_test/suites/shutdown.py",),
-                      (".github/script/npu_test/assets/test_image1.jpg",), ("src/test/openai_api_test/test_usage.py",)):
+                      ("src/common/AutoModel/builtin_backends.cpp",),
+                      (".github/script/npu_test/plan.py",), (".github/script/npu_test/harness.py",)):
             with self.subTest(files=files):
                 out = self.out(*files)
                 self.assertEqual((out["hipep"], self.smoke(out), out["hipep_core_only"], out["hipep_families"]),
                                  ("true", [self.SMOKE], self.SMOKE, ""))
+
+    def test_a_change_to_its_suites_tests_runs_every_case(self):
+        # The pull request that changes a case runs it: the smoke model is not core-only.
+        for path in (".github/script/npu_test/console.py", ".github/script/npu_test/suites/shutdown.py",
+                     ".github/script/npu_test/assets/test_image1.jpg", "src/test/openai_api_test/test_usage.py"):
+            with self.subTest(path=path):
+                self.assertTrue(changes.gpu_suite_test(path))
+                out = self.out(path)
+                self.assertEqual((out["hipep"], self.smoke(out), out["hipep_core_only"]), ("true", [self.SMOKE], ""))
+        self.assertFalse(changes.gpu_suite_test("src/server/rest_handler.cpp"))
 
     def test_a_touched_gpu_family_adds_its_smallest_model(self):
         cat = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
@@ -871,6 +879,34 @@ class HipepSmoke(unittest.TestCase):
         self.assertEqual((d.hipep_smoke(), d.hipep_core_only()), (self.SMOKE, self.SMOKE))
         d.gpu_models = {self.SMOKE}
         self.assertEqual(d.hipep_core_only(), "")
+
+    def test_the_backend_itself_keeps_its_variant_cases(self):
+        # Its cancel paths (test_connections' variant cases) run on no other model.
+        out = self.out("src/common/oga/oga_engine.cpp")
+        self.assertEqual((self.smoke(out), out["hipep_core_only"]), ([self.SMOKE], ""))
+        # The machine matrix is not the backend: the smoke model stands in for it.
+        out = self.out(".github/script/ci/hipep_machines.py")
+        self.assertEqual(out["hipep_core_only"], self.SMOKE)
+
+    def test_a_size_tie_picks_the_entry_with_more_features(self):
+        # qwen2's two 14B entries weigh the same; the one with tool calling is the pick.
+        cat = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        self.assertEqual(changes.gpu_smallest_models(cat)["qwen2"], "qwen2.5-it-oga-hipep:14b")
+        tie = {"a-oga-hipep:1b": {"details": {"family": "x"}, "size": 5, "tools": True},
+               "0-oga-hipep:1b": {"details": {"family": "x"}, "size": 5},
+               "z-oga-hipep:1b": {"details": {"family": "x"}, "size": 4}}
+        self.assertEqual(changes.gpu_smallest_models(tie), {"x": "z-oga-hipep:1b"})
+        del tie["z-oga-hipep:1b"]
+        self.assertEqual(changes.gpu_smallest_models(tie), {"x": "a-oga-hipep:1b"})
+
+    def test_a_pick_with_new_weights_is_required_not_smoked(self):
+        text = (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")
+        d = changes.decide(["src/common/AutoModel/modeling_qwen3_5vl.cpp"], None, text)
+        d.pull_request = True
+        pick = d.gpu_smallest["qwen3.5"]
+        self.assertEqual(d.hipep_smoke(), f"{self.SMOKE},{pick}")
+        d.gpu_models = {pick}
+        self.assertEqual(d.hipep_smoke(), self.SMOKE)
 
     def test_ci_that_only_selects_tests_runs_no_hipep(self):
         for path in (".github/actions/detect-changes/action.yml", ".github/script/ci/changes.py",
@@ -1150,6 +1186,21 @@ class BuildAndTestHipep(unittest.TestCase):
         self.assertTrue(self.hipep(HIPEP_BAT.replace("- *checkout-tests", "- *unknown-step")))
         self.assertTrue(changes.decide([changes.BUILD_AND_TEST]).hipep)  # no git: the lines cannot be read
         self.assertEqual(changes.bat_hipep_change(None), "the changed lines cannot be read")
+
+    def test_a_comment_inside_the_anchored_step(self):
+        # A comment line in the anchored step does not end it: a change after it still counts.
+        base = HIPEP_BAT.replace("        name: Checkout test scripts\n",
+                                 "        name: Checkout test scripts\n      # note\n")
+        self.assertTrue(self.hipep(base.replace("actions/checkout@v4", "actions/checkout@v5"), base))
+
+    def test_an_alias_takes_the_anchor_defined_last_above_it(self):
+        # YAML binds an alias to the nearest anchor of that name above it.
+        twice = HIPEP_BAT.replace("  test-win-hipep:\n", "  other:\n    steps:\n      - &checkout-tests\n"
+                                  "        uses: actions/other@v1\n  test-win-hipep:\n")
+        view = changes.hipep_bat_view(twice)["test-win-hipep"]
+        self.assertIn("        uses: actions/other@v1", view)
+        self.assertTrue(self.hipep(twice.replace("actions/other@v1", "actions/other@v2"), twice))
+        self.assertFalse(self.hipep(twice.replace("actions/checkout@v4", "actions/checkout@v5"), twice))
 
     def test_every_job_it_needs_is_on_its_path(self):
         # The jobs test-win-hipep and build-win-xrt need gate or feed it: an edit to one

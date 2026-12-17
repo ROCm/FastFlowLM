@@ -61,8 +61,10 @@ def run(ctx) -> None:
             # model, so it is core on every model. Both Ctrl+C exits end in
             # flm's one process-wide console handler, whatever the model: core
             # on the smallest model only (exit_anchor), full on the others,
-            # which the full tier (the nightly) and a model the change adds
-            # still run.
+            # which a model the change adds and the full tier still run. Only
+            # the STX Halo kind runs the full tier (hipep-machines.json: the
+            # shared npu-runners kind stops at pr, nightly too), so while
+            # FLM_HIPEP_MACHINES leaves it out no run takes them on the others.
             with ctx.case(NAME, name, model, tier="core" if how == "/bye" or model == anchor else "full",
                           sensitive=("os",),
                           guards="#1013 / 40d70a91 (hang in hip-ep's DLL teardown)") as case:

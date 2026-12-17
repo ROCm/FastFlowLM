@@ -60,11 +60,14 @@ outputs:
   hipep:
     description: >
       "true" when the change reaches an oga-hipep model, which Test Windows
-      HIPEP tests one per family (changes.py hipep: the backend, GPU catalog
-      entries, their families' frontends, the suites that job runs, and the
-      shared code and CI on its path), and on every event other than a pull
-      request, push or merge queue entry (nightly, dispatch, a tag). Shared NPU code that runs
-      every NPU suite does not run it.
+      HIPEP tests (changes.py hipep: the backend, GPU catalog entries, their
+      families' frontends, the suites that job runs and their tests, and the
+      shared code on its path, build-and-test.yml only when the jobs on that
+      path change), and on every event other than a pull request, push or
+      merge queue entry (nightly, dispatch, a tag). A pull request, a queue
+      entry and a push run its smoke test (hipep-smoke), the others the
+      whole GPU panel. Shared NPU code that runs every NPU suite, the dev kit
+      and the CI that only selects tests do not run it.
     value: ${{ steps.tier.outputs.hipep }}
   new-models:
     description: >
@@ -80,10 +83,13 @@ outputs:
     value: ${{ steps.changes.outputs.hipep_models }}
   hipep-families:
     description: >
-      Comma-separated families Test Windows HIPEP treats as touched: families,
-      one-model-families, and those of the oga-hipep entries the change edits
-      without new weights, which it tests one model of instead of each edited
-      entry. It tests one model of every family it treats as touched.
+      Comma-separated families Test Windows HIPEP treats as touched: those
+      with an oga-hipep entry whose code the change reaches on the GPU path
+      (their frontend, an oga-hipep file naming them) and those of the
+      oga-hipep entries it edits without new weights. The smoke test adds
+      the smallest oga-hipep model of each (hipep-smoke); a family reached
+      only through NPU code (an engine library or header, kernels, NPU
+      catalog entries) is not touched there.
     value: ${{ steps.changes.outputs.hipep_families }}
   devkit:
     description: >
