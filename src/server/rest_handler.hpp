@@ -34,6 +34,7 @@ class Qwen3_Reranker;
 #include <functional>
 #include "prompt_cache.hpp"
 #include "accelerator_queue.hpp"
+#include "kv_spill.hpp"
 #include "route/auto_route.hpp"
 
 using json = nlohmann::ordered_json;
@@ -211,6 +212,8 @@ private:
         bool active_tool_reasoning = false;
         bool calibrated = false;
         std::string residency_group;
+        /// \brief --kv-spill-dir: what the model's spill file is for (tag, backend, context length, FLM version); empty = no spill
+        std::string spill_identity;
         PromptCache prompt_cache;
         /// \brief this slot's prompt renderer and tokenizer for /tokenize, /detokenize and /apply-template; null when unsupported
         std::shared_ptr<DiagnosticFrontend> diagnostic;
@@ -334,6 +337,8 @@ private:
     int prefix_slots = -1;
     int prefix_min_gain = -1;
     int prefix_min_boundary = -1;
+    /// \brief --kv-spill-dir / --kv-spill-max-gb: where an unloaded model's prompt snapshots wait for its reload
+    flm::kv_spill::SpillDir kv_spill_;
     std::string last_question;
     bool preemption;
     /// \brief the --backend value, empty when the flag was not given

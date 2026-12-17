@@ -10,8 +10,9 @@ set(FLM_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../..")
 
 add_executable(test_prefix_slot_cache
     test_prefix_slot_cache.cpp
-    "${FLM_SOURCE_DIR}/common/prefix_slot_cache.cpp")
-target_include_directories(test_prefix_slot_cache PRIVATE "${FLM_SOURCE_DIR}/include")
+    "${FLM_SOURCE_DIR}/common/prefix_slot_cache.cpp"
+    "${FLM_SOURCE_DIR}/server/kv_spill.cpp")
+target_include_directories(test_prefix_slot_cache PRIVATE "${FLM_SOURCE_DIR}/include" "${FLM_SOURCE_DIR}/server")
 
 enable_testing()
 add_test(NAME test_prefix_slot_cache COMMAND test_prefix_slot_cache)

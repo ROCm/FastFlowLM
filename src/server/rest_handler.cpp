@@ -661,6 +661,16 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
     this->prefix_slots = args.prefix_slots;
     this->prefix_min_gain = args.prefix_min_gain;
     this->prefix_min_boundary = args.prefix_min_boundary;
+    if (!args.kv_spill_dir.empty()) {
+        std::string error;
+        const double gb = args.kv_spill_max_gb > 0 ? args.kv_spill_max_gb : 0.0;
+        if (kv_spill_.open(args.kv_spill_dir, static_cast<size_t>(gb * 1024.0 * 1024.0 * 1024.0), error)) {
+            header_print("FLM", "KV spill: an unloaded model's prompt snapshots wait in " << args.kv_spill_dir << " (up to " << gb << " GB)"
+                         << (kv_spill_.orphans_removed() ? ", removed " + std::to_string(kv_spill_.orphans_removed()) + " folders of exited servers" : std::string()));
+        } else {
+            header_print("WARNING", "--kv-spill-dir: " << error << "; prompt snapshots are not kept across model switches");
+        }
+    }
     this->raw_rgb8_limits.allow_path_dir = args.raw_path_dir;
     if (!args.raw_path_dir.empty()) {
         std::error_code raw_dir_ec;
@@ -718,7 +728,9 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
 
 ///@brief RestHandler destructor
 ///@return the rest handler
-RestHandler::~RestHandler() = default;
+RestHandler::~RestHandler() {
+    kv_spill_.close(); // spill files live only as long as the server
+}
 
 ///@brief Ensure the model is loaded
 ///@param model_tag the model tag
@@ -734,6 +746,21 @@ void RestHandler::evict_chat(std::size_t index) {
         if (index == last_chat && chat_models[1 - index]) last_chat = 1 - index;
     }
     // Release accelerator resources outside the inventory lock.
+    if (removed && removed->engine && !removed->spill_identity.empty() && kv_spill_.enabled()) {
+        // --kv-spill-dir: keep the prompt snapshots on disk until the model is loaded again
+        const auto start = std::chrono::steady_clock::now();
+        const auto file = kv_spill_.file_for(removed->spill_identity);
+        const auto spilled = removed->engine->prefix_spill(file, removed->spill_identity, kv_spill_.max_bytes());
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        if (spilled.slots > 0) {
+            const int pruned = kv_spill_.prune(file);
+            header_print("FLM", "KV spill: wrote " << spilled.slots << " prompt snapshots of " << removed->tag << " (" << (spilled.bytes >> 20) << " MiB"
+                         << (spilled.skipped ? ", " + std::to_string(spilled.skipped) + " over --kv-spill-max-gb left out" : std::string()) << ") in "
+                         << ms << " ms" << (pruned ? ", deleted " + std::to_string(pruned) + " older spill files" : std::string()));
+        } else if (!spilled.error.empty()) {
+            header_print("WARNING", "KV spill: prompt snapshots of " << removed->tag << " not kept: " << spilled.error);
+        }
+    }
 }
 
 RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& model_tag,
@@ -793,6 +820,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         } loading_guard(model_loading_);
 
         auto* device = plan.prepare_device(npu_device_inst, power_mode);
+        bool pulled = false; // new weights: snapshots of the old ones are of no use
         switch (downloader.is_model_downloaded(plan.tag, false, /*fast_check=*/true)) {
             case ModelDownloader::ModelStatus::Ready:
                 break;
@@ -807,6 +835,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
                     return nullptr;
                 }
                 if (!downloader.pull_model(plan.tag, modelscope)) throw std::runtime_error("failed to download " + plan.tag);
+                pulled = true;
                 // The pull can select a different catalog source. Preflight its actual entry.
                 plan = resolve_model_load(plan.tag, supported_models, requested_backend);
                 if (auto* existing = hit()) return existing;
@@ -853,6 +882,12 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         record->positional_tool_results = plan.info.value("positional_tool_results", false);
         record->active_tool_reasoning = plan.info.value("active_tool_reasoning", false);
         record->ps_entry = {{"name", plan.tag}, {"model", plan.tag}, {"size", plan.info["size"]}, {"details", plan.info.at("details")}};
+        if (kv_spill_.enabled()) {
+            std::ostringstream identity;
+            identity << plan.tag << ", " << plan.selection.backend << "/" << plan.selection.provider << ", frontend " << provider << ", ctx " << effective_ctx
+                     << ", " << path << ", FLM " << __FLM_VERSION__;
+            record->spill_identity = identity.str();
+        }
 
         // Cold loads have exclusive admission. Release the target first, then sample:
         // replacing a model must not require enough memory for three engines.
@@ -881,6 +916,22 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             evict_chat(peer);
         });
         record->engine->save_request_settings();
+        if (!record->spill_identity.empty()) {
+            // --kv-spill-dir: the prompt snapshots the model had when it was unloaded
+            const auto start = std::chrono::steady_clock::now();
+            const auto file = kv_spill_.file_for(record->spill_identity);
+            if (pulled) {
+                std::error_code ec;
+                std::filesystem::remove(std::filesystem::path(std::u8string(file.begin(), file.end())), ec);
+            }
+            const auto restored = record->engine->prefix_restore(file, record->spill_identity);
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+            if (restored.slots > 0 || restored.skipped > 0) {
+                header_print("FLM", "KV spill: read back " << restored.slots << " prompt snapshots of " << plan.tag << " (" << (restored.bytes >> 20) << " MiB"
+                             << (restored.skipped ? ", " + std::to_string(restored.skipped) + " skipped" : std::string()) << ") in " << ms << " ms");
+            }
+            if (!restored.error.empty()) header_print("WARNING", "KV spill: prompt snapshots of " << plan.tag << " not read back: " << restored.error);
+        }
         const auto id = record->engine->backend_id();
         record->calibrated = peak && id == plan.selection.backend;
         record->residency_group = incoming_group;

@@ -54,6 +54,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm serve qwen3.5:2b --prefix-slots 16 --prefix-cache-mb 4096" << std::endl;
     std::cout << "\tflm serve qwen3.5:2b --prefix-min-gain 256" << std::endl;
     std::cout << "\tflm serve qwen3.5:9b --prefix-min-boundary 256" << std::endl;
+    std::cout << "\tflm serve qwen3.5:9b --kv-spill-dir /tmp/flm-kv --kv-spill-max-gb 8" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --socket 10" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --q-len 10" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --port 8000" << std::endl;
@@ -173,6 +174,11 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Prefix cache: the system prompt + tools (and the history before the last user turn) get a snapshot of their own, shared by every request "
              "that starts with them, only when at least this many tokens long; -1: default 512, 0: any length. Requests that share a long text should "
              "carry it in the system message: text shared at the start of a single user message is read again by every request")
+            ("kv-spill-dir", po::value<std::string>(&parsed_args.kv_spill_dir)->default_value(""),
+             "Serve: when a model is unloaded for another one, write its saved prompt snapshots (prefix cache) to this folder and read them back "
+             "when it is loaded again, so a long system prompt + tools is not read again; empty: off. Kept only while the server runs")
+            ("kv-spill-max-gb", po::value<double>(&parsed_args.kv_spill_max_gb)->default_value(8),
+             "Serve: most GB the snapshots in --kv-spill-dir may take on disk; the least recently unloaded model's go first")
             ("img-pre-resize,r", po::value<int>(&parsed_args.img_pre_resize)->default_value(2),
              "Pre-resize the image, 0: original size, 1: height = 480, 2: height = 720, 3: height = 1080, 4: height = 1440, 5: height = 2160, 6: height = 2880, 7: height = 3240, 8: height = 4320")
             ("socket,s", po::value<size_t>(&parsed_args.max_socket_connections)->default_value(10),
