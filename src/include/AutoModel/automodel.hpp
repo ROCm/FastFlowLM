@@ -421,10 +421,12 @@ protected:
 	/// \param continue_final_message render no generation prompt and stop right
 	///        after the final message's text (see chat_continue.hpp)
 	/// \param options minja's render options, for templates that need polyfills turned off
+	/// \param prepare_messages optional model adapter applied to each individual render, including prefill probes
 	/// \throws ModelRequestError 400 when the final message cannot be continued
 	///         because the template rewrote it
 	std::string _render_chat_template(minja::chat_template_inputs& inputs, bool continue_final_message,
-	                                  const minja::chat_template_options& options = minja::chat_template_options());
+	                                  const minja::chat_template_options& options = minja::chat_template_options(),
+	                                  void (*prepare_messages)(nlohmann::ordered_json&) = nullptr);
 	/// \brief The continued assistant turn of the last prompt rendered with continue_final_message:
 	///        the template's opening of the turn and the message's text
 	/// \note _begin_turn() hands it to the output parser for such a request, which renders it just before.
@@ -801,6 +803,14 @@ public:
 		this->prefix_min_gain_arg_ = min_gain;
 		this->prefix_min_boundary_arg_ = min_boundary;
 		this->prefix_cache_.configure(cache_mb, slots, min_gain, min_boundary);
+	}
+	/// \brief write the saved prompt snapshots to a file before the model is unloaded (serve --kv-spill-dir); see PrefixSlotCache::spill
+	PrefixSlotCache::spill_t prefix_spill(const std::string& path, const std::string& identity, size_t max_bytes) const {
+		return this->prefix_cache_.spill(path, identity, max_bytes);
+	}
+	/// \brief after load_model: read back what prefix_spill() wrote, and delete the file; see PrefixSlotCache::restore
+	PrefixSlotCache::spill_t prefix_restore(const std::string& path, const std::string& identity) {
+		return this->prefix_cache_.restore(path, identity);
 	}
 	/// \brief Whether the chat template is rendered with thinking on
 	/// \note Only models with a thinking switch override this; the rest reason or

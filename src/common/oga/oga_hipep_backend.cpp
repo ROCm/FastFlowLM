@@ -472,6 +472,8 @@ flm::backend::BackendFactory hipep_factory() {
     };
 }
 
+std::string HipEpRuntimeVersion() { return BuiltInHipEpVersion(); }
+
 bool UninstallHipEp() { return UninstallHipEpPackage(EnvironmentPath); }
 
 void EndProcessIfHipEpLoaded(unsigned int code) {

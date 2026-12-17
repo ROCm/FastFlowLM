@@ -44,17 +44,31 @@ CASES = (
 )
 
 
+def exit_anchor(ctx, models: list) -> str:
+    """The smallest of models by catalog size (then id): the one the Ctrl+C
+    cases run on below the full tier."""
+    return min(models, key=lambda m: (ctx.plan.model(m).size, m)) if models else ""
+
+
 def run(ctx) -> None:
     models = ctx.plan.suite(NAME)
+    anchor = exit_anchor(ctx, models)
     stuck = ""
     for model in models:
         for name, command, how in CASES:
-            # Core, though one model would do: the hang it guards (#1013,
-            # 40d70a91) is in the process's exit, not the model, but the
-            # suite runs on GPU backend jobs only, never on the primary
-            # variant that a variant case is left to.
-            with ctx.case(NAME, name, model, tier="core", sensitive=("os",),
+            # The hang these guard (#1013, 40d70a91) is in the process's
+            # exit. /bye first runs the backend's teardown, which differs by
+            # model, so it is core on every model. Both Ctrl+C exits end in
+            # flm's one process-wide console handler, whatever the model: core
+            # on the smallest model only (exit_anchor), full on the others,
+            # which a model the change adds and the full tier still run. Only
+            # the STX Halo kind runs the full tier (hipep-machines.json: the
+            # shared npu-runners kind stops at pr, nightly too), so while
+            # FLM_HIPEP_MACHINES leaves it out no run takes them on the others.
+            with ctx.case(NAME, name, model, tier="core" if how == "/bye" or model == anchor else "full",
+                          sensitive=("os",),
                           guards="#1013 / 40d70a91 (hang in hip-ep's DLL teardown)") as case:
+                case.gate()
                 if os.name != "nt":
                     skip("needs a Windows console")
                 if stuck:

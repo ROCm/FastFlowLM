@@ -12,7 +12,7 @@ not store a response for later retrieval, even when the request says `store: tru
 
 | Field | What FLM does |
 |---|---|
-| `model`, `input` | Supply a local chat model and either a string or a nonempty array of ordered text messages, reasoning items, function calls and results. No image, audio, file or item-ID references. |
+| `model`, `input` | Supply a local chat model and either a string or a nonempty array of ordered text messages, reasoning items, function calls and results. Function outputs can contain inline images on supported models. No images in ordinary input messages, audio, files or item-ID references. |
 | `instructions` | Prepend a system message for this request. Resend it on the next turn if it should still apply. |
 | `tools` | Accept only flat `{"type":"function","name":...}` declarations. Any other type, even in a mixed list, rejects the whole request with HTTP 400 and `error.param` such as `tools[1].type`. A client function may have any supported function name, including `web_search`. |
 | `tool_choice`, `parallel_tool_calls` | Use the same constraints as [Chat Completions](../structured_output/). A named choice has the form `{"type":"function","name":"read"}`. |
@@ -69,3 +69,5 @@ off web search and multi-agent namespaces if the client version offers them
 (`web_search="disabled"` and `features.multi_agent=false`). The request itself
 must declare only functions; asking the model not to search does not remove a
 tool declaration. FLM does not run hosted tools, remote MCP services, or background jobs.
+
+A `function_call_output` can carry an `output` array with `input_text` and inline `input_image` (`image_url`) parts. Keep the original `call_id`. The [tool-image packages, formats and ordering rules](../openapi/#returning-an-image-from-a-tool) apply to tool results, not arbitrary user input.

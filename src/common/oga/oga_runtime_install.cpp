@@ -56,6 +56,7 @@ const HipEpRuntimeRelease& BuiltInRelease() {
         369553542ULL,
         "575d5c092e71a257179344362c170bb20a0004d1ef94b14bda70e9677845002b",
         FileVersion{0, 5, 4, 0},
+        std::nullopt,
     };
     return release;
 }
@@ -672,6 +673,11 @@ Package EnsureHipEpPackageForTest(const PackageEnvironment& environment, const H
         }
         throw std::runtime_error(message);
     }
+}
+
+std::string BuiltInHipEpVersion() {
+    const HipEpRuntimeRelease& release = BuiltInRelease();
+    return release.minimum_ep_version ? VersionText(*release.minimum_ep_version) : release.version;
 }
 
 Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<FileVersion> model_minimum) {

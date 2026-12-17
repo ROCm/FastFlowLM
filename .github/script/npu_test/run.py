@@ -76,6 +76,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="This job is a primary variant (Linux XRT; Windows HIPEP for "
                              "its backend), which runs the "
                              "variant cases on the pr tier once the merge queue is live.")
+    parser.add_argument("--core-only-models", default="",
+                        help="Comma-separated models whose variant cases this pr-tier run leaves to "
+                             "the nightly: Test Windows HIPEP's smoke model when it stands in for "
+                             "shared code (changes.py hipep_core_only).")
     # The rollback switch of the case tiers (registered switch FLM_CASE_TIERS:
     # values off|on, default on, legacy off; observed for two weeks from the
     # day it is merged, deleted with the off path two weeks after that).
@@ -257,7 +261,8 @@ def main(argv=None) -> int:
                   port=args.port, verbose=args.verbose,
                   model_extensions=args.model_extension, sensitive=args.sensitive,
                   mq_live=args.mq_live == "true", primary=args.primary_variant,
-                  case_tiers=args.case_tiers == "on")
+                  case_tiers=args.case_tiers == "on",
+                  core_only_models=tuple(m.strip() for m in args.core_only_models.split(",") if m.strip()))
     ctx.asr_full = args.asr_full or args.tier == "full"
     if args.asr_full:
         # A change to speech recognition runs every asr case, the full tier's too.
@@ -275,8 +280,12 @@ def main(argv=None) -> int:
           + (", touched families only" if plan.families_only else "")
           + (f", {plan.panel} panel" if plan.panel else "")
           + (", primary variant" if args.primary_variant else "")
+          + (f", core cases only: {', '.join(sorted(ctx.core_only_models))}" if ctx.core_only_models else "")
           + (", case tiers off" if args.case_tiers == "off" else "")
           + (f", API modules in full: {', '.join(ctx.api_modules)}" if ctx.api_modules else "")
+          + (f", broad change: api capped on {len(plan.api_capped())} picks"
+             if "api" in names and args.case_tiers != "off"
+             and os.environ.get("FLM_CASE_TIERS", "on") != "off" and plan.api_capped() else "")
           + (f", backend: {args.backend}" if args.backend else "")
           + (f", new models: {', '.join(required)}" if required else ""))
     if plan.families_only and catalog and not plan.planned(names):

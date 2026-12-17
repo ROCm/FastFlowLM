@@ -21,6 +21,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // The installer's own sources are linked, and with them the downloader's two entry points they name. The
@@ -67,7 +68,8 @@ struct Fixture {
     fs::path root;
     std::vector<std::string> log;
     flm::oga::HipEpRuntimeRelease release{
-        "9.9.9", "hipep-test.zip", "https://example.invalid/hipep-test.zip", 16, 64, "test-sha256", std::nullopt};
+        "9.9.9", "hipep-test.zip", "https://example.invalid/hipep-test.zip", 16, 64, "test-sha256", std::nullopt,
+        std::nullopt};
 
     Fixture() {
         char pattern[] = "/tmp/flm-hipep-linux-XXXXXX";
@@ -525,6 +527,155 @@ void TestUsageLockFallsBackOnNonEnoentOpenErrors() {
     }
 }
 
+/// \brief a download hook that records whether the auto-install tried to fetch the archive
+flm::oga::HipEpInstallHooks HooksRequiring(Fixture& fixture, const char* host, const char* required,
+                                           bool* downloaded) {
+    flm::oga::HipEpInstallHooks hooks = fixture.hooks();
+    hooks.release->minimum_glibc = required;
+    hooks.glibc_version = [host] { return std::string(host); };
+    hooks.download = [downloaded](const download_utils::DownloadRequest& request, std::function<void(double)>) {
+        *downloaded = true;
+        Touch(request.destination, "0123456789abcdef");
+        return true;
+    };
+    return hooks;
+}
+
+void TestGlibcTooOldDoesNotDownload() {
+    const char* hosts[] = {"2.39", "2.41", "2.42", "2.4", "", "abc", "2"};
+    for (const char* host : hosts) {
+        Fixture fixture;
+        bool downloaded = false;
+        const std::string text = Throws<std::runtime_error>([&] {
+            (void)flm::oga::EnsureHipEpPackageForTest(fixture.environment(),
+                                                      HooksRequiring(fixture, host, "2.43", &downloaded));
+        });
+        REQUIRE(Contains(text, "needs glibc 2.43"));
+        REQUIRE(Contains(text, std::string("reports glibc '") + host + "'"));
+        REQUIRE(Contains(text, "The download was not started"));
+        REQUIRE(Contains(text, "HIPEP_PKG_ROOT"));
+        REQUIRE(Contains(text, "supports Ubuntu 26.04 or later"));
+        REQUIRE(Contains(text, "built for this host"));
+        REQUIRE(Contains(text, "Ubuntu 24.04, Ubuntu 25.10 or Debian 13"));
+        // The archive is what does not load here, so the generic "unzip it yourself" advice must not appear.
+        REQUIRE(!Contains(text, "yourself"));
+        REQUIRE(!downloaded);
+        REQUIRE(!fs::exists(fixture.managed()));
+    }
+}
+
+void TestGlibcNewEnoughInstalls() {
+    const char* hosts[] = {"2.43", "2.44", "3.0", "2.43.1", "2.43-0ubuntu2.8"};
+    for (const char* host : hosts) {
+        Fixture fixture;
+        bool downloaded = false;
+        const auto package = flm::oga::EnsureHipEpPackageForTest(
+            fixture.environment(), HooksRequiring(fixture, host, "2.43", &downloaded));
+        REQUIRE(package.bin == fixture.managed() / "lib");
+        REQUIRE(downloaded);
+    }
+    // Numeric, not textual: 2.39 is newer than 2.4.
+    Fixture fixture;
+    bool downloaded = false;
+    const auto package = flm::oga::EnsureHipEpPackageForTest(
+        fixture.environment(), HooksRequiring(fixture, "2.39", "2.4", &downloaded));
+    REQUIRE(package.bin == fixture.managed() / "lib");
+    REQUIRE(downloaded);
+}
+
+/// \brief the "unzip it yourself" advice stays for failures that unzipping can fix, such as a failed download
+void TestOtherInstallFailuresKeepTheUnzipAdvice() {
+    Fixture fixture;
+    auto hooks = HooksRequiring(fixture, "2.43", "2.43", nullptr);
+    hooks.download = [](const download_utils::DownloadRequest&, std::function<void(double)>) { return false; };
+    const std::string text = Throws<std::runtime_error>(
+        [&] { (void)flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks); });
+    REQUIRE(Contains(text, "failed to download hip-ep"));
+    REQUIRE(Contains(text, "Or unzip hipep-test.zip yourself and set HIPEP_PKG_ROOT to its root."));
+    REQUIRE(!Contains(text, "supports Ubuntu 26.04"));
+}
+
+/// \brief the glibc minimum of the built-in release parses. A typo such as "2,43" would refuse every host, and
+///        no other case reads the built-in release (they all pass their own). No download is reached: the stub
+///        host has too little free space for the real archive.
+void TestBuiltInMinimumGlibcParses() {
+    {
+        Fixture fixture;
+        auto hooks = fixture.hooks();
+        hooks.release.reset();  // the built-in release
+        hooks.glibc_version = [] { return std::string("99.0"); };
+        const std::string text = Throws<std::runtime_error>(
+            [&] { (void)flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks); });
+        REQUIRE(!text.empty());  // it got past the glibc check and failed for another reason
+        REQUIRE(!Contains(text, "needs glibc"));
+    }
+    {
+        Fixture fixture;
+        auto hooks = fixture.hooks();
+        hooks.release.reset();
+        hooks.glibc_version = [] { return std::string("0.0"); };
+        const std::string text = Throws<std::runtime_error>(
+            [&] { (void)flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks); });
+        REQUIRE(Contains(text, "needs glibc"));
+    }
+}
+
+void TestInstalledPackageSkipsTheGlibcCheck() {
+    Fixture fixture;
+    const auto first = fixture.Install();
+    bool downloaded = false;
+    const auto again = flm::oga::EnsureHipEpPackageForTest(
+        fixture.environment(), HooksRequiring(fixture, "2.39", "2.43", &downloaded));
+    REQUIRE(again.bin == first.bin);
+    REQUIRE(!downloaded);
+}
+
+void TestHipepPkgRootSkipsTheGlibcCheck() {
+    Fixture fixture;
+    const fs::path named = fixture.root / "named";
+    Fixture::MakePackage(named);
+    bool downloaded = false;
+    const fs::path data = fixture.root;
+    flm::oga::PackageEnvironment environment = [data, named](const wchar_t* key) -> fs::path {
+        const std::wstring_view name(key);
+        if (name == L"XDG_DATA_HOME") return data;
+        if (name == L"HIPEP_PKG_ROOT") return named;
+        return {};
+    };
+    const auto package = flm::oga::EnsureHipEpPackageForTest(
+        environment, HooksRequiring(fixture, "2.39", "2.43", &downloaded));
+    REQUIRE(package.bin == named / "lib");
+    REQUIRE(package.source == "HIPEP_PKG_ROOT");
+    REQUIRE(!downloaded);
+}
+
+void TestRealHostGlibc() {
+    Fixture allow;
+    bool allow_downloaded = false;
+    auto allow_hooks = HooksRequiring(allow, "unused", "0.0", &allow_downloaded);
+    allow_hooks.glibc_version = {};
+    const auto package = flm::oga::EnsureHipEpPackageForTest(allow.environment(), allow_hooks);
+    REQUIRE(package.bin == allow.managed() / "lib");
+    REQUIRE(allow_downloaded);
+
+    Fixture refuse;
+    bool refuse_downloaded = false;
+    auto refuse_hooks = HooksRequiring(refuse, "unused", "99.0", &refuse_downloaded);
+    refuse_hooks.glibc_version = {};
+    const std::string text = Throws<std::runtime_error>([&] {
+        (void)flm::oga::EnsureHipEpPackageForTest(refuse.environment(), refuse_hooks);
+    });
+    REQUIRE(Contains(text, "needs glibc 99.0"));
+    REQUIRE(Contains(text, "reports glibc '"));
+    REQUIRE(Contains(text, "The download was not started"));
+    REQUIRE(Contains(text, "supports Ubuntu 26.04 or later"));
+    REQUIRE(Contains(text, "built for this host"));
+    REQUIRE(!Contains(text, "yourself"));
+    REQUIRE(!refuse_downloaded);
+    REQUIRE(!fs::exists(refuse.managed()));
+    std::cout << "  host glibc check refused with: " << text << "\n";
+}
+
 void TestUsageLockThrowsWhenRemovedAfterFlock() {
     Fixture fixture;
     const auto package = fixture.Install();
@@ -570,6 +721,13 @@ int main() {
         {"usage lock falls back when flock is unsupported", TestUsageLockFallsBackWhenFlockIsUnsupported},
         {"usage lock falls back on non-ENOENT open errors", TestUsageLockFallsBackOnNonEnoentOpenErrors},
         {"usage lock throws when removed after flock", TestUsageLockThrowsWhenRemovedAfterFlock},
+        {"glibc older than the pin does not download", TestGlibcTooOldDoesNotDownload},
+        {"glibc new enough installs", TestGlibcNewEnoughInstalls},
+        {"other install failures keep the unzip advice", TestOtherInstallFailuresKeepTheUnzipAdvice},
+        {"the built-in glibc minimum parses", TestBuiltInMinimumGlibcParses},
+        {"an installed package skips the glibc check", TestInstalledPackageSkipsTheGlibcCheck},
+        {"HIPEP_PKG_ROOT skips the glibc check", TestHipepPkgRootSkipsTheGlibcCheck},
+        {"the real host glibc is read before download", TestRealHostGlibc},
     };
     for (const auto& test : tests) {
         const int before = g_failures;
