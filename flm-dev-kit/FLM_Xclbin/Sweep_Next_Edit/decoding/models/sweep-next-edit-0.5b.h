@@ -20,6 +20,7 @@ constexpr float RMS_NORM_EPS      = 8.75e-7f;  // 1e-6 * 896 / 1024: the mean ru
 #define ATTN_IMPL ATTN_IMPL_1x8x1
 #define A_FUNC    A_SILU
 #define HAS_QKV_BIAS
+#define ATTN_QK_NATIVE_BF16   // attn_qk.cc: Q.K on the native bf16 mmul with fp32 scores (layer 0 has outlier q/k lanes)
 
 constexpr int   Q4NX_ROW_BLOCK_SIZE = 32;
 constexpr int   Q4NX_COL_BLOCK_SIZE = 256;

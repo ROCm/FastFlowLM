@@ -40,6 +40,15 @@ the DDR layout are the generic ones (see that folder's README), with these chang
    per model (`RMS_NORM_EPS` in `models/*.h`: 1e-6 for the 1.5B, 8.75e-7 = 1e-6 x 896/1024
    for the 0.5B), so the mean over the padded 1024 lanes gives the 896-lane result.
 
+5. **Exact Q.K for the 0.5B** (`ATTN_QK_NATIVE_BF16`, set only in `models/sweep-next-edit-0.5b.h`).
+   The default Q.K uses the 8x8x8 bf16 mmul, which aie_api emulates with bfp16 (8 values share one
+   exponent). Layer 0 of the 0.5B has outlier q/k lanes, and that rounding cost the attention up to
+   0.956 cosine at 1K tokens and 0.909 at 8K (CPU model). With the define, `attn_qk.cc` computes
+   S^T = K Q^T on the native bf16 8x8x4 mmul (exact products, fp32 sums; the 4 heads of a CU are the
+   mmul's N, so no padded head rows), keeps the scores and the running max in fp32 until the max is
+   subtracted, then continues in bf16 as before (0.9998 / 0.9997 in the same model). `update_f32` is
+   `noinline` so the attn_qk core stays inside its 1 KB stack.
+
 RTP addresses (`build/<MODEL_TYPE>/xclbins/rtp_addresses.txt`):
 
 | | RMS | proj | attention QK | attention KV |
