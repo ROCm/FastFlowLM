@@ -90,7 +90,14 @@ Which models each suite runs at each tier is in `plan.py`, in one place.
 The tiers above pick NPU models. A model whose `backend` in `flm list --json`
 runs on the GPU (`oga-hipep`, in the Windows XRT package) is tested by a run
 with `--backend oga-hipep`, and the Test Windows HIPEP job runs the `chat`,
-`api` and `shutdown` suites that way. On the `install` and `pr` tiers it tests
+`api` and `shutdown` suites that way. On a pull request, a merge queue entry
+and a push to main it runs the smoke test (`changes.py`'s `hipep_smoke`, passed
+as `--models`): the small `minicpm-v-4.7-oga-hipep:1b`, with its core cases
+only when it stands in for shared code (`hipep_core_only`, passed as
+`--core-only-models`), plus the smallest oga-hipep model of each GPU family the
+change touches (its frontend, an oga-hipep file naming it, its catalog
+entries). The nightly tests the panel below. On the `install` and `pr` tiers
+without those models it tests
 one model per family (`PR_GPU` in `plan.py`): a family's models share its
 frontend and features, and differ only in weights. That is the newest Qwen
 (`qwen3.8-oga-hipep:27b`, for the Qwen3.5, 3.6 and 3.8 models) and Gemma 4
@@ -100,7 +107,7 @@ the TemplateChat frontend (`laguna`, `nemotron-h`, `step3.5`; 18 to 60 GB)
 run there only when the change touches their family (`--families`).
 An oga-hipep entry the change edits without new weights (a capability, a
 context length) counts its family as touched (`changes.py`'s
-`hipep_families`, passed as `--families`), so that family's one model runs.
+`hipep_families`), so the smoke test adds that family's smallest model.
 The run also tests the models with new weights: added, republished or moved
 onto the GPU (`changes.py`'s `hipep_models`, passed as `--required-models`), on
 the kinds of machine that test them (see [HIPEP machines](#hipep-machines)).
@@ -123,8 +130,9 @@ or its catalog entries, the frontend of a family with an oga-hipep entry
 step3.5 today, read from the catalog), the `chat`, `api` and `shutdown` tests,
 or the shared code and CI on its path (`HIPEP_SHARED` in `changes.py`: the
 server, the command line, `flm pull`, the AutoModel dispatch, chat templates,
-the Windows build, this harness). Shared NPU code that runs every NPU suite
-does not run it on its own. A change only to
+the Windows build, this harness and the job itself; `build-and-test.yml` only
+when the jobs on that path change). Shared NPU code that runs every NPU suite,
+the dev kit and the CI that only selects tests do not run it on their own. A change only to
 the backend, its entries or the `shutdown` tests touches no NPU family and
 runs no NPU test job.
 
@@ -255,7 +263,7 @@ the enabled ones, or to `none`; unset, the enabled ones run. While only
 | `rerank` | Each reranking model served alone: `src/test/openai_api_test/test_rerank.py` (reply shape, `top_n`, `return_documents`, route aliases, scores independent of the other documents, relevance order, HTTP 400s). A pull request runs it only when it touches or adds a reranking family, or changes the suite or its test script |
 | `decision` | d3 goldens against the upstream model, answer types, errors, the turbo/ultra prefix features; on d1 (and any model the catalog labels `decision`) the contract checks any decision model passes: answer types, errors (no goldens yet) |
 | `asr` | Whisper WER/CER on the FLEURS set (`assets/asr_eval`), response formats, segments, language, prompt; chat-model transcription (Gemma 4, Nemotron 3.5) |
-| `shutdown` | GPU backend runs on Windows only: Ctrl+C ends `flm serve` with its model loaded, and `/bye` and Ctrl+C end `flm run` at its prompt, each within 30 s, with flm in a console of its own as a person runs it (a process that had loaded hip-ep used to hang on its way out, unkillable) |
+| `shutdown` | GPU backend runs on Windows only: Ctrl+C ends `flm serve` with its model loaded, and `/bye` and Ctrl+C end `flm run` at its prompt, each within 30 s, with flm in a console of its own as a person runs it (a process that had loaded hip-ep used to hang on its way out, unkillable). `/bye` on every model; below the full tier the two Ctrl+C exits, which end in one process-wide handler, on the smallest model only |
 
 ## Layout
 

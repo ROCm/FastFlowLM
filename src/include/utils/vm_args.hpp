@@ -53,6 +53,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm serve llama3.2:1b --prefill-chunk-len 8192" << std::endl;
     std::cout << "\tflm serve qwen3.5:2b --prefix-slots 16 --prefix-cache-mb 4096" << std::endl;
     std::cout << "\tflm serve qwen3.5:2b --prefix-min-gain 256" << std::endl;
+    std::cout << "\tflm serve qwen3.5:9b --prefix-min-boundary 256" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --socket 10" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --q-len 10" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --port 8000" << std::endl;
@@ -159,6 +160,10 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
             ("prefix-min-gain", po::value<int>(&parsed_args.prefix_min_gain)->default_value(-1),
              "Prefix cache: a new end-of-prompt snapshot is only saved if it adds at least this many tokens over a saved one that already covers the prompt, "
              "-1: default 128, 0: save every one. Larger = fewer saves and evictions but up to N more tokens re-read on a resume; smaller = the opposite")
+            ("prefix-min-boundary", po::value<int>(&parsed_args.prefix_min_boundary)->default_value(-1),
+             "Prefix cache: the system prompt + tools (and the history before the last user turn) get a snapshot of their own, shared by every request "
+             "that starts with them, only when at least this many tokens long; -1: default 512, 0: any length. Requests that share a long text should "
+             "carry it in the system message: text shared at the start of a single user message is read again by every request")
             ("img-pre-resize,r", po::value<int>(&parsed_args.img_pre_resize)->default_value(2),
              "Pre-resize the image, 0: original size, 1: height = 480, 2: height = 720, 3: height = 1080, 4: height = 1440, 5: height = 2160, 6: height = 2880, 7: height = 3240, 8: height = 4320")
             ("socket,s", po::value<size_t>(&parsed_args.max_socket_connections)->default_value(10),

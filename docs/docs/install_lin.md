@@ -161,6 +161,14 @@ xrt-smi examine
 
 If `flm validate` passes but `flm run` fails with `No such device with index '0'`, XRT does not see a device. Make sure `xrt-plugin-amdxdna` is installed and `xrt-smi examine` lists the NPU.
 
+If `flm run` or `xrt-smi examine` prints `libxrt_driver_xdna.so.2: undefined symbol: _ZN8xrt_core7elf_int18get_partition_sizeERKN3xrt3elfE`, the `xrt` and `xrt-plugin-amdxdna` packages do not match: Arch ships `xrt` 2.25.0, while `xrt-plugin-amdxdna` is still built from the 2.21.75 tag, so XRT cannot load the plugin and finds no device ([amd/xdna-driver#1806](https://github.com/amd/xdna-driver/issues/1806)). Until a matching plugin is released, install the `xrt` build that matches the plugin and hold it:
+
+```sh
+sudo pacman -U https://archive.archlinux.org/packages/x/xrt/xrt-1:2.21.75-14-x86_64.pkg.tar.zst
+```
+
+Add `IgnorePkg = xrt` under `[options]` in `/etc/pacman.conf`, confirm `xrt-smi examine` lists the NPU, and remove the `IgnorePkg` line once `xrt-plugin-amdxdna` moves past 2.21.75. Preloading a library that only provides the missing symbol is not a fix: the two versions also number XRT's device queries differently.
+
 > **Arch firmware note:** Some `linux-firmware-other` versions ship both 1.0 and 1.1 NPU firmware for `17f0_10`. On stock Linux 6.19, forcing `npu.sbin.zst` to 1.1 firmware can make the NPU disappear because the in-tree driver expects the older firmware protocol. Use `amdxdna-dkms` or a newer kernel that supports the protocol-7 firmware path, then verify `flm validate` reports firmware `1.1.x`.
 
 ---

@@ -484,6 +484,92 @@ void test_min_end_gain() {
     }
 }
 
+/// \brief one request as the server makes it: the lookup, then the prefill with the heads it plans; what the report says
+prefix_cache_report_t request(PrefixSlotCache& cache, fake_engine& e, const std::vector<int>& prompt, size_t first, size_t last) {
+    cache.begin_report();
+    const size_t match = resume(cache, prompt);
+    prefill(cache, e, prompt, first, last, match);
+    return cache.report();
+}
+
+void test_min_boundary_and_hint() {
+    std::printf("--prefix-min-boundary: the shortest system head saved; a hint when single-turn prompts share text past it\n");
+    {
+        PrefixSlotCache cache;
+        cache.configure(-1, -1);
+        CHECK(cache.min_boundary == 512);
+        cache.configure(-1, -1, -1, 0);
+        CHECK(cache.min_boundary == 0);
+        cache.configure(-1, -1, -1, 256);
+        CHECK(cache.min_boundary == 256);
+        cache.configure(-1, -1, -1, -1);
+        CHECK(cache.min_boundary == 512);
+    }
+    // FLM#1497: single-turn requests, a 420-token system prompt, then a user message whose first 600 tokens are the same
+    // in every request (a profile) and whose last 120 are not (the item)
+    const auto sys = seq(1, 420);
+    const auto profile = seq(1000, 600);
+    auto item = [&](int i) { return cat(cat(sys, profile), seq(10000 + 1000 * i, 120)); };
+    {
+        fake_engine e;
+        PrefixSlotCache cache = make(e, 100000, 8);
+        auto rep = request(cache, e, item(0), 420, 420);
+        CHECK(rep.hint.empty());                      // nothing saved yet to share anything with
+        CHECK(rep.saved.size() == 1 && !rep.saved[0].boundary);
+        rep = request(cache, e, item(1), 420, 420);   // shares 1020 tokens, can resume at none of them
+        CHECK(!rep.hit && rep.saved.size() == 1 && !rep.saved[0].boundary);
+        CHECK(rep.hint.find("shares 1020 tokens") != std::string::npos && rep.hint.find("(420 tokens)") != std::string::npos);
+        CHECK(rep.hint.find("at least 512 tokens long (--prefix-min-boundary)") != std::string::npos);
+        CHECK(rep.hint.find("in the system message, or lower --prefix-min-boundary") != std::string::npos);
+        rep = request(cache, e, item(2), 420, 420);
+        CHECK(!rep.hint.empty());                     // logged once, reported every time
+        // the same prompt again: it is in a slot, nothing to hint
+        rep = request(cache, e, item(2), 420, 420);
+        CHECK(rep.hint.empty());
+        // a chat (two user turns) is not single-turn: its turns resume from end slots and the history head
+        rep = request(cache, e, cat(item(3), seq(20000, 50)), 420, 1060);
+        CHECK(rep.hint.empty());
+    }
+    {
+        // --prefix-min-boundary 256: the 420-token head is saved and resumed, the profile is still read every time
+        fake_engine e;
+        PrefixSlotCache cache = make(e, 100000, 8);
+        cache.configure(100000, 8, 64, 256);
+        auto rep = request(cache, e, item(0), 420, 420);
+        CHECK(rep.saved.size() == 2 && rep.saved[0].boundary && rep.saved[0].tokens == 420);
+        rep = request(cache, e, item(1), 420, 420);
+        CHECK(rep.hit && rep.slot_boundary && rep.matched_tokens == 420);
+        CHECK(rep.hint.find("(420 tokens) can be saved as a shared start. Put the text") != std::string::npos);
+        CHECK(rep.hint.find("--prefix-min-boundary") == std::string::npos);
+    }
+    {
+        // the fix the issue found: the profile in the system message, a 1020-token head every request resumes at
+        fake_engine e;
+        PrefixSlotCache cache = make(e, 100000, 8);
+        auto rep = request(cache, e, item(0), 1020, 1020);
+        CHECK(rep.saved.size() == 2 && rep.saved[0].boundary && rep.saved[0].tokens == 1020);
+        for (int i = 1; i < 4; i++) {
+            rep = request(cache, e, item(i), 1020, 1020);
+            CHECK(rep.hit && rep.slot_boundary && rep.matched_tokens == 1020 && rep.hint.empty());
+        }
+    }
+    {
+        // no hint: a head of one token (BOS, then a template that puts the system prompt in the first user turn), or
+        // shared text not much past what the prompt resumed from
+        fake_engine e;
+        PrefixSlotCache cache = make(e, 100000, 8);
+        request(cache, e, item(0), 1, 1);
+        CHECK(request(cache, e, item(1), 1, 1).hint.empty());
+        fake_engine e2;
+        PrefixSlotCache short_tail = make(e2, 100000, 8);
+        const auto a = cat(cat(seq(1, 600), seq(1000, 100)), seq(5000, 200));
+        const auto b = cat(cat(seq(1, 600), seq(1000, 100)), seq(6000, 200));
+        request(short_tail, e2, a, 600, 600);
+        const auto rep = request(short_tail, e2, b, 600, 600);  // shares 700, resumes at 600: 100 < 128 more
+        CHECK(rep.hit && rep.matched_tokens == 600 && rep.hint.empty());
+    }
+}
+
 void test_budget() {
     std::printf("the MiB budget evicts, and a prompt larger than the budget is not saved\n");
     fake_engine e;
@@ -655,6 +741,7 @@ int main() {
     test_history_with_pictures();
     test_small_tail_not_saved();
     test_min_end_gain();
+    test_min_boundary_and_hint();
     test_budget();
     test_images();
     test_picture_replaced_keeps_others();

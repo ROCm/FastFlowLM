@@ -42,15 +42,31 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              model_list.json field outside its model entries, such as
              model_path, gives "all"
   hipep      true when the change can reach an oga-hipep model, which Test
-             Windows HIPEP runs on the GPU (one per family): when a changed
-             file is oga-hipep code, a GPU catalog entry, the frontend of a
-             family with a GPU entry, a test of the chat, api and shutdown
-             suites that job runs, or shared code or CI on its path
-             (HIPEP_SHARED: the server, the command line, flm pull, the
-             AutoModel dispatch, chat templates, the Windows build, the
-             npu_test harness), or when the changed files are unknown or
-             none. Not merely because every NPU suite runs: shared NPU code
-             does not reach the GPU
+             Windows HIPEP runs on the GPU: when a changed file is oga-hipep
+             code, a GPU catalog entry, the frontend of a family with a GPU
+             entry, a test of the chat, api and shutdown suites that job
+             runs, or shared code on its path (HIPEP_SHARED: the server, the
+             command line, flm pull, the AutoModel dispatch, chat templates,
+             the Windows build, the npu_test harness and the job itself;
+             build-and-test.yml only when the jobs on that path change,
+             bat_hipep_change), or when the changed files are unknown or
+             none. Not merely because every NPU suite runs: shared NPU code,
+             the dev kit and the CI that only selects tests do not reach the
+             GPU
+  hipep_smoke
+             the oga-hipep models Test Windows HIPEP tests on a pull request,
+             a merge queue entry or a push to main (Decision.hipep_smoke):
+             the smoke model, HIPEP_SMOKE_MODEL, and the smallest oga-hipep
+             model of each family the change reaches on the GPU path
+             (hipep_families), comma-separated. Empty when the job does not
+             run, when the changed files are unknown (it then tests the
+             whole GPU panel), and on every other event: the nightly tests
+             the panel and the full tier
+  hipep_core_only
+             the smoke model when it runs only as a stand-in for shared code
+             (hipep_smoke, and no touched family's model is it): Test Windows
+             HIPEP runs its core cases alone, leaving its variant cases to
+             the nightly. Empty otherwise
   source     true when the models-from-source and model-extension builds and
              their tests can see the change (SOURCE_BUILD and the src/include
              headers source_build_headers finds): the Gemma4e engine compiled
@@ -76,14 +92,17 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              size, and a failure if they cannot be
   hipep_families
              comma-separated families Test Windows HIPEP treats as touched:
-             families, one_model_families, and the families of the oga-hipep
+             the families with a GPU entry whose code the change reaches on
+             the GPU path (gpu_path_families: their frontend, an oga-hipep
+             file that names them), and the families of the oga-hipep
              entries the change edits without new weights (a capability, a
-             context length). Such an edit tests its family's one model
-             (npu_test PR_GPU), not every edited entry: an edit to many
-             entries at once would otherwise re-verify and test each, holding
-             the one STX Halo for hours. That job tests one model of every
-             family it treats as touched, whatever touched it, so a frontend
-             change needs no rule of its own there
+             context length). Such an edit tests its family's smallest model
+             (hipep_smoke), not every edited entry: an edit to many entries
+             at once would otherwise re-verify and test each, holding the one
+             STX Halo for hours. A family the change reaches only through NPU
+             code (an engine library or header, its kernels, its NPU catalog
+             entries, its tests) is not touched there: the oga-hipep backend
+             loads none of it
   devkit     true when a change needs a dev-kit job: code under flm-dev-kit/
              (the kernel, engine, converter and pybind sources, built by their
              own jobs), a src/lib/xrt file the dev kit links (libaiebu.a,
@@ -577,6 +596,83 @@ def bat_jobs_changed(git) -> list:
                 if lines[i].strip() and not lines[i].strip().startswith("#") and jobs[i] and jobs[i] not in seen:
                     seen.append(jobs[i])
     return seen
+
+
+# The jobs of build-and-test.yml on Test Windows HIPEP's path: the job; the
+# Windows XRT build whose zip it installs, and devkit-stage, which stages
+# the dev-kit files that build packages; changes, which picks its machines
+# and models (Pick HIPEP machines); npu-gate and npu-approve, which gate it
+# (its if: reads their outputs, and npu-approve has a HIPEP clause of its
+# own). A change only elsewhere in the workflow (another job, a comment)
+# runs no HIPEP (bat_hipep_change).
+HIPEP_BAT_JOBS = ("test-win-hipep", "build-win-xrt", "devkit-stage", "changes", "npu-gate", "npu-approve")
+STEP_ANCHOR = re.compile(r"^(\s*)- &([A-Za-z0-9_-]+)\s*(#.*)?$")
+STEP_ALIAS = re.compile(r"^(\s*)- \*([A-Za-z0-9_-]+)\s*(#.*)?$")
+
+
+def step_anchors(text: str) -> dict:
+    """Each `- &name` step anchor of a workflow -> the step's lines (the
+    anchor line without its `&name`, then every deeper-indented line)."""
+    lines = text.splitlines()
+    out: dict = {}
+    for i, line in enumerate(lines):
+        m = STEP_ANCHOR.match(line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        block = [f"{m.group(1)}-"]
+        for nxt in lines[i + 1:]:
+            if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent:
+                break
+            block.append(nxt)
+        out[m.group(2)] = block
+    return out
+
+
+def hipep_bat_view(text: str) -> dict:
+    """build-and-test.yml as Test Windows HIPEP sees it: None -> the lines
+    outside jobs:, and each HIPEP_BAT_JOBS job -> its lines, a `- *name` step
+    alias replaced by the anchored step, every line rstripped, comment and
+    blank lines left out. UnknownWorkflowShape as workflow_job_of_lines, and
+    when one of those jobs uses any other alias or an unknown anchor."""
+    anchors = step_anchors(text)
+    view: dict = {}
+    for line, job in zip(text.splitlines(), workflow_job_of_lines(text)):
+        if job is not None and job not in HIPEP_BAT_JOBS:
+            continue
+        expanded = [line]
+        if job is not None:
+            alias = STEP_ALIAS.match(line)
+            if alias and alias.group(2) in anchors:
+                expanded = anchors[alias.group(2)]
+            elif alias or YAML_ALIAS.search(line):
+                raise UnknownWorkflowShape(f"job {job} uses an alias this view cannot resolve")
+        for each in expanded:
+            stripped = each.strip()
+            if stripped and not stripped.startswith("#"):
+                view.setdefault(job, []).append(each.rstrip())
+    return view
+
+
+def bat_hipep_change(git) -> Optional[str]:
+    """Why a change to build-and-test.yml reaches Test Windows HIPEP, or None
+    when its HIPEP view (hipep_bat_view) is the same on both sides. Fails
+    closed: without git or either side of the file, or with a workflow whose
+    jobs cannot be told apart, it reaches it. ci_select.py calls it too."""
+    base = git.show("base", BUILD_AND_TEST) if git else None
+    head = git.show("head", BUILD_AND_TEST) if git else None
+    if base is None or head is None:
+        return "the changed lines cannot be read"
+    try:
+        b_view, h_view = hipep_bat_view(base), hipep_bat_view(head)
+    except UnknownWorkflowShape as e:
+        return str(e)
+    if b_view.get(None) != h_view.get(None):
+        return "a line outside the jobs changed"
+    for job in sorted(k for k in set(b_view) | set(h_view) if k is not None):
+        if b_view.get(job) != h_view.get(job):
+            return f"job {job} changed"
+    return None
 
 # The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml, their
 # actions, scripts and the scripts' tests). Build and Test calls
@@ -1108,31 +1204,27 @@ GPU_ONLY_SUITES = {"shutdown"}
 # directly (the response filters, the prompt caches, routing, JSON, the
 # corelib and device-load interfaces), runs it, whatever the NPU suites;
 # test_changes checks that every such header is here or named as off the GPU
-# path. Other shared code (the NPU runtime and engines' libraries and
-# headers, audio, video, the decision and embedding models, the Linux builds,
-# the dev kit, the CI scripts the unit tests cover) does not reach the GPU,
-# so it no longer runs HIPEP just because it runs every NPU suite.
+# path. So does a change to the job itself, its actions and the build of the
+# package it installs; build-and-test.yml only when the jobs on that path
+# change (bat_hipep_change). Other shared code (the NPU runtime and engines'
+# libraries and headers, audio, video, the decision and embedding models,
+# the Linux builds, the dev kit, the CI that only selects tests, which its
+# unit tests cover) does not reach the GPU, so it runs no HIPEP.
 #
-# On a pull request or a merge queue entry that reaches HIPEP through this
-# shared code alone, the job is a smoke test (hipep_smoke): its suites
-# (chat, api, shutdown) on one small model, HIPEP_SMOKE_MODEL, instead of the
-# GPU panel's large ones. That code does not branch by GPU model, and the
-# panel's time is its models' api runs. MiniCPM-V 4.7 1B (3.2 GB, cached on
-# the npu-runners) has tools, reasoning, the thinking switch and pictures, so
-# it also reaches the oga branches of the shared code (the server's,
-# builtin_backends' chat batch), about 5 min. The backend, a GPU family's
-# frontend, its suites' tests, its catalog entries and the code that picks
-# the panel (HIPEP_PANEL_CODE) still run the whole GPU panel, on the pull
-# request and in the queue; so do pushes to main and the nightly, whatever
-# changed. Once CI_MQ_LIVE is "true", a push the queue tested runs no NPU job,
-# so the nightly is then the only run of the whole panel for this shared code.
+# On a pull request, a merge queue entry and a push to main the job is a
+# smoke test (hipep_smoke): its suites (chat, api, shutdown) on one small
+# model, HIPEP_SMOKE_MODEL, plus the smallest oga-hipep model of each family
+# the change reaches on the GPU path (hipep_families: a GPU family's
+# frontend, an oga-hipep file that names it, its catalog entries) and the
+# models it gives new weights (hipep_models). MiniCPM-V 4.7 1B (3.2 GB,
+# cached on the npu-runners) has tools, reasoning, the thinking switch and
+# pictures, so it reaches the oga branches of the shared code (the server's,
+# builtin_backends' chat batch); standing in for shared code it runs its
+# core cases alone (hipep_core_only), about 3 min. The whole GPU panel
+# (npu_test plan.py PR_GPU) and the full tier are the nightly's, and a
+# change whose files are unknown (a release's tag, a new branch) still runs
+# the panel: a fault that shows on one large model only is found there.
 HIPEP_SMOKE_MODEL = "minicpm-v-4.7-oga-hipep:1b"
-# Shared code on that path that decides the GPU panel itself: the plan that
-# picks its models (npu_test plan.py: PR_GPU, BACKEND_SUITES) and the backend
-# registry (builtin_backends.cpp). A change there runs the whole panel, so
-# the pull request that changes the panel tests it. The rest of the harness
-# (harness.py, run.py, the npu-test action) runs in the smoke test too.
-HIPEP_PANEL_CODE = re.compile(r"^(\.github/script/npu_test/plan\.py|src/common/AutoModel/builtin_backends\.cpp)$")
 HIPEP_SHARED = re.compile(
     r"^(src/server/"
     r"|src/src/"
@@ -1148,8 +1240,8 @@ HIPEP_SHARED = re.compile(
     r"|src/(CMakeLists\.txt|CMakePresets\.json)$"
     r"|src/lib/[^/]+$"  # the Windows DLLs every package ships
     r"|third_party/"
-    r"|\.github/workflows/(build-and-test|win-build)\.yml$"
-    r"|\.github/actions/(win-build|install-package|npu-test|detect-changes)/"
+    r"|\.github/workflows/win-build\.yml$"
+    r"|\.github/actions/(win-build|install-package|npu-test)/"
     r"|\.github/script/npu_test/(?!suites/|assets/|tools/)"
     r"|\.github/script/ci/setup_windows_deps\.ps1$"
     r"|\.github/windows-deps/)")
@@ -1320,18 +1412,6 @@ TEST_SCOPES = (
     (r"src/test/model_extension_(gemma4e|consumer)/"
      r"|src/schemas/|src/cmake/FastFlowLMModelExtension[^/]*\.cmake(\.in)?$", {"chat"}),
 )
-
-
-def gpu_suite_test(path: str) -> bool:
-    """Whether path tests a suite Test Windows HIPEP runs (TEST_SCOPES,
-    GPU_SUITES; not the model-extension tests): such a file runs the whole
-    GPU panel, not the HIPEP smoke test. ci_select.py asks it too."""
-    for pattern, names in TEST_SCOPES:
-        m = re.match(pattern, path)
-        if m:
-            scope = names if names is not None else {m.group(1)}
-            return bool(scope & GPU_SUITES) and not EXTENSION_TESTS.match(path)
-    return False
 
 
 # Catalog labels ("label") that mark a model no chat suite tests, and the suite
@@ -1644,14 +1724,21 @@ class Decision:
     # The oga-hipep entries with weights no runner has yet (new_downloads'
     # GPU half, and entries moved onto the GPU).
     gpu_models: set = field(default_factory=set)
-    # Test Windows HIPEP was reached by something other than shared code on
-    # its path (HIPEP_SHARED): the oga-hipep backend or a frontend of a GPU
-    # family, its suites' tests, oga-hipep catalog entries, an unknown diff.
-    # Without it, a pull request runs the HIPEP smoke test (hipep_smoke).
+    # Test Windows HIPEP was reached in a way not known file by file (the
+    # changed files unknown or none, a catalog that cannot be compared or
+    # whose fields every entry reads): it tests the whole GPU panel on every
+    # event instead of the smoke test (hipep_smoke).
     hipep_full: bool = False
     # The families of the oga-hipep entries edited without new weights:
-    # Test Windows HIPEP tests one model of each (hipep_families).
+    # Test Windows HIPEP tests the smallest model of each (hipep_families).
     gpu_edit_families: set = field(default_factory=set)
+    # The families with a GPU entry whose code the change reaches on the GPU
+    # path (gpu_path_hit: their frontend, an oga-hipep file naming them):
+    # Test Windows HIPEP tests the smallest model of each (hipep_families).
+    gpu_path_families: set = field(default_factory=set)
+    # Each family with an oga-hipep entry -> its smallest one, by catalog
+    # size (gpu_smallest_models; the head catalog): what hipep_smoke adds.
+    gpu_smallest: dict = field(default_factory=dict)
     # Dev-kit areas (DEVKIT_AREAS) a changed flm-dev-kit/ file needs.
     devkit_areas: set = field(default_factory=set)
     # The areas something other than the dev-kit CI or a shipped kernel
@@ -1697,6 +1784,9 @@ class Decision:
     # The run is a merge queue entry's (--event merge_group): like a pull
     # request, it gets the HIPEP smoke test (hipep_smoke).
     merge_group: bool = False
+    # The run is a push's (--event push), to main or a tag: with known
+    # changed files it gets the HIPEP smoke test too (hipep_smoke).
+    push: bool = False
     # A file the dev-kit catalog check reads changed (DEVKIT_CATALOG).
     devkit_catalog: bool = False
     # Only shipped kernels (SHIPPED_KERNEL) selected the xclbin area.
@@ -1805,6 +1895,7 @@ class Decision:
         self.new_models = []
         self.gpu_models = set()
         self.gpu_edit_families = set()
+        self.gpu_path_families = set()
         self.devkit_areas = set()
         self.source_areas = set()
         self.devkit_families = set()
@@ -1845,22 +1936,44 @@ class Decision:
         if suites:
             self.add_suites(suites)
 
-    def reach_hipep(self, reason: str, full: bool = True) -> None:
+    def reach_hipep(self, reason: str, full: bool = False) -> None:
+        """Test Windows HIPEP runs; full: the whole GPU panel on every event
+        (hipep_full), for a reach not known file by file."""
         self.hipep = True
         self.hipep_full = self.hipep_full or full
         self.reasons.append(reason)
 
+    def hipep_families(self) -> set:
+        """hipep_families (see the docstring): the families Test Windows
+        HIPEP treats as touched."""
+        return self.gpu_path_families | self.gpu_edit_families
+
     def hipep_smoke(self) -> str:
-        """hipep_smoke (see the docstring): the one small model Test Windows
-        HIPEP runs its suites on, for a pull request or a merge queue entry
-        that reached it only through shared code on its path, or empty for the
-        whole GPU panel. Pushes to main and the nightly run the whole panel:
-        the GPU's large models are the nightly's to test, on the machines
-        that hold them, not every queue entry's."""
-        if ((self.pull_request or self.merge_group) and self.runs_hipep() and not self.hipep_full
-                and not self.gpu_models):
-            return HIPEP_SMOKE_MODEL
-        return ""
+        """hipep_smoke (see the docstring): the models Test Windows HIPEP
+        tests on a pull request, a merge queue entry or a push, the smoke
+        model first, then the smallest oga-hipep model of each touched
+        family (gpu_smallest); its required models (hipep_models) come on
+        top. Empty for the whole GPU panel: an unknown reach (hipep_full),
+        and the nightly and dispatches, which test the large models on the
+        machines that hold them."""
+        if not ((self.pull_request or self.merge_group or self.push) and self.runs_hipep()) \
+                or self.hipep_full:
+            return ""
+        models = [HIPEP_SMOKE_MODEL]
+        for family in sorted(self.hipep_families()):
+            pick = self.gpu_smallest.get(family)
+            if pick and pick not in models:
+                models.append(pick)
+        return ",".join(models)
+
+    def hipep_core_only(self) -> str:
+        """hipep_core_only (see the docstring): the smoke model when it stands
+        in for shared code alone, not for a touched family (that family's
+        smallest model would be it)."""
+        if not self.hipep_smoke():
+            return ""
+        touched = {self.gpu_smallest.get(family) for family in self.hipep_families()}
+        return "" if HIPEP_SMOKE_MODEL in touched | set(self.gpu_models) else HIPEP_SMOKE_MODEL
 
     def runs_hipep(self) -> bool:
         # Not every suite running: that is any shared NPU code too.
@@ -2033,8 +2146,8 @@ class Decision:
                 "new_models": ",".join(self.new_models),
                 "hipep_models": ",".join(sorted(self.gpu_models)),
                 "hipep_smoke": self.hipep_smoke(),
-                "hipep_families": ",".join(sorted(self.families | self.frontend_families
-                                                  | self.gpu_edit_families)),
+                "hipep_core_only": self.hipep_core_only(),
+                "hipep_families": ",".join(sorted(self.hipep_families())),
                 "devkit": str(bool(self.devkit_areas)).lower(),
                 "devkit_catalog": str(self.devkit_catalog).lower(),
                 "devkit_areas": self.devkit_value(),
@@ -2089,6 +2202,33 @@ def gpu_families(catalog: dict[str, dict]) -> Optional[set]:
     if not catalog:
         return None
     return {family_of(e) for mid, e in catalog.items() if runs_on_gpu(mid, e)} - {""}
+
+
+def gpu_smallest_models(catalog: dict[str, dict]) -> dict:
+    """Each family with an oga-hipep entry -> its smallest one, by catalog
+    size (a missing size counts as 0), then id: the model hipep_smoke adds
+    for a touched family. ci_select.py calls it too."""
+    best: dict = {}
+    for mid, entry in (catalog or {}).items():
+        family = family_of(entry)
+        if not family or not runs_on_gpu(mid, entry):
+            continue
+        size = entry.get("size")
+        key = (float(size) if isinstance(size, (int, float)) and not isinstance(size, bool) else 0.0, mid)
+        if family not in best or key < best[family]:
+            best[family] = key
+    return {family: key[1] for family, key in best.items()}
+
+
+def gpu_path_hit(path: str, hit: tuple, gpu_fams: Optional[set]) -> set:
+    """The families with a GPU entry that a changed file reaches on the GPU
+    path (hipep_families): a frontend (GPU_FRONTEND) or an oga-hipep file
+    (GPU_ONLY) naming them. Not an engine library or header, kernels or
+    engine tests: the oga-hipep backend loads none of them. ci_select.py
+    calls it too."""
+    if not (hit and hit[1]) or not (GPU_FRONTEND.match(path) or GPU_ONLY.match(path)):
+        return set()
+    return set(hit[1]) if gpu_fams is None else set(hit[1]) & gpu_fams
 
 
 def catalog_diff(base: dict[str, dict], head: dict[str, dict]) -> tuple[set, list]:
@@ -2284,8 +2424,9 @@ def add_catalog_change(d: Decision, path: str, fams: set, gpu: list,
         d.tier_block = d.tier_block or path
     what = ", ".join(sorted(fams)) or ("no NPU family" if gpu else neither)
     if gpu:
+        # Test Windows HIPEP tests the smallest model of each edited entry's
+        # family (hipep_families, hipep_smoke).
         d.hipep = True
-        d.hipep_full = True
         edited = [mid for mid in gpu if mid in catalog and runs_on_gpu(mid, catalog[mid])]
         d.gpu_edit_families |= {family_of(catalog[mid]) for mid in edited} - {""}
         # An entry with no family has no family model to stand for it.
@@ -2756,6 +2897,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
 
     head_catalog = load_catalog(head_catalog_text)
     gpu_fams = gpu_families(head_catalog)
+    d.gpu_smallest = gpu_smallest_models(head_catalog)
     xclbin_families = xclbin_folders(head_catalog)
 
     gpu_code = []
@@ -2775,6 +2917,7 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
                 continue
         if hit and hit[1]:
             add_family_hit(d, path, hit)
+            d.gpu_path_families |= gpu_path_hit(path, hit, gpu_fams)
             if GPU_FRONTEND.match(path) and (gpu_fams is None or gpu_fams & set(hit[1])):
                 d.reach_hipep(f"{path}: {hit[0]} also runs oga-hipep models,"
                               " which Test Windows HIPEP tests")
@@ -2827,11 +2970,17 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         more = f" and {len(gpu_code) - 1} more" if len(gpu_code) > 1 else ""
         d.reach_hipep(f"{gpu_code[0]}{more}: oga-hipep backend, which Test Windows HIPEP tests")
     shared_gpu = [f for f in code if HIPEP_SHARED.match(f)]
+    if BUILD_AND_TEST in code:
+        why = bat_hipep_change(git)
+        if why:
+            shared_gpu.append(BUILD_AND_TEST)
+            d.reasons.append(f"{BUILD_AND_TEST}: {why}, on Test Windows HIPEP's path")
+        else:
+            d.reasons.append(f"{BUILD_AND_TEST}: only jobs off Test Windows HIPEP's path changed: no HIPEP for it")
     if shared_gpu:
         more = f" and {len(shared_gpu) - 1} more" if len(shared_gpu) > 1 else ""
         d.reach_hipep(f"{shared_gpu[0]}{more}: shared code or CI on the oga-hipep path (HIPEP_SHARED), "
-                      "which Test Windows HIPEP tests",
-                      full=any(HIPEP_PANEL_CODE.match(f) for f in shared_gpu))
+                      "which Test Windows HIPEP tests")
 
     add_catalog_files(d, code, git, head_catalog_text, head_catalog)
     drop_unlisted_families(d, head_catalog)
@@ -2877,14 +3026,14 @@ def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_cat
             d.reasons.append(f"{MODEL_LIST} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_LIST)
             d.tier_block = d.tier_block or MODEL_LIST
-            d.reach_hipep(f"{MODEL_LIST}: its oga-hipep entries may have changed too")
+            d.reach_hipep(f"{MODEL_LIST}: its oga-hipep entries may have changed too", full=True)
         else:
             fields = catalog_fields_diff(base_text, head_catalog_text)
             if fields:
                 d.reasons.append(f"{MODEL_LIST}: {', '.join(fields)} changed, outside its model entries")
                 d.all_suites(MODEL_LIST)
                 d.tier_block = d.tier_block or MODEL_LIST  # fields every model reads
-                d.reach_hipep(f"{MODEL_LIST}: those fields serve its oga-hipep entries too")
+                d.reach_hipep(f"{MODEL_LIST}: those fields serve its oga-hipep entries too", full=True)
             add_catalog_change(d, MODEL_LIST, *catalog_diff(base, head_catalog), head_catalog,
                                "no family (top-level fields only)")
             d.add_new_downloads(MODEL_LIST, *new_downloads(base, head_catalog), head_catalog)
@@ -2902,7 +3051,7 @@ def add_catalog_files(d: Decision, code: list[str], git: Optional[Git], head_cat
             d.reasons.append(f"{MODEL_INFO} changed but cannot be compared; no family added for it")
             d.all_suites(MODEL_INFO)
             d.tier_block = d.tier_block or MODEL_INFO
-            d.reach_hipep(f"{MODEL_INFO}: its oga-hipep entries may have changed too")
+            d.reach_hipep(f"{MODEL_INFO}: its oga-hipep entries may have changed too", full=True)
         else:
             fams, gpu, ids = diff
             add_catalog_change(d, MODEL_INFO, fams, gpu, head_catalog, "no family")
@@ -3017,6 +3166,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     decision.pull_request = args.event == "pull_request"
     decision.merge_group = args.event == "merge_group"
+    decision.push = args.event == "push"
     if args.swap_verified == "true":
         decision.skip_for_swap()
     elif git and decision.devkit_stage():

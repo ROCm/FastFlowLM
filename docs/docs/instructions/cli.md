@@ -536,6 +536,7 @@ flm serve qwen3.5:4b --prefix-cache-mb 8192 --prefix-slots 16
 | `--prefix-cache-mb N` | `4096` | Most host memory (MiB) the saved prompts may use; a limit, not a reservation |
 | `--prefix-slots N` | `8` (at most `32`) | How many saved prompts to keep; `0` turns the prefix cache off |
 | `--prefix-min-gain N` | `128` | A new prompt is saved only if it is at least `N` tokens longer than a saved prompt that already covers it. Larger: fewer saves and evictions, but up to `N` more tokens re-read on a resume. `0`: save every prompt. See [Tuning `--prefix-min-gain`](https://fastflowlm.com/docs/instructions/server/prefix_cache/#tuning---prefix-min-gain) |
+| `--prefix-min-boundary N` | `512` | The system prompt and tools are saved as a shared start, which every request that begins with them resumes from, only when at least `N` tokens long. `0`: any length. Requests that share a long text should carry it in the system message. See [Single requests that share a long text](https://fastflowlm.com/docs/instructions/server/prefix_cache/#single-requests-that-share-a-long-text) |
 
 `flm run` (CLI mode) does not use it. On `-oga-hipep` models the same two options set how many conversations stay on the GPU (see [oga-hipep](#oga-hipep-oga-models-on-the-gpu), "How many conversations"). See [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/) for memory per model, how to check that it works, and its limits.
 

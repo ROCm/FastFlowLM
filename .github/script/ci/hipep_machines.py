@@ -38,9 +38,10 @@ by a job of its own:
   standby          true: below the full tier, the kind runs only when the
                    other kinds that run cannot test the change: none of them
                    runs, the change has models it takes (changed-models), or
-                   a model the run tests (one per --families family, as
-                   npu_test's PR_GPU picks it, or the --models a dispatch
-                   names) is larger than every one of their max-model-gb.
+                   a model the run tests (the --models the smoke test or a
+                   dispatch names, else one per --families family, as
+                   npu_test's PR_GPU picks it) is larger than every one of
+                   their max-model-gb.
                    So the STX Halo tests the pull requests that need it, and
                    the shared runners the rest. false (the default): it runs
                    on every tier
@@ -51,9 +52,10 @@ runs, and the job's minutes (its timeout-minutes; MINUTES below).
 machines that test them, and an empty list to the rest. --only, from the
 FLM_HIPEP_MACHINES repository variable, runs the named kinds instead of the
 enabled ones ("none" for none), to take one out or put it back without a
-commit. --families (changes.py's hipep_families) and --models (a dispatch's)
-decide whether a standby kind runs, and which jobs test a model with a long
-API run, from the families and sizes in src/model_list.json. Prints the
+commit. --families (changes.py's hipep_families) and --models (changes.py's
+hipep_smoke, the smoke test's models, or a dispatch's) decide whether a
+standby kind runs, and which jobs test a model with a long API run, from the
+families and sizes in src/model_list.json. Prints the
 matrix, a JSON list that is empty when no kind runs; --github-output also
 writes it to $GITHUB_OUTPUT as "machines".
 
