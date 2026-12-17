@@ -72,6 +72,9 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm list" << std::endl;
     std::cout << "\tflm list --quiet" << std::endl;
     std::cout << "\tflm list --filter installed" << std::endl;
+    std::cout << "\tflm list --check-updates" << std::endl;
+    std::cout << "\tflm list --check-updates qwen3.5-oga-hipep:9b" << std::endl;
+    std::cout << "\tflm pull qwen3.5-oga-hipep:9b --update" << std::endl;
     std::cout << std::endl;
 }
 
@@ -113,6 +116,12 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Preview pull offline; bytes exclude retries, protocol overhead and peak disk usage")
             ("force", po::bool_switch(&parsed_args.force_redownload),
              "Force re-download even if model exists (for pull command)")
+            ("update", po::bool_switch(&parsed_args.update),
+             "For pull, -oga-hipep models: move to the newest files of the model's Hugging Face repo that this "
+             "FastFlowLM's hip-ep can run. Only the files that differ are downloaded (all of them with --force)")
+            ("check-updates", po::bool_switch(&parsed_args.check_updates),
+             "For list: compare each installed -oga-hipep model with its Hugging Face repo "
+             "(a model tag after list checks only that model). Downloads nothing")
             ("modelscope", po::value<bool>(&parsed_args.modelscope)->default_value(false)->implicit_value(true),
              "Download models hosted on ModelScope")
             ("filter", po::value<std::string>(&parsed_args.list_filter)->default_value("all"),
@@ -290,6 +299,19 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
 
         if (parsed_args.dry_run && (parsed_args.command != "pull" || vm.count("version"))) {
             std::cerr << "Error: --dry-run is only supported with pull" << std::endl;
+            return false;
+        }
+        if (parsed_args.update && (parsed_args.command != "pull" || vm.count("version"))) {
+            std::cerr << "Error: --update is only supported with pull" << std::endl;
+            return false;
+        }
+        if (parsed_args.update && (parsed_args.dry_run || parsed_args.modelscope)) {
+            std::cerr << "Error: --update asks Hugging Face, so it combines with neither --dry-run nor --modelscope; "
+                         "`flm list --check-updates <model_tag>` shows what it would fetch" << std::endl;
+            return false;
+        }
+        if (parsed_args.check_updates && (parsed_args.command != "list" || vm.count("version"))) {
+            std::cerr << "Error: --check-updates is only supported with list" << std::endl;
             return false;
         }
 

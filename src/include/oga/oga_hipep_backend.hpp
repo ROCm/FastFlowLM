@@ -40,6 +40,11 @@ inline flm::backend::BackendTraits hipep_traits(flm::backend::BackendFeatures fe
 ///       batch interface at all.
 flm::backend::BackendFactory hipep_factory();
 
+/// \brief the hip-ep version this build installs, "major.minor.patch", as a model's
+///        runtime_compatibility.json min_version is compared with it at load
+/// \note `flm list --check-updates` offers newer files of a model only when they need no more.
+std::string HipEpRuntimeVersion();
+
 /// \brief `flm uninstall hipep`: remove the hip-ep runtime flm installed for this user, and the
 ///        installer's files; every other hip-ep package, and every model, stays
 /// \return whether nothing flm installed is left
