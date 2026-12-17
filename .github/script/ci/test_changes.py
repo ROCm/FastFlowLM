@@ -207,7 +207,7 @@ class Cli(unittest.TestCase):
             self.assertEqual(cli("--files", f)["run_tests"], "true", f)
 
     def test_package_plan_only_builds_and_tests_nothing(self):
-        """Installer inputs, licence texts and package checks: the packages
+        """Installer inputs, third-party notices and package checks: the packages
         build, but no NPU suite or HIPEP runs for them."""
         for f in ("THIRD_PARTY_NOTICES.txt", "debian/control",
                   "debian/rules", "src/wix/flm.wxs", "src/inno/get_files.bat",

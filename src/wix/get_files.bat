@@ -17,8 +17,8 @@ echo Copying model_list.json...
 copy "..\model_list.json" "package\model_list.json"
 copy "..\model_info.json" "package\model_info.json"
 
-REM Copy the license texts and third-party license notices from repo root
-echo Copying license files...
+REM Copy the third-party license notices from repo root
+echo Copying third-party notices...
 copy "..\..\THIRD_PARTY_NOTICES.txt" "package\THIRD_PARTY_NOTICES.txt"
 
 REM Stage the model-extension SDK from the local build unless CI staged it
