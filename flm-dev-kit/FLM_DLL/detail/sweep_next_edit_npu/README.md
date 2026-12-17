@@ -24,7 +24,7 @@ The package's `config.json` describes the packed layout, not the original checkp
 | `num_hidden_layers` | layers | 28 |
 | `rope_theta` | RoPE base, used for the host-side cos/sin and the K shift | 1e6 |
 | `rms_norm_eps` | RMSNorm epsilon | 1e-6 |
-| `vocab_size` | LM head rows in the package (43839 rounded up to 43840); the engine pads to the kernel's row block | 43840 |
+| `vocab_size` | LM head rows in the package; the engine pads the LM head with zero rows to a multiple of D (44544) | 43839 |
 
 `sweep_next_edit_desc` throws for any other D, head size, head counts or MLP size: the layer kernel is built for
 these.

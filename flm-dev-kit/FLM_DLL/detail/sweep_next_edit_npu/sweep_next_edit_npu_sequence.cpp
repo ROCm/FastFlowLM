@@ -585,4 +585,9 @@ size_t sweep_next_edit_npu_sequence::get_v47_offset() const{
     return this->_impl->V47_offset;
 }
 
-sweep_next_edit_npu_sequence::~sweep_next_edit_npu_sequence() = default;
+sweep_next_edit_npu_sequence::Impl::~Impl() = default;
+
+sweep_next_edit_npu_sequence::~sweep_next_edit_npu_sequence()
+{
+    delete this->_impl;
+}

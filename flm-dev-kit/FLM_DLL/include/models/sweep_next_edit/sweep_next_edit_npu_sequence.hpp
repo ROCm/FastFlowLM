@@ -25,6 +25,8 @@ public:
     /// \param MAX_L the max length
     sweep_next_edit_npu_sequence(sweep_next_edit_desc& desc, LM_Config config, uint32_t MAX_L);
     ~sweep_next_edit_npu_sequence();
+    sweep_next_edit_npu_sequence(const sweep_next_edit_npu_sequence&) = delete;
+    sweep_next_edit_npu_sequence& operator=(const sweep_next_edit_npu_sequence&) = delete;
 
     /// \brief Generate the decode rtp sequence, run once per token ahead of
     ///        the per-layer sequences (the RTPs it writes are the same for
@@ -67,5 +69,5 @@ public:
 
 private:
     struct Impl;
-    Impl* _impl;
+    Impl* _impl = nullptr;
 };
