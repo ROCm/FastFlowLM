@@ -1,7 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Portions of this file consist of AI-generated content.
 
-#include "qwen3_tts_host_math.hpp"
+#include "qwen3_tts_cpu_math.hpp"
 
 #include <immintrin.h>
 
@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace qwen3_tts::host {
+namespace qwen3_tts::cpu {
 
 namespace {
 
@@ -189,4 +189,4 @@ void silu_mul(const float* gate, const float* up, int n, float* out) {
     for (int i = 0; i < n; ++i) out[i] = gate[i] / (1.0f + std::exp(-gate[i])) * up[i];
 }
 
-}  // namespace qwen3_tts::host
+}  // namespace qwen3_tts::cpu

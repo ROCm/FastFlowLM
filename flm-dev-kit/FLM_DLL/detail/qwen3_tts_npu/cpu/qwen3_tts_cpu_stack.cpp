@@ -1,7 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Portions of this file consist of AI-generated content.
 
-#include "qwen3_tts_host_stack.hpp"
+#include "qwen3_tts_cpu_stack.hpp"
 
 #include <omp.h>
 
@@ -10,7 +10,7 @@
 #include <cstring>
 #include <limits>
 
-namespace qwen3_tts::host {
+namespace qwen3_tts::cpu {
 
 decoder_stack::decoder_stack(const stack_config& config, std::vector<layer_weights> layers, std::vector<float> final_norm)
     : c_(config), w_(std::move(layers)), final_norm_(std::move(final_norm)), keys_((size_t)config.layers),
@@ -124,4 +124,4 @@ void decoder_stack::attention(int layer, int count) {
     }
 }
 
-}  // namespace qwen3_tts::host
+}  // namespace qwen3_tts::cpu

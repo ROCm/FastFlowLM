@@ -1,7 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Portions of this file consist of AI-generated content.
 
-/// \file qwen3_tts_host_math.hpp
+/// \file qwen3_tts_cpu_math.hpp
 /// \brief Host (fp32) building blocks of the talker and code predictor: package weights as bf16 matrices
 ///        (Q4_1 / Q8_0 dequantized once at load), matrix products, RMSNorm, RoPE, SiLU.
 #pragma once
@@ -10,7 +10,7 @@
 
 #include "../mapped_safetensors.hpp"
 
-namespace qwen3_tts::host {
+namespace qwen3_tts::cpu {
 
 /// [rows][cols] bf16, row-major
 struct bf16_matrix {
@@ -40,4 +40,4 @@ void rope_table(int position, int head_dim, double theta, float* cos, float* sin
 /// out[i] = silu(gate[i]) * up[i]
 void silu_mul(const float* gate, const float* up, int n, float* out);
 
-}  // namespace qwen3_tts::host
+}  // namespace qwen3_tts::cpu

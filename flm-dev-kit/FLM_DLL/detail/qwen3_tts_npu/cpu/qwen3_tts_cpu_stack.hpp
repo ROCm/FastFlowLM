@@ -1,16 +1,16 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Portions of this file consist of AI-generated content.
 
-/// \file qwen3_tts_host_stack.hpp
+/// \file qwen3_tts_cpu_stack.hpp
 /// \brief Qwen3 decoder layers on the host (fp32 math on bf16 weights): QK-norm, grouped-query attention with RoPE,
 ///        SiLU MLP, final RMSNorm, and a KV cache. The talker (28 x 2048) and the code predictor (5 x 1024) use it.
 #pragma once
 #include <string>
 #include <vector>
 
-#include "qwen3_tts_host_math.hpp"
+#include "qwen3_tts_cpu_math.hpp"
 
-namespace qwen3_tts::host {
+namespace qwen3_tts::cpu {
 
 struct stack_config {
     int layers = 0, hidden = 0, heads = 0, kv_heads = 0, head_dim = 0, intermediate = 0;
@@ -50,4 +50,4 @@ private:
     std::vector<float> residual_, normed_, q_, k_, v_, attn_, gate_, up_, act_, cos_, sin_, scores_;
 };
 
-}  // namespace qwen3_tts::host
+}  // namespace qwen3_tts::cpu

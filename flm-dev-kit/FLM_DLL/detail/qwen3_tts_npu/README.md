@@ -16,7 +16,7 @@ the code predictor (5 layers, 1024 wide) gives codes 1..15, and the codec decode
 | package (`model.q4nx` tables, `config.json`, `generation_config.json`) | host, memory-mapped | `qwen3_tts_npu.cpp`, `mapped_safetensors.hpp` |
 | talker prompt (CustomVoice voices and instructions, dialect voices, Base x-vector and ICL clones) | host | `qwen3_tts_npu.cpp` (`build_prompt`, `frame_input`) |
 | samplers (repetition penalty, end-code rules, suppressed codes, temperature, top-k, top-p) | host | `qwen3_tts_sampler.cpp` |
-| talker (28 layers), code predictor (5 layers, 15 heads) | host, fp32 math on the package weights (Q4_1 / Q8_0 dequantized to bf16 once at load); NPU versions come next | `qwen3_tts_parts.hpp` (interfaces), `host/` |
+| talker (28 layers), code predictor (5 layers, 15 heads) | host, fp32 math on the package weights (Q4_1 / Q8_0 dequantized to bf16 once at load); NPU versions come next | `qwen3_tts_parts.hpp` (interfaces), `cpu/` |
 | frame loop (`synthesize`), teacher-forced run (`teacher_forced`) | host | `qwen3_tts_npu.cpp` |
 | codec decoder (`speech_tokenizer/model.safetensors`, fp32) | host, AVX-512 + OpenMP | `codec/` |
 

@@ -1,16 +1,16 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 // Portions of this file consist of AI-generated content.
 
-#include "qwen3_tts_host_parts.hpp"
+#include "qwen3_tts_cpu_parts.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-#include "qwen3_tts_host_stack.hpp"
+#include "qwen3_tts_cpu_stack.hpp"
 
-namespace qwen3_tts::host {
+namespace qwen3_tts::cpu {
 
 namespace {
 
@@ -169,4 +169,4 @@ std::unique_ptr<code_predictor_part> make_code_predictor(const mapped_safetensor
     return std::make_unique<host_code_predictor>(model, talker_config, threads);
 }
 
-}  // namespace qwen3_tts::host
+}  // namespace qwen3_tts::cpu

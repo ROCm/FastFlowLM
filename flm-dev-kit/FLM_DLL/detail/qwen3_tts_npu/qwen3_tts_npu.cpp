@@ -14,7 +14,7 @@
 #include <stdexcept>
 
 #include "codec/qwen3_tts_codec.hpp"
-#include "host/qwen3_tts_host_parts.hpp"
+#include "cpu/qwen3_tts_cpu_parts.hpp"
 #include "mapped_safetensors.hpp"
 #include "nlohmann/json.hpp"
 
@@ -108,8 +108,8 @@ struct qwen3_tts_npu::Impl {
         check_part_switch("QWEN3_TTS_CP");
         const std::string q41_path = model_dir + "/npu_q41.q4nx";
         if (std::ifstream(q41_path).good()) package_q41 = std::make_unique<qwen3_tts::mapped_safetensors>(q41_path);
-        talker_part = qwen3_tts::host::make_talker(*package, package_q41.get(), talker, host_threads);
-        cp_part = qwen3_tts::host::make_code_predictor(*package, talker, host_threads);
+        talker_part = qwen3_tts::cpu::make_talker(*package, package_q41.get(), talker, host_threads);
+        cp_part = qwen3_tts::cpu::make_code_predictor(*package, talker, host_threads);
     }
 };
 

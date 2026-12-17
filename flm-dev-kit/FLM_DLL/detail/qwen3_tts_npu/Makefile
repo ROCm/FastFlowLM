@@ -78,7 +78,7 @@ endif
 OBJ_DIR := $(BUILD_DIR)/obj
 
 SOURCES := qwen3_tts_npu.cpp qwen3_tts_sampler.cpp codec/qwen3_tts_codec.cpp codec/qwen3_tts_conv.cpp \
-           host/qwen3_tts_host_math.cpp host/qwen3_tts_host_stack.cpp host/qwen3_tts_host_parts.cpp
+           cpu/qwen3_tts_cpu_math.cpp cpu/qwen3_tts_cpu_stack.cpp cpu/qwen3_tts_cpu_parts.cpp
 OBJECTS := $(SOURCES:%.cpp=$(OBJ_DIR)/%.o)
 DEPS := $(OBJECTS:.o=.d)
 
