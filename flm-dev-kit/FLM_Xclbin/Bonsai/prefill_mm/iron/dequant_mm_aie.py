@@ -20,6 +20,7 @@ from utils import dma_port, connect_port
 from dequant_mm_tile import dequant_mm_memtile, dequant_mm_tile
 
 SPLIT = os.environ.get("Q1_SPLIT", "0") == "1"
+W7 = SPLIT and os.environ.get("Q1_W7", "0") == "1"
 
 
 def flow_arch():
@@ -52,7 +53,7 @@ def flow_arch():
 
             mctx = mlir_context()
             # x arrives as bfp16 tiles packed by the host in consumption order (9 bytes per 8 values)
-            if SPLIT:  # one 128 k chunk of an m16 group: frees the room the doubled weight tiles need
+            if SPLIT and not W7:  # one 128 k chunk of an m16 group: frees the room the doubled weight tiles need
                 x_ty = mctx.data_ty('x_ty', (m_slice * k_slice // 2 * 9 // 8 // 4,), np.dtype[np.uint32])
             else:
                 x_ty = mctx.data_ty('x_ty', (m_slice * k_slice * 9 // 8 // 4,), np.dtype[np.uint32])  # one m16 group, 256 k
@@ -76,10 +77,15 @@ def flow_arch():
             mctx.parameter('qw_size', qw_size)
             mctx.parameter('qw_mem_size', qw_mem_size)
 
-            if SPLIT:
+            if W7:
+                # one tile per block: a core's n slice 0 and n slice 1 pieces (both 128 k chunks, 2 x 2304 B each)
+                mctx.data_ty('w3_ty', (2 * 2304,), np.dtype[np.uint8])
+                mctx.data_ty('w1_ty', (2 * 2304,), np.dtype[np.uint8])
+            elif SPLIT:
                 # A / B weight pieces of 4608 B (kernel/q1_split.h): 3 + 1 per core of a pair
                 mctx.data_ty('w3_ty', (3 * 4608,), np.dtype[np.uint8])
                 mctx.data_ty('w1_ty', (4608,), np.dtype[np.uint8])
+            if SPLIT:
                 for f in ("dequant_mm_e", "dequant_mm_o"):
                     mctx.func(f, [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w3_ty, mctx.w1_ty, mctx.w3_ty, mctx.w1_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
             else:

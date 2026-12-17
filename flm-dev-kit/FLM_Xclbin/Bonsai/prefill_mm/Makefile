@@ -28,7 +28,7 @@ Q1_SPLIT ?= 1
 ifeq ($(Q1_SPLIT),1)
 KERNEL_ARGS += -DQ1_SPLIT=1
 endif
-export Q1_SPLIT
+export Q1_SPLIT Q1_W7
 
 ITERATION ?= 1
 

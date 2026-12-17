@@ -18,6 +18,7 @@ from typing import List
 from utils import core_link_kwargs, dma_bd_compat, mlir_context, tile_with_location, connect_dma, connect_port, lock_acquire, lock_release, ENABLE_CHESSCC
 
 SPLIT = os.environ.get("Q1_SPLIT", "0") == "1"
+W7 = SPLIT and os.environ.get("Q1_W7", "0") == "1"
 
 
 def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx: mlir_context):
@@ -43,10 +44,11 @@ def dequant_mm_tile(tile_e: tile_with_location, tile_o: tile_with_location, mctx
     k_slice = mctx.k_slice
 
     if SPLIT:
+        pin_e, pin_o = (_pinned_even_buffers_w7, _pinned_odd_buffers_w7) if W7 else (_pinned_even_buffers_split, _pinned_odd_buffers_split)
         (x_buffer_e_0, x_buffer_e_1, qw_buffer_0, qw_buffer_1, y_buffer_e_0, y_buffer_e_1, y_acc_buffer_e, w_e3, w_e1) = \
-            _pinned_even_buffers_split(mctx, ct_e, ct_e_row, ct_e_col)
+            pin_e(mctx, ct_e, ct_e_row, ct_e_col)
         (w_o3, w_o1, x_buffer_o_0, x_buffer_o_1, y_buffer_o_0, y_buffer_o_1, y_acc_buffer_o) = \
-            _pinned_odd_buffers_split(mctx, ct_o, ct_o_row, ct_o_col)
+            pin_o(mctx, ct_o, ct_o_row, ct_o_col)
         w_args = [w_e3, w_e1, w_o3, w_o1]
     else:
         (x_buffer_e_0, x_buffer_e_1, qw_buffer_0, qw_buffer_1, y_buffer_e_0, y_buffer_e_1, y_acc_buffer_e, w_buffer_s0, t_buffer_e) = \
@@ -444,3 +446,35 @@ def _pinned_odd_buffers_split(mctx, ct, row, col):
     _pin_rtp(mctx, row, col, RTP_ODD[0], RTP_ODD[1])     # 57344 -> 57472
     w_o1 = pinned(mctx.w1_ty, "wo1", 57472)           # -> 62080
     return w_o3, w_o1, x_0, x_1, y_0, y_1, y_acc
+
+
+def _pinned_even_buffers_w7(mctx, ct, row, col):
+    """Q1_W7 even tile: x ping/pong hold one m16 group (both 128 k chunks); slice 0 / slice 1 w pieces above the RTPs."""
+    def pinned(ty, name, address):
+        return aie.buffer(tile = ct, datatype = ty, name = f"{name}_{row}_{col}", address = address)
+    x_0 = pinned(mctx.x_ty, "x_0", 4096)              # 4608 B each -> 13312
+    x_1 = pinned(mctx.x_ty, "x_1", 8704)
+    y_acc = pinned(mctx.y_acc_ty, "y_acc", 13312)     # 32 KB -> 46080
+    qw_0 = pinned(mctx.qw_ty, "w_0", 46080)           # 1152 B each -> 48384
+    qw_1 = pinned(mctx.qw_ty, "w_1", 47232)
+    y_0 = pinned(mctx.y_ty, "y_0", 48384)             # 512 B each -> 49408
+    y_1 = pinned(mctx.y_ty, "y_1", 48896)
+    _pin_rtp(mctx, row, col, RTP_EVEN[0], RTP_EVEN[1])   # -> 49536
+    w_s0 = pinned(mctx.w3_ty, "we3", 49536)           # 4608 B each -> 58752
+    w_s1 = pinned(mctx.w1_ty, "we1", 54144)
+    return x_0, x_1, qw_0, qw_1, y_0, y_1, y_acc, w_s0, w_s1
+
+
+def _pinned_odd_buffers_w7(mctx, ct, row, col):
+    """Q1_W7 odd tile: x, y_acc, slice 0 / slice 1 w pieces, y, RTPs."""
+    def pinned(ty, name, address):
+        return aie.buffer(tile = ct, datatype = ty, name = f"{name}_{row}_{col}", address = address)
+    x_0 = pinned(mctx.x_ty, "x_0", 4096)
+    x_1 = pinned(mctx.x_ty, "x_1", 8704)
+    y_acc = pinned(mctx.y_acc_ty, "y_acc", 13312)     # -> 46080
+    w_s0 = pinned(mctx.w3_ty, "wo3", 46080)           # 4608 B each -> 55296
+    w_s1 = pinned(mctx.w1_ty, "wo1", 50688)
+    y_0 = pinned(mctx.y_ty, "y_0", 55296)
+    y_1 = pinned(mctx.y_ty, "y_1", 55808)             # -> 56320
+    _pin_rtp(mctx, row, col, RTP_ODD[0], RTP_ODD[1])     # 57344 -> 57472
+    return w_s0, w_s1, x_0, x_1, y_0, y_1, y_acc

@@ -3,7 +3,7 @@
 #include <cstdint>
 
 namespace bonsai_pf_overlay_layout {
-constexpr uint32_t WORDS_ADDR = 0xF780;   // word 0 op, word 1 calls
+constexpr uint32_t WORDS_ADDR = 0xE580;   // word 0 op, word 1 calls
 constexpr uint32_t OP_LOCK = 10;
 constexpr int OP_MM = 1;
 constexpr int OP_ATTN = 2;

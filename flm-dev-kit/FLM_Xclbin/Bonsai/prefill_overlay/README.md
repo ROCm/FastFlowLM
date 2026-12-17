@@ -44,8 +44,8 @@ engine`, and rebuild the engine**: the switch tables and the memory map come fro
 |---|---|---|
 | 0x0000-0x1000 | stack | stack |
 | 0x1000-0x1800 | x_0 (part) | stack (the attention path needs 4416 B) |
-| 0x1800-0xF780 | its buffers (`../prefill_mm` pins them) | its buffers (`../prefill_attn` addresses) |
-| 0xF780-0xF790 | dispatcher words | dispatcher words |
+| 0x1800-words | its buffers (`../prefill_mm` pins them) | its buffers (`../prefill_attn` addresses) |
+| words (0xE580 with `Q1_W7=1`) | dispatcher words (16 B, above the highest buffer of either op) | dispatcher words |
 | above | program data | program data |
 
 ### Checks in the build

@@ -10,9 +10,11 @@
 // (+-2^(e-7) or 0). Needs every scale to be a bf16 number. Both tiles are exact, so the per-128 scale pass is gone.
 // One w piece = one n slice, one n pair, one 128 k group: [k8 (16)][A nb0, A nb1, B nb0, B nb1] tiles of 72 B.
 // Q1_W7 (prefill only): one tile per k block, lane value +-r(d), r = d rounded to 7 significant bits (to nearest,
-// ties to even); a piece uses its first half: [k8 (16)][R nb0, R nb1]. Same pieces, buffers and host interface.
-// A core pair keeps 8 pieces: pair p's pieces i = 2 s + g at w3_p + 4608 i (i < 3) and w1_p (i = 3).
+// ties to even); a piece is [k8 (16)][R nb0, R nb1] (2304 B). Same host interface.
+// Split: a core pair keeps 8 pieces: pair p's pieces i = 2 s + g at w3_p + 4608 i (i < 3) and w1_p (i = 3).
+// W7: pair p's slice s pieces g = 0, 1 back to back at (s ? w1_p : w3_p), so one stream covers the whole 256 k slice.
 static constexpr int W_PIECE_BYTES = 16 * 4 * W_TILE_BYTES;
+static constexpr int W7_PIECE_BYTES = 16 * 2 * W_TILE_BYTES;
 #ifndef Q1_SPLIT_UNROLL
 #define Q1_SPLIT_UNROLL 4   // k blocks per loop step of the mmul (4: the loop software-pipelines; 16 overflows the stack)
 #endif
@@ -88,7 +90,7 @@ static inline void _Q1_split(bfp16ebs8 *__restrict piece0, bfp16ebs8 *__restrict
 // one 128 k x chunk of an m16 group against both n slices: 4 blocks (s, p) of 2 m8 x 2 n8, each over 16 k blocks of
 // A and B tiles, added straight into y_acc (zeroed at the start of the call by q1_zero_y).
 // The odd core takes the pairs in the order p1, p0 (SWAP), so the two cores never read the same piece at once.
-template <bool SWAP>
+template <bool SWAP, int KB = 16>
 static inline __attribute__((always_inline)) void
 mm_chunk_split(float *y_base, const uint8 *__restrict x, const uint8 *w00, const uint8 *w01, const uint8 *w10, const uint8 *w11) {
 #pragma clang loop unroll(full)
@@ -105,8 +107,8 @@ mm_chunk_split(float *y_base, const uint8 *__restrict x, const uint8 *w00, const
         aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8 *)x);
         aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8 *)wp);
         AIE_PREPARE_FOR_PIPELINING
-        AIE_LOOP_RANGE(16 / Q1_SPLIT_UNROLL, 16 / Q1_SPLIT_UNROLL)
-        for (int k = 0; k < 16 / Q1_SPLIT_UNROLL; k++) {
+        AIE_LOOP_RANGE(KB / Q1_SPLIT_UNROLL, KB / Q1_SPLIT_UNROLL)
+        for (int k = 0; k < KB / Q1_SPLIT_UNROLL; k++) {
 #pragma clang loop unroll(full)
             for (int u = 0; u < Q1_SPLIT_UNROLL; u++) {
                 auto a0 = xs.pop();
@@ -147,6 +149,15 @@ mm_split(float *__restrict y_group, const uint8 *__restrict x, int g, const uint
     const uint8 *s0p0 = w_e3 + g * W_PIECE_BYTES, *s0p1 = w_o3 + g * W_PIECE_BYTES;
     const uint8 *s1p0 = g ? w_e1 : w_e3 + 2 * W_PIECE_BYTES, *s1p1 = g ? w_o1 : w_o3 + 2 * W_PIECE_BYTES;
     mm_chunk_split<SWAP>(y_group, x, s0p0, s0p1, s1p0, s1p1);
+}
+
+// W7: one m16 group, both 128 k chunks (the x buffer holds chunk 0 then chunk 1, the pieces g = 0, 1 are back to
+// back): the accumulators are loaded and stored once per 256 k instead of once per 128 k. Same sums in the same order.
+template <bool SWAP>
+static inline __attribute__((always_inline)) void
+mm_w7(float *__restrict y_group, const uint8 *__restrict x, const uint8 *w_e3, const uint8 *w_e1,
+      const uint8 *w_o3, const uint8 *w_o1) {
+    mm_chunk_split<SWAP, 32>(y_group, x, w_e3, w_o3, w_e1, w_o1);
 }
 
 static inline void q1_zero_y(float *__restrict y) {

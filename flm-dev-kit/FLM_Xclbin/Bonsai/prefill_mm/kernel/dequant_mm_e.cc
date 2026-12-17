@@ -64,7 +64,12 @@ extern "C" {
                     TS();
                     is_qw_ping = !is_qw_ping;
                     uint8* qw_using = is_qw_ping ? qw_ping : qw_pong;
-#if Q1_SPLIT
+#if Q1_W7
+#ifndef DIAG_NO_DEQ
+                    uint8* w_s = p ? w_e1 : w_e3;
+                    _Q1_split((bfp16ebs8*)w_s, (bfp16ebs8*)(w_s + W7_PIECE_BYTES), qw_using, 0);
+#endif
+#elif Q1_SPLIT
 #ifndef DIAG_NO_DEQ
                     _Q1_split((bfp16ebs8*)(w_e3 + 2 * p * W_PIECE_BYTES), (bfp16ebs8*)(p ? w_e1 : w_e3 + W_PIECE_BYTES), qw_using, 0);
 #endif
@@ -87,7 +92,18 @@ extern "C" {
                     int mr = ((volatile int *)K_div_k)[1];
                     m_div_m_slice = ((unsigned)(mr - 1) < (unsigned)(NPU_M_TILE / m_slice)) ? mr : NPU_M_TILE / m_slice;
                 }
-#if Q1_SPLIT
+#if Q1_W7
+                for (int i = 0; i < m_div_m_slice; i++){
+                    // one x buffer = both 128 k chunks of this m16 group
+                    _lock_acquire(x_cons_lock);
+                    is_x_ping = !is_x_ping;
+                    const uint8 *x = is_x_ping ? x_ping : x_pong;
+#ifndef DIAG_NO_MAC
+                    mm_w7<false>(y_acc + i * m_slice * NPU_N_TILE, x, w_e3, w_e1, w_o3, w_o1);
+#endif
+                    _lock_release(x_prod_lock);
+                }
+#elif Q1_SPLIT
                 for (int i = 0; i < m_div_m_slice; i++){
                     // the two 128 k chunks of this m16 group arrive in turn (ping = chunk 0, pong = chunk 1)
                     for (int g = 0; g < 2; g++){
