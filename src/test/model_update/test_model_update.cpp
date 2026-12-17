@@ -90,6 +90,7 @@ struct Fixture {
     std::vector<std::string> fetched;      // urls asked of the Hub
     std::vector<std::string> downloaded;   // files the update downloaded
     bool hub_answers = true;
+    long pinned_status = 200;              // the Hub's answer when asked for the pinned revision; 0 is none
     bool downloads_fail = false;
     std::uintmax_t free_space = 1ull << 40;
 
@@ -108,6 +109,11 @@ struct Fixture {
             fetched.push_back(url);
             if (!hub_answers) return {0, {}, "Could not connect to server"};
             if (url == revision_api_url(kRepo, "main")) return {200, RevisionBody(kHead, head).dump(), {}};
+            if (url == revision_api_url(kRepo, kPin)) {
+                if (pinned_status == 200) return {200, RevisionBody(kPin, pinned).dump(), {}};
+                if (pinned_status == 0) return {0, {}, "Timeout was reached"};
+                return {pinned_status, R"({"error":"Revision not found"})", {}};
+            }
             for (const auto& [path, contents] : head) {
                 if (url == file_url(kRepo, kHead, path)) return {200, contents, {}};
             }
@@ -136,8 +142,17 @@ struct Fixture {
         return tools;
     }
 
+    /// \brief the entry's records in model_info.json: those of the files it installs, no others
+    nlohmann::json CatalogRecords() const {
+        Files installed;
+        for (const auto& file : entry.at("files")) {
+            installed[file.get<std::string>()] = pinned.at(file.get<std::string>());
+        }
+        return Records(installed);
+    }
+
     Check Compare(const std::string& hipep = "0.5.4") {
-        return check("model-oga-hipep:1b", entry, Records(pinned), dir, parse_version(hipep), Hub());
+        return check("model-oga-hipep:1b", entry, CatalogRecords(), dir, parse_version(hipep), Hub());
     }
 };
 
@@ -216,6 +231,17 @@ void TestRevisionListing() {
     TEST_REQUIRE(revision.files.at("config.json").sha256.empty());
     TEST_REQUIRE(revision.files.at("config.json").oid == Hash("{}", 'g'));
 
+    // Nor a name that is flm's own, or another file, to a file system that ignores case or to Windows.
+    Files aliases = {{"model.onnx", "graph"}, {"console.json", "{}"}, {"sub/com10.bin", "x"}};
+    for (const char* path : {".FLM-UPDATE/files/config.json", ".Flm-Model-Revision.json", ".flm-anything",
+                             "config.json.", "config.json ", "sub./model.onnx", "sub /model.onnx", "NUL", "aux.txt",
+                             "sub/COM1", "lpt9.onnx.data", "con .json"}) {
+        aliases[path] = "x";
+    }
+    const Revision kept = parse_revision(RevisionBody(kHead, aliases).dump());
+    TEST_REQUIRE(kept.files.size() == 3);
+    TEST_REQUIRE(kept.files.count("model.onnx") && kept.files.count("console.json") && kept.files.count("sub/com10.bin"));
+
     RequireContains(RequireThrows([] { parse_revision("<html>"); }), "JSON");
     RequireContains(RequireThrows([] { parse_revision(R"({"sha":"main","siblings":[]})"); }), "revision");
     RequireContains(RequireThrows([] {
@@ -251,6 +277,12 @@ void TestRecord() {
     TEST_REQUIRE(record && record->repo == kRepo && record->revision == kHead && record->catalog_revision == kPin);
     TEST_REQUIRE(record->files == written.files);
     TEST_REQUIRE(same_contents(record->listing.at("model.onnx.data"), written.listing.at("model.onnx.data")));
+    // Only an update's record says that it lists the revision whole.
+    TEST_REQUIRE(!record->complete);
+    Record whole = written;
+    whole.complete = true;
+    write_record(fixture.dir, whole);
+    TEST_REQUIRE(read_record(fixture.dir)->complete);
 
     // The record describes the installed files while the catalog names what it named.
     TEST_REQUIRE(overrides_catalog(*record, fixture.entry));
@@ -280,6 +312,15 @@ void TestRecord() {
     // A record that cannot be read is no record.
     Write(fixture.dir / kRecordFile, "{\"schema\":\"flm-model-revision/v1\"");
     TEST_REQUIRE(!read_record(fixture.dir));
+
+    // Nor is one that has no hash for a file it names: the file could not be verified against it.
+    write_record(fixture.dir, written);
+    nlohmann::json hashless = nlohmann::json::parse(Read(fixture.dir / kRecordFile));
+    for (auto& file : hashless.at("records")) {
+        if (file.at("path") == "config.json") file.erase("oid");
+    }
+    Write(fixture.dir / kRecordFile, hashless.dump());
+    TEST_REQUIRE(!read_record(fixture.dir));
 }
 
 void TestSameRevisionIsUpToDate() {
@@ -306,6 +347,44 @@ void TestFilesThatAreNotInstalledAreNoUpdate() {
     const Check changed = fixture.Compare();
     TEST_REQUIRE(changed.status == Status::UpdateAvailable);
     TEST_REQUIRE((changed.changed == std::vector<std::string>{"config.json"}) && changed.added.empty());
+
+    // A file the installed revision did not have is new, whether the catalog names it or not.
+    fixture.head["extra.onnx.data"] = "more weights";
+    const Check added = fixture.Compare();
+    TEST_REQUIRE((added.added == std::vector<std::string>{"extra.onnx.data"}));
+    TEST_REQUIRE((added.changed == std::vector<std::string>{"config.json"}));
+    // The installed revision was asked for: the catalog lists only the files it installs.
+    TEST_REQUIRE(fixture.fetched.back() == revision_api_url(kRepo, kPin));
+
+    // A record a pull wrote lists no more than the catalog, so the Hub is asked then too.
+    write_record(fixture.dir, {kRepo, kPin, kPin, fixture.entry.at("files"), listing_of(fixture.CatalogRecords())});
+    const Check recorded = fixture.Compare();
+    TEST_REQUIRE(recorded.recorded && (recorded.added == std::vector<std::string>{"extra.onnx.data"}));
+    TEST_REQUIRE(fixture.fetched.back() == revision_api_url(kRepo, kPin));
+    // An update's record lists its revision whole: one request.
+    Record whole{kRepo, kPin, kPin, fixture.entry.at("files"), listing_of(Records(fixture.pinned))};
+    whole.complete = true;
+    write_record(fixture.dir, whole);
+    fixture.fetched.clear();
+    TEST_REQUIRE((fixture.Compare().added == std::vector<std::string>{"extra.onnx.data"}));
+    TEST_REQUIRE(fixture.fetched.size() == 1);
+    fs::remove(fixture.dir / kRecordFile);
+
+    // The Hub no longer has the installed revision: only runtime_compatibility.json can be told to be new.
+    fixture.pinned_status = 404;
+    fixture.head["runtime_compatibility.json"] = RuntimeCompatibility("0.5.4");
+    const Check unknown_before = fixture.Compare();
+    TEST_REQUIRE(unknown_before.status == Status::UpdateAvailable);
+    TEST_REQUIRE((unknown_before.added == std::vector<std::string>{"runtime_compatibility.json"}));
+    TEST_REQUIRE((unknown_before.changed == std::vector<std::string>{"config.json"}));
+
+    // It did not answer: nothing is offered on a guess.
+    for (const long status : {0L, 503L}) {
+        fixture.pinned_status = status;
+        const Check unanswered = fixture.Compare();
+        TEST_REQUIRE(unanswered.status == Status::Unknown);
+        RequireContains(describe(unanswered), "not checked: could not read the installed revision aaaaaaaa");
+    }
 }
 
 void TestChangedFilesWithoutRuntimeCompatibility() {
@@ -320,8 +399,8 @@ void TestChangedFilesWithoutRuntimeCompatibility() {
     TEST_REQUIRE(changed.download_bytes == 16);
     TEST_REQUIRE(!changed.recorded && changed.installed_revision == kPin && changed.remote.sha == kHead);
     TEST_REQUIRE(!changed.required_hipep);
-    // Only the revision was asked for: there is no runtime_compatibility.json to read.
-    TEST_REQUIRE(fixture.fetched.size() == 1);
+    // The newest revision and the installed one were asked for: there is no runtime_compatibility.json to read.
+    TEST_REQUIRE(fixture.fetched.size() == 2);
     RequireContains(describe(changed), "flm pull model-oga-hipep:1b --update");
     const auto json = to_json(changed);
     TEST_REQUIRE(json.at("status") == "update_available");
@@ -388,7 +467,7 @@ void TestHubOutOfReachIsUnknown() {
     TEST_REQUIRE(to_json(unknown).at("status") == "unknown");
 
     Fixture private_repo;
-    const Check denied = check("model-oga-hipep:1b", private_repo.entry, Records(private_repo.pinned), private_repo.dir,
+    const Check denied = check("model-oga-hipep:1b", private_repo.entry, private_repo.CatalogRecords(), private_repo.dir,
                                parse_version("0.5.4"), [](const std::string&, bool) {
                                    return download_utils::HttpResponse{401, R"({"error":"Invalid username or password."})", {}};
                                });
@@ -460,6 +539,15 @@ void TestInterruptedUpdateLeavesTheModelAndResumes() {
     Write(stale.dir / kStagingFolder / "files" / "config.json", "{\"a\":9}");
     TEST_REQUIRE(apply(stale.Compare(), stale.dir, false, stale.Tooling()).ok);
     TEST_REQUIRE(Read(stale.dir / "config.json") == "{\"a\":2}");
+
+    // Nor is a staged file that is not the revision's, whatever its size: it is fetched again.
+    Fixture tampered;
+    tampered.head["config.json"] = "{\"a\":2}";
+    Write(tampered.dir / kStagingFolder / "revision", kHead);
+    Write(tampered.dir / kStagingFolder / "files" / "config.json", "{\"a\":9}");
+    TEST_REQUIRE(apply(tampered.Compare(), tampered.dir, false, tampered.Tooling()).ok);
+    TEST_REQUIRE((tampered.downloaded == std::vector<std::string>{"config.json"}));
+    TEST_REQUIRE(Read(tampered.dir / "config.json") == "{\"a\":2}");
 }
 
 void TestForceAndUnrecordedFiles() {
@@ -484,6 +572,139 @@ void TestForceAndUnrecordedFiles() {
     const Applied applied = apply(present.Compare(), present.dir, false, present.Tooling());
     TEST_REQUIRE(applied.ok && present.downloaded.empty());
     TEST_REQUIRE(read_record(present.dir)->files.size() == 4);
+}
+
+void TestARecordTheCatalogOvertookIsPassedOver() {
+    // A FastFlowLM release names another commit for config.json (file_sources) than the one the record was
+    // written for. The record's hash of config.json is of the old file: it must not be carried into a record
+    // that names the new source.
+    const auto sources = [](char revision) {
+        return nlohmann::json{
+            {"config.json", {{"url", "https://huggingface.co/upstream/Model"}, {"revision", std::string(40, revision)}}}};
+    };
+    const std::string old_config = "{\"upstream\":\"old\"}";
+    Fixture fixture;
+    fixture.entry["file_sources"] = sources('e');
+    Listing recorded = listing_of(fixture.CatalogRecords());
+    recorded["config.json"] = FileInfo{old_config.size(), Hash(old_config, 'g'), {}};
+    write_record(fixture.dir, {kRepo, kPin, kPin, fixture.entry.at("files"), recorded, sources('d')});
+    Write(fixture.dir / "config.json", old_config);
+    TEST_REQUIRE(!overrides_catalog(*read_record(fixture.dir), fixture.entry));
+
+    fixture.head["model.onnx.data"] = "weights-2";
+    const Check available = fixture.Compare();
+    TEST_REQUIRE(available.status == Status::UpdateAvailable && !available.recorded);
+    TEST_REQUIRE(available.installed_revision == kPin);
+    const FileInfo catalog_config = listing_of(fixture.CatalogRecords()).at("config.json");
+    TEST_REQUIRE(same_contents(available.foreign.at("config.json"), catalog_config));
+
+    // The installed config.json is not the one the release names: the update leaves everything, record included.
+    const Applied refused = apply(available, fixture.dir, false, fixture.Tooling());
+    TEST_REQUIRE(!refused.ok && fixture.downloaded.empty());
+    RequireContains(refused.error, "run `flm pull model-oga-hipep:1b` first");
+    TEST_REQUIRE(Read(fixture.dir / "model.onnx.data") == "weights-1");
+    TEST_REQUIRE(!overrides_catalog(*read_record(fixture.dir), fixture.entry));
+
+    // Once a pull has installed it, the update's record has the hash the catalog gives for the new source.
+    Write(fixture.dir / "config.json", fixture.pinned.at("config.json"));
+    TEST_REQUIRE(apply(fixture.Compare(), fixture.dir, false, fixture.Tooling()).ok);
+    const auto record = read_record(fixture.dir);
+    TEST_REQUIRE(record && record->revision == kHead && record->complete && record->file_sources == sources('e'));
+    TEST_REQUIRE(overrides_catalog(*record, fixture.entry));
+    TEST_REQUIRE(same_contents(record->listing.at("config.json"), catalog_config));
+    TEST_REQUIRE(Read(fixture.dir / "config.json") == fixture.pinned.at("config.json"));
+
+    // A release that pins another commit of the repo itself: its revision is the installed one, not the record's.
+    Fixture repinned;
+    write_record(repinned.dir, {kRepo, std::string(40, 'c'), std::string(40, 'c'), repinned.entry.at("files"),
+                                listing_of(repinned.CatalogRecords())});
+    repinned.head["model.onnx.data"] = "weights-2";
+    const Check moved = repinned.Compare();
+    TEST_REQUIRE(!moved.recorded && moved.installed_revision == kPin);
+}
+
+void TestAFileThatCannotBeReplacedLeavesTheModelAsItWas() {
+    Fixture fixture;
+    fixture.head["model.onnx.data"] = "weights-2";
+    fixture.head["sub/extra.bin"] = "x";
+    // A file where the new file's folder would be: the second file of the swap cannot be put in place.
+    Write(fixture.dir / "sub", "not a folder");
+    const Check available = fixture.Compare();
+    TEST_REQUIRE((available.changed == std::vector<std::string>{"model.onnx.data"}));
+    TEST_REQUIRE((available.added == std::vector<std::string>{"sub/extra.bin"}));
+
+    const fs::path stage = fixture.dir / kStagingFolder;
+    const Applied failed = apply(available, fixture.dir, false, fixture.Tooling());
+    TEST_REQUIRE(!failed.ok && failed.fetched.empty());
+    RequireContains(failed.error, "The 1 file(s) already replaced were put back");
+    RequireContains(failed.error, "the model is as it was");
+    RequireContains(failed.error, "kept in " + stage.string());
+    // The weights, replaced first, are the installed ones again; nothing says the model is another revision.
+    TEST_REQUIRE(Read(fixture.dir / "model.onnx.data") == "weights-1");
+    TEST_REQUIRE(Read(fixture.dir / "sub") == "not a folder");
+    TEST_REQUIRE(!read_record(fixture.dir));
+    // The new files are staged again, and nothing of the swap is left.
+    TEST_REQUIRE(Read(stage / "files" / "model.onnx.data") == "weights-2");
+    TEST_REQUIRE(Read(stage / "files" / "sub" / "extra.bin") == "x");
+    TEST_REQUIRE(!fs::exists(stage / "old") && !fs::exists(stage / "swap"));
+
+    // With the obstacle gone the same command completes, and downloads nothing again.
+    fs::remove(fixture.dir / "sub");
+    fixture.downloaded.clear();
+    const Applied resumed = apply(available, fixture.dir, false, fixture.Tooling());
+    TEST_REQUIRE(resumed.ok && fixture.downloaded.empty() && resumed.fetched.size() == 2);
+    TEST_REQUIRE(Read(fixture.dir / "model.onnx.data") == "weights-2");
+    TEST_REQUIRE(Read(fixture.dir / "sub" / "extra.bin") == "x");
+    TEST_REQUIRE(read_record(fixture.dir)->revision == kHead);
+    TEST_REQUIRE(!fs::exists(stage));
+}
+
+void TestASwapTheProcessWasKilledInIsTakenBack() {
+    // What a killed update leaves: the journal of the files it was putting in place, the installed ones it
+    // had moved to old/, and no record of the new revision.
+    Fixture fixture;
+    const fs::path stage = fixture.dir / kStagingFolder;
+    const std::string compatibility = RuntimeCompatibility("0.5.4");
+    Write(stage / "revision", kHead);
+    Write(stage / "swap", "model.onnx.data\nruntime_compatibility.json\nconfig.json\nmodel.onnx\n");
+    // model.onnx.data: replaced.
+    Write(stage / "old" / "model.onnx.data", "weights-1");
+    Write(fixture.dir / "model.onnx.data", "weights-2");
+    // runtime_compatibility.json, which the model did not have: put in place.
+    Write(fixture.dir / "runtime_compatibility.json", compatibility);
+    // config.json: moved out of the way, the new one not yet in.
+    fs::rename(fixture.dir / "config.json", stage / "old" / "config.json");
+    Write(stage / "files" / "config.json", "{\"a\":2}");
+    // model.onnx: its turn never came.
+    Write(stage / "files" / "model.onnx", "graph2");
+
+    TEST_REQUIRE(recover(fixture.dir).empty());
+    TEST_REQUIRE(Read(fixture.dir / "model.onnx.data") == "weights-1");
+    TEST_REQUIRE(Read(fixture.dir / "config.json") == "{\"a\":1}");
+    TEST_REQUIRE(Read(fixture.dir / "model.onnx") == "graph");
+    TEST_REQUIRE(!fs::exists(fixture.dir / "runtime_compatibility.json"));
+    // The new files are staged for the next run.
+    TEST_REQUIRE(Read(stage / "files" / "model.onnx.data") == "weights-2");
+    TEST_REQUIRE(Read(stage / "files" / "runtime_compatibility.json") == compatibility);
+    TEST_REQUIRE(Read(stage / "files" / "config.json") == "{\"a\":2}");
+    TEST_REQUIRE(!fs::exists(stage / "old") && !fs::exists(stage / "swap"));
+    // Nothing more to take back.
+    TEST_REQUIRE(recover(fixture.dir).empty());
+    TEST_REQUIRE(Read(fixture.dir / "model.onnx.data") == "weights-1");
+
+    // Killed after the record was written: the swap was whole, and only its leftovers go.
+    Fixture done;
+    const fs::path left = done.dir / kStagingFolder;
+    Write(done.dir / "model.onnx.data", "weights-2");
+    Files head = done.pinned;
+    head["model.onnx.data"] = "weights-2";
+    write_record(done.dir, {kRepo, kHead, kPin, done.entry.at("files"), listing_of(Records(head))});
+    Write(left / "revision", kHead);
+    Write(left / "swap", "model.onnx.data\n");
+    Write(left / "old" / "model.onnx.data", "weights-1");
+    TEST_REQUIRE(recover(done.dir).empty());
+    TEST_REQUIRE(Read(done.dir / "model.onnx.data") == "weights-2");
+    TEST_REQUIRE(!fs::exists(left));
 }
 
 void TestUpdateNeedsRoomBesideTheInstalledFiles() {
@@ -516,6 +737,9 @@ int main() {
     RunTest(TestUpdateFetchesOnlyWhatDiffers, "TestUpdateFetchesOnlyWhatDiffers");
     RunTest(TestInterruptedUpdateLeavesTheModelAndResumes, "TestInterruptedUpdateLeavesTheModelAndResumes");
     RunTest(TestForceAndUnrecordedFiles, "TestForceAndUnrecordedFiles");
+    RunTest(TestARecordTheCatalogOvertookIsPassedOver, "TestARecordTheCatalogOvertookIsPassedOver");
+    RunTest(TestAFileThatCannotBeReplacedLeavesTheModelAsItWas, "TestAFileThatCannotBeReplacedLeavesTheModelAsItWas");
+    RunTest(TestASwapTheProcessWasKilledInIsTakenBack, "TestASwapTheProcessWasKilledInIsTakenBack");
     RunTest(TestUpdateNeedsRoomBesideTheInstalledFiles, "TestUpdateNeedsRoomBesideTheInstalledFiles");
     return 0;
 }

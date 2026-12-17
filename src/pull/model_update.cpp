@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <fstream>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 
@@ -22,6 +23,13 @@ constexpr std::string_view kHub = "https://huggingface.co/";
 constexpr const char* kTrackedBranch = "main";
 constexpr const char* kRecordSchema = "flm-model-revision/v1";
 constexpr std::uint64_t kSpaceMargin = 64ULL * 1024 * 1024;
+/// what the names of flm's own files in a model folder start with (kRecordFile, kStagingFolder)
+constexpr const char* kOwnPrefix = ".flm-";
+// In kStagingFolder:
+constexpr const char* kStageRevision = "revision";  ///< the commit the staged files are
+constexpr const char* kStagedFiles = "files";       ///< the new files, downloaded and verified
+constexpr const char* kOldFiles = "old";            ///< the installed files a swap moved out of the way
+constexpr const char* kSwapJournal = "swap";        ///< the files a swap puts in place, a path a line
 
 std::string lower(std::string text) {
     std::transform(text.begin(), text.end(), text.begin(),
@@ -56,16 +64,29 @@ bool is_documentation(const std::string& path) {
     return name == ".gitattributes" || (name.size() > 3 && name.compare(name.size() - 3, 3, ".md") == 0);
 }
 
+/// \brief whether Windows reads a file or folder name as another one, or as a device
+/// \note It drops a trailing '.' or ' ' ("config.json." is config.json), and NUL, CON, PRN,
+///       AUX, COM1-9 and LPT1-9 are devices whatever extension follows ("nul.txt").
+bool is_windows_alias(const std::string& name) {
+    if (name.empty() || name.back() == '.' || name.back() == ' ') return true;
+    std::string stem = lower(name.substr(0, name.find('.')));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul") return true;
+    return stem.size() == 4 && (stem.compare(0, 3, "com") == 0 || stem.compare(0, 3, "lpt") == 0) &&
+           stem[3] >= '1' && stem[3] <= '9';
+}
+
 /// \brief whether a repo path names a file inside the model folder that is not one of flm's own
+/// \note The same answer on every system: a model folder can be on a file system that
+///       ignores case, where ".FLM-UPDATE" is the staging folder. ".flm-" names are flm's.
 bool is_model_path(const std::string& path) {
     if (path.empty() || path.find_first_of("\\:") != std::string::npos) return false;
     const std::filesystem::path relative(path);
     if (relative.has_root_path() || relative.has_root_name()) return false;
     for (const auto& part : relative) {
-        if (part == ".." || part == ".") return false;
+        if (part == ".." || part == "." || is_windows_alias(part.string())) return false;
     }
-    const std::string first = relative.begin()->string();
-    return first != kStagingFolder && first != kRecordFile;
+    return lower(relative.begin()->string()).rfind(kOwnPrefix, 0) != 0;
 }
 
 std::vector<std::string> entry_files(const nlohmann::json& entry) {
@@ -89,9 +110,11 @@ nlohmann::json file_sources_of(const nlohmann::json& object) {
     return sources != object.end() && sources->is_object() ? *sources : nlohmann::json::object();
 }
 
+/// \param http the HTTP status of the answer, 0 when none came
 std::optional<Revision> fetch_revision(const Fetch& fetch, const std::string& repo, const std::string& ref,
-                                       bool use_hf_token, std::string& error) {
+                                       bool use_hf_token, std::string& error, long* http = nullptr) {
     const auto response = fetch(revision_api_url(repo, ref), use_hf_token);
+    if (http) *http = response.status;
     if (response.status != 200) {
         if (response.status == 0) {
             error = response.error.empty() ? "no answer from Hugging Face" : response.error;
@@ -161,15 +184,83 @@ bool file_is(const std::filesystem::path& path, const FileInfo& file, const Tool
     return file.sha256.empty() ? lower(tools.blob_oid(path)) == file.oid : lower(tools.sha256(path)) == file.sha256;
 }
 
-bool has_size(const std::filesystem::path& path, std::uint64_t size) {
+bool is_there(const std::filesystem::path& path) {
     std::error_code error;
-    return std::filesystem::is_regular_file(path, error) && !error &&
-           std::filesystem::file_size(path, error) == size && !error;
+    return std::filesystem::exists(path, error);
 }
 
 std::string read_text(const std::filesystem::path& path) {
     std::ifstream stream(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+}
+
+/// \brief write a file whole or not at all: a reader never sees half of it
+bool write_text(const std::filesystem::path& path, const std::string& text) {
+    std::filesystem::path part = path;
+    part += ".part";
+    {
+        std::ofstream stream(part, std::ios::binary | std::ios::trunc);
+        stream << text;
+        stream.flush();
+        if (!stream.good()) return false;
+    }
+    std::error_code error;
+    std::filesystem::rename(part, path, error);
+    return !error;
+}
+
+/// \brief rename a file, making the folders above its new place
+std::error_code move_file(const std::filesystem::path& from, const std::filesystem::path& to) {
+    std::error_code error;
+    std::filesystem::create_directories(to.parent_path(), error);
+    if (!error) std::filesystem::rename(from, to, error);
+    return error;
+}
+
+std::vector<std::filesystem::path> files_under(const std::filesystem::path& folder) {
+    std::vector<std::filesystem::path> files;
+    std::error_code error;
+    for (std::filesystem::recursive_directory_iterator entry(folder, error), end; !error && entry != end;
+         entry.increment(error)) {
+        if (entry->is_regular_file(error) && !error) files.push_back(entry->path());
+    }
+    return files;
+}
+
+std::uint64_t folder_size(const std::filesystem::path& folder) {
+    std::uint64_t bytes = 0;
+    for (const auto& file : files_under(folder)) {
+        std::error_code error;
+        const auto size = std::filesystem::file_size(file, error);
+        if (!error) bytes += size;
+    }
+    return bytes;
+}
+
+/// \brief take a swap back: its new files return to where they were staged, and the
+///        installed files it moved out of the way return to the model folder
+/// \return the files that could not be moved back
+std::vector<std::string> undo_swap(const std::filesystem::path& model_dir, const std::filesystem::path& stage) {
+    std::vector<std::string> stuck;
+    // A new file is in place when it is no longer staged; one whose turn never came still is.
+    std::istringstream journal(read_text(stage / kSwapJournal));
+    for (std::string path; std::getline(journal, path);) {
+        if (!is_model_path(path)) continue;
+        const std::filesystem::path staged = stage / kStagedFiles / path;
+        if (is_there(staged) || !is_there(model_dir / path)) continue;
+        if (move_file(model_dir / path, staged)) stuck.push_back(path);
+    }
+    const std::filesystem::path old = stage / kOldFiles;
+    for (const auto& file : files_under(old)) {
+        const std::filesystem::path relative = file.lexically_relative(old);
+        if (move_file(file, model_dir / relative)) stuck.push_back(relative.generic_string());
+    }
+    if (stuck.empty()) {
+        std::error_code ignored;
+        std::filesystem::remove(stage / kSwapJournal, ignored);
+        std::filesystem::remove_all(old, ignored);
+    }
+    return stuck;
 }
 
 }  // namespace
@@ -310,9 +401,15 @@ std::optional<Record> read_record(const std::filesystem::path& model_dir) {
     record.files = entry_files(json);
     record.listing = listing_of(json.value("records", nlohmann::json::array()));
     record.file_sources = file_sources_of(json);
+    const auto complete = json.find("complete");
+    record.complete = complete != json.end() && complete->is_boolean() && complete->get<bool>();
     if (record.repo.empty() || !is_commit(record.revision) || record.files.empty()) return std::nullopt;
     for (const auto& file : record.files) {
-        if (!record.listing.count(file)) return std::nullopt;
+        // A file the record gives no hash for cannot be verified, so the record says nothing.
+        const auto listed = record.listing.find(file);
+        if (listed == record.listing.end() || (listed->second.oid.empty() && listed->second.sha256.empty())) {
+            return std::nullopt;
+        }
     }
     return record;
 }
@@ -325,19 +422,11 @@ void write_record(const std::filesystem::path& model_dir, const Record& record) 
         {"catalog_revision", record.catalog_revision},
         {"files", record.files},
         {"file_sources", record.file_sources.is_object() ? record.file_sources : nlohmann::json::object()},
+        {"complete", record.complete},
         {"records", records_of(record.listing)},
     };
     const std::filesystem::path path = model_dir / kRecordFile;
-    const std::filesystem::path part = model_dir / (std::string(kRecordFile) + ".part");
-    {
-        std::ofstream stream(part, std::ios::binary | std::ios::trunc);
-        stream << json.dump(2) << '\n';
-        stream.flush();
-        if (!stream.good()) throw std::runtime_error("could not write " + part.string());
-    }
-    std::error_code error;
-    std::filesystem::rename(part, path, error);
-    if (error) throw std::runtime_error("could not write " + path.string() + ": " + error.message());
+    if (!write_text(path, json.dump(2) + "\n")) throw std::runtime_error("could not write " + path.string());
 }
 
 bool overrides_catalog(const Record& record, const nlohmann::json& entry) {
@@ -408,14 +497,18 @@ Check check(const std::string& tag, const nlohmann::json& entry, const nlohmann:
     const auto token = entry.find("use_hf_token");
     out.use_hf_token = token != entry.end() && token->is_boolean() && token->get<bool>();
 
-    // What is installed: the record's revision, or else the one the catalog names.
+    // What is installed: the record's revision, or else the one the catalog names. A record
+    // of a revision, or of file_sources, the catalog no longer names describes files the
+    // next pull replaces: its hashes must not end up beside the sources the entry names now.
     Listing installed;
+    bool whole = false;  // `installed` lists every file of the installed revision
     const std::vector<std::string> required = entry_files(entry);
-    if (const auto record = read_record(model_dir); record && record->repo == source->repo) {
+    if (const auto record = read_record(model_dir); record && overrides_catalog(*record, entry)) {
         out.recorded = true;
         out.installed_revision = record->revision;
         out.installed_files = record->files;
         installed = record->listing;
+        whole = record->complete;
     } else {
         if (source->pinned) out.installed_revision = source->ref;
         out.installed_files = required;
@@ -444,17 +537,40 @@ Check check(const std::string& tag, const nlohmann::json& entry, const nlohmann:
     out.status = Status::UpToDate;
     if (out.remote.sha == out.installed_revision) return out;
 
+    // Which files are new depends on what the installed revision had, and neither
+    // model_info.json nor a record a pull wrote lists more of it than the installed files:
+    // the Hub is asked. When it no longer has that revision, or the entry follows a branch
+    // and nothing is recorded, `before` stays unknown.
+    std::optional<Listing> before;
+    if (whole) {
+        before = installed;
+    } else if (is_commit(out.installed_revision)) {
+        long http = 0;
+        if (auto revision = fetch_revision(fetch, source->repo, out.installed_revision, out.use_hf_token, error, &http)) {
+            before = std::move(revision->files);
+        } else if (http != 404) {
+            out.status = Status::Unknown;
+            out.note = "could not read the installed revision " + short_commit(out.installed_revision) + " of " +
+                       source->repo + ": " + error;
+            return out;
+        }
+    }
+
     const std::set<std::string> on_disk(out.installed_files.begin(), out.installed_files.end());
     for (const auto& [path, file] : out.remote.files) {
         if (is_documentation(path) || out.file_sources.contains(path)) continue;
-        const auto known = installed.find(path);
-        const bool is_installed = on_disk.count(path) != 0;
-        if (known != installed.end()) {
+        if (on_disk.count(path)) {
+            const auto known = installed.find(path);
+            if (known != installed.end() && same_contents(known->second, file)) continue;
+            out.changed.push_back(path);
+        } else {
             // A file the installed revision has too and that was left out when it was
             // installed is one FastFlowLM does not load: it stays out, changed or not.
-            if (!is_installed || same_contents(known->second, file)) continue;
+            // With that revision unknown, only the file FastFlowLM reads beside the
+            // catalog's can be told to be new.
+            if (before ? before->count(path) != 0 : path != kRuntimeCompatibilityFile) continue;
+            out.added.push_back(path);
         }
-        (is_installed ? out.changed : out.added).push_back(path);
         out.download_bytes += file.size;
     }
     std::vector<std::string> lost;
@@ -548,6 +664,24 @@ std::string describe(const Check& check, bool with_command) {
     return {};
 }
 
+std::string recover(const std::filesystem::path& model_dir) {
+    const std::filesystem::path stage = model_dir / kStagingFolder;
+    if (!is_there(stage / kSwapJournal)) return {};
+    // The record is the last thing a swap writes: once it names the staged revision the
+    // swap was whole, and only what it left behind is in the way.
+    if (const auto record = read_record(model_dir); record && record->revision == read_text(stage / kStageRevision)) {
+        std::error_code ignored;
+        std::filesystem::remove(stage / kSwapJournal, ignored);
+        std::filesystem::remove_all(stage, ignored);
+        return {};
+    }
+    const auto stuck = undo_swap(model_dir, stage);
+    if (stuck.empty()) return {};
+    return "an update of this model was interrupted while it replaced the files, and " + name_files(stuck) +
+           " could not be put back from " + stage.string() + ": the model is a mix of two revisions. Stop any flm "
+           "that uses it and run the command again";
+}
+
 Applied apply(const Check& check, const std::filesystem::path& model_dir, bool force, const Tools& tools) {
     Applied applied;
     if (check.status != Status::UpdateAvailable) {
@@ -558,6 +692,25 @@ Applied apply(const Check& check, const std::filesystem::path& model_dir, bool f
     const auto log = [&](const std::string& text) {
         if (tools.log) tools.log(text);
     };
+    const std::filesystem::path stage = model_dir / kStagingFolder;
+    const std::filesystem::path staged_files = stage / kStagedFiles;
+    const auto kept = [&] {
+        return "The downloaded files are kept in " + stage.string() + " (" + format_size(folder_size(stage)) +
+               "): the same command goes on from them, and deleting that folder gives the update up.";
+    };
+
+    if (applied.error = recover(model_dir); !applied.error.empty()) return applied;
+
+    // Without a record nothing says that the files another repo supplies are the ones the
+    // entry names, and the record written below would say so.
+    if (!check.recorded) {
+        for (const auto& [path, file] : check.foreign) {
+            if (file_is(model_dir / path, file, tools)) continue;
+            applied.error = path + " is not the file this FastFlowLM installs for " + check.tag + "; run `flm pull " +
+                            check.tag + "` first, then the update again";
+            return applied;
+        }
+    }
 
     // The files the model has afterwards, and the ones of them to fetch.
     std::set<std::string> target;
@@ -574,36 +727,36 @@ Applied apply(const Check& check, const std::filesystem::path& model_dir, bool f
         if (!check.recorded) {
             log("Verifying the installed files against " + check.source.repo + " " + short_commit(check.remote.sha) + "...");
         }
-        // A file an interrupted update already put in place is not fetched again.
+        // A file that is the newer one already is not fetched.
         std::erase_if(wanted, [&](const std::string& path) {
             if (check.recorded && !differs.count(path)) return true;
             return file_is(model_dir / path, head.at(path), tools);
         });
     }
 
-    // Staged files of another revision are of no use.
-    const std::filesystem::path stage = model_dir / kStagingFolder;
-    const std::filesystem::path staged_files = stage / "files";
+    // Staged files of another revision are of no use, and must not be taken for this one's.
     std::error_code error;
-    if (std::filesystem::exists(stage, error) && read_text(stage / "revision") != check.remote.sha) {
+    if (is_there(stage) && read_text(stage / kStageRevision) != check.remote.sha) {
         std::filesystem::remove_all(stage, error);
-    }
-    std::filesystem::create_directories(staged_files, error);
-    {
-        std::ofstream marker(stage / "revision", std::ios::binary | std::ios::trunc);
-        marker << check.remote.sha;
-        if (error || !marker.good()) {
-            applied.error = "could not create " + stage.string();
+        if (error || is_there(stage)) {
+            applied.error = "could not remove the files of an earlier update in " + stage.string() +
+                            (error ? ": " + error.message() : std::string()) +
+                            "; delete that folder and run the command again";
             return applied;
         }
+    }
+    std::filesystem::create_directories(staged_files, error);
+    if (error || !write_text(stage / kStageRevision, check.remote.sha)) {
+        applied.error = "could not create " + stage.string();
+        return applied;
     }
 
     nlohmann::json downloads = nlohmann::json::array();
     std::uint64_t bytes = 0;
     for (const auto& path : wanted) {
         const FileInfo& file = head.at(path);
-        // A file under its own name there was downloaded and verified by an earlier run.
-        if (has_size(staged_files / path, file.size)) continue;
+        // A file an earlier run staged is used if it is still the file it verified.
+        if (file_is(staged_files / path, file, tools)) continue;
         const bool lfs = !file.sha256.empty();
         downloads.push_back({
             {"file", path},
@@ -629,44 +782,81 @@ Applied apply(const Check& check, const std::filesystem::path& model_dir, bool f
     log("Updating to " + remote_name(check) + ": " + std::to_string(wanted.size()) + " file(s), " +
         format_size(bytes) + " to download");
     if (!downloads.empty() && (!tools.download || !tools.download(downloads))) {
-        applied.error = "the download failed, so the installed files are as they were; run the command again to resume";
+        applied.error = "the download failed, so the installed files are as they were; run the command again to "
+                        "resume. " + kept();
         return applied;
     }
 
+    // The swap. An installed file moves to old/ before the new one takes its place, and
+    // the journal names the new ones, so a swap that stops half way is taken back: below
+    // when a file cannot be moved, by recover() when the process was killed.
     // Largest first: the weights are the files a running flm holds open, so a model in
-    // use is refused before any file was replaced.
+    // use is refused at the first file.
     std::vector<std::string> order(wanted.begin(), wanted.end());
     std::stable_sort(order.begin(), order.end(), [&](const std::string& a, const std::string& b) {
         return head.at(a).size > head.at(b).size;
     });
+    std::string journal;
+    for (const auto& path : order) journal += path + "\n";
+    if (!write_text(stage / kSwapJournal, journal)) {
+        applied.error = "could not write " + (stage / kSwapJournal).string() + ". " + kept();
+        return applied;
+    }
+    std::string failure;
+    const auto move_out = [&](const std::string& path) {
+        const std::filesystem::path installed = model_dir / path;
+        if (!is_there(installed)) return true;
+        const std::error_code failed = move_file(installed, stage / kOldFiles / path);
+        if (failed) failure = "could not replace " + installed.string() + ": " + failed.message();
+        return !failed;
+    };
     for (const auto& path : order) {
-        const std::filesystem::path destination = model_dir / path;
-        std::filesystem::create_directories(destination.parent_path(), error);
-        std::filesystem::rename(staged_files / path, destination, error);
-        if (error) {
-            applied.error = "could not replace " + destination.string() + ": " + error.message() +
-                            " (if a running flm uses the model, stop it; then run the command again)";
-            return applied;
+        if (!move_out(path)) break;
+        if (const std::error_code failed = move_file(staged_files / path, model_dir / path)) {
+            failure = "could not put " + (model_dir / path).string() + " in place: " + failed.message();
+            break;
         }
         applied.fetched.push_back(path);
     }
-    for (const auto& path : check.removed) std::filesystem::remove(model_dir / path, error);
-
-    // The record: this revision's files, and the ones another repo supplies as they were.
-    std::set<std::string> files = target;
-    Listing listing = head;
-    for (const auto& [path, file] : check.foreign) {
-        files.insert(path);
-        listing[path] = file;
+    for (const auto& path : check.removed) {
+        if (!failure.empty() || !move_out(path)) break;
     }
-    try {
-        write_record(model_dir, {check.source.repo, check.remote.sha, check.source.ref,
-                                 std::vector<std::string>(files.begin(), files.end()), std::move(listing),
-                                 check.file_sources});
-    } catch (const std::exception& e) {
-        applied.error = e.what();
+    if (failure.empty()) {
+        // The record: this revision's files, and the ones another repo supplies as they were.
+        std::set<std::string> files = target;
+        Listing listing = head;
+        for (const auto& [path, file] : check.foreign) {
+            files.insert(path);
+            listing[path] = file;
+        }
+        try {
+            write_record(model_dir, {check.source.repo, check.remote.sha, check.source.ref,
+                                     std::vector<std::string>(files.begin(), files.end()), std::move(listing),
+                                     check.file_sources, /*complete=*/true});
+        } catch (const std::exception& e) {
+            failure = e.what();
+        }
+    }
+    if (!failure.empty()) {
+        while (failure.size() > 1 && failure.back() == '.') failure.pop_back();  // a system message ends in one
+        const std::size_t replaced = applied.fetched.size();
+        applied.fetched.clear();
+        const auto stuck = undo_swap(model_dir, stage);
+        if (stuck.empty()) {
+            applied.error = failure + ". " +
+                            (replaced ? "The " + std::to_string(replaced) + " file(s) already replaced were put back, so"
+                                      : std::string("No file was replaced, so")) +
+                            " the model is as it was. If a running flm uses the model, stop it; then run the command "
+                            "again. " + kept();
+        } else {
+            applied.error = failure + ", and " + name_files(stuck) + " could not be put back: the model is a mix of "
+                            "two revisions until `flm pull " + check.tag + " --update` completes, so do not run it "
+                            "before. " + kept();
+        }
         return applied;
     }
+    // The journal first: without it, what is left of the folder is not a swap to take back.
+    std::filesystem::remove(stage / kSwapJournal, error);
     std::filesystem::remove_all(stage, error);
     applied.ok = true;
     return applied;

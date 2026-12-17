@@ -90,8 +90,11 @@ struct Record {
     std::string revision;          ///< the commit the files are
     std::string catalog_revision;  ///< what the catalog entry named when they were installed
     std::vector<std::string> files;  ///< the files installed, the catalog's and any an update added
-    Listing listing;               ///< every file of the revision, and the files other repos supply
+    Listing listing;               ///< the installed files at least, and the files other repos supply
     nlohmann::json file_sources = nlohmann::json::object();  ///< the entry's file_sources when they were installed
+    /// \brief listing has every file of the revision: an update's record, which reads the
+    ///        revision from the Hub. A pull's has what model_info.json lists, the installed files.
+    bool complete = false;
 };
 
 /// \return nullopt when the folder has no record, or one that cannot be read
@@ -140,7 +143,10 @@ struct Check {
     std::string note;                ///< why Hugging Face was not asked, or why its newer files are not offered
     HfSource source;
     bool use_hf_token = false;
-    bool recorded = false;           ///< the installed revision comes from a record, not from the catalog
+    /// \brief the installed revision comes from a record, not from the catalog
+    /// \note Only a record the catalog has not overtaken (overrides_catalog): one written
+    ///       for another pin, or for other file_sources, is passed over.
+    bool recorded = false;
     std::string installed_revision;  ///< empty when the catalog follows a branch and nothing is recorded
     std::vector<std::string> installed_files;
     nlohmann::json file_sources = nlohmann::json::object();  ///< the entry's file_sources
@@ -161,6 +167,12 @@ struct Check {
 /// \note Newer files are offered when the repo's files differ from the installed ones
 ///       and, if the newer revision has a runtime_compatibility.json, its hip-ep
 ///       min_version is not above `hipep`. Otherwise the model is up to date.
+/// \note A file that is not installed is new only if the installed revision did not have
+///       it. A record an update wrote lists that revision whole; otherwise the Hub is
+///       asked for it, one more request, and only when the repo has moved. If the Hub no
+///       longer has that revision, runtime_compatibility.json alone can be new.
+/// \note The newest revision is that of `main` when the catalog pins a commit, which is
+///       taken to be a commit of main: nothing here tells an older branch from a newer one.
 Check check(const std::string& tag, const nlohmann::json& entry, const nlohmann::json& catalog_records,
             const std::filesystem::path& model_dir, std::optional<Version> hipep, const Fetch& fetch);
 
@@ -187,15 +199,23 @@ struct Tools {
 struct Applied {
     bool ok = false;
     std::string error;
-    std::vector<std::string> fetched;  ///< the files that were replaced or added
+    std::vector<std::string> fetched;  ///< the files that were replaced or added; none when !ok
 };
+
+/// \brief take back a swap that apply() did not finish because the process was killed
+/// \return empty, or why the model could not be put back as its record says
+/// \note Nothing to do unless kStagingFolder has a swap journal. apply() calls it first;
+///       call it before check() too, which reads what is on disk.
+std::string recover(const std::filesystem::path& model_dir);
 
 /// \brief move an installed model to check.remote
 /// \param force download every file of the revision, not only the changed and added ones
-/// \note The files are downloaded to kStagingFolder and verified there. Only when all of
-///       them are present are they moved over the installed ones, largest first, and the
-///       record written; until then the installed model is as it was, and a second call
-///       resumes.
+/// \note The files are downloaded to kStagingFolder and verified there; until all of
+///       them are present the installed model is untouched, and a second call resumes.
+///       Then they take the place of the installed ones, largest first, each installed
+///       file moving to kStagingFolder until the record is written. When a file cannot
+///       be moved, or the record not written, the ones already swapped are put back:
+///       the model is one revision or the other, not a mix.
 Applied apply(const Check& check, const std::filesystem::path& model_dir, bool force, const Tools& tools);
 
 }  // namespace flm::model_update

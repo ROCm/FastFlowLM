@@ -866,6 +866,12 @@ bool ModelDownloader::update_model(const std::string& model_tag, bool force_redo
                                         "the newer files of those only. Use `flm pull " + tag + "`.");
             return false;
         }
+        const std::filesystem::path model_dir = supported_models.get_model_path(tag);
+        // An earlier update that was killed while it replaced the files is taken back first.
+        if (const std::string stuck = update::recover(model_dir); !stuck.empty()) {
+            header_print("ERROR", "Update of " + tag + " failed: " + stuck);
+            return false;
+        }
         switch (own_model_status(tag, /*sub_process_mode=*/true, /*fast_check=*/true)) {
             case ModelStatus::Ready:
                 break;
@@ -877,6 +883,14 @@ bool ModelDownloader::update_model(const std::string& model_tag, bool force_redo
                 header_print("FLM", tag + " is not installed: pulling the revision this FastFlowLM uses first.");
                 if (!pull_own_model(tag, false, false)) return false;
                 break;
+        }
+        // A record of a revision, or of file_sources, this FastFlowLM no longer names: the
+        // files it describes are the ones a pull replaces, so the pull comes first.
+        if (const auto record = update::read_record(model_dir);
+            record && !update::overrides_catalog(*record, entry)) {
+            header_print("FLM", tag + " was installed for another FastFlowLM release: pulling the revision this one "
+                                      "uses first.");
+            if (!pull_own_model(tag, false, false)) return false;
         }
 
         const update::Check check = check_update(tag, fetch);
@@ -900,8 +914,7 @@ bool ModelDownloader::update_model(const std::string& model_tag, bool force_redo
             const auto space = std::filesystem::space(path, error);
             return error ? std::numeric_limits<std::uintmax_t>::max() : space.available;
         };
-        const update::Applied applied =
-            update::apply(check, supported_models.get_model_path(tag), force_redownload, tools);
+        const update::Applied applied = update::apply(check, model_dir, force_redownload, tools);
         if (!applied.ok) {
             header_print("ERROR", "Update of " + tag + " failed: " + applied.error);
             return false;

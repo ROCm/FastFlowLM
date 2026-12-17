@@ -71,6 +71,8 @@ struct HttpResponse {
 };
 
 // GET url into memory, following redirects; any HTTP status is returned, not only 2xx.
+// The server's certificate is verified whatever FLM_INSECURE_DOWNLOAD says: this fetches
+// the hashes that downloads are checked against, so it is no place to skip verification.
 HttpResponse http_get(const std::string& url, bool use_hf_token = false);
 
 // Download multiple files with progress tracking
