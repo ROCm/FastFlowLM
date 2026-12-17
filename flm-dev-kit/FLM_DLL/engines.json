@@ -245,6 +245,15 @@
       ],
       "uses": []
     },
+    "flint_npu": {
+      "families": [
+        "flint1.1"
+      ],
+      "models": [
+        "flint1.1:40b-a2.5b"
+      ],
+      "uses": []
+    },
     "qwen4_moe_npu": {
       "families": [
         "qwen4",

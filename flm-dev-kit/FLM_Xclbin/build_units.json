@@ -105,6 +105,30 @@
         "xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU"
       ]
     },
+    "Flint/dense_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Flint_dense_decoding"
+      ]
+    },
+    "Flint/lm_head_npu_bin": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Flint_lm_head_npu_bin"
+      ]
+    },
+    "Flint/moe_decoding": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Flint_moe_decoding"
+      ]
+    },
+    "Flint/prefill_overlay": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Flint_prefill_overlay"
+      ]
+    },
     "GPTOSS/gpt_dequant_mxfp4_npu_bin": {
       "model_types": [],
       "artifacts": [
