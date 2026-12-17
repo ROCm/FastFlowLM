@@ -1437,9 +1437,11 @@
     },
     "qwen3_speech_decoding": {
       "model_types": [
+        "QWEN3_ASR_1_7B_MIX",
         "QWEN3_TTS_TALKER"
       ],
       "artifacts": [
+        "xclbins-qwen3_speech_decoding_QWEN3_ASR_1_7B_MIX",
         "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER"
       ]
     },

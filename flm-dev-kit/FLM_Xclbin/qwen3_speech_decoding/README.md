@@ -7,8 +7,9 @@
 ## 0. Why this copy exists
 
 This folder is a copy of `generic_decoding_layer`. Only the Qwen3 speech models build it (`QWEN3_TTS_TALKER`, the
-Qwen3-TTS talker; Qwen3-ASR later). `generic_decoding_layer` is shared by many shipped models and stays as it is. The
-copy differs in one thing: **how fp32 results are rounded to bf16**.
+Qwen3-TTS talker; `QWEN3_ASR_1_7B_MIX`, the Qwen3-ASR decode layer). `generic_decoding_layer` is shared by many shipped
+models and stays as it is (Confucius4-R2T2, the other model on the Qwen3-ASR engine, keeps its `QWEN3_ASR_1_7B_MIX`
+build from there). The copy differs in one thing: **how fp32 results are rounded to bf16**.
 
 - Every fp32 → bf16 store on an AIE core uses the core's rounding mode. After a reset that mode is floor (toward −∞),
   and `generic_decoding_layer` never sets it. So every stored value (projections, RMSNorm and residual adds, GLU,

@@ -775,6 +775,16 @@
         "r2t2.switches": "xclbins-r2t2_switches"
       }
     },
+    "qwen3-asr:1.7b": {
+      "folder": "Qwen3-ASR-1.7B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_2",
+        "audio_gemm.xclbin": "xclbins-bfp16_gemm",
+        "layer.xclbin": "xclbins-qwen3_speech_decoding_QWEN3_ASR_1_7B_MIX",
+        "prefill.xclbin": "xclbins-dequant_mm_mix_bfp16",
+        "r2t2.switches": "xclbins-r2t2_switches"
+      }
+    },
     "cohere-transcribe2:nano": {
       "folder": "Cohere-Transcribe-2.0-Nano-NPU2",
       "kernels": {
