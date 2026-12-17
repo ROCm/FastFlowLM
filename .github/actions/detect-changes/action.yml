@@ -195,6 +195,14 @@ outputs:
       unknown: a pull request smoke-tests its MSI on a hosted runner only
       then (build-and-test.yml msi-smoke).
     value: ${{ steps.changes.outputs.msi }}
+  core:
+    description: >
+      "true" when a Core input changed (the Core sources and headers,
+      models_sources.cmake, the corelib fetch scripts, the win-build action,
+      build-and-test.yml's Core jobs), or the changed files are unknown: the
+      run builds the Windows Core package then (build-and-test.yml
+      corelib-sdk, build-win-core). Never on a merge queue entry.
+    value: ${{ steps.changes.outputs.core }}
   build:
     description: >
       "false" on a pull request when no changed file is one a product package

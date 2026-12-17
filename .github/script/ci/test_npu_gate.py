@@ -332,7 +332,14 @@ class Wiring(unittest.TestCase):
     def test_self_hosted_jobs_take_trusted_or_approval(self):
         build = workflow("build-and-test.yml")
         either = "needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success'"
-        self.assertGreaterEqual(build.count(either), 13)
+        self.assertGreaterEqual(build.count(either), 14)
+        # corelib-sdk, the Core package's SDK download, is one of them, on
+        # an npu3 runner only (bare self-hosted also matches the signing and
+        # auto-label runners).
+        corelib = job(build, "corelib-sdk")
+        self.assertIn(either, corelib)
+        self.assertIn("needs.npu-gate.outputs.npu != 'false'", corelib)
+        self.assertRegex(corelib, r"(?m)^    runs-on: \[self-hosted, npu3\]$")
         self.assertIn("needs.npu-gate.outputs.trusted != 'true'", job(build, "npu-approve"))
         self.assertIn("TRUSTED: ${{ needs.npu-gate.outputs.trusted }}", job(build, "summary"))
 

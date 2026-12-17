@@ -243,6 +243,7 @@ class Facets(unittest.TestCase):
     TABLES = {
         "deb": (changes.DEB_INPUTS.match, True),
         "msi": (changes.MSI_INPUTS.match, True),
+        "core": (changes.CORE_INPUTS.match, True),
         "devkit-catalog": (changes.DEVKIT_CATALOG.match, True),
         "source": (changes.SOURCE_BUILD.match, True),
         "asr-full": (changes.ASR_ONLY.match, True),
@@ -271,6 +272,19 @@ class Facets(unittest.TestCase):
         self.assertEqual({t: w[:5] for t, w in wrong.items()}, {},
                          "an also: glob in .github/ci/manifest.yml matches other paths than the changes.py "
                          "table it replaces (a prefix regex wants ** at the end of the glob)")
+
+    def test_core(self):
+        # The core facet, its documentation left out, and build-and-test.yml
+        # (no git: its Core jobs may have changed) through both.
+        for files, want in ((["src/include/core/corelib_api.hpp"], "true"),
+                            (["src/common/models/phi4/core/npu3/phi4_core_backend.cpp"], "true"),
+                            ([".github/script/ci/fetch_corelib.sh"], "true"),
+                            ([".github/workflows/build-and-test.yml"], "true"),
+                            (["src/include/core/README.md"], "false"),
+                            (["src/src/main.cpp"], "false")):
+            with self.subTest(files=files):
+                legacy, ours = both(files)
+                self.assertEqual((legacy["core"], ours["core"]), (want, want))
 
     def test_the_prefix_cases(self):
         # The ones a whole-name glob missed: changes.py reads them as prefixes.

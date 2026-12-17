@@ -15,6 +15,7 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #            XRT zip ─ HIPEP test
 #            XRT MSI ─ MSI smoke test (hosted)
 #                    └ install test (weekly)
+#            Core zip (build only; when a Core input changed)
 #
 # Each package is its own build call, so its tests do not wait on the other
 # packages' builds, and XRT and HRX are tested side by side. HRX skips the api
@@ -142,6 +143,16 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # gets the MSI smoke test (msi-smoke) on a GitHub-hosted runner instead:
 # installed, checked and uninstalled, with no NPU; a pull request's MSI only
 # when an MSI input changed (changes.py msi).
+#
+# Core: the Windows Core package (flm with FLM_ENABLE_CORE against
+# ryzenai-corelib, the win-build action's Core variant) builds when a Core
+# input changed (changes.py core: the Core sources and headers,
+# models_sources.cmake, the corelib fetch scripts, the win-build action,
+# the Core jobs here), and on the nightly and a dispatch. Never on a merge
+# queue entry, the weekly run or a release. corelib-sdk downloads the SDK on
+# a self-hosted npu3 runner, gated as the NPU jobs (the internal
+# Artifactory is reachable only from inside the network); build-win-core
+# builds on a GitHub-hosted runner. No runner tests it yet.
 #
 # Main's packages: a pull request none of whose files a product package is
 # built from (changes.py build: the npu_test harness and suites, docs, CI no
@@ -399,6 +410,9 @@ jobs:
       # changes.py msi: a pull request smoke-tests its MSI only when an MSI
       # input changed (empty: no answer, so it does).
       msi: ${{ steps.detect.outputs.msi }}
+      # changes.py core: the run builds the Windows Core package (corelib-sdk,
+      # build-win-core). Never on the weekly run.
+      core: ${{ steps.packaging.outputs.weekly == 'true' && 'false' || steps.detect.outputs.core }}
       # changes.py build: "false" on a pull request no product package is
       # built from. reuse-run and reuse-sha: the main run (and its commit)
       # whose packages the NPU test jobs install instead of building them
@@ -1281,8 +1295,10 @@ jobs:
   # The approval path for a gated run that is not trusted, asked only when
   # a package is built and some NPU job would run (the conditions below are
   # those of the self-hosted jobs; a job added there must be added here, or it
-  # will not run for such pull requests). Approval holds for one run: every
-  # new push asks again. Approvers must review the pull request's .github/
+  # will not run for such pull requests). corelib-sdk, the Core package's
+  # SDK download, is one: it runs the pull request's fetch scripts on an
+  # npu3 runner. Approval holds for one run: every new push asks again.
+  # Approvers must review the pull request's .github/
   # changes: its workflow and actions decide what runs on the runners, and
   # on a pull request that stages dev-kit files (devkit-stage) the product
   # test jobs run its binaries with its npu_test harness. Such a pull
@@ -1299,7 +1315,8 @@ jobs:
                || needs.changes.outputs.source == 'true'
                || (needs.changes.outputs.hipep == 'true' && needs.changes.outputs.hipep-machines != '[]')
                || needs.changes.outputs.install-tests == 'true'))
-          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true'))
+          || (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')
+          || (needs.changes.outputs.core == 'true' && !inputs.release))
     runs-on: ubuntu-latest
     environment: npu-approval
     steps:
@@ -1487,6 +1504,152 @@ jobs:
       msi: false
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
       devkit-aie4: true
+
+  # ── Windows Core package ─────────────────────────────────────────────────
+  # flm with FLM_ENABLE_CORE against ryzenai-corelib, built only when a Core
+  # input changed (changes.py core), and on the nightly and a dispatch; never
+  # on a merge queue entry, the weekly run or a release. Nothing tests it
+  # yet; summary fails a gated run whose Core build failed.
+
+  # The corelib SDK zip: the internal Artifactory is reachable only from
+  # inside the network, so this download is the one corelib step on a
+  # self-hosted runner. Any npu3 machine will do (Windows or Linux; it writes
+  # only under RUNNER_TEMP). Not bare self-hosted: that also matches the
+  # signing and auto-label runners. It runs the pull request's fetch scripts
+  # there, so it is gated as the NPU jobs (see npu-gate and npu-approve).
+  corelib-sdk:
+    name: Fetch ryzenai-corelib
+    needs: [changes, npu-gate, npu-approve]
+    if: >-
+      ${{ !cancelled() && !inputs.release && needs.changes.result == 'success'
+      && needs.changes.outputs.core == 'true'
+      && ((github.event_name == 'schedule'
+           || (github.event_name == 'push'
+               && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')))
+           || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+          || (needs.npu-gate.result == 'success'
+              && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
+              && needs.npu-gate.outputs.npu != 'false')) }}
+    runs-on: [self-hosted, npu3]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.fetch-windows.outputs.version || steps.fetch-linux.outputs.version }}
+    steps:
+      # Only the script and the header that pins the version.
+      - name: Checkout the pin and the fetch script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/script/ci
+            src/include/core
+
+      # The same download either way: fetch_corelib.sh is the Linux twin of
+      # fetch_corelib.ps1 -DownloadOnly.
+      - name: Download the pinned ryzenai-corelib (Windows)
+        id: fetch-windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\.github\script\ci\fetch_corelib.ps1 -DownloadOnly -OutDir (Join-Path $env:RUNNER_TEMP "corelib")
+
+      - name: Download the pinned ryzenai-corelib (Linux)
+        id: fetch-linux
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./.github/script/ci/fetch_corelib.sh --out-dir "${RUNNER_TEMP}/corelib"
+
+      - name: Upload the corelib SDK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: corelib-sdk-windows
+          path: ${{ steps.fetch-windows.outputs.archive || steps.fetch-linux.outputs.archive }}
+          retention-days: 1
+          if-no-files-found: error
+
+  # The Windows Core package on a GitHub-hosted runner, as win-build.yml's
+  # builds: the win-build action's Core variant (FLM_ENABLE_CORE against the
+  # SDK zip), then win-build.yml's XRT package files plus what the build put
+  # beside flm.exe (ryzenai_corelib.dll and its per-model DLLs; corelib
+  # loads those only from its own folder). It stages no dev-kit file. No
+  # gate: its one self-hosted input, corelib-sdk, passed it.
+  build-win-core:
+    name: Windows Core package
+    needs: [changes, devkit-aie4, corelib-sdk]
+    if: ${{ !cancelled() && needs.corelib-sdk.result == 'success' && needs.devkit-aie4.result == 'success' }}
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read  # the compiler cache: another run's artifact
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Download the corelib SDK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: corelib-sdk-windows
+          path: .ci-cache/corelib
+
+      # src/lib/xrt/<engine>_aie4.dll and .lib, src/xclbins/images/.
+      - name: Add the aie4 engines
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: devkit-aie4-win-xrt
+          path: src
+
+      - name: Build
+        id: build
+        uses: ./.github/actions/win-build
+        with:
+          variant: Core
+          corelib-archive: .ci-cache/corelib/ryzenai-corelib-${{ needs.corelib-sdk.outputs.version }}.zip
+          # main never builds Core: keep its compiler cache in an artifact,
+          # out of the full Actions cache.
+          artifact-cache: "true"
+
+      # The checks: ryzenai_corelib.dll beside flm.exe, and flm.exe imports it.
+      - name: Prepare package files
+        shell: powershell
+        working-directory: src
+        env:
+          BUILD_DIR: ${{ steps.build.outputs.build-dir }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $build = Join-Path $env:GITHUB_WORKSPACE $env:BUILD_DIR
+          $dist = "dist"
+          if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          cmake --install $build --prefix $dist --component ModelExtension --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -Path $build\flm.exe -Destination $dist\ -Force
+          Copy-Item -Path .\xclbins -Destination $dist\ -Recurse -Force
+          Copy-Item -Path .\model_list.json -Destination $dist\ -Force
+          Copy-Item -Path .\model_info.json -Destination $dist\ -Force
+          Copy-Item -Path ..\LICENSE_RUNTIME.txt -Destination $dist\ -Force
+          Copy-Item -Path ..\LICENSE_BINARY.txt -Destination $dist\ -Force
+          Copy-Item -Path ..\THIRD_PARTY_NOTICES.txt -Destination $dist\ -Force
+          Copy-Item -Path .\lib\xrt\*.dll -Destination $dist\ -Force
+          Copy-Item -Path .\lib\*.dll -Destination $dist\ -Force
+          Copy-Item -Path $build\*.dll -Destination $dist\ -Force
+          if (-not (Test-Path $dist\ryzenai_corelib.dll)) { throw "no ryzenai_corelib.dll beside flm.exe in $build" }
+          $imports = dumpbin /nologo /dependents $dist\flm.exe | Out-String
+          if ($imports -notmatch 'ryzenai_corelib\.dll') { throw "flm.exe does not import ryzenai_corelib.dll" }
+          Get-ChildItem $dist -Filter "ryzenai_corelib*.dll" | Format-Table Name, Length -AutoSize | Out-String | Write-Host
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fastflowlm_win_rai_${{ github.sha }}
+          path: src/dist/
+          retention-days: 7
+          if-no-files-found: error
 
   # ── Model extensions ─────────────────────────────────────────────────────
   # The Gemma4-open bundles build against the SDK in their package once it
@@ -2826,6 +2989,8 @@ jobs:
       - build-lin-hrx-deb
       - build-win-xrt
       - build-win-hrx
+      - corelib-sdk
+      - build-win-core
       - build-lin-extension-xrt
       - build-lin-extension-hrx
       - build-win-extension-xrt
@@ -2901,6 +3066,9 @@ jobs:
             ${{ needs.build-lin-extension-hrx.result }} ${{ needs.build-win-extension-hrx.result }}
             ${{ needs.test-lin-extension-hrx.result }} ${{ needs.test-win-extension-hrx.result }}
             ${{ needs.install-lin-hrx-deb.result }}
+          # The Windows Core package: not in xrt or hrx, so it holds no
+          # release back (a release never builds it).
+          CORE: ${{ needs.corelib-sdk.result }} ${{ needs.build-win-core.result }}
           # The CI's own checks hold both runtimes back: release.yml signs and
           # publishes on these outputs, not on this job's result. Unlike the
           # jobs above, a skipped ci-checks does not pass (only a cancelled run
@@ -2916,9 +3084,11 @@ jobs:
           }
           echo "xrt=$(verdict "${XRT}")" >> "$GITHUB_OUTPUT"
           echo "hrx=$(verdict "${HRX}")" >> "$GITHUB_OUTPUT"
+          echo "core=$(verdict "${CORE}")" >> "$GITHUB_OUTPUT"
           echo "ci-checks: ${CI_CHECKS}"
           echo "XRT: ${XRT} -> $(verdict "${XRT}")"
           echo "HRX: ${HRX} -> $(verdict "${HRX}")"
+          echo "Core: ${CORE} -> $(verdict "${CORE}")"
 
       # Fails a gated run whose NPU jobs did not get to run (gate failed or
       # approval rejected) or whose packages did not pass, so the skipped test
@@ -2934,11 +3104,12 @@ jobs:
           TRUSTED: ${{ needs.npu-gate.outputs.trusted }}
           XRT_OK: ${{ steps.verdict.outputs.xrt }}
           HRX_OK: ${{ steps.verdict.outputs.hrx }}
+          CORE_OK: ${{ steps.verdict.outputs.core }}
           RUN: ${{ needs.changes.outputs.run }}
           STAGED: ${{ needs.devkit-stage.outputs.staged }}
           NPU: ${{ needs.npu-gate.outputs.npu }}
         run: |
-          echo "npu-gate: ${GATE} (trusted: ${TRUSTED}, npu: ${NPU}); npu-approve: ${APPROVE}; xrt: ${XRT_OK}; hrx: ${HRX_OK}"
+          echo "npu-gate: ${GATE} (trusted: ${TRUSTED}, npu: ${NPU}); npu-approve: ${APPROVE}; xrt: ${XRT_OK}; hrx: ${HRX_OK}; core: ${CORE_OK}"
           if [ "${NPU}" = false ]; then
             msg="draft pull request: no NPU test ran (builds and CPU checks did). Mark it ready for review, or add the run-npu label and push or re-run all jobs, to run them. A staged dev-kit swap can be fetched only from a run whose NPU tests ran."
             echo "::notice::${msg}"
@@ -2959,6 +3130,11 @@ jobs:
           fi
           if [ "${XRT_OK}" != true ] || [ "${HRX_OK}" != true ]; then
             echo "::error::a package failed to build or its tests failed, or ci-checks did not pass (see the CI checks step)"; exit 1
+          fi
+          # Skipped Core jobs pass (no Core input changed, or the gate held
+          # them, which the checks above report).
+          if [ "${CORE_OK}" != true ]; then
+            echo "::error::the Windows Core package failed to build (corelib-sdk or build-win-core), or ci-checks did not pass"; exit 1
           fi
 
       # The CI's own checks (ci-checks) count on every event, as they did

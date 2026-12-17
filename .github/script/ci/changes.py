@@ -267,6 +267,15 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              build workflows and actions, msi_smoke.py), or the changed
              files are unknown or none. Every other run smoke-tests the MSI
              it builds whatever changed; a verified swap commit builds none
+  core       true when the run builds the Windows Core package (build-and-
+             test.yml corelib-sdk, build-win-core: flm with FLM_ENABLE_CORE
+             against ryzenai-corelib): a changed file that is not
+             documentation is a Core input (CORE_INPUTS: the Core sources
+             and headers, models_sources.cmake, the corelib fetch scripts,
+             the win-build action), build-and-test.yml's Core jobs changed
+             (core_jobs_changed), or the changed files are unknown or none
+             (tests more, as everywhere here). Never on a merge queue entry
+             or a verified swap commit
   build      false only with --event pull_request when no changed file is a
              build input (builds_from: everything but NO_BINARY and the CI
              files outside build_closure) and nothing else asks for a build
@@ -665,7 +674,9 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
 # when FLM_INSTALL_TESTS is set, and every MSI a run builds gets the hosted
 # MSI smoke test (msi_smoke.py); the licence texts ship beside the binary.
 # The npu3 (aie4) engine too (AIE4): every XRT package builds it from
-# flm-dev-kit/aie4-launchlib (devkit-aie4.yml), and no runner has npu3.
+# flm-dev-kit/aie4-launchlib (devkit-aie4.yml), and no runner has npu3. And
+# the corelib fetch scripts, which only the Windows Core package reads
+# (CORE_INPUTS).
 BUILD_ONLY = re.compile(
     r"^(debian/"
     r"|flm-dev-kit/aie4-launchlib/"
@@ -674,7 +685,7 @@ BUILD_ONLY = re.compile(
     r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
     r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
     r"|\.github/actions/(win-msi|remove-package)/"
-    r"|\.github/script/ci/(check_no_copyleft_libs\.sh|msi_smoke\.py)$)")
+    r"|\.github/script/ci/(check_no_copyleft_libs\.sh|msi_smoke\.py|fetch_corelib\.(ps1|sh))$)")
 
 # What a .deb is built from beyond the source every package compiles: its
 # packaging (debian/), the licence texts it ships, the check it must pass,
@@ -707,6 +718,55 @@ MSI_INPUTS = re.compile(
     r"|\.github/workflows/win-build\.yml$"
     r"|\.github/actions/(win-build|win-msi|sign-msi|remove-package)/"
     r"|\.github/script/ci/(test_)?msi_smoke\.py$)")
+
+# What the Windows Core package (flm with FLM_ENABLE_CORE against
+# ryzenai-corelib) is built from beyond what every package compiles: the
+# Core sources and headers (corelib_api.hpp pins the SDK version), the
+# per-model Core backends, models_sources.cmake (only core_sources.cmake
+# includes it), the scripts that fetch the SDK and the win-build action that
+# holds the Core variant. build-and-test.yml counts only when its Core jobs
+# changed (core_jobs_changed). Left out: the -core catalog entries (data no
+# Build and Test runner tests), the src/test Core programs (cpu-tests.yml
+# builds them), and the shared files with FLM_ENABLE_CORE blocks or that
+# the Core sources include: every Build and Test run would build Core then.
+# A run builds the Core package only when one of these changed (core).
+CORE_INPUTS = re.compile(
+    r"^(src/(common|include)/core/"
+    r"|src/(common|include)/models/[^/]+/core/"
+    r"|src/common/models/models_sources\.cmake$"
+    r"|\.github/script/ci/fetch_corelib\.(ps1|sh)$"
+    r"|\.github/actions/win-build/)")
+CORE_JOBS = ("corelib-sdk", "build-win-core")
+
+
+def core_jobs_changed(git) -> bool:
+    """Whether a change to build-and-test.yml touches its Core jobs
+    (CORE_JOBS). Fails closed: true without git, without either side of the
+    file, or with a workflow whose jobs cannot be told apart."""
+    if git is None or git.show("base", BUILD_AND_TEST) is None or git.show("head", BUILD_AND_TEST) is None:
+        return True
+    try:
+        jobs = bat_jobs_changed(git)
+    except UnknownWorkflowShape:
+        return True
+    return any(name in CORE_JOBS for name in jobs)
+
+
+def add_core(d, files: list, git, is_input) -> None:
+    """d.core from the changed files (ci_select.py calls it too): is_input
+    says whether a path is a Core input that is not documentation."""
+    core = [f for f in files if is_input(f)]
+    if BUILD_AND_TEST in files and core_jobs_changed(git):
+        core.append(BUILD_AND_TEST)
+    d.core = bool(core)
+    if core:
+        d.reasons.append(f"{core[0]}: a Core input -> the run builds the Windows Core package")
+
+
+def core_input(path: str) -> bool:
+    """A Core input (CORE_INPUTS) that is not documentation."""
+    return bool(CORE_INPUTS.match(path)) and not is_non_code(path)
+
 
 # The API test modules whose every case (but the manual ones) the api suite
 # runs on the pull request that changes them (api_modules): the module, or
@@ -1695,6 +1755,8 @@ class Decision:
     deb: bool = True
     # A pull request smoke-tests its MSI on a hosted runner (msi, MSI_INPUTS).
     msi: bool = True
+    # The run builds the Windows Core package (core, CORE_INPUTS).
+    core: bool = True
     # The changed files a product package is built from (binary_files);
     # None: the changed files are unknown or none.
     binary: Optional[list] = None
@@ -1822,6 +1884,7 @@ class Decision:
         self.devkit_catalog = True
         self.deb = False
         self.msi = False
+        self.core = False
         self.api_modules = []
         self.reasons.append("the head is a verified dev-kit swap commit (devkit_swap.py verify): no product "
                             "build, NPU test, dev-kit build, staging or bench; devkit-static only")
@@ -2056,6 +2119,9 @@ class Decision:
                 "swap_verified": str(self.swap_verified).lower(),
                 "deb": str(self.deb).lower(),
                 "msi": str(self.msi).lower(),
+                # A merge queue entry builds no Core package: its pull
+                # request built it, and the push to main builds it again.
+                "core": str(self.core and not self.merge_group).lower(),
                 "build": str(self.builds()).lower(),
                 "api_modules": ",".join(self.api_modules),
                 "families_only": str(self.families_only()).lower(),
@@ -2570,6 +2636,7 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
         d.msi = bool(msi)
         if msi:
             d.reasons.append(f"{msi[0]}: an MSI input -> a pull request smoke-tests its MSI")
+        add_core(d, files, git, core_input)
         add_api_modules(d, files)
     if files is None or "dll" not in d.devkit_areas:
         return d

@@ -343,7 +343,7 @@ def context(event: str, live=None, outputs: dict | None = None, gate: str | None
     out = {"run": "true", "suites": "all", "hrx-suites": "chat", "source": "true", "hipep": "true",
            "hipep-machines": '[{"id": "npu-runners"}]', "reuse-run": "", "install-tests": "false",
            "devkit-areas": "", "devkit-stage": "false", "devkit-full-refresh": "false", "weekly": "false",
-           "tier": "pr", "new-models": "", "msi": "true"}
+           "tier": "pr", "new-models": "", "msi": "true", "core": "false"}
     out.update(outputs or {})
     gate = gate or ("success" if event in GATED else "skipped")
     needs = {j: {"result": "success", "outputs": {}} for j in (
@@ -358,6 +358,7 @@ def context(event: str, live=None, outputs: dict | None = None, gate: str | None
         "devkit-engines": {"result": "skipped", "outputs": {}},
         "devkit-xclbins": {"result": "skipped", "outputs": {}},
         "devkit-aie4": {"result": "success", "outputs": {}},
+        "corelib-sdk": {"result": "success", "outputs": {"version": "1.0"}},
     })
     var = dict(variables or {})
     if live is not None:
@@ -446,12 +447,14 @@ class MergeGroupRun(unittest.TestCase):
                                   ("skipped", "success skipped", ("false", "false")),
                                   ("cancelled", "success", ("false", "false"))):
             with self.subTest(checks=checks, xrt=xrt), TempOutput() as out:
-                env = dict(os.environ, CI_CHECKS=checks, XRT=xrt, HRX="success skipped", GITHUB_OUTPUT=str(out))
+                env = dict(os.environ, CI_CHECKS=checks, XRT=xrt, HRX="success skipped", CORE="skipped skipped",
+                           GITHUB_OUTPUT=str(out))
                 res = subprocess.run([BASH, "-e", "-c", script], env=env, capture_output=True, text=True,
                                      check=False)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
                 self.assertEqual((values["xrt"], values["hrx"]), want)
+                self.assertEqual(values["core"], want[1])
 
     @unittest.skipUnless(BASH, "needs bash")
     def test_the_tier_step_scopes_an_entry_like_a_pull_request(self):
@@ -771,6 +774,124 @@ class ReleaseGrant(unittest.TestCase):
                       over_grant(WORKFLOW, grant))
 
 
+class CorePackage(unittest.TestCase):
+    """The Windows Core package (corelib-sdk, build-win-core): built only
+    when changes says core, never on a release; corelib-sdk runs on an npu3
+    runner, so it is gated as the NPU jobs, and a skipped Core job holds
+    nothing up."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def core(self, event: str, **kw) -> dict:
+        return context(event, outputs={"core": "true", **kw.pop("outputs", {})}, **kw)
+
+    def test_runs_on_every_event_that_asks(self):
+        for event in EVENTS:
+            for live in LIVE_VALUES:
+                with self.subTest(event=event, live=live):
+                    # A queued push to main still builds it: it is no test.
+                    ctx = self.core(event, live=live, outputs={"mq-tested": "true"})
+                    self.assertTrue(runs(self.wf, "corelib-sdk", ctx))
+                    self.assertTrue(runs(self.wf, "build-win-core", ctx))
+                    self.assertFalse(runs(self.wf, "corelib-sdk", context(event, live)))
+
+    def test_gated(self):
+        for event in GATED:
+            with self.subTest(event=event):
+                self.assertFalse(runs(self.wf, "corelib-sdk", self.core(event, gate="failure")))
+                ctx = self.core(event)
+                ctx["needs"]["npu-gate"]["outputs"] = {"trusted": "false"}
+                self.assertFalse(runs(self.wf, "corelib-sdk", ctx))
+                ctx["needs"]["npu-approve"]["result"] = "success"
+                self.assertTrue(runs(self.wf, "corelib-sdk", ctx))
+                ctx["needs"]["npu-approve"]["result"] = "failure"
+                self.assertFalse(runs(self.wf, "corelib-sdk", ctx))
+        draft = self.core("pull_request")
+        draft["needs"]["npu-gate"]["outputs"]["npu"] = "false"
+        self.assertFalse(runs(self.wf, "corelib-sdk", draft))
+        # A dispatch off main is gated too.
+        branch = self.core("workflow_dispatch")
+        branch["github"]["ref"] = "refs/heads/feature"
+        self.assertFalse(runs(self.wf, "corelib-sdk", branch))
+
+    def test_never_on_a_release(self):
+        # Nothing else asks for approval here, so npu-approve shows the Core part alone.
+        quiet = {"suites": "none", "hrx-suites": "", "source": "false", "hipep": "false"}
+        for event in ("push-tag", "workflow_dispatch"):
+            with self.subTest(event=event):
+                ctx = self.core(event, outputs=quiet)
+                ctx["inputs"] = {"release": True}
+                self.assertFalse(runs(self.wf, "corelib-sdk", ctx))
+                self.assertFalse(runs(self.wf, "npu-approve", ctx))
+                ctx["inputs"] = {}
+                self.assertTrue(runs(self.wf, "npu-approve", ctx))
+
+    def test_failed_changes_runs_nothing(self):
+        ctx = self.core("schedule")
+        ctx["needs"]["changes"]["result"] = "failure"
+        self.assertFalse(runs(self.wf, "corelib-sdk", ctx))
+
+    def test_build_waits_for_both(self):
+        for needed in ("corelib-sdk", "devkit-aie4"):
+            for result in ("failure", "skipped", "cancelled"):
+                with self.subTest(needed=needed, result=result):
+                    ctx = self.core("pull_request")
+                    ctx["needs"][needed]["result"] = result
+                    self.assertFalse(runs(self.wf, "build-win-core", ctx))
+        needs = value(job(self.wf, "build-win-core"), "needs", 4)
+        self.assertEqual(needs, "[changes, devkit-aie4, corelib-sdk]")
+
+    def test_approval_asked_for_core_alone(self):
+        ctx = self.core("pull_request", outputs={"suites": "none", "hrx-suites": "", "source": "false",
+                                                 "hipep": "false"})
+        ctx["needs"]["npu-gate"]["outputs"] = {"trusted": "false", "npu": "true"}
+        self.assertTrue(runs(self.wf, "npu-approve", ctx))
+        ctx["needs"]["changes"]["outputs"]["core"] = "false"
+        self.assertFalse(runs(self.wf, "npu-approve", ctx))
+
+    def test_runners(self):
+        self.assertEqual(runner_labels(self.wf, "corelib-sdk", context("pull_request")), ["self-hosted", "npu3"])
+        self.assertNotIn("self-hosted", value(job(self.wf, "build-win-core"), "runs-on", 4))
+
+    def test_the_changes_output(self):
+        source = value(job(self.wf, "changes"), "core", 6)
+        for weekly, detect, want in (("false", "true", "true"), ("false", "false", "false"),
+                                     ("true", "true", "false")):
+            with self.subTest(weekly=weekly, detect=detect):
+                ctx = context("schedule")
+                ctx["steps"] = {"packaging": {"outputs": {"weekly": weekly}},
+                                "detect": {"outputs": {"core": detect}}}
+                self.assertEqual(text(render(source, ctx)), want)
+
+    def test_summary_judges_it(self):
+        summary = job(self.wf, "summary")
+        needs = summary.split("    needs:\n", 1)[1].split("    if:", 1)[0]
+        for name in ("corelib-sdk", "build-win-core"):
+            self.assertIn(f"      - {name}\n", needs)
+        verdict = step(summary, "Verdict")
+        self.assertIn("CORE: ${{ needs.corelib-sdk.result }} ${{ needs.build-win-core.result }}", verdict)
+        # Not in what release.yml publishes on.
+        self.assertNotIn("corelib", verdict.split("CORE:", 1)[0])
+        self.assertNotIn("core", value(summary, "xrt-passed", 6))
+        self.assertIn("CORE_OK: ${{ steps.verdict.outputs.core }}", step(summary, "Gate and verdict"))
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_the_gate_step_fails_a_failed_core_build(self):
+        block = step(job(self.wf, "summary"), "Gate and verdict")
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        for core, want in (("true", 0), ("false", 1)):
+            with self.subTest(core=core), TempOutput() as out:
+                env = dict(os.environ, GATE="success", APPROVE="skipped", TRUSTED="true", XRT_OK="true",
+                           HRX_OK="true", CORE_OK=core, RUN="true", STAGED="", NPU="true",
+                           GITHUB_STEP_SUMMARY=str(out))
+                res = subprocess.run([BASH, "-e", "-c", script], env=env, capture_output=True, text=True,
+                                     check=False)
+                self.assertEqual(res.returncode, want, res.stdout + res.stderr)
+                self.assertEqual("Windows Core package failed" in res.stdout, core == "false")
+
+
 class TempOutput:
     """A temporary $GITHUB_OUTPUT file."""
 
@@ -854,7 +975,8 @@ class DraftPullRequests(unittest.TestCase):
     NPU_JOBS = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable",
                 "test-lin-extension-xrt", "test-lin-extension-hrx", "install-lin-xrt-deb",
                 "install-lin-hrx-deb", "test-win-xrt", "test-win-hipep", "test-win-hrx", "test-win-source",
-                "test-win-extension-xrt", "test-win-extension-hrx", "install-win-msi", "devkit-bench")
+                "test-win-extension-xrt", "test-win-extension-hrx", "install-win-msi", "devkit-bench",
+                "corelib-sdk")
 
     @classmethod
     def setUpClass(cls):
@@ -874,7 +996,8 @@ class DraftPullRequests(unittest.TestCase):
     def test_no_npu_job_runs_for_a_draft(self):
         for name in self.NPU_JOBS:
             with self.subTest(job=name):
-                ctx = context("pull_request", outputs={"install-tests": "true", "devkit-stage": "true"})
+                ctx = context("pull_request", outputs={"install-tests": "true", "devkit-stage": "true",
+                                                       "core": "true"})
                 ctx["needs"]["devkit-stage"] = {"result": "success", "outputs": {"staged": "true"}}
                 ctx["needs"]["npu-gate"]["outputs"]["npu"] = "false"
                 self.assertFalse(runs(self.wf, name, ctx))

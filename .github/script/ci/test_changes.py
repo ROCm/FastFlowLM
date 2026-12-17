@@ -523,7 +523,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
+                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "core", "build", "api_modules", "families_only", "panel", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -2962,6 +2962,98 @@ class MsiInputs(unittest.TestCase):
     def test_swap_verified_smoke_tests_nothing(self):
         out = cli("--files", "src/wix/flm.wxs", "src/lib/xrt/libqwen3_npu.so", "--swap-verified", "true")
         self.assertEqual(out["msi"], "false")
+
+
+CORE_BAT = """\
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+  corelib-sdk:
+    runs-on: [self-hosted, npu3]
+    steps:
+      - run: echo fetch
+  build-win-core:
+    runs-on: windows
+    steps:
+      # a comment
+      - run: echo build
+  test-win-xrt:
+    runs-on: windows
+    steps:
+      - run: echo test
+"""
+
+
+class CoreInputs(unittest.TestCase):
+    """core: the run builds the Windows Core package only when a Core input
+    changed (CORE_INPUTS, build-and-test.yml's Core jobs), or the changed
+    files are unknown or none; never on a merge queue entry or a verified
+    swap commit."""
+
+    CORE = ("src/common/core/corelib_runtime.cpp", "src/include/core/corelib_api.hpp",
+            "src/common/core/core_sources.cmake", "src/common/models/phi4/core/npu3/phi4_core_backend.cpp",
+            "src/include/models/qwen3/core/npu3/qwen3_core_backend.hpp", "src/common/models/models_sources.cmake",
+            ".github/script/ci/fetch_corelib.ps1", ".github/script/ci/fetch_corelib.sh",
+            ".github/actions/win-build/action.yml")
+    NOT_CORE = ("src/src/main.cpp", "src/common/npu_platform.cpp", "src/common/builtin_backends.cpp",
+                "src/CMakeLists.txt", "src/CMakePresets.json", "src/model_list.json",
+                "src/test/phi4_core/test_corelib_api.cpp", "src/test/core_model/CMakeLists.txt",
+                ".github/workflows/npu3-packages.yml", ".github/workflows/win-build.yml",
+                "src/common/models/phi4/phi4_npu.cpp", "src/include/core/README.md", "docs/index.md")
+
+    def bat(self, head: str, base: str = CORE_BAT):
+        git = FakeGit(base={changes.BUILD_AND_TEST: base}, head={changes.BUILD_AND_TEST: head})
+        return changes.decide([changes.BUILD_AND_TEST], git).core
+
+    def test_core_inputs_build_it(self):
+        for f in self.CORE:
+            with self.subTest(f=f):
+                self.assertEqual(cli("--files", f, "--event", "pull_request")["core"], "true")
+
+    def test_other_changes_do_not(self):
+        for f in self.NOT_CORE:
+            with self.subTest(f=f):
+                self.assertEqual(cli("--files", f, "--event", "pull_request")["core"], "false")
+
+    def test_unknown_or_no_files_build_it(self):
+        self.assertTrue(changes.decide(None).core)
+        self.assertTrue(changes.decide([]).core)
+        self.assertEqual(cli("--files")["core"], "true")
+        self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["core"], "true")
+
+    def test_never_in_the_merge_queue(self):
+        self.assertEqual(cli("--files", "src/include/core/corelib_api.hpp", "--event", "merge_group")["core"],
+                         "false")
+        self.assertEqual(cli("--files", "--event", "merge_group")["core"], "false")
+
+    def test_swap_verified_builds_nothing(self):
+        out = cli("--files", "src/common/core/corelib_runtime.cpp", "--swap-verified", "true")
+        self.assertEqual(out["core"], "false")
+
+    def test_build_and_test_only_for_its_core_jobs(self):
+        self.assertTrue(self.bat(CORE_BAT.replace("echo fetch", "echo fetch2")))
+        self.assertTrue(self.bat(CORE_BAT.replace("echo build", "echo build2")))
+        self.assertFalse(self.bat(CORE_BAT.replace("echo test", "echo test2")))
+        self.assertFalse(self.bat(CORE_BAT.replace("# a comment", "# another comment")))
+        # A new Core job counts too.
+        self.assertTrue(self.bat(CORE_BAT, CORE_BAT.replace("  build-win-core:", "  other:")))
+
+    def test_build_and_test_fails_closed(self):
+        # No git (the --files runs above), or a side that cannot be read.
+        self.assertEqual(cli("--files", changes.BUILD_AND_TEST)["core"], "true")
+        git = FakeGit(base={}, head={changes.BUILD_AND_TEST: CORE_BAT})
+        self.assertTrue(changes.decide([changes.BUILD_AND_TEST], git).core)
+        odd = CORE_BAT.replace("  test-win-xrt:", "  'test-x':\n    runs-on: x\n  test-win-xrt:")
+        self.assertTrue(self.bat(odd.replace("echo test", "echo test2"), odd))
+
+    def test_fetch_scripts_are_build_only(self):
+        # Read only by the Core package: the packages build, no suite runs,
+        # no dev-kit area.
+        for f in (".github/script/ci/fetch_corelib.ps1", ".github/script/ci/fetch_corelib.sh"):
+            with self.subTest(f=f):
+                out = cli("--files", f, "--event", "pull_request")
+                self.assertEqual((out["run_tests"], out["suites"], out["devkit_areas"], out["core"]),
+                                 ("true", "none", "", "true"))
 
 
 class Build(unittest.TestCase):

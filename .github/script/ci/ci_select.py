@@ -344,7 +344,7 @@ def compile_globs(globs, ignore_case: bool = False) -> re.Pattern:
 
 CLASSES = ("docs", "bench-ci", "outside", "image", "devkit", "code")
 DEVKIT_AREAS = tuple(area for area, _ in changes.DEVKIT_AREAS)
-TAGS = ("deb", "msi", "devkit-catalog", "hipep", "source", "asr-full", "asr-lines", "devkit-ci",
+TAGS = ("deb", "msi", "core", "devkit-catalog", "hipep", "source", "asr-full", "asr-lines", "devkit-ci",
         "engine-build-ci", "hrx-pin", "shipped-kernel", "xrt-library", "devkit-link")
 RULE_KEYS = {"paths", "impact", "ignore_case", "suites", "families", "areas", "stage", "build_only", "gpu",
              "hipep", "why"}
@@ -579,6 +579,9 @@ def decide(files: Optional[list], manifest: Manifest, git: Optional[changes.Git]
         d.msi = bool(msi)
         if msi:
             d.reasons.append(f"{msi[0]}: an MSI input -> a pull request smoke-tests its MSI")
+        # build-and-test.yml's Core jobs: add_core reads them from git, as
+        # no path rule can say which job changed.
+        changes.add_core(d, files, git, lambda f: "core" in matches[f].tags and matches[f].cls != "docs")
         changes.add_api_modules(d, files)
     if files is None or "dll" not in d.devkit_areas:
         return d

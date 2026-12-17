@@ -22,10 +22,11 @@ inputs:
   artifact-cache:
     description: >
       'true' keeps the compiler cache in an artifact instead of the Actions
-      cache: it restores the newest one from this branch and saves a new one
-      after every successful build (7 days). For a variant that main never
-      builds (Core): the Actions cache is full of main's caches, which push
-      a branch's out within hours. By default the Actions cache, and only
+      cache: it restores the newest one from this branch (a pull request's
+      head branch) or main, and saves a new one after every successful
+      build (7 days). For a variant main builds only now and then (Core):
+      the Actions cache is full of main's caches, which push a branch's out
+      within hours. By default the Actions cache, and only
       main saves, so pull requests don't push main's caches out. The job
       needs actions: read.
     required: false
@@ -129,14 +130,16 @@ runs:
         restore-keys: sccache-windows-${{ inputs.variant }}-
 
     # artifact-cache: one artifact name per variant; the newest from this
-    # branch. A failed download only means a cold build.
+    # branch or main. On a pull request github.ref_name is <n>/merge, so the
+    # head branch (github.head_ref) names it. find-artifact never takes a
+    # fork's upload. A failed download only means a cold build.
     - name: Find compiler cache artifact
       id: find-sccache
       if: inputs.artifact-cache == 'true'
       uses: ./.github/actions/find-artifact
       with:
         name: sccache-windows-${{ inputs.variant }}
-        branches: ${{ github.ref_name }}
+        branches: ${{ github.head_ref || github.ref_name }} main
 
     - name: Restore compiler cache artifact
       if: steps.find-sccache.outputs.found == 'true'

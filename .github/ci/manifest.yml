@@ -114,7 +114,6 @@ rules:
              ".github/script/ci/merge_reports.py", ".github/script/ci/ci_alert.py",
              ".github/script/ci/auto_label.py", ".github/script/ci/devkit_auto_swap.py",
              ".github/script/ci/sign_files.py", ".github/script/ci/oga_hipep_tests.ps1",
-             ".github/script/ci/fetch_corelib.sh",
              ".github/ci/budgets.yml", ".github/script/npu_test/known_failures.json",
              ".github/actions/{sign-dlls,sign-msi}/**",
              ".github/workflows/{smolvla-package,cpu-tests,pr-security-scan,weekly-security-scan,auto-label,npu3-packages}.yml",
@@ -134,11 +133,12 @@ rules:
      impact: outside}
 
   # Package and installer inputs no test observes (changes.py BUILD_ONLY),
-  # and the npu3 (aie4) engine every XRT package builds (changes.py AIE4,
-  # devkit-aie4.yml): no runner has npu3.
+  # the npu3 (aie4) engine every XRT package builds (changes.py AIE4,
+  # devkit-aie4.yml): no runner has npu3, and the corelib fetch scripts only
+  # the Windows Core package reads.
   - {paths: ["debian/**", "src/wix/**", "src/inno/{get_files.bat,logo.ico,terms.rtf}",
              "{LICENSE_BINARY,LICENSE_RUNTIME,THIRD_PARTY_NOTICES}.txt", ".github/actions/{win-msi,remove-package}/**",
-             ".github/script/ci/{check_no_copyleft_libs.sh,msi_smoke.py}",
+             ".github/script/ci/{check_no_copyleft_libs.sh,msi_smoke.py,fetch_corelib.ps1,fetch_corelib.sh}",
              "flm-dev-kit/aie4-launchlib/**", ".github/workflows/devkit-aie4.yml"], impact: packaging}
 
   # CI that Build and Test runs (what changes.py's build_and_test_closure
@@ -155,7 +155,7 @@ rules:
              ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
              ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
              ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json}",
-             ".github/script/ci/{package_plan,reuse_main}.py", ".github/script/ci/fetch_corelib.ps1"], impact: workflow}
+             ".github/script/ci/{package_plan,reuse_main}.py"], impact: workflow}
   # No catch-all for .github/workflows/: a new workflow matches no rule
   # until it is named here or in the ci-unit rule above (one Build and Test
   # calls through uses: must be here; test_select checks the closure).
@@ -289,6 +289,12 @@ also:
              "{LICENSE_BINARY,LICENSE_RUNTIME,THIRD_PARTY_NOTICES}.txt", ".github/workflows/win-build.yml",
              ".github/actions/{win-build,win-msi,sign-msi,remove-package}/**",
              ".github/script/ci/{test_msi_smoke,msi_smoke}.py"], add: [msi]}
+  # What the Windows Core package is built from (CORE_INPUTS); not the
+  # documentation there. build-and-test.yml only when its Core jobs changed
+  # (ci_select.py calls changes.add_core, which reads them from git).
+  - {paths: ["src/{common,include}/core/**", "src/{common,include}/models/*/core/**",
+             "src/common/models/models_sources.cmake", ".github/script/ci/fetch_corelib.{ps1,sh}",
+             ".github/actions/win-build/**"], add: [core]}
   # Shared code and CI on the oga-hipep path (HIPEP_SHARED), and the tests
   # of the suites Test Windows HIPEP runs (chat, api, shutdown).
   - {paths: ["src/server/**", "src/src/**", "src/runner/**", "src/pull/**",
