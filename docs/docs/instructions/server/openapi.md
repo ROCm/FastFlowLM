@@ -537,7 +537,7 @@ Use a typed `image_url` part instead of `tool.images`. Include the original assi
 {"role":"tool","tool_call_id":"call_camera","content":[{"type":"text","text":"Left camera:"},{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}]}
 ```
 
-This Chat shape is an FLM extension. `qwen3vl-it:4b` (regular NPU) preserves the order of text and images. `gemma4-it:e2b` (NPU) accepts images alone or text followed by images; nonempty text after an image returns HTTP 400. Both accept inline PNG, JPEG and WebP. JPEG data URLs can use `image/jpeg` or `image/jpg`. Other packages/backends reject tool images rather than dropping the image or changing its role. For a parallel call, return one result per ID; the results may arrive in any order.
+This Chat shape is an FLM extension. `qwen3vl-it:4b` (regular NPU) preserves the order of text and images. `gemma4-it:e2b` (NPU) and the verified Qwen OGA/HIP packages (`qwen3.5-oga-hipep:9b`, `qwen3.6-oga-hipep:27b` / `35b-a3b`, `qwen3.8-oga-hipep:27b`, and `qwen4-oga-hipep:35b-a3b`) accept images alone or text followed by images; nonempty text after an image returns HTTP 400. These packages accept inline PNG, JPEG and WebP. JPEG data URLs can use `image/jpeg` or `image/jpg`. Other packages/backends reject tool images rather than dropping the image or changing its role. For a parallel call, return one result per ID; the results may arrive in any order.
 
 All results in a batch containing an image must be text or inline images; tool audio is not supported in that batch. On Gemma, a text-only sibling such as `{"n":7}` is sent to the template as the text the tool returned. Earlier all-text batches keep their structured JSON rendering on replay.
 
