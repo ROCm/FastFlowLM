@@ -42,6 +42,16 @@ bonsai_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu_instance, int M
             throw std::runtime_error("bonsai_npu: BONSAI_PREFILL_PIECE must be a positive multiple of 512");
         }
         this->prefill_overlay = bonsai_env_flag("BONSAI_PREFILL_OVERLAY", true);
+#if defined(FLM_USE_HRX)
+        this->pf_overlap = bonsai_env_flag("BONSAI_PF_OVERLAP", false);
+#else
+        this->pf_overlap = bonsai_env_flag("BONSAI_PF_OVERLAP", true);
+#endif
+        const char* np = std::getenv("BONSAI_PF_PARTS");
+        if (np) this->pf_parts = std::atoi(np);
+        if (this->pf_parts < 2 || this->pf_parts > bonsai_pf_apps::MAX_PARTS) {
+            throw std::runtime_error("bonsai_npu: BONSAI_PF_PARTS must be 2.." + std::to_string(bonsai_pf_apps::MAX_PARTS));
+        }
         this->profile = bonsai_env_flag("BONSAI_PROFILE", false);
         this->pf_check = bonsai_env_flag("BONSAI_PF_CHECK", false);
     }

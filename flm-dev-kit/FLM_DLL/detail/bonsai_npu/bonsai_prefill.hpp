@@ -86,11 +86,16 @@ struct bonsai_prefill_profile {
 /// @brief the apps of one prefill xclbin set and the shape their sequences were built for
 struct bonsai_pf_apps {
     enum mm_kind { MM_QKV = 0, MM_O, MM_UPGATE, MM_DOWN, MM_KINDS };
+    /// @brief most row parts of the overlapped prefill (BONSAI_PF_PARTS)
+    static constexpr int MAX_PARTS = 4;
 
     bool ready = false;
     std::array<npu_app, MM_KINDS> mm;
     /// @brief rows the matmul sequences were built for
     int mm_rows = -1;
+    /// @brief the overlapped prefill: one matmul app set per row part, and the rows each was built for
+    std::array<std::array<npu_app, MM_KINDS>, MAX_PARTS> part_mm;
+    std::array<int, MAX_PARTS> part_rows = {-1, -1, -1, -1};
     npu_app attn;
     int attn_begin = -1;
     int attn_rows = -1;
@@ -112,10 +117,20 @@ struct bonsai_prefill_state {
 
     /// @brief piece capacity in rows (a multiple of 512)
     int cap = 0;
+    /// @brief the serial prefill's matmul input and output (allocated on its first use)
     buffer<u8> x_tiles;
     buffer<bf16> y;
     buffer<u8> q_tiles;
     buffer<bf16> o;
+    /// @brief the overlapped prefill (BONSAI_PF_OVERLAP): one matmul input and output BO per row part, so the
+    ///        host never touches a BO that a run in flight binds (allocated on first use)
+    struct part_bos {
+        buffer<u8> x;
+        buffer<bf16> y;
+    };
+    std::vector<part_bos> parts;
+    /// @brief rows one part holds (a multiple of 512)
+    int part_cap = 0;
 
     /// @brief host rows of one piece (the host never writes a BO the array writes): the residual stream,
     ///        q|k|v after q/k norm + RoPE, the host attention's output, the bf16 cos|sin per row, 1 / rms per row

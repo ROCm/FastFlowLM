@@ -54,6 +54,71 @@ void norm_cols(bf16* out, const bf16* x, const bf16* w, float inv, int n) {
     }
 }
 
+int env_int(const char* name, int fallback) {
+    const char* v = std::getenv(name);
+    return v ? std::atoi(v) : fallback;
+}
+
+/// @brief q | k | v of rows [r0, r1) from the qkv matmul output (y holds row r0 first, pitch QKV), then q/k norm
+///        + RoPE in place (y is the array's output: the host never writes it)
+void qkv_rows(bf16* qkv, const bf16* y, const bf16* rope_tab, const bf16* norms, int r0, int r1, int QKV, int DK, int DV,
+              int DH, int kv_heads, int heads, float eps) {
+    const int per_row = heads + kv_heads;
+    const int64_t jobs = (int64_t)(r1 - r0) * per_row;
+    #pragma omp parallel for schedule(static)
+    for (int64_t j = 0; j < jobs; j++) {
+        const int l = r0 + (int)(j / per_row);
+        const int h = (int)(j % per_row);
+        const bf16* cs = rope_tab + (size_t)l * DH;
+        bf16* r = qkv + (size_t)l * QKV;
+        const bf16* yr = y + (size_t)(l - r0) * QKV;
+        if (h >= heads) {
+            const size_t off = DK + (size_t)(h - heads) * DH;
+            std::memcpy(static_cast<void*>(r + off), yr + off, DH * sizeof(bf16));
+            continue;
+        }
+        const bool k_head = h < kv_heads;
+        const size_t off = k_head ? (size_t)h * DH : DK + DV + (size_t)(h - kv_heads) * DH;
+        std::memcpy(static_cast<void*>(r + off), yr + off, DH * sizeof(bf16));
+        bonsai_cpu::norm_rope_head(r + off, k_head ? norms + 2 * DH : norms + DH, cs, cs + DH / 2, DH, eps);
+    }
+}
+
+/// @brief rows [r0, r1) of one cache quadrant (dst = the piece's first row there) from the q | k | v rows
+void copy_kv_rows(bf16* dst, const bf16* qkv, size_t src_off, size_t row, int QKV, int r0, int r1) {
+    #pragma omp parallel for schedule(static)
+    for (int l = r0; l < r1; l++) {
+        std::memcpy(static_cast<void*>(dst + (size_t)l * row), qkv + (size_t)l * QKV + src_off, row * sizeof(bf16));
+    }
+}
+
+/// @brief the attention's q tiles of 16-row groups [g0, g1): q * log2(e) / sqrt(DH) packed straight from fp32;
+///        rows past L are zero. DH = 128.
+void pack_q_groups(u8* q_tiles, const bf16* qkv, int g0, int g1, int q_groups, int heads, int L, int QKV, size_t q_off,
+                   int DH, float q_scale) {
+    const int ng = g1 - g0;
+    const int64_t jobs = (int64_t)heads * ng;
+    #pragma omp parallel for schedule(static)
+    for (int64_t j = 0; j < jobs; j++) {
+        const int h = (int)(j / ng);
+        const int gq = g0 + (int)(j % ng);
+        alignas(64) float rows[16 * 128];
+        for (int r = 0; r < 16; r++) {
+            const int l = 16 * gq + r;
+            float* out = rows + r * DH;
+            if (l < L) {
+                const bf16* q = qkv + (size_t)l * QKV + q_off + (size_t)h * DH;
+                for (int e = 0; e < DH; e += 16) {
+                    _mm512_store_ps(out + e, _mm512_mul_ps(bonsai_cpu::load_bf16x16(q + e), _mm512_set1_ps(q_scale)));
+                }
+            } else {
+                for (int e = 0; e < DH; e += 16) _mm512_store_ps(out + e, _mm512_setzero_ps());
+            }
+        }
+        bonsai_bfp16::_bfp16_rne_tile_group_f32(q_tiles + ((size_t)h * q_groups + gq) * X_CHUNK_BYTES, rows, DH, DH);
+    }
+}
+
 /// @brief BONSAI_PF_CHECK=1: NPU output vs a host reference of the same stage, same inputs
 void check_print(const char* what, int layer, const bf16* npu, size_t npu_stride, const bf16* ref, size_t ref_stride,
                  int rows, int cols) {
@@ -86,9 +151,6 @@ void bonsai_npu::Impl::_pf_setup() {
     pf = std::make_unique<bonsai_prefill_state>();
     const int cap = prefill_piece;
     pf->cap = cap;
-    const size_t widest = std::max({(size_t)desc.intermediate_size, (size_t)(desc.DK + desc.DV + desc.DQ), (size_t)desc.D});
-    pf->x_tiles = npu->create_bo_buffer<u8>((size_t)cap * desc.intermediate_size / 8 * 9);
-    pf->y = npu->create_bo_buffer<bf16>((size_t)cap * widest);
     pf->q_tiles = npu->create_bo_buffer<u8>((size_t)desc.num_heads * cap * desc.DH / 8 * 9);
     pf->o = npu->create_bo_buffer<bf16>((size_t)cap * desc.DQ);
     pf->hidden.resize((size_t)cap * desc.D);
@@ -106,6 +168,9 @@ void bonsai_npu::Impl::_pf_open(bool overlay) {
     npu_app_manager* mm_mgr = npu->register_xclbin(utils::path_join(dir, overlay ? "prefill_overlay.xclbin" : "prefill_mm.xclbin"));
     npu_app_manager* attn_mgr = overlay ? mm_mgr : npu->register_xclbin(utils::path_join(dir, "prefill_attn.xclbin"));
     for (auto& app : a.mm) app = mm_mgr->create_app();
+    for (auto& set : a.part_mm) {
+        for (auto& app : set) app = mm_mgr->create_app();
+    }
     a.attn = attn_mgr->create_app();
     if (overlay) pf->ovl_mgr = mm_mgr;
     a.ready = true;
@@ -129,7 +194,7 @@ void bonsai_npu::Impl::_pf_probe_overlay() {
     for (int k = 0; k < 2; k++) {
         for (int r = 0; r < n + 1; r++) {
             const auto t = clk::now();
-            if (apps[k]->run_for_state(pf->y, pf->x_tiles, proj_weights[0]) != ERT_CMD_STATE_COMPLETED) {
+            if (apps[k]->run_for_state(pf->o, pf->q_tiles, proj_weights[0]) != ERT_CMD_STATE_COMPLETED) {
                 throw std::runtime_error("bonsai_npu: overlay probe run failed");
             }
             if (r > 0) us[k] += us_since(t);
@@ -142,27 +207,46 @@ void bonsai_npu::Impl::_pf_probe_overlay() {
 /// @note sequences depend on the row count (all matmuls) and on the start row (attention). On the overlay a
 ///       matmul run is [dispatcher words + go lock] + its sequence, and an attention run is [switch to the
 ///       attention + words + go] + its sequence + [switch back]: every run leaves the array as the xclbin loads.
-void bonsai_npu::Impl::_pf_build(bonsai_pf_apps& a, bool overlay, int L, int L0) {
+void bonsai_npu::Impl::_pf_build_mm(std::array<npu_app, bonsai_pf_apps::MM_KINDS>& apps, bool overlay, int rows) {
     using namespace bonsai_pf;
     namespace ovl = bonsai_pf_overlay;
     const bonsai::bonsai_desc& d = desc;
+    const uint32_t QKV = d.DK + d.DV + d.DQ;
+    const uint32_t dout[bonsai_pf_apps::MM_KINDS] = {QKV, d.D, 2 * d.intermediate_size, d.D};
+    gen_dequant_mm_rtm(apps[bonsai_pf_apps::MM_QKV].seq(), rows, d.D, QKV, d.off_k, 0, 0);
+    gen_dequant_mm_rtm(apps[bonsai_pf_apps::MM_O].seq(), rows, d.DQ, d.D, d.off_o, 0, 0);
+    gen_dequant_mm_rtm(apps[bonsai_pf_apps::MM_UPGATE].seq(), rows, d.D, 2 * d.intermediate_size, d.off_upgate, 0, 3, 0,
+                       bonsai::bonsai_desc::UP_GATE_SLAB);
+    gen_dequant_mm_rtm(apps[bonsai_pf_apps::MM_DOWN].seq(), rows, d.intermediate_size, d.D, d.off_down, 0, 0);
+    for (int k = 0; overlay && k < bonsai_pf_apps::MM_KINDS; k++) {
+        const uint32_t calls = rtm_pick_geometry(rows).blocks * (dout[k] / 512);
+        npu_sequence go(device_npu2);
+        go.clear_cmds();
+        ovl::gen_go(go, ovl::OP_MM, calls);
+        ovl::join(*apps[k].seq(), &go, nullptr);
+    }
+}
+
+void bonsai_npu::Impl::_pf_build(bonsai_pf_apps& a, bool overlay, int L, int L0) {
     if (a.mm_rows != L) {
-        const uint32_t QKV = d.DK + d.DV + d.DQ;
-        const uint32_t dout[bonsai_pf_apps::MM_KINDS] = {QKV, d.D, 2 * d.intermediate_size, d.D};
-        gen_dequant_mm_rtm(a.mm[bonsai_pf_apps::MM_QKV].seq(), L, d.D, QKV, d.off_k, 0, 0);
-        gen_dequant_mm_rtm(a.mm[bonsai_pf_apps::MM_O].seq(), L, d.DQ, d.D, d.off_o, 0, 0);
-        gen_dequant_mm_rtm(a.mm[bonsai_pf_apps::MM_UPGATE].seq(), L, d.D, 2 * d.intermediate_size, d.off_upgate, 0, 3, 0,
-                           bonsai::bonsai_desc::UP_GATE_SLAB);
-        gen_dequant_mm_rtm(a.mm[bonsai_pf_apps::MM_DOWN].seq(), L, d.intermediate_size, d.D, d.off_down, 0, 0);
-        for (int k = 0; overlay && k < bonsai_pf_apps::MM_KINDS; k++) {
-            const uint32_t calls = rtm_pick_geometry(L).blocks * (dout[k] / 512);
-            npu_sequence go(device_npu2);
-            go.clear_cmds();
-            ovl::gen_go(go, ovl::OP_MM, calls);
-            ovl::join(*a.mm[k].seq(), &go, nullptr);
-        }
+        _pf_build_mm(a.mm, overlay, L);
         a.mm_rows = L;
     }
+    _pf_build_attn(a, overlay, L, L0);
+}
+
+void bonsai_npu::Impl::_pf_build_parts(bonsai_pf_apps& a, bool overlay, const int* rows, int np) {
+    for (int p = 0; p < np; p++) {
+        if (a.part_rows[p] == rows[p]) continue;
+        _pf_build_mm(a.part_mm[p], overlay, rows[p]);
+        a.part_rows[p] = rows[p];
+    }
+}
+
+void bonsai_npu::Impl::_pf_build_attn(bonsai_pf_apps& a, bool overlay, int L, int L0) {
+    using namespace bonsai_pf;
+    namespace ovl = bonsai_pf_overlay;
+    const bonsai::bonsai_desc& d = desc;
     const int Lp = round_up(L, ATTN_ROW_GRAIN);
     if (a.attn_begin != L0 || a.attn_rows != Lp) {
         gen_mha_engine_seq(a.attn.seq(), L0, Lp, (int)sequence->MAX_L, d.num_heads, d.num_kv_heads, d.DH, true);
@@ -185,6 +269,9 @@ buffer<bf16> bonsai_npu::Impl::_prefill_npu(std::vector<int>& ids) {
     bonsai_prefill_profile& prof = pf->prof;
     const size_t total = ids.size();
     int last_row = 0;
+    int most_parts = 1;
+    // BONSAI_PF_REPEAT and BONSAI_PF_CHECK are tests of the serial path
+    const bool overlap = pf_overlap && env_int("BONSAI_PF_REPEAT", 1) == 1 && !pf_check;
     for (size_t start = 0; start < total; start += (size_t)pf->cap) {
         const int L = (int)std::min(total - start, (size_t)pf->cap);
         auto t = clk::now();
@@ -197,7 +284,13 @@ buffer<bf16> bonsai_npu::Impl::_prefill_npu(std::vector<int>& ids) {
         #pragma omp parallel for schedule(static)
         for (int l = 0; l < L; l++) embed(ids[start + l], pf->hidden.data() + (size_t)l * desc.D);
         prof.us[bonsai_prefill_profile::EMBED] += us_since(t);
-        _pf_piece(L, current_context_length);
+        const int np = overlap ? std::min(pf_parts, (L + 511) / 512) : 1;
+        if (np >= 2) {
+            _pf_piece_overlap(L, current_context_length, np);
+        } else {
+            _pf_piece(L, current_context_length);
+        }
+        most_parts = std::max(most_parts, np);
         last_row = L - 1;
         prof.tokens += L;
     }
@@ -206,7 +299,9 @@ buffer<bf16> bonsai_npu::Impl::_prefill_npu(std::vector<int>& ids) {
     buffer<bf16> out = get_logits(pf->hidden.data() + (size_t)last_row * desc.D);
     prof.us[bonsai_prefill_profile::LM_HEAD] += us_since(t);
     if (profile) {
-        prof.print(prefill_overlay && !pf->ovl_failed ? "overlay" : "plain");
+        std::string tag = prefill_overlay && !pf->ovl_failed ? "overlay" : "plain";
+        if (most_parts > 1) tag += ", overlapped in " + std::to_string(most_parts) + " parts (mm = exposed time)";
+        prof.print(tag.c_str());
         prof.reset();
         if (prefill_overlay && !pf->ovl_failed && !pf->ovl_probed) _pf_probe_overlay();
     }
@@ -234,6 +329,11 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
     bool use_ovl = prefill_overlay && !pf->ovl_failed;
     _pf_open(use_ovl);
     _pf_build(use_ovl ? pf->ovl : pf->plain, use_ovl, L, L0);
+    if (pf->y.size() == 0) {
+        const size_t widest = std::max({(size_t)I, (size_t)QKV, (size_t)D});
+        pf->x_tiles = npu->create_bo_buffer<u8>((size_t)pf->cap * I / 8 * 9);
+        pf->y = npu->create_bo_buffer<bf16>((size_t)pf->cap * widest);
+    }
 
     bf16* hidden = pf->hidden.data();
     bf16* y = pf->y.data();
@@ -246,9 +346,9 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
         prof.us[stage] += std::chrono::duration<double, std::micro>(now - t).count();
         t = now;
     };
-    static const int repeat = std::getenv("BONSAI_PF_REPEAT") ? std::atoi(std::getenv("BONSAI_PF_REPEAT")) : 1;
-    static const int gap_ms = std::getenv("BONSAI_PF_TEST_GAP_MS") ? std::atoi(std::getenv("BONSAI_PF_TEST_GAP_MS")) : 0;
-    static const int gap_layer = std::getenv("BONSAI_PF_TEST_GAP_LAYER") ? std::atoi(std::getenv("BONSAI_PF_TEST_GAP_LAYER")) : 1;
+    static const int repeat = env_int("BONSAI_PF_REPEAT", 1);
+    static const int gap_ms = env_int("BONSAI_PF_TEST_GAP_MS", 0);
+    static const int gap_layer = env_int("BONSAI_PF_TEST_GAP_LAYER", 1);
     auto test_gap = [&](uint32_t layer) {
         if (gap_ms > 0 && (int)layer == gap_layer) std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
     };
@@ -333,34 +433,9 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
             t = clk::now();
         }
 
-        // y is the array's output: the host never writes it (a dirty line written back later would land
-        // over the next call's output), so q / k / v move to host memory first
-        const int64_t jobs = (int64_t)L * (heads + (int)d.num_kv_heads);
-        #pragma omp parallel for schedule(static)
-        for (int64_t j = 0; j < jobs; j++) {
-            const int l = (int)(j / (heads + (int)d.num_kv_heads));
-            const int h = (int)(j % (heads + (int)d.num_kv_heads));
-            const bf16* cs = pf->rope_tab.data() + (size_t)l * DH;
-            bf16* r = qkv + (size_t)l * QKV;
-            if (h >= heads) {
-                const size_t off = d.DK + (size_t)(h - heads) * DH;
-                std::memcpy(static_cast<void*>(r + off), y + (size_t)l * QKV + off, DH * sizeof(bf16));
-                continue;
-            }
-            const size_t off = h < (int)d.num_kv_heads ? (size_t)h * DH : d.DK + d.DV + (size_t)(h - d.num_kv_heads) * DH;
-            std::memcpy(static_cast<void*>(r + off), y + (size_t)l * QKV + off, DH * sizeof(bf16));
-            if (h < (int)d.num_kv_heads) {
-                bonsai_cpu::norm_rope_head(r + (size_t)h * DH, norms + 2 * DH, cs, cs + DH / 2, DH, eps);
-            } else {
-                bonsai_cpu::norm_rope_head(r + d.DK + d.DV + (size_t)(h - d.num_kv_heads) * DH, norms + DH, cs, cs + DH / 2, DH, eps);
-            }
-        }
+        qkv_rows(qkv, y, pf->rope_tab.data(), norms, 0, L, QKV, (int)d.DK, (int)d.DV, DH, (int)d.num_kv_heads, heads, eps);
         for (int q = 0; q < 4; q++) {
-            bf16* dst = cache.data() + quad[q] + (size_t)L0 * row;
-            #pragma omp parallel for schedule(static)
-            for (int l = 0; l < L; l++) {
-                std::memcpy(static_cast<void*>(dst + (size_t)l * row), qkv + (size_t)l * QKV + src[q], row * sizeof(bf16));
-            }
+            copy_kv_rows(cache.data() + quad[q] + (size_t)L0 * row, qkv, src[q], row, QKV, 0, L);
             bonsai_bfp16::flush_bytes(cache, (quad[q] + (size_t)L0 * row) * sizeof(bf16), (size_t)L * row * sizeof(bf16));
         }
         tick(P::QKV_HOST);
@@ -368,26 +443,7 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
         if (attn_npu) {
             _update_bfp16_layer(i, first_chunk, last_chunk);
             tick(P::KV_PACK);
-            const int64_t qjobs = (int64_t)d.num_heads * q_groups;
-            #pragma omp parallel for schedule(static)
-            for (int64_t j = 0; j < qjobs; j++) {
-                const int h = (int)(j / q_groups);
-                const int gq = (int)(j % q_groups);
-                alignas(64) float rows[16 * 128];
-                for (int r = 0; r < 16; r++) {
-                    const int l = 16 * gq + r;
-                    float* out = rows + r * DH;
-                    if (l < L) {
-                        const bf16* q = qkv + (size_t)l * QKV + d.DK + d.DV + (size_t)h * DH;
-                        for (int e = 0; e < DH; e += 16) {
-                            _mm512_store_ps(out + e, _mm512_mul_ps(bonsai_cpu::load_bf16x16(q + e), _mm512_set1_ps(q_scale)));
-                        }
-                    } else {
-                        for (int e = 0; e < DH; e += 16) _mm512_store_ps(out + e, _mm512_setzero_ps());
-                    }
-                }
-                bonsai_bfp16::_bfp16_rne_tile_group_f32(pf->q_tiles.data() + ((size_t)h * q_groups + gq) * X_CHUNK_BYTES, rows, DH, DH);
-            }
+            pack_q_groups(pf->q_tiles.data(), qkv, 0, q_groups, q_groups, (int)d.num_heads, L, QKV, d.DK + d.DV, DH, q_scale);
             bonsai_bfp16::flush_bytes(pf->q_tiles, 0, (size_t)d.num_heads * Lp / 16 * X_CHUNK_BYTES);
             tick(P::Q_PACK);
             test_gap(i - 1);
@@ -479,6 +535,312 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
         bonsai_cpu::residual_add(hidden, hidden, y, (size_t)L * D);
         tick(P::RESIDUAL);
     }
+    set_context_length(L0 + L);
+    if (attn_npu) {
+        bfp16_chunks = (L0 + L) / bonsai_bfp16::CHUNK_KEYS;
+    } else {
+        _update_bfp16(current_context_length);
+    }
+}
+
+/// @note The piece's rows are split into np parts at 512-row block edges (the matmul's own row blocks, so no
+///       weight is read more often); each part has its own x / y BOs. Per layer the runs go qkv(0..np-1),
+///       attention, o(0..), gate+up(0..), down(0..). One run is on the array at a time; while run (op, p) is in
+///       flight the host makes the input of the next run: (op, p + 1), or after an op's last part the next op's
+///       part 0. Every row gets the same math as in _pf_piece; only the timing moves.
+void bonsai_npu::Impl::_pf_piece_overlap(int L, int L0, int np) {
+    using P = bonsai_prefill_profile;
+    using S = bonsai_prefill_state;
+    using A = bonsai_pf_apps;
+    const bonsai::bonsai_desc& d = desc;
+    bonsai_prefill_profile& prof = pf->prof;
+    const int D = (int)d.D;
+    const int DH = (int)d.DH;
+    const int I = (int)d.intermediate_size;
+    const int DQ = (int)d.DQ;
+    const int QKV = (int)(d.DK + d.DV + d.DQ);
+    const int Lp = round_up(L, ATTN_ROW_GRAIN);
+    const bool attn_npu = !prefill_attn_host && L0 + Lp <= ATTN_MAX_KEYS;
+    if ((size_t)L0 + Lp > sequence->MAX_L) {
+        throw std::runtime_error("bonsai_npu: prefill rows past the KV cache");
+    }
+
+    const int blocks = (L + 511) / 512;
+    int begin[A::MAX_PARTS + 1];
+    int rows[A::MAX_PARTS];
+    for (int p = 0; p < np; p++) begin[p] = 512 * (p * blocks / np);
+    begin[np] = L;
+    for (int p = 0; p < np; p++) rows[p] = begin[p + 1] - begin[p];
+
+    if (pf->parts.empty()) {
+        pf->part_cap = 512 * ((pf->cap / 512 + pf_parts - 1) / pf_parts);
+        const size_t widest = std::max({(size_t)I, (size_t)QKV, (size_t)D});
+        pf->parts.resize(pf_parts);
+        for (S::part_bos& b : pf->parts) {
+            b.x = npu->create_bo_buffer<u8>((size_t)pf->part_cap * I / 8 * 9);
+            b.y = npu->create_bo_buffer<bf16>((size_t)pf->part_cap * widest);
+        }
+    }
+    for (int p = 0; p < np; p++) {
+        if (rows[p] > pf->part_cap) throw std::runtime_error("bonsai_npu: prefill part larger than its BOs");
+    }
+
+    bool use_ovl = prefill_overlay && !pf->ovl_failed;
+    _pf_open(use_ovl);
+    _pf_build_attn(use_ovl ? pf->ovl : pf->plain, use_ovl, L, L0);
+    _pf_build_parts(use_ovl ? pf->ovl : pf->plain, use_ovl, rows, np);
+    // an overlay run that does not complete hands this and every later prefill run to the two separate xclbins
+    auto fall_back = [&](const std::string& why) {
+        std::fprintf(stderr, "[bonsai] prefill overlay run failed (%s): using the separate prefill xclbins from now on\n",
+                     why.c_str());
+        pf->ovl_failed = true;
+        use_ovl = false;
+        _pf_open(false);
+        _pf_build_attn(pf->plain, false, L, L0);
+        _pf_build_parts(pf->plain, false, rows, np);
+    };
+
+    bf16* hidden = pf->hidden.data();
+    bf16* qkv = pf->qkv.data();
+    const float eps = d.rms_norm_eps;
+    const float q_scale = (float)(1.4426950408889634 / std::sqrt((double)DH));
+    auto t = clk::now();
+    auto tick = [&](int stage) {
+        const auto now = clk::now();
+        prof.us[stage] += std::chrono::duration<double, std::micro>(now - t).count();
+        t = now;
+    };
+    static const int gap_ms = env_int("BONSAI_PF_TEST_GAP_MS", 0);
+    static const int gap_layer = env_int("BONSAI_PF_TEST_GAP_LAYER", 1);
+    auto test_gap = [&](uint32_t layer) {
+        if (gap_ms > 0 && (int)layer == gap_layer) std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
+    };
+
+    // the one matmul run in flight; its output BO's first lines are flushed first (the host read it before)
+    flm_rt::run cur;
+    int cur_kind = 0;
+    int cur_part = 0;
+    uint32_t cur_layer = 0;
+    std::string cur_err;
+    auto mm_app = [&](int kind, int p) -> npu_app& { return (use_ovl ? pf->ovl : pf->plain).part_mm[p][kind]; };
+    auto start = [&](int kind, int p, uint32_t layer) {
+        S::part_bos& b = pf->parts[p];
+        bonsai_bfp16::flush_bytes(b.y, 0, std::min<size_t>(4096, b.y.size() * sizeof(bf16)));
+        cur_kind = kind;
+        cur_part = p;
+        cur_layer = layer;
+        cur_err.clear();
+        try {
+            cur = mm_app(kind, p).create_run(b.y, b.x, proj_weights[layer]);
+            cur.start();
+        } catch (const std::exception& e) {
+            cur_err = e.what();
+        }
+    };
+    auto finish = [&]() {
+        if (cur_err.empty()) {
+            try {
+                const ert_cmd_state st = cur.wait();
+                if (st == ERT_CMD_STATE_COMPLETED) return;
+                cur_err = "state " + std::to_string((int)st);
+            } catch (const std::exception& e) {
+                cur_err = e.what();
+            }
+        }
+        if (!use_ovl) throw std::runtime_error("bonsai_npu: prefill run failed (" + cur_err + ")");
+        fall_back(cur_err);
+        S::part_bos& b = pf->parts[cur_part];
+        const ert_cmd_state st = mm_app(cur_kind, cur_part).run_for_state(b.y, b.x, proj_weights[cur_layer]);
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            throw std::runtime_error("bonsai_npu: prefill run ended with state " + std::to_string((int)st));
+        }
+    };
+    auto attention = [&](buffer<bf16>& cache) {
+        bonsai_bfp16::flush_bytes(pf->o, 0, std::min<size_t>(4096, pf->o.size() * sizeof(bf16)));
+        const bound_arg kv{&cache, sequence->Kb03_offset * sizeof(bf16)};
+        if (use_ovl) {
+            std::string why;
+            try {
+                const ert_cmd_state st = pf->ovl.attn.run_for_state(pf->o, pf->q_tiles, kv);
+                if (st == ERT_CMD_STATE_COMPLETED) return;
+                why = "state " + std::to_string((int)st);
+            } catch (const std::exception& e) {
+                why = e.what();
+            }
+            fall_back(why);
+        }
+        const ert_cmd_state st = pf->plain.attn.run_for_state(pf->o, pf->q_tiles, kv);
+        if (st != ERT_CMD_STATE_COMPLETED) {
+            throw std::runtime_error("bonsai_npu: prefill run ended with state " + std::to_string((int)st));
+        }
+    };
+
+    // host jobs of one part
+    auto sync_y = [&](int p, int cols) {
+        bonsai_bfp16::invalidate_bytes(pf->parts[p].y, 0, (size_t)rows[p] * cols * sizeof(bf16));
+        tick(P::Y_SYNC);
+    };
+    auto residual = [&](int p) {
+        sync_y(p, D);
+        bf16* h = hidden + (size_t)begin[p] * D;
+        bonsai_cpu::residual_add(h, h, pf->parts[p].y.data(), (size_t)rows[p] * D);
+        tick(P::RESIDUAL);
+    };
+    auto norm_pack = [&](int p, const bf16* w) {
+        const int r0 = begin[p];
+        const bonsai_pf::rtm_geometry g = bonsai_pf::rtm_pick_geometry(rows[p]);
+        inv_rms_rows(pf->inv_rms.data() + r0, hidden + (size_t)r0 * D, rows[p], D, eps);
+        pack_x_tiles(pf->parts[p].x.data(), (int)g.covered, (int)g.m, D, rows[p], [&](int r, int c0, bf16* out) {
+            norm_cols(out, hidden + (size_t)(r0 + r) * D + c0, w + c0, pf->inv_rms[r0 + r], X_CHUNK);
+        });
+        bonsai_bfp16::flush_bytes(pf->parts[p].x, 0, (size_t)g.covered * D / 8 * 9);
+        tick(P::NORM_PACK);
+    };
+    auto pack_rows = [&](int p, const bf16* src, int Din, int stage) {
+        const bonsai_pf::rtm_geometry g = bonsai_pf::rtm_pick_geometry(rows[p]);
+        pack_x_tiles(pf->parts[p].x.data(), (int)g.covered, (int)g.m, Din, rows[p], [&](int r, int c0, bf16* out) {
+            std::memcpy(static_cast<void*>(out), src + (size_t)r * Din + c0, X_CHUNK * sizeof(bf16));
+        });
+        bonsai_bfp16::flush_bytes(pf->parts[p].x, 0, (size_t)g.covered * Din / 8 * 9);
+        tick(stage);
+    };
+
+    #pragma omp parallel for schedule(static)
+    for (int l = 0; l < L; l++) {
+        bf16* cs = pf->rope_tab.data() + (size_t)l * DH;
+        d.rope_row(L0 + l, cs, cs + DH / 2);
+    }
+    tick(P::QKV_HOST);
+
+    const size_t row = sequence->quadrant_row();
+    const size_t quad[4] = {sequence->K03_offset, sequence->K47_offset, sequence->V03_offset, sequence->V47_offset};
+    const size_t src[4] = {0, row, d.DK, d.DK + row};
+    const int heads = (int)(d.num_kv_heads + d.num_heads);
+    const int first_chunk = std::min(bfp16_chunks, L0 / bonsai_bfp16::CHUNK_KEYS);
+    const int last_chunk = (L0 + Lp + bonsai_bfp16::CHUNK_KEYS - 1) / bonsai_bfp16::CHUNK_KEYS;
+    const int q_groups = Lp / 16;
+
+    // part p's q | k | v rows, its K/V rows in the cache, and (NPU attention) the bfp16 chunks and q tiles it
+    // completes; the last part also takes the padding rows up to Lp
+    auto qkv_part = [&](int p, uint32_t layer) {
+        buffer<bf16>& cache = kv_caches[layer];
+        sync_y(p, QKV);
+        const int r0 = begin[p];
+        const int r1 = begin[p + 1];
+        qkv_rows(qkv, pf->parts[p].y.data(), pf->rope_tab.data(), rope_rms_weights[layer].data(), r0, r1, QKV, (int)d.DK,
+                 (int)d.DV, DH, (int)d.num_kv_heads, heads, eps);
+        for (int q = 0; q < 4; q++) {
+            copy_kv_rows(cache.data() + quad[q] + (size_t)L0 * row, qkv, src[q], row, QKV, r0, r1);
+            bonsai_bfp16::flush_bytes(cache, (quad[q] + (size_t)(L0 + r0) * row) * sizeof(bf16),
+                                      (size_t)(r1 - r0) * row * sizeof(bf16));
+        }
+        tick(P::QKV_HOST);
+        if (!attn_npu) return;
+        const bool last = p + 1 == np;
+        const int c0 = p == 0 ? first_chunk : (L0 + r0) / bonsai_bfp16::CHUNK_KEYS;
+        const int c1 = last ? last_chunk : (L0 + r1) / bonsai_bfp16::CHUNK_KEYS;
+        _update_bfp16_layer(layer, c0, c1);
+        tick(P::KV_PACK);
+        const int g0 = r0 / 16;
+        const int g1 = last ? q_groups : r1 / 16;
+        pack_q_groups(pf->q_tiles.data(), qkv, g0, g1, q_groups, (int)d.num_heads, L, QKV, d.DK + d.DV, DH, q_scale);
+        for (int h = 0; h < (int)d.num_heads; h++) {
+            bonsai_bfp16::flush_bytes(pf->q_tiles, ((size_t)h * q_groups + g0) * X_CHUNK_BYTES, (size_t)(g1 - g0) * X_CHUNK_BYTES);
+        }
+        tick(P::Q_PACK);
+    };
+    const bf16* o_rows = attn_npu ? pf->o.data() : pf->o_host.data();
+    auto o_pack = [&](int p) {
+        if (attn_npu) {
+            bonsai_bfp16::invalidate_bytes(pf->o, (size_t)begin[p] * DQ * sizeof(bf16), (size_t)rows[p] * DQ * sizeof(bf16));
+            tick(P::Y_SYNC);
+        }
+        pack_rows(p, o_rows + (size_t)begin[p] * DQ, DQ, P::O_PACK);
+    };
+    auto h_pack = [&](int p) {
+        sync_y(p, I);
+        pack_rows(p, pf->parts[p].y.data(), I, P::H_PACK);
+    };
+
+    norm_pack(0, rms_weights[0].data());
+    for (uint32_t i = 0; i < d.num_hidden_layers; i++) {
+        const bf16* rms = rms_weights[i].data();
+        buffer<bf16>& cache = kv_caches[i];
+
+        test_gap(i);
+        for (int p = 0; p < np; p++) {
+            start(A::MM_QKV, p, i);
+            tick(P::MM_QKV);
+            if (p + 1 < np) {
+                if (i > 0) residual(p + 1);
+                norm_pack(p + 1, rms);
+            } else {
+                for (int q = 0; q + 1 < np; q++) qkv_part(q, i);
+            }
+            finish();
+            tick(P::MM_QKV);
+        }
+        qkv_part(np - 1, i);
+
+        if (attn_npu) {
+            test_gap(i - 1);
+            attention(cache);
+            tick(P::ATTN);
+        } else {
+            if (L0 > 0) {
+                for (int q = 0; q < 4; q++) {
+                    bonsai_bfp16::invalidate_bytes(cache, quad[q] * sizeof(bf16), (size_t)L0 * row * sizeof(bf16));
+                }
+            }
+            const int half_heads = (int)d.num_heads / 2;
+            for (int c = 0; c < 2; c++) {
+                const size_t q_off = (size_t)c * half_heads * DH;
+                bonsai_cpu::attention(pf->o_host.data() + q_off, d.DQ, qkv + d.DK + d.DV + q_off, QKV, cache.data() + quad[c],
+                                      cache.data() + quad[2 + c], L, L0, half_heads, (int)d.num_kv_heads / 2, DH, row,
+                                      d.attn_scale);
+            }
+            tick(P::ATTN);
+        }
+
+        o_pack(0);
+        for (int p = 0; p < np; p++) {
+            start(A::MM_O, p, i);
+            tick(P::MM_O);
+            if (p + 1 < np) {
+                o_pack(p + 1);
+            } else {
+                residual(0);
+                norm_pack(0, rms + D);
+            }
+            finish();
+            tick(P::MM_O);
+        }
+        for (int p = 0; p < np; p++) {
+            start(A::MM_UPGATE, p, i);
+            tick(P::MM_UPGATE);
+            if (p + 1 < np) {
+                residual(p + 1);
+                norm_pack(p + 1, rms + D);
+            } else {
+                h_pack(0);
+            }
+            finish();
+            tick(P::MM_UPGATE);
+        }
+        for (int p = 0; p < np; p++) {
+            start(A::MM_DOWN, p, i);
+            tick(P::MM_DOWN);
+            if (p + 1 < np) {
+                h_pack(p + 1);
+            } else {
+                residual(0);
+                if (i + 1 < d.num_hidden_layers) norm_pack(0, rms_weights[i + 1].data());
+            }
+            finish();
+            tick(P::MM_DOWN);
+        }
+    }
+    for (int p = 1; p < np; p++) residual(p);
     set_context_length(L0 + L);
     if (attn_npu) {
         bfp16_chunks = (L0 + L) / bonsai_bfp16::CHUNK_KEYS;

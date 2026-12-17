@@ -33,6 +33,12 @@ struct bonsai_npu::Impl {
     bool prefill_attn_host = false;
     /// @brief rows per NPU prefill piece (BONSAI_PREFILL_PIECE, a multiple of 512)
     int prefill_piece = 2048;
+    /// @brief BONSAI_PF_OVERLAP=0 runs the prefill serially; default (XRT): each piece of at least 1024 rows is
+    ///        split into row parts, and the host works on one part while a matmul runs on another. Off by default
+    ///        in the HRX build (not tested there yet).
+    bool pf_overlap = true;
+    /// @brief BONSAI_PF_PARTS: row parts of the overlapped prefill (2..bonsai_pf_apps::MAX_PARTS)
+    int pf_parts = 2;
     /// @brief BONSAI_PROFILE=1: print the prefill stage times of every call
     bool profile = false;
     /// @brief BONSAI_PF_CHECK=1: each prefill stage against a host reference from the same inputs (slow)
@@ -97,8 +103,12 @@ struct bonsai_npu::Impl {
     void _pf_setup();
     void _pf_open(bool overlay);
     void _pf_probe_overlay();
+    void _pf_build_mm(std::array<npu_app, bonsai_pf_apps::MM_KINDS>& apps, bool overlay, int rows);
+    void _pf_build_attn(bonsai_pf_apps& a, bool overlay, int L, int L0);
     void _pf_build(bonsai_pf_apps& a, bool overlay, int L, int L0);
+    void _pf_build_parts(bonsai_pf_apps& a, bool overlay, const int* rows, int np);
     void _pf_piece(int L, int L0);
+    void _pf_piece_overlap(int L, int L0, int np);
     buffer<bf16> get_logits(const bf16* hidden);
 
     void embed(int id, bf16* out);
