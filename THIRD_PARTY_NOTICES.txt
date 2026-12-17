@@ -1,16 +1,14 @@
 FastFlowLM Third-Party Notices
 ==============================================================================
 
-FastFlowLM (flm) is licensed under the MIT License (LICENSE_RUNTIME.txt).
-The NPU kernel binaries (.xclbin) and prebuilt NPU engine libraries are
-licensed under the FastFlowLM NPU Binary License (LICENSE_BINARY.txt).
+FastFlowLM (flm), including the NPU kernel binaries (.xclbin) and prebuilt NPU
+engine libraries, is licensed under the MIT License.
 
 flm-dev-kit/ (the FastFlowLM developer kit: NPU engine sources, NPU kernel
 designs, the Q4NX converter, the SmolVLA module and aie2p-launchlib) is
-licensed under the MIT License (LICENSE_RUNTIME.txt). The dev kit links the
-prebuilt aiebu libraries in src/lib/xrt/. Files that carry their own SPDX
-license line (for example the mlir-aie-derived files under Apache-2.0 WITH
-LLVM-exception) keep that license.
+licensed under the MIT License. The dev kit links the prebuilt aiebu libraries
+in src/lib/xrt/. Files that carry their own SPDX license line (for example the
+mlir-aie-derived files under Apache-2.0 WITH LLVM-exception) keep that license.
 
 FastFlowLM distributions include, or are built from, the third-party
 components listed below. Each component is licensed by its copyright

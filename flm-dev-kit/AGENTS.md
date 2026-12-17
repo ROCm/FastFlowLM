@@ -283,8 +283,8 @@ in `CATALOG_ALLOW` in `devkit_check.py`.
 - **Copyright header on every new source file**, after any shebang or coding line:
   `// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.` for
   `.cpp/.cc/.h/.hpp`; the same with `#` for `.py/.sh/.mk/Makefile/CMakeLists.txt/.cmake/.yml`;
-  inside `<!-- -->` for `.md/.html`. No year, no SPDX line: AMD code is MIT, see
-  [`../LICENSE_RUNTIME.txt`](../LICENSE_RUNTIME.txt). A copied file keeps its header. Files written
+  inside `<!-- -->` for `.md/.html`. No year, no SPDX line: AMD code is MIT. A copied
+  file keeps its header. Files written
   with an AI assistant add `Portions of this file consist of AI-generated content.` on the next line.
   - Code copied or adapted from mlir-aie/IRON: the AMD notice plus the upstream license line
     `SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception` (`MIT` for `aie_kernel_utils.h`).

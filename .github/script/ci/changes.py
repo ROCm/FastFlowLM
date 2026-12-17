@@ -358,8 +358,8 @@ SWAP_TRAILER = "Devkit-Swap-Run"
 # drift" step warns (test_select.py decides a path both ways).
 
 # Files that are never built, packaged or read by a test. A change made only
-# of these skips the NPU tests. LICENSE_*.txt and THIRD_PARTY_NOTICES.txt are
-# not here: the packages ship them.
+# of these skips the NPU tests. THIRD_PARTY_NOTICES.txt is not here: the
+# packages ship it.
 NON_CODE = re.compile(
     r"^(docs/"
     r"|assets/"                 # README images and the like, at the repo root
@@ -753,7 +753,7 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/script/npu_test/assets/(test_audio\.mp3|test_image2\.jpg)$"
     r"|\.github/script/assets/d3_goldens_flash\.jsonl$"
     r"|src/(home_install\.sh|update_qwen35\.sh|WinSetup\.ps1|CMakeSettings\.json)$"
-    r"|src/inno/(flm\.iss|terms\.txt)$"
+    r"|src/inno/flm\.iss$"
     r"|src/tests/"
     r"|src/test/(?!(" + "|".join(re.escape(d) for d in NPU_TEST_INPUTS) + r")))")
 
@@ -767,8 +767,8 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
 BUILD_ONLY = re.compile(
     r"^(debian/"
     r"|src/wix/"
-    r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
-    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|src/inno/(get_files\.bat|logo\.ico)$"
+    r"|THIRD_PARTY_NOTICES\.txt$"
     r"|\.github/actions/(win-msi|remove-package)/"
     r"|\.github/script/ci/(check_no_copyleft_libs\.sh|msi_smoke\.py)$)")
 
@@ -785,7 +785,7 @@ DEB_INPUTS = re.compile(
     r"|src/CMakeLists\.txt$"
     r"|src/CMakePresets\.json$"
     r"|src/cmake/"
-    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|THIRD_PARTY_NOTICES\.txt$"
     r"|\.github/script/ci/check_no_copyleft_libs\.sh$"
     r"|\.github/workflows/lin-build\.yml$"
     r"|\.github/actions/lin-build/)")
@@ -798,8 +798,8 @@ DEB_INPUTS = re.compile(
 # the nightly, the weekly run, dispatches and a release always do.
 MSI_INPUTS = re.compile(
     r"^(src/wix/"
-    r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
-    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|src/inno/(get_files\.bat|logo\.ico)$"
+    r"|THIRD_PARTY_NOTICES\.txt$"
     r"|\.github/workflows/win-build\.yml$"
     r"|\.github/actions/(win-build|win-msi|sign-msi|remove-package)/"
     r"|\.github/script/ci/(test_)?msi_smoke\.py$)")

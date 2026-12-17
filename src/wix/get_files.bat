@@ -20,8 +20,6 @@ copy "..\model_info.json" "package\model_info.json"
 REM Copy the license texts and third-party license notices from repo root
 echo Copying license files...
 copy "..\..\THIRD_PARTY_NOTICES.txt" "package\THIRD_PARTY_NOTICES.txt"
-copy "..\..\LICENSE_RUNTIME.txt" "package\LICENSE_RUNTIME.txt"
-copy "..\..\LICENSE_BINARY.txt" "package\LICENSE_BINARY.txt"
 
 REM Stage the model-extension SDK from the local build unless CI staged it
 if not exist "package\sdk" (
@@ -33,6 +31,5 @@ if not exist "package\sdk" (
 REM Copy static installer assets
 echo Copying static assets...
 copy "..\inno\logo.ico" "package\logo.ico"
-copy "..\inno\terms.rtf" "package\terms.rtf"
 
 echo Done!

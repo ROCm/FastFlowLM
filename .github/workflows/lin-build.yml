@@ -238,8 +238,6 @@ jobs:
             xclbins/ \
             model_list.json \
             model_info.json \
-            LICENSE_RUNTIME.txt \
-            LICENSE_BINARY.txt \
             THIRD_PARTY_NOTICES.txt
 
           # Confirm the runtime the build selects is bundled.

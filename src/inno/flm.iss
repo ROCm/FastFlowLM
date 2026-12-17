@@ -26,8 +26,6 @@ Compression=lzma
 
 SolidCompression=yes
 
-LicenseFile=terms.txt
-
 ChangesEnvironment=yes
 
 ; Icon configuration to preserve original background
@@ -111,10 +109,8 @@ Source: "logo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "model_list.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "model_info.json"; DestDir: "{app}"; Flags: ignoreversion
 
-; License texts and third-party license notices
+; Third-party license notices
 Source: "THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "LICENSE_RUNTIME.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "LICENSE_BINARY.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 ; xclbins directory - recursively include all files
 Source: "..\xclbins\*"; DestDir: "{app}\xclbins"; Flags: ignoreversion recursesubdirs createallsubdirs

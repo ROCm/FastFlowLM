@@ -157,8 +157,6 @@ jobs:
           Copy-Item -Path .\xclbins -Destination $dist\ -Recurse -Force
           Copy-Item -Path .\model_list.json -Destination $dist\ -Force
           Copy-Item -Path .\model_info.json -Destination $dist\ -Force
-          Copy-Item -Path ..\LICENSE_RUNTIME.txt -Destination $dist\ -Force
-          Copy-Item -Path ..\LICENSE_BINARY.txt -Destination $dist\ -Force
           Copy-Item -Path ..\THIRD_PARTY_NOTICES.txt -Destination $dist\ -Force
 
           if ($env:VARIANT -eq 'HRX') {
