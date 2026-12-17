@@ -89,6 +89,24 @@ angles stay small on long streams. Pushing frames in any chunk size gives the sa
 - Each output element is summed in a fixed order by one thread, so the samples do not depend on the thread count.
 - Internal steps are at most 16 frames, which bounds the scratch memory (~60 MB per stream).
 
+## In the app
+
+- Wrapper `Qwen3TTS` (`src/common/qwen3_tts/`, header `src/include/qwen3_tts/`; the engine header is copied to
+  `src/include/models/qwen3_tts/flm/aie2p/`, keep both copies the same). It tokenizes with the package's
+  `tokenizer.json` through the app's `Tokenizer`, checks the request (voice, language, instructions, sampling) and turns
+  the samples into 16-bit PCM (clamped to [-1, 1], times 32767, rounded to nearest) or a 44-byte-header WAV.
+- The engine gets the app's `npu_xclbin_manager` and `<xclbins>/<xclbin_folder>`; with `--preemption` it gets none, so
+  every part runs on the host (the talker's runlists need the NPU to itself).
+- Frames are capped at `max_rows()` minus the prompt rows (the talker's KV cache); a larger `max_new_tokens` is cut
+  to that, not refused, and the reply says so. `synthesis_options::talker` carries a request's sampling fields (the
+  code predictor keeps `generation_config.json`'s `subtalker_*` values).
+- `flm tts <tag> "<text>"` writes a WAV; `flm serve <tag>` serves the model alone and `--tts <tag>` next to a chat
+  model; `POST /v1/audio/speech` takes OpenAI's fields plus `language`, `seed`, `do_sample`, `temperature`, `top_k`,
+  `top_p`, `repetition_penalty`, `max_new_tokens`. `stream_format: sse` sends each block of samples as a
+  `speech.audio.delta` event (base64 16-bit PCM, 24 kHz mono, whatever `response_format` says), then
+  `speech.audio.done` with the usage (input tokens, frames) and the frame cap.
+- A Base package answers every request with HTTP 400 until the voice-clone path is in the app.
+
 ## Debug switches
 
 `QWEN3_TTS_THREADS=n` sets the host threads (codec decoder, host talker and code predictor; default: half of the

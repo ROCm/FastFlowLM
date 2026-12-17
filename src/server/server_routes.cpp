@@ -370,6 +370,19 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                 rest_handler->handle_openai_audio_transcriptions(request_json, send_response, send_streaming_response, cancellation_token);
         });
 
+    server->register_handler("POST", "/v1/audio/speech",
+        [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+                if (!req.body().empty()) {
+                    request_json = take_request_body(req, session);
+                }
+                rest_handler->handle_openai_audio_speech(request_json, send_response, send_streaming_response, cancellation_token);
+        });
+
     server->register_handler("POST", "/v1/completions",
         [rest_handler](const http::request<http::string_body>& req,
             std::function<void(const json&)> send_response,
