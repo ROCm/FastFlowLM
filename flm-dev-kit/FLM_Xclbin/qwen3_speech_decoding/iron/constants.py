@@ -77,6 +77,7 @@ class ModelArch(IntEnum):
     QWEN3_ASR_1_7B = auto()
     QWEN3_ASR_1_7B_MIX = auto()
     QWEN3_TTS_TALKER = auto()
+    QWEN3_TTS_CP = auto()
 
 ModelArchNames: dict[ModelArch, str] = {
     ModelArch.LLAMA_3_2_1B: "LLAMA_3_2_1B",
@@ -93,4 +94,5 @@ ModelArchNames: dict[ModelArch, str] = {
     ModelArch.QWEN3_ASR_1_7B: "QWEN3_ASR_1_7B",
     ModelArch.QWEN3_ASR_1_7B_MIX: "QWEN3_ASR_1_7B_MIX",
     ModelArch.QWEN3_TTS_TALKER: "QWEN3_TTS_TALKER",
+    ModelArch.QWEN3_TTS_CP: "QWEN3_TTS_CP",
 }

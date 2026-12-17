@@ -63,6 +63,7 @@
 #define QWEN3_ASR_1_7B       10
 #define QWEN3_ASR_1_7B_MIX   11
 #define QWEN3_TTS_TALKER     12
+#define QWEN3_TTS_CP         13
 
 #ifndef MODEL_TYPE
 #define MODEL_TYPE HUNYUAN_DENSE_1_8B
@@ -81,6 +82,7 @@
 #include "../models/qwen3-asr-1.7b.h"
 #include "../models/qwen3-asr-1.7b-mix.h"
 #include "../models/qwen3-tts-talker.h"
+#include "../models/qwen3-tts-cp.h"
 
 // SELF_SEQUENCED_LM_HEAD is opt-in, per model.  Defining it (and, with it,
 // NUM_HIDDEN_LAYERS) makes proj_main.cc and rms_residual.cc run
