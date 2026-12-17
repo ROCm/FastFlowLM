@@ -1104,6 +1104,35 @@ README. `audio_gemm.xclbin` already rounds to nearest and is shared.
 | `prefill.xclbin` | `xclbins-qwen3_speech_prefill_mm` | Peano |
 | `r2t2.switches` | `xclbins-qwen3_speech_switches` | Peano |
 
+### Qwen3-TTS
+
+Both packages (CustomVoice and Base) run on the same kernels, all from the round-to-nearest copies (`qwen3_speech_*`,
+as `qwen3-asr:1.7b`). Talker decode: `layer.xclbin` (`QWEN3_TTS_TALKER`, the `QWEN3_ASR_1_7B_MIX` layer with a
+3072-row Q8_0 codec head). Code predictor: `cp.xclbin` (`QWEN3_TTS_CP`, the Qwen3-0.6B layer in Q8_0 with a 2048-row
+head, 15 heads), in its own hardware context. The prompt prefill's projections run on `prefill.xclbin`, and prompts of
+about 384 rows or more run their attention inside its hardware context through `r2t2.switches`, with the host code of
+`qwen3-asr:1.7b`; the host keeps the norms, RoPE and shorter attention. Without `prefill.xclbin`, or with
+`QWEN3_TTS_CPU_PREFILL=1`, the prompt runs as decode steps. The codec decoder runs on the host. `QWEN3_TTS_TALKER=cpu`
+and `QWEN3_TTS_CP=cpu` run those parts on the host.
+
+#### `qwen3-tts:1.7b-base` → `Qwen3-TTS-12Hz-1.7B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `cp.xclbin` | `xclbins-qwen3_speech_decoding_QWEN3_TTS_CP` | Peano |
+| `layer.xclbin` | `xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER` | Peano |
+| `prefill.xclbin` | `xclbins-qwen3_speech_prefill_mm` | Peano |
+| `r2t2.switches` | `xclbins-qwen3_speech_switches` | Peano |
+
+#### `qwen3-tts:1.7b-customvoice` → `Qwen3-TTS-12Hz-1.7B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `cp.xclbin` | `xclbins-qwen3_speech_decoding_QWEN3_TTS_CP` | Peano |
+| `layer.xclbin` | `xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER` | Peano |
+| `prefill.xclbin` | `xclbins-qwen3_speech_prefill_mm` | Peano |
+| `r2t2.switches` | `xclbins-qwen3_speech_switches` | Peano |
+
 ### Cohere Transcribe 2
 
 #### `cohere-transcribe2:nano` → `Cohere-Transcribe-2.0-Nano-NPU2`

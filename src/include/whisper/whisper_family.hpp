@@ -1,5 +1,5 @@
 /// \file whisper_family.hpp
-/// \brief which catalog families are speech-to-text models
+/// \brief which catalog families are speech models (speech to text, and text to speech)
 #pragma once
 
 #include <string_view>
@@ -27,6 +27,12 @@ inline bool is_qwen3_asr_family(std::string_view family) {
 ///        cohere-transcribe2, parakeet-tdt-v2 and parakeet-tdt-v3
 inline bool is_transcription_only_family(std::string_view family) {
     return is_whisper_family(family) || is_qwen3_asr_family(family) || is_engine_asr_family(family);
+}
+
+/// \brief whether a family is a text-to-speech model (`flm tts`, `flm serve <tag>` or `--tts <tag>`, POST
+///        /v1/audio/speech): qwen3-tts
+inline bool is_tts_family(std::string_view family) {
+    return family == "qwen3-tts";
 }
 
 }  // namespace flm

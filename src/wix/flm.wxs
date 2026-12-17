@@ -232,6 +232,9 @@
       <Component Id="Comp_parakeet_tdt_npu.dll" Guid="*">
         <File Id="File_parakeet_tdt_npu.dll" Source="$(SourceDir)\parakeet_tdt_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_qwen3_tts_npu.dll" Guid="*">
+        <File Id="File_qwen3_tts_npu.dll" Source="$(SourceDir)\qwen3_tts_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_nanbeige_npu.dll" Guid="*">
         <File Id="File_nanbeige_npu.dll" Source="$(SourceDir)\nanbeige_npu.dll" KeyPath="yes" />
       </Component>

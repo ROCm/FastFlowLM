@@ -427,8 +427,13 @@
       "uses": []
     },
     "qwen3_tts_npu": {
-      "families": [],
-      "models": [],
+      "families": [
+        "qwen3-tts"
+      ],
+      "models": [
+        "qwen3-tts:1.7b-base",
+        "qwen3-tts:1.7b-customvoice"
+      ],
       "uses": [
         "qwen3_asr_npu"
       ]

@@ -284,6 +284,7 @@ class model_list {
             bool thinking = false;     ///< can reason before it answers
             bool embedding = false;    ///< returns embeddings
             bool rerank = false;       ///< scores documents against a query
+            bool tts = false;          ///< turns text into speech (POST /v1/audio/speech)
             long long context_length = 0;   ///< tokens; 0 when the entry names none
 
             /// \brief the capabilities in Ollama's words, completion first
@@ -296,6 +297,7 @@ class model_list {
                 if (thinking) out.push_back("thinking");
                 if (embedding) out.push_back("embedding");
                 if (rerank) out.push_back("rerank");
+                if (tts) out.push_back("tts");
                 return out;
             }
         };
@@ -336,6 +338,10 @@ class model_list {
             }
             if (flm::is_transcription_only_family(family)) {
                 record.audio = true;
+                return record;
+            }
+            if (flm::is_tts_family(family)) {
+                record.tts = true;
                 return record;
             }
             if (family == "d3" || family == "d1") return record;   // decision models answer /v1/systemone only
@@ -834,7 +840,8 @@ class model_list {
             const auto details = model_info.find("details");
             const bool has_family = details != model_info.end() && details->is_object() &&
                                     details->contains("family") && details->at("family").is_string();
-            if (has_family && flm::is_transcription_only_family(details->at("family").get<std::string>())) {
+            const std::string family = has_family ? details->at("family").get<std::string>() : std::string();
+            if (flm::is_transcription_only_family(family) || flm::is_tts_family(family)) {
                 this->audio_models_left_out_.insert(tag);
                 this->audio_models_left_out_.insert(model_type);
                 return true;
