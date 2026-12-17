@@ -303,8 +303,8 @@
                 "url": "https://huggingface.co/FastFlowLM/Flint-v1.1-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Flint-v1.1-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Flint-v1.1-NPU2",
-                "modified_at": "2026-12-16T00:00:00Z",
-                "size": 0,
+                "modified_at": "2026-12-17T00:00:00Z",
+                "size": 23633383863,
                 "flm_min_version": "1.0.17",
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
@@ -329,7 +329,7 @@
                     "reasoning",
                     "tool-calling"
                 ],
-                "footprint": 0
+                "footprint": 28.0
             }
         },
         "inkling-2": {
