@@ -1,7 +1,8 @@
 /// \file test_async_console.cpp
 /// \brief async_console.hpp: lines from many threads arrive whole and in each thread's order, a
-///        thread that logs does not wait for a sink nobody reads, and a Console gives std::cout its
-///        own buffer back. No NPU needed.
+///        thread that logs does not wait for a sink nobody reads until 16 MiB are queued, text a
+///        thread logs after its own buffers are gone still arrives, and a Console gives std::cout
+///        its own buffer back. No NPU needed.
 #include "utils/async_console.hpp"
 
 #include <atomic>
@@ -110,6 +111,56 @@ void logger_does_not_wait_for_the_sink() {
     flm_close(fds[0]);
 }
 
+// Past the queue's byte limit a logging thread waits for the writer; once the pipe is read it finishes.
+void logger_waits_past_the_queue_limit() {
+    int fds[2];
+    CHECK(flm_pipe(fds) == 0);
+    std::FILE* sink = flm_fdopen(fds[1], "wb");
+    Buffer buffer(sink, 0);
+    std::ostream os(&buffer);
+    const std::string line = std::string((1 << 16) - 1, 'z') + "\n";
+    const size_t lines = 2 * Writer::kMaxQueuedBytes / line.size();
+    std::atomic<bool> done{false};
+    std::thread logger([&] {
+        for (size_t i = 0; i < lines; ++i) os << line << std::flush;
+        done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    CHECK(!done.load());
+    size_t total = 0;
+    std::thread reader([&] {
+        static char chunk[1 << 16];
+        for (int n; total < line.size() * lines && (n = flm_read(fds[0], chunk, sizeof(chunk))) > 0;) total += n;
+    });
+    logger.join();
+    Writer::instance().drain();
+    reader.join();
+    CHECK(total == line.size() * lines);
+    std::fclose(sink);
+    flm_close(fds[0]);
+}
+
+// A thread_local that logs from its destructor, after the thread's own text buffer is destroyed.
+std::ostream* late_os = nullptr;
+struct LateLogger {
+    ~LateLogger() { *late_os << "late line" << std::endl; }
+};
+
+void text_after_the_thread_buffer_is_gone_still_arrives() {
+    std::FILE* sink = std::tmpfile();
+    Buffer buffer(sink, 0);
+    std::ostream os(&buffer);
+    late_os = &os;
+    std::thread([&] {
+        thread_local LateLogger late;  // constructed first, so destroyed after the text buffer
+        (void)&late;
+        os << "early line" << std::endl;
+    }).join();
+    Writer::instance().drain();
+    CHECK(read_all(sink) == "early line\nlate line\n");
+    std::fclose(sink);
+}
+
 void console_restores_cout() {
     std::streambuf* before = std::cout.rdbuf();
     {
@@ -124,6 +175,8 @@ void console_restores_cout() {
 int main() {
     lines_whole_and_in_order();
     logger_does_not_wait_for_the_sink();
+    logger_waits_past_the_queue_limit();
+    text_after_the_thread_buffer_is_gone_still_arrives();
     console_restores_cout();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);

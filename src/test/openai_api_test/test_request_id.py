@@ -233,6 +233,7 @@ def check_records(log, offset, attempts):
         actual = Counter(line for line in log_since(log, offset).splitlines() if marker in line)
         if not expected - actual or time.monotonic() > deadline:
             break
+        time.sleep(0.05)
     expect(actual == expected, f'correlation log mismatch: extra {actual - expected}; missing {expected - actual}')
 
 

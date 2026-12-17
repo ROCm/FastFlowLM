@@ -4,12 +4,17 @@
 ///       std::endl flushes it: the thread that logs waits for the write. `flm serve` installs a
 ///       Console, after which std::cout and std::cerr hand each flushed string to one writer thread
 ///       that writes them, in order, to the C streams. A thread's text stays whole up to its flush.
-///       Text written straight to the C streams (std::fprintf) is not queued. At exit the writer
-///       writes what is queued and stops; later text is written on the caller's thread.
+///       Text written straight to the C streams (std::fprintf) is not queued. At a normal exit
+///       (return from main, std::exit) the writer writes what is queued and stops; later text is
+///       written on the caller's thread. `flm serve` is stopped by Ctrl+C, a console close or a
+///       signal, which end the process without that step: lines still queued then, and text a
+///       thread has not flushed, are lost. Past 16 MiB queued (a stdout nobody reads), a thread
+///       that flushes waits for the writer, as every flush waited for the stream before.
 #pragma once
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -35,11 +40,16 @@ public:
         return *writer;
     }
 
+    /// queued bytes past which a caller waits for the writer, as it waited for the stream before
+    static constexpr size_t kMaxQueuedBytes = size_t{16} << 20;
+
     /// queue `text` for `out`
     void push(std::FILE* out, std::string text) {
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
+            room_.wait(lock, [this] { return queued_bytes_ < kMaxQueuedBytes || stopped_; });
             if (!stopped_) {
+                queued_bytes_ += text.size();
                 queue_.emplace_back(out, std::move(text));
                 wake_.notify_one();
                 return;
@@ -62,6 +72,7 @@ public:
             if (stopped_) return;
             stopped_ = true;
             wake_.notify_one();
+            room_.notify_all();
         }
         if (thread_.joinable()) thread_.join();
     }
@@ -77,6 +88,8 @@ private:
             wake_.wait(lock, [this] { return !queue_.empty() || stopped_; });
             if (queue_.empty()) break;
             batch.swap(queue_);
+            queued_bytes_ = 0;
+            room_.notify_all();
             writing_ = true;
             lock.unlock();
             for (auto& [out, text] : batch) {
@@ -94,8 +107,9 @@ private:
     }
 
     std::mutex mutex_;
-    std::condition_variable wake_, idle_;
+    std::condition_variable wake_, idle_, room_;
     std::vector<std::pair<std::FILE*, std::string>> queue_;
+    size_t queued_bytes_ = 0;
     bool writing_ = false;
     bool stopped_ = false;
     std::thread thread_;
@@ -109,18 +123,22 @@ public:
 
 protected:
     int_type overflow(int_type ch) override {
-        if (!traits_type::eq_int_type(ch, traits_type::eof())) pending().push_back(traits_type::to_char_type(ch));
-        return traits_type::not_eof(ch);
+        if (traits_type::eq_int_type(ch, traits_type::eof())) return traits_type::not_eof(ch);
+        const char c = traits_type::to_char_type(ch);
+        if (std::string* text = pending()) text->push_back(c);
+        else Writer::instance().push(out_, std::string(1, c));
+        return ch;
     }
 
     std::streamsize xsputn(const char* s, std::streamsize n) override {
-        pending().append(s, static_cast<size_t>(n));
+        if (std::string* text = pending()) text->append(s, static_cast<size_t>(n));
+        else Writer::instance().push(out_, std::string(s, static_cast<size_t>(n)));
         return n;
     }
 
     int sync() override {
-        std::string& text = pending();
-        if (!text.empty()) Writer::instance().push(out_, std::exchange(text, {}));
+        std::string* text = pending();
+        if (text && !text->empty()) Writer::instance().push(out_, std::exchange(*text, {}));
         return 0;
     }
 
@@ -132,13 +150,24 @@ private:
         ~Pending() {
             for (int i = 0; i < 2; ++i)
                 if (!text[i].empty()) Writer::instance().push(out[i], std::move(text[i]));
+            gone() = true;
         }
     };
 
-    std::string& pending() {
+    /// set once this thread's Pending is destroyed (std::exit runs thread_local destructors before
+    /// static destructors and atexit handlers that may still log); a bool has no destructor of its
+    /// own, so it stays readable
+    static bool& gone() {
+        thread_local bool g = false;
+        return g;
+    }
+
+    /// this thread's unflushed text, or nullptr once it is gone: the caller then queues directly
+    std::string* pending() {
+        if (gone()) return nullptr;
         thread_local Pending p;
         p.out[slot_] = out_;
-        return p.text[slot_];
+        return &p.text[slot_];
     }
 
     std::FILE* out_;
