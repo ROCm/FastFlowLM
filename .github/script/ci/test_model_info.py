@@ -88,14 +88,16 @@ class ModelInfo(unittest.TestCase):
                          "remove them with their entry: " + ", ".join(unused))
 
     def test_every_catalog_that_reads_it_is_here(self):
-        """A catalog under src/ whose entries name a model_info_key reads this
-        file's records: without it in CATALOGS, its downloads go unchecked."""
+        """A catalog under src/ whose entries name a model_info_key (or their
+        preferred_source does) reads this file's records: without it in
+        CATALOGS, its downloads go unchecked."""
         readers = []
         for path in sorted((REPO / "src").rglob("*.json")):
             rel = path.relative_to(REPO).as_posix()
             text = path.read_text(encoding="utf-8", errors="replace")
             if rel not in CATALOGS and '"model_info_key"' in text and any(
-                    "model_info_key" in entry for entry in changes.load_catalog(text).values()):
+                    "model_info_key" in view for entry in changes.load_catalog(text).values()
+                    for view in changes.download_views(entry)):
                 readers.append(rel)
         self.assertFalse(readers, "catalogs whose entries name a model_info_key, missing from CATALOGS: "
                          + ", ".join(readers))
