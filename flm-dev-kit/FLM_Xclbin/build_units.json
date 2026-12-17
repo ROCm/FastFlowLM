@@ -1394,7 +1394,8 @@
         "NANBEIGE_3B",
         "HUNYUAN_DENSE_1_8B",
         "QWEN3_ASR_1_7B",
-        "QWEN3_ASR_1_7B_MIX"
+        "QWEN3_ASR_1_7B_MIX",
+        "QWEN3_TTS_TALKER"
       ],
       "artifacts": [
         "xclbins-generic_decoding_layer_LLAMA_3_2_1B",
@@ -1408,7 +1409,8 @@
         "xclbins-generic_decoding_layer_NANBEIGE_3B",
         "xclbins-generic_decoding_layer_HUNYUAN_DENSE_1_8B",
         "xclbins-generic_decoding_layer_QWEN3_ASR_1_7B",
-        "xclbins-generic_decoding_layer_QWEN3_ASR_1_7B_MIX"
+        "xclbins-generic_decoding_layer_QWEN3_ASR_1_7B_MIX",
+        "xclbins-generic_decoding_layer_QWEN3_TTS_TALKER"
       ]
     },
     "generic_prefill_attention/attention_DH_128_GQA_1_2": {
