@@ -1,4 +1,5 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
 
 #ifndef __SWEEP_NEXT_EDIT_CPU_FUNCTIONS_HPP__
 #define __SWEEP_NEXT_EDIT_CPU_FUNCTIONS_HPP__

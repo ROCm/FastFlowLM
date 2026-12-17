@@ -1,4 +1,5 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
 
 cmake_minimum_required(VERSION 3.22)
 project(sweep_next_edit_npu VERSION 1.0.0 LANGUAGES CXX)

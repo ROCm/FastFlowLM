@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
 # Copyright (C) 2024, Advanced Micro Devices, Inc.
+# Portions of this file consist of AI-generated content.
 # Modified by Alfred
 
 include makefiles/common.mk

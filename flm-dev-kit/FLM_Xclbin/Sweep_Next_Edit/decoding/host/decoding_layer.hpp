@@ -1,4 +1,5 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
 
 #ifndef __DECODING_LAYER_HPP__
 #define __DECODING_LAYER_HPP__
