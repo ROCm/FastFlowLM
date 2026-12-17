@@ -621,6 +621,7 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
     this->prefix_cache_mb = args.prefix_cache_mb;
     this->prefix_slots = args.prefix_slots;
     this->prefix_min_gain = args.prefix_min_gain;
+    this->prefix_min_boundary = args.prefix_min_boundary;
     this->raw_rgb8_limits.allow_path_dir = args.raw_path_dir;
     if (!args.raw_path_dir.empty()) {
         std::error_code raw_dir_ec;
@@ -793,6 +794,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             .prefix_slots = prefix_slots,
             .prefix_cache_mb = prefix_cache_mb,
             .prefix_min_gain = prefix_min_gain,
+            .prefix_min_boundary = prefix_min_boundary,
             .prefill_chunk_len_arg = prefill_chunk_len_arg,
         };
         std::uint64_t peak = 0;
@@ -829,7 +831,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             auto engine = registry.create(plan.family, device, provider);
             engine->set_server_mode(true);
             engine->configure_parameter("img_pre_resize", img_pre_resize);
-            engine->set_prefix_limits(prefix_cache_mb, prefix_slots, prefix_min_gain);
+            engine->set_prefix_limits(prefix_cache_mb, prefix_slots, prefix_min_gain, prefix_min_boundary);
             const auto start = std::chrono::steady_clock::now();
             engine->load_model(path, plan.info, ctx_length, preemption, plan.selection.backend);
             report_load_time(start);

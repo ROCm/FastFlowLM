@@ -823,6 +823,18 @@
         "sliding_attn.xclbin": "xclbins-Embedding_Gemma_gemma_embed_attention_sliding_non_causal_mask"
       }
     },
+    "embed-gemma2:740m": {
+      "folder": "EmbeddingGemma-2-NPU2",
+      "kernels": {
+        "attn_global.xclbin": "xclbins-Embedding_Gemma2_attention_global_mqa",
+        "attn_sliding.xclbin": "xclbins-Embedding_Gemma2_attention_sliding_chunked",
+        "eg2.switches": "xclbins-Embedding_Gemma2_eg2_switches",
+        "mm.xclbin": "xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU",
+        "vision_attn.xclbin": "xclbins-Embedding_Gemma2_attention_vision",
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM",
+        "vision_mm_high_precision.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH"
+      }
+    },
     "d3:lite": {
       "folder": "D3-Lite-NPU2",
       "kernels": {

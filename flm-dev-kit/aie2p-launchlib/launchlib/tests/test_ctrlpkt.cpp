@@ -163,11 +163,12 @@ int main(int argc, char **argv) {
   std::vector<Config> configs = {reset(), cold(a), warm(a, b), warm(b, a), rerun(a)};
   if (same_floorplan)
     configs.push_back(warm(a, b, {.program_only = true}));
-  for (int bits = 0; bits < 8; ++bits) {
+  for (int bits = 0; bits < 16; ++bits) {
     ConfigList list{pkg, Transport::ctrlpkt, configs};
     list.ctrlpkt.memtile_data = bits & 1;
     list.ctrlpkt.starts_by_packet = bits & 2;
     list.ctrlpkt.rewrite_lanes = bits & 4;
+    list.ctrlpkt.lean_reset = bits & 8;
     Result r;
     try {
       r = build(list, seqs);
@@ -208,7 +209,8 @@ int main(int argc, char **argv) {
     CHECK(back.transport == Transport::ctrlpkt);
     CHECK(back.ctrlpkt.memtile_data == list.ctrlpkt.memtile_data &&
           back.ctrlpkt.starts_by_packet == list.ctrlpkt.starts_by_packet &&
-          back.ctrlpkt.rewrite_lanes == list.ctrlpkt.rewrite_lanes && !back.ctrlpkt.check);
+          back.ctrlpkt.rewrite_lanes == list.ctrlpkt.rewrite_lanes &&
+          back.ctrlpkt.lean_reset == list.ctrlpkt.lean_reset && !back.ctrlpkt.check);
   }
   CHECK(throws([] { transport_from_name("dma"); }));
   CHECK(throws([&] {

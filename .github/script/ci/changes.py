@@ -9,7 +9,9 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              never built or packaged, or used by no Build and Test job
              (OUTSIDE_BUILD_AND_TEST: workflows, actions and script/ci files
              outside build_and_test_closure, scan configs, the CI unit tests, the src/test programs cpu-tests.yml runs or no CI
-             builds, developer scripts), so no NPU runner is reserved for it.
+             builds, developer scripts), or a src/model_info.json change to
+             records no catalog entry downloads (inert_model_info), so no
+             NPU runner is reserved for it.
              A package or installer input no test observes (BUILD_ONLY)
              builds the packages with suites "none" and no HIPEP
   families   comma-separated model families (details.family in
@@ -66,7 +68,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
   hipep_models
              comma-separated oga-hipep entries (model ids) with weights no
              runner has yet: entries the change adds, whose download fields
-             (DOWNLOAD_FIELDS) or model_info.json hashes it changes, that it
+             (DOWNLOAD_FIELDS) or downloaded files' model_info.json records
+             (download_records) it changes, that it
              moves onto the oga-hipep backend, or that it edits and that have
              no family to stand for them. Test Windows HIPEP requires
              them, as the NPU jobs do new_models: downloaded whatever their
@@ -976,6 +979,7 @@ ENGINES = {
     ("sweep_next_edit",):                    ("sweep-next-edit",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
+    ("embedding_gemma2",):                   ("embed-gemma2",),
     ("d3",):                                 ("d3",),
     ("whisper",):                            ("whisper-v3", "whisper"),
     # r2t2 (Confucius4-R2T2) runs on the qwen3_asr engine; qwen3_asr_stream is
@@ -1049,8 +1053,12 @@ SUBSYSTEMS = (
     ("whisper engine", r"src/(common|include)/whisper/", ("whisper-v3", "whisper")),
     ("cohere_asr frontend", r"src/(common|include)/cohere_asr/", ("cohere-transcribe2",)),
     ("parakeet_tdt frontend", r"src/(common|include)/parakeet_tdt/", ("parakeet-tdt-v2", "parakeet-tdt-v3")),
+    # each embedding frontend serves its own family (first match wins: before the shared embedding code)
+    ("embed-gemma frontend", r"src/(common|include)/AutoEmbeddingModel/modeling_gemma_embedding\.", ("embed-gemma",)),
+    ("embed-gemma2 frontend", r"src/(common|include)/AutoEmbeddingModel/modeling_embedding_gemma2\.",
+     ("embed-gemma2",)),
     ("embedding engine", r"src/(common|include)/AutoEmbeddingModel/|src/include/embedding_model\.hpp$",
-     ("embed-gemma",)),
+     ("embed-gemma", "embed-gemma2")),
     # d1's own contracts and models, d1o (d1-omni:600m) included (first match wins: before the shared decision code)
     ("d1 decision engine", r"src/(common|include)/(decision|AutoDecisionModel)/d1o?_"
      r"|src/include/models/d1/|src/test/d1_contract/", ("d1",)),
@@ -1337,7 +1345,7 @@ LABEL_SUITES = (("decision", "decision"), ("reranking", "rerank"), ("embeddings"
 # The same for the known families of such models, for an entry with no label
 # or a family the given catalog does not list (a removed one, or no catalog at
 # hand).
-NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding",
+NON_CHAT_FAMILY_SUITES = {"d3": "decision", "d1": "decision", "embed-gemma": "embedding", "embed-gemma2": "embedding",
                           "whisper-v3": "asr", "whisper": "asr", "r2t2": "asr",
                           "cohere-transcribe2": "asr", "parakeet-tdt-v2": "asr", "parakeet-tdt-v3": "asr",
                           "qwen3-reranker": "rerank"}
@@ -1546,13 +1554,14 @@ def binary_files(files: list[str], repo: Path = REPO_ROOT) -> list[str]:
 
 def add_binary(d: "Decision", files: list[str], repo: Optional[Path] = None) -> None:
     """d.binary for changed files, with its reason (decide; ci_select.py
-    calls it too)."""
-    d.binary = binary_files(files, repo or REPO_ROOT)
+    calls it too). A file whose change reaches no package's behaviour
+    (d.inert) is not one: its packages behave as main's."""
+    d.binary = [f for f in binary_files(files, repo or REPO_ROOT) if f not in d.inert]
     if d.binary:
         d.reasons.append(f"{d.binary[0]}: a product package is built from it -> the run builds its own")
     else:
-        d.reasons.append("no changed file is a build input (NO_BINARY, CI outside build_closure): "
-                         "a pull request may test main's packages")
+        d.reasons.append("no changed file is a build input (NO_BINARY, CI outside build_closure, "
+                         "a model_info.json change no download reads): a pull request may test main's packages")
 
 
 def is_non_code(path: str) -> bool:
@@ -1668,6 +1677,10 @@ class Decision:
     bench_ci: list = field(default_factory=list)
     # Changed files no Build and Test job uses (OUTSIDE_BUILD_AND_TEST).
     outside: list = field(default_factory=list)
+    # Changed files whose change no package reads: src/model_info.json when
+    # only records of files no catalog entry downloads changed
+    # (inert_model_info). Nothing is built or tested for them.
+    inert: list = field(default_factory=list)
     # Changed package and installer files no test observes (BUILD_ONLY).
     build_only: list = field(default_factory=list)
     # A pull request builds the Ubuntu 24.04 .debs (deb, DEB_INPUTS).
@@ -1947,6 +1960,9 @@ class Decision:
             if self.outside:
                 return ("files Build and Test does not use (other workflows, CPU tests, scan configs, "
                         "developer scripts): NPU tests, HIPEP and dev-kit jobs skipped")
+            if self.inert:
+                return ("src/model_info.json records no download reads, or documentation: "
+                        "NPU tests skipped" + devkit)
             return "documentation only: NPU tests skipped" + devkit
         return self._product_summary() + devkit
 
@@ -2150,12 +2166,41 @@ def catalog_fields_diff(base_text: str, head_text: str) -> list[str]:
     return sorted(k for k in base.keys() | head.keys() if k != "models" and base.get(k) != head.get(k))
 
 
-def model_info_diff(base_text: Optional[str], head_text: Optional[str],
-                    catalogs: Iterable[dict[str, dict]]) -> Optional[tuple[set, list, list]]:
-    """Families with an NPU entry whose model_info.json entry changed, the GPU
-    entries whose one did, and every catalog id whose one did (new file
-    hashes: weights no runner has). Keys are model ids or a catalog entry's
-    model_info_key."""
+def download_records(records, files) -> Optional[list]:
+    """The records flm reads of one model_info.json record set, for an entry
+    that downloads files: those of its files, in order. flm pull looks up the
+    first record of each name in the entry's files and reads no other
+    (model_downloader.cpp find_file_record), so a record of any other file
+    (a model card's README.md, LICENSE, .gitattributes) changes nothing it
+    does. None when that cannot be told: the set is not a list of records
+    with a path each (the lookup fails on such a record before it reaches
+    its file's), or files is not a list."""
+    if not isinstance(records, list) or not isinstance(files, list):
+        return None
+    if not all(isinstance(r, dict) and isinstance(r.get("path"), str) for r in records):
+        return None
+    names = {f for f in files if isinstance(f, str)}
+    return [r for r in records if r["path"] in names]
+
+
+def download_views(entry: dict) -> list[dict]:
+    """The ways flm pull can read a catalog entry's downloads: the entry, and
+    the entry with its preferred_source applied (a JSON merge patch with its
+    own url, files and model_info_key, which a pull tries first)."""
+    views = [entry]
+    if isinstance(entry.get("preferred_source"), dict):
+        views.append({**entry, **entry["preferred_source"]})
+    return views
+
+
+def model_info_changes(base_text: Optional[str], head_text: Optional[str],
+                       catalogs: Iterable[dict[str, dict]]) -> Optional[tuple[dict, set]]:
+    """(hits, unused) between two model_info.json texts: the catalog entries
+    (id -> its entries in catalogs) for which a record set they use changed
+    in the records of the files they download (download_records, in each of
+    their download_views), and the changed record sets no entry uses. Keys
+    are model ids or a catalog entry's model_info_key. None when either text
+    is not a JSON object."""
     try:
         base = json.loads(base_text) if base_text else {}
         head = json.loads(head_text) if head_text else {}
@@ -2164,15 +2209,63 @@ def model_info_diff(base_text: Optional[str], head_text: Optional[str],
     if not isinstance(base, dict) or not isinstance(head, dict):
         return None
     keys = {k for k in set(base) | set(head) if base.get(k) != head.get(k)}
+
+    def changed(key: str, files) -> bool:
+        old, new = download_records(base.get(key), files), download_records(head.get(key), files)
+        return old is None or new is None or old != new
+
     hits: dict[str, list] = {}
+    used = set()
     for catalog in catalogs:
         for mid, entry in catalog.items():
-            if mid in keys or entry.get("model_info_key") in keys:
+            reads = [(key, view.get("files")) for view in download_views(entry)
+                     for key in {mid, view.get("model_info_key")} & keys]
+            used |= {key for key, _ in reads}
+            if any(changed(key, files) for key, files in reads):
                 hits.setdefault(mid, []).append(entry)
+    return hits, keys - used
+
+
+def model_info_diff(base_text: Optional[str], head_text: Optional[str],
+                    catalogs: Iterable[dict[str, dict]]) -> Optional[tuple[set, list, list]]:
+    """Families with an NPU entry whose downloaded files' model_info.json
+    records changed (model_info_changes), the GPU entries whose ones did, and
+    every catalog id whose ones did (new file hashes: weights no runner has).
+    Keys are model ids or a catalog entry's model_info_key."""
+    changed = model_info_changes(base_text, head_text, catalogs)
+    if changed is None:
+        return None
     fams, gpu = set(), []
-    for mid, entries in sorted(hits.items()):
+    for mid, entries in sorted(changed[0].items()):
         split_entry(mid, entries, fams, gpu)
-    return fams - {""}, gpu, sorted(hits)
+    return fams - {""}, gpu, sorted(changed[0])
+
+
+def inert_model_info(git: Optional[Git], head_catalog_text: Optional[str]) -> bool:
+    """Whether a change to src/model_info.json reaches no download: every
+    record set it changes is one a catalog entry uses, and in none did the
+    records of that entry's files change (model_info_changes). flm reads no
+    other record, so a package behaves the same with either version: nothing
+    is built or tested for the change. False without git or the head
+    catalog, or when either side cannot be read."""
+    if git is None or not head_catalog_text:
+        return False
+    changed = model_info_changes(git.show("base", MODEL_INFO), git.show("head", MODEL_INFO),
+                                 [load_catalog(git.show("base", MODEL_LIST)), load_catalog(head_catalog_text)])
+    return changed is not None and not changed[0] and not changed[1]
+
+
+def drop_inert_model_info(d: Decision, files: list[str], git: Optional[Git],
+                          head_catalog_text: Optional[str]) -> list[str]:
+    """files without src/model_info.json when its change reaches no download
+    (inert_model_info), which d then records (inert, and why); _decide and
+    ci_select.py's call it before they classify the rest."""
+    if MODEL_INFO not in files or not inert_model_info(git, head_catalog_text):
+        return files
+    d.inert = [MODEL_INFO]
+    d.reasons.append(f"{MODEL_INFO}: only records of files no catalog entry downloads changed "
+                     "(flm reads none of them): nothing built or tested for it")
+    return [f for f in files if f != MODEL_INFO]
 
 
 def add_catalog_change(d: Decision, path: str, fams: set, gpu: list,
@@ -2532,6 +2625,13 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
             d.suites = set()
             d.reasons.append("bench CI only: product builds, NPU tests and dev-kit jobs skipped")
             return d
+
+    files = drop_inert_model_info(d, files, git, head_catalog_text)
+    if d.inert and not [f for f in files if not is_non_code(f)]:
+        d.run_tests = False
+        d.suites = set()
+        d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
+        return d
 
     root = repo or REPO_ROOT
     gone = frozenset(f.rsplit("/", 1)[1] for f in files

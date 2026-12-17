@@ -1038,7 +1038,7 @@ void test_every_shipped_entry_has_a_capability_record() {
                 }
             }
 
-            if (kind == "embed-gemma") {
+            if (kind == "embed-gemma" || entry.value("model_kind", "") == "embedding") {
                 TEST_REQUIRE(record.embedding && !record.completion);
                 TEST_REQUIRE(words == std::vector<std::string>{"embedding"});
                 continue;
