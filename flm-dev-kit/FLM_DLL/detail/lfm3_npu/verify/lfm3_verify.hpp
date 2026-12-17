@@ -46,7 +46,7 @@ private:
     flm_rt::run run_;
 };
 
-struct saved_state : hybrid_engine_state {
+struct FLM_ENGINE_LOCAL saved_state : hybrid_engine_state {
     using hybrid_engine_state::hybrid_engine_state;
     std::vector<uint16_t> taps;    ///< rows [kv_from, context_length) when the target history was captured
 

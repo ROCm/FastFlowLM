@@ -32,7 +32,7 @@
 
 /// A saved text context: what hybrid_engine_state holds (delta-net blobs in `state`, attention K/V rows in `kv_k` / `kv_v`,
 /// the lengths and the rope position) plus what only this engine keeps.
-class qwen38_engine_state : public hybrid_engine_state {
+class FLM_ENGINE_LOCAL qwen38_engine_state : public hybrid_engine_state {
 public:
     using hybrid_engine_state::hybrid_engine_state;
     std::vector<int>   ids;        ///< committed_ids: the ids that have K/V rows, size() == context_length

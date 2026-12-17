@@ -19,7 +19,17 @@
 #include "buffer.hpp"
 #include "typedef.hpp"
 
-class hybrid_engine_state {
+/// \brief keeps a class's vtable and typeinfo inside the engine library that compiled it
+/// \note Every engine library has its own copy of a state class with inline virtuals. Exported, the copies are one
+///       symbol in the process (flm links all engine libraries), and a library built from an older header (fewer
+///       virtuals) would hand its vtable to the others.
+#if defined(__GNUC__)
+#define FLM_ENGINE_LOCAL __attribute__((visibility("hidden")))
+#else
+#define FLM_ENGINE_LOCAL
+#endif
+
+class FLM_ENGINE_LOCAL hybrid_engine_state {
 public:
     /// \param fixed_bytes host bytes of the recurrent state, summed over the linear layers
     /// \param row_bytes   host bytes of one saved K/V row, summed over the attention layers (K and V)
