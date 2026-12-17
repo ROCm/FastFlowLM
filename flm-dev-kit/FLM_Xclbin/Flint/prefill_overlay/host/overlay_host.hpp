@@ -393,8 +393,9 @@ inline void gen_attn_run(npu_sequence* seq, int& configured, const uint32_t L_be
     for (int head = 0; head < Heads / num_cu; head++) {
         for (int round = 0; round < Q_chunks; round++) {
             int Lq_current = L_begin + round * data_per_round;
-            // what the kernel reads: from the first key a row of the round sees, whole blocks
-            int kv_begin = std::max(Lq_current - using_window_size + 1, 0);
+            // what the kernel reads: whole blocks from the 128 boundary at or before the
+            // first key a row of the round sees
+            int kv_begin = std::max(Lq_current - using_window_size + 1, 0) / data_per_round * data_per_round;
             int kv_length = (Lq_current + 2 * data_per_round - 1 - kv_begin) / data_per_round * data_per_round;
             int bd_offset = (round % 2) * 8;
             for (int cu = 0; cu < num_cu; cu++) {

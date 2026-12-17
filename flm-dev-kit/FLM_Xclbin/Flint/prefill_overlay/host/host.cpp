@@ -428,6 +428,65 @@ int main(int argc, char** argv) {
         pass &= run_at(*at_sw, "attn (switch from dq m 16)");
         pass &= run_dq(*down_from_attn, 2, LMAX, "dq down (switch from attn)");
         pass &= run_at(*at_sw, "attn (switch from dq m 128)");
+        // a resumed prompt: a chunk off a 128 boundary gives the rows the whole run gave, bit for
+        // bit (the full switch after it puts the array back on dq for the soak)
+        // (with --attn-l 2048 the window starts past key 0 for all three)
+        const std::pair<int, int> resumes[] = {{AL / 2 + 37, 256}, {AL / 2 + 161, 128}, {AL - 348, 128}};
+        for (const auto& [R, RL] : resumes) {
+            if (R + RL + 128 > AL) continue;
+            buffer<bf16> r_q = first.create_bo_buffer<bf16>((size_t)RL * DQ);
+            r_q.copy_from(q_host.data() + (size_t)R * DQ, (size_t)RL * DQ);
+            r_q.sync_to_device();
+            int from = overlay::OP_ATTN;   // after the attention run above
+            for (int swa = 1; swa >= 0; swa--) {
+                npu_app app = ovl_mgr->create_app();
+                overlay::gen_attn_run(app.seq(), from, R, RL, MAX_L, AW, 16, DH, HEADS, KV_HEADS, PER_COL, KV_CACHE_SIZE,
+                                      swa, sinks.data());
+                o_o.memset((bf16)-1.0f);
+                o_o.sync_to_device();
+                ert_cmd_state st = app(o_o, r_q, o_kv);
+                o_o.sync_from_device();
+                const size_t diff = rows_differing(o_o.data(), attn_first[swa].data() + (size_t)R * DQ, RL, DQ);
+                const bool ok = st == ERT_CMD_STATE_COMPLETED && diff == 0;
+                std::cout << "[check] " << std::left << std::setw(44)
+                          << ("attn resumed at " + std::to_string(R) + (swa ? " w " + std::to_string(AW) : " causal"))
+                          << " rows " << RL << ", rows != whole run " << diff << (ok ? "  OK" : "  FAIL") << std::endl;
+                pass &= ok;
+            }
+        }
+        // a prompt (a chunk, a cached prefix) that ends inside an 8-key group: the keys and
+        // queries after its end are zero here and real in the whole run, and no row before the
+        // end may see the difference (ends 2 and 9 past a 16-key block: both row halves)
+        for (const int n : {93, 100}) {
+            const int R = AL / 2 + 37, RL = 128, E = R + n;
+            if (R + RL + 128 > AL) continue;
+            buffer<bf16> e_kv = first.create_bo_buffer<bf16>(KV_CACHE_SIZE);
+            e_kv.copy_from(kv_host.data(), kv_host.size());
+            for (int c = 0; c < 4; c++)   // [K col0][K col1][V col0][V col1]
+                std::fill(e_kv.data() + ((size_t)c * MAX_L + E) * PER_COL * DH,
+                          e_kv.data() + (size_t)(c + 1) * MAX_L * PER_COL * DH, (bf16)0.0f);
+            e_kv.sync_to_device();
+            buffer<bf16> r_q = first.create_bo_buffer<bf16>((size_t)RL * DQ);
+            std::fill(r_q.data(), r_q.data() + (size_t)RL * DQ, (bf16)0.0f);
+            r_q.copy_from(q_host.data() + (size_t)R * DQ, (size_t)n * DQ);
+            r_q.sync_to_device();
+            int from = overlay::OP_ATTN;
+            for (int swa = 1; swa >= 0; swa--) {
+                npu_app app = ovl_mgr->create_app();
+                overlay::gen_attn_run(app.seq(), from, R, RL, MAX_L, AW, 16, DH, HEADS, KV_HEADS, PER_COL, KV_CACHE_SIZE,
+                                      swa, sinks.data());
+                o_o.memset((bf16)-1.0f);
+                o_o.sync_to_device();
+                ert_cmd_state st = app(o_o, r_q, e_kv);
+                o_o.sync_from_device();
+                const size_t diff = rows_differing(o_o.data(), attn_first[swa].data() + (size_t)R * DQ, n, DQ);
+                const bool ok = st == ERT_CMD_STATE_COMPLETED && diff == 0;
+                std::cout << "[check] " << std::left << std::setw(44)
+                          << ("attn ending at " + std::to_string(E) + (swa ? " w " + std::to_string(AW) : " causal"))
+                          << " rows " << n << ", rows != whole run " << diff << (ok ? "  OK" : "  FAIL") << std::endl;
+                pass &= ok;
+            }
+        }
         pass &= run_dq(*o_full, 1, 1032, "dq o (full switch from attn)");
         pass &= run_dq(*apps[3][8], 3, rowsets[8], "dq GLU (no switch)");
     }

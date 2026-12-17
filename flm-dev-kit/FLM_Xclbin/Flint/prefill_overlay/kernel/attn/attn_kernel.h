@@ -164,15 +164,21 @@ void calculate_y(float* y, bf16* c) {
         aie::vector<bf16, 8> c6 = aie::broadcast<bf16, 8>((bf16)c[i * 8 + 6]);
         aie::vector<bf16, 8> c7 = aie::broadcast<bf16, 8>((bf16)c[i * 8 + 7]);
         aie::vector<bf16, 64> CORRECT = aie::concat(c0, c1, c2, c3, c4, c5, c6, c7);
+        // rows whose max did not move keep y as it is: the hi/lo split below keeps
+        // ~16 bits, and whether a row went through it must not depend on the other
+        // rows of its group (they change with where a prompt chunk starts)
+        const aie::mask<64> unscaled = aie::eq(CORRECT, (bf16)1.0f);
 
         // two 8x8 blocks per iteration: the hi/lo split is a long serial chain,
         // so a second independent copy fills the latency slots
         float* pY = y + i * 8 * dh;
         for (unsigned j = 0; j < dh / 16; j += 1)
         chess_prepare_for_pipelining chess_loop_range(8, 8) {
+            const aie::vector<float, 64> A_in = aie::load_v<64>(pY);
+            const aie::vector<float, 64> B_in = aie::load_v<64>(pY + 64);
             aie::accum<accfloat, 64> A_acc, B_acc;
-            A_acc.from_vector(aie::load_v<64>(pY));
-            B_acc.from_vector(aie::load_v<64>(pY + 64));
+            A_acc.from_vector(A_in);
+            B_acc.from_vector(B_in);
             aie::vector<bf16, 64> A_hi = A_acc.template to_vector<bf16>();
             aie::vector<bf16, 64> B_hi = B_acc.template to_vector<bf16>();
             aie::vector<bf16, 64> A_lo = aie::sub(A_acc, A_hi).template to_vector<bf16>();
@@ -181,8 +187,8 @@ void calculate_y(float* y, bf16* c) {
             aie::accum<accfloat, 64> B_out = aie::mul(B_hi, CORRECT);
             A_out = aie::mac(A_out, A_lo, CORRECT);
             B_out = aie::mac(B_out, B_lo, CORRECT);
-            aie::store_v(pY,      A_out.template to_vector<float>());
-            aie::store_v(pY + 64, B_out.template to_vector<float>());
+            aie::store_v(pY,      aie::select(A_out.template to_vector<float>(), A_in, unscaled));
+            aie::store_v(pY + 64, aie::select(B_out.template to_vector<float>(), B_in, unscaled));
             pY += 128;
         }
     }
@@ -244,6 +250,77 @@ void _attn_fv(T_out *__restrict pY, T_in *__restrict pS, T_in *__restrict pV) {
         pY2 += MMUL::size_C;
         aie::store_v(pY2, Y11.template to_vector<T_out>());
         pY2 += MMUL::size_C;
+    }
+}
+
+// Row k of an 8x8 tile M repeated over all 8 rows (lane r*8+d = M[k][d]) for
+// k = 0..7, each handed to f(k, row) as soon as it exists: three rounds of zips.
+template <typename F>
+static inline void _rows_x8(const aie::vector<bf16, 64> &M, F &&f) {
+    const auto a = aie::interleave_zip(M, M, 8);                     // r0 r0 r1 r1 .. | r4 r4 ..
+    for (int h = 0; h < 2; h++) {
+        const aie::vector<bf16, 64> &A = h ? a.second : a.first;
+        const auto b = aie::interleave_zip(A, A, 16);                // r0 x4 r1 x4 | r2 x4 r3 x4
+        const auto c0 = aie::interleave_zip(b.first, b.first, 32);   // r0 x8 | r1 x8
+        f(4 * h + 0, c0.first);
+        f(4 * h + 1, c0.second);
+        const auto c1 = aie::interleave_zip(b.second, b.second, 32);
+        f(4 * h + 2, c1.first);
+        f(4 * h + 3, c1.second);
+    }
+}
+
+// y += P V for one 8x8 P tile, exactly (bf16 x bf16 into fp32). pY / pV point at
+// the row tile's first dh tile / the key tile's first dh tile.
+static inline void _fv_exact_tile(float *__restrict pY, const aie::vector<bf16, 64> &P, const bf16 *__restrict pV) {
+    // pk[k], lane r*8+d = P[r][k]: column k of P, each entry over its row's 8 lanes
+    alignas(aie::vector_decl_align) bf16 pk[8 * 64];
+    _rows_x8(aie::transpose(P, 8, 8), [&](int k, const aie::vector<bf16, 64> &R) {
+        aie::store_v(pk + k * 64, aie::transpose(R, 8, 8));
+    });
+    for (int t = 0; t < dh / 8; t++)
+    chess_prepare_for_pipelining chess_loop_range(16, 16) {
+        aie::accum<accfloat, 64> acc;
+        acc.from_vector(aie::load_v<64>(pY + t * 64));
+        _rows_x8(aie::load_v<64>(pV + t * 128), [&](int k, const aie::vector<bf16, 64> &Vk) {
+            acc = aie::mac(acc, aie::load_v<64>(pk + k * 64), Vk);
+        });
+        aie::store_v(pY + t * 64, acc.template to_vector<float>());
+    }
+}
+
+// _attn_fv for a 16-key sub-block (keys k0..k0+15) that holds the own 8-key group
+// (keys r & ~7) of some of the 16 rows q0..q0+15. The emulated bf16 mmul shares one
+// exponent per dh column across a V tile's 8 keys, so on its own group a row's
+// result would depend on the V of keys after it -- real in a whole prompt, zero
+// where a chunk or a cached prefix ends there. A row's own group goes through exact
+// MACs instead and every other key tile through the mmul, as in _attn_fv: which
+// one a row takes depends only on its position, so a prompt split anywhere, at any
+// row alignment, sums every row the same way.
+static inline void _attn_fv_own(float *__restrict pY, bf16 *__restrict pS, bf16 *__restrict pV, int q0, int k0) {
+    using MMUL = aie::mmul<8, 8, 8, bf16, bf16, accauto>;
+    const aie::vector<bf16, 64> zero = aie::zeros<bf16, 64>();
+    for (int h = 0; h < 2; h++) {
+        float *__restrict pYh = pY + h * 8 * dh;
+        for (int t = 0; t < 2; t++) {
+            // lanes of the rows of tile h whose own group is key tile t
+            uint64_t own = 0;
+            for (int i = 0; i < 8; i++)
+                if (((q0 + 8 * h + i) & ~7) == k0 + 8 * t) own |= 0xFFull << (8 * i);
+            const aie::mask<64> own_m = aie::mask<64>::from_uint64(own);
+            const aie::vector<bf16, 64> P = aie::load_v<64>(pS + (2 * h + t) * 64);
+            const aie::vector<bf16, 64> Pm = aie::select(P, zero, own_m);
+            // an all-zero tile (keys after every row) would only add zeros
+            if (!aie::equal(Pm, zero)) {
+                for (int d = 0; d < dh / 8; d++) {
+                    MMUL Y(aie::load_v<64>(pYh + d * 64));
+                    Y.mac(Pm, aie::load_v<64>(pV + d * 128 + t * 64));
+                    aie::store_v(pYh + d * 64, Y.template to_vector<float>());
+                }
+            }
+            if (own)
+                _fv_exact_tile(pYh, aie::select(zero, P, own_m), pV + t * 64);
+        }
     }
 }
 

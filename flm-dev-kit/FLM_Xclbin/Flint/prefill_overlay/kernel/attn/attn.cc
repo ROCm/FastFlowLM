@@ -75,10 +75,13 @@ extern "C" {
             pointer_block_inner_q = pointer_block_q + col * 16 + row * 32;
             // determine lk
             int window_size = window_size_buffer[0];
-            // the first key any of the block's rows sees (q - k < window): for
-            // window 513 a block boundary, so the block's keys are 5 blocks, not 6
+            // the first key any of the block's rows sees (q - k < window), down to a
+            // 128 boundary of the cache: a key block then holds the same keys whatever
+            // row the chunk starts at, so a resumed prompt sums them as one prefilled
+            // whole does (blocks no row sees are exact no-ops). For window 513 and a
+            // chunk on a 128 boundary that is already one: 5 blocks, not 6
             pointer_block_k = pointer_block_q - window_size + 1;
-            pointer_block_k = pointer_block_k > 0 ? pointer_block_k : 0;
+            pointer_block_k = pointer_block_k > 0 ? pointer_block_k / 128 * 128 : 0;
             // determine llk
             pointer_block_inner_k = pointer_block_inner_q - window_size;
             pointer_block_inner_k = pointer_block_inner_k > -16 ? pointer_block_inner_k : -16;
@@ -111,7 +114,12 @@ extern "C" {
                     _lock_acquire(in_cons_lock);
                     is_in_ping = !is_in_ping;
                     bf16 *v = is_in_ping ? in_ping : in_pong;
-                    _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);
+                    // keys k0..k0+15 hold some row's own 8-key group: rows from q & ~7 on
+                    const int k0 = pointer_block_k + (block_idx * 8 + j) * 16;
+                    if (k0 + 15 >= (pointer_block_inner_q & ~7) && k0 <= pointer_block_inner_q + 15)
+                        _attn_fv_own(y, s + j * lq * lk, v, pointer_block_inner_q, k0);
+                    else
+                        _attn_fv<bf16, float, lq/8, lk/8, dh/8, 8, 8, 8>(y, s + j * lq * lk, v);
                     _lock_release(in_prod_lock);
                 }
                 aie::vector<bf16, lq> prev_m_local_vec = aie::load_v<lq>(new_m_local);
