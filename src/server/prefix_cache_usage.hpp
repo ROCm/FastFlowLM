@@ -18,6 +18,7 @@ inline nlohmann::ordered_json prefix_cache_usage_json(const prefix_cache_report_
     } else {
         out["miss_reason"] = r.miss_reason;
     }
+    if (!r.hint.empty()) out["hint"] = r.hint;
     json saved = json::array();
     for (const auto& s : r.saved) {
         saved.push_back({{"slot", s.slot}, {"slot_type", s.boundary ? "boundary" : "end"}, {"tokens", s.tokens}, {"kv_from", s.kv_from}, {"bytes", s.bytes}});

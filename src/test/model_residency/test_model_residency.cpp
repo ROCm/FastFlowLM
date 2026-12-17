@@ -31,6 +31,7 @@ constexpr SettingsEligibility base_settings(long long effective_ctx = 32768, lon
         .prefix_slots = -1,
         .prefix_cache_mb = -1,
         .prefix_min_gain = -1,
+        .prefix_min_boundary = -1,
         .prefill_chunk_len_arg = -1,
     };
 }
@@ -62,6 +63,7 @@ static_assert(!calibrated_with([](SettingsEligibility& s) { s.has_device = false
 static_assert(!calibrated_with([](SettingsEligibility& s) { s.prefix_slots = 4; }));
 static_assert(!calibrated_with([](SettingsEligibility& s) { s.prefix_cache_mb = 512; }));
 static_assert(!calibrated_with([](SettingsEligibility& s) { s.prefix_min_gain = 64; }));
+static_assert(!calibrated_with([](SettingsEligibility& s) { s.prefix_min_boundary = 256; }));
 static_assert(!calibrated_with([](SettingsEligibility& s) { s.prefill_chunk_len_arg = 2048; }));
 
 // Context ceiling checks.
