@@ -48,6 +48,7 @@ class ModelArch(IntEnum):
     D1_LFM2 = auto()
     GEMMA4_MTP = auto()
     EMBEDDING_GEMMA2 = auto()
+    GEMMA4_MOE = auto()
     SWEEP_NEXT_EDIT = auto()
 
 
@@ -73,6 +74,9 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.QWEN3:   ["qwen3"],
     ModelArch.GEMMA3:  ["gemma3", "Medgemma", "Gemma-3"],
     ModelArch.GEMMA4_12B:  ["gemma4-12B", "gemma4_12b", "Gemma-4-12B"],
+    # Gemma-4-26B-A4B reports general.architecture = "gemma4" like E2B/E4B; detection picks it by
+    # gemma4.expert_count > 0. Keep it ahead of GEMMA4: "gemma4_moe" prefix-matches "gemma4".
+    ModelArch.GEMMA4_MOE:  ["gemma4_moe", "gemma4-moe", "gemma4-26b-a4b", "gemma4_26b_a4b", "Gemma-4-26B-A4B"],
     ModelArch.GEMMA4:  ["gemma4", "Gemma-4"],
     ModelArch.LLAMA:   ["llama"],
     ModelArch.LFM2:    ["lfm2"],
@@ -163,4 +167,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.QWEN4_A3B: "qwen4_a3b.json",
     ModelArch.GEMMA4_MTP: "gemma4_mtp.json",
     ModelArch.EMBEDDING_GEMMA2: "embedding_gemma2.json",
+    ModelArch.GEMMA4_MOE: "gemma4_moe.json",
 }

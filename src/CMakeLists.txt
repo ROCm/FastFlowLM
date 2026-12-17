@@ -643,6 +643,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_dflash_flash)
 
 list(APPEND FLM_ENGINE_LINK_LIBS
     gemma4_12b_npu
+    gemma4_moe_npu
     gpt_oss_npu
     whisper_npu
     gemma_embedding
@@ -1211,12 +1212,9 @@ install(FILES
     DESTINATION "include/AutoModel"
     COMPONENT ModelExtension)
 
-# Ship both licenses with the binaries; LICENSE_BINARY.txt must accompany any
-# redistribution of the NPU kernels and engine libraries. THIRD_PARTY_NOTICES.txt
-# carries the notices for bundled and statically linked third-party code.
+# THIRD_PARTY_NOTICES.txt carries the notices for bundled and statically linked
+# third-party code.
 install(FILES
-    ${CMAKE_SOURCE_DIR}/../LICENSE_RUNTIME.txt
-    ${CMAKE_SOURCE_DIR}/../LICENSE_BINARY.txt
     ${CMAKE_SOURCE_DIR}/../THIRD_PARTY_NOTICES.txt
     DESTINATION "${FLM_SHARE_DESTINATION}")
 

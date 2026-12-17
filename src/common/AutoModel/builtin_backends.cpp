@@ -10,6 +10,7 @@
 #include "AutoModel/model_backend.hpp"
 #include "models/gemma/flm/aie2p/gemma_npu.hpp"
 #include "models/gemma4_12b/flm/aie2p/gemma4_12b_npu.hpp"
+#include "models/gemma4_moe/flm/aie2p/gemma4_moe_npu.hpp"
 #include "models/gemma4e/flm/aie2p/gemma4e_npu.hpp"
 #include "models/gemma4e_dflash/flm/aie2p/gemma4e_dflash.hpp"
 #include "models/gemma4e_dflash_flash/flm/aie2p/gemma4e_dflash_flash.hpp"
@@ -117,6 +118,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<gemma4e_dflash>(registry, "gemma4e-dflash");
     RegisterFlm<gemma4e_dflash_flash>(registry, "gemma4e-dflash-flash");
     RegisterFlm<gemma4_12b_npu>(registry, "gemma4-12b");
+    RegisterFlm<gemma4_moe_npu>(registry, "gemma4-moe");
     RegisterFlm<hunyuan_npu>(registry, "hunyuan");
     RegisterFlm<hy_mem_npu>(registry, "hy-memory");
     RegisterFlm<inkling2_npu>(registry, "inkling-2");

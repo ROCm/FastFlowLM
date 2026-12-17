@@ -160,6 +160,33 @@ class Standby(unittest.TestCase):
         # A dispatch naming only small models leaves it out, whatever the families.
         self.assertEqual(self.ids(families=["gpt-oss"], models=["gemma3-oga-hipep:4b"]), ["npu-runners"])
 
+    def test_the_merge_queue_runs_it_only_for_new_weights_or_alone(self):
+        """--merge-queue: a model larger than the others hold is no reason
+        (the pull request's run tested it there), and the note names it; new
+        weights, or no other kind running, still are; an enabled:false kind
+        stays out (the flag does not go through --only)."""
+        def run(**kw):
+            chosen, _ = hipep_machines.pick(self.MACHINES, kw.get("only", ""))
+            return hipep_machines.standby(chosen, "pr", kw.get("changed", ""), set(kw.get("families", ())),
+                                          list(kw.get("models", ())), CATALOG, merge_queue=True)
+        kept, notes = run(families=["gpt-oss"])
+        self.assertEqual([m["id"] for m in kept], ["npu-runners"])
+        self.assertTrue(any("not in the merge queue" in n and "gpt-oss" in n for n in notes), notes)
+        kept, _ = run(changed="gemma3-oga-hipep:4b")
+        self.assertEqual([m["id"] for m in kept], ["stx-halo", "npu-runners"])
+        kept, _ = run(only="stx-halo")
+        self.assertEqual([m["id"] for m in kept], ["stx-halo"])
+        # The full tier is unchanged.
+        chosen, _ = hipep_machines.pick(self.MACHINES, "")
+        kept, _ = hipep_machines.standby(chosen, "full", "", {"gpt-oss"}, [], CATALOG, merge_queue=True)
+        self.assertEqual([m["id"] for m in kept], ["stx-halo", "npu-runners"])
+        # A disabled kind stays out of the merge queue too.
+        machines = hipep_machines.load(config(machine("stx-halo", "stx-halo", standby=True),
+                                              {**NPU_RUNNERS, "enabled": False}))
+        chosen, _ = hipep_machines.pick(machines, "")
+        kept, _ = hipep_machines.standby(chosen, "pr", "", {"gpt-oss"}, [], CATALOG, merge_queue=True)
+        self.assertEqual([m["id"] for m in kept], ["stx-halo"])
+
     def test_it_runs_when_no_other_kind_does(self):
         self.assertEqual(self.ids(only="stx-halo"), ["stx-halo"])
 

@@ -14,7 +14,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import changes  # noqa: E402
-from npu_test.plan import (API_EVERY_TOUCHED_MODEL, ENGLISH_ONLY_FAMILIES, NON_CHAT_FAMILIES,  # noqa: E402
+from npu_test.plan import (API_BROAD_FAMILIES, API_BROAD_MIN_FULL, API_EVERY_TOUCHED_MODEL,  # noqa: E402
+                            ENGLISH_ONLY_FAMILIES,  # noqa: E402
+                            NON_CHAT_FAMILIES,  # noqa: E402
                             PANELS, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
 from npu_test.suites import serving  # noqa: E402
 
@@ -173,6 +175,50 @@ class Required(unittest.TestCase):
                     self.assertNotIn(m, api)
         # A model the change adds still runs api, whatever PR_CHAT says.
         self.assertIn("gpt-oss:20b", Plan(cat, "pr", ["gpt-oss"], required=["gpt-oss:20b"]).suite("api"))
+
+    def test_a_broad_change_caps_the_api_picks(self):
+        """Past API_BROAD_FAMILIES touched-family picks (draft families
+        aside), only the OS pick, the server panel, the draft families'
+        models and the added models keep the full api contract; the other
+        picks are capped (api_capped). A narrow change, another tier, a GPU
+        backend and a run that names its models cap nothing."""
+        n = API_BROAD_FAMILIES + 1
+        models = [Model(id=f"fam{i}:1b", family=f"fam{i}", size=1e9) for i in range(n)]
+        models += [Model(id="qwen3:0.6b", family="qwen3", size=0.6e9),
+                   Model(id="gemma4-it:e2b", family="gemma4e", size=3e9),
+                   Model(id="qwen3.5:0.8b", family="qwen3.5", size=0.8e9),
+                   Model(id="nemotron3.5-bolt-dflash:e4b", family="gemma4e-dflash", size=9e9),
+                   Model(id="new:2b", family="newfam", size=2e9)]
+        cat = {m.id: m for m in models}
+        broad = [f"fam{i}" for i in range(n)] + ["qwen3", "qwen3.5", "gemma4e-dflash"]
+        p = Plan(cat, "pr", broad, host_os="windows", required=["new:2b"])
+        capped = p.api_capped()
+        # qwen3 and qwen3.5 are kept (server panel); the first other picks in
+        # family order make the whole-contract picks up to API_BROAD_MIN_FULL.
+        topped = [f"fam{i}:1b" for i in range(API_BROAD_MIN_FULL - 2)]
+        self.assertEqual(capped, {f"fam{i}:1b" for i in range(n)} - set(topped))
+        # Every pick still runs the api suite, capped or not.
+        api = p.suite("api")
+        for m in ["qwen3:0.6b", "qwen3.5:0.8b", "nemotron3.5-bolt-dflash:e4b", "new:2b"] + sorted(capped):
+            self.assertIn(m, api)
+        # The same picks through --one-model-families (a pull request's frontend-only
+        # change); on Linux too qwen3:0.6b keeps the full contract (the server panel).
+        self.assertEqual(Plan(cat, "pr", [], host_os="linux", one_model_families=broad).api_capped(),
+                         {f"fam{i}:1b" for i in range(n)} - set(topped))
+        # A families_only change to frontends outside the panel still keeps
+        # API_BROAD_MIN_FULL picks on the whole contract, not none.
+        only = Plan(cat, "pr", [], host_os="windows", families_only=True,
+                    one_model_families=[f"fam{i}" for i in range(n)])
+        self.assertEqual(len(only.api_capped()), n - API_BROAD_MIN_FULL)
+        self.assertEqual(set(only.suite("api")) - only.api_capped(),
+                         {f"fam{i}:1b" for i in range(API_BROAD_MIN_FULL)})
+        # At the threshold, or off the NPU pr tier, nothing is capped.
+        narrow = [f"fam{i}" for i in range(API_BROAD_FAMILIES)]
+        self.assertEqual(Plan(cat, "pr", narrow, host_os="windows").api_capped(), set())
+        self.assertEqual(Plan(cat, "full", broad, host_os="windows").api_capped(), set())
+        self.assertEqual(Plan(cat, "pr", broad, host_os="windows", only_models=["fam0:1b"]).api_capped(), set())
+        # Draft families do not count toward the threshold.
+        self.assertEqual(Plan(cat, "pr", narrow + ["gemma4e-dflash"], host_os="windows").api_capped(), set())
 
     def test_the_pr_tier_api_suite_runs_one_model_per_os(self):
         """Each OS runs the api suite with one of the two models; the full

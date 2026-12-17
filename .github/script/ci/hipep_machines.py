@@ -38,22 +38,28 @@ by a job of its own:
   standby          true: below the full tier, the kind runs only when the
                    other kinds that run cannot test the change: none of them
                    runs, the change has models it takes (changed-models), or
-                   a model the run tests (one per --families family, as
-                   npu_test's PR_GPU picks it, or the --models a dispatch
-                   names) is larger than every one of their max-model-gb.
+                   a model the run tests (the --models the smoke test or a
+                   dispatch names, else one per --families family, as
+                   npu_test's PR_GPU picks it) is larger than every one of
+                   their max-model-gb.
                    So the STX Halo tests the pull requests that need it, and
                    the shared runners the rest. false (the default): it runs
                    on every tier
 
+--merge-queue (a merge_group run): a standby kind runs only when no other kind
+runs or the change gives models new weights, not for a model larger than the
+others hold: the one STX Halo would hold the queue for hours, and the pull
+request's own run has tested there. The models that skips are named.
 --tier is the run's tier; each machine in the matrix carries the tier its job
 runs, and the job's minutes (its timeout-minutes; MINUTES below).
 --changed-models, the change's (changes.py's hipep_models), goes to the
 machines that test them, and an empty list to the rest. --only, from the
 FLM_HIPEP_MACHINES repository variable, runs the named kinds instead of the
 enabled ones ("none" for none), to take one out or put it back without a
-commit. --families (changes.py's hipep_families) and --models (a dispatch's)
-decide whether a standby kind runs, and which jobs test a model with a long
-API run, from the families and sizes in src/model_list.json. Prints the
+commit. --families (changes.py's hipep_families) and --models (changes.py's
+hipep_smoke, the smoke test's models, or a dispatch's) decide whether a
+standby kind runs, and which jobs test a model with a long API run, from the
+families and sizes in src/model_list.json. Prints the
 matrix, a JSON list that is empty when no kind runs; --github-output also
 writes it to $GITHUB_OUTPUT as "machines".
 
@@ -168,13 +174,17 @@ def tested_models(sizes: dict[str, tuple[str, float]], families: set, models: li
 
 
 def why_standby_runs(machine: dict, others: list[dict], changed: str,
-                     tested: list, sizes: dict[str, tuple[str, float]]) -> Optional[str]:
+                     tested: list, sizes: dict[str, tuple[str, float]],
+                     merge_queue: bool = False) -> Optional[str]:
     """Why a standby kind runs below the full tier, beside the other kinds
-    that run (others), or None when they test everything it would."""
+    that run (others), or None when they test everything it would. In the
+    merge queue a model too large for the others is no reason (--merge-queue)."""
     if not others:
         return "no other kind runs"
     if changed and machine["changed-models"]:
         return f"it tests the change's models ({changed})"
+    if merge_queue:
+        return None
     for model in tested:
         size = sizes.get(model, ("", 0.0))[1]
         if all(0 < m["max-model-gb"] < size for m in others):
@@ -183,10 +193,11 @@ def why_standby_runs(machine: dict, others: list[dict], changed: str,
 
 
 def standby(chosen: list[dict], tier: str, changed: str, families: set, models: list,
-            catalog_text: Optional[str]) -> tuple[list[dict], list[str]]:
+            catalog_text: Optional[str], merge_queue: bool = False) -> tuple[list[dict], list[str]]:
     """chosen less the standby kinds that need not run, and a line per
     standby kind on whether it runs. Every kind runs on the full tier, and
-    a standby one runs when the catalog cannot be read."""
+    a standby one runs when the catalog cannot be read. merge_queue: see
+    --merge-queue; the line then names the models no kind that runs holds."""
     if tier == "full":
         return chosen, []
     others = [m for m in chosen if not m["standby"]]
@@ -199,9 +210,15 @@ def standby(chosen: list[dict], tier: str, changed: str, families: set, models: 
         if not m["standby"]:
             keep.append(m)
             continue
-        why = (why_standby_runs(m, others, changed, tested, sizes) if catalog_text is not None
+        why = (why_standby_runs(m, others, changed, tested, sizes, merge_queue) if catalog_text is not None
                else f"{MODEL_LIST} unreadable")
-        notes.append(f"{m['id']} (standby): " + (f"runs, {why}" if why else "not needed"))
+        note = f"{m['id']} (standby): " + (f"runs, {why}" if why else "not needed")
+        if not why and merge_queue:
+            big = [f"{t} ({sizes[t][1]:.0f} GB)" for t in tested
+                   if t in sizes and all(0 < o["max-model-gb"] < sizes[t][1] for o in others)]
+            note = (f"{m['id']} (standby): not in the merge queue (no model it must test); "
+                    + (f"untested there: {', '.join(big)}" if big else "the others hold every model"))
+        notes.append(note)
         if why:
             keep.append(m)
     return keep, notes
@@ -269,6 +286,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--catalog", type=Path, default=REPO_ROOT / MODEL_LIST)
     parser.add_argument("--only", default="",
                         help='Comma-separated kinds to run instead of the enabled ones; "none" for none.')
+    parser.add_argument("--merge-queue", action="store_true",
+                        help="A merge_group run: a standby kind runs only when no other kind runs "
+                             "or the change gives models new weights.")
     parser.add_argument("--github-output", action="store_true",
                         help="Also append the matrix to $GITHUB_OUTPUT.")
     args = parser.parse_args(argv)
@@ -288,7 +308,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         catalog_text = None
     split = lambda v: [x.strip() for x in v.split(",") if x.strip()]  # noqa: E731
     families, models = set(split(args.families)), split(args.models)
-    chosen, notes = standby(chosen, args.tier, changed, families, models, catalog_text)
+    chosen, notes = standby(chosen, args.tier, changed, families, models, catalog_text, args.merge_queue)
     for note in notes:
         print(note)
     if changed and not chosen:

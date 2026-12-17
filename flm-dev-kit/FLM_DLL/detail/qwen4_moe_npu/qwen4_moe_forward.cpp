@@ -69,15 +69,15 @@ inline float dot_bf16(const u16* a, const float* b, int n) {
     return _mm512_reduce_add_ps(acc);
 }
 
-/// \brief y = x / rms(x) * g (g fp32 or bf16, or none); y may alias x
+/// \brief y = x / rms(x) * g (g fp32 or bf16, or none); y may alias x; n % 16 == 0
 template <typename G>
 inline void rms_norm(float* y, const float* x, const G* g, int n) {
-    const float inv = 1.0f / std::sqrt(dot(x, x, n) / n + EPS);
-    for (int i = 0; i < n; i++) {
-        float gi = 1.0f;
-        if constexpr (std::is_same_v<G, u16>) gi = g ? bf2f(g[i]) : 1.0f;
-        else gi = g ? g[i] : 1.0f;
-        y[i] = x[i] * inv * gi;
+    const __m512 inv = _mm512_set1_ps(1.0f / std::sqrt(dot(x, x, n) / n + EPS));
+    for (int i = 0; i < n; i += 16) {
+        __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + i), inv);
+        if constexpr (std::is_same_v<G, u16>) v = g ? _mm512_mul_ps(v, load_bf16x16(g + i)) : v;
+        else v = g ? _mm512_mul_ps(v, _mm512_loadu_ps(g + i)) : v;
+        _mm512_storeu_ps(y + i, v);
     }
 }
 
@@ -108,6 +108,11 @@ inline __m512 sigmoid16(__m512 x) {
     return _mm512_div_ps(one, _mm512_add_ps(one, exp16(_mm512_sub_ps(_mm512_setzero_ps(), x))));
 }
 
+/// \brief silu of 16 lanes, as silu()
+/// \note The host's exp() loops use these vectors: a compiler without a vector math library (MSVC) calls std::exp()
+///       one value at a time (Windows 2K prefill: the GDN conv and gate about 3x slower than on Linux)
+inline __m512 silu16(__m512 x) { return _mm512_mul_ps(x, sigmoid16(x)); }
+
 /// \brief 16 fp32 -> bf16 as f2bf()
 inline void store_bf16x16(u16* p, __m512 v) {
     __m512i u = _mm512_castps_si512(v);
@@ -118,8 +123,11 @@ inline void store_bf16x16(u16* p, __m512 v) {
 /// \brief NEOX rotation of the first ROPE_DIMS dims of one head: pairs (i, i + 32), angle pos[sec(i)] ROPE_THETA^(-2 i / 64)
 ///        with the interleaved M-RoPE sections: pair i takes h if i % 3 == 1 (i < 3 * 11), w if i % 3 == 2 (i < 3 * 10),
 ///        else t. pos = (t, h, w); a text position has t = h = w.
-inline void rope(float* x, const int* pos) {
-    constexpr int H = ROPE_DIMS / 2;
+constexpr int ROPE_H = ROPE_DIMS / 2;
+
+/// \brief the cos (c) and sin (s) of rope()'s ROPE_H angles at pos: the same for every head of a token
+inline void rope_cs(const int* pos, float* c, float* s) {
+    constexpr int H = ROPE_H;
     static const std::vector<double> inv = [] {
         std::vector<double> v(H);
         for (int i = 0; i < H; i++) v[i] = std::pow((double)ROPE_THETA, -2.0 * i / ROPE_DIMS);
@@ -133,11 +141,38 @@ inline void rope(float* x, const int* pos) {
     }();
     for (int i = 0; i < H; i++) {
         const double th = pos[sec[i]] * inv[i];
-        const float c = (float)std::cos(th), s = (float)std::sin(th);
-        const float a = x[i], b = x[i + H];
-        x[i] = a * c - b * s;
-        x[i + H] = a * s + b * c;
+        c[i] = (float)std::cos(th);
+        s[i] = (float)std::sin(th);
     }
+}
+
+/// \brief rope() with the angles' cos and sin from rope_cs()
+inline void rope(float* x, const float* c, const float* s) {
+    constexpr int H = ROPE_H;
+    for (int i = 0; i < H; i++) {
+        const float a = x[i], b = x[i + H];
+        x[i] = a * c[i] - b * s[i];
+        x[i + H] = a * s[i] + b * c[i];
+    }
+}
+
+inline void rope(float* x, const int* pos) {
+    float c[ROPE_H], s[ROPE_H];
+    rope_cs(pos, c, s);
+    rope(x, c, s);
+}
+
+/// \brief silu of the GDH channels v of a q or k head (or a quarter v head), then (l2) their L2 norm
+///        x / sqrt(sum x^2 + eps), stored at y
+inline void silu_l2_store(float* y, __m512* v, bool l2) {
+    constexpr int NV = GDH / 16;
+    __m512 acc = _mm512_setzero_ps();
+    for (int q = 0; q < NV; q++) {
+        v[q] = silu16(v[q]);
+        acc = _mm512_fmadd_ps(v[q], v[q], acc);
+    }
+    const __m512 inv = _mm512_set1_ps(l2 ? 1.0f / std::sqrt(_mm512_reduce_add_ps(acc) + EPS) : 1.0f);
+    for (int q = 0; q < NV; q++) _mm512_storeu_ps(y + q * 16, _mm512_mul_ps(v[q], inv));
 }
 
 }  // namespace
@@ -474,7 +509,7 @@ struct model::state {
 
     // a pass's work buffers, not sequence state: grown to the largest pass and kept (a fresh 64 MB vector per block
     // costs its page faults every time), never cleared; every user writes what it reads
-    enum { SC_RES, SC_X, SC_OUT, SC_XN, SC_GATE, SC_Y, SC_A, SC_B, SC_C, SC_D, SC_O, SC_N };
+    enum { SC_RES, SC_X, SC_OUT, SC_XN, SC_GATE, SC_Y, SC_A, SC_B, SC_C, SC_D, SC_O, SC_NRM, SC_IQ, SC_N };
     std::vector<float> scratch[SC_N];
     // the PLE block's table rows and products of a pass (posted on side for a decode pass: they read the ids only)
     std::vector<float> ple_emb, ple_key, ple_value;
@@ -1068,7 +1103,7 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
     sp.lap(posted ? "ple_wait" : "ple_mm");
     float* const key = s.ple_key.data();
     const float* const value = s.ple_value.data();
-    std::vector<float> nrm((size_t)T * HCD);
+    float* const nrm = s.buf(state::SC_NRM, (size_t)T * HCD);
 
     // every token's gated value (over its key, in place) and its normed copy, the conv's input
     const float inv_sqrt_d = 1.0f / std::sqrt((float)D);
@@ -1077,7 +1112,7 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
         float* kt = key + (size_t)t * HCD;
         const float* rt = res + (size_t)t * HCD;
         const float* vt = value + (size_t)t * D;
-        float* nt = nrm.data() + (size_t)t * HCD;
+        float* nt = nrm + (size_t)t * HCD;
         for (int st = 0; st < HC; st++) {
             rms_norm(kt + st * D, kt + st * D, L.ple_norm_key + st * D, D);
             rms_norm(q, rt + st * D, L.ple_norm_query + st * D, D);
@@ -1094,26 +1129,26 @@ void ple_block(const layer_weights& L, const ple_table& tab, state& s, const int
         const float* h[PLE_CONV - 1];
         for (int k = 0; k < PLE_CONV - 1; k++) {
             const int pp = P - (PLE_CONV - 1 - k) * PLE_NGRAM;
-            h[k] = pp >= P0 ? nrm.data() + (size_t)(pp - P0) * HCD
+            h[k] = pp >= P0 ? nrm + (size_t)(pp - P0) * HCD
                  : pp >= 0  ? s.ple_hist.data() + (size_t)(pp % PLE_HIST) * HCD
                             : nullptr;
         }
         const float* w = L.ple_conv;
-        const float* n = nrm.data() + (size_t)t * HCD;
+        const float* n = nrm + (size_t)t * HCD;
         const float* gated = key + (size_t)t * HCD;
         float* rt = res + (size_t)t * HCD;
-        for (int c = 0; c < HCD; c++) {
-            float acc = w[(size_t)(PLE_CONV - 1) * HCD + c] * n[c];
+        for (int c = 0; c < HCD; c += 16) {
+            __m512 acc = _mm512_mul_ps(_mm512_loadu_ps(w + (size_t)(PLE_CONV - 1) * HCD + c), _mm512_loadu_ps(n + c));
             for (int k = 0; k < PLE_CONV - 1; k++)
-                if (h[k]) acc += w[(size_t)k * HCD + c] * h[k][c];
-            rt[c] += gated[c] + silu(acc);
+                if (h[k]) acc = _mm512_fmadd_ps(_mm512_loadu_ps(w + (size_t)k * HCD + c), _mm512_loadu_ps(h[k] + c), acc);
+            _mm512_storeu_ps(rt + c, _mm512_add_ps(_mm512_loadu_ps(rt + c), _mm512_add_ps(_mm512_loadu_ps(gated + c), silu16(acc))));
         }
     }, T > 1);
     // the history: the normed rows of the last PLE_HIST positions (read above, so written after; a speculative pass's
     // by spec_commit)
-    if (s.spec.on) s.spec.ple_nrm.assign(nrm.begin(), nrm.end());
+    if (s.spec.on) s.spec.ple_nrm.assign(nrm, nrm + (size_t)T * HCD);
     else for (int t = std::max(0, T - PLE_HIST); t < T; t++)
-        std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, nrm.data() + (size_t)t * HCD, HCD * sizeof(float));
+        std::memcpy(s.ple_hist.data() + (size_t)((P0 + t) % PLE_HIST) * HCD, nrm + (size_t)t * HCD, HCD * sizeof(float));
     sp.lap("ple_mix");
 }
 
@@ -1215,9 +1250,17 @@ inline void block_softmax(attn_scratch& w, int r, int nv) {
     float mx = w.m[r];
     for (int j = 0; j < nv; j++) mx = std::max(mx, pr[j]);
     const float alpha = std::exp(w.m[r] - mx);
-    float sum = 0.0f;
-    for (int j = 0; j < nv; j++) sum += (pr[j] = std::exp(pr[j] - mx));
-    for (int j = nv; j < AB_K; j++) pr[j] = 0.0f;
+    // scores more than 87 below the max (the masked ones) give 0, as their exp() underflows
+    const __m512 mv = _mm512_set1_ps(mx), lo = _mm512_set1_ps(-87.0f);
+    __m512 sv = _mm512_setzero_ps();
+    for (int j = 0; j < AB_K; j += 16) {
+        const __m512 x = _mm512_sub_ps(_mm512_load_ps(pr + j), mv);
+        const __mmask16 in = (__mmask16)(nv >= j + 16 ? 0xFFFF : nv > j ? (1u << (nv - j)) - 1 : 0);
+        const __m512 e = _mm512_maskz_mov_ps(in & _mm512_cmp_ps_mask(x, lo, _CMP_GE_OQ), exp16(_mm512_max_ps(x, lo)));
+        _mm512_store_ps(pr + j, e);
+        sv = _mm512_add_ps(sv, e);
+    }
+    const float sum = _mm512_reduce_add_ps(sv);
     w.l[r] = w.l[r] * alpha + sum;
     w.m[r] = mx;
     if (alpha != 1.0f) {
@@ -1256,8 +1299,9 @@ inline void block_end(const float* qf, int t0, int R, int kvh, float* o, attn_sc
         const int t = t0 + r / AB_G, h = kvh * AB_G + r % AB_G;
         float* ot = o + (size_t)t * QD + h * DH;
         const float* g = qf + (size_t)t * 2 * QD + QD + h * DH;
-        const float inv = 1.0f / w.l[r];
-        for (int d = 0; d < DH; d++) ot[d] = w.o[r * DH + d] * inv * sigmoid(g[d]);
+        const __m512 inv = _mm512_set1_ps(1.0f / w.l[r]);
+        for (int d = 0; d < DH; d += 16)
+            _mm512_storeu_ps(ot + d, _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(w.o + r * DH + d), inv), sigmoid16(_mm512_loadu_ps(g + d))));
     }
 }
 
@@ -1456,15 +1500,17 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
 
     par_for(T, [&](int t) {
         const int P = P0 + t;
+        float rc[ROPE_H], rs[ROPE_H];
+        rope_cs(s.pos.data() + (size_t)P * 3, rc, rs);
         for (int h = 0; h < NH; h++) {
             float* q = qf + (size_t)t * 2 * QD + h * DH;
             rms_norm(q, q, L.q_norm, DH);
-            rope(q, s.pos.data() + (size_t)P * 3);
+            rope(q, rc, rs);
         }
         for (int h = 0; h < NKV; h++) {
             float* k = kk + (size_t)t * KVD + h * DH;
             rms_norm(k, k, L.k_norm, DH);
-            rope(k, s.pos.data() + (size_t)P * 3);
+            rope(k, rc, rs);
         }
         u16* kc = s.kc[a].data() + (size_t)P * KVD;
         u16* vc = s.vc[a].data() + (size_t)P * KVD;
@@ -1490,18 +1536,20 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
     // the selection of each query that sees more than IDX_TOPK complete pools
     std::vector<std::vector<int>> sel(T);
     if ((P0 + T) / IDX_POOL > IDX_TOPK) {
-        std::vector<float> iq((size_t)T * IDX_NH * IDX_DH);
-        dense_mm(iq.data(), L.idx_q, IDX_NH * IDX_DH, D, x, T);
+        float* const iq = s.buf(state::SC_IQ, (size_t)T * IDX_NH * IDX_DH);
+        dense_mm(iq, L.idx_q, IDX_NH * IDX_DH, D, x, T);
         const float scale = 1.0f / std::sqrt((float)IDX_DH);
         par_dynamic(T, [&](int64_t ti, int) {
             const int t = (int)ti;
             const int P = P0 + t;
             const int nv = (P + 1) / IDX_POOL;
             if (nv <= IDX_TOPK) return;
-            float* q = iq.data() + (size_t)t * IDX_NH * IDX_DH;
+            float* q = iq + (size_t)t * IDX_NH * IDX_DH;
+            float rc[ROPE_H], rs[ROPE_H];
+            rope_cs(s.pos.data() + (size_t)P * 3, rc, rs);
             for (int h = 0; h < IDX_NH; h++) {
                 rms_norm(q + h * IDX_DH, q + h * IDX_DH, L.idx_q_norm, IDX_DH);
-                rope(q + h * IDX_DH, s.pos.data() + (size_t)P * 3);
+                rope(q + h * IDX_DH, rc, rs);
             }
             std::vector<float> score(nv);
             for (int b = 0; b < nv; b++) {
@@ -1555,8 +1603,7 @@ void attn_block(const layer_weights& L, int il, state& s, const float* x, int T,
         }
         float* ot = o + (size_t)t * QD + h * DH;
         const float* g = qf + (size_t)t * 2 * QD + QD + h * DH;
-        for (int d = 0; d < DH / 16; d++) _mm512_storeu_ps(ot + d * 16, acc[d]);
-        for (int d = 0; d < DH; d++) ot[d] *= sigmoid(g[d]);
+        for (int d = 0; d < DH / 16; d++) _mm512_storeu_ps(ot + d * 16, _mm512_mul_ps(acc[d], sigmoid16(_mm512_loadu_ps(g + d * 16))));
     };
     // the dense tokens (those before the first selection) in blocks, the latest (most keys) first; then the selecting
     // ones in blocks over the union of their selections; one token: attn_decode() (Q4M_ATTN_HEADS=1: by (token, head))
@@ -1842,13 +1889,15 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
             float* ct = c + (size_t)t * CH;
             const float* xt = qkv + (size_t)t * CH;
             const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
-            for (int ch = 0; ch < CH; ch++) ct[ch] = bf2f(w3[ch]) * xt[ch];
+            for (int ch = 0; ch < CH; ch += 16)
+                _mm512_storeu_ps(ct + ch, _mm512_mul_ps(load_bf16x16(w3 + ch), _mm512_loadu_ps(xt + ch)));
             for (int j = 1; j < GCONV; j++) {
                 const int pj = P - j;
                 if (pj < 0) break;
                 const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
                 const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
-                for (int ch = 0; ch < CH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
+                for (int ch = 0; ch < CH; ch += 16)
+                    _mm512_storeu_ps(ct + ch, _mm512_fmadd_ps(load_bf16x16(wj + ch), _mm512_loadu_ps(xj + ch), _mm512_loadu_ps(ct + ch)));
             }
         }, n > 1);
     };
@@ -1856,7 +1905,7 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
     auto silu_l2 = [&](int a, int n) {
         par_for(n, [&](int i) {
             float* ct = c + (size_t)(a + i) * CH;
-            for (int ch = 0; ch < CH; ch++) ct[ch] = silu(ct[ch]);
+            for (int ch = 0; ch < CH; ch += 16) _mm512_storeu_ps(ct + ch, silu16(_mm512_loadu_ps(ct + ch)));
             for (int h = 0; h < 2 * GK_H; h++) {
                 float* v = ct + h * GDH;
                 const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
@@ -1869,13 +1918,15 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         float* ot = o + i * GDH;
         const float* zt = z + i * GDH;
         rms_norm(ot, ot, L.ssm_norm, GDH);
-        for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(zt[d]);
+        for (int d = 0; d < GDH; d += 16)
+            _mm512_storeu_ps(ot + d, _mm512_mul_ps(_mm512_loadu_ps(ot + d), sigmoid16(_mm512_loadu_ps(zt + d))));
     };
     // gate_one with z read from the in_proj's y (zt: bf16 z of the head)
     auto gate_y = [&](int64_t i, const u16* zt) {
         float* ot = o + i * GDH;
         rms_norm(ot, ot, L.ssm_norm, GDH);
-        for (int d = 0; d < GDH; d++) ot[d] *= sigmoid(bf2f(zt[d]));
+        for (int d = 0; d < GDH; d += 16)
+            _mm512_storeu_ps(ot + d, _mm512_mul_ps(_mm512_loadu_ps(ot + d), sigmoid16(load_bf16x16(zt + d))));
     };
     // the delta rule, one v head per work item; yr (if not null): the gate's z of tokens [a, a + n) in the in_proj's y
     // (pitch ld). A pass of 16 tokens or more: in chunks of Q4M_GDN_CHUNK tokens (8 or 4, default 8; 0: token by token),
@@ -1913,23 +1964,19 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         static_assert(CH % GDH == 0, "128-channel blocks");
         par_for((int64_t)n * NB, [&](int64_t k) {
             const int t = a + (int)(k / NB), b = (int)(k % NB), P = P0 + t, c0 = b * GDH;
-            float* ct = c + (size_t)t * CH;
-            const float* xt = qkv + (size_t)t * CH;
-            const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
-            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = bf2f(w3[ch]) * xt[ch];
+            const float* xt = qkv + (size_t)t * CH + c0;
+            const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH + c0;
+            __m512 v[GDH / 16];
+            for (int q = 0; q < GDH / 16; q++) v[q] = _mm512_mul_ps(load_bf16x16(w3 + q * 16), _mm512_loadu_ps(xt + q * 16));
             for (int j = 1; j < GCONV; j++) {
                 const int pj = P - j;
                 if (pj < 0) break;
-                const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
-                const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
-                for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
+                const float* xj = (pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH) + c0;
+                const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH + c0;
+                for (int q = 0; q < GDH / 16; q++)
+                    v[q] = _mm512_fmadd_ps(load_bf16x16(wj + q * 16), _mm512_loadu_ps(xj + q * 16), v[q]);
             }
-            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = silu(ct[ch]);
-            if (b < 2 * GK_H) {
-                float* v = ct + c0;
-                const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
-                for (int d = 0; d < GDH; d++) v[d] *= inv;
-            }
+            silu_l2_store(c + (size_t)t * CH + c0, v, b < 2 * GK_H);
         });
     };
     // conv_silu_l2 with the q, k, v of tokens [a, a + n) read from the in_proj's y (pitch ld); qkv then holds only the
@@ -1938,28 +1985,25 @@ void gdn_block(const layer_weights& L, int il, state& s, const float* x, int T, 
         constexpr int NB = CH / GDH;
         par_for((int64_t)n * NB, [&](int64_t k) {
             const int t = a + (int)(k / NB), b = (int)(k % NB), P = P0 + t, c0 = b * GDH;
-            float* ct = c + (size_t)t * CH;
-            const u16* xt = yr + (size_t)(t - a) * ld;
-            const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH;
-            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = bf2f(w3[ch]) * bf2f(xt[ch]);
+            const u16* xt = yr + (size_t)(t - a) * ld + c0;
+            const u16* w3 = L.conv + (size_t)(GCONV - 1) * CH + c0;
+            __m512 v[GDH / 16];
+            for (int q = 0; q < GDH / 16; q++) v[q] = _mm512_mul_ps(load_bf16x16(w3 + q * 16), load_bf16x16(xt + q * 16));
             for (int j = 1; j < GCONV; j++) {
                 const int pj = P - j;
                 if (pj < 0) break;
-                const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH;
+                const u16* wj = L.conv + (size_t)(GCONV - 1 - j) * CH + c0;
                 if (pj - P0 >= a) {
-                    const u16* xj = yr + (size_t)(pj - P0 - a) * ld;
-                    for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] += bf2f(wj[ch]) * bf2f(xj[ch]);
+                    const u16* xj = yr + (size_t)(pj - P0 - a) * ld + c0;
+                    for (int q = 0; q < GDH / 16; q++)
+                        v[q] = _mm512_fmadd_ps(load_bf16x16(wj + q * 16), load_bf16x16(xj + q * 16), v[q]);
                 } else {
-                    const float* xj = pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH;
-                    for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] += bf2f(wj[ch]) * xj[ch];
+                    const float* xj = (pj >= P0 ? qkv + (size_t)(pj - P0) * CH : ring + (size_t)(pj % (GCONV - 1)) * CH) + c0;
+                    for (int q = 0; q < GDH / 16; q++)
+                        v[q] = _mm512_fmadd_ps(load_bf16x16(wj + q * 16), _mm512_loadu_ps(xj + q * 16), v[q]);
                 }
             }
-            for (int ch = c0; ch < c0 + GDH; ch++) ct[ch] = silu(ct[ch]);
-            if (b < 2 * GK_H) {
-                float* v = ct + c0;
-                const float inv = 1.0f / std::sqrt(dot(v, v, GDH) + EPS);
-                for (int d = 0; d < GDH; d++) v[d] *= inv;
-            }
+            silu_l2_store(c + (size_t)t * CH + c0, v, b < 2 * GK_H);
         });
     };
     // direct: q, k, v of the range's last GCONV - 1 tokens only, no z (conv_silu_l2_y and gate_y read them from y)
@@ -2099,11 +2143,18 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
     // row read and widened once for the RB tokens (the same sums, d in order; Q4M_ROUTE_BLK=0: token by token)
     constexpr int RB = 4, EB = 4;   // tokens, 16-expert vectors
     static const bool blk = [] { const char* e = std::getenv("Q4M_ROUTE_BLK"); return !e || std::atoi(e) != 0; }();
-    std::vector<float> lgs(blk && T >= 2 * RB ? (size_t)T * NE : 0);
+    // the logits of a blocked pass (null: token by token), in the calling thread's buffer: grown to the largest pass
+    // and kept (a fresh 2 MB block per layer costs a heap round trip and its page faults on Windows)
+    static thread_local std::vector<float> lgs_buf;
+    float* lgs = nullptr;
+    if (blk && T >= 2 * RB) {
+        if (lgs_buf.size() < (size_t)T * NE) lgs_buf.resize((size_t)T * NE);
+        lgs = lgs_buf.data();
+    }
     // parts: a block of RB tokens x a block of EB vectors (Q4M_ROUTE_SPLIT=0: a part per token block, every expert)
     static const bool split = [] { const char* e = std::getenv("Q4M_ROUTE_SPLIT"); return !e || std::atoi(e) != 0; }();
     constexpr int NEB = NE / 16 / EB;
-    if (!lgs.empty())
+    if (lgs)
         par_for((T + RB - 1) / RB * (split ? NEB : 1), [&](int p) {
             const int b = split ? p / NEB : p, t0 = b * RB, nt = std::min(RB, T - t0);
             const int e_lo = split ? p % NEB * EB : 0, e_hi = split ? e_lo + EB : NE / 16;
@@ -2121,12 +2172,12 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
                     }
                 }
                 for (int i = 0; i < nt; i++)
-                    for (int e = 0; e < EB; e++) _mm512_storeu_ps(&lgs[(size_t)(t0 + i) * NE + (e0 + e) * 16], acc[i][e]);
+                    for (int e = 0; e < EB; e++) _mm512_storeu_ps(lgs + (size_t)(t0 + i) * NE + (e0 + e) * 16, acc[i][e]);
             }
         });
     par_for(T, [&](int t) {
         float lg[NE];
-        if (!lgs.empty()) std::memcpy(lg, &lgs[(size_t)t * NE], sizeof(lg));
+        if (lgs) std::memcpy(lg, lgs + (size_t)t * NE, sizeof(lg));
         else {
             __m512 acc[NE / 16];
             for (int e = 0; e < NE / 16; e++) acc[e] = _mm512_setzero_ps();
@@ -2140,8 +2191,9 @@ void route(const layer_weights& L, const float* x, int T, int* top, float* topw)
         }
         float mx = lg[0];
         for (int e = 1; e < NE; e++) mx = std::max(mx, lg[e]);
-        float p[NE], sum = 0.0f;
-        for (int e = 0; e < NE; e++) sum += (p[e] = std::exp(lg[e] - mx));
+        float p[NE];
+        const __m512 mv = _mm512_set1_ps(mx), lo = _mm512_set1_ps(-87.0f);
+        for (int e = 0; e < NE; e += 16) _mm512_storeu_ps(p + e, exp16(_mm512_max_ps(_mm512_sub_ps(_mm512_loadu_ps(lg + e), mv), lo)));
         int idx[NE];
         for (int e = 0; e < NE; e++) idx[e] = e;
         std::partial_sort(idx, idx + TOPK, idx + NE, [&](int u, int v) { return p[u] != p[v] ? p[u] > p[v] : u < v; });

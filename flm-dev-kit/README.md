@@ -107,7 +107,7 @@ The Windows HRX engines build in CI but were not run on an NPU in this release.
 
 ## License
 
-The dev kit is MIT, like FastFlowLM's source: see [`../LICENSE_RUNTIME.txt`](../LICENSE_RUNTIME.txt).
+The dev kit is MIT, like FastFlowLM's source.
 Files that carry their own license line (for example code adapted from mlir-aie, under
 `Apache-2.0 WITH LLVM-exception`) keep it. Third-party components are listed in
 [`../THIRD_PARTY_NOTICES.txt`](../THIRD_PARTY_NOTICES.txt).

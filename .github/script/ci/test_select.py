@@ -461,7 +461,7 @@ class ManifestData(unittest.TestCase):
         for path in ("docs/setup.ps1", "src/inno/flm.iss", "src/Makefile", "src/test/phi4_core/run.ps1",
                      "src/WinSetup.ps1"):
             self.assertTrue(m.windows_inert.match(path), path)
-        for path in ("src/inno/get_files.bat", "src/inno/logo.ico", "src/inno/terms.rtf"):
+        for path in ("src/inno/get_files.bat", "src/inno/logo.ico"):
             self.assertFalse(m.windows_inert.match(path), f"{path} is an MSI input")
             self.assertTrue(m.windows_path_hits([path]), path)
         for f in tracked_files():
@@ -650,12 +650,34 @@ class Rules(unittest.TestCase):
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
         self.assertNotEqual(ours["devkit_runtimes"], "hrx")
 
+    def test_hipep_smoke(self):
+        # changes.gpu_path_hit and gpu_smallest_models decide for both: the smoke model, plus the
+        # smallest oga-hipep model of each GPU family the change reaches on the GPU path; the same
+        # on a pull request, a queue entry and a push.
+        s = Shared.load()
+        for files, touched in ((["src/server/rest_handler.cpp"], ""),
+                               (["src/common/AutoModel/modeling_qwen3_5vl.cpp"], "qwen3.5"),
+                               (["src/include/oga/oga_vision.hpp"], "minicpm-v-4.7,qwen3.5"),
+                               (["src/lib/xrt/gemma4e_npu.dll", "src/server/rest_handler.cpp"], ""),
+                               ([".github/actions/detect-changes/action.yml"], "")):
+            for event in ("pull_request", "merge_group", "push"):
+                with self.subTest(files=files, event=event):
+                    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs)
+                    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs)
+                    for d in (legacy, ours):
+                        d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
+                                                                 event == "push")
+                    legacy, ours = legacy.outputs(), ours.outputs()
+                    self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+                    self.assertEqual(ours["hipep_families"], touched)
+
     def test_frontend_families(self):
         # changes.add_family_hit decides for both: a frontend's families are one model each on a
         # pull request, bar the draft families, whose frontend serves an MTP assistant and a DFlash
-        # draft (every model, so both kinds run); the lfm3 frontend is not d1's.
+        # draft (every model, so both kinds run); the lfm3 frontend is not d1's. The gemma4e
+        # frontend also reaches gemma4-moe, whose Gemma4_Moe wraps it.
         for files, full, one in ((["src/common/AutoModel/modeling_gemma4e.cpp"],
-                                  "gemma4e-dflash,gemma4e-dflash-flash", "gemma4e,gemma4e-flash"),
+                                  "gemma4e-dflash,gemma4e-dflash-flash", "gemma4-moe,gemma4e,gemma4e-flash"),
                                  (["src/common/AutoModel/modeling_lfm3.cpp"], "", "lfm3,lfm3-dspark")):
             with self.subTest(files=files):
                 legacy, ours = both(files)

@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import re
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -223,10 +224,16 @@ def log_join_under_concurrency(api: Api) -> None:
 def check_records(log, offset, attempts):
     # Match *entire* lines, not a substring among unrelated or interleaved output. Equality of
     # multisets checks uniqueness, metadata, no extra lines from controls and no leaked fields.
+    # The server's console writer can print a record just after its reply: wait for all of them.
     marker = 'flm.http_response'
-    actual = Counter(line for line in log_since(log, offset).splitlines() if marker in line)
     expected = Counter(f'{marker} id={rid} method={method} route={route} status={code}'
                        for rid, method, route, code in attempts)
+    deadline = time.monotonic() + 5
+    while True:
+        actual = Counter(line for line in log_since(log, offset).splitlines() if marker in line)
+        if not expected - actual or time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
     expect(actual == expected, f'correlation log mismatch: extra {actual - expected}; missing {expected - actual}')
 
 

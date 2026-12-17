@@ -7,6 +7,7 @@
 
 #pragma once
 #include "AutoModel/automodel.hpp"
+#include "chat/tool_images.hpp"
 #include "metrices.hpp"
 #include "models/qwen3vl/flm/aie2p/qwen3vl_npu.hpp"
 
@@ -56,13 +57,13 @@ protected:
     /// \param continue_final_message render `messages` so that the prompt ends
     ///        inside their final assistant message (the CLI prompt never does)
     /// \return false if there was nothing to prefill
-    /// \note  Images that fail to decode or preprocess are dropped without
+    /// \note  Invalid tool images fail the request. Invalid user images are dropped without
     ///        leaving a placeholder behind, so `image_payload` always stays
     ///        aligned with the image soft tokens in `tokens`.
     bool _build_vl_tokens(lm_uniform_input_t& input,
                           qwen3vl_image_payload_t& image_payload,
                           std::vector<int>& tokens,
-                          bool continue_final_message = false);
+                          bool continue_final_message = false, flm::chat::ToolImageCacheKeys* tool_keys = nullptr);
 
     /// \note The Qwen3-VL checkpoint is served by two engines that share this
     ///       whole wrapper -- the tokenizer, chat template, sampler and image

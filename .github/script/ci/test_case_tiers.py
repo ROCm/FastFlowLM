@@ -294,6 +294,41 @@ class Tiers(unittest.TestCase):
         self.assertEqual(case.tier, "full")
 
 
+class ShutdownCases(unittest.TestCase):
+    """suites/shutdown.py: /bye on every GPU model, the two Ctrl+C exits (one
+    process-wide console handler, whatever the model) on the smallest below
+    the full tier."""
+
+    MODELS = {"big:27b": 27e9, "small:1b": 1e9, "mid:9b": 9e9}
+
+    def run_suite(self, tier, required=()):
+        from npu_test.suites import shutdown
+        plan = SimpleNamespace(suite=lambda name: list(self.MODELS), required=list(required),
+                               model=lambda m: SimpleNamespace(size=self.MODELS[m]))
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = harness.Context(flm_bin="flm", label="windows-hipep-x", tier=tier, plan=plan,
+                                  out_dir=Path(tmp), request_timeout=1)
+            with mock.patch.object(shutdown, "serve"), mock.patch.object(shutdown, "run_prompt"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                shutdown.run(ctx)
+            ran = {(r.case, r.model) for r in ctx.results}
+            left = {(d["case"], d["model"]) for d in ctx.deselected}
+        return ran, left
+
+    def test_below_the_full_tier(self):
+        ran, left = self.run_suite("pr")
+        ctrl_c = {"serve-ctrl-c", "run-ctrl-c"}
+        self.assertEqual(ran, {("run-bye", m) for m in self.MODELS} | {(c, "small:1b") for c in ctrl_c})
+        self.assertEqual(left, {(c, m) for c in ctrl_c for m in ("big:27b", "mid:9b")})
+        # A model the change adds runs every case.
+        ran, _ = self.run_suite("pr", required=["big:27b"])
+        self.assertIn(("serve-ctrl-c", "big:27b"), ran)
+
+    def test_the_full_tier_runs_every_case(self):
+        ran, left = self.run_suite("full")
+        self.assertEqual((len(ran), left), (9, set()))
+
+
 class Selection(unittest.TestCase):
     """What a run selects (harness.Context.selects, Case.gate) and how run.py sets it."""
 
@@ -328,6 +363,21 @@ class Selection(unittest.TestCase):
         for tier in ("install", "full"):
             ctx = self.ctx(tier, mq_live=True)
             self.assertEqual({self.run_case(ctx, t) for t in harness.CASE_TIERS}, {harness.PASS})
+
+    def test_a_core_only_model_leaves_its_variant_cases(self):
+        """--core-only-models (Test Windows HIPEP's smoke model standing in for
+        shared code): its variant cases are the nightly's, on the primary
+        variant too; the run's other models keep theirs."""
+        for primary in (False, True):
+            ctx = self.ctx(primary=primary, core_only_models=("smoke",))
+            self.assertEqual([self.run_case(ctx, t, model="smoke") for t in harness.CASE_TIERS],
+                             [harness.PASS, "deselected", "deselected"])
+            self.assertEqual(self.run_case(ctx, "variant", model="other"), harness.PASS)
+        # A sensitive case still runs, and the full tier runs every case.
+        ctx = self.ctx(sensitive=("os",), core_only_models=("smoke",))
+        self.assertEqual(self.run_case(ctx, "variant", sensitive=("os",), model="smoke"), harness.PASS)
+        ctx = self.ctx("full", core_only_models=("smoke",))
+        self.assertEqual(self.run_case(ctx, "variant", model="smoke"), harness.PASS)
 
     def test_sensitive_selects_whatever_the_tier_and_the_switch(self):
         for mq_live in (False, True):
@@ -374,7 +424,7 @@ class Selection(unittest.TestCase):
         self.assertEqual(len(report["deselected"]), 1)
         self.assertEqual(report["results"][0]["tier"], "core")
         self.assertEqual(report["selection"], {"sensitive": [], "mq_live": False, "primary": False,
-                                               "case_tiers": True, "api_modules": []})
+                                               "case_tiers": True, "api_modules": [], "core_only_models": []})
         self.assertIn("1 cases left to another tier", harness.render_markdown(report))
 
     def test_bad_tags_are_refused(self):
