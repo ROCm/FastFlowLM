@@ -9,7 +9,7 @@ parent: Local Server (Server Mode)
 
 > **Experimental, opt-in feature.** Automatic model routing is disabled by default. When `--auto-model` is not passed, `model: "auto"` is rejected as an unknown model (`404`), `POST /v1/route` is not registered (`404`), and `GET /v1/models` does not expose an `auto` row.
 
-Automatic model routing lets `flm serve` choose among locally installed chat models per request when a client sends `model: "auto"` to `POST /v1/chat/completions`, or inspect what the router would choose without generating or loading models via `POST /v1/route`.
+Automatic model routing lets `flm serve` choose among locally installed conversational chat models when a client sends `model: "auto"` to `POST /v1/chat/completions`, or inspect what the router would choose without generating or loading models via `POST /v1/route`. For multi-turn conversations, cooperating clients should send `model: "auto"` on the first turn and reuse the returned canonical `model` tag on subsequent turns so the conversation keeps the same model throughout.
 
 ## Enabling Automatic Routing
 
@@ -32,28 +32,31 @@ flm serve qwen3.5:4b --max-loaded-models 2 --decision d3:mini \
 - `--auto-models` requires `--auto-model`. Passing `--auto-models` alone exits with an error.
 - Every tag in `--auto-models` must be a supported chat-completion model in the catalog (unknown tags, empty items, `"auto"`, and non-chat models such as embeddings, ASR, or `d3` fail startup).
 - Routing only considers models that are already **locally installed** (`Ready`). Neither `POST /v1/route` nor `model: "auto"` on `/v1/chat/completions` ever downloads models from the network.
-- If `--decision` is not passed, routing runs in **rules-only** mode (modality, tool support, context fit, busy-device bypass, and warm-model retention).
+- If `--decision` is not passed, routing runs in **rules-only** mode (hard compatibility filtering, capability-tier ranking, and equal-tier load/warm tie-breaking).
 
 ## How Routing Works
 
-1. **Candidate pool & capability filtering.** The router starts from locally installed chat-completion models (filtered by `--auto-models` if provided) and rejects candidates that cannot satisfy the request's required features:
-   - Images (`vision`, plus `image_raw` raw RGB8 frames requiring MiniCPM-V) or audio (`audio`) input parts
-   - Tool definitions (`tools`)
-   - Multi-turn chat for requests with assistant history or `continue_final_message: true`; single-turn models remain eligible for standalone requests
-   - Prompt token count vs. effective context length (using the resident tokenizer when available, with a conservative heuristic fallback; `signals.estimated_prompt_tokens` is always reported with `prompt_tokens_exact: false` because candidate chat templates are not rendered prior to model selection)
+1. **Conversational pool & hard compatibility filtering.** The router starts from locally installed chat-completion models (filtered by `--auto-models` if provided), excludes single-turn and dedicated-only packages (such as `*-flash`, translation, OCR, medical, and memory-only packages) from the conversational `auto` pool and virtual `auto` capabilities even on turn one (explicit named access to those models is preserved), and rejects candidates that cannot satisfy the request's required features:
+   - Images (`vision`, plus `image_raw` raw RGB8 frames requiring MiniCPM-V and ordered tool-result image layouts) or audio (`audio`) input parts
+   - Effective tool definitions (`tools`, disabled when `tool_choice: "none"`)
+   - Per-candidate prompt and output-budget fit against effective context length (exact rendered counts on warm diagnostic residents; conservative heuristic estimate on cold candidates; `signals.estimated_prompt_tokens` stays `prompt_tokens_exact: false`)
    - Request reasoning / backend constraints (`backend` request field -> `--backend` -> `FLM_BACKEND` -> catalog default)
-   - A single eligible model must satisfy every required feature of the request. If none does, the server returns HTTP `404` without loading or pulling any model.
+   - A single eligible model must satisfy every required feature of the request. If none does (or if `--auto-models` lists only excluded packages), the server returns HTTP `404` without loading or pulling any model. Request-validation errors (such as invalid `reasoning_effort` or media ordering) return HTTP `400` ahead of the empty-pool `404`.
 
-2. **Busy-device bypass (dual-device).** Preceding difficulty and background tiering (including hard and tool requests), when `--max-loaded-models 2` is active and an eligible **warm** candidate is resident on the idle device while the peer device is busy (and no exclusive turn is active), the router routes immediately to the idle device's smallest eligible warm candidate without blocking on `d3` or waiting for the busy device. Because `d3` does not run, the top-level `rule` is `rules-only` and `reasons` records `selected_by:busy-npu-gpu-bypass`, `selected_by:background-gpu-busy-npu`, or `selected_by:busy-gpu-npu-bypass`.
+2. **Request classification & optional `d3` classifier.** Request class is determined independently of the candidate pool:
+   - **Agent** (`agent`): validated required/forced `tool_choice` (`"required"` or a named function) or supplied tool-call/result history (`role: "tool"`, `role: "function"`, or assistant `tool_calls`). Optional `tools` schemas alone are a hard capability filter, not proof of autonomous work.
+   - **Demanding** (`demanding`): non-Agent request with a valid `d3` `difficulty: "hard"` reply.
+   - **Fast** (`fast`): text-only, tool-free, history-free request with a valid `d3` `difficulty: "easy"` **and** `background: true` reply.
+   - **Reliable default** (`reliable`): all other requests, including ambiguous, interactive, missing-`d3`, busy-skip, timeout, or invalid-`d3` cases. Neither `stream: false` nor crossing 512 estimated tokens flips the selected model.
+   - **Bounded `d3` state & skip symmetry:** When a `d3` model is loaded (`--decision`), more than one eligible candidate remains, and a reachable `d3` classification can actually change the winner (in the capability policy, only when `fast` vs `reliable` selects different models; fixed Agent requests skip `d3`), the router attempts a non-blocking immediate turn on the accelerator coordinator (idle only). Only `system`/`developer` text and the **last `user` turn's text** are sent to `d3` (bounded to ~352 tokens / 1,408 UTF-8 bytes, prioritizing the user turn, UTF-8 safe). The 2 s decision budget is a **soft** budget checked after `system_one` returns; the lease is always released before chat admission.
 
-3. **Optional `d3` classification & bounded state (when idle).** When a decision model is loaded (`--decision`), more than one eligible candidate remains, and `d3` can change the winner, the router attempts a non-blocking immediate turn on the accelerator coordinator (only when completely idle with no queued requests). If the accelerator is busy, the router skips `d3` and falls back to rules (`rules-only`).
-   - **Bounded text-only state:** Only this request's `system`/`developer` text and the **last `user` turn's text** are sent to `d3`. Earlier user turns, assistant/tool messages, and image/audio payloads are excluded, and a textless last `user` turn never substitutes a prior user, assistant, or tool message. The state is bounded to ~352 tokens (1,408 UTF-8 bytes, reserving ~160 tokens of the 512-token budget for `d3`'s template and questions), truncated cleanly on UTF-8 codepoint boundaries, and prioritizes the last `user` text so a long `system`/`developer` prompt never drops the user turn (reserving at least 3/4 of the state budget for the user section when both exceed budget).
-   - **Non-blocking control & soft budget:** When acquired, `d3` executes on the turn worker pool so general HTTP workers remain free for `/health` and `/api/cancel`. Because `d3` inference is synchronous and non-interruptible on the NPU, the 2 s decision budget is a **soft** budget checked after `system_one` returns: a late or unparseable reply is discarded in favor of `rules-only` routing rather than detaching or releasing the hardware lease early. The decision turn is always released before chat admission begins.
+3. **Capability-tier ranking & equal-tier load tie-breaking.** For native `flm` (aie2p) and `oga-hipep` pools, candidates are ranked by an explicit reviewed canonical-tag table (Tier 0 productivity -> Tier 1 agent-capable -> Tier 2 general assistant -> Tier 3 fast; unreviewed/custom entries stay `unranked` last and cannot displace a reviewed target; pools entirely outside these backends retain legacy size/warm ordering):
+   - **Agent** (`0 -> 1 -> 2 -> 3 -> unranked`): prefers Tier 0/1. If only Tier 2/3 or unranked compatible models exist (including a singleton), FLM selects the strongest compatible candidate and marks the decision `rule: "agent-below-target"` in both `POST /v1/route` and the Chat `x-flm-route` response header.
+   - **Demanding / Reliable default** (`0 -> 1 -> 2 -> 3 -> unranked`): within the same tier, prefers **larger effective `context_length`**, then **idle device**, then **warm resident**, then **lexicographically smaller canonical tag**.
+   - **Fast** (`3 -> 2 -> 1 -> 0 -> unranked`): within the same tier, skips the context-window tie-break and prefers **idle device**, then **warm resident**, then **canonical tag**.
+   - **Dual-device load boundary:** An idle warm peer in the **same tier** (with equal effective context on sustained/reliable turns) bypasses a busy device. A warm peer in a **weaker tier** never preempts a stronger tier just to avoid queueing.
 
-4. **Deterministic tiering & tie-breaking.** When `d3` is not used, rules-only classification marks a request as **hard** when effective tools are present or `estimated_prompt_tokens > 512`, and uses `stream: false` (the default) as a background hint. If the model matters more than that heuristic, pass the exact model tag instead of `auto`.
-   - **Hard** (`hard-largest`): picks the largest eligible model by parsed primary parameter count (known size beats unknown). On a parameter-size tie, prefers **GPU over NPU**, then the **lexicographically smaller tag name**.
-   - **Background** (non-hard): if only one eligible candidate is currently warm, retains that sole warm model (`warm-default`); otherwise picks the smallest eligible NPU model (`background-npu`), or the smallest eligible model overall if no NPU candidate exists (`background-smallest`). Smallest-size ties prefer known size over unknown, then the lexicographically smaller tag name.
-   - **Easy / moderate** (non-hard, non-background): first retains the eligible **warm default** resident model (`last_chat`, `warm-default`); otherwise retains an eligible **warm resident** model (`warm-resident`, preferring the smallest warm NPU over the smallest warm GPU); otherwise picks the smallest eligible NPU model (`default-npu`), or the smallest eligible model overall (`default-smallest`).
+4. **Conversation continuity (client handoff).** Cooperating clients should send `model: "auto"` only on turn one, record the canonical `model` tag returned by the actual `POST /v1/chat/completions` response (JSON `model` or the first model-bearing SSE chunk; `POST /v1/route` is advisory only and establishes no binding), and reuse that exact tag on all subsequent turns, tool results, and retries after learning the tag. Named requests bypass Auto routing and `d3` completely, never emit `x-flm-route`, and never silently fall back to another model on load, eviction, or context/capability errors (ordinary named-model loading semantics apply). Repeated literal `model: "auto"` requests without client tag reuse are evaluated fresh per request.
 
 > **Cold-load boundaries.** Auto-routed requests never download models (`allow_pull = false`) and recheck local `Ready` status before device preparation or eviction; on a cold NPU model switch where an existing resident must be unloaded before opening the new NPU package, a concurrent external deletion of the new package after the readiness check cannot restore the already-unloaded resident.
 
@@ -82,11 +85,12 @@ Example response fields:
 
 - `model`: canonical tag of the selected model
 - `rule`: top-level routing rule name:
-  - `single-candidate` when only one installed candidate is eligible
-  - When `d3` runs and returns a valid decision: the tiering sub-rule (`hard-largest`, `background-npu`, `background-smallest`, `warm-default`, `warm-resident`, `default-npu`, or `default-smallest`)
-  - `rules-only` whenever `d3` is skipped or falls back (including no `--decision` model, fixed winner, busy-device bypass, budget exceeded, or `d3` error)
+  - `agent-below-target` when an Agent-class request only has compatible Tier 2, Tier 3, or unranked candidates (including a singleton)
+  - `single-candidate` when only one installed candidate is eligible (and not `agent-below-target`)
+  - When `d3` runs and returns a valid decision on a capability-ranked pool: `capability-demanding`, `capability-reliable`, or `capability-fast` (legacy non-FLM/non-HiPEP pools keep `hard-largest`, `background-*`, `warm-*`, `default-*`)
+  - `rules-only` whenever `d3` is skipped or falls back on a multi-candidate pool (including no `--decision` model, fixed winner, busy device, budget exceeded, or `d3` error)
   - `explicit` for a concrete named model tag, or `default` when `model` is omitted, `null`, or `"model-faker"`
-- `reasons`: list of human-readable routing reasons, including `selected_by:<sub_rule>` (which names the tiering or busy-bypass sub-rule such as `busy-npu-gpu-bypass`, `busy-gpu-npu-bypass`, `background-gpu-busy-npu`, `hard-largest`, `warm-default`, `warm-resident`, `background-npu`, `background-smallest`, `default-npu`, or `default-smallest`), any `d3_skipped:<reason>`, `d3_difficulty:<level>` / `d3_background:<bool>`, or `explicit_model` / `default_model`
+- `reasons`: list of stable policy reasons (never containing prompt text or session identifiers), including `class:<agent|demanding|reliable|fast>`, `selected_tier:<tier0|tier1|tier2|tier3|unranked>`, `selected_by:<sub_rule>`, optional `agent_signal:<forced_tool_choice|tool_history>`, `fallback:agent_below_target`, any `d3_skipped:<reason>`, `d3_difficulty:<level>` / `d3_background:<bool>`, or `explicit_model` / `default_model`
 - `signals`: extracted request signals (`has_image`, `has_audio`, `has_tools`, `stream`, `has_system`, `estimated_prompt_tokens`, `prompt_tokens_exact`, `decision_fallback_reason`)
 - `decision`: `d3` output (`model`, `difficulty`, `difficulty_confidence`, `background`, `background_score`, `elapsed_ms`) or `null` when skipped/unavailable
 - `candidates`: evaluated candidate list with `id`, `device`, `backend`, `parameter_size`, `context_length`, `warm`, `eligible`, and optional `rejected_reason`
@@ -101,7 +105,7 @@ Only exact `model: "auto"` invokes automatic routing (matching `POST /v1/chat/co
 When a `POST /v1/chat/completions` request with `model: "auto"` succeeds (`HTTP 200`):
 
 - The JSON `model` field (and every model-bearing SSE chunk, including a final usage-only chunk with `choices: []`) reports the **actual executing canonical model tag** (e.g. `"qwen3.5:4b"` or `"qwen3.5-oga-hipep:9b"`), never `"auto"`.
-- The HTTP response includes a request-local `x-flm-route` header naming the rule that selected the model (e.g. `x-flm-route: hard-largest`, `x-flm-route: warm-default`, or `x-flm-route: rules-only`). For allowed CORS origins, `Access-Control-Expose-Headers` includes `x-flm-route` on routed `HTTP 200` responses.
+- The HTTP response includes a request-local `x-flm-route` header naming the rule that selected the model (e.g. `x-flm-route: rules-only`, `x-flm-route: single-candidate`, `x-flm-route: capability-fast`, or `x-flm-route: agent-below-target`). For allowed CORS origins, `Access-Control-Expose-Headers` includes `x-flm-route` on routed `HTTP 200` responses.
 - Named-model requests, omitted-model requests, error responses, and CORS preflight replies do not emit `x-flm-route`.
 
 ## Routing and Latency

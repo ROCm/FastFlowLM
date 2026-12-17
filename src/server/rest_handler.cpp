@@ -1786,6 +1786,7 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         c.single_turn = flm::is_single_turn(info);
         c.context_length = caps.context_length;
         c.installed = true;
+        if (flm::route::is_auto_pool_excluded(c)) continue;
 
         std::shared_ptr<DiagnosticFrontend> matched_diag;
         for (const auto& r : residents) {
@@ -2345,14 +2346,14 @@ flm::route::CandidateContextFit RestHandler::evaluate_candidate_context_fit(
 }
 
 bool RestHandler::evaluate_auto_route(
-    const json& request, const json& effective_tools, bool continue_final,
+    const json& request, const json& effective_tools, bool forced_tool_choice, bool continue_final,
     const std::string& effort_param,
     const std::shared_ptr<CancellationToken>& cancellation_token,
     std::function<void(AutoRouteOutcome, bool)> on_complete) {
     AutoRouteOutcome out;
     const flm::route::RouteSettings settings;
     const std::string request_backend = value_or(request, "backend", std::string());
-    out.signals = flm::route::extract_request_signals(request, !effective_tools.empty());
+    out.signals = flm::route::extract_request_signals(request, !effective_tools.empty(), forced_tool_choice);
 
     std::vector<flm::route::Candidate> candidates;
     std::vector<std::shared_ptr<DiagnosticFrontend>> candidate_diags;
@@ -2443,7 +2444,8 @@ bool RestHandler::evaluate_auto_route(
     std::vector<flm::route::Candidate> eligible;
     std::vector<flm::route::CandidateEvaluation> evals;
     std::string filter_err;
-    if (!flm::route::filter_candidates(out.signals, candidates, eligible, evals, filter_err)) {
+    if (!flm::route::filter_candidates(out.signals, candidates, eligible, evals, filter_err,
+                                       /*exclude_auto_ineligible=*/true)) {
         out.error_json = openai_error_json({404, "invalid_request_error", filter_err, "model", std::nullopt});
         on_complete(std::move(out), false);
         return false;
@@ -2592,8 +2594,11 @@ bool RestHandler::prepare_auto_chat_route(
     effort_param = preflight.effort_param;
     preflighted = true;
 
+    const bool forced_tool_choice =
+        preflight.constraint.tool_choice == chat_tool_choice::REQUIRED ||
+        preflight.constraint.tool_choice == chat_tool_choice::FUNCTION;
     return evaluate_auto_route(
-        body, preflight.tools, preflight.continue_final, preflight.effort_param, cancellation_token,
+        body, preflight.tools, forced_tool_choice, preflight.continue_final, preflight.effort_param, cancellation_token,
         [&body, &auto_routed, &routed_rule, done = std::move(done)](AutoRouteOutcome outcome, bool is_async) {
             if (outcome.error_json) {
                 done(std::move(outcome.error_json), is_async);
@@ -2693,7 +2698,10 @@ void RestHandler::handle_openai_route(const json& raw_request,
             }
             flm::route::DeviceState dev;
             collect_device_state(dev);
-            auto signals = flm::route::extract_request_signals(request, !preflight.tools.empty());
+            const bool forced_tool_choice =
+                preflight.constraint.tool_choice == chat_tool_choice::REQUIRED ||
+                preflight.constraint.tool_choice == chat_tool_choice::FUNCTION;
+            auto signals = flm::route::extract_request_signals(request, !preflight.tools.empty(), forced_tool_choice);
             // Keep named/default preview eligibility on baseline prompt-only estimated semantics (WP-57 scope is `model: "auto"`).
             signals.requested_output_tokens.reset();
             const auto caps = model_list::capabilities_of(info, ctx_length);
@@ -2772,8 +2780,11 @@ void RestHandler::handle_openai_route(const json& raw_request,
         }
 
         // Keep the outer send_response valid in case evaluate_auto_route throws synchronously before invoking the callback.
+        const bool forced_tool_choice =
+            preflight.constraint.tool_choice == chat_tool_choice::REQUIRED ||
+            preflight.constraint.tool_choice == chat_tool_choice::FUNCTION;
         evaluate_auto_route(
-            request, preflight.tools, preflight.continue_final, preflight.effort_param, cancellation_token,
+            request, preflight.tools, forced_tool_choice, preflight.continue_final, preflight.effort_param, cancellation_token,
             [send_response, decision_tag,
              build_device_state_json = std::move(build_device_state_json)](AutoRouteOutcome outcome, bool) {
                 if (outcome.error_json) {
