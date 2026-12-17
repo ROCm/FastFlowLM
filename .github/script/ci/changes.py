@@ -58,7 +58,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              a merge queue entry or a push to main (Decision.hipep_smoke):
              the smoke model, HIPEP_SMOKE_MODEL, and the smallest oga-hipep
              model of each family the change reaches on the GPU path
-             (hipep_families), comma-separated. Empty when the job does not
+             (hipep_families; a pick with new weights is left to the
+             required models, hipep_models), comma-separated. Empty when the job does not
              run; when the change's reach is not known file by file (the
              changed files unknown or none, a catalog that cannot be compared
              or whose fields every entry reads: hipep_full), when it then
@@ -68,7 +69,9 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              the smoke model when it runs only as a stand-in for shared code
              (hipep_smoke, and no touched family's model is it): Test Windows
              HIPEP runs its core cases alone, leaving its variant cases to
-             the nightly. Empty otherwise
+             the nightly. Empty otherwise, and when the change touches the
+             oga-hipep backend's own code (GPU_BACKEND_CODE) or the tests of
+             the suites that job runs (gpu_suite_test): then every case
   source     true when the models-from-source and model-extension builds and
              their tests can see the change (SOURCE_BUILD and the src/include
              headers source_build_headers finds): the Gemma4e engine compiled
@@ -1229,7 +1232,7 @@ GPU_ONLY_SUITES = {"shutdown"}
 # core cases alone (hipep_core_only), about 3 min, but every case for the
 # backend's own code (GPU_BACKEND_CODE) and its suites' tests
 # (gpu_suite_test). Of two smallest models of a family the one with more
-# features is the pick (GPU_FEATURE_KEYS). The whole GPU panel
+# features is the pick (gpu_features). The whole GPU panel
 # (npu_test plan.py PR_GPU) and the full tier are the nightly's, and a
 # change whose reach is not known file by file still runs the panel (files
 # unknown or none, as a release's tag; a catalog that cannot be compared or
@@ -1257,9 +1260,11 @@ HIPEP_SHARED = re.compile(
     r"|\.github/script/ci/setup_windows_deps\.ps1$"
     r"|\.github/windows-deps/)")
 
-# The extension bundle's own sources: Test Windows HIPEP never builds or loads
-# it, so they run chat (and the extension jobs) without HIPEP.
-EXTENSION_TESTS = re.compile(r"^src/test/model_extension_(gemma4e|consumer)/")
+# The extension bundle's own sources, its manifest schema and its CMake
+# package files: Test Windows HIPEP never builds or loads the bundle, so they
+# run chat (and the extension jobs) without HIPEP.
+EXTENSION_TESTS = re.compile(r"^src/(test/model_extension_(gemma4e|consumer)/|schemas/"
+                             r"|cmake/FastFlowLMModelExtension)")
 
 # What the models-from-source and model-extension jobs (build-*-source,
 # build-*-extension-*, test-*-source, test-*-extension-*) build or load that
@@ -2238,24 +2243,35 @@ def gpu_families(catalog: dict[str, dict]) -> Optional[set]:
     return {family_of(e) for mid, e in catalog.items() if runs_on_gpu(mid, e)} - {""}
 
 
-# The catalog fields that turn on a frontend path the smoke test should reach:
+# The catalog flags that turn on a frontend path the smoke test should reach:
 # of two entries of one size, the one with more of them is the family's pick
-# (gpu_smallest_models), so a tie does not drop, say, tool calling.
-GPU_FEATURE_KEYS = ("tools", "positional_tool_results", "vlm", "reasoning", "think", "audio")
+# (gpu_smallest_models), so a tie does not drop, say, tool calling. Top-level
+# true fields (tools, positional_tool_results, vlm), the "reasoning" label,
+# and details.think, where model_list.json keeps each.
+GPU_FEATURE_KEYS = ("tools", "positional_tool_results", "vlm")
+
+
+def gpu_features(entry: dict) -> int:
+    """How many of the GPU_FEATURE_KEYS flags, the reasoning label and
+    details.think an oga-hipep catalog entry turns on."""
+    labels = entry.get("label") if isinstance(entry.get("label"), list) else []
+    details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
+    return (sum(1 for k in GPU_FEATURE_KEYS if entry.get(k) is True)
+            + ("reasoning" in labels) + (details.get("think") is True))
 
 
 def gpu_smallest_models(catalog: dict[str, dict]) -> dict:
     """Each family with an oga-hipep entry -> its smallest one, by catalog
-    size (a missing size counts as 0), then the most GPU_FEATURE_KEYS, then
-    id: the model hipep_smoke adds for a touched family. ci_select.py calls
-    it too."""
+    size (a missing size counts as 0), then the most features
+    (gpu_features), then id: the model hipep_smoke adds for a touched
+    family. ci_select.py calls it too."""
     best: dict = {}
     for mid, entry in (catalog or {}).items():
         family = family_of(entry)
         if not family or not runs_on_gpu(mid, entry):
             continue
         size = entry.get("size")
-        features = sum(1 for k in GPU_FEATURE_KEYS if entry.get(k) is True)
+        features = gpu_features(entry)
         key = (float(size) if isinstance(size, (int, float)) and not isinstance(size, bool) else 0.0,
                -features, mid)
         if family not in best or key < best[family]:

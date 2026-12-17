@@ -240,8 +240,10 @@ outputs:
       The oga-hipep models Test Windows HIPEP tests on a pull request, a
       merge queue entry or a push to main (changes.py hipep_smoke): the smoke
       model, plus the smallest oga-hipep model of each GPU family the change
-      touches (hipep-families), comma-separated. Empty when the changed files
-      are unknown and on every other event: the whole GPU panel (the nightly).
+      touches (hipep-families; one with new weights is a required model
+      instead, hipep-models), comma-separated. Empty when the change's reach
+      is not known file by file and on every other event: the whole GPU panel
+      (the nightly).
     value: ${{ steps.changes.outputs.hipep_smoke }}
   hipep-core-only:
     description: >

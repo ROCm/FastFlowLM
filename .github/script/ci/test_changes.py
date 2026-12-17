@@ -898,6 +898,23 @@ class HipepSmoke(unittest.TestCase):
         self.assertEqual(changes.gpu_smallest_models(tie), {"x": "z-oga-hipep:1b"})
         del tie["z-oga-hipep:1b"]
         self.assertEqual(changes.gpu_smallest_models(tie), {"x": "a-oga-hipep:1b"})
+        # The reasoning label and details.think count too, where model_list.json keeps them.
+        for flag in ({"label": ["reasoning"]}, {"details": {"family": "y", "think": True}}):
+            with self.subTest(flag=flag):
+                pair = {"0-oga-hipep:1b": {"details": {"family": "y"}, "size": 5},
+                        "b-oga-hipep:1b": {"details": {"family": "y"}, "size": 5, **flag}}
+                self.assertEqual(changes.gpu_smallest_models(pair), {"y": "b-oga-hipep:1b"})
+
+    def test_the_extension_files_run_no_hipep(self):
+        # HIPEP never builds or loads the model-extension bundle: its schema and CMake
+        # package files run chat and the extension jobs, not the GPU job.
+        for path in ("src/schemas/model-extension-manifest-v1.schema.json",
+                     "src/cmake/FastFlowLMModelExtensionConfig.cmake.in",
+                     "src/test/model_extension_gemma4e/x.cpp"):
+            with self.subTest(path=path):
+                self.assertFalse(changes.gpu_suite_test(path))
+                out = self.out(path)
+                self.assertEqual((out["hipep"], out["suites"]), ("false", "chat"))
 
     def test_a_pick_with_new_weights_is_required_not_smoked(self):
         text = (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")
