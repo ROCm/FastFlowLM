@@ -13,13 +13,14 @@ from q4nx import create_converter
 def convert_gguf_to_q4nx(gguf_path: str, q4nx_path: str, override_model_arch:str, weights_type: str = 'language',
                          embed_bf16: str = None, head_bf16: str = None,
                          allow_f16_vision: bool = False, require_bf16_vision: bool = False,
-                         engram: str = None, q41_calib: str = None):
+                         engram: str = None, imatrix: str = None, q41_calib: str = None):
     model = create_converter(gguf_path, override_model_arch)
     # Optional: take token_embd.weight from a BF16 checkpoint instead of the GGUF.
     # Set before convert() so it does not change the abstract convert() signature.
     model.embed_bf16_path = embed_bf16
     model.head_bf16_path = head_bf16
     model.engram_path = engram
+    model.imatrix_path = imatrix
     model.q41_calib_path = q41_calib
     model.allow_f16_vision = allow_f16_vision
     model.require_bf16_vision = require_bf16_vision
@@ -73,6 +74,10 @@ def main():
     parser.add_argument('--engram', dest='engram', default=None,
                         help='Qwen4-35B-A3B only: the Q8_0 GGUF holding the n-gram embedding table. It is not copied; '
                              'model.q4nx records its file name, row size and data offset for the engine to mmap.')
+    parser.add_argument('--imatrix', dest='imatrix', default=None,
+                        help='Gemma-4-26B-A4B only: llama.cpp GGUF importance matrix used to quantize the BF16 '
+                             'ffn_down / ffn_down_exps (zero-padded to a multiple of 256) to Q4_K, per expert as '
+                             'llama-quantize --imatrix does. Without it that quantization is unweighted.')
     parser.add_argument('--q41-calib', dest='q41_calib', default=None, metavar='CALIB_SAFETENSORS',
                         help='-t npu_q41 only (Qwen3-ASR / R2T2, Qwen3-TTS talker): fit the Q4_1 copies with GPTQ against these calibration '
                              'statistics (mean x^T x at each matrix input) instead of round-to-nearest. Same file layout and '
@@ -103,6 +108,8 @@ def main():
         parser.error(f'--embed-bf16 file does not exist: {args.embed_bf16}')
     if args.engram and not os.path.exists(args.engram):
         parser.error(f'--engram file does not exist: {args.engram}')
+    if args.imatrix and not os.path.exists(args.imatrix):
+        parser.error(f'--imatrix file does not exist: {args.imatrix}')
     if args.q41_calib and args.weights_type != 'npu_q41':
         parser.error('--q41-calib is only for -t npu_q41')
     if args.q41_calib and not os.path.exists(args.q41_calib):
@@ -111,7 +118,7 @@ def main():
     model = convert_gguf_to_q4nx(input_path, output_folder, args.force_model_type, weights_type=args.weights_type,
                          embed_bf16=args.embed_bf16, head_bf16=args.head_bf16,
                          allow_f16_vision=args.allow_f16_vision, require_bf16_vision=args.require_bf16_vision,
-                         engram=args.engram, q41_calib=args.q41_calib)
+                         engram=args.engram, imatrix=args.imatrix, q41_calib=args.q41_calib)
     verifier_name = getattr(model, 'vision_hf_verifier', None)
     if args.weights_type == 'vision' and args.verify_hf:
         if not verifier_name:

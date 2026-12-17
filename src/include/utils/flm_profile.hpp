@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 #include <string>
 
 namespace flm_prof {
@@ -35,7 +36,9 @@ inline double ms_between(clock::time_point a, clock::time_point b) {
 
 inline void emit(const char* name, double ms, const std::string& extra = {}) {
     if (!on()) return;
-    std::fprintf(stderr, "[MCVPROF] %lld %s %.3f %s\n", to_us(clock::now()), name, ms, extra.c_str());
+    char head[160];
+    std::snprintf(head, sizeof(head), "[MCVPROF] %lld %s %.3f ", to_us(clock::now()), name, ms);
+    std::cerr << (std::string(head) + extra + "\n") << std::flush;
 }
 
 inline void since(const char* name, clock::time_point t0, const std::string& extra = {}) {

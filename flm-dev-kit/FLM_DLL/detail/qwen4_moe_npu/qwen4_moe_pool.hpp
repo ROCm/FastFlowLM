@@ -61,10 +61,27 @@ inline int pool_fan() {
     return f;
 }
 
+/// \brief whether pool() pins its threads, one per core first (Windows; Q4M_POOL_PIN=0: off). On the Balanced power
+///        plan Windows packs a job's threads onto the two threads of a core and onto few cores: a layer's delta rule
+///        (32 v heads, 2K tokens) took 9-12 ms on the pool against 4 on Linux, for 2.2 ms against 1.8 for one head on
+///        one thread; pinned, 6 ms. Off when the pool has more threads than the process has logical CPUs. Linux
+///        spreads them by itself (and a thread made there takes its maker's pinning: the compute thread's would bind
+///        the OpenMP team and the side thread to its CPU)
+bool pool_pin();
+/// \brief pin the calling thread to the logical CPU of pool part p when pool_pin(): parts 0 .. cores - 1 one per
+///        core, then the cores' second threads. Part 0 is the caller's: the engine's compute thread pins itself to it
+void pin_part(int p);
+
 class host_pool {
 public:
-    explicit host_pool(int threads) : T(std::max(1, threads)), F(pool_fan()), go(std::max(1, threads)) {
-        for (int t = 1; t < T; t++) workers.emplace_back([this, t] { _work(t); });
+    /// \brief pin: each worker pins itself to its part's CPU (pin_part)
+    explicit host_pool(int threads, bool pin = false)
+        : T(std::max(1, threads)), F(pool_fan()), go(std::max(1, threads)) {
+        for (int t = 1; t < T; t++)
+            workers.emplace_back([this, t, pin] {
+                if (pin) pin_part(t);
+                _work(t);
+            });
     }
     ~host_pool() {
         stop.store(true);
@@ -216,7 +233,7 @@ private:
 
 /// \brief the pool, pool_threads() wide, made on first use (one pass runs at a time: the engine's compute thread)
 inline host_pool& pool() {
-    static host_pool p(pool_threads());
+    static host_pool p(pool_threads(), pool_pin());
     return p;
 }
 

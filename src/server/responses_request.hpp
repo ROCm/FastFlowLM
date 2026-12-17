@@ -46,6 +46,30 @@ inline std::string text_parts(const json& parts, const std::string& field,
     return text;
 }
 
+inline json text_or_image_parts(const json& parts, const std::string& field) {
+    if (!parts.is_array()) throw request_error(field, "expected an array");
+    json content = json::array();
+    std::string text;
+    bool has_image = false;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const auto path = field + "[" + std::to_string(i) + "].";
+        const auto& type = member(parts[i], "type", path, json::value_t::string);
+        if (type == "input_text") {
+            const auto& value = member(parts[i], "text", path, json::value_t::string);
+            text += value.get_ref<const std::string&>();
+            content.push_back({{"type", "text"}, {"text", value}, {"_source_path", path + "text"}});
+        } else if (type == "input_image") {
+            const auto& url = member(parts[i], "image_url", path, json::value_t::string);
+            content.push_back({{"type", "image_url"}, {"_source_path", path + "image_url"},
+                               {"image_url", {{"url", url}}}});
+            has_image = true;
+        } else {
+            throw request_error(path + "type", "expected input_text or input_image");
+        }
+    }
+    return has_image ? content : json(text);
+}
+
 inline json to_chat_request(const json& req) {
     if (!req.is_object()) throw request_error("body", "expected an object");
     // null means unset for every optional field; only a value that asks for server state is refused.
@@ -191,7 +215,7 @@ inline json to_chat_request(const json& req) {
                     if (!item.contains("output")) throw request_error(p + "output", "missing function output");
                     const auto& out = item["output"];
                     messages.push_back({{"role","tool"},{"tool_call_id",id},{"content",out.is_string() ?
-                        out.get<std::string>() : text_parts(out, p + "output", "input_text")}});
+                        json(out.get<std::string>()) : text_or_image_parts(out, p + "output")}});
                 }
             } else throw request_error(p + "type", "unsupported input item");
         }

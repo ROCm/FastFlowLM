@@ -14,7 +14,7 @@
 #include "minicpm_v_4_7_moe_prefill.hpp"
 #include "utils/avx512_util.hpp"
 
-struct minicpm_v_4_7_moe_npu::Impl{
+struct FLM_ENGINE_LOCAL minicpm_v_4_7_moe_npu::Impl{
     /// @brief constexprs
     static constexpr f32 inv_freq[32] = {
         1.000000000e+00, 6.042963862e-01, 3.651741445e-01, 2.206733972e-01, 1.333521456e-01, 8.058421314e-02, 4.869675264e-02, 2.942727320e-02,

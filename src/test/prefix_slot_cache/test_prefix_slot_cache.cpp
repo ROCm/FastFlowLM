@@ -2,12 +2,25 @@
 /// \brief PrefixSlotCache against a fake engine: which snapshot a prompt resumes from, what is evicted, and that the
 ///        snapshots live in the cache (the engine only reads one out and writes one back). No NPU needed.
 #include "prefix_slot_cache.hpp"
+#include "kv_spill.hpp"
 
+#include <chrono>
+#include <cstddef>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <numeric>
 #include <string>
 #include <vector>
+
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace {
 int failures = 0;
@@ -28,6 +41,7 @@ public:
     bool filled = false;
     int context_length = 0;
     int kv_from = 0;
+    std::vector<int> rows;  // stands for the K/V rows from kv_from on: a pattern write_state checks
     size_t estimate_bytes(int length, int from) const { return fixed_ + static_cast<size_t>(std::max(length - from, 0)) * row_; }
 
 private:
@@ -46,16 +60,22 @@ public:
     bool fail_restore = false;
 
     fake_state* new_state() { return new fake_state(state_bytes, row_bytes); }
+    static std::vector<int> pattern(int length, int kv_from) {
+        std::vector<int> rows;
+        for (int i = kv_from; i < length; i++) rows.push_back(i * 7 + length);
+        return rows;
+    }
     int read_state(fake_state& s, int kv_from) {
         calls.push_back("read");
         s.filled = true;
         s.context_length = length;
         s.kv_from = std::clamp(kv_from, 0, length);
+        s.rows = pattern(length, s.kv_from);
         return length;
     }
     int write_state(const fake_state& state) {
         calls.push_back("write");
-        if (fail_restore || !state.filled) return -1;
+        if (fail_restore || !state.filled || state.rows != pattern(state.context_length, state.kv_from)) return -1;
         length = state.context_length;
         return length;
     }
@@ -65,6 +85,32 @@ public:
         return state.filled ? state.context_length : -1;
     }
 };
+
+/// \brief state_save of the fake engine: written in 5-byte pieces, so the cache must not rely on how the bytes are split
+int fake_save(const flm_state* raw, flm_state_write_fn write, void* ctx) {
+    const auto* s = reinterpret_cast<const fake_state*>(raw);
+    if (!s->filled) return -1;
+    std::vector<char> bytes(3 * sizeof(int) + s->rows.size() * sizeof(int));
+    const int head[3] = {0x46414b45, s->context_length, s->kv_from};
+    std::memcpy(bytes.data(), head, sizeof(head));
+    std::memcpy(bytes.data() + sizeof(head), s->rows.data(), s->rows.size() * sizeof(int));
+    for (size_t at = 0; at < bytes.size(); at += 5) {
+        if (write(ctx, bytes.data() + at, std::min<size_t>(5, bytes.size() - at)) != 0) return -1;
+    }
+    return 0;
+}
+/// \brief state_load of the fake engine: refuses a stream that does not start with its tag
+int fake_load(flm_state* raw, flm_state_read_fn read, void* ctx) {
+    auto* s = reinterpret_cast<fake_state*>(raw);
+    int head[3] = {};
+    if (read(ctx, head, sizeof(head)) != 0 || head[0] != 0x46414b45 || head[2] < 0 || head[1] < head[2]) return -1;
+    s->rows.resize(static_cast<size_t>(head[1] - head[2]));
+    if (!s->rows.empty() && read(ctx, s->rows.data(), s->rows.size() * sizeof(int)) != 0) return -1;
+    s->context_length = head[1];
+    s->kv_from = head[2];
+    s->filled = true;
+    return s->context_length;
+}
 
 /// \brief the flm_state_api table of the fake engine, as a library would export it
 static const flm_state_api* fake_api() {
@@ -78,7 +124,22 @@ static const flm_state_api* fake_api() {
         [](const flm_state* s) { return reinterpret_cast<const fake_state*>(s)->context_length; },
         [](const flm_state* s) { return reinterpret_cast<const fake_state*>(s)->kv_from; },
         [](const flm_state* s, int length, int from) { return reinterpret_cast<const fake_state*>(s)->estimate_bytes(length, from); },
+        fake_save,
+        fake_load,
     };
+    return &api;
+}
+
+/// \brief the same table as a version-1 library exports it: no state_save / state_load
+static const flm_state_api* fake_api_v1() {
+    static const flm_state_api api = [] {
+        flm_state_api a = *fake_api();
+        a.version = 1;
+        a.struct_size = offsetof(flm_state_api, state_save);
+        a.state_save = nullptr;
+        a.state_load = nullptr;
+        return a;
+    }();
     return &api;
 }
 
@@ -723,6 +784,239 @@ void test_report() {
     rep = cache.report();
     CHECK(rep.dropped >= 1 && rep.saved.size() == 2 && rep.saved[0].slot == 3 && rep.saved[1].slot == 4);
 }
+
+/// \brief a folder of its own for the spill tests, removed at the end
+struct temp_dir {
+    std::filesystem::path path;
+    temp_dir() {
+        path = std::filesystem::temp_directory_path() / ("flm_psc_test_" + std::to_string(std::rand()));
+        std::filesystem::remove_all(path);
+        std::filesystem::create_directories(path);
+    }
+    ~temp_dir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    std::string file(const std::string& name) const { return (path / name).string(); }
+};
+
+/// \brief a cache with a shared head, an end slot that keeps only the rows after it, and a self-contained end slot
+struct spill_fixture {
+    fake_engine e;
+    PrefixSlotCache cache;
+    std::vector<int> sys = seq(1, 600), a, b;
+    spill_fixture() {
+        cache.configure(-1, 8);
+        cache.attach(&e, fake_api());
+        a = cat(sys, seq(5000, 300));
+        prefill(cache, e, a, sys.size());  // head (boundary, 600) + end (900, kv_from 600)
+        b = seq(9000, 700);
+        prefill(cache, e, b, 0);           // end (700, self-contained), used last
+    }
+};
+
+void test_spill_round_trip() {
+    std::printf("spill / restore: every slot comes back, with its kind and order, and serves the same prompts\n");
+    temp_dir dir;
+    const std::string file = dir.file("m.kvspill");
+    {
+        spill_fixture f;
+        CHECK(f.cache.slot_count() == 3 && f.cache.can_spill());
+        const auto spilled = f.cache.spill(file, "model A", size_t(1) << 40);
+        CHECK(spilled.error.empty() && spilled.slots == 3 && spilled.skipped == 0 && spilled.bytes > 0);
+        CHECK(std::filesystem::exists(file) && !std::filesystem::exists(file + ".tmp"));
+        CHECK(f.cache.slot_count() == 3);  // spilling leaves the cache as it was
+    }
+    CHECK(fake_state::alive == 0);
+
+    spill_fixture g;  // the same prompts give the same tokens; a fresh cache reads the file back
+    g.cache.forget_all();
+    const auto restored = g.cache.restore(file, "model A");
+    CHECK(restored.error.empty() && restored.slots == 3 && restored.skipped == 0);
+    CHECK(!std::filesystem::exists(file));  // read once
+    CHECK(g.cache.slot_count() == 3);
+    g.cache.clear_live();
+    // the end slot resumes through its head: write_kv of the end rows, then write of the head
+    g.e.calls.clear();
+    CHECK(resume(g.cache, cat(g.a, seq(7000, 20))) == g.a.size());
+    CHECK(g.e.calls.size() == 2 && g.e.calls[0] == "write_kv" && g.e.calls[1] == "write");
+    CHECK(resume(g.cache, cat(g.b, seq(7100, 20))) == g.b.size());
+    CHECK(resume(g.cache, cat(g.sys, seq(7200, 20))) == g.sys.size());
+    // the restored slots are evicted in the order they were used before the spill: the head stays longest
+    const auto rep = g.cache.report();
+    CHECK(rep.slots_used == 3);
+}
+
+void test_spill_budget() {
+    std::printf("spill: max_bytes keeps the head first and never an end slot without its head\n");
+    temp_dir dir;
+    spill_fixture f;
+    const size_t head = (1u << 20) + 600 * 1024, end_b = (1u << 20) + 700 * 1024;
+    // room for the head and one more self-contained slot: the dependent end slot (300 rows) fits too, so cut below it
+    auto s1 = f.cache.spill(dir.file("1.kvspill"), "m", head + 100);
+    CHECK(s1.error.empty() && s1.slots == 1 && s1.skipped == 2);
+    auto s2 = f.cache.spill(dir.file("2.kvspill"), "m", head + end_b);
+    CHECK(s2.error.empty() && s2.slots == 2 && s2.skipped == 1);  // head + most recent end (b); a's end over budget
+    auto s3 = f.cache.spill(dir.file("3.kvspill"), "m", 100);
+    CHECK(!s3.error.empty() && s3.slots == 0 && !std::filesystem::exists(dir.file("3.kvspill")));
+
+    // a restore into a cache with a smaller budget takes what fits, in file order (heads first)
+    fake_engine e;
+    PrefixSlotCache small;
+    small.configure(2, 8);  // 2 MiB: the head only
+    small.attach(&e, fake_api());
+    const auto r = small.restore(dir.file("2.kvspill"), "m");
+    CHECK(r.error.empty() && r.slots == 1 && r.skipped == 1 && small.slot_count() == 1);
+}
+
+void test_spill_refused() {
+    std::printf("restore: another identity, another engine shape, a flipped byte, a cut file, a version-1 library\n");
+    temp_dir dir;
+    spill_fixture f;
+    const std::string file = dir.file("m.kvspill");
+    auto respill = [&] { CHECK(f.cache.spill(file, "model A", size_t(1) << 40).slots == 3); };
+
+    respill();
+    {
+        fake_engine e;
+        PrefixSlotCache other;
+        other.configure(-1, 8);
+        other.attach(&e, fake_api());
+        auto r = other.restore(file, "model B");
+        CHECK(r.slots == 0 && r.error.find("another model") != std::string::npos && other.slot_count() == 0);
+        CHECK(!std::filesystem::exists(file));
+    }
+    respill();
+    {
+        fake_engine e;
+        e.row_bytes = 2048;  // other layers or KV width
+        PrefixSlotCache other;
+        other.configure(-1, 8);
+        other.attach(&e, fake_api());
+        auto r = other.restore(file, "model A");
+        CHECK(r.slots == 0 && r.error.find("other states") != std::string::npos);
+    }
+    respill();
+    {
+        // flip one byte deep in the last slot's state bytes: that slot is skipped, the others come back
+        const auto size = std::filesystem::file_size(file);
+        std::fstream io(file, std::ios::in | std::ios::out | std::ios::binary);
+        io.seekg(static_cast<std::streamoff>(size - 100));
+        char c = 0;
+        io.read(&c, 1);
+        c ^= 0x40;
+        io.seekp(static_cast<std::streamoff>(size - 100));
+        io.write(&c, 1);
+        io.close();
+        fake_engine e;
+        PrefixSlotCache other;
+        other.configure(-1, 8);
+        other.attach(&e, fake_api());
+        auto r = other.restore(file, "model A");
+        CHECK(r.error.empty() && r.slots == 2 && r.skipped == 1);
+    }
+    respill();
+    {
+        // cut the file in the middle of the last slot: the slots before it come back
+        std::filesystem::resize_file(file, std::filesystem::file_size(file) - 50);
+        fake_engine e;
+        PrefixSlotCache other;
+        other.configure(-1, 8);
+        other.attach(&e, fake_api());
+        auto r = other.restore(file, "model A");
+        CHECK(r.slots == 2 && r.error == "the file ends early");
+    }
+    {
+        // not a spill file at all
+        std::ofstream(file, std::ios::binary) << "hello";
+        fake_engine e;
+        PrefixSlotCache other;
+        other.configure(-1, 8);
+        other.attach(&e, fake_api());
+        auto r = other.restore(file, "model A");
+        CHECK(r.slots == 0 && !r.error.empty() && !std::filesystem::exists(file));
+        CHECK(other.restore(file, "model A").error.empty());  // no file: nothing to do, no error
+    }
+    {
+        fake_engine e;
+        PrefixSlotCache old;
+        old.configure(-1, 8);
+        old.attach(&e, fake_api_v1());
+        prefill(old, e, seq(1, 700), 0);
+        CHECK(old.slot_count() == 1 && !old.can_spill());
+        auto s = old.spill(file, "model A", size_t(1) << 40);
+        CHECK(s.slots == 0 && s.error.find("version 2") != std::string::npos && !std::filesystem::exists(file));
+    }
+    {
+        fake_engine e;
+        PrefixSlotCache empty;
+        empty.configure(-1, 8);
+        empty.attach(&e, fake_api());
+        auto s = empty.spill(file, "model A", size_t(1) << 40);
+        CHECK(s.slots == 0 && s.error.empty() && !std::filesystem::exists(file));  // nothing to keep
+    }
+}
+
+void test_spill_dir() {
+    std::printf("--kv-spill-dir: a folder per server, folders of exited servers removed, budget, cleanup\n");
+    namespace fs = std::filesystem;
+    temp_dir dir;
+    // an exited server (no such pid) left a spill file; another file of the user sits next to it
+    fs::create_directories(dir.path / "flm-4000000000");
+    std::ofstream(dir.path / "flm-4000000000" / "0123.kvspill") << "x";
+    fs::create_directories(dir.path / "flm-4000000001");
+    std::ofstream(dir.path / "flm-4000000001" / "notes.txt") << "keep";
+    std::ofstream(dir.path / "other.kvspill") << "keep";
+    CHECK(!flm::kv_spill::process_alive(4000000000ul));
+
+    flm::kv_spill::SpillDir spill;
+    std::string error;
+    CHECK(spill.open(dir.path.string(), 3000, error) && spill.enabled() && error.empty());
+    CHECK(spill.orphans_removed() == 2);
+    CHECK(!fs::exists(dir.path / "flm-4000000000"));
+    CHECK(fs::exists(dir.path / "flm-4000000001" / "notes.txt"));  // only spill files are deleted
+    CHECK(fs::exists(dir.path / "other.kvspill"));                 // outside a flm-<pid> folder: not ours
+
+    const std::string a = spill.file_for("model A"), b = spill.file_for("model B");
+    CHECK(a != b && a == spill.file_for("model A"));
+    std::ofstream(a, std::ios::binary) << std::string(2000, 'a');
+    std::ofstream(b, std::ios::binary) << std::string(2000, 'b');
+    fs::last_write_time(a, fs::last_write_time(b) - std::chrono::seconds(10));
+    CHECK(spill.prune(b) == 1 && !fs::exists(a) && fs::exists(b));  // over 3000 bytes: the older one goes
+    std::ofstream(a, std::ios::binary) << std::string(4000, 'a');
+    CHECK(spill.prune(a) == 1 && fs::exists(a) && !fs::exists(b));  // the file just written stays, even alone over budget
+
+    const fs::path own = fs::path(a).parent_path();
+    spill.close();
+    CHECK(!spill.enabled() && !fs::exists(own));
+
+    flm::kv_spill::SpillDir bad;
+    std::ofstream(dir.path / "a_file") << "x";
+    CHECK(!bad.open((dir.path / "a_file").string(), 1, error) && !error.empty() && !bad.enabled());
+}
+
+#ifndef _WIN32
+void test_spill_dir_signal() {
+    std::printf("--kv-spill-dir: a server stopped by a signal empties its folder and still dies of that signal\n");
+    namespace fs = std::filesystem;
+    temp_dir dir;
+    std::fflush(stdout);
+    const pid_t child = fork();
+    if (child == 0) {
+        flm::kv_spill::SpillDir spill;
+        std::string error;
+        if (!spill.open(dir.path.string(), 1 << 20, error)) _exit(2);
+        std::ofstream(spill.file_for("model A"), std::ios::binary) << "spilled";
+        raise(SIGTERM);
+        sleep(10);
+        _exit(3);  // the signal did not stop the process
+    }
+    int status = 0;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+    CHECK(!fs::exists(dir.path / ("flm-" + std::to_string(child))));
+}
+#endif
 } // namespace
 
 int main() {
@@ -747,6 +1041,13 @@ int main() {
     test_picture_replaced_keeps_others();
     test_restore_failure_and_off();
     test_report();
+    test_spill_round_trip();
+    test_spill_budget();
+    test_spill_refused();
+    test_spill_dir();
+#ifndef _WIN32
+    test_spill_dir_signal();
+#endif
     if (failures > 0) {
         std::printf("%d check(s) failed\n", failures);
         return 1;

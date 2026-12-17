@@ -23,6 +23,7 @@ const ModelSpec kSnapshot{"qwen36", "Qwen3.6", 131072, Continuation::kAnywhere, 
 const ModelSpec kReplay{"qwen35", "Qwen3.5", 32768, Continuation::kAnywhere, Rewind::kReplay};
 const ModelSpec kFromStart{"qwen3", "Qwen3", 4096, Continuation::kFromStart, Rewind::kSeek};
 const ModelSpec kFromPage{"gemma4", "Gemma 4", 16384, Continuation::kFromPage, Rewind::kSeek};
+const ModelSpec kSeekAnywhere{"hunyuan_dense", "Hy-MT3", 131072, Continuation::kAnywhere, Rewind::kSeek};
 
 constexpr std::int64_t kVocab = 300000;
 constexpr std::size_t kContinue = fake_corelib::kPositionContinue;
@@ -384,6 +385,24 @@ void TestAnUnpagedFromPageContinuationRerunsFromZero() {
     TEST_REQUIRE(Last().rows == 12 && Last().position == 0);
 }
 
+void TestASeekModelThatTakesAPassAnywhereRunsOnlyTheNewRowsAfterARestore() {
+    Harness h(kSeekAnywhere, 8192);
+    auto pinned = Ids(66);
+    (void)h.engine->prefill(pinned);
+    (void)h.engine->checkpoint();
+    std::vector<int> first(26, 7);
+    (void)h.engine->prefill(first);
+    TEST_REQUIRE(Last().position == 66 && Last().rows == 26);
+    (void)h.engine->forward(1);
+    const auto forwards = S().model_forwards.size();
+    TEST_REQUIRE(h.engine->restore() == 66);
+    TEST_REQUIRE(S().model_forwards.size() == forwards);
+    std::vector<int> second(30, 9);
+    (void)h.engine->prefill(second);
+    TEST_REQUIRE(Last().position == 66 && Last().rows == 30 && Last().logits);
+    TEST_REQUIRE(h.engine->get_current_context_length() == 96);
+}
+
 void TestAPagedContinuationRerunsOnlyItsPage() {
     Harness h(kFromPage, 16384);
     auto ids = Ids(5000);
@@ -512,6 +531,7 @@ int main() {
     RUN(TestASeekRestoreOntoAnUnchangedPrefixMovesOnlyThePosition);
     RUN(TestASeekRestoreAfterTheCacheWasOverwrittenReplays);
     RUN(TestAnUnpagedFromPageContinuationRerunsFromZero);
+    RUN(TestASeekModelThatTakesAPassAnywhereRunsOnlyTheNewRowsAfterARestore);
     RUN(TestAPagedContinuationRerunsOnlyItsPage);
     RUN(TestAPagedContinuationOnABoundaryRunsOnlyTheNewRows);
     RUN(TestGrowingASeekModelReplaysIntoTheNewSession);

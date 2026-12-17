@@ -32,12 +32,16 @@
 
 /// A saved text context: what hybrid_engine_state holds (delta-net blobs in `state`, attention K/V rows in `kv_k` / `kv_v`,
 /// the lengths and the rope position) plus what only this engine keeps.
-class qwen38_engine_state : public hybrid_engine_state {
+class FLM_ENGINE_LOCAL qwen38_engine_state : public hybrid_engine_state {
 public:
     using hybrid_engine_state::hybrid_engine_state;
     std::vector<int>   ids;        ///< committed_ids: the ids that have K/V rows, size() == context_length
     std::vector<float> hist;       ///< the hidden history the MTP head drafts from, [rows][D]
     int                hist_base = 0;   ///< context position of hist row 0
+
+protected:
+    bool save_more(state_out& out) const override { out.vec(ids).vec(hist).pod(hist_base); return out.ok(); }
+    bool load_more(state_in& in) override { in.vec(ids).vec(hist).pod(hist_base); return in.ok(); }
 };
 
 struct qwen3_8mtp_npu::Impl {

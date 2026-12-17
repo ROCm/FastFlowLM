@@ -9,6 +9,7 @@ A utility for converting GGUF model files into the Q4NX format. This tool suppor
 ## Supported Models
 Based on the configuration, the converter supports several model architectures, including:
 - Gemma 3
+- Gemma 4 26B-A4B (MoE; Q4_K body, BF16 `ffn_down`/`ffn_down_exps` padded and quantized here, `--imatrix`)
 - GPT-OSS
 - Hunyuan (dense, e.g. Hy-MT2-1.8B)
 - LFM 2
