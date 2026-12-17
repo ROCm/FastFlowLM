@@ -1,8 +1,11 @@
 #include "AutoModel/context_length.hpp"
 #include "model_residency.hpp"
 #include <nlohmann/json.hpp>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 
 using namespace flm::residency;
@@ -86,7 +89,36 @@ static_assert(reason_is(fallback_reason(65536, 13312, true && peers_compatible("
 static_assert(reason_is(fallback_reason(65536, 10240, true && peers_compatible("", "gemma3")), "uncalibrated model or settings"));
 static_assert(reason_is(fallback_reason(65536, 13312, true && peers_compatible("gemma3", "qwen3.5")), "uncalibrated model or settings"));
 
+// Linux /proc/meminfo reading.
+static_assert(mem_available_mib("MemTotal:       65536000 kB\nMemFree:        1000 kB\nMemAvailable:   58720256 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n") == 57344);
+static_assert(mem_available_mib("MemAvailable:   23068672 kB\n") == 22528); // 16384 + 6144 MiB
+static_assert(mem_available_mib("MemAvailable: 23068672 kB") == 22528);     // no trailing newline
+static_assert(mem_available_mib("MemAvailable:\t1024 kB\n") == 1);
+static_assert(mem_available_mib("MemAvailable: 1023 kB\n") == 0);           // rounds down
+static_assert(mem_available_mib("") == 0);
+static_assert(mem_available_mib("MemTotal: 100 kB\nMemFree: 50 kB\n") == 0);   // field missing
+static_assert(mem_available_mib("XMemAvailable: 9999999 kB\n") == 0);          // other key
+static_assert(mem_available_mib("MemAvailable:\n") == 0);                      // no number
+static_assert(mem_available_mib("MemAvailable: abc kB\n") == 0);
+static_assert(mem_available_mib("MemAvailable: 1024\n") == 0);                 // no unit
+static_assert(mem_available_mib("MemAvailable: 1024 MB\n") == 0);              // unexpected unit
+static_assert(mem_available_mib("MemAvailable: 99999999999999999999999 kB\n") == 0); // overflow
+// Swap does not enter the reading, so a host without swap is not seen as having no memory.
+static_assert(mem_available_mib("MemAvailable: 58720256 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n") == 57344);
+// The calibrated pair on a 64 GB Linux host (about 56 GiB available): either one loads next to the other.
+static_assert(!fallback_reason(mem_available_mib("MemAvailable: 59000000 kB\n"), 10240, true));
+static_assert(!fallback_reason(mem_available_mib("MemAvailable: 59000000 kB\n"), 16384, true));
+// An unreadable meminfo still switches instead of co-loading.
+static_assert(reason_is(fallback_reason(mem_available_mib("garbage"), 10240, true), "host headroom unavailable"));
+
 int main() {
+#ifdef __linux__
+    {
+        std::ifstream meminfo("/proc/meminfo");
+        const std::string text((std::istreambuf_iterator<char>(meminfo)), std::istreambuf_iterator<char>());
+        if (!mem_available_mib(text)) return 8; // the real file must parse
+    }
+#endif
     // Exercise production flm::context_length_for resolution against Gemma 3 4B NPU/GPU defaults.
     const nlohmann::json gemma_npu = {{"default_context_length", 65536}};
     const nlohmann::json gemma_gpu = {{"default_context_length", 32768}};
