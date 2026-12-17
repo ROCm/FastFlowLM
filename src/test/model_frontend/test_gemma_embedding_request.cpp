@@ -34,7 +34,7 @@ std::vector<int> Tokenizer::encode(const std::string& text) {
     encoded_text = text;
     return encoded_ids;
 }
-void AutoEmbeddingModel::_shared_load_model(std::string, json, bool) {
+void AutoEmbeddingModel::_shared_load_model(std::string, json, bool, const EngineFactory&) {
     throw std::logic_error("The request test must not load weights");
 }
 

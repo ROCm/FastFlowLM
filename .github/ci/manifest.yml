@@ -120,6 +120,12 @@ rules:
              ".github/workflows/{build-container,release,signing-test,ci-alert,devkit-auto-swap,devkit-swap-review}.yml",
              ".github/actionlint.yaml", ".github/dependabot.yml", ".github/scan_tools_configs/**"],
      impact: ci-unit}
+  # The oga-hipep bench: Test Windows HIPEP runs it on the full tier only
+  # (its "Bench" step), so no job of a pull request does, and it is no part
+  # of the harness the suites run on; ci/test_hipep_bench.py tests it. Not
+  # in changes.py, which is frozen and still runs every suite for it
+  # (test_select.py PATH_DIFFERENCES) until the cutover.
+  - {paths: [".github/script/npu_test/bench.py"], impact: ci-unit}
   - {paths: ["Dockerfile", ".github/script/npu_test/tools/{build_asr_eval,make_vision_assets}.py",
              ".github/script/npu_test/assets/{test_audio.mp3,test_image2.jpg}",
              ".github/script/assets/d3_goldens_flash.jsonl",
@@ -197,6 +203,8 @@ rules:
 
   # The server and the command line.
   - {paths: ["src/server/multipart.{cpp,hpp}"], impact: asr}
+  # The rerank endpoint dispatches to the Qwen3 reranker alone (changes.py SUBSYSTEMS).
+  - {paths: ["src/server/rerank_handler.cpp"], impact: family, families: [qwen3-reranker]}
   - {paths: ["src/server/**", "src/src/**", "src/runner/**", "src/pull/**"], impact: server}
 
   # Speech-only code (changes.py ASR_ONLY): the whole ASR set.
@@ -213,8 +221,12 @@ rules:
   # One family's code (changes.py SUBSYSTEMS, ENGINES, CORE_FAMILIES).
   - {paths: ["src/{common,include}/cohere_asr/**"], impact: family, families: [cohere-transcribe2]}
   - {paths: ["src/{common,include}/parakeet_tdt/**"], impact: family, families: [parakeet-tdt-v2, parakeet-tdt-v3]}
+  - {paths: ["src/{common,include}/AutoEmbeddingModel/modeling_gemma_embedding.*"], impact: family,
+     families: [embed-gemma]}
+  - {paths: ["src/{common,include}/AutoEmbeddingModel/modeling_embedding_gemma2.*"], impact: family,
+     families: [embed-gemma2]}
   - {paths: ["src/{common,include}/AutoEmbeddingModel/**", "src/include/embedding_model.hpp"],
-     impact: family, families: [embed-gemma]}
+     impact: family, families: [embed-gemma, embed-gemma2]}
   - {paths: ["src/{common,include}/{decision,AutoDecisionModel}/{d1_,d1o_}**", "src/include/models/d1/**"],
      impact: family, families: [d1]}
   - {paths: ["src/{common,include}/{decision,AutoDecisionModel}/**", "src/include/decision_model.hpp"],

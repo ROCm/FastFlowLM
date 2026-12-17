@@ -1950,6 +1950,38 @@
                 "footprint": 0.61
             }
         },
+        "embed-gemma2": {
+            "740m": {
+                "model_kind": "embedding",
+                "supported_platforms": ["aie2p"],
+                "name": "EmbeddingGemma-2-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/EmbeddingGemma-2-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/EmbeddingGemma-2-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/EmbeddingGemma-2-NPU2",
+                "size": 1401451187,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "vision_weight.q4nx",
+                    "audio_weight.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json"
+                ],
+                "default_context_length": 8192,
+                "details": {
+                    "format": "NPU2",
+                    "family": "embed-gemma2",
+                    "think": false,
+                    "parameter_size": "740M",
+                    "quantization_level": "BFP16"
+                },
+                "label":[
+                    "embeddings"
+                ],
+                "footprint": 1.8
+            }
+        },
         "d3": {
             "edge": {
                 "supported_platforms": ["aie2p"],
@@ -2402,6 +2434,8 @@
             "4b": {
                 "supported_platforms": ["aie2p"],
                 "name": "Gemma3-4B-NPU2",
+                "residency_peak_mib": {"flm": 13312},
+                "residency_group": "gemma3",
                 "url": "https://huggingface.co/FastFlowLM/Gemma3-4B-NPU2",
                 "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma3-4B-NPU2/tree/main",
                 "ms_url": "https://modelscope.cn/models/amd/Gemma3-4B-NPU2",
@@ -3606,6 +3640,8 @@
         "gemma3-oga-hipep": {
             "4b": {
                 "name": "Gemma3-4B-it_gpuep_1.0_gpu_128",
+                "residency_peak_mib": {"oga-hipep": 14336},
+                "residency_group": "gemma3",
                 "url": "https://huggingface.co/amd/Gemma3-4B-it_gpuep_1.0_gpu_128/resolve/95ad0ea5250a8b138b49c359207b7236631ac0cd",
                 "file_url": "https://huggingface.co/api/models/amd/Gemma3-4B-it_gpuep_1.0_gpu_128/tree/95ad0ea5250a8b138b49c359207b7236631ac0cd",
                 "size": 4354661283,

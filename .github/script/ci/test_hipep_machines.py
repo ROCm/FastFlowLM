@@ -199,7 +199,8 @@ class Standby(unittest.TestCase):
 
 class Minutes(unittest.TestCase):
     """A job's timeout: 600 with the change's models, 360 on the full tier, 120
-    below it, and two hours more when it tests a model with a long API run."""
+    below it, two hours more when it tests a model with a long API run, and
+    three more on the full tier, which benches its models after the suites."""
     MACHINES = hipep_machines.load(config(machine("stx-halo", "stx-halo"), NPU_RUNNERS))
     CATALOG = json.loads(CATALOG)
     CATALOG["models"]["step3.5-flash-oga-hipep"] = {
@@ -214,8 +215,12 @@ class Minutes(unittest.TestCase):
 
     def test_without_a_long_run(self):
         self.assertEqual(self.minutes(), [("stx-halo", 120), ("npu-runners", 120)])
-        self.assertEqual(self.minutes("full"), [("stx-halo", 480), ("npu-runners", 120)])
+        # 360, 120 for step3.5's API run and 180 for the bench; the shared
+        # runners stay on the pr tier (max-tier), which benches nothing.
+        self.assertEqual(self.minutes("full"), [("stx-halo", 660), ("npu-runners", 120)])
         self.assertEqual(self.minutes(changed="gemma3-oga-hipep:4b"), [("stx-halo", 600), ("npu-runners", 120)])
+        self.assertEqual(self.minutes("full", changed="gemma3-oga-hipep:4b"),
+                         [("stx-halo", 900), ("npu-runners", 120)])
         self.assertEqual(self.minutes(sizes=None), [("stx-halo", 120), ("npu-runners", 120)])
 
     def test_a_touched_family_with_a_long_run(self):
@@ -229,7 +234,7 @@ class Minutes(unittest.TestCase):
     def test_a_dispatch_naming_the_model(self):
         self.assertEqual(self.minutes(models=[self.STEP]), [("stx-halo", 240), ("npu-runners", 120)])
         self.assertEqual(self.minutes("full", models=["gemma3-oga-hipep:4b"]),
-                         [("stx-halo", 360), ("npu-runners", 120)])
+                         [("stx-halo", 540), ("npu-runners", 120)])
 
     def test_the_repository_catalog(self):
         text = (hipep_machines.REPO_ROOT / hipep_machines.MODEL_LIST).read_text(encoding="utf-8")
@@ -237,7 +242,7 @@ class Minutes(unittest.TestCase):
         self.assertEqual(self.minutes(sizes=sizes), [("stx-halo", 120), ("npu-runners", 120)])
         self.assertEqual(self.minutes(families=["laguna", "nemotron-h", "step3.5"], sizes=sizes),
                          [("stx-halo", 240), ("npu-runners", 120)])
-        self.assertEqual(self.minutes("full", sizes=sizes), [("stx-halo", 480), ("npu-runners", 120)])
+        self.assertEqual(self.minutes("full", sizes=sizes), [("stx-halo", 660), ("npu-runners", 120)])
 
 
 class Cli(unittest.TestCase):

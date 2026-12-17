@@ -23,6 +23,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -229,13 +230,22 @@ public:
 constexpr int IN_GDN = GCONV_CH + GVD + 2 * GV_H;   // 12352
 constexpr int IN_ATTN = 2 * QD + 2 * KVD;           // 9216
 
+/// \brief a pass of T tokens from row P0 resumes a prompt at a prefix head (the server ends those on multiples of 64): it
+///        takes the prefill paths gated by a row count (Q4M_PLE_NPU_MIN, Q4M_HCD_T_MIN, Q4M_NPU_ATTN_MIN, Q4M_RES16_MIN)
+///        from 16 rows, as the one pass of the whole prompt did, so its rows come out the same (Q4M_HEAD_PATHS=0: the
+///        paths' own minimums)
+inline bool head_pass(int P0, int T) {
+    static const bool on = [] { const char* e = std::getenv("Q4M_HEAD_PATHS"); return !e || std::atoi(e) != 0; }();
+    return on && P0 > 0 && P0 % 64 == 0 && T >= 16;
+}
+
 /// \brief the matrix products of a pass of T > 1 tokens (prefill) on another device: the same products as mv_backend,
 ///        rows of T tokens; the router, the combines and everything else stay with the caller
 class mm_backend {
 public:
     virtual ~mm_backend() = default;
-    /// \brief a pass starts: the device may have run something else since the last one
-    virtual void begin() {}
+    /// \brief a pass from row P0 starts: the device may have run something else since the last one
+    virtual void begin(int P0) { (void)P0; }
     /// \brief a pass on another backend follows: end anything resident on the device
     virtual void idle() {}
     /// \brief gate[T][HCD] = up . silu(down . xn[T][HCD] / HC) (mixer as in mv_backend::hc)
@@ -244,9 +254,13 @@ public:
     ///        padding rows are the backend's), then hc_bf16 returns the gate as bf16 [T][HCD], valid until the next product
     virtual u16* hc_x(int T) { (void)T; return nullptr; }
     virtual const u16* hc_bf16(int il, int mixer, int T) { (void)il; (void)mixer; (void)T; return nullptr; }
-    /// \brief hc_x as the device's bfp16 A tiles (qwen4_moe_xbfp.hpp, nb 16-row blocks per k tile): the caller packs
-    ///        xn's rows there instead (nullptr: no such path), then hc_bf16 as above
-    virtual u8* hc_xq(int T, uint32_t& nb) { (void)T; (void)nb; return nullptr; }
+    /// \brief hc_x as the device's bfp16 tiles of rg rows (8 columns x rg rows of 9 B each, in k chunks of 32 rg
+    ///        columns, nb row blocks per chunk; rg 16: qwen4_moe_xbfp.hpp's A tiles): the caller packs xn's rows there
+    ///        instead (nullptr: no such path), then hc_bf16 as above
+    virtual u8* hc_xq(int T, uint32_t& nb, uint32_t& rg) { (void)T; (void)nb; (void)rg; return nullptr; }
+    /// \brief hc_x as the Q8_0 weights of mHC down transposed (qwen4_moe_hct.hpp, groups hct::groups(T)): the caller
+    ///        writes xn's 32-column groups there with hct::put32 instead (nullptr: no such path), then hc_bf16 as above
+    virtual u8* hc_xt(int T) { (void)T; return nullptr; }
     /// \brief hc in place on the device's own x and y (the same products and roundings as hc()): hc_begin() readies the
     ///        down product's headers (false: no such path) and tells where the caller writes x[t][col] as bf16 and
     ///        flushes it; hc_run() then runs both products and tells where gate[t][row] is in the y units (fp32, rows of
@@ -262,12 +276,16 @@ public:
     /// \brief out[T][D] = out_proj . o[T][GVD or QD]
     virtual void out_proj(int il, const float* o, int T, float* out) = 0;
     /// \brief in_proj / out_proj in steps, so that the caller's host work on one part of a pass overlaps the device's run
-    ///        of another: put x (T rows) into slot s (0 or 1), start its run (on the backend's own thread, one at a time),
-    ///        wait, take y (in: bf16 rows of pitch ld, valid until slot s is put again; out: out[T][D]). false: no such path
+    ///        of another: put x (T rows) into slot s (0, 1 or 2), start its run (on the backend's own thread, one at a
+    ///        time; start_pair: slot s's run, then slot s2's), wait, take y (in: bf16 rows of pitch ld, valid until slot s
+    ///        is put again; out: out[T][D]). false: no such path
     virtual bool steps() const { return false; }
     virtual void in_put(int s, int il, const float* x, int T) { (void)s; (void)il; (void)x; (void)T; }
     virtual void out_put(int s, int il, const float* o, int T) { (void)s; (void)il; (void)o; (void)T; }
     virtual void start(int s, bool out, int il, int T) { (void)s; (void)out; (void)il; (void)T; }
+    virtual void start_pair(int s, bool out, int T, int s2, bool out2, int T2, int il) {
+        (void)s; (void)out; (void)T; (void)s2; (void)out2; (void)T2; (void)il;
+    }
     virtual void wait() {}
     virtual const u16* in_take(int s, int il, int T, size_t& ld) { (void)s; (void)il; (void)T; (void)ld; return nullptr; }
     virtual void out_take(int s, int il, int T, float* out) { (void)s; (void)il; (void)T; (void)out; }
@@ -285,6 +303,16 @@ public:
     ///        [T][D]; the stacked matrices' rows) by the host meanwhile; proj_end() puts the device's rows into y
     virtual bool proj_begin(bool out, int il, const float* x, int T, std::vector<std::pair<int, int>>& host_rows) { (void)out; (void)il; (void)x; (void)T; (void)host_rows; return false; }
     virtual void proj_end(bool out, int il, int T, float* y) { (void)out; (void)il; (void)T; (void)y; }
+    /// \brief o[T][QD] = the gated attention of T queries that see every key before them (qf[T][2 QD]: q normed and
+    ///        rotated | gate) over the bf16 caches kc, vc ([P0 + T][KVD]). false: no such path (o untouched)
+    virtual bool attn(const float* qf, const u16* kc, const u16* vc, int P0, int T, float* o) { (void)qf; (void)kc; (void)vc; (void)P0; (void)T; (void)o; return false; }
+    /// \brief an attn() of T queries is to come: what it needs set up may start meanwhile
+    virtual void attn_ahead(int T) { (void)T; }
+    /// \brief whether ple() runs the PLE block's products of a pass of T tokens (the pass then runs them in the block,
+    ///        not on the side thread)
+    virtual bool ple_on(int T) const { (void)T; return false; }
+    /// \brief key[T][HCD], value[T][D] = the PLE block's products of emb[T][PLE_DIM]
+    virtual void ple(const float* emb, int T, float* key, float* value) { (void)emb; (void)T; (void)key; (void)value; }
 };
 
 /// \brief a pass's inputs beside the token ids (model::run / forward)

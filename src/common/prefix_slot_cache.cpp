@@ -2,7 +2,10 @@
 /// \brief see prefix_slot_cache.hpp
 #include "prefix_slot_cache.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <sstream>
+#include <utility>
 
 #include "utils/debug_utils.hpp"
 
@@ -87,6 +90,7 @@ void PrefixSlotCache::attach(void* engine, const flm_state_api* api) {
     engine_ = api ? engine : nullptr;
     api_ = api;
     announced_ = false;
+    hinted_ = false;
 }
 
 void PrefixSlotCache::forget_all() {
@@ -113,8 +117,10 @@ PrefixSlotCache::user_turns_t PrefixSlotCache::find_user_turns(const std::vector
 
 PrefixSlotCache::heads_t PrefixSlotCache::plan_heads(const std::vector<int>& full_tokens, const user_turns_t& turns, size_t match_len, bool split) {
     heads_t heads;
-    heads.boundary = turns.first >= min_boundary ? turns.first : 0;
-    heads.history = turns.last != turns.first && turns.last >= min_boundary ? turns.last : 0;
+    const size_t align = std::max<size_t>(head_align, 1);
+    const size_t first = turns.first / align * align, last = turns.last / align * align;
+    heads.boundary = first >= min_boundary ? first : 0;
+    heads.history = last != first && last >= min_boundary ? last : 0;
     // A head is saved after a prefill pass of its own, which has a cost of its own whatever its length, so it is
     // saved only when its slot is kept.
     heads.save_boundary = split && heads.boundary > match_len && heads.boundary < full_tokens.size() && fits(heads.boundary);
@@ -124,6 +130,25 @@ PrefixSlotCache::heads_t PrefixSlotCache::plan_heads(const std::vector<int>& ful
     // be worth a slot.
     heads.save_history = split && heads.history > match_len && heads.history < full_tokens.size() && heads.history >= heads.boundary + min_end_gain &&
                          heads.history >= match_len + min_end_gain && forked(full_tokens, heads.history) && fits(heads.history);
+    // A single-turn prompt (system + one user message) resumes only at its system head, or from a slot of a prompt it
+    // continues, which another request never is. When it shares far more than that with a saved prompt, the shared
+    // text is at the start of its user message and every request reads it again: say where it would be reused. A head
+    // of one token is the BOS of a template that puts the system prompt in the first user turn (Gemma 3): nothing to move.
+    const size_t shared = std::exchange(shared_len_, 0);
+    if (turns.first > 1 && turns.first == turns.last && enabled() && shared < full_tokens.size() && shared >= min_boundary &&
+        shared >= std::max({match_len, heads.boundary, turns.first}) + kDefaultMinEndGain) {
+        std::ostringstream hint;
+        hint << "the prompt shares " << shared << " tokens with a saved one, but only its system prompt and tools (" << turns.first
+             << " tokens) can be saved as a shared start";
+        if (heads.boundary == 0) hint << ", and only when at least " << min_boundary << " tokens long (--prefix-min-boundary)";
+        hint << ". Put the text requests share in the system message";
+        if (heads.boundary == 0) hint << ", or lower --prefix-min-boundary";
+        report_.hint = hint.str();
+        if (!hinted_) {
+            hinted_ = true;
+            header_print("FLM", "Prefix cache: " << report_.hint << " (logged once)");
+        }
+    }
     return heads;
 }
 
@@ -165,11 +190,12 @@ int PrefixSlotCache::end_kv_from(const std::vector<int>& tokens, const heads_t& 
 PrefixSlotCache::resume_t PrefixSlotCache::resume(const std::vector<int>& full_tokens, const std::vector<uint64_t>& image_hashes,
                                                   std::vector<int>& matched_tokens) {
     resume_t result;
+    shared_len_ = 0;
     if (!engine_) return result;
     int best = -1;
     int best_ancestor = -1;  // slot that puts the head under `best` back, when the engine no longer holds it
     size_t match_len = 0;
-    size_t best_lcp = 0;        // longest common prefix with any slot, for the miss reason
+    size_t best_lcp = 0;        // longest common prefix with any slot, for the miss reason and plan_heads()' hint
     bool same_prompt = false;   // a slot holds exactly this prompt (or more): nothing left to process
     bool images_differ = false;
     bool head_missing = false;
@@ -205,6 +231,7 @@ PrefixSlotCache::resume_t PrefixSlotCache::resume(const std::vector<int>& full_t
         best_ancestor = ancestor;
         match_len = len;
     }
+    shared_len_ = best_lcp;
     if (best < 0) {
         if (slots_table_.empty()) result.miss_reason = "no snapshots saved yet";
         else if (images_differ) result.miss_reason = "the images differ from the matching snapshot";

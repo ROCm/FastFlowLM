@@ -881,9 +881,11 @@ npu_decode::npu_decode(npu_xclbin_manager& mgr, const std::string& xclbin, const
     if (GVD != QD) throw std::runtime_error("qwen4_moe npu: ssm_out and o_proj differ in width");
     const size_t in_off = off;
     // nb 4: the prefill overlay streams 4 units of a group at a time, and nb 5 (the GEMV's best, 4% fewer bytes) puts
-    // some groups' units into two GEMV groups unevenly
+    // some groups' units into two GEMV groups unevenly; in_a too (its best is nb 6, 7% fewer units) when the prefill
+    // runs in_proj on its sx op (Q4M_PF_SX bit 2, default on), which takes nb | 8
+    static const bool sx_in = [] { const char* e = std::getenv("Q4M_PF_SX"); return !e || (std::atoi(e) & 2); }();
     P.in_g = plan(rows_of({Lg.qkv, Lg.z, Lg.alpha, Lg.beta}), D, in_off, 4);
-    P.in_a = plan(rows_of({La.q, La.k, La.v}), D, in_off);
+    P.in_a = sx_in ? plan(rows_of({La.q, La.k, La.v}), D, in_off, 4) : plan(rows_of({La.q, La.k, La.v}), D, in_off);
     if (P.in_g.rows() != IN_GDN || P.in_a.rows() != IN_ATTN) throw std::runtime_error("qwen4_moe npu: in_proj rows");
     P.lmr = plan(VOCAB, D, 0);
 
@@ -1119,6 +1121,22 @@ void npu_decode::pack_hc_down(int S, int il, int mixer, uint8_t* dst) const {
     const qmat& q = il == NL ? w.hc_head.down : mixer == 1 ? w.layer[il].hc_ffn.down : w.layer[il].hc_attn.down;
     pack(plan(HC_RANK, HCD, 0, 0, S), {q}, dst, 1.0f / HC);
 }
+
+npu_decode::dense_units npu_decode::pack_dense(const qmat& q, int nb, uint8_t* dst) {
+    const round_t r = plan(q.N, q.K, 0, nb);
+    if (dst) pack(r, {q}, dst);
+    dense_units u;
+    u.base = 0;
+    u.w_ch = r.w_ch;
+    u.U = r.U;
+    u.S = r.S;
+    u.nc = r.nc;
+    u.nb = r.nb;
+    u.G = r.G;
+    return u;
+}
+
+size_t npu_decode::dense_bytes(const dense_units& u) { return CH * u.w_ch + PK_SLACK; }
 
 buffer<u8>& npu_decode::dense_buffer(int il) { return il == NL + 1 ? *p_->lm : il == NL ? *p_->head : *p_->lbo.at(il); }
 buffer<u8>& npu_decode::experts_gate_up(int il) {

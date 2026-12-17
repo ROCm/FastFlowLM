@@ -621,6 +621,7 @@ RestHandler::RestHandler(model_list& models, ModelDownloader& downloader, progra
     this->prefix_cache_mb = args.prefix_cache_mb;
     this->prefix_slots = args.prefix_slots;
     this->prefix_min_gain = args.prefix_min_gain;
+    this->prefix_min_boundary = args.prefix_min_boundary;
     this->raw_rgb8_limits.allow_path_dir = args.raw_path_dir;
     if (!args.raw_path_dir.empty()) {
         std::error_code raw_dir_ec;
@@ -781,19 +782,30 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         const auto index = slot(), peer = 1 - index;
         auto& registry = flm::frontend::FrontendRegistry::instance();
         const auto provider = registry.generation_provider(plan.family, plan.info.value("frontend_provider", std::string()));
+        const long long effective_ctx = flm::context_length_for(plan.info, ctx_length);
+        const long long default_ctx = plan.info.value("default_context_length", 0LL);
+        const flm::residency::SettingsEligibility elig{
+            .max_loaded_models = max_loaded_models,
+            .builtin_frontend = provider == flm::backend::kBuiltinProviderId,
+            .builtin_backend = plan.selection.provider == flm::backend::kBuiltinProviderId,
+            .has_device = !flm::backend::device_for_backend(plan.selection.backend).empty(),
+            .effective_ctx = effective_ctx,
+            .default_ctx = default_ctx,
+            .prefix_slots = prefix_slots,
+            .prefix_cache_mb = prefix_cache_mb,
+            .prefix_min_gain = prefix_min_gain,
+            .prefix_min_boundary = prefix_min_boundary,
+            .prefill_chunk_len_arg = prefill_chunk_len_arg,
+        };
         std::uint64_t peak = 0;
-        if (max_loaded_models == 2) {
-            if (provider == flm::backend::kBuiltinProviderId && plan.selection.provider == flm::backend::kBuiltinProviderId &&
-                !flm::backend::device_for_backend(plan.selection.backend).empty() &&
-                ctx_length <= plan.info.value("default_context_length", 0) && prefix_slots == -1 &&
-                prefix_cache_mb == -1 && prefix_min_gain == -1 && prefill_chunk_len_arg == -1) {
-                const auto estimates = plan.info.find("residency_peak_mib");
-                if (estimates != plan.info.end() && estimates->is_object()) {
-                    const auto it = estimates->find(plan.selection.backend);
-                    if (it != estimates->end() && it->is_number_unsigned()) peak = it->get<std::uint64_t>();
-                }
+        if (flm::residency::settings_calibrated(elig)) {
+            const auto estimates = plan.info.find("residency_peak_mib");
+            if (estimates != plan.info.end() && estimates->is_object()) {
+                const auto it = estimates->find(plan.selection.backend);
+                if (it != estimates->end() && it->is_number_unsigned()) peak = it->get<std::uint64_t>();
             }
         }
+        const std::string incoming_group = plan.info.value("residency_group", std::string());
         // Parse catalog fields before any eviction. Publish nothing until the engine is ready.
         auto record = std::make_unique<ChatModel>();
         record->tag = plan.tag;
@@ -808,7 +820,9 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         evict_chat(index);
         if (chat_models[peer]) {
             const auto available = available_host_mib();
-            if (const auto* reason = flm::residency::fallback_reason(available, peak, chat_models[peer]->calibrated)) {
+            const bool peer_ok = chat_models[peer]->calibrated &&
+                                 flm::residency::peers_compatible(incoming_group, chat_models[peer]->residency_group);
+            if (const auto* reason = flm::residency::fallback_reason(available, peak, peer_ok)) {
                 header_print("INFO", "Unloading idle " << chat_models[peer]->tag << ": " << reason);
                 evict_chat(peer);
             }
@@ -817,7 +831,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
             auto engine = registry.create(plan.family, device, provider);
             engine->set_server_mode(true);
             engine->configure_parameter("img_pre_resize", img_pre_resize);
-            engine->set_prefix_limits(prefix_cache_mb, prefix_slots, prefix_min_gain);
+            engine->set_prefix_limits(prefix_cache_mb, prefix_slots, prefix_min_gain, prefix_min_boundary);
             const auto start = std::chrono::steady_clock::now();
             engine->load_model(path, plan.info, ctx_length, preemption, plan.selection.backend);
             report_load_time(start);
@@ -830,6 +844,7 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
         record->engine->save_request_settings();
         const auto id = record->engine->backend_id();
         record->calibrated = peak && id == plan.selection.backend;
+        record->residency_group = incoming_group;
         record->positional_tool_results = record->positional_tool_results && id == flm::backend::kOgaHipepBackendId;
         record->active_tool_reasoning = record->active_tool_reasoning && id == flm::backend::kOgaHipepBackendId && dynamic_cast<Qwen3_5VL*>(record->engine.get());
         auto& details = record->ps_entry["details"];
