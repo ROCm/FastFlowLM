@@ -523,11 +523,25 @@ gc.collect()
 
 Inline images and audio on `/v1/chat/completions` (`image_url`, `input_audio`, and legacy `images` / `audios` fields) are validated **before the model is loaded or streaming begins**. Any malformed media rejects the whole request with HTTP 400 (`"type": "invalid_request_error"`) and names the failing field in `error.param` (for example, `messages[0].content[1].image_url.url`, `messages[0].content[1].input_audio.data`, or `messages[0].images[0]`), using the original request message indices:
 
-- **Images (`image_url` / `images`):** Allowed only in `user` messages (images in `system` or `assistant` messages return HTTP 400). Send inline base64 — either a `data:image/...;base64,...` data URL or bare base64 — containing a decodable PNG, JPEG, or WebP image within the pixel limit. Remote `http://`/`https://` URLs, non-image or non-base64 data URLs, empty or invalid base64, unsupported formats (such as GIF, BMP, or TIFF), truncated or corrupt bytes, and malformed `image_url` objects return HTTP 400.
+- **Images (`image_url` / `images`):** Typed images are allowed in `user` messages and in matched tool results as described below. The legacy `images` field remains user-only. Send inline base64 — either a `data:image/...;base64,...` data URL or bare base64 — containing a decodable PNG, JPEG, or WebP image within the pixel limit. Remote `http://`/`https://` URLs, non-image or non-base64 data URLs, empty or invalid base64, unsupported formats (such as GIF, BMP, or TIFF), truncated or corrupt bytes, and malformed `image_url` objects return HTTP 400.
 - **Audio (`input_audio` / `audios`):** Send raw base64 audio bytes in `input_audio.data` — **not** a `data:` URL. Malformed `input_audio` objects, missing/non-string/empty `input_audio.data`, `data:` URLs, invalid base64, unrecognized audio containers, and clips containing no audio samples return HTTP 400.
 - **Legacy `images` / `audios` arrays:** Non-array values or non-string entries return HTTP 400. An explicit `null` or empty array (`[]`) is treated as unset.
 
 ---
+
+### Returning an image from a tool
+
+Use a typed `image_url` part instead of `tool.images`. Include the original assistant call and its ID:
+
+```json
+{"role":"tool","tool_call_id":"call_camera","content":[{"type":"text","text":"Left camera:"},{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}]}
+```
+
+This Chat shape is an FLM extension. `qwen3vl-it:4b` (regular NPU) preserves the order of text and images. `gemma4-it:e2b` (NPU) accepts images alone or text followed by images; nonempty text after an image returns HTTP 400. Both accept inline PNG, JPEG and WebP. JPEG data URLs can use `image/jpeg` or `image/jpg`. Other packages/backends reject tool images rather than dropping the image or changing its role. For a parallel call, return one result per ID; the results may arrive in any order.
+
+All results in a batch containing an image must be text or inline images; tool audio is not supported in that batch. On Gemma, a text-only sibling such as `{"n":7}` is sent to the template as the text the tool returned. Earlier all-text batches keep their structured JSON rendering on replay.
+
+Chat `auto` and `/v1/route` filter on tool images anywhere in the submitted history and on their layout even without a new `tools` list. If no installed package fits, `auto` returns 404. To keep a tool workflow on the same model, name that model from its first turn.
 
 ## ⚡ Example: Flash Models (Single-Turn, Pinned System Prompt)
 

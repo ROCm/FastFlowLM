@@ -555,6 +555,7 @@
                     "vision_weight.q4nx"
                 ],
                 "vlm": true,
+                "tool_image_layout": "ordered",
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
                 "details": {
@@ -624,6 +625,7 @@
                     "chat_template.jinja"
                 ],
                 "vlm": true,
+                "tool_image_layout": "text_first",
                 "asr": true,
                 "default_context_length": 32768,
                 "max_prefill_len": 4096,
