@@ -167,11 +167,21 @@ When a limit is reached, FLM drops the least useful saved prompt first: older re
 
 ### Switching models (`--kv-spill-dir`)
 
-The saved prompts live in the memory of the loaded model. When a request names another model, the server unloads the current one (with the default `--max-loaded-models 1`) and its saved prompts are lost, so an agent that switches between two models reads its whole system prompt again after every switch. With `--kv-spill-dir` the server writes them to a folder when it unloads the model, and reads them back when the model is loaded again:
+The saved prompts live in the memory of the loaded model. When a request names another model, the server unloads the current one (with the default `--max-loaded-models 1`) and its saved prompts are lost, so an agent that switches between two models reads its whole system prompt again after every switch. With `--kv-spill-dir` the server writes them to a folder when it unloads the model, and reads them back when the model is loaded again. The folder is created if it does not exist.
+
+Linux:
 
 ```shell
 flm serve qwen3:0.6b --kv-spill-dir /var/tmp/flm-kv --kv-spill-max-gb 16
 ```
+
+Windows:
+
+```powershell
+flm serve qwen3:0.6b --kv-spill-dir C:\flm-kv --kv-spill-max-gb 16
+```
+
+The log calls the saved prompts *prompt snapshots*:
 
 ```text
 [FLM]  KV spill: an unloaded model's prompt snapshots wait in /var/tmp/flm-kv (up to 16 GB)
@@ -181,12 +191,15 @@ flm serve qwen3:0.6b --kv-spill-dir /var/tmp/flm-kv --kv-spill-max-gb 16
 
 In a test with a 9,400-token system prompt and tools, switching between `qwen3:0.6b` and `qwen3.5:0.8b` on every request, the first token of each request after a switch came in 3.9 s instead of 10.2 s (`qwen3:0.6b`) and 2.3 s instead of 6.7 s (`qwen3.5:0.8b`), with the same replies.
 
+To check that it works, switch to another model and back, then send the next message of the same chat. The log shows `KV spill: read back ...` when the model loads, and the response's `usage.prompt_tokens_details.cached_tokens` is close to the length of the previous prompt instead of 0 (see [How to see that it works](#-how-to-see-that-it-works)).
+
 - **What is kept.** Every saved prompt of the unloaded model up to `--kv-spill-max-gb`: the shared starts (system prompt + tools) first, then the conversations, most recently used first; the ones that do not fit are left out and the log says how many. When the files of several models go over the budget, the oldest files are deleted first.
 - **Same model and settings only.** A file is read back only by the same model, from the same model files, with the same `--ctx-len` and the same FLM version. Otherwise it is ignored (the log says why) and the model starts with an empty cache, as without the option. A damaged snapshot is skipped and the others are still read back.
 - **Read once.** A file is deleted when it is read back; the next unload writes a new one.
 - **Kept only while the server runs.** The files go in a folder of their own (`flm-<process id>` inside `--kv-spill-dir`), which the server deletes when it stops. A folder left by a server that crashed is deleted by the next server started with the same `--kv-spill-dir`. Only the `.kvspill` files are deleted; anything else in the folder is left alone.
 - **Disk.** Writing and reading the files takes time in proportion to their size, so a fast local SSD is best. The files hold the model's state for your prompts, from which their text can partly be recovered: use a folder that only your user can read.
-- **Which models.** The NPU models that use the prefix cache. `-oga-hipep` models (GPU) do not use it. A model whose engine cannot write its state logs a warning when it is unloaded and starts with an empty cache when it comes back.
+- **Which models.** Every model listed in [Where it applies](#-where-it-applies), and any mix of them (each model has its own file). Models outside that list, and the `-oga-hipep` models (GPU), have no prefix cache, so there is nothing to write. A model whose engine cannot write its state (an older engine library) logs a warning when it is unloaded and starts with an empty cache when it comes back.
+- **Several models loaded.** A model is written to the folder only when the server unloads it. With `--max-loaded-models 2`, a model that stays loaded keeps its saved prompts in memory and nothing is written for it.
 
 ---
 
