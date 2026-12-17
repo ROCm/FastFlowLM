@@ -297,9 +297,19 @@ void gen_attn_seq(npu_sequence* seq, int from, uint32_t L_begin, uint32_t L_want
                     {0, 0, (uint32_t)DH * Heads, 1}, -1, 0, false);
             }
             // per half of the array, both CUs' q heads share one KV head (GQA): its column
-            // block and half of the row, from shim 4h + 3
-            const std::vector<uint32_t> kv_size = {1, (uint32_t)kv_length / 128, 128, (uint32_t)DH};
-            const std::vector<uint32_t> kv_stride = {0, (uint32_t)(128 * DH * heads_per_col), (uint32_t)(DH * heads_per_col), 1};
+            // block and half of the row, from shim 4h + 3. A BD size is at most 1024, so
+            // past 1024 blocks (128K keys) the rows go 128 g at a time and the nb % g
+            // blocks left over in a second BD (bd + 5, + 6); the stream is the same.
+            const uint32_t row_stride = (uint32_t)(DH * heads_per_col);
+            const uint32_t nb = (uint32_t)kv_length / 128;
+            const uint32_t g = (nb + 1023) / 1024;
+            const uint32_t rest = nb % g;
+            assert(nb > 0 && 128 * g <= 1024);
+            const std::vector<uint32_t> kv_size = {1, nb / g, 128 * g, (uint32_t)DH};
+            const std::vector<uint32_t> kv_stride = {0, 128 * g * row_stride, row_stride, 1};
+            const std::vector<uint32_t> rest_size = {1, 1, 128 * rest, (uint32_t)DH};
+            const std::vector<uint32_t> rest_stride = {0, 0, row_stride, 1};
+            const size_t rest_offset = (size_t)(nb - rest) * 128 * row_stride;
             for (int half = 0; half < num_cu / 2; half++) {
                 const int kv_head = (head * num_cu + 2 * half) / q_per_kv;
                 const size_t k_offset = (size_t)(kv_head / heads_per_col) * MAX_L * DH * heads_per_col
@@ -307,8 +317,14 @@ void gen_attn_seq(npu_sequence* seq, int from, uint32_t L_begin, uint32_t L_want
                 const size_t v_offset = k_offset + KV_CACHE_SIZE / 2;
                 seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[2 * half + 1][1], (npu_bd_id)(bd_offset + 3), it_channel_0,
                     {0, 0, 0, (uint32_t)k_offset}, kv_size, kv_stride, -1, 0, false);
+                if (rest)
+                    seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[2 * half + 1][1], (npu_bd_id)(bd_offset + 5), it_channel_0,
+                        {0, 0, 0, (uint32_t)(k_offset + rest_offset)}, rest_size, rest_stride, -1, 0, false);
                 seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[2 * half + 1][1], (npu_bd_id)(bd_offset + 4), it_channel_1,
                     {0, 0, 0, (uint32_t)v_offset}, kv_size, kv_stride, -1, 0, false);
+                if (rest)
+                    seq->npu_dma_memcpy_nd(2, 2, MM2S, IT[2 * half + 1][1], (npu_bd_id)(bd_offset + 6), it_channel_1,
+                        {0, 0, 0, (uint32_t)(v_offset + rest_offset)}, rest_size, rest_stride, -1, 0, false);
             }
             if (round > 0) {
                 for (int cu = 0; cu < num_cu; cu++)
