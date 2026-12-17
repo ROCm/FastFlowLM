@@ -56,6 +56,7 @@ const HipEpRuntimeRelease& BuiltInRelease() {
         369553542ULL,
         "575d5c092e71a257179344362c170bb20a0004d1ef94b14bda70e9677845002b",
         FileVersion{0, 5, 4, 0},
+        std::nullopt,
     };
     return release;
 }
