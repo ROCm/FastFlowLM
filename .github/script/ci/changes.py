@@ -598,11 +598,14 @@ def bat_jobs_changed(git) -> list:
     return seen
 
 
-# The jobs of build-and-test.yml on Test Windows HIPEP's path: the job, the
-# Windows XRT build whose zip it installs, and changes, which picks its
-# machines and models (Pick HIPEP machines). A change only elsewhere in the
-# workflow (another job, a comment) runs no HIPEP (bat_hipep_change).
-HIPEP_BAT_JOBS = ("test-win-hipep", "build-win-xrt", "changes")
+# The jobs of build-and-test.yml on Test Windows HIPEP's path: the job; the
+# Windows XRT build whose zip it installs, and devkit-stage, which stages
+# the dev-kit files that build packages; changes, which picks its machines
+# and models (Pick HIPEP machines); npu-gate and npu-approve, which gate it
+# (its if: reads their outputs, and npu-approve has a HIPEP clause of its
+# own). A change only elsewhere in the workflow (another job, a comment)
+# runs no HIPEP (bat_hipep_change).
+HIPEP_BAT_JOBS = ("test-win-hipep", "build-win-xrt", "devkit-stage", "changes", "npu-gate", "npu-approve")
 STEP_ANCHOR = re.compile(r"^(\s*)- &([A-Za-z0-9_-]+)\s*(#.*)?$")
 STEP_ALIAS = re.compile(r"^(\s*)- \*([A-Za-z0-9_-]+)\s*(#.*)?$")
 

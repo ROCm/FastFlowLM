@@ -1151,6 +1151,21 @@ class BuildAndTestHipep(unittest.TestCase):
         self.assertTrue(changes.decide([changes.BUILD_AND_TEST]).hipep)  # no git: the lines cannot be read
         self.assertEqual(changes.bat_hipep_change(None), "the changed lines cannot be read")
 
+    def test_every_job_it_needs_is_on_its_path(self):
+        # The jobs test-win-hipep and build-win-xrt need gate or feed it: an edit to one
+        # alone (npu-gate, npu-approve, devkit-stage) must still run it.
+        text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8").replace("\r\n", "\n")
+        for job in ("test-win-hipep", "build-win-xrt"):
+            block = text.split(f"\n  {job}:\n", 1)[1]
+            needs = re.search(r"^    needs: \[([^\]]*)\]", block, re.M).group(1)
+            with self.subTest(job=job):
+                self.assertLessEqual({n.strip() for n in needs.split(",")}, set(changes.HIPEP_BAT_JOBS))
+        for job in ("npu-gate", "npu-approve", "devkit-stage"):
+            with self.subTest(edited=job):
+                head = text.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n", 1)
+                git = FakeGit(base={changes.BUILD_AND_TEST: text}, head={changes.BUILD_AND_TEST: head})
+                self.assertEqual(changes.bat_hipep_change(git), f"job {job} changed")
+
     def test_the_real_workflow_has_no_alias_it_cannot_resolve(self):
         text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8")
         view = changes.hipep_bat_view(text)
