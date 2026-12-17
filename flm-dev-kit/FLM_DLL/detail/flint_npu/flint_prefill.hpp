@@ -127,7 +127,7 @@ private:
     /// \brief groups a layer's experts are split into, pipelined against each other
     ///        (FLINT_BATCH_GROUPS): more groups hide more of the gather / scatter but
     ///        add dispatches, and short chunks get small groups
-    int batch_groups = std::max(1, std::getenv("FLINT_BATCH_GROUPS") ? std::atoi(std::getenv("FLINT_BATCH_GROUPS")) : 2);
+    int batch_groups = std::max(1, std::getenv("FLINT_BATCH_GROUPS") ? std::atoi(std::getenv("FLINT_BATCH_GROUPS")) : 4);
 
     // FLINT_TIME_HOST=1: time per stage, summed over a forward() and printed at its end
     enum stage_t { S_NORM, S_MM_ATTN, S_ROPE_KV, S_ATTN, S_MM_MLP, S_ROUTER, S_MM_EXPERT, S_GLU_ADD, S_SYNC,

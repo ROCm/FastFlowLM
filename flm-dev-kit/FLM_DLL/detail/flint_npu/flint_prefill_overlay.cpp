@@ -391,8 +391,11 @@ void gen_dq_seq(npu_sequence* seq, int from, const std::vector<flint_prefill_ove
     const size_t bb = w_bytes((size_t)QXNX_ROW_BLOCK_SIZE * QXNX_COL_BLOCK_SIZE);
     const uint32_t bpr = Din / QXNX_COL_BLOCK_SIZE;
 
-    // a round's y rows are written when the round after it has been issued: at most
-    // two rounds in flight, each BD set (round % 2) reused only once its round is out
+    // a round's y rows are written when the rounds after it have been issued: at most
+    // three rounds in flight (with two the array waits on every round's setup; a fourth
+    // gains nothing), each BD set (round % 3: a tile's y, w and x BDs) reused only once
+    // its round is out
+    constexpr int in_flight = 3;
     int round = 0, outstanding = 0;
     auto wait_round = [&] {
         for (int r = 0; r < 4; r++) {
@@ -461,13 +464,13 @@ void gen_dq_seq(npu_sequence* seq, int from, const std::vector<flint_prefill_ove
 
         for (uint32_t i = 0; i < geo[k].blocks; i++) {
             for (int j = 0; j < N_div_n; j++, round++) {
-                const int bd_offset = (round % 2) * 8;
+                const int bd_offset = (round % in_flight) * 3;
                 const uint32_t row = job.row + i * m * 4;
                 const uint32_t y_offset = row * Dy + j * pass_cols;
                 const uint32_t x_offset = row * Din;
-                const npu_bd_id y_bd_0 = npu_bd_id(0 + bd_offset), y_bd_1 = npu_bd_id(3 + bd_offset);
-                const npu_bd_id x_bd = npu_bd_id(1 + bd_offset);
-                const npu_bd_id w_bd_0 = npu_bd_id(2 + bd_offset), w_bd_1 = npu_bd_id(4 + bd_offset);
+                const npu_bd_id y_bd_0 = npu_bd_id(0 + bd_offset), y_bd_1 = npu_bd_id(0 + bd_offset);
+                const npu_bd_id x_bd = npu_bd_id(2 + bd_offset);
+                const npu_bd_id w_bd_0 = npu_bd_id(1 + bd_offset), w_bd_1 = npu_bd_id(1 + bd_offset);
                 for (uint32_t col = 0; col < 4; col++) {
                     if (glu) {
                         const auto a = glu_rows(columns * j + col), b = glu_rows(columns * j + col + 4);
@@ -494,7 +497,7 @@ void gen_dq_seq(npu_sequence* seq, int from, const std::vector<flint_prefill_ove
                         {0, 0, 0, x_offset + col * m * Din},
                         {1, (uint32_t)K_div_k, m, desired_k}, {0, desired_k, Din, 1}, -1, 0, false);
                 }
-                if (++outstanding == 2) wait_round();
+                if (++outstanding == in_flight) wait_round();
             }
         }
     }
