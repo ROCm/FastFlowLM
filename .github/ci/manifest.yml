@@ -299,8 +299,7 @@ also:
              ".github/actions/{win-build,install-package,npu-test}/**",
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**",
              ".github/script/npu_test/suites/{chat,api,shutdown}.py", ".github/script/npu_test/console.py",
-             ".github/script/npu_test/assets/{vision/**,test_image1.jpg}", "src/test/{openai_api_test,openai_usage}/**",
-             "src/schemas/**", "src/cmake/FastFlowLMModelExtension*.cmake", "src/cmake/FastFlowLMModelExtension*.cmake.in"],
+             ".github/script/npu_test/assets/{vision/**,test_image1.jpg}", "src/test/{openai_api_test,openai_usage}/**"],
      unless: ["src/{common,include}/AutoModel/modeling_**", "src/test/openai_api_test/test_rerank.py"], add: [hipep]}
   # The harness at any depth, bar the suites, assets and tools (the suites
   # Test Windows HIPEP runs are named above).

@@ -487,7 +487,8 @@ class Context:
             "counts": counts,
             "selection": {"sensitive": sorted(self.sensitive), "mq_live": self.mq_live,
                           "primary": self.primary, "case_tiers": self.case_tiers,
-                          "api_modules": self.api_modules},
+                          "api_modules": self.api_modules,
+                          "core_only_models": sorted(self.core_only_models)},
             "results": [asdict(r) for r in self.results],
             # The cases the tier left out (Case.gate), for a reader asking where one went.
             "deselected": self.deselected,

@@ -291,7 +291,7 @@ PANELS = {
 API_EVERY_TOUCHED_MODEL = {"gemma4e-dflash", "gemma4e-dflash-flash"}
 
 # A broad change: one that touches more chat families than this through their
-# api picks (_api_touched, draft families aside), such as a shared AutoModel
+# api picks (_api_touched, draft families aside; the kept picks below count too), such as a shared AutoModel
 # path that edits many frontends at once (#1371: 30 picks). The whole api
 # contract on every pick takes three to four hours per XRT job, past the
 # 120-minute job and merge queue limits. Above it, the api suite keeps the

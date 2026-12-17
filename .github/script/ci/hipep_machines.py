@@ -216,7 +216,7 @@ def standby(chosen: list[dict], tier: str, changed: str, families: set, models: 
         if not why and merge_queue:
             big = [f"{t} ({sizes[t][1]:.0f} GB)" for t in tested
                    if t in sizes and all(0 < o["max-model-gb"] < sizes[t][1] for o in others)]
-            note = (f"{m['id']} (standby): not in the merge queue (no new weights); "
+            note = (f"{m['id']} (standby): not in the merge queue (no model it must test); "
                     + (f"untested there: {', '.join(big)}" if big else "the others hold every model"))
         notes.append(note)
         if why:
