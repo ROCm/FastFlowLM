@@ -36,5 +36,6 @@ flm serve bonsai:8b
 >
 > - **Memory:** the model needs about 5 GB of memory in FLM at the default context length.
 > - Default sampling (from the upstream generation config): temperature 0.5, top-k 20, top-p 0.85.
+> - **Long prompts:** prompts up to 16k tokens (the default context) run fully on the NPU. Past 16k tokens, the attention for the extra tokens runs on the CPU in this release, so a ~20k-token prompt takes several minutes before the first token.
 
 ---
