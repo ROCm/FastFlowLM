@@ -1689,7 +1689,8 @@ jobs:
     # npu-approve is skipped for trusted ones, so spell out what the implicit
     # success() check would require. A push to main the merge queue tested
     # (changes mq-tested) runs no NPU test job unless CI_PUSH_RETEST is
-    # "true": every self-hosted test job here says so too. A merge queue entry's
+    # "true": every self-hosted test job here says so too, but Test Windows
+    # HIPEP, which runs the kinds the queue left out (see it). A merge queue entry's
     # Linux and Windows NPU test jobs ask for CI_MQ_RUNNER_LABEL instead of
     # sweep when it is set (the reserved runners; see the top).
     if: >-
