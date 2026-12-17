@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -154,6 +155,7 @@ public:
         int max_frames = 0;      ///< 0: generation_config.json's max_new_tokens
         int chunk_frames = 4;    ///< frames per codec stream push
         bool audio = true;       ///< false: codes only
+        std::optional<sampling> talker;   ///< replaces talker_sampling() (the code predictor keeps cp_sampling())
     };
     struct synthesis_times {
         double prefill_ms = 0, talker_ms = 0, cp_ms = 0, sample_ms = 0, codec_ms = 0, first_audio_ms = 0;
@@ -175,6 +177,9 @@ public:
     /// (frames x 16) instead of being drawn. talker_logits gets (frames + 1) x 3072 raw logits (row t predicts code 0
     /// of frame t; the last row should predict the end code), cp_logits frames x 15 x 2048 raw logits (groups 1..15).
     void teacher_forced(const request& req, const int* codes, int frames, float* talker_logits, float* cp_logits);
+
+    /// the talker's context in rows (prompt rows + frames): QWEN3_TTS_CONTEXT (default 4096) rounded up to a power of two
+    int max_rows() const;
 
     /// "talker=host cp=host"
     std::string parts();

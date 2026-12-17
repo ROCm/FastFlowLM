@@ -504,6 +504,12 @@ std::vector<float> qwen3_tts_npu::decode(const int* codes, int frames, codec_mod
     return impl_->decoder->decode_whole(codes, frames);
 }
 
+int qwen3_tts_npu::max_rows() const {
+    int rows = 1;
+    while (rows < context_rows()) rows *= 2;
+    return rows;
+}
+
 void qwen3_tts_npu::set_codec_threads(int n) { impl_->decoder->set_threads(n); }
 
 struct qwen3_tts_npu::codec_stream::state {
@@ -549,7 +555,7 @@ qwen3_tts_npu::synthesis qwen3_tts_npu::synthesize(const request& req, const syn
     m.load_parts();
     const int D = m.hidden;
     const prompt p = build_prompt(req);
-    sampling talker_settings = talker_sampling();
+    sampling talker_settings = options.talker ? *options.talker : talker_sampling();
     if (options.max_frames > 0) talker_settings.max_new_tokens = options.max_frames;
     sampler talker_sampler = make_talker_sampler(options.seed, talker_settings);
     sampler cp_sampler = make_cp_sampler(options.seed ^ cp_seed_salt);
