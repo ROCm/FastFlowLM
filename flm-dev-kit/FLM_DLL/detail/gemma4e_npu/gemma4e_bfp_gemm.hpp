@@ -335,7 +335,7 @@ inline void generate_sequence(npu_sequence* seq, uint32_t L, uint32_t Din, uint3
 /// when it changes.  The packed activations live here too: one buffer for each input width (hidden size, attention width, mlp width).
 class gemma4e_bfp_block {
 public:
-    enum kind_t { Q = 0, K, V, O, UP, GATE, DOWN, NUM_KINDS };
+    enum kind_t { Q = 0, K, V, O, UP, GATE, GATE_LINEAR, DOWN, NUM_KINDS };
 
     gemma4e_bfp_block(gemma4e_desc* desc, npu_xclbin_manager* npu, npu_app_manager* manager) : desc(desc), npu(npu) {
         for (int slot = 0; slot < 2; slot++)
@@ -368,9 +368,10 @@ public:
             make(V,    D,  desc->get_DV(type),  W.attn_v.offset,      band(D),     ACT_NONE);
             make(O,    DQ, D,                   W.attn_output.offset, band(DQ),    ACT_NONE);
             // up and gate alternate in 512-row chunks: [up 0][gate 0][up 1][gate 1] ...
-            make(UP,   D,  I,                   W.ffn_up_gate.offset,              2 * band(D), ACT_NONE);
-            make(GATE, D,  I,                   W.ffn_up_gate.offset + band(D),    2 * band(D), ACT_GELU);
-            make(DOWN, I,  D,                   W.ffn_down.offset,    band(I),     ACT_NONE);
+            make(UP,          D,  I, W.ffn_up_gate.offset,              2 * band(D), ACT_NONE);
+            make(GATE,        D,  I, W.ffn_up_gate.offset + band(D),    2 * band(D), ACT_GELU);
+            make(GATE_LINEAR, D,  I, W.ffn_up_gate.offset + band(D),    2 * band(D), ACT_NONE);
+            make(DOWN,        I,  D, W.ffn_down.offset,                 band(I),     ACT_NONE);
         }
         rows_ = rows;
     }
@@ -388,6 +389,13 @@ public:
     void pack_gate_up(const buffer<bf16>& gate, const buffer<bf16>& up, int row_begin, int row_end, int rows, size_t width) {
         pack_glu(x_mlp.data(), reinterpret_cast<const uint16_t*>(gate.data()), reinterpret_cast<const uint16_t*>(up.data()),
                  row_begin, row_end, rows, width);
+        x_mlp.sync_to_device();
+    }
+
+    /// Packs a pre-multiplied mlp hidden matrix (rows [row_begin, row_end)) into the mlp input buffer.
+    void pack_mlp(const buffer<bf16>& hid, int row_begin, int row_end, int rows, size_t width) {
+        pack_tiles<false>(x_mlp.data(), reinterpret_cast<const uint16_t*>(hid.data()), nullptr,
+                          row_begin, row_end, rows, width, width, true);
         x_mlp.sync_to_device();
     }
 

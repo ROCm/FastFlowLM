@@ -3,8 +3,8 @@
 
 # MLIR stuff
 
-MLIR_O_DIR := build/$(MODEL_TYPE)/mlir
-BITSTREAM_O_DIR := build/$(MODEL_TYPE)/bitstream
+MLIR_O_DIR := build/$(BUILD_NAME)/mlir
+BITSTREAM_O_DIR := build/$(BUILD_NAME)/bitstream
 
 
 IRON_BOTH_SRC := $(wildcard ${HOME_DIR}/iron/*_aie.py)
@@ -33,8 +33,11 @@ ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS}
 	cp ${KERNEL_OBJS} ${@D}
 	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
-	mkdir -p build/$(MODEL_TYPE)/xclbins
-	cp ${@} build/$(MODEL_TYPE)/xclbins/layer.xclbin
-	cat ${@D}/*/input_with_addresses.mlir | grep "%RTP" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt
+	mkdir -p build/$(BUILD_NAME)/xclbins
+	cp ${@} build/$(BUILD_NAME)/xclbins/layer.xclbin
+ifeq ($(ENABLE_LORA),1)
+	python3 ${HOME_DIR}/makefiles/set_xclbin_buffer_args.py build/$(BUILD_NAME)/xclbins/layer.xclbin 6
+endif
+	cat ${@D}/*/input_with_addresses.mlir | grep "%RTP" | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee build/$(BUILD_NAME)/xclbins/rtp_addresses.txt
 
 XCLBIN_TARGETS += ${IRON_BOTH_XCLBIN_TARGET} 

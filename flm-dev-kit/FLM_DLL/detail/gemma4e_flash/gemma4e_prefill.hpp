@@ -9,6 +9,8 @@
 #include "gemma4e_flash_sequence.hpp"
 #include "gemma4e_cpu_functions.hpp"
 #include "gemma4e_image.hpp"
+#include "gemma4e_lora_adapter.hpp"
+#include "gemma4e_lora_prefill_cpu.hpp"
 #include "mmRuntimeSequence.hpp"
 #include "utils/error_measure.hpp"
 
@@ -243,19 +245,22 @@ struct gemma4e_attn_block_prefill_context {
 
     /// @brief Runs the attention block of one layer, hidden_state_buffer in and out.
     void forward(
+        int layer_idx,
         const gemma4e_prefill_shape& s,
         gemma4e_layer_type_t type,
         buffer<u8>& proj_weights,
         buffer<bf16>& kv_cache,
         buffer<bf16>& q_norm,
         buffer<bf16>& k_norm,
+        const gemma4e_lora_adapter* lora,
+        gemma4e_lora_prefill_scratch* lora_scratch,
         SafeTensors* reference
     ) {
         if (is_swa_layer(type)) {
-            _forward_swa(s, type, proj_weights, kv_cache, q_norm, k_norm, reference);
+            _forward_swa(layer_idx, s, type, proj_weights, kv_cache, q_norm, k_norm, lora, lora_scratch, reference);
         }
         else {
-            _forward_global(s, type, proj_weights, kv_cache, q_norm, k_norm, reference);
+            _forward_global(layer_idx, s, type, proj_weights, kv_cache, q_norm, k_norm, lora, lora_scratch, reference);
         }
     }
 
@@ -288,12 +293,16 @@ struct gemma4e_attn_block_prefill_context {
     );
 
 private:
-    void _forward_swa(const gemma4e_prefill_shape& s, gemma4e_layer_type_t type,
+    void _forward_swa(int layer_idx, const gemma4e_prefill_shape& s, gemma4e_layer_type_t type,
                       buffer<u8>& proj_weights, buffer<bf16>& kv_cache,
-                      buffer<bf16>& q_norm, buffer<bf16>& k_norm, SafeTensors* reference);
-    void _forward_global(const gemma4e_prefill_shape& s, gemma4e_layer_type_t type,
+                      buffer<bf16>& q_norm, buffer<bf16>& k_norm,
+                      const gemma4e_lora_adapter* lora, gemma4e_lora_prefill_scratch* lora_scratch,
+                      SafeTensors* reference);
+    void _forward_global(int layer_idx, const gemma4e_prefill_shape& s, gemma4e_layer_type_t type,
                          buffer<u8>& proj_weights, buffer<bf16>& kv_cache,
-                         buffer<bf16>& q_norm, buffer<bf16>& k_norm, SafeTensors* reference);
+                         buffer<bf16>& q_norm, buffer<bf16>& k_norm,
+                         const gemma4e_lora_adapter* lora, gemma4e_lora_prefill_scratch* lora_scratch,
+                         SafeTensors* reference);
 };
 
 /// @brief Feed-forward half of one prefill layer.
@@ -310,6 +319,8 @@ struct gemma4e_mlp_prefill_context {
     /// [layer kind][0 = up, 1 = gate] over the one interleaved up|gate band,
     /// plus the down projection; a skip layer is simply a wider band.
     npu_app upgate_proj[e_gemma4e_total_layer_types][2];
+    /// Linear gate projection (rtp_act = 0) used when gate LoRA is active so delta_gate is added before GELU.
+    npu_app upgate_proj_gate_linear[e_gemma4e_total_layer_types];
     npu_app down_proj[e_gemma4e_total_layer_types];
 
     /// @brief set by the owning prefill context
@@ -325,6 +336,7 @@ struct gemma4e_mlp_prefill_context {
         for (int t = 0; t < e_gemma4e_total_layer_types; t++) {
             this->upgate_proj[t][0] = app_manager->create_app();
             this->upgate_proj[t][1] = app_manager->create_app();
+            this->upgate_proj_gate_linear[t] = app_manager->create_app();
             this->down_proj[t] = app_manager->create_app();
         }
     }
@@ -346,6 +358,8 @@ struct gemma4e_mlp_prefill_context {
                 W.ffn_up_gate.offset, 0, /*rtp_act=*/0, /*n_stride=*/2, /*n_first=*/0);
             seq_gen->gen_dequant_mm_512(this->upgate_proj[t][1].seq(), s.L_padded, D, I * 2,
                 W.ffn_up_gate.offset, 0, /*rtp_act=*/2, /*n_stride=*/2, /*n_first=*/1);
+            seq_gen->gen_dequant_mm_512(this->upgate_proj_gate_linear[t].seq(), s.L_padded, D, I * 2,
+                W.ffn_up_gate.offset, 0, /*rtp_act=*/0, /*n_stride=*/2, /*n_first=*/1);
             seq_gen->gen_dequant_mm_512(this->down_proj[t].seq(), s.L_padded, I, D,
                 W.ffn_down.offset, 0, /*rtp_act=*/0);
         }
@@ -354,9 +368,12 @@ struct gemma4e_mlp_prefill_context {
 
     /// @brief Runs the mlp of one layer, hidden_state_buffer in and out.
     void forward(
+        int layer_idx,
         const gemma4e_prefill_shape& s,
         gemma4e_layer_type_t type,
         buffer<u8>& proj_weights,
+        const gemma4e_lora_adapter* lora,
+        gemma4e_lora_prefill_scratch* lora_scratch,
         SafeTensors* reference
     );
 };
@@ -415,6 +432,7 @@ struct gemma4e_prefill_context {
     std::unique_ptr<gemma4e_attn_block_prefill_context> attn_block;
     std::unique_ptr<gemma4e_mlp_prefill_context> mlp;
     std::unique_ptr<gemma4e_pli_prefill_context> pli;
+    gemma4e_lora_prefill_scratch lora_scratch;
 
     /// @brief the one prefill overlay: full attention on column 0, the fused
     ///        Q4_1 dequant+matmul on columns 1-6, sliding attention on column 7
@@ -502,6 +520,7 @@ struct gemma4e_prefill_context {
         buffer<bf16>& pli_gate_up_weights,
         buffer<bf16>& kv_cache,
         float layer_scale,
+        const gemma4e_lora_adapter* lora,
         SafeTensors* reference
     );
 };

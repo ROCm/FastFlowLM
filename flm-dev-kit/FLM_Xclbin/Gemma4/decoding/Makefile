@@ -8,10 +8,22 @@
 
 include makefiles/common.mk
 MODEL_TYPE ?= GEMMA3_E2B
+ifeq ($(MODEL_TYPE),GEMMA4_E4B_LORA)
+override MODEL_TYPE := GEMMA4_E4B
+override ENABLE_LORA := 1
+endif
 HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 
+ENABLE_LORA ?= 0
 KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE}
 IRON_ARGS := ${MODEL_TYPE}
+ifeq ($(ENABLE_LORA),1)
+BUILD_NAME := ${MODEL_TYPE}_LORA
+KERNEL_ARGS += -DENABLE_LORA
+IRON_ARGS += lora
+else
+BUILD_NAME := ${MODEL_TYPE}
+endif
 
 # Kernel makefile
 include makefiles/kernel.mk

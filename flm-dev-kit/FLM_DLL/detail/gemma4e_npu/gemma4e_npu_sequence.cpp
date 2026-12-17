@@ -1,6 +1,7 @@
 // Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 #include "gemma4e_npu_sequence.hpp"
+#include "gemma4e_lora_adapter.hpp"
 
 gemma4e_npu_sequence::gemma4e_npu_sequence(gemma4e_seq_gen_parameters_t params, uint32_t MAX_L){
     D = params.D;
@@ -202,6 +203,291 @@ void gemma4e_npu_sequence::gen_layer_seq(npu_sequence* seq, const uint32_t L, ge
         S2MM,
         it_channel_0
     );
+    seq->cmds2seq();
+}
+
+void gemma4e_npu_sequence::_move_weights_with_lora(
+    npu_sequence* seq,
+    weight_desc_t& weight,
+    int phase_id,
+    gemma4e_layer_type_t layer_type,
+    int rank_blocks,
+    uint32_t enable_mask,
+    const gemma4e_lora_phase_layout& layout
+) {
+    if (rank_blocks <= 0 || enable_mask == 0) {
+        _move_weights(seq, weight);
+        return;
+    }
+
+    assert(weight.added && "weight must be placed in its buffer before it can be moved");
+    assert(is_quantize(weight.dtype) && "_move_weights_with_lora moves quantized projections only");
+    const int m = QXNX_ROW_BLOCK_SIZE;
+    const int k = QXNX_COL_BLOCK_SIZE;
+    const uint32_t columns = 4;
+    const size_t Din  = (size_t)weight.shape[0];
+    const size_t Dout = (size_t)weight.shape[1];
+    const uint32_t a_block_size = (uint32_t)(get_quantization_byte_size((size_t)m * k, weight.dtype) / sizeof(bf16));
+    const uint32_t w_offset = weight_elem_offset(weight);
+    const uint32_t blocks_per_row = Din / k;
+    const uint32_t cores = columns * 4;
+    const size_t total_rounds = Dout / m / cores;
+    assert(total_rounds > 0 && Dout % (m * cores) == 0);
+
+    // Stream A_lo on IT3 MM2S[0] and A_hi on IT3 MM2S[1] concurrently (pkt_id=3).
+    if (layout.a_lo_elems > 0) {
+        seq->npu_dma_memcpy_nd(
+            sizeof(bf16),
+            lora_arg_id,
+            MM2S,
+            xr_tile,
+            bd_5,
+            it_channel_0,
+            {0, 0, 0, layout.a_lo_offset},
+            {1, 1, 1, layout.a_lo_elems},
+            {0, 0, 0, 1},
+            lora_a_pkt_id, 0, true, aggressive_cache
+        );
+    }
+    if (layout.a_hi_elems > 0) {
+        seq->npu_dma_memcpy_nd(
+            sizeof(bf16),
+            lora_arg_id,
+            MM2S,
+            xr_tile,
+            bd_6,
+            it_channel_1,
+            {0, 0, 0, layout.a_hi_offset},
+            {1, 1, 1, layout.a_hi_elems},
+            {0, 0, 0, 1},
+            lora_a_pkt_id, 0, true, aggressive_cache
+        );
+    }
+
+    const int q_rounds = (int)(desc->get_DQ(layer_type) / (m * cores));
+    const int kv_rounds = is_skip_layer(layer_type) ? 0 : (int)(desc->get_DK(layer_type) / (m * cores));
+    constexpr int kBBlocksPerPkt = gemma4e_lora_adapter::kBBlocksPerPkt;
+    constexpr uint32_t kWBlock = gemma4e_lora_adapter::kWBlockElems;
+    int b_avail = 0;
+    uint32_t pkt_idx = 0;
+
+    auto round_enabled = [&](size_t r) -> bool {
+        int bit = 0;
+        if (phase_id == LORA_PHASE_QKV) {
+            if ((int)r < q_rounds) bit = LORA_PROJ_Q;
+            else if ((int)r < q_rounds + kv_rounds) bit = LORA_PROJ_K;
+            else bit = LORA_PROJ_V;
+        } else if (phase_id == LORA_PHASE_O) {
+            bit = LORA_PROJ_O;
+        } else if (phase_id == LORA_PHASE_UPGATE) {
+            bit = ((r & 1u) == 0u) ? LORA_PROJ_UP : LORA_PROJ_GATE;
+        } else {
+            bit = LORA_PROJ_DOWN;
+        }
+        return (enable_mask & (1u << bit)) != 0;
+    };
+
+    for (size_t round = 0; round < total_rounds; round++) {
+        uint32_t bd_offset = (round % 2) * 8;
+        bool send_b = false;
+        uint32_t this_pkt = 0;
+        if (round_enabled(round)) {
+            if (b_avail < rank_blocks) {
+                send_b = true;
+                this_pkt = pkt_idx++;
+                b_avail = kBBlocksPerPkt - (rank_blocks - b_avail);
+            } else {
+                b_avail -= rank_blocks;
+            }
+        }
+
+        for (uint32_t col = 0; col < columns; col++) {
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16),
+                proj_arg_id,
+                MM2S,
+                mvm_tiles[col],
+                npu_bd_id(bd_1 + bd_offset),
+                it_channel_0,
+                {0, 0, 0, (uint32_t)((round * cores + col * 4) * a_block_size * blocks_per_row + (uint32_t)w_offset)},
+                {1, 1, 1, 2 * blocks_per_row * a_block_size},
+                {0, 0, 0, 1},
+                -1, 0, !send_b, aggressive_cache
+            );
+            seq->npu_dma_memcpy_nd(
+                sizeof(bf16),
+                proj_arg_id,
+                MM2S,
+                mvm_tiles[col],
+                npu_bd_id(bd_2 + bd_offset),
+                it_channel_1,
+                {0, 0, 0, (uint32_t)((round * cores + col * 4 + 2) * a_block_size * blocks_per_row + (uint32_t)w_offset)},
+                {1, 1, 1, 2 * blocks_per_row * a_block_size},
+                {0, 0, 0, 1},
+                -1, 0, !send_b, aggressive_cache
+            );
+            if (send_b) {
+                const uint32_t pkt_base = layout.b_offset + (this_pkt * cores + col * 4) * kWBlock;
+                seq->npu_dma_memcpy_nd(
+                    sizeof(bf16),
+                    lora_arg_id,
+                    MM2S,
+                    mvm_tiles[col],
+                    npu_bd_id(bd_3 + bd_offset),
+                    it_channel_0,
+                    {0, 0, 0, pkt_base},
+                    {1, 1, 1, 2 * kWBlock},
+                    {0, 0, 0, 1},
+                    -1, 0, true, aggressive_cache
+                );
+                seq->npu_dma_memcpy_nd(
+                    sizeof(bf16),
+                    lora_arg_id,
+                    MM2S,
+                    mvm_tiles[col],
+                    npu_bd_id(bd_4 + bd_offset),
+                    it_channel_1,
+                    {0, 0, 0, pkt_base + 2 * kWBlock},
+                    {1, 1, 1, 2 * kWBlock},
+                    {0, 0, 0, 1},
+                    -1, 0, true, aggressive_cache
+                );
+            }
+        }
+        if (round > 0) {
+            for (uint32_t col = 0; col < columns; col++) {
+                seq->npu_dma_wait(mvm_tiles[col], MM2S, it_channel_0);
+                seq->npu_dma_wait(mvm_tiles[col], MM2S, it_channel_1);
+            }
+        }
+    }
+    for (uint32_t col = 0; col < columns; col++) {
+        seq->npu_dma_wait(mvm_tiles[col], MM2S, it_channel_0);
+        seq->npu_dma_wait(mvm_tiles[col], MM2S, it_channel_1);
+    }
+    if (layout.a_lo_elems > 0) {
+        seq->npu_dma_wait(xr_tile, MM2S, it_channel_0);
+    }
+    if (layout.a_hi_elems > 0) {
+        seq->npu_dma_wait(xr_tile, MM2S, it_channel_1);
+    }
+}
+
+void gemma4e_npu_sequence::gen_layer_seq_lora(
+    npu_sequence* seq,
+    const uint32_t L,
+    gemma4e_layer_type_t layer_type,
+    int rank_blocks,
+    uint32_t enable_mask
+) {
+    constexpr size_t CT_lock_address_base = 0x000001F000;
+    const int proj_rtp_lock_id = 6;
+    const int rms_rtp_lock_id = 6;
+    const int glu_rtp_lock_id = 6;
+    const int lora_a_rtp_lock_id = 6;
+
+    seq->clear_cmds();
+    int L_local = L;
+    if (is_swa_layer(layer_type) && L > SLIDING_LENGTH) {
+        L_local = SLIDING_LENGTH;
+    }
+
+    const uint32_t is_swa_val = is_swa_layer(layer_type) ? 1u : 0u;
+    const uint32_t is_skip_val = is_skip_layer(layer_type) ? 1u : 0u;
+    const uint32_t rb_val = (enable_mask == 0) ? 0u : static_cast<uint32_t>(rank_blocks);
+    const uint32_t mask_val = (rb_val == 0) ? 0u : enable_mask;
+
+    for (int i = 0; i < 16; i++) {
+        seq->rtp_write(proj_tiles[i], rtp_addresses.proj_swa_address + 0, is_swa_val);
+        seq->rtp_write(proj_tiles[i], rtp_addresses.proj_swa_address + 4, rb_val);
+        seq->rtp_write(proj_tiles[i], rtp_addresses.proj_swa_address + 8, mask_val);
+        seq->rtp_write(proj_tiles[i], rtp_addresses.proj_skip_address, is_skip_val);
+        seq->rtp_write(proj_tiles[i], CT_lock_address_base + 16 * proj_rtp_lock_id, 1);
+    }
+    seq->rtp_write(lora_a_lo_tile, lora_a_lo_cfg_address + 0, is_swa_val);
+    seq->rtp_write(lora_a_lo_tile, lora_a_lo_cfg_address + 4, is_skip_val);
+    seq->rtp_write(lora_a_lo_tile, lora_a_lo_cfg_address + 8, rb_val);
+    seq->rtp_write(lora_a_lo_tile, lora_a_lo_cfg_address + 12, mask_val);
+    seq->rtp_write(lora_a_lo_tile, CT_lock_address_base + 16 * lora_a_rtp_lock_id, 1);
+
+    seq->rtp_write(lora_a_hi_tile, lora_a_hi_cfg_address + 0, is_swa_val);
+    seq->rtp_write(lora_a_hi_tile, lora_a_hi_cfg_address + 4, is_skip_val);
+    seq->rtp_write(lora_a_hi_tile, lora_a_hi_cfg_address + 8, rb_val);
+    seq->rtp_write(lora_a_hi_tile, lora_a_hi_cfg_address + 12, mask_val);
+    seq->rtp_write(lora_a_hi_tile, CT_lock_address_base + 16 * lora_a_rtp_lock_id, 1);
+
+    seq->rtp_write(attn_qk_tile, rtp_addresses.l_qk_address, L_local);
+    seq->rtp_write(attn_kv_tile, rtp_addresses.l_kv_address, L_local);
+    seq->rtp_write(swa_attn_qk_tile, rtp_addresses.swa_l_qk_address, L_local);
+    seq->rtp_write(swa_attn_kv_tile, rtp_addresses.swa_l_kv_address, L_local);
+    seq->rtp_write(rms_tile, rtp_addresses.rms_swa_address, is_swa_val);
+    seq->rtp_write(rms_tile, rtp_addresses.rms_skip_address, is_skip_val);
+    seq->rtp_write(rope_ct, rtp_addresses.rope_skip_kv_address, is_skip_val);
+    seq->rtp_write(swa_rope_ct, rtp_addresses.swa_rope_skip_kv_address, is_skip_val);
+    seq->rtp_write(glu_tile, rtp_addresses.glu_skip_address, (is_skip_layer(layer_type) && enable_double_wide_mlp) ? 1 : 0);
+    seq->rtp_write(rms_tile, CT_lock_address_base + 16 * rms_rtp_lock_id, 1);
+    seq->rtp_write(glu_tile, CT_lock_address_base + 16 * glu_rtp_lock_id, 1);
+
+    _send_hidden_states(seq);
+    _send_rms_weights(seq);
+    _send_rope_rms_weights(seq, layer_type);
+
+    seq->npu_dma_memcpy_nd(
+        sizeof(bf16),
+        x_arg_id,
+        S2MM,
+        xr_tile,
+        bd_15,
+        it_channel_0,
+        {0, 0, 0, 0},
+        {1, 1, 1, (uint32_t)D},
+        {0, 0, 0, 1},
+        -1, 0, true
+    );
+
+    const auto layouts = gemma4e_lora_adapter::compute_phase_layouts(*desc, layer_type, (int)rb_val, mask_val);
+    gemma4e_layer_weight_def& W = layer_weights(layer_type);
+
+    _move_weights_with_lora(seq, W.attn_qkv, LORA_PHASE_QKV, layer_type, (int)rb_val, mask_val, layouts[LORA_PHASE_QKV]);
+    if (!is_skip_layer(layer_type)) {
+        _receive_kv_cache(seq, L, layer_type);
+    }
+
+    _gen_pli_path_seq(seq, layer_type);
+    _move_kv_cache(seq, L, layer_type);
+    _move_weights_with_lora(seq, W.attn_output, LORA_PHASE_O, layer_type, (int)rb_val, mask_val, layouts[LORA_PHASE_O]);
+    _move_weights_with_lora(seq, W.ffn_up_gate, LORA_PHASE_UPGATE, layer_type, (int)rb_val, mask_val, layouts[LORA_PHASE_UPGATE]);
+    _move_weights_with_lora(seq, W.ffn_down, LORA_PHASE_DOWN, layer_type, (int)rb_val, mask_val, layouts[LORA_PHASE_DOWN]);
+
+    seq->npu_dma_memcpy_nd(
+        sizeof(bf16),
+        proj_arg_id,
+        MM2S,
+        IT5,
+        bd_14,
+        it_channel_0,
+        {0, 0, 0, weight_elem_offset(layer_weights(layer_type).pli_gate_proj)},
+        {1, 1, 1, (uint32_t)(PLI_D * D)},
+        {0, 0, 0, 1},
+        -1, 0, true, aggressive_cache
+    );
+    seq->npu_dma_wait(IT5, MM2S, it_channel_0);
+
+    seq->npu_dma_memcpy_nd(
+        sizeof(bf16),
+        proj_arg_id,
+        MM2S,
+        IT5,
+        bd_15,
+        it_channel_1,
+        {0, 0, 0, weight_elem_offset(layer_weights(layer_type).pli_up_proj)},
+        {1, 1, 1, (uint32_t)(PLI_D * D)},
+        {0, 0, 0, 1},
+        -1, 0, true, aggressive_cache
+    );
+    seq->npu_dma_wait(IT5, MM2S, it_channel_1);
+    seq->npu_dma_wait(IT4, MM2S, it_channel_1);
+    seq->npu_dma_wait(xr_tile, S2MM, it_channel_0);
     seq->cmds2seq();
 }
 

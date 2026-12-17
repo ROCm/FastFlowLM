@@ -45,6 +45,8 @@ struct program_args_t {
     int max_raw_mb = 128;       // serve: most MiB of raw RGB8 pixels one request may carry
     int prefix_min_gain = -1;   // tokens a new end snapshot must add over a saved one covering its prompt; -1 = default (128), 0 = no minimum
     int prefix_min_boundary = -1; // shortest shared head (system + tools) saved as a snapshot of its own; -1 = default (512), 0 = any
+    std::string lora_adapter_path = "";   // --lora-adapter: converted LoRA directory (run/serve)
+    std::string lora_adapters_config = ""; // --lora-adapters: resident multi-LoRA JSON config (serve)
 
     // handling input file
     std::string input_file_name = "";
