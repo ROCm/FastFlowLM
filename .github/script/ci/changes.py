@@ -276,7 +276,7 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
   deb        true when a pull request's (or a merge queue entry's) run
              builds the Ubuntu 24.04 .debs:
              a changed file is a .deb input (DEB_INPUTS: debian/, the
-             licence texts the .deb ships, the package check, the Linux
+             third-party notices the .deb ships, the package check, the Linux
              build that makes it, src/CMakeLists.txt, CMakePresets.json and
              src/cmake/, whose non-portable branches only the .deb
              configures), or the changed files are unknown or none
@@ -287,7 +287,7 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
   msi        true when a pull request's run gives its MSI the hosted MSI
              smoke test (build-and-test.yml msi-smoke): a changed file is an
              MSI input (MSI_INPUTS: src/wix/, the src/inno files
-             get_files.bat copies, the licence texts, the MSI and Windows
+             get_files.bat copies, the third-party notices, the MSI and Windows
              build workflows and actions, msi_smoke.py), or the changed
              files are unknown or none. Every other run smoke-tests the MSI
              it builds whatever changed; a verified swap commit builds none
@@ -358,8 +358,8 @@ SWAP_TRAILER = "Devkit-Swap-Run"
 # drift" step warns (test_select.py decides a path both ways).
 
 # Files that are never built, packaged or read by a test. A change made only
-# of these skips the NPU tests. LICENSE_*.txt and THIRD_PARTY_NOTICES.txt are
-# not here: the packages ship them.
+# of these skips the NPU tests. THIRD_PARTY_NOTICES.txt is not here: the
+# packages ship it.
 NON_CODE = re.compile(
     r"^(docs/"
     r"|assets/"                 # README images and the like, at the repo root
@@ -753,7 +753,7 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/script/npu_test/assets/(test_audio\.mp3|test_image2\.jpg)$"
     r"|\.github/script/assets/d3_goldens_flash\.jsonl$"
     r"|src/(home_install\.sh|update_qwen35\.sh|WinSetup\.ps1|CMakeSettings\.json)$"
-    r"|src/inno/(flm\.iss|terms\.txt)$"
+    r"|src/inno/flm\.iss$"
     r"|src/tests/"
     r"|src/test/(?!(" + "|".join(re.escape(d) for d in NPU_TEST_INPUTS) + r")))")
 
@@ -763,17 +763,17 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
 # MSI installers (debian/, src/wix/, the src/inno files src/wix/get_files.bat
 # copies) have install tests of their own, on the weekly run and a release
 # when FLM_INSTALL_TESTS is set, and every MSI a run builds gets the hosted
-# MSI smoke test (msi_smoke.py); the licence texts ship beside the binary.
+# MSI smoke test (msi_smoke.py); the third-party notices ship beside the binary.
 BUILD_ONLY = re.compile(
     r"^(debian/"
     r"|src/wix/"
-    r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
-    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|src/inno/(get_files\.bat|logo\.ico)$"
+    r"|THIRD_PARTY_NOTICES\.txt$"
     r"|\.github/actions/(win-msi|remove-package)/"
     r"|\.github/script/ci/(check_no_copyleft_libs\.sh|msi_smoke\.py)$)")
 
 # What a .deb is built from beyond the source every package compiles: its
-# packaging (debian/), the licence texts it ships, the check it must pass,
+# packaging (debian/), the third-party notices it ships, the check it must pass,
 # the Linux build that makes it, and the CMake files whose non-portable
 # branches (the linux-default preset, if(NOT FLM_PORTABLE_BUILD) link and
 # install rules) only the .deb configures. A pull request builds the Ubuntu
@@ -785,21 +785,21 @@ DEB_INPUTS = re.compile(
     r"|src/CMakeLists\.txt$"
     r"|src/CMakePresets\.json$"
     r"|src/cmake/"
-    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|THIRD_PARTY_NOTICES\.txt$"
     r"|\.github/script/ci/check_no_copyleft_libs\.sh$"
     r"|\.github/workflows/lin-build\.yml$"
     r"|\.github/actions/lin-build/)")
 
 # What the MSI is made from beyond the binaries every Windows package ships:
 # the WiX source, the src/inno files src/wix/get_files.bat copies, the
-# licence texts, the Windows build that packs it, the actions that build and
+# third-party notices, the Windows build that packs it, the actions that build and
 # remove it and the smoke test itself. A pull request smoke-tests its MSI on
 # a hosted runner (msi-smoke) only when one of these changed (msi); pushes,
 # the nightly, the weekly run, dispatches and a release always do.
 MSI_INPUTS = re.compile(
     r"^(src/wix/"
-    r"|src/inno/(get_files\.bat|logo\.ico|terms\.rtf)$"
-    r"|(LICENSE_BINARY|LICENSE_RUNTIME|THIRD_PARTY_NOTICES)\.txt$"
+    r"|src/inno/(get_files\.bat|logo\.ico)$"
+    r"|THIRD_PARTY_NOTICES\.txt$"
     r"|\.github/workflows/win-build\.yml$"
     r"|\.github/actions/(win-build|win-msi|sign-msi|remove-package)/"
     r"|\.github/script/ci/(test_)?msi_smoke\.py$)")

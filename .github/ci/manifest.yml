@@ -129,12 +129,12 @@ rules:
   - {paths: ["Dockerfile", ".github/script/npu_test/tools/{build_asr_eval,make_vision_assets}.py",
              ".github/script/npu_test/assets/{test_audio.mp3,test_image2.jpg}",
              ".github/script/assets/d3_goldens_flash.jsonl",
-             "src/{home_install.sh,update_qwen35.sh,WinSetup.ps1,CMakeSettings.json}", "src/inno/{flm.iss,terms.txt}"],
+             "src/{home_install.sh,update_qwen35.sh,WinSetup.ps1,CMakeSettings.json}", "src/inno/flm.iss"],
      impact: outside}
 
   # Package and installer inputs no test observes (changes.py BUILD_ONLY).
-  - {paths: ["debian/**", "src/wix/**", "src/inno/{get_files.bat,logo.ico,terms.rtf}",
-             "{LICENSE_BINARY,LICENSE_RUNTIME,THIRD_PARTY_NOTICES}.txt", ".github/actions/{win-msi,remove-package}/**",
+  - {paths: ["debian/**", "src/wix/**", "src/inno/{get_files.bat,logo.ico}",
+             "THIRD_PARTY_NOTICES.txt", ".github/actions/{win-msi,remove-package}/**",
              ".github/script/ci/{check_no_copyleft_libs.sh,msi_smoke.py}"], impact: packaging}
 
   # CI that Build and Test runs (what changes.py's build_and_test_closure
@@ -278,11 +278,11 @@ also:
      add: [devkit-catalog]}
   # What a pull request's Ubuntu 24.04 .deb is built from (DEB_INPUTS).
   - {paths: ["debian/**", "src/CMakeLists.txt", "src/CMakePresets.json", "src/cmake/**",
-             "{LICENSE_BINARY,LICENSE_RUNTIME,THIRD_PARTY_NOTICES}.txt", ".github/script/ci/check_no_copyleft_libs.sh",
+             "THIRD_PARTY_NOTICES.txt", ".github/script/ci/check_no_copyleft_libs.sh",
              ".github/workflows/lin-build.yml", ".github/actions/lin-build/**"], add: [deb]}
   # What its MSI is made from (MSI_INPUTS): the hosted MSI smoke test.
-  - {paths: ["src/wix/**", "src/inno/{get_files.bat,logo.ico,terms.rtf}",
-             "{LICENSE_BINARY,LICENSE_RUNTIME,THIRD_PARTY_NOTICES}.txt", ".github/workflows/win-build.yml",
+  - {paths: ["src/wix/**", "src/inno/{get_files.bat,logo.ico}",
+             "THIRD_PARTY_NOTICES.txt", ".github/workflows/win-build.yml",
              ".github/actions/{win-build,win-msi,sign-msi,remove-package}/**",
              ".github/script/ci/{test_msi_smoke,msi_smoke}.py"], add: [msi]}
   # Shared code and CI on the oga-hipep path (HIPEP_SHARED), and the tests
@@ -359,7 +359,7 @@ overlays:
                  "third_party/curl/libcurl.def", "src/lib/*.dll"], variants: [win-xrt, win-hrx], kind: npu}
       - {paths: [".github/actions/{win-build,devkit-build-lib-win}/**", ".github/workflows/win-build.yml"],
          variants: [win-xrt, win-hrx], kind: npu}
-      - {paths: [".github/actions/{win-msi,sign-dlls,sign-msi}/**", "src/wix/**", "src/inno/{get_files.bat,logo.ico,terms.rtf}"],
+      - {paths: [".github/actions/{win-msi,sign-dlls,sign-msi}/**", "src/wix/**", "src/inno/{get_files.bat,logo.ico}"],
          variants: [win-xrt], kind: build}
       - {paths: [".github/script/ci/oga_hipep_tests.ps1"], kind: cpu-win}
       - {paths: ["flm-dev-kit/FLM_DLL/build.ps1", "flm-dev-kit/FLM_DLL/detail/*/CMakeLists.txt"],
@@ -380,7 +380,7 @@ overlays:
     # becomes a rule unnoticed. src/WinSetup.ps1 is the developer setup: it
     # runs setup_windows_deps.ps1, not the other way round, and CI never
     # runs it.
-    inert: ["docs/setup.ps1", "src/WinSetup.ps1", "src/inno/{flm.iss,terms.txt,.gitignore}", "src/test/phi4_core/*.ps1",
+    inert: ["docs/setup.ps1", "src/WinSetup.ps1", "src/inno/{flm.iss,.gitignore}", "src/test/phi4_core/*.ps1",
             "flm-dev-kit/aie2p-launchlib/*/tools/*.ps1", "src/Makefile"]
     hunks:
       detector: ".github/script/ci/platform_hunks.py"

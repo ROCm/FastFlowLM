@@ -44,7 +44,6 @@
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://www.fastflowlm.com" />
 
-    <WixVariable Id="WixUILicenseRtf" Value="$(SourceDir)\terms.rtf" />
     <!--
       Wizard branding. Both must be BMP (the MSI Bitmap control cannot render
       a PNG) and sized to the slots WixUI reserves for them:
@@ -61,6 +60,11 @@
     <WixVariable Id="WixUIBannerBmp" Value=".\top.bmp" />
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
     <ui:WixUI Id="WixUI_InstallDir" />
+    <!-- No license page: Welcome goes straight to the install folder and back. -->
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" />
+    </UI>
 
     <!-- Directory layout -->
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -309,12 +313,6 @@
       </Component>
       <Component Id="Comp_THIRD_PARTY_NOTICES.txt" Guid="*">
         <File Id="File_THIRD_PARTY_NOTICES.txt" Source="$(SourceDir)\THIRD_PARTY_NOTICES.txt" KeyPath="yes" />
-      </Component>
-      <Component Id="Comp_LICENSE_RUNTIME.txt" Guid="*">
-        <File Id="File_LICENSE_RUNTIME.txt" Source="$(SourceDir)\LICENSE_RUNTIME.txt" KeyPath="yes" />
-      </Component>
-      <Component Id="Comp_LICENSE_BINARY.txt" Guid="*">
-        <File Id="File_LICENSE_BINARY.txt" Source="$(SourceDir)\LICENSE_BINARY.txt" KeyPath="yes" />
       </Component>
 
     </ComponentGroup>

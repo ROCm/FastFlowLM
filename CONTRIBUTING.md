@@ -74,7 +74,6 @@ driver than the binary enforces, so report the version you actually have.
 
 ## Licensing
 
-Source code is MIT ([LICENSE_RUNTIME.txt](LICENSE_RUNTIME.txt)). The NPU kernel binaries in
-`src/xclbins/` and `src/lib/hrx/` are **not** open source, but are free to use and redistribute
-unmodified — see [LICENSE_BINARY.txt](LICENSE_BINARY.txt). CI builds them from the dev kit
-(`flm-dev-kit/`), and they are committed only through the swap flow under Gotchas.
+All of FastFlowLM is MIT, including the NPU kernel binaries in `src/xclbins/` and `src/lib/hrx/`.
+CI builds them from the dev kit (`flm-dev-kit/`), and they are committed only through the swap
+flow under Gotchas.

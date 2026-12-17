@@ -461,7 +461,7 @@ class ManifestData(unittest.TestCase):
         for path in ("docs/setup.ps1", "src/inno/flm.iss", "src/Makefile", "src/test/phi4_core/run.ps1",
                      "src/WinSetup.ps1"):
             self.assertTrue(m.windows_inert.match(path), path)
-        for path in ("src/inno/get_files.bat", "src/inno/logo.ico", "src/inno/terms.rtf"):
+        for path in ("src/inno/get_files.bat", "src/inno/logo.ico"):
             self.assertFalse(m.windows_inert.match(path), f"{path} is an MSI input")
             self.assertTrue(m.windows_path_hits([path]), path)
         for f in tracked_files():

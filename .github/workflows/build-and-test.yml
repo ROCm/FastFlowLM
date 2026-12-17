@@ -128,7 +128,7 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 #
 # Installers: the .debs build for Ubuntu 24.04 (the NPU runners' system) on
 # pushes, the nightly and dispatches, and on a pull request or a merge queue
-# entry only when a .deb input changed (changes.py deb: debian/, the licence texts, the package
+# entry only when a .deb input changed (changes.py deb: debian/, the third-party notices, the package
 # check, the Linux build, the top-level CMake files whose non-portable
 # branches only the .deb configures); the weekly run, a release and a dispatch with
 # tier install build them for every distribution they ship for

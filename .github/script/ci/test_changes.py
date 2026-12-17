@@ -207,10 +207,10 @@ class Cli(unittest.TestCase):
             self.assertEqual(cli("--files", f)["run_tests"], "true", f)
 
     def test_package_plan_only_builds_and_tests_nothing(self):
-        """Installer inputs, licence texts and package checks: the packages
+        """Installer inputs, third-party notices and package checks: the packages
         build, but no NPU suite or HIPEP runs for them."""
-        for f in ("LICENSE_BINARY.txt", "LICENSE_RUNTIME.txt", "THIRD_PARTY_NOTICES.txt", "debian/control",
-                  "debian/rules", "src/wix/flm.wxs", "src/inno/get_files.bat", "src/inno/terms.rtf",
+        for f in ("THIRD_PARTY_NOTICES.txt", "debian/control",
+                  "debian/rules", "src/wix/flm.wxs", "src/inno/get_files.bat",
                   ".github/actions/win-msi/action.yml", ".github/actions/remove-package/action.yml",
                   ".github/script/ci/check_no_copyleft_libs.sh"):
             with self.subTest(f=f):
@@ -3090,7 +3090,7 @@ class DebInputs(unittest.TestCase):
     built."""
 
     def test_deb_inputs_build_the_deb(self):
-        for f in ("debian/control", "debian/rules", "debian/changelog.in", "LICENSE_BINARY.txt",
+        for f in ("debian/control", "debian/rules", "debian/changelog.in",
                   "THIRD_PARTY_NOTICES.txt", ".github/script/ci/check_no_copyleft_libs.sh",
                   ".github/workflows/lin-build.yml", ".github/actions/lin-build/action.yml",
                   "src/CMakeLists.txt", "src/CMakePresets.json", "src/cmake/FlmAudioCodecs.cmake"):
@@ -3133,8 +3133,8 @@ class MsiInputs(unittest.TestCase):
     an MSI input changed (MSI_INPUTS); every other run always does."""
 
     def test_msi_inputs_smoke_test_the_msi(self):
-        for f in ("src/wix/flm.wxs", "src/wix/get_files.bat", "src/inno/get_files.bat", "src/inno/terms.rtf",
-                  "src/inno/logo.ico", "LICENSE_BINARY.txt", "THIRD_PARTY_NOTICES.txt",
+        for f in ("src/wix/flm.wxs", "src/wix/get_files.bat", "src/inno/get_files.bat",
+                  "src/inno/logo.ico", "THIRD_PARTY_NOTICES.txt",
                   ".github/workflows/win-build.yml", ".github/actions/win-build/action.yml",
                   ".github/actions/win-msi/action.yml", ".github/actions/sign-msi/action.yml",
                   ".github/actions/remove-package/action.yml", ".github/script/ci/msi_smoke.py",
@@ -3182,7 +3182,7 @@ class Build(unittest.TestCase):
              "src/test/d3_video/test_d3_video.cpp", "src/CMakeLists.txt", "src/lib/xrt/libqwen3_npu.so",
              "src/xclbins/Qwen3-0.6B-NPU2/attn.xclbin", "src/wix/flm.wxs", "third_party/curl/x.h",
              "debian/control", "docker/aie-build.Dockerfile", "Dockerfile", "hrx-integration/hrx-release.env",
-             "LICENSE_BINARY.txt", "THIRD_PARTY_NOTICES.txt", ".gitmodules",
+             "THIRD_PARTY_NOTICES.txt", ".gitmodules",
              "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", "flm-dev-kit/README.md",
              ".github/windows-deps/boost_program_options/x.lib", ".github/workflows/build-and-test.yml",
              ".github/workflows/lin-build.yml", ".github/workflows/win-build.yml",
