@@ -356,7 +356,8 @@ def fo_catalog() -> dict:
 
 
 class Parts(unittest.TestCase):
-    """run.py --part: each portable test job runs chat in one job, the rest in another."""
+    """run.py --part: each portable test job runs chat in one job, the rest
+    in another; with a panel and api, chat also takes the per-model suites."""
 
     def test_part_suites(self):
         from npu_test.run import part_suites
@@ -365,6 +366,24 @@ class Parts(unittest.TestCase):
         self.assertEqual(part_suites(names, "rest"), ["serving", "api", "decision", "asr"])
         self.assertEqual(part_suites(names, ""), names)
         self.assertEqual(part_suites(["api"], "chat"), [])
+
+    def test_a_panel_beside_api_moves_the_per_model_suites_to_chat(self):
+        """A pull request's panel makes the chat suite short while api keeps
+        rest long: asr, embedding, rerank and decision go to chat then."""
+        from npu_test.run import CHAT_PANEL_EXTRA, part_suites
+        from npu_test.suites import ORDER
+        names = list(ORDER)
+        chat, rest = part_suites(names, "chat", "server"), part_suites(names, "rest", "server")
+        self.assertEqual(chat, [n for n in ORDER if n in {"chat", *CHAT_PANEL_EXTRA}])
+        self.assertEqual(set(rest), {"serving", "prefix_cache", "api", "shutdown"})
+        self.assertEqual(sorted(chat + rest), sorted(names))
+        # No panel (the whole tier: a push, the queue, the nightly): chat alone.
+        self.assertEqual(part_suites(names, "chat", ""), ["chat"])
+        # No api (the HRX jobs, or a change that runs none): chat alone too.
+        hrx = ["chat", "prefix_cache", "embedding", "rerank", "decision", "asr"]
+        self.assertEqual(part_suites(hrx, "chat", "server"), ["chat"])
+        self.assertEqual(part_suites(hrx, "rest", "server"), hrx[1:])
+        self.assertEqual(part_suites(["api", "asr"], "chat", "http"), ["asr"])
 
     def test_a_new_model_no_part_tests_still_warns(self):
         from types import SimpleNamespace

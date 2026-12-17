@@ -964,6 +964,54 @@ class TestJobParts(unittest.TestCase):
                             self.assertEqual(text(evaluate(source.strip()[3:-2], ctx)), str(expected).lower())
 
 
+class PartRunsAgreesWithRunPy(unittest.TestCase):
+    """PART_RUNS repeats run.py's part split (part_suites, chat_part): for
+    every selection of one or two suites and all of them, with and without
+    a panel, from changes or from devkit-stage, a part runs iff run.py gives
+    it a suite. The HRX jobs' selections never hold api or serving
+    (detect-changes and devkit_stage.py drop them)."""
+
+    JOBS = TestJobParts.JOBS
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+        sys.path.insert(0, str(REPO / ".github/script"))
+
+    def test_every_selection(self):
+        from npu_test.run import part_suites
+        from npu_test.suites import ORDER
+        for jid, (_, _, output) in self.JOBS.items():
+            pool = [s for s in ORDER if output == "suites" or s not in ("api", "serving")]
+            selections = ([[s] for s in pool] + [[a, b] for i, a in enumerate(pool) for b in pool[i + 1:]]
+                          + [pool])
+            source = job(self.wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+            source = " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
+            for names in selections:
+                suites = ",".join(names)
+                for panel in ("", "server"):
+                    for staged in (False, True):
+                        for part in ("chat", "rest"):
+                            with self.subTest(job=jid, suites=suites, panel=panel, staged=staged, part=part):
+                                outputs = {output: "none" if staged else suites, "panel": panel}
+                                ctx = context("pull_request", outputs=outputs)
+                                if staged:
+                                    ctx["needs"]["devkit-stage"] = {"result": "success",
+                                                                    "outputs": {"staged": "true", output: suites}}
+                                ctx["matrix"] = {"part": part}
+                                want = bool(part_suites(names, part, panel))
+                                self.assertEqual(text(evaluate(source, ctx)), str(want).lower())
+        # "all" is the same as every suite.
+        for jid, (_, _, output) in self.JOBS.items():
+            for panel in ("", "server"):
+                for part in ("chat", "rest"):
+                    ctx = context("pull_request", outputs={output: "all", "panel": panel})
+                    ctx["matrix"] = {"part": part}
+                    source = job(self.wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+                    source = " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
+                    self.assertEqual(text(evaluate(source, ctx)), "true")
+
+
 class DraftPullRequests(unittest.TestCase):
     """A draft pull request runs its builds and CPU checks but no NPU job,
     unless it has the run-npu label; marking it ready runs them."""

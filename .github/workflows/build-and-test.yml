@@ -1633,12 +1633,18 @@ jobs:
   # Each of the four runs as two jobs, one per part of the suites (npu_test
   # run.py --part), on two runners at once: chat, about half of each job's
   # time on the whole tier (Windows XRT 650 s of ~21 min, Windows HRX 629 s
-  # of ~16, Linux HRX 473 s of ~12), and the rest. rest keeps the job's name
-  # and label; chat adds " (chat)" to the name and "-chat" to the label,
-  # whose prefix still picks the primary variant and the os- and
-  # runtime-sensitive cases. PART_RUNS says whether a part has a suite to
-  # run (chat when chat is selected, rest when anything else is); one with
-  # none skips its steps. needs.<job>.result is the two parts' together, and
+  # of ~16, Linux HRX 473 s of ~12), and the rest. On a pull request whose
+  # chat suite runs the panel (four small models) while api runs in rest,
+  # chat also takes asr, embedding, rerank and decision (run.py
+  # CHAT_PANEL_EXTRA): there rest was the critical path, 11.9 min against
+  # chat's 1.9 on Windows XRT (20 pull requests' medians; api 328 s, asr
+  # 194, chat 42). The HRX jobs run no api and keep chat against the rest.
+  # rest keeps the job's name and label; chat adds " (chat)" to the name and
+  # "-chat" to the label, whose prefix still picks the primary variant and
+  # the os- and runtime-sensitive cases. PART_RUNS says whether a part has a
+  # suite to run (chat when chat is selected, or one of CHAT_PANEL_EXTRA
+  # with api on a panel; rest when anything but chat is); one with none
+  # skips its steps. needs.<job>.result is the two parts' together, and
   # devkit_swap.py counts staged files as tested only when both passed
   # (TEST_JOB_PARTS).
   #
@@ -1699,7 +1705,13 @@ jobs:
       PART_RUNS: >-
         ${{ matrix.part == 'chat'
         && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) == 'all'
-            || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,'))
+            || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,')
+            || (needs.changes.outputs.panel != ''
+                && contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',api,')
+                && (contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',asr,')
+                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',embedding,')
+                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',rerank,')
+                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',decision,'))))
         || matrix.part == 'rest'
         && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat' }}
     steps:
@@ -2160,7 +2172,13 @@ jobs:
       PART_RUNS: >-
         ${{ matrix.part == 'chat'
         && ((needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) == 'all'
-            || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,'))
+            || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',chat,')
+            || (needs.changes.outputs.panel != ''
+                && contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',api,')
+                && (contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',asr,')
+                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',embedding,')
+                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',rerank,')
+                    || contains(format(',{0},', needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites), ',decision,'))))
         || matrix.part == 'rest'
         && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat' }}
     steps:
