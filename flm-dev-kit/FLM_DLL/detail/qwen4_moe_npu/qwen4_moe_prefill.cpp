@@ -71,8 +71,25 @@ float bf2f(u16 v) {
     std::memcpy(&f, &u, 4);
     return f;
 }
-// clamped like the host model's: exp(-v) overflows past 88, and -ffast-math makes v / inf a NaN
-float silu(float v) { return v / (1.0f + std::exp(-std::clamp(v, -80.0f, 80.0f))); }
+// a copy of qwen4_moe_forward.cpp's exp16(): exp of 16 lanes, |x| <= 87
+inline __m512 exp16(__m512 x) {
+    const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.44269504f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.693145751953125f), x);
+    r = _mm512_fnmadd_ps(n, _mm512_set1_ps(1.428606765330187e-6f), r);
+    __m512 p = _mm512_set1_ps(1.0f / 720);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 120));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 24));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f / 6));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    return _mm512_scalef_ps(p, n);
+}
+// silu of 16 lanes, clamped like the host model's: exp(-v) overflows past 88. In vectors: MSVC has no vector exp()
+inline __m512 silu16(__m512 v) {
+    const __m512 c = _mm512_min_ps(_mm512_max_ps(v, _mm512_set1_ps(-80.0f)), _mm512_set1_ps(80.0f));
+    return _mm512_div_ps(v, _mm512_add_ps(_mm512_set1_ps(1.0f), exp16(_mm512_sub_ps(_mm512_setzero_ps(), c))));
+}
 
 enum prof_cat { P_HC, P_IN, P_OUT, P_SH, P_EGU, P_EDN, P_PLE, P_N };
 constexpr const char* PROF_NAME[P_N] = {"mhc", "in_proj", "out_proj", "shexp", "exp_gu", "exp_dn", "ple"};
@@ -1000,15 +1017,26 @@ const u16* npu_prefill::hc_bf16(int il, int mixer, int T) {
         u8* d = reinterpret_cast<u8*>(x2.data());
         const uint32_t G8 = (uint32_t)RU / 8, HALF = LT / 2;
         par_for((int)G8, [&](int g) {
-            alignas(64) u16 v[8][HC_RANK];   // the sx path's values exactly (its partial sums added, then silu)
+            alignas(64) float v[8][HC_RANK];   // the sx path's values exactly (its partial sums added, then silu)
             const int r0 = 8 * g;
-            for (int i = 0; i < HC_RANK; i++) {
-                const u16* s = yt.data() + (size_t)i * LT + r0;
-                for (int k = 0; k < 8; k++) v[k][i] = r0 + k < T ? f2bf(silu(bf2f(s[k]) + bf2f(s[HALF + k]))) : 0;
+            const __mmask8 in = (__mmask8)(T - r0 >= 8 ? 0xFF : (1u << std::max(0, T - r0)) - 1);   // tokens < T (else 0)
+            for (int i = 0; i < HC_RANK; i += 2) {
+                // the 8 tokens of rows i (lanes 0 .. 7) and i + 1 (lanes 8 .. 15) at offset o
+                auto rows = [&](size_t o) {
+                    const u16* s = yt.data() + (size_t)i * LT + r0 + o;
+                    const __m256i u = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_maskz_loadu_epi16(in, s)), _mm_maskz_loadu_epi16(in, s + LT), 1);
+                    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(u), 16));
+                };
+                alignas(64) float e[16];
+                _mm512_store_ps(e, silu16(_mm512_add_ps(rows(0), rows(HALF))));
+                for (int k = 0; k < 8; k++) {
+                    v[k][i] = e[k];
+                    v[k][i + 1] = e[8 + k];
+                }
             }
             for (int k = 0; k < 8; k++)
                 for (uint32_t c = 0; c < (uint32_t)HC_RANK; c += 16)
-                    xq::put16_bf16(v[k] + c, d + ov::sx_off(G8, (uint32_t)(r0 + k), c), d + ov::sx_off(G8, (uint32_t)(r0 + k), c + 8));
+                    xq::put16_f32(_mm512_load_ps(v[k] + c), d + ov::sx_off(G8, (uint32_t)(r0 + k), c), d + ov::sx_off(G8, (uint32_t)(r0 + k), c + 8));
         });
         P.sync_to(x2, xq_elems(RU, HC_RANK));
         P.dense_sx(P_HC, up, w, T, HC_RANK, x2, y, HCD, 2.0 * T * HC_RANK * HCD);
@@ -1022,43 +1050,41 @@ const u16* npu_prefill::hc_bf16(int il, int mixer, int T) {
     if (sxd) P.dense_sx(P_HC, down, w, T, HCD, x, lo, LO, 2.0 * T * HCD * HC_RANK);
     else P.dense(P_HC, down, w, T, HCD, false, 1, x, lo, LO, 2.0 * T * HCD * HC_RANK, q);
     P.sync_from(lo, (size_t)T * LO);
-    // mHC down's value i of row r (sx: its partial sums added)
-    auto lo_at = [&](const u16* s, int i) { return sxd ? bf2f(s[i]) + bf2f(s[PART + i]) : bf2f(s[i]); };
+    // silu of mHC down's values [i, i + 16) of row r (sx: its partial sums added), 0 past the tokens
+    auto silu_lo = [&](int r, int i) {
+        if (r >= T) return _mm512_setzero_ps();
+        const u16* s = lo.data() + (size_t)r * LO + i;
+        return silu16(sxd ? _mm512_add_ps(load_bf16x16(s), load_bf16x16(s + PART)) : load_bf16x16(s));
+    };
     // silu (the down weights carry the 1 / HC); mHC up streams its weights twice against the 512 columns (sx: once
-    // against its 256)
+    // against its 256). The same values in each layout
     if (sxu) {
         u8* d = reinterpret_cast<u8*>(x2.data());
         const uint32_t G8 = (uint32_t)RU / 8;
         par_for((int)G8, [&](int g) {
-            u16 v[HC_RANK];   // the bf16 path's values exactly
-            for (int r = 8 * g; r < 8 * g + 8; r++) {
-                const u16* s = lo.data() + (size_t)r * LO;
-                for (int i = 0; i < HC_RANK; i++) v[i] = r < T ? f2bf(silu(lo_at(s, i))) : 0;
+            for (int r = 8 * g; r < 8 * g + 8; r++)
                 for (uint32_t c = 0; c < (uint32_t)HC_RANK; c += 16)
-                    xq::put16_bf16(v + c, d + ov::sx_off(G8, (uint32_t)r, c), d + ov::sx_off(G8, (uint32_t)r, c + 8));
-            }
+                    xq::put16_f32(silu_lo(r, (int)c), d + ov::sx_off(G8, (uint32_t)r, c), d + ov::sx_off(G8, (uint32_t)r, c + 8));
         });
         P.sync_to(x2, xq_elems(RU, HC_RANK));
     } else if (q) {
         u8* d = reinterpret_cast<u8*>(x2.data());
         const uint32_t NB = (uint32_t)R / 16;
         par_for((int)NB, [&](int b) {
-            u16 v[UP_DIN] = {};   // the bf16 path's values exactly (silu per element, then rounded)
-            for (int r = 16 * b; r < 16 * b + 16; r++) {
-                const u16* s = lo.data() + (size_t)r * LO;
-                if (sxd) for (int i = 0; i < HC_RANK; i++) v[i] = r < T ? f2bf(silu(lo_at(s, i))) : 0;
-                else for (int i = 0; i < HC_RANK; i++) v[i] = r < T ? f2bf(silu(bf2f(s[i]))) : 0;   // as before sx, bit for bit
+            for (int r = 16 * b; r < 16 * b + 16; r++)
                 for (uint32_t c = 0; c < UP_DIN; c += 16)
-                    xq::put16_bf16(v + c, d + xq::off(NB, (uint32_t)r, c), d + xq::off(NB, (uint32_t)r, c + 8));
-            }
+                    xq::put16_f32(c < (uint32_t)HC_RANK ? silu_lo(r, (int)c) : _mm512_setzero_ps(), d + xq::off(NB, (uint32_t)r, c),
+                                  d + xq::off(NB, (uint32_t)r, c + 8));
         });
         P.sync_to(x2, xq_elems(R, UP_DIN));
     } else {
         par_for(R, [&](int r) {
-            const u16* s = lo.data() + (size_t)r * LO;
             u16* d = x2.data() + (size_t)r * UP_DIN;
-            if (sxd) for (int i = 0; i < HC_RANK; i++) d[i] = r < T ? f2bf(silu(lo_at(s, i))) : 0;
-            else for (int i = 0; i < HC_RANK; i++) d[i] = r < T ? f2bf(silu(bf2f(s[i]))) : 0;
+            for (int i = 0; i < HC_RANK; i += 16) {
+                alignas(64) float e[16];
+                _mm512_store_ps(e, silu_lo(r, i));
+                for (int k = 0; k < 16; k++) d[i + k] = f2bf(e[k]);
+            }
             std::memset(d + HC_RANK, 0, (UP_DIN - HC_RANK) * sizeof(u16));
         });
         P.sync_to(x2, (size_t)R * UP_DIN);
