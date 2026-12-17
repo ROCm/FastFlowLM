@@ -2,18 +2,6 @@
     "sweep-next-edit:1.5b": [
         {
             "type": "file",
-            "oid": "2ace5b8c3964855369daf18f16907dfdba648708",
-            "size": 1566,
-            "path": ".gitattributes"
-        },
-        {
-            "type": "file",
-            "oid": "06b13b45497af8efa455ddbae59be9e316c0c7bf",
-            "size": 1409,
-            "path": "README.md"
-        },
-        {
-            "type": "file",
             "oid": "e94e77dd61b7dbd3380ebf7263edc95d9e87e9fe",
             "size": 72,
             "path": "chat_template.jinja"
