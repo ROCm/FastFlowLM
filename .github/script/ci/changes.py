@@ -975,6 +975,8 @@ ENGINES = {
     # d1o: d1-omni:600m's own engine (FLM_DLL/detail/d1o_npu).
     ("d1o",):                                ("d1",),
     ("nanbeige",):                           ("nanbeige",),
+    # Bonsai-8B (1-bit Qwen3-8B): its own engine and frontend.
+    ("bonsai",):                             ("bonsai",),
     ("phi4",):                               ("phi4",),
     ("gemma_embedding",):                    ("embed-gemma",),
     ("embedding_gemma2",):                   ("embed-gemma2",),

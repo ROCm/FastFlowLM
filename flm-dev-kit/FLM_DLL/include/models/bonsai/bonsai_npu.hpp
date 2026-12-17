@@ -4,8 +4,9 @@
 /// \file bonsai_npu.hpp
 /// \brief bonsai_npu class
 /// \note The engine for Bonsai-8B: the Qwen3-8B shape with every linear weight, the embedding and
-///       the lm_head in 1 bit (GGUF Q1_0), and YaRN rope. Decode runs on the NPU (layer.xclbin of
-///       FLM_Xclbin/Bonsai/decoding), the prefill on the host.
+///       the lm_head in 1 bit (GGUF Q1_0), and YaRN rope. Decode runs on the NPU (layer.xclbin), and so
+///       do the prefill matmuls and attention (prefill_overlay.xclbin; prefill_mm.xclbin and
+///       prefill_attn.xclbin when the overlay is off). The rest of the prefill runs on the host.
 #pragma once
 #include "lm_config.hpp"
 #include "npu_utils/npu_utils.hpp"

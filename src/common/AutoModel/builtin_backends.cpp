@@ -29,6 +29,7 @@
 #include "models/minicpm_v_4_7_bf16/flm/aie2p/minicpm_v_4_7_bf16_npu.hpp"
 #include "models/minicpm_v_4_7_q80/flm/aie2p/minicpm_v_4_7_q80_npu.hpp"
 #include "models/nanbeige/flm/aie2p/nanbeige_npu.hpp"
+#include "models/bonsai/flm/aie2p/bonsai_npu.hpp"
 #include "models/phi4/flm/aie2p/phi4_npu.hpp"
 #include "models/qwen2/flm/aie2p/qwen2_npu.hpp"
 #include "models/qwen2vl/flm/aie2p/qwen2vl_npu.hpp"
@@ -129,6 +130,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4");
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");
+    RegisterFlm<bonsai_npu>(registry, "bonsai");
     RegisterFlm<phi4_npu>(registry, "phi4");
 
 #if defined(FLM_ENABLE_CORE)
