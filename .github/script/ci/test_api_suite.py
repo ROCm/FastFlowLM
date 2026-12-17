@@ -383,6 +383,20 @@ class ApiCaseSelection(unittest.TestCase):
             with self.subTest(value=value), mock.patch.dict(os.environ, {"CI_MQ_LIVE": value}):
                 self.assertEqual(api.case_selection(_ctx(label="windows-xrt")).tiers, ["core", "variant"])
 
+    def test_a_core_only_model_runs_its_core_cases(self) -> None:
+        """--core-only-models: Test Windows HIPEP's smoke model, standing in
+        for shared code, leaves its variant cases to the nightly; a touched
+        family's model in the same run keeps them."""
+        ctx = _ctx(label="windows-hipep-npu-runners", primary=True, core_only_models={"smoke:1b"})
+        self.assertEqual(api.case_selection(ctx, "smoke:1b").args(), ["--tier", "core"])
+        self.assertEqual(api.case_selection(ctx, "family:9b").tiers, ["core", "variant"])
+        # A changed API module still runs in full on it, and a required model every case.
+        ctx = _ctx(label="windows-hipep-npu-runners", primary=True, core_only_models={"smoke:1b"},
+                   api_modules=["test_errors"])
+        self.assertEqual(api.case_selection(ctx, "smoke:1b").args(), ["--tier", "core", "--all-tiers", "test_errors"])
+        ctx = _ctx(label="windows-hipep-npu-runners", core_only_models={"smoke:1b"}, added=lambda m: True)
+        self.assertIsNone(api.case_selection(ctx, "smoke:1b").tiers)
+
     def test_hipep_keeps_variant_cases_once_the_merge_queue_is_live(self) -> None:
         """Windows HIPEP is the only job of its backend, so it is that backend's
         primary package: the variant cases it alone can run on oga-hipep (the

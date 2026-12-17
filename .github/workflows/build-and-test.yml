@@ -358,11 +358,14 @@ jobs:
       # product test jobs' chat suite then runs that panel (npu_test plan.py
       # PANELS), not one model of every family.
       panel: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.panel || '' }}
-      # changes.py hipep_smoke: the one small model Test Windows HIPEP runs
-      # its suites on when only shared code on its path reached it, on a pull
-      # request or a merge queue entry; empty for the whole GPU panel (pushes
-      # to main and the nightly).
+      # changes.py hipep_smoke: the models Test Windows HIPEP tests on a pull
+      # request, a merge queue entry or a push to main: the smoke model, plus
+      # the smallest oga-hipep model of each GPU family the change touches;
+      # empty for the whole GPU panel (the nightly, an unknown diff).
       hipep-smoke: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.hipep-smoke || '' }}
+      # changes.py hipep_core_only: the smoke model when it stands in for
+      # shared code alone, whose variant cases are then the nightly's.
+      hipep-core-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.hipep-core-only || '' }}
       # For the dev-kit jobs. flm-dev-kit/ paths select no product suite,
       # only the portable builds their staged files are tested in
       # (devkit-stage); see .github/script/ci/changes.py.
@@ -639,7 +642,7 @@ jobs:
           TIER: ${{ steps.detect.outputs.tier }}
           CHANGED: ${{ steps.detect.outputs.hipep-models }}
           FAMILIES: ${{ steps.detect.outputs.hipep-families }}
-          # the smoke test's one model sizes the machines and minutes as a --models run would
+          # the smoke test's models size the machines and minutes as a --models run would
           MODELS: ${{ steps.detect.outputs.hipep-smoke || inputs.models }}
         run: |
           python3 .github/script/ci/hipep_machines.py --tier "${TIER}" --changed-models "${CHANGED}" \
@@ -2119,13 +2122,17 @@ jobs:
   # of which it holds for the job as an NPU test job does. Besides chat, the
   # models run the OpenAI contract tests (api), tool calls included, and
   # shutdown: Ctrl+C and /bye must still end flm once it has loaded hip-ep.
-  # The pr tier tests one model per family (PR_GPU in npu_test/plan.py: the
-  # newest Qwen and Gemma; Qwen2.5, Gemma 3, gemma4-12b and gpt-oss only when
-  # the change touches their family); the full tier tests every one, where
-  # the kind's max-tier allows (the shared runners test the pr tier's models
-  # nightly).
+  # A pull request, a merge queue entry and a push to main run the smoke test
+  # (changes hipep-smoke): the small smoke model, with its core cases only
+  # when it stands in for shared code (hipep-core-only), plus the smallest
+  # oga-hipep model of each GPU family the change touches (hipep-families:
+  # its frontend, an oga-hipep file naming it, its catalog entries). The
+  # nightly tests the panel, one model per family (PR_GPU in
+  # npu_test/plan.py), and the full tier every one, where the kind's max-tier
+  # allows (the shared runners test the panel); so does a run whose changed
+  # files are unknown (a release's tag).
   # An oga-hipep entry edited without new weights counts its family as
-  # touched (hipep-families), which runs that family's one model; one with
+  # touched (hipep-families), which runs that family's smallest model; one with
   # new weights (hipep-models: added, republished or moved onto the GPU)
   # runs too, as required models (--required-models), on the
   # kinds whose changed-models allows it (the STX Halo, not the shared
@@ -2229,10 +2236,14 @@ jobs:
           flm-bin: ${{ steps.package.outputs.flm-bin }}
           label: windows-hipep-${{ matrix.id }}
           tier: ${{ matrix.tier }}
-          # The smoke test (changes hipep-smoke) runs the same suites on its one small model.
+          # The smoke test (changes hipep-smoke) runs the same suites on its
+          # models: the smoke model, core cases only when it stands in for
+          # shared code (hipep-core-only), and the smallest model of each
+          # touched GPU family.
           suites: chat,api,shutdown
           families: ${{ needs.changes.outputs.hipep-families }}
           models: ${{ needs.changes.outputs.hipep-smoke || inputs.models }}
+          core-only-models: ${{ needs.changes.outputs.hipep-core-only }}
           required-models: ${{ matrix.changed-models }}
           backend: oga-hipep
           max-model-gb: ${{ matrix.max-model-gb }}

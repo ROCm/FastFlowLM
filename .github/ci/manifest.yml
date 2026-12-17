@@ -287,14 +287,16 @@ also:
              ".github/script/ci/{test_msi_smoke,msi_smoke}.py"], add: [msi]}
   # Shared code and CI on the oga-hipep path (HIPEP_SHARED), and the tests
   # of the suites Test Windows HIPEP runs (chat, api, shutdown).
+  # build-and-test.yml reaches it only when the jobs on its path change
+  # (ci_select.py applies changes.bat_hipep_change).
   - {paths: ["src/server/**", "src/src/**", "src/runner/**", "src/pull/**",
              "src/{common,include}/AutoModel/**", "src/{common,include}/{chat,tokenizer,image}/**",
              "src/include/{minja,onnxruntime-genai,utils,route,nlohmann,core}/**",
              "src/include/{causal_lm,model_list,program_args,base64,model_residency,build_features}.hpp",
              "src/include/{wstream_buf,harmony_filter,inkling_filter,prompt_cache,prefix_slot_cache}.hpp",
              "src/include/{update,device_load}.hpp", "src/common/utils.cpp", "src/{CMakeLists.txt,CMakePresets.json}",
-             "src/lib/*", "third_party/**", ".github/workflows/{build-and-test,win-build}.yml",
-             ".github/actions/{win-build,install-package,npu-test,detect-changes}/**",
+             "src/lib/*", "third_party/**", ".github/workflows/win-build.yml",
+             ".github/actions/{win-build,install-package,npu-test}/**",
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**",
              ".github/script/npu_test/suites/{chat,api,shutdown}.py", ".github/script/npu_test/console.py",
              ".github/script/npu_test/assets/{vision/**,test_image1.jpg}", "src/test/{openai_api_test,openai_usage}/**",
