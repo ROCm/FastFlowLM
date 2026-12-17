@@ -924,8 +924,9 @@ class ApiCaseTags(unittest.TestCase):
 
     def test_run_all_runs_every_case_module_but_the_manual_ones(self) -> None:
         # test_backend_metadata needs a GPU server (see its docstring); test_rerank
-        # needs a reranking server, and the rerank suite runs it.
-        manual = {"test_backend_metadata", "test_rerank"}
+        # needs a reranking server, and the rerank suite runs it; test_tts needs a text-to-speech
+        # server, and the tts suite runs it.
+        manual = {"test_backend_metadata", "test_rerank", "test_tts"}
         self.assertEqual({m.__name__ for m in self.run_all.MODULES},
                          {m.__name__ for m in self.modules} - manual)
         # What the api suite reads from run_all.py's source to filter --all-tiers.

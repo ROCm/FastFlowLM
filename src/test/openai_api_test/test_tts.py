@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+"""`POST /v1/audio/speech` on a server started with a text-to-speech model (`flm serve qwen3-tts:1.7b-customvoice`).
+
+OpenAI's create-speech request: ``{model, input, voice?, instructions?, response_format?, speed?, stream_format?}``
+plus FastFlowLM's ``language``, ``seed`` and sampling fields. Checked here: a WAV reply (RIFF header, 24 kHz mono
+16-bit, a length that matches the frames, not silent), the same seed giving the same bytes, ``pcm`` giving the WAV's
+samples, ``stream_format: sse`` giving the same samples as base64 ``speech.audio.delta`` events and a
+``speech.audio.done`` with usage, HTTP 400 for bad fields, and HTTP 400 for chat on the model. A voice-clone model
+(qwen3-tts:1.7b-base) answers every request with HTTP 400 until voice cloning lands; its cases check only that.
+
+Every case skips when the served model is not listed with the ``tts`` capability.
+
+Usage::
+
+    python3 test_tts.py <model> [--endpoint URL] [-k NAME] [-v]
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import math
+import struct
+import urllib.error
+import urllib.request
+from typing import Any
+
+import flm_api
+from fixtures import user
+from flm_api import Api, Skip, case, expect
+
+TEXT = "Hello there. This is a short test of the speech endpoint."
+VOICE = "ryan"
+SEED = 7
+# 40 frames of 80 ms: at most 3.2 s of audio, so each request stays short.
+FRAMES = 40
+SAMPLE_RATE = 24000
+SAMPLES_PER_FRAME = 1920
+
+
+def base(api: Api) -> str:
+    return api.url.removesuffix("/v1/chat/completions")
+
+
+def post(api: Api, body: Any) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(base(api) + "/v1/audio/speech", data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=api.timeout) as reply:
+            return reply.status, {k.lower(): v for k, v in reply.headers.items()}, reply.read()
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+
+def error_message(raw: bytes) -> str:
+    try:
+        err = json.loads(raw.decode("utf-8", "replace")).get("error", {})
+    except json.JSONDecodeError:
+        return ""
+    return str(err.get("message", "")) if isinstance(err, dict) else str(err)
+
+
+def needs_tts(api: Api) -> None:
+    with urllib.request.urlopen(base(api) + "/v1/models", timeout=api.timeout) as reply:
+        listing = json.load(reply).get("data", [])
+    entry = next((m for m in listing if m.get("id") == api.model), None)
+    if entry is None or "tts" not in entry.get("capabilities", []):
+        raise Skip(f"{api.model} is not a text-to-speech model")
+
+
+def speech_body(api: Api, **fields: Any) -> dict[str, Any]:
+    return {"model": api.model, "input": TEXT, "voice": VOICE, "seed": SEED, "max_new_tokens": FRAMES, **fields}
+
+
+def clone_only(api: Api) -> bool:
+    """A voice-clone model refuses every request with a 400 that says so (until voice cloning lands)."""
+    status, _, raw = post(api, {"model": api.model, "input": TEXT})
+    return status == 400 and "voice clone" in error_message(raw)
+
+
+def needs_voices(api: Api) -> None:
+    needs_tts(api)
+    if clone_only(api):
+        raise Skip(f"{api.model} clones voices; voice cloning is not served yet")
+
+
+def wav_samples(raw: bytes) -> bytes:
+    """The PCM data of a 44-byte-header WAV, after checking the header."""
+    expect(len(raw) >= 44 and raw[:4] == b"RIFF" and raw[8:16] == b"WAVEfmt ", f"not a WAV: {raw[:16]!r}")
+    riff, fmt_len, tag, channels, rate, byte_rate, align, bits = struct.unpack("<I4x4xIHHIIHH", raw[4:36])
+    expect((fmt_len, tag, channels, rate, byte_rate, align, bits) == (16, 1, 1, SAMPLE_RATE, 2 * SAMPLE_RATE, 2, 16),
+           f"WAV header: fmt {fmt_len} tag {tag} channels {channels} rate {rate} bits {bits}")
+    expect(raw[36:40] == b"data", f"no data chunk: {raw[36:40]!r}")
+    (size,) = struct.unpack("<I", raw[40:44])
+    expect(size == len(raw) - 44 and riff == len(raw) - 8, f"sizes: data {size}, riff {riff}, file {len(raw)}")
+    return raw[44:]
+
+
+def rms(pcm: bytes) -> float:
+    count = len(pcm) // 2
+    values = struct.unpack(f"<{count}h", pcm[:2 * count])
+    return math.sqrt(sum(v * v for v in values) / max(count, 1)) / 32768.0
+
+
+@case(tier="core")
+def speech_is_a_wav_of_speech(api: Api) -> None:
+    """A WAV of 24 kHz mono 16-bit samples, whole frames, at most max_new_tokens of them, not silent."""
+    needs_voices(api)
+    status, headers, raw = post(api, speech_body(api))
+    expect(status == 200, f"expected HTTP 200, got {status}: {raw[:300]!r}")
+    expect(headers.get("content-type", "").startswith("audio/wav"), f"content-type {headers.get('content-type')}")
+    pcm = wav_samples(raw)
+    samples = len(pcm) // 2
+    expect(samples % SAMPLES_PER_FRAME == 0, f"{samples} samples is not whole frames")
+    frames = samples // SAMPLES_PER_FRAME
+    expect(4 <= frames <= FRAMES, f"{frames} frames for a {len(TEXT)}-character text (limit {FRAMES})")
+    expect(rms(pcm) > 0.01, f"the audio is (nearly) silent: rms {rms(pcm):.4f}")
+
+
+@case(tier="core")
+def the_same_seed_gives_the_same_audio(api: Api) -> None:
+    """Two requests with one seed give the same bytes; pcm gives the WAV's samples."""
+    needs_voices(api)
+    first = post(api, speech_body(api))
+    second = post(api, speech_body(api))
+    pcm = post(api, speech_body(api, response_format="pcm"))
+    expect(first[0] == second[0] == pcm[0] == 200, f"statuses {first[0]}, {second[0]}, {pcm[0]}")
+    expect(first[2] == second[2], "the same request and seed gave different audio")
+    expect(pcm[1].get("content-type", "").startswith("audio/pcm"), f"pcm content-type {pcm[1].get('content-type')}")
+    expect(pcm[2] == wav_samples(first[2]), "response_format pcm is not the WAV's samples")
+
+
+@case(tier="core")
+def sse_streams_the_same_samples(api: Api) -> None:
+    """stream_format sse: speech.audio.delta events (base64 PCM) that join into the pcm reply, then speech.audio.done."""
+    needs_voices(api)
+    status, headers, raw = post(api, speech_body(api, stream_format="sse"))
+    expect(status == 200, f"expected HTTP 200, got {status}: {raw[:300]!r}")
+    expect(headers.get("content-type", "").startswith("text/event-stream"), f"content-type {headers.get('content-type')}")
+    events = [json.loads(line[len("data: "):]) for line in raw.decode("utf-8").splitlines() if line.startswith("data: ")]
+    deltas = [e for e in events if e.get("type") == "speech.audio.delta"]
+    done = [e for e in events if e.get("type") == "speech.audio.done"]
+    expect(deltas and len(done) == 1 and events[-1] is done[0], f"event types: {[e.get('type') for e in events]}")
+    streamed = b"".join(base64.b64decode(e["audio"]) for e in deltas)
+    _, _, pcm = post(api, speech_body(api, response_format="pcm"))
+    expect(streamed == pcm, f"streamed {len(streamed)} bytes differ from the pcm reply's {len(pcm)}")
+    usage = done[0].get("usage", {})
+    expect(usage.get("output_tokens") == len(pcm) // 2 // SAMPLES_PER_FRAME and usage.get("input_tokens", 0) > 0,
+           f"usage: {usage}")
+
+
+@case(tier="core")
+def bad_requests_get_400(api: Api) -> None:
+    """Missing input, an unknown voice or language, mp3, speed 1.5, a bad sampling value or stream_format: HTTP 400."""
+    needs_voices(api)
+    good = speech_body(api, max_new_tokens=8)
+    bad = {
+        "no input": {k: v for k, v in good.items() if k != "input"},
+        "empty input": dict(good, input=""),
+        "input over 4096 characters": dict(good, input="a" * 4097),
+        "unknown voice": dict(good, voice="nobody"),
+        "unknown language": dict(good, language="klingon"),
+        "mp3": dict(good, response_format="mp3"),
+        "speed 1.5": dict(good, speed=1.5),
+        "temperature 0": dict(good, temperature=0),
+        "top_p 2": dict(good, top_p=2),
+        "seed not a number": dict(good, seed="x"),
+        "stream_format raw": dict(good, stream_format="raw"),
+        "clone field": dict(good, ref_text="hello"),
+        "model not text": dict(good, model=7),
+        "chat model": dict(good, model="llama3.2:1b"),
+    }
+    for name, body in bad.items():
+        status, _, raw = post(api, body)
+        expect(status == 400, f"{name}: expected HTTP 400, got {status}: {raw[:200]!r}")
+        expect(error_message(raw), f"{name}: no error message: {raw[:200]!r}")
+    expect(post(api, good)[0] == 200, "the server stopped serving after the malformed requests")
+
+
+@case(tier="core")
+def voice_clone_model_says_why_it_refuses(api: Api) -> None:
+    """A voice-clone model answers HTTP 400 naming voice cloning (until it lands); other models skip."""
+    needs_tts(api)
+    if not clone_only(api):
+        raise Skip(f"{api.model} speaks with built-in voices")
+    status, _, raw = post(api, {"model": api.model, "input": TEXT, "ref_text": "hello"})
+    expect(status == 400 and error_message(raw), f"expected HTTP 400 with a message, got {status}: {raw[:200]!r}")
+
+
+@case(tier="core")
+def chat_on_the_tts_model_gets_400(api: Api) -> None:
+    """Chat and text completions name the model a text-to-speech model."""
+    needs_tts(api)
+    for url in (api.url, api.completions_url()):
+        body = api.body(user("Hello"), max_tokens=8)
+        if url != api.url:
+            body = {"model": api.model, "prompt": "Hello", "max_tokens": 8}
+        reply = api.post(body, url)
+        expect(reply.status == 400, f"{url}: expected HTTP 400, got {reply.status}: {str(reply.body)[:200]}")
+        expect("text-to-speech model" in reply.error_message(), f"{url}: {reply.error_message()}")
+
+
+CASES = flm_api.collect(globals())
+
+if __name__ == "__main__":
+    flm_api.main(CASES, __doc__.splitlines()[0])
