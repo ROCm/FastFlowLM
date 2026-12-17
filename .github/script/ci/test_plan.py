@@ -14,7 +14,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import changes  # noqa: E402
-from npu_test.plan import (API_BROAD_FAMILIES, API_EVERY_TOUCHED_MODEL, ENGLISH_ONLY_FAMILIES,  # noqa: E402
+from npu_test.plan import (API_BROAD_FAMILIES, API_BROAD_MIN_FULL, API_EVERY_TOUCHED_MODEL,  # noqa: E402
+                            ENGLISH_ONLY_FAMILIES,  # noqa: E402
                             NON_CHAT_FAMILIES,  # noqa: E402
                             PANELS, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
 from npu_test.suites import serving  # noqa: E402
@@ -192,7 +193,10 @@ class Required(unittest.TestCase):
         broad = [f"fam{i}" for i in range(n)] + ["qwen3", "qwen3.5", "gemma4e-dflash"]
         p = Plan(cat, "pr", broad, host_os="windows", required=["new:2b"])
         capped = p.api_capped()
-        self.assertEqual(capped, {f"fam{i}:1b" for i in range(n)})
+        # qwen3 and qwen3.5 are kept (server panel); the first other picks in
+        # family order make the whole-contract picks up to API_BROAD_MIN_FULL.
+        topped = [f"fam{i}:1b" for i in range(API_BROAD_MIN_FULL - 2)]
+        self.assertEqual(capped, {f"fam{i}:1b" for i in range(n)} - set(topped))
         # Every pick still runs the api suite, capped or not.
         api = p.suite("api")
         for m in ["qwen3:0.6b", "qwen3.5:0.8b", "nemotron3.5-bolt-dflash:e4b", "new:2b"] + sorted(capped):
@@ -200,7 +204,14 @@ class Required(unittest.TestCase):
         # The same picks through --one-model-families (a pull request's frontend-only
         # change); on Linux too qwen3:0.6b keeps the full contract (the server panel).
         self.assertEqual(Plan(cat, "pr", [], host_os="linux", one_model_families=broad).api_capped(),
-                         {f"fam{i}:1b" for i in range(n)})
+                         {f"fam{i}:1b" for i in range(n)} - set(topped))
+        # A families_only change to frontends outside the panel still keeps
+        # API_BROAD_MIN_FULL picks on the whole contract, not none.
+        only = Plan(cat, "pr", [], host_os="windows", families_only=True,
+                    one_model_families=[f"fam{i}" for i in range(n)])
+        self.assertEqual(len(only.api_capped()), n - API_BROAD_MIN_FULL)
+        self.assertEqual(set(only.suite("api")) - only.api_capped(),
+                         {f"fam{i}:1b" for i in range(API_BROAD_MIN_FULL)})
         # At the threshold, or off the NPU pr tier, nothing is capped.
         narrow = [f"fam{i}" for i in range(API_BROAD_FAMILIES)]
         self.assertEqual(Plan(cat, "pr", narrow, host_os="windows").api_capped(), set())

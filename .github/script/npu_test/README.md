@@ -124,9 +124,11 @@ change `decision`, a chat engine change `chat`, `prefix_cache` and `api`, the
 last with one model of each family it touches), or all of them
 when any changed file is shared code. A broad change, one whose `api` picks
 span more than `API_BROAD_FAMILIES` (8) touched families, keeps the whole
-`api` contract on the OS pick, the server panel, the draft families' models
-and the models it adds; every other pick runs only `test_response_shape` and
-the modules the change edits (`plan.py` `api_capped`). Otherwise such a change
+`api` contract on the picks among the OS pick, the server panel and the models
+it adds (at least `API_BROAD_MIN_FULL`, 4, topped up in family order, so a
+`families_only` change to frontends outside the panel keeps some too) and on
+the draft families' models; every other pick runs only `test_response_shape`
+and the modules the change edits (`plan.py` `api_capped`). Otherwise such a change
 runs the contract on 30 models per XRT job, three to four hours, past the
 120-minute job and merge queue limits. The HRX packages never run `api` or
 `serving`, which test server logic the backend does not touch. Test Windows

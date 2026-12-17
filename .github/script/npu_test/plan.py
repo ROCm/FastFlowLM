@@ -304,6 +304,11 @@ API_EVERY_TOUCHED_MODEL = {"gemma4e-dflash", "gemma4e-dflash-flash"}
 API_BROAD_FAMILIES = 8
 # What a capped pick still runs: the response contract every model must meet.
 API_CAPPED_MODULES = ["test_response_shape"]
+# The fewest touched-family picks a broad change keeps on the whole contract:
+# when the kept ones (OS pick, server panel, added models) are fewer, such as a
+# families_only change to frontends outside the panel, the first other picks
+# in family order make up the number, so no broad change runs it on none.
+API_BROAD_MIN_FULL = len(PANELS["server"])
 
 INSTALL_CHAT = ["qwen3:0.6b"]
 
@@ -508,9 +513,11 @@ class Plan:
     def api_capped(self) -> set[str]:
         """The api models that run only API_CAPPED_MODULES and the changed
         modules: on a broad change (more than API_BROAD_FAMILIES api picks of
-        touched families, draft families aside), every pick but the OS pick,
-        the server panel, the draft families' models and the added models.
-        Empty off the NPU pr tier and for a run that names its models."""
+        touched families, draft families aside), every pick except the OS
+        pick, the server panel and the added models, and except the first
+        other picks (family order) that bring the picks on the whole
+        contract up to API_BROAD_MIN_FULL. Draft families' models are never
+        picks here. Empty off the NPU pr tier and for a run that names its models."""
         if self.tier != "pr" or self.backend or self.only_models:
             return set()
         picks = [m for m in self._api_touched()
@@ -518,7 +525,9 @@ class Plan:
         if len(picks) <= API_BROAD_FAMILIES:
             return set()
         keep = set(API_PR_BY_OS.get(self.host_os, [])) | set(PANELS["server"]) | set(self.required)
-        return {m for m in picks if m not in keep}
+        full = [m for m in picks if m in keep]
+        full += [m for m in picks if m not in keep][:max(0, API_BROAD_MIN_FULL - len(full))]
+        return {m for m in picks if m not in full}
 
     def chat(self) -> list[str]:
         # --models names exactly what to test, whatever the tier would pick.
