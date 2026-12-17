@@ -39,6 +39,11 @@ UninstallDisplayIcon={app}\logo.ico
 ; SignTool=FLM_INC
 
 
+; Earlier releases shipped these license files; remove them on upgrade.
+[InstallDelete]
+Type: files; Name: "{app}\LICENSE_BINARY.txt"
+Type: files; Name: "{app}\LICENSE_RUNTIME.txt"
+
 [Files]
 
 ; Main executable
