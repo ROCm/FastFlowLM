@@ -14,7 +14,8 @@ Engine for Bonsai-8B: the Qwen3-8B shape with every linear weight, the embedding
   a bfp16 copy of every finished 16-key chunk, which is what the decode attention reads.
 - **Prefill** runs on the NPU (`bonsai_npu_prefill.cpp`) in pieces of 2048 tokens: the 1-bit matmul
   (`FLM_Xclbin/Bonsai/prefill_mm`) and the attention (`FLM_Xclbin/Bonsai/prefill_attn`), which reads K/V
-  straight from the decode cache's bfp16 copy. By default both run from `prefill_overlay.xclbin`
+  straight from the decode cache's bfp16 copy (its run sequence keeps at most 4 tasks queued on a shim channel, the
+  hardware's queue depth: past 8K keys a round's V needs several descriptors). By default both run from `prefill_overlay.xclbin`
   (`FLM_Xclbin/Bonsai/prefill_overlay`): the host switches the array between them with register writes, and
   every run leaves the array as the xclbin loads. `BONSAI_PREFILL_OVERLAY=0` runs `prefill_mm.xclbin` and
   `prefill_attn.xclbin` instead (same output, byte for byte); so does the rest of the process after an overlay
