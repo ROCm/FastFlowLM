@@ -16,12 +16,26 @@ the code predictor (5 layers, 1024 wide) gives codes 1..15, and the codec decode
 | package (`model.q4nx` tables, `config.json`, `generation_config.json`) | host, memory-mapped | `qwen3_tts_npu.cpp`, `mapped_safetensors.hpp` |
 | talker prompt (CustomVoice voices and instructions, dialect voices, Base x-vector and ICL clones) | host | `qwen3_tts_npu.cpp` (`build_prompt`, `frame_input`) |
 | samplers (repetition penalty, end-code rules, suppressed codes, temperature, top-k, top-p) | host | `qwen3_tts_sampler.cpp` |
-| talker, code predictor | interfaces only (`qwen3_tts_parts.hpp`); host and NPU versions come next | |
+| talker (28 layers), code predictor (5 layers, 15 heads) | host, fp32 math on the package weights (Q4_1 / Q8_0 dequantized to bf16 once at load); NPU versions come next | `qwen3_tts_parts.hpp` (interfaces), `host/` |
+| frame loop (`synthesize`), teacher-forced run (`teacher_forced`) | host | `qwen3_tts_npu.cpp` |
 | codec decoder (`speech_tokenizer/model.safetensors`, fp32) | host, AVX-512 + OpenMP | `codec/` |
 
 The caller tokenizes `assistant_text(text)`, `instruct_text(instruct)` and `ref_text(transcript)` with the package's
 `tokenizer.json` and passes the ids; the engine checks the template ids and builds the prompt rows from the folded
 tables (`model.text_embedding.weight` already holds `text_projection`).
+
+## Frame loop
+
+`synthesize()`: talker prefill over the prompt rows, then per frame: code 0 from the talker sampler, codes 1..15 from
+the code predictor (position 0 = `small_to_mtp_projection` of the talker's hidden row, positions 1..15 = rows of the
+folded `code_predictor.input_embedding.<g>` tables, head g-1 gives code g), then `frame_input()` (+ the next trailing
+text row or the pad row) is the next talker step. The end code stops the loop (that frame is dropped); frames go to a
+codec stream in `chunk_frames` pieces. The code predictor's sampler has its own random stream (seed xor a constant).
+`teacher_forced()` makes the same calls with every code forced and returns the raw logits (the accuracy dumps).
+
+Host parts: `q/k/o/gate/up` come from `npu_q41.q4nx` when it holds them, everything else from `model.q4nx`. Weights are
+dequantized once (fp32, rounded to bf16, ~3 GB for the talker) and every product runs in fp32 with a fixed summation
+order per output, so a row gives the same values alone or inside a batch, with any thread count.
 
 ## Codec decoder
 
@@ -40,7 +54,8 @@ angles stay small on long streams. Pushing frames in any chunk size gives the sa
 
 ## Debug switches
 
-`QWEN3_TTS_THREADS=n` sets the codec decoder's threads (default: half of the logical CPUs). `QWEN3_TTS_PROF=1` prints
+`QWEN3_TTS_THREADS=n` sets the host threads (codec decoder, host talker and code predictor; default: half of the
+logical CPUs). `QWEN3_TTS_TALKER=host|npu`, `QWEN3_TTS_CP=host|npu` pick where each part runs (only `host` for now). `QWEN3_TTS_PROF=1` prints
 the milliseconds of each codec stage per step.
 
 ## Build

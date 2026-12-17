@@ -61,6 +61,9 @@ set(SOURCES
     qwen3_tts_sampler.cpp
     codec/qwen3_tts_codec.cpp
     codec/qwen3_tts_conv.cpp
+    host/qwen3_tts_host_math.cpp
+    host/qwen3_tts_host_stack.cpp
+    host/qwen3_tts_host_parts.cpp
 )
 
 # ———————————————————————————————————————————————

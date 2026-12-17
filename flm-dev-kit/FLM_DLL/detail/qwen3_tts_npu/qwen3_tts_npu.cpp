@@ -7,12 +7,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 
 #include "codec/qwen3_tts_codec.hpp"
+#include "host/qwen3_tts_host_parts.hpp"
 #include "mapped_safetensors.hpp"
 #include "nlohmann/json.hpp"
 
@@ -62,13 +64,29 @@ int default_threads() {
     return procs >= 8 ? procs / 2 : procs;
 }
 
+double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/// QWEN3_TTS_TALKER / QWEN3_TTS_CP: "host" (default); the NPU parts are not built yet
+void check_part_switch(const char* name) {
+    const char* e = std::getenv(name);
+    if (e && *e && std::string(e) != "host")
+        throw std::runtime_error(std::string("qwen3_tts: ") + name + "=" + e + " is not available yet (only host)");
+}
+
+/// the code predictor's sampler gets its own random stream, unrelated to the talker's for the same seed
+constexpr uint64_t cp_seed_salt = 0xd1b54a32d192ed03ull;
+
 }  // namespace
 
 struct qwen3_tts_npu::Impl {
     nlohmann::json config, talker, generation;
-    std::string kind;
-    int hidden = 0;
-    std::unique_ptr<qwen3_tts::mapped_safetensors> package;
+    std::string kind, model_dir;
+    int hidden = 0, host_threads = 1;
+    std::unique_ptr<qwen3_tts::mapped_safetensors> package, package_q41;
+    std::unique_ptr<qwen3_tts::talker_part> talker_part;
+    std::unique_ptr<qwen3_tts::code_predictor_part> cp_part;
     bf16_table text, codec, cp_codec[15];
     std::unique_ptr<qwen3_tts::codec_decoder> decoder;
 
@@ -83,6 +101,16 @@ struct qwen3_tts_npu::Impl {
     void text_rows(const int* ids, int n, float* out) const {
         for (int i = 0; i < n; ++i) text.row(ids[i], out + (size_t)i * hidden);
     }
+
+    void load_parts() {
+        if (talker_part) return;
+        check_part_switch("QWEN3_TTS_TALKER");
+        check_part_switch("QWEN3_TTS_CP");
+        const std::string q41_path = model_dir + "/npu_q41.q4nx";
+        if (std::ifstream(q41_path).good()) package_q41 = std::make_unique<qwen3_tts::mapped_safetensors>(q41_path);
+        talker_part = qwen3_tts::host::make_talker(*package, package_q41.get(), talker, host_threads);
+        cp_part = qwen3_tts::host::make_code_predictor(*package, talker, host_threads);
+    }
 };
 
 qwen3_tts_npu::qwen3_tts_npu(const std::string& model_dir) : impl_(new Impl) {
@@ -94,6 +122,8 @@ qwen3_tts_npu::qwen3_tts_npu(const std::string& model_dir) : impl_(new Impl) {
     if (m.kind != "custom_voice" && m.kind != "base")
         throw std::runtime_error("qwen3_tts: tts_model_type '" + m.kind + "' is not supported");
     m.hidden = m.talker.at("hidden_size").get<int>();
+    m.model_dir = model_dir;
+    m.host_threads = default_threads();
     m.package = std::make_unique<qwen3_tts::mapped_safetensors>(model_dir + "/model.q4nx");
     m.text = m.table("model.text_embedding.weight");
     m.codec = m.table("model.codec_embedding.weight");
@@ -294,8 +324,12 @@ qwen3_tts_npu::sampling qwen3_tts_npu::cp_sampling() const {
 int qwen3_tts_npu::end_code() const { return impl_->talker_id("codec_eos_token_id"); }
 
 qwen3_tts_npu::sampler qwen3_tts_npu::make_talker_sampler(uint64_t seed) const {
+    return make_talker_sampler(seed, talker_sampling());
+}
+
+qwen3_tts_npu::sampler qwen3_tts_npu::make_talker_sampler(uint64_t seed, const sampling& settings) const {
     const int vocab = impl_->talker.at("vocab_size").get<int>();
-    sampler s(vocab, talker_sampling(), seed);
+    sampler s(vocab, settings, seed);
     const int end = end_code();
     s.set_end(end, 2);
     std::vector<int> suppress;
@@ -337,4 +371,110 @@ qwen3_tts_npu::codec_stream qwen3_tts_npu::make_codec_stream() {
     s->decoder = impl_->decoder.get();
     s->stream = impl_->decoder->new_stream();
     return codec_stream(std::move(s));
+}
+
+std::string qwen3_tts_npu::parts() {
+    impl_->load_parts();
+    return std::string("talker=") + impl_->talker_part->where() + " cp=" + impl_->cp_part->where();
+}
+
+void qwen3_tts_npu::set_host_threads(int n) {
+    Impl& m = *impl_;
+    m.host_threads = n > 0 ? n : 1;
+    if (m.talker_part) {
+        m.talker_part->set_threads(m.host_threads);
+        m.cp_part->set_threads(m.host_threads);
+    }
+}
+
+qwen3_tts_npu::synthesis qwen3_tts_npu::synthesize(const request& req, const synthesis_options& options,
+                                                    const std::function<void(const float*, size_t)>& on_audio) {
+    const double start = now_ms();
+    Impl& m = *impl_;
+    m.load_parts();
+    const int D = m.hidden;
+    const prompt p = build_prompt(req);
+    sampling talker_settings = talker_sampling();
+    if (options.max_frames > 0) talker_settings.max_new_tokens = options.max_frames;
+    sampler talker_sampler = make_talker_sampler(options.seed, talker_settings);
+    sampler cp_sampler = make_cp_sampler(options.seed ^ cp_seed_salt);
+    const int end = end_code();
+
+    synthesis out;
+    out.prompt_rows = p.rows;
+    std::vector<float> hidden((size_t)D), row((size_t)D);
+    std::vector<float> logits((size_t)m.talker.at("vocab_size").get<int>());
+    double t = now_ms();
+    m.talker_part->reset();
+    m.talker_part->prefill(p.embeds.data(), p.rows, hidden.data(), logits.data());
+    out.time.prefill_ms = now_ms() - t;
+
+    std::unique_ptr<codec_stream> stream;
+    if (options.audio) stream = std::make_unique<codec_stream>(make_codec_stream());
+    const int chunk = options.chunk_frames > 0 ? options.chunk_frames : 1;
+    int pushed = 0;
+    auto push = [&](int frames) {
+        const double t0 = now_ms();
+        const size_t before = out.samples.size();
+        stream->push(out.codes.data() + (size_t)pushed * code_groups, frames, out.samples);
+        pushed += frames;
+        out.time.codec_ms += now_ms() - t0;
+        if (out.time.first_audio_ms == 0) out.time.first_audio_ms = now_ms() - start;
+        if (on_audio) on_audio(out.samples.data() + before, out.samples.size() - before);
+    };
+    auto pick = [&](int, const float* group_logits) { return cp_sampler.next(group_logits); };
+
+    int frame[code_groups];
+    while (true) {
+        t = now_ms();
+        frame[0] = talker_sampler.next(logits.data());
+        out.time.sample_ms += now_ms() - t;
+        if (frame[0] == end) {
+            out.ended = true;
+            break;
+        }
+        t = now_ms();
+        cp_sampler.restart();
+        m.cp_part->frame(hidden.data(), frame[0], pick, frame + 1);
+        out.time.cp_ms += now_ms() - t;
+        out.codes.insert(out.codes.end(), frame, frame + code_groups);
+        ++out.frames;
+        if (stream && out.frames - pushed >= chunk) push(out.frames - pushed);
+        if (talker_sampler.ended()) break;
+
+        const int step = out.frames - 1;
+        const float* text_row = step < p.trailing_rows ? p.trailing.data() + (size_t)step * D : p.pad.data();
+        t = now_ms();
+        frame_input(frame, text_row, row.data());
+        m.talker_part->step(row.data(), hidden.data(), logits.data());
+        out.time.talker_ms += now_ms() - t;
+    }
+    if (stream && out.frames > pushed) push(out.frames - pushed);
+    return out;
+}
+
+void qwen3_tts_npu::teacher_forced(const request& req, const int* codes, int frames, float* talker_logits,
+                                   float* cp_logits) {
+    Impl& m = *impl_;
+    m.load_parts();
+    const int D = m.hidden;
+    const int talker_vocab = m.talker.at("vocab_size").get<int>();
+    const int cp_vocab = m.talker.at("code_predictor_config").at("vocab_size").get<int>();
+    const prompt p = build_prompt(req);
+    std::vector<float> hidden((size_t)D), row((size_t)D);
+    m.talker_part->reset();
+    m.talker_part->prefill(p.embeds.data(), p.rows, hidden.data(), talker_logits);
+    int frame_codes[code_groups - 1];
+    for (int t = 0; t < frames; ++t) {
+        const int* forced = codes + (size_t)t * code_groups;
+        float* cp_rows = cp_logits + (size_t)t * (code_groups - 1) * cp_vocab;
+        auto pick = [&](int group, const float* group_logits) {
+            std::copy(group_logits, group_logits + cp_vocab, cp_rows + (size_t)(group - 1) * cp_vocab);
+            return forced[group];
+        };
+        m.cp_part->frame(hidden.data(), forced[0], pick, frame_codes);
+        const float* text_row = t < p.trailing_rows ? p.trailing.data() + (size_t)t * D : p.pad.data();
+        frame_input(forced, text_row, row.data());
+        m.talker_part->step(row.data(), hidden.data(), talker_logits + (size_t)(t + 1) * talker_vocab);
+    }
 }

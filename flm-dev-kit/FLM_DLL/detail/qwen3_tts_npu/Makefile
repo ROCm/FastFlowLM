@@ -7,7 +7,7 @@
 #   make        - Build libqwen3_tts_npu.so
 #   make clean  - Remove all built files
 #
-# The package, prompt, samplers and the codec decoder on the CPU (talker and code predictor: later steps). The engine
+# The package, prompt, samplers, the frame loop, the host talker and code predictor, and the codec decoder on the CPU. The engine
 # links none of the shared units.
 # =============================================================================
 
@@ -77,7 +77,8 @@ endif
 # change rebuilds what includes it.
 OBJ_DIR := $(BUILD_DIR)/obj
 
-SOURCES := qwen3_tts_npu.cpp qwen3_tts_sampler.cpp codec/qwen3_tts_codec.cpp codec/qwen3_tts_conv.cpp
+SOURCES := qwen3_tts_npu.cpp qwen3_tts_sampler.cpp codec/qwen3_tts_codec.cpp codec/qwen3_tts_conv.cpp \
+           host/qwen3_tts_host_math.cpp host/qwen3_tts_host_stack.cpp host/qwen3_tts_host_parts.cpp
 OBJECTS := $(SOURCES:%.cpp=$(OBJ_DIR)/%.o)
 DEPS := $(OBJECTS:.o=.d)
 

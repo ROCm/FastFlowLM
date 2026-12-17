@@ -16,6 +16,7 @@ class talker_part {
 public:
     virtual ~talker_part() = default;
     virtual const char* where() const = 0;
+    virtual void set_threads(int) {}
     virtual void reset() = 0;
     /// the prompt (rows x hidden); hidden / logits of its last row
     virtual void prefill(const float* rows, int count, float* hidden, float* logits) = 0;
@@ -30,6 +31,7 @@ class code_predictor_part {
 public:
     virtual ~code_predictor_part() = default;
     virtual const char* where() const = 0;
+    virtual void set_threads(int) {}
     virtual void frame(const float* talker_hidden, int code0, const std::function<int(int, const float*)>& pick,
                        int* codes15) = 0;
 };

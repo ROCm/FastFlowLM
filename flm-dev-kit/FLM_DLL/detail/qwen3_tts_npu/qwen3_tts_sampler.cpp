@@ -57,6 +57,11 @@ void qwen3_tts_npu::sampler::reset(uint64_t seed) {
     ended_ = false;
 }
 
+void qwen3_tts_npu::sampler::restart() {
+    history_.clear();
+    ended_ = false;
+}
+
 double qwen3_tts_npu::sampler::uniform() {
     const uint64_t result = rotl(rng_[1] * 5, 7) * 9;
     const uint64_t t = rng_[1] << 17;

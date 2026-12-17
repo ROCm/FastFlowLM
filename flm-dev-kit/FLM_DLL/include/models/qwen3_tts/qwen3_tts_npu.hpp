@@ -5,10 +5,12 @@
 /// \brief qwen3_tts_npu: Qwen3-TTS-12Hz-1.7B (CustomVoice and Base), text to 24 kHz speech.
 ///        A talker (Qwen3-1.7B shape, one 16-code frame per 80 ms), a code predictor (5 layers, codes 1..15 of a frame)
 ///        and the codec decoder (codes -> waveform). This part of the engine: the package, the talker prompt for every
-///        mode, the samplers (the reference's processors) and the codec decoder on the host (fp32).
+///        mode, the samplers (the reference's processors), the frame loop and, on the host (fp32), the talker, the code
+///        predictor and the codec decoder (NPU parts come next).
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -91,6 +93,8 @@ public:
         bool ended() const { return ended_; }
         const std::vector<int>& history() const { return history_; }
         void reset(uint64_t seed);
+        /// a new stream of tokens (empty history, not ended) that keeps the random state
+        void restart();
 
     private:
         int vocab_;
@@ -105,6 +109,7 @@ public:
         double uniform();
     };
     sampler make_talker_sampler(uint64_t seed) const;
+    sampler make_talker_sampler(uint64_t seed, const sampling& settings) const;
     sampler make_cp_sampler(uint64_t seed) const;
     int end_code() const;
 
@@ -132,6 +137,41 @@ public:
 
     /// host threads of the codec decoder (default: half the logical CPUs; QWEN3_TTS_THREADS overrides)
     void set_codec_threads(int n);
+
+    /// The frame loop: talker prefill over the prompt, then per frame: code 0 from the talker sampler, codes 1..15
+    /// from the code predictor, the next talker input from frame_input(). Stops on the end code (that frame is
+    /// dropped) or after max_frames frames. The talker and the code predictor are loaded on first use;
+    /// QWEN3_TTS_TALKER / QWEN3_TTS_CP pick where each runs (host is the only choice for now).
+    struct synthesis_options {
+        uint64_t seed = 0;
+        int max_frames = 0;      ///< 0: generation_config.json's max_new_tokens
+        int chunk_frames = 4;    ///< frames per codec stream push
+        bool audio = true;       ///< false: codes only
+    };
+    struct synthesis_times {
+        double prefill_ms = 0, talker_ms = 0, cp_ms = 0, sample_ms = 0, codec_ms = 0, first_audio_ms = 0;
+    };
+    struct synthesis {
+        int prompt_rows = 0;
+        int frames = 0;
+        std::vector<int> codes;      ///< frames x 16
+        bool ended = false;          ///< the talker drew the end code (false: max_frames reached)
+        std::vector<float> samples;  ///< frames x 1920 samples at 24 kHz
+        synthesis_times time;        ///< talker_ms / cp_ms / codec_ms are totals over the frames
+    };
+    /// on_audio (optional) gets each block of samples as soon as the codec stream makes it
+    synthesis synthesize(const request& req, const synthesis_options& options,
+                         const std::function<void(const float* samples, size_t count)>& on_audio = nullptr);
+
+    /// Teacher-forced run for accuracy dumps: the same calls as synthesize(), but every code is taken from codes
+    /// (frames x 16) instead of being drawn. talker_logits gets (frames + 1) x 3072 raw logits (row t predicts code 0
+    /// of frame t; the last row should predict the end code), cp_logits frames x 15 x 2048 raw logits (groups 1..15).
+    void teacher_forced(const request& req, const int* codes, int frames, float* talker_logits, float* cp_logits);
+
+    /// "talker=host cp=host"
+    std::string parts();
+    /// host threads of the talker and the code predictor (default as the codec decoder)
+    void set_host_threads(int n);
 
 private:
     struct Impl;
