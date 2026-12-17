@@ -1090,17 +1090,19 @@ the attention; see `r2t2_switches/README.md`.
 
 #### `qwen3-asr:1.7b` → `Qwen3-ASR-1.7B-NPU2`
 
-The same engine and slots as `r2t2:1.7b` (a different fine-tune of the same base model). Its decode layer comes from
-`qwen3_speech_decoding`, a copy of `generic_decoding_layer` whose kernels round fp32 → bf16 stores to nearest even (the
-shared folder rounds down); see `qwen3_speech_decoding/README.md`.
+The same engine and slots as `r2t2:1.7b` (a different fine-tune of the same base model). The decode layer, the prompt
+prefill GEMM, the prompt attention and their switches come from `qwen3_speech_*` copies of the shared units
+(`generic_decoding_layer`, `dequant_mm_mix_bfp16`, `generic_prefill_attention/attention_DH_128_GQA_1_2`,
+`r2t2_switches`) whose kernels round fp32 → bf16 results to nearest even (the shared units round down); see each copy's
+README. `audio_gemm.xclbin` already rounds to nearest and is shared.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
-| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_2` | Peano |
+| `attn.xclbin` | `xclbins-qwen3_speech_prefill_attention` | Peano |
 | `audio_gemm.xclbin` | `xclbins-bfp16_gemm` | Peano |
 | `layer.xclbin` | `xclbins-qwen3_speech_decoding_QWEN3_ASR_1_7B_MIX` | Peano |
-| `prefill.xclbin` | `xclbins-dequant_mm_mix_bfp16` | Peano |
-| `r2t2.switches` | `xclbins-r2t2_switches` | Peano |
+| `prefill.xclbin` | `xclbins-qwen3_speech_prefill_mm` | Peano |
+| `r2t2.switches` | `xclbins-qwen3_speech_switches` | Peano |
 
 ### Cohere Transcribe 2
 

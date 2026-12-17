@@ -1445,6 +1445,24 @@
         "xclbins-qwen3_speech_decoding_QWEN3_TTS_TALKER"
       ]
     },
+    "qwen3_speech_prefill_attention": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-qwen3_speech_prefill_attention"
+      ]
+    },
+    "qwen3_speech_prefill_mm": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-qwen3_speech_prefill_mm"
+      ]
+    },
+    "qwen3_speech_switches": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-qwen3_speech_switches"
+      ]
+    },
     "generic_prefill_attention/attention_DH_128_GQA_1_2": {
       "model_types": [],
       "artifacts": [
