@@ -357,7 +357,7 @@ bool Qwen3_5VL::_build_tokens(chat_meta_info_t& meta_info, lm_uniform_input_t& i
             json newContent = json::array();
             std::vector<json> prepared_images;
             for (const auto& img : item["images"]) {
-                std::string img_str = img.get<std::string>();
+                const std::string& img_str = img.get_ref<const std::string&>();
 
                 // Decode/preprocess up front so an invalid image (e.g. bad
                 // base64) never gets an image-soft-token placeholder in the
@@ -395,7 +395,7 @@ bool Qwen3_5VL::_build_tokens(chat_meta_info_t& meta_info, lm_uniform_input_t& i
                     if (part.value("type", "") == "image") {
                         if (image_index >= prepared_images.size())
                             throw ModelRequestError(400, false, "tool image placeholders do not match the image payload");
-                        newContent.push_back(prepared_images[image_index++]);
+                        newContent.push_back(std::move(prepared_images[image_index++]));
                     } else if (part.value("type", "") == "text") {
                         newContent.push_back(part);
                     }
@@ -403,14 +403,18 @@ bool Qwen3_5VL::_build_tokens(chat_meta_info_t& meta_info, lm_uniform_input_t& i
                 if (image_index != prepared_images.size())
                     throw ModelRequestError(400, false, "tool image placeholders do not match the image payload");
             } else {
-                for (const auto& image : prepared_images) newContent.push_back(image);
+                for (auto& image : prepared_images) newContent.push_back(std::move(image));
                 newContent.push_back({{"type", "text"}, {"text", item["content"]}});
             }
 
-            json newItem = item;
-            newItem["content"] = std::move(newContent);
-
-            qwenvl_message.push_back(newItem);
+            // Keep tool and assistant metadata, but never copy the image payload a second
+            // time: newContent already holds the template's image data.
+            json newItem = {{"role", item["role"]}, {"content", std::move(newContent)}};
+            for (auto it = item.begin(); it != item.end(); ++it) {
+                if (it.key() != "role" && it.key() != "content" && it.key() != "images")
+                    newItem[it.key()] = it.value();
+            }
+            qwenvl_message.push_back(std::move(newItem));
         }
         templated_text = this->apply_chat_template(qwenvl_message, input.tools, meta_info.continue_final_message);
         header_print("FLM", "Total images: " << total_images);

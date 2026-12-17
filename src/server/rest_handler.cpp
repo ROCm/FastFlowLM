@@ -30,6 +30,7 @@
 #include "image/raw_rgb8.hpp"
 #include "base64.hpp"
 #include "chat/message_roles.hpp"
+#include "chat/tool_image_capability.hpp"
 #include "chat/active_tool_reasoning.hpp"
 #include "chat/chat_gemma4_tools.hpp"
 #include "chat/positional_tool_results.hpp"
@@ -431,17 +432,7 @@ static std::optional<chat_error> validate_chat_media(json& messages, bool use_so
 }
 
 static flm::chat::ToolImageLayout tool_image_layout(const nlohmann::json& info, const flm::backend::BackendSelection& selected) {
-    using flm::chat::ToolImageLayout;
-    const bool native = selected.backend == flm::backend::kFlmBackendId &&
-                        selected.provider == flm::backend::kBuiltinProviderId;
-    const bool qwen_oga = selected.backend == flm::backend::kOgaHipepBackendId &&
-                          info.value("details", nlohmann::json::object()).value("family", std::string()) == "qwen3.5";
-    if (!native && !qwen_oga)
-        return ToolImageLayout::none;
-    const auto layout = info.value("tool_image_layout", std::string());
-    if (layout == "ordered") return ToolImageLayout::ordered;
-    if (layout == "text_first") return ToolImageLayout::text_first;
-    return ToolImageLayout::none;
+    return flm::chat::model_tool_image_layout(info, selected.backend, selected.provider);
 }
 
 static std::optional<chat_error> tool_image_error(const flm::chat::ToolImageRequest& req,
