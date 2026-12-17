@@ -1,8 +1,9 @@
 /// \file routed_ir.cpp
 /// \brief CPU checks for the Qwen4 routed region, including optional HIP EP metadata.
 #include "models/qwen4/adaptive/routed_ir.hpp"
+#include "models/qwen4/adaptive/iq4_rows.hpp"
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
-#include "models/qwen4/adaptive/hipep_routed.hpp"
+#include "models/qwen4/adaptive/hipep_ir.hpp"
 #endif
 #include "../phi4_core/test_support.hpp"
 
@@ -144,10 +145,52 @@ void bad_routes() {
     reject(input);
 }
 
+void selected_rows() {
+    // One 2048-wide token or sixteen selected 128-wide PLE rows, never a whole table.
+    std::array<uint8_t, 1152> packed{};
+    for (int block = 0; block < 64; ++block) {
+        packed[18 * block + 1] = 0x3c; // binary16 +1
+        for (int j = 0; j < 16; ++j) {
+            const int code = (j + block) % 16;
+            packed[18 * block + 2 + j] = static_cast<uint8_t>(((15 - code) << 4) | code);
+        }
+    }
+    packed[19] = 0xc0; // -2
+    packed[36] = 1;
+    packed[37] = 0; // smallest positive subnormal
+    packed[54] = 0xff;
+    packed[55] = 0x7b;
+    const Iq4Rows rows(packed);
+    TEST_REQUIRE(rows.scales[0] == 1 && rows.scales[1] == -2);
+    TEST_REQUIRE(rows.scales[2] == 0x1p-24f && rows.scales[3] == 65504);
+    for (int i = 0; i < 2048; ++i) {
+        const int code = (i % 16 + i / 32) % 16;
+        TEST_REQUIRE(rows.codes[i] == (i % 32 < 16 ? code : 15 - code));
+    }
+    RequireThrows<std::invalid_argument>([&] { Iq4Rows bad(std::span{packed}.first(1151)); });
+    packed[1] = 0x7c;
+    RequireThrows<std::invalid_argument>([&] { Iq4Rows bad(packed); });
+    packed[0] = 1;
+    RequireThrows<std::invalid_argument>([&] { Iq4Rows bad(packed); });
+}
+
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
+void row_descriptors() {
+    const auto ts = lower_iq4_rows();
+    const auto split = describe_split(ts);
+    TEST_REQUIRE(split.n_tensors == 6 && split.tensors == ts.data());
+    TEST_REQUIRE(ts[0].type == 0 && ts[0].ne[0] == 1 && ts[0].ne[1] == 16);
+    TEST_REQUIRE(ts[1].type == 26 && ts[1].ne[0] == 2048);
+    TEST_REQUIRE(std::string_view(ts[2].op) == "GET_ROWS" && ts[2].src[0] == 0 && ts[2].src[1] == 1);
+    TEST_REQUIRE(ts[3].view_src == 2 && ts[3].ne[0] == 32 && ts[3].ne[1] == 64);
+    TEST_REQUIRE(ts[4].ne[0] == 1 && ts[4].ne[1] == 64);
+    TEST_REQUIRE(std::string_view(ts[5].op) == "MUL" && ts[5].src[0] == 3 && ts[5].src[1] == 4);
+    TEST_REQUIRE(ts[5].exported && ts[5].nb[2] == 8192);
+}
+
 void check_split(const RoutedRegion& region) {
     const auto tensors = lower_routed(region);
-    const auto split = describe_routed(tensors);
+    const auto split = describe_split(tensors);
     TEST_REQUIRE(split.abi == 6 && split.ggml_version == 10000);
     TEST_REQUIRE(split.tensor_size == sizeof(hipep_backend_tensor_desc));
     TEST_REQUIRE(split.n_tensors == 26 && split.tensors == tensors.data());
@@ -205,7 +248,9 @@ int main() {
     RunTest(bad_views, "reject malformed, overlapping or unsupported tensor views");
     RunTest(swapped_ranges, "do not swap or shift same-codec gate/up matrix ranges");
     RunTest(bad_routes, "reject incomplete, inconsistent or aliased routes");
+    RunTest(selected_rows, "IQ4_NL selected rows: split nibbles, binary16 scales and refusals");
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
     RunTest(descriptors, "HIP EP C ABI: projections, SwiGLU and ordered weighted reduction");
+    RunTest(row_descriptors, "HIP EP C ABI: codebook gather and per-block scale");
 #endif
 }
