@@ -7,8 +7,8 @@
 #   make        - Build libqwen3_tts_npu.so
 #   make clean  - Remove all built files
 #
-# The package, prompt, samplers, the frame loop, the host talker and code predictor, and the codec decoder on the CPU. The engine
-# links none of the shared units.
+# The package, prompt, samplers, the frame loop, the host talker and code predictor, the codec decoder on the CPU, and the
+# talker on the NPU (its prompt prefill compiles qwen3_asr_npu's prefill code and links the shared mha unit).
 # =============================================================================
 
 # Check if it is in Windows Subsystem for Linux (WSL)
@@ -63,6 +63,7 @@ LDFLAGS += -L$(XRT_ROOT)/lib
 endif
 
 LDFLAGS += -fopenmp
+LDFLAGS += -L../../build/lib -lmha
 ifeq ($(FLM_USE_HRX),1)
 LDFLAGS += $(HRX_LIBS)
 else
@@ -78,8 +79,10 @@ endif
 OBJ_DIR := $(BUILD_DIR)/obj
 
 SOURCES := qwen3_tts_npu.cpp qwen3_tts_sampler.cpp codec/qwen3_tts_codec.cpp codec/qwen3_tts_conv.cpp \
-           cpu/qwen3_tts_cpu_math.cpp cpu/qwen3_tts_cpu_stack.cpp cpu/qwen3_tts_cpu_parts.cpp
-OBJECTS := $(SOURCES:%.cpp=$(OBJ_DIR)/%.o)
+           cpu/qwen3_tts_cpu_math.cpp cpu/qwen3_tts_cpu_stack.cpp cpu/qwen3_tts_cpu_parts.cpp \
+           npu/qwen3_tts_npu_talker.cpp ../qwen3_asr_npu/prefill/qwen3_asr_prefill_npu.cpp
+OBJECTS := $(patsubst ../%,shared/%,$(SOURCES:%.cpp=%.o))
+OBJECTS := $(OBJECTS:%=$(OBJ_DIR)/%)
 DEPS := $(OBJECTS:.o=.d)
 
 all: directories $(TARGET)
@@ -90,6 +93,10 @@ directories:
 	mkdir -p $(LIB_DIR)
 
 $(OBJ_DIR)/%.o: %.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXX_FLAGS) -c $< -o $@
+
+$(OBJ_DIR)/shared/%.o: ../%.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXX_FLAGS) -c $< -o $@
 

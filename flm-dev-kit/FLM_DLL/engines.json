@@ -418,7 +418,9 @@
     "qwen3_tts_npu": {
       "families": [],
       "models": [],
-      "uses": []
+      "uses": [
+        "qwen3_asr_npu"
+      ]
     },
     "qwen3vl_flash": {
       "families": [

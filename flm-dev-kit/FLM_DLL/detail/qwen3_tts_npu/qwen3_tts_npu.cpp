@@ -16,7 +16,9 @@
 #include "codec/qwen3_tts_codec.hpp"
 #include "cpu/qwen3_tts_cpu_parts.hpp"
 #include "mapped_safetensors.hpp"
+#include "npu/qwen3_tts_npu_talker.hpp"
 #include "nlohmann/json.hpp"
+#include "utils/debug_utils.hpp"
 
 namespace {
 
@@ -68,11 +70,21 @@ double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-/// QWEN3_TTS_TALKER / QWEN3_TTS_CP: "host" (default); the NPU parts are not built yet
-void check_part_switch(const char* name) {
+/// QWEN3_TTS_TALKER / QWEN3_TTS_CP: "" (the default), "npu", or "cpu" (also "host")
+std::string part_switch(const char* name) {
     const char* e = std::getenv(name);
-    if (e && *e && std::string(e) != "host")
-        throw std::runtime_error(std::string("qwen3_tts: ") + name + "=" + e + " is not available yet (only host)");
+    const std::string v = e ? lower(e) : "";
+    if (v.empty() || v == "npu") return v;
+    if (v == "cpu" || v == "host") return "cpu";
+    throw std::runtime_error(std::string("qwen3_tts: ") + name + "=" + e + " (npu or cpu)");
+}
+
+int context_rows() {
+    if (const char* e = std::getenv("QWEN3_TTS_CONTEXT")) {
+        const int v = std::atoi(e);
+        if (v > 0) return v;
+    }
+    return 4096;
 }
 
 /// the code predictor's sampler gets its own random stream, unrelated to the talker's for the same seed
@@ -82,7 +94,8 @@ constexpr uint64_t cp_seed_salt = 0xd1b54a32d192ed03ull;
 
 struct qwen3_tts_npu::Impl {
     nlohmann::json config, talker, generation;
-    std::string kind, model_dir;
+    std::string kind, model_dir, xclbin_dir;
+    npu_xclbin_manager* npu = nullptr;
     int hidden = 0, host_threads = 1;
     std::unique_ptr<qwen3_tts::mapped_safetensors> package, package_q41;
     std::unique_ptr<qwen3_tts::talker_part> talker_part;
@@ -104,17 +117,34 @@ struct qwen3_tts_npu::Impl {
 
     void load_parts() {
         if (talker_part) return;
-        check_part_switch("QWEN3_TTS_TALKER");
-        check_part_switch("QWEN3_TTS_CP");
+        const std::string talker_where = part_switch("QWEN3_TTS_TALKER");
+        if (part_switch("QWEN3_TTS_CP") == "npu") throw std::runtime_error("qwen3_tts: QWEN3_TTS_CP=npu is not available yet");
         const std::string q41_path = model_dir + "/npu_q41.q4nx";
         if (std::ifstream(q41_path).good()) package_q41 = std::make_unique<qwen3_tts::mapped_safetensors>(q41_path);
-        talker_part = qwen3_tts::cpu::make_talker(*package, package_q41.get(), talker, host_threads);
+        if (talker_where != "cpu") {
+            std::string why = "no npu_q41.q4nx in the package";
+            if (package_q41) {
+                qwen3_tts::npu::talker_options o;
+                o.xclbin_dir = xclbin_dir;
+                o.max_length = context_rows();
+                o.threads = host_threads;
+                talker_part = qwen3_tts::npu::make_talker(npu, o, *package, *package_q41, talker, why);
+            }
+            if (!talker_part && talker_where == "npu") throw std::runtime_error("qwen3_tts: QWEN3_TTS_TALKER=npu: " + why);
+            if (!talker_part) header_print("FLM", "qwen3_tts: talker on the host (" << why << ")");
+        }
+        if (!talker_part) talker_part = qwen3_tts::cpu::make_talker(*package, package_q41.get(), talker, host_threads);
         cp_part = qwen3_tts::cpu::make_code_predictor(*package, talker, host_threads);
     }
 };
 
-qwen3_tts_npu::qwen3_tts_npu(const std::string& model_dir) : impl_(new Impl) {
+qwen3_tts_npu::qwen3_tts_npu(const std::string& model_dir) : qwen3_tts_npu(model_dir, nullptr, "") {}
+
+qwen3_tts_npu::qwen3_tts_npu(const std::string& model_dir, npu_xclbin_manager* npu, const std::string& xclbin_dir)
+    : impl_(new Impl) {
     Impl& m = *impl_;
+    m.npu = npu;
+    m.xclbin_dir = xclbin_dir;
     m.config = read_json(model_dir + "/config.json");
     m.talker = m.config.at("talker_config");
     m.generation = read_json(model_dir + "/generation_config.json");

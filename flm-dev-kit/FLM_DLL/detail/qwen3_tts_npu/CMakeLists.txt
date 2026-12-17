@@ -64,6 +64,8 @@ set(SOURCES
     cpu/qwen3_tts_cpu_math.cpp
     cpu/qwen3_tts_cpu_stack.cpp
     cpu/qwen3_tts_cpu_parts.cpp
+    npu/qwen3_tts_npu_talker.cpp
+    ../qwen3_asr_npu/prefill/qwen3_asr_prefill_npu.cpp
 )
 
 # ———————————————————————————————————————————————
@@ -145,10 +147,15 @@ target_link_directories(qwen3_tts_npu PUBLIC
     ${FLM_AIEBU_LIB_DIR}
 )
 
-# The engine links none of the shared units (q4nx, gemm, mha, dequant, lm_head): only the NPU runtime.
+# The NPU runtime and mha (the prompt attention of the talker's prefill, from qwen3_asr_npu's prefill code).
+set(MHA_LIB_PATH ${CMAKE_SOURCE_DIR}/../../build/lib/mha.lib)
+if(NOT EXISTS ${MHA_LIB_PATH})
+    message(WARNING "mha.lib not found at ${MHA_LIB_PATH}. Build mha first.")
+endif()
 target_link_libraries(qwen3_tts_npu PUBLIC
     ${FLM_NPU_CORE_LIB}
     ${FLM_NPU_AIEBU_LIB}
+    ${MHA_LIB_PATH}
 )
 
 # Copy the built library to build/lib directory

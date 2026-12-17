@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+class npu_xclbin_manager;
+
 class qwen3_tts_npu {
 public:
     static constexpr int sample_rate = 24000;
@@ -23,6 +25,9 @@ public:
 
     /// \param model_dir the package folder: config.json, generation_config.json, model.q4nx, speech_tokenizer/
     explicit qwen3_tts_npu(const std::string& model_dir);
+    /// \param npu the NPU (nullptr: host only); \param xclbin_dir the model's xclbin folder (layer.xclbin, prefill.xclbin,
+    /// r2t2.switches)
+    qwen3_tts_npu(const std::string& model_dir, npu_xclbin_manager* npu, const std::string& xclbin_dir);
     ~qwen3_tts_npu();
     qwen3_tts_npu(const qwen3_tts_npu&) = delete;
     qwen3_tts_npu& operator=(const qwen3_tts_npu&) = delete;
@@ -141,7 +146,8 @@ public:
     /// The frame loop: talker prefill over the prompt, then per frame: code 0 from the talker sampler, codes 1..15
     /// from the code predictor, the next talker input from frame_input(). Stops on the end code (that frame is
     /// dropped) or after max_frames frames. The talker and the code predictor are loaded on first use;
-    /// QWEN3_TTS_TALKER / QWEN3_TTS_CP pick where each runs (host is the only choice for now).
+    /// QWEN3_TTS_TALKER (npu | cpu; default npu when the NPU and its xclbins are there) and QWEN3_TTS_CP (cpu only for now) pick
+    /// where each runs.
     struct synthesis_options {
         uint64_t seed = 0;
         int max_frames = 0;      ///< 0: generation_config.json's max_new_tokens

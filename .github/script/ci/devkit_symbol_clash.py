@@ -57,6 +57,9 @@ ALLOWED_PREFIXES = {
     # The ELF section-name table of aie2p-launchlib's launch/txn/elf.hpp, a constant every
     # engine that writes run ELFs (inkling2_npu, minicpm5_moe_npu) compiles from that one header.
     "launch::txn::elf_of(launch::txn::ElfText const&)::kNames",
+    # qwen3_tts_npu compiles qwen3_asr_npu's prefill code (engines.json "uses"): one source, the same values in both.
+    "qwen3_asr_cpu::asr_threads()::n",
+    "qwen3_asr_prefill_seq::gen_dequant_mm_mix(",
 }
 SKIPPED_LIBS = ("xrt", "boost")
 
