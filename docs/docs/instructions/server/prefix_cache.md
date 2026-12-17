@@ -59,6 +59,8 @@ flm serve qwen3.5:4b --prefix-cache-mb 8192 --prefix-slots 16
 | `--prefix-slots N` | `8` (at most `32`) | How many saved prompts to keep. `0` turns the prefix cache off. |
 | `--prefix-min-gain N` | `128` | After a request, its prompt is saved only if it is at least `N` tokens longer than a saved prompt that already covers it; otherwise the next request resumes from the older one and re-reads the difference. `0` saves every prompt. See [Tuning `--prefix-min-gain`](#tuning---prefix-min-gain). |
 | `--prefix-min-boundary N` | `512` | The system prompt and tools get a saved copy of their own, which every request that starts with them resumes from, only when they are at least `N` tokens long. `0`: any length. See [Single requests that share a long text](#single-requests-that-share-a-long-text). |
+| `--kv-spill-dir PATH` | off | When the server unloads a model to load another one, write its saved prompts to this folder, and read them back when the model is loaded again. See [Switching models](#switching-models---kv-spill-dir). |
+| `--kv-spill-max-gb N` | `8` | The most disk space, in GB, that the files in `--kv-spill-dir` may take. |
 | `FLM_DISABLE_PREFIX_SLOTS=1` | off | Environment variable that also turns it off (useful to compare against a cold run). |
 
 When the first prompt is saved, the server logs what a prompt costs and the limits in force:
@@ -163,6 +165,27 @@ Measured with four unrelated 15k-token conversations taking turns and default op
 
 When a limit is reached, FLM drops the least useful saved prompt first: older replies of a conversation that has a newer one, then the least recently used reply, and only then a shared start that nothing depends on (a system-prompt copy, or a history shared by prompts which differ in their last message, see How it works below). A history is kept over every reply, so a workload with many different histories (edited messages, agents which branch) leaves fewer slots for replies; raise `--prefix-slots` (and `--prefix-cache-mb`) for it.
 
+### Switching models (`--kv-spill-dir`)
+
+The saved prompts live in the memory of the loaded model. When a request names another model, the server unloads the current one (with the default `--max-loaded-models 1`) and its saved prompts are lost, so an agent that switches between two models reads its whole system prompt again after every switch. With `--kv-spill-dir` the server writes them to a folder when it unloads the model, and reads them back when the model is loaded again:
+
+```shell
+flm serve qwen3.5:4b --kv-spill-dir /var/tmp/flm-kv --kv-spill-max-gb 16
+```
+
+```text
+[FLM]  KV spill: an unloaded model's prompt snapshots wait in /var/tmp/flm-kv (up to 16 GB)
+[FLM]  KV spill: wrote 6 prompt snapshots of qwen3.5:4b (1873 MiB) in 940 ms
+[FLM]  KV spill: read back 6 prompt snapshots of qwen3.5:4b (1873 MiB) in 610 ms
+```
+
+- **What is kept.** Every saved prompt of the unloaded model up to `--kv-spill-max-gb`: the shared starts (system prompt + tools) first, then the conversations, most recently used first; the ones that do not fit are left out and the log says how many. When the files of several models go over the budget, the oldest files are deleted first.
+- **Same model and settings only.** A file is read back only by the same model, from the same model files, with the same `--ctx-len` and the same FLM version. Otherwise it is ignored (the log says why) and the model starts with an empty cache, as without the option. A damaged snapshot is skipped and the others are still read back.
+- **Read once.** A file is deleted when it is read back; the next unload writes a new one.
+- **Kept only while the server runs.** The files go in a folder of their own (`flm-<process id>` inside `--kv-spill-dir`), which the server deletes when it stops. A folder left by a server that crashed is deleted by the next server started with the same `--kv-spill-dir`. Only the `.kvspill` files are deleted; anything else in the folder is left alone.
+- **Disk.** Writing and reading the files takes time in proportion to their size, so a fast local SSD is best. The files hold the model's state for your prompts, from which their text can partly be recovered: use a folder that only your user can read.
+- **Which models.** The NPU models that use the prefix cache. `-oga-hipep` models (GPU) do not use it. A model whose engine cannot write its state logs a warning when it is unloaded and starts with an empty cache when it comes back.
+
 ---
 
 ## 🔍 How to see that it works
@@ -232,6 +255,7 @@ In the multi-agent runs the first sub-agent reads the shared system prompt and i
 |---|---|---|
 | `cached_tokens` is always `0` | The start of the prompt changes between requests, or the request went to an Ollama endpoint / `flm run` | Compare two requests' system prompt and tools; use `/v1/chat/completions` |
 | Every request logs `No saved prefix matches` after a few conversations | More conversations than `--prefix-slots` or `--prefix-cache-mb` allow | Raise `--prefix-slots` (up to 32) and `--prefix-cache-mb` |
+| After switching back to a model, its first request reads the whole prompt again | The saved prompts are dropped when a model is unloaded | Start the server with `--kv-spill-dir` (see [Switching models](#switching-models---kv-spill-dir)), or keep both models loaded with `--max-loaded-models 2` if one is on the GPU |
 | Single requests log `no snapshot is a prefix of the prompt (longest common prefix N tokens)`, or resume at the system prompt while sharing much more | The shared text is in the user message, or the system prompt is shorter than `--prefix-min-boundary` (512 tokens) | Move the shared text into the system message; or lower `--prefix-min-boundary`. See [Single requests that share a long text](#single-requests-that-share-a-long-text) |
 | `[WARNING] Prefix cache: a N-token prompt needs ...` | One prompt alone is bigger than `--prefix-cache-mb` | Raise `--prefix-cache-mb` |
 | Want to compare against no cache | | `flm serve <model> --prefix-slots 0` |

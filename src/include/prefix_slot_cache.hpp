@@ -204,6 +204,26 @@ public:
 
     size_t slot_count() const { return slots_table_.size(); }
 
+    /// \brief whether spill() can write this engine's slots: its library has state_save / state_load (flm_state_api version 2)
+    bool can_spill() const;
+    /// \brief result of spill() / restore()
+    struct spill_t {
+        int slots = 0;      ///< slots written / read back
+        int skipped = 0;    ///< slots left out (over max_bytes, damaged, refused by the engine, over the cache's limits)
+        size_t bytes = 0;   ///< file bytes written / read
+        std::string error;  ///< what went wrong; empty with 0 slots when there was nothing to do
+    };
+    /// \brief write the slots to one file at `path` (written to path + ".tmp" and renamed), for a later restore()
+    /// \param identity what the file is for (model, backend, settings): restore() reads it back only for the same one
+    /// \param max_bytes the file holds no more than this many bytes of snapshots: the shared heads first, then the most
+    ///        recently used end snapshots; an end snapshot whose head rows are in another slot goes only with that slot
+    /// \note The slots stay in the cache: the caller drops the cache (with its engine) afterwards.
+    spill_t spill(const std::string& path, const std::string& identity, size_t max_bytes) const;
+    /// \brief read back the slots spill() wrote at `path` into this (empty) cache, then delete the file
+    /// \note A file of another identity or engine shape is not read; a slot whose bytes do not hash to what spill()
+    ///       recorded, or which the engine refuses, is skipped. The slots keep their order of use and their kind.
+    spill_t restore(const std::string& path, const std::string& identity);
+
 private:
     struct slot_t {
         std::unique_ptr<saved_state> state;  // what the engine held after `tokens`, with its length and kv_from

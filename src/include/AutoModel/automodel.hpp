@@ -802,6 +802,14 @@ public:
 		this->prefix_min_boundary_arg_ = min_boundary;
 		this->prefix_cache_.configure(cache_mb, slots, min_gain, min_boundary);
 	}
+	/// \brief write the saved prompt snapshots to a file before the model is unloaded (serve --kv-spill-dir); see PrefixSlotCache::spill
+	PrefixSlotCache::spill_t prefix_spill(const std::string& path, const std::string& identity, size_t max_bytes) const {
+		return this->prefix_cache_.spill(path, identity, max_bytes);
+	}
+	/// \brief after load_model: read back what prefix_spill() wrote, and delete the file; see PrefixSlotCache::restore
+	PrefixSlotCache::spill_t prefix_restore(const std::string& path, const std::string& identity) {
+		return this->prefix_cache_.restore(path, identity);
+	}
 	/// \brief Whether the chat template is rendered with thinking on
 	/// \note Only models with a thinking switch override this; the rest reason or
 	///       not as their template decides, which the constraint leaves alone.

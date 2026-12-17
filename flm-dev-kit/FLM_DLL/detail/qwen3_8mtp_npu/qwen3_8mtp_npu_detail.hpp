@@ -38,6 +38,10 @@ public:
     std::vector<int>   ids;        ///< committed_ids: the ids that have K/V rows, size() == context_length
     std::vector<float> hist;       ///< the hidden history the MTP head drafts from, [rows][D]
     int                hist_base = 0;   ///< context position of hist row 0
+
+protected:
+    bool save_more(state_out& out) const override { out.vec(ids).vec(hist).pod(hist_base); return out.ok(); }
+    bool load_more(state_in& in) override { in.vec(ids).vec(hist).pod(hist_base); return in.ok(); }
 };
 
 struct qwen3_8mtp_npu::Impl {
