@@ -392,6 +392,28 @@ def tool_image_unverified_refused(api: Api) -> None:
 
 
 @case(tier="core", guards="#1326")
+def tool_image_in_batch_refused(api: Api) -> None:
+    """batch_messages refuses a tool image: only the Chat path binds tool images and gates them per package."""
+    messages = [
+        {"role": "user", "content": QUESTION},
+        {"role": "assistant", "content": None, "tool_calls": [{"id": "call_image_1", "type": "function",
+            "function": {"name": "read_image", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_image_1", "content": [image_part(data_url(RED_PNG))]},
+    ]
+    body = api.body(messages, max_tokens=8)
+    body["batch_messages"] = [body.pop("messages")]
+    resp = api.post(body)
+    err = (resp.body or {}).get("error") or {}
+    if resp.status == 400 and err.get("param") == "batch_messages" and "is not supported by" in str(err.get("message")):
+        raise flm_api.Skip("the model's backend runs no batches")
+    expect(resp.status == 400, f"expected HTTP 400, got {resp.status}: {resp.body}")
+    expect(err.get("type") == "invalid_request_error", f"error type is {err.get('type')!r}")
+    expect("tool images are not supported in 'batch_messages'" in str(err.get("message")),
+           f"unexpected message {err.get('message')!r}")
+    expect(err.get("param") == "batch_messages[0][2].content[0].image_url", f"param is {err.get('param')!r}")
+
+
+@case(tier="core", guards="#1326")
 def tool_bad_image_refused(api: Api) -> None:
     """A valid tool call does not hide an invalid tool image, including in SSE."""
     messages = [
