@@ -16,6 +16,11 @@ constexpr int o_cons_lock = 5;
 // overlay's dispatcher can put them back to ping when the op's DMA chains restart.
 static bool is_in_ping = false;
 static bool is_o_ping = false;
+// the softmax sum, fp32 (as in decode): a bf16 one stops growing once a 128-key
+// block adds less than half its ulp, after ~1000 blocks of diffuse attention
+// (~0.5x at 128K keys, ~0.25x at 256K), so the output came out up to 4x too big.
+// A static, not a local: the core's stack has no room left. Zeroed every q round
+alignas(aie::vector_decl_align) static float l[lq];
 
 extern "C" {
     void attn(
@@ -41,7 +46,6 @@ extern "C" {
         alignas(aie::vector_decl_align) bf16 prev_m_local[lq];
         alignas(aie::vector_decl_align) bf16 new_m_local[lq];
         alignas(aie::vector_decl_align) bf16 c[lq];
-        alignas(aie::vector_decl_align) bf16 l[lq];
 
         // plain locals, not function statics: Peano's loader does not zero .bss,
         // so a static's init guard can read as already done
@@ -65,7 +69,7 @@ extern "C" {
             aie::store_v(prev_m_local, sink);
             aie::store_v(new_m_local, neg_inf);
             aie::store_v(c, one);
-            zero_vectorized<bf16, lq>(l);
+            zero_vectorized<float, lq>(l);
             zero_vectorized<float, lq * dh>(y);
 
             _lock_acquire(q_cons_lock);
@@ -127,16 +131,17 @@ extern "C" {
             }
             _lock_release(q_prod_lock);
             aie::accum<accfloat, lq> sink_acc = aie::mul(aie::sub(sink, aie::load_v<lq>(prev_m_local)), exp_scale);
-            aie::vector<bf16, lq> l_vec = aie::add(aie::load_v<lq>(l),
-                                                   aie::exp2<bf16>(sink_acc.template to_vector<float>()));
-            l_vec = aie::inv(l_vec);
-            aie::store_v(l, l_vec);
+            aie::accum<accfloat, lq> l_acc;
+            l_acc.from_vector(aie::exp2<bf16>(sink_acc.template to_vector<float>()));
+            l_acc = aie::add(l_acc, aie::load_v<lq>(l));
+            // 1 / l, into c (free after the last block)
+            aie::store_v(c, aie::inv(l_acc.template to_vector<bf16>()));
             for (int o_row = 0; o_row < lq / 8; o_row++){
                 for (int o_col = 0; o_col < dh / 8; o_col++){
                     _lock_acquire(o_prod_lock);
                     is_o_ping = !is_o_ping;
                     bf16 *o = is_o_ping ? o_ping : o_pong;
-                    scale_div_aie(o, l + o_row * 8, y + o_row * 8 * dh + o_col * 64);
+                    scale_div_aie(o, c + o_row * 8, y + o_row * 8 * dh + o_col * 64);
                     _lock_release(o_cons_lock);
                 }
             }

@@ -105,7 +105,7 @@ void calculate_c(bf16* c, bf16* prev_m_local, bf16* new_m_local) {
     aie::store_v(c, aie::exp2<bf16>(correct_acc.template to_vector<float>()));
 }
 
-void calculate_l(bf16* l, bf16*__restrict c, bf16*__restrict pS) {
+void calculate_l(float* l, bf16*__restrict c, bf16*__restrict pS) {
     // calculate l
     using MMUL = aie::mmul<8, 8, 8, bf16, bf16, accauto>;
 
@@ -140,12 +140,13 @@ void calculate_l(bf16* l, bf16*__restrict c, bf16*__restrict pS) {
     aie::accum<accfloat, 16> sum;
     sum.from_vector(sum2);
 
-    aie::vector<bf16, 16> c_float32 = aie::load_v<16>(c);
-    aie::vector<bf16, 16> l_float32 = aie::load_v<16>(l);
+    aie::accum<accfloat, 16> c_acc;
+    c_acc.from_vector(aie::load_v<16>(c));
+    const aie::vector<float, 16> c_in = c_acc.template to_vector<float>();
+    const aie::vector<float, 16> l_in = aie::load_v<16>(l);
 
-    aie::vector<bf16, 16> l_out;
-    l_out = aie::mac(sum, l_float32, c_float32);
-    aie::store_v(l, l_out);
+    aie::accum<accfloat, 16> l_out = mac_elem_16_accuracy_safe(l_in, c_in, sum, 0, 0, 0);
+    aie::store_v(l, l_out.template to_vector<float>());
 }
 
 void calculate_y(float* y, bf16* c) {
