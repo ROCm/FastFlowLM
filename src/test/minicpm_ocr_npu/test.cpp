@@ -453,9 +453,8 @@ int main(int argc, char* argv[]) {
     chat->stop_total_timer();
     report_turn(*chat, meta_info2);
 
-    // Turn 3: a fresh conversation with thinking on.
+    // Turn 3: a fresh conversation. (The model does not think: MiniCPM_OCR does not take enable_think.)
     chat->clear_context();
-    chat->configure_parameter("enable_think", true);
     lm_uniform_input_t fresh;
     fresh.prompt = "What is 17 * 23? Answer briefly.";
     std::cout << "Prompt: " << fresh.prompt << std::endl << "Response: " << std::endl;

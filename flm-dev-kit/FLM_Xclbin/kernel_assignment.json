@@ -365,9 +365,13 @@
     "qwen4:35b-a3b": {
       "folder": "Qwen4-35B-A3B-NPU2",
       "kernels": {
+        "attn_bfp16c.xclbin": "xclbins-Qwen3_5_gated_attention_prefill_chunked",
         "decode.xclbin": "xclbins-Qwen4_decode_layer",
         "prefill_overlay.xclbin": "xclbins-Qwen4_prefill_overlay",
+        "q4m_vis.switches": "xclbins-Qwen4_vision_switches",
         "verify.xclbin": "xclbins-Qwen4_verify_layer",
+        "vision_attn2.xclbin": "xclbins-Qwen4_vision_switches",
+        "vision_gemm.xclbin": "xclbins-Qwen4_vision_switches",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_6_35B-VISION-MM",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION"
       },
@@ -808,6 +812,18 @@
         "mm.xclbin": "xclbins-Embedding_Gemma_MM",
         "mv.xclbin": "xclbins-Embedding_Gemma_mv",
         "sliding_attn.xclbin": "xclbins-Embedding_Gemma_gemma_embed_attention_sliding_non_causal_mask"
+      }
+    },
+    "embed-gemma2:740m": {
+      "folder": "EmbeddingGemma-2-NPU2",
+      "kernels": {
+        "attn_global.xclbin": "xclbins-Embedding_Gemma2_attention_global_mqa",
+        "attn_sliding.xclbin": "xclbins-Embedding_Gemma2_attention_sliding_chunked",
+        "eg2.switches": "xclbins-Embedding_Gemma2_eg2_switches",
+        "mm.xclbin": "xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU",
+        "vision_attn.xclbin": "xclbins-Embedding_Gemma2_attention_vision",
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM",
+        "vision_mm_high_precision.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH"
       }
     },
     "d3:lite": {

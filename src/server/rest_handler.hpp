@@ -210,6 +210,7 @@ private:
         bool positional_tool_results = false;
         bool active_tool_reasoning = false;
         bool calibrated = false;
+        std::string residency_group;
         PromptCache prompt_cache;
         /// \brief this slot's prompt renderer and tokenizer for /tokenize, /detokenize and /apply-template; null when unsupported
         std::shared_ptr<DiagnosticFrontend> diagnostic;
@@ -328,10 +329,11 @@ private:
     int chat_context_id;
     int ctx_length;
     int img_pre_resize;
-    /// \brief the --prefix-cache-mb / --prefix-slots / --prefix-min-gain values, -1 when each model's own default is used
+    /// \brief the --prefix-cache-mb / --prefix-slots / --prefix-min-gain / --prefix-min-boundary values, -1 when each model's own default is used
     int prefix_cache_mb = -1;
     int prefix_slots = -1;
     int prefix_min_gain = -1;
+    int prefix_min_boundary = -1;
     std::string last_question;
     bool preemption;
     /// \brief the --backend value, empty when the flag was not given

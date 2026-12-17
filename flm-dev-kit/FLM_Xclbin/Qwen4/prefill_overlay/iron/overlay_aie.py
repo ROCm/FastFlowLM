@@ -11,13 +11,15 @@ xclbin whose ops the host switches without a context switch (forked from the Min
                    and routes (weights in the decode unit order, see kernel/dq/q4_core.h)
     variant dqx  : dq with x streamed as bfp16 A tiles (host/xbfp.hpp): 1.78x fewer x bytes, no
                    conversion in the cores
+    variant sx   : Q8_0 dense products with the acc16 structure (kernel/sx.h, iron/sx_tiles.py): 128 n per
+                   column, y_acc in bf16, each unit streamed once per column and shared by the core pair
 
 The op variants are never run. aiecc --aie-generate-txn dumps their load-time
 configuration, tools/extract_txn2.py turns it into host/op_configs.hpp, and the
 host writes one op's configuration into the base xclbin when the op changes
 (stream switches, BDs, lock values, chain starts).
 
-    python3 overlay_aie.py base | dq | dqx
+    python3 overlay_aie.py base | dq | dqx | sx
 """
 import sys
 import numpy as np
@@ -31,6 +33,7 @@ from aie.helpers.dialects.ext.scf import _for as range_
 from utils import generate_tile_map, connect_dma
 from layout import CT_ARENA_BYTES, MT_ARENA_BYTES, RTP_WORDS, OP_LOCK, STACK
 from dq_tiles import dq_core_pair, dq_memtile
+from sx_tiles import sx_core, sx_memtile
 
 COLS = 8
 ROWS = 4
@@ -94,6 +97,28 @@ def flow_arch(variant):
                     connect_dma(IT[c], MT[c], 1, 5)
                     for r in range(0, ROWS, 2):
                         connect_dma(MT[c], CT[r][c], 2, 1)
+                # x: one mem tile per core row, broadcast along the row
+                for r in range(ROWS):
+                    connect_dma(IT[2 * r], MT[2 * r], 0, 0)
+                    for c in range(COLS):
+                        connect_dma(MT[2 * r], CT[r][c], 0, 0)
+                # y: 4 cores of a row into one mem tile, then to the shim
+                for r in range(ROWS):
+                    for c in range(COLS):
+                        connect_dma(CT[r][c], MT[r if c < 4 else r + 4], 0, 1 + c % 4)
+                for c in range(COLS):
+                    connect_dma(MT[c], IT[c], 1, 0)
+
+            elif variant == "sx":
+                for c in range(COLS):
+                    for r in range(ROWS):
+                        sx_core(ct_arena[r][c], CT[r][c].tile)
+                    sx_memtile(mt_arena[c], MT[c].tile, c % 2 == 0)
+                # w: shim -> mem S2MM 5 -> mem MM2S 2 (even units) / 3 (odd units) -> the even / odd cores
+                for c in range(COLS):
+                    connect_dma(IT[c], MT[c], 1, 5)
+                    for r in range(ROWS):
+                        connect_dma(MT[c], CT[r][c], 2 + r % 2, 1)
                 # x: one mem tile per core row, broadcast along the row
                 for r in range(ROWS):
                     connect_dma(IT[2 * r], MT[2 * r], 0, 0)

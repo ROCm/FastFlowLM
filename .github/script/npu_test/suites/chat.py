@@ -308,7 +308,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
     with ctx.case(NAME, "vision-photo", model.id, server, tier="variant") as case:
         case.gate()
         if (not ctx.runs_full(NAME) and model.family in PR_NO_PHOTO_FAMILIES
-                and model.family not in ctx.plan.families):
+                and model.family not in ctx.plan.touched_families):
             skip("pr tier: the photo case of this family runs nightly (vision and vision-stale ran)")
         reply = chat([_image_message(ctx.asset(PHOTO), PHOTO_PROMPT)], TURN_TOKENS)
         case.data.update(_timing(reply), content=reply.content[:200])

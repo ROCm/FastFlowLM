@@ -783,5 +783,146 @@ class TempOutput:
         self.dir.cleanup()
 
 
+class TestJobParts(unittest.TestCase):
+    """Each portable test job runs as two jobs: chat, and the rest of the
+    suites; the HRX ones on the HRX suites."""
+
+    # job id -> (name, label, the changes output its suites come from)
+    JOBS = {"test-lin-xrt-portable": ("Test Linux XRT portable", "linux-xrt-portable", "suites"),
+            "test-win-xrt": ("Test Windows XRT", "windows-xrt", "suites"),
+            "test-lin-hrx-portable": ("Test Linux HRX portable", "linux-hrx-portable", "hrx-suites"),
+            "test-win-hrx": ("Test Windows HRX", "windows-hrx", "hrx-suites")}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def test_the_matrix_and_names(self):
+        for jid, (name, label, _) in self.JOBS.items():
+            with self.subTest(job=jid):
+                block = job(self.wf, jid)
+                self.assertIn("      matrix:\n        part: [chat, rest]\n", block)
+                self.assertIn(f"    name: {name}${{{{ matrix.part == 'chat' && ' (chat)' || '' }}}}\n", block)
+                self.assertIn(f"label: ${{{{ matrix.part == 'chat' && '{label}-chat' || '{label}' }}}}", block)
+                self.assertIn("part: ${{ matrix.part }}", block)
+                # Each part keeps a concurrency group of its own, on a push too.
+                self.assertIn(f"format('npu-test-{{0}}-{jid}-{{1}}', github.run_id, matrix.part)", block)
+                self.assertIn(f"format('npu-test-push-{jid}-{{0}}', matrix.part)", block)
+                # A part with nothing selected skips every step but the checkout.
+                self.assertEqual(block.count("        if: env.PART_RUNS == 'true'\n"), 3)
+
+    def test_the_panel(self):
+        # Every job runs changes.py's panel.
+        for jid in self.JOBS:
+            with self.subTest(job=jid):
+                self.assertIn("          panel: ${{ needs.changes.outputs.panel }}\n", job(self.wf, jid))
+        self.assertNotIn("hrx-panel", self.wf)
+        # devkit-stage tops up no engine when the jobs run a panel.
+        stage = job(self.wf, "devkit-stage")
+        self.assertIn("          PANEL: ${{ needs.changes.outputs.panel }}\n", stage)
+        self.assertIn('--panel "${PANEL}"', stage)
+
+    def test_a_part_runs_only_what_is_selected(self):
+        cases = (("all", {"chat": True, "rest": True}),
+                 ("chat", {"chat": True, "rest": False}),
+                 ("api", {"chat": False, "rest": True}),
+                 ("chat,api", {"chat": True, "rest": True}),
+                 ("chat,prefix_cache,embedding,rerank,decision,asr", {"chat": True, "rest": True}),
+                 ("asr", {"chat": False, "rest": True}))
+        for jid, (_, _, output) in self.JOBS.items():
+            source = job(self.wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
+            source = " ".join(l.strip() for l in source.splitlines())
+            for suites, want in cases:
+                for part, expected in want.items():
+                    for staged in (False, True):
+                        with self.subTest(job=jid, suites=suites, part=part, staged=staged):
+                            # devkit-stage's selection when it staged files, the product's otherwise.
+                            outputs = {output: "none" if staged else suites}
+                            ctx = context("pull_request", outputs=outputs)
+                            if staged:
+                                ctx["needs"]["devkit-stage"] = {"result": "success",
+                                                                "outputs": {"staged": "true", output: suites}}
+                            ctx["matrix"] = {"part": part}
+                            self.assertEqual(text(evaluate(source.strip()[3:-2], ctx)), str(expected).lower())
+
+
+class DraftPullRequests(unittest.TestCase):
+    """A draft pull request runs its builds and CPU checks but no NPU job,
+    unless it has the run-npu label; marking it ready runs them."""
+
+    NPU_JOBS = ("test-lin-xrt-portable", "test-lin-hrx-portable", "test-lin-source-portable",
+                "test-lin-extension-xrt", "test-lin-extension-hrx", "install-lin-xrt-deb",
+                "install-lin-hrx-deb", "test-win-xrt", "test-win-hipep", "test-win-hrx", "test-win-source",
+                "test-win-extension-xrt", "test-win-extension-hrx", "install-win-msi", "devkit-bench")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def test_the_triggers(self):
+        pr = self.wf.split("\n  pull_request:\n", 1)[1].split("\n  merge_group:", 1)[0]
+        types = re.search(r"(?m)^    types: \[(.*)\]$", pr).group(1).split(", ")
+        self.assertEqual(types, ["opened", "synchronize", "reopened", "ready_for_review"])
+        # no labeled: any label would start a run that cancels the one in progress
+
+    def test_every_self_hosted_job_is_in_the_list(self):
+        names = re.findall(r"(?m)^  ([a-z0-9-]+):\n", self.wf)
+        hosted = {n for n in names if re.search(r"runs-on:.*(self-hosted|matrix\.runs-on)", job(self.wf, n))}
+        self.assertLessEqual(hosted, set(self.NPU_JOBS))
+
+    def test_no_npu_job_runs_for_a_draft(self):
+        for name in self.NPU_JOBS:
+            with self.subTest(job=name):
+                ctx = context("pull_request", outputs={"install-tests": "true", "devkit-stage": "true"})
+                ctx["needs"]["devkit-stage"] = {"result": "success", "outputs": {"staged": "true"}}
+                ctx["needs"]["npu-gate"]["outputs"]["npu"] = "false"
+                self.assertFalse(runs(self.wf, name, ctx))
+        # npu-approve does not ask for a draft either
+        ctx = context("pull_request", gate="success")
+        ctx["needs"]["npu-gate"]["outputs"] = {"trusted": "false", "npu": "false"}
+        self.assertFalse(runs(self.wf, "npu-approve", ctx))
+        ctx["needs"]["npu-gate"]["outputs"]["npu"] = "true"
+        self.assertTrue(runs(self.wf, "npu-approve", ctx))
+
+    def test_a_ready_pull_request_runs_them(self):
+        ctx = context("pull_request")
+        ctx["needs"]["npu-gate"]["outputs"]["npu"] = "true"
+        for name in ("test-lin-xrt-portable", "test-win-xrt", "test-lin-hrx-portable", "test-win-hrx"):
+            with self.subTest(job=name):
+                self.assertTrue(runs(self.wf, name, ctx))
+
+    def test_the_npu_output(self):
+        gate = job(self.wf, "npu-gate")
+        self.assertIn("npu: ${{ steps.npu.outputs.npu || 'true' }}", gate)
+        # Read from the pull request as it is now: a re-run replays the event's copy.
+        self.assertNotIn("github.event.pull_request.labels", gate)
+        self.assertEqual(value(step(gate, "Draft without run-npu"), "if", 8), "github.event_name == 'pull_request'")
+
+    @unittest.skipUnless(BASH, "needs bash")
+    def test_the_npu_step_reads_the_live_pull_request(self):
+        block = step(job(self.wf, "npu-gate"), "Draft without run-npu")
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        # The fake gh prints what the call's --jq would ("<draft> <has run-npu>"); None: it fails.
+        for state, want in (("true false", "false"), ("true true", "true"), ("false false", "true"),
+                            ("false true", "true"), (None, "true")):
+            with self.subTest(state=state), TempOutput() as out:
+                fake = out.parent / "gh"
+                body = "exit 1" if state is None else f"echo '{state}'"
+                fake.write_bytes(f"#!/usr/bin/env bash\n{body}\n".encode())
+                fake.chmod(0o755)
+                env = dict(os.environ, GITHUB_OUTPUT=str(out), GITHUB_REPOSITORY="ROCm/FastFlowLM", PR="7",
+                           GH_TOKEN="token", PATH=str(out.parent) + os.pathsep + os.environ["PATH"])
+                res = subprocess.run([BASH, "-e", "-c", script], env=env, capture_output=True, text=True,
+                                     check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(out.read_text(encoding="utf-8").strip(), f"npu={want}")
+
+    def test_summary_does_not_count_a_drafts_skipped_npu_jobs(self):
+        summary = job(self.wf, "summary")
+        self.assertIn('&& [ "${NPU}" != false ] && { [ "${RUN}" = true ]', step(summary, "Gate and verdict"))
+        self.assertIn("&& needs.npu-gate.outputs.npu != 'false' }}", step(summary, "Main's packages"))
+        self.assertIn('if [ "${STAGED}" = true ] && [ "${NPU}" != false ]; then', step(summary, "Dev-kit checks"))
+
+
 if __name__ == "__main__":
     unittest.main()

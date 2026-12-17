@@ -27,6 +27,9 @@
 class MiniCPM_OCR : public AutoModel {
 private:
 
+    /// MiniCPM-OCR is a non-thinking model (catalog think and think_toggleable false). Like the
+    /// other non-thinking models it does not take enable_think, reasoning_effort or toggle_think,
+    /// so every turn renders with thinking off: thinking on, the 1B model reasons until max_tokens.
     bool enable_think = false;
     bool enable_tool = false;
     static constexpr int think_start_id = 248068;
@@ -75,39 +78,4 @@ public:
     bool tools_enabled() const override {
         return this->enable_tool;
     }
-
-    /// \brief Configure a parameter with type-erased value
-	/// \param parameter_name the name of the parameter
-	/// \param value the value to set (can be any type)
-	/// \return true if the parameter was configured successfully, false otherwise
-	bool configure_parameter(std::string parameter_name, const std::any& value) override{
-        if (parameter_name == "enable_think") {
-            try {
-                this->enable_think = std::any_cast<bool>(value);
-                return true;
-            } catch (const std::bad_any_cast&) {
-                return false;
-            }
-        }
-        else if (parameter_name == "reasoning_effort") {
-            std::string reasoning_effort;
-            try {
-                reasoning_effort = std::any_cast<std::string>(value);
-                if (reasoning_effort == "high" || reasoning_effort == "medium" || reasoning_effort == "low")
-                    this->enable_think = true;
-                else if (reasoning_effort == "none")
-                    this->enable_think = false;
-                else
-                    header_print("WARNING", "Reasoning effort must be 'none', 'low', 'medium' or 'high'!");
-                return true;
-            } catch (const std::bad_any_cast&) {
-                return false;
-            }
-        }
-        else if (parameter_name == "toggle_think") {
-            this->enable_think = !this->enable_think;
-            return true;
-        }
-		return AutoModel::configure_parameter(parameter_name, value);
-	}
 };

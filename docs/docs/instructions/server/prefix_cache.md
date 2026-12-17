@@ -58,6 +58,7 @@ flm serve qwen3.5:4b --prefix-cache-mb 8192 --prefix-slots 16
 | `--prefix-cache-mb N` | `4096` | The most host (CPU) memory, in MiB, that saved prompts may use. It is a limit, not a reservation: memory is taken only when a prompt is saved, and given back when it is dropped. |
 | `--prefix-slots N` | `8` (at most `32`) | How many saved prompts to keep. `0` turns the prefix cache off. |
 | `--prefix-min-gain N` | `128` | After a request, its prompt is saved only if it is at least `N` tokens longer than a saved prompt that already covers it; otherwise the next request resumes from the older one and re-reads the difference. `0` saves every prompt. See [Tuning `--prefix-min-gain`](#tuning---prefix-min-gain). |
+| `--prefix-min-boundary N` | `512` | The system prompt and tools get a saved copy of their own, which every request that starts with them resumes from, only when they are at least `N` tokens long. `0`: any length. See [Single requests that share a long text](#single-requests-that-share-a-long-text). |
 | `FLM_DISABLE_PREFIX_SLOTS=1` | off | Environment variable that also turns it off (useful to compare against a cold run). |
 
 When the first prompt is saved, the server logs what a prompt costs and the limits in force:
@@ -65,6 +66,20 @@ When the first prompt is saved, the server logs what a prompt costs and the limi
 ```text
 [FLM]  Prefix cache: up to 8 snapshots in 4096 MiB (a saved row costs 32 KiB, a snapshot's state 49 MiB)
 ```
+
+### Single requests that share a long text
+
+A saved prompt is reused only when the new prompt starts with **all** of it. A conversation gets that for free: each turn starts with the turn before. Independent requests do not: a pipeline that sends one system message and one user message per request (classification, extraction, RAG with a fixed document) never sends a prompt that starts with an earlier whole prompt, so the only part it can reuse is the **shared start** FLM saves at the end of the system prompt and tools.
+
+So **put the text your requests share into the system message**, and the part that changes into the user message. With a 420-token system prompt and a 600-token block at the start of every user message (the same for every request), each request read all ~1050 tokens again; with that block moved into the system message, every request resumes at the end of it and reads only its own 60 to 340 tokens.
+
+The shared start is saved only when it is at least `--prefix-min-boundary` tokens long (default `512`): below that, reading it again is cheap. When single requests share much more than their system prompt, the server says so once, and `usage.flm_prefix_cache.hint` says it in every such response:
+
+```text
+[FLM]  Prefix cache: the prompt shares 1020 tokens with a saved one, but only its system prompt and tools (420 tokens) can be saved as a shared start, and only when at least 512 tokens long (--prefix-min-boundary). Put the text requests share in the system message, or lower --prefix-min-boundary (logged once)
+```
+
+When the system prompt itself is what your requests share and it is shorter than 512 tokens, `--prefix-min-boundary 256` (or `0`) saves it too. Each saved shared start costs a slot and its memory like any saved prompt; it is dropped last, after every saved reply. The same minimum applies to the history before the last user turn (see How it works below).
 
 ### Tuning `--prefix-min-gain`
 
@@ -164,16 +179,19 @@ The response reports how much of the prompt came from the cache:
 The server log shows each decision:
 
 ```text
-[FLM]  No saved prefix matches, prefilling 13742 tokens          <- first request: nothing to reuse
-[FLM]  Prefix slot 3: resuming at 9391 of 9408 tokens            <- a sub-agent reuses the shared system prompt
-[FLM]  Prefix cache: dropping the least recently used end snapshot (9420 tokens)
+[FLM]  No saved prefix matches: no snapshots saved yet; prefilling 1074 tokens        <- first request: nothing to reuse
+[FLM]  Prefix cache: saved slot 10 (boundary, 992 tokens, from row 0, 80 MiB)         <- the shared start: system prompt + tools
+[FLM]  Prefix cache: resuming at 992 of 1074 tokens, from slot 10 (boundary, 8 saved) <- the next request reuses it
+[FLM]  Prefix cache: dropping slot 134, the least recently used end snapshot (1097 tokens)
 ```
+
+Each `/v1/chat/completions` response also carries what the cache did for it in `usage.flm_prefix_cache` (an FLM extension that OpenAI clients ignore): `lookup` (`hit` or `miss`), the `slot` and `slot_type` it resumed from (`boundary` is a shared start, `end` a whole earlier prompt) and `matched_tokens`, or the `miss_reason`; the snapshots it `saved` and `dropped`, how full the cache is, and a `hint` when the cache could serve requests like it better.
 
 ---
 
 ## 🧠 How it works
 
-1. While FLM reads a prompt it saves a **snapshot** of the model's state at the end of the system prompt and tools (when they are at least 512 tokens long), and another one at the end of the prompt. When the prompt before shared everything up to the last user turn (a user message, or tool results) and went on with another one, it also saves one at the start of that turn. This snapshot serves prompts which share everything but their last message, like the same few-shot examples or the same document followed by different questions. A chat, whose every turn only continues the turn before, does not save it, since saving it needs a prefill pass of its own. It is saved only when it is at least 512 tokens into the prompt and adds at least `--prefix-min-gain` tokens to the system prompt snapshot and to what the prompt resumed from. FLM compares a prompt only with the prompt just before it, so two prompts with the same history have to come one after the other: with a request in between (a title call, another conversation), or with two sets of examples used in turn, it is not saved.
+1. While FLM reads a prompt it saves a **snapshot** of the model's state at the end of the system prompt and tools (when they are at least `--prefix-min-boundary`, 512 tokens long), and another one at the end of the prompt. When the prompt before shared everything up to the last user turn (a user message, or tool results) and went on with another one, it also saves one at the start of that turn. This snapshot serves prompts which share everything but their last message, like the same few-shot examples or the same document followed by different questions. A chat, whose every turn only continues the turn before, does not save it, since saving it needs a prefill pass of its own. It is saved only when it is at least `--prefix-min-boundary` (512) tokens into the prompt and adds at least `--prefix-min-gain` tokens to the system prompt snapshot and to what the prompt resumed from. FLM compares a prompt only with the prompt just before it, so two prompts with the same history have to come one after the other: with a request in between (a title call, another conversation), or with two sets of examples used in turn, it is not saved.
 2. For a new request, FLM looks for the **longest saved snapshot whose text is exactly the beginning of the new prompt**. It restores that snapshot and reads only the rest.
 3. Snapshots are matched on the exact tokens, so two different conversations that start with the same system prompt reuse the same snapshot of it. Images are matched by their content: the same picture is reused, a different picture is read again (the text before it is still reused).
 4. A short request with its own system prompt (for example the title call some agents send after each turn) does not erase the snapshots of the main conversation.
@@ -195,7 +213,8 @@ In the multi-agent runs the first sub-agent reads the shared system prompt and i
 
 - **The match is exact and from the start.** Anything that changes the early part of the prompt (a timestamp in the system prompt, tools listed in a different order, an edited system message) breaks the match at that point and everything after it is read again. Keep the system prompt and tool list **identical and in the same order** between requests, and put anything that changes (dates, per-request data) at the end.
 - **A repeated identical request** does not resume at its full length: FLM must read at least one token to produce an answer, so a retry resumes at the end of the system prompt + tools.
-- **Short side calls are not saved.** A reply is only saved if it adds at least 64 tokens over a snapshot that already covers it, so short side requests cannot push out a long conversation. In exchange, the next turn of a very short chat may read up to 64 more tokens.
+- **Short side calls are not saved.** A reply is only saved if it adds at least `--prefix-min-gain` (128) tokens over a snapshot that already covers it, so short side requests cannot push out a long conversation. In exchange, the next turn of a very short chat may read up to 128 more tokens.
+- **Text shared inside the user message is not reused across single requests.** Only the system prompt and tools are saved as a shared start; see [Single requests that share a long text](#single-requests-that-share-a-long-text).
 - **Qwen3.6 after a tool loop.** Qwen3.6's chat template rewrites the earlier assistant messages (their reasoning blocks) as soon as a newer user message arrives. After a tool-using turn, a new user message can therefore only reuse the system prompt and the first user message, not the whole history. No prompt cache can do better with this template; without the prefix cache nothing is reused.
 - **Answers are not bit-for-bit identical to a cold run.** Resuming from a snapshot gives the same quality, but with greedy decoding some answers differ in wording (for example the order of a list) from what the same prompt gives when read from scratch: about 1 in 5 on Qwen3.5 and about 1 in 3 on Qwen3.6 in our replay tests. The cache that came before it behaves the same way.
 - **Hermes sub-agents.** Sub-agents reuse the parent's system-prompt snapshot only when every task's `context` field is empty. A per-task context is placed in the sub-agent's system prompt, which makes each sub-agent a different prompt that is read from scratch. Larger models (4B and up) leave it empty in practice; `qwen3.5:2b` sometimes fills it in.
@@ -213,5 +232,6 @@ In the multi-agent runs the first sub-agent reads the shared system prompt and i
 |---|---|---|
 | `cached_tokens` is always `0` | The start of the prompt changes between requests, or the request went to an Ollama endpoint / `flm run` | Compare two requests' system prompt and tools; use `/v1/chat/completions` |
 | Every request logs `No saved prefix matches` after a few conversations | More conversations than `--prefix-slots` or `--prefix-cache-mb` allow | Raise `--prefix-slots` (up to 32) and `--prefix-cache-mb` |
+| Single requests log `no snapshot is a prefix of the prompt (longest common prefix N tokens)`, or resume at the system prompt while sharing much more | The shared text is in the user message, or the system prompt is shorter than `--prefix-min-boundary` (512 tokens) | Move the shared text into the system message; or lower `--prefix-min-boundary`. See [Single requests that share a long text](#single-requests-that-share-a-long-text) |
 | `[WARNING] Prefix cache: a N-token prompt needs ...` | One prompt alone is bigger than `--prefix-cache-mb` | Raise `--prefix-cache-mb` |
 | Want to compare against no cache | | `flm serve <model> --prefix-slots 0` |
