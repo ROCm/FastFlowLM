@@ -9,7 +9,9 @@ name: Windows Build
 #   Source  models-from-source-fastflowlm-windows-<sha>
 #
 # Build and Test (build-and-test.yml) calls this once per package on every pull
-# request, push and tag; dispatch it to build packages without testing them.
+# request, push and tag, and once more for the XRT MSI alone (msi-only, after
+# the XRT build: its test jobs need only the zip, not the MSI); dispatch it to
+# build packages without testing them.
 # With devkit-stage, a pull request's dev-kit engines and kernels are copied
 # into the checkout first (.github/actions/devkit-stage-apply), by each build
 # and by the MSI.
@@ -24,6 +26,13 @@ on:
         description: Also build the MSI installer when the XRT variant is built.
         type: boolean
         default: true
+      msi-only:
+        description: >
+          Build nothing but the MSI installer (variants must name XRT), from
+          the fastflowlm-windows-<sha> artifact an earlier call in the same
+          run built.
+        type: boolean
+        default: false
       devkit-stage:
         description: >
           Copy this run's staged dev-kit files (artifact
@@ -100,6 +109,7 @@ jobs:
   build:
     name: build (${{ matrix.variant }})
     needs: plan
+    if: ${{ !inputs.msi-only }}
     runs-on: windows-2025-vs2026
     strategy:
       # Each variant ships on its own; one failing must not cancel the others.
@@ -194,6 +204,8 @@ jobs:
   # Packages the flm.exe from the XRT build instead of building it again, so
   # the MSI and the portable zip ship the same binary. Runs after a failed
   # sibling variant too; it only needs the XRT artifact, and fails without it.
+  # With msi-only it is the call's only job (build is skipped), and the
+  # artifact is the one an earlier call in this run uploaded.
   msi:
     needs: [plan, build]
     if: ${{ !cancelled() && needs.plan.outputs.msi == 'true' }}

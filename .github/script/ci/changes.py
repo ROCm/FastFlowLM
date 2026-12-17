@@ -212,15 +212,23 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              source or anything else but the dev-kit CI and shipped kernels
              (which are only rebuilt to compare). Which kernels are staged
              the kernel build decides (the models whose kernel source or
-             assignment changed). The product builds then wait for the
-             dev-kit builds; the Linux and Windows, XRT and HRX portable
-             packages build even when run_tests is false (suites "none")
-             and their test jobs run the union of the product's selection
-             and the staged files' (devkit_stage.py). After a swap commit
-             (the newest commit carrying the Devkit-Swap-Run trailer), false
-             unless the files changed since it would stage something by
-             themselves (after_swap): a review fix or a merge of main then
-             tests the committed binaries instead of rebuilding them
+             assignment changed). The product builds then wait for
+             devkit-engines when devkit_families is set and for
+             devkit-xclbins (a canary or compare-only kernel build beside
+             engines that stage included: this output does not tell it
+             from a staged one). The engine build of a run with no
+             devkit_families, and every dev-kit build of a run where this
+             is false, is a -check caller's (devkit-engines-check,
+             devkit-xclbins-check), which they do not wait for. The Linux
+             and Windows, XRT and HRX portable packages build even when
+             run_tests is false (suites "none") and their test jobs run
+             the union of the product's selection and the staged files'
+             (devkit_stage.py).
+             After a swap commit (the newest commit carrying the
+             Devkit-Swap-Run trailer), false unless the files changed since
+             it would stage something by themselves (after_swap): a review
+             fix or a merge of main then tests the committed binaries
+             instead of rebuilding them
   devkit_bench
              true when the dev-kit perf and accuracy benches
              (devkit-bench.yml, which Build and Test's devkit-bench job

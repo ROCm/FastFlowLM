@@ -930,6 +930,13 @@ class Resolve(unittest.TestCase):
                                        {"name": "devkit-engines / win-hrx", "conclusion": "success"}])
         self.assertEqual(built, {"lin-hrx", "win-hrx"})
         self.assertIsNone(resolve.engines_built([{"name": "devkit-engines", "conclusion": "success"}]))
+        # The same jobs under devkit-engines-check (a run that stages no
+        # engine builds them there): read as before the two callers split.
+        built = resolve.engines_built([{"name": "devkit-engines", "conclusion": "skipped"},
+                                       {"name": "devkit-engines-check / lin-xrt", "conclusion": "skipped"},
+                                       {"name": "devkit-engines-check / lin-hrx", "conclusion": "success"},
+                                       {"name": "devkit-engines-check / win-hrx", "conclusion": "success"}])
+        self.assertEqual(built, {"lin-hrx", "win-hrx"})
         p = resolve.parse_plan(resolve.plan_from_artifacts(index, SHA_A, "success", built))
         self.assertEqual(p["builds"]["win-xrt"], {"ok": True, "package": f"fastflowlm-windows-{SHA_B}", "libs": ""})
         self.assertEqual(p["builds"]["lin-xrt"]["libs"], "")
@@ -957,6 +964,15 @@ class Resolve(unittest.TestCase):
         self.assertEqual(resolve.engines_result(ok + [job("devkit-engines / x", "cancelled")]), "failure")
         self.assertEqual(resolve.engines_result(ok + [job("devkit-engines / x", None)]), "failure")
         self.assertEqual(resolve.engines_result([job("devkit-engines-other", "failure")] + ok), "success")
+        # devkit-engines-check, the caller of a run that stages no engine:
+        # its build counts as the pull request's engine build.
+        check = [job("devkit-engines", "skipped"), job("devkit-engines-check / lin-xrt", "success"),
+                 job("devkit-engines-check / win-xrt (shard 1 of 6)", "success")]
+        self.assertEqual(resolve.engines_result(check), "success")
+        self.assertEqual(resolve.engines_result(check + [job("devkit-engines-check / win-hrx", "failure")]),
+                         "failure")
+        self.assertEqual(resolve.engines_result([job("devkit-engines", "skipped"),
+                                                 job("devkit-engines-check", "skipped")]), "skipped")
 
     def find_build(self, *, run_obj, artifacts, jobs, run_id="5", ref="refs/heads/feature",
                    ancestors=(SHA_B,)):
