@@ -443,9 +443,15 @@ struct value_syntax {
     std::string array_sep;
     /// EBNF for a string of low..high characters (high -1: no upper bound)
     std::function<std::string(int64_t, int64_t)> bounded_string;
-    /// the dialect writes a nested object the way it writes the argument list, so one
-    /// with declared properties is held to them; otherwise any object is taken
+    /// the dialect writes a nested object like the argument list (its keys and separators
+    /// may differ, below), so one with declared properties is held to them; otherwise any
+    /// object is taken
     bool nested_objects = false;
+    /// EBNF for a nested object's key, empty to write it bare as in the argument list
+    std::function<std::string(const std::string&)> nested_key;
+    /// EBNF between a nested object's key and value and between two of its members, empty
+    /// for the argument list's (LFM2 writes f(a=1, b=2) but {"a": 1, "b": 2})
+    std::string nested_kv_sep, nested_item_sep;
 };
 
 /// \brief A string property's minLength/maxLength as {low, high}, high -1 for none
@@ -504,7 +510,7 @@ std::string argument_list_rules(const json& schema, const std::string& prefix, c
 /// \param prefix keeps the rule names of this value's nested objects apart from all others
 /// \note An array follows its "items" schema, so enums, types and string lengths
 ///       inside lists are kept too. An object nested in a value is held to its declared
-///       properties when the dialect writes it like the argument list (Gemma4), and
+///       properties when the dialect writes it like the argument list (Gemma4, LFM2), and
 ///       otherwise only to the dialect's syntax.
 std::string property_value(const json& property, const value_syntax& syntax,
                            nested_object_rules* nested = nullptr, const std::string& prefix = "") {
@@ -555,8 +561,11 @@ std::string argument_list_rules(const json& schema, const std::string& prefix, c
                                 nested_object_rules* nested) {
     std::ostringstream g;
     const bool declared = declares_properties(schema);
+    // these are a nested object's rules, not the argument list's
+    const bool inner = nested != nullptr;
     // the argument list collects the rules of every object nested under it
-    nested_object_rules top{kv_sep, item_sep, sorted};
+    nested_object_rules top{syntax.nested_kv_sep.empty() ? kv_sep : syntax.nested_kv_sep,
+                            syntax.nested_item_sep.empty() ? item_sep : syntax.nested_item_sep, sorted};
     if (syntax.nested_objects && !nested) {
         nested = &top;
     }
@@ -579,7 +588,8 @@ std::string argument_list_rules(const json& schema, const std::string& prefix, c
     const size_t n = names.size();
     auto rule = [&prefix](const char* kind, size_t i) { return prefix + kind + std::to_string(i); };
     for (size_t i = 0; i < n; i++) {
-        g << rule("p", i) << " ::= " << ebnf_literal(names[i]) << " " << kv_sep << " "
+        const std::string key = inner && syntax.nested_key ? syntax.nested_key(names[i]) : ebnf_literal(names[i]);
+        g << rule("p", i) << " ::= " << key << " " << kv_sep << " "
           << property_value(schema["properties"][names[i]], syntax, syntax.nested_objects ? nested : nullptr,
                             prefix + "n" + std::to_string(i) + "_") << "\n";
     }
@@ -710,8 +720,13 @@ std::string python_calls_grammar(const std::vector<tool_def>& tools, bool parall
         return "(\"\\\"\" ([^\"\\\\] | \"\\\\\" [^\\n])" + count + " \"\\\"\" | \"'\" ([^'\\\\] | \"\\\\\" [^\\n])" + count +
                " \"'\")";
     };
+    // a nested object is a dict: {"key": value, ...}, its keys quoted either way
     const value_syntax syntax{[](const std::string& s) { return ebnf_literal("\"" + s + "\""); }, "\",\" \" \"?",
-                              bounded};
+                              bounded, /* nested_objects= */ true,
+                              [](const std::string& key) {
+                                  return "(" + ebnf_literal("\"" + key + "\"") + " | " + ebnf_literal("'" + key + "'") + ")";
+                              },
+                              "\":\" \" \"?", "\",\" \" \"?"};
     std::ostringstream g;
     g << "root ::= call" << (parallel ? " (\",\" \" \"? call)*" : "") << "\n";
     g << "call ::= ";

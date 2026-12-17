@@ -480,7 +480,22 @@ switches:
     # Not a dual path until the merge queue goes live: "false" keeps today's
     # pull request coverage. What "true" changes is in build-and-test.yml
     # ("Merge queue" at the top); test_merge_queue.py holds it per event.
-    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases), and a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job; a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases); a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. The push to main the queue tested no longer reads it (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    owner: zaneni6
+  # A push to main the merge queue tested runs no NPU test job; "true"
+  # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on
+  # 2026-12-17: of the 50 pushes to main since the queue went on (12-15),
+  # 21 were queue-tested and re-ran every NPU test job (about 9% of the
+  # Windows NPU runners' time), and the provenance step agreed with an
+  # independent check on all 50.
+  CI_PUSH_RETEST:
+    values: ["false", "true"]
+    default: "false"
+    legacy: "true"
+    activated: "2026-12-17"
+    observe_until: "2026-12-31"
+    delete_by: "2027-01-14"
+    note: "false or unset: a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job, its builds still run; a bypass push, and every other event, runs them as before. true: a queue-tested push runs them too, as before 2026-12-17"
     owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.

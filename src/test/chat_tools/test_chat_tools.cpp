@@ -1016,6 +1016,43 @@ void test_gemma4_nested_objects() {
     CHECK(grammar.takes(request, call("extra:{anything:1,more:" + Q + "x" + Q + "},spec:{caption:" + Q + "c" + Q + "}")));
 }
 
+void test_lfm2_nested_objects() {
+    std::printf("lfm2 grammar holds nested objects to their declared properties\n");
+    grammar_fixture grammar(chat_format_make(chat_format_kind::LFM2_PYTHONIC, true));
+    const json caption = {{"type", "string"}, {"minLength", 1}, {"maxLength", 512}, {"pattern", "\\S"}};
+    const json point = {{"type", "object"}, {"required", {"x"}}, {"additionalProperties", false},
+                        {"properties", {{"x", {{"type", "number"}}}, {"label", {{"type", "string"}}}}}};
+    // test_tool_calls.py function_nested_long_bounded_pattern (#1514), plus a list of objects and an open object
+    static const json tools = json::array({tool(
+        "draw_chart", object_schema({{"spec", {{"type", "object"}, {"required", {"caption"}}, {"additionalProperties", false},
+                                               {"properties", {{"caption", caption},
+                                                               {"points", {{"type", "array"}, {"items", point}}}}}}},
+                                     {"extra", {{"type", "object"}}}},
+                                    {"spec"}))});
+    chat_constraint_request request;
+    request.tools = &tools;
+    request.tool_choice = chat_tool_choice::FUNCTION;
+    request.function_name = "draw_chart";
+    request.allow_reasoning = false;
+    auto call = [](const std::string& args) { return "<|tool_call_start|>[draw_chart(" + args + ")]<|tool_call_end|>"; };
+    CHECK(grammar.takes(request, call("spec={\"caption\": \"Monthly sales\"}")));
+    CHECK(grammar.takes(request, call("spec={'caption':'Monthly sales'}")));
+    // a key the nested object does not declare, before or after the declared one
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"x\", \"type\": \"bar\"}")));
+    CHECK(!grammar.takes(request, call("spec={\"type\": \"bar\", \"caption\": \"x\"}")));
+    // a bare key is the argument list's form, not a dict's
+    CHECK(!grammar.takes(request, call("spec={caption=\"x\"}")));
+    // a required nested property, and its minLength, which stays when maxLength is past the repeat limit
+    CHECK(!grammar.takes(request, call("spec={}")));
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"\"}")));
+    // objects in a list keep their properties too, in declaration order
+    CHECK(grammar.takes(request, call("spec={\"caption\": \"c\", \"points\": [{\"x\": 1, \"label\": \"a\"}, {\"x\": 2.5}]}")));
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"c\", \"points\": [{\"x\": 1, \"y\": 2}]}")));
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"c\", \"points\": [{\"label\": \"a\"}]}")));
+    // an object that does not close its properties takes any keys
+    CHECK(grammar.takes(request, call("spec={\"caption\": \"c\"}, extra={\"anything\": 1, \"more\": \"x\"}")));
+}
+
 void test_lfm2_string_length() {
     std::printf("lfm2 grammar holds a string to its minLength/maxLength\n");
     grammar_fixture grammar(chat_format_make(chat_format_kind::LFM2_PYTHONIC, true));
@@ -2448,6 +2485,7 @@ int main() {
     test_gemma4_nullable_types();
     test_gemma4_string_length();
     test_gemma4_nested_objects();
+    test_lfm2_nested_objects();
     test_lfm2_string_length();
     test_string_pattern();
     test_string_pattern_inline_flag();

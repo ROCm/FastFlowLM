@@ -90,11 +90,42 @@ flm pull llama3.2:3b --force
 > 🔒 Downloads verify the server's TLS certificate. On Windows the system certificate store is used, so behind a corporate proxy that
 > inspects HTTPS, install the proxy's root certificate in Windows and downloads work as usual. If that is not possible,
 > `FLM_INSECURE_DOWNLOAD=1` turns verification off (insecure: anyone on the network path can see and alter the traffic;
-> model files are still checked against their SHA-256 hashes). A Hugging Face token is never sent without verification.
+> model files are still checked against their SHA-256 hashes). A Hugging Face token is never sent without verification,
+> and `flm list --check-updates` / `flm pull --update` always verify when they read a repo's file list and hashes.
 
 > 📦 Some tags are built on another one: `nemotron3.5-bolt-dflash:e4b` adds a small draft package to the `nemotron3.5-bolt:e4b` weights.
 > `flm pull` downloads the base package first (from the same source, `--modelscope` included), `flm list` marks such a tag
 > "(requires ...)", and it is ready only when both packages are.
+
+#### ⬆️ Update an `-oga-hipep` Model
+
+Each `-oga-hipep` model is a Hugging Face repo that can get newer files between FastFlowLM releases. A plain `flm pull`
+installs the revision this FastFlowLM was released with, and `flm run` / `flm serve` never change an installed model.
+To move an installed model to the newest files of its repo:
+
+```shell
+flm pull qwen3.5-oga-hipep:9b --update
+```
+
+- Only the files that differ are downloaded (`--force` downloads all of them). A file of the repo that FastFlowLM
+  does not install is fetched only when it is new in the repo. It needs free disk space for the files it downloads.
+- The files are verified in a `.flm-update` folder inside the model folder and replace the installed ones once all of
+  them are there, so an interrupted download leaves the model as it was and the same command resumes it. If a file
+  then cannot be replaced (a running `flm` has the model open), the files already replaced are put back: the model is
+  the revision it was, not a mix of two. The downloaded files stay in `.flm-update` for the next run; deleting that
+  folder gives the update up. Only when the error says that files could not be put back does `.flm-update` also
+  hold installed files: then keep it, stop the running `flm` and run the command again.
+- Newer files are used only if this FastFlowLM can run them: when the repo has a `runtime_compatibility.json`, its
+  hip-ep `min_version` must not be above the hip-ep version this FastFlowLM runs. Otherwise the model counts as up to date.
+  That version is the one of the hip-ep FastFlowLM installs by itself (`hipep` in `flm list --check-updates --json`),
+  also when a package you unzipped yourself, or the one `HIPEP_PKG_ROOT` names, is the one in use.
+- The installed revision is recorded in `.flm-model-revision.json` in the model folder; later pulls and checks verify
+  the files against it, and `flm pull <model_tag> --force` downloads that revision again. A FastFlowLM release that
+  names another revision of the repo is followed by the next `flm pull`. To go back to the revision this FastFlowLM
+  was released with, run `flm remove <model_tag>` and then `flm pull <model_tag>`.
+- The file list and hashes of a revision are read from Hugging Face with TLS verification on, also under
+  `FLM_INSECURE_DOWNLOAD=1`: where the certificate cannot be verified the model is "not checked" and is not updated.
+- Stop any `flm run` / `flm serve` that uses the model first. `flm list --check-updates` shows whether there is an update.
 
 #### 📁 Default Model Storage Location
 
@@ -173,6 +204,25 @@ flm list --filter installed --quiet
 # Only models not yet installed
 flm list --filter not-installed --quiet
 ```
+
+Check installed `-oga-hipep` models for newer files on Hugging Face (asks Hugging Face, downloads nothing):
+
+```shell
+# Every installed -oga-hipep model
+flm list --check-updates
+
+# One model
+flm list --check-updates qwen3.5-oga-hipep:9b
+```
+
+| Icon | Meaning |
+|------|---------|
+| ✅ | Up to date: the repo has nothing newer, or its newer files need a newer hip-ep than this FastFlowLM runs (the line says so) |
+| ⬆️ | Update available: run `flm pull <model_tag> --update` |
+| ❔ | Not checked: Hugging Face could not be reached, or the repo needs a token |
+
+With `--json` each model has an `update` object (`status`: `up_to_date`, `update_available` or `unknown`, plus the
+installed and remote revisions and the changed, added and removed files).
 
 ---
 
@@ -537,6 +587,8 @@ flm serve qwen3.5:4b --prefix-cache-mb 8192 --prefix-slots 16
 | `--prefix-slots N` | `8` (at most `32`) | How many saved prompts to keep; `0` turns the prefix cache off |
 | `--prefix-min-gain N` | `128` | A new prompt is saved only if it is at least `N` tokens longer than a saved prompt that already covers it. Larger: fewer saves and evictions, but up to `N` more tokens re-read on a resume. `0`: save every prompt. See [Tuning `--prefix-min-gain`](https://fastflowlm.com/docs/instructions/server/prefix_cache/#tuning---prefix-min-gain) |
 | `--prefix-min-boundary N` | `512` | The system prompt and tools are saved as a shared start, which every request that begins with them resumes from, only when at least `N` tokens long. `0`: any length. Requests that share a long text should carry it in the system message. See [Single requests that share a long text](https://fastflowlm.com/docs/instructions/server/prefix_cache/#single-requests-that-share-a-long-text) |
+| `--kv-spill-dir PATH` | off | When the server unloads a model to load another one, write its saved prompts to this folder and read them back when the model is loaded again. Files are kept only while the server runs. See [Switching models](https://fastflowlm.com/docs/instructions/server/prefix_cache/#switching-models---kv-spill-dir) |
+| `--kv-spill-max-gb N` | `8` | Most disk space (GB) the files in `--kv-spill-dir` may take; the oldest are deleted first |
 
 `flm run` (CLI mode) does not use it. On `-oga-hipep` models the same two options set how many conversations stay on the GPU (see [oga-hipep](#oga-hipep-oga-models-on-the-gpu), "How many conversations"). See [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/) for memory per model, how to check that it works, and its limits.
 

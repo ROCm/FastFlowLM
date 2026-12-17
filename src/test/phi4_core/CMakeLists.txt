@@ -133,6 +133,7 @@ add_executable(test_model_downloader
     test_model_downloader.cpp
     "${FLM_SOURCE_DIR}/pull/download_model.cpp"
     "${FLM_SOURCE_DIR}/pull/model_downloader.cpp"
+    "${FLM_SOURCE_DIR}/pull/model_update.cpp"
     "${FLM_SOURCE_DIR}/common/utils.cpp")
 target_include_directories(test_model_downloader PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}"
