@@ -40,9 +40,12 @@ reduced available memory by about 5.6 GiB (NPU) and 9.3 GiB (GPU). The 10 and
 also leaves 4 GiB for the resident's slots and 2 GiB for the host. These are
 estimates, not allocator guarantees. On Linux the check uses `MemAvailable`
 from `/proc/meminfo`; swap is not counted. The 10 and 16 GiB estimates were
-measured on Windows and are used unchanged on Linux. Without a supported
-host-memory reading, the server logs the fallback and switches one model at a
-time. If that cold load fails after memory was freed, the evicted model remains
+measured on Windows and are used unchanged on Linux. The Linux reading does not
+include GPU VRAM, which is where most of an APU's GPU model sits, and it does
+not see a container or cgroup memory limit: a pair admitted against the host's
+free memory can still be killed by the OOM killer inside a container with a
+`--memory` limit. Without a supported host-memory reading, the server logs the
+fallback and switches one model at a time. If that cold load fails after memory was freed, the evicted model remains
 installed, not resident. An unrelated failure during an admitted two-model load
 does not cause the server to discard the peer or retry.
 
