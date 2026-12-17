@@ -174,7 +174,9 @@ bool DeepSeek_r1_8b::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inp
     }
 
     std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
-    tokens.erase(tokens.begin());
+    // drop the leading BOS the template renders, as before; a Text Completions prompt
+    // that has none (add_bos_token false) keeps its first token
+    if (!tokens.empty() && tokens.front() == this->bos_token_id) tokens.erase(tokens.begin());
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
     // hardware
     int restore_idx = -1;

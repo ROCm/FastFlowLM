@@ -915,8 +915,9 @@ void AutoModel::_begin_turn(chat_meta_info_t& meta_info, const std::vector<int>&
     }
     // thinking off: the template closed an empty block where the turn starts. A model
     // that opens another one anyway (LFM3 does) would answer inside it, so the sampler
-    // keeps the opener out (_sample_masked). A continued message is the client's text.
-    meta_info.reasoning_closed = !meta_info.continue_final_message &&
+    // keeps the opener out (_sample_masked). A continued message, and a Text Completions
+    // prompt, are the client's text: nothing is banned there.
+    meta_info.reasoning_closed = !meta_info.preserve_prompt_tokens() &&
                                  chat_format_reasoning_closed(this->chat_format, meta_info.prompt_tail);
     if (meta_info.constraint) {
         // a grammar that lets a continued message stop inside a call is a tool grammar,

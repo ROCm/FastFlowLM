@@ -212,7 +212,11 @@ public:
     if (meta.text_completion &&
         (output.tokens.size != raw.size() ||
          !std::equal(raw.begin(), raw.end(), output.tokens.data))) {
-      throw ModelRequestError(400, false, "Extension did not preserve the text completion prefix");
+      // A provider built before text_completion (model_extension.h) renders its chat
+      // template instead; its payload belongs to those tokens, so it cannot stand in.
+      throw ModelRequestError(400, false,
+                              "This model's extension does not support Text Completions: its frontend did not "
+                              "keep the prompt's tokens (text_completion); use /v1/chat/completions");
     }
     if (output.has_payload) {
       output.payload.provider = span(provider_);
