@@ -78,6 +78,7 @@ PR_CHAT = {
     # The qwen4 engine with a 425 MB draft that needs the same 45 GB package;
     # runs when the change touches it, as the qwen3.5/qwen3.8 dflash2 ones do.
     "qwen4-dflash2": None,
+    "flint1.1": None,         # 24 GB, the only model of its engine; runs when the change touches it
     "lfm2": "lfm2:1.2b",
     "lfm3": "lfm3:1.7b",
     "lfm2.5-tk": "lfm2.5-tk:1.2b",
@@ -175,7 +176,7 @@ BACKEND_SUITES = {"api", "shutdown"}
 # reasoning, so they need a larger token budget before any content appears.
 ALWAYS_THINKS_FAMILIES = {"qwen3-tk", "lfm2.5-tk", "deepseek-r1", "deepseek-r1-0528",
                           "nanbeige", "gpt-oss", "inkling-2", "inkling-2-dflash2",
-                          "step3.5"}
+                          "step3.5", "flint1.1"}
 
 # Of those, the ones whose reasoning outgrows the API tests' default budget
 # (run_all.py --reasoning-budget, 1024 tokens): Step 3.5 Flash reasons for

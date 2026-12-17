@@ -45,6 +45,8 @@ struct program_args_t {
     int max_raw_mb = 128;       // serve: most MiB of raw RGB8 pixels one request may carry
     int prefix_min_gain = -1;   // tokens a new end snapshot must add over a saved one covering its prompt; -1 = default (128), 0 = no minimum
     int prefix_min_boundary = -1; // shortest shared head (system + tools) saved as a snapshot of its own; -1 = default (512), 0 = any
+    std::string kv_spill_dir;     // serve: folder where an unloaded model's prompt snapshots wait for its reload; empty = off
+    double kv_spill_max_gb = 8;   // serve: disk budget of those snapshots, in GB
 
     // handling input file
     std::string input_file_name = "";
@@ -55,10 +57,12 @@ struct program_args_t {
 
     // for list command
     std::string list_filter = "all";
+    bool check_updates = false; // --check-updates: compare installed oga-hipep models with their Hugging Face repos
 
     // for pull command
     bool force_redownload = false;
     bool dry_run = false;
+    bool update = false; // --update: move an oga-hipep model to the newest files of its Hugging Face repo
     
     // for download related command
     bool modelscope = false;

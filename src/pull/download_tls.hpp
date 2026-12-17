@@ -34,7 +34,8 @@ inline bool insecure_download_requested() {
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
 }
 
-/// verification on, whatever FLM_INSECURE_DOWNLOAD says: for a request that carries a credential
+/// verification on, whatever FLM_INSECURE_DOWNLOAD says: for a request that carries a credential,
+/// and for one whose answer says which hashes downloads must have (http_get)
 inline TlsSettings verified_tls_settings() {
     TlsSettings s;
 #ifdef _WIN32
@@ -104,7 +105,8 @@ inline bool is_tls_error(int curl_code) {
 inline std::string tls_failure_hint() {
     return "The server's TLS certificate could not be verified. Behind a corporate proxy, install its root "
            "certificate in the system store; to download without verification (insecure), set "
-           "FLM_INSECURE_DOWNLOAD=1. Requests that carry a Hugging Face token are always verified: for those, "
+           "FLM_INSECURE_DOWNLOAD=1. Requests that carry a Hugging Face token, and the update check of an "
+           "-oga-hipep model (flm list --check-updates, flm pull --update), are always verified: for those, "
            "only the root certificate helps.";
 }
 

@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "utils/debug_utils.hpp"
+#include "utils/state_stream.hpp"
 
 using namespace q4m;
 
@@ -635,6 +636,40 @@ const saved_context* as_context(const flm_state* s) {
     return c && c->magic == saved_context::MAGIC ? c : nullptr;
 }
 
+/// \brief first bytes of a saved_context stream ("Q4M" and the stream format)
+constexpr uint32_t kStreamTag = 0x014d3451u;
+
+/// \brief write a filled context as bytes (state_save)
+bool save_context(const saved_context& c, state_out& out) {
+    const snapshot& n = c.snap;
+    if (!n.filled) return false;
+    out.pod(kStreamTag).pod(NL).pod(N_ATTN).pod(n.length).pod(n.kv_from).pod(n.next_pos).vec(n.tokens).vec(n.pos);
+    for (int a = 0; a < N_ATTN; a++) out.vec(n.kc[a]).vec(n.vc[a]).vec(n.idx_raw[a]).vec(n.idx_pool[a]);
+    for (int il = 0; il < NL; il++) out.vec(n.conv[il]).vec(n.ssm[il]);
+    out.vec(n.ple_hist).vec(c.rows).pod(c.df.base).pod(c.df.filled).vec(c.df.kv);
+    return out.ok();
+}
+
+/// \brief fill an empty context from what save_context() wrote (state_load); false unless every array has the size
+///        model::save() gives one of that length (model::load copies the rows without checking them)
+bool load_context(saved_context& c, state_in& in) {
+    snapshot& n = c.snap;
+    in.expect(kStreamTag).expect(NL).expect(N_ATTN).pod(n.length).pod(n.kv_from).pod(n.next_pos).vec(n.tokens).vec(n.pos);
+    for (int a = 0; a < N_ATTN; a++) in.vec(n.kc[a]).vec(n.vc[a]).vec(n.idx_raw[a]).vec(n.idx_pool[a]);
+    for (int il = 0; il < NL; il++) in.vec(n.conv[il]).vec(n.ssm[il]);
+    in.vec(n.ple_hist).vec(c.rows).pod(c.df.base).pod(c.df.filled).vec(c.df.kv);
+    if (!in.ok() || n.kv_from < 0 || n.length < n.kv_from || (int)n.tokens.size() != n.length || c.rows.size() % D != 0) return false;
+    const size_t rows = (size_t)(n.length - n.kv_from);
+    const size_t pools = (size_t)(std::max(n.kv_from / IDX_POOL, n.length / IDX_POOL) - n.kv_from / IDX_POOL);
+    bool fits = n.pos.size() == rows * 3;
+    for (int a = 0; a < N_ATTN && fits; a++) {
+        fits = n.kc[a].size() == rows * KVD && n.vc[a].size() == rows * KVD && n.idx_raw[a].size() == rows * IDX_DH &&
+               n.idx_pool[a].size() == pools * IDX_DH;
+    }
+    n.filled = fits;
+    return fits;
+}
+
 }  // namespace
 
 int qwen4_moe_npu::Impl::read_context(saved_context& c, int kv_from) {
@@ -747,6 +782,25 @@ extern "C" const flm_state_api* qwen4_moe_state_api(void* engine) {
         // the image rows (4 KiB per image token from `from` on) are not counted: the estimate knows no tokens
         [](const flm_state*, int length, int from) -> size_t {
             return snapshot::bytes(length, from) + q4m_dflash2::drafter::context_bytes(length);
+        },
+        [](const flm_state* s, flm_state_write_fn write, void* ctx) -> int {
+            const saved_context* c = as_context(s);
+            try {
+                state_out out(write, ctx);
+                return c && save_context(*c, out) ? 0 : -1;
+            } catch (...) {
+                return -1;
+            }
+        },
+        [](flm_state* s, flm_state_read_fn read, void* ctx) -> int {
+            saved_context* c = as_context(s);
+            try {
+                state_in in(read, ctx);
+                return c && load_context(*c, in) ? c->snap.length : -1;
+            } catch (...) {  // out of memory: the state stays empty
+                if (c) c->snap.filled = false;
+                return -1;
+            }
         },
     };
     return engine && eng(engine) ? &api : nullptr;

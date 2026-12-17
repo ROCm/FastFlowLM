@@ -54,6 +54,7 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm serve qwen3.5:2b --prefix-slots 16 --prefix-cache-mb 4096" << std::endl;
     std::cout << "\tflm serve qwen3.5:2b --prefix-min-gain 256" << std::endl;
     std::cout << "\tflm serve qwen3.5:9b --prefix-min-boundary 256" << std::endl;
+    std::cout << "\tflm serve qwen3.5:9b --kv-spill-dir /tmp/flm-kv --kv-spill-max-gb 8" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --socket 10" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --q-len 10" << std::endl;
     std::cout << "\tflm serve llama3.2:1b --port 8000" << std::endl;
@@ -72,6 +73,9 @@ inline void print_help(po::options_description& general) {
     std::cout << "\tflm list" << std::endl;
     std::cout << "\tflm list --quiet" << std::endl;
     std::cout << "\tflm list --filter installed" << std::endl;
+    std::cout << "\tflm list --check-updates" << std::endl;
+    std::cout << "\tflm list --check-updates qwen3.5-oga-hipep:9b" << std::endl;
+    std::cout << "\tflm pull qwen3.5-oga-hipep:9b --update" << std::endl;
     std::cout << std::endl;
 }
 
@@ -113,6 +117,12 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Preview pull offline; bytes exclude retries, protocol overhead and peak disk usage")
             ("force", po::bool_switch(&parsed_args.force_redownload),
              "Force re-download even if model exists (for pull command)")
+            ("update", po::bool_switch(&parsed_args.update),
+             "For pull, -oga-hipep models: move to the newest files of the model's Hugging Face repo that this "
+             "FastFlowLM's hip-ep can run. Only the files that differ are downloaded (all of them with --force)")
+            ("check-updates", po::bool_switch(&parsed_args.check_updates),
+             "For list: compare each installed -oga-hipep model with its Hugging Face repo "
+             "(a model tag after list checks only that model). Downloads nothing")
             ("modelscope", po::value<bool>(&parsed_args.modelscope)->default_value(false)->implicit_value(true),
              "Download models hosted on ModelScope")
             ("filter", po::value<std::string>(&parsed_args.list_filter)->default_value("all"),
@@ -164,6 +174,11 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
              "Prefix cache: the system prompt + tools (and the history before the last user turn) get a snapshot of their own, shared by every request "
              "that starts with them, only when at least this many tokens long; -1: default 512, 0: any length. Requests that share a long text should "
              "carry it in the system message: text shared at the start of a single user message is read again by every request")
+            ("kv-spill-dir", po::value<std::string>(&parsed_args.kv_spill_dir)->default_value(""),
+             "Serve: when a model is unloaded for another one, write its saved prompt snapshots (prefix cache) to this folder and read them back "
+             "when it is loaded again, so a long system prompt + tools is not read again; empty: off. Kept only while the server runs")
+            ("kv-spill-max-gb", po::value<double>(&parsed_args.kv_spill_max_gb)->default_value(8),
+             "Serve: most GB the snapshots in --kv-spill-dir may take on disk; the least recently unloaded model's go first")
             ("img-pre-resize,r", po::value<int>(&parsed_args.img_pre_resize)->default_value(2),
              "Pre-resize the image, 0: original size, 1: height = 480, 2: height = 720, 3: height = 1080, 4: height = 1440, 5: height = 2160, 6: height = 2880, 7: height = 3240, 8: height = 4320")
             ("socket,s", po::value<size_t>(&parsed_args.max_socket_connections)->default_value(10),
@@ -290,6 +305,19 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
 
         if (parsed_args.dry_run && (parsed_args.command != "pull" || vm.count("version"))) {
             std::cerr << "Error: --dry-run is only supported with pull" << std::endl;
+            return false;
+        }
+        if (parsed_args.update && (parsed_args.command != "pull" || vm.count("version"))) {
+            std::cerr << "Error: --update is only supported with pull" << std::endl;
+            return false;
+        }
+        if (parsed_args.update && (parsed_args.dry_run || parsed_args.modelscope)) {
+            std::cerr << "Error: --update asks Hugging Face, so it combines with neither --dry-run nor --modelscope; "
+                         "`flm list --check-updates <model_tag>` shows what it would fetch" << std::endl;
+            return false;
+        }
+        if (parsed_args.check_updates && (parsed_args.command != "list" || vm.count("version"))) {
+            std::cerr << "Error: --check-updates is only supported with list" << std::endl;
             return false;
         }
 
