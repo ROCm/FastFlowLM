@@ -17,34 +17,15 @@
 #include <stdexcept>
 #include <vector>
 
-#include "npu_utils/npu_instr_utils.hpp"
-#include "npu_utils/npu_utils.hpp"
 #include "utils/debug_utils.hpp"
 #include "utils/kv_rows_state.hpp"
 #include "../cpu/qwen3_tts_cpu_math.hpp"
+#include "qwen3_tts_npu_decode.hpp"
 #include "../../qwen3_asr_npu/prefill/qwen3_asr_prefill_npu.hpp"
 
 namespace qwen3_tts::npu {
 
 namespace {
-
-constexpr size_t MIX_UNIT = 10240;
-constexpr uint32_t ROW_BLOCK = 32, COL_BLOCK = 256;
-
-uint16_t to_bf16(float f) {
-    uint32_t u;
-    std::memcpy(&u, &f, 4);
-    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x40);
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return (uint16_t)(u >> 16);
-}
-
-inline float bf16f(uint16_t b) {
-    const uint32_t u = (uint32_t)b << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
 
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -57,215 +38,12 @@ float bf16_round(float f) {
     return r;
 }
 
-struct dims {
-    uint32_t layers = 0, D = 0, DH = 0, H = 0, KVH = 0, DQ = 0, DK = 0, I = 0, vocab = 0, vocab_padded = 0;
-    float eps = 1e-6f;
-    double theta = 1e6;
-};
-
-/// a quantized weight in the mixed layout: Q4_1 units hold two 32x256 blocks, Q8_0 units one block and padding
-struct mixed_weight {
-    bool q41 = false;
-    uint32_t rows = 0, cols = 0;
-    size_t offset = 0;
-    size_t row_bytes() const { return (size_t)cols / (q41 ? 2 * COL_BLOCK : COL_BLOCK) * MIX_UNIT; }
-    size_t bytes() const { return (rows + ROW_BLOCK - 1) / ROW_BLOCK * row_bytes(); }
-};
-
-/// one layer's buffer: K|V|Q, o, up|gate (512 rows of each in turn), down
-struct layer_layout {
-    mixed_weight k, v, q, o, up, gate, down;
-    size_t total = 0;
-};
-
-layer_layout make_layout(const dims& d) {
-    layer_layout l;
-    l.k = {true, d.DK, d.D};
-    l.v = {false, d.DK, d.D};
-    l.q = {true, d.DQ, d.D};
-    l.o = {true, d.D, d.DQ};
-    l.up = {true, d.I, d.D};
-    l.gate = {true, d.I, d.D};
-    l.down = {false, d.D, d.I};
-    size_t off = 0;
-    for (mixed_weight* w : {&l.k, &l.v, &l.q, &l.o, &l.up, &l.gate, &l.down}) {
-        w->offset = off;
-        off += w->bytes();
-    }
-    l.total = off;
-    return l;
-}
-
-/// The mixed layout's units in the 2-row-block interleave the decode layer reads: per pair of 32-row blocks and per unit,
-/// the unit of the first row block, then that of the second. Row blocks past the source's are zero.
-void pack_units(uint8_t* dst, const mapped_tensor& t, bool q41, int dst_row_blocks) {
-    const size_t block = t.shape[2];
-    const size_t expect = q41 ? 5120 : 8704;
-    if (t.dtype != "I8" || t.shape.size() != 3 || block != expect)
-        throw std::runtime_error("qwen3_tts: a talker weight is not in the expected Q4_1 / Q8_0 block layout");
-    const int src_rows = (int)t.shape[0], blocks_per_row = (int)t.shape[1];
-    const int per_unit = q41 ? 2 : 1, units_per_row = blocks_per_row / per_unit;
-    uint8_t* d = dst;
-    for (int r = 0; r < dst_row_blocks; r += 2)
-        for (int u = 0; u < units_per_row; ++u)
-            for (int i = 0; i < 2; ++i, d += MIX_UNIT) {
-                if (r + i >= src_rows) {
-                    std::memset(d, 0, MIX_UNIT);
-                    continue;
-                }
-                const uint8_t* s = t.data + ((size_t)(r + i) * blocks_per_row + (size_t)u * per_unit) * block;
-                std::memcpy(d, s, per_unit * block);
-                std::memset(d + per_unit * block, 0, MIX_UNIT - per_unit * block);
-            }
-}
-
-/// a slice of rows [r0, r0 + rows) of a [row_blocks, col_blocks, block] tensor, as a tensor of its own
-mapped_tensor row_slice(const mapped_tensor& t, size_t r0, size_t rows) {
-    mapped_tensor s = t;
-    const size_t row_block_bytes = t.shape[1] * t.shape[2];
-    s.shape[0] = rows / ROW_BLOCK;
-    s.data = t.data + r0 / ROW_BLOCK * row_block_bytes;
-    s.bytes = s.shape[0] * row_block_bytes;
-    return s;
-}
-
-/// The decode instruction streams: the generic_decoding_layer protocol, the same as the Qwen3-ASR engine's
-/// (detail/qwen3_asr_npu/qwen3_asr_npu_sequence.cpp) for the mixed weights.
-struct sequences {
-    static constexpr npu_tiles xyr_tile = IT2;
-    static constexpr npu_tiles attn_tiles[2] = {IT3, IT4};
-    static constexpr npu_tiles mvm_tiles[4] = {IT0, IT1, IT6, IT7};
-    static constexpr npu_tiles attn_qk_tiles[4] = {CT03, CT23, CT04, CT24};
-    static constexpr npu_tiles attn_kv_tiles[4] = {CT13, CT33, CT14, CT34};
-    static constexpr npu_tiles proj_tiles[16] = {CT00, CT10, CT20, CT30, CT01, CT11, CT21, CT31,
-                                                 CT06, CT16, CT26, CT36, CT07, CT17, CT27, CT37};
-    static constexpr npu_tiles rms_tile = CT02;
-    static constexpr int xy_arg = 0, w_proj_arg = 1, w_rms_arg = 2, w_rope_rms_arg = 3, kv_cache_arg = 4;
-    static constexpr int m = 32, L_CHUNK = 16;
-    static constexpr uint32_t l_qk_address = 9216, l_kv_address = 33792, proj_addr = 49664, rms_addr = 53248;
-
-    dims d;
-    layer_layout lay;
-    mixed_weight head;
-    uint32_t MAX_L = 0;
-    uint32_t K03 = 0, K47 = 0, V03 = 0, V47 = 0;
-
-    sequences(const dims& dd, const layer_layout& l, uint32_t max_l) : d(dd), lay(l), MAX_L(max_l) {
-        head = {false, d.vocab_padded, d.D};
-        const uint32_t size = MAX_L * 2 * d.DK;
-        K03 = 0;
-        K47 = size / 4;
-        V03 = size / 2;
-        V47 = 3 * size / 4;
-    }
-
-    void move_weights(npu_sequence* seq, const mixed_weight& w, uint32_t rows) const {
-        const uint32_t w_offset = (uint32_t)(w.offset / sizeof(bf16));
-        const uint32_t row_elems = (uint32_t)(w.row_bytes() / sizeof(bf16));
-        const uint32_t columns = 4, cores = columns * 4;
-        for (uint32_t round = 0; round < rows / m / cores; round++) {
-            const uint32_t bd_offset = (round % 2) * 8;
-            for (uint32_t col = 0; col < columns; col++) {
-                seq->npu_dma_memcpy_nd(sizeof(bf16), w_proj_arg, MM2S, mvm_tiles[col], npu_bd_id(bd_1 + bd_offset), it_channel_0,
-                                       {0, 0, 0, (round * cores + col * 4) * row_elems + w_offset}, {1, 1, 1, 2 * row_elems},
-                                       {0, 0, 0, 1}, -1, 0, true, aggressive_cache);
-                seq->npu_dma_memcpy_nd(sizeof(bf16), w_proj_arg, MM2S, mvm_tiles[col], npu_bd_id(bd_2 + bd_offset), it_channel_1,
-                                       {0, 0, 0, (round * cores + col * 4 + 2) * row_elems + w_offset}, {1, 1, 1, 2 * row_elems},
-                                       {0, 0, 0, 1}, -1, 0, true, aggressive_cache);
-            }
-            if (round > 0)
-                for (uint32_t col = 0; col < columns; col++) {
-                    seq->npu_dma_wait(mvm_tiles[col], MM2S, it_channel_0);
-                    seq->npu_dma_wait(mvm_tiles[col], MM2S, it_channel_1);
-                }
-        }
-        for (uint32_t col = 0; col < columns; col++) {
-            seq->npu_dma_wait(mvm_tiles[col], MM2S, it_channel_0);
-            seq->npu_dma_wait(mvm_tiles[col], MM2S, it_channel_1);
-        }
-    }
-
-    /// L = the context length including the row being decoded
-    void rtp(npu_sequence* seq, uint32_t L) const {
-        seq->clear_cmds();
-        seq->npu_preemption(0);
-        for (int i = 0; i < 4; i++) {
-            seq->rtp_write(attn_qk_tiles[i], l_qk_address, L);
-            seq->rtp_write(attn_kv_tiles[i], l_kv_address, L);
-        }
-        for (int i = 0; i < 16; i++) seq->rtp_write(proj_tiles[i], proj_addr, 1);
-        seq->rtp_write(rms_tile, rms_addr, 1);
-        seq->cmds2seq();
-    }
-
-    void layer(npu_sequence* seq, uint32_t L) const {
-        const uint32_t D = d.D, DH = d.DH;
-        seq->clear_cmds();
-        seq->npu_dma_memcpy_nd(sizeof(bf16), xy_arg, MM2S, xyr_tile, bd_0, it_channel_0, {0, 0, 0, 0}, {1, 1, 1, D}, {0, 0, 0, 1}, 0, 0,
-                               false, aggressive_cache);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), w_rms_arg, MM2S, xyr_tile, bd_1, it_channel_1, {0, 0, 0, 0}, {1, 1, 1, D * 2}, {0, 0, 0, 1},
-                               0, 0, false, aggressive_cache);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), w_rope_rms_arg, MM2S, xyr_tile, bd_2, it_channel_0, {0, 0, 0, 0}, {1, 1, 1, DH * 3},
-                               {0, 0, 0, 1}, 1, 0, false, aggressive_cache);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), xy_arg, S2MM, xyr_tile, bd_10, it_channel_1, {0, 0, 0, 0}, {1, 1, 1, D}, {0, 0, 0, 1}, -1,
-                               0, true);
-        // the new K and V rows (kv heads 0-3 on one tile, 4-7 on the other), both halves armed before the weights flow
-        const uint32_t row = (L - 1) * 4 * DH;
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg, S2MM, attn_tiles[0], bd_0, it_channel_0, {0, 0, 0, row + K03},
-                               {1, 1, 1, 4 * DH}, {0, 0, 0, 1}, -1, 0, true);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg, S2MM, attn_tiles[1], bd_0, it_channel_0, {0, 0, 0, row + V03},
-                               {1, 1, 1, 4 * DH}, {0, 0, 0, 1}, -1, 0, true);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg, S2MM, attn_tiles[0], bd_1, it_channel_0, {0, 0, 0, row + K47},
-                               {1, 1, 1, 4 * DH}, {0, 0, 0, 1}, -1, 0, true);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg, S2MM, attn_tiles[1], bd_1, it_channel_0, {0, 0, 0, row + V47},
-                               {1, 1, 1, 4 * DH}, {0, 0, 0, 1}, -1, 0, true);
-        move_weights(seq, lay.k, d.DK);
-        move_weights(seq, lay.v, d.DK);
-        move_weights(seq, lay.q, d.DQ);
-        for (int i = 0; i < 2; i++) {
-            seq->npu_dma_wait(attn_tiles[0], S2MM, it_channel_0);
-            seq->npu_dma_wait(attn_tiles[1], S2MM, it_channel_0);
-        }
-        // the cache rows the attention reads, rounded up to whole chunks
-        const uint32_t moved = (L + L_CHUNK - 1) / L_CHUNK * L_CHUNK * DH * 4;
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg, MM2S, attn_tiles[0], bd_0, it_channel_0, {0, 0, 0, K03}, {1, 1, 1, moved},
-                               {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg, MM2S, attn_tiles[1], bd_0, it_channel_0, {0, 0, 0, K47}, {1, 1, 1, moved},
-                               {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg, MM2S, attn_tiles[0], bd_1, it_channel_1, {0, 0, 0, V03}, {1, 1, 1, moved},
-                               {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), kv_cache_arg, MM2S, attn_tiles[1], bd_1, it_channel_1, {0, 0, 0, V47}, {1, 1, 1, moved},
-                               {0, 0, 0, 1}, -1, 0, false, aggressive_cache);
-        move_weights(seq, lay.o, d.D);
-        move_weights(seq, lay.up, 2 * d.I);
-        move_weights(seq, lay.down, d.D);
-        seq->npu_dma_wait(xyr_tile, S2MM, it_channel_1);
-        seq->cmds2seq();
-    }
-
-    void lm_head(npu_sequence* seq) const {
-        constexpr int y_arg = 0, x_arg = 2, rms_arg = 3;
-        seq->clear_cmds();
-        seq->npu_preemption(0);
-        for (int i = 0; i < 16; i++) seq->rtp_write(proj_tiles[i], proj_addr, 0);
-        seq->rtp_write(rms_tile, rms_addr, 0);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), y_arg, S2MM, IT3, bd_15, it_channel_1, {0, 0, 0, 0}, {1, 1, 1, d.vocab_padded},
-                               {0, 0, 0, 1}, -1, 0, true);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), x_arg, MM2S, xyr_tile, bd_0, it_channel_0, {0, 0, 0, 0}, {1, 1, 1, d.D}, {0, 0, 0, 1}, 0, 0,
-                               false, aggressive_cache);
-        seq->npu_dma_memcpy_nd(sizeof(bf16), rms_arg, MM2S, xyr_tile, bd_1, it_channel_1, {0, 0, 0, 0}, {1, 1, 1, d.D}, {0, 0, 0, 1}, 0,
-                               0, false, aggressive_cache);
-        move_weights(seq, head, d.vocab_padded);
-        seq->npu_dma_wait(IT3, S2MM, it_channel_1);
-        seq->cmds2seq();
-    }
-};
-
 class npu_talker : public talker_part {
 public:
     npu_talker(npu_xclbin_manager* npu, const talker_options& o, const mapped_safetensors& model, const mapped_safetensors& q41,
                const dims& d)
-        : d_(d), lay_(make_layout(d)), seq_(d, lay_, (uint32_t)o.max_length), max_length_(o.max_length), threads_(o.threads) {
+        : d_(d), lay_(make_layout(d, true)), seq_(d, lay_, (uint32_t)o.max_length, rtp_addresses{}), max_length_(o.max_length),
+          threads_(o.threads), mu_(o.npu_mu ? *o.npu_mu : own_mu_) {
         mgr_ = npu->register_xclbin((std::filesystem::path(o.xclbin_dir) / "layer.xclbin").string());
         for (int n = 0; n < 2; ++n) {
             rtp_[n] = mgr_->create_app();
@@ -356,27 +134,7 @@ private:
         host_norms_.resize(L);
         for (uint32_t l = 0; l < L; ++l) {
             const std::string p = "model.layers." + std::to_string(l) + ".";
-            uint8_t* w = proj_[l].data();
-            auto put = [&](const mixed_weight& mw, const std::string& name) {
-                pack_units(w + mw.offset, quantized(p + name, mw.q41), mw.q41, (int)(mw.rows / ROW_BLOCK));
-            };
-            put(lay_.k, "self_attn.k_proj.weight");
-            put(lay_.v, "self_attn.v_proj.weight");
-            put(lay_.q, "self_attn.q_proj.weight");
-            put(lay_.o, "self_attn.o_proj.weight");
-            put(lay_.down, "mlp.down_proj.weight");
-            // up and gate interleaved, 512 rows of each in turn (Q4_1 units carry no padding, so a slice keeps its size)
-            const mapped_tensor& up = quantized(p + "mlp.up_proj.weight", true);
-            const mapped_tensor& gate = quantized(p + "mlp.gate_proj.weight", true);
-            const uint32_t slice = 512, slices = d_.I / slice;
-            const size_t slice_bytes = lay_.up.bytes() / slices;
-            uint8_t* dst = w + lay_.up.offset;
-            for (uint32_t s = 0; s < slices; ++s) {
-                pack_units(dst, row_slice(up, (size_t)s * slice, slice), true, (int)(slice / ROW_BLOCK));
-                dst += slice_bytes;
-                pack_units(dst, row_slice(gate, (size_t)s * slice, slice), true, (int)(slice / ROW_BLOCK));
-                dst += slice_bytes;
-            }
+            pack_layer(proj_[l].data(), lay_, p, quantized);
             proj_[l].sync_to_device();
 
             const uint16_t* in_norm = bf16_vector(p + "input_layernorm.weight", d_.D);
@@ -401,7 +159,7 @@ private:
         std::memcpy((void*)final_rms_.data(), final_norm, d_.D * 2);
         final_rms_.sync_to_device();
         final_norm_ = widen(final_norm, d_.D);
-        pack_units(head_w_.data(), quantized("lm_head.weight", false), false, (int)(d_.vocab_padded / ROW_BLOCK));
+        pack_units(head_w_.data(), quantized("lm_head.weight", false), false, MIX_UNIT, (int)(d_.vocab_padded / ROW_BLOCK));
         head_w_.sync_to_device();
     }
 
@@ -678,7 +436,8 @@ private:
     buffer<u8> head_w_;
     std::vector<norms> host_norms_;
     std::vector<float> final_norm_;
-    std::mutex mu_, mm_mu_;
+    std::mutex own_mu_, mm_mu_;
+    std::mutex& mu_;
     std::unique_ptr<qwen3_asr_prefill_npu> mm_;
     std::vector<std::vector<uint16_t>> k_rows_, v_rows_;
     std::vector<float> kf_, vf_, scores_, rope_cos_, rope_sin_, head_row_;

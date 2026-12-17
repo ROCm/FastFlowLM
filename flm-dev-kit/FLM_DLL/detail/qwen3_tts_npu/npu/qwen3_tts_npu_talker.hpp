@@ -7,6 +7,7 @@
 ///        attention on the host.
 #pragma once
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "../mapped_safetensors.hpp"
@@ -21,6 +22,7 @@ struct talker_options {
     std::string xclbin_dir;   ///< holds layer.xclbin, prefill.xclbin, r2t2.switches
     int max_length = 4096;    ///< KV cache rows (prompt + frames)
     int threads = 1;          ///< host threads of the prefill
+    std::mutex* npu_mu = nullptr;   ///< held around every NPU run; shared with the code predictor (nullptr: its own)
 };
 
 /// nullptr and why when the talker cannot run on this NPU (no layer.xclbin, preemption on)

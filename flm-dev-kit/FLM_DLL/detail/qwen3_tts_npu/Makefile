@@ -80,7 +80,7 @@ OBJ_DIR := $(BUILD_DIR)/obj
 
 SOURCES := qwen3_tts_npu.cpp qwen3_tts_sampler.cpp codec/qwen3_tts_codec.cpp codec/qwen3_tts_conv.cpp \
            cpu/qwen3_tts_cpu_math.cpp cpu/qwen3_tts_cpu_stack.cpp cpu/qwen3_tts_cpu_parts.cpp \
-           npu/qwen3_tts_npu_talker.cpp ../qwen3_asr_npu/prefill/qwen3_asr_prefill_npu.cpp
+           npu/qwen3_tts_npu_talker.cpp npu/qwen3_tts_npu_cp.cpp ../qwen3_asr_npu/prefill/qwen3_asr_prefill_npu.cpp
 OBJECTS := $(patsubst ../%,shared/%,$(SOURCES:%.cpp=%.o))
 OBJECTS := $(OBJECTS:%=$(OBJ_DIR)/%)
 DEPS := $(OBJECTS:.o=.d)

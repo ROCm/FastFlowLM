@@ -6,7 +6,7 @@
 ///        A talker (Qwen3-1.7B shape, one 16-code frame per 80 ms), a code predictor (5 layers, codes 1..15 of a frame)
 ///        and the codec decoder (codes -> waveform). This part of the engine: the package, the talker prompt for every
 ///        mode, the samplers (the reference's processors), the frame loop and, on the host (fp32), the talker, the code
-///        predictor and the codec decoder (NPU parts come next).
+///        predictor and the codec decoder; the talker and the code predictor also on the NPU.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -25,8 +25,8 @@ public:
 
     /// \param model_dir the package folder: config.json, generation_config.json, model.q4nx, speech_tokenizer/
     explicit qwen3_tts_npu(const std::string& model_dir);
-    /// \param npu the NPU (nullptr: host only); \param xclbin_dir the model's xclbin folder (layer.xclbin, prefill.xclbin,
-    /// r2t2.switches)
+    /// \param npu the NPU (nullptr: host only); \param xclbin_dir the model's xclbin folder (layer.xclbin, cp.xclbin,
+    /// prefill.xclbin, r2t2.switches)
     qwen3_tts_npu(const std::string& model_dir, npu_xclbin_manager* npu, const std::string& xclbin_dir);
     ~qwen3_tts_npu();
     qwen3_tts_npu(const qwen3_tts_npu&) = delete;
@@ -140,14 +140,15 @@ public:
     };
     codec_stream make_codec_stream();
 
-    /// host threads of the codec decoder (default: half the logical CPUs; QWEN3_TTS_THREADS overrides)
+    /// host threads of the codec decoder (default: 4 beside the frame loop, else as set_host_threads;
+    /// QWEN3_TTS_THREADS overrides)
     void set_codec_threads(int n);
 
     /// The frame loop: talker prefill over the prompt, then per frame: code 0 from the talker sampler, codes 1..15
     /// from the code predictor, the next talker input from frame_input(). Stops on the end code (that frame is
     /// dropped) or after max_frames frames. The talker and the code predictor are loaded on first use;
-    /// QWEN3_TTS_TALKER (npu | cpu; default npu when the NPU and its xclbins are there) and QWEN3_TTS_CP (cpu only for now) pick
-    /// where each runs.
+    /// QWEN3_TTS_TALKER (npu | cpu; default npu when the NPU and its xclbins are there) and QWEN3_TTS_CP (cpu by default; npu opt-in) pick
+    /// where each runs. The codec stream runs on its own thread beside the frames (QWEN3_TTS_CODEC_THREAD=0: in the loop).
     struct synthesis_options {
         uint64_t seed = 0;
         int max_frames = 0;      ///< 0: generation_config.json's max_new_tokens
@@ -156,6 +157,7 @@ public:
     };
     struct synthesis_times {
         double prefill_ms = 0, talker_ms = 0, cp_ms = 0, sample_ms = 0, codec_ms = 0, first_audio_ms = 0;
+        double codec_wait_ms = 0;   ///< the codec thread's tail after the last frame (codec_ms runs beside the frames)
     };
     struct synthesis {
         int prompt_rows = 0;
@@ -165,7 +167,7 @@ public:
         std::vector<float> samples;  ///< frames x 1920 samples at 24 kHz
         synthesis_times time;        ///< talker_ms / cp_ms / codec_ms are totals over the frames
     };
-    /// on_audio (optional) gets each block of samples as soon as the codec stream makes it
+    /// on_audio (optional) gets each block of samples, on the calling thread, at the first frame after the codec made it
     synthesis synthesize(const request& req, const synthesis_options& options,
                          const std::function<void(const float* samples, size_t count)>& on_audio = nullptr);
 
@@ -176,7 +178,7 @@ public:
 
     /// "talker=host cp=host"
     std::string parts();
-    /// host threads of the talker and the code predictor (default as the codec decoder)
+    /// host threads of the talker, the code predictor and the prompt prefill (default: half the logical CPUs, at most 8)
     void set_host_threads(int n);
 
 private:

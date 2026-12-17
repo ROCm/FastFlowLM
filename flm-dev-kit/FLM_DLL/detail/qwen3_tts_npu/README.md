@@ -17,8 +17,9 @@ the code predictor (5 layers, 1024 wide) gives codes 1..15, and the codec decode
 | talker prompt (CustomVoice voices and instructions, dialect voices, Base x-vector and ICL clones) | host | `qwen3_tts_npu.cpp` (`build_prompt`, `frame_input`) |
 | samplers (repetition penalty, end-code rules, suppressed codes, temperature, top-k, top-p) | host | `qwen3_tts_sampler.cpp` |
 | talker decode (28 layers + codec head) | NPU, `layer.xclbin` (`qwen3_speech_decoding` `QWEN3_TTS_TALKER`, the mixed Q4_1 / Q8_0 layer of Qwen3-ASR with a 3072-row Q8_0 head); the final norm of the hidden row on the host | `npu/` |
-| talker prompt prefill | products on the NPU (`prefill.xclbin`, `dequant_mm_mix_bfp16`, reading the decode weights in place: `qwen3_asr_npu`'s `prefill/` code); attention on the NPU from ~384 rows (`r2t2.switches`, in that context); norms, RoPE, shorter attention on the host; its K/V rows then go into the decode cache | `npu/`, `../qwen3_asr_npu/prefill/` |
-| talker on the host, code predictor (5 layers, 15 heads) | host, fp32 math on the package weights (Q4_1 / Q8_0 dequantized to bf16 once at load) | `qwen3_tts_parts.hpp` (interfaces), `cpu/` |
+| talker prompt prefill | products on the NPU (`prefill.xclbin`, `qwen3_speech_prefill_mm`, reading the decode weights in place: `qwen3_asr_npu`'s `prefill/` code); attention on the NPU from ~384 rows (`r2t2.switches` from `qwen3_speech_switches`, in that context); norms, RoPE, shorter attention on the host; its K/V rows then go into the decode cache | `npu/`, `../qwen3_asr_npu/prefill/` |
+| code predictor (5 layers + 15 heads), opt-in (`QWEN3_TTS_CP=npu`) | NPU, `cp.xclbin` (`qwen3_speech_decoding` `QWEN3_TTS_CP`, the Qwen3-0.6B layer in Q8_0 with a 2048-row head), its own hw_context; the input projection of the talker's hidden row and the sampling on the host | `npu/` |
+| code predictor (default), talker fallback, references | host, fp32 math on the package weights (Q4_1 / Q8_0 dequantized to bf16 once at load) | `qwen3_tts_parts.hpp` (interfaces), `cpu/` |
 | frame loop (`synthesize`), teacher-forced run (`teacher_forced`) | host | `qwen3_tts_npu.cpp` |
 | codec decoder (`speech_tokenizer/model.safetensors`, fp32) | host, AVX-512 + OpenMP | `codec/` |
 
@@ -52,8 +53,28 @@ order per output, so a row gives the same values alone or inside a batch, with a
 - RTP addresses (`npu/qwen3_tts_npu_talker.cpp`, `sequences`): attention L 9216 (qk tiles) and 33792 (kv tiles), proj
   IS_ATTN 49664, rms IS_ATTN 53248: the `QWEN3_TTS_TALKER` build's `rtp_addresses.txt` (the same as `QWEN3_ASR_1_7B_MIX`).
 - Context: `QWEN3_TTS_CONTEXT` rows (default 4096, rounded up to a power of two), prompt + frames.
+- The decode layout, block packing and instruction streams are shared with the code predictor
+  (`npu/qwen3_tts_npu_decode.hpp`); the talker's build uses the mixed units, the code predictor's plain Q8_0 blocks.
+
+## Code predictor on the NPU (`QWEN3_TTS_CP=npu`)
+
+- Weights: every projection and the 15 heads are Q8_0 as packaged (`model.q4nx`), packed into the decode layer's 8704-byte
+  blocks in the same order (K|V|Q as one band, o, up|gate, down) and 2-row-block interleave as the talker.
+- Positions 0..15 of a frame are fixed, so the 16 RTP / layer apps, their rope rows and the 15 runlists are built once
+  at load and reused every frame (no instruction stream is made per frame). Submission 0 = position 0 (the projected
+  talker row) + position 1 (code 0's input row) + head 0; submission g = position g + 1 + head g. Between submissions
+  the host reads 2048 logits, draws the code and writes the next input row.
+- The cache holds 16 rows and is zeroed at the start of each frame: the attention reads whole 16-row chunks, so rows
+  not written yet must not hold the last frame's values (else a frame's bits would depend on the one before).
+- RTP addresses (`QWEN3_TTS_CP` build): attention L 9216 / 33792, proj IS_ATTN 49664, rms IS_ATTN 51200.
+- The talker and the code predictor share one mutex (the engine's), held around each part's NPU runs.
 
 ## Codec decoder
+
+`synthesize()` pushes the frames to the codec stream on a worker thread (`codec_worker`), so the decoder runs while the
+NPU makes the next frames; the frame loop takes the samples back in order and calls `on_audio` on its own thread. The
+samples are the same bits as pushing in the loop (`QWEN3_TTS_CODEC_THREAD=0`).
+
 
 Activations are `[channel][time]` rows. Every conv is causal, so a conv reads the columns just before its chunk: the
 stream keeps them per conv (`(k - 1) x dilation` columns, one for a transposed conv), and the transformer keeps its last
@@ -71,8 +92,11 @@ angles stay small on long streams. Pushing frames in any chunk size gives the sa
 ## Debug switches
 
 `QWEN3_TTS_THREADS=n` sets the host threads (codec decoder, host talker and code predictor; default: half of the
-logical CPUs). `QWEN3_TTS_TALKER=npu|cpu` picks where the talker runs (default: the NPU when the engine got an NPU and
-`layer.xclbin`, else the host); `QWEN3_TTS_CP=cpu` (the only choice for now). `QWEN3_TTS_CPU_PREFILL=1` runs the talker
+logical CPUs, at most 8 (the host parts are memory-bound; more threads only slow the codec beside them), and 4 for
+the codec decoder on its worker thread). `QWEN3_TTS_TALKER=npu|cpu` picks where the talker runs (default: the NPU when the engine got an NPU and
+`layer.xclbin`, else the host); `QWEN3_TTS_CP=npu` runs the code predictor on the NPU (`cp.xclbin`; the host is the default
+until the NPU one's teacher-forced distance to the fp32 reference matches the host's). `QWEN3_TTS_CODEC_THREAD=0` runs the codec stream inside the
+frame loop. `QWEN3_TTS_CPU_PREFILL=1` runs the talker
 prompt as decode steps; `QWEN3_TTS_CPU_ATTENTION=1` keeps its attention on the host. `QWEN3_TTS_PROF=1` prints the
 milliseconds of each codec stage per step and the split of the talker prefill.
 

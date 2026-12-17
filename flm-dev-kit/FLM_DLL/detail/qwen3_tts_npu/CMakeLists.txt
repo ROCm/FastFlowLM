@@ -65,6 +65,7 @@ set(SOURCES
     cpu/qwen3_tts_cpu_stack.cpp
     cpu/qwen3_tts_cpu_parts.cpp
     npu/qwen3_tts_npu_talker.cpp
+    npu/qwen3_tts_npu_cp.cpp
     ../qwen3_asr_npu/prefill/qwen3_asr_prefill_npu.cpp
 )
 
