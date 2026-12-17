@@ -96,6 +96,10 @@ struct bonsai_pf_apps {
     /// @brief the overlapped prefill: one matmul app set per row part, and the rows each was built for
     std::array<std::array<npu_app, MM_KINDS>, MAX_PARTS> part_mm;
     std::array<int, MAX_PARTS> part_rows = {-1, -1, -1, -1};
+    /// @brief ... and one attention app per row part (its query rows only), with its start row and padded rows
+    std::array<npu_app, MAX_PARTS> part_attn;
+    std::array<int, MAX_PARTS> part_attn_begin = {-1, -1, -1, -1};
+    std::array<int, MAX_PARTS> part_attn_rows = {-1, -1, -1, -1};
     npu_app attn;
     int attn_begin = -1;
     int attn_rows = -1;
@@ -127,6 +131,8 @@ struct bonsai_prefill_state {
     struct part_bos {
         buffer<u8> x;
         buffer<bf16> y;
+        buffer<u8> q_tiles;
+        buffer<bf16> o;
     };
     std::vector<part_bos> parts;
     /// @brief rows one part holds (a multiple of 512)

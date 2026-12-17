@@ -104,9 +104,10 @@ struct bonsai_npu::Impl {
     void _pf_open(bool overlay);
     void _pf_probe_overlay();
     void _pf_build_mm(std::array<npu_app, bonsai_pf_apps::MM_KINDS>& apps, bool overlay, int rows);
+    void _pf_build_attn_app(npu_app& app, bool overlay, int begin, int rows);
     void _pf_build_attn(bonsai_pf_apps& a, bool overlay, int L, int L0);
     void _pf_build(bonsai_pf_apps& a, bool overlay, int L, int L0);
-    void _pf_build_parts(bonsai_pf_apps& a, bool overlay, const int* rows, int np);
+    void _pf_build_parts(bonsai_pf_apps& a, bool overlay, const int* begin, int np, int L0, bool attn);
     void _pf_piece(int L, int L0);
     void _pf_piece_overlap(int L, int L0, int np);
     buffer<bf16> get_logits(const bf16* hidden);

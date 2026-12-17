@@ -18,7 +18,8 @@ Engine for Bonsai-8B: the Qwen3-8B shape with every linear weight, the embedding
 - Overlap (default with XRT, `BONSAI_PF_OVERLAP=0` turns it off; off by default in the HRX build): a piece of
   1024+ rows is split into `BONSAI_PF_PARTS` (default 2) row parts at 512-row edges, each with its own matmul
   input / output BOs. One run is on the array at a time; while a matmul runs on one part, the host prepares the
-  next part's input. Same output as the serial path, byte for byte.
+  next part's input. When the piece starts on a 128-row edge the attention also runs per part (its query
+  rows only). Same output as the serial path, byte for byte.
 - Every Q1_0 scale must be a bf16 number (the prefill matmul's default build); load refuses others.
 - Environment: `BONSAI_HOST=1` runs everything on the host (no xclbin is loaded); `BONSAI_PREFILL=host`
   only the prefill (`bonsai_host.hpp`, pieces of 512); `BONSAI_PREFILL_ATTN=host` only the prefill
