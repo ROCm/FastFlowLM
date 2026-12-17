@@ -987,6 +987,8 @@ ENGINES = {
     ("cohere_asr",):                         ("cohere-transcribe2",),
     # Parakeet-TDT: its engine and its server frontend (src/common/parakeet_tdt).
     ("parakeet_tdt",):                       ("parakeet-tdt-v2", "parakeet-tdt-v3"),
+    # Qwen3-TTS engine: built, no catalog family yet (added with its server frontend).
+    ("qwen3_tts",):                          (),
     # A frontend with no engine library: its families run on oga-hipep alone.
     ("template_chat",):                      ("laguna", "nemotron-h", "step3.5"),
     # Built but registered for no catalog family.
