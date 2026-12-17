@@ -19,6 +19,27 @@ static bool bonsai_env_flag(const char* name, bool fallback) {
     return v ? std::atoi(v) != 0 : fallback;
 }
 
+static int bonsai_env_threads(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return 0;
+    const int n = std::atoi(v);
+    return n > 0 ? n : 0;
+}
+
+static int bonsai_pick_host_threads() {
+    const int forced = bonsai_env_threads("BONSAI_HOST_THREADS");
+    if (forced > 0) return forced;
+    const int omp_max = omp_get_max_threads();
+    if (bonsai_env_threads("OMP_NUM_THREADS") > 0) return omp_max;
+    const int half = omp_max / 2;
+    return half > 1 ? half : 1;
+}
+
+int bonsai::host_threads() {
+    static const int n = bonsai_pick_host_threads();
+    return n;
+}
+
 static double us_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count();
 }
@@ -475,7 +496,7 @@ void bonsai_npu::Impl::_update_bfp16_layer(uint32_t layer_idx, int first, int ta
         invalidate_bytes(cache, (v_quad[col] + (size_t)first * CHUNK_KEYS * row) * sizeof(bf16), rows_bytes);
     }
     const int64_t jobs = (int64_t)(target - first) * 2 * heads;
-    #pragma omp parallel for schedule(static) if (jobs > 64)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static) if (jobs > 64)
     for (int64_t j = 0; j < jobs; j++) {
         const int c = first + (int)(j / (2 * heads));
         const int col = (int)(j / heads % 2);

@@ -44,7 +44,7 @@ inline float bf(const bf16& v) { return static_cast<float>(v); }
 /// @brief dst[i] = bf16(a[i] + b[i]); n % 16 == 0
 inline void residual_add(bf16* dst, const bf16* a, const bf16* b, size_t n) {
     const int64_t blocks = (int64_t)(n / 16);
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int64_t i = 0; i < blocks; i++) {
         store_bf16x16(dst + i * 16, _mm512_add_ps(load_bf16x16(a + i * 16), load_bf16x16(b + i * 16)));
     }
@@ -67,7 +67,7 @@ inline void rms_norm_row(bf16* y, const bf16* x, const bf16* w, int n, float eps
 }
 
 inline void rms_norm(bf16* y, const bf16* x, const bf16* w, int D, int L, float eps) {
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int l = 0; l < L; l++) {
         rms_norm_row(y + (size_t)l * D, x + (size_t)l * D, w, D, eps);
     }
@@ -91,7 +91,7 @@ inline void norm_rope_head(bf16* h, const bf16* norm_w, const bf16* cs, const bf
 /// @brief SwiGLU on the interleaved up|gate output: hid = bf16(bf16(silu(gate)) * up)
 inline void glu(bf16* hid, const bf16* upgate, int L, int I, int slab) {
     const int64_t total = (int64_t)L * I;
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int64_t t = 0; t < total; t += 16) {
         const int64_t l = t / I;
         const int j = (int)(t % I);
@@ -227,12 +227,12 @@ inline void q1_matmul(bf16* y, size_t y_stride, const u8* w, const bf16* x, int 
     if (xf.size() < (size_t)L * K) xf.resize((size_t)L * K);
     float* xp = xf.data();
     const int64_t n16 = (int64_t)L * K / 16;
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int64_t i = 0; i < n16; i++) {
         _mm512_storeu_ps(xp + i * 16, load_bf16x16(x + i * 16));
     }
     const int bands = N / bonsai::Q1_ROWS;
-    #pragma omp parallel for schedule(dynamic, 1)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(dynamic, 1)
     for (int b = 0; b < bands; b++) {
         q1_band(y, y_stride, w, xp, L, K, b);
     }
@@ -247,7 +247,7 @@ inline void attention(bf16* out, size_t o_stride, const bf16* q, size_t q_stride
                       size_t kv_stride, float scale) {
     const int groups = num_heads / num_kv_heads;
     const int64_t total = (int64_t)L * num_heads;
-    #pragma omp parallel for schedule(dynamic, 4)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(dynamic, 4)
     for (int64_t t = 0; t < total; t++) {
         const int l = (int)(t / num_heads);
         const int h = (int)(t % num_heads);

@@ -33,6 +33,9 @@ Engine for Bonsai-8B: the Qwen3-8B shape with every linear weight, the embedding
   `BONSAI_PF_CHECK=1` checks every prefill stage against a host reference (slow). Tests only:
   `BONSAI_PF_REPEAT=N` runs every prefill run N times; `BONSAI_PF_TEST_GAP_MS=ms` sleeps before the qkv run of
   layer `BONSAI_PF_TEST_GAP_LAYER` (default 1) and before the attention of the next layer.
+- Host threads: every Bonsai omp loop runs `bonsai::host_threads()` threads: `BONSAI_HOST_THREADS` if set, else
+  `OMP_NUM_THREADS` if set, else half the logical CPUs. With one thread per SMT thread, one thread that loses
+  its CPU to another process stalls each loop (TTFT at 2048 went from ~1.2 s to 2-6 s).
 
 Files
 

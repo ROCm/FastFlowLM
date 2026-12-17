@@ -40,7 +40,7 @@ float inv_rms_row(const bf16* x, int n, float eps) {
 
 /// @brief 1 / rms of rows [0, L) (a named function: MSVC rejects some omp loops inside lambdas)
 void inv_rms_rows(float* out, const bf16* x, int L, int n, float eps) {
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int l = 0; l < L; l++) out[l] = inv_rms_row(x + (size_t)l * n, n, eps);
 }
 
@@ -65,7 +65,7 @@ void qkv_rows(bf16* qkv, const bf16* y, const bf16* rope_tab, const bf16* norms,
               int DH, int kv_heads, int heads, float eps) {
     const int per_row = heads + kv_heads;
     const int64_t jobs = (int64_t)(r1 - r0) * per_row;
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int64_t j = 0; j < jobs; j++) {
         const int l = r0 + (int)(j / per_row);
         const int h = (int)(j % per_row);
@@ -86,7 +86,7 @@ void qkv_rows(bf16* qkv, const bf16* y, const bf16* rope_tab, const bf16* norms,
 
 /// @brief rows [r0, r1) of one cache quadrant (dst = the piece's first row there) from the q | k | v rows
 void copy_kv_rows(bf16* dst, const bf16* qkv, size_t src_off, size_t row, int QKV, int r0, int r1) {
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int l = r0; l < r1; l++) {
         std::memcpy(static_cast<void*>(dst + (size_t)l * row), qkv + (size_t)l * QKV + src_off, row * sizeof(bf16));
     }
@@ -98,7 +98,7 @@ void pack_q_groups(u8* q_tiles, const bf16* qkv, int g0, int g1, int g_base, int
                    size_t q_off, int DH, float q_scale) {
     const int ng = g1 - g0;
     const int64_t jobs = (int64_t)heads * ng;
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int64_t j = 0; j < jobs; j++) {
         const int h = (int)(j / ng);
         const int gq = g0 + (int)(j % ng);
@@ -298,7 +298,7 @@ buffer<bf16> bonsai_npu::Impl::_prefill_npu(std::vector<int>& ids) {
                 throw std::runtime_error("bonsai_npu: token id " + std::to_string(id) + " is out of range");
             }
         }
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
         for (int l = 0; l < L; l++) embed(ids[start + l], pf->hidden.data() + (size_t)l * desc.D);
         prof.us[bonsai_prefill_profile::EMBED] += us_since(t);
         const int np = overlap ? std::min(pf_parts, (L + 511) / 512) : 1;
@@ -415,7 +415,7 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
     };
     auto sync_y = [&](size_t elems) { bonsai_bfp16::invalidate_bytes(pf->y, 0, elems * sizeof(bf16)); };
 
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int l = 0; l < L; l++) {
         bf16* cs = pf->rope_tab.data() + (size_t)l * DH;
         d.rope_row(L0 + l, cs, cs + DH / 2);
@@ -752,7 +752,7 @@ void bonsai_npu::Impl::_pf_piece_overlap(int L, int L0, int np) {
         tick(stage);
     };
 
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int l = 0; l < L; l++) {
         bf16* cs = pf->rope_tab.data() + (size_t)l * DH;
         d.rope_row(L0 + l, cs, cs + DH / 2);

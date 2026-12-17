@@ -33,7 +33,7 @@ inline void pack_x_tiles(u8* dst, int covered, int m, int Din, int L, Fill fill)
     const int chunks = Din / X_CHUNK;
     const int groups_per_region = m / 16;
     const int64_t jobs = (int64_t)(covered / 16) * chunks;
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
     for (int64_t j = 0; j < jobs; j++) {
         const int g = (int)(j / chunks);
         const int c = (int)(j % chunks);

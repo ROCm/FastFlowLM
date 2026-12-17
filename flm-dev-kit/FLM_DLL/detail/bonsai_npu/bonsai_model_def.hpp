@@ -80,12 +80,16 @@ inline bool scale_ok(uint16_t h) {
     return exp != 0 && exp != 0x1F && (h & 0x7) == 0;
 }
 
+/// @brief threads for every Bonsai host omp loop: BONSAI_HOST_THREADS if set, else OMP_NUM_THREADS's value
+///        if set, else half of omp_get_max_threads() (bonsai_npu.cpp)
+int host_threads();
+
 /// @brief scales that fail scale_ok, counted over @p count records of @p stride bytes, each
 ///        starting with @p per_record fp16 scales; @p first = the first bad record, or -1
 inline size_t count_bad_scales(const u8* data, size_t count, size_t stride, size_t per_record, int64_t& first) {
     size_t bad = 0;
     int64_t first_bad = -1;
-    #pragma omp parallel for schedule(static) reduction(+ : bad)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static) reduction(+ : bad)
     for (int64_t r = 0; r < (int64_t)count; r++) {
         const u8* rec = data + (size_t)r * stride;
         size_t here = 0;
@@ -110,7 +114,7 @@ inline size_t count_bad_block_scales(const u8* data, size_t rows, size_t cols, s
     const int64_t blocks = (int64_t)(rows / Q1_ROWS * col_blocks);
     size_t bad = 0;
     int64_t first_bad = -1;
-    #pragma omp parallel for schedule(static) reduction(+ : bad)
+    #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static) reduction(+ : bad)
     for (int64_t b = 0; b < blocks; b++) {
         const size_t within = (size_t)b % (2 * col_blocks);
         const size_t band = (size_t)b / (2 * col_blocks) * 2 + within % 2;

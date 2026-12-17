@@ -74,7 +74,7 @@ struct bonsai_host_graph {
         }
         const int heads = (int)(d.num_kv_heads + d.num_heads);
         const int64_t total = (int64_t)L * heads;
-        #pragma omp parallel for schedule(static)
+        #pragma omp parallel for num_threads(bonsai::host_threads()) schedule(static)
         for (int64_t t = 0; t < total; t++) {
             const int l = (int)(t / heads);
             const int h = (int)(t % heads);
