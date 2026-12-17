@@ -32,6 +32,7 @@ void attn_qk(
     int* L
 )
 {
+    KERNEL_SET_ROUNDING(KERNEL_RNE_ID_ATTN_QK);
     AIE_PERSIST_ZERO static bool is_ql_ping = false;
     AIE_PERSIST_ZERO static bool is_ksc_ping = false;
     alignas(aie::vector_decl_align) static  bf16 m[16] = {};
@@ -92,14 +93,17 @@ inline aie::vector<bf16, 16> update(bf16* m, float* c, aie::vector<bf16, 16>& ou
     aie::vector<bf16, 16> max_value = aie::broadcast<bf16, 16>(max_clamp);
 
     aie::vector<bf16, 16> Vec = aie::clamp(Vecsub, min_value, max_value);
-    aie::accum<accfloat, 16> Outvec = getExpBf16(Vec);
-    Vec = Outvec.template to_vector<bf16>(0);
-    Vec = aie::select((bf16)0, Vec, mask);
-
     bf16 correct = aie::sub((bf16) *m, vmax);
     aie::vector<bf16, 16> correct_vec = aie::broadcast<bf16, 16>(correct);
     correct_vec = aie::clamp(correct_vec, min_value, max_value);
+
+    aie::set_rounding(aie::rounding_mode::floor);
+    aie::accum<accfloat, 16> Outvec = getExpBf16(Vec);
     aie::accum<accfloat, 16> correct_acc = getExpBf16(correct_vec);
+    KERNEL_SET_ROUNDING(KERNEL_RNE_ID_ATTN_QK);
+
+    Vec = Outvec.template to_vector<bf16>(0);
+    Vec = aie::select((bf16)0, Vec, mask);
     aie::vector<float, 16> correct_float = correct_acc.template to_vector<float>();
 
     *m = (float)vmax;

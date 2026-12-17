@@ -38,6 +38,7 @@ void glu(
     const bf16 * x_pong
 )
 {
+    KERNEL_SET_ROUNDING(KERNEL_RNE_ID_GLU);
     _lock_acquire(x_cons_lock);
     _lock_acquire(y_prod_lock);
 

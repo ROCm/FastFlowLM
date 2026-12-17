@@ -200,6 +200,7 @@ void rms_residual(
     bf16 *restrict x_buf,
     int* IS_ATTN
 ){
+    KERNEL_SET_ROUNDING(KERNEL_RNE_ID_RMS_RESIDUAL);
     // _lock_acquire(rtp_available_lock);
     _lock_acquire(x_cons_lock);
     _lock_release(x_cons_lock);

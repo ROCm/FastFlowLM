@@ -35,6 +35,7 @@ void attn_kv(
     int* L
 )
 {
+    KERNEL_SET_ROUNDING(KERNEL_RNE_ID_ATTN_KV);
     alignas(aie::vector_decl_align) static y_acc_dtype y[8 * DH] = {};
     alignas(aie::vector_decl_align) static bf16 y_bf16[8 * DH] = {};
     alignas(aie::vector_decl_align) static float l[16] = {};

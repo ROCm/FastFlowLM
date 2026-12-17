@@ -2,6 +2,30 @@
   Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 -->
 
+# Qwen3 speech decoding layer (a copy of `generic_decoding_layer`)
+
+## 0. Why this copy exists
+
+This folder is a copy of `generic_decoding_layer`. Only the Qwen3 speech models build it (`QWEN3_TTS_TALKER`, the
+Qwen3-TTS talker; Qwen3-ASR later). `generic_decoding_layer` is shared by many shipped models and stays as it is. The
+copy differs in one thing: **how fp32 results are rounded to bf16**.
+
+- Every fp32 → bf16 store on an AIE core uses the core's rounding mode. After a reset that mode is floor (toward −∞),
+  and `generic_decoding_layer` never sets it. So every stored value (projections, RMSNorm and residual adds, GLU,
+  RoPE, attention) lands about half a bf16 step low. That is a bias, not noise: the residual stream is rounded again
+  twice per layer, and the bias adds up over the layers.
+- Here every kernel sets its mode when it starts (`KERNEL_SET_ROUNDING`, `kernels/typedef.hpp`): round to nearest
+  even. Setting it at the start also keeps out a mode that another design left on the core.
+- The lookup tables keep floor. The attention's exp (`getExpBf16`, called in `attn_qk.cc`) and the GLU's SiLU / GELU
+  (`getActivationBf16`, `kernels/lut_based_ops.h`) compute their table index through the rounding mode, and the tables
+  are built for floor. Those calls run under floor; their bf16 result is rounded in the kernel's own mode again.
+- `KERNEL_RNE_MASK` (Makefile; default 63 = all) picks the mode per kernel, for A/B checks only: bit 0 `rms_residual`,
+  1 `proj_main`, 2 `glu`, 3 `rope` (and `rope_hunyuan`, `rope_phi4`), 4 `attn_qk`, 5 `attn_kv`; a clear bit = floor.
+- Everything else (layout, RTP addresses, host protocol) is the same as `generic_decoding_layer`, and the rest of this
+  guide is its guide. A fix there should be copied here by hand.
+
+---
+
 # Generic Decoding Layer — Overlay Guide
 
 A single AIE overlay (`layer.xclbin`) that executes **one full transformer decoder
@@ -22,7 +46,7 @@ in `FLM_DLL/`.
 ## 1. Repository layout
 
 ```
-generic_decoding_layer/
+qwen3_speech_decoding/
 ├── Makefile              # top level; MODEL_TYPE selects the build
 ├── makefiles/
 │   ├── common.mk         # tool paths + compiler flag sets

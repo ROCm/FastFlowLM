@@ -322,6 +322,7 @@ void proj_main(
     int send_x_output
 )
 {
+    KERNEL_SET_ROUNDING(KERNEL_RNE_ID_PROJ);
     float*    y_acc            = y_acc_buf;
     bfloat16* b_col_reduce_add = b_col_reduce_add_buf;
 

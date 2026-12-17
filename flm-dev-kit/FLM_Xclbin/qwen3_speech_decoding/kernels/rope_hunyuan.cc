@@ -162,6 +162,7 @@ void rope_hunyuan(
     bf16* restrict rope_w
 )
 {
+    KERNEL_SET_ROUNDING(KERNEL_RNE_ID_ROPE);
     constexpr int qkv_prod_lock = 0;
     constexpr int qkv_cons_lock = 1;
     constexpr int q_prod_lock = 2;

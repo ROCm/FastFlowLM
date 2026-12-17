@@ -498,7 +498,10 @@ __attribute__((always_inline)) v16bfloat16 getActivationBf16(v16bfloat16 vInput)
   
     aie::linear_approx<bfloat16, lut_type> lin_aprox(test_lut, step_bits, bias, shift_offset);
   
-    aie::vector<bfloat16, 16> output = lin_aprox.compute(input).to_vector<bfloat16>();
+    aie::set_rounding(aie::rounding_mode::floor);
+    auto activation = lin_aprox.compute(input);
+    KERNEL_SET_ROUNDING(KERNEL_RNE_ID_GLU);
+    aie::vector<bfloat16, 16> output = activation.template to_vector<bfloat16>();
   
     return (v16bfloat16)output;
 }

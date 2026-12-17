@@ -19,6 +19,11 @@ HOME_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
 FLM_VECTOR_BITS ?= 256
 
 KERNEL_ARGS := -DMODEL_TYPE=${MODEL_TYPE} -DFLM_VECTOR_BITS=${FLM_VECTOR_BITS}
+
+# Per-kernel rounding of fp32 -> bf16 stores (kernels/typedef.hpp): bit set = nearest even, clear = floor.
+# 63 = every kernel nearest even (README.md, section 0). Other values are for A/B checks only.
+KERNEL_RNE_MASK ?= 63
+KERNEL_ARGS += -DKERNEL_RNE_MASK=${KERNEL_RNE_MASK}
 IRON_ARGS := ${MODEL_TYPE}
 
 # Kernel makefile
