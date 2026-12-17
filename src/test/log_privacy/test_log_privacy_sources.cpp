@@ -78,9 +78,19 @@ void TestNoInsecureCurlOptions() {
         if (insecure) std::printf("  TLS verification turned off in %s\n", entry.path().string().c_str());
         CHECK(!insecure);
     }
-    // every transfer in download_model.cpp sets its TLS options through apply_tls
+    // every transfer in download_model.cpp sets its TLS options through apply_tls: with what the switch
+    // gives, or verified whatever it says. That is http_get alone, which reads the hashes downloads are
+    // checked against; the other verified call is apply_huggingface_auth's, which opens no handle.
     const std::string dl = read(kSrc / "pull" / "download_model.cpp");
-    CHECK(count(dl, "curl_easy_init()") == count(dl, "apply_tls(curl, tls_settings());"));
+    const size_t always_verified = count(dl, "apply_tls(curl, verified_tls_settings());");
+    CHECK(always_verified == 2);
+    CHECK(count(dl, "curl_easy_init()") == count(dl, "apply_tls(curl, tls_settings());") + always_verified - 1);
+    // and http_get sets nothing else: under the switch, apply_tls(curl, tls_settings()) prints a warning
+    const size_t get = dl.find("HttpResponse http_get(");
+    CHECK(get != std::string::npos);
+    const std::string body = get == std::string::npos ? std::string() : dl.substr(get, dl.find("\n}", get) - get);
+    CHECK(count(body, "apply_tls(curl, verified_tls_settings());") == 1);
+    CHECK(count(body, "tls_settings()") == 1);
     // apply_tls also points libcurl at a CA bundle that exists when its compiled-in one does not (#1288),
     // and so does the update check, which opens its own handle
     const std::string call = "curl_ca_bundle(curl_version_info(CURLVERSION_NOW), CURLVERSION_SEVENTH)";

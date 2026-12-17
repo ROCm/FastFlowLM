@@ -16,11 +16,14 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <gnu/libc-version.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <set>
@@ -56,6 +59,9 @@ const HipEpRuntimeRelease& BuiltInRelease() {
         1529625975ULL,
         "d72f91190b0dc624205a7a2e1e1fb2889a428faf4de365b1911605e4852ca80e",
         std::nullopt,
+        // glibc of ubuntu-latest (Ubuntu 26.04), the host that builds the pinned archive.
+        // Lower this in the same change that pins a zip built on an older distribution.
+        "2.43",
     };
     return release;
 }
@@ -74,6 +80,7 @@ struct Hooks {
     std::function<void(const std::filesystem::path&, const std::filesystem::path&)> extract_archive;
     std::function<std::filesystem::space_info(const std::filesystem::path&)> space;
     std::function<void(std::string_view)> log;
+    std::function<std::string()> glibc_version;
     std::chrono::milliseconds lock_wait;
     std::chrono::milliseconds lock_poll;
 };
@@ -93,6 +100,8 @@ Hooks ResolveHooks(const HipEpInstallHooks& hooks) {
                                        return info;
                                    };
     resolved.log = hooks.log ? hooks.log : [](std::string_view text) { header_print("FLM", text); };
+    resolved.glibc_version =
+        hooks.glibc_version ? hooks.glibc_version : [] { return std::string(::gnu_get_libc_version()); };
     resolved.lock_wait = hooks.lock_wait;
     resolved.lock_poll = hooks.lock_poll;
     return resolved;
@@ -498,8 +507,54 @@ void RemoveBrokenManagedTarget(const ManagedPaths& paths, const Hooks& hooks) {
     RemoveTree(paths.final_dir);
 }
 
+/// \brief major.minor of a glibc version string. A trailing suffix ("2.43.1", "2.43-0ubuntu2") is ignored.
+std::optional<std::pair<int, int>> ParseGlibc(std::string_view text) {
+    const auto dot = text.find('.');
+    if (dot == std::string_view::npos || dot == 0) return std::nullopt;
+    int major = 0;
+    const char* const begin = text.data();
+    const auto [major_end, major_error] = std::from_chars(begin, begin + dot, major);
+    if (major_error != std::errc{} || major_end != begin + dot || major < 0) return std::nullopt;
+    const char* const minor_begin = begin + dot + 1;
+    const char* const end = begin + text.size();
+    if (minor_begin == end) return std::nullopt;
+    int minor = 0;
+    const auto [minor_end, minor_error] = std::from_chars(minor_begin, end, minor);
+    if (minor_error != std::errc{} || minor_end == minor_begin || minor < 0) return std::nullopt;
+    return std::pair{major, minor};
+}
+
+bool GlibcSatisfies(std::string_view host, std::string_view required) {
+    const auto host_version = ParseGlibc(host);
+    const auto required_version = ParseGlibc(required);
+    if (!host_version || !required_version) return false;
+    if (host_version->first != required_version->first) return host_version->first > required_version->first;
+    return host_version->second >= required_version->second;
+}
+
+/// \brief the host glibc is older than the archive needs. Its own type, so EnsureWith does not add
+///        "unzip the archive yourself": that archive will not load on this host either.
+class HostGlibcTooOld : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+/// \brief refuse the auto-install before any directory is created or any byte is downloaded
+void EnsureGlibc(const Hooks& hooks) {
+    if (!hooks.release.minimum_glibc || hooks.release.minimum_glibc->empty()) return;
+    const std::string host = hooks.glibc_version();
+    const std::string& required = *hooks.release.minimum_glibc;
+    if (GlibcSatisfies(host, required)) return;
+    throw HostGlibcTooOld("this hip-ep package needs glibc " + required +
+                          " or newer; this host reports glibc '" + host +
+                          "'. The automatic install on Linux supports Ubuntu 26.04 or later. On an older system, "
+                          "such as Ubuntu 24.04, Ubuntu 25.10 or Debian 13, set HIPEP_PKG_ROOT to a hip-ep package "
+                          "built for this host. The download was not started");
+}
+
 Package InstallManagedPackage(const PackageEnvironment& environment, const Hooks& hooks,
                               std::optional<FileVersion> minimum_ep_version) {
+    EnsureGlibc(hooks);
     const ManagedPaths paths = BuildPaths(environment, hooks.release);
     EnsureDirectories(paths.installer_root, "installer root");
     EnsureNotSymlinkIfExists(paths.package_root, "managed hip-ep root");
@@ -668,6 +723,9 @@ Package EnsureWith(const PackageEnvironment& environment, const Hooks& hooks,
     if (auto package = FirstUsablePackage(search, model_minimum)) return *package;
     try {
         return InstallManagedPackage(environment, hooks, model_minimum);
+    } catch (const HostGlibcTooOld& error) {
+        throw std::runtime_error(std::string("no usable hip-ep package, and installing hip-ep ") +
+                                 hooks.release.version + " failed: " + error.what());
     } catch (const std::runtime_error& error) {
         throw std::runtime_error(std::string("no usable hip-ep package, and installing hip-ep ") +
                                  hooks.release.version + " failed: " + error.what() +
@@ -737,6 +795,11 @@ HipEpUsageLock AcquireHipEpUsageLockForTest(const std::filesystem::path& package
 
 HipEpUsageLock AcquireHipEpUsageLock(const std::filesystem::path& package_bin) {
     return AcquireHipEpUsageLockForTest(package_bin, {});
+}
+
+std::string BuiltInHipEpVersion() {
+    const HipEpRuntimeRelease& release = BuiltInRelease();
+    return release.minimum_ep_version ? VersionText(*release.minimum_ep_version) : release.version;
 }
 
 Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<FileVersion> model_minimum) {

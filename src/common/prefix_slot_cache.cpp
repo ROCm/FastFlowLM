@@ -3,7 +3,10 @@
 #include "prefix_slot_cache.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <utility>
 
@@ -433,4 +436,290 @@ void PrefixSlotCache::save(const std::vector<int>& tokens, const std::vector<uin
                  << kv_from << ", " << (new_cost >> 20) << " MiB)");
     report_.saved.push_back({slot.id, boundary, static_cast<int>(tokens.size()), kv_from, new_cost});
     slots_table_.push_back(std::move(slot));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// spill files: the slots of an unloaded model on disk (serve --kv-spill-dir)
+//
+//   "FLMKVSP1", u32 format, identity, engine shape, u32 slots, then per slot:
+//   u8 boundary, u64 last_used, tokens, image hashes, i32 kv_from, u64 n, n bytes of state_save, u64 hash of those bytes
+//
+// Values are in the host's byte order: a file is read back by the same server on the same machine.
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+constexpr char kSpillMagic[8] = {'F', 'L', 'M', 'K', 'V', 'S', 'P', '1'};
+constexpr uint32_t kSpillFormat = 1;
+/// a damaged length field must not make restore() allocate more than this for the tokens or image hashes of one slot
+constexpr uint64_t kSpillMaxArray = uint64_t(1) << 26;
+
+std::filesystem::path utf8_path(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); }
+
+/// \brief prefix_hash_bytes over a stream that comes in pieces of any size: the same bytes hash the same however they
+///        were split (the engine's reads need not mirror its writes)
+class stream_hash {
+public:
+    void add(const void* data, size_t bytes) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        while (bytes > 0 && fill_ > 0) {
+            tail_[fill_++] = *p++;
+            bytes--;
+            if (fill_ == 8) { h_ = prefix_hash_bytes(tail_, 8, h_); fill_ = 0; }
+        }
+        const size_t whole = bytes / 8 * 8;  // full words straight from the caller's buffer
+        h_ = prefix_hash_bytes(p, whole, h_);
+        for (size_t i = whole; i < bytes; i++) tail_[fill_++] = p[i];
+    }
+    uint64_t done() const { return prefix_hash_bytes(tail_, fill_, h_); }
+
+private:
+    uint64_t h_ = 0xcbf29ce484222325ull;
+    uint8_t tail_[8] = {};
+    size_t fill_ = 0;
+};
+
+/// the flm_state_write_fn context of spill(): the file, and the hash and size of what the engine wrote
+struct spill_sink {
+    std::ofstream* out;
+    stream_hash hash;
+    uint64_t bytes = 0;
+};
+int spill_write(void* ctx, const void* data, size_t bytes) {
+    auto* sink = static_cast<spill_sink*>(ctx);
+    sink->hash.add(data, bytes);
+    sink->bytes += bytes;
+    sink->out->write(static_cast<const char*>(data), static_cast<std::streamsize>(bytes));
+    return *sink->out ? 0 : -1;
+}
+
+/// the flm_state_read_fn context of restore(): one slot's bytes, read from the file and checked before the engine sees them
+struct spill_source {
+    const char* data;
+    size_t left;
+};
+int spill_read(void* ctx, void* data, size_t bytes) {
+    auto* src = static_cast<spill_source*>(ctx);
+    if (bytes > src->left) return -1;
+    std::memcpy(data, src->data, bytes);
+    src->data += bytes;
+    src->left -= bytes;
+    return 0;
+}
+
+template <class T>
+void put(std::ofstream& out, const T& v) { out.write(reinterpret_cast<const char*>(&v), sizeof(T)); }
+template <class T>
+void put_vec(std::ofstream& out, const std::vector<T>& v) {
+    put(out, static_cast<uint64_t>(v.size()));
+    out.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * sizeof(T)));
+}
+void put_str(std::ofstream& out, const std::string& s) { put_vec(out, std::vector<char>(s.begin(), s.end())); }
+
+template <class T>
+bool get(std::ifstream& in, T& v) { return static_cast<bool>(in.read(reinterpret_cast<char*>(&v), sizeof(T))); }
+template <class T>
+bool get_vec(std::ifstream& in, std::vector<T>& v) {
+    uint64_t n = 0;
+    if (!get(in, n) || n > kSpillMaxArray) return false;
+    v.resize(static_cast<size_t>(n));
+    return static_cast<bool>(in.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(n * sizeof(T))));
+}
+bool get_str(std::ifstream& in, std::string& s) {
+    std::vector<char> v;
+    if (!get_vec(in, v)) return false;
+    s.assign(v.begin(), v.end());
+    return true;
+}
+
+/// \brief what the engine's states look like: a file of an engine with other layers or rows is not read back
+std::string engine_shape(void* engine, const flm_state_api* api) {
+    flm_state* raw = api->state_new(engine);
+    if (!raw) return std::string();
+    const saved_state probe(api, raw);
+    const size_t fixed = probe.estimate_bytes(0, 0);
+    std::ostringstream shape;
+    shape << "api " << api->version << ", state " << fixed << " B, row " << probe.estimate_bytes(1, 0) - fixed << " B";
+    return shape.str();
+}
+} // namespace
+
+bool PrefixSlotCache::can_spill() const {
+    return engine_ && api_ && api_->version >= 2 && api_->struct_size >= offsetof(flm_state_api, state_load) + sizeof(api_->state_load) &&
+           api_->state_save && api_->state_load;
+}
+
+PrefixSlotCache::spill_t PrefixSlotCache::spill(const std::string& path, const std::string& identity, size_t max_bytes) const {
+    spill_t result;
+    if (!enabled() || slots_table_.empty()) return result;  // nothing to keep
+    if (!can_spill()) { result.error = "the engine library cannot write its states (flm_state_api version 2)"; return result; }
+    const std::string shape = engine_shape(engine_, api_);
+    if (shape.empty()) { result.error = "the engine has no state"; return result; }
+
+    // the shared heads first (most recently used first), then the end snapshots; an end snapshot that keeps only the rows
+    // after its head goes only with the slot holding that head
+    std::vector<size_t> order(slots_table_.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        const slot_t& x = slots_table_[a];
+        const slot_t& y = slots_table_[b];
+        if (x.boundary != y.boundary) return x.boundary;
+        return x.last_used > y.last_used;
+    });
+    std::vector<size_t> chosen;
+    size_t total = 0;
+    for (const size_t i : order) {
+        const slot_t& slot = slots_table_[i];
+        const size_t cost = slot.state->estimate_bytes(static_cast<int>(slot.tokens.size()), slot.kv_from());
+        bool head_kept = slot.kv_from() == 0;
+        for (const size_t j : chosen) {
+            const slot_t& head = slots_table_[j];
+            head_kept = head_kept || (head.kv_from() == 0 && head.tokens.size() == static_cast<size_t>(slot.kv_from()) && has_prefix(slot.tokens, head.tokens));
+        }
+        if (!head_kept || total + cost > max_bytes) { result.skipped++; continue; }
+        chosen.push_back(i);
+        total += cost;
+    }
+    if (chosen.empty()) { result.error = "no snapshot fits in the spill budget"; return result; }
+
+    namespace fs = std::filesystem;
+    const fs::path final_path = utf8_path(path);
+    const fs::path tmp_path = utf8_path(path + ".tmp");
+    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!out) { result.error = "cannot create " + path + ".tmp"; return result; }
+    out.write(kSpillMagic, sizeof(kSpillMagic));
+    put(out, kSpillFormat);
+    put_str(out, identity);
+    put_str(out, shape);
+    put(out, static_cast<uint32_t>(chosen.size()));
+    for (const size_t i : chosen) {
+        const slot_t& slot = slots_table_[i];
+        put(out, static_cast<uint8_t>(slot.boundary ? 1 : 0));
+        put(out, slot.last_used);
+        put_vec(out, slot.tokens);
+        put_vec(out, slot.image_hashes);
+        put(out, static_cast<int32_t>(slot.kv_from()));
+        // the engine's bytes go straight to the file; their count is written in front of them once known
+        const auto size_at = out.tellp();
+        put(out, uint64_t(0));
+        spill_sink sink{&out, stream_hash(), 0};
+        if (api_->state_save(slot.state->get(), spill_write, &sink) != 0 || !out) {
+            result.error = out ? "the engine could not write slot " + std::to_string(slot.id) : "write failed (disk full?)";
+            break;
+        }
+        const auto end_at = out.tellp();
+        out.seekp(size_at);
+        put(out, sink.bytes);
+        out.seekp(end_at);
+        put(out, sink.hash.done());
+        result.slots++;
+        result.bytes += sink.bytes;
+    }
+    out.close();
+    std::error_code ec;
+    if (result.error.empty() && !out) result.error = "write failed (disk full?)";
+    if (result.error.empty()) {
+        fs::rename(tmp_path, final_path, ec);
+        if (ec) result.error = "cannot rename " + path + ".tmp: " + ec.message();
+    }
+    if (!result.error.empty()) {
+        fs::remove(tmp_path, ec);
+        result.skipped += result.slots;
+        result.slots = 0;
+        result.bytes = 0;
+    }
+    return result;
+}
+
+PrefixSlotCache::spill_t PrefixSlotCache::restore(const std::string& path, const std::string& identity) {
+    spill_t result;
+    namespace fs = std::filesystem;
+    const fs::path file = utf8_path(path);
+    std::error_code ec;
+    if (!fs::exists(file, ec)) return result;  // nothing was spilled
+    // read once: whatever happens below, the file is not used again
+    struct remove_at_exit {
+        fs::path p;
+        ~remove_at_exit() { std::error_code e; fs::remove(p, e); }
+    } cleanup{file};
+    if (!can_spill() || slot_limit() == 0) { result.error = "the engine library cannot read states back, or the cache is off"; return result; }
+
+    const uintmax_t file_bytes = fs::file_size(file, ec);
+    std::ifstream in(file, std::ios::binary);
+    if (ec || !in) { result.error = "cannot read " + path; return result; }
+    char magic[sizeof(kSpillMagic)] = {};
+    uint32_t format = 0, count = 0;
+    std::string file_identity, file_shape;
+    if (!in.read(magic, sizeof(magic)) || std::memcmp(magic, kSpillMagic, sizeof(magic)) != 0 || !get(in, format) || format != kSpillFormat ||
+        !get_str(in, file_identity) || !get_str(in, file_shape) || !get(in, count)) {
+        result.error = "not a spill file of this FLM version";
+        return result;
+    }
+    if (file_identity != identity) { result.error = "written for another model or settings (" + file_identity + ")"; return result; }
+    if (file_shape != engine_shape(engine_, api_)) { result.error = "written by an engine with other states (" + file_shape + ")"; return result; }
+
+    struct restored_t {
+        slot_t slot;
+        uint64_t used;
+    };
+    std::vector<restored_t> restored;
+    size_t total = bytes_used();
+    for (uint32_t k = 0; k < count; k++) {
+        uint8_t boundary = 0;
+        uint64_t used = 0, bytes = 0, hash = 0;
+        int32_t kv_from = 0;
+        std::vector<int> tokens;
+        std::vector<uint64_t> image_hashes;
+        if (!get(in, boundary) || !get(in, used) || !get_vec(in, tokens) || !get_vec(in, image_hashes) || !get(in, kv_from) || !get(in, bytes)) {
+            result.error = "the file ends early";
+            break;
+        }
+        // an end snapshot that keeps only the rows after its head is of use only next to that head
+        bool head_kept = kv_from == 0;
+        for (const auto& r : restored) {
+            head_kept = head_kept || (r.slot.kv_from() == 0 && r.slot.tokens.size() == static_cast<size_t>(kv_from) && has_prefix(tokens, r.slot.tokens));
+        }
+        flm_state* raw = api_->state_new(engine_);
+        if (!raw) { result.error = "the engine has no state"; break; }
+        auto state = std::make_unique<saved_state>(api_, raw);
+        const size_t cost = state->estimate_bytes(static_cast<int>(tokens.size()), kv_from);
+        const bool room = head_kept && !tokens.empty() && slots_table_.size() + restored.size() < slot_limit() && total + cost <= budget_bytes();
+        const auto at = in.tellg();
+        if (at < 0 || bytes > file_bytes - static_cast<uintmax_t>(at)) { result.error = "the file ends early"; break; }
+        // the bytes are checked against their hash before the engine reads them: it never parses a damaged stream
+        std::vector<char> payload;
+        if (room) {
+            payload.resize(static_cast<size_t>(bytes));
+            in.read(payload.data(), static_cast<std::streamsize>(bytes));
+        } else {
+            in.seekg(static_cast<std::streamoff>(bytes), std::ios::cur);
+        }
+        if (!in || !get(in, hash)) { result.error = "the file ends early"; break; }
+        if (!room) { result.skipped++; continue; }
+        bool good = prefix_hash_bytes(payload.data(), payload.size(), 0xcbf29ce484222325ull) == hash;
+        if (good) {
+            spill_source src{payload.data(), payload.size()};
+            good = api_->state_load(raw, spill_read, &src) == static_cast<int>(tokens.size()) && src.left == 0 && state->kv_from() == kv_from;
+        }
+        if (!good) {
+            header_print("WARNING", "Prefix cache: spilled slot of " << tokens.size() << " tokens is damaged or refused by the engine, skipped");
+            result.skipped++;
+            continue;
+        }
+        slot_t slot;
+        slot.state = std::move(state);
+        slot.tokens = std::move(tokens);
+        slot.image_hashes = std::move(image_hashes);
+        slot.boundary = boundary != 0;
+        restored.push_back({std::move(slot), used});
+        total += cost;
+        result.bytes += bytes;
+    }
+    // the slots keep the order in which they were last used
+    std::stable_sort(restored.begin(), restored.end(), [](const restored_t& a, const restored_t& b) { return a.used < b.used; });
+    for (auto& r : restored) {
+        r.slot.last_used = ++clock_;
+        r.slot.id = next_id_++;
+        slots_table_.push_back(std::move(r.slot));
+        result.slots++;
+    }
+    return result;
 }

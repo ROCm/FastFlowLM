@@ -4,9 +4,10 @@ Manual-only for now (not wired into build-and-test.yml / npu_test/plan.py):
 - Test Windows HIPEP runs npu_test with --backend oga-hipep, where Plan.backend_serves()
   separates NPU and GPU models so one run cannot plan or pull both halves of the pair.
 - The standby stx-halo runner dedicates 96 GB of its 128 GB to GPU memory, leaving ~32 GB
-  visible to Windows GlobalMemoryStatusEx(). available_host_mib() reads only Windows host
-  memory, so loading qwen3.5:4b followed by qwen3.5-oga-hipep:9b trips the conservative
-  headroom guard and falls back to single-model switching on that split.
+  visible to Windows GlobalMemoryStatusEx(). available_host_mib() reads the host memory
+  Windows reports (on Linux, MemAvailable), so loading qwen3.5:4b followed by
+  qwen3.5-oga-hipep:9b trips the conservative headroom guard and falls back to single-model
+  switching on that split.
 
 For producer evidence, start FLM with FLM_TEST_TRACE_DECODE=1, capture its stderr
 with stdout and pass --server-log PATH. Without it, overlap is checked on the wire only.

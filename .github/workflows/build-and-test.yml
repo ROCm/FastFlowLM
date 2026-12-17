@@ -53,9 +53,11 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # that test changed models (the STX Halo); one edited without new weights
 # (a capability, a context length) tests its family's one model instead. A change that only touches docs builds and tests nothing;
 # one only under flm-dev-kit/ runs no product suite of its own, the dev-kit
-# checks (devkit-static), and the dev-kit engine builds (devkit-engines) when
-# it selects the dll area and the kernel builds (devkit-xclbins) when it
-# selects the xclbin area. The nightly builds the whole dev kit too
+# checks (devkit-static), and the dev-kit engine builds when it selects the
+# dll area and the kernel builds when it selects the xclbin area
+# (devkit-engines and devkit-xclbins when the run stages from them, below;
+# devkit-engines-check and devkit-xclbins-check when it does not). The
+# nightly builds the whole dev kit too
 # (devkit-engines-main, devkit-xclbins-main), and so do dispatches and the
 # pushes to main that select the area, which no product job waits for.
 #
@@ -72,10 +74,14 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # families of the staged engines, the staged kernels' models and the new
 # models, required), even when only the dev kit changed. The Linux and
 # Windows, XRT and HRX portable packages build for that even then. The
-# product builds wait for the dev-kit builds on such a pull request (and on
-# one that changes the dev-kit CI, which runs them but stages nothing);
-# product-only pull requests, pushes, the nightly and releases stage nothing
-# and wait for nothing. When the change is dev-kit engine or kernel source
+# product builds wait for the dev-kit builds that stage on such a pull
+# request (devkit-engines when it stages engines, devkit-xclbins whenever
+# anything is staged); a pull request whose dev-kit builds stage nothing
+# (a dev-kit CI change, the engines' tests, a change after its swap
+# commit) builds them as devkit-engines-check and devkit-xclbins-check,
+# which only summary waits for. Product-only pull requests, pushes, the
+# nightly and releases stage nothing and wait for nothing. When the change
+# is dev-kit engine or kernel source
 # (changes.py devkit_bench), devkit-bench then runs the perf and accuracy
 # benches (devkit-bench.yml) on the staged packages; the nightly run benches
 # the dev-kit builds too when that source changed since the last nightly
@@ -785,10 +791,21 @@ jobs:
           python3 .github/script/ci/devkit_check.py --base "${BASE}" --head "${HEAD}" ${PENDING_OK} --github-output
 
   # The dev kit's engine libraries (flm-dev-kit/FLM_DLL), built for Linux and
-  # Windows, XRT and HRX, on hosted runners (devkit-engines.yml), by two
+  # Windows, XRT and HRX, on hosted runners (devkit-engines.yml), by three
   # callers that never run in the same run. devkit-engines: on a pull
-  # request that selects the dll dev-kit area, and on the dev-kit full
+  # request that selects the dll dev-kit area and stages engines
+  # (changes devkit-stage, with devkit-families: devkit_stage.py stages the
+  # engines serving those families and no other), and on the dev-kit full
   # refresh; devkit-stage, and so the product builds, wait for it.
+  # devkit-engines-check: on a pull request that selects the dll area and
+  # stages no engine (devkit-families empty, or nothing staged at all): the
+  # dev-kit CI, built to exercise it; FLM_DLL's tests/ and common/; an
+  # engine serving no catalog family; a change after its swap commit; any
+  # of those beside kernel source, whose kernels stage alone. Shared engine
+  # code is not one: it gives every engine's families, which stage. The
+  # same build, which nothing but summary waits for, so the product builds
+  # start at once instead of after it (they waited about 10 minutes when
+  # devkit-stage, skipped, still waited for its needs).
   # devkit-engines-main: on every nightly run (so main stays green), and on
   # a push to main or a dispatch that selects the area (a dispatch has no
   # diff, so it selects every area: a manual run still builds everything);
@@ -808,7 +825,8 @@ jobs:
     if: >-
       ${{ !inputs.release
       && ((github.event_name == 'pull_request'
-           && contains(format(',{0},', needs.changes.outputs.devkit-areas), ',dll,'))
+           && contains(format(',{0},', needs.changes.outputs.devkit-areas), ',dll,')
+           && needs.changes.outputs.devkit-stage == 'true' && needs.changes.outputs.devkit-families != '')
           || needs.changes.outputs.devkit-full-refresh == 'true') }}
     permissions:
       contents: read
@@ -825,6 +843,21 @@ jobs:
       # does.
       engines: ${{ needs.changes.outputs.devkit-full-refresh == 'true' && 'all' || needs.changes.outputs.devkit-engines || 'all' }}
 
+  devkit-engines-check:
+    needs: changes
+    if: >-
+      ${{ !inputs.release && github.event_name == 'pull_request'
+      && contains(format(',{0},', needs.changes.outputs.devkit-areas), ',dll,')
+      && !(needs.changes.outputs.devkit-stage == 'true' && needs.changes.outputs.devkit-families != '')
+      && needs.changes.outputs.devkit-full-refresh != 'true' }}
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/devkit-engines.yml
+    with:
+      runtimes: ${{ needs.changes.outputs.devkit-runtimes || 'xrt,hrx' }}
+      engines: ${{ needs.changes.outputs.devkit-engines || 'all' }}
+
   devkit-engines-main:
     needs: changes
     if: >-
@@ -839,14 +872,23 @@ jobs:
     uses: ./.github/workflows/devkit-engines.yml
 
   # The dev kit's NPU kernels (flm-dev-kit/FLM_Xclbin), built with Peano in
-  # the aie-build image on hosted runners (devkit-xclbins.yml), by two
+  # the aie-build image on hosted runners (devkit-xclbins.yml), by three
   # callers as the engines. devkit-xclbins: on a pull request that selects
-  # the xclbin dev-kit area, the builds its changes touch (mode changed,
+  # the xclbin dev-kit area and stages dev-kit files (changes devkit-stage),
+  # the builds its changes touch (mode changed,
   # diffed like changes.py from the merge base of the pull request's base
   # and head; a replaced src/xclbins/<folder>/<slot> rebuilds the artifact
   # assigned to that slot, only to compare it), and on the dev-kit full
   # refresh every kernel the product ships (assigned); devkit-stage waits
-  # for it. devkit-xclbins-main: nightly, every build (all); on a push to
+  # for it. devkit-xclbins-check: the same builds on a pull request that
+  # selects the area and stages nothing at all (the canary builds a CI
+  # change makes, shipped kernels rebuilt only to compare, a change after
+  # its swap commit); nothing but summary waits for it, as
+  # devkit-engines-check. Beside engines that stage, such a kernel build
+  # stays devkit-xclbins, which devkit-stage waits for (changes.py does not
+  # tell a canary kernel build from a staged one), as before; it is
+  # usually shorter than the engine build anyway.
+  # devkit-xclbins-main: nightly, every build (all); on a push to
   # main or a dispatch that selects the xclbin area (a dispatch selects
   # every area), every kernel the product ships (assigned); nothing waits
   # for it. A push that selects no xclbin area skips it, as the engines
@@ -861,7 +903,8 @@ jobs:
     if: >-
       ${{ !inputs.release
       && ((github.event_name == 'pull_request'
-           && contains(format(',{0},', needs.changes.outputs.devkit-areas), ',xclbin,'))
+           && contains(format(',{0},', needs.changes.outputs.devkit-areas), ',xclbin,')
+           && needs.changes.outputs.devkit-stage == 'true')
           || needs.changes.outputs.devkit-full-refresh == 'true') }}
     permissions:
       contents: read
@@ -871,6 +914,22 @@ jobs:
       mode: ${{ github.event_name == 'pull_request' && 'changed' || 'assigned' }}
       base: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || '' }}
       head: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+  devkit-xclbins-check:
+    needs: changes
+    if: >-
+      ${{ !inputs.release && github.event_name == 'pull_request'
+      && contains(format(',{0},', needs.changes.outputs.devkit-areas), ',xclbin,')
+      && needs.changes.outputs.devkit-stage != 'true'
+      && needs.changes.outputs.devkit-full-refresh != 'true' }}
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/devkit-xclbins.yml
+    with:
+      mode: changed
+      base: ${{ github.event.pull_request.base.sha }}
+      head: ${{ github.event.pull_request.head.sha }}
 
   devkit-xclbins-main:
     needs: changes
@@ -908,12 +967,17 @@ jobs:
   # record of every staged file; 30 days), and gives the product test jobs
   # their selection. A dev-kit build that failed fails this job, which
   # leaves the product builds skipped: nothing is built from half the
-  # change. It waits only for changes and the pull request's dev-kit builds
-  # (devkit-engines, devkit-xclbins, which run on pull requests and the full
-  # refresh only), so a run that stages nothing (a product-only pull
-  # request, a push, the nightly, a release) skips it as soon as changes is
-  # done; a pull request that builds the dev kit but stages nothing (a
-  # dev-kit CI change) waits for those builds. Its id is its name:
+  # change. That covers the builds it stages from (devkit-engines,
+  # devkit-xclbins); a -check build that fails fails summary's Dev-kit
+  # checks, not this job, so the product builds of a run that stages
+  # kernels beside it still run, as they always did for a run that stages
+  # nothing. It waits only for changes and the pull request's dev-kit builds
+  # (devkit-engines, devkit-xclbins, which run on pull requests that stage
+  # and the full refresh only), so a run that stages nothing (a
+  # product-only pull request, a dev-kit CI change whose builds are the
+  # -check callers', a push, the nightly, a release) skips it as soon as
+  # changes is done: a skipped job still waits for its needs, so a build
+  # that stages nothing must not be one of them. Its id is its name:
   # devkit_swap.py reads it as STAGE_JOB.
   devkit-stage:
     needs: [changes, devkit-engines, devkit-xclbins]
@@ -1432,8 +1496,27 @@ jobs:
     uses: ./.github/workflows/win-build.yml
     with:
       variants: XRT
-      # Not when built only for a dev-kit-only change: nothing installs it then.
-      msi: ${{ needs.changes.outputs.run == 'true' }}
+      # The MSI is msi-win-xrt's, so the jobs that need this one do not wait for it.
+      msi: false
+      devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
+
+  # The MSI of the Windows XRT package: win-build.yml's msi job (msi-only),
+  # which packages the flm.exe build-win-xrt built, in a call of its own.
+  # Inside build-win-xrt it held up every job that needs that one (Test
+  # Windows XRT, Test Windows HIPEP) by about 2.5 minutes, though only
+  # install-win-msi and msi-smoke read it. Not when built only for a
+  # dev-kit-only change: nothing installs it then. It counts in the XRT
+  # verdict as it did inside build-win-xrt.
+  msi-win-xrt:
+    name: Windows XRT MSI
+    needs: [changes, devkit-stage, build-win-xrt]
+    if: >-
+      ${{ !cancelled() && needs.changes.result == 'success'
+      && needs.build-win-xrt.result == 'success' && needs.changes.outputs.run == 'true' }}
+    uses: ./.github/workflows/win-build.yml
+    with:
+      variants: XRT
+      msi-only: true
       devkit-stage: ${{ needs.devkit-stage.outputs.staged == 'true' }}
 
   build-win-hrx:
@@ -2568,7 +2651,7 @@ jobs:
 
   install-win-msi:
     name: Install test Windows MSI
-    needs: [changes, build-win-xrt, npu-gate, npu-approve]
+    needs: [changes, msi-win-xrt, npu-gate, npu-approve]
     # Self-hosted: gated as test-lin-xrt-portable (see npu-gate).
     if: >-
       ${{ !cancelled()
@@ -2582,7 +2665,7 @@ jobs:
               && (needs.npu-gate.outputs.trusted == 'true' || needs.npu-approve.result == 'success')
               && needs.npu-gate.outputs.npu != 'false'))
       && needs.changes.result == 'success'
-      && needs.build-win-xrt.result == 'success'
+      && needs.msi-win-xrt.result == 'success'
       && needs.changes.outputs.run == 'true'
       && needs.changes.outputs.install-tests == 'true' }}
     runs-on: [self-hosted, windows, x64, npu, sweep]
@@ -2627,10 +2710,10 @@ jobs:
   # on it and a release waits for it.
   msi-smoke:
     name: MSI smoke test (hosted)
-    needs: [changes, build-win-xrt]
+    needs: [changes, msi-win-xrt]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success'
-      && needs.build-win-xrt.result == 'success'
+      && needs.msi-win-xrt.result == 'success'
       && needs.changes.outputs.run == 'true'
       && (github.event_name != 'pull_request' || needs.changes.outputs.msi != 'false') }}
     runs-on: windows-2025
@@ -2801,6 +2884,8 @@ jobs:
       - devkit-static
       - devkit-engines
       - devkit-xclbins
+      - devkit-engines-check
+      - devkit-xclbins-check
       - devkit-engines-main
       - devkit-xclbins-main
       - npu-gate
@@ -2810,6 +2895,7 @@ jobs:
       - build-lin-xrt-deb
       - build-lin-hrx-deb
       - build-win-xrt
+      - msi-win-xrt
       - build-win-hrx
       - build-lin-extension-xrt
       - build-lin-extension-hrx
@@ -2870,7 +2956,7 @@ jobs:
         env:
           XRT: >-
             ${{ needs.build-lin-xrt-portable.result }} ${{ needs.build-lin-xrt-deb.result }}
-            ${{ needs.build-win-xrt.result }}
+            ${{ needs.build-win-xrt.result }} ${{ needs.msi-win-xrt.result }}
             ${{ needs.test-lin-xrt-portable.result }} ${{ needs.test-win-xrt.result }}
             ${{ needs.test-win-hipep.result }}
             ${{ needs.build-lin-extension-xrt.result }} ${{ needs.build-win-extension-xrt.result }}
@@ -3051,6 +3137,9 @@ jobs:
           PENDING: ${{ needs.devkit-static.outputs.pending }}
           DEVKIT_ENGINES: ${{ needs.devkit-engines.result }}
           DEVKIT_XCLBINS: ${{ needs.devkit-xclbins.result }}
+          # The same builds when nothing is staged from them (the -check callers).
+          DEVKIT_ENGINES_CHECK: ${{ needs.devkit-engines-check.result }}
+          DEVKIT_XCLBINS_CHECK: ${{ needs.devkit-xclbins-check.result }}
           DEVKIT_STAGE: ${{ needs.devkit-stage.result }}
           STAGE_REQUESTED: >-
             ${{ (github.event_name == 'pull_request' && needs.changes.outputs.devkit-stage == 'true')
@@ -3066,7 +3155,7 @@ jobs:
             test-win-xrt=${{ needs.test-win-xrt.result }}
             test-win-hrx=${{ needs.test-win-hrx.result }}
         run: |
-          echo "changes: ${CHANGES}; devkit-static: ${DEVKIT_STATIC}; devkit-engines: ${DEVKIT_ENGINES}; devkit-xclbins: ${DEVKIT_XCLBINS}; devkit-stage: ${DEVKIT_STAGE} (requested: ${STAGE_REQUESTED}, staged: ${STAGED:-false}); devkit-bench: ${DEVKIT_BENCH} (hard gate: ${DEVKIT_BENCH_GATE:-not reported})"
+          echo "changes: ${CHANGES}; devkit-static: ${DEVKIT_STATIC}; devkit-engines: ${DEVKIT_ENGINES}; devkit-xclbins: ${DEVKIT_XCLBINS}; devkit-engines-check: ${DEVKIT_ENGINES_CHECK}; devkit-xclbins-check: ${DEVKIT_XCLBINS_CHECK}; devkit-stage: ${DEVKIT_STAGE} (requested: ${STAGE_REQUESTED}, staged: ${STAGED:-false}); devkit-bench: ${DEVKIT_BENCH} (hard gate: ${DEVKIT_BENCH_GATE:-not reported})"
           echo "${STAGED_TESTS}; verified swap: ${SWAP_VERIFIED:-false}; pending binaries: ${PENDING:-none}; binaries check: ${BINARIES:-not run}"
           rc=0
           case "${CHANGES}" in success) ;; *) echo "::error::changes did not succeed, so the dev-kit and build jobs were skipped"; rc=1 ;; esac
@@ -3076,6 +3165,8 @@ jobs:
           case "${DEVKIT_STATIC}" in success|skipped) ;; *) echo "::error::devkit-static did not pass"; rc=1 ;; esac
           case "${DEVKIT_ENGINES}" in success|skipped) ;; *) echo "::error::devkit-engines did not pass"; rc=1 ;; esac
           case "${DEVKIT_XCLBINS}" in success|skipped) ;; *) echo "::error::devkit-xclbins did not pass"; rc=1 ;; esac
+          case "${DEVKIT_ENGINES_CHECK}" in success|skipped) ;; *) echo "::error::devkit-engines-check did not pass"; rc=1 ;; esac
+          case "${DEVKIT_XCLBINS_CHECK}" in success|skipped) ;; *) echo "::error::devkit-xclbins-check did not pass"; rc=1 ;; esac
           # A verified swap was tested by its parent's run (changes leaves
           # devkit-stage off for it; this keeps it so).
           [ "${SWAP_VERIFIED}" = true ] && STAGE_REQUESTED=false
