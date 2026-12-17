@@ -1069,6 +1069,7 @@ ENGINES = {
     ("gemma4e_dflash",):                     ("gemma4e-dflash",),
     ("gemma4e_dflash_flash",):               ("gemma4e-dflash-flash",),
     ("gemma4_12b",):                         ("gemma4-12b",),
+    ("gemma4_moe",):                         ("gemma4-moe",),
     ("hunyuan",):                            ("hunyuan",),
     ("hy_mem", "hy_memory"):                 ("hy-memory",),
     # inkling-2-dflash2 is the same engine and frontend with a draft package.
@@ -1117,8 +1118,10 @@ CORE_FAMILIES = {
 # qwen3_rerank engine's; modeling_lfm3 serves lfm3 and lfm3-dspark
 # (builtin_frontends.cpp) but not d1, which the lfm3 engine library also
 # serves: d1 loads through AutoDecisionModel/d1_decision_model.cpp and d1_npu,
-# never through LFM3.
+# never through LFM3. modeling_gemma4e[_image|_audio] is the base of every
+# Gemma4e wrapper, Gemma4_Moe (gemma4-moe, its own engine) included.
 FRONTEND_FAMILIES = {
+    "gemma4e": ("gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash", "gemma4-moe"),
     "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
     "qwen3_reranker": ("qwen3-reranker",),
     "lfm3": ("lfm3", "lfm3-dspark"),

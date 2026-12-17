@@ -87,6 +87,7 @@ Source: "gemma4e_flash.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_dflash.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_dflash_flash.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4_12b_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "gemma4_moe_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "hunyuan_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "hy_mem_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "inkling2_npu.dll"; DestDir: "{app}"; Flags: ignoreversion

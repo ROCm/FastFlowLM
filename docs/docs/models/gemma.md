@@ -170,6 +170,42 @@ flm run gemma4-it:12b
 
 ---
 
+## 🧩 Model Card: [gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it)
+
+- **Type:** Image-Text-to-Text (Vision, MoE: 25.2B parameters, 3.8B active; 128 experts, 8 per token, beside a dense MLP)
+- **Minimum FLM version:** v1.0.17 (first release that supports this model)
+- **Think:** Toggleable
+- **Tool Calling Support:** Yes
+- **Prefix cache (server mode):** Yes for text prompts (see [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/))
+- **Base Model:** [google/gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it)
+- **FLM package:** [FastFlowLM/Gemma4-26B-A4B-IT-NPU2](https://huggingface.co/FastFlowLM/Gemma4-26B-A4B-IT-NPU2) ([ModelScope](https://modelscope.cn/models/amd/Gemma4-26B-A4B-IT-NPU2))
+- **Quantization:** Q4_K (importance matrix from [unsloth](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF)), Q8_0 output head, BF16 vision tower
+- **Max Context Length:** 32k tokens
+- **Default Context Length:** 32k tokens ([change default](https://fastflowlm.com/docs/instructions/cli/#-change-default-context-length-max))
+- **[Set Context Length at Launch](https://fastflowlm.com/docs/instructions/cli/#-set-context-length-at-launch)**
+
+▶️ Run with FastFlowLM in PowerShell:
+
+```powershell
+flm run gemma4-it:26b-a4b
+```
+
+🖼️ **Note:** In CLI mode, attach an image with:
+
+```shell
+/input "file/to/image.jpg" describe this image.
+```
+
+📝 **Note:**
+
+- **Memory:** ~18.2 GB download (16.9 GB text weights, 1.3 GB vision); about 20 GB resident at a 32K context, up to about 23 GB when `flm serve` keeps its prefix cache. A system with 64 GB of RAM or more is recommended; 32 GB systems are untested.
+- **Requires FastFlowLM v1.0.17 or later.**
+- This model takes text and images; unlike the E2B / E4B / 12B models it has no audio input.
+- In server mode, see the [OpenAI API multimodal example](https://fastflowlm.com/docs/instructions/server/openapi/#%EF%B8%8F-example-multi-modal-input).
+- Change the visual token budget for images with the `image-max-tokens` parameter for different tasks. For more details, see the [Open WebUI custom parameters example](https://fastflowlm.com/docs/instructions/server/webui/#%EF%B8%8F-example-add-flm-custom-parameters).
+
+---
+
 ## 🧩 Model Card: [gemma-4-E2B-it — Flash](https://huggingface.co/google/gemma-4-E2B-it)
 
 - **Type:** Any-to-Text

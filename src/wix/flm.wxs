@@ -250,6 +250,9 @@
       <Component Id="Comp_gemma4e_12b_npu.dll" Guid="*">
         <File Id="File_gemma4e_12b_npu.dll" Source="$(SourceDir)\gemma4_12b_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_gemma4_moe_npu.dll" Guid="*">
+        <File Id="File_gemma4_moe_npu.dll" Source="$(SourceDir)\gemma4_moe_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_hunyuan_npu.dll" Guid="*">
         <File Id="File_hunyuan_npu.dll" Source="$(SourceDir)\hunyuan_npu.dll" KeyPath="yes" />
       </Component>

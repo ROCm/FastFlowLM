@@ -1014,6 +1014,8 @@ class OneModelFamilies(unittest.TestCase):
     GEMMA4E = {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"}
     # Gemma4e_DFlash(_Flash): an MTP assistant or a DFlash draft, by package (TWO_DRAFTER_FAMILIES).
     DRAFT = {"gemma4e-dflash", "gemma4e-dflash-flash"}
+    # The gemma4e frontend is also Gemma4_Moe's base: it reaches gemma4-moe, the gemma4e engine does not.
+    GEMMA4E_FRONTEND = GEMMA4E | {"gemma4-moe"}
     # The lfm3 frontend serves lfm3 and lfm3-dspark; the lfm3 engine library d1 too.
     LFM3 = {"lfm3", "lfm3-dspark"}
     LFM3_ENGINE = LFM3 | {"d1"}
@@ -1022,7 +1024,7 @@ class OneModelFamilies(unittest.TestCase):
         return cli("--files", *files, "--event", event)
 
     def test_a_frontend_alone_is_one_model_of_each_family(self):
-        gemma = self.GEMMA4E - self.DRAFT
+        gemma = self.GEMMA4E_FRONTEND - self.DRAFT
         for files, full, one in ((("src/common/AutoModel/modeling_gemma4e.cpp",), self.DRAFT, gemma),
                                  (("src/include/AutoModel/modeling_gemma4e.hpp",
                                    "src/common/AutoModel/modeling_gemma4e_image.cpp"), self.DRAFT, gemma),
@@ -1084,7 +1086,8 @@ class OneModelFamilies(unittest.TestCase):
                 self.assertEqual((families(out), one_model(out)), (self.LFM3_ENGINE, set()))
         # Only the families both reach: the gemma4e frontend beside the gemma4e-flash engine.
         out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", "src/lib/hrx/gemma4e_flash.dll")
-        self.assertEqual((families(out), one_model(out)), (self.DRAFT | {"gemma4e-flash"}, {"gemma4e"}))
+        self.assertEqual((families(out), one_model(out)),
+                         (self.DRAFT | {"gemma4e-flash"}, {"gemma4e", "gemma4-moe"}))
         # Its frontend reaches gemma4e's oga-hipep entry; an NPU engine library reaches none.
         self.assertEqual(out["hipep_families"], "gemma4e")
 
@@ -1108,7 +1111,7 @@ class OneModelFamilies(unittest.TestCase):
         for event in ("push", "merge_group", "schedule", ""):
             with self.subTest(event=event):
                 out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", event=event)
-                self.assertEqual((families(out), one_model(out)), (self.GEMMA4E, set()))
+                self.assertEqual((families(out), one_model(out)), (self.GEMMA4E_FRONTEND, set()))
                 self.assertNotIn("one model each", out["summary"])
 
     def test_a_family_the_head_catalog_lacks_is_dropped(self):
@@ -2260,11 +2263,11 @@ class DevKitFamilies(unittest.TestCase):
 
     def test_engines_that_use_another_add_their_families(self):
         # d3_npu compiles qwen3_5vl_npu's vision sources; gemma4e_flash,
-        # gemma4e_dflash and gemma4e_dflash_flash include gemma4e's headers.
+        # gemma4e_dflash, gemma4e_dflash_flash and gemma4_moe_npu include gemma4e's headers.
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp")),
                          {"qwen3.5", "qwen3.5-dflash2", "d3"})
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp")),
-                         {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"})
+                         {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash", "gemma4-moe"})
         # A user does not pull in what it uses.
         self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp")), {"d3"})
 
@@ -2368,7 +2371,7 @@ class DevKitEngineBuild(unittest.TestCase):
             # d3_npu compiles qwen3_5vl_npu's vision sources.
             "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp": {"qwen3_5vl_npu", "d3_npu"},
             "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp":
-                {"gemma4e_npu", "gemma4e_flash", "gemma4e_dflash", "gemma4e_dflash_flash"},
+                {"gemma4e_npu", "gemma4e_flash", "gemma4e_dflash", "gemma4e_dflash_flash", "gemma4_moe_npu"},
             # A user does not pull in what it uses.
             "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp": {"d3_npu"},
         }
@@ -3027,12 +3030,12 @@ class DevKitNoStageGuards(unittest.TestCase):
     def test_only_known_units_reach_host_outside_host_mk(self):
         # make bitstream parses each unit's Makefile and its makefiles/*.mk.
         # These name host/ (or -Ihost) outside host.mk, and were checked: the
-        # Hy_*, MiniCPM5 and Qwen4 prefill_overlay regs and run.exe targets (no
+        # Hy_*, MiniCPM5, Qwen4 and Gemma4_26B_A4B prefill_overlay regs and run.exe targets (no
         # bitstream prerequisite), and vision_overlay / vision_overlay2, which XCLBIN_NO_BITSTREAM
         # leaves out.
         known = {"Hy_MT2_1.8B/prefill_overlay", "Hy_mem_30BA3B/prefill_overlay", "MiniCPM5/prefill_overlay",
                  "Qwen4/prefill_overlay", "minicpm_ocr/vision_overlay", "MiniCPM_V_Q80/vision_overlay",
-                 "MiniCPM_V_Q80/vision_overlay2", "MiniCPM_V_Q80/prefill_overlay"}
+                 "MiniCPM_V_Q80/vision_overlay2", "MiniCPM_V_Q80/prefill_overlay", "Gemma4_26B_A4B/prefill_overlay"}
         seen = set()
         for path in tracked(f"{XB}**/Makefile", f"{XB}**/*.mk"):
             unit = path[len(XB):].rsplit("/", 1)[0].removesuffix("/makefiles")

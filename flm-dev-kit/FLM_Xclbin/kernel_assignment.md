@@ -569,6 +569,26 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `dequant_mm.xclbin` | `xclbins-Gemma4_12B_QAT_dequant_mm` | Peano |
 | `audio_image_mm.xclbin` | `xclbins-Gemma4_12B_QAT_audio_image_mm` | Peano |
 
+#### `gemma4-it:26b-a4b` → `Gemma4-26B-A4B-IT-NPU2`
+
+Gemma-4-26B-A4B-it (engine `gemma4_moe_npu`): 30 layers, 128 experts top-8 beside a dense GELU MLP, Q4_K weights.
+`layer.xclbin` holds one app per layer kind (sliding / global) and the runlist that decodes all 30 layers in one call.
+`gemma4_moe_decode.switches` lets lm_head run in the layer hardware context (see
+`Gemma4_26B_A4B/decode_switches/README.md`); `GEMMA4_MOE_DECODE_NO_SWITCH=1` turns it off.
+`prefill_overlay.xclbin` runs the whole batched prefill: dequant_mm (Q4_K -> bfp16) and both layer kinds' attention (sliding dh 256, global dh 512) as ops of one xclbin, switched in ~0.1 ms instead of a hw context switch.
+The image encoder (27 layers, hidden 1152, head dim 72) reuses the Gemma4 E4B vision matmuls and the Qwen3.6-35B-A3B
+vision attention (the same head dim).
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `gemma4_moe_decode.switches` | `xclbins-Gemma4_26B_A4B_decode_switches` | Peano |
+| `layer.xclbin` | `xclbins-Gemma4_26B_A4B_moe_decoding` | Peano |
+| `lm_head.xclbin` | `xclbins-Gemma4_26B_A4B_lm_head_npu_bin` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-Gemma4_26B_A4B_prefill_overlay` | Peano |
+| `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
+| `vision_mm_high_precision.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH` | Peano |
+| `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION` | Peano |
+
 ### MedGemma
 
 #### `medgemma:4b` → `Medgemma-4B-NPU2`

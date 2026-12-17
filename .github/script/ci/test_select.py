@@ -674,9 +674,10 @@ class Rules(unittest.TestCase):
     def test_frontend_families(self):
         # changes.add_family_hit decides for both: a frontend's families are one model each on a
         # pull request, bar the draft families, whose frontend serves an MTP assistant and a DFlash
-        # draft (every model, so both kinds run); the lfm3 frontend is not d1's.
+        # draft (every model, so both kinds run); the lfm3 frontend is not d1's. The gemma4e
+        # frontend also reaches gemma4-moe, whose Gemma4_Moe wraps it.
         for files, full, one in ((["src/common/AutoModel/modeling_gemma4e.cpp"],
-                                  "gemma4e-dflash,gemma4e-dflash-flash", "gemma4e,gemma4e-flash"),
+                                  "gemma4e-dflash,gemma4e-dflash-flash", "gemma4-moe,gemma4e,gemma4e-flash"),
                                  (["src/common/AutoModel/modeling_lfm3.cpp"], "", "lfm3,lfm3-dspark")):
             with self.subTest(files=files):
                 legacy, ours = both(files)

@@ -722,6 +722,43 @@
                     "chat-transcription"
                 ],
                 "footprint": 8.7
+            },
+            "26b-a4b": {
+                "tools": true,
+                "supported_platforms": ["aie2p"],
+                "name": "Gemma4-26B-A4B-IT-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/Gemma4-26B-A4B-IT-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/Gemma4-26B-A4B-IT-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/Gemma4-26B-A4B-IT-NPU2",
+                "modified_at": "2026-12-16T00:00:00Z",
+                "size": 18220024992,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "chat_template.jinja",
+                    "vision_weight.q4nx"
+                ],
+                "vlm": true,
+                "asr": false,
+                "default_context_length": 32768,
+                "max_prefill_len": 4096,
+                "details": {
+                    "format": "NPU2",
+                    "family": "gemma4-moe",
+                    "think": true,
+                    "think_toggleable": true,
+                    "parameter_size": "26B-A4B",
+                    "quantization_level": "Q4_K"
+                },
+                "label": [
+                    "vision",
+                    "reasoning",
+                    "tool-calling"
+                ],
+                "footprint": 19.5
             }
         },
         "nemotron3.5-bolt": {
