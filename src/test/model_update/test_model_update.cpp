@@ -377,6 +377,11 @@ void TestFilesThatAreNotInstalledAreNoUpdate() {
     TEST_REQUIRE(unknown_before.status == Status::UpdateAvailable);
     TEST_REQUIRE((unknown_before.added == std::vector<std::string>{"runtime_compatibility.json"}));
     TEST_REQUIRE((unknown_before.changed == std::vector<std::string>{"config.json"}));
+    // The update says which files it leaves out for that reason, and why.
+    RequireContains(unknown_before.note, "extra.onnx.data, model_config.json not fetched");
+    RequireContains(describe(unknown_before), "Hugging Face no longer has the installed revision aaaaaaaa; run `flm pull");
+    TEST_REQUIRE(to_json(unknown_before).at("note") == unknown_before.note);
+    TEST_REQUIRE(added.note.empty() && to_json(added).at("note").is_null());
 
     // It did not answer: nothing is offered on a guess.
     for (const long status : {0L, 503L}) {
@@ -705,6 +710,41 @@ void TestASwapTheProcessWasKilledInIsTakenBack() {
     TEST_REQUIRE(recover(done.dir).empty());
     TEST_REQUIRE(Read(done.dir / "model.onnx.data") == "weights-2");
     TEST_REQUIRE(!fs::exists(left));
+
+    // A record can name the staged revision before the swap begins: one the catalog has overtaken, which the
+    // pull before the update left as it was. With a new file still staged the swap was not whole, whatever
+    // the record names, and the installed files in old/ go back.
+    Fixture stale;
+    const fs::path half = stale.dir / kStagingFolder;
+    write_record(stale.dir, {kRepo, kHead, std::string(40, 'c'), stale.entry.at("files"), listing_of(Records(head))});
+    Write(half / "revision", kHead);
+    Write(half / "swap", "model.onnx.data\nmodel.onnx\n");
+    Write(half / "old" / "model.onnx.data", "weights-1");
+    Write(stale.dir / "model.onnx.data", "weights-2");
+    fs::rename(stale.dir / "model.onnx", half / "old" / "model.onnx");
+    Write(half / "files" / "model.onnx", "graph2");
+    TEST_REQUIRE(recover(stale.dir).empty());
+    TEST_REQUIRE(Read(stale.dir / "model.onnx") == "graph");
+    TEST_REQUIRE(Read(stale.dir / "model.onnx.data") == "weights-1");
+    TEST_REQUIRE(Read(half / "files" / "model.onnx.data") == "weights-2");
+    TEST_REQUIRE(!fs::exists(half / "old") && !fs::exists(half / "swap"));
+
+    // An installed file that cannot go back stays in old/, and the message says to keep the folder.
+    Fixture stuck;
+    const fs::path held = stuck.dir / kStagingFolder;
+    Write(held / "revision", kHead);
+    Write(held / "swap", "sub/extra.bin\n");
+    Write(held / "old" / "sub" / "extra.bin", "installed");
+    Write(stuck.dir / "sub", "not a folder");
+    const std::string error = recover(stuck.dir);
+    RequireContains(error, "sub/extra.bin could not be put back");
+    RequireContains(error, "Do not delete that folder");
+    TEST_REQUIRE(Read(held / "old" / "sub" / "extra.bin") == "installed");
+    TEST_REQUIRE(fs::exists(held / "swap"));
+    // Once it can, it does.
+    fs::remove(stuck.dir / "sub");
+    TEST_REQUIRE(recover(stuck.dir).empty());
+    TEST_REQUIRE(Read(stuck.dir / "sub" / "extra.bin") == "installed");
 }
 
 void TestUpdateNeedsRoomBesideTheInstalledFiles() {

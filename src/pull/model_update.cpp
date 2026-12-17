@@ -556,6 +556,7 @@ Check check(const std::string& tag, const nlohmann::json& entry, const nlohmann:
         }
     }
 
+    std::vector<std::string> left_out;  // not installed, and not known to be new
     const std::set<std::string> on_disk(out.installed_files.begin(), out.installed_files.end());
     for (const auto& [path, file] : out.remote.files) {
         if (is_documentation(path) || out.file_sources.contains(path)) continue;
@@ -567,8 +568,13 @@ Check check(const std::string& tag, const nlohmann::json& entry, const nlohmann:
             // A file the installed revision has too and that was left out when it was
             // installed is one FastFlowLM does not load: it stays out, changed or not.
             // With that revision unknown, only the file FastFlowLM reads beside the
-            // catalog's can be told to be new.
-            if (before ? before->count(path) != 0 : path != kRuntimeCompatibilityFile) continue;
+            // catalog's can be told to be new; an update says which others it leaves out.
+            if (before) {
+                if (before->count(path)) continue;
+            } else if (path != kRuntimeCompatibilityFile) {
+                left_out.push_back(path);
+                continue;
+            }
             out.added.push_back(path);
         }
         out.download_bytes += file.size;
@@ -609,6 +615,12 @@ Check check(const std::string& tag, const nlohmann::json& entry, const nlohmann:
         }
     }
     out.status = Status::UpdateAvailable;
+    if (!left_out.empty()) {
+        out.note = name_files(left_out) + " not fetched: whether they are new cannot be told, because " +
+                   (is_commit(out.installed_revision)
+                        ? "Hugging Face no longer has the installed revision " + short_commit(out.installed_revision)
+                        : std::string("the installed revision is not known"));
+    }
     return out;
 }
 
@@ -656,6 +668,7 @@ std::string describe(const Check& check, bool with_command) {
         case Status::UpdateAvailable: {
             std::string text = "update available: " + remote_name(check) + " " + difference(check);
             if (check.required_hipep) text += ", for hip-ep " + version_text(*check.required_hipep) + " or later";
+            if (!check.note.empty()) text += "; " + check.note;
             return with_command ? text + "; run `flm pull " + check.tag + " --update`" : text;
         }
         case Status::Unknown:
@@ -668,8 +681,17 @@ std::string recover(const std::filesystem::path& model_dir) {
     const std::filesystem::path stage = model_dir / kStagingFolder;
     if (!is_there(stage / kSwapJournal)) return {};
     // The record is the last thing a swap writes: once it names the staged revision the
-    // swap was whole, and only what it left behind is in the way.
-    if (const auto record = read_record(model_dir); record && record->revision == read_text(stage / kStageRevision)) {
+    // swap was whole, and only what it left behind is in the way. A record that was there
+    // before the swap can name that revision too, so every new file must be in place as
+    // well: with one still staged, old/ has installed files that go back, not away.
+    bool in_place = true;
+    std::istringstream journal(read_text(stage / kSwapJournal));
+    for (std::string path; in_place && std::getline(journal, path);) {
+        if (!is_model_path(path)) continue;
+        in_place = !is_there(stage / kStagedFiles / path) && is_there(model_dir / path);
+    }
+    if (const auto record = read_record(model_dir);
+        in_place && record && record->revision == read_text(stage / kStageRevision)) {
         std::error_code ignored;
         std::filesystem::remove(stage / kSwapJournal, ignored);
         std::filesystem::remove_all(stage, ignored);
@@ -679,7 +701,8 @@ std::string recover(const std::filesystem::path& model_dir) {
     if (stuck.empty()) return {};
     return "an update of this model was interrupted while it replaced the files, and " + name_files(stuck) +
            " could not be put back from " + stage.string() + ": the model is a mix of two revisions. Stop any flm "
-           "that uses it and run the command again";
+           "that uses it and run the command again. Do not delete that folder: it holds the installed files that "
+           "are not back yet";
 }
 
 Applied apply(const Check& check, const std::filesystem::path& model_dir, bool force, const Tools& tools) {
@@ -849,9 +872,11 @@ Applied apply(const Check& check, const std::filesystem::path& model_dir, bool f
                             " the model is as it was. If a running flm uses the model, stop it; then run the command "
                             "again. " + kept();
         } else {
+            // Not kept(): here the folder is not only the update's to give up.
             applied.error = failure + ", and " + name_files(stuck) + " could not be put back: the model is a mix of "
                             "two revisions until `flm pull " + check.tag + " --update` completes, so do not run it "
-                            "before. " + kept();
+                            "before. Do not delete " + stage.string() + ": its `" + kOldFiles + "` folder holds the "
+                            "installed files that are not back yet, beside the downloaded ones.";
         }
         return applied;
     }

@@ -113,7 +113,8 @@ flm pull qwen3.5-oga-hipep:9b --update
   them are there, so an interrupted download leaves the model as it was and the same command resumes it. If a file
   then cannot be replaced (a running `flm` has the model open), the files already replaced are put back: the model is
   the revision it was, not a mix of two. The downloaded files stay in `.flm-update` for the next run; deleting that
-  folder gives the update up.
+  folder gives the update up. Only when the error says that files could not be put back does `.flm-update` also
+  hold installed files: then keep it, stop the running `flm` and run the command again.
 - Newer files are used only if this FastFlowLM can run them: when the repo has a `runtime_compatibility.json`, its
   hip-ep `min_version` must not be above the hip-ep version this FastFlowLM runs. Otherwise the model counts as up to date.
   That version is the one of the hip-ep FastFlowLM installs by itself (`hipep` in `flm list --check-updates --json`),

@@ -290,10 +290,10 @@ HttpResponse http_get(const std::string& url, bool use_hf_token) {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_data_to_string);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    apply_tls(curl, tls_settings());
-    // On top of that, verified even under FLM_INSECURE_DOWNLOAD, as a request with a token is:
-    // what this reads (a revision's file hashes, its runtime_compatibility.json) is what the
-    // downloaded files are then checked against.
+    // Verified even under FLM_INSECURE_DOWNLOAD, as a request with a token is: what this reads
+    // (a revision's file hashes, its runtime_compatibility.json) is what the downloaded files
+    // are then checked against. Nothing else sets its TLS options, so that switch's warning,
+    // which would be untrue here and would precede the JSON of `flm list --json`, is not printed.
     apply_tls(curl, verified_tls_settings());
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "FastFlowLM/1.0");
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);

@@ -140,7 +140,9 @@ enum class Status {
 struct Check {
     std::string tag;
     Status status = Status::Unknown;
-    std::string note;                ///< why Hugging Face was not asked, or why its newer files are not offered
+    /// \brief why Hugging Face was not asked, or why its newer files are not offered; with an
+    ///        update, the files of the repo it leaves out because they cannot be told to be new
+    std::string note;
     HfSource source;
     bool use_hf_token = false;
     /// \brief the installed revision comes from a record, not from the catalog
@@ -170,7 +172,8 @@ struct Check {
 /// \note A file that is not installed is new only if the installed revision did not have
 ///       it. A record an update wrote lists that revision whole; otherwise the Hub is
 ///       asked for it, one more request, and only when the repo has moved. If the Hub no
-///       longer has that revision, runtime_compatibility.json alone can be new.
+///       longer has that revision, runtime_compatibility.json alone can be new, and
+///       `note` names the other files an update then leaves out.
 /// \note The newest revision is that of `main` when the catalog pins a commit, which is
 ///       taken to be a commit of main: nothing here tells an older branch from a newer one.
 Check check(const std::string& tag, const nlohmann::json& entry, const nlohmann::json& catalog_records,
