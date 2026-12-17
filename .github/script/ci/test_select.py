@@ -545,6 +545,24 @@ class Rules(unittest.TestCase):
         self.assertEqual(ours["run_tests"], "true")
         self.assertEqual(legacy, ours)
 
+    def test_model_info_records_no_download_reads(self):
+        """Both selectors leave out a model_info.json change only to records of
+        files no catalog entry downloads (changes.inert_model_info)."""
+        s = Shared.load()
+        info = json.loads((REPO / changes.MODEL_INFO).read_text(encoding="utf-8"))
+        key = next(iter(info))
+        head = dict(info, **{key: info[key] + [{"type": "file", "oid": "0" * 40, "size": 1, "path": "README.md"}]})
+        sides = {"base": {changes.MODEL_LIST: s.catalog, changes.MODEL_INFO: json.dumps(info)},
+                 "head": {changes.MODEL_LIST: s.catalog, changes.MODEL_INFO: json.dumps(head)}}
+        git = SimpleNamespace(merge_base=None, show=lambda side, path: sides[side].get(path),
+                              changed_lines=lambda paths: "")
+        files = [changes.MODEL_INFO, "docs/index.md"]
+        legacy = changes.decide(files, git, s.catalog, s.engines, s.libs)
+        ours = ci_select.decide(files, s.manifest, git, s.catalog, s.engines, s.libs)
+        legacy.pull_request = ours.pull_request = True
+        self.assertEqual((ours.outputs()["run_tests"], ours.outputs()["build"]), ("false", "false"))
+        self.assertEqual(legacy.outputs(), ours.outputs())
+
     def test_also_adds_whatever_the_rule(self):
         m = small_manifest('  - {paths: ["**"], impact: runtime}\n',
                            '  - {paths: ["src/a/**"], unless: ["src/a/b/**"], add: [deb]}\n')

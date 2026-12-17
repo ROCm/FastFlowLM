@@ -162,6 +162,17 @@ proj, fc1, patch_embed) byte-identical; 2 REAL timeouts via `IDLE_BEFORE=1165,18
 the last 720p run, attention L 1024 x 8 in the last 1080p run): each ran 7 s idle + ~60 s timeout, then
 try 1 completed at once, and all outputs were byte-identical (Strix Halo, amdxdna 7.0.0-rc1).
 
+**HRX: every run switches fully (issue #1500).** HRX can load the overlay's context again between two
+runs of one encode, so the setup the last run left is not known to be there. A partial switch (or no
+switch, e.g. fc1 then fc2) then hangs until the 60 s timeout. With bad luck all three tries fail and the
+process HRX stream is left failed, so every later buffer allocation fails (`hrx_buffer_allocate failed`)
+until restart. Under `FLM_USE_HRX`, `overlay_state::after()` gives `OP_NONE` after every run, so each
+run writes the full switch, as minicpm5's MoE prefill overlay already does. XRT builds are unchanged.
+Strix Halo, HRX package, 5-view photo (5040 patches), `flm serve` + chat requests: before, 2 of 11
+requests stalled ~66 s (`DEADLINE_EXCEEDED`, try 1 completed); after, 0 stalls in 34 requests (also with
+a second model loaded in between and with faked failures), same answers. Warm 5-view encode
+1408-1463 -> 1445-1459 ms (+2-3%).
+
 ## Knobs
 
 `FLM_MINICPM_OCR_VISION=0` (no tower: images rejected), `FLM_MINICPM_OCR_VISION_FP32=1`

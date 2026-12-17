@@ -124,6 +124,15 @@
       ],
       "uses": []
     },
+    "embedding_gemma2_npu": {
+      "families": [
+        "embed-gemma2"
+      ],
+      "models": [
+        "embed-gemma2:740m"
+      ],
+      "uses": []
+    },
     "gemma_npu": {
       "families": [
         "gemma3"

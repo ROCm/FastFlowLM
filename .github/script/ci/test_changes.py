@@ -469,6 +469,11 @@ class Cli(unittest.TestCase):
             "src/detail/gemm/gemm.cpp": {"gemma4e", "gemma4e-flash"},
             "src/xclbins/Gemma3-4B-NPU2/a.xclbin": {"gemma3"},
             "src/common/AutoEmbeddingModel/modeling_gemma_embedding.cpp": {"embed-gemma"},
+            "src/common/AutoEmbeddingModel/modeling_embedding_gemma2.cpp": {"embed-gemma2"},
+            "src/include/AutoEmbeddingModel/modeling_embedding_gemma2.hpp": {"embed-gemma2"},
+            "src/common/AutoEmbeddingModel/auto_embedding_model.cpp": {"embed-gemma", "embed-gemma2"},
+            "src/lib/xrt/libembedding_gemma2_npu.so": {"embed-gemma2"},
+            "src/include/models/embedding_gemma2/flm/aie2p/embedding_gemma2_npu.hpp": {"embed-gemma2"},
             "src/common/decision/py_json.cpp": {"d3", "d1"},
             "src/common/decision/d1_contract.cpp": {"d1"},
             "src/common/AutoDecisionModel/d1_decision_model.cpp": {"d1"},
@@ -1363,7 +1368,8 @@ class Decide(unittest.TestCase):
         chat, prefix_cache and api, and asr too when one has audio."""
         real = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
         for fams, want in (({"d1"}, {"decision"}), ({"d3"}, {"decision"}),
-                           ({"embed-gemma"}, {"embedding"}), ({"whisper-v3"}, {"asr"}),
+                           ({"embed-gemma"}, {"embedding"}), ({"embed-gemma2"}, {"embedding"}),
+                           ({"whisper-v3"}, {"asr"}),
                            ({"r2t2"}, {"asr"}), ({"cohere-transcribe2"}, {"asr"}),
                            ({"qwen3"}, {"chat", "prefix_cache", "api"}),
                            ({"gemma4e"}, {"chat", "prefix_cache", "api", "asr"})):
@@ -1471,6 +1477,85 @@ class Decide(unittest.TestCase):
                             changes.MODEL_INFO: '{"lfm2:1b": [{"oid": "c"}], "g1": [{"oid": "d"}]}'})
         d = changes.decide([changes.MODEL_INFO], git, cat)
         self.assertEqual((d.new_models, d.families), (["gemma3:1b", "lfm2:1b"], {"lfm2", "gemma3-text"}))
+
+    def test_records_no_download_reads_are_inert(self):
+        """flm reads the model_info.json record of each file in an entry's
+        files and no other (download_records): a change to any other record
+        (a model card's README.md, a LICENSE) builds and tests nothing, also
+        beside documentation; one to a downloaded file's record is new
+        weights."""
+        cat = json.loads(catalog(qwen4__35b=("Qwen4-NPU2", "qwen4"), lfm2__1b=("LFM2", "lfm2")))
+        for tags in cat["models"].values():
+            for e in tags.values():
+                e["files"] = ["config.json", "model.q4nx"]
+        cat = json.dumps(cat)
+
+        def rec(path, oid):
+            return {"type": "file", "oid": oid, "size": 1, "path": path}
+
+        def info(card="a", weights="b", license_=True, **extra):
+            qwen4 = [rec("README.md", card), rec("config.json", "c"), rec("model.q4nx", weights)]
+            return json.dumps({"qwen4:35b": qwen4 + ([rec("LICENSE", "l")] if license_ else []),
+                               "lfm2:1b": [rec("config.json", "c"), rec("model.q4nx", "m")], **extra})
+
+        def decide(head_info, *files):
+            git = FakeGit(base={changes.MODEL_LIST: cat, changes.MODEL_INFO: info()},
+                          head={changes.MODEL_LIST: cat, changes.MODEL_INFO: head_info})
+            d = changes.decide([changes.MODEL_INFO, *files], git, cat)
+            d.pull_request = True
+            return d
+
+        for why, head_info in (("a model card's new hash", info(card="z")),
+                               ("records no download reads removed", info(license_=False))):
+            for files in ((), ("docs/docs/models/qwen.md",)):
+                with self.subTest(why=why, files=files):
+                    d = decide(head_info, *files)
+                    self.assertEqual((d.run_tests, d.inert, d.new_models, d.families, d.binary, d.builds()),
+                                     (False, [changes.MODEL_INFO], [], set(), [], False))
+                    self.assertIn("model_info.json records no download reads", d.summary())
+        # Beside other product code it selects nothing of its own.
+        d = decide(info(card="z"), "src/server/server.cpp")
+        self.assertEqual((d.run_tests, d.new_models, d.binary), (True, [], ["src/server/server.cpp"]))
+        # A downloaded file's new hash is new weights, whatever else changed.
+        d = decide(info(card="z", weights="y"))
+        self.assertEqual((d.inert, d.new_models, d.families), ([], ["qwen4:35b"], {"qwen4"}))
+        # So is a record without a path, which the lookup would fail on.
+        d = decide(info(card="z").replace('"path": "README.md"', '"name": "README.md"'))
+        self.assertEqual((d.inert, d.new_models), ([], ["qwen4:35b"]))
+        # A record set no entry uses (another catalog may) is not known to be
+        # inert: every suite, as for any change no family stands for.
+        d = decide(info(**{"other:1b": [rec("config.json", "c")]}))
+        self.assertEqual((d.inert, d.new_models, d.suites_value()), ([], [], "all"))
+        # Unknown sides compare as before: the whole record set.
+        self.assertFalse(changes.inert_model_info(None, cat))
+        self.assertIsNone(changes.download_records(None, ["config.json"]))
+
+    def test_preferred_source_downloads_count(self):
+        """A preferred_source downloads its own files, from the entry's record
+        set or its own (download_views): a change to the record of a file only
+        it downloads is new weights; one to a record neither reads is inert."""
+        def rec(path, oid):
+            return {"type": "file", "oid": oid, "size": 1, "path": path}
+
+        for key in ("lfm2:1b", "lfm2:1b@amd"):
+            with self.subTest(record_set=key):
+                cat = json.loads(catalog(lfm2__1b=("LFM2", "lfm2")))
+                patch = {"files": ["config.json", "q.bin"]} | ({"model_info_key": key} if "@" in key else {})
+                cat["models"]["lfm2"]["1b"].update(files=["config.json"], preferred_source=patch)
+                cat = json.dumps(cat)
+
+                def info(q="q", card="r"):
+                    sets = {"lfm2:1b": [rec("config.json", "c")]}
+                    sets.setdefault(key, [rec("config.json", "c")]).extend([rec("q.bin", q), rec("README.md", card)])
+                    return json.dumps(sets)
+
+                def decide(head):
+                    git = FakeGit(base={changes.MODEL_LIST: cat, changes.MODEL_INFO: info()},
+                                  head={changes.MODEL_LIST: cat, changes.MODEL_INFO: head})
+                    return changes.decide([changes.MODEL_INFO], git, cat)
+
+                self.assertEqual((decide(info(q="z")).inert, decide(info(q="z")).new_models), ([], ["lfm2:1b"]))
+                self.assertEqual(decide(info(card="z")).inert, [changes.MODEL_INFO])
 
     def test_families_missing_from_catalog_are_dropped(self):
         d = changes.decide(["src/lib/hrx/libqwen3_npu.so"], None, catalog(a__b=("A", "qwen3")))

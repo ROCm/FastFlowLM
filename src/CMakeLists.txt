@@ -646,6 +646,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     gpt_oss_npu
     whisper_npu
     gemma_embedding
+    embedding_gemma2_npu
     lfm2_npu
     lfm3_npu
     phi4_npu

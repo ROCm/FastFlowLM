@@ -646,6 +646,13 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             d.reasons.append("bench CI only: product builds, NPU tests and dev-kit jobs skipped")
             return d
 
+    files = changes.drop_inert_model_info(d, files, git, head_catalog_text)
+    if d.inert and not [f for f in files if cls(f) != "docs"]:
+        d.run_tests = False
+        d.suites = set()
+        d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
+        return d
+
     outside = [f for f in files if cls(f) == "outside"]
     if outside:
         d.outside = outside
