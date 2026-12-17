@@ -10,6 +10,7 @@
 #include "AutoModel/model_backend.hpp"
 #include "models/gemma/flm/aie2p/gemma_npu.hpp"
 #include "models/gemma4_12b/flm/aie2p/gemma4_12b_npu.hpp"
+#include "models/gemma4_moe/flm/aie2p/gemma4_moe_npu.hpp"
 #include "models/gemma4e/flm/aie2p/gemma4e_npu.hpp"
 #include "models/gemma4e_dflash/flm/aie2p/gemma4e_dflash.hpp"
 #include "models/gemma4e_dflash_flash/flm/aie2p/gemma4e_dflash_flash.hpp"
@@ -33,6 +34,7 @@
 #include "models/qwen2/flm/aie2p/qwen2_npu.hpp"
 #include "models/qwen2vl/flm/aie2p/qwen2vl_npu.hpp"
 #include "models/qwen3/flm/aie2p/qwen3_npu.hpp"
+#include "models/qwen3_rerank/flm/aie2p/qwen3_rerank_npu.hpp"
 #include "models/qwen3_5vl/flm/aie2p/qwen3_5vl_npu.hpp"
 #include "models/qwen3_6_moe/flm/aie2p/qwen3_6_moe_npu.hpp"
 #include "models/qwen3_8mtp/flm/aie2p/qwen3_8mtp_npu.hpp"
@@ -48,6 +50,7 @@
 #endif
 #if defined(FLM_ENABLE_CORE)
 #include "models/gemma4/core/dev04/gemma4_core_backend.hpp"
+#include "models/hunyuan/core/dev04/hunyuan_core_backend.hpp"
 #include "models/lfm2/core/dev04/lfm2_core_backend.hpp"
 #include "models/llama/core/dev04/llama_core_backend.hpp"
 #include "models/phi4/core/dev04/phi4_core_backend.hpp"
@@ -85,6 +88,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<qwen3_npu>(registry, "qwen3");
     RegisterFlm<qwen3_npu>(registry, "qwen3-it");
     RegisterFlm<qwen3_npu>(registry, "qwen3-tk");
+    RegisterFlm<qwen3_rerank_npu>(registry, "qwen3-reranker");
     RegisterFlm<qwen3vl_npu>(registry, "qwen3vl");
     RegisterFlm<qwen3vl_flash>(registry, "qwen3vl-flash");
     RegisterFlm<qwen3_5vl_npu>(registry, "qwen3.5");
@@ -113,6 +117,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<gemma4e_dflash>(registry, "gemma4e-dflash");
     RegisterFlm<gemma4e_dflash_flash>(registry, "gemma4e-dflash-flash");
     RegisterFlm<gemma4_12b_npu>(registry, "gemma4-12b");
+    RegisterFlm<gemma4_moe_npu>(registry, "gemma4-moe");
     RegisterFlm<hunyuan_npu>(registry, "hunyuan");
     RegisterFlm<hy_mem_npu>(registry, "hy-memory");
     RegisterFlm<inkling2_npu>(registry, "inkling-2");
@@ -156,6 +161,9 @@ void register_builtin_backends(BackendRegistry& registry) {
     registry.register_backend("lfm2", flm::backend::kCoreBackendId,
                               flm::lfm2::core_factory(),
                               flm::lfm2::core_traits());
+    registry.register_backend("hunyuan", flm::backend::kCoreBackendId,
+                              flm::hunyuan::core_factory(),
+                              flm::hunyuan::core_traits());
 #endif
 #if defined(FLM_ENABLE_OGA_HIPEP)
     registry.register_backend("qwen3.5", flm::backend::kOgaHipepBackendId,

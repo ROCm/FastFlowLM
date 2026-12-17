@@ -121,6 +121,16 @@
         "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
       }
     },
+    "qwen3-reranker:8b": {
+      "folder": "Qwen3-Reranker-8B-NPU2",
+      "kernels": {
+        "attn.xclbin": "xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4",
+        "dequant.xclbin": "xclbins-Dequant_Q4_1_w128x512",
+        "dequant_mm_bfp.xclbin": "xclbins-Qwen3_Reranker_dequant_mm_bfp_QWEN3_8B",
+        "layer.xclbin": "xclbins-generic_decoding_layer_QWEN3_8B",
+        "mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GENERIC"
+      }
+    },
     "qwen3vl-it:4b": {
       "folder": "Qwen3-VL-4B-Instruct-NPU2",
       "kernels": {
@@ -355,9 +365,13 @@
     "qwen4:35b-a3b": {
       "folder": "Qwen4-35B-A3B-NPU2",
       "kernels": {
+        "attn_bfp16c.xclbin": "xclbins-Qwen3_5_gated_attention_prefill_chunked",
         "decode.xclbin": "xclbins-Qwen4_decode_layer",
         "prefill_overlay.xclbin": "xclbins-Qwen4_prefill_overlay",
+        "q4m_vis.switches": "xclbins-Qwen4_vision_switches",
         "verify.xclbin": "xclbins-Qwen4_verify_layer",
+        "vision_attn2.xclbin": "xclbins-Qwen4_vision_switches",
+        "vision_gemm.xclbin": "xclbins-Qwen4_vision_switches",
         "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_QWEN3_6_35B-VISION-MM",
         "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION"
       },
@@ -604,6 +618,19 @@
       },
       "vlm": true
     },
+    "gemma4-it:26b-a4b": {
+      "folder": "Gemma4-26B-A4B-IT-NPU2",
+      "kernels": {
+        "gemma4_moe_decode.switches": "xclbins-Gemma4_26B_A4B_decode_switches",
+        "layer.xclbin": "xclbins-Gemma4_26B_A4B_moe_decoding",
+        "lm_head.xclbin": "xclbins-Gemma4_26B_A4B_lm_head_npu_bin",
+        "prefill_overlay.xclbin": "xclbins-Gemma4_26B_A4B_prefill_overlay",
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM",
+        "vision_mm_high_precision.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH",
+        "vision_attn.xclbin": "xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION"
+      },
+      "vlm": true
+    },
     "gpt-oss:20b": {
       "folder": "GPT-OSS-20B-NPU2",
       "kernels": {
@@ -756,6 +783,21 @@
         "cohere_enc.xclbin": "xclbins-cohere_asr_encoder_switches"
       }
     },
+    "parakeet-tdt-v2:0.6b": {
+      "folder": "Parakeet-TDT-0.6B-v2-NPU2",
+      "kernels": {
+        "block_fused.xclbin": "xclbins-parakeet_tdt_block_fused_g1",
+        "dec_loop.xclbin": "xclbins-parakeet_tdt_dec_loop_g1",
+        "dec_loop_e.xclbin": "xclbins-parakeet_tdt_dec_loop_g1"
+      }
+    },
+    "parakeet-tdt-v3:0.6b": {
+      "folder": "Parakeet-TDT-0.6B-v3-NPU2",
+      "kernels": {
+        "block_fused.xclbin": "xclbins-parakeet_tdt_block_fused_g1",
+        "dec_loop_v3.xclbin": "xclbins-parakeet_tdt_dec_loop_g1"
+      }
+    },
     "whisper-v3:turbo": {
       "folder": "Whisper-V3-Turbo-NPU2",
       "kernels": {
@@ -783,6 +825,18 @@
         "mm.xclbin": "xclbins-Embedding_Gemma_MM",
         "mv.xclbin": "xclbins-Embedding_Gemma_mv",
         "sliding_attn.xclbin": "xclbins-Embedding_Gemma_gemma_embed_attention_sliding_non_causal_mask"
+      }
+    },
+    "embed-gemma2:740m": {
+      "folder": "EmbeddingGemma-2-NPU2",
+      "kernels": {
+        "attn_global.xclbin": "xclbins-Embedding_Gemma2_attention_global_mqa",
+        "attn_sliding.xclbin": "xclbins-Embedding_Gemma2_attention_sliding_chunked",
+        "eg2.switches": "xclbins-Embedding_Gemma2_eg2_switches",
+        "mm.xclbin": "xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU",
+        "vision_attn.xclbin": "xclbins-Embedding_Gemma2_attention_vision",
+        "vision_mm.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM",
+        "vision_mm_high_precision.xclbin": "xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH"
       }
     },
     "d3:lite": {

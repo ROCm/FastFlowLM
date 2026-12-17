@@ -43,10 +43,14 @@ NPU_TEST = HERE.parent / "npu_test"
 API_TESTS = REPO / "src" / "test" / "openai_api_test"
 sys.path.insert(0, str(HERE.parent))
 from npu_test import harness  # noqa: E402
+from npu_test.suites import api as api_suite  # noqa: E402
 
 # Set to True by the change that adds tier= (and sensitive= / os_reviewed=)
 # to the API modules' @case: until then they have none to check.
 API_MODULES_TAGGED = True
+# The API modules' tiers (flm_api.TIERS): the harness's, and manual for a
+# case that needs an environment no CI job provides, which CI never runs.
+API_CASE_TIERS = (*harness.CASE_TIERS, "manual")
 
 
 def npu_test_files() -> list[Path]:
@@ -101,21 +105,32 @@ class CaseSite:
         return self.values("tier")
 
     def reach(self) -> list:
-        """The case's body and, transitively, the module functions and methods it names."""
+        """The case's body and, transitively, the functions and methods it
+        names: its module's, and those of a sibling test module it imports
+        them from (from test_x import f, or import test_x and test_x.f),
+        whose own helpers are followed in turn."""
         nodes, seen = list(self.body), set()
-        queue = list(self.body)
+        queue = [(stmt, self.module) for stmt in self.body]
         while queue:
-            for node in ast.walk(queue.pop()):
-                target = None
+            top, module = queue.pop()
+            for node in ast.walk(top):
+                target, owner = None, module
                 if isinstance(node, ast.Name):
-                    target = self.module.functions.get(node.id)
-                elif (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-                      and node.value.id == "self" and self.owner_class):
-                    target = self.module.methods.get((self.owner_class, node.attr))
+                    target = module.functions.get(node.id)
+                    if target is None and node.id in module.imported:
+                        owner, name = module.imported[node.id]
+                        owner = module.sibling(owner)
+                        target = owner.functions.get(name) if owner else None
+                elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                    if node.value.id == "self" and self.owner_class and module is self.module:
+                        target = module.methods.get((self.owner_class, node.attr))
+                    elif node.value.id in module.imported_modules:
+                        owner = module.sibling(module.imported_modules[node.value.id])
+                        target = owner.functions.get(node.attr) if owner else None
                 if target is not None and id(target) not in seen:
                     seen.add(id(target))
                     nodes += target.body
-                    queue += target.body
+                    queue += [(stmt, owner) for stmt in target.body]
         return nodes
 
 
@@ -124,17 +139,32 @@ class Module:
 
     def __init__(self, path: Path, source: str | None = None, api: bool = False):
         self.path = path
+        self.api = api
         self.tree = ast.parse(source if source is not None else path.read_text(encoding="utf-8"))
         self.functions = {n.name: n for n in self.tree.body
                           if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         self.methods = {(c.name, n.name): n for c in self.tree.body if isinstance(c, ast.ClassDef)
                         for n in c.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        # What it imports from sibling test modules (test_*.py beside it):
+        # local name -> (module, function) for from test_x import f, and
+        # local name -> module for import test_x. The api suite reads the
+        # same imports to run the modules that use a changed one's helpers.
+        self.imported, self.imported_modules = api_suite.sibling_imports(self.tree)
         self.sites: list[CaseSite] = []
         self._with_calls: set[int] = set()
         if api:
             self._api_sites()
         else:
             self._visit(self.tree, None, "")
+
+    def sibling(self, name: str) -> "Module | None":
+        """The test module name beside this one, parsed once per run (so
+        modules that import from each other reach each function once);
+        None if there is none."""
+        path = self.path.parent / f"{name}.py"
+        if path not in _SIBLINGS:
+            _SIBLINGS[path] = Module(path, api=self.api) if path.is_file() else None
+        return _SIBLINGS[path]
 
     def _visit(self, node, function, owner_class) -> None:
         if isinstance(node, ast.ClassDef):
@@ -179,6 +209,9 @@ class Module:
                                                False, node.body, "", False, self, ""))
 
 
+_SIBLINGS: dict = {}  # Module.sibling's: path -> Module, or None
+
+
 def is_case_call(node) -> bool:
     return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
             and node.func.attr == "case")
@@ -201,17 +234,19 @@ def first_statement(body: list):
     return None
 
 
-def problems(sites: list[CaseSite], gated: bool = True) -> list[str]:
-    """What is wrong with these cases' tags; gated: npu_test cases, which call case.gate()."""
+def problems(sites: list[CaseSite], gated: bool = True,
+             known_tiers: tuple = harness.CASE_TIERS) -> list[str]:
+    """What is wrong with these cases' tags; gated: npu_test cases, which call
+    case.gate(); known_tiers: the tiers they may name."""
     out = []
     for s in sites:
         if "tier" not in s.keywords:
             out.append(f"{s.where}: no tier= (core, variant or full; a new case is full)")
             continue
         tiers = s.tier_values()
-        bad = [t for t in tiers if t is not None and t not in harness.CASE_TIERS]
+        bad = [t for t in tiers if t is not None and t not in known_tiers]
         if bad:
-            out.append(f"{s.where}: tier {bad[0]!r} is not one of {', '.join(harness.CASE_TIERS)}")
+            out.append(f"{s.where}: tier {bad[0]!r} is not one of {', '.join(known_tiers)}")
         scope = s.literal("scope")
         if "scope" in s.keywords and scope not in harness.SCOPES:
             out.append(f"{s.where}: scope must be one of {', '.join(harness.SCOPES)}")
@@ -250,13 +285,48 @@ class Tiers(unittest.TestCase):
             self.skipTest("the API modules' @case takes no tier yet (API_MODULES_TAGGED)")
         sites = api_sites()
         self.assertGreater(len(sites), 100)
-        self.assertEqual(problems(sites, gated=False), [])
+        self.assertEqual(problems(sites, gated=False, known_tiers=API_CASE_TIERS), [])
 
     def test_a_case_left_untagged_is_full(self):
         """The harness's default, so a case the lint has not seen yet still starts on the nightly."""
         ctx = harness.Context.__new__(harness.Context)
         case = harness.Context.case(ctx, "chat", "x")
         self.assertEqual(case.tier, "full")
+
+
+class ShutdownCases(unittest.TestCase):
+    """suites/shutdown.py: /bye on every GPU model, the two Ctrl+C exits (one
+    process-wide console handler, whatever the model) on the smallest below
+    the full tier."""
+
+    MODELS = {"big:27b": 27e9, "small:1b": 1e9, "mid:9b": 9e9}
+
+    def run_suite(self, tier, required=()):
+        from npu_test.suites import shutdown
+        plan = SimpleNamespace(suite=lambda name: list(self.MODELS), required=list(required),
+                               model=lambda m: SimpleNamespace(size=self.MODELS[m]))
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = harness.Context(flm_bin="flm", label="windows-hipep-x", tier=tier, plan=plan,
+                                  out_dir=Path(tmp), request_timeout=1)
+            with mock.patch.object(shutdown, "serve"), mock.patch.object(shutdown, "run_prompt"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                shutdown.run(ctx)
+            ran = {(r.case, r.model) for r in ctx.results}
+            left = {(d["case"], d["model"]) for d in ctx.deselected}
+        return ran, left
+
+    def test_below_the_full_tier(self):
+        ran, left = self.run_suite("pr")
+        ctrl_c = {"serve-ctrl-c", "run-ctrl-c"}
+        self.assertEqual(ran, {("run-bye", m) for m in self.MODELS} | {(c, "small:1b") for c in ctrl_c})
+        self.assertEqual(left, {(c, m) for c in ctrl_c for m in ("big:27b", "mid:9b")})
+        # A model the change adds runs every case.
+        ran, _ = self.run_suite("pr", required=["big:27b"])
+        self.assertIn(("serve-ctrl-c", "big:27b"), ran)
+
+    def test_the_full_tier_runs_every_case(self):
+        ran, left = self.run_suite("full")
+        self.assertEqual((len(ran), left), (9, set()))
 
 
 class Selection(unittest.TestCase):
@@ -294,6 +364,21 @@ class Selection(unittest.TestCase):
             ctx = self.ctx(tier, mq_live=True)
             self.assertEqual({self.run_case(ctx, t) for t in harness.CASE_TIERS}, {harness.PASS})
 
+    def test_a_core_only_model_leaves_its_variant_cases(self):
+        """--core-only-models (Test Windows HIPEP's smoke model standing in for
+        shared code): its variant cases are the nightly's, on the primary
+        variant too; the run's other models keep theirs."""
+        for primary in (False, True):
+            ctx = self.ctx(primary=primary, core_only_models=("smoke",))
+            self.assertEqual([self.run_case(ctx, t, model="smoke") for t in harness.CASE_TIERS],
+                             [harness.PASS, "deselected", "deselected"])
+            self.assertEqual(self.run_case(ctx, "variant", model="other"), harness.PASS)
+        # A sensitive case still runs, and the full tier runs every case.
+        ctx = self.ctx(sensitive=("os",), core_only_models=("smoke",))
+        self.assertEqual(self.run_case(ctx, "variant", sensitive=("os",), model="smoke"), harness.PASS)
+        ctx = self.ctx("full", core_only_models=("smoke",))
+        self.assertEqual(self.run_case(ctx, "variant", model="smoke"), harness.PASS)
+
     def test_sensitive_selects_whatever_the_tier_and_the_switch(self):
         for mq_live in (False, True):
             ctx = self.ctx(sensitive=("os",), mq_live=mq_live)
@@ -302,6 +387,17 @@ class Selection(unittest.TestCase):
             self.assertEqual(self.run_case(ctx, "full", sensitive=("runtime",)), "deselected")
             self.assertEqual(self.run_case(ctx, "full"), "deselected")
         self.assertEqual(self.run_case(self.ctx(), "full", sensitive=("os",)), "deselected")
+
+    def test_a_changed_case_runs_whatever_its_tier(self):
+        """case.gate(changed=True): the suite says the change touches what
+        the case runs (api's rules-only auto server), as for an added model."""
+        ctx = self.ctx(mq_live=True)
+        for tier in ("variant", "full"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with ctx.case("s", tier, "m", tier=tier) as case:
+                    case.gate(changed=True)
+            self.assertEqual((ctx.results[-1].case, ctx.results[-1].status), (tier, harness.PASS))
+        self.assertEqual(self.run_case(ctx, "variant"), "deselected")
 
     def test_a_suite_asked_for_in_full(self):
         ctx = self.ctx(mq_live=True)
@@ -328,7 +424,7 @@ class Selection(unittest.TestCase):
         self.assertEqual(len(report["deselected"]), 1)
         self.assertEqual(report["results"][0]["tier"], "core")
         self.assertEqual(report["selection"], {"sensitive": [], "mq_live": False, "primary": False,
-                                               "case_tiers": True})
+                                               "case_tiers": True, "api_modules": [], "core_only_models": []})
         self.assertIn("1 cases left to another tier", harness.render_markdown(report))
 
     def test_bad_tags_are_refused(self):
@@ -406,8 +502,12 @@ class Plumbing(unittest.TestCase):
 
     def test_the_switch_and_the_selectors(self):
         """CI_MQ_LIVE from the repository variable, off unless it is "true"; os on
-        Windows XRT, runtime on Linux HRX, the primary variant on Linux XRT."""
-        self.assertIn("\nenv:\n  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' }}\n", self.workflow)
+        Windows XRT, runtime on Linux HRX, the primary variant on Linux XRT and,
+        for the oga-hipep backend no other job runs, on Windows HIPEP."""
+        # Never in a merge queue entry's run, which runs the variant cases
+        # on every job (test_merge_queue.py evaluates it per event).
+        self.assertIn("\nenv:\n  CI_MQ_LIVE: ${{ vars.CI_MQ_LIVE == 'true' && github.event_name != 'merge_group' }}\n",
+                      self.workflow)
         # The rollback switch: on unless the variable says off; a release runs every case.
         self.assertIn("\n  FLM_CASE_TIERS: ${{ (inputs.release || vars.FLM_CASE_TIERS == 'off') && 'off' || 'on' }}\n",
                       self.workflow)
@@ -415,10 +515,14 @@ class Plumbing(unittest.TestCase):
         def with_block(label: str) -> str:
             start = self.workflow.index(f"          label: {label}\n")
             return self.workflow[start:self.workflow.index("\n\n", start)]
-        self.assertIn("sensitive: os", with_block("windows-xrt"))
-        self.assertIn("sensitive: runtime", with_block("linux-hrx-portable"))
-        self.assertIn('primary-variant: "true"', with_block("linux-xrt-portable"))
-        self.assertEqual(self.workflow.count("primary-variant:"), 1)
+        # Each portable test job's label is its part's; both parts keep its sensitivities.
+        self.assertIn("sensitive: os", with_block("${{ matrix.part == 'chat' && 'windows-xrt-chat' || 'windows-xrt' }}"))
+        self.assertIn("sensitive: runtime",
+                      with_block("${{ matrix.part == 'chat' && 'linux-hrx-portable-chat' || 'linux-hrx-portable' }}"))
+        self.assertIn('primary-variant: "true"',
+                      with_block("${{ matrix.part == 'chat' && 'linux-xrt-portable-chat' || 'linux-xrt-portable' }}"))
+        self.assertIn('primary-variant: "true"', with_block("windows-hipep-${{ matrix.id }}"))
+        self.assertEqual(self.workflow.count("primary-variant:"), 2)
 
 
 class Scanner(unittest.TestCase):
@@ -481,6 +585,16 @@ class Scanner(unittest.TestCase):
                           "def helper():\n    pass\n", api=True)
         self.assertEqual(len(found), 1)
         self.assertIn(" a:", found[0])
+
+    def test_manual_is_an_api_tier_only(self):
+        """An API case may be manual (flm_api.TIERS); an npu_test case may not."""
+        api = "@case(tier='manual')\ndef a(api):\n    pass\n"
+        self.assertEqual(problems(Module(API_TESTS / "test_x.py", api, api=True).sites, gated=False,
+                                  known_tiers=API_CASE_TIERS), [])
+        found = self.scan("def run(ctx):\n"
+                          "    with ctx.case('s', 'a', tier='manual') as case:\n        case.gate()\n")
+        self.assertEqual(len(found), 1)
+        self.assertIn("'manual' is not one of", found[0])
 
 
 if __name__ == "__main__":

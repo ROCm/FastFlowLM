@@ -152,6 +152,17 @@ TEST_JOBS = {
     ("windows", "xrt"): "Test Windows XRT",
     ("windows", "hrx"): "Test Windows HRX",
 }
+# The other parts of a product test job split into parts (build-and-test.yml
+# runs each one's chat suite as a job of its own): they test the same
+# package, so the staged files count as tested only when they pass too. A run
+# from before the split has no such job; its absence does not count.
+# devkit_check.py checks that the workflow names these jobs too.
+TEST_JOB_PARTS = {
+    ("linux", "xrt"): ("Test Linux XRT portable (chat)",),
+    ("linux", "hrx"): ("Test Linux HRX portable (chat)",),
+    ("windows", "xrt"): ("Test Windows XRT (chat)",),
+    ("windows", "hrx"): ("Test Windows HRX (chat)",),
+}
 MANIFEST_ARTIFACT = "devkit-stage-manifest-{os}-{runtime}"
 MANIFEST_FILE = "manifest.json"
 MANIFEST_SCHEMA = 2
@@ -711,7 +722,13 @@ def check_jobs(jobs: list) -> tuple[list[str], dict]:
     if stage is None or stage.get("conclusion") != "success":
         why.append(f"its {STAGE_JOB} job did not run or pass "
                    f"({stage.get('conclusion') if stage else 'not found'}): it staged nothing to swap")
-    tests = {key: (by_name.get(name) or {}).get("conclusion") or "not run" for key, name in TEST_JOBS.items()}
+    tests = {}
+    for key, name in TEST_JOBS.items():
+        result = (by_name.get(name) or {}).get("conclusion") or "not run"
+        for part in TEST_JOB_PARTS.get(key, ()):
+            if result == "success" and part in by_name:
+                result = by_name[part].get("conclusion") or "not run"
+        tests[key] = result
     return why, tests
 
 
@@ -865,9 +882,18 @@ def main_moved(git: Git, since: str, until: str) -> list[str]:
 # NON_CODE.
 # npu_test's pr-tier table (plan.py PR_CHAT) needs no entry for a new
 # family (it gets its smallest model), so a new model needs no harness edit.
+# Everything that builds, checks or writes the devkit-libs-* a swap takes:
+# the engine build actions (devkit-build-lib-lin and -win: what a job
+# uploads, under which name, and whether it runs the whole-set checks),
+# their checks (devkit-build-lib-check: HRX linkage, the singleton check)
+# and the shards' assembly (devkit_engine_shards.py, the
+# devkit-build-lib-assemble action).
 SWAP_CI_PATHS = (
     ".github/script/ci/devkit_stage.py", ".github/script/ci/devkit_overlay.py",
     ".github/script/ci/devkit_swap.py", ".github/script/ci/devkit_check.py",
+    ".github/script/ci/devkit_engine_shards.py", ".github/actions/devkit-build-lib-assemble/",
+    ".github/actions/devkit-build-lib-lin/", ".github/actions/devkit-build-lib-win/",
+    ".github/actions/devkit-build-lib-check/",
     ".github/actions/devkit-stage-apply/", ".github/actions/detect-changes/",
     ".github/actions/lin-build/", ".github/actions/win-build/",
     ".github/workflows/build-and-test.yml", ".github/workflows/lin-build.yml",

@@ -499,10 +499,12 @@ void HttpSession::prepare_response_headers(http::response_header<>& headers, boo
 
     const std::string method = req_.method() == http::verb::unknown ? "UNKNOWN" : std::string(http::to_string(req_.method()));
     const char* route = server_.routes.count(method + " " + path) ? path.c_str() : "unmatched";
-    // One stdio write, framed on both ends even when another thread is printing a partial line.
-    std::fprintf(stdout, "\nflm.http_response id=%s method=%s route=%s status=%u\n",
-                 id.data(), method.c_str(), route, headers.result_int());
-    std::fflush(stdout);  // Make the record visible in a redirected server log before the reply.
+    // One string, framed on both ends even when another thread is printing a partial line. It goes
+    // through std::cout: under `flm serve`'s async console the writer thread prints it, so the reply
+    // never waits on a redirected stdout. The record can reach the log just after the reply.
+    const std::string record = "\nflm.http_response id=" + std::string(id.data()) + " method=" + method +
+                               " route=" + route + " status=" + std::to_string(headers.result_int()) + "\n";
+    std::cout << record << std::flush;
 }
 
 ///@brief write response

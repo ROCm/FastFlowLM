@@ -82,7 +82,7 @@ private:
     std::thread th;   // last: started after the members it uses
 };
 
-struct inkling2_npu::Impl {
+struct FLM_ENGINE_LOCAL inkling2_npu::Impl {
     LM_Config config;
     npu_xclbin_manager* npu = nullptr;
     int MAX_L = 0;

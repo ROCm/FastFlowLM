@@ -61,27 +61,44 @@ def log_since(path: str, offset: int) -> str:
         return f.read().decode("utf-8", errors="replace")
 
 
-def post(api: Api, path: str, body: dict[str, Any]) -> int:
+def post(api: Api, path: str, body: dict[str, Any]) -> tuple[int, str | None]:
+    """The status and the response's x-request-id (only /v1 routes carry one)."""
     base = api.url[: -len("/v1/chat/completions")]
     req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=api.timeout) as r:
             r.read()
-            return r.status
+            return r.status, r.headers.get("x-request-id")
     except urllib.error.HTTPError as e:
         e.read()
-        return e.code
+        return e.code, e.headers.get("x-request-id")
+
+
+def wait_for_record(path: str, offset: int, request_id: str | None, timeout: float = 5.0) -> None:
+    """Wait until the request's flm.http_response record is in the log. The server's console writer
+    can print it, and the request's own lines queued before it, just after the reply."""
+    if not request_id:
+        return
+    record = f"flm.http_response id={request_id} ".encode()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            if record in f.read():
+                return
+        time.sleep(0.05)
 
 
 def check(api: Api, path: str, make_body, *, generates: bool, query: bool = False) -> None:
     log, content_on = declared()
     marker = "zqx" + uuid.uuid4().hex[:12]
     start = log_size(log)
-    status = post(api, path + ("?note=" + marker if query else ""), make_body(marker))
+    status, request_id = post(api, path + ("?note=" + marker if query else ""), make_body(marker))
     if status >= 400 and path.endswith("embeddings"):
         raise Skip(f"{path} answered {status} (no embedding model loaded?)")
     expect(status == 200, f"{path} answered {status}")
+    wait_for_record(log, start, request_id)
     text = log_since(log, start)
     # the request log may cut long text to its ends: look for the marker's first half too
     found = marker[:9] in text
@@ -133,8 +150,12 @@ def test_generate_prompt_and_system_are_not_logged(api: Api) -> None:
         generates=True)
 
 
-@case(tier="full", os_reviewed=OS_REVIEWED)
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def test_embeddings_input_is_not_logged(api: Api) -> None:
+    """The /v1/embeddings input is not logged.
+
+    Manual: needs embed-gemma:300m loaded on the server under test.
+    """
     check(api, "/v1/embeddings", lambda m: {"model": "embed-gemma:300m", "input": m}, generates=False)
 
 

@@ -751,6 +751,75 @@ int main(int argc, char* argv[]) {
                 {"type":"function_call_output","call_id":"call_A","output":"sun"}
             ]})");
         const auto messages = flm::responses::to_chat_request(history).at("messages");
+        auto batch = json::parse(R"([{"role":"assistant","tool_calls":[{"id":"A"},{"id":"B"}]},
+            {"role":"tool","tool_call_id":"B","content":"text sibling"},
+            {"role":"tool","tool_call_id":"A","content":[{"type":"image_url"}]}])");
+        auto bad = batch;
+        bad[0]["tool_calls"].erase(1); bad.erase(1); bad.back()["tool_call_id"] = "B";
+        auto binding_error = flm::chat::order_parallel_tool_results(bad, {}, true);
+        failures += check("single wrong ID", binding_error ? binding_error->param : "accepted", "messages[1].tool_call_id");
+        binding_error = flm::chat::order_parallel_tool_results(batch, {}, true);
+        failures += check("mixed result batch moves whole rows", !binding_error && batch[1]["content"].is_array() &&
+            batch[2]["content"] == "text sibling" ? "bound" : "wrong", "bound");
+        auto expect_binding_error = [&](json rows, const char* path) {
+            const auto err = flm::chat::order_parallel_tool_results(rows, {}, true);
+            failures += check("invalid image batch", err ? err->param : "accepted", path);
+        };
+        expect_binding_error(json::array({batch[0],batch[1],batch[1]}), "messages[2].tool_call_id");
+        expect_binding_error(json::array({batch[0],batch[1]}), "messages[0].tool_calls[1].id");
+        expect_binding_error(json::array({batch[0],{{"role","user"},{"content","later"}},batch[1]}), "messages[2].tool_call_id");
+        auto mixed = batch;
+        mixed[2]["content"] = json::array({{{"type","input_audio"},{"input_audio",{{"data","AA=="}}}}});
+        expect_binding_error(mixed, "messages[2].content[0].type");
+        mixed = batch;
+        mixed[2]["audios"] = {"AA=="};
+        expect_binding_error(mixed, "messages[2].audios");
+        mixed = batch;
+        mixed[0]["tool_responses"] = json::array({{{"name","f"},{"response","inline"}}});
+        expect_binding_error(mixed, "messages[0].tool_responses");
+        auto pure_text = json::array({batch[0],batch[2]});
+        failures += check("text-only incomplete batch unchanged", flm::chat::order_parallel_tool_results(pure_text, {}, true) ? "rejected" : "kept", "kept");
+        json normalized = {{"role","tool"},{"tool_call_id","A"},{"images",{"abcd","efgh"}},
+            {"content",json::parse(R"([{"type":"image"},{"type":"text","text":"one"},{"type":"image"}])")}};
+        const auto digest = flm::chat::tool_image_checksum(normalized);
+        flm::chat::ToolImageCacheKeys original;
+        original.record(normalized,1,3);
+        failures += check("user image keeps pixel hash", original.bind(0,17) == 17 && original.bind(3,17) == 17 ? "kept" : "changed", "kept");
+        for (int change = 0; change < 3; ++change) {
+            auto edited = normalized;
+            if (change == 0) std::swap(edited["images"][0], edited["images"][1]);
+            if (change == 1) std::swap(edited["content"][0], edited["content"][1]);
+            if (change == 2) edited["tool_call_id"] = "B";
+            flm::chat::ToolImageCacheKeys changed;
+            changed.record(edited,1,3);
+            failures += check("identical rendered pixels still bound to the right result", changed.bind(1,17) != original.bind(1,17) ? "miss" : "hit", "miss");
+            failures += check("changed tool image cache key", flm::chat::tool_image_checksum(edited) == digest ? "hit" : "miss", "miss");
+        }
+        const auto image_history = flm::responses::to_chat_request(json::parse(R"({
+            "model":"m", "input":[
+                {"role":"user","content":"Read the image"},
+                {"type":"function_call","name":"read_image","call_id":"call_image","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_image","output":[
+                    {"type":"input_text","text":"Result: "},
+                    {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+                ]}
+            ]})")).at("messages");
+        failures += check("image tool result keeps role and call ID",
+                          image_history.back().at("role").get<std::string>() + ":" +
+                          image_history.back().at("tool_call_id").get<std::string>(), "tool:call_image");
+        failures += check("image tool result keeps text and image parts",
+                          image_history.back().at("content").dump(),
+                          R"([{"type":"text","text":"Result: ","_source_path":"input[2].output[0].text"},{"type":"image_url","_source_path":"input[2].output[1].image_url","image_url":{"url":"data:image/png;base64,AAAA"}}])");
+        try {
+            flm::responses::to_chat_request(json::parse(R"({
+                "model":"m", "input":[
+                    {"type":"function_call","name":"read_image","call_id":"call_image","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"call_image","output":[{"type":"input_audio","data":"x"}]}
+                ]})"));
+            failures += check("unsupported tool media is rejected", "accepted", "rejected");
+        } catch (const flm::responses::request_error& e) {
+            failures += check("unsupported tool media names its field", e.param, "input[1].output[0].type");
+        }
         failures += check("instructions", messages.at(0).at("content").get<std::string>(), "Be brief.");
         failures += check("user input", messages.at(1).at("content").get<std::string>(), "Both places?");
         std::vector<std::string> calls, results;

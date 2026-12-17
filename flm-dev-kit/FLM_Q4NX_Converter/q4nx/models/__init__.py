@@ -20,6 +20,7 @@ from .qwen2vl import Qwen2VL
 from .gemma3 import Gemma3
 from .gemma4 import Gemma4
 from .gemma4_12b import Gemma4_12B
+from .gemma4_moe import Gemma4MoE
 from .phi4 import Phi4
 from .gpt_oss import GPTOSS
 from .nanbeige import Nanbeige
@@ -42,4 +43,5 @@ from .qwen3_asr import Qwen3ASR
 from .inkling2 import Inkling2Loop
 from .minicpm5 import MiniCPM5MoE
 from .qwen4_moe import Qwen4_A3B
-__all__ = ['Qwen3VL', 'Llama', 'LFM2', 'LFM3', 'Qwen3', 'Qwen2', 'Qwen2VL', 'Gemma3', 'Gemma4', 'Gemma4_12B', 'Phi4', 'GPTOSS', 'Nanbeige', 'Qwen35', 'Qwen35_2B', 'Qwen35_9B', 'Qwen35_08B', 'Qwen35_27B', 'Qwen35Omni', 'QWEN35_A3B', 'HunyuanDense', 'Qwen38_27B', 'MiniCPM_V_1B', 'MiniCPM_V_1B_BF16', 'MiniCPM_V_1B_Q80', 'MiniCPM_OCR_1B', 'DFlash', 'Qwen38DFlash2','MiniCPM_V_35B_A3B', 'HyMemory30BA3B', 'Qwen3ASR', 'Inkling2Loop', 'Inkling2DFlash2', 'LFM3DSpark', 'MiniCPM5MoE', 'Qwen4_A3B', 'Gemma4MTP']
+from .embedding_gemma2 import EmbeddingGemma2
+__all__ = ['Qwen3VL', 'Llama', 'LFM2', 'LFM3', 'Qwen3', 'Qwen2', 'Qwen2VL', 'Gemma3', 'Gemma4', 'Gemma4_12B', 'Gemma4MoE', 'Phi4', 'GPTOSS', 'Nanbeige', 'Qwen35', 'Qwen35_2B', 'Qwen35_9B', 'Qwen35_08B', 'Qwen35_27B', 'Qwen35Omni', 'QWEN35_A3B', 'HunyuanDense', 'Qwen38_27B', 'MiniCPM_V_1B', 'MiniCPM_V_1B_BF16', 'MiniCPM_V_1B_Q80', 'MiniCPM_OCR_1B', 'DFlash', 'Qwen38DFlash2','MiniCPM_V_35B_A3B', 'HyMemory30BA3B', 'Qwen3ASR', 'Inkling2Loop', 'Inkling2DFlash2', 'LFM3DSpark', 'MiniCPM5MoE', 'Qwen4_A3B', 'Gemma4MTP', 'EmbeddingGemma2']

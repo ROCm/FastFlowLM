@@ -253,7 +253,7 @@ class model_list {
 
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
                 if (flm::is_whisper_family(model_type)) continue;
-                else if (model_type == "embed-gemma") continue;
+                else if (model_type == "embed-gemma" || model_type == "embed-gemma2") continue;
                 else if (model_type == "d3" || model_type == "d1-omni" || model_type == "d1") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, model_info] : model_subset.items()) {
                     nlohmann::json model_entry = {
@@ -283,6 +283,7 @@ class model_list {
             bool audio = false;        ///< takes audio
             bool thinking = false;     ///< can reason before it answers
             bool embedding = false;    ///< returns embeddings
+            bool rerank = false;       ///< scores documents against a query
             long long context_length = 0;   ///< tokens; 0 when the entry names none
 
             /// \brief the capabilities in Ollama's words, completion first
@@ -294,6 +295,7 @@ class model_list {
                 if (audio) out.push_back("audio");
                 if (thinking) out.push_back("thinking");
                 if (embedding) out.push_back("embedding");
+                if (rerank) out.push_back("rerank");
                 return out;
             }
         };
@@ -328,6 +330,10 @@ class model_list {
                 record.embedding = true;
                 return record;
             }
+            if (kind == flm::catalog::kRerankModelKind) {
+                record.rerank = true;
+                return record;
+            }
             if (flm::is_transcription_only_family(family)) {
                 record.audio = true;
                 return record;
@@ -354,11 +360,12 @@ class model_list {
                 entry["context_length"] = record.context_length;
             }
             nlohmann::json input = nlohmann::json::array();
-            if (record.completion || record.embedding) input.push_back("text");
+            if (record.completion || record.embedding || record.rerank) input.push_back("text");
             if (record.vision) input.push_back("image");
             if (record.audio) input.push_back("audio");
             nlohmann::json output = nlohmann::json::array();
             if (record.embedding) output.push_back("embeddings");
+            else if (record.rerank) output.push_back("scores");
             else if (record.completion || record.audio) output.push_back("text");
             entry["architecture"] = {{"input_modalities", input}, {"output_modalities", output}};
             nlohmann::json parameters = nlohmann::json::array();
@@ -385,7 +392,7 @@ class model_list {
 
             for (const auto& [model_type, model_subset] : this->config["models"].items()) {
                 if (flm::is_whisper_family(model_type)) continue;
-                else if (model_type == "embed-gemma") continue;
+                else if (model_type == "embed-gemma" || model_type == "embed-gemma2") continue;
                 else if (model_type == "d3" || model_type == "d1-omni" || model_type == "d1") continue;   // decision models answer /v1/systemone only
                 for (const auto& [size, catalog_entry] : model_subset.items()) {
                     // the entry as get_model_info resolves it, so the listing

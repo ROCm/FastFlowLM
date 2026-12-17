@@ -26,8 +26,6 @@ Compression=lzma
 
 SolidCompression=yes
 
-LicenseFile=terms.txt
-
 ChangesEnvironment=yes
 
 ; Icon configuration to preserve original background
@@ -40,6 +38,11 @@ UninstallDisplayIcon={app}\logo.ico
 
 ; SignTool=FLM_INC
 
+
+; Earlier releases shipped these license files; remove them on upgrade.
+[InstallDelete]
+Type: files; Name: "{app}\LICENSE_BINARY.txt"
+Type: files; Name: "{app}\LICENSE_RUNTIME.txt"
 
 [Files]
 
@@ -54,6 +57,7 @@ Source: "llama_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma_text_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma_embedding.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "embedding_gemma2_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "d3_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gpt_oss_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "lfm2_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -62,6 +66,7 @@ Source: "phi4_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen2_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen2vl_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "qwen3_rerank_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3vl_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3vl_flash.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_5vl_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -75,12 +80,14 @@ Source: "qwen3_6_moe_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_8mtp_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "qwen3_asr_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "cohere_asr_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "parakeet_tdt_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "nanbeige_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_flash.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_dflash.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4e_dflash_flash.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "gemma4_12b_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "gemma4_moe_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "hunyuan_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "hy_mem_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "inkling2_npu.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -108,10 +115,8 @@ Source: "logo.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "model_list.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "model_info.json"; DestDir: "{app}"; Flags: ignoreversion
 
-; License texts and third-party license notices
+; Third-party license notices
 Source: "THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "LICENSE_RUNTIME.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "LICENSE_BINARY.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 ; xclbins directory - recursively include all files
 Source: "..\xclbins\*"; DestDir: "{app}\xclbins"; Flags: ignoreversion recursesubdirs createallsubdirs

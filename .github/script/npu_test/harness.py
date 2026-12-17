@@ -34,7 +34,9 @@ check of the server that one model per job covers, which runs once per job
 once the merge queue is live. The tier gates nothing on the install and
 full tiers, whose own selection (plan.py, the suites' install checks) is
 unchanged. A model the change adds (--required-models) runs every case,
-whatever its tier: its own pull request is where it is tested in full.
+whatever its tier: its own pull request is where it is tested in full. So
+does a case whose suite says the change touches what it runs
+(case.gate(changed=True)).
 --case-tiers off (the repository variable FLM_CASE_TIERS, the rollback
 switch) turns the selection off, and every tier runs every case its suites
 reach, as before tiers. A case other than core calls case.gate() first,
@@ -112,7 +114,10 @@ class KnownFailures:
          "labels": ["*"], "owner": "<login>", "issue": "<url>", "expires": "YYYY-MM-DD",
          "why": "<one line>"}
     case, models and labels (the job's --label) are fnmatch patterns; models
-    and labels default to every one. A FAIL that matches an entry whose
+    and labels default to every one. A portable test job runs its chat suite
+    as a part of its own, labelled <label>-chat (build-and-test.yml): an
+    entry for that job's chat failures names <label>-chat, or <label>* for
+    both parts. A FAIL that matches an entry whose
     expires is today or later becomes a WARN that names the entry, so the
     run (the nightly above all) stays green and a new failure stands out. An
     expired entry is ignored: its failure fails the run again, and ci-alert
@@ -180,13 +185,16 @@ class Case:
         self.status = PASS
         self._started = 0.0
 
-    def gate(self) -> None:
+    def gate(self, changed: bool = False) -> None:
         """Ends the case, unrecorded, when this run does not select it.
 
         The first statement of every case that is not core: a with block
-        cannot skip its own body, so the case leaves it this way.
+        cannot skip its own body, so the case leaves it this way. changed:
+        the change touches what the case runs (the api suite's rules-only
+        auto server when test_auto_model.py changes), which selects it
+        whatever its tier, as a model the change adds does.
         """
-        if not self.ctx.selects(self.tier, self.suite, self.sensitive, self.model):
+        if not changed and not self.ctx.selects(self.tier, self.suite, self.sensitive, self.model):
             raise NotSelected(f"{self.tier} tier")
         if self.scope == "once" and self.ctx.once_only() and not self.ctx.added(self.model):
             key = (self.suite, self.name)
@@ -262,7 +270,7 @@ class Context:
                  verbose: bool = False,
                  model_extensions: list[str] | None = None,
                  sensitive: tuple = (), mq_live: bool = False, primary: bool = False,
-                 case_tiers: bool = True):
+                 case_tiers: bool = True, core_only_models: tuple = ()):
         self.flm_bin = flm_bin
         self.label = label
         self.tier = tier
@@ -272,8 +280,15 @@ class Context:
         self.sensitive = set(sensitive)
         self.mq_live = mq_live
         self.primary = primary
+        # Models whose variant cases this run leaves to the nightly
+        # (--core-only-models: Test Windows HIPEP's smoke model standing in
+        # for shared code, changes.py hipep_core_only).
+        self.core_only_models = set(core_only_models)
         # Suites that run every case whatever the tier (asr on --asr-full).
         self.full_suites: set[str] = set()
+        # API test modules the change touches (--api-modules): the api suite
+        # runs every case of theirs but the manual ones (suites/api.py).
+        self.api_modules: list[str] = []
         self.ran_once: set[tuple[str, str]] = set()
         self.deselected: list[dict] = []
         self.plan = plan
@@ -321,8 +336,9 @@ class Context:
         case of a model the change adds; a case sensitive to what
         --sensitive names runs whatever its tier (the selector does not
         depend on --mq-live); variant runs on every job until the merge
-        queue is live, then on the primary variant's only; full runs only
-        in a suite this run asks for in full (asr on --asr-full).
+        queue is live, then on the primary variant's only, and never on a
+        --core-only-models model; full runs only in a suite this run asks
+        for in full (asr on --asr-full).
         """
         if tier not in CASE_TIERS:
             raise ValueError(f"tier {tier!r} is not one of {', '.join(CASE_TIERS)}")
@@ -332,7 +348,7 @@ class Context:
         if self.sensitive & set(sensitive):
             return True
         if tier == "variant":
-            return not self.mq_live or self.primary
+            return (not self.mq_live or self.primary) and model not in self.core_only_models
         return False
 
     def added(self, model: str) -> bool:
@@ -470,7 +486,9 @@ class Context:
             "seconds": round(seconds, 1),
             "counts": counts,
             "selection": {"sensitive": sorted(self.sensitive), "mq_live": self.mq_live,
-                          "primary": self.primary, "case_tiers": self.case_tiers},
+                          "primary": self.primary, "case_tiers": self.case_tiers,
+                          "api_modules": self.api_modules,
+                          "core_only_models": sorted(self.core_only_models)},
             "results": [asdict(r) for r in self.results],
             # The cases the tier left out (Case.gate), for a reader asking where one went.
             "deselected": self.deselected,
@@ -493,8 +511,23 @@ def render_markdown(report: dict) -> str:
         "",
     ]
     if report.get("deselected"):
-        lines[-2] += (f" {len(report['deselected'])} cases left to another tier "
-                      f"(results.json lists them).")
+        # The api suite's manual cases (src/test/openai_api_test) run in no CI
+        # job: counted on their own, so they do not read as the nightly's.
+        # deselected has a row per model; the counts are of distinct cases.
+        # A broad change's capped api picks (plan.api_capped) leave out cases
+        # for that reason, not their tier: counted by model on their own.
+        capped = sorted({d.get("model") for d in report["deselected"]
+                         if str(d.get("why", "")).startswith("broad change:")})
+        rows = [d for d in report["deselected"] if not str(d.get("why", "")).startswith("broad change:")]
+        cases = {(d.get("suite"), d.get("case")): d.get("tier") for d in rows}
+        manual = sum(1 for tier in cases.values() if tier == "manual")
+        tiered = len(cases) - manual
+        left = [f"{tiered} cases left to another tier"] if tiered else []
+        if manual:
+            left.append(f"{manual} manual cases no CI job runs")
+        if capped:
+            left.append(f"api capped on {len(capped)} models of a broad change")
+        lines[-2] += f" {' and '.join(left)} (results.json lists them)."
     notable = [r for r in report["results"] if r["status"] in (FAIL, WARN)]
     if notable:
         lines += ["| | Suite | Case | Model | Detail |", "|---|---|---|---|---|"]

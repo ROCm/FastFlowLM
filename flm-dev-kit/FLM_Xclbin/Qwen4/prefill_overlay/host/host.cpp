@@ -264,7 +264,8 @@ int main(int argc, char** argv) {
         ("soak", po::value<int>()->default_value(200), "soak dispatches per case")
         ("experts", po::value<int>()->default_value(NE), "experts in the timed layer (weights of 8 repeated)")
         ("quick", po::bool_switch()->default_value(false), "checks only: no soak, no timing")
-        ("xbfp", po::bool_switch()->default_value(false), "the dqx op (x as bfp16 A tiles), checked bit for bit against dq first");
+        ("xbfp", po::bool_switch()->default_value(false), "the dqx op (x as bfp16 A tiles), checked bit for bit against dq first")
+        ("sx", po::bool_switch()->default_value(false), "the sx op on the dense Q8_0 products: checks and speed only");
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
     po::notify(vm);
@@ -273,6 +274,7 @@ int main(int argc, char** argv) {
     const int NEX = std::max(8, vm["experts"].as<int>());
     const bool QUICK = vm["quick"].as<bool>();
     const bool XB = vm["xbfp"].as<bool>();
+    const bool SX = vm["sx"].as<bool>();
     const int OPX = XB ? overlay::OP_DQX : overlay::OP_DQ;   // the op the array is left in by the checks' runs
     std::cout << std::fixed;
 
@@ -313,7 +315,7 @@ int main(int argc, char** argv) {
 
     // dense rounds, each in a buffer of its own; in_g with 4 units per group (nb 5 is not streamable)
     overlay::dq_weights p_hcd = plan(HC_RANK, HCD), p_hcu = plan(HCD, HC_RANK), p_shgu = plan(2 * SFF, D), p_shd = plan(D, SFF);
-    overlay::dq_weights p_out = plan(D, QD), p_ing = plan(IN_GDN, D, 4), p_ina = plan(IN_ATTN, D);
+    overlay::dq_weights p_out = plan(D, QD), p_ing = plan(IN_GDN, D, 4), p_ina = plan(IN_ATTN, D, SX ? 4 : 0);
     p_hcu.reps = 2;
     std::vector<std::unique_ptr<buffer<u8>>> wbos;
     auto dense_bo = [&](const overlay::dq_weights& p, std::vector<const qm*> parts, float ds) {
@@ -375,7 +377,7 @@ int main(int argc, char** argv) {
     buffer<bf16>* x256 = x_of(512, 256, 3);
     buffer<bf16>* x4096 = x_of(QD, QD, 4);
     buffer<bf16>* x8192 = x_of(HCD, HCD, 5);
-    const uint32_t YMAX = 12800;   // pitch of the widest case (in_g: 193 groups -> 25 passes x 512)
+    const uint32_t YMAX = 13312;   // pitch of the widest case (in_g: 193 groups -> 25 passes x 512; sx: 13 x 1024)
     buffer<bf16> y = first.create_bo_buffer<bf16>((size_t)XROWS * YMAX);
     buffer<bf16> y2 = first.create_bo_buffer<bf16>((size_t)XROWS * YMAX);
 
@@ -408,6 +410,249 @@ int main(int argc, char** argv) {
     add("in_proj attn Q8 2048 -> 9216 (nb 6)", FMT_Q8, 0, D, IN_ATTN, p_ina.groups(false), p_ina, w_ina, x2048, &ina, nullptr, 0, 0, 1.0f);
     for (auto& c : cases)
         if (c.pitch > YMAX) { std::cout << c.name << ": pitch " << c.pitch << " > " << YMAX << std::endl; return 1; }
+
+    // ---- --sx: the dense Q8_0 products on the sx op ----------------------------------------
+    if (SX) {
+        bool pass = true;
+        struct sx_case {
+            std::string name;
+            overlay::dq_weights w;
+            buffer<u8>* wbo;
+            buffer<bf16>* xbo;
+            uint32_t ld, K;
+            std::vector<const qm*> parts;   // stacked rows
+            float ds;
+            buffer<u8>* xs = nullptr;       // x in the sx layout
+            uint32_t pitch = 0, N = 0;
+            uint32_t cmp_cols() const { return (w.S - 1) * pitch / w.S + N; }   // S 2: both partials
+            double at(const bf16* y, uint32_t r, uint32_t n) const {   // y[r][n], the partials added
+                double v = 0;
+                for (uint32_t s = 0; s < w.S; s++) v += (double)(float)y[(size_t)r * pitch + s * pitch / w.S + n];
+                return v;
+            }
+        };
+        std::vector<sx_case> sc = {
+            {"mHC up Q8 256 -> 8192", p_hcu, w_hcu, x256, 512, HC_RANK, {&hcu}, 1.0f},
+            {"shexp gate|up (plain) Q8 2048 -> 1024", p_shgu, w_shgu, x2048, D, D, {&shg, &shu}, 1.0f},
+            {"shexp down Q8 512 -> 2048", p_shd, w_shd, x512, 512, SFF, {&shd}, 1.0f},
+            {"out Q8 4096 -> 2048", p_out, w_out, x4096, QD, QD, {&outm}, 1.0f},
+            {"in_proj GDN Q8 2048 -> 12352", p_ing, w_ing, x2048, D, D, {&ing}, 1.0f},
+            {"in_proj attn Q8 2048 -> 9216 (nb 4)", p_ina, w_ina, x2048, D, D, {&ina}, 1.0f},
+            {"mHC down Q8 8192 -> 256 (S 2)", p_hcd, w_hcd, x8192, HCD, HCD, {&hcd}, 1.0f / HC},
+        };
+        // SX_HCDT=<tokens>: mHC down transposed, the tokens as the Q8_0 rows (all columns) and its 256 rows as x; a
+        // round of 8 units a group, G = the passes (a column's 8 units one group)
+        std::unique_ptr<qm> hcdt;
+        if (getenv("SX_HCDT")) {
+            const int NT = std::max(256, std::atoi(getenv("SX_HCDT")));
+            hcdt = std::make_unique<qm>(FMT_Q8, NT, HCD, 29);
+            overlay::dq_weights p;
+            p.fmt = FMT_Q8; p.U = NT / 16; p.S = 2; p.nc = HCD / 512; p.nb = 8; p.G = (p.U + 63) / 64;
+            p.w_ch = (size_t)p.G * p.nc * p.nb * UNIT;
+            sc.push_back({"mHC down^T Q8 8192 -> " + std::to_string(NT) + " tok", p, dense_bo(p, {hcdt.get()}, 1.0f), x8192, HCD, HCD, {hcdt.get()}, 1.0f});
+        }
+        const uint32_t G8 = XROWS / 8;
+        for (auto& c : sc) {
+            for (const qm* q : c.parts) c.N += q->N;
+            c.pitch = c.w.S * ((c.w.U + 63) / 64) * 1024;
+            xbs.push_back(std::make_unique<buffer<u8>>(first.create_bo_buffer<u8>(overlay::sx_x_bytes(c.K, G8))));
+            overlay::sx_pack_x((const uint16_t*)c.xbo->data(), XROWS, c.ld, c.K, G8, xbs.back()->data());
+            xbs.back()->sync_to_device();
+            c.xs = xbs.back().get();
+        }
+        auto truth = [&](const sx_case& c, const bf16* x, uint32_t n) {
+            size_t p = 0;
+            while (n >= (uint32_t)c.parts[p]->N) n -= c.parts[p++]->N;
+            const qm* q = c.parts[p];
+            double a = 0;
+            const float* wr = q->W.data() + (size_t)n * q->K;
+            for (int k = 0; k < q->K; k++) a += (double)(float)x[k] * wr[k];
+            return a * c.ds;
+        };
+        int cfg_sx = -1;
+        auto make_sx = [&](const sx_case& c, uint32_t rows, int act = 0) {
+            auto app = std::make_unique<npu_app>(ovl->create_app());
+            overlay::sx_job j;
+            j.row = 0; j.rows = rows; j.y_pitch = c.pitch; j.w = c.w; j.x_groups = G8;
+            overlay::gen_sx_seq(app->seq(), cfg_sx, j, c.K, act);
+            return app;
+        };
+        auto run_sx = [&](npu_app& app, const sx_case& c, buffer<bf16>& yb) {
+            std::fill(yb.data(), yb.data() + yb.size(), SENTINEL);
+            yb.sync_to_device();
+            ert_cmd_state st;
+            try { st = app(yb, *c.xs, *c.wbo); }
+            catch (const std::exception& e) { std::cout << "[sx] " << c.name << ": " << e.what() << std::endl; return false; }
+            yb.sync_from_device();
+            return st == ERT_CMD_STATE_COMPLETED;
+        };
+        std::vector<uint32_t> sample;
+        for (uint32_t i = 0; i < 24; i++) sample.push_back(i * 89 % LMAX);
+        std::vector<std::unique_ptr<npu_app>> big;
+        for (const auto& c : sc) {
+            std::cout << "[sx] " << c.name << ": U " << c.w.U << " nb " << c.w.nb << " G " << c.w.G << " pitch " << c.pitch << std::endl;
+            // the first sequence switches from an unknown state; later ones are made with cfg_sx = OP_SX
+            big.push_back(make_sx(c, LMAX));
+            if (!run_sx(*big.back(), c, y)) { std::cout << "[sx] " << c.name << ": run failed  FAIL" << std::endl; return 1; }
+            std::vector<bf16> ref(y.data(), y.data() + (size_t)LMAX * c.pitch);
+            // fp64 on sampled rows, all N columns
+            double E = 0, R = 0;
+            for (uint32_t r : sample)
+                for (uint32_t n = 0; n < c.N; n++) {
+                    const double t = truth(c, c.xbo->data() + (size_t)r * c.ld, n);
+                    const double d = c.at(y.data(), r, n) - t;
+                    E += d * d; R += t * t;
+                }
+            const double e = std::sqrt(E / R);
+            const bool eok = e < 0.025 && std::isfinite(e);
+            std::cout << "[sx-fp64] " << std::left << std::setw(40) << c.name << " rel-rms " << std::setprecision(3) << 100 * e << " %"
+                      << (eok ? "  OK" : "  FAIL") << std::endl;
+            pass &= eok;
+            for (uint32_t rows : {64u, 200u, 520u, 1032u, 2048u}) {
+                auto app = make_sx(c, rows);
+                const bool st = run_sx(*app, c, y);
+                const size_t bad = rows_differing(y.data(), ref.data(), 0, rows, c.pitch, c.cmp_cols());
+                const size_t over = rows_written(y.data(), overlay::sx_rows(rows), XROWS, c.pitch);
+                const bool ok = st && bad == 0 && over == 0;
+                std::cout << "[sx-check] " << std::left << std::setw(40) << c.name << " rows " << std::setw(5) << rows << " (" << overlay::sx_rows(rows)
+                          << ") rows != 2048-row run " << bad << ", written past covered " << over << (ok ? "  OK" : "  FAIL") << std::endl;
+                pass &= ok;
+            }
+        }
+        {
+            // silu in the kernel: against silu of the plain run (bf16 rounding apart)
+            const sx_case& c = sc[3];
+            auto plain = make_sx(c, LMAX), act = make_sx(c, LMAX, 1);
+            bool ok = run_sx(*plain, c, y2) && run_sx(*act, c, y);
+            double E = 0, R = 0;
+            for (uint32_t r : sample)
+                for (uint32_t n = 0; n < c.N; n++) {
+                    const double v = (double)(float)y2[(size_t)r * c.pitch + n], t = v / (1.0 + std::exp(-v));
+                    const double d = c.at(y.data(), r, n) - t;
+                    E += d * d; R += t * t;
+                }
+            ok &= std::sqrt(E / R) < 0.01;
+            std::cout << "[sx-check] silu " << c.name << " rel-rms vs silu(plain) " << std::setprecision(3) << 100 * std::sqrt(E / R) << " %"
+                      << (ok ? "  OK" : "  FAIL") << std::endl;
+            pass &= ok;
+        }
+        if (getenv("SX_SWTIME")) {
+            // what a switch costs on sx: a 64 / 512-row out run with no switch, from dqx, from an unknown state
+            const sx_case& c = sc[3];
+            for (uint32_t rows : {64u, 512u, 2048u}) {
+                overlay::sx_job j;
+                j.row = 0; j.rows = rows; j.y_pitch = c.pitch; j.w = c.w; j.x_groups = G8;
+                auto mk = [&](int from) {
+                    auto app = std::make_unique<npu_app>(ovl->create_app());
+                    int f = from;
+                    overlay::gen_sx_seq(app->seq(), f, j, c.K, 0);
+                    return app;
+                };
+                auto same = mk(overlay::OP_SX), other = mk(overlay::OP_DQX), full = mk(-1);
+                auto go1 = [&](npu_app& a) { a(y, *c.xs, *c.wbo); };
+                go1(*full);
+                const double t0 = time_us([&] { go1(*same); }, 50), t1 = time_us([&] { go1(*other); }, 50), t2 = time_us([&] { go1(*full); }, 50);
+                std::cout << "[swtime] sx rows " << rows << ": no switch " << std::setprecision(0) << t0 << " us, from dqx " << t1 << " us, full " << t2
+                          << " us; switch writes " << overlay::switch_writes(overlay::OP_SX) << std::endl;
+            }
+        }
+        if (getenv("SX_MIX")) {
+            // transitions with no full switch: dq / dqx from sx, then sx from dq / dqx; each bit for bit against a run from a full switch
+            auto mk_dq = [&](int from, const dq_case& c, uint32_t rows, bool xb) {
+                auto app = std::make_unique<npu_app>(ovl->create_app());
+                int f = from;
+                overlay::gen_dq_seq(app->seq(), f, {c.job(0, rows)}, c.Din, c.fmt, c.act, xb);
+                return app;
+            };
+            auto run_dq = [&](npu_app& app, const dq_case& c, buffer<bf16>& yb, bool xb) {
+                std::fill(yb.data(), yb.data() + yb.size(), SENTINEL);
+                yb.sync_to_device();
+                ert_cmd_state st;
+                try { st = xb ? app(yb, *c.xbb, *c.wbo) : app(yb, *c.xbo, *c.wbo); }
+                catch (const std::exception& e) { std::cout << "[mix] " << c.name << ": " << e.what() << std::endl; return false; }
+                yb.sync_from_device();
+                return st == ERT_CMD_STATE_COMPLETED;
+            };
+            auto mk_sx = [&](int from, const sx_case& c, uint32_t rows) {
+                auto app = std::make_unique<npu_app>(ovl->create_app());
+                overlay::sx_job j;
+                j.row = 0; j.rows = rows; j.y_pitch = c.pitch; j.w = c.w; j.x_groups = G8;
+                int f = from;
+                overlay::gen_sx_seq(app->seq(), f, j, c.K, 0);
+                return app;
+            };
+            for (size_t si : {0u, 3u, 4u})
+                for (size_t di : {2u, 4u, 6u})
+                    for (int xb : {0, 1}) {
+                        const sx_case& s = sc[si];
+                        const dq_case& d = cases[di];
+                        const uint32_t rows = 520;
+                        auto dfull = mk_dq(-1, d, rows, xb), dfrom = mk_dq(overlay::OP_SX, d, rows, xb);
+                        auto sfull = mk_sx(-1, s, rows), sfrom = mk_sx(xb ? overlay::OP_DQX : overlay::OP_DQ, s, rows);
+                        bool ok = run_dq(*dfull, d, y2, xb);
+                        std::vector<bf16> dref(y2.data(), y2.data() + y2.size());
+                        ok = ok && run_sx(*sfull, s, y2);
+                        std::vector<bf16> sref(y2.data(), y2.data() + y2.size());
+                        // sx (full) -> dq from sx -> sx from dq -> dq from sx
+                        bool a = ok && run_sx(*sfull, s, y) && run_dq(*dfrom, d, y, xb);
+                        const size_t bd = a ? rows_differing(y.data(), dref.data(), 0, overlay::dq_rows(rows), d.pitch, d.pitch) : rows;
+                        bool b = a && run_sx(*sfrom, s, y);
+                        const size_t bs = b ? rows_differing(y.data(), sref.data(), 0, rows, s.pitch, s.N) : rows;
+                        bool c2 = b && run_dq(*dfrom, d, y, xb);
+                        const size_t bd2 = c2 ? rows_differing(y.data(), dref.data(), 0, overlay::dq_rows(rows), d.pitch, d.pitch) : rows;
+                        const bool good = ok && a && b && c2 && bd == 0 && bs == 0 && bd2 == 0;
+                        std::cout << "[mix] sx " << std::left << std::setw(36) << s.name << " <-> " << (xb ? "dqx " : "dq  ") << std::setw(40) << d.name
+                                  << " st " << ok << a << b << c2 << " bad dq " << bd << " sx " << bs << " dq " << bd2 << (good ? "  OK" : "  FAIL") << std::endl;
+                        pass &= good;
+                        if (!(ok && a && b && c2)) {
+                            // back to a known state before the next case
+                            auto r = mk_dq(-1, d, 64, xb);
+                            run_dq(*r, d, y, xb);
+                        }
+                    }
+        }
+        std::cout << "[sx-check] " << (pass ? "PASSED" : "FAILED") << std::endl;
+        if (!pass) return 1;
+        if (QUICK) return 0;
+        {
+            // soak: the 2048-row runs in random order, each bit for bit against its first output
+            std::vector<std::vector<bf16>> refs;
+            for (size_t i = 0; i < sc.size(); i++) {
+                run_sx(*big[i], sc[i], y);
+                refs.emplace_back(y.data(), y.data() + (size_t)LMAX * sc[i].pitch);
+            }
+            std::mt19937 rng(9);
+            size_t fails = 0;
+            for (int k = 0; k < SOAK; k++) {
+                const size_t i = rng() % sc.size();
+                const bool ok = run_sx(*big[i], sc[i], y) && rows_differing(y.data(), refs[i].data(), 0, LMAX, sc[i].pitch, sc[i].N) == 0;
+                fails += !ok;
+            }
+            std::cout << "[sx-soak] " << SOAK << " runs: " << fails << " failed" << (fails ? "  FAIL" : "  OK") << std::endl;
+            if (fails) return 1;
+        }
+        std::cout << std::setprecision(0);
+        for (size_t i = 0; i < sc.size(); i++) {
+            const sx_case& c = sc[i];
+            const double t = time_us([&] { (*big[i])(y, *c.xs, *c.wbo); }, ITERS);
+            std::cout << "[sx-speed] " << std::left << std::setw(40) << c.name << " 2048 rows " << std::setw(6) << t << " us  " << std::setprecision(2)
+                      << 2.0 * LMAX * c.K * c.N / t / 1e6 << " TOPS" << std::setprecision(0) << std::endl;
+        }
+        if (hcdt) {
+            // the engine's shape: 256 x rows (mHC down's rows) against the 2048 token rows
+            const sx_case& c = sc.back();
+            auto app = make_sx(c, HC_RANK);
+            const double t = time_us([&] { (*app)(y, *c.xs, *c.wbo); }, ITERS);
+            std::cout << "[sx-speed] " << std::left << std::setw(40) << c.name << " " << HC_RANK << " rows " << std::setw(6) << t << " us  "
+                      << std::setprecision(2) << 2.0 * HC_RANK * c.K * c.N / t / 1e6 << " TOPS" << std::setprecision(0) << std::endl;
+            // against mHC down as it is, over as many token rows
+            const sx_case& d = sc[6];
+            auto old = make_sx(d, c.N);
+            const double t0 = time_us([&] { (*old)(y, *d.xs, *d.wbo); }, ITERS);
+            std::cout << "[sx-speed] " << std::left << std::setw(40) << d.name << " " << c.N << " rows " << std::setw(6) << t0 << " us" << std::endl;
+        }
+        return 0;
+    }
 
     const std::vector<uint32_t> rowsets = {64, 128, 200, 264, 520, 1032, 2048};
     bool pass = true;

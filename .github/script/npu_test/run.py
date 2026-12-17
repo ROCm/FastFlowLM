@@ -51,6 +51,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--tier", choices=TIERS, default="pr")
     parser.add_argument("--suites", default="all",
                         help=f"Comma-separated subset of: {', '.join(ORDER)} (default: all).")
+    parser.add_argument("--part", choices=("", *PARTS), default="",
+                        help="Run one part of --suites, beside a job that runs the other: chat "
+                             "(the chat suite alone) or rest (every suite but chat).")
     parser.add_argument("--families", default="",
                         help="Comma-separated model families the change touches; "
                              "the pr tier tests every model in them, or with --backend "
@@ -70,8 +73,13 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "every job; after, only with --primary-variant (default: "
                              "$CI_MQ_LIVE, else false).")
     parser.add_argument("--primary-variant", action="store_true",
-                        help="This job is the primary variant (Linux XRT), which runs the "
+                        help="This job is a primary variant (Linux XRT; Windows HIPEP for "
+                             "its backend), which runs the "
                              "variant cases on the pr tier once the merge queue is live.")
+    parser.add_argument("--core-only-models", default="",
+                        help="Comma-separated models whose variant cases this pr-tier run leaves to "
+                             "the nightly: Test Windows HIPEP's smoke model when it stands in for "
+                             "shared code (changes.py hipep_core_only).")
     # The rollback switch of the case tiers (registered switch FLM_CASE_TIERS:
     # values off|on, default on, legacy off; observed for two weeks from the
     # day it is merged, deleted with the off path two weeks after that).
@@ -80,6 +88,24 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="off runs every case on the pr tier too, as before the case "
                              "tiers: the rollback switch, the repository variable "
                              "FLM_CASE_TIERS (default: $FLM_CASE_TIERS, else on).")
+    parser.add_argument("--api-modules", default="",
+                        help="Comma-separated API test modules the change adds or edits "
+                             "(changes.py api_modules): on the pr tier the api suite runs "
+                             "every case of theirs but the manual ones, whatever its tier.")
+    parser.add_argument("--one-model-families", default="",
+                        help="Comma-separated families the change touches through their frontend "
+                             "alone (changes.py one_model_families): the pr tier tests one model of "
+                             "each (PR_CHAT's pick, else the smallest), not every one; a family also "
+                             "in --families, or a draft family (plan.py API_EVERY_TOUCHED_MODEL), "
+                             "is tested in full.")
+    parser.add_argument("--families-only", action="store_true",
+                        help="On the pr tier, test the touched families (--families, "
+                             "--one-model-families) and the required models alone: not one model "
+                             "of every family, nor the api suite's fixed models (changes.py "
+                             "families_only).")
+    parser.add_argument("--panel", choices=("", "server", "http"), default="",
+                        help="On the pr tier, the chat suite runs this panel's models (plan.py PANELS) "
+                             "instead of one model of every family (changes.py panel).")
     parser.add_argument("--required-models", default="",
                         help="Comma-separated model ids the change adds (with --backend: "
                              "gives new weights). Every tier tests them, they are downloaded "
@@ -138,7 +164,24 @@ def pull_budget(args: argparse.Namespace) -> float | None:
     return minutes * 60 if minutes > 0 else None
 
 
-def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str]) -> None:
+# --part: a job that runs one part of the selected suites beside another job
+# that runs the other (each portable test job in build-and-test.yml, whose
+# chat suite alone takes about half its time). chat: the chat suite; rest:
+# every suite but chat.
+PARTS = {"chat": {"chat"}, "rest": None}
+
+
+def part_suites(names: list[str], part: str) -> list[str]:
+    """The suites of names this part runs (all of them without a part)."""
+    if part == "chat":
+        return [n for n in names if n in PARTS["chat"]]
+    if part == "rest":
+        return [n for n in names if n not in PARTS["chat"]]
+    return list(names)
+
+
+def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str], part: str = "",
+                   selected: list[str] | None = None) -> None:
     """Records why a model the change adds would go untested in this run.
 
     One the package does not list is a failure: the change added it to the
@@ -146,8 +189,12 @@ def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str]
     another backend (a GPU model in an NPU run) is not this job's to test,
     nor is one larger than this runner holds (skipped, by --max-model-gb,
     and already recorded), which a HIPEP machine without that limit tests.
+    With --part, names are this part's suites and selected every part's: a
+    model only the other part's suites test is that job's; one none of them
+    tests warns, in each part.
     """
     planned = set(plan.planned(names))
+    everywhere = set(plan.planned(selected)) if part and selected is not None else planned
     for model in plan.required:
         if model in skipped:
             continue
@@ -158,9 +205,13 @@ def check_required(ctx: Context, plan: Plan, names: list[str], skipped: set[str]
         elif not plan.backend_serves(model):
             ctx.record(Result("setup", "new model", SKIP, model,
                               "another backend runs it; its own job tests it"))
+        elif model not in planned and part and model in everywhere:
+            ctx.record(Result("setup", "new model", SKIP, model,
+                              f"this job runs the {part} part of the suites; the other part tests it"))
         elif model not in planned:
-            ctx.record(Result("setup", "new model", WARN, model,
-                              f"no suite this job runs ({', '.join(names)}) tests it"))
+            where, suites = ("no suite of either part", selected) if part and selected is not None \
+                else ("no suite this job runs", names)
+            ctx.record(Result("setup", "new model", WARN, model, f"{where} ({', '.join(suites)}) tests it"))
 
 
 def stamp(cache: ModelCache | None, plan: Plan, pulled: list[str]) -> None:
@@ -183,6 +234,7 @@ def main(argv=None) -> int:
     if unknown:
         print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(ORDER)}")
         return 2
+    selected, names = names, part_suites(names, args.part)
 
     version = subprocess.run([args.flm_bin, "version"], capture_output=True, text=True)
     print(version.stdout.strip() or version.stderr.strip())
@@ -198,31 +250,49 @@ def main(argv=None) -> int:
     except Exception as exc:
         catalog, catalog_error = {}, f"`flm list --json` failed: {type(exc).__name__}: {exc}"
     families = [f.strip() for f in args.families.split(",") if f.strip()]
+    one_model = [f.strip() for f in args.one_model_families.split(",") if f.strip()]
     only = [m.strip() for m in args.models.split(",") if m.strip()] or None
     required = [m.strip() for m in args.required_models.split(",") if m.strip()]
     plan = Plan(catalog, args.tier, families, only_models=only, backend=args.backend,
-                required=required, host_os="windows" if os.name == "nt" else "linux")
+                required=required, host_os="windows" if os.name == "nt" else "linux",
+                families_only=args.families_only, panel=args.panel, one_model_families=one_model)
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,
                   model_extensions=args.model_extension, sensitive=args.sensitive,
                   mq_live=args.mq_live == "true", primary=args.primary_variant,
-                  case_tiers=args.case_tiers == "on")
+                  case_tiers=args.case_tiers == "on",
+                  core_only_models=tuple(m.strip() for m in args.core_only_models.split(",") if m.strip()))
     ctx.asr_full = args.asr_full or args.tier == "full"
     if args.asr_full:
         # A change to speech recognition runs every asr case, the full tier's too.
         ctx.full_suites.add("asr")
     ctx.asr_expected_key = args.asr_expected_key
+    ctx.api_modules = [m.strip() for m in args.api_modules.split(",") if m.strip()]
 
     print(f"{args.label}: {args.tier} tier, {len(catalog)} catalog models, "
-          f"suites: {', '.join(names)}" + (f", touched families: {', '.join(families)}"
-                                           if families else "")
+          f"suites: {', '.join(names)}" + (f", touched families: {', '.join(sorted(plan.families))}"
+                                           if plan.families else "")
+          + (f", one model of: {', '.join(sorted(plan.one_model_families))}"
+             if plan.one_model_families else "")
           + (f", sensitive: {', '.join(args.sensitive)}" if args.sensitive else "")
           + (", merge queue live" if args.mq_live == "true" else "")
+          + (", touched families only" if plan.families_only else "")
+          + (f", {plan.panel} panel" if plan.panel else "")
           + (", primary variant" if args.primary_variant else "")
+          + (f", core cases only: {', '.join(sorted(ctx.core_only_models))}" if ctx.core_only_models else "")
           + (", case tiers off" if args.case_tiers == "off" else "")
+          + (f", API modules in full: {', '.join(ctx.api_modules)}" if ctx.api_modules else "")
+          + (f", broad change: api capped on {len(plan.api_capped())} picks"
+             if "api" in names and args.case_tiers != "off"
+             and os.environ.get("FLM_CASE_TIERS", "on") != "off" and plan.api_capped() else "")
           + (f", backend: {args.backend}" if args.backend else "")
           + (f", new models: {', '.join(required)}" if required else ""))
+    if plan.families_only and catalog and not plan.planned(names):
+        # A green run with no case is not coverage: say why it tests nothing (a
+        # family with no NPU model, e.g. an oga-hipep-only template family).
+        print(f"{args.label}: touched families only, and no NPU model in them "
+              f"({', '.join(sorted(plan.touched_families)) or 'none'}): no suite has a model to test")
     try:
         if catalog_error:
             print(catalog_error)
@@ -251,7 +321,7 @@ def main(argv=None) -> int:
             # pins and files have not changed since, is not pulled again;
             # except a required one: the change adds or republishes it, perhaps in
             # a way the pins do not cover (a raised flm_min_version).
-            check_required(ctx, plan, names, too_big)
+            check_required(ctx, plan, names, too_big, args.part, selected)
             missing = plan.missing(names, everything=bool(args.backend))
             cache = ModelCache.open(args.flm_bin) if args.backend else None
             verified = {}

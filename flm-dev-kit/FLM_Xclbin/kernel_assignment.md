@@ -74,6 +74,7 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 - [Microsoft/Phi](#microsoftphi)
 - [Nanbeige](#nanbeige)
 - [Hunyuan](#hunyuan)
+- [Parakeet-TDT](#parakeet-tdt)
 - [Whisper](#whisper)
 - [EmbeddingGemma](#embeddinggemma)
 - [SmolVLA](#smolvla)
@@ -203,6 +204,19 @@ the toolchain CI uses, or after `source setup.sh` with a local toolchain. The ke
 | `dequant.xclbin` | `xclbins-Dequant_Q8_0_w128x512` | Peano |
 | `layer.xclbin` | `xclbins-generic_decoding_layer_QWEN3_4B` | Peano |
 | `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+
+#### `qwen3-reranker:8b` → `Qwen3-Reranker-8B-NPU2`
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-generic_prefill_attention_attention_DH_128_GQA_1_4` | Peano |
+| `dequant.xclbin` | `xclbins-Dequant_Q4_1_w128x512` | Peano |
+| `dequant_mm_bfp.xclbin` | `xclbins-Qwen3_Reranker_dequant_mm_bfp_QWEN3_8B` | Peano |
+| `layer.xclbin` | `xclbins-generic_decoding_layer_QWEN3_8B` | Peano |
+| `mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GENERIC` | Peano |
+
+`dequant_mm_bfp.xclbin` runs the prefill projections (K1); `dequant.xclbin` and `mm.xclbin` serve the old prefill path
+behind `FLM_RERANK_NO_K1=1`.
 
 #### `qwen3vl-it:4b` → `Qwen3-VL-4B-Instruct-NPU2`
 
@@ -555,6 +569,26 @@ the sliding-window CU, so the array is never reconfigured mid-layer.
 | `dequant_mm.xclbin` | `xclbins-Gemma4_12B_QAT_dequant_mm` | Peano |
 | `audio_image_mm.xclbin` | `xclbins-Gemma4_12B_QAT_audio_image_mm` | Peano |
 
+#### `gemma4-it:26b-a4b` → `Gemma4-26B-A4B-IT-NPU2`
+
+Gemma-4-26B-A4B-it (engine `gemma4_moe_npu`): 30 layers, 128 experts top-8 beside a dense GELU MLP, Q4_K weights.
+`layer.xclbin` holds one app per layer kind (sliding / global) and the runlist that decodes all 30 layers in one call.
+`gemma4_moe_decode.switches` lets lm_head run in the layer hardware context (see
+`Gemma4_26B_A4B/decode_switches/README.md`); `GEMMA4_MOE_DECODE_NO_SWITCH=1` turns it off.
+`prefill_overlay.xclbin` runs the whole batched prefill: dequant_mm (Q4_K -> bfp16) and both layer kinds' attention (sliding dh 256, global dh 512) as ops of one xclbin, switched in ~0.1 ms instead of a hw context switch.
+The image encoder (27 layers, hidden 1152, head dim 72) reuses the Gemma4 E4B vision matmuls and the Qwen3.6-35B-A3B
+vision attention (the same head dim).
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `gemma4_moe_decode.switches` | `xclbins-Gemma4_26B_A4B_decode_switches` | Peano |
+| `layer.xclbin` | `xclbins-Gemma4_26B_A4B_moe_decoding` | Peano |
+| `lm_head.xclbin` | `xclbins-Gemma4_26B_A4B_lm_head_npu_bin` | Peano |
+| `prefill_overlay.xclbin` | `xclbins-Gemma4_26B_A4B_prefill_overlay` | Peano |
+| `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
+| `vision_mm_high_precision.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH` | Peano |
+| `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION` | Peano |
+
 ### MedGemma
 
 #### `medgemma:4b` → `Medgemma-4B-NPU2`
@@ -677,16 +711,27 @@ Qwen4-35B-A3B (MoE, 40 layers: 3 gated delta net to 1 gated attention, four hype
 n-gram embedding table). One decode xclbin serves every layer and the Q8_0 lm_head: the Q8_0 matrices and
 the 256-expert top-8 Q4_K MoE with its shared expert run as GEMV rounds beside the stream-mixing glue.
 Batched prefill has its own overlay: a bfp16 dequant_mm for Q8_0 and Q4_K weights with a run-time row
-count and a fused GLU, reading the decode weight buffers. The vision tower is Qwen3.6's, with its kernels.
+count and a fused GLU, reading the decode weight buffers. The vision tower (Qwen3.6's) runs its projections
+and MLP on `vision_gemm.xclbin` (`bfp16_gemm`, GLU and GELU builds) and its attention on `vision_attn2.xclbin`
+(`Qwen4/vision_attention`: 16 heads of 72, bidirectional, all 32 cores on one head); both come from
+`Qwen4/vision_switches`, which also packs `q4m_vis.switches`, the control-packet switches that run the attention
+in the GEMM's hardware context (see `Qwen4/vision_switches/README.md`). Without them the engine falls back to
+`vision_mm.xclbin` and `vision_attn.xclbin` (`Q4M_VIS_VG=0`, `Q4M_VIS_VA2=0`).
 Speculative decoding (`qwen4-dflash2:35b-a3b`, which uses this folder) adds `verify.xclbin`: the matmuls of
 a block of 8 tokens (Q8_0 and Q4_K, the routed experts of the 8 rows at once), on the decode's buffers.
+A prefill's dense attention (the tokens before the first sparse selection, 256 or more) runs on Qwen3.5's
+chunked bfp16 gated-attention kernel (dh 256, 16 query heads over 2 kv heads); the gate stays on the host.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|
+| `attn_bfp16c.xclbin` | `xclbins-Qwen3_5_gated_attention_prefill_chunked` | Peano |
 | `decode.xclbin` | `xclbins-Qwen4_decode_layer` | Peano |
 | `prefill_overlay.xclbin` | `xclbins-Qwen4_prefill_overlay` | Peano |
+| `q4m_vis.switches` | `xclbins-Qwen4_vision_switches` | Peano |
 | `verify.xclbin` | `xclbins-Qwen4_verify_layer` | Peano |
 | `vision_attn.xclbin` | `xclbins-VisionAttention_hostAttention_whoel_array_QWEN3_6_35B-VISION-ATTENTION` | Peano |
+| `vision_attn2.xclbin` | `xclbins-Qwen4_vision_switches` | Peano |
+| `vision_gemm.xclbin` | `xclbins-Qwen4_vision_switches` | Peano |
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_6_35B-VISION-MM` | Peano |
 
 ### MiniCPM-V
@@ -1065,6 +1110,40 @@ the rest on the host. `COHERE_ASR_NPU=off` keeps the decoder and the aligner on 
 of every app and a warm switch for every ordered pair (`cohere_asr/encoder_switches/README.md`). The engine has the
 package's RTP addresses built in (the lock's `xclbins-cohere_asr_encoder_switches` stanza).
 
+### Parakeet-TDT
+
+#### `parakeet-tdt-v2:0.6b` → `Parakeet-TDT-0.6B-v2-NPU2`
+
+On Linux with XRT the encoder's 24 Conformer blocks run on `block_fused.xclbin` (two array runs per block, the rel_pos
+attention core on the host between them); the features, the subsampling and the joint projection stay on the host. The
+greedy TDT loop runs on the array by default on Linux XRT, in its own hardware context, on `dec_loop_e.xclbin` (path
+E', the default) or `dec_loop.xclbin` (paths (a) and (b)); `PARAKEET_DECODER=host` keeps it on the host. On HRX and Windows the encoder runs
+on the host unless `PARAKEET_ENCODER=npu`, and the NPU decoder uses path (b) on HRX. See
+`FLM_DLL/detail/parakeet_tdt_npu/README.md`. The weights are the bf16 safetensors checkpoint, packed to bfp16 at load.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `block_fused.xclbin` | `xclbins-parakeet_tdt_block_fused_g1` | Peano |
+| `dec_loop.xclbin` | `xclbins-parakeet_tdt_dec_loop_g1` | Peano |
+| `dec_loop_e.xclbin` | `xclbins-parakeet_tdt_dec_loop_g1` | Peano |
+
+The engine has `block_fused`'s RTP address built in (every core at 64000, the lock's
+`xclbins-parakeet_tdt_block_fused_g1` stanza); `dec_loop` has no RTP buffers.
+
+#### `parakeet-tdt-v3:0.6b` → `Parakeet-TDT-0.6B-v3-NPU2`
+
+The same engine and encoder as v2 (the encoder's shapes are v2's): `block_fused.xclbin` is the same artifact. v3's
+joint head (8198 outputs, 25 European languages) does not fit v2's resident head, so on Linux XRT the greedy TDT loop
+runs on `dec_loop_v3.xclbin` (path E' only): tokens 0..1023, the blank and the durations stay resident as in v2, and
+the rows of tokens 1024..8191 are streamed from DDR to 15 of the cores every step. It is built by the same
+`parakeet_tdt/dec_loop` unit as v2's two xclbins. `PARAKEET_DECODER=host` keeps the loop on the host; on HRX and
+Windows it runs on the host.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `block_fused.xclbin` | `xclbins-parakeet_tdt_block_fused_g1` | Peano |
+| `dec_loop_v3.xclbin` | `xclbins-parakeet_tdt_dec_loop_g1` | Peano |
+
 ### Whisper
 
 #### `whisper-v3:turbo` → `Whisper-V3-Turbo-NPU2`
@@ -1100,6 +1179,22 @@ RTPs. Only the LM head has the hidden size built in, so medium has its own copy 
 | `mm.xclbin` | `xclbins-Embedding_Gemma_MM` | Peano |
 | `mv.xclbin` | `xclbins-Embedding_Gemma_mv` | Peano |
 | `sliding_attn.xclbin` | `xclbins-Embedding_Gemma_gemma_embed_attention_sliding_non_causal_mask` | Peano |
+
+### EmbeddingGemma 2
+
+#### `embed-gemma2:740m` → `EmbeddingGemma-2-NPU2`
+
+The text encoder (bidirectional attention, no LM head) runs every projection on `mm.xclbin`; the sliding-window layers run the fused attention of `attn_sliding.xclbin` and the global layers that of `attn_global.xclbin`, both in the same hardware context, switched by the control packets of `eg2.switches`. The vision tower's linears also run on `mm.xclbin` and its attention on `vision_attn.xclbin`, a guest of the same context; its patch embedding and output projection reuse the Gemma 4 E4B tower matmuls (`vision_mm*.xclbin`). The audio encoder runs all its linears on `mm.xclbin` and its attention and convolutions on the host.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn_global.xclbin` | `xclbins-Embedding_Gemma2_attention_global_mqa` | Peano |
+| `attn_sliding.xclbin` | `xclbins-Embedding_Gemma2_attention_sliding_chunked` | Peano |
+| `eg2.switches` | `xclbins-Embedding_Gemma2_eg2_switches` | Peano |
+| `mm.xclbin` | `xclbins-Embedding_Gemma2_mm_eg2_TEXT_W16_GEGLU` | Peano |
+| `vision_attn.xclbin` | `xclbins-Embedding_Gemma2_attention_vision` | Peano |
+| `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM` | Peano |
+| `vision_mm_high_precision.xclbin` | `xclbins-MM_host7_mt_variant_bias_GEMMA4-VISION-MM-HIGH` | Peano |
 
 ### Decision 3.0 (d3)
 

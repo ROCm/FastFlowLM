@@ -121,9 +121,9 @@ if(FLM_ENABLE_OGA_HIPEP AND FLM_USE_HRX)
 endif()
 
 # OFF = text-only build: no audio decoders (opus/ogg/vorbis, dr_libs), no FFT (pocketfft), no Whisper,
-# Qwen3-ASR or Cohere Transcribe engine and no run-time FFmpeg loading. Text and image models keep
+# Qwen3-ASR, Cohere Transcribe or Parakeet-TDT engine and no run-time FFmpeg loading. Text and image models keep
 # working; Gemma 4 and Qwen3.5-Omni lose only their audio input. The sources see FLM_NO_AUDIO.
-option(FLM_ENABLE_AUDIO "Build audio input: audio decoders, Whisper, Qwen3-ASR and Cohere Transcribe, audio for Gemma 4 / Qwen3.5-Omni" ON)
+option(FLM_ENABLE_AUDIO "Build audio input: audio decoders, Whisper, Qwen3-ASR, Cohere Transcribe and Parakeet-TDT, audio for Gemma 4 / Qwen3.5-Omni" ON)
 if(NOT FLM_ENABLE_AUDIO)
     message(STATUS "FLM audio: OFF (text-only build)")
 endif()
@@ -260,7 +260,7 @@ list(FILTER SOURCES EXCLUDE REGEX ".*/common/core/.*\\.cpp$")
 list(FILTER SOURCES EXCLUDE REGEX ".*/common/oga/.*\\.cpp$")
 list(FILTER SOURCES EXCLUDE REGEX ".*/common/AutoModel/audio_input_disabled\\.cpp$")
 if(NOT FLM_ENABLE_AUDIO)
-    list(FILTER SOURCES EXCLUDE REGEX ".*/common/(audio|audio_process_utils|whisper|cohere_asr)/.*\\.cpp$")
+    list(FILTER SOURCES EXCLUDE REGEX ".*/common/(audio|audio_process_utils|whisper|cohere_asr|parakeet_tdt)/.*\\.cpp$")
     list(FILTER SOURCES EXCLUDE REGEX ".*/common/AutoModel/modeling_[a-z0-9_]*_audio\\.cpp$")
     list(FILTER SOURCES EXCLUDE REGEX ".*/common/AutoModel/modeling_qwen3_asr[a-z_]*\\.cpp$")
     list(APPEND SOURCES "${CMAKE_SOURCE_DIR}/common/AutoModel/audio_input_disabled.cpp")
@@ -612,6 +612,7 @@ set(FLM_ENGINE_LINK_LIBS
     qwen2_npu
     qwen2vl_npu
     qwen3_npu
+    qwen3_rerank_npu
     qwen3vl_npu
 )
 
@@ -629,6 +630,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
     qwen3_8mtp_npu
     qwen3_asr_npu
     cohere_asr_npu
+    parakeet_tdt_npu
     gemma_npu
     gemma_text_npu
     gemma4e_npu
@@ -640,9 +642,11 @@ list(APPEND FLM_ENGINE_LINK_LIBS gemma4e_dflash_flash)
 
 list(APPEND FLM_ENGINE_LINK_LIBS
     gemma4_12b_npu
+    gemma4_moe_npu
     gpt_oss_npu
     whisper_npu
     gemma_embedding
+    embedding_gemma2_npu
     lfm2_npu
     lfm3_npu
     phi4_npu
@@ -656,7 +660,7 @@ list(APPEND FLM_ENGINE_LINK_LIBS
 )
 
 if(NOT FLM_ENABLE_AUDIO)
-    list(REMOVE_ITEM FLM_ENGINE_LINK_LIBS qwen3_asr_npu whisper_npu cohere_asr_npu)
+    list(REMOVE_ITEM FLM_ENGINE_LINK_LIBS qwen3_asr_npu whisper_npu cohere_asr_npu parakeet_tdt_npu)
 endif()
 
 # The d3 decision engine (--decision d3:lite). Linked where its library is vendored; elsewhere
@@ -926,7 +930,7 @@ else()
 
     file(GLOB so_libs "${FLM_ENGINE_LIB_DIR}/*.so*")
     if(NOT FLM_ENABLE_AUDIO)
-        list(FILTER so_libs EXCLUDE REGEX "/lib(whisper_npu|qwen3_asr_npu|cohere_asr_npu)\\.so[^/]*$")
+        list(FILTER so_libs EXCLUDE REGEX "/lib(whisper_npu|qwen3_asr_npu|cohere_asr_npu|parakeet_tdt_npu)\\.so[^/]*$")
     endif()
     # Installed from the glob unless a source build supersedes one of them. The
     # name still has to reach _flm_engine_names below, so filter a copy.
@@ -1207,12 +1211,9 @@ install(FILES
     DESTINATION "include/AutoModel"
     COMPONENT ModelExtension)
 
-# Ship both licenses with the binaries; LICENSE_BINARY.txt must accompany any
-# redistribution of the NPU kernels and engine libraries. THIRD_PARTY_NOTICES.txt
-# carries the notices for bundled and statically linked third-party code.
+# THIRD_PARTY_NOTICES.txt carries the notices for bundled and statically linked
+# third-party code.
 install(FILES
-    ${CMAKE_SOURCE_DIR}/../LICENSE_RUNTIME.txt
-    ${CMAKE_SOURCE_DIR}/../LICENSE_BINARY.txt
     ${CMAKE_SOURCE_DIR}/../THIRD_PARTY_NOTICES.txt
     DESTINATION "${FLM_SHARE_DESTINATION}")
 
@@ -1221,6 +1222,6 @@ install(FILES
 set(_flm_xclbin_excludes "")
 if(NOT FLM_ENABLE_AUDIO)
     set(_flm_xclbin_excludes PATTERN "Whisper-*" EXCLUDE PATTERN "Confucius4-R2T2-*" EXCLUDE
-        PATTERN "Cohere-Transcribe-*" EXCLUDE)
+        PATTERN "Cohere-Transcribe-*" EXCLUDE PATTERN "Parakeet-TDT-*" EXCLUDE)
 endif()
 install(DIRECTORY xclbins DESTINATION "${FLM_SHARE_DESTINATION}" ${_flm_xclbin_excludes})

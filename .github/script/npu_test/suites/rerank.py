@@ -17,7 +17,7 @@ from ..harness import FAIL, PASS, Result, ServerGone, expect
 NAME = "rerank"
 DESCRIPTION = "/v1/rerank: test_rerank.py against each reranking model served alone"
 
-# test_rerank.py sends about 40 small requests; an 8B model scores one in 2-4 s.
+# test_rerank.py takes about 2 minutes on an 8B model, most of it the long mixed-document case.
 RUN_TIMEOUT = 30 * 60
 
 

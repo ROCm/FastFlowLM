@@ -8,6 +8,7 @@
 
 #include "model_list.hpp"
 #include "download_model.hpp"
+#include "model_update.hpp"
 #include "nlohmann/json.hpp"
 #include <filesystem>
 #include <optional>
@@ -63,6 +64,23 @@ public:
     
     bool check_model(const std::string& model_tag, bool use_modelscope=0, bool sub_process_mode=0);
 
+    // The hip-ep version this FastFlowLM runs, which newer files of an oga-hipep model
+    // must not need more than. Unset in a build without the oga-hipep backend.
+    void set_hipep_runtime(std::optional<flm::model_update::Version> version) { hipep_runtime = version; }
+
+    // Compare an installed oga-hipep model with the newest revision of its Hugging Face
+    // repo (`flm list --check-updates`). Asks the Hub; reads the record in the model
+    // folder; changes nothing.
+    flm::model_update::Check check_update(const std::string& model_tag,
+                                          const flm::model_update::Fetch& fetch = download_utils::http_get);
+
+    // Move an oga-hipep model to that revision (`flm pull <tag> --update`): only the
+    // files that differ are downloaded, all of them with --force. A model that is not
+    // installed is pulled first. Nothing else updates a model: a plain pull, run and
+    // serve keep the revision that is installed.
+    bool update_model(const std::string& model_tag, bool force_redownload = false,
+                      const flm::model_update::Fetch& fetch = download_utils::http_get);
+
     // Get download progress callback
     std::function<void(size_t, size_t)> get_progress_callback();
 
@@ -74,6 +92,16 @@ public:
 private:
     model_list& supported_models;
     download_utils::CurlInitializer curl_init;
+    std::optional<flm::model_update::Version> hipep_runtime;
+
+    // The catalog entry as the files on disk are: an oga-hipep model that `flm pull`
+    // recorded a revision for has that revision's source, files and hashes, so that
+    // presence, verification and repair all describe what is installed.
+    std::pair<std::string, nlohmann::json> installed_info(const std::string& model_tag);
+
+    // After a pull installed or verified the catalog's revision of an oga-hipep model:
+    // write the record that says so.
+    void record_catalog_revision(const std::string& model_tag);
     
     // Readiness of the tag's own folder only (no base_model look-through)
     ModelStatus own_model_status(const std::string& model_tag, bool sub_process_mode, bool fast_check);

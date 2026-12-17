@@ -285,9 +285,13 @@ def exact_retry_multi_chunk_reuses_prompt(api: Api) -> None:
     )
 
 
-@case(tier="full")
+@case(tier="manual")
 def exact_retry_interleaved_aba_reuses_prompt(api: Api) -> None:
-    """Interleaved A/B/A exact retry reuses slot A when the server is configured with >= 2 effective slots."""
+    """Interleaved A/B/A exact retry reuses slot A when the server is configured with >= 2 effective slots.
+
+    Manual: needs an oga-hipep model on a server with 2 or more OGA slots, and
+    FLM_TEST_MULTI_SLOT=1.
+    """
     _require_oga_exact_retry(api)
     if os.environ.get("FLM_TEST_MULTI_SLOT") != "1":
         raise flm_api.Skip("set FLM_TEST_MULTI_SLOT=1 when the server is configured with >= 2 effective OGA slots")

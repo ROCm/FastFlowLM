@@ -4,7 +4,9 @@ vision encoder, sees.
 Replaces the old per-model sweeps, which only checked that a reply arrived:
 each check here has a known answer, so a model that loads but emits garbage
 fails. One plain server serves the whole suite; the model switches with each
-request, which also exercises unload/load between engines.
+request, which also exercises unload/load between engines. Each case names
+its tier (harness.Context.case): which pull request jobs run it, and which
+only the nightly does.
 """
 
 from __future__ import annotations
@@ -306,7 +308,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
     with ctx.case(NAME, "vision-photo", model.id, server, tier="variant") as case:
         case.gate()
         if (not ctx.runs_full(NAME) and model.family in PR_NO_PHOTO_FAMILIES
-                and model.family not in ctx.plan.families):
+                and model.family not in ctx.plan.touched_families):
             skip("pr tier: the photo case of this family runs nightly (vision and vision-stale ran)")
         reply = chat([_image_message(ctx.asset(PHOTO), PHOTO_PROMPT)], TURN_TOKENS)
         case.data.update(_timing(reply), content=reply.content[:200])

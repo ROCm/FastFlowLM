@@ -1351,8 +1351,13 @@ def _refine_size_variant(reader: GGUFReader, arch: ModelArch) -> ModelArch:
 
     Gemma-4 12B reports `gemma4` just like E2B/E4B, but needs its own config (no
     per-layer embeddings, no lm_head, 8 of its 48 layers have no v_proj).
+    Gemma-4-26B-A4B is the only `gemma4` with experts (`gemma4.expert_count` 128).
     """
     if arch == ModelArch.GEMMA4:
+        expert_count = reader.fields.get("gemma4.expert_count")
+        if expert_count is not None and int(expert_count.contents()) > 0:
+            print(f"[INFO] Detected Gemma-4 MoE ({int(expert_count.contents())} experts)")
+            return ModelArch.GEMMA4_MOE
         block_count = reader.fields.get("gemma4.block_count")
         embed_length = reader.fields.get("gemma4.embedding_length")
         if (block_count is not None and embed_length is not None

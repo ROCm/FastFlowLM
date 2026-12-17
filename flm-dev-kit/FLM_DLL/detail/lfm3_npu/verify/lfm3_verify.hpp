@@ -46,9 +46,13 @@ private:
     flm_rt::run run_;
 };
 
-struct saved_state : hybrid_engine_state {
+struct FLM_ENGINE_LOCAL saved_state : hybrid_engine_state {
     using hybrid_engine_state::hybrid_engine_state;
     std::vector<uint16_t> taps;    ///< rows [kv_from, context_length) when the target history was captured
+
+protected:
+    bool save_more(state_out& out) const override { out.vec(taps); return out.ok(); }
+    bool load_more(state_in& in) override { in.vec(taps); return in.ok(); }
 };
 
 struct speculation {

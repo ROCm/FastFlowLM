@@ -78,6 +78,7 @@ struct prefix_cache_report_t {
     int slots_max = 0;
     size_t bytes_used = 0;
     size_t bytes_budget = 0;
+    std::string hint;             ///< how to make the cache serve requests like this one, when plan_heads() sees one
 };
 
 class PrefixSlotCache {
@@ -87,8 +88,13 @@ public:
 
     /// \brief the placeholder token id of images; slots count the image runs they contain
     int image_token_id = -1;
-    /// \brief a shared head shorter than this is not worth a slot: re-processing it is cheap
-    size_t min_boundary = 512;
+    /// \brief a shared head shorter than this is not worth a slot: re-processing it is cheap (--prefix-min-boundary)
+    static constexpr size_t kDefaultMinBoundary = 512;
+    size_t min_boundary = kDefaultMinBoundary;
+    /// \brief the shared heads (boundary, history) start a multiple of this many tokens in: set by a model whose prefill
+    ///        computes a row the same way only when its pass starts on such a row (qwen4: 64), so a prompt resumed from a
+    ///        head gives the same output as the prompt prefilled in one pass
+    size_t head_align = 1;
     /// \brief an end snapshot must add at least this many tokens over a saved slot that covers its prompt (--prefix-min-gain)
     /// \note Larger: fewer snapshots saved and evicted, but a resume may re-read up to this many tokens more. Measured on 6
     ///       interleaved agents, 16 slots: 64 -> 128 -> 256 -> 512 costs +0.6% / +1.9% / +7% turn time over 64 and saves 18% /
@@ -108,11 +114,13 @@ public:
     size_t default_mib = 0;
     size_t default_slots = 0;
 
-    /// \brief --prefix-cache-mb / --prefix-slots / --prefix-min-gain (-1 = default; 0 slots = off; min_gain 0 = no minimum)
-    void configure(int cache_mb, int slots, int min_gain = -1) {
+    /// \brief --prefix-cache-mb / --prefix-slots / --prefix-min-gain / --prefix-min-boundary (-1 = default; 0 slots = off;
+    ///        min_gain 0 = no minimum; min_boundary 0 = a head of any length)
+    void configure(int cache_mb, int slots, int min_gain = -1, int min_boundary_tokens = -1) {
         cache_mb_ = cache_mb;
         slots_ = slots;
         min_end_gain = min_gain >= 0 ? static_cast<size_t>(min_gain) : kDefaultMinEndGain;
+        min_boundary = min_boundary_tokens >= 0 ? static_cast<size_t>(min_boundary_tokens) : kDefaultMinBoundary;
     }
     /// \brief attach the engine and the state table its library exports (nullptr api detaches); slots of a former engine are forgotten
     /// \note The engine's library exports a flm_state_api (see flm_state_api.h); without one nothing is saved.
@@ -155,6 +163,8 @@ public:
     /// \note A head is saved only when the prompt still has to read it and fits() says its slot is kept. The history is
     ///       saved only when the prompt before forked there (forked()) and it is at least min_end_gain tokens past the
     ///       boundary and past match_len.
+    /// \note A single-turn prompt which shares much more with a saved one than its system head (shared text at the start
+    ///       of the user message) gets a hint in the report, logged once: only a head can serve such prompts.
     heads_t plan_heads(const std::vector<int>& full_tokens, const user_turns_t& turns, size_t match_len, bool split);
 
     /// \brief whether save() keeps a self-contained slot of the given number of tokens
@@ -194,6 +204,26 @@ public:
 
     size_t slot_count() const { return slots_table_.size(); }
 
+    /// \brief whether spill() can write this engine's slots: its library has state_save / state_load (flm_state_api version 2)
+    bool can_spill() const;
+    /// \brief result of spill() / restore()
+    struct spill_t {
+        int slots = 0;      ///< slots written / read back
+        int skipped = 0;    ///< slots left out (over max_bytes, damaged, refused by the engine, over the cache's limits)
+        size_t bytes = 0;   ///< file bytes written / read
+        std::string error;  ///< what went wrong; empty with 0 slots when there was nothing to do
+    };
+    /// \brief write the slots to one file at `path` (written to path + ".tmp" and renamed), for a later restore()
+    /// \param identity what the file is for (model, backend, settings): restore() reads it back only for the same one
+    /// \param max_bytes the file holds no more than this many bytes of snapshots: the shared heads first, then the most
+    ///        recently used end snapshots; an end snapshot whose head rows are in another slot goes only with that slot
+    /// \note The slots stay in the cache: the caller drops the cache (with its engine) afterwards.
+    spill_t spill(const std::string& path, const std::string& identity, size_t max_bytes) const;
+    /// \brief read back the slots spill() wrote at `path` into this (empty) cache, then delete the file
+    /// \note A file of another identity or engine shape is not read; a slot whose bytes do not hash to what spill()
+    ///       recorded, or which the engine refuses, is skipped. The slots keep their order of use and their kind.
+    spill_t restore(const std::string& path, const std::string& identity);
+
 private:
     struct slot_t {
         std::unique_ptr<saved_state> state;  // what the engine held after `tokens`, with its length and kv_from
@@ -223,6 +253,8 @@ private:
     int slots_ = -1;
     bool announced_ = false;
     bool warned_too_big_ = false;
+    bool hinted_ = false;              // the plan_heads() hint was logged
+    size_t shared_len_ = 0;            // longest prefix the last resume() found in common with a saved slot
     int next_id_ = 1;
     prefix_cache_report_t report_;
 };

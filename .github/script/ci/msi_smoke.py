@@ -55,7 +55,7 @@ from typing import Optional
 
 # Installed beside flm.exe by every MSI (src/wix/get_files.bat stages them).
 REQUIRED_FILES = ("flm.exe", "model_list.json", "model_info.json",
-                  "LICENSE_RUNTIME.txt", "LICENSE_BINARY.txt", "THIRD_PARTY_NOTICES.txt")
+                  "THIRD_PARTY_NOTICES.txt")
 MACHINE_ENV = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
 USER_ENV = "Environment"
 SERVE_PORT = "52625"

@@ -47,6 +47,8 @@ class ModelArch(IntEnum):
     D1_OMNI = auto()
     D1_LFM2 = auto()
     GEMMA4_MTP = auto()
+    EMBEDDING_GEMMA2 = auto()
+    GEMMA4_MOE = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -70,6 +72,9 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.QWEN3:   ["qwen3"],
     ModelArch.GEMMA3:  ["gemma3", "Medgemma", "Gemma-3"],
     ModelArch.GEMMA4_12B:  ["gemma4-12B", "gemma4_12b", "Gemma-4-12B"],
+    # Gemma-4-26B-A4B reports general.architecture = "gemma4" like E2B/E4B; detection picks it by
+    # gemma4.expert_count > 0. Keep it ahead of GEMMA4: "gemma4_moe" prefix-matches "gemma4".
+    ModelArch.GEMMA4_MOE:  ["gemma4_moe", "gemma4-moe", "gemma4-26b-a4b", "gemma4_26b_a4b", "Gemma-4-26B-A4B"],
     ModelArch.GEMMA4:  ["gemma4", "Gemma-4"],
     ModelArch.LLAMA:   ["llama"],
     ModelArch.LFM2:    ["lfm2"],
@@ -107,6 +112,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.D1_OMNI: [],
     # Read from the HF safetensors and the d1-3B GGUFs by convert_d1_lfm2.py.
     ModelArch.D1_LFM2: [],
+    # Read from the HF safetensors by convert_embedding_gemma2.py.
+    ModelArch.EMBEDDING_GEMMA2: [],
     # MiniCPM5-15B-A2.5B reports general.architecture = "minicpm5_moe".
     ModelArch.MINICPM5_MOE: ["minicpm5_moe", "minicpm5"],
     # Qwen4-35B-A3B reports general.architecture = "qwen4exp"; its mmproj ("clip", no basename) is
@@ -156,4 +163,6 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.MINICPM5_MOE: "minicpm5_moe.json",
     ModelArch.QWEN4_A3B: "qwen4_a3b.json",
     ModelArch.GEMMA4_MTP: "gemma4_mtp.json",
+    ModelArch.EMBEDDING_GEMMA2: "embedding_gemma2.json",
+    ModelArch.GEMMA4_MOE: "gemma4_moe.json",
 }

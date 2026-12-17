@@ -4,7 +4,7 @@
 """Turns a failed Build and Test run on main into issues someone will see.
 
     ci_alert.py --repo <owner/name> --run <run id> [--dry-run] [--wait <minutes>]
-                [--dispatch-ref <ref>]
+                [--dispatch-ref <ref>] [--github-output]
 
 .github/workflows/ci-alert.yml runs this from the default branch when a
 Build and Test run of main (a push or the nightly) ends in failure. Before
@@ -42,11 +42,44 @@ this occurrence. The issue names:
     earlier weekly runs, and the nightly never with it)
   - the last green run of main, the place to bisect from
 A push whose pull request is known, and that brought at least one new
-failure, also gets a comment on that pull request. Nobody is @-mentioned:
+failure or hit a cascade (one error on several models, CASCADE_MODELS),
+also gets a comment on that pull request. Nobody is @-mentioned:
 log text and commit subjects go into code spans.
 
 Cases the known-failures file (.github/script/npu_test/known_failures.json)
 lists are reported as WARN by the NPU tests, so they never reach this.
+
+The merge queue (.github/ci/MERGE_QUEUE.md; nothing here happens before a
+ruleset requires it):
+  - a failed merge_group run (ref gh-readonly-queue/main/pr-<n>-<parent>,
+    where <parent> is the commit the entry is built on: main, or the queue
+    commit of the entry ahead of it): the queue removes pull request <n>.
+    Its state is read first (GraphQL): merged, or still in the queue with
+    another queue commit (the queue rebuilt it after an entry ahead
+    failed), and nothing is said on it. Otherwise it gets a comment naming
+    the run, the main commit the group starts from and the pull requests
+    ahead of it (compare main...<entry>: the queue commits not on main),
+    and the failures, each marked when an open ci-failure issue tracks it
+    on main (the same case or job with the same error key, or a cascade of
+    its suite and error). The summary job's own failure is dropped when
+    another job failed: its verdict only restates theirs. No issue is
+    opened and the run is not re-run: the failure never reached main. When
+    only runners were lost, or every failure is open on main already, a
+    pull request of this repository goes back into the queue once per
+    head (a marker in the comment), and only while its head is still the
+    one the queue had (no push since the run; retry_head): --github-output
+    writes requeue_pr and requeue_head, and ci-alert.yml's requeue job adds
+    it with the App's token (an entry the workflow's token adds starts no
+    merge_group run)
+  - once main's active rules require the merge queue (the rules API, as
+    the auto-swap bot's merge-mode reads it): a push to main that is not
+    queue-tested bypassed the queue. Queue-tested is one rule, shared with
+    Build and Test's "Merge queue provenance" step (queue_tested): a
+    merge_group run of Build and Test has exactly the push's SHA as its
+    head and its summary job concluded success. One issue, labelled ci-mq:bypass, names the commit, its
+    author and who pushed it; each later bypass is a comment on it. Checked
+    on the push run's first attempt, whatever it concluded; a check that
+    fails is a note, and the run's failures are reported as before
 
 Standard library only; the GitHub calls go through Api, which the tests
 replace. --dry-run reads everything and prints what it would write.
@@ -85,6 +118,30 @@ WORKFLOW = "build-and-test.yml"
 SELF_WORKFLOW = "ci-alert.yml"
 MARKER = "<!-- ci-alert:{} -->"
 MARKER_RE = re.compile(r"<!-- ci-alert:([0-9a-f]{16}) -->")
+# Beside MARKER in an issue's body: the error key (sig_id(error_key)) of
+# each failure it was opened with, so a queue entry's failure counts as
+# open on main only when its error is the issue's too (plan_queue).
+ERROR_MARKER = "<!-- ci-alert-error:{} -->"
+ERROR_MARKER_RE = re.compile(r"<!-- ci-alert-error:([0-9a-f]{16}) -->")
+# Build and Test's required check: its job id, and its name (it has no name:).
+SUMMARY_JOB = "summary"
+# What summary says when another job failed: "Gate and verdict" (its older
+# wording too, a prefix of the current one) and "CI checks", which restates
+# a red ci-checks job, alerted on its own.
+SUMMARY_RESTATEMENT = "a package failed to build or its tests failed"
+SUMMARY_RESTATEMENTS = (SUMMARY_RESTATEMENT, "ci-checks did not pass")
+
+
+def is_restatement(error: str, failed: frozenset = frozenset({"ci-checks"})) -> bool:
+    """Whether summary's error only restates another job's failure. The CI
+    checks line names ci-checks, so it restates only when ci-checks is among
+    the failed jobs (failed); cancelled (its time limit), ci-checks is not,
+    and the line is then summary's own word for it."""
+    if error.startswith("ci-checks did not pass"):
+        return "ci-checks" in failed
+    return error.startswith(SUMMARY_RESTATEMENTS)
+
+
 REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 LOG_LIMIT = 32 * 1024 * 1024
 CHUNK = 1 << 20
@@ -111,6 +168,24 @@ GENERIC_ERRORS = re.compile(r"^(Process completed with exit code \d+\.?"
                             r"|NPU tests failed; see the summary.*)$")
 INFRA_ANNOTATIONS = re.compile(r"lost communication with the server|runner has received a shutdown signal", re.I)
 PR_IN_MESSAGE = re.compile(r"\(#(\d+)\)|Merge pull request #(\d+)")
+# A merge queue entry's ref: the pull request and the commit the entry is
+# built on (merge_group base_sha): main for the first entry, the queue
+# commit of the entry ahead of it for a later one. Not main's commit then.
+QUEUE_REF = re.compile(r"^gh-readonly-queue/main/pr-(?P<pr>\d+)-(?P<parent>[0-9a-f]{40})$")
+QUEUE_MARKER = "<!-- ci-alert:queue -->"
+# In the queue comment that puts a pull request back into the queue: once
+# per head.
+QUEUE_RETRY = "<!-- ci-alert:queue-retry {} -->"
+QUEUE_STATE = """query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      state merged isCrossRepository headRefOid isInMergeQueue mergeQueueEntry { headCommit { oid } }
+    }
+  }
+}"""
+BYPASS_LABEL = ("ci-mq:bypass", "5319e7", "A push to main that did not come through the merge queue (ci-alert)")
+BYPASS_MARKER = "<!-- ci-alert:bypass -->"
+BYPASS_TITLE = "push to main bypassed the merge queue"
 
 
 class AlertError(Exception):
@@ -125,6 +200,14 @@ class Failure:
     case: str
     model: str = ""
     detail: str = ""
+    # The error key of the whole detail (error_key), read before the detail
+    # is cut to fit a table cell: a long model id or URL can push the
+    # server's message past the cut. Empty: computed from the detail.
+    cause: str = ""
+
+    @property
+    def error(self) -> str:
+        return self.cause or error_key(self.detail)
 
     @property
     def group(self) -> str:
@@ -145,6 +228,9 @@ class JobOutcome:
     infra: bool
     runner: str = ""
     failures: list = field(default_factory=list)
+    # Every ##[error] line of its log but GENERIC_ERRORS (failures keeps
+    # only the first): what summary says beside its Gate and verdict line.
+    errors: list = field(default_factory=list)
 
 
 # ── parsing ──────────────────────────────────────────────────────────────────
@@ -153,26 +239,46 @@ def clean(line: str) -> str:
     return ANSI.sub("", TIMESTAMP.sub("", line.rstrip("\r\n")))
 
 
-def normalize(text: str) -> str:
+def normalize(text: str, keep: Optional[re.Pattern] = None) -> str:
     """A line without what differs between occurrences: numbers, hex ids,
-    ports, temp paths. Two occurrences of a failure group together."""
-    text = re.sub(r"(/tmp|[A-Za-z]:\\[^\s:]*Temp)[^\s:]*", "<tmp>", text)
-    text = re.sub(r"0x[0-9a-fA-F]+|\b[0-9a-f]{7,40}\b", "#", text)
-    text = re.sub(r"\d+(\.\d+)?", "#", text)
-    return re.sub(r"\s+", " ", text).strip()[:160]
+    ports, temp paths. Two occurrences of a failure group together. What
+    keep matches stays as it is."""
+    def plain(part: str) -> str:
+        part = re.sub(r"(/tmp|[A-Za-z]:\\[^\s:]*Temp)[^\s:]*", "<tmp>", part)
+        part = re.sub(r"0x[0-9a-fA-F]+|\b[0-9a-f]{7,40}\b", "#", part)
+        return re.sub(r"\d+(\.\d+)?", "#", part)
+    out, pos = [], 0
+    for m in (keep.finditer(text) if keep else ()):
+        out += [plain(text[pos:m.start()]), m.group(0)]
+        pos = m.end()
+    out.append(plain(text[pos:]))
+    return re.sub(r"\s+", " ", "".join(out)).strip()[:160]
+
+
+def npu_test_job(job: str) -> bool:
+    """Whether a job runs the NPU tests (npu_test prints FAIL case lines):
+    the Test ... jobs and the Install test ... jobs (tier install). Only
+    there is "FAIL <suite>/<case> [<model>]" a case: the CI unit tests
+    (ci-checks; the changes job before) print such lines as fixtures (test_known_failures does), and
+    reading them as cases filed main's red changes job under an old NPU
+    issue (four runs after #1327)."""
+    return job.startswith(("Test ", "Install test "))
 
 
 def parse_log(job: str, text: str, step: str = "") -> list:
-    """The job's failures: its FAIL case lines; else one failure named by
-    the failed step and the most specific error line the log has."""
+    """The job's failures: its FAIL case lines (NPU test jobs only); else
+    one failure named by the failed step and the most specific error line
+    the log has."""
     cases, unit, compiler, errors, tail = [], [], [], [], []
     last_exception = ""
+    npu = npu_test_job(job)
     for raw in text.splitlines():
         line = clean(raw)
-        m = FAIL_LINE.match(line)
+        m = FAIL_LINE.match(line) if npu else None
         if m:
+            detail = (m["detail"] or "").strip()
             cases.append(Failure(job, m["suite"], m["case"].strip(), m["model"] or "",
-                                 (m["detail"] or "").strip()[:300]))
+                                 detail[:300], error_key(detail)))
             continue
         m = UNITTEST_LINE.match(line)
         if m:
@@ -209,13 +315,27 @@ def job_key(name: str) -> str:
 
 MODEL_ID = re.compile(r"(?<![\w:])[A-Za-z][\w.-]*:[\w.-]*\w(?![\w:])")
 URL = re.compile(r"https?://\S+")
-JSON_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)+)"')
+# The closing quote is optional: HttpError cuts the body it prints, and a
+# long message can run past the cut.
+JSON_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)+)"?')
+# What tells one error from another where normalize sees only a number: an
+# HTTP status, an exit or status code, an NTSTATUS (flm serve exiting with
+# 0xC0000005, an access violation, is not 0xC0000409, a stack overrun).
+KEEP_CODES = re.compile(r"\b(?:HTTP|status|code)[ :=]+(?:0x[0-9A-Fa-f]+|-?\d+)\b|\b0x[Cc]0[0-9A-Fa-f]{6}\b",
+                        re.I)
 # A job's failures that share one error across this many models are one
 # cascade: the first model broke the device or the server, and every model
 # after it failed the same way (an HRX buffer the runtime could no longer
 # allocate made 40 cases of 11 models fail in run 49265586574, which had
 # been 11 issues).
 CASCADE_MODELS = 3
+# Errors too generic to name a cause: a model's inference failing says
+# nothing of why, and a cascade keyed by one would take in any later,
+# unrelated failure that ends the same way. Each case keeps its own issue.
+# Only the bare message: the server appends the exception as " (<what>)"
+# (fail_inference), and that names the cause, so it still forms a cascade.
+GENERIC_CAUSES = re.compile(r"\bInference failed; (?:the current conversation was cleared"
+                            r"|unload/reload is required because the model is poisoned)\.?\s*$")
 
 
 def error_key(detail: str) -> str:
@@ -227,16 +347,42 @@ def error_key(detail: str) -> str:
     if m:
         text = m.group(1)
     text = MODEL_ID.sub("<model>", URL.sub("<url>", text))
+    return normalize(text, KEEP_CODES)
+
+
+LEGACY_JSON_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)+)"')
+
+
+def legacy_error_key(detail: str) -> str:
+    """error_key as #1402 had it (no suite, codes made "#", the message cut
+    at 120 characters), of the detail as stored. A cascade issue opened
+    with it (#1405) is still found by it; drop this once no open
+    "cascade:" issue was opened before #1409."""
+    text = (detail or "").split("\n", 1)[0]
+    m = LEGACY_JSON_MESSAGE.search(text)
+    if m:
+        text = m.group(1)
+    text = MODEL_ID.sub("<model>", URL.sub("<url>", text))
     return normalize(text)[:120]
 
 
+def cascade_key(f: Failure) -> str:
+    """The suite and error a case failure could share with other models
+    ("chat: Failed to load <model> model: ..."), or "" for a job-level
+    failure, a case without a model, or a generic error."""
+    if f.suite in ("job", "infra") or not f.model:
+        return ""
+    err = f.error
+    if not err or GENERIC_CAUSES.search(err):
+        return ""
+    return f"{f.suite}: {err}"
+
+
 def cascade_keys(failures: list) -> set:
-    """The error keys a job's failures share across CASCADE_MODELS models or more."""
+    """The cascade keys a job's failures share across CASCADE_MODELS models or more."""
     models: dict[str, set] = {}
     for f in failures:
-        if f.suite in ("job", "infra") or not f.model:
-            continue
-        key = error_key(f.detail)
+        key = cascade_key(f)
         if key:
             models.setdefault(key, set()).add(f.model)
     return {k for k, m in models.items() if len(m) >= CASCADE_MODELS}
@@ -316,7 +462,39 @@ class Api(ds.Api):
         return self._get(f"commits/{sha}")
 
     def compare_commits(self, base: str, head: str) -> list:
-        return (self._get(f"compare/{base}...{head}", {"per_page": 250}) or {}).get("commits") or []
+        return self.compare(base, head).get("commits") or []
+
+    def compare(self, base: str, head: str) -> dict:
+        return self._get(f"compare/{base}...{head}", {"per_page": 250}) or {}
+
+    # As the auto-swap bot's Api has them. Not imported from it: Build and
+    # Test names this file (build-and-test.yml's comment), so what it
+    # imports or names would count as a build input (changes.py build_closure).
+    def branch_rules(self, branch: str) -> list:
+        """The rules of every active ruleset that applies to branch."""
+        return self._paged(f"rules/branches/{urllib.request.quote(branch, safe='')}", "")
+
+    def issue_comments(self, number: int) -> list:
+        return self._paged(f"issues/{int(number)}/comments", "")
+
+    def graphql(self, query: str, variables: dict) -> dict:
+        """data of a GraphQL answer; its errors raise."""
+        req = urllib.request.Request(f"{self.base}/graphql", headers={
+            "Accept": "application/vnd.github+json", "Authorization": f"Bearer {self.token}",
+            "Content-Type": "application/json", "User-Agent": "ci-alert"}, method="POST",
+            data=json.dumps({"query": query, "variables": variables}).encode("utf-8"))
+        opener = urllib.request.build_opener(ds._NoRedirect)
+        try:
+            with opener.open(req, timeout=60) as resp:
+                answer = json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            raise AlertError(f"GitHub GraphQL: HTTP {exc.code}") from None
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise AlertError(f"GitHub GraphQL: {exc}") from None
+        if answer.get("errors"):
+            raise AlertError("GitHub GraphQL: " + "; ".join(str(e.get("message") or e)
+                                                            for e in answer["errors"] if isinstance(e, dict)))
+        return answer.get("data") or {}
 
     def runs(self, params: dict, limit: int = 100) -> list:
         return self._paged(f"actions/workflows/{WORKFLOW}/runs", "workflow_runs", params, limit=limit)
@@ -387,8 +565,43 @@ def outcomes(api, run_id: int) -> list:
         infra = bool(INFRA_ANNOTATIONS.search(notes)) and not FAIL_LINE_ANY.search(text)
         failures = [] if infra else parse_log(name, text, failed_step(job))
         out.append(JobOutcome(name, int(job["id"]), job.get("html_url") or "", infra,
-                              str(job.get("runner_name") or ""), failures))
+                              str(job.get("runner_name") or ""), failures, error_lines(text)))
     return out
+
+
+def error_lines(text: str) -> list:
+    """The log's ##[error] texts, but GENERIC_ERRORS."""
+    out = []
+    for raw in text.splitlines():
+        m = ERROR_LINE.match(clean(raw))
+        if m and not GENERIC_ERRORS.match(m["text"].strip()):
+            out.append(m["text"].strip())
+    return out
+
+
+def restates_others(job: JobOutcome, failed: frozenset = frozenset({"ci-checks"})) -> bool:
+    """Whether the job is summary failed only by its restatement of other
+    jobs' failures (is_restatement; failed: the failed jobs' names): no error
+    of its own (binaries changed by hand, PENDING binaries, devkit-stage)."""
+    return (job.name == SUMMARY_JOB and not job.infra and bool(job.errors)
+            and all(is_restatement(e, failed) for e in job.errors))
+
+
+def drop_summary_restatements(jobs: list) -> list:
+    """The failed jobs to report. summary fails whenever another job failed
+    (its Gate and verdict and CI checks steps say so), so it counts when
+    nothing else failed, or when it has an error of its own; then that
+    error, not the restatement printed before it, names its failure. Used on
+    every event: a push or the nightly runs CI checks too."""
+    if not any(j.name != SUMMARY_JOB for j in jobs):
+        return jobs
+    failed = frozenset(j.name for j in jobs)
+    kept = [j for j in jobs if not restates_others(j, failed)]
+    for j in kept:
+        own = [e for e in j.errors if not is_restatement(e, failed)]
+        if j.name == SUMMARY_JOB and own and len(own) < len(j.errors):
+            j.failures = [Failure(j.name, "job", f"its own check: {normalize(own[0])}", "", own[0][:300])]
+    return kept
 
 
 def parse_time(value: str) -> Optional[datetime]:
@@ -490,11 +703,16 @@ def stale_base(api, pull: dict, sha: str) -> tuple[Optional[bool], str]:
 
 def merged_since(api, base: str, head: str) -> list:
     """The pull request numbers in base..head, from the commit subjects."""
-    numbers = []
     try:
         commits = api.compare_commits(base, head)
     except ds.SwapError:
-        return numbers
+        return []
+    return pulls_in(commits)
+
+
+def pulls_in(commits: list) -> list:
+    """The pull request numbers the commits' subjects name, in order."""
+    numbers = []
     for c in commits:
         subject = ((c.get("commit") or {}).get("message") or "").split("\n", 1)[0]
         for m in PR_IN_MESSAGE.finditer(subject):
@@ -558,10 +776,30 @@ def failure_table(failures: list) -> str:
     return "\n".join(rows)
 
 
-def issue_body(sig: str, failures: list, ctx: Context) -> str:
-    body = (f"{MARKER.format(sig_id(sig))}\n"
+def error_markers(failures: list) -> str:
+    """ERROR_MARKER of each distinct error key of the failures."""
+    return "".join(ERROR_MARKER.format(sig_id(e)) for e in dict.fromkeys(f.error for f in failures))
+
+
+def issue_errors(issue: dict) -> set:
+    """The error keys (as sig_id) an open ci-failure issue was opened with:
+    its ERROR_MARKERs, or, in an issue opened before they were written, the
+    error keys of the details in its failure table."""
+    body = str(issue.get("body") or "")
+    found = set(ERROR_MARKER_RE.findall(body))
+    if found:
+        return found
+    for row in body.splitlines():
+        cells = row.split("|")
+        if len(cells) == 6 and cells[1].strip() not in ("", "Job", "---"):
+            found.add(sig_id(error_key(cells[4].strip().strip("`").replace("¦", "|"))))
+    return found
+
+
+def issue_body(sig: str, failures: list, ctx: Context, extra: str = "") -> str:
+    body = (f"{MARKER.format(sig_id(sig))}{error_markers(failures)}\n"
             f"Build and Test failed on main with {code(sig, 250)}.\n\n"
-            f"{describe(ctx)}\n\n{failure_table(failures)}\n\n"
+            f"{describe(ctx)}{extra}\n\n{failure_table(failures)}\n\n"
             f"Opened by `.github/workflows/ci-alert.yml`. Later occurrences are added as comments. "
             f"Close this issue once the fix is on main. If the failure is known and someone owns it, "
             f"an entry in `.github/script/npu_test/known_failures.json` turns it into a warning "
@@ -569,8 +807,32 @@ def issue_body(sig: str, failures: list, ctx: Context) -> str:
     return body[:MAX_BODY]
 
 
-def comment_body(failures: list, ctx: Context) -> str:
-    return f"Again:\n\n{describe(ctx)}\n\n{failure_table(failures)}"[:MAX_BODY]
+def comment_body(failures: list, ctx: Context, extra: str = "") -> str:
+    return f"Again:\n\n{describe(ctx)}{extra}\n\n{failure_table(failures)}"[:MAX_BODY]
+
+
+# Where a body names an issue this run may open: its number is known only
+# once apply() has opened it, and fill_refs() puts it in then.
+ISSUE_REF = "<!-- ci-alert-ref:{} -->"
+ISSUE_REF_RE = re.compile(r"<!-- ci-alert-ref:([0-9a-f]{16}) -->")
+
+
+def fill_refs(body: str, numbers: dict) -> str:
+    """body with each ISSUE_REF made the number of the issue opened for it."""
+    ids = {sig_id(sig): n for sig, n in numbers.items() if n}
+    return ISSUE_REF_RE.sub(lambda m: f"#{ids[m.group(1)]}" if m.group(1) in ids else "a new issue",
+                            body)
+
+
+def preceded_line(job: str, before: Optional[str], open_by_id: dict) -> str:
+    """What failed in the job just before a cascade began: often its cause
+    (a model that broke the device), with an issue of its own."""
+    if before is None:
+        return f"\n- preceded by: nothing; it is the first failure of {code(job)}"
+    existing = open_by_id.get(sig_id(before))
+    ref = f"#{existing['number']}" if existing else ISSUE_REF.format(sig_id(before))
+    return (f"\n- preceded by {code(before, 250)} ({ref}), the last other failure of {code(job)} "
+            f"before this cascade: the cascade may have started there")
 
 
 @dataclass
@@ -583,10 +845,20 @@ class Plan:
     add_labels: list = field(default_factory=list)  # (number, labels)
     pull_note: Optional[tuple] = None              # (number, [(signature, issue or None)], intro, outro)
     notes: list = field(default_factory=list)
+    aliases: dict = field(default_factory=dict)    # signature: older signatures of its issue
+    queue_note: Optional[tuple] = None             # (pull request removed from the queue, comment)
+    requeue: Optional[tuple] = None                # (that pull request, its head): add it to the queue again
+    bypass: str = ""                               # this push's entry in the bypass issue
 
 
 def check_run(run: dict, repo: str) -> str:
     """Why this run is not one to report, or ""."""
+    if run.get("event") == "merge_group":
+        if not QUEUE_REF.match(str(run.get("head_branch") or "")):
+            return f"the merge_group run is of {run.get('head_branch')!r}, no queue entry of main"
+        if ((run.get("head_repository") or {}).get("full_name") or repo) != repo:
+            return "the run is of another repository"
+        return ""
     if run.get("head_branch") != "main":
         return f"the run is of {run.get('head_branch')!r}, not main"
     if run.get("event") not in ("push", "schedule"):
@@ -599,17 +871,24 @@ def check_run(run: dict, repo: str) -> str:
 def plan_alert(api, run_id: int, repo: str = "") -> Plan:
     plan = Plan()
     run = api.run(str(run_id))
-    why = check_run(run, repo or ((run.get("repository") or {}).get("full_name") or ""))
+    repo = repo or ((run.get("repository") or {}).get("full_name") or "")
+    why = check_run(run, repo)
     if why:
         plan.notes.append(f"run {run_id}: {why}: nothing to report")
         return plan
     if run.get("status") != "completed":
         plan.notes.append(f"run {run_id} is {run.get('status')}: nothing to report yet")
         return plan
+    # Whatever the push's run concluded: once main requires the queue, every
+    # push to main should be a queue merge.
+    if run.get("event") == "push" and int(run.get("run_attempt") or 1) == 1:
+        check_bypass(api, plan, run, run_id)
     if run.get("conclusion") != "failure":
         plan.notes.append(f"run {run_id} concluded {run.get('conclusion')}: nothing to report")
         return plan
-    jobs = outcomes(api, run_id)
+    if run.get("event") == "merge_group":
+        return plan_queue(api, plan, run, run_id, repo)
+    jobs = drop_summary_restatements(outcomes(api, run_id))
     if not jobs:
         plan.notes.append(f"run {run_id} failed with no failed job (cancelled or a startup failure)")
         return plan
@@ -643,12 +922,27 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
             ctx.previous = previous[0]
             ctx.since = merged_since(api, ctx.previous.get("head_sha", ""), sha)
 
+    # A cascade is one in a job that reaches CASCADE_MODELS models; a job
+    # with fewer models failing the same way joins it (the same cascade on
+    # Linux and Windows is one issue even when one of them ran few models).
+    cascades = set().union(*(cascade_keys(j.failures) for j in real))
     groups: dict[str, list] = {}
+    preceded: dict[str, tuple] = {}  # cascade signature: (job, last other failure's signature)
     for j in real:
-        cascades = cascade_keys(j.failures)
+        before = None
         for f in j.failures:
-            key = error_key(f.detail) if f.suite not in ("job", "infra") else ""
-            sig = f"cascade: {key}" if key in cascades else signature(f)
+            key = cascade_key(f)
+            if key not in cascades:
+                sig = before = signature(f)
+            else:
+                sig = f"cascade: {key}"
+                if sig not in groups:
+                    preceded[sig] = (j.name, before)
+                legacy = legacy_error_key(f.detail)
+                if legacy:
+                    plan.aliases.setdefault(sig, [])
+                    if f"cascade: {legacy}" not in plan.aliases[sig]:
+                        plan.aliases[sig].append(f"cascade: {legacy}")
             groups.setdefault(sig, []).append(f)
 
     open_by_id = {}
@@ -660,9 +954,10 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
     plan.labels = [(LABEL, LABEL_COLOR, "A Build and Test failure on main (ci-alert)")] + list(CATEGORY_LABELS.values())
     touched, overflow = [], []
     for sig, failures in groups.items():
-        existing = open_by_id.get(sig_id(sig))
+        existing = find_open(open_by_id, sig, plan.aliases)
+        extra = preceded_line(*preceded[sig], open_by_id) if sig in preceded else ""
         if existing:
-            plan.comments.append((int(existing["number"]), comment_body(failures, ctx)))
+            plan.comments.append((int(existing["number"]), comment_body(failures, ctx, extra)))
             plan.add_labels.append((int(existing["number"]), [CATEGORY_LABELS["recurring"][0]]))
             touched.append((sig, int(existing["number"])))
             continue
@@ -670,7 +965,7 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
             overflow.append((sig, failures))
             continue
         cat = "infra" if sig.startswith("infra: ") else ("stale-base" if ctx.stale else "new")
-        plan.issues.append((sig, f"CI failure on main: {sig}"[:250], issue_body(sig, failures, ctx),
+        plan.issues.append((sig, f"CI failure on main: {sig}"[:250], issue_body(sig, failures, ctx, extra),
                             [LABEL, CATEGORY_LABELS[cat][0]]))
         touched.append((sig, None))
     if overflow:
@@ -681,7 +976,11 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
                             f"the rest, in one issue:\n\n{describe(ctx)}\n\n{table}"[:MAX_BODY],
                             [LABEL, CATEGORY_LABELS["new"][0]]))
         touched.append((sig, None))
-    if ctx.pull and any(existing is None for _, existing in touched):
+    # A cascade already open still gets the note: it takes in any case of
+    # its suite that fails with its error, and a later, unrelated cause
+    # that ends in the same error would otherwise never reach its pull
+    # request.
+    if ctx.pull and any(existing is None or sig.startswith("cascade: ") for sig, existing in touched):
         stale = (f"\n\nIts last Build and Test run did not include main's latest commits "
                  f"({ctx.stale_why}), so the failure may come from the combination." if ctx.stale else "")
         plan.pull_note = (int(ctx.pull["number"]), touched,
@@ -691,14 +990,275 @@ def plan_alert(api, run_id: int, repo: str = "") -> Plan:
     return plan
 
 
+# ── the merge queue ──────────────────────────────────────────────────────────
+
+def plan_queue(api, plan: Plan, run: dict, run_id: int, repo: str = "") -> Plan:
+    """A failed merge_group run: the queue removes its entry's pull request.
+    Nothing is said on a pull request merged since, or one the queue has
+    rebuilt (in the queue with another queue commit: an entry ahead failed
+    and this run tested a group that no longer exists). Otherwise the
+    comment names the group (the main commit it starts from and the pull
+    requests ahead of it), the run and its failures, each marked when an
+    open ci-failure issue already tracks it on main. No ci-failure issue is
+    opened and the run is not re-run (the entry's ref is gone once the
+    queue removes it): the failure never reached main. A pull request of
+    this repository whose run only lost runners, or whose every failure is
+    open on main already, goes back into the queue once per head."""
+    m = QUEUE_REF.match(str(run.get("head_branch") or ""))
+    entry, head = int(m["pr"]), str(run.get("head_sha") or "")
+    state = queue_state(api, repo, entry)
+    if state is not None and state.get("merged"):
+        plan.notes.append(f"merge_group run {run_id} of #{entry} failed; #{entry} is merged since: "
+                          "nothing to say on it")
+        return plan
+    queued = str((((state or {}).get("mergeQueueEntry") or {}).get("headCommit") or {}).get("oid") or "")
+    if state is not None and state.get("isInMergeQueue") and queued != head:
+        plan.notes.append(f"merge_group run {run_id} of #{entry} failed, but #{entry} is in the queue again "
+                          f"at {queued[:12] or 'a commit not built yet'}: this run is superseded, nothing to say")
+        return plan
+    base, ahead = queue_group(api, entry, head)
+    jobs = drop_summary_restatements(outcomes(api, run_id))
+    open_by_id = {}
+    for issue in api.open_issues(LABEL):
+        found = MARKER_RE.search(issue.get("body") or "")
+        if found:
+            open_by_id[found.group(1)] = issue
+    group = ", ".join(f"#{n}" for n in ahead)
+    lines = [f"- run: {run.get('html_url')} (attempt {run.get('run_attempt', 1)})",
+             "- merge group: " + (f"main at `{base[:12]}`" if base else "main")
+             + (f", then {group} ahead of it" if group else "")
+             + f", then this pull request (`{head[:12]}`)"]
+    plan.notes.append(f"merge_group run {run_id} of #{entry} failed"
+                      + (f"; ahead of it: {group}" if group else ""))
+    if state is None:
+        plan.notes.append(f"#{entry}'s merge queue state could not be read: no retry")
+    infra = [j for j in jobs if j.infra]
+    real = [f for j in jobs if not j.infra for f in j.failures]
+
+    def open_on_main(f: Failure) -> Optional[dict]:
+        """The open issue of the failure: one of its case (or job) with the
+        same error key, or a cascade of its suite and error. An issue
+        opened before ERROR_MARKERs has only its table's cells, cut to
+        200 characters (code): the key of f's cell matches it too."""
+        issue = open_by_id.get(sig_id(signature(f)))
+        if issue:
+            errors = issue_errors(issue)
+            if sig_id(f.error) in errors:
+                return issue
+            if (not ERROR_MARKER_RE.search(str(issue.get("body") or ""))
+                    and sig_id(error_key(code(f.detail).strip("`"))) in errors):
+                return issue
+        cascade = cascade_key(f)
+        return open_by_id.get(sig_id(f"cascade: {cascade}")) if cascade else None
+
+    known = []
+    for f in real:
+        issue = open_on_main(f)
+        if issue and int(issue["number"]) not in known:
+            known.append(int(issue["number"]))
+    for j in infra:
+        lines.append(f"- infra: {code(j.name)} lost its runner {code(j.runner or '?')} ({j.url})")
+    all_known = bool(known) and all(open_on_main(f) for f in real)
+    retry, why_not = retry_head(api, state, entry, run) if jobs and (not real or all_known) else ("", "")
+    if why_not:
+        plan.notes.append(f"#{entry} is not added to the queue again: {why_not}")
+    again = (" CI alert adds it to the queue again (once for this head); if it is not back in the queue "
+             "soon, add it by hand." if retry else " Add it to the queue again.")
+    if retry:
+        plan.requeue = (entry, retry)
+    if not jobs:
+        verdict = "It failed with no failed job (cancelled or a startup failure): add it to the queue again."
+    elif not real:
+        verdict = "Only runners were lost: nothing in this pull request failed." + again
+    elif all_known:
+        verdict = (f"Every failure is open on main already ({', '.join(f'#{n}' for n in known)}): likely not this "
+                   f"pull request's." + (again + " If it fails the same way, wait for main's fix or say so in "
+                                         "the issue." if retry else
+                                         " Add it to the queue again once main is fixed, or say so in the issue."))
+    else:
+        verdict = ("Fix the failure and add the pull request to the queue again"
+                   + (f"; some failures are open on main already ({', '.join(f'#{n}' for n in known)})"
+                      if known else "")
+                   + (f". A failure caused by a pull request ahead of it in the group fails that entry's run "
+                      f"first and removes it too" if group else "") + ".")
+    intro = "Build and Test failed on this pull request's merge queue entry, so the queue removed it."
+    marker = QUEUE_MARKER + (f"\n{QUEUE_RETRY.format(retry)}" if plan.requeue else "")
+    body = (f"{marker}\n{intro}\n\n" + "\n".join(lines) + f"\n\n{verdict}"
+            + (f"\n\n{failure_table(real)}" if real else ""))
+    plan.queue_note = (entry, body[:MAX_BODY])
+    return plan
+
+
+def queue_state(api, repo: str, number: int) -> Optional[dict]:
+    """The pull request's state, merge and queue entry (QUEUE_STATE), or None
+    when it cannot be read."""
+    if "/" not in repo:
+        return None
+    owner, name = repo.split("/", 1)
+    try:
+        pull = ((api.graphql(QUEUE_STATE, {"owner": owner, "name": name, "number": int(number)})
+                 .get("repository") or {}).get("pullRequest"))
+    except (ds.SwapError, AlertError):
+        return None
+    return pull if isinstance(pull, dict) else None
+
+
+def queue_group(api, entry: int, head: str) -> tuple[str, list]:
+    """The main commit a queue entry's group starts from, and the pull
+    requests ahead of it: compare main...<the entry's queue commit>, whose
+    commits are the queue commits not on main. The ref's suffix is no help:
+    it is the commit the entry is built on, the queue commit of the entry
+    ahead when there is one. An entry ahead that merged since is on main
+    and not named (it passed)."""
+    try:
+        compared = api.compare("main", head)
+    except (ds.SwapError, AlertError):
+        return "", []
+    base = str((compared.get("merge_base_commit") or {}).get("sha") or "")
+    return base, [n for n in pulls_in(compared.get("commits") or []) if n != entry]
+
+
+def retry_head(api, state: Optional[dict], entry: int, run: dict) -> tuple[str, str]:
+    """(head, "") when the pull request may go back into the queue at its
+    head, else ("", why not): open, of this repository (a fork's goes in by
+    a maintainer's hand only), its head still the one the queue had, not
+    added again for this head before.
+
+    The head the queue had: a squash queue commit does not name it, so it
+    is the pull request's head when the failed run started. Every push to
+    a pull request starts a pull_request run of Build and Test on its new
+    head, so the current head is that one when its latest pull_request run
+    started before the merge_group run; one that started after it (a push
+    since, or a push back to an older head) means the head moved, and
+    nothing goes back into the queue. Run times are whole seconds, so one
+    that started in the same second counts as after it. Anything
+    unreadable: no retry."""
+    if state is None:
+        return "", "its state could not be read"
+    head = str(state.get("headRefOid") or "")
+    if state.get("state") != "OPEN":
+        return "", f"it is {str(state.get('state')).lower()}"
+    if state.get("isCrossRepository"):
+        return "", "it is a fork's"
+    if not ds.SHA1.match(head):
+        return "", "its head is unknown"
+    try:
+        pushed = [parse_time(str(r.get("created_at") or "")) for r in api.runs_for_sha(head)
+                  if r.get("event") == "pull_request" and r.get("head_sha") == head]
+    except (ds.SwapError, AlertError) as exc:
+        return "", f"its head's runs could not be read ({exc})"
+    started = parse_time(str(run.get("created_at") or ""))
+    latest = max((t for t in pushed if t), default=None)
+    if started is None or latest is None:
+        return "", f"whether its head {head[:12]} is the one the queue had is unknown (no pull_request run on it)"
+    if latest >= started:
+        return "", f"its head moved to {head[:12]} since the run: the queue tested an earlier head"
+    try:
+        comments = api.issue_comments(entry)
+    except (ds.SwapError, AlertError) as exc:
+        return "", f"its comments could not be read ({exc})"
+    if any(QUEUE_RETRY.format(head) in str((c or {}).get("body") or "") for c in comments):
+        return "", f"it went back into the queue at {head[:12]} once already"
+    return head, ""
+
+
+def queue_required(api, branch: str, attempts: int = 3, wait: float = 5.0) -> bool:
+    """Whether an active ruleset requires a merge queue on branch (as
+    the auto-swap bot's merge-mode decides). The rules are read up to attempts
+    times; the last failure raises."""
+    for attempt in range(1, attempts + 1):
+        try:
+            rules = api.branch_rules(branch)
+            break
+        except (ds.SwapError, AlertError):
+            if attempt >= attempts:
+                raise
+            time.sleep(wait)
+    return any(isinstance(r, dict) and r.get("type") == "merge_queue" for r in rules or [])
+
+
+def check_bypass(api, plan: Plan, run: dict, run_id: int) -> None:
+    """plan.bypass for a push to main that is not queue-tested, once
+    main's active rules require the merge queue. A failed lookup is a
+    note: the run's failures are still reported."""
+    try:
+        if not queue_required(api, "main"):
+            plan.notes.append(f"run {run_id}: main requires no merge queue: no bypass check")
+            return
+        plan.bypass = bypass_entry(api, run)
+    except (ds.SwapError, AlertError) as exc:
+        plan.notes.append(f"run {run_id}: the bypass check failed ({exc}): check this push by hand")
+        return
+    if not plan.bypass:
+        plan.notes.append(f"run {run_id}: {str(run.get('head_sha'))[:12]} came through the merge queue")
+
+
+def queue_tested(api, sha: str) -> bool:
+    """The one rule for "came through the merge queue", which Build and
+    Test's "Merge queue provenance" step applies too: a push SHA is
+    queue-tested iff a merge_group run of Build and Test has exactly that
+    head SHA and its summary job (the required check) concluded success.
+    Not the whole run's conclusion, not a run of the same tree, not any
+    conclusion. A lookup that fails raises."""
+    for r in api.runs({"event": "merge_group", "head_sha": sha}, limit=100):
+        if not sha or r.get("head_sha") != sha:
+            continue
+        if any(j.get("name") == SUMMARY_JOB and j.get("conclusion") == "success"
+               for j in api.jobs(str(r.get("id")))):
+            return True
+    return False
+
+
+def bypass_entry(api, run: dict) -> str:
+    """"" when the push's commit is queue-tested (queue_tested), else the
+    push's entry for the bypass issue."""
+    sha = str(run.get("head_sha") or "")
+    if queue_tested(api, sha):
+        return ""
+    commit = run.get("head_commit") or {}
+    subject = str(commit.get("message") or "").split("\n", 1)[0]
+    author = (commit.get("author") or {}).get("name") or "?"
+    pusher = (run.get("actor") or {}).get("login") or "?"
+    lines = [f"- commit: `{sha[:12]}` {code(subject)}".rstrip(),
+             f"- author: {code(author)}, pushed by {code(pusher)}",
+             f"- run: {run.get('html_url')}"]
+    pull = merged_pull(api, sha)
+    if pull:
+        lines.append(f"- pull request: #{pull.get('number')} {code(pull.get('title', ''))}, merged outside the "
+                     f"queue (a bypass actor's merge)")
+    lines.append("- no merge_group run of Build and Test with this commit as its head has a summary job "
+                 "that concluded success")
+    return "\n".join(lines)
+
+
+def bypass_issue_body(entry: str) -> str:
+    return (f"{BYPASS_MARKER}\nMain requires the merge queue, so every push to main should be a queue "
+            f"merge. This push was not, so its tree was not tested as a merge group before it landed:\n\n"
+            f"{entry}\n\nOpened by `.github/workflows/ci-alert.yml`; later bypasses are added as comments. "
+            f"See `.github/ci/MERGE_QUEUE.md` (bypass) for what to check; the push's own Build and Test run "
+            f"runs the NPU tests. Close this issue once each push is accounted for.")[:MAX_BODY]
+
+
 def pull_note_text(note: tuple, numbers: dict) -> str:
     _, touched, intro, outro = note
     lines = []
     for sig, existing in touched:
         number = existing or numbers.get(sig)
         where = f"#{number}" if number else "a new issue"
-        lines.append(f"- {code(sig, 250)}: {where}{' (seen before)' if existing else ''}")
+        seen = ""
+        if existing:
+            seen = (" (open already; a cascade takes in any case with this error, so this may be a new cause)"
+                    if sig.startswith("cascade: ") else " (seen before)")
+        lines.append(f"- {code(sig, 250)}: {where}{seen}")
     return f"{intro}\n\n" + "\n".join(lines) + outro
+
+
+def find_open(open_by_id: dict, sig: str, aliases: dict) -> Optional[dict]:
+    """The open issue of a signature, or of an older signature it had."""
+    for s in [sig] + list(aliases.get(sig, ())):
+        if sig_id(s) in open_by_id:
+            return open_by_id[sig_id(s)]
+    return None
 
 
 def apply(api, plan: Plan, run_id: int, dispatch_ref: str = "") -> None:
@@ -715,7 +1275,8 @@ def apply(api, plan: Plan, run_id: int, dispatch_ref: str = "") -> None:
         now_open = {m.group(1): i for i in api.open_issues(LABEL)
                     for m in [MARKER_RE.search(i.get("body") or "")] if m}
     for sig, title, body, labels in plan.issues:
-        again = now_open.get(sig_id(sig))
+        body = fill_refs(body, numbers)
+        again = find_open(now_open, sig, plan.aliases)
         if again:
             api.comment(int(again["number"]), "Again (reported by another alert at the same time):\n\n" + body)
             numbers[sig] = again["number"]
@@ -726,9 +1287,20 @@ def apply(api, plan: Plan, run_id: int, dispatch_ref: str = "") -> None:
     for number, labels in plan.add_labels:
         api.add_labels(number, labels)
     for number, body in plan.comments:
-        api.comment(number, body)
+        api.comment(number, fill_refs(body, numbers))
     if plan.pull_note:
         api.comment(plan.pull_note[0], pull_note_text(plan.pull_note, numbers))
+    if plan.queue_note:
+        api.comment(*plan.queue_note)
+    if plan.bypass:
+        # One issue for every bypass: the open one gets a comment.
+        api.ensure_label(*BYPASS_LABEL)
+        found = [i for i in api.open_issues(BYPASS_LABEL[0]) if BYPASS_MARKER in (i.get("body") or "")]
+        if found:
+            api.comment(int(min(found, key=lambda i: int(i["number"]))["number"]), "Again:\n\n" + plan.bypass)
+        else:
+            issue = api.create_issue(BYPASS_TITLE, bypass_issue_body(plan.bypass), [BYPASS_LABEL[0]])
+            print(f"ci-alert: opened #{issue.get('number')} {BYPASS_TITLE}")
 
 
 def render(plan: Plan) -> str:
@@ -736,13 +1308,20 @@ def render(plan: Plan) -> str:
     if plan.rerun:
         out.append("would re-run the failed jobs, then report the re-run")
     for _, title, body, labels in plan.issues:
-        out.append(f"would open issue [{', '.join(labels)}] {title}\n{body}\n")
+        out.append(f"would open issue [{', '.join(labels)}] {title}\n{fill_refs(body, {})}\n")
     for number, body in plan.comments:
-        out.append(f"would comment on #{number}:\n{body}\n")
+        out.append(f"would comment on #{number}:\n{fill_refs(body, {})}\n")
     for number, labels in plan.add_labels:
         out.append(f"would label #{number}: {', '.join(labels)}")
     if plan.pull_note:
         out.append(f"would comment on pull request #{plan.pull_note[0]}:\n{pull_note_text(plan.pull_note, {})}")
+    if plan.queue_note:
+        out.append(f"would comment on pull request #{plan.queue_note[0]}:\n{plan.queue_note[1]}")
+    if plan.requeue:
+        out.append(f"would add #{plan.requeue[0]} at {plan.requeue[1]} to the merge queue again "
+                   f"(ci-alert.yml's requeue job)")
+    if plan.bypass:
+        out.append(f"would open or comment on the issue \"{BYPASS_TITLE}\":\n{plan.bypass}")
     return "\n".join(out)
 
 
@@ -766,6 +1345,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--wait", type=float, default=0, help="minutes to wait for the run to complete first")
     ap.add_argument("--dispatch-ref", default="", help="re-dispatch ci-alert.yml on this ref after a re-run")
+    ap.add_argument("--github-output", action="store_true",
+                    help="write requeue_pr and requeue_head to $GITHUB_OUTPUT (ci-alert.yml's requeue job)")
     args = ap.parse_args(argv)
     if not REPO.match(args.repo):
         print(f"ci_alert: bad --repo {args.repo!r}", file=sys.stderr)
@@ -782,6 +1363,9 @@ def main(argv=None) -> int:
         print(render(plan))
         if not args.dry_run:
             apply(api, plan, args.run, args.dispatch_ref)
+            if plan.requeue and args.github_output and os.environ.get("GITHUB_OUTPUT"):
+                with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                    fh.write(f"requeue_pr={int(plan.requeue[0])}\nrequeue_head={plan.requeue[1]}\n")
     except (ds.SwapError, AlertError) as exc:
         print(f"ci_alert: {exc}", file=sys.stderr)
         return 1

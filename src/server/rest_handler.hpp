@@ -16,9 +16,11 @@
 #ifndef FLM_NO_AUDIO
 #include "whisper/modeling_whisper.hpp"
 #include "cohere_asr/modeling_cohere_asr.hpp"
+#include "parakeet_tdt/modeling_parakeet_tdt.hpp"
 #endif
 #include "AutoEmbeddingModel/all_embedding_model.hpp"
 #include "AutoDecisionModel/auto_decision_model.hpp"
+class Qwen3_Reranker;
 #include "model_list.hpp"
 #include "chat/chat_parser.hpp"
 #include "chat/chat_stream.hpp"
@@ -32,6 +34,7 @@
 #include <functional>
 #include "prompt_cache.hpp"
 #include "accelerator_queue.hpp"
+#include "kv_spill.hpp"
 #include "route/auto_route.hpp"
 
 using json = nlohmann::ordered_json;
@@ -69,6 +72,10 @@ public:
                           std::function<void(const json&)> send_response,
                           EmbeddingPolicy policy,
                           std::function<bool()> cancelled = [] { return false; });
+
+    void handle_rerank(const json& request,
+                       std::function<void(const json&)> send_response,
+                       std::function<bool()> cancelled = [] { return false; });
     
 
     void handle_models(const json& request,
@@ -158,8 +165,11 @@ public:
                                       StreamResponseCallback send_streaming_response,
                                       std::shared_ptr<CancellationToken> cancellation_token = nullptr);
 #ifndef FLM_NO_AUDIO
-    /// \brief /v1/audio/transcriptions on Cohere Transcribe (-a cohere-transcribe2:...): the same formats as Whisper's
-    void handle_cohere_transcription(const json& request, const std::string& response_format, bool stream,
+    /// \brief /v1/audio/transcriptions on an ASR engine of its own (-a cohere-transcribe2:..., -a parakeet-tdt-v2/v3:...):
+    ///        the same formats as Whisper's. Asr is CohereASR or ParakeetASR (the same result types and calls).
+    template <class Asr>
+    void handle_engine_transcription(Asr& engine, const std::string& tag, const json& request,
+                                     const std::string& response_format, bool stream,
                                      std::function<void(const json&)> send_response,
                                      StreamResponseCallback send_streaming_response,
                                      std::shared_ptr<CancellationToken> cancellation_token);
@@ -182,7 +192,14 @@ private:
         std::mutex mutex; // the private tokenizer and template have mutable working storage
         std::unique_ptr<AutoModel> renderer;
         std::unique_ptr<Tokenizer> tokenizer;
-        bool default_think;
+        bool default_think = false;
+        bool public_diagnostics = false;
+        bool positional_tool_results = false;
+        bool active_tool_reasoning = false;
+        std::string backend_id;
+        long long max_length = 0;
+        long long decode_cap = 0;
+        bool enforces_output_budget = false;
     };
     struct ChatModel {
         flm::frontend::FrontendPtr engine;
@@ -194,6 +211,9 @@ private:
         bool positional_tool_results = false;
         bool active_tool_reasoning = false;
         bool calibrated = false;
+        std::string residency_group;
+        /// \brief --kv-spill-dir: what the model's spill file is for (tag, backend, context length, FLM version); empty = no spill
+        std::string spill_identity;
         PromptCache prompt_cache;
         /// \brief this slot's prompt renderer and tokenizer for /tokenize, /detokenize and /apply-template; null when unsupported
         std::shared_ptr<DiagnosticFrontend> diagnostic;
@@ -210,12 +230,17 @@ private:
     std::optional<json> generation_model_error(const std::string& model_tag);
     std::optional<json> chat_model_error(const std::string& model_tag);
     nlohmann::json build_auto_model_inventory_row();
-    void collect_device_state(flm::route::DeviceState& device_state,
-                              std::shared_ptr<DiagnosticFrontend>* diagnostic_out = nullptr);
+    void collect_device_state(flm::route::DeviceState& device_state);
     void collect_route_snapshot(const std::string& request_backend,
                                 std::vector<flm::route::Candidate>& candidates,
                                 flm::route::DeviceState& device_state,
-                                std::shared_ptr<DiagnosticFrontend>* diagnostic_out = nullptr);
+                                std::vector<std::shared_ptr<DiagnosticFrontend>>* diagnostics_out = nullptr);
+    flm::route::CandidateContextFit evaluate_candidate_context_fit(
+        const std::shared_ptr<DiagnosticFrontend>& diag,
+        const json& request,
+        const json& effective_tools,
+        bool continue_final,
+        const flm::route::RequestSignals& signals) const;
     struct AutoRouteOutcome {
         std::optional<json> error_json;
         flm::route::RequestSignals signals;
@@ -228,11 +253,13 @@ private:
     /// Evaluates auto routing; invokes `on_complete(outcome, is_async)` either synchronously
     /// (returning false) or on turn_workers_ after an exclusive d3 turn (returning true).
     bool evaluate_auto_route(const json& request, const json& effective_tools,
+                             bool continue_final,
                              const std::string& effort_param,
                              const std::shared_ptr<CancellationToken>& cancellation_token,
                              std::function<void(AutoRouteOutcome, bool)> on_complete);
     void ensure_asr_model_loaded(const std::string& model_tag);
     void ensure_embed_model_loaded(const std::string& model_tag);
+    void ensure_rerank_model_loaded(const std::string& model_tag);
     void ensure_decision_model_loaded(const std::string& model_tag);
     void configure_chat_engine_parameters(AutoModel& engine, const json& request, bool signed_penalties,
                                           std::optional<bool> nested_think = std::nullopt,
@@ -276,11 +303,20 @@ private:
     /// \brief the --asr model when it is Cohere Transcribe (cohere-transcribe2:...): answers every transcription
     std::unique_ptr<CohereASR> cohere_asr_engine;
     std::string cohere_asr_tag;
+    /// \brief the --asr model when it is Parakeet-TDT (parakeet-tdt-v2:... or parakeet-tdt-v3:...): answers every transcription
+    std::unique_ptr<ParakeetASR> parakeet_asr_engine;
+    std::string parakeet_asr_tag;
 #endif
     std::unique_ptr<AutoEmbeddingModel> auto_embedding_engine;
     std::string current_embedding_tag;
     std::mutex embedding_mutex;
     bool embeddings_enabled = false;
+    /// \brief the served reranking model (flm serve <rerank tag>); rerank_engine views rerank_frontend
+    flm::frontend::FrontendPtr rerank_frontend;
+    Qwen3_Reranker* rerank_engine = nullptr;
+    std::string current_rerank_tag;
+    std::mutex rerank_mutex;
+    bool reranking_enabled = false;
     model_list& supported_models;
     ModelDownloader& downloader;
     std::mutex model_info_mutex;
@@ -296,10 +332,13 @@ private:
     int chat_context_id;
     int ctx_length;
     int img_pre_resize;
-    /// \brief the --prefix-cache-mb / --prefix-slots / --prefix-min-gain values, -1 when each model's own default is used
+    /// \brief the --prefix-cache-mb / --prefix-slots / --prefix-min-gain / --prefix-min-boundary values, -1 when each model's own default is used
     int prefix_cache_mb = -1;
     int prefix_slots = -1;
     int prefix_min_gain = -1;
+    int prefix_min_boundary = -1;
+    /// \brief --kv-spill-dir / --kv-spill-max-gb: where an unloaded model's prompt snapshots wait for its reload
+    flm::kv_spill::SpillDir kv_spill_;
     std::string last_question;
     bool preemption;
     /// \brief the --backend value, empty when the flag was not given

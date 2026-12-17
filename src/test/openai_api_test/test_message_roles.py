@@ -76,9 +76,9 @@ def developer_renders_as_system(api: Api) -> None:
 
 @case(tier="variant")
 def developer_then_system_is_one_message(api: Api) -> None:
-    """developer followed by system at the start render as one system message, in order."""
-    merged = prompt_tokens(api, [msg("system", RULE + " " + STYLE), msg("user", QUESTION)])
-    split = prompt_tokens(api, [msg("developer", RULE + " "), msg("system", STYLE), msg("user", QUESTION)])
+    """developer followed by system at the start render as one system message, in order, a blank line between them."""
+    merged = prompt_tokens(api, [msg("system", RULE + "\n\n" + STYLE), msg("user", QUESTION)])
+    split = prompt_tokens(api, [msg("developer", RULE), msg("system", STYLE), msg("user", QUESTION)])
     expect(split == merged, f"developer + system prompt has {split} tokens, one system message {merged}")
 
 

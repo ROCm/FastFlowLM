@@ -25,8 +25,8 @@ once a week and before a release, not on every pull request:
                  weekly run by hand, on any branch); "first" (Ubuntu 24.04,
                  the one the NPU runners run) on pushes, the nightly and
                  other dispatches, whatever changed; on a pull request
-                 "first" when a .deb input changed (changes.py deb), else
-                 "none"
+                 and a merge queue entry (merge_group) "first" when a .deb
+                 input changed (changes.py deb), else "none"
   install-tests  true when the install tests (install-lin-xrt-deb,
                  install-lin-hrx-deb, install-win-msi) run: on the runs that
                  build every .deb, when the repository variable
@@ -54,7 +54,7 @@ def decide(event: str, schedule: str = "", release: bool = False, tier: str = ""
     every = weekly or release or (event == "workflow_dispatch" and tier == "install")
     if every:
         deb = "all"
-    elif event == "pull_request":
+    elif event in ("pull_request", "merge_group"):
         deb = "first" if deb_changed else "none"
     else:
         deb = "first"

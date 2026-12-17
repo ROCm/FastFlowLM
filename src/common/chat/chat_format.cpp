@@ -359,3 +359,20 @@ std::string chat_format_prefill(const chat_format_spec& spec, const std::string&
     // decoders render that as byte tokens like <0x0A>
     return spec.reasoning_start;
 }
+
+bool chat_format_reasoning_closed(const chat_format_spec& spec, const std::string& prompt_tail) {
+    if (!spec.has_reasoning() || spec.reasoning_start.empty() || spec.reasoning_forced) {
+        return false;
+    }
+    auto is_space = [](char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; };
+    size_t end = prompt_tail.size();
+    while (end > 0 && is_space(prompt_tail[end - 1])) end--;
+    const std::string& close = spec.reasoning_end;
+    if (end < close.size() || prompt_tail.compare(end - close.size(), close.size(), close) != 0) {
+        return false;
+    }
+    end -= close.size();
+    while (end > 0 && is_space(prompt_tail[end - 1])) end--;
+    const std::string& open = spec.reasoning_start;
+    return end >= open.size() && prompt_tail.compare(end - open.size(), open.size(), open) == 0;
+}

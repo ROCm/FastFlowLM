@@ -69,6 +69,12 @@ jobs:
           VARIANTS: ${{ inputs.variants || 'all' }}
           SHA: ${{ github.sha }}
           DEB_DISTROS: ${{ inputs.deb-distros || 'all' }}
+          # The portable tarballs a push to main or a scheduled run builds
+          # are kept 14 days, not 7: a pull request that changes no build
+          # input tests them instead of building its own (build-and-test.yml
+          # "Find main's packages"). The caller's context, so a push or the
+          # schedule of Build and Test on main.
+          MAIN_RUN: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'schedule') }}
         run: |
           set -euo pipefail
           # The .debs ship for each of these; the portable tarballs are built
@@ -91,6 +97,8 @@ jobs:
           esac
           portable_distro='{"distro": "debian", "version": "13", "codename": "trixie"}'
           short_sha="${SHA:0:7}"
+          portable_retention=7
+          if [ "${MAIN_RUN}" = true ]; then portable_retention=14; fi
 
           variants="${VARIANTS//,/ }"
           if [ "$(echo ${variants})" = "all" ]; then
@@ -114,9 +122,9 @@ jobs:
                   HRX-portable)    artifact=HRX-portable ;;
                   Source-portable) artifact=models-from-source-portable ;;
                 esac
-                include=$(jq -c --arg v "${variant}" --arg a "${artifact}" \
+                include=$(jq -c --arg v "${variant}" --arg a "${artifact}" --arg r "${portable_retention}" \
                   --argjson d "${portable_distro}" \
-                  '. + [$d + {variant: $v, retention: "7", artifact: $a}]' <<< "${include}")
+                  '. + [$d + {variant: $v, retention: $r, artifact: $a}]' <<< "${include}")
                 ;;
               *)
                 echo "::error::Unknown Linux build variant '${variant}'."
@@ -230,8 +238,6 @@ jobs:
             xclbins/ \
             model_list.json \
             model_info.json \
-            LICENSE_RUNTIME.txt \
-            LICENSE_BINARY.txt \
             THIRD_PARTY_NOTICES.txt
 
           # Confirm the runtime the build selects is bundled.

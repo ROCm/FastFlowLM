@@ -257,6 +257,23 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
                     [&] { return cancellation_token && cancellation_token->cancelled(); });
         });
 
+    // Reranking (flm serve <rerank tag>): the Jina / Cohere / llama.cpp request shape on every path they use.
+    for (const char* path : {"/v1/rerank", "/rerank", "/v1/reranking", "/api/rerank"}) {
+        server->register_handler("POST", path,
+            [rest_handler](const http::request<http::string_body>& req,
+            std::function<void(const json&)> send_response,
+            std::function<void(const json&, bool)> send_streaming_response,
+            std::shared_ptr<HttpSession> session,
+            std::shared_ptr<CancellationToken> cancellation_token) {
+                json request_json;
+                if (!req.body().empty()) {
+                    request_json = take_request_body(req, session);
+                }
+                rest_handler->handle_rerank(request_json, send_response,
+                    [&] { return cancellation_token && cancellation_token->cancelled(); });
+        });
+    }
+
     // System One decisions (d3:lite via --decision); /v1/decisions is the alias vLLM Semantic
     // Router also accepts. The handler parses the raw body itself.
     for (const char* path : {"/v1/systemone", "/v1/decisions"}) {
