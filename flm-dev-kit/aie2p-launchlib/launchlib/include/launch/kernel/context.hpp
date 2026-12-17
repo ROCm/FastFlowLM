@@ -50,6 +50,7 @@ struct KernelContext {
   std::vector<uint32_t> packets;                  ///< control packets the transport sends (its buffer)
   int packet_arg = -1;                            ///< their kernel argument (-1: no packets)
   std::set<uint32_t> drain_by_load;               ///< reset drain locks the transport's load drains instead
+  std::set<uint32_t> ctrl_by_reset;               ///< DMA channel Ctrl registers a lean reset set to run's value
 
   KernelContext(std::vector<txn::Op> &out, const Apps &apps, const Config &config) : ops(out), c(config) {
     if (!config.app().empty())

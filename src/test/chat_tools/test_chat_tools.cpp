@@ -297,8 +297,15 @@ void test_qwen_xml_grammar_takes_template_calls() {
     // nor hold the call's own end, or a second function
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "x</function>\n</tool_call>\ny"}})}))));
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "x</function>\n<function=ping>"}})}))));
+    // nor a parameter written without its "=" (minicpm-ocr:1.0 put a second city there)
+    CHECK(!grammar.takes(one_call, "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis</parameter>\n"
+                                   "<parameter>city>Tokyo\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(grammar.takes(one_call, "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+                                  "</function>\n</tool_call>"));
     // indented XML is fine
     CHECK(grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "<a>\n  <b>1</parameter>\n  <c/>\n</a>"}})}))));
+    CHECK(grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"},
+        {"content", "<a>\n  <parameter>1</parameter>\n  <parameter>2</parameter>\n</a>"}})}))));
 
     // the value cannot swallow the end of its own call
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a"}})})) +

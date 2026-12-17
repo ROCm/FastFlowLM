@@ -783,6 +783,33 @@ class TempOutput:
         self.dir.cleanup()
 
 
+class HipepSmokeWiring(unittest.TestCase):
+    """Test Windows HIPEP runs changes.py's smoke models, the smoke model's
+    core cases alone when it stands in for shared code."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+
+    def test_changes_outputs_and_the_job(self):
+        changes_job = job(self.wf, "changes")
+        for out in ("hipep-smoke", "hipep-core-only"):
+            with self.subTest(output=out):
+                self.assertIn(f"      {out}: ${{{{ steps.packaging.outputs.weekly != 'true' && "
+                              f"steps.detect.outputs.{out} || '' }}}}\n", changes_job)
+        hipep = job(self.wf, "test-win-hipep")
+        self.assertIn("          models: ${{ needs.changes.outputs.hipep-smoke || inputs.models }}\n", hipep)
+        self.assertIn("          core-only-models: ${{ needs.changes.outputs.hipep-core-only }}\n", hipep)
+        detect = read(REPO / ".github/actions/detect-changes/action.yml")
+        self.assertIn("    value: ${{ steps.changes.outputs.hipep_core_only }}\n", detect)
+        action = read(REPO / ".github/actions/npu-test/action.yml")
+        self.assertIn("\n  core-only-models:\n", action)
+        self.assertEqual(action.count("CORE_ONLY_MODELS: ${{ inputs.core-only-models }}"), 2)
+        self.assertIn('[ -n "${CORE_ONLY_MODELS}" ] && args+=(--core-only-models "${CORE_ONLY_MODELS}")', action)
+        self.assertIn('if ($env:CORE_ONLY_MODELS) { $cmdArgs += "--core-only-models=$env:CORE_ONLY_MODELS" }',
+                      action)
+
+
 class TestJobParts(unittest.TestCase):
     """Each portable test job runs as two jobs: chat, and the rest of the
     suites; the HRX ones on the HRX suites."""

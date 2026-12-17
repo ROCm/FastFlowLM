@@ -16,6 +16,7 @@
 #include "qwen4_moe_decode.hpp"
 #include "qwen4_moe_host.hpp"
 #include "qwen4_moe_image.hpp"
+#include "qwen4_moe_pool.hpp"
 #include "qwen4_moe_prefill.hpp"
 #include "qwen4_moe_verify.hpp"
 #include "speculate/dflash2_draft.hpp"
@@ -53,6 +54,7 @@ public:
 
 private:
     void loop() {
+        pin_part(0);   // part 0 of the pool's jobs is this thread's (qwen4_moe_pool.hpp)
         std::unique_lock<std::mutex> l(this->m);
         for (;;) {
             this->cv.wait(l, [this] { return this->quit || this->job; });

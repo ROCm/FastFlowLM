@@ -646,6 +646,13 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             d.reasons.append("bench CI only: product builds, NPU tests and dev-kit jobs skipped")
             return d
 
+    files = changes.drop_inert_model_info(d, files, git, head_catalog_text)
+    if d.inert and not [f for f in files if cls(f) != "docs"]:
+        d.run_tests = False
+        d.suites = set()
+        d.reasons.append("nothing else changed: product builds, NPU tests and dev-kit jobs skipped")
+        return d
+
     outside = [f for f in files if cls(f) == "outside"]
     if outside:
         d.outside = outside
@@ -748,6 +755,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
 
     head_catalog = changes.load_catalog(head_catalog_text)
     gpu_fams = changes.gpu_families(head_catalog)
+    d.gpu_smallest = changes.gpu_smallest_models(head_catalog)
     xclbin_families = changes.xclbin_folders(head_catalog)
     gpu_code = []
     for path in code:
@@ -765,6 +773,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             # A frontend's families are one model each on a pull request
             # (changes.FRONTEND, one_model_families), anything else's in full.
             changes.add_family_hit(d, path, hit)
+            d.gpu_path_families |= changes.gpu_path_hit(path, hit, gpu_fams)
             if m.get("hipep") == "gpu-family" and (gpu_fams is None or gpu_fams & set(hit[1])):
                 d.reach_hipep(f"{path}: {hit[0]} also runs oga-hipep models")
         suites = m.get("suites")
@@ -791,13 +800,14 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     if gpu_code:
         d.reach_hipep(f"{gpu_code[0]}: oga-hipep backend, which Test Windows HIPEP tests")
     tagged = [f for f in code if "hipep" in matches[f].tags]
+    # changes.py's line rule for build-and-test.yml (bat_hipep_change): only
+    # the jobs on Test Windows HIPEP's path reach it.
+    if changes.BUILD_AND_TEST in code and changes.bat_hipep_change(git):
+        tagged.append(changes.BUILD_AND_TEST)
     if tagged:
-        # The tag also marks the harness and the GPU suites' tests, which run the
-        # whole GPU panel; only changes.py's HIPEP_SHARED code alone gives the
-        # smoke test (hipep_smoke).
-        d.reach_hipep(f"{tagged[0]}: on the oga-hipep path, which Test Windows HIPEP tests",
-                      full=any(not changes.HIPEP_SHARED.match(f) or changes.gpu_suite_test(f)
-                               or changes.HIPEP_PANEL_CODE.match(f) for f in tagged))
+        # The smoke test on a pull request, a queue entry and a push, whatever
+        # the tag marks (hipep_smoke); the families come from gpu_path_hit.
+        d.reach_hipep(f"{tagged[0]}: on the oga-hipep path, which Test Windows HIPEP tests")
 
     changes.add_catalog_files(d, code, git, head_catalog_text, head_catalog)
     changes.drop_unlisted_families(d, head_catalog)
@@ -888,6 +898,7 @@ class Inputs:
     swap_verified: bool
     pull_request: bool = False
     merge_group: bool = False
+    push: bool = False
 
 
 def gather(args) -> Inputs:
@@ -913,13 +924,14 @@ def gather(args) -> Inputs:
     engines = changes.DevkitEngines.parse(engines_text)
     return Inputs(files, git, head_catalog, engines, changes.engine_library_files(engines, args.repo),
                   args.repo, args.swap_verified == "true", getattr(args, "event", "") == "pull_request",
-                  getattr(args, "event", "") == "merge_group")
+                  getattr(args, "event", "") == "merge_group", getattr(args, "event", "") == "push")
 
 
 def finish(decision: changes.Decision, inp: Inputs, decide_fn) -> dict:
     """changes.main's event and swap handling, then the outputs."""
     decision.pull_request = inp.pull_request
     decision.merge_group = inp.merge_group
+    decision.push = inp.push
     if inp.swap_verified:
         decision.skip_for_swap()
     elif inp.git and decision.devkit_stage():

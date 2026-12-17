@@ -79,6 +79,13 @@ inputs:
       cases on the pr tier once the merge queue is live.
     required: false
     default: "false"
+  core-only-models:
+    description: >
+      Comma-separated models whose variant cases this pr-tier run leaves to
+      the nightly (detect-changes hipep-core-only: Test Windows HIPEP's smoke
+      model when it stands in for shared code).
+    required: false
+    default: ""
   mq-live:
     description: >
       "true" once the merge queue is live: the pr tier then runs the variant
@@ -211,6 +218,7 @@ runs:
         CLEAN_ENV: ${{ inputs.clean-env }}
         SENSITIVE: ${{ inputs.sensitive }}
         PRIMARY_VARIANT: ${{ inputs.primary-variant }}
+        CORE_ONLY_MODELS: ${{ inputs.core-only-models }}
         MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
         API_MODULES: ${{ inputs.api-modules }}
@@ -230,6 +238,7 @@ runs:
         # Passed only when set, so a harness-dir from before these options still runs.
         [ -n "${SENSITIVE}" ] && args+=(--sensitive "${SENSITIVE}")
         [ "${PRIMARY_VARIANT}" = "true" ] && args+=(--primary-variant)
+        [ -n "${CORE_ONLY_MODELS}" ] && args+=(--core-only-models "${CORE_ONLY_MODELS}")
         [ "${MQ_LIVE}" = "true" ] && args+=(--mq-live true)
         [ "${CASE_TIERS}" = "off" ] && args+=(--case-tiers off)
         [ -n "${API_MODULES}" ] && args+=(--api-modules "${API_MODULES}")
@@ -278,6 +287,7 @@ runs:
         CLEAN_ENV: ${{ inputs.clean-env }}
         SENSITIVE: ${{ inputs.sensitive }}
         PRIMARY_VARIANT: ${{ inputs.primary-variant }}
+        CORE_ONLY_MODELS: ${{ inputs.core-only-models }}
         MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}
         CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
         API_MODULES: ${{ inputs.api-modules }}
@@ -308,6 +318,7 @@ runs:
         # Passed only when set, so a harness-dir from before these options still runs.
         if ($env:SENSITIVE) { $cmdArgs += "--sensitive=$env:SENSITIVE" }
         if ($env:PRIMARY_VARIANT -eq 'true') { $cmdArgs += '--primary-variant' }
+        if ($env:CORE_ONLY_MODELS) { $cmdArgs += "--core-only-models=$env:CORE_ONLY_MODELS" }
         if ($env:MQ_LIVE -eq 'true') { $cmdArgs += '--mq-live=true' }
         if ($env:CASE_TIERS -eq 'off') { $cmdArgs += '--case-tiers=off' }
         if ($env:API_MODULES) { $cmdArgs += "--api-modules=$env:API_MODULES" }

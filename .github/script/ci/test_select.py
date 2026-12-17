@@ -545,6 +545,24 @@ class Rules(unittest.TestCase):
         self.assertEqual(ours["run_tests"], "true")
         self.assertEqual(legacy, ours)
 
+    def test_model_info_records_no_download_reads(self):
+        """Both selectors leave out a model_info.json change only to records of
+        files no catalog entry downloads (changes.inert_model_info)."""
+        s = Shared.load()
+        info = json.loads((REPO / changes.MODEL_INFO).read_text(encoding="utf-8"))
+        key = next(iter(info))
+        head = dict(info, **{key: info[key] + [{"type": "file", "oid": "0" * 40, "size": 1, "path": "README.md"}]})
+        sides = {"base": {changes.MODEL_LIST: s.catalog, changes.MODEL_INFO: json.dumps(info)},
+                 "head": {changes.MODEL_LIST: s.catalog, changes.MODEL_INFO: json.dumps(head)}}
+        git = SimpleNamespace(merge_base=None, show=lambda side, path: sides[side].get(path),
+                              changed_lines=lambda paths: "")
+        files = [changes.MODEL_INFO, "docs/index.md"]
+        legacy = changes.decide(files, git, s.catalog, s.engines, s.libs)
+        ours = ci_select.decide(files, s.manifest, git, s.catalog, s.engines, s.libs)
+        legacy.pull_request = ours.pull_request = True
+        self.assertEqual((ours.outputs()["run_tests"], ours.outputs()["build"]), ("false", "false"))
+        self.assertEqual(legacy.outputs(), ours.outputs())
+
     def test_also_adds_whatever_the_rule(self):
         m = small_manifest('  - {paths: ["**"], impact: runtime}\n',
                            '  - {paths: ["src/a/**"], unless: ["src/a/b/**"], add: [deb]}\n')
@@ -631,6 +649,27 @@ class Rules(unittest.TestCase):
         self.assertEqual(ours["devkit_runtimes"], "hrx")
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
         self.assertNotEqual(ours["devkit_runtimes"], "hrx")
+
+    def test_hipep_smoke(self):
+        # changes.gpu_path_hit and gpu_smallest_models decide for both: the smoke model, plus the
+        # smallest oga-hipep model of each GPU family the change reaches on the GPU path; the same
+        # on a pull request, a queue entry and a push.
+        s = Shared.load()
+        for files, touched in ((["src/server/rest_handler.cpp"], ""),
+                               (["src/common/AutoModel/modeling_qwen3_5vl.cpp"], "qwen3.5"),
+                               (["src/include/oga/oga_vision.hpp"], "minicpm-v-4.7,qwen3.5"),
+                               (["src/lib/xrt/gemma4e_npu.dll", "src/server/rest_handler.cpp"], ""),
+                               ([".github/actions/detect-changes/action.yml"], "")):
+            for event in ("pull_request", "merge_group", "push"):
+                with self.subTest(files=files, event=event):
+                    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs)
+                    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs)
+                    for d in (legacy, ours):
+                        d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
+                                                                 event == "push")
+                    legacy, ours = legacy.outputs(), ours.outputs()
+                    self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+                    self.assertEqual(ours["hipep_families"], touched)
 
     def test_frontend_families(self):
         # changes.add_family_hit decides for both: a frontend's families are one model each on a

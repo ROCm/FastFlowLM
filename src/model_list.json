@@ -1952,6 +1952,38 @@
                 "footprint": 0.61
             }
         },
+        "embed-gemma2": {
+            "740m": {
+                "model_kind": "embedding",
+                "supported_platforms": ["aie2p"],
+                "name": "EmbeddingGemma-2-NPU2",
+                "url": "https://huggingface.co/FastFlowLM/EmbeddingGemma-2-NPU2",
+                "file_url": "https://huggingface.co/api/models/FastFlowLM/EmbeddingGemma-2-NPU2/tree/main",
+                "ms_url": "https://modelscope.cn/models/amd/EmbeddingGemma-2-NPU2",
+                "size": 1401451187,
+                "flm_min_version": "1.0.17",
+                "files": [
+                    "config.json",
+                    "model.q4nx",
+                    "vision_weight.q4nx",
+                    "audio_weight.q4nx",
+                    "tokenizer.json",
+                    "tokenizer_config.json"
+                ],
+                "default_context_length": 8192,
+                "details": {
+                    "format": "NPU2",
+                    "family": "embed-gemma2",
+                    "think": false,
+                    "parameter_size": "740M",
+                    "quantization_level": "BFP16"
+                },
+                "label":[
+                    "embeddings"
+                ],
+                "footprint": 1.8
+            }
+        },
         "d3": {
             "edge": {
                 "supported_platforms": ["aie2p"],

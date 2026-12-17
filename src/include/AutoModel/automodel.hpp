@@ -368,6 +368,7 @@ protected:
 	int prefix_cache_mb_arg_ = -1;   // --prefix-cache-mb, -1 = default
 	int prefix_slots_arg_ = -1;      // --prefix-slots, -1 = default, 0 = off
 	int prefix_min_gain_arg_ = -1;   // --prefix-min-gain, -1 = default (128), 0 = no minimum
+	int prefix_min_boundary_arg_ = -1; // --prefix-min-boundary, -1 = default (512), 0 = a head of any length
 	bool seeded_request_ = false;    // set by set_seed(), cleared by restore_request_settings()
 
 	/// \brief hand the loaded engine and the state table its library exports to the cache (call at the end of load_model)
@@ -794,12 +795,14 @@ public:
 		return false;
 	}
 
-	/// \brief --prefix-cache-mb / --prefix-slots / --prefix-min-gain (-1 = the default, 0 slots = off); call before load_model
-	void set_prefix_limits(int cache_mb, int slots, int min_gain = -1) {
+	/// \brief --prefix-cache-mb / --prefix-slots / --prefix-min-gain / --prefix-min-boundary (-1 = the default, 0 slots = off);
+	///        call before load_model
+	void set_prefix_limits(int cache_mb, int slots, int min_gain = -1, int min_boundary = -1) {
 		this->prefix_cache_mb_arg_ = cache_mb;
 		this->prefix_slots_arg_ = slots;
 		this->prefix_min_gain_arg_ = min_gain;
-		this->prefix_cache_.configure(cache_mb, slots, min_gain);
+		this->prefix_min_boundary_arg_ = min_boundary;
+		this->prefix_cache_.configure(cache_mb, slots, min_gain, min_boundary);
 	}
 	/// \brief Whether the chat template is rendered with thinking on
 	/// \note Only models with a thinking switch override this; the rest reason or

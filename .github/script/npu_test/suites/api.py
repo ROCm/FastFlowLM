@@ -135,7 +135,8 @@ def case_selection(ctx, model: str = "") -> CaseSelection:
     (FLM_CASE_TIERS, or the harness's ctx.case_tiers False), and for a model
     the change adds (ctx.added). On the pr tier, core and variant run until
     the merge queue is live (ctx.mq_live), then core only except on the
-    primary package (ctx.primary); the sensitivities the job names
+    primary package (ctx.primary), and core alone for a model the run names
+    in ctx.core_only_models; the sensitivities the job names
     (ctx.sensitive) run whatever their tier, and so does every case of a CI
     tier in the modules the change touches (ctx.api_modules). Without those
     harness fields they follow from the label and CI_MQ_LIVE.
@@ -154,6 +155,8 @@ def case_selection(ctx, model: str = "") -> CaseSelection:
     if primary is None:
         primary = label.startswith(PRIMARY_LABELS)
     tiers = PR_CASE_TIERS if primary or not mq_live else ["core"]
+    if model and model in (getattr(ctx, "core_only_models", None) or ()):
+        tiers = ["core"]  # --core-only-models: its variant cases are the nightly's
     sensitive = getattr(ctx, "sensitive", None)
     if sensitive is None:
         sensitive = next((tags for prefix, tags in SENSITIVE_BY_LABEL.items()
@@ -324,7 +327,11 @@ def run(ctx) -> None:
                 ctx.not_attempted(NAME, models[i + 1:], "server could not be restarted")
                 raise
 
-    test_auto_model_rules_only(ctx, models[0], auto_model_test)
+    # Its routing is host logic, so one model will do: on a GPU backend run the
+    # smallest, which loads fastest, else the first.
+    anchor = (min(models, key=lambda m: (ctx.plan.model(m).size, m)) if getattr(ctx.plan, "backend", "")
+              else models[0])
+    test_auto_model_rules_only(ctx, anchor, auto_model_test)
 
 
 def auto_model_changed(ctx, auto_model_test: Path) -> bool:

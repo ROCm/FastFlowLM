@@ -14,8 +14,7 @@ does every push to main, queue-tested or not.
   - Why: the queue ran a few entries a day while the reserved machines, about a third of the NPU pool, sat idle and pull requests waited.
   - Step 3's runner part below is how to reserve them again if the queue's wait grows, for example once `CI_MQ_LIVE` moves the variant cases into it (see [Metrics to watch](#metrics-to-watch)).
 - **`CI_MQ_LIVE` is unset.**
-- **A pull request tests less than the queue.** On a pull request only, `changes.py` narrows the product tests: `families_only` (a change confined to its model families tests those families alone) and `panel` (a change that reaches beyond them, such as shared code, the NPU runtime, the harness or every dev-kit engine, runs the server panel of four small models in every product test job's chat suite, instead of one model of every family). The queue, like a push to main, runs the whole pr tier on every product test job, so a fault that only other models show is found there. Test Windows HIPEP's smoke test (`hipep_smoke`, one small model for shared code on its path) runs on the pull request and in the queue; the whole GPU panel then runs on pushes to main and in the nightly.
-  - Once `CI_MQ_LIVE` is `true`, a queue-tested push runs no NPU job, so for that shared code the whole GPU panel runs in the nightly only.
+- **A pull request tests less than the queue.** On a pull request only, `changes.py` narrows the product tests: `families_only` (a change confined to its model families tests those families alone) and `panel` (a change that reaches beyond them, such as shared code, the NPU runtime, the harness or every dev-kit engine, runs the server panel of four small models in every product test job's chat suite, instead of one model of every family). The queue, like a push to main, runs the whole pr tier on every product test job, so a fault that only other models show is found there. Test Windows HIPEP runs its smoke test (`hipep_smoke`) on the pull request, in the queue and on the push to main: one small model, plus the smallest oga-hipep model of each GPU family the change touches. The whole GPU panel runs in the nightly only.
 - **A run's portable test jobs take up to eight NPU runners at once.** Each of the four runs as two jobs, chat and the rest (`run.py --part`), besides Test Windows HIPEP and the source and extension jobs. With `max_entries_to_build` 3 the queue alone can ask for 24 of them; a part with no suite selected ends after its checkout. Watch the queue's and the pull requests' NPU queueing ([Metrics to watch](#metrics-to-watch)) before raising `max_entries_to_build`.
 
 What already follows the queue by itself, once the rule is on:
@@ -312,9 +311,9 @@ test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive
 cases; the queue's run tests the variant cases on every variant. A push to main
 that is queue-tested ([Queue-tested](#queue-tested)) runs no NPU test job
 (`CI_MQ_LIVE` plus the changes job's `mq-tested`); its builds still run. A
-bypass push runs them as before. For shared code on Test Windows HIPEP's
-path, which the pull request and the queue test with the HIPEP smoke test
-(`hipep_smoke`), the whole GPU panel then runs only in the nightly.
+bypass push runs them as before. Test Windows HIPEP's whole GPU panel runs in
+the nightly only, whatever `CI_MQ_LIVE` says: the pull request, the queue and
+the push run its smoke test (`hipep_smoke`).
 
 Rollback: `gh variable set CI_MQ_LIVE -R ROCm/FastFlowLM --body false`.
 The next pull request and push runs are back to P6c's coverage.
