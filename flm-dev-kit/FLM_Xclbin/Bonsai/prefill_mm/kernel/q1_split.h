@@ -153,11 +153,53 @@ mm_split(float *__restrict y_group, const uint8 *__restrict x, int g, const uint
 
 // W7: one m16 group, both 128 k chunks (the x buffer holds chunk 0 then chunk 1, the pieces g = 0, 1 are back to
 // back): the accumulators are loaded and stored once per 256 k instead of once per 128 k. Same sums in the same order.
+#ifndef Q1_W7_UNROLL
+#define Q1_W7_UNROLL 4
+#endif
 template <bool SWAP>
 static inline __attribute__((always_inline)) void
-mm_w7(float *__restrict y_group, const uint8 *__restrict x, const uint8 *w_e3, const uint8 *w_e1,
+mm_w7(float *y_base, const uint8 *__restrict x, const uint8 *w_e3, const uint8 *w_e1,
       const uint8 *w_o3, const uint8 *w_o1) {
-    mm_chunk_split<SWAP, 32>(y_group, x, w_e3, w_o3, w_e1, w_o1);
+#pragma clang loop unroll(full)
+    for (int r = 0; r < 4; r++) {
+        const int q = SWAP ? r ^ 1 : r;
+        const uint8 *wp = q == 0 ? w_e3 : q == 1 ? w_o3 : q == 2 ? w_e1 : w_o1;
+        const float *__restrict y_in = y_base + 2 * 64 * q;
+        float *__restrict y_out = y_base + 2 * 64 * q;
+        aie::accum<accfloat, 64> c00, c01, c10, c11;
+        c00.from_vector(aie::load_v<64>(y_in));
+        c01.from_vector(aie::load_v<64>(y_in + 64));
+        c10.from_vector(aie::load_v<64>(y_in + 8 * 64));
+        c11.from_vector(aie::load_v<64>(y_in + 9 * 64));
+        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> xs((const bfp16ebs8 *)x);
+        aie::block_vector_input_buffer_stream<bfp16ebs8, 64> ws((const bfp16ebs8 *)wp);
+        auto a0 = xs.pop();
+        auto a1 = xs.pop();
+        auto p0 = ws.pop();
+        auto p1 = ws.pop();
+        AIE_LOOP_RANGE(32 / Q1_W7_UNROLL, 32 / Q1_W7_UNROLL)
+        for (int k = 0; k < 32 / Q1_W7_UNROLL; k++) {
+#pragma clang loop unroll(full)
+            for (int u = 0; u < Q1_W7_UNROLL; u++) {
+                auto na0 = xs.pop();
+                auto na1 = xs.pop();
+                auto np0 = ws.pop();
+                auto np1 = ws.pop();
+                c00 = mac_8x8_8x8T(a0, p0, c00);
+                c01 = mac_8x8_8x8T(a0, p1, c01);
+                c10 = mac_8x8_8x8T(a1, p0, c10);
+                c11 = mac_8x8_8x8T(a1, p1, c11);
+                a0 = na0;
+                a1 = na1;
+                p0 = np0;
+                p1 = np1;
+            }
+        }
+        aie::store_v(y_out,          c00.template to_vector<float>());
+        aie::store_v(y_out + 64,     c01.template to_vector<float>());
+        aie::store_v(y_out + 8 * 64, c10.template to_vector<float>());
+        aie::store_v(y_out + 9 * 64, c11.template to_vector<float>());
+    }
 }
 
 static inline void q1_zero_y(float *__restrict y) {
