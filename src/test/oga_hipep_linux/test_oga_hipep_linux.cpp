@@ -555,6 +555,7 @@ void TestGlibcTooOldDoesNotDownload() {
         REQUIRE(Contains(text, "The download was not started"));
         REQUIRE(Contains(text, "HIPEP_PKG_ROOT"));
         REQUIRE(Contains(text, "supports Ubuntu 26.04 or later"));
+        REQUIRE(Contains(text, "built for this host"));
         REQUIRE(Contains(text, "Ubuntu 24.04, Ubuntu 25.10 or Debian 13"));
         // The archive is what does not load here, so the generic "unzip it yourself" advice must not appear.
         REQUIRE(!Contains(text, "yourself"));
@@ -592,6 +593,31 @@ void TestOtherInstallFailuresKeepTheUnzipAdvice() {
     REQUIRE(Contains(text, "failed to download hip-ep"));
     REQUIRE(Contains(text, "Or unzip hipep-test.zip yourself and set HIPEP_PKG_ROOT to its root."));
     REQUIRE(!Contains(text, "supports Ubuntu 26.04"));
+}
+
+/// \brief the glibc minimum of the built-in release parses. A typo such as "2,43" would refuse every host, and
+///        no other case reads the built-in release (they all pass their own). No download is reached: the stub
+///        host has too little free space for the real archive.
+void TestBuiltInMinimumGlibcParses() {
+    {
+        Fixture fixture;
+        auto hooks = fixture.hooks();
+        hooks.release.reset();  // the built-in release
+        hooks.glibc_version = [] { return std::string("99.0"); };
+        const std::string text = Throws<std::runtime_error>(
+            [&] { (void)flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks); });
+        REQUIRE(!text.empty());  // it got past the glibc check and failed for another reason
+        REQUIRE(!Contains(text, "needs glibc"));
+    }
+    {
+        Fixture fixture;
+        auto hooks = fixture.hooks();
+        hooks.release.reset();
+        hooks.glibc_version = [] { return std::string("0.0"); };
+        const std::string text = Throws<std::runtime_error>(
+            [&] { (void)flm::oga::EnsureHipEpPackageForTest(fixture.environment(), hooks); });
+        REQUIRE(Contains(text, "needs glibc"));
+    }
 }
 
 void TestInstalledPackageSkipsTheGlibcCheck() {
@@ -643,6 +669,7 @@ void TestRealHostGlibc() {
     REQUIRE(Contains(text, "reports glibc '"));
     REQUIRE(Contains(text, "The download was not started"));
     REQUIRE(Contains(text, "supports Ubuntu 26.04 or later"));
+    REQUIRE(Contains(text, "built for this host"));
     REQUIRE(!Contains(text, "yourself"));
     REQUIRE(!refuse_downloaded);
     REQUIRE(!fs::exists(refuse.managed()));
@@ -697,6 +724,7 @@ int main() {
         {"glibc older than the pin does not download", TestGlibcTooOldDoesNotDownload},
         {"glibc new enough installs", TestGlibcNewEnoughInstalls},
         {"other install failures keep the unzip advice", TestOtherInstallFailuresKeepTheUnzipAdvice},
+        {"the built-in glibc minimum parses", TestBuiltInMinimumGlibcParses},
         {"an installed package skips the glibc check", TestInstalledPackageSkipsTheGlibcCheck},
         {"HIPEP_PKG_ROOT skips the glibc check", TestHipepPkgRootSkipsTheGlibcCheck},
         {"the real host glibc is read before download", TestRealHostGlibc},
