@@ -74,7 +74,10 @@ add_test(NAME test_oga_hipep COMMAND test_oga_hipep)
 add_oga_hipep_test(test_builtin_backends)
 target_sources(test_builtin_backends PRIVATE
     "${FLM_SOURCE_DIR}/common/AutoModel/builtin_backends.cpp"
-    "${FLM_SOURCE_DIR}/common/AutoModel/model_backend.cpp")
+    "${FLM_SOURCE_DIR}/common/AutoModel/model_backend.cpp"
+    # the aie4 engine loader the registrations call, and the NPU detection it reads
+    "${FLM_SOURCE_DIR}/common/AutoModel/flm_backend.cpp"
+    "${FLM_SOURCE_DIR}/common/npu_platform.cpp")
 target_compile_definitions(test_builtin_backends PRIVATE FLM_ENABLE_OGA_HIPEP=1)
 set(FLM_ENGINE_LIB_DIR "${FLM_SOURCE_DIR}/lib/xrt")
 file(GLOB FLM_ENGINE_IMPORT_LIBS "${FLM_ENGINE_LIB_DIR}/*_npu.lib"
