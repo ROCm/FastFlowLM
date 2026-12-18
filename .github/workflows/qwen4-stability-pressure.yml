@@ -49,7 +49,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 .github/script/pressure-qwen4-stability/guard.py --job-name 'Pressure Linux (${{ matrix.slot }})' \
-            --prefix 'Pressure Linux' --kinds 'krck02=xsjnuckrck02,krck03=xsjnuckrck03,halo=xconucstrhalo,strix=xconucstr[0-9]'
+            --prefix 'Pressure Linux' --kinds 'g23=xconucgpt1-23,g24=xconucgpt1-24,halo=xconucstrhalo'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.guard.outputs.run == '1'
         with:
@@ -102,6 +102,7 @@ jobs:
 
   pressure-win:
     name: Pressure Windows (${{ matrix.slot }})
+    if: false  # run 50364574436 has the Windows runners
     runs-on: [self-hosted, windows, x64, npu, sweep]
     timeout-minutes: 330
     permissions:
