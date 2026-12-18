@@ -9,6 +9,7 @@
 #include <boost/program_options.hpp>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <algorithm>
 #include <vector>
 #include "program_args.hpp"
@@ -484,6 +485,21 @@ bool parse_options(int argc, char *argv[], program_args_t& parsed_args) {
 
         return true;
 
+    } catch (const po::too_many_positional_options_error &ex) {
+        std::cerr << "Error parsing arguments: " << ex.what() << std::endl;
+        bool has_serve = false;
+        bool has_auto = false;
+        for (int i = 1; i < argc; ++i) {
+            if (!argv[i]) continue;
+            const std::string_view arg(argv[i]);
+            if (arg == "serve") has_serve = true;
+            else if (arg == "auto") has_auto = true;
+        }
+        if (has_serve && has_auto) {
+            std::cerr << "Hint: 'flm serve auto' cannot be combined with a positional model tag; "
+                         "use 'flm serve --auto-model <tag>' instead." << std::endl;
+        }
+        return false;
     } catch (const std::exception &ex) {
         std::cerr << "Error parsing arguments: " << ex.what() << std::endl;
         return false;

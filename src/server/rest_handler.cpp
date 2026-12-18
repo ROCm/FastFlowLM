@@ -2179,9 +2179,22 @@ struct ChatPreflight {
 // reading --allow-raw-path files on the HTTP I/O thread, or rejecting valid audio on
 // FLM_ENABLE_AUDIO=OFF builds, while still turning structurally malformed media into 400
 // ahead of an empty-pool 404.
-std::optional<chat_error> validate_auto_media_shape(const json& messages) {
-    auto invalid = [](std::string param, std::string why) -> chat_error {
+std::optional<chat_error> validate_auto_media_shape(const json& messages, bool use_source_paths = false) {
+    auto invalid = [use_source_paths](std::string param, std::string why) -> chat_error {
+        // Anthropic wire formatting prepends `param + ": "` to `message` in error_model::body_for.
+        if (use_source_paths) {
+            return {400, "invalid_request_error", std::move(why), std::move(param), std::nullopt};
+        }
         return {400, "invalid_request_error", param + ": " + why, std::move(param), std::nullopt};
+    };
+    auto has_empty_data_uri_payload = [](const std::string& url) {
+        if (url.rfind("data:", 0) != 0) return false;
+        const auto comma = url.find(',');
+        if (comma == std::string::npos) return false;
+        for (size_t i = comma + 1; i < url.size(); ++i) {
+            if (!std::isspace(static_cast<unsigned char>(url[i]))) return false;
+        }
+        return true;
     };
     for (size_t m = 0; m < messages.size(); ++m) {
         const auto& msg = messages[m];
@@ -2191,26 +2204,38 @@ std::optional<chat_error> validate_auto_media_shape(const json& messages) {
             ? msg["role"].get<std::string>() : std::string();
         const bool is_user = (role == "user");
         const bool accepts_image_parts = is_user || (role == "tool");
+        const bool tool_images = flm::chat::tool_image_result(msg);
         const auto content = msg.find("content");
         if (content != msg.end() && content->is_array()) {
             for (size_t c = 0; c < content->size(); ++c) {
                 const auto& part = (*content)[c];
                 if (!part.is_object()) continue;
                 const auto type = part.find("type");
-                if (type == part.end() || !type->is_string()) continue;
                 const std::string path = msg_param + ".content[" + std::to_string(c) + "]";
+                if (tool_images && (type == part.end() || !type->is_string() ||
+                                    (*type != "image_url" && *type != "text")))
+                    return invalid(path + ".type", "expected text or image in a tool image result");
+                if (type == part.end() || !type->is_string()) continue;
                 if (*type == "text") {
                     if (!part.contains("text") || !part.at("text").is_string())
                         return invalid(path + ".text", "'text' must be a string");
                 } else if (*type == "image_url") {
+                    const auto image_param = [&](std::string fallback) -> std::string {
+                        if (use_source_paths && part.contains("_source_path") && part.at("_source_path").is_string()) {
+                            return part.at("_source_path").get<std::string>();
+                        }
+                        return fallback;
+                    };
                     if (!accepts_image_parts)
-                        return invalid(path + ".image_url", "images are only supported in user or tool messages");
+                        return invalid(image_param(path + ".image_url"), "images are only supported in user or tool messages");
                     const auto image = part.find("image_url");
                     if (image == part.end() || !image->is_object())
-                        return invalid(path + ".image_url", "'image_url' must be an object");
+                        return invalid(image_param(path + ".image_url"), "'image_url' must be an object");
                     const auto url = image->find("url");
                     if (url == image->end() || !url->is_string() || url->get_ref<const std::string&>().empty())
-                        return invalid(path + ".image_url.url", "'image_url.url' is missing or not a string");
+                        return invalid(image_param(path + ".image_url.url"), "'image_url.url' is missing or not a string");
+                    if (has_empty_data_uri_payload(url->get_ref<const std::string&>()))
+                        return invalid(image_param(path + ".image_url.url"), "image data is empty");
                 } else if (*type == "image_raw") {
                     const std::string param = path + ".image_raw";
                     if (role == "tool")
@@ -2823,8 +2848,7 @@ bool RestHandler::prepare_auto_request(
                                     "messages", std::nullopt}), false);
             return false;
         }
-        json media_check = converted.chat.at("messages");
-        if (auto media_err = validate_chat_media(media_check, /*use_source_paths=*/true)) {
+        if (auto media_err = validate_auto_media_shape(converted.chat.at("messages"), /*use_source_paths=*/true)) {
             done(openai_error_json(*media_err), false);
             return false;
         }
@@ -2887,8 +2911,7 @@ bool RestHandler::prepare_auto_request(
                                     "messages", std::nullopt}), false);
             return false;
         }
-        json media_check = converted_chat.at("messages");
-        if (auto media_err = validate_chat_media(media_check, /*use_source_paths=*/true)) {
+        if (auto media_err = validate_auto_media_shape(converted_chat.at("messages"), /*use_source_paths=*/true)) {
             done(openai_error_json(*media_err), false);
             return false;
         }

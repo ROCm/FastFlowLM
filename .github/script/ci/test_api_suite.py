@@ -237,9 +237,7 @@ class ApiSuiteServerLogEnv(unittest.TestCase):
             "qwen3:0.6b",
             "--endpoint", "http://127.0.0.1:52625",
             "--timeout", "30.0",
-            "-k", "q2_enabled_discovery_and_isolation",
-            "-k", "validation_ordering_and_named_preview",
-            "-k", api.AUTO_MODEL_CASE,
+            *(arg for name in api.AUTO_MODEL_CASES for arg in ("-k", name)),
         ])
 
         auto_results = [r for r in self.ctx.results if r.case.startswith(api.AUTO_MODEL_CASE_PREFIX)]
@@ -1287,7 +1285,7 @@ class ApiCaseTags(unittest.TestCase):
             "test_auto_model.dual_device_busy_bypass",
             "test_auto_model.pinned_named_promotion_vs_routed_deferred",
             "test_auto_model.two_model_pinned_handoff_and_unavailable_control",
-            "test_auto_model.disjoint_capabilities_return_404",
+            "test_auto_model.disjoint_capabilities_return_400",
             "test_auto_model.q3_warm_r2t2_default_and_transcription",
             "test_auto_model.tool_image_history_routing",
             # #1327's, which needs a warm qwen3.5 resident on an auto-model server.

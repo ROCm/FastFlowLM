@@ -9,6 +9,7 @@
 #include "../../runner/input_file.hpp"
 
 #include <initializer_list>
+#include <iostream>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -161,6 +162,24 @@ void test_auto_model_flags() {
         TEST_REQUIRE(parse({"flm", "run", "auto"}, args));
         TEST_REQUIRE(!args.auto_model);
         TEST_REQUIRE(args.model_tag == "auto");
+    }
+    // Positional 'auto' cannot be paired with a second positional model tag (use '--auto-model <tag>' instead).
+    for (const auto& words : std::initializer_list<std::initializer_list<const char*>>{
+             {"flm", "serve", "auto", "qwen3:0.6b"},
+             {"flm", "serve", "qwen3:0.6b", "auto"}}) {
+        std::ostringstream err_buf;
+        auto* old_cerr = std::cerr.rdbuf(err_buf.rdbuf());
+        program_args_t args;
+        const bool ok = parse(words, args);
+        std::cerr.rdbuf(old_cerr);
+        TEST_REQUIRE(!ok);
+        TEST_REQUIRE(err_buf.str().find("flm serve --auto-model <tag>") != std::string::npos);
+    }
+    {
+        program_args_t args;
+        TEST_REQUIRE(parse({"flm", "serve", "--auto-model", "qwen3:0.6b"}, args));
+        TEST_REQUIRE(args.auto_model);
+        TEST_REQUIRE(args.model_tag == "qwen3:0.6b");
     }
 }
 
