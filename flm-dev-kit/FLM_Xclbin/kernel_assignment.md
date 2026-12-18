@@ -353,6 +353,22 @@ use. `—` means CI has no build target for that kernel yet; FastFlowLM ships a 
 | `vision_mm.xclbin` | `xclbins-MM_host7_mt_variant_bias_QWEN3_5-OMNI-VISION-MM` | Peano |
 | `window_attention.xclbin` | `xclbins-VisionAttention_hostWindowAttention_while_array_QWEN3_5-OMNI-VISION-WINDOW` | Peano |
 
+### Sweep Next-Edit
+
+#### `sweep-next-edit:1.5b` → `Sweep-Next-Edit-1.5B-NPU2`
+
+Prefill runs its matmuls on `mm_bfp16.xclbin` (`MiniCPM_V_BF16/bfp16_mm`) and its attention on `attn.xclbin`
+(`generic_prefill_attention/attention_DH_128_GQA_1_3`); both come from `Sweep_Next_Edit/prefill_switches`, which
+also packs `sne_prefill.switches`, the control-packet switches that run the attention in the GEMM's hardware
+context (see `Sweep_Next_Edit/prefill_switches/README.md`).
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches` | Peano |
+| `layer.xclbin` | `xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_1_5B` | Peano |
+| `mm_bfp16.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches` | Peano |
+| `sne_prefill.switches` | `xclbins-Sweep_Next_Edit_prefill_switches` | Peano |
+
 ### Gemma
 
 #### `gemma3:1b` → `Gemma3-1B-NPU2`
