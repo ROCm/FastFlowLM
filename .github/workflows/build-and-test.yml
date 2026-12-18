@@ -632,7 +632,7 @@ jobs:
           if runs=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/build-and-test.yml/runs?event=merge_group&head_sha=${GITHUB_SHA}&per_page=100" \
               --jq ".workflow_runs[] | select(.head_sha == \"${GITHUB_SHA}\") | .id"); then
             for id in ${runs}; do
-              if ! ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs?filter=latest&per_page=100" --paginate \
+              if ! ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/jobs?filter=latest&per_page=30" --paginate \
                   --jq '.jobs[] | select(.name == "summary" and .conclusion == "success") | .id'); then
                 found="run ${id}: jobs unreadable"
                 continue
