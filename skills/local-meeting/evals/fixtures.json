@@ -1,0 +1,18 @@
+[
+  {
+    "cases": [
+      "local-meeting-en"
+    ],
+    "url": "https://raw.githubusercontent.com/ROCm/FastFlowLM/ca3f7395440a307bf0f928d8c01d059150bcd45c/skills/local-meeting/evals/files/en/meeting.wav",
+    "bytes": 203246,
+    "sha256": "17999e7714783dfb42fc964e83abbc8258828384284e4d3ebb40f20ce2d20014"
+  },
+  {
+    "cases": [
+      "local-meeting-zh"
+    ],
+    "url": "https://raw.githubusercontent.com/ROCm/FastFlowLM/ca3f7395440a307bf0f928d8c01d059150bcd45c/skills/local-meeting/evals/files/zh/briefing.wav",
+    "bytes": 258766,
+    "sha256": "f22e668411cbec23cdd1734abd389b0d58263e579fd2553c0cd39df5144bd0ec"
+  }
+]

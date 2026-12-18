@@ -1009,7 +1009,9 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|src/(home_install\.sh|update_qwen35\.sh|WinSetup\.ps1|CMakeSettings\.json)$"
     r"|src/inno/flm\.iss$"
     r"|src/tests/"
-    r"|src/test/(?!(" + "|".join(re.escape(d) for d in NPU_TEST_INPUTS) + r")))")
+    r"|src/test/(?!(" + "|".join(re.escape(d) for d in NPU_TEST_INPUTS) + r"))"
+    r"|\.github/workflows/(?:amd-skills-evals|package-skills)\.yml$"
+    r"|skills/|\.github/script/skill-(?:test|package)/|\.gitattributes$)")
 
 # Files that go into a package or an installer, or check a built package,
 # but that no NPU or GPU test can observe: the packages build (so a broken

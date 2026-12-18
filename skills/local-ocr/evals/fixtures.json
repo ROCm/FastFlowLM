@@ -1,0 +1,19 @@
+[
+  {
+    "cases": [
+      "local-ocr-meeting-notice"
+    ],
+    "url": "https://raw.githubusercontent.com/ROCm/FastFlowLM/ca3f7395440a307bf0f928d8c01d059150bcd45c/skills/local-ocr/evals/files/meeting/scan.png",
+    "bytes": 20158,
+    "sha256": "d19c4eb2ee76c776899c0aab3cd5c9ef380905f82757dd325da8aedb2a0a190e"
+  },
+  {
+    "cases": [
+      "local-ocr-receipt",
+      "local-ocr-repeat-reuse"
+    ],
+    "url": "https://raw.githubusercontent.com/ROCm/FastFlowLM/ca3f7395440a307bf0f928d8c01d059150bcd45c/skills/local-ocr/evals/files/receipt/receipt.png",
+    "bytes": 25510,
+    "sha256": "75ec869e55b62c566ae6eaaecccac384dc71d3d48bb69be0747ddff691675d44"
+  }
+]
