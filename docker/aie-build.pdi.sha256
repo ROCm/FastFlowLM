@@ -1,17 +1,60 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 #
-# What docker/aie-build-check.sh requires of a kernel built in the aie-build
-# image: the PDI inside the xclbin (the AIE_PARTITION section, dumped with
-# xclbinutil --dump-section AIE_PARTITION:JSON), byte for byte. The PDI is
-# deterministic: these are the hashes of a local build, a CI build and the
-# shipped (src/xclbins) build of the same unit, all three identical. The xclbin
-# around it is not (timestamp, UniqueID, XclBinUUID, PDI UUID, xclbinutil
-# version string), so its hash says nothing and is not compared.
+# What docker/aie-build-check.sh builds in the aie-build image, and what it
+# requires of the result: the PDI inside the xclbin (the AIE_PARTITION
+# section, dumped with xclbinutil --dump-section AIE_PARTITION:JSON), byte for
+# byte. The xclbin around it is not deterministic (timestamp, UniqueID,
+# XclBinUUID, PDI UUID, xclbinutil version string), so its hash says nothing
+# and is never compared.
 #
-# A change here means the toolchain makes different kernels: it needs the NPU
-# accuracy run toolchain.lock asks for, and new hashes from a shipped build.
+# ===========================================================================
+# REPORT-ONLY, PENDING RE-BASELINE. Read this before trusting a green run.
+# ===========================================================================
 #
-# <PDI sha256> <PDI bytes> <build unit> <MODEL_TYPE, - for none> <xclbin in the unit>
-f70102a5c11f6e6814ab8198a38277efab4bd50a5a33e263877fe783886923d2 73808 Dequant_Q4_0_w128x512 - build/xclbins/dequant.xclbin
-a91fc3e9db217a44b499c937ecb48e904d5aab2e7a374c02dd2e6865c8e6f65a 347040 MM/host7_mt_variant_bias GENERIC build/xclbins/mm_bf16_accf32.xclbin
+# Every row below has "-" where its expected hash used to be. That means
+# aie-build-check.sh still BUILDS the kernel in the image and still fails if
+# the build fails, but it only PRINTS the PDI hash instead of comparing it.
+#
+# Why. This branch moves the toolchain from the FastFlowLM fork of mlir-aie to
+# upstream Xilinx/mlir-aie, and the default Peano with it. A different
+# compiler and a different buffer allocator emit different core code and
+# different buffer addresses, so the PDI is different by construction. The
+# hashes below the line are the ones the OLD toolchain produced. They cannot
+# match and they are not evidence about the new one, so comparing against them
+# would turn a correct build into a red run, and "fix" it would mean pasting
+# in whatever the new toolchain happened to emit, which is not a check at all.
+#
+# These rows were NOT deleted, and the gate was NOT weakened silently: a
+# report-only row prints a warning on every run and the workflow summary says
+# the gate is not armed.
+#
+# What re-baselining needs, and why it is not done here. A hash is only worth
+# pinning once someone has shown the kernel it describes computes the right
+# numbers on a real NPU. Two models have that evidence end to end (qwen3.5:4b
+# and qwen3.6-moe:35b-a3b, both bit-exact on 50 GSM8K rows); most units do
+# not. UPSTREAM_STATUS.md in flm-dev-kit/FLM_Xclbin lists exactly what is and
+# is not validated. Re-baseline a row only after an accuracy run of that
+# kernel, by replacing its "-" fields with the sha256 and byte count that the
+# run's own shipped build produced.
+#
+# Old hashes, from the fork toolchain (mlir-aie ngdxzy/flm_build 4143812c,
+# Peano 22.0.0.2026090201+a36c62b9). Kept as the historical record only:
+#   f70102a5c11f6e6814ab8198a38277efab4bd50a5a33e263877fe783886923d2 73808 \
+#       Dequant_Q4_0_w128x512 - build/xclbins/dequant.xclbin
+#   a91fc3e9db217a44b499c937ecb48e904d5aab2e7a374c02dd2e6865c8e6f65a 347040 \
+#       MM/host7_mt_variant_bias GENERIC build/xclbins/mm_bf16_accf32.xclbin
+#
+# ---------------------------------------------------------------------------
+# Format:
+#   <PDI sha256 or -> <PDI bytes or -> <build unit> <MODEL_TYPE, - for none> \
+#       <xclbin in the unit> [peano: main (default) or flm]
+#
+# The last column picks the Peano. "flm" selects the older FastFlowLM one,
+# which two builds still need; toolchain.lock writes out why. The third row
+# exists to prove that selection works in the image, because a build that
+# silently fell back to the default Peano would fail in a way nobody notices
+# until a kernel misbehaves.
+- - Dequant_Q4_0_w128x512 - build/xclbins/dequant.xclbin main
+- - MM/host7_mt_variant_bias GENERIC build/xclbins/mm_bf16_accf32.xclbin main
+- - dequant_mm_bfp16_acc16_512x1024 SHARE build/SHARE/xclbins/dequant_mm.xclbin flm
