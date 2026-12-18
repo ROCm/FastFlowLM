@@ -778,14 +778,15 @@ def jobs_view(text: str, jobs) -> dict:
     replaced by the step its name last anchored above it (as YAML binds it),
     every line rstripped, comment and blank lines left out.
     UnknownWorkflowShape as workflow_job_of_lines, and when one of those jobs
-    uses any other alias or one no anchor above it defines."""
+    uses any other alias or one no anchor above it defines (a comment, which
+    the view leaves out, holds none)."""
     anchors = step_anchors(text)
     view: dict = {}
     for i, (line, job) in enumerate(zip(text.splitlines(), workflow_job_of_lines(text))):
         if job is not None and job not in jobs:
             continue
         expanded = [line]
-        if job is not None:
+        if job is not None and not line.strip().startswith("#"):
             alias = STEP_ALIAS.match(line)
             above = [block for at, block in anchors.get(alias.group(2), ()) if at < i] if alias else []
             if above:
@@ -930,6 +931,95 @@ def bat_build_change(git) -> Optional[str]:
         if not jobs:
             return "no job builds a package"
         b_view, h_view = jobs_view(base, jobs), jobs_view(head, jobs)
+    except UnknownWorkflowShape as e:
+        return str(e)
+    return views_change(b_view, h_view)
+
+
+# The jobs of build-and-test.yml that run the product's NPU tests: those
+# that need npu-gate (every job on the NPU and sweep runners must, so a new
+# one needs no entry here) but summary, which reports on them, and the
+# dev-kit bench, which only engine or kernel source runs (BENCH_CI); with
+# npu-gate and npu-approve, which gate them. Read with them: the lines
+# outside the jobs (the env they read, CI_MQ_LIVE and FLM_CASE_TIERS, the
+# triggers and permissions) and the steps of changes that collect the test
+# scripts they run (NPU_INPUT_STEPS). A change only elsewhere (changes,
+# which decides what runs, summary, ci-checks, the dev-kit jobs, a comment)
+# changes no NPU test (bat_npu_change).
+NPU_GATE_JOBS = ("npu-gate", "npu-approve")
+NPU_REPORT_JOBS = ("summary",)
+NPU_BENCH_JOB = re.compile(r"^devkit-bench")
+# The steps of other jobs the NPU test jobs take their test scripts from:
+# changes' collection of the &test-scripts directories (the npu_test
+# harness, the actions, the API tests), which the Linux test jobs check out
+# and the Windows ones download, and its upload, the test-scripts artifact.
+# test_changes.py checks that every anchor an NPU test job aliases is
+# defined in one of those jobs or these steps, and every artifact one
+# downloads by name is uploaded by one of them or a package build.
+NPU_INPUT_STEPS = {"changes": ("Collect test scripts", "Upload test scripts")}
+# A scalar alias (`key: *name`), which jobs_view resolves only as a step.
+SCALAR_ALIAS = re.compile(r"^(\s*[A-Za-z0-9_-]+:[ \t]+)\*([A-Za-z0-9_-]+)([ \t]*(#.*)?)$")
+STEP_NAME = re.compile(r"^      (?:- |  )(?:&[A-Za-z0-9_-]+[ \t]+)?name:[ \t]*(.+?)[ \t]*$")
+
+
+def npu_bat_jobs(text: str) -> set:
+    """The NPU test jobs of a workflow and their gates (see above); empty
+    when no job needs npu-gate. UnknownWorkflowShape as workflow_jobs."""
+    jobs = workflow_jobs(text)
+    tests = {job for job, lines in jobs.items() if "npu-gate" in job_needs(lines)
+             and job not in NPU_REPORT_JOBS and not NPU_BENCH_JOB.match(job)}
+    return tests | (set(NPU_GATE_JOBS) & set(jobs)) if tests else set()
+
+
+def step_lines(lines: list, name: str) -> Optional[list]:
+    """The lines of the step whose `name:` is name in a job's lines (from
+    its `- ` line to the next step's, or the end of the job), or None."""
+    starts = [i for i, line in enumerate(lines) if line.startswith("      - ")]
+    for n, i in enumerate(starts):
+        step = lines[i:starts[n + 1] if n + 1 < len(starts) else len(lines)]
+        if any((m := STEP_NAME.match(line)) and m.group(1) == name for line in step):
+            return step
+    return None
+
+
+def npu_bat_view(text: str) -> dict:
+    """build-and-test.yml as the NPU test jobs see it: jobs_view of
+    npu_bat_jobs (None: the lines outside the jobs), and "job: step" for
+    each of NPU_INPUT_STEPS, comment and blank lines left out. A scalar
+    alias to an anchor defined in one of those jobs or steps stays as
+    written, since the anchor's own lines are in the view. UnknownWorkflowShape
+    as jobs_view, when no job needs npu-gate, and when a step of
+    NPU_INPUT_STEPS is missing."""
+    jobs = npu_bat_jobs(text)
+    if not jobs:
+        raise UnknownWorkflowShape("no job needs npu-gate")
+    every = workflow_jobs(text)
+    view: dict = {}
+    anchored = "\n".join(line for job in jobs for line in every.get(job, []))
+    for job, names in NPU_INPUT_STEPS.items():
+        for name in names:
+            lines = step_lines(every.get(job, []), name)
+            if lines is None:
+                raise UnknownWorkflowShape(f"job {job} has no step {name!r}")
+            anchored += "\n" + "\n".join(lines)
+            view[f"{job}: {name}"] = [l.rstrip() for l in lines if l.strip() and not l.strip().startswith("#")]
+    defined = set(re.findall(r"&([A-Za-z0-9_-]+)", anchored))
+    masked = "\n".join(SCALAR_ALIAS.sub(r"\1(alias \2)\3", line) if (m := SCALAR_ALIAS.match(line))
+                       and m.group(2) in defined else line for line in text.splitlines())
+    view.update(jobs_view(masked, jobs))
+    return view
+
+
+def bat_npu_change(git) -> Optional[str]:
+    """Why a change to build-and-test.yml changes an NPU test, or None when
+    its NPU view (npu_bat_view) is the same on both sides. Fails closed as
+    bat_hipep_change."""
+    base = git.show("base", BUILD_AND_TEST) if git else None
+    head = git.show("head", BUILD_AND_TEST) if git else None
+    if base is None or head is None:
+        return "the changed lines cannot be read"
+    try:
+        b_view, h_view = npu_bat_view(base), npu_bat_view(head)
     except UnknownWorkflowShape as e:
         return str(e)
     return views_change(b_view, h_view)
@@ -2040,6 +2130,176 @@ def add_binary(d: "Decision", files: list[str], repo: Optional[Path] = None, jud
                          + "): a pull request may test main's packages")
 
 
+# What the NPU test jobs run or read besides the package and the CI
+# (npu_runs_closure, bat_npu_change): the npu_test harness and its suites,
+# the test assets, and the src/test directories they check out (the
+# &test-scripts list; the model extension tests are build inputs).
+NPU_TEST_FILES = re.compile(r"^(\.github/script/(npu_test|assets)/"
+                            r"|src/test/(openai_api_test|openai_usage|d3_video/fixtures)/)")
+# A script/ci file run or read by its path (python3 .github/script/ci/x.py,
+# a hashFiles key), with either separator.
+CI_SCRIPT_PATH = re.compile(r"script[/\\]ci[/\\]([\w.-]+\.(?:py|ps1|sh|json))")
+YAML_DESCRIPTION = re.compile(r"^(\s*)description:")
+
+
+def code_text(text: str, yaml: bool) -> str:
+    """The lines of a workflow, action or script that can run something:
+    without comment lines and, in YAML, the description: values (an
+    action's or an input's, which only document)."""
+    out: list = []
+    inside = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if inside is not None and (not stripped or len(line) - len(line.lstrip()) > inside):
+            continue
+        inside = None
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = YAML_DESCRIPTION.match(line) if yaml else None
+        if m:
+            inside = len(m.group(1))
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def runs_closure(repo: Path, starts: tuple, texts: tuple = ()) -> frozenset:
+    """The CI files that run from the workflows starts names (under
+    .github/workflows) and from texts (workflow lines): the workflows and
+    actions they call through uses:, transitively, every file of such an
+    action, and the script/ci files any of those runs or reads by its path
+    in a line that can run something (code_text), or a script imports.
+    Unlike ci_closure, a file name a comment, a description or a docstring
+    mentions does not count: only what runs."""
+    gh = repo / ".github"
+    ci = gh / "script" / "ci"
+    names = {p.name for p in ci.iterdir() if p.is_file()} if ci.is_dir() else set()
+    out: set = set()
+    todo = [gh / "workflows" / s for s in starts]
+
+    def follow(text: str, suffix: str) -> None:
+        code = code_text(text, suffix in (".yml", ".yaml"))
+        todo.extend(gh / "workflows" / m for m in USES_WORKFLOW.findall(code))
+        for action in USES_ACTION.findall(code):
+            key = f".github/actions/{action}/"
+            if key not in out:
+                out.add(key)
+                todo.extend(f for f in (gh / "actions" / action).rglob("*") if f.is_file())
+        todo.extend(ci / n for n in set(CI_SCRIPT_PATH.findall(code)))
+        if suffix == ".py":
+            todo.extend(ci / (m + ".py") for m in PY_IMPORT.findall(code) if m + ".py" in names)
+
+    for text in texts:
+        follow(text, ".yml")
+    while todo:
+        path = todo.pop()
+        rel = path.relative_to(repo).as_posix()
+        if rel in out:
+            continue
+        out.add(rel)
+        if path.is_file():
+            follow(path.read_text(encoding="utf-8", errors="replace"), path.suffix)
+    return frozenset(p for p in out if not (p.startswith(".github/actions/") and not p.endswith("/")))
+
+
+@lru_cache(maxsize=None)
+def npu_runs_closure(repo: Path = REPO_ROOT) -> Optional[frozenset]:
+    """The CI files the product package builds (PACKAGE_WORKFLOWS) and the
+    NPU test jobs (npu_bat_view of build-and-test.yml) run (runs_closure).
+    None when one of them cannot be read or viewed: then every CI file
+    counts as run."""
+    workflows = repo / ".github" / "workflows"
+    try:
+        view = npu_bat_view((repo / BUILD_AND_TEST).read_text(encoding="utf-8"))
+    except (OSError, UnknownWorkflowShape):
+        return None
+    if not all((workflows / w).is_file() for w in PACKAGE_WORKFLOWS):
+        return None
+    return runs_closure(repo, PACKAGE_WORKFLOWS, ("\n".join(line for lines in view.values() for line in lines),))
+
+
+def in_ci_closure(path: str, closure: frozenset) -> bool:
+    """Whether a workflow, action or script/ci file is in closure (an
+    action by its directory; a file below a script/ci subdirectory always
+    is, as for unused_ci). False for any other path."""
+    if path.startswith(".github/actions/"):
+        return "/".join(path.split("/")[:3]) + "/" in closure
+    if path.startswith(".github/workflows/"):
+        return path in closure
+    if path.startswith(".github/script/ci/"):
+        return "/" in path[len(".github/script/ci/"):] or path in closure
+    return False
+
+
+# Whether a pull request runs its product builds and NPU test jobs (npu),
+# judged by main's copy (--npu-judge: build-and-test.yml "Judge the NPU
+# tests from main's copy", as the build is judged, so a pull request does
+# not judge itself). Its merge queue entry runs them before it merges, so a
+# pull request whose change can alter neither the packages they test nor
+# how they test them runs none. That is when the change stages no dev-kit
+# file and runs no models-from-source job, and every changed file that
+# counts (not documentation, OUTSIDE_BUILD_AND_TEST, CI outside
+# build_and_test_closure, the bench CI or an inert model_info.json change)
+# is:
+#   - CI no product build or NPU test job runs (npu_runs_closure, which
+#     counts what runs, not what a comment names, unlike the closures above);
+#   - build-and-test.yml with its package builds and NPU test jobs unchanged
+#     (bat_build_change, bat_npu_change);
+#   - the kernel build image (DEVKIT_ONLY), or another NO_BINARY file no NPU
+#     test reads (NPU_TEST_FILES).
+# That leaves the CI that decides and reports (changes.py and the other
+# deciders; the changes, summary and ci-checks jobs and the scripts only
+# they run; hipep-machines.json) and the dev-kit CI, whose smoke build still
+# runs. A broken wiring of the NPU jobs then fails in the queue, not on the
+# pull request.
+def add_npu(d: "Decision", files: Optional[list[str]], git=None, repo: Optional[Path] = None) -> None:
+    """d.npu and its reason, for main's copy judging a pull request (see
+    above): False only for a pull request whose selected builds and NPU
+    tests would test nothing its change can alter."""
+    why = None
+    if not d.pull_request:
+        why = "not a pull request"
+    elif not d.run_tests:
+        why = "no NPU test is selected"
+    elif not files:
+        why = "the changed files are unknown"
+    elif d.devkit_stage():
+        why = "it stages dev-kit files into the product builds"
+    elif d.source_build:
+        why = "it runs the models-from-source and extension jobs"
+    root = repo or REPO_ROOT
+    rest: list = []
+    if why is None:
+        unused = outside_build_and_test(files, root)
+        rest = [f for f in files if not is_non_code(f) and f not in unused and f not in d.inert
+                and not BENCH_CI.match(f)]
+        closure = npu_runs_closure(root)
+        for f in rest:
+            if f == BUILD_AND_TEST:
+                change = bat_build_change(git) or bat_npu_change(git)
+                if change:
+                    why = f"{f}: {change}, which a package build or an NPU test job reads"
+            elif f.startswith(CLOSURE_DIRS):
+                if closure is None or in_ci_closure(f, closure):
+                    why = f"{f}: a package build or an NPU test job runs it (npu_runs_closure)"
+            elif NPU_TEST_FILES.match(f):
+                why = f"{f}: the NPU test jobs run or read it (NPU_TEST_FILES)"
+            elif not (NO_BINARY.match(f) or devkit_only_areas(f) is not None):
+                why = f"{f}: a product package is built from it"
+            if why:
+                break
+        if why is None and not rest:
+            why = "no changed file is one this judges"
+    d.npu = why is not None
+    if why:
+        d.reasons.append(f"NPU tests: {why} -> the pull request runs its product builds and NPU test jobs "
+                         "(as main's copy judges it)")
+    else:
+        d.reasons.append(f"NPU tests: {len(rest)} changed file(s), e.g. {rest[0]}, alter neither the packages the "
+                         "NPU test jobs test nor how they test them -> the pull request builds no package and "
+                         "runs no NPU test job; its merge queue entry runs them (as main's copy judges it)")
+
+
 def is_non_code(path: str) -> bool:
     return bool(NON_CODE.match(path))
 
@@ -2242,6 +2502,9 @@ class Decision:
     # The changed files a product package is built from (binary_files);
     # None: the changed files are unknown or none.
     binary: Optional[list] = None
+    # Whether a pull request runs its NPU test jobs, as main's copy judges it
+    # (--npu-judge, add_npu); None when not asked, and then no npu output.
+    npu: Optional[bool] = None
     # The run is a pull request's (--event pull_request): only it may reuse
     # main's packages (build).
     pull_request: bool = False
@@ -2735,7 +2998,8 @@ class Decision:
         return ",".join(s for s in SUITES if s in self.suites)
 
     def outputs(self) -> dict[str, str]:
-        return {"run_tests": str(self.run_tests).lower(),
+        npu = {} if self.npu is None else {"npu": str(self.npu).lower()}
+        return {**npu, "run_tests": str(self.run_tests).lower(),
                 "families": ",".join(sorted(self.full_families())),
                 "one_model_families": ",".join(sorted(self.one_model_families())),
                 "asr_full": str(self.asr_full).lower(),
@@ -4904,6 +5168,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="This copy is main's, judging a pull request's build (Build and Test's \"Judge the "
                              "build from main's copy\"): the code that decides the reuse (DECIDERS) is no build "
                              "input, and build-and-test.yml one only when a job that builds a package changed.")
+    parser.add_argument("--npu-judge", action="store_true",
+                        help="This copy is main's, judging whether a pull request runs its NPU test jobs (Build "
+                             "and Test's \"Judge the NPU tests from main's copy\"): prints npu (add_npu), with "
+                             "the build inputs judged as --build-judge judges them.")
     args = parser.parse_args(argv)
     if args.swap_carried and not SHA.match(args.swap_carried):
         parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
@@ -4931,7 +5199,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         decision = decide(files, git, head_catalog, devkit_engines,
                           engine_library_files(devkit_engines, args.repo), args.repo,
-                          pull_request=args.event == "pull_request", judged=args.build_judge)
+                          pull_request=args.event == "pull_request", judged=args.build_judge or args.npu_judge)
     except ConfigError as exc:
         print(f"::error::{exc}")
         return 1
@@ -4942,6 +5210,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         decision.skip_for_swap(args.swap_carried)
     elif git and decision.devkit_stage():
         after_swap(decision, git, head_catalog, devkit_engines, args.repo)
+    if args.npu_judge:
+        add_npu(decision, files, git, args.repo)
     if decision.pull_request and (decision.run_tests or decision.devkit_families):
         if decision.families_only():
             decision.reasons.append("every changed product file is confined to its model families: the pr tier "

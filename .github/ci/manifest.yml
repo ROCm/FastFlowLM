@@ -535,6 +535,19 @@ switches:
     delete_by: "2027-01-14"
     note: "false or unset: a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job but Test Windows HIPEP on a kind the queue left out (hipep_machines.py --queue-tested), its builds still run; a bypass push, and every other event, runs them as before. true: a queue-tested push runs them too, as before 2026-12-17"
     owner: zaneni6
+  # A pull request main's copy of changes.py judges CI only (npu false:
+  # build-and-test.yml "Judge the NPU tests from main's copy") builds no
+  # package and runs no NPU test job; its merge queue entry runs them.
+  # Rollback: gh variable set CI_ONLY_NPU -R ROCm/FastFlowLM --body run.
+  CI_ONLY_NPU:
+    values: ["skip", "run"]
+    default: "skip"
+    legacy: "run"
+    activated: "2026-12-18"
+    observe_until: "2027-01-01"
+    delete_by: "2027-01-15"
+    note: "skip or unset: a pull request whose change can alter neither the packages the NPU test jobs test nor how they test them, as main's copy of changes.py judges it (npu false), builds no package and runs no NPU test job; its merge queue entry and every other event run them as before. run: such a pull request runs them too, as before"
+    owner: zaneni6
 
 # Repository variables that are not dual-path switches, and why.
 variables:
