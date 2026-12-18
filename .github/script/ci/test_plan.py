@@ -84,10 +84,11 @@ class Tables(unittest.TestCase):
         self.assertEqual(PANEL_ASR_CHAT + ASR_CHAT_SPEECH, SUITE_MODELS["asr_chat"]["pr"])
 
     def test_the_whole_pr_tier_loads_gemma4_12b(self):
-        """A pull request that runs a panel loads gemma4-it:12b in no suite
-        (PANEL_ASR_CHAT), so the whole pr tier, which the merge queue and the
-        push run, must load it: its audio path in asr_chat above all, which
-        no other suite runs."""
+        """A pull request that runs a panel, and its merge queue entry, load
+        gemma4-it:12b in no suite (PANEL_ASR_CHAT), so the whole pr tier (a
+        change with no panel, a push to main the queue did not test) must load
+        it: its audio path in asr_chat above all, which no other suite runs.
+        The nightly's full tier loads it whatever changed."""
         models = runner_catalog(real_catalog())
         for host in ("linux", "windows"):
             with self.subTest(host=host):
@@ -431,7 +432,8 @@ class Parts(unittest.TestCase):
         # tts stays in rest: build-and-test.yml PART_RUNS lists the chat part's extra suites too.
         self.assertEqual(set(rest), {"serving", "prefix_cache", "api", "tts", "shutdown"})
         self.assertEqual(sorted(chat + rest), sorted(names))
-        # No panel (the whole tier: a push, the queue, the nightly): chat alone.
+        # No panel (the whole tier: a change with no panel, a push to main the
+        # queue did not test, the nightly): chat alone.
         self.assertEqual(part_suites(names, "chat", ""), ["chat"])
         # No api (the HRX jobs, or a change that runs none): chat alone too.
         hrx = ["chat", "prefix_cache", "embedding", "rerank", "decision", "asr"]
@@ -520,10 +522,11 @@ class Panels(unittest.TestCase):
 
 
 class AsrChatPanel(unittest.TestCase):
-    """asr_chat on a pull request that runs a panel: gemma4-it:e2b alone
-    (PANEL_ASR_CHAT); e4b and 12b come back with speech code (--asr-full,
-    ASR_CHAT_SPEECH) or their family, and the whole tier (the merge queue, a
-    push, the nightly) keeps them."""
+    """asr_chat on a pull request that runs a panel, and on its merge queue
+    entry: gemma4-it:e2b alone (PANEL_ASR_CHAT); e4b and 12b come back with
+    speech code (--asr-full, ASR_CHAT_SPEECH) or their family, and the whole
+    tier (a change with no panel, a push to main the queue did not test) and
+    the nightly keep them."""
 
     WHOLE = ["gemma4-it:e2b", "gemma4-it:e4b", "gemma4-it:12b"]
 
