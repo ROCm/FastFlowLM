@@ -21,9 +21,12 @@ The eval set is chosen by tier: install sends 2 en-short clips and skips the
 groups that cost extra requests; pr sends every en-short clip, the en-long
 clips and the first 3 of one FLEURS set (PR_SETS), which also bounds the
 forced-language checks to that language; full (or --asr-full, which a change
-to speech-recognition code sets) sends all 84. English-only models
-(ENGLISH_ONLY_FAMILIES) get only the English clips of the tier, and their
-language check forces "en" instead of the other languages.
+to speech-recognition code sets) sends all 84, but on the full tier a
+transcription model whose rates expected.json does not hold (whisper:medium,
+Cohere, Parakeet) gets 41 of them, and Cohere and Parakeet en-longform too
+(EXPECTED_RATES_FAMILIES). English-only models (ENGLISH_ONLY_FAMILIES) get
+only the English clips of the tier, and their language check forces "en"
+instead of the other languages.
 """
 
 from __future__ import annotations
@@ -77,6 +80,25 @@ INSTALL_CLIPS = 2
 # (a --asr-full run selects them, as it sends their clips). en-long is
 # runtime-sensitive: the HRX build loops on long audio (#792).
 CORE_SETS = ("en-short",) + PR_SETS
+# The families whose rates expected.json holds, and compare_expected judges:
+# the other transcription models' rates are saved, not judged.
+EXPECTED_RATES_FAMILIES = {"whisper-v3"}
+# On the full tier a transcription model of another family sends a subset
+# (subset_items): en-short and en-long whole and the first PR_CLIPS_PER_SET
+# clips of each FLEURS set, 41 of the 84, which still reach every language
+# its forced-language checks probe (they take those three clips). The clips
+# it leaves out were checked for a transcript without an error, and fed
+# rates nothing judges and the segments and timestamp-rules checks, all of
+# which the kept ones still get. A Whisper model
+# (whisper:medium) leaves out en-longform too: whisper-v3:turbo decodes it
+# on the same engine every night. Cohere and Parakeet keep it (42 clips;
+# Parakeet's English ones are its whole set, 24): the clip alone caught
+# cohere-transcribe2's encoder racing its decoder (ERT_CMD_STATE_TIMEOUT on
+# Windows XRT, #1319), their engine and frontend changes do not send the
+# whole set on a pull request, and a runtime or corelib bump tests them on
+# no pull request at all. A model the change adds, and a run that names its
+# models, send every clip.
+LONGFORM_SET = "en-longform"
 # A sanity bound that holds on every platform (main is at 8-10% on en-short),
 # so a broken decoder fails even when no expected.json row is given.
 EN_SHORT_MAX_WER = 0.5
@@ -170,6 +192,38 @@ def select_items(manifest_items: list[dict], tier: str, full: bool) -> list[dict
     return out
 
 
+def subset_items(manifest_items: list[dict], longform: bool) -> list[dict]:
+    """The full tier's subset for a model whose rates nothing judges (see
+    EXPECTED_RATES_FAMILIES): en-short and en-long whole, the first
+    PR_CLIPS_PER_SET clips of each other set, and en-longform if longform."""
+    taken: Counter = Counter()
+    out = []
+    for item in manifest_items:
+        name = item["set"]
+        if name == LONGFORM_SET:
+            keep = longform
+        else:
+            keep = name in ("en-short", "en-long") or taken[name] < PR_CLIPS_PER_SET
+        if keep:
+            taken[name] += 1
+            out.append(item)
+    return out
+
+
+def model_items(ctx, model: str, items: list[dict], manifest_items: list[dict]) -> list[dict]:
+    """The clips model is sent: the tier's (items), but on the full tier the
+    subset (subset_items) for a model whose family has no expected rates,
+    unless the change adds it or the run names its models. Not keyed on
+    --asr-full: every full tier run in CI passes it (its changed files are
+    unknown), so it says nothing there about a change to speech code."""
+    family = ctx.plan.model(model).family
+    added = getattr(ctx, "added", None)
+    if (ctx.tier != "full" or family in EXPECTED_RATES_FAMILIES or (callable(added) and added(model))
+            or getattr(ctx.plan, "only_models", None)):
+        return items
+    return subset_items(manifest_items, longform=family not in WHISPER_FAMILIES)
+
+
 # -- requests -----------------------------------------------------------------
 
 def transcribe(client, model: str, path: Path, **fields) -> tuple[dict, float]:
@@ -200,6 +254,7 @@ class WhisperRun:
         self.english_only = ctx.plan.model(model).family in ENGLISH_ONLY_FAMILIES
         self.items = [i for i in items if i["language"] == "en"] if self.english_only else items
         self.all_items = all_items
+        print(f"[asr] {model}: {len(self.items)} of {len(all_items)} clips", flush=True)
         self.eval_dir = ctx.assets / "asr_eval"
         self.results: dict = {"items": {}, "sets": {}, "overall": {}, "language": {},
                               "prompt": {}}
@@ -514,7 +569,7 @@ class WhisperRun:
         key = self.ctx.asr_expected_key
         if not key or not self.results["items"]:
             return
-        if self.ctx.plan.model(self.model).family != "whisper-v3":
+        if self.ctx.plan.model(self.model).family not in EXPECTED_RATES_FAMILIES:
             return  # expected.json holds Whisper's rates; the others' are saved, not judged
         # Core: for whisper-v3 it is the WER gate of a pull request, at no
         # cost; the gap is that the other ASR models have no expected rates.
@@ -645,8 +700,7 @@ def run(ctx) -> None:
     manifest = json.loads(ctx.asset("asr_eval/manifest.json").read_text(encoding="utf-8"))
     all_items = manifest["items"]
     items = select_items(all_items, ctx.tier, bool(getattr(ctx, "asr_full", False)))
-    print(f"[asr] {len(items)} of {len(all_items)} clips, expected rates: "
-          f"{getattr(ctx, 'asr_expected_key', '') or 'none'}", flush=True)
+    print(f"[asr] expected rates: {getattr(ctx, 'asr_expected_key', '') or 'none'}", flush=True)
 
     # -a 1 loads the Whisper sidecar, which serves every Whisper tag; any other
     # transcription model is the server's ASR model by its own tag.
@@ -659,7 +713,7 @@ def run(ctx) -> None:
         with ctx.server(name, args) as server:
             for index, model in enumerate(models):
                 try:
-                    WhisperRun(ctx, server, model, items, all_items).run()
+                    WhisperRun(ctx, server, model, model_items(ctx, model, items, all_items), all_items).run()
                 except ServerGone as exc:
                     # This model's remaining cases are lost too.
                     ctx.not_attempted(NAME, models[index:], str(exc))

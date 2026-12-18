@@ -406,10 +406,16 @@ class Selection(unittest.TestCase):
         self.assertFalse(ctx.selects("full", "other"))
 
     def test_scope_once(self):
-        ctx = self.ctx(mq_live=True)
-        self.assertEqual([self.run_case(ctx, "core", "once", model=m) for m in "abc"],
-                         [harness.PASS, "deselected", "deselected"])
-        ctx = self.ctx()
+        """A scope-once case runs with the job's first model only, on the pr
+        tier whatever --mq-live says and on the full tier (Context.once_only);
+        the install tier runs it with every model."""
+        for kw in ({"mq_live": True}, {}, {"tier": "full"}):
+            with self.subTest(**kw):
+                ctx = self.ctx(**kw)
+                self.assertEqual([self.run_case(ctx, "core", "once", model=m) for m in "abc"],
+                                 [harness.PASS, "deselected", "deselected"])
+                self.assertEqual(ctx.deselected[-1]["why"], "scope once: ran with an earlier model")
+        ctx = self.ctx("install")
         self.assertEqual({self.run_case(ctx, "core", "once", model=m) for m in "abc"}, {harness.PASS})
 
     def test_a_deselected_case_is_reported_not_recorded(self):

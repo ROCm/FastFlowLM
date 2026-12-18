@@ -60,7 +60,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                              "the pr tier tests every model in them, or with --backend "
                              "one of each that it tests only when touched.")
     parser.add_argument("--asr-full", action="store_true",
-                        help="Run the whole ASR evaluation set even on the pr tier.")
+                        help="Run the whole ASR evaluation set even on the pr tier, and with "
+                             "--panel asr chat-audio on plan.py's ASR_CHAT_SPEECH too.")
     parser.add_argument("--sensitive", type=sensitivities, default=(),
                         help="Comma-separated sensitivities (os, runtime) whose cases the pr "
                              "tier runs whatever their tier: os on the Windows XRT job, "
@@ -280,7 +281,8 @@ def main(argv=None) -> int:
     required = [m.strip() for m in args.required_models.split(",") if m.strip()]
     plan = Plan(catalog, args.tier, families, only_models=only, backend=args.backend,
                 required=required, host_os="windows" if os.name == "nt" else "linux",
-                families_only=args.families_only, panel=args.panel, one_model_families=one_model)
+                families_only=args.families_only, panel=args.panel, one_model_families=one_model,
+                asr_full=args.asr_full)
     ctx = Context(flm_bin=args.flm_bin, label=args.label, tier=args.tier, plan=plan,
                   out_dir=args.output_dir, request_timeout=args.request_timeout,
                   port=args.port, verbose=args.verbose,

@@ -29,6 +29,7 @@ python3 run_all.py qwen3:4b -k schema  # only cases whose name contains "schema"
 | `--sensitive S[,S]` | Also run the cases sensitive to `os` or `runtime`, whatever their tier (but `manual`) |
 | `--modules M[,M]` | `run_all.py` only: run only these modules |
 | `--all-tiers M[,M]` | `run_all.py` only: in these modules, run every case but the `manual` ones, whatever `--tier` and `--sensitive` pick (CI passes the modules a pull request changes) |
+| `--skip-once C[,C]` | Leave out these cases (`module.function`) if their scope is `once`, whatever else picks them (CI passes the ones that ran with another model of the job) |
 | `--list` | Print the cases the other options pick, with their tags; run none |
 | `-v` | Print tracebacks for failures |
 
@@ -109,12 +110,12 @@ Every case names the tier CI runs it on; the CI unit tests (`.github/script/ci/t
 |---|---|
 | `core` | Every package a pull request tests. For cases that guard a past regression. |
 | `variant` | One package per pull request once the merge queue tests the others; until then, every package. |
-| `full` | The nightly only. Start a new case here unless it must run on pull requests; a case that guards a fix does (see below). |
+| `full` | The nightly only. Start a new case here unless it must run on pull requests; a case that guards a fix does (see below). The nightly runs the `variant` and `full` cases on every model in its Linux XRT job, and on `qwen3:0.6b` and `gpt-oss:20b` in its Windows XRT job (plus `gemma4-it:e2b`'s `test_images` and `test_models`); there the other models run their `core` cases and those sensitive to `os`. |
 | `manual` | No CI job. For a case that needs what no CI job provides (a server flag, an environment variable describing the server); its docstring has a line `Manual: needs ...` saying what. CI reports these cases as left out rather than running them to a skip. A case that needs only a particular model is not manual: it skips on the others, and runs on the pull request that adds that model, which runs every case. Such a case, for example `invalid_template_kwargs_still_precede_media` on `qwen3.5:4b`, stays `full`, but it runs only when a job's plan includes that model (for example a pull request that adds or republishes it), not on every nightly. |
 
 Other tags:
 
-- `scope="once"` marks a case that does not depend on the model. CI does not act on it yet.
+- `scope="once"` marks a case that does not depend on the model: a request the server refuses before any model sees it, a route, a header, the catalog listing, device telemetry. CI runs it with the first model of each job that runs it, and passes the job's later models `--skip-once` for it; a model the pull request adds runs it anyway, and so does every model in a module the pull request changes. A case that reaches the model's own code (its cancel checks, its continue path, the grammar its tokenizer compiles, its route's logging) keeps the default `scope="model"`, as every case of `test_connections.py` that sends a chat request does.
 - `sensitive=("os",)` marks a case whose code differs between Windows and Linux (socket close and reset, files, encoding, process exit). A Windows XRT job runs these cases whatever their tier. `sensitive=("runtime",)` is the XRT vs HRX equivalent, run on Linux HRX.
 - A case that uses sockets, `http.client`, files, processes, signals or non-ASCII text, directly or through a helper (one in its module, or one it imports from another `test_*.py` module, such as `test_http_safety.call`), must be `sensitive` or say why not in `os_reviewed="..."`. Every case in `test_connections.py` must too. `.github/script/ci/test_sensitive_tags.py` checks this, for these cases and the npu_test suites'.
 - `guards="#123"` names the change or issue whose regression the case would catch.

@@ -18,6 +18,7 @@ from npu_test.plan import (API_BROAD_FAMILIES, API_BROAD_MIN_FULL, API_EVERY_TOU
                             ENGLISH_ONLY_FAMILIES,  # noqa: E402
                             NON_CHAT_FAMILIES,  # noqa: E402
                             PANELS, PR_CHAT, TRANSCRIBE_FAMILIES, WHISPER_FAMILIES, Model, Plan)
+from npu_test.plan import ASR_CHAT_SPEECH, PANEL_ASR_CHAT, SUITE_MODELS  # noqa: E402
 from npu_test.suites import serving  # noqa: E402
 
 
@@ -61,6 +62,39 @@ class Tables(unittest.TestCase):
                 self.assertIn(model, cat)
                 self.assertEqual(changes.family_of(cat[model]), family)
                 self.assertFalse(changes.runs_on_gpu(model, cat[model]))
+
+    def test_the_asr_chat_lists_are_npu_chat_models_with_audio(self):
+        """Plan._known drops an id the catalog lacks without a word, so a
+        renamed model would quietly end what these lists cover. The speech
+        models are the gemma4e and gemma4-12b ones a panel leaves out, and
+        with the panel's they make up the whole pr tier's list."""
+        cat = real_catalog()
+        for name, models in (("pr", SUITE_MODELS["asr_chat"]["pr"]), ("panel", PANEL_ASR_CHAT),
+                             ("speech", ASR_CHAT_SPEECH)):
+            for model in models:
+                with self.subTest(list=name, model=model):
+                    self.assertIn(model, cat)
+                    self.assertTrue(cat[model].get("asr"))
+                    self.assertFalse(changes.runs_on_gpu(model, cat[model]))
+                    self.assertNotIn(changes.family_of(cat[model]), NON_CHAT_FAMILIES)
+        for model in ASR_CHAT_SPEECH:
+            with self.subTest(speech=model):
+                self.assertIn(changes.family_of(cat[model]), {"gemma4e", "gemma4-12b"})
+        self.assertEqual(PANEL_ASR_CHAT + ASR_CHAT_SPEECH, SUITE_MODELS["asr_chat"]["pr"])
+
+    def test_the_whole_pr_tier_loads_gemma4_12b(self):
+        """A pull request that runs a panel loads gemma4-it:12b in no suite
+        (PANEL_ASR_CHAT), so the whole pr tier, which the merge queue and the
+        push run, must load it: its audio path in asr_chat above all, which
+        no other suite runs."""
+        models = runner_catalog(real_catalog())
+        for host in ("linux", "windows"):
+            with self.subTest(host=host):
+                p = Plan(models, "pr", [], host_os=host)
+                self.assertIn("gemma4-it:12b", p.suite("asr_chat"))
+                self.assertIn("gemma4-it:12b", p.planned(["chat", "asr"]))
+                panel = Plan(models, "pr", [], host_os=host, panel="server")
+                self.assertNotIn("gemma4-it:12b", panel.planned(["chat", "asr"]))
 
 
 def plan(tier="pr", families=(), **kw) -> Plan:
@@ -463,6 +497,86 @@ class Panels(unittest.TestCase):
             for model in models:
                 with self.subTest(panel=name, model=model):
                     self.assertIn(model, ids)
+
+
+class AsrChatPanel(unittest.TestCase):
+    """asr_chat on a pull request that runs a panel: gemma4-it:e2b alone
+    (PANEL_ASR_CHAT); e4b and 12b come back with speech code (--asr-full,
+    ASR_CHAT_SPEECH) or their family, and the whole tier (the merge queue, a
+    push, the nightly) keeps them."""
+
+    WHOLE = ["gemma4-it:e2b", "gemma4-it:e4b", "gemma4-it:12b"]
+
+    def plan(self, tier="pr", families=(), **kw) -> Plan:
+        cat = gemma_catalog()
+        cat["gemma4-it:12b"] = Model(id="gemma4-it:12b", family="gemma4-12b", size=12e9, asr=True)
+        return Plan(cat, tier, list(families), **kw)
+
+    def test_a_panel_sends_audio_to_e2b_alone(self):
+        for panel in ("server", "http"):
+            with self.subTest(panel=panel):
+                self.assertEqual(self.plan(panel=panel).suite("asr_chat"), ["gemma4-it:e2b"])
+        self.assertEqual(self.plan().suite("asr_chat"), self.WHOLE)
+        self.assertEqual(SUITE_MODELS["asr_chat"]["pr"], self.WHOLE)
+
+    def test_speech_code_brings_e4b_and_12b_back(self):
+        p = self.plan(panel="server", asr_full=True)
+        self.assertEqual(p.suite("asr_chat"), self.WHOLE)
+        # In the plan's models, so the run pulls them before any suite.
+        self.assertLessEqual(set(self.WHOLE), set(p.planned(["asr"])))
+        self.assertNotIn("gemma4-it:12b", self.plan(panel="server").planned(["asr"]))
+        # Without a panel the whole tier has them anyway.
+        self.assertEqual(self.plan(asr_full=True).suite("asr_chat"), self.WHOLE)
+
+    def test_a_touched_family_brings_its_models_back(self):
+        self.assertEqual(self.plan(families=["gemma4-12b"], panel="server").suite("asr_chat"),
+                         ["gemma4-it:e2b", "gemma4-it:12b"])
+        self.assertEqual(sorted(self.plan(families=["gemma4e"], panel="server").suite("asr_chat")),
+                         ["gemma4-it:e2b", "gemma4-it:e4b", "nemotron3.5-bolt:e4b"])
+        # A gemma4e frontend change alone: its pick, e2b, and the draft models
+        # of the e4b targets (a draft family stays in full), not the targets.
+        p = self.plan(panel="server", one_model_families=["gemma4e", "gemma4e-dflash"])
+        self.assertEqual(sorted(p.suite("asr_chat")),
+                         ["gemma4-it:e2b", "gemma4-mtp:e4b", "nemotron3.5-bolt-dflash:e4b"])
+
+    def test_families_only_other_tiers_and_named_models_are_unchanged(self):
+        touched = self.plan(families=["gemma4e"], families_only=True).suite("asr_chat")
+        self.assertNotIn("gemma4-it:12b", touched)
+        self.assertEqual(self.plan(families=["gemma4e"], panel="server", families_only=True, asr_full=True)
+                         .suite("asr_chat"), touched)
+        for tier in ("install", "full"):
+            with self.subTest(tier=tier):
+                self.assertEqual(self.plan(tier, panel="server").suite("asr_chat"),
+                                 self.plan(tier).suite("asr_chat"))
+        self.assertIn("gemma4-it:12b", self.plan("full").suite("asr_chat"))
+        # --models names exactly what to test, panel or speech code.
+        for models in (["gemma4-it:e2b"], ["gemma4-it:12b"]):
+            with self.subTest(models=models):
+                self.assertEqual(self.plan(panel="server", asr_full=True, only_models=models).suite("asr_chat"),
+                                 models)
+
+    def test_run_hands_asr_full_to_the_plan(self):
+        """run.py passes --asr-full to the plan (not ctx.asr_full, which every
+        full tier run sets)."""
+        import subprocess
+        import tempfile
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest import mock
+        from npu_test import run
+        cat = {m: Model(id=m, family="gemma4e", asr=True, installed=True) for m in self.WHOLE}
+        for argv, expected in (([], False), (["--asr-full"], True)):
+            plans = []
+            suite = SimpleNamespace(NAME="asr", DESCRIPTION="records the plan", run=lambda ctx: plans.append(ctx.plan))
+            with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(run, "load_catalog", return_value=cat), \
+                    mock.patch.object(run.subprocess, "run",
+                                      return_value=subprocess.CompletedProcess([], 0, "FLM v0.0.0", "")), \
+                    mock.patch.dict(run.SUITES, {"asr": suite}), redirect_stdout(StringIO()):
+                run.main(["--label", "x", "--suites", "asr", "--panel", "server", "--output-dir", tmp, *argv])
+                self.assertEqual([p.asr_full for p in plans], [expected])
+                self.assertEqual(plans[0].suite("asr_chat"), self.WHOLE if expected else ["gemma4-it:e2b"])
 
 
 class FamiliesOnly(unittest.TestCase):
