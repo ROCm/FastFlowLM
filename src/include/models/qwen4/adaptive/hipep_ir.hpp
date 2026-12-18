@@ -7,6 +7,7 @@
 #include <hipep_backend.h>
 
 #include <algorithm>
+#include <bit>
 #include <iterator>
 
 namespace flm::qwen4::adaptive {
@@ -56,6 +57,36 @@ inline auto lower_iq4_window(const Iq4Window& window) {
     graph[2] = tensor("values", window.width(), rows, 1, "GET_ROWS", 0, 1);
     graph[2].exported = 1;
     graph[2].flags |= 2;
+    return graph;
+}
+
+/// Cut at the nonresident routing decision. Export the same indices used to
+/// gather the probabilities, not the entire 256-way distribution. The pinned
+/// lowering selects largest first; the consumer must preserve that order.
+inline auto lower_router(int64_t rows) {
+    if (rows <= 0 || rows > 2048) throw std::invalid_argument("invalid Qwen4 router rows");
+    using detail::tensor;
+    std::array<hipep_backend_tensor_desc, 10> graph{};
+    graph[0] = tensor("router", 2048, 256, 1);
+    graph[0].role = HIPEP_BACKEND_ROLE_WEIGHT;
+    graph[0].flags = 0;
+    graph[1] = tensor("x", 2048, rows, 1);
+    graph[2] = tensor("logits", 256, rows, 1, "MUL_MAT", 0, 1);
+    graph[3] = tensor("probabilities", 256, rows, 1, "SOFT_MAX", 2);
+    graph[3].op_params[0] = std::bit_cast<int32_t>(1.0f);
+    graph[4] = tensor("expert_ids", 8, rows, 1, "TOP_K", 3);
+    graph[4].type = 26; // I32
+    graph[5] = tensor("by_token", 1, 256, rows, "RESHAPE", 3);
+    graph[5].view_src = 3;
+    graph[6] = tensor("selected", 1, 8, rows, "GET_ROWS", 5, 4);
+    graph[7] = tensor("by_expert", 8, rows, 1, "RESHAPE", 6);
+    graph[7].view_src = 6;
+    graph[8] = tensor("selected_sum", 1, rows, 1, "SUM_ROWS", 7);
+    graph[9] = tensor("coefficients", 8, rows, 1, "DIV", 7, 8);
+    for (const auto i : {4, 9}) {
+        graph[i].exported = 1;
+        graph[i].flags |= 2;
+    }
     return graph;
 }
 

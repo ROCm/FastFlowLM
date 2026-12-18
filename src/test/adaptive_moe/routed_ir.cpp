@@ -204,6 +204,36 @@ void packed_windows() {
 }
 
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
+void router_descriptors() {
+    for (int rows : {1, 26, 27, 32, 33, 2047}) {
+        const auto ts = lower_router(rows);
+        const auto split = describe_split(ts);
+        TEST_REQUIRE(split.n_tensors == 10 && split.tensors == ts.data());
+        TEST_REQUIRE(ts[0].role == HIPEP_BACKEND_ROLE_WEIGHT && ts[0].type == 0);
+        TEST_REQUIRE(ts[0].ne[0] == 2048 && ts[0].ne[1] == 256 && ts[0].nb[3] == 2097152);
+        TEST_REQUIRE(ts[1].role == HIPEP_BACKEND_ROLE_INPUT && ts[1].ne[0] == 2048 && ts[1].ne[1] == rows);
+        const std::array<std::string_view, 10> ops{
+            "NONE", "NONE", "MUL_MAT", "SOFT_MAX", "TOP_K", "RESHAPE", "GET_ROWS", "RESHAPE", "SUM_ROWS", "DIV"};
+        for (size_t i = 0; i < ts.size(); ++i) {
+            TEST_REQUIRE(ops[i] == ts[i].op);
+            TEST_REQUIRE(bool(ts[i].exported) == (i == 4 || i == 9));
+            for (int source : ts[i].src) TEST_REQUIRE(source < static_cast<int>(i));
+        }
+        TEST_REQUIRE(ts[2].src[0] == 0 && ts[2].src[1] == 1 && ts[2].ne[0] == 256);
+        TEST_REQUIRE(ts[3].src[0] == 2 && ts[3].op_params[0] == 0x3f800000);
+        TEST_REQUIRE(ts[4].src[0] == 3 && ts[4].type == 26);
+        TEST_REQUIRE(ts[5].view_src == 3 && ts[5].ne[1] == 256 && ts[5].ne[2] == rows);
+        TEST_REQUIRE(ts[6].src[0] == 5 && ts[6].src[1] == 4 && ts[6].ne[1] == 8 && ts[6].ne[2] == rows);
+        TEST_REQUIRE(ts[7].view_src == 6 && ts[8].src[0] == 7 && ts[8].ne[0] == 1);
+        TEST_REQUIRE(ts[9].src[0] == 7 && ts[9].src[1] == 8 && ts[9].type == 0);
+        for (int i : {4, 9}) {
+            TEST_REQUIRE(ts[i].ne[0] == 8 && ts[i].ne[1] == rows && ts[i].flags == 18);
+            TEST_REQUIRE(ts[i].nb[1] == 32 && ts[i].nb[3] == 32ULL * rows);
+        }
+    }
+    for (int rows : {-1, 0, 2049}) RequireThrows<std::invalid_argument>([&] { lower_router(rows); });
+}
+
 void window_descriptors() {
     for (const auto& window : {Iq4Window::token(42), Iq4Window::ple({})}) {
         const auto ts = lower_iq4_window(window);
@@ -297,6 +327,7 @@ int main() {
     RunTest(selected_rows, "IQ4_NL selected rows: split nibbles, binary16 scales and refusals");
     RunTest(packed_windows, "IQ4_NL packed window: pad rows, shard limits and local remapping");
 #ifdef FLM_TEST_HIPEP_DESCRIPTORS
+    RunTest(router_descriptors, "HIP EP C ABI: router exports ordered Top-8 IDs and normalized weights");
     RunTest(window_descriptors, "HIP EP C ABI: fixed token and PLE packed GET_ROWS");
     RunTest(descriptors, "HIP EP C ABI: projections, SwiGLU and ordered weighted reduction");
     RunTest(row_descriptors, "HIP EP C ABI: codebook gather and per-block scale");
