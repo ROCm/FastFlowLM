@@ -40,9 +40,16 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # A pull request runs only the suites its changes can affect (an ASR-only
 # change runs asr, a d3-only change decision); see .github/script/ci/changes.py.
 #
-# Tiers (.github/script/npu_test/plan.py): pull requests and pushes run the pr
-# tier, one model per engine family plus every model of a family the change
-# touches; the nightly run tests every model. A model the change adds to
+# Tiers (.github/script/npu_test/plan.py): pull requests, merge queue entries
+# and pushes run the pr tier, one model per engine family plus every model of
+# a family the change touches; the nightly run tests every model. A pull
+# request or a merge queue entry touches a family in full only through its
+# catalog entries (a new model's among them), a changed test's suite or, for
+# a draft family of two kinds of drafter, any of its code or kernels: a
+# family it reaches only through code every model of it runs (its frontend,
+# its engine; changes.py one_model_families) gets one model, and the models
+# whose kernels it changes (changes.py kernel_models) one of them per
+# family, required as a new model is. A model the change adds to
 # src/model_list.json, or whose weights it republishes (new files, hashes in
 # src/model_info.json, or a raised flm_min_version), is tested whatever its
 # size: the test jobs get 600 minutes, of which the new models' downloads get
@@ -70,10 +77,11 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # into src/xclbins/<folder>/<slot>, in the build's workspace only, never
 # committed. The packages are then what main would ship after the swap
 # (below), and one NPU test pass tests them: the four portable test jobs
-# run the union of the product's selection and the staged files' (the
-# families of the staged engines, the staged kernels' models and the new
-# models, required), even when only the dev kit changed. The Linux and
-# Windows, XRT and HRX portable packages build for that even then. The
+# run the union of the product's selection and the staged files' (one model
+# of each family of the staged engines; one per family of the staged
+# kernels' models and the new models, required), even when only the dev
+# kit changed. The Linux and Windows, XRT and HRX portable packages build
+# for that even then. The
 # product builds wait for the dev-kit builds that stage on such a pull
 # request (devkit-engines when it stages engines, devkit-xclbins whenever
 # anything is staged); a pull request whose dev-kit builds stage nothing
@@ -378,11 +386,17 @@ jobs:
     outputs:
       run: ${{ steps.detect.outputs.run }}
       families: ${{ steps.detect.outputs.families }}
-      # changes.py one_model_families: the families a pull request reaches
-      # through their frontend alone (modeling_*); the product test jobs test
-      # one model of each (npu_test plan.py), not every model as for
-      # families. Every other event names them in families.
+      # changes.py one_model_families: the families a pull request or a merge
+      # queue entry reaches only through code every model of theirs runs
+      # (their frontend, modeling_*; their engine; a subsystem's code; a
+      # model's wiring); the product test jobs test one model of each
+      # (npu_test plan.py), not every model as for families. kernel-models
+      # (changes.py kernel_models): the models whose kernels it changes, bar
+      # those of a family in families; the product test jobs require one of
+      # them per family, whatever its size. Every other event (the weekly
+      # run among them) names their families in families.
       one-model-families: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.one-model-families || '' }}
+      kernel-models: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.kernel-models || '' }}
       asr-full: ${{ steps.detect.outputs.asr-full }}
       # The weekly run tests no product suite (see the top): its packages
       # get the install tests alone.
@@ -407,7 +421,9 @@ jobs:
       # (model_wiring; a speech model's, as its speech code, run the whole
       # ASR set and the server panel too), comment-only Python and engine
       # build timings as no change (drop_unchanged). Pushes, the merge queue
-      # and the nightly always get the whole tier.
+      # and the nightly always get the whole tier (a merge queue entry, as a
+      # pull request does, tests a family it reaches through code or kernels
+      # alone through one model: one-model-families, kernel-models).
       families-only: ${{ steps.packaging.outputs.weekly != 'true' && steps.detect.outputs.families-only || 'false' }}
       # changes.py panel: "server" (or "http" for the HTTP plumbing alone) on
       # a pull request whose change reaches beyond the families it names; the
@@ -1287,8 +1303,10 @@ jobs:
       suites: ${{ steps.stage.outputs.suites }}
       hrx-suites: ${{ steps.stage.outputs.hrx-suites }}
       families: ${{ steps.stage.outputs.families }}
+      one-model-families: ${{ steps.stage.outputs.one-model-families }}
       required: ${{ steps.stage.outputs.required }}
       hrx-required: ${{ steps.stage.outputs.hrx-required }}
+      kernel-models: ${{ steps.stage.outputs.kernel-models }}
     steps:
       - name: Check the dev-kit builds
         env:
@@ -1343,6 +1361,11 @@ jobs:
           DEVKIT_KERNEL_MODELS: ${{ needs.devkit-xclbins.result == 'success' && needs.devkit-xclbins.outputs.bench-models || '[]' }}
           SUITES: ${{ needs.changes.outputs.suites }}
           PRODUCT_FAMILIES: ${{ needs.changes.outputs.families }}
+          # The product's families reached through code or kernels alone: the
+          # staged engines' families join the former, the staged kernels'
+          # models the latter (devkit_stage.py).
+          ONE_MODEL_FAMILIES: ${{ needs.changes.outputs.one-model-families }}
+          PRODUCT_KERNEL_MODELS: ${{ needs.changes.outputs.kernel-models }}
           NEW_MODELS: ${{ needs.changes.outputs.new-models }}
           FULL_REFRESH: ${{ needs.changes.outputs.devkit-full-refresh }}
           # devkit-engines built these runtimes' engines (the same expression).
@@ -1354,6 +1377,7 @@ jobs:
           set -euo pipefail
           args=(--out "${RUNNER_TEMP}/devkit-stage" --head-sha "${HEAD_SHA}" --base-sha "${BASE_SHA}"
                 --families "${FAMILIES}" --suites "${SUITES}" --product-families "${PRODUCT_FAMILIES}"
+                --one-model-families "${ONE_MODEL_FAMILIES}" --product-kernel-models "${PRODUCT_KERNEL_MODELS}"
                 --new-models "${NEW_MODELS}" --runtimes "${RUNTIMES}" --panel "${PANEL}"
                 --github-output)
           for dir in "${RUNNER_TEMP}"/devkit-libs/devkit-libs-*; do
@@ -1908,11 +1932,14 @@ jobs:
   # The four portable test jobs (Linux and Windows, XRT and HRX) are also the
   # dev kit's one NPU test pass: when devkit-stage staged files into their
   # packages, they run the union of the product's selection and the staged
-  # files' (devkit-stage's suites, families and required models: the new
-  # models and the staged kernels' models), even when no product suite runs,
-  # and get 600 minutes when models are required. devkit_swap.py counts a
-  # system's and runtime's staged files as tested when its job passed
-  # (TEST_JOBS: keep their names). Their npu_test harness is the pull
+  # files' (devkit-stage's suites, families, one-model families: the staged
+  # engines' families, one model each; kernel models: the staged kernels'
+  # models, one per family; and required models: the new models), even when
+  # no product suite runs. They get 600 minutes when models are required or
+  # kernel models given, by devkit-stage or changes (npu_test plan.py
+  # requires one kernel model per family, whatever its size). devkit_swap.py
+  # counts a system's and runtime's staged files as tested when its job
+  # passed (TEST_JOBS: keep their names). Their npu_test harness is the pull
   # request's own (its merge commit), as for any product change: one pass
   # tests the product change and the dev-kit binaries together, and a
   # product change often comes with its tests. The base's harness would also
@@ -2005,7 +2032,7 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('npu-test-push-test-lin-xrt-portable-{0}', matrix.part) || format('npu-test-{0}-test-lin-xrt-portable-{1}', github.run_id, matrix.part) }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
       # Whether this part has a suite to run (see above).
       PART_RUNS: >-
@@ -2061,7 +2088,8 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
-          one-model-families: ${{ needs.changes.outputs.one-model-families }}
+          one-model-families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families }}
+          kernel-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models }}
           panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
@@ -2106,7 +2134,7 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('npu-test-push-test-lin-hrx-portable-{0}', matrix.part) || format('npu-test-{0}-test-lin-hrx-portable-{1}', github.run_id, matrix.part) }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.hrx-required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
       # Whether this part has a suite to run (see test-lin-xrt-portable).
       PART_RUNS: >-
@@ -2146,7 +2174,8 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
-          one-model-families: ${{ needs.changes.outputs.one-model-families }}
+          one-model-families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families }}
+          kernel-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models }}
           panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
@@ -2481,7 +2510,7 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('npu-test-push-test-win-xrt-{0}', matrix.part) || format('npu-test-{0}-test-win-xrt-{1}', github.run_id, matrix.part) }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
       # Whether this part has a suite to run (see test-lin-xrt-portable).
       PART_RUNS: >-
@@ -2586,7 +2615,8 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
-          one-model-families: ${{ needs.changes.outputs.one-model-families }}
+          one-model-families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families }}
+          kernel-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models }}
           panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}
@@ -2828,7 +2858,7 @@ jobs:
     concurrency:
       group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('npu-test-push-test-win-hrx-{0}', matrix.part) || format('npu-test-{0}-test-win-hrx-{1}', github.run_id, matrix.part) }}
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-required != '')) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
+    timeout-minutes: ${{ (needs.changes.outputs.new-models != '' || needs.changes.outputs.kernel-models != '' || (needs.devkit-stage.outputs.staged == 'true' && (needs.devkit-stage.outputs.hrx-required != '' || needs.devkit-stage.outputs.kernel-models != ''))) && 600 || needs.changes.outputs.tier == 'full' && 360 || 120 }}
     env:
       # Whether this part has a suite to run (see test-lin-xrt-portable).
       PART_RUNS: >-
@@ -2870,7 +2900,8 @@ jobs:
           suites: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites }}
           families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.families || needs.changes.outputs.families }}
           families-only: ${{ needs.changes.outputs.families-only }}
-          one-model-families: ${{ needs.changes.outputs.one-model-families }}
+          one-model-families: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.one-model-families || needs.changes.outputs.one-model-families }}
+          kernel-models: ${{ needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.kernel-models || needs.changes.outputs.kernel-models }}
           panel: ${{ needs.changes.outputs.panel }}
           models: ${{ inputs.models }}
           asr-full: ${{ needs.changes.outputs.asr-full }}

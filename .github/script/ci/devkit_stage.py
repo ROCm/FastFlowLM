@@ -7,6 +7,7 @@
                     [--families <csv>] [--libs <short>-<runtime>=<dir> ...]
                     [--xclbins <dir>] [--kernel-models <json list, default $DEVKIT_KERNEL_MODELS>]
                     [--suites <changes suites>] [--product-families <csv>]
+                    [--one-model-families <csv>] [--product-kernel-models <csv>]
                     [--new-models <csv>] [--require-all] [--full-refresh]
                     [--runtimes xrt,hrx] [--panel <changes panel>] [--github-output]
 
@@ -71,20 +72,31 @@ staged here; one that is not is an error, as it is without a pull
 request.
 
 Test selection for the four product test jobs (outputs): the union of the
-product's (--suites, --product-families, --new-models) and the dev kit's
+product's (changes.py's suites, families, one_model_families, new_models
+and kernel_models: --suites, --product-families, --one-model-families,
+--new-models, --product-kernel-models) and the dev kit's
 (devkit_overlay.select_tests: the families of the staged engines, the
-staged kernels' models, required): suites, hrx-suites (less api and
-serving, as .github/actions/detect-changes gives them), families, required
-(the new models and the staged kernels' catalog models; when every engine
-is staged, also the smallest model of each engine the pr tier loads no
-model of, unpicked_engine_models; with --require-all, the dev-kit full
-refresh, every NPU catalog model) and hrx-required (the same for the HRX
-jobs: the unpicked models go to the jobs of the runtimes staged; none
-with --panel, when the jobs run a panel on this pull request (any of
-npu_test plan.py PANELS: server, http, or model, the stand-in beside the
-touched families) and load its models only, and the merge queue loads the
-rest). When something is staged, suites and hrx-suites are never empty:
-flm links every engine at start-up, so any chat run loads a staged engine.
+staged kernels' models), split as changes.py splits a pull request's:
+suites and hrx-suites (less api and serving, as .github/actions/
+detect-changes gives them), from the staged engines' and kernels' families
+too; families (every model: the product's, and a draft family of two kinds
+of drafter, changes.TWO_DRAFTER_FAMILIES, whose engine is staged);
+one-model-families (the product's and the staged engines' families, bar
+those in families: npu_test plan.py tests one model of each); kernel-models
+(the staged kernels' catalog models and the product's: plan.py requires one
+of them per family not in families, which stands for its family); required
+(the new models; when every engine is staged, also the smallest model of
+each engine the pr tier loads no model of, unpicked_engine_models) and
+hrx-required (the same for the HRX jobs: the unpicked models go to the jobs
+of the runtimes staged; none with --panel, when the jobs run a panel on
+this pull request (any of npu_test plan.py PANELS: server, http, or model,
+the stand-in beside the touched families) and load its models only, and the
+merge queue loads the rest). The dev-kit full refresh (--require-all,
+--full-refresh) splits nothing: families holds the staged engines' families
+too (none when every engine is staged), required every NPU catalog model,
+and one-model-families and kernel-models are empty. When something is
+staged, suites and hrx-suites are never empty: flm links every engine at
+start-up, so any chat run loads a staged engine.
 
 Manifest, schema 2:
   schema, os, runtime, run_id and run_attempt ($GITHUB_RUN_ID,
@@ -103,7 +115,8 @@ count as tested (devkit_swap.py TEST_JOBS).
 
 Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
 staged (true when any file is staged), suites, hrx-suites, families,
-required, hrx-required, count. A Markdown summary goes to
+one-model-families, required, hrx-required, kernel-models, count. A
+Markdown summary goes to
 $GITHUB_STEP_SUMMARY. Exit 1 on an error (nothing written then), 2 on bad
 arguments. Standard library only.
 """
@@ -388,6 +401,7 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
     sel, notes = devkit_overlay.select_tests(catalog, families, every, kernel_models, new_models,
                                              test_families)
     plan.notes += notes
+    # The new models, then the staged kernels' catalog models.
     required = csv(sel["required"])
     unpicked = [m for m in unpicked_engine_models(catalog, engines, units) if m not in required] if every else []
     runtimes = set(csv(args.runtimes))
@@ -395,8 +409,8 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
     # panel) load the panel's models, not the pr tier's (with the stand-in
     # panel, model, its one model beside the touched families and the new
     # models), and get none of these either: the merge queue, which runs the
-    # whole tier and, after the swap, every swapped engine's families in
-    # full, loads the staged engines before main has them.
+    # whole tier and, after the swap, one model of each swapped engine's
+    # families, loads the staged engines before main has them.
     panel = getattr(args, "panel", "")
     if unpicked and panel:
         plan.notes.append(f"every engine is staged; the test jobs run the {panel} panel and load its models "
@@ -405,20 +419,40 @@ def select(plan: Plan, catalog: dict, engines: changes.DevkitEngines, families: 
     if unpicked:
         plan.notes.append("every engine is staged; the pr tier loads no model of these engines, so each is "
                           f"required once ({', '.join(sorted(runtimes))} jobs): {', '.join(unpicked)}")
+    # The families of the staged engines a pull request touches (none when
+    # every engine is staged: the pr tier's one model per family).
+    fams = set(csv(args.product_families))
+    touched = set(csv(sel["families"]))
+    if args.require_all or args.full_refresh:
+        # The dev-kit full refresh: every touched family in full, every
+        # catalog model required, the staged kernels' among them.
+        fams |= touched
+        one_model, kernels = set(), []
+    else:
+        # As changes.py splits a pull request's: a staged engine's families
+        # get one model each (one_model_families), but a draft family of two
+        # kinds of drafter, which runs in full; the staged kernels' models
+        # one of them per family (kernel_models: npu_test plan.py picks and
+        # requires it), so they are not required here.
+        fams |= touched & changes.TWO_DRAFTER_FAMILIES
+        one_model = (set(csv(args.one_model_families)) | touched) - fams
+        kernels = sorted((set(kernel_models) & set(catalog)) | set(csv(args.product_kernel_models)))
+        required = list(dict.fromkeys(new_models))
     # The XRT jobs (required) and the HRX jobs (hrx-required): an engine
     # staged for one runtime only (devkit_runtimes) is tested there only.
     by_runtime = {rt: required + (unpicked if rt in runtimes else []) for rt in ("xrt", "hrx")}
     staged = any(plan.files.values())
     suites = union_suites(args.suites, sel["suites"], staged)
     hrx = hrx_suites(suites) or ("chat" if staged else "")
-    fams = sorted(set(csv(args.product_families)) | set(csv(sel["families"])))
     plan.outputs = {
         "staged": str(staged).lower(),
         "suites": suites,
         "hrx-suites": hrx,
-        "families": ",".join(fams),
+        "families": ",".join(sorted(fams)),
+        "one-model-families": ",".join(sorted(one_model)),
         "required": ",".join(by_runtime["xrt"]),
         "hrx-required": ",".join(by_runtime["hrx"]),
+        "kernel-models": ",".join(kernels),
         "count": str(sum(len(v) for v in plan.files.values())),
     }
 
@@ -521,9 +555,10 @@ def summary(plan: Plan) -> str:
     lines += [f"- {n}" for n in plan.notes]
     if plan.outputs:
         o = plan.outputs
-        lines.append(f"- Product tests: suites `{o['suites']}` (HRX `{o['hrx-suites'] or 'none'}`); families "
-                     f"`{o['families'] or 'one model per family (pr tier)'}`; required `{o['required'] or 'none'}` "
-                     f"(HRX `{o['hrx-required'] or 'none'}`)")
+        lines.append(f"- Product tests: suites `{o['suites']}` (HRX `{o['hrx-suites'] or 'none'}`); families in full "
+                     f"`{o['families'] or 'none'}`; one model each of `{o['one-model-families'] or 'none'}`; one "
+                     f"model per family of `{o['kernel-models'] or 'none'}` (changed kernels); required "
+                     f"`{o['required'] or 'none'}` (HRX `{o['hrx-required'] or 'none'}`)")
     return "\n".join(lines) + "\n"
 
 
@@ -550,6 +585,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="JSON list; default $DEVKIT_KERNEL_MODELS")
     parser.add_argument("--suites", default="none", help="changes' suites for the product")
     parser.add_argument("--product-families", default="")
+    parser.add_argument("--one-model-families", default="",
+                        help="changes' one_model_families: tested through one model each, as the staged "
+                             "engines' families are")
+    parser.add_argument("--product-kernel-models", default="",
+                        help="changes' kernel_models: given with the staged kernels' models as kernel-models")
     parser.add_argument("--new-models", default="")
     parser.add_argument("--require-all", action="store_true",
                         help="every NPU catalog model is required (the dev-kit full refresh)")

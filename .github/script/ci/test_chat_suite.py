@@ -68,6 +68,8 @@ class ReasoningOnlyBudget(unittest.TestCase):
         # Touched through its frontend alone (--one-model-families) counts too.
         self.assertEqual(self.budget("qwen3-tk:4b", one_model_families=["qwen3-tk"]), touched)
         self.assertEqual(self.budget("deepseek-r1:8b", required=["deepseek-r1:8b"]), touched)
+        # A kernel pick (--kernel-models) is a required model.
+        self.assertEqual(self.budget("qwen3-tk:4b", kernel_models=["qwen3-tk:4b"]), touched)
 
     def test_the_stand_in_panel_cuts_none_of_the_models_it_runs(self):
         """--panel model (a model change beside code no family owns) runs the

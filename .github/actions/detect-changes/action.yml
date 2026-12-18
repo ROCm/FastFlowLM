@@ -30,17 +30,33 @@ outputs:
   families:
     description: >
       Comma-separated model families the change touches: the pr tier tests
-      every model in them. A pull request names the families it reaches
-      through their frontend alone in one-model-families instead.
+      every model in them. A pull request or a merge queue entry names here
+      only those whose catalog entries it changes (a new model's among
+      them), those a changed test's suite needs and a draft family of two
+      kinds of drafter; the families it reaches through code alone are in
+      one-model-families, and the models whose kernels it changes in
+      kernel-models.
     value: ${{ steps.changes.outputs.families }}
   one-model-families:
     description: >
-      Comma-separated families a pull request reaches through their frontend
-      alone (src/{common,include}/AutoModel/modeling_*; changes.py
-      one_model_families), not through their engine, catalog entries or a
-      new model: the pr tier tests one model of each, not every model. Empty
-      on every other event, which names them in families.
+      Comma-separated families a pull request or a merge queue entry reaches
+      only through code every model of theirs runs (their frontend,
+      src/{common,include}/AutoModel/modeling_*; their engine's headers,
+      library or tests; a subsystem's code; a model's wiring; changes.py
+      one_model_families), not through their catalog entries or a new model:
+      the pr tier tests one model of each, not every model. Empty on every
+      other event, which names them in families.
     value: ${{ steps.changes.outputs.one_model_families }}
+  kernel-models:
+    description: >
+      Comma-separated NPU models whose kernels a pull request or a merge
+      queue entry changes (src/xclbins/<folder>/: the models that load the
+      folder; changes.py kernel_models), bar those of a family in families:
+      the pr tier requires one of them per family (npu_test plan.py:
+      PR_CHAT's pick when it is one of them, else the smallest), downloaded
+      whatever its size, and it stands for its family. Empty on every other
+      event, which names their families in families.
+    value: ${{ steps.changes.outputs.kernel_models }}
   asr-full:
     description: '"true" when the ASR code changed, so the whole ASR set runs.'
     value: ${{ steps.changes.outputs.asr_full }}
