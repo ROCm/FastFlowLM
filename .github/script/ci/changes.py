@@ -76,8 +76,10 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              their tests can see the change (SOURCE_BUILD and the src/include
              headers source_build_headers finds): the Gemma4e engine compiled
              from src/detail, the Gemma4-open bundle and what builds or loads
-             them. Anything else is in the prebuilt-engine packages the other
-             test jobs test. True when the changed files are unknown or none
+             them; build-and-test.yml only when a job on their path changed
+             (bat_source_change). Anything else is in the prebuilt-engine
+             packages the other test jobs test. True when the changed files
+             are unknown or none
   new_models comma-separated NPU catalog entries (model ids) the change adds,
              or whose weights it points at another package (name or url):
              entries no runner has yet. The test jobs download them whatever
@@ -699,17 +701,17 @@ def step_anchors(text: str) -> dict:
     return out
 
 
-def hipep_bat_view(text: str) -> dict:
-    """build-and-test.yml as Test Windows HIPEP sees it: None -> the lines
-    outside jobs:, and each HIPEP_BAT_JOBS job -> its lines, a `- *name` step
-    alias replaced by the step its name last anchored above it (as YAML binds
-    it), every line rstripped, comment and blank lines left out.
+def jobs_view(text: str, jobs) -> dict:
+    """build-and-test.yml as some of its jobs see it: None -> the lines
+    outside jobs:, and each of jobs -> its lines, a `- *name` step alias
+    replaced by the step its name last anchored above it (as YAML binds it),
+    every line rstripped, comment and blank lines left out.
     UnknownWorkflowShape as workflow_job_of_lines, and when one of those jobs
     uses any other alias or one no anchor above it defines."""
     anchors = step_anchors(text)
     view: dict = {}
     for i, (line, job) in enumerate(zip(text.splitlines(), workflow_job_of_lines(text))):
-        if job is not None and job not in HIPEP_BAT_JOBS:
+        if job is not None and job not in jobs:
             continue
         expanded = [line]
         if job is not None:
@@ -726,6 +728,23 @@ def hipep_bat_view(text: str) -> dict:
     return view
 
 
+def hipep_bat_view(text: str) -> dict:
+    """build-and-test.yml as Test Windows HIPEP sees it: jobs_view of
+    HIPEP_BAT_JOBS."""
+    return jobs_view(text, HIPEP_BAT_JOBS)
+
+
+def views_change(b_view: dict, h_view: dict) -> Optional[str]:
+    """What differs between two jobs_view views (the first job, by name), or
+    None."""
+    if b_view.get(None) != h_view.get(None):
+        return "a line outside the jobs changed"
+    for job in sorted(k for k in set(b_view) | set(h_view) if k is not None):
+        if b_view.get(job) != h_view.get(job):
+            return f"job {job} changed"
+    return None
+
+
 def bat_hipep_change(git) -> Optional[str]:
     """Why a change to build-and-test.yml reaches Test Windows HIPEP, or None
     when its HIPEP view (hipep_bat_view) is the same on both sides. Fails
@@ -739,12 +758,79 @@ def bat_hipep_change(git) -> Optional[str]:
         b_view, h_view = hipep_bat_view(base), hipep_bat_view(head)
     except UnknownWorkflowShape as e:
         return str(e)
-    if b_view.get(None) != h_view.get(None):
-        return "a line outside the jobs changed"
-    for job in sorted(k for k in set(b_view) | set(h_view) if k is not None):
-        if b_view.get(job) != h_view.get(job):
-            return f"job {job} changed"
-    return None
+    return views_change(b_view, h_view)
+
+
+# The jobs of build-and-test.yml on the models-from-source and
+# model-extension path (source): those whose lines read detect-changes'
+# source output (SOURCE_OUTPUT: the source and extension builds and tests,
+# and npu-approve, which asks approval for them), and the jobs they need:
+# the portable builds the extension bundles build against, devkit-stage,
+# which stages into the source builds, and npu-gate. Not changes, which only
+# passes the output on (WorkflowWiring in test_changes.py checks that every
+# output a job reads is one changes sets). Read from the workflow, so a new
+# source job needs no entry here. A change only elsewhere in the workflow
+# (a product test job, summary, a comment) runs no source job
+# (bat_source_change).
+SOURCE_OUTPUT = re.compile(r"\bneeds\.changes\.outputs\.source\b")
+JOB_NEEDS = re.compile(r"^    needs:[ \t]*([^#]*?)[ \t]*(#.*)?$")
+
+
+def workflow_jobs(text: str) -> dict:
+    """Each job of a workflow -> its lines (UnknownWorkflowShape as
+    workflow_job_of_lines)."""
+    out: dict = {}
+    for line, job in zip(text.splitlines(), workflow_job_of_lines(text)):
+        if job is not None:
+            out.setdefault(job, []).append(line)
+    return out
+
+
+def job_needs(lines: list) -> set:
+    """The jobs a job's `needs:` names: one, a flow list or a block list."""
+    for i, line in enumerate(lines):
+        m = JOB_NEEDS.match(line)
+        if not m:
+            continue
+        names = set(re.findall(r"[A-Za-z0-9_-]+", m.group(1)))
+        if not names:
+            for nxt in lines[i + 1:]:
+                if not re.match(r"^      - ", nxt):
+                    break
+                names.add(nxt.split("- ", 1)[1].split("#", 1)[0].strip())
+        return names
+    return set()
+
+
+def source_bat_jobs(text: str) -> set:
+    """The jobs on the models-from-source path in a workflow (see above)."""
+    jobs = workflow_jobs(text)
+    readers = {job for job, lines in jobs.items()
+               if any(SOURCE_OUTPUT.search(l) and not l.strip().startswith("#") for l in lines)}
+    out = set(readers)
+    for job in readers:
+        out |= job_needs(jobs[job])
+    return out - {"changes"}
+
+
+def bat_source_change(git) -> Optional[str]:
+    """Why a change to build-and-test.yml reaches the models-from-source and
+    model-extension jobs, or None when its view of the jobs on their path
+    (source_bat_jobs of either side, jobs_view) is the same on both sides.
+    Fails closed as bat_hipep_change, and when no job of either side reads
+    the source output. ci_select.py calls it too."""
+    base = git.show("base", BUILD_AND_TEST) if git else None
+    head = git.show("head", BUILD_AND_TEST) if git else None
+    if base is None or head is None:
+        return "the changed lines cannot be read"
+    try:
+        jobs = source_bat_jobs(base) | source_bat_jobs(head)
+        if not jobs:
+            return "no job reads the source output"
+        b_view, h_view = jobs_view(base, jobs), jobs_view(head, jobs)
+    except UnknownWorkflowShape as e:
+        return str(e)
+    return views_change(b_view, h_view)
 
 # The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml, their
 # actions, scripts and the scripts' tests). Build and Test calls
@@ -1394,8 +1480,11 @@ EXTENSION_TESTS = re.compile(r"^src/(test/model_extension_(gemma4e|consumer)/|sc
 # catalog overlay) and the --model-extension option (main.cpp, program_args,
 # vm_args); the npu-test action passes that option, win-msi places the SDK
 # the Windows bundle builds against, and build-and-test.yml wires the jobs
-# (conditions, needs, artifact names) from detect-changes' source output.
-# The server, the runtime and every other engine are the same in these
+# (conditions, needs, artifact names) from detect-changes' source output:
+# it counts only when a job on their path changed (bat_source_change).
+# detect-changes, which computes that output (its tier step, whose unit test
+# runs it for every event), builds and loads none of it, as this file does
+# not. The server, the runtime and every other engine are the same in these
 # packages as in the ones the other test jobs test, so a change to them
 # leaves these jobs out; so does a change to the npu_test harness, which
 # those jobs run too.
@@ -1413,8 +1502,8 @@ SOURCE_BUILD = re.compile(
     r"|src/include/(program_args|utils/vm_args)\.hpp$"
     r"|src/lib/(xrt|hrx)/(lib)?(q4_npu_eXpress|mha|aiebu|aiebu_static)\.(so|dll|lib|a)$"
     r"|third_party/"
-    r"|\.github/workflows/(build-and-test|lin-build|win-build|model-extension-build)\.yml$"
-    r"|\.github/actions/(lin-build|win-build|win-msi|npu-test|detect-changes)/"
+    r"|\.github/workflows/(lin-build|win-build|model-extension-build)\.yml$"
+    r"|\.github/actions/(lin-build|win-build|win-msi|npu-test)/"
     r"|\.github/script/ci/setup_windows_deps\.ps1$"
     r"|\.github/windows-deps/)")
 # The sources whose quoted #includes source_build_headers follows, and the
@@ -1487,7 +1576,8 @@ def source_build_headers(repo: Path = REPO_ROOT) -> frozenset:
 
 def reaches_source_build(path: str, repo: Path = REPO_ROOT) -> bool:
     """Whether the models-from-source or model-extension jobs can see a
-    change to path (see SOURCE_BUILD)."""
+    change to path (see SOURCE_BUILD; build-and-test.yml is
+    bat_source_change's to say)."""
     return bool(SOURCE_BUILD.match(path)) or path in source_build_headers(repo)
 
 # Tests of shared code kept in an engine's test directory, which name no family:
@@ -3369,6 +3459,14 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
                          "shipped kernel(s) -> xclbin, rebuilt from the dev kit to compare (nothing staged)")
 
     source = next((f for f in code if reaches_source_build(f, root)), None)
+    if BUILD_AND_TEST in code:
+        why = bat_source_change(git)
+        if why:
+            source = source or BUILD_AND_TEST
+            d.reasons.append(f"{BUILD_AND_TEST}: {why}, on the models-from-source path")
+        else:
+            d.reasons.append(f"{BUILD_AND_TEST}: only jobs off the models-from-source path changed: no source "
+                             "jobs for it")
     if source is not None:
         d.source_build = True
         d.reasons.append(f"{source}: built or loaded by the models-from-source and model-extension jobs")

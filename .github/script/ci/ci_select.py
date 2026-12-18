@@ -755,6 +755,10 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
 
     headers = changes.source_build_headers(root)
     source = next((f for f in code if "source" in matches[f].tags or f in headers), None)
+    # changes.py's line rule for build-and-test.yml (bat_source_change): only
+    # the jobs on the models-from-source path reach those jobs.
+    if source is None and changes.BUILD_AND_TEST in code and changes.bat_source_change(git):
+        source = changes.BUILD_AND_TEST
     if source is not None:
         d.source_build = True
         d.reasons.append(f"{source}: built or loaded by the models-from-source and model-extension jobs")

@@ -184,9 +184,10 @@ class SourceBuild(unittest.TestCase):
                   "src/common/AutoModel/model_frontend.cpp", "src/include/AutoModel/model_frontend.hpp",
                   "src/include/AutoModel/model_catalog_overlay.hpp", "src/src/main.cpp",
                   "src/include/program_args.hpp", "src/include/utils/vm_args.hpp",
-                  # The jobs' wiring.
+                  # The jobs' wiring (build-and-test.yml with no git to read its lines:
+                  # BuildAndTestSource has the jobs on their path).
                   ".github/workflows/build-and-test.yml", ".github/actions/npu-test/action.yml",
-                  ".github/actions/detect-changes/action.yml", ".github/actions/win-msi/action.yml"):
+                  ".github/actions/win-msi/action.yml"):
             with self.subTest(f=f):
                 self.assertTrue(self.source(f))
 
@@ -198,7 +199,10 @@ class SourceBuild(unittest.TestCase):
                   ".github/script/npu_test/suites/chat.py", ".github/script/npu_test/harness.py",
                   "src/common/utils.cpp", "src/common/chat/chat_parser.cpp",
                   ".github/workflows/cpu-tests.yml", ".github/actions/install-package/action.yml",
-                  "src/model_list.json", "docs/index.md"):
+                  "src/model_list.json", "docs/index.md",
+                  # The code that computes the source output, as changes.py itself
+                  # (test_merge_queue.py runs detect-changes' tier step for every event).
+                  ".github/actions/detect-changes/action.yml", ".github/script/ci/changes.py"):
             with self.subTest(f=f):
                 self.assertFalse(self.source(f))
 
@@ -1354,6 +1358,122 @@ class BuildAndTestHipep(unittest.TestCase):
                 self.assertNotEqual(head, text)
                 git = FakeGit(base={changes.BUILD_AND_TEST: text}, head={changes.BUILD_AND_TEST: head})
                 self.assertEqual(changes.bat_hipep_change(git), want)
+
+
+SOURCE_BAT = """name: Build and Test
+on:
+  pull_request:
+env:
+  A: 1
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      source: ${{ steps.detect.outputs.source }}
+    steps:
+      - run: echo changes
+  npu-gate:
+    runs-on: ubuntu-latest
+  build-lin-xrt-portable:
+    needs: changes
+    uses: ./.github/workflows/lin-build.yml
+  build-lin-extension-xrt:
+    needs: [changes, build-lin-xrt-portable]
+    if: needs.changes.outputs.source == 'true'
+    uses: ./.github/workflows/model-extension-build.yml
+  test-lin-xrt-portable:
+    needs: [changes, build-lin-xrt-portable, npu-gate]
+    runs-on: linux
+    steps:
+      - &checkout-tests
+        name: Checkout test scripts
+        uses: actions/checkout@v4
+      - run: echo linux
+  test-lin-extension-xrt:
+    needs:
+      - changes
+      - build-lin-extension-xrt
+      - npu-gate
+    # needs.changes.outputs.source in a comment reads nothing
+    if: >-
+      needs.changes.outputs.source == 'true'
+    runs-on: linux
+    steps:
+      - *checkout-tests
+      - run: echo extension
+  summary:
+    runs-on: ubuntu-latest
+"""
+
+
+class BuildAndTestSource(unittest.TestCase):
+    """build-and-test.yml reaches the models-from-source and model-extension
+    jobs only where the jobs on their path change (bat_source_change): those
+    that read the source output and the jobs they need, but changes."""
+
+    def source(self, head: str, base: str = SOURCE_BAT) -> bool:
+        git = FakeGit(base={changes.BUILD_AND_TEST: base}, head={changes.BUILD_AND_TEST: head})
+        return changes.decide([changes.BUILD_AND_TEST], git).outputs()["source"] == "true"
+
+    def test_the_jobs_on_the_path(self):
+        self.assertEqual(changes.source_bat_jobs(SOURCE_BAT),
+                         {"build-lin-extension-xrt", "test-lin-extension-xrt", "build-lin-xrt-portable", "npu-gate"})
+        jobs = changes.workflow_jobs(SOURCE_BAT)
+        self.assertEqual(changes.job_needs(jobs["build-lin-xrt-portable"]), {"changes"})
+        self.assertEqual(changes.job_needs(jobs["test-lin-extension-xrt"]),
+                         {"changes", "build-lin-extension-xrt", "npu-gate"})
+        self.assertEqual(changes.job_needs(jobs["summary"]), set())
+
+    def test_jobs_off_its_path_and_comments(self):
+        for old, new in (("echo linux", "echo linux --fast"), ("echo changes", "echo changes2"),
+                         ("  summary:\n    runs-on: ubuntu-latest", "  summary:\n    runs-on: ubuntu-24.04"),
+                         ("    # needs.changes", "    # still needs.changes")):
+            with self.subTest(new=new):
+                self.assertFalse(self.source(SOURCE_BAT.replace(old, new)))
+
+    def test_jobs_on_its_path(self):
+        for old, new in (("echo extension", "echo extension --all"),
+                         ("lin-build.yml\n", "lin-build.yml\n    with: {x: 1}\n"),
+                         ("model-extension-build.yml\n", "model-extension-build.yml\n    with: {x: 1}\n"),
+                         ("  npu-gate:\n    runs-on: ubuntu-latest", "  npu-gate:\n    runs-on: ubuntu-24.04"),
+                         ("  A: 1", "  A: 2"),
+                         # The anchored step an extension test runs, though test-lin-xrt-portable holds it.
+                         ("actions/checkout@v4", "actions/checkout@v5")):
+            with self.subTest(new=new):
+                self.assertTrue(self.source(SOURCE_BAT.replace(old, new)))
+        # A job that starts reading the output joins the path.
+        self.assertTrue(self.source(SOURCE_BAT.replace("    runs-on: linux\n    steps:\n      - &checkout",
+                                                       "    if: needs.changes.outputs.source != 'true'\n"
+                                                       "    runs-on: linux\n    steps:\n      - &checkout")))
+
+    def test_fails_closed(self):
+        self.assertTrue(changes.decide([changes.BUILD_AND_TEST]).source_build)  # no git: the lines cannot be read
+        self.assertEqual(changes.bat_source_change(None), "the changed lines cannot be read")
+        self.assertTrue(self.source(SOURCE_BAT.replace("- *checkout-tests", "- *unknown-step")))
+        none = SOURCE_BAT.replace("needs.changes.outputs.source", "needs.changes.outputs.other")
+        git = FakeGit(base={changes.BUILD_AND_TEST: none}, head={changes.BUILD_AND_TEST: none})
+        self.assertEqual(changes.bat_source_change(git), "no job reads the source output")
+
+    def test_the_real_workflow(self):
+        text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8").replace("\r\n", "\n")
+        jobs = changes.source_bat_jobs(text)
+        for os_name in ("lin", "win"):
+            for runtime in ("xrt", "hrx"):
+                self.assertLessEqual({f"build-{os_name}-extension-{runtime}", f"test-{os_name}-extension-{runtime}"},
+                                     jobs)
+        self.assertLessEqual({"build-lin-source-portable", "build-win-source", "test-lin-source-portable",
+                              "test-win-source", "build-lin-xrt-portable", "build-win-hrx", "devkit-stage",
+                              "npu-gate", "npu-approve"}, jobs)
+        self.assertEqual(jobs & {"changes", "summary", "test-lin-xrt-portable", "test-win-xrt", "test-win-hipep",
+                                 "msi-smoke", "ci-checks"}, set())
+        # Every alias of theirs resolves, and a product test job's edit is off the path.
+        self.assertTrue(changes.jobs_view(text, jobs))
+        head = text.replace("\n  test-win-xrt:\n", "\n  test-win-xrt:\n    continue-on-error: true\n", 1)
+        git = FakeGit(base={changes.BUILD_AND_TEST: text}, head={changes.BUILD_AND_TEST: head})
+        self.assertIsNone(changes.bat_source_change(git))
+        head = text.replace("\n  test-win-source:\n", "\n  test-win-source:\n    continue-on-error: true\n", 1)
+        git = FakeGit(base={changes.BUILD_AND_TEST: text}, head={changes.BUILD_AND_TEST: head})
+        self.assertEqual(changes.bat_source_change(git), "job test-win-source changed")
 
 
 class BuildAndTestScope(unittest.TestCase):

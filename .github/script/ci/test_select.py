@@ -701,6 +701,37 @@ class Rules(unittest.TestCase):
                 self.assertEqual((ours["families"], ours["one_model_families"]),
                                  (",".join(sorted(full)), ",".join(sorted(fams - full))))
 
+    def test_the_build_and_test_line_rules(self):
+        # changes.py's job-level rules for build-and-test.yml, which no path
+        # rule can say (the dev-kit jobs, Test Windows HIPEP's path, the
+        # models-from-source path): ci_select.py applies the same ones.
+        s = Shared.load()
+        text = (REPO / changes.BUILD_AND_TEST).read_text(encoding="utf-8").replace("\r\n", "\n")
+
+        class FakeGit:
+            merge_base = "base"
+
+            def __init__(self, head):
+                self.head = head
+
+            def show(self, side, path):
+                if path != changes.BUILD_AND_TEST:
+                    return None
+                return text if side == "base" else self.head
+
+        for job in ("test-win-xrt", "test-win-source", "build-lin-extension-xrt", "devkit-engines-check",
+                    "test-win-hipep", "changes", "summary"):
+            head = text.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n", 1)
+            git = FakeGit(head)
+            with self.subTest(job=job):
+                legacy = changes.decide([changes.BUILD_AND_TEST], git, s.catalog, s.engines, s.libs)
+                ours = ci_select.decide([changes.BUILD_AND_TEST], s.manifest, git, s.catalog, s.engines, s.libs)
+                legacy.pull_request = ours.pull_request = True
+                a, b = legacy.outputs(), ours.outputs()
+                self.assertEqual({k: (a[k], b[k]) for k in a if a[k] != b[k]}, {})
+                self.assertEqual(a["source"], str(job in ("test-win-source", "build-lin-extension-xrt")).lower())
+                self.assertEqual(a["devkit"], str(job == "devkit-engines-check").lower())
+
     def test_after_swap_uses_the_manifest(self):
         # A push after a swap commit: the files since it are decided by the
         # selector's own decide (decide_fn), and both agree.

@@ -476,6 +476,9 @@ class MergeGroupRun(unittest.TestCase):
                 values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
                 self.assertEqual(values["suites"], want)
                 self.assertEqual(values["hipep"], "false" if want == "asr" else "true")
+                # The models-from-source jobs: changes.py's answer where the
+                # diff decides, every time on the other events.
+                self.assertEqual(values["source"], "false" if want == "asr" else "true")
                 self.assertEqual(values["tier"], "full" if event == "schedule" else "pr")
 
     def test_gated_and_on_every_variant(self):

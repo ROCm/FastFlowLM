@@ -312,6 +312,9 @@ also:
      add: [hipep]}
   # What the models-from-source and model-extension jobs build or load
   # (SOURCE_BUILD; changes.source_build_headers adds the headers they include).
+  # build-and-test.yml only when a job on their path changed (ci_select.py
+  # applies changes.bat_source_change); not detect-changes, which computes
+  # the output and builds nothing of theirs.
   - {paths: ["src/detail/**", "src/test/{model_extension_gemma4e,model_extension_consumer}/**", "src/schemas/**",
              "src/cmake/{FastFlowLMModelExtension*,FlmAudioCodecs.cmake,FlmImageCodecs.cmake}",
              "src/{CMakeLists.txt,CMakePresets.json}", "src/include/models/gemma4e/**",
@@ -320,8 +323,8 @@ also:
              "src/common/AutoEmbeddingModel/model_extension*", "src/src/main.cpp",
              "src/include/{program_args,utils/vm_args}.hpp",
              "src/lib/{xrt,hrx}/{,lib}{q4_npu_eXpress,mha,aiebu,aiebu_static}.{so,dll,lib,a}", "third_party/**",
-             ".github/workflows/{build-and-test,lin-build,win-build,model-extension-build}.yml",
-             ".github/actions/{lin-build,win-build,win-msi,npu-test,detect-changes}/**",
+             ".github/workflows/{lin-build,win-build,model-extension-build}.yml",
+             ".github/actions/{lin-build,win-build,win-msi,npu-test}/**",
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [source]}
   # Speech-only code: the whole ASR set (ASR_ONLY); the shared server
   # files whose changed lines are read for audio wording (ASR_SHARED).

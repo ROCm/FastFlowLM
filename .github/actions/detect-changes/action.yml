@@ -60,8 +60,9 @@ outputs:
       "true" when the models-from-source and model-extension builds and tests
       run: on a pull request, push or merge queue entry, when the change
       reaches the Gemma4e engine built from src/detail, the Gemma4-open
-      bundle or what builds or loads them (changes.py source); on every other
-      event (nightly, dispatch, a tag), always.
+      bundle or what builds or loads them (changes.py source;
+      build-and-test.yml only when a job on their path changed); on every
+      other event (nightly, dispatch, a tag), always.
     value: ${{ steps.tier.outputs.source }}
   hipep:
     description: >
