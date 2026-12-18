@@ -3,21 +3,34 @@
 Tiers:
   install  a handful of requests, to show an installed .deb or MSI works
   pr       one model per engine family, plus every model of a family the
-           change touches (--families), and one model of a family a pull
-           request touches only through its frontend (--one-model-families)
+           change touches in full (--families), one model of a family it
+           reaches only through code every model of it runs, its frontend or
+           engine (--one-model-families), and per family one of the models
+           whose kernels it changes (--kernel-models)
   full     every model in the catalog (nightly)
 
 The chat suite covers language models family by family, so there is no
 separate sweep of every model on a pull request: one model per engine family
-exercises the engine, and the families a change touches run in full. A
-change to a family's frontend alone (changes.py one_model_families) runs one
-model of it: every model goes through the same frontend code, and what tells
-them apart (weights, shapes, kernels) is the engine's and the catalog's. The
-draft families (API_EVERY_TOUCHED_MODEL) still run in full: their frontend
-serves two kinds of drafter, and one model would test one kind.
+exercises the engine, and the families a change touches in full (its catalog
+entries, a changed test's suite: changes.py families) run every model. A
+change that reaches a family only through code every model of it runs, its
+frontend or its engine (changes.py one_model_families), runs one model of
+it, PR_CHAT's pick, else its smallest: every model runs that code, and what
+only another model would show (its weights, its shapes, its kernels) is the
+nightly's, which tests every model. A change to kernels (--kernel-models:
+changes.py kernel_models, the models that load a changed
+src/xclbins/<folder>/; on a pull request that stages the dev kit,
+devkit_stage.py's, those and the models it rebuilt kernels for) runs one of
+those models per family, PR_CHAT's pick when it is one of them, else the
+smallest, as a model the change requires (below) and in place of the
+family's one model (--one-model-families), so the model tested always loads
+changed kernels. The draft families (API_EVERY_TOUCHED_MODEL) still run in
+full, whichever way the change reaches them: their frontend serves two kinds
+of drafter, and one model would test one kind.
 
-A pull request narrows the NPU pr tier further (changes.py families_only and
-panel). One whose product files are confined to the families they name
+A pull request and its merge queue entry, which selects as the pull request
+does, narrow the NPU pr tier further (changes.py families_only and panel).
+One whose product files are confined to the families they name
 (--families-only) tests those families and the required models alone: no
 model of another family, no suite's fixed list. One that reaches beyond its
 families runs a panel (--panel, PANELS) in the chat suite in place of one
@@ -33,8 +46,8 @@ other suite's fixed list, serving's included. The HTTP plumbing among that
 code (changes.py HTTP_PANEL's four headers) keeps the http or server panel,
 and the suites their fixed lists; the rest of the server code the serving
 suite tests (the NPU queue, /api/cancel, /v1/models) runs the stand-in, and
-no serving case. The merge queue, a push and the nightly keep the whole
-tier.
+no serving case. A push and the nightly keep the whole tier; the nightly's
+full tier is the only run that tests every family whatever changed.
 
 A GPU backend run (--backend) tests that backend's models instead: one per
 family on the install and pr tiers (PR_GPU; some families only when the
@@ -46,7 +59,10 @@ asr_chat with audio; a decision, embedding or transcription model in its own;
 the install tier, which runs no api or prefix_cache, leaves those out):
 for the NPU, the entries it adds or whose weights it republishes; for a GPU
 backend, the entries it adds, republishes or moves onto it; an entry it
-only edits counts its family as touched (--families) instead.
+only edits counts its family as touched (--families) instead. The kernel
+picks join them: on the NPU pr tier one model per family (above); on
+another tier, or with --models or --backend, every --kernel-models model
+the catalog lists.
 """
 
 from __future__ import annotations
@@ -231,12 +247,12 @@ SUITE_MODELS = {
     # always tested; these are the chat models with an audio encoder.
     "asr_chat": {
         "install": [],
-        # The whole pr tier (the merge queue, a push, a pull request without a
-        # panel; one with a panel runs PANEL_ASR_CHAT). 12b has its own audio
-        # front end, separate from the e2b/e4b one. e4b keeps the e4b-shaped
-        # kernels covered (the chat suite picks e2b); nemotron3.5-bolt:e4b,
-        # the same engine, front end and shape, runs nightly and when its
-        # family is touched.
+        # The whole pr tier (a push, a pull request or merge queue entry
+        # without a panel; one with a panel runs PANEL_ASR_CHAT). 12b has its
+        # own audio front end, separate from the e2b/e4b one. e4b keeps the
+        # e4b-shaped kernels covered (the chat suite picks e2b);
+        # nemotron3.5-bolt:e4b, the same engine, front end and shape, runs
+        # nightly and when its family is touched.
         "pr": ["gemma4-it:e2b", "gemma4-it:e4b", "gemma4-it:12b"],
         "full": None,  # every catalog model with asr=true, Whisper aside
     },
@@ -279,42 +295,53 @@ SUITE_MODELS = {
 # OS per pull request and on both nightly (the full tier keeps every model;
 # its Windows XRT job runs gemma4-it:e2b's image modules in full, and its
 # core and OS-sensitive cases: suites/api.py NIGHTLY_WINDOWS_FULL_API):
-# Windows takes qwen3:0.6b, whose gated cases (messages_pr_budget reading the
-# server log, the qwen3 /health and /tokenize alias, openrouter_effort, the
-# nested thinking switch) touch OS-dependent file and HTTP handling; Linux
-# takes gemma4-it:e2b, whose gated cases are image decoding (test_images, the
-# image-input listing). A Plan with no host_os (the unit tests) or a run that
-# names its models (--models) keeps the full pr list.
+# Windows takes qwen3:0.6b, whose gated pr-tier cases (messages_pr_budget
+# reading the server log; resident_prompt, the /health, /apply-template and
+# /tokenize routes and the qwen3 alias; text_completion_uses_supplied_prefix;
+# the nested thinking switch) touch OS-dependent file and HTTP handling;
+# Linux takes gemma4-it:e2b, whose gated cases are image decoding
+# (test_images, the image-input listing). A pull request that runs the
+# stand-in panel (PANELS["model"], STAND_IN_SUITES) runs qwen3:0.6b on both
+# OSes instead, so its gated cases run on both and gemma4-it:e2b's on
+# neither, but for a touched gemma4e family's own models. A Plan with no
+# host_os (the unit tests) or a run that names its models (--models) keeps
+# the full pr list.
 API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 
 # A pull request whose change reaches beyond the families it names (changes.py
 # panel: shared code, the NPU runtime, the harness, every dev-kit engine): the
 # chat suite runs one small model of each output format and kind instead of
-# one model of every family on the pr tier; the merge queue runs the whole
-# tier. The chat suite sends no tools: per model it checks the content and
-# reasoning split (think on and off), the thinking switch, streaming, two
-# turns, usage and pictures. server: Qwen3 (<think>), LFM3 (the thinking
-# switch through its template, which model_reads_template_think reads),
-# Qwen3.5 (the Qwen3_5VL frontend, its template switch, a second vision
-# model) and Gemma 4 (its reasoning channel, pictures). Tool calls are the
-# api suite's (its pr list, gemma4-it:e2b on Linux, is unchanged) and the
-# chat-tools CPU test's; d3:lite and embed-gemma:300m keep their suites.
+# one model of every family on the pr tier, and so does its merge queue entry
+# (the nightly tests every family). The chat suite sends no tools: per model
+# it checks the content and reasoning split (think on and off), the thinking
+# switch, streaming, two turns, usage and pictures. server: Qwen3 (<think>),
+# LFM3 (the thinking switch through its template, which
+# model_reads_template_think reads), Qwen3.5 (the Qwen3_5VL frontend, its
+# template switch, a second vision model) and Gemma 4 (its reasoning
+# channel, pictures). Tool calls are the api suite's (its pr list,
+# gemma4-it:e2b on Linux, is unchanged) and the chat-tools CPU test's;
+# d3:lite and embed-gemma:300m keep their suites.
 # http: the HTTP plumbing, which no model's format reaches.
 # model: the stand-in for a model change (changes.py model_panel: the pull
 # request touches model families, a new model's as a rule, and reaches beyond
 # them only through code no family owns, such as src/include/minja/minja.hpp,
-# the Jinja engine every chat template goes through). gemma4-it:e2b alone
-# stands in for that code: it has vision, reasoning (a switch) and tool
-# calling, so the shared paths such a change edits (the chat template, tool
-# calls, the reasoning split, pictures) meet one model that uses them all.
-# Its audio is the asr suites', which this panel leaves out: speech code, and
-# audio lines in the shared server files (asr_full), keep the server panel
-# (changes.py model_panel). The HTTP plumbing (changes.py HTTP_PANEL's four
+# the Jinja engine every chat template goes through). qwen3:0.6b alone
+# stands in for that code: a 0.6 GB model, in every other panel too, with
+# reasoning and its switch, so the chat template and the reasoning split
+# such a change edits meet it, and the api cases gated on it
+# (API_PR_BY_OS: messages_pr_budget, resident_prompt,
+# text_completion_uses_supplied_prefix) run on both OSes. It shows no
+# pictures and is shown no tools (no vlm or tools in the catalog): those
+# paths are the touched families' own models' to test (a vision model's
+# pull request runs its models), and the nightly's. Audio is the asr
+# suites', which this panel leaves out: speech code, and audio lines in the
+# shared server files (asr_full), keep the server panel (changes.py
+# model_panel). The HTTP plumbing (changes.py HTTP_PANEL's four
 # headers) keeps its panel too (http alone, server beside other code no
 # family owns), and so the suites their fixed lists, serving's among them,
 # which runs none with this one; the rest of the server code the serving
 # suite tests (the NPU queue, /api/cancel, /v1/models) beside a model change
-# gets this panel, and the merge queue tests it. The stand-in runs the chat
+# gets this panel, and the nightly tests it. The stand-in runs the chat
 # suite, and api and prefix_cache on both OSes in place of their fixed lists
 # (STAND_IN_SUITES); beside it the touched families and the new models run
 # what they run on any pull request (chat and api their models, prefix_cache
@@ -323,12 +350,12 @@ API_PR_BY_OS = {"linux": ["gemma4-it:e2b"], "windows": ["qwen3:0.6b"]}
 # touched families' and new models', as with families_only. So no part of a
 # test job loads a model the server panel's would not (test_plan.py
 # StandInPanel). What the stand-in would not show (another family's template
-# or format) is the merge queue's to find: it runs the whole tier before main
-# has the change.
+# or format) is the nightly's to find, whose full tier tests every family:
+# the merge queue runs the same panel.
 PANELS = {
     "server": ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"],
     "http": ["qwen3:0.6b"],
-    "model": ["gemma4-it:e2b"],
+    "model": ["qwen3:0.6b"],
 }
 # The suites besides chat in which the stand-in panel's model replaces the
 # fixed pr list (API_PR_BY_OS, SUITE_MODELS), on both OSes.
@@ -342,30 +369,32 @@ STAND_IN_SUITES = ("api", "prefix_cache")
 # families_only does. ASR_CHAT_SPEECH comes back when the change reaches
 # speech code (--asr-full, changes.py asr_full), and a touched gemma4e or
 # gemma4-12b adds its models as on any run (_touched: every one for its
-# engine or kernels; for a gemma4e frontend change alone, e2b and the e4b
+# catalog entries; for a gemma4e frontend or engine change, e2b and the e4b
 # draft models). Otherwise such a pull request (shared code, the NPU runtime
 # or the HRX pin, the harness, every dev-kit engine) loads gemma4-it:12b in
 # no job, and gemma4-it:e4b only in the models-from-source jobs' chat suite
 # (an engine built from source, no audio): a break only they would show
 # (the e4b-shaped kernels; 12b's audio front end, which shares nothing with
-# e2b's after decoding) fails its merge queue entry instead, which runs the
-# whole tier. From 2026-11-03 to 2026-12-17 neither failed chat-audio
-# without e2b failing it in the same job.
+# e2b's after decoding) fails the nightly instead, whose full tier runs
+# every model with audio (the merge queue entry runs the same panel). From
+# 2026-11-03 to 2026-12-17 neither failed chat-audio without e2b failing it
+# in the same job.
 PANEL_ASR_CHAT = ["gemma4-it:e2b"]
 ASR_CHAT_SPEECH = ["gemma4-it:e4b", "gemma4-it:12b"]
 
 # On the pr tier the api suite also tests, on both OSes, one model of each chat
 # family the change touches (--families, --one-model-families): the family's
 # PR_CHAT pick, else its smallest NPU model, so a change to a family's frontend
-# or engine meets the OpenAI contract through that family. A family PR_CHAT
+# or engine meets the OpenAI contract through that family (a change to its
+# kernels, through its kernel pick: a required model, _added). A family PR_CHAT
 # maps to None adds none (its engine is covered by another family's pick, or it
 # is too large; gpt-oss and deepseek-r1 take the runner down in the api suite),
 # so a qwen3 engine change runs api on qwen3:0.6b only. Families here add every
 # model instead: each pairs its target with a draft of its own, and speculative
 # decoding is where that contract broke before (#1252, #1347).
 #
-# They are also the draft families that stay in full when only their frontend
-# changed (--one-model-families moves them to --families): one frontend
+# They are also the draft families that stay in full when only their frontend,
+# engine or kernels changed (Plan moves them to --families): one frontend
 # (Gemma4e_DFlash, Gemma4e_DFlash_Flash in modeling_gemma4e_dflash.cpp) serves
 # two kinds of drafter, an MTP assistant (a package with mtp_weight.q4nx,
 # load_mtp_assistant) and a DFlash draft (load_draft), and each family has a
@@ -474,43 +503,74 @@ class Plan:
                  only_models: list[str] | None = None, backend: str = "",
                  required: list[str] | None = None, host_os: str = "",
                  families_only: bool = False, panel: str = "",
-                 one_model_families: list[str] | None = None, asr_full: bool = False):
+                 one_model_families: list[str] | None = None, asr_full: bool = False,
+                 kernel_models: list[str] | None = None):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
             raise ValueError(f"unknown GPU backend {backend!r}")
         self.catalog = catalog
         self.tier = tier
-        # --one-model-families (changes.py one_model_families, pull requests
-        # only): families the change touches through their frontend alone.
-        # The pr tier tests one model of each (_pick) in every suite their
-        # models run, not every model; one in --families too runs in full,
-        # and so does a draft family (API_EVERY_TOUCHED_MODEL), whose one
-        # frontend serves two kinds of drafter that one model cannot cover.
+        # --one-model-families (changes.py one_model_families, on a pull
+        # request and its merge queue entry; devkit_stage.py's when it stages
+        # the dev kit): families the change reaches only through code every
+        # model of them runs, their frontend or engine. The pr tier tests one
+        # model of each (_pick) in every suite their models run, not every
+        # model; one in --families too runs in full, and so does a draft
+        # family (API_EVERY_TOUCHED_MODEL), whose one frontend serves two
+        # kinds of drafter that one model cannot cover. One a kernel pick
+        # stands for (below) is tested through that pick instead.
         one_model = set(one_model_families or ())
-        self.families = set(families) | (one_model & API_EVERY_TOUCHED_MODEL)
+        # --kernel-models (changes.py kernel_models, on a pull request and in
+        # the merge queue; devkit_stage.py's when it stages the dev kit): the
+        # models the change reaches through their kernels, those that load a
+        # changed src/xclbins/<folder>/ or that the dev kit rebuilt kernels
+        # for. Those the catalog lists count; a draft family of theirs joins
+        # --families, as with --one-model-families.
+        kernel = [m for m in dict.fromkeys(kernel_models or ()) if m in catalog]
+        drafts = (one_model | {catalog[m].family for m in kernel}) & API_EVERY_TOUCHED_MODEL
+        self.families = set(families) | drafts
         self.one_model_families = one_model - self.families
         self.only_models = only_models
         self.backend = backend  # empty: the NPU backends
         # Models the change adds (changes.py new_models), or for a GPU backend
         # run the entries with new weights (hipep_models): tested on every
-        # tier, even past --models, and downloaded whatever their size.
+        # tier, even past --models, and downloaded whatever their size. The
+        # kernel picks join them.
         self.required = list(required or [])
+        # The kernel picks: on the NPU pr tier one kernel model per family not
+        # in --families (_pick among those this backend runs: PR_CHAT's pick
+        # when it is one of them, else the smallest), so the model tested
+        # always loads changed kernels. Each stands for its family, which
+        # leaves one_model_families; the family's other models are the
+        # nightly's. On another tier, or with --models or --backend, every
+        # kernel model.
+        if tier == "pr" and not backend and not only_models:
+            reached: dict[str, list[Model]] = {}
+            for model_id in kernel:
+                model = catalog[model_id]
+                if model.family not in self.families and self.backend_serves(model_id):
+                    reached.setdefault(model.family, []).append(model)
+            self.one_model_families -= set(reached)
+            kernel = [self._pick(family, reached[family]) for family in sorted(reached)]
+        self.kernel_picks = kernel
+        self.required += [m for m in kernel if m not in self.required]
         # "linux" or "windows" on a CI run (run.py), else empty: picks the pr
         # tier's api model (API_PR_BY_OS).
         self.host_os = host_os
-        # --families-only (changes.py families_only, pull requests only): the
-        # change reaches only the families it touches, so the NPU pr tier
-        # tests those families and the required models alone. No model of an
-        # untouched family (PR_CHAT's one per family, the suites' fixed pr
-        # lists) would see anything the change did. Not with --models, a GPU
-        # backend or another tier.
+        # --families-only (changes.py families_only, pull requests and their
+        # merge queue entries only): the change reaches only the families it
+        # touches, so the NPU pr tier tests those families and the required
+        # models alone. No model of an untouched family (PR_CHAT's one per
+        # family, the suites' fixed pr lists) would see anything the change
+        # did. Not with --models, a GPU backend or another tier.
         self.families_only = families_only and tier == "pr" and not backend and not only_models
-        # --panel (changes.py panel, pull requests only): the chat suite's panel
-        # (PANELS) stands in for one model of every family on the NPU pr tier.
-        # The stand-in panel (model) also replaces the fixed lists of api and
-        # prefix_cache (STAND_IN_SUITES), and leaves every other suite's out,
-        # as --families-only does (suite).
+        # --panel (changes.py panel, pull requests and their merge queue
+        # entries only): the chat suite's panel (PANELS) stands in for one
+        # model of every family on the NPU pr tier. The stand-in panel (model)
+        # also replaces the fixed lists of api and prefix_cache
+        # (STAND_IN_SUITES), and leaves every other suite's out, as
+        # --families-only does (suite).
         if panel and panel not in PANELS:
             raise ValueError(f"unknown panel {panel!r}")
         self.panel = panel if tier == "pr" and not backend and not only_models else ""
@@ -549,7 +609,9 @@ class Plan:
     @property
     def touched_families(self) -> set[str]:
         """Every family the change touches: in full (--families) or through
-        its frontend alone (--one-model-families)."""
+        code every model of it runs, its frontend or engine
+        (--one-model-families). A family only its kernels reach is not one:
+        its kernel pick is a required model instead."""
         return self.families | self.one_model_families
 
     @staticmethod
@@ -562,14 +624,16 @@ class Plan:
         return pick if pick in {m.id for m in members} else min(members, key=lambda m: (m.size, m.id)).id
 
     def _added(self, predicate) -> list[str]:
-        """The models the change adds that predicate accepts."""
+        """The models the change requires (those it adds, the kernel picks)
+        that predicate accepts."""
         return [m for m in self.required if m in self.catalog and predicate(self.catalog[m])]
 
     def _touched(self, predicate) -> list[str]:
-        """Models of the families the change touches, and the models it adds,
-        that predicate accepts: every one of a --families family, one of a
-        --one-model-families family (_pick among those this backend runs, so
-        each suite that runs the family's models gets one)."""
+        """Models of the families the change touches, and the models it
+        requires (those it adds, the kernel picks), that predicate accepts:
+        every one of a --families family, one of a --one-model-families
+        family (_pick among those this backend runs, so each suite that runs
+        the family's models gets one)."""
         out = [m.id for m in self.catalog.values()
                if (m.family in self.families or m.id in self.required) and predicate(m)]
         for family in sorted(self.one_model_families):
@@ -706,8 +770,9 @@ class Plan:
             }.get(name, [])
         elif self.tier == "pr":
             extra = {
-                # A chat model the change adds gets the api and prefix_cache
-                # suites as well as chat, on both OSes, like a touched family.
+                # A chat model the change adds, or a kernel pick, gets the api
+                # and prefix_cache suites as well as chat, on both OSes, like a
+                # touched family.
                 "api": self._api_touched() + self._added(is_chat),
                 # families_only: no fixed model stands in for the touched
                 # families, so they get prefix_cache on their api picks. With

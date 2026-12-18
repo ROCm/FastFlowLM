@@ -68,20 +68,21 @@ class ReasoningOnlyBudget(unittest.TestCase):
         # Touched through its frontend alone (--one-model-families) counts too.
         self.assertEqual(self.budget("qwen3-tk:4b", one_model_families=["qwen3-tk"]), touched)
         self.assertEqual(self.budget("deepseek-r1:8b", required=["deepseek-r1:8b"]), touched)
+        # A kernel pick (--kernel-models) is a required model.
+        self.assertEqual(self.budget("qwen3-tk:4b", kernel_models=["qwen3-tk:4b"]), touched)
 
     def test_the_stand_in_panel_cuts_none_of_the_models_it_runs(self):
         """--panel model (a model change beside code no family owns) runs the
         stand-in, which does not always reason, beside the touched families'
         and the added models, which keep the touched budget: the cap reaches
         none of the models its chat suite runs."""
-        cat = dict(CATALOG, **{m.id: m for m in (Model(id="gemma4-it:e2b", family="gemma4e", size=2e9),
-                                                 Model(id="flint1.1:40b-a2.5b", family="flint1.1", size=24e9))})
+        cat = dict(CATALOG, **{"flint1.1:40b-a2.5b": Model(id="flint1.1:40b-a2.5b", family="flint1.1", size=24e9)})
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         plan = Plan(cat, "pr", ["nanbeige"], required=["flint1.1:40b-a2.5b"], panel="model")
         ctx = Context(flm_bin="flm", label="t", tier="pr", plan=plan, out_dir=Path(tmp.name), request_timeout=1)
         models = [plan.model(m) for m in plan.chat()]
-        self.assertEqual([m.id for m in models], ["gemma4-it:e2b", "nanbeige4.1:3b", "flint1.1:40b-a2.5b"])
+        self.assertEqual([m.id for m in models], ["qwen3:0.6b", "nanbeige4.1:3b", "flint1.1:40b-a2.5b"])
         thinking = [m for m in models if m.always_thinks]
         self.assertEqual([m.id for m in thinking], ["nanbeige4.1:3b", "flint1.1:40b-a2.5b"])
         for model in thinking:

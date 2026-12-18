@@ -720,6 +720,47 @@ class Rules(unittest.TestCase):
                 self.assertEqual((ours["families"], ours["one_model_families"]),
                                  (",".join(sorted(full)), ",".join(sorted(fams - full))))
 
+    def test_code_and_kernel_families(self):
+        # changes.add_family_hit decides for both, with the head catalog's kernel folders
+        # (changes.xclbin_folder_models): on a pull request and a merge queue entry, an engine's
+        # library or headers and a subsystem's code reach their families through one model each
+        # (one_model_families), a kernel folder the models that load it (kernel_models), a draft
+        # family of two kinds of drafter in full; every other event names them all in families.
+        s = Shared.load()
+        cat = changes.load_catalog(s.catalog)
+        folders = changes.xclbin_folder_models(cat)
+        draft = changes.TWO_DRAFTER_FAMILIES
+        cases = ((["src/lib/xrt/libqwen3_5vl_npu.so"], s.engines.families("qwen3_5vl_npu"), ()),
+                 (["src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp"], s.engines.families("gemma4e_npu"), ()),
+                 (["src/common/decision/decision_engine.cpp"], {"d1", "d3"}, ()),
+                 (["src/xclbins/Qwen3.5-9B-NPU2/attn.xclbin"], set(), ("Qwen3.5-9B-NPU2",)),
+                 (["src/xclbins/Qwen3.5-4B-NPU2/attn.xclbin", "src/xclbins/D3-Edge-NPU2/attn.xclbin"], set(),
+                  ("Qwen3.5-4B-NPU2", "D3-Edge-NPU2")),
+                 (["src/xclbins/Gemma4-E4B-MTP-NPU2/mtp.xclbin"], set(), ("Gemma4-E4B-MTP-NPU2",)))
+        for files, code, kernel_folders in cases:
+            loaded = {m: f for folder in kernel_folders for m, f in folders[folder].items()}
+            reached = code | set(loaded.values())
+            self.assertTrue(reached)
+            kernels = sorted(m for m, f in loaded.items() if f not in draft)
+            for event in ("pull_request", "merge_group", "push", "schedule"):
+                with self.subTest(files=files, event=event):
+                    legacy = changes.decide(files, None, s.catalog, s.engines, s.libs,
+                                            pull_request=event == "pull_request")
+                    ours = ci_select.decide(files, s.manifest, None, s.catalog, s.engines, s.libs,
+                                            pull_request=event == "pull_request")
+                    for d in (legacy, ours):
+                        d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
+                                                                 event == "push")
+                    a, b = legacy.outputs(), ours.outputs()
+                    self.assertEqual({k: (a[k], b[k]) for k in a if a[k] != b[k]}, {})
+                    if event in ("pull_request", "merge_group"):
+                        self.assertEqual((b["families"], b["one_model_families"], b["kernel_models"]),
+                                         (",".join(sorted(reached & draft)), ",".join(sorted(code - draft)),
+                                          ",".join(kernels)))
+                    else:
+                        self.assertEqual((b["families"], b["one_model_families"], b["kernel_models"]),
+                                         (",".join(sorted(reached)), "", ""))
+
     def test_the_build_and_test_line_rules(self):
         # changes.py's job-level rules for build-and-test.yml, which no path
         # rule can say (the dev-kit jobs, Test Windows HIPEP's path, the
@@ -830,16 +871,21 @@ class Rules(unittest.TestCase):
                 repo.write(path, "// code no family owns\n")
             files = [path for path, _, _ in changed] + added.get(name, []) + also.get(name, [])
             git, catalog_text, engines = repo.inputs()
+            outputs = {}
             for event in ("pull_request", "merge_group", "push"):
                 with self.subTest(change=name, event=event):
-                    pull_request = event == "pull_request"
+                    # A merge queue entry reads the change as its pull request
+                    # does (changes.py main, changes.Decision.pr_selection).
+                    pull_request = event in ("pull_request", "merge_group")
                     legacy = changes.decide(files, git, catalog_text, engines, frozenset(), root, pull_request)
                     ours = ci_select.decide(files, s.manifest, git, catalog_text, engines, frozenset(), root,
                                             pull_request)
                     for d in (legacy, ours):
-                        d.pull_request, d.merge_group, d.push = pull_request, event == "merge_group", event == "push"
+                        d.pull_request, d.merge_group, d.push = (event == "pull_request", event == "merge_group",
+                                                                 event == "push")
                     self.assertEqual(differing(legacy, ours), [])
                     kinds, ours = ours.unconfined_kinds, ours.outputs()
+                    outputs[event] = ours
                     narrowed = pull_request and name == "a new model"
                     if name in ("a new model", "more than that"):
                         self.assertEqual((ours["families_only"], ours["devkit"]),
@@ -848,13 +894,52 @@ class Rules(unittest.TestCase):
                     if pull_request:
                         self.assertEqual(ours["panel"], panels.get(name, "server"))
                     if pull_request and name in speech:
-                        self.assertEqual((ours["families"], ours["asr_full"], kinds),
-                                         ("r2t2", "true", {"speech"} | ({"shared"} if name in shared else set())))
+                        # r2t2: its engine's wiring, one model; its catalog entry, among the files when
+                        # the wiring fails closed, every model.
+                        full = name in also
+                        self.assertEqual((ours["families"], ours["one_model_families"], ours["asr_full"], kinds),
+                                         ("r2t2" if full else "", "" if full else "r2t2", "true",
+                                          {"speech"} | ({"shared"} if name in shared else set())))
                     elif name in speech:
                         # Every other event: the path's rules alone, no ASR set for the registry.
                         self.assertEqual((ours["asr_full"], kinds - {"shared"}), ("false", set()))
                     if pull_request and name == "a speech engine":
                         self.assertEqual(ours["suites"], "asr")
+            # The entry selects what the pull request does: every output but
+            # build (only a pull request may test main's packages).
+            pr, mq = outputs["pull_request"], outputs["merge_group"]
+            with self.subTest(change=name, event="merge_group as pull_request"):
+                self.assertEqual([k for k in pr if pr[k] != mq[k]], ["build"] if pr["build"] == "false" else [])
+
+    def test_a_merge_queue_entry_selects_as_its_pull_request(self):
+        # changes.Decision.pr_selection decides for both, through the
+        # inputs --event gives (gather, select_outputs, legacy_outputs):
+        # merge_group gives every output pull_request does but build, and a
+        # push the whole tier. A harness change, documentation alone, a
+        # frontend-only fix, every dev-kit engine rebuilt, a model change
+        # beside code no family owns and beside the HTTP plumbing; a model's
+        # wiring, which takes git, is test_a_models_wiring_and_unchanged_files_agree's.
+        s = Shared.load()
+        for files, panel in (([".github/script/npu_test/harness.py"], "server"), (["docs/index.md"], ""),
+                             (["src/common/AutoModel/modeling_lfm3.cpp"], ""),
+                             (["flm-dev-kit/FLM_DLL/detail/gemm/gemm.cpp"], "server"),
+                             (["src/lib/xrt/lfm3_npu.dll", "src/include/minja/minja.hpp"], "model"),
+                             (["src/lib/xrt/lfm3_npu.dll", "src/server/http_guard.hpp"], "http")):
+            outs = {}
+            for event in ("pull_request", "merge_group", "push"):
+                args = SimpleNamespace(base="", head="HEAD", files=files, repo=REPO, swap_verified="",
+                                       event=event)
+                inp = ci_select.gather(args)
+                ours, _, _ = ci_select.select_outputs(inp, s.manifest)
+                legacy = ci_select.legacy_outputs(inp)
+                with self.subTest(files=files, event=event):
+                    self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
+                outs[event] = ours
+            pr, mq, push = outs["pull_request"], outs["merge_group"], outs["push"]
+            with self.subTest(files=files):
+                self.assertEqual([k for k in pr if pr[k] != mq[k]], ["build"] if pr["build"] == "false" else [])
+                self.assertEqual((mq["panel"], push["panel"], push["families_only"], push["one_model_families"]),
+                                 (panel, "", "false", ""))
 
     def test_the_stand_in_panel(self):
         # changes.Decision.model_panel decides for both, from the kind each

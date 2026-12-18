@@ -28,9 +28,22 @@ inputs:
     default: ""
   one-model-families:
     description: >
-      Comma-separated families the change touches through their frontend
-      alone (detect-changes one-model-families): the pr tier tests one model
-      of each, not every model; a family also in families is tested in full.
+      Comma-separated families the change reaches only through code every
+      model of them runs, their frontend or engine (detect-changes
+      one-model-families, or devkit-stage's when it staged): the pr tier
+      tests one model of each, not every model; a family also in families is
+      tested in full, and one a kernel-models pick stands for through that
+      pick.
+    required: false
+    default: ""
+  kernel-models:
+    description: >
+      Comma-separated models the change reaches through their kernels
+      (detect-changes kernel-models, or devkit-stage's when it staged): the
+      pr tier requires one of each family (PR_CHAT's pick when it is one of
+      them, else the smallest), as required-models, in place of the family's
+      one-model-families model; a family in families is tested in full
+      instead. Other tiers, models and backend require every one.
     required: false
     default: ""
   models:
@@ -197,10 +210,11 @@ runs:
     # Models persist on the runner between jobs, so only the first job on a
     # runner pays for a download. The harness pulls missing models before the
     # suites, within a time budget on the pr tier (--pull-budget), except the
-    # models the change adds (required-models), which it always downloads. A
-    # GPU backend run pulls every model it tests, which verifies its files,
-    # except one a pull on this runner verified before whose catalog pins and
-    # files are unchanged (npu_test/model_cache.py), unless it is required.
+    # models the change adds (required-models) and its kernel picks
+    # (kernel-models), which it always downloads. A GPU backend run pulls
+    # every model it tests, which verifies its files, except one a pull on
+    # this runner verified before whose catalog pins and files are unchanged
+    # (npu_test/model_cache.py), unless it is required.
     - name: Run tests (Linux)
       id: linux
       if: runner.os == 'Linux'
@@ -228,6 +242,7 @@ runs:
         API_MODULES: ${{ inputs.api-modules }}
         FAMILIES_ONLY: ${{ inputs.families-only }}
         ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
+        KERNEL_MODELS: ${{ inputs.kernel-models }}
         PANEL: ${{ inputs.panel }}
         PART: ${{ inputs.part }}
       run: |
@@ -248,6 +263,7 @@ runs:
         [ -n "${API_MODULES}" ] && args+=(--api-modules "${API_MODULES}")
         [ "${FAMILIES_ONLY}" = "true" ] && args+=(--families-only)
         [ -n "${ONE_MODEL_FAMILIES}" ] && args+=(--one-model-families "${ONE_MODEL_FAMILIES}")
+        [ -n "${KERNEL_MODELS}" ] && args+=(--kernel-models "${KERNEL_MODELS}")
         [ -n "${PANEL}" ] && args+=(--panel "${PANEL}")
         [ -n "${PART}" ] && args+=(--part "${PART}")
         run=(python3)
@@ -297,6 +313,7 @@ runs:
         API_MODULES: ${{ inputs.api-modules }}
         FAMILIES_ONLY: ${{ inputs.families-only }}
         ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
+        KERNEL_MODELS: ${{ inputs.kernel-models }}
         PANEL: ${{ inputs.panel }}
         PART: ${{ inputs.part }}
       run: |
@@ -328,6 +345,7 @@ runs:
         if ($env:API_MODULES) { $cmdArgs += "--api-modules=$env:API_MODULES" }
         if ($env:FAMILIES_ONLY -eq 'true') { $cmdArgs += '--families-only' }
         if ($env:ONE_MODEL_FAMILIES) { $cmdArgs += "--one-model-families=$env:ONE_MODEL_FAMILIES" }
+        if ($env:KERNEL_MODELS) { $cmdArgs += "--kernel-models=$env:KERNEL_MODELS" }
         if ($env:PANEL) { $cmdArgs += "--panel=$env:PANEL" }
         if ($env:PART) { $cmdArgs += "--part=$env:PART" }
         if ($env:CLEAN_ENV -eq 'true') {
