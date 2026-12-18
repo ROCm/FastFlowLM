@@ -142,9 +142,13 @@ accuracy. Do not invent a `make test` or claim tests pass.
   which the swap below reads. The product packages are then exactly what main would ship after the
   swap, and the product's NPU test jobs (Linux and Windows, XRT and HRX portable) test them once, on
   the union of the product's selection and the staged files' (the touched families, the models
-  whose kernels were rebuilt and the new models, which are required). A change to the dev-kit CI
-  alone builds the dev kit but stages nothing. The product builds of a pull request that stages
-  wait for the dev-kit builds.
+  whose kernels were rebuilt and the new models, which are required). A change to the CI the
+  dev-kit jobs run, alone and bar the engine build CI (which builds every engine), makes a smoke
+  build of the dev kit (the fastest engines, on each OS the
+  XRT build as one job and the HRX build as two shards and their assembly, and the canary kernels;
+  the nightly builds them all) and stages nothing; the CI that only decides what runs
+  (`changes.py`, `reuse_main.py`, the detect-changes action) builds none. The product builds of a
+  pull request that stages wait for the dev-kit builds.
 - `devkit-bench` (`../.github/workflows/devkit-bench.yml`, called by Build and Test after its tests on a pull request,
   in the same run): perf (`flm bench`) and GSM8K accuracy, only when engine or kernel source changed:
   on pull requests, of their own staged packages, reporting the pull request's numbers only (no
@@ -180,7 +184,9 @@ as a *swap commit*.
    own GitHub access (the `gh` login, or `GH_TOKEN`; read access is enough), checks the run (this pull
    request's Build and Test at your `HEAD`, completed, every job passed one by one, the only failure
    allowed being the *Dev-kit swap pending* step; a failed bench job does not count unless a model
-   failed the accuracy hard gate, which fails `summary`'s *Dev-kit checks*; the product test job of every system and runtime it staged files into passed;
+   failed the accuracy hard gate, which fails `summary`'s *Dev-kit checks*, and a failed `carry-verdict`
+   job (the carried verdict's shadow, which decides nothing) never does; the product test job of
+   every system and runtime it staged files into passed;
    and no commit on main since the run's base touches `FLM_DLL/`, `FLM_Xclbin/`, `../src/lib/` or
    `../src/xclbins/` (documentation under `FLM_DLL/` and `FLM_Xclbin/`, what `changes.py`
    `NON_CODE` calls non-code such as `*.md`, does not count; `devkit_swap.py` keeps a copy pinned equal

@@ -118,10 +118,12 @@ Checks, each failure printed as "devkit_check: error: ..." (exit 1):
                 job with each name TEST_JOBS gives (only the name is
                 checked); a summary job with a step named PENDING_STEP that
                 runs devkit_swap.py pending --expect-staged; the
-                devkit-engines and devkit-xclbins jobs; and a changes job
-                that runs devkit_swap.py verify and check with actions:
-                read. Skipped when the workflow is absent (the action and
-                build workflows each when absent)
+                devkit-engines and devkit-xclbins jobs; a carry-verdict job
+                (CARRY_VERDICT_JOB, whose failure check_jobs passes over)
+                that keeps its id as its name and continues on error; and a
+                changes job that runs devkit_swap.py verify and check with
+                actions: read. Skipped when the workflow is absent (the
+                action and build workflows each when absent)
   notices       with --base: every file added under flm-dev-kit/ between the
                 merge base of --base and --head (default HEAD), of a source or
                 script type, has an AMD copyright notice in its first 15
@@ -1152,6 +1154,14 @@ def check_swap_wiring(repo: Path, errors: list) -> int:
         errors.append(f"{BUILD_WORKFLOW}: the summary job needs a step named \"{devkit_swap.PENDING_STEP}\" "
                       f"running devkit_swap.py pending --expect-staged ({where} PENDING_STEP: fetch accepts a "
                       "run whose only failure is that step; a missing manifest must fail it)")
+    # check_jobs passes over this job by the name the jobs API lists (its
+    # id, as it has no name of its own), as one whose failure fails no run.
+    shadow = jobs.get(devkit_swap.CARRY_VERDICT_JOB)
+    if shadow is None or any(re.match(r"^    name:", l) for l in shadow) \
+            or not any(re.match(r"^    continue-on-error:\s*true\s*(#.*)?$", l) for l in shadow):
+        errors.append(f"{BUILD_WORKFLOW}: the {devkit_swap.CARRY_VERDICT_JOB} job must exist, keep its id as its "
+                      f"name and continue on error ({where} CARRY_VERDICT_JOB: check_jobs passes over its "
+                      "failure; delete that with the job)")
     count = 1
     # The staged files: devkit-stage uploads devkit_stage.stage_artifact()
     # for each system and runtime, and the product builds download them by

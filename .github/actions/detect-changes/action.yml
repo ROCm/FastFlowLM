@@ -60,8 +60,9 @@ outputs:
       "true" when the models-from-source and model-extension builds and tests
       run: on a pull request, push or merge queue entry, when the change
       reaches the Gemma4e engine built from src/detail, the Gemma4-open
-      bundle or what builds or loads them (changes.py source); on every other
-      event (nightly, dispatch, a tag), always.
+      bundle or what builds or loads them (changes.py source;
+      build-and-test.yml only when a job on their path changed); on every
+      other event (nightly, dispatch, a tag), always.
     value: ${{ steps.tier.outputs.source }}
   hipep:
     description: >
@@ -101,10 +102,11 @@ outputs:
     description: >
       "true" when a dev-kit job is needed, for the dev-kit jobs: code under
       flm-dev-kit/ changed, a src/lib/xrt file it links changed (libaiebu.a,
-      aiebu_static.lib, any library on its engines' -L path), the CI that
-      runs the dev-kit jobs changed, or the changed files are unknown.
-      flm-dev-kit/ paths never select product suites: a change only there
-      gives run "false" (see devkit-stage for the packages it may build).
+      aiebu_static.lib, any library on its engines' -L path), the CI the
+      dev-kit jobs run changed (not the code that only decides what runs:
+      changes.py, reuse_main.py, this action), or the changed files are
+      unknown. flm-dev-kit/ paths never select product suites: a change only
+      there gives run "false" (see devkit-stage for the packages it may build).
     value: ${{ steps.changes.outputs.devkit }}
   devkit-catalog:
     description: >
@@ -143,11 +145,16 @@ outputs:
       The engines devkit-engines builds after the shared priority units
       (flm-dev-kit/FLM_DLL/detail directory names, comma-separated) when the
       dll area is selected: the engines devkit-stage stages (those serving
-      devkit-families) and the changed engines' users. "all" when every
-      engine's families are touched, or when none are (the dev-kit CI, files
-      that build no engine library), so a partial build always comes with
-      staging, and when the engine build CI itself changed. Empty when the
-      dll area is not selected.
+      devkit-families) and the changed engines' users. "smoke" when only the
+      CI the dev-kit jobs run, bar the engine build CI (which builds every
+      engine), selects the area: the fastest engines, on each
+      OS the XRT build as one job and the HRX build as two shards, assembled
+      (devkit_engine_shards.py smoke_engines); the nightly builds every one.
+      "all" when every engine's families are touched, or when none are
+      while dev-kit source selects the area (files that build no engine
+      library), so a partial build always comes with staging, and when the
+      engine build CI changed beside engine source. Empty when the dll area
+      is not selected.
     value: ${{ steps.changes.outputs.devkit_engines }}
   devkit-stage:
     description: >
@@ -220,7 +227,11 @@ outputs:
       is built from (changes.py build: the npu_test harness and suites, docs,
       CI no build uses, ...): Build and Test may test main's packages instead
       (build-and-test.yml "Find main's packages"). "true" otherwise, and on
-      every other event.
+      every other event. The pull request's own copy's answer, which counts
+      the code that decides the reuse (changes.py, reuse_main.py, this
+      action) and build-and-test.yml as build inputs whatever changed: Build
+      and Test acts on main's copy's ("Judge the build from main's copy"),
+      and on this one only while main's has no --build-judge.
     value: ${{ steps.changes.outputs.build }}
   api-modules:
     description: >

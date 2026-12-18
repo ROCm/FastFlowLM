@@ -126,8 +126,16 @@ if(FLM_ENGINE_SWAP_PENDING_OK)
                 SKIP_REGULAR_EXPRESSION "pending the dev-kit swap")
         endforeach()
         file(CONFIGURE OUTPUT "${FLM_SWAP_STUBS}" CONTENT "${stubs}" @ONLY)
-        set_source_files_properties("${FLM_BUILTIN_BACKENDS}" PROPERTIES
-            COMPILE_OPTIONS "/FI${FLM_SWAP_STUBS}")
+        # /FI is the force-include of MSVC (and clang-cl); another compiler would take it for
+        # a file name and fail on it, so configure stops here instead.
+        if(MSVC)
+            set_source_files_properties("${FLM_BUILTIN_BACKENDS}" PROPERTIES
+                COMPILE_OPTIONS "/FI${FLM_SWAP_STUBS}")
+        else()
+            message(FATAL_ERROR "test_builtin_backends: the stubs of the engines pending a dev-kit "
+                "swap are force-included with MSVC's /FI, which ${CMAKE_CXX_COMPILER_ID} does not "
+                "take (GCC and Clang spell it -include)")
+        endif()
         list(JOIN FLM_SWAP_PENDING ", " names)
         message(WARNING "test_builtin_backends: pending the dev-kit swap, so not linked: ${names}. "
             "Their families are still registered, with a factory that builds nothing "

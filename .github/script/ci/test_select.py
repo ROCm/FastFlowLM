@@ -634,22 +634,38 @@ class Rules(unittest.TestCase):
     def test_multi_file_cases(self):
         # The rules that look at the other files of a change (no fixture
         # pull request has them): the HRX pin beside the dev-kit CI or an
-        # XRT library, and the engine build CI beside an engine.
+        # XRT library, the engine build CI beside an engine, and the dev-kit
+        # CI's smoke build beside dev-kit source or alone.
         engine = "flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp"
         for files in (["hrx-integration/fetch-hrx-release.sh"],
                       ["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"],
+                      ["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/devkit_stage.py"],
                       ["hrx-integration/fetch-hrx-release.sh", "src/lib/xrt/libxrt_coreutil.so"],
                       ["hrx-integration/fetch-hrx-release.sh", engine],
                       [".github/workflows/devkit-engines.yml", engine],
                       [".github/actions/devkit-build-lib-win/action.yml", engine],
+                      [".github/workflows/devkit-engines.yml"],
+                      [".github/workflows/devkit-engines.yml", ".github/script/ci/changes.py"],
+                      [".github/workflows/devkit-xclbins.yml", "flm-dev-kit/FLM_Xclbin/MM/iron/mm_aie.py"],
+                      [".github/workflows/devkit-xclbins.yml", "src/lib/xrt/libxrt_coreutil.so"],
+                      [".github/script/ci/changes.py", ".github/actions/detect-changes/action.yml"],
                       ["src/lib/xrt/libaiebu.a", "docs/a.md"]):
             with self.subTest(files=files):
                 legacy, ours = both(files)
                 self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh"])
         self.assertEqual(ours["devkit_runtimes"], "hrx")
+        # The code that decides what runs is no dev-kit CI; the CI the dev-kit jobs run is.
         legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/changes.py"])
+        self.assertEqual(ours["devkit_runtimes"], "hrx")
+        legacy, ours = both(["hrx-integration/fetch-hrx-release.sh", ".github/script/ci/devkit_stage.py"])
         self.assertNotEqual(ours["devkit_runtimes"], "hrx")
+        # The dev-kit CI alone is a smoke build; the engine build CI keeps every engine.
+        legacy, ours = both([".github/workflows/devkit-xclbins.yml"])
+        self.assertEqual((legacy["devkit_engines"], ours["devkit_engines"]), ("smoke", "smoke"))
+        legacy, ours = both([".github/workflows/devkit-engines.yml"])
+        self.assertEqual((legacy["devkit_engines"], ours["devkit_engines"]), ("all", "all"))
+        self.assertEqual(both([".github/script/ci/changes.py"])[1]["devkit"], "false")
 
     def test_hipep_smoke(self):
         # changes.gpu_path_hit and gpu_smallest_models decide for both: the smoke model, plus the
@@ -688,6 +704,37 @@ class Rules(unittest.TestCase):
                 full = fams & changes.TWO_DRAFTER_FAMILIES
                 self.assertEqual((ours["families"], ours["one_model_families"]),
                                  (",".join(sorted(full)), ",".join(sorted(fams - full))))
+
+    def test_the_build_and_test_line_rules(self):
+        # changes.py's job-level rules for build-and-test.yml, which no path
+        # rule can say (the dev-kit jobs, Test Windows HIPEP's path, the
+        # models-from-source path): ci_select.py applies the same ones.
+        s = Shared.load()
+        text = (REPO / changes.BUILD_AND_TEST).read_text(encoding="utf-8").replace("\r\n", "\n")
+
+        class FakeGit:
+            merge_base = "base"
+
+            def __init__(self, head):
+                self.head = head
+
+            def show(self, side, path):
+                if path != changes.BUILD_AND_TEST:
+                    return None
+                return text if side == "base" else self.head
+
+        for job in ("test-win-xrt", "test-win-source", "build-lin-extension-xrt", "devkit-engines-check",
+                    "test-win-hipep", "changes", "summary"):
+            head = text.replace(f"\n  {job}:\n", f"\n  {job}:\n    continue-on-error: true\n", 1)
+            git = FakeGit(head)
+            with self.subTest(job=job):
+                legacy = changes.decide([changes.BUILD_AND_TEST], git, s.catalog, s.engines, s.libs)
+                ours = ci_select.decide([changes.BUILD_AND_TEST], s.manifest, git, s.catalog, s.engines, s.libs)
+                legacy.pull_request = ours.pull_request = True
+                a, b = legacy.outputs(), ours.outputs()
+                self.assertEqual({k: (a[k], b[k]) for k in a if a[k] != b[k]}, {})
+                self.assertEqual(a["source"], str(job in ("test-win-source", "build-lin-extension-xrt")).lower())
+                self.assertEqual(a["devkit"], str(job == "devkit-engines-check").lower())
 
     def test_after_swap_uses_the_manifest(self):
         # A push after a swap commit: the files since it are decided by the

@@ -9,13 +9,14 @@ earlier run of it that tested the same content. In shadow: it only says so.
                      --head-ref <branch> --head-repo <owner/name> --run-id <id>
                      [--run-attempt <n>] [--summary <file>] [--github-output]
 
-Build and Test's changes job runs it on every event (its step "Carried
-verdict (shadow)") from main's copy of .github/script/ci (git archive
-origin/main), never the pull request's: a pull request that changes this
-file, devkit_swap.py or changes.py does not judge itself. It reads the
-GitHub API with the job's token (actions: read) and git in the job's clone
-(--repo-root: the merge commit's checkout, blob:none: it reads trees, and
-the few blobs a merge and known_failures.json need).
+Build and Test's carry-verdict job runs it on a pull request's run, beside
+the other jobs and waited for by none, from main's copy of
+.github/script/ci (git archive of origin/main's tree), never the pull
+request's: a pull request that changes this file, devkit_swap.py or
+changes.py does not judge itself. It reads the GitHub API with the job's
+token (actions: read) and git in the job's clone (--repo-root: the merge
+commit's checkout, blob:none: it reads trees, and the few blobs a merge and
+known_failures.json need).
 
 The anchor (find_anchor): the newest run of Build and Test for this pull
 request before this one (a lower run id) that

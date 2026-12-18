@@ -418,8 +418,9 @@ class MergeGroupRun(unittest.TestCase):
         for name in ("changes", "ci-checks"):
             sources += re.findall(r"^\s+BASE: (\$\{\{.*\}\})$", job(self.wf, name), re.M)
             heads += re.findall(r"^\s+HEAD: (\$\{\{.*\}\})$", job(self.wf, name), re.M)
-        self.assertEqual(len(sources), 3)
-        self.assertEqual(len(heads), 3)
+        # detect-changes, the manifest selector and main's build judge, ci-checks.
+        self.assertEqual(len(sources), 4)
+        self.assertEqual(len(heads), 4)
         want = {"pull_request": "b" * 40, "merge_group": "a" * 40, "push": "e" * 40, "push-tag": "",
                 "schedule": "", "workflow_dispatch": ""}
         for event, base in want.items():
@@ -476,6 +477,9 @@ class MergeGroupRun(unittest.TestCase):
                 values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
                 self.assertEqual(values["suites"], want)
                 self.assertEqual(values["hipep"], "false" if want == "asr" else "true")
+                # The models-from-source jobs: changes.py's answer where the
+                # diff decides, every time on the other events.
+                self.assertEqual(values["source"], "false" if want == "asr" else "true")
                 self.assertEqual(values["tier"], "full" if event == "schedule" else "pr")
 
     def test_gated_and_on_every_variant(self):
@@ -1201,6 +1205,9 @@ class WindowsTestScripts(unittest.TestCase):
             "test-win-extension-xrt", "test-win-extension-hrx")
     STEPS = (("clear-workspace", "Clear the workspace"), ("download-test-scripts", "Download test scripts"),
              ("check-test-scripts", "Check the test scripts"))
+    # The runner's work directory, with a separator at its end, that the
+    # Windows checks match an flm's path against.
+    WORK_DIR = "$work = (Split-Path (Split-Path $env:GITHUB_WORKSPACE)) + [IO.Path]::DirectorySeparatorChar"
 
     @classmethod
     def setUpClass(cls):
@@ -1288,12 +1295,26 @@ class WindowsTestScripts(unittest.TestCase):
         # runner's work directory, never one a person started.
         action = read(REPO / ".github/actions/npu-test/action.yml")
         own = action.split("    - name: Clear stale flm processes (Windows)\n", 1)[1].split("\n    - name:", 1)[0]
-        for line in ("$work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)",
+        for line in (self.WORK_DIR,
                      "Get-Process -Name flm -ErrorAction SilentlyContinue |",
                      "Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) }"):
             with self.subTest(line=line):
                 self.assertIn(line, script)
                 self.assertIn(line, own)
+
+    def test_the_work_directory_ends_in_a_separator(self):
+        # StartsWith is a prefix match: the work directory without a
+        # separator at its end would also take a sibling such as _work2.
+        github = REPO / ".github"
+        texts = {p.relative_to(github).as_posix(): read(p)
+                 for p in sorted(github.glob("workflows/*.yml")) + sorted(github.glob("actions/*/action.yml"))}
+        users = {name: text for name, text in texts.items() if "StartsWith($work," in text}
+        self.assertLessEqual({"workflows/build-and-test.yml", "workflows/devkit-bench.yml",
+                              "actions/npu-test/action.yml"}, set(users))
+        for name, text in users.items():
+            with self.subTest(file=name):
+                self.assertEqual({l.strip() for l in text.splitlines() if l.strip().startswith("$work =")},
+                                 {self.WORK_DIR})
 
     def test_the_check_names_a_file_of_each_listed_directory(self):
         sys.path.insert(0, str(REPO / ".github/script"))

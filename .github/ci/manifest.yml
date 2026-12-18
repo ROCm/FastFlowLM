@@ -107,8 +107,8 @@ rules:
   # The manifest selector in shadow: its answer is read by no job yet.
   - {paths: [".github/ci/manifest.yml", ".github/script/ci/ci_select.py", ".github/script/ci/platform_hunks.py",
              ".github/script/ci/fixtures/**"], impact: ci-unit}
-  # The carried verdict in shadow: the changes job runs main's copy, never
-  # the pull request's, and no job reads its answer.
+  # The carried verdict in shadow: Build and Test's carry-verdict job runs
+  # main's copy, never the pull request's, and no job reads its answer.
   - {paths: [".github/script/ci/carry_verdict.py"], impact: ci-unit}
 
   # CI that no Build and Test job runs. A script is named here one by one:
@@ -312,6 +312,9 @@ also:
      add: [hipep]}
   # What the models-from-source and model-extension jobs build or load
   # (SOURCE_BUILD; changes.source_build_headers adds the headers they include).
+  # build-and-test.yml only when a job on their path changed (ci_select.py
+  # applies changes.bat_source_change); not detect-changes, which computes
+  # the output and builds nothing of theirs.
   - {paths: ["src/detail/**", "src/test/{model_extension_gemma4e,model_extension_consumer}/**", "src/schemas/**",
              "src/cmake/{FastFlowLMModelExtension*,FlmAudioCodecs.cmake,FlmImageCodecs.cmake}",
              "src/{CMakeLists.txt,CMakePresets.json}", "src/include/models/gemma4e/**",
@@ -320,8 +323,8 @@ also:
              "src/common/AutoEmbeddingModel/model_extension*", "src/src/main.cpp",
              "src/include/{program_args,utils/vm_args}.hpp",
              "src/lib/{xrt,hrx}/{,lib}{q4_npu_eXpress,mha,aiebu,aiebu_static}.{so,dll,lib,a}", "third_party/**",
-             ".github/workflows/{build-and-test,lin-build,win-build,model-extension-build}.yml",
-             ".github/actions/{lin-build,win-build,win-msi,npu-test,detect-changes}/**",
+             ".github/workflows/{lin-build,win-build,model-extension-build}.yml",
+             ".github/actions/{lin-build,win-build,win-msi,npu-test}/**",
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [source]}
   # Speech-only code: the whole ASR set (ASR_ONLY); the shared server
   # files whose changed lines are read for audio wording (ASR_SHARED).
@@ -334,13 +337,16 @@ also:
              ".github/script/npu_test/suites/{asr,whisper}*.py", ".github/script/npu_test/assets/asr_eval/**"],
      add: [asr-full]}
   - {paths: ["src/server/{rest_handler,server,server_routes}.cpp"], add: [asr-lines]}
-  # The CI that decides and runs the dev-kit jobs: every dev-kit area
-  # (DEVKIT_CI); the part of it that builds the engines (ENGINE_BUILD_CI).
-  # build-and-test.yml only when its dev-kit view changed (ci_select.py
+  # The CI the dev-kit jobs run: every dev-kit area, a smoke build without
+  # dev-kit source (DEVKIT_CI, devkit_smoke); not the code that only decides
+  # what runs (DECIDERS: changes.py, reuse_main.py, the detect-changes
+  # action); the part of it that builds the engines (ENGINE_BUILD_CI).
+  # build-and-test.yml only when one of its dev-kit jobs changed (ci_select.py
   # calls changes.bat_devkit_change; a path rule cannot say which job).
   - {paths: [".github/workflows/build-and-test.yml", ".github/workflows/devkit-*.yml",
-             ".github/actions/{detect-changes,devkit*}/**", ".github/script/ci/**"],
-     unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**"], add: [devkit-ci]}
+             ".github/actions/devkit*/**", ".github/script/ci/**"],
+     unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**",
+              ".github/script/ci/{changes,reuse_main}.py"], add: [devkit-ci]}
   - {paths: [".github/workflows/devkit-engines.yml", ".github/actions/devkit-build-lib-*/**",
              ".github/script/ci/{devkit_symbol_clash.py,devkit_engine_shards.py,devkit_engine_seconds.json}",
              ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [engine-build-ci]}
@@ -477,9 +483,10 @@ switches:
     note: "any whole number 1-16 (devkit_engine_shards.py MAX_SHARDS_LIMIT); unset: ENGINE_SHARDS"
     owner: zaneni6
   # A pull request no package is built from tests main's packages (changes
-  # build: false; build-and-test.yml "Find main's packages"); "off" builds
-  # its own, as before. Merged on 2026-12-15 with the variable off; turned
-  # on with the canary #1432 (passed: run 49448963274).
+  # build: false, as main's copy judges it; build-and-test.yml "Judge the
+  # build from main's copy" and "Find main's packages"); "off" builds its
+  # own, as before, and judges nothing. Merged on 2026-12-15 with the
+  # variable off; turned on with the canary #1432 (passed: run 49448963274).
   CI_REUSE_MAIN_PACKAGES:
     values: ["off", "on"]
     default: "off"
@@ -488,7 +495,7 @@ switches:
     observe_until: "2026-12-29"
     delete_by: "2027-01-12"
     owner: zaneni6
-  # The carried verdict's shadow run in Build and Test's changes job
+  # The carried verdict's shadow run in Build and Test's carry-verdict job
   # (carry_verdict.py: would a pull request's run carry an earlier run's
   # verdict). "off" skips it; the "on" mode, which skips what a carried run
   # need not test again, is a later change, made on the shadow data.

@@ -4,7 +4,7 @@
 """Splits the dev kit's engine build (devkit-engines.yml) into shards, and
 puts the shards' libraries back together.
 
-    devkit_engine_shards.py plan --engines all|<csv> [--runtimes xrt,hrx]
+    devkit_engine_shards.py plan --engines all|smoke|<csv> [--runtimes xrt,hrx]
                                  [--max-shards N] [--github-output]
     devkit_engine_shards.py assemble --key <os>-<runtime> --plan <json> --dir <dir> --out <dir>
 
@@ -13,16 +13,25 @@ engines it builds after the shared priority units (build.sh's and
 build.ps1's priority list, PRIORITY here): --engines "all" is every
 detail/<name> with that OS's build file (a Makefile on Linux, as build.sh
 looks for, a CMakeLists.txt on Windows, as build.ps1 does), a list is that
-list. Their estimated seconds (devkit_engine_seconds.json, measured; an
-engine not listed there counts as the median of the listed ones) give the
-number of shards: one per PER_SHARD_SECONDS of engine build, at most
---max-shards and at most one per engine. A build of one shard is today's
-single job: it gets --engines as given and uploads devkit-libs-<key>
-itself, and nothing is assembled. More shards each build the priority units
-and their share of the engines, split by LPT (longest first, each onto the
-least loaded shard; ties by name and by shard number, so the plan is the
-same every time), and upload devkit-engine-shard-<key>-<n>; the assemble
-job of that build then merges them into devkit-libs-<key>.
+list. "smoke" (smoke_engines) is, of those "all" gives, the engines
+devkit_engine_seconds.json measures fastest for that build, ties by name,
+never a shared unit engines.json lists: one for an XRT build, two for an
+HRX build (SMOKE_SHARDS), each its own shard (at most --max-shards). Build
+and Test asks for it when only the dev-kit CI changed (changes.py
+devkit_engines): on each OS one build is a single job and the other is
+split into shards and assembled, the two shapes a pull request's own build
+takes (an engines closure's, and every engine's or the HRX pin's). The
+estimated seconds of any other build's engines (devkit_engine_seconds.json,
+measured; an engine not listed there counts as the median of the listed
+ones) give its number of shards: one per PER_SHARD_SECONDS of engine
+build, at most --max-shards and at most one per engine. A build of one
+shard is today's single job: it gets --engines as given ("smoke" as the
+engines it picked) and uploads devkit-libs-<key> itself, and nothing is
+assembled. More shards each build the priority units and their share of
+the engines, split by LPT (longest first, each onto the least loaded shard;
+ties by name and by shard number, so the plan is the same every time), and
+upload devkit-engine-shard-<key>-<n>; the assemble job of that build then
+merges them into devkit-libs-<key>.
 
 Prints the plan as JSON, and with --github-output appends to $GITHUB_OUTPUT:
 lin-xrt=, lin-hrx=, win= (strategy.matrix objects, {"include": [{name,
@@ -35,9 +44,10 @@ assembled. The step summary gets the estimate of each build, single and
 sharded.
 
 --max-shards: the repository variable CI_ENGINE_SHARDS when set, else
-ENGINE_SHARDS (a tuning knob, here so that a change to it builds every
-engine in shards on its own pull request: changes.py ENGINE_BUILD_CI). 1
-builds every runtime in one job, as before the shards.
+ENGINE_SHARDS (a tuning knob, here so that a change to it runs the dev-kit
+builds on its own pull request: every engine in shards, alone or beside
+engine source, changes.py ENGINE_BUILD_CI). 1 builds every
+runtime in one job, as before the shards, the smoke build's too.
 
 assemble: checks that <dir>/devkit-engine-shard-<key>-<n>/ (as
 download-artifact lays them out) holds, for every shard n of <key>'s plan,
@@ -82,8 +92,10 @@ BUILD_FILE = {"lin": "Makefile", "win": "CMakeLists.txt"}
 # to 3 min) stays one job; every engine (14-24 min of engines) gets 4 to 6.
 PER_SHARD_SECONDS = 240
 # The most shards each engine build (lin-xrt, lin-hrx, win-xrt, win-hrx) is
-# split into: a tuning knob. A change to it (this file is ENGINE_BUILD_CI)
-# builds every engine on its pull request, so the pull request runs it.
+# split into: a tuning knob. A change to it builds every engine in this
+# many shards on its own pull request (this file is ENGINE_BUILD_CI, which
+# builds every engine, alone or beside engine source); the split is also
+# tested here (test_devkit_engine_shards.py) and run by the nightly.
 ENGINE_SHARDS = 6
 # The repository variable CI_ENGINE_SHARDS overrides ENGINE_SHARDS without a
 # pull request (rollback value 1): a D7 switch, whose dates are in
@@ -93,6 +105,17 @@ MAX_SHARDS_LIMIT = 16
 ENGINES_RX = re.compile(r"^[A-Za-z0-9_, ]+$")
 ARTIFACT = "devkit-libs-{key}"
 SHARD_ARTIFACT = "devkit-engine-shard-{key}-{n}"
+# --engines for the smoke build (smoke_engines), and per runtime how many
+# engines it builds, each its own shard. On each OS the XRT build is one
+# job, as an engines closure builds, and the HRX build two shards and their
+# assembly, as every engine and the HRX pin build (its shard 2 takes the
+# restore-only caches: the HRX release, and on Windows the build
+# dependencies). A change that breaks either shape fails its own pull
+# request; with all four split, the single job would run nowhere before
+# merge.
+SMOKE = "smoke"
+SMOKE_SHARDS = {"xrt": 1, "hrx": 2}
+ENGINES_JSON = f"{DLL}/engines.json"
 
 
 class ShardError(Exception):
@@ -110,15 +133,44 @@ def detail_units(repo: Path, os_name: str) -> list[str]:
     return sorted(p.name for p in root.iterdir() if (p / BUILD_FILE[os_name]).is_file())
 
 
-def engines_for(engines: str, repo: Path, os_name: str) -> list[str]:
+def shared_units(repo: Path) -> set:
+    """The shared units engines.json lists ("shared": libraries the engines
+    link, no engine of their own); empty when it cannot be read."""
+    try:
+        shared = json.loads((repo / ENGINES_JSON).read_text(encoding="utf-8")).get("shared")
+    except (OSError, ValueError, AttributeError):
+        return set()
+    return {s for s in shared if isinstance(s, str)} if isinstance(shared, list) else set()
+
+
+def smoke_engines(candidates: list, secs: dict, count: int) -> list[str]:
+    """The engines of a smoke build, sorted: of candidates, the count with
+    the fewest measured seconds (secs: unit_seconds of the build, an engine
+    it does not list counting as the median), ties by name. Chosen from the
+    timings, not named, so they follow the engines as they come and go."""
+    default = secs.get(None, 0.0)
+    return sorted(sorted(candidates, key=lambda n: (secs.get(n, default), n))[:count])
+
+
+def engines_for(engines: str, repo: Path, os_name: str, secs: Optional[dict] = None,
+                smoke_count: int = 1) -> list[str]:
     """The engines (after the priority units) a build of engines builds on
-    os_name, sorted; ShardError as build.sh and build.ps1 reject a name."""
+    os_name, sorted: every one for "all", the smoke_count fastest for
+    "smoke" (smoke_engines; secs: unit_seconds of the build), else the list;
+    ShardError as build.sh and build.ps1 reject a name."""
     if not ENGINES_RX.match(engines or ""):
-        raise ShardError("engines must be detail/ directory names separated by commas, or all")
+        raise ShardError("engines must be detail/ directory names separated by commas, all or smoke")
     units = detail_units(repo, os_name)
     names = split_names(engines)
     if not names or names == ["all"]:
         return [u for u in units if u not in PRIORITY]
+    if names == [SMOKE]:
+        shared = shared_units(repo)
+        candidates = [u for u in units if u not in PRIORITY and u not in shared]
+        if len(candidates) < smoke_count:
+            raise ShardError(f"{DLL}/detail has {len(candidates)} engines with a {BUILD_FILE[os_name]}: "
+                             f"a smoke build needs {smoke_count}")
+        return smoke_engines(candidates, secs or {}, smoke_count)
     for name in names:
         if name not in units:
             raise ShardError(f"engines names {name}, but {DLL}/detail/{name}/{BUILD_FILE[os_name]} does not exist")
@@ -158,17 +210,22 @@ def shard_count(total: float, engines: int, max_shards: int) -> int:
 
 
 def plan_key(key: str, engines: str, max_shards: int, seconds: dict, repo: Path) -> dict:
-    os_name = key.split("-")[0]
-    names = engines_for(engines, repo, os_name)
+    """One build's plan: engines, the input its single job gets (the smoke
+    build's engines for "smoke"), and its shards and estimate."""
+    os_name, runtime = key.split("-")
     secs = unit_seconds(seconds, key)
+    smoke = split_names(engines) == [SMOKE]
+    names = engines_for(engines, repo, os_name, secs, SMOKE_SHARDS[runtime])
     weights = {n: secs.get(n, secs[None]) for n in names}
     total = sum(weights.values())
-    count = shard_count(total, len(names), max_shards)
+    # The smoke build: each engine its own shard, whatever it weighs.
+    count = min(len(names), max_shards) if smoke else shard_count(total, len(names), max_shards)
     shards = lpt(weights, count) if count > 1 else [names]
     fixed = seconds[key].get("setup", 0) + seconds[key].get("tail", 0) \
         + sum(secs.get(u, secs[None]) for u in PRIORITY)
     loads = [sum(weights[n] for n in s) for s in shards]
-    return {"engines": engines, "shards": shards,
+    asked = ",".join(names) if smoke else engines
+    return {"engines": asked, "shards": shards,
             "estimate": {"single": round(fixed + total), "sharded": round(fixed + max(loads, default=0)),
                          "runner": round(fixed * count + total)}}
 
@@ -194,9 +251,10 @@ def plan(engines: str, runtimes: str, max_shards: int, repo: Path = REPO_ROOT,
 
 
 def entries(key: str, planned: Optional[dict], engines: str) -> list[dict]:
-    """key's build job entries: one per shard, or the single job's."""
+    """key's build job entries: one per shard, or the single job's (the
+    engines the plan gives it, engines as asked when key is not built)."""
     if not planned or len(planned["shards"]) == 1:
-        return [{"name": key, "shard": "", "engines": engines}]
+        return [{"name": key, "shard": "", "engines": planned["engines"] if planned else engines}]
     count = len(planned["shards"])
     return [{"name": f"{key} (shard {n} of {count})", "shard": str(n), "engines": ",".join(names)}
             for n, names in enumerate(planned["shards"], 1)]

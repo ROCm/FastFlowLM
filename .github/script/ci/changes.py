@@ -76,8 +76,10 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              their tests can see the change (SOURCE_BUILD and the src/include
              headers source_build_headers finds): the Gemma4e engine compiled
              from src/detail, the Gemma4-open bundle and what builds or loads
-             them. Anything else is in the prebuilt-engine packages the other
-             test jobs test. True when the changed files are unknown or none
+             them; build-and-test.yml only when a job on their path changed
+             (bat_source_change). Anything else is in the prebuilt-engine
+             packages the other test jobs test. True when the changed files
+             are unknown or none
   new_models comma-separated NPU catalog entries (model ids) the change adds,
              or whose weights it points at another package (name or url):
              entries no runner has yet. The test jobs download them whatever
@@ -114,10 +116,16 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              aiebu_static.lib, any library its engines' -L order can pick
              up, except the libraries the engines.json units build: those
              are the dev kit's output, which a swap commits), hrx-integration/ (the HRX engine builds fetch the pinned
-             package with it), or the CI that runs the dev-kit jobs
-             (including .github/workflows/devkit-*.yml and
-             .github/actions/devkit-*, except devkit-aie-image.yml and the
-             bench CI, BENCH_CI);
+             package with it), or the CI the dev-kit jobs run (DEVKIT_CI:
+             .github/workflows/devkit-*.yml, .github/actions/devkit-*, the
+             script/ci files and build-and-test.yml's dev-kit jobs, except
+             devkit-aie-image.yml and the bench CI, BENCH_CI), which gets a
+             smoke build when no dev-kit source changed (devkit_engines).
+             The code that only decides what runs or reports on it selects
+             none by itself (DECIDERS: this file, the detect-changes action
+             and the resolver of main's packages; the manifest selector, the
+             carried verdict and the CI unit tests are
+             OUTSIDE_BUILD_AND_TEST, the npu_test harness no dev-kit CI);
              documentation under
              flm-dev-kit/ counts as nothing, as for the product. Nothing in
              the product consumes flm-dev-kit/ yet, so those paths select no
@@ -155,8 +163,10 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              (src/xclbins/<folder>/<slot>), which devkit-xclbins
              rebuilds from its sources to compare (devkit_xclbin_plan.py);
              every area when the changed files are unknown, a changed dev-kit file
-             is in none of them, or the dev-kit CI changed. A kernel host
-             program or route viewer (XCLBIN_NO_BITSTREAM) selects none
+             is in none of them, or the dev-kit CI changed (DEVKIT_CI, a
+             smoke build when no dev-kit source changed: devkit_engines). A
+             kernel host program or route viewer (XCLBIN_NO_BITSTREAM)
+             selects none
   devkit_families
              comma-separated catalog families whose dev-kit engines the change
              rebuilds from changed source, whose libraries are staged into
@@ -173,7 +183,8 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              (DEVKIT_DLL_NO_BUILD) give none; an
              engines.json change gives the engines whose entry changed (a
              new engine's). The dev-kit CI gives none: it runs the dev-kit
-             builds (every area) to exercise them, but stages nothing, as
+             builds (every area, a smoke build without dev-kit source:
+             devkit_engines) to exercise them, but stages nothing, as
              no source changed (a swap of every binary for a CI change
              would be noise, and no verified swap can come with a change
              to the CI that checks it). Empty when no dev-kit engine is
@@ -191,15 +202,28 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              stages (every engine serving one of devkit_families, as
              devkit_overlay.units_to_overlay picks them) and the changed
              engines and every engine that uses them (engines.json "uses";
-             an engine serving no family is built, not staged). "all" when
+             an engine serving no family is built, not staged). "smoke"
+             when the dev-kit CI alone, bar the engine build CI, selected the
+             dll area (devkit_smoke):
+             devkit_engine_shards.py builds the engines
+             devkit_engine_seconds.json measures fastest, on each OS the
+             XRT build as one job of one engine and the HRX build as two
+             shards of one engine each and their assembly. Those are the
+             two shapes a pull request's own build takes, so a CI change
+             runs the plan, the build actions and their checks, the shard
+             artifacts, the assemble job and the uploads without building
+             every engine. What only a build of every engine shows (an
+             engine the change breaks) shows on the nightly, which builds
+             every engine and kernel whatever changed
+             (devkit-engines-main, devkit-xclbins-main). "all" when
              devkit_families holds every engine's families (shared code, a
              library the engines link, the HRX pin, an unknown change) or
-             is empty while the dll area is selected (the dev-kit CI, which
-             builds everything to exercise it; files that build into no
-             engine library; an engine serving no family on its own), so a
-             partial build always comes with staging, and every engine it
-             does not build ships from src/lib; also when the engine build
-             CI itself changed (ENGINE_BUILD_CI: devkit-engines.yml, the
+             is empty while dev-kit source selected the dll area (files
+             that build into no engine library; an engine serving no
+             family on its own), so a partial build always comes with
+             staging, and every engine it does not build ships from
+             src/lib; also when the engine build CI changed, alone or beside
+             dev-kit engine source (ENGINE_BUILD_CI: devkit-engines.yml, the
              devkit-build-lib-* actions, devkit_symbol_clash.py, the shard
              planner devkit_engine_shards.py and its timings, the Windows
              dependencies: setup_windows_deps.ps1, windows-deps/). Empty
@@ -317,8 +341,14 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              Test may test the ones a main run built (its "Find main's
              packages" step, which also checks what main changed since; not
              named here, so this file's build closure does not take that
-             script in). True for unknown or no
-             changed files and for every other event
+             script in). Build and Test acts on main's copy's answer, never
+             the pull request's (--build-judge, its step "Judge the build
+             from main's copy"): there the code that decides the reuse
+             (DECIDERS) is no build input, and build-and-test.yml one only
+             when a job that builds a package changed (bat_build_change).
+             This copy's own answer, which counts both as build inputs
+             whatever changed, stands in while main has no --build-judge.
+             True for unknown or no changed files and for every other event
   api_modules
              comma-separated API test modules the change adds or edits: the
              src/test/openai_api_test/test_*.py module names, and
@@ -492,44 +522,78 @@ DEVKIT_ONLY = (
                 r"|^\.github/workflows/devkit-aie-image\.yml$"), set()),
 )
 
-# The CI that decides and runs the dev-kit jobs: a change to it runs every
-# dev-kit area, so it is exercised before it merges, but stages nothing into
-# the product builds (devkit_families, devkit_stage). DEVKIT_ONLY's workflow
-# is not part of it. build-and-test.yml counts only when its dev-kit view
-# changed (bat_devkit_change, below).
+# The CI the dev-kit jobs run: their workflows and actions (bar the bench's,
+# BENCH_CI, and the kernel build image's, DEVKIT_ONLY), the script/ci files
+# (a script a dev-kit job starts to run needs no entry), and build-and-test.yml
+# only when one of its dev-kit jobs changed (bat_devkit_change, below). A
+# change to it runs every dev-kit area, so it is exercised before it merges,
+# but stages nothing into the product builds (devkit_families, devkit_stage).
+# Without dev-kit source beside it that is a smoke build (devkit_smoke):
+# devkit-engines builds the fastest engines (devkit_engines "smoke"), on
+# each OS the XRT build as one job and the HRX build as two shards and
+# their assembly, and devkit-xclbins the canary kernels
+# (devkit_xclbin_plan.py). That is enough for a CI change, which can break
+# the wiring (a plan, a build action, a check, a shard's upload or its
+# assembly, the jobs' conditions and inputs): a single job and a build
+# split into shards both run, the two shapes a pull request's own build
+# takes (an engines closure; every engine, the HRX pin). What only a whole
+# build shows (an engine the change breaks) shows on the nightly, which
+# builds every engine and kernel whatever changed (devkit-engines-main,
+# devkit-xclbins-main); dev-kit source keeps the builds it had
+# (devkit_engines).
+#
+# The code that only decides what a run tests, or reports on it, is no part
+# of it, so it selects no dev-kit area by itself (DECIDERS): no dev-kit job
+# runs this file (devkit_xclbin_plan.py, devkit_stage.py and devkit_overlay.py
+# import its tables and helpers, which their unit tests cover), the
+# detect-changes action that runs it, or the resolver of main's packages
+# (build-and-test.yml "Find main's packages"; not named in full here, so no
+# closure takes it in). The rest of that code is OUTSIDE_BUILD_AND_TEST (the
+# manifest selector, the carried verdict, the CI unit tests) or not CI the
+# dev-kit jobs run (the npu_test harness), and build-and-test.yml's changes
+# and summary jobs are outside its dev-kit view.
+DECIDERS = re.compile(r"^\.github/(script/ci/(changes|reuse_main)\.py$|actions/detect-changes/)")
 DEVKIT_CI = re.compile(
     r"^\.github/(workflows/(build-and-test|devkit-(?!bench)[^/]+)\.yml$"
-    r"|actions/(detect-changes|devkit(?!-bench)[^/]*)/|script/ci/)")
+    r"|actions/devkit(?!-bench)[^/]*/|script/ci/(?!(changes|reuse_main)\.py$))")
 
 # The part of DEVKIT_CI that builds and checks the engines themselves: with
-# it changed, a pull request builds every engine (devkit_engines), not only
-# the ones it stages. The Windows dependencies every Windows engine compiles
-# and links against (setup_windows_deps.ps1 and windows-deps/, which
-# devkit-build-lib-win lays out) count too, and so does the shard planner
-# (devkit_engine_shards.py and its devkit_engine_seconds.json), which splits
-# an every-engine build and reassembles it. The rest (changes.py's own
-# tables, the other dev-kit jobs) does not change how an engine builds.
+# it changed, alone or beside dev-kit engine source, a pull request builds
+# every engine (devkit_engines), not only the ones it stages or the smoke
+# build the rest of DEVKIT_CI gets: its flags reach every engine and its
+# shards and their assembly only show with many engines. The Windows dependencies
+# every Windows engine compiles and links against (setup_windows_deps.ps1
+# and windows-deps/, which devkit-build-lib-win lays out) count too, and so
+# does the shard planner (devkit_engine_shards.py and its
+# devkit_engine_seconds.json), which splits an every-engine build and
+# reassembles it. The rest (the other dev-kit jobs) does not change how an
+# engine builds.
 ENGINE_BUILD_CI = re.compile(
     r"^\.github/(workflows/devkit-engines\.yml$|actions/devkit-build-lib-[^/]+/"
     r"|script/ci/(devkit_symbol_clash\.py|devkit_engine_shards\.py|devkit_engine_seconds\.json"
     r"|setup_windows_deps\.ps1)$|windows-deps/)")
 
 # build-and-test.yml is DEVKIT_CI as a file, but most of it (the product
-# builds, the NPU test jobs, the bench) is not what the dev-kit jobs run: a
-# change there would build every engine, xclbin canary and converter (about
-# 2.5 runner-hours) and exercise nothing it changed, since dev-kit CI stages
-# nothing into the product jobs. So when both sides can be read, it counts as
-# dev-kit CI only when its dev-kit view (devkit_bat_view) differs between
-# them: the lines outside jobs: (the triggers, env, concurrency, permissions)
-# and, job by job, the lines of the jobs DEVKIT_BAT_JOBS names (the dev-kit
-# jobs, changes, which decides them, and summary, which judges them), each
-# without comment or blank lines. Comparing views job by job, not aligning
-# the two files line by line, also counts a block moved into or out of a
-# dev-kit job however long it is. It fails closed (dev-kit CI) when a job key
-# is not a plain `  name:` line, or when a dev-kit job uses a YAML alias,
-# whose anchor may sit in another job.
+# builds, the NPU test jobs, the bench, changes, which decides what runs, and
+# summary, which reports on it) is not what the dev-kit jobs run: a change
+# there would build the dev kit and exercise nothing it changed, since
+# dev-kit CI stages nothing into the product jobs. So when both sides can be
+# read, it counts as dev-kit CI only when its dev-kit view (devkit_bat_view)
+# differs between them: job by job, the lines of the jobs DEVKIT_BAT_JOBS
+# names (the dev-kit jobs, bar the bench's, which BENCH_CI leaves to engine
+# and kernel source), each without comment or blank lines. Not the lines
+# outside jobs: (the triggers, env, concurrency, permissions): the dev-kit
+# jobs set their own permissions and read none of the env, and the inputs
+# they read (release, devkit-full-refresh) only a release or a dispatch
+# sets, which a pull request's build would not exercise either. Nor changes,
+# whose outputs they read: WorkflowWiring in test_changes.py checks that
+# every output a job reads is one the job it needs sets. Comparing views job
+# by job, not aligning the two files line by line, also counts a block moved
+# into or out of a dev-kit job however long it is. It fails closed (dev-kit
+# CI) when a job key is not a plain `  name:` line, or when a dev-kit job
+# uses a YAML alias, whose anchor may sit in another job.
 BUILD_AND_TEST = ".github/workflows/build-and-test.yml"
-DEVKIT_BAT_JOBS = re.compile(r"^(devkit-[A-Za-z0-9_-]+|changes|summary)$")
+DEVKIT_BAT_JOBS = re.compile(r"^devkit-(?!bench)[A-Za-z0-9_-]+$")
 WORKFLOW_JOB_KEY = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(#.*)?$")
 # A YAML alias (`- *name`, `key: *name`, `[*name]`), not a glob such as src/*.py.
 YAML_ALIAS = re.compile(r"(?:^|[\s\[{,:-])\*[A-Za-z0-9_-]+")
@@ -565,30 +629,27 @@ def workflow_job_of_lines(text: str) -> list:
 
 
 def devkit_bat_view(text: str) -> dict:
-    """build-and-test.yml as the dev-kit jobs see it: None -> the lines
-    outside jobs:, and each DEVKIT_BAT_JOBS job -> its lines, every one
-    rstripped, comment and blank lines left out. A `#` line inside a `run: |`
-    block counts as a comment too; in the dev-kit jobs and summary those are
-    all shell comments. UnknownWorkflowShape as workflow_job_of_lines, and
-    when a dev-kit job uses a YAML alias."""
+    """build-and-test.yml as the dev-kit jobs see it: each DEVKIT_BAT_JOBS
+    job -> its lines, every one rstripped, comment and blank lines left out.
+    A `#` line inside a `run: |` block counts as a comment too; in the
+    dev-kit jobs those are all shell comments. UnknownWorkflowShape as
+    workflow_job_of_lines, and when a dev-kit job uses a YAML alias."""
     view: dict = {}
     for line, job in zip(text.splitlines(), workflow_job_of_lines(text)):
         stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not stripped or stripped.startswith("#") or job is None or not DEVKIT_BAT_JOBS.match(job):
             continue
-        if job is not None and not DEVKIT_BAT_JOBS.match(job):
-            continue
-        if job is not None and YAML_ALIAS.search(line):
+        if YAML_ALIAS.search(line):
             raise UnknownWorkflowShape(f"job {job} uses a YAML alias, whose anchor may be in another job")
         view.setdefault(job, []).append(line.rstrip())
     return view
 
 
 def bat_devkit_change(git) -> Optional[str]:
-    """Why a change to build-and-test.yml is dev-kit CI, or None when its
-    dev-kit view (devkit_bat_view) is the same on both sides. Fails closed:
-    without git or either side of the file, or with a workflow whose jobs
-    cannot be told apart, it is dev-kit CI."""
+    """Why a change to build-and-test.yml is dev-kit CI (a dev-kit job
+    changed), or None when its dev-kit view (devkit_bat_view) is the same on
+    both sides. Fails closed: without git or either side of the file, or
+    with a workflow whose jobs cannot be told apart, it is dev-kit CI."""
     base = git.show("base", BUILD_AND_TEST) if git else None
     head = git.show("head", BUILD_AND_TEST) if git else None
     if base is None or head is None:
@@ -597,9 +658,7 @@ def bat_devkit_change(git) -> Optional[str]:
         b_view, h_view = devkit_bat_view(base), devkit_bat_view(head)
     except UnknownWorkflowShape as e:
         return str(e)
-    if b_view.get(None) != h_view.get(None):
-        return "a line outside the jobs changed"
-    for job in sorted(k for k in set(b_view) | set(h_view) if k is not None):
+    for job in sorted(set(b_view) | set(h_view)):
         if b_view.get(job) != h_view.get(job):
             return f"job {job} changed"
     return None
@@ -657,17 +716,17 @@ def step_anchors(text: str) -> dict:
     return out
 
 
-def hipep_bat_view(text: str) -> dict:
-    """build-and-test.yml as Test Windows HIPEP sees it: None -> the lines
-    outside jobs:, and each HIPEP_BAT_JOBS job -> its lines, a `- *name` step
-    alias replaced by the step its name last anchored above it (as YAML binds
-    it), every line rstripped, comment and blank lines left out.
+def jobs_view(text: str, jobs) -> dict:
+    """build-and-test.yml as some of its jobs see it: None -> the lines
+    outside jobs:, and each of jobs -> its lines, a `- *name` step alias
+    replaced by the step its name last anchored above it (as YAML binds it),
+    every line rstripped, comment and blank lines left out.
     UnknownWorkflowShape as workflow_job_of_lines, and when one of those jobs
     uses any other alias or one no anchor above it defines."""
     anchors = step_anchors(text)
     view: dict = {}
     for i, (line, job) in enumerate(zip(text.splitlines(), workflow_job_of_lines(text))):
-        if job is not None and job not in HIPEP_BAT_JOBS:
+        if job is not None and job not in jobs:
             continue
         expanded = [line]
         if job is not None:
@@ -684,6 +743,23 @@ def hipep_bat_view(text: str) -> dict:
     return view
 
 
+def hipep_bat_view(text: str) -> dict:
+    """build-and-test.yml as Test Windows HIPEP sees it: jobs_view of
+    HIPEP_BAT_JOBS."""
+    return jobs_view(text, HIPEP_BAT_JOBS)
+
+
+def views_change(b_view: dict, h_view: dict) -> Optional[str]:
+    """What differs between two jobs_view views (the first job, by name), or
+    None."""
+    if b_view.get(None) != h_view.get(None):
+        return "a line outside the jobs changed"
+    for job in sorted(k for k in set(b_view) | set(h_view) if k is not None):
+        if b_view.get(job) != h_view.get(job):
+            return f"job {job} changed"
+    return None
+
+
 def bat_hipep_change(git) -> Optional[str]:
     """Why a change to build-and-test.yml reaches Test Windows HIPEP, or None
     when its HIPEP view (hipep_bat_view) is the same on both sides. Fails
@@ -697,12 +773,110 @@ def bat_hipep_change(git) -> Optional[str]:
         b_view, h_view = hipep_bat_view(base), hipep_bat_view(head)
     except UnknownWorkflowShape as e:
         return str(e)
-    if b_view.get(None) != h_view.get(None):
-        return "a line outside the jobs changed"
-    for job in sorted(k for k in set(b_view) | set(h_view) if k is not None):
-        if b_view.get(job) != h_view.get(job):
-            return f"job {job} changed"
-    return None
+    return views_change(b_view, h_view)
+
+
+# The jobs of build-and-test.yml on the models-from-source and
+# model-extension path (source): those whose lines read detect-changes'
+# source output (SOURCE_OUTPUT: the source and extension builds and tests,
+# and npu-approve, which asks approval for them), and the jobs they need:
+# the portable builds the extension bundles build against, devkit-stage,
+# which stages into the source builds, and npu-gate. Not changes, which only
+# passes the output on (WorkflowWiring in test_changes.py checks that every
+# output a job reads is one changes sets). Read from the workflow, so a new
+# source job needs no entry here. A change only elsewhere in the workflow
+# (a product test job, summary, a comment) runs no source job
+# (bat_source_change).
+SOURCE_OUTPUT = re.compile(r"\bneeds\.changes\.outputs\.source\b")
+JOB_NEEDS = re.compile(r"^    needs:[ \t]*([^#]*?)[ \t]*(#.*)?$")
+
+
+def workflow_jobs(text: str) -> dict:
+    """Each job of a workflow -> its lines (UnknownWorkflowShape as
+    workflow_job_of_lines)."""
+    out: dict = {}
+    for line, job in zip(text.splitlines(), workflow_job_of_lines(text)):
+        if job is not None:
+            out.setdefault(job, []).append(line)
+    return out
+
+
+def job_needs(lines: list) -> set:
+    """The jobs a job's `needs:` names: one, a flow list or a block list."""
+    for i, line in enumerate(lines):
+        m = JOB_NEEDS.match(line)
+        if not m:
+            continue
+        names = set(re.findall(r"[A-Za-z0-9_-]+", m.group(1)))
+        if not names:
+            for nxt in lines[i + 1:]:
+                if not re.match(r"^      - ", nxt):
+                    break
+                names.add(nxt.split("- ", 1)[1].split("#", 1)[0].strip())
+        return names
+    return set()
+
+
+def source_bat_jobs(text: str) -> set:
+    """The jobs on the models-from-source path in a workflow (see above)."""
+    jobs = workflow_jobs(text)
+    readers = {job for job, lines in jobs.items()
+               if any(SOURCE_OUTPUT.search(l) and not l.strip().startswith("#") for l in lines)}
+    out = set(readers)
+    for job in readers:
+        out |= job_needs(jobs[job])
+    return out - {"changes"}
+
+
+def bat_source_change(git) -> Optional[str]:
+    """Why a change to build-and-test.yml reaches the models-from-source and
+    model-extension jobs, or None when its view of the jobs on their path
+    (source_bat_jobs of either side, jobs_view) is the same on both sides.
+    Fails closed as bat_hipep_change, and when no job of either side reads
+    the source output. ci_select.py calls it too."""
+    base = git.show("base", BUILD_AND_TEST) if git else None
+    head = git.show("head", BUILD_AND_TEST) if git else None
+    if base is None or head is None:
+        return "the changed lines cannot be read"
+    try:
+        jobs = source_bat_jobs(base) | source_bat_jobs(head)
+        if not jobs:
+            return "no job reads the source output"
+        b_view, h_view = jobs_view(base, jobs), jobs_view(head, jobs)
+    except UnknownWorkflowShape as e:
+        return str(e)
+    return views_change(b_view, h_view)
+
+
+def build_bat_jobs(text: str) -> set:
+    """The jobs of a workflow that build a package the test jobs install, or
+    against one: those that call one of PACKAGE_WORKFLOWS (their with: is
+    what they pass to the build). Read from the workflow, so a new build job
+    needs no entry here."""
+    return {job for job, lines in workflow_jobs(text).items()
+            if PACKAGE_BUILD_JOB.search("\n".join(lines))}
+
+
+def bat_build_change(git) -> Optional[str]:
+    """Why a change to build-and-test.yml changes a package build, or None
+    when the jobs that build one (build_bat_jobs of either side) and the
+    lines outside the jobs, which they read too (the permissions the
+    Windows builds take, the release input), are the same on both sides
+    (jobs_view). A test job, changes, which decides what runs, and summary
+    build nothing a test job installs. Fails closed as bat_hipep_change, and
+    when no job of either side builds a package."""
+    base = git.show("base", BUILD_AND_TEST) if git else None
+    head = git.show("head", BUILD_AND_TEST) if git else None
+    if base is None or head is None:
+        return "the changed lines cannot be read"
+    try:
+        jobs = build_bat_jobs(base) | build_bat_jobs(head)
+        if not jobs:
+            return "no job builds a package"
+        b_view, h_view = jobs_view(base, jobs), jobs_view(head, jobs)
+    except UnknownWorkflowShape as e:
+        return str(e)
+    return views_change(b_view, h_view)
 
 # The dev-kit bench CI (devkit-bench.yml, devkit-bench-comment.yml, their
 # actions, scripts and the scripts' tests). Build and Test calls
@@ -761,9 +935,9 @@ OUTSIDE_BUILD_AND_TEST = re.compile(
     r"|\.github/script/ci/(ci_select|platform_hunks)\.py$"
     r"|\.github/script/ci/fixtures/"
     r"|\.github/ci/manifest\.yml$"
-    # The carried verdict in shadow (the changes job's step "Carried verdict
-    # (shadow)"): it runs main's copy, never the pull request's, and no job
-    # reads its answer.
+    # The carried verdict in shadow (Build and Test's carry-verdict job): it
+    # runs main's copy, never the pull request's, and no job reads its
+    # answer.
     r"|\.github/script/ci/carry_verdict\.py$"
     r"|\.github/script/npu_test/tools/(build_asr_eval|make_vision_assets)\.py$"
     # Read by the NPU tests only to report an owned failure as a warning: a
@@ -1355,8 +1529,11 @@ EXTENSION_TESTS = re.compile(r"^src/(test/model_extension_(gemma4e|consumer)/|sc
 # catalog overlay) and the --model-extension option (main.cpp, program_args,
 # vm_args); the npu-test action passes that option, win-msi places the SDK
 # the Windows bundle builds against, and build-and-test.yml wires the jobs
-# (conditions, needs, artifact names) from detect-changes' source output.
-# The server, the runtime and every other engine are the same in these
+# (conditions, needs, artifact names) from detect-changes' source output:
+# it counts only when a job on their path changed (bat_source_change).
+# detect-changes, which computes that output (its tier step, whose unit test
+# runs it for every event), builds and loads none of it, as this file does
+# not. The server, the runtime and every other engine are the same in these
 # packages as in the ones the other test jobs test, so a change to them
 # leaves these jobs out; so does a change to the npu_test harness, which
 # those jobs run too.
@@ -1374,8 +1551,8 @@ SOURCE_BUILD = re.compile(
     r"|src/include/(program_args|utils/vm_args)\.hpp$"
     r"|src/lib/(xrt|hrx)/(lib)?(q4_npu_eXpress|mha|aiebu|aiebu_static)\.(so|dll|lib|a)$"
     r"|third_party/"
-    r"|\.github/workflows/(build-and-test|lin-build|win-build|model-extension-build)\.yml$"
-    r"|\.github/actions/(lin-build|win-build|win-msi|npu-test|detect-changes)/"
+    r"|\.github/workflows/(lin-build|win-build|model-extension-build)\.yml$"
+    r"|\.github/actions/(lin-build|win-build|win-msi|npu-test)/"
     r"|\.github/script/ci/setup_windows_deps\.ps1$"
     r"|\.github/windows-deps/)")
 # The sources whose quoted #includes source_build_headers follows, and the
@@ -1448,7 +1625,8 @@ def source_build_headers(repo: Path = REPO_ROOT) -> frozenset:
 
 def reaches_source_build(path: str, repo: Path = REPO_ROOT) -> bool:
     """Whether the models-from-source or model-extension jobs can see a
-    change to path (see SOURCE_BUILD)."""
+    change to path (see SOURCE_BUILD; build-and-test.yml is
+    bat_source_change's to say)."""
     return bool(SOURCE_BUILD.match(path)) or path in source_build_headers(repo)
 
 # Tests of shared code kept in an engine's test directory, which name no family:
@@ -1672,9 +1850,18 @@ def outside_build_and_test(files: list[str], repo: Path = REPO_ROOT) -> set:
 # builds, the Gemma4-open bundle and the dev-kit engines and kernels (staged
 # into the packages). build_closure follows them as build_and_test_closure
 # does Build and Test; build-and-test.yml itself, which calls them, counts
-# as a build file whatever the closure says (NO_BINARY).
+# as a build file whatever the closure says (builds_from), but where main's
+# copy judges (judged) only by its jobs that build a package
+# (bat_build_change).
 BUILD_WORKFLOWS = ("lin-build.yml", "win-build.yml", "model-extension-build.yml",
                    "devkit-engines.yml", "devkit-xclbins.yml")
+# Those that build the packages the test jobs install, or build against them
+# (the Gemma4-open bundle). The dev-kit builds reach a package only through
+# staging, and a run that stages builds its own packages whatever else it
+# changes (Decision.builds).
+PACKAGE_WORKFLOWS = ("lin-build.yml", "win-build.yml", "model-extension-build.yml")
+PACKAGE_BUILD_JOB = re.compile(r"^    uses: \./\.github/workflows/(" + "|".join(map(re.escape, PACKAGE_WORKFLOWS))
+                               + r")\s*(#.*)?$", re.MULTILINE)
 
 # The files no product package is built from: documentation, the top-level
 # notes, the repository's own configuration, the CI data the test jobs and
@@ -1700,14 +1887,20 @@ NO_BINARY = re.compile(
     r"|src/test/(openai_api_test|openai_usage|d3_video/fixtures)/)")
 
 
-# The code that decides whether a pull request tests main's packages and
-# which run's: this file, the detect-changes action that runs it, and the
-# resolver build-and-test.yml runs after it ("Find main's packages"; not
-# named in full here, so the closure does not take it in). The test jobs
-# download from whatever run it names without checking again, so a pull
-# request that changes any of it builds its own packages and does not judge
-# its own reuse.
-REUSE_DECIDERS = re.compile(r"^\.github/(script/ci/(changes|reuse_main)\.py$|actions/detect-changes/)")
+# Who judges whether a pull request builds its own packages (build): the
+# changes job runs main's copy of this file for it, with --build-judge
+# (build-and-test.yml "Judge the build from main's copy"), and main's copy
+# of the resolver of main's packages ("Find main's packages"), as the
+# carried verdict runs main's copy of its script. The test jobs download
+# from whatever run the resolver names without checking again, so the
+# pull request's own copies must not judge: a change to them would judge
+# itself. Judged by main's copy (judged), the code that decides the reuse
+# (DECIDERS) is then no build input, as no package is built from it, and
+# build-and-test.yml is one only when a job that builds a package changed
+# (bat_build_change). The pull request's own copy (the default here, its
+# detect-changes) keeps the old rule, the answer while main has no
+# --build-judge: DECIDERS and build-and-test.yml are build inputs whatever
+# changed.
 
 
 @lru_cache(maxsize=None)
@@ -1718,15 +1911,16 @@ def build_closure(repo: Path = REPO_ROOT, gone: frozenset = frozenset()) -> Opti
     return ci_closure(repo, BUILD_WORKFLOWS, gone)
 
 
-def builds_from(path: str, closure: Optional[frozenset]) -> bool:
+def builds_from(path: str, closure: Optional[frozenset], judged: bool = False) -> bool:
     """Whether a product package can be built from path: false only for
     NO_BINARY and for the workflows, actions and top-level script/ci files
     outside build_closure (build-and-test.yml, which calls the builds,
-    REUSE_DECIDERS and a file below a script/ci subdirectory count as build
-    files)."""
-    if NO_BINARY.match(path):
+    DECIDERS and a file below a script/ci subdirectory count as build
+    files). judged (main's copy judges): DECIDERS do not, and
+    build-and-test.yml is binary_files' to judge by its jobs."""
+    if NO_BINARY.match(path) or (judged and DECIDERS.match(path)):
         return False
-    if closure is None or path == ".github/workflows/build-and-test.yml" or REUSE_DECIDERS.match(path):
+    if closure is None or path == BUILD_AND_TEST or DECIDERS.match(path):
         return True
     if path.startswith(".github/actions/"):
         return path.count("/") < 3 or "/".join(path.split("/")[:3]) + "/" in closure
@@ -1737,24 +1931,34 @@ def builds_from(path: str, closure: Optional[frozenset]) -> bool:
     return True
 
 
-def binary_files(files: list[str], repo: Path = REPO_ROOT) -> list[str]:
-    """The changed files a product package is built from (builds_from)."""
+def binary_files(files: list[str], repo: Path = REPO_ROOT, judged: bool = False, git=None) -> list[str]:
+    """The changed files a product package is built from (builds_from);
+    judged, build-and-test.yml only when bat_build_change(git) says a job
+    that builds one changed."""
     gone = frozenset(f.rsplit("/", 1)[1] for f in files
                      if f.startswith(".github/script/ci/") and f.count("/") == 3 and not (repo / f).exists())
     closure = build_closure(repo, gone)
-    return [f for f in files if builds_from(f, closure)]
+    builds = bat_build_change(git) is not None if judged and BUILD_AND_TEST in files else None
+    return [f for f in files if (builds if judged and f == BUILD_AND_TEST else builds_from(f, closure, judged))]
 
 
-def add_binary(d: "Decision", files: list[str], repo: Optional[Path] = None) -> None:
+def add_binary(d: "Decision", files: list[str], repo: Optional[Path] = None, judged: bool = False,
+               git=None) -> None:
     """d.binary for changed files, with its reason (decide; ci_select.py
-    calls it too). A file whose change reaches no package's behaviour
-    (d.inert) is not one: its packages behave as main's."""
-    d.binary = [f for f in binary_files(files, repo or REPO_ROOT) if f not in d.inert]
+    calls it too), judged by main's copy or not (see above). A file whose
+    change reaches no package's behaviour (d.inert) is not one: its packages
+    behave as main's."""
+    d.binary = [f for f in binary_files(files, repo or REPO_ROOT, judged, git) if f not in d.inert]
+    if judged and BUILD_AND_TEST in files and BUILD_AND_TEST not in d.binary:
+        d.reasons.append(f"{BUILD_AND_TEST}: no job that builds a package changed (bat_build_change): no build "
+                         "input, as main's copy judges it")
     if d.binary:
         d.reasons.append(f"{d.binary[0]}: a product package is built from it -> the run builds its own")
     else:
         d.reasons.append("no changed file is a build input (NO_BINARY, CI outside build_closure, "
-                         "a model_info.json change no download reads): a pull request may test main's packages")
+                         "a model_info.json change no download reads"
+                         + (", the code that decides the reuse, judged by main's copy" if judged else "")
+                         + "): a pull request may test main's packages")
 
 
 def is_non_code(path: str) -> bool:
@@ -1865,6 +2069,13 @@ class Decision:
     devkit_families: set = field(default_factory=set)
     # The engines devkit-engines builds (devkit_engines); None: every one.
     devkit_build: Optional[set] = None
+    # The changed dev-kit CI files that select the dev-kit jobs (DEVKIT_CI;
+    # build-and-test.yml when a dev-kit job changed): every dev-kit area.
+    devkit_ci: list = field(default_factory=list)
+    # They alone selected the dll area: no dev-kit engine source, library
+    # the engines link, HRX pin or unknown file did. devkit-engines then
+    # makes the smoke build (devkit_engines "smoke").
+    devkit_smoke: bool = False
     # Changed kernel build image files (DEVKIT_ONLY).
     image_only: list = field(default_factory=list)
     # The runtimes whose dev-kit engines devkit-engines builds and
@@ -1998,6 +2209,8 @@ class Decision:
         self.source_areas = set()
         self.devkit_families = set()
         self.devkit_build = None
+        self.devkit_ci = list(since.devkit_ci)
+        self.devkit_smoke = since.devkit_smoke
         self.bench_source = None
         self.bench_selection = None
         self.xclbin_compare_only = since.xclbin_compare_only
@@ -2027,6 +2240,8 @@ class Decision:
         self.source_areas = set()
         self.devkit_families = set()
         self.devkit_build = None
+        self.devkit_ci = []
+        self.devkit_smoke = False
         self.bench_source = None
         self.bench_selection = None
         self.xclbin_compare_only = False
@@ -2124,6 +2339,8 @@ class Decision:
         """devkit_engines (see the docstring)."""
         if "dll" not in self.devkit_areas:
             return ""
+        if self.devkit_smoke:
+            return "smoke"
         if self.devkit_build is None or not self.devkit_families:
             return "all"
         return ",".join(sorted(self.devkit_build))
@@ -2184,6 +2401,8 @@ class Decision:
         if self.swap_verified:
             return "verified dev-kit swap commit: builds and NPU tests skipped; devkit-static runs"
         devkit = f"; dev kit: {self.devkit_value().replace(',', ', ')}" if self.devkit_areas else ""
+        if self.devkit_smoke and "dll" in self.devkit_areas:
+            devkit += " (smoke build for the dev-kit CI)"
         if self.devkit_families:
             devkit += f" (engine families: {len(self.devkit_families)})"
         if self.xclbin_compare_only:
@@ -2248,9 +2467,11 @@ class Decision:
 
     def builds(self) -> bool:
         """build: false only on a pull request none of whose changed files a
-        product package is built from, and that runs neither the
-        models-from-source builds nor a .deb, MSI or dev-kit staging of its
-        own (each implies a build input, and is kept here in case a rule
+        product package is built from (binary, judged by main's copy in
+        Build and Test: add_binary), and that runs neither the
+        models-from-source builds (the extension builds take this run's
+        portable packages) nor a .deb, MSI or dev-kit staging of its own
+        (each implies a build input, and is kept here in case a rule
         changes): its packages would be built from the same inputs as main's
         (only the version string, from git describe, names main's commit), so its test
         jobs may test main's instead (build-and-test.yml reuse). Unknown or
@@ -3093,17 +3314,18 @@ def decide(files: Optional[list[str]], git: Optional[Git] = None,
            head_catalog_text: Optional[str] = None,
            devkit_engines: Optional[DevkitEngines] = None,
            engine_libs: Optional[frozenset] = None,
-           repo: Optional[Path] = None) -> Decision:
+           repo: Optional[Path] = None, judged: bool = False) -> Decision:
     """The decision for a list of changed files (None: git could not tell);
-    see _decide. devkit_runtimes is "hrx" alone when the HRX pin (HRX_PIN)
-    changed and the rest, decided on its own, would build no XRT engine: it
-    stages none (no engine family) and holds neither dev-kit CI (which
-    builds every area to exercise it) nor a src/lib/xrt file (a library an
-    earlier swap brought in: the XRT engines are rebuilt from the current
-    source, so a stale one asks for a swap again)."""
+    see _decide. judged: this copy is main's, judging a pull request's
+    build (--build-judge, add_binary). devkit_runtimes is "hrx" alone when
+    the HRX pin (HRX_PIN) changed and the rest, decided on its own, would
+    build no XRT engine: it stages none (no engine family) and holds neither
+    dev-kit CI (which builds every area to exercise it) nor a src/lib/xrt
+    file (a library an earlier swap brought in: the XRT engines are rebuilt
+    from the current source, so a stale one asks for a swap again)."""
     d = _decide(files, git, head_catalog_text, devkit_engines, engine_libs, repo)
     if files:
-        add_binary(d, files, repo)
+        add_binary(d, files, repo, judged, git)
         deb = [f for f in files if DEB_INPUTS.match(f)]
         d.deb = bool(deb)
         if deb:
@@ -3272,29 +3494,52 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
         return d
     d.reasons.append(f"{len(code)} of {len(files)} changed file(s) are product code, e.g. {code[0]}")
 
-    # Product files the dev kit builds from, and the CI that runs it, also
-    # select dev-kit areas; their product rules below are unchanged.
+    # Product files the dev kit builds from, and the CI the dev-kit jobs run,
+    # also select dev-kit areas; their product rules below are unchanged. The
+    # code that only decides what runs selects none (DECIDERS).
+    chosen = set(d.devkit_areas)  # the areas something but the dev-kit CI selects
     for path in code:
         if DEVKIT_CI.match(path) and not (BUILD_ONLY.match(path) or GPU_ONLY.match(path)):
             if path == BUILD_AND_TEST and not bat_devkit_change(git):
                 jobs = bat_jobs_changed(git)
-                d.reasons.append(f"{path}: only jobs the dev-kit jobs do not run changed"
-                                 f"{' (' + ', '.join(jobs[:4]) + ('...' if len(jobs) > 4 else '') + ')' if jobs else ''}"
-                                 ", or only comments: no dev-kit area for it")
+                d.reasons.append(f"{path}: no dev-kit job changed"
+                                 f"{' (only ' + ', '.join(jobs[:4]) + ('...' if len(jobs) > 4 else '') + ')' if jobs else ''}"
+                                 ": no dev-kit area for it")
                 continue
+            d.devkit_ci.append(path)
             new = ALL_DEVKIT_AREAS - d.devkit_areas
             d.devkit_areas |= ALL_DEVKIT_AREAS
             if new:
-                d.reasons.append(f"{path}: CI that runs the dev-kit jobs -> every dev-kit area "
-                                 "(built to exercise it; nothing staged for it)")
+                d.reasons.append(f"{path}: CI the dev-kit jobs run -> every dev-kit area, built to exercise "
+                                 "it (nothing staged for it)")
+            continue
+        if DECIDERS.match(path):
+            d.reasons.append(f"{path}: decides what runs, and no dev-kit job runs it (DECIDERS): no dev-kit "
+                             "area for it")
             continue
         areas = devkit_from_product(path, engine_libs)
         if areas:
             new = areas - d.devkit_areas
             d.devkit_areas |= areas
             d.source_areas |= areas
+            chosen |= areas
             if new:
                 d.reasons.append(f"{path}: linked by the dev kit -> {', '.join(sorted(new))}")
+    # The engine build CI (ENGINE_BUILD_CI: devkit-engines.yml, the
+    # devkit-build-lib-* actions, the shard planner and its timings, the
+    # symbol-clash check, the Windows dependencies) changes how every engine
+    # builds: its flags reach every engine and its sharding only shows with
+    # many of them, so it keeps the full build. The rest of the dev-kit CI
+    # gets the smoke build.
+    engine_ci = next((p for p in d.devkit_ci if ENGINE_BUILD_CI.match(p)), None)
+    d.devkit_smoke = bool(d.devkit_ci) and "dll" not in chosen and engine_ci is None
+    if engine_ci is not None and "dll" not in chosen:
+        d.reasons.append(f"{engine_ci}: the engine build CI changes how every engine builds -> every engine "
+                         "(ENGINE_BUILD_CI), no smoke build")
+    if d.devkit_smoke:
+        d.reasons.append("only the dev-kit CI selected the dll area: a smoke build (devkit_engines smoke: the "
+                         "fastest engines, one job per XRT build and two shards per HRX build, assembled; the "
+                         "nightly builds every one)")
     shipped = [f for f in code if SHIPPED_KERNEL.match(f)]
     if shipped and "xclbin" not in d.devkit_areas:
         d.devkit_areas.add("xclbin")
@@ -3303,6 +3548,14 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
                          "shipped kernel(s) -> xclbin, rebuilt from the dev kit to compare (nothing staged)")
 
     source = next((f for f in code if reaches_source_build(f, root)), None)
+    if BUILD_AND_TEST in code:
+        why = bat_source_change(git)
+        if why:
+            source = source or BUILD_AND_TEST
+            d.reasons.append(f"{BUILD_AND_TEST}: {why}, on the models-from-source path")
+        else:
+            d.reasons.append(f"{BUILD_AND_TEST}: only jobs off the models-from-source path changed: no source "
+                             "jobs for it")
     if source is not None:
         d.source_build = True
         d.reasons.append(f"{source}: built or loaded by the models-from-source and model-extension jobs")
@@ -3555,6 +3808,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--swap-carried", default="",
                         help="with --swap-verified true: the head is no swap commit but carries the verdict "
                              "of this one (devkit_swap.py verify --carry)")
+    parser.add_argument("--build-judge", action="store_true",
+                        help="This copy is main's, judging a pull request's build (Build and Test's \"Judge the "
+                             "build from main's copy\"): the code that decides the reuse (DECIDERS) is no build "
+                             "input, and build-and-test.yml one only when a job that builds a package changed.")
     args = parser.parse_args(argv)
     if args.swap_carried and not SHA.match(args.swap_carried):
         parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
@@ -3581,7 +3838,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     devkit_engines = DevkitEngines.parse(engines_text)
     try:
         decision = decide(files, git, head_catalog, devkit_engines,
-                          engine_library_files(devkit_engines, args.repo), args.repo)
+                          engine_library_files(devkit_engines, args.repo), args.repo, judged=args.build_judge)
     except ConfigError as exc:
         print(f"::error::{exc}")
         return 1
