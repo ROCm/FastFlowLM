@@ -990,6 +990,32 @@
             "path": "draft_vocab.txt"
         }
     ],
+    "qwen3.5-dflash2:9b": [
+        {
+            "type": "file",
+            "oid": "4d4e2d17f4c119666de5bff1138c001535eb38f1",
+            "size": 1319,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "19fc6b91cb3e3667e470952a718ec4b39f881fb8",
+            "size": 1104410344,
+            "lfs": {
+                "oid": "b2635294c66c8b80444e6d4fccbd892dd86c04ca144300db64353c7dd9a593ab",
+                "size": 1104410344,
+                "pointerSize": 135
+            },
+            "xetHash": "75dde6166112b4d7301a75452355997e5e07079eecf0c19474b1a079563c26d0",
+            "path": "dflash_weight.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "ac2547cbc831a3b85f0cd2b4925914f0298b8dd4",
+            "size": 408000,
+            "path": "draft_vocab.txt"
+        }
+    ],
     "minicpm-v-4.7:1b": [
         {
             "type": "file",
