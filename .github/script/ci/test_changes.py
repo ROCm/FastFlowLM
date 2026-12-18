@@ -2828,9 +2828,10 @@ class DevKitEngineBuild(unittest.TestCase):
 class DevKitSmoke(unittest.TestCase):
     """A pull request that changes only CI: the code that decides what runs
     or reports on it selects no dev-kit area by itself; the CI the dev-kit
-    jobs run gets a smoke build (devkit_engines "smoke": one engine per OS
-    and runtime; the kernel plan's canaries), nothing staged; dev-kit source
-    beside it builds as it did."""
+    jobs run gets a smoke build (devkit_engines "smoke": the fastest
+    engines, one job per XRT build and two shards per HRX build; the kernel
+    plan's canaries), nothing staged; dev-kit source beside it builds as it
+    did."""
 
     DECIDE = (".github/script/ci/changes.py", ".github/actions/detect-changes/action.yml",
               ".github/script/ci/reuse_main.py",

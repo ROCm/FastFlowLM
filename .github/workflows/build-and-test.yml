@@ -80,10 +80,12 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # (a dev-kit CI change, the engines' tests, a change after its swap
 # commit) builds them as devkit-engines-check and devkit-xclbins-check,
 # which only summary waits for. A change to the CI the dev-kit jobs run,
-# with no dev-kit source beside it, gets a smoke build there: one engine per
-# OS and runtime (changes.py devkit_engines "smoke") and the canary kernels,
-# which take every step a CI change can break; the nightly builds every
-# engine and kernel. The code that only decides what runs or reports on it
+# with no dev-kit source beside it, gets a smoke build there: the fastest
+# engines (changes.py devkit_engines "smoke"), on each OS the XRT build as
+# one job and the HRX build as two shards and their assembly, the two
+# shapes a pull request's own engine build takes, and the canary kernels.
+# What only a build of every engine or kernel shows, the nightly shows: it
+# builds them all. The code that only decides what runs or reports on it
 # (changes.py, reuse_main.py, detect-changes, the changes and summary jobs
 # here) runs no dev-kit build. Product-only pull requests, pushes, the
 # nightly and releases stage nothing and wait for nothing. When the change
@@ -1036,14 +1038,15 @@ jobs:
   # refresh; devkit-stage, and so the product builds, wait for it.
   # devkit-engines-check: on a pull request that selects the dll area and
   # stages no engine (devkit-families empty, or nothing staged at all): the
-  # dev-kit CI, a smoke build to exercise it (devkit-engines "smoke": one
-  # engine per OS and runtime); FLM_DLL's tests/ and common/; an
-  # engine serving no catalog family; a change after its swap commit; any
-  # of those beside kernel source, whose kernels stage alone. Shared engine
-  # code is not one: it gives every engine's families, which stage. The
-  # same build, which nothing but summary waits for, so the product builds
-  # start at once instead of after it (they waited about 10 minutes when
-  # devkit-stage, skipped, still waited for its needs).
+  # dev-kit CI, a smoke build to exercise it (devkit-engines "smoke": the
+  # fastest engines, one job per XRT build and two shards per HRX build);
+  # FLM_DLL's tests/ and common/; an engine serving no catalog family; a
+  # change after its swap commit; any of those beside kernel source, whose
+  # kernels stage alone. Shared engine code is not one: it gives every
+  # engine's families, which stage. The same build, which nothing but
+  # summary waits for, so the product builds start at once instead of after
+  # it (they waited about 10 minutes when devkit-stage, skipped, still
+  # waited for its needs).
   # devkit-engines-main: on every nightly run (so main stays green), and on
   # a push to main or a dispatch that selects the area (a dispatch has no
   # diff, so it selects every area: a manual run still builds everything);

@@ -143,10 +143,11 @@ accuracy. Do not invent a `make test` or claim tests pass.
   swap, and the product's NPU test jobs (Linux and Windows, XRT and HRX portable) test them once, on
   the union of the product's selection and the staged files' (the touched families, the models
   whose kernels were rebuilt and the new models, which are required). A change to the CI the
-  dev-kit jobs run, alone, makes a smoke build of the dev kit (one engine per OS and runtime and the
-  canary kernels; the nightly builds them all) and stages nothing; the CI that only decides what
-  runs (`changes.py`, `reuse_main.py`, the detect-changes action) builds none. The product builds of
-  a pull request that stages wait for the dev-kit builds.
+  dev-kit jobs run, alone, makes a smoke build of the dev kit (the fastest engines, on each OS the
+  XRT build as one job and the HRX build as two shards and their assembly, and the canary kernels;
+  the nightly builds them all) and stages nothing; the CI that only decides what runs
+  (`changes.py`, `reuse_main.py`, the detect-changes action) builds none. The product builds of a
+  pull request that stages wait for the dev-kit builds.
 - `devkit-bench` (`../.github/workflows/devkit-bench.yml`, called by Build and Test after its tests on a pull request,
   in the same run): perf (`flm bench`) and GSM8K accuracy, only when engine or kernel source changed:
   on pull requests, of their own staged packages, reporting the pull request's numbers only (no

@@ -146,8 +146,9 @@ outputs:
       (flm-dev-kit/FLM_DLL/detail directory names, comma-separated) when the
       dll area is selected: the engines devkit-stage stages (those serving
       devkit-families) and the changed engines' users. "smoke" when only the
-      CI the dev-kit jobs run selects the area: one engine per OS and runtime
-      (devkit_engine_shards.py smoke_engine); the nightly builds every one.
+      CI the dev-kit jobs run selects the area: the fastest engines, on each
+      OS the XRT build as one job and the HRX build as two shards, assembled
+      (devkit_engine_shards.py smoke_engines); the nightly builds every one.
       "all" when every engine's families are touched, or when none are
       while dev-kit source selects the area (files that build no engine
       library), so a partial build always comes with staging, and when the

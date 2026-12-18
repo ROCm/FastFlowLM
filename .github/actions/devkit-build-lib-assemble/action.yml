@@ -18,7 +18,10 @@ inputs:
     description: lin-xrt, lin-hrx, win-xrt or win-hrx.
     required: true
   engines:
-    description: The build's engines input (comma-separated detail/ names, or "all").
+    description: >
+      The build's engines input (comma-separated detail/ names, "all" or
+      "smoke"): anything but "all" is some engines, and the Linux check
+      reads the others from src/lib/<runtime>.
     required: false
     default: all
   plan:

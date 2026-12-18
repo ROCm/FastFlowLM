@@ -204,11 +204,16 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              engines and every engine that uses them (engines.json "uses";
              an engine serving no family is built, not staged). "smoke"
              when the dev-kit CI alone selected the dll area (devkit_smoke):
-             devkit_engine_shards.py builds one engine per OS and runtime,
-             the one devkit_engine_seconds.json measures fastest, which
-             runs the whole path a CI change can break (the plan, the build
-             actions and their checks, the upload) without building every
-             engine; the nightly builds them all, and every kernel
+             devkit_engine_shards.py builds the engines
+             devkit_engine_seconds.json measures fastest, on each OS the
+             XRT build as one job of one engine and the HRX build as two
+             shards of one engine each and their assembly. Those are the
+             two shapes a pull request's own build takes, so a CI change
+             runs the plan, the build actions and their checks, the shard
+             artifacts, the assemble job and the uploads without building
+             every engine. What only a build of every engine shows (an
+             engine the change breaks) shows on the nightly, which builds
+             every engine and kernel whatever changed
              (devkit-engines-main, devkit-xclbins-main). "all" when
              devkit_families holds every engine's families (shared code, a
              library the engines link, the HRX pin, an unknown change) or
@@ -523,14 +528,16 @@ DEVKIT_ONLY = (
 # change to it runs every dev-kit area, so it is exercised before it merges,
 # but stages nothing into the product builds (devkit_families, devkit_stage).
 # Without dev-kit source beside it that is a smoke build (devkit_smoke):
-# devkit-engines builds one engine per OS and runtime (devkit_engines
-# "smoke") and devkit-xclbins the canary kernels (devkit_xclbin_plan.py).
-# That is enough for a CI change, which can break the wiring (a plan, a
-# build action, a check, an upload, the jobs' conditions and inputs), and one
-# engine and one kernel build per job run all of it. What only a whole build
-# shows (an engine the change breaks, the shards an every-engine build is
-# split into and their assembly) shows on the nightly, which builds every
-# engine and kernel whatever changed (devkit-engines-main,
+# devkit-engines builds the fastest engines (devkit_engines "smoke"), on
+# each OS the XRT build as one job and the HRX build as two shards and
+# their assembly, and devkit-xclbins the canary kernels
+# (devkit_xclbin_plan.py). That is enough for a CI change, which can break
+# the wiring (a plan, a build action, a check, a shard's upload or its
+# assembly, the jobs' conditions and inputs): a single job and a build
+# split into shards both run, the two shapes a pull request's own build
+# takes (an engines closure; every engine, the HRX pin). What only a whole
+# build shows (an engine the change breaks) shows on the nightly, which
+# builds every engine and kernel whatever changed (devkit-engines-main,
 # devkit-xclbins-main); dev-kit source keeps the builds it had
 # (devkit_engines).
 #
@@ -552,10 +559,11 @@ DEVKIT_CI = re.compile(
 # The part of DEVKIT_CI that builds and checks the engines themselves: with
 # it changed beside dev-kit engine source, a pull request builds every engine
 # (devkit_engines), not only the ones it stages; alone, it gets the smoke
-# build as the rest of DEVKIT_CI does. The Windows dependencies every
-# Windows engine compiles and links against (setup_windows_deps.ps1 and
-# windows-deps/, which devkit-build-lib-win lays out) count too, and so does
-# the shard planner (devkit_engine_shards.py and its
+# build as the rest of DEVKIT_CI does, which on each OS runs a single job
+# and a build split into shards and assembled. The Windows dependencies
+# every Windows engine compiles and links against (setup_windows_deps.ps1
+# and windows-deps/, which devkit-build-lib-win lays out) count too, and so
+# does the shard planner (devkit_engine_shards.py and its
 # devkit_engine_seconds.json), which splits an every-engine build and
 # reassembles it. The rest (the other dev-kit jobs) does not change how an
 # engine builds.
@@ -3515,8 +3523,9 @@ def _decide(files: Optional[list[str]], git: Optional[Git] = None,
                 d.reasons.append(f"{path}: linked by the dev kit -> {', '.join(sorted(new))}")
     d.devkit_smoke = bool(d.devkit_ci) and "dll" not in chosen
     if d.devkit_smoke:
-        d.reasons.append("only the dev-kit CI selected the dll area: a smoke build (devkit_engines smoke: one "
-                         "engine per OS and runtime; the nightly builds every one)")
+        d.reasons.append("only the dev-kit CI selected the dll area: a smoke build (devkit_engines smoke: the "
+                         "fastest engines, one job per XRT build and two shards per HRX build, assembled; the "
+                         "nightly builds every one)")
     shipped = [f for f in code if SHIPPED_KERNEL.match(f)]
     if shipped and "xclbin" not in d.devkit_areas:
         d.devkit_areas.add("xclbin")
