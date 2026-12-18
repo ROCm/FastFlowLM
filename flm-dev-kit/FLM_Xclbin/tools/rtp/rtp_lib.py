@@ -27,10 +27,14 @@ class RtpToolError(Exception):
 # Upstream mlir-aie prints `mem_bank` between the two; the old fork often did
 # not, so anything in between is allowed.
 BUFFER_LINE = re.compile(
-    r"aie\.buffer\([^)]*\)\s*\{\s*address\s*=\s*(?P<address>\d+)\s*:\s*i32"
+    r"aie\.buffer\((?P<tile>[^)]*)\)\s*\{\s*address\s*=\s*(?P<address>\d+)\s*:\s*i32"
     r"(?P<middle>(?:\s*,\s*[a-z_]+\s*=\s*[^,}]+)*)"
     r"\s*,\s*sym_name\s*=\s*\"(?P<name>[^\"]+)\""
 )
+# The tile a buffer sits on, out of the operand: `%tile_<col>_<row>` for a core
+# tile, `%mem_tile_<col>_<row>` for a memtile.
+TILE_OPERAND = re.compile(r"%(?P<kind>[a-z_]*?)tile_(?P<col>\d+)_(?P<row>\d+)")
+TILE_KINDS = {"": "core", "mem_": "mem", "shim_": "shim"}
 # Anything at all that declares a buffer. Used only to prove the file really is
 # a built design, so a regex that stops matching cannot look like an empty one.
 ANY_BUFFER = re.compile(r"aie\.buffer\(")
@@ -51,10 +55,28 @@ def family(buffer_name):
     return INSTANCE_INFIX.sub("_", name)
 
 
-def scrape_addresses(mlir_path):
-    """Read a built design's buffer addresses: {sym_name: address}.
+def tile_of(tile_operand):
+    """`%tile_0_2` -> ("core", "0,2"); `%mem_tile_0_1` -> ("mem", "0,1").
 
-    Raises instead of returning an empty dict, because an empty dict used to
+    An operand of an unexpected shape comes back as ("other", <the operand>)
+    rather than being dropped: a tile we cannot name is still a tile, and
+    dropping it would hide buffers.
+    """
+    match = TILE_OPERAND.search(tile_operand or "")
+    if not match:
+        return "other", (tile_operand or "").strip() or "?"
+    kind = TILE_KINDS.get(match.group("kind"), match.group("kind").rstrip("_"))
+    return kind, "%s,%s" % (match.group("col"), match.group("row"))
+
+
+def scrape_buffers(mlir_path):
+    """Read a built design's buffers: [{tile, name, address}, ...].
+
+    This is the one parser. `scrape_addresses` below is a thin view of it, so
+    a tool that wants the tiles too cannot drift away from the tool that only
+    wants the addresses.
+
+    Raises instead of returning an empty list, because an empty list used to
     read as "this build has no buffers", which no real build ever is.
     """
     if not os.path.isfile(mlir_path):
@@ -68,9 +90,15 @@ def scrape_addresses(mlir_path):
     with open(mlir_path, errors="replace") as handle:
         text = handle.read()
 
-    found = {}
+    found = []
     for match in BUFFER_LINE.finditer(text):
-        found[match.group("name")] = int(match.group("address"))
+        kind, tile = tile_of(match.group("tile"))
+        found.append({
+            "tile": tile,
+            "tile_kind": kind,
+            "name": match.group("name"),
+            "address": int(match.group("address")),
+        })
 
     declared = len(ANY_BUFFER.findall(text))
     if declared == 0:
@@ -94,6 +122,14 @@ def scrape_addresses(mlir_path):
             "Update rtp_lib.BUFFER_LINE." % (mlir_path, declared, len(found))
         )
     return found
+
+
+def scrape_addresses(mlir_path):
+    """Read a built design's buffer addresses: {sym_name: address}.
+
+    A view of `scrape_buffers`, kept because most callers only want this.
+    """
+    return {row["name"]: row["address"] for row in scrape_buffers(mlir_path)}
 
 
 def find_addresses_files(build_dir):

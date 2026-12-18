@@ -7,7 +7,10 @@ description: >
   aie-build image and uploads them as devkit-xclbins-shard-<shard>, one folder
   per build named after its artifact (xclbins-<unit, / as _>[_<MODEL_TYPE>])
   holding what the build put in build/[<MODEL_TYPE>/]xclbins/: the .xclbin
-  files and rtp_addresses.txt where the unit writes one. Each build is "make
+  files and rtp_addresses.txt where the unit writes one. Beside them the
+  action writes buffer_addresses.json, where the compiler put EVERY buffer of
+  that build (tools/rtp/dump_buffer_addresses.py), and at the root of the
+  shard toolchain.txt, which compiler actually ran. Each build is "make
   bitstream [MODEL_TYPE=...] -j$(nproc)" in a fresh build/, run in the image
   as the runner's user (HOME=/tmp, the whole flm-dev-kit/ tree mounted at
   /src/flm-dev-kit: some units read FLM_DLL, e.g. minicpm_ocr/vision_overlay's
@@ -47,6 +50,61 @@ outputs:
 runs:
   using: composite
   steps:
+    # Which compiler is about to build these kernels, read OUT OF THE IMAGE,
+    # not echoed from toolchain.lock. The dev kit has just moved from a fork
+    # of mlir-aie to upstream. If a stale image sneaks in, the kernels and the
+    # buffer addresses harvested from them look perfectly normal and mean
+    # nothing, so every run has to say on its face what produced it.
+    - name: Record the toolchain
+      id: toolchain
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        SHARD: ${{ inputs.shard }}
+      run: |
+        set -euo pipefail
+        file="${RUNNER_TEMP}/devkit-toolchain.txt"
+        rm -f "${file}"
+        # The build step reports a missing image properly; do not raise a
+        # provenance alarm that is really just "the image is not here yet".
+        docker image inspect "${IMAGE}" > /dev/null 2>&1 \
+          || { echo "::warning::${IMAGE} is not on the runner: the build step will say so."; exit 0; }
+        # Every line is best-effort: a missing --version must not stop a
+        # build. The emptiness check below is what makes silence impossible.
+        docker run --rm --pull=never -u "$(id -u):$(id -g)" -e HOME=/tmp "${IMAGE}" bash -c '
+          echo "image           : '"${IMAGE}"'"
+          echo "aiecc           : $(command -v aiecc || echo NOT FOUND)"
+          echo "mlir_aie wheel  : $(python3 -m pip show mlir_aie 2>/dev/null | sed -n "s/^Version: //p" || true)"
+          echo "aie-opt         : $(aie-opt --version 2>&1 | head -n 2 | paste -sd " " - || true)"
+          echo "peano (default) : $("${PEANO_INSTALL_DIR}/bin/clang++" --version 2>&1 | head -n 1 || true)"
+          echo "peano (flm pin) : $("${FLM_PEANO_INSTALL_DIR}/bin/clang++" --version 2>&1 | head -n 1 || true)"
+          echo "xclbinutil      : $(xclbinutil --version 2>&1 | head -n 2 | paste -sd " " - || true)"
+        ' > "${file}" 2>&1 || true
+        # The image's own labels carry the upstream repo and commit the wheel
+        # was built from. They come from the image, not from this checkout.
+        docker image inspect "${IMAGE}" --format '{{json .Config.Labels}}' 2>/dev/null \
+          | jq -r 'to_entries[] | select(.key | startswith("com.amd.flm.")) | "label \(.key) = \(.value)"' \
+          >> "${file}" 2>/dev/null || true
+
+        echo "::group::Toolchain this shard builds with"
+        cat "${file}"
+        echo "::endgroup::"
+        {
+          echo "### Toolchain, shard ${SHARD}"
+          echo
+          echo '```'
+          cat "${file}"
+          echo '```'
+        } >> "${GITHUB_STEP_SUMMARY}"
+
+        # No mlir_aie version means we cannot say which compiler ran, and then
+        # nothing harvested from this run can be trusted. Loud, but not a gate:
+        # the kernels themselves are still worth having.
+        if ! grep -q '^mlir_aie wheel  : [0-9]' "${file}"; then
+          echo "::error::Could not read the mlir_aie version out of ${IMAGE}. This run's kernels and buffer addresses have no provenance: check the image before believing any of them."
+        fi
+        echo "file=${file}" >> "$GITHUB_OUTPUT"
+
     - name: Build kernels
       id: build
       shell: bash
@@ -81,12 +139,17 @@ runs:
         mapfile -t builds < "${RUNNER_TEMP}/xclbin-builds.txt"
         echo "${#builds[@]} builds in shard ${SHARD}, ${LIMIT} min each at most, $(nproc) cores"
 
+        # The toolchain record travels with the kernels, so the harvested
+        # addresses carry their own provenance out of the artifact.
+        cp "${RUNNER_TEMP}/devkit-toolchain.txt" "${out}/toolchain.txt" 2>/dev/null || true
+
         failed=()
         rows=()
+        no_dump=()
         for entry in "${builds[@]}"; do
           IFS='|' read -r unit mt name <<< "${entry}"
           label="${unit}${mt:+ ${mt}}"
-          [[ -f "${src}/${unit}/Makefile" ]] || { echo "::error::${label}: ${src}/${unit} has no Makefile"; failed+=("${name}"); rows+=("| \`${label}\` | no Makefile | |"); continue; }
+          [[ -f "${src}/${unit}/Makefile" ]] || { echo "::error::${label}: ${src}/${unit} has no Makefile"; failed+=("${name}"); rows+=("| \`${label}\` | no Makefile | | |"); continue; }
           echo "::group::make bitstream in ${label}"
           start=${SECONDS}
           rc=0
@@ -105,7 +168,7 @@ runs:
             (( rc == 124 || rc == 137 )) && why="timed out after ${LIMIT} min"
             echo "::error::${label}: make bitstream ${why}"
             failed+=("${name}")
-            rows+=("| \`${label}\` | ${why} | ${secs} s |")
+            rows+=("| \`${label}\` | ${why} | ${secs} s | — |")
             continue
           fi
           # build/xclbins/ or build/<MODEL_TYPE>/xclbins/, the units'
@@ -127,20 +190,56 @@ runs:
             # Not uploaded: the assembly would take it as built.
             rm -rf "${dest}"
             failed+=("${name}")
-            rows+=("| \`${label}\` | no usable xclbin | ${secs} s |")
+            rows+=("| \`${label}\` | no usable xclbin | ${secs} s | — |")
             continue
           fi
+
+          # Where the compiler put EVERY buffer of this build. Upstream
+          # mlir-aie may place a buffer anywhere, and the engines write their
+          # run-time parameters to addresses hard-coded in C++, so a buffer
+          # that moved builds clean and computes wrong. rtp_addresses.txt only
+          # exists for the few units that scrape their own, which are not the
+          # units we are missing; this dump covers all of them.
+          #
+          # Diagnostic, not a gate: a build whose dump cannot be made still
+          # ships its .xclbin files. But it is never silent, because a check
+          # that reports success while reading nothing is the exact bug this
+          # record exists to kill.
+          addresses="—"
+          if python3 -I flm-dev-kit/FLM_Xclbin/tools/rtp/dump_buffer_addresses.py \
+               --build-dir "${src}/${unit}/build" --unit "${unit}" --model-type "${mt}" \
+               --out "${dest}/buffer_addresses.json"; then
+            addresses="$(jq -r '"\(.buffer_count) buffers, \(.design_count) design(s)"' "${dest}/buffer_addresses.json")"
+          else
+            echo "::warning::${label}: no buffer_addresses.json. This build shipped its kernels, but nobody can tell where it put its buffers."
+            no_dump+=("${label}")
+            addresses="**NONE**"
+          fi
+
           echo "${label}: $(cd "${dest}" && echo *) in ${secs} s"
-          rows+=("| \`${label}\` | $(cd "${dest}" && ls | sed 's/.*/`&`/' | paste -sd ' ') | ${secs} s |")
+          rows+=("| \`${label}\` | $(cd "${dest}" && ls | sed 's/.*/`&`/' | paste -sd ' ') | ${secs} s | ${addresses} |")
         done
 
         {
           echo "### Dev-kit kernels, shard ${SHARD}"
           echo
-          echo "| Build | Result | Time |"
-          echo "|---|---|---|"
+          echo "| Build | Result | Time | Buffer addresses |"
+          echo "|---|---|---|---|"
           printf '%s\n' "${rows[@]}"
+          if (( ${#no_dump[@]} > 0 )); then
+            echo
+            echo "**${#no_dump[@]} build(s) shipped kernels with NO buffer address dump.**"
+            echo "Their allocated addresses are unknown, so nothing can be pinned"
+            echo "against them. Usually the unit's \`AIECC_FLAGS\` is missing"
+            echo "\`--get-input-with-addresses\`, which is what makes aiecc write"
+            echo "\`input_with_addresses.mlir\`:"
+            echo
+            printf -- '- `%s`\n' "${no_dump[@]}"
+          fi
         } >> "${GITHUB_STEP_SUMMARY}"
+        if (( ${#no_dump[@]} > 0 )); then
+          echo "::warning::${#no_dump[@]} build(s) in shard ${SHARD} have no buffer address dump: ${no_dump[*]}"
+        fi
         echo "failed=${failed[*]}" >> "${GITHUB_OUTPUT}"
         echo "dir=${out}" >> "${GITHUB_OUTPUT}"
 
