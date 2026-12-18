@@ -129,6 +129,21 @@ No model rewrites, no tuning — it just works.
 
 ---
 
+## 💡 Real-World Use Cases
+
+FLM runs real applications locally on Ryzen™ AI — exactly like llama.cpp or Ollama, but on the NPU and iGPU:
+
+- **Offline translation** — the [Tencent Hy Translate](https://chromewebstore.google.com/detail/tencent-hy-translate-a-pe/plkeongecagdacbbldjkoaijdogfkhof) browser extension translates webpages, selections and text fully offline on the NPU.
+- **Live-stream translation** — Bilibili's official streaming app uses FLM for local danmaku (bullet comment) translation.
+- **Writing and world-building tools** — [Ghostwriter](https://github.com/Atomic-Germ/Ghostwriter) checks manuscripts for continuity and consistency, using [NuExtract3-4B-NPU2](https://huggingface.co/Atomic-Germ/NuExtract3-4B-NPU2) to extract characters, places and events over the OpenAI-compatible API.
+- **Desktop and server assistants** — FLM is integrated into [Lemonade Server](https://lemonade-server.ai/) and exposes REST and OpenAI-compatible endpoints, so existing chat apps, RAG pipelines, structured-output tools and IDE assistants can target it with no model rewrites.
+- **Multimodal and embeddings** — local image understanding, audio transcription and summarization, and document search/embeddings all stay on-device.
+- **Robotics** — the [SmolVLA](https://fastflowlm.com/docs/models/smolvla/) Vision-Language-Action policy runs on the NPU.
+
+If you built something with FLM, share it in [Discussions](https://github.com/ROCm/FastFlowLM/discussions) or [Discord](https://discord.gg/z24t23HsHF).
+
+---
+
 ## ✅ Highlights
 
 - **Dedicated to AMD Ryzen™ AI** — runs on the NPU and the iGPU for full SoC support, no discrete GPU needed
