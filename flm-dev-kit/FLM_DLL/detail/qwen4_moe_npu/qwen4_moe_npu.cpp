@@ -3,6 +3,7 @@
 
 /// \file qwen4_moe_npu.cpp
 /// \brief qwen4_moe_npu: the causal_lm interface over q4m::model
+#include "qwen4_moe_host.hpp"
 #include "qwen4_moe_npu_detail.hpp"
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "qwen4_moe_tq4.hpp"
 #include "utils/debug_utils.hpp"
 #include "utils/state_stream.hpp"
 
@@ -45,6 +47,18 @@ qwen4_moe_npu::Impl::Impl(LM_Config config, npu_xclbin_manager* npu, qwen4_moe_n
     const nlohmann::json& t = text_config(this->config);
     check_config(t);
     this->MAX_L = std::clamp(MAX_L, 1, model_max_length(this->config));
+    if (q4m::tq4::plane4_requested() && !q4m::tq4::plane4())
+        header_print_r("WARNING", "qwen4_moe: FLM_TQ4_PLANE4=1 needs FLM_TQ4=1; using the bf16 KV cache");
+    if (q4m::tq4::plane4()) {
+        const size_t plane_rows = (size_t)(((this->MAX_L + 15) / 16) * 16);
+        const size_t cache_bytes = (size_t)N_ATTN * plane_rows *
+                                   q4m::tq4::plane4_layout::LAYER_KEY_BYTES;
+        header_print("FLM", "TQ4 plane4 KV cache active (" << N_ATTN
+                         << " attn layers, "
+                         << q4m::tq4::plane4_layout::LAYER_KEY_BYTES
+                         << " B/tok, " << (cache_bytes / (1024 * 1024)) << " MiB, "
+                         << flm::tq4::plane4_simd_name(DH) << ")");
+    }
     LOG_VERBOSE(1, "qwen4_moe: D " << D << ", " << NL << " layers (attention every 4th), " << HC << " streams x rank " << HC_RANK
                                    << ", attention " << NH << "q/" << NKV << "kv x " << DH << ", GDN " << GK_H << "/" << GV_H
                                    << " x " << GDH << ", " << NE << " experts top-" << TOPK << " x " << FF << ", vocab " << VOCAB
@@ -674,6 +688,8 @@ bool load_context(saved_context& c, state_in& in) {
 
 int qwen4_moe_npu::Impl::read_context(saved_context& c, int kv_from) {
     const int L = this->model.save(c.snap, kv_from);
+    c.kv_format = q4m::tq4::kKvRowsBf16;
+    c.kv_source = q4m::tq4::plane4() ? q4m::tq4::kKvSourcePlane4 : q4m::tq4::kKvSourceSlot;
     const size_t head = image_tokens(c.snap.tokens, c.snap.kv_from) * D;
     c.rows.assign(this->seq_rows.begin() + std::min(head, this->seq_rows.size()), this->seq_rows.end());
     // the drafter's context goes with it, so a restore drafts what this sequence would (its taps go in now, as the
@@ -696,6 +712,8 @@ int qwen4_moe_npu::Impl::read_context(saved_context& c, int kv_from) {
 
 int qwen4_moe_npu::Impl::write_context(const saved_context& c, bool rows_only) {
     if (!c.snap.filled) return -1;
+    if (c.kv_format != q4m::tq4::kKvRowsBf16) return -1;
+    if (c.kv_source != (q4m::tq4::plane4() ? q4m::tq4::kKvSourcePlane4 : q4m::tq4::kKvSourceSlot)) return -1;
     const size_t head = image_tokens(c.snap.tokens, c.snap.kv_from) * D;
     if (this->seq_rows.size() < head) return -1;   // the rows before kv_from are not live
     const int L = rows_only ? this->model.load_rows(c.snap) : this->model.load(c.snap);
