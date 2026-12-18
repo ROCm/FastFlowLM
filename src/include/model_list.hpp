@@ -366,13 +366,14 @@ class model_list {
                 entry["context_length"] = record.context_length;
             }
             nlohmann::json input = nlohmann::json::array();
-            if (record.completion || record.embedding || record.rerank) input.push_back("text");
+            if (record.completion || record.embedding || record.rerank || record.tts) input.push_back("text");
             if (record.vision) input.push_back("image");
             if (record.audio) input.push_back("audio");
             nlohmann::json output = nlohmann::json::array();
             if (record.embedding) output.push_back("embeddings");
             else if (record.rerank) output.push_back("scores");
             else if (record.completion || record.audio) output.push_back("text");
+            else if (record.tts) output.push_back("audio");
             entry["architecture"] = {{"input_modalities", input}, {"output_modalities", output}};
             nlohmann::json parameters = nlohmann::json::array();
             if (record.tools) {

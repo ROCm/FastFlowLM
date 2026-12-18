@@ -393,7 +393,8 @@ class Parts(unittest.TestCase):
         names = list(ORDER)
         chat, rest = part_suites(names, "chat", "server"), part_suites(names, "rest", "server")
         self.assertEqual(chat, [n for n in ORDER if n in {"chat", *CHAT_PANEL_EXTRA}])
-        self.assertEqual(set(rest), {"serving", "prefix_cache", "api", "shutdown"})
+        # tts stays in rest: build-and-test.yml PART_RUNS lists the chat part's extra suites too.
+        self.assertEqual(set(rest), {"serving", "prefix_cache", "api", "tts", "shutdown"})
         self.assertEqual(sorted(chat + rest), sorted(names))
         # No panel (the whole tier: a push, the queue, the nightly): chat alone.
         self.assertEqual(part_suites(names, "chat", ""), ["chat"])
