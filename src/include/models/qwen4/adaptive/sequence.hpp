@@ -32,9 +32,8 @@ class TextSequence {
 
 public:
     explicit TextSequence(TextPlans plans) : plans_(plans) {
-        // Current prefill guard coverage is 2..33, plus the separate tail.
         if (!plans.generation || !plans.prefill || !plans.tail || !plans.decode ||
-            !plans.rows || plans.rows > 33)
+            !plans.rows || plans.rows > TextPlans::max_rows)
             throw std::invalid_argument("invalid Qwen4 text plans");
     }
     TextSequence(const TextSequence&) = delete;

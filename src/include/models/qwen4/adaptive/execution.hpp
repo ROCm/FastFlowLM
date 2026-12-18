@@ -15,6 +15,7 @@ enum class Drain { Complete, Cancelled, Uncertain };
 /// Handles in one immutable, prepared generation (package, layout and code).
 /// The one-row prefill tail is not a decode, even if they share machine code.
 struct TextPlans {
+    static constexpr size_t max_rows = 33; // derived prefill guards checked for 2..33, plus the separate tail
     uint64_t generation, prefill, tail, decode;
     size_t rows;
     bool operator==(const TextPlans&) const = default;
