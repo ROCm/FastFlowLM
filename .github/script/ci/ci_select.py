@@ -549,10 +549,10 @@ class Manifest:
 # The decision: changes._decide's steps, with each path rule asked of the
 # manifest match instead of a regex.
 
-def _families(m: Match, xclbin_families: dict) -> Optional[tuple]:
+def _families(m: Match, xclbin_families: dict, tables: changes.FamilyTables) -> Optional[tuple]:
     fam = m.get("families")
     if fam == "by-path":
-        return changes.engine_families(m.path, xclbin_families)
+        return changes.engine_families(m.path, xclbin_families, tables)
     if isinstance(fam, list):
         return m.rule.label(m.path), tuple(fam)
     return None
@@ -710,13 +710,13 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     # engine-build-ci facets decide it here, so it sees no product file.
     linked = next((f for f in code if "dll" in matches[f].link_areas and "devkit-ci" not in matches[f].tags), None)
     if linked is not None:
-        d.devkit_families = changes.every_engine_family(devkit_engines)
+        d.devkit_families = changes.every_engine_family(devkit_engines, head_catalog_text)
         d.devkit_everything = True
         # A dev-kit file whose reach is not known keeps the whole tier (changes.py tier_block).
         d.tier_block = d.tier_block or changes.devkit_wide(files, devkit_engines, git)[1]
         d.reasons.append(f"{linked} (linked by the dev-kit engines): every dev-kit engine's families")
     else:
-        changes.add_devkit_families(d, files, [], devkit_engines, git, engine_libs)
+        changes.add_devkit_families(d, files, [], devkit_engines, git, engine_libs, head_catalog_text)
         if d.devkit_build is not None and any("engine-build-ci" in matches[f].tags for f in code):
             d.devkit_build = None
     d.suites = set()
@@ -757,6 +757,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
     gpu_fams = changes.gpu_families(head_catalog)
     d.gpu_smallest = changes.gpu_smallest_models(head_catalog)
     xclbin_families = changes.xclbin_folders(head_catalog)
+    tables = changes.with_written_rows(changes.family_tables(devkit_engines, head_catalog, git, root))
     gpu_code = []
     for path in code:
         m = matches[path]
@@ -764,7 +765,7 @@ def _decide(files: Optional[list], matches: dict, git, head_catalog_text, devkit
             d.build_only.append(path)
             d.reasons.append(f"{path}: packaged or checks a package ({m.rule.label(path)}): packages build")
             continue
-        hit = _families(m, xclbin_families)
+        hit = _families(m, xclbin_families, tables)
         if m.get("gpu"):
             gpu_code.append(path)
             if hit is None:

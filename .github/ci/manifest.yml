@@ -218,7 +218,7 @@ rules:
   - {paths: ["src/xclbins/{Whisper-V3-Turbo-NPU2,Whisper-Medium-NPU2,Confucius4-R2T2-NPU2}/**"],
      impact: asr, families: by-path}
 
-  # One family's code (changes.py SUBSYSTEMS, ENGINES, CORE_FAMILIES).
+  # One family's code (changes.py SUBSYSTEMS, family_tables, CORE_FAMILIES).
   - {paths: ["src/{common,include}/cohere_asr/**"], impact: family, families: [cohere-transcribe2]}
   - {paths: ["src/{common,include}/parakeet_tdt/**"], impact: family, families: [parakeet-tdt-v2, parakeet-tdt-v3]}
   - {paths: ["src/{common,include}/AutoEmbeddingModel/modeling_gemma_embedding.*"], impact: family,

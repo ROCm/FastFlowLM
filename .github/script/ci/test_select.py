@@ -672,17 +672,21 @@ class Rules(unittest.TestCase):
                     self.assertEqual(ours["hipep_families"], touched)
 
     def test_frontend_families(self):
-        # changes.add_family_hit decides for both: a frontend's families are one model each on a
-        # pull request, bar the draft families, whose frontend serves an MTP assistant and a DFlash
-        # draft (every model, so both kinds run); the lfm3 frontend is not d1's. The gemma4e
-        # frontend also reaches gemma4-moe, whose Gemma4_Moe wraps it.
-        for files, full, one in ((["src/common/AutoModel/modeling_gemma4e.cpp"],
-                                  "gemma4e-dflash,gemma4e-dflash-flash", "gemma4-moe,gemma4e,gemma4e-flash"),
-                                 (["src/common/AutoModel/modeling_lfm3.cpp"], "", "lfm3,lfm3-dspark")):
+        # changes.add_family_hit decides for both: a frontend's families (changes.family_tables)
+        # are one model each on a pull request, bar the draft families, whose frontend serves an
+        # MTP assistant and a DFlash draft (every model, so both kinds run); the lfm3 frontend is
+        # not d1's. The gemma4e frontend also reaches gemma4-moe, whose Gemma4_Moe wraps it.
+        tables = changes.family_tables(Shared.load().engines, changes.load_catalog(Shared.catalog))
+        gemma4e, lfm3 = set(tables.frontend("gemma4e")), set(tables.frontend("lfm3"))
+        self.assertEqual(("gemma4-moe" in gemma4e, "d1" in lfm3), (True, False))
+        for files, fams in ((["src/common/AutoModel/modeling_gemma4e.cpp"], gemma4e),
+                            (["src/common/AutoModel/modeling_lfm3.cpp"], lfm3)):
             with self.subTest(files=files):
                 legacy, ours = both(files)
                 self.assertEqual({k: (legacy[k], ours[k]) for k in legacy if legacy[k] != ours[k]}, {})
-                self.assertEqual((ours["families"], ours["one_model_families"]), (full, one))
+                full = fams & changes.TWO_DRAFTER_FAMILIES
+                self.assertEqual((ours["families"], ours["one_model_families"]),
+                                 (",".join(sorted(full)), ",".join(sorted(fams - full))))
 
     def test_after_swap_uses_the_manifest(self):
         # A push after a swap commit: the files since it are decided by the

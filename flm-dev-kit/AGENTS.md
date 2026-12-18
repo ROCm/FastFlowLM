@@ -224,7 +224,7 @@ or builds the packages they are tested in (`devkit_stage.py`, `devkit_overlay.py
 and the NPU test harness that decides whether they pass: `../.github/script/npu_test/`, the
 `npu-test` and `install-package` actions; `devkit_swap.py SWAP_CI_PATHS`): `verify` then refuses
 the swap, the *Dev-kit swap pending* step says so, and the pull request has to be split (the CI change first). `changes.py` is not on that list: a
-new model family needs its engine table. `verify` and `check` run from the pull request's own merge
+new model can still need a line there (a `SUBSYSTEMS` row, an `XCLBIN_NO_BITSTREAM` exclusion). `verify` and `check` run from the pull request's own merge
 commit, so they keep the flow honest but are no enforcement boundary: reviewers must read any
 `.github/` change in a pull request that touches `../src/lib/` or `../src/xclbins/`, and the real
 guarantee is that review plus branch protection.
@@ -241,9 +241,10 @@ committed only by the swap:
    `FLM_Xclbin/kernel_assignment.json` and `.md`, `build_units.json` and the RTP lock as needed.
 2. Add the product side: the catalog entry in `../src/model_list.json` (and its records in
    `model_info.json`: one for each file in its `files` and none for any other file, such as the
-   model card `README.md` or `LICENSE`; `../src/create_new_model.md` step 7), the frontend, the
-   engine's line in `FLM_ENGINE_LINK_LIBS` (`../src/CMakeLists.txt`), and the engine
-   table in `../.github/script/ci/changes.py`. Do not add anything under `../src/lib/` or
+   model card `README.md` or `LICENSE`; `../src/create_new_model.md` step 7), the frontend and
+   the engine's line in `FLM_ENGINE_LINK_LIBS` (`../src/CMakeLists.txt`); no engine table row:
+   `../.github/script/ci/changes.py` reads the families an engine and a frontend serve from
+   `engines.json` and the `builtin_frontends.cpp` registrations. Do not add anything under `../src/lib/` or
    `../src/xclbins/`, and do not change the NPU test harness (`../.github/script/npu_test/`) in this
    pull request: it is swap CI (above). A new family needs no `plan.py` entry (the pr tier then
    takes its smallest model); a pr-tier entry or a new suite goes in a pull request of its own.
@@ -271,8 +272,7 @@ fetch --run <its run id>` and push: the swap commit takes every file its manifes
 Keep in sync, in the same pull request: `FLM_Xclbin/build_units.json` (every directory with a
 Makefile and its `MODEL_TYPE`s), `FLM_Xclbin/kernel_assignment.json` and `.md` (model → folder → slot
 → artifact), `FLM_DLL/engines.json` (engine → families, models, uses; shared units;
-`served_elsewhere`), `FLM_Xclbin/rtp_addresses.lock.txt`, and the engine table in
-`../.github/script/ci/changes.py`. **The dev kit is the source of what `flm` ships:** every NPU
+`served_elsewhere`) and `FLM_Xclbin/rtp_addresses.lock.txt`. **The dev kit is the source of what `flm` ships:** every NPU
 (`aie2p`) model in `../src/model_list.json` needs a `kernel_assignment.json` entry whose folder is
 its xclbin folder (a tag that only reuses another model's kernels names that folder in
 `xclbin_folder` instead) and an `engines.json` engine listing it; every assigned slot ships as

@@ -885,8 +885,9 @@ def main_moved(git: Git, since: str, until: str) -> list[str]:
 # npu-test and install-package actions). A pull request that changes any of
 # them gets no verified swap: its own code would vouch for it (the checks
 # run from the pull request's merge commit). changes.py is not here: a new
-# model family needs its engine table (ENGINES) and comes with its swap;
-# what it decides runs from the pull request's code whatever this says.
+# model can still need a line in it (a SUBSYSTEMS row, an
+# XCLBIN_NO_BITSTREAM exclusion) and comes with its swap; what it decides
+# runs from the pull request's code whatever this says.
 # verify does not depend on it: main_moved uses this file's copy of its
 # NON_CODE.
 # npu_test's pr-tier table (plan.py PR_CHAT) needs no entry for a new

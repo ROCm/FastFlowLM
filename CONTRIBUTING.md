@@ -52,8 +52,9 @@ and the full refresh: "Prebuilt binaries" in [flm-dev-kit/AGENTS.md](flm-dev-kit
 kernels under `flm-dev-kit/FLM_Xclbin/`) with its `engines.json` and `kernel_assignment.json`
 entries, its `src/model_list.json` entry and `src/model_info.json` records (one for each file in
 its `files`, none for the model card `README.md`, `LICENSE` or any other file it does not
-download), the engine's line in `FLM_ENGINE_LINK_LIBS` (`src/CMakeLists.txt`) and the engine
-table in `.github/script/ci/changes.py`, but nothing under
+download) and the engine's line in `FLM_ENGINE_LINK_LIBS` (`src/CMakeLists.txt`), but no engine
+table row (`.github/script/ci/changes.py` reads the families an engine and a frontend serve from
+`engines.json` and the `builtin_frontends.cpp` registrations), nothing under
 `src/lib/` or `src/xclbins/` and no change to the NPU test harness (`.github/script/npu_test/`,
 which goes in a pull request of its own: a swap cannot come with it; a new family needs no entry
 there, except one that reasons even when asked not to, whose `ALWAYS_THINKS_FAMILIES` line in
