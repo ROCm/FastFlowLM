@@ -223,7 +223,7 @@ The server log shows each decision:
 [FLM]  Prefix cache: dropping slot 134, the least recently used end snapshot (1097 tokens)
 ```
 
-Each `/v1/chat/completions` response also carries what the cache did for it in `usage.flm_prefix_cache` (an FLM extension that OpenAI clients ignore): `lookup` (`hit` or `miss`), the `slot` and `slot_type` it resumed from (`boundary` is a shared start, `end` a whole earlier prompt) and `matched_tokens`, or the `miss_reason`; the snapshots it `saved` and `dropped`, how full the cache is, and a `hint` when the cache could serve requests like it better.
+Each `/v1/chat/completions` response also carries what the cache did for it in `usage.flm_prefix_cache` (an FLM extension that OpenAI clients ignore): `lookup` (`hit` or `miss`), the `slot` and `slot_type` it resumed from (`boundary` is a shared start, `end` a whole earlier prompt) and `matched_tokens`, or the `miss_reason`; the snapshots it `saved` and `dropped`, how full the cache is, and a `hint` when the cache could serve requests like it better. Models that save the shared start only (`qwen3.8-mtp:27b`, `qwen3.8-dflash2:27b`) add `"end_snapshots": false`.
 
 ---
 
