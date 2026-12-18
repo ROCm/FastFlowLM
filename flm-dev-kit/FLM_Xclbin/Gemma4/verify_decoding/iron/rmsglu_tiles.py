@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from iron.model_config import ModelConfig
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from ml_dtypes import bfloat16
 
 from utils import comment_print, mlir_context, tile_with_location, lock_acquire, lock_release, dma_port, connect_port
@@ -70,40 +70,40 @@ class rms_residual_l8_tile(AIE_CT_IP):
         self.y_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
         self.x_prod_lock = aie.lock(self.ct, lock_id = 4, init = 2)
         self.x_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
-        self.core_func = ctx.func("rms_residual_l8", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty] + [self.x_ty] * KL)
+        self.core_func = ctx.func("rms_residual_l8", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty] + [self.x_ty] * KL, link_with = self.link_with)
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.core_func(self.y, self.x_ping, self.x_pong, self.w_buffer, *self.residual)
 
         @aie.mem(self.ct)
         def mem_body(block):
-            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[2])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[2])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_ping, offset = 0, len = self.D)
+                aie.dma_bd(self.x_ping, offset = 0, transfer_len = self.D)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[11])
             with block[11]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_pong, offset = 0, len = self.D)
+                aie.dma_bd(self.x_pong, offset = 0, transfer_len = self.D)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[1])
             with block[2]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest = block[3], chain = block[5])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest = block[3], chain = block[5])
             with block[3]:      # the four norm weight vectors, once per dispatch
                 lock_acquire(self.w_prod_lock, 1)
-                aie.dma_bd(self.w_buffer, offset = 0, len = 4 * self.D)
+                aie.dma_bd(self.w_buffer, offset = 0, transfer_len = 4 * self.D)
                 lock_release(self.w_cons_lock, 1)
                 aie.next_bd(block[3])
             with block[5]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[6], chain = block[10])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[6], chain = block[10])
             with block[6]:      # one packet per row: 1 header word at y[14:16], then D elements
                 lock_acquire(self.y_cons_lock, 1)
-                aie.dma_bd(self.y, offset = 14, len = self.D + 2)
+                aie.dma_bd(self.y, offset = 14, transfer_len = self.D + 2)
                 lock_release(self.y_prod_lock, 1)
                 aie.next_bd(block[6])
             with block[10]:
@@ -140,18 +140,18 @@ class glu_l8_tile(AIE_CT_IP):
         self.x_cons_lock = aie.lock(self.ct, lock_id = 1, init = 0)
         self.y_prod_lock = aie.lock(self.ct, lock_id = 2, init = 2)
         self.y_cons_lock = aie.lock(self.ct, lock_id = 3, init = 0)
-        self.glu = aie.external_func("glu_l8", [self.y_ty, self.y_ty, self.x_ty, self.x_ty])
+        self.glu = aie.external_func("glu_l8", [self.y_ty, self.y_ty, self.x_ty, self.x_ty], link_with = self.link_with)
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.glu(self.y_buffer_0, self.y_buffer_1, self.x_buffer_0, self.x_buffer_1)
 
         @aie.mem(self.ct)
         def mem_body(block):
-            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest = block[1], chain = block[3])
+            aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest = block[1], chain = block[3])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
                 aie.dma_bd(self.x_buffer_0)
@@ -163,7 +163,7 @@ class glu_l8_tile(AIE_CT_IP):
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[1])
             with block[3]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[4], chain = block[6])
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[4], chain = block[6])
             with block[4]:
                 lock_acquire(self.y_cons_lock, 1)
                 aie.dma_bd_packet(0, int(proj_x_in_pkt_id.to_down))
@@ -223,12 +223,12 @@ class glu_stage_mt(AIE_MT_IP):
             aie.dma_start(aie.DMAChannelDir.S2MM, 0, dest = block[1], chain = block[3])
             with block[1]:
                 lock_acquire(self.prod, 1)
-                aie.dma_bd(self.buf_0, offset = 0, len = n)
+                aie.dma_bd(self.buf_0, offset = 0, transfer_len = n)
                 lock_release(self.cons, 1)
                 aie.next_bd(block[2])
             with block[2]:
                 lock_acquire(self.prod, 1)
-                aie.dma_bd(self.buf_1, offset = 0, len = n)
+                aie.dma_bd(self.buf_1, offset = 0, transfer_len = n)
                 lock_release(self.cons, 1)
                 aie.next_bd(block[1])
             with block[3]:
@@ -237,7 +237,7 @@ class glu_stage_mt(AIE_MT_IP):
                 with block[k]:
                     lock_acquire(self.cons, 1)
                     # raw [b][t][32] -> [half][t][cb = 8][32]:  address = half * 2048 + t * 32 + cb * 256 + c32   (b = 8 half + cb)
-                    aie.dma_bd(buf, offset = 0, len = n, dimensions = [(2, 8 * 16 * 16), (KL, 32), (8, 32 * KL), (32, 1)])
+                    aie.dma_bd(buf, offset = 0, transfer_len = n, sizes = [dim[0] for dim in [(2, 8 * 16 * 16), (KL, 32), (8, 32 * KL), (32, 1)]], strides = [dim[1] for dim in [(2, 8 * 16 * 16), (KL, 32), (8, 32 * KL), (32, 1)]])
                     lock_release(self.mid if tap else self.prod, 1)
                     aie.next_bd(block[4 + (k - 4 + 1) % 2])
             with block[6]:
@@ -249,13 +249,13 @@ class glu_stage_mt(AIE_MT_IP):
                 with block[7]:
                     lock_acquire(self.mid, 1)
                     aie.dma_bd_packet(0, self.tap_pkt_id)
-                    aie.dma_bd(self.buf_0, offset = 0, len = n)
+                    aie.dma_bd(self.buf_0, offset = 0, transfer_len = n)
                     lock_release(self.prod, 1)
                     aie.next_bd(block[9])
                 with block[9]:
                     lock_acquire(self.mid, 1)
                     aie.dma_bd_packet(0, self.tap_pkt_id)
-                    aie.dma_bd(self.buf_1, offset = 0, len = n)
+                    aie.dma_bd(self.buf_1, offset = 0, transfer_len = n)
                     lock_release(self.prod, 1)
                     aie.next_bd(block[7])
             with block[8]:
@@ -300,7 +300,7 @@ class y_rows_mt(AIE_MT_IP):
             for r in range(R):
                 with block[1 + r]:
                     lock_acquire(self.prod, 1)
-                    aie.dma_bd(self.buf, offset = r * rnd, len = rnd)
+                    aie.dma_bd(self.buf, offset = r * rnd, transfer_len = rnd)
                     lock_release(self.cons, 1)
                     aie.next_bd(block[1 + (r + 1) % R])
             with block[R + 1]:
@@ -308,7 +308,7 @@ class y_rows_mt(AIE_MT_IP):
             with block[R + 2]:
                 lock_acquire(self.cons, R)
                 aie.dma_bd_packet(0, self.out_pkt_id)
-                aie.dma_bd(self.buf, offset = 0, len = R * rnd, dimensions = [(KL, 32), (R, rnd), (16, 32 * KL), (32, 1)])
+                aie.dma_bd(self.buf, offset = 0, transfer_len = R * rnd, sizes = [dim[0] for dim in [(KL, 32), (R, rnd), (16, 32 * KL), (32, 1)]], strides = [dim[1] for dim in [(KL, 32), (R, rnd), (16, 32 * KL), (32, 1)]])
                 lock_release(self.mid if tap else self.prod, R if not tap else 1)
                 aie.next_bd(block[R + 2])
             with block[R + 3]:
@@ -320,7 +320,7 @@ class y_rows_mt(AIE_MT_IP):
                 with block[R + 4]:
                     lock_acquire(self.mid, 1)
                     aie.dma_bd_packet(0, self.tap_pkt_id)
-                    aie.dma_bd(self.buf, offset = 0, len = R * rnd)
+                    aie.dma_bd(self.buf, offset = 0, transfer_len = R * rnd)
                     lock_release(self.prod, R)
                     aie.next_bd(block[R + 4])
             with block[R + 6]:
@@ -366,9 +366,9 @@ class proj_x_replay_mt_glu(proj_x_replay_mt):
                             lock_acquire(arg["prod_lock"] if j == 0 else chain_lock, ph[k - 1].credits if j == 0 else 1)
                             if getattr(p, "glu_rounds", 0):
                                 chunk = KL * p.x_dim // p.glu_rounds
-                                aie.dma_bd(arg["buffer"], offset = j * chunk, len = chunk)
+                                aie.dma_bd(arg["buffer"], offset = j * chunk, transfer_len = chunk)
                             else:
-                                aie.dma_bd(arg["buffer"], offset = 0, len = KL * p.x_dim)
+                                aie.dma_bd(arg["buffer"], offset = 0, transfer_len = KL * p.x_dim)
                             if j == c - 1:
                                 lock_release(p.chan["cons_locks"][0], p.credits)
                             else:
@@ -383,13 +383,15 @@ class proj_x_replay_mt_glu(proj_x_replay_mt):
                             aie.dma_bd_packet(0, self.x_pkt_id)
                             if glu_fed:
                                 # landed as [slice j][t][256]: per 256-column slice [kt = 32][t][k8 = 8]
-                                aie.dma_bd(arg["stage"]["buffer"], offset = 0, len = KL * arg["x_dim"],
-                                           dimensions = [(arg["x_dim"] // self.x_slice_size, KL * self.x_slice_size), (self.x_slice_size // 8, 8),
-                                                         (KL, self.x_slice_size), (8, 1)])
+                                aie.dma_bd(arg["stage"]["buffer"], offset = 0, transfer_len = KL * arg["x_dim"],
+                                           sizes = [dim[0] for dim in [(arg["x_dim"] // self.x_slice_size, KL * self.x_slice_size), (self.x_slice_size // 8, 8),
+                                                         (KL, self.x_slice_size), (8, 1)]], strides = [dim[1] for dim in [(arg["x_dim"] // self.x_slice_size, KL * self.x_slice_size), (self.x_slice_size // 8, 8),
+                                                         (KL, self.x_slice_size), (8, 1)]])
                             else:
-                                aie.dma_bd(arg["stage"]["buffer"], offset = 0, len = KL * arg["x_dim"],
-                                           dimensions = [(arg["x_dim"] // self.x_slice_size, self.x_slice_size), (self.x_slice_size // 8, 8),
-                                                         (KL, arg["x_dim"]), (8, 1)])
+                                aie.dma_bd(arg["stage"]["buffer"], offset = 0, transfer_len = KL * arg["x_dim"],
+                                           sizes = [dim[0] for dim in [(arg["x_dim"] // self.x_slice_size, self.x_slice_size), (self.x_slice_size // 8, 8),
+                                                         (KL, arg["x_dim"]), (8, 1)]], strides = [dim[1] for dim in [(arg["x_dim"] // self.x_slice_size, self.x_slice_size), (self.x_slice_size // 8, 8),
+                                                         (KL, arg["x_dim"]), (8, 1)]])
                             if k + 1 < f:
                                 lock_release(arg["cons_locks"][k + 1], 1)
                             else:

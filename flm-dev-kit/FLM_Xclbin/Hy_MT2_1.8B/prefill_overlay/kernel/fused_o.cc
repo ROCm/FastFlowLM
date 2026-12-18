@@ -20,4 +20,5 @@ namespace at {
 }
 
 #define DQ_EVEN 0
+#define FUSED_SYMBOL fused_o
 #include "dispatch.h"

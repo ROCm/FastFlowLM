@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from constants import L_TOKENS
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
@@ -33,7 +33,7 @@ class _RoPE8(AIE_CT_IP):
     rtp_name = "RTP_RoPE_SKIP_KV"
 
     def __init__(self, tile: tile_with_location, ctx: mlir_context, DH: int, DQ: int, DK: int, DV: int,
-                 stack_size: int, link_with: str, func_name: str, rtp_name: str):
+                 stack_size: int, link_with: str, func_name: str, rtp_name: str, rtp_address: int):
         super().__init__(tile, stack_size = stack_size, link_with = link_with)
         assert L_TOKENS > 1, "RoPE8 is the verify design's tile; the decode RoPE is iron/RoPE.py"
         comment_print(f"Initializing {func_name} (8-token) at ({self.ct_row}, {self.ct_col}), DH {DH}, L_TOKENS {L_TOKENS}")
@@ -56,13 +56,15 @@ class _RoPE8(AIE_CT_IP):
         self.rope_prod_lock = aie.lock(self.ct, lock_id = 8, init = 1)
         self.rope_cons_lock = aie.lock(self.ct, lock_id = 9, init = 0)
 
-        self.SKIP_KV = ctx.buffer(f"{rtp_name}_{r}_{c}", self.located_tile, ctx.data_tys["RTP_ty"], use_write_rtp = True)
-        self.rope = ctx.func(func_name, [self.rows_ty, self.rows_ty, self.rows_ty, self.rows_ty, self.table_ty, ctx.data_tys["RTP_ty"]])
+        # Pinned: the gemma4e_dflash engine compiles this address in
+        # (rtp_expected/fused8x_GEMMA4_E4B.txt is the committed copy).
+        self.SKIP_KV = ctx.buffer(f"{rtp_name}_{r}_{c}", self.located_tile, ctx.data_tys["RTP_ty"], use_write_rtp = True, use_address = rtp_address)
+        self.rope = ctx.func(func_name, [self.rows_ty, self.rows_ty, self.rows_ty, self.rows_ty, self.table_ty, ctx.data_tys["RTP_ty"]], link_with = self.link_with)
         self.func_name = func_name
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.rope(self.q_buffer, self.kv_buffer, self.qkv_buffer_0, self.qkv_buffer_1, self.rope_buffer, self.SKIP_KV)
@@ -133,10 +135,10 @@ class _RoPE8(AIE_CT_IP):
 class RoPE8(_RoPE8):
     def __init__(self, tile: tile_with_location, ctx: mlir_context, model_config: ModelConfig, stack_size: int = 1024 * 4, link_with: str = "rope.o"):
         super().__init__(tile, ctx, model_config.DH, model_config.DQ, model_config.DK, model_config.DV, stack_size, link_with,
-                         "rope", "RTP_RoPE_SKIP_KV")
+                         "rope", "RTP_RoPE_SKIP_KV", 40960)
 
 
 class SWA_RoPE8(_RoPE8):
     def __init__(self, tile: tile_with_location, ctx: mlir_context, model_config: ModelConfig, stack_size: int = 1024 * 4, link_with: str = "swa_rope.o"):
         super().__init__(tile, ctx, model_config.SWA_DH, model_config.SWA_DQ, model_config.SWA_DK, model_config.SWA_DV, stack_size, link_with,
-                         "swa_rope", "RTP_SWA_RoPE_SKIP_KV")
+                         "swa_rope", "RTP_SWA_RoPE_SKIP_KV", 20480)

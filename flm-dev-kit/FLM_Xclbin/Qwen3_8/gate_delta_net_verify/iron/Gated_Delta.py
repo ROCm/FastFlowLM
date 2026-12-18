@@ -10,8 +10,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant
 from constants import L_TOKENS
 
 from utils import AIE_MT_IP, dma_port, mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
@@ -100,13 +100,13 @@ class delta_core(AIE_CT_IP):
             self.CT_Q_K_V_in_ty,self.CT_Q_K_V_in_ty,
             self.CT_O_ty,
             np.int32, self.ping_pong_ty
-        ])
-        self.pp_reset = ctx.func("gate_delta_net_pp_reset", [self.ping_pong_ty])
+        ], link_with = link_with)
+        self.pp_reset = ctx.func("gate_delta_net_pp_reset", [self.ping_pong_ty], link_with = link_with)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             # the flags are zero only after a new hw_context, not after an app switch in one context
             self.pp_reset(self.ping_pong_buf[0])
@@ -140,32 +140,32 @@ class delta_core(AIE_CT_IP):
                 s1 = aie.dma_start(aie.DMAChannelDir.S2MM, 1, dest=block[4], chain=block[10])
             with block[4]:
                 lock_acquire(self.CT_K_prod_lock, 1)
-                aie.dma_bd(self.CT_K_buffer[0], offset=0, len=self.actual_valid_qkv_data_size)
+                aie.dma_bd(self.CT_K_buffer[0], offset=0, transfer_len=self.actual_valid_qkv_data_size)
                 lock_release(self.CT_K_con_lock, 1)
                 aie.next_bd(block[5])
             with block[5]:
                 lock_acquire(self.CT_V_prod_lock, 1)
-                aie.dma_bd(self.CT_V_buffer[0], offset=0, len=self.actual_valid_qkv_data_size)
+                aie.dma_bd(self.CT_V_buffer[0], offset=0, transfer_len=self.actual_valid_qkv_data_size)
                 lock_release(self.CT_V_con_lock, 1)
                 aie.next_bd(block[6])
             with block[6]:
                 lock_acquire(self.CT_Q_prod_lock, 1)
-                aie.dma_bd(self.CT_Q_buffer[0], offset=0, len=self.actual_valid_qkv_data_size)
+                aie.dma_bd(self.CT_Q_buffer[0], offset=0, transfer_len=self.actual_valid_qkv_data_size)
                 lock_release(self.CT_Q_con_lock, 1)
                 aie.next_bd(block[7])
             with block[7]:
                 lock_acquire(self.CT_K_prod_lock, 1)
-                aie.dma_bd(self.CT_K_buffer[1], offset=0, len=self.actual_valid_qkv_data_size)
+                aie.dma_bd(self.CT_K_buffer[1], offset=0, transfer_len=self.actual_valid_qkv_data_size)
                 lock_release(self.CT_K_con_lock, 1)
                 aie.next_bd(block[8])
             with block[8]:
                 lock_acquire(self.CT_V_prod_lock, 1)
-                aie.dma_bd(self.CT_V_buffer[1], offset=0, len=self.actual_valid_qkv_data_size)
+                aie.dma_bd(self.CT_V_buffer[1], offset=0, transfer_len=self.actual_valid_qkv_data_size)
                 lock_release(self.CT_V_con_lock, 1)
                 aie.next_bd(block[9])
             with block[9]:
                 lock_acquire(self.CT_Q_prod_lock, 1)
-                aie.dma_bd(self.CT_Q_buffer[1], offset=0, len=self.actual_valid_qkv_data_size)
+                aie.dma_bd(self.CT_Q_buffer[1], offset=0, transfer_len=self.actual_valid_qkv_data_size)
                 lock_release(self.CT_Q_con_lock, 1)
                 aie.next_bd(block[4])
             with block[10]:
@@ -300,25 +300,25 @@ class delta_net_mt(AIE_MT_IP):
                 with block[cur_BD]:
                     cur_BD = cur_BD+1
                     lock_acquire(self.MT_S_IN_con_lock_ping, 1)
-                    aie.dma_bd(self.MT_S_IN_buffer[0], offset=row*self.DV_chunk, len=self.CT_S_chunk_size, dimensions=self.S_MT_TO_CT)
+                    aie.dma_bd(self.MT_S_IN_buffer[0], offset=row*self.DV_chunk, transfer_len=self.CT_S_chunk_size, sizes = [dim[0] for dim in self.S_MT_TO_CT], strides = [dim[1] for dim in self.S_MT_TO_CT])
                     lock_release(self.MT_S_IN_prod_lock_ping, 1)
                     aie.next_bd(block[cur_BD])
                 with block[cur_BD]:
                     cur_BD+= 1
                     lock_acquire(self.MT_S_IN_con_lock_pong, 1)
-                    aie.dma_bd(self.MT_S_IN_buffer[1], offset=row*self.DV_chunk, len=self.CT_S_chunk_size, dimensions=self.S_MT_TO_CT)
+                    aie.dma_bd(self.MT_S_IN_buffer[1], offset=row*self.DV_chunk, transfer_len=self.CT_S_chunk_size, sizes = [dim[0] for dim in self.S_MT_TO_CT], strides = [dim[1] for dim in self.S_MT_TO_CT])
                     lock_release(self.MT_S_IN_prod_lock_pong, 1)
                     aie.next_bd(block[cur_BD])
                 with block[cur_BD]:
                     cur_BD+= 1
                     lock_acquire(self.MT_S_IN_con_lock_3, 1)
-                    aie.dma_bd(self.MT_S_IN_buffer[2], offset=row*self.DV_chunk, len=self.CT_S_chunk_size, dimensions=self.S_MT_TO_CT)
+                    aie.dma_bd(self.MT_S_IN_buffer[2], offset=row*self.DV_chunk, transfer_len=self.CT_S_chunk_size, sizes = [dim[0] for dim in self.S_MT_TO_CT], strides = [dim[1] for dim in self.S_MT_TO_CT])
                     lock_release(self.MT_S_IN_prod_lock_3, 1)   
                     aie.next_bd(block[cur_BD])                                     
                 with block[cur_BD]:
                     cur_BD+= 1
                     lock_acquire(self.MT_S_IN_con_lock_4, 1)
-                    aie.dma_bd(self.MT_S_IN_buffer[3], offset=row*self.DV_chunk, len=self.CT_S_chunk_size, dimensions=self.S_MT_TO_CT)
+                    aie.dma_bd(self.MT_S_IN_buffer[3], offset=row*self.DV_chunk, transfer_len=self.CT_S_chunk_size, sizes = [dim[0] for dim in self.S_MT_TO_CT], strides = [dim[1] for dim in self.S_MT_TO_CT])
                     lock_release(self.MT_S_IN_prod_lock_4, 1)                        
                     aie.next_bd(block[cur_BD-4])
 
@@ -331,19 +331,19 @@ class delta_net_mt(AIE_MT_IP):
             for row in range(self.NUM_CT_PER_COLUMN):
                 with block[cur_BD]:
                     cur_BD += 1
-                    s1 = aie.dma_start(aie.DMAChannelDir.S2MM, channel_index=self.CT_to_MT_port_idx[row],
+                    s1 = aie.dma_start(aie.DMAChannelDir.S2MM, channel=self.CT_to_MT_port_idx[row],
                                 dest=block[cur_BD], chain=block[cur_BD+2]
                                 )
                 with block[cur_BD]:
                     cur_BD +=1
                     lock_acquire(list_of_vect_out_lock_order[row], 1)
-                    aie.dma_bd(self.MT_vec_out_buffer[0], offset=row*self.DV_chunk, len=self.CT_O_chunk_size, dimensions=self.O_CT_TO_MT)
+                    aie.dma_bd(self.MT_vec_out_buffer[0], offset=row*self.DV_chunk, transfer_len=self.CT_O_chunk_size, sizes = [dim[0] for dim in self.O_CT_TO_MT], strides = [dim[1] for dim in self.O_CT_TO_MT])
                     lock_release(list_of_vect_out_lock_order[row+1], 1)
                     aie.next_bd(block[cur_BD])
                 with block[cur_BD]:
                     cur_BD +=1
                     lock_acquire(list_of_vect_out_lock_order[row], 1)
-                    aie.dma_bd(self.MT_vec_out_buffer[1], offset=row*self.DV_chunk, len=self.CT_O_chunk_size, dimensions=self.O_CT_TO_MT)
+                    aie.dma_bd(self.MT_vec_out_buffer[1], offset=row*self.DV_chunk, transfer_len=self.CT_O_chunk_size, sizes = [dim[0] for dim in self.O_CT_TO_MT], strides = [dim[1] for dim in self.O_CT_TO_MT])
                     lock_release(list_of_vect_out_lock_order[row+1], 1)
                     aie.next_bd(block[cur_BD - 2])
 

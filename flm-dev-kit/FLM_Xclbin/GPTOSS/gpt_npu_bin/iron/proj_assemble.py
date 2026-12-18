@@ -8,10 +8,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import DMAChannelDir, mlir_context, next_bd, tile_with_location, connect_dma, lock_acquire, lock_release
@@ -57,13 +57,13 @@ def proj_assemble(tile: tile_with_location, ctx: mlir_context):
         s0 = aie.dma_start(aie.DMAChannelDir.S2MM, 0, dest = block[1], chain = block[3])
         with block[1]:
             lock_acquire(m_prod_lock_0, 1)
-            aie.dma_bd(y_buffer_0, offset = 0, len = 4 * m + 2)
+            aie.dma_bd(y_buffer_0, offset = 0, transfer_len = 4 * m + 2)
             lock_release(m_prod_lock_1, 1)
             aie.next_bd(block[2])
 
         with block[2]:
             lock_acquire(m_prod_lock_0, 1)
-            aie.dma_bd(y_buffer_1, offset = 0, len = 4 * m + 2)
+            aie.dma_bd(y_buffer_1, offset = 0, transfer_len = 4 * m + 2)
             lock_release(m_prod_lock_1, 1)
             aie.next_bd(block[1])
 
@@ -72,13 +72,13 @@ def proj_assemble(tile: tile_with_location, ctx: mlir_context):
 
         with block[4]:
             lock_acquire(m_prod_lock_1, 1)
-            aie.dma_bd(y_buffer_0, offset = 4 * m + 2, len = 4 * m)
+            aie.dma_bd(y_buffer_0, offset = 4 * m + 2, transfer_len = 4 * m)
             lock_release(m_prod_lock_2, 1)
             aie.next_bd(block[5])
 
         with block[5]:
             lock_acquire(m_prod_lock_1, 1)
-            aie.dma_bd(y_buffer_1, offset = 4 * m + 2, len = 4 * m)
+            aie.dma_bd(y_buffer_1, offset = 4 * m + 2, transfer_len = 4 * m)
             lock_release(m_prod_lock_2, 1)
             aie.next_bd(block[4])
 
@@ -88,13 +88,13 @@ def proj_assemble(tile: tile_with_location, ctx: mlir_context):
 
         with block[7]:
             lock_acquire(m_prod_lock_2, 1)
-            aie.dma_bd(y_buffer_0, offset = 8 * m + 2, len = 4 * m)
+            aie.dma_bd(y_buffer_0, offset = 8 * m + 2, transfer_len = 4 * m)
             lock_release(m_prod_lock_3, 1)
             aie.next_bd(block[8])
 
         with block[8]:
             lock_acquire(m_prod_lock_2, 1)
-            aie.dma_bd(y_buffer_1, offset = 8 * m + 2, len = 4 * m)
+            aie.dma_bd(y_buffer_1, offset = 8 * m + 2, transfer_len = 4 * m)
             lock_release(m_prod_lock_3, 1)
             aie.next_bd(block[7])
 
@@ -104,13 +104,13 @@ def proj_assemble(tile: tile_with_location, ctx: mlir_context):
 
         with block[10]:
             lock_acquire(m_prod_lock_3, 1)
-            aie.dma_bd(y_buffer_0, offset = 12 * m + 2, len = 4 * m)
+            aie.dma_bd(y_buffer_0, offset = 12 * m + 2, transfer_len = 4 * m)
             lock_release(m_cons_lock, 1)
             aie.next_bd(block[11])
 
         with block[11]:
             lock_acquire(m_prod_lock_3, 1)
-            aie.dma_bd(y_buffer_1, offset = 12 * m + 2, len = 4 * m)
+            aie.dma_bd(y_buffer_1, offset = 12 * m + 2, transfer_len = 4 * m)
             lock_release(m_cons_lock, 1)
             aie.next_bd(block[10])
 
@@ -162,25 +162,25 @@ def proj_assemble(tile: tile_with_location, ctx: mlir_context):
 
         with block[21]:
             lock_acquire(x_cons_lock_0, 1)
-            aie.dma_bd(x_buffer_0, offset=0, len = MVM_INTERLEAVE_SIZE )
+            aie.dma_bd(x_buffer_0, offset=0, transfer_len = MVM_INTERLEAVE_SIZE )
             lock_release(x_cons_lock_1, 1)
             aie.next_bd(block[22])
 
         with block[22]:
             lock_acquire(x_cons_lock_0, 1)
-            aie.dma_bd(x_buffer_1, offset=0, len = MVM_INTERLEAVE_SIZE )
+            aie.dma_bd(x_buffer_1, offset=0, transfer_len = MVM_INTERLEAVE_SIZE )
             lock_release(x_cons_lock_1, 1)
             aie.next_bd(block[23])
 
         with block[23]:
             aie.use_lock(x_cons_lock_0, aie.LockAction.AcquireGreaterEqual, value = 1)
-            aie.dma_bd(x_buffer_2, offset=0, len = MVM_INTERLEAVE_SIZE )
+            aie.dma_bd(x_buffer_2, offset=0, transfer_len = MVM_INTERLEAVE_SIZE )
             aie.use_lock(x_cons_lock_1, aie.LockAction.Release, value = 1)
             aie.next_bd(block[24])
 
         with block[24]:
             aie.use_lock(x_cons_lock_0, aie.LockAction.AcquireGreaterEqual, value = 1)
-            aie.dma_bd(x_buffer_3, offset=0, len = MVM_INTERLEAVE_SIZE )
+            aie.dma_bd(x_buffer_3, offset=0, transfer_len = MVM_INTERLEAVE_SIZE )
             aie.use_lock(x_cons_lock_1, aie.LockAction.Release, value = 1)
             aie.next_bd(block[21])
 
@@ -188,66 +188,66 @@ def proj_assemble(tile: tile_with_location, ctx: mlir_context):
             aie.dma_start(DMAChannelDir.MM2S, 2, dest=block[26], chain=block[30])
         with block[26]:
             lock_acquire(x_cons_lock_1, 1)
-            aie.dma_bd(x_buffer_0, offset=MVM_INTERLEAVE_SIZE, len = MVM_INTERLEAVE_SIZE )
+            aie.dma_bd(x_buffer_0, offset=MVM_INTERLEAVE_SIZE, transfer_len = MVM_INTERLEAVE_SIZE )
             lock_release(x_cons_lock_2, 1)
             next_bd(block[27])
         with block[27]:
             lock_acquire(x_cons_lock_1, 1)
-            aie.dma_bd(x_buffer_1, offset=MVM_INTERLEAVE_SIZE, len = MVM_INTERLEAVE_SIZE )
+            aie.dma_bd(x_buffer_1, offset=MVM_INTERLEAVE_SIZE, transfer_len = MVM_INTERLEAVE_SIZE )
             lock_release(x_cons_lock_2, 1)
             next_bd(block[28])
         with block[28]:
             lock_acquire(x_cons_lock_1, 1)
-            aie.dma_bd(x_buffer_2, offset=MVM_INTERLEAVE_SIZE, len = MVM_INTERLEAVE_SIZE )
+            aie.dma_bd(x_buffer_2, offset=MVM_INTERLEAVE_SIZE, transfer_len = MVM_INTERLEAVE_SIZE )
             lock_release(x_cons_lock_2, 1)
             next_bd(block[29])
         with block[29]:
             lock_acquire(x_cons_lock_1, 1)
-            aie.dma_bd(x_buffer_3, offset=MVM_INTERLEAVE_SIZE, len = MVM_INTERLEAVE_SIZE )
+            aie.dma_bd(x_buffer_3, offset=MVM_INTERLEAVE_SIZE, transfer_len = MVM_INTERLEAVE_SIZE )
             lock_release(x_cons_lock_2, 1)
             next_bd(block[26])
         with block[30]:
             aie.dma_start(DMAChannelDir.MM2S, 3, dest=block[31], chain=block[35])
         with block[31]:
             lock_acquire(x_cons_lock_2, 1)
-            aie.dma_bd(x_buffer_0, offset=2*MVM_INTERLEAVE_SIZE, len=MVM_INTERLEAVE_SIZE)
+            aie.dma_bd(x_buffer_0, offset=2*MVM_INTERLEAVE_SIZE, transfer_len=MVM_INTERLEAVE_SIZE)
             lock_release(x_cons_lock_3, 1)
             next_bd(block[32])
         with block[32]:
             lock_acquire(x_cons_lock_2, 1)
-            aie.dma_bd(x_buffer_1, offset=2*MVM_INTERLEAVE_SIZE, len=MVM_INTERLEAVE_SIZE)
+            aie.dma_bd(x_buffer_1, offset=2*MVM_INTERLEAVE_SIZE, transfer_len=MVM_INTERLEAVE_SIZE)
             lock_release(x_cons_lock_3, 1)
             next_bd(block[33])
         with block[33]:
             lock_acquire(x_cons_lock_2, 1)
-            aie.dma_bd(x_buffer_2, offset=2*MVM_INTERLEAVE_SIZE, len=MVM_INTERLEAVE_SIZE)
+            aie.dma_bd(x_buffer_2, offset=2*MVM_INTERLEAVE_SIZE, transfer_len=MVM_INTERLEAVE_SIZE)
             lock_release(x_cons_lock_3, 1)
             next_bd(block[34])
         with block[34]:
             lock_acquire(x_cons_lock_2, 1)
-            aie.dma_bd(x_buffer_3, offset=2*MVM_INTERLEAVE_SIZE, len=MVM_INTERLEAVE_SIZE)
+            aie.dma_bd(x_buffer_3, offset=2*MVM_INTERLEAVE_SIZE, transfer_len=MVM_INTERLEAVE_SIZE)
             lock_release(x_cons_lock_3, 1)
             next_bd(block[31])
         with block[35]:
             aie.dma_start(DMAChannelDir.MM2S, 4, dest=block[36], chain=block[40])
         with block[36]:
             lock_acquire(x_cons_lock_3,1)
-            aie.dma_bd(x_buffer_0, offset=3*MVM_INTERLEAVE_SIZE, len=MVM_INTERLEAVE_SIZE)
+            aie.dma_bd(x_buffer_0, offset=3*MVM_INTERLEAVE_SIZE, transfer_len=MVM_INTERLEAVE_SIZE)
             lock_release(x_prod_lock, 1)
             next_bd(block[37])
         with block[37]:
             lock_acquire(x_cons_lock_3,1)
-            aie.dma_bd(x_buffer_1, offset=3*MVM_INTERLEAVE_SIZE, len=MVM_INTERLEAVE_SIZE)
+            aie.dma_bd(x_buffer_1, offset=3*MVM_INTERLEAVE_SIZE, transfer_len=MVM_INTERLEAVE_SIZE)
             lock_release(x_prod_lock, 1)
             next_bd(block[38])
         with block[38]:
             lock_acquire(x_cons_lock_3,1)
-            aie.dma_bd(x_buffer_2, offset=3*MVM_INTERLEAVE_SIZE, len=MVM_INTERLEAVE_SIZE)
+            aie.dma_bd(x_buffer_2, offset=3*MVM_INTERLEAVE_SIZE, transfer_len=MVM_INTERLEAVE_SIZE)
             lock_release(x_prod_lock, 1)
             next_bd(block[39])
         with block[39]:
             lock_acquire(x_cons_lock_3,1)
-            aie.dma_bd(x_buffer_3, offset=3*MVM_INTERLEAVE_SIZE, len=MVM_INTERLEAVE_SIZE)
+            aie.dma_bd(x_buffer_3, offset=3*MVM_INTERLEAVE_SIZE, transfer_len=MVM_INTERLEAVE_SIZE)
             lock_release(x_prod_lock, 1)
             next_bd(block[36])
         with block[40]:

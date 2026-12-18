@@ -7,10 +7,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release
@@ -50,7 +50,7 @@ def HandlePadding(tile: tile_with_location, ctx: mlir_context):
         with block[3]:
             lock_acquire(x_cons_lock, 1)
             aie.dma_bd_packet(0, 8)
-            aie.dma_bd(x_padded_buffer, offset = 0, len = D)
+            aie.dma_bd(x_padded_buffer, offset = 0, transfer_len = D)
             lock_release(x_prod_lock, 1)
             aie.next_bd(block[3])
 

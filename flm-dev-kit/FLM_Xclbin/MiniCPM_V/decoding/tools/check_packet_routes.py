@@ -27,6 +27,18 @@ def read_flows(logical_mlir):
 
 def read_switchboxes(physical_mlir):
     text = open(physical_mlir).read()
+    # Upstream mlir-aie writes a SECOND device region into input_physical.mlir,
+    # "aie.device(npu2) @ctrl_pkt_overlay", holding only the control-packet
+    # routes. It reuses the shim switchbox names, so reading it would overwrite
+    # the real design's rules and every trace through a shim tile would stop.
+    # Keep the first (unnamed) device region only.
+    overlay = re.search(r"\n\s*aie\.device\([^)]*\)\s*@", text)
+    if overlay:
+        text = text[:overlay.start()]
+    elif text.count("aie.device(") > 1:
+        # More than one device region, but none of them is the named overlay we
+        # know how to cut off. Stop instead of parsing a mix of two designs.
+        sys.exit(f"error: {physical_mlir} has several aie.device regions and none is named")
     boxes = {}
     pattern = r"%switchbox_(\d+)_(\d+) = aie\.switchbox\(%\w+\) \{(.*?)\n    \}"
     for col, row, body in re.findall(pattern, text, re.S):
@@ -83,6 +95,13 @@ def trace(pkt_id, src, boxes, mux_in, mux_out):
 def main():
     flows = read_flows(sys.argv[1])
     boxes, mux_in, mux_out = read_switchboxes(sys.argv[2])
+    # A check that matched nothing must fail, not pass quietly.
+    if not flows:
+        print(f"error: no aie.packet_flow found in {sys.argv[1]}")
+        return 1
+    if not boxes:
+        print(f"error: no aie.switchbox found in {sys.argv[2]}")
+        return 1
     wrong = 0
     for pkt_id, src, dests in flows:
         got = trace(pkt_id, src, boxes, mux_in, mux_out)

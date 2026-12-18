@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -108,13 +108,13 @@ def flow_arch(model_type: str = "LFM_2_6B"):
 
 
             # AIE Core Function declarations
-            ctx.func("proj", [ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, ctx.L_ty])
-            ctx.func("rms_residual", [ctx.y_pkt_ty, ctx.x_ty, ctx.x_ty, ctx.w_ty, ctx.x_ty, ctx.x_ty, ctx.L_ty])
-            ctx.func("glu", [ctx.hid_ty, ctx.hid_ty, ctx.ug_ty, ctx.ug_ty])
-            ctx.func("rope", [ctx.q_ty, ctx.k_ty, ctx.v_ty, ctx.qkv_ty, ctx.rope_ty, ctx.conv_bcx_ty, ctx.L_ty])
-            ctx.func("conv", [ctx.q_ty, ctx.y_ty, ctx.past_bx_ty, ctx.conv_bcx_ty, ctx.rope_ty])
-            ctx.func("attn_qk", [attn_q_ty, attn_q_ty, attn_k_ty, attn_k_ty, attn_s_ty, attn_s_ty, L_ty])
-            ctx.func("attn_kv", [attn_s_ty, attn_s_ty, attn_v_ty, attn_v_ty, attn_o_ty, attn_o_ty, L_ty])
+            ctx.func("proj", [ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, ctx.L_ty], link_with = "proj.o")
+            ctx.func("rms_residual", [ctx.y_pkt_ty, ctx.x_ty, ctx.x_ty, ctx.w_ty, ctx.x_ty, ctx.x_ty, ctx.L_ty], link_with = "rms_residual.o")
+            ctx.func("glu", [ctx.hid_ty, ctx.hid_ty, ctx.ug_ty, ctx.ug_ty], link_with = "glu.o")
+            ctx.func("rope", [ctx.q_ty, ctx.k_ty, ctx.v_ty, ctx.qkv_ty, ctx.rope_ty, ctx.conv_bcx_ty, ctx.L_ty], link_with = "rope.o")
+            ctx.func("conv", [ctx.q_ty, ctx.y_ty, ctx.past_bx_ty, ctx.conv_bcx_ty, ctx.rope_ty], link_with = "conv.o")
+            ctx.func("attn_qk", [attn_q_ty, attn_q_ty, attn_k_ty, attn_k_ty, attn_s_ty, attn_s_ty, L_ty], link_with = "attn_qk.o")
+            ctx.func("attn_kv", [attn_s_ty, attn_s_ty, attn_v_ty, attn_v_ty, attn_o_ty, attn_o_ty, L_ty], link_with = "attn_kv.o")
             # rms_residual_core = rms_core
 
             glu_core = CT[0][6]
@@ -128,10 +128,22 @@ def flow_arch(model_type: str = "LFM_2_6B"):
             aux_mt = MT[6]
 
 
+            # lfm2_npu hard-codes these five RTP addresses, and the block
+            # is marked "fixed for every supported LFM2 model":
+            # FLM_DLL/detail/lfm2_npu/lfm2_npu_sequence.hpp:50-56, written at
+            # lfm2_npu_sequence.cpp:368-377, :425-430 and :652-655.
+            # The old build kept them in place with
+            # --alloc-scheme=basic-sequential, which upstream mlir-aie removed.
+            RTP_QK_ADDRESS = 5120
+            RTP_KV_ADDRESS = 33792
+            RTP_PROJ_ADDRESS = 33280
+            RTP_RMS_ADDRESS = 36864
+            RTP_ROPE_ADDRESS = 22528
+
             L_buffers = []
             for i in range(len(attn_qk_cores)):
-                L_buffers.append(ctx.buffer(f"L_attn_qk_core_{attn_qk_cores[i].row}_{attn_qk_cores[i].col}", attn_qk_cores[i], L_ty, use_write_rtp = True))
-                L_buffers.append(ctx.buffer(f"L_attn_kv_core_{attn_kv_cores[i].row}_{attn_kv_cores[i].col}", attn_kv_cores[i], L_ty, use_write_rtp = True))
+                L_buffers.append(ctx.buffer(f"L_attn_qk_core_{attn_qk_cores[i].row}_{attn_qk_cores[i].col}", attn_qk_cores[i], L_ty, use_write_rtp = True, address = RTP_QK_ADDRESS))
+                L_buffers.append(ctx.buffer(f"L_attn_kv_core_{attn_kv_cores[i].row}_{attn_kv_cores[i].col}", attn_kv_cores[i], L_ty, use_write_rtp = True, address = RTP_KV_ADDRESS))
 
             IS_ATTN_PROJ_BUFFERS = []
             proj_cores_col_0 = [CT[i][proj_col] for i in range(4)]
@@ -140,13 +152,13 @@ def flow_arch(model_type: str = "LFM_2_6B"):
             proj_cores_col_3 = [CT[i][proj_col + 3] for i in range(4)]
 
             for i in range(4):
-                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_0[i].row}_{proj_cores_col_0[i].col}", proj_cores_col_0[i], L_ty, use_write_rtp = True))
-                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_1[i].row}_{proj_cores_col_1[i].col}", proj_cores_col_1[i], L_ty, use_write_rtp = True))
-                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_2[i].row}_{proj_cores_col_2[i].col}", proj_cores_col_2[i], L_ty, use_write_rtp = True))
-                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_3[i].row}_{proj_cores_col_3[i].col}", proj_cores_col_3[i], L_ty, use_write_rtp = True))
+                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_0[i].row}_{proj_cores_col_0[i].col}", proj_cores_col_0[i], L_ty, use_write_rtp = True, address = RTP_PROJ_ADDRESS))
+                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_1[i].row}_{proj_cores_col_1[i].col}", proj_cores_col_1[i], L_ty, use_write_rtp = True, address = RTP_PROJ_ADDRESS))
+                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_2[i].row}_{proj_cores_col_2[i].col}", proj_cores_col_2[i], L_ty, use_write_rtp = True, address = RTP_PROJ_ADDRESS))
+                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_3[i].row}_{proj_cores_col_3[i].col}", proj_cores_col_3[i], L_ty, use_write_rtp = True, address = RTP_PROJ_ADDRESS))
 
-            ctx.buffer("IS_ATTN_RMS_BUFFERS", rms_core, L_ty, use_write_rtp = True)
-            ctx.buffer("IS_ATTN_ROPE_BUFFERS", rop_core, L_ty, use_write_rtp = True)
+            ctx.buffer("IS_ATTN_RMS_BUFFERS", rms_core, L_ty, use_write_rtp = True, address = RTP_RMS_ADDRESS)
+            ctx.buffer("IS_ATTN_ROPE_BUFFERS", rop_core, L_ty, use_write_rtp = True, address = RTP_ROPE_ADDRESS)
             # Set up compute tiles
             # dataflows
             RoPE_Conv(rop_core, conv_core, ctx)

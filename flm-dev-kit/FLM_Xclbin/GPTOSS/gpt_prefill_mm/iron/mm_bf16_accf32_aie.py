@@ -7,18 +7,16 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from pyparsing import col
-from sympy import use
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
-from aie.utils.trace import MemTilePortEvent
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent
 
 from aie.ir import *
 from aie.ir import MemRefType, IndexType
 from aie.dialects import arith, memref
 from aie.dialects.memref import AllocaScopeOp
-from aie.extras.dialects.ext.arith import Scalar
+from aie.extras.dialects.arith import ScalarValue as Scalar
 
 from aie.helpers.util import np_ndarray_type_to_memref_type
 from aie.dialects.memref import alloc, store, alloca
@@ -26,8 +24,8 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
@@ -35,8 +33,8 @@ from aie.extras.dialects.ext.memref import (
 
 
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 from mm_CT_setup import define_CT_for_MM
 from mm_MT_setup import define_MT_for_MM
@@ -131,9 +129,16 @@ def matmul(arch="npu2", trace_size:int=0, M_size:int=0, K_size:int=0, N_size:int
         ping_pong_ty = np.ndarray[(1,), np.dtype[np.int32]]
         rtp_ty = np.ndarray[(32,), np.dtype[np.int32]]  # 32 for alignment requirement, since need 32 byte aligned address. so 
 
+        # Upstream mlir-aie names the kernel object on each external_func, not on
+        # the core, so CT_link_o has to be known before the declarations.
+        if IS_B_ROW_MAJOR:
+            CT_link_o = f"mm_{m}_{k}_{n}_{r}_{s}_{t}bfloat16_mega_down.o"
+        else:
+            CT_link_o = f"mm_{m}_{k}_{n}_{r}_{s}_{t}bfloat16_col_major_mega_down.o"
+
         zero_int_1 = external_func("zero_int32_1", inputs=[
             ping_pong_ty
-        ])
+        ], link_with = CT_link_o)
 
         out_ty_str = "bfloat16_out" if IS_BFLOAT16_OUT_TY else "float_out"  
         mm_func_optimized = external_func( f"matmul_{m}_{k}_{n}_{r}_{s}_{t}_ping_pong_float_acc_{out_ty_str}_mega_down", inputs=[
@@ -148,7 +153,7 @@ def matmul(arch="npu2", trace_size:int=0, M_size:int=0, K_size:int=0, N_size:int
             np.int32, np.int32, 
             np.int32, np.int32,
             np.int32, np.int32
-        ])
+        ], link_with = CT_link_o)
         if IS_B_COL_MAJOR_S_T_ROW_MAJOR == False:
             mm_func_b_col_optimized = external_func(f"matmul_{m}_{k}_{n}_{r}_{s}_{t}_ping_pong_float_acc_col_major_{out_ty_str}_mega_down", inputs=[
                 CT_a_ty, CT_a_ty,
@@ -162,7 +167,7 @@ def matmul(arch="npu2", trace_size:int=0, M_size:int=0, K_size:int=0, N_size:int
                 np.int32, np.int32, 
                 np.int32, np.int32,
                 np.int32, np.int32
-            ])      
+            ], link_with = CT_link_o)      
         else:
             mm_func_b_col_optimized = external_func(f"matmul_{m}_{k}_{n}_{r}_{s}_{t}_ping_pong_float_acc_col_major_s_t_row_major_{out_ty_str}_mega_down", inputs=[
                 CT_a_ty, CT_a_ty,
@@ -176,13 +181,8 @@ def matmul(arch="npu2", trace_size:int=0, M_size:int=0, K_size:int=0, N_size:int
                 np.int32, np.int32, 
                 np.int32, np.int32,
                 np.int32, np.int32
-            ])     
+            ], link_with = CT_link_o)     
         
-
-        if IS_B_ROW_MAJOR:
-            CT_link_o = f"mm_{m}_{k}_{n}_{r}_{s}_{t}bfloat16_mega_down.o"
-        else:
-            CT_link_o = f"mm_{m}_{k}_{n}_{r}_{s}_{t}bfloat16_col_major_mega_down.o"
 
         CT_list =[[None for _ in range(total_col)] for _ in range(total_row)]
         CT_rtp_name_list: List[List[Any]] =[[None for _ in range(total_col)] for _ in range(total_row)]        
@@ -230,13 +230,18 @@ def matmul(arch="npu2", trace_size:int=0, M_size:int=0, K_size:int=0, N_size:int
         
         for i in range(len(Shim_list)):
             A_str, B_str, C_str = get_shim_A_B_C_str(i)
-            memref.global_(A_str, T.memref( A_sz, T.bf16() ), sym_visibility="public")            
-            memref.global_(B_str, T.memref( B_sz, T.bf16()), sym_visibility="public" ) # result outTODO:
-            memref.global_(C_str, T.memref(C_sz, T.bf16()), sym_visibility="public")
+            # Upstream mlir-aie rejects two symbols with one name, and
+            # aie.shim_dma_allocation is a symbol too, so the dead shape
+            # declarations get a suffix. Nothing refers to them: this design has no
+            # aiex.runtime_sequence, the host drives the shim DMAs itself.
+            memref.global_(A_str + "_decl", T.memref( A_sz, T.bf16() ), sym_visibility="public")            
+            memref.global_(B_str + "_decl", T.memref( B_sz, T.bf16()), sym_visibility="public" ) # result outTODO:
+            memref.global_(C_str + "_decl", T.memref(C_sz, T.bf16()), sym_visibility="public")
          
-            shim_dma_allocation(A_str, DMAChannelDir.MM2S, 0, i)
-            shim_dma_allocation(B_str, DMAChannelDir.MM2S, 1,i)
-            shim_dma_allocation(C_str, DMAChannelDir.S2MM, 0, i)
+            # shim_dma_allocation now takes the shim tile, not its column number.
+            shim_dma_allocation(A_str, Shim_list[i], DMAChannelDir.MM2S, 0)
+            shim_dma_allocation(B_str, Shim_list[i], DMAChannelDir.MM2S, 1)
+            shim_dma_allocation(C_str, Shim_list[i], DMAChannelDir.S2MM, 0)
         
 
         # mt-> shimtile                  

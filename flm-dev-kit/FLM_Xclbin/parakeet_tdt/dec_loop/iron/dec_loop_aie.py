@@ -23,7 +23,7 @@ import numpy as np
 from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from aie.ir import Block, InsertionPoint
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -87,7 +87,10 @@ def ring(block, first, bufs, prod, cons):
 
 
 def multicast(pkt_id, src, src_port, src_ch, dests):
-    op = aie.PacketFlowOp(ID=pkt_id)
+    # Upstream mlir-aie gave aie.packet_flow an optional list of via waypoints,
+    # so the raw op builder now takes `vias` as a positional operand list. This
+    # flow has no waypoints, so the list is empty.
+    op = aie.PacketFlowOp(ID=pkt_id, vias=[])
     bb = Block.create_at_start(op.ports)
     with InsertionPoint(bb):
         aie.PacketSourceOp(src, src_port, src_ch)
@@ -107,15 +110,19 @@ def design():
             ws_ty, ls_ty = u8(WS), u8(LSTATE)
             wc_ty, msg_ty, rec_ty, out_ty, dec_ty = u8(WCHUNK), u8(MSG), u8(REC), u8(OUT), u8(DEC)
 
+            # Upstream mlir-aie names the object file on the external_func
+            # declaration, not on the core; aie-assign-core-link-files then
+            # follows each core's call edges to find the objects it needs.
             lcore = aie.external_func("lcore", [ws_ty, ws_ty, ws_ty, ls_ty, wc_ty, wc_ty, wc_ty, wc_ty, msg_ty, msg_ty,
-                                                T.i32(), T.i32()])
-            bcore = aie.external_func("bcore", [ws_ty, ws_ty, wc_ty, wc_ty, msg_ty, msg_ty, T.i32(), T.i32()])
+                                                T.i32(), T.i32()], link_with="lcore" + OBJ)
+            bcore = aie.external_func("bcore", [ws_ty, ws_ty, wc_ty, wc_ty, msg_ty, msg_ty, T.i32(), T.i32()],
+                                      link_with="bcore" + OBJ)
             hub_args = [ws_ty, dec_ty, rec_ty, rec_ty, msg_ty, msg_ty, out_ty, ws_ty, ls_ty]
             if E_MODE:
                 hub_args += [i32(3), i32(3)]
             if V3:
                 hub_args += [i32(2), i32(2)]
-            hub = aie.external_func("hub", hub_args + [T.i32(), T.i32()])
+            hub = aie.external_func("hub", hub_args + [T.i32(), T.i32()], link_with="hub" + OBJ)
 
             l2 = [aie.buffer(tile=MT[c], datatype=u8(L.MT_CHUNKS[c] * WCHUNK), name=f"l2_{c}") for c in range(COLS)]
 
@@ -156,7 +163,7 @@ def design():
                         qb = aie.buffer(tile=t, datatype=out_ty, name="outb")
                         ws02, ls02 = ws[(0, 2)], ls[(0, 2)]
 
-                        @aie.core(t, link_with="hub" + OBJ, stack_size=4096)
+                        @aie.core(t, stack_size=4096)
                         def core_body():
                             for _ in range_(0xFFFFFFFF):
                                 if V3:
@@ -207,7 +214,7 @@ def design():
 
                         def make_l(c=c, r=r, t=t, Lk=Lk, mb=mb, rb=rb, parent=parent, above=above, north_ring=north_ring,
                                    ctrl=ctrl):
-                            @aie.core(t, link_with="lcore" + OBJ, stack_size=4096)
+                            @aie.core(t, stack_size=4096)
                             def core_body():
                                 for _ in range_(0xFFFFFFFF):
                                     lcore(ws[(c, r)], parent, above, ls[(c, r)], rb[0], rb[1], north_ring[0],
@@ -253,7 +260,7 @@ def design():
                         make_l()
                     else:
                         def make_b(c=c, r=r, t=t, Lk=Lk, mb=mb, rb=rb, parent=parent):
-                            @aie.core(t, link_with="bcore" + OBJ, stack_size=4096)
+                            @aie.core(t, stack_size=4096)
                             def core_body():
                                 for _ in range_(0xFFFFFFFF):
                                     bcore(ws[(c, r)], parent, rb[0], rb[1], mb[0], mb[1], c, r)
@@ -289,7 +296,7 @@ def design():
                                     aie.dma_start(aie.DMAChannelDir.MM2S, port, dest=block[at + 1], chain=block[nxt])
                             for k, (m, off, nbytes) in enumerate(p):
                                 with block[at + 1 + k]:
-                                    aie.dma_bd(l2[m], offset=off, len=nbytes)
+                                    aie.dma_bd(l2[m], offset=off, transfer_len=nbytes)
                                     aie.next_bd(block[at + 1 + (k + 1) % len(p)])
                         with block[n]:
                             aie.EndOp()
@@ -299,13 +306,13 @@ def design():
             for c in range(COLS):
                 core0 = CT[0][1] if c == 0 else CT[c][0]
                 aie.packetflow(pkt_id=PKT_LOAD0, source=IT[c], source_port=aie.WireBundle.DMA, source_channel=0,
-                               dest=MT[c], dest_port=aie.WireBundle.DMA, dest_channel=0, keep_pkt_header=False)
+                               dests=[{"dest": MT[c], "port": aie.WireBundle.DMA, "channel": 0}], keep_pkt_header=False)
                 aie.packetflow(pkt_id=PKT_CORE0, source=IT[c], source_port=aie.WireBundle.DMA, source_channel=0,
-                               dest=core0, dest_port=aie.WireBundle.DMA, dest_channel=0, keep_pkt_header=False)
+                               dests=[{"dest": core0, "port": aie.WireBundle.DMA, "channel": 0}], keep_pkt_header=False)
                 aie.packetflow(pkt_id=PKT_LOAD1, source=IT[c], source_port=aie.WireBundle.DMA, source_channel=1,
-                               dest=MT[c], dest_port=aie.WireBundle.DMA, dest_channel=1, keep_pkt_header=False)
+                               dests=[{"dest": MT[c], "port": aie.WireBundle.DMA, "channel": 1}], keep_pkt_header=False)
                 aie.packetflow(pkt_id=PKT_CORE1, source=IT[c], source_port=aie.WireBundle.DMA, source_channel=1,
-                               dest=CT[c][2], dest_port=aie.WireBundle.DMA, dest_channel=0, keep_pkt_header=False)
+                               dests=[{"dest": CT[c][2], "port": aie.WireBundle.DMA, "channel": 0}], keep_pkt_header=False)
                 aie.flow(MT[c], aie.WireBundle.DMA, 0, CT[c][3], aie.WireBundle.DMA, 0)
                 aie.flow(MT[c], aie.WireBundle.DMA, 1, CT[0][0] if c == 0 else CT[c][1], aie.WireBundle.DMA, 0)
             aie.flow(MT[0], aie.WireBundle.DMA, 2, CT[0][1], aie.WireBundle.DMA, 1)

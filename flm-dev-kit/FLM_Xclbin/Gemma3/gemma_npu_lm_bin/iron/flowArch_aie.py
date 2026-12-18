@@ -9,10 +9,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -105,12 +105,12 @@ def flow_arch(model_type: str = "GEMMA3_4B"):
 
 
             # AIE Core Function declarations
-            ctx.func("proj", [ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, L_ty])
-            ctx.func("rms_residual", [ctx.y_pkt_ty, ctx.x_ty, ctx.x_ty, ctx.w_ty, ctx.w_ty, ctx.x_ty, ctx.x_ty, L_ty])
-            ctx.func("gelu", [ctx.hid_ty, ctx.hid_ty, ctx.ug_ty, ctx.ug_ty])
-            ctx.func("rope", [ctx.q_ty, ctx.k_ty, ctx.v_ty, ctx.qkv_ty, ctx.rope_ty])
-            ctx.func("attn_qk", [attn_q_ty, attn_q_ty, attn_k_ty, attn_k_ty, attn_k_ty, attn_s_ty, attn_s_ty, L_ty])
-            ctx.func("attn_kv", [attn_s_ty, attn_s_ty, attn_v_ty, attn_v_ty, attn_v_ty, attn_o_ty, attn_o_ty, L_ty])
+            ctx.func("proj", [ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, L_ty], link_with = "proj.o")
+            ctx.func("rms_residual", [ctx.y_pkt_ty, ctx.x_ty, ctx.x_ty, ctx.w_ty, ctx.w_ty, ctx.x_ty, ctx.x_ty, L_ty], link_with = "rms_residual.o")
+            ctx.func("gelu", [ctx.hid_ty, ctx.hid_ty, ctx.ug_ty, ctx.ug_ty], link_with = "gelu.o")
+            ctx.func("rope", [ctx.q_ty, ctx.k_ty, ctx.v_ty, ctx.qkv_ty, ctx.rope_ty], link_with = "rope.o")
+            ctx.func("attn_qk", [attn_q_ty, attn_q_ty, attn_k_ty, attn_k_ty, attn_k_ty, attn_s_ty, attn_s_ty, L_ty], link_with = "attn_qk.o")
+            ctx.func("attn_kv", [attn_s_ty, attn_s_ty, attn_v_ty, attn_v_ty, attn_v_ty, attn_o_ty, attn_o_ty, L_ty], link_with = "attn_kv.o")
             # rms_residual_core = rms_core
 
             gelu_core = CT[0][6]
@@ -122,11 +122,23 @@ def flow_arch(model_type: str = "GEMMA3_4B"):
             assemble_mt = MT[1]
             aux_mt = MT[6]
 
+            # gemma_npu hard-codes these four RTP addresses:
+            # FLM_DLL/detail/gemma_npu/gemma_npu_sequence_detail.hpp:52-58
+            # (l_qk_address, proj_addr, l_kv_address, rms_addr), written at
+            # gemma_npu_sequence.cpp:330-331, :337-338, :343-344, :347, :350.
+            # makefiles/bitstream.mk:32-35 repeats the same four numbers.
+            # The old build kept them in place with
+            # --alloc-scheme=basic-sequential, which upstream mlir-aie removed.
+            RTP_QK_ADDRESS = 20992
+            RTP_KV_ADDRESS = 50176
+            RTP_PROJ_ADDRESS = 33280
+            RTP_RMS_ADDRESS = 54272
+
             L_buffers = []
-            L_buffers.append(ctx.buffer("IS_ATTN_RMS_BUFFERS", rms_core, L_ty, use_write_rtp = True))
+            L_buffers.append(ctx.buffer("IS_ATTN_RMS_BUFFERS", rms_core, L_ty, use_write_rtp = True, address = RTP_RMS_ADDRESS))
             for i in range(len(attn_qk_cores)):
-                L_buffers.append(ctx.buffer(f"L_attn_qk_core_{attn_qk_cores[i].row}_{attn_qk_cores[i].col}", attn_qk_cores[i], L_ty, use_write_rtp = True))
-                L_buffers.append(ctx.buffer(f"L_attn_kv_core_{attn_kv_cores[i].row}_{attn_kv_cores[i].col}", attn_kv_cores[i], L_ty, use_write_rtp = True))
+                L_buffers.append(ctx.buffer(f"L_attn_qk_core_{attn_qk_cores[i].row}_{attn_qk_cores[i].col}", attn_qk_cores[i], L_ty, use_write_rtp = True, address = RTP_QK_ADDRESS))
+                L_buffers.append(ctx.buffer(f"L_attn_kv_core_{attn_kv_cores[i].row}_{attn_kv_cores[i].col}", attn_kv_cores[i], L_ty, use_write_rtp = True, address = RTP_KV_ADDRESS))
             proj_cores_col_0 = [CT[i][proj_col] for i in range(4)]
             proj_cores_col_1 = [CT[i][proj_col + 1] for i in range(4)]
             proj_cores_col_2 = [CT[i][proj_col + 2] for i in range(4)]
@@ -134,10 +146,10 @@ def flow_arch(model_type: str = "GEMMA3_4B"):
             IS_ATTN_PROJ_BUFFERS = []
 
             for i in range(4):
-                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_0[i].row}_{proj_cores_col_0[i].col}", proj_cores_col_0[i], L_ty, use_write_rtp = True))
-                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_1[i].row}_{proj_cores_col_1[i].col}", proj_cores_col_1[i], L_ty, use_write_rtp = True))
-                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_2[i].row}_{proj_cores_col_2[i].col}", proj_cores_col_2[i], L_ty, use_write_rtp = True))
-                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_3[i].row}_{proj_cores_col_3[i].col}", proj_cores_col_3[i], L_ty, use_write_rtp = True))
+                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_0[i].row}_{proj_cores_col_0[i].col}", proj_cores_col_0[i], L_ty, use_write_rtp = True, address = RTP_PROJ_ADDRESS))
+                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_1[i].row}_{proj_cores_col_1[i].col}", proj_cores_col_1[i], L_ty, use_write_rtp = True, address = RTP_PROJ_ADDRESS))
+                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_2[i].row}_{proj_cores_col_2[i].col}", proj_cores_col_2[i], L_ty, use_write_rtp = True, address = RTP_PROJ_ADDRESS))
+                IS_ATTN_PROJ_BUFFERS.append(ctx.buffer(f"IS_ATTN_PROJ_BUFFER_{proj_cores_col_3[i].row}_{proj_cores_col_3[i].col}", proj_cores_col_3[i], L_ty, use_write_rtp = True, address = RTP_PROJ_ADDRESS))
 
             # Set up compute tiles
             # dataflows
@@ -203,7 +215,10 @@ def flow_arch(model_type: str = "GEMMA3_4B"):
 
             connect_dma(gelu_core, aux_mt, 0, 0)
             connect_dma(aux_mt, assemble_mt, 0, 4, 0)
-            connect_dma(assemble_mt, rms_core, 0, 0, 1, False)
+            # The same packet flow (assemble_mt ch0 -> rms_core ch0, pkt id 1)
+            # is already declared above for the first rms pass. The old
+            # mlir-aie folded the copies together; upstream rejects the second
+            # one, so declare it once. Same meaning, see guide step 14.
             connect_dma(rms_core, IT[1], 0, 1, 1)
             connect_dma(rms_core, IT[1], 1, 0)
             

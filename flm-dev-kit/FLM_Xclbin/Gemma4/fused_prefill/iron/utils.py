@@ -5,10 +5,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 from typing import Dict, Any, List, Optional
 from aie.extras import types as T
@@ -42,8 +42,12 @@ class mlir_context:
             raise ValueError(f"Data type {name} already exists")
         return d_ty
 
-    def buffer(self, name: str, tile: tile_with_location, dtype: Any, use_write_rtp: bool = False):
-        new_buffer = aie.buffer(tile.tile, dtype, name = name, use_write_rtp = use_write_rtp)
+    def buffer(self, name: str, tile: tile_with_location, dtype: Any, use_write_rtp: bool = False, address: int = None):
+        # `address` pins the buffer. Upstream mlir-aie honours an explicit
+        # address before it runs its buffer search, and fails the build if
+        # the pin cannot be met. The old --alloc-scheme=basic-sequential,
+        # which used to keep RTPs in place by luck of ordering, is gone.
+        new_buffer = aie.buffer(tile.tile, dtype, name = name, use_write_rtp = use_write_rtp, address = address)
         self.buffers[name] = new_buffer
         if not hasattr(self, name):
             setattr(self, name, new_buffer)
@@ -52,8 +56,9 @@ class mlir_context:
 
         return new_buffer
 
-    def func(self, name: str, inputs: List[Any]):
-        this_func = aie.external_func(name, inputs)
+    def func(self, name: str, inputs: List[Any], link_with: str = None):
+        # Upstream mlir-aie moved link_with from aie.core() to external_func().
+        this_func = aie.external_func(name, inputs, link_with = link_with)
         self.funcs[name] = this_func
         if not hasattr(self, name):
             setattr(self, name, this_func)

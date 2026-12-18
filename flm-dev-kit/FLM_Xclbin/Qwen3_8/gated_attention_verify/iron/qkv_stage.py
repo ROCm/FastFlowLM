@@ -218,7 +218,7 @@ class qkv_stage_memtile(AIE_MT_IP):
         def memtile_dma_body(block):
             # ---- S2MM ch0: qkv in, de-permuted and rotated on the way --------
             with block[0]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0,
                               dest = block[1], chain = block[3])
 
             # q arrives first -- it is the head of the fused matrix -- but lands
@@ -226,14 +226,14 @@ class qkv_stage_memtile(AIE_MT_IP):
             with block[1]:
                 lock_acquire(self.free_lock, self.L)
                 aie.dma_bd(self.qkv_buffer, offset = self.kv_dim,
-                           len = self.L * self.DQ, dimensions = self._dims(self.q_blocks))
+                           transfer_len = self.L * self.DQ, sizes = [dim[0] for dim in self._dims(self.q_blocks)], strides = [dim[1] for dim in self._dims(self.q_blocks)])
                 lock_release(self.mid_lock, 1)
                 aie.next_bd(block[2])
 
             with block[2]:
                 lock_acquire(self.mid_lock, 1)
                 aie.dma_bd(self.qkv_buffer, offset = 0,
-                           len = self.L * self.kv_dim, dimensions = self._dims(self.kv_blocks))
+                           transfer_len = self.L * self.kv_dim, sizes = [dim[0] for dim in self._dims(self.kv_blocks)], strides = [dim[1] for dim in self._dims(self.kv_blocks)])
                 lock_release(self.ready_lock, self.L)
                 aie.next_bd(block[1])
 
@@ -244,13 +244,13 @@ class qkv_stage_memtile(AIE_MT_IP):
             # DMA stream does not have to agree with the far side about BD
             # boundaries, only about byte order.
             with block[3]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0,
                               dest = block[10], chain = block[10 + self.L])
 
             for t in range(self.L):
                 with block[10 + t]:
                     lock_acquire(self.ready_lock, 1)
-                    aie.dma_bd(self.qkv_buffer, offset = t * self.qkv_dim, len = self.qkv_dim)
+                    aie.dma_bd(self.qkv_buffer, offset = t * self.qkv_dim, transfer_len = self.qkv_dim)
                     lock_release(self.free_lock, 1)
                     aie.next_bd(block[10 + (t + 1) % self.L])
 
@@ -259,13 +259,13 @@ class qkv_stage_memtile(AIE_MT_IP):
             # draining to the RoPE tile, so it cannot share either without
             # serialising two stages that do not depend on each other.
             with block[10 + self.L]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1,
                               dest = block[50], chain = block[52])
 
             with block[50]:
                 lock_acquire(self.z_free_lock, self.L)
-                aie.dma_bd(self.z_buffer, offset = 0, len = self.z_size,
-                           dimensions = self._z_dims())
+                aie.dma_bd(self.z_buffer, offset = 0, transfer_len = self.z_size,
+                           sizes = [dim[0] for dim in self._z_dims()], strides = [dim[1] for dim in self._z_dims()])
                 lock_release(self.z_low_lock, self.L)
                 aie.next_bd(block[50])
 
@@ -279,25 +279,25 @@ class qkv_stage_memtile(AIE_MT_IP):
             # half of a token before the slot is returned. They still pipeline,
             # because the inbound BD releases all L low credits at once.
             with block[52]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1,
                               dest = block[60], chain = block[60 + self.L])
 
             for t in range(self.L):
                 with block[60 + t]:
                     lock_acquire(self.z_low_lock, 1)
-                    aie.dma_bd(self.z_buffer, offset = t * self.DQ, len = self.z_half)
+                    aie.dma_bd(self.z_buffer, offset = t * self.DQ, transfer_len = self.z_half)
                     lock_release(self.z_high_lock, 1)
                     aie.next_bd(block[60 + (t + 1) % self.L])
 
             with block[60 + self.L]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 2,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 2,
                               dest = block[80], chain = block[80 + self.L])
 
             for t in range(self.L):
                 with block[80 + t]:
                     lock_acquire(self.z_high_lock, 1)
                     aie.dma_bd(self.z_buffer, offset = t * self.DQ + self.z_half,
-                               len = self.z_half)
+                               transfer_len = self.z_half)
                     lock_release(self.z_free_lock, 1)
                     aie.next_bd(block[80 + (t + 1) % self.L])
 
@@ -306,25 +306,25 @@ class qkv_stage_memtile(AIE_MT_IP):
             # token is complete until the last block lands, so there is nothing
             # to hand over early.
             with block[80 + self.L]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 2,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 2,
                               dest = block[100], chain = block[101])
 
             with block[100]:
                 lock_acquire(self.o_free_lock, self.L)
-                aie.dma_bd(self.o_buffer, offset = 0, len = self.o_size,
-                           dimensions = self._o_dims())
+                aie.dma_bd(self.o_buffer, offset = 0, transfer_len = self.o_size,
+                           sizes = [dim[0] for dim in self._o_dims()], strides = [dim[1] for dim in self._o_dims()])
                 lock_release(self.o_ready_lock, self.L)
                 aie.next_bd(block[100])
 
             with block[101]:
-                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 5,
+                aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 5,
                               dest = block[110], chain = block[110 + self.L])
 
             for t in range(self.L):
                 with block[110 + t]:
                     lock_acquire(self.o_ready_lock, 1)
                     aie.dma_bd_packet(0, aux_to_rms_pkt_id.to_residual)
-                    aie.dma_bd(self.o_buffer, offset = t * self.D, len = self.D)
+                    aie.dma_bd(self.o_buffer, offset = t * self.D, transfer_len = self.D)
                     lock_release(self.o_free_lock, 1)
                     aie.next_bd(block[110 + (t + 1) % self.L])
 

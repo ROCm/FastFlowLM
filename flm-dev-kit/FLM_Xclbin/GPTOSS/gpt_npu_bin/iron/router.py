@@ -8,9 +8,8 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -24,15 +23,15 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 
 
 
@@ -182,7 +181,7 @@ def moe_router_setup(
     gelu_x_ping_pong = aie.buffer(GELU_CT, ping_pong_ty)
     gelu_request_down_lock = lock(GELU_CT, lock_id = 4, init=0)
         
-    @core(SLAVE_CT, "gptoss_moe_router_slave.o",  stack_size=SLAVE_STACK_SIZE )
+    @core(SLAVE_CT, stack_size=SLAVE_STACK_SIZE )
     def core_body_slave():
         for _ in range_(start=0xFFFFFFFF):
             mvm_bf16_block_func_slave(
@@ -212,25 +211,25 @@ def moe_router_setup(
     # # dma send it out
     @mem(SLAVE_CT)
     def SLAVE_CT_dma_body(block):
-        s0 = dma_start(DMAChannelDir.S2MM, channel_index=CT_from_shimtile_control_bd_port, dest=block[1], chain=block[2])
+        s0 = dma_start(DMAChannelDir.S2MM, channel=CT_from_shimtile_control_bd_port, dest=block[1], chain=block[2])
         with block[1]:
             use_lock(control_packet_in_prod_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(CT_from_tile_control_buffer, offset=0, len=1,  # len=1 since we expect a single value per read to shimtile
+            dma_bd(CT_from_tile_control_buffer, offset=0, transfer_len=1,  # len=1 since we expect a single value per read to shimtile
                     bd_id=CT_from_shimtile_control_bd_id)
             use_lock(control_packet_in_con_lock, LockAction.Release, value=1)
             next_bd(block[1])
         with block[2]:
-            s1 = dma_start(DMAChannelDir.MM2S, channel_index=CT_to_shimtile_control_bd_port, dest=block[3], chain=block[4])
+            s1 = dma_start(DMAChannelDir.MM2S, channel=CT_to_shimtile_control_bd_port, dest=block[3], chain=block[4])
         with block[3]:
             use_lock(control_packet_out_con_lock, LockAction.AcquireGreaterEqual, value=1)
             #NOTE: the len is something changes dynamicaly
-            dma_bd(CT_to_tile_control_buffer, offset=0, len=1, #NOTE: for now
+            dma_bd(CT_to_tile_control_buffer, offset=0, transfer_len=1, #NOTE: for now
                     bd_id=CT_to_shimtile_control_bd_id) 
             use_lock(control_packet_out_prod_lock, LockAction.Release, value=1)
             next_bd(block[3])
         with block[4]:
             assert(CT_from_shimtile_control_bd_port == 1)
-            s2 = dma_start(DMAChannelDir.S2MM, channel_index=0, dest=block[5], chain=block[6])
+            s2 = dma_start(DMAChannelDir.S2MM, channel=0, dest=block[5], chain=block[6])
         with block[5]:
             use_lock(down_proj_res_prod_lock, LockAction.AcquireGreaterEqual, value=1)
             dma_bd( down_proj_res_in_buffer )
@@ -240,7 +239,7 @@ def moe_router_setup(
             s3 = dma_start(DMAChannelDir.MM2S, 0, dest=block[7], chain=block[8])
         with block[7]:
             use_lock(mlp_out_con_lock, LockAction.AcquireGreaterEqual, value=1)
-            dma_bd(mlp_out_buffer, offset=0, len=D_ATTN_O_PADDED_MVM_SIZE, packet=(0,7)) # 2 for contorl pacekt, only send length D!!!
+            dma_bd(mlp_out_buffer, offset=0, transfer_len=D_ATTN_O_PADDED_MVM_SIZE, packet=(0,7)) # 2 for contorl pacekt, only send length D!!!
             use_lock(mlp_out_prod_lock, LockAction.Release, value=1)
             next_bd(block[7])
         with block[8]:
@@ -257,7 +256,7 @@ def moe_router_setup(
     #         EndOp()
     
     
-    @core(MASTER_CT, "gptoss_moe_router_master.o",  stack_size=8*1024 )     
+    @core(MASTER_CT, stack_size=8*1024 )     
     def core_body():
 
         # assume we compute the result in a row base order
@@ -304,7 +303,7 @@ def moe_router_setup(
     
     
     
-    @core(GELU_CT, "gelu.o", stack_size=1024*8)
+    @core(GELU_CT, stack_size=1024*8)
     def core_body():
         zero_int_1(gelu_y_ping_pong)
         zero_int_1(gelu_x_ping_pong)
@@ -317,7 +316,7 @@ def moe_router_setup(
     
     @mem(GELU_CT)
     def GELU_DMA_BODY(block):
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
         with block[1]:
             lock_acquire(up_gate_prod_lock, 1)
             aie.dma_bd(up_gate_buffer[0])
@@ -331,7 +330,7 @@ def moe_router_setup(
             aie.next_bd(block[1])
 
         with block[3]:
-            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[4], chain = block[6])
+            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[4], chain = block[6])
             
         with block[4]: # x, to mt
             lock_acquire(gel_res_con_lock, 1)

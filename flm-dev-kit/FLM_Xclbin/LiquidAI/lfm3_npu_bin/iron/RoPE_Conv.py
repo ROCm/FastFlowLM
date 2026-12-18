@@ -7,10 +7,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release
@@ -93,13 +93,15 @@ def RoPE_Conv(rope_tile: tile_with_location, conv_tile: tile_with_location, ctx:
 
     rope_buffer = aie.buffer(rope_ct, rope_ty, name = f"rope_buffer_{rope_ct_row}_{rope_ct_col}")
 
-    @aie.core(rope_ct, link_with = "rope.o")
+    # Upstream mlir-aie: link_with moved from aie.core() to external_func().
+    @aie.core(rope_ct)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             rope(q_buffer, k_buffer, v_buffer, qkv_buffer, rope_buffer, conv_bcx_buffer, L_buffer)
 
     conv = ctx.funcs["conv"]
-    @aie.core(conv_ct, link_with = "conv.o")
+    # Upstream mlir-aie: link_with moved from aie.core() to external_func().
+    @aie.core(conv_ct)
     def conv_core_body():
         for _ in range_(0xFFFFFFFF):
             conv(bx_buffer, y_buffer, past_bx_buffer, conv_bcx_buffer, rope_buffer)
@@ -129,28 +131,28 @@ def RoPE_Conv(rope_tile: tile_with_location, conv_tile: tile_with_location, ctx:
         with block[5]:
             lock_acquire(k_cons_lock, 1)
             aie.dma_bd_packet(0, 14)
-            aie.dma_bd(k_buffer, offset = 0, len = DV // 2)
+            aie.dma_bd(k_buffer, offset = 0, transfer_len = DV // 2)
             lock_release(k_prod_lock, 1)
             aie.next_bd(block[6])
 
         with block[6]:
             lock_acquire(v_cons_lock, 1)
             aie.dma_bd_packet(0, 15)
-            aie.dma_bd(v_buffer, offset = 0, len = DV // 2)
+            aie.dma_bd(v_buffer, offset = 0, transfer_len = DV // 2)
             lock_release(v_prod_lock, 1)
             aie.next_bd(block[7])
 
         with block[7]:
             lock_acquire(k_cons_lock, 1)
             aie.dma_bd_packet(0, 14)
-            aie.dma_bd(k_buffer, offset = DV // 2, len = DV // 2)
+            aie.dma_bd(k_buffer, offset = DV // 2, transfer_len = DV // 2)
             lock_release(k_prod_lock, 1)
             aie.next_bd(block[8])
 
         with block[8]:
             lock_acquire(v_cons_lock, 1)
             aie.dma_bd_packet(0, 15)
-            aie.dma_bd(v_buffer, offset = DV // 2, len = DV // 2)
+            aie.dma_bd(v_buffer, offset = DV // 2, transfer_len = DV // 2)
             lock_release(v_prod_lock, 1)
             aie.next_bd(block[5])
 

@@ -14,7 +14,7 @@ from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
 try:  # mlir-aie as pinned by CI
-    from aie.helpers.dialects.ext.scf import _for as range_
+    from aie.helpers.dialects.scf import _for as range_
 except ImportError:  # newer mlir-aie moved it
     from aie.helpers.dialects.scf import _for as range_
 import inspect
@@ -120,6 +120,14 @@ def dma_s2mm_ch(ch: int):
         "dest_channel": ch
     }
 
+def dma_s2mm_dest(dest_tile, ch: int):
+    # Upstream mlir-aie's aie.packetflow takes one `dests` list of dicts in
+    # place of the old dest / dest_port / dest_channel keywords.
+    return {
+        "dests": [{"dest": dest_tile, "port": WireBundle.DMA, "channel": ch}]
+    }
+
+
 def flow_mm2s_ch(ch: int):
     return {
         "source_bundle": WireBundle.DMA,
@@ -154,13 +162,13 @@ def connect_dma(src: tile_with_location, dst: tile_with_location, src_ch: int, d
     if pkt_id < 0:
         aie.flow(source = src.tile, **flow_mm2s_ch(src_ch), dest = dst.tile, **flow_s2mm_ch(dst_ch))
     else:
-        aie.packetflow(pkt_id = pkt_id, source = src.tile, **dma_mm2s_ch(src_ch), dest = dst.tile, **dma_s2mm_ch(dst_ch), keep_pkt_header = keep_pkt_header)
+        aie.packetflow(pkt_id = pkt_id, source = src.tile, **dma_mm2s_ch(src_ch), **dma_s2mm_dest(dst.tile, dst_ch), keep_pkt_header = keep_pkt_header)
 
 def connect_port(src: dma_port, dst: dma_port, pkt_id: int = -1, keep_pkt_header: bool = False):
     if pkt_id < 0:
         aie.flow(source = src.tile, **flow_mm2s_ch(src.channel), dest = dst.tile, **flow_s2mm_ch(dst.channel))
     else:
-        aie.packetflow(pkt_id = pkt_id, source = src.tile, **dma_mm2s_ch(src.channel), dest = dst.tile, **dma_s2mm_ch(dst.channel), keep_pkt_header = keep_pkt_header)
+        aie.packetflow(pkt_id = pkt_id, source = src.tile, **dma_mm2s_ch(src.channel), **dma_s2mm_dest(dst.tile, dst.channel), keep_pkt_header = keep_pkt_header)
 
 
 def lock_acquire(lock: Any, value: int):

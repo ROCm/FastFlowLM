@@ -17,14 +17,13 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from typing import ValuesView
-from matplotlib.pylab import uint
 import numpy as np
 import sys
 from ml_dtypes import bfloat16
@@ -32,9 +31,8 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
-from aie.extras.dialects.ext.arith import constant, index_cast
-from sympy import use
+from aie.helpers.dialects.scf import _for as range_
+from aie.extras.dialects.arith import constant, index_cast
 
 
 from aie.ir import *
@@ -48,24 +46,24 @@ from aie.extras import types as T
 
 from aie.dialects.aiex import control_packet
 from ctypes import addressof, c_size_t
-from aie.extras.dialects.ext.memref import (
-    MemRef,
+from aie.extras.dialects.memref import (
+    MemRefValue as MemRef,
     store as memref_store,
     load as memref_load,
     global_ as memref_global
 )
 import aie.utils.trace as trace_utils
-from aie.utils.trace import PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 import struct
 from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 from aie.dialects.aie import *
 from aie.dialects.aiex import *
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 from typing import Dict, Any, List, Optional
 from aie.extras import types as T
@@ -224,17 +222,20 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
         # setup control packet for router to control
             for idx, val in enumerate(IT_CONTROL_packet_list):
                 if val != -1:
+                    # Upstream mlir-aie's aie.packetflow takes one `dests` list
+                    # of dicts in place of the old dest / dest_port /
+                    # dest_channel positional arguments.
                     packetflow(
                         val, 
                         router.ct, WireBundle.DMA, CT_to_shimtile_control_bd_port,
-                        IT[idx].st, WireBundle.TileControl, 0
+                        [{"dest": IT[idx].st, "port": WireBundle.TileControl, "channel": 0}]
                     )
             for idx, val in enumerate(IT_CONTRO_response_list):
                 if val != -1:
                     packetflow(
                         val, 
                         IT[idx].st, WireBundle.TileControl, 0,
-                        router.ct, WireBundle.DMA, CT_from_shimtile_control_bd_port
+                        [{"dest": router.ct, "port": WireBundle.DMA, "channel": CT_from_shimtile_control_bd_port}]
                     )
             proj_engine.route()
 
@@ -264,11 +265,19 @@ def flow_arch(model_type: str = "QWEN3_5_4B"):
 
             _delta_net_column.route(conv_core.Y_out)
             connect_port(gate_core.Attn_Out, conv_core.x_proj_for_aux_repeat_in, pkt_id = aux_to_proj_x_in_pkt_id.to_out_proj, keep_pkt_header = False)
-            connect_port(conv_core.x_proj_for_aux_repeat_out, proj_engine.X_in, pkt_id = x_repeat_id.x_repeat_to_aux_x_proj_id, keep_pkt_header = False)
+            # Upstream mlir-aie rejects a repeated aie.packet_flow. This exact
+            # route (conv_core.x_proj_for_aux_repeat_out -> proj_engine.X_in,
+            # same packet id) is already declared above; a flow declaration is
+            # idempotent, so the repeats here only said "this pass needs this
+            # route" and the old toolchain folded them away.
             
                         
             connect_port(glu.Intermediate_out, conv_core.x_proj_for_aux_repeat_in, pkt_id = aux_to_proj_x_in_pkt_id.glu_to_aux_x_in, keep_pkt_header = False)
-            connect_port(conv_core.x_proj_for_aux_repeat_out,  proj_engine.X_in, pkt_id = x_repeat_id.x_repeat_to_aux_x_proj_id, keep_pkt_header = False)
+            # Upstream mlir-aie rejects a repeated aie.packet_flow. This exact
+            # route (conv_core.x_proj_for_aux_repeat_out -> proj_engine.X_in,
+            # same packet id) is already declared above; a flow declaration is
+            # idempotent, so the repeats here only said "this pass needs this
+            # route" and the old toolchain folded them away.
             
             connect_port(glu.Intermediate_out, proj_engine.X_in, pkt_id= x_repeat_id.x_repeat_to_aux_x_proj_id, keep_pkt_header=False)
             

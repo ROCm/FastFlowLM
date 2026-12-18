@@ -4,7 +4,7 @@ import numpy as np
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
 from aie.extras.context import mlir_mod_ctx
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from utils import connect_dma, generate_tile_map, lock_acquire, lock_release, mlir_context, tile_with_location
 
@@ -29,14 +29,14 @@ def lm_head_memtile(tile: tile_with_location, mctx: mlir_context):
     @aie.memtile_dma(mt)
     def memtile_dma_body(block):
         # Broadcast x to all 4 compute tiles in the column.
-        aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel_index=0, dest=block[1], chain=block[2])
+        aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel=0, dest=block[1], chain=block[2])
         with block[1]:
             lock_acquire(x_prod, 1)
             aie.dma_bd(x_buf)
             lock_release(x_cons, 1)
             aie.next_bd(block[1])
         with block[2]:
-            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel_index=0, dest=block[3], chain=block[4])
+            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel=0, dest=block[3], chain=block[4])
         with block[3]:
             lock_acquire(x_cons, 1)
             aie.dma_bd(x_buf)
@@ -45,7 +45,7 @@ def lm_head_memtile(tile: tile_with_location, mctx: mlir_context):
 
         # Stream 4 Q4_1 weight blocks per K-block from shim (S2MM ch1) and fan out to rows 0..3 (MM2S ch1..4).
         with block[4]:
-            aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel_index=1, dest=block[5], chain=block[7])
+            aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel=1, dest=block[5], chain=block[7])
         for p in range(2):
             with block[5 + p]:
                 lock_acquire(w_prod, 1)
@@ -55,11 +55,11 @@ def lm_head_memtile(tile: tile_with_location, mctx: mlir_context):
         for row in range(4):
             base = 7 + row * 3
             with block[base]:
-                aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel_index=1 + row, dest=block[base + 1], chain=block[base + 3])
+                aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel=1 + row, dest=block[base + 1], chain=block[base + 3])
             for p in range(2):
                 with block[base + 1 + p]:
                     lock_acquire(w_cons[row], 1)
-                    aie.dma_bd(w_buf[p], offset=w_block * row, len=w_block)
+                    aie.dma_bd(w_buf[p], offset=w_block * row, transfer_len=w_block)
                     lock_release(w_cons[row + 1] if row < 3 else w_prod, 1)
                     aie.next_bd(block[base + 1 + (1 - p)])
 
@@ -67,15 +67,15 @@ def lm_head_memtile(tile: tile_with_location, mctx: mlir_context):
         for row in range(4):
             base = 19 + row * 3
             with block[base]:
-                aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel_index=2 + row, dest=block[base + 1], chain=block[base + 3])
+                aie.dma_start(channel_dir=aie.DMAChannelDir.S2MM, channel=2 + row, dest=block[base + 1], chain=block[base + 3])
             for p in range(2):
                 with block[base + 1 + p]:
                     lock_acquire(y_prod[row], 1)
-                    aie.dma_bd(y_buf[p], offset=y_elems * row, len=y_elems)
+                    aie.dma_bd(y_buf[p], offset=y_elems * row, transfer_len=y_elems)
                     lock_release(y_prod[row + 1] if row < 3 else y_cons, 1)
                     aie.next_bd(block[base + 1 + (1 - p)])
         with block[31]:
-            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel_index=5, dest=block[32], chain=block[34])
+            aie.dma_start(channel_dir=aie.DMAChannelDir.MM2S, channel=5, dest=block[32], chain=block[34])
         for p in range(2):
             with block[32 + p]:
                 lock_acquire(y_cons, 1)
@@ -111,14 +111,15 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
     y_prod_lock = aie.lock(ct, lock_id = 4, init = 2)
     y_cons_lock = aie.lock(ct, lock_id = 5, init = 0)
 
-    @aie.core(ct, link_with = "qmm.o", stack_size = 1024 * 4)
+    # Upstream mlir-aie: link_with moved from aie.core() to external_func().
+    @aie.core(ct, stack_size = 1024 * 4)
     def core_body():
         for _ in range_(0xFFFFFFFF):
             qmm(*args)
 
     @aie.mem(ct)
     def mem_body(block):
-        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+        s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
 
         with block[1]:
             lock_acquire(x_prod_lock, 1)
@@ -127,7 +128,7 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[1])
 
         with block[3]:
-            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[4], chain=block[6])
+            s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[4], chain=block[6])
 
         with block[4]:
             lock_acquire(w_prod_lock, 1)
@@ -142,7 +143,7 @@ def lm_head_tile(tile: tile_with_location, mctx: mlir_context):
             aie.next_bd(block[4])
 
         with block[6]:
-            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest=block[7], chain=block[9])
+            s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest=block[7], chain=block[9])
 
         with block[7]:
             lock_acquire(y_cons_lock, 1)
@@ -178,7 +179,7 @@ def main():
             mctx.parameter("W_BLOCK_SIZE", block_words)
             mctx.parameter("Q4NX_ROW_BLOCK_SIZE", block_rows)
             mctx.parameter("Y_ELEMS", tokens * block_rows)
-            mctx.func("qmm", [y, y, w, w, x])
+            mctx.func("qmm", [y, y, w, w, x], link_with = "qmm.o")
 
             for col in range(cols):
                 lm_head_memtile(mt[col], mctx)

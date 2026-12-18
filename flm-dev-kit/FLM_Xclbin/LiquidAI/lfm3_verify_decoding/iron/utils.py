@@ -21,8 +21,9 @@ class mlir_context:
         setattr(self, name, d_ty)
         return d_ty
 
-    def func(self, name: str, inputs: List[Any]):
-        this_func = aie.external_func(name, inputs)
+    def func(self, name: str, inputs: List[Any], link_with: str = None):
+        # Upstream mlir-aie moved link_with from aie.core() to external_func().
+        this_func = aie.external_func(name, inputs, link_with = link_with)
         setattr(self, name, this_func)
         return this_func
 

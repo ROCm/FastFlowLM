@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from ml_dtypes import bfloat16
 
 from utils import comment_print, mlir_context, tile_with_location, lock_acquire, lock_release, AIE_CT_IP, ENABLE_CHESSCC
@@ -57,54 +57,55 @@ class rms_residual_tile(AIE_CT_IP):
         self.rtp_available_lock = aie.lock(self.ct, lock_id = 6, init = 0)
         self.lm_head_out_prod_lock = aie.lock(self.ct, lock_id = 7, init = 2)
         self.lm_head_out_cons_lock = aie.lock(self.ct, lock_id = 8, init = 0)
-        self.L_buffer = ctx.buffer("RTP_RMS_IS_ATTN_BUFFER", tile, ctx.data_tys["L_ty"], use_write_rtp = True)
-        self.core_func = ctx.func("rms_residual", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty, self.x_ty, self.x_ty, self.x_ty, ctx.data_tys["L_ty"]])
+        self.L_buffer = ctx.buffer("RTP_RMS_IS_ATTN_BUFFER", tile, ctx.data_tys["L_ty"], use_write_rtp = True,
+                                   use_address = model_config.rtp_address("rms"))
+        self.core_func = ctx.func("rms_residual", [self.y_pkt_ty, self.x_ty, self.x_ty, self.w_ty, self.x_ty, self.x_ty, self.x_ty, ctx.data_tys["L_ty"]], link_with = link_with)
 
         # create mlir code
         self.__call__()
     
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.core_func(self.y, self.x_ping, self.x_pong, self.w_buffer, self.y_out_0, self.y_out_1, self.x_buf, self.L_buffer)
         
         @aie.mem(self.ct)
         def mem_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[2])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[2])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_ping, offset = 0, len = self.D)
+                aie.dma_bd(self.x_ping, offset = 0, transfer_len = self.D)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[11])
 
             with block[11]:
                 lock_acquire(self.x_prod_lock, 1)
-                aie.dma_bd(self.x_pong, offset = 0, len = self.D)
+                aie.dma_bd(self.x_pong, offset = 0, transfer_len = self.D)
                 lock_release(self.x_cons_lock, 1)
                 aie.next_bd(block[1])
 
             with block[2]:
-                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 1, dest=block[3], chain=block[5])
+                s1 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 1, dest=block[3], chain=block[5])
             
             with block[3]:
                 lock_acquire(self.w_prod_lock, 1)
-                aie.dma_bd(self.w_buffer, offset = 0, len = self.D)
+                aie.dma_bd(self.w_buffer, offset = 0, transfer_len = self.D)
                 lock_release(self.w_cons_lock, 1)
                 aie.next_bd(block[3])
 
 
             with block[5]:
-                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[6], chain = block[7])
+                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[6], chain = block[7])
                 
             with block[6]:
                 lock_acquire(self.y_cons_lock, 1)
-                aie.dma_bd(self.y, offset = PKT_ID_OFFSET, len = self.D + 2)
+                aie.dma_bd(self.y, offset = PKT_ID_OFFSET, transfer_len = self.D + 2)
                 lock_release(self.y_prod_lock, 1)
                 aie.next_bd(block[6])
 
             with block[7]:
-                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 1, dest = block[8], chain = block[10])
+                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 1, dest = block[8], chain = block[10])
 
                 
             with block[8]:

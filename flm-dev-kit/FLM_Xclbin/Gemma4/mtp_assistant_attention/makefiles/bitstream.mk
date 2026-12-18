@@ -9,15 +9,21 @@ IRON_DEPS := $(wildcard $(HOME_DIR)/iron/*.py)
 MLIR_TARGETS := $(patsubst $(HOME_DIR)/iron/%_aie.py,$(MLIR_O_DIR)/%.mlir,$(IRON_SRCS))
 XCLBIN_TARGETS := $(patsubst $(HOME_DIR)/iron/%_aie.py,$(BITSTREAM_O_DIR)/%.xclbin,$(IRON_SRCS))
 EXPORT_TARGETS := $(XCLBIN_DIR)/mtp_attention.xclbin
-ADDRESSED_MLIR := $(BITSTREAM_O_DIR)/mtp_attention.mlir.prj/input_with_addresses.mlir
+# Upstream aiecc leaves input_with_addresses.mlir in the output
+# directory (where aiecc runs), not inside <design>.mlir.prj/.
+ADDRESSED_MLIR := $(BITSTREAM_O_DIR)/input_with_addresses.mlir
 
 .PRECIOUS: $(MLIR_TARGETS)
 
-AIECC_FLAGS := --aie-generate-cdo --no-compile-host
+# Upstream mlir-aie: aiecc is a C++ binary named `aiecc` (no .py).
+# Output selectors are --get-<thing>. Host building is opt-in, Peano is the
+# default compiler and linker, and --alloc-scheme is gone, so
+# --no-compile-host / --no-xchesscc / --no-xbridge / --aie-generate-cdo /
+# --alloc-scheme=basic-sequential all simply disappear.
+# --get-input-with-addresses is needed: the file is no longer written by default.
+AIECC_FLAGS := --no-progress --get-input-with-addresses
 ifeq ($(ENABLE_CHESSCC),1)
 AIECC_FLAGS += --xchesscc --xbridge
-else
-AIECC_FLAGS += --no-xchesscc --no-xbridge
 endif
 
 $(MLIR_O_DIR)/%.mlir: $(HOME_DIR)/iron/%_aie.py $(IRON_DEPS)
@@ -27,7 +33,7 @@ $(MLIR_O_DIR)/%.mlir: $(HOME_DIR)/iron/%_aie.py $(IRON_DEPS)
 $(XCLBIN_TARGETS) &: $(MLIR_TARGETS) $(KERNEL_OBJS)
 	mkdir -p $(BITSTREAM_O_DIR)
 	cp $(KERNEL_OBJS) $(BITSTREAM_O_DIR)
-	cd $(BITSTREAM_O_DIR) && aiecc.py $(AIECC_FLAGS) --aie-generate-xclbin \
+	cd $(BITSTREAM_O_DIR) && aiecc $(AIECC_FLAGS) --get-xclbin \
 		--xclbin-name=mtp_attention.xclbin ../mlir/mtp_attention.mlir
 	mkdir -p $(XCLBIN_DIR)
 	cp $(BITSTREAM_O_DIR)/mtp_attention.xclbin $(XCLBIN_DIR)/mtp_attention.xclbin

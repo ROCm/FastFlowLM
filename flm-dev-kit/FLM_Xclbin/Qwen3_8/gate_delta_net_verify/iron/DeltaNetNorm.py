@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from iron.model_config import ModelConfig
 from ml_dtypes import bfloat16
 import aie.dialects.aie as aie
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 
 from utils import mlir_context, tile_with_location, lock_acquire, lock_release, comment_print
 from utils import AIE_CT_IP
@@ -37,12 +37,12 @@ class DeltaNet_Norm(AIE_CT_IP):
         self.y_prod_lock = aie.lock(self.ct, lock_id = 4, init = 1)
         self.y_cons_lock = aie.lock(self.ct, lock_id = 5, init = 0)
 
-        self.delta_norm = ctx.func("delta_net_norm", [self.V_ty, self.V_ty, self.W_ty]) # sometimes rope_phi4.o
+        self.delta_norm = ctx.func("delta_net_norm", [self.V_ty, self.V_ty, self.W_ty], link_with = link_with) # sometimes rope_phi4.o
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.delta_norm(self.y_buffer, self.v_buffer, self.w_buffer)

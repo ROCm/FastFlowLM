@@ -27,9 +27,9 @@ X_TILE_BYTES = X_GROUP * k_slice * 9 // 8        # 4608 B
 def bd(arena, off_bytes, length, dims=None):
     """aie.dma_bd on a bf16 arena at a byte offset; length in bf16 elements"""
     if dims is None:
-        aie.dma_bd(arena, offset=elems(off_bytes), len=length)
+        aie.dma_bd(arena, offset=elems(off_bytes), transfer_len=length)
     else:
-        aie.dma_bd(arena, offset=elems(off_bytes), len=length, dimensions=dims)
+        aie.dma_bd(arena, offset=elems(off_bytes), transfer_len=length, sizes = [dim[0] for dim in dims], strides = [dim[1] for dim in dims])
 
 
 def dq_core_pair(arena_e, arena_o, tile_e, tile_o):

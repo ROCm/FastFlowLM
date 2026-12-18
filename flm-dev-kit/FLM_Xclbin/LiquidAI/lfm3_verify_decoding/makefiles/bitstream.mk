@@ -14,12 +14,17 @@ IRON_BOTH_XCLBIN_TARGET := $(patsubst ${HOME_DIR}/iron/%_aie.py, ${BITSTREAM_O_D
 
 .PRECIOUS: ${IRON_BOTH_MLIR_TARGET}
 
-AIECC_FLAGS := --aie-generate-cdo --no-compile-host
+# Upstream mlir-aie: aiecc is a C++ binary named `aiecc` (no .py).
+# Output selectors are --get-<thing>. Host building is opt-in, Peano is the
+# default compiler and linker, and --alloc-scheme is gone, so
+# --no-compile-host / --no-xchesscc / --no-xbridge / --aie-generate-cdo
+# all simply disappear.
+# --get-input-with-addresses is needed: the file is no longer written by default,
+# and it lands beside the xclbin rather than inside <design>.mlir.prj/.
+AIECC_FLAGS := --no-progress --get-input-with-addresses
 ENABLE_CHESSCC ?= 0
 ifeq ($(ENABLE_CHESSCC),1)
 AIECC_FLAGS += --xchesscc --xbridge
-else
-AIECC_FLAGS += --no-xchesscc --no-xbridge
 endif
 # iron generate mlir
 ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
@@ -30,10 +35,13 @@ ${MLIR_O_DIR}/%.mlir: ${HOME_DIR}/iron/%_aie.py ${IRON_OTHER_SRC}
 ${BITSTREAM_O_DIR}/from_iron/%.xclbin: ${MLIR_O_DIR}/%.mlir ${KERNEL_OBJS} $(RTP_EXPECTED)
 	mkdir -p ${@D}
 	cp ${KERNEL_OBJS} ${@D}
-	cd ${@D} && aiecc.py ${AIECC_FLAGS} --aie-generate-xclbin \
+	cd ${@D} && aiecc ${AIECC_FLAGS} --get-xclbin \
 		--xclbin-name=${@F} $(<:${MLIR_O_DIR}/%=../../mlir/%)
 	mkdir -p build/$(MODEL_TYPE)/xclbins
-	grep "%RTP" ${@D}/$*.mlir.prj/input_with_addresses.mlir | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt
+	grep "%RTP" ${@D}/input_with_addresses.mlir | grep "aie.buffer" | awk '{print $$1, $$6}' | sed 's/%//g' | tee build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt
+	@[ -s build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt ] || \
+		{ echo "error: no %RTP aie.buffer lines in ${@D}/input_with_addresses.mlir - the check scraped nothing"; \
+		  rm -f $@ build/$(MODEL_TYPE)/xclbins/verify.xclbin; exit 1; }
 	@sort build/$(MODEL_TYPE)/xclbins/rtp_addresses.txt | diff -u $(RTP_EXPECTED) - || \
 		{ rm -f $@ build/$(MODEL_TYPE)/xclbins/verify.xclbin; exit 1; }
 	cp ${@} build/$(MODEL_TYPE)/xclbins/verify.xclbin

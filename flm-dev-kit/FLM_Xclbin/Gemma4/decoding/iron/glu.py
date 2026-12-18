@@ -12,10 +12,10 @@ from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 from typing import List
 from utils import dma_port, mlir_context, tile_with_location, connect_dma, lock_acquire, lock_release
@@ -57,20 +57,24 @@ class glu_tile(AIE_CT_IP):
         self.rtp_lock = aie.lock(self.ct, lock_id = 6, init = 0)
 
         self.RTP_ty = ctx.data_tys["RTP_ty"]
-        self.IS_SKIP_BUFFER = ctx.buffer(f"RTP_GLU_IS_SKIP_{self.ct_row}_{self.ct_col}", self.located_tile, self.RTP_ty, use_write_rtp = True)
-        self.glu = aie.external_func("glu", [self.hid_ty, self.up_gate_ty, self.up_gate_ty, self.y_ty, self.y_ty, self.RTP_ty])
+        # The host writes this RTP at an address FLM_DLL hard-codes (see
+        # constants.RTP_ADDRESS_BOOK). The old build kept it there with
+        # --alloc-scheme=basic-sequential; upstream mlir-aie dropped that
+        # scheme, so pin the address instead.
+        self.IS_SKIP_BUFFER = ctx.buffer(f"RTP_GLU_IS_SKIP_{self.ct_row}_{self.ct_col}", self.located_tile, self.RTP_ty, use_write_rtp = True, use_address = model_config.rtp_addresses["glu_skip"])
+        self.glu = aie.external_func("glu", [self.hid_ty, self.up_gate_ty, self.up_gate_ty, self.y_ty, self.y_ty, self.RTP_ty], link_with = link_with)
 
         self.__call__()
 
     def __call__(self):
-        @aie.core(self.ct, link_with = self.link_with, stack_size = self.stack_size)
+        @aie.core(self.ct, stack_size = self.stack_size)
         def core_body():
             for _ in range_(0xFFFFFFFF):
                 self.glu(self.hid_buffer, self.x_buffer_0, self.x_buffer_1, self.y_buffer_0, self.y_buffer_1, self.IS_SKIP_BUFFER)
 
         @aie.mem(self.ct)
         def mem_body(block):
-            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel_index = 0, dest=block[1], chain=block[3])
+            s0 = aie.dma_start(channel_dir = aie.DMAChannelDir.S2MM, channel = 0, dest=block[1], chain=block[3])
             with block[1]:
                 lock_acquire(self.x_prod_lock, 1)
                 aie.dma_bd(self.x_buffer_0)
@@ -84,7 +88,7 @@ class glu_tile(AIE_CT_IP):
                 aie.next_bd(block[1])
 
             with block[3]:
-                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel_index = 0, dest = block[4], chain = block[6])
+                s2 = aie.dma_start(channel_dir = aie.DMAChannelDir.MM2S, channel = 0, dest = block[4], chain = block[6])
                 
             with block[4]: # x, to mt
                 lock_acquire(self.hid_cons_lock, 1)

@@ -54,6 +54,35 @@ def _kernel_quant_types() -> Tuple[Dict[str, QuantType], Set[str]]:
                 explicit[guard] = _QUANT_TYPE_MACROS[match.group(1)]
     return explicit, declared
 
+# FLM_DLL writes these four run-time parameter buffers at addresses it
+# hard-codes per MODEL_TYPE while the kernel runs. The old build kept them in
+# place with aiecc's --alloc-scheme=basic-sequential, which upstream mlir-aie
+# removed with no replacement, so pin them explicitly instead.
+#
+# The numbers are the ones FLM_Xclbin/rtp_addresses.lock.txt already locks for
+# this unit, and they agree with the engine sources:
+#   RTP_L_attn_qk_core      <engine>_sequence.cpp  l_qk_address
+#   RTP_L_attn_kv_core      <engine>_sequence.cpp  l_kv_address
+#   RTP_PROJ_IS_ATTN_BUFFER <engine>_sequence.cpp  proj_addr
+#   RTP_RMS_IS_ATTN_BUFFER  <engine>_sequence.cpp  rms_addr
+# (qwen3_npu, llama_npu, phi4_npu, nanbeige_npu and qwen3_asr_npu respectively.)
+#
+# A MODEL_TYPE missing here has no shipped model and so no engine that reads it;
+# the allocator may place its RTPs anywhere.
+_RTP_ADDRESSES: Dict[str, Dict[str, int]] = {
+    "LLAMA_3_1_8B":       {"qk":  9216, "kv": 34816, "proj": 33280, "rms": 12352},
+    "LLAMA_3_2_1B":       {"qk":  5120, "kv": 33792, "proj": 33280, "rms": 53248},
+    "LLAMA_3_2_3B":       {"qk":  9216, "kv": 34304, "proj": 33280, "rms": 10304},
+    "NANBEIGE_3B":        {"qk":  5120, "kv": 34048, "proj": 33280, "rms": 54272},
+    "PHI4_4B":            {"qk":  9216, "kv": 34304, "proj": 33280, "rms": 10304},
+    "QWEN3_0_6B":         {"qk":  9216, "kv": 33792, "proj": 33280, "rms": 51200},
+    "QWEN3_1_7B":         {"qk":  9216, "kv": 33792, "proj": 33280, "rms": 53248},
+    "QWEN3_4B":           {"qk":  9216, "kv": 34816, "proj": 33280, "rms": 54272},
+    "QWEN3_8B":           {"qk":  9216, "kv": 34816, "proj": 33280, "rms": 12352},
+    "QWEN3_ASR_1_7B_MIX": {"qk":  9216, "kv": 33792, "proj": 49664, "rms": 53248},
+}
+
+
 class ModelConfig(metaclass=ABCMeta):
     """
     Model configuration for the model.
@@ -216,6 +245,11 @@ class ModelConfig(metaclass=ABCMeta):
                 f"size and must agree; fix whichever is stale."
             )
     
+    def rtp_address(self, which: str) -> Optional[int]:
+        """Address FLM_DLL writes this RTP at, or None to let aiecc place it."""
+        model_type = getattr(type(self), "model_type", None)
+        return _RTP_ADDRESSES.get(model_type, {}).get(which)
+
     def __str__(self):
         return f"ModelConfig(name={self.name}, num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, intermediate_size={self.intermediate_size}, hidden_size={self.hidden_size}, vocab_size={self.vocab_size}, head_dim={self.head_dim}, q4nx_row_block_size={self.q4nx_row_block_size}, q4nx_col_block_size={self.q4nx_col_block_size}, q4nx_group_size={self.q4nx_group_size}, quant_type={self.quant_type.name}, W_BLOCK_SIZE={self.W_BLOCK_SIZE})"
 
