@@ -30,29 +30,29 @@ def expect_accepted(api: Api, fields: dict) -> None:
            f"{fields}: expected a response, got {reply.status}: {reply.body}")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def previous_response_id_is_refused(api: Api) -> None:
     expect_field_error(api, "previous_response_id", "resp_not_stored")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def conversation_is_refused(api: Api) -> None:
     expect_field_error(api, "conversation", "conv_not_stored")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def background_is_refused(api: Api) -> None:
     expect_field_error(api, "background", True)
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def unsupported_controls_are_refused(api: Api) -> None:
     for field, value in (("truncation", "auto"), ("top_logprobs", 2), ("max_tool_calls", 1),
                          ("prompt", {"id": "pmpt_not_stored"})):
         expect_field_error(api, field, value)
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def null_and_defaults_are_unset(api: Api) -> None:
     expect_accepted(api, {"previous_response_id": None, "conversation": None, "background": False,
                           "truncation": "disabled", "top_logprobs": 0, "max_tool_calls": None,
@@ -61,7 +61,7 @@ def null_and_defaults_are_unset(api: Api) -> None:
                           "include": ["reasoning.encrypted_content"], "metadata": {}})
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def rejects_mixed_tool_lists(api: Api) -> None:
     function = {"type": "function", "name": "read", "parameters": {"type": "object"}}
     for tools, field in (([function, {"type": "web_search"}], "tools[1].type"),
@@ -85,7 +85,7 @@ def nullable_function_strict(api: Api) -> None:
            f"invalid strict: {reply.status} {reply.body}")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def unfinished_parallel_group_rejects_new_call(api: Api) -> None:
     def call(i):
         return {"type":"function_call", "name":"read", "call_id":i, "arguments":"{}"}
@@ -98,7 +98,7 @@ def unfinished_parallel_group_rejects_new_call(api: Api) -> None:
 
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def unknown_model_is_not_a_route_miss(api: Api) -> None:
     reply = api.post({"model": "wp49-no-such-model:1b", "input": "Hi"}, url=responses_url(api))
     err = reply.body.get("error")
@@ -119,7 +119,7 @@ def creates_a_response(api: Api) -> None:
            f"missing input token usage: {obj}")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def store_does_not_create_a_lookup_route(api: Api) -> None:
     root = responses_url(api)
     created = api.post({"model": api.model, "input": "Say OK.", "max_output_tokens": 8, "store": True}, url=root)

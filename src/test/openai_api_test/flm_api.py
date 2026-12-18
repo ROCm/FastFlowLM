@@ -558,7 +558,10 @@ Case = Callable[[Api], None]
 # Where CI runs a case. The npu_test api suite picks tiers with --tier:
 # core runs on every package a pull request tests; variant on one of them
 # once the merge queue tests the rest (on every one until then); full only
-# on the nightly. manual is for a case that needs an environment no CI job
+# on the nightly, which runs variant and full on every api model in its
+# Linux XRT job but on two of them in its Windows XRT job
+# (NIGHTLY_WINDOWS_FULL_API in .github/script/npu_test/suites/api.py).
+# manual is for a case that needs an environment no CI job
 # provides (a server flag, a second model, an environment variable naming
 # the server's setup): CI never runs it, and reports it as left out, so
 # nothing reads as covered that is not. Its docstring says, on a line that
@@ -568,7 +571,10 @@ TIERS = ("core", "variant", "full", "manual")
 # The tiers some CI job runs: every one but manual.
 CI_TIERS = ("core", "variant", "full")
 # What the case depends on: the model, only its family's template, or
-# neither (once: one model per job would do; recorded, not yet acted on).
+# neither (once: one model per job does, as for a request the server refuses
+# before any model sees it; the npu_test api suite runs such a case with the
+# first model of its job that runs it, and passes the later ones
+# --skip-once).
 SCOPES = ("model", "family", "once")
 # What else can break it: os for code that differs between Windows and
 # Linux (sockets, files, encoding, process exit), runtime for XRT vs HRX.
@@ -611,11 +617,16 @@ def case(func: Case | None = None, *, tier: str | None = None, scope: str = "mod
     return mark(func) if func is not None else mark
 
 
-def selected(func: Case, tiers: list[str] | None = None, sensitive: list[str] | None = None) -> bool:
+def selected(func: Case, tiers: list[str] | None = None, sensitive: list[str] | None = None,
+             skip_once: list[str] | None = None) -> bool:
     """Whether --tier / --sensitive pick the case: its tier is one of tiers,
     or it is sensitive to one of sensitive. With neither, every case runs.
     A manual case runs only when tiers name manual or nothing is picked:
-    --sensitive, which a CI job passes, does not run one."""
+    --sensitive, which a CI job passes, does not run one. A case of scope
+    once that skip_once names (--skip-once) never runs; one of another
+    scope does not leave by being named."""
+    if skip_once and getattr(func, "scope", "model") == "once" and case_name(func) in skip_once:
+        return False
     if tiers is None and sensitive is None:
         return True
     tier = getattr(func, "tier", "full")
@@ -657,18 +668,19 @@ def named(name: str, only: str | list[str] | None) -> bool:
 
 
 def run_cases(cases: list[Case], api: Api, *, only: str | list[str] | None = None, verbose: bool = False,
-              tiers: list[str] | None = None, sensitive: list[str] | None = None) -> Tally:
+              tiers: list[str] | None = None, sensitive: list[str] | None = None,
+              skip_once: list[str] | None = None) -> Tally:
     """Run cases and print one line per case.
 
-    Cases -k (only), --tier (tiers) and --sensitive leave out print nothing:
-    the npu_test api suite records every line as a case.
+    Cases -k (only), --tier (tiers), --sensitive and --skip-once leave out
+    print nothing: the npu_test api suite records every line as a case.
     """
     tally = Tally()
     for func in cases:
         name = case_name(func)
         if not named(name, only):
             continue
-        if not selected(func, tiers, sensitive):
+        if not selected(func, tiers, sensitive, skip_once):
             continue
         start = time.monotonic()
         api.unended_reasoning = None
@@ -710,6 +722,15 @@ def _choices(allowed: tuple[str, ...]) -> Callable[[str], list[str]]:
     return parse
 
 
+def _case_names(text: str) -> list[str]:
+    """An argparse type for comma-separated case names, module.function."""
+    values = [v.strip() for v in text.split(",") if v.strip()]
+    bad = [v for v in values if v.count(".") != 1]
+    if bad:
+        raise argparse.ArgumentTypeError(f"{', '.join(bad)}: not a case name (module.function)")
+    return values
+
+
 def parse_args(description: str, *, modules: tuple[str, ...] = ()) -> argparse.Namespace:
     """The command line every test script takes; modules, if given, adds
     run_all.py's --modules choosing among them."""
@@ -740,6 +761,10 @@ def parse_args(description: str, *, modules: tuple[str, ...] = ()) -> argparse.N
                             help=f"run every case of these comma-separated modules whose tier is "
                                  f"one of {', '.join(CI_TIERS)}, whatever --tier and --sensitive "
                                  f"pick (CI: the modules a pull request changes)")
+    parser.add_argument("--skip-once", type=_case_names, default=[],
+                        help="leave out these comma-separated cases (module.function) if their scope is "
+                             "once, whatever else picks them (CI: the ones that ran with another model "
+                             "of the job)")
     parser.add_argument("--list", action="store_true",
                         help="print the cases the other options pick, with their tags, and run none")
     parser.add_argument("-v", "--verbose", action="store_true", help="print tracebacks of failures")
@@ -750,13 +775,13 @@ def parse_args(description: str, *, modules: tuple[str, ...] = ()) -> argparse.N
 
 
 def list_cases(cases: list[Case], *, only: str | list[str] | None = None, tiers: list[str] | None = None,
-               sensitive: list[str] | None = None) -> int:
+               sensitive: list[str] | None = None, skip_once: list[str] | None = None) -> int:
     """--list: one line per picked case, name then its tags; prints the
     count last and returns it."""
     count = 0
     for func in cases:
         name = case_name(func)
-        if not named(name, only) or not selected(func, tiers, sensitive):
+        if not named(name, only) or not selected(func, tiers, sensitive, skip_once):
             continue
         tags = [f"tier={func.tier}", f"scope={func.scope}"]  # type: ignore[attr-defined]
         if func.sensitive:  # type: ignore[attr-defined]
@@ -780,8 +805,10 @@ def main(cases: list[Case], description: str) -> None:
     """Entry point for running one test module on its own."""
     args = parse_args(description)
     if args.list:
-        print(f"{list_cases(cases, only=args.only, tiers=args.tiers, sensitive=args.sensitive)} cases")
+        count = list_cases(cases, only=args.only, tiers=args.tiers, sensitive=args.sensitive,
+                           skip_once=args.skip_once)
+        print(f"{count} cases")
         sys.exit(0)
     api = make_api(args)
     sys.exit(summarize(run_cases(cases, api, only=args.only, verbose=args.verbose,
-                                 tiers=args.tiers, sensitive=args.sensitive)))
+                                 tiers=args.tiers, sensitive=args.sensitive, skip_once=args.skip_once)))

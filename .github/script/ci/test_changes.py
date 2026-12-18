@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -34,6 +37,20 @@ def one_model(out: dict[str, str]) -> set[str]:
     return set(filter(None, out["one_model_families"].split(",")))
 
 
+def engine_fams(engine: str, users: bool = False) -> set[str]:
+    """The families the checkout's engines.json gives a dev-kit engine; with
+    users, also those of every engine using it (what a change to its source
+    tests: devkit_families)."""
+    engines = changes.load_devkit_engines()
+    return {f for e in (engines.with_users({engine}) if users else {engine}) for f in engines.families(e)}
+
+
+def frontend_fams(name: str) -> set[str]:
+    """The families the frontend modeling_<name> serves, in the checkout
+    (changes.family_tables)."""
+    return set(changes.checkout_family_tables().frontend(name) or ())
+
+
 class FakeGit:
     """Stands in for changes.Git: fixed file contents and changed lines."""
 
@@ -46,6 +63,22 @@ class FakeGit:
 
     def changed_lines(self, paths):
         return self.lines
+
+
+def listed_test_scripts(workflow: str) -> list[str]:
+    """The paths of the block build-and-test.yml anchors as &test-scripts (the
+    changes job's Collect test scripts), one a line; it must be anchored once."""
+    lines = workflow.split("\n")
+    at = [i for i, line in enumerate(lines) if line.rstrip().endswith(": &test-scripts |")]
+    assert len(at) == 1 and workflow.count("&test-scripts") == 1, at
+    indent = len(lines[at[0]]) - len(lines[at[0]].lstrip())
+    out = []
+    for line in lines[at[0] + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            break
+        if line.strip():
+            out.append(line.strip())
+    return out
 
 
 def catalog(**entries) -> str:
@@ -90,6 +123,29 @@ class SwapVerified(unittest.TestCase):
         self.assertFalse(d.devkit_stage() or d.bench() or d.runs_hipep())
         self.assertEqual(d.outputs()["source"], "false")
         self.assertTrue(d.devkit_catalog)
+
+    def test_carried_from_a_swap(self):
+        # devkit_swap.py verify --carry: the head is no swap commit, but
+        # carries the verdict of one. Everything is skipped as for the swap
+        # commit itself, and the reasons and summary name it.
+        swap = "a1b2c3d4e5" + "f" * 30
+        out = cli("--files", *self.FILES, "--swap-verified", "true", "--swap-carried", swap)
+        verified = cli("--files", *self.FILES, "--swap-verified", "true")
+        self.assertEqual({k: v for k, v in out.items() if k not in ("swap_carried", "summary")},
+                         {k: v for k, v in verified.items() if k not in ("swap_carried", "summary")})
+        self.assertEqual((out["swap_verified"], out["swap_carried"], verified["swap_carried"]), ("true", swap, ""))
+        self.assertIn("carried from swap a1b2c3d4e5", out["summary"])
+        d = changes.decide(list(self.FILES))
+        d.skip_for_swap(swap)
+        self.assertTrue(any("carried from swap a1b2c3d4e5" in r for r in d.reasons), d.reasons)
+
+    def test_carried_needs_verified(self):
+        # Without --swap-verified true the name changes nothing; a value
+        # that is no commit id is refused (it goes to $GITHUB_OUTPUT).
+        plain = cli("--files", *self.FILES)
+        self.assertEqual(cli("--files", *self.FILES, "--swap-carried", "a" * 40), plain)
+        with self.assertRaises(subprocess.CalledProcessError):
+            cli("--files", *self.FILES, "--swap-verified", "true", "--swap-carried", "abc\nrun_tests=false")
 
 
 class SourceBuild(unittest.TestCase):
@@ -197,7 +253,7 @@ class Cli(unittest.TestCase):
         out = cli("--files", "docs/docs/models/d3.md", "README.md", "src/README.md",
                   "assets/logo.png", "src/tb_files/panda.png", "src/iceCream.jpg",
                   "src/home_install.sh~", ".github/ISSUE_TEMPLATE/bug.yml", "src/wix/.gitignore",
-                  ".github/ci/MERGE_QUEUE.md")
+                  ".github/script/npu_test/README.md")
         self.assertEqual(out["run_tests"], "false")
         self.assertEqual(out["families"], "")
         self.assertEqual(out["asr_full"], "false")
@@ -240,6 +296,7 @@ class Cli(unittest.TestCase):
                   ".github/script/ci/test_changes.py", ".github/script/ci/test_devkit_check.py",
                   ".github/script/ci/check_internal_refs.py", ".github/script/ci/oga_hipep_tests.ps1",
                   ".github/script/ci/merge_reports.py", ".github/ci/budgets.yml",
+                  ".github/script/ci/carry_verdict.py",
                   ".github/script/npu_test/tools/make_vision_assets.py",
                   ".github/script/npu_test/tools/build_asr_eval.py",
                   ".github/script/npu_test/assets/test_image2.jpg", ".github/script/assets/d3_goldens_flash.jsonl",
@@ -387,6 +444,16 @@ class Cli(unittest.TestCase):
             self.assertFalse(changes.unused_ci(".github/script/ci/lib/h.py", c))
         changes.build_and_test_closure.cache_clear()
 
+    def test_outside_build_and_test(self):
+        # What decide() sets aside, and devkit_swap.py verify --carry lets a
+        # push after a swap commit change: documentation is NON_CODE's.
+        files = [".github/script/ci/test_new.py", ".github/workflows/cpu-tests.yml", ".github/workflows/new.yml",
+                 "src/test/x/y.cpp", ".github/script/ci/devkit_swap.py", ".github/workflows/lin-build.yml",
+                 "docs/a.md", "src/server/server.cpp"]
+        self.assertEqual(changes.outside_build_and_test(files),
+                         {".github/script/ci/test_new.py", ".github/workflows/cpu-tests.yml",
+                          ".github/workflows/new.yml", "src/test/x/y.cpp"})
+
     def test_ci_scripts_outside_the_closure_have_a_caller(self):
         """A script/ci file Build and Test does not use is a test, or another
         workflow names it: anything else is dead, or called in a way the
@@ -449,21 +516,21 @@ class Cli(unittest.TestCase):
 
     def test_engine_library_maps_to_every_family_it_serves(self):
         out = cli("--files", "src/lib/hrx/libqwen3_npu.so")
-        self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
-        self.assertEqual(families(cli("--files", "src/lib/xrt/llama_npu.dll")), {"llama3", "deepseek-r1"})
+        self.assertEqual(families(out), engine_fams("qwen3_npu"))
+        self.assertGreater(len(families(out)), 1)
+        self.assertEqual(families(cli("--files", "src/lib/xrt/llama_npu.dll")), engine_fams("llama_npu"))
 
     def test_engine_paths(self):
         cases = {
-            "src/include/AutoModel/modeling_lfm2.hpp": {"lfm2", "lfm2.5-tk"},
-            # d1 runs on the lfm3 engine library, but not through its frontend (FRONTEND_FAMILIES):
-            # it loads through AutoDecisionModel/d1_decision_model.cpp and d1_npu, never LFM3.
-            "src/common/AutoModel/modeling_lfm3.cpp": {"lfm3", "lfm3-dspark"},
-            "src/lib/hrx/liblfm3_npu.so": {"lfm3", "lfm3-dspark", "d1"},
-            "src/common/AutoModel/modeling_qwen3vl_image.cpp": {"qwen3vl", "qwen3vl-flash"},
-            # One file, two frontends: Gemma4e_DFlash and Gemma4e_DFlash_Flash.
-            "src/common/AutoModel/modeling_gemma4e_dflash.cpp": {"gemma4e-dflash", "gemma4e-dflash-flash"},
-            "src/lib/hrx/gemma4e_dflash.dll": {"gemma4e-dflash"},
-            "src/include/models/gemma_text/flm/aie2p/gemma_text_gemm.hpp": {"gemma3-text"},
+            "src/include/AutoModel/modeling_lfm2.hpp": frontend_fams("lfm2"),
+            # d1 runs on the lfm3 engine library, but not through its frontend (OneModelFamilies).
+            "src/common/AutoModel/modeling_lfm3.cpp": frontend_fams("lfm3"),
+            "src/lib/hrx/liblfm3_npu.so": engine_fams("lfm3_npu"),
+            "src/common/AutoModel/modeling_qwen3vl_image.cpp": frontend_fams("qwen3vl"),
+            # One file, two frontends: Gemma4e_DFlash and Gemma4e_DFlash_Flash (FRONTEND_SOURCES).
+            "src/common/AutoModel/modeling_gemma4e_dflash.cpp": frontend_fams("gemma4e_dflash"),
+            "src/lib/hrx/gemma4e_dflash.dll": engine_fams("gemma4e_dflash"),
+            "src/include/models/gemma_text/flm/aie2p/gemma_text_gemm.hpp": engine_fams("gemma_text_npu"),
             "src/include/models/qwen3/core/x.hpp": {"qwen3"},
             "src/common/models/qwen35/core/dev04/a.cpp": {"qwen3.5"},
             "src/detail/gemm/gemm.cpp": {"gemma4e", "gemma4e-flash"},
@@ -472,18 +539,19 @@ class Cli(unittest.TestCase):
             "src/common/AutoEmbeddingModel/modeling_embedding_gemma2.cpp": {"embed-gemma2"},
             "src/include/AutoEmbeddingModel/modeling_embedding_gemma2.hpp": {"embed-gemma2"},
             "src/common/AutoEmbeddingModel/auto_embedding_model.cpp": {"embed-gemma", "embed-gemma2"},
-            "src/lib/xrt/libembedding_gemma2_npu.so": {"embed-gemma2"},
-            "src/include/models/embedding_gemma2/flm/aie2p/embedding_gemma2_npu.hpp": {"embed-gemma2"},
+            "src/lib/xrt/libembedding_gemma2_npu.so": engine_fams("embedding_gemma2_npu"),
+            "src/include/models/embedding_gemma2/flm/aie2p/embedding_gemma2_npu.hpp":
+                engine_fams("embedding_gemma2_npu"),
             "src/common/decision/py_json.cpp": {"d3", "d1"},
             "src/common/decision/d1_contract.cpp": {"d1"},
             "src/common/AutoDecisionModel/d1_decision_model.cpp": {"d1"},
             "src/common/AutoDecisionModel/d1o_decision_model.cpp": {"d1"},
             "src/include/decision/d1o_contract.hpp": {"d1"},
-            "src/include/models/d1o/flm/aie2p/d1o_npu.hpp": {"d1"},
-            "src/lib/xrt/libd1o_npu.so": {"d1"},
+            "src/include/models/d1o/flm/aie2p/d1o_npu.hpp": engine_fams("d1o_npu"),
+            "src/lib/xrt/libd1o_npu.so": engine_fams("d1o_npu"),
             "src/test/d3_video/fixtures/h264.mp4": {"d3"},
             "src/include/whisper/whisper_npu.hpp": {"whisper-v3", "whisper"},
-            "src/lib/xrt/libwhisper_npu.so": {"whisper-v3", "whisper"},
+            "src/lib/xrt/libwhisper_npu.so": engine_fams("whisper_npu"),
             "src/xclbins/Whisper-Medium-NPU2/whisper_head.xclbin": {"whisper"},
             # Shared by every engine: the pr tier's one model per engine covers it.
             "src/lib/xrt/libgemm.so": set(),
@@ -523,7 +591,7 @@ class Cli(unittest.TestCase):
             lines = target.read_text(encoding="utf-8").splitlines()
         self.assertIn("run_tests=false", lines)
         self.assertEqual([l.split("=")[0] for l in lines],
-                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
+                         ["run_tests", "families", "one_model_families", "asr_full", "suites", "hipep", "source", "new_models", "hipep_models", "hipep_smoke", "hipep_core_only", "hipep_families", "devkit", "devkit_catalog", "devkit_areas", "devkit_families", "devkit_runtimes", "devkit_engines", "devkit_stage", "devkit_bench", "devkit_bench_source", "devkit_bench_models", "devkit_bench_shared", "swap_verified", "swap_carried", "deb", "msi", "build", "api_modules", "families_only", "panel", "summary"])
 
     def test_suites_scoped_to_the_change(self):
         cases = {
@@ -991,7 +1059,8 @@ class FamiliesOnly(unittest.TestCase):
     def test_targeted_dev_kit_engine(self):
         # devkit-stage tests the staged engines' families: those alone.
         out = self.out("flm-dev-kit/FLM_DLL/detail/d1o_npu/d1o_attn.cpp")
-        self.assertEqual((out["run_tests"], out["devkit_families"], out["families_only"]), ("false", "d1", "true"))
+        self.assertEqual((out["run_tests"], devkit_families(out), out["families_only"]),
+                         ("false", engine_fams("d1o_npu", users=True), "true"))
         out = self.out("flm-dev-kit/FLM_DLL/include/causal_lm.hpp")
         self.assertEqual(out["families_only"], "false")
 
@@ -1011,19 +1080,26 @@ class OneModelFamilies(unittest.TestCase):
     a new model test every model (families), and win when both reach it. The
     draft families whose frontend serves two kinds of drafter stay in full."""
 
-    GEMMA4E = {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"}
     # Gemma4e_DFlash(_Flash): an MTP assistant or a DFlash draft, by package (TWO_DRAFTER_FAMILIES).
     DRAFT = {"gemma4e-dflash", "gemma4e-dflash-flash"}
-    # The gemma4e frontend is also Gemma4_Moe's base: it reaches gemma4-moe, the gemma4e engine does not.
-    GEMMA4E_FRONTEND = GEMMA4E | {"gemma4-moe"}
-    # The lfm3 frontend serves lfm3 and lfm3-dspark; the lfm3 engine library d1 too.
-    LFM3 = {"lfm3", "lfm3-dspark"}
-    LFM3_ENGINE = LFM3 | {"d1"}
+
+    @classmethod
+    def setUpClass(cls):
+        # The gemma4e engine's families and its frontend's, the lfm3 frontend's and the lfm3
+        # engine library's, as engines.json and the frontend registry give them.
+        cls.GEMMA4E, cls.GEMMA4E_FRONTEND = engine_fams("gemma4e_npu"), frontend_fams("gemma4e")
+        cls.LFM3, cls.LFM3_ENGINE = frontend_fams("lfm3"), engine_fams("lfm3_npu")
+        cls.GPU = changes.gpu_families(changes.load_catalog(
+            (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")))
 
     def out(self, *files, event="pull_request"):
         return cli("--files", *files, "--event", event)
 
     def test_a_frontend_alone_is_one_model_of_each_family(self):
+        # The gemma4e frontend is also the base of Gemma4_Moe, which has an engine of its own:
+        # it reaches gemma4-moe, the gemma4e engine does not.
+        self.assertLessEqual(self.DRAFT | {"gemma4-moe"}, self.GEMMA4E_FRONTEND)
+        self.assertNotIn("gemma4-moe", self.GEMMA4E)
         gemma = self.GEMMA4E_FRONTEND - self.DRAFT
         for files, full, one in ((("src/common/AutoModel/modeling_gemma4e.cpp",), self.DRAFT, gemma),
                                  (("src/include/AutoModel/modeling_gemma4e.hpp",
@@ -1034,9 +1110,7 @@ class OneModelFamilies(unittest.TestCase):
                 out = self.out(*files)
                 self.assertEqual((families(out), one_model(out)), (full, one))
                 # Test Windows HIPEP treats as touched those with an oga-hipep entry (gemma4e's).
-                gpu = changes.gpu_families(changes.load_catalog(
-                    (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")))
-                self.assertEqual(set(filter(None, out["hipep_families"].split(","))), (full | one) & gpu)
+                self.assertEqual(set(filter(None, out["hipep_families"].split(","))), (full | one) & self.GPU)
                 self.assertIn("one model each (frontend only): " + ", ".join(sorted(one)), out["summary"])
         # Confined to its families, so families_only too; beside shared code, still one model each.
         self.assertEqual(self.out("src/common/AutoModel/modeling_lfm3.cpp")["families_only"], "true")
@@ -1061,6 +1135,7 @@ class OneModelFamilies(unittest.TestCase):
     def test_the_lfm3_frontend_is_not_d1s(self):
         # d1 runs on the lfm3 engine library but loads through AutoDecisionModel and d1_npu,
         # never LFM3: a change to the frontend alone tests no d1 model and no decision suite.
+        self.assertEqual(("d1" in self.LFM3, "d1" in self.LFM3_ENGINE), (False, True))
         out = self.out("src/common/AutoModel/modeling_lfm3.cpp")
         self.assertEqual((families(out), one_model(out)), (set(), self.LFM3))
         self.assertNotIn("decision", out["suites"].split(","))
@@ -1069,7 +1144,7 @@ class OneModelFamilies(unittest.TestCase):
     def test_engine_code_keeps_every_model(self):
         for files, expected in ((("src/lib/xrt/lfm3_npu.dll",), self.LFM3_ENGINE),
                                 (("src/include/models/gemma4e/flm/aie2p/gemma4e_npu.hpp",), self.GEMMA4E),
-                                (("src/lib/hrx/gemma4e_dflash.dll",), {"gemma4e-dflash"}),
+                                (("src/lib/hrx/gemma4e_dflash.dll",), engine_fams("gemma4e_dflash")),
                                 (("src/xclbins/Gemma3-4B-NPU2/a.xclbin",), {"gemma3"}),
                                 (("src/detail/gemm/gemm.cpp",), {"gemma4e", "gemma4e-flash"}),
                                 # The modeling_* frontends only: a subsystem's own frontend counts as its engine.
@@ -1085,11 +1160,13 @@ class OneModelFamilies(unittest.TestCase):
                 out = self.out(*files)
                 self.assertEqual((families(out), one_model(out)), (self.LFM3_ENGINE, set()))
         # Only the families both reach: the gemma4e frontend beside the gemma4e-flash engine.
+        flash = engine_fams("gemma4e_flash")
         out = self.out("src/common/AutoModel/modeling_gemma4e.cpp", "src/lib/hrx/gemma4e_flash.dll")
         self.assertEqual((families(out), one_model(out)),
-                         (self.DRAFT | {"gemma4e-flash"}, {"gemma4e", "gemma4-moe"}))
+                         (self.DRAFT | flash, self.GEMMA4E_FRONTEND - self.DRAFT - flash))
         # Its frontend reaches gemma4e's oga-hipep entry; an NPU engine library reaches none.
-        self.assertEqual(out["hipep_families"], "gemma4e")
+        self.assertIn("gemma4e", self.GPU)
+        self.assertEqual(set(out["hipep_families"].split(",")), self.GEMMA4E_FRONTEND & self.GPU)
 
     def test_catalog_entries_and_new_models_win_where_both_reach(self):
         # #1495's shape: a frontend beside catalog entries (an edit, a new model).
@@ -1247,7 +1324,36 @@ class BuildAndTestHipep(unittest.TestCase):
         text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8")
         view = changes.hipep_bat_view(text)
         self.assertEqual(set(view) - {None}, set(changes.HIPEP_BAT_JOBS))
-        self.assertTrue(any("Checkout test scripts" in line for line in view["test-win-hipep"]))
+        # The Windows steps anchored in test-win-xrt, in its view as they run: it downloads
+        # the test scripts the changes job collects, and checks out nothing.
+        hipep = "\n".join(view["test-win-hipep"])
+        for name in ("Clear the workspace", "Download test scripts", "Check the test scripts"):
+            with self.subTest(step=name):
+                self.assertIn(f"        name: {name}", hipep)
+        self.assertIn("          name: test-scripts", hipep)
+        self.assertNotIn("actions/checkout", hipep)
+        self.assertIn("          DIRS: &test-scripts |", view["changes"])
+
+    def test_a_shared_windows_step_reaches_it(self):
+        # A Windows step anchored in test-win-xrt (no HIPEP job) changes test-win-hipep's
+        # view; the rest of test-win-xrt does not, and the test scripts' list is changes'.
+        text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8").replace("\r\n", "\n")
+        xrt = text.index("\n  test-win-xrt:\n")
+        anchored = text.index("Get-ChildItem -Force -LiteralPath $env:GITHUB_WORKSPACE | Remove-Item", xrt)
+        edits = (
+            (text[:anchored] + text[anchored:].replace("Remove-Item -Recurse -Force", "Remove-Item -Recurse", 1),
+             "job test-win-hipep changed"),
+            (text[:xrt] + text[xrt:].replace("          name: test-scripts\n",
+                                             "          name: test-scripts-2\n", 1), "job test-win-hipep changed"),
+            (text[:xrt] + text[xrt:].replace("          asr-expected-key: windows\n",
+                                             "          asr-expected-key: windows-2\n", 1), None),
+            (text.replace("            src/test/openai_usage\n", "", 1), "job changes changed"),
+        )
+        for head, want in edits:
+            with self.subTest(want=want):
+                self.assertNotEqual(head, text)
+                git = FakeGit(base={changes.BUILD_AND_TEST: text}, head={changes.BUILD_AND_TEST: head})
+                self.assertEqual(changes.bat_hipep_change(git), want)
 
 
 class BuildAndTestScope(unittest.TestCase):
@@ -1763,14 +1869,18 @@ class Decide(unittest.TestCase):
         self.assertEqual(d.families, {"qwen3"})
 
     def test_table_matches_catalog(self):
-        """Every family the tables name exists in the real catalog, and every
-        catalog family is reachable from some engine path."""
+        """Every family the written tables name exists in the real catalog,
+        and every catalog family is reachable from some engine path: an
+        engine's or a frontend's (family_tables, which keep only catalog
+        families), a corelib backend's or a subsystem's."""
         text = (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")
         known = {changes.family_of(e) for e in changes.load_catalog(text).values()}
-        named = {f for fams in changes.ENGINES.values() for f in fams}
-        named |= {f for fams in changes.CORE_FAMILIES.values() for f in fams}
-        named |= {f for _, _, fams in changes.SUBSYSTEMS for f in fams}
-        self.assertEqual(named - known, set())
+        written = {f for fams in changes.CORE_FAMILIES.values() for f in fams}
+        written |= {f for _, _, fams in changes.SUBSYSTEMS for f in fams}
+        written |= {f for fams in changes.ENGINE_NAMES.values() for f in fams}
+        self.assertEqual(written - known, set())
+        tables = changes.family_tables(changes.load_devkit_engines())
+        named = written | {f for table in (tables.engines, tables.frontends) for fams in table.values() for f in fams}
         self.assertEqual(known - named, set())
 
     def test_gpu_families_come_from_the_head_catalog(self):
@@ -1837,7 +1947,7 @@ class DevKit(unittest.TestCase):
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", "src/lib/xrt/libqwen3_npu.so")
         self.assertEqual((out["run_tests"], out["suites"], out["devkit"], out["devkit_areas"]),
                          ("true", "chat,prefix_cache,api", "true", "dll"))
-        self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
+        self.assertEqual(families(out), engine_fams("qwen3_npu"))
         out = cli("--files", "flm-dev-kit/FLM_Xclbin/MM/Makefile", "src/server/server.cpp")
         self.assertEqual((out["run_tests"], out["suites"], out["devkit_areas"]), ("true", "all", "xclbin"))
         # Product documentation beside dev-kit code still builds no product.
@@ -1865,7 +1975,7 @@ class DevKit(unittest.TestCase):
                 self.assertEqual((out["run_tests"], out["devkit"], out["devkit_areas"], out["devkit_stage"]),
                                  ("true", "false", "", "false"))
         out = cli("--files", "src/lib/xrt/libqwen3_npu.so")
-        self.assertEqual(families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
+        self.assertEqual(families(out), engine_fams("qwen3_npu"))
 
     def test_push_after_a_swap_selects_only_the_changed_engine(self):
         # A later push diffs base...head with the swapped libraries in it:
@@ -1874,7 +1984,7 @@ class DevKit(unittest.TestCase):
         alone = cli("--files", src)
         swapped = cli("--files", src, "src/lib/xrt/gemma_npu.dll", "src/lib/xrt/gemma_npu.lib",
                       "src/lib/xrt/libgemma_npu.so", "src/lib/hrx/gemma_npu.dll", "src/lib/hrx/libgemma_npu.so")
-        self.assertEqual(devkit_families(alone), {"gemma3"})
+        self.assertEqual(devkit_families(alone), engine_fams("gemma_npu", users=True))
         for key in ("devkit_families", "devkit_areas", "devkit_stage", "devkit_bench"):
             self.assertEqual(swapped[key], alone[key], key)
         # The HRX engine builds fetch the pinned package through hrx-integration/:
@@ -1981,7 +2091,7 @@ class DevKit(unittest.TestCase):
         self.assertEqual(cli("--base", "0" * 40, "--head", "HEAD")["devkit_stage"], "true")
         # Beside the CI change, the source still stages.
         out = cli("--files", ".github/script/ci/changes.py", "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp")
-        self.assertEqual((out["devkit_families"], out["devkit_stage"]), ("d3", "true"))
+        self.assertEqual((devkit_families(out), out["devkit_stage"]), (engine_fams("d3_npu", users=True), "true"))
         # Documentation and product-only changes: none.
         self.assertEqual(cli("--files", "docs/a.md")["suites"], "none")
         self.assertEqual(cli("--files", "src/server/server.cpp")["devkit_stage"], "false")
@@ -2251,7 +2361,7 @@ class DevKitFamilies(unittest.TestCase):
 
     def test_engine_dir_maps_to_its_families(self):
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp")
-        self.assertEqual(devkit_families(out), {"qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"})
+        self.assertEqual(devkit_families(out), engine_fams("qwen3_npu", users=True))
         self.assertEqual((out["run_tests"], out["families"]), ("false", ""))
         # The reranker's copy of the qwen3 engine serves only the reranker.
         out = cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_rerank_npu/qwen3_rerank_prefill.hpp")
@@ -2262,14 +2372,30 @@ class DevKitFamilies(unittest.TestCase):
             self.assertEqual(devkit_families(cli("--files", path)), {"r2t2"}, path)
 
     def test_engines_that_use_another_add_their_families(self):
-        # d3_npu compiles qwen3_5vl_npu's vision sources; gemma4e_flash,
-        # gemma4e_dflash, gemma4e_dflash_flash and gemma4_moe_npu include gemma4e's headers.
-        self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp")),
-                         {"qwen3.5", "qwen3.5-dflash2", "d3"})
-        self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp")),
-                         {"gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash", "gemma4-moe"})
+        # d3_npu compiles qwen3_5vl_npu's vision sources; gemma4e_flash and the
+        # other gemma4e wrappers' engines include gemma4e's headers.
+        for path, engine, user in (("flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp", "qwen3_5vl_npu",
+                                    "d3_npu"),
+                                   ("flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp", "gemma4e_npu",
+                                    "gemma4e_flash")):
+            with self.subTest(path=path):
+                self.assertIn(user, self.engines.with_users({engine}))
+                self.assertLess(self.engines.families(engine), engine_fams(engine, users=True))
+                self.assertEqual(devkit_families(cli("--files", path)), engine_fams(engine, users=True))
         # A user does not pull in what it uses.
-        self.assertEqual(devkit_families(cli("--files", "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp")), {"d3"})
+        out = cli("--files", "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp")
+        self.assertEqual(devkit_families(out), engine_fams("d3_npu", users=True))
+        self.assertEqual(devkit_families(out) & self.engines.families("qwen3_5vl_npu"), set())
+
+    def test_users_of_users_add_their_families(self):
+        engines = changes.DevkitEngines.parse(json.dumps({"shared": [], "engines": {
+            "a_npu": {"families": ["fa"], "models": [], "uses": []},
+            "b_npu": {"families": ["fb"], "models": [], "uses": ["a_npu"]},
+            "c_npu": {"families": ["fc"], "models": [], "uses": ["b_npu"]}}}))
+        for engine, fams in (("a_npu", {"fa", "fb", "fc"}), ("b_npu", {"fb", "fc"}), ("c_npu", {"fc"})):
+            with self.subTest(engine=engine):
+                d = changes.decide([f"flm-dev-kit/FLM_DLL/detail/{engine}/x.cpp"], None, None, engines, frozenset())
+                self.assertEqual(d.devkit_families, fams)
 
     def test_shared_code_maps_to_every_family(self):
         for path in ("flm-dev-kit/FLM_DLL/detail/q4nx/q4_npu_eXpress.cpp",
@@ -2311,7 +2437,7 @@ class DevKitFamilies(unittest.TestCase):
         del base["engines"]["lfm3_npu"]
         git = FakeGit(base={changes.DEVKIT_ENGINES: json.dumps(base)})
         d = changes.decide([changes.DEVKIT_ENGINES], git, None, changes.DevkitEngines.parse(json.dumps(head)))
-        self.assertEqual(d.devkit_families, {"qwen2", "lfm3", "lfm3-dspark", "d1"})
+        self.assertEqual(d.devkit_families, engine_fams("qwen2_npu", users=True) | engine_fams("lfm3_npu", users=True))
         # Without the base to compare with: every family.
         d = changes.decide([changes.DEVKIT_ENGINES], None, None, changes.DevkitEngines.parse(json.dumps(head)))
         self.assertEqual(d.devkit_families, self.all)
@@ -2327,26 +2453,16 @@ class DevKitFamilies(unittest.TestCase):
         self.assertIsNone(changes.DevkitEngines.parse(json.dumps({**good, "engines": {"a_npu": []}})))
         self.assertIsNone(changes.DevkitEngines.parse(json.dumps({**good, "shared": "q4nx"})))
 
-    def test_engines_json_agrees_with_engine_table(self):
-        """Every ENGINES row naming a dev-kit engine (<name> or <name>_npu
-        under flm-dev-kit/FLM_DLL/detail) has that engine's families, every
-        dev-kit engine has an ENGINES row, and its families are catalog
-        families of the models it serves."""
+    def test_engines_json_families_are_the_catalogs(self):
+        """Every dev-kit engine's families, what a change to it tests (here
+        and, through changes.family_tables, for its src/ library, headers
+        and tests), are catalog families, among them the family of every
+        catalog model it serves."""
         text = (changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8")
         cat = changes.load_catalog(text)
         known = {changes.family_of(e) for e in cat.values()}
-        engines = self.engines.engines
-        for names, fams in changes.ENGINES.items():
-            for name in names:
-                eng = self.engines.header_owner(name)
-                if eng is None:
-                    continue
-                with self.subTest(engine=eng, names=names):
-                    self.assertEqual(sorted(engines[eng]["families"]), sorted(fams))
-        for eng, entry in engines.items():
+        for eng, entry in self.engines.engines.items():
             with self.subTest(engine=eng):
-                name = eng[:-4] if eng.endswith("_npu") else eng
-                self.assertIn(name, changes.ENGINE_FAMILIES, f"{eng} has no row in changes.ENGINES")
                 self.assertEqual(set(entry["families"]) - known, set())
                 served = {changes.family_of(cat[m]) for m in entry["models"] if m in cat}
                 self.assertEqual(served - set(entry["families"]), set())
@@ -2366,17 +2482,20 @@ class DevKitEngineBuild(unittest.TestCase):
         assert cls.engines is not None, changes.DEVKIT_ENGINES
 
     def test_one_engine_builds_what_is_staged_and_its_users(self):
-        cases = {
-            "flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp": {"qwen3_npu"},
-            # d3_npu compiles qwen3_5vl_npu's vision sources.
-            "flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp": {"qwen3_5vl_npu", "d3_npu"},
-            "flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp":
-                {"gemma4e_npu", "gemma4e_flash", "gemma4e_dflash", "gemma4e_dflash_flash", "gemma4_moe_npu"},
-            # A user does not pull in what it uses.
-            "flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp": {"d3_npu"},
-        }
-        for path, want in cases.items():
+        # d3_npu compiles qwen3_5vl_npu's vision sources; gemma4e_flash and the
+        # other gemma4e wrappers' engines include gemma4e's headers. A user
+        # does not pull in what it uses.
+        for path, engine, built, not_built in (
+                ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", "qwen3_npu", set(), set()),
+                ("flm-dev-kit/FLM_DLL/detail/qwen3_5vl_npu/rot_pos_emb.cpp", "qwen3_5vl_npu", {"d3_npu"}, set()),
+                ("flm-dev-kit/FLM_DLL/include/models/gemma4e/gemma4e_npu.hpp", "gemma4e_npu", {"gemma4e_flash"},
+                 set()),
+                ("flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp", "d3_npu", set(), {"qwen3_5vl_npu"})):
+            users = self.engines.with_users({engine})
+            want = users | self.engines.serving({f for e in users for f in self.engines.families(e)})
             with self.subTest(path=path):
+                self.assertLessEqual({engine} | built, want)
+                self.assertEqual(want & not_built, set())
                 out = cli("--files", path)
                 self.assertEqual(devkit_engines(out), want)
                 self.assertEqual(out["devkit_stage"], "true")
@@ -2492,20 +2611,17 @@ class Prebuilts(unittest.TestCase):
     """src/lib and src/xclbins map to families; shared or unknown files run all."""
 
     def test_engine_library_maps_to_its_family(self):
-        cases = {
-            "src/lib/xrt/libgemma_text_npu.so": {"gemma3-text"},
-            "src/lib/hrx/gemma4e_dflash.dll": {"gemma4e-dflash"},
-            "src/lib/hrx/gemma4e_dflash.lib": {"gemma4e-dflash"},
-            "src/lib/xrt/libqwen3vl_flash.so": {"qwen3vl-flash"},
-            "src/lib/hrx/libhy_mem_npu.so": {"hy-memory"},
-            "src/lib/xrt/inkling2_npu.dll": {"inkling-2", "inkling-2-dflash2"},
-            "src/lib/hrx/libminicpm5_moe_npu.so": {"minicpm5"},
-            "src/lib/xrt/qwen4_moe_npu.dll": {"qwen4", "qwen4-dflash2"},
-        }
-        for path, expected in cases.items():
+        for path, engine in (("src/lib/xrt/libgemma_text_npu.so", "gemma_text_npu"),
+                             ("src/lib/hrx/gemma4e_dflash.dll", "gemma4e_dflash"),
+                             ("src/lib/hrx/gemma4e_dflash.lib", "gemma4e_dflash"),
+                             ("src/lib/xrt/libqwen3vl_flash.so", "qwen3vl_flash"),
+                             ("src/lib/hrx/libhy_mem_npu.so", "hy_mem_npu"),
+                             ("src/lib/xrt/inkling2_npu.dll", "inkling2_npu"),
+                             ("src/lib/hrx/libminicpm5_moe_npu.so", "minicpm5_moe_npu"),
+                             ("src/lib/xrt/qwen4_moe_npu.dll", "qwen4_moe_npu")):
             with self.subTest(path=path):
                 out = cli("--files", path)
-                self.assertEqual(families(out), expected)
+                self.assertEqual(families(out), engine_fams(engine))
                 self.assertNotEqual(out["suites"], "all")
 
     def test_shared_libraries_run_every_suite(self):
@@ -2534,8 +2650,12 @@ class Prebuilts(unittest.TestCase):
                 self.assertEqual((d.families, d.suites_value()), (set(), "all"))
                 self.assertTrue(any("no catalog entry loads this folder" in r for r in d.reasons), d.reasons)
         # The real catalog: qwen3.8-dflash2 runs Qwen3.8-27B-NPU2's kernels.
+        real = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        loads = {changes.family_of(e) for e in real.values()
+                 if (e.get("xclbin_folder") or e.get("name")) == "Qwen3.8-27B-NPU2"}
+        self.assertIn("qwen3.8-dflash2", loads)
         out = cli("--files", "src/xclbins/Qwen3.8-27B-NPU2/layer.xclbin")
-        self.assertEqual(families(out), {"qwen3.8-mtp", "qwen3.8-dflash2"})
+        self.assertEqual(families(out), loads)
         self.assertEqual(out["suites"], "chat,prefix_cache,api")
 
     def test_unknown_xclbin_paths_run_every_suite(self):
@@ -2545,26 +2665,452 @@ class Prebuilts(unittest.TestCase):
                 self.assertEqual((families(out), out["suites"]), (set(), "all"))
 
     def test_every_prebuilt_in_the_tree_is_mapped(self):
-        """Every src/xclbins folder is some catalog entry's, and every engine
-        library in src/lib/{xrt,hrx} is in ENGINES, bar the shared units."""
+        """Every src/xclbins folder is some catalog entry's, and every library
+        in src/lib/{xrt,hrx} maps to the families of the engines.json engine
+        that builds it (devkit_check.py's rule 7 names its files), and to none
+        when a shared unit builds it or none does (libaiebu.a)."""
+        import devkit_check
         cat = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
         folders = changes.xclbin_folders(cat)
         xclbins = changes.REPO_ROOT / "src/xclbins"
         if xclbins.is_dir():
             for d in sorted(p.name for p in xclbins.iterdir() if p.is_dir()):
                 self.assertTrue(folders.get(d), f"src/xclbins/{d} is no catalog entry's folder")
-        shared = {"q4_npu_eXpress", "gemm", "mha", "dequant", "lm_head", "aiebu", "aiebu_static"}
+        engines = changes.load_devkit_engines()
+        builder: dict = {}
+        for unit in sorted(engines.shared | set(engines.engines)):
+            name = devkit_check.unit_library(changes.REPO_ROOT / devkit_check.DLL, unit, [])
+            builder.update(dict.fromkeys(devkit_check.shipped_names(name) if name else (), unit))
         for runtime in ("xrt", "hrx"):
             lib = changes.REPO_ROOT / "src/lib" / runtime
             if not lib.is_dir():
                 continue
             for f in sorted(p.name for p in lib.iterdir() if p.is_file()):
-                why, fams = changes.engine_families(f"src/lib/{runtime}/{f}", {})
-                stem = re.sub(r"^lib|\.(so|dll|lib|a)$", "", f)
-                if stem in shared:
-                    self.assertEqual(fams, (), f)
-                elif stem.removesuffix("_npu") != "qwen3_5_omni":
-                    self.assertTrue(fams, f"src/lib/{runtime}/{f}: {why}")
+                with self.subTest(path=f"src/lib/{runtime}/{f}"):
+                    why, fams = changes.engine_families(f"src/lib/{runtime}/{f}", {})
+                    self.assertEqual(set(fams), engines.families(builder.get(f, "")), why)
+
+
+# changes.py's engine table and frontend rows as they were written by hand
+# before changes.family_tables derived them (ENGINES, FRONTEND_FAMILIES):
+# DerivedTables checks the derivation alone still gives every row.
+SNAPSHOT_ENGINES = {
+    ("llama", "llama3"): ("llama3", "deepseek-r1"),
+    ("qwen3",): ("qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528"),
+    ("qwen3_rerank",): ("qwen3-reranker",),
+    ("qwen2",): ("qwen2",),
+    ("qwen2vl",): ("qwen2vl",),
+    ("qwen3vl",): ("qwen3vl", "qwen3vl-flash"),
+    ("qwen3vl_flash",): ("qwen3vl-flash",),
+    ("qwen3_5vl",): ("qwen3.5", "qwen3.5-dflash2"),
+    ("minicpm_v_4_7", "minicpm_v"): ("minicpm-v-4.7",),
+    ("minicpm_v_4_7_moe", "minicpm_v_moe"): ("minicpm-v-4.7-moe",),
+    ("minicpm_v_4_7_bf16", "minicpm_v_bf16"): ("minicpm-v-4.7-bf16",),
+    ("minicpm_v_4_7_q80", "minicpm_v_q80"): ("minicpm-v-4.7-q80",),
+    ("minicpm_ocr",): ("minicpm-ocr",),
+    ("minicpm5_moe", "minicpm5"): ("minicpm5",),
+    ("qwen4_moe", "qwen4"): ("qwen4", "qwen4-dflash2"),
+    ("qwen3_6_moe",): ("qwen3.6-moe",),
+    ("qwen3_8mtp", "qwen3_8_mtp"): ("qwen3.8-mtp", "qwen3.8-dflash2"),
+    ("gemma", "gemma3"): ("gemma3",),
+    ("gemma_text", "gemma3_text"): ("gemma3-text",),
+    ("gemma4e",): ("gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash"),
+    ("gemma4e_flash",): ("gemma4e-flash",),
+    ("gemma4e_dflash",): ("gemma4e-dflash",),
+    ("gemma4e_dflash_flash",): ("gemma4e-dflash-flash",),
+    ("gemma4_12b",): ("gemma4-12b",),
+    ("gemma4_moe",): ("gemma4-moe",),
+    ("hunyuan",): ("hunyuan",),
+    ("hy_mem", "hy_memory"): ("hy-memory",),
+    ("inkling2",): ("inkling-2", "inkling-2-dflash2"),
+    ("gpt_oss",): ("gpt-oss",),
+    ("lfm2",): ("lfm2", "lfm2.5-tk"),
+    ("lfm3",): ("lfm3", "lfm3-dspark", "d1"),
+    ("d1",): ("d1",),
+    ("d1o",): ("d1",),
+    ("nanbeige",): ("nanbeige",),
+    ("phi4",): ("phi4",),
+    ("gemma_embedding",): ("embed-gemma",),
+    ("embedding_gemma2",): ("embed-gemma2",),
+    ("d3",): ("d3",),
+    ("whisper",): ("whisper-v3", "whisper"),
+    ("qwen3_asr", "qwen3_asr_stream"): ("r2t2",),
+    ("cohere_asr",): ("cohere-transcribe2",),
+    ("parakeet_tdt",): ("parakeet-tdt-v2", "parakeet-tdt-v3"),
+    ("template_chat",): ("laguna", "nemotron-h", "step3.5"),
+    ("qwen3_5_omni",): (),
+}
+SNAPSHOT_FRONTENDS = {
+    "gemma4e": ("gemma4e", "gemma4e-flash", "gemma4e-dflash", "gemma4e-dflash-flash", "gemma4-moe"),
+    "gemma4e_dflash": ("gemma4e-dflash", "gemma4e-dflash-flash"),
+    "qwen3_reranker": ("qwen3-reranker",),
+    "lfm3": ("lfm3", "lfm3-dspark"),
+}
+# Snapshot names the derived tables leave out, and why.
+NOT_DERIVED = {
+    "qwen3_8_mtp": "a spelling of the qwen3_8mtp engine no file has: its library, headers, tests and frontend "
+                   "are all spelled qwen3_8mtp",
+}
+
+FRONTENDS_CPP = """#include "AutoModel/model_frontend.hpp"
+#include "AutoModel/modeling_newm.hpp"
+#include "AutoModel/modeling_omni.hpp"
+// #include "AutoModel/modeling_gone.hpp"
+
+template <class Frontend>
+void Register(FrontendRegistry& registry, const char* family) {}
+
+void register_builtin_frontends(FrontendRegistry& registry) {
+    Register<NewM>(registry, "newm");
+    Register<flm::NewM_Flash>(registry, "newm-flash");   // a comment
+    Register<Sub>(registry, "sub");
+    Register<Ghost>(registry, "ghost");
+    // Register<NewM>(registry, "commented");
+    /* Register<NewM>(registry, "blocked"); */
+    // a comment the next line continues \\
+    Register<NewM>(registry, "continued");
+    Register<Omni>(registry, "omni");
+}
+"""
+NEWM_HPP = """#pragma once
+#include "AutoModel/modeling_sub.hpp"
+struct newm_config_t {
+    int layers;
+};
+class NewM : public AutoModel {
+    struct image_layout {
+        int rows;
+    };
+};
+class NewM_Flash final : public NewM {
+};
+// class Ghost : public NewM {
+"""
+SUB_HPP = """#pragma once
+template <class T, int N> class Mixin {};
+class Sub : public flm::NewM, private Mixin<Base<int>, 2> {
+};
+"""
+
+
+class DerivedTables(unittest.TestCase):
+    """changes.family_tables: the engine and frontend tables, from
+    engines.json, the frontend registry (builtin_frontends.cpp and the
+    modeling_<name>.hpp headers) and the catalog, so a new engine or
+    frontend needs no row in changes.py, and a new family of one no test
+    edit."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.engines = changes.load_devkit_engines()
+        cls.catalog = changes.load_catalog((changes.REPO_ROOT / changes.MODEL_LIST).read_text(encoding="utf-8"))
+        cls.known = {changes.family_of(e) for e in cls.catalog.values()} - {""}
+        cls.tables = changes.family_tables(cls.engines, cls.catalog)
+        old = {name: fams for names, fams in SNAPSHOT_ENGINES.items() for name in names}
+        # The snapshot as the tables engine_families reads: a frontend in
+        # SNAPSHOT_FRONTENDS, else in SNAPSHOT_ENGINES, as it looked them up.
+        cls.before = changes.FamilyTables(old, {**old, **SNAPSHOT_FRONTENDS})
+        # The families the snapshot knew, every catalog family of the time.
+        cls.then = {f for fams in [*old.values(), *SNAPSHOT_FRONTENDS.values()] for f in fams}
+
+    def assert_kept(self, was, now, what: str) -> None:
+        """now gives every family was does that the catalog still lists, and
+        more only for families added since (a new model of that engine or
+        frontend): none the snapshot placed elsewhere."""
+        self.assertIsNotNone(now, what)
+        was = set(was) & self.known
+        self.assertLessEqual(was, set(now), what)
+        self.assertEqual((set(now) - was) & self.then, set(), f"{what}: a family the snapshot placed elsewhere")
+
+    def test_the_derived_tables_give_every_written_row(self):
+        """An engine's own spelling comes from engines.json (or ENGINE_NAMES),
+        a frontend's spelling of its engine's name (modeling_<name>) from the
+        frontend registry; a frontend source maps to its SNAPSHOT_FRONTENDS
+        row, else to its name's SNAPSHOT_ENGINES row."""
+        old = {name: fams for names, fams in SNAPSHOT_ENGINES.items() for name in names}
+        for name, fams in sorted(old.items()):
+            if name in NOT_DERIVED:
+                continue
+            with self.subTest(name=name):
+                engine = self.tables.engine(name)
+                self.assert_kept(fams, engine if engine is not None else self.tables.frontend(name), name)
+                self.assert_kept(SNAPSHOT_FRONTENDS.get(name, fams), self.tables.frontend(name),
+                                 f"modeling_{name}")
+        for name, fams in sorted(SNAPSHOT_FRONTENDS.items()):
+            with self.subTest(frontend=name):
+                self.assert_kept(fams, self.tables.frontend(name), f"modeling_{name}")
+        for name in NOT_DERIVED:
+            with self.subTest(left_out=name):
+                self.assertIsNone(self.tables.engine(name))
+                self.assertEqual(tracked(f"src/*{name}*"), [])
+
+    def test_every_path_maps_to_the_families_it_did(self):
+        """Every tracked file under src/ maps (engine_families) to what the
+        written tables gave it, bar families added since (assert_kept)."""
+        folders = changes.xclbin_folders(self.catalog)
+        for path in tracked("src"):
+            was = changes.engine_families(path, folders, self.before)
+            now = changes.engine_families(path, folders, self.tables)
+            if (was and (was[0], set(was[1]))) != (now and (now[0], set(now[1]))):
+                with self.subTest(path=path):
+                    self.assert_kept(was[1] if was else (), now[1] if now else (), path)
+
+    def test_every_registered_frontend_class_is_declared(self):
+        """A class builtin_frontends.cpp registers that no frontend header it
+        includes declares (as "class X ... {") reaches no frontend source:
+        a change to its code would test none of its families."""
+        registered, declared, _ = changes.checkout_frontends()
+        self.assertTrue(registered)
+        classes = {cls for names in declared.values() for cls in names}
+        self.assertEqual(set(registered) - classes, set())
+
+    def test_every_engine_registration_is_one_of_its_families(self):
+        """builtin_backends.cpp's RegisterFlm<engine>(registry, "family"):
+        the engine is an engines.json engine serving the family, so a change
+        to it tests the family."""
+        text = changes.cpp_code((changes.REPO_ROOT / "src/common/AutoModel/builtin_backends.cpp")
+                                .read_text(encoding="utf-8"))
+        registrations = re.findall(r'\bRegisterFlm\s*<\s*(\w+)\s*>\s*\(\s*\w+\s*,\s*"([^"]+)"\s*\)', text)
+        self.assertTrue(registrations)
+        for engine, family in registrations:
+            with self.subTest(engine=engine, family=family):
+                self.assertIn(family, self.engines.families(engine))
+
+    def test_each_engine_library_maps_to_its_engine(self):
+        """The files each engines.json engine's library ships as (lib<name>.so,
+        <name>.dll, <name>.lib) map to its families: a library named unlike
+        its directory would map to none."""
+        import devkit_check
+        for engine in sorted(self.engines.engines):
+            name = devkit_check.unit_library(changes.REPO_ROOT / devkit_check.DLL, engine, [])
+            for f in devkit_check.shipped_names(name) if name else ():
+                with self.subTest(engine=engine, file=f):
+                    why, fams = changes.engine_families(f"src/lib/xrt/{f}", {}, self.tables)
+                    self.assertEqual(set(fams), self.engines.families(engine), why)
+
+    def tree(self, files: dict) -> Path:
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+        return root
+
+    def new_model(self) -> tuple:
+        """A checkout with one new engine (newm_npu) and its frontends:
+        (its root, engines.json, the catalog)."""
+        engines = changes.DevkitEngines.parse(json.dumps({"shared": [], "engines": {
+            "newm_npu": {"families": ["newm", "newm-flash"], "models": [], "uses": []}}}))
+        cat = catalog(newm__a=("NewM", "newm"), flash__a=("NewM-Flash", "newm-flash"), sub__a=("Sub", "sub"),
+                      ghost__a=("Ghost", "ghost"), commented__a=("C", "commented"), blocked__a=("B", "blocked"),
+                      continued__a=("D", "continued"))
+        root = self.tree({changes.BUILTIN_FRONTENDS: FRONTENDS_CPP, changes.FRONTEND_HEADER.format("newm"): NEWM_HPP,
+                          changes.FRONTEND_HEADER.format("sub"): SUB_HPP,
+                          changes.FRONTEND_HEADER.format("omni"): "class Omni : public AutoModel {};\n"})
+        return root, engines, cat
+
+    def test_a_new_model_needs_no_table_row(self):
+        root, engines, cat = self.new_model()
+        tables = changes.family_tables(engines, changes.load_catalog(cat), None, root)
+        for path, want in (("src/lib/xrt/libnewm_npu.so", ("engine library newm", ("newm", "newm-flash"))),
+                           ("src/lib/hrx/newm_npu.dll", ("engine library newm", ("newm", "newm-flash"))),
+                           ("src/include/models/newm/flm/aie2p/newm_npu.hpp",
+                            ("engine headers newm", ("newm", "newm-flash"))),
+                           ("src/test/newm_npu/t.cpp", ("newm_npu tests", ("newm", "newm-flash"))),
+                           # Its classes' families and those of Sub, which derives from NewM in another header.
+                           ("src/common/AutoModel/modeling_newm_image.cpp",
+                            ("frontend modeling_newm", ("newm", "newm-flash", "sub"))),
+                           ("src/include/AutoModel/modeling_sub.hpp", ("frontend modeling_sub", ("sub",))),
+                           # Registered for no catalog family: none, so every suite runs.
+                           ("src/common/AutoModel/modeling_omni.cpp", ("frontend modeling_omni", ())),
+                           ("src/common/AutoModel/modeling_other.cpp", None),
+                           ("src/include/models/other/flm/x.hpp", None)):
+            with self.subTest(path=path):
+                self.assertEqual(changes.engine_families(path, {}, tables), want)
+        # Through decide, with the head's files read from the checkout of repo:
+        # confined to the new families, the frontend's one model each.
+        d = changes.decide(["src/common/AutoModel/modeling_newm.cpp", "src/lib/xrt/libnewm_npu.so"], None, cat,
+                           engines, frozenset({"libnewm_npu.so"}), root)
+        d.pull_request = True
+        self.assertEqual((d.families, d.one_model_families(), d.families_only()),
+                         ({"newm", "newm-flash"}, {"sub"}, True))
+
+    def test_the_head_files_come_from_git(self):
+        """With git, the registry and headers are the head's; a file the head
+        lacks is read in the checkout."""
+        root, engines, cat = self.new_model()
+        frontends = FRONTENDS_CPP.replace('Register<Sub>(registry, "sub");', 'Register<NewM>(registry, "sub");')
+        git = FakeGit(head={changes.BUILTIN_FRONTENDS: frontends})
+        tables = changes.family_tables(engines, changes.load_catalog(cat), git, root)
+        self.assertEqual(tables.frontend("newm"), ("newm", "newm-flash", "sub"))
+        self.assertEqual(tables.frontend("sub"), ())
+
+    def test_the_change_to_the_tables_is_listed(self):
+        """What a pull request changes in the derived tables, a line per
+        engine or frontend (the review a written table row got), warn set
+        where it takes a family away, an entry goes or a side's registry
+        cannot be read."""
+        root, _, cat = self.new_model()
+        headers = {changes.FRONTEND_HEADER.format(n): (root / changes.FRONTEND_HEADER.format(n)).read_text()
+                   for n in ("newm", "sub", "omni")}
+        base_engines = {"shared": [], "engines": {"newm_npu": {"families": ["newm"], "models": [], "uses": []},
+                                                  "old_npu": {"families": ["ghost"], "models": [], "uses": []}}}
+        # The head's engines.json gives newm_npu newm-flash and adds sub_npu; its registry
+        # registers Sub for "continued" too and NewM_Flash for nothing.
+        engines = changes.DevkitEngines.parse(json.dumps({"shared": [], "engines": {
+            "newm_npu": {"families": ["newm", "newm-flash"], "models": [], "uses": []},
+            "sub_npu": {"families": ["sub"], "models": [], "uses": []}}}))
+        head = FRONTENDS_CPP.replace('Register<Sub>(registry, "sub");',
+                                     'Register<Sub>(registry, "sub");\n    Register<Sub>(registry, "continued");')
+        head = head.replace('Register<flm::NewM_Flash>(registry, "newm-flash");', "")
+        git = FakeGit(base={changes.BUILTIN_FRONTENDS: FRONTENDS_CPP, changes.DEVKIT_ENGINES: json.dumps(base_engines),
+                            changes.MODEL_LIST: cat, **headers},
+                      head={changes.BUILTIN_FRONTENDS: head})
+        self.assertEqual(changes.family_table_changes(git, engines, changes.load_catalog(cat), root),
+                         [("engine newm: +newm-flash", False), ("engine old: gone", True),
+                          ("engine sub: new: sub", False), ("frontend modeling_newm: +continued, -newm-flash", True),
+                          ("frontend modeling_sub: +continued", False)])
+        # A side whose registry cannot be read says so, not every frontend.
+        git = FakeGit(base={changes.DEVKIT_ENGINES: json.dumps(base_engines), changes.MODEL_LIST: cat},
+                      head={changes.BUILTIN_FRONTENDS: head})
+        self.assertIn(("frontends: the frontend registry cannot be read at base (a header missing, a Register<> "
+                       "call that does not parse, or no catalog)", True),
+                      changes.family_table_changes(git, engines, changes.load_catalog(cat), root))
+
+    def test_decide_leaves_the_change_to_the_tables_to_main(self):
+        """decide, which ci_select.py's compare and the HRX pin's second
+        decision run too, derives no base tables: main reports the change
+        (RealGit.test_the_change_to_the_tables_is_reported), and no output
+        carries it."""
+        root, engines, cat = self.new_model()
+        git = FakeGit(base={changes.MODEL_LIST: cat}, head={changes.MODEL_LIST: cat})
+        files = [changes.BUILTIN_FRONTENDS, changes.DEVKIT_ENGINES, "hrx-integration/hrx-release.env"]
+        with mock.patch.object(changes, "family_table_changes") as diff:
+            d = changes.decide(files, git, cat, engines, frozenset(), root)
+        diff.assert_not_called()
+        self.assertEqual(d.table_changes, [])
+        self.assertNotIn("table_changes", d.outputs())
+
+    def test_report_table_changes(self):
+        """A notice per line, a warning where warn is set, its text escaped as
+        a workflow command's data; the step summary only when given one and
+        something changed, and one that cannot be written is a warning, not
+        a failure."""
+        title = changes.TABLE_CHANGES_TITLE
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / "summary.md"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                changes.report_table_changes([], str(summary))
+                changes.report_table_changes([("engine a: new: fa", False), ("engine b: -f%b\n::error::x", True)])
+            # A % or a line break in a line cannot end its annotation or start another.
+            self.assertEqual(out.getvalue().splitlines(), [f"::notice title={title}::engine a: new: fa",
+                                                           f"::warning title={title}::engine b: -f%25b%0A::error::x"])
+            self.assertFalse(summary.exists())
+            with contextlib.redirect_stdout(io.StringIO()):
+                changes.report_table_changes([("engine a: new: fa", False), ("engine b: -fb", True)], str(summary))
+            text = summary.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith(f"### {title}\n\n"), text)
+            self.assertTrue(text.endswith("\n\n- `engine a: new: fa`\n- `engine b: -fb`\n\n"), text)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                changes.report_table_changes([("engine a: new: fa", False)], tmp)
+            self.assertIn("::warning::the step summary could not be written", out.getvalue())
+
+    def test_what_cannot_be_read_belongs_to_no_family(self):
+        root, engines, cat = self.new_model()
+        (root / changes.FRONTEND_HEADER.format("sub")).unlink()
+        for catalog_dict, repo in ((changes.load_catalog(cat), root), ({}, root),
+                                   (changes.load_catalog(cat), self.tree({}))):
+            with self.subTest(catalog=bool(catalog_dict), repo=repo):
+                tables = changes.family_tables(engines, catalog_dict, None, repo)
+                self.assertIsNone(tables.frontends)
+                self.assertIsNone(changes.engine_families("src/common/AutoModel/modeling_newm.cpp", {}, tables))
+                self.assertEqual(tables.engine("newm"), ("newm", "newm-flash"))
+        # No engines.json: no engine but the names engines.json cannot give (ENGINE_NAMES).
+        tables = changes.family_tables(None, changes.load_catalog(cat), None, root)
+        self.assertEqual(set(tables.engines), set(changes.ENGINE_NAMES))
+
+    def test_a_registration_the_pattern_cannot_read_reads_no_registry(self):
+        """A Register<...>(...) call FRONTEND_REGISTRATION does not read would
+        leave its family out of its frontend's with no sign: read_frontends
+        reads no registry then, so every frontend source belongs to no family
+        (every suite runs), and family_table_changes warns of it."""
+        root, engines, cat = self.new_model()
+        cat_dict = changes.load_catalog(cat)
+        headers = {changes.FRONTEND_HEADER.format(n): (root / changes.FRONTEND_HEADER.format(n)).read_text()
+                   for n in ("newm", "sub", "omni")}
+        base = {changes.BUILTIN_FRONTENDS: FRONTENDS_CPP, changes.MODEL_LIST: cat, **headers,
+                changes.DEVKIT_ENGINES: json.dumps({"shared": [], "engines": engines.engines})}
+        for call in ('Register<NewM>(registry, "newm-x", /*drafter=*/true);',
+                     'Register<Wrap<NewM>>(registry, "newm-x");',
+                     "Register<NewM>(registry, kNewmX);"):
+            with self.subTest(call=call):
+                head = FRONTENDS_CPP.replace("    Register<Omni>", f"    {call}\n    Register<Omni>")
+                git = FakeGit(base=base, head={changes.BUILTIN_FRONTENDS: head})
+                self.assertIsNone(changes.read_frontends(lambda path: git.show("head", path) or headers.get(path)))
+                tables = changes.family_tables(engines, cat_dict, git, root)
+                self.assertIsNone(tables.frontends)
+                self.assertIsNone(changes.engine_families("src/common/AutoModel/modeling_newm.cpp", {}, tables))
+                self.assertEqual(changes.family_table_changes(git, engines, cat_dict, root),
+                                 [("frontends: the frontend registry cannot be read at head (a header missing, a "
+                                   "Register<> call that does not parse, or no catalog)", True)])
+                # Through decide, written rows and all (modeling_gemma4e has one): beyond its families.
+                for path in ("src/common/AutoModel/modeling_newm.cpp", "src/common/AutoModel/modeling_gemma4e.cpp"):
+                    d = changes.decide([path], git, cat, engines, frozenset(), root)
+                    self.assertEqual((d.families | d.frontend_families, d.suites_value(), bool(d.unconfined)),
+                                     (set(), "all", True), path)
+
+    def test_every_frontend_registration_is_read(self):
+        """Every Register<...>(...) call in builtin_frontends.cpp is one
+        FRONTEND_REGISTRATION reads, so the registry reads: a call it does
+        not read fails here, on the pull request that adds it, as well as
+        reading no registry (above)."""
+        code = changes.cpp_code((changes.REPO_ROOT / changes.BUILTIN_FRONTENDS).read_text(encoding="utf-8"))
+        calls = re.findall(r"\bRegister\s*<[^;]*", code)
+        self.assertTrue(calls)
+        self.assertEqual([c for c in calls if not changes.FRONTEND_REGISTRATION.match(c)], [])
+        self.assertEqual(len(changes.FRONTEND_REGISTRATION.findall(code)), len(calls))
+        self.assertIsNotNone(changes.checkout_frontends())
+
+    def test_written_rows_widen_a_lookup_never_narrow_it(self):
+        """ENGINES and FRONTEND_FAMILIES, kept while pull requests adding rows
+        to them are open, are unioned with what family_tables derives
+        (with_written_rows)."""
+        root, engines, cat = self.new_model()
+        derived = changes.family_tables(engines, changes.load_catalog(cat), None, root)
+        with mock.patch.dict(changes.ENGINES, {("newm",): (), ("newm_extra",): ("extra",)}), \
+                mock.patch.dict(changes.FRONTEND_FAMILIES, {"sub": ("extra",)}):
+            tables = changes.with_written_rows(derived)
+        self.assertEqual(tables.engine("newm"), ("newm", "newm-flash"))
+        self.assertEqual(tables.engine("newm_extra"), ("extra",))
+        self.assertEqual(tables.frontend("sub"), ("extra", "sub"))
+        # A registry that cannot be read stays unread: a row would narrow a frontend source from no
+        # family, every suite, to its own.
+        unread = changes.with_written_rows(changes.FamilyTables(derived.engines, None))
+        self.assertEqual((unread.frontends, unread.engine("newm")), (None, ("newm", "newm-flash")))
+        self.assertIsNone(changes.engine_families("src/common/AutoModel/modeling_gemma4e.cpp", {}, unread))
+        # The real tables: every tracked path maps as the derivation alone maps it.
+        merged = changes.with_written_rows(self.tables)
+        folders = changes.xclbin_folders(self.catalog)
+        for path in tracked("src"):
+            with self.subTest(path=path):
+                self.assertEqual(changes.engine_families(path, folders, merged),
+                                 changes.engine_families(path, folders, self.tables))
+
+    def test_every_engine_family_without_engines_json(self):
+        """Every family of an NPU entry of the catalog: each is some engine's."""
+        cat = json.dumps({"models": {"a": {"1b": {"name": "A", "details": {"family": "fa"}}},
+                                     "b-oga-hipep": {"1b": {"name": "B", "details": {"family": "fb"}}},
+                                     "c": {"1b": {"name": "C", "backend": "oga-hipep", "details": {"family": "fc"}}}}})
+        self.assertEqual(changes.every_engine_family(None, cat), {"fa"})
+        self.assertEqual(changes.every_engine_family(self.engines, cat), self.engines.all_families())
+        npu = {changes.family_of(e) for mid, e in self.catalog.items() if not changes.runs_on_gpu(mid, e)}
+        self.assertEqual(changes.every_engine_family(None), npu - {""})
+        self.assertLessEqual(self.engines.all_families(), npu)
+        # The changed files unknown, engines.json unreadable: the head catalog's.
+        with mock.patch.object(changes, "load_devkit_engines", return_value=None):
+            self.assertEqual(changes.decide(None, None, cat, None, frozenset()).devkit_families, {"fa"})
 
 
 @unittest.skipUnless(shutil.which("git"), "git not installed")
@@ -2614,6 +3160,53 @@ class RealGit(unittest.TestCase):
         self.write("src/server/server.cpp", "int main() { transcribe(); }\n")
         self.assertEqual(self.run_cli()["asr_full"], "true")
 
+    def run_main(self, head: str, summary: Path, *args: str) -> list[str]:
+        """changes.py's stdout lines for base...head, with $GITHUB_OUTPUT and
+        $GITHUB_STEP_SUMMARY (summary) set."""
+        env = {**os.environ, "GITHUB_OUTPUT": str(summary.with_name("output")), "GITHUB_STEP_SUMMARY": str(summary)}
+        return subprocess.run([sys.executable, str(SCRIPT), "--repo", str(self.repo), "--base", self.base,
+                               "--head", head, *args], capture_output=True, text=True, env=env,
+                              check=True).stdout.splitlines()
+
+    def test_the_change_to_the_tables_is_reported(self):
+        """How a change moves the derived engine and frontend tables: an
+        annotation per engine or frontend, a warning where a family is taken
+        away, and with --github-output a list in the step summary; nothing
+        for a change to none of the files they are derived from."""
+        engines = {"shared": [], "engines": {"newm_npu": {"families": ["newm"], "models": [], "uses": []}}}
+        self.write(changes.DEVKIT_ENGINES, json.dumps(engines))
+        self.write(changes.MODEL_LIST, catalog(newm__a=("NewM", "newm"), flash__a=("NewM-Flash", "newm-flash"),
+                                               sub__a=("Sub", "sub")))
+        for name, text in (("newm", NEWM_HPP), ("sub", SUB_HPP), ("omni", "class Omni : public AutoModel {};\n")):
+            self.write(changes.FRONTEND_HEADER.format(name), text)
+        self.write(changes.BUILTIN_FRONTENDS, FRONTENDS_CPP)
+        self.base = self.commit()
+        # The head's engines.json gives newm_npu newm-flash; its registry registers NewM_Flash for nothing.
+        engines["engines"]["newm_npu"]["families"].append("newm-flash")
+        self.write(changes.DEVKIT_ENGINES, json.dumps(engines))
+        self.write(changes.BUILTIN_FRONTENDS, FRONTENDS_CPP.replace('Register<flm::NewM_Flash>(registry, "newm-flash");',
+                                                                    ""))
+        head = self.commit()
+        out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, out, True)
+        summary, title = out / "summary.md", changes.TABLE_CHANGES_TITLE
+        for args in ((), ("--github-output",)):
+            with self.subTest(args=args):
+                lines = self.run_main(head, summary, *args)
+                self.assertEqual([l for l in lines if l.startswith("::")],
+                                 [f"::notice title={title}::engine newm: +newm-flash",
+                                  f"::warning title={title}::frontend modeling_newm: -newm-flash"])
+                self.assertEqual(summary.exists(), bool(args))
+        text = summary.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(f"### {title}\n"), text)
+        self.assertIn("\n- `engine newm: +newm-flash`\n- `frontend modeling_newm: -newm-flash`\n", text)
+        # A change to none of them: no annotation, no summary.
+        summary.unlink()
+        self.base = head
+        self.write("src/server/server.cpp", "int main() { return 0; }\n")
+        lines = self.run_main(self.commit(), summary, "--github-output")
+        self.assertEqual(([l for l in lines if l.startswith("::")], summary.exists()), ([], False))
+
 
 class StageSelection(unittest.TestCase):
     """What a pull request builds, stages and tests, by kind of change (the
@@ -2632,19 +3225,18 @@ class StageSelection(unittest.TestCase):
         out = self.outputs("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp")
         self.assertEqual((out["run_tests"], out["suites"], out["devkit_stage"], out["devkit_bench"]),
                          ("false", "none", "true", "true"))
-        self.assertEqual(set(out["devkit_families"].split(",")), {"qwen3", "qwen3-it", "qwen3-tk",
-                                                                   "deepseek-r1-0528"})
+        self.assertEqual(devkit_families(out), engine_fams("qwen3_npu", users=True))
 
     def test_mixed(self):
         # Product suites and staged files: one test job per runtime runs the
         # union (devkit_stage.py), not a product and an overlay pass.
         out = self.outputs("flm-dev-kit/FLM_DLL/detail/d3_npu/d3_npu.cpp", "src/common/whisper/whisper.cpp")
-        self.assertEqual((out["run_tests"], out["suites"], out["devkit_families"], out["devkit_stage"]),
-                         ("true", "asr", "d3", "true"))
+        self.assertEqual((out["run_tests"], out["suites"], devkit_families(out), out["devkit_stage"]),
+                         ("true", "asr", engine_fams("d3_npu", users=True), "true"))
 
     def test_new_model(self):
         """A new engine (engines.json entry), its kernels (kernel_assignment
-        entry), the catalog entry, the link line and the engine table: the
+        entry), the catalog entry and the link line, and no CI change: the
         new engine's families stage, the kernels are the plan's, and the new
         model is required."""
         head_engines = json.loads((changes.REPO_ROOT / changes.DEVKIT_ENGINES).read_text(encoding="utf-8"))
@@ -2658,14 +3250,14 @@ class StageSelection(unittest.TestCase):
                       head={changes.MODEL_LIST: json.dumps(head_cat)})
         files = ["flm-dev-kit/FLM_DLL/detail/newm_npu/newm_npu.cpp", changes.DEVKIT_ENGINES,
                  "flm-dev-kit/FLM_Xclbin/kernel_assignment.json", "flm-dev-kit/FLM_Xclbin/kernel_assignment.md",
-                 changes.MODEL_LIST, "src/CMakeLists.txt", ".github/script/ci/changes.py"]
+                 changes.MODEL_LIST, "src/CMakeLists.txt"]
         d = changes.decide(files, git, json.dumps(head_cat), changes.DevkitEngines.parse(json.dumps(head_engines)))
         out = d.outputs()
         self.assertEqual((out["devkit_families"], out["devkit_stage"], out["new_models"], out["devkit_catalog"]),
                          ("newm", "true", "newm:1b", "true"))
         self.assertIn("xclbin", out["devkit_areas"].split(","))
         self.assertIn("dll", out["devkit_areas"].split(","))
-        # The engine table change does not stage every engine.
+        # The link line does not stage every engine.
         self.assertNotIn("qwen3", out["devkit_families"])
 
     def test_verified_swap(self):
@@ -2740,7 +3332,7 @@ class AfterSwap(unittest.TestCase):
     def test_before_the_swap_it_stages(self):
         d = self.decide()
         self.assertTrue(d.devkit_stage())
-        self.assertEqual(d.devkit_families, {"gemma3"})
+        self.assertEqual(d.devkit_families, engine_fams("gemma_npu", users=True))
 
     def test_a_later_product_or_docs_push_stages_nothing(self):
         swap = self.swap()
@@ -2759,7 +3351,7 @@ class AfterSwap(unittest.TestCase):
         self.commit({self.SRC: "int y;\n"}, "engine fix")
         d = self.decide()
         self.assertTrue(d.devkit_stage())
-        self.assertEqual(d.devkit_families, {"gemma3"})
+        self.assertEqual(d.devkit_families, engine_fams("gemma_npu", users=True))
 
     def test_no_swap_commit(self):
         self.commit({"docs/a.md": "x\n"}, "docs")
@@ -2887,7 +3479,7 @@ class DevKitNoStage(unittest.TestCase):
         self.assertIsNone(changes.DEVKIT_DLL_NO_BUILD.match(f"{DLL}detail/qwen3_5_omni/tools/x.cpp"))
         # FLM_DLL/common/ only: an engine's own common/ is its source.
         self.assertEqual(devkit_families(self.out(f"{DLL}detail/qwen3_8mtp_npu/common/layer.cpp")),
-                         {"qwen3.8-mtp", "qwen3.8-dflash2"})
+                         engine_fams("qwen3_8mtp_npu", users=True))
 
     def test_kernel_host_programs_and_viewers(self):
         for path in (f"{XB}Dequant_Q4_1_w128x512/host/dequant.cpp",
@@ -3253,8 +3845,10 @@ class Build(unittest.TestCase):
 
     def test_no_build_paths_hold_nothing_a_build_reads(self):
         """No CMake file builds or installs a NO_BINARY directory under src/
-        (a test may name it as its argument), and the NPU test jobs check
-        each of them out (a test input, not a build input)."""
+        (a test may name it as its argument), and the NPU test jobs get each
+        of them (a test input, not a build input): the one list of test
+        scripts, which the Linux jobs check out and the Windows jobs download
+        as the changes job collected it."""
         root = changes.REPO_ROOT
         dirs = re.findall(r"src/test/\(([^)]*)\)/", changes.NO_BINARY.pattern)[0].split("|")
         cmake = [p for p in (root / "src").rglob("*") if p.name == "CMakeLists.txt" or p.suffix == ".cmake"]
@@ -3271,12 +3865,31 @@ class Build(unittest.TestCase):
                         code = line.split("#", 1)[0]
                         if leaf in code:
                             self.assertTrue(code.strip().startswith("add_test("), f"{rel}: {line}")
-        bat = (root / ".github/workflows/build-and-test.yml").read_text(encoding="utf-8")
-        checkout = bat[bat.index("&checkout-tests"):]
-        checkout = checkout[:checkout.index("filter: blob:none")]
+        bat = (root / ".github/workflows/build-and-test.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        listed = listed_test_scripts(bat)
         for d in dirs:
-            with self.subTest(checkout=d):
-                self.assertIn(f"src/test/{d}", checkout)
+            with self.subTest(listed=d):
+                self.assertIn(f"src/test/{d}", listed)
+        # The Linux checkout is that list; the Windows jobs download what the
+        # changes job collects from it, and check out nothing.
+        checkout = bat[bat.index("      - &checkout-tests\n"):]
+        checkout = checkout[:checkout.index("filter: blob:none")]
+        self.assertIn("          sparse-checkout: *test-scripts\n", checkout)
+        changes_job = bat[bat.index("\n  changes:\n"):bat.index("\n  ci-checks:\n")]
+        collect = changes_job[changes_job.index("      - name: Collect test scripts\n"):]
+        collect = collect[:collect.index("\n      - name:")]
+        self.assertIn('done <<< "${DIRS}"', collect)
+        self.assertIn('--prefix="${out}/"', collect)
+        upload = changes_job[changes_job.index("      - name: Upload test scripts\n"):]
+        self.assertIn("          path: ${{ runner.temp }}/test-scripts/\n", upload[:upload.index("\n\n")])
+        for job in ("test-win-xrt", "test-win-hrx", "test-win-hipep", "test-win-source",
+                    "test-win-extension-xrt", "test-win-extension-hrx"):
+            block = bat[bat.index(f"\n  {job}:\n") + 1:]
+            block = block[:re.search(r"\n  [\w-]+:\n", block).start()]
+            with self.subTest(job=job):
+                self.assertNotIn("actions/checkout", block)
+                self.assertNotIn("*checkout-tests", block)
+                self.assertRegex(block, r"\n      - [&*]download-test-scripts\n")
 
     # Files a build input may name a NO_BINARY path in without putting it in
     # a package: the selectors and reports, which decide what runs or say

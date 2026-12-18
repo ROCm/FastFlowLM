@@ -53,12 +53,24 @@ ANSWER_TOKENS = 64
 TURN_TOKENS = 128
 THINKING_TOKENS = 1024
 # On the pr tier, the cases that pass on reasoning alone (stream-two-turns,
-# non-stream) give such a model this much instead: they check the stream,
-# the second turn and usage, not the answer, and the full 1024 made
-# nanbeige's two turns the slowest case of every job (about 90 s). The
+# non-stream) give such a model less (reasoning_only_tokens): they check the
+# stream, the second turn and usage, not the answer. The pr tier's own picks
+# of these families, nanbeige4.1:3b and lfm2.5-tk:1.2b, used all 256 tokens
+# (finish 'length') in every such request, so 64 checks the same things on
+# them. nanbeige4.1:3b's first turn was still reasoning at the cap on both
+# OSes, as was lfm2.5-tk:1.2b's on Linux. On Windows lfm2.5-tk:1.2b's ended
+# its reasoning before the cap, so its second turn was built from content.
+# At 64 it does not; the answer case, 432 tokens there, still crosses from
+# reasoning to content. A model of a family the change touches, or one it
+# adds, keeps 256: most of these models end their reasoning and answer
+# within it. For a touched family PR_CHAT leaves out (qwen3-tk, deepseek-r1,
+# gpt-oss, inkling-2, ...) the api suite adds no model on the pr tier, so
+# non-stream is its only non-streamed request there that ends on its own,
+# and stream-two-turns its only second turn built from a real answer. The
 # answer case keeps THINKING_TOKENS, since it needs the content after the
 # reasoning; the full tier keeps it everywhere.
-PR_REASONING_ONLY_TOKENS = 256
+PR_REASONING_ONLY_TOKENS = 64
+PR_TOUCHED_REASONING_ONLY_TOKENS = 256
 
 # Families whose vision-photo case runs on the full tier, and on a pull
 # request that touches them, only. Their large models take about 20 s per
@@ -130,6 +142,18 @@ def _reject_non_generation_models(ctx, server, model_id) -> None:
                     expect(after == before, f"rejected tag unloaded {before!r}")
 
 
+def reasoning_only_tokens(ctx, model) -> int:
+    """The budget of a model that always reasons in the cases that pass on
+    reasoning alone (stream-two-turns, non-stream): THINKING_TOKENS off the
+    pr tier; on it PR_REASONING_ONLY_TOKENS, or PR_TOUCHED_REASONING_ONLY_TOKENS
+    for a model the change adds or whose family it touches."""
+    if ctx.tier != "pr":
+        return THINKING_TOKENS
+    if ctx.added(model.id) or model.family in ctx.plan.touched_families:
+        return PR_TOUCHED_REASONING_ONLY_TOKENS
+    return PR_REASONING_ONLY_TOKENS
+
+
 def _model_cases(ctx, server, model, rejected: set) -> None:
     client = server.client
     # A model that crashed the server once is likely to again; its remaining
@@ -142,7 +166,7 @@ def _model_cases(ctx, server, model, rejected: set) -> None:
     thinks = model.always_thinks
     translator = model.translation and not model.id.startswith(OFF_FORMAT_PREFIXES)
 
-    reasoning_only = PR_REASONING_ONLY_TOKENS if ctx.tier == "pr" else THINKING_TOKENS
+    reasoning_only = reasoning_only_tokens(ctx, model)
 
     def chat(messages, max_tokens, stream=True, thinking=THINKING_TOKENS):
         return client.chat(model.id, messages, stream=stream, think=False,

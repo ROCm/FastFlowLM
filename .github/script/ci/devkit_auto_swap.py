@@ -21,9 +21,8 @@ author, and when the swapped pull request may be merged. The merge is the
 bot's own (not GitHub's auto-merge, which stays on after later pushes and,
 while main requires no check, merges at once): only a head that is a swap
 commit whose Build and Test run passed. Once a ruleset requires main's
-merge queue (.github/ci/MERGE_QUEUE.md), the bot adds that head to the
-queue instead, and the queue merges it when Build and Test passes on the
-merge group.
+merge queue, the bot adds that head to the queue instead, and the queue
+merges it when Build and Test passes on the merge group.
 
 plan (read-only token: pull-requests: read, actions: read, contents:
 read), else action=none with the reason:
@@ -33,21 +32,32 @@ read), else action=none with the reason:
     from the API
   - the run: its head's newest Build and Test run of the kinds fetch takes
     (pull_request, or a full-refresh workflow_dispatch on its branch),
-    completed; a pull_request run must name this pull request with the
-    default branch as its base, at a commit of it (a pull_request run's
-    workflow comes from the merge with its base)
+    completed. While the newest are pull_request runs in progress at their
+    first attempt (marking a draft ready for review starts one, on a head
+    that an earlier run, under the run-npu label, may have NPU-tested
+    already), the newest completed run before them, for a swap only; a
+    dispatch in progress is waited for, and so is a re-run (its earlier
+    attempt completed). A pull_request run must name this pull request
+    with the default branch as its base, at a commit of it (a pull_request
+    run's workflow comes from the merge with its base)
   - accepted: an APPROVED review by someone other than the author with
     write, maintain or admin permission, and no such person's latest
     review requesting changes (a failed permission lookup is an error,
     never "no permission")
   action=swap: the run passed every job and failed only at summary's
-    devkit_swap.PENDING_STEP (check_jobs), approved at exactly the head
+    devkit_swap.PENDING_STEP (check_jobs), ran the product test jobs
+    (devkit_swap.TEST_JOBS: a draft's run without the run-npu label skips
+    every NPU job, and fetch takes no run whose staged files went
+    untested), approved at exactly the head
   action=merge: the run is a pull_request run that passed and the head
     looks like a swap commit (both trailers, its only parent the tested
     commit), approved at the tested commit or at the swap commit. Trailers
     are the author's text: the merge job runs main's devkit_swap.py verify
     on the head (the commit's bytes are exactly its run's tested ones, no
-    swap CI change, main not moved) before it merges
+    swap CI change, main not moved) before it merges. A head after the swap
+    commit is no merge, even when its run passed because it carries the
+    swap's verdict (devkit_swap.py verify --carry, which the merge job does
+    not pass): a human merges it
 plan writes pr, run, head and branch. With --expect-action and
 --expect-head (the swap job before it pushes, the merge job before it
 merges) it exits 1 unless it decides the same again.
@@ -56,9 +66,9 @@ merge-mode (read-only token): mode=queue when a ruleset active on --branch
 has the merge_queue rule (the rules API answers with active rulesets only,
 so one in evaluate mode does not count), with the queue's merge method;
 else mode=direct. Read from the ruleset itself, not from a repository
-variable: the queue is required from the day the rule is on (P6c), weeks
-before CI_MQ_LIVE turns true (P6d), and a direct merge is refused all that
-time. The rules are read up to 3 times; a failed lookup is an error,
+variable: the rule alone makes the queue required and a direct merge
+refused, whatever CI_MQ_LIVE says (it was unset when the queue went on).
+The rules are read up to 3 times; a failed lookup is an error,
 never "direct" (the workflow then tries gh pr merge --match-head-commit,
 which GitHub refuses, or gh turns into adding to the queue, when the
 queue is required).
@@ -232,21 +242,30 @@ def accepted(api, pull: dict, commits: set) -> tuple[bool, str]:
     return True, f"approved at {shown} by {', '.join(approvers)}"
 
 
-def newest_run(api, head: str) -> tuple[Optional[dict], str]:
-    """head's newest Build and Test run of the kinds fetch takes (a pull
-    request's, or a full refresh dispatched on its branch), as find_run
-    picks it."""
+def newest_run(api, head: str) -> tuple[Optional[dict], Optional[dict], str]:
+    """(run, running, why not). run: head's newest Build and Test run of the
+    kinds fetch takes (a pull request's, or a full refresh dispatched on its
+    branch), as find_run picks it, completed; running None. While the newest
+    are pull_request runs still in progress at their first attempt (marking
+    a draft ready for review starts one, on a head an earlier run may have
+    NPU-tested), run is the newest completed run before them and running
+    the newest run. A dispatch in progress is waited for: a full refresh
+    someone asked for. So is a re-run (run_attempt 2 or more, same id and
+    created_at): its earlier attempt completed, and a completed run, one
+    that failed or was cancelled too, is never looked past."""
     runs = [r for r in api.runs_for_sha(head) if isinstance(r, dict)
             and r.get("path") == ds.WORKFLOW_PATH and r.get("event") in ("pull_request", "workflow_dispatch")]
     if not runs:
-        return None, f"no Build and Test run of {head[:10]}"
+        return None, None, f"no Build and Test run of {head[:10]}"
     runs.sort(key=lambda r: (str(r.get("created_at")), int(r.get("id") or 0)), reverse=True)
-    run = runs[0]
-    if not ds.RUN_ID.match(str(run.get("id"))):
-        return None, f"run id {run.get('id')!r} is no run id"
-    if run.get("status") != "completed":
-        return None, f"Build and Test run {run.get('id')} is {run.get('status')}"
-    return run, ""
+    for run in runs:
+        if not ds.RUN_ID.match(str(run.get("id"))):
+            return None, None, f"run id {run.get('id')!r} is no run id"
+        if run.get("status") == "completed":
+            return run, (None if run is runs[0] else runs[0]), ""
+        if run.get("event") != "pull_request" or int(run.get("run_attempt") or 1) > 1:
+            break
+    return None, None, f"Build and Test run {runs[0].get('id')} is {runs[0].get('status')}"
 
 
 def run_base_ok(api, run: dict, pull: dict, repo: str, default_branch: str) -> str:
@@ -271,16 +290,23 @@ def run_base_ok(api, run: dict, pull: dict, repo: str, default_branch: str) -> s
 
 
 def asks_for_swap(api, run: dict) -> str:
-    """Why run does not pass everything but ask for a swap ("" when it does)."""
+    """Why run does not pass everything but ask for a swap, having run the
+    product test jobs ("" when it does)."""
     run_id = str(run.get("id"))
     jobs = api.jobs(run_id)
-    why, _ = ds.check_jobs(jobs)
+    why, tests = ds.check_jobs(jobs)
     if why:
         return f"Build and Test run {run_id}: " + "; ".join(why)
     summary = next((j for j in jobs if isinstance(j, dict) and j.get("name") == ds.SUMMARY_JOB), {})
     if not any(isinstance(st, dict) and st.get("name") == ds.PENDING_STEP and st.get("conclusion") == "failure"
                for st in summary.get("steps") or []):
         return f"Build and Test run {run_id} asks for no swap"
+    # A draft's run without the run-npu label skips every NPU job (npu-gate
+    # npu false) and still asks for the swap; fetch refuses it, as its
+    # staged files went untested.
+    if "success" not in tests.values():
+        return (f"Build and Test run {run_id} ran no product test job ({', '.join(sorted(set(tests.values())))}; "
+                "a draft's run without the run-npu label runs none)")
     return ""
 
 
@@ -323,14 +349,18 @@ def plan(api, repo: str, head_repo: str, branch: str, event_pr: Optional[int],
         return {**out, "reason": f"pull request #{number} is not based on {default_branch}"}
     if not ds.SHA1.match(head):
         return {**out, "reason": f"pull request #{number} has no head commit"}
-    run, why = newest_run(api, head)
+    run, running, why = newest_run(api, head)
     if run is None:
         return {**out, "reason": why}
     out["run"] = str(run["id"])
+    newer = f" (newer run {running['id']}: {running.get('status')})" if running else ""
     why = run_base_ok(api, run, pull, repo, default_branch)
     if why:
-        return {**out, "reason": why}
-    if run.get("conclusion") == "success":
+        return {**out, "reason": why + newer}
+    # A run before one still in progress can only ask for the swap: a merge
+    # waits for the head's newest run (a verified swap's run tests nothing
+    # again, so it is quick).
+    if run.get("conclusion") == "success" and running is None:
         # Passed: merge when the head is a swap commit and its tested
         # commit (or the swap itself) is approved. Only a pull_request run
         # runs verify and check; the merge job verifies the head again with
@@ -348,11 +378,11 @@ def plan(api, repo: str, head_repo: str, branch: str, event_pr: Optional[int],
         return {**out, "action": "merge", "reason": f"swap commit {head[:10]} passed run {run['id']}; {why}"}
     why = asks_for_swap(api, run)
     if why:
-        return {**out, "reason": why}
+        return {**out, "reason": why + newer}
     ok, why = accepted(api, pull, {head})
     if not ok:
         return {**out, "reason": why}
-    return {**out, "action": "swap", "reason": f"run {run['id']} asks for a swap; {why}"}
+    return {**out, "action": "swap", "reason": f"run {run['id']} asks for a swap{newer}; {why}"}
 
 
 # ── merge queue ──────────────────────────────────────────────────────────────

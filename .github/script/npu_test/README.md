@@ -29,7 +29,7 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--families a,b` | Families a change touches; the pr tier tests all their models (with `--backend`, the model of each family it tests only when touched) |
 | `--required-models a,b` | Models a change adds (with `--backend`, adds, republishes or moves onto it): tested on every tier (even past `--models`), downloaded whatever their size, and a failure if the package does not list them or they do not download |
 | `--required-pull-budget MINUTES` | Time for downloading the `--required-models`, all together (default 420) |
-| `--asr-full` | The whole ASR evaluation set on the pr tier |
+| `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs a panel sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails its merge queue entry instead |
 | `--api-modules a,b` | API test modules a change adds or edits (`changes.py` `api_modules`): on the pr tier the `api` suite runs every case of theirs but the `manual` ones, whatever its tier, and of the `run_all.py` modules that import from them |
 | `--asr-expected-key KEY` | Check WER against this row of `assets/asr_eval/expected.json` |
 | `--pull-budget MINUTES` | Time for downloading missing models, all together (default 30 on `install`/`pr`, else no limit; 0 for no limit) |
@@ -83,7 +83,7 @@ warnings and skips do not fail a run.
 |---|---|---|
 | `install` | an installed .deb or MSI | one chat model, Whisper on two clips, embeddings, `d3:lite` |
 | `pr` | pull requests, pushes, release tags | one model per engine family, every model of a touched family, the feature suites, a subset of the ASR set |
-| `full` | nightly | every catalog model, the whole ASR set, every d3 size |
+| `full` | nightly | every catalog model, the whole ASR set (on a transcription model whose rates `expected.json` does not hold, 41 of its 84 clips, and the long-form one on Cohere and Parakeet: `suites/asr.py` `EXPECTED_RATES_FAMILIES`), every d3 size |
 
 Which models each suite runs at each tier is in `plan.py`, in one place.
 

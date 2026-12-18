@@ -247,14 +247,14 @@ def expect_400(api: Api, fields: dict[str, Any], message_part: str,
     expect(not s.chunks, "streaming: chunks were sent before the rejection")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def top_logprobs_needs_logprobs(api: Api) -> None:
     """top_logprobs without logprobs: true is refused."""
     expect_400(api, {"top_logprobs": 2}, "requires logprobs")
     expect_400(api, {"logprobs": False, "top_logprobs": 2}, "requires logprobs")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def bad_top_logprobs(api: Api) -> None:
     """top_logprobs outside 0..20, or not an integer, is refused."""
     expect_400(api, {"logprobs": True, "top_logprobs": 21}, "between 0 and 20")
@@ -262,7 +262,7 @@ def bad_top_logprobs(api: Api) -> None:
     expect_400(api, {"logprobs": True, "top_logprobs": 1.5}, "between 0 and 20")
 
 
-@case(tier="variant")
+@case(tier="variant", scope="once")
 def bad_logprobs(api: Api) -> None:
     """A logprobs that is not a boolean is refused."""
     expect_400(api, {"logprobs": "yes"}, "must be a boolean")

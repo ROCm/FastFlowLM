@@ -15,6 +15,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -46,6 +47,18 @@ def rmtree(path: Path) -> None:
         shutil.rmtree(path, onexc=fix)
     else:
         shutil.rmtree(path, onerror=fix)
+
+
+def git_version() -> tuple:
+    """The git on PATH as (major, minor); (0, 0) when it cannot tell."""
+    out = subprocess.run(["git", "--version"], capture_output=True, text=True).stdout
+    m = re.search(r"(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+# verify --carry redoes a merge of main with git merge-tree --write-tree.
+MERGE_TREE = git_version() >= (2, 38)
+NEEDS_MERGE_TREE = "git merge-tree --write-tree needs git 2.38 or later"
 
 
 def blob(tag: str, size: int = 64) -> bytes:
@@ -675,6 +688,429 @@ class Verify(SwapCase):
         ok, why = self.verify()
         self.assertFalse(ok)
         self.assertIn("HTTP 404", why)
+
+
+PRODUCT = "src/server/x.cpp"
+CI_TEST = ".github/script/ci/test_example.py"
+LINES = b"".join(b"line %d\n" % i for i in range(1, 9))
+
+
+class Carry(SwapCase):
+    """verify --carry: a head after the pull request's newest swap commit
+    carries its verdict when nothing changed since needs a test. main has a
+    product file and a CI unit test the pull request also changes (their
+    first line) beside its dev-kit source, so a merge of main has both
+    sides to merge."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo.git("checkout", "-q", "main")
+        self.base = self.repo.commit({PRODUCT: LINES, CI_TEST: LINES, "docs/guide.md": b"# guide\n"}, "product")
+        self.repo.git("push", "-q", "origin", "main")
+        self.repo.git("checkout", "-q", "-B", "feature", self.base)
+        first = LINES.replace(b"line 1\n", b"line 1 (pr)\n")
+        self.retest({"flm-dev-kit/FLM_DLL/detail/foo_npu/foo.cpp": b"int f();\n", PRODUCT: first, CI_TEST: first})
+
+    def retest(self, files: dict) -> None:
+        """A new tested head with files, pushed, and run RUN of it alone."""
+        self.head = self.repo.commit(files, "source")
+        self.repo.git("push", "-q", "-f", "origin", "feature")
+        self.api.pulls[PR]["head"]["sha"] = self.head
+        self.api.runs.clear()
+        self.api.artifacts_by_run.clear()
+        self.add_run(RUN)
+
+    def swapped(self, tested: dict | None = None) -> str:
+        """The swap commit of run RUN (of a new tested head with tested).
+        api.downloads then lists what verify downloads alone."""
+        if tested:
+            self.retest(tested)
+        code, out, err = self.fetch()
+        self.assertEqual(code, 0, out + err)
+        self.api.downloads.clear()
+        return self.repo.git("rev-parse", "HEAD")
+
+    def resolve(self, path: str, data: bytes) -> None:
+        """Resolves the conflicted merge by hand: path gets data."""
+        self.repo.write({path: data})
+        self.repo.git("add", path)
+        self.repo.git("commit", "-q", "--no-edit")
+
+    def keep_ours(self, path: str) -> None:
+        """Resolves the conflicted merge to the pull request's side of path
+        (git checkout --ours): main's change to it is dropped."""
+        self.repo.git("checkout", "--ours", path)
+        self.repo.git("add", path)
+        self.repo.git("commit", "-q", "--no-edit")
+
+    def on_main(self, files: dict) -> str:
+        self.repo.git("checkout", "-q", "main")
+        commit = self.repo.commit(files, "main moves on")
+        self.repo.git("push", "-q", "origin", "main")
+        self.repo.git("checkout", "-q", "feature")
+        return commit
+
+    def merge_main(self, *options: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "merge", "-q", "--no-edit", *options, "main"], cwd=self.repo.path,
+                              capture_output=True, text=True)
+
+    def carry(self, base: str | None = None, *extra: str, head_repo: str = REPO) -> tuple[bool, str, str]:
+        """(verified, swap-carried, output) of verify --carry at HEAD."""
+        code, out, err = self.main("verify", "--head", self.repo.git("rev-parse", "HEAD"), "--base",
+                                   base or self.base, "--pr", str(PR), "--head-ref", "feature", "--head-repo",
+                                   head_repo, "--repo", REPO, "--repo-root", str(self.repo.path), "--carry", *extra)
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        carried = [l.split("=", 1)[1] for l in lines if l.startswith("swap-carried=")]
+        self.assertEqual(len(carried), 1, out + err)
+        return "swap-verified=true" in lines, carried[0], out + err
+
+    def test_a_docs_push_carries(self):
+        swap = self.swapped()
+        self.repo.commit({"docs/notes.md": b"x\n", "flm-dev-kit/FLM_DLL/README.md": b"# dll\n"}, "docs")
+        ok, carried, why = self.carry()
+        self.assertTrue(ok, why)
+        self.assertEqual(carried, swap)
+        self.assertIn(f"carries the verdict of swap commit {swap[:10]}: its 4 file(s) are exactly the bytes run "
+                      "100 built and tested", why)
+        self.assertIn("none of the 2 file(s) changed since needs a test (2 used by no Build and Test job)", why)
+
+    def test_a_ci_unit_test_push_carries(self):
+        swap = self.swapped()
+        self.repo.commit({CI_TEST: LINES + b"line 9\n", ".github/script/ci/test_new.py": b"# test\n"}, "tests")
+        ok, carried, why = self.carry()
+        self.assertTrue(ok, why)
+        self.assertEqual(carried, swap)
+
+    def test_a_deleted_doc_carries(self):
+        swap = self.swapped()
+        self.repo.git("rm", "-q", "docs/guide.md")
+        self.repo.git("commit", "-q", "-m", "drop the guide")
+        self.assertEqual(self.carry()[:2], (True, swap))
+
+    def test_without_carry_the_head_is_not_verified(self):
+        # The auto-swap's merge job runs verify this way: a head after the
+        # swap commit is never merged by it.
+        self.swapped()
+        self.repo.commit({"docs/notes.md": b"x\n"}, "docs")
+        ok, why = self.verify()
+        self.assertFalse(ok)
+        self.assertIn("no Devkit-Swap-Run trailer", why)
+        self.assertNotIn("swap-carried", why)
+
+    def test_the_swap_commit_itself_is_verified_not_carried(self):
+        self.swapped()
+        ok, carried, why = self.carry()
+        self.assertTrue(ok, why)
+        self.assertEqual(carried, "")
+        self.assertIn("4 file(s) are exactly the bytes run 100 built and tested", why)
+
+    def test_no_swap_commit(self):
+        self.repo.commit({"docs/notes.md": b"x\n"}, "docs")
+        summary = self.tmp / "summary.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            ok, carried, why = self.carry()
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn("(no Devkit-Swap-Run trailer)", why)
+        self.assertFalse(summary.exists())
+        self.assertEqual(self.api.downloads, [])
+
+    @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
+    def test_a_merge_of_main_carries(self):
+        swap = self.swapped()
+        # main changes the product file's last line (the pull request changed
+        # its first), adds a file and edits a doc: git merges all of it.
+        later = self.on_main({PRODUCT: LINES.replace(b"line 8\n", b"line 8 (main)\n"), "src/server/y.cpp": b"//\n",
+                              "docs/guide.md": b"# guide, again\n"})
+        self.assertEqual(self.merge_main().returncode, 0)
+        self.assertIn(b"line 1 (pr)", (self.repo.path / PRODUCT).read_bytes())
+        ok, carried, why = self.carry(later)
+        self.assertTrue(ok, why)
+        self.assertEqual(carried, swap)
+        self.assertIn("(2 as git's merge of main writes them, 1 used by no Build and Test job)", why)
+
+    @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
+    def test_a_hand_resolved_conflict_in_a_ci_unit_test_carries(self):
+        # As in #1495: the merge of main's only hand edit is a conflict in a
+        # CI unit test, which no Build and Test job runs.
+        swap = self.swapped()
+        later = self.on_main({CI_TEST: LINES.replace(b"line 1\n", b"line 1 (main)\n")})
+        self.assertNotEqual(self.merge_main().returncode, 0)
+        self.resolve(CI_TEST, LINES.replace(b"line 1\n", b"line 1 (pr and main)\n"))
+        ok, carried, why = self.carry(later)
+        self.assertTrue(ok, why)
+        self.assertEqual(carried, swap)
+
+    @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
+    def test_a_hand_resolved_conflict_in_product_code_is_not_carried(self):
+        swap = self.swapped()
+        later = self.on_main({PRODUCT: LINES.replace(b"line 1\n", b"line 1 (main)\n")})
+        self.assertNotEqual(self.merge_main().returncode, 0)
+        self.resolve(PRODUCT, LINES.replace(b"line 1\n", b"line 1 (pr and main)\n"))
+        ok, carried, why = self.carry(later)
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn(f"carries no verdict of swap commit {swap[:10]}", why)
+        self.assertIn(f"{PRODUCT}: a conflict merging main, resolved by hand", why)
+
+    @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
+    def test_a_hand_edit_in_a_clean_merge_is_not_carried(self):
+        swap = self.swapped()
+        later = self.on_main({"src/server/y.cpp": b"//\n"})
+        self.assertEqual(self.merge_main().returncode, 0)
+        self.repo.write({PRODUCT: LINES.replace(b"line 1\n", b"line 1 (pr)\n").replace(b"line 4\n", b"line 4 (edit)\n")})
+        self.repo.git("commit", "-q", "-a", "--amend", "--no-edit")
+        ok, _, why = self.carry(later)
+        self.assertFalse(ok)
+        self.assertIn(f"{PRODUCT}: changed since {swap[:10]}, not as git's merge of main writes it", why)
+        self.assertNotIn("src/server/y.cpp:", why)
+
+    @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
+    def test_a_change_the_merge_dropped_is_not_carried(self):
+        # The head has main's file, but the pull request had changed it: the
+        # change its run tested is gone, so it is no change main brought in.
+        swap = self.swapped()
+        mains = LINES.replace(b"line 8\n", b"line 8 (main)\n")
+        later = self.on_main({PRODUCT: mains})
+        self.assertEqual(self.merge_main().returncode, 0)
+        self.repo.write({PRODUCT: mains})
+        self.repo.git("commit", "-q", "-a", "--amend", "--no-edit")
+        self.assertEqual(self.repo.git("rev-parse", f"HEAD:{PRODUCT}"), self.repo.git("rev-parse", f"{later}:{PRODUCT}"))
+        ok, _, why = self.carry(later)
+        self.assertFalse(ok)
+        self.assertIn(f"{PRODUCT}: changed since {swap[:10]}, not as git's merge of main writes it", why)
+
+    # A merge that drops main's change to a file leaves it as at the swap
+    # commit, so the files the head changes since do not show it; the pull
+    # request's diff against its new merge base then reverts main's change.
+
+    @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
+    def test_a_conflict_resolved_to_the_pull_requests_side_is_not_carried(self):
+        swap = self.swapped()
+        later = self.on_main({PRODUCT: LINES.replace(b"line 1\n", b"line 1 (main)\n"), "src/server/y.cpp": b"//\n"})
+        self.assertNotEqual(self.merge_main().returncode, 0)
+        self.keep_ours(PRODUCT)
+        self.assertEqual(self.repo.git("diff", "--name-only", swap, "HEAD"), "src/server/y.cpp")
+        self.assertIn("-line 1 (main)", self.repo.git("diff", f"{later}...HEAD", "--", PRODUCT))
+        ok, carried, why = self.carry(later)
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn(f"{PRODUCT}: a conflict merging main, resolved by hand", why)
+        self.assertNotIn("src/server/y.cpp:", why)
+
+    def test_a_conflict_resolved_to_the_pull_requests_side_beside_docs_is_not_carried(self):
+        # All else main brought in is documentation, so no file a test uses
+        # changed since the swap commit: the merge is checked all the same,
+        # and nothing carries when git cannot make it again.
+        swap = self.swapped()
+        later = self.on_main({PRODUCT: LINES.replace(b"line 1\n", b"line 1 (main)\n"),
+                              "docs/guide.md": b"# guide, again\n"})
+        self.assertNotEqual(self.merge_main().returncode, 0)
+        self.keep_ours(PRODUCT)
+        self.assertEqual(self.repo.git("diff", "--name-only", swap, "HEAD"), "docs/guide.md")
+        ok, carried, why = self.carry(later)
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn(f"{PRODUCT}: a conflict merging main, resolved by hand" if MERGE_TREE
+                      else "git cannot make that merge again", why)
+
+    @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
+    def test_a_merge_that_keeps_none_of_main_is_not_carried(self):
+        # git merge -s ours: the head has the swap commit's files.
+        swap = self.swapped()
+        later = self.on_main({PRODUCT: LINES.replace(b"line 8\n", b"line 8 (main)\n"), "src/server/y.cpp": b"//\n"})
+        self.assertEqual(self.merge_main("-s", "ours").returncode, 0)
+        self.assertEqual(self.repo.git("rev-parse", "HEAD^{tree}"), self.repo.git("rev-parse", f"{swap}^{{tree}}"))
+        ok, carried, why = self.carry(later)
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn(f"{PRODUCT}: not changed since {swap[:10]}, but git's merge of main changes it", why)
+        self.assertIn(f"src/server/y.cpp: not changed since {swap[:10]}, but git's merge of main changes it", why)
+
+    @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
+    def test_a_file_main_added_that_the_head_deletes_is_not_carried(self):
+        swap = self.swapped()
+        later = self.on_main({PRODUCT: LINES.replace(b"line 8\n", b"line 8 (main)\n"), "src/server/y.cpp": b"//\n"})
+        self.assertEqual(self.merge_main().returncode, 0)
+        self.repo.git("rm", "-q", "src/server/y.cpp")
+        self.repo.git("commit", "-q", "-m", "drop y.cpp")
+        ok, carried, why = self.carry(later)
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn(f"src/server/y.cpp: not changed since {swap[:10]}, but git's merge of main changes it", why)
+        self.assertNotIn(f"{PRODUCT}:", why)
+
+    @unittest.skipUnless(MERGE_TREE, NEEDS_MERGE_TREE)
+    def test_a_reverted_merge_of_main_is_not_carried(self):
+        swap = self.swapped()
+        later = self.on_main({PRODUCT: LINES.replace(b"line 8\n", b"line 8 (main)\n"), "src/server/y.cpp": b"//\n"})
+        self.assertEqual(self.merge_main().returncode, 0)
+        self.repo.git("revert", "--no-edit", "-m", "1", "HEAD")
+        self.assertEqual(self.repo.git("diff", "--name-only", swap, "HEAD"), "")
+        ok, carried, why = self.carry(later)
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn(f"{PRODUCT}: not changed since {swap[:10]}, but git's merge of main changes it", why)
+        self.assertIn(f"src/server/y.cpp: not changed since {swap[:10]}", why)
+
+    def test_git_that_cannot_redo_the_merge_carries_nothing(self):
+        swap = self.swapped()
+        later = self.on_main({"src/server/y.cpp": b"//\n"})
+        self.assertEqual(self.merge_main().returncode, 0)
+        with mock.patch.object(ds.Git, "merge_tree", return_value=None):
+            ok, _, why = self.carry(later)
+        self.assertFalse(ok)
+        self.assertIn(f"main ({later[:10]}) was merged since swap commit {swap[:10]}, and git cannot make that "
+                      "merge again", why)
+
+    def test_main_changed_dev_kit_source(self):
+        swap = self.swapped()
+        later = self.on_main({"flm-dev-kit/FLM_DLL/detail/foo_npu/bar.cpp": b"int g();\n"})
+        self.repo.commit({"docs/notes.md": b"x\n"}, "docs")
+        ok, carried, why = self.carry(later)
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn(f"swap commit {swap[:10]}, the newest of the pull request, does not verify", why)
+        self.assertIn("main gained 1 commit(s) touching the dev-kit sources or binaries", why)
+        # Merged in, it is a dev-kit build input changed since the swap.
+        self.assertEqual(self.merge_main().returncode, 0)
+        ok, carried, why = self.carry(later)
+        self.assertEqual((ok, carried), (False, ""))
+        if MERGE_TREE:
+            self.assertIn(f"what changed since {swap[:10]} stages dev-kit files again", why)
+
+    def test_a_product_change_since_is_not_carried(self):
+        swap = self.swapped()
+        self.repo.commit({"src/server/y.cpp": b"//\n", "docs/notes.md": b"x\n"}, "review fix")
+        ok, carried, why = self.carry()
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn(f"src/server/y.cpp: changed since swap commit {swap[:10]}", why)
+        self.assertNotIn("docs/notes.md:", why)
+        # Decided before the run is read.
+        self.assertEqual(self.api.downloads, [])
+
+    def test_dev_kit_source_since_is_not_carried(self):
+        swap = self.swapped()
+        self.repo.commit({"flm-dev-kit/FLM_DLL/detail/foo_npu/foo.cpp": b"int f(int);\n"}, "engine fix")
+        ok, _, why = self.carry()
+        self.assertFalse(ok)
+        self.assertIn(f"flm-dev-kit/FLM_DLL/detail/foo_npu/foo.cpp: changed since swap commit {swap[:10]}", why)
+
+    def test_binaries_and_gitlinks_since_are_not_carried(self):
+        # Under src/lib and src/xclbins even documentation counts, and a
+        # gitlink is compared like any file.
+        swap = self.swapped()
+        self.repo.commit({"src/xclbins/M-NPU2/NOTES.md": b"x\n"}, "a note beside the kernels")
+        ok, _, why = self.carry()
+        self.assertFalse(ok)
+        self.assertIn(f"src/xclbins/M-NPU2/NOTES.md: changed since swap commit {swap[:10]}", why)
+        self.repo.git("reset", "-q", "--hard", swap)
+        self.repo.git("update-index", "--add", "--cacheinfo", f"160000,{self.base},third_party/sub")
+        self.repo.git("commit", "-q", "-m", "a submodule")
+        ok, _, why = self.carry()
+        self.assertFalse(ok)
+        self.assertIn(f"third_party/sub: changed since swap commit {swap[:10]}", why)
+
+    def test_too_many_files_are_counted(self):
+        self.swapped()
+        self.repo.commit({f"src/server/f{i}.cpp": b"//\n" for i in range(8)}, "many")
+        ok, _, why = self.carry()
+        self.assertFalse(ok)
+        self.assertIn("src/server/f4.cpp: changed since", why)
+        self.assertNotIn("src/server/f5.cpp", why)
+        self.assertIn("and 3 more", why)
+
+    def test_a_swap_ci_change_is_not_carried(self):
+        self.swapped({".github/actions/detect-changes/action.yml": b"# changed\n"})
+        self.repo.commit({"docs/notes.md": b"x\n"}, "docs")
+        ok, carried, why = self.carry()
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn("changes the CI that checks a swap or decides what a later push needs "
+                      "(.github/actions/detect-changes/action.yml)", why)
+        self.assertEqual(self.api.downloads, [])
+
+    def test_a_change_to_the_deciding_code_is_not_carried(self):
+        # changes.py decides what the push since the swap needs: a pull
+        # request changing it does not judge its own push.
+        self.swapped({".github/script/ci/changes.py": b"# changed\n"})
+        self.repo.commit({"docs/notes.md": b"x\n"}, "docs")
+        ok, carried, why = self.carry()
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn("(.github/script/ci/changes.py)", why)
+
+    def test_a_swap_that_came_with_a_swap_ci_change_is_not_carried(self):
+        # The swap commit must verify as it would as the head. Its run tested
+        # with the pull request's known failure (a matching FAIL is only a
+        # WARN), so a later push that drops the entry carries nothing either.
+        known = ".github/script/npu_test/known_failures.json"
+        swap = self.swapped({known: b'{"failures": []}\n'})
+        ok, why = self.verify()
+        self.assertFalse(ok)
+        self.assertIn(f"also changes the dev-kit CI that checks a swap ({known})", why)
+        self.repo.git("rm", "-q", known)
+        self.repo.git("commit", "-q", "-m", "drop the known failure")
+        self.assertEqual(ds.swap_ci_changed(ds.Git(self.repo.path), self.base, "HEAD"), [])
+        ok, carried, why = self.carry()
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn(f"swap commit {swap[:10]}, the newest of the pull request, does not verify: up to it the pull "
+                      f"request also changes the dev-kit CI that checks a swap ({known})", why)
+        self.assertEqual(self.api.downloads, [])
+
+    def test_a_fork_is_not_carried(self):
+        self.swapped()
+        self.repo.commit({"docs/notes.md": b"x\n"}, "docs")
+        ok, carried, why = self.carry(head_repo="x/r")
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn("from a fork", why)
+
+    def test_a_swap_that_no_longer_verifies(self):
+        swap = self.swapped()
+        self.repo.commit({"docs/notes.md": b"x\n"}, "docs")
+        self.api.jobs_by_run[RUN][0]["steps"][2]["conclusion"] = "failure"
+        ok, carried, why = self.carry()
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn(f"swap commit {swap[:10]}, the newest of the pull request, does not verify: its summary job "
+                      "did not pass", why)
+
+    def test_the_newest_swap_is_read_from_the_trailers(self):
+        swap = self.swapped()
+        notes = self.repo.commit({"docs/notes.md": b"x\n"},
+                                 f"notes\n\n{ds.TRAILER_RUN}: 5 is the run we compared with\n\nNothing else.")
+        # A search of the message takes the notes commit for a swap commit.
+        self.assertEqual(self.repo.git("rev-list", "-n", "1", f"--grep=^{ds.TRAILER_RUN}:", f"{self.base}..HEAD"),
+                         notes)
+        self.assertEqual(ds.Git(self.repo.path).newest_swap(self.base, "HEAD"), swap)
+        self.assertEqual(self.carry()[:2], (True, swap))
+
+    def test_outputs_and_summary(self):
+        swap = self.swapped()
+        self.repo.commit({"docs/notes.md": b"x\n"}, "docs")
+        out, summary = self.tmp / "out.txt", self.tmp / "summary.md"
+        env = {"GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary)}
+        with mock.patch.dict(os.environ, env):
+            ok, _, why = self.carry(None, "--github-output")
+        self.assertTrue(ok, why)
+        self.assertEqual(out.read_text(encoding="utf-8"), f"swap-verified=true\nswap-carried={swap}\n")
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn(f"### Dev-kit swap: carried from swap commit {swap[:10]}", text)
+        self.assertIn("No product build, NPU test, dev-kit build or staging runs for it.", text)
+        # Not carried: the summary says why.
+        self.repo.commit({"src/server/y.cpp": b"//\n"}, "fix")
+        out.unlink()
+        summary.unlink()
+        with mock.patch.dict(os.environ, env):
+            ok, _, why = self.carry(None, "--github-output")
+        self.assertEqual(out.read_text(encoding="utf-8"), "swap-verified=false\nswap-carried=\n")
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn("### Dev-kit swap: not verified", text)
+        self.assertIn("src/server/y.cpp: changed since swap commit", text)
+
+    def test_an_unexpected_error_carries_nothing(self):
+        self.swapped()
+        self.repo.commit({"docs/notes.md": b"x\n"}, "docs")
+        with mock.patch.object(ds, "untested_changes", side_effect=KeyError("x")):
+            ok, carried, why = self.carry()
+        self.assertEqual((ok, carried), (False, ""))
+        self.assertIn("unexpected KeyError", why)
+
+    def test_changes_py_is_imported_only_to_carry(self):
+        # main_moved keeps its own NON_CODE; changes.py is read only once the
+        # pull request is known not to change it.
+        self.assertEqual(ds.CARRY_PATHS, (".github/script/ci/changes.py",))
+        self.assertNotIn("changes", vars(ds))
 
 
 class Check(SwapCase):
@@ -1328,6 +1764,16 @@ class Wiring(unittest.TestCase):
                         changes_job.index("uses: ./.github/actions/detect-changes"))
         self.assertIn("swap-verified: ${{ steps.swap.outputs.swap-verified }}", changes_job)
         self.assertIn("if: github.event_name == 'pull_request'", changes_job)
+        # A later head may carry the newest swap commit's verdict: the
+        # verify step's swap-carried reaches changes.py (detect-changes) and
+        # the shadow selector, and the job passes changes.py's on.
+        self.assertIn('--head-repo "${HEAD_REPO}" --carry --github-output', changes_job)
+        self.assertIn("swap-carried: ${{ steps.swap.outputs.swap-carried }}", changes_job)
+        self.assertIn('--swap-carried "${SWAP_CARRIED}"', changes_job)
+        self.assertIn("swap-carried: ${{ steps.detect.outputs.swap-carried }}", changes_job)
+        detect = (dc.REPO_ROOT / ".github/actions/detect-changes/action.yml").read_text(encoding="utf-8")
+        self.assertIn('--swap-carried "${SWAP_CARRIED}"', detect)
+        self.assertIn("value: ${{ steps.changes.outputs.swap_carried }}", detect)
         # The full refresh tests on the dispatch's tier (default pr), every
         # catalog model required; it does not force the full tier.
         self.assertIn("tier: ${{ inputs.tier }}", changes_job)

@@ -12,15 +12,22 @@ name: Dev-kit auto-swap
 # author's. Rules: .github/script/ci/devkit_auto_swap.py.
 #
 #   when    a Build and Test run of a pull request (or a dev-kit full refresh
-#           dispatched on its branch) completes, or a review is submitted
-#           (devkit-swap-review.yml, a signal with no permission)
+#           dispatched on its branch) completes, a review is submitted or a
+#           draft is marked ready for review (devkit-swap-review.yml, a
+#           signal with no permission)
 #   plan    devkit_auto_swap.py plan, read-only token, decides from the API
 #           alone: swap, merge or nothing. Both need the one open pull
 #           request of this repository (no fork) with the run's head branch,
-#           based on main; its head's newest Build and Test run, against main;
-#           a maintainer's (write or more, not the author) approval and no
-#           maintainer's latest review requesting changes
-#   swap    the run asks for the swap alone and the approval is of the head:
+#           based on main, not a draft; its head's newest Build and Test run,
+#           against main (for a swap, the newest completed one before
+#           pull_request runs in progress at their first attempt: marking a
+#           draft ready starts one on a head an earlier run may have
+#           NPU-tested; a re-run is waited for); a maintainer's (write or
+#           more, not the author) approval and no maintainer's latest review
+#           requesting changes
+#   swap    the run asks for the swap alone, ran the product test jobs (a
+#           draft's run without the run-npu label runs none, and fetch
+#           refuses it) and the approval is of the head:
 #           a pull request that also changes devkit_swap.py SWAP_CI_PATHS
 #           gets a comment asking to split it (verify would refuse the swap);
 #           else devkit_swap.py fetch (main's copy) on a blob:none checkout of
@@ -39,10 +46,12 @@ name: Dev-kit auto-swap
 #           group. A pull request changing .github/workflows is merged or
 #           queued by hand (the App has no workflows permission, on
 #           purpose). Not GitHub's auto-merge: it stays on after later
-#           pushes, and until summary is a required check
-#           (.github/ci/MERGE_QUEUE.md) it would merge before Build and Test
-#           ran on the swap. A push after the swap leaves a head that is no
-#           swap commit, so nothing merges it; merge by hand as usual
+#           pushes, and without summary as a required check (main's
+#           ruleset) it would merge before Build and Test ran on the swap.
+#           A push after the swap leaves a head that is no swap commit, so
+#           nothing merges it, even when Build and Test carries the swap's
+#           verdict to it (devkit_swap.py verify --carry) and tests nothing
+#           again; merge by hand as usual
 #   report  one sticky comment by the App on the pull request: swapped, why
 #           fetch refused, merged or queued, or why that failed. Whether the
 #           queue then merges is ci-alert.yml's to say: it comments on a
@@ -60,6 +69,10 @@ name: Dev-kit auto-swap
 #   - the environment devkit-auto-swap, deployment branches: main only,
 #     with the secrets DEVKIT_SWAP_APP_CLIENT_ID and
 #     DEVKIT_SWAP_APP_PRIVATE_KEY
+#   - main's ruleset keeps an approval after a push
+#     (dismiss_stale_reviews_on_push false), so the approval of the tested
+#     commit still counts once the swap commit is pushed; otherwise each
+#     swap has to be approved again
 #   - optional: the variable DEVKIT_AUTO_SWAP_MERGE_METHOD, squash
 #     (default), merge or rebase, for a direct merge (the merge queue
 #     merges with the method its rule sets)
@@ -91,7 +104,7 @@ jobs:
            && contains(fromJSON('["pull_request", "workflow_dispatch"]'), github.event.workflow_run.event)
            && contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion))
           || (github.event.workflow_run.path == '.github/workflows/devkit-swap-review.yml'
-              && github.event.workflow_run.event == 'pull_request_review'))
+              && contains(fromJSON('["pull_request_review", "pull_request"]'), github.event.workflow_run.event)))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -302,9 +315,11 @@ jobs:
           persist-credentials: false
 
       # devkit_swap.py verify as Build and Test's changes job runs it, from
-      # main: the head is a swap commit of exactly the bytes its run tested,
-      # carrying all of them, the run passed as fetch requires, the pull
-      # request changes no swap CI, and main gained no dev-kit change since.
+      # main, but without --carry: the head itself is a swap commit of
+      # exactly the bytes its run tested, carrying all of them (a later head
+      # that only carries a swap's verdict is never merged here), the run
+      # passed as fetch requires, the pull request changes no swap CI, and
+      # main gained no dev-kit change since.
       # The App's token cannot merge a change to .github/workflows (it has no
       # workflows permission, on purpose): such a pull request is merged by
       # hand.

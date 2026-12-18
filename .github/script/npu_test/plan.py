@@ -208,10 +208,12 @@ SUITE_MODELS = {
     # always tested; these are the chat models with an audio encoder.
     "asr_chat": {
         "install": [],
-        # 12b has its own audio front end, separate from the e2b/e4b one. e4b
-        # keeps the e4b-shaped kernels covered (the chat suite picks e2b);
-        # nemotron3.5-bolt:e4b, the same engine, front end and shape, runs
-        # nightly and when its family is touched.
+        # The whole pr tier (the merge queue, a push, a pull request without a
+        # panel; one with a panel runs PANEL_ASR_CHAT). 12b has its own audio
+        # front end, separate from the e2b/e4b one. e4b keeps the e4b-shaped
+        # kernels covered (the chat suite picks e2b); nemotron3.5-bolt:e4b,
+        # the same engine, front end and shape, runs nightly and when its
+        # family is touched.
         "pr": ["gemma4-it:e2b", "gemma4-it:e4b", "gemma4-it:12b"],
         "full": None,  # every catalog model with asr=true, Whisper aside
     },
@@ -244,7 +246,9 @@ SUITE_MODELS = {
 # The api suite on the pr tier: one of its two models per OS, instead of both
 # OSes repeating both (about 6 minutes per XRT job). Most api tests run with
 # either model, so they still run on both OSes. Those a model gates run on one
-# OS per pull request and on both nightly (the full tier keeps every model):
+# OS per pull request and on both nightly (the full tier keeps every model;
+# its Windows XRT job runs gemma4-it:e2b's image modules in full, and its
+# core and OS-sensitive cases: suites/api.py NIGHTLY_WINDOWS_FULL_API):
 # Windows takes qwen3:0.6b, whose gated cases (messages_pr_budget reading the
 # server log, the qwen3 /health and /tokenize alias, openrouter_effort, the
 # nested thinking switch) touch OS-dependent file and HTTP handling; Linux
@@ -270,6 +274,23 @@ PANELS = {
     "server": ["qwen3:0.6b", "qwen3.5:0.8b", "lfm3:1.7b", "gemma4-it:e2b"],
     "http": ["qwen3:0.6b"],
 }
+
+# asr_chat on a pull request that runs a panel: gemma4-it:e2b, which covers
+# the server's input_audio path and the gemma4e audio front end, instead of
+# SUITE_MODELS' pr list. ASR_CHAT_SPEECH comes back when the change reaches
+# speech code (--asr-full, changes.py asr_full), and a touched gemma4e or
+# gemma4-12b adds its models as on any run (_touched: every one for its
+# engine or kernels; for a gemma4e frontend change alone, e2b and the e4b
+# draft models). Otherwise such a pull request (shared code, the NPU runtime
+# or the HRX pin, the harness, every dev-kit engine) loads gemma4-it:12b in
+# no job, and gemma4-it:e4b only in the models-from-source jobs' chat suite
+# (an engine built from source, no audio): a break only they would show
+# (the e4b-shaped kernels; 12b's audio front end, which shares nothing with
+# e2b's after decoding) fails its merge queue entry instead, which runs the
+# whole tier. From 2026-11-03 to 2026-12-17 neither failed chat-audio
+# without e2b failing it in the same job.
+PANEL_ASR_CHAT = ["gemma4-it:e2b"]
+ASR_CHAT_SPEECH = ["gemma4-it:e4b", "gemma4-it:12b"]
 
 # On the pr tier the api suite also tests, on both OSes, one model of each chat
 # family the change touches (--families, --one-model-families): the family's
@@ -390,7 +411,7 @@ class Plan:
                  only_models: list[str] | None = None, backend: str = "",
                  required: list[str] | None = None, host_os: str = "",
                  families_only: bool = False, panel: str = "",
-                 one_model_families: list[str] | None = None):
+                 one_model_families: list[str] | None = None, asr_full: bool = False):
         if tier not in TIERS:
             raise ValueError(f"unknown tier {tier!r}")
         if backend and backend not in GPU_BACKENDS:
@@ -427,6 +448,9 @@ class Plan:
         if panel and panel not in PANELS:
             raise ValueError(f"unknown panel {panel!r}")
         self.panel = panel if tier == "pr" and not backend and not only_models else ""
+        # --asr-full (changes.py asr_full: the change reaches speech code): a
+        # pull request with a panel adds ASR_CHAT_SPEECH to asr_chat.
+        self.asr_full = asr_full
         # Models no suite tests: ones the run could not pull (Context.pull), or
         # larger than the runner holds (--max-model-gb).
         self.unavailable: set[str] = set()
@@ -580,6 +604,8 @@ class Plan:
         if (name == "api" and self.tier == "pr" and self.host_os in API_PR_BY_OS
                 and not self.only_models):
             listed = API_PR_BY_OS[self.host_os]
+        if name == "asr_chat" and self.panel:
+            listed = PANEL_ASR_CHAT + (ASR_CHAT_SPEECH if self.asr_full else [])
         if self.families_only:
             listed = []
         if listed is None:  # full tier: derive from the catalog

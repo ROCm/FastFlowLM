@@ -139,7 +139,7 @@ MISSING = [
 ]
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def missing_fields_are_400_and_the_server_lives(api: Api) -> None:
     """{} or a missing/mistyped field is a 400 naming it, as JSON or text/plain, never a crash."""
     for path, body, param in MISSING:
@@ -152,7 +152,7 @@ def missing_fields_are_400_and_the_server_lives(api: Api) -> None:
     expect(alive(api), "server stopped answering after missing-field requests")
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def non_string_request_id_keeps_threads(api: Api) -> None:
     """More non-string request_ids than there are I/O threads, then the server still answers."""
     for i in range(12):  # the server runs 10 I/O threads; once killed each, it would stop answering
@@ -162,7 +162,7 @@ def non_string_request_id_keeps_threads(api: Api) -> None:
     expect(alive(api), "server stopped answering after non-string request_id requests")
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def cancel_rejects_non_string_request_id(api: Api) -> None:
     """/api/cancel with a numeric request_id is a 400, whatever the Content-Type."""
     for ctype in ("application/json", "text/plain"):
@@ -173,7 +173,7 @@ def cancel_rejects_non_string_request_id(api: Api) -> None:
 # ---------------------------------------------------------------- routing
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def query_and_trailing_slash_route(api: Api) -> None:
     """/v1/models?x=1 and /v1/models/ reach /v1/models."""
     for path in ("/v1/models?x=1", "/v1/models/"):
@@ -181,7 +181,7 @@ def query_and_trailing_slash_route(api: Api) -> None:
         expect(status == 200 and isinstance(body, dict) and body.get("object") == "list", f"GET {path}: {status}")
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def not_found_is_json(api: Api) -> None:
     """An unknown route is a 404 with a JSON body and Content-Type, with or without a body."""
     for method, body in (("GET", None), ("POST", {"a": 1})):
@@ -194,7 +194,7 @@ def not_found_is_json(api: Api) -> None:
 # ---------------------------------------------------------------- CORS, Origin, Host
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def cors_off_writes_no_cors_headers(api: Api) -> None:
     """--cors 0: no Access-Control-* on a 200, a 400, a 404, or the preflight."""
     if cors_mode(api) != "off":
@@ -205,7 +205,7 @@ def cors_off_writes_no_cors_headers(api: Api) -> None:
         expect(not cors_of(headers), f"{method} {path}: {cors_of(headers)}")
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def local_page_preflight_passes(api: Api) -> None:
     """--cors 1: a page on localhost gets its Origin echoed and the SDK headers allowed."""
     if cors_mode(api) != "local":
@@ -226,7 +226,7 @@ def local_page_preflight_passes(api: Api) -> None:
     expect(status == 200 and headers.get("access-control-allow-origin") == ext, f"extension: {status} {cors_of(headers)}")
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def foreign_origin_refused(api: Api) -> None:
     """--cors 0 or 1: a page from another origin gets a 403 before anything runs."""
     if cors_mode(api) == "any":
@@ -249,7 +249,7 @@ def foreign_origin_refused(api: Api) -> None:
         expect("access-control-allow-origin" not in headers, f"403 grants the origin: {cors_of(headers)}")
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def any_origin_mode_is_wildcard(api: Api) -> None:
     """--cors-origins "*": every origin is served with ACAO "*" (the behavior before WP-06)."""
     if cors_mode(api) != "any":
@@ -258,7 +258,7 @@ def any_origin_mode_is_wildcard(api: Api) -> None:
     expect(status == 200 and headers.get("access-control-allow-origin") == "*", f"{status} {cors_of(headers)}")
 
 
-@case(tier="variant", os_reviewed=OS_REVIEWED)
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def foreign_host_refused(api: Api) -> None:
     """A loopback-bound server refuses a request naming a foreign Host (DNS rebinding)."""
     host, port = address(api)
@@ -274,7 +274,7 @@ def foreign_host_refused(api: Api) -> None:
     expect(status == 403, f"Host evil.example: {status} {parsed!r:.200}")
 
 
-@case(tier="variant", sensitive=("os",), guards="#1014")
+@case(tier="variant", scope="once", sensitive=("os",), guards="#1014")
 def over_connection_cap_reply_follows_cors(api: Api) -> None:
     """The 503 for a connection over --socket carries no ACAO unless every origin is allowed."""
     mode = cors_mode(api)

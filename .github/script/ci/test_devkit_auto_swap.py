@@ -4,10 +4,13 @@
 python3 -m unittest discover -s ci -p 'test_*.py' -t ci
 
 The GitHub API is FakeApi (in-memory pull requests, reviews, runs, jobs and
-comments); gate runs on a real throwaway git repository."""
+comments); gate runs on a real throwaway git repository; the plan job's
+condition is evaluated with test_merge_queue's evaluator of GitHub's
+expressions."""
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import devkit_auto_swap as das  # noqa: E402
 import devkit_swap as ds  # noqa: E402
+import test_merge_queue as mq  # noqa: E402
 
 REPO = "o/r"
 HEAD = "a" * 40
@@ -34,9 +38,12 @@ def summary_job(pending: bool) -> dict:
     return {"name": ds.SUMMARY_JOB, "conclusion": "failure" if pending else "success", "steps": steps}
 
 
-def jobs(pending: bool = True, extra_failure: bool = False) -> list:
+def jobs(pending: bool = True, extra_failure: bool = False, npu: bool = True) -> list:
+    """A staged run's jobs; npu False: a draft's run without the run-npu
+    label, whose product test jobs npu-gate skipped."""
     out = [{"name": ds.STAGE_JOB, "conclusion": "success"}, summary_job(pending)]
-    out += [{"name": name, "conclusion": "success"} for name in ds.TEST_JOBS.values()]
+    out += [{"name": name, "conclusion": "success" if npu else "skipped"}
+            for key, test in ds.TEST_JOBS.items() for name in (test, *ds.TEST_JOB_PARTS.get(key, ()))]
     if extra_failure:
         out.append({"name": "Test Windows HIPEP (stx-halo)", "conclusion": "failure"})
     return out
@@ -50,7 +57,8 @@ class FakeApi:
         self.runs = [{"id": 100, "path": ds.WORKFLOW_PATH, "event": "pull_request", "head_sha": HEAD,
                       "head_branch": BRANCH, "head_repository": {"full_name": REPO},
                       "pull_requests": [{"number": 7, "base": {"ref": "main", "sha": BASE}}],
-                      "status": "completed", "conclusion": "failure", "created_at": "2026-11-21T10:00:00Z"}]
+                      "status": "completed", "conclusion": "failure", "created_at": "2026-11-21T10:00:00Z",
+                      "run_attempt": 1}]
         self.commits = {}
         self.main_commits = {BASE}
         self.jobs_by_run = {"100": jobs()}
@@ -206,6 +214,23 @@ class Plan(unittest.TestCase):
         api.jobs_by_run["100"][1]["steps"][1]["conclusion"] = "failure"
         self.assertEqual(plan(api)["action"], "none")
 
+    def test_a_run_that_tested_nothing_on_the_npu_is_no_swap(self):
+        """A draft's run without the run-npu label skips every product test
+        job and still fails at the pending step alone. fetch refuses it (the
+        staged files are untested), so plan does not swap from it, even once
+        the pull request is ready for review."""
+        api = FakeApi()
+        api.jobs_by_run["100"] = jobs(npu=False)
+        out = plan(api)
+        self.assertEqual(out["action"], "none")
+        self.assertIn("ran no product test job (skipped;", out["reason"])
+        # Which systems' tests a swap needs is fetch's to say (the manifests).
+        key = ("linux", "xrt")
+        for job in api.jobs_by_run["100"]:
+            if job["name"] in (ds.TEST_JOBS[key], *ds.TEST_JOB_PARTS.get(key, ())):
+                job["conclusion"] = "success"
+        self.assertEqual(plan(api)["action"], "swap")
+
     def test_run_in_progress_or_missing(self):
         api = FakeApi()
         api.runs[0]["status"] = "in_progress"
@@ -215,10 +240,80 @@ class Plan(unittest.TestCase):
 
     def test_newest_run_decides(self):
         api = FakeApi()
-        api.runs.append({**api.runs[0], "id": 101, "created_at": "2026-11-21T11:00:00Z", "status": "in_progress"})
+        api.runs.append({**api.runs[0], "id": 101, "created_at": "2026-11-21T11:00:00Z"})
+        api.jobs_by_run["101"] = jobs(extra_failure=True)
+        out = plan(api)
+        self.assertEqual((out["action"], out["run"]), ("none", "101"))
+        self.assertIn("did not pass", out["reason"])
+
+    def test_a_pull_request_run_in_progress_does_not_hold_up_the_swap(self):
+        """A draft approved after its run (under the run-npu label) had
+        NPU-tested the head and asked for the swap, as #1342 was. Marking
+        it ready starts a new run of the same head; the swap comes from the
+        earlier run at once."""
+        api = FakeApi()
+        api.runs.append({**api.runs[0], "id": 101, "created_at": "2026-11-21T11:00:00Z", "status": "in_progress",
+                         "conclusion": None})
+        out = plan(api)
+        self.assertEqual((out["action"], out["run"], out["head"]), ("swap", "100", HEAD), out)
+        self.assertIn("run 100 asks for a swap (newer run 101: in_progress); approved", out["reason"])
+        # A draft's run without the label tested nothing: wait for 101.
+        api.jobs_by_run["100"] = jobs(npu=False)
         out = plan(api)
         self.assertEqual(out["action"], "none")
-        self.assertIn("101", out["reason"])
+        self.assertIn("ran no product test job", out["reason"])
+        self.assertIn("(newer run 101: in_progress)", out["reason"])
+        # Still only with a maintainer's approval of the head.
+        for review in ({"user": {"login": "author"}, "state": "APPROVED", "commit_id": HEAD},
+                       {"user": {"login": "maint"}, "state": "APPROVED", "commit_id": OLD}):
+            api.jobs_by_run["100"] = jobs()
+            api.review_list = [review]
+            self.assertEqual(plan(api)["action"], "none", review)
+
+    def test_only_runs_in_progress_are_looked_past(self):
+        """A completed run newer than the one that asked for the swap (here
+        cancelled) decides, whatever runs after it."""
+        api = FakeApi()
+        api.runs.append({**api.runs[0], "id": 101, "created_at": "2026-11-21T11:00:00Z", "conclusion": "cancelled"})
+        api.jobs_by_run["101"] = [{**j, "conclusion": "cancelled"} if j["name"] == ds.TEST_JOBS[("linux", "xrt")]
+                                  else j for j in jobs()]
+        api.runs.append({**api.runs[0], "id": 102, "created_at": "2026-11-21T12:00:00Z", "status": "queued",
+                         "conclusion": None})
+        out = plan(api)
+        self.assertEqual((out["action"], out["run"]), ("none", "101"))
+        self.assertIn("(cancelled)", out["reason"])
+        self.assertIn("(newer run 102: queued)", out["reason"])
+        # Two in progress (the older about to be cancelled): both are looked past.
+        api.runs[1].update(status="in_progress", conclusion=None)
+        out = plan(api)
+        self.assertEqual((out["action"], out["run"]), ("swap", "100"), out)
+
+    def test_a_rerun_is_waited_for(self):
+        """A newer run that failed decides. Re-running its failed jobs (as
+        check_jobs suggests) keeps its id and created_at and puts it back in
+        progress at run_attempt 2: plan waits for it. Looking past it to run
+        100 would swap, the swap's push would cancel the re-run, and the
+        swap commit's run tests nothing again."""
+        api = FakeApi()
+        failed = ds.TEST_JOBS[("linux", "xrt")]
+        api.runs.append({**api.runs[0], "id": 101, "created_at": "2026-11-21T11:00:00Z"})
+        api.jobs_by_run["101"] = [{**j, "conclusion": "failure"} if j["name"] == failed else j for j in jobs()]
+        out = plan(api)
+        self.assertEqual((out["action"], out["run"]), ("none", "101"))
+        self.assertIn(f"{failed} (failure)", out["reason"])
+        api.runs[1].update(status="in_progress", conclusion=None, run_attempt=2)
+        out = plan(api)
+        self.assertEqual((out["action"], out.get("run"), out["reason"]),
+                         ("none", None, "Build and Test run 101 is in_progress"))
+        # A re-run behind a first attempt in progress is waited for too.
+        api.runs.append({**api.runs[1], "id": 102, "created_at": "2026-11-21T12:00:00Z", "run_attempt": 1})
+        self.assertEqual(plan(api)["action"], "none")
+        api.runs.pop()
+        # The re-run passes but for the swap: the swap comes from it.
+        api.runs[1].update(status="completed", conclusion="failure")
+        api.jobs_by_run["101"] = jobs()
+        out = plan(api)
+        self.assertEqual((out["action"], out["run"]), ("swap", "101"), out)
 
     def test_other_workflows_and_events_ignored(self):
         api = FakeApi()
@@ -232,7 +327,19 @@ class Plan(unittest.TestCase):
         api.jobs_by_run["101"] = jobs()
         out = plan(api)
         self.assertEqual((out["action"], out["run"]), ("swap", "101"))
+        # A pull_request run started after it (the pull request marked
+        # ready) does not hold it up ...
+        api.runs.append({**api.runs[0], "id": 102, "created_at": "2026-11-21T12:00:00Z", "status": "in_progress",
+                         "conclusion": None})
+        out = plan(api)
+        self.assertEqual((out["action"], out["run"]), ("swap", "101"))
+        # ... but a full refresh in progress is waited for, behind it too:
+        # it is what someone asked to swap.
         api.runs[1]["status"] = "in_progress"
+        out = plan(api)
+        self.assertEqual(out["action"], "none")
+        self.assertIn("run 102 is in_progress", out["reason"])
+        api.runs.pop()
         self.assertEqual(plan(api)["action"], "none")
 
     def test_run_against_another_base(self):
@@ -289,6 +396,9 @@ class Merge(unittest.TestCase):
         self.assertEqual(plan(api)["action"], "none")
 
     def test_push_after_the_swap_is_not_merged(self):
+        # Its run may pass without testing anything, when it carries the
+        # swap's verdict (Build and Test's devkit_swap.py verify --carry):
+        # still no merge, a human merges it.
         api = FakeApi()
         swap_commit(api)
         later = "e" * 40
@@ -313,6 +423,21 @@ class Merge(unittest.TestCase):
             api = FakeApi()
             swap_commit(api, **kw)
             self.assertEqual(plan(api)["action"], "none", kw)
+
+    def test_a_run_in_progress_holds_up_the_merge(self):
+        """Only a swap comes from a run before one in progress: the merge
+        waits for the swap commit's newest run."""
+        api = FakeApi()
+        swap_commit(api)
+        api.runs.append({**api.runs[-1], "id": 201, "created_at": "2026-11-21T13:00:00Z", "status": "in_progress",
+                         "conclusion": None})
+        out = plan(api)
+        self.assertEqual(out["action"], "none")
+        self.assertIn("run 200 asks for no swap (newer run 201: in_progress)", out["reason"])
+        api.runs[-1].update(status="completed", conclusion="success")
+        api.jobs_by_run["201"] = jobs(pending=False)
+        out = plan(api)
+        self.assertEqual((out["action"], out["run"]), ("merge", "201"), out)
 
     def test_dispatch_run_of_the_swap_is_no_merge(self):
         api = FakeApi()
@@ -344,6 +469,35 @@ class Recheck(unittest.TestCase):
         api.review_list.append({"user": {"login": "maint2"}, "state": "CHANGES_REQUESTED", "commit_id": HEAD})
         self.assertEqual(self.run_main(api, "--expect-action", "swap", "--expect-head", HEAD), 1)
         self.assertEqual(self.run_main(FakeApi(), "--expect-action", "swap", "--expect-head", OLD), 1)
+
+    def test_a_newer_run_that_failed_while_fetch_ran_stops_the_push(self):
+        api = FakeApi()
+        api.runs.append({**api.runs[0], "id": 101, "created_at": "2026-11-21T11:00:00Z", "status": "in_progress",
+                         "conclusion": None})
+        self.assertEqual(self.run_main(api, "--expect-action", "swap", "--expect-head", HEAD), 0)
+        api.runs[1].update(status="completed", conclusion="failure")
+        api.jobs_by_run["101"] = jobs(extra_failure=True)
+        self.assertEqual(self.run_main(api, "--expect-action", "swap", "--expect-head", HEAD), 1)
+
+    def test_a_rerun_started_while_fetch_ran_stops_the_push(self):
+        """A run re-run while fetch ran is in progress again, at run_attempt
+        2: plan waits for it, so nothing is pushed."""
+        # Run 101, at its first attempt when plan swapped from run 100,
+        # failed and had its failed jobs re-run.
+        api = FakeApi()
+        api.runs.append({**api.runs[0], "id": 101, "created_at": "2026-11-21T11:00:00Z", "status": "in_progress",
+                         "conclusion": None})
+        self.assertEqual(self.run_main(api, "--expect-action", "swap", "--expect-head", HEAD), 0)
+        api.runs[1]["run_attempt"] = 2
+        self.assertEqual(self.run_main(api, "--expect-action", "swap", "--expect-head", HEAD), 1)
+        # Run 101, which plan swapped from, re-run: run 100, which asks for
+        # the swap too, does not stand in for it.
+        api = FakeApi()
+        api.runs.append({**api.runs[0], "id": 101, "created_at": "2026-11-21T11:00:00Z"})
+        api.jobs_by_run["101"] = jobs()
+        self.assertEqual(self.run_main(api, "--expect-action", "swap", "--expect-head", HEAD), 0)
+        api.runs[1].update(status="in_progress", conclusion=None, run_attempt=2)
+        self.assertEqual(self.run_main(api, "--expect-action", "swap", "--expect-head", HEAD), 1)
 
 
 QUEUE_RULE = {"type": "merge_queue", "ruleset_id": 27945553,
@@ -473,27 +627,84 @@ class Workflow(unittest.TestCase):
         report = self.text.split("- name: Report", 1)[1]
         self.assertIn('[ -z "${MODE}" ]', report)
 
+    def plan_condition(self) -> str:
+        block = self.text.split("\n  plan:\n", 1)[1].split("    runs-on:", 1)[0]
+        return " ".join(line.strip() for line in block.split("if: >-\n", 1)[1].splitlines())
+
     def test_the_plan_job_still_ignores_merge_group_runs(self):
-        """The plan job's if: is main's (e6413511): merge_group, push and
+        """The plan job's if: is main's (e6413511) but for the signal's
+        pull_request event (a draft marked ready): merge_group, push and
         workflow_call runs of Build and Test never reach the bot, queue or
         not."""
-        block = self.text.split("\n  plan:\n", 1)[1].split("    runs-on:", 1)[0]
-        cond = " ".join(line.strip() for line in block.split("if: >-\n", 1)[1].splitlines())
-        self.assertEqual(cond, (
+        self.assertEqual(self.plan_condition(), (
             "github.event.workflow_run.repository.full_name == github.repository"
             " && github.event.workflow_run.head_repository.full_name == github.repository"
             " && ((github.event.workflow_run.path == '.github/workflows/build-and-test.yml'"
             " && contains(fromJSON('[\"pull_request\", \"workflow_dispatch\"]'), github.event.workflow_run.event)"
             " && contains(fromJSON('[\"success\", \"failure\"]'), github.event.workflow_run.conclusion))"
             " || (github.event.workflow_run.path == '.github/workflows/devkit-swap-review.yml'"
-            " && github.event.workflow_run.event == 'pull_request_review'))"))
+            " && contains(fromJSON('[\"pull_request_review\", \"pull_request\"]'), github.event.workflow_run.event)))"))
         self.assertNotIn("CI_MQ_LIVE", self.text)
+
+    def test_the_merge_job_verifies_the_head_itself(self):
+        """Without --carry: a head that only carries a swap's verdict is no
+        swap commit to verify, so it is never merged here."""
+        step = self.text.split("- name: Verify the swap\n", 1)[1].split("- name:", 1)[0]
+        self.assertIn("trusted/.github/script/ci/devkit_swap.py verify", step)
+        self.assertNotIn("--carry", step)
+        self.assertIn("grep -qx 'swap-verified=true'", step)
 
     def test_both_paths_keep_the_head_check(self):
         step = self.text.split("- name: Merge\n", 1)[1].split("- name:", 1)[0]
         self.assertIn('"${MODE}" = queue', step)
         self.assertIn('devkit_auto_swap.py enqueue --repo "${GITHUB_REPOSITORY}" --pr "${PR}" --head "${HEAD}"', step)
         self.assertIn('--match-head-commit "${HEAD}"', step)
+
+    def test_what_wakes_the_plan_job(self):
+        """The plan job's if:, evaluated as GitHub would: a Build and Test
+        run of a pull request or a full refresh that passed or failed, and
+        the signal's review submitted or draft marked ready, all of a branch
+        of this repository."""
+        bt, signal = ".github/workflows/build-and-test.yml", ".github/workflows/devkit-swap-review.yml"
+        for path, event, conclusion, head_repo, want in (
+                (signal, "pull_request", "success", REPO, True),
+                (signal, "pull_request_review", "success", REPO, True),
+                (signal, "pull_request", "success", "fork/r", False),
+                (signal, "pull_request_target", "success", REPO, False),
+                (bt, "pull_request", "failure", REPO, True),
+                (bt, "workflow_dispatch", "success", REPO, True),
+                (bt, "pull_request", "cancelled", REPO, False),
+                (bt, "merge_group", "success", REPO, False),
+                (bt, "push", "success", REPO, False),
+                (bt, "pull_request_review", "success", REPO, False),
+                (".github/workflows/cpu-tests.yml", "pull_request", "success", REPO, False)):
+            run = {"repository": {"full_name": REPO}, "head_repository": {"full_name": head_repo},
+                   "path": path, "event": event, "conclusion": conclusion}
+            ctx = {"github": {"repository": REPO, "event": {"workflow_run": run}}}
+            with self.subTest(path=path, event=event, conclusion=conclusion, head_repo=head_repo):
+                self.assertEqual(mq.truthy(mq.evaluate(self.plan_condition(), ctx)), want)
+
+
+class Signal(unittest.TestCase):
+    """devkit-swap-review.yml: a review submitted or a draft marked ready
+    for review wakes the bot; the signal itself holds and reads nothing."""
+
+    text = (HERE.parents[1] / "workflows" / "devkit-swap-review.yml").read_text(encoding="utf-8")
+
+    def test_the_triggers(self):
+        on = self.text.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^  (\w+):\n    types: \[(.*)\]$", on),
+                         [("pull_request_review", "submitted"), ("pull_request", "ready_for_review")])
+
+    def test_no_permission_no_checkout_no_secret(self):
+        self.assertIn("\npermissions: {}\n", self.text)
+        self.assertEqual(self.text.count("permissions:"), 1)
+        for word in ("uses:", "secrets.", "${{"):
+            self.assertNotIn(word, self.text)
+
+    def test_the_bot_wakes_on_its_name(self):
+        name = re.search(r"(?m)^name: (.+)$", self.text).group(1)
+        self.assertIn(f'workflows: ["Build and Test", "{name}"]', Workflow.text)
 
 
 class Gate(unittest.TestCase):
