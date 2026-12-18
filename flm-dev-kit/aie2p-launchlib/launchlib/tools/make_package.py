@@ -81,7 +81,7 @@ def txn_mlir(folder):
              if "runtime_sequence @configure" in open(p).read()]
     if len(found) != 1:
         sys.exit(f"{folder}: expected one MLIR with runtime_sequence @configure "
-                 f"(aiecc --aie-generate-txn), found {len(found)}")
+                 f"(aiecc --get-txn), found {len(found)}")
     return found[0]
 
 

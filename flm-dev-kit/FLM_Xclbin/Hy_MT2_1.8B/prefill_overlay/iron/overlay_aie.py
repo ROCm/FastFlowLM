@@ -14,7 +14,7 @@
                    core 16 / 32 tokens. Only the mem tile's weight relay and the
                    x / y lengths differ from dq. See README.md "Small-row plans".
 
-The dq / attn variants are never run: aiecc --aie-generate-txn dumps their
+The dq / attn variants are never run: aiecc --get-txn dumps their
 load-time configuration, tools/extract_txn2.py turns it into host/op_configs.hpp,
 and the host writes one op's configuration into the base xclbin when the op
 changes. See README.md.
