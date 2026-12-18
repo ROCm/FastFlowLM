@@ -1004,7 +1004,7 @@ class BypassTests(unittest.TestCase):
         self.assertIn("\n\n- commit: x\n\n", body)
         for n, step in enumerate(ca.BYPASS_STEPS, 1):
             self.assertIn(f"\n{n}. {step}", body)
-        self.assertTrue(body.endswith("\n3. Close this issue once every push in it is accounted for."))
+        self.assertTrue(body.endswith("\n4. Close this issue once every push in it is accounted for."))
         wf = self.WORKFLOWS.joinpath("build-and-test.yml").read_text(encoding="utf-8")
         self.assertIn("\n      - name: Merge queue provenance\n", wf)
         self.assertIn("::warning title=Merge queue bypass::merge queue bypass: ", wf)
@@ -1031,6 +1031,19 @@ class BypassTests(unittest.TestCase):
         narrowed = live("push")
         self.assertEqual("CI_MQ_LIVE" in ca.BYPASS_STEPS[1], narrowed)
         self.assertEqual("-f tier=full" in ca.BYPASS_STEPS[1], narrowed)
+
+    def test_the_queue_step_follows_mq_sweep(self):
+        """Step 3 says what mq_sweep.py's docstring does: main moving under
+        the queue (a bypass merge) has GitHub rebuild the entries in it, so
+        a merge goes through the queue while it holds any."""
+        import mq_sweep
+        doc = " ".join(mq_sweep.__doc__.split())
+        self.assertIn("When main moves under the queue (a bypass merge), or an entry ahead fails or leaves, GitHub "
+                      "rebuilds the entries behind it", doc)
+        step = ca.BYPASS_STEPS[2]
+        self.assertTrue(step.startswith("While the merge queue holds entries, merge through it: "), step)
+        self.assertIn("the queue rebuilds them all", step)
+        self.assertIn(".github/script/ci/mq_sweep.py", step)
 
 
 # ── GitHub expressions, enough of them for the workflows' if: conditions ─────
