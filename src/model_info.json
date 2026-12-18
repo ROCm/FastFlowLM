@@ -1,4 +1,46 @@
 {
+    "sweep-next-edit:0.5b": [
+        {
+            "type": "file",
+            "oid": "e94e77dd61b7dbd3380ebf7263edc95d9e87e9fe",
+            "size": 72,
+            "path": "chat_template.jinja"
+        },
+        {
+            "type": "file",
+            "oid": "27bf7eade870d0b6c58fcef15105b01bf5467418",
+            "size": 480,
+            "path": "config.json"
+        },
+        {
+            "type": "file",
+            "oid": "808c5cd7721e3432ec7f79c5963824d3f1fdf115",
+            "size": 944604792,
+            "lfs": {
+                "oid": "22618beb92e9f44f8e69705f910486777794d0b352bd928317fb6e908c6ba37b",
+                "size": 944604792,
+                "pointerSize": 134
+            },
+            "path": "model.q4nx"
+        },
+        {
+            "type": "file",
+            "oid": "0fa01fbcb8710fc239817593aee4c4f83f3dd4d0",
+            "size": 11430882,
+            "lfs": {
+                "oid": "4ae2848fe108cc884c15f1a0773a95f48e21e2e6c86bac7c670958d22a2ca3f2",
+                "size": 11430882,
+                "pointerSize": 133
+            },
+            "path": "tokenizer.json"
+        },
+        {
+            "type": "file",
+            "oid": "421fe215dda614f8707aa0708dcfe844915267cd",
+            "size": 375,
+            "path": "tokenizer_config.json"
+        }
+    ],
     "sweep-next-edit:1.5b": [
         {
             "type": "file",

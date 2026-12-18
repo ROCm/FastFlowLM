@@ -355,6 +355,20 @@ use. `—` means CI has no build target for that kernel yet; FastFlowLM ships a 
 
 ### Sweep Next-Edit
 
+#### `sweep-next-edit:0.5b` → `Sweep-Next-Edit-0.5B-NPU2`
+
+As `sweep-next-edit:1.5b` below, from the 0.5B builds: the decode layer is `Sweep_Next_Edit/decoding` with
+`SWEEP_NEXT_EDIT_0_5B` (the converter pads the model to hidden 1024, 16 Q / 4 KV heads, FFN 5120), and the prefill
+attention is `generic_prefill_attention/attention_DH_64_GQA_1_4`, built with the GEMM and the switches by
+`Sweep_Next_Edit/prefill_switches_0_5b`.
+
+| Kernels | Artifacts | Compiler |
+|---|---|---|
+| `attn.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches_0_5b` | Peano |
+| `layer.xclbin` | `xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_0_5B` | Peano |
+| `mm_bfp16.xclbin` | `xclbins-Sweep_Next_Edit_prefill_switches_0_5b` | Peano |
+| `sne_prefill.switches` | `xclbins-Sweep_Next_Edit_prefill_switches_0_5b` | Peano |
+
 #### `sweep-next-edit:1.5b` → `Sweep-Next-Edit-1.5B-NPU2`
 
 Prefill runs its matmuls on `mm_bfp16.xclbin` (`MiniCPM_V_BF16/bfp16_mm`) and its attention on `attn.xclbin`
