@@ -2466,16 +2466,17 @@ jobs:
       # A runner takes one job at a time, so an flm left running from an
       # earlier job's workspace is stale: it holds the NPU and keeps its
       # package's files open, so it is stopped first (only processes under
-      # the runner's work directory; the npu-test action checks again). A
-      # file that cannot be deleted fails the step, after three tries for
-      # one a scanner still holds in a deep tree such as an old .git.
+      # the runner's work directory, its path and a separator, so not under
+      # a sibling such as _work2; the npu-test action checks again). A file
+      # that cannot be deleted fails the step, after three tries for one a
+      # scanner still holds in a deep tree such as an old .git.
       - &clear-workspace
         name: Clear the workspace
         if: env.PART_RUNS != 'false'
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          $work = (Split-Path (Split-Path $env:GITHUB_WORKSPACE)) + [IO.Path]::DirectorySeparatorChar
           $stale = Get-Process -Name flm -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) }
           if ($stale) {
