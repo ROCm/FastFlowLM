@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "npu_utils/npu_utils.hpp"
+#include "npu_utils/runtime_wait.hpp"
 
 namespace q4m {
 namespace {
@@ -458,8 +459,10 @@ struct npu_decode::Impl {
     }
 
     /// \brief a run that did not complete leaves cores stalled, and tearing its context down right away can wedge the
-    ///        driver: mark the device suspect, hold the context past the driver's 60 s job timeout, then throw
-    [[noreturn]] void stalled(const char* what, int st) {
+    ///        driver: mark the device suspect, hold the context past the driver's 60 s job timeout, then throw. run: the
+    ///        run that did not complete, given up (XRT aborts the process when a run still in progress is freed, which
+    ///        the backends' teardown after the throw would do)
+    [[noreturn]] void stalled(const char* what, int st, run_t* run = nullptr) {
         if (const char* sf = std::getenv("Q4M_SUSPECT_FILE"))
             if (FILE* f = std::fopen(sf, "w")) {
                 std::fprintf(f, "qwen4_moe %s run state %d\n", what, st);
@@ -467,6 +470,7 @@ struct npu_decode::Impl {
             }
         std::fprintf(stderr, "qwen4_moe npu: %s run did not complete (state %d); holding the context 90 s\n", what, st);
         std::this_thread::sleep_for(std::chrono::seconds(90));
+        if (run) flm::npu::release_failed_run(*run);
         throw npu_error(std::string("qwen4_moe npu: ") + what + " run did not complete");
     }
 
@@ -476,7 +480,7 @@ struct npu_decode::Impl {
         const auto t0 = clk::now();
         run.start();
         const ert_cmd_state st = wait_run(run, t0);
-        if (st != ERT_CMD_STATE_COMPLETED) stalled(PROF_NAME[cat], (int)st);
+        if (st != ERT_CMD_STATE_COMPLETED) stalled(PROF_NAME[cat], (int)st, &run);
         prof& p = pf[cat];
         p.calls++;
         p.run_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
@@ -573,7 +577,7 @@ struct npu_decode::Impl {
         const auto t0 = clk::now();
         run.start();
         const ert_cmd_state st = wait_run(run, t0);
-        if (st != ERT_CMD_STATE_COMPLETED) stalled("capture", (int)st);
+        if (st != ERT_CMD_STATE_COMPLETED) stalled("capture", (int)st, &run);
         io->sync_range_from_device_exact(P_SINK_Y, Y_BYTES);
         const uint32_t* w = reinterpret_cast<const uint32_t*>(io->data() + P_SINK_Y);
         for (int k = 0; k < 4; k++) a[k] = (uint64_t)w[2 * k + 1] << 32 | w[2 * k];
@@ -742,7 +746,7 @@ struct npu_decode::Impl {
         pst_on = false;
         if (st != ERT_CMD_STATE_COMPLETED) {
             pst = false;  // no second hold in the destructor
-            stalled("persist", (int)st);
+            stalled("persist", (int)st, &pst_run);
         }
     }
 
@@ -752,7 +756,7 @@ struct npu_decode::Impl {
         pst_issue(pphase{}, K_END_SINK);
         const auto end = clk::now() + std::chrono::milliseconds(1000);
         while (!sink_in())
-            if (clk::now() > end) { pst_on = false; pst = false; stalled("persist end", -1); }
+            if (clk::now() > end) { pst_on = false; pst = false; stalled("persist end", -1, &pst_run); }
         pst_reap();
     }
 
@@ -1251,7 +1255,7 @@ void npu_decode::moe(int il, const float* x, float* out) {
             for (int i = 0; i < D; i++) sg += bf2f(sgw[i]) * x[i];
             sg = sigmoid(sg);
             const ert_cmd_state st = P.wait_run(P.runs[il].sh_only, t0);
-            if (st != ERT_CMD_STATE_COMPLETED) P.stalled("sh_only", (int)st);
+            if (st != ERT_CMD_STATE_COMPLETED) P.stalled("sh_only", (int)st, &P.runs[il].sh_only);
             sh_done = true;
         }
         const double sh_bytes = (double)(P.shgu.bytes() + P.shd.bytes());
