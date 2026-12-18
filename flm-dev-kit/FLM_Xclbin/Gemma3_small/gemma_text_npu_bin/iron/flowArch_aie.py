@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -109,12 +109,12 @@ def flow_arch(model_type: str = "GEMMA3_1B"):
 
 
             # AIE Core Function declarations
-            ctx.func("proj", [ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty])
-            ctx.func("rms_residual", [ctx.y_pkt_ty, ctx.x_ty, ctx.w_ty, ctx.w_ty])
-            ctx.func("gelu", [ctx.hid_ty, ctx.hid_ty, ctx.ug_ty, ctx.ug_ty])
-            ctx.func("rope", [ctx.q_ty, ctx.k_ty, ctx.v_ty, ctx.qkv_ty, ctx.rope_ty])
-            ctx.func("attn_qk", [attn_q_ty, attn_q_ty, attn_k_ty, attn_k_ty, attn_s_ty, attn_s_ty, L_ty])
-            ctx.func("attn_kv", [attn_s_ty, attn_s_ty, attn_v_ty, attn_v_ty, attn_o_ty, attn_o_ty, L_ty])
+            ctx.func("proj", [ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty, ctx.m_pkt_ty, ctx.linear_w_ty, ctx.x_slice_ty], link_with = "proj.o")
+            ctx.func("rms_residual", [ctx.y_pkt_ty, ctx.x_ty, ctx.w_ty, ctx.w_ty], link_with = "rms_residual.o")
+            ctx.func("gelu", [ctx.hid_ty, ctx.hid_ty, ctx.ug_ty, ctx.ug_ty], link_with = "gelu.o")
+            ctx.func("rope", [ctx.q_ty, ctx.k_ty, ctx.v_ty, ctx.qkv_ty, ctx.rope_ty], link_with = "rope.o")
+            ctx.func("attn_qk", [attn_q_ty, attn_q_ty, attn_k_ty, attn_k_ty, attn_s_ty, attn_s_ty, L_ty], link_with = "attn_qk.o")
+            ctx.func("attn_kv", [attn_s_ty, attn_s_ty, attn_v_ty, attn_v_ty, attn_o_ty, attn_o_ty, L_ty], link_with = "attn_kv.o")
             # rms_residual_core = rms_core
 
             gelu_core = CT[0][6]
@@ -127,9 +127,23 @@ def flow_arch(model_type: str = "GEMMA3_1B"):
             assemble_mt = MT[1]
             aux_mt = MT[6]
 
+            # The gemma_text_npu engine writes the sequence length into these two
+            # RTPs while the kernel runs, at fixed addresses:
+            # FLM_DLL/detail/gemma_text_npu/gemma_text_npu_sequence.cpp:321 and :326
+            # write l_qk_address, :322 and :327 write l_kv_address; both constants
+            # are at gemma_text_npu_sequence_detail.hpp:45-46. The two cores get
+            # DIFFERENT addresses, so this is not one number.
+            # Without these pins upstream put them at 24576 and 51200: a clean
+            # build that reads a stale L. --alloc-scheme=basic-sequential used to
+            # hold them in place and upstream mlir-aie removed it.
+            # Do NOT use l_begin_mha_address / l_end_mha_address / window_size_address
+            # from the same constant block: those belong to attn.xclbin, built by
+            # gen_mha_engine_seq, which is dead code in this engine.
+            l_qk_address = 9216
+            l_kv_address = 34816
             L_buffers = []
-            L_buffers.append(ctx.buffer(f"L_attn_qk_core_{attn_qk_cores.row}_{attn_qk_cores.col}", attn_qk_cores, L_ty, use_write_rtp = True))
-            L_buffers.append(ctx.buffer(f"L_attn_kv_core_{attn_kv_cores.row}_{attn_kv_cores.col}", attn_kv_cores, L_ty, use_write_rtp = True))
+            L_buffers.append(ctx.buffer(f"L_attn_qk_core_{attn_qk_cores.row}_{attn_qk_cores.col}", attn_qk_cores, L_ty, use_write_rtp = True, address = l_qk_address))
+            L_buffers.append(ctx.buffer(f"L_attn_kv_core_{attn_kv_cores.row}_{attn_kv_cores.col}", attn_kv_cores, L_ty, use_write_rtp = True, address = l_kv_address))
             proj_cores_col_0 = [CT[i][proj_col] for i in range(4)]
             proj_cores_col_1 = [CT[i][proj_col + 1] for i in range(4)]
             proj_cores_col_2 = [CT[i][proj_col + 2] for i in range(4)]
@@ -191,7 +205,10 @@ def flow_arch(model_type: str = "GEMMA3_1B"):
             connect_dma(gelu_core, aux_mt, 0, 0)
             connect_dma(aux_mt, assemble_mt, 0, 4, 0)
             connect_dma(assemble_mt, padding_core, 0, 0, 5, False)
-            connect_dma(padding_core, rms_core, 0, 0, 8, False)
+            # The same packet flow (padding_core ch0 -> rms_core ch0, pkt id 8) is
+            # already declared above for the first rms pass. The old mlir-aie
+            # folded the copies together; upstream rejects the second one, so
+            # declare it once. Same meaning, see guide step 14.
             connect_dma(rms_core, IT[1], 0, 1, 1)
             
             connect_dma(IT[0], MT[0], 0, 0)

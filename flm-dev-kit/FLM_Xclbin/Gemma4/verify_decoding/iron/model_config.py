@@ -1,7 +1,8 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 
 from typing import Dict
-from .constants import ModelArch, ModelArchNames
+from .constants import (ModelArch, ModelArchNames, RTP_ADDRESS_BOOK,
+                        SWA_ATTN_KV_STACK_BYTES)
 from abc import ABCMeta
 
 _MODEL_CONFIG_REGISTRY: Dict[str, type['ModelConfig']] = {}
@@ -58,6 +59,11 @@ class ModelConfig(metaclass=ABCMeta):
     bf16_x_slice_size: int = 256
     bf16_w_row_block_size: int = 32
     bf16_w_col_block_size: int = 256
+
+    # Hard-coded host addresses and the stack this build needs. Both are
+    # looked up by intermediate_size, the same key the engine uses.
+    rtp_addresses: dict[str, int]
+    swa_attn_kv_stack_size: int
 
     rms_residual_link_with: str = "rms_residual.o"
     rope_link_with: str = "rope.o"
@@ -147,6 +153,13 @@ class ModelConfig(metaclass=ABCMeta):
         self.SWA_DV = num_kv_heads * swa_head_dim
 
         self.per_layer_input_dim = per_layer_input_dim
+
+        if intermediate_size not in RTP_ADDRESS_BOOK:
+            raise ValueError(
+                f"no RTP address book for intermediate_size {intermediate_size}; "
+                "FLM_DLL only knows 6144 (e2b) and 10240 (e4b)")
+        self.rtp_addresses = RTP_ADDRESS_BOOK[intermediate_size]
+        self.swa_attn_kv_stack_size = SWA_ATTN_KV_STACK_BYTES[intermediate_size]
 
         self.rms_residual_link_with = rms_residual_link_with
         self.rope_link_with = rope_link_with

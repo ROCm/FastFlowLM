@@ -6,7 +6,9 @@ Column 0 routes three single-buffered 4096-BF16 (8 KB) streams through MemTile (
   - Shim ch 0 -> MemTile ch 0 -> Compute ch 0: primary input x
   - Shim ch 1 -> MemTile ch 1 -> Compute ch 1: auxiliary input aux (weights, cos/sin, residual, or up)
   - Compute ch 0 -> MemTile ch 2 -> Shim ch 0: output y
-  - RTP buffer assigned at compute-tile address 4128 (`use_address=4096`, `RTP_mtp_ops_2_0`).
+  - RTP buffer pinned at compute-tile address 4128 (`RTP_mtp_ops_2_0`).
+    The old mlir-aie fork added 32 to a requested `use_address`, so its 4096 landed at 4128.
+    Upstream honours an explicit address exactly, so 4128 is written here.
 """
 
 import numpy as np
@@ -15,7 +17,7 @@ import aie.dialects.aie as aie
 from aie.dialects import memref
 from aie.extras import types as T
 from aie.extras.context import mlir_mod
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 from aie import ir
 from utils import connect_dma, generate_tile_map, mlir_context, lock_acquire, lock_release
 
@@ -30,11 +32,15 @@ def build_module():
             mctx = mlir_context()
             ty = mctx.data_ty("ty", (4096,), np.dtype[bfloat16])
             rty = mctx.data_ty("rty", (8,), np.dtype[np.int32])
-            fn = aie.external_func("mtp_ops", [ty, ty, ty, rty])
+            # Upstream mlir-aie names the kernel object here, not on aie.core().
+            fn = aie.external_func("mtp_ops", [ty, ty, ty, rty], link_with="mtp_ops.o")
             memref.global_("input", T.memref(4096, T.bf16()), sym_visibility="public")
             memref.global_("aux", T.memref(4096, T.bf16()), sym_visibility="public")
             memref.global_("output", T.memref(4096, T.bf16()), sym_visibility="public")
-            rtp = mctx.buffer("RTP_mtp_ops_2_0", core, rty, use_write_rtp=True, use_address=4096)
+            # 4128, not 4096: the engine writes here
+            # (FLM_DLL/detail/gemma4e_dflash/mtp_draft.cpp:38 kDefaultRtpAddr)
+            # and rtp_addresses.lock.txt records 4128.
+            rtp = mctx.buffer("RTP_mtp_ops_2_0", core, rty, use_write_rtp=True, use_address=4128)
             x = aie.buffer(core.tile, ty, name="ops_x")
             aux = aie.buffer(core.tile, ty, name="ops_aux")
             y = aie.buffer(core.tile, ty, name="ops_y")
@@ -46,7 +52,7 @@ def build_module():
             yc = aie.lock(core.tile, lock_id=5, init=0)
             aie.lock(core.tile, lock_id=6, init=0)
 
-            @aie.core(core.tile, link_with="mtp_ops.o", stack_size=2048)
+            @aie.core(core.tile, stack_size=2048)
             def core_body():
                 for _ in range_(0xFFFFFFFF):
                     fn(x, aux, y, rtp)

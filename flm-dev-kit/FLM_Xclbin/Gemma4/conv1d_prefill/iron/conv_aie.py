@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -52,7 +52,7 @@ def flow_arch():
             min_max_ty = mctx.data_ty('min_max_ty', (16,), np.dtype[np.float32])
 
             mctx.parameter('d', d)
-            mctx.func("conv", [o_ty, o_ty, x_in_ty, x_in_ty, x_ty, w_ty, min_max_ty, min_max_ty, L_ty, L_ty, T.i32()])
+            mctx.func("conv", [o_ty, o_ty, x_in_ty, x_in_ty, x_ty, w_ty, min_max_ty, min_max_ty, L_ty, L_ty, T.i32()], link_with = "conv.o")
 
             for j in range(total_cols):
                 memref.global_(f"x_{j}", T.memref(1 * d * 4, T.bf16()), sym_visibility = "public")
@@ -66,12 +66,22 @@ def flow_arch():
             min_buffers = []
             max_buffers = []
 
+            # FLM_DLL writes these four RTPs at fixed addresses while the kernel
+            # runs (detail/gemma4e_npu/conv1d_prefill.hpp:30-33, and the same
+            # file in gemma4e_dflash, gemma4e_dflash_flash and gemma4e_flash;
+            # this unit's own host/seq_gen.hpp:27-30 repeats them). The old
+            # build left them there by luck of allocation order; upstream
+            # mlir-aie's allocator does not, so pin them.
+            l_address = 49664
+            round_address = 8704
+            min_address = 27136
+            max_address = 35840
             for i in range(total_rows):
                 for j in range(total_cols):
-                    L_buffers.append(mctx.buffer(f"L_buffer_{conv_core[i][j].row}_{conv_core[i][j].col}", conv_core[i][j], L_ty, use_write_rtp = True))
-                    round_buffers.append(mctx.buffer(f"round_buffer_{conv_core[i][j].row}_{conv_core[i][j].col}", conv_core[i][j], L_ty, use_write_rtp = True))
-                    min_buffers.append(mctx.buffer(f"min_buffer_{conv_core[i][j].row}_{conv_core[i][j].col}", conv_core[i][j], min_max_ty, use_write_rtp = True))
-                    max_buffers.append(mctx.buffer(f"max_buffer_{conv_core[i][j].row}_{conv_core[i][j].col}", conv_core[i][j], min_max_ty, use_write_rtp = True))
+                    L_buffers.append(mctx.buffer(f"L_buffer_{conv_core[i][j].row}_{conv_core[i][j].col}", conv_core[i][j], L_ty, use_write_rtp = True, address = l_address))
+                    round_buffers.append(mctx.buffer(f"round_buffer_{conv_core[i][j].row}_{conv_core[i][j].col}", conv_core[i][j], L_ty, use_write_rtp = True, address = round_address))
+                    min_buffers.append(mctx.buffer(f"min_buffer_{conv_core[i][j].row}_{conv_core[i][j].col}", conv_core[i][j], min_max_ty, use_write_rtp = True, address = min_address))
+                    max_buffers.append(mctx.buffer(f"max_buffer_{conv_core[i][j].row}_{conv_core[i][j].col}", conv_core[i][j], min_max_ty, use_write_rtp = True, address = max_address))
             
             
             for j in range(total_cols):

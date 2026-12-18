@@ -8,10 +8,10 @@ from aie.extras.context import mlir_mod_ctx
 from aie.extras import types as T
 import aie.dialects.aie as aie
 import aie.dialects.aiex as aiex
-from aie.helpers.dialects.ext.scf import _for as range_
+from aie.helpers.dialects.scf import _for as range_
 import aie.utils.trace as trace_utils
-from aie.utils.trace import MemTilePortEvent, MemTileEvent, PortEvent
-from aie.utils.trace_events_enum import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
+from aie.utils.trace.events import MemTilePortEvent, MemTileEvent, PortEvent
+from aie.utils.trace.events import CoreEvent, MemEvent, ShimTileEvent, MemTileEvent
 from aie.dialects import memref
 
 from utils import dma_mm2s_ch, dma_s2mm_ch, flow_mm2s_ch, flow_s2mm_ch, connect_dma, generate_tile_map, mlir_context
@@ -144,9 +144,9 @@ def flow_arch():
             mctx.parameter('lq_ct', lq_ct)
             mctx.parameter('d', d)
 
-            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
-            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty])
-            mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, attn_y_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()])
+            mctx.func("dequant_mm_e", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty], link_with = "dequant_mm_e.o")
+            mctx.func("dequant_mm_o", [mctx.y_ty, mctx.y_ty, mctx.x_ty, mctx.x_ty, mctx.qw_ty, mctx.qw_ty, mctx.w_ty, mctx.y_acc_ty, mctx.K_div_k_ty, mctx.K_div_k_ty], link_with = "dequant_mm_o.o")
+            mctx.func("attn", [o_ty, o_ty, q_ty, in_ty, in_ty, s_ty, m_ty, attn_y_ty, L_ty, L_ty, L_ty, T.i32(), T.i32()], link_with = "attn.o")
 
             for j in ATTN_COLS:
                 memref.global_(f"q_in_{j}", T.memref(lq_mt * 2 * d, T.bf16()), sym_visibility = "public")
@@ -159,10 +159,27 @@ def flow_arch():
             K_div_k_buffers = []
             rtp_activate_buffers = []
 
+            # The qwen3vl_flash engine writes these two RTPs while the kernel
+            # runs, at addresses compiled into it. Even core rows take one pair
+            # and odd rows another:
+            #   FLM_DLL/detail/qwen3vl_flash/qwen3vl_flash_sequence.cpp:575-578
+            #     CT_rtp_address_even_row  = 53248
+            #     act_rtp_address_even_row = 21632
+            #     CT_rtp_address_odd_row   =  8192
+            #     act_rtp_address_odd_row  = 41088
+            #   written at :636-644 in gen_dequant_mm_512(), which drives this
+            #   overlay's mm columns. The comment above those constants names
+            #   this unit's own input_with_addresses.mlir as their source.
+            # The old build kept them in place with --alloc-scheme=basic-
+            # sequential, which upstream mlir-aie removed, so pin them.
+            k_div_k_rtp_address = {"even": 53248, "odd": 8192}
+            rtp_act_rtp_address = {"even": 21632, "odd": 41088}
+
             for i in range(total_rows):
                 for j in range(mm_cols):
-                    K_div_k_buffers.append(mctx.buffer(f"K_div_k_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True))
-                    rtp_activate_buffers.append(mctx.buffer(f"rtp_act_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True))
+                    parity = "even" if mm_core[i][j].row % 2 == 0 else "odd"
+                    K_div_k_buffers.append(mctx.buffer(f"K_div_k_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True, address = k_div_k_rtp_address[parity]))
+                    rtp_activate_buffers.append(mctx.buffer(f"rtp_act_{mm_core[i][j].row}_{mm_core[i][j].col}", mm_core[i][j], K_div_k_ty, use_write_rtp = True, address = rtp_act_rtp_address[parity]))
 
             for j in range(mm_cols):
                 for i in range(total_rows // 2):
@@ -202,11 +219,23 @@ def flow_arch():
             L_begin_buffers = []
             L_chunks_buffers = []
             window_size_buffers = []
+            # The attention half of this overlay is driven by the shared MHA
+            # sequence generator, as mha_d128_q4_1cu (qwen3vl_prefill.hpp:478).
+            # Its three RTP addresses are a switch on that type:
+            #   FLM_DLL/detail/mha/mha_detail.hpp:27  l_begin   = 15360
+            #   FLM_DLL/detail/mha/mha_detail.hpp:40  l_end     = 25088
+            #   FLM_DLL/detail/mha/mha_detail.hpp:53  window    = 36992
+            #   all three written to every attention tile at mha.cpp:88-92.
+            # Pinned for the same reason as the mm pair above.
+            l_begin_rtp_address = 15360
+            l_chunks_rtp_address = 25088
+            window_size_rtp_address = 36992
+
             for i in range(total_rows):
                 for j in range(attn_cols):
-                    L_begin_buffers.append(mctx.buffer(f"L_begin_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
-                    L_chunks_buffers.append(mctx.buffer(f"L_chunks_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
-                    window_size_buffers.append(mctx.buffer(f"window_size_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True))
+                    L_begin_buffers.append(mctx.buffer(f"L_begin_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = l_begin_rtp_address))
+                    L_chunks_buffers.append(mctx.buffer(f"L_chunks_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = l_chunks_rtp_address))
+                    window_size_buffers.append(mctx.buffer(f"window_size_attn_core_{attn_core[i][j].row}_{attn_core[i][j].col}", attn_core[i][j], L_ty, use_write_rtp = True, address = window_size_rtp_address))
 
             for j in range(attn_cols):
                 for i in range(total_rows):

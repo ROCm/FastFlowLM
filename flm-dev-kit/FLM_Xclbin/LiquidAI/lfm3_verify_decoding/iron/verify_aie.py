@@ -5,7 +5,7 @@
 import numpy as np
 from ml_dtypes import bfloat16
 from aie.extras.context import mlir_mod_ctx
-from aie.helpers.dialects.ext.scf import _for as core_range
+from aie.helpers.dialects.scf import _for as core_range
 import aie.dialects.aie as aie
 
 from utils import connect_dma, generate_tile_map, lock_acquire, lock_release, mlir_context
@@ -17,12 +17,12 @@ def dma_program(block, channels):
     for direction, channel, entries in channels:
         count = len(entries)
         with block[index]:
-            aie.dma_start(channel_dir=direction, channel_index=channel,
+            aie.dma_start(channel_dir=direction, channel=channel,
                           dest=block[index + 1], chain=block[index + 1 + count])
         for i, (buf, acquire, release, offset, length) in enumerate(entries):
             with block[index + 1 + i]:
                 lock_acquire(acquire, 1)
-                aie.dma_bd(buf, offset=offset, len=length)
+                aie.dma_bd(buf, offset=offset, transfer_len=length)
                 lock_release(release, 1)
                 aie.next_bd(block[index + 1 + (i + 1) % count])
         index += 1 + count
@@ -43,14 +43,19 @@ Y_WORDS = 8 * 32
 
 def projection_tile(tile, ctx):
     ct, row, col = tile.tile, tile.row, tile.col
-    shape = aie.buffer(ct, ctx.rtp, name=f"RTP_PROJ_SHAPE_{row}_{col}", address=0xF000, use_write_rtp=True)
+    # The old fork read this address as a hint and placed the buffer 64 bytes higher,
+    # at 61504. Upstream mlir-aie honours an explicit address EXACTLY, so ask for the
+    # address the buffer has to END UP at. 61504 is what rtp_expected/verify_LFM3_1_7B.txt
+    # records and what the engine writes: FLM_DLL/detail/lfm3_npu/verify/lfm3_verify.cpp:38
+    # constexpr uint32_t kProjectionShape = 61504, written at :285-286 on all 32 cores.
+    shape = aie.buffer(ct, ctx.rtp, name=f"RTP_PROJ_SHAPE_{row}_{col}", address=61504, use_write_rtp=True)
     x = [aie.buffer(ct, ctx.x, name=f"px_{row}_{col}_{i}") for i in range(2)]
     w = [aie.buffer(ct, ctx.w, name=f"pw_{row}_{col}_{i}") for i in range(2)]
     y = [aie.buffer(ct, ctx.y, name=f"py_{row}_{col}_{i}") for i in range(2)]
     xp, xc, wp, wc, yp, yc = [aie.lock(ct, lock_id=i, init=2 if i in (0, 2, 4) else 0) for i in range(6)]
     aie.lock(ct, lock_id=6, init=0)
 
-    @aie.core(ct, link_with="proj_l8.o", stack_size=4096)
+    @aie.core(ct, stack_size=4096)
     def core():
         for _ in core_range(0xFFFFFFFF):
             ctx.proj_l8(*y, *w, *x, shape)
@@ -103,7 +108,8 @@ def main():
             rtp = ctx.data_ty("rtp", (16,), np.dtype[np.int32])
             ctx.data_ty("weight_quad", (4 * W_WORDS,), dtype)
             ctx.data_ty("output_quad", (4 * Y_WORDS,), dtype)
-            ctx.func("proj_l8", [y, y, w, w, x, x, rtp])
+            # Upstream mlir-aie names the object file on the external_func, not the core.
+            ctx.func("proj_l8", [y, y, w, w, x, x, rtp], link_with = "proj_l8.o")
             # All 32 compute tiles (8 cols x 4 rows) run native BF16 mmul without weight repacking.
             for col in range(8):
                 column_memtile(mt[col], ctx)
