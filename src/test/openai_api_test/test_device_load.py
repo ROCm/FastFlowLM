@@ -24,7 +24,7 @@ def get(api, path):
         return json.load(r)
 
 
-@case
+@case(tier="variant", scope="once", sensitive=("os",), guards="#1152, #1160")
 def device_load_snapshot(api: Api) -> None:
     data = get(api, '/v1/flm/devices')
     expect(set(data) == {'server', 'devices', 'sampled_at', 'system_memory_available_bytes'}, str(data))
@@ -48,7 +48,7 @@ def device_load_snapshot(api: Api) -> None:
            and type(s['queued_requests']) is int and s['queued_requests'] >= 0, str(s))
 
 
-@case
+@case(tier="full", scope="once", sensitive=("os",), guards="#1160")
 def activity_belongs_to_the_serving_process(api: Api) -> None:
     kind = os.environ.get('FLM_TEST_DEVICE_LOAD')
     if not kind:
@@ -58,21 +58,29 @@ def activity_belongs_to_the_serving_process(api: Api) -> None:
     get(api, path)  # prime the rate counter
     body = api.body(user('List 200 distinct picnic ideas in a numbered list, with details.'), max_tokens=320)
     measured = False
+    # (accelerator_busy, own_utilization_percent, utilization_percent) per
+    # sample, so a failure on the nightly shows what the counters reported.
+    samples = []
     with ThreadPoolExecutor(max_workers=1) as pool:
         turn = pool.submit(api.post, body)
         while not turn.done():
             data = get(api, path)
             row = next(d for d in data['devices'] if d['device'] == kind)
             own, total = row['own_utilization_percent'], row['utilization_percent']
+            samples.append((data['server']['accelerator_busy'], own, total))
             if data['server']['accelerator_busy'] and own is not None and total is not None and 50 < own <= total:
                 measured = True
                 break
             time.sleep(.1)
         expect(turn.result().status == 200, 'generation must complete')
-    expect(measured, f'never observed this process using the {kind} under load')
+    busy = [(own, total) for b, own, total in samples if b]
+    expect(measured, f'never observed this process using the {kind} under load (more than 50% own '
+                     f'utilization, at most the total, while accelerator_busy): {len(samples)} samples, '
+                     f'{len(busy)} busy; own/total % while busy, last 10: {busy[-10:]}; max own '
+                     f'{max((o for o, _ in busy if o is not None), default=None)}')
 
 
-@case
+@case(tier="core", scope="once")
 def legacy_npu_status_remains_available(api: Api) -> None:
     s = get(api, '/api/npu/status')
     expect(type(s['npu_available']) is bool and type(s['active_requests']) is int

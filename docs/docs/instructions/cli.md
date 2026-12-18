@@ -90,11 +90,42 @@ flm pull llama3.2:3b --force
 > 🔒 Downloads verify the server's TLS certificate. On Windows the system certificate store is used, so behind a corporate proxy that
 > inspects HTTPS, install the proxy's root certificate in Windows and downloads work as usual. If that is not possible,
 > `FLM_INSECURE_DOWNLOAD=1` turns verification off (insecure: anyone on the network path can see and alter the traffic;
-> model files are still checked against their SHA-256 hashes). A Hugging Face token is never sent without verification.
+> model files are still checked against their SHA-256 hashes). A Hugging Face token is never sent without verification,
+> and `flm list --check-updates` / `flm pull --update` always verify when they read a repo's file list and hashes.
 
 > 📦 Some tags are built on another one: `nemotron3.5-bolt-dflash:e4b` adds a small draft package to the `nemotron3.5-bolt:e4b` weights.
 > `flm pull` downloads the base package first (from the same source, `--modelscope` included), `flm list` marks such a tag
 > "(requires ...)", and it is ready only when both packages are.
+
+#### ⬆️ Update an `-oga-hipep` Model
+
+Each `-oga-hipep` model is a Hugging Face repo that can get newer files between FastFlowLM releases. A plain `flm pull`
+installs the revision this FastFlowLM was released with, and `flm run` / `flm serve` never change an installed model.
+To move an installed model to the newest files of its repo:
+
+```shell
+flm pull qwen3.5-oga-hipep:9b --update
+```
+
+- Only the files that differ are downloaded (`--force` downloads all of them). A file of the repo that FastFlowLM
+  does not install is fetched only when it is new in the repo. It needs free disk space for the files it downloads.
+- The files are verified in a `.flm-update` folder inside the model folder and replace the installed ones once all of
+  them are there, so an interrupted download leaves the model as it was and the same command resumes it. If a file
+  then cannot be replaced (a running `flm` has the model open), the files already replaced are put back: the model is
+  the revision it was, not a mix of two. The downloaded files stay in `.flm-update` for the next run; deleting that
+  folder gives the update up. Only when the error says that files could not be put back does `.flm-update` also
+  hold installed files: then keep it, stop the running `flm` and run the command again.
+- Newer files are used only if this FastFlowLM can run them: when the repo has a `runtime_compatibility.json`, its
+  hip-ep `min_version` must not be above the hip-ep version this FastFlowLM runs. Otherwise the model counts as up to date.
+  That version is the one of the hip-ep FastFlowLM installs by itself (`hipep` in `flm list --check-updates --json`),
+  also when a package you unzipped yourself, or the one `HIPEP_PKG_ROOT` names, is the one in use.
+- The installed revision is recorded in `.flm-model-revision.json` in the model folder; later pulls and checks verify
+  the files against it, and `flm pull <model_tag> --force` downloads that revision again. A FastFlowLM release that
+  names another revision of the repo is followed by the next `flm pull`. To go back to the revision this FastFlowLM
+  was released with, run `flm remove <model_tag>` and then `flm pull <model_tag>`.
+- The file list and hashes of a revision are read from Hugging Face with TLS verification on, also under
+  `FLM_INSECURE_DOWNLOAD=1`: where the certificate cannot be verified the model is "not checked" and is not updated.
+- Stop any `flm run` / `flm serve` that uses the model first. `flm list --check-updates` shows whether there is an update.
 
 #### 📁 Default Model Storage Location
 
@@ -174,6 +205,25 @@ flm list --filter installed --quiet
 flm list --filter not-installed --quiet
 ```
 
+Check installed `-oga-hipep` models for newer files on Hugging Face (asks Hugging Face, downloads nothing):
+
+```shell
+# Every installed -oga-hipep model
+flm list --check-updates
+
+# One model
+flm list --check-updates qwen3.5-oga-hipep:9b
+```
+
+| Icon | Meaning |
+|------|---------|
+| ✅ | Up to date: the repo has nothing newer, or its newer files need a newer hip-ep than this FastFlowLM runs (the line says so) |
+| ⬆️ | Update available: run `flm pull <model_tag> --update` |
+| ❔ | Not checked: Hugging Face could not be reached, or the repo needs a token |
+
+With `--json` each model has an `update` object (`status`: `up_to_date`, `update_available` or `unknown`, plus the
+installed and remote revisions and the changed, added and removed files).
+
 ---
 
 ### ❌ Remove a Downloaded Model
@@ -221,14 +271,14 @@ Then send requests naming the NPU or GPU model (for example `qwen3.5:4b` and `qw
 
 ### 🧭 Automatic Model Routing (`--auto-model`, `--auto-models`) (Experimental)
 
-Opt into automatic per-request model routing on `POST /v1/chat/completions` (`model: "auto"`) and enable the side-effect-free `POST /v1/route` preview endpoint:
+Opt into capability-based automatic model routing on `POST /v1/chat/completions` (`model: "auto"`) and enable the side-effect-free `POST /v1/route` preview endpoint:
 
 ```shell
 flm serve qwen3.5:4b --max-loaded-models 2 --decision d3:mini --auto-model
 flm serve qwen3.5:4b --max-loaded-models 2 --decision d3:mini --auto-model --auto-models "qwen3.5:4b,qwen3.5-oga-hipep:9b"
 ```
 
-Both flags are serve-only, and `--auto-models` requires `--auto-model`. See [Automatic Model Routing](server/auto_model_routing.md) for capability filtering, `d3` classification, busy-device bypass, and response headers.
+Both flags are serve-only, and `--auto-models` requires `--auto-model`. Cooperating multi-turn clients should reuse the canonical `model` tag returned on turn one. See [Automatic Model Routing](server/auto_model_routing.md) for capability tiers, `d3` classification, equal-tier load tie-breaking, and response headers.
 
 ---
 
@@ -338,14 +388,15 @@ flm pull qwen3.5-oga-hipep:9b
 flm run  qwen3.5-oga-hipep:9b
 ```
 
-- **Build it in.** The standard Windows release ZIP and MSI include this backend. Source builds must configure FLM with `-DFLM_ENABLE_OGA_HIPEP=ON` on an XRT build (`FLM_USE_HRX=OFF`), on Windows or Linux. It is unsupported on HRX builds. Without it, `flm list` does not offer these models.
-- **Runtime discovery and install.** `flm run` and `flm serve` start an OGA-HIPEP model by looking for a usable package under the default locations, newest version first. On Windows those are `%LOCALAPPDATA%\hip-ep\<version>` and `%ProgramFiles%\hip-ep\<version>`; on Linux it is `$XDG_DATA_HOME/hip-ep/<version>` (default `~/.local/share/hip-ep/<version>`). FLM prefers hip-ep 0.5.4 or later and requires onnxruntime-genai 0.19 or later. When no preferred package qualifies and `HIPEP_PKG_ROOT` is unset, FLM downloads the pinned zip from the `hip-ep` v0.5.5 release, verifies its built-in SHA-256, and installs it: on Windows `amdgpu-0.5.5.zip` (about 148 MiB, 352 MiB unpacked) under `%LOCALAPPDATA%\hip-ep\flm-0.5.5`; on Linux `hipep_0.5.5_linux.zip` (about 527 MiB, 1.4 GiB unpacked) under `$XDG_DATA_HOME/hip-ep/flm-0.5.5`. The `hipgpu.dll` of v0.5.5 states version 0.5.4.0, as that of v0.5.4 does, so FLM cannot tell the two apart: a machine that already has hip-ep 0.5.4 keeps using it and downloads nothing. A Linux package states no version at all, so FLM uses a package it finds in the default location as it is. v0.5.5 adds the MatMul and GEMM changes that the MiniCPM-V batch path uses; to move a 0.5.4 that FLM installed to 0.5.5, run `flm uninstall hipep`, and the next `run` or `serve` of an oga-hipep model installs 0.5.5. If the download fails on Windows, models compatible with hip-ep 0.5.3 can use an installed 0.5.3 package. A model package can declare a minimum in `runtime_compatibility.json` under `runtimes.hip-ep.min_version`. FLM applies it to automatically selected packages and to `HIPEP_PKG_ROOT`. A fallback must meet the model's minimum. Qwen4 requires `0.5.4` or later. If the current FLM process loaded 0.5.3, restart it to use 0.5.4. FLM registers the selected provider library (`hipgpu.dll` on Windows, `libamdgpu-ep.so` on Linux) with onnxruntime-genai as the `AMDGPUExecutionProvider`, once per process. `flm pull`, `flm list`, help output, and non-OGA models do not trigger this install path.
+- **Build it in.** The standard Windows release ZIP and MSI, and the Linux XRT `.deb` packages, include this backend. Source builds must configure FLM with `-DFLM_ENABLE_OGA_HIPEP=ON` on an XRT build (`FLM_USE_HRX=OFF`), on Windows or Linux. It is unsupported on HRX builds. Without it, `flm list` does not offer these models.
+- **Runtime discovery and install.** `flm run` and `flm serve` start an OGA-HIPEP model by looking for a usable package under the default locations, newest version first. On Windows those are `%LOCALAPPDATA%\hip-ep\<version>` and `%ProgramFiles%\hip-ep\<version>`; on Linux it is `$XDG_DATA_HOME/hip-ep/<version>` (default `~/.local/share/hip-ep/<version>`). FLM prefers hip-ep 0.5.4 or later and requires onnxruntime-genai 0.19 or later. When no preferred package qualifies and `HIPEP_PKG_ROOT` is unset, FLM downloads the pinned zip from the `hip-ep` release, verifies its built-in SHA-256, and installs it: on Windows `amdgpu-0.5.5.zip` from the v0.5.5 release (about 148 MiB, 352 MiB unpacked) under `%LOCALAPPDATA%\hip-ep\flm-0.5.5`; on Linux `hipep_0.5.6_linux.zip` from the v0.5.6 release (about 973 MiB, 2.1 GiB unpacked) under `$XDG_DATA_HOME/hip-ep/flm-0.5.6`. The `hipgpu.dll` of v0.5.5 states version 0.5.4.0, as that of v0.5.4 does, so FLM cannot tell the two apart: a machine that already has hip-ep 0.5.4 keeps using it and downloads nothing. A Linux package states no version at all, so FLM uses a package it finds in the default location as it is; to move a Linux `flm-0.5.5` that FLM installed to `flm-0.5.6`, run `flm uninstall hipep`, and the next `run` or `serve` of an oga-hipep model installs 0.5.6. v0.5.5 adds the MatMul and GEMM changes that the MiniCPM-V batch path uses; to move a 0.5.4 that FLM installed to 0.5.5, run `flm uninstall hipep`, and the next `run` or `serve` of an oga-hipep model installs 0.5.5. If the download fails on Windows, models compatible with hip-ep 0.5.3 can use an installed 0.5.3 package. A model package can declare a minimum in `runtime_compatibility.json` under `runtimes.hip-ep.min_version`. FLM applies it to automatically selected packages and to `HIPEP_PKG_ROOT`. A fallback must meet the model's minimum. Qwen4 requires `0.5.4` or later. If the current FLM process loaded 0.5.3, restart it to use 0.5.4. FLM registers the selected provider library (`hipgpu.dll` on Windows, `libamdgpu-ep.so` on Linux) with onnxruntime-genai as the `AMDGPUExecutionProvider`, once per process. `flm pull`, `flm list`, help output, and non-OGA models do not trigger this install path.
 - **Profile paths.** Non-ASCII profile paths work when Windows provides a usable short-path alias, which both the shared downloader and the provider registration need. If short names are disabled, FLM reports the limitation; use `HIPEP_PKG_ROOT` with a package extracted under an ASCII path.
 - **Manual and offline use.** You can still unzip a package yourself. On Windows, put it in a folder under `%LOCALAPPDATA%\hip-ep` or `%ProgramFiles%\hip-ep`; the folder must hold `onnxruntime-genai.dll` (0.19 or later), `onnxruntime.dll` and `hipgpu.dll`, at its root or in a `bin` directory. On Linux, put it under `$XDG_DATA_HOME/hip-ep` (default `~/.local/share/hip-ep`); the folder must hold `libonnxruntime-genai.so` (0.19 or later), `libonnxruntime.so.1` and `libamdgpu-ep.so`, in a `lib` or `bin` directory. `amdgpu-0.5.5.zip` already holds them in an `amdgpu-b162142` folder, so extract it to `%LOCALAPPDATA%\hip-ep` itself: Windows' Extract All suggests a destination named after the zip, which nests that folder one level too deep. The version may sit anywhere in the folder name, such as `amdgpu-0.5.5` or `hip-ep-0.5.5`; a folder without one, such as `amdgpu`, is tried after the versioned ones. Or set `HIPEP_PKG_ROOT` to the package root. When `HIPEP_PKG_ROOT` is set it is the only location used, and a package it points to that is rejected is an error, not a fallback to the default locations or to an automatic download.
-- **Uninstall.** `flm uninstall hipep` removes what the automatic install added. On Windows that is `%LOCALAPPDATA%\hip-ep\flm-<version>` and the installer's files, including the cached zip, under `%LOCALAPPDATA%\hip-ep-install`. On Linux that is `$XDG_DATA_HOME/hip-ep/flm-<version>` and the installer's files, including the cached zip, under `$XDG_DATA_HOME/hip-ep-install`. A package you unzipped yourself, any package under `%ProgramFiles%` on Windows, the package `HIPEP_PKG_ROOT` names, and every model stay; `flm remove <model_tag>` removes a model. While a running `flm` has the runtime loaded for an oga-hipep model, the command removes nothing and says so: stop that process first. The next `run` or `serve` of an oga-hipep model installs hip-ep again when it finds no other package.
+- **Uninstall.** `flm uninstall hipep` removes what the automatic install added. On Windows that is `%LOCALAPPDATA%\hip-ep\flm-<version>` and the installer's files, including the cached zip, under `%LOCALAPPDATA%\hip-ep-install`. On Linux that is `$XDG_DATA_HOME/hip-ep/flm-<version>` and the installer's files under `$XDG_DATA_HOME/hip-ep-install` (the Linux installer deletes the zip once the package is installed). A package you unzipped yourself, any package under `%ProgramFiles%` on Windows, the package `HIPEP_PKG_ROOT` names, and every model stay; `flm remove <model_tag>` removes a model. While a running `flm` has the runtime loaded for an oga-hipep model, the command removes nothing and says so: stop that process first. The next `run` or `serve` of an oga-hipep model installs hip-ep again when it finds no other package.
+- **Linux models.** On Linux, the GPU models tested with hip-ep v0.5.6 (on Strix Halo, gfx1151) are: `minicpm-v-4.7-oga-hipep:1b`, `gemma3-oga-hipep:4b`, `gemma4-it-oga-hipep:12b` and `:26b-a4b`, `qwen3.5-oga-hipep:9b` and `:35b-a3b`, `qwen2.5-it-oga-hipep:14b`, `qwen2.5-coder-it-oga-hipep:14b`, `qwen3.6-oga-hipep:27b` and `:35b-a3b`, `qwen3.8-oga-hipep:27b`, `nemotron3.5-lightning-oga-hipep:30b-a3b`, `qwen4-oga-hipep:35b-a3b` and `step3.5-flash-oga-hipep:196b-a11b`. The automatic install needs glibc 2.43 (Ubuntu 26.04 or later); on an older system, set `HIPEP_PKG_ROOT` to a package built for that host. The Radeon 890M (gfx1150) has not been tested on hardware.
 - **Models.** `qwen3.5-oga-hipep` (`9b`, `35b-a3b`, `122b-a10b`), `qwen3.6-oga-hipep` (`27b`, `35b-a3b`), `qwen3.8-oga-hipep:27b`, `qwen3.8-flash-next-oga-hipep:125b-a6b`, `gemma3-oga-hipep:4b`, `gemma4-it-oga-hipep` (`12b`, `26b-a4b`) and `minicpm-v-4.7-oga-hipep:1b` take images as well as text. `gemma3-oga-hipep:4b` sizes its images with the package's own processor: each image becomes 896x896 and 256 image tokens, whatever `--img-pre-resize` says. `qwen2.5-it-oga-hipep:14b`, `qwen2.5-coder-it-oga-hipep:14b`, `gpt-oss-oga-hipep:120b`, `laguna2.1-oga-hipep` (`33b-a3b`, `118b-a8b`), `nemotron3.5-lightning-oga-hipep:30b-a3b` and `step3.5-flash-oga-hipep:196b-a11b` take text only, so a request with an image gets HTTP 400. `step3.5-flash-oga-hipep:196b-a11b` always reasons before it answers; its chat template has no switch to turn that off. `qwen2.5-coder-it-oga-hipep:14b` is not shown a request's tools, so a forced tool call (`tool_choice` `required` or a named function) gets HTTP 400; `auto` and `none` work. The `gemma4-it-oga-hipep:12b` package ships an audio model, but FLM does not run it: audio sent to Gemma 4 gets HTTP 400. The packages are 3 to 124 GB each.
 - **Images.** Each image is resized on its own, as on the NPU: to at most the height `--img-pre-resize` sets (720 by default), within the package's pixel limit (`gemma3-oga-hipep:4b` and Gemma 4 are the exceptions: the package's own processor sizes their images; Gemma 3 makes every image 896x896 and 256 tokens, Gemma 4 at most 280 tokens). Another image in the prompt does not make it smaller, so an image keeps its size and its tokens for the rest of the conversation: a 1280x720 screenshot is 882 tokens. The time of the images adds up. On a Radeon 8060S with `qwen3.5-oga-hipep:9b`, the first token of a prompt with 1280x720 screenshots comes after about 5 s for 3 of them, 8 s for 4, 10 s for 6 and 14 s for 8, and a conversation pays that again each time it gets a new image (see "Conversation state"). One large image costs more than the same pixels in several small ones: a 2880x2880 image at `--img-pre-resize 0` (original size) takes about 40 s, and a 4096x4096 image, or a 23300x720 panorama at the default setting, about 2 minutes. Images count toward the context length as text does, so the default 32768 tokens hold at most 37 such screenshots, and a prompt past the context length gets HTTP 400.
-- **No NPU required for OGA models.** Use a build with `oga-hipep` enabled and a compatible AMD GPU (Windows or Linux). On Linux the hip-ep package does not ship a ROCm runtime: install the distribution's HIP and hipBLASLt (Ubuntu 26.04: `libamdhip64-7` and `libhipblaslt1`) so `libhipblaslt.so.1` is on the dynamic linker path. `flm list` shows the GPU packages without loading hip-ep. Starting an OGA model alone does not open the NPU or set its power mode. NPU sidecars still require an NPU. The server runs one generation request at a time. `/api/ps` identifies the loaded OGA chat model with `details.backend: "oga-hipep"` and `details.device: "gpu"`. `/v1/models` describes catalog defaults, not the running engine. It includes `backend` when the catalog identifies one, and `device` when its class is known. An embedding extension without a declared backend keeps its `owned_by` field but has neither label. Requesting an unavailable NPU model leaves the loaded GPU model and its conversation cache in place.
+- **No NPU required for OGA models.** Use a build with `oga-hipep` enabled and a compatible AMD GPU (Windows or Linux). On Linux the hip-ep package does not ship a ROCm runtime: install the distribution's HIP and hipBLASLt (Ubuntu 26.04: `libamdhip64-7` and `libhipblaslt1`) so `libhipblaslt.so.1` is on the dynamic linker path. The XRT `.deb` recommends these two packages, so apt installs them with FLM where the distribution has them. The libraries of the hip-ep Linux package need glibc 2.43 and the libstdc++ of GCC 15 or newer, which Ubuntu 26.04 has. On older releases, such as Ubuntu 24.04 and 25.10 or Debian 13, `flm list` shows the oga-hipep models, but the first request to one is refused before anything is downloaded: the error names the host glibc and the glibc the package needs. Set `HIPEP_PKG_ROOT` to a hip-ep package built for that host to use these models there. `flm list` shows the GPU packages without loading hip-ep. Starting an OGA model alone does not open the NPU or set its power mode. NPU sidecars still require an NPU. The server runs one generation request at a time. `/api/ps` identifies the loaded OGA chat model with `details.backend: "oga-hipep"` and `details.device: "gpu"`. `/v1/models` describes catalog defaults, not the running engine. It includes `backend` when the catalog identifies one, and `device` when its class is known. An embedding extension without a declared backend keeps its `owned_by` field but has neither label. Requesting an unavailable NPU model leaves the loaded GPU model and its conversation cache in place.
 - **Conversation state.** FLM keeps up to four conversations on the GPU, one OGA generator each, so that two chats, or an agent and its sub-agent, that take turns do not replay each other's history. A request goes to the generator holding the longest part of its prompt; with none, a new generator replays the whole prompt, in place of the least recently used one once all are in use. Exact token prefixes continue a generator, so a request does not run its tokens twice. For Qwen3.5, Qwen3.6, Qwen3.8 and gpt-oss, FLM also keeps a checkpoint at the end of each prompt, as on the NPU: a follow-up turn whose prompt starts with the previous prompt rewinds the generator to that checkpoint and runs only the rest, even when the chat template leaves the reasoning of earlier replies out, and the same prompt sent again (a retry, "regenerate") runs no prompt token at all. Step 3.5 Flash keeps its checkpoint at the reply header instead: its template opens `<think>` there, and a later turn renders that reply without it, so a follow-up rewinds to the header and a retry runs only that `<think>` opening. onnxruntime-genai 0.19 cannot rewind the Gemma 4 packages, so with thinking on a Gemma 4 follow-up replays the conversation; FLM warns at the first refused rewind and does not try again. Any other history, an edited earlier message, and every new or changed image replay the whole conversation (OGA takes images only when it starts a generator), as does every Gemma 4 request that carries an image, changed or not; `usage.prompt_tokens_details.cached_tokens` counts the tokens that were not run again.
 - **How many conversations.** `--prefix-slots N` sets how many generators to keep (default `4`, at most `32`; `0` keeps one, as before). Each holds the KV cache of the full context length: for `qwen3.5-oga-hipep:9b`, about 1.1 GiB at the default 32768 tokens and 4.1 GiB at 131072. The generators beyond the first must fit in `--prefix-cache-mb` (default `4096` MiB), so at a long `--ctx-len` FLM keeps fewer; the load log says how many (`OGA generators: up to N conversation(s) kept`). A new generator is made for each prompt that no kept one holds, and it stays until a later one replaces it, so after a few chats, edited messages or Gemma 4 thinking turns all of them hold their memory. On a machine with 32 GB or less, `--prefix-slots 2` or `--prefix-cache-mb 2048` leaves more for other programs.
 
@@ -536,6 +587,9 @@ flm serve qwen3.5:4b --prefix-cache-mb 8192 --prefix-slots 16
 | `--prefix-cache-mb N` | `4096` | Most host memory (MiB) the saved prompts may use; a limit, not a reservation |
 | `--prefix-slots N` | `8` (at most `32`) | How many saved prompts to keep; `0` turns the prefix cache off |
 | `--prefix-min-gain N` | `128` | A new prompt is saved only if it is at least `N` tokens longer than a saved prompt that already covers it. Larger: fewer saves and evictions, but up to `N` more tokens re-read on a resume. `0`: save every prompt. See [Tuning `--prefix-min-gain`](https://fastflowlm.com/docs/instructions/server/prefix_cache/#tuning---prefix-min-gain) |
+| `--prefix-min-boundary N` | `512` | The system prompt and tools are saved as a shared start, which every request that begins with them resumes from, only when at least `N` tokens long. `0`: any length. Requests that share a long text should carry it in the system message. See [Single requests that share a long text](https://fastflowlm.com/docs/instructions/server/prefix_cache/#single-requests-that-share-a-long-text) |
+| `--kv-spill-dir PATH` | off | When the server unloads a model to load another one, write its saved prompts to this folder and read them back when the model is loaded again. Files are kept only while the server runs. See [Switching models](https://fastflowlm.com/docs/instructions/server/prefix_cache/#switching-models---kv-spill-dir) |
+| `--kv-spill-max-gb N` | `8` | Most disk space (GB) the files in `--kv-spill-dir` may take; the oldest are deleted first |
 
 `flm run` (CLI mode) does not use it. On `-oga-hipep` models the same two options set how many conversations stay on the GPU (see [oga-hipep](#oga-hipep-oga-models-on-the-gpu), "How many conversations"). See [Prefix Cache (Prompt Reuse)](https://fastflowlm.com/docs/instructions/server/prefix_cache/) for memory per model, how to check that it works, and its limits.
 
@@ -592,14 +646,20 @@ See the ASR guide [here](https://fastflowlm.com/docs/models/whisper/)
 ### 🧭 Decision Model (System One)
 
 `--decision <tag>` loads a decision model (`d3:lite`) next to the chat model, or alone, and serves `POST /v1/systemone`
-(text and images, up to 32,768 input tokens per question; FastFlowLM 1.0.11 or later). `d1-omni:2b` also reads audio
-clips and spoken questions (32,768 input tokens per question set; FastFlowLM 1.0.16 or later).
+(text and images, up to 32,768 input tokens per question; FastFlowLM 1.0.11 or later). `d1:2b` reads text and pictures
+(FastFlowLM 1.0.17 or later), `d1-omni:2b` also audio clips and spoken questions (FastFlowLM 1.0.16 or later); both take
+32,768 input tokens per question set. `d1-omni:600m` is the small one (yes / no, choice and score questions about text,
+pictures or one audio clip, 16,384 positions per question; FastFlowLM 1.0.17 or later), `d1:3b` the largest (yes / no,
+choice and score questions about text and pictures, 32,768 input tokens per question set; FastFlowLM 1.0.17 or later).
 Decision models run in **Server Mode only** (`flm run d3:lite` prints how to serve it).
 
 ```shell
 flm serve --decision d3:lite                 # decision model only
 flm serve qwen3.5:4b --decision d3:lite      # next to a chat model
+flm serve --decision d1:2b                   # d1: text and pictures
 flm serve --decision d1-omni:2b              # text, pictures and audio
+flm serve --decision d1-omni:600m            # small: text, pictures or one audio clip
+flm serve --decision d1:3b                   # largest: text and pictures (yes / no, choice, score)
 ```
 
 See the d3 guide [here](https://fastflowlm.com/docs/models/d3/) and the d1 guide [here](https://fastflowlm.com/docs/models/d1/)

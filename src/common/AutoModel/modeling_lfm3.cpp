@@ -61,13 +61,13 @@ bool LFM3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
     if (!input.messages.empty()) { // already formatted messages, usually from the REST API
         templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
-    else { // a plain text prompt, usually from the CLI
+    else if (!meta_info.text_completion) { // a plain text prompt, usually from the CLI
         nlohmann::ordered_json messages;
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 
     // Prefix slots. The generation prompt ("<|im_start|>assistant\n<think>" or "...<think></think>") is how the next turn
@@ -104,7 +104,9 @@ std::string LFM3::_speculative_generate(lfm3_npu& engine, chat_meta_info_t& meta
         return token;
     };
     return this->_shared_generate(meta_info, length_limit, os, std::move(is_cancelled), [&](int anchor, int budget) {
-        if (!greedy || penalties || meta_info.constraint || this->_eos_masked(meta_info, 0))
+        // thinking off (reasoning_closed) needs the sampler too: it keeps <think> out
+        if (!greedy || penalties || meta_info.constraint || this->_eos_masked(meta_info, 0) ||
+            meta_info.reasoning_closed)
             return engine.speculate(anchor, budget, stops, sample);
         auto tokens = engine.speculate(anchor, budget, stops);
         if (!tokens.empty()) {

@@ -16,17 +16,29 @@ applied on the core.
 * `host/pack_bfp16.hpp`: the bf16 -> bfp16 block encoder (round to nearest even on the mantissas).
 * `host/host.cpp`: the test (`run.exe`), random operands against an fp32 product of the packed operands.
 * `check_memtile_bds.py`: build-time check that the design leaves the memtile descriptors, locks and start queues the host
-  programs free.
+  programs free (weights; y out in the `GLU=1` build).
 
 ## Constraints
 
 * `K % 128 == 0`, `N % 1024 == 0` (pad), `M` any (padded to 256-row rounds, at most 31 rounds per call).
 * `K > 3072` (or `--stream 1`): `K % 512 == 0` and `K / 128 x rounds <= 256` per call; an engine splits larger `M` over calls.
-* `act` 0 = none, 1 = GELU. Peano only.
+* `act` 0 = none, 1 = GELU, 2 = SwiGLU (below, `GLU=1` build only). Peano only.
+
+## SwiGLU (`act` 2)
+
+Built with `make ... GLU=1` (kernel `GEMM_GLU`, design `--glu`): that build also leaves the y output (memtile MM2S2) to the
+host sequence, which writes bf16 row blocks or the bfp16 chunks per call (`call_t::host_y_out`, required by `act` 2). The
+default build, the `audio_gemm.xclbin` of other models, keeps the y output in the design and has no `act` 2.
+
+For an FFN `down(silu(gate(x)) * up(x))`: the weights interleave the two projections per 128 columns (64 gate columns,
+then the up columns of the same 64 hidden channels), so each core pair holds both halves of its channels. The core
+writes `silu(gate) * up` as `bfp16ebs8`, already in the X layout of the next product (`K` = `N / 2`), and that product
+reads it without a host step. `call_t::ldx` is that X's 16-row block pitch in words; `y_elems / 2` is its word offset.
 
 ## Weight modes
 
-The memtile weight path is not in the design: every call writes its descriptors, locks and start queues.
+The memtile weight path (and in the `GLU=1` build the y output) is not in the design: every call writes its descriptors,
+locks and start queues.
 
 | mode | when | weights from DDR | starts computing |
 |---|---|---|---|
@@ -60,6 +72,7 @@ about 25 TFLOPS. Small calls pay about 100 us of weight latency before the first
 ```
 make kernel && make bitstream && make host PEANO_INSTALL_DIR=<pinned Peano>
 ./run.exe --M 1024 --K 1024 --N 4096 --iters 20 [--act 1] [--stream 1] [--hybrid 0]
+make clean_all && make kernel bitstream GLU=1 && ./run.exe --glu 1 --act 2 ...   # act 2
 ```
 
 A call that does not finish in 10 s writes `~/.npu_suspect` and holds the hardware context 90 s so the driver can recover.

@@ -1,0 +1,83 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: Dev-kit engines (assemble shards)
+description: >
+  Merges the shards of a dev-kit engine build that devkit_engine_shards.py
+  split (devkit-engine-shard-<key>-<n>, from this run) into
+  devkit-libs-<key>, the artifact a single build job uploads: the same flat
+  set of libraries (lib*.so on Linux; *.dll and *.lib on Windows). Checks
+  that every shard holds exactly the libraries of the priority units and of
+  its engines, and, for Linux, runs devkit-build-lib-check on the merged
+  set. Needs the repository checked out first (.github, flm-dev-kit/FLM_DLL,
+  and src/lib/<runtime> for a Linux build of some engines), on a Linux
+  runner with python3 and binutils; only contents: read.
+
+inputs:
+  key:
+    description: lin-xrt, lin-hrx, win-xrt or win-hrx.
+    required: true
+  engines:
+    description: >
+      The build's engines input (comma-separated detail/ names, "all" or
+      "smoke"): anything but "all" is some engines, and the Linux check
+      reads the others from src/lib/<runtime>.
+    required: false
+    default: all
+  plan:
+    description: The plan devkit_engine_shards.py made (its plan output, JSON).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check inputs
+      shell: bash
+      env:
+        KEY: ${{ inputs.key }}
+      run: |
+        case "${KEY}" in
+          lin-xrt|lin-hrx|win-xrt|win-hrx) ;;
+          *)
+            echo "::error::key must be lin-xrt, lin-hrx, win-xrt or win-hrx, not '${KEY}'."
+            exit 1
+            ;;
+        esac
+
+    # This run's shards only (download-artifact reads the current run unless
+    # given another): one folder per shard.
+    - name: Download the shards
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: devkit-engine-shard-${{ inputs.key }}-*
+        path: ${{ runner.temp }}/devkit-engine-shards
+
+    - name: Assemble the libraries
+      shell: bash
+      env:
+        KEY: ${{ inputs.key }}
+        PLAN: ${{ inputs.plan }}
+      run: |
+        set -euo pipefail
+        out="${RUNNER_TEMP}/devkit-libs-${KEY}"
+        rm -rf "${out}"
+        python3 .github/script/ci/devkit_engine_shards.py assemble --key "${KEY}" --plan "${PLAN}" \
+          --dir "${RUNNER_TEMP}/devkit-engine-shards" --out "${out}"
+
+    - name: Check the libraries
+      if: startsWith(inputs.key, 'lin-')
+      uses: ./.github/actions/devkit-build-lib-check
+      with:
+        runtime: ${{ inputs.key == 'lin-hrx' && 'hrx' || 'xrt' }}
+        engines: ${{ inputs.engines || 'all' }}
+        dir: ${{ runner.temp }}/devkit-libs-${{ inputs.key }}
+
+    # What a single build job uploads, under the same name, layout and
+    # retention: devkit-stage, devkit-bench and devkit_swap.py read it.
+    - name: Upload libraries
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: devkit-libs-${{ inputs.key }}
+        path: ${{ runner.temp }}/devkit-libs-${{ inputs.key }}/
+        retention-days: 7
+        if-no-files-found: error

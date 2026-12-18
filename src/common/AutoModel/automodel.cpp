@@ -101,6 +101,11 @@ nlohmann::json AutoModel::_shared_setup_tokenizer(std::string model_path) {
     else {
         this->has_bos_token = true;
     }
+    // Older Gemma and Llama packages can omit add_bos_token. An explicit false wins.
+    const auto& bos = tokenizer_config["bos_token"];
+    const auto policy = tokenizer_config.find("add_bos_token");
+    add_completion_bos_ = has_bos_token && (policy != tokenizer_config.end() && policy->is_boolean()
+        ? policy->get<bool>() : bos == "<bos>" || bos == "<|begin_of_text|>");
     // load chat template
     //check if chat_template.jinja exists
     #ifdef _WIN32
@@ -489,7 +494,7 @@ void AutoModel::_prefix_cold_start(PrefixSlotCache& cache) {
 void AutoModel::_prefix_attach(void* engine, const flm_state_api* api, int image_token_id) {
     static const bool disabled = std::getenv("FLM_DISABLE_PREFIX_SLOTS") != nullptr;
     this->prefix_cache_.image_token_id = image_token_id;
-    this->prefix_cache_.configure(this->prefix_cache_mb_arg_, this->prefix_slots_arg_, this->prefix_min_gain_arg_);
+    this->prefix_cache_.configure(this->prefix_cache_mb_arg_, this->prefix_slots_arg_, this->prefix_min_gain_arg_, this->prefix_min_boundary_arg_);
     if (disabled || engine == nullptr || api == nullptr) {
         this->prefix_cache_.attach(nullptr, nullptr);
         return;
@@ -615,6 +620,37 @@ prompt_reuse_t AutoModel::_plan_reuse(const std::vector<int>& tokens, const std:
                             << plan.skipped_media[prompt_media_t::kAudio] << " cached audio clip(s) from payload");
     }
     return plan;
+}
+
+std::vector<int> AutoModel::_encode_prompt(const chat_meta_info_t& meta, const lm_uniform_input_t& input,
+                                           const std::string& rendered) {
+    if (!meta.text_completion) return tokenizer->encode(rendered);
+
+    auto tokens = encode_text(input.prompt);
+    if (tokens.empty()) {
+        throw ModelRequestError(400, false, "Text Completions prompt must encode to at least one token");
+    }
+
+    const auto contains_token = [&](int id) {
+        return id >= 0 && std::find(tokens.begin(), tokens.end(), id) != tokens.end();
+    };
+    bool media = contains_token(prefix_cache_.image_token_id);
+    if (tokenizer) {
+        for (const char* marker : {"<|image_pad|>", "<|video_pad|>", "<|audio_pad|>",
+                                   "<image_soft_token>", "<audio_soft_token>", "<|image|>", "<|audio|>",
+                                   "<start_of_image>", "<start_of_audio>", "<|video|>"}) {
+            media = media || contains_token(tokenizer->token_to_id(marker));
+        }
+    }
+    if (media) {
+        throw ModelRequestError(400, false, "Text Completions cannot include media placeholders");
+    }
+
+    if (add_completion_bos_ && bos_token_id >= 0 && tokens.front() != bos_token_id) {
+        tokens.insert(tokens.begin(), bos_token_id);
+    }
+    _shared_validate_capacity(tokens.size(), input.requested_max_new_tokens);
+    return tokens;
 }
 
 bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled, void* payload, int first_len_run, std::optional<int> requested_max_new_tokens, bool sample_next) {
@@ -815,19 +851,23 @@ const flm::chat::message_role_support& AutoModel::message_roles() {
             header_print("FLM", std::string("Chat template roles: developer ") +
                                 (this->message_roles_.renders_developer ? "rendered" : "sent as system") +
                                 ", later system " +
-                                (this->message_roles_.accepts_later_system ? "rendered in place" : "sent as a <system-reminder> user turn"));
+                                (this->message_roles_.accepts_later_system ? "rendered in place" : "sent as a <system-reminder> user turn") +
+                                ", consecutive user " +
+                                (this->message_roles_.accepts_consecutive_user ? "rendered as separate turns" : "merged"));
         }
     }
     return this->message_roles_;
 }
 
 std::string AutoModel::_render_chat_template(minja::chat_template_inputs& inputs, bool continue_final_message,
-                                             const minja::chat_template_options& options) {
+                                             const minja::chat_template_options& options,
+                                             void (*prepare_messages)(nlohmann::ordered_json&)) {
     const auto template_label = [&]() -> std::string {
         return this->current_model.empty() ? "chat template" : this->current_model + " chat template";
     };
     if (!continue_final_message) {
         inputs.add_generation_prompt = true;
+        if (prepare_messages) prepare_messages(inputs.messages);
         try {
             return this->chat_tmpl->apply(inputs, options);
         } catch (const minja::TemplateException& e) {
@@ -841,6 +881,7 @@ std::string AutoModel::_render_chat_template(minja::chat_template_inputs& inputs
     const auto render = [&](const nlohmann::ordered_json& messages, bool add_generation_prompt) {
         minja::chat_template_inputs chat = inputs;
         chat.messages = messages;
+        if (prepare_messages) prepare_messages(chat.messages);
         chat.add_generation_prompt = add_generation_prompt;
         return this->chat_tmpl->apply(chat, options);
     };
@@ -872,6 +913,12 @@ void AutoModel::_begin_turn(chat_meta_info_t& meta_info, const std::vector<int>&
             meta_info.prompt_tail += this->token_text(prompt_tokens[i]);
         }
     }
+    // thinking off: the template closed an empty block where the turn starts. A model
+    // that opens another one anyway (LFM3 does) would answer inside it, so the sampler
+    // keeps the opener out (_sample_masked). A continued message, and a Text Completions
+    // prompt, are the client's text: nothing is banned there.
+    meta_info.reasoning_closed = !meta_info.preserve_prompt_tokens() &&
+                                 chat_format_reasoning_closed(this->chat_format, meta_info.prompt_tail);
     if (meta_info.constraint) {
         // a grammar that lets a continued message stop inside a call is a tool grammar,
         // so it starts inside that call; a token ban ignores the prefill
@@ -892,6 +939,24 @@ std::string AutoModel::token_text(int token) {
 
 std::vector<int> AutoModel::encode_text(const std::string& text) {
     return tokenizer->encode(text);
+}
+
+int AutoModel::reasoning_open_id() {
+    const std::string& open = this->chat_format.reasoning_start;
+    if (!this->reasoning_open_known_ || this->reasoning_open_for_ != open) {
+        this->reasoning_open_id_ = -1;
+        if (!open.empty() && this->tokenizer) {
+            std::vector<int> ids = this->encode_text(open);
+            if (this->has_bos_token && !ids.empty() && ids.front() == this->bos_token_id) {
+                ids.erase(ids.begin());
+            }
+            // a marker spelled over several tokens cannot be taken out by one id; it is left alone
+            if (ids.size() == 1) this->reasoning_open_id_ = ids.front();
+        }
+        this->reasoning_open_for_ = open;
+        this->reasoning_open_known_ = true;
+    }
+    return this->reasoning_open_id_;
 }
 
 std::string AutoModel::tokenizer_json_path() const {
@@ -939,6 +1004,22 @@ int AutoModel::_sample_masked(std::size_t n, At at, Draw draw, chat_meta_info_t&
             constraint = nullptr;
         } else if (masked) {
             this->constraint_mask_ = saved;
+        }
+    }
+    // thinking off (meta_info.reasoning_closed): no new reasoning block either, even
+    // where no grammar runs. One bit out of the vocabulary; a grammar's own mask with
+    // reasoning off has it cleared already.
+    if (meta_info.reasoning_closed) {
+        const int open = this->reasoning_open_id();
+        if (open >= 0 && static_cast<size_t>(open) < n) {
+            const size_t words = (n + 31) / 32;
+            if (!masked) {
+                this->constraint_mask_.assign(words, 0xFFFFFFFFu);
+            } else if (this->constraint_mask_.size() < words) {
+                this->constraint_mask_.resize(words, 0u);
+            }
+            this->constraint_mask_[open / 32] &= ~(1u << (open % 32));
+            masked = true;
         }
     }
     // The mask goes to the sampler, which applies it to its own copy: the logits

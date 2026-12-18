@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "chat/tool_images.hpp"
 #include <algorithm>
 #include <cctype>
 #include <optional>
@@ -38,15 +39,109 @@ inline constexpr const char* kBackgroundInstructions =
 // Data types
 
 struct RequestSignals {
+    flm::chat::ToolImageLayout tool_images = flm::chat::ToolImageLayout::none;
     bool has_image = false;
     bool has_raw_image = false;
     bool has_audio = false;
     bool has_tools = false;  ///< effective tools (false when tools empty or tool_choice == "none")
+    bool has_forced_tool_choice = false;  ///< validated tool_choice is REQUIRED or FUNCTION
+    bool has_tool_history = false;        ///< role=="tool"/"function" or non-empty tool_calls in messages
+    bool has_history = false;             ///< multi-turn history (assistant/tool turns, continuation, or >1 user msg)
     bool requires_multi_turn = false;  ///< assistant history or an assistant continuation
     bool stream = false;
     bool has_system = false;
     long long estimated_prompt_tokens = 0;
     bool prompt_tokens_exact = false;
+    std::optional<long long> requested_output_tokens;
+};
+
+enum class CapabilityTier : int {
+    Tier0 = 0,     ///< productivity (reviewed)
+    Tier1 = 1,     ///< agent-capable (reviewed)
+    Tier2 = 2,     ///< general assistant (reviewed)
+    Tier3 = 3,     ///< fast (reviewed)
+    Unranked = 4,  ///< eligible unreviewed / custom / non-scoped backend
+    Excluded = 5,  ///< dedicated or single-turn (excluded from conversational Auto)
+};
+
+inline const char* capability_tier_to_string(CapabilityTier t) {
+    switch (t) {
+        case CapabilityTier::Tier0: return "tier0";
+        case CapabilityTier::Tier1: return "tier1";
+        case CapabilityTier::Tier2: return "tier2";
+        case CapabilityTier::Tier3: return "tier3";
+        case CapabilityTier::Unranked: return "unranked";
+        case CapabilityTier::Excluded: return "excluded";
+    }
+    return "unranked";
+}
+
+enum class RequestClass {
+    Agent,            ///< forced tool choice or supplied tool-call/result history
+    Demanding,        ///< valid d3 hard (non-Agent)
+    ReliableDefault,  ///< default for ambiguous/interactive/optional-tools/no-d3
+    Fast,             ///< text-only, tool-free, history-free, valid d3 easy AND background
+};
+
+inline const char* request_class_to_string(RequestClass c) {
+    switch (c) {
+        case RequestClass::Agent: return "agent";
+        case RequestClass::Demanding: return "demanding";
+        case RequestClass::ReliableDefault: return "reliable";
+        case RequestClass::Fast: return "fast";
+    }
+    return "reliable";
+}
+
+enum class ContextCheckSource { Estimated, Exact, Unknown };
+
+inline const char* context_check_source_to_string(ContextCheckSource s) {
+    switch (s) {
+        case ContextCheckSource::Estimated: return "estimated";
+        case ContextCheckSource::Exact: return "exact";
+        case ContextCheckSource::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+struct ContextCapacityInput {
+    long long rendered_tokens = 0;
+    long long trim_tokens = 0;
+    long long engine_lead = 0;
+    long long max_length = 0;
+    long long decode_cap = 0;
+    bool cap_uses_rendered_tokens = false;
+    bool first_token_from_prefill = false;  ///< true on _shared_generate NPU path (continue_final/qwen4)
+};
+
+/// \brief Exact output tokens offered by a backend before hitting its context cap or truncation guard.
+inline long long offered_output_tokens(const ContextCapacityInput& in) {
+    if (in.max_length <= 0 || in.rendered_tokens < 0) return 0;
+    const long long cap = (in.decode_cap > 0 && in.decode_cap < in.max_length) ? in.decode_cap : in.max_length;
+    const long long prefill = in.rendered_tokens > in.trim_tokens ? (in.rendered_tokens - in.trim_tokens) : 0;
+    if (prefill >= in.max_length) return 0;
+    if (in.engine_lead > 0 && prefill + in.engine_lead >= in.max_length) return 0;
+    if (in.cap_uses_rendered_tokens) {
+        return in.rendered_tokens < cap ? (cap - in.rendered_tokens) : 0;
+    }
+    const long long effective_used = prefill + in.engine_lead;
+    if (effective_used >= cap) return 0;
+    return (cap - effective_used) + (in.first_token_from_prefill ? 1 : 0);
+}
+
+/// \brief Whether a backend enforces prompt + requested output <= decode cap with HTTP 400
+///        (true for backends with a non-zero max_decode_length such as "oga-hipep" and "core";
+///         false for native NPU "flm", which caps decode at MAX_L with finish_reason="length").
+inline bool backend_enforces_output_budget(std::string_view backend) {
+    return backend == "oga-hipep" || backend == "core";
+}
+
+struct CandidateContextFit {
+    ContextCheckSource source = ContextCheckSource::Estimated;
+    std::optional<long long> prompt_tokens;
+    std::optional<long long> max_output_tokens;
+    std::string rejection_deficit;  ///< non-empty for candidate-specific non-context rejections (e.g. "prompt_incompatible")
+    std::optional<bool> enforces_output_budget = std::nullopt;  ///< overrides backend_enforces_output_budget(candidate.backend) when known from loaded engine
 };
 
 enum class Difficulty { Easy, Medium, Hard };
@@ -68,6 +163,7 @@ struct DecisionAnswer {
 };
 
 struct Candidate {
+    flm::chat::ToolImageLayout tool_images = flm::chat::ToolImageLayout::none;
     std::string tag;                 ///< canonical "family:size"
     std::string backend;             ///< resolved effective backend id
     std::string provider;            ///< resolved effective provider id
@@ -85,6 +181,7 @@ struct Candidate {
     bool installed = false;          ///< locally Ready on disk
     bool warm = false;               ///< resident on its device with matching backend/provider
     bool is_default = false;         ///< most recently used resident (last_chat)
+    std::optional<CandidateContextFit> context_fit;
 };
 
 struct DeviceState {
@@ -112,6 +209,9 @@ struct CandidateEvaluation {
     bool warm = false;
     bool eligible = false;
     std::string rejected_reason;
+    ContextCheckSource context_source = ContextCheckSource::Estimated;
+    std::optional<long long> prompt_tokens;
+    std::optional<long long> max_output_tokens;
 };
 
 struct RouteResult {
@@ -180,6 +280,25 @@ inline bool parse_auto_models_list(std::string_view raw, std::vector<std::string
 /// Examples: "0.8B" -> 0.8, "30B-A3B" -> 30.0, "8B+0.36B" -> 8.0, "300M" -> 0.3, "local" -> nullopt.
 std::optional<double> parse_parameter_size(std::string_view raw);
 
+/// \brief Whether a backend participates in the reviewed capability-tier lookup table.
+inline bool is_capability_ranked_backend(std::string_view backend) {
+    return backend == "flm" || backend == "oga-hipep";
+}
+
+/// \brief Exact reviewed capability disposition for a canonical package tag on its backend.
+/// Scoped to native "flm" and "oga-hipep"; unreviewed/custom/other-backend tags return Unranked.
+CapabilityTier capability_tier_for(std::string_view tag, std::string_view backend);
+
+/// \brief Whether a candidate is excluded from the conversational Auto pool (single-turn or dedicated).
+inline bool is_auto_pool_excluded(const Candidate& candidate) {
+    return candidate.single_turn ||
+           capability_tier_for(candidate.tag, candidate.backend) == CapabilityTier::Excluded;
+}
+
+/// \brief Deterministic request class computed independently of the candidate pool.
+RequestClass classify_request(const RequestSignals& signals,
+                              const std::optional<DecisionAnswer>& decision);
+
 /// \brief Extract deterministic routing signals from a validated OpenAI Chat Completions body.
 /// Never counts base64 image/audio payloads as prose tokens.
 RequestSignals extract_request_signals(const ojson& request, bool tools_effective);
@@ -214,9 +333,10 @@ constexpr bool model_family_supports_raw_image(std::string_view family) {
 }
 
 /// \brief Filter candidates by completion, installed readiness, required capabilities, and prompt fit.
+/// When exclude_auto_ineligible is true, single-turn and dedicated packages are excluded upstream.
 bool filter_candidates(const RequestSignals& signals, const std::vector<Candidate>& all_candidates,
                        std::vector<Candidate>& eligible, std::vector<CandidateEvaluation>& evaluations,
-                       std::string& error_message);
+                       std::string& error_message, bool exclude_auto_ineligible = false);
 
 /// \brief Whether querying d3 can change the selected model over this eligible set.
 bool decision_can_change_winner(const RequestSignals& signals, const std::vector<Candidate>& eligible,

@@ -331,6 +331,21 @@ jobs:
           cmake --build build-http-guard -j"$(nproc)"
           ctest --test-dir build-http-guard --output-on-failure
 
+  # Server console writes (src/include/utils/async_console.hpp): lines from many threads arrive whole and in
+  # order, and a thread that logs does not wait for a stalled sink. CPU only.
+  async-console:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the async console test
+        run: |
+          cmake -S src/test/async_console -B build-async-console -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-async-console -j"$(nproc)"
+          ctest --test-dir build-async-console --output-on-failure
+
   # Finding model_list.json: FLM_CONFIG_PATH is honoured, and `--json` commands do not announce it on stderr (a
   # caller that merges stderr into stdout must still read one JSON document). CPU only.
   model-list-path:
@@ -377,6 +392,23 @@ jobs:
           cmake --build build-model-config-tolerance -j"$(nproc)"
           ctest --test-dir build-model-config-tolerance --output-on-failure
 
+  # oga-hipep model updates (`flm list --check-updates`, `flm pull <tag> --update`): newer files of a model's
+  # Hugging Face repo are offered only when they differ from the installed ones and their runtime_compatibility.json
+  # asks for no newer hip-ep than this FastFlowLM runs; only the differing files are fetched, staged, then swapped
+  # in. The Hub and the downloads are fakes. CPU only.
+  model-update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the model update test
+        run: |
+          cmake -S src/test/model_update -B build-model-update -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-model-update -j"$(nproc)"
+          ctest --test-dir build-model-update --output-on-failure
+
   # Local OGA model folders (--model-dir/--family): the catalog entry built from an OGA package folder, its tag, the
   # refusal messages, and model_list taking the entry. CPU only; the real-package check is opt-in by env.
   local-model-oga:
@@ -391,6 +423,22 @@ jobs:
           cmake -S src/test/local_model_oga -B build-local-model-oga -DCMAKE_BUILD_TYPE=Release
           cmake --build build-local-model-oga -j"$(nproc)"
           ctest --test-dir build-local-model-oga --output-on-failure
+
+  # Linux hip-ep installer: the usage lock that makes `flm uninstall hipep` refuse while a running flm has the
+  # runtime loaded, lock release when that process dies, concurrent uninstalls, and what an uninstall leaves
+  # behind. The OGA libraries are empty files and the download is a stub: no GPU, no network.
+  oga-hipep-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the Linux hip-ep installer test
+        run: |
+          cmake -S src/test/oga_hipep_linux -B build-oga-hipep-linux -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-oga-hipep-linux -j"$(nproc)"
+          ctest --test-dir build-oga-hipep-linux --output-on-failure
 
   # --think / --tools on the command line: the on/off parser, and parse_options refusing a flag without --model-dir.
   # Needs Boost program_options. The headers and library live under .ci-cache, same as the other
@@ -563,6 +611,22 @@ jobs:
           ctest --test-dir build-raw-rgb8 --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  # EmbeddingGemma 2 requests (src/common/AutoEmbeddingModel/modeling_embedding_gemma2.cpp): task prefixes, the
+  # 8192-token limit, interleaved image and audio parts, the processor's image and audio sizes and the spans the
+  # engine receives, against a stand-in engine. CPU only, no NPU.
+  embedding-gemma2-request:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and run the EmbeddingGemma 2 request test
+        run: |
+          cmake -S src/test/embedding_gemma2_request -B build-eg2-request -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-eg2-request -j"$(nproc)"
+          ctest --test-dir build-eg2-request --output-on-failure
+
   # Model extensions (src/common/AutoModel/model_extension_*, model_frontend.cpp, model_backend.cpp): the
   # stable C ABI, manifest and catalog-overlay checks and registry rules, against fake extensions and stub
   # runtimes, for each NPU runtime. CPU only, no NPU.
@@ -729,6 +793,9 @@ jobs:
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x64
+      # On a pull request an engine library may be pending its dev-kit swap, as Build and Test's
+      # devkit_check.py --pending-ok allows there only: test_builtin_backends is then linked without
+      # it and ctest lists the link as skipped. On any other event a missing library fails the link.
       - name: Build and run the oga-hipep tests
         shell: powershell
-        run: .github\script\ci\oga_hipep_tests.ps1 -DepsRoot C:\dev
+        run: .github\script\ci\oga_hipep_tests.ps1 -DepsRoot C:\dev -PendingSwapOk:($env:GITHUB_EVENT_NAME -eq 'pull_request')

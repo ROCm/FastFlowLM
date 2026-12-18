@@ -44,7 +44,6 @@
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://www.fastflowlm.com" />
 
-    <WixVariable Id="WixUILicenseRtf" Value="$(SourceDir)\terms.rtf" />
     <!--
       Wizard branding. Both must be BMP (the MSI Bitmap control cannot render
       a PNG) and sized to the slots WixUI reserves for them:
@@ -61,6 +60,11 @@
     <WixVariable Id="WixUIBannerBmp" Value=".\top.bmp" />
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
     <ui:WixUI Id="WixUI_InstallDir" />
+    <!-- No license page: Welcome goes straight to the install folder and back. -->
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" />
+    </UI>
 
     <!-- Directory layout -->
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -150,6 +154,9 @@
       <Component Id="Comp_gemma_embedding.dll" Guid="*">
         <File Id="File_gemma_embedding.dll" Source="$(SourceDir)\gemma_embedding.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_embedding_gemma2_npu.dll" Guid="*">
+        <File Id="File_embedding_gemma2_npu.dll" Source="$(SourceDir)\embedding_gemma2_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_d3_npu.dll" Guid="*">
         <File Id="File_d3_npu.dll" Source="$(SourceDir)\d3_npu.dll" KeyPath="yes" />
       </Component>
@@ -173,6 +180,9 @@
       </Component>
       <Component Id="Comp_qwen3_npu.dll" Guid="*">
         <File Id="File_qwen3_npu.dll" Source="$(SourceDir)\qwen3_npu.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_qwen3_rerank_npu.dll" Guid="*">
+        <File Id="File_qwen3_rerank_npu.dll" Source="$(SourceDir)\qwen3_rerank_npu.dll" KeyPath="yes" />
       </Component>
       <Component Id="Comp_qwen3vl_npu.dll" Guid="*">
         <File Id="File_qwen3vl_npu.dll" Source="$(SourceDir)\qwen3vl_npu.dll" KeyPath="yes" />
@@ -201,6 +211,9 @@
       <Component Id="Comp_minicpm5_moe_npu.dll" Guid="*">
         <File Id="File_minicpm5_moe_npu.dll" Source="$(SourceDir)\minicpm5_moe_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_flint_npu.dll" Guid="*">
+        <File Id="File_flint_npu.dll" Source="$(SourceDir)\flint_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_qwen4_moe_npu.dll" Guid="*">
         <File Id="File_qwen4_moe_npu.dll" Source="$(SourceDir)\qwen4_moe_npu.dll" KeyPath="yes" />
       </Component>
@@ -219,8 +232,14 @@
       <Component Id="Comp_cohere_asr_npu.dll" Guid="*">
         <File Id="File_cohere_asr_npu.dll" Source="$(SourceDir)\cohere_asr_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_parakeet_tdt_npu.dll" Guid="*">
+        <File Id="File_parakeet_tdt_npu.dll" Source="$(SourceDir)\parakeet_tdt_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_nanbeige_npu.dll" Guid="*">
         <File Id="File_nanbeige_npu.dll" Source="$(SourceDir)\nanbeige_npu.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_bonsai_npu.dll" Guid="*">
+        <File Id="File_bonsai_npu.dll" Source="$(SourceDir)\bonsai_npu.dll" KeyPath="yes" />
       </Component>
       <Component Id="Comp_gemma4e_npu.dll" Guid="*">
         <File Id="File_gemma4e_npu.dll" Source="$(SourceDir)\gemma4e_npu.dll" KeyPath="yes" />
@@ -236,6 +255,9 @@
       </Component>
       <Component Id="Comp_gemma4e_12b_npu.dll" Guid="*">
         <File Id="File_gemma4e_12b_npu.dll" Source="$(SourceDir)\gemma4_12b_npu.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="Comp_gemma4_moe_npu.dll" Guid="*">
+        <File Id="File_gemma4_moe_npu.dll" Source="$(SourceDir)\gemma4_moe_npu.dll" KeyPath="yes" />
       </Component>
       <Component Id="Comp_hunyuan_npu.dll" Guid="*">
         <File Id="File_hunyuan_npu.dll" Source="$(SourceDir)\hunyuan_npu.dll" KeyPath="yes" />
@@ -300,12 +322,6 @@
       </Component>
       <Component Id="Comp_THIRD_PARTY_NOTICES.txt" Guid="*">
         <File Id="File_THIRD_PARTY_NOTICES.txt" Source="$(SourceDir)\THIRD_PARTY_NOTICES.txt" KeyPath="yes" />
-      </Component>
-      <Component Id="Comp_LICENSE_RUNTIME.txt" Guid="*">
-        <File Id="File_LICENSE_RUNTIME.txt" Source="$(SourceDir)\LICENSE_RUNTIME.txt" KeyPath="yes" />
-      </Component>
-      <Component Id="Comp_LICENSE_BINARY.txt" Guid="*">
-        <File Id="File_LICENSE_BINARY.txt" Source="$(SourceDir)\LICENSE_BINARY.txt" KeyPath="yes" />
       </Component>
 
     </ComponentGroup>

@@ -4,7 +4,7 @@
 name: Dev-kit engines
 
 # Builds the dev kit's engine libraries (flm-dev-kit/FLM_DLL) on GitHub-hosted
-# runners, one job per platform and runtime, and uploads them:
+# runners, one build per platform and runtime, and uploads them:
 #
 #   lin-xrt  build.sh in the build-environment container (Ubuntu 24.04,
 #            g++-13, the distribution's libxrt-dev)    devkit-libs-lin-xrt
@@ -18,16 +18,47 @@ name: Dev-kit engines
 # same libraries; a job here only picks the runner, container, permissions and
 # timeout, and checks out.
 #
+# Shards: the plan job (devkit_engine_shards.py) estimates each build from
+# measured unit times (devkit_engine_seconds.json) and splits one with more
+# than 4 minutes of engines (every engine: 14-24 minutes of engines, 23-32
+# minute jobs on Windows) into up to CI_ENGINE_SHARDS shards (repository
+# variable; unset: devkit_engine_shards.py's ENGINE_SHARDS, 6; 1: one job per
+# build, as before), longest engines first onto the least loaded shard (and
+# the HRX builds of the smoke build, below, into two shards of one engine).
+# Each shard job ("win-xrt (shard 2 of 6)") builds the priority units and
+# its engines and uploads devkit-engine-shard-<key>-<n> (seven days, this run
+# only, a name devkit-stage's devkit-libs-* never matches); the assemble
+# job of that build, named like the single job ("win-xrt"), checks the
+# shards hold exactly their libraries, runs the Linux whole-set checks on
+# the merged set (devkit-build-lib-check: HRX linkage, the singleton check)
+# and uploads devkit-libs-<key> as the single job does. A pull request's
+# engines closure (one engine and its users) stays one job, which uploads
+# devkit-libs-<key> and checks itself, as before. The job names
+# devkit-bench's resolve.py reads are the same either way; only shard 1 of
+# a build saves a cache.
+#
 # The libraries build with the product's AVX-512 flags (FLM_MARCH in
 # flm-dev-kit/FLM_DLL/flags.mk), never -march=native, so they do not depend
 # on the runner's CPU. The jobs are independent: one failing does not cancel
 # the others. Nothing here runs on a self-hosted runner.
 #
-# Build and Test (build-and-test.yml) calls this when a change selects the
-# dev kit's dll area, and on every push to main and nightly run. runtimes
+# Build and Test (build-and-test.yml) calls this when a pull request, a push
+# to main or a dispatch selects the dev kit's dll area, and on every nightly
+# run. runtimes
 # narrows the jobs to one runtime's: "hrx" when only the pinned HRX package
 # (hrx-integration/) changed, which no XRT build reads (changes.py HRX_PIN);
 # the XRT jobs are then skipped, so no rebuilt XRT library is staged.
+# engines narrows a pull request's build to the engines devkit-stage stages
+# and the users of the changed ones (changes.py devkit_engines; the shared
+# priority units always build): devkit-libs-* then hold only those, and
+# the Linux singleton check reads the other engines from src/lib. "smoke",
+# for a change to the dev-kit CI alone, bar the engine build CI (which
+# builds every engine), builds the engines
+# devkit_engine_seconds.json measures fastest (devkit_engine_shards.py
+# smoke_engines): on each OS the XRT build as one job of one engine, and the
+# HRX build as two shards of one engine each and their assemble job, so a
+# single job and a build split into shards both run; the nightly builds
+# every engine, in shards.
 #
 # No compiler cache: 21 of the 36 FLM_DLL Makefiles compile and link in one
 # g++ call, which ccache cannot cache (the other 15, such as gemma4e*,
@@ -40,7 +71,9 @@ on:
       engines:
         description: >
           Engines to build after the priority units (flm-dev-kit/FLM_DLL/detail
-          directory names, comma-separated), or "all".
+          directory names, comma-separated), "all", or "smoke" (the fastest:
+          one job per XRT build, two shards per HRX build, picked by
+          devkit_engine_shards.py).
         type: string
         default: all
       runtimes:
@@ -50,7 +83,7 @@ on:
   workflow_dispatch:
     inputs:
       engines:
-        description: Engines to build after the priority units (comma-separated detail/ names), or "all"
+        description: Engines to build after the priority units (comma-separated detail/ names), "all" or "smoke"
         type: string
         default: all
 
@@ -60,15 +93,56 @@ permissions:
   contents: read
 
 jobs:
+  # The shards of each build (devkit_engine_shards.py): a matrix for each
+  # build job below, and the builds to assemble. Reads the repository
+  # variable CI_ENGINE_SHARDS, the most shards (unset: ENGINE_SHARDS).
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      lin-xrt: ${{ steps.plan.outputs.lin-xrt }}
+      lin-hrx: ${{ steps.plan.outputs.lin-hrx }}
+      win: ${{ steps.plan.outputs.win }}
+      assemble: ${{ steps.plan.outputs.assemble }}
+      assemble-needed: ${{ steps.plan.outputs.assemble-needed }}
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/script/ci
+            flm-dev-kit/FLM_DLL
+
+      - name: Plan the engine shards
+        id: plan
+        env:
+          ENGINES: ${{ inputs.engines || 'all' }}
+          RUNTIMES: ${{ inputs.runtimes || 'xrt,hrx' }}
+          MAX_SHARDS: ${{ vars.CI_ENGINE_SHARDS }}
+        run: |
+          python3 .github/script/ci/devkit_engine_shards.py plan --engines "${ENGINES}" \
+            --runtimes "${RUNTIMES}" --max-shards "${MAX_SHARDS}" --github-output
+
   # Each job sets up the runner and checks out; the build itself is in
-  # .github/actions/devkit-build-lib-lin and devkit-build-lib-win.
+  # .github/actions/devkit-build-lib-lin and devkit-build-lib-win. One job
+  # per build (named "lin-xrt", shard ""), or one per shard.
   lin-xrt:
+    name: ${{ matrix.name }}
+    needs: plan
     if: contains(format(',{0},', inputs.runtimes || 'xrt,hrx'), ',xrt,')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
       packages: read
+    strategy:
+      # Independent shards: one failing must not cancel the others.
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.lin-xrt) }}
     # Steps in a container default to sh (dash), which has no pipefail.
     defaults:
       run:
@@ -92,15 +166,21 @@ jobs:
         uses: ./.github/actions/devkit-build-lib-lin
         with:
           runtime: xrt
-          engines: ${{ inputs.engines || 'all' }}
+          engines: ${{ matrix.engines }}
+          shard: ${{ matrix.shard }}
 
   # On the host, not in a container: build_manylinux.sh runs its own.
   lin-hrx:
+    name: ${{ matrix.name }}
+    needs: plan
     if: contains(format(',{0},', inputs.runtimes || 'xrt,hrx'), ',hrx,')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.lin-hrx) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,21 +191,22 @@ jobs:
         uses: ./.github/actions/devkit-build-lib-lin
         with:
           runtime: hrx
-          engines: ${{ inputs.engines || 'all' }}
+          engines: ${{ matrix.engines }}
+          shard: ${{ matrix.shard }}
 
   win:
-    name: win-${{ matrix.runtime == 'HRX' && 'hrx' || 'xrt' }}
+    name: ${{ matrix.name }}
+    needs: plan
     runs-on: windows-2025-vs2026
     timeout-minutes: 45
     permissions:
       contents: read
     strategy:
-      # Independent builds: one failing must not cancel the other.
+      # Independent builds and shards: one failing must not cancel the others.
       fail-fast: false
-      matrix:
-        # The requested runtimes (a dispatch has no runtimes input: both).
-        runtime: ${{ fromJSON(!contains(format(',{0},', inputs.runtimes || 'xrt,hrx'), ',xrt,') && '["HRX"]'
-          || !contains(format(',{0},', inputs.runtimes || 'xrt,hrx'), ',hrx,') && '["XRT"]' || '["XRT", "HRX"]') }}
+      # The requested runtimes' jobs (a dispatch has no runtimes input:
+      # both), each with its runtime, XRT or HRX.
+      matrix: ${{ fromJSON(needs.plan.outputs.win) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,4 +217,38 @@ jobs:
         uses: ./.github/actions/devkit-build-lib-win
         with:
           runtime: ${{ matrix.runtime == 'HRX' && 'hrx' || 'xrt' }}
+          engines: ${{ matrix.engines }}
+          shard: ${{ matrix.shard }}
+
+  # One job per build split into shards, named as that build's single job
+  # ("win-xrt"; devkit-bench's resolve.py reads "devkit-engines / <key>").
+  # Also after a failed shard, to say which: it then fails and uploads
+  # nothing. On a Linux runner for all four builds: it only copies and
+  # checks.
+  assemble:
+    name: ${{ matrix.key }}
+    needs: [plan, lin-xrt, lin-hrx, win]
+    if: ${{ !cancelled() && needs.plan.outputs.assemble-needed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.assemble) }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            flm-dev-kit/FLM_DLL
+            ${{ matrix.sparse }}
+
+      - name: Assemble engines
+        uses: ./.github/actions/devkit-build-lib-assemble
+        with:
+          key: ${{ matrix.key }}
           engines: ${{ inputs.engines || 'all' }}
+          plan: ${{ needs.plan.outputs.plan }}

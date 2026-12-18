@@ -7,6 +7,7 @@
 
 #pragma once
 #include "AutoModel/automodel.hpp"
+#include "chat/tool_images.hpp"
 #include "metrices.hpp"
 #include "models/qwen3vl/flm/aie2p/qwen3vl_npu.hpp"
 
@@ -56,13 +57,13 @@ protected:
     /// \param continue_final_message render `messages` so that the prompt ends
     ///        inside their final assistant message (the CLI prompt never does)
     /// \return false if there was nothing to prefill
-    /// \note  Images that fail to decode or preprocess are dropped without
+    /// \note  Invalid tool images fail the request. Invalid user images are dropped without
     ///        leaving a placeholder behind, so `image_payload` always stays
     ///        aligned with the image soft tokens in `tokens`.
     bool _build_vl_tokens(lm_uniform_input_t& input,
                           qwen3vl_image_payload_t& image_payload,
                           std::vector<int>& tokens,
-                          bool continue_final_message = false);
+                          const chat_meta_info_t& meta_info, flm::chat::ToolImageCacheKeys* tool_keys = nullptr);
 
     /// \note The Qwen3-VL checkpoint is served by two engines that share this
     ///       whole wrapper -- the tokenizer, chat template, sampler and image
@@ -206,6 +207,10 @@ public:
         nlohmann::ordered_json no_tools = nlohmann::ordered_json::object();
         return Qwen3VL::apply_chat_template(messages, no_tools, continue_final_message);
     }
+
+    /// \brief The template above drops the tools: no tool grammar, and a forced call is refused
+    ///        rather than made up for a tool the model never saw.
+    bool tools_enabled() const override { return false; }
 
     /// \brief Single-turn: insert() rebuilds the prompt and never continues a message
     bool supports_continue_final_message() const override { return false; }

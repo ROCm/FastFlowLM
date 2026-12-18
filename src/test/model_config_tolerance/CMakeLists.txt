@@ -14,6 +14,7 @@ add_executable(test_model_config_tolerance
     test_model_config_tolerance.cpp
     "${FLM_SOURCE_DIR}/pull/download_model.cpp"
     "${FLM_SOURCE_DIR}/pull/model_downloader.cpp"
+    "${FLM_SOURCE_DIR}/pull/model_update.cpp"
     "${FLM_SOURCE_DIR}/common/utils.cpp")
 # The stubs shadow the device runtime headers, so no XRT SDK is needed (same as
 # src/test/model_frontend and src/test/ignore_eos).

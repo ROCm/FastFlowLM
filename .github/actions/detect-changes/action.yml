@@ -16,14 +16,31 @@ inputs:
       verify accepted: nothing is built or tested again (see swap-verified below).
     required: false
     default: ""
+  swap-carried:
+    description: >
+      With swap-verified "true": the swap commit whose verdict the head, no swap
+      commit itself, carries (devkit_swap.py verify --carry). Empty otherwise.
+    required: false
+    default: ""
 
 outputs:
   run:
     description: '"true" unless only documentation or flm-dev-kit/ files changed.'
     value: ${{ steps.changes.outputs.run_tests }}
   families:
-    description: Comma-separated model families the change touches.
+    description: >
+      Comma-separated model families the change touches: the pr tier tests
+      every model in them. A pull request names the families it reaches
+      through their frontend alone in one-model-families instead.
     value: ${{ steps.changes.outputs.families }}
+  one-model-families:
+    description: >
+      Comma-separated families a pull request reaches through their frontend
+      alone (src/{common,include}/AutoModel/modeling_*; changes.py
+      one_model_families), not through their engine, catalog entries or a
+      new model: the pr tier tests one model of each, not every model. Empty
+      on every other event, which names them in families.
+    value: ${{ steps.changes.outputs.one_model_families }}
   asr-full:
     description: '"true" when the ASR code changed, so the whole ASR set runs.'
     value: ${{ steps.changes.outputs.asr_full }}
@@ -39,10 +56,25 @@ outputs:
       test server logic the backend does not touch. Empty when nothing is left.
     value: ${{ steps.tier.outputs.hrx-suites }}
   source:
-    description: '"true" when the chat suite runs, the only suite the models-from-source and model-extension tests run.'
+    description: >
+      "true" when the models-from-source and model-extension builds and tests
+      run: on a pull request, push or merge queue entry, when the change
+      reaches the Gemma4e engine built from src/detail, the Gemma4-open
+      bundle or what builds or loads them (changes.py source;
+      build-and-test.yml only when a job on their path changed); on every
+      other event (nightly, dispatch, a tag), always.
     value: ${{ steps.tier.outputs.source }}
   hipep:
-    description: '"true" when every suite runs or the change reaches an oga-hipep model, which Test Windows HIPEP tests one per family.'
+    description: >
+      "true" when the change reaches an oga-hipep model, which Test Windows
+      HIPEP tests (changes.py hipep: the backend, GPU catalog entries, their
+      families' frontends, the suites that job runs and their tests, and the
+      shared code on its path, build-and-test.yml only when the jobs on that
+      path change), and on every event other than a pull request, push or
+      merge queue entry (nightly, dispatch, a tag). A pull request, a queue
+      entry and a push run its smoke test (hipep-smoke), the others the
+      whole GPU panel. Shared NPU code that runs every NPU suite, the dev kit
+      and the CI that only selects tests do not run it.
     value: ${{ steps.tier.outputs.hipep }}
   new-models:
     description: >
@@ -58,18 +90,23 @@ outputs:
     value: ${{ steps.changes.outputs.hipep_models }}
   hipep-families:
     description: >
-      Comma-separated families Test Windows HIPEP treats as touched: families,
-      and those of the oga-hipep entries the change edits without new weights,
-      which it tests one model of instead of each edited entry.
+      Comma-separated families Test Windows HIPEP treats as touched: those
+      with an oga-hipep entry whose code the change reaches on the GPU path
+      (their frontend, an oga-hipep file naming them) and those of the
+      oga-hipep entries it edits without new weights. The smoke test adds
+      the smallest oga-hipep model of each (hipep-smoke); a family reached
+      only through NPU code (an engine library or header, kernels, NPU
+      catalog entries) is not touched there.
     value: ${{ steps.changes.outputs.hipep_families }}
   devkit:
     description: >
       "true" when a dev-kit job is needed, for the dev-kit jobs: code under
       flm-dev-kit/ changed, a src/lib/xrt file it links changed (libaiebu.a,
-      aiebu_static.lib, any library on its engines' -L path), the CI that
-      runs the dev-kit jobs changed, or the changed files are unknown.
-      flm-dev-kit/ paths never select product suites: a change only there
-      gives run "false" (see devkit-stage for the packages it may build).
+      aiebu_static.lib, any library on its engines' -L path), the CI the
+      dev-kit jobs run changed (not the code that only decides what runs:
+      changes.py, reuse_main.py, this action), or the changed files are
+      unknown. flm-dev-kit/ paths never select product suites: a change only
+      there gives run "false" (see devkit-stage for the packages it may build).
     value: ${{ steps.changes.outputs.devkit }}
   devkit-catalog:
     description: >
@@ -103,6 +140,22 @@ outputs:
       devkit-stage stages: "xrt,hrx", or "hrx" when only the pinned HRX package
       (hrx-integration/) selects the dll area.
     value: ${{ steps.changes.outputs.devkit_runtimes }}
+  devkit-engines:
+    description: >
+      The engines devkit-engines builds after the shared priority units
+      (flm-dev-kit/FLM_DLL/detail directory names, comma-separated) when the
+      dll area is selected: the engines devkit-stage stages (those serving
+      devkit-families) and the changed engines' users. "smoke" when only the
+      CI the dev-kit jobs run, bar the engine build CI (which builds every
+      engine), selects the area: the fastest engines, on each
+      OS the XRT build as one job and the HRX build as two shards, assembled
+      (devkit_engine_shards.py smoke_engines); the nightly builds every one.
+      "all" when every engine's families are touched, or when none are
+      while dev-kit source selects the area (files that build no engine
+      library), so a partial build always comes with staging, and when the
+      engine build CI changed beside engine source. Empty when the dll area
+      is not selected.
+    value: ${{ steps.changes.outputs.devkit_engines }}
   devkit-stage:
     description: >
       "true" when a pull request's run stages dev-kit files into its product
@@ -115,27 +168,129 @@ outputs:
   devkit-bench:
     description: >
       "true" when the dev-kit perf and accuracy benches (devkit-bench.yml)
-      run: dev-kit engine or kernel source changed (code or build inputs
-      under flm-dev-kit/FLM_DLL/ or flm-dev-kit/FLM_Xclbin/) and the
-      run stages something to bench (devkit-stage), or the
-      changed files are unknown. Documentation, CI-only changes (the bench
-      CI included), the kernel build image and toolchain.lock, and the
-      converter, pybind and launchlib give "false". Build and Test's
-      devkit-bench job calls devkit-bench.yml on a pull request when it is
-      "true".
+      run: the change touches a model's own dev-kit code (its engine's code
+      or headers, a kernel only its lineage uses) or names a tag (added to
+      engines.json or the NPU catalog, or an added or changed
+      kernel_assignment.json entry); see devkit_bench_select.py. Shared
+      dev-kit code or kernels alone give "false" (the nightly benches cover
+      them), as do documentation, CI-only changes (the bench CI included),
+      the kernel build image and toolchain.lock, and the converter, pybind
+      and launchlib, and a selection that cannot be made (the changed
+      files unknown, or a base map git cannot show: devkit_bench_shared
+      instead, for the nightly). Build and Test's devkit-bench job calls
+      devkit-bench.yml on a pull request when it is "true".
     value: ${{ steps.changes.outputs.devkit_bench }}
+  devkit-bench-models:
+    description: >
+      JSON list of the models the benches bench (changes.py
+      devkit_bench_models: in bench order, uncapped; devkit-bench.yml
+      benches the first four). Empty when devkit-bench is "false".
+    value: ${{ steps.changes.outputs.devkit_bench_models }}
   swap-verified:
     description: >
-      "true" when the head is a verified dev-kit swap commit (the swap-verified
-      input): the run then builds and tests nothing (run "false", suites
-      "none", no dev-kit area, staging or bench) and only devkit-static runs.
+      "true" when the head is a verified dev-kit swap commit, or carries the
+      verdict of one (the swap-verified input): the run then builds and tests
+      nothing (run "false", suites "none", no dev-kit area, staging or bench)
+      and only devkit-static runs.
     value: ${{ steps.changes.outputs.swap_verified }}
+  swap-carried:
+    description: >
+      The swap commit whose verdict the head carries (the swap-carried input),
+      when swap-verified is "true" and the head is no swap commit itself; empty
+      otherwise.
+    value: ${{ steps.changes.outputs.swap_carried }}
   tier:
     description: install, pr or full.
     value: ${{ steps.tier.outputs.tier }}
   short-sha:
     description: First 7 characters of the commit, as the .deb artifact names use it.
     value: ${{ steps.tier.outputs.short-sha }}
+  deb:
+    description: >
+      "true" when a .deb input changed (debian/, the third-party notices,
+      the package check, the Linux build, src/CMakeLists.txt, CMakePresets.json,
+      src/cmake/), or the changed files are unknown: a
+      pull request or a merge queue entry builds the Ubuntu 24.04 .debs only then
+      (.github/script/ci/package_plan.py decides for every event).
+    value: ${{ steps.changes.outputs.deb }}
+  msi:
+    description: >
+      "true" when an MSI input changed (src/wix/, the src/inno files
+      get_files.bat copies, the third-party notices, the Windows build and MSI
+      workflows and actions, msi_smoke.py), or the changed files are
+      unknown: a pull request smoke-tests its MSI on a hosted runner only
+      then (build-and-test.yml msi-smoke).
+    value: ${{ steps.changes.outputs.msi }}
+  build:
+    description: >
+      "false" on a pull request when no changed file is one a product package
+      is built from (changes.py build: the npu_test harness and suites, docs,
+      CI no build uses, ...): Build and Test may test main's packages instead
+      (build-and-test.yml "Find main's packages"). "true" otherwise, and on
+      every other event. The pull request's own copy's answer, which counts
+      the code that decides the reuse (changes.py, reuse_main.py, this
+      action) and build-and-test.yml as build inputs whatever changed: Build
+      and Test acts on main's copy's ("Judge the build from main's copy"),
+      and on this one only while main's has no --build-judge.
+    value: ${{ steps.changes.outputs.build }}
+  api-modules:
+    description: >
+      Comma-separated API test modules the change adds or edits
+      (src/test/openai_api_test/test_*.py, and openai_usage for the usage
+      script): the api suite runs every case of theirs but the manual ones
+      on the pull request, whatever its tier. Empty when none changed.
+    value: ${{ steps.changes.outputs.api_modules }}
+  families-only:
+    description: >
+      "true" on a pull request whose every changed product file is confined
+      to the model families it names (an engine library, engine or frontend
+      code, catalog entries, a new model's registrations and engine link
+      line but a speech model's; changes.py families_only, model_wiring):
+      the pr tier tests those families and the required models only, not
+      one model of every other family nor the api suite's fixed models.
+      "false" otherwise, and on every other event, which keep the whole pr
+      tier.
+    value: ${{ steps.changes.outputs.families_only }}
+  panel:
+    description: >
+      "server" on a pull request whose change reaches beyond the families it
+      names (code no family owns, the tests and harness, speech code, every
+      dev-kit engine), "http" when that is the HTTP plumbing alone
+      (changes.py panel): the product test jobs' chat suite runs that panel's
+      models (npu_test plan.py PANELS) instead of one model of every family.
+      "model" instead of "server" when the change touches model families
+      and reaches beyond them through code no family owns alone (a model's
+      pull request that also edits the chat template engine, say): one
+      stand-in model, gemma4-it:e2b, runs chat, api and prefix_cache beside
+      the touched families and the new models (in prefix_cache the new
+      models only), and no other suite runs its fixed models, serving's
+      included. Not when some of that code is the HTTP plumbing (changes.py
+      HTTP_PANEL's four headers): it keeps "http" alone and "server" beside
+      other such code, and the suites their fixed models. The rest of the
+      server code the serving suite tests (the NPU queue, /api/cancel,
+      /v1/models) beside a model change runs the stand-in, and the merge
+      queue tests it.
+      Empty when the change is confined to its families or its reach is not
+      known file by file, and on every other event.
+    value: ${{ steps.changes.outputs.panel }}
+  hipep-smoke:
+    description: >
+      The oga-hipep models Test Windows HIPEP tests on a pull request, a
+      merge queue entry or a push to main (changes.py hipep_smoke): the smoke
+      model, plus the smallest oga-hipep model of each GPU family the change
+      touches (hipep-families; one with new weights is a required model
+      instead, hipep-models), comma-separated. Empty when the change's reach
+      is not known file by file and on every other event: the whole GPU panel
+      (the nightly).
+    value: ${{ steps.changes.outputs.hipep_smoke }}
+  hipep-core-only:
+    description: >
+      The smoke model when it stands in for shared code alone (changes.py
+      hipep_core_only): Test Windows HIPEP runs its core cases only, leaving
+      the variant ones to the nightly. Empty otherwise, and when the change
+      touches the oga-hipep backend's own code or the tests of the suites
+      that job runs: then every case.
+    value: ${{ steps.changes.outputs.hipep_core_only }}
 
 runs:
   using: composite
@@ -143,20 +298,24 @@ runs:
     # Pull requests diff their own head against their base, pushes the new tip
     # against the previous one. A pull request's github.sha is the merge with
     # the current main, which would also count whatever landed on main since
-    # the base. Everything else (nightly, dispatch, a tag) has no base and
-    # tests everything; so does a push that creates a branch, whose "before"
-    # is zeros.
+    # the base. A merge queue entry (merge_group) diffs its head (github.sha)
+    # against merge_group.base_sha, the commit it is built on (main, or the
+    # entry ahead of it): the pull request's own change. Everything else
+    # (nightly, dispatch, a tag) has no base and tests everything; so does a
+    # push that creates a branch, whose "before" is zeros.
     - name: Classify changed files
       id: changes
       shell: bash
       working-directory: ${{ github.workspace }}
       env:
-        BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
+        BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'merge_group' && github.event.merge_group.base_sha) || (github.event_name == 'push' && github.ref_type == 'branch' && github.event.before) || '' }}
         HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         SWAP_VERIFIED: ${{ inputs.swap-verified }}
+        SWAP_CARRIED: ${{ inputs.swap-carried }}
+        EVENT: ${{ github.event_name }}
       run: |
         python3 .github/script/ci/changes.py --base "${BASE}" --head "${HEAD}" \
-          --swap-verified "${SWAP_VERIFIED}" --github-output
+          --swap-verified "${SWAP_VERIFIED}" --swap-carried "${SWAP_CARRIED}" --event "${EVENT}" --github-output
 
     - name: Pick tier
       id: tier
@@ -167,23 +326,27 @@ runs:
         SHA: ${{ github.sha }}
         SUITES: ${{ steps.changes.outputs.suites }}
         HIPEP: ${{ steps.changes.outputs.hipep }}
+        SOURCE: ${{ steps.changes.outputs.source }}
       run: |
         tier="${REQUESTED}"
         if [ -z "${tier}" ]; then
           if [ "${EVENT}" = "schedule" ]; then tier=full; else tier=pr; fi
         fi
-        # The nightly and any requested tier test everything, whatever changed.
+        # The nightly and any requested tier test everything, whatever changed;
+        # a pull request, a push and a merge queue entry what their diff reaches.
         suites="${SUITES:-all}"
-        [ "${EVENT}" = "pull_request" ] || [ "${EVENT}" = "push" ] || suites=all
+        source="${SOURCE:-true}"
+        hipep="${HIPEP:-true}"
+        if [ "${EVENT}" != "pull_request" ] && [ "${EVENT}" != "push" ] && [ "${EVENT}" != "merge_group" ]; then
+          suites=all
+          source=true
+          hipep=true
+        fi
         if [ "${suites}" = "all" ]; then
-          hrx="chat,prefix_cache,embedding,decision,asr"
+          hrx="chat,prefix_cache,embedding,rerank,decision,asr"
         else
           hrx=$(echo "${suites}" | tr ',' '\n' | { grep -vxE 'api|serving|none' || true; } | paste -sd, -)
         fi
-        source=false
-        { [ "${suites}" = "all" ] || echo ",${suites}," | grep -q ",chat,"; } && source=true
-        hipep=false
-        { [ "${suites}" = "all" ] || [ "${HIPEP}" = "true" ]; } && hipep=true
         {
           echo "tier=${tier}"
           echo "short-sha=${SHA:0:7}"

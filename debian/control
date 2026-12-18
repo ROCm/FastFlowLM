@@ -4,6 +4,7 @@ Priority: optional
 Maintainer: FastFlowLM <noreply@example.com>
 Build-Depends: debhelper-compat (= 13),
  build-essential,
+ ca-certificates,
  cargo,
  cmake,
  git,
@@ -22,5 +23,6 @@ Standards-Version: 4.7.3
 Package: fastflowlm
 Architecture: amd64
 Depends: ${shlibs:Depends}, ${misc:Depends}, ${flm:RuntimeDepends}
+Recommends: ${flm:RuntimeRecommends}
 Description: FastFlowLM CLI
  FastFlowLM runtime and CLI.

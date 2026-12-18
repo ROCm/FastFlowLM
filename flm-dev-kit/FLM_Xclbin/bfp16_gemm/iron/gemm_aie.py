@@ -29,7 +29,8 @@ from utils import connect_dma, generate_tile_map, mlir_context
 from gemm_tile import gemm_memtile, gemm_pair
 
 
-def flow_arch():
+# glu (make GLU=1): the build with act 2, whose y out the host sequence programs per call (gemm_tile.gemm_memtile)
+def flow_arch(glu=False):
     total_cols = 8
     total_rows = 4
 
@@ -57,8 +58,8 @@ def flow_arch():
 
             for j in range(total_cols):
                 for i in range(total_rows // 2):
-                    gemm_pair(CT[2 * i][j], CT[2 * i + 1][j], mctx)
-                gemm_memtile(MT[j], mctx)
+                    gemm_pair(CT[2 * i][j], CT[2 * i + 1][j], mctx, glu)
+                gemm_memtile(MT[j], mctx, host_y_out=glu)
 
             for j in range(total_cols):
                 # weights
@@ -81,4 +82,4 @@ def flow_arch():
 
 
 if __name__ == "__main__":
-    flow_arch()
+    flow_arch("--glu" in sys.argv[1:])

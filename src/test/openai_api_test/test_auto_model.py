@@ -33,6 +33,9 @@ from fixtures import WEATHER_TOOLS, user
 from flm_api import Api, Skip, case, expect
 from test_http_safety import LOCAL_ORIGIN, call, cors_mode
 
+# Why the cases that send raw HTTP are not OS-sensitive (flm_api.case).
+OS_REVIEWED = "http.client only reads status and headers; auto routing is OS-neutral host code"
+
 CHAT = "/v1/chat/completions"
 ROUTE = "/v1/route"
 PIXEL = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGA"
@@ -41,6 +44,15 @@ PIXEL = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQ
 
 def auto_mode() -> str:
     return os.getenv("FLM_TEST_AUTO_MODEL", "off").strip().lower()
+
+
+def uses_capability_policy(preview: dict[str, Any]) -> bool:
+    """Whether the eligible candidates in a /v1/route preview use WP-71 capability ranking (scoped to flm/oga-hipep, not core)."""
+    elig = [c for c in (preview.get("candidates") or []) if c.get("eligible")]
+    if not elig:
+        return False
+    backends = {c.get("backend") for c in elig}
+    return "core" not in backends and bool(backends & {"flm", "oga-hipep"})
 
 
 def raw_request(api: Api, method: str, path: str, body: bytes | None = None,
@@ -102,7 +114,7 @@ def read_sse_stream(api: Api, payload: dict[str, Any], headers: dict[str, str] |
         return resp.status, resp.headers, chunks, done
 
 
-@case
+@case(tier="core", scope="once", os_reviewed=OS_REVIEWED)
 def off_by_default_contract(api: Api) -> None:
     """When --auto-model is off: auto is 404, /v1/route is 404, /v1/models has no auto."""
     if auto_mode() != "off":
@@ -125,8 +137,12 @@ def off_by_default_contract(api: Api) -> None:
     expect(status == 404 and body["error"]["param"] == "model", f"chat auto off: {status} {body}")
     expect(not hdr.get_all("x-flm-route"), "disabled chat auto emitted x-flm-route")
 
+    if any(tag.startswith("qwen3.5") for tag in ps_models(api)):
+        st_tok, _, tok_body = call(api, "POST", "/tokenize", {"content": "hello"})
+        expect(st_tok == 501, f"qwen3.5 /tokenize with --auto-model off should be 501: {st_tok} {tok_body}")
 
-@case
+
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def q3_wrong_kind_chat_refusals(api: Api) -> None:
     """Known non-chat models (!caps.completion) are refused with 400 param:model in both stream modes, on or off."""
     ps_before = ps_models(api)
@@ -145,6 +161,9 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
         ("d3:mini", "/v1/systemone"),
         ("d3", "/v1/systemone"),
         ("d1-omni:2b", "/v1/systemone"),
+        ("d1:2b", "/v1/systemone"),
+        ("d1:3b", "/v1/systemone"),
+        ("d1-omni:600m", "/v1/systemone"),
         ("whisper-v3:turbo", "/v1/audio/transcriptions"),
         ("whisper-v3", "/v1/audio/transcriptions"),
         ("whisper:medium", "/v1/audio/transcriptions"),
@@ -171,9 +190,12 @@ def q3_wrong_kind_chat_refusals(api: Api) -> None:
            f"wrong-kind refusal mutated server state: before={ps_before}/{health_before} after={ps_models(api)}/{health_model(api)}")
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def q2_enabled_discovery_and_isolation(api: Api) -> None:
-    """When --auto-model is on: virtual 'auto' row appended last, detail matches, excluded from installed/Ollama."""
+    """When --auto-model is on: virtual 'auto' row appended last, detail matches, excluded from installed/Ollama.
+
+    CI runs it on the api suite's rules-only --auto-model server (suites/api.py AUTO_MODEL_CASES).
+    """
     if auto_mode() != "on":
         raise Skip("set FLM_TEST_AUTO_MODEL=on for enabled routing checks")
     status, _, full = call(api, "GET", "/v1/models")
@@ -203,14 +225,32 @@ def q2_enabled_discovery_and_isolation(api: Api) -> None:
         expect(status == 404 and body["error"]["param"] == "model", f"empty pool /v1/route: {status} {body}")
         status, _, body = call(api, "POST", CHAT, {"model": "auto", "messages": user("hi"), "stream": True})
         expect(status == 404 and body["error"]["param"] == "model", f"empty pool chat stream: {status} {body}")
+        valid_img = [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PIXEL}"}},
+        ]}]
+        valid_raw = [{"role": "user", "content": [
+            {"type": "image_raw", "image_raw": {
+                "pixel_format": "RGB8", "layout": "THWC", "dtype": "uint8",
+                "shape": [1, 1, 1, 3],
+                "data": base64.b64encode(b"\x00\x00\x00").decode("ascii"),
+            }},
+        ]}]
+        for label, msgs in (("valid image_url", valid_img), ("valid image_raw", valid_raw)):
+            for path in (ROUTE, CHAT):
+                status, _, body = call(api, "POST", path, {"model": "auto", "messages": msgs})
+                expect(status == 404 and body["error"]["param"] == "model",
+                       f"empty pool {label} {path}: {status} {body}")
     else:
         expect("completion" in row["capabilities"] and isinstance(row.get("context_length"), int) and row["context_length"] > 0,
                f"non-empty pool auto row missing completion/context: {row}")
 
 
-@case
+@case(tier="variant", os_reviewed=OS_REVIEWED)
 def validation_ordering_and_named_preview(api: Api) -> None:
-    """Validation runs before routing/d3 on both /v1/route and auto Chat; named preview validates only that tag."""
+    """Validation runs before routing/d3 on both /v1/route and auto Chat; named preview validates only that tag.
+
+    CI runs it on the api suite's rules-only --auto-model server (suites/api.py AUTO_MODEL_CASES).
+    """
     if auto_mode() != "on":
         raise Skip("set FLM_TEST_AUTO_MODEL=on")
     ps_before = ps_models(api)
@@ -227,7 +267,12 @@ def validation_ordering_and_named_preview(api: Api) -> None:
         ({"model": 123, "messages": user("hi")}, "model"),
         ({"model": "auto", "messages": user("hi"), "continue_final_message": True, "add_generation_prompt": True}, None),
         ({"model": "auto", "messages": user("hi"), "reasoning": {"effort": "bogus"}}, "reasoning.effort"),
+        ({"model": "auto", "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}]},
+         "messages[0].content[0].image_url.url"),
+        ({"model": "auto", "messages": [{"role": "user", "content": [{"type": "image_raw", "image_raw": {}}]}]},
+         "messages[0].content[0].image_raw"),
         ({"model": "auto", "messages": user("hi"), "reasoning_effort": "totally-invalid"}, "reasoning_effort"),
+        ({"model": "auto", "messages": user("hi"), "reasoning_effort": "no_think"}, "reasoning_effort"),
     ]
     for payload, expected_param in bad_payloads:
         for path in (ROUTE, CHAT):
@@ -247,6 +292,12 @@ def validation_ordering_and_named_preview(api: Api) -> None:
         expect(status == 400 and body["error"]["param"] == "model", f"named preview d3: {status} {body}")
     status, _, body = call(api, "POST", ROUTE, {"model": "no-such-wp41:1b", "messages": user("hi")})
     expect(status == 404 and body["error"]["param"] == "model", f"named preview unknown: {status} {body}")
+    status, _, body = call(api, "POST", ROUTE, {
+        "model": "no-such-wp41:1b",
+        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {}}]}],
+    })
+    expect(status == 404 and body["error"]["param"] == "model",
+           f"named preview unknown malformed media: {status} {body}")
 
     # WP41-1: Named preview on an installed text-only model rejects image input with 404.
     text_only_inst = next(
@@ -267,9 +318,14 @@ def validation_ordering_and_named_preview(api: Api) -> None:
     expect(ps_models(api) == ps_before, "validation/preview changed /api/ps")
 
 
-@case
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def preview_isolation_and_privacy(api: Api) -> None:
-    """POST /v1/route is side-effect-free, handles stream:true as JSON, leaks no prompt text, respects d3/rules-only."""
+    """POST /v1/route is side-effect-free, handles stream:true as JSON, leaks no prompt text, respects d3/rules-only.
+
+    Manual: needs a server started with --auto-model and installed candidates,
+    FLM_TEST_AUTO_MODEL=on, and FLM_TEST_AUTO_D3, FLM_TEST_AUTO_EMPTY and FLM_TEST_NO_ENGINE set
+    to match it.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
         raise Skip("requires FLM_TEST_AUTO_MODEL=on with installed candidates")
     ps_before = ps_models(api)
@@ -293,22 +349,35 @@ def preview_isolation_and_privacy(api: Api) -> None:
     body = json.loads(text)
     expect({"model", "rule", "signals", "decision", "candidates", "device_state"} <= body.keys(), str(body))
     expect(body["signals"].get("stream") is True, str(body["signals"]))
+    reasons = body.get("reasons") or []
+    if uses_capability_policy(body):
+        expect(any(r.startswith("class:") for r in reasons), f"missing class reason: {reasons}")
+        expect(any(r.startswith("selected_tier:") for r in reasons), f"missing selected_tier reason: {reasons}")
+    else:
+        expect(body["rule"] != "agent-below-target", f"out-of-scope pool emitted agent-below-target: {body}")
     d3_flag = os.getenv("FLM_TEST_AUTO_D3")
     if d3_flag == "0":
         expect(body["decision"] is None and body["rule"] in ("rules-only", "single-candidate"), str(body))
     elif d3_flag == "1":
-        # Verify d3 actually runs when multiple differently-sized candidates make the winner decision-dependent.
-        eligible_sizes = {c.get("parameter_size") for c in body["candidates"] if c.get("eligible")}
-        if len(eligible_sizes) > 1 and not body["device_state"].get("npu_busy") and not body["device_state"].get("gpu_busy"):
+        # Verify d3 actually runs whenever the policy says d3 can change the winner (fallback != winner_fixed/single_candidate).
+        fallback = body["signals"].get("decision_fallback_reason")
+        eligible_cnt = sum(1 for c in body["candidates"] if c.get("eligible"))
+        if (eligible_cnt > 1 and fallback not in ("winner_fixed", "single_candidate")
+                and not body["device_state"].get("npu_busy") and not body["device_state"].get("gpu_busy")):
             expect(isinstance(body["decision"], dict) and body["rule"] != "rules-only", str(body))
 
     expect(ps_models(api) == ps_before and health_model(api) == health_before,
            f"preview mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
 
 
-@case
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def default_and_null_preview_match_chat_default(api: Api) -> None:
-    """F2: omitted, null, and model-faker /v1/route preview the current default without d3/auto, matching Chat."""
+    """F2: omitted, null, and model-faker /v1/route preview the current default without d3/auto, matching Chat.
+
+    Manual: needs a server started with --auto-model and installed candidates,
+    FLM_TEST_AUTO_MODEL=on, and FLM_TEST_AUTO_D3, FLM_TEST_AUTO_EMPTY and FLM_TEST_NO_ENGINE set
+    to match it.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
         raise Skip("requires FLM_TEST_AUTO_MODEL=on with installed candidates")
 
@@ -388,7 +457,7 @@ def default_and_null_preview_match_chat_default(api: Api) -> None:
            f"default/null preview mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
 
 
-@case
+@case(tier="core", os_reviewed=OS_REVIEWED)
 def routed_chat_json_sse_headers_and_named_isolation(api: Api) -> None:
     """Real auto Chat returns canonical executing tag in JSON and every SSE frame (incl usage), plus x-flm-route & CORS."""
     if auto_mode() != "on" or os.getenv("FLM_TEST_NO_ENGINE") == "1" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
@@ -446,10 +515,68 @@ def routed_chat_json_sse_headers_and_named_isolation(api: Api) -> None:
         if mode != "off":
             expect("x-flm-route" not in exposed(hdr_n), "named/default exposed x-flm-route")
 
+    # 4. WP-71 Q1/Q2: client tag reuse stays pinned on named follow-ups (no x-flm-route, exact tag preserved,
+    #    errors fail on the pinned tag rather than rerouting), and Agent-class auto preview/Chat surfaces
+    #    agent-below-target on scoped pools whenever only Tier 2/3/unranked qualify.
+    followup_msgs = [
+        {"role": "user", "content": "Answer with one word: what is the capital of France?"},
+        {"role": "assistant", "content": "Paris"},
+        {"role": "user", "content": "Reply with OK."},
+    ]
+    st_f, hdr_f, raw_f = raw_request(
+        api, "POST", CHAT,
+        json.dumps({"model": served_tag, "messages": followup_msgs, "max_tokens": 8, "temperature": 0, "think": False}).encode(),
+    )
+    expect(st_f == 200 and json.loads(raw_f).get("model") == served_tag, f"Q1 pinned follow-up failed: {st_f} {raw_f[:200]!r}")
+    expect(not hdr_f.get_all("x-flm-route"), "Q1 pinned follow-up unexpectedly emitted x-flm-route")
+    # Pinned follow-up failure stays an error on the named path and never silently falls back to Auto.
+    st_fe, hdr_fe, raw_fe = raw_request(
+        api, "POST", CHAT,
+        json.dumps({"model": served_tag, "messages": followup_msgs, "reasoning_effort": "totally-invalid", "max_tokens": 4}).encode(),
+    )
+    expect(st_fe == 400 and not hdr_fe.get_all("x-flm-route"), f"Q1 pinned error fell back or emitted route header: {st_fe} {raw_fe[:200]!r}")
 
-@case
+    agent_hist_msgs = [
+        {"role": "user", "content": "Check status."},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_wp71_1", "type": "function", "function": {"name": "status", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_wp71_1", "content": "OK"},
+        {"role": "user", "content": "Reply with OK."},
+    ]
+    st_ap, _, agent_prev = call(api, "POST", ROUTE, {"model": "auto", "messages": agent_hist_msgs})
+    expect(st_ap == 200, f"WP-71 agent history preview failed: {st_ap} {agent_prev}")
+    agent_reasons = agent_prev.get("reasons") or []
+    if uses_capability_policy(agent_prev):
+        expect("class:agent" in agent_reasons and "agent_signal:tool_history" in agent_reasons,
+               f"agent preview missing class/signal reasons: {agent_reasons}")
+        selected_tier = next((r.split(":", 1)[1] for r in agent_reasons if r.startswith("selected_tier:")), "")
+        if selected_tier in ("tier2", "tier3", "unranked"):
+            expect(agent_prev.get("rule") == "agent-below-target" and "fallback:agent_below_target" in agent_reasons,
+                   f"Q2 weak-only agent preview must report agent-below-target: {agent_prev}")
+            st_ac, hdr_ac, raw_ac = raw_request(
+                api, "POST", CHAT,
+                json.dumps({"model": "auto", "messages": agent_hist_msgs, "max_tokens": 8, "temperature": 0, "think": False}).encode(),
+            )
+            expect(st_ac == 200 and json.loads(raw_ac).get("model") == agent_prev["model"],
+                   f"Q2 weak-only agent chat failed: {st_ac} {raw_ac[:200]!r}")
+            expect((hdr_ac.get_all("x-flm-route") or []) == ["agent-below-target"],
+                   f"Q2 weak-only agent chat x-flm-route mismatch: {hdr_ac.get_all('x-flm-route')}")
+        elif selected_tier in ("tier0", "tier1"):
+            expect(agent_prev.get("rule") != "agent-below-target",
+                   f"Tier 0/1 agent preview must not report agent-below-target: {agent_prev}")
+    else:
+        expect(agent_prev.get("rule") in ("single-candidate", "rules-only"),
+               f"out-of-scope pool unexpected agent rule: {agent_prev}")
+
+
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def dual_device_busy_bypass(api: Api) -> None:
-    """While NPU is busy streaming, auto bypasses to warm idle GPU without waiting/reloading; and reversed."""
+    """WP-71 dual-device load policy: same-tier peers bypass busy device with overlap; weaker peer never preempts stronger tier.
+
+    Manual: needs a warm dual-device (NPU and GPU) server started with --auto-model,
+    FLM_TEST_AUTO_MODEL=on and FLM_TEST_AUTO_DUAL=1.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DUAL") != "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":
         raise Skip("set FLM_TEST_AUTO_MODEL=on FLM_TEST_AUTO_DUAL=1 on a warm dual-device server")
     status, _, ps = call(api, "GET", "/api/ps")
@@ -458,70 +585,156 @@ def dual_device_busy_bypass(api: Api) -> None:
     expect("npu" in by_dev and "gpu" in by_dev, f"expected both NPU and GPU warm: {by_dev}")
     npu_tag, gpu_tag = by_dev["npu"], by_dev["gpu"]
 
-    for busy_tag, peer_tag in ((npu_tag, gpu_tag), (gpu_tag, npu_tag)):
+    def probe_while_busy(busy_tag: str, auto_payload: dict[str, Any],
+                         expected_model: str) -> tuple[dict[str, Any], http.client.HTTPMessage, float, float]:
         started = threading.Event()
         long_end = [0.0]
 
         def run_long():
-            st, _, _, done = read_sse_stream(
+            st, _, long_chunks, done = read_sse_stream(
                 api,
                 {"model": busy_tag, "messages": user("Explain in detail how a four-stroke petrol engine works."),
                  "stream": True, "think": False, "temperature": 0, "min_tokens": 120, "max_tokens": 120},
                 on_first_delta=started.set,
             )
             long_end[0] = time.monotonic()
-            expect(st == 200 and done, f"long stream on {busy_tag} failed: {st} {done}")
+            expect(st == 200 and done and len(long_chunks) >= 20,
+                   f"long stream on {busy_tag} failed or too short: st={st} done={done} chunks={len(long_chunks)}")
+            expect(not any(isinstance(c, dict) and "error" in c for c in long_chunks),
+                   f"long stream on {busy_tag} contained SSE error: {long_chunks[-3:]}")
+            long_reasons = [ch.get("finish_reason") for c in long_chunks if isinstance(c, dict)
+                            for ch in (c.get("choices") or []) if ch.get("finish_reason") is not None]
+            expect(any(fr in ("stop", "length") for fr in long_reasons),
+                   f"long stream on {busy_tag} lacked terminal finish_reason: {long_reasons}")
 
+        busy_dev = "npu" if busy_tag == npu_tag else "gpu"
         with ThreadPoolExecutor(max_workers=2) as pool:
             fut = pool.submit(run_long)
             expect(started.wait(120), f"no delta from {busy_tag}")
-            st_a, hdr_a, raw_a = raw_request(
-                api, "POST", CHAT,
-                json.dumps({"model": "auto", "messages": user("What is 2+2? Answer in one word."),
-                            "max_tokens": 8, "temperature": 0, "think": False}).encode(),
-            )
+            st_bp, _, prev_busy = call(api, "POST", ROUTE, auto_payload)
+            expect(st_bp == 200 and prev_busy.get("device_state", {}).get(f"{busy_dev}_busy") is True,
+                   f"expected {busy_dev}_busy=True while {busy_tag} streaming: {st_bp} {prev_busy.get('device_state')}")
+            expect(prev_busy.get("model") == expected_model,
+                   f"busy preview while {busy_tag} active expected {expected_model}, got {prev_busy.get('model')}")
+            auto_start = time.monotonic()
+            st_a, hdr_a, chunks_a, done_a = read_sse_stream(api, auto_payload)
             auto_done = time.monotonic()
             fut.result()
-        expect(st_a == 200, f"busy bypass auto failed: {st_a} {raw_a[:200]!r}")
-        reply_a = json.loads(raw_a)
-        expect(reply_a["model"] == peer_tag, f"expected bypass to {peer_tag} while {busy_tag} busy, got {reply_a['model']}")
-        expect((hdr_a.get_all("x-flm-route") or []) == ["rules-only"], f"expected rules-only bypass header: {hdr_a.get_all('x-flm-route')}")
-        expect(auto_done < long_end[0], f"auto did not finish on {peer_tag} before {busy_tag} ended ({auto_done} vs {long_end[0]})")
+            expect(auto_start < long_end[0],
+                   f"long stream on {busy_tag} already ended before Auto Chat started ({auto_start} vs {long_end[0]})")
+            expect(st_a == 200 and done_a and chunks_a,
+                   f"busy auto stream failed while {busy_tag} streaming: {st_a} {done_a} {chunks_a[:1]!r}")
+            expect(not any(isinstance(c, dict) and "error" in c for c in chunks_a),
+                   f"busy auto stream contained SSE error chunk: {chunks_a}")
+            finish_reasons = [ch.get("finish_reason") for c in chunks_a if isinstance(c, dict)
+                              for ch in (c.get("choices") or []) if ch.get("finish_reason") is not None]
+            expect(any(fr in ("stop", "length", "tool_calls") for fr in finish_reasons),
+                   f"busy auto stream lacked successful terminal finish_reason: {finish_reasons}")
+            models = {c["model"] for c in chunks_a if isinstance(c, dict) and "model" in c}
+            expect(len(models) == 1, f"expected one canonical model in SSE stream, got {models}")
+            return {"model": next(iter(models))}, hdr_a, auto_done, long_end[0]
 
-    # SOL-02: busy GPU + tools still bypasses to warm idle NPU (both models support tools).
-    started = threading.Event()
-    long_end = [0.0]
+    # Read authoritative per-device tier, effective context_length, and tool eligibility from idle /v1/route
+    # BEFORE probing busy devices so expected winners are derived independently of the busy behavior under test.
+    plain_auto = {"model": "auto", "messages": user("What is 2+2? Answer in one word."),
+                  "stream": True, "max_tokens": 8, "temperature": 0, "think": False}
+    tools_auto = {"model": "auto", "messages": user("What is 2+2? Answer in one word."),
+                  "tools": WEATHER_TOOLS, "stream": True, "max_tokens": 8, "temperature": 0, "think": False}
+    st_idle, _, prev_idle = call(api, "POST", ROUTE, plain_auto)
+    expect(st_idle == 200, f"idle auto preview failed: {st_idle} {prev_idle}")
+    preferred_tag = prev_idle["model"]
+    other_tag = gpu_tag if preferred_tag == npu_tag else npu_tag
 
-    def run_gpu_long():
-        st, _, _, done = read_sse_stream(
-            api,
-            {"model": gpu_tag, "messages": user("Explain in detail how a four-stroke petrol engine works."),
-             "stream": True, "think": False, "temperature": 0, "min_tokens": 120, "max_tokens": 120},
-            on_first_delta=started.set,
-        )
-        long_end[0] = time.monotonic()
-        expect(st == 200 and done, f"long GPU stream failed: {st} {done}")
+    cand_by_id = {c["id"]: c for c in (prev_idle.get("candidates") or []) if c.get("eligible")}
+    expect(npu_tag in cand_by_id and gpu_tag in cand_by_id, f"expected both warm residents eligible: {cand_by_id}")
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut = pool.submit(run_gpu_long)
-        expect(started.wait(120), f"no delta from {gpu_tag}")
-        st_t, hdr_t, raw_t = raw_request(
-            api, "POST", CHAT,
-            json.dumps({"model": "auto", "messages": user("What is 2+2? Answer in one word."),
-                        "tools": WEATHER_TOOLS, "max_tokens": 8, "temperature": 0, "think": False}).encode(),
-        )
-        auto_done = time.monotonic()
-        fut.result()
-    expect(st_t == 200, f"busy GPU + tools bypass failed: {st_t} {raw_t[:200]!r}")
-    reply_t = json.loads(raw_t)
-    expect(reply_t["model"] == npu_tag, f"busy GPU + tools expected warm NPU {npu_tag}, got {reply_t['model']}")
-    expect((hdr_t.get_all("x-flm-route") or []) == ["rules-only"], f"busy GPU + tools route header: {hdr_t.get_all('x-flm-route')}")
-    expect(auto_done < long_end[0], f"busy GPU + tools did not finish on {npu_tag} before {gpu_tag} ended")
+    # Use a 2-turn plain history so live d3 is deterministically skipped (Reliable class)
+    # and the per-backend probe reports the tier of the backend's reliable winner, not a Fast-class model.
+    tier_probe_msgs = [
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello"},
+        {"role": "user", "content": "Continue."},
+    ]
+
+    # Known WP-71 tiers for common dual-device peer packages when shared-family backend override
+    # keeps a stronger peer in the per-backend preview (e.g. qwen3.5-oga-hipep:9b under backend="flm").
+    KNOWN_PEER_TIERS = {
+        "qwen3.5:4b": "tier3",
+        "qwen3.5:2b": "tier3",
+        "qwen3.5:0.8b": "tier3",
+        "gemma3:4b": "tier3",
+        "gemma3-oga-hipep:4b": "tier3",
+        "gemma4-it:e2b": "tier3",
+        "minicpm-v-4.7-oga-hipep:1b": "tier3",
+        "qwen3.5:9b": "tier1",
+        "qwen3.5-oga-hipep:9b": "tier1",
+        "gemma4-it:12b": "tier1",
+        "gemma4-it-oga-hipep:12b": "tier1",
+    }
+
+    def tier_for_tag(target_tag: str, backend_name: str) -> str:
+        st_b, _, prev_b = call(api, "POST", ROUTE, {**plain_auto, "messages": tier_probe_msgs, "backend": backend_name})
+        expect(st_b == 200, f"per-backend preview {backend_name} failed: {st_b} {prev_b}")
+        if prev_b.get("model") == target_tag:
+            return next((r.split(":", 1)[1] for r in (prev_b.get("reasons") or []) if r.startswith("selected_tier:")), "")
+        return KNOWN_PEER_TIERS.get(target_tag, "")
+
+    if uses_capability_policy(prev_idle):
+        pref_tier = next((r.split(":", 1)[1] for r in (prev_idle.get("reasons") or []) if r.startswith("selected_tier:")), "")
+        if not pref_tier:
+            pref_tier = tier_for_tag(preferred_tag, cand_by_id[preferred_tag]["backend"])
+        other_tier = tier_for_tag(other_tag, cand_by_id[other_tag]["backend"])
+        expect(bool(pref_tier) and bool(other_tier), f"missing selected_tier reasons: {pref_tier!r}, {other_tier!r}")
+        expect_bypass = (pref_tier == other_tier and
+                         cand_by_id[preferred_tag].get("context_length") == cand_by_id[other_tag].get("context_length"))
+    else:
+        expect_bypass = True
+
+    # 1. While the non-preferred peer is busy, Auto routes immediately to preferred_tag with measured overlap.
+    reply1, hdr1, done1, end1 = probe_while_busy(other_tag, plain_auto, preferred_tag)
+    expect(reply1["model"] == preferred_tag, f"expected {preferred_tag} while {other_tag} busy, got {reply1['model']}")
+    expect((hdr1.get_all("x-flm-route") or []) == ["rules-only"], f"unexpected x-flm-route: {hdr1.get_all('x-flm-route')}")
+    expect(done1 < end1, f"auto did not finish on {preferred_tag} before {other_tag} ended ({done1} vs {end1})")
+
+    # 2. While preferred_tag is busy, assert the independently computed winner (bypass ONLY on equal tier + context).
+    expected_busy_plain = other_tag if expect_bypass else preferred_tag
+    reply2, hdr2, done2, end2 = probe_while_busy(preferred_tag, plain_auto, expected_busy_plain)
+    expect(reply2["model"] == expected_busy_plain,
+           f"busy {preferred_tag} expected {expected_busy_plain} (expect_bypass={expect_bypass}), got {reply2['model']}")
+    expect((hdr2.get_all("x-flm-route") or []) == ["rules-only"], f"unexpected x-flm-route: {hdr2.get_all('x-flm-route')}")
+    if expect_bypass:
+        expect(done2 < end2, f"same-tier bypass did not overlap ({done2} vs {end2})")
+
+    # 3. Busy preferred_tag + optional tools exercises both multi-candidate and singleton tool pools
+    #    (including when only the non-preferred peer supports tools).
+    st_tp, _, prev_tools = call(api, "POST", ROUTE, tools_auto)
+    expect(st_tp == 200, f"idle tools preview failed: {st_tp} {prev_tools}")
+    tool_elig = {c["id"] for c in (prev_tools.get("candidates") or []) if c.get("eligible")}
+    expect(bool(tool_elig), f"expected at least one tool-eligible candidate: {prev_tools}")
+    if len(tool_elig) == 1:
+        expected_tools_tag = next(iter(tool_elig))
+        expected_tools_rule = prev_tools.get("rule") or "single-candidate"
+        expect_tools_overlap = expected_tools_tag != preferred_tag
+    else:
+        expect_tools_overlap = expect_bypass and (other_tag in tool_elig) and (preferred_tag in tool_elig)
+        expected_tools_tag = (other_tag if expect_tools_overlap
+                              else (preferred_tag if preferred_tag in tool_elig else prev_tools["model"]))
+        expected_tools_rule = "rules-only"
+    reply_t, hdr_t, done_t, end_t = probe_while_busy(preferred_tag, tools_auto, expected_tools_tag)
+    expect(reply_t["model"] == expected_tools_tag,
+           f"busy {preferred_tag} + tools expected {expected_tools_tag}, got {reply_t['model']}")
+    expect((hdr_t.get_all("x-flm-route") or []) == [expected_tools_rule],
+           f"busy + tools route header: {hdr_t.get_all('x-flm-route')} (expected {[expected_tools_rule]})")
+    if expect_tools_overlap:
+        expect(done_t < end_t, f"tools bypass did not overlap ({done_t} vs {end_t})")
 
 
-@case
+@case(tier="manual", os_reviewed="the test reads its WAV fixture itself; routing is OS-neutral host code")
 def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
-    """Warm r2t2 via /v1/audio/transcriptions preserves named/default audio-via-Chat while literal auto excludes r2t2."""
+    """Warm r2t2 via /v1/audio/transcriptions preserves named/default audio-via-Chat while literal auto excludes r2t2.
+
+    Manual: needs r2t2 installed and no -a sidecar, FLM_TEST_R2T2_AUDIO (and FLM_TEST_R2T2_MODEL).
+    """
     wav_path = os.getenv("FLM_TEST_R2T2_AUDIO")
     r2t2_tag = os.getenv("FLM_TEST_R2T2_MODEL", "r2t2:1.7b")
     if not wav_path:
@@ -573,9 +786,13 @@ def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
     expect(st2 == 200, f"r2t2 transcription follow-up failed: {st2} {raw2[:300]!r}")
 
 
-@case
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def disjoint_capabilities_return_404(api: Api) -> None:
-    """Q2: combined capabilities across models do not satisfy a request needing both on one candidate."""
+    """Q2: combined capabilities across models do not satisfy a request needing both on one candidate.
+
+    Manual: needs a server started with --auto-model whose candidates split the capabilities,
+    FLM_TEST_AUTO_MODEL=on and FLM_TEST_AUTO_DISJOINT=1.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DISJOINT") != "1":
         raise Skip("set FLM_TEST_AUTO_MODEL=on FLM_TEST_AUTO_DISJOINT=1")
     payload = {
@@ -592,9 +809,13 @@ def disjoint_capabilities_return_404(api: Api) -> None:
         expect(status == 404 and body["error"]["param"] == "model", f"disjoint {path}: {status} {body}")
 
 
-@case
+@case(tier="manual", os_reviewed=OS_REVIEWED)
 def pinned_named_promotion_vs_routed_deferred(api: Api) -> None:
-    """F11: eligible named pinned Chat restores parent promotion before post-load validation, while auto Chat stays deferred."""
+    """F11: eligible named pinned Chat restores parent promotion before post-load validation, while auto Chat stays deferred.
+
+    Manual: needs a warm dual-device (NPU and GPU) server started with --auto-model,
+    FLM_TEST_AUTO_MODEL=on and FLM_TEST_AUTO_DUAL=1.
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DUAL") != "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":
         raise Skip("set FLM_TEST_AUTO_MODEL=on FLM_TEST_AUTO_DUAL=1 on a warm dual-device server")
     status, _, ps = call(api, "GET", "/api/ps")
@@ -603,47 +824,326 @@ def pinned_named_promotion_vs_routed_deferred(api: Api) -> None:
     expect("npu" in by_dev and "gpu" in by_dev, f"expected both NPU and GPU warm: {by_dev}")
     npu_tag, gpu_tag = by_dev["npu"], by_dev["gpu"]
 
-    # Ensure npu_tag is the current default before testing promotion toward gpu_tag.
-    if health_model(api) != npu_tag:
+    # 1. Determine which warm resident Auto selects for post-slot validation, then make the OTHER resident default
+    #    so the routed-promotion control always exercises its branch positively.
+    # An unresolvable json_schema $ref passes media/request preflight and /v1/route, reaches
+    # slot selection and named promotion, and fails at post-slot make_constraint() before
+    # routed deferred promotion on both native NPU and HiPEP models.
+    post_slot_msgs = user("Prove that there are infinitely many primes.")
+    bad_schema_fmt = {
+        "type": "json_schema",
+        "json_schema": {"name": "bad_ref", "schema": {"$ref": "#/$defs/missing"}},
+    }
+    bad_base_payload = {
+        "messages": post_slot_msgs,
+        "max_tokens": 4,
+        "response_format": bad_schema_fmt,
+    }
+    bad_auto_payload = {"model": "auto", **bad_base_payload}
+    st_p, _, prev = call(api, "POST", ROUTE, bad_auto_payload)
+    expect(st_p == 200 and prev.get("model") in (npu_tag, gpu_tag), f"routed preview failed: {st_p} {prev}")
+    target_tag = prev["model"]
+    elig_ids = {c["id"] for c in (prev.get("candidates") or []) if c.get("eligible") is True}
+    expect(npu_tag in elig_ids and gpu_tag in elig_ids,
+           f"post-slot schema failure must not filter warm residents before slot selection: {elig_ids}")
+    initial_default = gpu_tag if target_tag == npu_tag else npu_tag
+
+    if health_model(api) != initial_default:
         st_w, _, raw_w = raw_request(
             api, "POST", CHAT,
-            json.dumps({"model": npu_tag, "messages": user("Hi"), "max_tokens": 1, "temperature": 0, "think": False}).encode(),
+            json.dumps({"model": initial_default, "messages": user("Hi"), "max_tokens": 1, "temperature": 0, "think": False}).encode(),
         )
-        expect(st_w == 200, f"failed to make {npu_tag} default: {st_w} {raw_w[:200]!r}")
-    expect(health_model(api) == npu_tag, f"expected default {npu_tag}, got {health_model(api)}")
+        expect(st_w == 200, f"failed to make {initial_default} default: {st_w} {raw_w[:200]!r}")
+    expect(health_model(api) == initial_default, f"expected default {initial_default}, got {health_model(api)}")
 
-    # 1. Routed Chat that selects gpu_tag and fails post-load validation must NOT promote gpu_tag.
-    hard_prompt = "Prove that there are infinitely many primes and explain every step rigorously."
-    if os.getenv("FLM_TEST_AUTO_D3") == "0":
-        hard_prompt += " " + ("Verify every invariant carefully across concurrent readers and writers. " * 40)
-    bad_asst_img_msgs = [
-        {"role": "assistant", "content": [
-            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PIXEL}"}},
-        ]},
-        {"role": "user", "content": hard_prompt},
-    ]
-    st_p, _, prev = call(api, "POST", ROUTE, {"model": "auto", "messages": bad_asst_img_msgs})
-    if st_p == 200 and prev.get("model") == gpu_tag:
-        st_r, hdr_r, raw_r = raw_request(
-            api, "POST", CHAT,
-            json.dumps({"model": "auto", "messages": bad_asst_img_msgs, "max_tokens": 4}).encode(),
-        )
-        expect(st_r == 400, f"expected 400 for routed assistant image_url, got {st_r} {raw_r[:200]!r}")
-        expect(not hdr_r.get_all("x-flm-route"), "failed routed chat emitted x-flm-route")
-        expect(health_model(api) == npu_tag,
-               f"failed routed chat promoted default from {npu_tag} to {health_model(api)}")
+    # Re-preview the exact failing payload AFTER changing default to prove Auto still targets
+    # target_tag (!= initial_default), so eager routed promotion cannot hide behind a default flip.
+    st_p2, _, prev2 = call(api, "POST", ROUTE, bad_auto_payload)
+    expect(st_p2 == 200 and prev2.get("model") == target_tag and prev2.get("model") != initial_default,
+           f"default change flipped Auto target away from {target_tag}: {st_p2} {prev2}")
 
-    # 2. Eligible named pinned Chat on gpu_tag that fails post-load validation restores parent promotion to gpu_tag.
-    bad_named_payload = {
-        "model": gpu_tag,
-        "messages": [{"role": "user", "content": [{"type": "image_raw", "image_raw": {}}]}],
-        "max_tokens": 4,
-    }
+    # Routed Chat that selects target_tag and fails post-slot make_constraint() must NOT promote target_tag.
+    st_r, hdr_r, raw_r = raw_request(
+        api, "POST", CHAT,
+        json.dumps(bad_auto_payload).encode(),
+    )
+    body_r = json.loads(raw_r)
+    err_r = body_r.get("error", {}).get("message", "")
+    expect(st_r == 400 and bool(err_r), f"expected post-slot schema refusal, got {st_r} {raw_r[:200]!r}")
+    expect(not hdr_r.get_all("x-flm-route"), "failed routed chat emitted x-flm-route")
+    expect(health_model(api) == initial_default,
+           f"failed routed chat promoted default from {initial_default} to {health_model(api)}")
+
+    # 2. Eligible named pinned Chat on target_tag with the same post-slot failure restores parent promotion to target_tag.
+    bad_named_payload = {"model": target_tag, **bad_base_payload}
     st_n, hdr_n, raw_n = raw_request(api, "POST", CHAT, json.dumps(bad_named_payload).encode())
-    expect(st_n == 400, f"expected 400 for named pinned image_raw failure, got {st_n} {raw_n[:200]!r}")
+    body_n = json.loads(raw_n)
+    err_n = body_n.get("error", {}).get("message", "")
+    expect(st_n == 400 and err_n == err_r,
+           f"expected identical post-slot refusal on named path ({err_r!r}), got {st_n} {raw_n[:200]!r}")
     expect(not hdr_n.get_all("x-flm-route"), "failed named chat emitted x-flm-route")
-    expect(health_model(api) == gpu_tag,
-           f"eligible named pinned chat did not restore parent promotion to {gpu_tag}: got {health_model(api)}")
+    expect(health_model(api) == target_tag,
+           f"eligible named pinned chat did not restore parent promotion to {target_tag}: got {health_model(api)}")
+
+
+@case(tier="manual", os_reviewed=OS_REVIEWED)
+def two_model_pinned_handoff_and_unavailable_control(api: Api) -> None:
+    """WP-71 Q1 two-model handoff: interleaved pinned tags stay pinned (even for the weaker peer with tool results)
+    and an unknown pinned tag returns 404 without silently falling back to another eligible model (non-destructive).
+
+    Manual: needs a warm dual-device (NPU and GPU) server started with --auto-model,
+    FLM_TEST_AUTO_MODEL=on and FLM_TEST_AUTO_DUAL=1.
+    """
+    if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_DUAL") != "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":
+        raise Skip("set FLM_TEST_AUTO_MODEL=on FLM_TEST_AUTO_DUAL=1 on a warm dual-device server")
+    status, _, ps = call(api, "GET", "/api/ps")
+    expect(status == 200, str(ps))
+    by_dev = {m["details"].get("device"): m["name"] for m in ps["models"]}
+    expect("npu" in by_dev and "gpu" in by_dev, f"expected both NPU and GPU warm: {by_dev}")
+    npu_tag, gpu_tag = by_dev["npu"], by_dev["gpu"]
+
+    # 1. Conversation A starts with literal "auto" and records its canonical tag.
+    st_a1, hdr_a1, raw_a1 = raw_request(
+        api, "POST", CHAT,
+        json.dumps({"model": "auto", "messages": user("Reply with A1."), "max_tokens": 8,
+                    "temperature": 0, "think": False}).encode(),
+    )
+    expect(st_a1 == 200 and bool(hdr_a1.get_all("x-flm-route")), f"conv A turn 1 failed: {st_a1} {raw_a1[:200]!r}")
+    tag_a = json.loads(raw_a1)["model"]
+    expect(tag_a in (npu_tag, gpu_tag), f"conv A picked unexpected model {tag_a} (warm: {by_dev})")
+    tag_b = gpu_tag if tag_a == npu_tag else npu_tag
+
+    # 2. Conversation B pins the OTHER warm resident (which would NOT win fresh Auto) on a named tool-result turn;
+    #    FLM must stay pinned to tag_b with no x-flm-route header.
+    tool_result_msgs = [
+        {"role": "user", "content": "Check status."},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_pin_b", "type": "function", "function": {"name": "status", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_pin_b", "content": "OK"},
+        {"role": "user", "content": "Reply with B1."},
+    ]
+    st_b, hdr_b, raw_b = raw_request(
+        api, "POST", CHAT,
+        json.dumps({"model": tag_b, "messages": tool_result_msgs, "max_tokens": 8,
+                    "temperature": 0, "think": False}).encode(),
+    )
+    expect(st_b == 200 and json.loads(raw_b).get("model") == tag_b,
+           f"pinned conv B on {tag_b} failed or switched: {st_b} {raw_b[:200]!r}")
+    expect(not hdr_b.get_all("x-flm-route"), "pinned conv B unexpectedly emitted x-flm-route")
+
+    # 3. Conversation A continues pinned to tag_a right after B without losing its pin or emitting x-flm-route.
+    conv_a_turn2 = [
+        {"role": "user", "content": "Reply with A1."},
+        {"role": "assistant", "content": "A1"},
+        {"role": "user", "content": "Reply with A2."},
+    ]
+    st_a2, hdr_a2, raw_a2 = raw_request(
+        api, "POST", CHAT,
+        json.dumps({"model": tag_a, "messages": conv_a_turn2, "max_tokens": 8,
+                    "temperature": 0, "think": False}).encode(),
+    )
+    expect(st_a2 == 200 and json.loads(raw_a2).get("model") == tag_a,
+           f"pinned conv A turn 2 on {tag_a} failed or switched: {st_a2} {raw_a2[:200]!r}")
+    expect(not hdr_a2.get_all("x-flm-route"), "pinned conv A turn 2 unexpectedly emitted x-flm-route")
+
+    # 4. Unavailable pinned tag must fail with 404 on model and never silently fall back to an eligible peer.
+    st_u, hdr_u, raw_u = raw_request(
+        api, "POST", CHAT,
+        json.dumps({"model": "no-such-pinned-wp71:1b", "messages": user("Hi"), "max_tokens": 4}).encode(),
+    )
+    body_u = json.loads(raw_u)
+    expect(st_u == 404 and body_u.get("error", {}).get("param") == "model",
+           f"unavailable pinned tag did not return 404 on model: {st_u} {raw_u[:200]!r}")
+    expect(not hdr_u.get_all("x-flm-route"), "unavailable pinned tag emitted x-flm-route")
+
+
+@case(tier="manual", os_reviewed=OS_REVIEWED)
+def tool_image_history_routing(api: Api) -> None:
+    """Only route interleaved tool results to a model that preserves their order.
+
+    Manual: needs --auto-model with --auto-models qwen3vl-it:4b,gemma4-it:e2b
+    (FLM_TEST_TOOL_IMAGE_POOL=both) or gemma4-it:e2b alone (FLM_TEST_TOOL_IMAGE_POOL=e2b).
+    """
+    pool = os.getenv("FLM_TEST_TOOL_IMAGE_POOL")
+    if pool not in ("both", "e2b"):
+        raise Skip("requires an explicit tool-image routing pool")
+    from test_images import RED_PNG, data_url, image_part
+    qwen, gemma = "qwen3vl-it:4b", "gemma4-it:e2b"
+    payload = api.body([{"role":"user", "content":"Name just the dominant color."},
+                        {"role":"assistant", "content":None, "tool_calls":[{"id":"A", "type":"function",
+                         "function":{"name":"camera", "arguments":"{}"}}]},
+                        {"role":"tool", "tool_call_id":"A", "content":[image_part(data_url(RED_PNG)),
+                         {"type":"text", "text":"Camera image."}]}], max_tokens=24, model="auto")
+    def state():
+        status, _, installed = call(api, "GET", "/v1/models?installed=true")
+        expect(status == 200, str(installed))
+        return ps_models(api), health_model(api), sorted(m["id"] for m in installed["data"])
+    before = state()
+    for path in (ROUTE, CHAT):
+        for tag, param in [(gemma,"messages[2].content[1].text"),
+                           ("qwen3vl-flash:4b","messages[2].content[0].image_url")]:
+            status, _, body = call(api, "POST", path, dict(payload, model=tag, stream=True))
+            expect(status == 400 and body["error"]["param"] == param, f"{path} {tag}: {status} {body}")
+    expect(state() == before, "named refusal downloaded or changed a resident model")
+    for choice in ({}, {"tool_choice":"none"}):
+        for path in (ROUTE, CHAT):
+            status, _, body = call(api, "POST", path, dict(payload, **choice), timeout=120)
+            if pool == "both":
+                expect(status == 200 and body.get("model") == qwen, f"{path}: {status} {body}")
+                if path == ROUTE:
+                    expect(body.get("rule") == "agent-below-target", f"expected Q2 agent-below-target on Tier 3 tool history: {body}")
+                if path == CHAT:
+                    expect("red" in body["choices"][0]["message"]["content"].lower(), str(body))
+            else:
+                expect(status == 404 and "ordered tool images" in body["error"]["message"], f"{path}: {status} {body}")
+    if pool == "e2b":
+        expect(state() == before, "auto refusal changed resident or installed models")
+
+
+@case(tier="manual", os_reviewed=OS_REVIEWED)
+def candidate_context_fit_tool_history(api: Api) -> None:
+    """WP-57: per-candidate exact context check for Qwen3.5 text/tool histories without mutating residency.
+
+    Manual: needs a server started with --auto-model and a live engine, FLM_TEST_AUTO_MODEL=on,
+    and a warm qwen3.5 resident.
+    """
+    if auto_mode() != "on" or os.getenv("FLM_TEST_NO_ENGINE") == "1" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1":
+        raise Skip("requires FLM_TEST_AUTO_MODEL=on with live engine")
+    residents = ps_models(api)
+    if not any(tag.startswith("qwen3.5") for tag in residents):
+        raise Skip(f"requires a warm qwen3.5 resident, got {residents}")
+
+    def archive_payload(count: int, model: str = "auto", max_tokens: int = 8,
+                        user_prompt: str = "Acknowledge with just OK.") -> dict:
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "archive",
+                "description": "Store IDs.",
+                "parameters": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "integer"}}}},
+            },
+        }
+        args = json.dumps({"ids": list(range(count))}, separators=(",", ":"))
+        return {
+            "model": model,
+            "tools": [tool],
+            "max_tokens": max_tokens,
+            "think": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [
+                {"role": "user", "content": "Store the following sample IDs."},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "archive", "arguments": args}}],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "Stored."},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+
+    ps_before = ps_models(api)
+    health_before = health_model(api)
+
+    st4, _, prev4 = call(api, "POST", ROUTE, archive_payload(4))
+    expect(st4 == 200, f"4-ID preview failed: {st4} {prev4}")
+    cands4 = {c["id"]: c for c in prev4.get("candidates") or []}
+    for tag in residents:
+        if tag.startswith("qwen3.5") and tag in cands4:
+            row = cands4[tag]
+            expect(row.get("context_check") == "exact", f"{tag} should report exact context_check: {row}")
+            expect(isinstance(row.get("prompt_tokens"), int) and row["prompt_tokens"] >= 300, str(row))
+            expect(isinstance(row.get("max_output_tokens"), int) and row["max_output_tokens"] >= 8, str(row))
+
+    # Media inputs must not advertise exact counts.
+    tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="
+    st_img, _, prev_img = call(api, "POST", ROUTE, {
+        "model": "auto",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{tiny_png_b64}"}},
+        ]}],
+    })
+    if st_img == 200:
+        for row in prev_img.get("candidates") or []:
+            expect(row.get("context_check") != "exact", f"media preview advertised exact count: {row}")
+
+    # When every candidate is warm with exact context check at ctx <= 2048, the 640-ID history (~3415 tokens)
+    # must refuse 404. If a peer is cold, warm qwen3.5 residents are still excluded while the cold peer stays
+    # estimated (never substituting a warm resident's exact count).
+    if cands4 and all((c.get("context_length") or 0) <= 2048 for c in cands4.values()):
+        st640, _, prev640 = call(api, "POST", ROUTE, archive_payload(640))
+        if all(c.get("context_check") == "exact" for c in cands4.values()):
+            expect(st640 == 404, f"640-ID preview should refuse 404 when all exact at ctx<=2048, got {st640} {prev640}")
+            st640_chat, _, chat640 = call(api, "POST", CHAT, archive_payload(640))
+            expect(st640_chat == 404, f"640-ID auto chat should refuse 404 when all exact at ctx<=2048, got {st640_chat} {chat640}")
+        else:
+            expect(st640 == 200, f"640-ID preview with cold peer failed: {st640} {prev640}")
+            cands640 = {c["id"]: c for c in prev640.get("candidates") or []}
+            for tag in residents:
+                if tag.startswith("qwen3.5") and tag in cands640:
+                    expect(not cands640[tag].get("eligible") and cands640[tag].get("context_check") == "exact",
+                           f"warm over-window resident {tag} was not excluded: {cands640[tag]}")
+            for tag, row in cands640.items():
+                if not row.get("warm"):
+                    expect(row.get("context_check") != "exact", f"cold peer {tag} copied exact count: {row}")
+
+    # Check preview state isolation BEFORE issuing any Chat turns (Chat may update default_model/caches).
+    expect(ps_models(api) == ps_before and health_model(api) == health_before,
+           f"context-fit previews mutated resident state: {ps_before}/{health_before} -> {ps_models(api)}/{health_model(api)}")
+
+    # Single-warm NPU + cold GPU at ctx<=2048 with max_tokens=4096 must NOT reject warm NPU or evict it for cold GPU.
+    if "qwen3.5:4b" in residents and "qwen3.5-oga-hipep:9b" in cands4 and "qwen3.5-oga-hipep:9b" not in residents:
+        if (cands4["qwen3.5:4b"].get("context_length") or 0) <= 2048 and (cands4["qwen3.5-oga-hipep:9b"].get("context_length") or 0) <= 2048:
+            ps_pre = ps_models(api)
+            st_c_p, _, c_prev = call(api, "POST", ROUTE, archive_payload(4, model="auto", max_tokens=4096))
+            expect(st_c_p == 200 and c_prev.get("model") == "qwen3.5:4b", f"cold-peer over-budget preview wrong: {st_c_p} {c_prev}")
+            c_rows = {c["id"]: c for c in c_prev.get("candidates") or []}
+            expect(c_rows["qwen3.5:4b"].get("eligible"), str(c_rows))
+            expect(not c_rows["qwen3.5-oga-hipep:9b"].get("eligible") and c_rows["qwen3.5-oga-hipep:9b"].get("context_check") == "estimated", str(c_rows))
+            st_c_chat, _, c_chat = call(api, "POST", CHAT, archive_payload(4, model="auto", max_tokens=4096), timeout=api.timeout)
+            expect(st_c_chat == 200 and c_chat.get("model") == "qwen3.5:4b", f"cold-peer over-budget auto chat wrong: {st_c_chat} {c_chat}")
+            expect(ps_models(api) == ps_pre, f"over-budget auto chat evicted warm NPU: {ps_pre} -> {ps_models(api)}")
+
+    # Reconcile 4-ID preview exact counts with real named and auto Chat execution (SOL-06 / HYDROGEN-3).
+    st4_auto, _, chat4_auto = call(api, "POST", CHAT, archive_payload(4, model="auto"), timeout=api.timeout)
+    expect(st4_auto == 200 and chat4_auto.get("model") in cands4, f"4-ID auto chat failed: {st4_auto} {chat4_auto}")
+    for tag in sorted(t for t in residents if t.startswith("qwen3.5") and t in cands4):
+        st_n, _, chat_n = call(api, "POST", CHAT, archive_payload(4, model=tag), timeout=api.timeout)
+        expect(st_n == 200 and chat_n.get("model") == tag, f"4-ID named chat failed on {tag}: {st_n} {chat_n}")
+        pt = (chat_n.get("usage") or {}).get("prompt_tokens")
+        expect(isinstance(pt, int) and cands4[tag]["prompt_tokens"] - 4 == pt,
+               f"4-ID count mismatch on {tag}: preview={cands4[tag]['prompt_tokens']} vs usage={pt}")
+
+    # Mixed-fit boundary check when both calibrated Qwen3.5 backends are warm at ctx==2048.
+    if {"qwen3.5:4b", "qwen3.5-oga-hipep:9b"} <= set(residents) and all((c.get("context_length") or 0) == 2048 for c in cands4.values()):
+        st_mf_p, _, mf_prev = call(api, "POST", ROUTE, archive_payload(365, model="auto", max_tokens=8))
+        expect(st_mf_p == 200 and mf_prev.get("model") == "qwen3.5:4b", f"mixed-fit preview wrong: {st_mf_p} {mf_prev}")
+        mf_cands = {c["id"]: c for c in mf_prev.get("candidates") or []}
+        expect(mf_cands["qwen3.5:4b"].get("eligible") and not mf_cands["qwen3.5-oga-hipep:9b"].get("eligible"), str(mf_cands))
+        st_mf_gpu, _, _ = call(api, "POST", CHAT, archive_payload(365, model="qwen3.5-oga-hipep:9b", max_tokens=8), timeout=api.timeout)
+        expect(st_mf_gpu == 400, f"expected named GPU 400 on 365-ID fixture, got {st_mf_gpu}")
+        st_mf_chat, _, mf_chat = call(api, "POST", CHAT, archive_payload(365, model="auto", max_tokens=8), timeout=api.timeout)
+        expect(st_mf_chat == 200 and mf_chat.get("model") == "qwen3.5:4b", f"mixed-fit auto chat failed: {st_mf_chat} {mf_chat}")
+
+        # Over-budget output parity (review comment #1): at 355 IDs both prompts fit ctx=2048 (offered > 0),
+        # so max_tokens=4096 excludes strict GPU specifically on output budget (400) while native NPU caps
+        # decode at the context limit (200, finish_reason="length") — /v1/route, auto Chat, and named Chat agree.
+        long_reply_prompt = "Count from 1 to 100 separated by commas."
+        st_ob_p, _, ob_prev = call(api, "POST", ROUTE, archive_payload(355, model="auto", max_tokens=4096, user_prompt=long_reply_prompt))
+        expect(st_ob_p == 200 and ob_prev.get("model") == "qwen3.5:4b", f"over-budget preview wrong: {st_ob_p} {ob_prev}")
+        ob_cands = {c["id"]: c for c in ob_prev.get("candidates") or []}
+        expect(ob_cands["qwen3.5:4b"].get("eligible") and 0 < (ob_cands["qwen3.5:4b"].get("max_output_tokens") or 0) < 4096, str(ob_cands))
+        expect(not ob_cands["qwen3.5-oga-hipep:9b"].get("eligible") and 0 < (ob_cands["qwen3.5-oga-hipep:9b"].get("max_output_tokens") or 0) < 4096, str(ob_cands))
+        st_ob_gpu, _, _ = call(api, "POST", CHAT, archive_payload(355, model="qwen3.5-oga-hipep:9b", max_tokens=4096, user_prompt=long_reply_prompt), timeout=api.timeout)
+        expect(st_ob_gpu == 400, f"expected named GPU 400 on over-budget max_tokens=4096, got {st_ob_gpu}")
+        st_ob_npu, _, ob_npu = call(api, "POST", CHAT, archive_payload(355, model="qwen3.5:4b", max_tokens=4096, user_prompt=long_reply_prompt), timeout=api.timeout)
+        expect(st_ob_npu == 200 and ob_npu.get("model") == "qwen3.5:4b", f"expected named NPU 200 on over-budget max_tokens=4096: {st_ob_npu} {ob_npu}")
+        expect(ob_npu["choices"][0].get("finish_reason") == "length", f"expected named NPU finish_reason=length: {ob_npu}")
+        st_ob_auto, _, ob_auto = call(api, "POST", CHAT, archive_payload(355, model="auto", max_tokens=4096, user_prompt=long_reply_prompt), timeout=api.timeout)
+        expect(st_ob_auto == 200 and ob_auto.get("model") == "qwen3.5:4b", f"expected auto Chat 200 on over-budget max_tokens=4096: {st_ob_auto} {ob_auto}")
+        expect(ob_auto["choices"][0].get("finish_reason") == "length", f"expected auto Chat finish_reason=length: {ob_auto}")
 
 
 CASES = flm_api.collect(globals())

@@ -10,6 +10,8 @@
 ///       when one is dropped is the caller's business: the engine never sees a slot number or a slot count.
 ///       The state is opaque to the caller; the engine that made it allocates it, fills it, and frees it.
 ///       `version` grows when a call is added at the end of the table; a caller must not call past `struct_size`.
+///       Version 2 adds state_save / state_load, which turn a filled state into bytes and back, so a caller can keep
+///       states on disk while the engine is unloaded (serve --kv-spill-dir).
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -18,9 +20,14 @@
 extern "C" {
 #endif
 
-#define FLM_STATE_API_VERSION 1
+#define FLM_STATE_API_VERSION 2
 
 typedef struct flm_state flm_state; ///< opaque: one saved context of one engine
+
+/// a byte sink for state_save: takes `bytes` bytes, returns 0, or -1 to stop the save
+typedef int (*flm_state_write_fn)(void* ctx, const void* data, size_t bytes);
+/// a byte source for state_load: fills exactly `bytes` bytes, returns 0, or -1 when it cannot (short, unreadable)
+typedef int (*flm_state_read_fn)(void* ctx, void* data, size_t bytes);
 
 typedef struct flm_state_api {
     uint32_t version;     ///< FLM_STATE_API_VERSION the library was built with
@@ -44,6 +51,15 @@ typedef struct flm_state_api {
     int (*state_kv_from)(const flm_state* state);        ///< first position whose K/V rows it holds
     /// host bytes a state read at `length` with K/V rows from `from` on would hold; works on an unfilled state
     size_t (*state_estimate_bytes)(const flm_state* state, int length, int from);
+
+    // ---- version 2 ----
+    /// write a filled `state` through `write` as one stream of bytes, in the engine's own format.
+    /// returns 0, or -1 if the state is empty, not this engine's or cannot be saved, or `write` failed
+    int (*state_save)(const flm_state* state, flm_state_write_fn write, void* ctx);
+    /// fill an empty state (state_new of the engine that is to use it) from a stream state_save wrote, in this process
+    /// or in another run of the same library and model. returns the context length it holds, or -1 if the stream is
+    /// not this kind of state or does not match the engine's shape. state_write still checks it before using it.
+    int (*state_load)(flm_state* state, flm_state_read_fn read, void* ctx);
 } flm_state_api;
 
 #ifdef __cplusplus

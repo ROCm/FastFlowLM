@@ -2,15 +2,16 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
 # Portions of this file consist of AI-generated content.
 
-"""Post-build check for the host-programmed memtile weight path (host/seq_gen.hpp).
+"""Post-build check for the host-programmed memtile weight path and y out (host/seq_gen.hpp).
 
 The design leaves memtile S2MM0 (weight panel in), MM2S0 (lo halves out) and MM2S1 (hi halves out)
-without descriptors; the host sequence writes their descriptors, panel locks and start queues on every
-call. This verifies, in the CDO the build produced, that the static y path did not take the descriptor
-ids the host writes, that the three channels get no start descriptor, that the panel locks start at 0,
-and that the static y descriptors use the base-address and lock-id encoding the host code assumes.
+without descriptors, and with --glu (the make GLU=1 build) MM2S2 (y out) too; the host sequence writes
+their descriptors, panel locks and start queues on every call. This verifies, in the CDO the build
+produced, that the static y path did not take the descriptor ids the host writes, that those channels get
+no start descriptor, that the panel locks start at 0, and that the static y descriptors use the
+base-address and lock-id encoding the host code assumes (the host's y-out descriptors use the same locks).
 
-usage: check_memtile_bds.py <aiecc project dir or its parent> [--dump]
+usage: check_memtile_bds.py <aiecc project dir or its parent> [--glu] [--dump]
 """
 import glob, os, struct, sys
 
@@ -18,8 +19,10 @@ BD_BASE, BD_STRIDE = 0xA0000, 0x20
 LOCK_BASE, LOCK_STRIDE = 0xC0000, 0x10
 # keep in sync with host/seq_gen.hpp
 W_BDS = (18, 19, 20, 21, 22, 23, 44, 45, 46, 47)  # S2MM0 panel 0 / 1, MM2S0 + MM2S1 panel 0 / 1 (+ hybrid)
-PANEL_LOCKS = (8, 9, 10, 11)
+SPLIT_BDS = (8, 9, 10, 11, 16, 17, 32, 33, 34, 35, 36, 37, 38, 39)  # split mode ring chains (--glu only)
+PANEL_LOCKS = (8, 9, 10, 11, 12, 13)               # panel / ring locks, split mode's resident-chunk locks
 W_START_QUEUES = (0xA0604, 0xA0634, 0xA063C)  # S2MM0, MM2S0, MM2S1
+Y_OUT_BDS, Y_OUT_QUEUE = (12, 13, 14, 15), 0xA0644  # MM2S2 y out (--glu)
 MT_OWN_BASE_WORDS = 0x80000 // 4              # memtile own memory in the descriptor address space
 MT_OWN_LOCK = 64                              # memtile own locks in the descriptor lock-id space
 Y_ADDR = 0                                    # iron/gemm_tile.py MT_Y_ADDR
@@ -39,8 +42,12 @@ def commands(path):
 
 
 def main():
-    root = sys.argv[1] if len(sys.argv) > 1 else "."
+    paths = [a for a in sys.argv[1:] if not a.startswith("--")]
+    root = paths[0] if paths else "."
     dump = "--dump" in sys.argv
+    host_bds, host_queues = W_BDS, W_START_QUEUES
+    if "--glu" in sys.argv:
+        host_bds, host_queues = Y_OUT_BDS + W_BDS + SPLIT_BDS, W_START_QUEUES + (Y_OUT_QUEUE,)
     hits = glob.glob(os.path.join(root, "**", "main_aie_cdo_init.bin"), recursive=True) or \
            glob.glob(os.path.join(root, "**", "aie_cdo_init.bin"), recursive=True)
     if not hits:
@@ -75,11 +82,11 @@ def main():
                 print(f"lock {lk} init {v}")
     bad = 0
     for col in range(8):
-        for b in W_BDS:
+        for b in host_bds:
             if (col, b) in bds:
                 print(f"error: memtile col {col} BD {b} is used by the design; the host writes it")
                 bad += 1
-        for q in W_START_QUEUES:
+        for q in host_queues:
             if (col, q) in queues:
                 print(f"error: memtile col {col} start queue {q:#x} is pushed by the design")
                 bad += 1
@@ -99,7 +106,7 @@ def main():
             bad += 1
     if bad:
         return 1
-    print(f"check_memtile_bds: 8 memtiles leave BDs {W_BDS}, the weight start queues and panel locks to the host")
+    print(f"check_memtile_bds: 8 memtiles leave BDs {host_bds}, their start queues and the panel locks to the host")
     return 0
 
 

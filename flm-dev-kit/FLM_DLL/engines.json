@@ -9,12 +9,30 @@
     "vision_common"
   ],
   "engines": {
+    "bonsai_npu": {
+      "families": [
+        "bonsai"
+      ],
+      "models": [
+        "bonsai:8b"
+      ],
+      "uses": []
+    },
     "cohere_asr_npu": {
       "families": [
         "cohere-transcribe2"
       ],
       "models": [
         "cohere-transcribe2:nano"
+      ],
+      "uses": []
+    },
+    "d1o_npu": {
+      "families": [
+        "d1"
+      ],
+      "models": [
+        "d1-omni:600m"
       ],
       "uses": []
     },
@@ -43,6 +61,17 @@
         "gemma4-it:12b"
       ],
       "uses": []
+    },
+    "gemma4_moe_npu": {
+      "families": [
+        "gemma4-moe"
+      ],
+      "models": [
+        "gemma4-it:26b-a4b"
+      ],
+      "uses": [
+        "gemma4e_npu"
+      ]
     },
     "gemma4e_dflash": {
       "families": [
@@ -101,6 +130,15 @@
       ],
       "models": [
         "embed-gemma:300m"
+      ],
+      "uses": []
+    },
+    "embedding_gemma2_npu": {
+      "families": [
+        "embed-gemma2"
+      ],
+      "models": [
+        "embed-gemma2:740m"
       ],
       "uses": []
     },
@@ -188,7 +226,9 @@
       "models": [
         "lfm3:1.7b",
         "lfm3-dspark:1.7b",
-        "d1-omni:2b"
+        "d1-omni:2b",
+        "d1:2b",
+        "d1:3b"
       ],
       "uses": []
     },
@@ -211,6 +251,15 @@
       ],
       "models": [
         "minicpm5:15b-a2.5b"
+      ],
+      "uses": []
+    },
+    "flint_npu": {
+      "families": [
+        "flint1.1"
+      ],
+      "models": [
+        "flint1.1:40b-a2.5b"
       ],
       "uses": []
     },
@@ -277,6 +326,17 @@
       ],
       "models": [
         "nanbeige4.1:3b"
+      ],
+      "uses": []
+    },
+    "parakeet_tdt_npu": {
+      "families": [
+        "parakeet-tdt-v2",
+        "parakeet-tdt-v3"
+      ],
+      "models": [
+        "parakeet-tdt-v2:0.6b",
+        "parakeet-tdt-v3:0.6b"
       ],
       "uses": []
     },
@@ -370,6 +430,15 @@
         "qwen3-it:4b",
         "qwen3-tk:4b",
         "deepseek-r1-0528:8b"
+      ],
+      "uses": []
+    },
+    "qwen3_rerank_npu": {
+      "families": [
+        "qwen3-reranker"
+      ],
+      "models": [
+        "qwen3-reranker:8b"
       ],
       "uses": []
     },

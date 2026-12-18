@@ -1,0 +1,547 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+#
+# What CI tests for a change, by path: the single source of the path rules.
+#
+# Read by .github/script/ci/ci_select.py, which runs in shadow beside
+# changes.py in Build and Test's changes job: it gives the same outputs from
+# these rules, and its step summary shows where the two differ. No job
+# reads its answer yet, so a change to this file alone runs the CI unit
+# tests only (changes.py OUTSIDE_BUILD_AND_TEST; rules[] below says the
+# same). Until the cutover, changes.py is frozen except for bug fixes: a new
+# rule goes here, and test_select.py's golden replay of the last 100 merged
+# pull requests shows what it changes.
+#
+# How a path is decided:
+#   rules:  the first entry whose paths match a changed file decides what
+#           kind of file it is (its impact). Every path must match one:
+#           unknown_path: error fails the run with the entry to add.
+#           Entries overlap on purpose, a narrow one above a broad one.
+#   also:   every entry that matches adds its facets, whatever the rule:
+#           a .deb or MSI input, the from-source build, the oga-hipep path,
+#           the dev-kit link inputs. A change's answer is the union over
+#           its files.
+#   overlays.windows: pure-Windows paths and the hunk detector
+#           (platform_hunks.py) for the "windows" output; it adds and never
+#           replaces.
+#
+# The YAML is a subset (ci_select.parse_yaml): block mappings, flow lists
+# and mappings (which may span lines), quoted strings. Quote every glob.
+# Globs: ** any directories (none too), * and ? within a name, {a,b} either.
+
+version: 1
+unknown_path: error
+
+# The package variants the NPU jobs test, and the one the one-variant cases
+# run on. The Windows overlay names its hits by these.
+variants:
+  lin-xrt: {os: linux, runtime: xrt}
+  lin-hrx: {os: linux, runtime: hrx}
+  win-xrt: {os: windows, runtime: xrt}
+  win-hrx: {os: windows, runtime: hrx}
+  primary: lin-xrt
+
+# The model sets the selection will name. Until the cutover they live where
+# they are used; these are references, so nothing is kept twice
+# (test_select.py checks each still exists).
+model_sets:
+  smoke: {source: ".github/script/npu_test/plan.py", name: API_PR_BY_OS}
+  breadth: {source: ".github/script/npu_test/plan.py", name: PR_CHAT}
+  suite_default: {source: ".github/script/npu_test/plan.py", name: SUITE_MODELS}
+  gpu: {source: ".github/script/npu_test/plan.py", name: PR_GPU}
+  bench_cap: {source: ".github/script/devkit-bench/select_models.py", name: PR_CAP}
+
+# What each kind of file does to the selection. class:
+#   docs      nothing (documentation, images no build reads)
+#   bench-ci  the dev-kit bench CI, which Build and Test runs for engine or
+#             kernel source only: nothing here
+#   outside   no Build and Test job uses it: the changes job's checks only
+#   image     the kernel build image (devkit-aie-image.yml tests it)
+#   devkit    dev-kit source: its areas (the first is its own); stage:
+#             false for files no engine or staged kernel builds from
+#   code      product code: suites all, family (the families' suites, from
+#             the catalog), catalog (decided by the catalog diff) or a list;
+#             families by-path (changes.engine_families: the engine named in
+#             the path) or a list; build_only (packages build, no suite);
+#             gpu (the oga-hipep backend: Test Windows HIPEP, no NPU suite);
+#             hipep: gpu-family (a frontend: HIPEP too when its family has
+#             an oga-hipep entry)
+impacts:
+  docs: {class: docs}
+  bench-ci: {class: bench-ci}
+  ci-unit: {class: outside}         # CI no Build and Test job runs; the unit tests check it
+  outside: {class: outside}         # read by other workflows, by hand, or by nothing in CI
+  cpu-only: {class: outside}        # src/test programs cpu-tests.yml builds and runs
+  kernel-image: {class: image, areas: []}
+  kernel: {class: devkit, areas: [xclbin]}
+  engine: {class: devkit, areas: [dll]}
+  devkit-area: {class: devkit, areas: all}
+  workflow: {class: code, suites: all}   # CI that builds or tests in Build and Test
+  harness: {class: code, suites: all}    # the npu_test harness
+  suite: {class: code, suites: []}       # one npu_test suite's own files (suites per rule)
+  win-deps: {class: code, suites: all}
+  packaging: {class: code, suites: [], build_only: true}
+  gpu: {class: code, suites: [], gpu: true}
+  catalog: {class: code, suites: catalog}
+  family: {class: code, families: by-path, suites: family}
+  asr: {class: code, suites: [asr]}
+  server: {class: code, suites: all}
+  runtime: {class: code, suites: all}
+  gemma4e-ext: {class: code, families: [gemma4e, gemma4e-flash], suites: family}
+
+rules:
+  # The dev-kit bench CI, documentation included: changes.py BENCH_CI.
+  - {paths: [".github/workflows/devkit-bench.yml", ".github/workflows/devkit-bench-comment.yml",
+             ".github/actions/devkit-bench*/**", ".github/script/devkit-bench/**",
+             ".github/script/ci/test_devkit_bench*.py"], impact: bench-ci}
+
+  # Documentation and files no build reads (changes.py NON_CODE).
+  - {paths: ["docs/**", "assets/**", "src/tb_files/**", "src/iceCream.jpg", ".github/ISSUE_TEMPLATE/**",
+             ".github/PULL_REQUEST_TEMPLATE*", ".github/CODEOWNERS", ".github/FUNDING.yml", "**/.gitignore",
+             ".mailmap", "**/*.md", "**/*~"], impact: docs, ignore_case: true}
+
+  # The kernel build image: devkit-aie-image.yml builds and tests it.
+  - {paths: ["docker/aie-build*", "flm-dev-kit/FLM_Xclbin/toolchain.lock", ".github/workflows/devkit-aie-image.yml"],
+     impact: kernel-image}
+
+  # The manifest selector in shadow: its answer is read by no job yet.
+  - {paths: [".github/ci/manifest.yml", ".github/script/ci/ci_select.py", ".github/script/ci/platform_hunks.py",
+             ".github/script/ci/fixtures/**"], impact: ci-unit}
+  # The carried verdict in shadow: Build and Test's carry-verdict job runs
+  # main's copy, never the pull request's, and no job reads its answer.
+  - {paths: [".github/script/ci/carry_verdict.py"], impact: ci-unit}
+
+  # CI that no Build and Test job runs. A script is named here one by one:
+  # a new script/ci file matches no rule until someone says which kind it is.
+  - {paths: [".github/script/ci/test_*.py", ".github/script/ci/check_internal_refs.py",
+             ".github/script/ci/merge_reports.py", ".github/script/ci/ci_alert.py",
+             ".github/script/ci/mq_sweep.py",
+             ".github/script/ci/auto_label.py", ".github/script/ci/devkit_auto_swap.py",
+             ".github/script/ci/sign_files.py", ".github/script/ci/oga_hipep_tests.ps1",
+             ".github/ci/budgets.yml", ".github/script/npu_test/known_failures.json",
+             ".github/actions/{sign-dlls,sign-msi}/**",
+             ".github/workflows/{smolvla-package,cpu-tests,pr-security-scan,weekly-security-scan,auto-label}.yml",
+             ".github/workflows/{build-container,release,signing-test,ci-alert,devkit-auto-swap,devkit-swap-review}.yml",
+             ".github/workflows/mq-sweep.yml",
+             ".github/actionlint.yaml", ".github/dependabot.yml", ".github/scan_tools_configs/**"],
+     impact: ci-unit}
+  # The oga-hipep bench: Test Windows HIPEP runs it on the full tier only
+  # (its "Bench" step), so no job of a pull request does, and it is no part
+  # of the harness the suites run on; ci/test_hipep_bench.py tests it. Not
+  # in changes.py, which is frozen and still runs every suite for it
+  # (test_select.py PATH_DIFFERENCES) until the cutover.
+  - {paths: [".github/script/npu_test/bench.py"], impact: ci-unit}
+  - {paths: ["Dockerfile", ".github/script/npu_test/tools/{build_asr_eval,make_vision_assets}.py",
+             ".github/script/npu_test/assets/{test_audio.mp3,test_image2.jpg}",
+             ".github/script/assets/d3_goldens_flash.jsonl",
+             "src/{home_install.sh,update_qwen35.sh,WinSetup.ps1,CMakeSettings.json}", "src/inno/flm.iss"],
+     impact: outside}
+
+  # Package and installer inputs no test observes (changes.py BUILD_ONLY).
+  - {paths: ["debian/**", "src/wix/**", "src/inno/{get_files.bat,logo.ico}",
+             "THIRD_PARTY_NOTICES.txt", ".github/actions/{win-msi,remove-package}/**",
+             ".github/script/ci/{check_no_copyleft_libs.sh,msi_smoke.py}"], impact: packaging}
+
+  # CI that Build and Test runs (what changes.py's build_and_test_closure
+  # finds today, written out).
+  - {paths: [".github/hipep-machines.json", ".github/script/ci/hipep_machines.py"], impact: gpu}
+  - {paths: [".github/windows-deps/**", ".github/script/ci/setup_windows_deps.ps1"], impact: win-deps}
+  - {paths: [".github/workflows/{build-and-test,lin-build,win-build,devkit-engines,devkit-xclbins}.yml",
+             ".github/workflows/model-extension-build.yml",
+             ".github/actions/{detect-changes,install-package,lin-build,npu-test,win-build}/**",
+             ".github/actions/devkit-{assemble-xclbins,build-lib-lin,build-lib-win,build-xclbins}/**",
+             ".github/actions/devkit-{build-lib-assemble,build-lib-check}/**",
+             ".github/actions/devkit-{overlay-package,stage-apply,xclbin-plan}/**",
+             ".github/script/ci/{aie_image_hash,changes,check_sampler_defaults,devkit_assemble_xclbins}.py",
+             ".github/script/ci/{devkit_bench_select,devkit_check,devkit_overlay,devkit_rtp_lock,devkit_stage}.py",
+             ".github/script/ci/{devkit_swap,devkit_symbol_clash,devkit_xclbin_compare,devkit_xclbin_plan}.py",
+             ".github/script/ci/{devkit_engine_shards.py,devkit_engine_seconds.json}",
+             ".github/script/ci/{package_plan,reuse_main}.py"], impact: workflow}
+  # No catch-all for .github/workflows/: a new workflow matches no rule
+  # until it is named here or in the ci-unit rule above (one Build and Test
+  # calls through uses: must be here; test_select checks the closure).
+
+  # The npu_test harness: a suite's own files run that suite
+  # (changes.py TEST_SCOPES), anything else every suite.
+  - {paths: [".github/script/npu_test/suites/{asr,whisper}*.py", ".github/script/npu_test/assets/asr_eval/**"],
+     impact: asr}
+  - {paths: [".github/script/npu_test/suites/chat.py", ".github/script/npu_test/assets/{vision/**,test_image1.jpg}"],
+     impact: suite, suites: [chat]}
+  - {paths: [".github/script/npu_test/suites/serving.py"], impact: suite, suites: [serving]}
+  - {paths: [".github/script/npu_test/suites/prefix_cache.py"], impact: suite, suites: [prefix_cache]}
+  - {paths: [".github/script/npu_test/suites/api.py"], impact: suite, suites: [api]}
+  - {paths: [".github/script/npu_test/suites/embedding.py"], impact: suite, suites: [embedding]}
+  - {paths: [".github/script/npu_test/suites/rerank.py"], impact: suite, suites: [rerank], families: [qwen3-reranker]}
+  - {paths: [".github/script/npu_test/suites/decision.py", ".github/script/npu_test/assets/d3_goldens*.jsonl"],
+     impact: suite, suites: [decision]}
+  # The shutdown suite runs on Test Windows HIPEP only (also: hipep).
+  - {paths: [".github/script/npu_test/suites/shutdown.py", ".github/script/npu_test/console.py"], impact: suite}
+  - {paths: [".github/script/npu_test/**"], impact: harness}
+
+  # Everything else beside the product and the dev kit.
+  - {paths: ["hrx-integration/**", "third_party/**", ".gitmodules"], impact: runtime}
+
+  # The catalog: decided by its semantic diff (changes.add_catalog_files).
+  - {paths: ["src/model_list.json", "src/model_info.json"], impact: catalog}
+
+  # The oga-hipep backend (changes.py GPU_ONLY); one header of it the NPU
+  # frontends include.
+  - {paths: ["src/include/oga/oga_vision.hpp"], impact: gpu, families: [qwen3.5, minicpm-v-4.7], suites: family}
+  - {paths: ["src/{common,include}/oga/**"], impact: gpu}
+
+  # The Gemma4e engine built from source.
+  - {paths: ["src/detail/gemma4e_npu/gemma4e_audio**"], impact: gemma4e-ext, suites: [asr]}
+  - {paths: ["src/detail/**"], impact: gemma4e-ext}
+
+  # The src/test programs: the NPU suites read a few (NPU_TEST_INPUTS),
+  # cpu-tests.yml builds and runs the rest.
+  - {paths: ["src/test/openai_api_test/test_rerank.py"], impact: suite, suites: [rerank], families: [qwen3-reranker]}
+  - {paths: ["src/test/{openai_api_test,openai_usage}/**"], impact: suite, suites: [api]}
+  - {paths: ["src/test/d3_video/fixtures/**"], impact: family, families: [d3]}
+  - {paths: ["src/test/{model_extension_gemma4e,model_extension_consumer}/**"], impact: suite, suites: [chat]}
+  - {paths: ["src/test/**", "src/tests/**"], impact: cpu-only}
+
+  # The model-extension contract and its CMake, and the build's CMake.
+  - {paths: ["src/schemas/**", "src/cmake/FastFlowLMModelExtension*.cmake", "src/cmake/FastFlowLMModelExtension*.cmake.in"],
+     impact: suite, suites: [chat]}
+  - {paths: ["src/cmake/FlmAudioCodecs.cmake"], impact: asr}
+
+  # The server and the command line.
+  - {paths: ["src/server/multipart.{cpp,hpp}"], impact: asr}
+  # The rerank endpoint dispatches to the Qwen3 reranker alone (changes.py SUBSYSTEMS).
+  - {paths: ["src/server/rerank_handler.cpp"], impact: family, families: [qwen3-reranker]}
+  - {paths: ["src/server/**", "src/src/**", "src/runner/**", "src/pull/**"], impact: server}
+
+  # Speech-only code (changes.py ASR_ONLY): the whole ASR set.
+  - {paths: ["src/{common,include}/whisper/**"], impact: asr, families: [whisper-v3, whisper]}
+  - {paths: ["src/{common,include}/models/qwen3_asr/**"], impact: asr, families: by-path}
+  - {paths: ["src/{common,include}/AutoModel/modeling_qwen3_asr*.{cpp,hpp}", "src/common/AutoModel/*_audio.cpp"],
+     impact: asr, families: by-path, hipep: gpu-family}
+  - {paths: ["src/{common,include}/{audio_process_utils,audio}/**", "src/include/{pocketfft,dr_libs}/**"], impact: asr}
+  # Prefixes, as changes.py ASR_ONLY reads them: a directory of that name too.
+  - {paths: ["src/lib/{xrt,hrx}/*whisper_npu**", "src/lib/{xrt,hrx}/*qwen3_asr_npu**"], impact: asr, families: by-path}
+  - {paths: ["src/xclbins/{Whisper-V3-Turbo-NPU2,Whisper-Medium-NPU2,Confucius4-R2T2-NPU2}/**"],
+     impact: asr, families: by-path}
+
+  # One family's code (changes.py SUBSYSTEMS, family_tables, CORE_FAMILIES).
+  - {paths: ["src/{common,include}/cohere_asr/**"], impact: family, families: [cohere-transcribe2]}
+  - {paths: ["src/{common,include}/parakeet_tdt/**"], impact: family, families: [parakeet-tdt-v2, parakeet-tdt-v3]}
+  - {paths: ["src/{common,include}/AutoEmbeddingModel/modeling_gemma_embedding.*"], impact: family,
+     families: [embed-gemma]}
+  - {paths: ["src/{common,include}/AutoEmbeddingModel/modeling_embedding_gemma2.*"], impact: family,
+     families: [embed-gemma2]}
+  - {paths: ["src/{common,include}/AutoEmbeddingModel/**", "src/include/embedding_model.hpp"],
+     impact: family, families: [embed-gemma, embed-gemma2]}
+  - {paths: ["src/{common,include}/{decision,AutoDecisionModel}/{d1_,d1o_}**", "src/include/models/d1/**"],
+     impact: family, families: [d1]}
+  - {paths: ["src/{common,include}/{decision,AutoDecisionModel}/**", "src/include/decision_model.hpp"],
+     impact: family, families: [d3, d1]}
+  - {paths: ["src/{common,include}/AutoModel/modeling_**"], impact: family, hipep: gpu-family}
+  - {paths: ["src/{common,include}/models/**", "src/lib/**", "src/xclbins/**"], impact: family}
+
+  # The rest of the product, written out as the fallback it is.
+  - {paths: ["src/**"], impact: runtime}
+
+  # The dev kit (changes.py DEVKIT_AREAS, DEVKIT_ALSO, DEVKIT_DLL_NO_BUILD,
+  # DEVKIT_XCLBIN_UNSTAGED). A file that builds into nothing staged keeps
+  # its area (its builds still run) with stage: false.
+  - {paths: ["flm-dev-kit/FLM_DLL/**/.gitattributes"], impact: engine, stage: false}
+  # qwen3_5_omni globs its sources recursively, and a CMakeLists.txt under
+  # tools/ or host_ref/ is read by a quoted include: both build.
+  - {paths: ["flm-dev-kit/FLM_DLL/detail/qwen3_5_omni/**", "flm-dev-kit/FLM_DLL/build_manylinux.sh",
+             "flm-dev-kit/FLM_DLL/detail/*/{tools,host_ref}/**/CMakeLists.txt"], impact: engine, ignore_case: true}
+  - {paths: ["flm-dev-kit/FLM_DLL/detail/*/{tools,host_ref}/**/*.{cpp,cc,cxx,py,sh,json,md,txt}",
+             "flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu/audio/test/*.{cpp,cc,cxx,py,sh,json,md}"],
+     impact: engine, stage: false, ignore_case: true}
+  - {paths: ["flm-dev-kit/FLM_DLL/detail/*/{tools,host_ref}/**/{Makefile,.gitignore}",
+             "flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu/audio/test/{Makefile,.gitignore}",
+             "flm-dev-kit/FLM_DLL/detail/qwen3_asr_npu/decoder/{test_*.cpp,Makefile}",
+             "flm-dev-kit/FLM_DLL/build_*.sh", "flm-dev-kit/FLM_DLL/model_list*.json",
+             "flm-dev-kit/FLM_DLL/{common,tests}/**"],
+     impact: engine, stage: false}
+  - {paths: ["flm-dev-kit/FLM_DLL/include/**", "flm-dev-kit/FLM_DLL/detail/q4nx/**"], impact: engine,
+     areas: [dll, launchlib, xclbin]}
+  - {paths: ["flm-dev-kit/FLM_DLL/cmake/**", "flm-dev-kit/FLM_DLL/detail/whisper_npu/**"], impact: engine,
+     areas: [dll, launchlib]}
+  - {paths: ["flm-dev-kit/FLM_DLL/detail/{hunyuan_npu,minicpm_ocr_npu}/**"], impact: engine, areas: [dll, xclbin]}
+  - {paths: ["flm-dev-kit/FLM_DLL/**"], impact: engine}
+  - {paths: ["flm-dev-kit/FLM_Xclbin/SMOLVLA/**"], impact: kernel, stage: false}
+  - {paths: ["flm-dev-kit/FLM_Xclbin/host_common/**"], impact: kernel, areas: [xclbin, pybind]}
+  - {paths: ["flm-dev-kit/FLM_Xclbin/Whisper/**"], impact: kernel, areas: [xclbin, launchlib]}
+  - {paths: ["flm-dev-kit/FLM_Xclbin/rtp_addresses.lock.txt"], impact: kernel, areas: [xclbin, dll]}
+  - {paths: ["flm-dev-kit/FLM_Xclbin/**"], impact: kernel}
+  - {paths: ["flm-dev-kit/FLM_Q4NX_Converter/**"], impact: devkit-area, areas: [converter]}
+  - {paths: ["flm-dev-kit/FLM_Pybind/**"], impact: devkit-area, areas: [pybind]}
+  - {paths: ["flm-dev-kit/aie2p-launchlib/**"], impact: devkit-area, areas: [launchlib]}
+  # No rule for the rest of flm-dev-kit/: a new top-level directory there
+  # needs one (changes.py builds every area for it).
+
+also:
+  # A file the dev-kit catalog check (devkit-static) reads (DEVKIT_CATALOG).
+  - {paths: ["src/model_list.json", "src/xclbins/**", "src/lib/**", "flm-dev-kit/FLM_DLL/engines.json",
+             "flm-dev-kit/FLM_Xclbin/{kernel_assignment.json,kernel_assignment.md,build_units.json}"],
+     add: [devkit-catalog]}
+  # What a pull request's Ubuntu 24.04 .deb is built from (DEB_INPUTS).
+  - {paths: ["debian/**", "src/CMakeLists.txt", "src/CMakePresets.json", "src/cmake/**",
+             "THIRD_PARTY_NOTICES.txt", ".github/script/ci/check_no_copyleft_libs.sh",
+             ".github/workflows/lin-build.yml", ".github/actions/lin-build/**"], add: [deb]}
+  # What its MSI is made from (MSI_INPUTS): the hosted MSI smoke test.
+  - {paths: ["src/wix/**", "src/inno/{get_files.bat,logo.ico}",
+             "THIRD_PARTY_NOTICES.txt", ".github/workflows/win-build.yml",
+             ".github/actions/{win-build,win-msi,sign-msi,remove-package}/**",
+             ".github/script/ci/{test_msi_smoke,msi_smoke}.py"], add: [msi]}
+  # Shared code and CI on the oga-hipep path (HIPEP_SHARED), and the tests
+  # of the suites Test Windows HIPEP runs (chat, api, shutdown).
+  # build-and-test.yml reaches it only when the jobs on its path change
+  # (ci_select.py applies changes.bat_hipep_change).
+  - {paths: ["src/server/**", "src/src/**", "src/runner/**", "src/pull/**",
+             "src/{common,include}/AutoModel/**", "src/{common,include}/{chat,tokenizer,image}/**",
+             "src/include/{minja,onnxruntime-genai,utils,route,nlohmann,core}/**",
+             "src/include/{causal_lm,model_list,program_args,base64,model_residency,build_features}.hpp",
+             "src/include/{wstream_buf,harmony_filter,inkling_filter,prompt_cache,prefix_slot_cache}.hpp",
+             "src/include/{update,device_load}.hpp", "src/common/utils.cpp", "src/{CMakeLists.txt,CMakePresets.json}",
+             "src/lib/*", "third_party/**", ".github/workflows/win-build.yml",
+             ".github/actions/{win-build,install-package,npu-test}/**",
+             ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**",
+             ".github/script/npu_test/suites/{chat,api,shutdown}.py", ".github/script/npu_test/console.py",
+             ".github/script/npu_test/assets/{vision/**,test_image1.jpg}", "src/test/{openai_api_test,openai_usage}/**"],
+     unless: ["src/{common,include}/AutoModel/modeling_**", "src/test/openai_api_test/test_rerank.py"], add: [hipep]}
+  # The harness at any depth, bar the suites, assets and tools (the suites
+  # Test Windows HIPEP runs are named above).
+  - {paths: [".github/script/npu_test/**"], unless: [".github/script/npu_test/{suites,assets,tools}/**"],
+     add: [hipep]}
+  # What the models-from-source and model-extension jobs build or load
+  # (SOURCE_BUILD; changes.source_build_headers adds the headers they include).
+  # build-and-test.yml only when a job on their path changed (ci_select.py
+  # applies changes.bat_source_change); not detect-changes, which computes
+  # the output and builds nothing of theirs.
+  - {paths: ["src/detail/**", "src/test/{model_extension_gemma4e,model_extension_consumer}/**", "src/schemas/**",
+             "src/cmake/{FastFlowLMModelExtension*,FlmAudioCodecs.cmake,FlmImageCodecs.cmake}",
+             "src/{CMakeLists.txt,CMakePresets.json}", "src/include/models/gemma4e/**",
+             "src/{include,common}/AutoModel/{modeling_gemma4e,modeling_gemma4e_image,modeling_gemma4e_audio}.{hpp,cpp}",
+             "src/{include,common}/AutoModel/{model_extension*,model_frontend.hpp,model_frontend.cpp,model_catalog_overlay.hpp}",
+             "src/common/AutoEmbeddingModel/model_extension*", "src/src/main.cpp",
+             "src/include/{program_args,utils/vm_args}.hpp",
+             "src/lib/{xrt,hrx}/{,lib}{q4_npu_eXpress,mha,aiebu,aiebu_static}.{so,dll,lib,a}", "third_party/**",
+             ".github/workflows/{lin-build,win-build,model-extension-build}.yml",
+             ".github/actions/{lin-build,win-build,win-msi,npu-test}/**",
+             ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [source]}
+  # Speech-only code: the whole ASR set (ASR_ONLY); the shared server
+  # files whose changed lines are read for audio wording (ASR_SHARED).
+  - {paths: ["src/{common,include}/whisper/**", "src/xclbins/{Whisper-V3-Turbo-NPU2,Whisper-Medium-NPU2}/**",
+             "src/lib/{xrt,hrx}/*whisper_npu**", "src/{common,include}/models/qwen3_asr/**",
+             "src/{common,include}/AutoModel/modeling_qwen3_asr*.{cpp,hpp}", "src/xclbins/Confucius4-R2T2-NPU2/**",
+             "src/lib/{xrt,hrx}/*qwen3_asr_npu**", "src/{common,include}/{audio_process_utils,audio}/**",
+             "src/common/AutoModel/*_audio.cpp", "src/detail/gemma4e_npu/gemma4e_audio**",
+             "src/include/{pocketfft,dr_libs}/**", "src/cmake/FlmAudioCodecs.cmake", "src/server/multipart.{cpp,hpp}",
+             ".github/script/npu_test/suites/{asr,whisper}*.py", ".github/script/npu_test/assets/asr_eval/**"],
+     add: [asr-full]}
+  - {paths: ["src/server/{rest_handler,server,server_routes}.cpp"], add: [asr-lines]}
+  # The CI the dev-kit jobs run: every dev-kit area, a smoke build without
+  # dev-kit source (DEVKIT_CI, devkit_smoke); not the code that only decides
+  # what runs (DECIDERS: changes.py, reuse_main.py, the detect-changes
+  # action); the part of it that builds the engines (ENGINE_BUILD_CI).
+  # build-and-test.yml only when one of its dev-kit jobs changed (ci_select.py
+  # calls changes.bat_devkit_change; a path rule cannot say which job).
+  - {paths: [".github/workflows/build-and-test.yml", ".github/workflows/devkit-*.yml",
+             ".github/actions/devkit*/**", ".github/script/ci/**"],
+     unless: [".github/workflows/devkit-bench*.yml", ".github/actions/devkit-bench*/**",
+              ".github/script/ci/{changes,reuse_main}.py"], add: [devkit-ci]}
+  - {paths: [".github/workflows/devkit-engines.yml", ".github/actions/devkit-build-lib-*/**",
+             ".github/script/ci/{devkit_symbol_clash.py,devkit_engine_shards.py,devkit_engine_seconds.json}",
+             ".github/script/ci/setup_windows_deps.ps1", ".github/windows-deps/**"], add: [engine-build-ci]}
+  # Product files the dev kit builds from (DEVKIT_FROM_PRODUCT). A library
+  # an engines.json unit builds is the dev kit's output, not an input.
+  - {paths: ["src/lib/xrt/{libaiebu.a,aiebu_static.lib}"], add: [devkit-link],
+     areas: [xclbin, dll, pybind, launchlib]}
+  - {paths: ["src/lib/xrt/*"], add: [devkit-link], areas: [dll], except: engine-libraries}
+  - {paths: ["hrx-integration/**", ".github/windows-deps/**"], add: [devkit-link], areas: [dll]}
+  - {paths: ["hrx-integration/**"], add: [hrx-pin]}
+  - {paths: ["src/lib/xrt/**"], add: [xrt-library]}
+  - {paths: ["src/xclbins/*/**/*.{xclbin,switches}"], add: [shipped-kernel]}
+
+overlays:
+  # D1(2): code only a Windows package compiles forces Windows onto the pull
+  # request. Additive, evaluated on every changed file. ci_select.py reports
+  # it as the "windows" output; no job reads it yet.
+  windows:
+    paths:
+      - {paths: [".github/windows-deps/**", ".github/script/ci/setup_windows_deps.ps1",
+                 "third_party/curl/libcurl.def", "src/lib/*.dll"], variants: [win-xrt, win-hrx], kind: npu}
+      - {paths: [".github/actions/{win-build,devkit-build-lib-win}/**", ".github/workflows/win-build.yml"],
+         variants: [win-xrt, win-hrx], kind: npu}
+      - {paths: [".github/actions/{win-msi,sign-dlls,sign-msi}/**", "src/wix/**", "src/inno/{get_files.bat,logo.ico}"],
+         variants: [win-xrt], kind: build}
+      - {paths: [".github/script/ci/oga_hipep_tests.ps1"], kind: cpu-win}
+      - {paths: ["flm-dev-kit/FLM_DLL/build.ps1", "flm-dev-kit/FLM_DLL/detail/*/CMakeLists.txt"],
+         variants: [win-xrt, win-hrx], kind: npu}
+      - {paths: ["flm-dev-kit/FLM_DLL/cmake/flm_xrt_win.cmake"], variants: [win-xrt], kind: npu}
+      - {paths: ["flm-dev-kit/FLM_DLL/cmake/flm_hrx.cmake", "hrx-integration/fetch-hrx-release.ps1"],
+         variants: [win-hrx], kind: npu}
+      - {paths: ["src/lib/xrt/*.{dll,lib}"], variants: [win-xrt], kind: npu}
+      - {paths: ["src/lib/hrx/*.{dll,lib}"], variants: [win-hrx], kind: npu}
+      - {paths: ["src/common/device_load_windows.cpp", "src/runner/cli_wide.cpp", "src/include/utils/wmi_helper.hpp"],
+         variants: [win-xrt, win-hrx], kind: npu}
+      - {paths: ["src/common/oga/oga_runtime_install.cpp"], variants: [win-xrt], kind: npu, hipep: true}
+      - {paths: [".github/script/npu_test/console.py"], variants: [win-xrt], kind: npu}
+      # The shutdown suite skips itself off Windows (shutdown.py), and its
+      # rule runs the primary variant only.
+      - {paths: [".github/script/npu_test/suites/shutdown.py"], variants: [win-xrt], kind: npu, hipep: true}
+    # Windows files no CI job uses: test_select.py checks this list, so none
+    # becomes a rule unnoticed. src/WinSetup.ps1 is the developer setup: it
+    # runs setup_windows_deps.ps1, not the other way round, and CI never
+    # runs it.
+    inert: ["docs/setup.ps1", "src/WinSetup.ps1", "src/inno/{flm.iss,.gitignore}", "src/test/phi4_core/*.ps1",
+            "flm-dev-kit/aie2p-launchlib/*/tools/*.ps1", "src/Makefile"]
+    hunks:
+      detector: ".github/script/ci/platform_hunks.py"
+      # Never defined anywhere: its branches compile nowhere.
+      unknown_macros: [_IS_WINDOWS_]
+      # Vendored code: a Windows hunk there only needs the build.
+      vendored: ["src/include/{nlohmann,minja,dr_libs,pocketfft,lodepng}/**", "third_party/**"]
+      # A Windows hunk in a CPU test needs a hosted Windows CPU build.
+      test_paths: ["src/test/**", "src/tests/**"]
+
+# The suites a model's capabilities need. changes.family_suites decides
+# today; test_select.py checks it agrees with this table.
+capabilities_to_suites:
+  chat: [chat, prefix_cache, api]
+  audio_in: [asr]
+  transcribe: [asr]
+  embedding: [embedding]
+  rerank: [rerank]
+  decision: [decision]
+
+# Known flaky cases skipped on a pull request: at most 10, each
+# {case, models, variants, owner, issue, expires} with expires at most 14
+# days out (test_select.py checks). None today.
+quarantine: []
+
+# D7: every dual-path switch (a repository variable choosing between the
+# old and new behaviour) with its deadline. Observed for at most two weeks
+# from activation (the day it merged), then the old path is kept at most
+# two more weeks as the rollback and deleted. ci/test_switches.py fails
+# once the commit under test is dated past delete_by (warning a week
+# before), and fails on a vars.X a workflow reads that
+# is in neither this list nor variables: below. A later delete_by needs a
+# pull request a code owner approves.
+#
+# CI_MQ_LIVE is the one exception: its dates are null until P6d, the day an
+# admin sets it to "true":
+#   gh variable set CI_MQ_LIVE -R ROCm/FastFlowLM --body true
+# That waits until the merge queue's exit criteria have held for a week,
+# measured on its runs and the pushes to main since P6c (the queue
+# required, 2026-12-15). They are in the deleted merge queue runbook,
+# under "Exit criteria (P6c to P6d)":
+#   git show e13fd2442:.github/ci/MERGE_QUEUE.md
+# Roll back (--body false) when, in any week up to delete_by, the queue
+# removes more than 2 entries for a failure in a Windows or Linux HRX job
+# (either part) that had passed in the pull request's run: a variant case
+# the pull request no longer runs there. Tag the case sensitive=("os",)
+# where it is Windows-specific or sensitive=("runtime",) where it is
+# HRX-specific, then set it to "true" again.
+switches:
+  CI_TRUST_MODE:
+    values: [list, same-repo]
+    default: same-repo
+    legacy: list
+    activated: "2026-12-14"
+    observe_until: "2026-12-28"
+    delete_by: "2027-01-11"
+    owner: zaneni6
+  FLM_CASE_TIERS:
+    values: ["off", "on"]
+    default: "on"
+    legacy: "off"
+    activated: "2026-12-14"
+    observe_until: "2026-12-28"
+    delete_by: "2027-01-11"
+    owner: zaneni6
+  # The manifest selector's shadow run in Build and Test's changes job
+  # (P4). legacy skips it; the cutover adds "manifest" (the selector
+  # decides) and changes.py goes by delete_by.
+  CI_SELECTOR:
+    values: [legacy, shadow]
+    default: shadow
+    legacy: legacy
+    activated: "2026-12-14"
+    observe_until: "2026-12-28"
+    delete_by: "2027-01-11"
+    owner: zaneni6
+  # devkit-engines.yml's most engine shards per build, overriding
+  # devkit_engine_shards.py's ENGINE_SHARDS (unset) without a pull request;
+  # "1" builds each runtime in one job, as before the shards. activated is
+  # a placeholder: move it, observe_until and delete_by to the day the
+  # shards merge (+14, +28 days).
+  CI_ENGINE_SHARDS:
+    values: [unset, "1"]
+    default: unset
+    legacy: "1"
+    activated: "2026-12-15"
+    observe_until: "2026-12-29"
+    delete_by: "2027-01-12"
+    note: "any whole number 1-16 (devkit_engine_shards.py MAX_SHARDS_LIMIT); unset: ENGINE_SHARDS"
+    owner: zaneni6
+  # A pull request no package is built from tests main's packages (changes
+  # build: false, as main's copy judges it; build-and-test.yml "Judge the
+  # build from main's copy" and "Find main's packages"); "off" builds its
+  # own, as before, and judges nothing. Merged on 2026-12-15 with the
+  # variable off; turned on with the canary #1432 (passed: run 49448963274).
+  CI_REUSE_MAIN_PACKAGES:
+    values: ["off", "on"]
+    default: "off"
+    legacy: "off"
+    activated: "2026-12-15"
+    observe_until: "2026-12-29"
+    delete_by: "2027-01-12"
+    owner: zaneni6
+  # The carried verdict's shadow run in Build and Test's carry-verdict job
+  # (carry_verdict.py: would a pull request's run carry an earlier run's
+  # verdict). "off" skips it; the "on" mode, which skips what a carried run
+  # need not test again, is a later change, made on the shadow data.
+  CI_CARRY_VERDICT:
+    values: ["off", shadow]
+    default: shadow
+    legacy: "off"
+    activated: "2026-12-17"
+    observe_until: "2026-12-31"
+    delete_by: "2027-01-14"
+    owner: zaneni6
+  CI_MQ_LIVE:
+    values: ["false", "true"]
+    default: "false"
+    legacy: "false"
+    activated: "2026-12-14"
+    observe_until: null
+    delete_by: null
+    # Not a dual path until the merge queue goes live: "false" keeps today's
+    # pull request coverage. What "true" changes is in build-and-test.yml
+    # ("Merge queue" at the top); test_merge_queue.py holds it per event.
+    note: "true: a pull request runs the variant cases on the primary variant's jobs only (job selection is unchanged; at case level test-win-hrx runs core cases only and test-win-xrt core plus os-sensitive cases); a merge_group run tests every variant whatever the value; false or unset: today's coverage on every event. Only a pull request reads it: the nightly, a dispatch and a push to main that runs its NPU tests (a bypass, or a queue-tested one while CI_PUSH_RETEST is true) test every variant whatever the value, and a queue-tested push runs no NPU test job but Test Windows HIPEP on a kind the queue left out (CI_PUSH_RETEST, since 2026-12-17). Dates follow P6: observe_until = the day the P6c exit criteria have held for a week; delete_by = P6d + 2 weeks"
+    owner: zaneni6
+  # A push to main the merge queue tested runs no NPU test job; "true"
+  # re-tests it as before, the rollback. Split out of CI_MQ_LIVE on
+  # 2026-12-17: of the 50 pushes to main since the queue went on (12-15),
+  # 21 were queue-tested and re-ran every NPU test job, and the provenance
+  # step agreed with an independent check on all 50 (the numbers are in the
+  # deleted runbook: git show ac08f3933:.github/ci/MERGE_QUEUE.md). Rollback:
+  # gh variable set CI_PUSH_RETEST -R ROCm/FastFlowLM --body true.
+  CI_PUSH_RETEST:
+    values: ["false", "true"]
+    default: "false"
+    legacy: "true"
+    activated: "2026-12-17"
+    observe_until: "2026-12-31"
+    delete_by: "2027-01-14"
+    note: "false or unset: a push to main that is the head of a merge_group run whose summary job concluded success (changes mq-tested) runs no NPU test job but Test Windows HIPEP on a kind the queue left out (hipep_machines.py --queue-tested), its builds still run; a bypass push, and every other event, runs them as before. true: a queue-tested push runs them too, as before 2026-12-17"
+    owner: zaneni6
+
+# Repository variables that are not dual-path switches, and why.
+variables:
+  FLM_INSTALL_TESTS: "turns the install tests on for a release or the weekly run; a setting, not an old/new path"
+  FLM_HIPEP_MACHINES: "names the GPU machine kinds Test Windows HIPEP may use while one is down; a setting"
+  FLM_BENCH_DOCVQA: "adds the DocVQA accuracy bench to devkit-bench.yml; an optional extra, not an old/new path"
+  AUTO_LABEL_LIVE: "lets the issue labeller (auto-label.yml) write labels; outside Build and Test"
+  AUTO_LABEL_MODEL: "the model the issue labeller asks; a setting"
+  DEVKIT_AUTO_SWAP_MERGE_METHOD: "how devkit-auto-swap.yml merges a swap commit; a setting"
+  CI_MQ_RUNNER_LABEL: "the runner label a merge queue entry's Linux and Windows NPU test jobs ask for instead of sweep (ci-mq: the reserved runners); a tuning knob, unset until those runners carry it, and they carry it (and drop sweep) no earlier than the day the queue is required: nothing else asks for ci-mq"

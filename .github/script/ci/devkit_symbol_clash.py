@@ -21,8 +21,11 @@ helpers in an engine-specific namespace. ALLOWED_PREFIXES lists names every
 engine compiles from the same shared header with the same value; add one only
 after checking that it is the same in every library.
 
-Run by devkit-engines.yml on flm-dev-kit/FLM_DLL/build/lib (Linux XRT and
-HRX). Standard library and binutils' nm.
+Run by devkit-engines.yml (the devkit-build-lib-check action) on
+flm-dev-kit/FLM_DLL/build/lib (Linux XRT and HRX), or on the merged
+libraries of a build split into shards, or, when it built only some engines,
+on src/lib/<runtime>'s libraries with the built ones over them. Standard
+library and binutils' nm.
 """
 import argparse
 import collections
@@ -52,7 +55,7 @@ ALLOWED_PREFIXES = {
     # completion check on that same thread reads it back.
     "flm::npu::ert_failure_detail",
     # The ELF section-name table of aie2p-launchlib's launch/txn/elf.hpp, a constant every
-    # engine that writes run ELFs (inkling2_npu, minicpm5_moe_npu) compiles from that one header.
+    # engine that writes run ELFs (inkling2_npu, minicpm5_moe_npu, flint_npu) compiles from that one header.
     "launch::txn::elf_of(launch::txn::ElfText const&)::kNames",
 }
 SKIPPED_LIBS = ("xrt", "boost")

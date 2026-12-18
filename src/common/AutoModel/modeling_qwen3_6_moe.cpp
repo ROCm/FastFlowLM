@@ -159,7 +159,7 @@ bool Qwen3_6_MOE::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input,
         templated_text = this->apply_chat_template(qwenvl_message, input.tools, meta_info.continue_final_message);
         header_print("FLM", "Total images: " << total_images);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
         nlohmann::ordered_json content;
         content["role"] = "user";
@@ -182,7 +182,7 @@ bool Qwen3_6_MOE::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input,
         messages.push_back(content);
         templated_text = this->apply_chat_template(messages);
     }
-    std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens_init = _encode_prompt(meta_info, input, templated_text);
 
     // update the tokens to include the image tokens
     std::vector<int> tokens;
@@ -215,7 +215,7 @@ bool Qwen3_6_MOE::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input,
 
     // ---- prefix slots: resume from the longest saved prefix of this prompt ----
     // a continued message keeps all its tokens: they are the client's text, not the generation prompt
-    const size_t trim_tokens = meta_info.continue_final_message ? 0 : (this->enable_think ? 2 : 4);
+    const size_t trim_tokens = meta_info.preserve_prompt_tokens() ? 0 : (this->enable_think ? 2 : 4);
     qwen3_6_moe_npu* slot_eng = dynamic_cast<qwen3_6_moe_npu*>(this->lm_engine);
     const bool slot_mode = this->prefix_cache_.enabled() && slot_eng != nullptr && meta_info.restore_allowed && tokens.size() > trim_tokens;
     size_t match_len = 0;
@@ -306,7 +306,7 @@ bool Qwen3_6_MOE::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input,
 }
 
 std::string Qwen3_6_MOE::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
-    if (meta_info.continue_final_message) {
+    if (meta_info.preserve_prompt_tokens()) {
         // insert() trimmed nothing: no think opening to feed, the output starts from insert()'s sample
         return this->_shared_generate(meta_info, length_limit, os, is_cancelled);
     }

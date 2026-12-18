@@ -18,6 +18,15 @@ ACC_ADDR = 2048          # 32 KB fp32 accumulators, bf16 y written in place
 X_ADDR = (34816, 37120)  # 2304 B each
 W_ADDR = (39424, 48768)  # 9344 B each
 RTP_ADDR = 58112         # 16 x int32
+# The GLU build (d1o's gemm.xclbin) runs a 4 KB core stack, for its act 2 epilogue's 64-lane vectors, and has all of
+# the above 2 KB higher (RTP at 60160, FLM_DLL/detail/d1o_npu/d1o_gemm_seq.hpp); the default build keeps 2 KB.
+GLU_SHIFT = 2048
+
+
+def core_layout(glu: bool):
+    """stack size, acc, (x0, x1), (w0, w1), rtp addresses of the build"""
+    s = GLU_SHIFT if glu else 0
+    return 2048 + s, ACC_ADDR + s, tuple(a + s for a in X_ADDR), tuple(a + s for a in W_ADDR), RTP_ADDR + s
 
 # core locks
 W_PROD = (0, 2)          # 2 credits: both cores of the pair read every weight buffer
@@ -25,7 +34,7 @@ W_CONS = (1, 3)
 X_PROD, X_CONS = 4, 5
 Y_PROD, Y_CONS = 6, 7
 
-# memtile layout and locks; the host sequence programs the weight path on these
+# memtile layout and locks; the host sequence programs the weight path (and, built with --glu, y out) on these
 MT_Y_ADDR = 0
 MT_PANEL_ADDR = (65536, 294912)
 MT_Y_PROD = (0, 1, 2, 3)        # per core row, 4 strip credits
@@ -33,17 +42,18 @@ MT_Y_CONS = (4, 5, 6, 7)
 MT_PANEL_LOCKS = (8, 9, 10, 11)  # panel 0 / 1 producer, panel 0 / 1 consumer (host-initialized)
 
 
-def _core(ct: tile_with_location, mctx: mlir_context):
+def _core(ct: tile_with_location, mctx: mlir_context, glu: bool):
     tile = ct.tile
     i32 = IntegerType.get_signless(32)
+    _, acc_addr, x_addr, w_addr, rtp_addr = core_layout(glu)
 
     def pinned(ty, name, address):
         return aie.buffer(tile=tile, datatype=ty, name=f"{name}_{ct.row}_{ct.col}", address=address)
-    acc = pinned(mctx.acc_ty, "acc", ACC_ADDR)
-    x = [pinned(mctx.x_ty, f"x{i}", X_ADDR[i]) for i in range(2)]
-    w = [pinned(mctx.w_ty, f"w{i}", W_ADDR[i]) for i in range(2)]
+    acc = pinned(mctx.acc_ty, "acc", acc_addr)
+    x = [pinned(mctx.x_ty, f"x{i}", x_addr[i]) for i in range(2)]
+    w = [pinned(mctx.w_ty, f"w{i}", w_addr[i]) for i in range(2)]
     rtp = mctx.buffers[f"rtp_{ct.row}_{ct.col}"]
-    rtp.owner.attributes["address"] = IntegerAttr.get(i32, RTP_ADDR)
+    rtp.owner.attributes["address"] = IntegerAttr.get(i32, rtp_addr)
 
     w_prod = [aie.lock(tile, lock_id=W_PROD[i], init=2) for i in range(2)]
     w_cons = [aie.lock(tile, lock_id=W_CONS[i], init=0) for i in range(2)]
@@ -91,17 +101,18 @@ def _core_dma(ct: tile_with_location, acc, x, w, locks):
             aie.EndOp()
 
 
-def gemm_pair(tile_e: tile_with_location, tile_o: tile_with_location, mctx: mlir_context):
+def gemm_pair(tile_e: tile_with_location, tile_o: tile_with_location, mctx: mlir_context, glu: bool = False):
     """A vertical pair: the even core holds the lo weight halves, the odd core the hi halves."""
-    acc_e, x_e, w_e, rtp_e, locks_e = _core(tile_e, mctx)
-    acc_o, x_o, w_o, rtp_o, locks_o = _core(tile_o, mctx)
+    acc_e, x_e, w_e, rtp_e, locks_e = _core(tile_e, mctx, glu)
+    acc_o, x_o, w_o, rtp_o, locks_o = _core(tile_o, mctx, glu)
+    stack = core_layout(glu)[0]
 
-    @aie.core(tile_e.tile, stack_size=2048, **core_link_kwargs("gemm_e.o"))
+    @aie.core(tile_e.tile, stack_size=stack, **core_link_kwargs("gemm_e.o"))
     def core_e():
         for _ in range_(0xFFFFFFFF):
             mctx.gemm_e(acc_e, x_e[0], x_e[1], w_e[0], w_e[1], w_o[0], w_o[1], rtp_e)
 
-    @aie.core(tile_o.tile, stack_size=2048, **core_link_kwargs("gemm_o.o"))
+    @aie.core(tile_o.tile, stack_size=stack, **core_link_kwargs("gemm_o.o"))
     def core_o():
         for _ in range_(0xFFFFFFFF):
             mctx.gemm_o(acc_o, x_o[0], x_o[1], w_e[0], w_e[1], w_o[0], w_o[1], rtp_o)
@@ -110,7 +121,7 @@ def gemm_pair(tile_e: tile_with_location, tile_o: tile_with_location, mctx: mlir
     _core_dma(tile_o, acc_o, x_o, w_o, locks_o)
 
 
-def gemm_memtile(tile: tile_with_location, mctx: mlir_context):
+def gemm_memtile(tile: tile_with_location, mctx: mlir_context, host_y_out: bool = False):
     mt = tile.tile
     y = aie.buffer(tile=mt, datatype=mctx.y_mem_ty, name=f"y_{tile.row}_{tile.col}", address=MT_Y_ADDR)
     for i in range(2):
@@ -142,13 +153,16 @@ def gemm_memtile(tile: tile_with_location, mctx: mlir_context):
                     lock_release(y_cons[r], 1)
                     aie.next_bd(block[first + (s + 1) % 4])
             first = chain + 1
-        # y out: the 4 row blocks of a round in row order, 64 rows x 128 columns each
-        chain = start(chain, aie.DMAChannelDir.MM2S, 2, first)
-        for r in range(4):
-            with block[first + r]:
-                lock_acquire(y_cons[r], 4)
-                dma_bd_compat(y, offset=8192 * r, len=8192)
-                lock_release(y_prod[r], 4)
-                aie.next_bd(block[first + (r + 1) % 4])
+        # y out (MM2S2). With host_y_out it has no descriptors here: the host sequence writes them per call, as bf16
+        # row blocks or (act 2) the bfp16 halves of the next product's x chunks.
+        if not host_y_out:
+            # the 4 row blocks of a round in row order, 64 rows x 128 columns each
+            chain = start(chain, aie.DMAChannelDir.MM2S, 2, first)
+            for r in range(4):
+                with block[first + r]:
+                    lock_acquire(y_cons[r], 4)
+                    dma_bd_compat(y, offset=8192 * r, len=8192)
+                    lock_release(y_prod[r], 4)
+                    aie.next_bd(block[first + (r + 1) % 4])
         with block[chain]:
             aie.EndOp()

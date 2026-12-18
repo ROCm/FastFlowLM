@@ -12,6 +12,7 @@
 #include "minja/minja.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -296,8 +297,15 @@ void test_qwen_xml_grammar_takes_template_calls() {
     // nor hold the call's own end, or a second function
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "x</function>\n</tool_call>\ny"}})}))));
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "x</function>\n<function=ping>"}})}))));
+    // nor a parameter written without its "=" (minicpm-ocr:1.0 put a second city there)
+    CHECK(!grammar.takes(one_call, "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis</parameter>\n"
+                                   "<parameter>city>Tokyo\n</parameter>\n</function>\n</tool_call>"));
+    CHECK(grammar.takes(one_call, "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+                                  "</function>\n</tool_call>"));
     // indented XML is fine
     CHECK(grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "<a>\n  <b>1</parameter>\n  <c/>\n</a>"}})}))));
+    CHECK(grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"},
+        {"content", "<a>\n  <parameter>1</parameter>\n  <parameter>2</parameter>\n</a>"}})}))));
 
     // the value cannot swallow the end of its own call
     CHECK(!grammar.takes(one_call, render_calls(json::array({call("write_file", {{"path", "p"}, {"content", "a"}})})) +
@@ -1008,6 +1016,43 @@ void test_gemma4_nested_objects() {
     CHECK(grammar.takes(request, call("extra:{anything:1,more:" + Q + "x" + Q + "},spec:{caption:" + Q + "c" + Q + "}")));
 }
 
+void test_lfm2_nested_objects() {
+    std::printf("lfm2 grammar holds nested objects to their declared properties\n");
+    grammar_fixture grammar(chat_format_make(chat_format_kind::LFM2_PYTHONIC, true));
+    const json caption = {{"type", "string"}, {"minLength", 1}, {"maxLength", 512}, {"pattern", "\\S"}};
+    const json point = {{"type", "object"}, {"required", {"x"}}, {"additionalProperties", false},
+                        {"properties", {{"x", {{"type", "number"}}}, {"label", {{"type", "string"}}}}}};
+    // test_tool_calls.py function_nested_long_bounded_pattern (#1514), plus a list of objects and an open object
+    static const json tools = json::array({tool(
+        "draw_chart", object_schema({{"spec", {{"type", "object"}, {"required", {"caption"}}, {"additionalProperties", false},
+                                               {"properties", {{"caption", caption},
+                                                               {"points", {{"type", "array"}, {"items", point}}}}}}},
+                                     {"extra", {{"type", "object"}}}},
+                                    {"spec"}))});
+    chat_constraint_request request;
+    request.tools = &tools;
+    request.tool_choice = chat_tool_choice::FUNCTION;
+    request.function_name = "draw_chart";
+    request.allow_reasoning = false;
+    auto call = [](const std::string& args) { return "<|tool_call_start|>[draw_chart(" + args + ")]<|tool_call_end|>"; };
+    CHECK(grammar.takes(request, call("spec={\"caption\": \"Monthly sales\"}")));
+    CHECK(grammar.takes(request, call("spec={'caption':'Monthly sales'}")));
+    // a key the nested object does not declare, before or after the declared one
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"x\", \"type\": \"bar\"}")));
+    CHECK(!grammar.takes(request, call("spec={\"type\": \"bar\", \"caption\": \"x\"}")));
+    // a bare key is the argument list's form, not a dict's
+    CHECK(!grammar.takes(request, call("spec={caption=\"x\"}")));
+    // a required nested property, and its minLength, which stays when maxLength is past the repeat limit
+    CHECK(!grammar.takes(request, call("spec={}")));
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"\"}")));
+    // objects in a list keep their properties too, in declaration order
+    CHECK(grammar.takes(request, call("spec={\"caption\": \"c\", \"points\": [{\"x\": 1, \"label\": \"a\"}, {\"x\": 2.5}]}")));
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"c\", \"points\": [{\"x\": 1, \"y\": 2}]}")));
+    CHECK(!grammar.takes(request, call("spec={\"caption\": \"c\", \"points\": [{\"label\": \"a\"}]}")));
+    // an object that does not close its properties takes any keys
+    CHECK(grammar.takes(request, call("spec={\"caption\": \"c\"}, extra={\"anything\": 1, \"more\": \"x\"}")));
+}
+
 void test_lfm2_string_length() {
     std::printf("lfm2 grammar holds a string to its minLength/maxLength\n");
     grammar_fixture grammar(chat_format_make(chat_format_kind::LFM2_PYTHONIC, true));
@@ -1448,6 +1493,109 @@ void test_glm_template_capabilities() {
                               "{%- endfor %}\n</tools>{%- endif %}{%- for m in messages %}{{ m.content }}{%- endfor %}",
                               "", "");
     CHECK(step.original_caps().supports_tools);
+}
+
+// Flint 1.1's chat_template.jinja, verbatim
+const std::string FLINT_TEMPLATE = R"JINJA({%- macro flint_text(t) -%}
+{%- if t is string -%}
+{{- t | replace("\x00", "") | replace("<think>", "") | replace("</think>", "") | replace("<|begin_of_text|>", "&lt;|begin_of_text|&gt;") | replace("<|end_of_text|>", "&lt;|end_of_text|&gt;") | replace("<|system|>", "&lt;|system|&gt;") | replace("<|developer|>", "&lt;|developer|&gt;") | replace("<|user|>", "&lt;|user|&gt;") | replace("<|assistant|>", "&lt;|assistant|&gt;") | replace("<|observation|>", "&lt;|observation|&gt;") -}}
+{%- else -%}
+{{- t -}}
+{%- endif -%}
+{%- endmacro -%}
+{%- set tool_preamble -%}
+{%- if tools %}<|system|>
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{%- for tool in tools %}
+{%- set fn = tool.function if tool.function is defined else tool %}
+{{ fn | tojson(ensure_ascii=False) }}
+{%- endfor %}
+</tools>
+
+For each function call, output the function name and arguments within the following XML format:
+<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>...</tool_call>
+{% endif -%}
+{%- endset -%}
+{%- set ns = namespace(tools_pending=true) -%}
+{%- for m in messages -%}
+{%- if ns.tools_pending and m.role != 'system' -%}
+{{ tool_preamble }}
+{%- set ns.tools_pending = false -%}
+{%- endif -%}
+{%- if m.role == 'system' -%}
+<|system|>{{ flint_text(m.content) }}
+{%- elif m.role == 'developer' -%}
+<|developer|>{{ flint_text(m.content) }}
+{%- elif m.role == 'user' -%}
+<|user|>{{ flint_text(m.content) }}
+{%- elif m.role == 'assistant' -%}
+<|assistant|>
+{%- if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif -%}
+{%- if m.content %}{{ m.content }}{% endif -%}
+{%- if m.tool_calls -%}
+{%- for tc in m.tool_calls -%}
+{%- set fn = tc.function if tc.function is defined else tc -%}
+<tool_call>{{ fn.name }}
+{%- for k, v in fn.arguments.items() -%}
+<arg_key>{{ k }}</arg_key><arg_value>{{ v | tojson(ensure_ascii=False) if v is not string else v }}</arg_value>
+{%- endfor -%}
+</tool_call>
+{%- endfor -%}
+{%- endif -%}
+{%- elif m.role == 'tool' -%}
+<|observation|><tool_response>{{ flint_text(m.content) }}</tool_response>
+{%- endif -%}
+{%- endfor -%}
+{%- if ns.tools_pending -%}
+{{ tool_preamble }}
+{%- endif -%}
+{%- if add_generation_prompt -%}
+<|assistant|>
+{%- endif -%}
+)JINJA";
+
+void test_flint_template() {
+    std::printf("Flint's template renders string arguments as GLM XML and lists its tools after the system turns\n");
+    auto no_token = [](const std::string&) { return false; };
+    CHECK_EQ(chat_format_name(chat_format_detect(FLINT_TEMPLATE, no_token).kind), "glm_xml");
+    minja::chat_template flint(FLINT_TEMPLATE, "", "");
+    const minja::chat_template_caps& caps = flint.original_caps();
+    CHECK(caps.supports_tools);
+    CHECK(caps.supports_tool_calls);
+    CHECK(caps.requires_object_arguments);
+    CHECK(caps.supports_tool_responses);
+    minja::chat_template_inputs inputs;
+    // as an OpenAI client sends it back: the arguments are a JSON string
+    inputs.messages = json::array({
+        {{"role", "system"}, {"content", "Be brief."}},
+        {{"role", "user"}, {"content", "Weather in Paris?"}},
+        {{"role", "assistant"}, {"content", ""},
+         {"tool_calls", json::array({call("get_weather", "{\"city\": \"Paris\", \"days\": 3}")})}},
+        {{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "18 C"}},
+    });
+    inputs.tools = TOOLS;
+    minja::chat_template_options opt;
+    opt.polyfill_tool_responses = false;
+    const std::string prompt = flint.apply(inputs, opt);
+    CHECK(prompt.rfind("<|system|>Be brief.<|system|>\n# Tools\n", 0) == 0);
+    CHECK(prompt.find("</tools>\n\nFor each function call") != std::string::npos);
+    CHECK(prompt.find("</tool_call>\n<|user|>Weather in Paris?<|assistant|><tool_call>get_weather"
+                      "<arg_key>city</arg_key><arg_value>Paris</arg_value>"
+                      "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call>"
+                      "<|observation|><tool_response>18 C</tool_response><|assistant|>") != std::string::npos);
+    CHECK(prompt.find("\"tool_calls\"") == std::string::npos);
+
+    // flint_text drops NULs and <think> markers from what users write and escapes the turn tokens,
+    // which takes minja's replace filter and its "\x00"
+    minja::chat_template_inputs typed;
+    typed.messages = json::array({{{"role", "user"}, {"content", std::string("a<think>b\0x00</think><|user|>c", 30)}}});
+    typed.add_generation_prompt = false;
+    CHECK_EQ(flint.apply(typed, opt), "<|user|>abx00&lt;|user|&gt;c");
 }
 
 void test_minja_template_exception() {
@@ -2226,6 +2374,15 @@ void test_gemma4_tool_responses() {
     CHECK(merged.size() == 2);
     CHECK(merged[1]["tool_calls"][0]["function"]["arguments"] == "{\"a\":1}");
     CHECK(merged[1]["tool_responses"][0]["name"] == "f");
+    json image_turn = turn("{}", "Image returned");
+    image_turn[2]["images"] = json::array({"image-base64"});
+    CHECK(gemma4_tool_responses(image_turn) == image_turn);
+    json prior = turn("{}", R"({"count":7})");
+    json history = prior;
+    for (const auto& row : image_turn) history.push_back(row);
+    auto folded = gemma4_tool_responses(history);
+    CHECK(folded[1] == gemma4_tool_responses(prior)[1]);
+    CHECK(folded.back() == image_turn.back());
     // arguments that are a JSON string, even one holding an object, are not an object
     bool threw = false;
     try {
@@ -2238,6 +2395,59 @@ void test_gemma4_tool_responses() {
 
 
 // A tool turn whose text the template closes with no new model turn stays open for the model
+void test_gemma4_image_turn_boundaries() {
+    const json user = {{"role", "user"}, {"content", "Read the camera"}};
+    const json call = json::parse(R"({"role":"assistant","content":"checking","tool_calls":[{"id":"A","function":{"name":"camera","arguments":{}}}]})");
+    const json image = json::parse(R"({"role":"tool","tool_call_id":"A","content":[{"type":"image"}]})");
+    const json reply = {{"role", "assistant"}, {"content", "BLUE"}};
+    auto prepared = [](json ms) { gemma4_image_turn_boundaries(ms); return ms; };
+    const json history = json::array({user,call,image});
+    auto tail = prepared(history);
+    CHECK(tail.size() == 4 && tail[2] == image && tail[3]["role"] == "assistant");
+    json replay = history; replay.push_back(reply); replay.push_back(user);
+    auto past = prepared(replay);
+    CHECK(past.size() == 6 && past[2] == image && past[3]["role"] == "model" && past[4] == reply);
+    json chain = history; chain.push_back(call); chain.push_back(image);
+    auto twice = prepared(chain);
+    CHECK(twice.size() == 7 && twice[3]["role"] == "model" && twice[4] == call && twice[6]["role"] == "assistant");
+    const json plain = json::array({user,call,{{"role","tool"},{"content","{\"count\":7}"}}});
+    CHECK(prepared(plain) == plain);
+    // Run this contract against the actual installed package, without copying its template into the tree.
+    if (const char* path = std::getenv("FLM_TEST_GEMMA4_E2B_TEMPLATE")) {
+        std::ifstream f(path, std::ios::binary);
+        CHECK(f.good());
+        minja::chat_template tmpl({std::istreambuf_iterator<char>(f),{}},"<bos>","<eos>");
+        minja::chat_template_options opt;
+        opt.polyfill_tools = opt.polyfill_tool_calls = opt.polyfill_tool_responses = opt.polyfill_object_arguments = false;
+        auto render = [&](const json& ms) { minja::chat_template_inputs in; in.messages=prepared(ms); return tmpl.apply(in,opt); };
+        auto old_turn = gemma4_tool_responses(plain);
+        old_turn.push_back(reply);
+        old_turn.push_back(user);
+        const auto old_prompt = render(old_turn);
+        CHECK(old_prompt.find("response:camera{count:7}") != std::string::npos);
+        old_turn.push_back(call);
+        old_turn.push_back(image);
+        CHECK(render(old_turn).starts_with(old_prompt));
+        auto parallel = call;
+        parallel["tool_calls"].push_back({{"id","B"},{"function",{{"name","status"},{"arguments",json::object()}}}});
+        const json text = {{"role","tool"},{"tool_call_id","B"},{"content",R"({"n":7})"}};
+        json mixed = json::array({user, parallel, text, image});  // reverse arrival order
+        CHECK(!flm::chat::order_parallel_tool_results(mixed));
+        const auto mixed_prompt = render(mixed);
+        const auto slot = mixed_prompt.find("<|image|>");
+        const auto sibling = mixed_prompt.find(R"(response:status{value:<|"|>{"n":7}<|"|>})");
+        CHECK(slot != std::string::npos && sibling != std::string::npos && slot < sibling);
+        mixed.push_back(reply);
+        CHECK(render(mixed).starts_with(mixed_prompt + "BLUE"));
+        const auto prefix = render(history);
+        CHECK(prefix.ends_with("<|image|>checking<turn|>\n<|turn>model\n"));
+        CHECK(render(replay).starts_with(prefix + "BLUE"));
+        CHECK(render(chain).starts_with(prefix + "<|tool_call>"));
+        chain.push_back(reply);
+        CHECK(render(chain).find("<|turn>model\nBLUE") != std::string::npos);
+    }
+}
+
 void test_gemma4_continue_tool_turn() {
     std::printf("gemma4 prompt keeps a tool turn open after the assistant's text\n");
     const std::string head = "<|turn>user\nList the files.<turn|>\n<|turn>model\n<|tool_call>call:ls{p:<|\"|>.<|\"|>}<tool_call|>"
@@ -2275,6 +2485,7 @@ int main() {
     test_gemma4_nullable_types();
     test_gemma4_string_length();
     test_gemma4_nested_objects();
+    test_lfm2_nested_objects();
     test_lfm2_string_length();
     test_string_pattern();
     test_string_pattern_inline_flag();
@@ -2286,6 +2497,7 @@ int main() {
     test_minja_tojson_ensure_ascii();
     test_minja_call_postfix();
     test_glm_template_capabilities();
+    test_flint_template();
     test_minja_template_exception();
     test_minicpm_detection();
     test_minicpm_parse();
@@ -2294,6 +2506,7 @@ int main() {
     test_inkling();
     test_penalty_free_spans();
     test_gemma4_template_messages();
+    test_gemma4_image_turn_boundaries();
     test_gemma4_continue_tool_turn();
     test_gemma4_tool_responses();
     if (failures) {

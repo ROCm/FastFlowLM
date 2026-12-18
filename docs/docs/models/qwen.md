@@ -111,7 +111,7 @@ flm run qwen3:8b
 - **Backend:** `core` — one engine for all four sizes. The GGUF's own metadata selects the size and is cross-checked against it.
 - **Source format:** GGUF, read directly by corelib. With a Hugging Face token that can read AMD's private repositories (`HF_TOKEN`, or `hf auth login`), `flm pull` fetches AMD's 4-bit file, which packs exactly as it is; without one, a tag below on an AMD file cannot be pulled, as corelib's own runner has no public fallback either. Only Qwen3-0.6B and Llama, which AMD ships no 4-bit file of, pull a public `Q8_0`, requantized to 4-bit groups on every load, which is lossy; corelib refuses `Q8_0` for Qwen3.5, Qwen3.6, Gemma 4 and Phi-4-mini.
 - **Context:** each tag's limit is the most corelib runs that model at; the default is lower where corelib or our own runs found answers going wrong past it. Over-capacity requests are rejected with HTTP 400 before any work reaches the device.
-- **Availability:** developer build against corelib 0.237.0 — see [Phi-4 on the core backend](phi.md).
+- **Availability:** developer build against corelib 0.340.0 — see [Phi-4 on the core backend](phi.md).
 
 The same corelib path runs every `-core` tag:
 
@@ -836,7 +836,7 @@ The `-r` option determines the image's height:
 - The sampling defaults follow the [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)'s thinking-mode setting: `temperature` 1.0, `top_p` 0.95, `top_k` 20. A request's own values replace them.
 - Prefill and the whole decode step's matrix work (experts, dense projections and lm_head) run on the NPU. The model needs about 25 GB of memory; a 64 GB or larger system is recommended.
 - The multi-token prediction head of the base model is not part of the package.
-- Image understanding adapts to image size. Use lower-resolution images (720p or below) unless high resolution is required (e.g. OCR on small text).
+- Image understanding adapts to image size: time to first token is about 1.8 s at 720p and 19 s at 2160p on a Ryzen AI MAX+ 395 (Windows) with v1.0.17 ([benchmarks](https://fastflowlm.com/docs/benchmarks/qwen4_results/)). Use lower-resolution images (720p or below) unless high resolution is required (e.g. OCR on small text).
 - Video understanding is not supported yet.
 
 ---
@@ -922,10 +922,10 @@ Reasoning effort and the image-resize options (`-r`) work as on `qwen4:35b-a3b`.
 | Memory the NPU pins | 22.2 GB | 4.0 GB |
 | Routed experts | Q4_K on the NPU | 2–3-bit (IQ) on the CPU, paged from disk |
 | Download | 45.0 GB | 38.4 GB |
-| Prefill, 2K prompt (tokens/s) | 735 | 353 |
-| Decode (tokens/s) | 15.0 | 14.6 |
+| Prefill, 2K prompt (tokens/s) | 1180 | 414 |
+| Decode (tokens/s) | 14.8 | 15.1 |
 
-Ryzen AI MAX+ PRO 395, Linux, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it is faster on long prompts and closer to the BF16 model. Pick the low-memory package when the 22 GB that the full package pins is more than your machine can spare.
+Ryzen AI MAX+ PRO 395, Linux, FLM v1.0.17, `flm bench`. Pick `qwen4:35b-a3b` if it fits: it is faster on long prompts and closer to the BF16 model. Pick the low-memory package when the 22 GB that the full package pins is more than your machine can spare.
 
 📝 **Note**
 

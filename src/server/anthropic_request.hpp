@@ -59,6 +59,54 @@ inline std::string text_blocks(const json& content, const std::string& p) {
     return result;
 }
 
+inline json image_block(const json& b, const std::string& p, std::string& first_image, bool tool = false) {
+    if (first_image.empty()) first_image = p;
+    keys(b,p,{"type","source","cache_control"});
+    const auto& src = member(b,"source",p,json::value_t::object);
+    const auto sp = p+".source";
+    if (text(src,"type",sp) != "base64") throw request_error(sp+".type","send an inline base64 image");
+    keys(src,sp,{"type","media_type","data"});
+    const auto mime = text(src,"media_type",sp);
+    if (mime!="image/png" && mime!="image/jpeg" && mime!="image/webp" && (tool || mime!="image/gif"))
+        throw request_error(sp+".media_type","unsupported image media type");
+    return {{"type","image_url"},{"_source_path",sp+".data"},
+            {"image_url",{{"url","data:"+mime+";base64,"+text(src,"data",sp)}}}};
+}
+
+inline json tool_result_content(const json& content, const std::string& p, std::string& first_image) {
+    if (content.is_string()) return content;
+    if (!content.is_array()) throw request_error(p,"expected text or image blocks");
+    json parts = json::array();
+    std::string joined_text;
+    bool has_image = false;
+    size_t run_length = 0;
+    bool run_has_text = false;
+    for (size_t i = 0; i < content.size(); ++i) {
+        const auto at = at_index(p,i);
+        const auto& b = content[i];
+        const auto type = text(b,"type",at);
+        if (type == "text") {
+            keys(b,at,{"type","text","cache_control"});
+            if (i) joined_text += "\n";
+            const auto value = text(b,"text",at);
+            joined_text += value;
+            // After an image, defer leading blank lines until a real caption arrives. This keeps
+            // all its separators, without turning empty results into an unsupported Gemma layout.
+            const size_t breaks = !has_image || run_has_text ? (run_length ? 1 : 0) :
+                                  value.empty() ? 0 : run_length;
+            parts.push_back({{"type","text"},{"text",std::string(breaks, '\n') + value},{"_source_path",at+".text"}});
+            ++run_length;
+            run_has_text |= !value.empty();
+        } else if (type == "image") {
+            parts.push_back(image_block(b,at,first_image,true));
+            run_length = 0;
+            run_has_text = false;
+            has_image = true;
+        } else throw request_error(at+".type","only text or image supported here");
+    }
+    return has_image ? parts : json(joined_text);
+}
+
 inline bool provided(const json& obj, const char* key) {
     const auto it = obj.find(key);
     return it != obj.end() && !it->is_null();
@@ -98,7 +146,8 @@ inline json prompt_fields(const json& req, std::string& first_image) {
                 if (!parts.empty() || !pending.erase(id)) throw request_error(p+".tool_use_id","late, unknown, or duplicate tool result");
                 if (provided(b,"is_error") && member(b,"is_error",p,json::value_t::boolean).get<bool>())
                     throw request_error(p+".is_error","error results are not representable");
-                out.push_back({{"role","tool"},{"tool_call_id",id},{"content",provided(b,"content") ? text_blocks(b["content"],p+".content") : ""}});
+                out.push_back({{"role","tool"},{"tool_call_id",id},{"content",provided(b,"content") ?
+                    tool_result_content(b["content"],p+".content",first_image) : json("")}});
             } else if (type == "tool_use" && role == "assistant") {
                 keys(b,p,{"type","id","name","input","cache_control"});
                 const auto id = text(b,"id",p), name = text(b,"name",p);
@@ -123,18 +172,8 @@ inline json prompt_fields(const json& req, std::string& first_image) {
                 }
             } else if (type == "image" && role == "user") {
                 if (user_text_seen) throw request_error(p,"the local prompt accepts images before the turn's text only");
-                if (first_image.empty()) first_image = p;
-                keys(b,p,{"type","source","cache_control"});
                 if (!pending.empty()) throw request_error(p,"expected tool results first");
-                const auto& src = member(b,"source",p,json::value_t::object);
-                const auto sp = p+".source";
-                if (text(src,"type",sp) != "base64") throw request_error(sp+".type","send an inline base64 image");
-                keys(src,sp,{"type","media_type","data"});
-                const auto mime = text(src,"media_type",sp);
-                if (mime!="image/png" && mime!="image/jpeg" && mime!="image/webp" && mime!="image/gif")
-                    throw request_error(sp+".media_type","unsupported image media type");
-                parts.push_back({{"type","image_url"},{"_source_path",sp+".data"},
-                    {"image_url",{{"url","data:"+mime+";base64,"+text(src,"data",sp)}}}});
+                parts.push_back(image_block(b,p,first_image));
             } else throw request_error(p+".type","unsupported "+role+" block: "+type);
         }
         if (role == "assistant") {

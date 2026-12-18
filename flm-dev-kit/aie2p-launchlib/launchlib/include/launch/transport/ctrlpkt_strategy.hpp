@@ -87,6 +87,7 @@ public:
   const RouteMap &load_routes(const Package &p) override { return plan_of(p).load_map; }
 
   void adjust_reset(KernelContext &k, ResetTargets &t) override {
+    t.lean = opts_.lean_reset;
     for (const Package *p : {k.prev, k.run})
       if (p)
         for (const ctrlpkt::Lane &l : plan_of(*p).lanes)
@@ -147,7 +148,7 @@ public:
     for (const auto &[tile, init] : p.tiles)
       if (by_packet(tile))
         for (const txn::Write32 &w : starts_of(init))
-          if (is_ctrl(w.addr))
+          if (is_ctrl(w.addr) && !k.ctrl_by_reset.count(w.addr)) // else the lean reset wrote it
             k.ops.push_back(w);
     for (const auto &[col, c] : cols)
       sync(k, c);

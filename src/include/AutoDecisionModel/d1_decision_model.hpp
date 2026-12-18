@@ -8,7 +8,8 @@
 ///        (and at the state positions of a read); the host head scores them: option codes over their rows of the tied
 ///        embedding, reads by the parameter-free pointer (q.k / sqrt(D) over the state rows).
 ///        Pictures (vision_weight.q4nx) are decoded and cut into patches on the host as the package's processor does,
-///        encoded by the engine's vision tower, and their rows replace the `<|image|>` tokens of their markup.
+///        encoded by the engine's vision tower, and their rows replace the `<|image|>` tokens of their markup (d1-3B:
+///        LFM2-VL's tiles and thumbnail, their rows the `<image>` runs of the tile markup).
 ///        Audio clips and spoken questions (audio_weight.q4nx) are decoded, averaged to mono and resampled to 16 kHz on
 ///        the host as the package's media code does, encoded by the engine's audio tower (log-mel and downsampler on
 ///        the host), and their rows replace the `<|audio|>` tokens of their markup.
@@ -48,11 +49,13 @@ public:
     static constexpr int AUDIO_RATE = 16000;
 
     /// A media item's rows in the sequences that hold it: `rows` rows of hidden_size() bf16 at `data`, in place of
-    /// the run of `token` its markup holds.
+    /// the run of `token` its markup holds; with `runs`, in place of that many runs of these lengths (an LFM2-VL
+    /// picture's tiles and thumbnail), in order.
     struct MediaRows {
         int token = -1;
         int rows = 0;
         const bf16* data = nullptr;
+        std::vector<int> runs;
     };
     /// keyed by (MediaRef.question, MediaRef.index)
     using MediaMap = std::map<std::pair<int, size_t>, MediaRows>;
@@ -62,8 +65,9 @@ public:
 
     /// A package directory: config.json (d1_* keys), tokenizer.json, tokenizer_config.json, calibration.json,
     /// model.q4nx and the xclbins of its folder; with vision_weight.q4nx and processor_config.json, pictures too;
-    /// with audio_weight.q4nx and processor_config.json, audio clips and spoken questions too.
-    void load_model(const std::string& model_path, bool enable_preemption);
+    /// with audio_weight.q4nx and processor_config.json, audio clips and spoken questions too. xclbin_folder: the
+    /// catalog's folder of kernels when the tag runs another package's (d1:2b runs D1-Omni-2B-NPU2's).
+    void load_model(const std::string& model_path, bool enable_preemption, const std::string& xclbin_folder = {});
     /// One `POST /v1/systemone` body -> 200 {"answers", "usage"}, or 422 {"detail": message} for what the package
     /// refuses with its own message.
     DecisionReply system_one(const std::string& raw_body);
@@ -91,10 +95,15 @@ private:
 
     // pictures
     struct Picture {
-        int grid_h = 0, grid_w = 0;
-        std::vector<bf16> patches;
+        struct Crop {
+            int grid_h = 0, grid_w = 0;
+            std::vector<bf16> patches;
+        };
+        std::vector<Crop> crops;   //!< one; or (LFM2-VL) rows x cols tiles, row-major, then the thumbnail
+        int rows = 0, cols = 0;
     };
     bool vision_ = false;
+    bool lfm2vl_ = false;                    //!< the package's processor is LFM2-VL's (d1-3B)
     int image_token_ = -1;
     long long vision_max_pixels_ = 1638400;  //!< config.json d1_vision_max_pixels: the cap before the processor
     int min_pixels_ = 65536, max_pixels_ = 2097152;  //!< the processor's resize bounds

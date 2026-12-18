@@ -13,6 +13,7 @@
 
 namespace dq {
 #include "dequant_mm_e.cc"
+#include "sx.h"
 }
 
 #define DQ_EVEN 1

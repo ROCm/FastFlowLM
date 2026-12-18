@@ -79,21 +79,21 @@ bool Qwen3::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
         templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
 
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 
     // Prefix slots. With thinking off the template's empty think block is left out of the prefill (decode() feeds it),
     // because the next turn does not render it; with thinking on the generation prompt is how the next turn renders the reply.
     // A continued message keeps all its tokens: they are the client's text, not the generation prompt.
-    const size_t trim_tokens = (this->enable_think || meta_info.continue_final_message) ? 0 : 4;
+    const size_t trim_tokens = (this->enable_think || meta_info.preserve_prompt_tokens()) ? 0 : 4;
     if (this->_prefix_slot_mode(meta_info, tokens.size(), trim_tokens)) {
         try {
             return this->_prefix_text_insert(meta_info, tokens, trim_tokens, "<|im_start|>user", is_cancelled, input.requested_max_new_tokens);
@@ -171,7 +171,7 @@ std::string Qwen3::decode(chat_meta_info_t& meta_info, int length_limit, std::os
     // Some backends refuse to decode past a limit of their own, below MAX_L.
     const uint32_t decode_cap = this->decode_cap();
     // A continued message trimmed nothing, so it starts from insert()'s sample.
-    if(!enable_think && !meta_info.continue_final_message) {
+    if(!enable_think && !meta_info.preserve_prompt_tokens()) {
         // The empty think block insert() trimmed is decoded here, four steps
         // the context has to have room for.
         if (this->total_tokens + 4 >= decode_cap) {
@@ -361,14 +361,14 @@ bool Qwen3_IT::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
         templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
 
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
     // hardware
@@ -437,21 +437,21 @@ bool Qwen3_TK::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, st
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
         templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
 
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 
     // hardware
     int restore_idx = -1;
     // Prefix slots. The two tokens left out ("<think>\n") are fed by generate(); the next turn does not render them.
     // A continued message keeps all its tokens: they are the client's text, not the generation prompt.
-    const size_t trim_tokens = meta_info.continue_final_message ? 0 : 2;
+    const size_t trim_tokens = meta_info.preserve_prompt_tokens() ? 0 : 2;
     if (this->_prefix_slot_mode(meta_info, tokens.size(), trim_tokens)) {
         return this->_prefix_text_insert(meta_info, tokens, trim_tokens, "<|im_start|>user", is_cancelled);
     }
@@ -492,7 +492,7 @@ std::string Qwen3_TK::generate(chat_meta_info_t& meta_info, int length_limit, st
     std::string token_str;
     int last_sampled_token;
 
-    if (!meta_info.continue_final_message) {
+    if (!meta_info.preserve_prompt_tokens()) {
         int sampled_token;
 
         // The two forwards below write rows total_tokens and total_tokens+1, so
@@ -679,14 +679,14 @@ bool DeepSeek_r1_0528_8b::insert(chat_meta_info_t& meta_info, lm_uniform_input_t
     if (!input.messages.empty()) { // already a formated messages, usually from REST API
         templated_text = this->apply_chat_template(input.messages, nlohmann::ordered_json::object(), meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
 
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 

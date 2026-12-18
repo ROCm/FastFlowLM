@@ -56,7 +56,7 @@ static size_t qwen3vl_image_token_count(const qwen3vl_image_t& image) {
 bool Qwen3VL::_build_vl_tokens(lm_uniform_input_t& input,
                                qwen3vl_image_payload_t& image_payload,
                                std::vector<int>& tokens,
-                               bool continue_final_message) {
+                               const chat_meta_info_t& meta_info, flm::chat::ToolImageCacheKeys* tool_keys) {
     if (input.messages.empty() && input.prompt.empty()) {
         header_print("WARNING", "No messages or prompt provided");
         return false;
@@ -94,7 +94,8 @@ bool Qwen3VL::_build_vl_tokens(lm_uniform_input_t& input,
             }
 
             json newContent = json::array();
-            for (const auto& img : item["images"]) {
+            const bool tool_result = item.value("role", "") == "tool";
+            auto add_image = [&](const json& img) {
                 std::string img_str = img.get<std::string>();
 
                 // Decode/preprocess up front so an invalid image (e.g. bad
@@ -104,14 +105,16 @@ bool Qwen3VL::_build_vl_tokens(lm_uniform_input_t& input,
                 // still try to prefill a nonexistent image.
                 qwen3vl_image_t image = this->load_image_base64(img_str);
                 if (image.width <= 0 || image.height <= 0) {
+                    if (tool_result) throw ModelRequestError(400, false, "cannot decode tool image", "invalid_request_error");
                     header_print("ERROR", "Skipping invalid base64 image; prefilling language only for this item");
-                    continue;
+                    return;
                 }
 
                 preprocess_image(image, image_payload._data__processed);
                 if (image.grid_h <= 0 || image.grid_w <= 0) {
+                    if (tool_result) throw ModelRequestError(400, false, "cannot preprocess tool image", "invalid_request_error");
                     header_print("ERROR", "Skipping image that failed to preprocess");
-                    continue;
+                    return;
                 }
 
                 image_payload.images.push_back(image);
@@ -122,23 +125,27 @@ bool Qwen3VL::_build_vl_tokens(lm_uniform_input_t& input,
                     {"type", "image"},
                     {"image", img}
                 });
-            }
-            newContent.push_back({
-                {"type", "text"},
-                {"text", item["content"]}
-            });
-
-            json newItem = {
-                {"role", item["role"]},
-                {"content", newContent}
             };
-
-            qwenvl_message.push_back(newItem);
+            const auto first_image = image_payload.images.size();
+            if (tool_result && item.at("content").is_array()) {
+                size_t image = 0;
+                for (const auto& part : item.at("content")) {
+                    if (part.at("type") == "image") add_image(item.at("images").at(image++));
+                    else newContent.push_back(part);
+                }
+            } else {
+                for (const auto& img : item["images"]) add_image(img);
+                newContent.push_back({{"type", "text"}, {"text", item["content"]}});
+            }
+            if (tool_keys && tool_result) tool_keys->record(item, first_image, image_payload.images.size());
+            json message = {{"role", item["role"]}, {"content", std::move(newContent)}};
+            if (tool_result && item.contains("tool_call_id")) message["tool_call_id"] = item["tool_call_id"];
+            qwenvl_message.push_back(std::move(message));
         }
-        templated_text = this->apply_chat_template(qwenvl_message, input.tools, continue_final_message);
+        templated_text = this->apply_chat_template(qwenvl_message, input.tools, meta_info.continue_final_message);
         header_print("FLM", "Total images: " << total_images);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
         nlohmann::ordered_json content;
         content["role"] = "user";
@@ -161,7 +168,7 @@ bool Qwen3VL::_build_vl_tokens(lm_uniform_input_t& input,
         messages.push_back(content);
         templated_text = this->apply_chat_template(messages);
     }
-    std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens_init = _encode_prompt(meta_info, input, templated_text);
 
     // update the tokens to include the image tokens
     int total_image_tokens = 0;
@@ -171,6 +178,8 @@ bool Qwen3VL::_build_vl_tokens(lm_uniform_input_t& input,
         total_image_tokens += image_payload.images[i].grid_h * image_payload.images[i].grid_w;
     }
     tokens.reserve(tokens_init.size() + total_image_tokens);
+    if (static_cast<size_t>(std::count(tokens_init.begin(), tokens_init.end(), IMAGE_SOFT_TOKEN_ID)) != image_payload.images.size())
+        throw ModelRequestError(400, false, "image placeholder count does not match the supplied images", "invalid_request_error");
     int image_counter = 0;
     for (int i = 0; i < tokens_init.size(); i++) {
         if (tokens_init[i] == IMAGE_SOFT_TOKEN_ID) {
@@ -191,7 +200,8 @@ bool Qwen3VL::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     constexpr int image_soft_token_id = IMAGE_SOFT_TOKEN_ID;
     qwen3vl_image_payload_t image_payload;
     std::vector<int> tokens;
-    if (!this->_build_vl_tokens(input, image_payload, tokens, meta_info.continue_final_message)) {
+    flm::chat::ToolImageCacheKeys tool_keys;
+    if (!this->_build_vl_tokens(input, image_payload, tokens, meta_info, &tool_keys)) {
         return false;
     }
 
@@ -205,6 +215,7 @@ bool Qwen3VL::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     std::vector<uint64_t> image_hashes;
     if (!image_payload.images.empty()) {
         image_hashes = prefix_image_hashes(image_payload, QWEN3_PATCH_SIZE, QWEN3_TEMPORAL_PATCH_SIZE);
+        for (size_t i = 0; i < image_hashes.size(); ++i) image_hashes[i] = tool_keys.bind(i, image_hashes[i]);
     }
     if (slot_mode) {
         full_tokens = tokens;
@@ -403,7 +414,7 @@ bool Qwen3VL_Flash::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& inpu
 
     qwen3vl_image_payload_t image_payload;
     std::vector<int> tokens;
-    if (!this->_build_vl_tokens(input, image_payload, tokens)) {
+    if (!this->_build_vl_tokens(input, image_payload, tokens, meta_info)) {
         return false;
     }
 
@@ -577,7 +588,7 @@ std::string Qwen3VL_Thinking::generate_with_prompt(chat_meta_info_t& meta_info, 
 std::string Qwen3VL_Thinking::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
     // the echo stands for the generation prompt's "<think>\n"; a continued message
     // has no generation prompt, its output picks up right after the client's text
-    if (meta_info.continue_final_message) {
+    if (meta_info.preserve_prompt_tokens()) {
         return this->_shared_generate(meta_info, length_limit, os, is_cancelled);
     }
     std::string result;

@@ -13,7 +13,7 @@
 #include "utils/avx512_util.hpp"
 #include "embedding_q8_0.hpp"
 
-struct qwen3_5vl_npu::Impl{
+struct FLM_ENGINE_LOCAL qwen3_5vl_npu::Impl{
     /// @brief constexprs
     static constexpr f32 inv_freq[32] = {
         1.000000000e+00, 6.042963862e-01, 3.651741445e-01, 2.206733972e-01, 1.333521456e-01, 8.058421314e-02, 4.869675264e-02, 2.942727320e-02,
@@ -149,6 +149,9 @@ struct qwen3_5vl_npu::Impl{
     void spec_load(buffer<u8>& lm_head_q80);
     bool spec_make_verify();
     void spec_taps(int layer_idx, const bf16* hs, int L_in, int pos0);
+    /// the drafter reads this layer's prefill output (spec_taps)
+    bool spec_tapped(int layer_idx);
+    void spec_prime(int L_in, int pos0);
     void spec_forget(int L, bool reset);
     /// waits for the commit job and brings the decode sequence up to the context length:
     /// call before anything reads or writes the cache BOs or runs the decode layers

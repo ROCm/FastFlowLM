@@ -29,7 +29,8 @@ python3 -m npu_test --flm-bin flm --label dev --suites chat --models qwen3:0.6b,
 | `--families a,b` | Families a change touches; the pr tier tests all their models (with `--backend`, the model of each family it tests only when touched) |
 | `--required-models a,b` | Models a change adds (with `--backend`, adds, republishes or moves onto it): tested on every tier (even past `--models`), downloaded whatever their size, and a failure if the package does not list them or they do not download |
 | `--required-pull-budget MINUTES` | Time for downloading the `--required-models`, all together (default 420) |
-| `--asr-full` | The whole ASR evaluation set on the pr tier |
+| `--asr-full` | The whole ASR evaluation set on the pr tier, and with `--panel server` or `http` chat-audio on `gemma4-it:e4b` and `gemma4-it:12b` too (`plan.py` `ASR_CHAT_SPEECH`). Without it a pull request that runs one of those panels sends audio to `gemma4-it:e2b` alone, besides the models of a gemma4e or gemma4-12b change, so a break only those two would show fails its merge queue entry instead (`changes.py` gives the stand-in panel, `model`, only without it) |
+| `--api-modules a,b` | API test modules a change adds or edits (`changes.py` `api_modules`): on the pr tier the `api` suite runs every case of theirs but the `manual` ones, whatever its tier, and of the `run_all.py` modules that import from them |
 | `--asr-expected-key KEY` | Check WER against this row of `assets/asr_eval/expected.json` |
 | `--pull-budget MINUTES` | Time for downloading missing models, all together (default 30 on `install`/`pr`, else no limit; 0 for no limit) |
 | `--output-dir DIR` | Where `results.json`, `summary.md` and the server logs go |
@@ -82,14 +83,21 @@ warnings and skips do not fail a run.
 |---|---|---|
 | `install` | an installed .deb or MSI | one chat model, Whisper on two clips, embeddings, `d3:lite` |
 | `pr` | pull requests, pushes, release tags | one model per engine family, every model of a touched family, the feature suites, a subset of the ASR set |
-| `full` | nightly | every catalog model, the whole ASR set, every d3 size |
+| `full` | nightly | every catalog model, the whole ASR set (on a transcription model whose rates `expected.json` does not hold, 41 of its 84 clips, and the long-form one on Cohere and Parakeet: `suites/asr.py` `EXPECTED_RATES_FAMILIES`), every d3 size |
 
 Which models each suite runs at each tier is in `plan.py`, in one place.
 
 The tiers above pick NPU models. A model whose `backend` in `flm list --json`
 runs on the GPU (`oga-hipep`, in the Windows XRT package) is tested by a run
 with `--backend oga-hipep`, and the Test Windows HIPEP job runs the `chat`,
-`api` and `shutdown` suites that way. On the `install` and `pr` tiers it tests
+`api` and `shutdown` suites that way. On a pull request, a merge queue entry
+and a push to main it runs the smoke test (`changes.py`'s `hipep_smoke`, passed
+as `--models`): the small `minicpm-v-4.7-oga-hipep:1b`, with its core cases
+only when it stands in for shared code (`hipep_core_only`, passed as
+`--core-only-models`), plus the smallest oga-hipep model of each GPU family the
+change touches (its frontend, an oga-hipep file naming it, its catalog
+entries). The nightly tests the panel below. On the `install` and `pr` tiers
+without those models it tests
 one model per family (`PR_GPU` in `plan.py`): a family's models share its
 frontend and features, and differ only in weights. That is the newest Qwen
 (`qwen3.8-oga-hipep:27b`, for the Qwen3.5, 3.6 and 3.8 models) and Gemma 4
@@ -99,7 +107,7 @@ the TemplateChat frontend (`laguna`, `nemotron-h`, `step3.5`; 18 to 60 GB)
 run there only when the change touches their family (`--families`).
 An oga-hipep entry the change edits without new weights (a capability, a
 context length) counts its family as touched (`changes.py`'s
-`hipep_families`, passed as `--families`), so that family's one model runs.
+`hipep_families`), so the smoke test adds that family's smallest model.
 The run also tests the models with new weights: added, republished or moved
 onto the GPU (`changes.py`'s `hipep_models`, passed as `--required-models`), on
 the kinds of machine that test them (see [HIPEP machines](#hipep-machines)).
@@ -112,13 +120,44 @@ calls included, run on the GPU too.
 
 On a pull request, `.github/script/ci/changes.py` also picks the suites: only
 those the changed files can affect (an ASR-only change runs `asr`, a d3-only
-change `decision`, an engine change `chat` and `prefix_cache`), or all of them
-when any changed file is shared code. The HRX packages never run `api` or
+change `decision`, a chat engine change `chat`, `prefix_cache` and `api`, the
+last with one model of each family it touches), or all of them
+when any changed file is shared code. It also picks their models
+(`families_only`, `panel`): a change confined to its families tests them and
+the models it adds alone; one that reaches beyond them runs a panel of small
+models in `chat` instead of one model of every family (`plan.py` `PANELS`),
+the other suites keeping their lists (`asr_chat` its panel one,
+`PANEL_ASR_CHAT`: `gemma4-it:e2b`); and a model change whose reach beyond
+its families is code no family owns alone (a new model's pull request that
+also fixes `src/include/minja/minja.hpp`, say) runs the stand-in panel,
+`model`: `gemma4-it:e2b` in `chat`, `api` and `prefix_cache` on both OSes in
+place of the panel and those suites' lists, beside its families and new
+models (in `prefix_cache` the new models only, as with any panel), and no
+other suite's fixed models, `serving`'s included. With the HTTP plumbing
+among that code (`changes.py` `HTTP_PANEL`'s four headers) the change keeps
+the `http` panel, or `server` beside other code no family owns, and the
+suites their fixed models; the rest of the server code `serving` tests (the
+NPU queue, `/api/cancel`, `/v1/models`) runs the stand-in beside a model
+change, and no `serving` case. The merge queue runs the whole tier. A broad
+change, one whose `api` picks span more than `API_BROAD_FAMILIES` (8)
+touched families, keeps the whole `api` contract on the picks among the OS
+pick, the server panel and the models
+it adds (at least `API_BROAD_MIN_FULL`, 4, topped up in family order, so a
+`families_only` change to frontends outside the panel keeps some too) and on
+the draft families' models; every other pick runs only `test_response_shape`
+and the modules the change edits (`plan.py` `api_capped`). Otherwise such a change
+runs the contract on 30 models per XRT job, three to four hours, past the
+120-minute job and merge queue limits. The HRX packages never run `api` or
 `serving`, which test server logic the backend does not touch. Test Windows
-HIPEP runs when every suite does, or when the change reaches an oga-hipep
-model: the oga-hipep backend or its catalog entries, the frontend of a family
-with an oga-hipep entry (qwen3.5, qwen2, gemma3, gemma4e, gemma4-12b, gpt-oss,
-laguna, nemotron-h, step3.5 today, read from the catalog), the `chat`, `api` and `shutdown` tests. A change only to
+HIPEP runs when the change reaches an oga-hipep model: the oga-hipep backend
+or its catalog entries, the frontend of a family with an oga-hipep entry
+(qwen3.5, qwen2, gemma3, gemma4e, gemma4-12b, gpt-oss, laguna, nemotron-h,
+step3.5 today, read from the catalog), the `chat`, `api` and `shutdown` tests,
+or the shared code and CI on its path (`HIPEP_SHARED` in `changes.py`: the
+server, the command line, `flm pull`, the AutoModel dispatch, chat templates,
+the Windows build, this harness and the job itself; `build-and-test.yml` only
+when the jobs on that path change). Shared NPU code that runs every NPU suite,
+the dev kit and the CI that only selects tests do not run it on their own. A change only to
 the backend, its entries or the `shutdown` tests touches no NPU family and
 runs no NPU test job.
 
@@ -127,6 +166,32 @@ A manual run of Build and Test can name the models to test, for example
 every package then runs only those, and one whose catalog lacks them runs
 nothing. Add `-f fresh-hip-ep=true` to have Test Windows HIPEP install hip-ep
 from scratch, instead of reusing the runner's copy.
+
+## HIPEP bench
+
+On the `full` tier (the nightly) Test Windows HIPEP then benches the models it
+tested: `bench.py` runs `flm bench <model>` for each, smallest first, with
+flm's defaults (1k to 32k tokens of context, two iterations). It is not a
+suite and fails no job: a model that fails or times out is a warning. The
+numbers go to the job summary and to the `hipep-bench-windows-hipep-<id>`
+artifact, kept 90 days: `results.json` (the machine, flm's version, each
+model's status and rows), `bench.csv` (every model's rows in one table),
+`summary.md`, flm's own CSV files (`csv/`) and each run's output (`logs/`).
+The step has 165 minutes for all the models (`--budget-minutes`; those it
+leaves are skipped, with a warning) and 45 for one (`--timeout-minutes`), and
+the job 180 more than without it (`hipep_machines.py`'s `BENCH_MINUTES`).
+
+The same command gives the same files on another machine or OS, e.g. a Linux
+HIPEP box, to compare with the nightly's. From `.github/script`, with
+`$FLM_MODEL_PATH` naming the models (nothing is downloaded: a model not on the
+machine is skipped):
+
+```bash
+python3 -m npu_test.bench --flm-bin /path/to/flm --label linux-hipep-my-machine
+python3 -m npu_test.bench --flm-bin flm --label dev --models qwen3.5-oga-hipep:9b --ctx-len 8192
+```
+
+Results go to `hipep-bench-results/` (`--output-dir`), which git ignores.
 
 ## HIPEP machines
 
@@ -146,7 +211,10 @@ memory dedicated to each GPU, which Windows leaves out of its own figure
   required models with 10 hours instead of 2 (their new revisions download
   within the job, 7 hours for all of them, a failure if one does not, and a
   change may add or re-pin many); when a model the run tests is larger than
-  `npu-runners` holds (gpt-oss, for a change to its family); or when
+  `npu-runners` holds (gpt-oss, for a change to its family), except in the
+  merge queue (`hipep_machines.py --merge-queue`: the pull request's run has
+  tested it there, and one Halo would hold the queue for hours; the changes
+  job's log names the models the queue leaves untested); or when
   `npu-runners` does not run (`FLM_HIPEP_MACHINES`). The changes job prints
   why it runs, or that it is not needed.
 - `npu-runners`: the shared NPU test runners (`npu`, `sweep`: STX, Krackan and
@@ -220,9 +288,10 @@ the enabled ones, or to `none`; unset, the enabled ones run. While only
 | `prefix_cache` | Multi-slot KV cache (`--prefix-slots 2`): a hit when a conversation returns, LRU eviction, cached and cold replies agree |
 | `api` | `src/test/openai_api_test` (tools, logprobs, response_format, reasoning, sampling, continue_final_message, errors) and `src/test/openai_usage` |
 | `embedding` | Single and batch vectors, similarity ordering, determinism |
-| `decision` | d3 goldens against the upstream model, answer types, errors, the turbo/ultra prefix features |
+| `rerank` | Each reranking model served alone: `src/test/openai_api_test/test_rerank.py` (reply shape, `top_n`, `return_documents`, route aliases, scores independent of the other documents, relevance order, HTTP 400s). A pull request runs it only when it touches or adds a reranking family, or changes the suite or its test script |
+| `decision` | d3 goldens against the upstream model, answer types, errors, the turbo/ultra prefix features; on d1 (and any model the catalog labels `decision`) the contract checks any decision model passes: answer types, errors (no goldens yet) |
 | `asr` | Whisper WER/CER on the FLEURS set (`assets/asr_eval`), response formats, segments, language, prompt; chat-model transcription (Gemma 4, Nemotron 3.5) |
-| `shutdown` | GPU backend runs on Windows only: Ctrl+C ends `flm serve` with its model loaded, and `/bye` and Ctrl+C end `flm run` at its prompt, each within 30 s, with flm in a console of its own as a person runs it (a process that had loaded hip-ep used to hang on its way out, unkillable) |
+| `shutdown` | GPU backend runs on Windows only: Ctrl+C ends `flm serve` with its model loaded, and `/bye` and Ctrl+C end `flm run` at its prompt, each within 30 s, with flm in a console of its own as a person runs it (a process that had loaded hip-ep used to hang on its way out, unkillable). `/bye` on every model; below the full tier the two Ctrl+C exits, which end in one process-wide handler, on the smallest model only |
 
 ## Layout
 

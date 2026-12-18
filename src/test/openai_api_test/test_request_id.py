@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import re
+import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -22,6 +23,10 @@ import flm_api
 from flm_api import Api, Skip, case, expect
 from test_http_safety import FOREIGN_ORIGIN, LOCAL_ORIGIN, cors_mode
 from test_log_privacy import declared, log_since, log_size
+
+# Why the cases that send raw HTTP are not OS-sensitive (flm_api.case);
+# log_join_under_concurrency, which reads a log many threads wrote, is.
+OS_REVIEWED = "http.client only reads headers; request IDs are OS-neutral host code"
 
 CHAT = '/v1/chat/completions'
 INBOUND = {'X-Request-Id': 'caller-header-marker', 'X-Client-Request-Id': 'client-header-marker',
@@ -50,11 +55,34 @@ def response_id(headers):
     return value
 
 
-@case
+def settled_offset(api, log):
+    """The log offset past every flm.http_response record queued so far.
+
+    The server's console writer prints the records in order, each queued before its reply, so it can
+    print the previous case's last record after that case is done. Once a fresh request's record is
+    in the log, every earlier one is too: the records after it belong to the caller.
+    """
+    offset = log_size(log)
+    _, hdr, _ = request(api, 'GET', '/v1/models')
+    needle = f'flm.http_response id={response_id(hdr)} '.encode()
+    deadline = time.monotonic() + 5
+    while True:
+        with open(log, 'rb') as f:
+            f.seek(offset)
+            text = f.read()
+        at = text.find(needle)
+        end = text.find(b'\n', at) if at >= 0 else -1
+        if end >= 0:
+            return offset + end + 1
+        expect(time.monotonic() < deadline, 'the sentinel request was not logged within 5 s')
+        time.sleep(0.05)
+
+
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def normalized_scope_and_errors(api: Api) -> None:
     """Early and routed HTTP errors get IDs; a near-prefix or an Ollama route does not."""
     log = os.getenv('FLM_TEST_SERVER_LOG')
-    offset = log_size(log) if log else 0
+    offset = settled_offset(api, log) if log else 0
     seen = []
     for method, path, route, code, body, headers in [
         ('GET', '/v1/models/?q=1', '/v1/models', 200, None, {}), ('GET', '/v1', 'unmatched', 404, None, {}),
@@ -77,7 +105,7 @@ def normalized_scope_and_errors(api: Api) -> None:
         check_records(log, offset, seen)
 
 
-@case
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def cors_and_preflight_reuse(api: Api) -> None:
     """A preflight and its follow-up GET each get their own ID, CORS headers and log record.
 
@@ -89,7 +117,7 @@ def cors_and_preflight_reuse(api: Api) -> None:
     cap = int(os.environ.get('FLM_TEST_MAX_REQUESTS', '100'))
     reuse = mode != 'off' and cap > 1
     log = os.getenv('FLM_TEST_SERVER_LOG')
-    offset = log_size(log) if log else 0
+    offset = settled_offset(api, log) if log else 0
     origin = {'Origin': LOCAL_ORIGIN}
     with closing(connect(api)) as conn:
         conn.request('OPTIONS', '/v1/models', headers={**origin, 'Access-Control-Request-Method': 'GET',
@@ -151,14 +179,14 @@ def exposed(headers):
     return {v.strip().lower() for line in headers.get_all('Access-Control-Expose-Headers', []) for v in line.split(',')}
 
 
-@case
+@case(tier="variant", scope="once", os_reviewed=OS_REVIEWED)
 def retry_and_stream(api: Api) -> None:
     if os.getenv('FLM_TEST_NO_ENGINE') == '1':
         raise Skip('needs a model for real chat and SSE')
     mode = cors_mode(api)
     body = api.body([{'role': 'user', 'content': 'Say hello.'}], max_tokens=8, request_id='cancel-marker')
     log = os.getenv('FLM_TEST_SERVER_LOG')
-    offset = log_size(log) if log else 0
+    offset = settled_offset(api, log) if log else 0
     seen = []
     for stream in (False, False, True):
         with closing(connect(api)) as conn:
@@ -193,11 +221,11 @@ def retry_and_stream(api: Api) -> None:
         check_records(log, offset, seen)
 
 
-@case
+@case(tier="variant", scope="once", sensitive=("os",))
 def log_join_under_concurrency(api: Api) -> None:
     """FLM_TEST_SERVER_LOG names the isolated server log; run in both content logging modes."""
     log, _ = declared()
-    offset = log_size(log)
+    offset = settled_offset(api, log)
     cases = [('GET', '/v1/models?query-marker', '/v1/models', 200),
              ('PROBEMARKER', '/v1/private-path-marker', 'unmatched', 404)] * 6
 
@@ -219,10 +247,16 @@ def log_join_under_concurrency(api: Api) -> None:
 def check_records(log, offset, attempts):
     # Match *entire* lines, not a substring among unrelated or interleaved output. Equality of
     # multisets checks uniqueness, metadata, no extra lines from controls and no leaked fields.
+    # The server's console writer can print a record just after its reply: wait for all of them.
     marker = 'flm.http_response'
-    actual = Counter(line for line in log_since(log, offset).splitlines() if marker in line)
     expected = Counter(f'{marker} id={rid} method={method} route={route} status={code}'
                        for rid, method, route, code in attempts)
+    deadline = time.monotonic() + 5
+    while True:
+        actual = Counter(line for line in log_since(log, offset).splitlines() if marker in line)
+        if not expected - actual or time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
     expect(actual == expected, f'correlation log mismatch: extra {actual - expected}; missing {expected - actual}')
 
 

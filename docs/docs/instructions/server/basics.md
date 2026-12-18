@@ -24,9 +24,12 @@ On the legacy `GET /api/npu/status`, `active_requests` counts turns that hold
 either device, including a reservation during a queued handoff. A single GPU
 turn counts as one; two independent warm turns count as two.
 
-On Windows the reference pair is `qwen3.5:4b` (NPU) and `qwen3.5-oga-hipep:9b`
-(GPU), using their default cache and prefill settings and at most the package's
-default context length. An uncalibrated package, a larger context, explicit
+The reference pair is `qwen3.5:4b` (NPU) and `qwen3.5-oga-hipep:9b` (GPU),
+using their default cache and prefill settings and at most the package's
+default context length. The pair and the headroom rule below apply on Windows
+and on Linux. The peaks were measured on Windows, and the Linux path was
+checked on one host, a Ryzen AI MAX+ 395 with the GPU model in VRAM. An
+uncalibrated package, a larger context, explicit
 cache/prefill overrides, an unknown memory reading or insufficient shared host
 memory makes the server switch one model at a time instead. A new model on the
 same device replaces its predecessor. Eviction releases only the engine and its
@@ -38,10 +41,18 @@ commit. On a 64 GB Ryzen AI Max+ 395, the standalone default-context loads
 reduced available memory by about 5.6 GiB (NPU) and 9.3 GiB (GPU). The 10 and
 16 GiB incoming estimates include room for future conversation slots; the check
 also leaves 4 GiB for the resident's slots and 2 GiB for the host. These are
-estimates, not allocator guarantees. Without a supported host-memory reading
-(including on Linux), the server logs the fallback and switches one model at a
-time. If that cold load fails after memory was freed, the evicted model remains
-installed, not resident. An unrelated failure during an admitted two-model load
+estimates, not allocator guarantees. On Linux the check uses `MemAvailable`
+from `/proc/meminfo`; swap is not counted. The 10 and 16 GiB estimates were
+measured on Windows and are used unchanged on Linux. The Linux reading does not
+include GPU VRAM, which is where most of an APU's GPU model sits, and it does
+not see a container or cgroup memory limit: a pair admitted against the host's
+free memory can still be killed by the OOM killer inside a container with a
+`--memory` limit. With `vm.overcommit_memory=2`, `CommitLimit - Committed_AS`
+can be lower than `MemAvailable`, so a load the check admits can still fail.
+That setting is uncommon on desktops. Without a supported host-memory reading,
+the server logs the fallback and switches one model at a time. If that cold
+load fails after memory was freed, the evicted model remains installed, not
+resident. An unrelated failure during an admitted two-model load
 does not cause the server to discard the peer or retry.
 
 ---

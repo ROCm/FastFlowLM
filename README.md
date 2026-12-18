@@ -15,7 +15,7 @@
 
 FastFlowLM runs LLMs with **Vision**, **Audio**, **Embedding**, and **MoE** support on AMD Ryzen™ AI, on both the **NPU** and the **iGPU** for full SoC support. Setup takes minutes.
 
-The iGPU path (`oga-hipep`) runs on Windows and Linux; on Linux install `libamdhip64-7` and `libhipblaslt1` (or another ROCm that provides `libhipblaslt.so.1`).
+The iGPU path (`oga-hipep`) runs on Windows and on Linux with glibc 2.43 and the libstdc++ of GCC 15 or newer (Ubuntu 26.04 or later); on Linux it needs `libamdhip64-7` and `libhipblaslt1` (or another ROCm that provides `libhipblaslt.so.1`), which the XRT `.deb` recommends.
 
 
 - 🔋 **No discrete GPU needed.** Over 10× more power-efficient than GPU-first stacks, and faster.
@@ -141,9 +141,8 @@ No model rewrites, no tuning — it just works.
 
 ## 📄 License
 
-- All orchestration code and CLI tools are open-source under the [MIT License](./LICENSE_RUNTIME.txt).  
-- The NPU-accelerated binary kernels are not open source, but are completely free for any use, including non-commercial and commercial use, and may be freely redistributed in unmodified form under the [FastFlowLM NPU Binary License](./LICENSE_BINARY.txt).
-- The FastFlowLM developer kit in [`flm-dev-kit/`](./flm-dev-kit/) (NPU engine and kernel sources, the Q4NX converter, and the prebuilt aiebu libraries the engines link) is open-source under the [MIT License](./LICENSE_RUNTIME.txt). Files that carry their own license line, such as code derived from mlir-aie, keep that license.  
+- All of FastFlowLM is open-source under the MIT License: orchestration code, CLI tools and the NPU kernels.  
+- The FastFlowLM developer kit in [`flm-dev-kit/`](./flm-dev-kit/) (NPU engine and kernel sources, the Q4NX converter, and the prebuilt aiebu libraries the engines link) is open-source under the MIT License. Files that carry their own license line, such as code derived from mlir-aie, keep that license.  
 - Third-party components and their licenses are listed in [THIRD_PARTY_NOTICES.txt](./THIRD_PARTY_NOTICES.txt).
 - Please acknowledge FastFlowLM in your README/project page (or product) as follows:
   ```

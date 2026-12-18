@@ -1,0 +1,133 @@
+// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+// Portions of this file consist of AI-generated content.
+
+// Host side of the Bonsai-8B prefill overlay (FLM_DLL npu_sequence). See ../README.md.
+//
+// The xclbin loads set up for the matmul, and every run leaves the array that way again:
+//   matmul run    = gen_go(OP_MM, calls) + the matmul's usual sequence
+//   attention run = gen_switch(OP_ATTN) + gen_go(OP_ATTN, 8) + the attention's usual sequence + gen_switch(OP_MM)
+// So a reload between two runs (another xclbin ran, the device slept) gives back exactly what the next run expects.
+#pragma once
+#include <cstdint>
+#include <set>
+#include <tuple>
+#include <vector>
+#include "npu_utils/npu_instr_utils.hpp"
+#include "bonsai_pf_overlay_configs.hpp"
+#include "bonsai_pf_overlay_layout.hpp"
+
+namespace bonsai_pf_overlay {
+
+using namespace bonsai_pf_overlay_layout;
+
+constexpr uint32_t CORE_LOCK_BASE = 0x1F000;
+constexpr uint32_t GO_LOCK_REG = CORE_LOCK_BASE + 16 * OP_LOCK;
+constexpr uint32_t DMA_CTRL_RESET = 0x2;
+constexpr int ROWS = 4, COLS = 8;
+
+inline const op_config& config_of(int op) {
+    return op == OP_MM ? op_mm : op_attn;
+}
+
+using reg_key = std::tuple<uint32_t, uint32_t, uint32_t>;   // col, row, offset
+
+template <typename Get>
+inline std::vector<reg_key> union_of(Get get) {
+    std::set<reg_key> all;
+    for (const op_config* cfg : {&op_mm, &op_attn}) {
+        for (const reg_write& w : get(*cfg)) {
+            all.insert({w.col, w.row, w.offset});
+        }
+    }
+    return {all.begin(), all.end()};
+}
+
+inline uint32_t value_in(const std::vector<reg_write>& regs, const reg_key& key) {
+    for (const reg_write& w : regs) {
+        if (w.col == std::get<0>(key) && w.row == std::get<1>(key) && w.offset == std::get<2>(key)) {
+            return w.value;
+        }
+    }
+    return 0;
+}
+
+inline void write_reg(npu_sequence& seq, uint32_t row, uint32_t col, uint32_t offset, uint32_t value) {
+    seq.rtp_write(get_tile(row, col), offset, value);
+}
+
+/// @brief set the array up for op `to`; it must be set up for the other op now
+inline void gen_switch(npu_sequence& seq, int to) {
+    static const std::vector<reg_key> sw_regs = union_of([](const op_config& c) -> const auto& { return c.sw; });
+    static const std::vector<reg_key> lock_regs = union_of([](const op_config& c) -> const auto& { return c.locks; });
+    const op_config& cfg = config_of(to);
+    const op_config& from = config_of(to == OP_MM ? OP_ATTN : OP_MM);
+
+    for (const op_config* c : {&from, &cfg}) {
+        for (const chain_start& s : c->starts) {
+            seq.npu_maskwrite(get_tile(s.row, s.col), s.ctrl_offset, DMA_CTRL_RESET, DMA_CTRL_RESET);
+            seq.npu_maskwrite(get_tile(s.row, s.col), s.ctrl_offset, 0, DMA_CTRL_RESET);
+        }
+    }
+    for (const reg_key& key : sw_regs) {
+        const uint32_t v = value_in(cfg.sw, key);
+        if (v != value_in(from.sw, key)) {
+            write_reg(seq, std::get<1>(key), std::get<0>(key), std::get<2>(key), v);
+        }
+    }
+    for (const mask_write& m : cfg.mux) {
+        seq.npu_maskwrite(get_tile(m.row, m.col), m.offset, m.value, m.mask);
+    }
+    for (const reg_block& b : cfg.bds) {
+        for (size_t i = 0; i < b.words.size(); i++) {
+            write_reg(seq, b.row, b.col, b.offset + 4 * (uint32_t)i, b.words[i]);
+        }
+    }
+    for (const reg_key& key : lock_regs) {
+        if (std::get<1>(key) >= 2 && std::get<2>(key) == GO_LOCK_REG) {
+            continue;
+        }
+        write_reg(seq, std::get<1>(key), std::get<0>(key), std::get<2>(key), value_in(cfg.locks, key));
+    }
+    for (const chain_start& s : cfg.starts) {
+        write_reg(seq, s.row, s.col, s.queue_offset, s.queue_value);
+        write_reg(seq, s.row, s.col, s.ctrl_offset, s.ctrl_value);
+    }
+}
+
+/// @brief dispatcher words + go lock: what every run of `op` needs, in front of the op's sequence
+/// @param calls how many times each core calls the op's kernel in this run (matmul: one per row block and
+///              512-column pass; attention: heads / 4)
+inline void gen_go(npu_sequence& seq, int op, uint32_t calls) {
+    for (int r = 0; r < ROWS; r++) {
+        for (int c = 0; c < COLS; c++) {
+            write_reg(seq, r + 2, c, WORDS_ADDR, (uint32_t)op);
+            write_reg(seq, r + 2, c, WORDS_ADDR + 4, calls);
+        }
+    }
+    for (int r = 0; r < ROWS; r++) {
+        for (int c = 0; c < COLS; c++) {
+            write_reg(seq, r + 2, c, GO_LOCK_REG, 1);
+        }
+    }
+}
+
+/// @brief `op_seq` becomes prefix + op_seq + suffix (instruction words: 4-word header, then the ops);
+///        an empty prefix or suffix (header only) is skipped
+inline void join(npu_sequence& op_seq, npu_sequence* prefix, npu_sequence* suffix) {
+    auto [op_words, op_len] = op_seq.dump();
+    std::vector<uint32_t> joined(op_words, op_words + 4);
+    uint32_t count = op_words[2];
+    auto add = [&](uint32_t* w, size_t n) {
+        if (n <= 4) return;
+        count += w[2];
+        joined.insert(joined.end(), w + 4, w + n);
+    };
+    if (prefix) { auto [w, n] = prefix->dump(); add(w, n); }
+    joined.insert(joined.end(), op_words + 4, op_words + op_len);
+    if (suffix) { auto [w, n] = suffix->dump(); add(w, n); }
+    joined[2] = count;
+    joined[3] = (uint32_t)(joined.size() << 2);
+    op_seq.from_vector(joined);
+}
+
+} // namespace bonsai_pf_overlay

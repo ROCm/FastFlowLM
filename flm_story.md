@@ -50,7 +50,7 @@ And on the open ecosystem:
 
 > "We remain committed to investing in this open ecosystem, and we're thrilled to build the future of on-device AI together."
 
-Joining AMD did not close the project. FLM stays **open source under the MIT license**, and its NPU kernels remain **free for any use, including commercial use**.
+Joining AMD did not close the project. FLM stays **open source under the MIT license**, NPU kernels included.
 
 ---
 

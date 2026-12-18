@@ -10,7 +10,7 @@ nav_order: 25
 This section reports the performance of Qwen4 on NPU with FastFlowLM (FLM).
 
 > **Note:** 
-> - Results are based on FastFlowLM v1.0.16, which speeds up Qwen4-35B-A3B prefill (11% to 20% over v1.0.15) and the DFlash 2 draft's decode.
+> - Decoding, prefill and image results are based on FastFlowLM v1.0.17, which speeds up Qwen4-35B-A3B prefill again (1.2x to 1.3x over v1.0.16 on the same Linux machine; 2k prompt: 884 → 1180 tokens/s), brings Windows prefill level with Linux (1.3x to 1.6x over the earlier v1.0.17 build on the same Windows runner; 2k prompt: 789 → 1169 tokens/s) and runs the vision tower faster (image TTFT 1.7x to 2.3x lower than with the v1.0.16 vision code, see the image table). The DFlash 2 table was measured with v1.0.16.
 > - Qwen4-35B-A3B-lowmem (`qwen4-lowmem:35b-a3b`, routed experts on the CPU) and `qwen4-dflash2:35b-a3b` need v1.0.16, the first release that supports them.
 > - Under FLM's default NPU power mode (Performance)  
 > - Decoding runs the step's matrix work (the 8 routed experts and the shared expert, the dense projections and the LM head) on the NPU.
@@ -20,22 +20,31 @@ This section reports the performance of Qwen4 on NPU with FastFlowLM (FLM).
 
 ### **Test System:** 
 
-AMD Ryzen™ AI MAX+ PRO 395 (Strix Halo) with 128 GB DRAM; performance is comparable to other Strix Halo and Strix Point systems.
+Two Strix Halo machines, both running v1.0.17; performance is comparable to other Strix Halo and Strix Point systems.
+
+- **Linux:** AMD Ryzen™ AI MAX+ PRO 395 with 128 GB DRAM, the development system behind the v1.0.16 tables, running `main` at f8ea432 (v1.0.17).
+- **Windows:** AMD Ryzen™ AI MAX+ 395 FastFlowLM CI runner, running the v1.0.17 CI build with the Windows host fix (`main` at dea0fbe). The image tables come from this runner.
+
+> Qwen4-35B-A3B prefill on Windows is now within about 3% of Linux (2k prompt: 1169 against 1180 tokens/s; a second Windows CI runner measures 1171), up from 789 before the Windows host fix: v1.0.17 writes the host math between the NPU stages (exp, sigmoid, softmax, norms) in AVX-512 itself, where the Windows compiler had left it scalar, and on Windows pins its host threads one per CPU core (`Q4M_POOL_PIN=0` in the environment turns the pinning off). Decode is about the same on both. Qwen4-35B-A3B-lowmem, which runs its routed experts on the CPU, is still slower on Windows (2k prompt: 293 against 414 tokens/s). The DFlash 2 table came from the Linux development system with v1.0.16. Compare versions within one machine, not across the two (for example, with the v1.0.16 vision code the 720p image TTFT is 2.7 s on the development system and 2.9 to 3.1 s on the CI runner).
 
 ---
 
 ### 🚀 Decoding Speed (TPS, or Tokens per Second, starting @ different context lengths)
 
-| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
-|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Qwen4-35B-A3B**  | XDNA2    | 14.8 | 14.7 | 14.5 | 14.3 | 14.1 | 13.9 |
-| **Qwen4-35B-A3B-lowmem**  | XDNA2 + CPU experts | 15.4 | 15.3 | 15.0 | 14.8 | 14.4 | 14.3 |
+| **Model**        | **HW**       | **OS** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|------------------|--------------------|--------|--------:|--------:|--------:|--------:|---------:|---------:|
+| **Qwen4-35B-A3B**  | XDNA2    | Linux | 14.9 | 14.8 | 14.5 | 14.4 | 14.1 | 13.9 |
+| **Qwen4-35B-A3B**  | XDNA2    | Windows | 14.7 | 14.6 | 14.4 | 14.2 | 13.9 | 13.7 |
+| **Qwen4-35B-A3B-lowmem**  | XDNA2 + CPU experts | Linux | 15.1 | 15.1 | 15.1 | 14.6 | 14.4 | 14.2 |
+| **Qwen4-35B-A3B-lowmem**  | XDNA2 + CPU experts | Windows | 12.8 | 12.7 | 12.4 | 12.3 | 12.1 | 11.7 |
+
+> `flm bench`, mean of 3 runs. Qwen4-35B-A3B-lowmem runs its routed experts on the CPU, so its speed depends most on the machine's CPU and memory and on other load.
 
 ---
 
 ### 🚀 DFlash 2 draft: decode speed against `qwen4:35b-a3b` (TPS, greedy, 256 new tokens, thinking on)
 
-`qwen4-dflash2:35b-a3b` is the same model decoded with a [DFlash 2 draft](https://fastflowlm.com/docs/models/qwen/#-model-card-qwen4-35b-a3b-with-a-dflash-2-draft) (FLM v1.0.16 or later). Both columns ran on the same machine, one request at a time.
+`qwen4-dflash2:35b-a3b` is the same model decoded with a [DFlash 2 draft](https://fastflowlm.com/docs/models/qwen/#-model-card-qwen4-35b-a3b-with-a-dflash-2-draft) (FLM v1.0.16 or later). Both columns ran with v1.0.16 on the 128 GB development system, one request at a time.
 
 | **Prompt** | **`qwen4:35b-a3b`** | **`qwen4-dflash2:35b-a3b`** | **Speedup** | **Accepted per step (of 7)** |
 |---|--------:|--------:|--------:|--------:|
@@ -52,12 +61,14 @@ One speculative step (the draft plus the NPU check of 8 positions) takes about 1
 
 ### 🚀 Prefill Speed (TPS, or Tokens per Second, with different prompt lengths)
 
-| **Model**        | **HW**       | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
-|------------------|--------------------|--------:|--------:|--------:|--------:|---------:|---------:|
-| **Qwen4-35B-A3B**  | XDNA2    | 728 | 884 | 806 | 762 | 742 | 714 |
-| **Qwen4-35B-A3B-lowmem**  | XDNA2 + CPU experts | 359 | 373 | 358 | 352 | 349 | 344 |
+| **Model**        | **HW**       | **OS** | **1k** | **2k** | **4k** | **8k** | **16k** | **32k** |
+|------------------|--------------------|--------|--------:|--------:|--------:|--------:|---------:|---------:|
+| **Qwen4-35B-A3B**  | XDNA2    | Linux | 903 | 1180 | 1043 | 952 | 902 | 854 |
+| **Qwen4-35B-A3B**  | XDNA2    | Windows | 875 | 1169 | 1042 | 975 | 914 | 837 |
+| **Qwen4-35B-A3B-lowmem**  | XDNA2 + CPU experts | Linux | 389 | 414 | 398 | 391 | 385 | 377 |
+| **Qwen4-35B-A3B-lowmem**  | XDNA2 + CPU experts | Windows | 287 | 293 | 284 | 278 | 274 | 267 |
 
-> `flm bench`, mean of 3 runs.
+> `flm bench`, mean of 3 runs (Qwen4-35B-A3B-lowmem at 8k on Linux: mean of 2, the first was slowed by other work on the machine). On Linux, Qwen4-35B-A3B's 2k prompt starts answering after 1.66 s and a 32k prompt after 36 s.
 
 ---
 
@@ -69,17 +80,21 @@ Prefill time-to-first-token (TTFT) for Qwen4-35B-A3B on NPU (FastFlowLM) with di
 
 | Model        | HW  | 720p (1280×720) | 1080p (1920×1080) | 
 |--------------|-----------|----------------:|------------------:|
-| **Qwen4-35B-A3B**  | XDNA2 |       2.7      |      6.0      |
+| **Qwen4-35B-A3B**  | XDNA2 |       1.8      |      3.8      |
+| Qwen4-35B-A3B, before the Windows host fix | XDNA2 |       2.1      |      4.6      |
+| Qwen4-35B-A3B, v1.0.16 vision code | XDNA2 |       3.1      |      6.4      |
 
 
 **High Resolution Images:**
 
 | Model        | HW  | 2K (2560×1440) | 4K (3840×2160) |
 |--------------|-----------|---------------:|---------------:|
-| **Qwen4-35B-A3B**  | XDNA2 |      12.4       |    41.1            |
+| **Qwen4-35B-A3B**  | XDNA2 |      7.1       |    19.2            |
+| Qwen4-35B-A3B, before the Windows host fix | XDNA2 |      9.0       |    23.5            |
+| Qwen4-35B-A3B, v1.0.16 vision code | XDNA2 |      13.7       |    44.4            |
 
 
-> This test uses a short prompt: “Describe this image.” The image is sent at its original size (`-r 0`), with the prefix cache off; mean of 2 runs.
+> This test uses a short prompt: “Describe this image.” The image is sent at its original size (`-r 0`), with the prefix cache off; mean of 2 runs. The second and third rows ran on the same runner in one session, the third with the earlier vision path switched back on; the first row ran later, with the Windows host fix (see the test system). v1.0.17 runs the vision tower's attention as one NPU kernel over all 16 heads and keeps its matrix multiplications and attention in one NPU context: the tower takes about 0.4 s for a 720p image, against about 1 s before.
 
 ---
 

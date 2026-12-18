@@ -56,6 +56,7 @@ const HipEpRuntimeRelease& BuiltInRelease() {
         369553542ULL,
         "575d5c092e71a257179344362c170bb20a0004d1ef94b14bda70e9677845002b",
         FileVersion{0, 5, 4, 0},
+        std::nullopt,
     };
     return release;
 }
@@ -674,6 +675,11 @@ Package EnsureHipEpPackageForTest(const PackageEnvironment& environment, const H
     }
 }
 
+std::string BuiltInHipEpVersion() {
+    const HipEpRuntimeRelease& release = BuiltInRelease();
+    return release.minimum_ep_version ? VersionText(*release.minimum_ep_version) : release.version;
+}
+
 Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<FileVersion> model_minimum) {
     // Warn once per process about the obsolete environment variable.
     static std::atomic<bool> warned{false};
@@ -686,6 +692,14 @@ Package EnsureHipEpPackage(const PackageEnvironment& environment, std::optional<
     package.bin = ShortPath(package.bin).value_or(package.bin);
     return package;
 }
+
+// On Windows, loaded DLLs already prevent deletion (checked by DeleteBlocker above), so the
+// process-level usage lock is a no-op here.
+HipEpUsageLock::~HipEpUsageLock() = default;
+
+void HipEpUsageLock::reset() noexcept { fd_ = -1; }
+
+HipEpUsageLock AcquireHipEpUsageLock(const std::filesystem::path&) { return {}; }
 
 bool UninstallHipEpPackage(const PackageEnvironment& environment, const HipEpInstallHooks& raw_hooks) {
     const Hooks hooks = ResolveHooks(raw_hooks);

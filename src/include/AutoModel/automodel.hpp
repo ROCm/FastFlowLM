@@ -102,6 +102,10 @@ struct chat_meta_info_t {
 	/// \brief Decoded tail of the prompt as fed to the model; the output parser
 	///        reads it to tell whether generation starts inside a reasoning block
 	std::string prompt_tail;
+	/// \brief The prompt ends with a reasoning block the template closed empty
+	///        (chat_format_reasoning_closed): thinking is off this turn, so the
+	///        sampler takes the block's opener out of the allowed tokens
+	bool reasoning_closed = false;
 	/// \brief How many alternatives the request wants per token; -1 when it wants no logprobs
 	int logprobs_top_n = -1;
 	/// \brief One entry per sampled token that reaches the output, in order
@@ -116,6 +120,10 @@ struct chat_meta_info_t {
 	///       prompt, and the turn starts right after the message's text: insert()
 	///       trims no prompt tokens and generate() feeds no preamble of its own.
 	bool continue_final_message = false;
+	// Raw text and assistant continuations both keep the entire prefix and
+	// start with the prefill sample. Only the latter renders chat messages.
+	bool text_completion = false;
+	bool preserve_prompt_tokens() const { return text_completion || continue_final_message; }
 	/// \brief Why insert() returned false, for the reply to the client; empty when it did not say
 	/// \note A cancelled prefill leaves it empty: stop_reason (CANCEL_DETECTED) tells that case.
 	std::string error_message;
@@ -222,6 +230,9 @@ protected:
     std::string eos_token;
     std::string boi_token;
     std::string eoi_token;
+    bool add_completion_bos_ = false;
+    std::vector<int> _encode_prompt(const chat_meta_info_t& meta, const lm_uniform_input_t& input,
+                                    const std::string& rendered);
     bool has_bos_token;
     int bos_token_id;
     std::vector<int> eos_token_ids;
@@ -364,6 +375,7 @@ protected:
 	int prefix_cache_mb_arg_ = -1;   // --prefix-cache-mb, -1 = default
 	int prefix_slots_arg_ = -1;      // --prefix-slots, -1 = default, 0 = off
 	int prefix_min_gain_arg_ = -1;   // --prefix-min-gain, -1 = default (128), 0 = no minimum
+	int prefix_min_boundary_arg_ = -1; // --prefix-min-boundary, -1 = default (512), 0 = a head of any length
 	bool seeded_request_ = false;    // set by set_seed(), cleared by restore_request_settings()
 
 	/// \brief hand the loaded engine and the state table its library exports to the cache (call at the end of load_model)
@@ -416,10 +428,12 @@ protected:
 	/// \param continue_final_message render no generation prompt and stop right
 	///        after the final message's text (see chat_continue.hpp)
 	/// \param options minja's render options, for templates that need polyfills turned off
+	/// \param prepare_messages optional model adapter applied to each individual render, including prefill probes
 	/// \throws ModelRequestError 400 when the final message cannot be continued
 	///         because the template rewrote it
 	std::string _render_chat_template(minja::chat_template_inputs& inputs, bool continue_final_message,
-	                                  const minja::chat_template_options& options = minja::chat_template_options());
+	                                  const minja::chat_template_options& options = minja::chat_template_options(),
+	                                  void (*prepare_messages)(nlohmann::ordered_json&) = nullptr);
 	/// \brief The continued assistant turn of the last prompt rendered with continue_final_message:
 	///        the template's opening of the turn and the message's text
 	/// \note _begin_turn() hands it to the output parser for such a request, which renders it just before.
@@ -486,6 +500,12 @@ protected:
 	/// \brief Grammar compiler over this model's vocabulary, built on first use
 	std::unique_ptr<chat_grammar_engine> grammar_engine_;
 	std::string grammar_engine_path_;
+	/// \brief The token that opens a reasoning block (chat_format.reasoning_start), looked
+	///        up when that marker changes: -1 when it is not a single token
+	int reasoning_open_id_ = -1;
+	std::string reasoning_open_for_;
+	bool reasoning_open_known_ = false;
+	int reasoning_open_id();
 
 public:
 	//************ Shared by all models *************/
@@ -550,6 +570,33 @@ public:
 	/// \brief Get the max length
 	/// \return the max length
 	unsigned int get_max_length() const { return MAX_L; }
+
+	/// \brief Effective decode token ceiling (MAX_L, or lower backend-enforced limit)
+	uint32_t get_decode_cap() const { return this->decode_cap(); }
+
+	/// \brief Whether the loaded backend rejects prompt + requested output > decode_cap with HTTP 400
+	/// \note Mirrors AutoModel::_shared_validate_capacity(); backends with max_decode_length() == 0 cap decode at MAX_L.
+	bool enforces_output_budget() const {
+		return backend_ && backend_->max_decode_length() > 0;
+	}
+
+	/// \brief Generation-prefix tokens trimmed from the rendered prompt before prefill
+	virtual size_t prompt_trim_tokens(bool continue_final_message) const {
+		(void)continue_final_message;
+		return 0;
+	}
+
+	/// \brief Extra tokens generate() runs ahead of prefill total_tokens inside MAX_L
+	virtual size_t generate_engine_lead(bool continue_final_message) const {
+		(void)continue_final_message;
+		return 0;
+	}
+
+	/// \brief Whether a text-only encoded prompt passes this frontend's token admission rules
+	virtual bool validate_text_prompt_tokens(const std::vector<int>& tokens) const {
+		(void)tokens;
+		return true;
+	}
 
 	/// \brief Show the model info
 	/// \return the model info
@@ -755,12 +802,22 @@ public:
 		return false;
 	}
 
-	/// \brief --prefix-cache-mb / --prefix-slots / --prefix-min-gain (-1 = the default, 0 slots = off); call before load_model
-	void set_prefix_limits(int cache_mb, int slots, int min_gain = -1) {
+	/// \brief --prefix-cache-mb / --prefix-slots / --prefix-min-gain / --prefix-min-boundary (-1 = the default, 0 slots = off);
+	///        call before load_model
+	void set_prefix_limits(int cache_mb, int slots, int min_gain = -1, int min_boundary = -1) {
 		this->prefix_cache_mb_arg_ = cache_mb;
 		this->prefix_slots_arg_ = slots;
 		this->prefix_min_gain_arg_ = min_gain;
-		this->prefix_cache_.configure(cache_mb, slots, min_gain);
+		this->prefix_min_boundary_arg_ = min_boundary;
+		this->prefix_cache_.configure(cache_mb, slots, min_gain, min_boundary);
+	}
+	/// \brief write the saved prompt snapshots to a file before the model is unloaded (serve --kv-spill-dir); see PrefixSlotCache::spill
+	PrefixSlotCache::spill_t prefix_spill(const std::string& path, const std::string& identity, size_t max_bytes) const {
+		return this->prefix_cache_.spill(path, identity, max_bytes);
+	}
+	/// \brief after load_model: read back what prefix_spill() wrote, and delete the file; see PrefixSlotCache::restore
+	PrefixSlotCache::spill_t prefix_restore(const std::string& path, const std::string& identity) {
+		return this->prefix_cache_.restore(path, identity);
 	}
 	/// \brief Whether the chat template is rendered with thinking on
 	/// \note Only models with a thinking switch override this; the rest reason or

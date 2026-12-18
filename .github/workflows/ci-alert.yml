@@ -1,0 +1,149 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.
+# Portions of this file consist of AI-generated content.
+
+name: CI alert
+
+# Tells someone when Build and Test fails on main. Before this, a failed push
+# or nightly run only turned red, and the next pull request to hit the same
+# failure got the blame. Rules: .github/script/ci/ci_alert.py.
+#
+#   when    a Build and Test run of main (push or schedule) ends in failure,
+#           or by hand for any run (dry run by default)
+#   does    one issue per failure (labelled ci-failure), a comment on it when
+#           it comes back, and a comment on the merged pull request when a
+#           failure is new; a run whose only failures are lost runners is
+#           re-run once instead, and this workflow is dispatched again
+#           (wait) to report the re-run when it ends: a re-run requested
+#           with the workflow token starts no workflow_run event
+#   queue   a merge_group run (main's merge queue) that ends in failure: a
+#           comment on the pull request the queue removed, naming the group
+#           and the run; when only runners were lost or every failure is
+#           open on main already, the requeue job puts a pull request of
+#           this repository back into the queue, once per head, with the
+#           auto-swap App's token (an entry the workflow's token adds starts
+#           no merge_group run). The first attempt of every push run of main
+#           is read too, whatever it concluded: once main's rules require
+#           the queue, a push that is not queue-tested (no merge_group run
+#           with exactly its SHA as head whose summary job concluded
+#           success, the rule Build and Test's provenance step applies
+#           too) opens or comments on the one "push to main bypassed the
+#           merge queue" issue, which says what to check; until then that
+#           run writes nothing. None of this happens before the queue is on
+#
+# Trust: workflow_run runs this file and the script from the default branch,
+# never a pull request's version, and the run it reads is one of main or of
+# a queue entry of main (GitHub makes that ref; only pull requests the queue
+# accepted are in it). The App's key is read only by the requeue job, in the
+# environment devkit-auto-swap (deployment branches: main only; see
+# devkit-auto-swap.yml), and only to re-add a pull request at the head the
+# queue had: ci_alert.py retry_head skips one whose head moved since the
+# failed run, and enqueue checks the head and that it is open.
+
+on:  # zizmor: ignore[dangerous-triggers] only main's runs are read; nothing from a pull request is checked out or run
+  workflow_run:
+    workflows: ["Build and Test"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "Build and Test run id"
+        required: true
+        type: string
+      dry-run:
+        description: "Print what would be written, write nothing"
+        type: boolean
+        default: true
+      wait:
+        description: "Wait for the run (a re-run of it) to complete first"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ci-alert-${{ github.event.workflow_run.id || inputs.run }}
+  cancel-in-progress: false
+
+jobs:
+  alert:
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || (github.event.workflow_run.conclusion == 'failure'
+          && github.event.workflow_run.head_branch == 'main'
+          && github.event.workflow_run.head_repository.full_name == github.repository
+          && contains(fromJSON('["push", "schedule"]'), github.event.workflow_run.event)
+          && (github.event.workflow_run.run_attempt == 1
+              || github.event.workflow_run.triggering_actor.login != 'github-actions[bot]'))
+      || (github.event.workflow_run.conclusion == 'failure'
+          && github.event.workflow_run.event == 'merge_group'
+          && startsWith(github.event.workflow_run.head_branch, 'gh-readonly-queue/main/')
+          && github.event.workflow_run.head_repository.full_name == github.repository)
+      || (github.event.workflow_run.event == 'push'
+          && github.event.workflow_run.head_branch == 'main'
+          && github.event.workflow_run.head_repository.full_name == github.repository
+          && github.event.workflow_run.run_attempt == 1)
+    runs-on: ubuntu-latest
+    # A wait spans the re-run of a test job (the nightly's are the longest).
+    timeout-minutes: ${{ inputs.wait && 350 || 15 }}
+    permissions:
+      actions: write        # re-run a run whose only failures are lost runners
+      checks: read          # job annotations (a lost runner says so there)
+      contents: read
+      issues: write         # the issues and the pull request comment
+      pull-requests: write  # the comment on the merged pull request
+    outputs:
+      requeue_pr: ${{ steps.alert.outputs.requeue_pr }}
+      requeue_head: ${{ steps.alert.outputs.requeue_head }}
+    steps:
+      - name: Checkout the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/script/ci
+          persist-credentials: false
+
+      - name: Alert
+        id: alert
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run && '--dry-run' || '' }}
+        run: |
+          python3 .github/script/ci/ci_alert.py --repo "${GITHUB_REPOSITORY}" --run "${RUN_ID}" ${DRY_RUN} \
+            --github-output | tee -a "${GITHUB_STEP_SUMMARY}"
+
+  # A pull request the queue removed for lost runners, or for failures open
+  # on main already, back into the queue once (ci_alert.py chose it and put
+  # the once-per-head marker in its comment). With the App's token: an entry
+  # the workflow's token adds gets no merge_group run and times out.
+  requeue:
+    needs: alert
+    if: needs.alert.outputs.requeue_pr != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: devkit-auto-swap
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/script/ci
+          persist-credentials: false
+
+      - name: App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.DEVKIT_SWAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEVKIT_SWAP_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Add to the queue again
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ needs.alert.outputs.requeue_pr }}
+          HEAD: ${{ needs.alert.outputs.requeue_head }}
+        run: |
+          python3 -I .github/script/ci/devkit_auto_swap.py enqueue --repo "${GITHUB_REPOSITORY}" --pr "${PR}" \
+            --head "${HEAD}" | tee -a "${GITHUB_STEP_SUMMARY}"

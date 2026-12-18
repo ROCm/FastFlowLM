@@ -121,10 +121,13 @@ accuracy. Do not invent a `make test` or claim tests pass.
   `../src/` lacks yet (a new model's kernels, a new engine's libraries) is *pending*, not an error,
   as long as the run stages it (below); anywhere else it is an error.
 - `devkit-engines`: `FLM_DLL` built for Linux and Windows, XRT and HRX, on hosted runners, when a
-  change touches it or a `../src/lib/xrt/` library it links, and on every push to main and nightly.
+  change touches it or a `../src/lib/xrt/` library it links (on a pull request or a push to main),
+  and every night. A pull request builds only the engines it stages and the engines that use the
+  changed ones (`engines.json` `uses`); shared code or a change to the engine build CI builds them all.
 - `devkit-xclbins`: `FLM_Xclbin` built with Peano in the `aie-build` image (Chess needs a license no
   hosted runner has). A pull request builds the kernels it touches, plus the kernel assigned to each
-  `../src/xclbins/` file it replaces; main builds every assigned kernel, nightly every build unit. The result is compared with
+  `../src/xclbins/` file it replaces; a push to main that touches it builds every assigned kernel,
+  nightly every build unit. The result is compared with
   `../src/xclbins/` (a report, never a failure), and a kernel whose RTP addresses differ from
   `FLM_Xclbin/rtp_addresses.lock.txt` fails the job.
 - `devkit-stage` (pull requests whose engine or kernel source changed, and the full refresh below;
@@ -139,9 +142,13 @@ accuracy. Do not invent a `make test` or claim tests pass.
   which the swap below reads. The product packages are then exactly what main would ship after the
   swap, and the product's NPU test jobs (Linux and Windows, XRT and HRX portable) test them once, on
   the union of the product's selection and the staged files' (the touched families, the models
-  whose kernels were rebuilt and the new models, which are required). A change to the dev-kit CI
-  alone builds the dev kit but stages nothing. The product builds of a pull request that stages
-  wait for the dev-kit builds.
+  whose kernels were rebuilt and the new models, which are required). A change to the CI the
+  dev-kit jobs run, alone and bar the engine build CI (which builds every engine), makes a smoke
+  build of the dev kit (the fastest engines, on each OS the
+  XRT build as one job and the HRX build as two shards and their assembly, and the canary kernels;
+  the nightly builds them all) and stages nothing; the CI that only decides what runs
+  (`changes.py`, `reuse_main.py`, the detect-changes action) builds none. The product builds of a
+  pull request that stages wait for the dev-kit builds.
 - `devkit-bench` (`../.github/workflows/devkit-bench.yml`, called by Build and Test after its tests on a pull request,
   in the same run): perf (`flm bench`) and GSM8K accuracy, only when engine or kernel source changed:
   on pull requests, of their own staged packages, reporting the pull request's numbers only (no
@@ -177,7 +184,9 @@ as a *swap commit*.
    own GitHub access (the `gh` login, or `GH_TOKEN`; read access is enough), checks the run (this pull
    request's Build and Test at your `HEAD`, completed, every job passed one by one, the only failure
    allowed being the *Dev-kit swap pending* step; a failed bench job does not count unless a model
-   failed the accuracy hard gate, which fails `summary`'s *Dev-kit checks*; the product test job of every system and runtime it staged files into passed;
+   failed the accuracy hard gate, which fails `summary`'s *Dev-kit checks*, and a failed `carry-verdict`
+   job (the carried verdict's shadow, which decides nothing) never does; the product test job of
+   every system and runtime it staged files into passed;
    and no commit on main since the run's base touches `FLM_DLL/`, `FLM_Xclbin/`, `../src/lib/` or
    `../src/xclbins/` (documentation under `FLM_DLL/` and `FLM_Xclbin/`, what `changes.py`
    `NON_CODE` calls non-code such as `*.md`, does not count; `devkit_swap.py` keeps a copy pinned equal
@@ -195,19 +204,33 @@ as a *swap commit*.
    maintainer (write access or more, not the author) approving the pull request at exactly the
    tested commit makes the bot run the same `fetch` (main's copy of the script) and push the swap
    commit; when Build and Test passes on it, the bot merges the pull request (`gh pr merge
-   --match-head-commit`, squash unless `DEVKIT_AUTO_SWAP_MERGE_METHOD` says otherwise). It works on
+   --match-head-commit`, squash unless `DEVKIT_AUTO_SWAP_MERGE_METHOD` says otherwise). A draft is
+   left alone until it is marked ready for review, which wakes the bot too: when a run under the
+   `run-npu` label already NPU-tested the commit and asks for the swap, it swaps from that run at
+   once, without waiting for the run that marking it ready starts (a draft's run without the label
+   tests nothing on the NPU, so that new run decides). It works on
    branches of this repository only, does nothing while any maintainer's latest review requests
    changes, checks the approval again before it pushes and before it merges, and merges only a head
    that main's `devkit_swap.py verify` accepts as a swap commit, after a `pull_request` run of it
-   passed: a push after the swap stops the merge (merge by hand then), and so does a change under
+   passed: a push after the swap stops the merge, even when its run carries the swap's verdict
+   (step 5; merge by hand then), and so does a change under
    `.github/workflows/` (the App may not merge one). It comments on
    the pull request when it swapped, merged, why `fetch` refused, or that the pull request must be
    split (below).
 5. Pushes after the swap (a review fix, a merge of main): when they change no dev-kit engine or
    kernel source or build input (`changes.py` `after_swap` decides from the files changed since the
    newest swap commit), nothing is rebuilt or staged; the product test jobs test the committed
-   binaries and `devkit_swap.py check` re-verifies the swap commit. When they do change dev-kit
-   source, the run builds and stages again and asks for a new swap: run `fetch` again on that run.
+   binaries and `devkit_swap.py check` re-verifies the swap commit. When nothing changed since the
+   swap commit needs a test at all, the head carries its verdict (`devkit_swap.py verify --carry`)
+   and Build and Test builds and tests nothing again, as for the swap commit itself: every file
+   changed since is what git's merge of main writes (main's content, or a clean merge with no hand
+   edit), documentation, a CI unit test or another file no Build and Test job uses, and the merge
+   drops none of main's changes (as a conflict resolved with `git checkout --ours`,
+   `git merge -s ours` or a revert of the merge would); the swap commit still verifies as it would
+   as the head (against the current main, and with no change to the swap CI up to it: its run
+   tested with that change, so setting it back later does not help); and the pull request changes
+   neither the swap CI (below) nor `changes.py`. When they do change dev-kit source, the run builds
+   and stages again and asks for a new swap: run `fetch` again on that run.
    So make the swap after the last dev-kit source change.
 
 A swap pull request must not change the CI that stages the files, writes and checks the manifests
@@ -217,7 +240,9 @@ or builds the packages they are tested in (`devkit_stage.py`, `devkit_overlay.py
 and the NPU test harness that decides whether they pass: `../.github/script/npu_test/`, the
 `npu-test` and `install-package` actions; `devkit_swap.py SWAP_CI_PATHS`): `verify` then refuses
 the swap, the *Dev-kit swap pending* step says so, and the pull request has to be split (the CI change first). `changes.py` is not on that list: a
-new model family needs its engine table. `verify` and `check` run from the pull request's own merge
+new model can still need a line there (a `SUBSYSTEMS` row, an `XCLBIN_NO_BITSTREAM` exclusion), but
+a pull request that changes it carries no swap's verdict to a later push (step 5). `verify` and
+`check` run from the pull request's own merge
 commit, so they keep the flow honest but are no enforcement boundary: reviewers must read any
 `.github/` change in a pull request that touches `../src/lib/` or `../src/xclbins/`, and the real
 guarantee is that review plus branch protection.
@@ -232,9 +257,12 @@ committed only by the swap:
 1. Add the dev-kit source: the engine under `FLM_DLL/detail/<engine>/` (or the model in an existing
    engine), its kernels under `FLM_Xclbin/`, and their entries in `FLM_DLL/engines.json`,
    `FLM_Xclbin/kernel_assignment.json` and `.md`, `build_units.json` and the RTP lock as needed.
-2. Add the product side: the catalog entry in `../src/model_list.json` (and `model_info.json`), the
-   frontend, the engine's line in `FLM_ENGINE_LINK_LIBS` (`../src/CMakeLists.txt`), and the engine
-   table in `../.github/script/ci/changes.py`. Do not add anything under `../src/lib/` or
+2. Add the product side: the catalog entry in `../src/model_list.json` (and its records in
+   `model_info.json`: one for each file in its `files` and none for any other file, such as the
+   model card `README.md` or `LICENSE`; `../src/create_new_model.md` step 7), the frontend and
+   the engine's line in `FLM_ENGINE_LINK_LIBS` (`../src/CMakeLists.txt`); no engine table row:
+   `../.github/script/ci/changes.py` reads the families an engine and a frontend serve from
+   `engines.json` and the `builtin_frontends.cpp` registrations. Do not add anything under `../src/lib/` or
    `../src/xclbins/`, and do not change the NPU test harness (`../.github/script/npu_test/`) in this
    pull request: it is swap CI (above). A new family needs no `plan.py` entry (the pr tier then
    takes its smallest model); a pr-tier entry or a new suite goes in a pull request of its own.
@@ -262,8 +290,7 @@ fetch --run <its run id>` and push: the swap commit takes every file its manifes
 Keep in sync, in the same pull request: `FLM_Xclbin/build_units.json` (every directory with a
 Makefile and its `MODEL_TYPE`s), `FLM_Xclbin/kernel_assignment.json` and `.md` (model → folder → slot
 → artifact), `FLM_DLL/engines.json` (engine → families, models, uses; shared units;
-`served_elsewhere`), `FLM_Xclbin/rtp_addresses.lock.txt`, and the engine table in
-`../.github/script/ci/changes.py`. **The dev kit is the source of what `flm` ships:** every NPU
+`served_elsewhere`) and `FLM_Xclbin/rtp_addresses.lock.txt`. **The dev kit is the source of what `flm` ships:** every NPU
 (`aie2p`) model in `../src/model_list.json` needs a `kernel_assignment.json` entry whose folder is
 its xclbin folder (a tag that only reuses another model's kernels names that folder in
 `xclbin_folder` instead) and an `engines.json` engine listing it; every assigned slot ships as
@@ -278,8 +305,8 @@ in `CATALOG_ALLOW` in `devkit_check.py`.
 - **Copyright header on every new source file**, after any shebang or coding line:
   `// Copyright © Advanced Micro Devices, Inc., or its affiliates. All rights reserved.` for
   `.cpp/.cc/.h/.hpp`; the same with `#` for `.py/.sh/.mk/Makefile/CMakeLists.txt/.cmake/.yml`;
-  inside `<!-- -->` for `.md/.html`. No year, no SPDX line: AMD code is MIT, see
-  [`../LICENSE_RUNTIME.txt`](../LICENSE_RUNTIME.txt). A copied file keeps its header. Files written
+  inside `<!-- -->` for `.md/.html`. No year, no SPDX line: AMD code is MIT. A copied
+  file keeps its header. Files written
   with an AI assistant add `Portions of this file consist of AI-generated content.` on the next line.
   - Code copied or adapted from mlir-aie/IRON: the AMD notice plus the upstream license line
     `SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception` (`MIT` for `aie_kernel_utils.h`).

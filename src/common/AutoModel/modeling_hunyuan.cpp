@@ -123,7 +123,7 @@ bool Hunyuan::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     // set_system_prompt() primed the pinned prefix, so it goes in front. A caller
     // that brought its own system turn keeps it: overriding it here would leave
     // the prompt no longer matching what is pinned.
-    if (!this->system_prompt.empty() && messages[0].value("role", "") != "system") {
+    if (!meta_info.text_completion && !this->system_prompt.empty() && messages[0].value("role", "") != "system") {
         messages.insert(messages.begin(), nlohmann::ordered_json{
             {"role", "system"}, {"content", this->system_prompt} });
     }
@@ -148,9 +148,9 @@ bool Hunyuan::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std
     }
 
     this->profiler_list[TKOEN_ENCODE_TIME].start();
-    templated_text = this->apply_chat_template(messages, input.tools);
+    if (!meta_info.text_completion) templated_text = this->apply_chat_template(messages, input.tools);
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
 
     const bool caller_set_limit = input.requested_max_new_tokens.has_value();
     this->auto_length_limit = caller_set_limit

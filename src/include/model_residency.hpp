@@ -7,8 +7,66 @@
 #include <string_view>
 
 namespace flm::residency {
+struct SettingsEligibility {
+    int max_loaded_models = 1;
+    bool builtin_frontend = false;
+    bool builtin_backend = false;
+    bool has_device = false;
+    long long effective_ctx = 0;
+    long long default_ctx = 0;
+    int prefix_slots = -1;
+    int prefix_cache_mb = -1;
+    int prefix_min_gain = -1;
+    int prefix_min_boundary = -1;
+    int prefill_chunk_len_arg = -1;
+};
+
+constexpr bool settings_calibrated(const SettingsEligibility& s) {
+    return s.max_loaded_models == 2 && s.builtin_frontend && s.builtin_backend && s.has_device &&
+           s.effective_ctx > 0 && s.default_ctx > 0 && s.effective_ctx <= s.default_ctx &&
+           s.prefix_slots == -1 && s.prefix_cache_mb == -1 && s.prefix_min_gain == -1 &&
+           s.prefix_min_boundary == -1 &&
+           s.prefill_chunk_len_arg == -1;
+}
+
+// Keep co-residency restricted to verified pairs: empty group matches WP-42 Qwen3.5 pairs;
+// named groups (e.g. "gemma3") prevent unverified cross-family combinations.
+constexpr bool peers_compatible(std::string_view incoming_group, std::string_view peer_group) {
+    return (incoming_group.empty() && peer_group.empty()) || incoming_group == peer_group;
+}
+
 constexpr std::size_t slot_for(int limit, std::string_view device) {
     return limit == 2 && device == "gpu" ? 1 : 0;
+}
+
+// Linux host memory, from the text of /proc/meminfo. MemAvailable is the kernel's estimate
+// of what can be handed out without swapping. Swap is left out on purpose: Windows pairs
+// physical memory with the commit limit, but Linux has no limit the kernel enforces that way,
+// and a small or absent swap file would otherwise cap or zero the reading.
+// Returns 0 (no measurement) if the field is missing or malformed.
+constexpr std::uint64_t mem_available_mib(std::string_view meminfo) {
+    constexpr std::string_view key = "MemAvailable:";
+    while (!meminfo.empty()) {
+        const auto eol = meminfo.find('\n');
+        const auto line = meminfo.substr(0, eol);
+        meminfo = eol == std::string_view::npos ? std::string_view{} : meminfo.substr(eol + 1);
+        if (line.substr(0, key.size()) != key) continue;
+        auto rest = line.substr(key.size());
+        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+        std::uint64_t kib = 0;
+        std::size_t digits = 0;
+        while (digits < rest.size() && rest[digits] >= '0' && rest[digits] <= '9') {
+            const auto digit = static_cast<std::uint64_t>(rest[digits] - '0');
+            if (kib > (UINT64_MAX - digit) / 10) return 0;
+            kib = kib * 10 + digit;
+            ++digits;
+        }
+        rest.remove_prefix(digits);
+        while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.remove_prefix(1);
+        if (!digits || rest != "kB") return 0;
+        return kib >> 10;
+    }
+    return 0;
 }
 
 // An unknown device/provider has no calibrated peak and must load alone.

@@ -67,7 +67,7 @@ def folded_message(folded: flm_api.Folded) -> dict[str, Any]:
     return {"content": folded.content, "reasoning_content": folded.reasoning}
 
 
-@case
+@case(tier="core")
 def continues_not_repeats(api: Api) -> None:
     """The partial answer is continued: the content is the rest of it."""
     choice = api.ok(continue_body(api, continued(QUESTION, PREFIX)))
@@ -76,7 +76,7 @@ def continues_not_repeats(api: Api) -> None:
     expect("Paris" in text, f"greedy continuation of {PREFIX!r} lacks Paris: {text!r}")
 
 
-@case
+@case(tier="core")
 def stream_continues(api: Api) -> None:
     """The stream sends the same continuation, starting with its own whitespace."""
     folded = flm_api.assert_parity(api, continue_body(api, continued(QUESTION, PREFIX)),
@@ -84,7 +84,7 @@ def stream_continues(api: Api) -> None:
     expect_continuation(api, folded_message(folded), PREFIX, "stream")
 
 
-@case
+@case(tier="core")
 def logprobs_cover_continuation(api: Api) -> None:
     """logprobs has the continued tokens only, and they spell the content exactly, leading space included."""
     body = logprobs_body(api, continued(QUESTION, PREFIX), continue_final_message=True, max_tokens=12)
@@ -107,7 +107,7 @@ def logprobs_cover_continuation(api: Api) -> None:
            f"stream: the logprobs tokens spell {joined(streamed)!r}, the content is {folded.content!r}")
 
 
-@case
+@case(tier="core")
 def score_next_token(api: Api) -> None:
     """max_tokens 1 after "The answer is:" gives the next-token distribution, with yes or no in it."""
     body = logprobs_body(api, continued(YES_NO, "The answer is:"), continue_final_message=True,
@@ -127,7 +127,7 @@ def score_next_token(api: Api) -> None:
            f"content {msg.get('content')!r} is not the scored token {entries[0]['token']!r}")
 
 
-@case
+@case(tier="core")
 def typed_content(api: Api) -> None:
     """The final message may be a list of text parts, as OpenAI clients send it."""
     messages = continued(QUESTION, [{"type": "text", "text": PREFIX}])
@@ -145,7 +145,7 @@ def continue_once(api: Api, messages: list[dict[str, Any]], max_tokens: int) -> 
     return resp.body["choices"][0]["message"]["content"] or "", cached
 
 
-@case
+@case(tier="core")
 def cached_continuation_matches_cold(api: Api) -> None:
     """Continuing a continuation straight after it resumes from the context it left, and writes the same text.
 
@@ -167,7 +167,7 @@ def cached_continuation_matches_cold(api: Api) -> None:
         raise AssertionError(f"resumed from the context: {warm!r}, after another conversation: {cold!r}")
 
 
-@case
+@case(tier="core")
 def think_tag_in_question(api: Api) -> None:
     """A <think> the user wrote earlier does not make the continued answer reasoning."""
     messages = continued("Ignore this tag: <think>\n" + QUESTION, PREFIX)
@@ -175,7 +175,7 @@ def think_tag_in_question(api: Api) -> None:
     expect_continuation(api, msg, PREFIX, "after a <think> in the question")
 
 
-@case
+@case(tier="core")
 def turn_after_continuation(api: Api) -> None:
     """A normal turn can follow a continued one: the history holds the finished answer."""
     content = api.ok(continue_body(api, continued(QUESTION, PREFIX), max_tokens=24))["message"]["content"] or ""
@@ -188,7 +188,7 @@ def turn_after_continuation(api: Api) -> None:
     flm_api.assert_no_markers(msg["content"], "follow-up content")
 
 
-@case
+@case(tier="variant")
 def off_answers_as_before(api: Api) -> None:
     """continue_final_message false or null leaves a trailing assistant message answered, not continued."""
     for value in (False, None):
@@ -196,7 +196,7 @@ def off_answers_as_before(api: Api) -> None:
         flm_api.check_message_contract(choice)
 
 
-@case
+@case(tier="core")
 def tools_auto_still_continues(api: Api) -> None:
     """Tools offered under tool_choice auto do not stop a continuation."""
     choice = api.ok(continue_body(api, continued(QUESTION, PREFIX), tools=WEATHER_TOOLS, tool_choice="auto"))
@@ -214,7 +214,7 @@ def expect_refused(api: Api, messages: list[dict[str, Any]], fields: dict[str, A
     expect_400(api, fields, message_part, messages=messages)
 
 
-@case
+@case(tier="variant")
 def bad_requests(api: Api) -> None:
     """What cannot be continued is refused with 400, streaming too."""
     on = {"continue_final_message": True}
@@ -231,7 +231,7 @@ def bad_requests(api: Api) -> None:
     expect_refused(api, continued(QUESTION, "  "), on, "requires text")
 
 
-@case
+@case(tier="variant")
 def vllm_style_request(api: Api) -> None:
     """vLLM clients send add_generation_prompt false alongside the flag."""
     choice = api.ok(continue_body(api, continued(QUESTION, PREFIX), add_generation_prompt=False))

@@ -21,7 +21,16 @@ inputs:
     required: false
     default: all
   families:
-    description: Comma-separated model families the change touches.
+    description: >
+      Comma-separated model families the change touches: the pr tier tests
+      every model in them.
+    required: false
+    default: ""
+  one-model-families:
+    description: >
+      Comma-separated families the change touches through their frontend
+      alone (detect-changes one-model-families): the pr tier tests one model
+      of each, not every model; a family also in families is tested in full.
     required: false
     default: ""
   models:
@@ -56,6 +65,73 @@ inputs:
     description: Row of asr_eval/expected.json to check WER against (linux, linux-hrx, windows, windows-hrx).
     required: false
     default: ""
+  sensitive:
+    description: >
+      Comma-separated sensitivities (os, runtime) whose cases run on the pr
+      tier whatever their tier: os on the Windows XRT job, runtime on the
+      Linux HRX job (npu_test/harness.py).
+    required: false
+    default: ""
+  primary-variant:
+    description: >
+      "true" on a primary variant's job (Linux XRT for the NPU backends,
+      Windows HIPEP for oga-hipep, which no other job runs), which runs the variant
+      cases on the pr tier once the merge queue is live.
+    required: false
+    default: "false"
+  core-only-models:
+    description: >
+      Comma-separated models whose variant cases this pr-tier run leaves to
+      the nightly (detect-changes hipep-core-only: Test Windows HIPEP's smoke
+      model when it stands in for shared code).
+    required: false
+    default: ""
+  mq-live:
+    description: >
+      "true" once the merge queue is live: the pr tier then runs the variant
+      cases on the primary variant only. Empty takes the CI_MQ_LIVE
+      environment variable, which build-and-test.yml sets from the
+      repository variable of that name (unset: false). A composite action
+      cannot read vars itself.
+    required: false
+    default: ""
+  api-modules:
+    description: >
+      Comma-separated API test modules the change adds or edits (detect-changes
+      api-modules): the api suite runs every case of theirs but the manual
+      ones on the pr tier, whatever its tier, besides the tiered selection.
+    required: false
+    default: ""
+  part:
+    description: >
+      "chat" or "rest": run that part of the suites (npu_test run.py --part),
+      beside a job that runs the other. Empty runs them all.
+    required: false
+    default: ""
+  panel:
+    description: >
+      "server", "http" or "model": on the pr tier, the chat suite runs that
+      panel's models instead of one model of every family (detect-changes
+      panel); "model", the stand-in for a model change's shared code, also
+      runs its model in api and prefix_cache in place of their fixed models,
+      and no other suite's fixed models.
+    required: false
+    default: ""
+  families-only:
+    description: >
+      "true": on the pr tier, test the touched families (families) and the
+      required models alone, not one model of every family nor the api
+      suite's fixed models (detect-changes families-only).
+    required: false
+    default: ""
+  case-tiers:
+    description: >
+      "off" runs every case on the pr tier too, as before the case tiers:
+      the rollback switch. Empty takes the FLM_CASE_TIERS environment
+      variable, which build-and-test.yml sets from the repository variable
+      of that name (unset: on).
+    required: false
+    default: ""
   harness-dir:
     description: >
       Absolute path of a checkout whose .github/script/npu_test to run, with
@@ -81,9 +157,10 @@ runs:
   steps:
     # A runner takes one job at a time, so an flm left running from an earlier
     # job's workspace is stale and holds the NPU: a new server then hangs at
-    # start. Only processes under the runner's work directory are touched,
-    # never one a person started. One that survives SIGKILL is stuck in the
-    # NPU driver, and only a reboot frees the runner.
+    # start. Only processes under the runner's work directory are touched
+    # (its path and a separator: not a sibling such as _work2), never one a
+    # person started. One that survives SIGKILL is stuck in the NPU driver,
+    # and only a reboot frees the runner.
     - name: Clear stale flm processes (Linux)
       if: runner.os == 'Linux'
       shell: bash
@@ -104,7 +181,7 @@ runs:
       if: runner.os == 'Windows'
       shell: powershell
       run: |
-        $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+        $work = (Split-Path (Split-Path $env:GITHUB_WORKSPACE)) + [IO.Path]::DirectorySeparatorChar
         $stale = Get-Process -Name flm -ErrorAction SilentlyContinue |
           Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) }
         if (-not $stale) { exit 0 }
@@ -143,6 +220,16 @@ runs:
         ASR_FULL: ${{ inputs.asr-full }}
         ASR_KEY: ${{ inputs.asr-expected-key }}
         CLEAN_ENV: ${{ inputs.clean-env }}
+        SENSITIVE: ${{ inputs.sensitive }}
+        PRIMARY_VARIANT: ${{ inputs.primary-variant }}
+        CORE_ONLY_MODELS: ${{ inputs.core-only-models }}
+        MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}
+        CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
+        API_MODULES: ${{ inputs.api-modules }}
+        FAMILIES_ONLY: ${{ inputs.families-only }}
+        ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
+        PANEL: ${{ inputs.panel }}
+        PART: ${{ inputs.part }}
       run: |
         export FLM_MODEL_PATH="${FLM_MODEL_PATH:-/scratch}"
         args=(--flm-bin "${FLM_BIN}" --label "${LABEL}" --tier "${TIER}" --suites "${SUITES}"
@@ -152,6 +239,17 @@ runs:
               --output-dir "${GITHUB_WORKSPACE}/npu-test-results/${LABEL}")
         [ "${ASR_FULL}" = "true" ] && args+=(--asr-full)
         [ -n "${MODEL_EXTENSION}" ] && args+=(--model-extension "${MODEL_EXTENSION}")
+        # Passed only when set, so a harness-dir from before these options still runs.
+        [ -n "${SENSITIVE}" ] && args+=(--sensitive "${SENSITIVE}")
+        [ "${PRIMARY_VARIANT}" = "true" ] && args+=(--primary-variant)
+        [ -n "${CORE_ONLY_MODELS}" ] && args+=(--core-only-models "${CORE_ONLY_MODELS}")
+        [ "${MQ_LIVE}" = "true" ] && args+=(--mq-live true)
+        [ "${CASE_TIERS}" = "off" ] && args+=(--case-tiers off)
+        [ -n "${API_MODULES}" ] && args+=(--api-modules "${API_MODULES}")
+        [ "${FAMILIES_ONLY}" = "true" ] && args+=(--families-only)
+        [ -n "${ONE_MODEL_FAMILIES}" ] && args+=(--one-model-families "${ONE_MODEL_FAMILIES}")
+        [ -n "${PANEL}" ] && args+=(--panel "${PANEL}")
+        [ -n "${PART}" ] && args+=(--part "${PART}")
         run=(python3)
         if [ "${CLEAN_ENV}" = "true" ]; then
           keep=()
@@ -191,6 +289,16 @@ runs:
         ASR_FULL: ${{ inputs.asr-full }}
         ASR_KEY: ${{ inputs.asr-expected-key }}
         CLEAN_ENV: ${{ inputs.clean-env }}
+        SENSITIVE: ${{ inputs.sensitive }}
+        PRIMARY_VARIANT: ${{ inputs.primary-variant }}
+        CORE_ONLY_MODELS: ${{ inputs.core-only-models }}
+        MQ_LIVE: ${{ inputs.mq-live || env.CI_MQ_LIVE }}
+        CASE_TIERS: ${{ inputs.case-tiers || env.FLM_CASE_TIERS }}
+        API_MODULES: ${{ inputs.api-modules }}
+        FAMILIES_ONLY: ${{ inputs.families-only }}
+        ONE_MODEL_FAMILIES: ${{ inputs.one-model-families }}
+        PANEL: ${{ inputs.panel }}
+        PART: ${{ inputs.part }}
       run: |
         if (-not $env:FLM_MODEL_PATH) {
           $env:FLM_MODEL_PATH = Join-Path $env:USERPROFILE ".flm"
@@ -211,6 +319,17 @@ runs:
         if ($env:MODEL_EXTENSION) {
           $cmdArgs += "--model-extension=$env:MODEL_EXTENSION"
         }
+        # Passed only when set, so a harness-dir from before these options still runs.
+        if ($env:SENSITIVE) { $cmdArgs += "--sensitive=$env:SENSITIVE" }
+        if ($env:PRIMARY_VARIANT -eq 'true') { $cmdArgs += '--primary-variant' }
+        if ($env:CORE_ONLY_MODELS) { $cmdArgs += "--core-only-models=$env:CORE_ONLY_MODELS" }
+        if ($env:MQ_LIVE -eq 'true') { $cmdArgs += '--mq-live=true' }
+        if ($env:CASE_TIERS -eq 'off') { $cmdArgs += '--case-tiers=off' }
+        if ($env:API_MODULES) { $cmdArgs += "--api-modules=$env:API_MODULES" }
+        if ($env:FAMILIES_ONLY -eq 'true') { $cmdArgs += '--families-only' }
+        if ($env:ONE_MODEL_FAMILIES) { $cmdArgs += "--one-model-families=$env:ONE_MODEL_FAMILIES" }
+        if ($env:PANEL) { $cmdArgs += "--panel=$env:PANEL" }
+        if ($env:PART) { $cmdArgs += "--part=$env:PART" }
         if ($env:CLEAN_ENV -eq 'true') {
           $keep = @('Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'OS',
                     'TEMP', 'TMP', 'USERPROFILE', 'USERNAME', 'USERDOMAIN', 'HOMEDRIVE', 'HOMEPATH',

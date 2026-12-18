@@ -8,7 +8,8 @@ GitHub-hosted runner.
                              --builds lin-xrt=success,lin-hrx=failure,...
                              --engines success|failure|skipped
                              [--families a,b] [--xclbin-models JSON]
-                             [--bench-models JSON] [--xclbins devkit-xclbins]
+                             [--bench-models JSON] [--pr-models JSON]
+                             [--xclbins devkit-xclbins]
     resolve.py find-build    --repo R --head-sha S [--run-id N] [--ref R]
                              [--wait-minutes 200] --plan-out plan.json
                              [--artifacts-out artifacts.json]
@@ -19,9 +20,10 @@ GitHub-hosted runner.
                              [--baseline baseline.json] [--no-force]
 
 Build and Test (build-and-test.yml) calls devkit-bench.yml in the same run,
-after its builds: write-plan turns what it passes (the touched families,
-the models whose kernels were rebuilt, which portable packages and dev-kit
-builds succeeded) into the plan; their artifacts are in this run.
+after its builds: write-plan turns what it passes (on a pull request the
+models changes.py picked, else the touched families and the models whose
+kernels were rebuilt; which portable packages and dev-kit builds succeeded)
+into the plan; their artifacts are in this run.
 
 find-build is the dispatch path only (rebenching an earlier Build and Test
 run): it finds that run and waits (polling) for it to complete. The run must
@@ -57,8 +59,13 @@ overlay takes. A runtime whose package or libraries did not build, or
 (dispatch, with --artifacts) whose artifacts expired, is left out with a
 reason. Nightly, the bench runs only if dev-kit engine or kernel source
 changed since the commit the latest baseline benched (changes.py
-devkit_bench between the two), or with no baseline; otherwise the previous
-baseline stands. A dispatch benches regardless (it was asked for); only a
+devkit_bench_source between the two), or with no baseline; otherwise the
+previous baseline stands. After shared dev-kit code or kernels changed
+(devkit_bench_shared), the nights bench the smallest model of each engine
+first, NIGHTLY_CAP a night, until every engine has numbers from after the
+change (owed_engine_firsts, from the commits baseline.json records per
+model): about two nights for every engine. A night with no other source
+change benches only the engines still owed. A dispatch benches regardless (it was asked for); only a
 dispatch with --no-force and no --models follows the nightly rule. The
 dev-kit full refresh (refresh) benches the whole assigned set, uncapped,
 every engine overlaid, whatever changed.
@@ -131,13 +138,15 @@ def api_get(path: str, params: Optional[dict] = None) -> dict:
 
 
 def list_jobs(repo: str, run_id: int) -> list[dict]:
+    """A run's jobs, 30 a page: GitHub answers 502 to 100 of a large run's
+    (devkit_swap.py JOBS_PER_PAGE)."""
     out, page = [], 1
     while True:
         data = api_get(f"repos/{repo}/actions/runs/{run_id}/jobs",
-                       {"filter": "latest", "per_page": 100, "page": page})
+                       {"filter": "latest", "per_page": 30, "page": page})
         batch = data.get("jobs") or []
         out += batch
-        if len(batch) < 100:
+        if len(batch) < 30:
             return out
         page += 1
 
@@ -270,6 +279,7 @@ def parse_plan(plan) -> dict:
         "families": [f for f in str(plan.get("families") or "").split(",") if f],
         "xclbin_models": _list(plan.get("xclbin_models", []), select_models.MODEL_ID, "xclbin_models"),
         "bench_models": None,
+        "pr_models": None,
         "xclbins": _str(plan, "xclbins", ARTIFACT),
         "builds": {},
     }
@@ -277,6 +287,8 @@ def parse_plan(plan) -> dict:
         raise PlanError("families: unexpected value")
     if plan.get("bench_models") not in (None, ""):
         out["bench_models"] = _list(plan["bench_models"], select_models.MODEL_ID, "bench_models")
+    if plan.get("pr_models") not in (None, ""):
+        out["pr_models"] = _list(plan["pr_models"], select_models.MODEL_ID, "pr_models")
     builds = plan.get("builds")
     if not isinstance(builds, dict):
         raise PlanError("builds: expected an object")
@@ -290,16 +302,19 @@ def parse_plan(plan) -> dict:
 
 
 def write_plan(*, head_sha: str, package_sha: str, builds: dict, engines: str, families: str = "",
-               xclbin_models: str = "[]", bench_models: str = "", xclbins: str = "") -> dict:
+               xclbin_models: str = "[]", bench_models: str = "", xclbins: str = "",
+               pr_models: str = "") -> dict:
     """The plan of this Build and Test run, from what it passes to
     devkit-bench.yml: builds maps a runtime key to its portable package
-    build's result, engines is devkit-engines' result. A runtime is ok when
-    its package built and the engines built (all four, or none) or were not
-    asked for; its libraries count only when the engines built."""
+    build's result, engines is devkit-engines' result, pr_models changes.py's
+    devkit_bench_models (empty: select from the families and kernels). A
+    runtime is ok when its package built and the engines built (all four, or
+    none) or were not asked for; its libraries count only when the engines
+    built."""
     libs_ok = engines == "success"
     out = {"schema": 1, "bench": True, "head_sha": head_sha, "families": families,
-           "xclbin_models": xclbin_models or "[]", "bench_models": bench_models, "xclbins": xclbins,
-           "builds": {}}
+           "xclbin_models": xclbin_models or "[]", "bench_models": bench_models, "pr_models": pr_models,
+           "xclbins": xclbins, "builds": {}}
     for key, result in builds.items():
         if key not in RUNTIMES or result not in JOB_RESULTS:
             raise PlanError(f"builds: unexpected entry {str(key)[:40]!r}={str(result)[:20]!r}")
@@ -309,13 +324,22 @@ def write_plan(*, head_sha: str, package_sha: str, builds: dict, engines: str, f
     return out
 
 
+# The callers of devkit-engines.yml in a pull request's Build and Test run:
+# devkit-engines when the run stages engines, devkit-engines-check when it
+# builds them only to exercise them (build-and-test.yml). At most one runs;
+# a dispatch re-bench reads whichever did, as it read devkit-engines before
+# the two were split.
+ENGINE_CALLERS = ("devkit-engines", "devkit-engines-check")
+
+
 def engines_result(jobs: list[dict]) -> str:
-    """devkit-engines' result in a Build and Test run, from its jobs (the
-    caller job "devkit-engines" when skipped, the called workflow's
-    "devkit-engines / ..." jobs when it ran): skipped, success, or failure
-    (any of them failed, was cancelled or did not finish)."""
+    """The pull request engine build's result in a Build and Test run, from
+    its jobs (a caller job, "devkit-engines" or "devkit-engines-check", when
+    skipped, the called workflow's "<caller> / ..." jobs when it ran):
+    skipped, success, or failure (any of them failed, was cancelled or did
+    not finish)."""
     mine = [j for j in jobs if isinstance(j, dict) and isinstance(j.get("name"), str)
-            and (j["name"] == "devkit-engines" or j["name"].startswith("devkit-engines / "))]
+            and any(j["name"] == c or j["name"].startswith(f"{c} / ") for c in ENGINE_CALLERS)]
     if all(j.get("conclusion") == "skipped" for j in mine):
         return "skipped"
     if all(j.get("conclusion") in ("success", "skipped") for j in mine):
@@ -324,16 +348,17 @@ def engines_result(jobs: list[dict]) -> str:
 
 
 def engines_built(jobs: list[dict]) -> Optional[set]:
-    """The runtimes (PACKAGES keys) whose devkit-engines job ran in a Build
-    and Test run: "devkit-engines / lin-xrt", ".. / win-hrx" and so on, not
-    skipped. A runtime devkit-engines was not asked for (devkit_runtimes:
-    an HRX pin change builds no XRT engine) has its job skipped or, a
-    Windows matrix leg, none."""
+    """The runtimes (PACKAGES keys) whose engine job ran in a Build and Test
+    run: "devkit-engines / lin-xrt", ".. / win-hrx" and so on (or the same
+    under devkit-engines-check, ENGINE_CALLERS), not skipped. A runtime the
+    build was not asked for (devkit_runtimes: an HRX pin change builds no
+    XRT engine) has its job skipped or, a Windows matrix leg, none."""
     names = {j["name"]: j.get("conclusion") for j in jobs
              if isinstance(j, dict) and isinstance(j.get("name"), str)}
-    if not any(f"devkit-engines / {k}" in names for k in PACKAGES):
+    if not any(f"{c} / {k}" in names for c in ENGINE_CALLERS for k in PACKAGES):
         return None  # no per-runtime engine job listed: every runtime, as before
-    return {k for k in PACKAGES if names.get(f"devkit-engines / {k}") not in (None, "skipped")}
+    return {k for k in PACKAGES
+            if any(names.get(f"{c} / {k}") not in (None, "skipped") for c in ENGINE_CALLERS)}
 
 
 def plan_from_artifacts(index: dict, head_sha: str, engines: str, built: Optional[set] = None) -> dict:
@@ -345,14 +370,19 @@ def plan_from_artifacts(index: dict, head_sha: str, engines: str, built: Optiona
     families and kernels the change touched is not known: a dispatch names
     its models, or gets the nightly selection. built: the runtimes whose
     engine job ran (engines_built); a runtime outside it benches its
-    package as built, as when no engines were asked for. None: all."""
+    package as built, as when no engines were asked for. None: all. A
+    runtime whose package devkit-stage staged into (devkit-stage-<key>,
+    a pull request or the full refresh) also benches its package as
+    built: the package already holds the engines that run staged, and a
+    pull request builds only those and their users (changes.py
+    devkit_engines), so the every-engine overlay would miss the rest."""
     builds = {}
     for key, pattern in PACKAGES.items():
         names = [n for n in index if re.fullmatch(pattern.format(sha="[0-9a-f]{40}"), n)]
         if not names:
             continue
         name = sorted(names)[-1]
-        asked = built is None or key in built
+        asked = (built is None or key in built) and f"devkit-stage-{key}" not in index
         libs = libs_artifact(key) if engines == "success" and asked else ""
         builds[key] = {"ok": usable_artifact(index, name) and engines in ("success", "skipped")
                        and (not libs or usable_artifact(index, libs)),
@@ -422,18 +452,63 @@ def load_maps(repo_root: Path, ref: str = "") -> tuple[dict, "select_models.chan
     return catalog, engines, assignment
 
 
-def source_changed(repo_root: Path, base: str, head: str) -> tuple[bool, str]:
-    """changes.py devkit_bench between two commits."""
+def source_changed(repo_root: Path, base: str, head: str) -> tuple[bool, str, bool]:
+    """changes.py between two commits: (devkit_bench_source, its summary,
+    devkit_bench_shared). A changes.py from before those outputs:
+    devkit_bench, which meant the same then."""
     proc = subprocess.run([sys.executable, str(repo_root / ".github/script/ci/changes.py"),
                            "--repo", str(repo_root), "--base", base, "--head", head],
                           capture_output=True, text=True)
     out = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
-    if proc.returncode != 0 or "devkit_bench" not in out:
-        return True, "change detection failed: benching"
-    return out["devkit_bench"] == "true", out.get("summary", "")
+    key = "devkit_bench_source" if "devkit_bench_source" in out else "devkit_bench"
+    if proc.returncode != 0 or key not in out:
+        return True, "change detection failed: benching", False
+    return out[key] == "true", out.get("summary", ""), out.get("devkit_bench_shared") == "true"
 
 
 # ── Commands ─────────────────────────────────────────────────────────────────
+
+def benched_shas(baseline: dict, model: str) -> set[str]:
+    """The commits baseline.json (report.py) holds a model's numbers from,
+    over every runtime, accuracy bench and machine kind."""
+    out = set()
+    entries = baseline.get("entries") if isinstance(baseline, dict) else None
+    for models in (entries.values() if isinstance(entries, dict) else ()):
+        entry = models.get(model) if isinstance(models, dict) else None
+        for bench, value in (entry.items() if isinstance(entry, dict) else ()):
+            parts = value.values() if bench == "perf" and isinstance(value, dict) else (value,)
+            for part in parts:
+                sha = part.get("sha") if isinstance(part, dict) else None
+                if isinstance(sha, str) and SHA.match(sha):
+                    out.add(sha)
+    return out
+
+
+def owed_engine_firsts(repo_root: Path, firsts: list[str], baseline: dict, base: str,
+                       shared_change: bool, head: str) -> list[str]:
+    """The engine firsts (select_models.engine_firsts) still owed a bench
+    after a shared dev-kit change: shared code or kernels changed between
+    every commit the baseline holds their numbers from and head (changes.py
+    devkit_bench_shared). A model with no numbers is owed when the change
+    since the baseline's commit (base) is shared. No state is kept: a night
+    that benches a model moves its numbers past the change, so an engine
+    left out of one night (more engines than NIGHTLY_CAP) is benched the
+    next. A model whose bench keeps failing keeps its old numbers, and
+    stays owed."""
+    shared = {base: shared_change, head: False}
+
+    def shared_since(sha: str) -> bool:
+        if sha not in shared:
+            shared[sha] = source_changed(repo_root, sha, head)[2]
+        return shared[sha]
+
+    out = []
+    for m in firsts:
+        shas = benched_shas(baseline, m)
+        if all(shared_since(s) for s in shas) if shas else shared_change:
+            out.append(m)
+    return out
+
 
 def write_outputs(values: dict) -> None:
     for k, v in values.items():
@@ -462,7 +537,7 @@ def cmd_write_plan(args) -> int:
         builds = dict(item.split("=", 1) for item in args.builds.split(",") if "=" in item)
         plan = write_plan(head_sha=args.head_sha, package_sha=args.package_sha, builds=builds,
                           engines=args.engines, families=args.families, xclbin_models=args.xclbin_models,
-                          bench_models=args.bench_models, xclbins=args.xclbins)
+                          bench_models=args.bench_models, xclbins=args.xclbins, pr_models=args.pr_models)
         parse_plan(plan)
     except PlanError as exc:
         print(f"::error::bench plan: {exc}")
@@ -515,7 +590,11 @@ def cmd_find_build(args) -> int:
         write_outputs({"ok": "false", "run-id": str(run["id"]),
                        "reason": f"Build and Test run {run['id']} uploaded no portable package"})
         return 0
-    if engines == "skipped" and not plan["xclbins"]:
+    # A push run on main that touched no dev-kit area (devkit-engines is a
+    # pull request job; devkit-xclbins-main builds on a push only when it
+    # touches the kernels) benches its packages as built: what main ships
+    # at that commit. Any other run with nothing built benches nothing.
+    if engines == "skipped" and not plan["xclbins"] and not main_push_run(run, repo=args.repo):
         write_outputs({"ok": "false", "run-id": str(run["id"]),
                        "reason": f"Build and Test run {run['id']} built no dev-kit engines or kernels"})
         return 0
@@ -559,28 +638,40 @@ def cmd_plan(args) -> int:
         return 0
 
     notes = []
+    shared_change = False
+    stands = False
+    base = ""
+    baseline: dict = {}
     requested = [m.strip() for m in args.models.split(",") if m.strip()]
+
+    def stand() -> int:
+        write_outputs({**no, "reason": f"no dev-kit engine or kernel source change since the "
+                       f"baseline's {base[:10]}: the previous baseline stands"})
+        step_summary(f"### Dev-kit bench ({args.mode})\n\nNot benched: nothing to bench changed "
+                     f"between the baseline's `{base[:10]}` and `{plan['head_sha'][:10]}`; "
+                     f"the previous baseline stands.")
+        return 0
+
     # A pull request benches because its change is source (Build and Test's
     # changes devkit-bench); the nightly only when the source changed since
-    # the baseline. A dispatch was asked for: it benches unless it opted
-    # out of force and named no models.
+    # the baseline, or when an engine is still owed a bench after a shared
+    # change (owed_engine_firsts). A dispatch was asked for: it benches
+    # unless it opted out of force and named no models.
     if args.mode == "nightly" or (args.mode == "dispatch" and not force and not requested):
-        base = ""
         if args.baseline and Path(args.baseline).is_file():
             try:
-                base = str(json.loads(Path(args.baseline).read_text(encoding="utf-8")).get("sha") or "")
+                data = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
             except ValueError:
-                base = ""
+                data = None
+            if isinstance(data, dict):
+                baseline = data
+                base = str(data.get("sha") or "")
         if SHA.match(base):
-            changed, why = source_changed(repo_root, base, plan["head_sha"])
-            if not changed:
-                write_outputs({**no, "reason": f"no dev-kit engine or kernel source change since the "
-                               f"baseline's {base[:10]}: the previous baseline stands"})
-                step_summary(f"### Dev-kit bench ({args.mode})\n\nNot benched: nothing to bench changed "
-                             f"between the baseline's `{base[:10]}` and `{plan['head_sha'][:10]}`; "
-                             f"the previous baseline stands.")
-                return 0
-            notes.append(f"changed since the baseline's {base[:10]}: {why}")
+            changed, why, shared_change = source_changed(repo_root, base, plan["head_sha"])
+            if changed:
+                notes.append(f"changed since the baseline's {base[:10]}: {why}")
+            else:
+                stands = True
         else:
             notes.append("no baseline yet: benching the assigned set")
 
@@ -610,6 +701,8 @@ def cmd_plan(args) -> int:
         try:
             catalog, engines, assignment = load_maps(repo_root)
         except (OSError, ValueError) as exc:
+            if stands:
+                return stand()
             write_outputs({**no, "reason": f"cannot read the catalog or dev-kit maps: {exc}"})
             return 1
     if requested:
@@ -619,10 +712,30 @@ def cmd_plan(args) -> int:
         mode = "nightly"
     else:
         mode = args.mode
+    # After a change to shared dev-kit code or kernels, the nights bench one
+    # model of every engine first, NIGHTLY_CAP a night, until each has
+    # numbers from after the change.
+    priority = []
+    if mode == "nightly" and SHA.match(base):
+        firsts = select_models.engine_firsts(engines, catalog, (assignment or {}).get("models", {}))
+        priority = owed_engine_firsts(repo_root, firsts, baseline, base, shared_change, plan["head_sha"])
+    if stands and not priority:
+        return stand()
+    if priority:
+        notes.append(f"shared dev-kit code or kernels changed since their latest numbers: one model "
+                     f"of each such engine first ({len(priority)} engines)")
     chosen = select_models.select(mode=mode, catalog=catalog, engines=engines, assignment=assignment,
                                   families=plan["families"], xclbin_models=plan["xclbin_models"],
                                   xclbin_bench_models=plan["bench_models"], requested=requested,
-                                  rotation=int(time.time() // 86400))
+                                  rotation=int(time.time() // 86400), pr_models=plan["pr_models"],
+                                  priority=priority)
+    if stands:
+        # No source change since the baseline: only the engines still owed.
+        notes.append(f"no dev-kit engine or kernel source change since the baseline's {base[:10]}: "
+                     f"only the engines still owed a bench after a shared change")
+        owed = set(priority)
+        chosen["dropped"] = [m for m in chosen["dropped"] if m in owed]
+        chosen["models"] = [e for e in chosen["models"] if e["model"] in owed]
     runtimes = [r.strip() for r in args.runtimes.split(",") if r.strip()]
     bad = [r for r in runtimes if r not in RUNTIMES]
     if bad:
@@ -665,6 +778,7 @@ def main(argv=None) -> int:
     p.add_argument("--families", default="")
     p.add_argument("--xclbin-models", default="[]")
     p.add_argument("--bench-models", default="")
+    p.add_argument("--pr-models", default="", help="changes.py devkit_bench_models (JSON list)")
     p.add_argument("--xclbins", default="")
     p = sub.add_parser("find-build")
     p.add_argument("--repo", required=True)
