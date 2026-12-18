@@ -111,12 +111,12 @@ class Api:
                 time.sleep(pause)
         raise ReuseError(f"GitHub API {path}: no answer")
 
-    def _paged(self, path: str, key: str, params: dict, pages: int) -> list:
+    def _paged(self, path: str, key: str, params: dict, pages: int, per_page: int = 100) -> list:
         out = []
         for page in range(1, pages + 1):
-            items = self._get(path, {**params, "per_page": 100, "page": page}).get(key, [])
+            items = self._get(path, {**params, "per_page": per_page, "page": page}).get(key, [])
             out += items
-            if len(items) < 100:
+            if len(items) < per_page:
                 break
         return out
 
@@ -125,7 +125,9 @@ class Api:
         return self._paged(f"actions/workflows/{WORKFLOW}/runs", "workflow_runs", {"branch": "main"}, 2)
 
     def jobs(self, run_id: int) -> list:
-        return self._paged(f"actions/runs/{run_id}/jobs", "jobs", {"filter": "latest"}, 5)
+        # 30 a page: GitHub answers 502 to 100 of a large run's jobs
+        # (devkit_swap.py JOBS_PER_PAGE).
+        return self._paged(f"actions/runs/{run_id}/jobs", "jobs", {"filter": "latest"}, 20, per_page=30)
 
     def artifacts(self, run_id: int) -> list:
         return self._paged(f"actions/runs/{run_id}/artifacts", "artifacts", {}, 5)
