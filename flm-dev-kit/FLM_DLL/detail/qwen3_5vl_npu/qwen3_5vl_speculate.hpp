@@ -173,6 +173,7 @@ struct qwen35_spec {
     // ---- per reply (from the prompt's prefill): one token at a time once speculation is slower than that ----
     int fb_cycles = 8;                      ///< cycles before the check (QWEN35_FALLBACK_CYCLES; 0: never)
     float fb_min = 2.0f;                    ///< tokens per cycle below which a cycle is slower than one-token decode, at a short context (QWEN35_FALLBACK_MIN); see fallback_min()
+    float fb_cost[4] = {93.0f, 7.95f, 49.0f, 1.26f};   ///< cycle ms = [0] + [1] k, one-token step ms = [2] + [3] k, k = context / 1000: the 4B (the 9B: spec_load)
     int reply_cycles = 0, reply_tokens = 0;
     bool reply_off = false;
 
@@ -182,6 +183,7 @@ struct qwen35_spec {
         uint64_t hist[R] = {};
         uint64_t extend_us = 0, extend_rows = 0, draft_us = 0, verify_us = 0, commit_us = 0, cycle_us = 0;
         uint64_t prime_us = 0, prime_cycles = 0, prime_rows = 0;
+        uint64_t forced = 0, forced_rows = 0, forced_us = 0;   ///< prefills run as one verify block (spec_force)
         uint64_t layers_us = 0, lm_us = 0;  ///< of verify: the 32-layer window, the lm_head window
         /// host parts: before the layers window (embeddings, rope, sequences, runlist), around the lm_head window
         /// (read x, norm + pack | read y + argmax), of the commit (read the delta-net arenas, replay, write S back)
