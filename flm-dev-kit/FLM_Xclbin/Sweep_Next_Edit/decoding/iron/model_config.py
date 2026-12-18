@@ -54,6 +54,22 @@ def _kernel_quant_types() -> Tuple[Dict[str, QuantType], Set[str]]:
                 explicit[guard] = _QUANT_TYPE_MACROS[match.group(1)]
     return explicit, declared
 
+# FLM_DLL writes these four run-time parameter buffers at addresses it
+# hard-codes per MODEL_TYPE while the kernel runs. The old build kept them in
+# place with aiecc's --alloc-scheme=basic-sequential, which upstream mlir-aie
+# removed with no replacement, so pin them explicitly instead.
+#
+# The numbers are the ones FLM_Xclbin/rtp_addresses.lock.txt already locks for
+# this unit, and they agree with FLM_DLL/detail/sweep_next_edit_npu:
+#   RTP_L_attn_qk_core      sweep_next_edit_npu_sequence_detail.hpp  l_qk_address (5120)
+#   RTP_L_attn_kv_core      sweep_next_edit_npu_sequence.cpp         l_kv_address (33536)
+#   RTP_PROJ_IS_ATTN_BUFFER sweep_next_edit_npu_sequence_detail.hpp  proj_addr (49664)
+#   RTP_RMS_IS_ATTN_BUFFER  sweep_next_edit_npu_sequence.cpp         rms_addr (52224)
+_RTP_ADDRESSES: Dict[str, Dict[str, int]] = {
+    "SWEEP_NEXT_EDIT_1_5B": {"qk": 5120, "kv": 33536, "proj": 49664, "rms": 52224},
+}
+
+
 class ModelConfig(metaclass=ABCMeta):
     """
     Model configuration for the model.
@@ -216,6 +232,11 @@ class ModelConfig(metaclass=ABCMeta):
                 f"size and must agree; fix whichever is stale."
             )
     
+    def rtp_address(self, which: str) -> Optional[int]:
+        """Address FLM_DLL writes this RTP at, or None to let aiecc place it."""
+        model_type = getattr(type(self), "model_type", None)
+        return _RTP_ADDRESSES.get(model_type, {}).get(which)
+
     def __str__(self):
         return f"ModelConfig(name={self.name}, num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, intermediate_size={self.intermediate_size}, hidden_size={self.hidden_size}, vocab_size={self.vocab_size}, head_dim={self.head_dim}, q4nx_row_block_size={self.q4nx_row_block_size}, q4nx_col_block_size={self.q4nx_col_block_size}, q4nx_group_size={self.q4nx_group_size}, quant_type={self.quant_type.name}, W_BLOCK_SIZE={self.W_BLOCK_SIZE})"
 
