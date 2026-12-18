@@ -1059,7 +1059,7 @@ class ApiCaseSelection(unittest.TestCase):
         every = api.list_cases(run_all, [])
         self.assertGreater(len(every), 200)
         manual = {n for n, t in every.items() if t == "manual"}
-        self.assertEqual(len(manual), 15)
+        self.assertEqual(len(manual), 16)
         for ctx, left_out in (
             # The nightly leaves out the manual cases only.
             (_ctx(tier="full", deselected=[]), manual),
@@ -1286,6 +1286,7 @@ class ApiCaseTags(unittest.TestCase):
             "test_auto_model.default_and_null_preview_match_chat_default",
             "test_auto_model.dual_device_busy_bypass",
             "test_auto_model.pinned_named_promotion_vs_routed_deferred",
+            "test_auto_model.two_model_pinned_handoff_and_unavailable_control",
             "test_auto_model.disjoint_capabilities_return_404",
             "test_auto_model.q3_warm_r2t2_default_and_transcription",
             "test_auto_model.tool_image_history_routing",
