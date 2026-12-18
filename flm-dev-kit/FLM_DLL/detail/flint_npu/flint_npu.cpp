@@ -323,6 +323,19 @@ buffer<bf16> flint_npu::Impl::_prefill_batched(std::vector<int>& ids) {
             memcpy(x.data() + (size_t)i * D, embedding->w.data() + (size_t)ids[c0 + i] * D, D * sizeof(bf16));
         }
         pctx->forward(x.data(), n, current_context_length, layers, MAX_L);
+        // FLINT_DUMP_LOGITS_HASH=1: FNV-1a over the chunk's prefill hidden state.
+        // The prefill compute is deterministic (unlike the sampled decode), so this
+        // hash is an exact bit-identical signature of the prefill -- compare it
+        // before and after an optimization (e.g. a different FLINT_BATCH_GROUPS) to
+        // prove the result is unchanged. Host-only, off by default.
+        if (std::getenv("FLINT_DUMP_LOGITS_HASH")) {
+            uint64_t h = 1469598103934665603ULL;
+            const unsigned char* p = reinterpret_cast<const unsigned char*>(x.data());
+            const size_t nbytes = (size_t)n * D * sizeof(bf16);
+            for (size_t i = 0; i < nbytes; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+            std::cout << "[flint hash] chunk n=" << n << " pos0=" << current_context_length
+                      << " x_fnv1a=" << std::hex << h << std::dec << std::endl;
+        }
         current_context_length += n;
         last_rows = n;
     }

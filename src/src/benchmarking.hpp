@@ -358,6 +358,14 @@ BenchmarkResults_t run_benchmarks(std::string model_tag, std::string bench_confi
             lm_uniform_input_t uniformed_input;
             uniformed_input.prompt = long_text;
             std::ostream null_stream(0);
+            // FLM_BENCH_DUMP_TOKENS=<path>: capture the greedy decode text per
+            // (stage,iter) to a file. The bench is deterministic (greedy), so this
+            // is a bit-identical signature of the whole prefill+decode pipeline:
+            // run it before and after an optimization and diff the dumps. Reusable
+            // across engines/optimizations; off by default, no effect on timing.
+            const char* dump_tok_path = std::getenv("FLM_BENCH_DUMP_TOKENS");
+            std::ostringstream tok_cap;
+            std::ostream& gen_out = dump_tok_path ? tok_cap : null_stream;
 
 
             chat_meta_info_t meta_info;
@@ -370,7 +378,13 @@ BenchmarkResults_t run_benchmarks(std::string model_tag, std::string bench_confi
 #ifdef FLM_USE_HRX
             hrx::set_phase(hrx::HRX_PHASE_DECODE);
 #endif
-            auto_chat_engine->generate(meta_info, 32, null_stream);
+            auto_chat_engine->generate(meta_info, 32, gen_out);
+            if (dump_tok_path) {
+                std::ofstream df(dump_tok_path, std::ios::app);
+                df << "stage=" << bench_len << " iter=" << it << " prompt_tokens="
+                   << meta_info.prompt_tokens << " gen_tokens=" << meta_info.generated_tokens
+                   << " | " << tok_cap.str() << "\n";
+            }
 #ifdef FLM_USE_HRX
             hrx::set_phase(hrx::HRX_PHASE_OTHER);
 #endif
