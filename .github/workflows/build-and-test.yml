@@ -461,6 +461,55 @@ jobs:
             !/src/lib/
             !/src/xclbins/
 
+      # What the NPU test jobs run besides the package: the npu_test harness,
+      # the npu-test and install-package actions, the API tests and the
+      # decision suite's clip. The Linux test jobs check out this list
+      # (&checkout-tests); the Windows ones download what this step collects,
+      # the test-scripts artifact (see "Windows tests"). A cone-mode
+      # checkout, as the Linux jobs' is, also holds the files directly inside
+      # each directory above a listed one (the root's, .github's, src's with
+      # src/model_list.json, src/test's), so they are collected too and both
+      # get the same files. git checkout-index writes the tracked files as a
+      # checkout does.
+      - name: Collect test scripts
+        env:
+          DIRS: &test-scripts |
+            .github/actions
+            .github/script
+            src/test/openai_api_test
+            src/test/openai_usage
+            src/test/d3_video/fixtures
+        run: |
+          specs=()
+          while IFS= read -r dir; do
+            [ -n "${dir}" ] || continue
+            specs+=("${dir}/")
+            parent="${dir}"
+            while [ "${parent}" != . ]; do
+              parent=$(dirname "${parent}")
+              if [ "${parent}" = . ]; then specs+=(':(glob)*'); else specs+=(":(glob)${parent}/*"); fi
+            done
+          done <<< "${DIRS}"
+          out="${RUNNER_TEMP}/test-scripts"
+          git ls-files -z -- "${specs[@]}" | git checkout-index -z --stdin --prefix="${out}/"
+          echo "Collected $(find "${out}" -type f | wc -l) files into ${out}"
+
+      # Kept as long as the Windows packages (the repository's default), so a
+      # late "Re-run failed jobs" still finds it; a re-run of this job
+      # replaces it. include-hidden-files: .github is hidden. A failed upload
+      # fails this job before anything else runs, so "Re-run failed jobs"
+      # runs it again. Its name matches no download's pattern: summary takes
+      # every npu-test-* artifact as a test report (merge_reports.py reads
+      # each results.json in them).
+      - name: Upload test scripts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-scripts
+          path: ${{ runner.temp }}/test-scripts/
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+
       # A swap commit (devkit_swap.py fetch) at the head of a pull request:
       # its parent's Build and Test run built and NPU-tested exactly these
       # binaries, so verified, nothing is built or tested again. Prints why
@@ -1755,12 +1804,9 @@ jobs:
           # Self-hosted runners outlive the job: leave no token in .git/config
           # for the pull request's code to find. Nothing here fetches again.
           persist-credentials: false
-          sparse-checkout: |
-            .github/actions
-            .github/script
-            src/test/openai_api_test
-            src/test/openai_usage
-            src/test/d3_video/fixtures
+          # The list changes' "Collect test scripts" collects for the Windows
+          # test jobs, in cone mode (the default), as that step assumes.
+          sparse-checkout: *test-scripts
           filter: blob:none
       # From the main run changes picked (reuse-run, which needs actions: read),
       # or this run's own build.
@@ -2158,6 +2204,18 @@ jobs:
           mode: ${{ steps.package.outputs.mode }}
 
   # ── Windows tests ────────────────────────────────────────────────────────
+  # The test scripts come from the test-scripts artifact (changes'
+  # "Collect test scripts": the files the Linux jobs check out), not from a
+  # checkout, which took these runners 17-70 s a job (actions/checkout's git
+  # submodule passes, slower where an old full checkout left submodules)
+  # against a few seconds. Each job first clears its workspace, as the
+  # checkout's git clean -ffdx did, so nothing an earlier job left (its
+  # package, model extension, reports, bench results, an old .git) mixes
+  # in. The three steps are anchored in test-win-xrt and used by every
+  # Windows test job but install-win-msi (weekly), which still checks out;
+  # a part with nothing to run (PART_RUNS "false") skips them, a job
+  # without parts runs them. In test-win-hipep, a `- *name` step alias is
+  # the only alias form changes.py's hipep_bat_view follows.
 
   # Two parts, chat and the rest, as each portable test job (see
   # test-lin-xrt-portable); windows-xrt-chat is still a windows-xrt label
@@ -2215,7 +2273,64 @@ jobs:
         || matrix.part == 'rest'
         && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.suites || needs.changes.outputs.suites) != 'chat' }}
     steps:
-      - *checkout-tests
+      # A runner takes one job at a time, so an flm left running from an
+      # earlier job's workspace is stale: it holds the NPU and keeps its
+      # package's files open, so it is stopped first (only processes under
+      # the runner's work directory; the npu-test action checks again). A
+      # file that cannot be deleted fails the step, after three tries for
+      # one a scanner still holds in a deep tree such as an old .git.
+      - &clear-workspace
+        name: Clear the workspace
+        if: env.PART_RUNS != 'false'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)
+          $stale = Get-Process -Name flm -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) }
+          if ($stale) {
+            Write-Host "::warning::Killing flm left over from an earlier job: $($stale | ForEach-Object { "$($_.Id) $($_.Path)" })"
+            $stale | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 5
+            $left = $stale | Where-Object { -not $_.HasExited }
+            if ($left) {
+              Write-Host "::error::flm from an earlier job survived Stop-Process and holds the NPU; reboot this runner ($env:RUNNER_NAME): $($left.Id)"
+              exit 1
+            }
+          }
+          foreach ($attempt in 1..3) {
+            try {
+              Get-ChildItem -Force -LiteralPath $env:GITHUB_WORKSPACE | Remove-Item -Recurse -Force
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Host "Clearing the workspace failed, trying again: $($_.Exception.Message)"
+              Start-Sleep -Seconds 5
+            }
+          }
+      # This run's test scripts (no run-id), also when the package is main's
+      # (reuse-run), as the checkout gave.
+      - &download-test-scripts
+        name: Download test scripts
+        if: env.PART_RUNS != 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-scripts
+      # One file of each directory of the list: a test whose file is missing
+      # would skip rather than fail (decision's track case without its clip).
+      - &check-test-scripts
+        name: Check the test scripts
+        if: env.PART_RUNS != 'false'
+        shell: powershell
+        run: |
+          $missing = @('.github/actions/npu-test/action.yml', '.github/script/npu_test/__main__.py',
+                       'src/test/openai_api_test/run_all.py', 'src/test/openai_usage/test_usage_contract.py',
+                       'src/test/d3_video/fixtures/h264.mp4') |
+            Where-Object { -not (Test-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $_) -PathType Leaf) }
+          if ($missing) {
+            Write-Host "::error::The test-scripts artifact lacks $($missing -join ', ')"
+            exit 1
+          }
       # From the main run changes picked (reuse-run, which needs actions: read),
       # or this run's own build.
       - name: Download package
@@ -2334,7 +2449,9 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: ${{ matrix.minutes }}
     steps:
-      - *checkout-tests
+      - *clear-workspace
+      - *download-test-scripts
+      - *check-test-scripts
       # From the main run changes picked (reuse-run, which needs actions: read),
       # or this run's own build.
       - name: Download package
@@ -2496,7 +2613,9 @@ jobs:
         || matrix.part == 'rest'
         && (needs.devkit-stage.outputs.staged == 'true' && needs.devkit-stage.outputs.hrx-suites || needs.changes.outputs.hrx-suites) != 'chat' }}
     steps:
-      - *checkout-tests
+      - *clear-workspace
+      - *download-test-scripts
+      - *check-test-scripts
       # From the main run changes picked (reuse-run, which needs actions: read),
       # or this run's own build.
       - name: Download package
@@ -2563,7 +2682,9 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
-      - *checkout-tests
+      - *clear-workspace
+      - *download-test-scripts
+      - *check-test-scripts
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2616,7 +2737,9 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
-      - *checkout-tests
+      - *clear-workspace
+      - *download-test-scripts
+      - *check-test-scripts
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -2675,7 +2798,9 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     timeout-minutes: 60
     steps:
-      - *checkout-tests
+      - *clear-workspace
+      - *download-test-scripts
+      - *check-test-scripts
       - name: Download package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

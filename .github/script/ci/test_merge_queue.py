@@ -19,6 +19,7 @@ cancels another's.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import math
 import os
@@ -1101,7 +1102,8 @@ class TestJobParts(unittest.TestCase):
                 # Each part keeps a concurrency group of its own, on a push too.
                 self.assertIn(f"format('npu-test-{{0}}-{jid}-{{1}}', github.run_id, matrix.part)", block)
                 self.assertIn(f"format('npu-test-push-{jid}-{{0}}', matrix.part)", block)
-                # A part with nothing selected skips every step but the checkout.
+                # A part with nothing selected skips every step but the Linux
+                # jobs' checkout (the Windows jobs' first steps: WindowsTestScripts).
                 self.assertEqual(block.count("        if: env.PART_RUNS == 'true'\n"), 3)
 
     def test_the_panel(self):
@@ -1185,6 +1187,231 @@ class PartRunsAgreesWithRunPy(unittest.TestCase):
                     source = job(self.wf, jid).split("      PART_RUNS: >-\n", 1)[1].split("\n    steps:", 1)[0]
                     source = " ".join(l.strip() for l in source.splitlines()).strip()[3:-2]
                     self.assertEqual(text(evaluate(source, ctx)), "true")
+
+
+class WindowsTestScripts(unittest.TestCase):
+    """The Windows test jobs download the test scripts the changes job
+    collects (the test-scripts artifact) instead of checking them out:
+    the files the Linux jobs' cone-mode checkout of the same list gives.
+    Each job first stops a stale flm and clears its workspace, then
+    downloads and checks them: three steps anchored in test-win-xrt, which
+    a part with nothing to run skips."""
+
+    JOBS = ("test-win-xrt", "test-win-hrx", "test-win-hipep", "test-win-source",
+            "test-win-extension-xrt", "test-win-extension-hrx")
+    STEPS = (("clear-workspace", "Clear the workspace"), ("download-test-scripts", "Download test scripts"),
+             ("check-test-scripts", "Check the test scripts"))
+
+    @classmethod
+    def setUpClass(cls):
+        cls.wf = read(WORKFLOW)
+        cls.xrt = job(cls.wf, "test-win-xrt")
+
+    def anchored(self, anchor: str) -> str:
+        """test-win-xrt's step anchored as anchor, up to the next line at the
+        steps' indent."""
+        lines = self.xrt[self.xrt.index(f"      - &{anchor}\n"):].split("\n")
+        out = [lines[0]]
+        for line in lines[1:]:
+            if line.strip() and len(line) - len(line.lstrip()) <= 6:
+                break
+            out.append(line)
+        return "\n".join(out)
+
+    @staticmethod
+    def run_block(block: str) -> str:
+        return "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+
+    def listed(self) -> list:
+        """The list anchored as &test-scripts in the changes job."""
+        block = job(self.wf, "changes").split("          DIRS: &test-scripts |\n", 1)[1]
+        out = []
+        for line in block.split("\n"):
+            if not line.startswith(" " * 12):
+                break
+            out.append(line.strip())
+        return out
+
+    def collect(self, cwd: Path, dirs: list, runner_temp: Path) -> list:
+        """Runs changes' Collect test scripts in cwd; the files it collected."""
+        script = self.run_block(step(job(self.wf, "changes"), "Collect test scripts"))
+        env = dict(os.environ, DIRS="".join(f"{d}\n" for d in dirs), RUNNER_TEMP=str(runner_temp))
+        res = subprocess.run([BASH, "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=cwd, env=env,
+                             capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = runner_temp / "test-scripts"
+        return sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
+
+    def test_every_windows_test_job_starts_with_them(self):
+        steps = self.xrt.split("    steps:\n", 1)[1]
+        first = re.findall(r"^      - (\S.*)$", steps, re.M)[:4]
+        self.assertEqual(first, [f"&{a}" for a, _ in self.STEPS] + ["name: Download package"])
+        for anchor, name in self.STEPS:
+            self.assertIn(f"      - &{anchor}\n        name: {name}\n", steps)
+        aliases = "".join(f"      - *{a}\n" for a, _ in self.STEPS)
+        for jid in self.JOBS[1:]:
+            with self.subTest(job=jid):
+                self.assertIn("    steps:\n" + aliases, job(self.wf, jid))
+        for jid in self.JOBS:
+            with self.subTest(job=jid):
+                self.assertNotIn("actions/checkout", job(self.wf, jid))
+                self.assertNotIn("*checkout-tests", job(self.wf, jid))
+        # Defined once; install-win-msi (weekly) still checks out.
+        for anchor, _ in self.STEPS:
+            self.assertEqual(self.wf.count(f"&{anchor}\n"), 1)
+        self.assertIn("    steps:\n      - *checkout-tests\n", job(self.wf, "install-win-msi"))
+
+    def test_a_part_with_nothing_to_run_skips_them(self):
+        # != 'false', not == 'true': HIPEP, models-from-source and the
+        # extension jobs have no parts and set no PART_RUNS.
+        for anchor, _ in self.STEPS:
+            cond = value(self.anchored(anchor), "if", 8)
+            self.assertEqual(cond, "env.PART_RUNS != 'false'")
+            for env, want in (({}, True), ({"PART_RUNS": ""}, True), ({"PART_RUNS": "true"}, True),
+                              ({"PART_RUNS": "false"}, False)):
+                with self.subTest(step=anchor, env=env):
+                    self.assertEqual(truthy(evaluate(cond, {"env": env})), want)
+
+    def test_clearing_stops_a_stale_flm_then_deletes_everything(self):
+        block = self.anchored("clear-workspace")
+        self.assertEqual(value(block, "shell", 8), "powershell")
+        script = self.run_block(block)
+        self.assertTrue(script.startswith("$ErrorActionPreference = 'Stop'\n"))
+        # Every entry, hidden ones (an old .git) too, and no error ignored but
+        # the first two tries'.
+        wipe = "Get-ChildItem -Force -LiteralPath $env:GITHUB_WORKSPACE | Remove-Item -Recurse -Force"
+        self.assertEqual(script.count(wipe), 1)
+        self.assertLess(script.index("$stale | Stop-Process -Force"), script.index(wipe))
+        self.assertNotIn("SilentlyContinue", script[script.index("foreach ($attempt"):])
+        self.assertIn("if ($attempt -eq 3) { throw }", script)
+        # The processes the npu-test action's own check stops: flm under the
+        # runner's work directory, never one a person started.
+        action = read(REPO / ".github/actions/npu-test/action.yml")
+        own = action.split("    - name: Clear stale flm processes (Windows)\n", 1)[1].split("\n    - name:", 1)[0]
+        for line in ("$work = Split-Path (Split-Path $env:GITHUB_WORKSPACE)",
+                     "Get-Process -Name flm -ErrorAction SilentlyContinue |",
+                     "Where-Object { $_.Path -and $_.Path.StartsWith($work, [StringComparison]::OrdinalIgnoreCase) }"):
+            with self.subTest(line=line):
+                self.assertIn(line, script)
+                self.assertIn(line, own)
+
+    def test_the_check_names_a_file_of_each_listed_directory(self):
+        sys.path.insert(0, str(REPO / ".github/script"))
+        from npu_test.suites.decision import TRACK_CLIP
+        script = self.run_block(self.anchored("check-test-scripts"))
+        files = re.findall(r"'([^']+)'", script.split("$missing = @(", 1)[1].split(")", 1)[0])
+        listed = self.listed()
+        tracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "--", *listed], capture_output=True,
+                                 text=True, check=True).stdout.split()
+        for d in listed:
+            with self.subTest(directory=d):
+                self.assertTrue(any(f.startswith(f"{d}/") for f in files))
+        for f in files:
+            with self.subTest(file=f):
+                self.assertIn(f, tracked)
+        # The clip whose absence only skips decision's track case.
+        self.assertIn(TRACK_CLIP, files)
+        self.assertIn("exit 1", script)
+
+    def test_the_upload_and_the_download(self):
+        changes_job = job(self.wf, "changes")
+        names = re.findall(r"^      - name: (.+)$", changes_job, re.M)
+        self.assertEqual(names[:3], ["Checkout code", "Collect test scripts", "Upload test scripts"])
+        upload = step(changes_job, "Upload test scripts") + "\n"
+        for line in ("          name: test-scripts", "          path: ${{ runner.temp }}/test-scripts/",
+                     "          include-hidden-files: true", "          if-no-files-found: error",
+                     "          overwrite: true"):
+            with self.subTest(line=line):
+                self.assertIn(line + "\n", upload)
+        # A failed upload fails changes, which "Re-run failed jobs" runs again.
+        self.assertNotIn("continue-on-error", upload + step(changes_job, "Collect test scripts"))
+        # Kept as long as the Windows packages: neither sets a retention, so
+        # both get the repository's.
+        self.assertNotIn("retention-days", upload)
+        self.assertNotIn("retention-days", read(REPO / ".github/workflows/win-build.yml"))
+        # This run's scripts, wherever the package comes from (reuse-run).
+        download = self.anchored("download-test-scripts") + "\n"
+        self.assertIn("          name: test-scripts\n", download)
+        for key in ("run-id", "github-token", "path"):
+            self.assertNotIn(f"          {key}:", download)
+
+    def test_no_pattern_download_takes_it(self):
+        """summary downloads every npu-test-* artifact into its reports and
+        merge_reports.py reads each results.json there as a test report: no
+        download by pattern may take the scripts. Every workflow and action
+        is read, as the workflows build-and-test.yml calls and release.yml,
+        which calls it, share a run's artifacts; an expression in a pattern
+        may expand to anything."""
+        name = value(step(job(self.wf, "changes"), "Upload test scripts"), "name", 10)
+        self.assertEqual(value(self.anchored("download-test-scripts"), "name", 10), name)
+        patterns = []
+        for path in sorted([*(REPO / ".github/workflows").glob("*.yml"),
+                            *(REPO / ".github/actions").glob("*/action.yml")]):
+            for pattern in re.findall(r"^ +pattern: *(\S.*?)(?: +#.*)?$", read(path), re.M):
+                patterns.append((path.relative_to(REPO).as_posix(), pattern.strip(" '\"")))
+        self.assertIn((".github/workflows/build-and-test.yml", "npu-test-*"), patterns)
+        for where, pattern in patterns:
+            with self.subTest(where=where, pattern=pattern):
+                self.assertFalse(fnmatch.fnmatchcase(name, re.sub(r"\$\{\{.*?\}\}", "*", pattern)))
+
+    def test_the_linux_checkout_takes_the_same_list(self):
+        checkout = self.wf[self.wf.index("      - &checkout-tests\n"):]
+        checkout = checkout[:checkout.index("filter: blob:none")]
+        self.assertIn("          sparse-checkout: *test-scripts\n", checkout)
+        # Cone mode (the default), which Collect test scripts reproduces.
+        self.assertNotIn("sparse-checkout-cone-mode", checkout)
+        self.assertEqual(self.listed(), [".github/actions", ".github/script", "src/test/openai_api_test",
+                                         "src/test/openai_usage", "src/test/d3_video/fixtures"])
+
+    @unittest.skipUnless(BASH and shutil.which("git"), "needs bash and git")
+    def test_the_collected_files_are_a_cone_mode_checkout(self):
+        """What git's cone mode checks out for the same directories: each
+        one's tree and the files directly inside every directory above one,
+        the root's and hidden ones included; tracked files only."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, clone, temp = Path(tmp) / "repo", Path(tmp) / "clone", Path(tmp) / "temp"
+            for f in ("README.md", ".gitignore", "top/x.txt", "a/f.txt", "a/b/f.txt", "a/b/c/f.txt",
+                      "a/b/c/d/f.txt", "a/b/other/f.txt", "a/sibling/f.txt", ".hidden/f.txt", ".hidden/x/f.txt",
+                      ".hidden/y/f.txt", "z/f.txt"):
+                (repo / f).parent.mkdir(parents=True, exist_ok=True)
+                (repo / f).write_text(f"# {f}\n", encoding="utf-8")  # a comment: .gitignore ignores nothing
+
+            def git(*args, cwd=repo):
+                subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                "-c", "commit.gpgsign=false", *args], cwd=cwd, capture_output=True, text=True,
+                               check=True)
+
+            git("init", "-q")
+            git("add", "-A")
+            git("commit", "-q", "-m", "files")
+            (repo / "a/b/c/untracked.txt").write_text("not tracked\n", encoding="utf-8")
+            temp.mkdir()
+            got = self.collect(repo, ["a/b/c", ".hidden/x"], temp)
+            git("clone", "-q", "--sparse", str(repo), str(clone), cwd=tmp)
+            git("sparse-checkout", "set", "--cone", "a/b/c", ".hidden/x", cwd=clone)
+            want = sorted(p.relative_to(clone).as_posix() for p in clone.rglob("*")
+                          if p.is_file() and p.relative_to(clone).parts[0] != ".git")
+        self.assertEqual(got, want)
+        self.assertEqual(got, [".gitignore", ".hidden/f.txt", ".hidden/x/f.txt", "README.md", "a/b/c/d/f.txt",
+                               "a/b/c/f.txt", "a/b/f.txt", "a/f.txt"])
+
+    @unittest.skipUnless(BASH and shutil.which("git"), "needs bash and git")
+    def test_collecting_the_real_list(self):
+        listed = self.listed()
+        with tempfile.TemporaryDirectory() as tmp:
+            got = set(self.collect(REPO, listed, Path(tmp)))
+        for d in listed:
+            tracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "--", f"{d}/"], capture_output=True,
+                                     text=True, check=True).stdout.split()
+            with self.subTest(directory=d):
+                self.assertTrue(tracked)
+                self.assertLessEqual(set(tracked), got)
+        # The files directly inside the directories above them, as the Linux jobs get.
+        for f in ("README.md", ".github/hipep-machines.json", "src/model_list.json", "src/test/CMakeLists.txt"):
+            with self.subTest(parent_file=f):
+                self.assertIn(f, got)
+        self.assertFalse([f for f in got if f.startswith(("src/lib/", "src/xclbins/", "src/server/", "flm-dev-kit/"))
+                          or "__pycache__" in f])
 
 
 class DraftPullRequests(unittest.TestCase):

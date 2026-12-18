@@ -42,8 +42,8 @@ from flm_api import Api, Skip, case, expect
 
 def catalog_path() -> Path:
     """The catalog the server under test ships: $FLM_MODEL_LIST (the npu_test harness points
-    it at the package's model_list.json, as its test jobs check out only src/test), else
-    src/model_list.json beside this suite."""
+    it at the package's model_list.json, the one its server reads), else src/model_list.json
+    beside this suite."""
     env = os.environ.get("FLM_MODEL_LIST")
     return Path(env) if env else Path(__file__).resolve().parents[2] / "model_list.json"
 

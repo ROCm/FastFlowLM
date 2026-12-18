@@ -525,8 +525,8 @@ def run_script(ctx, script: Path, args: list[str], model: str, timeout: float,
     if extra_env:
         env.update(extra_env)
     # The catalog the package under test ships (beside flm in the Linux portable tarball
-    # and the Windows zip): the test jobs check out only src/test, not src/model_list.json.
-    # Absolute: the script runs in its own directory.
+    # and the Windows zip), which its server reads, not the src/model_list.json the test
+    # jobs also get beside the test scripts. Absolute: the script runs in its own directory.
     flm = shutil.which(ctx.flm_bin) or ctx.flm_bin
     catalog = Path(flm).absolute().parent / "model_list.json"
     if catalog.is_file():

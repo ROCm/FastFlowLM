@@ -48,6 +48,22 @@ class FakeGit:
         return self.lines
 
 
+def listed_test_scripts(workflow: str) -> list[str]:
+    """The paths of the block build-and-test.yml anchors as &test-scripts (the
+    changes job's Collect test scripts), one a line; it must be anchored once."""
+    lines = workflow.split("\n")
+    at = [i for i, line in enumerate(lines) if line.rstrip().endswith(": &test-scripts |")]
+    assert len(at) == 1 and workflow.count("&test-scripts") == 1, at
+    indent = len(lines[at[0]]) - len(lines[at[0]].lstrip())
+    out = []
+    for line in lines[at[0] + 1:]:
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            break
+        if line.strip():
+            out.append(line.strip())
+    return out
+
+
 def catalog(**entries) -> str:
     """model_list.json text from id=(name, family) pairs, ids spelled name__tag."""
     models: dict = {}
@@ -1247,7 +1263,36 @@ class BuildAndTestHipep(unittest.TestCase):
         text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8")
         view = changes.hipep_bat_view(text)
         self.assertEqual(set(view) - {None}, set(changes.HIPEP_BAT_JOBS))
-        self.assertTrue(any("Checkout test scripts" in line for line in view["test-win-hipep"]))
+        # The Windows steps anchored in test-win-xrt, in its view as they run: it downloads
+        # the test scripts the changes job collects, and checks out nothing.
+        hipep = "\n".join(view["test-win-hipep"])
+        for name in ("Clear the workspace", "Download test scripts", "Check the test scripts"):
+            with self.subTest(step=name):
+                self.assertIn(f"        name: {name}", hipep)
+        self.assertIn("          name: test-scripts", hipep)
+        self.assertNotIn("actions/checkout", hipep)
+        self.assertIn("          DIRS: &test-scripts |", view["changes"])
+
+    def test_a_shared_windows_step_reaches_it(self):
+        # A Windows step anchored in test-win-xrt (no HIPEP job) changes test-win-hipep's
+        # view; the rest of test-win-xrt does not, and the test scripts' list is changes'.
+        text = (changes.REPO_ROOT / changes.BUILD_AND_TEST).read_text(encoding="utf-8").replace("\r\n", "\n")
+        xrt = text.index("\n  test-win-xrt:\n")
+        anchored = text.index("Get-ChildItem -Force -LiteralPath $env:GITHUB_WORKSPACE | Remove-Item", xrt)
+        edits = (
+            (text[:anchored] + text[anchored:].replace("Remove-Item -Recurse -Force", "Remove-Item -Recurse", 1),
+             "job test-win-hipep changed"),
+            (text[:xrt] + text[xrt:].replace("          name: test-scripts\n",
+                                             "          name: test-scripts-2\n", 1), "job test-win-hipep changed"),
+            (text[:xrt] + text[xrt:].replace("          asr-expected-key: windows\n",
+                                             "          asr-expected-key: windows-2\n", 1), None),
+            (text.replace("            src/test/openai_usage\n", "", 1), "job changes changed"),
+        )
+        for head, want in edits:
+            with self.subTest(want=want):
+                self.assertNotEqual(head, text)
+                git = FakeGit(base={changes.BUILD_AND_TEST: text}, head={changes.BUILD_AND_TEST: head})
+                self.assertEqual(changes.bat_hipep_change(git), want)
 
 
 class BuildAndTestScope(unittest.TestCase):
@@ -3252,8 +3297,10 @@ class Build(unittest.TestCase):
 
     def test_no_build_paths_hold_nothing_a_build_reads(self):
         """No CMake file builds or installs a NO_BINARY directory under src/
-        (a test may name it as its argument), and the NPU test jobs check
-        each of them out (a test input, not a build input)."""
+        (a test may name it as its argument), and the NPU test jobs get each
+        of them (a test input, not a build input): the one list of test
+        scripts, which the Linux jobs check out and the Windows jobs download
+        as the changes job collected it."""
         root = changes.REPO_ROOT
         dirs = re.findall(r"src/test/\(([^)]*)\)/", changes.NO_BINARY.pattern)[0].split("|")
         cmake = [p for p in (root / "src").rglob("*") if p.name == "CMakeLists.txt" or p.suffix == ".cmake"]
@@ -3270,12 +3317,31 @@ class Build(unittest.TestCase):
                         code = line.split("#", 1)[0]
                         if leaf in code:
                             self.assertTrue(code.strip().startswith("add_test("), f"{rel}: {line}")
-        bat = (root / ".github/workflows/build-and-test.yml").read_text(encoding="utf-8")
-        checkout = bat[bat.index("&checkout-tests"):]
-        checkout = checkout[:checkout.index("filter: blob:none")]
+        bat = (root / ".github/workflows/build-and-test.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+        listed = listed_test_scripts(bat)
         for d in dirs:
-            with self.subTest(checkout=d):
-                self.assertIn(f"src/test/{d}", checkout)
+            with self.subTest(listed=d):
+                self.assertIn(f"src/test/{d}", listed)
+        # The Linux checkout is that list; the Windows jobs download what the
+        # changes job collects from it, and check out nothing.
+        checkout = bat[bat.index("      - &checkout-tests\n"):]
+        checkout = checkout[:checkout.index("filter: blob:none")]
+        self.assertIn("          sparse-checkout: *test-scripts\n", checkout)
+        changes_job = bat[bat.index("\n  changes:\n"):bat.index("\n  ci-checks:\n")]
+        collect = changes_job[changes_job.index("      - name: Collect test scripts\n"):]
+        collect = collect[:collect.index("\n      - name:")]
+        self.assertIn('done <<< "${DIRS}"', collect)
+        self.assertIn('--prefix="${out}/"', collect)
+        upload = changes_job[changes_job.index("      - name: Upload test scripts\n"):]
+        self.assertIn("          path: ${{ runner.temp }}/test-scripts/\n", upload[:upload.index("\n\n")])
+        for job in ("test-win-xrt", "test-win-hrx", "test-win-hipep", "test-win-source",
+                    "test-win-extension-xrt", "test-win-extension-hrx"):
+            block = bat[bat.index(f"\n  {job}:\n") + 1:]
+            block = block[:re.search(r"\n  [\w-]+:\n", block).start()]
+            with self.subTest(job=job):
+                self.assertNotIn("actions/checkout", block)
+                self.assertNotIn("*checkout-tests", block)
+                self.assertRegex(block, r"\n      - [&*]download-test-scripts\n")
 
     # Files a build input may name a NO_BINARY path in without putting it in
     # a package: the selectors and reports, which decide what runs or say
