@@ -807,7 +807,7 @@ def q3_warm_r2t2_default_and_transcription(api: Api) -> None:
 
 
 @case(tier="manual", os_reviewed=OS_REVIEWED)
-def disjoint_capabilities_return_404(api: Api) -> None:
+def disjoint_capabilities_return_400(api: Api) -> None:
     """Q2: combined capabilities across models do not satisfy a request needing both on one candidate.
 
     Manual: needs a server started with --auto-model whose candidates split the capabilities,
@@ -1170,7 +1170,10 @@ def candidate_context_fit_tool_history(api: Api) -> None:
 def wp75_protocol_parity_and_novice_warnings(api: Api) -> None:
     """WP-75: model='auto' works on /v1/messages & /v1/responses (JSON + SSE), emits x-flm-warning on
     thinking.budget_tokens fallback, applies CJK cold estimation, returns 400 on hard capability
-    mismatch when >=1 chat model is installed, and resets headers cleanly across keep-alive reuse."""
+    mismatch when >=1 chat model is installed, and resets headers cleanly across keep-alive reuse.
+
+    CI runs it on the api suite's rules-only --auto-model server (suites/api.py AUTO_MODEL_CASES).
+    """
     if auto_mode() != "on" or os.getenv("FLM_TEST_AUTO_EMPTY") == "1" or os.getenv("FLM_TEST_NO_ENGINE") == "1":
         raise Skip("requires FLM_TEST_AUTO_MODEL=on with >=1 installed model and live engine")
 
