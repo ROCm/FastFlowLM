@@ -1225,6 +1225,7 @@ install(FILES
 set(_flm_xclbin_excludes "")
 if(NOT FLM_ENABLE_AUDIO)
     set(_flm_xclbin_excludes PATTERN "Whisper-*" EXCLUDE PATTERN "Confucius4-R2T2-*" EXCLUDE
-        PATTERN "Cohere-Transcribe-*" EXCLUDE PATTERN "Parakeet-TDT-*" EXCLUDE PATTERN "Qwen3-TTS-*" EXCLUDE)
+        PATTERN "Cohere-Transcribe-*" EXCLUDE PATTERN "Parakeet-TDT-*" EXCLUDE PATTERN "Qwen3-TTS-*" EXCLUDE
+        PATTERN "Qwen3-ASR-*" EXCLUDE)
 endif()
 install(DIRECTORY xclbins DESTINATION "${FLM_SHARE_DESTINATION}" ${_flm_xclbin_excludes})
