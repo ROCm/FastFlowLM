@@ -122,6 +122,33 @@ void swapped_ranges() {
     RequireThrows<std::invalid_argument>([&] { RoutedRegion(Layout::D1io, 0, weights, routes(1)); });
 }
 
+void layer_ranges() {
+    auto shifted = first_layer();
+    shifted[0].offset += 32;
+    shifted[1].offset += 32;
+    RequireThrows<std::invalid_argument>([&] { RoutedRegion(Layout::D1io, 0, shifted, routes(1)); });
+    auto other_down = first_layer();
+    other_down[2].offset += other_down[2].bytes; // valid layer 1 down, still after layer 0 up
+    RequireThrows<std::invalid_argument>([&] { RoutedRegion(Layout::D1io, 0, other_down, routes(1)); });
+
+    // The pinned directory stores 10..15 before 8 and 9, in BOTH groups.
+    const Weights eighth{{
+        {"blk.8.ffn_gate_exps.weight", 18, {2048, 512, 256}, 2968716384, 102760448},
+        {"blk.8.ffn_up_exps.weight", 18, {2048, 512, 256}, 3071476832, 102760448},
+        {"blk.8.ffn_down_exps.weight", 21, {512, 2048, 256}, 9826403424, 115343360}}};
+    const RoutedRegion ok(Layout::D1io, 8, eighth, routes(1));
+    TEST_REQUIRE(ok.bindings().front().file_offset == 2968716384ULL + 255 * 401408);
+    auto tenth = eighth;
+    tenth[0].offset = 1735591008;
+    tenth[1].offset = 1838351456;
+    tenth[2].offset = 9134343264;
+    RequireThrows<std::invalid_argument>([&] { RoutedRegion(Layout::D1io, 8, tenth, routes(1)); });
+
+    auto resident = last_layer();
+    resident[2].offset -= resident[2].bytes;
+    RequireThrows<std::invalid_argument>([&] { RoutedRegion(Layout::Cio, 39, resident, routes(1, true)); });
+}
+
 void bad_routes() {
     const auto reject = [](const auto& input) {
         RequireThrows<std::invalid_argument>([&] { RoutedRegion(Layout::D1io, 0, first_layer(), input); });
@@ -404,6 +431,7 @@ int main() {
     RunTest(placement, "D1io vs Cio, decode and 26/27/32/33 prompt rows");
     RunTest(bad_views, "reject malformed, overlapping or unsupported tensor views");
     RunTest(swapped_ranges, "do not swap or shift same-codec gate/up matrix ranges");
+    RunTest(layer_ranges, "pin the layer even for adjacent gate/up pairs, reordered layers and resident down");
     RunTest(bad_routes, "reject incomplete, inconsistent or aliased routes");
     RunTest(selected_rows, "IQ4_NL selected rows: split nibbles, binary16 scales and refusals");
     RunTest(packed_windows, "IQ4_NL packed window: pad rows, shard limits and local remapping");

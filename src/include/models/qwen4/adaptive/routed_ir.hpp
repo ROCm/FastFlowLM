@@ -29,8 +29,32 @@ struct Weight {
     int32_t type;
     std::array<uint64_t, 3> ne;
     uint64_t offset, bytes;
+    bool operator==(const Weight&) const = default;
 };
 using Weights = std::array<Weight, 3>; // gate, up, down
+
+/// Exact directory contract of the pinned UD-IQ2_M revision. File order is
+/// 0..7, 10..15, 8, 9, 16..39 for both the gate/up pairs and the down group.
+/// A class, an aligned range and even valid adjacency do not identify a layer.
+inline Weights routed_weights(int layer) {
+    if (layer < 0 || layer >= 40) throw std::invalid_argument("invalid Qwen4 routed layer");
+    constexpr uint64_t iq2 = 256 * kBlocks * 82, iq3xxs = 256 * kBlocks * 98, iq3s = 256 * kBlocks * 110;
+    constexpr uint64_t pairs = 359859296, late_pairs = pairs + 8 * 2 * iq2;
+    constexpr uint64_t downs = late_pairs + 32 * 2 * iq3xxs, late_downs = downs + 8 * iq3xxs;
+    static_assert(late_downs + 32 * iq3s == 12825330784ULL);
+    constexpr int first_late[] = {6, 7, 0, 1, 2, 3, 4, 5};
+    const bool early = layer < 8;
+    const int rank = early ? layer : layer < 16 ? first_late[layer - 8] : layer - 8;
+    const auto pair_bytes = early ? iq2 : iq3xxs;
+    const auto down_bytes = early ? iq3xxs : iq3s;
+    const auto gate = (early ? pairs : late_pairs) + rank * 2 * pair_bytes;
+    const auto down = (early ? downs : late_downs) + rank * down_bytes;
+    const auto prefix = "blk." + std::to_string(layer) + ".ffn_";
+    // GGUF codes, not private kernel type numbers.
+    return {{{prefix + "gate_exps.weight", early ? 22 : 18, {2048, 512, 256}, gate, pair_bytes},
+             {prefix + "up_exps.weight", early ? 22 : 18, {2048, 512, 256}, gate + pair_bytes, pair_bytes},
+             {prefix + "down_exps.weight", early ? 18 : 21, {512, 2048, 256}, down, down_bytes}}};
+}
 
 /// One global router decision, in original token then Top-8 order. A slot is
 /// the physical matrix index for all three projections, not a new expert ID.
@@ -49,9 +73,9 @@ struct Binding {
 class RoutedRegion {
 public:
     RoutedRegion(Layout layout, int layer, const Weights& weights, std::span<const Route> routes)
-        : weights_(weights) {
-        if ((layout != Layout::D1io && layout != Layout::Cio) || layer < 0 || layer >= 40)
-            throw std::invalid_argument("unsupported Qwen4 layout or active layer");
+        : weights_(routed_weights(layer)) {
+        if (layout != Layout::D1io && layout != Layout::Cio)
+            throw std::invalid_argument("unsupported Qwen4 layout");
         if (routes.empty() || routes.size() % 8 || routes.size() > 2048 * 8)
             throw std::invalid_argument("expected 1 to 2048 complete Top-8 rows");
 
@@ -65,26 +89,10 @@ public:
         uint64_t next = early ? 0 : kEarlyBytes;
         for (size_t p = 0; p < weights_.size(); ++p) {
             const auto& w = weights_[p];
-            const char* role = p == 0 ? "gate" : p == 1 ? "up" : "down";
-            const auto name = "blk." + std::to_string(layer) + ".ffn_" + role + "_exps.weight";
-            // GGUF type codes, not HIP's private kernel format numbers.
-            const int type = early ? (p == 2 ? 18 : 22) : (p == 2 ? 21 : 18);
-            const auto bytes = kBlocks * (type == 22 ? 82 : type == 18 ? 98 : 110);
-            const auto shape = p == 2
-                ? std::array<uint64_t, 3>{512, 2048, 256} : std::array<uint64_t, 3>{2048, 512, 256};
-            // This revision's 120 active routed tensors form one contiguous
-            // interval in shard zero. Never add an unchecked directory offset.
-            if (w.name != name || w.type != type || w.ne != shape || w.bytes != 256 * bytes ||
-                w.offset % 32 || w.offset < 359859296 || w.offset > 12825330784ULL - w.bytes)
-                throw std::invalid_argument("invalid Qwen4 projection: " + name);
+            if (weights[p] != w) throw std::invalid_argument("invalid Qwen4 projection: " + w.name);
             planes[p] = next;
-            next += slots_ * bytes;
+            next += slots_ * (w.bytes / 256);
         }
-        // In this package each gate/up pair is adjacent, followed later by
-        // down. Non-overlap alone would allow interchanging gate and up.
-        if (weights_[1].offset != weights_[0].offset + weights_[0].bytes ||
-            weights_[2].offset < weights_[1].offset + weights_[1].bytes)
-            throw std::invalid_argument("invalid Qwen4 projection order or overlap");
 
         std::array<int32_t, 256> assigned;
         assigned.fill(-1);

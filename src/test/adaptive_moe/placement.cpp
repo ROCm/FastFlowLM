@@ -102,10 +102,23 @@ void lifetime() {
     bank.finish(retry.ticket, Drain::Uncertain);
     RequireThrows([&] { bank.begin(0, weights(0), picks(1), Phase::Decode, Condition::Normal); });
 }
+
+void wrong_hit() {
+    FixedBank bank(Layout::D1io, 8);
+    const auto& first = bank.begin(0, weights(0), picks(1), Phase::Decode, Condition::Normal);
+    bank.finish(first.ticket, Drain::Complete);
+    auto wrong = weights(0);
+    for (size_t i = 0; i < wrong.size(); ++i) wrong[i].offset = weights(1)[i].offset;
+    RequireThrows<std::invalid_argument>([&] { bank.begin(0, wrong, picks(1), Phase::Decode, Condition::Normal); });
+    const auto& hit = bank.begin(0, weights(0), picks(1), Phase::Decode, Condition::Normal);
+    TEST_REQUIRE(hit.ticket == 2 && hit.copies.empty());
+    bank.finish(hit.ticket, Drain::Complete);
+}
 } // namespace
 
 int main() {
     RunTest(sources, "bound slots, retained DDR, direct file misses and protected decode reuse");
     RunTest(cold_ranges, "aligned bounded cold reads preserve ordered Top-8 math, zero retention");
     RunTest(lifetime, "single owner, pressure, cancellation, late completion and quarantine");
+    RunTest(wrong_hit, "warm hits cannot mask a different layer's file ranges or advance a rejected ticket");
 }
