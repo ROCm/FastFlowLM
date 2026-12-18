@@ -18,6 +18,7 @@
 #include "models/gemma_text/flm/aie2p/gemma_text_npu.hpp"
 #include "models/gpt_oss/flm/aie2p/gpt_oss_npu.hpp"
 #include "models/hunyuan/flm/aie2p/hunyuan_npu.hpp"
+#include "models/flint/flm/aie2p/flint_npu.hpp"
 #include "models/hy_mem/flm/aie2p/hy_mem_npu.hpp"
 #include "models/inkling2/flm/aie2p/inkling2_npu.hpp"
 #include "models/lfm2/flm/aie2p/lfm2_npu.hpp"
@@ -129,6 +130,7 @@ void register_builtin_backends(BackendRegistry& registry) {
     RegisterFlm<lfm3_npu>(registry, "lfm3");
     RegisterFlm<lfm3_npu>(registry, "lfm3-dspark");
     RegisterFlm<minicpm5_moe_npu>(registry, "minicpm5");
+    RegisterFlm<flint_npu>(registry, "flint1.1");
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4");
     RegisterFlm<qwen4_moe_npu>(registry, "qwen4-dflash2");   // the same engine; the draft package turns the DFlash2 drafter on
     RegisterFlm<nanbeige_npu>(registry, "nanbeige");

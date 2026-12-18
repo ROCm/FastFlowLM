@@ -15,6 +15,7 @@
 #include "AutoModel/modeling_lfm3.hpp"
 #include "AutoModel/modeling_llama3.hpp"
 #include "AutoModel/modeling_minicpm5.hpp"
+#include "AutoModel/modeling_flint.hpp"
 #include "AutoModel/modeling_qwen4.hpp"
 #include "AutoModel/modeling_minicpm_ocr.hpp"
 #include "AutoModel/modeling_minicpm_v.hpp"
@@ -116,6 +117,7 @@ void register_builtin_frontends(FrontendRegistry& registry) {
     Register<LFM3>(registry, "lfm3");
     Register<LFM3>(registry, "lfm3-dspark");
     Register<MiniCPM5>(registry, "minicpm5");
+    Register<Flint>(registry, "flint1.1");
     Register<Qwen4>(registry, "qwen4");
     Register<Qwen4>(registry, "qwen4-dflash2");   // the same frontend; it speculates when the engine loaded the drafter
     Register<Nanbeige>(registry, "nanbeige");

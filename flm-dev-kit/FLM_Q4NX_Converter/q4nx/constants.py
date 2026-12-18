@@ -50,6 +50,7 @@ class ModelArch(IntEnum):
     EMBEDDING_GEMMA2 = auto()
     GEMMA4_MOE = auto()
     BONSAI_8B = auto()
+    FLINT = auto()
 
 
 ModelArchNames: dict[ModelArch, list[str]] = {
@@ -124,6 +125,8 @@ ModelArchNames: dict[ModelArch, list[str]] = {
     ModelArch.GEMMA4_MTP: [],
     # Bonsai-8B (prism-ml, 1-bit Q1_0) reports general.architecture = "qwen3": only reached with -f bonsai-8b.
     ModelArch.BONSAI_8B: ["bonsai-8b", "bonsai_8b"],
+    # RecursiveSI Flint 1.1 reports general.architecture = "flint".
+    ModelArch.FLINT: ["flint"],
 }
 
 ModelArchConfigs: dict[ModelArch, str] = {
@@ -169,4 +172,5 @@ ModelArchConfigs: dict[ModelArch, str] = {
     ModelArch.EMBEDDING_GEMMA2: "embedding_gemma2.json",
     ModelArch.GEMMA4_MOE: "gemma4_moe.json",
     ModelArch.BONSAI_8B: "bonsai_8b.json",
+    ModelArch.FLINT: "flint.json",
 }

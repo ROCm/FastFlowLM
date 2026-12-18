@@ -86,6 +86,7 @@ FLM detects the format once, when the model loads, from its chat template and to
 | `gemma4` | Gemma4 | `<|channel>thought … <channel|>` | `<|tool_call>call:f{a:<|"|>x<|"|>}<tool_call|>` |
 | `harmony` | gpt-oss | `analysis` channel | `commentary to=functions.f` channel |
 | `inkling` | Inkling-2 | `<|content_thinking|>` message | `<|message_model|>f<|content_invoke_tool_json|>{"name":"f","args":{…}}` message |
+| `glm_xml` | Laguna, Flint | `<think>…</think>` | `<tool_call>f<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>` |
 | `content_only` | everything else | `<think>…</think>` if the model uses it (e.g. DeepSeek-R1) | none: the model has no tool call syntax |
 
 Your code doesn't depend on any of this. The table explains why a model can or can't call tools, and what its raw output looks like if you ever read the server log.

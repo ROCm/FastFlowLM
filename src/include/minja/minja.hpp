@@ -1755,6 +1755,22 @@ private:
               case 'b': result += '\b'; break;
               case 'f': result += '\f'; break;
               case '\\': result += '\\'; break;
+              case 'x':
+                // "\xHH" is code point U+00HH, as in Python; anything but two hex digits stays as written
+                if (end - it > 2 && std::isxdigit(static_cast<unsigned char>(it[1])) &&
+                    std::isxdigit(static_cast<unsigned char>(it[2]))) {
+                  const int cp = std::stoi(std::string(it + 1, it + 3), nullptr, 16);
+                  if (cp < 0x80) {
+                    result += static_cast<char>(cp);
+                  } else {
+                    result += static_cast<char>(0xC0 | (cp >> 6));
+                    result += static_cast<char>(0x80 | (cp & 0x3F));
+                  }
+                  it += 2;
+                } else {
+                  result += *it;
+                }
+                break;
               default:
                 if (*it == quote) {
                   result += quote;
@@ -2819,6 +2835,23 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("trim", simple_function("trim", { "text" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto & text = args.at("text");
     return text.is_null() ? text : Value(strip(text.get<std::string>()));
+  }));
+  // Jinja2's replace(s, old, new, count=None) filter, as the string method does it
+  globals.set("replace", simple_function("replace", { "text", "old", "new", "count" }, [](const std::shared_ptr<Context> &, Value & args) {
+    auto & text = args.at("text");
+    if (text.is_null()) return text;
+    auto str = text.get<std::string>();
+    const auto before = args.at("old").get<std::string>();
+    const auto after = args.at("new").get<std::string>();
+    auto count = args.contains("count") && !args.at("count").is_null() ? args.at("count").get<int64_t>()
+                                                                        : static_cast<int64_t>(str.length()) + 1;
+    size_t start_pos = 0;
+    while (count-- > 0 && (start_pos = str.find(before, start_pos)) != std::string::npos) {
+      str.replace(start_pos, before.length(), after);
+      start_pos += after.length();
+      if (before.empty()) start_pos++;  // "ab" -> "-a-b-", as Python does
+    }
+    return Value(str);
   }));
   auto char_transform_function = [](const std::string & name, const std::function<char(char)> & fn) {
     return simple_function(name, { "text" }, [=](const std::shared_ptr<Context> &, Value & args) {

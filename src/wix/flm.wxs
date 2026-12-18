@@ -211,6 +211,9 @@
       <Component Id="Comp_minicpm5_moe_npu.dll" Guid="*">
         <File Id="File_minicpm5_moe_npu.dll" Source="$(SourceDir)\minicpm5_moe_npu.dll" KeyPath="yes" />
       </Component>
+      <Component Id="Comp_flint_npu.dll" Guid="*">
+        <File Id="File_flint_npu.dll" Source="$(SourceDir)\flint_npu.dll" KeyPath="yes" />
+      </Component>
       <Component Id="Comp_qwen4_moe_npu.dll" Guid="*">
         <File Id="File_qwen4_moe_npu.dll" Source="$(SourceDir)\qwen4_moe_npu.dll" KeyPath="yes" />
       </Component>

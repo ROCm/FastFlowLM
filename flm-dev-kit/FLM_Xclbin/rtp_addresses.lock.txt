@@ -246,6 +246,45 @@ rtp_attn_core_5_5 59392
 rtp_attn_core_5_6 59392
 rtp_attn_core_5_7 59392
 
+[xclbins-Flint_dense_decoding/rtp_addresses.txt]
+RTP_L_attn_kv_core_3_3 34816
+RTP_L_attn_kv_core_3_4 34816
+RTP_L_attn_kv_core_5_3 34816
+RTP_L_attn_kv_core_5_4 34816
+RTP_L_attn_qk_core_2_3 5120
+RTP_L_attn_qk_core_2_4 5120
+RTP_L_attn_qk_core_4_3 5120
+RTP_L_attn_qk_core_4_4 5120
+RTP_PROJ_IS_ATTN_BUFFER_2_0 33280
+RTP_PROJ_IS_ATTN_BUFFER_2_1 33280
+RTP_PROJ_IS_ATTN_BUFFER_2_6 33280
+RTP_PROJ_IS_ATTN_BUFFER_2_7 33280
+RTP_PROJ_IS_ATTN_BUFFER_3_0 33280
+RTP_PROJ_IS_ATTN_BUFFER_3_1 33280
+RTP_PROJ_IS_ATTN_BUFFER_3_6 33280
+RTP_PROJ_IS_ATTN_BUFFER_3_7 33280
+RTP_PROJ_IS_ATTN_BUFFER_4_0 33280
+RTP_PROJ_IS_ATTN_BUFFER_4_1 33280
+RTP_PROJ_IS_ATTN_BUFFER_4_6 33280
+RTP_PROJ_IS_ATTN_BUFFER_4_7 33280
+RTP_PROJ_IS_ATTN_BUFFER_5_0 33280
+RTP_PROJ_IS_ATTN_BUFFER_5_1 33280
+RTP_PROJ_IS_ATTN_BUFFER_5_6 33280
+RTP_PROJ_IS_ATTN_BUFFER_5_7 33280
+RTP_RMS_IS_ATTN_BUFFER 53248
+
+[xclbins-Flint_moe_decoding/rtp_addresses.txt]
+RTP_L_attn_kv_core_3_3 34816
+RTP_L_attn_kv_core_3_4 34816
+RTP_L_attn_kv_core_5_3 34816
+RTP_L_attn_kv_core_5_4 34816
+RTP_L_attn_qk_core_2_3 5120
+RTP_L_attn_qk_core_2_4 5120
+RTP_L_attn_qk_core_4_3 5120
+RTP_L_attn_qk_core_4_4 5120
+RTP_router_expert_bias 53248
+RTP_router_layer 54272
+
 [xclbins-Gemma3_dequant_mm_bfp16_GEMMA3_4B/rtp_addresses.txt]
 K_div_k_2_0 53760
 K_div_k_2_1 53760

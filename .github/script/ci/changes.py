@@ -1129,6 +1129,7 @@ ENGINES = {
     ("minicpm_v_4_7_q80", "minicpm_v_q80"):   ("minicpm-v-4.7-q80",),
     ("minicpm_ocr",):                        ("minicpm-ocr",),
     ("minicpm5_moe", "minicpm5"):            ("minicpm5",),
+    ("flint",):                              ("flint1.1",),
     # qwen4-dflash2 is the same engine and frontend with a draft package.
     ("qwen4_moe", "qwen4"):                  ("qwen4", "qwen4-dflash2"),
     ("qwen3_6_moe",):                        ("qwen3.6-moe",),
