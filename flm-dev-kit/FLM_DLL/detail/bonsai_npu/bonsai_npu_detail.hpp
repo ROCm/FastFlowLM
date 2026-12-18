@@ -114,6 +114,7 @@ struct bonsai_npu::Impl {
     void _pf_piece(int L, int L0);
     void _pf_piece_overlap(int L, int L0, int np);
     buffer<bf16> get_logits(const bf16* hidden);
+    void _run_lm_head();
 
     void embed(int id, bf16* out);
     void _check_scales();

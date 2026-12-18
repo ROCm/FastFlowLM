@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <thread>
 #include "bonsai_npu_detail.hpp"
+#include "npu_utils/runtime_wait.hpp"
 
 namespace {
 
@@ -27,6 +28,23 @@ constexpr int ATTN_MAX_KEYS = 16384;
 constexpr int ATTN_ROW_GRAIN = 256;
 
 int round_up(int v, int grain) { return (v + grain - 1) / grain * grain; }
+
+/// @brief app.run_for_state, but a run whose wait failed or timed out goes to flm::npu::release_failed_run
+///        (freeing a run that is still in flight aborts the process on XRT 2.25)
+template <typename... Args>
+ert_cmd_state run_state(npu_app& app, Args&&... args) {
+    flm_rt::run r = app.create_run(std::forward<Args>(args)...);
+    r.start();
+    ert_cmd_state st = ERT_CMD_STATE_COMPLETED;
+    try {
+        st = r.wait();
+    } catch (...) {
+        flm::npu::release_failed_run(r);
+        throw;
+    }
+    if (st != ERT_CMD_STATE_COMPLETED) flm::npu::release_failed_run(r);
+    return st;
+}
 
 /// @brief 1 / rms of one row, the same sum as bonsai_cpu::rms_norm_row
 float inv_rms_row(const bf16* x, int n, float eps) {
@@ -220,7 +238,7 @@ void bonsai_npu::Impl::_pf_probe_overlay() {
     for (int k = 0; k < 2; k++) {
         for (int r = 0; r < n + 1; r++) {
             const auto t = clk::now();
-            if (apps[k]->run_for_state(pf->o, pf->q_tiles, proj_weights[0]) != ERT_CMD_STATE_COMPLETED) {
+            if (run_state(*apps[k], pf->o, pf->q_tiles, proj_weights[0]) != ERT_CMD_STATE_COMPLETED) {
                 throw std::runtime_error("bonsai_npu: overlay probe run failed");
             }
             if (r > 0) us[k] += us_since(t);
@@ -404,7 +422,7 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
                 npu_app& app = kind == S::ATTN ? pf->ovl.attn : pf->ovl.mm[kind];
                 std::string why;
                 try {
-                    const ert_cmd_state st = app.run_for_state(out, args...);
+                    const ert_cmd_state st = run_state(app, out, args...);
                     if (st == ERT_CMD_STATE_COMPLETED) continue;
                     why = "state " + std::to_string((int)st);
                 } catch (const std::exception& e) {
@@ -414,7 +432,7 @@ void bonsai_npu::Impl::_pf_piece(int L, int L0) {
                 use_ovl = _pf_prepare(build);
             }
             npu_app& app = kind == S::ATTN ? pf->plain.attn : pf->plain.mm[kind];
-            const ert_cmd_state st = app.run_for_state(out, args...);
+            const ert_cmd_state st = run_state(app, out, args...);
             if (st != ERT_CMD_STATE_COMPLETED) {
                 throw std::runtime_error("bonsai_npu: prefill run ended with state " + std::to_string((int)st));
             }
@@ -667,14 +685,14 @@ void bonsai_npu::Impl::_pf_piece_overlap(int L, int L0, int np) {
         if (cur_kind == S::ATTN) {
             const bound_arg kv{&kv_caches[cur_layer], sequence->Kb03_offset * sizeof(bf16)};
             if (!async) {
-                const ert_cmd_state st = a.part_attn[cur_part].run_for_state(b.o, b.q_tiles, kv);
+                const ert_cmd_state st = run_state(a.part_attn[cur_part], b.o, b.q_tiles, kv);
                 if (st != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("state " + std::to_string((int)st));
                 return flm_rt::run();
             }
             return a.part_attn[cur_part].create_run(b.o, b.q_tiles, kv);
         }
         if (!async) {
-            const ert_cmd_state st = a.part_mm[cur_part][cur_kind].run_for_state(b.y, b.x, proj_weights[cur_layer]);
+            const ert_cmd_state st = run_state(a.part_mm[cur_part][cur_kind], b.y, b.x, proj_weights[cur_layer]);
             if (st != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("state " + std::to_string((int)st));
             return flm_rt::run();
         }
@@ -707,6 +725,7 @@ void bonsai_npu::Impl::_pf_piece_overlap(int L, int L0, int np) {
             } catch (const std::exception& e) {
                 cur_err = e.what();
             }
+            flm::npu::release_failed_run(cur);
         }
         if (!use_ovl) throw std::runtime_error("bonsai_npu: prefill run failed (" + cur_err + ")");
         fall_back(cur_err);
@@ -724,7 +743,7 @@ void bonsai_npu::Impl::_pf_piece_overlap(int L, int L0, int np) {
         if (use_ovl) {
             std::string why;
             try {
-                const ert_cmd_state st = pf->ovl.attn.run_for_state(pf->o, pf->q_tiles, kv);
+                const ert_cmd_state st = run_state(pf->ovl.attn, pf->o, pf->q_tiles, kv);
                 if (st == ERT_CMD_STATE_COMPLETED) return;
                 why = "state " + std::to_string((int)st);
             } catch (const std::exception& e) {
@@ -732,7 +751,7 @@ void bonsai_npu::Impl::_pf_piece_overlap(int L, int L0, int np) {
             }
             fall_back(why);
         }
-        const ert_cmd_state st = pf->plain.attn.run_for_state(pf->o, pf->q_tiles, kv);
+        const ert_cmd_state st = run_state(pf->plain.attn, pf->o, pf->q_tiles, kv);
         if (st != ERT_CMD_STATE_COMPLETED) {
             throw std::runtime_error("bonsai_npu: prefill run ended with state " + std::to_string((int)st));
         }

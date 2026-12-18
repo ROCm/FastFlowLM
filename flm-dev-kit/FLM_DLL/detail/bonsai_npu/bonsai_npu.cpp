@@ -300,9 +300,7 @@ buffer<bf16> bonsai_npu::Impl::_forward_npu(int ids, bool need_logits) {
 
     _update_bfp16(next_L);
     if (need_logits && !lm_in_runlist) {
-        lm_head_run.start();
-        const ert_cmd_state st = lm_head_run.wait();
-        flm::npu::require_completed_ert_state(flm::npu::to_ert_cmd_state(st), "bonsai lm_head");
+        _run_lm_head();
     }
     if (!next_ready) _build_slot(slot ^ 1, next_L);
     if (need_logits) logits.sync_from_device();
@@ -355,14 +353,31 @@ buffer<bf16> bonsai_npu::Impl::_prefill_host(std::vector<int>& ids) {
     return get_logits(hidden.data() + (size_t)last * desc.D);
 }
 
+/// @note A run whose wait failed or timed out is given up (flm::npu::release_failed_run: freeing a run that is still
+///       in flight aborts the process on XRT 2.25), and the next call gets a new one
+void bonsai_npu::Impl::_run_lm_head() {
+    lm_head_run.start();
+    ert_cmd_state st = ERT_CMD_STATE_COMPLETED;
+    try {
+        st = lm_head_run.wait();
+    } catch (...) {
+        flm::npu::release_failed_run(lm_head_run);
+        lm_head_run = lm_head.create_run(logits, lm_head_weights, x, final_rms_weight);
+        throw;
+    }
+    if (st != ERT_CMD_STATE_COMPLETED) {
+        flm::npu::release_failed_run(lm_head_run);
+        lm_head_run = lm_head.create_run(logits, lm_head_weights, x, final_rms_weight);
+    }
+    flm::npu::require_completed_ert_state(flm::npu::to_ert_cmd_state(st), "bonsai lm_head");
+}
+
 /// @brief final norm + lm_head of one hidden row; the pad rows of the lm_head give logits of 0
 buffer<bf16> bonsai_npu::Impl::get_logits(const bf16* hidden) {
     if (on_npu) {
         if (hidden != x.data()) memcpy(x.data(), hidden, desc.D * sizeof(bf16));
         x.sync_to_device();
-        lm_head_run.start();
-        const ert_cmd_state st = lm_head_run.wait();
-        flm::npu::require_completed_ert_state(flm::npu::to_ert_cmd_state(st), "bonsai lm_head");
+        _run_lm_head();
         logits.sync_from_device();
         return logits_valid;
     }
