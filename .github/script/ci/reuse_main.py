@@ -22,9 +22,10 @@ commit (main's, newest first, at most --max-commits of them) such that:
   - no file a package is built from changed between C and the merge commit
     (changes.binary_files on git diff C HEAD: the pull request's files and
     whatever main gained since C, judged as main's copy judges them: the
-    code that decides the reuse is none, build-and-test.yml one only when
-    a job that builds a package changed). The walk stops at the first C
-    that fails this, since every older commit is behind that change too;
+    code that decides the reuse is none, nor is the CI no build runs,
+    build-and-test.yml one only when a job that builds a package changed).
+    The walk stops at the first C that fails this, since every older
+    commit is behind that change too;
   - a Build and Test run of this repository (not a fork's), on branch
     main, for a push or the schedule (the nightly, the weekly run), has
     head_sha C;

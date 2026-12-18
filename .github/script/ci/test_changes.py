@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -5058,13 +5059,40 @@ jobs:
 """
 
 
+def code_names(path: Path, names: set) -> set:
+    """The file names among names that path names where it can run or read
+    them: in a Python script, in a string that is no docstring; in any other
+    file, in a line of changes.code_text (no comment, no YAML description).
+    A build script that reads a sibling by its bare name (HERE / "x.json")
+    names it so, and the judged build closure's walk (changes.runs_closure)
+    does not follow that."""
+    if not names:
+        return set()
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if path.suffix == ".py":
+        tree = ast.parse(text)
+        kinds = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        docs = {id(n.body[0].value) for n in ast.walk(tree) if isinstance(n, kinds) and n.body
+                and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+        texts = [n.value for n in ast.walk(tree)
+                 if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs]
+    else:
+        texts = [changes.code_text(text, path.suffix in (".yml", ".yaml"))]
+    named = re.compile(r"(?<![\w-])(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True))
+                       + r")(?!\w)")
+    return {m for t in texts for m in named.findall(t)}
+
+
 class BuildJudge(unittest.TestCase):
     """build as main's copy judges a pull request (--build-judge, Build and
     Test's "Judge the build from main's copy"): the code that decides the
-    reuse (DECIDERS) is no build input, and build-and-test.yml one only when
-    a job that builds a package changed (bat_build_change). The pull
-    request's own copy keeps the old rule, the answer while main has no
-    judge: both are build inputs whatever changed."""
+    reuse (DECIDERS) is no build input, nor the CI no build runs (the build
+    closure, judged, is what the build workflows run: changes.runs_closure),
+    and build-and-test.yml one only when a job that builds a package changed
+    (bat_build_change). The pull request's own copy keeps the old rule, the
+    answer while main has no judge: DECIDERS and build-and-test.yml are
+    build inputs whatever changed, and so is every CI file a build names,
+    comments included."""
 
     def judged(self, files, git=None, judged=True) -> dict:
         d = changes.decide(list(files), git, judged=judged)
@@ -5090,6 +5118,120 @@ class BuildJudge(unittest.TestCase):
         self.assertEqual(out["build"], "false")
         self.assertEqual(changes.binary_files([".github/script/ci/changes.py"], judged=True), [])
         self.assertEqual(changes.binary_files([".github/script/ci/changes.py"]), [".github/script/ci/changes.py"])
+
+    def test_ci_no_build_runs(self):
+        """Judged, the build closure is what the build workflows run, not
+        every file they or what they take in name: ci_select.py and
+        ci_alert.py, which only changes.py's comments and docstrings name
+        (the dev-kit build scripts import it), are no build input, alone or
+        beside a change that runs the NPU tests, nor are the other scripts
+        so named, package_plan.py (a comment in lin-build.yml) included. The
+        pull request's own copy counts them, as before."""
+        harness = ".github/script/npu_test/harness.py"
+        for path in (".github/script/ci/ci_select.py", ".github/script/ci/ci_alert.py"):
+            with self.subTest(path=path):
+                self.assertEqual(changes.binary_files([path], judged=True), [])
+                self.assertEqual(changes.binary_files([path]), [path])
+                for files in ([path], [path, harness]):
+                    self.assertEqual(self.judged(files)["build"], "false")
+                    self.assertEqual(self.judged(files, judged=False)["build"], "true")
+        own, judged = changes.build_closure(), changes.build_closure(judged=True)
+        self.assertLess(judged, own)
+        self.assertLessEqual({f".github/script/ci/{n}" for n in (
+            "check_internal_refs.py", "ci_alert.py", "ci_select.py", "hipep_machines.py", "merge_reports.py",
+            "mq_sweep.py", "msi_smoke.py", "oga_hipep_tests.ps1", "package_plan.py", "platform_hunks.py")},
+            own - judged)
+        # What a build workflow or action runs, and what a script it runs
+        # imports, stays: devkit_stage.py (devkit_check.py imports it; the
+        # staging action's description alone names it), the seconds
+        # devkit_engine_shards.py reads (changes.py names them by their
+        # path), and what changes.py imports, the bench selection included.
+        for name in ("check_no_copyleft_libs.sh", "setup_windows_deps.ps1", "devkit_stage.py",
+                     "devkit_engine_shards.py", "devkit_engine_seconds.json", "devkit_xclbin_plan.py",
+                     "devkit_check.py", "devkit_swap.py", "devkit_overlay.py", "devkit_rtp_lock.py",
+                     "aie_image_hash.py", "devkit_bench_select.py"):
+            path = f".github/script/ci/{name}"
+            with self.subTest(stays=path):
+                self.assertIn(path, judged)
+                self.assertEqual(changes.binary_files([path], judged=True), [path])
+                self.assertEqual(self.judged([path, harness])["build"], "true")
+        self.assertIn(".github/script/ci/changes.py", judged)
+
+    def test_a_build_runs_what_it_names_in_code(self):
+        """Judged, a script/ci file is a build input when a build workflow or
+        action runs it by its path, or a script so taken in, the deciding
+        code included, imports it; not when only a comment or a description
+        names it, or a docstring by its bare name. A module a build script
+        imports that the checkout lacks (the pull request deletes it)
+        counts, and a build workflow gone makes every CI file one. The pull
+        request's own copy counts every file named."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gh, ci = repo / ".github", repo / ".github/script/ci"
+            for d in (gh / "workflows", gh / "actions/build", ci):
+                d.mkdir(parents=True)
+            for w in changes.BUILD_WORKFLOWS:
+                (gh / "workflows" / w).write_text("jobs: {}\n", encoding="utf-8")
+            (gh / "workflows/lin-build.yml").write_text(
+                "# picks commented.py\njobs:\n  build:\n    steps:\n      - uses: ./.github/actions/build\n"
+                "      - run: python3 .github/script/ci/runs.py\n", encoding="utf-8")
+            (gh / "actions/build/action.yml").write_text(
+                "description: after described.py\nruns:\n  steps:\n    - run: bash .github/script/ci/step.sh\n",
+                encoding="utf-8")
+            (ci / "runs.py").write_text('"""Names docstring.py."""\nimport changes\nimport imported\nimport deleted\n',
+                                        encoding="utf-8")
+            (ci / "changes.py").write_text('"""Names decider_doc.py."""\n# decider_comment.py\nimport bench\n',
+                                           encoding="utf-8")
+            for name in ("imported.py", "bench.py", "step.sh", "commented.py", "described.py", "docstring.py",
+                         "decider_doc.py", "decider_comment.py"):
+                (ci / name).write_text("x = 1\n", encoding="utf-8")
+            files = [f".github/script/ci/{n}" for n in (
+                "runs.py", "imported.py", "step.sh", "bench.py", "deleted.py", "commented.py", "described.py",
+                "docstring.py", "decider_doc.py", "decider_comment.py")]
+            changes.build_closure.cache_clear()
+            try:
+                self.assertEqual(changes.binary_files(files, repo, judged=True), files[:5])
+                self.assertEqual(changes.binary_files(files, repo), files)
+                self.assertIn(".github/script/ci/changes.py", changes.build_closure(repo, judged=True))
+                self.assertEqual(changes.binary_files([".github/script/ci/changes.py"], repo, judged=True), [])
+                (gh / "workflows/devkit-xclbins.yml").unlink()
+                changes.build_closure.cache_clear()
+                self.assertIsNone(changes.build_closure(repo, judged=True))
+                self.assertEqual(changes.binary_files(files[5:], repo, judged=True), files[5:])
+            finally:
+                changes.build_closure.cache_clear()
+
+    def test_no_build_reads_what_the_judged_walk_leaves_out(self):
+        """The judged walk follows the paths a line that can run something
+        names, and imports. A build script that ran or read a script/ci file
+        by its bare name (HERE / "x.json", python3 x.py in that directory)
+        would use a file the walk can leave out, and a change to that file
+        would test main's packages. So every script/ci file a file of the
+        judged closure names where it can run or read it (code_names: not in
+        a comment, a description or a docstring) is in that closure:
+        devkit_engine_shards.py reads devkit_engine_seconds.json by its
+        name, which changes.py names by its path."""
+        root = changes.REPO_ROOT
+        judged = changes.build_closure(judged=True)
+        self.assertIsNotNone(judged)
+        ci = root / ".github/script/ci"
+        names = {p.name for p in ci.iterdir() if p.is_file()}
+        files = [f for p in sorted(judged) for f in ((root / p).rglob("*") if p.endswith("/") else [root / p])
+                 if f.is_file()]
+        self.assertIn(ci / "devkit_engine_shards.py", files)
+        self.assertIn("devkit_engine_seconds.json", code_names(ci / "devkit_engine_shards.py", names))
+        self.assertEqual(sorted(f"{f.relative_to(root).as_posix()}: {n}" for f in files
+                                for n in code_names(f, names) if f".github/script/ci/{n}" not in judged), [])
+        # What code_names counts, and what it does not.
+        with tempfile.TemporaryDirectory() as tmp:
+            py, yml = Path(tmp) / "x.py", Path(tmp) / "x.yml"
+            py.write_text('"""Names a.py."""\n# b.py\nSECONDS = HERE / "c.json"\n\n\n'
+                          'def f():\n    """d.py"""\n    return run(["python3", f"{HERE}/e.py"])\n', encoding="utf-8")
+            yml.write_text("description: a.py\n# b.py\nruns:\n  steps:\n    - name: c.json\n"
+                           "      working-directory: .github/script/ci\n      run: python3 e.py\n", encoding="utf-8")
+            some = {"a.py", "b.py", "c.json", "d.py", "e.py"}
+            self.assertEqual(code_names(py, some), {"c.json", "e.py"})
+            self.assertEqual(code_names(yml, some), {"c.json", "e.py"})
 
     def test_build_and_test_by_the_jobs_that_build(self):
         for old, new, build in (

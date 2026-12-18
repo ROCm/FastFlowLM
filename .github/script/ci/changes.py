@@ -387,10 +387,13 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              script in). Build and Test acts on main's copy's answer, never
              the pull request's (--build-judge, its step "Judge the build
              from main's copy"): there the code that decides the reuse
-             (DECIDERS) is no build input, and build-and-test.yml one only
-             when a job that builds a package changed (bat_build_change).
-             This copy's own answer, which counts both as build inputs
-             whatever changed, stands in while main has no --build-judge.
+             (DECIDERS) is no build input, nor the CI no build runs
+             (build_closure, judged: a script only a comment names is
+             none), and build-and-test.yml one only when a job that
+             builds a package changed (bat_build_change). This copy's own
+             answer, which counts DECIDERS and build-and-test.yml as build
+             inputs whatever changed, and every CI file a build names,
+             stands in while main has no --build-judge.
              True for unknown or no changed files and for every other event
   api_modules
              comma-separated API test modules the change adds or edits: the
@@ -2081,10 +2084,10 @@ def outside_build_and_test(files: list[str], repo: Path = REPO_ROOT) -> set:
 # The workflows that build what goes into a product package: the product
 # builds, the Gemma4-open bundle and the dev-kit engines and kernels (staged
 # into the packages). build_closure follows them as build_and_test_closure
-# does Build and Test; build-and-test.yml itself, which calls them, counts
-# as a build file whatever the closure says (builds_from), but where main's
-# copy judges (judged) only by its jobs that build a package
-# (bat_build_change).
+# does Build and Test (judged, by what they run: see below);
+# build-and-test.yml itself, which calls them, counts as a build file
+# whatever the closure says (builds_from), but where main's copy judges
+# (judged) only by its jobs that build a package (bat_build_change).
 BUILD_WORKFLOWS = ("lin-build.yml", "win-build.yml", "model-extension-build.yml",
                    "devkit-engines.yml", "devkit-xclbins.yml")
 # Those that build the packages the test jobs install, or build against them
@@ -2129,18 +2132,44 @@ NO_BINARY = re.compile(
 # itself. Judged by main's copy (judged), the code that decides the reuse
 # (DECIDERS) is then no build input, as no package is built from it, and
 # build-and-test.yml is one only when a job that builds a package changed
-# (bat_build_change). The pull request's own copy (the default here, its
-# detect-changes) keeps the old rule, the answer while main has no
-# --build-judge: DECIDERS and build-and-test.yml are build inputs whatever
-# changed.
+# (bat_build_change). Nor is the CI no build runs: judged, the build
+# closure is what BUILD_WORKFLOWS run (runs_closure, the walk
+# npu_runs_closure takes for the NPU test jobs): the workflows and actions
+# they call through uses:, the script/ci files those name by their path
+# outside comments and YAML descriptions (code_text), and what the scripts
+# import; a file only a comment names, or a docstring by its bare name, is
+# none. Walked by name, comments included (ci_closure), this file, which
+# the dev-kit build scripts import, made nearly every CI script its
+# comments name a build input (ci_select.py, ci_alert.py,
+# hipep_machines.py, merge_reports.py, ...), and a comment in lin-build.yml
+# made one of package_plan.py, which Build and Test's changes job runs to
+# pick the .debs it builds; so nearly every CI pull request that ran the
+# NPU tests built its own packages. A file a build script reads by its
+# bare name is no path the walk follows, so test_changes.py BuildJudge
+# checks that every file the judged closure names outside comments and
+# docstrings is in it (devkit_engine_shards.py reads
+# devkit_engine_seconds.json, which this file names by its path). The walk
+# follows every import of a file it takes in, so what this file imports
+# stays a build input: devkit_check.py, and the bench selection
+# (devkit_bench_select.py), which only decide() runs. The pull request's
+# own copy (the default here, its detect-changes) keeps the old rule, the
+# answer while main has no --build-judge: DECIDERS and build-and-test.yml
+# are build inputs whatever changed, and the build closure holds every CI
+# file a build workflow, or a file it takes in, names, comments included.
 
 
 @lru_cache(maxsize=None)
-def build_closure(repo: Path = REPO_ROOT, gone: frozenset = frozenset()) -> Optional[frozenset]:
+def build_closure(repo: Path = REPO_ROOT, gone: frozenset = frozenset(), judged: bool = False) -> Optional[frozenset]:
     """The CI files a package build can use (BUILD_WORKFLOWS and what they
     call or name, as build_and_test_closure); None when one of them cannot
-    be read: then every CI file is a build input."""
-    return ci_closure(repo, BUILD_WORKFLOWS, gone)
+    be read: then every CI file is a build input. judged (main's copy
+    judges): what they run (runs_closure), not what a comment names (see
+    above)."""
+    if not judged:
+        return ci_closure(repo, BUILD_WORKFLOWS, gone)
+    if not all((repo / ".github" / "workflows" / w).is_file() for w in BUILD_WORKFLOWS):
+        return None
+    return runs_closure(repo, BUILD_WORKFLOWS, gone=gone)
 
 
 def builds_from(path: str, closure: Optional[frozenset], judged: bool = False) -> bool:
@@ -2148,8 +2177,9 @@ def builds_from(path: str, closure: Optional[frozenset], judged: bool = False) -
     NO_BINARY and for the workflows, actions and top-level script/ci files
     outside build_closure (build-and-test.yml, which calls the builds,
     DECIDERS and a file below a script/ci subdirectory count as build
-    files). judged (main's copy judges): DECIDERS do not, and
-    build-and-test.yml is binary_files' to judge by its jobs."""
+    files). judged (main's copy judges, closure build_closure's judged
+    walk, what the builds run): DECIDERS do not, and build-and-test.yml is
+    binary_files' to judge by its jobs."""
     if NO_BINARY.match(path) or (judged and DECIDERS.match(path)):
         return False
     if closure is None or path == BUILD_AND_TEST or DECIDERS.match(path):
@@ -2165,11 +2195,12 @@ def builds_from(path: str, closure: Optional[frozenset], judged: bool = False) -
 
 def binary_files(files: list[str], repo: Path = REPO_ROOT, judged: bool = False, git=None) -> list[str]:
     """The changed files a product package is built from (builds_from);
-    judged, build-and-test.yml only when bat_build_change(git) says a job
-    that builds one changed."""
+    judged, the CI by what the builds run (build_closure), and
+    build-and-test.yml only when bat_build_change(git) says a job that
+    builds one changed."""
     gone = frozenset(f.rsplit("/", 1)[1] for f in files
                      if f.startswith(".github/script/ci/") and f.count("/") == 3 and not (repo / f).exists())
-    closure = build_closure(repo, gone)
+    closure = build_closure(repo, gone, judged)
     builds = bat_build_change(git) is not None if judged and BUILD_AND_TEST in files else None
     return [f for f in files if (builds if judged and f == BUILD_AND_TEST else builds_from(f, closure, judged))]
 
@@ -2187,8 +2218,9 @@ def add_binary(d: "Decision", files: list[str], repo: Optional[Path] = None, jud
     if d.binary:
         d.reasons.append(f"{d.binary[0]}: a product package is built from it -> the run builds its own")
     else:
-        d.reasons.append("no changed file is a build input (NO_BINARY, CI outside build_closure, "
-                         "a model_info.json change no download reads"
+        d.reasons.append("no changed file is a build input (NO_BINARY, "
+                         + ("CI no build runs" if judged else "CI outside build_closure")
+                         + ", a model_info.json change no download reads"
                          + (", the code that decides the reuse, judged by main's copy" if judged else "")
                          + "): a pull request may test main's packages")
 
@@ -2226,17 +2258,19 @@ def code_text(text: str, yaml: bool) -> str:
     return "\n".join(out)
 
 
-def runs_closure(repo: Path, starts: tuple, texts: tuple = ()) -> frozenset:
+def runs_closure(repo: Path, starts: tuple, texts: tuple = (), gone: frozenset = frozenset()) -> frozenset:
     """The CI files that run from the workflows starts names (under
     .github/workflows) and from texts (workflow lines): the workflows and
     actions they call through uses:, transitively, every file of such an
     action, and the script/ci files any of those runs or reads by its path
-    in a line that can run something (code_text), or a script imports.
-    Unlike ci_closure, a file name a comment, a description or a docstring
-    mentions does not count: only what runs."""
+    in a line that can run something (code_text), or a script imports
+    (gone: the changed script/ci file names the checkout lacks, which an
+    import still reaches, as in ci_closure). Unlike ci_closure, a file name
+    a comment, a description or a docstring mentions does not count: only
+    what runs."""
     gh = repo / ".github"
     ci = gh / "script" / "ci"
-    names = {p.name for p in ci.iterdir() if p.is_file()} if ci.is_dir() else set()
+    names = ({p.name for p in ci.iterdir() if p.is_file()} if ci.is_dir() else set()) | set(gone)
     out: set = set()
     todo = [gh / "workflows" / s for s in starts]
 
@@ -2307,7 +2341,8 @@ def in_ci_closure(path: str, closure: frozenset) -> bool:
 # build_and_test_closure, the bench CI or an inert model_info.json change)
 # is:
 #   - CI no product build or NPU test job runs (npu_runs_closure, which
-#     counts what runs, not what a comment names, unlike the closures above);
+#     counts what runs, not what a comment names, as the judged
+#     build_closure does and build_and_test_closure does not);
 #   - build-and-test.yml with its package builds and NPU test jobs unchanged
 #     (bat_build_change, bat_npu_change);
 #   - the kernel build image (DEVKIT_ONLY), or another NO_BINARY file no NPU
@@ -5631,7 +5666,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--build-judge", action="store_true",
                         help="This copy is main's, judging a pull request's build (Build and Test's \"Judge the "
                              "build from main's copy\"): the code that decides the reuse (DECIDERS) is no build "
-                             "input, and build-and-test.yml one only when a job that builds a package changed.")
+                             "input, nor the CI no build runs (one only a comment names), and build-and-test.yml "
+                             "one only when a job that builds a package changed.")
     parser.add_argument("--npu-judge", action="store_true",
                         help="This copy is main's, judging whether a pull request runs its NPU test jobs (Build "
                              "and Test's \"Judge the NPU tests from main's copy\"): prints npu (add_npu), with "
