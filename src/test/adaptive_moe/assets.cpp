@@ -6,7 +6,9 @@
 #ifdef _WIN32
 #include "AutoModel/local_model_oga.hpp"
 #include "models/qwen4/adaptive/package_files.hpp"
+#include "models/qwen4/adaptive/direct_reads.hpp"
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #endif
@@ -186,6 +188,70 @@ void warm_reentry() {
     RequireContains(RequireThrows<std::runtime_error>([&] { held.check_current(f.path); }), "genai_config.json");
     RequireContains(RequireThrows<std::runtime_error>([&] { PackageFiles bad(f.path, pins); }), "genai_config.json");
 }
+
+void direct() {
+    Fixture f;
+    auto expected = pins;
+    expected[0] = {65537, "a6581bdd597005a7b3f9ff114ec0d69ce176b1f0500472fc92b9562d9a1299a9"};
+    expected[1] = {8192, "2d2c27876d60c37a05a0cf80efee59a0f14cb9e715ef671afe12957ac82f2b22"};
+    std::string bytes(65537, 'A');
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>('A' + i / 4096);
+    f.put(kAssetNames[0], bytes);
+    f.put(kAssetNames[1], std::string(8192, 'p'));
+    f.put("adaptive_moe.json", manifest(expected).dump());
+    auto held = std::make_shared<PackageFiles>(f.path, expected);
+    std::weak_ptr<const PackageFiles> lifetime = held;
+    for (const DWORD limit : std::array<DWORD, 2>{0, INFINITE}) {
+        RequireThrows<std::invalid_argument>([&] { ReadQueue<DirectReads> bad(held, limit, 1000u); });
+        RequireThrows<std::invalid_argument>([&] { ReadQueue<DirectReads> bad(held, 5000u, limit); });
+    }
+    {
+        ReadQueue<DirectReads> queue(held, 5000u, 1000u);
+        held.reset();
+        TEST_REQUIRE(!lifetime.expired());
+        const std::array<ReadRange, 4> ranges{{
+            {61440, 4096, {}}, {0, 8192, {}}, {49152, 12288, {}}, {4096, 4096, {}}}};
+        int delivered = 0;
+        const auto check = [&](const ReadRange& range, std::span<const std::byte> data) {
+            TEST_REQUIRE(data.size() == range.bytes);
+            TEST_REQUIRE(reinterpret_cast<uintptr_t>(data.data()) % 4096 == 0);
+            TEST_REQUIRE(std::memcmp(bytes.data() + range.offset, data.data(), data.size()) == 0);
+            ++delivered;
+            return Drain::Complete;
+        };
+        auto bad = ranges;
+        bad.back() = {65536, 4096, {}};
+        RequireThrows<std::invalid_argument>([&] { queue.read(0, bad, Condition::Normal, {}, check); });
+        TEST_REQUIRE(delivered == 0 && queue.submitted_bytes() == 0);
+        TEST_REQUIRE(queue.read(0, ranges, Condition::Normal, {}, check) == Drain::Complete);
+        TEST_REQUIRE(delivered == 4 && queue.submitted_bytes() == 28672);
+        TEST_REQUIRE(queue.read(1, std::span(ranges).subspan(1, 1), Condition::Normal, {},
+            [](const auto&, auto data) {
+                TEST_REQUIRE(std::ranges::all_of(data, [](auto b) { return b == std::byte{'p'}; }));
+                return Drain::Complete;
+            }) == Drain::Complete);
+        std::array<std::byte, 1152> packed;
+        packed.fill(std::byte{255});
+        const auto ple = Iq4Window::ple({57, 54, 0, 57});
+        TEST_REQUIRE(read_window(queue, ple, packed, Condition::Normal, {}) == Drain::Complete);
+        TEST_REQUIRE(queue.submitted_bytes() == 8192);
+        for (size_t i = 0; i < packed.size(); ++i)
+            TEST_REQUIRE(packed[i] == (i < 3 * 72 ? std::byte{'p'} : std::byte{}));
+
+        // Stop with one more submission outstanding, even on a fast local disk
+        // where CancelIoEx can race a successful completion.
+        std::stop_source stop;
+        TEST_REQUIRE(queue.read(0, ranges, Condition::Normal, stop.get_token(),
+            [&](const auto& range, auto data) {
+                stop.request_stop();
+                return check(range, data);
+            }) == Drain::Cancelled);
+        TEST_REQUIRE(delivered == 5 && queue.submitted_bytes() == 12288);
+        TEST_REQUIRE(queue.read(0, ranges, Condition::Pressure, {}, check) == Drain::Complete);
+        TEST_REQUIRE(delivered == 9);
+    }
+    TEST_REQUIRE(lifetime.expired());
+}
 #endif
 } // namespace
 
@@ -196,5 +262,6 @@ int main() {
     RunTest(generation, "held Windows files: warm identity, denied writes/renames and corrupt final byte");
     RunTest(fail_closed, "cancel, oversized manifest, missing asset and non-file leave no active generation");
     RunTest(warm_reentry, "refuse a replaced template or a new conflicting marker on warm re-entry");
+    RunTest(direct, "held synthetic shards: direct overlapped reads, EOF guard, stop, drain and reuse");
 #endif
 }

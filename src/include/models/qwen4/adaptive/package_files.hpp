@@ -20,6 +20,7 @@ namespace flm::qwen4::adaptive {
 /// Single owner. Hold the marker and all six files through the last drain.
 /// Metadata reopens check the requested names, never supply execution data.
 class PackageFiles {
+    friend class DirectReads;
     using Path = std::filesystem::path;
     struct Close {
         void operator()(HANDLE h) const noexcept { CloseHandle(h); }
@@ -36,8 +37,11 @@ class PackageFiles {
 
         void open(const Path& path, DWORD access) {
             file_access::ObserveOpen(path);
-            const HANDLE h = CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr,
-                                         OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            adopt(CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        }
+
+        void adopt(HANDLE h) {
             if (h == INVALID_HANDLE_VALUE)
                 throw std::system_error(static_cast<int>(GetLastError()), std::system_category(),
                                         "cannot pin Qwen4 package file");
