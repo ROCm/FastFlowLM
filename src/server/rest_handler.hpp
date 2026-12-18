@@ -164,19 +164,13 @@ public:
                                       bool auto_routed = false,
                                       bool preflighted = false,
                                       const std::string& preflight_effort_param = "",
-                                      const std::string& routed_rule = "",
-                                      std::function<void(const std::string&)> set_route_header = nullptr,
-                                      bool batched = false,
-                                      const std::string& warning_header = "",
-                                      std::function<void(const std::string&)> set_warning_header = nullptr);
+                                      std::function<void()> on_before_begin = nullptr,
+                                      bool batched = false);
     void handle_anthropic_messages(const json& request, std::function<void(const json&)> send_response,
                                    StreamResponseCallback send_streaming_response,
                                    std::shared_ptr<CancellationToken> cancellation_token,
                                    bool auto_routed = false,
-                                   const std::string& routed_rule = "",
-                                   std::function<void(const std::string&)> set_route_header = nullptr,
-                                   const std::string& warning_header = "",
-                                   std::function<void(const std::string&)> set_warning_header = nullptr,
+                                   std::function<void()> on_before_begin = nullptr,
                                    bool wire_stream = false,
                                    bool show_local_thinking = true,
                                    int thinking_budget = 0);
@@ -184,10 +178,7 @@ public:
                                 StreamResponseCallback send_streaming_response,
                                 std::shared_ptr<CancellationToken> cancellation_token,
                                 bool auto_routed = false,
-                                const std::string& routed_rule = "",
-                                std::function<void(const std::string&)> set_route_header = nullptr,
-                                const std::string& warning_header = "",
-                                std::function<void(const std::string&)> set_warning_header = nullptr);
+                                std::function<void()> on_before_begin = nullptr);
     void handle_openai_audio_transcriptions(const json& request,
                                       std::function<void(const json&)> send_response,
                                       StreamResponseCallback send_streaming_response,
@@ -259,8 +250,8 @@ private:
                              bool promote_default = true);
     std::string current_chat_tag() const;
     void evict_chat(std::size_t index);
-    std::optional<json> generation_model_error(const std::string& model_tag);
-    std::optional<json> chat_model_error(const std::string& model_tag);
+    std::optional<json> generation_model_error(const std::string& model_tag, bool supports_auto_hint = false);
+    std::optional<json> chat_model_error(const std::string& model_tag, bool supports_auto_hint = true);
     nlohmann::json build_auto_model_inventory_row();
     void collect_device_state(flm::route::DeviceState& device_state);
     void collect_route_snapshot(const std::string& request_backend,

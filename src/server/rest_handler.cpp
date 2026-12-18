@@ -129,11 +129,6 @@ chat_error prefill_failed_error(const chat_meta_info_t& meta_info) {
 
 /// \brief A model name the catalog does not have: a 404, as OpenAI's
 chat_error unknown_model_error(const std::string& model) {
-    if (model == "auto") {
-        return {404, "invalid_request_error",
-                "The model 'auto' does not exist. Start the server with `flm serve auto` or `flm serve --auto-model` to enable automatic routing.",
-                "model", std::nullopt};
-    }
     return {404, "invalid_request_error", "The model '" + model + "' does not exist. Please check with `flm list`.",
             "model", std::nullopt};
 }
@@ -1149,8 +1144,13 @@ RestHandler::ChatModel* RestHandler::ensure_model_loaded(const std::string& mode
 
 // Validate selection before loading can release the current engine. A known
 // embedding tag is a wrong-kind request (400), not an unknown model (404).
-std::optional<json> RestHandler::generation_model_error(const std::string& model_tag) {
+std::optional<json> RestHandler::generation_model_error(const std::string& model_tag, bool supports_auto_hint) {
     if (model_tag == "model-faker") return std::nullopt;
+    if (supports_auto_hint && !auto_model_enabled && model_tag == "auto") {
+        return json{{"error", {{"message", "The model 'auto' does not exist. Start the server with `flm serve auto` or `flm serve --auto-model` to enable automatic routing."},
+                               {"type", "invalid_request_error"},
+                               {"param", "model"}, {"code", 404}}}};
+    }
     const auto tag = supported_models.rectify_model_tag(model_tag);
 #ifdef FLM_NO_AUDIO
     if (supported_models.is_audio_model_left_out(tag)) {
@@ -1180,9 +1180,9 @@ std::optional<json> RestHandler::generation_model_error(const std::string& model
 
 // Q3: Reject known non-chat models (!caps.completion) at the Chat Completions and named /v1/route boundary
 // before loading, eviction, or SSE, while leaving shared r2t2 transcription loading intact.
-std::optional<json> RestHandler::chat_model_error(const std::string& model_tag) {
+std::optional<json> RestHandler::chat_model_error(const std::string& model_tag, bool supports_auto_hint) {
     if (model_tag == "model-faker") return std::nullopt;
-    if (auto err = generation_model_error(model_tag)) return err;
+    if (auto err = generation_model_error(model_tag, supports_auto_hint)) return err;
     const auto tag = supported_models.rectify_model_tag(model_tag);
     const auto info = supported_models.get_model_info(tag).second;
     const auto caps = model_list::capabilities_of(info, ctx_length);
@@ -1886,6 +1886,10 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         std::string provider;
         bool is_default = false;
         long long effective_context_length = 0;
+        bool has_live_engine = false;
+        bool supports_continue_final = true;
+        bool supports_logprobs = true;
+        bool supports_manual_thinking_budget = false;
         std::shared_ptr<DiagnosticFrontend> diagnostic;
     };
     std::vector<ResidentSnap> residents;
@@ -1894,9 +1898,14 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
         for (std::size_t i = 0; i < chat_models.size(); ++i) {
             const auto& rec = chat_models[i];
             if (!rec) continue;
-            const long long engine_max = rec->engine ? static_cast<long long>(rec->engine->get_max_length()) : 0;
+            const bool live = static_cast<bool>(rec->engine);
+            const long long engine_max = live ? static_cast<long long>(rec->engine->get_max_length()) : 0;
             residents.push_back({rec->tag, rec->selection.backend, rec->selection.provider,
-                                 i == last_chat, engine_max, rec->diagnostic});
+                                 i == last_chat, engine_max, live,
+                                 live ? (!rec->engine->single_turn && rec->engine->supports_continue_final_message()) : true,
+                                 live ? rec->engine->supports_logprobs() : true,
+                                 live ? rec->engine->supports_manual_thinking_budget() : false,
+                                 rec->diagnostic});
         }
     }
 
@@ -1916,7 +1925,19 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
     for (const auto& raw_tag : candidate_tags) {
         const auto [canon, info] = supported_models.get_model_info(raw_tag);
         const auto caps = model_list::capabilities_of(info, ctx_length);
-        if (!caps.completion) continue;
+        if (!caps.completion) {
+            if (excluded_tags_out && auto_model_allowlist.empty()) {
+                bool non_chat_ready = false;
+                try {
+                    non_chat_ready = downloader.is_model_downloaded(canon, /*sub_process_mode=*/true, /*fast_check=*/true) ==
+                                     ModelDownloader::ModelStatus::Ready;
+                } catch (const std::exception&) {
+                    non_chat_ready = false;
+                }
+                if (non_chat_ready) excluded_tags_out->push_back(canon);
+            }
+            continue;
+        }
 
         bool ready = false;
         try {
@@ -1957,7 +1978,7 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
             c.thinking && family == "qwen3" && sel.backend == flm::backend::kFlmBackendId;
         c.supports_continue_final =
             (sel.provider == flm::backend::kBuiltinProviderId)
-                ? (!c.single_turn && family != "gpt-oss")
+                ? (!c.single_turn && family != "gpt-oss" && family != "hunyuan")
                 : !c.single_turn;
         c.supports_logprobs = true;
         c.context_length = caps.context_length;
@@ -1973,15 +1994,13 @@ void RestHandler::collect_route_snapshot(const std::string& request_backend,
                 c.warm = true;
                 if (r.is_default) c.is_default = true;
                 if (r.effective_context_length > 0) c.context_length = r.effective_context_length;
+                if (r.has_live_engine) {
+                    c.supports_continue_final = r.supports_continue_final;
+                    c.supports_logprobs = r.supports_logprobs;
+                    c.supports_manual_thinking_budget = r.supports_manual_thinking_budget;
+                }
                 if (!matched_diag) matched_diag = r.diagnostic;
             }
-        }
-        if (matched_diag && matched_diag->renderer) {
-            std::lock_guard lock(matched_diag->mutex);
-            c.supports_continue_final = !matched_diag->renderer->single_turn &&
-                                        matched_diag->renderer->supports_continue_final_message();
-            c.supports_logprobs = matched_diag->renderer->supports_logprobs();
-            c.supports_manual_thinking_budget = matched_diag->renderer->supports_manual_thinking_budget();
         }
         candidates.push_back(std::move(c));
         if (diagnostics_out) diagnostics_out->push_back(std::move(matched_diag));
@@ -2936,6 +2955,18 @@ bool RestHandler::prepare_auto_request(
         const bool show_thinking = converted.show_local_thinking;
         const int requested_budget = converted.thinking_budget;
 
+        if (!has_value(converted.chat, "messages") || !converted.chat.at("messages").is_array() ||
+            converted.chat.at("messages").empty()) {
+            done(openai_error_json({400, "invalid_request_error", "'messages' is required and must be a non-empty array",
+                                    "messages", std::nullopt}), false);
+            return false;
+        }
+        json media_check = converted.chat.at("messages");
+        if (auto media_err = validate_chat_media(media_check, /*use_source_paths=*/true)) {
+            done(openai_error_json(*media_err), false);
+            return false;
+        }
+
         json effective_tools = value_or(converted.chat, "tools", json::array());
         if (!effective_tools.is_array()) effective_tools = json::array();
         chat_constraint_request constraint;
@@ -2956,19 +2987,12 @@ bool RestHandler::prepare_auto_request(
                     done(std::move(outcome.error_json), is_async);
                     return;
                 }
-                bool budget_degraded = false;
-                for (const auto& w : outcome.result.warnings) {
-                    if (w.rfind("thinking_budget_ignored:", 0) == 0) {
-                        budget_degraded = true;
-                        break;
-                    }
-                }
                 state.auto_routed = true;
                 state.routed_rule = outcome.result.rule;
                 state.warning_header = format_warnings(outcome.result.warnings);
                 state.wire_stream = client_stream;
                 state.show_local_thinking = show_thinking;
-                state.thinking_budget = budget_degraded ? 0 : requested_budget;
+                state.thinking_budget = outcome.result.thinking_budget_degraded ? 0 : requested_budget;
                 (*converted_sp)["model"] = outcome.result.model;
                 (*converted_sp)["stream"] = true;  // capture block order in JSON as well as SSE
                 state.body = std::move(*converted_sp);
@@ -2990,6 +3014,23 @@ bool RestHandler::prepare_auto_request(
             done(openai_error_json({400, "invalid_request_error", e.what(), e.param, std::nullopt}), false);
             return false;
         }
+        // Preserve the client's actual wire stream setting for routing signals (to_chat_request sets stream=true internally).
+        const bool client_stream = state.body.contains("stream") && state.body["stream"].is_boolean() &&
+                                   state.body["stream"].get<bool>();
+        converted_chat["stream"] = client_stream;
+
+        if (!has_value(converted_chat, "messages") || !converted_chat.at("messages").is_array() ||
+            converted_chat.at("messages").empty()) {
+            done(openai_error_json({400, "invalid_request_error", "'messages' is required and must be a non-empty array",
+                                    "messages", std::nullopt}), false);
+            return false;
+        }
+        json media_check = converted_chat.at("messages");
+        if (auto media_err = validate_chat_media(media_check, /*use_source_paths=*/true)) {
+            done(openai_error_json(*media_err), false);
+            return false;
+        }
+
         json effective_tools = value_or(converted_chat, "tools", json::array());
         if (!effective_tools.is_array()) effective_tools = json::array();
         chat_constraint_request constraint;
@@ -3274,11 +3315,8 @@ void RestHandler::handle_openai_chat_completion(json request,
                                                std::shared_ptr<CancellationToken> cancellation_token, Target target,
                                                bool auto_routed, bool preflighted,
                                                const std::string& preflight_effort_param,
-                                               const std::string& routed_rule,
-                                               std::function<void(const std::string&)> set_route_header,
-                                               bool batched,
-                                               const std::string& warning_header,
-                                               std::function<void(const std::string&)> set_warning_header) {
+                                               std::function<void()> on_before_begin,
+                                               bool batched) {
     openai_chat_sink sink(send_response, send_streaming_response, stream_include_usage(request));
     std::string effort_param = preflight_effort_param.empty() ? std::string("reasoning_effort") : preflight_effort_param;
     const bool batch = has_value(request, "batch_messages");
@@ -3319,14 +3357,6 @@ void RestHandler::handle_openai_chat_completion(json request,
         return;
     }
 
-    std::function<void()> on_before_begin;
-    if (auto_routed && ((!routed_rule.empty() && set_route_header) || (!warning_header.empty() && set_warning_header))) {
-        on_before_begin = [route_cb = std::move(set_route_header), rule = routed_rule,
-                           warn_cb = std::move(set_warning_header), warn = warning_header] {
-            if (route_cb && !rule.empty()) route_cb(rule);
-            if (warn_cb && !warn.empty()) warn_cb(warn);
-        };
-    }
     if (batch) {
         run_chat_batch(request, send_response, cancellation_token, effort_param);
         return;
@@ -3474,20 +3504,9 @@ json RestHandler::prompt_diagnostic(std::string_view path, const json& request) 
 
 void RestHandler::handle_anthropic_messages(const json& request, std::function<void(const json&)> send,
                                             StreamResponseCallback stream, std::shared_ptr<CancellationToken> cancel,
-                                            bool auto_routed, const std::string& routed_rule,
-                                            std::function<void(const std::string&)> set_route_header,
-                                            const std::string& warning_header,
-                                            std::function<void(const std::string&)> set_warning_header,
+                                            bool auto_routed, std::function<void()> on_before_begin,
                                             bool wire_stream, bool show_local_thinking, int thinking_budget) {
     try {
-        std::function<void()> on_before_begin;
-        if (auto_routed && ((!routed_rule.empty() && set_route_header) || (!warning_header.empty() && set_warning_header))) {
-            on_before_begin = [route_cb = std::move(set_route_header), rule = routed_rule,
-                               warn_cb = std::move(set_warning_header), warn = warning_header] {
-                if (route_cb && !rule.empty()) route_cb(rule);
-                if (warn_cb && !warn.empty()) warn_cb(warn);
-            };
-        }
         if (auto_routed) {
             flm::anthropic::sink sink(send, std::move(stream), wire_stream, show_local_thinking);
             run_chat_turn(request, sink, std::move(cancel), /*discard_failed_stream_tail=*/true,
@@ -3520,20 +3539,9 @@ void RestHandler::handle_openai_responses(const json& request,
                                          std::function<void(const json&)> send_response,
                                          StreamResponseCallback send_streaming_response,
                                          std::shared_ptr<CancellationToken> cancellation_token,
-                                         bool auto_routed, const std::string& routed_rule,
-                                         std::function<void(const std::string&)> set_route_header,
-                                         const std::string& warning_header,
-                                         std::function<void(const std::string&)> set_warning_header) {
+                                         bool auto_routed, std::function<void()> on_before_begin) {
     flm::responses::sink sink(request, std::move(send_response), std::move(send_streaming_response));
     try {
-        std::function<void()> on_before_begin;
-        if (auto_routed && ((!routed_rule.empty() && set_route_header) || (!warning_header.empty() && set_warning_header))) {
-            on_before_begin = [route_cb = std::move(set_route_header), rule = routed_rule,
-                               warn_cb = std::move(set_warning_header), warn = warning_header] {
-                if (route_cb && !rule.empty()) route_cb(rule);
-                if (warn_cb && !warn.empty()) warn_cb(warn);
-            };
-        }
         run_chat_turn(flm::responses::to_chat_request(request), sink, cancellation_token,
                       /*discard_failed_stream_tail=*/false, "reasoning_effort", 0, true, Target::exclusive,
                       /*allow_pull=*/!auto_routed, /*report_canonical_tag=*/auto_routed, on_before_begin);
@@ -3592,7 +3600,7 @@ void RestHandler::run_chat_turn(const json& request, chat_sink& protocol_sink,
             bad_request(request_error);
             return;
         }
-        if (auto error = generation_model_error(model)) {
+        if (auto error = generation_model_error(model, /*supports_auto_hint=*/true)) {
             const auto& body = error->at("error");
             sink.on_error({body.at("code").get<int>(), body.at("type").get<std::string>(),
                            body.at("message").get<std::string>(), body.value("param", std::string()),
@@ -4411,7 +4419,7 @@ void RestHandler::run_chat_batch(const json& request, std::function<void(const j
         const std::string request_backend = value_or(request, "backend", std::string());
         const auto budget = output_budget(request);
         const int length_limit = budget.value_or(4096);
-        if (auto error = generation_model_error(model)) {
+        if (auto error = generation_model_error(model, /*supports_auto_hint=*/true)) {
             const auto& body = error->at("error");
             fail({body.at("code").get<int>(), body.at("type").get<std::string>(),
                   body.at("message").get<std::string>(), body.value("param", std::string()), std::nullopt});
@@ -4829,7 +4837,7 @@ void RestHandler::handle_openai_completion(const json& request,
         const std::string request_backend = value_or(request, "backend", std::string());
         bool stream = value_or(request, "stream", false);
         // direct return if model not supported
-        if (auto error = chat_model_error(model)) {
+        if (auto error = chat_model_error(model, /*supports_auto_hint=*/false)) {
             send_response(*error);
             return;
         }

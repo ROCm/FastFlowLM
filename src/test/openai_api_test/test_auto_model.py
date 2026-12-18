@@ -6,7 +6,7 @@ Explicit environment declarations (so misconfigured runs fail instead of silentl
   FLM_TEST_AUTO_D3=1|0          When AUTO_MODEL=on, whether a d3 decision sidecar is loaded.
   FLM_TEST_AUTO_DUAL=1          When AUTO_MODEL=on, dual-device (NPU + GPU) busy-bypass checks.
   FLM_TEST_AUTO_EMPTY=1         When AUTO_MODEL=on, empty installed candidate pool check.
-  FLM_TEST_AUTO_DISJOINT=1      When AUTO_MODEL=on, disjoint-capability 404 check.
+  FLM_TEST_AUTO_DISJOINT=1      When AUTO_MODEL=on, disjoint-capability 400 check.
   FLM_TEST_NO_ENGINE=1          Skip cases that generate tokens on hardware.
   FLM_TEST_AIE2P=1|0           Require the corresponding non-chat catalog fixtures (otherwise infer from r2t2).
 
@@ -1181,8 +1181,9 @@ def wp75_protocol_parity_and_novice_warnings(api: Api) -> None:
     })
     expect(st_zh == 200, f"/v1/route CJK failed: {st_zh} {body_zh}")
     expect(isinstance(body_zh.get("warnings"), list), f"/v1/route missing warnings array: {body_zh}")
-    expect(body_zh["signals"]["estimated_prompt_tokens"] >= 4500,
-           f"CJK cold estimate still undercounting: {body_zh['signals']}")
+    if not body_zh["signals"].get("prompt_tokens_exact"):
+        expect(body_zh["signals"]["estimated_prompt_tokens"] >= 4500,
+               f"CJK cold estimate still undercounting: {body_zh['signals']}")
 
     # 2. Anthropic /v1/messages non-stream + stream with model="auto".
     st_m, hdr_m, raw_m = raw_request(
@@ -1232,12 +1233,35 @@ def wp75_protocol_parity_and_novice_warnings(api: Api) -> None:
     expect(st_tb == 200 and body_tb.get("model") and body_tb["model"] != "auto",
            f"/v1/messages thinking.budget_tokens auto failed: {st_tb} {body_tb}")
     chosen_tb = body_tb["model"]
-    if not chosen_tb.startswith("qwen3:"):
+    if chosen_tb.startswith("qwen3:"):
+        expect(not hdr_tb.get("x-flm-warning"),
+               f"unexpected warning on Qwen3 NPU model {chosen_tb}: {dict(hdr_tb.items())}")
+    else:
         warn = hdr_tb.get("x-flm-warning") or ""
         expect(warn.startswith("thinking_budget_ignored:"),
                f"expected thinking_budget_ignored warning on {chosen_tb}, got {warn!r}")
         expect("x-flm-warning" in (hdr_tb.get("Access-Control-Expose-Headers") or ""),
                f"x-flm-warning not exposed in CORS: {dict(hdr_tb.items())}")
+
+    # 4b. Pre-routing validation on /v1/messages and /v1/responses returns native 400 before pool checks.
+    st_m_bad_img, _, raw_m_bad_img = raw_request(
+        api, "POST", "/v1/messages",
+        json.dumps({"model": "auto", "max_tokens": 16,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": ""}}
+                    ]}]}).encode(),
+    )
+    body_m_bad_img = json.loads(raw_m_bad_img)
+    expect(st_m_bad_img == 400 and body_m_bad_img.get("type") == "error",
+           f"/v1/messages empty image data should be Anthropic 400: {st_m_bad_img} {body_m_bad_img}")
+
+    st_r_empty, _, raw_r_empty = raw_request(
+        api, "POST", "/v1/responses",
+        json.dumps({"model": "auto", "input": [{"type": "reasoning", "summary": []}]}).encode(),
+    )
+    body_r_empty = json.loads(raw_r_empty)
+    expect(st_r_empty == 400 and "error" in body_r_empty,
+           f"/v1/responses empty converted messages should be 400: {st_r_empty} {body_r_empty}")
 
     # 5. OpenAI /v1/responses non-stream + stream + invalid stream type with model="auto".
     st_r, hdr_r, raw_r = raw_request(

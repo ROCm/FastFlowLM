@@ -231,6 +231,7 @@ struct RouteResult {
     std::vector<CandidateEvaluation> evaluations;
     std::string error_message;
     int error_status = 404;  ///< 400 when >=1 usable chat model exists but cannot satisfy hard requirements; 404 when 0 usable models exist
+    bool thinking_budget_degraded = false;  ///< true when manual thinking.budget_tokens fell back to budget=0
 };
 
 struct AutoCapabilities {

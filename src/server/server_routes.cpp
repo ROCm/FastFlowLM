@@ -314,63 +314,47 @@ std::unique_ptr<WebServer> create_lm_server(model_list& models, ModelDownloader&
             });
     }
 
+    auto make_route_headers = [](const std::shared_ptr<HttpSession>& session) -> std::function<void()> {
+        if (!session || !session->chat_request.auto_routed) return nullptr;
+        const std::string rule = session->chat_request.routed_rule;
+        const std::string warn = session->chat_request.warning_header;
+        if (rule.empty() && warn.empty()) return nullptr;
+        return [session, rule, warn] {
+            if (!rule.empty()) session->set_route_header(rule);
+            if (!warn.empty()) session->set_warning_header(warn);
+        };
+    };
+
     server->register_handler("POST", "/v1/chat/completions",
-        [rest_handler](const http::request<http::string_body>& req,
+        [rest_handler, make_route_headers](const http::request<http::string_body>& req,
                       std::function<void(const json&)> send_response,
                       std::function<void(const json&, bool)> send_streaming_response,
                       std::shared_ptr<HttpSession> session,
                       std::shared_ptr<CancellationToken> cancellation_token) {
             auto& chat = session->chat_request;
-            std::function<void(const std::string&)> set_route_header;
-            std::function<void(const std::string&)> set_warning_header;
-            if (chat.auto_routed && session) {
-                set_route_header = [session](const std::string& rule) { session->set_route_header(rule); };
-                if (!chat.warning_header.empty()) {
-                    set_warning_header = [session](const std::string& w) { session->set_warning_header(w); };
-                }
-            }
             rest_handler->handle_openai_chat_completion(take_request_body(req, session), send_response, send_streaming_response,
                                                        cancellation_token, chat.target, chat.auto_routed,
-                                                       chat.preflighted, chat.effort_param, chat.routed_rule,
-                                                       std::move(set_route_header), chat.batched,
-                                                       chat.warning_header, std::move(set_warning_header));
+                                                       chat.preflighted, chat.effort_param,
+                                                       make_route_headers(session), chat.batched);
         });
 
     server->register_handler("POST", "/v1/messages",
-        [rest_handler](const http::request<http::string_body>& req, auto send, auto stream,
+        [rest_handler, make_route_headers](const http::request<http::string_body>& req, auto send, auto stream,
                        std::shared_ptr<HttpSession> session, auto cancel) {
             auto& chat = session->chat_request;
-            std::function<void(const std::string&)> set_route_header;
-            std::function<void(const std::string&)> set_warning_header;
-            if (chat.auto_routed && session) {
-                set_route_header = [session](const std::string& rule) { session->set_route_header(rule); };
-                if (!chat.warning_header.empty()) {
-                    set_warning_header = [session](const std::string& w) { session->set_warning_header(w); };
-                }
-            }
             rest_handler->handle_anthropic_messages(take_request_body(req, session), std::move(send),
                                                     std::move(stream), std::move(cancel),
-                                                    chat.auto_routed, chat.routed_rule, std::move(set_route_header),
-                                                    chat.warning_header, std::move(set_warning_header),
+                                                    chat.auto_routed, make_route_headers(session),
                                                     chat.wire_stream, chat.show_local_thinking, chat.thinking_budget);
         });
 
     server->register_handler("POST", "/v1/responses",
-        [rest_handler](const http::request<http::string_body>& req, auto send_response,
+        [rest_handler, make_route_headers](const http::request<http::string_body>& req, auto send_response,
                        auto send_streaming_response, std::shared_ptr<HttpSession> session, auto cancellation_token) {
             auto& chat = session->chat_request;
-            std::function<void(const std::string&)> set_route_header;
-            std::function<void(const std::string&)> set_warning_header;
-            if (chat.auto_routed && session) {
-                set_route_header = [session](const std::string& rule) { session->set_route_header(rule); };
-                if (!chat.warning_header.empty()) {
-                    set_warning_header = [session](const std::string& w) { session->set_warning_header(w); };
-                }
-            }
             rest_handler->handle_openai_responses(take_request_body(req, session), std::move(send_response),
                                                  std::move(send_streaming_response), std::move(cancellation_token),
-                                                 chat.auto_routed, chat.routed_rule, std::move(set_route_header),
-                                                 chat.warning_header, std::move(set_warning_header));
+                                                 chat.auto_routed, make_route_headers(session));
         });
 
     server->register_handler("POST", "/v1/audio/transcriptions",

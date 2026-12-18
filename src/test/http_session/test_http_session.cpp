@@ -1114,11 +1114,77 @@ void cancel_by_request_id() {
     server.stop();
 }
 
+// WP-75: POST /v1/messages and POST /v1/responses are Auto-routable via prepare_chat_ (and emit
+// x-flm-route / x-flm-warning on 200 with CORS exposure, reset on keep-alive reuse), while
+// keeping is_chat restricted to /v1/chat/completions.
+void messages_and_responses_auto_route_headers() {
+    WebServer server("127.0.0.1", 0, true);
+    server.set_io_threads(1);
+    server.set_chat_prepare([](WebServer::ChatRequestState& state, const std::shared_ptr<CancellationToken>&,
+                               std::function<void(std::optional<json>, bool)> done) {
+        if (state.body.is_object() && state.body.value("model", std::string()) == "auto") {
+            state.auto_routed = true;
+            state.routed_rule = "rules-only";
+            if (state.route_path == "/v1/messages") {
+                state.warning_header = "thinking_budget_ignored: test\r\nInjected: nope";
+            }
+            state.body["model"] = "qwen3.5:4b";
+        }
+        done(std::nullopt, false);
+        return false;
+    });
+    auto echo_route = [](const auto& req, auto reply, auto, auto session, auto) {
+        if (session->chat_request.auto_routed) {
+            session->set_route_header(session->chat_request.routed_rule);
+            if (!session->chat_request.warning_header.empty()) {
+                session->set_warning_header(session->chat_request.warning_header);
+            }
+        }
+        const json body = take_request_body(req, session);
+        reply(json{{"model", body.value("model", std::string())},
+                   {"route_path", session->chat_request.route_path}});
+    };
+    server.register_handler("POST", "/v1/messages", echo_route);
+    server.register_handler("POST", "/v1/responses", echo_route);
+    server.start();
+
+    net::io_context io;
+    auto peer = connect(io, server);
+    beast::flat_buffer buffer;
+
+    const std::string m_auto = json{{"model", "auto"}}.dump();
+    send(peer, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
+               "Content-Type: application/json\r\nContent-Length: " +
+               std::to_string(m_auto.size()) + "\r\n\r\n" + m_auto);
+    const auto m_reply = kept(peer, buffer, 200);
+    require(m_reply["x-flm-route"] == "rules-only", "/v1/messages missing x-flm-route");
+    require(m_reply["x-flm-warning"] == "thinking_budget_ignored: testInjected: nope",
+            "/v1/messages x-flm-warning was not sanitized");
+    require(std::string(m_reply["Access-Control-Expose-Headers"]).find("x-flm-warning") != std::string::npos,
+            "/v1/messages missing x-flm-warning in CORS expose");
+    require(json::parse(m_reply.body()).at("model") == "qwen3.5:4b", "/v1/messages did not rewrite model");
+
+    // Reuse the same socket for /v1/responses with model="auto" (no warning) -> must not leak warning!
+    const std::string r_auto = json{{"model", "auto"}}.dump();
+    send(peer, "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\n"
+               "Content-Type: application/json\r\nContent-Length: " +
+               std::to_string(r_auto.size()) + "\r\n\r\n" + r_auto);
+    const auto r_reply = kept(peer, buffer, 200);
+    require(r_reply["x-flm-route"] == "rules-only", "/v1/responses missing x-flm-route");
+    require(r_reply.count("x-flm-warning") == 0, "/v1/responses inherited stale x-flm-warning");
+    require(std::string(r_reply["Access-Control-Expose-Headers"]).find("x-flm-warning") == std::string::npos,
+            "/v1/responses leaked x-flm-warning in CORS expose");
+    require(json::parse(r_reply.body()).at("model") == "qwen3.5:4b", "/v1/responses did not rewrite model");
+    require(json::parse(r_reply.body()).at("model") == "qwen3.5:4b", "/v1/responses did not rewrite model");
+    server.stop();
+}
+
 int main() {
     int failures = 0;
     for (const auto& [name, test] : std::initializer_list<std::pair<const char*, void (*)()>>{
              {"reuse_one_socket", reuse_one_socket},
              {"body_parsed_once", body_parsed_once},
+             {"messages_and_responses_auto_route_headers", messages_and_responses_auto_route_headers},
              {"route_header_isolation", route_header_isolation},
              {"async_decision_does_not_block_control", async_decision_does_not_block_control},
              {"close_matrix", close_matrix},
