@@ -319,7 +319,9 @@ class AddNpu(unittest.TestCase):
                 d = self.judge(files)
                 self.assertTrue(d.run_tests)
                 self.assertIs(d.npu, False)
-                self.assertIn("runs no NPU test job; its merge queue entry runs them", d.reasons[-1])
+                self.assertIn("the pull request builds no package and runs no NPU test job (as main's copy judges "
+                              "it); its merge queue entry runs them unless main's copy judges it so there too",
+                              d.reasons[-1])
                 self.assertEqual(d.outputs()["npu"], "false")
 
     def test_what_the_packages_or_the_tests_take(self):
@@ -390,6 +392,156 @@ class AddNpu(unittest.TestCase):
             res = subprocess.run([sys.executable, "-I", str(judge / "changes.py"), "--repo", str(changes.REPO_ROOT),
                                   "--files", ".github/script/ci/reuse_main.py", "--event", "pull_request",
                                   "--npu-judge"],
+                                 cwd=tmp, capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("npu=false", res.stdout.splitlines())
+
+
+class QueueJudge(unittest.TestCase):
+    """npu as main's copy judges a merge queue entry (--queue-judge, add_npu
+    queue): CI no package build or NPU test job runs, as for a pull request,
+    and NPU test code its pull request's own run tested on the NPU build and
+    test nothing there; anything else keeps the pull request's selection.
+    A pull request keeps running its NPU tests for NPU test code."""
+
+    # CI that decides and reports, as AddNpu's, and the CI #1541 changed.
+    CI = ((".github/script/ci/changes.py",), (".github/script/ci/devkit_swap.py",),
+          (".github/actions/detect-changes/action.yml", ".github/script/ci/reuse_main.py"),
+          (".github/script/ci/hipep_machines.py", ".github/hipep-machines.json"),
+          (".github/workflows/devkit-engines.yml", ".github/script/ci/devkit_stage.py"),
+          (".github/script/ci/changes.py", ".github/script/ci/test_changes.py", "docs/index.md"))
+    # NPU test code no package is built from (NPU_TEST_FILES): the harness,
+    # a suite, the test assets, the API test scripts, alone or beside the CI
+    # unit tests (nothing for either judge), documentation and CI the judge
+    # skips; #1563 was the second.
+    TEST_CODE = ((".github/script/npu_test/harness.py",),
+                 (".github/script/npu_test/suites/chat.py", ".github/script/ci/test_chat_suite.py",
+                  ".github/script/npu_test/README.md"),
+                 (".github/script/npu_test/plan.py", ".github/script/ci/changes.py",
+                  ".github/script/ci/test_plan.py"),
+                 (".github/script/npu_test/suites/shutdown.py",),
+                 (".github/script/npu_test/assets/d3_goldens.jsonl",), ("src/test/d3_video/fixtures/anim.gif",),
+                 ("src/test/openai_api_test/test_errors.py", "src/test/openai_api_test/README.md"),
+                 ("src/test/openai_usage/test_usage_contract.py",))
+
+    def judge(self, files, event="merge_group", git=None) -> changes.Decision:
+        d = changes.decide(None if files is None else list(files), git,
+                           pull_request=event in ("pull_request", "merge_group"), judged=True)
+        d.pull_request, d.merge_group = event == "pull_request", event == "merge_group"
+        changes.add_npu(d, None if files is None else list(files), git, queue=event != "pull_request")
+        return d
+
+    def test_ci_only_builds_and_tests_nothing(self):
+        for files in self.CI:
+            with self.subTest(files=files):
+                d = self.judge(files)
+                self.assertTrue(d.run_tests)
+                self.assertIs(d.npu, False, d.reasons)
+                self.assertIn("neither the packages the NPU test jobs test nor how they test them", d.reasons[-1])
+                self.assertIn("-> the merge queue entry builds no package and runs no NPU test job (as main's copy "
+                              "judges it); the nightly tests main whole", d.reasons[-1])
+                self.assertEqual(d.outputs()["npu"], "false")
+
+    def test_npu_test_code_runs_on_the_pull_request_only(self):
+        for files in self.TEST_CODE:
+            with self.subTest(files=files):
+                entry = self.judge(files)
+                self.assertTrue(entry.run_tests)
+                self.assertIs(entry.npu, False, entry.reasons)
+                self.assertIn("NPU test code its pull request's run tested on the NPU (NPU_TEST_FILES, e.g. "
+                              f"{files[0]})", entry.reasons[-1])
+                self.assertIn("the merge queue entry builds no package and runs no NPU test job", entry.reasons[-1])
+                pull = self.judge(files, event="pull_request")
+                self.assertIs(pull.npu, True, pull.reasons)
+                self.assertIn(f"{files[0]}: the NPU test jobs run or read it (NPU_TEST_FILES) -> the pull request "
+                              "runs its product builds and NPU test jobs", pull.reasons[-1])
+        # Both kinds in one entry: the line counts each.
+        d = self.judge((".github/script/ci/changes.py", ".github/script/npu_test/harness.py",
+                        ".github/script/npu_test/run.py"))
+        self.assertIs(d.npu, False)
+        self.assertIn("3 changed file(s): 1 alters neither the packages the NPU test jobs test nor how they test "
+                      "them (e.g. .github/script/ci/changes.py); 2 are NPU test code", d.reasons[-1])
+
+    def test_anything_else_keeps_the_pull_requests_selection(self):
+        # Product code, the catalog, the prebuilt binaries, the dev kit, the
+        # builds, the npu-test and install-package actions, an MSI or .deb
+        # input: beside NPU test code, the entry runs as its pull request did.
+        for path, why in (("src/server/server.cpp", "a product package is built from it"),
+                          ("src/model_list.json", "a product package is built from it"),
+                          ("src/lib/xrt/qwen3_npu.dll", "a product package is built from it"),
+                          ("src/xclbins/Qwen3-0.6B-NPU2/attn.xclbin", "a product package is built from it"),
+                          ("flm-dev-kit/FLM_DLL/detail/qwen3_npu/qwen3_npu.cpp", "stages dev-kit files"),
+                          (".github/workflows/lin-build.yml", "models-from-source"),
+                          (".github/actions/npu-test/action.yml", "models-from-source"),
+                          (".github/actions/install-package/action.yml", "npu_runs_closure"),
+                          (".github/actions/devkit-stage-apply/action.yml", "npu_runs_closure"),
+                          (".github/script/ci/msi_smoke.py", "msi, deb"), ("debian/control", "msi, deb")):
+            with self.subTest(path=path):
+                d = self.judge([".github/script/npu_test/harness.py", path])
+                self.assertIs(d.npu, True)
+                self.assertIn(why, d.reasons[-1])
+                self.assertIn("-> the merge queue entry runs its product builds and NPU test jobs", d.reasons[-1])
+        # The changed files unknown, or none selected (documentation alone).
+        self.assertIn("the changed files are unknown", self.judge(None).reasons[-1])
+        d = self.judge(["docs/index.md"])
+        self.assertFalse(d.run_tests)
+        self.assertIs(d.npu, True)
+
+    def test_build_and_test(self):
+        # The NPU job wiring keeps the tests; changes and summary do not.
+        for old, new, npu in (("run: echo detect", "run: echo detect --fast", False),
+                              ("run: echo summary", "run: echo summary2", False),
+                              ("run: echo windows", "run: echo windows2", True),
+                              ("            .github/script\n", "            .github/script\n            src/test\n",
+                               True),
+                              ("variants: XRT-portable", "variants: XRT", True)):
+            with self.subTest(new=new):
+                d = self.judge([changes.BUILD_AND_TEST, ".github/script/npu_test/harness.py"],
+                               git=bat_git(NPU_BAT.replace(old, new)))
+                self.assertIs(d.npu, npu, d.reasons)
+        self.assertIs(self.judge([changes.BUILD_AND_TEST]).npu, True)
+
+    def test_each_judge_its_own_event(self):
+        # --npu-judge judges a pull request, --queue-judge its merge queue
+        # entry; either on the other event (or a push) runs the tests.
+        for event, queue in (("merge_group", False), ("pull_request", True), ("push", True), ("push", False)):
+            with self.subTest(event=event, queue=queue):
+                d = changes.decide([".github/script/ci/changes.py"], pull_request=event != "push", judged=True)
+                d.pull_request, d.merge_group = event == "pull_request", event == "merge_group"
+                changes.add_npu(d, [".github/script/ci/changes.py"], queue=queue)
+                self.assertIs(d.npu, True)
+                self.assertIn("not a merge queue entry" if queue else "not a pull request", d.reasons[-1])
+
+    def test_every_other_output_is_the_pull_requests(self):
+        # A judged entry keeps its pull request's selection in every output
+        # but npu and build (only a pull request may test main's packages).
+        for files in self.CI[:2] + self.TEST_CODE[:3] + ((".github/script/npu_test/harness.py",
+                                                         "src/server/server.cpp"),):
+            with self.subTest(files=files):
+                pull = cli("--files", *files, "--event", "pull_request", "--npu-judge")
+                entry = cli("--files", *files, "--event", "merge_group", "--queue-judge")
+                self.assertEqual({k for k in pull if pull[k] != entry[k]} - {"build"},
+                                 {"npu"} if pull["npu"] != entry["npu"] else set())
+
+    def test_the_cli(self):
+        harness = ("--files", ".github/script/npu_test/harness.py")
+        self.assertEqual(cli(*harness, "--event", "merge_group", "--queue-judge")["npu"], "false")
+        self.assertEqual(cli(*harness, "--event", "pull_request", "--npu-judge")["npu"], "true")
+        self.assertEqual(cli(*harness, "--event", "pull_request", "--queue-judge")["npu"], "true")
+        self.assertEqual(cli(*harness, "--event", "merge_group", "--npu-judge")["npu"], "true")
+        self.assertNotIn("npu", cli(*harness, "--event", "merge_group"))
+        res = subprocess.run([sys.executable, str(HERE / "changes.py"), *harness, "--event", "merge_group",
+                              "--npu-judge", "--queue-judge"], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("give one", res.stderr)
+
+    def test_mains_copy_runs_on_its_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            judge = Path(tmp) / ".github/script/ci"
+            shutil.copytree(HERE, judge, ignore=shutil.ignore_patterns("test_*", "fixtures", "__pycache__"))
+            res = subprocess.run([sys.executable, "-I", str(judge / "changes.py"), "--repo", str(changes.REPO_ROOT),
+                                  "--files", ".github/script/npu_test/suites/chat.py", "--event", "merge_group",
+                                  "--queue-judge"],
                                  cwd=tmp, capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("npu=false", res.stdout.splitlines())

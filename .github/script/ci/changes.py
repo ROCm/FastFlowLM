@@ -440,13 +440,23 @@ Outputs (printed, and appended to $GITHUB_OUTPUT with --github-output):
              families (families_only) or its reach is not known file by file
              (tier_block), and on every other event (a push, the nightly, a
              dispatch), which keep the whole tier
+  npu        with --npu-judge or --queue-judge only, main's copy judging
+             (add_npu): "false" when the pull request (--npu-judge) or its
+             merge queue entry (--queue-judge) builds no package and runs no
+             NPU test job, though run_tests is true. A pull request's every
+             changed file that counts is CI no package build or NPU test job
+             runs; an entry's may also be NPU test code (NPU_TEST_FILES: the
+             npu_test harness and suites, the test assets, the API test
+             scripts), which its pull request's own run tested. "true"
+             otherwise, and for any other event
   summary    one line for the job log
 
 A pull request (--event pull_request) reads two kinds of change by their
 content, both sides from git, where every other event goes by the path; its
 merge queue entry (--event merge_group) is decided as the pull request is,
-here and in every output but build (Decision.pr_selection), so the queue
-tests what the pull request tested, on the tree main will have. A
+here and in every output but build and npu (Decision.pr_selection), so the
+queue tests what the pull request tested, on the tree main will have, when
+it tests at all (npu). A
 new model's wiring (model_wiring: nothing but registrations and #includes
 changed in src/common/AutoModel/builtin_frontends.cpp or
 builtin_backends.cpp, nothing but engine libraries in src/CMakeLists.txt's
@@ -2331,12 +2341,12 @@ def in_ci_closure(path: str, closure: frozenset) -> bool:
 # Whether a pull request runs its product builds and NPU test jobs (npu),
 # judged by main's copy (--npu-judge: build-and-test.yml "Judge the NPU
 # tests from main's copy", as the build is judged, so a pull request does
-# not judge itself). Its merge queue entry runs them before it merges, so a
-# pull request whose change can alter neither the packages they test nor
-# how they test them runs none. That is when the change stages no dev-kit
-# file, runs no models-from-source job and changes no MSI or .deb input
-# (msi, deb: the hosted MSI smoke test and the .deb builds need run "true"
-# as well, msi_smoke.py included), and every changed file that
+# not judge itself), and whether its merge queue entry does (--queue-judge,
+# below). A pull request whose change can alter neither the packages they
+# test nor how they test them runs none. That is when the change stages no
+# dev-kit file, runs no models-from-source job and changes no MSI or .deb
+# input (msi, deb: the hosted MSI smoke test and the .deb builds need run
+# "true" as well, msi_smoke.py included), and every changed file that
 # counts (not documentation, OUTSIDE_BUILD_AND_TEST, CI outside
 # build_and_test_closure, the bench CI or an inert model_info.json change)
 # is:
@@ -2350,14 +2360,40 @@ def in_ci_closure(path: str, closure: frozenset) -> bool:
 # That leaves the CI that decides and reports (changes.py and the other
 # deciders; the changes, summary and ci-checks jobs and the scripts only
 # they run; hipep-machines.json) and the dev-kit CI, whose smoke build still
-# runs. A broken wiring of the NPU jobs then fails in the queue, not on the
-# pull request.
-def add_npu(d: "Decision", files: Optional[list[str]], git=None, repo: Optional[Path] = None) -> None:
-    """d.npu and its reason, for main's copy judging a pull request (see
-    above): False only for a pull request whose selected builds and NPU
-    tests would test nothing its change can alter."""
+# runs. Of it, what steers the NPU jobs without running in them (the values
+# of changes' outputs, the HIPEP matrix, the package set) first runs them
+# on the nightly, which runs every NPU test job on main whatever changed:
+# the merge queue skips it too (the rule below), but while CI_MQ_JUDGE is
+# "off".
+#
+# The merge queue entry (--queue-judge, on merge_group: the same step, with
+# the entry's own change, merge_group.base_sha to its head) builds no
+# package and runs no NPU test job by the same rule, where a changed file
+# may also be NPU test code no package is built from (NPU_TEST_FILES: the
+# npu_test harness and suites, the test assets, the API test scripts; the
+# CI unit tests are OUTSIDE_BUILD_AND_TEST, nothing for either judge). Its
+# pull request's own run ran that code's suites on the NPU (it runs them for
+# such a change, and an entry is queued only once summary passed on its
+# head), so the queue need not run them again: what that leaves untested,
+# the test code against the product changes main gained since, the nightly
+# tests. Anything else runs the pull request's selection there, as before:
+# product code, the dev kit, a catalog record a download reads, the package
+# builds, the NPU job wiring, the npu-test and install-package actions
+# (npu_runs_closure), and whatever the rules cannot read. A pull request
+# keeps running its NPU tests for NPU test code.
+def add_npu(d: "Decision", files: Optional[list[str]], git=None, repo: Optional[Path] = None,
+            queue: bool = False) -> None:
+    """d.npu and its reason, for main's copy judging a pull request, or with
+    queue its merge queue entry (see above): False only for a pull request
+    whose selected builds and NPU tests would test nothing its change can
+    alter, or an entry whose change is that or NPU test code its pull
+    request's run tested."""
+    who = "the merge queue entry" if queue else "the pull request"
     why = None
-    if not d.pull_request:
+    tested: list = []
+    if queue and not d.merge_group:
+        why = "not a merge queue entry"
+    elif not queue and not d.pull_request:
         why = "not a pull request"
     elif not d.run_tests:
         why = "no NPU test is selected"
@@ -2386,7 +2422,10 @@ def add_npu(d: "Decision", files: Optional[list[str]], git=None, repo: Optional[
                 if closure is None or in_ci_closure(f, closure):
                     why = f"{f}: a package build or an NPU test job runs it (npu_runs_closure)"
             elif NPU_TEST_FILES.match(f):
-                why = f"{f}: the NPU test jobs run or read it (NPU_TEST_FILES)"
+                if queue:
+                    tested.append(f)
+                else:
+                    why = f"{f}: the NPU test jobs run or read it (NPU_TEST_FILES)"
             elif not (NO_BINARY.match(f) or devkit_only_areas(f) is not None):
                 why = f"{f}: a product package is built from it"
             if why:
@@ -2395,12 +2434,22 @@ def add_npu(d: "Decision", files: Optional[list[str]], git=None, repo: Optional[
             why = "no changed file is one this judges"
     d.npu = why is not None
     if why:
-        d.reasons.append(f"NPU tests: {why} -> the pull request runs its product builds and NPU test jobs "
+        d.reasons.append(f"NPU tests: {why} -> {who} runs its product builds and NPU test jobs "
                          "(as main's copy judges it)")
+    elif queue:
+        ci = [f for f in rest if f not in tested]
+        parts = ([f"{len(ci)} alter{'s' if len(ci) == 1 else ''} neither the packages the NPU test jobs test "
+                  f"nor how they test them (e.g. {ci[0]})"] if ci else []) + \
+                ([f"{len(tested)} {'is' if len(tested) == 1 else 'are'} NPU test code its pull request's run "
+                  f"tested on the NPU (NPU_TEST_FILES, e.g. {tested[0]})"] if tested else [])
+        d.reasons.append(f"NPU tests: {len(rest)} changed file(s): {'; '.join(parts)} -> the merge queue entry "
+                         "builds no package and runs no NPU test job (as main's copy judges it); the nightly "
+                         "tests main whole")
     else:
         d.reasons.append(f"NPU tests: {len(rest)} changed file(s), e.g. {rest[0]}, alter neither the packages the "
                          "NPU test jobs test nor how they test them -> the pull request builds no package and "
-                         "runs no NPU test job; its merge queue entry runs them (as main's copy judges it)")
+                         "runs no NPU test job (as main's copy judges it); its merge queue entry runs them "
+                         "unless main's copy judges it so there too (--queue-judge)")
 
 
 def is_non_code(path: str) -> bool:
@@ -2639,8 +2688,9 @@ class Decision:
     # The changed files a product package is built from (binary_files);
     # None: the changed files are unknown or none.
     binary: Optional[list] = None
-    # Whether a pull request runs its NPU test jobs, as main's copy judges it
-    # (--npu-judge, add_npu); None when not asked, and then no npu output.
+    # Whether a pull request (--npu-judge) or its merge queue entry
+    # (--queue-judge) runs its NPU test jobs, as main's copy judges it
+    # (add_npu); None when not asked, and then no npu output.
     npu: Optional[bool] = None
     # The run is a pull request's (--event pull_request): only it may reuse
     # main's packages (build).
@@ -5672,9 +5722,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="This copy is main's, judging whether a pull request runs its NPU test jobs (Build "
                              "and Test's \"Judge the NPU tests from main's copy\"): prints npu (add_npu), with "
                              "the build inputs judged as --build-judge judges them.")
+    parser.add_argument("--queue-judge", action="store_true",
+                        help="This copy is main's, judging whether a merge queue entry (--event merge_group) runs "
+                             "its NPU test jobs (the same step, on merge_group): prints npu (add_npu), as "
+                             "--npu-judge does, where NPU test code its pull request's run tested "
+                             "(NPU_TEST_FILES) needs no run either.")
     args = parser.parse_args(argv)
     if args.swap_carried and not SHA.match(args.swap_carried):
         parser.error(f"--swap-carried {args.swap_carried!r} is no commit id")
+    if args.npu_judge and args.queue_judge:
+        parser.error("--npu-judge judges a pull request and --queue-judge its merge queue entry: give one")
 
     known_base = bool(args.base.strip("0 "))
     git = Git(args.repo, args.base, args.head) if known_base else None
@@ -5700,7 +5757,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         decision = decide(files, git, head_catalog, devkit_engines,
                           engine_library_files(devkit_engines, args.repo), args.repo,
                           pull_request=args.event in ("pull_request", "merge_group"),
-                          judged=args.build_judge or args.npu_judge)
+                          judged=args.build_judge or args.npu_judge or args.queue_judge)
     except ConfigError as exc:
         print(f"::error::{exc}")
         return 1
@@ -5711,8 +5768,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         decision.skip_for_swap(args.swap_carried)
     elif git and decision.devkit_stage():
         after_swap(decision, git, head_catalog, devkit_engines, args.repo)
-    if args.npu_judge:
-        add_npu(decision, files, git, args.repo)
+    if args.npu_judge or args.queue_judge:
+        add_npu(decision, files, git, args.repo, queue=args.queue_judge)
     if decision.pr_selection() and (decision.run_tests or decision.devkit_families):
         if decision.families_only():
             decision.reasons.append("every changed product file is confined to its model families: the pr tier "
