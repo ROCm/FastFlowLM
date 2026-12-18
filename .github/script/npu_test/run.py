@@ -188,6 +188,13 @@ def chat_part(names: list[str], panel: str = "") -> set[str]:
     return {"chat"}
 
 
+def parts_panel(args) -> str:
+    """The panel the part split goes by: --panel only where Plan honours it
+    (the NPU pr tier, no --backend, no --models), so a hand run with --tier
+    full and --panel keeps the plain split, as its chat suite runs no panel."""
+    return args.panel if args.tier == "pr" and not args.backend and not args.models else ""
+
+
 def part_suites(names: list[str], part: str, panel: str = "") -> list[str]:
     """The suites of names this part runs (all of them without a part)."""
     chat = chat_part(names, panel)
@@ -252,7 +259,7 @@ def main(argv=None) -> int:
     if unknown:
         print(f"unknown suite(s): {', '.join(unknown)}; known: {', '.join(ORDER)}")
         return 2
-    selected, names = names, part_suites(names, args.part, args.panel)
+    selected, names = names, part_suites(names, args.part, parts_panel(args))
 
     version = subprocess.run([args.flm_bin, "version"], capture_output=True, text=True)
     print(version.stdout.strip() or version.stderr.strip())

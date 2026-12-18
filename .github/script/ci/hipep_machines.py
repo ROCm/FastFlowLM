@@ -2,7 +2,8 @@
 """Lists the machines Test Windows HIPEP runs on, as its job matrix.
 
     hipep_machines.py [--tier pr] [--changed-models a,b] [--families a,b] [--models a,b]
-                      [--only stx-halo,npu-runners] [--github-output]
+                      [--only stx-halo,npu-runners] [--merge-queue | --queue-tested]
+                      [--github-output]
 
 .github/hipep-machines.json has one entry per kind of machine, each tested
 by a job of its own:
@@ -50,6 +51,12 @@ by a job of its own:
 runs or the change gives models new weights, not for a model larger than the
 others hold: the one STX Halo would hold the queue for hours, and the pull
 request's own run has tested there. The models that skips are named.
+--queue-tested (a push to main its merge_group run tested; Build and Test's
+changes job passes it unless CI_PUSH_RETEST is "true"): only the kinds that
+run left out (left_out_by_the_queue), usually none; the STX Halo for a model
+larger than the others hold (gpt-oss, step3.5), so main's tree is tested
+there before the nightly. The two flags are for different events and
+exclusive.
 --tier is the run's tier; each machine in the matrix carries the tier its job
 runs, and the job's minutes (its timeout-minutes; MINUTES below).
 --changed-models, the change's (changes.py's hipep_models), goes to the

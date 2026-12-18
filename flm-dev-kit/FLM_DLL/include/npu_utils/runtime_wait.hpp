@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace flm::npu {
 
@@ -75,6 +76,33 @@ inline void require_completed_ert_state(
         ert_failure_detail().clear();
     }
     throw std::runtime_error(std::move(message));
+}
+
+// Takes the run of a wait that failed or timed out out of its owner (left empty) and frees it only if its command is
+// done. XRT aborts the process (std::abort in ~run_impl) when an xrt::run is freed while its command is still in
+// progress, and the command of a failed wait can stay so for good: on XRT 2.25 a wait that throws "qds_device::wait()
+// unexpected command state" leaves it NEW. state() refreshes XRT's own view first. A run still busy is kept for the
+// process's life: a heap object never freed (not a static, which exit() would free), with the buffers and the hardware
+// context it holds. HRX runs (no state()) are freed.
+template <typename Run, typename = void>
+struct has_run_state : std::false_type {};
+template <typename Run>
+struct has_run_state<Run, std::void_t<decltype(std::declval<Run&>().state())>> : std::true_type {};
+
+template <typename Run>
+void release_failed_run(Run& run) {
+    Run r = std::move(run);
+    run = Run{};
+    if constexpr (has_run_state<Run>::value) {
+        bool busy = true;
+        try {
+            const ErtCmdState st = to_ert_cmd_state(r.state());
+            busy = st == ErtCmdState::New || st == ErtCmdState::Queued || st == ErtCmdState::Running ||
+                   st == ErtCmdState::Submitted;
+        } catch (...) {
+        }
+        if (busy) (void)new Run(std::move(r));
+    }
 }
 
 template <typename Waitable>

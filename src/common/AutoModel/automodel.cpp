@@ -101,6 +101,11 @@ nlohmann::json AutoModel::_shared_setup_tokenizer(std::string model_path) {
     else {
         this->has_bos_token = true;
     }
+    // Older Gemma and Llama packages can omit add_bos_token. An explicit false wins.
+    const auto& bos = tokenizer_config["bos_token"];
+    const auto policy = tokenizer_config.find("add_bos_token");
+    add_completion_bos_ = has_bos_token && (policy != tokenizer_config.end() && policy->is_boolean()
+        ? policy->get<bool>() : bos == "<bos>" || bos == "<|begin_of_text|>");
     // load chat template
     //check if chat_template.jinja exists
     #ifdef _WIN32
@@ -617,6 +622,37 @@ prompt_reuse_t AutoModel::_plan_reuse(const std::vector<int>& tokens, const std:
     return plan;
 }
 
+std::vector<int> AutoModel::_encode_prompt(const chat_meta_info_t& meta, const lm_uniform_input_t& input,
+                                           const std::string& rendered) {
+    if (!meta.text_completion) return tokenizer->encode(rendered);
+
+    auto tokens = encode_text(input.prompt);
+    if (tokens.empty()) {
+        throw ModelRequestError(400, false, "Text Completions prompt must encode to at least one token");
+    }
+
+    const auto contains_token = [&](int id) {
+        return id >= 0 && std::find(tokens.begin(), tokens.end(), id) != tokens.end();
+    };
+    bool media = contains_token(prefix_cache_.image_token_id);
+    if (tokenizer) {
+        for (const char* marker : {"<|image_pad|>", "<|video_pad|>", "<|audio_pad|>",
+                                   "<image_soft_token>", "<audio_soft_token>", "<|image|>", "<|audio|>",
+                                   "<start_of_image>", "<start_of_audio>", "<|video|>"}) {
+            media = media || contains_token(tokenizer->token_to_id(marker));
+        }
+    }
+    if (media) {
+        throw ModelRequestError(400, false, "Text Completions cannot include media placeholders");
+    }
+
+    if (add_completion_bos_ && bos_token_id >= 0 && tokens.front() != bos_token_id) {
+        tokens.insert(tokens.begin(), bos_token_id);
+    }
+    _shared_validate_capacity(tokens.size(), input.requested_max_new_tokens);
+    return tokens;
+}
+
 bool AutoModel::_shared_insert(chat_meta_info_t& meta_info, std::vector<int>& tokens, std::function<bool()> is_cancelled, void* payload, int first_len_run, std::optional<int> requested_max_new_tokens, bool sample_next) {
     // taken first, so a request that throws below cannot leave it for the next one; a prefill-only head pass
     // (_prefix_insert) leaves the plan to the pass that reads the rest of the prompt
@@ -879,8 +915,9 @@ void AutoModel::_begin_turn(chat_meta_info_t& meta_info, const std::vector<int>&
     }
     // thinking off: the template closed an empty block where the turn starts. A model
     // that opens another one anyway (LFM3 does) would answer inside it, so the sampler
-    // keeps the opener out (_sample_masked). A continued message is the client's text.
-    meta_info.reasoning_closed = !meta_info.continue_final_message &&
+    // keeps the opener out (_sample_masked). A continued message, and a Text Completions
+    // prompt, are the client's text: nothing is banned there.
+    meta_info.reasoning_closed = !meta_info.preserve_prompt_tokens() &&
                                  chat_format_reasoning_closed(this->chat_format, meta_info.prompt_tail);
     if (meta_info.constraint) {
         // a grammar that lets a continued message stop inside a call is a tool grammar,

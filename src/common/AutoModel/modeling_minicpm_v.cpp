@@ -172,7 +172,7 @@ bool MiniCPM_V::render_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& i
         }
         templated_text = this->apply_chat_template(messages, input.tools, meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
         nlohmann::ordered_json content = nlohmann::ordered_json::array();
         if (!input.images.empty() && !vlm) {
@@ -193,7 +193,7 @@ bool MiniCPM_V::render_prompt(chat_meta_info_t& meta_info, lm_uniform_input_t& i
     input.image_payload_types.clear();
 
     // Expand each picture's single <|image_pad|> to the processor's placeholder.
-    std::vector<int> tokens_init = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens_init = _encode_prompt(meta_info, input, templated_text);
     std::vector<int>& tokens = out.tokens;
     // Each picture's whole placeholder, <image_id> through its last </slice> / </image>: the
     // prompt cache must not split it, and the first prefill chunk must hold it whole.
@@ -278,7 +278,7 @@ bool MiniCPM_V::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
     // The generation prompt ends in "<think>\n" (2 tokens) or, with thinking off, "<think>\n\n</think>\n\n" (4): decode() feeds them,
     // the next turn does not render them, so they are left out of what is saved. A continued message has no generation
     // prompt: all its tokens are the client's text and stay.
-    const size_t think_trim = meta_info.continue_final_message ? 0 : (this->enable_think ? 2 : 4);
+    const size_t think_trim = meta_info.preserve_prompt_tokens() ? 0 : (this->enable_think ? 2 : 4);
     const bool slot_mode = this->_prefix_slot_mode(meta_info, tokens.size(), think_trim);
     size_t match_len = 0;
     std::vector<int> full_tokens;          // what this prompt leaves in the engine
@@ -427,7 +427,7 @@ std::string MiniCPM_V::decode(chat_meta_info_t& meta_info, int length_limit, std
 
     // The tail of the generation prompt that insert() held back. A continued
     // message held nothing back: it goes on from the sample insert() made.
-    const std::vector<int> think_prefix = meta_info.continue_final_message
+    const std::vector<int> think_prefix = meta_info.preserve_prompt_tokens()
         ? std::vector<int>{}
         : this->enable_think
         ? std::vector<int>{ think_start_id, 198 }                     // <think>\n

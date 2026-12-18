@@ -65,12 +65,12 @@ bool TemplateChat::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input
     if (!input.messages.empty()) {
         templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
-    else {
+    else if (!meta_info.text_completion) {
         nlohmann::ordered_json messages;
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 
     this->_prefix_legacy_path();
@@ -93,7 +93,7 @@ bool TemplateChat::_insert_checkpointing_reply_header(chat_meta_info_t& meta_inf
         }
     }
     const std::vector<int> opening = this->tokenizer->encode("<think>\n");
-    const bool opens_reasoning = !meta_info.continue_final_message && !opening.empty() &&
+    const bool opens_reasoning = !meta_info.preserve_prompt_tokens() && !opening.empty() &&
                                  tokens.size() > opening.size() &&
                                  std::equal(opening.begin(), opening.end(), tokens.end() - opening.size());
     if (!opens_reasoning) {

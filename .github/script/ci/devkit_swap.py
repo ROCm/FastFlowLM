@@ -153,8 +153,9 @@ TEST_JOBS = {
     ("windows", "hrx"): "Test Windows HRX",
 }
 # The other parts of a product test job split into parts (build-and-test.yml
-# runs each one's chat part, run.py --part, as a job of its own): they test the same
-# package, so the staged files count as tested only when they pass too. A run
+# runs each one's chat part, run.py --part, as a job of its own): they test
+# the same package, so the staged files count as tested only when they pass
+# too. A run
 # from before the split has no such job; its absence does not count.
 # devkit_check.py checks that the workflow names these jobs too.
 TEST_JOB_PARTS = {
@@ -417,6 +418,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # client error (4xx) or a redirect is an answer, and is not retried.
 RETRY_PAUSES = (5, 15, 45)
 RETRY_CODES = frozenset({500, 502, 503, 504})
+# A run's jobs, a page at a time: GitHub answers 502 to 100 of a large run's
+# every time (each job carries its steps). #1529's run 50162178531, 92 jobs
+# on its third attempt, failed at 100 and listed at 60, so devkit-auto-swap's
+# plan could not read it and swapped nothing (2026-12-17). 30 is GitHub's own
+# default page. Every jobs list in the CI uses it (test_devkit_swap.py checks).
+JOBS_PER_PAGE = 30
 
 
 def _retrying(what: str, attempt):
@@ -469,15 +476,16 @@ class Api:
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise SwapError(f"GitHub API {path}: {exc}") from None
 
-    def _paged(self, path: str, key: str, params: Optional[dict] = None, limit: int = 1000) -> list:
+    def _paged(self, path: str, key: str, params: Optional[dict] = None, limit: int = 1000,
+               per_page: int = 100) -> list:
         out, page = [], 1
         while len(out) < limit:
-            data = self._get(path, {**(params or {}), "per_page": 100, "page": page})
+            data = self._get(path, {**(params or {}), "per_page": per_page, "page": page})
             items = data.get(key, []) if isinstance(data, dict) else data
             if not isinstance(items, list):
                 raise SwapError(f"GitHub API {path}: unexpected answer")
             out += items
-            if len(items) < 100:
+            if len(items) < per_page:
                 break
             page += 1
         return out
@@ -496,7 +504,8 @@ class Api:
                            {"head_sha": sha}, limit=200)
 
     def jobs(self, run_id: str) -> list:
-        return self._paged(f"actions/runs/{run_id}/jobs", "jobs", {"filter": "latest"})
+        return self._paged(f"actions/runs/{run_id}/jobs", "jobs", {"filter": "latest"},
+                           per_page=JOBS_PER_PAGE)
 
     def artifacts(self, run_id: str) -> list:
         return self._paged(f"actions/runs/{run_id}/artifacts", "artifacts")

@@ -55,6 +55,7 @@ public:
         return buffer<bf16>(kVocabSize);
     }
     buffer<bf16> prefill(std::vector<int>& tokens, void*) override {
+        last_prefill = tokens;
         ++prefill_calls;
         prefill_sizes.push_back(static_cast<int>(tokens.size()));
         if (fail_prefill) Fail();
@@ -82,6 +83,7 @@ public:
     int clear_calls{};
     std::vector<int> prefill_sizes;
     std::vector<int> forwarded;
+    std::vector<int> last_prefill;
     bool fail_prefill{};
     bool fail_forward{};
     /// \brief whether a failure leaves the engine needing a reload, as a
@@ -139,7 +141,7 @@ std::unique_ptr<flm::backend::ModelBackend> MakeCoreStub(
 ///       open neither.
 class TempPackage final {
 public:
-    explicit TempPackage(std::vector<int> eos_token_id = kPackageEosIds) {
+    explicit TempPackage(std::vector<int> eos_token_id = kPackageEosIds, std::optional<bool> add_bos = {}) {
         static std::uint64_t serial{};
         path_ = std::filesystem::temp_directory_path() /
             ("flm-llama-frontend-" + std::to_string(++serial));
@@ -147,11 +149,12 @@ public:
         Write(path_ / "config.json",
               {{"model_type", "llama"}, {"vocab_size", kVocabSize},
                {"bos_token_id", kBosId}, {"eos_token_id", eos_token_id}});
-        Write(path_ / "tokenizer_config.json",
-              {{"bos_token", "<|begin_of_text|>"}, {"bos_token_id", kBosId},
+        nlohmann::json tokenizer_config = {{"bos_token", "<|begin_of_text|>"}, {"bos_token_id", kBosId},
                {"eos_token", "<|eot_id|>"}, {"eos_token_id", eos_token_id},
                {"chat_template",
-                "{{ bos_token }}{% for message in messages %}{{ message.content }}{% endfor %}"}});
+                "{{ bos_token }}{% for message in messages %}{{ message.content }}{% endfor %}"}};
+        if (add_bos) tokenizer_config["add_bos_token"] = *add_bos;
+        Write(path_ / "tokenizer_config.json", tokenizer_config);
     }
     ~TempPackage() {
         std::error_code ignored;
@@ -279,6 +282,38 @@ void TestRenderedPromptPlusExplicitBudgetAbove4095Is400() {
     TEST_REQUIRE(g_factory.engine->prefill_calls == 0);
 }
 
+void TestTextCompletionRespectsDisabledBos() {
+    TempPackage package(kPackageEosIds, false); FactoryScope scope; auto model = ReadyCore(package);
+    auto input = Input();
+    auto meta = Meta();
+    meta.text_completion = true;
+    g_samples = {11};
+    g_encoded_tokens = {1, 2};
+    TEST_REQUIRE(model->insert(meta, input));
+    TEST_REQUIRE(g_factory.engine->last_prefill == g_encoded_tokens);
+}
+
+void TestTextCompletionAddsBosOnceAndReportsPoisonedPrefill() {
+    TempPackage package; FactoryScope scope; auto model = ReadyCore(package);
+    auto input = Input();
+    auto meta = Meta();
+    meta.text_completion = true;
+    g_samples = {11, 12};
+    g_encoded_tokens = {1, 2};
+    TEST_REQUIRE(model->insert(meta, input));
+    TEST_REQUIRE((g_factory.engine->last_prefill == std::vector<int>{kBosId, 1, 2}));
+    model->clear_context();
+    g_encoded_tokens = {kBosId, 3};
+    TEST_REQUIRE(model->insert(meta, input));
+    TEST_REQUIRE(g_factory.engine->last_prefill == g_encoded_tokens);
+
+    g_factory.engine->fail_prefill = true;
+    g_encoded_tokens = {4};
+    ExpectRequestError([&] { (void)model->insert(meta, input); }, 500, true,
+                       "unload/reload is required because the model is poisoned");
+    TEST_REQUIRE(model->get_history().second.empty());
+}
+
 void TestAFailedPrefillReturns500AndClearsTheConversation() {
     TempPackage package; FactoryScope scope; auto model = ReadyCore(package);
     g_encoded_tokens = {1, 2}; g_samples = {11, 12};
@@ -370,6 +405,8 @@ int main() {
 #define RUN(name) RunTest(&name, #name)
     RUN(TestRenderedPromptPlusExplicitBudgetMayEqual4095);
     RUN(TestRenderedPromptPlusExplicitBudgetAbove4095Is400);
+    RUN(TestTextCompletionRespectsDisabledBos);
+    RUN(TestTextCompletionAddsBosOnceAndReportsPoisonedPrefill);
     RUN(TestAFailedPrefillReturns500AndClearsTheConversation);
     RUN(TestAFailedDecodeReturns500AndLeavesTheModelPoisoned);
     RUN(TestPoisonedModelReturns500UntilReload);

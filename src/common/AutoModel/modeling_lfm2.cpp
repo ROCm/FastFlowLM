@@ -69,14 +69,14 @@ bool LFM2::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, std::f
         //templated_text = this->apply_chat_template(input.messages);
         templated_text = this->apply_chat_template(input.messages, input.tools, meta_info.continue_final_message);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
 
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
     // hardware
@@ -150,14 +150,14 @@ bool LFM2_5_TK::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
         templated_text = this->apply_chat_template(input.messages, nlohmann::ordered_json::object(), meta_info.continue_final_message);
         // templated_text = this->apply_chat_template(input.messages, input.tools);
     }
-    else if (!input.prompt.empty()) { // a pure text, usually from the cli
+    else if (!meta_info.text_completion) { // a pure text, usually from the cli
         nlohmann::ordered_json messages;
 
         messages.push_back({ {"role", "user"}, {"content", input.prompt} });
         templated_text = this->apply_chat_template(messages);
     }
 
-    std::vector<int> tokens = this->tokenizer->encode(templated_text);
+    std::vector<int> tokens = _encode_prompt(meta_info, input, templated_text);
 
     this->profiler_list[TKOEN_ENCODE_TIME].stop(tokens.size());
 
@@ -165,7 +165,7 @@ bool LFM2_5_TK::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
     int restore_idx = -1;
     // Prefix slots. The two tokens left out ("<think>\n") are fed by generate(); the next turn does not render them.
     // A continued message keeps all its tokens: they are the client's text, not the generation prompt.
-    const size_t think_trim = meta_info.continue_final_message ? 0 : 2;
+    const size_t think_trim = meta_info.preserve_prompt_tokens() ? 0 : 2;
     if (this->_prefix_slot_mode(meta_info, tokens.size(), think_trim)) {
         return this->_prefix_text_insert(meta_info, tokens, think_trim, "<|im_start|>user", is_cancelled);
     }
@@ -191,7 +191,7 @@ bool LFM2_5_TK::insert(chat_meta_info_t& meta_info, lm_uniform_input_t& input, s
 
 
 std::string LFM2_5_TK::generate(chat_meta_info_t& meta_info, int length_limit, std::ostream& os, std::function<bool()> is_cancelled) {
-    if (meta_info.continue_final_message) {
+    if (meta_info.preserve_prompt_tokens()) {
         // insert() held back no "<think>\n": the message goes on from the sample insert() made
         return this->_shared_generate(meta_info, length_limit, os, is_cancelled);
     }

@@ -17,6 +17,7 @@
 /// weights BO: two BDs per channel. y: per group 8 units, one per token (row i of the group at y[i]).
 #include "dflash2_matmul.hpp"
 #include "dflash2_q4nx_file.hpp"
+#include "npu_utils/runtime_wait.hpp"
 
 #include <algorithm>
 #include <array>
@@ -150,6 +151,14 @@ struct npu_matmul::impl {
         auto it = runs.find({&a, off});
         if (it == runs.end()) it = runs.emplace(std::make_pair(&a, off), a.create_run(o, bound_arg{&w, off})).first;
         return it->second;
+    }
+    // a run that did not complete: out of the cache (the next call builds a new one); XRT aborts the process when a
+    // run still in progress is freed, which the cache's destructor (the drafter's unload) would otherwise do
+    void drop_run(npu_app& a, size_t off) {
+        auto it = runs.find({&a, off});
+        if (it == runs.end()) return;
+        flm::npu::release_failed_run(it->second);
+        runs.erase(it);
     }
 };
 
@@ -448,7 +457,10 @@ void npu_matmul::attn_ctx(int layer, const float* Q, int T, float qscale, int a,
     }
     xrt::run& run = s.run_for(it->second, s.a_io, s.a_wt, (size_t)layer * A_LU * UNIT);
     run.start();
-    if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: attention run did not complete");
+    if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) {
+        s.drop_run(it->second, (size_t)layer * A_LU * UNIT);
+        throw std::runtime_error("dflash2 npu: attention run did not complete");
+    }
     s.a_io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, (size_t)NCH * yc * 4, 0);
     const float* y = (const float*)s.a_io.data();
     // the two ring halves of a q head pair (channels c0, c0 + 1) merged
@@ -542,7 +554,10 @@ void npu_matmul::run(int id, const float* X, int T, float* Y, int ldy) {
     const auto t2 = std::chrono::steady_clock::now();
     xrt::run& run = s.run_for(it->second, s.io, s.wt, mx.off);
     run.start();
-    if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: run did not complete");
+    if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) {
+        s.drop_run(it->second, mx.off);
+        throw std::runtime_error("dflash2 npu: run did not complete");
+    }
     const auto t2s = std::chrono::steady_clock::now();
     s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
     // y: [channel][slice][pair][half] units, [row 8][token 8]; partial sums over the slices
@@ -622,7 +637,10 @@ void npu_matmul::run_q4k(int id, const float* X, int T, float* Y, int ldy) {
     const auto t2 = std::chrono::steady_clock::now();
     xrt::run& run = s.run_for(it->second, s.io, s.wt, mx.off);
     run.start();
-    if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) throw std::runtime_error("dflash2 npu: Q4_K run did not complete");
+    if (wait_run(run, 5000) != ERT_CMD_STATE_COMPLETED) {
+        s.drop_run(it->second, mx.off);
+        throw std::runtime_error("dflash2 npu: Q4_K run did not complete");
+    }
     const auto t2s = std::chrono::steady_clock::now();
     s.io.bo().sync(XCL_BO_SYNC_BO_FROM_DEVICE, mx.y_units * YU * 4 * NCH, 0);
     const auto t3 = std::chrono::steady_clock::now();
