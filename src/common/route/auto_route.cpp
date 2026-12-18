@@ -169,7 +169,7 @@ int tier_priority(CapabilityTier tier, RequestClass cls) {
 }
 
 bool better_capability(const Candidate& a, const Candidate& b,
-                       RequestClass cls, const DeviceState& dev) {
+                       RequestClass cls, const DeviceState& dev, bool preserve_warm) {
     const int pa = tier_priority(capability_tier_for(a.tag, a.backend), cls);
     const int pb = tier_priority(capability_tier_for(b.tag, b.backend), cls);
     if (pa != pb) return pa < pb;
@@ -178,19 +178,25 @@ bool better_capability(const Candidate& a, const Candidate& b,
     }
     const bool a_idle = is_candidate_idle(a, dev);
     const bool b_idle = is_candidate_idle(b, dev);
-    if (a_idle != b_idle) return a_idle;
     const bool a_warm = is_candidate_warm(a, dev);
     const bool b_warm = is_candidate_warm(b, dev);
-    if (a_warm != b_warm) return a_warm;
+    if (preserve_warm) {
+        if (a_warm != b_warm) return a_warm;
+        if (a_idle != b_idle) return a_idle;
+    } else {
+        if (a_idle != b_idle) return a_idle;
+        if (a_warm != b_warm) return a_warm;
+    }
     return a.tag < b.tag;
 }
 
 const Candidate* choose_capability_winner(RequestClass cls,
                                           const std::vector<Candidate>& eligible,
-                                          const DeviceState& dev) {
+                                          const DeviceState& dev,
+                                          bool preserve_warm) {
     const Candidate* best = nullptr;
     for (const auto& c : eligible) {
-        if (!best || better_capability(c, *best, cls, dev)) {
+        if (!best || better_capability(c, *best, cls, dev, preserve_warm)) {
             best = &c;
         }
     }
@@ -268,6 +274,7 @@ RequestClass classify_request(const RequestSignals& signals,
             return RequestClass::Demanding;
         }
         const bool can_fast =
+            !signals.stream &&
             !signals.has_image && !signals.has_audio && !signals.has_tools &&
             !signals.requires_multi_turn && !signals.has_tool_history && !signals.has_history;
         if (can_fast && decision->difficulty == Difficulty::Easy && decision->background) {
@@ -856,8 +863,8 @@ bool decision_can_change_winner(const RequestSignals& signals, const std::vector
     const RequestClass base_cls = classify_request(signals, std::nullopt);
     const RequestClass fast_cls = classify_request(signals, DecisionAnswer{Difficulty::Easy, 1.0, true, 1.0});
     if (fast_cls == base_cls) return false;
-    const Candidate* base_w = choose_capability_winner(base_cls, eligible, device_state);
-    const Candidate* fast_w = choose_capability_winner(fast_cls, eligible, device_state);
+    const Candidate* base_w = choose_capability_winner(base_cls, eligible, device_state, signals.has_history);
+    const Candidate* fast_w = choose_capability_winner(fast_cls, eligible, device_state, signals.has_history);
     return base_w && fast_w && base_w->tag != fast_w->tag;
 }
 
@@ -914,7 +921,7 @@ RouteResult select_route_from_eligible(const RequestSignals& signals,
     }
 
     const RequestClass req_class = classify_request(signals, decision);
-    const Candidate* chosen = choose_capability_winner(req_class, eligible, device_state);
+    const Candidate* chosen = choose_capability_winner(req_class, eligible, device_state, signals.has_history);
     const CapabilityTier chosen_tier = capability_tier_for(chosen->tag, chosen->backend);
     const bool below_agent_target =
         req_class == RequestClass::Agent &&

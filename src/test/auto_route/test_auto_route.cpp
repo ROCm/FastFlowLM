@@ -511,11 +511,12 @@ void test_routing_truth_table() {
         CHECK(r_single.ok && r_single.model == "qwen3.5-oga-hipep:9b" && r_single.rule == "rules-only");
     }
 
-    // 6. Single eligible candidate skips d3.
+    // 6. Single eligible candidate and interactive streaming turns skip d3; non-streaming one-shot can reach Fast.
     {
         DeviceState dev;
         CHECK(!decision_can_change_winner(streamed, {c4_npu}, dev, settings));
-        CHECK(decision_can_change_winner(streamed, {c4_npu, c9_gpu}, dev, settings));
+        CHECK(!decision_can_change_winner(streamed, {c4_npu, c9_gpu}, dev, settings));
+        CHECK(decision_can_change_winner(simple, {c4_npu, c9_gpu}, dev, settings));
         const auto r = select_route(streamed, std::nullopt, {c4_npu}, dev, settings, "single_candidate");
         CHECK(r.ok && r.model == "qwen3.5:4b" && r.rule == "single-candidate");
     }
@@ -1027,15 +1028,33 @@ void test_wp71_capability_routing() {
         same_gpu_busy.gpu_busy = true;
         CHECK(select_route(s_on, std::nullopt, {t1_npu, t1_gpu}, same_gpu_busy, settings, "gpu_busy").model == t1_npu.tag);
 
-        // D3 easy + background on plain text enters fast mode -> Tier 3; interactive easy stays Tier 1.
-        CHECK(decision_can_change_winner(s_on, {t3_npu, t1_gpu}, dev, settings));
-        CHECK(select_route(s_on, easy_bg, {t3_npu, t1_gpu}, dev, settings).model == t3_npu.tag);
+        // Non-streaming plain text with D3 easy + background enters fast mode -> Tier 3;
+        // interactive streaming (s_on) never enters fast mode (avoids turn-1 Fast -> turn-2 Reliable switch) and skips d3.
+        CHECK(decision_can_change_winner(s_off, {t3_npu, t1_gpu}, dev, settings));
+        CHECK(select_route(s_off, easy_bg, {t3_npu, t1_gpu}, dev, settings).model == t3_npu.tag);
+        CHECK(select_route(s_off, easy_fg, {t3_npu, t1_gpu}, dev, settings).model == t1_gpu.tag);
+        CHECK(!decision_can_change_winner(s_on, {t3_npu, t1_gpu}, dev, settings));
+        CHECK(select_route(s_on, easy_bg, {t3_npu, t1_gpu}, dev, settings).model == t1_gpu.tag);
         CHECK(select_route(s_on, easy_fg, {t3_npu, t1_gpu}, dev, settings).model == t1_gpu.tag);
-        // Optional tools disqualify fast mode -> D3 cannot change winner.
-        RequestSignals with_opt_tools = s_on;
+        // Optional tools disqualify fast mode even when non-streaming -> D3 cannot change winner.
+        RequestSignals with_opt_tools = s_off;
         with_opt_tools.has_tools = true;
         CHECK(!decision_can_change_winner(with_opt_tools, {t3_npu, t1_gpu}, dev, settings));
         CHECK(select_route(with_opt_tools, easy_bg, {t3_npu, t1_gpu}, dev, settings).model == t1_gpu.tag);
+
+        // Rule 1 (KV preservation on continuations): when has_history is true, equal-tier ties prefer warm over idle
+        // so non-cooperating literal-"auto" clients do not hop to a cold idle peer and recompute full KV.
+        auto t1_npu_cold = make_candidate("qwen3.5:9b", "npu", "9B", true, false, true, true, 32768, true, false, false);
+        auto t1_gpu_warm = make_candidate("qwen3.5-oga-hipep:9b", "gpu", "9B", true, false, true, true, 32768, true, true, false);
+        DeviceState cont_gpu_busy;
+        cont_gpu_busy.gpu_busy = true;
+        cont_gpu_busy.warm_gpu_tag = t1_gpu_warm.tag;
+        RequestSignals fresh_turn{.stream = true, .estimated_prompt_tokens = 120};
+        RequestSignals cont_turn{.stream = true, .estimated_prompt_tokens = 400};
+        cont_turn.has_history = true;
+        cont_turn.requires_multi_turn = true;
+        CHECK(select_route(fresh_turn, std::nullopt, {t1_npu_cold, t1_gpu_warm}, cont_gpu_busy, settings, "gpu_busy").model == t1_npu_cold.tag);
+        CHECK(select_route(cont_turn, std::nullopt, {t1_npu_cold, t1_gpu_warm}, cont_gpu_busy, settings, "gpu_busy").model == t1_gpu_warm.tag);
     }
 
     // C: Dedicated and single-turn packages are excluded from conversational Auto even on turn 1
