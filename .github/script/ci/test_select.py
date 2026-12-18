@@ -184,7 +184,7 @@ class Coverage(unittest.TestCase):
         # What a few paths are, as the manifest's comments say.
         expect = {
             "docs/index.md": "docs",
-            ".github/ci/MERGE_QUEUE.md": "docs",                 # the merge queue runbook: no CI reads it
+            ".github/script/npu_test/README.md": "docs",         # the harness's README: no CI reads it
             ".github/script/devkit-bench/README.md": "bench-ci",
             ".github/script/ci/ci_alert.py": "ci-unit",          # #1402: only ci-alert.yml runs it
             ".github/script/ci/ci_select.py": "ci-unit",

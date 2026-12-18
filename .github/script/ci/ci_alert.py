@@ -49,8 +49,7 @@ log text and commit subjects go into code spans.
 Cases the known-failures file (.github/script/npu_test/known_failures.json)
 lists are reported as WARN by the NPU tests, so they never reach this.
 
-The merge queue (.github/ci/MERGE_QUEUE.md; nothing here happens before a
-ruleset requires it):
+The merge queue (nothing here happens before a ruleset requires it):
   - a failed merge_group run (ref gh-readonly-queue/main/pr-<n>-<parent>,
     where <parent> is the commit the entry is built on: main, or the queue
     commit of the entry ahead of it): the queue removes pull request <n>.
@@ -76,10 +75,12 @@ ruleset requires it):
     queue-tested bypassed the queue. Queue-tested is one rule, shared with
     Build and Test's "Merge queue provenance" step (queue_tested): a
     merge_group run of Build and Test has exactly the push's SHA as its
-    head and its summary job concluded success. One issue, labelled ci-mq:bypass, names the commit, its
-    author and who pushed it; each later bypass is a comment on it. Checked
-    on the push run's first attempt, whatever it concluded; a check that
-    fails is a note, and the run's failures are reported as before
+    head and its summary job concluded success. One issue, labelled
+    ci-mq:bypass, names the commit, its author and who pushed it, and says
+    what to check for each push (BYPASS_STEPS); each later bypass is a
+    comment on it. Checked on the push run's first attempt, whatever it
+    concluded; a check that fails is a note, and the run's failures are
+    reported as before
 
 Standard library only; the GitHub calls go through Api, which the tests
 replace. --dry-run reads everything and prints what it would write.
@@ -186,6 +187,19 @@ QUEUE_STATE = """query($owner: String!, $name: String!, $number: Int!) {
 BYPASS_LABEL = ("ci-mq:bypass", "5319e7", "A push to main that did not come through the merge queue (ci-alert)")
 BYPASS_MARKER = "<!-- ci-alert:bypass -->"
 BYPASS_TITLE = "push to main bypassed the merge queue"
+# What to check for each push in the bypass issue (its body carries these).
+# The step and warning they quote are build-and-test.yml's, and step 2 asks
+# for no full-tier run while its workflow env CI_MQ_LIVE leaves a push every
+# variant (test_ci_alert.py checks both).
+BYPASS_STEPS = (
+    "Find out why the queue did not test it: an admin merged its pull request outside the queue, main did "
+    "not move to the commit the queue tested (the pull request's merge_group run has another head SHA), or "
+    "the queue's run on this commit had no summary job that concluded success.",
+    "Read its own Build and Test run (the run above). A push the queue did not test runs its NPU tests, as "
+    "the queue would have (its \"Merge queue provenance\" step warns \"merge queue bypass\"), and a failure "
+    "there is reported as on any push.",
+    "Close this issue once every push in it is accounted for.",
+)
 
 
 class AlertError(Exception):
@@ -1120,9 +1134,10 @@ def queue_group(api, entry: int, head: str) -> tuple[str, list]:
 
 def retry_head(api, state: Optional[dict], entry: int, run: dict) -> tuple[str, str]:
     """(head, "") when the pull request may go back into the queue at its
-    head, else ("", why not): open, of this repository (a fork's goes in by
-    a maintainer's hand only), its head still the one the queue had, not
-    added again for this head before.
+    head, else ("", why not): open, of this repository (Build and Test's
+    npu-gate fails every fork's entry, so a maintainer takes a fork's
+    change through a branch here), its head still the one the queue had,
+    not added again for this head before.
 
     The head the queue had: a squash queue commit does not name it, so it
     is the pull request's head when the failed run started. Every push to
@@ -1232,11 +1247,11 @@ def bypass_entry(api, run: dict) -> str:
 
 
 def bypass_issue_body(entry: str) -> str:
+    steps = "\n".join(f"{n}. {step}" for n, step in enumerate(BYPASS_STEPS, 1))
     return (f"{BYPASS_MARKER}\nMain requires the merge queue, so every push to main should be a queue "
             f"merge. This push was not, so its tree was not tested as a merge group before it landed:\n\n"
             f"{entry}\n\nOpened by `.github/workflows/ci-alert.yml`; later bypasses are added as comments. "
-            f"See `.github/ci/MERGE_QUEUE.md` (bypass) for what to check; the push's own Build and Test run "
-            f"runs the NPU tests. Close this issue once each push is accounted for.")[:MAX_BODY]
+            f"For each push here:\n\n{steps}")[:MAX_BODY]
 
 
 def pull_note_text(note: tuple, numbers: dict) -> str:

@@ -39,10 +39,10 @@ name: Dev-kit auto-swap
 #           group. A pull request changing .github/workflows is merged or
 #           queued by hand (the App has no workflows permission, on
 #           purpose). Not GitHub's auto-merge: it stays on after later
-#           pushes, and until summary is a required check
-#           (.github/ci/MERGE_QUEUE.md) it would merge before Build and Test
-#           ran on the swap. A push after the swap leaves a head that is no
-#           swap commit, so nothing merges it; merge by hand as usual
+#           pushes, and without summary as a required check (main's
+#           ruleset) it would merge before Build and Test ran on the swap.
+#           A push after the swap leaves a head that is no swap commit, so
+#           nothing merges it; merge by hand as usual
 #   report  one sticky comment by the App on the pull request: swapped, why
 #           fetch refused, merged or queued, or why that failed. Whether the
 #           queue then merges is ci-alert.yml's to say: it comments on a
@@ -60,6 +60,10 @@ name: Dev-kit auto-swap
 #   - the environment devkit-auto-swap, deployment branches: main only,
 #     with the secrets DEVKIT_SWAP_APP_CLIENT_ID and
 #     DEVKIT_SWAP_APP_PRIVATE_KEY
+#   - main's ruleset keeps an approval after a push
+#     (dismiss_stale_reviews_on_push false), so the approval of the tested
+#     commit still counts once the swap commit is pushed; otherwise each
+#     swap has to be approved again
 #   - optional: the variable DEVKIT_AUTO_SWAP_MERGE_METHOD, squash
 #     (default), merge or rebase, for a direct merge (the merge queue
 #     merges with the method its rule sets)

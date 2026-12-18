@@ -197,7 +197,9 @@ run-name: ${{ github.event.schedule == '43 13 * * 0' && 'Build and Test (weekly 
 # on all 50.
 #
 # CI_MQ_LIVE (repository variable; unset is false, today's behaviour) moves
-# coverage to the queue once it is required and its exit criteria hold:
+# coverage to the queue once it is required and its exit criteria hold
+# (the comment above switches: in .github/ci/manifest.yml says where they
+# are and when to roll it back):
 #   pull request  the pr tier runs the variant cases on the primary
 #                 variant's jobs only (npu_test/harness.py). Job selection
 #                 does not change: Windows XRT and HRX still run every suite

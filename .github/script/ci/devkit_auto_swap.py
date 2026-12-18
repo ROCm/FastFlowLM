@@ -21,9 +21,8 @@ author, and when the swapped pull request may be merged. The merge is the
 bot's own (not GitHub's auto-merge, which stays on after later pushes and,
 while main requires no check, merges at once): only a head that is a swap
 commit whose Build and Test run passed. Once a ruleset requires main's
-merge queue (.github/ci/MERGE_QUEUE.md), the bot adds that head to the
-queue instead, and the queue merges it when Build and Test passes on the
-merge group.
+merge queue, the bot adds that head to the queue instead, and the queue
+merges it when Build and Test passes on the merge group.
 
 plan (read-only token: pull-requests: read, actions: read, contents:
 read), else action=none with the reason:
@@ -56,9 +55,9 @@ merge-mode (read-only token): mode=queue when a ruleset active on --branch
 has the merge_queue rule (the rules API answers with active rulesets only,
 so one in evaluate mode does not count), with the queue's merge method;
 else mode=direct. Read from the ruleset itself, not from a repository
-variable: the queue is required from the day the rule is on (P6c), weeks
-before CI_MQ_LIVE turns true (P6d), and a direct merge is refused all that
-time. The rules are read up to 3 times; a failed lookup is an error,
+variable: the rule alone makes the queue required and a direct merge
+refused, whatever CI_MQ_LIVE says (it was unset when the queue went on).
+The rules are read up to 3 times; a failed lookup is an error,
 never "direct" (the workflow then tries gh pr merge --match-head-commit,
 which GitHub refuses, or gh turns into adding to the queue, when the
 queue is required).
