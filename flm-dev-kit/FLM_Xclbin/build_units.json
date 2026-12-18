@@ -1263,6 +1263,12 @@
         "xclbins-Sweep_Next_Edit_decoding_SWEEP_NEXT_EDIT_0_5B"
       ]
     },
+    "Sweep_Next_Edit/prefill_attention_d64": {
+      "model_types": [],
+      "artifacts": [
+        "xclbins-Sweep_Next_Edit_prefill_attention_d64"
+      ]
+    },
     "Sweep_Next_Edit/prefill_switches": {
       "model_types": [],
       "artifacts": [

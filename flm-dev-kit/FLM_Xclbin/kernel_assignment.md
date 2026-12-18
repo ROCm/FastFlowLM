@@ -359,8 +359,8 @@ use. `—` means CI has no build target for that kernel yet; FastFlowLM ships a 
 
 As `sweep-next-edit:1.5b` below, from the 0.5B builds: the decode layer is `Sweep_Next_Edit/decoding` with
 `SWEEP_NEXT_EDIT_0_5B` (the converter pads the model to hidden 1024, 16 Q / 4 KV heads, FFN 5120), and the prefill
-attention is `generic_prefill_attention/attention_DH_64_GQA_1_4`, built with the GEMM and the switches by
-`Sweep_Next_Edit/prefill_switches_0_5b`.
+attention is `Sweep_Next_Edit/prefill_attention_d64` (`generic_prefill_attention/attention_DH_64_GQA_1_4` with an
+exact Q.K), built with the GEMM and the switches by `Sweep_Next_Edit/prefill_switches_0_5b`.
 
 | Kernels | Artifacts | Compiler |
 |---|---|---|

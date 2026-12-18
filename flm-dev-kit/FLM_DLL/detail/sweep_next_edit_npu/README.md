@@ -77,7 +77,7 @@ per token (`_prefill_with_mv`).
 | Step | Where |
 | --- | --- |
 | q/k/v, o, up/gate, down projections | `mm_bfp16.xclbin` (`MiniCPM_V_BF16/bfp16_mm`, built by `FLM_Xclbin/Sweep_Next_Edit/prefill_switches` / `prefill_switches_0_5b`) |
-| attention | `attn.xclbin` (`generic_prefill_attention`: 1.5B DH 128 with 3 q heads per kv head, 0.5B DH 64 with 4), or the host for small batches |
+| attention | `attn.xclbin` (1.5B: `generic_prefill_attention/attention_DH_128_GQA_1_3`, DH 128 with 3 q heads per kv head; 0.5B: `FLM_Xclbin/Sweep_Next_Edit/prefill_attention_d64`, DH 64 with 4, exact Q.K), or the host for small batches |
 | RMS norms, biases, RoPE, SiLU, residual (fp32) | host |
 
 - Weights: at load, every layer's Q8_0 tensors are turned into bf16 (`sne_q80`) and packed into the kernel's
