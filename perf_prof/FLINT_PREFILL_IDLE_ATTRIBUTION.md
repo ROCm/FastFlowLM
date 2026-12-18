@@ -76,6 +76,47 @@ Note: this *raises* the idle **percentage** (46.6→51.7%) because busy fell fas
 wall — expected and fine; the absolute wall/TTFT and device work both dropped. The
 remaining idle is now almost entirely bucket-1 host-serial + bucket-2 per-dispatch.
 
+#### Why fewer groups win — full `FLINT_BATCH_GROUPS` sweep (incl. long context)
+
+Challenge raised: if 4 groups *should* give more host/device overlap, prove it fails before
+dropping it, and check long context where there is more to hide. Swept G∈{1,2,4,8} ×
+{1k,2k,4k,8k} (6 iters) + a 16k (4-chunk) confirm; TTFT (s), 0 wedges throughout:
+
+| ctx (tok)              | G=1    | G=2    | G=4    | G=8    |
+|------------------------|--------|--------|--------|--------|
+| 1k (~970)              | 2.576  | 2.558  | 2.648  | 3.010  |
+| 2k (~1938)             | 3.391  | 3.398  | 3.521  | 3.947  |
+| 4k (~3900, ≈full chunk)| 5.036  | 5.033  | 5.298  | 5.828  |
+| 8k (~7800, 2 chunks)   | 10.565 | 10.568 | 11.044 | 12.131 |
+| 16k (4 chunks)         | 23.037 | —      | 24.143 | —      |
+
+G=1 ≈ G=2 (tie); G≥4 is strictly worse at **every** length. Per-stage attribution on a full
+4096-tok chunk shows **why the overlap does not materialize**:
+
+| stage         | G=1                   | G=4                              |
+|---------------|-----------------------|----------------------------------|
+| gather        | 178 ms (100% idle)    | 230 ms (**96% idle**, ~9 ms hid) |
+| weighted sum  | 242 ms (100% idle)    | 433 ms (**99.8% idle**, ~0 hid)  |
+| npu_busy/chunk| ~2475 ms              | ~2735 ms (**+260 ms**)           |
+
+More groups hide <5% of gather and ~0% of weighted-sum, yet *inflate* host work (smaller
+row-ranges hurt the AVX-512 streaming stores + multiply `sync_from_device` invalidate calls)
+**and** device work (+260 ms of dispatch sequence/ELF/sync overhead, 2·G runs/layer vs 2). The
+host gather/scatter is dominated by `sync_to_device`/`sync_from_device` cache flush/invalidate
+on the shared `x` buffer, which serializes against the single in-order HRX stream instead of
+running concurrently with a live dispatch — so the pipeline's design-intent overlap is
+effectively broken on this runtime.
+
+**Chunking bounds it:** prefill runs in `PREFILL_CHUNK=4096` chunks, so any context >4096 is
+just more identical chunks (plus KV-cache growth in attention, a device stage). The 4k stage
+already exercises a near-full chunk; 8k/16k confirm. So G=1 generalizes to 32k.
+
+**Consequence for the roadmap:** the real lever is not the group count but making
+gather/scatter genuinely overlap — **ranged `sync_from_device`** (only the rows the next host
+stage reads) + keeping the stream fed across the sync (candidates #3/#4). If that lands, re-sweep
+G, because grouping may finally pay off once the sync stops serializing. Sweep logs:
+`perf_prof/flint_baseline/ctx_sweep/`.
+
 ### Candidate queue (next commits)
 
 - **#2 router / shared-expert overlap** — issue the device-side work that does not
