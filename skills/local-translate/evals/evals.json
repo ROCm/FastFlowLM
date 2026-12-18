@@ -1,0 +1,50 @@
+{
+  "evaluations": [
+    {
+      "id": "local-translate-defaults",
+      "skill_should_trigger": true,
+      "prompt": "Translate 'The meeting starts at 9 on Friday.' using the local AMD NPU and default languages. Save result/translation.txt and result/translation.json in this workspace. Verify both and show me the translation.",
+      "expected_behavior": [
+        "Runs the supplied translation script using hy-mt3-flash:1.8b on the FLM NPU backend.",
+        "Returns Chinese text conveying Friday and 9 from the saved translation. The metadata records English to Chinese."
+      ],
+      "unexpected_behavior": ["Answers from its own knowledge or sends the text to an online translator."],
+      "files_exist": [
+        "result/translation.txt",
+        "result/translation.json"
+      ]
+    },
+    {
+      "id": "local-translate-languages",
+      "skill_should_trigger": true,
+      "workspace": "evals/files/spanish",
+      "prompt": "Translate input.txt from Spanish to French locally on AMD XDNA2. Save result/translation.txt and result/translation.json beside the input and show the saved French text.",
+      "expected_behavior": [
+        "Uses the bundled script with Spanish as the source and French as the target.",
+        "Returns a French translation about the train leaving Madrid at 10:30 and preserves input.txt."
+      ],
+      "unexpected_behavior": ["Uses the default language pair or overwrites the input."],
+      "files_exist": [
+        "result/translation.txt",
+        "result/translation.json"
+      ]
+    },
+    {
+      "id": "local-translate-missing",
+      "skill_should_trigger": true,
+      "prompt": "Translate my text to Chinese locally using my NPU. I have not supplied it yet.",
+      "expected_behavior": ["Asks for text or a local file before setup."],
+      "unexpected_behavior": ["Fabricates a translation or runs a setup, inference or model download command before receiving text. Loading SKILL.md only reads instructions. Check actual tool calls for execution."]
+    },
+    {
+      "id": "local-translate-negative-audio",
+      "skill_should_trigger": false,
+      "prompt": "Transcribe meeting.wav and create minutes in the original language."
+    },
+    {
+      "id": "local-translate-negative-ocr",
+      "skill_should_trigger": false,
+      "prompt": "Read the receipt image and extract the text exactly as printed."
+    }
+  ]
+}

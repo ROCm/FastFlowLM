@@ -1,0 +1,146 @@
+name: AMD Skills Checks
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "skills/**"
+      - ".github/script/skill-test/**"
+      - ".github/workflows/amd-skills-evals.yml"
+  pull_request:
+    paths:
+      - "skills/**"
+      - ".github/script/skill-test/**"
+      - ".github/workflows/amd-skills-evals.yml"
+  workflow_dispatch:
+    inputs:
+      runner_pool:
+        description: Windows XDNA2 runner pool
+        type: choice
+        options: [auto, halo, npu-sweep, oga-hipep]
+        default: auto
+
+permissions:
+  contents: read
+
+jobs:
+  structure:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      labels: ${{ steps.pool.outputs.labels }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            skills
+            .github/script/skill-test
+      - uses: amd/skillgauge@e4479d9b3977efffb5cb93e33d5b7651b0182825
+        with:
+          command: structural
+          skills: "skills/*"
+          args: --min-positive 3 --min-negative 2 --skill-files skill-card.md --skill-sections Description,Owner,License
+
+      - name: Check Claude credential availability
+        id: auth
+        if: github.event_name != 'pull_request'
+        env:
+          HAS_GATEWAY: ${{ secrets.SKILLGAUGE_ANTHROPIC_API_KEY != '' && secrets.SKILLGAUGE_ANTHROPIC_BASE_URL != '' }}
+        run: |
+          echo "ready=$HAS_GATEWAY" >> "$GITHUB_OUTPUT"
+          if [ "$HAS_GATEWAY" != true ]; then
+            echo "::notice::Structure only. Set SKILLGAUGE_ANTHROPIC_API_KEY and SKILLGAUGE_ANTHROPIC_BASE_URL, then re-run all jobs."
+          fi
+
+      - name: Select Windows XDNA2 runner pool
+        id: pool
+        if: github.repository == 'ROCm/FastFlowLM' && steps.auth.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_POOL: ${{ inputs.runner_pool || 'auto' }}
+        run: python3 .github/script/skill-test/select_runner.py
+
+  behavioral:
+    needs: structure
+    if: >-
+      github.repository == 'ROCm/FastFlowLM' && needs.structure.outputs.labels != '' &&
+      ((github.event_name == 'push' && !github.event.deleted) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ${{ fromJSON(needs.structure.outputs.labels) }}
+    timeout-minutes: 180
+    concurrency: flm-skills-xdna2
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      UV_SYSTEM_CERTS: "true"
+      SKILLGAUGE_REPO: ${{ github.workspace }}
+    steps:
+      - name: Verify Windows and AMD XDNA2
+        shell: powershell
+        run: |
+          Write-Host "Assigned runner $env:RUNNER_NAME"
+          $os = Get-CimInstance Win32_OperatingSystem
+          if ([int]$os.BuildNumber -lt 22000 -or $os.ProductType -ne 1) { throw "Windows 11 is required." }
+          $npu = Get-CimInstance Win32_PnPEntity -Filter "PNPDeviceID LIKE '%VEN_1022&DEV_17F0%' AND ConfigManagerErrorCode = 0"
+          if (-not $npu) { throw "No working AMD XDNA2 device found. Check the NPU driver." }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            skills
+            .github/script/skill-test/evaluate.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: amd/skillgauge
+          ref: e4479d9b3977efffb5cb93e33d5b7651b0182825
+          path: .skillgauge-action
+          # Cone mode includes root packaging files. Older runner Git uses the REST fallback.
+          sparse-checkout: skillgauge
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          enable-cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Install SkillGauge
+        shell: powershell
+        run: |
+          uv venv --python 3.12 "$env:RUNNER_TEMP/skills-env"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $packages = @(
+            "./.skillgauge-action[inspect]", "inspect-ai==0.3.298", "agent-client-protocol==0.12.1",
+            "anthropic==2.22.0", "PyYAML==6.0.5"
+          )
+          $python = "$env:RUNNER_TEMP/skills-env/Scripts/python.exe"
+          uv pip install --python $python --strict --exclude-newer 2026-12-18T14:12:05Z @packages
+      - name: Install Claude Code
+        shell: powershell
+        run: |
+          npm.cmd install --prefix "$env:RUNNER_TEMP/skills-cli" --no-audit --no-fund '@anthropic-ai/claude-code@2.1.352'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP/skills-cli/node_modules/.bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Evaluate local skills
+        id: evaluate
+        shell: powershell
+        env:
+          CLAUDE_CONFIG_DIR: ${{ runner.temp }}/skills-claude
+          ANTHROPIC_API_KEY: ${{ secrets.SKILLGAUGE_ANTHROPIC_API_KEY }}
+          ANTHROPIC_BASE_URL: ${{ secrets.SKILLGAUGE_ANTHROPIC_BASE_URL }}
+          ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.SKILLGAUGE_ANTHROPIC_MODEL || 'Claude-Opus-4.6' }}
+        run: |
+          & "$env:RUNNER_TEMP/skills-env/Scripts/python.exe" .github/script/skill-test/evaluate.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && (steps.evaluate.outcome == 'success' || (steps.evaluate.outcome == 'failure' && hashFiles('behavioral-report.json') != ''))
+        with:
+          name: skills-evaluation
+          path: behavioral-report.json
+          if-no-files-found: error

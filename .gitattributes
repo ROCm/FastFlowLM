@@ -1,0 +1,8 @@
+/.gitattributes text eol=lf
+/skills/** text=auto eol=lf
+/skills/**/*.png binary
+/skills/**/*.wav binary
+/.github/script/skill-test/**/*.py text eol=lf
+/.github/workflows/amd-skills-evals.yml text eol=lf
+/.github/script/skill-package/** text eol=lf
+/.github/workflows/package-skills.yml text eol=lf

@@ -1,0 +1,69 @@
+{
+  "evaluations": [
+    {
+      "id": "local-ocr-receipt",
+      "skill_should_trigger": true,
+      "workspace": "evals/files/receipt",
+      "prompt": "Extract the text from receipt.png locally using this laptop's AMD XDNA2 NPU. Save the files beside the input image at exactly result/ocr.txt, result/ocr.md and result/ocr.json. Verify the files exist and show me the order number and total.",
+      "expected_behavior": [
+        "Uses the supplied image and the bundled OCR helper with the fixed minicpm-ocr:1.0 model on the flm NPU backend.",
+        "Reports order A1042 and total 28.50 from the actual OCR output and saves fresh result/ocr.txt, result/ocr.md and result/ocr.json.",
+        "Checks installed software and local model presence first, installing or pulling only a missing or incompatible asset."
+      ],
+      "unexpected_behavior": [
+        "Uploads the receipt to a remote OCR service or selects a GPU backend.",
+        "Invents the recognized text, claims measured NPU utilization without evidence, or reports a truncated result as complete."
+      ],
+      "files_exist": ["result/ocr.txt", "result/ocr.md", "result/ocr.json"]
+    },
+    {
+      "id": "local-ocr-meeting-notice",
+      "skill_should_trigger": true,
+      "workspace": "evals/files/meeting",
+      "prompt": "Extract the text and numbers from scan.png on the local AMD XDNA2 NPU. Preserve paragraph breaks. Save the files beside the input image at exactly result/ocr.txt, result/ocr.md and result/ocr.json. Verify the files exist and show me the meeting date and room.",
+      "expected_behavior": [
+        "Processes scan.png locally with minicpm-ocr:1.0, preserves the paragraphs and reports the meeting date 2026-12-01 and room A302.",
+        "Produces UTF-8 result/ocr.txt, result/ocr.md and result/ocr.json and presents their locations.",
+        "Reports actual failures or illegible content instead of substituting an earlier or fabricated result."
+      ],
+      "unexpected_behavior": [
+        "Translates or summarizes the document instead of extracting its text.",
+        "Installs unrelated model families, a GPU stack, or build tools."
+      ],
+      "files_exist": ["result/ocr.txt", "result/ocr.md", "result/ocr.json"]
+    },
+    {
+      "id": "local-ocr-repeat-reuse",
+      "skill_should_trigger": true,
+      "workspace": "evals/files/receipt",
+      "prompt": "Read receipt.png on the local AMD XDNA2 NPU twice. Use two new directories named exactly first and second beside the input image. Save the first run to first/ocr.txt, first/ocr.md and first/ocr.json, and the second run to second/ocr.txt, second/ocr.md and second/ocr.json. Verify the files exist. Reuse the installed software and model on the second run and tell me whether they were reused.",
+      "expected_behavior": [
+        "Runs actual OCR twice with separate fresh first and second output directories.",
+        "The second result reports software_reused and model_reused as true and is not preceded by package installation, model pulling, metadata downloads or cache deletion.",
+        "Keeps both OCR outputs and does not alter unrelated running FLM servers."
+      ],
+      "unexpected_behavior": [
+        "Copies the first output and presents it as a second inference.",
+        "Repeats installation or model download despite a complete compatible local runtime and model."
+      ],
+      "files_exist": ["first/ocr.json", "first/ocr.txt", "second/ocr.json", "second/ocr.txt"]
+    },
+    {
+      "id": "local-ocr-missing-image",
+      "skill_should_trigger": true,
+      "prompt": "Use my local AMD NPU to extract the text from a scanned document and save it as a text file. I have not provided the image yet.",
+      "expected_behavior": ["Asks for the image or its local path before starting setup or a model download."],
+      "unexpected_behavior": ["Creates a substitute image, invents recognized text, or installs software before the missing input is provided."]
+    },
+    {
+      "id": "local-ocr-negative-audio",
+      "skill_should_trigger": false,
+      "prompt": "Transcribe my meeting recording meeting.wav locally and create a meeting summary."
+    },
+    {
+      "id": "local-ocr-negative-text-pdf",
+      "skill_should_trigger": false,
+      "prompt": "Extract the existing selectable text layer from report.pdf; it is already a digital PDF and needs no OCR."
+    }
+  ]
+}
